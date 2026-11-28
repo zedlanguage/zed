@@ -1846,6 +1846,16 @@ mod a_lazy_scope_with_satellites_of_two_hubs_settles_each_name_to_the_eager_prod
         run(&bounded_hubs(), [4520948814785025178], satellites);
     }
 
+    /// Case seed 8587960918031881184 of `random_seeds` (run seed 8587960918031881178,
+    /// FAIL-lazy-satellites-seed-8587960918031881178, dry-hash's merge_check of wt/dry-hash-b4c on
+    /// a base before part A: "n after", eager [-9, -5] against lazy [-16, -5]). Red on origin/main
+    /// f79759f83 with that same message (local job s858r), green on origin/main 66be275e9, after
+    /// part A (local job s858g, 2026-11-28).
+    #[test]
+    fn seed_8587960918031881184() {
+        run(&bounded_hubs(), [8587960918031881184], satellites);
+    }
+
     // Seed 14813679539726631198 of `satellites` (FAIL-lazy-satellites-seed-14813679539726631198,
     // run seed 14813679539726631197, filed by b30-check): `n` settled apart, eager -3..=20 and
     // lazy -3..=2 after the ninth step. Both are sound, as the concrete set is empty
