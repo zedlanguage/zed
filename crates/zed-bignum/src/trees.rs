@@ -238,10 +238,10 @@ pub fn remainders_by_groups<L: Borrow<BigUint>>(q: &BigUint, xs: &[L]) -> Vec<Bi
 ///
 /// Remainders a node down the tree, each over the words of its parent, cost O(M(N) log N) a
 /// level, O(M(N) log N log n) in all: measured 13.10 times for 8 times the numbers and words
-/// from 16,384 (debug, 2026-11-28), so they are kept for the `g` of two or more words, whose total is
-/// at most `N` bits. Remainders of each number over all `k` words cost O(n M(N + k) log k),
-/// quadratic for `k` growing with `n` (PERF-rat-merge-normal-quadratic: 53.3 times for 8
-/// times the atoms and primes). Test: `dividing_words_agree_with_one_division_each`.
+/// from 16,384 (debug, 2026-11-28), so they are kept for the `g` of two or more words, whose
+/// total is at most `N` bits. Remainders of each number over all `k` words cost
+/// O(n M(N + k) log k), quadratic for `k` growing with `n` (PERF-rat-merge-normal-quadratic:
+/// 53.3 times for 8 times the atoms and primes, debug). Test: `dividing_words_agree_with_one_division_each`.
 pub fn dividing_words<L: Borrow<BigUint>>(xs: &[L], ps: &[u64]) -> Vec<Vec<usize>> {
     let mut found = vec![Vec::new(); xs.len()];
     if xs.is_empty() || ps.is_empty() {
