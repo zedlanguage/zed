@@ -1,3 +1,4 @@
+use super::r4_tests::Coloring;
 use super::*;
 use crate::scaling;
 use num_bigint::BigInt;
