@@ -20452,11 +20452,60 @@ fn text_at(t: &Ty, q: &Sig, cx: &Cx) -> String {
 /// The arrow `a` of `s`, as a function type of one arrow is written, with the bounds of the
 /// variables it holds: at the cost of `a`, not of the other arrows of `s` (a message names each
 /// arrow of an overload of `n`). Each variable of `names` ([`Cx::names`]) is printed by the
-/// name given with it.
+/// name given with it. The signature of `a` alone keeps the needs of `s` that its printing
+/// reads.
+///
+/// Why the arrow then prints as it does in `s` (PRINT-arrow-sig-keeps-needs; before, it kept
+/// no needs, and `r else 0` quoted as `_ -> _` where `s` prints `T -> 0 | T`). The printer
+/// reads only the [`Narrow`] needs between two variables ([`Scope::open`]: the joins of a
+/// leftover to its variable, and the sets a test removes). (1) A join or a removed set is
+/// made only between two unbounded own variables, or two of one slot, so a bounded variable
+/// of `s` ends every chain of them: its slot is a mark of its own, which a Free slot is
+/// never joined to and no other bounded one equals. (2) So the needs kept are those reached
+/// from the arrow's variables through unbounded own variables, the middle ones of a chain
+/// (`(r else 0) else 1`, whose first leftover the arrow does not hold) added to `own` as
+/// well: they stand nowhere in the text, and are opened only to join along the chain. (3) A
+/// need with an end that is no own variable of `s` names a variable of a signature around,
+/// which has the same slot here as for `s`, so it is kept too. The needs not kept are those
+/// whose printing reads nothing the arrow holds, or that the printer does not read at all.
+/// Tests: `a_quoted_arrow_prints_what_a_test_leaves_as_its_signature_does` (a leftover and a
+/// chain, red before), `a_quoted_arrow_keeps_a_need_on_a_variable_named_around_it` (red
+/// before), `a_quoted_arrow_joins_no_leftovers_through_a_bounded_variable`. Ported from
+/// b22-free2's `arrow_sig` (5fd20e7e8, 756b0c337, on branches not yet on main).
+/// Cost: one pass over the needs to index the leftovers, and a search of them from the
+/// arrow's variables with a visited set (P207), O(needs + variables).
 fn arrow_text(s: &Sig, a: &Arrow, names: &[(Arc<str>, Arc<str>)]) -> String {
     let mut vs = Vars::default();
     a.params.iter().for_each(|p| p.vars_in(&mut vs));
     a.result.vars_in(&mut vs);
+    let lefts: Vec<(&Arc<str>, &Arc<str>, &Need)> = (s.needs.iter())
+        .filter_map(|n| match (&n.kind, &n.result) {
+            (NeedKind::Narrow(_), Some(left)) => Some((n.on.as_var()?, left.as_var()?, n)),
+            _ => None,
+        })
+        .collect();
+    let through = |v: &Arc<str>| s.own.contains(v) && !s.bounds.contains_key(v);
+    let mut next: HashMap<&Arc<str>, Vec<&Arc<str>>> = HashMap::new();
+    for &(on, left, _) in &lefts {
+        if through(on) && through(left) {
+            next.entry(on).or_default().push(left);
+            next.entry(left).or_default().push(on);
+        }
+    }
+    let mut reach: HashSet<&Arc<str>> = vs.order.iter().collect();
+    let mut todo: Vec<&Arc<str>> = vs.order.iter().filter(|v| through(v)).collect();
+    while let Some(v) = todo.pop() {
+        for &w in next.get(v).into_iter().flatten() {
+            if reach.insert(w) {
+                todo.push(w);
+            }
+        }
+    }
+    let kept = |v: &Arc<str>| reach.contains(v) || !s.own.contains(v);
+    let needs: Needs = (lefts.iter())
+        .filter(|&&(on, left, _)| kept(on) && kept(left))
+        .map(|&(_, _, n)| n.clone())
+        .collect();
     let mut one = Sig {
         params: s.params.clone(),
         arrows: vec![a.clone()],
@@ -20467,12 +20516,10 @@ fn arrow_text(s: &Sig, a: &Arrow, names: &[(Arc<str>, Arc<str>)]) -> String {
         dense: s.dense,
         keys: s.keys.clone(),
         word: None,
-        needs: Needs::new(),
-        own: vs
-            .order
-            .iter()
-            .filter(|v| s.own.contains(*v))
-            .cloned()
+        needs,
+        own: (reach.iter())
+            .filter(|v| s.own.contains(**v))
+            .map(|&v| v.clone())
             .collect(),
         held: BTreeSet::new(),
         named: s.named,
@@ -27944,6 +27991,87 @@ mod tests {
         );
     }
 
+    /// `g(positional r) = r else k`, or a chain of such tests, as a signature: the parameter
+    /// is the first variable of `steps`' first pair, each pair `(on, left)` a test that leaves
+    /// `left` of `on` ([`Narrow`]), and the result `k | ` the last `left`.
+    fn left_of(steps: &[(&str, &str)], k: i64) -> Sig {
+        let (first, last) = (steps[0].0, steps[steps.len() - 1].1);
+        let result = Ty::lit(&Value::Int(k)).union(&Ty::var(last.into()));
+        let mut s = one_of(Ty::var(first.into()), result);
+        s.own = (steps.iter())
+            .flat_map(|&(on, left)| [on.into(), left.into()])
+            .collect();
+        for &(on, left) in steps {
+            s.needs.push(Need {
+                on: Ty::var(on.into()),
+                kind: NeedKind::Narrow(Narrow::Loose),
+                result: Some(Ty::var(left.into())),
+                span: Span { start: 0, end: 1 },
+                alike: Arc::from([]),
+                via: CallPath::default(),
+            });
+        }
+        s.note_held();
+        s
+    }
+
+    /// PRINT-arrow-sig-keeps-needs: an arrow quoted alone ([`arrow_text`]) prints as the
+    /// signature of that one arrow does, what a failed test leaves of a variable printed as
+    /// that variable, also along a chain of leftovers whose middle one the arrow does not hold.
+    /// Red before: [`arrow_text`] kept no needs, and both quoted as `_ -> _`.
+    #[test]
+    fn a_quoted_arrow_prints_what_a_test_leaves_as_its_signature_does() {
+        for s in [
+            left_of(&[("A", "L")], 0),
+            left_of(&[("A", "M"), ("M", "L")], 1),
+        ] {
+            let whole = s.to_string();
+            assert!(
+                whole.starts_with("T -> ") && whole.ends_with(" | T"),
+                "{whole}"
+            );
+            assert_eq!(arrow_text(&s, &s.arrows[0], &[]), whole);
+        }
+    }
+
+    /// PRINT-arrow-sig-keeps-needs, (1) of [`arrow_text`]: a bounded variable ends a chain of
+    /// leftovers. `A` is left `M`, bounded, and `M` is left `L`; the signature joins neither
+    /// pair (a bounded variable is a mark of its own), so `A` and `L` each stand once, `_` (and
+    /// `1 | _` is `_`), and the quoted arrow, which holds `A` and `L` and not `M`, must not join
+    /// them through `M`. Red against an [`arrow_text`] that also searches through bounded
+    /// variables: `T -> 1 | T`.
+    #[test]
+    fn a_quoted_arrow_joins_no_leftovers_through_a_bounded_variable() {
+        let mut s = left_of(&[("A", "M"), ("M", "L")], 1);
+        s.bounds.insert("M".into(), 0b11);
+        s.note_held();
+        assert_eq!(arrow_text(&s, &s.arrows[0], &[]), "_ -> _");
+    }
+
+    /// PRINT-arrow-sig-keeps-needs, (3) of [`arrow_text`]: a need with an end that is no own
+    /// variable of the signature. `O` and `P` are variables of a signature around the text,
+    /// both printed `T`, and `P` is what `else #a` leaves of `O`; the arrow holds `P` and not
+    /// `O`. The signature prints `P` as the difference `T \ #a` ([`Scope::removed`]), and so
+    /// must the quoted arrow. Red against an [`arrow_text`] that keeps only the needs between
+    /// variables it reached: `P` printed `T`.
+    #[test]
+    fn a_quoted_arrow_keeps_a_need_on_a_variable_named_around_it() {
+        let mut s = one_of(Ty::lit(&Value::Int(0)), Ty::var("P".into()));
+        s.needs.push(Need {
+            on: Ty::var("O".into()),
+            kind: NeedKind::Narrow(Narrow::Atom("a".into())),
+            result: Some(Ty::var("P".into())),
+            span: Span { start: 0, end: 1 },
+            alike: Arc::from([]),
+            via: CallPath::default(),
+        });
+        s.note_held();
+        let names: [(Arc<str>, Arc<str>); 2] = [("O".into(), "T".into()), ("P".into(), "T".into())];
+        let whole = s.text_named(&names);
+        assert!(whole.contains('\\'), "{whole}");
+        assert_eq!(arrow_text(&s, &s.arrows[0], &names), whole);
+    }
+
     #[test]
     fn what_a_failed_test_leaves_of_a_kept_variable_prints_by_its_written_name() {
         // `g(positional r: T) = r else 0` as a signature: `A` is the parameter's variable,
@@ -27953,18 +28081,7 @@ mod tests {
         // say the result takes every value; and [`Sig::standing_twice`] must name `L` either
         // way, since `zedc-check`'s `sig_text` reads it for a variable it prints with the
         // kept names (found by proofdoc4c, checking `standing_twice` against 9ff4e6673).
-        let zero = Ty::lit(&Value::Int(0));
-        let mut s = one_of(Ty::var("A".into()), zero.union(&Ty::var("L".into())));
-        s.own = ["A".into(), "L".into()].into_iter().collect();
-        s.needs.push(Need {
-            on: Ty::var("A".into()),
-            kind: NeedKind::Narrow(Narrow::Loose),
-            result: Some(Ty::var("L".into())),
-            span: Span { start: 0, end: 1 },
-            alike: Arc::from([]),
-            via: CallPath::default(),
-        });
-        s.note_held();
+        let s = left_of(&[("A", "L")], 0);
         assert_eq!(s.to_string(), "T -> 0 | T");
         let kept: [(Arc<str>, Arc<str>); 1] = [("A".into(), "T".into())];
         let around = Around {
