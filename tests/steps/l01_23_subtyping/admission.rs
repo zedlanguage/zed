@@ -692,4 +692,91 @@ fn a_refused_group_writes_the_types_it_holds_as_a_program_would() {
     }
 }
 
+/// The admission of the group of `bodies`, its definitions `R0`, `R1`, ... each taking `params`:
+/// `Ok` when accepted, else the refusal's message.
+fn admission(params: &[&str], bodies: Vec<Expr>) -> Result<(), String> {
+    let defs = bodies
+        .into_iter()
+        .enumerate()
+        .map(|(i, body)| Def {
+            name: format!("R{i}"),
+            params: params.iter().map(|p| (*p).into()).collect(),
+            body,
+        })
+        .collect();
+    Group::new(defs).map(|_| ()).map_err(|e| e.message)
+}
+
+/// Groups with no consistent emptiness, each next to an arm proposed in plan row
+/// GROUP-admit-more-arms (cross-review XR-group-admit-precision-plan round 1, META1 D7), so
+/// each must stay refused when that arm lands. With `!_` the empty type, `(X) -> !_` holds a
+/// value exactly when `X` is empty, so a member equal to it, or equal to it at some argument,
+/// is empty exactly when it is inhabited.
+/// - Dead forms (Gemini Q5a, Codex): `E & !_`, `E \ _` and `empty \ E` are empty at every
+///   valuation and may be read as `empty`; `E & A` and `E \ A` with a parameter `A` are not
+///   dead, and at `A = _` (or `A = empty`) `R0(A) = ((R0(A)) -> !_) & A` (or `\ A`) is
+///   `R0 = (R0) -> !_`. In `R0 = ((empty) -> int) \ ((R0) -> int)` the left of `\` is not
+///   empty: both `R0 = empty` and `R0` holding the one function of empty domain are
+///   consistent, so the verdict would depend on the fixed point chosen (Codex's
+///   `W = empty \ ((W) -> int)` with its left empty).
+/// - A closed empty value type below an always inhabited guarantee (Gemini Q5c): in
+///   `R1 = (R0) -> !_` with `R0 = (R0, R0) | R1`, the guarantee `R0` is not always inhabited:
+///   with `R1` empty, `R0` is the least set equal to `(R0, R0)`, empty, so `R1` is inhabited,
+///   and with `R1` inhabited so is `R0`, so `R1` is empty. `R0 = (R0) -> !_` is the one-member
+///   form.
+/// - Members on no cycle as constants (Claude N-9): `R1` is on no cycle in each of
+///   `R1(A) = !A` and `R1(A) = (A) -> !_`, yet at `A = _` each is empty, so
+///   `R0(A) = (R0(A)) -> R1(A)` is `R0 = (R0) -> !_` there. Reading `R1` as a constant is sound
+///   only if its argument's place in `R1`'s body is walked too: the parameter walk
+///   (`shrinks`) must follow such a reference into the body, which it does not do today.
+#[test]
+fn paradoxes_next_to_the_proposed_arms_stay_refused() {
+    let p = || Expr::Param(0);
+    let h = |i: usize| Expr::Ref(i, vec![p()]);
+    let none = || not(top());
+    let cases: Vec<(&str, &[&str], Vec<Expr>)> = vec![
+        (
+            "dead form: & A",
+            &["A"],
+            vec![and(m(h(0), h(0), none()), p())],
+        ),
+        (
+            "dead form: \\ A",
+            &["A"],
+            vec![diff(m(h(0), h(0), none()), p())],
+        ),
+        (
+            "dead form: a left of `\\` that is not empty",
+            &[],
+            vec![diff(m(empty(), empty(), int()), m(r(0), r(0), int()))],
+        ),
+        (
+            "closed empty value: one member",
+            &[],
+            vec![m(r(0), r(0), none())],
+        ),
+        (
+            "closed empty value: guarantee not always inhabited",
+            &[],
+            vec![union(vec![pair(r(0), r(0)), r(1)]), m(r(0), r(0), none())],
+        ),
+        (
+            "member on no cycle: complement",
+            &["A"],
+            vec![m(h(0), h(0), h(1)), not(p())],
+        ),
+        (
+            "member on no cycle: guarantee",
+            &["A"],
+            vec![m(h(0), h(0), h(1)), m(p(), p(), none())],
+        ),
+    ];
+    let admitted: Vec<&str> = cases
+        .into_iter()
+        .filter(|(_, params, bodies)| admission(params, bodies.clone()).is_ok())
+        .map(|(name, _, _)| name)
+        .collect();
+    assert!(admitted.is_empty(), "admitted: {admitted:?}");
+}
+
 mod bench;
