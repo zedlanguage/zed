@@ -27938,8 +27938,8 @@ mod tests {
         // `(j, t, C)`, every row with the one component `t = s_0 | s_1`, whose two shapes are
         // told apart only n deep, in distinct rows; the type is O(n), its parts shared. Each row
         // decided `s_j` within `t` again, the kernel's union of `t` made again each time and
-        // walked n deep: n² in all (53.16 times the bytes at 8n before). Now the verdict for the pair is kept for the comparison
-        // ([`Cx::closed_compared`]).
+        // walked n deep: n² in all (53.16 times the bytes at 8n before). Now the verdict for the
+        // pair is kept for the comparison ([`Cx::closed_compared`]).
         let bytes = |n: usize| {
             let t = nested(n, 0).union(&nested(n, 1));
             let s = [nested(n, 0), nested(n, 1)];
