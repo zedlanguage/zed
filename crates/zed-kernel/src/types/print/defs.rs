@@ -298,13 +298,13 @@ fn take_locals(text: &mut String) {
 /// (`used`). (2) A written name is never a fresh one, by (1). Two marks of one written name `W`
 /// are variables of two signatures neither of which is inside the other, so no place has
 /// both: (a) only `Scope::mark` writes a mark with a written name
-/// (crates/zedc-types/src/ty.rs:24927, the one place that pushes [`WRITTEN`]), called from
-/// `Scope::kept_slot` (ty.rs:24890) for an unbounded variable and `Scope::open` (ty.rs:24984)
+/// (crates/zedc-types/src/ty.rs:25036, the one place that pushes [`WRITTEN`]), called from
+/// `Scope::kept_slot` (ty.rs:24999) for an unbounded variable and `Scope::open` (ty.rs:25093)
 /// for a bounded one; (b) each first drops `W` where it is in `Scope::printed` or bound by the
-/// union the clause is left to, `kept_slot` at ty.rs:24885 and `open` at ty.rs:24982-24983;
-/// (c) `Scope::printed` holds every name bound around the text (ty.rs:24846, 24850) and every
-/// written name of a signature still open, put in by `mark` (ty.rs:24932) and taken out only
-/// by `Scope::close` when that signature closes (ty.rs:25166); `Scope::give` (ty.rs:25231)
+/// union the clause is left to, `kept_slot` at ty.rs:24994 and `open` at ty.rs:25091-25092;
+/// (c) `Scope::printed` holds every name bound around the text (ty.rs:24955, 24959) and every
+/// written name of a signature still open, put in by `mark` (ty.rs:25041) and taken out only
+/// by `Scope::close` when that signature closes (ty.rs:25275); `Scope::give` (ty.rs:25340)
 /// only adds names to it, which can only make (b) drop more. So while a signature with a mark of `W` is open, no
 /// signature inside it gets a mark of `W`, and the second mark of `W` belongs to a signature
 /// opened after the first closed. Each variable stands only inside its own signature, so the
