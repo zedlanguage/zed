@@ -1275,4 +1275,121 @@ mod tests {
             .is_some_and(|b| b.values().any(|w| w.ptr_eq(&handle)));
         assert!(!left, "the dropped group's handle leaves its bucket");
     }
+
+    /// The node of the body of the one-definition group `R(A) = body`, built as `Group::new`
+    /// builds it but without its checks, so a body the check refuses is read too.
+    fn body_node(body: Expr) -> Arc<Node> {
+        let defs = vec![Def {
+            name: "R".into(),
+            params: vec!["A".into()],
+            body,
+        }];
+        let (plain, _, _) = plain(&defs);
+        let mut numbering = Numbering::default();
+        Node::of(&defs[0].body, &plain, &mut numbering)
+    }
+
+    /// `holds` on the guarantee and value type of the morphism type `body`, with `closed`
+    /// answering `answer`; also every part it asked `closed` about.
+    fn holds_asking(body: Expr, answer: bool) -> (bool, Vec<Arc<Node>>) {
+        let node = body_node(body);
+        let Shape::Morphism(l, _, v) = &node.e else {
+            panic!("a morphism type")
+        };
+        let mut asked = Vec::new();
+        let got = holds(l, v, |x| {
+            asked.push(x.clone());
+            answer
+        });
+        (got, asked)
+    }
+
+    /// `l -> v`, exact.
+    fn m(l: Expr, v: Expr) -> Expr {
+        Expr::exact(l, v)
+    }
+
+    /// `rec::holds` reads a part of the value type that names no definition only through its
+    /// `closed` callback, which the admission check makes `value_flaw` and so `shrinks`; the
+    /// D0 fix (FIX-shrinks-guarantee-param) rests on this for Codex's closed-value case
+    /// (cross-review XR-group-admit-precision-plan round 1, R1_CODEX Q2). Asked by the
+    /// coordinator after that fix landed with the claim argued from the code only (row
+    /// TEST-holds-direct).
+    ///
+    /// 1. Each value type below holds a part `(A) -> !_`, a parameter in a guarantee, at a
+    ///    place each walk of `holds` reaches: the whole value type, a tuple's part, an atom's
+    ///    payload, a union's arm, and the value type of a morphism read by step 4 of its proof.
+    ///    `holds` answers what `closed` answers, and some part it asked about is one `shrinks`
+    ///    refuses, so with `closed` = `value_flaw` it is refused.
+    /// 2. The routes that accept without asking `closed`: a class the guarantee forces, the
+    ///    guarantee written among the value type's arms (`covers`), a morphism with an empty
+    ///    guarantee (step 3), a morphism with a parameter as guarantee whose value type is
+    ///    forced, and step 4 with a forced value type. Each gives a value of `l -> v` at every
+    ///    argument, whatever `(A) -> !_` is: the group is accepted, and the member is inhabited
+    ///    at `A = empty` and at `A = int`.
+    ///
+    /// Controls (2026-11-28): `closed(x)` replaced by `true` for a part that is not recursive
+    /// fails at "alone"; `!c.recursive && closed(c)` replaced by `!c.recursive` in step 4 fails
+    /// at "step 4".
+    #[test]
+    fn holds_reads_a_part_naming_no_definition_only_through_closed() {
+        let a = || Expr::Param(0);
+        let me = || Expr::Ref(0, vec![a()]);
+        let int = || Expr::Type(Type::int());
+        let never = || Expr::Not(Box::new(Expr::Type(Type::top())));
+        let shrunk = || m(a(), never());
+        let pair = |x: Expr, y: Expr| Expr::Tuple(vec![x, y]);
+        let asked_through_closed = [
+            ("alone", shrunk()),
+            ("tuple", pair(me(), shrunk())),
+            ("atom", Expr::Atom("c".into(), vec![me(), shrunk()])),
+            ("union", Expr::Union(vec![shrunk(), pair(me(), shrunk())])),
+            ("step 4", m(me(), shrunk())),
+            ("step 4, tuple guarantee", m(pair(me(), int()), shrunk())),
+        ];
+        for (what, v) in asked_through_closed {
+            let (no, asked) = holds_asking(m(me(), v.clone()), false);
+            assert!(!no, "{what}: holds without closed");
+            assert!(
+                asked.iter().any(|x| shrinks(x, false)),
+                "{what}: no part asked that shrinks refuses"
+            );
+            let (yes, _) = holds_asking(m(me(), v), true);
+            assert!(yes, "{what}: holds when closed says so");
+        }
+        // `(empty .. _ -> (R(A), (A) -> !_))`: it names the group, so `holds` walks it, and its
+        // guarantee is empty, so step 3 reads it as inhabited without walking further.
+        let empty_guarantee = Expr::Morphism(
+            Box::new(Expr::Type(Type::empty())),
+            Box::new(Expr::Type(Type::top())),
+            Box::new(pair(me(), shrunk())),
+        );
+        let union = || Expr::Union(vec![me(), shrunk()]);
+        let accepted_without_closed = [
+            ("forced", m(pair(me(), shrunk()), shrunk())),
+            ("covers", m(union(), union())),
+            ("step 3", m(me(), pair(me(), empty_guarantee))),
+            ("morphism walked", m(me(), m(a(), me()))),
+            ("step 4, forced value type", m(me(), m(me(), me()))),
+        ];
+        for (what, body) in accepted_without_closed {
+            let (got, asked) = holds_asking(body.clone(), false);
+            assert!(got, "{what}: refused");
+            assert!(
+                asked.iter().all(|x| !shrinks(x, false)),
+                "{what}: asked closed about a part that shrinks"
+            );
+            let g = Group::new(vec![Def {
+                name: "R".into(),
+                params: vec!["A".into()],
+                body,
+            }])
+            .unwrap_or_else(|e| panic!("{what}: {}", e.message));
+            for arg in [Type::empty(), Type::int()] {
+                let t = g.instance(vec![arg.clone()]).remove(0);
+                Type::forget_emptiness();
+                assert_eq!(t.verdict(), Verdict::Inhabited, "{what} at {arg}");
+            }
+        }
+    }
 }
