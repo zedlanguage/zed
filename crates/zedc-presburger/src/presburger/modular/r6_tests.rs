@@ -498,6 +498,109 @@ fn pncx_wheel_models() {
     }
 }
 
+/// The square of the cycle on `n` vertices: vertex `i` joined to `i ± 1` and `i ± 2` modulo
+/// `n` (I6.8 of PERF-negated-chain-unsolved). Four-regular for `n >= 5`.
+fn square_graph(n: usize) -> Vec<Vec<usize>> {
+    (0..n)
+        .map(|i| vec![(i + 1) % n, (i + 2) % n, (i + n - 1) % n, (i + n - 2) % n])
+        .collect()
+}
+
+/// The coloring question of the square of the cycle on `3 n` vertices, with its vertices named
+/// in the order `perm` gives (an atom's base is its name), each vertex allowed the colors
+/// 0, 1, 2 and each edge three clauses, one for each color its two ends may not share.
+fn cycle_square_named(n: usize, perm: &[usize]) -> Coloring {
+    let v = 3 * n;
+    let info = boolean_info(v);
+    let allowed = vec![vec![(Int::ZERO, Int::from(2))]; v];
+    let mut clauses = Vec::new();
+    for (a, row) in square_graph(v).iter().enumerate() {
+        for &b in row.iter().filter(|&&b| a < b) {
+            let (a, b) = (perm[a], perm[b]);
+            for color in 0..3 {
+                let c = Int::from(color);
+                clauses.push(BTreeMap::from([
+                    (
+                        a,
+                        res_diff(&allowed[a], &[(c.clone(), c.clone())], &info[a].max_q),
+                    ),
+                    (b, res_diff(&allowed[b], &[(c.clone(), c)], &info[b].max_q)),
+                ]));
+            }
+        }
+    }
+    (info, allowed, clauses)
+}
+
+fn cycle_square_core(n: usize) -> Coloring {
+    cycle_square_named(n, &(0..3 * n).collect::<Vec<_>>())
+}
+
+/// Every square of a cycle of length divisible by 3 (from 6 up) is colored, under its own
+/// names and under a reflection with a rotation and under a stride-coprime renaming, and the
+/// point found meets every clause. Before `brooks::cycle_square` these questions had no
+/// witness: the core is four-regular, so neither `brooks::color` nor `brooks::universal`
+/// applies (I6.8, refused on main).
+#[test]
+fn pncx_cycle_square_models() {
+    for n in 2..30 {
+        let v = 3 * n;
+        let reflected: Vec<_> = (0..v).map(|i| (2 * v - 1 - i + 3) % v).collect();
+        let coprime = |s: usize| (2..=s).all(|d| s % d != 0 || v % d != 0);
+        let stride = (5..).step_by(2).find(|&s| coprime(s)).expect("a stride");
+        let strided: Vec<_> = (0..v).map(|i| (stride * i) % v).collect();
+        for perm in [(0..v).collect::<Vec<_>>(), reflected, strided] {
+            let (info, allowed, clauses) = cycle_square_named(n, &perm);
+            let point = graph_coloring_witness(&info, &allowed, &clauses)
+                .unwrap_or_else(|| panic!("the square of the cycle on {v} vertices, {perm:?}"));
+            assert!(holds_coprime_point(&point, &info, &allowed, &clauses), "{v}");
+        }
+    }
+}
+
+/// [`cycle_square_core`] as a formula, as [`pncx_prism_formulas_are_true`] writes the prism:
+/// `solve_modular` finds a point and `decide` finds it satisfiable.
+#[test]
+fn pncx_cycle_square_formulas_are_true() {
+    for n in 2..=6 {
+        let (info, allowed, clauses) = cycle_square_core(n);
+        let point = graph_coloring_witness(&info, &allowed, &clauses).expect("cycle square");
+        let xa = Atom::Sym("x".into());
+        let x = Lin::atom(xa.clone());
+        let mut model = Model::from([(xa, point.clone())]);
+        let (mut parts, mut rs) = (Vec::new(), Vec::new());
+        for (i, base) in info.iter().enumerate() {
+            let qa = Atom::Aux((2 * i) as u32);
+            let ra = Atom::Aux((2 * i + 1) as u32);
+            let q = Lin::atom(qa.clone());
+            let r = Lin::atom(ra.clone());
+            parts.push(Formula::Con(Con::eq(
+                &x,
+                &q.times(base.max_q.clone()).plus(&r),
+            )));
+            parts.push(Formula::Con(Con::ge(&r, &Lin::constant(0))));
+            parts.push(Formula::Con(Con::ge(&Lin::constant(2), &r)));
+            model.insert(qa, point.div_floor(&base.max_q));
+            model.insert(ra, point.mod_floor(&base.max_q));
+            rs.push(r);
+        }
+        for clause in clauses {
+            let literals = (clause.into_iter())
+                .map(|(i, s)| {
+                    let c = (0..3).map(Int::from).find(|c| !res_contains(&s, c));
+                    let c = c.expect("a clause's set leaves out a color");
+                    Formula::negate(Formula::Con(Con::eq(&rs[i], &Lin::constant(c))))
+                })
+                .collect();
+            parts.push(Formula::or(literals));
+        }
+        let f = Formula::and(parts);
+        assert!(f.holds(&model), "{n}: the coloring's point");
+        assert!(matches!(solve_modular(&f, false), Some(Some(_))), "{n}");
+        assert_eq!(crate::presburger::decide(&f), Ok(true), "{n}");
+    }
+}
+
 #[test]
 fn pncx_empty_pair_implication() {
     for mask in 0..512usize {
@@ -567,7 +670,8 @@ fn alias_chain(n: usize) -> (UnitUf, Vec<Atom>, Formula) {
 /// they assert: the matched pair clauses force no bound, with the shared bounds `x >= 100` or
 /// empty; the highest fixed residue reaches every lower power; and the alias chain has its
 /// unit-union-find answer, a witness, and a point found by both solvers. The graph cores are
-/// held by `pncx_bipartite_core`, `pncx_prism_models` and `pncx_wheel_models`.
+/// held by `pncx_bipartite_core`, `pncx_prism_models`, `pncx_wheel_models` and
+/// `pncx_cycle_square_models`.
 #[test]
 fn the_benchmark_inputs_have_their_answers_at_small_sizes() {
     for n in 1..=8 {

@@ -1,7 +1,8 @@
 //! The benchmarks of `r6_tests`, run by `tools/run_tests.sh --bench` and left out of its
 //! default run (TEST-bench-move-crates). The correctness tests that keep a small instance of
 //! what each checks besides the ratio are `the_benchmark_inputs_have_their_answers_at_small_sizes`,
-//! and for the graph cores `pncx_bipartite_core`, `pncx_prism_models` and `pncx_wheel_models`.
+//! and for the graph cores `pncx_bipartite_core`, `pncx_prism_models`, `pncx_wheel_models` and
+//! `pncx_cycle_square_models`.
 //!
 //! The graph-coloring benchmarks scale the coloring without the CRT that joins its witness,
 //! and measure the whole question against its coloring and its CRT (`coloring_scales`; the
@@ -88,6 +89,11 @@ fn pncx_prism_core_scale() {
 #[test]
 fn pncx_wheel_core_scale() {
     coloring_scales("a universal vertex and a bipartite remainder", wheel_core);
+}
+
+#[test]
+fn pncx_cycle_square_core_scale() {
+    coloring_scales("the square of a cycle of length 3n", cycle_square_core);
 }
 
 #[test]
