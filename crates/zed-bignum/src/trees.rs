@@ -157,7 +157,7 @@ pub fn product_mod<L: Borrow<BigUint>>(xs: &[L], m: &BigUint) -> BigUint {
 /// which is `gcd(x, Q)`, the product of the words of `S` that divide `x`, since they are
 /// pairwise coprime and `Q` holds each once. A `g` that is a word of `S` is found by a binary
 /// search; any other `g` above 1 is a product of two or more of them, found by
-/// [`dividing_words_by_nodes`] over those `g` alone. Proof that `S` holds every word that
+/// `dividing_words_by_nodes` over those `g` alone. Proof that `S` holds every word that
 /// divides an `x`: `x` divides `Z`, and `(Z mod P) mod p = Z mod p` for `p` dividing `P`.
 ///
 /// Complexity tradeoff: for `n` numbers of `N` bits in all and `k` words, with `M(b)` the cost
