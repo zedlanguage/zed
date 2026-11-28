@@ -728,7 +728,10 @@ fn rekeys_per_run_do_not_grow_with_the_tie_families() {
         assert_eq!(decide(f), Ok(expect));
         rekeys_run()
     };
-    let families: [(&str, usize, fn(usize) -> (Formula, bool), u64); 5] = [
+    // A family: its name, its size n, its system at a size with the expected answer, and the
+    // rekeys counted at n and 8n.
+    type Family = (&'static str, usize, fn(usize) -> (Formula, bool), u64);
+    let families: [Family; 5] = [
         (
             "cycle turned one way",
             500,
