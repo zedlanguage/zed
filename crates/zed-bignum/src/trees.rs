@@ -125,6 +125,180 @@ pub fn product_of_words(ps: &[u64]) -> BigUint {
     product_of(&ps.iter().map(|&p| BigUint::from(p)).collect::<Vec<_>>())
 }
 
+/// `(prod xs) mod m`, `m` above 0, `1 mod m` for no factor: [`product_of`]'s pairs, each
+/// node reduced mod `m` once it reaches `m`. Proof: `(a mod m)(b mod m) = a b (mod m)`, so
+/// every node is its subtree's product mod `m` or the product itself, below `m` either way,
+/// and the root reduced once more is the product mod `m`.
+///
+/// Complexity tradeoff: no node passes `2 bits(m)` bits before its reduction, so for `k`
+/// factors of `B` bits in all the levels cost at most [`product_of`]'s O(M(B) log k), and
+/// for a short `m` O(B) for the leaves' reductions plus O(k M(bits(m))) above them, where the
+/// whole product would be O(M(B) log k) and its gcd with `m` more. For the test whether `m`
+/// shares a prime with any of `xs`, `gcd(m, prod xs) = gcd(m, (prod xs) mod m)`
+/// (`Rat::merged`, PERF-rat-merge-normal-quadratic). Test:
+/// `products_mod_agree_with_the_product`.
+pub fn product_mod<L: Borrow<BigUint>>(xs: &[L], m: &BigUint) -> BigUint {
+    let reduce = |x: BigUint| if x < *m { x } else { rem_uint(&x, m) };
+    let mut level: Vec<BigUint> = xs.iter().map(|x| reduce(x.borrow().clone())).collect();
+    while level.len() > 1 {
+        level = (level.chunks(2))
+            .map(|c| reduce(pair(&c[0], c.get(1))))
+            .collect();
+    }
+    reduce(level.pop().unwrap_or_else(BigUint::one))
+}
+
+/// For each of `xs`, every one above 0, the indices into `ps` of the words that divide it, in
+/// increasing order; the words pairwise coprime and above 1 (distinct primes, as the listed
+/// primes of `Rat::normal`). Method: `S`, the words that divide the product `Z` of `xs` (by
+/// `Z mod P` from [`product_mod`], `P` the product of `ps`); if `S` is empty, done; else `Q`,
+/// the product of `S`, and `Q mod x` for every `x` by one [`remainders`] down the
+/// [`product_tree`] of `xs`, built only in this case; then `g = gcd(x, Q mod x)`,
+/// which is `gcd(x, Q)`, the product of the words of `S` that divide `x`, since they are
+/// pairwise coprime and `Q` holds each once. A `g` that is a word of `S` is found by a binary
+/// search; any other `g` above 1 is a product of two or more of them, found by
+/// [`dividing_words_by_nodes`] over those `g` alone. Proof that `S` holds every word that
+/// divides an `x`: `x` divides `Z`, and `(Z mod P) mod p = Z mod p` for `p` dividing `P`.
+///
+/// Complexity tradeoff: for `n` numbers of `N` bits in all and `k` words, with `M(b)` the cost
+/// of multiplying two `b`-bit numbers (O(b log b) at the sizes here, by `fast`'s FFT
+/// multiplication), step by step:
+/// 1. The words' tree and its root `P`: `log k` levels, each multiplying numbers of `64 k`
+///    bits in all, O(M(k) log k).
+/// 2. `Z mod P` by [`product_mod`]: each node is reduced once it reaches `bits(P)`, so no
+///    node passes `2 bits(P)` bits, and no node is larger than its subtree's product. A level
+///    of its pairs then holds products whose sizes sum to at most `N` bits, O(M(N)) a level
+///    since `M` is superadditive, and each reduction divides a node of at most
+///    `max(2 bits(P), b)` bits for `b` its subtree's bits, O(M(N + k)) a level; the
+///    `log n` levels cost O(M(N + k) log n), the bound of a product tree of `xs`. It is smaller
+///    in practice: nodes stop growing at `2 bits(P)`, so the upper levels are cheaper than the
+///    full tree's.
+/// 3. The remainders of `Z mod P` down the words' tree: O(M(k) log k), as step 1. When no
+///    word divides an `x`, steps 1-3 are all, and the full tree of `xs` is never built.
+/// 4. Else `S` has at most `N` words (they divide `Z` together), so `Q` costs O(M(N) log N);
+///    the [`product_tree`] of `xs`, built once, O(M(N) log n): `log n` levels, each a set of
+///    products whose sizes sum to at most `N` bits, and `M` superadditive; the one remainder
+///    tree of `Q` down it, O(M(N + bits(Q)) log n), the same levels each holding a division
+///    per node by a node of the same size.
+/// 5. The gcds, O(M(b) log b) for each `x` of `b` bits by `fast::gcd_uint`, O(M(N) log N) over
+///    all `x`; the binary searches O(n log k).
+///
+/// The choice in steps 2 and 4 (DECIDE-rat-merge-none-hybrid): building the tree of `xs`
+/// first and taking its root mod `P`, shared with step 4, took 3.9% fewer instructions at
+/// 4,096 atoms when some word divides. With none dividing, at 16,384 atoms, it took
+/// 3.751e9 / 3.981e10 instructions, ratio 10.613 (rb19), and this order 3.885e9 / 4.142e10,
+/// ratio 10.662 (rb20, 2026-11-28); this order measured 10.414 at 4,096 (rb17).
+///
+/// With every `g` one word the total is O(M(N + k) log (N + k)), the order of a product tree.
+/// That is O(n log² n) for `n` numbers and words of a bounded width, and no less: a product
+/// tree has `log n` levels, and level `i` multiplies `n / 2^i` pairs of `2^i`-word numbers at
+/// O(M(2^i)) = O(2^i log 2^i) each, O(n log n) a level and O(n log² n) over the `log n` levels.
+/// Its ratio from `n` to `8n` is then `8n log² 8n / (n log² n) = 8 (log 8n / log n)²`, 11.8
+/// from 16,384 (`8 (17/14)²`), above the 10.5 of `scaling::check_order`: the step alone (`S`,
+/// with no word dividing) measured 11.488 there (rb16, 2026-11-28), so it has no bench of its
+/// own (DECIDE-dividing-words-bench-limit: the limit is not widened); `Rat::normal`'s benches
+/// measure it with the linear work around it.
+///
+/// Remainders a node down the tree, each over the words of its parent, cost O(M(N) log N) a
+/// level, O(M(N) log N log n) in all: measured 13.10 times for 8 times the numbers and words
+/// from 16,384 (2026-11-28), so they are kept for the `g` of two or more words, whose total is
+/// at most `N` bits. Remainders of each number over all `k` words cost O(n M(N + k) log k),
+/// quadratic for `k` growing with `n` (PERF-rat-merge-normal-quadratic: 53.3 times for 8
+/// times the atoms and primes). Test: `dividing_words_agree_with_one_division_each`.
+pub fn dividing_words<L: Borrow<BigUint>>(xs: &[L], ps: &[u64]) -> Vec<Vec<usize>> {
+    let mut found = vec![Vec::new(); xs.len()];
+    if xs.is_empty() || ps.is_empty() {
+        return found;
+    }
+    // The words that divide the product `Z` of `xs`, from `Z mod P` for `P` the product of
+    // `ps`, since `(Z mod P) mod p = Z mod p` for `p` dividing `P`. `Z mod P` comes from
+    // [`product_mod`], whose nodes stay below `2 bits(P)` bits, so the case where no word
+    // divides builds no full tree of `xs` (DECIDE-rat-merge-none-hybrid).
+    let words: Vec<BigUint> = ps.iter().map(|&p| BigUint::from(p)).collect();
+    let word_levels = product_tree(&words);
+    let r = product_mod(xs, &tree_product(&words, &word_levels));
+    let all: Vec<usize> = (remainders(&r, &words, &word_levels).iter().enumerate())
+        .filter(|(_, r)| r.is_zero())
+        .map(|(i, _)| i)
+        .collect();
+    if all.is_empty() {
+        return found;
+    }
+    // Some word divides: the full tree of `xs`, built once, for the remainders of `Q`.
+    let levels = product_tree(xs);
+    let mut by_word: Vec<(u64, usize)> = all.iter().map(|&i| (ps[i], i)).collect();
+    by_word.sort_unstable();
+    let q = product_of_words(&by_word.iter().map(|&(p, _)| p).collect::<Vec<_>>());
+    let mut wide: Vec<(usize, BigUint)> = Vec::new();
+    for (i, r) in remainders(&q, xs, &levels).into_iter().enumerate() {
+        let g = fast::gcd_uint(xs[i].borrow(), &r);
+        if g.is_one() {
+            continue;
+        }
+        let one = (g.to_u64_digits().first())
+            .filter(|_| g.bits() <= 64)
+            .and_then(|w| by_word.binary_search_by_key(w, |&(p, _)| p).ok());
+        match one {
+            Some(at) => found[i] = vec![by_word[at].1],
+            None => wide.push((i, g)),
+        }
+    }
+    let gs: Vec<&BigUint> = wide.iter().map(|(_, g)| g).collect();
+    for ((i, _), is) in wide.iter().zip(dividing_words_by_nodes(&gs, ps, all)) {
+        found[*i] = is;
+    }
+    found
+}
+
+/// [`dividing_words`] for numbers whose divisors among `ps` are all among the indices `all`,
+/// by remainders a node down the [`product_tree`] of `xs`, from its root, each over the words
+/// that divide its parent (`all` at the root). Proof: a leaf divides each node above it, so a
+/// word that divides a leaf divides every node above it and is never dropped on the way down;
+/// at a leaf the remainders test the leaf itself, so the words kept there are exactly its
+/// divisors. Complexity tradeoff: at [`dividing_words`]; a node carried up without a partner
+/// is tested again below, at most `log n` times its size.
+fn dividing_words_by_nodes<L: Borrow<BigUint>>(
+    xs: &[L],
+    ps: &[u64],
+    all: Vec<usize>,
+) -> Vec<Vec<usize>> {
+    let mut found = vec![Vec::new(); xs.len()];
+    if xs.is_empty() {
+        return found;
+    }
+    let levels = product_tree(xs);
+    // A node by its level above the leaves (0 for the leaves) and its place in the level.
+    let node = |level: usize, j: usize| match level {
+        0 => xs[j].borrow(),
+        _ => &levels[level - 1][j],
+    };
+    let mut stack = vec![(levels.len(), 0usize, all)];
+    while let Some((level, j, cands)) = stack.pop() {
+        let words: Vec<BigUint> = cands.iter().map(|&i| BigUint::from(ps[i])).collect();
+        let rems = remainders(node(level, j), &words, &product_tree(&words));
+        let keep: Vec<usize> = (cands.into_iter().zip(rems))
+            .filter(|(_, r)| r.is_zero())
+            .map(|(i, _)| i)
+            .collect();
+        if keep.is_empty() {
+            continue;
+        }
+        if level == 0 {
+            found[j] = keep;
+            continue;
+        }
+        let width = match level {
+            1 => xs.len(),
+            _ => levels[level - 2].len(),
+        };
+        if 2 * j + 1 < width {
+            stack.push((level - 1, 2 * j + 1, keep.clone()));
+        }
+        stack.push((level - 1, 2 * j, keep));
+    }
+    found
+}
+
 /// `sum_i vals[i] * (P / leaves[i])`, built bottom-up along `levels`, the [`product_tree`] of
 /// `leaves`: at each internal node `v = p0 * p1`, `v_out = v0 * p1 + v1 * p0` (via
 /// `fast::mul_add_pair`); an odd node carried up keeps its value. Returns `0` for no leaf.
@@ -647,6 +821,88 @@ mod tests {
             assert_eq!(*tree_product(&wide, &levels), want);
         }
         assert!(product_of(&[big(5), big(0), big(7)]).is_zero());
+    }
+
+    /// [`product_mod`] against [`product_of`] reduced once, for every count from 0 to 40,
+    /// moduli of 1, of one word, and wider than some factors and than the whole product (no
+    /// node reduced), and a zero factor.
+    #[test]
+    fn products_mod_agree_with_the_product() {
+        let mut rng =
+            crate::seed::Rng::new(crate::seed::seed("products_mod_agree_with_the_product"));
+        for len in 0..=40usize {
+            let xs: Vec<BigUint> = (0..len)
+                .map(|i| {
+                    let ds: Vec<u32> = (0..(1 + 7 * (i % 5)))
+                        .map(|_| rng.next_u64() as u32)
+                        .collect();
+                    BigUint::from_slice(&ds)
+                })
+                .collect();
+            let p = product_of(&xs);
+            let mid: Vec<u32> = (0..20).map(|_| rng.next_u64() as u32 | 1).collect();
+            for m in [
+                big(1),
+                big(7),
+                big(rng.next_u64() | 1),
+                BigUint::from_slice(&mid),
+                &p + 1u32,
+            ] {
+                assert_eq!(product_mod(&xs, &m), &p % &m, "{len} factors mod {m}");
+            }
+        }
+        assert!(product_mod(&[big(5), big(0), big(7)], &big(11)).is_zero());
+    }
+
+    /// [`dividing_words`] against one division a pair: every count of numbers from 0 to 12
+    /// (odd counts carry a node up), the first 30 primes, some numbers products of several of
+    /// them times a wide cofactor, some 1, and words that are not prime or not coprime (4, 6,
+    /// 1), which the result must still get right.
+    #[test]
+    fn dividing_words_agree_with_one_division_each() {
+        let mut rng = crate::seed::Rng::new(crate::seed::seed(
+            "dividing_words_agree_with_one_division_each",
+        ));
+        let mut ps = zed_numtheory::first_primes(30);
+        let primes = ps.clone();
+        for len in 0..=12usize {
+            let xs: Vec<BigUint> = (0..len)
+                .map(|i| match i % 4 {
+                    0 => big(1),
+                    _ => {
+                        let ds: Vec<u32> =
+                            (0..(1 + 5 * i)).map(|_| rng.next_u64() as u32).collect();
+                        let picked = (primes.iter()).filter(|_| rng.next_u64() % 5 == 0);
+                        picked.fold(BigUint::from_slice(&ds) + 1u32, |x, &p| x * p * p)
+                    }
+                })
+                .collect();
+            for words in [&primes, &ps] {
+                let want: Vec<Vec<usize>> = (xs.iter())
+                    .map(|x| {
+                        (0..words.len())
+                            .filter(|&i| (x % words[i]).is_zero())
+                            .collect()
+                    })
+                    .collect();
+                assert_eq!(dividing_words(&xs, words), want, "{len} numbers");
+            }
+            ps = [primes.as_slice(), &[127 * 131, (1 << 61) - 1]].concat();
+        }
+        assert_eq!(dividing_words(&[big(6)], &[]), vec![Vec::<usize>::new()]);
+        // One word (by the binary search), several words (by the nodes), a composite word, a
+        // word wider than 32 bits, and none.
+        let wide = (1u64 << 61) - 1;
+        let xs = [
+            big(127 * 131 * 7),
+            big(127 * 131),
+            big(wide),
+            big(wide) * 5u32,
+            big(1),
+        ];
+        let ps = [7, 127 * 131, wide, 5, 11];
+        let want: Vec<Vec<usize>> = vec![vec![0, 1], vec![1], vec![2], vec![2, 3], vec![]];
+        assert_eq!(dividing_words(&xs, &ps), want);
     }
 
     /// [`crt_coprime`] against a scan of `0..M` for small moduli, every count from 1 to 6, and

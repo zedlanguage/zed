@@ -349,7 +349,8 @@ impl Rat {
     /// zero; the plain parts, coefficients and listed primes, are multiplied (or divided) by
     /// the path for values with no atom ([`Rat::scaled`]). An atom `q` of `big` that `small`
     /// lacks must share no prime with `small`'s plain part: checked by one gcd of each of
-    /// `small`'s coefficients with the product of those atoms; a coefficient that is `q`
+    /// `small`'s coefficients other than 1 with the product of those atoms, taken mod the
+    /// coefficient ([`trees::product_mod`]) when there are two or more; a coefficient that is `q`
     /// times a number coprime to `q`, for the one atom `q` that `small` lacks, gives `q` to the
     /// atom's exponent (so `q^e > q` builds nothing); anything else, and any listed prime of
     /// `small` beside such atoms, goes to [`Rat::normal`].
@@ -363,8 +364,11 @@ impl Rat {
     /// is kept: `big * small^(±1)` is the plain product times each atom at the summed exponent.
     ///
     /// Complexity tradeoff: one merge of the two sorted lists of atoms, O(atoms) comparisons,
-    /// plus at most one product of the lacked atoms and two gcds, O(M(n) log n) in their `n`
-    /// bits, against [`Rat::normal`]'s coprime base of every term, whose copies and asked
+    /// plus, for two or more lacked atoms, at most two products of them mod a coefficient and
+    /// two gcds, at most O(M(n) log n) in their `n` bits and O(n) for short coefficients; for
+    /// one lacked atom, at most three gcds and one exact division (the numerator and the
+    /// denominator are coprime, so only one of them can hold `q`). Against [`Rat::normal`]'s
+    /// coprime base of every term, whose copies and asked
     /// memory exceed 1 KiB on `(2^64 + 13)^(2^64)` squared (1297 bytes, 2026-11-23, Colab).
     /// What it gives up: a product whose atoms share a factor without being equal (`(a b)^e`
     /// times `(b c)^e`) still takes the coprime base. Tested by
@@ -394,25 +398,42 @@ impl Rat {
             if !small.pows.is_empty() {
                 return Ok(None);
             }
-            let q = (lacked.iter()).fold(BigUint::one(), |p, q| fast::mul(&p, q));
             // `+1` for the numerator, `-1` for the denominator, times the sign of `small`.
             let side = if small_is_b { s } else { 1 };
             for (part, sign) in [(&mut small.num, side), (&mut small.den, -side)] {
-                let g = gcd_uint(part.magnitude(), &q);
+                // A coefficient `c` of magnitude one shares no prime with any atom. Against two
+                // or more lacked atoms it may share none: `gcd(c, Q) = gcd(c, Q mod c)` for
+                // their product `Q`, taken mod `c` by pairs ([`trees::product_mod`]), O(B) for
+                // a short `c` and at most O(M(B) log k) for `k` atoms of `B` bits in all. The
+                // product multiplied in turn was O(k B) word products, 61.52 times the
+                // instructions at 8 times the atoms, and by pairs whole 12.36 times
+                // (`products_of_rats_with_n_wide_atoms_scale`, PERF-rat-merge-normal-quadratic).
+                if part.magnitude().is_one() {
+                    continue;
+                }
+                if lacked.len() > 1 {
+                    let r = trees::product_mod(&lacked, part.magnitude());
+                    match gcd_uint(part.magnitude(), &r).is_one() {
+                        true => continue,
+                        false => return Ok(None),
+                    }
+                }
+                let q: &BigUint = lacked[0];
+                let g = gcd_uint(part.magnitude(), q);
                 if g.is_one() {
                     continue;
                 }
-                if lacked.len() > 1 || g != q {
+                if g != *q {
                     return Ok(None);
                 }
                 // `part = q c'`, as `g = q` divides it; `c'` must be coprime to `q`.
-                let (rest, _) = div_rem_uint(part.magnitude(), &q);
-                if !gcd_uint(&rest, &q).is_one() {
+                let (rest, _) = div_rem_uint(part.magnitude(), q);
+                if !gcd_uint(&rest, q).is_one() {
                     return Ok(None);
                 }
                 *part = BigInt::from_biguint(part.sign(), rest);
                 let i = wide
-                    .binary_search_by(|(r, _)| r.cmp(&q))
+                    .binary_search_by(|(r, _)| r.cmp(q))
                     .expect("q is an atom of big");
                 wide[i].1 += sign;
             }
@@ -431,7 +452,10 @@ impl Rat {
     /// The normal form of `(-1)^negative * prod x^e` over the terms `(x, e, kind)`, each `x`
     /// positive (a [`Term::Prime`] a prime of a word, a [`Term::Atom`] an atom of a [`Rat`]),
     /// none zero: [`Rat::mul`], [`Rat::div`] and their kin when an operand holds wide atoms.
-    /// [`TooLarge`] when the system refuses the memory.
+    /// [`TooLarge`] when the system refuses the memory. `split` is `Some(i)` when `terms[..i]`
+    /// are the terms of one normal operand and the rest those of another: then each operand's
+    /// listed primes are tested against the other's terms only (proof at that step); `None`
+    /// tests every listed prime against every term.
     ///
     /// Method: each listed prime ([`Term::Prime`]) is its own element, with the sum of its
     /// exponents in its own terms and its valuations in the others, which it is taken out of;
@@ -459,47 +483,112 @@ impl Rat {
     /// terms' bits, the factor [`Rat::scaled`] asks for its products and reduction; not
     /// measured for the base itself (by_halves keeps its levels, at most `2N` bits each,
     /// proved at `num::coprime`'s `split`).
-    fn normal(negative: bool, terms: Vec<(BigUint, BigInt, Term)>) -> Result<Rat, TooLarge> {
+    fn normal(
+        negative: bool,
+        terms: Vec<(BigUint, BigInt, Term)>,
+        split: Option<usize>,
+    ) -> Result<Rat, TooLarge> {
         let bits: u64 = terms.iter().map(|(x, _, _)| x.bits()).sum();
         room(BigUint::from(bits), BigUint::from(bits) << 4u32)?;
-        // The listed primes, each with the sum of its exponents, first from its own terms.
+        // The listed primes, each with the sum of its exponents, first from its own terms;
+        // `own[s]` the listed primes of operand `s` (0 for the terms before `split`, 1 after;
+        // all 0 without a `split`), and `sides` the operand of each term of `rest`.
         let mut primes: BTreeMap<u64, BigInt> = BTreeMap::new();
+        let mut own: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
         let mut rest: Vec<(BigUint, BigInt, Term)> = Vec::new();
-        for (x, e, kind) in terms {
+        let mut sides: Vec<usize> = Vec::new();
+        for (i, (x, e, kind)) in terms.into_iter().enumerate() {
+            let side = usize::from(split.is_some_and(|s| i >= s));
             match kind {
                 // Unreachable: a listed prime is a word.
                 Term::Prime => {
-                    *primes
-                        .entry(x.to_u64().expect("a listed prime is a word"))
-                        .or_default() += e;
+                    let p = x.to_u64().expect("a listed prime is a word");
+                    *primes.entry(p).or_default() += e;
+                    own[side].push(p);
                 }
                 _ if x.is_one() => {}
-                _ => rest.push((x, e, kind)),
+                _ => {
+                    rest.push((x, e, kind));
+                    sides.push(side);
+                }
             }
         }
-        // Each listed prime is taken out of the other terms: one remainder tree a term over all
-        // of them, then a valuation for each that divides it.
+        // Each listed prime is taken out of the other terms: the primes that divide each term
+        // ([`trees::dividing_words`]), then a valuation for each.
         //
         // Complexity tradeoff: a listed prime is known to be prime, so it is its own element
-        // of the coprime base, and taking it out by remainders costs O(M(N) log k) for a term
-        // of `N` bits and `k` primes ([`least_root::remainders`], Bernstein's remainder tree)
-        // and a [`valuation`] for each that divides. The alternative, the listed primes among
-        // the inputs of the coprime base, cost more as their count grew on the same wide
-        // atoms: on `(a b)^(2^64)` times `(b c)^(2^64)`, `a`, `b`, `c` within 64 of
+        // of the coprime base, and finding the primes that divide each term costs
+        // O(M(N + k) log k + M(N) log N log n) for `n` terms of `N` bits in all and `k` primes
+        // (remainder trees down the terms' product tree, proved at [`trees::dividing_words`]),
+        // plus a [`valuation`] for each that divides. A remainder tree a term over all `k`
+        // primes ([`least_root::remainders`]) cost O(n M(N + k) log k): 53.3 times for 8 times
+        // the atoms and primes from 256 atoms, PERF-rat-merge-normal-quadratic, 2026-11-28
+        // (bench `products_of_rats_with_wide_atoms_and_listed_primes_scale`). The alternative,
+        // the listed primes among the inputs of the coprime base, cost more as their count grew
+        // on the same wide atoms: on `(a b)^(2^64)` times `(b c)^(2^64)`, `a`, `b`, `c` within 64 of
         // `2^(m - 1)`, the base took 4.4 ms on the two atoms alone at `m = 2^16` and 17 ms
         // with 2 listed primes; at `m = 2^19` 32 ms alone and 360 ms with 6 (2026-11-24,
         // Colab), 21 times for 8 times the bits.
         if !primes.is_empty() {
-            let ps: Vec<u64> = primes.keys().copied().collect();
-            for (x, e, _) in &mut rest {
-                let rems = least_root::remainders(x, &ps);
-                for (&p, r) in ps.iter().zip(rems) {
-                    if r != 0 {
-                        continue;
+            // The primes that test the terms of each operand: with a `split`, the other
+            // operand's listed primes only (DECIDE-rat-merge-none-hybrid, option D).
+            //
+            // Claim: for two normal operands `a` and `b`, a listed prime `p` of `a` divides no
+            // term of `a` in `rest`, so testing `a`'s primes against `b`'s terms and `b`'s
+            // against `a`'s finds every pair (prime, term) with the prime dividing the term
+            // that the full test finds, and the result is the same. Proof, step by step:
+            // 1. `rest` holds only `Term::Coef` and `Term::Atom` terms (the loop above moves
+            //    every `Term::Prime` to `primes`).
+            // 2. `a`'s `Term::Coef` terms are `|a.num|` and `|a.den|` ([`Rat::terms`]), and a
+            //    `Rat` keeps "`num` and `den` divisible by none of the `p`" (its doc).
+            // 3. `a`'s `Term::Atom` terms are its atoms `q`, and a `Rat` keeps "each [`q`]
+            //    coprime to `num`, `den` and every listed prime" (its doc); a listed prime
+            //    coprime to `q` does not divide `q`.
+            // 4. So by 1-3 no listed prime of `a` divides a term of `a` in `rest`; by symmetry
+            //    the same for `b`. A prime listed in both operands is in both `own` lists, so
+            //    it still tests the terms of each.
+            // 5. A valuation that the full test takes is of a prime dividing its term, so by
+            //    4 it is of the other operand's prime and the cross test takes it too; the
+            //    cross test takes no other. Valuations by distinct primes commute (each
+            //    divides out its own prime's full power), so each term ends the same.
+            // What maintains the invariant of 2 and 3: [`Rat::normal`] (proof in its doc
+            // above: a listed prime is taken out of every other term, so it divides no
+            // element of the coprime base), and [`Rat::from_kept_wide`] checks it. NOT PROVED
+            // here: that every other constructor of a `Rat` with listed primes keeps 2 and 3
+            // ([`Rat::merged`], [`Rat::scaled`], [`Rat::pow`], the literal readers and the
+            // struct literals in `num`); they are held to `Rat`'s documented invariants, and
+            // `listed_primes_are_tested_across_the_operands_only` shows that a `Rat` breaking
+            // 3 gives a result that is not normal under this restriction.
+            //
+            // Complexity tradeoff: the tree of [`trees::dividing_words`] runs over each
+            // operand's terms against the other's primes, never over a side's own, so a wide
+            // operand times a few atoms costs a tree over those few (bench
+            // `products_of_rats_with_wide_atoms_and_listed_primes_scale`); the n log² n tree
+            // remains when the other side has many terms (bench
+            // `products_of_rats_with_listed_primes_beside_atoms_of_the_other_scale`).
+            let cross = split.is_some();
+            let tested: [Vec<u64>; 2] = match cross {
+                false => [primes.keys().copied().collect(), Vec::new()],
+                true => [own[1].clone(), own[0].clone()],
+            };
+            for (side, ps) in tested.iter().enumerate() {
+                if ps.is_empty() {
+                    continue;
+                }
+                let at: Vec<usize> = (0..rest.len())
+                    .filter(|&i| !cross || sides[i] == side)
+                    .collect();
+                let found = {
+                    let xs: Vec<&BigUint> = at.iter().map(|&i| &rest[i].0).collect();
+                    trees::dividing_words(&xs, ps)
+                };
+                for (&i, is) in at.iter().zip(found) {
+                    let (x, e, _) = &mut rest[i];
+                    for p in is.into_iter().map(|j| ps[j]) {
+                        let (v, y) = valuation(BigInt::from(std::mem::take(x)), p);
+                        *x = y.into_parts().1;
+                        *primes.get_mut(&p).expect("a listed prime") += &*e * v;
                     }
-                    let (v, y) = valuation(BigInt::from(std::mem::take(x)), p);
-                    *x = y.into_parts().1;
-                    *primes.get_mut(&p).expect("a listed prime") += &*e * v;
                 }
             }
             rest.retain(|(x, _, _)| !x.is_one());
@@ -1865,8 +1954,9 @@ impl Rat {
                 return Ok(p);
             }
             let mut terms = self.terms(1);
+            let split = terms.len();
             terms.extend(b.terms(1));
-            return Rat::normal(self.is_negative() != b.is_negative(), terms);
+            return Rat::normal(self.is_negative() != b.is_negative(), terms, Some(split));
         }
         self.scaled(&b.num, &b.den, &b.pows, |x, y| x + y)
     }
@@ -1895,8 +1985,10 @@ impl Rat {
                 return Ok(Some(q));
             }
             let mut terms = self.terms(1);
+            let split = terms.len();
             terms.extend(b.terms(-1));
-            return Rat::normal(self.is_negative() != b.is_negative(), terms).map(Some);
+            return Rat::normal(self.is_negative() != b.is_negative(), terms, Some(split))
+                .map(Some);
         }
         self.scaled(&b.den, &b.num, &b.pows, |x, y| x - y).map(Some)
     }
@@ -3982,7 +4074,8 @@ mod tests {
     /// shares a factor with the other operand's plain part beyond its one allowed strip: equal
     /// atoms, an atom one side lacks against coprime and stripped coefficients of either sign
     /// and side, a coefficient `q^2` (declined), a listed prime beside a lacked atom
-    /// (declined), and atoms that are not nested (declined).
+    /// (declined), atoms that are not nested (declined), and two lacked atoms against coprime
+    /// coefficients and against coefficients sharing either atom (declined).
     #[test]
     fn products_without_a_coprime_base_match_the_normal_form() {
         let q = (BigInt::one() << 64u32) + 13;
@@ -4002,6 +4095,12 @@ mod tests {
             (qe.clone(), int(q.clone() * &q), false),
             (qe.clone(), power(3, 5), false),
             (qe.clone(), wide(&r, 9), false),
+            // Two lacked atoms, `q` and `r`: tested by the product mod each coefficient.
+            (qr.clone(), int(BigInt::from(-35)), true),
+            (qr.clone(), frac(BigInt::from(3), BigInt::from(77)), true),
+            (qr.clone(), int(r.clone() * 5), false),
+            (qr.clone(), frac(BigInt::from(3), q.clone() * 11), false),
+            (int(r.clone() * &q * 7), qr.clone(), false),
         ];
         for (i, (a, b, applies)) in cases.iter().enumerate() {
             for minus in [false, true] {
@@ -4009,8 +4108,10 @@ mod tests {
                 assert_eq!(fast.is_some(), *applies, "case {i}, minus {minus}");
                 let Some(fast) = fast else { continue };
                 let mut terms = a.terms(1);
+                let split = terms.len();
                 terms.extend(b.terms(if minus { -1 } else { 1 }));
-                let slow = Rat::normal(a.is_negative() != b.is_negative(), terms).unwrap();
+                let slow =
+                    Rat::normal(a.is_negative() != b.is_negative(), terms, Some(split)).unwrap();
                 assert_eq!(
                     format!("{fast:?}"),
                     format!("{slow:?}"),
@@ -4018,6 +4119,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// [`Rat::normal`] tests each operand's listed primes against the other operand's terms
+    /// only (DECIDE-rat-merge-none-hybrid, option D). Normal operands, with the listed prime
+    /// `p` of `a` dividing an atom of `b`, and in the quotient too: the cross test gives what
+    /// the full test (`split` `None`) gives, and a normal `Rat`. Control: `a` built by hand and
+    /// not normal, its atom `p w` divisible by its own listed prime `p`; the full test takes
+    /// `p` out of the atom, the cross test cannot, so the two differ and the cross result is
+    /// not normal. This shows that the restriction rests on the invariant that a normal
+    /// `Rat`'s own atoms and coefficients are coprime to its own listed primes; with the full
+    /// test in the cross branch the control fails.
+    #[test]
+    fn listed_primes_are_tested_across_the_operands_only() {
+        let p = 1_000_003u64;
+        assert!(is_prime(p));
+        let e = BigUint::from(1u64 << 40);
+        let wide = |x: &BigUint| Rat::int(BigInt::from(x.clone())).pow(&e).unwrap();
+        // Atoms as the kernel makes them (`2^70 + 3` is 13 times one).
+        let atom = |x: BigUint| wide(&x).wide()[0].0.clone();
+        let w = atom((BigUint::one() << 64u32) + 13u32);
+        let v = atom((BigUint::one() << 70u32) + 3u32);
+        assert!((&v % p != BigUint::zero()) && (&w % p != BigUint::zero()));
+        let is_normal = |r: &Rat| {
+            let (n, d, pows) = r.kept();
+            Rat::from_kept_wide(n.clone(), d.clone(), pows.to_vec(), r.wide().to_vec()).is_some()
+        };
+        let both = |a: &Rat, b: &Rat, s: i32| {
+            let mut terms = a.terms(1);
+            let split = terms.len();
+            terms.extend(b.terms(s));
+            let negative = a.is_negative() != b.is_negative();
+            let cross = Rat::normal(negative, terms.clone(), Some(split)).unwrap();
+            let full = Rat::normal(negative, terms, None).unwrap();
+            (cross, full)
+        };
+        let held = |pows: Vec<(u64, BigInt)>, wide: Vec<(BigUint, BigInt)>| Rat {
+            num: BigInt::one(),
+            den: BigInt::one(),
+            pows: pows.into(),
+            wide: wide.into(),
+            ten: None,
+        };
+        let a = held(
+            vec![(p, BigInt::one())],
+            vec![(w.clone(), BigInt::from(e.clone()))],
+        );
+        // Exponent 2, so `p` stays in the quotients too: `p^(1 ∓ 2)` and `p^(2 - 1)`.
+        let b = held(Vec::new(), vec![(BigUint::from(p) * &v, BigInt::from(2))]);
+        assert!(is_normal(&a) && is_normal(&b));
+        assert_eq!((a.pows.len(), a.wide.len(), b.pows.len()), (1, 1, 0));
+        for (s, what) in [(1, "product"), (-1, "quotient")] {
+            for (x, y) in [(&a, &b), (&b, &a)] {
+                let (cross, full) = both(x, y, s);
+                assert_eq!(format!("{cross:?}"), format!("{full:?}"), "{what}");
+                assert!(is_normal(&cross), "{what}: {cross:?}");
+                assert_eq!(cross.pows.len(), 1, "{what}: p taken out of p v");
+                assert_eq!(cross.wide.len(), 2, "{what}: atoms w and v");
+            }
+        }
+        assert_eq!(
+            format!("{:?}", a.mul(&b).unwrap()),
+            format!("{:?}", both(&a, &b, 1).0)
+        );
+        // The control: not normal, so the cross test misses `p` in `p w`.
+        let bad = held(
+            vec![(p, BigInt::one())],
+            vec![(BigUint::from(p) * &w, BigInt::from(e.clone()))],
+        );
+        assert!(!is_normal(&bad));
+        let (cross, full) = both(&bad, &wide(&v), 1);
+        assert!(is_normal(&full), "{full:?}");
+        assert_ne!(format!("{cross:?}"), format!("{full:?}"));
+        assert!(!is_normal(&cross), "{cross:?}");
     }
 
     /// [`sqrt_rem_uint`] against num-bigint's `sqrt`: random values of every width from 1 to

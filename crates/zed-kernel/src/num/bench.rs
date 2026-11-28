@@ -646,3 +646,250 @@ fn rounding_to_a_scale_scales() {
         },
     );
 }
+
+/// `n` wide atoms of a valid [`Rat`] (PERF-rat-merge-normal-quadratic): each the product of two
+/// distinct primes just below 2^62, so about 124 bits, no prime below 2^8, no perfect power,
+/// and pairwise coprime, as the invariants of [`Rat`] ask; sorted.
+fn coprime_wide_atoms(n: usize) -> Vec<BigUint> {
+    let mut ps = Vec::with_capacity(2 * n);
+    let mut p = (1u64 << 62) - 1;
+    while ps.len() < 2 * n {
+        if zed_numtheory::is_prime(p) {
+            ps.push(p);
+        }
+        p -= 2;
+    }
+    let mut qs: Vec<BigUint> = (ps.chunks(2)).map(|c| BigUint::from(c[0]) * c[1]).collect();
+    qs.sort();
+    qs
+}
+
+/// PERF-rat-merge-normal-quadratic (XR-KEPT-form-kernel-plan D11): the product of two
+/// [`Rat`]s with `n` wide atoms, by the path without a coprime base ([`Rat::merged`]: `b`'s
+/// atoms are every second atom of `a`, so half of `a`'s are lacked; with `b`'s coefficient 1,
+/// and 7, which is tested against the product of the lacked atoms) and by the coprime base
+/// ([`Rat::normal`]: `b` holds one atom of `a` and one new one, so neither list holds the
+/// other). Before the fix the first was 61.52 at 8n and the second 12.36 (2026-11-28,
+/// local): the lacked atoms were multiplied in turn, then by pairs in full.
+#[test]
+fn products_of_rats_with_n_wide_atoms_scale() {
+    let n = 4096;
+    let rat = |pows: Vec<(u64, BigInt)>, wide: Vec<(BigUint, BigInt)>| Rat {
+        num: BigInt::one(),
+        den: BigInt::one(),
+        pows: pows.into(),
+        wide: wide.into(),
+        ten: None,
+    };
+    let inputs = crate::scaling::inputs(n, |m| {
+        let qs = coprime_wide_atoms(m + 1);
+        let a: Vec<(BigUint, BigInt)> = qs[..m]
+            .iter()
+            .map(|q| (q.clone(), BigInt::from(2)))
+            .collect();
+        let half = a
+            .iter()
+            .step_by(2)
+            .map(|(q, _)| (q.clone(), BigInt::from(3)))
+            .collect();
+        let other = vec![
+            (qs[0].clone(), BigInt::from(3)),
+            (qs[m].clone(), BigInt::from(5)),
+        ];
+        (
+            rat(Vec::new(), a),
+            rat(Vec::new(), half),
+            rat(Vec::new(), other),
+        )
+    });
+    crate::scaling::check_order(
+        "Rat::merged: n wide atoms times every second one",
+        n,
+        1,
+        |m| {
+            let (a, half, _) = &inputs[&m];
+            let p = std::hint::black_box(a)
+                .mul(std::hint::black_box(half))
+                .unwrap();
+            assert_eq!(p.wide.len(), m);
+        },
+    );
+    crate::scaling::check_order(
+        "Rat::merged: n wide atoms times 7 and every second",
+        n,
+        1,
+        |m| {
+            let (a, half, _) = &inputs[&m];
+            let seven = Rat {
+                num: BigInt::from(7),
+                ..half.clone()
+            };
+            let p = std::hint::black_box(a)
+                .mul(std::hint::black_box(&seven))
+                .unwrap();
+            assert_eq!((p.wide.len(), p.num.clone()), (m, BigInt::from(7)));
+        },
+    );
+    crate::scaling::check_order("Rat::normal: n wide atoms times two, one new", n, 1, |m| {
+        let (a, _, other) = &inputs[&m];
+        let p = std::hint::black_box(a)
+            .mul(std::hint::black_box(other))
+            .unwrap();
+        assert_eq!(p.wide.len(), m + 1);
+    });
+}
+
+/// PERF-rat-merge-normal-quadratic: [`Rat::normal`] on `n` wide atoms and `n / 2` listed
+/// primes times one atom of them and one new one. Before the fix each wide term took its
+/// remainders by all the listed primes (`least_root::remainders`, one product tree of the
+/// primes a term): 53.33 at 8n from 256 atoms (2026-11-28), and at 4,096 atoms it did not
+/// finish in 60 s beside the benches above. Then [`trees::dividing_words`] over all the
+/// terms, with no word dividing: `Z mod W` by `trees::product_mod`, a product tree's cost,
+/// O(n log² n) (proof at [`trees::dividing_words`]), whose own ratio from `n` to `8n` is
+/// `8 (log 8n / log n)²`, 12.5 from 4,096 and 11.8 from 16,384: measured 10.414 from 4,096
+/// (rb17) and 10.662 from 16,384 (rb20, 2026-11-28). So `n` is 4,096, as
+/// DECIDE-dividing-words-bench-limit kept it; the limit 10.5 is not widened. Now
+/// [`Rat::normal`] tests `a`'s primes against `b`'s terms only (DECIDE-rat-merge-none-hybrid,
+/// option D), two atoms here, and this case measured 10.394 from 4,096 (rb24, 2026-11-28);
+/// the tree over `n` terms is measured by
+/// [`products_of_rats_with_listed_primes_beside_atoms_of_the_other_scale`].
+#[test]
+fn products_of_rats_with_wide_atoms_and_listed_primes_scale() {
+    let n = 4096;
+    let inputs = crate::scaling::inputs(n, |m| {
+        let qs = coprime_wide_atoms(m + 1);
+        let rat = |pows: Vec<(u64, BigInt)>, wide: Vec<(BigUint, BigInt)>| Rat {
+            num: BigInt::one(),
+            den: BigInt::one(),
+            pows: pows.into(),
+            wide: wide.into(),
+            ten: None,
+        };
+        let a = qs[..m]
+            .iter()
+            .map(|q| (q.clone(), BigInt::from(2)))
+            .collect();
+        let primes = (zed_numtheory::first_primes(m / 2).into_iter())
+            .map(|p| (p, BigInt::one()))
+            .collect();
+        let other = vec![
+            (qs[0].clone(), BigInt::from(3)),
+            (qs[m].clone(), BigInt::from(5)),
+        ];
+        (rat(primes, a), rat(Vec::new(), other))
+    });
+    crate::scaling::check_order(
+        "Rat::normal: n wide atoms and n/2 primes times two",
+        n,
+        1,
+        |m| {
+            let (a, other) = &inputs[&m];
+            let p = std::hint::black_box(a)
+                .mul(std::hint::black_box(other))
+                .unwrap();
+            assert_eq!((p.wide.len(), p.pows.len()), (m + 1, m / 2));
+        },
+    );
+}
+
+/// PERF-rat-merge-normal-quadratic: the descent of [`trees::dividing_words`] in
+/// [`Rat::normal`]: `a`'s `n / 2` listed primes, just above 2^32, each divides one of `b`'s
+/// `n / 2` atoms, that prime times a distinct prime just below 2^61 (no prime below 2^8, no
+/// perfect power, pairwise coprime). Each such atom leaves its prime below 2^61, a word, so
+/// the product has `n` listed primes and `n` atoms. The size: the cost is a product tree's,
+/// O(n log² n) (proof at [`trees::dividing_words`]), whose own ratio from `n` to `8n` is
+/// `8 (log 8n / log n)²` in the limit: 12.5 from 4,096 (`8 (15/12)²`), where this case
+/// measured 11.205 with the linear work around the trees (2026-11-28), and 11.8 from 16,384
+/// (`8 (17/14)²`), where the trees alone (`dividing_words` on these numbers and primes, no
+/// `Rat`) measured 10.900 (2026-11-28). So `n` is 16,384, in a test of its own for the
+/// 20 s cap; the 10.5 limit is not widened (DECIDE-dividing-words-bench-limit). This case
+/// measured 10.313 from 16,384 with `dividing_words` building the tree of the terms only
+/// when some word divides (rb20, DECIDE-rat-merge-none-hybrid), and 10.216 with
+/// [`Rat::normal`] testing each operand's primes against the other's terms only (rb24,
+/// option D; all of `b`'s atoms are tested here either way).
+#[test]
+fn products_of_rats_with_listed_primes_dividing_atoms_scale() {
+    let n = 16384;
+    let primes_from = |mut p: u64, step: i64, count: usize| {
+        let mut ps = Vec::with_capacity(count);
+        while ps.len() < count {
+            if zed_numtheory::is_prime(p) {
+                ps.push(p);
+            }
+            p = p.wrapping_add_signed(step);
+        }
+        ps
+    };
+    let inputs = crate::scaling::inputs(n, |m| {
+        let rat = |pows: Vec<(u64, BigInt)>, wide: Vec<(BigUint, BigInt)>| Rat {
+            num: BigInt::one(),
+            den: BigInt::one(),
+            pows: pows.into(),
+            wide: wide.into(),
+            ten: None,
+        };
+        let a = (coprime_wide_atoms(m).into_iter())
+            .map(|q| (q, BigInt::from(2)))
+            .collect();
+        let listed = primes_from((1 << 32) + 1, 2, m / 2);
+        let mut b: Vec<(BigUint, BigInt)> = (listed.iter())
+            .zip(primes_from((1 << 61) - 1, -2, m / 2))
+            .map(|(&p, q)| (BigUint::from(p) * q, BigInt::one()))
+            .collect();
+        b.sort();
+        let pows = listed.into_iter().map(|p| (p, BigInt::one())).collect();
+        (rat(pows, a), rat(Vec::new(), b))
+    });
+    crate::scaling::check_order(
+        "Rat::normal: n wide atoms and n/2 primes times n/2 atoms they divide",
+        n,
+        1,
+        |m| {
+            let (a, b) = &inputs[&m];
+            let p = std::hint::black_box(a)
+                .mul(std::hint::black_box(b))
+                .unwrap();
+            assert_eq!((p.wide.len(), p.pows.len()), (m, m));
+        },
+    );
+}
+
+/// DECIDE-rat-merge-none-hybrid, option D: [`Rat::normal`] with `a`'s `n / 2` listed primes
+/// and one atom times `b`'s `n` atoms (that atom among them), none divisible by a listed
+/// prime, so the test of `a`'s primes against `b`'s terms runs [`trees::dividing_words`]
+/// over `n` terms with no word dividing: `Z mod W` by `trees::product_mod`, O(n log² n)
+/// (proof at [`trees::dividing_words`]), ratio bound `8 (log 8n / log n)²`, 12.5 from 4,096.
+/// `n` is 4,096 by the rule of [`products_of_rats_with_wide_atoms_and_listed_primes_scale`];
+/// measured 10.412 from 4,096 (rb24, 2026-11-28).
+#[test]
+fn products_of_rats_with_listed_primes_beside_atoms_of_the_other_scale() {
+    let n = 4096;
+    let inputs = crate::scaling::inputs(n, |m| {
+        let qs = coprime_wide_atoms(m);
+        let rat = |pows: Vec<(u64, BigInt)>, wide: Vec<(BigUint, BigInt)>| Rat {
+            num: BigInt::one(),
+            den: BigInt::one(),
+            pows: pows.into(),
+            wide: wide.into(),
+            ten: None,
+        };
+        let primes = (zed_numtheory::first_primes(m / 2).into_iter())
+            .map(|p| (p, BigInt::one()))
+            .collect();
+        let a = rat(primes, vec![(qs[0].clone(), BigInt::from(3))]);
+        let b = qs.iter().map(|q| (q.clone(), BigInt::from(2))).collect();
+        (a, rat(Vec::new(), b))
+    });
+    crate::scaling::check_order(
+        "Rat::normal: n/2 primes and one atom times n atoms",
+        n,
+        1,
+        |m| {
+            let (a, b) = &inputs[&m];
+            let p = std::hint::black_box(a)
+                .mul(std::hint::black_box(b))
+                .unwrap();
+            assert_eq!((p.wide.len(), p.pows.len()), (m, m / 2));
+        },
+    );
+}
