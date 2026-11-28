@@ -247,3 +247,29 @@ fn a_short_chain_of_bit_ands_is_proved() {
         assert!(matches!(e, Entailment::Proved(_)), "k = {k}: {e}");
     }
 }
+
+/// Row PERF-colored-second-pass-skip: the chain of `bench::rung2` at 1 to 24 links, with the
+/// second coloring of `Renamed::colored` run on every formula (`SECOND_COLORING_CHECKED`),
+/// which asserts that it gives the first's colors wherever the first gives every atom a color
+/// of its own, so skipping it there changes no coloring. The chain is the case the second
+/// coloring was added for (FAIL-rung2-bit-ands-regress-eea76fee4): its first coloring ties
+/// `x0` with `x1`, so some first colorings must tie, and those keep the second coloring.
+#[test]
+fn skipping_the_second_coloring_changes_no_coloring_of_the_chain() {
+    use zedc::store::presburger::{FIRST_COLORINGS, SECOND_COLORING_CHECKED};
+    SECOND_COLORING_CHECKED.set(true);
+    FIRST_COLORINGS.set((0, 0));
+    for k in 1..=24 {
+        let names: Vec<Arc<str>> = (0..=k).map(|i| Arc::from(format!("x{i}"))).collect();
+        let (p, g) = (signs(k), chain(k));
+        let rs = relations(&[&p, &g], &names, true).expect("in the domain");
+        let e = entails(&rs[0], &rs[1]);
+        assert!(matches!(e, Entailment::Proved(_)), "k = {k}: {e}");
+    }
+    let (discrete, tied) = FIRST_COLORINGS.get();
+    SECOND_COLORING_CHECKED.set(false);
+    assert!(
+        tied > 0,
+        "no first coloring of the chain tied two atoms ({discrete} discrete)"
+    );
+}

@@ -66,6 +66,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use zed_graph::UnionFind;
+use zed_kernel::digest::TextMap;
 use zedc_int::int::{Int, IntRange, meet_range, range_is_empty, range_meet, row_range};
 use zedc_lattice::interval::{End, IntervalSet, Num};
 use zedc_lattice::lattice::{Congruence, Lattice};
@@ -765,17 +766,25 @@ impl Conflict {
 // 2^d branches, so the room ran out (654 cuts at d = 180 with the cuts alone) and the question
 // went to the solver, 2.49M units at d = 180 and past the allowance of `shared_cells` at d =
 // 1,440 (BENCH-deep-small-choice: 11.0 times the instructions at 8 times the depth). Used: the
-// ends of each atom kept for each branch in a persistent map (`imbl::OrdMap`, copied in O(1)
-// where a decision is made), O(log a) a row for a atoms, and CBJ's conflict sets, held as
-// tips (a join moves the smaller set into the larger, O(s log p) for s tips moved, p decisions
-// on the path). On `heavy` (L_i the body/outer decision of level i, Y_i its `z <= 0 || y >= 0`,
+// ends of each atom kept in one map with an undo trail (a branch taken from its decision puts
+// back the entries made since it), O(1) expected a row and O(1) amortized to undo it, and
+// CBJ's conflict sets, held as tips (a join moves the smaller set into the larger, O(s log p)
+// for s tips moved, p decisions on the path). The ends were first kept for each branch in a
+// persistent map (`imbl::OrdMap`, copied in O(1) where a decision is made, O(log a) a row for
+// a atoms), but a row taken after a copy copied each shared node on its path, up to 64
+// entries with their integers, and dropping the copies cost as much again: on
+// `l01_39_scope_relations::families::bench::unary_arms_scale` (n = 1536, main e2e01f05f) that
+// was 627 of `quick_search`'s 1,272 samples, and the search was 2.9% more instructions
+// than before it (PERF-quick-search-unary-arms). The trail reaches the same ends at every
+// row: a branch's map, after the undo, is the map at its decision, which is the copy it
+// was given, and the second branch of `t != 0` then takes the entry it was cut by. On `heavy` (L_i the body/outer decision of level i, Y_i its `z <= 0 || y >= 0`,
 // S_i its small/deep): the small disjunct of S_i is cut at its first rows, `w >= i` against
 // `w <= -1` or `20 <= x` against `x <= 10` of S_(i-1), conflict {S_i} or {S_i, S_(i-1)}; the
 // outer disjunct of L_(i+1) is cut by `100 <= x` against `x <= 10` of S_i, conflict
 // {L_(i+1), S_i}; so a failed level i+1 hands up {S_i} (S_(i+1) left with its `up` L_(i+1),
 // then L_(i+1) left with its `up` S_i), the jump passing over Y_(i+1), deeper than L_(i+1) and
 // in no conflict. That is O(1) branches a level, each O(1) rows past the one descent, and
-// conflicts of at most 2 tips: O(d log a) in all, and the leaf of the point (outer_0 and
+// conflicts of at most 2 tips: O(d) expected in all, and the leaf of the point (outer_0 and
 // `100 <= x <= 200`) has O(1) rows (COMPLEXITY.md row BENCH-deep-small-choice).
 //
 // Proof that a backjump never passes over a branch with a point (PROOF-quick-search-backjump-
@@ -847,9 +856,16 @@ fn quick_search(
     // The ends of an atom that the rows of one atom of a branch give, met, with the decision
     // that holds the row that gave each end.
     type Held = (Ends, Option<usize>, Option<usize>);
-    type Bounds = imbl::OrdMap<Atom, Held>;
-    // A branch: the rows taken, the parts still to take, and the ends of its rows of one atom.
-    type Branch<'a> = (List<Con>, List<Item<'a>>, Bounds);
+    // The ends of the branch being run, one map for the whole search: a branch taken from its
+    // decision first undoes the entries made since the decision ([`Trail`]), so the map is
+    // then the one the branch would have had copied there.
+    type Bounds = TextMap<Atom, Held>;
+    // Each entry made in [`Bounds`], with the atom's entry before it (none where it had none),
+    // in the order made.
+    type Trail = Vec<(Atom, Option<Held>)>;
+    // A branch: the rows taken, the parts still to take, the length of the trail where its
+    // decision was made, and the entry its first row makes (the second branch of `t != 0`).
+    type Branch<'a> = (List<Con>, List<Item<'a>>, usize, Option<(Atom, Held)>);
     // A decision of the path: the disjuncts still to try (the next last), each as the branch
     // was where the decision was made with the disjunct to take; the conflicts of those tried
     // (`conf-set`); and the decision that holds the disjunction.
@@ -861,10 +877,36 @@ fn quick_search(
     fn push<T>(l: &List<T>, x: T) -> List<T> {
         Some(Rc::new(Node(x, l.clone())))
     }
-    // Takes the row `c`, held by the decision `at`, into `bounds`: the conflict where the
-    // branch then has no point, as a row of no atom is false or the ends of one atom meet in
-    // a range with no integer.
-    fn bound(bounds: &mut Bounds, c: &Con, at: Option<usize>) -> Result<(), Conflict> {
+    // Takes the row `c`, held by the decision `at`, into `bounds`, each entry made recorded in
+    // `trail`: the conflict where the branch then has no point, as a row of no atom is false
+    // or the ends of one atom meet in a range with no integer.
+    fn bound(
+        bounds: &mut Bounds,
+        trail: &mut Trail,
+        c: &Con,
+        at: Option<usize>,
+    ) -> Result<(), Conflict> {
+        if let Some((a, held)) = bounded(bounds, c, at)? {
+            let before = bounds.insert(a.clone(), held);
+            trail.push((a, before));
+        }
+        Ok(())
+    }
+    // Puts back the entries of `bounds` made after the first `mark` of `trail`, latest first.
+    fn undo(bounds: &mut Bounds, trail: &mut Trail, mark: usize) {
+        for (a, before) in trail.drain(mark..).rev() {
+            match before {
+                Some(held) => bounds.insert(a, held),
+                None => bounds.remove(&a),
+            };
+        }
+    }
+    // The entry that [`bound`] makes for `c` in `bounds`, if any, or its conflict.
+    fn bounded(
+        bounds: &Bounds,
+        c: &Con,
+        at: Option<usize>,
+    ) -> Result<Option<(Atom, Held)>, Conflict> {
         match super::slack::unary_bound(c) {
             Some((_, _, true)) => Err(Conflict::of(&[at])),
             Some((Some(a), (lo, hi), false)) => {
@@ -893,10 +935,9 @@ fn quick_search(
                 if range_is_empty(&ends) {
                     return Err(Conflict::of(&[l_at, h_at]));
                 }
-                bounds.insert(a, (ends, l_at, h_at));
-                Ok(())
+                Ok(Some((a, (ends, l_at, h_at))))
             }
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
     // Whether `h`, with sign `pos`, is one row that makes no branch: a constraint, under any
@@ -918,7 +959,7 @@ fn quick_search(
         }
     }
     fn drop_frame(frame: Frame) {
-        for (r, t, _) in frame.alts {
+        for (r, t, _, _) in frame.alts {
             unwind(r);
             unwind(t);
         }
@@ -928,12 +969,22 @@ fn quick_search(
         start = push(&start, (g, true, None));
     }
     let mut path: Vec<Frame> = Vec::new();
-    let mut next: Option<Branch> = Some((None, start, Bounds::new()));
+    let mut next: Option<Branch> = Some((None, start, 0, None));
+    let mut bounds = Bounds::default();
+    let mut trail = Trail::new();
     let mut read = 0u64;
     let mut charged = 0u64;
     // Whether a branch reached its leaf and gave no point there: then no proof of no point.
     let mut leaf_without_point = false;
-    while let Some((mut rows, mut todo, mut bounds)) = next.take() {
+    while let Some((mut rows, mut todo, mark, first)) = next.take() {
+        // The frames on the path were made in order along the trail, and those past the one
+        // this branch comes from are dropped, so `mark` is at most the trail's length and the
+        // entries past it are those of the branches tried since its decision.
+        undo(&mut bounds, &mut trail, mark);
+        if let Some((a, held)) = first {
+            let before = bounds.insert(a.clone(), held);
+            trail.push((a, before));
+        }
         // The rows this branch took since it was taken from its decision, charged where it is
         // cut.
         let mut took = 0u64;
@@ -952,16 +1003,18 @@ fn quick_search(
                                 read += 1;
                                 let d = path.len();
                                 let other = negated(c, &Int::from(-1));
-                                let mut theirs = bounds.clone();
                                 let mut frame = Frame {
                                     alts: Vec::new(),
                                     conflict: Conflict::default(),
                                     up: at,
                                 };
-                                match bound(&mut theirs, &other, Some(d)) {
-                                    Ok(()) => {
-                                        frame.alts.push((push(&rows, other), todo.clone(), theirs))
-                                    }
+                                match bounded(&bounds, &other, Some(d)) {
+                                    Ok(entry) => frame.alts.push((
+                                        push(&rows, other),
+                                        todo.clone(),
+                                        trail.len(),
+                                        entry,
+                                    )),
                                     // Already failed: its conflict is the decision's first.
                                     Err(k) => frame.conflict = k,
                                 }
@@ -970,7 +1023,7 @@ fn quick_search(
                             }
                         };
                         took += 1;
-                        let held = bound(&mut bounds, &row, at);
+                        let held = bound(&mut bounds, &mut trail, &row, at);
                         rows = push(&rows, row);
                         if let Err(k) = held {
                             read += took;
@@ -1000,7 +1053,8 @@ fn quick_search(
                                 alts.push((
                                     rows.clone(),
                                     push(&todo, (h, pos, Some(d))),
-                                    bounds.clone(),
+                                    trail.len(),
+                                    None,
                                 ));
                             }
                             path.push(Frame {
@@ -1059,7 +1113,6 @@ fn quick_search(
         };
         unwind(rows);
         unwind(todo);
-        drop(bounds);
         let Some(mut failed) = failed else {
             work.read(read - charged)?;
             path.into_iter().for_each(drop_frame);

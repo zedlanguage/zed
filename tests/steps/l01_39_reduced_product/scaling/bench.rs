@@ -12,8 +12,9 @@ fn on_big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 #[test]
 fn narrowing_by_a_conjunction_of_disjunctions_scales() {
     let s = ints(&["x".into(), "y".into()]);
-    scaling::check("a conjunction of disjunctions of linear tests", 128, |k| {
-        s.assume(&clauses(k), true, &Premises::new());
+    let what = "a conjunction of disjunctions of linear tests";
+    scaling::check_inputs(what, 1000, clauses, |c| {
+        s.assume(c, true, &Premises::new());
     });
 }
 
@@ -68,32 +69,40 @@ fn tests_read_through_the_functions_they_call_scale() {
     });
 }
 
+// A test projects the names it is linked to, not the whole relation: the scope, the
+// conjunction and the list of tests are built before the timing. The three checks are three
+// tests so each stays under the 20 s a piece (at 8n they took 1.9, 12.4 and 11.2 s together
+// in one test of 31 s).
+const NAMES_APART_N: usize = 1000;
+
+fn names_apart_conjunction(what: &str, or: bool) {
+    let make = |k| apart_conjunction(k, or);
+    scaling::check_inputs(what, NAMES_APART_N, make, |(s, t)| {
+        s.assume(t, true, &Premises::new());
+    });
+}
+
 #[test]
-fn tests_on_names_apart_narrow_in_time_near_their_number() {
-    // A test projects the names it is linked to, not the whole relation: the scope, the
-    // conjunction and the list of tests are built before the timing.
-    let n = 50;
-    for or in [false, true] {
-        let built = scaling::inputs(n, |k| apart_conjunction(k, or));
-        let what = if or {
-            "a conjunction of k disjunctions on names apart"
-        } else {
-            "a conjunction of k tests on names apart"
-        };
-        scaling::check(what, n, |k| {
-            let (s, t) = &built[&k];
-            s.assume(t, true, &Premises::new());
-        });
-    }
-    let one_by_one = scaling::inputs(n, |k| {
+fn tests_on_names_apart_narrow_in_time_near_their_number_conjunction() {
+    names_apart_conjunction("a conjunction of k tests on names apart", false);
+}
+
+#[test]
+fn tests_on_names_apart_narrow_in_time_near_their_number_disjunctions() {
+    names_apart_conjunction("a conjunction of k disjunctions on names apart", true);
+}
+
+#[test]
+fn tests_on_names_apart_narrow_in_time_near_their_number_one_by_one() {
+    let one_by_one = |k| {
         let (names, tests) = apart(k, true);
         (ints(&names), tests)
-    });
-    scaling::check(
+    };
+    scaling::check_inputs(
         "k disjunctions on names apart, assumed one by one",
-        n,
-        |k| {
-            let (s, tests) = &one_by_one[&k];
+        NAMES_APART_N,
+        one_by_one,
+        |(s, tests)| {
             let p = Premises::new();
             tests.iter().fold(s.clone(), |s, t| s.assume(t, true, &p));
         },
@@ -122,9 +131,8 @@ fn many_reductions_under_exact_scale() {
     // the k reductions cost about k, for constraints on names apart and for one group linked
     // in a chain. The scopes and constraints are built before the timing.
     for (what, family) in EXACT_FAMILIES {
-        let built = scaling::inputs(256, |k| (exact_within(k + 1), family(k)));
-        scaling::check(what, 256, |k| {
-            let (s, cs) = &built[&k];
+        let make = |k| (exact_within(k + 1), family(k));
+        scaling::check_inputs(what, 1000, make, |(s, cs)| {
             assert!(!reduced_one_by_one(s, cs).bottom);
         });
     }
@@ -156,12 +164,12 @@ fn tests_among_the_hubs_of_many_stars_narrow_an_eager_scope_in_linear_time() {
     // the size (item NARROW-eager-scope). The stars of one class, the same conjuncts but for
     // the leaf, are now projected again only when the class's bound on its leaf changes
     // (`Scope::leaf_bound_stays`).
-    let built = scaling::inputs(128, stars_of_two_hubs);
-    scaling::check(
+    scaling::check_inputs(
         "k tests among the hubs of k stars of two hubs, in an eager scope",
-        128,
-        |k| {
-            narrow_hubs(&built[&k], k);
+        1000,
+        |k| (stars_of_two_hubs(k), k),
+        |(s, k)| {
+            narrow_hubs(s, *k);
         },
     );
 }
@@ -254,15 +262,15 @@ fn a_lazy_scope_settles_the_hubs_of_a_class_of_stars_in_linear_time() {
     // a star moves no hub that the hubs' own block does not, so the leaves stay stale until
     // read (item NARROW-lazy-settle). Projecting one star of each class, `k` projections per
     // test, took 73.3 times the bytes for 8 times the size (negative control, not committed).
-    let inputs = scaling::inputs(128, |k| {
+    let make = |k| {
         let (start, tests) = a_class_of_stars(k);
         (start.lazy(), tests)
-    });
-    scaling::check(
+    };
+    scaling::check_inputs(
         "k tests among the hubs of a class of k stars, lazy",
-        128,
-        |k| {
-            let (start, tests) = &inputs[&k];
+        1000,
+        make,
+        |(start, tests)| {
             let p = Premises::new();
             tests
                 .iter()

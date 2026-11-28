@@ -475,7 +475,11 @@ mod switchover {
     /// `decide` and `satisfiable` are equal, and the default path gives the answer of the side
     /// it takes; its projection is the join's exact sets on both sides, past the limit by the
     /// solver with the exact cover (PRES-project-exact-solver; before, `Refusal::Work`), and
-    /// the time of each side's projection is printed (A96).
+    /// the time of each side's projection is printed (A96). The projection of the sparse family
+    /// at k = 2, one equation over two atoms, is answered by module `equation` of row sums with
+    /// no join run, so it leaves no plan in `JOINED` (bb3c40f85,
+    /// PERF-cover-union-of-classes-listed); every other case still must leave one
+    /// (FAIL-switchover-bench-no-plan).
     #[test]
     fn each_side_of_the_switch_gives_the_same_answer_and_the_faster_side_is_measured() {
         for (name, case, k) in [
@@ -499,8 +503,16 @@ mod switchover {
             let exact = ask();
             ROW_SUMS_JOIN.with(|o| o.set(false));
             let (default_ns, by_default) = least_cpu_ns(1, ask);
-            let (units, joined) = JOINED.with(|j| j.take()).expect("a plan");
-            assert_eq!(by_default, exact, "{name} project, joined {joined}");
+            let plan = JOINED.with(|j| j.take());
+            assert!(
+                plan.is_some() || k == 2,
+                "{name} project: no plan, and not one equation over two atoms"
+            );
+            let joined = match plan {
+                Some((units, answered)) => format!("joined {answered}, {units} units"),
+                None => "answered by the equation, no join".to_string(),
+            };
+            assert_eq!(by_default, exact, "{name} project, {joined}");
             let (solver_ns, by_solver, _) = timed(false, ask);
             assert_eq!(
                 by_solver, exact,
@@ -508,7 +520,7 @@ mod switchover {
             );
             eprintln!(
                 "switchover: {name} project: default {default_ns} ns, solver and cover \
-                 {solver_ns} ns, joined {joined}, {units} units"
+                 {solver_ns} ns, {joined}"
             );
         }
     }

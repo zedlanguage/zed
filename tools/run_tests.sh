@@ -1101,6 +1101,9 @@ fi
 # scaling test of 6 s at load 22 to 24, about 70 s together; each test is a piece
 # (2026-11-11, TESTS-lhx-families). lazy, linked and families moved to l01_39_scope_relations,
 # split the same way (2026-11-14, TESTS-split).
+# l01_39_scope_relations families::answers, 17 tests of pinned answers, took 20.7 s as one piece
+# at load 21 against 16.3 to 18.2 s before; each test is a piece
+# (2026-11-28, TEST-families-answers-piece-over-20s).
 # l01_39_scope_relations case_wake took 28.4 s whole at load 72 and ran past its limit of 31 s
 # at load 49 once FAIL-case-wake-puncture-17583574254131380130 added its seed test; its 16 tests
 # take 96 s one after another, the slowest 17.5 s (that seed test) and 13.1 s; each test is a
@@ -1198,7 +1201,7 @@ split="
   l01_39_scope_relations::linked::holes_piled_in_many_names_of_a_tree_give_the_projection_from_scratch
   l01_39_reduced_product::exact
   l01_39_reduced_product::exact::constraints_reduced_one_at_a_time_decide_as_all_at_once
-  l01_39_scope_relations::families
+  l01_39_scope_relations::families l01_39_scope_relations::families::answers
   l01_39_scope_relations::xst l01_39_scope_relations::xst::s4_holed
   l01_39_scope_relations::xst::s4_names l01_39_scope_relations::xst::s4_model
   l01_39a_bit_words l01_39a_bit_words::scaling

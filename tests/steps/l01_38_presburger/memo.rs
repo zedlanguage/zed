@@ -70,9 +70,11 @@ fn a_test_control_set_after_a_question_asks_it_again() {
         PART_CACHE_OFF, SHARED_OFF, SPARE_OFF, TWO_DISTRIBUTED_OFF, TWO_PIN_LINE_OFF,
     };
     use zedc::store::presburger::extend::counts::HOLE_ROUTE_OFF;
-    use zedc::store::presburger::{JOIN_LIMIT_SET, ROW_SUMS_JOIN, ROW_SUMS_OFF};
+    use zedc::store::presburger::{
+        JOIN_LIMIT_SET, ROW_SUMS_JOIN, ROW_SUMS_OFF, SECOND_COLORING_CHECKED,
+    };
     type Flag = std::thread::LocalKey<std::cell::Cell<bool>>;
-    let flags: [(&str, &'static Flag); 11] = [
+    let flags: [(&str, &'static Flag); 12] = [
         ("EXACT_OFF", &EXACT_OFF),
         ("DIRECT_OFF", &DIRECT_OFF),
         ("GUARDED_OFF", &GUARDED_OFF),
@@ -84,6 +86,7 @@ fn a_test_control_set_after_a_question_asks_it_again() {
         ("SPARE_OFF", &SPARE_OFF),
         ("ROW_SUMS_OFF", &ROW_SUMS_OFF),
         ("ROW_SUMS_JOIN", &ROW_SUMS_JOIN),
+        ("SECOND_COLORING_CHECKED", &SECOND_COLORING_CHECKED),
     ];
     let set = |name: &str, on: bool| match name {
         "EXACT_LIMIT_SET" => EXACT_LIMIT_SET.set(on.then_some(u64::MAX)),

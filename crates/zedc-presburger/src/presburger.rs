@@ -2025,7 +2025,13 @@ fn decide_kept_status(
 
 /// The new name of `a` under the renaming `to` of [`Renamed`]; an atom not in it keeps its own,
 /// and a product its factors renamed.
-fn rename(to: &HashMap<Atom, Arc<str>>, a: &Atom) -> Atom {
+// Complexity tradeoff (PERF-project-each-boxed-renaming): naive version, the standard map,
+// SipHash-1-3 over every atom: on `l01_39_scope_relations::families::bench::unary_arms_scale`
+// (n = 1536, main e2e01f05f) SipHash was 77 of the 667 samples of [`Renamed::by_ranks`] and
+// most of this function's own. Used: a `TextMap` (foldhash, seeded at random), as in
+// [`Numbered`]; every map of new names is only asked and filled, never iterated, so its order
+// reaches no result, at the same O(1) expected cost a key with fewer instructions.
+fn rename(to: &TextMap<Atom, Arc<str>>, a: &Atom) -> Atom {
     let factor =
         |f: &Factor| (to.get(&f.atom())).map_or_else(|| f.clone(), |s| Factor::Sym(s.clone()));
     match a {
@@ -2041,8 +2047,8 @@ fn rename(to: &HashMap<Atom, Arc<str>>, a: &Atom) -> Atom {
 /// factors are renamed, and the product by them). The renaming is one to one, so two lists of
 /// rows give equal values exactly when one is the other renamed, row by row in order.
 fn renamed_by_appearance(cs: &[&Con]) -> Vec<Con> {
-    let mut to: HashMap<Atom, Arc<str>> = HashMap::new();
-    let name = |a: Atom, to: &mut HashMap<Atom, Arc<str>>| {
+    let mut to: TextMap<Atom, Arc<str>> = TextMap::default();
+    let name = |a: Atom, to: &mut TextMap<Atom, Arc<str>>| {
         let i = to.len();
         to.entry(a).or_insert_with(|| Arc::from(format!("#{i}")));
     };
@@ -2129,7 +2135,7 @@ struct Renamed {
     /// The atom renamed `#k`, at `k`.
     from: Vec<Atom>,
     /// The new name of each atom renamed.
-    to: HashMap<Atom, Arc<str>>,
+    to: TextMap<Atom, Arc<str>>,
     /// When atoms that share a color were ranked by name, since every permutation among them
     /// maps the formula onto itself ([`Numbered::ties_are_symmetries`]): the color of each
     /// atom, with which the formula is first settled as a tied one is ([`settle_tied`]).
@@ -2479,18 +2485,33 @@ impl Renamed {
     // number listed, O(T) for T terms and part links; then two colorings, O(L log L) each for
     // L links, the second's rows at most the part links; the renumbering is a sort of the n
     // atoms' colors, O(n log n). About 2% more instructions than one coloring on twin_chains.
+    //
+    // The second coloring is skipped where the first gives every atom a color of its own
+    // (PERF-colored-second-pass-skip). Proof that the colors are then those the second would
+    // give: the second starts each atom at its renumbered first color, all distinct, and
+    // [`Refine`] changes a vertex's color only when its class splits, keeping the old color on
+    // one part of each split (`zed_kernel::refine`, lines 16-17 of Berkholz, Bonsma and
+    // Grohe's Algorithm 1: "the least value keeps s"); a class of one vertex cannot split, so
+    // each atom ends at its starting color, which is the renumbered first color returned here.
+    // Complexity tradeoff: naive version, the second coloring always, which added 2.8% to
+    // `l01_39_scope_relations::families::bench::unary_arms_scale` at n (5,773.0e6 at d024f867b,
+    // 5,934.6e6 at e3cc93be1; bisect of PERF-unary-arms-constant-13pct). Used: one comparison
+    // of the number of first colors with the number of atoms, O(1) after the renumbering that
+    // was done anyway; the counted list is built only where the second coloring runs. Given up:
+    // nothing; a formula whose first coloring ties two atoms pays both colorings as before.
+    // Test: with [`SECOND_COLORING_CHECKED`] set, the second coloring runs on every formula and
+    // must give the first's colors where the first is discrete
+    // (`l01_38_omega_test::names::the_second_coloring_changes_no_discrete_first_coloring` on
+    // the twin chains of twin_chains and on a formula whose first coloring ties, and
+    // `l01_39a_bit_words::rung2::skipping_the_second_coloring_changes_no_coloring_of_the_chain`
+    // on the chain of rung2, whose first coloring ties).
     fn colored(f: &Formula) -> (Vec<Atom>, Vec<Con>, Vec<usize>) {
         let numbered = Numbered::of(f);
         let mut once: Vec<&Con> = Vec::new();
-        let mut counted: Vec<&Con> = Vec::new();
         let mut atoms: BTreeSet<Atom> = BTreeSet::new();
-        for (n, c) in numbered.con.iter().enumerate() {
-            if let Some(c) = *c {
-                let places = numbered.parents[n].len() + usize::from(n == numbered.root);
-                once.push(c);
-                counted.extend(std::iter::repeat_n(c, places));
-                atoms.extend(c.lin.terms.keys().cloned());
-            }
+        for &c in numbered.con.iter().flatten() {
+            once.push(c);
+            atoms.extend(c.lin.terms.keys().cloned());
         }
         let joins: Vec<Con> = (atoms.iter())
             .filter_map(|a| match a {
@@ -2508,7 +2529,6 @@ impl Renamed {
             atoms.extend(c.lin.terms.keys().cloned());
         }
         once.extend(joins.iter());
-        counted.extend(joins.iter());
         let atoms: Vec<Atom> = atoms.into_iter().collect();
         let mut first = stable_colors(&atoms, &once, &[], &[]);
         first.truncate(atoms.len());
@@ -2517,8 +2537,33 @@ impl Renamed {
         for c in &mut first {
             *c = used.binary_search(c).expect("a color listed");
         }
+        let discrete = used.len() == atoms.len();
+        let checked = SECOND_COLORING_CHECKED.with(Cell::get);
+        if checked {
+            FIRST_COLORINGS.with(|c| {
+                let (d, t) = c.get();
+                c.set(if discrete { (d + 1, t) } else { (d, t + 1) });
+            });
+        }
+        if discrete && !checked {
+            return (atoms, joins, first);
+        }
+        let mut counted: Vec<&Con> = Vec::new();
+        for (n, c) in numbered.con.iter().enumerate() {
+            if let Some(c) = *c {
+                let places = numbered.parents[n].len() + usize::from(n == numbered.root);
+                counted.extend(std::iter::repeat_n(c, places));
+            }
+        }
+        counted.extend(joins.iter());
         let mut color = stable_colors(&atoms, &counted, &[], &first);
         color.truncate(atoms.len());
+        if discrete {
+            assert_eq!(
+                color, first,
+                "the second coloring changed a discrete first coloring"
+            );
+        }
         (atoms, joins, color)
     }
 
@@ -2541,7 +2586,7 @@ impl Renamed {
         // from 32 to 256 unpadded, against a limit of 24; the test is deferred to plan row
         // S22-scaling-10_5 in wt/scratch/deferred-tests/S22-scaling-10_5.rs).
         let width = from.len().saturating_sub(1).to_string().len();
-        let to: HashMap<Atom, Arc<str>> = (from.iter().enumerate())
+        let to: TextMap<Atom, Arc<str>> = (from.iter().enumerate())
             .map(|(k, a)| (a.clone(), Arc::from(format!("#{k:0width$}"))))
             .collect();
         let f = f.map_cons(&|c| {
@@ -3466,7 +3511,7 @@ fn stage_kernels(base: &Linked, stage: &[Vec<Rc<Parts>>]) -> Vec<Option<Linked>>
     }
     // Each component's rows and disjunctions, those of an untied one renamed.
     let width = atoms.len().saturating_sub(1).to_string().len();
-    let to: HashMap<Atom, Arc<str>> = (by_color.iter())
+    let to: TextMap<Atom, Arc<str>> = (by_color.iter())
         .filter(|&&i| !tied[roots[i]])
         .map(|&i| {
             (
@@ -21643,6 +21688,7 @@ fn memo_off() -> bool {
         || MODULAR_CHECK.with(|c| c.borrow().is_some())
         || UNFACTORED.with(Cell::get)
         || NAMES_AS_WRITTEN.with(Cell::get)
+        || SECOND_COLORING_CHECKED.with(Cell::get)
         || UNIT_RESCAN.with(Cell::get)
         || HULL_BISECT.with(Cell::get)
         || ROW_ORDER_SCAN.with(Cell::get)
@@ -22931,6 +22977,13 @@ thread_local! {
     /// its structure (`project_each_with`), so that a test can show the answer that depended
     /// on the names (row PRES-project-each-naming).
     pub static NAMES_AS_WRITTEN: Cell<bool> = const { Cell::new(false) };
+    /// Test control: [`Renamed::colored`] runs its second coloring even where the first gives
+    /// every atom a color of its own, asserts that it then gives the first's colors, and counts
+    /// the first colorings in [`FIRST_COLORINGS`] (row PERF-colored-second-pass-skip).
+    pub static SECOND_COLORING_CHECKED: Cell<bool> = const { Cell::new(false) };
+    /// While [`SECOND_COLORING_CHECKED`] is set: how many first colorings of
+    /// [`Renamed::colored`] gave every atom a color of its own, and how many tied two atoms.
+    pub static FIRST_COLORINGS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// Test control: retain the repeated survivor scans of the I23 unary drain.
     pub static UNIT_RESCAN: Cell<bool> = const { Cell::new(false) };
     /// Test control: retain hull bisection without the I22 endpoint shortcuts.

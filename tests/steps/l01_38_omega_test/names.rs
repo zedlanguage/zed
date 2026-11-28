@@ -2967,3 +2967,50 @@ fn ties_that_hold_a_product_are_answered_under_both_namings() {
         assert!(project_each(&g, &syms).is_ok(), "case {i}");
     }
 }
+
+/// Row PERF-colored-second-pass-skip: `Renamed::colored` skips its second coloring where the
+/// first gives every atom a color of its own. With `SECOND_COLORING_CHECKED` set, the second
+/// coloring runs on every formula and asserts that it gives the first's colors where the first
+/// is discrete. Run on the twin chains of
+/// `bench::probe::twin_chains_of_absolute_values_scale` at 1 to 8 levels, whose answers must
+/// stay the closed form, and on `x + y <= 5` over two nonnegative atoms, which the first
+/// coloring ties (the two are symmetric), so the skip is not taken there and the answer is
+/// the same with the check and without it. `l01_39a_bit_words::rung2` runs the bit-and chain
+/// of the bench `rung2` the same way.
+#[test]
+fn the_second_coloring_changes_no_discrete_first_coloring() {
+    use super::probe::{abs_chain, projects_abs_chain};
+    use zedc::store::interval::IntervalSet;
+    use zedc::store::presburger::{FIRST_COLORINGS, SECOND_COLORING_CHECKED};
+    SECOND_COLORING_CHECKED.set(true);
+    FIRST_COLORINGS.set((0, 0));
+    for n in 1..=8 {
+        projects_abs_chain(&abs_chain(n, true), n);
+    }
+    let (discrete, _) = FIRST_COLORINGS.get();
+    assert!(
+        discrete > 0,
+        "the twin chains colored no formula discretely"
+    );
+    let atom = |s: &str| Lin::atom(Atom::Sym(Arc::from(s)));
+    let tied = Formula::and(vec![
+        Formula::Con(Con::ge(&atom("x"), &Lin::constant(0))),
+        Formula::Con(Con::ge(&atom("y"), &Lin::constant(0))),
+        Formula::Con(Con::ge(&Lin::constant(5), &atom("x").plus(&atom("y")))),
+    ]);
+    let syms = [Atom::Sym(Arc::from("x")), Atom::Sym(Arc::from("y"))];
+    FIRST_COLORINGS.set((0, 0));
+    let checked = project_each(&tied, &syms);
+    let (_, ties) = FIRST_COLORINGS.get();
+    SECOND_COLORING_CHECKED.set(false);
+    assert!(
+        ties > 0,
+        "the first coloring of x + y <= 5 did not tie x and y"
+    );
+    assert_eq!(checked, project_each(&tied, &syms));
+    let (each, skipped) = checked.expect("projected");
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let zero_to_five =
+        IntervalSet::from_pieces(vec![(End::Fin(Num::from(0)), End::Fin(Num::from(5)))]);
+    assert_eq!(each, [Ok(zero_to_five.clone()), Ok(zero_to_five)]);
+}
