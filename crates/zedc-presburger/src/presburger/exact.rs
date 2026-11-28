@@ -777,7 +777,8 @@ impl Conflict {
 // was 627 of `quick_search`'s 1,272 samples, and the search was 2.9% more instructions
 // than before it (PERF-quick-search-unary-arms). The trail reaches the same ends at every
 // row: a branch's map, after the undo, is the map at its decision, which is the copy it
-// was given, and the second branch of `t != 0` then takes the entry it was cut by. On `heavy` (L_i the body/outer decision of level i, Y_i its `z <= 0 || y >= 0`,
+// was given, and the second branch of `t != 0` then takes the entry it was cut by. On `heavy`
+// (L_i the body/outer decision of level i, Y_i its `z <= 0 || y >= 0`,
 // S_i its small/deep): the small disjunct of S_i is cut at its first rows, `w >= i` against
 // `w <= -1` or `20 <= x` against `x <= 10` of S_(i-1), conflict {S_i} or {S_i, S_(i-1)}; the
 // outer disjunct of L_(i+1) is cut by `100 <= x` against `x <= 10` of S_i, conflict
