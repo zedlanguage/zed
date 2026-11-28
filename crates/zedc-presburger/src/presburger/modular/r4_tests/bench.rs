@@ -17,6 +17,20 @@
 
 use super::*;
 
+/// `map_affine_mod` with its unit-image check (`unit_image_restores`) on `n` runs of two
+/// residues modulo `4n + 1`, for the step 1 and the step `-1`: the check is one more pass and
+/// one more normalization over the runs, so the whole stays O(S log S).
+#[test]
+fn pncx_unit_image_check_scale() {
+    let inputs = scaling::inputs(100_000, unit_image_input);
+    scaling::check_order("unit affine images and their check", 100_000, 1, |n| {
+        let (m, s) = &inputs[&n];
+        for step in [Int::ONE, m - &Int::ONE] {
+            assert!(map_affine_mod(s, &step, &Int::from(19), m).is_some());
+        }
+    });
+}
+
 #[test]
 fn pncx_pure_bounds_scale() {
     let inputs = scaling::inputs(64_000, |n| pure_constraints(n, false));

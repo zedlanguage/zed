@@ -533,6 +533,65 @@ fn cycle_square_named(n: usize, perm: &[usize]) -> Coloring {
     (info, allowed, clauses)
 }
 
+/// `brooks::cycle_square` colors the square of every cycle of length 6 to 99 exactly when 3
+/// divides the length, under its own names and reflected and rotated, and its colors are
+/// proper. On six vertices it is checked against every graph: the four-regular graphs on six
+/// vertices are exactly the complements of perfect matchings, each the square of a 6-cycle,
+/// and every other graph gets `None`. A missing edge and a repeated neighbor get `None`.
+#[test]
+fn pncx_cycle_square_oracle() {
+    let proper = |g: &[Vec<usize>], c: &[usize]| {
+        (g.iter().enumerate()).all(|(v, row)| row.iter().all(|&w| c[v] != c[w]))
+    };
+    for n in 6..100usize {
+        let g = square_graph(n);
+        let point = brooks::cycle_square(&g);
+        assert_eq!(point.is_some(), n.is_multiple_of(3), "n={n}");
+        if let Some(colors) = point {
+            assert!(proper(&g, &colors), "n={n}");
+        }
+        let perm: Vec<_> = (0..n).map(|i| (2 * n - 1 - i + 3) % n).collect();
+        let mut other = vec![Vec::new(); n];
+        for (v, row) in g.iter().enumerate() {
+            other[perm[v]] = row.iter().map(|&w| perm[w]).rev().collect();
+        }
+        let point = brooks::cycle_square(&other);
+        assert_eq!(point.is_some(), n.is_multiple_of(3), "n={n} renamed");
+        if let Some(colors) = point {
+            assert!(proper(&other, &colors), "n={n} renamed");
+        }
+    }
+    let mut four_regular = 0;
+    for mask in 0..(1usize << 15) {
+        let mut g = vec![Vec::new(); 6];
+        let mut bit = 0;
+        for a in 0..6 {
+            for b in a + 1..6 {
+                if mask & (1 << bit) != 0 {
+                    g[a].push(b);
+                    g[b].push(a);
+                }
+                bit += 1;
+            }
+        }
+        let regular = g.iter().all(|row| row.len() == 4);
+        let point = brooks::cycle_square(&g);
+        assert_eq!(point.is_some(), regular, "mask={mask}");
+        if let Some(colors) = point {
+            assert!(proper(&g, &colors), "mask={mask}");
+            four_regular += 1;
+        }
+    }
+    // 15 perfect matchings of six vertices.
+    assert_eq!(four_regular, 15);
+    let mut g = square_graph(12);
+    g[0].pop();
+    assert!(brooks::cycle_square(&g).is_none());
+    let mut g = square_graph(12);
+    g[0][0] = g[0][1];
+    assert!(brooks::cycle_square(&g).is_none());
+}
+
 fn cycle_square_core(n: usize) -> Coloring {
     cycle_square_named(n, &(0..3 * n).collect::<Vec<_>>())
 }
@@ -544,17 +603,20 @@ fn cycle_square_core(n: usize) -> Coloring {
 /// applies (I6.8, refused on main).
 #[test]
 fn pncx_cycle_square_models() {
-    for n in 2..30 {
+    for n in 2..30usize {
         let v = 3 * n;
         let reflected: Vec<_> = (0..v).map(|i| (2 * v - 1 - i + 3) % v).collect();
-        let coprime = |s: usize| (2..=s).all(|d| s % d != 0 || v % d != 0);
+        let coprime = |s: usize| (2..=s).all(|d| !s.is_multiple_of(d) || !v.is_multiple_of(d));
         let stride = (5..).step_by(2).find(|&s| coprime(s)).expect("a stride");
         let strided: Vec<_> = (0..v).map(|i| (stride * i) % v).collect();
         for perm in [(0..v).collect::<Vec<_>>(), reflected, strided] {
             let (info, allowed, clauses) = cycle_square_named(n, &perm);
             let point = graph_coloring_witness(&info, &allowed, &clauses)
                 .unwrap_or_else(|| panic!("the square of the cycle on {v} vertices, {perm:?}"));
-            assert!(holds_coprime_point(&point, &info, &allowed, &clauses), "{v}");
+            assert!(
+                holds_coprime_point(&point, &info, &allowed, &clauses),
+                "{v}"
+            );
         }
     }
 }

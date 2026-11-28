@@ -301,6 +301,73 @@ fn pncx_affine_images_match_enumeration() {
     }
 }
 
+/// `unit_image_restores` passes every true unit image and fails every other set offered as
+/// one: the image of I2.1 (the shift taken the wrong way), the image with one residue added,
+/// and the image with one residue taken out; so `map_affine_mod` gives no image, and no
+/// verdict, where I2.1 gave a wrong Empty (U6 of PERF-negated-chain-unsolved). A step that is
+/// not a unit is not checked.
+#[test]
+fn a_wrong_unit_image_fails_its_check() {
+    let set = |rs: &[i64], q: i64| {
+        let raw = rs.iter().map(|&r| (Int::from(r), Int::from(r))).collect();
+        res_normalize(raw, &Int::from(q))
+    };
+    let mut wrong_caught = 0;
+    for q in 2..30i64 {
+        for m in [1, q - 1, q + 1, 2 * q - 1] {
+            for shift in -3..=3i64 {
+                for (a, b) in [(0, 0), (0, q - 2), (1, q - 1), (q - 1, q - 1)] {
+                    let input = vec![(Int::from(a), Int::from(b))];
+                    let (mi, si, qi) = (Int::from(m), Int::from(shift), Int::from(q));
+                    let image = |s: i64| {
+                        let rs: Vec<_> = (a..=b).map(|y| (s + m * y).rem_euclid(q)).collect();
+                        set(&rs, q)
+                    };
+                    let right = image(shift);
+                    assert!(unit_image_restores(&input, &right, &mi, &si, &qi));
+                    // I2.1: `back = shift` in place of `-shift`, the image under `y - shift`.
+                    let i21 = image(-shift);
+                    assert_eq!(
+                        unit_image_restores(&input, &i21, &mi, &si, &qi),
+                        i21 == right,
+                        "q={q} m={m} shift={shift} [{a},{b}]"
+                    );
+                    wrong_caught += usize::from(i21 != right);
+                    let all: Vec<_> = (0..q).collect();
+                    let inside = |r: &i64| res_contains(&right, &Int::from(*r));
+                    if let Some(&out) = all.iter().find(|r| !inside(r)) {
+                        let mut more: Vec<_> = all.iter().copied().filter(inside).collect();
+                        more.push(out);
+                        assert!(!unit_image_restores(&input, &set(&more, q), &mi, &si, &qi));
+                    }
+                    let fewer: Vec<_> = all.iter().copied().filter(inside).skip(1).collect();
+                    assert!(!unit_image_restores(&input, &set(&fewer, q), &mi, &si, &qi));
+                }
+            }
+        }
+    }
+    assert!(wrong_caught > 1000, "{wrong_caught}");
+    // A step that is not a unit is not checked.
+    let input = vec![(Int::ZERO, Int::ONE)];
+    let q = Int::from(7);
+    assert!(unit_image_restores(
+        &input,
+        &[],
+        &Int::from(2),
+        &Int::ZERO,
+        &q
+    ));
+}
+
+/// The input of `bench::pncx_unit_image_check_scale`: `n` runs `[4i, 4i + 1]` modulo `4n + 1`.
+fn unit_image_input(n: usize) -> (Int, ResidueSet) {
+    let modulus = Int::from(4 * n + 1);
+    let set = (0..n)
+        .map(|i| (Int::from(4 * i), Int::from(4 * i + 1)))
+        .collect();
+    (modulus, set)
+}
+
 fn color_system(
     n: usize,
 ) -> (
@@ -900,10 +967,20 @@ fn bound_partition_input(n: usize) -> (Domain, Vec<FlatClause>) {
 
 /// The small instances of the benchmarks in `bench.rs`, with the answers they assert, and the
 /// answers of the two routines that the benchmarks only time: membership in disjoint bound
-/// intervals, and the first `x >= 1000003` that no modulus `2..n+2` divides.
+/// intervals, and the first `x >= 1000003` that no modulus `2..n+2` divides; and the unit
+/// images of `pncx_unit_image_check_scale`, against enumeration.
 #[test]
 fn the_benchmark_inputs_have_their_answers_at_small_sizes() {
     for n in 1..=6 {
+        let (m, s) = unit_image_input(n);
+        let q = 4 * n as i64 + 1;
+        for step in [1, q - 1] {
+            let image = map_affine_mod(&s, &Int::from(step), &Int::from(19), &m).expect("unit");
+            for r in 0..q {
+                let hit = (0..q - 1).any(|y| y % 4 < 2 && (19 + step * y).rem_euclid(q) == r);
+                assert_eq!(res_contains(&image, &Int::from(r)), hit, "{n} {step} {r}");
+            }
+        }
         for residues in [false, true] {
             let f = pure_constraints(n, residues);
             assert!(matches!(solve_modular(&f, false), Some(Some(_))), "{n}");

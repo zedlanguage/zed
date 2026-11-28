@@ -3423,8 +3423,85 @@ fn single_residue_mod_q(info: &BaseInfo, allowed_i: &[(Int, Int)], q: &Int) -> O
     Some((&info.u + &(&info.stride * &z0)).mod_floor(q))
 }
 
-/// Maps `y_set` in `[0, q_rem - 1]` under `y -> (u_fixed + m_fixed * y) mod q_rem`.
+/// Maps `y_set` in `[0, q_rem - 1]` under `y -> (u_fixed + m_fixed * y) mod q_rem`, and `None`
+/// where no image is made or where a unit step's image fails [`unit_image_restores`].
+///
+/// Why the check: a unit image whose shift went the wrong way gave a wrong Empty in production
+/// (I2.1 of PERF-negated-chain-unsolved: `library/sign12.zed` q2 answered false though 10034
+/// meets it), and no Empty answer is checked outside the tests (U6). A `None` is no verdict
+/// at every caller: `literal_to_base_cnf` passes it up, and the two hole cuts skip the base,
+/// which cuts fewer points and claims no base met, so a failed check never gives an Empty.
+// Complexity tradeoff: trusting the image would cost nothing more, and a wrong one
+// is a wrong answer. The check moves the image's intervals back by their endpoints,
+// O(S) arithmetic and one normalization, O(S log S), the order of making the image.
+// It checks this primitive only, not every Empty derivation (U6 stays open). The
+// check is the Codex seat's of round 7 (branch `pncx-r7-codex`, R7-CODEX-5).
+// Tests: pncx_affine_images_match_enumeration, a_wrong_unit_image_fails_its_check
+// and pncx_unit_image_check_scale.
 fn map_affine_mod(
+    y_set: &[(Int, Int)],
+    m_fixed: &Int,
+    u_fixed: &Int,
+    q_rem: &Int,
+) -> Option<ResidueSet> {
+    let image = map_affine_mod_unchecked(y_set, m_fixed, u_fixed, q_rem)?;
+    unit_image_restores(y_set, &image, m_fixed, u_fixed, q_rem).then_some(image)
+}
+
+/// Whether `image`, offered as the image of `input` under `y -> (shift + step * y) mod modulus`,
+/// moved back by the inverse map gives `input` again, compared as normalized residue sets;
+/// `true` when the step is not `1` or `-1` modulo `modulus` (only unit images are checked).
+///
+/// Proof that a `true` for a unit step means `image` is the image. With `s = step mod modulus`
+/// equal to 1, `f(y) = y + shift` is a bijection of the residues, and its inverse
+/// `g(z) = z - shift` maps the run `[a, b]` onto the run from `a - shift` to `b - shift`
+/// (mod `modulus`), which wraps, and is then the two runs `[0, hi]` and `[lo, modulus - 1]`,
+/// exactly when `lo > hi`. So the runs built below cover `g(image)`, and `g(image) = input`
+/// gives `image = f(g(image)) = f(input)`, since `f` is a bijection. With `s = modulus - 1`,
+/// `f(y) = shift - y`, its inverse is `g(z) = shift - z`, which maps `[a, b]` onto the run from
+/// `shift - b` to `shift - a`; the same argument applies. This reads each run of `image` as
+/// `a <= b` within `[0, modulus - 1]`, as `res_normalize` makes them; a run longer than
+/// `modulus` cannot occur there. The two sets are compared as normal lists (sorted, disjoint,
+/// with a gap between runs: `intervals::coalesce`), one list for each set, so equal lists are
+/// equal sets. The check uses only subtraction, `mod_floor` and `res_normalize`, and not
+/// `shift_residue_interval`, the code that makes the image.
+fn unit_image_restores(
+    input: &[(Int, Int)],
+    image: &[(Int, Int)],
+    step: &Int,
+    shift: &Int,
+    modulus: &Int,
+) -> bool {
+    let step = step.mod_floor(modulus);
+    let reflect = &step + &Int::ONE == *modulus;
+    if step != Int::ONE && !reflect {
+        return true;
+    }
+    let mut restored = Vec::with_capacity(image.len() * 2);
+    for (a, b) in image {
+        let (lo, hi) = if reflect {
+            (
+                (shift - b).mod_floor(modulus),
+                (shift - a).mod_floor(modulus),
+            )
+        } else {
+            (
+                (a - shift).mod_floor(modulus),
+                (b - shift).mod_floor(modulus),
+            )
+        };
+        if lo <= hi {
+            restored.push((lo, hi));
+        } else {
+            restored.push((Int::ZERO, hi));
+            restored.push((lo, modulus - &Int::ONE));
+        }
+    }
+    res_normalize(restored, modulus) == res_normalize(input.to_vec(), modulus)
+}
+
+/// The image of [`map_affine_mod`] before its check.
+fn map_affine_mod_unchecked(
     y_set: &[(Int, Int)],
     m_fixed: &Int,
     u_fixed: &Int,
@@ -4806,11 +4883,12 @@ fn score_witness(
 /// that the two values of every excluded pair get one color, checked on every edge. The
 /// colors are a proper 3-coloring: the core (every vertex of degree 3 or more among those
 /// left) is colored two ways if bipartite, else by [`brooks::color`] (Baetz and Wood,
-/// doi:10.48550/arXiv.1401.8023, Lemmata 1-3) or [`brooks::universal`], and `None` if
-/// neither colors it; the vertices taken out, each with at most 2 neighbors left when taken
-/// out, are colored in the reverse order, so at most 2 colors are used next to each. Each
-/// atom takes the value labeled by its color, so the two ends of an edge take values of
-/// different colors, which is no excluded pair. A `None` is no verdict; the caller checks
+/// doi:10.48550/arXiv.1401.8023, Lemmata 1-3), [`brooks::universal`] or
+/// [`brooks::cycle_square`] (each with its proof at the function), and `None` if none colors
+/// it; the vertices taken out, each with at most 2 neighbors left when taken out, are colored
+/// in the reverse order, so at most 2 colors are used next to each. Each atom takes the value
+/// labeled by its color, so the two ends of an edge take values of different colors, which is
+/// no excluded pair. A `None` is no verdict; the caller checks
 /// every point found ([`solve_modular_whole`]), so this proof bears on whether a point is
 /// found, and not on whether one given is right.
 fn graph_coloring_witness(
@@ -4941,8 +5019,10 @@ fn graph_coloring_choices(
     // graphs. First color bipartite cores; otherwise use the constructive
     // Brooks coloring on a subcubic core, O((v+e) log v) graph operations.
     // A universal vertex with a bipartite remainder also has a direct
-    // coloring. Other higher-degree cores give no verdict. Tests: pncx_brooks_subcubic_oracle,
-    // pncx_prism_core_scale and pncx_coloring_small_graphs_match_enumeration.
+    // coloring, and so has the square of a cycle of length 3n (O(v + e),
+    // `brooks::cycle_square`). Other higher-degree cores give no verdict. Tests:
+    // pncx_brooks_subcubic_oracle, pncx_prism_core_scale, pncx_cycle_square_core_scale
+    // and pncx_coloring_small_graphs_match_enumeration.
     for start in 0..n {
         if removed[start] || colors[start].is_some() {
             continue;
@@ -4983,7 +5063,9 @@ fn graph_coloring_choices(
                         .collect()
                 })
                 .collect();
-            let own = brooks::color(&graph).or_else(|| brooks::universal(&graph))?;
+            let own = brooks::color(&graph)
+                .or_else(|| brooks::universal(&graph))
+                .or_else(|| brooks::cycle_square(&graph))?;
             for (&v, c) in component.iter().zip(own) {
                 colors[v] = Some(c);
             }

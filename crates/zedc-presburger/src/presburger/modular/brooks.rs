@@ -270,3 +270,100 @@ pub(super) fn universal(adj: &[Vec<usize>]) -> Option<Vec<usize>> {
     }
     colors.into_iter().collect()
 }
+
+/// A three-coloring of a graph that is the square of a cycle whose length `n` is divisible by
+/// three (every vertex joined to the two before it and the two after it on the cycle), and
+/// `None` for every other graph (I6.8 of PERF-negated-chain-unsolved; the recognition is the
+/// Codex seat's of round 7, branch `pncx-r7-codex`, R7-CODEX-3).
+///
+/// Proof that a coloring returned is proper. The walk below gives an order `o_0 .. o_{n-1}` of
+/// all `n` vertices, `n` divisible by 3, and the final check holds only if the four neighbors
+/// of each `o_i` are exactly `o_{i±1}` and `o_{i±2}` (indices mod `n`). Vertex `o_i` takes
+/// color `i mod 3`. For a neighbor at index `j = (i + d) mod n` with `d` in {-2, -1, 1, 2},
+/// `j ≡ i + d (mod 3)` because 3 divides `n`, and `d` is not divisible by 3, so
+/// `j mod 3 ≠ i mod 3`: the two ends of every edge differ.
+///
+/// Proof that the square of a cycle with `n >= 6`, `n` divisible by 3, under any names, is
+/// colored. Let `c_0 .. c_{n-1}` be its cycle with `c_0` the vertex named 0. The start
+/// `(0, a, b) = (c_0, c_1, c_2)` is among those tried: `c_1` is a neighbor of `c_0` and `c_2` a
+/// neighbor of both. With `(u, v) = (c_{i-1}, c_i)` placed, the vertices joined to both are
+/// those at index distance at most 2 from both `i - 1` and `i`: `c_{i-2}` and `c_{i+1}` (for
+/// `n >= 6` no other index is within 2 of both; with `n = 5`, `i + 2` and `i - 3` would agree).
+/// The walk's first step has `i = 2`, so `c_{i-2}` is already placed, and the one candidate is
+/// `c_{i+1}`, the walk places every vertex in cycle order, and the check passes.
+///
+/// Rows of other lengths fail the degree test, and a self-loop, or a graph that is not such a
+/// square, fails the final check, which compares the four positions as sorted lists: `None`.
+/// The first proof holds for every graph the check passes, a repeated neighbor included (at
+/// `n = 3` the doubled triangle passes and gets three colors, which is proper).
+// Complexity tradeoff: a four-regular core is not covered by Brooks' theorem in
+// `color` (maximum degree three) or by `universal`, and a search over color
+// assignments takes exponential time (3-coloring is NP-complete: Garey and Johnson
+// 1979, in the crate's References, problem GT4, graph K-colorability with K = 3;
+// the problem number is cited from memory, not reread). This recognizes one family
+// only: at most 4 * 4 = 16 starts `(0, a, b)`, each a walk of n steps that reads
+// rows of 4 entries and one check of n rows, O(n) = O(v + e) in all, against the
+// O(v + e) of building the graph. Other four-regular graphs give no verdict.
+// Tests: pncx_cycle_square_oracle, pncx_cycle_square_models and
+// pncx_cycle_square_core_scale.
+pub(super) fn cycle_square(adj: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let n = adj.len();
+    if n == 0
+        || !n.is_multiple_of(3)
+        || adj
+            .iter()
+            .any(|row| row.len() != 4 || row.iter().any(|&v| v >= n))
+    {
+        return None;
+    }
+    for &a in &adj[0] {
+        for &b in &adj[a] {
+            if a == 0 || b == a || b == 0 || !adj[0].contains(&b) {
+                continue;
+            }
+            let mut seen = vec![false; n];
+            let mut order = vec![0, a, b];
+            for &v in &order {
+                seen[v] = true;
+            }
+            while order.len() < n {
+                let (u, v) = (order[order.len() - 2], order[order.len() - 1]);
+                let mut candidates = adj[v]
+                    .iter()
+                    .copied()
+                    .filter(|&w| !seen[w] && adj[u].contains(&w));
+                let Some(w) = candidates.next() else {
+                    break;
+                };
+                if candidates.next().is_some() {
+                    break;
+                }
+                seen[w] = true;
+                order.push(w);
+            }
+            if order.len() != n {
+                continue;
+            }
+            let mut position = vec![0; n];
+            for (i, &v) in order.iter().enumerate() {
+                position[v] = i;
+            }
+            let all_four = order.iter().enumerate().all(|(i, &v)| {
+                let mut wanted = [(i + 1) % n, (i + 2) % n, (i + n - 1) % n, (i + n - 2) % n];
+                let mut actual = [
+                    position[adj[v][0]],
+                    position[adj[v][1]],
+                    position[adj[v][2]],
+                    position[adj[v][3]],
+                ];
+                wanted.sort_unstable();
+                actual.sort_unstable();
+                wanted == actual
+            });
+            if all_four {
+                return Some(position.into_iter().map(|i| i % 3).collect());
+            }
+        }
+    }
+    None
+}
