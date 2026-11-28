@@ -259,8 +259,12 @@ fn a_rejected_unit_prints_no_warning() {
 }
 
 /// A function `name` of a leaf `a` above four hubs held by [`GROWTH`], whose branch is the lines
-/// `body`. The test asks nothing of `a`, so its question about `a` waits until a read of `a` in
-/// `body` asks it, and is refused there.
+/// `body`. The narrowing by the test asks the question about `a` ([`STAR`]) as well as its own,
+/// and both are refused at the test, by DESIGN.md 5944 ("a question refused by the narrowing of
+/// a test ... is placed at the test"): `a` is a parameter, bound to a term, so its scope is
+/// eager (aa28da140). Before FAIL-main-refused-warning-placement the expectations were those
+/// of a lazy-only scope, which waited until a read of `a` in `body` asked the question and
+/// placed it at that read; an eager scope placed it at the test, and lazy and eager must agree.
 fn star(name: &str, body: &str) -> String {
     format!(
         "{name}(a: int, x: int, y: int, z: int, w: int) =\n  \
@@ -273,30 +277,31 @@ const STAR: &str = "a >= w + x + y + z && 12 * w + 10 * y + 12 * z <= 4 * x + 11
                     8 * w + 5 * x + z <= 12 * y + 31 && 4 * w + 10 * x >= 10 * y + 11 * z + 28 && \
                     11 * w + 4 * x + 12 * z >= y + 28";
 
-/// The warning of [`STAR`] refused at line `line`, column `col` of `file`, under `width` carets.
-fn star_warning(file: &str, src: &str, line: usize, col: usize, width: usize, i: usize) -> String {
-    let text = src.lines().nth(line - 1).unwrap();
-    let carets = format!("{}{}", " ".repeat(col - 1), "^".repeat(width));
+/// The warning of [`STAR`] in the [`star`] unit `src` in `file`: the second of the two warnings
+/// at the test's last conjunct, after the test's own, so its steps name the conjunct's columns
+/// and say that line 2 is shown above, in the first warning (A111).
+fn star_warning(file: &str, src: &str) -> String {
+    let col = src.lines().nth(1).unwrap().find(LAST).unwrap() + 1;
+    let at = format!("2:{col} to 2:{}", col + LAST.len() - 1);
     let address = zedc::suppress::InFile::of(file.as_ref())
         .unwrap()
-        .address(&zedc::run::load(src.as_bytes()).unwrap().warnings()[i]);
+        .address(&zedc::run::load(src.as_bytes()).unwrap().warnings()[1]);
     format!(
         "\
-{file}:{line}:{col}: Cannot find exactly which values meet the conditions here.
-  [1] {line}:{col}: here the conditions `{STAR}` hold
-      {line} | {text}
-        | {carets}
-  [2] {line}:{col}: the checker could not work out which values each of their variables can take: \
+{file}:2:{col}: Cannot find exactly which values meet the conditions here.
+  [1] {at}: here the conditions `{STAR}` hold
+      line 2 is shown above
+  [2] {at}: the checker could not work out which values each of their variables can take: \
 to find whole numbers that meet these conditions, the checker removes one variable at a time, \
 putting in place of the conditions on it conditions on the variables left. Here four variables \
 or more are left, and removing any one of them would leave more conditions than there are now, \
 so the work could grow without end. The checker stopped there, and the bounds that each \
 condition gives each variable from the bounds of the others rule out no value: `a`, `w`, `x`, \
 `y` and `z` may still be any whole number
-  [3] {line}:{col}: so here each of their variables keeps only those bounds, which may be wider \
+  [3] {at}: so here each of their variables keeps only those bounds, which may be wider \
 than the conditions allow; so the checker may reject or warn about code here that is correct, \
 and it does not accept code that is wrong
-  [4] {line}:{col}: repair: if `a` is meant to take only one value in the conditions, state that \
+  [4] {at}: repair: if `a` is meant to take only one value in the conditions, state that \
 value, and the checker removes `a` from the question: `a == 0 && {STAR}`, with the value in \
 place of `0`
   address: {address}
@@ -313,54 +318,58 @@ fn places<'a>(file: &str, err: &'a str) -> Vec<&'a str> {
 }
 
 #[test]
-fn a_question_refused_by_a_read_is_placed_at_the_read() {
-    // The test's own question about the hubs is refused at its last conjunct; the question
-    // about `a`, asked when `100 div a` reads `a`, is refused at that read, not at the test.
+fn a_question_a_read_needs_is_placed_at_the_test() {
+    // DESIGN.md 5944: the question about `a` is refused by the narrowing of the test, with the
+    // test's own question about the hubs, so both are placed at its last conjunct. Changed from
+    // the lazy-only placement (FAIL-main-refused-warning-placement), which put the question
+    // about `a` at the read `100 div a` (3:13), where an eager scope put it at the test.
     let src = program(&star("f", "    100 div a\n"));
     let file = unit("read", "read.zed", &src);
     let (status, out, err) = test(&[&file]);
     assert_eq!(status, 0, "{out}");
     assert_eq!(out, "2 passed, 0 failed, 0 rejection units\n");
-    assert_eq!(places(&file, &err), ["2:165", "3:13"]);
-    let read = &err[err.find(&format!("{file}:3:")).unwrap()..];
-    assert_eq!(read, star_warning(&file, &src, 3, 13, 1, 1));
+    assert_eq!(places(&file, &err), ["2:165", "2:165"]);
+    assert!(err.ends_with(&star_warning(&file, &src)), "{err}");
     assert_eq!(run(&file, &["--addresses"]), (0, err));
 }
 
 #[test]
-fn a_question_refused_by_a_bound_value_is_placed_at_the_value() {
-    // `b = a * 2` reads `a` to bound `b`; the refusal is at `a * 2`, not at the later read of
-    // `b` and not at the test.
+fn a_question_a_bound_value_needs_is_placed_at_the_test() {
+    // DESIGN.md 5944: `b = a * 2` reads `a` to bound `b`, but the question about `a` is refused
+    // by the narrowing of the test, so it is placed at the test. Changed from the lazy-only
+    // placement (FAIL-main-refused-warning-placement), which put it at the value `a * 2` (4:11).
     let body = "    {\n      b = a * 2;\n      100 div b\n    }\n";
     let src = program(&star("g", body));
     let file = unit("bound", "bound.zed", &src);
     let (status, out, err) = test(&[&file]);
     assert_eq!(status, 0, "{out}");
-    assert_eq!(places(&file, &err), ["2:165", "4:11"]);
-    let bound = &err[err.find(&format!("{file}:4:")).unwrap()..];
-    assert_eq!(bound, star_warning(&file, &src, 4, 11, "a * 2".len(), 1));
+    assert_eq!(places(&file, &err), ["2:165", "2:165"]);
+    assert!(err.ends_with(&star_warning(&file, &src)), "{err}");
     assert_eq!(run(&file, &["--addresses"]), (0, err));
 }
 
 #[test]
-fn each_read_and_each_bound_value_has_its_own_warning() {
-    // One question asked at several places is one warning at each place, in order of place:
-    // two reads on one line, reads in the two arms of an `if`, and two bound values.
+fn reads_and_bound_values_add_no_warning_to_the_test() {
+    // DESIGN.md 5944: a question refused at one place twice is one warning, and the question
+    // about `a` is refused at the test whatever reads `a`: two reads on one line, reads in the
+    // two arms of an `if`, and two bound values each give the test's two warnings and no more.
+    // Changed from the lazy-only placement (FAIL-main-refused-warning-placement), which gave
+    // one warning at each read or value (3:13 3:25; 3:25 3:44; 4:11 5:11).
     for (name, body, expected) in [
         (
             "two_reads",
             "    100 div a + 100 div a\n",
-            &["2:165", "3:13", "3:25"][..],
+            &["2:165", "2:165"][..],
         ),
         (
             "two_arms",
             "    if x >= 3 { 100 div a } else { 100 div (a + 1) }\n",
-            &["2:165", "3:25", "3:44"],
+            &["2:165", "2:165"],
         ),
         (
             "two_values",
             "    {\n      b = a * 2;\n      c = a * 3;\n      100 div b + 100 div c\n    }\n",
-            &["2:165", "4:11", "5:11"],
+            &["2:165", "2:165"],
         ),
     ] {
         let file = unit(
@@ -376,7 +385,9 @@ fn each_read_and_each_bound_value_has_its_own_warning() {
 }
 
 /// One [`star`] function with `n` bound values `b0 = a * 2`, ... and a sum of `n` reads of `a`
-/// and one read of each value: `2 n` questions refused in one scope, one at each value and read.
+/// and one read of each value: `2 n` reads and values in the scope of a refused test, whose two
+/// questions are placed at the test (DESIGN.md 5944). Changed from the lazy-only placement
+/// (FAIL-main-refused-warning-placement), which gave one warning at each value and read.
 pub(super) fn many_placed_refusals(n: usize) -> String {
     let values: String = (0..n).map(|i| format!("      b{i} = a * 2;\n")).collect();
     let reads: Vec<String> = (0..n)
@@ -387,12 +398,12 @@ pub(super) fn many_placed_refusals(n: usize) -> String {
     program(&star("f", &body))
 }
 
-/// `zedc test` on [`many_placed_refusals`]`(n)` in `file` passes with `2n` placed warnings and
-/// one more.
+/// `zedc test` on [`many_placed_refusals`]`(n)` in `file` passes with the test's two warnings,
+/// for every `n` (was `2 n + 1` under the lazy-only placement).
 pub(super) fn placed_refusals(file: &str, n: usize) {
     let (status, _, err) = test(&[file]);
     assert_eq!(status, 0);
-    assert_eq!(firsts(&err).len(), 2 * n + 1);
+    assert_eq!(firsts(&err).len(), 2, "n = {n}");
 }
 
 #[test]
@@ -450,8 +461,10 @@ fn the_reads_of_one_scope_ask_the_solver_each_question_once() {
     let (one, w1) = solved_for_reads(1);
     let (eight, w8) = solved_for_reads(8);
     assert_eq!(eight, one, "systems solved for 8 reads against 1 read");
-    // An answer looked up still gives its warning at each read: one at the test and one per read.
-    assert_eq!((w1, w8), (2, 9));
+    // Both questions are refused at the test however many reads there are (DESIGN.md 5944).
+    // Changed from the lazy-only placement (FAIL-main-refused-warning-placement), which gave one
+    // warning at the test and one per read: (2, 9).
+    assert_eq!((w1, w8), (2, 2));
 }
 
 /// The place `line:col` of each warning `zedc::run::load` gives for `src`.
