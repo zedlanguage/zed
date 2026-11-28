@@ -5,7 +5,36 @@
 
 /// Writes the unit `src` as `file` in test directory `name`, kept apart from the other tests'.
 pub(super) fn unit(name: &str, file: &str, src: &str) -> String {
+    lazy_equals_eager(src);
     super::widen_test::unit(&format!("refused_{name}"), file, src)
+}
+
+/// The diagnostics of `src`: the front end's warnings or rejections, and the warnings of the
+/// program `run::load` makes or the reason it does not.
+fn diagnostics(src: &str) -> String {
+    match zedc::run::load_front(src.as_bytes()) {
+        Err(why) => format!("not loaded: {why}"),
+        Ok((front, loaded)) => {
+            let front = front.map(|(_, _, warnings)| warnings);
+            let loaded = loaded.map(|p| p.warnings().to_vec());
+            format!("{front:?}\n{loaded:?}")
+        }
+    }
+}
+
+/// FAIL-main-refused-warning-placement: `src` gives the same diagnostics, each warning at the
+/// same place, with the checker's scopes lazy, as it makes them, and with every scope eager
+/// (`lazy_check::eager`), by the author's rule of 2026-11-28 that lazy and eager give the same
+/// result always. Every unit of these tests is checked so ([`unit`], [`solved_for_reads`]).
+/// Red on 46be002ec, where a lazy leaf put the question of [`star`] at each read of `a` and an
+/// eager one put it at the test.
+fn lazy_equals_eager(src: &str) {
+    let lazy = diagnostics(src);
+    let eager = zedc::store::product::lazy_check::eager(|| diagnostics(src));
+    assert_eq!(
+        lazy, eager,
+        "lazy (left) and eager (right) scopes differ for\n{src}"
+    );
 }
 
 /// Four conditions on four variables that the checker cannot solve exactly: removing any one
@@ -402,6 +431,7 @@ fn many_refusals_each_warned() {
 fn solved_for_reads(n: usize) -> (u64, usize) {
     let reads = vec!["100 div a"; n].join(" + ");
     let text = program(&star("f", &format!("    {reads}\n")));
+    lazy_equals_eager(&text);
     zedc::store::presburger::systems_solved();
     let (info, _) = zed_tests::step_helpers::l01_26_type_resolution::info(&text);
     (
@@ -422,4 +452,75 @@ fn the_reads_of_one_scope_ask_the_solver_each_question_once() {
     assert_eq!(eight, one, "systems solved for 8 reads against 1 read");
     // An answer looked up still gives its warning at each read: one at the test and one per read.
     assert_eq!((w1, w8), (2, 9));
+}
+
+/// The place `line:col` of each warning `zedc::run::load` gives for `src`.
+fn load_places(src: &str) -> Vec<String> {
+    let program = zedc::run::load(src.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    program
+        .warnings()
+        .iter()
+        .map(|d| format!("{}:{}", d.line, d.col))
+        .collect()
+}
+
+#[test]
+fn a_read_asks_no_question_its_test_did_not_ask() {
+    // DESIGN.md 5944 places a question refused by a read of a scope at the read. Since
+    // aa28da140 (a leaf is lazy only when nothing reads it) no program on main reaches that
+    // clause: the scope a read uses holds every question its test asked, and the binders, calls,
+    // quotients and remainders a read brings ask none more (FAIL-main-refused-warning-placement:
+    // the m0_12 census and step units place nothing at a read or a bound value). Whether the
+    // clause, and the placement at a read and at a bound value in `walk.rs`, go or get a program
+    // is SPEC-refused-read-placement-dead. Each read here, under a refused test, has every
+    // warning at the test; if a read comes to place a question again, this test names it.
+    // Negative control: the same read under a test the checker answers has no warning, so the
+    // warnings are the refused test's, not the read's.
+    let refused = format!("a - w - x - y - z >= 0 && {GROWTH}");
+    for (read, answered) in [
+        ("100 div a", "a >= 1"),
+        ("100 div a + 100 div a", "a >= 1"),
+        ("{ b = a * 2; 100 div b }", "a >= 1"),
+        ("100 div (a div 3 + 1)", "a >= 0"),
+        ("100 div (a mod 7 + 1)", "a >= 0"),
+        ("{ b = a div 3; 100 div (b + 1) }", "a >= 0"),
+        ("100 div (x div 3 + 1)", "x >= 0"),
+        ("100 div (x mod 5 + 1)", "x >= 0"),
+        ("100 div (a - w - x - y - z + 1)", "a - w - x - y - z >= 0"),
+    ] {
+        let unit = |test: &str| {
+            program(&format!(
+                "f(a: int, x: int, y: int, z: int, w: int) = if {test} {{ {read} }} else {{ 0 }};\n"
+            ))
+        };
+        let src = unit(&refused);
+        lazy_equals_eager(&src);
+        let at = format!("1:{}", src.find(LAST).unwrap() + 1);
+        let places = load_places(&src);
+        assert!(!places.is_empty(), "{read}: the refused test warns");
+        assert!(
+            places.iter().all(|p| *p == at),
+            "{read}: {places:?}, not all at {at}"
+        );
+        let control = unit(answered);
+        lazy_equals_eager(&control);
+        assert_eq!(
+            load_places(&control),
+            Vec::<String>::new(),
+            "{read} under {answered}"
+        );
+    }
+}
+
+#[test]
+fn the_eager_switch_makes_every_scope_eager() {
+    // Control for the lazy-against-eager comparisons above and in m0_12: they compare two
+    // different checks only if `lazy_check::eager` keeps `Scope::lazy` from making a scope lazy.
+    use zedc::store::product::Scope;
+    assert!(Scope::new([]).lazy().is_lazy());
+    assert!(!zedc::store::product::lazy_check::eager(|| Scope::new([])
+        .lazy()
+        .is_lazy()));
+    // The switch is undone when the closure returns.
+    assert!(Scope::new([]).lazy().is_lazy());
 }

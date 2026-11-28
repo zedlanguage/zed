@@ -17,7 +17,7 @@ use zedc::interp::prelude;
 use zedc::store::preimage::Scoped;
 use zedc::store::presburger::extend::Extending;
 
-use super::{programs, refusals};
+use super::{programs, refusals_both};
 
 /// A program of `programs.txt` that the census listed as refused, by the hash in its origin;
 /// the window `lo..=hi` on every parameter of `ok` in which the interpreter is asked; and
@@ -141,7 +141,7 @@ fn each_program_that_left_the_census_is_decided_rightly() {
             .find(|(o, _)| o.ends_with(&suffix))
             .unwrap_or_else(|| panic!("{suffix} is a program of programs.txt"));
         let mut out = String::new();
-        refusals(origin, text, &mut out);
+        refusals_both(origin, text, &mut out);
         assert!(out.is_empty(), "{origin} has a refusal:\n{out}");
 
         let unit = elab(text).unwrap_or_else(|e| panic!("{origin}: {e:?}"));
@@ -217,7 +217,7 @@ fn each_bucket_program_whose_domains_differ_is_rejected() {
             .find(|(o, _)| o.ends_with(&suffix))
             .unwrap_or_else(|| panic!("{suffix} is a program of programs.txt"));
         let mut out = String::new();
-        refusals(origin, text, &mut out);
+        refusals_both(origin, text, &mut out);
         assert!(out.is_empty(), "{origin} has a refusal:\n{out}");
         let messages: Vec<String> = match &*zedc::query::Db::new().front(text) {
             Ok(_) => panic!("{origin} is accepted"),
@@ -260,7 +260,7 @@ fn the_bucket_program_whose_variables_are_bounded_by_one_carrier_is_accepted() {
         .find(|(o, _)| o.ends_with(&suffix))
         .unwrap_or_else(|| panic!("{suffix} is a program of programs.txt"));
     let mut out = String::new();
-    refusals(origin, text, &mut out);
+    refusals_both(origin, text, &mut out);
     assert!(out.is_empty(), "{origin} has a refusal:\n{out}");
     match &*zedc::query::Db::new().front(text) {
         Ok((_, _, warnings)) => assert!(

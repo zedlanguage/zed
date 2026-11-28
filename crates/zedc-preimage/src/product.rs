@@ -10698,6 +10698,10 @@ impl Scope {
     /// sequences of `a_lazy_scope_settles_each_name_to_the_eager_product` check equality
     /// after every step of up to 12, joins among them.
     pub fn lazy(mut self) -> Scope {
+        #[cfg(feature = "preimage-ref")]
+        if lazy_check::eager_scopes() {
+            return self;
+        }
         if !self.lazy {
             // The bindings made while the scope was eager are kept in `read_by` now, once.
             let bound: Vec<(Arc<str>, Binding)> = (self.bindings.iter())
@@ -32635,6 +32639,24 @@ pub mod lazy_check {
         static ON: Cell<bool> = const { Cell::new(false) };
         static COMPARED: Cell<u64> = const { Cell::new(0) };
         static DIFFERENCES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static EAGER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// `f` run with every scope eager on this thread: [`Scope::lazy`](super::Scope::lazy)
+    /// returns its scope unchanged, so the checker's root scopes, and every scope made from
+    /// them, take the eager steps. A test runs a unit both ways and requires the same
+    /// diagnostics (FAIL-main-refused-warning-placement:
+    /// `l01_29_repairs_and_printing::refused_warning` and `m0_12_refusal_census`).
+    pub fn eager<T>(f: impl FnOnce() -> T) -> T {
+        let was = EAGER.replace(true);
+        let out = f();
+        EAGER.set(was);
+        out
+    }
+
+    /// Whether scopes are kept eager on this thread ([`eager`]).
+    pub(super) fn eager_scopes() -> bool {
+        EAGER.get()
     }
 
     /// Starts comparing on this thread, with no read counted and no difference found.

@@ -99,6 +99,26 @@ fn refusals(origin: &str, text: &str, out: &mut String) {
     }
 }
 
+/// [`refusals`] of `text`, with the checker's scopes lazy, as it makes them, and again with every
+/// scope eager (`lazy_check::eager`): the two lists must be the same, each refusal at the same
+/// site, by the author's rule of 2026-11-28 that lazy and eager give the same result always
+/// (FAIL-main-refused-warning-placement). Every census of a unit uses it: the enabled fences, the
+/// step units, the pieces of `programs.txt` and the programs that left the census (`decided`).
+/// Red on 46be002ec, whose lazy scopes placed the refused question of
+/// `l01_29_repairs_and_printing::refused_warning`'s `star` units at each read where eager ones
+/// place it at the test.
+fn refusals_both(origin: &str, text: &str, out: &mut String) {
+    let mut lazy = String::new();
+    refusals(origin, text, &mut lazy);
+    let mut eager = String::new();
+    zedc::store::product::lazy_check::eager(|| refusals(origin, text, &mut eager));
+    assert_eq!(
+        lazy, eager,
+        "{origin}: lazy (left) and eager (right) scopes differ"
+    );
+    out.push_str(&lazy);
+}
+
 /// Writes one line of the census to `out`.
 fn line(out: &mut String, origin: &str, site: &str, severity: &str, kinds: &[&str], why: &str) {
     let why = why.trim().replace('\n', " / ");
@@ -145,7 +165,7 @@ fn enabled_fences() {
         .chain(zed_tests::fences::readme());
     let mut n = 0;
     for f in fences.filter(|f| f.layer <= zed_tests::oracle::ENABLED && !f.notation) {
-        refusals(&f.key, &f.text, &mut out);
+        refusals_both(&f.key, &f.text, &mut out);
         n += 1;
     }
     assert!(n > 0, "the spec and the README have enabled fences");
@@ -182,7 +202,7 @@ fn step_units() {
             .expect("under the steps")
             .display()
             .to_string();
-        refusals(&name, &text, &mut out);
+        refusals_both(&name, &text, &mut out);
     }
     insta::assert_snapshot!(report(&out));
 }
@@ -298,7 +318,7 @@ fn census(units: &[&(String, String)]) -> String {
     assert!(!units.is_empty(), "the piece of the programs holds units");
     let mut out = String::new();
     for (origin, text) in units {
-        refusals(origin, text, &mut out);
+        refusals_both(origin, text, &mut out);
     }
     report(&out)
 }
