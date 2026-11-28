@@ -8885,6 +8885,10 @@ enum Mode {
     Outside,
 }
 
+/// A verdict kept in [`Cx::closed_compared`], with the two lists of rows it was given for,
+/// held so that no other list takes their addresses while the entry stands.
+type ClosedVerdict = (bool, [Members<Row>; 2]);
+
 /// The state of one comparison of function types ([`fits_sig`], [`Ty::sub`]).
 #[derive(Default)]
 struct Cx<'s> {
@@ -8915,6 +8919,11 @@ struct Cx<'s> {
     /// was refused if it was, by their two numbers ([`Comparing::kept_rows_in`]): kept for the
     /// whole comparison, as `fitted` is.
     kept_compared: HashMap<(NodeId, NodeId), Fitted>,
+    /// The verdict of each comparison of one closed union of tuples within another that the
+    /// kernel decided ([`Comparing::sub_by_shape`]), by the addresses of their two lists of
+    /// rows ([`Members::node`]), each list held so no other list takes its address: kept for
+    /// the whole comparison.
+    closed_compared: HashMap<(usize, usize), ClosedVerdict>,
     /// The names of `rigid` and `fns` made by the comparisons open now, last made last.
     made: Vec<Arc<str>>,
     /// The number of names made: a quote is in no name a program writes, and the count keeps
@@ -9006,10 +9015,10 @@ struct Cx<'s> {
     /// refused comparison answers false, whatever else it found ([`Cx::decided`]).
     unchosen: Option<String>,
     /// The tuple and payload shapes of each component of a row or payload shape compared, filed
-    /// once for the comparison ([`Filed`]), by the number of the row or shape ([`NodeId`]) and
-    /// the component's place. The rows and shapes may be made during the comparison and dropped
-    /// before it ends, so they are keyed by number, which no later node takes, not by address.
-    filed: HashMap<(NodeId, usize), Arc<Filed>>,
+    /// once for the comparison ([`Filed`]), by what [`Filed::new`] reads of the component
+    /// ([`FiledKey`]), with its list of rows held so that no other list takes its address
+    /// while the entry stands.
+    filed: HashMap<FiledKey, (Arc<Filed>, Members<Row>)>,
     /// The own variables of the function types the open comparisons are inside that each
     /// reads as itself or, when a comparison around it already reads that name so, as a new
     /// name ([`Cx::open`]), innermost last, each with its bound, `None` when it has none: a
@@ -9609,28 +9618,11 @@ macro_rules! comparing {
 }
 
 /// Where the type a comparison holds pieces against sits: a component of a row or payload shape
-/// of the expected side, at its place (items, then fields), or elsewhere.
+/// of the expected side, or elsewhere.
 #[derive(Clone, Copy)]
-enum Site<'a> {
-    In(Holder<'a>, usize),
+enum Site {
+    In,
     Other,
-}
-
-/// A row or payload shape that holds the type a comparison holds pieces against.
-#[derive(Clone, Copy)]
-enum Holder<'a> {
-    Row(&'a Row),
-    Shape(&'a Shape),
-}
-
-impl Holder<'_> {
-    /// Its number, a key of [`Cx::filed`] with the place.
-    fn node(self) -> NodeId {
-        match self {
-            Holder::Row(r) => r.node(),
-            Holder::Shape(s) => s.node(),
-        }
-    }
 }
 
 /// What a component of a shape of the expected side holds, for [`Choices`]: one value, the
@@ -9815,9 +9807,10 @@ fn meet(ms: impl IntoIterator<Item = Member>) -> Member {
 /// that files each component of a row it meets ([`Comparing::filed`]) files only that
 /// component's top places where the component is one shape: for `shared_tuples(n, B) <:
 /// shared_tuples(n, C)` (`(t, t)`, `t` the same `n - 1` deep), n places over its n levels,
-/// where filing down to the bottom at each level filed n²/2. Not covered: several shapes told
-/// apart deep inside distinct rows, met as a component at each of many rows that share them,
-/// are filed again at each; a memo of the places inside by row would file them once.
+/// where filing down to the bottom at each level filed n²/2. Several shapes told apart deep
+/// inside distinct rows, met as a component at each of many rows that share them, are filed
+/// once for all of those rows ([`FiledKey`], FAIL-sub-shapes-deep-separate-rows-reindexed);
+/// filed again at each before, O(n·d) for n rows and d places inside.
 /// Tests: `ty::tests::sub_of_shared_tuples_with_a_variable_allocates_linear_bytes` (56.65
 /// times the bytes at 8n before), l01_26 `bench::deep_ops::
 /// sub_of_shared_tuples_with_a_variable_takes_linear_time`; for (1) to (4), l01_26 fits
@@ -9956,7 +9949,12 @@ impl Choices {
     /// The shapes, each by its index in its list, the keys of its components ([`class`]) and
     /// its components, all of one width. Linear in the shapes' components, and in the rows of
     /// the places filed inside them, each row once a shape; no place inside a component that is
-    /// one row in every shape is filed, so none for one shape ([`TuplePlace`] (7), (8)).
+    /// one row in every shape is filed, so none for one shape ([`TuplePlace`] (7), (8)). A
+    /// component shared by many rows is filed here once for the comparison, not once for each
+    /// row that holds it ([`FiledKey`], FAIL-sub-shapes-deep-separate-rows-reindexed). A memo
+    /// of the places inside each row was weighed and not used: a row's places depend on the
+    /// other shapes (a path where every shape is one row files nothing inside, and the places
+    /// of all shapes are numbered path by path), so they are not a function of the row alone.
     fn new<'k>(shapes: impl IntoIterator<Item = (usize, &'k [CompKey], Vec<&'k Ty>)>) -> Choices {
         // The groups by the places where a shape's components have a class, each with whether
         // it is one value there; each group's places are set once all are filed.
@@ -10226,6 +10224,45 @@ fn member_hit(table: Option<&MemberTable>, xs: &[&Ty]) -> Option<usize> {
 /// The shapes given to [`Choices::new`]: each by its index in its list, the keys of its
 /// components (`K`, borrowed or owned) and its components.
 type ShapesKeyed<'r, K> = Vec<(usize, K, Vec<&'r Ty>)>;
+
+/// What [`Filed::new`] reads of a type, as a key of [`Cx::filed`]: the address of its list of
+/// rows ([`Members::node`]; none for no row), and each atom name it lists payloads of, with
+/// the numbers of those payload shapes ([`Shape::node`]), none where any payload is held.
+///
+/// Proof that two types of one key are filed alike (row
+/// FAIL-sub-shapes-deep-separate-rows-reindexed). [`Filed::new`] reads only the rows of
+/// `t.tuples`, in order, and the names and shapes of `t.payloads`, in order. A list of rows is
+/// never changed once made, and its address names it while a clone is held, which the entry
+/// of [`Cx::filed`] holds, so no list made later takes that address while the entry stands;
+/// a shape's number is never another shape's ([`NodeId`]), and a shape is never changed. So
+/// two types of one key have the same rows and payload shapes in the same order, and
+/// [`Filed::new`], a function of those, files them alike.
+///
+/// Why (FAIL-sub-shapes-deep-separate-rows-reindexed): keyed before by the row or shape that
+/// holds the component and the component's place, a component shared by n rows was filed
+/// again at each, and filing a union of shapes told apart only d deep, in distinct rows, files
+/// d places inside each ([`TuplePlace`] (8)): O(n·d), n² for d = n, in a type of size O(n)
+/// (`ty::tests::sub_of_rows_sharing_a_variable_component_allocates_linear_bytes`: 40.8 times
+/// the bytes at 8n before). Keyed by the component, it is filed once. Complexity tradeoff:
+/// naive version, the one before; used, a key of O(1) for the rows and O(p) for p payload
+/// shapes, which [`Filed::new`] reads anyway. Given up: two distinct lists of rows that share
+/// rows are filed apart, each in its size.
+#[derive(PartialEq, Eq, Hash)]
+struct FiledKey(Option<usize>, Vec<(Arc<str>, Option<Vec<NodeId>>)>);
+
+impl FiledKey {
+    fn of(t: &Ty) -> FiledKey {
+        let payloads = (t.payloads.iter())
+            .map(|(n, ss)| {
+                (
+                    n.clone(),
+                    ss.as_ref().map(|ss| ss.iter().map(Shape::node).collect()),
+                )
+            })
+            .collect();
+        FiledKey(t.tuples.node().map(|p| p as usize), payloads)
+    }
+}
 
 impl Filed {
     /// In the size of `t`'s tuples and payloads. The keys of the tuples are those each row
@@ -11047,8 +11084,8 @@ thread_local! {
 /// What the comparison of the pieces of one type with a type `t` of the expected side keeps
 /// between the pieces: where `t` sits, its shapes filed once a piece needs them, and the
 /// buckets of its tuple shapes searched past their first shape, each with the tuple that did.
-struct Search<'a> {
-    site: Site<'a>,
+struct Search {
+    site: Site,
     filed: Option<Arc<Filed>>,
     searched: Searched<usize, Row>,
     /// The pins of the bindings in the buckets of its tuple shapes ([`Bound`]).
@@ -11057,8 +11094,8 @@ struct Search<'a> {
     fns: Option<Rc<FnIndex>>,
 }
 
-impl<'a> Search<'a> {
-    fn new(site: Site<'a>) -> Search<'a> {
+impl Search {
+    fn new(site: Site) -> Search {
         Search {
             site,
             filed: None,
@@ -12390,11 +12427,8 @@ impl<'m, 's> Comparing<'m, 's> {
                 return kept;
             }
             let mut ok = true;
-            for (j, (c, d)) in cs.iter().zip(&ds).enumerate() {
-                if !self
-                    .sub_by_shape(c, d, &mut b, Site::In(Holder::Row(&ds), j))
-                    .await
-                {
+            for (c, d) in cs.iter().zip(&ds) {
+                if !self.sub_by_shape(c, d, &mut b, Site::In).await {
                     ok = false;
                     break;
                 }
@@ -13400,11 +13434,8 @@ impl<'m, 's> Comparing<'m, 's> {
             let pairs =
                 (a.items.iter().zip(&b.items)).chain(a.fields.values().zip(b.fields.values()));
             let mut ok = true;
-            for (j, (x, y)) in pairs.enumerate() {
-                if !self
-                    .sub_by_shape(x, y, &mut binds, Site::In(Holder::Shape(&b), j))
-                    .await
-                {
+            for (x, y) in pairs {
+                if !self.sub_by_shape(x, y, &mut binds, Site::In).await {
                     ok = false;
                     break;
                 }
@@ -13417,18 +13448,19 @@ impl<'m, 's> Comparing<'m, 's> {
     /// The tuple and payload shapes of `t`, the type `search` compares pieces with, filed
     /// ([`Filed`]): once for the pieces of one type, and once for the whole comparison where `t`
     /// is a component of a row or payload shape, which a comparison may meet once for each
-    /// member of a union on the other side.
-    fn filed(&self, t: &Ty, search: &mut Search<'_>) -> Arc<Filed> {
+    /// member of a union on the other side. Where many rows or shapes share the component, it
+    /// is filed once for all of them ([`FiledKey`]).
+    fn filed(&self, t: &Ty, search: &mut Search) -> Arc<Filed> {
         if let Some(f) = &search.filed {
             return f.clone();
         }
         let f = match search.site {
             Site::Other => Arc::new(Filed::new(t)),
-            Site::In(h, j) => {
+            Site::In => {
                 let mut cx = self.cx.borrow_mut();
-                (cx.filed.entry((h.node(), j)))
-                    .or_insert_with(|| Arc::new(Filed::new(t)))
-                    .clone()
+                let (f, _) = (cx.filed.entry(FiledKey::of(t)))
+                    .or_insert_with(|| (Arc::new(Filed::new(t)), t.tuples.clone()));
+                f.clone()
             }
         };
         search.filed = Some(f.clone());
@@ -13882,7 +13914,7 @@ impl<'m, 's> Comparing<'m, 's> {
         of: &Ty,
         t: &Ty,
         binds: &mut Binds,
-        search: &mut Search<'_>,
+        search: &mut Search,
     ) -> bool {
         // Called once `s` is in `t`'s set, with no carrier holding an atom: an atom of `s`
         // whose payloads `t` does not list is one whose payloads `t` holds all of. So only the
@@ -14105,13 +14137,7 @@ impl<'m, 's> Comparing<'m, 's> {
     /// 2026-11-21, sec. 6.2, Lemmas 6.4 and 6.5, sketched at [`Self::held_together`]), which
     /// decomposes a product type into the
     /// union of products and checks each; here only where one shape does not hold the row.
-    async fn row_in(
-        &'m self,
-        cs: &Row,
-        t: &Ty,
-        search: &mut Search<'_>,
-        binds: &mut Binds,
-    ) -> bool {
+    async fn row_in(&'m self, cs: &Row, t: &Ty, search: &mut Search, binds: &mut Binds) -> bool {
         let filed = self.filed(t, search);
         // No tuple shape of `t` has the length of `cs`: the answer is no, and no split is made
         // (PERF-fold-projection-fast-path). Proof that it is the answer the splits below give:
@@ -14247,7 +14273,7 @@ impl<'m, 's> Comparing<'m, 's> {
             let before = self.begin_alone();
             let mut at = None;
             for (j, (c, d)) in cs.iter().zip(&ds).enumerate() {
-                if !(self.sub_by_shape(c, d, &mut b, Site::In(Holder::Row(&ds), j))).await {
+                if !(self.sub_by_shape(c, d, &mut b, Site::In)).await {
                     at = Some(j);
                     break;
                 }
@@ -14345,8 +14371,12 @@ impl<'m, 's> Comparing<'m, 's> {
 
     /// [`Comparing::sub_in`] with each tuple piece held by one tuple shape of `other`: the rule
     /// for the components of a tuple, whose joint check is the kernel's on the whole tuple.
-    /// `other` sits at `site`.
-    async fn sub_by_shape(&'m self, t: &Ty, other: &Ty, binds: &mut Binds, site: Site<'_>) -> bool {
+    /// `other` sits at `site`. Two types that hold no variable, function or unknown at any
+    /// depth are decided by the kernel instead ([`Comparing::closed_by_form`]).
+    async fn sub_by_shape(&'m self, t: &Ty, other: &Ty, binds: &mut Binds, site: Site) -> bool {
+        if let Some(ok) = self.closed_by_form(t, other).await {
+            return ok;
+        }
         let mut search = Search::new(site);
         for p in t.pieces_lazily() {
             if !accepts(other, &p, t, binds, &mut search, self).await {
@@ -14354,6 +14384,85 @@ impl<'m, 's> Comparing<'m, 's> {
             }
         }
         true
+    }
+
+    /// Whether `t` is within `other` where neither holds a variable, a function or the unknown
+    /// at any depth, outside functions or in its payloads, decided by the kernel on the two
+    /// exact kernel types ([`Comparing::by_form`], as [`Comparing::sub_near`] decides such
+    /// pieces); none where one side holds such a part or the kernel refused, and
+    /// [`Comparing::sub_by_shape`] then goes on by the rule of one shape. Where each side is
+    /// a union of tuples and nothing else, the verdict is kept for the whole comparison
+    /// ([`Cx::closed_compared`]) and given again for the same two lists of rows.
+    ///
+    /// Proof that the verdict is the one the rule of one shape gives wherever that rule gives
+    /// one without a refusal, and is never a wrong yes (row
+    /// FAIL-sub-shapes-deep-separate-rows-reindexed). (1) A row or payload shape has an exact
+    /// kernel type only where no component holds a function, a variable or the unknown at any
+    /// depth ([`Row::kernel`]), and the test below asks it of every row and shape of both
+    /// sides, with no variable, function or unknown at their top. (2) So the rule of one shape
+    /// binds nothing here ([`accepts`] binds only a variable of `other`, and `t` has no
+    /// variable piece) and reads no binding, no rigid variable and no function: its verdict
+    /// is whether each value of `t` is a value of `other`, found shape by shape, with a row
+    /// held by no one shape split at a component until each part is held
+    /// ([`Comparing::row_in`]). (3) The exact kernel types hold exactly the values of the two
+    /// types, the payloads of atoms read ([`Ty::exact_data`]), and [`Comparing::by_form`]
+    /// answers whether one is within the other, or nothing (refused), so where it answers it
+    /// answers the question of (2). (4) The rule of one shape may also refuse a member that
+    /// searches past a bucket another member searched past ([`Comparing::search`]); that
+    /// guards bindings made in an order other than written order, and by (2) none are made,
+    /// so the kernel's verdict stands there too, as at the top of a comparison, where
+    /// [`Comparing::sub_near`] gives such pieces to the kernel first. Proof that a kept
+    /// verdict is right: by (2) and (3) it reads only the values of the two types; with the
+    /// set listing nothing and no payloads, those are the values of their rows, which the
+    /// address of the list of rows names while the list is held ([`Members::node`]), and
+    /// the entry holds both lists. `solve` is read only for payloads, which these have none
+    /// of.
+    ///
+    /// Complexity tradeoff (FAIL-sub-shapes-deep-separate-rows-reindexed): naive version, as
+    /// before, a closed component compared by the rule of one shape, one level of tuples in
+    /// each frame, each level filing its shapes and building and testing the union of their
+    /// kernel types ([`Searched::closed_left_out`]) at the cost of the depth below it, O(d²)
+    /// for a tuple d deep (`ty::tests::sub_of_a_deep_closed_component_allocates_linear_bytes`:
+    /// 55.26 times the bytes from d = 125 to 1000); and a component shared by n rows decided
+    /// again at each row, O(n·d) for n rows and a union of tuples d deep, n² for d = n, in a
+    /// type of size O(n)
+    /// (`ty::tests::sub_of_rows_sharing_a_component_told_apart_deep_allocates_linear_bytes`:
+    /// 53.16 times the bytes from n = 125 to 1000).
+    /// Used: one kernel decision for the whole component, O(d), and one hash lookup for each
+    /// meeting after the first. Checking that both sides are closed reads the flags kept in
+    /// each row and shape, O(rows + shapes) at the top only. Given up: a closed side whose set
+    /// lists a value or that has payloads is decided by the kernel each time it is met, not
+    /// kept, which costs its size at each meeting; a side that holds a variable goes the old
+    /// way.
+    async fn closed_by_form(&'m self, t: &Ty, other: &Ty) -> Option<bool> {
+        let closed = |t: &Ty| {
+            t.vars.is_empty()
+                && t.fns.is_empty()
+                && !t.dynamic
+                && t.tuples.iter().all(|r| r.0.exact.is_some())
+                && t.payload_shapes().all(|s| s.0.exact.is_some())
+        };
+        if !closed(t) || !closed(other) {
+            return None;
+        }
+        let rows_only = |t: &Ty| t.set.lists_nothing() && t.payloads.is_empty();
+        let key = (rows_only(t) && rows_only(other))
+            .then(|| Some((t.tuples.node()? as usize, other.tuples.node()? as usize)))
+            .flatten();
+        if let Some(key) = key
+            && let Some((ok, _)) = self.cx.borrow().closed_compared.get(&key)
+        {
+            return Some(*ok);
+        }
+        let ok = self.by_form(t, other, None).await?;
+        if let Some(key) = key {
+            let lists = [t.tuples.clone(), other.tuples.clone()];
+            self.cx
+                .borrow_mut()
+                .closed_compared
+                .insert(key, (ok, lists));
+        }
+        Some(ok)
     }
 
     /// [`Ty::diff`] of `t` and `u`, a tuple compared with `u` as [`Ty::sub_with`] compares, with
@@ -17870,7 +17979,7 @@ async fn accepts<'m>(
     p: &Piece,
     of: &Ty,
     binds: &mut Binds,
-    search: &mut Search<'_>,
+    search: &mut Search,
     c: &'m Comparing<'m, '_>,
 ) -> bool {
     if t.dynamic {
@@ -18087,7 +18196,7 @@ async fn accepts<'m>(
             search.bound = BoundTable::new();
             Some(v)
         }
-        Site::In(..) => None,
+        Site::In => None,
     });
     match found {
         Some(v) => {
@@ -27735,6 +27844,102 @@ mod tests {
             "bytes",
             bytes(125),
             bytes(1000),
+            1,
+        );
+    }
+
+    /// The one-tuple `((…(b,)…),)`, `d` deep.
+    fn nested(d: usize, b: i64) -> Ty {
+        (0..d).fold(Ty::lit(&Value::Int(b)), |t, _| Ty::tuple(vec![t]))
+    }
+
+    /// The bytes `a.sub(b)` allocates, which must hold, on a thread of its own.
+    fn sub_bytes(a: &Ty, b: &Ty) -> u64 {
+        crate::scaling::on_a_thread(64 << 20, || {
+            (crate::scaling::Meter::new())
+                .work(|| assert!(a.sub(b, &mut Binds::new())))
+                .bytes
+        })
+    }
+
+    #[test]
+    fn sub_of_a_deep_closed_component_allocates_linear_bytes() {
+        // FAIL-sub-shapes-deep-separate-rows-reindexed: `(s, B)` against `(s | s', C)`, `s` and
+        // `s'` the one-tuples d deep with 0 and 1 at the bottom. The variables make the
+        // comparison go component by component ([`Comparing::rows`]); the component `s`, which
+        // holds no variable, was compared one level of tuples in each frame, each level paying
+        // the depth below it ([`Searched::closed_left_out`]): d² (55.26 times the bytes from
+        // d = 125 to 1000 before). Now the kernel decides it once ([`Comparing::closed_by_form`]).
+        let bytes = |d: usize| {
+            let a = Ty::tuple(vec![nested(d, 0), Ty::var("B".into())]);
+            let t = nested(d, 0).union(&nested(d, 1));
+            sub_bytes(&a, &Ty::tuple(vec![t, Ty::var("C".into())]))
+        };
+        crate::scaling::hold(
+            "sub of a closed component 125 and 1000 deep",
+            "bytes",
+            bytes(125),
+            bytes(1000),
+            1,
+        );
+    }
+
+    #[test]
+    fn sub_of_rows_sharing_a_component_told_apart_deep_allocates_linear_bytes() {
+        // FAIL-sub-shapes-deep-separate-rows-reindexed: `(j, s_j, B)` for j below n, `s_j` one of
+        // the two one-tuples n deep `s_0` and `s_1`, with `j % 2` at the bottom, against
+        // `(j, t, C)`, every row with the one component `t = s_0 | s_1`, whose two shapes are
+        // told apart only n deep, in distinct rows; the type is O(n), its parts shared. Each row
+        // decided `s_j` within `t` again, the kernel's union of `t` made again each time and
+        // walked n deep: n² in all (53.16 times the bytes at 8n before). Now the verdict for the pair is kept for the comparison
+        // ([`Cx::closed_compared`]).
+        let bytes = |n: usize| {
+            let t = nested(n, 0).union(&nested(n, 1));
+            let s = [nested(n, 0), nested(n, 1)];
+            let row = |j: usize, c: Ty, v: &str| {
+                Ty::tuple(vec![Ty::lit(&Value::Int(j as i64)), c, Ty::var(v.into())])
+            };
+            let (mut a, mut b) = (Ty::empty(), Ty::empty());
+            for j in 0..n {
+                a = a.union(&row(j, s[j % 2].clone(), "B"));
+                b = b.union(&row(j, t.clone(), "C"));
+            }
+            sub_bytes(&a, &b)
+        };
+        crate::scaling::hold(
+            "sub of rows sharing a component told apart deep, 125 and 1000 rows",
+            "bytes",
+            bytes(125),
+            bytes(1000),
+            1,
+        );
+    }
+
+    #[test]
+    fn sub_of_rows_sharing_a_variable_component_allocates_linear_bytes() {
+        // FAIL-sub-shapes-deep-separate-rows-reindexed: `(j, p_j)` for j below n, `p_j` one of
+        // `(s_0, B)` and `(s_1, B)`, against `(j, t)`, every row with the one component
+        // `t = (s_0, C) | (s_1, C)`, `s_0` and `s_1` as above, n deep. `t` holds a variable, so
+        // it is filed ([`Filed`]), at n places inside its two shapes; it was filed again for
+        // each row that holds it ([`Cx::filed`] by the row and the place): n² (40.8 times the
+        // bytes at 8n before). Now it is filed once ([`FiledKey`]).
+        let bytes = |n: usize| {
+            let pair = |k: i64, v: &str| Ty::tuple(vec![nested(n, k), Ty::var(v.into())]);
+            let t = pair(0, "C").union(&pair(1, "C"));
+            let p = [pair(0, "B"), pair(1, "B")];
+            let row = |j: usize, c: Ty| Ty::tuple(vec![Ty::lit(&Value::Int(j as i64)), c]);
+            let (mut a, mut b) = (Ty::empty(), Ty::empty());
+            for j in 0..n {
+                a = a.union(&row(j, p[j % 2].clone()));
+                b = b.union(&row(j, t.clone()));
+            }
+            sub_bytes(&a, &b)
+        };
+        crate::scaling::hold(
+            "sub of rows sharing a component with a variable, 256 and 2048 rows",
+            "bytes",
+            bytes(256),
+            bytes(2048),
             1,
         );
     }
