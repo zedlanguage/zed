@@ -227,6 +227,16 @@ fn fresh_seeds(what: &str, count: u64) -> std::ops::Range<u64> {
     first..first + count
 }
 
+/// Four run seeds filed under FAIL-lazy-hubs-seed-3066150143192435835 (2026-11-27) with no record
+/// of which `random_seeds` they failed: each is run from the plain, the stars and the satellites
+/// test, all of which pass on origin/main 32793cbde.
+const LATER_SEEDS_OF_UNRECORDED_TEST: [u64; 4] = [
+    13712528476990006714,
+    4102864713937289358,
+    16003047923695852759,
+    16444941195195866704,
+];
+
 /// Random seeds of [`test`]. Seed 19 left names unsettled before option 1' of
 /// XR-lazy-and-kernel-batch-1; under 1' none of seeds 0 to 399 does (the drawn disjunctions keep
 /// tests on nearly every leaf), so a lazy leaf is tested by hand in
@@ -334,6 +344,24 @@ mod a_lazy_scope_settles_each_name_to_the_eager_product {
         // part A of XR-lazy-and-kernel-batch-1. Which of the run's ten failed is not recorded,
         // so all ten.
         run(&start(), 1974326044368952918..1974326044368952928, test);
+    }
+
+    #[test]
+    fn seeds_from_10156700357702844168_and_2590541937849455995() {
+        // Two run seeds of `random_seeds` filed under FAIL-lazy-hubs-seed-3066150143192435835
+        // (dry-hash, 2026-11-27, red on origin/main f9a337f2d): case 10156700357702844169,
+        // eager and lazy disagree on emptiness; case 2590541937849456003, `m` eager [5, 15] and
+        // lazy [5, 16] after `n` is bound to the product of `a3`. Both pass on origin/main
+        // 32793cbde; all ten of each run.
+        for first in [10156700357702844168, 2590541937849455995] {
+            run(&start(), first..first + 10, test);
+        }
+        // Four run seeds of the same row whose test is not recorded (13712528476990006714 and
+        // 4102864713937289358, 2026-11-27T06:16Z; 16003047923695852759 and 16444941195195866704,
+        // a b30-tools run): each is run in all three tests of this file that draw such seeds.
+        for first in LATER_SEEDS_OF_UNRECORDED_TEST {
+            run(&start(), first..first + 10, test);
+        }
     }
 
     #[test]
@@ -683,6 +711,25 @@ mod a_lazy_scope_with_stars_of_two_hubs_settles_each_name_to_the_eager_product {
         // matter: `a_forced_conjunction_keeps_what_its_cases_prune_for_a_lazy_star`.
         for seed in [29000547, 30000100] {
             run(&bounded_hubs(), [seed], wide);
+        }
+    }
+
+    #[test]
+    fn later_run_seeds_of_the_first_two_hubs_row() {
+        // Run seeds of `random_seeds` filed under FAIL-lazy-hubs-seed-3066150143192435835 after
+        // its first two cases were fixed: 16294794665252691305 (merge_check, case …309, "a3
+        // after"), 6556672563123055670, 16659285640337799847 and 2663069976972268012 ("n";
+        // dry-hash, red on origin/main f9a337f2d). All pass on origin/main 32793cbde; the case
+        // seeds are not all recorded, so all eight of each run, and the four of
+        // `LATER_SEEDS_OF_UNRECORDED_TEST`.
+        let known = [
+            16294794665252691305,
+            6556672563123055670,
+            16659285640337799847,
+            2663069976972268012,
+        ];
+        for first in known.into_iter().chain(LATER_SEEDS_OF_UNRECORDED_TEST) {
+            run(&bounded_hubs(), first..first + 8, wide);
         }
     }
 
@@ -1949,6 +1996,23 @@ mod a_lazy_scope_with_satellites_of_two_hubs_settles_each_name_to_the_eager_prod
             .collect();
         assert_eq!(eighth, (-3..=2).collect::<Vec<_>>());
         assert!((-20..=20).all(|n| !seed_14813_has_point(n, true)));
+    }
+
+    #[test]
+    fn later_run_seeds_of_the_first_two_hubs_row() {
+        // Run seeds of `random_seeds` filed under FAIL-lazy-hubs-seed-3066150143192435835:
+        // 14772310343697199157 (merge_check, case …158, "n after"), 6304190063096488740 ("m")
+        // and 2663069976972268012 (case …014, "n"; dry-hash, red on origin/main f9a337f2d). All
+        // pass on origin/main 32793cbde; all eight of each run, and the four of
+        // `LATER_SEEDS_OF_UNRECORDED_TEST`.
+        let known = [
+            14772310343697199157,
+            6304190063096488740,
+            2663069976972268012,
+        ];
+        for first in known.into_iter().chain(LATER_SEEDS_OF_UNRECORDED_TEST) {
+            run(&bounded_hubs(), first..first + 8, satellites);
+        }
     }
 }
 
