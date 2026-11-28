@@ -926,6 +926,74 @@ pub fn shares_a_factor_by_tree<L: Borrow<BigUint>>(xs: &[L]) -> Vec<bool> {
         .collect()
 }
 
+/// For two sets `a` and `b` of numbers above 0, whether each shares a prime with some number of
+/// the other set: `(for each of a, for each of b)`. When each set is pairwise coprime (as the
+/// terms of one normal `Rat` are), that is [`shares_a_factor`] of `a` and `b` together, since
+/// a number then shares a prime with no other number of its own set.
+///
+/// Method: `S` the set of fewer bits, `L` the other, `P` the product of `S`. `r = (prod L) mod
+/// P` by [`trees::product_mod`]; `y` of `S` shares iff `gcd(y, r mod y) > 1`, the `r mod y` by
+/// one [`trees::remainders`] down the tree of `S`. If none shares, none of `L` does; else `x`
+/// of `L` shares iff `gcd(x, Q mod x) > 1` for `Q` the product of the `y` that share, the
+/// `Q mod x` by [`trees::remainders_by_groups`].
+///
+/// Proof, step by step:
+/// 1. `y` divides `P`, so `r mod y = (prod L) mod y`, and `gcd(y, (prod L) mod y) = gcd(y,
+///    prod L)`, above 1 exactly when a prime of `y` divides some `x` of `L`.
+/// 2. A prime `p` of `x` in `L` that divides some `y` of `S` divides `prod L`, so that `y`
+///    shares by 1 and divides `Q`: `p` divides `Q`. Conversely `Q` is a product of numbers of
+///    `S`. So `x` shares a prime with `S` exactly when `gcd(x, Q) = gcd(x, Q mod x) > 1`, and
+///    with no `y` sharing, `Q = 1` and no `x` shares.
+///
+/// Complexity tradeoff: for `L` of `N` bits and `S` of `s` bits in `m` numbers, the tree of
+/// `S` and its remainders O(M(s) log m); [`trees::product_mod`] O(M(N + s) log n) at most, and
+/// O(N) for the leaves' reductions plus O((N / s) M(s)) above them when `s` is short, since its
+/// nodes stop at `2 s` bits and their count then halves each level; the remainders by groups
+/// O(M(N) log g) with `g` the numbers of `L` in `bits(Q)` bits (proof there), O(N) for a short
+/// `Q`; the gcds O(M(b) log b) a number of `b` bits. So with one set of bounded size it is
+/// linear in `N` (bench `num::bench::products_of_rats_with_n_wide_atoms_scale`, in
+/// `Rat::normal`, PERF-rat-merge-normal-quadratic), where [`shares_a_factor_by_tree`] over
+/// both is a product tree of all, O(M(N) log n), O(n log² n) for numbers of a bounded width
+/// and 13 to 18 times the work at 8 times the numbers (see [`shares_a_factor`]). With both
+/// sets large and many sharing it is that order again. Test:
+/// `shares_across_agree_with_the_shared_factor_test`.
+pub fn shares_across<L: Borrow<BigUint>>(a: &[L], b: &[L]) -> (Vec<bool>, Vec<bool>) {
+    let bits = |xs: &[L]| xs.iter().map(|x| x.borrow().bits()).sum::<u64>();
+    let swap = bits(b) > bits(a);
+    let (long, short) = if swap { (b, a) } else { (a, b) };
+    let mut on_long = vec![false; long.len()];
+    let mut on_short = vec![false; short.len()];
+    if !long.is_empty() && !short.is_empty() {
+        let levels = trees::product_tree(short);
+        let r = trees::product_mod(long, &trees::tree_product(short, &levels));
+        let mut shared: Vec<&BigUint> = Vec::new();
+        for ((y, c), s) in short
+            .iter()
+            .zip(trees::remainders(&r, short, &levels))
+            .zip(&mut on_short)
+        {
+            *s = !gcd_uint(y.borrow(), &c).is_one();
+            if *s {
+                shared.push(y.borrow());
+            }
+        }
+        if !shared.is_empty() {
+            let q = trees::product_of(&shared);
+            for ((x, c), s) in long
+                .iter()
+                .zip(trees::remainders_by_groups(&q, long))
+                .zip(&mut on_long)
+            {
+                *s = !gcd_uint(x.borrow(), &c).is_one();
+            }
+        }
+    }
+    match swap {
+        false => (on_long, on_short),
+        true => (on_short, on_long),
+    }
+}
+
 /// An index into the elements as a `u32`. There are at most as many elements as bits in the
 /// product of the inputs, which bounds them by the memory the inputs take in bits, not by
 /// `2^32` (512 MiB of inputs is `2^32` bits), so past `u32::MAX` it panics.
@@ -1967,6 +2035,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`shares_across`] against the pairwise test of both sets together, on random pairwise
+    /// coprime sets (fixed seed) of 0 to 20 numbers each, either set the shorter, with numbers
+    /// of one prime to several, 1, and primes in both sets; and a control where a set is not
+    /// pairwise coprime, so the two answers differ.
+    #[test]
+    fn shares_across_agree_with_the_shared_factor_test() {
+        let mut rng = crate::seed::Rng::new(0x5a2e_ac05);
+        // Small primes and primes just below 2^61, so numbers of one to several words.
+        let mut pool = zed_numtheory::first_primes(40);
+        let mut p = (1u64 << 61) - 1;
+        while pool.len() < 60 {
+            if zed_numtheory::is_prime(p) {
+                pool.push(p);
+            }
+            p -= 2;
+        }
+        // A pairwise coprime set of `n` numbers: each prime of the pool goes to at most one
+        // number, at a power from 1 to 3; numbers left with no prime are 1.
+        let mut set = |n: usize| {
+            let mut xs = vec![BigUint::one(); n];
+            for &p in &pool {
+                let k = (rng.next_u64() % (2 * n as u64 + 2)) as usize;
+                if k < n {
+                    let e = 1 + (rng.next_u64() % 3) as u32;
+                    xs[k] *= BigUint::from(p).pow(e);
+                }
+            }
+            xs
+        };
+        for (n, m) in [
+            (0, 0),
+            (0, 3),
+            (1, 1),
+            (1, 7),
+            (2, 2),
+            (5, 3),
+            (12, 1),
+            (20, 20),
+        ] {
+            for _ in 0..20 {
+                let (a, b) = (set(n), set(m));
+                let all: Vec<BigUint> = a.iter().chain(&b).cloned().collect();
+                let want = shares_a_factor_by_pairs(&all);
+                let (sa, sb) = shares_across(&a, &b);
+                assert_eq!([sa, sb].concat(), want, "{a:?} {b:?}");
+                let (sb, sa) = shares_across(&b, &a);
+                assert_eq!([sa, sb].concat(), want, "{a:?} {b:?}, swapped");
+            }
+        }
+        // Control: a set that is not pairwise coprime. 6 and 10 share 2 within `a`, which the
+        // test across does not look at; the test of all of them does.
+        let (a, b) = (vec![big(6), big(10)], vec![big(7)]);
+        assert_eq!(shares_across(&a, &b), (vec![false, false], vec![false]));
+        assert!(shares_a_factor_by_pairs(&[big(6), big(10), big(7)])[0]);
     }
 
     /// The table method and the tree method of `shares_a_factor` give the pairwise answer on

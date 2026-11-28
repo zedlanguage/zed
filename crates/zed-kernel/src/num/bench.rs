@@ -669,8 +669,12 @@ fn coprime_wide_atoms(n: usize) -> Vec<BigUint> {
 /// atoms are every second atom of `a`, so half of `a`'s are lacked; with `b`'s coefficient 1,
 /// and 7, which is tested against the product of the lacked atoms) and by the coprime base
 /// ([`Rat::normal`]: `b` holds one atom of `a` and one new one, so neither list holds the
-/// other). Before the fix the first was 61.52 at 8n and the second 12.36 (2026-11-28,
-/// local): the lacked atoms were multiplied in turn, then by pairs in full.
+/// other). Before the fix the first was 61.52 at 8n and the second 12.36 (2026-11-28, local,
+/// debug build): the lacked atoms were multiplied in turn, then by pairs in full. The second
+/// then read 538,391,187 / 5,666,335,714 instructions, ratio 10.525, in release (rb37), its
+/// coprime base over all the terms; with the base over the terms that share a prime across
+/// the operands ([`Rat::normal`]'s `base_across`), 127,429,139 / 1,019,222,424, ratio 7.998
+/// (rb45, 2026-11-28, release).
 #[test]
 fn products_of_rats_with_n_wide_atoms_scale() {
     let n = 4096;
@@ -742,16 +746,17 @@ fn products_of_rats_with_n_wide_atoms_scale() {
 /// PERF-rat-merge-normal-quadratic: [`Rat::normal`] on `n` wide atoms and `n / 2` listed
 /// primes times one atom of them and one new one. Before the fix each wide term took its
 /// remainders by all the listed primes (`least_root::remainders`, one product tree of the
-/// primes a term): 53.33 at 8n from 256 atoms (2026-11-28), and at 4,096 atoms it did not
-/// finish in 60 s beside the benches above. Then [`trees::dividing_words`] over all the
-/// terms, with no word dividing: `Z mod W` by `trees::product_mod`, a product tree's cost,
-/// O(n log² n) (proof at [`trees::dividing_words`]), whose own ratio from `n` to `8n` is
-/// `8 (log 8n / log n)²`, 12.5 from 4,096 and 11.8 from 16,384: measured 10.414 from 4,096
-/// (rb17) and 10.662 from 16,384 (rb20, 2026-11-28). So `n` is 4,096, as
+/// primes a term): 53.33 at 8n from 256 atoms (2026-11-28, debug build), and at 4,096 atoms
+/// it did not finish in 60 s beside the benches above. Then [`trees::dividing_words`] over
+/// all the terms, with no word dividing: `Z mod W` by `trees::product_mod`, a product tree's
+/// cost, O(n log² n) (proof at [`trees::dividing_words`]), whose own ratio from `n` to `8n` is
+/// `8 (log 8n / log n)²`, 12.5 from 4,096 and 11.8 from 16,384. So `n` is 4,096, as
 /// DECIDE-dividing-words-bench-limit kept it; the limit 10.5 is not widened. Now
 /// [`Rat::normal`] tests `a`'s primes against `b`'s terms only (DECIDE-rat-merge-none-hybrid,
-/// option D), two atoms here, and this case measured 10.394 from 4,096 (rb24, 2026-11-28);
-/// the tree over `n` terms is measured by
+/// option D), two atoms here, and takes the coprime base over the terms that share a prime
+/// across the operands only: release counts 543,483,693 / 5,733,000,296, ratio 10.549, with
+/// the base over all the terms (rb37), and 132,891,093 / 1,088,790,688, ratio 8.193, with it
+/// (rb45, 2026-11-28); the tree over `n` terms is measured by
 /// [`products_of_rats_with_listed_primes_beside_atoms_of_the_other_scale`].
 #[test]
 fn products_of_rats_with_wide_atoms_and_listed_primes_scale() {
@@ -799,14 +804,15 @@ fn products_of_rats_with_wide_atoms_and_listed_primes_scale() {
 /// the product has `n` listed primes and `n` atoms. The size: the cost is a product tree's,
 /// O(n log² n) (proof at [`trees::dividing_words`]), whose own ratio from `n` to `8n` is
 /// `8 (log 8n / log n)²` in the limit: 12.5 from 4,096 (`8 (15/12)²`), where this case
-/// measured 11.205 with the linear work around the trees (2026-11-28), and 11.8 from 16,384
-/// (`8 (17/14)²`), where the trees alone (`dividing_words` on these numbers and primes, no
-/// `Rat`) measured 10.900 (2026-11-28). So `n` is 16,384, in a test of its own for the
-/// 20 s cap; the 10.5 limit is not widened (DECIDE-dividing-words-bench-limit). This case
-/// measured 10.313 from 16,384 with `dividing_words` building the tree of the terms only
-/// when some word divides (rb20, DECIDE-rat-merge-none-hybrid), and 10.216 with
-/// [`Rat::normal`] testing each operand's primes against the other's terms only (rb24,
-/// option D; all of `b`'s atoms are tested here either way).
+/// measured 11.205 with the linear work around the trees (2026-11-28, debug build), and 11.8
+/// from 16,384 (`8 (17/14)²`), where the trees alone (`dividing_words` on these numbers and
+/// primes, no `Rat`) measured 10.900 (2026-11-28, debug build). So `n` is 16,384, in a test of
+/// its own for the 20 s cap; the 10.5 limit is not widened (DECIDE-dividing-words-bench-limit).
+/// With `dividing_words` building the tree of the terms only when some word divides
+/// (DECIDE-rat-merge-none-hybrid), [`Rat::normal`] testing each operand's primes against the
+/// other's terms only (option D; all of `b`'s atoms are tested here either way) and the
+/// coprime base over the terms that share a prime across the operands, this case measured
+/// 2,430,553,687 / 24,772,559,101 instructions, ratio 10.192 (rb45, 2026-11-28, release).
 #[test]
 fn products_of_rats_with_listed_primes_dividing_atoms_scale() {
     let n = 16384;
@@ -860,7 +866,9 @@ fn products_of_rats_with_listed_primes_dividing_atoms_scale() {
 /// over `n` terms with no word dividing: `Z mod W` by `trees::product_mod`, O(n log² n)
 /// (proof at [`trees::dividing_words`]), ratio bound `8 (log 8n / log n)²`, 12.5 from 4,096.
 /// `n` is 4,096 by the rule of [`products_of_rats_with_wide_atoms_and_listed_primes_scale`];
-/// measured 10.412 from 4,096 (rb24, 2026-11-28).
+/// release counts 665,676,356 / 7,029,488,054, ratio 10.560, with the coprime base over all
+/// the terms (rb37), and 261,571,774 / 2,439,101,921, ratio 9.325, with it over the terms that
+/// share a prime across the operands only (rb45, 2026-11-28).
 #[test]
 fn products_of_rats_with_listed_primes_beside_atoms_of_the_other_scale() {
     let n = 4096;

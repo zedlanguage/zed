@@ -148,6 +148,38 @@ pub fn product_mod<L: Borrow<BigUint>>(xs: &[L], m: &BigUint) -> BigUint {
     reduce(level.pop().unwrap_or_else(BigUint::one))
 }
 
+/// `q mod x` for each of `xs`, every one above 0, by groups: consecutive `xs` gathered until
+/// their bits reach `bits(q)` (at least one each), then for each group one [`remainders`]
+/// down the group's own [`product_tree`]. Proof: each `x` of a group divides the group's
+/// product `G`, and [`remainders`] gives `(q mod G) mod x = q mod x`.
+///
+/// Complexity tradeoff: a group has fewer than `bits(q) + b` bits, `b` the bits of its last
+/// `x`, so for `n` numbers of `N` bits in all the groups' trees cost O(M(N) log g) for `g` the
+/// most numbers in a group, and the reductions of `q` by the groups' products O(M(N)) (each
+/// at least `bits(q)` bits but one). For a short `q` that is O(N) for the leaves' divisions;
+/// for `q` of `N` bits it is one group, the one [`remainders`] of the whole tree,
+/// O(M(N) log n). The whole tree for any `q` would cost O(M(N) log n) always (for words,
+/// O(n log² n), its ratio from `n` to `8n` above the 10.5 limit of the benches; proof at
+/// [`dividing_words`]). Used by `coprime::shares_across` (PERF-rat-merge-normal-quadratic).
+/// Test: `remainders_by_groups_agree_with_one_division_each`.
+pub fn remainders_by_groups<L: Borrow<BigUint>>(q: &BigUint, xs: &[L]) -> Vec<BigUint> {
+    let width = q.bits();
+    let mut out = Vec::with_capacity(xs.len());
+    let mut start = 0;
+    while start < xs.len() {
+        let mut end = start + 1;
+        let mut bits = xs[start].borrow().bits();
+        while end < xs.len() && bits < width {
+            bits += xs[end].borrow().bits();
+            end += 1;
+        }
+        let group = &xs[start..end];
+        out.extend(remainders(q, group, &product_tree(group)));
+        start = end;
+    }
+    out
+}
+
 /// For each of `xs`, every one above 0, the indices into `ps` of the words that divide it, in
 /// increasing order; the words pairwise coprime and above 1 (distinct primes, as the listed
 /// primes of `Rat::normal`). Method: `S`, the words that divide the product `Z` of `xs` (by
@@ -183,11 +215,16 @@ pub fn product_mod<L: Borrow<BigUint>>(xs: &[L], m: &BigUint) -> BigUint {
 /// 5. The gcds, O(M(b) log b) for each `x` of `b` bits by `fast::gcd_uint`, O(M(N) log N) over
 ///    all `x`; the binary searches O(n log k).
 ///
-/// The choice in steps 2 and 4 (DECIDE-rat-merge-none-hybrid): building the tree of `xs`
-/// first and taking its root mod `P`, shared with step 4, took 3.9% fewer instructions at
-/// 4,096 atoms when some word divides. With none dividing, at 16,384 atoms, it took
-/// 3.751e9 / 3.981e10 instructions, ratio 10.613 (rb19), and this order 3.885e9 / 4.142e10,
-/// ratio 10.662 (rb20, 2026-11-28); this order measured 10.414 at 4,096 (rb17).
+/// The choice in steps 2 and 4 (DECIDE-rat-merge-none-hybrid), measured in the test build
+/// (debug profile; the benches run in release, `tools/run_tests.sh --bench`, and the ratios
+/// differ between the two by up to 0.16): building the tree of `xs` first and taking its root
+/// mod `P`, shared with step 4, took 3.9% fewer instructions at 4,096 atoms when some word
+/// divides. With none dividing, at 16,384 atoms, it took 3.751e9 / 3.981e10 instructions,
+/// ratio 10.613, and this order 3.885e9 / 4.142e10, ratio 10.662 (debug, 2026-11-28). In
+/// release, `Rat::normal` with this order measured 10.192 where some word divides (bench
+/// `products_of_rats_with_listed_primes_dividing_atoms_scale`, 16,384) and 9.325 where none
+/// does (`products_of_rats_with_listed_primes_beside_atoms_of_the_other_scale`, 4,096; rb45,
+/// 2026-11-28).
 ///
 /// With every `g` one word the total is O(M(N + k) log (N + k)), the order of a product tree.
 /// That is O(n log² n) for `n` numbers and words of a bounded width, and no less: a product
@@ -195,13 +232,13 @@ pub fn product_mod<L: Borrow<BigUint>>(xs: &[L], m: &BigUint) -> BigUint {
 /// O(M(2^i)) = O(2^i log 2^i) each, O(n log n) a level and O(n log² n) over the `log n` levels.
 /// Its ratio from `n` to `8n` is then `8n log² 8n / (n log² n) = 8 (log 8n / log n)²`, 11.8
 /// from 16,384 (`8 (17/14)²`), above the 10.5 of `scaling::check_order`: the step alone (`S`,
-/// with no word dividing) measured 11.488 there (rb16, 2026-11-28), so it has no bench of its
+/// with no word dividing) measured 11.488 there (debug, 2026-11-28), so it has no bench of its
 /// own (DECIDE-dividing-words-bench-limit: the limit is not widened); `Rat::normal`'s benches
 /// measure it with the linear work around it.
 ///
 /// Remainders a node down the tree, each over the words of its parent, cost O(M(N) log N) a
 /// level, O(M(N) log N log n) in all: measured 13.10 times for 8 times the numbers and words
-/// from 16,384 (2026-11-28), so they are kept for the `g` of two or more words, whose total is
+/// from 16,384 (debug, 2026-11-28), so they are kept for the `g` of two or more words, whose total is
 /// at most `N` bits. Remainders of each number over all `k` words cost O(n M(N + k) log k),
 /// quadratic for `k` growing with `n` (PERF-rat-merge-normal-quadratic: 53.3 times for 8
 /// times the atoms and primes). Test: `dividing_words_agree_with_one_division_each`.
@@ -852,6 +889,28 @@ mod tests {
             }
         }
         assert!(product_mod(&[big(5), big(0), big(7)], &big(11)).is_zero());
+    }
+
+    /// [`remainders_by_groups`] against one division each: every count from 0 to 30, numbers
+    /// of 1 to 29 words, and `q` of 0, 1, one word, a few words (groups of several numbers),
+    /// and wider than all the numbers together (one group).
+    #[test]
+    fn remainders_by_groups_agree_with_one_division_each() {
+        let mut rng = crate::seed::Rng::new(crate::seed::seed(
+            "remainders_by_groups_agree_with_one_division_each",
+        ));
+        let mut words = |k: usize| {
+            let ds: Vec<u32> = (0..k).map(|_| rng.next_u64() as u32).collect();
+            BigUint::from_slice(&ds) + 1u32
+        };
+        for len in 0..=30usize {
+            let xs: Vec<BigUint> = (0..len).map(|i| words(1 + 7 * (i % 5))).collect();
+            let all = 2 + xs.iter().map(|x| x.bits() as usize / 32).sum::<usize>();
+            for q in [big(0), big(1), words(1), words(40), words(all)] {
+                let want: Vec<BigUint> = xs.iter().map(|x| &q % x).collect();
+                assert_eq!(remainders_by_groups(&q, &xs), want, "{len} numbers, q {q}");
+            }
+        }
     }
 
     /// [`dividing_words`] against one division a pair: every count of numbers from 0 to 12
