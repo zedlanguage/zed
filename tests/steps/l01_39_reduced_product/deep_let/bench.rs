@@ -185,7 +185,7 @@ fn the_walk_of_blocks_one_after_another_holds_the_bytes_of_one_block() {
 }
 
 /// The walk of `fees(d, 1)`, a block of `d` bindings each with a test, goes to the allocator
-/// at most 250 times a binding at 4,000 and at 32,000 bindings (items
+/// at most 260 times a binding at 4,000 and at 32,000 bindings (items
 /// PERF-walk-allocator-no-coalesce, then PERF-walk-allocs-by-stack below). Measured on this
 /// thread (`zed_alloc_count::allocations`, which counts each allocation and each
 /// reallocation), before and after the cuts in
@@ -224,10 +224,17 @@ fn the_walk_of_blocks_one_after_another_holds_the_bytes_of_one_block() {
 ///
 /// What is left, by site: the nodes of the persistent treaps of piecewise-affine maps made by
 /// each binding's summary (`node_of`, about 24 a binding, from `add_treaps`), interval set
-/// nodes (about 17), hash tables (about 14) and the cursors of `OrdMap::diff` (about 12). The
-/// bound is 250, red on the code before the item (281 and 298 in this test's count).
+/// nodes (about 17), hash tables (about 14) and the cursors of `OrdMap::diff` (about 12).
+///
+/// The bound was first set to 250 from the profile's counter above, but this test counts with
+/// `zed_alloc_count`, which gives more: 233.6 at 4,000 and 250.5 at 32,000 bindings, the same
+/// in the dev and the profiling build and in four runs at 36717baef and a4a63d054, whose
+/// walk code is that of 3706656c3, so the test was red when it landed (row
+/// FAIL-deep-block-walk-allocs-250). The bound is 260: 250.5 with a margin of 4% for the 2%
+/// variation from run to run noted above, and still red on the code before the item (281 and
+/// 298 in this test's count).
 #[test]
-fn the_walk_of_a_deep_block_allocates_at_most_250_times_a_binding() {
+fn the_walk_of_a_deep_block_allocates_at_most_260_times_a_binding() {
     on_small_stack(|| {
         for d in [4_000, 32_000] {
             let t = fees(d, 1);
@@ -239,8 +246,8 @@ fn the_walk_of_a_deep_block_allocates_at_most_250_times_a_binding() {
             let per = (zed_alloc_count::allocations() - c0) as f64 / d as f64;
             eprintln!("{d} bindings: {per:.1} allocations a binding, {time:?}");
             assert!(
-                per <= 250.0,
-                "the walk of {d} bindings allocated {per:.1} times a binding, more than 250"
+                per <= 260.0,
+                "the walk of {d} bindings allocated {per:.1} times a binding, more than 260"
             );
         }
     });
