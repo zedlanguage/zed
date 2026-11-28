@@ -24998,7 +24998,7 @@ impl Scope {
         let Some(name) = name else {
             return self.free();
         };
-        VarSlot::Name(self.mark(Some(name)))
+        VarSlot::Name(self.mark(Some(name), None))
     }
 
     /// The printed name of a variable a signature being opened binds by name, a bounded one or
@@ -25010,18 +25010,30 @@ impl Scope {
     /// row UNDERSCORE-print-followups, such a variable was given its name here, when its
     /// signature opened, and `(T, T) -> ((U) -> (V) -> (U, V), T)` printed as `(V, V) -> ((T)
     /// -> (U) -> (T, U), V)`). With `want`, the name a declaration wrote for it, the mark is
-    /// `VAR b<k>:want` ([`defs::WRITTEN`]), printed `want` unless a variable before it in its
-    /// type kept that name; `want` is then printed around the signature while it is open
-    /// ([`Scope::printed`]), so no signature inside it keeps it too. The marks are written as
+    /// `VAR b<k>:want` ([`defs::WRITTEN`]), printed `want`; `want` is then printed around the
+    /// signature while it is open ([`Scope::printed`]), so no signature inside it keeps it
+    /// too. With `checker`, the checker's name of a bounded variable, the key is `b<k>.` and
+    /// its bytes in hexadecimal ([`defs::CHECKER`]), by which a later text of the message names
+    /// the same variable alike (`defs::name_vars_given`). The marks are written as
     /// members of a union ([`Ty::write_vars`]) or as a union alone ([`put_name`]), and
     /// [`write_text`] encloses a text that holds one in [`defs::VARS`]. Cost: one string of
     /// the length of the name.
-    fn mark(&mut self, want: Option<Arc<str>>) -> Arc<str> {
+    fn mark(&mut self, want: Option<Arc<str>>, checker: Option<&str>) -> Arc<str> {
         let mut mark = String::new();
         mark.push(defs::VAR);
         mark.push('b');
         mark.push_str(&self.next_mark.to_string());
         self.next_mark += 1;
+        if let Some(c) = checker {
+            // In hexadecimal, so that no word of the text is the checker's name: the words of
+            // a message are the names a fresh name skips (`defs::name_all_vars`), and a word
+            // of digits is no name of `T`, `U`, … (`fresh_name`).
+            use std::fmt::Write as _;
+            mark.push(defs::CHECKER);
+            for b in c.bytes() {
+                write!(mark, "{b:02x}").expect("a String takes every write");
+            }
+        }
         if let Some(name) = want {
             mark.push(defs::WRITTEN);
             mark.push_str(&name);
@@ -25080,7 +25092,7 @@ impl Scope {
             let taken =
                 |name: &str| printed.contains(name) || union.is_some_and(|u| u.contains(name));
             let want = self.written_name(v, sig.named).filter(|w| !taken(w));
-            let name = self.mark(want);
+            let name = self.mark(want, Some(&**v));
             self.names
                 .entry(v.clone())
                 .or_default()
@@ -28760,6 +28772,61 @@ mod tests {
         assert_eq!(s.to_string(), format!("(x0: T, x1: Z) -> T{}", clause("Z")));
     }
 
+    /// Two own variables of two signatures that declarations wrote with one name, `W`
+    /// ([`Around::kept`]), never print as one variable. `defs::name_vars` keeps every written
+    /// name a mark carries, so it relies on [`Scope::kept_slot`] (unbounded) and
+    /// [`Scope::open`] (bounded) refusing a written name printed around the signature (its
+    /// comment gives the proof). Nested, the inner function's variable takes the next free name
+    /// (DESIGN.md sec:diagnostics, "Types in a message": "Only where the text stands inside a
+    /// function that binds the same name does it take the next free name"); side by side, each
+    /// prints `W`, bound by its own function ("A type variable that a declaration writes prints
+    /// by the name it wrote, wherever its type stands"). Negative control: with the refusal in
+    /// `kept_slot` taken out, the nested unbounded case printed `W -> W -> (W, W)`; with the
+    /// one in `open` taken out, the nested bounded case printed `W -> (W -> (W, W) for W in
+    /// int | f64) for W in int | f64`.
+    #[test]
+    fn two_variables_written_with_one_name_never_print_as_one() {
+        let v = |x: &str| Ty::var(x.into());
+        let kept: [(Arc<str>, Arc<str>); 2] = [("A".into(), "W".into()), ("B".into(), "W".into())];
+        let around = Around {
+            kept: &kept,
+            ..Around::default()
+        };
+        let func = |param: Ty, result: Ty, own: &[&str], bounded: bool| {
+            let mut s = one_of(param, result);
+            s.own = own.iter().map(|&o| o.into()).collect();
+            if bounded {
+                s.bounds = own.iter().map(|&o| (o.into(), B_MASK)).collect();
+            }
+            s.note_held();
+            s
+        };
+        let clause = |n: &str| format!(" for {n} in {}", mask_text(B_MASK));
+        for bounded in [false, true] {
+            let c = |n: &str| if bounded { clause(n) } else { String::new() };
+            // Nested: `A -> (B -> (B, A))`, the inner function in the outer's result.
+            let inner = func(v("B"), Ty::tuple(vec![v("B"), v("A")]), &["B"], bounded);
+            let outer = func(v("A"), Ty::func(Arc::new(inner)), &["A"], bounded);
+            let want = if bounded {
+                format!("W -> (T -> (T, W){}){}", c("T"), c("W"))
+            } else {
+                "W -> T -> (T, W)".to_string()
+            };
+            assert_eq!(outer.text_around(around), want, "nested, bounded {bounded}");
+            // Side by side: `(A -> A, B -> B)` as the result of a function of no own variable.
+            let left = func(v("A"), v("A"), &["A"], bounded);
+            let right = func(v("B"), v("B"), &["B"], bounded);
+            let pair = Ty::tuple(vec![Ty::func(Arc::new(left)), Ty::func(Arc::new(right))]);
+            let outer = func(Ty::carrier(Carrier::Int), pair, &[], false);
+            let want = format!("int -> (W -> W{}, W -> W{})", c("W"), c("W"));
+            assert_eq!(
+                outer.text_around(around),
+                want,
+                "side by side, bounded {bounded}"
+            );
+        }
+    }
+
     /// A recursive type stands among the type variables by its name, as the order of a union
     /// puts named types (DESIGN.md sec:diagnostics); before, it stood first, `L(int) | A | Z`
     /// (MSG-union-order-rest). Named `T` or after beside marks, it is sorted with them once
@@ -28826,8 +28893,18 @@ mod tests {
         let mut early = one_of(v("A"), Ty::set(list("L")).union(&v("A")));
         early.own = ["A".into()].into_iter().collect();
         assert_eq!(early.to_string(), "T -> L(int) | T");
+        // A variable no signature binds, standing once, is `_` and absorbs the rest of its
+        // union (DESIGN.md sec:diagnostics, "Types in a message"); before, this asserted the
+        // text began `(_ \ #x)`.
         let rest = Ty::set(&KType::top() - &KType::atom("x")).union(&v("A"));
-        assert!(rest.to_string().starts_with("(_ \\ #x)"), "{rest}");
+        assert_eq!(rest.to_string(), "_");
+        // Standing twice, the variable is named, and the difference stands before it.
+        let mut twice = one_of(
+            v("A"),
+            Ty::set(&KType::top() - &KType::atom("x")).union(&v("A")),
+        );
+        twice.own = ["A".into()].into_iter().collect();
+        assert_eq!(twice.to_string(), "T -> (_ \\ #x) | T");
     }
 
     /// Tuples print by their components, "a shorter tuple before a longer one that starts the

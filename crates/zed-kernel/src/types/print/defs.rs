@@ -96,10 +96,15 @@ pub const VAR: char = '\u{FDDD}';
 /// Separates the members of a union of [`UNION`].
 pub const NEXT: char = '\u{FDDE}';
 /// Separates, in a mark of [`VAR`], the variable's key from the name a declaration wrote for
-/// it: `b3:T` is a variable printed `T` unless another variable of its type took `T` first
-/// ([`name_vars`]). No key holds it: a key is a number, or `b` and a number (zedc-types
-/// `Scope::mark`).
+/// it: `b3:T` is a variable printed `T` ([`name_vars`]). No key holds it: a key is a number,
+/// or `b` and a number, with the checker's name after [`CHECKER`] (zedc-types `Scope::mark`).
 pub const WRITTEN: char = ':';
+/// Separates, in a mark of [`VAR`], the number of a bounded variable from the checker's own
+/// name for it, before any [`WRITTEN`]: `b3.54` is the variable the checker names `T`, its
+/// bytes in hexadecimal, so that the name is no word of the text. A text of a
+/// message after another that named the same checker's name gives it the same name
+/// ([`name_all_vars`]).
+pub const CHECKER: char = '.';
 /// Opens a mention ([`mention`]): a variable of a type closed before it in the text, written
 /// by the name [`name_vars`] gives it there. Noncharacters, as the marks above are: U+FDD0 to
 /// U+FDDF are the marks of this module and zedc-check's `DECLARE`, U+FDE0 and U+FDE1 are
@@ -275,19 +280,39 @@ fn take_locals(text: &mut String) {
 /// next of `T`, `U`, `V`, `W`, `T5`, … that the program does not bind and `taken` does not hold
 /// ([`fresh_name`]), in the order the variables are first met reading the type, and writes each
 /// union's members by name ([`super::order::name_cmp`]). A variable a declaration wrote a name
-/// for ([`WRITTEN`]) keeps that name, unless a variable met before it in its type kept it,
-/// and no other variable of the type is given it (DESIGN.md sec:diagnostics, "Types in a
-/// message": "A type variable that a declaration writes prints by the name it wrote, bounded or
-/// not"). Bounded and unbounded variables are named alike, so the names follow their first
-/// places whatever bounds them (plan row UNDERSCORE-print-followups). A printer names its text at
-/// once outside a message; inside one, [`lift`] names them, and `taken` is every word of the
-/// message.
+/// for ([`WRITTEN`]) keeps that name, and no variable of no written name is given it (DESIGN.md
+/// sec:diagnostics, "Types in a message": "A type variable that a declaration writes prints by
+/// the name it wrote, wherever its type stands, bounded or not"). The writer of the mark has
+/// already dropped the name where a signature around binds it, the one case where DESIGN gives
+/// the next free name instead (`Scope::open` in zedc-types); two marks of one written name are
+/// then variables of signatures side by side, and each prints the name. Before, a second such
+/// mark was given a fresh name, and `p(g: (x: A) -> A | String for A in int | f64) = g;`
+/// printed its result `(x: T) -> String | T for T in int | f64`. Bounded and unbounded
+/// variables are named alike, so the names follow their first places whatever bounds them
+/// (plan row UNDERSCORE-print-followups). A printer names its text at once outside a message;
+/// inside one, [`lift`] names them, and `taken` is every word of the message.
 ///
-/// Why two variables of one type never get one name, step by step. (1) A fresh name is never a
-/// name given before in the type: `n` only grows, so [`fresh_name`] gives each name once, and it
-/// skips the written names of the type (`written`) and the names given so far (`used`). (2) A
-/// written name is given only when no variable before took it (`used`). (3) The key of a mark
-/// is one variable's, and `named` gives every place of the key the name it got first.
+/// Why two variables at one place of a type never get one name, step by step. (1) A fresh name
+/// is never a name given before in the type: `n` only grows, so [`fresh_name`] gives each name
+/// once, and it skips the written names of the type (`written`) and the names given so far
+/// (`used`). (2) A written name is never a fresh one, by (1). Two marks of one written name `W`
+/// are variables of two signatures neither of which is inside the other, so no place has
+/// both: (a) only `Scope::mark` writes a mark with a written name
+/// (crates/zedc-types/src/ty.rs:24927, the one place that pushes [`WRITTEN`]), called from
+/// `Scope::kept_slot` (ty.rs:24890) for an unbounded variable and `Scope::open` (ty.rs:24984)
+/// for a bounded one; (b) each first drops `W` where it is in `Scope::printed` or bound by the
+/// union the clause is left to, `kept_slot` at ty.rs:24885 and `open` at ty.rs:24982-24983;
+/// (c) `Scope::printed` holds every name bound around the text (ty.rs:24846, 24850) and every
+/// written name of a signature still open, put in by `mark` (ty.rs:24932) and taken out only
+/// by `Scope::close` when that signature closes (ty.rs:25166); `Scope::give` (ty.rs:25231)
+/// only adds names to it, which can only make (b) drop more. So while a signature with a mark of `W` is open, no
+/// signature inside it gets a mark of `W`, and the second mark of `W` belongs to a signature
+/// opened after the first closed. Each variable stands only inside its own signature, so the
+/// two never share a place, and printing both `W` gives one place one meaning. The ty.rs test
+/// `two_variables_written_with_one_name_never_print_as_one` checks a nested pair and a pair
+/// side by side, and goes red with the refusal of (b) taken out of either function. (3) The
+/// key of a mark is one variable's, and `named` gives every place of the key the name it got
+/// first.
 ///
 /// A mention ([`mention`]) is written as the name its type gave the variable: each type's
 /// `named` is kept when the type closes, and the mention reads the one `back` types before it.
@@ -304,6 +329,47 @@ fn take_locals(text: &mut String) {
 /// A text that holds a mention and no type is read too, and each mention in it is written as
 /// its fallback, since no type before it was closed: so no caller prints a mention's marks.
 pub fn name_vars(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool) {
+    name_vars_given(out, from, taken, &mut Given::default());
+}
+
+/// The names the texts of a message named before the one being named gave its variables
+/// ([`name_all_vars`]).
+#[derive(Default)]
+struct Given {
+    /// The name given to each bounded variable, by the checker's name of it ([`CHECKER`]).
+    checker: HashMap<String, String>,
+    /// Every name given to a bounded variable.
+    bounded: HashSet<String>,
+}
+
+/// [`name_vars`], after the texts that gave `given`. A bounded variable whose checker's name
+/// an earlier text named is given that name again where its type has not given it to another
+/// variable, so one variable that the steps of a message print again keeps one name. Before,
+/// each text named its variables from `T` on, and the message on `k(v, n) = (apply(f: v),
+/// w(n), n + n)` printed `` `k` takes (v: T, n: U) -> (int, 0, U) for U in int | f64, where
+/// T is not … `` and then, in the next step, the found type `(v: …, n: T) -> (int, 0, T) for T
+/// in int | f64`: one variable `n` as `U` and then `T`, where the step before had written `T`
+/// for another (`standing_twice` of l01_26_type_resolution). A bounded variable of another
+/// checker's name takes a fresh name from `T` on in its type: its `for` clause binds it in its
+/// own type, so the steps that print `inc`'s type `V -> V for V in …` after a step that
+/// printed a copy of it print it alike (`fresh_names` of l01_29_diagnostics, DESIGN's own `V
+/// -> V for V in Num`), and `add`'s `(x: T, y: T) -> T for T in …` after `first`'s `(p: 0 ->
+/// T) -> T` keeps its `T` (`top_body_agree` of l01_26a_generic_literals). An unbounded
+/// variable, whose mark is the number of its root alone (`Ty::write_vars` in zedc-types) where
+/// a bounded one's is `b` and a number, has no clause in the text that binds it, so it skips
+/// every name an earlier text gave a bounded variable, as DESIGN says a fresh name skips every
+/// name "that the message does not already write": `h2(a, g: (T) -> T, m) = (h1(g, m), a)`
+/// rejected on the argument `(v) -> v + 1` writes the argument `U -> U for U in int | f32 |
+/// f64 | rat` and then the found type `(a: V, g: T -> T, m: _) -> (_, V)`, where it printed
+/// `(a: U, …) -> (_, U)`, one `U` for two variables (landing6_instantiated_written of
+/// zedc-check, E's text). It does not skip a name an earlier text gave an unbounded variable:
+/// the steps `` `k` takes (v: T, xs: 0 -> U, c: bool) -> (int, T | U) `` and the found type
+/// print one type, and print it alike, `U` in both (`standing_twice` of l01_26_type_resolution,
+/// two tests); where it skipped those names too, the found type printed `V` and `W`. The
+/// number in an unbounded mark is a root in the one signature printed (`Scope::root` in
+/// zedc-types), so it cannot tell whether two texts print the same unbounded variable, and the
+/// two cases cannot be told apart by it.
+fn name_vars_given(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool, given: &mut Given) {
     if !out[from..].contains([VARS, MENTION]) {
         return;
     }
@@ -314,6 +380,7 @@ pub fn name_vars(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool) {
     let mut used: HashSet<String> = HashSet::new();
     let mut n = 0;
     let mut members: Vec<String> = Vec::new();
+    let mut gave = Vec::new();
     let mut rest = text.as_str();
     written_in(rest, &mut written);
     while let Some(i) = rest.find([VARS, VARS_END, UNION, MENTION]) {
@@ -351,13 +418,35 @@ pub fn name_vars(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool) {
                         Some(k) => match named.get(k) {
                             Some(name) => name.clone(),
                             None => {
-                                let wrote = k.split_once(WRITTEN).map(|(_, w)| w);
-                                let name = match wrote {
-                                    Some(w) if !used.contains(w) => w.to_string(),
-                                    _ => fresh_name(Names::Variables, &mut n, |c: &str| {
-                                        taken(c) || written.contains(c) || used.contains(c)
-                                    }),
+                                let (k_id, wrote) = match k.split_once(WRITTEN) {
+                                    Some((id, w)) => (id, Some(w)),
+                                    None => (k, None),
                                 };
+                                let checker = k_id.split_once(CHECKER).map(|(_, c)| c);
+                                let again =
+                                    checker.and_then(|c| given.checker.get(c)).filter(|g| {
+                                        !used.contains(*g) && !written.contains(g.as_str())
+                                    });
+                                let unbounded = k_id.bytes().all(|b| b.is_ascii_digit());
+                                let name = match (wrote, again) {
+                                    (Some(w), _) => w.to_string(),
+                                    (None, Some(g)) => g.clone(),
+                                    (None, None) => {
+                                        fresh_name(Names::Variables, &mut n, |c: &str| {
+                                            taken(c)
+                                                || written.contains(c)
+                                                || used.contains(c)
+                                                || (unbounded && given.bounded.contains(c))
+                                        })
+                                    }
+                                };
+                                if let Some(c) = checker {
+                                    (given.checker.entry(c.to_string()))
+                                        .or_insert_with(|| name.clone());
+                                }
+                                if !unbounded {
+                                    gave.push(name.clone());
+                                }
                                 used.insert(name.clone());
                                 named.insert(k, name.clone());
                                 name
@@ -398,6 +487,9 @@ pub fn name_vars(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool) {
         };
     }
     out.push_str(rest);
+    // Only the texts after this one skip its names: inside one text the names restart in each
+    // type ([`VARS`]), as they did before.
+    given.bounded.extend(gave);
 }
 
 /// The text a member `m` of a union of marks is ordered by ([`name_vars`]): `m`, or, when `m`
@@ -452,8 +544,11 @@ fn name_all_vars(texts: &mut [&mut String], taken: &dyn Fn(&str) -> bool) {
         .filter(|w| !w.is_empty())
         .map(String::from)
         .collect();
+    // The names given in one text: given again to the same checker's names in every text after
+    // it, and skipped by the other variables as [`name_vars_given`] says.
+    let mut given = Given::default();
     for text in texts.iter_mut() {
-        name_vars(text, 0, &|w| words.contains(w) || taken(w));
+        name_vars_given(text, 0, &|w| words.contains(w) || taken(w), &mut given);
     }
 }
 
@@ -1506,8 +1601,11 @@ mod tests {
     }
 
     /// UNDERSCORE-print-followups: a variable a declaration wrote a name for keeps it, though
-    /// one of no written name stands before it; a second of that written name in the type gets
-    /// a fresh one; every place of one variable gets one name; and each type names its own
+    /// one of no written name stands before it; a second mark of that written name in the type
+    /// keeps it too (zedc-types writes a name in a mark only where no signature around binds
+    /// it, so two such marks are variables of two signatures side by side, as the two `for A`
+    /// clauses of `p(g: (x: A) -> A | String for A in int | f64) = g;`; before, the second
+    /// printed `T`); every place of one variable gets one name; and each type names its own
     /// variables from `T` on.
     #[test]
     fn a_written_name_is_kept_and_the_others_skip_it_in_order_of_first_place() {
@@ -1515,7 +1613,38 @@ mod tests {
         let mut text = format!("{VARS}({a}, {b1}, {b2}, {a}){VARS_END}");
         text.push_str(&format!("{VARS}({a}){VARS_END}"));
         name_vars(&mut text, 0, &|_| false);
-        assert_eq!(text, "(U, T, V, U)(T)");
+        assert_eq!(text, "(U, T, T, U)(T)");
+        // Texts of one message: a bounded variable of a checker's name named in an earlier
+        // text is named so again (standing_twice), and one of another checker's name is named
+        // from `T` on in its own type (fresh_names, top_body_agree), though the unbounded
+        // `free` took `T` before it. Before, the second printed `(T)`.
+        let (x, y, free) = (marks(&["b0.58"]), marks(&["b0.59"]), marks(&["0"]));
+        let mut one = format!("{VARS}({free}, {x}){VARS_END}");
+        let mut two = format!("{VARS}({x}, {x}){VARS_END}");
+        let mut three = format!("{VARS}({y}){VARS_END}");
+        name_all_vars(&mut [&mut one, &mut two, &mut three], &|_| false);
+        assert_eq!(
+            (one.as_str(), two.as_str(), three.as_str()),
+            ("(T, U)", "(U, U)", "(T)")
+        );
+        // An unbounded variable skips every name an earlier text gave a bounded one
+        // (landing6_instantiated_written), and `x` is still named `T` again.
+        let mut one = format!("{VARS}({x}){VARS_END}");
+        let mut two = format!("{VARS}({free}, {x}){VARS_END}");
+        name_all_vars(&mut [&mut one, &mut two], &|_| false);
+        assert_eq!((one.as_str(), two.as_str()), ("(T)", "(U, T)"));
+        // But not a name an earlier text gave an unbounded one: two steps that print one type
+        // print it alike (standing_twice).
+        let mut one = format!("{VARS}({x}, {free}){VARS_END}");
+        let mut two = format!("{VARS}({x}, {free}){VARS_END}");
+        name_all_vars(&mut [&mut one, &mut two], &|_| false);
+        assert_eq!((one.as_str(), two.as_str()), ("(T, U)", "(T, U)"));
+        // Where its type has already given that name to another variable, it takes a fresh
+        // one, so no two variables of one type share a name.
+        let mut one = format!("{VARS}({x}){VARS_END}");
+        let mut two = format!("{VARS}({y}, {x}){VARS_END}");
+        name_all_vars(&mut [&mut one, &mut two], &|_| false);
+        assert_eq!((one.as_str(), two.as_str()), ("(T)", "(T, U)"));
         // A word of the message is skipped by a fresh name, never by a written one.
         let mut text = format!("{VARS}({a}, {b1}){VARS_END}");
         name_vars(&mut text, 0, &|w| w == "T" || w == "U");
