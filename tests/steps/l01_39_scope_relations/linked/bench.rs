@@ -437,6 +437,88 @@ fn a_satellite_of_every_hub_taken_apart_takes_time_near_the_block_per_conjunct()
     );
 }
 
+/// Codex's Q9 of XR-forget-disjunctions-exact-plan in the conjunction
+/// ([`hubs_of_a_wide_conjunct`]): one conjunct over `2n` hubs, each the hub of a leaf, added to
+/// a clone of the conjunction built before the timing, costs near its names. Each hub kept
+/// every other name of it near and needed it (`Conjuncts::refree`), `2n (2n - 1)` names
+/// (PERF-refree-wide-conjunct). The needs are checked by the test of the same name in `linked`.
+#[test]
+fn a_conjunct_over_many_hubs_takes_time_near_its_names() {
+    scaling::check_order_inputs(
+        "a conjunct over the hubs of 2n leaves",
+        128,
+        1,
+        |n| hubs_of_a_wide_conjunct(n, false),
+        |(c, wide)| {
+            let mut c = c.clone();
+            c.and(wide.clone());
+            std::hint::black_box(c);
+        },
+    );
+}
+
+/// The control of `a_conjunct_over_many_hubs_takes_time_near_its_names`: the same with every
+/// leaf pinned, so that no name is a leaf and no hub keeps the names near it.
+#[test]
+fn a_conjunct_over_many_names_of_no_leaf_takes_time_near_its_names() {
+    scaling::check_order_inputs(
+        "a conjunct over 2n names of pinned leaves",
+        128,
+        1,
+        |n| hubs_of_a_wide_conjunct(n, true),
+        |(c, wide)| {
+            let mut c = c.clone();
+            c.and(wide.clone());
+            std::hint::black_box(c);
+        },
+    );
+}
+
+/// After the conjunct of `a_conjunct_over_many_hubs_takes_time_near_its_names`, built before
+/// the timing: the leaves forgotten one at a time (Claude's `forget_wide_then_forget_each`),
+/// each closing a hub set at two hubs that held the conjunct, and a bound `h >= 1` put on each
+/// hub one at a time (Gemini's star-hub case), each changing the count of a hub the conjunct
+/// mentions. Each step costs near its own names, not the conjunct's.
+#[test]
+fn steps_at_the_hubs_of_a_conjunct_over_many_hubs_take_time_near_their_number() {
+    let make = |n| {
+        let (mut c, wide) = hubs_of_a_wide_conjunct(n, false);
+        c.and(wide);
+        c
+    };
+    let hubs = |c: &Conjuncts| -> Vec<Arc<str>> {
+        let ps = c
+            .names()
+            .filter(|x| x.starts_with('p') || x.starts_with('q'));
+        ps.cloned().collect()
+    };
+    scaling::check_inputs(
+        "the leaves of 2n hubs of one conjunct forgotten",
+        128,
+        make,
+        |c| {
+            let mut c = c.clone();
+            for h in hubs(&c) {
+                c.forget(&format!("u{h}").into());
+            }
+            std::hint::black_box(c);
+        },
+    );
+    scaling::check_inputs(
+        "a bound on each of 2n hubs of one conjunct",
+        128,
+        make,
+        |c| {
+            let mut c = c.clone();
+            for h in hubs(&c) {
+                let s = Lin::atom(Atom::Sym(h));
+                c.and(Formula::Con(Con::ge(&s, &Lin::constant(1))));
+            }
+            std::hint::black_box(c);
+        },
+    );
+}
+
 /// Holes that pile up in the names of one chain stay on shortest paths, and each name keeps its
 /// hole. Quadratic, open as item ST-holes-moves (COMPLEXITY.md S25): each hole lowers the
 /// potential at its name, and on a chain whose edges have no slack in the potential every name

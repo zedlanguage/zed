@@ -2076,6 +2076,47 @@ fn satellite_conjuncts(d: usize, bounds: bool) -> Vec<Formula> {
     leaves.chain(satellite).chain(bounds).collect()
 }
 
+/// Codex's setup Q9 of XR-forget-disjunctions-exact-plan (PERF-refree-wide-conjunct) in the
+/// conjunction alone: hubs `pi` and `qi` for `i < n`, each of them `h` with a leaf `uh >= h`,
+/// `uh >= dh` and bounds `-10 <= h <= 10`, `-10 <= dh <= 10`, so that `h` and `dh` are the
+/// hubs of the hub set of `uh`. With `pinned` every `uh` is pinned ([`Conjuncts::pin`]): no
+/// name is a leaf, and no hub keeps the names near it. Returns the conjunction and the
+/// conjunct over all `2n` hubs that forgetting `x` from Q9 gives,
+/// `(p0 >= 0 && p1 >= 0 && ..) || (q0 >= 0 && q1 >= 0 && ..)`.
+fn hubs_of_a_wide_conjunct(n: usize, pinned: bool) -> (Conjuncts, Formula) {
+    let s = |x: &str| Lin::atom(Atom::Sym(x.into()));
+    let ge = |a: Lin, b: Lin| Formula::Con(Con::ge(&a, &b));
+    let k = Lin::constant;
+    let hubs: Vec<String> = (0..n)
+        .flat_map(|i| [format!("p{i}"), format!("q{i}")])
+        .collect();
+    let mut c = Conjuncts::default();
+    for h in &hubs {
+        let (u, d) = (format!("u{h}"), format!("d{h}"));
+        if pinned {
+            c.pin(&u.as_str().into(), true);
+        }
+        for g in [
+            ge(s(&u), s(h)),
+            ge(s(&u), s(&d)),
+            ge(s(h), k(-10)),
+            ge(k(10), s(h)),
+            ge(s(&d), k(-10)),
+            ge(k(10), s(&d)),
+        ] {
+            c.and(g);
+        }
+    }
+    let side = |p: char| {
+        let at_least_0 = hubs
+            .iter()
+            .filter(|h| h.starts_with(p))
+            .map(|h| ge(s(h), k(0)));
+        Formula::and(at_least_0.collect())
+    };
+    (c, Formula::or(vec![side('p'), side('q')]))
+}
+
 /// `0..n` in a random order drawn from `rng`.
 fn shuffled(n: usize, rng: &mut Rng) -> Vec<usize> {
     let mut order: Vec<usize> = (0..n).collect();
@@ -3057,6 +3098,91 @@ fn a_chain_put_in_against_the_order_keeps_its_bounds_and_its_cycles() {
         let empty = s.assume(&ge("x0", &last, -(k as i64 - 2)), true, &p);
         assert!(empty.bottom, "k = {k}: {empty}");
     }
+}
+
+/// The stars of `c` and its blocks are those of the definition.
+fn stars_as_defined(c: &Conjuncts, what: &str) {
+    let stars = stars_by_definition(c);
+    for x in c.names() {
+        assert_eq!(
+            c.star(x).is_some(),
+            stars.contains_key(x),
+            "{x} {what}: {c}"
+        );
+    }
+    assert_eq!(partition(c), partition_by_definition(c), "{what}: {c}");
+}
+
+/// One conjunct over `2n` hubs ([`hubs_of_a_wide_conjunct`], Codex's Q9 after the forget):
+/// the hubs need none of its names, since a conjunct of more than two names is counted at
+/// each hub set whole (PERF-refree-wide-conjunct), where each hub kept every other name of it
+/// and needed it, `2n (2n - 1)` names across the hubs. The stars are those of the definition
+/// before and after it, as each leaf is forgotten, and when it goes. The time is
+/// `bench::a_conjunct_over_many_hubs_takes_time_near_its_names`.
+#[test]
+fn a_conjunct_over_many_hubs_costs_its_names_once() {
+    for n in [3, 48] {
+        let (mut c, wide) = hubs_of_a_wide_conjunct(n, false);
+        assert_eq!(c.stars().len(), 2 * n, "{c}");
+        c.and(wide.clone());
+        let held = c.needs_held();
+        assert!(
+            held <= 2 * n,
+            "{held} names needed across {} hubs: {c}",
+            4 * n
+        );
+        if n > 3 {
+            continue;
+        }
+        stars_as_defined(&c, "with the wide conjunct");
+        let mut forgot = c.clone();
+        for i in 0..n {
+            for h in [format!("p{i}"), format!("q{i}")] {
+                forgot.forget(&format!("u{h}").into());
+                stars_as_defined(&forgot, &format!("after u{h} is forgotten"));
+            }
+        }
+        take_out(&mut c, &wide);
+        stars_as_defined(&c, "after the wide conjunct went");
+        assert_eq!(c.stars().len(), 2 * n, "{c}");
+    }
+}
+
+/// A conjunct of three names at a hub set admits its leaf when the set holds all of them and
+/// refuses it when one is outside: `a` has hubs `h0`, `h1`, `h2`, which `h0 + h1 + h2 >= 0`
+/// leaves the star of, and `h0 + h1 + z >= 0` does not, with `z` bounded so that it is no leaf.
+/// As by the definition at each step, and so again as each goes.
+#[test]
+fn a_conjunct_of_three_names_is_counted_at_the_hub_sets_that_hold_it() {
+    let s = |x: &str| Lin::atom(Atom::Sym(x.into()));
+    let ge = |a: Lin, b: Lin| Formula::Con(Con::ge(&a, &b));
+    let k = Lin::constant;
+    let mut c = Conjuncts::default();
+    for h in ["h0", "h1", "h2", "z"] {
+        c.and(ge(s(h), k(-10)));
+        c.and(ge(k(10), s(h)));
+        c.and(ge(k(20), s(h).times(2)));
+    }
+    for h in ["h0", "h1", "h2"] {
+        c.and(ge(s("a"), s(h)));
+    }
+    stars_as_defined(&c, "with the leaf alone");
+    assert!(c.star("a").is_some(), "{c}");
+    let inside = ge(s("h0").plus(&s("h1")).plus(&s("h2")), k(0));
+    let outside = ge(s("h0").plus(&s("h1")).plus(&s("z")), k(0));
+    c.and(inside.clone());
+    stars_as_defined(&c, "with the conjunct inside");
+    assert!(c.star("a").is_some(), "{c}");
+    c.and(outside.clone());
+    stars_as_defined(&c, "with the conjunct outside");
+    assert!(c.star("a").is_none(), "{c}");
+    let mut without_inside = c.clone();
+    take_out(&mut without_inside, &inside);
+    stars_as_defined(&without_inside, "with the conjunct outside alone");
+    assert!(without_inside.star("a").is_none(), "{without_inside}");
+    take_out(&mut c, &outside);
+    stars_as_defined(&c, "after the conjunct outside went");
+    assert!(c.star("a").is_some(), "{c}");
 }
 
 /// A satellite related to `d + 1` hubs, each a hub of leaves of two hubs: no leaf is a star,

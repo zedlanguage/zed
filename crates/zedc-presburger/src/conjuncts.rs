@@ -555,9 +555,10 @@ struct StarIndex {
     /// Of each name, how many of its `free` conjuncts are of other than two names: a name
     /// with none is a satellite.
     wide: ByName<usize>,
-    /// The other names each hub's `free` conjuncts mention, each with how many mention it;
-    /// kept only at the hubs of `level`, so that a conjunct of many names costs no more than
-    /// its names unless they are such hubs.
+    /// The other names each hub's `free` conjuncts of no more names than its `reach` mention,
+    /// each with how many mention it ([`Admit::far`] holds the others); kept only at the hubs
+    /// of `level`, so that a conjunct of many names costs no more than its names unless they
+    /// are such hubs, and no more than O(log n) at a hub of hub sets of fewer hubs.
     near: OrdMap<Arc<str>, OrdMap<Arc<str>, usize>>,
     /// Of each name, the hubs whose `near` holds it.
     nearby: Uses<Arc<str>>,
@@ -657,6 +658,12 @@ struct Admit {
     level: Uses<(usize, Hubs)>,
     /// The hub sets at each such hub that hold each other name.
     pair: OrdMap<NamePair, OrdSet<Hubs>>,
+    /// Of each such hub, the most hubs of a hub set at it since it last had none: its free
+    /// conjuncts of no more names than that are counted in its `near`, the others in `far`.
+    reach: ByName<usize>,
+    /// Of each such hub, its free conjuncts of more names than its `reach`, by their number
+    /// of names: none fits in a hub set at the hub, so while it has one it admits none.
+    far: Uses<(usize, Arc<Formula>)>,
 }
 
 /// The values of [`Admit`] before a change, each recorded when it first moves.
@@ -672,14 +679,34 @@ struct Moves {
 }
 
 impl Admit {
+    /// What the hits of a hub set at hub `h` must reach for `h` to admit it: its `needs`, and
+    /// one more for each conjunct of `far`, which no hub set holds. Since the hits count
+    /// needs alone, they reach it only when the set holds every need and `far` is empty.
+    /// In O(log n).
+    fn len(&self, h: &str) -> usize {
+        self.needs.get(h).map_or(0, OrdMap::len) + self.far.count(h)
+    }
+
+    /// Counts conjunct `g` of `k` names, free at hub `h`, in (`up`) or out of `far`. In
+    /// O(log n).
+    fn put_far(&mut self, h: &Arc<str>, k: usize, g: &Arc<Formula>, up: bool, log: &mut Moves) {
+        log.lens.entry(h.clone()).or_insert(self.len(h));
+        if up {
+            self.far.add(h, &(k, g.clone()));
+        } else {
+            self.far.remove(h, &(k, g.clone()));
+        }
+    }
+
     /// Counts one more (`up`) or one fewer name of hub `h`'s `near` that needs `z`; when `z`
     /// comes or goes, each hub set at `h` that holds it gains or loses a hit. In O(log n),
     /// and O(log n) for each such hub set.
     fn need(&mut self, h: &Arc<str>, z: &Arc<str>, up: bool, log: &mut Moves) {
+        let len = self.len(h);
         let Some(needs) = self.needs.get_mut(h) else {
             unreachable!("needs are kept at each hub of a hub set")
         };
-        let (c, len) = (needs.get(z).copied().unwrap_or(0), needs.len());
+        let c = needs.get(z).copied().unwrap_or(0);
         match (up, c) {
             (true, _) => {
                 needs.insert(z.clone(), c + 1);
@@ -1484,12 +1511,14 @@ impl Conjuncts {
     /// each hub of no hub set before, as [`Conjuncts::view`] costs.
     fn open(&mut self, hs: &Hubs, log: &mut Moves) {
         for h in hs.iter() {
-            self.view(h, log);
+            self.view(h, hs.len(), log);
+            self.widen(h, hs.len(), log);
             let Admit {
                 needs,
                 hits,
                 level,
                 pair,
+                ..
             } = &mut self.index.admit;
             let needs = needs.get(h);
             let held = |z: &&Arc<str>| *z != h && needs.is_some_and(|m| m.contains_key(*z));
@@ -1526,6 +1555,11 @@ impl Conjuncts {
                 }
             }
             if a.level.count(h) == 0 {
+                a.reach.remove(h);
+                let far: Vec<(usize, Arc<Formula>)> = a.far.of(h).cloned().collect();
+                for (k, g) in &far {
+                    a.put_far(h, *k, g, false, log);
+                }
                 if let Some(near) = self.index.near.remove(h) {
                     for y in near.keys() {
                         self.index.nearby.remove(y, h);
@@ -1539,24 +1573,89 @@ impl Conjuncts {
     }
 
     /// Counts hub `h`'s `near` names and their `needs` from its free conjuncts as last found,
-    /// when it has none yet. In O(log n) for each name of each free conjunct at `h`, and as
-    /// [`Conjuncts::contribute`] costs for each.
-    fn view(&mut self, h: &Arc<str>, log: &mut Moves) {
+    /// when it has none yet, its `reach` `k`, the hubs of its first hub set: a free conjunct
+    /// of more names goes in `far` ([`Admit::far`]). In O(log n) for each free conjunct at `h`
+    /// and each name of each of no more than `k` names, and as [`Conjuncts::contribute`] costs
+    /// for each name.
+    fn view(&mut self, h: &Arc<str>, k: usize, log: &mut Moves) {
         if self.index.near.contains_key(h) {
             return;
         }
         let mut near: OrdMap<Arc<str>, usize> = OrdMap::new();
+        let mut far = Vec::new();
         for g in self.index.free.of(h) {
-            for y in names(g).into_iter().filter(|y| y != h) {
+            let ns = names(g);
+            if ns.len() > k {
+                far.push((ns.len(), g.clone()));
+                continue;
+            }
+            for y in ns.into_iter().filter(|y| y != h) {
                 *near.entry(y).or_default() += 1;
             }
         }
-        self.index.admit.needs.insert(h.clone(), OrdMap::new());
+        let admit = &mut self.index.admit;
+        admit.needs.insert(h.clone(), OrdMap::new());
+        admit.reach.insert(h.clone(), k);
+        for (n, g) in &far {
+            admit.put_far(h, *n, g, true, log);
+        }
         for y in near.keys() {
             self.index.nearby.add(y, h);
             self.contribute(h, y, true, log);
         }
         self.index.near.insert(h.clone(), near);
+    }
+
+    /// Raises hub `h`'s `reach` to `k`, the hubs of a hub set opened at it, when less: the
+    /// conjuncts of `far` of no more than `k` names move to its `near`. The reach does not
+    /// fall while `h` has a hub set, so each conjunct moves at most once while it does. In
+    /// O(log n), and for each conjunct moved as [`Conjuncts::near_count`] costs.
+    fn widen(&mut self, h: &Arc<str>, k: usize, log: &mut Moves) {
+        let admit = &mut self.index.admit;
+        if admit.reach.get(h).is_none_or(|r| *r >= k) {
+            return;
+        }
+        admit.reach.insert(h.clone(), k);
+        let moved: Vec<(usize, Arc<Formula>)> = (admit.far.of(h))
+            .take_while(|(n, _)| *n <= k)
+            .cloned()
+            .collect();
+        for (n, g) in &moved {
+            self.index.admit.put_far(h, *n, g, false, log);
+            self.near_count(h, &names(g), true, log);
+        }
+    }
+
+    /// Counts a free conjunct of names `ns` in (`up`) or out of the `near` names of hub `h`,
+    /// one of them, and their needs ([`Conjuncts::contribute`]). In O(log n) for each name,
+    /// and as `contribute` costs for each name that comes or goes.
+    fn near_count(&mut self, h: &Arc<str>, ns: &BTreeSet<Arc<str>>, up: bool, log: &mut Moves) {
+        for y in ns.iter().filter(|y| *y != h) {
+            let Some(near) = self.index.near.get_mut(h) else {
+                unreachable!("`near` is kept at each hub of a hub set")
+            };
+            let c = near.get(y).copied().unwrap_or(0);
+            match (up, c) {
+                (true, _) => {
+                    near.insert(y.clone(), c + 1);
+                }
+                (false, 1) => {
+                    near.remove(y);
+                }
+                (false, _) => {
+                    near.insert(y.clone(), c - 1);
+                }
+            }
+            if c != usize::from(!up) {
+                continue;
+            }
+            if up {
+                self.index.nearby.add(y, h);
+            } else {
+                self.index.nearby.remove(y, h);
+            }
+            self.contribute(h, y, up, log);
+        }
     }
 
     /// Counts in (`up`) or out the needs of `y` as a `near` name of hub `h`, `h` already put
@@ -1699,31 +1798,43 @@ impl Conjuncts {
                 }
                 Rows::change(&mut self.index.free_rows, h, &g, want);
                 self.tie(h, &ns, want, &mut log);
-                for y in ns.iter().filter(|y| *y != h) {
-                    let Some(near) = self.index.near.get_mut(h) else {
-                        break;
-                    };
-                    let c = near.get(y).copied().unwrap_or(0);
-                    match (want, c) {
-                        (true, _) => {
-                            near.insert(y.clone(), c + 1);
-                        }
-                        (false, 1) => {
-                            near.remove(y);
-                        }
-                        (false, _) => {
-                            near.insert(y.clone(), c - 1);
-                        }
-                    }
-                    if c != usize::from(!want) {
-                        continue;
-                    }
-                    if want {
-                        self.index.nearby.add(y, h);
-                    } else {
-                        self.index.nearby.remove(y, h);
-                    }
-                    self.contribute(h, y, want, &mut log);
+                // Complexity tradeoff: naive version, every other name of `g` counted in
+                // `near[h]` and needed at `h`, at each hub `h` of a hub set among the names of
+                // `g`: Θ(k²) for one conjunct over `k` such hubs (measured on the conjunct over
+                // the hubs of 2n leaves at n 128 and 1024: 76.8 times the instructions, 39.9
+                // times the bytes, 2026-11-28, PERF-refree-wide-conjunct). Used: a conjunct of
+                // more names than `reach[h]`, the most hubs of a hub set at `h` since `h` last
+                // had none, is counted once in `far[h]`, O(log n), and its names not at all.
+                // The admissions are the same. Proof: (1) `reach[h]` is at least the size of
+                // every hub set now at `h`, so a conjunct in `far[h]` has more names than any of
+                // them and lies in none. (2) As before, `h` admits hub set `hs` when `hs` holds
+                // all of `h`'s needs, among them every other name of each free conjunct of
+                // more than two names at `h`: once `refree` has seen such a conjunct at all
+                // its names it is free at each of them (no leaf holds it, since `h` is no
+                // leaf, StarIndex::place), so each of them has `wide` above 0 and needs
+                // itself (`contribute`). So while `far[h]` is not empty, `h` admitted no hub
+                // set. (3) A name that only conjuncts of `far[h]` bring near `h` has `wide`
+                // above 0, so it is no satellite: no anchor, `ties` or satellite's need
+                // depends on whether it is near `h` (`place` and `contribute` read `nearby`
+                // only for satellites, `tie` only for names with `wide` 0, and
+                // `around_hubs` and `around_other_hubs` give nothing for a name with `wide`
+                // above 0). So the needs now are the needs before less the names only `far`
+                // brings, and `h` admits `hs` when `hs` holds all of them and `far[h]` is
+                // empty, which `Admit::len` counts as one sum: hits never exceed the needs.
+                // Cost: no more than before for any conjunct (it moves from `far` to `near`
+                // at most once while `h` has a hub set, `widen`, where before it was counted
+                // at once); a conjunct of `k` names over hubs of hub sets of fewer hubs costs
+                // O(k log n). Tests: `l01_39_scope_relations::linked::
+                // a_conjunct_over_many_hubs_costs_its_names_once`,
+                // `a_conjunct_of_three_names_is_counted_at_the_hub_sets_that_hold_it`, bench
+                // `linked::bench::a_conjunct_over_many_hubs_takes_time_near_its_names`.
+                let Some(&reach) = self.index.admit.reach.get(h) else {
+                    continue;
+                };
+                if ns.len() > reach {
+                    self.index.admit.put_far(h, ns.len(), &g, want, &mut log);
+                } else {
+                    self.near_count(h, &ns, want, &mut log);
                 }
             }
         }
@@ -1743,7 +1854,7 @@ impl Conjuncts {
             sets,
             ..
         } = &mut *self.index;
-        let len = |h: &str| admit.needs.get(h).map_or(0, OrdMap::len);
+        let len = |h: &str| admit.len(h);
         let mut seen: BTreeSet<(Arc<str>, Hubs)> = log.hits.keys().cloned().collect();
         for (h, &before) in &log.lens {
             let after = len(h);
