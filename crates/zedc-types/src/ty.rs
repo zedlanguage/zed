@@ -20564,10 +20564,11 @@ fn arrow_text_naming(
         // An unbounded variable that stands twice or more is written as the mark of its root,
         // `VAR<root>` ([`Ty::write_vars`]); the capture is taken in the first walk, and the
         // second pushes the same variables in the same order and joins them alike, so the
-        // root here is the plan's. ([`arrow_sig`] keeps no needs, so no two are joined here
-        // and the root is `k`; the root is still the key the mark is written with.) One that
-        // stands once is printed `_` and has no mark: the key is set only when the text holds
-        // the mark, so that a mention is written only after a type region (zedc-check
+        // root here is the plan's: what a failed test leaves of `v` is joined to it
+        // ([`arrow_sig`] keeps the needs that join them), and a mention of either is written
+        // with the key of the pair's root, as the arrow writes both. One that stands once is
+        // printed `_` and has no mark: the key is set only when the text holds the mark, so
+        // that a mention is written only after a type region (zedc-check
         // `holds_lay_out_mark`). Cost: one pass over the text.
         Some(VarSlot::Free(k)) => {
             let key = scope.root(k).to_string();
@@ -20612,7 +20613,8 @@ fn arrow_text_naming(
 }
 
 /// The signature of the arrow `a` of `s` alone, with the bounds and own variables of `s` that
-/// it holds ([`arrow_text`]).
+/// it holds, and the needs of `s` that its printing reads: which needs, and why the arrow
+/// then prints as it does in `s`, is proved at [`arrow_text`] (PRINT-arrow-sig-keeps-needs).
 fn arrow_sig(s: &Sig, a: &Arrow) -> Sig {
     let mut vs = Vars::default();
     a.params.iter().for_each(|p| p.vars_in(&mut vs));
@@ -28437,28 +28439,33 @@ mod tests {
     /// unbounded own variable `A` that stands twice is printed by a mark, named apart from the
     /// words of the message, so a mention of it must be named by that mark too, not written as
     /// the program's `A`; one that stands once is printed `_`, holds no mark, and the mention
-    /// writes `A`. Red before: the mention of the variable standing twice wrote `A`.
+    /// writes `A`. What a failed test leaves of `A`, `L`, is joined to it and written as the
+    /// mark of the pair's root, so a mention of either is named as the pair is. Red before:
+    /// the mention of the variable standing twice wrote `A`.
     #[test]
     fn a_mention_of_an_unbounded_variable_names_it_as_the_arrow_does() {
-        let a: Arc<str> = "A".into();
+        let (a, l): (Arc<str>, Arc<str>) = ("A".into(), "L".into());
         let mut twice = one_of(Ty::var(a.clone()), Ty::var(a.clone()));
         twice.own = [a.clone()].into_iter().collect();
         let mut once = one_of(Ty::var(a.clone()), Ty::lit(&Value::Int(0)));
         once.own = [a.clone()].into_iter().collect();
+        let left = left_of(&[("A", "L")], 0);
         let cases = [
-            (&twice, "T -> T", "T", "U -> U with U"),
-            (&once, "_ -> 0", "A", "_ -> 0 with A"),
+            (&twice, &a, "T -> T", "T", "U -> U with U"),
+            (&once, &a, "_ -> 0", "A", "_ -> 0 with A"),
+            (&left, &a, "T -> 0 | T", "T", "U -> 0 | U with U"),
+            (&left, &l, "T -> 0 | T", "T", "U -> 0 | U with U"),
         ];
-        for (s, alone, named, in_message) in cases {
+        for (s, v, alone, named, in_message) in cases {
             // Alone: the arrow is finished here, and the mention with it.
-            let (text, m) = arrow_text_naming(s, &s.arrows[0], &[], &a);
-            assert_eq!((text.as_str(), m.text(0).as_str()), (alone, named));
+            let (text, m) = arrow_text_naming(s, &s.arrows[0], &[], v);
+            assert_eq!((text.as_str(), m.text(0).as_str()), (alone, named), "{v}");
             // In a message, which writes `T`: the arrow's variable skips it, the mention too.
             let _on = defs::collect();
-            let (text, m) = arrow_text_naming(s, &s.arrows[0], &[], &a);
+            let (text, m) = arrow_text_naming(s, &s.arrows[0], &[], v);
             let mut message = format!("{text} with {}", m.text(0));
             defs::name_vars(&mut message, 0, &|w| w == "T");
-            assert_eq!(message, in_message);
+            assert_eq!(message, in_message, "{v}");
         }
     }
 
