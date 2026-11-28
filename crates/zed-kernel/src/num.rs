@@ -525,8 +525,8 @@ impl Rat {
         // the atoms and primes from 256 atoms, PERF-rat-merge-normal-quadratic, 2026-11-28
         // (bench `products_of_rats_with_wide_atoms_and_listed_primes_scale`). The alternative,
         // the listed primes among the inputs of the coprime base, cost more as their count grew
-        // on the same wide atoms: on `(a b)^(2^64)` times `(b c)^(2^64)`, `a`, `b`, `c` within 64 of
-        // `2^(m - 1)`, the base took 4.4 ms on the two atoms alone at `m = 2^16` and 17 ms
+        // on the same wide atoms: on `(a b)^(2^64)` times `(b c)^(2^64)`, `a`, `b`, `c` within 64
+        // of `2^(m - 1)`, the base took 4.4 ms on the two atoms alone at `m = 2^16` and 17 ms
         // with 2 listed primes; at `m = 2^19` 32 ms alone and 360 ms with 6 (2026-11-24,
         // Colab), 21 times for 8 times the bits.
         if !primes.is_empty() {
