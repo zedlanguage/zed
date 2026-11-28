@@ -103,7 +103,7 @@ pub const WRITTEN: char = ':';
 /// name for it, before any [`WRITTEN`]: `b3.54` is the variable the checker names `T`, its
 /// bytes in hexadecimal, so that the name is no word of the text. A text of a
 /// message after another that named the same checker's name gives it the same name
-/// ([`name_all_vars`]).
+/// (`name_all_vars`).
 pub const CHECKER: char = '.';
 /// Opens a mention ([`mention`]): a variable of a type closed before it in the text, written
 /// by the name [`name_vars`] gives it there. Noncharacters, as the marks above are: U+FDD0 to
