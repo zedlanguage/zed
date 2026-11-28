@@ -24975,8 +24975,9 @@ impl Scope {
     /// stands once prints `_`, which a kept name would not, so it keeps only a name of
     /// [`Scope::kept`] ([`Scope::kept_slot`]); applying this rule to unbounded variables too
     /// printed `(x0: _) -> _` as `(x0: T | (U | V, int)) -> V` and broke the join of a failed
-    /// test's leftover (unreached6, `what_a_failed_test_leaves_…`). Missed: a written name of another file at a place below
-    /// `named` that the program does not bind, printed as one picked. O(1) per variable.
+    /// test's leftover (unreached6, `what_a_failed_test_leaves_…`). Missed: a written name of
+    /// another file at a place below `named` that the program does not bind, printed as one
+    /// picked. O(1) per variable.
     fn written_name(&self, v: &Arc<str>, named: usize) -> Option<Arc<str>> {
         (self.kept.get(v).cloned())
             .or_else(|| (class_id(v).is_none() && !may_be_picked(v, named)).then(|| v.clone()))
@@ -28724,9 +28725,9 @@ mod tests {
     /// "Types in a message": "A variable is named in the order in which the names first occur
     /// in the printed text, left to right, whatever bounds it"); a written name is kept, and a
     /// variable met before it skips it. Red before: `(x0: U, x1: T) -> T for U in …` for the
-    /// second, the checker's names. The checker's names are its first picks, `T` and `U` with `named` 2
-    /// ([`may_be_picked`]); a name it cannot pick, as `A` or `Z`, is one a declaration wrote,
-    /// and is kept (PRINT-written-vars-on-sig).
+    /// second, the checker's names. The checker's names are its first picks, `T` and `U` with
+    /// `named` 2 ([`may_be_picked`]); a name it cannot pick, as `A` or `Z`, is one a
+    /// declaration wrote, and is kept (PRINT-written-vars-on-sig).
     #[test]
     fn a_bounded_variable_is_named_in_order_of_first_place() {
         let v = |x: &str| Ty::var(x.into());

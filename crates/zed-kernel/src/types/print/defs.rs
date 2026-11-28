@@ -305,9 +305,9 @@ fn take_locals(text: &mut String) {
 /// (c) `Scope::printed` holds every name bound around the text (ty.rs:24955, 24959) and every
 /// written name of a signature still open, put in by `mark` (ty.rs:25041) and taken out only
 /// by `Scope::close` when that signature closes (ty.rs:25275); `Scope::give` (ty.rs:25340)
-/// only adds names to it, which can only make (b) drop more. So while a signature with a mark of `W` is open, no
-/// signature inside it gets a mark of `W`, and the second mark of `W` belongs to a signature
-/// opened after the first closed. Each variable stands only inside its own signature, so the
+/// only adds names to it, which can only make (b) drop more. So while a signature with a mark
+/// of `W` is open, no signature inside it gets a mark of `W`, and the second mark of `W`
+/// belongs to a signature opened after the first closed. Each variable stands only inside its own signature, so the
 /// two never share a place, and printing both `W` gives one place one meaning. The ty.rs test
 /// `two_variables_written_with_one_name_never_print_as_one` checks a nested pair and a pair
 /// side by side, and goes red with the refusal of (b) taken out of either function. (3) The
