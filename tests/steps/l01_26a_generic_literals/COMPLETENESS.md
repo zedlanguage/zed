@@ -56,7 +56,7 @@ The carriers are `int`, `f32`, `f64` and `rat`; `bf16` and `f16` arrive with ste
 | **Other features** | | |
 | Atoms: `/ 0` gives `#divByZero`, `div`, `#none` beside a literal | `features.rs` `a_literal_beside_an_operation_that_may_give_an_atom_keeps_the_atom`; `lit_branches.rs` `a_zero_branch_keeps_div_by_zero` | |
 | Float `÷ 0.0` gives `#divByZero` | | Pending POW-domains |
-| Casts of literals and of operations on literals | `features.rs` `a_literal_cast_takes_the_carrier_the_cast_names`; `cast_int_f64.rs`; `cast_rat_int.rs`; `cast_of_union.rs` | |
+| Casts of literals and of operations on literals | `features.rs` `a_literal_cast_takes_the_carrier_the_cast_names`; `cast_int_f64.rs`; `cast_rat_int.rs`; `cast_of_union.rs`; `cast_rat_of_int_or_rat.rs` | |
 | A cast of a literal compared with a value of another type | `features.rs` `a_literal_cast_compared_with_a_value_of_another_type_is_always_false` | |
 | Comparison with a string, `bool` or tuple: the values it may mean | `features.rs` `a_literal_compared_with_a_value_that_holds_no_number_is_offered_the_values_it_may_mean`; `fixes.rs` `a_comparison_no_number_can_equal_lists_what_fits` | |
 | An operator that takes no number (`and`, `++`) | `features.rs` `an_operator_that_takes_no_number_rejects_a_literal` | |
