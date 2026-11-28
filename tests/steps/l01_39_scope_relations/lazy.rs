@@ -3439,7 +3439,8 @@ fn a_lazy_scope_warns_as_the_eager_one_at_every_step_of_random_refusing_systems(
         }
     }
     eprintln!(
-        "warnings sweep: {warn_steps} steps with warnings, {stale_warn_steps} of them with a stale leaf"
+        "warnings sweep: {warn_steps} steps with warnings, {stale_warn_steps} of them with a \
+         stale leaf"
     );
     assert!(warn_steps > 0, "no step warned");
 }
