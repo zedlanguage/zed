@@ -806,8 +806,7 @@ fn reads_agrees_on_random_terms(seeds: u64) {
 /// TEST-reads-deep-sharing). Seen to fail with `scoped_names` reading every shared node
 /// inside a node reached twice apart too, which the test above misses. On 2,500 seeds, not the
 /// 20,000 run until TEST-kernel-tests-under-1s (3.38 s alone); the 20,000 run in
-/// [`bench::reads_on_deeply_shared_terms_scales`], measured at 10.29 times, under the limit of
-/// 10.5 but over the 9 preferred; the cause of the excess over 8 is not yet found.
+/// [`bench::reads_on_deeply_shared_terms_scales`].
 #[test]
 fn reads_lies_between_the_tree_walk_and_the_shared_bound_on_deeply_shared_terms() {
     reads_within_bounds_on_deeply_shared_terms(2_500);
@@ -855,6 +854,12 @@ mod bench {
     /// [`super::reads_within_bounds_on_deeply_shared_terms`] on seeds 1 to `n`, so the seeds at
     /// `n` are the first of those at `8n`: each term has depth 6 at most, so the work is O(n).
     /// At `8n` it checks the 20,000 seeds the test checked until TEST-kernel-tests-under-1s.
+    /// Measured at 10.29 times, over the 9 preferred: `reads` itself grows 8.09 times, as the
+    /// shared nodes do (8.10), but the test's two tree walks, `free_of` and `upper_of`, are
+    /// 93% of the work and grow as the unfolded tree does, 10.64 times. The unfolded size has
+    /// a heavy tail: 3 of seeds 1 to 2,500 unfold to over 100,000 nodes and 51 of seeds 1 to
+    /// 20,000, up to 870,667 (seed 6391, 116 shared nodes). Counts in COMPLEXITY.md, row
+    /// TEST-kernel-tests-under-1s (local job b31-ov2, 2026-11-28).
     #[test]
     fn reads_on_deeply_shared_terms_scales() {
         crate::scaling::check("reads within its bounds on n shared terms", 2_500, |n| {

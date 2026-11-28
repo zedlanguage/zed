@@ -4018,10 +4018,8 @@ fn overlaps_are_the_same_in_every_order_on_repeated_stems() {
 /// same in every order, each from an empty group cache, and without the shortcuts of `joined`
 /// (PROOF-kernel-overlaps-order). [`check_classes`] tries four orders of every case with the
 /// cache kept; this tries all of them, for fewer cases: the first 100 draws, not the 400 drawn
-/// until TEST-kernel-tests-under-1s (2.12 s alone). The bench of the first `n` against the
-/// first `8n` draws from seed 1, n = 50, measures 10.87 times the instructions, past the limit
-/// of 10.5: ledger FAIL-overlaps-every-order-scaling, its test in
-/// wt/failing-tests/FAIL-overlaps-every-order-scaling.rs until the cause is fixed.
+/// until TEST-kernel-tests-under-1s (2.12 s alone). The larger counts run in
+/// [`bench::overlaps_in_every_order_scales`], on the same number of cells of each size.
 #[test]
 fn overlaps_are_the_same_in_every_order_on_random_cells() {
     let (checked, taken) = overlaps_in_every_order_from(1, 5, 100);
@@ -4047,6 +4045,24 @@ fn overlaps_in_every_order_from(seed: u64, max: usize, cases: usize) -> (usize, 
     }
     eprintln!("seed {seed}: {checked} cases, shortcuts taken {taken:?}");
     (checked, taken)
+}
+
+/// The first `per` draws of [`random_cells`] from `seed` of each size from three to five
+/// types, each checked by [`same_classes_in_every_order`]; draws of a size already met `per`
+/// times, and of more than five types, are passed over. Returns how many were checked.
+fn overlaps_in_every_order_by_size(seed: u64, per: usize) -> usize {
+    let mut s = Xorshift64::new(seed | 1);
+    let mut met = [0; 3];
+    let mut case = 0;
+    while met.iter().any(|&m| m < per) {
+        let ts = random_cells(&mut s);
+        if let Some(m) = met.get_mut(ts.len().wrapping_sub(3)).filter(|m| **m < per) {
+            same_classes_in_every_order(&format!("seed {seed} case {case}"), &ts);
+            *m += 1;
+        }
+        case += 1;
+    }
+    met.iter().sum()
 }
 
 /// Per case of `Parts` that the proof of PROOF-kernel-overlaps-cover at [`overlaps`] goes
@@ -4351,6 +4367,22 @@ mod bench {
     fn joined_in_random_tuples_scales() {
         crate::scaling::check("overlaps on n random types of tuples", 125, |n| {
             super::joined_in_random_tuples(&mut super::Rng::new(1), n)
+        });
+    }
+
+    /// [`super::overlaps_in_every_order_by_size`] on the first `n` cells of three, of four and
+    /// of five types drawn from seed 1, so each size is a fixed share of the work at `n` and at
+    /// `8n` (FAIL-overlaps-every-order-scaling). A cell of `k` types is checked in all `k!`
+    /// orders: on the first 400 draws from seed 1 a cell costs 5.0 M, 22 M and 123 M
+    /// instructions at three, four and five types, the same in the first 50 draws as after
+    /// them, and the same on a new thread, whose kept results start empty. The bench of the
+    /// first `n` draws, before this one, met 6 cells of five types in 50 draws and 63 in 400,
+    /// so its work grew 10.87 times from the mix of sizes alone, not from what one case left to
+    /// the next (local job b31-ovprobe, 2026-11-28).
+    #[test]
+    fn overlaps_in_every_order_scales() {
+        crate::scaling::check("overlaps in every order on n cells of each size", 7, |n| {
+            assert_eq!(super::overlaps_in_every_order_by_size(1, n), 3 * n);
         });
     }
 }
