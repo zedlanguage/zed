@@ -1397,8 +1397,9 @@ impl Conjuncts {
                     // keeps may differ, and each reason is one that only its own change can
                     // undo ([`Why`]). Still above:
                     // a name whose conjuncts' other names all have more conjuncts than it,
-                    // with a sign or a side read last, is read whole. Test:
-                    // `l01_39_reduced_product::scaling::a_sum_over_many_names_is_assumed_in_time_near_linear`.
+                    // with a sign or a side read last, is read whole. Test, in
+                    // l01_39_reduced_product:
+                    // `scaling::bench::a_sum_over_many_names_is_assumed_in_time_near_linear`.
                     // COMPLEXITY.md row F154.
                     if self.users.count(h) <= count {
                         return Err(Why {
