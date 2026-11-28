@@ -2918,6 +2918,12 @@ fn the_check_of_a_list_witness_passes_no_list_outside_the_type() {
 /// chain for the loop answers at once (`break 'walk Some(true)`).
 #[test]
 fn the_check_of_a_list_witness_is_membership_on_chains_with_exits() {
+    assert_check_is_membership(chains_with_exits());
+}
+
+/// The systems of [`the_check_of_a_list_witness_is_membership_on_chains_with_exits`], each its
+/// name and its definitions, `W0` first.
+fn chains_with_exits() -> Vec<(&'static str, Vec<super::super::rec::Expr>)> {
     use super::super::rec::Expr;
     use fork_inputs::{cons, lit, nil, r};
     let ty = |t: Type| Expr::Type(t);
@@ -2925,7 +2931,7 @@ fn the_check_of_a_list_witness_is_membership_on_chains_with_exits() {
     let nine = || ty(lit(9));
     let int = || ty(Type::int());
     // `W0` first; the last definition is the loop `L` where a system has one.
-    let systems: Vec<(&str, Vec<Expr>)> = vec![
+    vec![
         (
             "alternating heads, an exit of 9 into a loop of 2",
             vec![
@@ -2995,8 +3001,7 @@ fn the_check_of_a_list_witness_is_membership_on_chains_with_exits() {
                 Expr::Atom("cons".into(), vec![int()]),
             ])],
         ),
-    ];
-    assert_check_is_membership(systems);
+    ]
 }
 
 /// The list readers shared by DRY-misc-A5 (`list_atoms`, `link_pairs`) on link payloads that
@@ -3144,87 +3149,27 @@ fn the_check_of_a_list_witness_is_membership_beside_records() {
 /// For each system (its definitions, `W0` first), asserts that the check of a list witness
 /// (`Searching::check_chain_witness`) on `W0` is membership (`Type::contains`) for every list of
 /// up to five items from `1`, `2` and `9`, and that some lists are in `W0` and some are not.
-/// Then, for each list and each k, the check with its k-th test of a member answering "not
-/// known" (the test-only `Search::unknown_in`) passes no list outside `W0`, and refuses some
-/// list inside: the refusals of the check on an unknown member (TEST-kernel-unreached-paths-12).
+/// Then, for each list of up to four items and each k, the check with its k-th test of a member
+/// answering "not known" (the test-only `Search::unknown_in`) passes no list outside `W0`, and
+/// refuses some list inside: the refusals of the check on an unknown member
+/// (TEST-kernel-unreached-paths-12). On lists of five items these reruns are
+/// `bench::the_check_of_a_list_witness_on_chains_with_exits_scales`: on the systems of
+/// [`chains_with_exits`] they took 1,170 ms of the test's 1,348 ms on one core, 805 ms of it on
+/// lists of five items (local job b31-u1probe, 2026-11-28).
 fn assert_check_is_membership(systems: Vec<(&str, Vec<super::super::rec::Expr>)>) {
-    use super::super::rec::Group;
-    use fork_inputs::def;
-    let mut lists: Vec<Vec<i64>> = vec![vec![]];
-    for k in 0..5 {
-        let longer: Vec<Vec<i64>> = (lists.iter())
-            .filter(|l| l.len() == k)
-            .flat_map(|l| [1, 2, 9].map(|x| [l.clone(), vec![x]].concat()))
-            .collect();
-        lists.extend(longer);
-    }
+    let lists: Vec<Vec<i64>> = (0..=5).flat_map(lists_of_one_two_nine).collect();
     let mut unknown_refused = 0;
     for (name, bodies) in systems {
-        let defs = (bodies.into_iter().enumerate())
-            .map(|(k, b)| def(&format!("W{k}"), b))
-            .collect();
-        let t = Group::new(defs)
-            .expect("a group")
-            .instance(vec![])
-            .remove(0);
+        let t = first_of_group(bodies);
         let (mut inside, mut outside) = (0, 0);
         for l in &lists {
-            Type::forget_emptiness();
-            let value = (l.iter().rev()).fold(Value::atom("nil"), |rest, &x| {
-                Value::atom_with("cons", vec![Value::Int(x), rest])
-            });
-            let (t2, items) = (t.clone(), l.clone());
-            let ok = Search::default().run(move |d| {
-                Box::pin(async move {
-                    // Each value is shown once, so equal items share one id and form runs.
-                    let mut shown: BTreeMap<i64, usize> = BTreeMap::new();
-                    let ids: Vec<usize> = (items.iter())
-                        .map(|&x| {
-                            *(shown.entry(x))
-                                .or_insert_with(|| d.s().show(Rep::Value(Value::Int(x))))
-                        })
-                        .collect();
-                    let (link, stop) = ("cons".into(), "nil".into());
-                    d.check_chain_witness(&t2, &link, &ids, &stop, &[]).await
-                })
-            });
-            let member = t.contains(&value);
-            assert_eq!(ok, member, "{name}: {l:?}, check {ok}, member {member}");
+            let (member, refused) = assert_check_of_list_is_membership(name, &t, l, l.len() <= 4);
             if member {
                 inside += 1;
             } else {
                 outside += 1;
             }
-            // The same check with the k-th test of a member answering "not known", for each k
-            // the check reaches: it may then refuse the list, and never passes one outside.
-            for k in 0.. {
-                Type::forget_emptiness();
-                let (t2, items) = (t.clone(), l.clone());
-                let (ok, fired) = Search::default().run(move |d| {
-                    Box::pin(async move {
-                        d.s().unknown_in = Some(k);
-                        // Equal items share one id, as above, so that they form runs.
-                        let mut shown: BTreeMap<i64, usize> = BTreeMap::new();
-                        let ids: Vec<usize> = (items.iter())
-                            .map(|&x| {
-                                *(shown.entry(x))
-                                    .or_insert_with(|| d.s().show(Rep::Value(Value::Int(x))))
-                            })
-                            .collect();
-                        let (link, stop) = ("cons".into(), "nil".into());
-                        let ok = d.check_chain_witness(&t2, &link, &ids, &stop, &[]).await;
-                        (ok, d.s().unknown_in.is_none())
-                    })
-                });
-                assert!(
-                    !ok || member,
-                    "{name}: {l:?} with test {k} unknown, check passes"
-                );
-                unknown_refused += usize::from(member && !ok);
-                if !fired {
-                    break;
-                }
-            }
+            unknown_refused += refused;
         }
         assert!(inside > 0 && outside > 0, "{name}: lists on both sides");
     }
@@ -3232,6 +3177,85 @@ fn assert_check_is_membership(systems: Vec<(&str, Vec<super::super::rec::Expr>)>
         unknown_refused > 0,
         "some list refused on an unknown member"
     );
+}
+
+/// Every list of `len` items from `1`, `2` and `9`.
+fn lists_of_one_two_nine(len: usize) -> Vec<Vec<i64>> {
+    (0..len).fold(vec![vec![]], |lists, _| {
+        (lists.iter())
+            .flat_map(|l| [1, 2, 9].map(|x| [l.clone(), vec![x]].concat()))
+            .collect()
+    })
+}
+
+/// `W0` of the group of `bodies`, whose definitions are named `W0`, `W1`, ... in order.
+fn first_of_group(bodies: Vec<super::super::rec::Expr>) -> Type {
+    use super::super::rec::Group;
+    use fork_inputs::def;
+    let defs = (bodies.into_iter().enumerate())
+        .map(|(k, b)| def(&format!("W{k}"), b))
+        .collect();
+    Group::new(defs)
+        .expect("a group")
+        .instance(vec![])
+        .remove(0)
+}
+
+/// Asserts that the check of a list witness (`Searching::check_chain_witness`) on `t` for the
+/// list of the items `l` is membership (`Type::contains`), and returns membership. With
+/// `unknown`, also asserts, for each k the check reaches, that the check with its k-th test of a
+/// member answering "not known" (`Search::unknown_in`) does not pass the list unless it is in
+/// `t`, and returns how many of these checks refused a list in `t`; without, returns 0.
+fn assert_check_of_list_is_membership(
+    name: &str,
+    t: &Type,
+    l: &[i64],
+    unknown: bool,
+) -> (bool, usize) {
+    // The check with its k-th test of a member answering "not known" when `unknown_in` is
+    // `Some(k)`, and whether that test was reached.
+    let check = |unknown_in: Option<usize>| {
+        Type::forget_emptiness();
+        let (t2, items) = (t.clone(), l.to_vec());
+        Search::default().run(move |d| {
+            Box::pin(async move {
+                d.s().unknown_in = unknown_in;
+                // Each value is shown once, so equal items share one id and form runs.
+                let mut shown: BTreeMap<i64, usize> = BTreeMap::new();
+                let ids: Vec<usize> = (items.iter())
+                    .map(|&x| {
+                        *(shown.entry(x)).or_insert_with(|| d.s().show(Rep::Value(Value::Int(x))))
+                    })
+                    .collect();
+                let (link, stop) = ("cons".into(), "nil".into());
+                let ok = d.check_chain_witness(&t2, &link, &ids, &stop, &[]).await;
+                (ok, d.s().unknown_in.is_none())
+            })
+        })
+    };
+    let (ok, _) = check(None);
+    let value = (l.iter().rev()).fold(Value::atom("nil"), |rest, &x| {
+        Value::atom_with("cons", vec![Value::Int(x), rest])
+    });
+    let member = t.contains(&value);
+    assert_eq!(ok, member, "{name}: {l:?}, check {ok}, member {member}");
+    let mut refused = 0;
+    // The same check with the k-th test of a member answering "not known", for each k the check
+    // reaches: it may then refuse the list, and never passes one outside.
+    if unknown {
+        for k in 0.. {
+            let (ok, fired) = check(Some(k));
+            assert!(
+                !ok || member,
+                "{name}: {l:?} with test {k} unknown, check passes"
+            );
+            refused += usize::from(member && !ok);
+            if !fired {
+                break;
+            }
+        }
+    }
+    (member, refused)
 }
 
 /// Item KERNEL-verify-step-self-loop-tail: a chain of tails ending in a tail that loops on
@@ -4384,5 +4408,30 @@ mod bench {
         crate::scaling::check("overlaps in every order on n cells of each size", 7, |n| {
             assert_eq!(super::overlaps_in_every_order_by_size(1, n), 3 * n);
         });
+    }
+
+    /// The check of a list witness on lists of five items, with each of its tests of a member in
+    /// turn answering "not known", which [`super::assert_check_is_membership`] leaves to this
+    /// bench (TEST-kernel-tests-under-1s): the first `n` of the 243 lists of five items from
+    /// `1`, `2` and `9`, in an order shuffled from seed 1 so that the lists at `n` are a sample
+    /// of those at `8n`, on each system of [`super::chains_with_exits`]; 240 lists at `8n`.
+    #[test]
+    fn the_check_of_a_list_witness_on_chains_with_exits_scales() {
+        let mut lists = super::lists_of_one_two_nine(5);
+        zed_hash::SplitMix64::new(1).shuffle(&mut lists);
+        crate::scaling::check(
+            "checks of n lists of five items on chains with exits",
+            30,
+            |n| {
+                let mut refused = 0;
+                for (name, bodies) in super::chains_with_exits() {
+                    let t = super::first_of_group(bodies);
+                    for l in &lists[..n] {
+                        refused += super::assert_check_of_list_is_membership(name, &t, l, true).1;
+                    }
+                }
+                assert!(refused > 0, "some list refused on an unknown member");
+            },
+        );
     }
 }
