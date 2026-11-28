@@ -417,7 +417,8 @@ fn cycles_of_distinct_lengths(total: usize, top: i64) -> Formula {
 /// cycles is not settled by a swap. A rekey of the whole system, O(N log N), once per cycle
 /// would make the run O(√N · N log N), about 23 times the work at 8 times the variables.
 /// Measured 2026-11-28: 10.0M and 80.3M instructions, 8.01 times the work, so the rekeys do not
-/// grow with the number of cycles here. How many rekeys ran was not counted.
+/// grow with the number of cycles here. No rekey runs at either size
+/// (`rekeys_per_run_do_not_grow_with_the_tie_families`).
 #[test]
 fn decide_on_cycles_of_distinct_lengths_scales() {
     let n = 900;
@@ -708,4 +709,62 @@ fn tvpi_on_a_one_way_torus_scales() {
         let [four, five] = &inputs[usize::from(m != t * t)].1;
         let _ = std::hint::black_box((empty(four), empty(five)));
     });
+}
+
+/// PERF-tie-rekey-count: the number of times `Omega::untie` refines a whole system
+/// (`System::rekey`, O(N log N) each), counted directly at n and 8n for each family above whose
+/// ties no swap settles. A rekey at every step that ties would make the count grow with n (one
+/// per copy, or one per cycle). Counted 2026-11-28 (b30-pres4): the cycle turned one way 2 and 2
+/// at 500 and 4000 variables, the cycle turned both ways 1 and 1, the copies of a one-way cycle
+/// 2 and 2 at 100 and 800 copies, the chain of gadgets 0 and 0, the one-way cycles of distinct
+/// lengths 0 and 0 at 900 and 7200 variables. So the count is the same at both sizes in every
+/// family, and the rekeys add O(N log N) to a run. Not proved for every system: a bound on the
+/// count over all systems is still open (the comment at `System::rekey`).
+#[test]
+fn rekeys_per_run_do_not_grow_with_the_tie_families() {
+    use zedc::store::presburger::rekeys_run;
+    let count = |f: &Formula, expect: bool| {
+        rekeys_run();
+        assert_eq!(decide(f), Ok(expect));
+        rekeys_run()
+    };
+    let families: [(&str, usize, fn(usize) -> (Formula, bool), u64); 5] = [
+        (
+            "cycle turned one way",
+            500,
+            |m| (capped_one_way_cycle(m, 4), false),
+            2,
+        ),
+        (
+            "cycle turned both ways",
+            500,
+            |m| (capped_cycle_both_ways(m, 4), false),
+            1,
+        ),
+        (
+            "copies of a one-way cycle",
+            100,
+            |k| (copies_of_a_one_way_cycle(k, 5, Some(4)), false),
+            2,
+        ),
+        ("chain of gadgets", 100, |k| (gadget_chain(k, 4), true), 0),
+        (
+            "one-way cycles of distinct lengths",
+            900,
+            |n| (cycles_of_distinct_lengths(n, 5), true),
+            0,
+        ),
+    ];
+    for (name, n, family, rekeys) in families {
+        let counts = [n, n * scaling::FACTOR].map(|m| {
+            let (f, expect) = family(m);
+            count(&f, expect)
+        });
+        assert_eq!(
+            counts,
+            [rekeys; 2],
+            "{name}: rekeys at {n} and {}",
+            n * scaling::FACTOR
+        );
+    }
 }

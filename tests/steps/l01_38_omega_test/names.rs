@@ -2885,3 +2885,85 @@ fn every_naming_of_a_capped_one_way_torus_gets_one_answer() {
         }
     }
 }
+
+/// PRES-tie-symmetry (the case left open there: "a tie that holds a product, which
+/// `swaps_onto_itself` does not swap, is still refused"): seven formulas symmetric in `x` and
+/// `y` whose rows hold products of the two with each other, with themselves or with a third
+/// name `z`, each name within `0..=4`. Each is answered by `decide`, `satisfiable` and
+/// `project_each`, under both namings (`x` and `y` swapped), with one answer for both. Tried
+/// 2026-11-28 (b30-pres4) on these seven, none refused; the refusal the row names was not
+/// reproduced. A product is read as its own atom here, so a formula with no point once the
+/// products are multiplied out (the fifth, `z <= 1`) can still be answered `true`.
+#[test]
+fn ties_that_hold_a_product_are_answered_under_both_namings() {
+    use zedc::store::presburger::Factor;
+    let cases = |x: &str, y: &str| -> Vec<Formula> {
+        let s = |n: &str| Lin::atom(Atom::Sym(n.into()));
+        let p = |a: &str, b: &str| {
+            Lin::atom(Atom::Product(Factor::Sym(a.into()), Factor::Sym(b.into())))
+        };
+        let c = Lin::constant;
+        let ge = |a: &Lin, b: &Lin| Formula::Con(Con::ge(a, b));
+        let boxed = |mut fs: Vec<Formula>, names: &[&str]| {
+            for n in names {
+                fs.push(ge(&s(n), &c(0)));
+                fs.push(ge(&c(4), &s(n)));
+            }
+            Formula::and(fs)
+        };
+        let xyz = [x, y, "z"];
+        vec![
+            boxed(vec![ge(&p(x, "z").plus(&p(y, "z")), &c(3))], &xyz),
+            boxed(vec![ge(&p(x, x).plus(&p(y, y)), &c(5))], &[x, y]),
+            boxed(
+                vec![
+                    ge(&p(x, "z"), &c(2)),
+                    ge(&p(y, "z"), &c(2)),
+                    ge(&c(7), &s(x).plus(&s(y))),
+                ],
+                &xyz,
+            ),
+            boxed(
+                vec![
+                    ge(&p(x, "z"), &s(y).plus(&c(1))),
+                    ge(&p(y, "z"), &s(x).plus(&c(1))),
+                ],
+                &xyz,
+            ),
+            boxed(
+                vec![
+                    ge(&p(x, "z"), &s(y).plus(&c(1))),
+                    ge(&p(y, "z"), &s(x).plus(&c(1))),
+                    ge(&c(1), &s("z")),
+                ],
+                &xyz,
+            ),
+            boxed(
+                vec![Formula::Con(Con::eq(
+                    &p(x, "z").plus(&p(y, "z")),
+                    &s(x).times(2).plus(&s(y).times(2)).plus(&c(1)),
+                ))],
+                &xyz,
+            ),
+            boxed(
+                vec![
+                    ge(&p(x, y), &s(x).plus(&s(y)).plus(&c(1))),
+                    ge(&c(5), &s(x).plus(&s(y))),
+                ],
+                &[x, y],
+            ),
+        ]
+    };
+    let syms: Vec<Atom> = ["x", "y", "z"].map(|n| Atom::Sym(n.into())).to_vec();
+    for (i, (f, g)) in cases("x", "y").iter().zip(cases("y", "x")).enumerate() {
+        let (a, b) = (decide(f), decide(&g));
+        assert!(a.is_ok() && a == b, "case {i}: {a:?} and {b:?}");
+        let (a, b) = (
+            satisfiable(f).map(|m| m.is_some()),
+            satisfiable(&g).map(|m| m.is_some()),
+        );
+        assert!(a.is_ok() && a == b, "case {i}: {a:?} and {b:?}");
+        assert!(project_each(f, &syms).is_ok(), "case {i}");
+        assert!(project_each(&g, &syms).is_ok(), "case {i}");
+    }
+}

@@ -10744,6 +10744,19 @@ pub fn parts_tested() -> u64 {
     TESTED.replace(0)
 }
 
+thread_local! {
+    /// The refinements of a whole system that [`System::rekey`] has run on this thread since
+    /// [`rekeys_run`] was last called.
+    static REKEYS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The number of times a tie no swap settles has refined the keys of a whole system
+/// (`System::rekey`, O(N log N) each) on this thread since the last call, which resets it. A
+/// test reads it to count that work directly (PERF-tie-rekey-count).
+pub fn rekeys_run() -> u64 {
+    REKEYS.replace(0)
+}
+
 /// A stamp no search has used before ([`Parts::witness`]); zero is never one.
 pub(super) fn fresh_stamp() -> u64 {
     static NEXT: zed_graph::IdSource = zed_graph::IdSource::starting_at(1);
@@ -11846,8 +11859,199 @@ fn shadow_logged<'a>(
             }
         }};
     }
+    // The equalities of two atoms with coefficients 1 or -1, `x = ±y + d`, where one atom at
+    // least is outside `keep`, are put in together first: each class of atoms they join is
+    // written by a union-find with signed offsets as `±r + d` of one atom `r` of it (an atom of
+    // `keep` where the class has one), and each other row is rewritten once, every atom outside
+    // `keep` replaced by its value in `r`. An atom of `keep` that is not `r` keeps its name,
+    // and its equality to `r` is put back as a row.
+    // Proof that this keeps `π` of the rows (step (3) of the proof above, done for all such
+    // atoms at once): the equalities taken out hold at an integer point exactly where each atom
+    // of a class equals `±r + d` there, by induction on the joins, since `Signed` composes
+    // `x = s1·y + d1` and `y = s2·z + d2` into `x = s1·s2·z + (s1·d2 + d1)` with integer `d`
+    // and inverts `x = s·y + d` into `y = s·x - s·d` (zed_graph `Signed`). An equality of two
+    // atoms already in one class is not taken out but rewritten with the other rows. So a point
+    // of the rows gives a point of the rows rewritten and of the equalities put back with the
+    // same values on the atoms left, and a point of those gives one of the rows by setting each
+    // atom replaced to `±r + d`, an integer. The atoms of `keep` keep their values both ways.
+    // Complexity tradeoff: naive version, each such atom substituted alone by the queue below,
+    // which rewrites every row of the atom each time: a row of k such atoms (the sum
+    // `w0 + ... + w{k-1}` with each `w{i} == b{i}` of l01_38 `ladder::one_sum_joins`) is
+    // rewritten k times, k terms each, and its place pushed on the rows of its k atoms each
+    // time, O(k²) time and bytes (PRES-growth-ladder-bytes). Used: each row rewritten once,
+    // O(t·log n) for t terms in all over n atoms joined: halving with roots chosen by the
+    // caller (an atom of `keep` where one root is one), Theorem 6 of Tarjan and van Leeuwen
+    // 1984, "O((n + m) log_(2+m/n)(min{m, n}))", quoted with the paper's details at the head
+    // of zed_graph `union_find`; O(t·α(n)) where no root is chosen (Theorem 3 there). Rows
+    // without such equalities pay one pass over them.
+    let mut rows: Vec<Con> = rows.cloned().collect();
+    fn pair_of<'c>(c: &'c Con, keep: &dyn Fn(&Atom) -> bool) -> Option<[(&'c Atom, &'c Int); 2]> {
+        let mut it = c.lin.terms.iter();
+        match (c.rel, it.next(), it.next(), it.next()) {
+            (Rel::Eq, Some(a), Some(b), None)
+                if a.1.is_unit() && b.1.is_unit() && !(keep(a.0) && keep(b.0)) =>
+            {
+                Some([a, b])
+            }
+            _ => None,
+        }
+    }
+    // Two rows `L >= 0` and `-L >= 0` hold exactly where `L = 0`, so a pair of them on two
+    // atoms of coefficient 1 or -1 is read as that equality, the first kept as `L = 0` and the
+    // second dropped. Callers write an equality so, as two rows (`products`: "an equality read
+    // as two"), and without this the union-find below never saw it: the k rows `w{i} == b{i}`
+    // of l01_38 `ladder::one_sum_joins` stayed as 2k inequalities, each `w{i}` eliminated
+    // alone by Fourier-Motzkin and the k-term sum rewritten each time (PRES-growth-ladder-bytes;
+    // DHAT at k = 90 and 180: 2k blocks of k terms each, from `Side1::combine`). Cost: one hash
+    // of each row of two terms, O(rows).
+    let mut opposite: HashMap<BTreeMap<Atom, Int>, usize> = HashMap::new();
+    let mut dropped = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        let c = &rows[i];
+        let unit_pair = c.rel == Rel::Ge
+            && c.lin.terms.len() == 2
+            && c.lin.terms.values().all(Int::is_unit)
+            && !c.lin.terms.keys().all(keep);
+        if !unit_pair {
+            continue;
+        }
+        let neg: BTreeMap<Atom, Int> = (c.lin.terms.iter()).map(|(a, k)| (a.clone(), -k)).collect();
+        match opposite.get(&neg).copied() {
+            Some(j)
+                if !dropped[j]
+                    && rows[j].rel == Rel::Ge
+                    && rows[j].lin.constant == -&c.lin.constant =>
+            {
+                rows[j].rel = Rel::Eq;
+                dropped[i] = true;
+                opposite.remove(&neg);
+            }
+            _ => {
+                opposite.entry(c.lin.terms.clone()).or_insert(i);
+            }
+        }
+    }
+    if dropped.iter().any(|&d| d) {
+        rows = (rows.into_iter().zip(dropped))
+            .filter_map(|(c, d)| (!d).then_some(c))
+            .collect();
+    }
+    if rows.iter().any(|c| pair_of(c, keep).is_some()) {
+        use zed_graph::Offset as _;
+        let mut ids: HashMap<Atom, usize> = HashMap::new();
+        let mut atoms: Vec<Atom> = Vec::new();
+        let mut uf: UnionFind<(), zed_graph::Signed<Int>> =
+            UnionFind::new(0, zed_graph::Compression::Halving, zed_graph::Linking::Rank);
+        let mut joined = vec![false; rows.len()];
+        for (j, c) in rows.iter().enumerate() {
+            let Some([(a, ka), (b, kb)]) = pair_of(c, keep) else {
+                continue;
+            };
+            let mut id = |x: &Atom| {
+                *ids.entry(x.clone()).or_insert_with(|| {
+                    atoms.push(x.clone());
+                    uf.push()
+                })
+            };
+            let (ia, ib) = (id(a), id(b));
+            // `ka·a + kb·b + k = 0` with `ka`, `kb` each 1 or -1 gives `a = -ka·kb·b - ka·k`.
+            let r = zed_graph::Signed {
+                neg: ka.is_positive() == kb.is_positive(),
+                d: if ka.is_positive() {
+                    -&c.lin.constant
+                } else {
+                    c.lin.constant.clone()
+                },
+            };
+            let (ra, fa) = uf.find_offset(ia);
+            let (rb, fb) = uf.find_offset(ib);
+            if ra == rb {
+                continue;
+            }
+            let keep_a = keep(&atoms[ra]);
+            let how = if keep_a == keep(&atoms[rb]) {
+                zed_graph::Keep::Rule
+            } else if keep_a {
+                zed_graph::Keep::First
+            } else {
+                zed_graph::Keep::Second
+            };
+            // `ra = fa⁻¹(a) = fa⁻¹(r(b)) = fa⁻¹(r(fb(rb)))`, as `UnionFind::join` has it.
+            let ra_under_rb = fa.inverse().compose(&r).compose(&fb);
+            uf.union_roots(ra, rb, ra_under_rb, how, |_, _, _| {});
+            joined[j] = true;
+        }
+        if charged && meter::charge(rows.len() as u64).is_err() {
+            return None;
+        }
+        // Each atom joined as `±r + d`, with `r` its root; `None` for a root.
+        let value: Vec<Option<(usize, bool, Int)>> = (0..atoms.len())
+            .map(|i| {
+                let (r, f) = uf.find_offset_shared(i);
+                (r != i).then_some((r, f.neg, f.d))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for (j, c) in mem::take(&mut rows).into_iter().enumerate() {
+            if joined[j] {
+                continue;
+            }
+            let replaced = |a: &Atom| {
+                (ids.get(a))
+                    .and_then(|&i| value[i].as_ref())
+                    .filter(|_| !keep(a))
+            };
+            if !c.lin.terms.keys().any(|a| replaced(a).is_some()) {
+                out.push(c);
+                continue;
+            }
+            let mut lin = Lin::constant(0);
+            lin.constant = c.lin.constant.clone();
+            for (a, k) in &c.lin.terms {
+                let (a, k) = match replaced(a) {
+                    None => (a, k.clone()),
+                    Some((r, neg, d)) => {
+                        lin.constant = &lin.constant + &(k * d);
+                        (&atoms[*r], if *neg { -k } else { k.clone() })
+                    }
+                };
+                let sum = match lin.terms.get(a) {
+                    Some(old) => old + &k,
+                    None => k,
+                };
+                if sum.is_zero() {
+                    lin.terms.remove(a);
+                } else {
+                    lin.terms.insert(a.clone(), sum);
+                }
+            }
+            match tidy(lin, c.rel) {
+                Err(()) => return None,
+                Ok(None) => {}
+                Ok(Some(c)) => out.push(c),
+            }
+        }
+        for (i, v) in value.iter().enumerate() {
+            let Some((r, neg, d)) = v else { continue };
+            // `a = ±r + d` as the row `a ∓ r - d = 0`.
+            let mut lin = Lin::constant(0);
+            lin.constant = -d;
+            lin.terms.insert(atoms[i].clone(), Int::ONE);
+            lin.terms
+                .insert(atoms[*r].clone(), if *neg { Int::ONE } else { -&Int::ONE });
+            let row = Con { lin, rel: Rel::Eq };
+            if keep(&atoms[i]) {
+                out.push(row);
+            } else if let Some(log) = log.as_deref_mut() {
+                // Read by `point_of` after every atom eliminated later has its value, `r` among
+                // them (or `r` is in no row and is read as 0, which the rows allow).
+                log.push((atoms[i].clone(), vec![row]));
+            }
+        }
+        rows = out;
+    }
     for c in rows {
-        put!(c.clone());
+        put!(c);
     }
     while let Some(x) = queue.pop_front() {
         // With `charged`, each atom taken from the queue is charged one step: the checks below
@@ -17863,6 +18067,7 @@ impl System {
     /// turned both ways, whose path keeps a reflection, pays it at most once per pair of
     /// mirrored variables taken; measured by the benchmark above).
     fn rekey(&mut self) {
+        REKEYS.set(REKEYS.get() + 1);
         let mut order: Vec<(usize, usize, usize)> = {
             let g = RowGraph::new(self);
             let refined = g.refine(&g.color, None);
@@ -34961,6 +35166,97 @@ mod dark_shadow {
             let built = r_equal_to_y();
             assert_eq!(dark_shadow_checked(&built), Some(true), "{built:?}");
         }
+    }
+
+    /// The equalities `±u ± v + k = 0` of two atoms that [`shadow_logged`] puts in together
+    /// before its queue keep the integer points: on systems over `y`, `z` (kept) and `r`, `s`
+    /// (each within -4..=4) with one to four such equalities, chained, in cycles of either sign
+    /// (`r = s + 1` with `r = -s` has no integer point) and joining the two kept atoms through
+    /// one eliminated, and one more row of up to three terms, the projection holds at `y`, `z`
+    /// from -6 to 6 exactly where the system holds for some `r` and `s` in the box. Where the
+    /// system has a point with `y`, `z` from -16 to 16, `shadow` does not answer `None` and
+    /// [`point_of`] gives a point of the system (PRES-growth-ladder-bytes).
+    #[test]
+    fn unit_equalities_put_in_together_keep_the_integer_points() {
+        let (mut rng, _) = Rng::fresh("unit_equalities_put_in_together_keep_the_integer_points");
+        let names = ["y", "z", "r", "s"];
+        let mut joins = 0;
+        let mut halves = 0;
+        for _ in 0..120 {
+            let mut rows = Vec::new();
+            for v in ["r", "s"] {
+                rows.push(Con::ge(&Lin::atom(a(v)), &Lin::constant(-4)));
+                rows.push(Con::ge(&Lin::constant(4), &Lin::atom(a(v))));
+            }
+            for _ in 0..1 + rng.below(4) {
+                let (u, v) = (rng.pick(&names), rng.pick(&names));
+                if u == v {
+                    continue;
+                }
+                let sign = |rng: &mut Rng| if rng.coin() { 1i128 } else { -1 };
+                let lin = Lin::atom(a(u))
+                    .times(sign(&mut rng))
+                    .plus(&Lin::atom(a(v)).times(sign(&mut rng)))
+                    .plus(&Lin::constant(rng.int_i128(-3, 3)));
+                joins += usize::from(u != "y" && u != "z" || v != "y" && v != "z");
+                // Half the equalities written as two rows `L >= 0` and `-L >= 0`, as
+                // `products` writes them.
+                if rng.coin() {
+                    rows.push(Con { lin, rel: Rel::Eq });
+                } else {
+                    halves += 1;
+                    rows.push(Con {
+                        lin: lin.times(-1),
+                        rel: Rel::Ge,
+                    });
+                    rows.push(Con { lin, rel: Rel::Ge });
+                }
+            }
+            let k = |rng: &mut Rng, n: i128| rng.int_i128(-n, n);
+            let lin = Lin::atom(a("r"))
+                .times(k(&mut rng, 2))
+                .plus(&Lin::atom(a("y")).times(k(&mut rng, 2)))
+                .plus(&Lin::atom(a("z")).times(k(&mut rng, 2)))
+                .plus(&Lin::constant(k(&mut rng, 6)));
+            rows.push(Con::ge(&lin, &Lin::default()));
+            let at = |rows: &[Con], y: i128, z: i128| {
+                (-4..=4).any(|r| {
+                    (-4..=4).any(|s| {
+                        let m: Model = [(a("y"), y), (a("z"), z), (a("r"), r), (a("s"), s)]
+                            .into_iter()
+                            .map(|(k, v)| (k, Int::from(v)))
+                            .collect();
+                        rows.iter().all(|c| c.holds(&m))
+                    })
+                })
+            };
+            let any = (-16..=16).any(|y| (-16..=16).any(|z| at(&rows, y, z)));
+            let keep = |x: &Atom| *x == a("y") || *x == a("z");
+            match shadow(&rows, &keep, true) {
+                None => assert!(!any, "{rows:?}: no point found, but it has one"),
+                Some(out) => {
+                    for y in -6..=6 {
+                        for z in -6..=6 {
+                            let (o, r) = (at(&out, y, z), at(&rows, y, z));
+                            assert_eq!(o, r, "{rows:?} at {y}, {z}: {out:?}");
+                        }
+                    }
+                }
+            }
+            if any {
+                let m = point_of(&rows, false);
+                let mut m = m.unwrap_or_else(|| panic!("{rows:?}: no point found"));
+                // `point_of` reads an atom it gave no value as 0.
+                for n in names {
+                    m.entry(a(n)).or_insert(Int::ZERO);
+                }
+                assert!(rows.iter().all(|c| c.holds(&m)), "{rows:?}: {m:?}");
+            }
+        }
+        // 120 draws of one to four equalities each, of which about five in six name an atom
+        // outside `keep`; the bound only checks that the case was drawn at all.
+        assert!(joins > 50, "{joins} equalities with an atom outside `keep`");
+        assert!(halves > 50, "{halves} equalities written as two rows");
     }
 
     /// `-4 <= r <= 4`, `y - r >= 0` and `r - y >= 0`.

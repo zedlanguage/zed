@@ -357,7 +357,12 @@ fn products_whose_factors_one_sum_joins_scale() {
     // sides are found in one pass over the blocks. The sum is on atoms tied to `b{i}`, not on
     // `b{i}`: a sum on the factors themselves is
     // `products_whose_factors_one_sum_on_the_factors_joins_scale` (C2-pairs-long-row).
-    let n = 8;
+    // PRES-growth-ladder-bytes: at n = 8 the run is too short to show its growth; at n = 90 to
+    // 720 it took 12.23 times the instructions and 12.0 times the bytes, since `shadow` met
+    // each two-name unit equality, written by `products` as two opposite rows, as two rows to
+    // eliminate. Joined into one equality and substituted at once (`shadow_logged`), 8.75 and
+    // 7.99 times (local, 2026-11-28).
+    let n = 90;
     let built = scaling::inputs(n, one_sum_joins);
     let measure = move || {
         scaling::check("a sum of products whose factors one sum joins", n, |k| {
