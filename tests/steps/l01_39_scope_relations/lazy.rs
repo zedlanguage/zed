@@ -377,6 +377,20 @@ mod a_lazy_scope_settles_each_name_to_the_eager_product {
         // (local jobs m2 and l5, 2026-11-28).
         run(&start(), [13676171914239005553, 15784569534319398251], test);
     }
+
+    #[test]
+    fn seeds_1750747345497665362_and_9196053955690368299_and_run_seed_3108320628175179364() {
+        // Case seeds of `random_seeds`: FAIL-lazy-scope-seed-1750747345497665359 (b22-free2's
+        // merge_check: "n after", lazy [-18, 14] against eager [-18, 17]) and
+        // FAIL-lazy-scope-seed-9196053955690368293 (b31-kernel's merge_check: the scopes
+        // differ on whether they are empty, lazy.rs:86); and run seed 3108320628175179364 of
+        // FAIL-lazy-scope-seed-3108320628175179364 (b30-pres4; case seed not recorded, so all
+        // ten: "n", eager [10, 12] against lazy [5, 12]). Red on 46be002ec, the parent of part
+        // A (aa28da140), and green on origin/main 66be275e9 (local jobs z2 and z1, 2026-11-28).
+        let first = 3108320628175179364;
+        run(&start(), [1750747345497665362, 9196053955690368299], test);
+        run(&start(), first..first + 10, test);
+    }
 }
 
 /// A satellite `n <= s <= m - 1` of the hubs of `b` stars `xi >= n + m + (i mod 3)`, all lazy
@@ -681,6 +695,21 @@ mod a_lazy_scope_with_stars_of_two_hubs_settles_each_name_to_the_eager_product {
         for seed in [13220432411721724916, 17] {
             run(&bounded_hubs(), [seed], wide);
         }
+    }
+
+    #[test]
+    fn seed_4478764388526071520_and_run_seed_7487694921337852275() {
+        // FAIL-lazy-hubs-seed-4478764388526071520 (b31-tools' merge_check of wt/b31-tools-r2,
+        // run seed 4478764388526071517: "a0 after", eager [-22, 9] against lazy [-25, 9]) and
+        // FAIL-lazy-hubs-seed-7487694921337852275 (b31-tools, run seed 7487694921337852275,
+        // case seed not recorded, so all eight: "a2 after" at a join, eager [-9, 12] against
+        // lazy [-21, 12]). The first is red on 2a8532e82 and green on 46be002ec, 381 commits
+        // later (the fixing commit was not bisected); the second is red on 46be002ec, the
+        // parent of part A (aa28da140). Both are green on origin/main 66be275e9 (local jobs
+        // z4, z2, z3 and z1, 2026-11-28).
+        let first = 7487694921337852275;
+        run(&bounded_hubs(), [4478764388526071520], wide);
+        run(&bounded_hubs(), first..first + 8, wide);
     }
 
     #[test]
