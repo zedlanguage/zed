@@ -33835,6 +33835,17 @@ pub mod r10_hash {
         /// number read the same scopes, so give the same tokens.
         ctx: u64,
         next_ctx: u64,
+        /// The weights [`Encoder::apply_nested`] passed on for a summary's weights less a
+        /// list of owned variables, by the summary's address and that list, with the summary's
+        /// weights kept alive beside them: a summary met again with the same variables owned
+        /// (one row met in a function's arrows and in its needs, under two contexts) passes on
+        /// the same map, which [`FreeWeights::join`] joins in `O(1)`. Naive: remove the owned
+        /// variables from a new copy at each meeting, two maps that share most of their
+        /// entries but not their root, joined entry by entry: `O(f)` a level for `f` outer
+        /// variables, `O(n^2)` for a nest of `n` levels each owning one variable (row
+        /// PROOF-hash-rows-of-results-each-level). A hit is checked by `ptr_eq` of the kept
+        /// map, so an address handed to another summary freed during the walk is not read.
+        passed: HashMap<PassedKey, (FreeWeights, FreeWeights)>,
         /// The power of `r` at the start of `part` within the stream the side sums (`s_rank`,
         /// `s_params`, the tracked spans, `s_map_lambda_true`) are taken in, `base_pow *
         /// part.pow` at a token: the whole stream outside [`Encoder::memoized`], the walk of
@@ -33863,6 +33874,10 @@ pub mod r10_hash {
         /// summary is made where the function is met.
         decoded: usize,
     }
+
+    /// A summary's weights by address, with the owned variables left out of them
+    /// ([`Encoder::passed`]).
+    type PassedKey = (*const FreeWeights, Vec<Arc<str>>);
 
     /// The side sums of one memoized walk, each taken with the power of `r` at the walk's
     /// start as 1. Each sum adds `c * r^i` for a token at place `i` of the stream, with `c`
@@ -33903,6 +33918,13 @@ pub mod r10_hash {
             fallback_large_id: bool,
         },
         Direct,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Set by a test to join every pair of [`FreeWeights`] entry by entry, the path the
+        /// join of two that share their map skips, so the two digests can be compared.
+        pub static JOIN_BY_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// The weight of each variable a summarizing walk leaves to the functions around
@@ -33994,7 +34016,33 @@ pub mod r10_hash {
         }
 
         /// Adds the weights of `other`, the smaller map's entries to the larger.
+        ///
+        /// Two weights that share their map (`ptr_eq`: one summary met at two places, as a
+        /// row met both in a function's arrows and in its needs) are joined in O(1): each
+        /// weight is `scale` times the stored value, so for every variable `v` with stored
+        /// value `x_v`, `s1 x_v + s2 x_v = (s1 + s2) x_v` modulo `P`, and the join keeps the
+        /// map with the scale `s1 + s2`. When `s1 + s2 = 0` modulo `P` it has no inverse, and
+        /// the entries are added one by one as for any other pair. Naive: always add the
+        /// smaller map's entries, which the weighted-union argument above does not bound when
+        /// the two maps hold the same variables: a function nested `m` deep whose level `j`
+        /// meets the summary of level `j - 1` at two places, every level's row holding the
+        /// innermost tuple of the `m` results, joined two maps of `m - j` entries at each level,
+        /// `O(m^2 log m)` (PROOF-hash-rows-of-results-each-level: 3.5 s at `m = 5120` on v5e1,
+        /// each doubling of `m` 3.1 to 4.5 times the time; probe
+        /// `ty::tests::bench::rows_of_results_of_each_level_hash_in_n_log_n`).
         fn join(&mut self, mut other: FreeWeights) {
+            #[cfg(test)]
+            let shared = !JOIN_BY_ENTRIES.get();
+            #[cfg(not(test))]
+            let shared = true;
+            if shared && !other.map.is_empty() && self.map.ptr_eq(&other.map) {
+                let scale = add_p(self.scale, other.scale);
+                if scale != 0 {
+                    self.scale = scale;
+                    self.inv = zed_numtheory::m61::inv(scale);
+                    return;
+                }
+            }
             if other.map.len() > self.map.len() {
                 std::mem::swap(self, &mut other);
             }
@@ -34076,6 +34124,7 @@ pub mod r10_hash {
                 memo: HashMap::new(),
                 ctx: 1,
                 next_ctx: 1,
+                passed: HashMap::new(),
                 base_pow: 1,
                 deferring: false,
                 free_w: FreeWeights::default(),
@@ -34677,10 +34726,21 @@ pub mod r10_hash {
                 val = add_p(val, mul_p(*w, sub_p(tok, plain(v))));
             }
             if self.deferring && free.len() > owned.len() {
-                let mut passed = free.clone();
-                for (v, _, _) in &owned {
-                    passed.remove(v);
-                }
+                let names: Vec<Arc<str>> = owned.iter().map(|(v, _, _)| v.clone()).collect();
+                let key = (std::ptr::from_ref(free), names);
+                let passed = match self.passed.get(&key) {
+                    Some((of, passed)) if of.map.ptr_eq(&free.map) && of.scale == free.scale => {
+                        passed.clone()
+                    }
+                    _ => {
+                        let mut passed = free.clone();
+                        for v in &key.1 {
+                            passed.remove(v);
+                        }
+                        self.passed.insert(key, (free.clone(), passed.clone()));
+                        passed
+                    }
+                };
                 self.free_w.join(passed.scaled(at));
             }
             self.part = self.part.concat(PartHash { val, pow: part.pow });

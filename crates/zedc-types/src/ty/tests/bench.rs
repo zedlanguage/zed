@@ -84,3 +84,24 @@ fn n_forwards_with_internal_results_beside_a_class_solved_to_n_variables() {
         },
     );
 }
+
+/// The build and hash of `unreached6::nest_of_results`, a nest of `n` functions whose levels
+/// each meet the summary of the level below at two places and pass on the variables of every
+/// level around (row PROOF-hash-rows-of-results-each-level). Two causes of `O(n^2)`, each
+/// `O(f)` a level for `f` variables passed on: the summary's weights less the owned variable
+/// copied at each meeting and the two copies joined entry by entry (`Encoder::passed`,
+/// `FreeWeights::join`), and the bits of each level's facts made by a walk of its sets
+/// (`VarFacts::bits`). Measured on v5e1 (24 cores, load 0.6 to 0.9, SMALL17-batch-b23,
+/// 2026-11-25), seconds at depths 160 to 5120 doubling: before, 0.010, 0.021, 0.064, 0.287,
+/// 0.995, 3.51; with the joins in `O(1)`, 0.0057, 0.012, 0.029, 0.077, 0.23, 0.81. With the
+/// bits kept too, at sizes 200 and 1600: 8.73 times the instructions, 9.6 times the bytes.
+#[test]
+fn rows_of_results_of_each_level_hash_in_n_log_n() {
+    crate::scaling::check(
+        "build and hash of a nest of n functions, each passing on the results around it",
+        200,
+        |n| {
+            std::hint::black_box(super::unreached6::nest_of_results(n).digest());
+        },
+    );
+}

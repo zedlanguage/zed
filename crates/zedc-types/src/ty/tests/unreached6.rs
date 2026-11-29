@@ -1185,3 +1185,70 @@ fn bounded_not_owned(arrows: Vec<Arrow>) -> Ty {
     s.note_held();
     fty(s)
 }
+
+/// A nest of `depth` functions, the landing round 8 seat's `l8_nest_results` (row
+/// PROOF-hash-rows-of-results-each-level). Level `j` owns `R<j>`, the result of its need; its
+/// arrow and its need share one row holding the level below, and the innermost row holds every
+/// `R<j>`: so each level's summary ([`r10_hash::NestedSummary`]) is met at two places of the
+/// level around it, and passes on the variables of every level around it.
+pub(super) fn nest_of_results(depth: usize) -> Sig {
+    let names: Vec<String> = (1..=depth).map(|j| format!("R{j}")).collect();
+    let mut t = Ty::tuple(names.iter().map(|n| var(n)).collect());
+    for name in &names {
+        let row = Ty::tuple(vec![t, int()]);
+        let mut s = bsig(vec![ex(vec![row.clone()], int())], 1, &[]);
+        s.own.remove("T");
+        s.own.insert(name.as_str().into());
+        s.needs = vec![Need {
+            on: var(name),
+            kind: index(row),
+            result: Some(var(name)),
+            span: Span { start: 0, end: 1 },
+            alike: Arc::from([]),
+            via: CallPath::default(),
+        }]
+        .into();
+        s.note_held();
+        t = fty(s);
+    }
+    let mut s = bsig(vec![ex(vec![t], int())], 1, &[]);
+    s.note_held();
+    s
+}
+
+/// The hash of [`nest_of_results`] at each depth from 1 to 40 is the same when two weights
+/// that share their map are joined in `O(1)` (`FreeWeights::join`, by the sum of their scales)
+/// as when every pair is joined entry by entry (`r10_hash::JOIN_BY_ENTRIES`), and the same for
+/// a nest built again. The bits of each level's facts, kept as the facts grow
+/// (`VarFacts::bits`), are those of a walk of their sets. Row
+/// PROOF-hash-rows-of-results-each-level; the cost is
+/// `bench::rows_of_results_of_each_level_hash_in_n_log_n`.
+#[test]
+fn rows_of_results_of_each_level_hash_the_same_joined_shared_or_by_entries() {
+    for depth in 1..=40 {
+        let shared = nest_of_results(depth).digest();
+        assert_eq!(
+            shared,
+            nest_of_results(depth).digest(),
+            "depth {depth}, built again"
+        );
+        r10_hash::JOIN_BY_ENTRIES.set(true);
+        let by_entries = nest_of_results(depth).digest();
+        r10_hash::JOIN_BY_ENTRIES.set(false);
+        assert_eq!(shared, by_entries, "depth {depth}");
+    }
+    let mut t = nest_of_results(40).arrows[0].params[0].clone();
+    while let Some(s) = t.fns.first().cloned() {
+        let (kept, f) = (s.bits(), s.facts());
+        let mut walked = VarBits::default();
+        (f.classes.iter().chain(&f.names)).for_each(|v| walked.add(VarBits::of_var(v)));
+        let fields = |b: VarBits| (b.lo, b.hi, b.classes, b.names);
+        assert_eq!(fields(kept), fields(walked), "{s}");
+        assert!(kept.names != 0);
+        let row = &s.arrows[0].params[0];
+        t = match row.tuples.first() {
+            Some(r) => r.iter().next().cloned().expect("the level below"),
+            None => break,
+        };
+    }
+}
