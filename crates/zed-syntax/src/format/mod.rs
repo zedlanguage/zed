@@ -12,7 +12,7 @@ use std::fmt::Write;
 use zed_intern::{Interner, SymId};
 
 use crate::ast::{
-    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, ImportKind, Param, PatId,
+    Annot, AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, ImportKind, Param, PatId,
     PushTarget, Stmt, StmtId, StructField, TestCase, TypeArg, TypeId, TypeParamDecl,
 };
 
@@ -309,8 +309,37 @@ impl<'a> Fmt<'a> {
                 self.expr(*value, PREC_LAMBDA, ind, false);
                 self.out.push(';');
             }
+            Decl::Annotated { annots, decl } => {
+                for a in annots {
+                    self.annot(a, ind);
+                    self.out.push('\n');
+                    self.indent(ind);
+                }
+                self.decl(*decl, ind);
+            }
+            Decl::UnitAnnot(a) => {
+                self.annot(a, ind);
+                self.out.push(';');
+            }
+            Decl::Signature { local, name, ty } => {
+                if *local {
+                    self.out.push_str("local ");
+                }
+                self.out.push_str(self.sym(*name));
+                self.out.push_str(": ");
+                self.ty(*ty, TPREC_ARROW);
+                self.out.push(';');
+            }
             Decl::Expr(e) => self.expr_stmt(*e, ind),
             Decl::Error => self.out.push_str("/* error */"),
+        }
+    }
+
+    fn annot(&mut self, a: &Annot, ind: usize) {
+        self.out.push('@');
+        self.out.push_str(self.sym(a.name));
+        if a.has_parens || !a.args.is_empty() {
+            self.call_args(&a.args, ind);
         }
     }
 

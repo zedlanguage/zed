@@ -3,7 +3,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{ExprId, PatId, StmtId, TypeId};
+use super::{BindTarget, ExprId, PatId, StmtId, TypeId};
 
 /// Unary prefix operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -162,6 +162,17 @@ pub struct MatchArm {
     /// Arm body expression.
     pub body: ExprId,
     /// Span covering the arm.
+    pub span: Span,
+}
+
+/// Single generator clause inside a `for` comprehension (`i -> d in xs` or `x in 1..=n`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForGen {
+    /// One or more key/value binders separated by `->`.
+    pub binders: Vec<BindTarget>,
+    /// Source collection/range expression.
+    pub iter: ExprId,
+    /// Span covering the generator.
     pub span: Span,
 }
 
@@ -336,6 +347,17 @@ pub enum Expr {
         /// Field updates.
         updates: Vec<FieldUpdate>,
     },
+    /// Comprehension `for x in xs, y -> z in ys [where guard] { body }`.
+    For {
+        /// One or more generator clauses.
+        gens: Vec<ForGen>,
+        /// Optional `where` filter guard.
+        guard: Option<ExprId>,
+        /// Loop body block expression.
+        body: ExprId,
+    },
+    /// Operator-as-function value such as `(+)`, `(*)`, `(==)`.
+    OpFunc(BinOp),
     /// Recovery placeholder emitted when expression parsing fails.
     Error,
 }

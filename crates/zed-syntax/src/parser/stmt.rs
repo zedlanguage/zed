@@ -26,9 +26,11 @@ impl Parser<'_> {
         }
         if matches!(
             self.peek(),
-            TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local)
+            TokenKind::Annot(_)
+                | TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local)
         ) || self.looks_like_function_decl()
             || self.looks_like_method_decl()
+            || self.looks_like_signature()
         {
             let decl = self.parse_decl();
             let span = self.arena.decl_span(decl).unwrap_or(start);
@@ -56,7 +58,7 @@ impl Parser<'_> {
         if self.eat(TokenKind::Semi).is_some() {
             let span = start.merge(self.prev_span());
             BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(expr), span))
-        } else if self.at(TokenKind::RBrace) {
+        } else if self.at(TokenKind::RBrace) || self.at_eof() {
             BlockItem::Tail(expr)
         } else {
             let found = self.current();
@@ -229,5 +231,32 @@ impl Parser<'_> {
             i += 1;
         }
         self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Eq)
+    }
+
+    /// True if the cursor begins a type signature `name: Type;` (with no `=`).
+    pub(crate) fn looks_like_signature(&self) -> bool {
+        if !matches!(self.peek(), TokenKind::Ident(_)) || self.peek_at(1) != TokenKind::Colon {
+            return false;
+        }
+        let mut j = self.pos + 2;
+        while let Some(tok) = self.tokens.get(j) {
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    if let Some(close) = self.find_matching_paren(j) {
+                        j = close + 1;
+                    } else {
+                        return false;
+                    }
+                }
+                TokenKind::Semi => return true,
+                TokenKind::Eq
+                | TokenKind::RBrace
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Eof => return false,
+                _ => j += 1,
+            }
+        }
+        false
     }
 }

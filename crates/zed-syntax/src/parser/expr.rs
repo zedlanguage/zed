@@ -154,6 +154,9 @@ impl Parser<'_> {
     fn parse_pratt(&mut self, min_bp: u8, in_head: bool) -> ExprId {
         let start = self.current().span;
         let mut lhs = self.parse_prefix(in_head);
+        if matches!(self.arena.expr(lhs), Some(Expr::Error)) {
+            return lhs;
+        }
 
         loop {
             if BP_REL >= min_bp && self.at_kw(Keyword::Is) {
@@ -243,20 +246,26 @@ impl Parser<'_> {
 
     fn parse_with_tail(&mut self, start: zed_span::Span, base: ExprId) -> ExprId {
         self.bump(); // `with`
-        self.bump(); // `{`
+        let open_span = self.bump().span; // `{`
         let mut updates = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let err_before = self.errors.len();
             let u_start = self.current().span;
             let path = self.parse_path();
-            self.expect(TokenKind::Eq);
+            if path.is_empty() || self.expect(TokenKind::Eq).is_none() {
+                if !self.sync_to_delim_item(TokenKind::RBrace) {
+                    break;
+                }
+                continue;
+            }
             let value = self.parse_expr();
             let span = u_start.merge(self.prev_span());
             updates.push(FieldUpdate { path, value, span });
-            if self.eat(TokenKind::Comma).is_none() {
+            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
                 break;
             }
         }
-        self.expect(TokenKind::RBrace);
+        self.expect_close("{", open_span, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::With { base, updates }, span)
     }
@@ -295,6 +304,9 @@ impl Parser<'_> {
     fn parse_power(&mut self, in_head: bool) -> ExprId {
         let start = self.current().span;
         let base = self.parse_postfix(in_head);
+        if matches!(self.arena.expr(base), Some(Expr::Error)) {
+            return base;
+        }
         if self.eat(TokenKind::Caret).is_some() {
             // Right-associative: `a ^ b ^ c == a ^ (b ^ c)` and `2 ^ -1 == 2 ^ (-1)`.
             let exp = self.parse_prefix(in_head);
@@ -314,6 +326,9 @@ impl Parser<'_> {
     fn parse_postfix(&mut self, in_head: bool) -> ExprId {
         let start = self.current().span;
         let mut cur = self.parse_primary(in_head);
+        if matches!(self.arena.expr(cur), Some(Expr::Error)) {
+            return cur;
+        }
         loop {
             match self.peek() {
                 TokenKind::LParen => {
@@ -397,10 +412,11 @@ impl Parser<'_> {
         cur
     }
 
-    fn parse_call_args(&mut self) -> Vec<CallArg> {
-        self.bump(); // `(`
+    pub(crate) fn parse_call_args(&mut self) -> Vec<CallArg> {
+        let open_span = self.bump().span; // `(`
         let mut args = Vec::new();
         while !self.at(TokenKind::RParen) && !self.at_eof() {
+            let err_before = self.errors.len();
             let arg_start = self.current().span;
             let (label, value) = if matches!(self.peek(), TokenKind::Ident(_))
                 && self.peek_at(1) == TokenKind::Colon
@@ -418,11 +434,11 @@ impl Parser<'_> {
             };
             let span = arg_start.merge(self.prev_span());
             args.push(CallArg { label, value, span });
-            if self.eat(TokenKind::Comma).is_none() {
+            if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                 break;
             }
         }
-        self.expect(TokenKind::RParen);
+        self.expect_close("(", open_span, TokenKind::RParen);
         args
     }
 }

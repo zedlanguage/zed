@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 
+[dev-dependencies]
+zed-benchkit.workspace = true
+
 # Replicates workspace lints verbatim while relaxing unsafe_code from forbid to deny
 # for future OS stack/signal/FFI primitives (every unsafe block still requires
 # #[expect(unsafe_code, reason = "...")] and a // SAFETY: comment).

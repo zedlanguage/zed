@@ -11,10 +11,11 @@ mod ty_pat;
 use zed_span::Span;
 
 pub use decl::{
-    BindTarget, Decl, ImportKind, PushTarget, Stmt, StructField, TestCase, TypeParamDecl,
+    Annot, BindTarget, Decl, ImportKind, PushTarget, Stmt, StructField, TestCase, TypeParamDecl,
 };
 pub use expr::{
-    BinOp, CallArg, ElseArm, Expr, FieldUpdate, MatchArm, Param, RangeKind, RecordField, UnaryOp,
+    BinOp, CallArg, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind, RecordField,
+    UnaryOp,
 };
 pub use ty_pat::{ArrowParam, Pat, PatField, Type, TypeArg, TypeField};
 

@@ -1,5 +1,6 @@
 //! Strict 1x-vs-8x scaling tests (`< 10.5x` hard limit, `<= 9.0x` goal) in BOTH
-//! retired CPU instructions and allocated heap bytes for all `zed-syntax` passes.
+//! retired CPU instructions and allocated heap bytes for all `zed-syntax` passes,
+//! including the Squirrel O(1) cycle-closing left-recursive PEG engine.
 
 use std::fmt::Write;
 use std::hint::black_box;
@@ -9,10 +10,11 @@ use zed_benchkit::{
 };
 use zed_intern::Interner;
 use zed_span::FileId;
+use zed_syntax::diag::syntax_errors_to_diags;
 use zed_syntax::format::format_module;
 use zed_syntax::lexer::lex;
 use zed_syntax::parser::parse_module;
-use zed_syntax::peg::{parse_peg, verify_peg};
+use zed_syntax::peg::{CompiledPeg, parse_peg, verify_peg};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -34,12 +36,13 @@ fn generate_valid_program(n: usize) -> String {
 }
 
 fn generate_broken_program(n: usize) -> String {
-    let mut out = String::with_capacity(n * 110);
+    let mut out = String::with_capacity(n * 160);
     for i in 0..n {
         let _ = writeln!(
             out,
-            "broken_{i} = 1 + * ;\n\
-             struct {{ bad_{i} }}\n\
+            "broken_{i} = foo(1, +, {i});\n\
+             struct S{i} {{ a: +, b: int }}\n\
+             m_{i} = match x {{ 1 -> +, 2 -> {i} }};\n\
              ok_{i}(x: int) -> int = x + {i};"
         );
     }
@@ -56,6 +59,18 @@ fn generate_peg_grammar(n: usize) -> String {
         } else {
             let _ = writeln!(out, "R{i} = R{} 'x'? L1", i + 1);
         }
+    }
+    out
+}
+
+fn generate_lr_expr_input(n: usize) -> String {
+    let mut out = String::with_capacity(n * 4);
+    for i in 0..n {
+        if i > 0 {
+            out.push(if i % 3 == 0 { '+' } else { '*' });
+        }
+        let digit = b'0' + (i % 10) as u8;
+        out.push(digit as char);
     }
     out
 }
@@ -149,4 +164,45 @@ fn zed_syntax_scaling_suite() {
     )
     .unwrap();
     report_and_assert(&peg_rep);
+
+    let lr_grammar = parse_peg(
+        "E = E '+' T | T L1\n\
+         T = T '*' F | F L1\n\
+         F = '(' E ')' | [0-9]+ L1",
+    )
+    .unwrap();
+    verify_peg(&lr_grammar, &[]).unwrap();
+    let compiled_lr = CompiledPeg::compile(&lr_grammar).unwrap();
+
+    let lr_rep = check_scaling(
+        "zed_syntax_peg_lr_parse",
+        250,
+        3,
+        generate_lr_expr_input,
+        |input| {
+            let res = compiled_lr.parse("E", input).unwrap();
+            assert!(res.full_match);
+            assert!(res.stats.cycles_closed >= 1);
+            black_box(res.tree.node_count());
+        },
+    )
+    .unwrap();
+    report_and_assert(&lr_rep);
+
+    let diag_rep = check_scaling(
+        "zed_syntax_diag_conversion",
+        250,
+        3,
+        |n| {
+            let src = generate_broken_program(n);
+            let mut interner = Interner::new();
+            parse_module(FileId(0), &src, &mut interner).errors
+        },
+        |errors| {
+            let diags = syntax_errors_to_diags(errors);
+            black_box(diags.len());
+        },
+    )
+    .unwrap();
+    report_and_assert(&diag_rep);
 }

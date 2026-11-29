@@ -5,17 +5,19 @@ viewed live by `tools/dagview/server.ts` on `http://localhost:4317/` and
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 2 (R0-08 zed-ds + R1 Core: zed-rt, zed-domains, zed-syntax L1)
+Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR)
 
 ## How to read it
 
 - `Level` is the exact longest-path depth from a root (`0` for items with `none`).
 - `Needs` lists only direct, irredundant prerequisites (the graph is its own transitive reduction).
 - Item IDs carry their Russian-doll ring (`R0`–`R9`); every outer doll strictly nests all inner dolls without invalidating them.
+- `## Module sub-DAGs` lists internal Rust module dependency sub-DAGs inside macro items (`Parent` must match an item ID above; intra-parent `Needs` use the same transitive-reduction and status rules).
 - Title prefixes indicate live status in this authoritative plan:
   - `Done:` — verified, committed, and pushed.
-  - `Verifying [worker]:` — implementation complete and under verification (or verified awaiting wave commit).
-  - `Active [worker]:` — currently being built.
+  - `Verified:` — passed verification and queued for batched wave commit (no active owner).
+  - `Verifying [worker]:` — implementation complete and currently under active verification.
+  - `Active [worker]:` — currently being built or repaired by that worker.
   - `Blocked [reason]:` — held on an explicit blocker.
   - `Waiting:` / `Deferred:` — intentionally deferred.
   - *(no prefix)* — scheduled (`Ready` automatically once every prerequisite is `Done:`).
@@ -32,9 +34,9 @@ Current wave: Wave 2 (R0-08 zed-ds + R1 Core: zed-rt, zed-domains, zed-syntax L1
 | 2 | R0-05 | Done: zed-num exact Int/Rat, canonical f64/f32/f16/bf16, double-double pow, and refusal-safe CRT | M | no | R0-02 | `crates/zed-num` |
 | 2 | R0-06 | Done: zed-syntax PEG grammar verifier, 31-program corpus harness, modular lexer/Pratt parser, round-trip formatter | L | no | R0-02 | `crates/zed-syntax`, `zed/grammar/`, `zed/corpus/` |
 | 2 | R0-07 | Done: zed-kernel 7-generator lazy evaluator (fam, reindex, discard, fold, fix, gen, port) and G1-G10 laws | L | yes | R0-02 | `crates/zed-kernel` |
-| 2 | R0-08 | zed-ds shared Layer-0 DRY arenas, bitsets, union-find, Tarjan SCC, Bourdoncle WTO, dominators, and radix sort | M | no | R0-02 | `crates/zed-ds` |
-| 2 | R1-03a | zed-rt standalone <1 MB native runtime core: precise RC heap, rope strings, tuples, atoms, closures, and guarded stack | L | yes | R0-02 | `crates/zed-rt` |
-| 3 | R1-01 | zed-syntax full R1 expression, pattern, type, and error-recovery syntax polish | S | no | R0-03, R0-04, R0-06 | `crates/zed-syntax` |
+| 2 | R0-08 | Done: zed-ds shared Layer-0 DRY arenas, bitsets, union-find, Tarjan SCC, Bourdoncle WTO, dominators, and radix sort | M | no | R0-02 | `crates/zed-ds` |
+| 2 | R1-03a | Done: zed-rt standalone <1 MB native runtime core: precise RC heap, rope strings, tuples, atoms, closures, and guarded stack | L | yes | R0-02 | `crates/zed-rt` |
+| 3 | R1-01 | Done: zed-syntax full R1 expression, pattern, type, and error-recovery syntax polish | S | no | R0-03, R0-04, R0-06 | `crates/zed-syntax` |
 | 3 | R1-02a | zed-domains exact unbounded intervals (int and IEEE totalOrder floats), congruences, finite sets, and Bourdoncle WTO solver | L | yes | R0-05, R0-08 | `crates/zed-domains` |
 | 3 | R1-02b | zed-domains tractable O(n log n) relational core: difference constraints, UTVPI, and acyclic linear systems with structural refusal | L | yes | R0-05, R0-08 | `crates/zed-domains` |
 | 3 | R1-03b | zed-rt deterministic R1 capability ports (stdio, files, clocks), main resource limits, and replay log | M | yes | R1-03a | `crates/zed-rt` |
@@ -82,3 +84,146 @@ Current wave: Wave 2 (R0-08 zed-ds + R1 Core: zed-rt, zed-domains, zed-syntax L1
 | 23 | R9-02a | R9 WebAssembly (WasmGC/WASI) compilation backend | M | no | R8-02 | `zed/` |
 | 23 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R8-02 | `zed/` |
 | 24 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-01a, R9-01b, R9-02a, R9-02b | `zed/` |
+
+## Module sub-DAGs
+
+| Parent | Id | Title | Needs | Files |
+|---|---|---|---|---|
+| R0-03 | span | Done: Copy FileId, BytePos, Span, LineCol, and SpanError handles | none | `crates/zed-span/src/lib.rs` |
+| R0-03 | line-index | Done: O(1) 64-byte block-indexed LineIndex and UTF-8 boundaries | span | `crates/zed-span/src/line_index.rs` |
+| R0-03 | source | Done: Immutable SourceFile and SourceMap registry | line-index | `crates/zed-span/src/source.rs` |
+| R0-03 | repair | Done: Verified TextEdit, RepairOption, and Repair menus | span | `crates/zed-diag/src/repair.rs` |
+| R0-03 | model | Done: Pure immutable DiagDoc, DiagBag, Severity, and labels | repair | `crates/zed-diag/src/model.rs` |
+| R0-03 | render-text | Done: Deterministic plain and ANSI diagnostic renderers | source, model | `crates/zed-diag/src/render_text.rs` |
+| R0-03 | render-json | Done: Structured JSON diagnostic and repair renderer | source, model | `crates/zed-diag/src/render_json.rs` |
+| R0-04 | interner | Done: Contiguous UTF-8 arena StringInterner and Copy SymId | none | `crates/zed-intern/src/interner.rs`, `crates/zed-intern/src/error.rs` |
+| R0-04 | sym-tables | Done: Dense O(1) SymMap and bitset SymSet side-tables | interner | `crates/zed-intern/src/sym_map.rs`, `crates/zed-intern/src/sym_set.rs` |
+| R0-04 | rolling | Done: Case-folded rolling prefix hashes and OSA edit distance | none | `crates/zed-intern/src/rolling.rs` |
+| R0-04 | spelling | Done: O(L) SymSpell deletion-neighborhood typo index | sym-tables, rolling | `crates/zed-intern/src/spelling/mod.rs` |
+| R0-04 | domain | Done: Typed Domain tags and Digest parsing errors | none | `crates/zed-hash/src/domain.rs`, `crates/zed-hash/src/error.rs` |
+| R0-04 | digest | Done: 32-byte Digest and typed ContentAddress | domain | `crates/zed-hash/src/digest.rs` |
+| R0-04 | hasher | Done: Domain-separated length-framed BLAKE3 FramedHasher | digest | `crates/zed-hash/src/hasher.rs` |
+| R0-04 | det-map | Done: Fixed-seed DetHasher, SplitMix64, and FastHashMap | none | `crates/zed-hash/src/det.rs`, `crates/zed-hash/src/util.rs` |
+| R0-05 | int | Done: Exact unbounded Int with inline i64 fast path | none | `crates/zed-num/src/int.rs`, `crates/zed-num/src/int/convert.rs` |
+| R0-05 | arith | Done: Exact gcd, lcm, egcd, roots, and refusal-safe CRT | int | `crates/zed-num/src/arith.rs` |
+| R0-05 | float | Done: Canonical totalOrder CanonF64 and CanonF32 wrappers | int | `crates/zed-num/src/float.rs` |
+| R0-05 | pow | Done: Double-double exact f64 ^ Int exponentiation | float | `crates/zed-num/src/float/pow.rs` |
+| R0-05 | float16 | Done: Canonical IEEE binary16 and bfloat16 types | float | `crates/zed-num/src/float16.rs` |
+| R0-05 | rat | Done: Canonical reduced exact rational Rat | arith, float16 | `crates/zed-num/src/rat.rs` |
+| R0-05 | rat-sort | Done: Exact cross-type numeric ordering and sorting | rat | `crates/zed-num/src/rat/sort.rs` |
+| R0-06 | token | Done: TokenKind, Keyword, FloatSuffix, and SyntaxError | none | `crates/zed-syntax/src/token.rs`, `crates/zed-syntax/src/error.rs` |
+| R0-06 | lexer | Done: Modular lexer and literal scanner with recovery | token | `crates/zed-syntax/src/lexer/mod.rs`, `crates/zed-syntax/src/lexer/literal.rs` |
+| R0-06 | ast | Done: Flat-arena AstArena with Copy ExprId, PatId, TypeId | token | `crates/zed-syntax/src/ast/mod.rs` |
+| R0-06 | parser | Done: Pratt expression and recursive-descent parser | lexer, ast | `crates/zed-syntax/src/parser/mod.rs` |
+| R0-06 | format | Done: Minimal-parentheses round-trip AST formatter | ast | `crates/zed-syntax/src/format/mod.rs` |
+| R0-06 | peg | Done: PEG grammar parser, compiler, engine, and verifier | none | `crates/zed-syntax/src/peg/mod.rs` |
+| R0-06 | diag | Done: Structured syntax diagnostics and verified repairs | token | `crates/zed-syntax/src/diag.rs` |
+| R0-06 | corpus | Done: 31-program corpus manifest and round-trip harness | parser, format, peg, diag | `crates/zed-syntax/src/corpus.rs` |
+| R0-07 | error | Done: BuiltinAtoms and typed KernelError | none | `crates/zed-kernel/src/error.rs` |
+| R0-07 | value | Done: Canonical Value, IEEE totalOrder, and failure atom merge | error | `crates/zed-kernel/src/value.rs` |
+| R0-07 | term | Done: Flat TermArena and 7-generator AST (Fam..Port) | value | `crates/zed-kernel/src/term.rs` |
+| R0-07 | port | Done: PortHost, MemoryPorts, and pure-region guards | value | `crates/zed-kernel/src/port.rs` |
+| R0-07 | prim | Done: Scalar primitive operations and exact powers | term | `crates/zed-kernel/src/prim.rs` |
+| R0-07 | reduce | Done: Canonical balanced-tree folds and compensated float sums | prim | `crates/zed-kernel/src/reduce.rs` |
+| R0-07 | analysis | Done: Free-variable, pattern binding, and eager port analysis | term, port | `crates/zed-kernel/src/analysis.rs` |
+| R0-07 | family | Done: Demand-driven FamilyArena, discard, fold, and streams | term | `crates/zed-kernel/src/family.rs`, `crates/zed-kernel/src/family_demand.rs` |
+| R0-07 | eval | Done: Explicit-frame iterative evaluator, Fix schedules, and Gen | analysis, family, reduce | `crates/zed-kernel/src/eval.rs`, `crates/zed-kernel/src/fix.rs` |
+| R0-08 | id | Done: Copy u32 Id trait and NodeId handle | none | `crates/zed-ds/src/id.rs` |
+| R0-08 | arena | Done: Flat owning Arena<Id, T> and DenseMap<Id, V> | id | `crates/zed-ds/src/arena.rs` |
+| R0-08 | bitset | Done: Word-parallel u64 BitSet with ascending BitSetOnes | id | `crates/zed-ds/src/bitset.rs` |
+| R0-08 | union-find | Done: Path-halving union-by-rank UnionFind | id | `crates/zed-ds/src/union_find.rs` |
+| R0-08 | graph | Done: CSR DiGraph, Kahn topo_sort, and cycle witness | id | `crates/zed-ds/src/graph.rs` |
+| R0-08 | radix | Done: Stable O(n) in-place LSD radix sort (u32/u64) | none | `crates/zed-ds/src/radix.rs` |
+| R0-08 | scc | Done: Iterative stack-safe Tarjan SCC decomposition | graph | `crates/zed-ds/src/scc.rs` |
+| R0-08 | wto | Done: Iterative Bourdoncle Fig. 4 weak topological order | graph | `crates/zed-ds/src/wto.rs` |
+| R0-08 | dom | Done: Cooper-Harvey-Kennedy dominators, Euler O(1), and frontiers | graph | `crates/zed-ds/src/dom.rs` |
+| R0-08 | lib | Done: Public zed-ds API, DsError, and 7 scaling checks | arena, bitset, union-find, radix, scc, wto, dom | `crates/zed-ds/src/lib.rs`, `crates/zed-ds/tests/scaling.rs` |
+| R1-03a | word | Done: 16-byte #[repr(C)] tagged Word ABI and scalar ops | none | `crates/zed-rt/src/word.rs` |
+| R1-03a | heap | Done: Single-allocation RC heap, iterative drop, and Perceus reuse | word | `crates/zed-rt/src/heap.rs`, `crates/zed-rt/src/heap_raw.rs` |
+| R1-03a | rope | Done: AVL-balanced immutable UTF-8 rope strings | heap | `crates/zed-rt/src/rope.rs`, `crates/zed-rt/src/rope_balance.rs` |
+| R1-03a | objects | Done: Tuples, arrays, boxed ints, atoms, and closures | heap | `crates/zed-rt/src/objects.rs` |
+| R1-03a | stack | Done: Explicit StackGuard and per-execution RtContext | heap | `crates/zed-rt/src/stack.rs` |
+| R1-03a | abi | Done: Unmangled extern C zed_rt_* entrypoints and scaling checks | rope, objects, stack | `crates/zed-rt/src/abi.rs`, `crates/zed-rt/src/abi_objects.rs` |
+| R1-01 | squirrel-lr | Done: Bounded Squirrel LR memoization in PEG engine and verifier | none | `crates/zed-syntax/src/peg/engine.rs`, `crates/zed-syntax/src/peg/verify.rs` |
+| R1-01 | expr-polish | Done: R1 expressions, else-arms, and call argument polish | none | `crates/zed-syntax/src/parser/expr.rs`, `crates/zed-syntax/src/parser/expr_primary.rs` |
+| R1-01 | pat-ty | Done: R1 pattern and type expression recovery polish | none | `crates/zed-syntax/src/parser/pat.rs`, `crates/zed-syntax/src/parser/ty.rs` |
+| R1-01 | decl-stmt | Done: R1 declaration and block statement recovery | expr-polish, pat-ty | `crates/zed-syntax/src/parser/decl.rs`, `crates/zed-syntax/src/parser/stmt.rs` |
+| R1-01 | diag-repairs | Done: Structured syntax repair menus and corpus regression suite | squirrel-lr, decl-stmt | `crates/zed-syntax/src/diag.rs`, `crates/zed-syntax/src/corpus.rs` |
+| R1-02a | bound | Exact unbounded Int and totalOrder Float interval endpoints | none | `crates/zed-domains/src/bound.rs` |
+| R1-02a | interval | IntInterval and FloatInterval lattice join, meet, and transfer ops | bound | `crates/zed-domains/src/interval.rs` |
+| R1-02a | congruence | Exact modulus-residue Congruence lattice and CRT meet | bound | `crates/zed-domains/src/congruence.rs` |
+| R1-02a | finite-set | Bounded canonical FiniteSet domain for atoms and small enums | bound | `crates/zed-domains/src/finite_set.rs` |
+| R1-02a | product | Granger reduced product across interval, congruence, and sets | interval, congruence, finite-set | `crates/zed-domains/src/product.rs` |
+| R1-02a | wto-solver | Bourdoncle WTO chaotic fixpoint solver using zed-ds | product | `crates/zed-domains/src/wto_solver.rs` |
+| R1-02b | constraint | Canonical linear, difference, and UTVPI constraint IR | none | `crates/zed-domains/src/constraint.rs` |
+| R1-02b | diff-graph | Sparse difference-constraint graph and shortest-path feasibility | constraint | `crates/zed-domains/src/diff_graph.rs` |
+| R1-02b | utvpi | Doubled-variable O(n log n) UTVPI closure and tightening | diff-graph | `crates/zed-domains/src/utvpi.rs` |
+| R1-02b | acyclic-lin | Acyclic linear substitution solver over exact Rat | constraint | `crates/zed-domains/src/acyclic_lin.rs` |
+| R1-02b | refusal | Structural refusal classifier and repair diagnostics | utvpi, acyclic-lin | `crates/zed-domains/src/refusal.rs` |
+| R1-03b | port-cap | Capability token descriptors for stdio, fs, and clocks | none | `crates/zed-rt/src/port_cap.rs` |
+| R1-03b | limits | Main resource budget counters (memory, steps, file handles) | none | `crates/zed-rt/src/limits.rs` |
+| R1-03b | stdio-fs | Deterministic buffered stdio, file, and clock port hosts | port-cap, limits | `crates/zed-rt/src/stdio_fs.rs` |
+| R1-03b | replay-log | Deterministic binary event recorder and offline replay driver | stdio-fs | `crates/zed-rt/src/replay.rs` |
+| R1-06a | ir | Flat ZirGraph arena, RegionId, NodeId, and RVSDG ops | none | `crates/zed-zir/src/ir.rs` |
+| R1-06a | builder | Scoped RVSDG region builder with structured control flow | ir | `crates/zed-zir/src/builder.rs` |
+| R1-06a | hash | Alpha-invariant canonical BLAKE3 content addressing | ir | `crates/zed-zir/src/hash.rs` |
+| R1-06a | validate | Structural acyclicity, port arity, and dominance validator | ir | `crates/zed-zir/src/validate.rs` |
+| R1-06a | pretty | Deterministic human-readable ZIR printer and round-trip parser | validate, hash | `crates/zed-zir/src/pretty.rs` |
+| R1-04 | arena | Hash-consed TypeArena, Copy TypeId, and canonical TypeNode | none | `crates/zed-types/src/arena.rs` |
+| R1-04 | dnf | Canonical union, intersection, and complement DNF normalizer | arena | `crates/zed-types/src/dnf.rs` |
+| R1-04 | empty | Exact semantic emptiness decision procedure with domain witnesses | dnf | `crates/zed-types/src/empty.rs` |
+| R1-04 | subtype | Semantic subtyping (A <= B iff A & !B is empty) | empty | `crates/zed-types/src/subtype.rs` |
+| R1-04 | print | Deterministic canonical type formatter and diff renderer | subtype | `crates/zed-types/src/print.rs` |
+| R1-05 | scope | SymId-indexed lexical ScopeStack and shadowing rules | none | `crates/zed-resolve/src/scope.rs` |
+| R1-05 | unit | Unit table, import paths, and visibility export maps | scope | `crates/zed-resolve/src/unit.rs` |
+| R1-05 | dep-graph | Acyclic unit import graph check via zed-ds topo_sort | unit | `crates/zed-resolve/src/dep_graph.rs` |
+| R1-05 | diag | Unbound-name spelling suggestions and import-cycle diagnostics | dep-graph | `crates/zed-resolve/src/diag.rs` |
+| R1-06b | liveness | Backward demand and last-use analysis over ZIR regions | none | `crates/zed-zir/src/liveness.rs` |
+| R1-06b | borrow | Perceus borrowed-vs-owned parameter mode inference | liveness | `crates/zed-zir/src/borrow.rs` |
+| R1-06b | rc-insert | Exact dup/drop insertion and drop specialization | borrow | `crates/zed-zir/src/rc_insert.rs` |
+| R1-06b | mem-verify | Static RC balance and zero-leak verification pass | rc-insert | `crates/zed-zir/src/mem_verify.rs` |
+| R1-07a | env | Type environment, constraint context, and failure-atom sets | none | `crates/zed-check/src/env.rs` |
+| R1-07a | narrow | Occurrence typing and branch refinement narrowing | env | `crates/zed-check/src/narrow.rs` |
+| R1-07a | infer | Local bidirectional expression synthesis and checking | narrow | `crates/zed-check/src/infer.rs` |
+| R1-07a | failure | Failure-atom bubbling (else #atom -> d) and exhaustiveness | infer | `crates/zed-check/src/failure.rs` |
+| R1-07a | repairs | Verified closed repair menu synthesis for type errors | failure | `crates/zed-check/src/repairs.rs` |
+| R1-07b | lower-expr | Typed expression and pattern elaboration into RVSDG ZIR | none | `crates/zed-check/src/lower_expr.rs` |
+| R1-07b | lower-closure | Lambda capture conversion and closure allocation lowering | lower-expr | `crates/zed-check/src/lower_closure.rs` |
+| R1-07b | kernel-bridge | Direct typed AST to zed-kernel TermArena oracle translator | lower-expr | `crates/zed-check/src/kernel_bridge.rs` |
+| R1-07b | elab-check | Elaboration structural validation and parity harness | lower-closure, kernel-bridge | `crates/zed-check/src/elab_check.rs` |
+| R1-08a | abi-map | Zed 16-byte Word and zed_rt_* runtime symbol declarations | none | `crates/zed-codegen/src/abi_map.rs` |
+| R1-08a | ssa-lower | RVSDG ZIR region-to-Cranelift SSA CFG translator | abi-map | `crates/zed-codegen/src/ssa_lower.rs` |
+| R1-08a | closure-gen | Closure environment packing and indirect call codegen | ssa-lower | `crates/zed-codegen/src/closure_gen.rs` |
+| R1-08a | jit-module | Cranelift JITModule compilation and entrypoint execution | closure-gen | `crates/zed-codegen/src/jit.rs` |
+| R1-08b | obj-emit | Cranelift ObjectModule ELF relocatable emission | none | `crates/zed-codegen/src/obj_emit.rs` |
+| R1-08b | dwarf5 | SourceMap span to DWARF5 line-program debug info | obj-emit | `crates/zed-codegen/src/dwarf5.rs` |
+| R1-08b | rt-archive | Static libzed_rt.a bundling and entry shim generation | obj-emit | `crates/zed-codegen/src/rt_archive.rs` |
+| R1-08b | lld-link | Standalone <1 MB native binary linking via LLD | dwarf5, rt-archive | `crates/zed-codegen/src/lld_link.rs` |
+| R1-09 | pipeline | End-to-end compile pipeline (parse -> resolve -> check -> ZIR) | none | `crates/zed-driver/src/pipeline.rs` |
+| R1-09 | cli | zedc run, build, fmt, test, and replay commands | pipeline | `crates/zedc/src/main.rs` |
+| R1-09 | oracle | Permanent differential test oracle (JIT == AOT == kernel) | pipeline | `crates/zed-driver/src/oracle.rs` |
+| R1-09 | scale-suite | End-to-end 1x-vs-8x compiler and runtime scaling suite | cli, oracle | `crates/zed-driver/tests/scaling.rs` |
+| R2-01 | struct-ty | Canonical structural record types and width subtyping | none | `crates/zed-types/src/record.rs` |
+| R2-01 | with-update | Record with-update elaboration and field projection | struct-ty | `crates/zed-check/src/record.rs` |
+| R2-01 | ufcs-overload | UFCS method lookup and unambiguous overload resolution | with-update | `crates/zed-check/src/ufcs.rs` |
+| R2-02 | union-narrow | Set-theoretic tagged union narrowing across match arms | none | `crates/zed-types/src/union.rs` |
+| R2-02 | exhaust | Emptiness-based match exhaustiveness and redundancy checks | union-narrow | `crates/zed-check/src/match_check.rs` |
+| R2-02 | switch-gen | Decision-tree match lowering to dense jump tables | exhaust | `crates/zed-codegen/src/match_gen.rs` |
+| R3-01 | pvec | Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
+| R3-01 | pmap-set | Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
+| R3-01 | bytes-range | Zero-copy Bytes slices and exact Range iterators | pvec | `crates/zed-rt/src/bytes.rs` |
+| R3-03a | fold-rt | Canonical balanced-tree and compensated float fold runtime | none | `crates/zed-opt/src/fold_plan.rs` |
+| R3-03a | laws-28 | 28 algebraic rewrite laws over RVSDG with certificates | fold-rt | `crates/zed-opt/src/laws.rs` |
+| R3-03a | weld-fuse | Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
+| R3-04 | share-ana | Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
+| R3-04 | heartbeat | Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
+| R3-04 | par-fold | Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
+| R4-01a | gen-ast | Generation frames[-1] and for/while/until syntax lowering | none | `crates/zed-syntax/src/ast/gen.rs` |
+| R4-01a | gen-check | Acyclic generation index and U_k break-checkpoint typing | gen-ast | `crates/zed-check/src/gen.rs` |
+| R4-01a | gen-zir | RVSDG theta-loop region lowering with checkpoint slots | gen-check | `crates/zed-zir/src/theta.rs` |
+| R5-02a | zset | Signed integer-weight Z-set delta representation | none | `crates/zed-rt/src/zset.rs` |
+| R5-02a | delay-op | Bounded DBSP Z^-1 delay state and wave epoch scheduler | zset | `crates/zed-rt/src/dbsp.rs` |
+| R5-02a | stream-fuse | Push-pull stream fusion and shared indexed arrangements | delay-op | `crates/zed-opt/src/stream_fuse.rs` |
+| R5-02b | fact-cache | BLAKE3 fact-address memo table with bounded eviction | none | `crates/zed-rt/src/memo.rs` |
+| R5-02b | dirty-cone | Incremental dependency-cone invalidation and replay | fact-cache | `crates/zed-driver/src/dirty_cone.rs` |
+| R5-02b | gallery-suite | 27 core corpus + 20 Power Gallery verification harness | dirty-cone | `zed/corpus/` |

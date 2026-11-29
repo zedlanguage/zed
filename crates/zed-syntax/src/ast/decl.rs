@@ -3,7 +3,20 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{DeclId, ExprId, Param, TypeArg, TypeId};
+use super::{CallArg, DeclId, ExprId, Param, TypeArg, TypeId};
+
+/// Surface annotation `@checked`, `@ensure(x > 0)`, `@invariant(a <= b)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Annot {
+    /// Annotation name without leading `@`.
+    pub name: SymId,
+    /// Optional parenthesized arguments.
+    pub args: Vec<CallArg>,
+    /// Whether parentheses were explicitly written (`@foo()` vs `@foo`).
+    pub has_parens: bool,
+    /// Span covering the annotation.
+    pub span: Span,
+}
 
 /// Binding target in `a, b = expr;` or `_ = expr;`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +212,24 @@ pub enum Decl {
         target: PushTarget,
         /// Pushed expression.
         value: ExprId,
+    },
+    /// Annotated declaration `@checked @ensure(...) decl`.
+    Annotated {
+        /// Attached annotations in source order.
+        annots: Vec<Annot>,
+        /// Inner declaration.
+        decl: DeclId,
+    },
+    /// Standalone unit annotation `@annot;`.
+    UnitAnnot(Annot),
+    /// Type signature declaration `[local] name: Type;`.
+    Signature {
+        /// Whether marked `local`.
+        local: bool,
+        /// Declared item name.
+        name: SymId,
+        /// Declared type.
+        ty: TypeId,
     },
     /// Top-level expression statement.
     Expr(ExprId),

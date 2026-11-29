@@ -6,9 +6,22 @@
 import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 
-export interface Box { id: string; w: number; h: number }
+export interface SubBox { id: string; w: number; h: number }
+export interface SubGraph { nodes: SubBox[]; edges: [string, string][] }
+export interface Box { id: string; w: number; h: number; group?: string; headerH?: number; subdag?: SubGraph }
 export interface Graph { nodes: Box[]; edges: [string, string][] }
 export interface Point { x: number; y: number }
+export interface BandRect { id: string; y: number; h: number; headerH: number }
+export interface SubLayout {
+  headerH: number;
+  padX: number;
+  padTop: number;
+  padBot: number;
+  w: number;
+  h: number;
+  boxes: Record<string, { x: number; y: number; w: number; h: number }>;
+  edges: { from: string; to: string; points: Point[] }[];
+}
 export interface Layout {
   key: string;
   w: number;
@@ -16,6 +29,10 @@ export interface Layout {
   // Centers, as the page draws them.
   boxes: Record<string, { x: number; y: number; w: number; h: number }>;
   edges: { from: string; to: string; points: Point[] }[];
+  // Optional Russian-doll / group band bounding boxes when nodes carry `group`.
+  bands?: BandRect[];
+  // Optional internal sub-DAG layouts keyed by parent macro node id.
+  sublayouts?: Record<string, SubLayout>;
   // When the server finished it, in ms since 1970; absent in layouts saved
   // before this was kept.
   at?: number;
@@ -31,19 +48,28 @@ export interface Layout {
 // Names the layout method in each key, so a layout saved by an older method is
 // not taken for a layout of the same graph by this one. Change it whenever the
 // layout changes.
-const METHOD = "d3-dag 1.2.2 count-balanced layers then edges shortened within full rows of K, K for a drawn w/h in [0.4, 0.6] toward 1:2, rows over K staggered into rows inserted above them first, every source directly above its highest child unless that row is full, rows over max(1.5 x median, K) split, the earlier layers kept only within that band and 1.25 x the rows needed, row limit rounded and order, nodes read again only after a change that may let them move, sources moved first into rows with room 2026-11-29a";
+const METHOD = "d3-dag 1.2.2 count-balanced layers then edges shortened within full rows of K, K for a drawn w/h in [0.4, 0.6] toward 1:2, rows over K staggered into rows inserted above them first, every source directly above its highest child unless that row is full, rows over max(1.5 x median, K) split, the earlier layers kept only within that band and 1.25 x the rows needed, row limit rounded and order, nodes read again only after a change that may let them move, sources moved first into rows with room, compound sub-DAGs and group bands 2026-11-29b";
 
-// What a layout depends on: the node ids, each node's size and the edges.
-// Nodes are sorted by id and edges by their two ids, so the order the plan
-// lists them in, and any other field a caller sends, changes neither the key
-// nor the layout; a repeated edge is kept, since each is drawn.
-// Complexity tradeoff: sorting is O(n log n + m log m) for n nodes and m edges,
-// a few ms on the plan, against a layout of seconds; keying on the graph as
-// sent (O(n + m)) lays the same graph out again whenever its order changes.
+// What a layout depends on: the node ids, each node's size, optional group/subdag,
+// and the edges. Nodes are sorted by id and edges by their two ids, so the order
+// the plan lists them in, and any other field a caller sends, changes neither the
+// key nor the layout; a repeated edge is kept, since each is drawn.
 export function sortedGraph(g: Graph): Graph {
   const by = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const sortNode = (n: Box): Box => {
+    const out: Box = { id: n.id, w: n.w, h: n.h };
+    if (n.group !== undefined && n.group !== "") out.group = n.group;
+    if (n.headerH !== undefined) out.headerH = n.headerH;
+    if (n.subdag !== undefined && n.subdag.nodes.length > 0) {
+      out.subdag = {
+        nodes: n.subdag.nodes.map((s) => ({ id: s.id, w: s.w, h: s.h })).sort((p, q) => by(p.id, q.id)),
+        edges: n.subdag.edges.map(([a, b]): [string, string] => [a, b]).sort((p, q) => by(p[0], q[0]) || by(p[1], q[1])),
+      };
+    }
+    return out;
+  };
   return {
-    nodes: g.nodes.map((n) => ({ id: n.id, w: n.w, h: n.h })).sort((p, q) => by(p.id, q.id)),
+    nodes: g.nodes.map(sortNode).sort((p, q) => by(p.id, q.id)),
     edges: g.edges.map(([a, b]): [string, string] => [a, b]).sort((p, q) => by(p[0], q[0]) || by(p[1], q[1])),
   };
 }

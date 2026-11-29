@@ -110,6 +110,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) interner: &'a mut Interner,
     pub(crate) arena: AstArena,
     pub(crate) errors: Vec<SyntaxError>,
+    last_error_pos: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -128,6 +129,7 @@ impl<'a> Parser<'a> {
             interner,
             arena: AstArena::new(),
             errors,
+            last_error_pos: None,
         }
     }
 
@@ -228,6 +230,34 @@ impl<'a> Parser<'a> {
             .map_or_else(|| self.current().span, |t| t.span)
     }
 
+    pub(crate) fn push_error(&mut self, err: SyntaxError) {
+        if self.last_error_pos == Some(self.pos) {
+            return;
+        }
+        self.last_error_pos = Some(self.pos);
+        self.errors.push(err);
+    }
+
+    pub(crate) fn expect_close(
+        &mut self,
+        open: &'static str,
+        open_span: Span,
+        close_kind: TokenKind,
+    ) -> Option<Token> {
+        if self.at(close_kind) {
+            Some(self.bump())
+        } else {
+            let span = self.current().span;
+            self.push_error(SyntaxError::UnclosedDelimiter {
+                open,
+                close: close_kind.describe(),
+                open_span,
+                span,
+            });
+            None
+        }
+    }
+
     pub(crate) fn error_unexpected(&mut self, expected: &'static str, found: Token) {
         let found_str = match found.kind {
             TokenKind::Eof => "end of file".to_owned(),
@@ -240,7 +270,7 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        self.errors.push(SyntaxError::UnexpectedToken {
+        self.push_error(SyntaxError::UnexpectedToken {
             expected,
             found: found_str,
             span: found.span,
@@ -248,7 +278,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Strict `O(1)`-per-skipped-token synchronization to the next declaration
-    /// boundary (`;` consumed, or before `}` / declaration-starting keyword).
+    /// boundary (`;` consumed, or before `}` / annotation / declaration keyword).
     pub(crate) fn sync_to_decl(&mut self) {
         while !self.at_eof() {
             match self.peek() {
@@ -257,6 +287,7 @@ impl<'a> Parser<'a> {
                     return;
                 }
                 TokenKind::RBrace
+                | TokenKind::Annot(_)
                 | TokenKind::Kw(
                     Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local,
                 ) => return,
@@ -282,6 +313,104 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// Strict `O(1)`-per-skipped-token synchronization inside a comma-separated
+    /// delimited list (`(...)`, `[...]`, `{...}`).
+    ///
+    /// Returns `true` if a `,` separator was consumed so parsing may continue on
+    /// the next item, or `false` when the closing delimiter, `}`, `;` (for non-brace
+    /// lists), or EOF is reached without consuming it.
+    pub(crate) fn sync_to_delim_item(&mut self, close: TokenKind) -> bool {
+        let mut depth = 0usize;
+        while !self.at_eof() {
+            let k = self.peek();
+            if depth == 0 {
+                if k == TokenKind::Comma {
+                    self.bump();
+                    return true;
+                }
+                if k == close || k == TokenKind::RBrace {
+                    return false;
+                }
+                if k == TokenKind::Semi && close != TokenKind::RBrace {
+                    return false;
+                }
+            }
+            match k {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    if let Some(m) = self.find_matching_paren(self.pos) {
+                        self.pos = m + 1;
+                        continue;
+                    }
+                    depth += 1;
+                }
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+        false
+    }
+
+    /// Advances past malformed header tokens (`if`/`match`/`for`) in `O(1)` per
+    /// token until the opening `{` of the body (or `;`/`}`/EOF).
+    pub(crate) fn sync_to_block_start(&mut self) {
+        while !self.at_eof() {
+            match self.peek() {
+                TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi => return,
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// Consumes `,` to continue a delimited list, or recovers in `O(1)` per
+    /// token when malformed tokens remain before `close`.
+    ///
+    /// Emits a single `UnexpectedToken` only when the current item reported no
+    /// error yet and we are not at an enclosing boundary (`;`, `}`, EOF) that
+    /// `expect_close` will diagnose as `UnclosedDelimiter`.
+    pub(crate) fn finish_delim_item(
+        &mut self,
+        close: TokenKind,
+        err_before: usize,
+        expected_sep: &'static str,
+    ) -> bool {
+        if self.eat(TokenKind::Comma).is_some() {
+            return true;
+        }
+        if self.at(close)
+            || self.at_eof()
+            || (close != TokenKind::RBrace
+                && matches!(self.peek(), TokenKind::Semi | TokenKind::RBrace))
+        {
+            return false;
+        }
+        if self.errors.len() == err_before {
+            let found = self.current();
+            self.error_unexpected(expected_sep, found);
+        }
+        self.sync_to_delim_item(close)
+    }
+
+    /// Recovers past trailing malformed header tokens in `if`/`match`/`for`
+    /// before the body `{`, avoiding duplicate errors at `;`/`}`/EOF.
+    pub(crate) fn recover_before_block(&mut self, err_before: usize) {
+        if matches!(
+            self.peek(),
+            TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi | TokenKind::Eof
+        ) {
+            return;
+        }
+        if self.errors.len() == err_before {
+            let found = self.current();
+            self.error_unexpected("`{`", found);
+        }
+        self.sync_to_block_start();
     }
 }
 

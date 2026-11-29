@@ -1,7 +1,7 @@
 //! Primary and composite expression parsing (literals, tuples, arrays, records,
-//! blocks, `if`, and `match`).
+//! blocks, `if`, `match`, `for` comprehensions, and operator functions).
 
-use crate::ast::{Expr, ExprId, MatchArm, RecordField};
+use crate::ast::{BinOp, BindTarget, Expr, ExprId, ForGen, MatchArm, RecordField};
 use crate::parser::Parser;
 use crate::parser::expr::BlockItem;
 use crate::token::{Keyword, TokenKind};
@@ -55,6 +55,7 @@ impl Parser<'_> {
             TokenKind::LBrace if !in_head => self.parse_block_or_record(),
             TokenKind::Kw(Keyword::If) => self.parse_if_expr(),
             TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
+            TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
             _ => {
                 self.error_unexpected("expression", tok);
                 self.arena.alloc_expr(Expr::Error, tok.span)
@@ -68,20 +69,30 @@ impl Parser<'_> {
             let span = start.merge(self.prev_span());
             return self.arena.alloc_expr(Expr::Tuple(Vec::new()), span);
         }
+        if let Some(op) = op_func_binop(self.peek())
+            && self.peek_at(1) == TokenKind::RParen
+        {
+            self.bump();
+            self.bump();
+            let span = start.merge(self.prev_span());
+            return self.arena.alloc_expr(Expr::OpFunc(op), span);
+        }
+        let err_before = self.errors.len();
         let first = self.parse_expr();
-        if self.eat(TokenKind::Comma).is_some() {
+        if self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
             let mut items = vec![first];
             while !self.at(TokenKind::RParen) && !self.at_eof() {
+                let item_err = self.errors.len();
                 items.push(self.parse_expr());
-                if self.eat(TokenKind::Comma).is_none() {
+                if !self.finish_delim_item(TokenKind::RParen, item_err, "`,` or `)`") {
                     break;
                 }
             }
-            self.expect(TokenKind::RParen);
+            self.expect_close("(", start, TokenKind::RParen);
             let span = start.merge(self.prev_span());
             self.arena.alloc_expr(Expr::Tuple(items), span)
         } else {
-            self.expect(TokenKind::RParen);
+            self.expect_close("(", start, TokenKind::RParen);
             first
         }
     }
@@ -90,12 +101,13 @@ impl Parser<'_> {
         let start = self.bump().span; // `[`
         let mut items = Vec::new();
         while !self.at(TokenKind::RBracket) && !self.at_eof() {
+            let err_before = self.errors.len();
             items.push(self.parse_expr12(false));
-            if self.eat(TokenKind::Comma).is_none() {
+            if !self.finish_delim_item(TokenKind::RBracket, err_before, "`,` or `]`") {
                 break;
             }
         }
-        self.expect(TokenKind::RBracket);
+        self.expect_close("[", start, TokenKind::RBracket);
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Array(items), span)
     }
@@ -137,12 +149,20 @@ impl Parser<'_> {
         let start = self.bump().span; // `{`
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let err_before = self.errors.len();
             let f_start = self.current().span;
             let Some((name, _)) = self.expect_ident("record field name") else {
-                self.sync_to_stmt();
-                break;
+                if !self.sync_to_delim_item(TokenKind::RBrace) {
+                    break;
+                }
+                continue;
             };
-            self.expect(TokenKind::Colon);
+            if self.expect(TokenKind::Colon).is_none() {
+                if !self.sync_to_delim_item(TokenKind::RBrace) {
+                    break;
+                }
+                continue;
+            }
             let value = if matches!(self.peek(), TokenKind::Comma | TokenKind::RBrace) {
                 None
             } else {
@@ -150,11 +170,11 @@ impl Parser<'_> {
             };
             let span = f_start.merge(self.prev_span());
             fields.push(RecordField { name, value, span });
-            if self.eat(TokenKind::Comma).is_none() {
+            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
                 break;
             }
         }
-        self.expect(TokenKind::RBrace);
+        self.expect_close("{", start, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Record(fields), span)
     }
@@ -179,15 +199,21 @@ impl Parser<'_> {
                 self.bump();
             }
         }
-        self.expect(TokenKind::RBrace);
+        self.expect_close("{", start, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Block { stmts, tail }, span)
     }
 
     fn parse_if_expr(&mut self) -> ExprId {
         let start = self.bump().span; // `if`
+        let err_before = self.errors.len();
         let cond = self.parse_head_expr();
-        let then_branch = self.parse_block_expr();
+        self.recover_before_block(err_before);
+        let then_branch = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
+            self.arena.alloc_expr(Expr::Error, self.current().span)
+        } else {
+            self.parse_block_expr()
+        };
         let else_branch = if self.at_kw(Keyword::Else)
             && matches!(
                 self.peek_at(1),
@@ -215,10 +241,23 @@ impl Parser<'_> {
 
     fn parse_match_expr(&mut self) -> ExprId {
         let start = self.bump().span; // `match`
+        let head_err = self.errors.len();
         let scrutinee = self.parse_head_expr();
-        self.expect(TokenKind::LBrace);
+        self.recover_before_block(head_err);
+        let Some(open_tok) = self.expect(TokenKind::LBrace) else {
+            let span = start.merge(self.prev_span());
+            return self.arena.alloc_expr(
+                Expr::Match {
+                    scrutinee,
+                    arms: Vec::new(),
+                },
+                span,
+            );
+        };
+        let open_brace = open_tok.span;
         let mut arms = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let err_before = self.errors.len();
             let arm_start = self.current().span;
             let pat = self.parse_pat();
             let guard = if self.eat_ident_word("where") {
@@ -226,7 +265,16 @@ impl Parser<'_> {
             } else {
                 None
             };
-            self.expect(TokenKind::Arrow);
+            if self.eat(TokenKind::Arrow).is_none() {
+                if self.errors.len() == err_before {
+                    let found = self.current();
+                    self.error_unexpected("`->`", found);
+                }
+                if !self.sync_to_delim_item(TokenKind::RBrace) {
+                    break;
+                }
+                continue;
+            }
             let body = self.parse_lambda_body();
             let span = arm_start.merge(self.prev_span());
             arms.push(MatchArm {
@@ -235,13 +283,71 @@ impl Parser<'_> {
                 body,
                 span,
             });
+            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
+                break;
+            }
+        }
+        self.expect_close("{", open_brace, TokenKind::RBrace);
+        let span = start.merge(self.prev_span());
+        self.arena.alloc_expr(Expr::Match { scrutinee, arms }, span)
+    }
+
+    fn parse_for_expr(&mut self) -> ExprId {
+        let start = self.bump().span; // `for`
+        let head_err = self.errors.len();
+        let mut gens = Vec::new();
+        loop {
+            let g_start = self.current().span;
+            let mut binders = Vec::new();
+            loop {
+                match self.peek() {
+                    TokenKind::Ident(sym) => {
+                        self.bump();
+                        binders.push(BindTarget::Name(sym));
+                    }
+                    TokenKind::Underscore => {
+                        self.bump();
+                        binders.push(BindTarget::Wild);
+                    }
+                    _ => {
+                        let found = self.current();
+                        self.error_unexpected("binder name or `_`", found);
+                        break;
+                    }
+                }
+                if self.eat(TokenKind::Arrow).is_none() {
+                    break;
+                }
+            }
+            if binders.is_empty() && !self.at_kw(Keyword::In) {
+                self.sync_to_block_start();
+                break;
+            }
+            self.expect(TokenKind::Kw(Keyword::In));
+            let iter = self.parse_head_expr();
+            let g_span = g_start.merge(self.prev_span());
+            gens.push(ForGen {
+                binders,
+                iter,
+                span: g_span,
+            });
             if self.eat(TokenKind::Comma).is_none() {
                 break;
             }
         }
-        self.expect(TokenKind::RBrace);
+        let guard = if self.eat_ident_word("where") {
+            Some(self.parse_head_expr())
+        } else {
+            None
+        };
+        self.recover_before_block(head_err);
+        let body = if !self.at(TokenKind::LBrace) && self.errors.len() > head_err {
+            self.arena.alloc_expr(Expr::Error, self.current().span)
+        } else {
+            self.parse_block_expr()
+        };
         let span = start.merge(self.prev_span());
-        self.arena.alloc_expr(Expr::Match { scrutinee, arms }, span)
+        self.arena.alloc_expr(Expr::For { gens, guard, body }, span)
     }
 
     pub(crate) fn eat_ident_word(&mut self, word: &str) -> bool {
@@ -252,5 +358,27 @@ impl Parser<'_> {
             return true;
         }
         false
+    }
+}
+
+const fn op_func_binop(kind: TokenKind) -> Option<BinOp> {
+    match kind {
+        TokenKind::Plus => Some(BinOp::Add),
+        TokenKind::Minus => Some(BinOp::Sub),
+        TokenKind::Star => Some(BinOp::Mul),
+        TokenKind::Slash => Some(BinOp::Div),
+        TokenKind::Caret => Some(BinOp::Pow),
+        TokenKind::PlusPlus => Some(BinOp::Concat),
+        TokenKind::Kw(Keyword::Div) => Some(BinOp::IntDiv),
+        TokenKind::Kw(Keyword::Mod) => Some(BinOp::Mod),
+        TokenKind::AmpAmp => Some(BinOp::And),
+        TokenKind::PipePipe => Some(BinOp::Or),
+        TokenKind::EqEq => Some(BinOp::Eq),
+        TokenKind::NotEq => Some(BinOp::Ne),
+        TokenKind::Le => Some(BinOp::Le),
+        TokenKind::Lt => Some(BinOp::Lt),
+        TokenKind::Ge => Some(BinOp::Ge),
+        TokenKind::Gt => Some(BinOp::Gt),
+        _ => None,
     }
 }

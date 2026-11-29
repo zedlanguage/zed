@@ -1,0 +1,327 @@
+//! C-ABI 16-byte tagged [`Word`] representation and zero-allocation scalar operations.
+
+use std::cmp::Ordering;
+
+/// Canonical quiet NaN bit pattern for `f64` values stored in [`Word`].
+pub const CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+/// Tag discriminants for [`Word`].
+pub mod tag {
+    /// Unit `()`.
+    pub const UNIT: u64 = 0;
+    /// Boolean (`0` = false, `1` = true).
+    pub const BOOL: u64 = 1;
+    /// Signed 64-bit integer stored inline in `payload`.
+    pub const INT: u64 = 2;
+    /// IEEE-754 `f64` (with canonical quiet NaN) stored as raw bits in `payload`.
+    pub const F64: u64 = 3;
+    /// Non-null pointer to an [`crate::RcHeader`]-prefixed RC heap object.
+    pub const HEAP_PTR: u64 = 4;
+    /// Bare failure/status atom identifier (`u32`) stored inline in `payload`.
+    pub const ATOM: u64 = 5;
+    /// Alias for [`ATOM`] preserving compatibility with runtime failure sentinels.
+    pub const ERR: u64 = ATOM;
+}
+
+/// Built-in runtime failure atom identifiers (`u32`).
+pub mod builtin_atom {
+    /// Division or remainder by zero (`#divByZero`).
+    pub const DIV_BY_ZERO: u32 = 1;
+    /// Signed integer arithmetic overflow (`#intOverflow`).
+    pub const INT_OVERFLOW: u32 = 2;
+    /// Index out of valid bounds (`#outOfBounds`).
+    pub const OUT_OF_BOUNDS: u32 = 3;
+    /// Key or element not present (`#notFound`).
+    pub const NOT_FOUND: u32 = 4;
+    /// Recursion depth guard tripped (`#stackOverflow`).
+    pub const STACK_OVERFLOW: u32 = 5;
+    /// Runtime value tag mismatch (`#typeMismatch`).
+    pub const TYPE_MISMATCH: u32 = 6;
+    /// Heap memory limit exceeded or OS allocation failed (`#allocFailed`).
+    pub const ALLOC_FAILED: u32 = 7;
+    /// Non-UTF-8 byte slice or non-character split boundary (`#invalidUtf8`).
+    pub const INVALID_UTF8: u32 = 8;
+    /// Closure called with mismatched argument count (`#arityMismatch`).
+    pub const ARITY_MISMATCH: u32 = 9;
+}
+
+/// C-ABI 16-byte tagged value word passed between generated native code and `zed-rt`.
+///
+/// Immediate scalars (`Unit`, `Bool`, `Int`, `F64`, bare `Atom`) live inline with
+/// zero heap allocation. Heap-allocated objects (`BigInt`, `Rope`, `Tuple`, `Array`,
+/// `AtomPayload`, `Closure`) store an exposed pointer to their [`crate::RcHeader`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Word {
+    /// Value discriminant tag (see [`tag`]).
+    pub tag: u64,
+    /// Immediate scalar bits or raw [`crate::RcHeader`] pointer address.
+    pub payload: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Word>() == 16);
+    assert!(std::mem::align_of::<Word>() == 8);
+};
+
+impl Word {
+    /// Constructs the unit value `()`.
+    #[must_use]
+    pub const fn unit() -> Self {
+        Self {
+            tag: tag::UNIT,
+            payload: 0,
+        }
+    }
+
+    /// Constructs a boolean value word.
+    #[must_use]
+    pub const fn bool(value: bool) -> Self {
+        Self {
+            tag: tag::BOOL,
+            payload: value as u64,
+        }
+    }
+
+    /// Constructs an inline 64-bit signed integer word.
+    #[must_use]
+    pub const fn int(value: i64) -> Self {
+        Self {
+            tag: tag::INT,
+            payload: value.cast_unsigned(),
+        }
+    }
+
+    /// Constructs a canonical-NaN IEEE-754 `f64` word.
+    #[must_use]
+    pub fn f64(value: f64) -> Self {
+        let bits = if value.is_nan() {
+            CANON_NAN_BITS
+        } else {
+            value.to_bits()
+        };
+        Self {
+            tag: tag::F64,
+            payload: bits,
+        }
+    }
+
+    /// Constructs a bare failure/tag atom word (`#atom`).
+    #[must_use]
+    pub const fn atom(id: u32) -> Self {
+        Self {
+            tag: tag::ATOM,
+            payload: id as u64,
+        }
+    }
+
+    /// Constructs a heap-pointer word from an exposed non-zero header address.
+    #[must_use]
+    pub(crate) const fn from_addr(addr: usize) -> Self {
+        Self {
+            tag: tag::HEAP_PTR,
+            payload: addr as u64,
+        }
+    }
+
+    /// Returns `true` if this word is `()`.
+    #[must_use]
+    pub const fn is_unit(self) -> bool {
+        self.tag == tag::UNIT
+    }
+
+    /// Returns `true` if this word is a boolean.
+    #[must_use]
+    pub const fn is_bool(self) -> bool {
+        self.tag == tag::BOOL
+    }
+
+    /// Returns `true` if this word is an inline `i64`.
+    #[must_use]
+    pub const fn is_int(self) -> bool {
+        self.tag == tag::INT
+    }
+
+    /// Returns `true` if this word is an inline `f64`.
+    #[must_use]
+    pub const fn is_f64(self) -> bool {
+        self.tag == tag::F64
+    }
+
+    /// Returns `true` if this word is a bare atom.
+    #[must_use]
+    pub const fn is_atom(self) -> bool {
+        self.tag == tag::ATOM
+    }
+
+    /// Returns `true` if this word references an RC-managed heap object.
+    #[must_use]
+    pub const fn is_heap_ptr(self) -> bool {
+        self.tag == tag::HEAP_PTR && self.payload != 0
+    }
+
+    /// Returns `true` if this word is an immediate scalar requiring no RC operations.
+    #[must_use]
+    pub const fn is_scalar(self) -> bool {
+        self.tag != tag::HEAP_PTR
+    }
+
+    /// Extracts an inline `i64` if tagged [`tag::INT`].
+    #[must_use]
+    pub const fn as_int(self) -> Option<i64> {
+        if self.tag == tag::INT {
+            Some(self.payload.cast_signed())
+        } else {
+            None
+        }
+    }
+
+    /// Extracts a `bool` if tagged [`tag::BOOL`].
+    #[must_use]
+    pub const fn as_bool(self) -> Option<bool> {
+        if self.tag == tag::BOOL {
+            Some(self.payload != 0)
+        } else {
+            None
+        }
+    }
+
+    /// Extracts an `f64` if tagged [`tag::F64`].
+    #[must_use]
+    pub fn as_f64(self) -> Option<f64> {
+        if self.tag == tag::F64 {
+            Some(f64::from_bits(self.payload))
+        } else {
+            None
+        }
+    }
+
+    /// Extracts a bare atom ID if tagged [`tag::ATOM`].
+    #[must_use]
+    pub const fn as_atom(self) -> Option<u32> {
+        if self.tag == tag::ATOM {
+            Some(self.payload as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the raw header address if tagged [`tag::HEAP_PTR`] and non-zero.
+    #[must_use]
+    pub(crate) const fn heap_addr(self) -> Option<usize> {
+        if self.tag == tag::HEAP_PTR && self.payload != 0 {
+            Some(self.payload as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Checked inline `i64` addition, returning `#intOverflow` or `#typeMismatch` atom on error.
+    #[must_use]
+    pub const fn add_i64(self, rhs: Self) -> Self {
+        match (self.as_int(), rhs.as_int()) {
+            (Some(a), Some(b)) => match a.checked_add(b) {
+                Some(sum) => Self::int(sum),
+                None => Self::atom(builtin_atom::INT_OVERFLOW),
+            },
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Checked inline `i64` subtraction, returning `#intOverflow` or `#typeMismatch` atom on error.
+    #[must_use]
+    pub const fn sub_i64(self, rhs: Self) -> Self {
+        match (self.as_int(), rhs.as_int()) {
+            (Some(a), Some(b)) => match a.checked_sub(b) {
+                Some(diff) => Self::int(diff),
+                None => Self::atom(builtin_atom::INT_OVERFLOW),
+            },
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Checked inline `i64` multiplication, returning `#intOverflow` or `#typeMismatch` atom on error.
+    #[must_use]
+    pub const fn mul_i64(self, rhs: Self) -> Self {
+        match (self.as_int(), rhs.as_int()) {
+            (Some(a), Some(b)) => match a.checked_mul(b) {
+                Some(prod) => Self::int(prod),
+                None => Self::atom(builtin_atom::INT_OVERFLOW),
+            },
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Checked inline `i64` truncating division, returning `#divByZero`/`#intOverflow`/`#typeMismatch`.
+    #[must_use]
+    pub const fn div_i64(self, rhs: Self) -> Self {
+        match (self.as_int(), rhs.as_int()) {
+            (Some(_), Some(0)) => Self::atom(builtin_atom::DIV_BY_ZERO),
+            (Some(a), Some(b)) => match a.checked_div(b) {
+                Some(q) => Self::int(q),
+                None => Self::atom(builtin_atom::INT_OVERFLOW),
+            },
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Checked inline `i64` negation.
+    #[must_use]
+    pub const fn neg_i64(self) -> Self {
+        match self.as_int() {
+            Some(a) => match a.checked_neg() {
+                Some(v) => Self::int(v),
+                None => Self::atom(builtin_atom::INT_OVERFLOW),
+            },
+            None => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Inline IEEE-754 `f64` addition with canonical quiet NaN.
+    #[must_use]
+    pub fn add_f64(self, rhs: Self) -> Self {
+        match (self.as_f64(), rhs.as_f64()) {
+            (Some(a), Some(b)) => Self::f64(a + b),
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Inline IEEE-754 `f64` subtraction with canonical quiet NaN.
+    #[must_use]
+    pub fn sub_f64(self, rhs: Self) -> Self {
+        match (self.as_f64(), rhs.as_f64()) {
+            (Some(a), Some(b)) => Self::f64(a - b),
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Inline IEEE-754 `f64` multiplication with canonical quiet NaN.
+    #[must_use]
+    pub fn mul_f64(self, rhs: Self) -> Self {
+        match (self.as_f64(), rhs.as_f64()) {
+            (Some(a), Some(b)) => Self::f64(a * b),
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Inline IEEE-754 `f64` division with canonical quiet NaN.
+    #[must_use]
+    pub fn div_f64(self, rhs: Self) -> Self {
+        match (self.as_f64(), rhs.as_f64()) {
+            (Some(a), Some(b)) => Self::f64(a / b),
+            _ => Self::atom(builtin_atom::TYPE_MISMATCH),
+        }
+    }
+
+    /// Compares two inline `i64` words.
+    #[must_use]
+    pub fn cmp_i64(self, rhs: Self) -> Option<Ordering> {
+        Some(self.as_int()?.cmp(&rhs.as_int()?))
+    }
+
+    /// Compares two inline `f64` words using IEEE-754 `total_cmp`.
+    #[must_use]
+    pub fn total_cmp_f64(self, rhs: Self) -> Option<Ordering> {
+        Some(self.as_f64()?.total_cmp(&rhs.as_f64()?))
+    }
+}

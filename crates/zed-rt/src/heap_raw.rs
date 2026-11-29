@@ -1,0 +1,282 @@
+//! Contiguous `[RcHeader | payload]` layout calculation and raw payload accessors
+//! shared by [`crate::heap::RtHeap`].
+
+use std::alloc::Layout;
+use std::ptr::NonNull;
+
+use thiserror::Error;
+
+use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtHeap};
+use crate::word::Word;
+
+/// Runtime error returned by checked heap, rope, and object operations.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum RtError {
+    /// Expected a heap pointer word, received a scalar or null pointer.
+    #[error("expected heap pointer word, got tag {tag}")]
+    NotHeapPtr {
+        /// Tag observed on the input [`Word`].
+        tag: u64,
+    },
+    /// Heap object had a different [`ObjTag`] than required by the operation.
+    #[error("object tag mismatch: expected {expected:?}, got {actual:?}")]
+    TagMismatch {
+        /// Expected object tag.
+        expected: ObjTag,
+        /// Actual object tag found in the header.
+        actual: ObjTag,
+    },
+    /// Reference count reached zero or overflowed `u64::MAX`.
+    #[error("invalid reference count state: {reason}")]
+    RefCount {
+        /// Description of the invalid reference-count transition.
+        reason: &'static str,
+    },
+    /// Index was out of bounds for the container or string.
+    #[error("index {index} out of bounds for length {len}")]
+    OutOfBounds {
+        /// Requested index.
+        index: usize,
+        /// Actual container/string length.
+        len: usize,
+    },
+    /// Byte slice was not valid UTF-8 or split index was not a char boundary.
+    #[error("invalid UTF-8 boundary or encoding at byte offset {offset}")]
+    InvalidUtf8 {
+        /// Offending byte offset.
+        offset: usize,
+    },
+    /// Memory budget exceeded, layout overflowed, or system allocation returned null.
+    #[error("allocation failed for {bytes} bytes")]
+    OutOfMemory {
+        /// Requested allocation size in bytes.
+        bytes: usize,
+    },
+}
+
+pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<RcHeader>();
+pub(crate) const HEADER_ALIGN: usize = std::mem::align_of::<RcHeader>();
+const CLOSURE_WORDS_OFFSET: usize = HEADER_SIZE + std::mem::size_of::<u64>();
+
+const _: () = {
+    assert!(HEADER_SIZE == 24);
+    assert!(HEADER_ALIGN == 8);
+    assert!(std::mem::size_of::<RopeConcatBody>() == 64);
+    assert!(std::mem::align_of::<RopeConcatBody>() == 8);
+    assert!(CLOSURE_WORDS_OFFSET == 32);
+};
+
+/// Converts a host `usize` element/byte count to `u32`, returning [`RtError::OutOfMemory`]
+/// on overflow.
+pub(crate) fn len_to_u32(len: usize) -> Result<u32, RtError> {
+    u32::try_from(len).map_err(|_| RtError::OutOfMemory { bytes: len })
+}
+
+/// Computes the exact contiguous [`Layout`] for an object with `(tag, cap)`.
+pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
+    let cap_usize = cap as usize;
+    let payload_bytes = match tag {
+        ObjTag::BigInt => cap_usize.checked_mul(std::mem::size_of::<u64>()),
+        ObjTag::RopeLeaf => Some(cap_usize),
+        ObjTag::RopeConcat => Some(std::mem::size_of::<RopeConcatBody>()),
+        ObjTag::Tuple | ObjTag::Array => cap_usize.checked_mul(std::mem::size_of::<Word>()),
+        ObjTag::AtomPayload => Some(std::mem::size_of::<Word>()),
+        ObjTag::Closure => cap_usize
+            .checked_mul(std::mem::size_of::<Word>())
+            .and_then(|n| n.checked_add(std::mem::size_of::<u64>())),
+    }
+    .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
+    let total = HEADER_SIZE
+        .checked_add(payload_bytes)
+        .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
+    Layout::from_size_align(total, HEADER_ALIGN).map_err(|_| RtError::OutOfMemory { bytes: total })
+}
+
+impl RtHeap {
+    /// Reads the trailing `[Word; len]` payload of a `Tuple`, `Array`, or `AtomPayload`.
+    pub(crate) fn words_slice_raw(&self, ptr: NonNull<RcHeader>, len: usize) -> &[Word] {
+        #[expect(
+            unsafe_code,
+            reason = "borrowing aligned trailing [Word; len] payload after RcHeader"
+        )]
+        // SAFETY: Payload starts at byte offset 24 (align 8) and `len <= cap` was
+        // allocated and initialized at construction.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+            std::slice::from_raw_parts(base, len)
+        }
+    }
+
+    /// Mutably borrows trailing `[Word; len]` of an already-initialized live object
+    /// during unique Perceus in-place reuse.
+    pub(crate) fn words_slice_mut_raw(
+        &mut self,
+        ptr: NonNull<RcHeader>,
+        len: usize,
+    ) -> &mut [Word] {
+        #[expect(
+            unsafe_code,
+            reason = "mutably borrowing initialized trailing [Word; len] under &mut self"
+        )]
+        // SAFETY: `&mut self` guarantees exclusive access, offset 24 is 8-byte aligned,
+        // and all `len` trailing `Word` slots were already initialized at construction.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+            std::slice::from_raw_parts_mut(base, len)
+        }
+    }
+
+    /// Initializes trailing `Word` slot `idx` in a freshly allocated `Tuple`/`Array`
+    /// without forming `&mut [Word]` over uninitialized memory.
+    pub(crate) fn write_word_at(ptr: NonNull<RcHeader>, idx: usize, word: Word) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing one trailing Word slot via raw pointer write on fresh allocation"
+        )]
+        // SAFETY: Caller allocated capacity > `idx` starting at 8-byte aligned offset 24.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+            base.add(idx).write(word);
+        }
+    }
+
+    /// Writes trailing `[Word]` slice into a fresh `Tuple`/`Array`/`AtomPayload` allocation.
+    pub(crate) fn write_words_at(ptr: NonNull<RcHeader>, items: &[Word]) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing trailing [Word] payload immediately after fresh RcHeader allocation"
+        )]
+        // SAFETY: Caller allocated capacity >= `items.len()` starting at offset 24 (align 8).
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+            std::ptr::copy_nonoverlapping(items.as_ptr(), base, items.len());
+        }
+    }
+
+    /// Writes trailing UTF-8 bytes into a fresh `RopeLeaf` allocation.
+    pub(crate) fn write_bytes_at(ptr: NonNull<RcHeader>, bytes: &[u8]) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing trailing UTF-8 bytes in fresh RopeLeaf allocation"
+        )]
+        // SAFETY: Caller allocated capacity >= `bytes.len()` starting at offset 24.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len());
+        }
+    }
+
+    /// Reads trailing UTF-8 bytes of a live `RopeLeaf` object.
+    #[inline]
+    pub(crate) fn bytes_slice_raw(&self, ptr: NonNull<RcHeader>, len: usize) -> &[u8] {
+        #[expect(
+            unsafe_code,
+            reason = "borrowing immutable UTF-8 bytes from a live RopeLeaf allocation"
+        )]
+        // SAFETY: `len <= cap` bytes were initialized in `RopeLeaf` at offset 24.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            std::slice::from_raw_parts(base, len)
+        }
+    }
+
+    /// Writes [`RopeConcatBody`] into a fresh `RopeConcat` allocation.
+    pub(crate) fn write_concat_at(ptr: NonNull<RcHeader>, body: RopeConcatBody) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing RopeConcatBody at 8-byte aligned offset 24"
+        )]
+        // SAFETY: `RopeConcat` layout reserves `size_of::<RopeConcatBody>()` bytes at offset 24.
+        unsafe {
+            let dst = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<RopeConcatBody>();
+            dst.write(body);
+        }
+    }
+
+    /// Borrows [`RopeConcatBody`] by reference from a live `RopeConcat` allocation
+    /// (zero 64-byte copy on hot indexing/traversal paths).
+    #[inline]
+    pub(crate) fn concat_body_ref(&self, ptr: NonNull<RcHeader>) -> &RopeConcatBody {
+        #[expect(
+            unsafe_code,
+            reason = "borrowing immutable initialized RopeConcatBody from live RopeConcat allocation"
+        )]
+        // SAFETY: `ptr` is a live `ObjTag::RopeConcat` whose body was initialized at offset 24
+        // (8-byte aligned) and remains immutable for the lifetime of `&self`.
+        unsafe {
+            let src = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<RopeConcatBody>();
+            &*src
+        }
+    }
+
+    /// Reads [`RopeConcatBody`] by value from a live `RopeConcat` allocation.
+    #[inline]
+    pub(crate) fn concat_body_raw(&self, ptr: NonNull<RcHeader>) -> RopeConcatBody {
+        *self.concat_body_ref(ptr)
+    }
+
+    /// Writes `BigInt` limbs into a fresh `BigInt` allocation.
+    pub(crate) fn write_limbs_at(ptr: NonNull<RcHeader>, limbs: &[u64]) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing BigInt u64 limbs at 8-byte aligned offset 24"
+        )]
+        // SAFETY: Caller allocated `cap >= limbs.len()` u64 limbs starting at offset 24.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<u64>();
+            std::ptr::copy_nonoverlapping(limbs.as_ptr(), base, limbs.len());
+        }
+    }
+
+    /// Reads `BigInt` limbs from a live `BigInt` allocation.
+    pub(crate) fn limbs_slice_raw(&self, ptr: NonNull<RcHeader>, len: usize) -> &[u64] {
+        #[expect(
+            unsafe_code,
+            reason = "borrowing immutable u64 limbs from live BigInt allocation"
+        )]
+        // SAFETY: `len <= cap` u64 limbs were initialized starting at offset 24.
+        unsafe {
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<u64>();
+            std::slice::from_raw_parts(base, len)
+        }
+    }
+
+    /// Writes closure `fn_ptr` and captures into a fresh `Closure` allocation.
+    pub(crate) fn write_closure_at(ptr: NonNull<RcHeader>, fn_ptr: usize, captures: &[Word]) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing closure fn_ptr (offset 24) and captures (offset 32)"
+        )]
+        // SAFETY: `Closure` layout allocates 8 bytes at offset 24 plus `cap` Words at offset 32.
+        unsafe {
+            let raw = ptr.as_ptr().cast::<u8>();
+            raw.add(HEADER_SIZE).cast::<u64>().write(fn_ptr as u64);
+            let caps = raw.add(CLOSURE_WORDS_OFFSET).cast::<Word>();
+            std::ptr::copy_nonoverlapping(captures.as_ptr(), caps, captures.len());
+        }
+    }
+
+    /// Reads `(fn_ptr, captures)` from a live `Closure` allocation.
+    pub(crate) fn closure_raw(&self, ptr: NonNull<RcHeader>, len: usize) -> (usize, &[Word]) {
+        #[expect(
+            unsafe_code,
+            reason = "reading closure fn_ptr and immutable captures from live Closure allocation"
+        )]
+        // SAFETY: `ptr` is a live `Closure` initialized with `fn_ptr` and `len` capture Words.
+        unsafe {
+            let raw = ptr.as_ptr().cast::<u8>();
+            let fn_ptr = raw.add(HEADER_SIZE).cast::<u64>().read() as usize;
+            let caps =
+                std::slice::from_raw_parts(raw.add(CLOSURE_WORDS_OFFSET).cast::<Word>(), len);
+            (fn_ptr, caps)
+        }
+    }
+}

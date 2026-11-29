@@ -1004,6 +1004,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zed-ds"
+version = "0.1.0"
+dependencies = [
+ "zed-benchkit",
+]
+
+[[package]]
 name = "zed-hash"
 version = "0.1.0"
 dependencies = [
@@ -1069,6 +1076,7 @@ name = "zed-rt"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
 ]
 
 [[package]]

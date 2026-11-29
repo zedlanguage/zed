@@ -24,6 +24,7 @@ import {
   parseLog,
   parsePlan,
   parseQuestions,
+  parseSubPlan,
   parseWaveHint,
   resolveId,
   summarizeGraph,
@@ -127,6 +128,7 @@ async function state() {
   const now = Date.now();
   const { nodes, problems, dropped, outside } = buildGraph({
     plan: parsePlan(plan),
+    subplan: parseSubPlan(plan),
     log,
     ledger,
     onOrigin: (c) => [...onOrigin.values()].some((l) => l.has(c)),

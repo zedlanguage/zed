@@ -5,11 +5,15 @@
 //! undefined nonterminal references, and unguarded (unproductive) left-recursion
 //! in strict `O(V + E)` time using `zed-intern` dense symbol IDs.
 
+mod compile;
+mod engine;
 mod parse;
 mod verify;
 
 use thiserror::Error;
 
+pub use compile::{ClauseId, CompiledPeg, PegExecError, RuleId};
+pub use engine::{MatchId, MatchNode, PegParseResult, PegParseStats, PegTree};
 pub use parse::parse_peg;
 pub use verify::verify_peg;
 

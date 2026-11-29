@@ -82,15 +82,8 @@ pub fn verify_peg(
     let rev_deps = collect_reverse_deps(grammar, &index, &mut seen_stamp, &mut stamp, &mut errors);
     let nullable = compute_nullable(grammar, &index, &rev_deps);
     let adj = build_first_graph(grammar, &index, &nullable, &mut seen_stamp, &mut stamp);
-    let (left_recursive_nodes, left_recursive_sccs) = classify_left_recursion(
-        grammar,
-        &index,
-        &nullable,
-        &adj,
-        &mut seen_stamp,
-        &mut stamp,
-        &mut errors,
-    );
+    let (left_recursive_nodes, left_recursive_sccs) =
+        classify_left_recursion(grammar, &index, &nullable, &adj, &mut errors);
 
     if !errors.is_empty() {
         return Err(errors);
@@ -197,8 +190,6 @@ fn classify_left_recursion(
     index: &RuleIndex,
     nullable: &[bool],
     adj: &[Vec<usize>],
-    seen_stamp: &mut [u32],
-    stamp: &mut u32,
     errors: &mut Vec<PegError>,
 ) -> (Vec<bool>, Vec<Vec<String>>) {
     let n = grammar.rules.len();
@@ -207,7 +198,6 @@ fn classify_left_recursion(
     let mut left_recursive_sccs = Vec::new();
     let mut scc_stamp = vec![0u32; n];
     let mut cur_scc_id = 0u32;
-    let mut alt_first = Vec::new();
     let scc_ctx = SccCtx {
         grammar,
         index,
@@ -222,14 +212,7 @@ fn classify_left_recursion(
         for &u in &scc {
             scc_stamp[u] = cur_scc_id;
         }
-        let has_base = scc_ctx.has_base_alternative(
-            &scc,
-            &scc_stamp,
-            cur_scc_id,
-            seen_stamp,
-            stamp,
-            &mut alt_first,
-        );
+        let has_base = scc_ctx.has_base_alternative(&scc, &scc_stamp, cur_scc_id);
         let mut names: Vec<String> = scc.iter().map(|&u| grammar.rules[u].name.clone()).collect();
         names.sort();
         if !has_base {
@@ -252,33 +235,54 @@ struct SccCtx<'a> {
 }
 
 impl SccCtx<'_> {
-    fn has_base_alternative(
-        &self,
-        scc: &[usize],
-        scc_stamp: &[u32],
-        cur_scc_id: u32,
-        seen_stamp: &mut [u32],
-        stamp: &mut u32,
-        alt_first: &mut Vec<usize>,
-    ) -> bool {
-        for &u in scc {
-            for alt in &self.grammar.rules[u].alternatives {
-                *stamp += 1;
-                alt_first.clear();
-                collect_first_refs(
-                    &alt.expr,
-                    self.index,
-                    self.nullable,
-                    seen_stamp,
-                    *stamp,
-                    alt_first,
-                );
-                if alt_first.iter().all(|&t| scc_stamp[t] != cur_scc_id) {
+    fn has_base_alternative(&self, scc: &[usize], scc_stamp: &[u32], cur_scc_id: u32) -> bool {
+        scc.iter().any(|&u| {
+            self.grammar.rules[u].alternatives.iter().any(|alt| {
+                expr_has_non_lr_path(&alt.expr, self.index, self.nullable, scc_stamp, cur_scc_id)
+            })
+        })
+    }
+}
+
+/// True iff `expr` admits at least one productive derivation path that does not
+/// enter an SCC member at position 0 (properly handling nested choices and
+/// input-dependent nullable prefixes such as `'x'? (A 'y' | A | 'y')`).
+fn expr_has_non_lr_path(
+    expr: &PegExpr,
+    index: &RuleIndex,
+    nullable: &[bool],
+    scc_stamp: &[u32],
+    cur_scc: u32,
+) -> bool {
+    match expr {
+        PegExpr::Literal(_) | PegExpr::CharClass(_) => true,
+        PegExpr::ZeroOrMore(_) | PegExpr::Optional(_) => true,
+        PegExpr::Ref(name) | PegExpr::Transparent(name) => index
+            .lookup_rule(name)
+            .is_none_or(|t| scc_stamp[t] != cur_scc),
+        PegExpr::Choice(xs) => xs
+            .iter()
+            .any(|x| expr_has_non_lr_path(x, index, nullable, scc_stamp, cur_scc)),
+        PegExpr::Seq(xs) => {
+            for x in xs {
+                if !expr_has_non_lr_path(x, index, nullable, scc_stamp, cur_scc) {
+                    return false;
+                }
+                if !expr_nullable(x, index, nullable) {
                     return true;
                 }
             }
+            true
         }
-        false
+        PegExpr::SepList { item, .. } => {
+            expr_has_non_lr_path(item, index, nullable, scc_stamp, cur_scc)
+        }
+        PegExpr::OneOrMore(e)
+        | PegExpr::AndPred(e)
+        | PegExpr::NotPred(e)
+        | PegExpr::Wrapper { inner: e, .. } => {
+            expr_has_non_lr_path(e, index, nullable, scc_stamp, cur_scc)
+        }
     }
 }
 

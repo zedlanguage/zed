@@ -3,7 +3,8 @@
 use std::fmt::Write;
 
 use crate::ast::{
-    BinOp, ElseArm, Expr, ExprId, FieldUpdate, MatchArm, Param, RecordField, StmtId, UnaryOp,
+    BinOp, BindTarget, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param, RecordField,
+    StmtId, UnaryOp,
 };
 
 use super::{
@@ -167,6 +168,10 @@ impl Fmt<'_> {
             Expr::Else { expr: base, arms } => self.expr_else(*base, arms, ind, child_head),
             Expr::Match { scrutinee, arms } => self.expr_match(*scrutinee, arms, ind),
             Expr::With { base, updates } => self.expr_with(*base, updates, ind, child_head),
+            Expr::For { gens, guard, body } => self.expr_for(gens, *guard, *body, ind),
+            Expr::OpFunc(op) => {
+                let _ = write!(self.out, "({})", op.as_str());
+            }
             Expr::Error => self.out.push_str("/* error */"),
         }
         if needs_parens {
@@ -369,6 +374,32 @@ impl Fmt<'_> {
             self.expr(u.value, PREC_LAMBDA, ind, false);
         }
         self.out.push_str(" }");
+    }
+
+    fn expr_for(&mut self, gens: &[ForGen], guard: Option<ExprId>, body: ExprId, ind: usize) {
+        self.out.push_str("for ");
+        for (i, g) in gens.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            for (bi, b) in g.binders.iter().enumerate() {
+                if bi > 0 {
+                    self.out.push_str(" -> ");
+                }
+                match *b {
+                    BindTarget::Name(sym) => self.out.push_str(self.sym(sym)),
+                    BindTarget::Wild => self.out.push('_'),
+                }
+            }
+            self.out.push_str(" in ");
+            self.expr(g.iter, PREC_ELSE, ind, true);
+        }
+        if let Some(gd) = guard {
+            self.out.push_str(" where ");
+            self.expr(gd, PREC_ELSE, ind, true);
+        }
+        self.out.push(' ');
+        self.expr(body, PREC_LAMBDA, ind, false);
     }
 }
 

@@ -1,0 +1,265 @@
+//! Flat Compressed Sparse Row (CSR) directed graph and deterministic Kahn topological sort.
+//!
+//! Complexity:
+//! - [`DiGraphBuilder::build`]: `O(V + E)` time with exactly 2 flat `Vec` allocations
+//!   (`offsets` and `targets`), avoiding per-vertex `Vec<Vec<_>>` pointer chasing.
+//! - [`DiGraph::successors`]: `O(1)` contiguous slice lookup in deterministic order.
+//! - [`DiGraph::reverse`]: `O(V + E)` CSR transpose.
+//! - [`topo_sort`]: Kahn's algorithm with deterministic min-heap tie-breaking
+//!   (`O((V + E) log V)`) and `O(V + E)` iterative elementary cycle extraction on failure.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use crate::{DsError, NodeId};
+
+/// Builder producing an immutable flat CSR [`DiGraph`].
+#[derive(Clone, Debug, Default)]
+pub struct DiGraphBuilder {
+    node_count: usize,
+    edges: Vec<(NodeId, NodeId)>,
+}
+
+impl DiGraphBuilder {
+    /// Creates an empty builder with `0` nodes and `0` edges.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            node_count: 0,
+            edges: Vec::new(),
+        }
+    }
+
+    /// Creates a builder pre-sized with `node_count` vertices `0..node_count`.
+    #[must_use]
+    pub fn with_nodes(node_count: usize) -> Self {
+        Self {
+            node_count,
+            edges: Vec::new(),
+        }
+    }
+
+    /// Pre-allocates storage for `edge_cap` edges.
+    #[must_use]
+    pub fn with_edge_capacity(mut self, edge_cap: usize) -> Self {
+        self.edges.reserve(edge_cap);
+        self
+    }
+
+    /// Adds a fresh vertex and returns its [`NodeId`].
+    pub fn add_node(&mut self) -> Result<NodeId, DsError> {
+        let raw = u32::try_from(self.node_count)
+            .map_err(|_| DsError::CapacityOverflow { what: "digraph" })?;
+        self.node_count += 1;
+        Ok(NodeId(raw))
+    }
+
+    /// Appends a directed edge `from -> to`, growing `node_count` if needed.
+    pub fn add_edge(&mut self, from: NodeId, to: NodeId) {
+        let need = from.index().max(to.index()) + 1;
+        if need > self.node_count {
+            self.node_count = need;
+        }
+        self.edges.push((from, to));
+    }
+
+    /// Appends a directed edge `from -> to` after validating both endpoints lie in `0..node_count`.
+    pub fn try_add_edge(&mut self, from: NodeId, to: NodeId) -> Result<(), DsError> {
+        if from.index() >= self.node_count {
+            return Err(DsError::NodeOutOfBounds {
+                node: from,
+                node_count: self.node_count,
+            });
+        }
+        if to.index() >= self.node_count {
+            return Err(DsError::NodeOutOfBounds {
+                node: to,
+                node_count: self.node_count,
+            });
+        }
+        self.edges.push((from, to));
+        Ok(())
+    }
+
+    /// Finalizes the graph into flat CSR representation in `O(V + E)`.
+    #[must_use]
+    pub fn build(self) -> DiGraph {
+        DiGraph::from_edges(self.node_count, &self.edges)
+    }
+}
+
+/// Immutable directed graph stored in flat Compressed Sparse Row (CSR) layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiGraph {
+    /// Length `node_count + 1`; vertex `u`'s successors occupy
+    /// `targets[offsets[u]..offsets[u + 1]]`.
+    offsets: Vec<u32>,
+    targets: Vec<NodeId>,
+}
+
+impl DiGraph {
+    /// Constructs a CSR graph from `node_count` and an edge slice in `O(V + E)`.
+    #[must_use]
+    pub fn from_edges(node_count: usize, edges: &[(NodeId, NodeId)]) -> Self {
+        let mut offsets = vec![0u32; node_count + 1];
+        for &(from, to) in edges {
+            if from.index() < node_count && to.index() < node_count {
+                offsets[from.index() + 1] = offsets[from.index() + 1].saturating_add(1);
+            }
+        }
+        for i in 1..=node_count {
+            offsets[i] = offsets[i].saturating_add(offsets[i - 1]);
+        }
+        let edge_len = offsets[node_count] as usize;
+        let mut targets = vec![NodeId(0); edge_len];
+        let mut cursor = offsets[..node_count].to_vec();
+        for &(from, to) in edges {
+            if from.index() < node_count && to.index() < node_count {
+                let slot = cursor[from.index()] as usize;
+                cursor[from.index()] += 1;
+                targets[slot] = to;
+            }
+        }
+        Self { offsets, targets }
+    }
+
+    /// Returns the number of vertices `V`.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Returns the number of directed edges `E`.
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    /// Iterates over all vertices `NodeId(0)..NodeId(V)` in ascending order.
+    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = NodeId> + ExactSizeIterator {
+        (0..self.node_count()).map(|i| NodeId(u32::try_from(i).unwrap_or(u32::MAX)))
+    }
+
+    /// Returns the contiguous slice of outgoing neighbors of `u` in `O(1)`.
+    #[must_use]
+    pub fn successors(&self, u: NodeId) -> &[NodeId] {
+        let idx = u.index();
+        if idx >= self.node_count() {
+            return &[];
+        }
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.targets[start..end]
+    }
+
+    /// Returns the out-degree of `u` in `O(1)`.
+    #[must_use]
+    pub fn out_degree(&self, u: NodeId) -> usize {
+        self.successors(u).len()
+    }
+
+    /// Returns the transpose graph with every edge `u -> v` reversed to `v -> u` in `O(V + E)`.
+    #[must_use]
+    pub fn reverse(&self) -> Self {
+        let n = self.node_count();
+        let mut offsets = vec![0u32; n + 1];
+        for &to in &self.targets {
+            offsets[to.index() + 1] = offsets[to.index() + 1].saturating_add(1);
+        }
+        for i in 1..=n {
+            offsets[i] = offsets[i].saturating_add(offsets[i - 1]);
+        }
+        let mut targets = vec![NodeId(0); self.targets.len()];
+        let mut cursor = offsets[..n].to_vec();
+        for u in self.nodes() {
+            for &to in self.successors(u) {
+                let slot = cursor[to.index()] as usize;
+                cursor[to.index()] += 1;
+                targets[slot] = u;
+            }
+        }
+        Self { offsets, targets }
+    }
+}
+
+/// Computes a deterministic topological order of `g` using Kahn's algorithm with
+/// ascending-[`NodeId`] tie-breaking.
+///
+/// Returns `Ok(order)` when `g` is acyclic (`order.len() == g.node_count()`), or
+/// `Err(cycle)` containing a concrete directed elementary cycle `[v0, ..., vk, v0]`
+/// witnessing non-acyclicity.
+pub fn topo_sort(g: &DiGraph) -> Result<Vec<NodeId>, Vec<NodeId>> {
+    let n = g.node_count();
+    let mut indeg = vec![0u32; n];
+    for u in g.nodes() {
+        for &v in g.successors(u) {
+            indeg[v.index()] = indeg[v.index()].saturating_add(1);
+        }
+    }
+
+    let mut ready: BinaryHeap<Reverse<NodeId>> = BinaryHeap::new();
+    for (idx, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(NodeId(u32::try_from(idx).unwrap_or(u32::MAX))));
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(u)) = ready.pop() {
+        order.push(u);
+        for &v in g.successors(u) {
+            let d = &mut indeg[v.index()];
+            *d = d.saturating_sub(1);
+            if *d == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+
+    if order.len() == n {
+        Ok(order)
+    } else {
+        Err(extract_cycle_witness(g, &indeg))
+    }
+}
+
+/// Extracts an elementary directed cycle `[v0, ..., vk, v0]` from the residual
+/// subgraph `{ u : indeg[u] > 0 }` in `O(V + E)` without recursion.
+fn extract_cycle_witness(g: &DiGraph, indeg: &[u32]) -> Vec<NodeId> {
+    let n = g.node_count();
+    let mut pred = vec![u32::MAX; n];
+    for u in g.nodes() {
+        if indeg[u.index()] == 0 {
+            continue;
+        }
+        for &v in g.successors(u) {
+            if indeg[v.index()] > 0 && pred[v.index()] == u32::MAX {
+                pred[v.index()] = u.0;
+            }
+        }
+    }
+
+    let Some(start) = indeg.iter().position(|&d| d > 0) else {
+        return Vec::new();
+    };
+    let mut seen_at = vec![u32::MAX; n];
+    let mut trail: Vec<NodeId> = Vec::new();
+    let mut cur = start;
+    while seen_at[cur] == u32::MAX {
+        seen_at[cur] = u32::try_from(trail.len()).unwrap_or(u32::MAX);
+        trail.push(NodeId(u32::try_from(cur).unwrap_or(u32::MAX)));
+        let p = pred[cur];
+        if p == u32::MAX {
+            break;
+        }
+        cur = p as usize;
+    }
+
+    let repeat_pos = seen_at[cur] as usize;
+    let mut cycle: Vec<NodeId> = trail.get(repeat_pos..).unwrap_or(&[]).to_vec();
+    cycle.reverse();
+    if let Some(&first) = cycle.first() {
+        cycle.push(first);
+    }
+    cycle
+}

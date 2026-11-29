@@ -1,8 +1,12 @@
 //! Lossless `parse(format(ast)) == ast` round-trip tests covering every L0–L2+
 //! construct and known precedence/formatter edge cases.
 
+mod eq_decl;
 mod eq_expr;
 mod eq_ty_pat;
+
+use std::fs;
+use std::path::Path;
 
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -10,7 +14,8 @@ use zed_syntax::ast::{Decl, Expr};
 use zed_syntax::format::{format_expr, format_module, format_pat, format_stmt, format_type};
 use zed_syntax::parser::{parse_expr, parse_module, parse_pat, parse_type};
 
-use eq_expr::{decl_eq, expr_eq};
+use eq_decl::decl_eq;
+use eq_expr::expr_eq;
 use eq_ty_pat::{pat_eq, ty_eq};
 
 fn assert_module_roundtrip(src: &str) {
@@ -213,5 +218,53 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
             assert_eq!(format_stmt(&out.arena, &interner, stmts[0]), "x = 1;");
             assert_eq!(format_stmt(&out.arena, &interner, stmts[1]), "return x;");
         }
+    }
+}
+
+#[test]
+fn roundtrip_r1_annotations_for_opfunc_signatures_and_real_corpus_files() {
+    let r1_src = r#"
+@checked;
+@unit_meta(version: 1);
+
+@checked
+@ensure(x >= 0)
+@invariant(x <= 255)
+clamp(x: int) -> int[0..=255] = if x < 0 { 0 } else if x > 255 { 255 } else { x };
+
+type UnitFloat = f64[0.0..=1.0];
+type SymFloat = f32[-1.0f32..=1.0f32];
+port_sig: int -> bool;
+local helper_sig: (int, int) -> int;
+
+r1_showcase(xs: [int], ys: [int]) {
+  s = xs >< (+);
+  p = xs >< (*);
+  eq = (==);
+  q = (div);
+  c = (++);
+  err_val = #err(pos: 1, msg: "bad");
+  pt_val = #point(1, 2);
+  pairs = for i -> x in xs, _ -> y in ys where x > 0 { x + y + i };
+  range_vals = for n in 1..=10 { n * 2 };
+  local inner_sig: f64[0.0..=1.0];
+  @inline
+  local sq(v: int) = v * v;
+  return sq(s), p, eq, q, c, err_val, pt_val, pairs, range_vals;
+}
+"#;
+    assert_module_roundtrip(r1_src);
+
+    // Real corpus programs (L3/L4) must parse with ZERO errors and round-trip losslessly!
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/corpus");
+    for rel in [
+        "01-word-count.zed",
+        "02-histogram.zed",
+        "09-canonical-equal.zed",
+        "21-stats-module/main.zed",
+        "21-stats-module/stats.zed",
+    ] {
+        let src = fs::read_to_string(corpus_dir.join(rel)).unwrap();
+        assert_module_roundtrip(&src);
     }
 }

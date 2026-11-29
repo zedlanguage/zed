@@ -81,19 +81,20 @@ impl Parser<'_> {
         let start = self.bump().span; // `#name`
         let mut fields = Vec::new();
         let mut positional = Vec::new();
-        if self.eat(TokenKind::LParen).is_some() {
+        if let Some(open) = self.eat(TokenKind::LParen) {
             while !self.at(TokenKind::RParen) && !self.at_eof() {
+                let err_before = self.errors.len();
                 if matches!(self.peek(), TokenKind::Ident(_)) && self.peek_at(1) == TokenKind::Colon
                 {
                     fields.push(self.parse_field_pat());
                 } else {
                     positional.push(self.parse_pat());
                 }
-                if self.eat(TokenKind::Comma).is_none() {
+                if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                     break;
                 }
             }
-            self.expect(TokenKind::RParen);
+            self.expect_close("(", open.span, TokenKind::RParen);
         }
         let span = start.merge(self.prev_span());
         self.arena.alloc_pat(
@@ -109,15 +110,16 @@ impl Parser<'_> {
     fn parse_name_or_ctor_pat(&mut self) -> PatId {
         let start = self.current().span;
         let path = self.parse_path();
-        if self.eat(TokenKind::LParen).is_some() {
+        if let Some(open) = self.eat(TokenKind::LParen) {
             let mut fields = Vec::new();
             while !self.at(TokenKind::RParen) && !self.at_eof() {
+                let err_before = self.errors.len();
                 fields.push(self.parse_field_pat());
-                if self.eat(TokenKind::Comma).is_none() {
+                if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                     break;
                 }
             }
-            self.expect(TokenKind::RParen);
+            self.expect_close("(", open.span, TokenKind::RParen);
             let span = start.merge(self.prev_span());
             self.arena.alloc_pat(Pat::Ctor { path, fields }, span)
         } else if let [single] = path.as_slice() {
@@ -187,16 +189,17 @@ impl Parser<'_> {
         if self.eat(TokenKind::Comma).is_some() {
             let mut items = vec![first];
             while !self.at(TokenKind::RParen) && !self.at_eof() {
+                let err_before = self.errors.len();
                 items.push(self.parse_pat());
-                if self.eat(TokenKind::Comma).is_none() {
+                if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                     break;
                 }
             }
-            self.expect(TokenKind::RParen);
+            self.expect_close("(", start, TokenKind::RParen);
             let span = start.merge(self.prev_span());
             return self.arena.alloc_pat(Pat::Tuple(items), span);
         }
-        self.expect(TokenKind::RParen);
+        self.expect_close("(", start, TokenKind::RParen);
         first
     }
 
@@ -205,17 +208,18 @@ impl Parser<'_> {
         let mut items = Vec::new();
         let mut rest = None;
         while !self.at(TokenKind::RBracket) && !self.at_eof() {
+            let err_before = self.errors.len();
             if self.eat(TokenKind::DotDot).is_some() {
                 rest = self.expect_ident("rest pattern name").map(|(s, _)| s);
                 self.eat(TokenKind::Comma);
                 break;
             }
             items.push(self.parse_pat());
-            if self.eat(TokenKind::Comma).is_none() {
+            if !self.finish_delim_item(TokenKind::RBracket, err_before, "`,` or `]`") {
                 break;
             }
         }
-        self.expect(TokenKind::RBracket);
+        self.expect_close("[", start, TokenKind::RBracket);
         let span = start.merge(self.prev_span());
         self.arena.alloc_pat(Pat::List { items, rest }, span)
     }
@@ -224,12 +228,13 @@ impl Parser<'_> {
         let start = self.bump().span; // `{`
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let err_before = self.errors.len();
             fields.push(self.parse_field_pat());
-            if self.eat(TokenKind::Comma).is_none() {
+            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
                 break;
             }
         }
-        self.expect(TokenKind::RBrace);
+        self.expect_close("{", start, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
         self.arena.alloc_pat(Pat::Record(fields), span)
     }

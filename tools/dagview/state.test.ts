@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { buildGraph, buildNodes, CommitList, dollOf, lastLanding, ledgerCommits, parseLedger, parseQuestions, parseLog, parsePlan, parseTitleStatus, parseWaveHint, resolveId, shapeProblems, shortLabel, summarizeGraph } from "./state.ts";
-import { d3dagLayout } from "./d3dag.ts";
+import { buildGraph, buildNodes, CommitList, dollOf, lastLanding, ledgerCommits, parseLedger, parseQuestions, parseLog, parsePlan, parseSubPlan, parseTitleStatus, parseWaveHint, resolveId, shapeProblems, shortLabel, summarizeGraph } from "./state.ts";
+import { d3dagLayout, layoutSubDag } from "./d3dag.ts";
 import { stripTypeScriptTypes } from "node:module";
 
 const plan = `# Plan
@@ -758,6 +758,17 @@ Current wave: Wave 1 (R0 Foundation)
   assert.equal(dollOf("R0-02"), "R0");
   assert.equal(dollOf("R9-02c"), "R9");
   assert.equal(dollOf("OTHER"), "");
+  assert.deepEqual(parseTitleStatus("Verified: Queued for wave commit"), {
+    state: "verified",
+    owner: "",
+    clean: "Queued for wave commit",
+  });
+  // Verified always strips any stale owner tag so cards never display an idle verifier.
+  assert.deepEqual(parseTitleStatus("Verified [verifier]: Queued for wave commit"), {
+    state: "verified",
+    owner: "",
+    clean: "Queued for wave commit",
+  });
   assert.deepEqual(parseTitleStatus("Verifying [verifier]: Span and diagnostics"), {
     state: "verifying",
     owner: "verifier",
@@ -807,35 +818,237 @@ Current wave: Wave 1 (R0 Foundation)
   assert.equal(summary.dolls[0].verifying, 1);
 });
 
-test("live docs/plan_dag.md has zero graph problems, covers R0-R9, lays out cleanly with zero overlaps, and client.ts strips to valid JS", () => {
+test("parseSubPlan and buildGraph parse intra-parent sub-DAGs, compute readiness, and report cycles and errors", () => {
+  const md = `# Plan
+
+## Items by level
+
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| 0 | R0-01 | Done: Root foundation | S | no | none | \`a\` |
+| 1 | R0-02 | Active [w-core]: Active crate | M | no | R0-01 | \`b\` |
+
+## Module sub-DAGs
+
+| Parent | Id | Title | Needs | Files |
+|---|---|---|---|---|
+| R0-01 | id | Done: Core handle \\| Copy u32 | none | \`src/id.rs\` |
+| R0-01 | arena | Done: Owning arena | id | \`src/arena.rs\` |
+| R0-02 | base | Done: Base types | none | \`src/base.rs\` |
+| R0-02 | mid | Active [w-core]: Mid pass | base | \`src/mid.rs\` |
+| R0-02 | ready-mod | Ready sibling | base | \`src/ready.rs\` |
+| R0-02 | top | Top facade | mid, ready-mod | \`src/lib.rs\` |
+`;
+  const planRows = parsePlan(md);
+  const subRows = parseSubPlan(md);
+  assert.equal(subRows.length, 6);
+  assert.equal(subRows[0].title, "Done: Core handle | Copy u32");
+  assert.deepEqual(subRows[5].needs, ["mid", "ready-mod"]);
+  assert.deepEqual(subRows[5].files, ["src/lib.rs"]);
+
+  const g = buildGraph({ plan: planRows, subplan: subRows, log: [], ledger: [], onOrigin: () => true, now: 1000 });
+  assert.deepEqual(g.problems, []);
+  const m = by(g.nodes);
+  assert.equal(m.get("R0-01")!.subnodes.length, 2);
+  assert.deepEqual(m.get("R0-01")!.subedges, [{ from: "id", to: "arena" }]);
+  const r2Subs = new Map(m.get("R0-02")!.subnodes.map((s) => [s.id, s]));
+  assert.equal(r2Subs.get("base")!.state, "done");
+  assert.equal(r2Subs.get("mid")!.state, "active");
+  assert.equal(r2Subs.get("mid")!.owner, "w-core");
+  assert.equal(r2Subs.get("ready-mod")!.state, "unstarted");
+  assert.equal(r2Subs.get("ready-mod")!.ready, true);
+  assert.equal(r2Subs.get("top")!.ready, false);
+  assert.deepEqual(r2Subs.get("base")!.dependents, ["mid", "ready-mod"]);
+
+  const sum = summarizeGraph(g.nodes);
+  assert.equal(sum.subdagParents, 2);
+  assert.equal(sum.subnodeTotal, 6);
+  assert.equal(sum.subnodeDone, 3);
+
+  // Error cases: unknown parent, duplicate id, cycle, unknown need, redundant edge, done-before-need, incomplete in done parent.
+  const bad = buildGraph({
+    plan: planRows,
+    subplan: [
+      { parent: "NOPE", id: "x", title: "orphan", needs: [], files: [] },
+      { parent: "R0-01", id: "a", title: "Done: ok", needs: [], files: [] },
+      { parent: "R0-01", id: "a", title: "Done: dup", needs: [], files: [] },
+      { parent: "R0-01", id: "b", title: "Active [w]: unfinished in done parent", needs: ["a"], files: [] },
+      { parent: "R0-02", id: "c1", title: "cycle 1", needs: ["c2"], files: [] },
+      { parent: "R0-02", id: "c2", title: "cycle 2", needs: ["c1"], files: [] },
+      { parent: "R0-02", id: "self", title: "self loop", needs: ["self"], files: [] },
+      { parent: "R0-02", id: "ghost", title: "bad need", needs: ["missing"], files: [] },
+      { parent: "R0-02", id: "d0", title: "not done", needs: [], files: [] },
+      { parent: "R0-02", id: "d1", title: "Done: done too early", needs: ["d0"], files: [] },
+      { parent: "R0-02", id: "r0", title: "Done: r0", needs: [], files: [] },
+      { parent: "R0-02", id: "r1", title: "Done: r1", needs: ["r0"], files: [] },
+      { parent: "R0-02", id: "r2", title: "Done: r2", needs: ["r0", "r1"], files: [] },
+    ],
+    log: [],
+    ledger: [],
+    onOrigin: () => true,
+    now: 1000,
+  });
+  assert.ok(bad.problems.some((p) => p.includes("SUBDAG UNKNOWN PARENT")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("SUBDAG DUPLICATE ID")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("SUBDAG INCOMPLETE IN DONE PARENT")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("CYCLE OF NEEDS")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("self -> self")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("SUBDAG UNKNOWN NEED")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("SUBDAG DONE BEFORE NEED")), bad.problems.join("\n"));
+  assert.ok(bad.problems.some((p) => p.includes("REDUNDANT NEED")), bad.problems.join("\n"));
+});
+
+test("layoutSubDag sizes compound boxes cleanly with zero sub-node overlaps and zero viewport clipping", () => {
+  const { outerW, outerH, sublayout } = layoutSubDag(
+    {
+      nodes: [
+        { id: "id", w: 136, h: 50 },
+        { id: "arena", w: 136, h: 50 },
+        { id: "bitset", w: 136, h: 50 },
+        { id: "union-find", w: 136, h: 50 },
+        { id: "graph", w: 136, h: 50 },
+        { id: "radix", w: 136, h: 50 },
+        { id: "scc", w: 136, h: 50 },
+        { id: "wto", w: 136, h: 50 },
+        { id: "dom", w: 136, h: 50 },
+        { id: "lib", w: 136, h: 50 },
+      ],
+      edges: [
+        ["id", "arena"], ["id", "bitset"], ["id", "union-find"], ["id", "graph"],
+        ["graph", "scc"], ["graph", "wto"], ["graph", "dom"],
+        ["arena", "lib"], ["bitset", "lib"], ["union-find", "lib"], ["radix", "lib"],
+        ["scc", "lib"], ["wto", "lib"], ["dom", "lib"],
+      ],
+    },
+    340,
+    92,
+  );
+  assert.ok(outerW >= sublayout.w + 2 * sublayout.padX);
+  assert.ok(outerH >= sublayout.headerH + sublayout.padTop + sublayout.h + sublayout.padBot);
+  const sbs = Object.entries(sublayout.boxes);
+  assert.equal(sbs.length, 10);
+  for (let i = 0; i < sbs.length; i++) {
+    const [ia, a] = sbs[i];
+    assert.ok(a.x - a.w / 2 >= 0 && a.x + a.w / 2 <= sublayout.w, `${ia} clips x`);
+    assert.ok(a.y - a.h / 2 >= 0 && a.y + a.h / 2 <= sublayout.h, `${ia} clips y`);
+    for (let j = i + 1; j < sbs.length; j++) {
+      const [ib, b] = sbs[j];
+      const hitX = Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 0.5;
+      const hitY = Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 0.5;
+      assert.ok(!(hitX && hitY), `sub-node overlap: ${ia} and ${ib}`);
+    }
+  }
+  assert.equal(sublayout.edges.length, 14);
+  for (const e of sublayout.edges) {
+    assert.ok(e.points.length >= 2);
+    for (const pt of e.points) {
+      assert.ok(pt.x >= 0 && pt.x <= sublayout.w && pt.y >= 0 && pt.y <= sublayout.h, `sub-edge ${e.from}->${e.to} leaves viewport`);
+    }
+  }
+});
+
+test("live docs/plan_dag.md has zero macro or sub-DAG problems, lays out compound boxes with zero overlaps or band crossings, and client.ts strips to valid JS", () => {
   const md = readFileSync(new URL("../../docs/plan_dag.md", import.meta.url), "utf8");
   const rows = parsePlan(md);
+  const subrows = parseSubPlan(md);
   assert.ok(rows.length >= 50, `expected >= 50 rows, got ${rows.length}`);
-  const g = buildGraph({ plan: rows, log: [], ledger: [], onOrigin: () => true, now: Date.now() });
+  assert.ok(subrows.length >= 120, `expected >= 120 sub-DAG rows, got ${subrows.length}`);
+  const g = buildGraph({ plan: rows, subplan: subrows, log: [], ledger: [], onOrigin: () => true, now: Date.now() });
   assert.deepEqual(g.problems, []);
   assert.deepEqual(shapeProblems(g.nodes), []);
   const summary = summarizeGraph(g.nodes, parseWaveHint(md));
   assert.deepEqual(summary.dolls.map((d) => d.id), ["R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"]);
+  assert.ok(summary.subdagParents >= 25, `expected >= 25 compound parents, got ${summary.subdagParents}`);
+  // Permanent live-plan invariant: no Done or Verified macro/sub-node may carry a stale owner pill.
+  for (const n of g.nodes) {
+    if (n.state === "done" || n.state === "verified") {
+      assert.equal(n.owner, "", `stale owner on ${n.state} node ${n.id}`);
+    }
+    for (const sn of n.subnodes) {
+      if (sn.state === "done" || sn.state === "verified") {
+        assert.equal(sn.owner, "", `stale owner on ${sn.state} sub-node ${n.id}/${sn.id}`);
+      }
+    }
+  }
 
-  const l = d3dagLayout({
+  // 1. Flat uniform layout (legacy aspect check).
+  const flat = d3dagLayout({
     nodes: g.nodes.map((n) => ({ id: n.id, w: 236, h: 68 })),
     edges: g.nodes.flatMap((n) => n.needs.map((need): [string, string] => [need, n.id])),
   });
-  const aspect = l.w / l.h;
-  assert.ok(aspect >= 0.4 && aspect <= 0.65, `expected balanced aspect ratio, got ${aspect.toFixed(3)}`);
-  const bs = Object.entries(l.boxes);
+  const flatAspect = flat.w / flat.h;
+  assert.ok(flatAspect >= 0.4 && flatAspect <= 0.65, `expected balanced flat aspect ratio, got ${flatAspect.toFixed(3)}`);
+
+  // 2. Full compound layout with nested sub-DAGs and Russian-doll bands.
+  const compound = d3dagLayout({
+    nodes: g.nodes.map((n) => ({
+      id: n.id,
+      w: n.subnodes.length > 0 ? 340 : 320,
+      h: 112,
+      group: n.doll,
+      headerH: 92,
+      subdag: n.subnodes.length > 0
+        ? {
+            nodes: n.subnodes.map((sn) => ({ id: sn.id, w: 136, h: 50 })),
+            edges: n.subedges.map((e): [string, string] => [e.from, e.to]),
+          }
+        : undefined,
+    })),
+    edges: g.nodes.flatMap((n) => n.needs.map((need): [string, string] => [need, n.id])),
+  });
+
+  // Zero macro-box overlaps.
+  const bs = Object.entries(compound.boxes);
   for (let i = 0; i < bs.length; i++) {
     for (let j = i + 1; j < bs.length; j++) {
       const [ia, a] = bs[i], [ib, b] = bs[j];
-      const hitX = Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 1;
-      const hitY = Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 1;
-      assert.ok(!(hitX && hitY), `overlapping boxes: ${ia} and ${ib}`);
+      const hitX = Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 0.5;
+      const hitY = Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 0.5;
+      assert.ok(!(hitX && hitY), `overlapping macro boxes: ${ia} and ${ib}`);
     }
+  }
+
+  // Zero sub-node overlaps and zero parent-box clipping.
+  assert.ok(compound.sublayouts, "expected sublayouts on compound layout");
+  assert.equal(Object.keys(compound.sublayouts!).length, summary.subdagParents);
+  for (const [pid, sl] of Object.entries(compound.sublayouts!)) {
+    const parentBox = compound.boxes[pid];
+    assert.ok(parentBox, `missing parent box ${pid}`);
+    assert.ok(sl.w + 2 * sl.padX <= parentBox.w + 0.5, `sub-viewport wider than parent ${pid}`);
+    assert.ok(sl.headerH + sl.padTop + sl.h + sl.padBot <= parentBox.h + 0.5, `sub-viewport taller than parent ${pid}`);
+    const sbs = Object.entries(sl.boxes);
+    for (let i = 0; i < sbs.length; i++) {
+      const [sa, a] = sbs[i];
+      assert.ok(a.x - a.w / 2 >= 0 && a.x + a.w / 2 <= sl.w, `${pid}/${sa} escapes viewport x`);
+      assert.ok(a.y - a.h / 2 >= 0 && a.y + a.h / 2 <= sl.h, `${pid}/${sa} escapes viewport y`);
+      for (let j = i + 1; j < sbs.length; j++) {
+        const [sb, b] = sbs[j];
+        const hitX = Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 0.5;
+        const hitY = Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 0.5;
+        assert.ok(!(hitX && hitY), `overlapping sub-nodes in ${pid}: ${sa} and ${sb}`);
+      }
+    }
+  }
+
+  // Zero Russian-doll band overlaps and zero macro boxes crossing band boundaries or headers.
+  assert.ok(compound.bands && compound.bands.length === 10, `expected 10 bands, got ${compound.bands?.length}`);
+  for (let i = 1; i < compound.bands!.length; i++) {
+    const prev = compound.bands![i - 1], cur = compound.bands![i];
+    assert.ok(prev.y + prev.h < cur.y, `band overlap between ${prev.id} and ${cur.id}`);
+  }
+  const bandById = new Map(compound.bands!.map((b) => [b.id, b]));
+  for (const n of g.nodes) {
+    const b = compound.boxes[n.id];
+    const band = bandById.get(n.doll)!;
+    assert.ok(b.y - b.h / 2 >= band.y + band.headerH, `${n.id} overlaps band header ${band.id}`);
+    assert.ok(b.y + b.h / 2 <= band.y + band.h, `${n.id} escapes band bottom ${band.id}`);
   }
 
   const clientTs = readFileSync(new URL("./client.ts", import.meta.url), "utf8");
   const js = stripTypeScriptTypes(clientTs);
   assert.ok(js.includes("function render("));
+  assert.ok(js.includes("function showSubDetail("));
+  assert.ok(js.includes("Sub-DAGs: On"));
   // Verify valid JS syntax by compiling with Function constructor (does not execute).
   new Function(js);
 });

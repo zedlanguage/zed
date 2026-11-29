@@ -1,0 +1,295 @@
+//! C-ABI (`extern "C"`) runtime entrypoints for context lifecycle, RC, stack guard,
+//! and UTF-8 rope strings (see [`crate::abi_objects`] for tuples, arrays, atoms, and closures).
+
+use crate::heap::RtError;
+use crate::stack::RtContext;
+use crate::word::{Word, builtin_atom};
+
+pub use crate::abi_objects::{
+    zed_rt_array_get, zed_rt_array_new, zed_rt_array_set_reuse, zed_rt_atom_payload_get,
+    zed_rt_atom_payload_new, zed_rt_atom_payload_tag, zed_rt_closure_arity, zed_rt_closure_capture,
+    zed_rt_closure_fn_ptr, zed_rt_closure_new, zed_rt_tuple_get, zed_rt_tuple_len,
+    zed_rt_tuple_new, zed_rt_tuple_set_reuse,
+};
+
+pub(crate) fn error_atom(err: &RtError) -> Word {
+    let id = match err {
+        RtError::NotHeapPtr { .. } | RtError::TagMismatch { .. } | RtError::RefCount { .. } => {
+            builtin_atom::TYPE_MISMATCH
+        }
+        RtError::OutOfBounds { .. } => builtin_atom::OUT_OF_BOUNDS,
+        RtError::InvalidUtf8 { .. } => builtin_atom::INVALID_UTF8,
+        RtError::OutOfMemory { .. } => builtin_atom::ALLOC_FAILED,
+    };
+    Word::atom(id)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "converting non-null C-ABI *mut RtContext into exclusive &mut RtContext for call duration"
+)]
+pub(crate) unsafe fn ctx_mut<'a>(ctx: *mut RtContext) -> Option<&'a mut RtContext> {
+    // SAFETY: Caller guarantees `ctx` was created by `zed_rt_ctx_new`, has not
+    // been freed, and is not aliased concurrently on another thread.
+    unsafe { ctx.as_mut() }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "converting non-null C-ABI *const RtContext into shared &RtContext for call duration"
+)]
+pub(crate) unsafe fn ctx_ref<'a>(ctx: *const RtContext) -> Option<&'a RtContext> {
+    // SAFETY: Caller guarantees `ctx` was created by `zed_rt_ctx_new` and remains live.
+    unsafe { ctx.as_ref() }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "borrowing C-ABI (ptr, len) slice argument after null, alignment, and size checks"
+)]
+pub(crate) unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    let bytes = len.checked_mul(std::mem::size_of::<T>())?;
+    if ptr.is_null() || !ptr.is_aligned() || bytes > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: Caller passed a non-null aligned pointer to `len` initialized `T` values
+    // whose total byte span fits within `isize::MAX`.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Allocates a new [`RtContext`] with the given recursion depth limit.
+#[expect(
+    unsafe_code,
+    reason = "exporting unmangled C-ABI symbol for Cranelift JIT/AOT linkage"
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_rt_ctx_new(stack_limit: u32) -> *mut RtContext {
+    Box::into_raw(Box::new(RtContext::new(stack_limit)))
+}
+
+/// Frees an [`RtContext`] created by [`zed_rt_ctx_new`] (no-op if null).
+///
+/// # Safety
+/// `ctx` must be either null or a live pointer returned by [`zed_rt_ctx_new`]
+/// that is freed at most once and not concurrently accessed.
+#[expect(
+    unsafe_code,
+    reason = "reclaiming heap-allocated RtContext owned by C-ABI caller"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_ctx_free(ctx: *mut RtContext) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was returned by `zed_rt_ctx_new` and is freed at most once.
+        let _ = unsafe { Box::from_raw(ctx) };
+    }
+}
+
+/// Returns the number of live RC heap objects in `ctx` (`0` if `ctx` is null).
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI entrypoint inspecting RtContext")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_live_objects(ctx: *const RtContext) -> u64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's validity precondition.
+    unsafe { ctx_ref(ctx) }.map_or(0, |c| c.heap.live_objects())
+}
+
+/// Returns the cumulative Perceus in-place reuse count in `ctx` (`0` if null).
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI entrypoint inspecting RtContext")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_total_reuses(ctx: *const RtContext) -> u64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's validity precondition.
+    unsafe { ctx_ref(ctx) }.map_or(0, |c| c.heap.stats().total_reuses)
+}
+
+/// Increments the reference count of `word` (no-op for scalars or null `ctx`).
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer, and
+/// `word` must be either a scalar or a live heap word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI RC retain entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_inc_rc(ctx: *mut RtContext, word: Word) {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    if let Some(c) = unsafe { ctx_mut(ctx) } {
+        let _ = c.heap.inc_rc(word);
+    }
+}
+
+/// Decrements the reference count of `word`, iteratively freeing when zero.
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer, and
+/// `word` must be either a scalar or a live heap word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI RC release entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_dec_rc(ctx: *mut RtContext, word: Word) {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    if let Some(c) = unsafe { ctx_mut(ctx) } {
+        let _ = c.heap.dec_rc(word);
+    }
+}
+
+/// Returns `1` iff `word` is a uniquely-owned heap object (`refcount == 1`), else `0`.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI Perceus uniqueness check entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_is_unique(ctx: *const RtContext, word: Word) -> u8 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    u8::from(unsafe { ctx_ref(ctx) }.is_some_and(|c| c.heap.is_unique(word)))
+}
+
+/// Enters one guarded stack frame, returning `Word::unit()` on success or `#stackOverflow`.
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI stack guard enter entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_stack_enter(ctx: *mut RtContext) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.stack.enter() {
+        Ok(()) => Word::unit(),
+        Err(atom) => atom,
+    }
+}
+
+/// Leaves one guarded stack frame (no-op if `ctx` is null).
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI stack guard leave entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_stack_leave(ctx: *mut RtContext) {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    if let Some(c) = unsafe { ctx_mut(ctx) } {
+        c.stack.leave();
+    }
+}
+
+/// Allocates a UTF-8 rope leaf from `(ptr, len)`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; when `len > 0`, `ptr` must point
+/// to `len` readable bytes.
+#[expect(unsafe_code, reason = "C-ABI UTF-8 string constructor")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_new(ctx: *mut RtContext, ptr: *const u8, len: usize) -> Word {
+    // SAFETY: `ctx` and `(ptr, len)` satisfy C-ABI caller preconditions.
+    let (Some(c), Some(bytes)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.alloc_rope_utf8(bytes) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Concatenates two UTF-8 ropes into a balanced immutable rope.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `left` and `right` must be live
+/// words belonging to `ctx`.
+#[expect(unsafe_code, reason = "C-ABI rope concatenation entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_concat(ctx: *mut RtContext, left: Word, right: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_concat(left, right) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Returns the byte length of a rope as non-negative `i64`, or `-1` on error.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI rope byte length query")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_byte_len(ctx: *const RtContext, word: Word) -> i64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap
+        .rope_byte_len(word)
+        .ok()
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or(-1)
+}
+
+/// Returns the Unicode scalar (`char`) length of a rope as non-negative `i64`, or `-1` on error.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI rope char length query")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_char_len(ctx: *const RtContext, word: Word) -> i64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap
+        .rope_char_len(word)
+        .ok()
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or(-1)
+}
+
+/// Returns byte `idx` of a rope in `0..=255`, or `-1` if out of bounds or invalid.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI rope byte indexing entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_byte_at(ctx: *const RtContext, word: Word, idx: usize) -> i32 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap.rope_byte_at(word, idx as u64).map_or(-1, i32::from)
+}
+
+/// Splits a rope at `byte_idx`, returning a 2-tuple `(left, right)` or error atom.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI rope split entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_split(
+    ctx: *mut RtContext,
+    word: Word,
+    byte_idx: usize,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_split_byte(word, byte_idx as u64) {
+        Ok((left, right)) => {
+            let tup = c.heap.alloc_tuple(&[left, right]);
+            let _ = c.heap.dec_rc(left);
+            let _ = c.heap.dec_rc(right);
+            match tup {
+                Ok(w) => w,
+                Err(ref err) => error_atom(err),
+            }
+        }
+        Err(ref err) => error_atom(err),
+    }
+}

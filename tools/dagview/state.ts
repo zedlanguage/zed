@@ -11,6 +11,33 @@ export interface PlanRow {
   files?: string[];
 }
 
+export interface SubPlanRow {
+  parent: string;
+  id: string;
+  title: string;
+  needs: string[];
+  files: string[];
+}
+
+export interface ViewSubNode {
+  parent: string;
+  id: string;
+  title: string;
+  cleanTitle: string;
+  short: string;
+  owner: string;
+  files: string[];
+  needs: string[];
+  dependents: string[];
+  state: NodeState;
+  ready: boolean;
+}
+
+export interface SubEdge {
+  from: string;
+  to: string;
+}
+
 export interface LogEntry {
   at: number;
   time: string;
@@ -75,9 +102,10 @@ export interface Sub {
 }
 
 // Waiting and blocked nodes are never ready. A blocked node waits on an explicit
-// blocker or author question; verifying nodes are under review or awaiting wave landing;
+// blocker or author question; verifying nodes are currently under active review;
+// verified nodes passed review and are queued for batched wave commit;
 // a dropped item is no node at all.
-export type NodeState = "unstarted" | "active" | "verifying" | "done" | "waiting" | "blocked";
+export type NodeState = "unstarted" | "active" | "verifying" | "verified" | "done" | "waiting" | "blocked";
 
 export interface ViewNode {
   id: string;
@@ -108,6 +136,8 @@ export interface ViewNode {
   logLines: number;
   lastTests: string;
   subs: Sub[];
+  subnodes: ViewSubNode[];
+  subedges: SubEdge[];
   note: string;
   questions: string[]; // the unanswered author questions that hold it
 }
@@ -117,6 +147,7 @@ export interface DollSummary {
   name: string;
   total: number;
   done: number;
+  verified: number;
   verifying: number;
   active: number;
   ready: number;
@@ -126,12 +157,16 @@ export interface DollSummary {
 export interface GraphSummary {
   total: number;
   done: number;
+  verified: number;
   verifying: number;
   active: number;
   ready: number;
   waiting: number;
   deferred: number;
   blocked: number;
+  subdagParents: number;
+  subnodeTotal: number;
+  subnodeDone: number;
   wave: string;
   dolls: DollSummary[];
 }
@@ -159,12 +194,13 @@ export function parseTitleStatus(title: string): {
   owner: string;
   clean: string;
 } {
-  const m = /^(Done|Verifying|Active|Blocked|Waiting|Deferred)(?:\s*\[([^\]]+)\])?:\s*(.*)$/.exec(title);
+  const m = /^(Done|Verified|Verifying|Active|Blocked|Waiting|Deferred)(?:\s*\[([^\]]+)\])?:\s*(.*)$/.exec(title);
   if (m) {
     const kind = m[1];
     const owner = (m[2] ?? "").trim();
     const clean = m[3].trim();
-    if (kind === "Done") return { state: "done", owner, clean };
+    if (kind === "Done") return { state: "done", owner: "", clean };
+    if (kind === "Verified") return { state: "verified", owner: "", clean };
     if (kind === "Verifying") return { state: "verifying", owner, clean };
     if (kind === "Active") return { state: "active", owner, clean };
     if (kind === "Blocked") return { state: "blocked", owner, clean };
@@ -182,10 +218,17 @@ export function parseWaveHint(markdown: string): string {
 }
 
 export function summarizeGraph(nodes: ViewNode[], waveHint = ""): GraphSummary {
-  let done = 0, verifying = 0, active = 0, ready = 0, waiting = 0, deferred = 0, blocked = 0;
+  let done = 0, verified = 0, verifying = 0, active = 0, ready = 0, waiting = 0, deferred = 0, blocked = 0;
+  let subdagParents = 0, subnodeTotal = 0, subnodeDone = 0;
   const dollMap = new Map<string, DollSummary>();
   for (const n of nodes) {
+    if (n.subnodes.length > 0) {
+      subdagParents++;
+      subnodeTotal += n.subnodes.length;
+      for (const sn of n.subnodes) if (sn.state === "done") subnodeDone++;
+    }
     if (n.state === "done") done++;
+    else if (n.state === "verified") verified++;
     else if (n.state === "verifying") verifying++;
     else if (n.state === "active") active++;
     else if (n.state === "blocked") blocked++;
@@ -201,6 +244,7 @@ export function summarizeGraph(nodes: ViewNode[], waveHint = ""): GraphSummary {
           name: DOLL_NAMES[n.doll] ?? n.doll,
           total: 0,
           done: 0,
+          verified: 0,
           verifying: 0,
           active: 0,
           ready: 0,
@@ -210,6 +254,7 @@ export function summarizeGraph(nodes: ViewNode[], waveHint = ""): GraphSummary {
       }
       d.total++;
       if (n.state === "done") d.done++;
+      else if (n.state === "verified") d.verified++;
       else if (n.state === "verifying") d.verifying++;
       else if (n.state === "active") d.active++;
       else if (n.state === "blocked") d.blocked++;
@@ -221,10 +266,25 @@ export function summarizeGraph(nodes: ViewNode[], waveHint = ""): GraphSummary {
   );
   let wave = waveHint;
   if (!wave) {
-    const liveDoll = dolls.find((d) => d.active > 0 || d.verifying > 0 || d.ready > 0);
+    const liveDoll = dolls.find((d) => d.active > 0 || d.verifying > 0 || d.verified > 0 || d.ready > 0);
     wave = liveDoll ? `${liveDoll.id} (${liveDoll.name})` : "";
   }
-  return { total: nodes.length, done, verifying, active, ready, waiting, deferred, blocked, wave, dolls };
+  return {
+    total: nodes.length,
+    done,
+    verified,
+    verifying,
+    active,
+    ready,
+    waiting,
+    deferred,
+    blocked,
+    subdagParents,
+    subnodeTotal,
+    subnodeDone,
+    wave,
+    dolls,
+  };
 }
 
 // A row splits at each `|` not written `\|`, as zed-tools' table.rs splits it (the plan tool's
@@ -261,6 +321,39 @@ export function parsePlan(markdown: string): PlanRow[] {
       size: p[n - 5].trim(),
       hard: p[n - 4].trim() === "yes",
       needs: needs === "none" || needs === "" ? [] : needs.split(/,\s*/),
+      files,
+    });
+  }
+  return rows;
+}
+
+export function parseSubPlan(markdown: string): SubPlanRow[] {
+  const lines = markdown.split("\n");
+  const start = lines.findIndex((l) => l.startsWith("## Module sub-DAGs"));
+  if (start < 0) return [];
+  const rows: SubPlanRow[] = [];
+  for (let i = start + 1; i < lines.length && !lines[i].startsWith("## "); i++) {
+    const line = lines[i];
+    if (!line.startsWith("|")) continue;
+    const p = line.split(/(?<!\\)\|/);
+    const n = p.length;
+    if (n < 7) continue;
+    const parent = p[1].trim();
+    const id = p[2].trim();
+    if (parent === "" || id === "" || parent === "Parent" || /^-+$/.test(parent)) continue;
+    const rawNeeds = p[n - 3].trim();
+    const rawFiles = p[n - 2].trim();
+    const files = rawFiles === ""
+      ? []
+      : rawFiles
+          .split(",")
+          .map((s) => s.trim().replaceAll("`", ""))
+          .filter((s) => s !== "");
+    rows.push({
+      parent,
+      id,
+      title: p.slice(3, n - 3).join("|").trim().replaceAll("\\|", "|"),
+      needs: rawNeeds === "none" || rawNeeds === "" ? [] : rawNeeds.split(/,\s*/).filter((s) => s !== ""),
       files,
     });
   }
@@ -463,6 +556,7 @@ function ledgerTime(started: string | undefined, fallbackDay: string): number | 
 
 export interface Inputs {
   plan: PlanRow[];
+  subplan?: SubPlanRow[];
   log: LogEntry[];
   ledger: LedgerEntry[];
   onOrigin: (commit: string) => boolean;
@@ -810,10 +904,107 @@ export function buildGraph(inp: Inputs): BoardState {
       logLines: lines.length,
       lastTests,
       subs: [...subs.values()],
+      subnodes: [],
+      subedges: [],
       note,
       questions: held.get(r.id) ?? [],
     };
   });
+
+  // Validate and attach intra-parent module sub-DAGs.
+  const subByParent = new Map<string, SubPlanRow[]>();
+  const seenSub = new Set<string>();
+  for (const sub of inp.subplan ?? []) {
+    if (!nodeIds.has(sub.parent)) {
+      problems.push(`SUBDAG UNKNOWN PARENT: ${sub.parent}/${sub.id} references unknown parent ${sub.parent}`);
+      continue;
+    }
+    const key = `${sub.parent}\0${sub.id}`;
+    if (seenSub.has(key)) {
+      problems.push(`SUBDAG DUPLICATE ID: ${sub.parent}/${sub.id}`);
+      continue;
+    }
+    seenSub.add(key);
+    let list = subByParent.get(sub.parent);
+    if (!list) subByParent.set(sub.parent, (list = []));
+    list.push(sub);
+  }
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  for (const [parentId, list] of subByParent) {
+    const parentNode = nodeMap.get(parentId)!;
+    const subIds = new Set(list.map((s) => s.id));
+    const subState = new Map<string, NodeState>();
+    const subMeta = new Map<string, ReturnType<typeof parseTitleStatus>>();
+    const subDependents = new Map<string, string[]>();
+    const subedges: SubEdge[] = [];
+    for (const s of list) {
+      const meta = parseTitleStatus(s.title);
+      subMeta.set(s.id, meta);
+      subState.set(s.id, meta.state ?? "unstarted");
+    }
+    for (const s of list) {
+      for (const need of s.needs) {
+        if (need === s.id) {
+          problems.push(`SUBDAG CYCLE (${parentId}): ${s.id} -> ${s.id}`);
+          continue;
+        }
+        if (!subIds.has(need)) {
+          problems.push(`SUBDAG UNKNOWN NEED (${parentId}): ${s.id} needs unknown sub-node ${need}`);
+          continue;
+        }
+        let deps = subDependents.get(need);
+        if (!deps) subDependents.set(need, (deps = []));
+        deps.push(s.id);
+        subedges.push({ from: need, to: s.id });
+      }
+    }
+    const localShape = shapeProblems(list.map((s) => ({
+      id: s.id,
+      needs: s.needs.filter((need) => need !== s.id && subIds.has(need)),
+    })));
+    for (const p of localShape) problems.push(`SUBDAG (${parentId}) ${p}`);
+    parentNode.subnodes = list.map((s): ViewSubNode => {
+      const meta = subMeta.get(s.id)!;
+      const st = subState.get(s.id)!;
+      const validNeeds = s.needs.filter((need) => need !== s.id && subIds.has(need));
+      if (st === "done") {
+        for (const need of validNeeds) {
+          if (subState.get(need) !== "done") {
+            problems.push(`SUBDAG DONE BEFORE NEED (${parentId}): ${s.id} is Done but ${need} is not Done`);
+          }
+        }
+      }
+      if (st === "verified") {
+        for (const need of validNeeds) {
+          const ns = subState.get(need);
+          if (ns !== "done" && ns !== "verified") {
+            problems.push(`SUBDAG VERIFIED BEFORE NEED (${parentId}): ${s.id} is Verified but ${need} is ${ns}`);
+          }
+        }
+      }
+      if (parentNode.state === "done" && st !== "done") {
+        problems.push(`SUBDAG INCOMPLETE IN DONE PARENT (${parentId}): ${s.id} is ${st} while parent ${parentId} is Done`);
+      }
+      if (parentNode.state === "verified" && st !== "done" && st !== "verified") {
+        problems.push(`SUBDAG INCOMPLETE IN VERIFIED PARENT (${parentId}): ${s.id} is ${st} while parent ${parentId} is Verified`);
+      }
+      return {
+        parent: parentId,
+        id: s.id,
+        title: s.title,
+        cleanTitle: meta.clean,
+        short: shortLabel(s.title),
+        owner: meta.owner,
+        files: s.files,
+        needs: validNeeds,
+        dependents: subDependents.get(s.id) ?? [],
+        state: st,
+        ready: st === "unstarted" && validNeeds.every((need) => subState.get(need) === "done"),
+      };
+    });
+    parentNode.subedges = subedges;
+  }
+
   const listed = [...new Set([...inp.plan.map((r) => r.id), ...ledger.keys()])];
   const droppedIds = listed.filter((id) => !outside(id) && dropped(id));
   return { nodes, problems: [...new Set(problems)], dropped: droppedIds, outside: listed.filter(outside) };

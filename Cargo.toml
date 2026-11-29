@@ -7,6 +7,7 @@ members = [
     "crates/zed-hash",
     "crates/zed-num",
     "crates/zed-diag",
+    "crates/zed-ds",
     # Layer 1: syntax, small 7-generator kernel, exact refinement domains
     "crates/zed-syntax",
     "crates/zed-kernel",
@@ -47,6 +48,7 @@ zed-intern = { path = "crates/zed-intern" }
 zed-hash = { path = "crates/zed-hash" }
 zed-num = { path = "crates/zed-num" }
 zed-diag = { path = "crates/zed-diag" }
+zed-ds = { path = "crates/zed-ds" }
 # Internal Layer 1
 zed-syntax = { path = "crates/zed-syntax" }
 zed-kernel = { path = "crates/zed-kernel" }
