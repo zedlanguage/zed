@@ -957,10 +957,12 @@ fn a_lambda_whose_uses_the_bound_does_not_allow_is_an_error() {
             "the lambda is `(x: U) -> bool for U in int | f32 | f64 | rat | bool | String`, \
              not `(x: T) -> T for T in int | f64`: it is passed where a function of that type is expected, and its own type does not fit that one. [(x) -> x < x]",
         ),
-        // `a` and `b` take different carriers, so `a + b` is no sum of one carrier.
+        // `a` and `b` take different carriers, so `a + b` is no sum of one carrier. The
+        // lambda's variable is `V`, since the message writes `T` and `U` for the variables
+        // `two` declares.
         (
             "y = two(g: (a, b) -> a + b);\n",
-            "the lambda is `(a: T, b: T) -> T for T in int | f32 | f64 | rat`, \
+            "the lambda is `(a: V, b: V) -> V for V in int | f32 | f64 | rat`, \
              not `(a: T, b: U) -> T for T in int | f64, U in int`: it is passed where a function of that type is expected, and its own type does not fit that one. [(a, b) -> a + b]",
         ),
         // `b` and the result have one type at each call, a variable; it is named `U`, since

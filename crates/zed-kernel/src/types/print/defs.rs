@@ -103,9 +103,7 @@ pub const WRITTEN: char = ':';
 /// name for it, before any [`WRITTEN`]: `b3.54` is the variable the checker names `T`, its
 /// bytes in hexadecimal, so that the name is no word of the text. A text of a
 /// message after another that named the same checker's name gives it the same name
-/// (`name_all_vars`). A second one may follow, then the first need the signature has on the
-/// variable, `b3.54.14-19-0` (the need's span and its index in the needs), by which a later
-/// text names the variable of that function alike even where the checker's name differs.
+/// (`name_all_vars`).
 pub const CHECKER: char = '.';
 /// Opens a mention ([`mention`]): a variable of a type closed before it in the text, written
 /// by the name [`name_vars`] gives it there. Noncharacters, as the marks above are: U+FDD0 to
@@ -341,10 +339,6 @@ pub fn name_vars(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool) {
 struct Given {
     /// The name given to each bounded variable, by the checker's name of it ([`CHECKER`]).
     checker: HashMap<String, String>,
-    /// The name given to each bounded variable, by the first need its signature has on it
-    /// ([`CHECKER`], the second part): the checker's name tells one function's variables
-    /// apart, and this tells apart two functions whose variables the checker names alike.
-    at: HashMap<String, String>,
     /// Every name given to a bounded variable.
     bounded: HashSet<String>,
 }
@@ -376,22 +370,6 @@ struct Given {
 /// number in an unbounded mark is a root in the one signature printed (`Scope::root` in
 /// zedc-types), so it cannot tell whether two texts print the same unbounded variable, and the
 /// two cases cannot be told apart by it.
-///
-/// The checker's name alone does not tell two functions apart. In `b = { "a" -> (y -> y + 1),
-/// "b" -> (y -> y * 2) }` shown, the headline prints `b`'s type with the two functions'
-/// variables both named `T` by the checker, so the second is `U` there; the notes then print
-/// each function's own type with the checker's names `$0` and `$1`, which no earlier text gave
-/// a name, and each took `T`: two variables `T` in one message, one of them `U` in the
-/// headline (`batch_and_single_file_checking_agree` of l01_29_diagnostics, PRINT-headline-note-
-/// same-name). So a bounded variable's mark also carries the first need its signature has on
-/// it, by the need's span and its index in the needs ([`CHECKER`]), and a variable whose need
-/// an earlier text named is given that name first. Why this picks out the same variable: a
-/// need's span is the use in the body that made it, and a copy of the signature, settled or
-/// renamed, keeps its needs in their order (`Sig::needs` in zedc-types); two variables of one
-/// signature have two first needs, of two indices, since a need is on one variable; two
-/// functions with one first need at one span and index are copies of one function, which the
-/// checker's name already named alike. A variable no need is on keeps the checker's name
-/// alone, as before. Cost: one more lookup and one more entry per bounded variable.
 fn name_vars_given(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool, given: &mut Given) {
     if !out[from..].contains([VARS, MENTION]) {
         return;
@@ -446,16 +424,9 @@ fn name_vars_given(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool, 
                                     None => (k, None),
                                 };
                                 let checker = k_id.split_once(CHECKER).map(|(_, c)| c);
-                                let (checker, at) = match checker.map(|c| c.split_once(CHECKER)) {
-                                    Some(Some((c, at))) => (Some(c), Some(at)),
-                                    _ => (checker, None),
-                                };
-                                let free = |g: &&String| {
-                                    !used.contains(*g) && !written.contains(g.as_str())
-                                };
                                 let again =
-                                    at.and_then(|a| given.at.get(a)).filter(free).or_else(|| {
-                                        checker.and_then(|c| given.checker.get(c)).filter(free)
+                                    checker.and_then(|c| given.checker.get(c)).filter(|g| {
+                                        !used.contains(*g) && !written.contains(g.as_str())
                                     });
                                 let unbounded = k_id.bytes().all(|b| b.is_ascii_digit());
                                 let name = match (wrote, again) {
@@ -473,9 +444,6 @@ fn name_vars_given(out: &mut String, from: usize, taken: &dyn Fn(&str) -> bool, 
                                 if let Some(c) = checker {
                                     (given.checker.entry(c.to_string()))
                                         .or_insert_with(|| name.clone());
-                                }
-                                if let Some(a) = at {
-                                    (given.at.entry(a.to_string())).or_insert_with(|| name.clone());
                                 }
                                 if !unbounded {
                                     gave.push(name.clone());

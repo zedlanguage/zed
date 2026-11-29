@@ -25021,17 +25021,13 @@ impl Scope {
     /// members of a union ([`Ty::write_vars`]) or as a union alone ([`put_name`]), and
     /// [`write_text`] encloses a text that holds one in [`defs::VARS`]. Cost: one string of
     /// the length of the name.
-    fn mark(
-        &mut self,
-        want: Option<Arc<str>>,
-        checker: Option<(&str, Option<(Span, usize)>)>,
-    ) -> Arc<str> {
+    fn mark(&mut self, want: Option<Arc<str>>, checker: Option<&str>) -> Arc<str> {
         let mut mark = String::new();
         mark.push(defs::VAR);
         mark.push('b');
         mark.push_str(&self.next_mark.to_string());
         self.next_mark += 1;
-        if let Some((c, first_use)) = checker {
+        if let Some(c) = checker {
             // In hexadecimal, so that no word of the text is the checker's name: the words of
             // a message are the names a fresh name skips (`defs::name_all_vars`), and a word
             // of digits is no name of `T`, `U`, … (`fresh_name`).
@@ -25039,10 +25035,6 @@ impl Scope {
             mark.push(defs::CHECKER);
             for b in c.bytes() {
                 write!(mark, "{b:02x}").expect("a String takes every write");
-            }
-            if let Some((at, i)) = first_use {
-                write!(mark, "{}{}-{}-{i}", defs::CHECKER, at.start, at.end)
-                    .expect("a String takes every write");
             }
         }
         if let Some(name) = want {
@@ -25090,19 +25082,6 @@ impl Scope {
     /// clause, as written. Cost: one lookup per own variable, as the rest of the opening.
     fn open(&mut self, sig: &Sig, hoisted: bool) -> Vec<(Arc<str>, u8)> {
         let mut out = Vec::new();
-        // The first need on each bounded variable, by its place in the body and its index in
-        // the needs, which [`Scope::mark`] puts in the variable's mark so that a later text of
-        // the message names the same function's variable alike (`defs::name_vars_given`, row
-        // PRINT-headline-note-same-name). Cost: one pass over the needs, only for a signature
-        // that bounds a variable.
-        let mut first_use: HashMap<&Arc<str>, (Span, usize)> = HashMap::new();
-        if !sig.bounds.is_empty() {
-            for (i, need) in sig.needs.as_slice().iter().enumerate() {
-                if let Some(v) = need.on.as_var().filter(|v| sig.bounds.contains_key(*v)) {
-                    first_use.entry(v).or_insert((need.span, i));
-                }
-            }
-        }
         for (v, &m) in &sig.bounds {
             if m & OTHER != 0 {
                 let slot = self.kept_slot(v, hoisted);
@@ -25116,7 +25095,7 @@ impl Scope {
             let taken =
                 |name: &str| printed.contains(name) || union.is_some_and(|u| u.contains(name));
             let want = self.written_name(v, sig.named).filter(|w| !taken(w));
-            let name = self.mark(want, Some((&**v, first_use.get(v).copied())));
+            let name = self.mark(want, Some(&**v));
             self.names
                 .entry(v.clone())
                 .or_default()
