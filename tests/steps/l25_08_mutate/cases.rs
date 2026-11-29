@@ -216,6 +216,38 @@ fn a_literal_argument_keeps_the_neighbors_its_parameter_holds() {
     }
 }
 
+/// Plan row MUTATE-literal-range-sites: a literal inside an argument that is more than the
+/// literal, `g(254 + 1)` with `g` taking a `u8`, keeps no neighbor, since `g(254 + 2)` is a
+/// program the checker rejects; by position and by name. The operator between them is still
+/// mutated. At an `int` parameter both
+/// neighbors of each literal are kept.
+#[test]
+fn a_literal_inside_an_argument_to_a_narrow_parameter_has_no_neighbor() {
+    let narrow = [
+        ("g(positional x: u8) = x;", "g(254 + 1)"),
+        ("g(x: u8) = x;", "g(x: 254 + 1)"),
+    ];
+    for (g, call) in narrow {
+        let text = format!("{g}\nf(positional a: int) = a + {call} test {{ 0 -> 255 }}\n");
+        let found = pairs(&text);
+        assert!(
+            found.iter().all(|(was, _)| was != "254" && was != "1"),
+            "{text}: {found:?}"
+        );
+        assert!(
+            found.contains(&("+".to_string(), "-".to_string())),
+            "{text}: {found:?}"
+        );
+    }
+    let text =
+        "g(positional x: int) = x;\nf(positional a: int) = a + g(254 + 1) test { 0 -> 255 }\n";
+    let found = pairs(text);
+    for pair in [("254", "253"), ("254", "255"), ("1", "0"), ("1", "2")] {
+        let pair = (pair.0.to_string(), pair.1.to_string());
+        assert!(found.contains(&pair), "{text}: {found:?}");
+    }
+}
+
 /// Plan row TESTS-L25.8-neighbors: the `==` to `!=` mutant, and the `!=` to `==` one, are
 /// detected by a table whose row the comparison decides.
 #[test]

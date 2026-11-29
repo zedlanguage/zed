@@ -68,6 +68,12 @@ fn raise(n: usize) -> String {
 /// sum of every `x_i` when `all`), and the sum of the `w_i` read at the end: the walk binds
 /// each `w_i` in the scope of the link above it and reads its summary over the inputs there.
 fn reads(n: usize, all: bool) -> String {
+    reads_tested(n, all, false)
+}
+
+/// [`reads`], with each `w_i` tested `w_i >= 0` when `tested`, a test the products decide,
+/// since `y >= 1` and `x_i >= 0` (item ST-walk-bound-test).
+fn reads_tested(n: usize, all: bool, tested: bool) -> String {
     let params: Vec<String> = (0..n).map(|i| format!("x{i}: int")).collect();
     let y = match all {
         true => (0..n)
@@ -87,6 +93,10 @@ fn reads(n: usize, all: bool) -> String {
     for i in 1..n {
         open += &format!("if x{i} >= x{} + 1 {{ w{i} = y + x{i}; ", i - 1);
         close = format!("}} else {{ 0 }} {close}");
+        if tested {
+            open += &format!("if w{i} >= 0 {{ ");
+            close = format!("}} else {{ 0 }} {close}");
+        }
     }
     let sum: Vec<String> = (1..n).map(|i| format!("w{i}")).collect();
     program(
@@ -150,6 +160,31 @@ fn names_bound_under_a_chain_match_the_solver() {
     for n in [2, 4, 8] {
         same_as_the_solver(&format!("one input, n = {n}"), &reads(n, false));
         same_as_the_solver(&format!("n inputs, n = {n}"), &reads(n, true));
+    }
+}
+
+#[test]
+fn a_test_the_products_decide_on_a_bound_name_keeps_the_chain_on_paths() {
+    // `w_i >= 0` reads `w_i = y + x_i`, a name bound to a summary over other names, which no
+    // path holds; the products decide it (`y >= 1`, `x_i >= 0`), so it is admitted with no
+    // conjunct and the links below it stay on paths (`Scope::admit_decided`). Taken
+    // by the solver, it moved the relation off the paths' mark and every later link went to
+    // the solver too, so the chain with the tests was admitted less often than without them.
+    for n in [2, 4, 8] {
+        let plain = same_as_the_solver(&format!("one input, n = {n}"), &reads(n, false));
+        let tested = same_as_the_solver(
+            &format!("one input, tested, n = {n}"),
+            &reads_tested(n, false, true),
+        );
+        // Each of the n - 1 tests `w_i >= 0` is admitted, and no link below it is lost.
+        assert!(
+            tested >= plain + (n as u64 - 1),
+            "n = {n}: {tested} tests admitted with `w_i >= 0`, {plain} without"
+        );
+        same_as_the_solver(
+            &format!("n inputs, tested, n = {n}"),
+            &reads_tested(n, true, true),
+        );
     }
 }
 
