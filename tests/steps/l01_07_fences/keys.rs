@@ -92,7 +92,7 @@ fn a_line_added_above_a_fence_changes_no_expected_output() {
     assert_eq!(marks_by_key(&after), marks_by_key(&before));
     assert_eq!(
         marks_by_key(&before),
-        "DESIGN.md [sec:second] 1: ✗ [1] variants []"
+        "design [sec:second] 1: ✗ [1] variants []"
     );
 }
 

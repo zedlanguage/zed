@@ -392,16 +392,17 @@ pub fn report(spec: &Spec, only: &str, list: bool, out: &mut String) -> Outcome 
     undef += desugar(&spec.design, &spec.syntactic, out)?;
     let mut bad = lint + undef;
     let before_fences = bad;
-    let mut rings: BTreeMap<(String, usize), u32> = BTreeMap::new();
+    // Kept in document order, with each fence's file and line as messages print it.
+    let mut rings: BTreeMap<(String, usize), (String, u32)> = BTreeMap::new();
     let mut docs = Vec::new();
     for f in spec.all_fences()? {
-        let site = format!("{}:{}", f.file, f.line);
+        let site = f.at.clone();
         if !only.is_empty() && site != only {
             continue;
         }
         match fence(spec, &site, &f.text, &mut docs, &mut bad, out) {
             Fenced::Ring(k) => {
-                rings.insert((f.file, f.line), k);
+                rings.insert((f.file, f.line), (site, k));
             }
             Fenced::Failed => {}
         }
@@ -411,7 +412,7 @@ pub fn report(spec: &Spec, only: &str, list: bool, out: &mut String) -> Outcome 
         bad += 1;
     }
     let mut hist: BTreeMap<u32, usize> = BTreeMap::new();
-    for &k in rings.values() {
+    for &(_, k) in rings.values() {
         *hist.entry(k).or_default() += 1;
     }
     let histogram: Vec<String> = hist.iter().map(|(k, n)| format!("{k}: {n}")).collect();
@@ -423,8 +424,8 @@ pub fn report(spec: &Spec, only: &str, list: bool, out: &mut String) -> Outcome 
         histogram.join(", ")
     );
     if list {
-        for ((file, line), k) in &rings {
-            say!(out, "{file} {line} L{k}");
+        for (site, k) in rings.values() {
+            say!(out, "{site} L{k}");
         }
     }
     say!(out, "RESULT: {}", if bad == 0 { "OK" } else { "FAIL" });

@@ -41,7 +41,7 @@ pub fn serial_tables(design: &str) -> String {
 pub fn kernel_rules(design: &str) -> Result<Vec<String>, String> {
     let kernel = design
         .split_once("\n# (sec:kernel)")
-        .ok_or("DESIGN.md has no section sec:kernel")?
+        .ok_or("the design has no section sec:kernel")?
         .1;
     let kernel = kernel.split_once("\n# (").map_or(kernel, |(k, _)| k);
     let mut words = BTreeSet::from(["Boom".to_string()]);
@@ -106,7 +106,7 @@ pub fn prelude_laws(design: &str, page: &str) -> Result<(), String> {
     let step = design
         .lines()
         .find(|l| l.starts_with("L15.7. "))
-        .ok_or("DESIGN.md has no step L15.7")?;
+        .ok_or("the design has no step L15.7")?;
     let built = named_after(step, "the prelude laws ").ok_or("step L15.7 names no prelude laws")?;
     if built != PRELUDE {
         return Err(format!(
@@ -127,13 +127,13 @@ pub fn prelude_laws(design: &str, page: &str) -> Result<(), String> {
     let states = design
         .lines()
         .find_map(|l| l.split_once("The prelude also states ").map(|(_, r)| r))
-        .ok_or("DESIGN.md does not state the prelude laws")?;
+        .ok_or("the design does not state the prelude laws")?;
     let states = states.split_once(". ").map_or(states, |(s, _)| s);
     if let Some(name) = PRELUDE
         .iter()
         .find(|n| !states.contains(&format!("`{n}`")) && !states.contains(&format!("law {n}(")))
     {
-        return Err(format!("DESIGN.md does not state `{name}`"));
+        return Err(format!("the design does not state `{name}`"));
     }
     let written = page
         .lines()
@@ -143,7 +143,7 @@ pub fn prelude_laws(design: &str, page: &str) -> Result<(), String> {
         .0;
     if !states.contains(&format!("`{written}`")) {
         return Err(format!(
-            "DESIGN.md states `allIntro` otherwise than the mathlib study: `{written}`"
+            "the design states `allIntro` otherwise than the mathlib study: `{written}`"
         ));
     }
     Ok(())
@@ -261,7 +261,7 @@ fn bullet(design: &str) -> Result<&str, String> {
     const HEAD: &str = "\n- **Build modes.**";
     let start = design
         .find(HEAD)
-        .ok_or("DESIGN.md has no bullet \"Build modes\"")?
+        .ok_or("the design has no bullet \"Build modes\"")?
         + 1;
     let end = design[start + HEAD.len()..]
         .find("\n- **")
@@ -397,7 +397,7 @@ pub fn build_modes(design: &str) -> Result<(), String> {
     let undefined = undefined_builds(design)?;
     if !undefined.is_empty() {
         return Err(format!(
-            "DESIGN.md names builds the bullet does not define: {undefined:?}"
+            "the design names builds the bullet does not define: {undefined:?}"
         ));
     }
     Ok(())

@@ -2,13 +2,15 @@
 //!
 //! An alternative is needed when the program stops parsing, or parses to a different tree, with
 //! that alternative removed from the grammar. Every alternative is tried this way, so the list
-//! is exact for the parser of DESIGN.md sec:grammar rather than a guess from token shapes. The
-//! defined words come from the layer checker (`layer -v`).
+//! is exact for the parser of the design's sec:grammar rather than a guess from token shapes.
+//! The defined words come from the layer checker (`layer -v`).
 //!
-//! `audit SPEC_DIR PROGRAM.zed [--checklist DESIGN.md]` prints one line per needed alternative,
+//! `audit SPEC_DIR PROGRAM.zed [--checklist DESIGN]` prints one line per needed alternative,
 //! `L<layer> <rule>#<index> <grammar text>`, then the words, then the highest layer met. With
-//! `--checklist` it compares the table of the checklist's Part A (in DESIGN.md, step M0.8, from
-//! the line `**Part A: …**` to the next line that starts with `**` or `#`) with that list:
+//! `--checklist` it compares the table of the checklist's Part A (in the design, step M0.8, from
+//! the line `**Part A: …**` to the next line that starts with `**` or `#`) with that list.
+//! DESIGN is the design's directory or a single Markdown file; Part A is read from the first
+//! file of it that has a line starting `**Part A`, and lines are numbered in that file:
 //! each row is a layer, its second column the needed alternatives (as `Rule#i`, in backticks)
 //! and its third the needed words (in backticks). It names every needed entry the table does
 //! not list, and every listed entry the program does not need (a rule or alternative the
@@ -23,10 +25,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use zedc::parse::{Grammar, TOP, split_line};
 
+use crate::document::{Document, Part};
 use crate::layer::{WordTable, program_units, report, shown_name};
 use crate::spec::Spec;
 use crate::syntax::{Tokens, Tree, lex, parse};
-use crate::text::{base_name, elided, prefix, read_text, repr, strip};
+use crate::text::{elided, prefix, read_text, repr, strip};
 use crate::{Outcome, arg, say};
 
 /// The grammar text of each alternative of the grammar `text`, by rule and index.
@@ -53,7 +56,7 @@ fn changes(g: &Grammar, spec: &Spec, units: &[(Tokens, Tree)]) -> bool {
 
 /// Runs the tool.
 pub fn run(args: &[String], out: &mut String) -> Outcome {
-    let usage = "audit SPEC_DIR PROGRAM.zed [--checklist DESIGN.md]";
+    let usage = "audit SPEC_DIR PROGRAM.zed [--checklist DESIGN]";
     let spec = Spec::open(arg(args, 0, usage)?)?;
     let program = arg(args, 1, usage)?;
     let main = std::path::absolute(program)
@@ -122,14 +125,10 @@ pub fn run(args: &[String], out: &mut String) -> Outcome {
             .collect(),
     };
     let table = WordTable::read(&spec.design)?;
-    compare(
-        &spec,
-        &table,
-        &needs,
-        base_name(checklist),
-        &read_text(checklist)?,
-        out,
-    )
+    let doc = Document::read(checklist)?;
+    let has_part_a = |p: &&Part| p.file.lines().any(|l| l.starts_with("**Part A"));
+    let part = doc.parts.iter().find(has_part_a).unwrap_or(&doc.parts[0]);
+    compare(&spec, &table, &needs, &part.path, &part.file, out)
 }
 
 /// What a program needs, as the audit found it.
@@ -283,7 +282,7 @@ fn read_row<'a>(
     }
 }
 
-/// The table of Part A of the checklist `text` (DESIGN.md step M0.8), or `None` if it has no
+/// The table of Part A of the checklist `text` (the design's step M0.8), or `None` if it has no
 /// Part A. Part A runs from the line that starts with `**Part A` to the next line that starts
 /// with `**` or `#`. Every line of it that holds a bar `|` is a line of the table: first a
 /// header row, then a row of dashes, then the rows `| L<k> | <alternatives> | <words> |`, where
@@ -521,7 +520,7 @@ pub fn compare(
     for (word, places) in &list.words {
         if !needs.words.contains_key(*word) {
             let why = match table.layer_of(word) {
-                None => "the table of defined words in DESIGN.md does not list it".to_string(),
+                None => "the table of defined words in the design does not list it".to_string(),
                 Some(k) => format!(
                     "the table of defined words lists it at L{k}, but {} does not use it",
                     needs.program

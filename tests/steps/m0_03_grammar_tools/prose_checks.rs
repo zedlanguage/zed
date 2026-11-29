@@ -51,7 +51,7 @@ fn the_kernel_rules_are_the_generators_and_every_t_rule_the_spec_names() {
     );
     assert_eq!(
         kernel_rules("no kernel\n"),
-        Err("DESIGN.md has no section sec:kernel".to_string())
+        Err("the design has no section sec:kernel".to_string())
     );
 }
 
@@ -72,7 +72,7 @@ fn each_way_the_prelude_laws_disagree_is_named() {
     assert_eq!(prelude_laws(&by_law, page), Ok(()));
 
     let cases: [(String, &str, &str); 7] = [
-        (states.to_string(), page, "DESIGN.md has no step L15.7"),
+        (states.to_string(), page, "the design has no step L15.7"),
         (
             format!("L15.7. Build nothing.\n{states}"),
             page,
@@ -96,12 +96,12 @@ fn each_way_the_prelude_laws_disagree_is_named() {
         (
             step.clone(),
             page,
-            "DESIGN.md does not state the prelude laws",
+            "the design does not state the prelude laws",
         ),
         (
             good.replace("states `anyIntro`, ", "states "),
             page,
-            "DESIGN.md does not state `anyIntro`",
+            "the design does not state `anyIntro`",
         ),
     ];
     for (design, page, want) in cases {

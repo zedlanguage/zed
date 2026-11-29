@@ -57,18 +57,21 @@ last_run() { readlink -f "$logs/latest"; }
 # `tools/test_run_tests.sh trace` checks only the spec reads --trace names (MERGE-spec-reads-map),
 # in a log directory of its own, as a separate piece: the selection checks take most of 60 s at
 # load 80, and these run l01_06 three times and l01_03 once (10 s at load 75, 2026-11-17). l01_06's
-# program test reads DESIGN.md and EXAMPLES.md in place, the spec found beside the checkout or
+# program test reads the design and EXAMPLES.md in place, the spec found beside the checkout or
 # through ZED_SPEC_DIR, absolute or relative to tests/; the l01_03 lexer tests read no spec file.
+# The design is design/README.md and its modules since the spec split it (2026-11-29), and the
+# single file DESIGN.md in a checkout from before; the check names the first as both, sorted in
+# the C locale, since other locales place a lower-case name differently.
 if [ "$part" = trace ]; then
   logs=$logs-trace
   spec_reads() {
-    command grep -a -h '^spec:' "$1"/*.reads | sort -u | tr '\n' ' '
+    command grep -a -h '^spec:' "$1"/*.reads | LC_ALL=C sort -u | tr '\n' ' '
   }
   spec=$ZED_SPEC_DIR
   d=$(pwd)
   while [ -z "$spec" ] && [ "$d" != / ]; do
     d=$(dirname "$d")
-    [ -f "$d/zed/DESIGN.md" ] && spec=${d%/}/zed
+    { [ -f "$d/zed/design/README.md" ] || [ -f "$d/zed/DESIGN.md" ]; } && spec=${d%/}/zed
   done
   for how in beside absolute relative; do
     case $how in
@@ -77,8 +80,10 @@ if [ "$part" = trace ]; then
       relative) env=(env "ZED_SPEC_DIR=$(realpath --relative-to=tests "$spec")") ;;
     esac
     "${env[@]}" tools/run_tests.sh --logs "$logs" --only '^l01_06_lexer_tokens$' --trace "$logs/trace-$how" >/dev/null
-    check "--trace names the spec's files l01_06 reads, the spec $how" "spec:DESIGN.md spec:EXAMPLES.md " \
-      "$(spec_reads "$logs/trace-$how" | command grep -a -o -E 'spec:(DESIGN|EXAMPLES)\.md ' | tr -d '\n')"
+    check "--trace names the spec's files l01_06 reads, the spec $how" \
+      "spec:EXAMPLES.md spec:design/README.md " \
+      "$(spec_reads "$logs/trace-$how" | command grep -a -o -E 'spec:(design/README|DESIGN|EXAMPLES)\.md ' |
+        sed 's|^spec:DESIGN\.md |spec:design/README.md |' | LC_ALL=C sort | tr -d '\n')"
   done
   run --only '^l01_03_' --trace "$logs/trace-none" >/dev/null
   check "--trace names no spec file for l01_03" "" "$(spec_reads "$logs/trace-none")"

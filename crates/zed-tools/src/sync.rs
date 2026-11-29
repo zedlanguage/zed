@@ -31,7 +31,7 @@ pub fn spec_dir(args: &[String], var: Option<String>) -> Result<String, String> 
     }
 }
 
-/// The checks of the spec's prose on the text `design` of DESIGN.md, with `page` the text of
+/// The checks of the spec's prose on the text `design` of the design, with `page` the text of
 /// `docs/mathlib-study.md`: what each checks, and its failure if it fails.
 pub fn prose_checks(design: &str, page: &str) -> Vec<(&'static str, Result<(), String>)> {
     vec![
@@ -44,7 +44,7 @@ pub fn prose_checks(design: &str, page: &str) -> Vec<(&'static str, Result<(), S
 /// Runs the tool.
 pub fn run(args: &[String], out: &mut String) -> Outcome {
     let dir = spec_dir(args, std::env::var(VAR).ok())?;
-    let design = read_text(&format!("{dir}/DESIGN.md"))?;
+    let design = crate::document::Document::read(&crate::document::design_path(&dir))?.text;
     let page = read_text(&format!("{}/docs/mathlib-study.md", impl_root()))?;
     let mut checks_ok = true;
     for (what, result) in prose_checks(&design, &page) {

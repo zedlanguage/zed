@@ -177,7 +177,7 @@ fn each_way_a_fence_fails_is_named_and_a_high_fence_gets_its_ring() {
     );
     // Every fence that parses is listed last with its ring, as asked by the third argument.
     assert!(
-        reports[4].starts_with("DESIGN.md ") && reports[4].ends_with(" L2"),
+        reports[4].starts_with("DESIGN.md:") && reports[4].ends_with(" L2"),
         "{out}"
     );
     assert!(

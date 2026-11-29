@@ -725,7 +725,7 @@ pub fn run(args: &[String], out: &mut String) -> Outcome {
         let docs = [spec.design.clone(), format!("{}/EXAMPLES.md", spec.root)];
         for doc in docs {
             for f in zed_fences(&doc)? {
-                programs.push((format!("{}:{}", f.file, f.line), elided(&f.text)));
+                programs.push((f.at, elided(&f.text)));
             }
         }
         for f in zed_files(&format!("{}/zed", impl_root()))? {

@@ -118,7 +118,8 @@ fn the_spec_reads_the_fences_of_design_then_of_examples() {
     assert_eq!(
         all,
         [
-            ("DESIGN.md".to_string(), "x = 1;".to_string()),
+            // The single file of a spec from before the split is named as the design.
+            ("design".to_string(), "x = 1;".to_string()),
             ("EXAMPLES.md".to_string(), "y = 2;".to_string()),
         ]
     );

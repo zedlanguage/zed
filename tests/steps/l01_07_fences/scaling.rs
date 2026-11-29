@@ -34,7 +34,7 @@ pub(super) fn extracts_its_marks_and_label(doc: &str, n: usize) {
 pub(super) fn variants_with_their_fences(n: usize) -> (Vec<DocFence>, Vec<Variant>) {
     let fences: Vec<DocFence> = (0..n)
         .map(|i| DocFence {
-            key: format!("DESIGN.md [sec:grammar] {i}"),
+            key: format!("design [sec:grammar] {i}"),
             at: format!("DESIGN.md:{}", 5 * i + 1),
             layer: 1,
             ring: 1,
@@ -62,7 +62,7 @@ pub(super) fn one_long_variant(n: usize) -> (Vec<DocFence>, Vec<Variant>) {
     let lines: String = (0..n).map(|i| format!("a{i} = {i};\n")).collect();
     let of = "// b = x;   // \u{2717} no x";
     let fence = DocFence {
-        key: "DESIGN.md [sec:grammar] 1".into(),
+        key: "design [sec:grammar] 1".into(),
         at: "DESIGN.md:1".into(),
         layer: 1,
         ring: 1,

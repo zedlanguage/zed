@@ -252,12 +252,15 @@ change; these moved:
 | l01_38_presburger | l01_38_omega_test | completeness, decide_sat, disj_groups, extend, front_cost, live3, model, model_keys, names, omega, one_scope, preimage, probe, projection_oracle, q1_local, repair, scaling, stages, tight |
 | l01_39_reduced_product | l01_39_scope_relations | deep_condition, disjoint, families, holes, lazy, linked, nests, path_check, seed_edges, two_disjunctions, xst |
 
-**The design document's fences.** From step L1.7 on, every `zed` fence of DESIGN.md and
+**The design document's fences.** From step L1.7 on, every `zed` fence of the design and
 EXAMPLES.md is a test. The spec repository is private and this one is public, so no text of
-the spec is kept here: the tests that need it read DESIGN.md and EXAMPLES.md in place, under
-the cargo feature `spec` of `zed-tests` (`tests/src/spec.rs`). `$ZED_SPEC_DIR` names the spec
-directory; without it, the first ancestor directory holding `zed/DESIGN.md` is used, which for
-a checkout beside the spec repository is `../zed`. `tools/run_tests.sh` always enables the
+the spec is kept here: the tests that need it read the design and EXAMPLES.md in place, under
+the cargo feature `spec` of `zed-tests` (`tests/src/spec.rs`). The design is the spec's
+directory `design/`, its modules read as one text in the order of `design/README.md`
+(`zed_tools::document`); a checkout from before the split, with the single file DESIGN.md, is
+read as that file. `$ZED_SPEC_DIR` names the spec directory; without it, the first ancestor
+directory holding `zed/design/README.md` or `zed/DESIGN.md` is used, which for a checkout beside
+the spec repository is `../zed`. `tools/run_tests.sh` always enables the
 feature, and a test run with the feature on and no spec fails, naming the paths it tried. A
 build without the feature compiles and runs every test that does not read the spec. The
 fences are laid out by `zed_tests::fences` with the spec's own parsers (`zed_tools::spec`),
@@ -265,8 +268,8 @@ and the variant fixtures of commented ✗ lines stay in `zed/fences/variants/`.
 
 The three grammars, `lexical.peg`, `syntax.peg` and `notation.peg`, live only in
 `zed/grammar/` (`zedc-syntax` embeds `syntax.peg` with `include_str!`); DESIGN.md sec:grammar
-points to them. A change to the syntax edits DESIGN.md's prose and these files together. The
-desugaring rules and the table of words are read from DESIGN.md in place. The hand-run command
+points to them. A change to the syntax edits the design's prose and these files together. The
+desugaring rules and the table of words are read from the design in place. The hand-run command
 `cargo run -p zed-tools --bin sync -- <spec dir>` writes nothing: it runs the checks that need
 the spec's prose (the kernel grammar's rule names, the prelude laws and the build-mode table)
 and `cite`'s check that each `sec:` this repository cites exists, and exits nonzero when one

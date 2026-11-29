@@ -41,7 +41,10 @@ pub const PLAN: &str = "docs/plan_dag.md";
 /// Checks the citations of `SPEC_DIR/DESIGN.md` and of the files git tracks here.
 pub fn run(args: &[String], out: &mut String) -> Outcome {
     let spec = arg(args, 0, "cite SPEC_DIR")?;
-    let design = crate::text::read_text(&format!("{spec}/DESIGN.md"))?;
+    // The design is checked as its files, so a message names the module and its line; the
+    // labels and steps are those of the whole design.
+    let doc = crate::document::Document::read(&crate::document::design_path(spec))?;
+    let design = doc.text.clone();
     let root = impl_root();
     let listed = Command::new("git")
         .args(["-C", &root, "ls-files", "-z"])
@@ -54,7 +57,8 @@ pub fn run(args: &[String], out: &mut String) -> Outcome {
         ));
     }
     let paths = String::from_utf8(listed.stdout).map_err(|e| format!("git ls-files: {e}"))?;
-    let mut files = vec![("DESIGN.md".to_string(), design.clone())];
+    let mut files: Vec<(String, String)> =
+        doc.parts.into_iter().map(|p| (p.path, p.file)).collect();
     for path in paths.split('\0').filter(|p| !p.is_empty()) {
         // A file deleted in the working tree and not yet committed has nothing to cite, and a
         // file that is not UTF-8 is not text.
@@ -108,7 +112,7 @@ pub fn check_citations(design: &str, files: &[(String, String)], out: &mut Strin
                 if !labels.contains(label) {
                     say!(
                         out,
-                        "{path}:{}: sec:{label} is not a label in DESIGN.md",
+                        "{path}:{}: sec:{label} is not a label in the design",
                         n + 1
                     );
                     ok = false;
@@ -119,7 +123,7 @@ pub fn check_citations(design: &str, files: &[(String, String)], out: &mut Strin
             }
             for step in cited_steps(citing_part(line)) {
                 if !steps.contains(step) {
-                    say!(out, "{path}:{}: {step} is not a step in DESIGN.md", n + 1);
+                    say!(out, "{path}:{}: {step} is not a step in the design", n + 1);
                     ok = false;
                 }
             }

@@ -157,7 +157,7 @@ fn a_missing_spec_is_reported_with_its_path() {
     assert!(
         outcome
             .expect_err("no spec")
-            .contains("/no/such/spec/DESIGN.md")
+            .contains("/no/such/spec/design")
     );
 }
 
@@ -284,6 +284,31 @@ fn audit_names_what_a_program_needs_and_fails_when_the_checklist_lacks_it() {
     assert!(outcome.expect_err("no program").contains("usage"));
 }
 
+#[test]
+fn audit_reads_part_a_from_the_module_of_a_design_directory_and_names_its_lines() {
+    let dir = spec_dir("audit_dir", &design(""), "");
+    let program = dir.write("p.zed", LENGTHS);
+    std::fs::create_dir_all(dir.at("d/a")).expect("making the design directory");
+    dir.write(
+        "d/README.md",
+        "# Design\n\n<!-- design index -->\n\n| [a/one.md](a/one.md) | One |\n\
+         | [a/two.md](a/two.md) | Two |\n",
+    );
+    dir.write("d/a/one.md", "<!-- Header: 2 lines -->\n\nText.\n");
+    // Line 7 of the module is a row the audit cannot read: its layer is not `L<number>`.
+    dir.write(
+        "d/a/two.md",
+        "<!-- Header: 2 lines -->\n\n**Part A: needs.**\n\n| Layer | Alternatives | Words |\n\
+         |---|---|---|\n| Lx | — | — |\n",
+    );
+    let (outcome, out) = tool(
+        audit::run,
+        &[&dir.root(), &program, "--checklist", &dir.at("d")],
+    );
+    assert_eq!(outcome, Ok(false), "{out}");
+    assert!(out.contains("line 7 of d/a/two.md cannot be read"), "{out}");
+}
+
 /// A program of two functions that needs the word `len` of the test spec's table.
 const LENGTHS: &str =
     "// layer L3\ndouble(x: int) -> int = x * 2;\nsize(x: [int]) -> int = len(x);\n";
@@ -389,7 +414,7 @@ fn audit_fails_on_a_listed_entry_the_grammar_or_the_table_no_longer_has() {
             primary - 1
         ),
         "  `String`, in the row L1 of Part A of CHECKLIST.md, is not needed: the table of defined \
-         words in DESIGN.md does not list it."
+         words in the design does not list it."
             .to_string(),
         "  `sorted`, in the row L3 of Part A of CHECKLIST.md, is not needed: the table of defined words \
          lists it at L3, but p.zed does not use it."
@@ -792,13 +817,14 @@ fn fence_layers_lays_out_each_fence_of_a_document() {
             )
         })
         .collect();
+    // The single file of a spec from before the split is named as the design it was, `design`.
     assert_eq!(
         got,
         [
-            ("DESIGN.md", "sec:units", 1, at[0], false),
-            ("DESIGN.md", "sec:units", 2, at[1], false),
-            ("DESIGN.md", "sec:memory", 1, at[2], false),
-            ("DESIGN.md", "sec:memory", 2, at[3], true),
+            ("design", "sec:units", 1, at[0], false),
+            ("design", "sec:units", 2, at[1], false),
+            ("design", "sec:memory", 1, at[2], false),
+            ("design", "sec:memory", 2, at[3], true),
         ]
     );
     // DOUBLE parses at ring 1 and uses no word of the table; the label gives L4; `sorted`, at
@@ -873,7 +899,7 @@ fn progress_marks_the_steps_the_status_table_marks_done() {
 #[test]
 fn progress_refuses_a_design_with_no_plan() {
     let why = progress::render("# Nothing\n", "", None).expect_err("no plan");
-    assert_eq!(why, "DESIGN.md has no section sec:steps");
+    assert_eq!(why, "the design has no section sec:steps");
 }
 
 /// A nest of `depth` parentheses in a function body.

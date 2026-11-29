@@ -7,7 +7,7 @@
 //! ```text
 //! the parse ring   lowest ring at which every unit parses
 //! the table layer  highest layer of a defined word the program uses, read from the table
-//!                  "Defined words by layer" in DESIGN.md, with the word that sets it
+//!                  "Defined words by layer" in the design, with the word that sets it
 //! the label        the `// layer Lk` comment on the main file's first line
 //! enabled          max(parse ring, table layer, label)  (M0.4, condition 3)
 //! agree            enabled == label
@@ -107,9 +107,9 @@ impl WordTable {
         .min()
     }
 
-    /// Reads the table of the document at `design`.
+    /// Reads the table of the document at `design` ([`crate::document::Document::read`]).
     pub fn read(design: &str) -> Result<WordTable, String> {
-        let text = read_text(design)?;
+        let text = crate::document::Document::read(design)?.text;
         let mut lines = text
             .split('\n')
             .skip_while(|l| !l.starts_with("| Layer | Annotations | Facet words"));

@@ -2,31 +2,31 @@
 source: tests/steps/l01_07_fences/copies.rs
 expression: "tokens_by_key(&fences::design())"
 ---
-== DESIGN.md [sec:remap_law] 1 L8
+== design [sec:remap_law] 1 L8
   1 | src «as» ( sourceKeypathPattern ) «into» ( outputKeypathPattern -> leaf )
-== DESIGN.md [sec:remap_law] 2 L8
+== design [sec:remap_law] 2 L8
   1 | «as» ( k1 -> k2 -> v ) «into» ( k2 -> k1 -> v )
   2 | «as» ( k1 -> k2 -> v ) «into» ( ( k1 , k2 ) -> v )
   3 | «as» ( k -> v ) «into» ( k + 1₍10₎ -> v )
-== DESIGN.md [sec:remap_law] 3 L8
+== design [sec:remap_law] 3 L8
   1 | «as» ( k1 -> k2 -> v ) «into» ( k1 -> ( k2 , v ) -> v )
   2 | «as» ( k -> v ) «into» ( ( k , f ( k ) ) -> v )
-== DESIGN.md [sec:remap_law] 4 L8
+== design [sec:remap_law] 4 L8
   1 | «as» ( k1 -> k2 -> v ) «into» ( k1 -> k2 -> _ )
   3 | «as» ( k1 -> k2 -> v ) «into» ( k1 -> k2 )
-== DESIGN.md [sec:remap_law] 5 L8
+== design [sec:remap_law] 5 L8
   1 | «as» ( region -> day -> sku -> r ) «into» ( region -> day -> r )
-== DESIGN.md [sec:remap_law] 6 L8
+== design [sec:remap_law] 6 L8
   1 | «as» ( region -> day -> sku -> r ) «into» ( region -> day -> sku >< ( + ) -> r )
-== DESIGN.md [sec:remap_law] 7 L8
+== design [sec:remap_law] 7 L8
   1 | byScore = scores «into» ( «desc» score -> name -> score ) ;
-== DESIGN.md [sec:grouping] 1 L8
+== design [sec:grouping] 1 L8
   1 | byLower = words «into» ( w . lower -> i -> w ) ;
   3 | byId = users . rekey ( u -> u . id ) ;
-== DESIGN.md [sec:joins] 1 L8
+== design [sec:joins] 1 L8
   1 | matmul ( «positional» a : ( r -> c -> f64 ) , «positional» b : ( c -> k -> f64 ) ) =
   2 | ( a , b ) «into» ( r -> k -> c >< ( + ) -> a [ r ] [ c ] * b [ c ] [ k ] ) ;
-== DESIGN.md [sec:joins] 2 L8
+== design [sec:joins] 2 L8
   1 | r1 = ( a , b , c ) «into» ( a || b || c -> v ) ;
   2 | r2 = ( a , b , c ) «into» ( a && b && c -> v ) ;
   3 | r3 = ( a , b , c ) «into» ( a && ? b && ? c -> v ) ;
@@ -34,7 +34,7 @@ expression: "tokens_by_key(&fences::design())"
   5 | r5 = ( a , b , c ) «into» ( a && ? ( b && ? c ) -> v ) ;
   6 | ab = ( a , b ) «into» ( a || b -> v ) ;
   7 | r6 = ( ab , c ) «into» ( ab || c -> v ) ;
-== DESIGN.md [sec:generations] 1 L6
+== design [sec:generations] 1 L6
   1 | sim = «loop» {
   2 | «initial» pos = p0 ;
   3 | «initial» vel = v0 ;
@@ -42,29 +42,29 @@ expression: "tokens_by_key(&fences::design())"
   5 | vel' = vel + a ( pos ) * dt ;
   6 | «until» pos' . x > bound ;
   7 | } ;
-== DESIGN.md [sec:generations] 2 L6
+== design [sec:generations] 2 L6
   1 | x [ i «in» 0₍10₎ ..< warm ] = coldStart ( i ) ;
   2 | x [ i «in» warm ..< n ] = anneal ( x [ i - 1₍10₎ ] ) ;
-== DESIGN.md [sec:failure] 1 L3
+== design [sec:failure] 1 L3
   1 | ( «div» ) : ( ( int , int \ 0₍10₎ ) -> int ) & ( ( int , 0₍10₎ ) -> #divByZero )
-== DESIGN.md [sec:failure] 2 L7
+== design [sec:failure] 2 L7
   1 | «type» Signal = #sigabrt | #sigalrm | #sigbus | #sigfpe | #sighup | #sigill | #sigint | #sigkill | #sigpipe | #sigprof | #sigquit | #sigsegv | #sigsys | #sigterm | #sigtrap | #sigusr1 | #sigusr2 | #sigvtalrm | #sigxcpu | #sigxfsz | #otherSignal ( n : int [ 1₍10₎ .. ] , name : Utf8String | #none ) ;
-== DESIGN.md [sec:ports] 1 L7
+== design [sec:ports] 1 L7
   1 | «type» IoReason = #notFound | #notAFile | #notADirectory | #denied | #exists | #busy | #noSpace | #limit | #tooLarge | #badName | #notExecutable | #refused | #unreachable | #lost | #deviceError | #unsupported | #other ( code : int ) ;
-== DESIGN.md [sec:ports] 2 L7
+== design [sec:ports] 2 L7
   1 | main ( m : MainArgs ) {
   2 | fs = main :: files ;
   3 | made = fs :: dir [ str["out/logs"] ] <- #createParents ;
   4 | @after ( made ) fs [ str["out/logs/run.txt"] ] <- str["started"] ;
   5 | gone = fs :: dir [ str["tmp/cache"] ] <- #removeTree ;
   6 | }
-== DESIGN.md [sec:ports] 3 L7
+== design [sec:ports] 3 L7
   1 | main ( m : MainArgs ) {
   2 | fs = main :: files ;
   3 | gone = fs [ str["tmp/a.txt"] ] <- #delete ;
   4 | @after ( gone ) fs :: dir [ str["tmp"] ] <- #remove ;
   5 | }
-== DESIGN.md [sec:ports] 4 L7
+== design [sec:ports] 4 L7
   2 | main ( m : MainArgs ) -> int {
   3 | fs = main :: files ;
   4 | «match» fs [ str["in.txt"] ] {
@@ -87,7 +87,7 @@ expression: "tokens_by_key(&fences::design())"
  21 | } ,
  22 | }
  23 | }
-== DESIGN.md [sec:ports] 5 L1
+== design [sec:ports] 5 L1
   2 | main ( m : MainArgs ) {
   3 | m . stdout <- str["Hello, world!"] ;
   4 | }
@@ -95,7 +95,7 @@ expression: "tokens_by_key(&fences::design())"
   8 | m . stdout <- str["checked"] ;
   9 | «if» ( m . args [ 0₍10₎ ] «else» #outOfBounds -> str[] ) == str["fail"] { 1₍10₎ } «else» { 0₍10₎ }
  10 | }
-== DESIGN.md [sec:ports] 6 L12
+== design [sec:ports] 6 L12
   4 | @limits ( memory : 1₍10₎ «with» units ( str["GiB"] ) , cpu : 60₍10₎ «with» units ( str["s"] ) )
   5 | @timeout ( 5₍10₎ «with» units ( str["min"] ) )
   6 | main ( m : MainArgs ) {
@@ -107,12 +107,12 @@ expression: "tokens_by_key(&fences::design())"
  15 | b = 2₍10₎ ^ 64₍10₎ + 13₍10₎ ;
  16 | m . stdout <- String ( b ^ ( 2₍10₎ ^ 20₍10₎ ) ) ;
  17 | }
-== DESIGN.md [sec:ports] 7 L7
+== design [sec:ports] 7 L7
   3 | main ( m : MainArgs ) -> int «with» handles ( #sigint ) {
   4 | stopped = m . signals [ 0₍10₎ ] == #sigint ;
   5 | m . stdout <- «if» stopped { str["stopping"] } «else» { str[] } ;
   6 | }
-== DESIGN.md [sec:ports] 8 L7
+== design [sec:ports] 8 L7
   2 | main ( m : MainArgs ) -> int {
   3 | r = run ( [ str["git"] , str["status"] , str["--short"] ] ) ;
   4 | «match» r {
@@ -129,31 +129,31 @@ expression: "tokens_by_key(&fences::design())"
  18 | p . stdin <- m . stdin . map ( l -> l «else» ( #badEncoding | #ioError ) -> str[] ) ;
  19 | m . stdout <- p . stdout . map ( l -> l «else» ( #badEncoding | #ioError ) -> str[] ) ;
  20 | }
-== DESIGN.md [sec:ports] 9 L7
+== design [sec:ports] 9 L7
   2 | main ( m : MainArgs ) {
   3 | runs = m . args . map ( f -> run ( [ str["gzip"] , str["--keep"] , str["--"] , f ] , unconsumedStderr : #suppress ) . status ) ;
   4 | m . stdout <- runs . map ( s -> «match» s { #ok -> str["compressed"] , _ -> str["gzip failed"] } ) ;
   5 | }
-== DESIGN.md [sec:ports] 10 L3
+== design [sec:ports] 10 L3
   2 | main ( m : MainArgs ) -> int {
   3 | r = seededRandom ( seed : 42₍10₎ ) ;
   4 | m . stdout <- ( 0₍10₎ ..< 4₍10₎ ) . map ( i -> str[${r . below ( 6₍10₎ ) + 1₍10₎}] ) ;
   5 | 0₍10₎
   6 | }
-== DESIGN.md [sec:ports] 11 L7
+== design [sec:ports] 11 L7
   1 | @foreign ( str["c"] , str["random"] ) cRandom : ( ) -> i64 «with» commutes ( #interchangeable ) ;
   6 | main ( m : MainArgs ) -> int {
   7 | m . stdout <- ( 0₍10₎ ..< 4₍10₎ ) . map ( i -> str[${cRandom ( )}] ) ;
   8 | 0₍10₎
   9 | }
-== DESIGN.md [sec:ports] 12 L21
+== design [sec:ports] 12 L21
   1 | orders : Utf8String ->? { total : rat , note : Utf8String | #none }
   2 | «with» store ( postgres ( dbUrl , table : str["orders"] , schema : sql ( str["db/orders.sql"] ) ) ) ;
   3 | owed ( «positional» id : Utf8String ) -> rat = orders [ id ] ?. total «else» ( #ioError | #notFound ) -> 0r
   4 | «test» «with» orders = { str["7"] -> { total : 12r , note : #none } } { str["7"] -> 12r , str["8"] -> 0r }
   6 | late ( «positional» deadline : Instant ) -> bool = now ( ) . s > deadline . s
   7 | «test» «with» now = ( ) -> Instant ( s : 3600r ) { Instant ( s : 3599r ) -> «true» , Instant ( s : 3600r ) -> «false» }
-== DESIGN.md [sec:codecs] 1 L22
+== design [sec:codecs] 1 L22
   2 | «type» LossyCodec ( «positional» W , «positional» V ) = {
   3 | name : Utf8String ,
   4 | decode : ( Stream ( W | #badEncoding ( .. ) | #syntaxError ( .. ) | #parseError ( .. ) ) ) -> Stream ( V | #badEncoding ( .. ) | #syntaxError ( .. ) | #parseError ( .. ) ) ,
@@ -169,7 +169,7 @@ expression: "tokens_by_key(&fences::design())"
  18 | «import» Codec ( W , V ) ,
  19 | «law» canonical ( ws : Stream ( W ) , vs : Stream ( V ) ) = ( decode ( ws ) == vs ) . implies ( encode ( vs ) == ws ) ,
  20 | }
-== DESIGN.md [sec:codecs] 2 L22
+== design [sec:codecs] 2 L22
   1 | then ( «positional» a : Codec ( A , B ) , «positional» b : Codec ( B , C ) ) -> Codec ( A , C ) = {
   2 | name : b . name ,
   3 | decode : ws -> b . decode ( a . decode ( ws ) ) ,
@@ -182,22 +182,22 @@ expression: "tokens_by_key(&fences::design())"
  11 | == b . decode ( b . encode ( vs ) )
  12 | == vs
  13 | }
-== DESIGN.md [sec:codecs] 3 L7
+== design [sec:codecs] 3 L7
   2 | main ( m : MainArgs ) {
   3 | m . stdout <- str[${m . stdin :: bytes :: len}] ;
   4 | }
-== DESIGN.md [sec:codecs] 4 L20
+== design [sec:codecs] 4 L20
   3 | «struct» Event { name : Utf8String , at : int }
   5 | main ( m : MainArgs ) {
   6 | events = m . stdin :: bytes . via ( utf8Text ( ) . then ( json ( Event ) ) ) ;
   7 | m . stdout <- events . map ( e -> e . name «else» ( #badEncoding | #parseError | #ioError ) -> str["(a value that did not parse)"] ) ;
   8 | }
-== DESIGN.md [sec:codecs] 5 L10
+== design [sec:codecs] 5 L10
   2 | «type» Line = ( s : Utf8String where ! s . contains ( str["\n"] ) && ! s . contains ( str["\r"] ) ) ;
   3 | «type» RawLine = ( s : Utf8String where ! s . contains ( str["\n"] ) ) ;
   4 | «type» Lines = Stream ( Utf8String ) ;
   6 | textLines = utf8Text ( ) . then ( lines ( ) ) ;
-== DESIGN.md [sec:codecs] 6 L10
+== design [sec:codecs] 6 L10
   2 | shifted ( k : u8 ) -> CanonicalCodec ( u8 , u8 ) = {
   3 | name : str["shifted"] ,
   4 | decode : ws -> ws . map ( b -> ( b + 256₍10₎ - k ) «mod» 256₍10₎ ) ,
@@ -211,7 +211,7 @@ expression: "tokens_by_key(&fences::design())"
  15 | main ( m : MainArgs ) {
  17 | m . stdout <- m . stdin :: bytes . via ( shifted ( k : 13₍10₎ ) . then ( textLines ) ) . map ( l -> l «else» ( #badEncoding | #ioError ) -> str[] ) ;
  18 | }
-== DESIGN.md [sec:codecs] 7 L20
+== design [sec:codecs] 7 L20
   2 | @foreign «struct» Sample { t : u64 , value : f64 }
   3 | @foreign ( str["sensor"] , str["sensor_free"] ) @nonblocking freeSamples : ( p : Ptr ( [ Sample ] «with» length ( 1024₍10₎ ) ) ) -> #ok | #lost ;
   4 | @foreign ( str["sensor"] , str["sensor_read"] ) readSamples : ( count : i32 ) -> Ptr ( [ Sample ] «with» length ( 1024₍10₎ ) ) «with» release ( freeSamples ) ;
@@ -221,30 +221,30 @@ expression: "tokens_by_key(&fences::design())"
   9 | fs :: bytes [ str["samples.bin"] ] <- records ( Sample ) . encode ( samples ) ;
  10 | m . stdout <- str[${samples :: len} " samples written"] ;
  11 | }
-== DESIGN.md [sec:codecs] 8 L20
+== design [sec:codecs] 8 L20
   2 | main ( m : MainArgs ) {
   3 | back = ( main :: files :: bytes [ str["samples.bin"] ] «else» ( #ioError | #notFound ) -> [ ] ) . via ( records ( Sample ) ) ;
   4 | m . stdout <- str[${back :: len} " samples read"] ;
   5 | }
-== DESIGN.md [sec:type_language] 1 L7
+== design [sec:type_language] 1 L7
   2 | types = protobuf ( str["schema/orders.proto"] ) ;
   3 | «type» Order = types . Order ;
   4 | main ( m : MainArgs ) {
   5 | orders = m . stdin :: bytes . via ( types . delimited ( Order ) ) ;
   6 | m . stdout <- orders . map ( o -> str[${o . id} ": " ${o . note}] «else» ( #badEncoding | #ioError ) -> str["(a message that did not decode)"] ) ;
   7 | }
-== DESIGN.md [sec:level_names] 1 L3
+== design [sec:level_names] 1 L3
   2 | «type» Sales0 = Utf8String ->? [ Utf8String ->? int ] ;
-== DESIGN.md [sec:level_names] 2 L7
+== design [sec:level_names] 2 L7
   1 | «type» Sales = Utf8String ->? [ Utf8String ->? int ] «with» names ( str["region"] , str["day"] , str["sku"] , str["quantitySold"] ) ;
   2 | sales : Sales = { str["east"] -> [ { str["B7"] -> 5₍10₎ } ] , str["west"] -> [ { str["A12"] -> 3₍10₎ , str["B7"] -> 1₍10₎ } , { str["A12"] -> 2₍10₎ } ] } ;
-== DESIGN.md [sec:level_names] 3 L7
+== design [sec:level_names] 3 L7
   1 | lookupOr ( «positional» m : K ->? V «with» names ( str["key"] , str["value"] ) , «positional» k : K , «positional» d : V ) -> V = m [ k ] «else» #notFound -> d ;
   3 | stock : Utf8String ->? int «with» names ( str["sku"] , str["count"] ) = { str["A12"] -> 3₍10₎ } ;
   4 | n = lookupOr ( stock , str["B7"] , 0₍10₎ ) ;
   6 | daily : Utf8String ->? ( ( day : int ) ->? int ) «with» names ( str["store"] , str["_"] , str["sold"] ) = { str["s1"] -> { 1₍10₎ -> 4₍10₎ } } ;
   7 | s = lookupOr ( daily , str["s1"] , { 0₍10₎ -> 0₍10₎ } ) ;
-== DESIGN.md [sec:level_names] 4 L8
+== design [sec:level_names] 4 L8
   1 | relabel ( «positional» m : K ->? V ) -> K ->? V «with» names ( str["key"] , str["value"] ) = m ;
   3 | daily : Utf8String ->? ( ( day : int ) ->? int ) «with» names ( str["store"] , str["_"] , str["sold"] ) = { str["s1"] -> { 1₍10₎ -> 4₍10₎ , 2₍10₎ -> 6₍10₎ } , str["s2"] -> { 1₍10₎ -> 5₍10₎ } } ;
   4 | r = relabel ( daily ) ;
@@ -253,23 +253,23 @@ expression: "tokens_by_key(&fences::design())"
   8 | whole = r «into» ( key -> value ) ;
   9 | targets : ( day : int ) ->? int «with» names ( str["day"] , str["target"] ) = { 1₍10₎ -> 5₍10₎ , 2₍10₎ -> 5₍10₎ } ;
  10 | vs = ( r , targets ) «into» ( key -> day -> ( pair : ( sold , target ) ) ) ;
-== DESIGN.md [sec:level_names] 5 L8
+== design [sec:level_names] 5 L8
   1 | totals = sales «into» ( region -> day -> sku >< ( + ) -> quantitySold ) ;
   3 | labels : Utf8String ->? [ Utf8String ] «with» names ( str["sku"] , str["pos"] , str["label"] ) = { str["A12"] -> [ str["red"] , str["small"] ] } ;
   4 | joined = labels «into» ( sku -> pos >< ( ++ ) -> label ) ;
-== DESIGN.md [sec:level_names] 6 L8
+== design [sec:level_names] 6 L8
   1 | floof ( «positional» a : int , «positional» b : int ) -> int = a + b ;
   2 | f = sales «into» ( region -> day -> sku >< floof -> quantitySold ) ;
-== DESIGN.md [sec:level_names] 7 L8
+== design [sec:level_names] 7 L8
   1 | g = sales «into» ( region -> day -> sku >< ( ( a , b ) -> a + b ) -> quantitySold ) ;
   3 | «import» tools . stats ;
   4 | h = sales «into» ( region -> day -> sku >< stats . floof -> quantitySold ) ;
-== DESIGN.md [sec:level_names] 8 L8
+== design [sec:level_names] 8 L8
   1 | prices : ( sku : Utf8String ) ->? f64 «with» names ( str["sku"] , str["price"] ) = { str["A12"] -> 2.5f , str["B7"] -> 4.0f } ;
   2 | lines = ( sales , prices ) «into» ( region -> day -> sku -> ( line : ( quantitySold , price ) ) ) ;
-== DESIGN.md [sec:level_names] 9 L8
+== design [sec:level_names] 9 L8
   1 | a12 = sales [ sku : str["A12"] ] ;
-== DESIGN.md [sec:domains] 1 L10
+== design [sec:domains] 1 L10
   1 | count : int where count != 0₍10₎ = 5₍10₎ ;
   2 | half ( n : int where n «mod» 2₍10₎ == 0₍10₎ ) -> int = n «div» 2₍10₎ ;
   3 | clampTo ( lo : int , hi : int where hi >= lo , x : int ) -> ( r : int where r >= lo && r <= hi ) = «if» x < lo { lo } «else» { «if» x > hi { hi } «else» { x } } ;
@@ -281,18 +281,18 @@ expression: "tokens_by_key(&fences::design())"
   9 | «type» Code = ( n : int where n >= 0₍10₎ && n < 256₍10₎ ) | #none ;
  10 | recip : ( ( x : rat where x != 0r ) -> rat ) & ( ( x : rat where x == 0r ) -> #divByZero ) = x -> 1r / x ;
  11 | evenSquares : ( k : int [ 0₍10₎ ..< 10₍10₎ ] where k «mod» 2₍10₎ == 0₍10₎ ) -> int = { 0₍10₎ -> 0₍10₎ , 2₍10₎ -> 4₍10₎ , 4₍10₎ -> 16₍10₎ , 6₍10₎ -> 36₍10₎ , 8₍10₎ -> 64₍10₎ } ;
-== DESIGN.md [sec:constraints] 1 L10
+== design [sec:constraints] 1 L10
   1 | «type» Small = ( x : int where x * x < 100₍10₎ ) ;
   2 | «type» Even = ( n : int where n «mod» 2₍10₎ == 0₍10₎ ) ;
   3 | «type» Prime = ( p : int [ 2₍10₎ .. ] where isPrime ( p ) ) ;
   4 | «type» Short = ( s : Utf8String where s . len < 100₍10₎ ) ;
   5 | area ( a : int [ 1₍10₎ .. ] , b : int [ 1₍10₎ .. ] where a * b <= 99₍10₎ ) -> int = a * b ;
-== DESIGN.md [sec:constraints] 2 L6
+== design [sec:constraints] 2 L6
   1 | parityFromIntervals = Reduction ( of : parity , reads : [ intervals ] ,
   2 | reduce : ( e , s ) -> «if» s . of ( intervals ) . isPoint { «if» s . of ( intervals ) . lo «mod» 2₍10₎ == 0₍10₎ { #even } «else» { #odd } } «else» { e } ) ;
   3 | intervalsFromParity = Reduction ( of : intervals , reads : [ parity ] ,
   4 | reduce : ( e , s ) -> «if» s . of ( parity ) == #even { e . roundInwardToEven } «else» { e } ) ;
-== DESIGN.md [sec:constraints] 3 L6
+== design [sec:constraints] 3 L6
   1 | «type» Bound = int | Zir | #unbounded ;
   2 | «struct» Interval { min : Bound , max : Bound }
   3 | «struct» Congruence { modulus : int [ 0₍10₎ .. ] , residue : int }
@@ -307,12 +307,12 @@ expression: "tokens_by_key(&fences::design())"
  12 | relations : [ Zir ] ,
  13 | written : [ Zir ] ,
  14 | }
-== DESIGN.md [sec:units] 1 L2
+== design [sec:units] 1 L2
   2 | «struct» Money { «local» cents : int [ 0₍10₎ .. ] }
   3 | dollars ( «positional» d : int [ 0₍10₎ .. ] ) -> Money = Money ( cents : d * 100₍10₎ ) ;
   4 | add ( a : Money , b : Money ) -> Money = Money ( cents : a . cents + b . cents ) ;
   5 | show ( «positional» m : Money ) -> Utf8String = str[${m . cents «div» 100₍10₎} "." ${m . cents «mod» 100₍10₎}] ;
-== DESIGN.md [sec:units] 2 L2
+== design [sec:units] 2 L2
   2 | «import» money . { dollars , add , show , Money } ;
   3 | main ( m : MainArgs ) {
   4 | total = add ( a : dollars ( 3₍10₎ ) , b : dollars ( 4₍10₎ ) ) ;
@@ -320,16 +320,16 @@ expression: "tokens_by_key(&fences::design())"
   6 | m . stdout <- str[${total . cents}] ;
   7 | bad = Money ( cents : 5₍10₎ ) ;
   8 | }
-== DESIGN.md [sec:units] 3 L2
+== design [sec:units] 3 L2
   1 | «import» geometry . shapes ;
   2 | «import» geometry . shapes «as» g ;
   3 | «import» geometry . shapes . { area , Rect } ;
-== DESIGN.md [sec:units] 4 L7
+== design [sec:units] 4 L7
   2 | stopwords = buildFile ( str["data/stopwords.txt"] ) . via ( utf8Text ( ) . then ( lines ( ) ) ) ;
   3 | main ( m : MainArgs ) {
   4 | m . stdout <- str[${stopwords :: len} " stop words"] ;
   5 | }
-== DESIGN.md [sec:facets] 1 L20
+== design [sec:facets] 1 L20
   1 | «type» Nonzero = Utf8String «matching» «grammar» { str["0"] * ( str["1"] | str["2"] | str["3"] | str["4"] | str["5"] | str["6"] | str["7"] | str["8"] | str["9"] ) digit * } ;
   2 | «type» UnitName = Utf8String «matching» «grammar» { alpha ( alpha | digit | str["_"] ) * | str["°"] alpha * | str["%"] | str["℃"] | str["′"] | str["″"] | str["'"] | str["\""] } ;
   3 | «type» UnitKind = Utf8String «matching» «grammar» { str["#"] alpha ( alpha | digit | str["_"] ) * } ;
@@ -339,7 +339,7 @@ expression: "tokens_by_key(&fences::design())"
   7 | «type» UnitLinear = Utf8String «matching» «grammar» { ( UnitProduct | str["1"] ) ( str["/"] ( UnitFactor | str["("] UnitProduct str[")"] ) ) ? } ;
   8 | «type» UnitLog = Utf8String «matching» «grammar» { ( str["log10"] | str["log2"] | str["log"] ) str["("] UnitLinear str[")"] } ;
   9 | «type» UnitText = Utf8String «matching» «grammar» { UnitLog | UnitLinear ( str[" "] UnitKind ) ? | UnitKind | str[] } ;
-== DESIGN.md [sec:facets] 2 L12
+== design [sec:facets] 2 L12
   1 | «struct» UnitDef {
   2 | name : UnitName ,
   3 | unit : UnitText | #base ,
@@ -373,7 +373,7 @@ expression: "tokens_by_key(&fences::design())"
  32 | byteUnit = UnitDef ( name : str["B"] , unit : #base , prefixes : [ str["k"] , str["M"] , str["G"] , str["T"] , str["P"] , str["E"] , str["Z"] , str["Y"] , str["Ki"] , str["Mi"] , str["Gi"] , str["Ti"] , str["Pi"] , str["Ei"] ] ) ;
  33 | bitUnit = UnitDef ( name : str["bit"] , unit : str["B"] , factor : 1r / 8r , prefixes : [ str["k"] , str["M"] , str["G"] , str["T"] , str["Ki"] , str["Mi"] , str["Gi"] , str["Ti"] ] ) ;
  34 | pixelUnit = UnitDef ( name : str["px"] , unit : #base ) ;
-== DESIGN.md [sec:facets] 3 L18
+== design [sec:facets] 3 L18
   1 | @stack ( bytes : 1₍10₎ «with» units ( str["GiB"] ) ) deep ( n : int ) = n + 1₍10₎ ;
   2 | @stack ( 1₍10₎ «with» units ( str["Gbit"] ) ) wide ( n : int ) = n + 1₍10₎ ;
   3 | @stack ( bytes : 65536₍10₎ ) leaf ( n : int ) = n + 1₍10₎ ;
@@ -390,7 +390,7 @@ expression: "tokens_by_key(&fences::design())"
  14 | first = s :: u8 [ 0₍10₎ ] ;
  15 | small = s :: u8 :: len < ( 1₍10₎ «with» units ( str["kB"] ) ) ;
  16 | utf16Len = s :: chars :: len ;
-== DESIGN.md [sec:facets] 4 L12
+== design [sec:facets] 4 L12
   1 | force = 3.0f64 «with» units ( str["N"] ) ;
   2 | arm = 2.0f64 «with» units ( str["m"] ) ;
   3 | work = force * arm ;
@@ -399,7 +399,7 @@ expression: "tokens_by_key(&fences::design())"
   6 | doubled = 2.0f * source ;
   7 | share = 25r «with» units ( str["%"] ) ;
   8 | part = share . to ( str["1"] ) ;
-== DESIGN.md [sec:facets] 5 L12
+== design [sec:facets] 5 L12
   1 | noon = 20.0f64 «with» units ( str["°C"] ) ;
   2 | morning = 12.5f64 «with» units ( str["degC"] ) ;
   3 | rise = noon - morning ;
@@ -407,7 +407,7 @@ expression: "tokens_by_key(&fences::design())"
   5 | later = noon + ( 2.0f «with» units ( str["K"] ) ) ;
   6 | later2 = ( 25.0f64 «with» units ( str["degC"] ) ) + ( 5.0f «with» units ( str["K"] ) ) ;
   7 | warmer = noon > morning ;
-== DESIGN.md [sec:facets] 6 L12
+== design [sec:facets] 6 L12
   1 | size = 3₍10₎ «with» units ( str["GiB"] ) ;
   2 | disk = 3₍10₎ «with» units ( str["GB"] ) ;
   3 | bigger = size > disk ;
@@ -416,7 +416,7 @@ expression: "tokens_by_key(&fences::design())"
   6 | near = walk < ( 1.0f «with» units ( str["km"] ) ) ;
   7 | noon = 20.0f64 «with» units ( str["°C"] ) ;
   8 | hot = noon . to ( str["K"] ) > ( 290.0f «with» units ( str["K"] ) ) ;
-== DESIGN.md [sec:facets] 7 L12
+== design [sec:facets] 7 L12
   1 | len = 5.0f64 «with» units ( str["m"] ) ;
   2 | y = log ( len ) ;
   3 | sq = log ( len * len ) ;
@@ -427,14 +427,14 @@ expression: "tokens_by_key(&fences::design())"
   8 | nearKm = far . to ( str["log10(km)"] ) ;
   9 | inE = log ( 1.0f «with» units ( str["km"] ) ) . to ( str["log(m)"] ) ;
  10 | ratio = y - log ( 1.0f «with» units ( str["m"] ) ) ;
-== DESIGN.md [sec:facets] 8 L12
+== design [sec:facets] 8 L12
   1 | n = 1200₍10₎ «with» units ( str["m"] ) ;
   2 | x = f64 ( n ) ;
   3 | label = str[${n}] ;
   4 | column = str[${n «without» units ( str["m"] )}] ;
   5 | count = ( n «without» units ( str["m"] ) ) «div» 100₍10₎ ;
   6 | km = f64 ( n ) . to ( str["km"] ) ;
-== DESIGN.md [sec:facets] 9 L10
+== design [sec:facets] 9 L10
   1 | a = f64 ( 1r / 3r ) ;
   2 | b = f64 ( 9007199254740993₍10₎ ) ;
   3 | c = 0.5f64 + 0.25f64 ;
@@ -446,21 +446,21 @@ expression: "tokens_by_key(&fences::design())"
   9 | near = abs ( d - 0.3f ) <= 1e-9f ;
  12 | twice ( x : f64 «with» inexact ( «false» ) ) = x * 2.0f ;
  13 | t = twice ( c ) ;
-== DESIGN.md [sec:linalg] 1 L14
+== design [sec:linalg] 1 L14
   1 | matmul ( «positional» v : ( c -> T ) , «positional» b : ( c -> k -> T ) ) = ( v , b ) «into» ( k -> c >< ( + ) -> v [ c ] * b [ c ] [ k ] ) ;
   2 | matmul ( «positional» a : ( r -> c -> T ) , «positional» v : ( c -> T ) ) = ( a , v ) «into» ( r -> c >< ( + ) -> a [ r ] [ c ] * v [ c ] ) ;
   3 | dot ( «positional» u : ( i -> T ) , «positional» v : ( i -> T ) ) = ( u , v ) «into» ( i >< ( + ) -> conj ( u [ i ] ) * v [ i ] ) ;
   4 | cross ( «positional» u : ( int [ 0₍10₎ ..< 3₍10₎ ] -> T ) , «positional» v : ( int [ 0₍10₎ ..< 3₍10₎ ] -> T ) ) = ( quat ( 0₍10₎ , u ) * quat ( 0₍10₎ , v ) ) . im ;
   5 | cross ( «positional» u : ( int [ 0₍10₎ ..< 7₍10₎ ] -> T ) , «positional» v : ( int [ 0₍10₎ ..< 7₍10₎ ] -> T ) ) = ( oct ( 0₍10₎ , u ) * oct ( 0₍10₎ , v ) ) . im ;
-== DESIGN.md [sec:linalg] 2 L14
+== design [sec:linalg] 2 L14
   1 | «type» Rgb = [ f32 ; 3₍10₎ ] ;
   2 | «type» Batch = [ f32 ; n : _ , h : 224₍10₎ , w : 224₍10₎ , c : 3₍10₎ ] «with» layout ( n , h , w , c ) ;
   3 | scale ( «positional» s : T , «positional» v : [ T ; n ] ) = s * v ;
-== DESIGN.md [sec:linalg] 3 L14
+== design [sec:linalg] 3 L14
   1 | «type» State = int [ 0₍10₎ ..< 2₍10₎ ] ;
   2 | step ( «positional» f : ( ( i : State «with» units ( [ str["m"] , str["m/s"] ] ) ) -> ( j : State «with» units ( [ str["1/m"] , str["s/m"] ] ) ) -> f64 ) ,
   3 | «positional» x : ( ( j : State «with» units ( [ str["m"] , str["m/s"] ] ) ) -> f64 ) ) = f . matmul ( x ) ;
-== DESIGN.md [sec:staging] 1 L17
+== design [sec:staging] 1 L17
   2 | countDown ( «positional» n : int [ 0₍10₎ .. ] ) = «if» n == 0₍10₎ { 0₍10₎ } «else» { countDown ( n - 1₍10₎ ) + 1₍10₎ } ;
   6 | halve ( «positional» n : int ) = «if» n == 0₍10₎ { 0₍10₎ } «else» { halve ( n - 2₍10₎ ) + 1₍10₎ } ;
  10 | @timeout ( 10₍10₎ «with» units ( str["s"] ) )
@@ -470,7 +470,7 @@ expression: "tokens_by_key(&fences::design())"
  14 | }
  18 | @total
  19 | config ( ) -> Utf8String = ( @timeout ( 2₍10₎ «with» units ( str["s"] ) ) main :: files [ str["config.txt"] ] ) «else» ( #ioError | #notFound | #timeout ) -> str[] ;
-== DESIGN.md [sec:introspection] 1 L11
+== design [sec:introspection] 1 L11
   1 | «type» Shape =
   2 | #scalar ( name : Utf8String , constraints : Constraints )
   3 | | #string ( name : Utf8String , syntax : Grammar | #none , constraints : Constraints )
@@ -486,27 +486,27 @@ expression: "tokens_by_key(&fences::design())"
  13 | | #intersection ( parts : [ Type ] ) ;
  14 | «struct» Field { key : _ , name : Utf8String , valueType : Type , default : Zir | #none , facets : [ Zir ] }
  15 | «struct» Param { name : Utf8String | #none , kind : #positional | #named , valueType : Type , default : Zir | #none }
-== DESIGN.md [sec:introspection] 2 L11
+== design [sec:introspection] 2 L11
   1 | encode ( «positional» v : T ) -> Utf8String = «match» T :: shape {
   2 | #struct ( fields : ) -> str["{"] ++ ( fields . map ( f -> quote ( f . name ) ++ str[": "] ++ encode ( v [ f . key ] ) ) >< ( ( a , b ) -> a ++ str[", "] ++ b ) «else» #empty -> str[] ) ++ str["}"] ,
   3 | #string -> quote ( v ) ,
   4 | #atom ( name : , payload : #none ) -> quote ( name ) ,
   5 | _ -> Utf8String ( v ) ,
   6 | } ;
-== DESIGN.md [sec:symbolic] 1 L22
+== design [sec:symbolic] 1 L22
   1 | p = ( ( x : rat ) -> ( x + 1r ) ^ 2₍10₎ ) :: zir ;
   2 | e = expand ( p ) ;
   3 | d = derivative ( p ) ;
   4 | i = integral ( p ) ;
-== DESIGN.md [sec:symbolic] 2 L33
+== design [sec:symbolic] 2 L33
   1 | loss = ( ( w : [ f64 ] ) -> w . map ( x -> x * x ) >< ( + ) ) :: zir ;
   2 | g = gradient ( loss ) ;
   3 | h = hvp ( loss ) ;
-== DESIGN.md [sec:verification] 1 L15
+== design [sec:verification] 1 L15
   1 | «law» addComm ( a : int , b : int ) = a + b == b + a ;
   2 | «law» sortIdempotent ( xs : [ int ] ) = xs . sort ( «asc» x -> x ) . sort ( «asc» x -> x ) == xs . sort ( «asc» x -> x ) ;
   3 | «law» noOverdraft ( s : Account , t : Txn where t . amount > 0₍10₎ ) = ( apply ( s , t ) «else» #rejected -> s ) . balance >= 0₍10₎ ;
-== DESIGN.md [sec:verification] 2 L6
+== design [sec:verification] 2 L6
   1 | «type» Proof = #eval
   2 | | #domain
   3 | | #rewrite ( rule : LawId , at : Path , bindings : Bindings )
@@ -517,7 +517,7 @@ expression: "tokens_by_key(&fences::design())"
   8 | | #implies ( assume : Zir , then : Proof )
   9 | | #reflect ( sound : LawId )
  10 | | #assume ( why : Utf8String ) ;
-== DESIGN.md [sec:checking_in_zed] 1 L1
+== design [sec:checking_in_zed] 1 L1
   3 | main ( m : MainArgs ) {
   4 | b = 2₍10₎ ^ 64₍10₎ + 13₍10₎ ;
   5 | m . stdout <- String ( b ^ ( 2₍10₎ ^ 64₍10₎ ) ) ;
@@ -548,7 +548,7 @@ expression: "tokens_by_key(&fences::design())"
  47 | k = int ( m . args [ 0₍10₎ ] «else» #outOfBounds -> str[] ) «else» #invalid -> 0₍10₎ ;
  48 | m . stdout <- String ( grow ( k : k ) ) ;
  49 | }
-== DESIGN.md [sec:checking_in_zed] 2 L12
+== design [sec:checking_in_zed] 2 L12
   1 | «struct» Lattice ( «positional» E ) {
   2 | le : ( E , E ) -> bool ,
   3 | join : ( E , E ) -> E ,
@@ -638,7 +638,7 @@ expression: "tokens_by_key(&fences::design())"
  90 | witness : W ,
  91 | menu : [ Zir ] ,
  92 | }
-== DESIGN.md [sec:checking_in_zed] 3 L12
+== design [sec:checking_in_zed] 3 L12
   1 | «type» Parity = #even | #odd | #either ;
   2 | parity : Facet ( Parity , int ) = Facet (
   3 | kind : #evidence ,
@@ -655,7 +655,7 @@ expression: "tokens_by_key(&fences::design())"
  15 | g ( n : int «with» parity ( #odd ) ) = half ( n + n ) ;
  16 | h ( n : int «with» parity ( #odd ) , m : int «with» parity ( #even ) ) = half ( n * m ) ;
  17 | seven = 7₍10₎ «with» parity ( #odd ) ;
-== DESIGN.md [sec:theories] 1 L22
+== design [sec:theories] 1 L22
   1 | «interface» Semigroup ( «positional» T ) {
   2 | mul : ( T , T ) -> T ,
   3 | «law» mulAssoc ( a : T , b : T , c : T ) = mul ( mul ( a , b ) , c ) == mul ( a , mul ( b , c ) ) ,
@@ -683,7 +683,7 @@ expression: "tokens_by_key(&fences::design())"
  28 | «law» mulComm ( a : T , b : T ) = mul ( a , b ) == mul ( b , a ) ,
  29 | }
  31 | intRing : CommRing ( int ) = { mul : ( * ) , one : 1₍10₎ , add : ( + ) , zero : 0₍10₎ , neg : ( a -> - a ) } ;
-== DESIGN.md [sec:theories] 2 L22
+== design [sec:theories] 2 L22
   1 | «interface» Field ( «positional» T ) {
   2 | «import» CommRing ( T ) ,
   3 | inv : ( ( a : T where a != zero ) -> T ) & ( ( a : T where a == zero ) -> #divByZero ) ,
@@ -696,12 +696,12 @@ expression: "tokens_by_key(&fences::design())"
  11 | bad = ratio ( F : ratField , x : 1r , y : 0r ) ;
  12 | ratioSafe ( F : Field ( T ) , x : T , y : T where y != F . zero ) = x * F . inv ( y ) ;
  13 | ratioDiv ( F : Field ( T ) , x : T , y : T ) = x / y ;
-== DESIGN.md [sec:theories] 3 L15
+== design [sec:theories] 3 L15
   1 | junkField : Field ( rat ) = { mul : ( * ) , one : 1r , add : ( + ) , zero : 0r , neg : ( a -> - a ) , inv : ( x -> «if» x == 0r { 0r } «else» { 1r / x } ) } ;
   2 | partField : Field ( rat ) = { mul : ( * ) , one : 1r , add : ( + ) , zero : 0r , neg : ( a -> - a ) , inv : ( ( x : rat where x != 0r ) -> 1r / x ) } ;
   3 | oops ( F : Field ( T ) , x : T ) = x / 0₍10₎ ;
   4 | «law» noPremise ( F : Field ( T ) , a : T ) = a * F . inv ( a ) == 1₍10₎ ;
-== DESIGN.md [sec:theories] 4 L22
+== design [sec:theories] 4 L22
   1 | «law» square ( ring : CommRing ( T ) , a : T , b : T ) = ( a + b ) * ( a + b ) == a * a + 2₍10₎ * a * b + b * b
   2 | «proof» {
   3 | ( a + b ) * ( a + b )
@@ -709,14 +709,14 @@ expression: "tokens_by_key(&fences::design())"
   5 | == a * a + b * a + ( a * b + b * b )
   6 | == a * a + 2₍10₎ * a * b + b * b
   7 | }
-== DESIGN.md [sec:theories] 5 L22
+== design [sec:theories] 5 L22
   1 | pow ( mon : Monoid ( T ) , x : T , n : int [ 0₍10₎ .. ] ) -> T = «if» n == 0₍10₎ { 1₍10₎ } «else» { pow ( mon : , x : , n : n - 1₍10₎ ) * x } ;
   3 | «law» powAdd ( mon : Monoid ( T ) , x : T , m : int [ 0₍10₎ .. ] , n : int [ 0₍10₎ .. ] ) =
   4 | pow ( mon : , x : , n : m + n ) == pow ( mon : , x : , n : m ) * pow ( mon : , x : , n : n )
   5 | «proof» { byInduction ( n ) }
-== DESIGN.md [sec:theories] 6 L22
+== design [sec:theories] 6 L22
   1 | additive ( ring : CommRing ( T ) ) -> Monoid ( T ) = { mul : ring . add , one : ring . zero } ;
-== DESIGN.md [sec:theories] 7 L22
+== design [sec:theories] 7 L22
   1 | «interface» MonoInt {
   2 | f : ( int ) -> int ,
   3 | «law» mono ( a : int , b : int ) = ( a <= b ) . implies ( f ( a ) <= f ( b ) ) ,
@@ -727,30 +727,30 @@ expression: "tokens_by_key(&fences::design())"
   9 | #use ( rule : mon . mono , args : [ mon . f ( a ) , mon . f ( b ) ] ) ,
  10 | ] , claims : [ mon . f ( a ) <= mon . f ( b ) , mon . f ( mon . f ( a ) ) <= mon . f ( mon . f ( b ) ) ] ) )
  11 | }
-== DESIGN.md [sec:corner_cases] 1 L3
+== design [sec:corner_cases] 1 L3
   1 | total ( «positional» xs : [ int ] ) -> int {
   2 | s = xs . sum ;
   3 | t = xs . map ( x -> x * 2₍10₎ ) . sum ;
   4 | «return» s + t ;
   7 | }
-== DESIGN.md [sec:memory] 1 L1
+== design [sec:memory] 1 L1
   2 | page ( name : Utf8String , text : Utf8String ) -> ( int , Utf8String ) {
   3 | header = str["Report for "] ++ name ;
   4 | body = text ++ str["\n"] ++ text ;
   5 | width = header . len ;
   6 | ( width , body )
   7 | }
-== DESIGN.md [sec:arenas] 1 L18
+== design [sec:arenas] 1 L18
   1 | @memoized paths ( r : int , c : int ) -> int = «if» r <= 0₍10₎ || c <= 0₍10₎ { 1₍10₎ } «else» { paths ( r - 1₍10₎ , c ) + paths ( r , c - 1₍10₎ ) } ;
   3 | main ( m : MainArgs ) {
   4 | n = int ( m . args [ 0₍10₎ ] «else» #outOfBounds -> str[] ) «else» #invalid -> 0₍10₎ ;
   5 | m . stdout <- String ( paths ( n , n ) ) ;
   6 | }
-== DESIGN.md [sec:arenas] 2 L18
+== design [sec:arenas] 2 L18
   1 | @memoized fib ( n : int [ 0₍10₎ .. ] ) -> int = «if» n < 2₍10₎ { n } «else» { fib ( n - 1₍10₎ ) + fib ( n - 2₍10₎ ) } ;
   3 | each ( queries : [ int [ 0₍10₎ .. ] ] ) -> [ int ] = queries . map ( q -> @memoizationArena fib ( q ) ) ;
   4 | shared ( queries : [ int [ 0₍10₎ .. ] ] ) -> [ int ] = @memoizationArena queries . map ( q -> fib ( q ) ) ;
-== DESIGN.md [sec:arenas] 3 L18
+== design [sec:arenas] 3 L18
   1 | «type» Ty = #int | #rat | #var ( id : int ) | #fn ( param : Ty , result : Ty ) | #forall ( id : int , body : Ty ) ;
   4 | @memoized rename ( t : Ty , from : int , to : int ) -> Ty = «match» t {
   5 | #var ( id : ) where id == from -> #var ( id : to ) ,
@@ -765,12 +765,12 @@ expression: "tokens_by_key(&fences::design())"
  19 | ( #forall ( id : i , body : x ) , #forall ( id : j , body : y ) ) -> @memoizationArena fits ( x , rename ( y , j , i ) , binds ) ,
  20 | _ -> a == b ,
  21 | } ;
-== DESIGN.md [sec:robustness] 1 L21
+== design [sec:robustness] 1 L21
   1 | prices : Utf8String ->? rat «with» peers ( [ str["a"] , str["b"] ] , assign : #roundRobin ) «with» commutes ( #distinctKeys ) ;
   3 | main ( m : MainArgs ) {
   4 | m . stdout <- m . stdin . map ( sku -> str[${prices [ sku ] «else» ( #notFound | #ioError | #badEncoding ) -> 0r}] ) ;
   5 | }
-== DESIGN.md [sec:ffi] 1 L7
+== design [sec:ffi] 1 L7
   1 | @foreign «struct» SockAddr { family : int «with» bits ( 16₍10₎ ) , data : [ u8 ] «with» length ( 14₍10₎ ) }
   2 | @foreign «struct» AddrInfo {
   3 | flags : i32 , family : i32 , socktype : i32 , protocol : i32 ,
@@ -781,15 +781,15 @@ expression: "tokens_by_key(&fences::design())"
   8 | }
   9 | @foreign ( str["c"] , str["freeaddrinfo"] ) @nonblocking freeAddrInfo : ( res : Ptr ( AddrInfo ) ) -> #ok | #lost ;
  10 | @foreign ( str["c"] , str["getaddrinfo"] ) getAddrInfo : ( node : [ u8 ] «with» terminated ( 0₍10₎ ) , service : [ u8 ] «with» terminated ( 0₍10₎ ) , hints : Ptr ( AddrInfo ) | #none ) -> ( i32 , Ptr ( AddrInfo ) | #none «with» release ( freeAddrInfo ) ) | #lost ;
-== DESIGN.md [sec:ffi] 2 L7
+== design [sec:ffi] 2 L7
   1 | @foreign ( str["counter"] , str["counter_next"] ) next : ( ) -> i32 ;
   3 | f ( y : bool ) -> i32 | #none {
   4 | x = next ( ) ;
   5 | «return» «if» y { x } «else» { #none } ;
   6 | }
-== DESIGN.md [sec:ffi] 3 L7
+== design [sec:ffi] 3 L7
   1 | @packed @foreign «struct» Record { kind : u8 , size : u32 «with» endian ( #big ) }
-== DESIGN.md [sec:ffi] 4 L7
+== design [sec:ffi] 4 L7
   1 | @foreign «struct» Device { }
   2 | @foreign «struct» Buffer { }
   3 | @foreign «struct» Extension { }
@@ -800,19 +800,19 @@ expression: "tokens_by_key(&fences::design())"
   8 | }
   9 | @foreign ( str["vulkan"] , str["vkDestroyBuffer"] ) @nonblocking destroyBuffer : ( device : Ptr ( Device ) , buffer : Ptr ( Buffer ) , allocator : Ptr ( AllocationCallbacks ) | #none ) -> #ok | #lost ;
  10 | @foreign ( str["vulkan"] , str["vkCreateBuffer"] ) createBuffer : ( device : Ptr ( Device ) , info : Ptr ( BufferCreateInfo ) , allocator : Ptr ( AllocationCallbacks ) | #none ) -> ( i32 , Ptr ( Buffer ) | #none «with» release ( destroyBuffer , device , allocator ) ) | #lost ;
-== DESIGN.md [sec:ffi] 5 L7
+== design [sec:ffi] 5 L7
   1 | @foreign «struct» Env { }
   2 | @foreign «struct» Txn { }
   3 | @foreign ( str["lmdb"] , str["mdb_txn_abort"] ) @nonblocking abort : ( txn : Ptr ( Txn ) ) -> #ok | #lost ;
   4 | @foreign ( str["lmdb"] , str["mdb_txn_begin"] ) begin : ( env : Ptr ( Env ) , parent : Ptr ( Txn ) | #none , flags : u32 ) -> ( i32 , Ptr ( Txn ) | #none «with» release ( abort ) «with» keeps ( env , parent ) ) | #lost ;
   5 | @foreign ( str["lmdb"] , str["mdb_txn_commit"] ) commit : ( txn : Ptr ( Txn ) «with» consumes ( ) ) -> i32 | #lost ;
-== DESIGN.md [sec:ffi] 6 L7
+== design [sec:ffi] 6 L7
   1 | @foreign «struct» Zip { }
   2 | @foreign «struct» Source { }
   3 | @foreign ( str["zip"] , str["zip_source_free"] ) @nonblocking sourceFree : ( source : Ptr ( Source ) ) -> #ok | #lost ;
   4 | @foreign ( str["zip"] , str["zip_source_file"] ) sourceFile : ( archive : Ptr ( Zip ) , path : [ u8 ] «with» terminated ( 0₍10₎ ) , start : u64 , length : i64 ) -> Ptr ( Source ) | #none | #lost «with» release ( sourceFree ) ;
   5 | @foreign ( str["zip"] , str["zip_file_add"] ) fileAdd : ( archive : Ptr ( Zip ) , name : [ u8 ] «with» terminated ( 0₍10₎ ) , source : Ptr ( Source ) «with» consumes ( unless : - 1₍10₎ ) , flags : u32 ) -> i64 | #lost ;
-== DESIGN.md [sec:ffi] 7 L2
+== design [sec:ffi] 7 L2
   1 | «match» sourceFile ( archive : , path : , start : 0₍10₎ , length : - 1₍10₎ ) {
   2 | #none -> - 1₍10₎ ,
   3 | source -> «match» fileAdd ( archive : , name : , source : , flags : 0₍10₎ ) {
@@ -820,17 +820,17 @@ expression: "tokens_by_key(&fences::design())"
   5 | index -> index ,
   6 | } ,
   7 | }
-== DESIGN.md [sec:ffi] 8 L7
+== design [sec:ffi] 8 L7
   1 | @foreign «struct» File { }
   2 | @foreign ( str["c"] , str["fclose"] ) fclose : ( file : Ptr ( File ) «with» consumes ( ) ) -> i32 | #lost ;
   3 | @foreign ( str["c"] , str["fputs"] ) fputs : ( s : [ u8 ] «with» terminated ( 0₍10₎ ) , file : Ptr ( File ) ) -> i32 | #lost ;
   4 | @foreign ( str["c"] , str["fopen"] ) fopen : ( path : [ u8 ] «with» terminated ( 0₍10₎ ) , mode : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> Ptr ( File ) | #none «with» release ( fclose ) ;
   5 | @foreign ( str["c"] , str["fopen"] ) openLog : ( path : [ u8 ] «with» terminated ( 0₍10₎ ) , mode : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> Ptr ( File ) | #none «with» release ( file -> { _ = fclose ( file ) «else» #lost -> #ok ; #ok } ) ;
-== DESIGN.md [sec:ffi] 9 L7
+== design [sec:ffi] 9 L7
   1 | @foreign «struct» Lock { }
   2 | @foreign ( str["locks"] , str["lock_release"] ) @nonblocking unlock : ( lock : Ptr ( Lock ) ) -> #ok | #lost ;
   3 | @foreign ( str["locks"] , str["lock_acquire"] ) acquire : ( path : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> Ptr ( Lock ) «with» release ( unlock ) ;
-== DESIGN.md [sec:ffi] 10 L7
+== design [sec:ffi] 10 L7
   1 | @foreign «struct» Db { }
   2 | @foreign «struct» Stmt { }
   3 | @foreign ( str["sqlite3"] , str["sqlite3_close_v2"] ) close : ( db : Ptr ( Db ) «with» consumes ( ) ) -> i32 | #lost ;
@@ -851,7 +851,7 @@ expression: "tokens_by_key(&fences::design())"
  24 | } ,
  25 | }
  26 | }
-== DESIGN.md [sec:ffi] 11 L7
+== design [sec:ffi] 11 L7
   1 | @foreign «struct» Termios {
   2 | iflag : u32 , oflag : u32 , cflag : u32 , lflag : u32 ,
   3 | line : u8 , cc : [ u8 ] «with» length ( 32₍10₎ ) ,
@@ -890,7 +890,7 @@ expression: "tokens_by_key(&fences::design())"
  44 | } ,
  45 | } ;
  46 | }
-== DESIGN.md [sec:ffi] 12 L7
+== design [sec:ffi] 12 L7
   1 | «struct» Dir { fd : i32 }
   2 | @foreign ( str["c"] , str["open"] ) openPath : ( path : [ u8 ] «with» terminated ( 0₍10₎ ) , flags : i32 ) -> i32 ;
   3 | @foreign ( str["c"] , str["chdir"] ) chdir : ( path : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> i32 ;
@@ -912,7 +912,7 @@ expression: "tokens_by_key(&fences::design())"
  24 | } «else» { ( 0₍10₎ , Dir ( fd : old ) ) }
  25 | } ;
  26 | }
-== DESIGN.md [sec:ffi] 13 L7
+== design [sec:ffi] 13 L7
   1 | @foreign «struct» Curl { }
   2 | «struct» CurlState { }
   3 | @foreign ( str["curl"] , str["curl_global_init"] ) globalInit : ( flags : i64 ) -> i32 ;
@@ -922,7 +922,7 @@ expression: "tokens_by_key(&fences::design())"
   9 | startCurl ( ) -> CurlState | #none «with» release ( globalCleanup ) {
  10 | «return» «if» globalInit ( flags : 3₍10₎ ) != 0₍10₎ { #none } «else» { CurlState ( ) } ;
  11 | }
-== DESIGN.md [sec:ffi] 14 L7
+== design [sec:ffi] 14 L7
   1 | @foreign «struct» File { }
   2 | @foreign ( str["c"] , str["fclose"] ) fclose : ( file : Ptr ( File ) «with» consumes ( ) ) -> i32 | #lost ;
   3 | @foreign ( str["c"] , str["fopen"] ) fopen : ( path : [ u8 ] «with» terminated ( 0₍10₎ ) , mode : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> Ptr ( File ) | #none «with» release ( file -> { _ = fclose ( file ) «else» #lost -> #ok ; #ok } ) ;
@@ -935,7 +935,7 @@ expression: "tokens_by_key(&fences::design())"
  13 | @foreign ( str["uringshim"] , str["submit_read"] ) submitRead : ( ring : Ptr ( Ring ) , fd : i32 , offset : u64 , page : Ptr ( Page ) «with» held ( by : ring , aligned : 4096₍10₎ ) ) -> i32 | #lost ;
  14 | @foreign ( str["uringshim"] , str["wait_read"] ) waitRead : ( ring : Ptr ( Ring ) ) -> ( i32 , Ptr ( Page ) | #none «with» arg ( 1₍10₎ ) «with» handedBack ( ) ) | #lost ;
  16 | @foreign ( str["uringshim"] , str["unregister_pages"] ) unregisterPages : ( ring : Ptr ( Ring ) «with» dropsHeld ( ) ) -> i32 | #lost ;
-== DESIGN.md [sec:ffi] 15 L7
+== design [sec:ffi] 15 L7
   1 | «struct» Glfw { }
   2 | @thread ( #main ) @foreign ( str["glfw"] , str["glfwInit"] ) glfwInit : ( ) -> i32 ;
   3 | @thread ( #main ) @foreign ( str["glfw"] , str["glfwTerminate"] ) terminate : ( ) -> #ok ;
@@ -958,7 +958,7 @@ expression: "tokens_by_key(&fences::design())"
  25 | startGlfw ( ) -> Glfw | #none «with» release ( terminate ) {
  26 | «return» «if» glfwInit ( ) != 1₍10₎ { #none } «else» { Glfw ( ) } ;
  27 | }
-== DESIGN.md [sec:ffi] 16 L7
+== design [sec:ffi] 16 L7
   1 | «struct» Plugin { }
   2 | @foreign ( str["plugin"] , str["plugin_step"] , isolate : «true» ) pluginStep : ( plugin : Plugin «with» notPassed ( ) , x : f64 ) -> f64 | #signal ( Signal ) | #exit ( code : int [ 0₍10₎ ..= 255₍10₎ ] ) | #lost ;
   6 | startPlugin ( ) -> Plugin | #ioError ( op : Utf8String , path : Utf8String , why : IoReason , text : Utf8String ) «with» release ( plugin -> #ok ) {
@@ -972,7 +972,7 @@ expression: "tokens_by_key(&fences::design())"
  16 | } ;
  17 | m . stdout <- ys . map ( y -> str[${y}] ) ;
  18 | }
-== DESIGN.md [sec:ffi] 17 L12
+== design [sec:ffi] 17 L12
   1 | «struct» Fetcher { }
   2 | @foreign ( str["fetch"] , str["fetch_url"] , isolate : «true» ) fetchUrl : ( f : Fetcher «with» notPassed ( ) , url : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> i32 | #signal ( Signal ) | #exit ( code : int [ 0₍10₎ ..= 255₍10₎ ] ) | #lost ;
   5 | startFetcher ( ) -> Fetcher | #ioError ( op : Utf8String , path : Utf8String , why : IoReason , text : Utf8String ) «with» release ( f -> #ok ) «with» restrict ( network : #outbound ) «with» limits ( memory : 256₍10₎ «with» units ( str["MiB"] ) ) {
@@ -983,7 +983,7 @@ expression: "tokens_by_key(&fences::design())"
  13 | startModel ( ) -> Model | #ioError ( op : Utf8String , path : Utf8String , why : IoReason , text : Utf8String ) «with» release ( m -> #ok ) «with» restrict ( read : [ str["/usr/share/model"] ] , write : [ str["/var/cache/model"] ] ) {
  14 | «return» Model ( ) ;
  15 | }
-== DESIGN.md [sec:ffi] 18 L7
+== design [sec:ffi] 18 L7
   1 | @foreign «type» Fd = i32 [ 0₍10₎ .. ] ;
   2 | @foreign «struct» File { }
   3 | @foreign ( str["c"] , str["close"] ) closeFd : ( fd : Fd «with» consumes ( ) ) -> i32 | #lost ;
@@ -991,7 +991,7 @@ expression: "tokens_by_key(&fences::design())"
   5 | @foreign ( str["c"] , str["fclose"] ) fclose : ( stream : Ptr ( File ) «with» consumes ( ) ) -> i32 | #lost ;
   6 | @foreign ( str["c"] , str["fdopen"] ) fdopen : ( fd : Fd «with» consumes ( unless : #none ) , mode : [ u8 ] «with» terminated ( 0₍10₎ ) ) -> Ptr ( File ) | #none | #lost «with» release ( fclose ) ;
   7 | @foreign ( str["c"] , str["fileno"] ) @borrowed fileno : ( stream : Ptr ( File ) ) -> Fd | #lost «with» keeps ( stream ) ;
-== DESIGN.md [sec:ffi] 19 L7
+== design [sec:ffi] 19 L7
   1 | @foreign ( str["m"] , str["fesetround"] ) fesetround : ( mode : i32 ) -> i32 ;
   3 | tenth ( n : f64 ) -> f64 { 1.0f / n }
   5 | main ( m : MainArgs ) -> int {
@@ -1000,7 +1000,7 @@ expression: "tokens_by_key(&fences::design())"
   8 | after = tenth ( n : 10.0f ) ;
   9 | «return» «if» rc == 0₍10₎ && after == before { 0₍10₎ } «else» { 1₍10₎ } ;
  10 | }
-== DESIGN.md [sec:ffi] 20 L7
+== design [sec:ffi] 20 L7
   3 | @export ( str["c"] )
   4 | area ( w : f64 , h : f64 ) -> f64 { w * h }
   7 | @export ( str["c"] , str["geo_at_i32"] , S : i32 , T : i64 )
@@ -1031,7 +1031,7 @@ expression: "tokens_by_key(&fences::design())"
  52 | spellings ( text : Utf8String ) -> ( Utf8String , Utf8String ) ->? i64 {
  53 | text . split ( str[" "] ) . group ( w -> ( w . lower , w ) ) . map ( ws -> ws . count )
  54 | }
-== DESIGN.md [sec:tour_basics] 1 L2
+== design [sec:tour_basics] 1 L2
   2 | x = 42₍10₎ ;
   3 | port : int [ 1₍10₎ ..= 65535₍10₎ ] = 8080₍10₎ ;
   4 | name = str["Zed"] ;
@@ -1057,7 +1057,7 @@ expression: "tokens_by_key(&fences::design())"
  32 | unit = Circle ( c : p ) ;
  33 | onAxis = Point ( x : 0₍10₎ , ... ) ;
  35 | «struct» Round { «import» Rect , r : f64 }
-== DESIGN.md [sec:tour_methods] 1 L6
+== design [sec:tour_methods] 1 L6
   1 | «struct» Counter { n : int , hi : int }
   3 | Counter . tick ( ) {
   4 | n' = n + 1₍10₎ ;
@@ -1078,7 +1078,7 @@ expression: "tokens_by_key(&fences::design())"
  22 | prev = c *. bump ( 3₍10₎ ) ;
  23 | «until» prev > 20₍10₎ ;
  32 | } ;
-== DESIGN.md [sec:tour_collections] 1 L5
+== design [sec:tour_collections] 1 L5
   1 | xs = [ 3₍10₎ , 1₍10₎ , 4₍10₎ , 1₍10₎ , 5₍10₎ ] ;
   2 | m = { str["a"] -> 1₍10₎ , str["b"] -> 2₍10₎ } ;
   4 | tags = { #red , #green } ;
@@ -1088,31 +1088,31 @@ expression: "tokens_by_key(&fences::design())"
   9 | srt = xs . sort ( «desc» x -> x ) ;
  10 | tot = xs . sum ;
  13 | counts = text . split ( str[" "] ) . group ( w -> w . lower ) . count ;
-== DESIGN.md [sec:tour_collections] 2 L8
+== design [sec:tour_collections] 2 L8
   2 | counts = text . split ( str[" "] ) «as» ( i -> w ) «into» ( w . lower -> i -> 1₍10₎ ) >< ( + ) ;
-== DESIGN.md [sec:tour_collections] 3 L4
+== design [sec:tour_collections] 3 L4
   2 | byId = users . rekey ( u -> u . id ) ;
-== DESIGN.md [sec:tour_collections] 4 L5
+== design [sec:tour_collections] 4 L5
   1 | byId = users . group ( u -> u . id ) ;
   4 | best = scores . maxBy ( v -> v ) ;
   5 | one = best ?. first ;
-== DESIGN.md [sec:tour_joins] 1 L5
+== design [sec:tour_joins] 1 L5
   4 | paid = orders . join ( payments , on : #orderId , kind : #left ) ;
-== DESIGN.md [sec:tour_joins] 2 L3
+== design [sec:tour_joins] 2 L3
   2 | paid = «for» o «in» orders {
   3 | payment = payments [ o . orderId ] «else» #notFound -> #none ;
   4 | ( o , payment )
   5 | } ;
-== DESIGN.md [sec:tour_joins] 3 L5
+== design [sec:tour_joins] 3 L5
   2 | unpaid = orders . diff ( payments , on : #orderId ) ;
-== DESIGN.md [sec:tour_joins] 4 L8
+== design [sec:tour_joins] 4 L8
   1 | unpaid = orders . where ( o -> payments [ o . orderId ] «is» #notFound ) ;
   6 | shipped = «for» o «in» orders , s «in» shipments where o . orderId == s . orderId { ( o , s ) } ;
  10 | pairs = «for» i «in» 0₍10₎ ..< n , j «in» i + 1₍10₎ ..< n { ( i , j ) } ;
  13 | matmul ( «positional» a : ( r -> c -> f64 ) , «positional» b : ( c -> k -> f64 ) ) =
  14 | ( a , b ) «into» ( r -> k -> c >< ( + ) -> a [ r ] [ c ] * b [ c ] [ k ] ) ;
  17 | prod = a . matmul ( b ) ;
-== DESIGN.md [sec:tour_loops] 1 L6
+== design [sec:tour_loops] 1 L6
   2 | sq = «for» i «in» 0₍10₎ ..< n { i * i } ;
   5 | cdf [ i ] = cdf [ i - 1₍10₎ ] + hist [ i ] «with» cdf [ - 1₍10₎ ] = 0₍10₎ ;
   6 | total = cdf . last «else» #none -> 0₍10₎ ;
@@ -1134,7 +1134,7 @@ expression: "tokens_by_key(&fences::design())"
  26 | } ;
  29 | sessions = events . chunkBy ( e -> e . userId ) ;
  30 | report = sessions . map ( s -> summarize ( s ) ) ;
-== DESIGN.md [sec:tour_failure] 1 L3
+== design [sec:tour_failure] 1 L3
   1 | parse : ( Utf8String ) -> Config | #syntaxError ( .. )
   3 | conf = parse ( text ) «else» #syntaxError -> defaultConfig ;
   4 | port = parse ( text ) ?. server ?. port «else» #syntaxError -> 8080₍10₎ ;
@@ -1146,7 +1146,7 @@ expression: "tokens_by_key(&fences::design())"
  17 | sumKept = amounts . where ( a -> a «is» int ) >< ( + ) ;
  18 | sumZeroed = amounts . map ( a -> a «else» ( #invalid | #ioError | #notFound ) -> 0₍10₎ ) >< ( + ) ;
  19 | badAmounts = amounts . where ( a -> a «is» «not» int ) ;
-== DESIGN.md [sec:tour_grammar] 1 L21
+== design [sec:tour_grammar] 1 L21
   2 | «struct» KeyVal «grammar» { key : JsonStr str[":"] value : Json }
   3 | «struct» JsonObj «grammar» { str["{"] entries : KeyVal sep str[","] str["}"] }
   4 | «type» Json = JsonObj | JsonArr | JsonStr | JsonNum | #true | #false | #null ;
@@ -1175,11 +1175,11 @@ expression: "tokens_by_key(&fences::design())"
  47 | d = v * t ;
  50 | exec : ( Db , Utf8String «with» taint ( #clean ) ) -> Rows | #sqlError
  52 | rows = exec ( db , sanitize ( userInput ) ) ;
-== DESIGN.md [sec:type_notation] 1 L3
+== design [sec:type_notation] 1 L3
   2 | priceOf ( «positional» items , «positional» id ) = items [ id ] ?. price * ( 1₍10₎ + taxRate ) ;
-== DESIGN.md [sec:type_notation] 2 L2
+== design [sec:type_notation] 2 L2
   1 | priceOf : ( K ->? { price : f64 } , K ) -> f64 | #notFound
-== DESIGN.md [sec:power] 1 L20
+== design [sec:power] 1 L20
   2 | total = readings >< ( + ) ;
   6 | histA = words . group ( w -> w . len ) . count ;
   7 | histB = «for» n «in» 0₍10₎ ..= maxLen { words . where ( w -> w . len == n ) . count } ;

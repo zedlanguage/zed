@@ -60,7 +60,7 @@ fn sync_runs_each_prose_check_and_names_the_one_that_fails() {
     assert_eq!(outcome, Ok(false), "{out}");
     assert!(out.contains("the kernel grammar: "), "{out}");
     assert!(
-        out.contains("the citations: DESIGN.md has no section sec:steps"),
+        out.contains("the citations: the design has no section sec:steps"),
         "{out}"
     );
     let mut files: Vec<String> = fs::read_dir(dir.root())

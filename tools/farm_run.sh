@@ -273,7 +273,7 @@ vm_cmd() {
   fi
   vm_pkg gawk "$J/cmd" && vm_pkg strace "$J/cmd" || return 2
   ln -sfn "$(command -v gawk)" "$J/cmd/bin/awk" || { echo "vm_side: linking gawk as awk failed"; return 2; }
-  if [ ! -e /home/luke/Work/zed ] && [ -f "${ZED_SPEC_DIR-}/DESIGN.md" ]; then
+  if [ ! -e /home/luke/Work/zed ] && { [ -f "${ZED_SPEC_DIR-}/design/README.md" ] || [ -f "${ZED_SPEC_DIR-}/DESIGN.md" ]; }; then
     ln -s "$ZED_SPEC_DIR" /home/luke/Work/zed || { echo "vm_side: linking the spec as /home/luke/Work/zed failed"; return 2; }
   fi
   PATH=$J/cmd/bin:$PATH FARM_OUT=$J/out bash -c "$c"

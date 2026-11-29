@@ -13,8 +13,8 @@
 #   tools/spec_groups.sh --dir         prints the spec checkout the tests find: $ZED_SPEC_DIR when
 #                                      set (a relative one taken from tests/, the directory the
 #                                      tests of zed-tests run in), else the first zed/ holding
-#                                      DESIGN.md in the checkout's parent or above it; nothing
-#                                      when there is none
+#                                      design/README.md or DESIGN.md in the checkout's parent or
+#                                      above it; nothing when there is none
 #   tools/spec_groups.sh --commit      prints the commit of that checkout, or nothing when there is
 #                                      none, it is not a git checkout, or its tracked files have
 #                                      uncommitted changes (tools/merge_check.sh keeps it in its
@@ -57,7 +57,8 @@ spec_dir() {
   d=$(pwd)
   while [ "$d" != / ]; do
     d=$(dirname "$d")
-    [ -f "$d/zed/DESIGN.md" ] && echo "${d%/}/zed" && return
+    # design/README.md since the spec split its design (2026-11-29); DESIGN.md before.
+    { [ -f "$d/zed/design/README.md" ] || [ -f "$d/zed/DESIGN.md" ]; } && echo "${d%/}/zed" && return
   done
 }
 case $mode in

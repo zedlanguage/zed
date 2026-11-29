@@ -14,7 +14,7 @@ use zedc::parse::TOP;
 use crate::layer::{Parsed, WordTable, add_holes, analyze, label_at};
 use crate::spec::{Fence, Spec, zed_fences};
 use crate::syntax::{lex, parse};
-use crate::text::{base_name, elided};
+use crate::text::elided;
 
 /// The layer named by a `// layer Lk` line. A fence's label may be on any line, since its first
 /// line is usually its `// [d4]` header; the layer checker reads only a program's first line.
@@ -80,12 +80,11 @@ fn lay(fence: Fence, spec: &Spec, table: &WordTable) -> Result<LaidFence, String
 /// O(F · (TOP + 1) parses) for F fences.
 pub fn of_document(path: &str, spec: &Spec) -> Result<Vec<LaidFence>, String> {
     let table = WordTable::read(&spec.design)?;
-    let name = base_name(path);
     zed_fences(path)?
         .into_iter()
         .map(|fence| {
-            let line = fence.line;
-            lay(fence, spec, &table).map_err(|e| format!("{name}:{line}: {e}"))
+            let at = fence.at.clone();
+            lay(fence, spec, &table).map_err(|e| format!("{at}: {e}"))
         })
         .collect()
 }

@@ -1,14 +1,15 @@
-//! The spec checkout, for the tests that read DESIGN.md and EXAMPLES.md in place. Those tests
+//! The spec checkout, for the tests that read the design and EXAMPLES.md in place. Those tests
 //! are compiled only with the feature `spec` of this crate, so a clone of this repository
 //! without the spec builds and tests without them; tools/run_tests.sh always turns the feature
 //! on, so the local suite never leaves them out. This module itself is always compiled, so that
 //! its own unit tests run in every build of the crate's library.
 //!
 //! The checkout is the directory named by [`VAR`] when that is set, and otherwise the first
-//! directory `zed` holding DESIGN.md beside this repository or beside one of its ancestors, so
-//! that the spec beside the main checkout is found from that checkout, from a worktree under
-//! `wt/`, and from the build root zrun mounts a worktree at. A test never passes without
-//! reading the spec: where it is not found, the test fails and names the paths tried.
+//! directory `zed` holding the design (`is_spec`) beside this repository or beside one of its
+//! ancestors, so that the spec beside the main checkout is found from that checkout, from a
+//! worktree under `wt/`, and from the build root zrun mounts a worktree at. A test never
+//! passes without reading the spec: where it is not found, the test fails and names the paths
+//! tried.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -34,9 +35,9 @@ pub fn root() -> String {
     dir().display().to_string()
 }
 
-/// The path of the spec's DESIGN.md.
+/// The path of the spec's design: the directory `design/` ([`zed_tools::document`]).
 pub fn design_path() -> String {
-    format!("{}/DESIGN.md", root())
+    zed_tools::document::design_path(&root())
 }
 
 /// The path of the spec's EXAMPLES.md.
@@ -44,10 +45,20 @@ pub fn examples_path() -> String {
     format!("{}/EXAMPLES.md", root())
 }
 
-/// The text of the spec's DESIGN.md, read once per test binary.
+/// The text of the spec's design, its modules joined in order, read once per test binary.
 pub fn design() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| read(&design_path()))
+    TEXT.get_or_init(|| {
+        zed_tools::document::Document::read(&design_path())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .text
+    })
+}
+
+/// Whether `dir` is a spec checkout: it holds the design, `design/README.md`, or the single file
+/// `DESIGN.md` of a checkout from before the split (plan row SPEC-design-dir-fallback).
+fn is_spec(dir: &Path) -> bool {
+    dir.join("design").join("README.md").is_file() || dir.join("DESIGN.md").is_file()
 }
 
 /// The desugaring rules of the spec (the ```` ```desugar ```` fence of sec:grammar), each line
@@ -74,22 +85,21 @@ pub fn read(path: &str) -> String {
 pub fn locate(var: Option<&OsStr>, repo: &Path) -> Result<PathBuf, String> {
     if let Some(var) = var {
         let dir = PathBuf::from(var);
-        return if dir.join("DESIGN.md").is_file() {
+        return if is_spec(&dir) {
             Ok(dir)
         } else {
             Err(format!(
                 "{VAR}={var:?}, but {} is not a file",
-                dir.join("DESIGN.md").display()
+                dir.join("design").join("README.md").display()
             ))
         };
     }
     let mut tried = Vec::new();
     for up in repo.ancestors().skip(1) {
-        let design = up.join("zed").join("DESIGN.md");
-        if design.is_file() {
+        if is_spec(&up.join("zed")) {
             return Ok(up.join("zed"));
         }
-        tried.push(design.display().to_string());
+        tried.push(up.join("zed/design/README.md").display().to_string());
     }
     Err(format!(
         "no spec checkout: {VAR} is not set, and none of {} is a file; set {VAR} to the spec \
@@ -112,11 +122,20 @@ mod tests {
         path
     }
 
-    /// The directory `rel` under `root`, made, with a DESIGN.md in it.
+    /// The directory `rel` under `root`, made, with a design `design/README.md` in it.
     fn spec(root: &Path, rel: &str) -> PathBuf {
         let path = dir(root, rel);
-        fs::write(path.join("DESIGN.md"), "# Zed\n").expect("writing a test file");
+        fs::create_dir_all(path.join("design")).expect("making a test directory");
+        fs::write(path.join("design/README.md"), "# Zed\n").expect("writing a test file");
         path
+    }
+
+    #[test]
+    fn a_checkout_with_the_single_file_of_before_the_split_is_a_spec() {
+        let t = crate::scratch::scratch("spec-single-file");
+        let old = dir(&t, "Work/zed");
+        fs::write(old.join("DESIGN.md"), "# Zed\n").expect("writing a test file");
+        assert_eq!(locate(None, &dir(&t, "Work/zed-impl")), Ok(old));
     }
 
     #[test]
@@ -146,10 +165,10 @@ mod tests {
         match locate(None, &repo) {
             Ok(found) => assert!(!found.starts_with(&repo), "{}", found.display()),
             Err(e) => {
-                let tried = t.join("Work/zed/DESIGN.md");
+                let tried = t.join("Work/zed/design/README.md");
                 assert!(e.contains(&tried.display().to_string()), "{e}");
                 assert!(e.contains(VAR), "{e}");
-                assert!(!e.contains("zed-impl/zed/DESIGN.md"), "{e}");
+                assert!(!e.contains("zed-impl/zed/design"), "{e}");
             }
         }
     }
@@ -172,7 +191,7 @@ mod tests {
         let err = locate(Some(empty.as_os_str()), &repo).unwrap_err();
         assert!(err.contains(VAR), "{err}");
         assert!(
-            err.contains(&empty.join("DESIGN.md").display().to_string()),
+            err.contains(&empty.join("design/README.md").display().to_string()),
             "{err}"
         );
         assert!(locate(Some(OsStr::new("")), &repo).is_err());

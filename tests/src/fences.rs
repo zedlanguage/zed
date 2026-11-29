@@ -16,11 +16,13 @@ use zedc::fence;
 /// A fence of DESIGN.md, EXAMPLES.md or README.md, with its layer.
 #[derive(Clone, Debug)]
 pub struct DocFence {
-    /// Its document, section and place among the fences of that section: `DESIGN.md
+    /// Its document, section and place among the fences of that section: `design
     /// [sec:remap_law] 1`. Expected outputs are keyed by it, so that an edit in one section of
-    /// the document changes no other section's keys.
+    /// the document, or a move of a section to another module of the design, changes no other
+    /// key.
     pub key: String,
-    /// The document and line of its ```` ```zed ````, for messages: `DESIGN.md:196`.
+    /// The file and line of its ```` ```zed ````, for messages:
+    /// `design/b-semantics/03-ports.md:12`.
     pub at: String,
     /// The layer from which it is parsed, checked and run.
     pub layer: u32,
@@ -37,7 +39,7 @@ impl From<LaidFence> for DocFence {
         let f = l.fence;
         DocFence {
             key: format!("{} [{}] {}", f.file, f.section, f.index),
-            at: format!("{}:{}", f.file, f.line),
+            at: f.at,
             layer: l.layer,
             ring: l.ring,
             notation: l.notation,

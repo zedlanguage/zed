@@ -34,7 +34,7 @@ use zedc::parse::TOP;
 
 use crate::spec::Spec;
 use crate::syntax::{lex, parse};
-use crate::text::{elided, read_text};
+use crate::text::elided;
 use crate::{Outcome, say};
 
 /// The non-empty backtick spans of `s`, for this audit and for the table of words (`super`).
@@ -266,10 +266,10 @@ pub fn audit(spec: &Spec, design: &str) -> Audit {
     a
 }
 
-/// Prints the audit of `spec`'s DESIGN.md; fails if a span is listed that its sentence does
-/// not allow.
+/// Prints the audit of `spec`'s design ([`crate::document::Document::read`]); fails if a span
+/// is listed that its sentence does not allow.
 pub fn report(spec: &Spec, out: &mut String) -> Outcome {
-    let a = audit(spec, &read_text(&spec.design)?);
+    let a = audit(spec, &crate::document::Document::read(&spec.design)?.text);
     let mut bad = 0;
     for l in &a.listed {
         let how = if l.allowed { "allowed" } else { "NOT ALLOWED" };

@@ -68,16 +68,13 @@ fn every_l1_fence_passes_but_for_its_free_names() {
         alternatives,
         [
             // 5 since the fence of removing a file (SPEC-file-remove) is the 4th of sec:ports.
-            "DESIGN.md [sec:ports] 5",
-            "DESIGN.md [sec:checking_in_zed] 1"
+            "design [sec:ports] 5",
+            "design [sec:checking_in_zed] 1"
         ]
     );
     assert_eq!(
         declared,
-        [
-            "DESIGN.md [sec:memory] 1",
-            "EXAMPLES.md [5. Conditionals] 1"
-        ]
+        ["design [sec:memory] 1", "EXAMPLES.md [5. Conditionals] 1"]
     );
     assert_eq!(
         ascribed,

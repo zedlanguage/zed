@@ -51,7 +51,7 @@ fn an_undefined_label_is_reported_with_its_file_and_line() {
         checked(&design(""), &[("src/a.rs", src)]),
         (
             false,
-            "src/a.rs:2: sec:keys is not a label in DESIGN.md\n".into()
+            "src/a.rs:2: sec:keys is not a label in the design\n".into()
         )
     );
 }
@@ -63,7 +63,7 @@ fn a_label_that_a_defined_one_begins_with_is_reported() {
     assert!(!ok);
     assert_eq!(
         out,
-        "STATUS.md:1: sec:checking is not a label in DESIGN.md\n"
+        "STATUS.md:1: sec:checking is not a label in the design\n"
     );
 }
 
@@ -73,7 +73,7 @@ fn an_undefined_step_is_reported() {
     assert!(!ok);
     assert_eq!(
         out,
-        "src/a.rs:1: L1.3 is not a step in DESIGN.md\nsrc/a.rs:1: L1.2b is not a step in DESIGN.md\n"
+        "src/a.rs:1: L1.3 is not a step in the design\nsrc/a.rs:1: L1.2b is not a step in the design\n"
     );
 }
 
@@ -102,7 +102,7 @@ fn a_step_followed_by_a_dot_and_a_digit_or_brace_is_no_citation() {
     assert!(!ok);
     assert_eq!(
         out,
-        "src/a.rs:1: L1.3 is not a step in DESIGN.md\nsrc/a.rs:1: L1.4 is not a step in DESIGN.md\n"
+        "src/a.rs:1: L1.3 is not a step in the design\nsrc/a.rs:1: L1.4 is not a step in the design\n"
     );
 }
 
@@ -113,7 +113,7 @@ fn design_md_is_checked_too() {
     assert!(!ok);
     assert_eq!(
         out,
-        "DESIGN.md:5: sec:keys is not a label in DESIGN.md\nDESIGN.md:5: L1.7 is not a step in DESIGN.md\n"
+        "DESIGN.md:5: sec:keys is not a label in the design\nDESIGN.md:5: L1.7 is not a step in the design\n"
     );
 }
 
@@ -126,7 +126,7 @@ fn the_old_ids_a_note_of_a_renumbering_names_are_no_citations() {
     let (ok, out) = checked(&text, &[("DESIGN.md", &text)]);
     assert!(!ok);
     // L1.7, before the note, is still a citation; the ids after it are not.
-    assert_eq!(out, "DESIGN.md:5: L1.7 is not a step in DESIGN.md\n");
+    assert_eq!(out, "DESIGN.md:5: L1.7 is not a step in the design\n");
     let line = "// Steps L9.1 and L9.2 were renumbered on 2026-11-24.";
     assert!(!checked(&design(""), &[("src/a.rs", line)]).0);
 }
@@ -141,7 +141,7 @@ fn a_step_a_plan_row_adds_to_design_is_accepted() {
     // A step named only in the plan's notes, as L1.2d is, is not one to come.
     let (ok, out) = checked(&design(""), &[(PLAN, plan), ("src/a.rs", "step L1.2d")]);
     assert!(!ok);
-    assert_eq!(out, "src/a.rs:1: L1.2d is not a step in DESIGN.md\n");
+    assert_eq!(out, "src/a.rs:1: L1.2d is not a step in the design\n");
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn the_plan_s_labels_are_checked() {
     assert!(!ok);
     assert_eq!(
         out,
-        "docs/plan_dag.md:1: sec:keys is not a label in DESIGN.md\n"
+        "docs/plan_dag.md:1: sec:keys is not a label in the design\n"
     );
 }
 
@@ -169,8 +169,8 @@ fn a_graph_dagview_saved_is_not_read_but_dagview_s_source_is() {
     assert!(!ok);
     assert_eq!(
         out,
-        "tools/dagview/layout.ts:1: sec:keys is not a label in DESIGN.md\n\
-         tools/dagview/layout.ts:1: L1.9 is not a step in DESIGN.md\n"
+        "tools/dagview/layout.ts:1: sec:keys is not a label in the design\n\
+         tools/dagview/layout.ts:1: L1.9 is not a step in the design\n"
     );
 }
 
