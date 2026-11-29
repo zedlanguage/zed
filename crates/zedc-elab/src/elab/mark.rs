@@ -24,9 +24,42 @@ pub struct Slot {
     pub tys: Arc<[Ty]>,
     /// Whether the argument is `-n` for the literal `n`.
     pub neg: bool,
+    /// Whether the literal lies inside an argument that is more than the literal, `g(254 + 1)`,
+    /// which fills a parameter narrower than its carrier ([`Self::narrow`]): no neighbor is
+    /// kept ([`Self::fits`]; plan row MUTATE-literal-range-sites).
+    pub inside: bool,
 }
 
 impl Slot {
+    /// The slot of a literal inside a larger argument that fills a narrow parameter.
+    pub fn inside() -> Slot {
+        Slot {
+            range: None,
+            tys: Arc::from([]),
+            neg: false,
+            inside: true,
+        }
+    }
+
+    /// Whether the parameter is narrower than the carrier of a value it takes: it is declared
+    /// with a range, or one of its arrow types is not a whole carrier, a variable or the
+    /// unknown, as `0 | 1` or `int | String`. An argument that is more than a literal, as
+    /// `254 + 1`, moves when one of its literals is changed by an amount the mutant alone does
+    /// not bound, so inside such an argument a neighbor may be a value the parameter does not
+    /// hold, which the checker rejects. Proving each neighbor in by the checker's interval of
+    /// the argument is not done: the interval is known only once the argument is elaborated,
+    /// and a closed form exists only for chains of `+` and `-`. The cheaper error ([`Self::fits`])
+    /// is to make no mutant there. At a whole carrier every neighbor, of the literal's own
+    /// carrier, is still a value of the parameter.
+    pub fn narrow(&self) -> bool {
+        let whole = |t: &Ty| {
+            t.dynamic
+                || !t.vars.is_empty()
+                || t.numeric_carrier().is_some_and(|c| *t == Ty::carrier(c))
+        };
+        self.inside || self.range.is_some() || !self.tys.iter().all(whole)
+    }
+
     /// Whether the neighbor `to` of the literal whose value is `was` fits the parameter: the
     /// declared range holds it, and every arrow whose parameter holds the argument's value
     /// holds the neighbor's. The checker tests each call against the range (an `InDomain` need
@@ -38,6 +71,9 @@ impl Slot {
     /// dropping it where another arrow would take it loses one mutant, the cheaper error.
     /// O(arrows) tests of a value against a type, and two comparisons with the range's ends.
     pub fn fits(&self, was: &Value, to: &Value) -> bool {
+        if self.inside {
+            return false;
+        }
         let signed = |v: &Value| match (self.neg, v) {
             (false, _) => v.clone(),
             (true, Value::Float(x)) => Value::float(-x.get()),

@@ -565,6 +565,9 @@ struct FillF<'a> {
     order: Vec<usize>,
     /// A declared function's defaults filled, with the parameters they bind.
     defaults: Vec<(Arc<str>, Term)>,
+    /// Whether the argument being elaborated raised [`Elab::narrow_args`]
+    /// ([`Elab::note_slot`]), which its end lowers.
+    narrowed: bool,
 }
 
 /// A lambda fitted to the function type its slot expects.
@@ -2136,6 +2139,7 @@ impl<'a> Elab<'a> {
             missing: Vec::new(),
             order: Vec::new(),
             defaults: Vec::new(),
+            narrowed: false,
         };
         self.fill(m, Box::new(ff));
     }
@@ -2146,34 +2150,59 @@ impl<'a> Elab<'a> {
     /// TESTS-L25.8-neighbors). `j` indexes the declared parameters, which the signature's
     /// parameters follow in order. An ordinary elaboration keeps nothing. O(arrows) clones of
     /// a type, each O(1) or its size, per such argument.
-    fn note_slot(&mut self, callee: &Callee<'a>, j: usize, a: &Expr) {
+    ///
+    /// Where `a` is more than a literal, as `254 + 1`, and the parameter is narrow
+    /// ([`Slot::narrow`]), it raises [`Self::narrow_args`] and returns true, and the caller
+    /// lowers it when the argument is elaborated (`Frame::Fill`): each literal inside keeps no
+    /// neighbor (plan row MUTATE-literal-range-sites; a mutant `g(254 + 2)` of `g(254 + 1)`,
+    /// `g` taking `u8`, is a program the checker rejects). An argument whose parameter is not
+    /// known is not counted. The two other sites of that row, a literal bound to a name of a
+    /// declared type (`x: u8 = 255;`) and a literal result of a function of a declared result
+    /// type (`f() -> u8 = 255`), cannot occur today: the grammar has both at L1, but zedc
+    /// rejects them before any mutant is made, as forms it does not read yet
+    /// (crates/zedc-syntax/src/ast/stmts.rs, the `"Result"` arm, and builder.rs `kind_of`, "the
+    /// declared result type" and "the binding with a declared type"). When zedc reads them,
+    /// their literal takes the declared type as a [`Slot`] of that range.
+    fn note_slot(&mut self, callee: &Callee<'a>, j: usize, a: &Expr) -> bool {
         if self.marks.is_none() {
-            return;
+            return false;
         }
         let (inner, neg) = match &a.kind {
             ExprKind::Unary(UnaryOp::Neg, x) => (&**x, true),
             _ => (a, false),
         };
-        if !numeric(inner) {
-            return;
-        }
         let sig: &Sig = match *callee {
             Callee::Value(_, sig) => sig,
             Callee::Declared(id, _) => match self.info.sigs.get(&id) {
                 Some(sig) => sig,
-                None => return,
+                None => return false,
             },
         };
         let Some(param) = sig.params.get(j) else {
-            return;
+            return false;
         };
         let range = (param.range.as_ref()).and_then(|r| r.int()).cloned();
         let tys: Option<Arc<[_]>> = (sig.arrows.iter())
             .map(|arrow| arrow.params.get(j).cloned())
             .collect();
-        if let Some(tys) = tys {
-            self.slots.insert(inner.span, Slot { range, tys, neg });
+        let Some(tys) = tys else {
+            return false;
+        };
+        let slot = Slot {
+            range,
+            tys,
+            neg,
+            inside: false,
+        };
+        if numeric(inner) {
+            self.slots.insert(inner.span, slot);
+            return false;
         }
+        if !slot.narrow() {
+            return false;
+        }
+        self.narrow_args += 1;
+        true
     }
 
     /// The next argument of a call, or what follows once they are all elaborated.
@@ -2187,7 +2216,7 @@ impl<'a> Elab<'a> {
                 let who = ff.callee.who();
                 self.misfit(a.span, Misfit::Named(name), &who, ff.callee.called())
             } else {
-                self.note_slot(&ff.callee, ff.next, a);
+                ff.narrowed = self.note_slot(&ff.callee, ff.next, a);
                 ff.pending = ff.next;
                 ff.next += 1;
                 ff.pi += 1;
@@ -2227,7 +2256,7 @@ impl<'a> Elab<'a> {
                     self.misfit(a.span, misfit, &who, ff.callee.called())
                 }
                 Some(j) => {
-                    self.note_slot(&ff.callee, j, a);
+                    ff.narrowed = self.note_slot(&ff.callee, j, a);
                     ff.pending = j;
                     ff.ni += 1;
                     m.k(Frame::Fill(ff));
@@ -3769,6 +3798,9 @@ impl<'a> Elab<'a> {
                 m.give(t);
             }
             Frame::Fill(mut ff) => {
+                if std::mem::take(&mut ff.narrowed) {
+                    self.narrow_args -= 1;
+                }
                 let t = m.t();
                 ff.ok &= t.is_some();
                 ff.slots[ff.pending] = t;

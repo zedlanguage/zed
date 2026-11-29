@@ -13676,6 +13676,11 @@ impl Scope {
                 return false;
             }
         }
+        if live_side.is_none()
+            && (c.lin.terms.keys()).any(|a| matches!(a, Atom::Sym(n) if !self.self_bound(n)))
+        {
+            return self.admit_decided(&c);
+        }
         let mut names = Clone::clone(&self.names);
         let mut positive = None;
         let mut negative = None;
@@ -13894,6 +13899,63 @@ impl Scope {
         self.relation.defer(body);
         names.relation = Some(self.relation.mark());
         self.names = names;
+        true
+    }
+
+    /// Admits the test `c`, `lin >= 0` of one or two names one of which is bound to a summary
+    /// over other names (not [`Scope::self_bound`]), when the products already decide it: the
+    /// least value of `lin` over the box of the names' integer intervals is at least 0. The
+    /// relation is left as it is and the paths' mark set to it, so the tests after it are
+    /// still admitted. False, and the scope unchanged, otherwise.
+    // Proof that the scope's points do not change: each name's product is the exact projection
+    // of the scope onto it (the paths' products by the shortest-path argument of
+    // `NameProducts::hold`, a fresh binding's by its image), so every point of the scope has
+    // each name in its interval; `lin` is linear, so at every such point it is at least its
+    // least value over the box, the sum of `k * lo` for `k > 0` and `k * hi` for `k < 0`. So
+    // the test holds at every point: no product changes, no end moves (nothing goes in
+    // `direct`), no premise is added, and the relation needs no conjunct. The conjunct must
+    // not be added: a name bound to a summary is no coordinate the relation constrains (the
+    // solver reads it through its binding, `Scope::through_terms`, and its relation keeps no
+    // conjunct for a test the products imply), so `lin >= 0` in the relation would cut the
+    // relation's points along that name, and `path_check::compare` rejects that (checked:
+    // `w1 >= 0` deferred gave `w1@5 >= 0 && x0@p0 <= x1@p1 - 1` where the solver has
+    // `x0@p0 <= x1@p1 - 1`). A product with premises holds its bounds only under them, so it
+    // is refused.
+    // Complexity tradeoff (ST-walk-bound-test): naive, the solver takes the test; it adds the
+    // conjunct with `and`, the relation leaves the paths' mark, and every later test of the
+    // chain goes to the solver, Theta(n) a test: 20.0 times the instructions from n = 16 to
+    // 128 through `zedc check` on the family of
+    // `l01_39_scope_relations::path_check::bench::the_checker_testing_names_bound_under_a_chain_is_linear`.
+    // Used: O(t log n) for a test of t <= 2 names, read from their products; the relation does
+    // not grow. A test the box does not decide still goes to the solver: deciding it needs
+    // the relation between the summary's inputs, which the box does not hold.
+    fn admit_decided(&mut self, c: &Con) -> bool {
+        if c.rel != Rel::Ge {
+            return false;
+        }
+        let mut least = c.lin.constant.clone();
+        for (a, k) in &c.lin.terms {
+            let Atom::Sym(n) = a else {
+                return false;
+            };
+            let Some(p) = self.names.product(n) else {
+                return false;
+            };
+            if p.ty.element != Type::int() || !p.premises().is_empty() {
+                return false;
+            }
+            let Some((lo, hi)) = p.ints().bounds() else {
+                return false;
+            };
+            let End::Fin(v) = (if k.is_positive() { lo } else { hi }) else {
+                return false;
+            };
+            least = &least + &(&Int::from(v) * k);
+        }
+        if least.is_negative() {
+            return false;
+        }
+        self.names.relation = Some(self.relation.mark());
         true
     }
 

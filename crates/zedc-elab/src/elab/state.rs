@@ -62,6 +62,13 @@ pub(super) struct Elab<'a> {
     /// literal's span under any `-`: the parameter it fills, which its mark takes
     /// ([`Self::constant`], [`mark::Slot`]).
     pub(super) slots: HashMap<Span, mark::Slot>,
+    /// In a marked elaboration, how many arguments being elaborated are more than a literal
+    /// and fill a narrow parameter ([`mark::Slot::narrow`]): a literal met while this is not
+    /// zero keeps no neighbor ([`mark::Slot::inside`]). One count, raised when such an argument
+    /// is begun and lowered when it ends (`Frame::Fill`), O(1) per argument and per literal,
+    /// where marking each literal of the argument when it is begun costs a walk of the
+    /// argument per enclosing call, O(size · depth).
+    pub(super) narrow_args: usize,
     /// The spans of the checker's errors, by start, each with the greatest end among it and
     /// those before it ([`Self::in_checker_error`]); empty when the checker accepted the unit.
     pub(super) checker_spans: Vec<(usize, usize)>,
@@ -146,6 +153,7 @@ impl<'a> Elab<'a> {
             defaults: HashMap::new(),
             marks: None,
             slots: HashMap::new(),
+            narrow_args: 0,
             checker_spans: Vec::new(),
             sited: HashSet::new(),
             outputs,
@@ -203,8 +211,12 @@ impl<'a> Elab<'a> {
         match &mut self.marks {
             Some(marks) if numeric => {
                 let m = Term::Lit(Value::Int(marks.len() as i64));
+                let slot = match self.narrow_args {
+                    0 => self.slots.get(&e.span).cloned(),
+                    _ => Some(mark::Slot::inside()),
+                };
                 marks.push(Mark {
-                    slot: self.slots.get(&e.span).cloned(),
+                    slot,
                     ..Mark::on(e.span, mark::Kind::Const)
                 });
                 Term::Prim(Prim::Neg, vec![Term::Lit(v), m])
