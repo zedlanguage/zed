@@ -1,0 +1,290 @@
+//! Region dominance tree, intra-region acyclicity, and `O(1)` Euler-interval scoping checks.
+
+use zed_ds::{BitSet, DiGraphBuilder, Dominators, Id, NodeId as DsNodeId, topo_sort};
+
+use crate::error::ZirError;
+use crate::ir::{
+    NodeId, NodeKind, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
+};
+use crate::validate::for_each_child_region;
+
+pub(crate) fn build_region_dominators(
+    module: &ZirModule,
+) -> Result<(Dominators, Vec<RegionId>), ZirError> {
+    let r_count = module.regions.len();
+    let root_id = DsNodeId(u32::try_from(r_count).unwrap_or(u32::MAX));
+    let mut gb = DiGraphBuilder::with_nodes(r_count + 1);
+    let mut owned = BitSet::with_capacity(r_count);
+    let mut root_regions = Vec::with_capacity(module.funcs.len());
+
+    for (_, func) in module.funcs.iter_enumerated() {
+        let reg = get_region(module, func.body)?;
+        if reg.kind != RegionKind::Function {
+            return Err(ZirError::RegionKindMismatch {
+                region: func.body,
+                expected: RegionKind::Function,
+                got: reg.kind,
+            });
+        }
+        if !owned.insert(func.body.index()) {
+            return Err(ZirError::DuplicateRegionOwnership { region: func.body });
+        }
+        gb.add_edge(root_id, DsNodeId(func.body.0));
+        root_regions.push(func.body);
+    }
+
+    for (rid, region) in module.regions.iter_enumerated() {
+        for &nid in &region.nodes {
+            let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
+                node: nid,
+                count: module.nodes.len(),
+            })?;
+            for_each_child_region(module, node.kind, |child, expected_kind| {
+                let child_reg = get_region(module, child)?;
+                if child_reg.kind != expected_kind {
+                    return Err(ZirError::RegionKindMismatch {
+                        region: child,
+                        expected: expected_kind,
+                        got: child_reg.kind,
+                    });
+                }
+                if !owned.insert(child.index()) {
+                    return Err(ZirError::DuplicateRegionOwnership { region: child });
+                }
+                gb.add_edge(DsNodeId(rid.0), DsNodeId(child.0));
+                Ok(())
+            })?;
+        }
+    }
+
+    let graph = gb.build();
+    if let Err(cycle) = topo_sort(&graph) {
+        let regions = cycle.into_iter().map(|n| RegionId(n.0)).collect();
+        return Err(ZirError::RegionCycle { regions });
+    }
+
+    let mut gb_full = DiGraphBuilder::with_nodes(r_count + 1);
+    for u in graph.nodes() {
+        for &v in graph.successors(u) {
+            gb_full.add_edge(u, v);
+        }
+    }
+    for (rid, _) in module.regions.iter_enumerated() {
+        if !owned.contains(rid.index()) {
+            gb_full.add_edge(root_id, DsNodeId(rid.0));
+            root_regions.push(rid);
+        }
+    }
+    let full_graph = gb_full.build();
+    let dom =
+        Dominators::compute(&full_graph, root_id).map_err(|_| ZirError::CapacityOverflow {
+            what: "region dominators",
+        })?;
+    Ok((dom, root_regions))
+}
+
+pub(crate) fn check_intra_region_acyclicity(
+    module: &ZirModule,
+    dom: &Dominators,
+) -> Result<Vec<Vec<NodeId>>, ZirError> {
+    let mut local_pos = vec![u32::MAX; module.nodes.len()];
+    for (_, region) in module.regions.iter_enumerated() {
+        for (pos, &nid) in region.nodes.iter().enumerate() {
+            local_pos[nid.index()] = u32::try_from(pos).unwrap_or(u32::MAX);
+        }
+    }
+
+    let mut orders = Vec::with_capacity(module.regions.len());
+    for (rid, region) in module.regions.iter_enumerated() {
+        let mut gb = DiGraphBuilder::with_nodes(region.nodes.len());
+        let mut already_ordered = true;
+        for (u_pos, &nid) in region.nodes.iter().enumerate() {
+            for &inp in module.node_inputs(nid).unwrap_or(&[]) {
+                let def = get_value(module, inp)?;
+                if !dom.dominates(DsNodeId(def.region.0), DsNodeId(rid.0)) {
+                    return Err(ZirError::ScopeViolation {
+                        value: inp,
+                        def_region: def.region,
+                        use_region: rid,
+                        use_node: Some(nid),
+                    });
+                }
+                if def.region == rid
+                    && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
+                {
+                    let d_pos = local_pos[def_nid.index()] as usize;
+                    if d_pos >= u_pos {
+                        already_ordered = false;
+                    }
+                    gb.add_edge(
+                        DsNodeId(u32::try_from(d_pos).unwrap_or(u32::MAX)),
+                        DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
+                    );
+                }
+            }
+        }
+        let sorted = topo_sort(&gb.build()).map_err(|cycle| ZirError::ValueCycle {
+            region: rid,
+            nodes: cycle.into_iter().map(|n| region.nodes[n.index()]).collect(),
+        })?;
+        if already_ordered {
+            orders.push(region.nodes.clone());
+        } else {
+            orders.push(
+                sorted
+                    .into_iter()
+                    .map(|n| region.nodes[n.index()])
+                    .collect(),
+            );
+        }
+    }
+    Ok(orders)
+}
+
+struct TourFrame {
+    rid: RegionId,
+    cursor: usize,
+    active_node: Option<NodeId>,
+    pending_children: Vec<RegionId>,
+}
+
+struct TourState {
+    region_start: Vec<u32>,
+    region_end: Vec<u32>,
+    node_start: Vec<u32>,
+    node_end: Vec<u32>,
+    live_from: Vec<u32>,
+    timer: u32,
+}
+
+impl TourState {
+    fn new(module: &ZirModule) -> Self {
+        Self {
+            region_start: vec![0u32; module.regions.len()],
+            region_end: vec![0u32; module.regions.len()],
+            node_start: vec![0u32; module.nodes.len()],
+            node_end: vec![0u32; module.nodes.len()],
+            live_from: vec![u32::MAX; module.values.len()],
+            timer: 0,
+        }
+    }
+
+    fn enter(&mut self, module: &ZirModule, rid: RegionId, stack: &mut Vec<TourFrame>) {
+        self.timer = self.timer.saturating_add(1);
+        self.region_start[rid.index()] = self.timer;
+        if let Some(reg) = module.regions.get(rid) {
+            for &param in &reg.params {
+                self.live_from[param.index()] = self.timer;
+            }
+        }
+        stack.push(TourFrame {
+            rid,
+            cursor: 0,
+            active_node: None,
+            pending_children: Vec::new(),
+        });
+    }
+}
+
+pub(crate) fn check_dominance_and_scoping(
+    module: &ZirModule,
+    dom: &Dominators,
+    root_regions: &[RegionId],
+    region_orders: &[Vec<NodeId>],
+) -> Result<(), ZirError> {
+    let mut st = TourState::new(module);
+    let mut stack: Vec<TourFrame> = Vec::new();
+    for &root in root_regions {
+        st.enter(module, root, &mut stack);
+        while let Some(frame) = stack.last_mut() {
+            if let Some(child) = frame.pending_children.pop() {
+                st.enter(module, child, &mut stack);
+                continue;
+            }
+            if let Some(finished) = frame.active_node.take() {
+                st.timer = st.timer.saturating_add(1);
+                st.node_end[finished.index()] = st.timer;
+                for &out_vid in module.node_outputs(finished).unwrap_or(&[]) {
+                    st.live_from[out_vid.index()] = st.timer;
+                }
+            }
+            let order = &region_orders[frame.rid.index()];
+            if frame.cursor < order.len() {
+                let nid = order[frame.cursor];
+                frame.cursor += 1;
+                st.timer = st.timer.saturating_add(1);
+                st.node_start[nid.index()] = st.timer;
+                frame.active_node = Some(nid);
+                if let Some(node) = module.nodes.get(nid) {
+                    collect_child_regions_rev(module, node.kind, &mut frame.pending_children);
+                }
+            } else {
+                st.timer = st.timer.saturating_add(1);
+                st.region_end[frame.rid.index()] = st.timer;
+                stack.pop();
+            }
+        }
+    }
+    verify_all_uses(module, dom, &st)
+}
+
+fn verify_all_uses(module: &ZirModule, dom: &Dominators, st: &TourState) -> Result<(), ZirError> {
+    for (rid, region) in module.regions.iter_enumerated() {
+        for &nid in &region.nodes {
+            let n_s = st.node_start[nid.index()];
+            let n_e = st.node_end[nid.index()];
+            for &inp in module.node_inputs(nid).unwrap_or(&[]) {
+                let def = get_value(module, inp)?;
+                let ok =
+                    st.live_from[inp.index()] <= n_s && n_e <= st.region_end[def.region.index()];
+                if !ok {
+                    return Err(ZirError::ScopeViolation {
+                        value: inp,
+                        def_region: def.region,
+                        use_region: rid,
+                        use_node: Some(nid),
+                    });
+                }
+            }
+        }
+        let r_e = st.region_end[rid.index()];
+        for &res in &region.results {
+            let def = get_value(module, res)?;
+            let ok = dom.dominates(DsNodeId(def.region.0), DsNodeId(rid.0))
+                && st.live_from[res.index()] <= r_e
+                && r_e <= st.region_end[def.region.index()];
+            if !ok {
+                return Err(ZirError::ScopeViolation {
+                    value: res,
+                    def_region: def.region,
+                    use_region: rid,
+                    use_node: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_child_regions_rev(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
+    let start_len = out.len();
+    let _ = for_each_child_region(module, kind, |child, _| {
+        out.push(child);
+        Ok(())
+    });
+    out[start_len..].reverse();
+}
+
+fn get_region(module: &ZirModule, rid: RegionId) -> Result<&crate::ir::Region, ZirError> {
+    module.regions.get(rid).ok_or(ZirError::RegionOutOfBounds {
+        region: rid,
+        count: module.regions.len(),
+    })
+}
+
+fn get_value(module: &ZirModule, vid: ValueId) -> Result<&ValueDef, ZirError> {
+    module.values.get(vid).ok_or(ZirError::ValueOutOfBounds {
+        value: vid,
+        count: module.values.len(),
+    })
+}

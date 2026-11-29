@@ -39,10 +39,24 @@ pub mod builtin_atom {
     pub const TYPE_MISMATCH: u32 = 6;
     /// Heap memory limit exceeded or OS allocation failed (`#allocFailed`).
     pub const ALLOC_FAILED: u32 = 7;
+    /// Alias for [`ALLOC_FAILED`] matching `#outOfMemory` resource limit checks.
+    pub const OUT_OF_MEMORY: u32 = ALLOC_FAILED;
     /// Non-UTF-8 byte slice or non-character split boundary (`#invalidUtf8`).
     pub const INVALID_UTF8: u32 = 8;
     /// Closure called with mismatched argument count (`#arityMismatch`).
     pub const ARITY_MISMATCH: u32 = 9;
+    /// Wall-clock duration or step budget exceeded (`#timeout`).
+    pub const TIMEOUT: u32 = 10;
+    /// Attempted port operation without an explicit capability grant (`#permissionDenied`).
+    pub const PERMISSION_DENIED: u32 = 11;
+    /// Underlying operating-system or virtual port I/O error (`#ioError`).
+    pub const IO_ERROR: u32 = 12;
+    /// Replayed execution diverged from the recorded trace (`#replayMismatch`).
+    pub const REPLAY_MISMATCH: u32 = 13;
+    /// Resource limit configuration was negative, malformed, or overflowed (`#invalidLimit`).
+    pub const INVALID_LIMIT: u32 = 14;
+    /// Canonical success status atom (`#ok`).
+    pub const OK: u32 = 15;
 }
 
 /// C-ABI 16-byte tagged value word passed between generated native code and `zed-rt`.

@@ -1,0 +1,478 @@
+//! Negative validation tests for RVSDG node/region arities and region kinds.
+
+use std::error::Error;
+
+use zed_intern::Interner;
+use zed_num::Int;
+use zed_span::Span;
+use zed_zir::{
+    ApplyTarget, ConstVal, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, PortOp, PrimOp, RegionKind,
+    ZirError, ZirType, validate_module,
+};
+
+type TestRes = Result<(), Box<dyn Error>>;
+
+#[test]
+fn rejects_gamma_theta_lambda_and_else_handle_mismatches() -> TestRes {
+    let mut interner = Interner::new();
+    let f = interner.intern("f");
+    let a = interner.intern("err");
+    let span = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+
+    // Gamma branch result mismatch.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::typed(None, ZirType::Bool)], true, span)?;
+    let (br0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, c1) = b.emit_const(br0, ConstVal::Int(Int::from(1)), int_f.clone(), span)?;
+    b.set_region_results(br0, &[c1])?;
+    let (br1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, g_out) = b.emit_gamma(
+        r0,
+        p0[0],
+        &[],
+        &[br0, br1],
+        std::slice::from_ref(&int_f),
+        span,
+    )?;
+    b.set_region_results(r0, &[g_out[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "gamma branch results",
+            ..
+        })
+    ));
+
+    // Gamma with 0 branches.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::typed(None, ZirType::Bool)], true, span)?;
+    let _ = b.emit_gamma(r0, p0[0], &[], &[], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "gamma branches",
+            ..
+        })
+    ));
+
+    // Theta body result count mismatch (expected carried + 1).
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(tb, &[tp[0]])?;
+    let (_, th) = b.emit_theta(r0, tb, &[p0[0]], std::slice::from_ref(&int_f), span)?;
+    b.set_region_results(r0, &[th[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "theta body results",
+            ..
+        })
+    ));
+
+    // Lambda results mismatch.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (lb, _) = b.create_region(RegionKind::Lambda, &[])?;
+    let (_, lv) = b.emit_lambda(r0, lb, 0, 1, &[], EdgeFact::unknown(), span)?;
+    b.set_region_results(r0, &[lv])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "lambda results",
+            ..
+        })
+    ));
+
+    // ElseHandle duplicate atom.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let atom_p = [ParamSpec::typed(None, ZirType::Atom(None))];
+    let (h1, _) = b.create_region(RegionKind::ElseHandler, &atom_p)?;
+    let (h2, _) = b.create_region(RegionKind::ElseHandler, &atom_p)?;
+    let _ = b.emit_else_handle(
+        r0,
+        eb,
+        &[
+            ElseArm {
+                atom: a,
+                handler: h1,
+            },
+            ElseArm {
+                atom: a,
+                handler: h2,
+            },
+        ],
+        None,
+        &[],
+        &[],
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::DuplicateElseAtom { .. })
+    ));
+
+    // Region kind mismatch (Function region used as ThetaBody).
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (bad_tb, _) = b.create_region(RegionKind::Function, &[])?;
+    let (_, c_f) = b.emit_const(
+        bad_tb,
+        ConstVal::Bool(false),
+        EdgeFact::typed(ZirType::Bool),
+        span,
+    )?;
+    b.set_region_results(bad_tb, &[c_f])?;
+    let _ = b.emit_theta(r0, bad_tb, &[], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionKindMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_apply_prim_load_param_return_and_port_mismatches() -> TestRes {
+    let mut interner = Interner::new();
+    let f = interner.intern("f");
+    let p = interner.intern("io");
+    let span = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+
+    // Prim arity mismatch (Add given 1 input).
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let _ = b.emit_prim(r0, PrimOp::Add, &[p0[0]], int_f.clone(), span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch {
+            expected: 2,
+            got: 1,
+            ..
+        })
+    ));
+
+    // LoadParam out-of-bounds index.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (_, lp) = b.emit_load_param(r0, 0, EdgeFact::unknown(), span)?;
+    b.set_region_results(r0, &[lp])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ParamIndexOutOfBounds { .. })
+    ));
+
+    // Return arity mismatch.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let _ = b.emit_return(r0, &[p0[0]], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch { .. })
+    ));
+
+    // PortCall Push arity mismatch.
+    let mut b = ModuleBuilder::new();
+    let st_f = EdgeFact::typed(ZirType::State(p));
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(st_f.clone())], true, span)?;
+    let _ = b.emit_port_call(r0, p, PortOp::Push, &[p0[0]], &[st_f], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch {
+            expected: 2,
+            got: 1,
+            ..
+        })
+    ));
+
+    // PortCall Sync with 0 inputs.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let _ = b.emit_port_call(r0, p, PortOp::Sync, &[], std::slice::from_ref(&int_f), span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch { .. })
+    ));
+
+    // Direct Apply arity mismatch.
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    b.set_region_results(r0, &[p0[0]])?;
+    let _ = b.emit_apply(
+        r0,
+        ApplyTarget::Direct(fid),
+        &[],
+        std::slice::from_ref(&int_f),
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch {
+            expected: 1,
+            got: 0,
+            ..
+        })
+    ));
+
+    // Indirect Apply arity mismatch against Lambda & Function type.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (lb, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(lb, &[lp[0]])?;
+    let fn_ty = ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    };
+    let (_, lam) = b.emit_lambda(r0, lb, 1, 1, &[], EdgeFact::typed(fn_ty), span)?;
+    let (_, res) = b.emit_apply(
+        r0,
+        ApplyTarget::Indirect,
+        &[lam, p0[0], p0[0]],
+        std::slice::from_ref(&int_f),
+        span,
+    )?;
+    b.set_region_results(r0, &[res[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch { .. })
+    ));
+
+    // Additional output & child-region arity mismatches across Const, Prim, LoadParam, Return,
+    // Lambda, Apply, Gamma, Theta, ElseHandle, and PortCall.
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let cid = b.add_const(ConstVal::Unit)?;
+    let _ = b.emit_node(
+        r0,
+        zed_zir::NodeKind::Const(cid),
+        &[p0[0]],
+        &[EdgeFact::unknown()],
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let cid = b.add_const(ConstVal::Unit)?;
+    let _ = b.emit_node(r0, zed_zir::NodeKind::Const(cid), &[], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::OutputArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let _ = b.emit_node(
+        r0,
+        zed_zir::NodeKind::LoadParam { index: 0 },
+        &[p0[0]],
+        std::slice::from_ref(&int_f),
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let _ = b.emit_node(
+        r0,
+        zed_zir::NodeKind::Return,
+        &[p0[0]],
+        std::slice::from_ref(&int_f),
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::OutputArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (lb, _) = b.create_region(RegionKind::Lambda, &[])?;
+    let _ = b.emit_lambda(r0, lb, 1, 0, &[p0[0]], EdgeFact::unknown(), span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "lambda params",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    b.set_region_results(r0, &[p0[0]])?;
+    let _ = b.emit_apply(r0, ApplyTarget::Direct(fid), &[p0[0]], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::OutputArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (lb, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(lb, &[lp[0]])?;
+    let (_, lam) = b.emit_lambda(r0, lb, 1, 1, &[], EdgeFact::unknown(), span)?;
+    let _ = b.emit_apply(r0, ApplyTarget::Indirect, &[lam, p0[0]], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::OutputArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(
+        f,
+        &[
+            ParamSpec::typed(None, ZirType::Bool),
+            ParamSpec::new(int_f.clone()),
+        ],
+        true,
+        span,
+    )?;
+    let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let _ = b.emit_gamma(r0, p0[0], &[p0[1]], &[br], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "gamma branch params",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (tb, _) = b.create_region(RegionKind::ThetaBody, &[])?;
+    let _ = b.emit_theta(r0, tb, &[p0[0]], std::slice::from_ref(&int_f), span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "theta body params",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (tb, _) = b.create_region(RegionKind::ThetaBody, &[])?;
+    let _ = b.emit_theta(r0, tb, &[p0[0]], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::OutputArityMismatch { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, p0) = b.begin_function(f, &[ParamSpec::new(int_f.clone())], true, span)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let _ = b.emit_else_handle(r0, eb, &[], None, &[p0[0]], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "else-handle body params",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let _ = b.emit_else_handle(r0, eb, &[], None, &[], std::slice::from_ref(&int_f), span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "else-handle body results",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (eh, _) = b.create_region(RegionKind::ElseHandler, &[])?;
+    let _ = b.emit_else_handle(
+        r0,
+        eb,
+        &[ElseArm {
+            atom: p,
+            handler: eh,
+        }],
+        None,
+        &[],
+        &[],
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "else-handle arm params",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (eh, _) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::typed(None, ZirType::Atom(None))],
+    )?;
+    let (_, c1) = b.emit_const(eh, ConstVal::Int(Int::from(1)), int_f.clone(), span)?;
+    b.set_region_results(eh, &[c1])?;
+    let _ = b.emit_else_handle(
+        r0,
+        eb,
+        &[ElseArm {
+            atom: p,
+            handler: eh,
+        }],
+        None,
+        &[],
+        &[],
+        span,
+    )?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "else-handle arm results",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (ed, _) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::typed(None, ZirType::Atom(None))],
+    )?;
+    let (_, c1) = b.emit_const(ed, ConstVal::Int(Int::from(1)), int_f, span)?;
+    b.set_region_results(ed, &[c1])?;
+    let _ = b.emit_else_handle(r0, eb, &[], Some(ed), &[], &[], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::RegionArityMismatch {
+            role: "else-handle default results",
+            ..
+        })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let st = EdgeFact::typed(ZirType::State(p));
+    let (_, r0, _) = b.begin_function(f, &[], true, span)?;
+    let _ = b.emit_port_call(r0, p, PortOp::Read, &[], &[EdgeFact::unknown(), st], span)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::ArityMismatch {
+            expected: 1,
+            got: 0,
+            ..
+        })
+    ));
+    Ok(())
+}

@@ -1,6 +1,6 @@
 [package]
 name = "zed-domains"
-description = "Exact unbounded refinement domains: intervals, congruences, and reduced products"
+description = "Exact unbounded refinement domains, Bourdoncle WTO fixpoints, and tractable O(n log n) relational solvers"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -8,7 +8,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+thiserror.workspace = true
+zed-ds.workspace = true
 zed-num.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

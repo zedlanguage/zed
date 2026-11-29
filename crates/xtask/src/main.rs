@@ -80,9 +80,9 @@ fn workspace_root() -> PathBuf {
 fn crate_layer(name: &str) -> Option<u8> {
     match name {
         "zed-span" | "zed-intern" | "zed-hash" | "zed-num" | "zed-diag" | "zed-ds" => Some(0),
-        "zed-syntax" | "zed-kernel" | "zed-domains" => Some(1),
+        "zed-syntax" | "zed-kernel" | "zed-domains" | "zed-zir" => Some(1),
         "zed-types" | "zed-resolve" | "zed-check" => Some(2),
-        "zed-zir" | "zed-stage" | "zed-opt" | "zed-verify" => Some(3),
+        "zed-stage" | "zed-opt" | "zed-verify" => Some(3),
         "zed-rt" | "zed-codegen" | "zed-driver" | "zedc" => Some(4),
         "zed-benchkit" | "xtask" => Some(5),
         _ => None,
@@ -417,8 +417,9 @@ mod tests {
         assert_eq!(crate_layer("zed-span"), Some(0));
         assert_eq!(crate_layer("zed-ds"), Some(0));
         assert_eq!(crate_layer("zed-kernel"), Some(1));
+        assert_eq!(crate_layer("zed-zir"), Some(1));
         assert_eq!(crate_layer("zed-types"), Some(2));
-        assert_eq!(crate_layer("zed-zir"), Some(3));
+        assert_eq!(crate_layer("zed-opt"), Some(3));
         assert_eq!(crate_layer("zed-rt"), Some(4));
         assert_eq!(crate_layer("xtask"), Some(5));
         assert_eq!(crate_layer("unknown"), None);

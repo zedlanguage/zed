@@ -1,0 +1,421 @@
+//! Iterative streaming S-expression parser for canonical [`ZirModule`] text format.
+
+use zed_hash::Digest;
+use zed_intern::Interner;
+
+use crate::codec_text::TEXT_FORMAT_VERSION;
+use crate::codec_text_lex::{TextLexer, parse_int_str};
+use crate::codec_text_parse_nodes::{
+    parse_funcs_section, parse_nodes_section, parse_regions_section,
+};
+use crate::error::CodecError;
+use crate::facts::{
+    AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
+    ZirType,
+};
+use crate::ir::{ConstVal, FuncId, NodeId, RegionId, ValueDef, ValueOrigin, ZirModule};
+use crate::validate::validate_module;
+
+pub(crate) fn decode_text_impl(
+    input: &str,
+    interner: &mut Interner,
+) -> Result<ZirModule, CodecError> {
+    let mut lex = TextLexer::new(input);
+    let mut module = ZirModule::new();
+
+    lex.expect_lparen()?;
+    lex.expect_kw("zir-module")?;
+
+    lex.expect_lparen()?;
+    lex.expect_kw("version")?;
+    let ver = lex.parse_u32()?;
+    if ver != TEXT_FORMAT_VERSION {
+        return Err(lex.err(format!("unsupported text format version {ver}")));
+    }
+    lex.expect_rparen()?;
+
+    lex.expect_lparen()?;
+    lex.expect_kw("entry")?;
+    let entry_tok = lex.next_atom()?;
+    if entry_tok != "none" {
+        let raw = entry_tok
+            .strip_prefix('f')
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| lex.err(format!("invalid entry `{entry_tok}`")))?;
+        module.entry = Some(FuncId(raw));
+    }
+    lex.expect_rparen()?;
+
+    parse_consts_section(&mut lex, &mut module, interner)?;
+    parse_values_section(&mut lex, &mut module, interner)?;
+    parse_nodes_section(&mut lex, &mut module, interner)?;
+    parse_regions_section(&mut lex, &mut module)?;
+    parse_funcs_section(&mut lex, &mut module, interner)?;
+
+    lex.expect_rparen()?;
+    lex.ensure_eof()?;
+    validate_module(&module)?;
+    Ok(module)
+}
+
+fn parse_consts_section(
+    lex: &mut TextLexer<'_>,
+    module: &mut ZirModule,
+    interner: &mut Interner,
+) -> Result<(), CodecError> {
+    lex.expect_lparen()?;
+    lex.expect_kw("consts")?;
+    let mut expected = 0u32;
+    while !lex.peek_rparen() {
+        lex.expect_lparen()?;
+        let got = lex.parse_prefixed_id('c')?;
+        if got != expected {
+            return Err(lex.err(format!("expected const id c{expected}, got c{got}")));
+        }
+        let val = parse_const_val(lex, interner)?;
+        lex.expect_rparen()?;
+        module.consts.push(val);
+        expected += 1;
+    }
+    lex.expect_rparen()
+}
+
+fn parse_const_val(
+    lex: &mut TextLexer<'_>,
+    interner: &mut Interner,
+) -> Result<ConstVal, CodecError> {
+    if !lex.peek_lparen() {
+        lex.expect_kw("unit")?;
+        return Ok(ConstVal::Unit);
+    }
+    lex.expect_lparen()?;
+    let val = match lex.next_atom()? {
+        "bool" => ConstVal::Bool(lex.parse_bool()?),
+        "int" => ConstVal::Int(lex.parse_int()?),
+        "rat" => ConstVal::Rat(lex.parse_rat()?),
+        "f64" => ConstVal::F64(lex.parse_f64()?),
+        "f32" => ConstVal::F32(lex.parse_f32()?),
+        "str" => ConstVal::Str(lex.next_string()?),
+        "bytes" => ConstVal::Bytes(lex.parse_hex_bytes()?),
+        "atom" => {
+            let s = lex.next_string()?;
+            ConstVal::Atom(interner.intern(&s))
+        }
+        other => return Err(lex.err(format!("unknown const tag `{other}`"))),
+    };
+    lex.expect_rparen()?;
+    Ok(val)
+}
+
+fn parse_values_section(
+    lex: &mut TextLexer<'_>,
+    module: &mut ZirModule,
+    interner: &mut Interner,
+) -> Result<(), CodecError> {
+    lex.expect_lparen()?;
+    lex.expect_kw("values")?;
+    let mut expected = 0u32;
+    while !lex.peek_rparen() {
+        lex.expect_lparen()?;
+        let got = lex.parse_prefixed_id('v')?;
+        if got != expected {
+            return Err(lex.err(format!("expected value id v{expected}, got v{got}")));
+        }
+        lex.expect_lparen()?;
+        lex.expect_kw("region")?;
+        let region = RegionId(lex.parse_prefixed_id('r')?);
+        lex.expect_rparen()?;
+
+        lex.expect_lparen()?;
+        lex.expect_kw("origin")?;
+        let origin = match lex.next_atom()? {
+            "param" => {
+                let r = RegionId(lex.parse_prefixed_id('r')?);
+                let index = lex.parse_u32()?;
+                ValueOrigin::RegionParam { region: r, index }
+            }
+            "output" => {
+                let n = NodeId(lex.parse_prefixed_id('n')?);
+                let index = lex.parse_u32()?;
+                ValueOrigin::NodeOutput { node: n, index }
+            }
+            other => return Err(lex.err(format!("unknown value origin `{other}`"))),
+        };
+        lex.expect_rparen()?;
+
+        lex.expect_lparen()?;
+        lex.expect_kw("name")?;
+        let name = if lex.peek_byte() == Some(b'"') {
+            let s = lex.next_string()?;
+            Some(interner.intern(&s))
+        } else {
+            lex.expect_kw("none")?;
+            None
+        };
+        lex.expect_rparen()?;
+
+        let fact = parse_edge_fact(lex, interner)?;
+        lex.expect_rparen()?;
+        module.values.push(ValueDef {
+            region,
+            origin,
+            name,
+        });
+        module.edge_facts.push(fact);
+        expected += 1;
+    }
+    lex.expect_rparen()
+}
+
+fn parse_edge_fact(
+    lex: &mut TextLexer<'_>,
+    interner: &mut Interner,
+) -> Result<EdgeFact, CodecError> {
+    lex.expect_lparen()?;
+    lex.expect_kw("fact")?;
+    let mut fact = EdgeFact::unknown();
+    while !lex.peek_rparen() {
+        lex.expect_lparen()?;
+        match lex.next_atom()? {
+            "ty" => fact.ty = parse_zir_type(lex, interner)?,
+            "domain" => fact.domain = Some(parse_domain_body(lex)?),
+            "alias" => fact.alias = parse_alias(lex)?,
+            "purity" => {
+                fact.purity = match lex.next_atom()? {
+                    "pure" => Purity::Pure,
+                    "read-only" => Purity::ReadOnly,
+                    "impure" => Purity::Impure,
+                    other => return Err(lex.err(format!("unknown purity `{other}`"))),
+                };
+            }
+            "cost" => fact.cost = parse_cost(lex)?,
+            "addr" => {
+                let hex = lex.next_string()?;
+                let d = Digest::from_hex(&hex)
+                    .map_err(|e| lex.err(format!("invalid fact address hex: {e}")))?;
+                fact.fact_addr = Some(FactAddress(d));
+            }
+            other => return Err(lex.err(format!("unknown edge-fact clause `{other}`"))),
+        }
+        lex.expect_rparen()?;
+    }
+    lex.expect_rparen()?;
+    Ok(fact)
+}
+
+fn parse_domain_body(lex: &mut TextLexer<'_>) -> Result<DomainSummary, CodecError> {
+    let mut dom = DomainSummary::default();
+    while !lex.peek_rparen() {
+        if !lex.peek_lparen() {
+            lex.expect_kw("bottom")?;
+            dom.is_bottom = true;
+            continue;
+        }
+        lex.expect_lparen()?;
+        match lex.next_atom()? {
+            "interval" => {
+                let lo = parse_opt_int(lex)?;
+                let hi = parse_opt_int(lex)?;
+                dom.interval = Some(IntInterval { lo, hi });
+            }
+            "congruence" => {
+                let rem = lex.parse_int()?;
+                let modulus = lex.parse_int()?;
+                dom.congruence = Some(Congruence { rem, modulus });
+            }
+            "set" => {
+                let mut items = Vec::new();
+                while !lex.peek_rparen() {
+                    items.push(lex.parse_int()?);
+                }
+                dom.finite_set = Some(items);
+            }
+            other => return Err(lex.err(format!("unknown domain clause `{other}`"))),
+        }
+        lex.expect_rparen()?;
+    }
+    Ok(dom)
+}
+
+fn parse_opt_int(lex: &mut TextLexer<'_>) -> Result<Option<zed_num::Int>, CodecError> {
+    let tok = lex.next_atom()?;
+    if tok == "none" {
+        Ok(None)
+    } else {
+        parse_int_str(tok)
+            .map(Some)
+            .ok_or_else(|| lex.err(format!("invalid interval bound `{tok}`")))
+    }
+}
+
+fn parse_alias(lex: &mut TextLexer<'_>) -> Result<AliasClass, CodecError> {
+    if lex.peek_lparen() {
+        lex.expect_lparen()?;
+        lex.expect_kw("region")?;
+        let rid = RegionId(lex.parse_prefixed_id('r')?);
+        lex.expect_rparen()?;
+        return Ok(AliasClass::Region(rid));
+    }
+    match lex.next_atom()? {
+        "unknown" => Ok(AliasClass::Unknown),
+        "unique" => Ok(AliasClass::Unique),
+        "shared" => Ok(AliasClass::Shared),
+        "borrowed" => Ok(AliasClass::Borrowed),
+        other => Err(lex.err(format!("unknown alias class `{other}`"))),
+    }
+}
+
+fn parse_cost(lex: &mut TextLexer<'_>) -> Result<CostHint, CodecError> {
+    if lex.peek_lparen() {
+        lex.expect_lparen()?;
+        let hint = match lex.next_atom()? {
+            "const" => CostHint::Constant(lex.parse_u64()?),
+            "bounded" => {
+                let work = lex.parse_u64()?;
+                let alloc_bytes = lex.parse_u64()?;
+                CostHint::Bounded { work, alloc_bytes }
+            }
+            other => return Err(lex.err(format!("unknown cost hint `{other}`"))),
+        };
+        lex.expect_rparen()?;
+        return Ok(hint);
+    }
+    match lex.next_atom()? {
+        "unknown" => Ok(CostHint::Unknown),
+        "linear" => Ok(CostHint::Linear),
+        "linear-log" => Ok(CostHint::LinearLog),
+        other => Err(lex.err(format!("unknown cost hint `{other}`"))),
+    }
+}
+
+enum TypeFrame {
+    Tuple(Vec<ZirType>),
+    Array,
+    Union(Vec<ZirType>),
+    FnParams(Vec<ZirType>),
+    FnResults {
+        params: Vec<ZirType>,
+        results: Vec<ZirType>,
+    },
+}
+
+fn parse_zir_type(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<ZirType, CodecError> {
+    let mut stack: Vec<TypeFrame> = Vec::new();
+    let mut pending = parse_one_type_step(lex, interner, &mut stack)?;
+
+    loop {
+        if let Some(ty) = pending.take() {
+            match stack.last_mut() {
+                None => return Ok(ty),
+                Some(TypeFrame::Tuple(v) | TypeFrame::Union(v) | TypeFrame::FnParams(v)) => {
+                    v.push(ty);
+                }
+                Some(TypeFrame::FnResults { results, .. }) => results.push(ty),
+                Some(TypeFrame::Array) => {
+                    stack.pop();
+                    lex.expect_rparen()?;
+                    pending = Some(ZirType::Array(Box::new(ty)));
+                    continue;
+                }
+            }
+        }
+        let Some(top) = stack.pop() else {
+            return Err(lex.err("incomplete type expression"));
+        };
+        if lex.peek_rparen() {
+            match top {
+                TypeFrame::Tuple(v) => {
+                    lex.expect_rparen()?;
+                    pending = Some(ZirType::Tuple(v));
+                    continue;
+                }
+                TypeFrame::Union(v) => {
+                    lex.expect_rparen()?;
+                    pending = Some(ZirType::Union(v));
+                    continue;
+                }
+                TypeFrame::FnParams(params) => {
+                    lex.expect_rparen()?;
+                    lex.expect_lparen()?;
+                    lex.expect_kw("results")?;
+                    stack.push(TypeFrame::FnResults {
+                        params,
+                        results: Vec::new(),
+                    });
+                    continue;
+                }
+                TypeFrame::FnResults { params, results } => {
+                    lex.expect_rparen()?;
+                    lex.expect_rparen()?;
+                    pending = Some(ZirType::Function { params, results });
+                    continue;
+                }
+                TypeFrame::Array => {
+                    return Err(lex.err("expected element type inside `(array ...)`"));
+                }
+            }
+        }
+        stack.push(top);
+        pending = parse_one_type_step(lex, interner, &mut stack)?;
+    }
+}
+
+fn parse_one_type_step(
+    lex: &mut TextLexer<'_>,
+    interner: &mut Interner,
+    stack: &mut Vec<TypeFrame>,
+) -> Result<Option<ZirType>, CodecError> {
+    if !lex.peek_lparen() {
+        let ty = match lex.next_atom()? {
+            "unknown" => ZirType::Unknown,
+            "unit" => ZirType::Unit,
+            "bool" => ZirType::Bool,
+            "int" => ZirType::Int,
+            "rat" => ZirType::Rat,
+            "f64" => ZirType::F64,
+            "f32" => ZirType::F32,
+            "str" => ZirType::Str,
+            "bytes" => ZirType::Bytes,
+            other => return Err(lex.err(format!("unknown primitive type `{other}`"))),
+        };
+        return Ok(Some(ty));
+    }
+    lex.expect_lparen()?;
+    match lex.next_atom()? {
+        "atom" => {
+            let sym = if lex.peek_byte() == Some(b'"') {
+                let s = lex.next_string()?;
+                Some(interner.intern(&s))
+            } else {
+                lex.expect_kw("any")?;
+                None
+            };
+            lex.expect_rparen()?;
+            Ok(Some(ZirType::Atom(sym)))
+        }
+        "state" => {
+            let s = lex.next_string()?;
+            lex.expect_rparen()?;
+            Ok(Some(ZirType::State(interner.intern(&s))))
+        }
+        "tuple" => {
+            stack.push(TypeFrame::Tuple(Vec::new()));
+            Ok(None)
+        }
+        "array" => {
+            stack.push(TypeFrame::Array);
+            Ok(None)
+        }
+        "union" => {
+            stack.push(TypeFrame::Union(Vec::new()));
+            Ok(None)
+        }
+        "fn" => {
+            lex.expect_lparen()?;
+            lex.expect_kw("params")?;
+            stack.push(TypeFrame::FnParams(Vec::new()));
+            Ok(None)
+        }
+        other => Err(lex.err(format!("unknown compound type `{other}`"))),
+    }
+}

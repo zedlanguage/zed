@@ -35,6 +35,13 @@ pub(crate) struct PlanSummary {
     pub(crate) sub_done: usize,
 }
 
+/// Parsed row from the optional `## Rings` (`## Layers` / `## Phases`) table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RingRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
 /// Parsed row from the `## Items by level` table of `docs/plan_dag.md`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlanRow {
@@ -113,6 +120,75 @@ fn parse_needs_cell(raw: &str) -> Vec<String> {
             .filter(|s| !s.is_empty())
             .collect()
     }
+}
+
+pub(crate) fn parse_rings(markdown: &str) -> Vec<RingRow> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let Some(start) = lines.iter().position(|l| {
+        let lower = l.trim_start().to_ascii_lowercase();
+        lower.starts_with("## rings")
+            || lower.starts_with("## layers")
+            || lower.starts_with("## phases")
+    }) else {
+        return Vec::new();
+    };
+    let mut rings = Vec::new();
+    for line in &lines[start + 1..] {
+        if line.starts_with("## ") {
+            break;
+        }
+        if !line.starts_with('|') {
+            continue;
+        }
+        let cols = split_unescaped_pipes(line);
+        if cols.len() < 4 {
+            continue;
+        }
+        let id = cols[1].trim();
+        let lower_id = id.to_ascii_lowercase();
+        if id.is_empty()
+            || id.chars().all(|c| c == '-')
+            || matches!(lower_id.as_str(), "ring" | "layer" | "phase" | "id")
+        {
+            continue;
+        }
+        let name = cols[2..cols.len() - 1].join("|").trim().to_owned();
+        rings.push(RingRow {
+            id: id.to_owned(),
+            name: if name.is_empty() { id.to_owned() } else { name },
+        });
+    }
+    rings
+}
+
+pub(crate) fn validate_rings(rings: &[RingRow], rows: &[PlanRow]) -> Result<()> {
+    if rings.is_empty() {
+        return Ok(());
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for ring in rings {
+        if !seen.insert(ring.id.as_str()) {
+            bail!("duplicate ring id `{}` in `## Rings`", ring.id);
+        }
+    }
+    for row in rows {
+        let matched = rings.iter().any(|r| {
+            row.id == r.id
+                || row.id.strip_prefix(&r.id).is_some_and(|rest| {
+                    rest.starts_with('-')
+                        || rest.starts_with('.')
+                        || rest.starts_with(':')
+                        || rest.starts_with('_')
+                })
+        });
+        if !matched {
+            bail!(
+                "plan_dag row `{}` does not match any ring declared in `## Rings`",
+                row.id
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_plan_dag(markdown: &str) -> Result<Vec<PlanRow>> {
@@ -454,10 +530,12 @@ pub(crate) fn check_plan_dag(root: &Path) -> Result<PlanSummary> {
     let path = root.join("docs/plan_dag.md");
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
+    let rings = parse_rings(&text);
     let rows = parse_plan_dag(&text)?;
     if rows.is_empty() {
         bail!("docs/plan_dag.md parsed 0 rows");
     }
+    validate_rings(&rings, &rows)?;
     validate_plan_rows(&rows)?;
     let sub_rows = parse_sub_plan_dag(&text)?;
     validate_sub_plan_rows(&rows, &sub_rows)?;
@@ -467,6 +545,15 @@ pub(crate) fn check_plan_dag(root: &Path) -> Result<PlanSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sub(parent: &str, id: &str, title: &str, needs: &[&str]) -> SubPlanRow {
+        SubPlanRow {
+            parent: parent.to_owned(),
+            id: id.to_owned(),
+            title: title.to_owned(),
+            needs: needs.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
 
     #[test]
     fn parses_and_validates_module_sub_dags_and_rejects_invalid_cases() {
@@ -494,158 +581,54 @@ mod tests {
         assert!(validate_plan_rows(&rows).is_ok());
         assert!(validate_sub_plan_rows(&rows, &subs).is_ok());
         let sum = summarize_plan_rows(&rows, &subs);
-        assert_eq!(sum.sub_parents, 2);
-        assert_eq!(sum.sub_total, 5);
-        assert_eq!(sum.sub_done, 3);
+        assert_eq!((sum.sub_parents, sum.sub_total, sum.sub_done), (2, 5, 3));
 
-        // Unknown parent rejected.
+        // Unknown parent, duplicate id, unknown need, self-loop, cycle, redundant edge.
+        assert!(validate_sub_plan_rows(&rows, &[sub("R9-99", "x", "orphan", &[])]).is_err());
         assert!(
             validate_sub_plan_rows(
                 &rows,
-                &[SubPlanRow {
-                    parent: "R9-99".to_owned(),
-                    id: "x".to_owned(),
-                    title: "orphan".to_owned(),
-                    needs: vec![],
-                }]
+                &[sub("R0-02", "dup", "a", &[]), sub("R0-02", "dup", "b", &[])]
             )
             .is_err()
         );
-
-        // Duplicate (Parent, Id) rejected.
+        assert!(validate_sub_plan_rows(&rows, &[sub("R0-02", "a", "bad", &["missing"])]).is_err());
+        assert!(validate_sub_plan_rows(&rows, &[sub("R0-02", "a", "self", &["a"])]).is_err());
         assert!(
             validate_sub_plan_rows(
                 &rows,
                 &[
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "dup".to_owned(),
-                        title: "first".to_owned(),
-                        needs: vec![],
-                    },
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "dup".to_owned(),
-                        title: "second".to_owned(),
-                        needs: vec![],
-                    },
+                    sub("R0-02", "a", "a", &["b"]),
+                    sub("R0-02", "b", "b", &["a"])
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_sub_plan_rows(
+                &rows,
+                &[
+                    sub("R0-02", "a", "Done: a", &[]),
+                    sub("R0-02", "b", "Done: b", &["a"]),
+                    sub("R0-02", "c", "c", &["a", "b"]),
                 ]
             )
             .is_err()
         );
 
-        // Unknown intra-parent Need rejected.
-        assert!(
-            validate_sub_plan_rows(
-                &rows,
-                &[SubPlanRow {
-                    parent: "R0-02".to_owned(),
-                    id: "a".to_owned(),
-                    title: "bad ref".to_owned(),
-                    needs: vec!["missing".to_owned()],
-                }]
-            )
-            .is_err()
-        );
-
-        // Self-loop rejected.
-        assert!(
-            validate_sub_plan_rows(
-                &rows,
-                &[SubPlanRow {
-                    parent: "R0-02".to_owned(),
-                    id: "a".to_owned(),
-                    title: "self".to_owned(),
-                    needs: vec!["a".to_owned()],
-                }]
-            )
-            .is_err()
-        );
-
-        // Cycle inside sub-DAG rejected.
+        // Done ordering & parent consistency.
         assert!(
             validate_sub_plan_rows(
                 &rows,
                 &[
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "a".to_owned(),
-                        title: "a".to_owned(),
-                        needs: vec!["b".to_owned()],
-                    },
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "b".to_owned(),
-                        title: "b".to_owned(),
-                        needs: vec!["a".to_owned()],
-                    },
+                    sub("R0-02", "a", "Active [w]: a", &[]),
+                    sub("R0-02", "b", "Done: b", &["a"]),
                 ]
             )
             .is_err()
         );
-
-        // Redundant intra-parent edge rejected.
         assert!(
-            validate_sub_plan_rows(
-                &rows,
-                &[
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "a".to_owned(),
-                        title: "Done: a".to_owned(),
-                        needs: vec![],
-                    },
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "b".to_owned(),
-                        title: "Done: b".to_owned(),
-                        needs: vec!["a".to_owned()],
-                    },
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "c".to_owned(),
-                        title: "c".to_owned(),
-                        needs: vec!["a".to_owned(), "b".to_owned()],
-                    },
-                ]
-            )
-            .is_err()
-        );
-
-        // Done sub-node before prerequisite Done rejected.
-        assert!(
-            validate_sub_plan_rows(
-                &rows,
-                &[
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "a".to_owned(),
-                        title: "Active [w]: a".to_owned(),
-                        needs: vec![],
-                    },
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "b".to_owned(),
-                        title: "Done: b".to_owned(),
-                        needs: vec!["a".to_owned()],
-                    },
-                ]
-            )
-            .is_err()
-        );
-
-        // Non-Done sub-node inside a Done parent rejected.
-        assert!(
-            validate_sub_plan_rows(
-                &rows,
-                &[SubPlanRow {
-                    parent: "R0-01".to_owned(),
-                    id: "a".to_owned(),
-                    title: "Active [w]: still open".to_owned(),
-                    needs: vec![],
-                }]
-            )
-            .is_err()
+            validate_sub_plan_rows(&rows, &[sub("R0-01", "a", "Active [w]: open", &[])]).is_err()
         );
 
         // Verified status parsing, summary count, and prerequisite checks.
@@ -670,30 +653,30 @@ mod tests {
             validate_sub_plan_rows(
                 &ver_rows,
                 &[
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "a".to_owned(),
-                        title: "Done: ok".to_owned(),
-                        needs: vec![],
-                    },
-                    SubPlanRow {
-                        parent: "R0-02".to_owned(),
-                        id: "b".to_owned(),
-                        title: "Verified: ok".to_owned(),
-                        needs: vec!["a".to_owned()],
-                    },
+                    sub("R0-02", "a", "Done: ok", &[]),
+                    sub("R0-02", "b", "Verified: ok", &["a"]),
                 ]
             )
             .is_ok()
         );
-        // Active sub-node inside Verified parent rejected.
         assert!(
-            validate_sub_plan_rows(
-                &ver_rows,
-                &[SubPlanRow {
-                    parent: "R0-02".to_owned(),
-                    id: "a".to_owned(),
-                    title: "Active [w]: unfinished".to_owned(),
+            validate_sub_plan_rows(&ver_rows, &[sub("R0-02", "a", "Active [w]: open", &[])])
+                .is_err()
+        );
+
+        // Rings table parsing and validation.
+        let rings =
+            parse_rings("## Rings\n| Ring | Title |\n|---|---|\n| R0 | Base |\n| R1 | Core |\n");
+        assert_eq!(rings.len(), 2);
+        assert!(validate_rings(&rings, &ver_rows).is_ok());
+        assert!(validate_rings(&[rings[0].clone(), rings[0].clone()], &ver_rows).is_err());
+        assert!(
+            validate_rings(
+                &rings[..1],
+                &[PlanRow {
+                    level: 0,
+                    id: "R9-01".to_owned(),
+                    title: "undeclared".to_owned(),
                     needs: vec![],
                 }]
             )

@@ -1,6 +1,6 @@
 [package]
 name = "zed-resolve"
-description = "Lexical name resolution and acyclic unit import graph verification"
+description = "Lexical name resolution, overload/UFCS resolution, and acyclic unit import graph verification"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -9,8 +9,14 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+zed-ds.workspace = true
 zed-hash.workspace = true
 zed-intern.workspace = true
+zed-span.workspace = true
+zed-syntax.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,210 @@
+//! Exact modular congruence domain `x ≡ residue (mod modulus)`.
+//!
+//! Reuses `zed_num::arith::{gcd, crt}` with explicit structural
+//! [`DomainRefusal`] on modulus bit-width overflow so meets never OOM.
+
+use std::fmt;
+
+use zed_num::{DEFAULT_CRT_MAX_BITS, Int, NumError, crt, gcd};
+
+use crate::refusal::DomainRefusal;
+
+/// Linear congruence `x ≡ residue (mod modulus)` with `modulus >= 0`.
+///
+/// - `modulus == 0` represents the singleton `{residue}`.
+/// - `modulus == 1` represents all integers `ℤ` (`residue == 0`).
+/// - `modulus > 1` represents `{ k * modulus + residue : k ∈ ℤ }` with
+///   `0 <= residue < modulus`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Congruence {
+    /// Non-negative modulus (`0` for singleton, `1` for top `ℤ`).
+    pub modulus: Int,
+    /// Canonical residue (`0 <= residue < modulus` when `modulus > 0`).
+    pub residue: Int,
+}
+
+impl Default for Congruence {
+    fn default() -> Self {
+        Self::top()
+    }
+}
+
+impl Congruence {
+    /// Top congruence `ℤ` (`modulus = 1, residue = 0`).
+    #[must_use]
+    pub const fn top() -> Self {
+        Self {
+            modulus: Int::one(),
+            residue: Int::zero(),
+        }
+    }
+
+    /// Singleton congruence `{value}` (`modulus = 0, residue = value`).
+    #[must_use]
+    pub const fn singleton(value: Int) -> Self {
+        Self {
+            modulus: Int::zero(),
+            residue: value,
+        }
+    }
+
+    /// Constructs a canonical congruence `x ≡ residue (mod |modulus|)`.
+    #[must_use]
+    pub fn new(modulus: Int, residue: Int) -> Self {
+        let m = modulus.abs();
+        if m.is_zero() {
+            Self {
+                modulus: m,
+                residue,
+            }
+        } else {
+            let r = residue.rem_positive(&m).unwrap_or_else(|_| Int::zero());
+            Self {
+                modulus: m,
+                residue: r,
+            }
+        }
+    }
+
+    /// Returns `true` when this congruence represents all integers `ℤ`.
+    #[must_use]
+    pub fn is_top(&self) -> bool {
+        self.modulus == Int::one()
+    }
+
+    /// Returns `true` when this congruence represents a single integer.
+    #[must_use]
+    pub const fn is_singleton(&self) -> bool {
+        self.modulus.is_zero()
+    }
+
+    /// Returns `true` if `value` satisfies this congruence.
+    #[must_use]
+    pub fn contains(&self, value: &Int) -> bool {
+        if self.modulus.is_zero() {
+            *value == self.residue
+        } else {
+            value
+                .rem_positive(&self.modulus)
+                .is_ok_and(|r| r == self.residue)
+        }
+    }
+
+    /// Returns `true` when every integer satisfying `self` also satisfies `other`.
+    #[must_use]
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        if other.is_top() {
+            return true;
+        }
+        if other.is_singleton() {
+            return self.is_singleton() && self.residue == other.residue;
+        }
+        if self.is_singleton() {
+            return other.contains(&self.residue);
+        }
+        self.modulus
+            .rem_positive(&other.modulus)
+            .is_ok_and(|r| r.is_zero())
+            && other.contains(&self.residue)
+    }
+
+    /// Exact least upper bound (join) `self ⊔ other` in the congruence lattice.
+    ///
+    /// `join(a mod m1, b mod m2) = (a mod gcd(m1, m2, |a - b|))`.
+    #[must_use]
+    pub fn join(&self, other: &Self) -> Self {
+        let g12 = gcd(&self.modulus, &other.modulus);
+        let diff = self.residue.sub(&other.residue).abs();
+        let m = gcd(&g12, &diff);
+        Self::new(m, self.residue.clone())
+    }
+
+    /// Exact greatest lower bound (meet) `self ⊓ other` using refusal-safe CRT.
+    ///
+    /// Returns:
+    /// - `Ok(Some(c))` for the exact intersection congruence.
+    /// - `Ok(None)` when the two congruences are mathematically inconsistent (empty).
+    /// - `Err(DomainRefusal)` if `lcm(m1, m2)` exceeds `max_bits`.
+    pub fn meet(&self, other: &Self, max_bits: u64) -> Result<Option<Self>, DomainRefusal> {
+        if self.is_singleton() {
+            return Ok(other.contains(&self.residue).then(|| self.clone()));
+        }
+        if other.is_singleton() {
+            return Ok(self.contains(&other.residue).then(|| other.clone()));
+        }
+        match crt(
+            &self.residue,
+            &self.modulus,
+            &other.residue,
+            &other.modulus,
+            max_bits,
+        ) {
+            Ok(Some((r, m))) => Ok(Some(Self {
+                modulus: m,
+                residue: r,
+            })),
+            Ok(None) => Ok(None),
+            Err(NumError::ModulusOverflow { max_bits }) => {
+                Err(DomainRefusal::modulus_overflow(max_bits))
+            }
+            Err(err) => Err(DomainRefusal::invalid_constraint(err.to_string())),
+        }
+    }
+
+    /// Exact meet using [`DEFAULT_CRT_MAX_BITS`].
+    pub fn meet_default(&self, other: &Self) -> Result<Option<Self>, DomainRefusal> {
+        self.meet(other, DEFAULT_CRT_MAX_BITS)
+    }
+
+    /// Exact negation `-self`.
+    #[must_use]
+    pub fn neg(&self) -> Self {
+        Self::new(self.modulus.clone(), self.residue.neg())
+    }
+
+    /// Exact forward addition `self + other`.
+    #[must_use]
+    pub fn add(&self, other: &Self) -> Self {
+        let m = gcd(&self.modulus, &other.modulus);
+        Self::new(m, self.residue.add(&other.residue))
+    }
+
+    /// Exact forward subtraction `self - other`.
+    #[must_use]
+    pub fn sub(&self, other: &Self) -> Self {
+        self.add(&other.neg())
+    }
+
+    /// Exact scaling `k * self`.
+    #[must_use]
+    pub fn scale(&self, k: &Int) -> Self {
+        if k.is_zero() {
+            return Self::singleton(Int::zero());
+        }
+        Self::new(self.modulus.mul(k).abs(), self.residue.mul(k))
+    }
+
+    /// Exact forward multiplication `self * other`.
+    ///
+    /// Modulus is `gcd(m1 * m2, m1 * r2, m2 * r1)`.
+    #[must_use]
+    pub fn mul(&self, other: &Self) -> Self {
+        let m1_m2 = self.modulus.mul(&other.modulus);
+        let m1_r2 = self.modulus.mul(&other.residue).abs();
+        let m2_r1 = other.modulus.mul(&self.residue).abs();
+        let m = gcd(&gcd(&m1_m2, &m1_r2), &m2_r1);
+        Self::new(m, self.residue.mul(&other.residue))
+    }
+}
+
+impl fmt::Display for Congruence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_singleton() {
+            write!(f, "{{{}}}", self.residue)
+        } else if self.is_top() {
+            write!(f, "Z")
+        } else {
+            write!(f, "{} (mod {})", self.residue, self.modulus)
+        }
+    }
+}

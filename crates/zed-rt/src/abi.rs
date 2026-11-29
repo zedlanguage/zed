@@ -11,6 +11,12 @@ pub use crate::abi_objects::{
     zed_rt_closure_fn_ptr, zed_rt_closure_new, zed_rt_tuple_get, zed_rt_tuple_len,
     zed_rt_tuple_new, zed_rt_tuple_set_reuse,
 };
+pub use crate::abi_ports::{
+    zed_rt_check_limits, zed_rt_ctx_new_with_limits, zed_rt_port_clock_monotonic_ns,
+    zed_rt_port_clock_now, zed_rt_port_clock_wall_ns, zed_rt_port_file_read,
+    zed_rt_port_file_write, zed_rt_port_stderr_write, zed_rt_port_stdin_read_line,
+    zed_rt_port_stdout_write,
+};
 
 pub(crate) fn error_atom(err: &RtError) -> Word {
     let id = match err {

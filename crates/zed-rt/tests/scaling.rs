@@ -3,7 +3,10 @@
 use std::hint::black_box;
 
 use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
-use zed_rt::{RtError, RtHeap, Word};
+use zed_rt::{
+    MemoryPortHost, PortCaps, PortError, RecordingHost, ReplayHost, ReplayLog, RtError, RtHeap,
+    RtPortHost, Word,
+};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -123,6 +126,66 @@ fn run_tuple_closure_lifecycle(n: usize) -> Result<usize, RtError> {
     Ok(acc)
 }
 
+fn run_memory_port_io_batch(n: usize) -> Result<usize, PortError> {
+    let caps = PortCaps::stdio()
+        .with_clock(true)
+        .allow_read("io")?
+        .allow_write("io")?;
+    let stdin_data = "line-payload\n".repeat(n);
+    let mut host = MemoryPortHost::new(caps)
+        .with_stdin(stdin_data)
+        .with_file("io/cfg.txt", b"config-value")?
+        .with_clock(1_000_000, 0, 100);
+    let mut total = 0usize;
+    for _ in 0..n {
+        if let Some(line) = host.stdin_read_line()? {
+            total += line.len();
+            host.stdout_write(line.as_bytes())?;
+        }
+        let reading = host.clock_now()?;
+        total += (reading.monotonic_ns as usize) & 0xff;
+        let cfg = host.file_read("io/cfg.txt")?;
+        host.file_write("io/out.txt", &cfg)?;
+        total += cfg.len();
+    }
+    Ok(total + host.stdout_bytes().len())
+}
+
+fn run_replay_record_codec_replay(n: usize) -> Result<usize, PortError> {
+    let caps = PortCaps::stdio()
+        .with_clock(true)
+        .allow_read("io")?
+        .allow_write("io")?;
+    let stdin_data = "event-row\n".repeat(n);
+    let mem = MemoryPortHost::new(caps.clone())
+        .with_stdin(stdin_data)
+        .with_file("io/in.txt", b"data-16-bytes!!!")?
+        .with_clock(5_000, 0, 50);
+    let mut rec = RecordingHost::new(mem);
+    for _ in 0..n {
+        if let Some(line) = rec.stdin_read_line()? {
+            let _ = rec.clock_now()?;
+            let bytes = rec.file_read("io/in.txt")?;
+            rec.stdout_write(line.as_bytes())?;
+            rec.file_write("io/out.txt", &bytes)?;
+        }
+    }
+    let (_, log) = rec.into_parts();
+    let encoded = log.encode();
+    let decoded = ReplayLog::decode(&encoded)?;
+    let mut replay = ReplayHost::new(caps, decoded);
+    for _ in 0..n {
+        if let Some(line) = replay.stdin_read_line()? {
+            let _ = replay.clock_now()?;
+            let bytes = replay.file_read("io/in.txt")?;
+            replay.stdout_write(line.as_bytes())?;
+            replay.file_write("io/out.txt", &bytes)?;
+        }
+    }
+    replay.finish()?;
+    Ok(encoded.len() + replay.stdout_bytes().len())
+}
+
 #[test]
 fn zed_rt_scaling_suite() {
     // Run sequentially in a single test so the process-global CountingAllocator
@@ -167,7 +230,27 @@ fn zed_rt_scaling_suite() {
         },
     )
     .unwrap();
-    for report in [r1, r2, r3, r4] {
+    let r5 = check_scaling(
+        "rt_memory_port_io_batch",
+        2_000,
+        3,
+        |n| n,
+        |&n| {
+            black_box(run_memory_port_io_batch(n).unwrap());
+        },
+    )
+    .unwrap();
+    let r6 = check_scaling(
+        "rt_replay_record_codec_replay",
+        1_000,
+        3,
+        |n| n,
+        |&n| {
+            black_box(run_replay_record_codec_replay(n).unwrap());
+        },
+    )
+    .unwrap();
+    for report in [r1, r2, r3, r4, r5, r6] {
         assert_preferred_scaling(&report);
     }
 }

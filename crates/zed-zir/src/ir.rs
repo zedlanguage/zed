@@ -1,0 +1,318 @@
+//! Canonical flat-arena RVSDG ZIR representation.
+//!
+//! All handles ([`RegionId`], [`NodeId`], [`ValueId`], [`FuncId`], [`ConstId`])
+//! are compact 4-byte `Copy` indices implementing [`zed_ds::Id`]. Variable-length
+//! node operand/output/branch/arm lists live in flat pools indexed by [`IdSpan`],
+//! keeping [`Node`] a small `Copy` value (`<= 48` bytes) with spans stored in a
+//! parallel `Vec<Span>` and explicit [`EdgeFact`]s in a parallel `Vec<EdgeFact>`.
+
+use std::fmt;
+use std::ops::Range;
+
+use zed_ds::{Arena, Id};
+use zed_intern::SymId;
+use zed_span::Span;
+
+use crate::error::ZirError;
+use crate::facts::EdgeFact;
+
+pub use crate::ir_ops::{ApplyTarget, ConstVal, ElseArm, NodeKind, PortOp, PrimArity, PrimOp};
+
+/// Converts a `usize` arena or pool index/length to `u32`, returning [`ZirError::CapacityOverflow`] on overflow.
+pub(crate) fn checked_u32(value: usize, what: &'static str) -> Result<u32, ZirError> {
+    match u32::try_from(value) {
+        Ok(raw) => Ok(raw),
+        Err(_) => Err(ZirError::CapacityOverflow { what }),
+    }
+}
+
+/// Pushes `item` into `arena`, mapping `DsError::CapacityOverflow` to [`ZirError::CapacityOverflow`].
+pub(crate) fn arena_push<I: Id, T>(
+    arena: &mut Arena<I, T>,
+    item: T,
+    what: &'static str,
+) -> Result<I, ZirError> {
+    match arena.try_push(item) {
+        Ok(id) => Ok(id),
+        Err(_) => Err(ZirError::CapacityOverflow { what }),
+    }
+}
+
+/// Compact `Copy` handle for a [`Region`] in a [`ZirModule`] or [`crate::ZirGraph`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RegionId(pub u32);
+
+/// Compact `Copy` handle for a [`Node`] in a [`ZirModule`] or [`crate::ZirGraph`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(pub u32);
+
+/// Compact `Copy` handle for a [`ValueDef`] and its parallel [`EdgeFact`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueId(pub u32);
+
+/// Compact `Copy` handle for a top-level [`FuncDef`] in a [`ZirModule`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FuncId(pub u32);
+
+/// Compact `Copy` handle for a [`ConstVal`] stored in a [`ZirModule`]'s constant pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConstId(pub u32);
+
+macro_rules! impl_zir_id {
+    ($ty:ty, $prefix:literal) => {
+        impl Id for $ty {
+            #[inline]
+            fn from_u32(raw: u32) -> Self {
+                Self(raw)
+            }
+
+            #[inline]
+            fn to_u32(self) -> u32 {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}{}", $prefix, self.0)
+            }
+        }
+    };
+}
+
+impl_zir_id!(RegionId, "r");
+impl_zir_id!(NodeId, "n");
+impl_zir_id!(ValueId, "v");
+impl_zir_id!(FuncId, "f");
+impl_zir_id!(ConstId, "c");
+
+/// Half-open contiguous range `[start .. start + len)` inside a flat module pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IdSpan {
+    /// Zero-based start offset into the backing pool.
+    pub start: u32,
+    /// Number of elements in the slice.
+    pub len: u32,
+}
+
+impl IdSpan {
+    /// Empty range `[0..0)`.
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    /// Creates a span from `(start, len)`.
+    #[must_use]
+    pub const fn new(start: u32, len: u32) -> Self {
+        Self { start, len }
+    }
+
+    /// Returns the number of elements as `usize`.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `true` when the span contains zero elements.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Converts to a bounds-checked `Range<usize>` against `pool_len`.
+    #[must_use]
+    pub fn checked_range(self, pool_len: usize) -> Option<Range<usize>> {
+        let start = self.start as usize;
+        let end = start.checked_add(self.len as usize)?;
+        if end <= pool_len {
+            Some(start..end)
+        } else {
+            None
+        }
+    }
+}
+
+/// Compact `Copy` RVSDG node stored in [`ZirModule::nodes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Node {
+    /// Enclosing region that owns this node.
+    pub region: RegionId,
+    /// Operation and structural child references.
+    pub kind: NodeKind,
+    /// Input value edges in [`ZirModule::value_pool`].
+    pub inputs: IdSpan,
+    /// Output value edges in [`ZirModule::value_pool`].
+    pub outputs: IdSpan,
+}
+
+/// Producer of a [`ValueId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ValueOrigin {
+    /// Parameter `index` entering `region`.
+    RegionParam {
+        /// Region declaring this parameter.
+        region: RegionId,
+        /// Zero-based parameter slot.
+        index: u32,
+    },
+    /// Output `index` produced by `node`.
+    NodeOutput {
+        /// Producing node.
+        node: NodeId,
+        /// Zero-based output slot on `node`.
+        index: u32,
+    },
+}
+
+/// Metadata for one SSA value edge in [`ZirModule::values`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ValueDef {
+    /// Enclosing region where this value is defined.
+    pub region: RegionId,
+    /// Producer (region parameter or node output).
+    pub origin: ValueOrigin,
+    /// Optional debug/source binder name (ignored by α-invariant hashing).
+    pub name: Option<SymId>,
+}
+
+/// Semantic role of a [`Region`] in the RVSDG hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RegionKind {
+    /// Top-level module function body.
+    Function,
+    /// Nested [`NodeKind::Lambda`] body.
+    Lambda,
+    /// Branch arm of a [`NodeKind::Gamma`] node.
+    GammaBranch,
+    /// Loop body of a [`NodeKind::Theta`] node.
+    ThetaBody,
+    /// Guarded body of an [`NodeKind::ElseHandle`] node.
+    ElseBody,
+    /// Failure handler arm of an [`NodeKind::ElseHandle`] node.
+    ElseHandler,
+}
+
+/// Acyclic RVSDG region owning parameters, ordered nodes, and output results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// Structural kind of this region.
+    pub kind: RegionKind,
+    /// Values bound on entry to this region.
+    pub params: Vec<ValueId>,
+    /// Nodes owned by this region.
+    pub nodes: Vec<NodeId>,
+    /// Values yielded on exit from this region.
+    pub results: Vec<ValueId>,
+}
+
+/// Top-level function definition inside a [`ZirModule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FuncDef {
+    /// Interned function name (ignored by α-invariant hashing).
+    pub name: SymId,
+    /// Body region (`RegionKind::Function`).
+    pub body: RegionId,
+    /// Whether this function is exported by the module.
+    pub exported: bool,
+    /// Source span of the function definition.
+    pub span: Span,
+}
+
+/// Complete flat-arena RVSDG ZIR module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZirModule {
+    /// Optional designated entry function.
+    pub entry: Option<FuncId>,
+    /// Flat arena of RVSDG regions.
+    pub regions: Arena<RegionId, Region>,
+    /// Flat arena of compact `Copy` RVSDG nodes.
+    pub nodes: Arena<NodeId, Node>,
+    /// Parallel source spans indexed by [`NodeId`] (`node_spans.len() == nodes.len()`).
+    pub node_spans: Vec<Span>,
+    /// Flat arena of SSA value definitions.
+    pub values: Arena<ValueId, ValueDef>,
+    /// Parallel explicit edge facts indexed by [`ValueId`] (`edge_facts.len() == values.len()`).
+    pub edge_facts: Vec<EdgeFact>,
+    /// Flat arena of top-level functions.
+    pub funcs: Arena<FuncId, FuncDef>,
+    /// Flat arena of pooled constant literals.
+    pub consts: Arena<ConstId, ConstVal>,
+    /// Flat backing pool for [`Node::inputs`] and [`Node::outputs`].
+    pub value_pool: Vec<ValueId>,
+    /// Flat backing pool for [`NodeKind::Gamma`] branch region lists.
+    pub region_pool: Vec<RegionId>,
+    /// Flat backing pool for [`NodeKind::ElseHandle`] handler arm lists.
+    pub else_arm_pool: Vec<ElseArm>,
+}
+
+impl ZirModule {
+    /// Creates an empty [`ZirModule`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entry: None,
+            regions: Arena::new(),
+            nodes: Arena::new(),
+            node_spans: Vec::new(),
+            values: Arena::new(),
+            edge_facts: Vec::new(),
+            funcs: Arena::new(),
+            consts: Arena::new(),
+            value_pool: Vec::new(),
+            region_pool: Vec::new(),
+            else_arm_pool: Vec::new(),
+        }
+    }
+
+    /// Returns the bounds-checked slice of input [`ValueId`]s for `node`.
+    #[must_use]
+    pub fn node_inputs(&self, node: NodeId) -> Option<&[ValueId]> {
+        let n = self.nodes.get(node)?;
+        let range = n.inputs.checked_range(self.value_pool.len())?;
+        self.value_pool.get(range)
+    }
+
+    /// Returns the bounds-checked slice of output [`ValueId`]s for `node`.
+    #[must_use]
+    pub fn node_outputs(&self, node: NodeId) -> Option<&[ValueId]> {
+        let n = self.nodes.get(node)?;
+        let range = n.outputs.checked_range(self.value_pool.len())?;
+        self.value_pool.get(range)
+    }
+
+    /// Returns the bounds-checked slice of branch [`RegionId`]s for a `Gamma` span.
+    #[must_use]
+    pub fn gamma_branches(&self, branches: IdSpan) -> Option<&[RegionId]> {
+        let range = branches.checked_range(self.region_pool.len())?;
+        self.region_pool.get(range)
+    }
+
+    /// Returns the bounds-checked slice of [`ElseArm`]s for an `ElseHandle` span.
+    #[must_use]
+    pub fn else_arms(&self, arms: IdSpan) -> Option<&[ElseArm]> {
+        let range = arms.checked_range(self.else_arm_pool.len())?;
+        self.else_arm_pool.get(range)
+    }
+
+    /// Returns the [`EdgeFact`] attached to `value`, or `None` if out of bounds.
+    #[must_use]
+    pub fn edge_fact(&self, value: ValueId) -> Option<&EdgeFact> {
+        self.edge_facts.get(value.index())
+    }
+
+    /// Returns a mutable reference to the [`EdgeFact`] attached to `value`.
+    #[must_use]
+    pub fn edge_fact_mut(&mut self, value: ValueId) -> Option<&mut EdgeFact> {
+        self.edge_facts.get_mut(value.index())
+    }
+
+    /// Returns the source [`Span`] recorded for `node`, or `None` if out of bounds.
+    #[must_use]
+    pub fn node_span(&self, node: NodeId) -> Option<Span> {
+        self.node_spans.get(node.index()).copied()
+    }
+
+    /// Returns the [`ConstVal`] for `id`, or `None` if out of bounds.
+    #[must_use]
+    pub fn const_val(&self, id: ConstId) -> Option<&ConstVal> {
+        self.consts.get(id)
+    }
+}

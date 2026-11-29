@@ -24,9 +24,6 @@ jobs:
       - run: cargo test --workspace --all-targets
       - run: cargo test --workspace --doc
       - run: cargo doc --workspace --no-deps
-      - name: Verify dagview unit tests
-        working-directory: tools/dagview
-        run: node --test
 
   coverage:
     runs-on: ubuntu-latest

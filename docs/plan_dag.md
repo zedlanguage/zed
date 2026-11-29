@@ -1,11 +1,11 @@
 # Zed Implementation Plan DAG
 
 Authoritative plan for Zed's 10 strictly-nested Russian Dolls (`R0`–`R9`),
-viewed live by `tools/dagview/server.ts` on `http://localhost:4317/` and
+viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `http://localhost:4317/` and
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR)
+Current wave: Wave 3a (R1-04 Set-Theoretic Type Arena & Semantic Subtyping)
 
 ## How to read it
 
@@ -23,6 +23,21 @@ Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR
   - *(no prefix)* — scheduled (`Ready` automatically once every prerequisite is `Done:`).
 - Every milestone must pass `cargo run -p xtask -- check`, `>= 90–95%` coverage, and strict `1x` vs `8x` scaling (`<= 9.0x` goal, `< 10.5x` hard limit) via `zed-benchkit` before being marked `Done:`.
 
+## Rings
+
+| Ring | Title |
+|---|---|
+| R0 | Foundation & Kernel |
+| R1 | Core Pure Language & Native JIT/AOT |
+| R2 | Data Modeling, Match & Modules |
+| R3 | Collections, Joins & Multicore Parallelism |
+| R4 | Generations, Loops, Recursion & Reuse |
+| R5 | Streams, Waves, Ports & DBSP |
+| R6 | Facets, Units, Linear Algebra & Proofs |
+| R7 | Staging, E-Graph, SIMD & C FFI |
+| R8 | Self-Hosting Bootstrap |
+| R9 | Tooling, Extra Targets & Ecosystem |
+
 ## Items by level
 
 | Level | Id | Title | Size | Hard | Needs | Files |
@@ -37,53 +52,53 @@ Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR
 | 2 | R0-08 | Done: zed-ds shared Layer-0 DRY arenas, bitsets, union-find, Tarjan SCC, Bourdoncle WTO, dominators, and radix sort | M | no | R0-02 | `crates/zed-ds` |
 | 2 | R1-03a | Done: zed-rt standalone <1 MB native runtime core: precise RC heap, rope strings, tuples, atoms, closures, and guarded stack | L | yes | R0-02 | `crates/zed-rt` |
 | 3 | R1-01 | Done: zed-syntax full R1 expression, pattern, type, and error-recovery syntax polish | S | no | R0-03, R0-04, R0-06 | `crates/zed-syntax` |
-| 3 | R1-02a | zed-domains exact unbounded intervals (int and IEEE totalOrder floats), congruences, finite sets, and Bourdoncle WTO solver | L | yes | R0-05, R0-08 | `crates/zed-domains` |
-| 3 | R1-02b | zed-domains tractable O(n log n) relational core: difference constraints, UTVPI, and acyclic linear systems with structural refusal | L | yes | R0-05, R0-08 | `crates/zed-domains` |
-| 3 | R1-03b | zed-rt deterministic R1 capability ports (stdio, files, clocks), main resource limits, and replay log | M | yes | R1-03a | `crates/zed-rt` |
-| 3 | R1-06a | zed-zir canonical RVSDG nodes/regions, alpha-invariant BLAKE3 content addressing, and structural validator | L | yes | R0-04, R0-07, R0-08 | `crates/zed-zir` |
-| 4 | R1-04 | zed-types set-theoretic type arena, semantic subtyping, emptiness checking, and canonical type printing | L | yes | R0-03, R0-04, R1-02a, R1-02b | `crates/zed-types` |
-| 4 | R1-05 | zed-resolve lexical scopes, shadowing, unit/import resolution, and acyclic dependency graph | M | no | R0-08, R1-01 | `crates/zed-resolve` |
-| 4 | R1-06b | zed-zir Perceus borrow inference and exact RC insertion/drop memory planner | L | yes | R1-02a, R1-06a | `crates/zed-zir` |
-| 5 | R1-07a | zed-check local bidirectional R1 type checker, occurrence narrowing, failure-atom bubbling (else #atom -> d), and verified repairs | L | yes | R1-04, R1-05 | `crates/zed-check` |
-| 5 | R1-08a | zed-codegen SSA Cranelift JIT backend lowering ZIR functions and closures to native machine code | L | yes | R1-03b, R1-06b | `crates/zed-codegen` |
-| 5 | R1-08b | zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-03b, R1-06b | `crates/zed-codegen` |
-| 6 | R1-07b | zed-check R1 AST-to-ZIR elaboration and kernel oracle translation | M | yes | R1-06b, R1-07a | `crates/zed-check` |
-| 7 | R1-09 | End-to-end R1 milestone: zedc run/build/fmt/test/replay with permanent differential oracle (JIT == AOT == kernel) and scaling checks | M | no | R1-07b, R1-08a, R1-08b | `crates/zed-driver`, `crates/zedc` |
-| 8 | R2-01 | R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
-| 8 | R2-02 | R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R1-09 | `crates/zed-types`, `crates/zed-check`, `crates/zed-codegen` |
-| 8 | R2-03 | R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver` |
-| 9 | R2-04 | R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-01, R2-02, R2-03 | `zed/prelude/`, `crates/zed-zir`, `crates/zed-codegen` |
-| 10 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-rt`, `crates/zed-codegen` |
-| 10 | R3-02a | R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R2-04 | `crates/zed-kernel`, `crates/zed-check`, `crates/zed-zir` |
-| 11 | R3-02b | R3 ordered sequences, prefix scans, balanced augmented trees, and 3-region relational joins | L | yes | R3-01, R3-02a | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen` |
-| 11 | R3-03a | R3 canonical balanced-tree reductions, compensated float folds, and 28-law zed-opt + Weld builder fusion | L | yes | R3-01, R3-02a | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
-| 11 | R3-03b | zed-verify independent certificate checker verifying algebraic rewrite and fusion soundness | L | yes | R3-01, R3-02a | `crates/zed-verify` |
-| 12 | R3-04 | zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-02b, R3-03a, R3-03b | `crates/zed-rt`, `crates/zed-codegen` |
-| 13 | R4-01a | R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
-| 13 | R4-01b | R4 generation history windows, patch/splice, and parallel sequence updates | M | yes | R3-04 | `crates/zed-zir`, `crates/zed-rt`, `crates/zed-codegen` |
-| 13 | R4-02a | R4 recursive functions, mu-types, and structural termination admission and descent checks | L | yes | R3-04 | `crates/zed-types`, `crates/zed-check`, `crates/zed-verify` |
-| 14 | R4-02b | R4 Perceus in-place reuse specialization and recursive container fusion | L | yes | R4-01a, R4-01b, R4-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
-| 15 | R5-01a | R5 capability-based Ports (stdio, fs, clock, process, net, structured logging) and deterministic test doubles | M | no | R4-02b | `crates/zed-rt`, `crates/zed-driver` |
-| 15 | R5-01b | R5 lossless binary and text codecs with verified round-trip decoders | M | no | R4-02b | `zed/prelude/`, `crates/zed-rt` |
-| 15 | R5-02a | R5 ordered streams, waves, push-pull fusion, and DBSP incremental delta operators | L | yes | R4-02b | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
-| 16 | R5-02b | R5 @memoized fact-address cache, dirty-cone recomputation, and all 27 core corpus + 20 Power Gallery programs passing | L | yes | R5-01a, R5-01b, R5-02a | `crates/zed-rt`, `crates/zed-driver`, `zed/corpus/` |
-| 17 | R6-01a | R6 physical units of measure with lossless rescaling, affine/log, and user facets | M | no | R5-02b | `crates/zed-domains`, `crates/zed-types`, `crates/zed-check` |
-| 17 | R6-01b | R6 taint, capability, ordering, and inexact-arithmetic safety facets | M | yes | R5-02b | `crates/zed-types`, `crates/zed-check` |
-| 17 | R6-02a | R6 number and linear algebra facets, tensor shapes, and structured matrices | M | yes | R5-02b | `crates/zed-domains`, `crates/zed-check`, `crates/zed-codegen` |
-| 17 | R6-02b | R6 symbolic differentiation and reverse/forward-mode automatic differentiation | M | yes | R5-02b | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-check` |
-| 18 | R6-03 | R6 @ensure/@invariant discharge ladder, cost/plan assertions, and sealed zed-verify proof kernel | L | yes | R6-01a, R6-01b, R6-02a, R6-02b | `crates/zed-verify`, `crates/zed-check` |
-| 19 | R7-01 | R7 zed-stage direct memoized partial evaluation (mix / Futamura projection with explicit W/M limits) | L | yes | R6-03 | `crates/zed-stage`, `crates/zed-driver` |
-| 19 | R7-02a | R7 zed-opt congruence-closure equality-saturation e-graph emitting zed-verify certificates | L | yes | R6-03 | `crates/zed-opt`, `crates/zed-verify` |
-| 19 | R7-03a | R7 symmetric O(N) DAG-preserving C FFI and zero-copy interop | M | yes | R6-03 | `crates/zed-codegen`, `crates/zed-rt` |
-| 20 | R7-02b | R7 SIMD vectorization and cost-driven multicore/GPU placement solver | L | yes | R7-02a | `crates/zed-opt`, `crates/zed-codegen` |
-| 20 | R7-03b | R7 embedded PEG user grammars, persistent stores, and algebraic theories (all 31 corpus programs passing) | L | yes | R7-01, R7-03a | `crates/zed-syntax`, `crates/zed-stage`, `zed/corpus/` |
-| 21 | R8-01 | R8 core modular compiler crates reimplemented in Zed (direct 1-to-1 port from Zed-esque Rust) | L | yes | R7-02b, R7-03b | `zed/` |
-| 22 | R8-02 | R8 self-hosting bootstrap milestone: stage1 -> stage2 -> stage3 byte-identical Zed compiler binary | L | yes | R8-01 | `crates/zedc`, `zed/` |
-| 23 | R9-01a | R9 incremental LSP server and structured LLM Agent JSON API with verified closed repair menus | M | no | R8-02 | `zed/` |
-| 23 | R9-01b | R9 interactive REPL/script runner, zedc doc, and live sketchbook/debugger | M | no | R8-02 | `zed/` |
-| 23 | R9-02a | R9 WebAssembly (WasmGC/WASI) compilation backend | M | no | R8-02 | `zed/` |
-| 23 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R8-02 | `zed/` |
-| 24 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-01a, R9-01b, R9-02a, R9-02b | `zed/` |
+| 3 | R1-02a | Done: zed-domains exact unbounded intervals (int and IEEE totalOrder floats), congruences, finite sets, and Bourdoncle WTO solver | L | yes | R0-05, R0-08 | `crates/zed-domains` |
+| 3 | R1-03b | Done: zed-rt deterministic R1 capability ports (stdio, files, clocks), main resource limits, and replay log | M | yes | R1-03a | `crates/zed-rt` |
+| 3 | R1-06a | Done: zed-zir canonical RVSDG nodes/regions, alpha-invariant BLAKE3 content addressing, and structural validator | L | yes | R0-03, R0-04, R0-05, R0-07, R0-08 | `crates/zed-zir` |
+| 4 | R1-02b | Done: zed-domains tractable O(n log n) relational core: difference constraints, UTVPI, and acyclic linear systems with structural refusal | L | yes | R1-02a | `crates/zed-domains` |
+| 4 | R1-05 | Done: zed-resolve lexical scopes, shadowing, unit/import resolution, and acyclic dependency graph | M | no | R0-08, R1-01 | `crates/zed-resolve` |
+| 5 | R1-04 | zed-types set-theoretic type arena, semantic subtyping, emptiness checking, and canonical type printing | L | yes | R0-03, R0-04, R1-02b | `crates/zed-types` |
+| 6 | R1-06b | zed-zir Perceus borrow inference and exact RC insertion/drop memory planner | L | yes | R1-04, R1-06a | `crates/zed-zir` |
+| 6 | R1-07a | zed-check local bidirectional R1 type checker, occurrence narrowing, failure-atom bubbling (else #atom -> d), and verified repairs | L | yes | R1-04, R1-05 | `crates/zed-check` |
+| 7 | R1-07b | zed-check R1 AST-to-ZIR elaboration and kernel oracle translation | M | yes | R1-06b, R1-07a | `crates/zed-check` |
+| 8 | R1-08a | zed-codegen SSA Cranelift JIT backend lowering typed ZIR functions and closures to native machine code | L | yes | R1-03b, R1-07b | `crates/zed-codegen` |
+| 9 | R1-08b | zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-08a | `crates/zed-codegen` |
+| 10 | R1-09 | End-to-end R1 milestone: zedc run/build/fmt/test/replay with permanent differential oracle (JIT == AOT == kernel) and scaling checks | M | no | R1-08b | `crates/zed-driver`, `crates/zedc` |
+| 11 | R2-01 | R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
+| 11 | R2-03 | R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver` |
+| 12 | R2-02 | R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-codegen` |
+| 13 | R2-04 | R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-zir`, `crates/zed-codegen` |
+| 14 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-rt`, `crates/zed-codegen` |
+| 15 | R3-02a | R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-check`, `crates/zed-zir` |
+| 16 | R3-02b | R3 ordered sequences, prefix scans, balanced augmented trees, and 3-region relational joins | L | yes | R3-02a | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen` |
+| 17 | R3-03a | R3 canonical balanced-tree reductions, compensated float folds, and 28-law zed-opt + Weld builder fusion | L | yes | R3-02b | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
+| 18 | R3-03b | zed-verify independent certificate checker verifying algebraic rewrite and fusion soundness | L | yes | R3-03a | `crates/zed-verify` |
+| 19 | R3-04 | zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03b | `crates/zed-rt`, `crates/zed-codegen` |
+| 20 | R4-01a | R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
+| 20 | R4-02a | R4 recursive functions, mu-types, and structural termination admission and descent checks | L | yes | R3-04 | `crates/zed-types`, `crates/zed-check`, `crates/zed-verify` |
+| 21 | R4-01b | R4 generation history windows, patch/splice, and parallel sequence updates | M | yes | R4-01a | `crates/zed-zir`, `crates/zed-rt`, `crates/zed-codegen` |
+| 22 | R4-02b | R4 Perceus in-place reuse specialization and recursive container fusion | L | yes | R4-01b, R4-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
+| 23 | R5-01a | R5 capability-based Ports (stdio, fs, clock, process, net, structured logging) and deterministic test doubles | M | no | R4-02b | `crates/zed-rt`, `crates/zed-driver` |
+| 24 | R5-01b | R5 lossless binary and text codecs with verified round-trip decoders | M | no | R5-01a | `zed/prelude/`, `crates/zed-rt` |
+| 24 | R5-02a | R5 ordered streams, waves, push-pull fusion, and DBSP incremental delta operators | L | yes | R5-01a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
+| 25 | R5-02b | R5 @memoized fact-address cache, dirty-cone recomputation, and all 27 core corpus + 20 Power Gallery programs passing | L | yes | R5-01b, R5-02a | `crates/zed-rt`, `crates/zed-driver`, `zed/corpus/` |
+| 26 | R6-01a | R6 physical units of measure with lossless rescaling, affine/log, and user facets | M | no | R5-02b | `crates/zed-domains`, `crates/zed-types`, `crates/zed-check` |
+| 27 | R6-01b | R6 taint, capability, ordering, and inexact-arithmetic safety facets | M | yes | R6-01a | `crates/zed-types`, `crates/zed-check` |
+| 27 | R6-02a | R6 number and linear algebra facets, tensor shapes, and structured matrices | M | yes | R6-01a | `crates/zed-domains`, `crates/zed-check`, `crates/zed-codegen` |
+| 28 | R6-02b | R6 symbolic differentiation and reverse/forward-mode automatic differentiation | M | yes | R6-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-check` |
+| 29 | R6-03 | R6 @ensure/@invariant discharge ladder, cost/plan assertions, and sealed zed-verify proof kernel | L | yes | R6-01b, R6-02b | `crates/zed-verify`, `crates/zed-check` |
+| 30 | R7-01 | R7 zed-stage direct memoized partial evaluation (mix / Futamura projection with explicit W/M limits) | L | yes | R6-03 | `crates/zed-stage`, `crates/zed-driver` |
+| 30 | R7-02a | R7 zed-opt congruence-closure equality-saturation e-graph emitting zed-verify certificates | L | yes | R6-03 | `crates/zed-opt`, `crates/zed-verify` |
+| 30 | R7-03a | R7 symmetric O(N) DAG-preserving C FFI and zero-copy interop | M | yes | R6-03 | `crates/zed-codegen`, `crates/zed-rt` |
+| 31 | R7-02b | R7 SIMD vectorization and cost-driven multicore/GPU placement solver | L | yes | R7-01, R7-02a | `crates/zed-opt`, `crates/zed-codegen` |
+| 32 | R7-03b | R7 embedded PEG user grammars, persistent stores, and algebraic theories (all 31 corpus programs passing) | L | yes | R7-02b, R7-03a | `crates/zed-syntax`, `crates/zed-stage`, `zed/corpus/` |
+| 33 | R8-01 | R8 core modular compiler crates reimplemented in Zed (direct 1-to-1 port from Zed-esque Rust) | L | yes | R7-03b | `zed/` |
+| 34 | R8-02 | R8 self-hosting bootstrap milestone: stage1 -> stage2 -> stage3 byte-identical Zed compiler binary | L | yes | R8-01 | `crates/zedc`, `zed/` |
+| 35 | R9-01a | R9 incremental LSP server and structured LLM Agent JSON API with verified closed repair menus | M | no | R8-02 | `zed/` |
+| 35 | R9-02a | R9 WebAssembly (WasmGC/WASI) compilation backend | M | no | R8-02 | `zed/` |
+| 35 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R8-02 | `zed/` |
+| 36 | R9-01b | R9 interactive REPL/script runner, zedc doc, and live sketchbook/debugger | M | no | R9-01a | `zed/` |
+| 37 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-01b, R9-02a, R9-02b | `zed/` |
 
 ## Module sub-DAGs
 
@@ -149,35 +164,36 @@ Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR
 | R1-01 | pat-ty | Done: R1 pattern and type expression recovery polish | none | `crates/zed-syntax/src/parser/pat.rs`, `crates/zed-syntax/src/parser/ty.rs` |
 | R1-01 | decl-stmt | Done: R1 declaration and block statement recovery | expr-polish, pat-ty | `crates/zed-syntax/src/parser/decl.rs`, `crates/zed-syntax/src/parser/stmt.rs` |
 | R1-01 | diag-repairs | Done: Structured syntax repair menus and corpus regression suite | squirrel-lr, decl-stmt | `crates/zed-syntax/src/diag.rs`, `crates/zed-syntax/src/corpus.rs` |
-| R1-02a | bound | Exact unbounded Int and totalOrder Float interval endpoints | none | `crates/zed-domains/src/bound.rs` |
-| R1-02a | interval | IntInterval and FloatInterval lattice join, meet, and transfer ops | bound | `crates/zed-domains/src/interval.rs` |
-| R1-02a | congruence | Exact modulus-residue Congruence lattice and CRT meet | bound | `crates/zed-domains/src/congruence.rs` |
-| R1-02a | finite-set | Bounded canonical FiniteSet domain for atoms and small enums | bound | `crates/zed-domains/src/finite_set.rs` |
-| R1-02a | product | Granger reduced product across interval, congruence, and sets | interval, congruence, finite-set | `crates/zed-domains/src/product.rs` |
-| R1-02a | wto-solver | Bourdoncle WTO chaotic fixpoint solver using zed-ds | product | `crates/zed-domains/src/wto_solver.rs` |
-| R1-02b | constraint | Canonical linear, difference, and UTVPI constraint IR | none | `crates/zed-domains/src/constraint.rs` |
-| R1-02b | diff-graph | Sparse difference-constraint graph and shortest-path feasibility | constraint | `crates/zed-domains/src/diff_graph.rs` |
-| R1-02b | utvpi | Doubled-variable O(n log n) UTVPI closure and tightening | diff-graph | `crates/zed-domains/src/utvpi.rs` |
-| R1-02b | acyclic-lin | Acyclic linear substitution solver over exact Rat | constraint | `crates/zed-domains/src/acyclic_lin.rs` |
-| R1-02b | refusal | Structural refusal classifier and repair diagnostics | utvpi, acyclic-lin | `crates/zed-domains/src/refusal.rs` |
-| R1-03b | port-cap | Capability token descriptors for stdio, fs, and clocks | none | `crates/zed-rt/src/port_cap.rs` |
-| R1-03b | limits | Main resource budget counters (memory, steps, file handles) | none | `crates/zed-rt/src/limits.rs` |
-| R1-03b | stdio-fs | Deterministic buffered stdio, file, and clock port hosts | port-cap, limits | `crates/zed-rt/src/stdio_fs.rs` |
-| R1-03b | replay-log | Deterministic binary event recorder and offline replay driver | stdio-fs | `crates/zed-rt/src/replay.rs` |
-| R1-06a | ir | Flat ZirGraph arena, RegionId, NodeId, and RVSDG ops | none | `crates/zed-zir/src/ir.rs` |
-| R1-06a | builder | Scoped RVSDG region builder with structured control flow | ir | `crates/zed-zir/src/builder.rs` |
-| R1-06a | hash | Alpha-invariant canonical BLAKE3 content addressing | ir | `crates/zed-zir/src/hash.rs` |
-| R1-06a | validate | Structural acyclicity, port arity, and dominance validator | ir | `crates/zed-zir/src/validate.rs` |
-| R1-06a | pretty | Deterministic human-readable ZIR printer and round-trip parser | validate, hash | `crates/zed-zir/src/pretty.rs` |
+| R1-02a | bound | Done: Exact unbounded Int and totalOrder Float interval endpoints | none | `crates/zed-domains/src/bound.rs` |
+| R1-02a | interval | Done: IntInterval and IEEE totalOrder FloatInterval lattice ops | bound | `crates/zed-domains/src/interval.rs`, `crates/zed-domains/src/float_interval.rs` |
+| R1-02a | congruence | Done: Exact modulus-residue Congruence lattice and CRT meet | bound | `crates/zed-domains/src/congruence.rs` |
+| R1-02a | finite-set | Done: Bounded canonical FiniteSet domain for atoms and small enums | bound | `crates/zed-domains/src/finite_set.rs` |
+| R1-02a | product | Done: Granger reduced product across interval, congruence, and sets | interval, congruence, finite-set | `crates/zed-domains/src/product.rs` |
+| R1-02a | wto-solver | Done: Bourdoncle WTO chaotic fixpoint solver using zed-ds | product | `crates/zed-domains/src/wto_solver.rs` |
+| R1-02b | refusal | Done: Structural refusal classifier for intractable relational systems | none | `crates/zed-domains/src/refusal.rs` |
+| R1-02b | constraint | Done: Canonical linear, difference, and UTVPI constraint IR | none | `crates/zed-domains/src/constraint.rs` |
+| R1-02b | diff-graph | Done: Sparse difference-constraint graph and shortest-path feasibility | constraint, refusal | `crates/zed-domains/src/diff_graph.rs` |
+| R1-02b | utvpi | Done: Doubled-variable O(n log n) UTVPI closure and tightening | diff-graph | `crates/zed-domains/src/utvpi.rs` |
+| R1-02b | acyclic-lin | Done: Acyclic linear substitution solver over exact Rat | constraint, refusal | `crates/zed-domains/src/acyclic_lin.rs` |
+| R1-02b | preimage | Done: Backward preimage narrowing over relational constraints | utvpi, acyclic-lin | `crates/zed-domains/src/preimage.rs` |
+| R1-03b | port-cap | Done: Capability token descriptors for stdio, fs, and clocks | none | `crates/zed-rt/src/port_cap.rs` |
+| R1-03b | limits | Done: Main resource budget counters (memory, steps, file handles) | none | `crates/zed-rt/src/limits.rs` |
+| R1-03b | stdio-fs | Done: Deterministic buffered stdio, file, clock port hosts, and C ABI | port-cap, limits | `crates/zed-rt/src/ports.rs`, `crates/zed-rt/src/abi_ports.rs` |
+| R1-03b | replay-log | Done: Deterministic binary event recorder and offline replay driver | stdio-fs | `crates/zed-rt/src/replay_codec.rs`, `crates/zed-rt/src/replay.rs` |
+| R1-06a | ir | Done: Flat ZirModule arena, RegionId, NodeId, RVSDG ops, and EdgeFacts | none | `crates/zed-zir/src/ir.rs`, `crates/zed-zir/src/facts.rs` |
+| R1-06a | builder | Done: Scoped RVSDG region builder with structured control flow | ir | `crates/zed-zir/src/builder.rs` |
+| R1-06a | validate | Done: Iterative acyclicity, port arity, and Euler dominance validator | ir | `crates/zed-zir/src/validate.rs`, `crates/zed-zir/src/validate_arity.rs` |
+| R1-06a | hash | Done: Alpha-invariant canonical BLAKE3 content addressing | validate | `crates/zed-zir/src/hash.rs`, `crates/zed-zir/src/hash_region.rs` |
+| R1-06a | pretty | Done: Lossless round-trip S-expression text and binary ZIR codecs | hash | `crates/zed-zir/src/codec_text.rs`, `crates/zed-zir/src/codec_bin.rs`, `crates/zed-zir/src/pretty.rs` |
 | R1-04 | arena | Hash-consed TypeArena, Copy TypeId, and canonical TypeNode | none | `crates/zed-types/src/arena.rs` |
 | R1-04 | dnf | Canonical union, intersection, and complement DNF normalizer | arena | `crates/zed-types/src/dnf.rs` |
 | R1-04 | empty | Exact semantic emptiness decision procedure with domain witnesses | dnf | `crates/zed-types/src/empty.rs` |
 | R1-04 | subtype | Semantic subtyping (A <= B iff A & !B is empty) | empty | `crates/zed-types/src/subtype.rs` |
 | R1-04 | print | Deterministic canonical type formatter and diff renderer | subtype | `crates/zed-types/src/print.rs` |
-| R1-05 | scope | SymId-indexed lexical ScopeStack and shadowing rules | none | `crates/zed-resolve/src/scope.rs` |
-| R1-05 | unit | Unit table, import paths, and visibility export maps | scope | `crates/zed-resolve/src/unit.rs` |
-| R1-05 | dep-graph | Acyclic unit import graph check via zed-ds topo_sort | unit | `crates/zed-resolve/src/dep_graph.rs` |
-| R1-05 | diag | Unbound-name spelling suggestions and import-cycle diagnostics | dep-graph | `crates/zed-resolve/src/diag.rs` |
+| R1-05 | scope | Done: Model handles, lexical scopes, prelude merging, and O(L) typo index | none | `crates/zed-resolve/src/model.rs`, `crates/zed-resolve/src/scopes.rs`, `crates/zed-resolve/src/suggest.rs` |
+| R1-05 | unit | Done: Unit table, selective imports, capability grants, and visibility exports | scope | `crates/zed-resolve/src/units.rs`, `crates/zed-resolve/src/imports.rs` |
+| R1-05 | dep-graph | Done: Acyclic unit import graph via zed-ds topo_sort and Tarjan SCC | unit | `crates/zed-resolve/src/units.rs` |
+| R1-05 | diag | Done: Iterative AST lookup, UFCS/overload resolution, and diagnostics | dep-graph | `crates/zed-resolve/src/lookup.rs`, `crates/zed-resolve/src/walk.rs`, `crates/zed-resolve/src/walk_aux.rs` |
 | R1-06b | liveness | Backward demand and last-use analysis over ZIR regions | none | `crates/zed-zir/src/liveness.rs` |
 | R1-06b | borrow | Perceus borrowed-vs-owned parameter mode inference | liveness | `crates/zed-zir/src/borrow.rs` |
 | R1-06b | rc-insert | Exact dup/drop insertion and drop specialization | borrow | `crates/zed-zir/src/rc_insert.rs` |
@@ -189,7 +205,7 @@ Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR
 | R1-07a | repairs | Verified closed repair menu synthesis for type errors | failure | `crates/zed-check/src/repairs.rs` |
 | R1-07b | lower-expr | Typed expression and pattern elaboration into RVSDG ZIR | none | `crates/zed-check/src/lower_expr.rs` |
 | R1-07b | lower-closure | Lambda capture conversion and closure allocation lowering | lower-expr | `crates/zed-check/src/lower_closure.rs` |
-| R1-07b | kernel-bridge | Direct typed AST to zed-kernel TermArena oracle translator | lower-expr | `crates/zed-check/src/kernel_bridge.rs` |
+| R1-07b | kernel-bridge | Direct typed AST to zed-kernel TermArena oracle translator | none | `crates/zed-check/src/kernel_bridge.rs` |
 | R1-07b | elab-check | Elaboration structural validation and parity harness | lower-closure, kernel-bridge | `crates/zed-check/src/elab_check.rs` |
 | R1-08a | abi-map | Zed 16-byte Word and zed_rt_* runtime symbol declarations | none | `crates/zed-codegen/src/abi_map.rs` |
 | R1-08a | ssa-lower | RVSDG ZIR region-to-Cranelift SSA CFG translator | abi-map | `crates/zed-codegen/src/ssa_lower.rs` |
@@ -211,7 +227,7 @@ Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR
 | R2-02 | switch-gen | Decision-tree match lowering to dense jump tables | exhaust | `crates/zed-codegen/src/match_gen.rs` |
 | R3-01 | pvec | Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
 | R3-01 | pmap-set | Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
-| R3-01 | bytes-range | Zero-copy Bytes slices and exact Range iterators | pvec | `crates/zed-rt/src/bytes.rs` |
+| R3-01 | bytes-range | Zero-copy Bytes slices and exact Range iterators | none | `crates/zed-rt/src/bytes.rs` |
 | R3-03a | fold-rt | Canonical balanced-tree and compensated float fold runtime | none | `crates/zed-opt/src/fold_plan.rs` |
 | R3-03a | laws-28 | 28 algebraic rewrite laws over RVSDG with certificates | fold-rt | `crates/zed-opt/src/laws.rs` |
 | R3-03a | weld-fuse | Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
@@ -224,6 +240,6 @@ Current wave: Wave 2b (R1-02a/b Domains, R1-03b Ports, R1-05 Resolve, R1-06a ZIR
 | R5-02a | zset | Signed integer-weight Z-set delta representation | none | `crates/zed-rt/src/zset.rs` |
 | R5-02a | delay-op | Bounded DBSP Z^-1 delay state and wave epoch scheduler | zset | `crates/zed-rt/src/dbsp.rs` |
 | R5-02a | stream-fuse | Push-pull stream fusion and shared indexed arrangements | delay-op | `crates/zed-opt/src/stream_fuse.rs` |
-| R5-02b | fact-cache | BLAKE3 fact-address memo table with bounded eviction | none | `crates/zed-rt/src/memo.rs` |
+| R5-02b | fact-cache | BLAKE3 fact-address memo table with @memoizationArena lifetimes | none | `crates/zed-rt/src/memo.rs` |
 | R5-02b | dirty-cone | Incremental dependency-cone invalidation and replay | fact-cache | `crates/zed-driver/src/dirty_cone.rs` |
 | R5-02b | gallery-suite | 27 core corpus + 20 Power Gallery verification harness | dirty-cone | `zed/corpus/` |

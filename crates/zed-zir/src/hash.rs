@@ -1,0 +1,231 @@
+//! Iterative `O(V + E)` α-invariant BLAKE3 content addressing for [`ZirModule`].
+//!
+//! Uses `zed_hash::Hasher::new(Domain::Zir)` with de Bruijn region-depth binder
+//! coordinates and `DenseMap<RegionId, Digest>` + `DenseMap<ValueId, Digest>`
+//! memoization so shared diamond DAGs, deep region trees, and large multi-function
+//! modules hash strictly in `O(V + E)` time and memory without ever depending on
+//! binder `SymId`s, arena ID numbering, or the order of independent pure defs.
+
+use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
+use zed_hash::{Digest, Domain, Hasher};
+use zed_intern::Interner;
+
+use crate::error::ZirError;
+use crate::hash_region::RegionHasher;
+use crate::ir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
+use crate::validate::for_each_child_region;
+
+const TAG_MODULE: u8 = 0x10;
+
+/// Computes the α-invariant BLAKE3-256 content address of an entire [`ZirModule`].
+///
+/// Independent of binder names, `SymId` integers, arena ID numbering, and the
+/// order of independent pure nodes or top-level functions.
+pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Digest, ZirError> {
+    let func_digests = compute_all_func_digests(module, interner)?;
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_tag(TAG_MODULE);
+
+    let entry_digest = match module.entry {
+        Some(fid) => {
+            let d = func_digests
+                .get(fid)
+                .copied()
+                .ok_or(ZirError::FuncOutOfBounds {
+                    func: fid,
+                    count: module.funcs.len(),
+                })?;
+            Some(d)
+        }
+        None => None,
+    };
+    h.write_option(entry_digest.as_ref(), |h, &d| h.write_digest(d));
+
+    let mut entries: Vec<(bool, Digest)> = Vec::with_capacity(module.funcs.len());
+    for (fid, func) in module.funcs.iter_enumerated() {
+        let d = func_digests
+            .get(fid)
+            .copied()
+            .ok_or(ZirError::FuncOutOfBounds {
+                func: fid,
+                count: module.funcs.len(),
+            })?;
+        entries.push((func.exported, d));
+    }
+    entries.sort_unstable();
+    h.write_slice(&entries, |h, &(exported, digest)| {
+        h.write_bool(exported);
+        h.write_digest(digest);
+    });
+    Ok(h.finish())
+}
+
+/// Computes the α-invariant BLAKE3-256 content address of a single [`FuncId`].
+pub fn alpha_hash_func(
+    module: &ZirModule,
+    func: FuncId,
+    interner: &Interner,
+) -> Result<Digest, ZirError> {
+    let func_digests = compute_all_func_digests(module, interner)?;
+    func_digests
+        .get(func)
+        .copied()
+        .ok_or(ZirError::FuncOutOfBounds {
+            func,
+            count: module.funcs.len(),
+        })
+}
+
+/// Computes the α-invariant BLAKE3-256 content address of a standalone [`RegionId`].
+pub fn alpha_hash_region(
+    module: &ZirModule,
+    region: RegionId,
+    interner: &Interner,
+) -> Result<Digest, ZirError> {
+    let func_digests = compute_all_func_digests(module, interner)?;
+    let mut state = RegionHasher::new(module, interner);
+    state.hash_region_tree(region, &func_digests, None, None)
+}
+
+fn compute_all_func_digests(
+    module: &ZirModule,
+    interner: &Interner,
+) -> Result<DenseMap<FuncId, Digest>, ZirError> {
+    let f_count = module.funcs.len();
+    let mut digests: DenseMap<FuncId, Digest> = DenseMap::with_capacity(f_count);
+    if f_count == 0 {
+        return Ok(digests);
+    }
+
+    let call_graph = build_call_graph(module)?;
+    let sccs = tarjan_scc(&call_graph);
+    let mut hasher = RegionHasher::new(module, interner);
+
+    for comp in &sccs.components {
+        let is_recursive = comp.len() > 1
+            || comp
+                .first()
+                .is_some_and(|&u| call_graph.successors(u).contains(&u));
+
+        if !is_recursive {
+            let fid = FuncId(comp[0].0);
+            let body = func_body(module, fid)?;
+            let d = hasher.hash_region_tree(body, &digests, None, Some(fid))?;
+            digests.insert(fid, d);
+        } else {
+            hash_recursive_scc(module, comp, &mut hasher, &mut digests)?;
+        }
+    }
+    Ok(digests)
+}
+
+fn hash_recursive_scc(
+    module: &ZirModule,
+    comp: &[DsNodeId],
+    hasher: &mut RegionHasher<'_>,
+    digests: &mut DenseMap<FuncId, Digest>,
+) -> Result<(), ZirError> {
+    // 1-WL color refinement: self-calls use a dedicated self tag while peer SCC
+    // calls use canonical rank classes. Tied digests share the same rank (never
+    // broken by raw `FuncId`) so symmetric SCCs stay strictly α-invariant.
+    let mut ranks: DenseMap<FuncId, u32> = DenseMap::with_capacity(module.funcs.len());
+    for &u in comp {
+        ranks.insert(FuncId(u.0), 0);
+    }
+    let mut round: Vec<(Digest, FuncId)> = Vec::with_capacity(comp.len());
+    let mut prev_distinct: usize = 1;
+
+    loop {
+        round.clear();
+        for &u in comp {
+            let fid = FuncId(u.0);
+            let body = func_body(module, fid)?;
+            let d = hasher.hash_region_tree_fresh(body, digests, Some(&ranks), Some(fid))?;
+            round.push((d, fid));
+        }
+        round.sort_unstable_by_key(|&(d, _)| d);
+
+        let mut new_distinct: usize = 0;
+        let mut prev_digest: Option<Digest> = None;
+        let mut current_rank: u32 = 0;
+        for &(d, fid) in &round {
+            if prev_digest != Some(d) {
+                current_rank = u32::try_from(new_distinct).unwrap_or(u32::MAX);
+                new_distinct += 1;
+                prev_digest = Some(d);
+            }
+            ranks.insert(fid, current_rank);
+        }
+
+        if new_distinct <= prev_distinct {
+            for &(d, fid) in &round {
+                digests.insert(fid, d);
+            }
+            return Ok(());
+        }
+        prev_distinct = new_distinct;
+    }
+}
+
+fn func_body(module: &ZirModule, fid: FuncId) -> Result<RegionId, ZirError> {
+    module
+        .funcs
+        .get(fid)
+        .map(|f| f.body)
+        .ok_or(ZirError::FuncOutOfBounds {
+            func: fid,
+            count: module.funcs.len(),
+        })
+}
+
+fn build_call_graph(module: &ZirModule) -> Result<DiGraph, ZirError> {
+    let f_count = module.funcs.len();
+    let mut gb = DiGraphBuilder::with_nodes(f_count);
+    let mut seen_stamp = vec![0u32; module.regions.len()];
+    let mut work: Vec<RegionId> = Vec::new();
+
+    for (fid, func) in module.funcs.iter_enumerated() {
+        let stamp = fid.0.saturating_add(1);
+        work.clear();
+        work.push(func.body);
+        while let Some(rid) = work.pop() {
+            let slot = seen_stamp
+                .get_mut(rid.index())
+                .ok_or(ZirError::RegionOutOfBounds {
+                    region: rid,
+                    count: module.regions.len(),
+                })?;
+            if *slot == stamp {
+                continue;
+            }
+            *slot = stamp;
+            let reg = module.regions.get(rid).ok_or(ZirError::RegionOutOfBounds {
+                region: rid,
+                count: module.regions.len(),
+            })?;
+            for &nid in &reg.nodes {
+                let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
+                    node: nid,
+                    count: module.nodes.len(),
+                })?;
+                if let NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } = node.kind
+                {
+                    if callee.index() >= f_count {
+                        return Err(ZirError::FuncOutOfBounds {
+                            func: callee,
+                            count: f_count,
+                        });
+                    }
+                    gb.add_edge(DsNodeId(fid.0), DsNodeId(callee.0));
+                }
+                for_each_child_region(module, node.kind, |child, _| {
+                    work.push(child);
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(gb.build())
+}

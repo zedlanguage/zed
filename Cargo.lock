@@ -984,6 +984,9 @@ dependencies = [
 name = "zed-domains"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
+ "zed-benchkit",
+ "zed-ds",
  "zed-num",
 ]
 
@@ -1067,8 +1070,12 @@ name = "zed-resolve"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
+ "zed-ds",
  "zed-hash",
  "zed-intern",
+ "zed-span",
+ "zed-syntax",
 ]
 
 [[package]]
@@ -1127,8 +1134,14 @@ dependencies = [
 name = "zed-zir"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "thiserror",
+ "zed-benchkit",
+ "zed-ds",
  "zed-hash",
+ "zed-intern",
+ "zed-num",
+ "zed-span",
 ]
 
 [[package]]

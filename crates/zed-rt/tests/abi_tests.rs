@@ -5,14 +5,17 @@ use std::ptr;
 
 use zed_rt::abi::{
     zed_rt_array_get, zed_rt_array_new, zed_rt_array_set_reuse, zed_rt_atom_payload_get,
-    zed_rt_atom_payload_new, zed_rt_atom_payload_tag, zed_rt_closure_arity, zed_rt_closure_capture,
-    zed_rt_closure_fn_ptr, zed_rt_closure_new, zed_rt_ctx_free, zed_rt_ctx_new, zed_rt_dec_rc,
-    zed_rt_inc_rc, zed_rt_is_unique, zed_rt_live_objects, zed_rt_stack_enter, zed_rt_stack_leave,
-    zed_rt_str_byte_at, zed_rt_str_byte_len, zed_rt_str_char_len, zed_rt_str_concat,
-    zed_rt_str_new, zed_rt_str_split, zed_rt_total_reuses, zed_rt_tuple_get, zed_rt_tuple_len,
-    zed_rt_tuple_new, zed_rt_tuple_set_reuse,
+    zed_rt_atom_payload_new, zed_rt_atom_payload_tag, zed_rt_check_limits, zed_rt_closure_arity,
+    zed_rt_closure_capture, zed_rt_closure_fn_ptr, zed_rt_closure_new, zed_rt_ctx_free,
+    zed_rt_ctx_new, zed_rt_ctx_new_with_limits, zed_rt_dec_rc, zed_rt_inc_rc, zed_rt_is_unique,
+    zed_rt_live_objects, zed_rt_port_clock_monotonic_ns, zed_rt_port_clock_now,
+    zed_rt_port_clock_wall_ns, zed_rt_port_file_read, zed_rt_port_file_write,
+    zed_rt_port_stderr_write, zed_rt_port_stdin_read_line, zed_rt_port_stdout_write,
+    zed_rt_stack_enter, zed_rt_stack_leave, zed_rt_str_byte_at, zed_rt_str_byte_len,
+    zed_rt_str_char_len, zed_rt_str_concat, zed_rt_str_new, zed_rt_str_split, zed_rt_total_reuses,
+    zed_rt_tuple_get, zed_rt_tuple_len, zed_rt_tuple_new, zed_rt_tuple_set_reuse,
 };
-use zed_rt::{RtContext, Word, builtin_atom};
+use zed_rt::{MemoryPortHost, PortCaps, RtContext, Word, builtin_atom};
 
 #[test]
 #[expect(
@@ -245,5 +248,161 @@ fn c_abi_round_trip_empty_slices_wrong_tags_and_oom() {
         assert_eq!(zed_rt_str_split(sctx, small, 3), alloc_err);
         zed_rt_dec_rc(sctx, small);
         assert_eq!(zed_rt_live_objects(sctx), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercising exported extern \"C\" zed_rt_port_* and zed_rt_check_limits ABI symbols"
+)]
+fn c_abi_ports_and_limits_round_trip() {
+    let tm = Word::atom(builtin_atom::TYPE_MISMATCH);
+    let denied = Word::atom(builtin_atom::PERMISSION_DENIED);
+    // SAFETY: Null pointers test documented null safety; non-null `ctx` pointers are
+    // created by `zed_rt_ctx_new_with_limits` or live stack locals and freed once.
+    unsafe {
+        assert_eq!(zed_rt_check_limits(ptr::null_mut(), 1), tm);
+        assert_eq!(zed_rt_port_stdin_read_line(ptr::null_mut()), tm);
+        assert_eq!(zed_rt_port_stdout_write(ptr::null_mut(), Word::unit()), tm);
+        assert_eq!(zed_rt_port_stderr_write(ptr::null_mut(), Word::unit()), tm);
+        assert_eq!(zed_rt_port_file_read(ptr::null_mut(), Word::unit()), tm);
+        assert_eq!(
+            zed_rt_port_file_write(ptr::null_mut(), Word::unit(), Word::unit()),
+            tm
+        );
+        assert_eq!(zed_rt_port_clock_now(ptr::null_mut()), tm);
+        assert_eq!(zed_rt_port_clock_wall_ns(ptr::null_mut()), tm);
+        assert_eq!(zed_rt_port_clock_monotonic_ns(ptr::null_mut()), tm);
+
+        // Context with no port host attached denies every port call deterministically.
+        let bare = zed_rt_ctx_new_with_limits(0, 5, 0, 0);
+        assert_eq!(zed_rt_check_limits(bare, 5), Word::unit());
+        assert_eq!(
+            zed_rt_check_limits(bare, 1),
+            Word::atom(builtin_atom::TIMEOUT)
+        );
+        let s = zed_rt_str_new(bare, b"hi".as_ptr(), 2);
+        assert_eq!(zed_rt_port_stdin_read_line(bare), denied);
+        assert_eq!(zed_rt_port_stdout_write(bare, s), denied);
+        assert_eq!(zed_rt_port_stderr_write(bare, s), denied);
+        assert_eq!(zed_rt_port_file_read(bare, s), denied);
+        assert_eq!(zed_rt_port_file_write(bare, s, s), denied);
+        assert_eq!(zed_rt_port_clock_now(bare), denied);
+        assert_eq!(zed_rt_port_clock_wall_ns(bare), denied);
+        assert_eq!(zed_rt_port_clock_monotonic_ns(bare), denied);
+        assert_eq!(zed_rt_port_stdout_write(bare, Word::int(1)), tm);
+        assert_eq!(zed_rt_port_stderr_write(bare, Word::int(1)), tm);
+        assert_eq!(zed_rt_port_file_read(bare, Word::int(1)), tm);
+        assert_eq!(zed_rt_port_file_write(bare, Word::int(1), s), tm);
+        assert_eq!(zed_rt_port_file_write(bare, s, Word::int(1)), tm);
+        // Deny-all host attached returns #permissionDenied from host error paths.
+        (*bare).set_ports(Box::new(MemoryPortHost::new(PortCaps::deny_all())));
+        assert_eq!(zed_rt_port_stdin_read_line(bare), denied);
+        assert_eq!(zed_rt_port_stdout_write(bare, s), denied);
+        assert_eq!(zed_rt_port_stderr_write(bare, s), denied);
+        assert_eq!(zed_rt_port_file_write(bare, s, s), denied);
+        assert_eq!(zed_rt_port_clock_now(bare), denied);
+        assert_eq!(zed_rt_port_clock_wall_ns(bare), denied);
+        assert_eq!(zed_rt_port_clock_monotonic_ns(bare), denied);
+        zed_rt_dec_rc(bare, s);
+        assert_eq!(zed_rt_live_objects(bare), 0);
+        zed_rt_ctx_free(bare);
+
+        // Full round-trip with MemoryPortHost attached and non-zero limits.
+        let ctx_ptr = zed_rt_ctx_new_with_limits(10_000, 100, 4096, 16);
+        let caps = PortCaps::stdio()
+            .with_clock(true)
+            .allow_read("d")
+            .unwrap()
+            .allow_write("d")
+            .unwrap();
+        let mem = MemoryPortHost::new(caps)
+            .with_stdin("abc\n")
+            .with_file("d/in.txt", b"hello")
+            .unwrap()
+            .with_file("d/bad.bin", vec![0xff, 0xfe])
+            .unwrap()
+            .with_clock(1_000, 200, 50);
+        (*ctx_ptr).set_ports(Box::new(mem));
+
+        let line = zed_rt_port_stdin_read_line(ctx_ptr);
+        assert_eq!(zed_rt_str_byte_len(ctx_ptr, line), 3);
+        assert_eq!(zed_rt_port_stdin_read_line(ctx_ptr), Word::unit());
+        assert_eq!(zed_rt_port_stdout_write(ctx_ptr, line), Word::unit());
+        assert_eq!(zed_rt_port_stderr_write(ctx_ptr, line), Word::unit());
+        let p_in = zed_rt_str_new(ctx_ptr, b"d/in.txt".as_ptr(), 8);
+        let p_bad = zed_rt_str_new(ctx_ptr, b"d/bad.bin".as_ptr(), 9);
+        let p_miss = zed_rt_str_new(ctx_ptr, b"d/no.txt".as_ptr(), 8);
+        let p_out = zed_rt_str_new(ctx_ptr, b"d/out.txt".as_ptr(), 9);
+        let read_w = zed_rt_port_file_read(ctx_ptr, p_in);
+        assert_eq!(zed_rt_str_byte_len(ctx_ptr, read_w), 5);
+        assert_eq!(
+            zed_rt_port_file_read(ctx_ptr, p_bad),
+            Word::atom(builtin_atom::INVALID_UTF8)
+        );
+        assert_eq!(
+            zed_rt_port_file_read(ctx_ptr, p_miss),
+            Word::atom(builtin_atom::NOT_FOUND)
+        );
+        assert_eq!(zed_rt_port_file_write(ctx_ptr, p_out, read_w), Word::unit());
+        let clk_pair = zed_rt_port_clock_now(ctx_ptr);
+        assert_eq!(zed_rt_tuple_len(ctx_ptr, clk_pair), 2);
+        assert_eq!(zed_rt_tuple_get(ctx_ptr, clk_pair, 0), Word::int(1_000));
+        assert_eq!(zed_rt_tuple_get(ctx_ptr, clk_pair, 1), Word::int(200));
+        assert_eq!(zed_rt_port_clock_wall_ns(ctx_ptr), Word::int(1_050));
+        assert_eq!(zed_rt_port_clock_monotonic_ns(ctx_ptr), Word::int(300));
+        for w in [line, p_in, p_bad, p_miss, p_out, read_w, clk_pair] {
+            zed_rt_dec_rc(ctx_ptr, w);
+        }
+        assert_eq!(zed_rt_live_objects(ctx_ptr), 0);
+        zed_rt_ctx_free(ctx_ptr);
+
+        // Overflowing clock timestamp & OOM error-atom paths on C-ABI ports.
+        let mut oom_ctx = RtContext::with_limits(8, 16);
+        oom_ctx.set_ports(Box::new(
+            MemoryPortHost::new(PortCaps::stdio().with_clock(true))
+                .with_stdin("toolong\n")
+                .with_clock(u64::MAX, u64::MAX, 0),
+        ));
+        let optr: *mut RtContext = &mut oom_ctx;
+        assert_eq!(
+            zed_rt_port_stdin_read_line(optr),
+            Word::atom(builtin_atom::ALLOC_FAILED)
+        );
+        assert_eq!(
+            zed_rt_port_clock_now(optr),
+            Word::atom(builtin_atom::INT_OVERFLOW)
+        );
+        assert_eq!(
+            zed_rt_port_clock_wall_ns(optr),
+            Word::atom(builtin_atom::INT_OVERFLOW)
+        );
+        assert_eq!(
+            zed_rt_port_clock_monotonic_ns(optr),
+            Word::atom(builtin_atom::INT_OVERFLOW)
+        );
+        oom_ctx.set_ports(Box::new(
+            MemoryPortHost::new(PortCaps::deny_all().with_clock(true)).with_clock(10, 20, 0),
+        ));
+        assert_eq!(
+            zed_rt_port_clock_now(optr),
+            Word::atom(builtin_atom::ALLOC_FAILED)
+        );
+        // OOM when allocating rope for file_read result returns #allocFailed cleanly.
+        let mut fr_oom = RtContext::with_limits(8, 34);
+        fr_oom.set_ports(Box::new(
+            MemoryPortHost::new(PortCaps::deny_all().allow_read("f").unwrap())
+                .with_file("f", b"too-big-for-budget")
+                .unwrap(),
+        ));
+        let fptr: *mut RtContext = &mut fr_oom;
+        let p_f = zed_rt_str_new(fptr, b"f".as_ptr(), 1);
+        assert_eq!(
+            zed_rt_port_file_read(fptr, p_f),
+            Word::atom(builtin_atom::ALLOC_FAILED)
+        );
+        zed_rt_dec_rc(fptr, p_f);
+        assert_eq!(zed_rt_live_objects(fptr), 0);
     }
 }

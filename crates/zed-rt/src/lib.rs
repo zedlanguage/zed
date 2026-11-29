@@ -1,4 +1,4 @@
-//! Standalone minimal Zed native runtime (`R1-03a`).
+//! Standalone minimal Zed native runtime (`R1-03a` + `R1-03b`).
 //!
 //! Intentionally depends on **zero compiler, kernel, or Cranelift crates** so
 //! compiled Zed executables stay well under 1 MB and decoupled from the compiler.
@@ -13,14 +13,24 @@
 //!   concatenation and `O(log N)` byte/char indexing and boundary-checked splitting.
 //! - [`objects`]: Tuples, flat arrays, boxed arbitrary-precision integers, tagged
 //!   failure atom payloads, and closures.
+//! - [`limits`]: Checked `MainLimits` resource configuration and [`LimitTracker`].
+//! - [`ports`]: Capability-based R1 ports (`stdio`, `fs`, `clock`) with [`MemoryPortHost`]
+//!   and [`StdPortHost`].
+//! - [`replay`]: Lossless binary [`ReplayLog`], [`RecordingHost`], and [`ReplayHost`].
 //! - [`stack`]: Explicit recursion depth [`StackGuard`] and per-execution [`RtContext`].
 //! - [`abi`]: Unmangled `extern "C" fn zed_rt_*` entrypoints for Cranelift JIT & AOT.
 
 pub mod abi;
 pub mod abi_objects;
+pub mod abi_ports;
 pub mod heap;
 mod heap_raw;
+pub mod limits;
 pub mod objects;
+mod port_cap;
+pub mod ports;
+pub mod replay;
+mod replay_codec;
 pub mod rope;
 mod rope_balance;
 pub mod stack;
@@ -28,6 +38,11 @@ pub mod word;
 
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
 pub use heap_raw::object_layout;
+pub use limits::{LimitError, LimitTracker, MainLimits};
+pub use ports::{
+    ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
+};
+pub use replay::{RecordingHost, ReplayEvent, ReplayHost, ReplayLog};
 pub use stack::{DEFAULT_STACK_LIMIT, RtContext, StackGuard};
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
 

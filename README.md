@@ -18,7 +18,7 @@ partial-evaluation staging, and reactive incrementality over a 7-generator core
 > re-architecture across 21 focused crates organized in 5 layers. The prior
 > prototype codebase is permanently preserved in git history under tag
 > `archive/opus-2026-11-29`. Live milestone progress is tracked in
-> [`docs/plan_dag.md`](docs/plan_dag.md) (viewable via `tools/dagview`).
+> [`docs/plan_dag.md`](docs/plan_dag.md) (viewable live via [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag)).
 
 ---
 
@@ -29,10 +29,10 @@ Every crate dependency flows strictly downward, verified mechanically by
 
 | Layer | Crates | Role |
 |---|---|---|
-| **Layer 0** | `zed-span`, `zed-intern`, `zed-hash`, `zed-num`, `zed-diag` | Zero/minimal-dep foundation: `Copy` spans & `SymId` interner, framed BLAKE3 content addressing, exact `Int`/`Rat`/`CanonF64`, structured diagnostics. |
-| **Layer 1** | `zed-syntax`, `zed-kernel`, `zed-domains` | Lexer & arena AST; small trusted 7-generator kernel evaluator; exact unbounded integer intervals, congruences & reduced products. |
-| **Layer 2** | `zed-types`, `zed-resolve`, `zed-check` | Hash-consed set-theoretic type arena; lexical & acyclic module resolution; local bidirectional checker & elaborator. |
-| **Layer 3** | `zed-zir`, `zed-stage`, `zed-opt`, `zed-verify` | Canonical RVSDG ZIR & RC memory planner; partial evaluation (`mix`); certificate-emitting optimizer; independent zero-shared-code verifier. |
+| **Layer 0** | `zed-span`, `zed-intern`, `zed-hash`, `zed-num`, `zed-diag`, `zed-ds` | Zero/minimal-dep foundation: `Copy` spans & `SymId` interner, framed BLAKE3 content addressing, exact `Int`/`Rat`/`CanonF64`, structured diagnostics, shared arenas & graph algorithms. |
+| **Layer 1** | `zed-syntax`, `zed-kernel`, `zed-domains`, `zed-zir` | Lexer & arena AST; small trusted 7-generator kernel evaluator; exact unbounded integer intervals, congruences & reduced products; canonical RVSDG ZIR & RC memory planner. |
+| **Layer 2** | `zed-types`, `zed-resolve`, `zed-check` | Hash-consed set-theoretic type arena; lexical & acyclic module resolution; local bidirectional checker & AST-to-ZIR elaborator. |
+| **Layer 3** | `zed-stage`, `zed-opt`, `zed-verify` | Partial evaluation (`mix`); certificate-emitting optimizer; independent zero-shared-code verifier. |
 | **Layer 4** | `zed-rt`, `zed-codegen`, `zed-driver`, `zedc` | Standalone minimal RC runtime (zero compiler dependencies); SSA Cranelift JIT/AOT + LLD backend; incremental compiler driver; thin `zedc` CLI. |
 | **Tooling** | `zed-benchkit`, `xtask` | Strict `O(n log n)` 1x-vs-8x scaling harness (`<= 9.0x` goal / `< 10.5x` hard ceiling); typed Rust workspace verification CLI. |
 
@@ -40,7 +40,7 @@ Additional retained language assets:
 - [`zed/grammar/`](zed/grammar/) — PEG lexical and surface syntax grammars
 - [`zed/corpus/`](zed/corpus/) — 31 end-to-end corpus programs and ground-truth reference outputs
 - [`zed/prelude/`](zed/prelude/) and [`zed/fences/`](zed/fences/) — prelude definitions and language test snippets
-- [`tools/dagview/`](tools/dagview/) — live interactive DAG viewer for `docs/plan_dag.md`
+- [`tools/dagview/`](tools/dagview/README.md) — pointer to the standalone [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) live viewer for `docs/plan_dag.md`
 
 ---
 
@@ -59,8 +59,8 @@ cargo run -p xtask -- bench
 # Run the zedc CLI
 cargo run -p zedc -- info
 
-# Launch the live plan DAG viewer on http://127.0.0.1:4317
-node tools/dagview/server.ts
+# Launch the live plan DAG viewer on http://127.0.0.1:4317 (from a zed-dev-dag checkout)
+node ../zed-dev-dag/src/server.ts --repo . --plan docs/plan_dag.md --port 4317
 ```
 
 ---
