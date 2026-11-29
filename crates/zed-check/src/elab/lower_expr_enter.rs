@@ -1,0 +1,441 @@
+//! Expression entry, literal emission, `is`, and statement dispatch for [`ZirLowerer`].
+
+use zed_intern::SymId;
+use zed_resolve::Resolution;
+use zed_span::Span;
+use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, Stmt, StmtId, Type as AstType};
+use zed_types::TypeNode;
+use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
+
+use crate::elab::ElabError;
+use crate::elab::block_plan::BranchSpec;
+use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
+use crate::elab::lower_expr_step::{
+    LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
+};
+
+pub(crate) fn enter_expr(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let expr = ctx
+        .ast
+        .expr(eid)
+        .ok_or(ElabError::MissingAstNode {
+            kind: "expr",
+            id: eid.0,
+        })?
+        .clone();
+    let span = ctx.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
+    let fact = ctx.expr_fact(eid);
+    match expr {
+        Expr::Int(sym) => emit_int_lit(ctx, sym, fact, span, vals),
+        Expr::Rat(sym) => emit_rat_lit(ctx, sym, fact, span, vals),
+        Expr::Float(sym) => emit_float_lit(ctx, sym, fact, span, vals),
+        Expr::String(sym) => emit_str_lit(ctx, sym, fact, span, vals),
+        Expr::Bool(b) => {
+            let v = ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span);
+            vals.push(v);
+            Ok(())
+        }
+        Expr::Atom(sym) => {
+            let v = ctx.emit_const(ctx.cur_region, ConstVal::Atom(sym), fact, span);
+            vals.push(v);
+            Ok(())
+        }
+        Expr::This => {
+            let v = ctx.this_val.ok_or(ElabError::UnresolvedBinding {
+                name: SymId(0),
+                span,
+            })?;
+            vals.push(v);
+            Ok(())
+        }
+        Expr::Name(sym) => enter_name(ctx, eid, sym, span, work, vals),
+        _ => enter_op_or_coll_expr(ctx, eid, expr, fact, span, work, vals),
+    }
+}
+
+fn enter_name(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    sym: SymId,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(eid) else {
+        return Err(ElabError::UnresolvedBinding { name: sym, span });
+    };
+    if let Some(&v) = ctx.def_values.get(def_id) {
+        vals.push(v);
+        return Ok(());
+    }
+    if let Some(tb) = ctx.top_binds.get(def_id).cloned() {
+        work.push(LowerStep::FinishTopBind {
+            def_id: *def_id,
+            tuple_slot: tb.tuple_slot,
+            fact: tb.fact,
+            span: tb.span,
+        });
+        work.push(LowerStep::EnterExpr(tb.value_expr));
+        return Ok(());
+    }
+    if let Some(&fid) = ctx.func_ids.get(*def_id) {
+        let lam = eta_wrap_func(ctx, *def_id, fid, span)?;
+        vals.push(lam);
+        return Ok(());
+    }
+    Err(ElabError::UnresolvedBinding { name: sym, span })
+}
+
+fn enter_op_or_coll_expr(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    expr: Expr,
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    match expr {
+        Expr::Unary { op, operand } => {
+            work.push(LowerStep::FinishUnary { op, fact, span });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(operand));
+            Ok(())
+        }
+        Expr::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            lhs,
+            rhs,
+        } => {
+            work.push(LowerStep::AfterShortCircuitLhs {
+                is_and: op == BinOp::And,
+                rhs,
+                fact,
+                span,
+            });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(lhs));
+            Ok(())
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            work.push(LowerStep::FinishBinary { op, fact, span });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(rhs));
+            work.push(LowerStep::EnterExpr(lhs));
+            Ok(())
+        }
+        other => enter_coll_or_is_expr(ctx, eid, other, fact, span, work, vals),
+    }
+}
+
+fn enter_coll_or_is_expr(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    expr: Expr,
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    match expr {
+        Expr::Tuple(items) => {
+            if items.is_empty() {
+                let v = ctx.emit_const(
+                    ctx.cur_region,
+                    ConstVal::Unit,
+                    EdgeFact::typed(ZirType::Unit),
+                    span,
+                );
+                vals.push(v);
+            } else {
+                work.push(LowerStep::FinishTuple {
+                    count: items.len(),
+                    fact,
+                    span,
+                });
+                work.push(LowerStep::PopNonTail);
+                ctx.non_tail_depth += 1;
+                for &it in items.iter().rev() {
+                    work.push(LowerStep::EnterExpr(it));
+                }
+            }
+            Ok(())
+        }
+        Expr::Array(items) => {
+            work.push(LowerStep::FinishArray {
+                count: items.len(),
+                fact,
+                span,
+            });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            for &it in items.iter().rev() {
+                work.push(LowerStep::EnterExpr(it));
+            }
+            Ok(())
+        }
+        Expr::Index { receiver, index } => {
+            work.push(LowerStep::FinishIndex { fact, span });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(index));
+            work.push(LowerStep::EnterExpr(receiver));
+            Ok(())
+        }
+        Expr::Is {
+            expr: target,
+            negated,
+            ty,
+        } => enter_is_expr(ctx, eid, target, negated, ty, fact, span, work),
+        Expr::Range { start, end, .. } => {
+            let count = 1 + usize::from(end.is_some());
+            work.push(LowerStep::FinishTuple { count, fact, span });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            if let Some(e) = end {
+                work.push(LowerStep::EnterExpr(e));
+            }
+            work.push(LowerStep::EnterExpr(start));
+            Ok(())
+        }
+        _ => enter_ctrl_or_call_expr(ctx, eid, expr, fact, span, work),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lowering `is` passes the enclosing expression id, target, negation, type, fact, and span"
+)]
+fn enter_is_expr(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    target: ExprId,
+    negated: bool,
+    ty: zed_syntax::ast::TypeId,
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    let atom_tag = match ctx.ast.ty(ty) {
+        Some(AstType::Atom(sym)) => Some(*sym),
+        _ => None,
+    };
+    let const_bool = match ctx
+        .typed
+        .expr_type(eid)
+        .and_then(|t| ctx.typed.arena.get(t))
+    {
+        Some(TypeNode::BoolLit(b)) => Some(*b),
+        _ => None,
+    };
+    if atom_tag.is_none() && const_bool.is_none() {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "dynamic non-atom `is` type test",
+            span,
+        });
+    }
+    work.push(LowerStep::FinishIs {
+        negated,
+        atom_tag,
+        const_bool,
+        fact,
+        span,
+    });
+    work.push(LowerStep::PopNonTail);
+    ctx.non_tail_depth += 1;
+    work.push(LowerStep::EnterExpr(target));
+    Ok(())
+}
+
+fn enter_ctrl_or_call_expr(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    expr: Expr,
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    match expr {
+        Expr::Block { stmts, tail } => {
+            work.push(LowerStep::EnterBlock {
+                stmts,
+                tail,
+                prefix_discard: None,
+                fact,
+                span,
+            });
+            Ok(())
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            work.push(LowerStep::AfterIfCond {
+                then_br: BranchSpec::Expr(then_branch),
+                else_br: else_branch.map_or(BranchSpec::Unit, BranchSpec::Expr),
+                fact,
+                span,
+            });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(cond));
+            Ok(())
+        }
+        Expr::Lambda { params, body } => {
+            work.push(LowerStep::EnterLambda {
+                params,
+                body,
+                fn_fact: fact,
+                span,
+            });
+            Ok(())
+        }
+        Expr::Call { callee, args } => enter_call(ctx, eid, callee, &args, fact, span, work),
+        Expr::MethodCall { receiver, args, .. } => {
+            enter_selected_call(ctx, eid, Some(receiver), &args, fact, span, work)
+        }
+        Expr::InfixCall { lhs, rhs, .. } => enter_infix_call(ctx, eid, lhs, rhs, fact, span, work),
+        Expr::Else { expr: base, arms } => {
+            work.push(LowerStep::EnterElse {
+                base,
+                arms,
+                out_fact: fact,
+                span,
+            });
+            Ok(())
+        }
+        Expr::Match { scrutinee, arms } => {
+            work.push(LowerStep::EnterMatch {
+                scrutinee,
+                arms,
+                out_fact: fact,
+                span,
+            });
+            Ok(())
+        }
+        _ => Err(ElabError::UnsupportedExpr {
+            kind: "non-R1 expression",
+            span,
+        }),
+    }
+}
+
+fn enter_infix_call(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    lhs: ExprId,
+    rhs: ExprId,
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    let args = [
+        CallArg {
+            label: None,
+            value: Some(lhs),
+            span,
+        },
+        CallArg {
+            label: None,
+            value: Some(rhs),
+            span,
+        },
+    ];
+    enter_selected_call(ctx, eid, None, &args, fact, span, work)
+}
+
+pub(crate) fn finish_is(
+    ctx: &mut ZirLowerer<'_>,
+    negated: bool,
+    atom_tag: Option<SymId>,
+    const_bool: Option<bool>,
+    fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let target = pop_val(vals);
+    let out = if let Some(tag) = atom_tag {
+        let mut tested = ctx.emit_prim(
+            ctx.cur_region,
+            PrimOp::AtomIs(tag),
+            &[target],
+            EdgeFact::typed(ZirType::Bool),
+            span,
+        );
+        if negated {
+            tested = ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[tested], fact, span);
+        }
+        tested
+    } else {
+        let b = const_bool.unwrap_or(!negated);
+        ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span)
+    };
+    vals.push(out);
+    Ok(())
+}
+
+pub(crate) fn exec_stmt(
+    ctx: &mut ZirLowerer<'_>,
+    sid: StmtId,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    let stmt = ctx
+        .ast
+        .stmt(sid)
+        .ok_or(ElabError::MissingAstNode {
+            kind: "stmt",
+            id: sid.0,
+        })?
+        .clone();
+    let span = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+    match stmt {
+        Stmt::Bind { targets, value, .. } => {
+            work.push(LowerStep::FinishBindStmt { targets, span });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(value));
+        }
+        Stmt::Return(exprs) => {
+            if ctx.non_tail_depth > 0 {
+                return Err(ElabError::UnsupportedExpr {
+                    kind: "non-tail return inside value expression",
+                    span,
+                });
+            }
+            let fact = match exprs.as_slice() {
+                [] => EdgeFact::typed(ZirType::Unit),
+                [only] => ctx.expr_fact(*only),
+                many => EdgeFact::typed(ZirType::Tuple(
+                    many.iter().map(|&e| ctx.expr_fact(e).ty).collect(),
+                )),
+            };
+            work.push(LowerStep::FinishReturnStmt {
+                count: exprs.len(),
+                fact,
+                span,
+            });
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            for &e in exprs.iter().rev() {
+                work.push(LowerStep::EnterExpr(e));
+            }
+        }
+        Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
+            work.push(LowerStep::PopDiscard);
+            work.push(LowerStep::PopNonTail);
+            ctx.non_tail_depth += 1;
+            work.push(LowerStep::EnterExpr(e));
+        }
+        Stmt::Decl(_) | Stmt::Error => {}
+    }
+    Ok(())
+}

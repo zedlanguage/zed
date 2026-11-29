@@ -11,6 +11,7 @@ pub mod calls;
 mod calls_match;
 pub mod compat;
 pub mod diag;
+pub mod elab;
 pub mod env;
 pub mod failure;
 pub mod infer;
@@ -34,6 +35,10 @@ use zed_span::FileId;
 use zed_syntax::{ParseOutput, parse_module};
 
 pub use compat::{CheckError, CheckSession, CheckedExpr};
+pub use elab::{
+    ElabError, ElaboratedUnit, KernelOracle, elaborate_checked, elaborate_module_source,
+    elaborate_unit_checked, lower_type_to_edge_fact,
+};
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_decl::check_unit;

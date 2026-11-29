@@ -1,0 +1,138 @@
+//! 1x-vs-8x scaling tests for full `check -> elaborate_checked` (ZIR lowering,
+//! structural validation, Perceus RC planning + verification, and kernel oracle
+//! bridge) on large R1 modules and closure-heavy programs.
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::hint::black_box;
+
+use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_check::{check_unit, elaborate_unit_checked};
+use zed_intern::Interner;
+use zed_resolve::{PreludeConfig, ResolvedUnit, resolve_unit};
+use zed_span::FileId;
+use zed_syntax::{ParseOutput, parse_module};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+struct Prepared {
+    parsed: ParseOutput,
+    resolved: ResolvedUnit,
+    interner: Interner,
+}
+
+fn prepare(src: &str) -> Prepared {
+    let mut interner = Interner::new();
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    let prelude = PreludeConfig::standard(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let _ = interner.intern("divByZero");
+    let _ = interner.intern("outOfBounds");
+    Prepared {
+        parsed,
+        resolved,
+        interner,
+    }
+}
+
+fn run_check_and_elab(prep: &Prepared) {
+    let mut interner = prep.interner.clone();
+    let typed = check_unit(
+        &prep.parsed.arena,
+        &prep.parsed.top_decls,
+        &prep.resolved,
+        &mut interner,
+        None,
+    );
+    assert!(
+        !typed.has_errors(),
+        "scaling workload produced check errors"
+    );
+    let elab = elaborate_unit_checked(
+        &prep.parsed.arena,
+        &prep.parsed.top_decls,
+        &prep.resolved,
+        &typed,
+        &interner,
+    );
+    assert!(elab.is_ok(), "elaboration failed: {:?}", elab.err());
+    if let Ok(unit) = elab {
+        black_box((unit.module.nodes.len(), unit.kernel.arena.len()));
+    }
+}
+
+fn assert_scaling(rep: &ScalingReport) {
+    eprintln!(
+        "[scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({:?}->{:?})",
+        rep.name,
+        rep.metric,
+        rep.work_ratio,
+        rep.work_small,
+        rep.work_large,
+        rep.bytes_ratio,
+        rep.bytes_small,
+        rep.bytes_large,
+    );
+    assert!(
+        rep.work_ratio <= PREFERRED_RATIO,
+        "{} work ratio {:.2}x > {:.1}x",
+        rep.name,
+        rep.work_ratio,
+        PREFERRED_RATIO
+    );
+    assert!(rep.bytes_ratio.is_some());
+    if let Some(br) = rep.bytes_ratio {
+        assert!(
+            br <= PREFERRED_RATIO,
+            "{} bytes ratio {:.2}x > {:.1}x",
+            rep.name,
+            br,
+            PREFERRED_RATIO
+        );
+    }
+}
+
+fn build_large_r1_source(n: usize) -> String {
+    let mut src = String::with_capacity(n * 190);
+    for i in 0..n {
+        let _ = writeln!(
+            src,
+            "fn_{i}(x: int, y: int) -> int = {{\n    a = (x + {i}) * 2;\n    b = if a > y && y >= 0 {{ (a div (y + 1)) else #divByZero -> 0 }} else {{ y - a }};\n    p, q = (b, a + 1);\n    p + q\n}};"
+        );
+    }
+    src
+}
+
+fn build_closure_heavy_source(n: usize) -> String {
+    let mut src = String::with_capacity(n * 240);
+    for i in 0..n {
+        let _ = writeln!(
+            src,
+            "cl_{i}(a: Utf8String, b: Utf8String, c: Utf8String, k: int) -> Utf8String = {{\n    _ = len(b) + len(c);\n    f = (x: Utf8String) -> a ++ x;\n    g = (m: int) -> (t: Utf8String) -> if m > 0 {{ f(t) }} else {{ t }};\n    g(k)(\"v{i}\")\n}};"
+        );
+    }
+    src
+}
+
+#[test]
+fn elab_scaling_suite() -> Result<(), Box<dyn Error>> {
+    let r1 = check_scaling(
+        "elab_large_r1_module",
+        40,
+        3,
+        |n| prepare(&build_large_r1_source(n)),
+        run_check_and_elab,
+    )?;
+    assert_scaling(&r1);
+
+    let r2 = check_scaling(
+        "elab_closure_heavy_module",
+        32,
+        3,
+        |n| prepare(&build_closure_heavy_source(n)),
+        run_check_and_elab,
+    )?;
+    assert_scaling(&r2);
+    Ok(())
+}

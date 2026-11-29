@@ -957,6 +957,7 @@ dependencies = [
  "zed-span",
  "zed-syntax",
  "zed-types",
+ "zed-zir",
 ]
 
 [[package]]

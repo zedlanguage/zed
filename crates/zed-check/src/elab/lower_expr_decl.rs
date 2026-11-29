@@ -1,0 +1,264 @@
+//! Top-level declaration registration and body orchestration for [`ZirLowerer`].
+
+use zed_intern::SymId;
+use zed_resolve::DefId;
+use zed_span::Span;
+use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
+use zed_types::TypeNode;
+use zed_zir::{FuncId, ParamSpec, RegionKind};
+
+use crate::elab::lower_expr::lower_expr_iter;
+use crate::elab::lower_expr_step::{FuncMeta, TopBindInfo, ZirLowerer};
+use crate::elab::lower_ty::lower_type_to_edge_fact;
+use crate::elab::{ElabError, unwrap_annotated};
+
+pub(crate) fn register_top_decls(
+    ctx: &mut ZirLowerer<'_>,
+    top_decls: &[DeclId],
+) -> Result<(), ElabError> {
+    let main_sym = ctx.interner.get("main");
+    let mut entry_candidate: Option<FuncId> = None;
+
+    for &raw_id in top_decls {
+        let decl_id = unwrap_annotated(ctx.ast, raw_id);
+        let Some(decl) = ctx.ast.decl(decl_id) else {
+            continue;
+        };
+        let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
+        match decl {
+            Decl::Function {
+                local,
+                name,
+                params,
+                body,
+                ..
+            } => {
+                if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    let fid =
+                        register_callable(ctx, def_id, *name, params, false, !*local, *body, span)?;
+                    if Some(*name) == main_sym || entry_candidate.is_none() {
+                        entry_candidate = Some(fid);
+                    }
+                }
+            }
+            Decl::Method {
+                local,
+                name,
+                params,
+                body,
+                ..
+            } => {
+                if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    let fid =
+                        register_callable(ctx, def_id, *name, params, true, !*local, *body, span)?;
+                    if entry_candidate.is_none() {
+                        entry_candidate = Some(fid);
+                    }
+                }
+            }
+            Decl::Bind { targets, value, .. } => {
+                register_top_bind(ctx, decl_id, targets, *value, span);
+            }
+            _ => {}
+        }
+    }
+    if let Some(fid) = entry_candidate {
+        ctx.builder.set_entry(fid);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "callable registration bundles ctx, def_id, surface metadata, params, body, and span"
+)]
+fn register_callable(
+    ctx: &mut ZirLowerer<'_>,
+    def_id: DefId,
+    name: SymId,
+    params: &[Param],
+    is_method: bool,
+    exported: bool,
+    body_expr: ExprId,
+    span: Span,
+) -> Result<FuncId, ElabError> {
+    let (fn_param_tys, ret_ty) = match ctx
+        .typed
+        .def_type(def_id)
+        .and_then(|t| ctx.typed.arena.get(t).cloned())
+    {
+        Some(TypeNode::Fn { params: ps, ret }) => (ps.to_vec(), ret),
+        _ => (Vec::new(), ctx.typed.arena.any),
+    };
+    let mut specs = Vec::with_capacity(params.len() + usize::from(is_method));
+    let mut param_facts = Vec::with_capacity(specs.capacity());
+    let param_offset = usize::from(is_method);
+    if is_method {
+        let recv_ty = fn_param_tys.first().copied().unwrap_or(ctx.typed.arena.any);
+        let rf = lower_type_to_edge_fact(&ctx.typed.arena, recv_ty);
+        specs.push(ParamSpec::new(rf.clone()));
+        param_facts.push(rf);
+    }
+    for (i, p) in params.iter().enumerate() {
+        let pty = fn_param_tys
+            .get(i + param_offset)
+            .copied()
+            .unwrap_or(ctx.typed.arena.any);
+        let pf = lower_type_to_edge_fact(&ctx.typed.arena, pty);
+        specs.push(ParamSpec::named(p.name, pf.clone()));
+        param_facts.push(pf);
+    }
+    let ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
+    let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
+    let func_id = ctx.add_function(name, body_rid, exported, span);
+    let _ = ctx.func_ids.insert(def_id, func_id);
+    if !is_method {
+        ctx.top_syms.insert(name, def_id);
+    }
+    ctx.func_meta.insert(
+        def_id,
+        FuncMeta {
+            func_id,
+            body_rid,
+            param_vids,
+            param_facts,
+            ret_fact,
+            ast_params: params.to_vec(),
+            is_method,
+            body_expr,
+        },
+    );
+    Ok(func_id)
+}
+
+fn register_top_bind(
+    ctx: &mut ZirLowerer<'_>,
+    decl_id: DeclId,
+    targets: &[BindTarget],
+    value_expr: ExprId,
+    span: Span,
+) {
+    if targets.len() == 1 {
+        if let BindTarget::Name(sym) = targets[0]
+            && let Some(d) = ctx.resolved.decl_def(decl_id)
+        {
+            ctx.top_syms.insert(sym, d);
+            ctx.top_binds.insert(
+                d,
+                TopBindInfo {
+                    value_expr,
+                    tuple_slot: None,
+                    fact: ctx.def_fact(d),
+                    span,
+                },
+            );
+        }
+        return;
+    }
+    for (i, target) in targets.iter().enumerate() {
+        if let BindTarget::Name(sym) = *target
+            && let Some(&d) = ctx.binder_defs.get(&(sym, span))
+        {
+            ctx.top_syms.insert(sym, d);
+            ctx.top_binds.insert(
+                d,
+                TopBindInfo {
+                    value_expr,
+                    tuple_slot: Some(u32::try_from(i).unwrap_or(u32::MAX)),
+                    fact: ctx.def_fact(d),
+                    span,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn lower_registered_decls(
+    ctx: &mut ZirLowerer<'_>,
+    top_decls: &[DeclId],
+) -> Result<(), ElabError> {
+    let mut top_exprs: Vec<ExprId> = Vec::new();
+    for &raw_id in top_decls {
+        let decl_id = unwrap_annotated(ctx.ast, raw_id);
+        match ctx.ast.decl(decl_id) {
+            Some(Decl::Function { .. } | Decl::Method { .. }) => {
+                if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    lower_callable_body(ctx, def_id)?;
+                }
+            }
+            Some(Decl::Expr(e)) => top_exprs.push(*e),
+            _ => {}
+        }
+    }
+    if !top_exprs.is_empty() && ctx.builder.module().entry.is_none() {
+        let (rid, _) = ctx.create_region(RegionKind::Function, &[]);
+        ctx.cur_region = rid;
+        ctx.this_val = None;
+        let mut last = lower_expr_iter(ctx, top_exprs[0])?;
+        for &eid in top_exprs.iter().skip(1) {
+            last = lower_expr_iter(ctx, eid)?;
+        }
+        ctx.set_region_results(rid, &[last]);
+        let entry_sym = ctx.interner.get("main").unwrap_or(SymId(0));
+        let fid = ctx.add_function(entry_sym, rid, true, Span::synthetic());
+        ctx.builder.set_entry(fid);
+    }
+    Ok(())
+}
+
+fn lower_callable_body(ctx: &mut ZirLowerer<'_>, def_id: DefId) -> Result<(), ElabError> {
+    let (body_rid, param_vids, ast_params, is_method, body_expr) = {
+        let Some(meta) = ctx.func_meta.get(&def_id) else {
+            return Ok(());
+        };
+        (
+            meta.body_rid,
+            meta.param_vids.clone(),
+            meta.ast_params.clone(),
+            meta.is_method,
+            meta.body_expr,
+        )
+    };
+    let mark = ctx.mark_scope();
+    ctx.cur_region = body_rid;
+    ctx.this_val = if is_method {
+        param_vids.first().copied()
+    } else {
+        None
+    };
+    let offset = usize::from(is_method);
+    for (i, p) in ast_params.iter().enumerate() {
+        if let (Some(&p_def), Some(&p_vid)) = (
+            ctx.binder_defs.get(&(p.name, p.span)),
+            param_vids.get(i + offset),
+        ) {
+            ctx.bind_local(p_def, Some(p.name), p_vid);
+        }
+    }
+    let result_val = lower_expr_iter(ctx, body_expr)?;
+    ctx.set_region_results(body_rid, &[result_val]);
+    ctx.this_val = None;
+    ctx.rollback_scope(mark);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    #[test]
+    fn decl_registration_skips_missing_ids_and_registers_top_destructures() {
+        let mut interner = Interner::new();
+        let src = "a, b = (1, 2);\nf() -> int = a + b;\n";
+        let (p, r, t) = check_module_source(FileId(0), src, &mut interner);
+        let mut ctx = ZirLowerer::new(&p.arena, &r, &t, &interner);
+        let mut decls = p.top_decls.clone();
+        decls.push(DeclId(999_999));
+        assert!(register_top_decls(&mut ctx, &decls).is_ok());
+        assert!(lower_registered_decls(&mut ctx, &decls).is_ok());
+        assert!(lower_callable_body(&mut ctx, DefId(999_999)).is_ok());
+    }
+}

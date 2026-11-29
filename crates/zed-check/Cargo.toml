@@ -20,6 +20,7 @@ zed-resolve = { path = "../zed-resolve" }
 zed-span.workspace = true
 zed-syntax.workspace = true
 zed-types.workspace = true
+zed-zir.workspace = true
 
 [dev-dependencies]
 zed-benchkit.workspace = true

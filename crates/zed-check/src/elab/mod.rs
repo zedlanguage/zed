@@ -1,0 +1,342 @@
+//! Checked typed-AST to canonical RVSDG ZIR elaboration, minimal free-variable
+//! closure conversion, and `zed-kernel` differential oracle translation (`R1-07b`).
+//!
+//! Refuses to elaborate any unit with resolution or type errors, translates
+//! semantic types and `zed-domains` bounds into explicit [`zed_zir::EdgeFact`]s,
+//! converts lambdas with exact minimal per-object captures, and verifies every
+//! emitted [`zed_zir::ZirModule`] through `validate_module`, `plan_module_rc`,
+//! and `verify_rc_balance`.
+
+mod block_plan;
+mod kernel_bridge;
+mod kernel_bridge_flow;
+mod kernel_bridge_ops;
+mod kernel_bridge_pat;
+mod kernel_bridge_rec;
+mod kernel_bridge_step;
+pub mod lower_closure;
+pub mod lower_expr;
+mod lower_expr_call;
+mod lower_expr_ctrl;
+mod lower_expr_decl;
+mod lower_expr_else;
+mod lower_expr_enter;
+mod lower_expr_pat;
+mod lower_expr_step;
+pub mod lower_ty;
+pub mod verify;
+
+use std::collections::BTreeMap;
+
+use thiserror::Error;
+use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
+use zed_kernel::{
+    BuiltinAtoms, EvalConfig, KernelError, MemoryPorts, Term, TermArena, TermId, Value,
+    eval_with_ports,
+};
+use zed_resolve::{DefId, DefKind, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, ExprId, Param, Stmt};
+use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
+
+pub use lower_closure::{CaptureScratch, CaptureSet, compute_lambda_captures};
+pub use lower_expr::lower_unit_to_zir;
+pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
+pub use verify::{elaborate_checked, elaborate_module_source, elaborate_unit_checked};
+
+/// Errors emitted when elaborating a typed R1 unit into ZIR and kernel terms.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ElabError {
+    /// Elaboration refused because resolution or type checking reported errors.
+    #[error("cannot elaborate untypechecked unit ({error_count} error(s) present)")]
+    UntypecheckedInput {
+        /// Combined number of resolution and type-checking errors.
+        error_count: usize,
+    },
+    /// AST handle was missing from [`AstArena`].
+    #[error("missing AST {kind} handle {id}")]
+    MissingAstNode {
+        /// AST entity kind (`"expr"`, `"stmt"`, `"decl"`, `"pat"`).
+        kind: &'static str,
+        /// Raw `u32` handle index.
+        id: u32,
+    },
+    /// Expression form is outside the R1 elaboration subset.
+    #[error("unsupported R1 expression `{kind}` at {span:?}")]
+    UnsupportedExpr {
+        /// Description of the unsupported expression kind.
+        kind: &'static str,
+        /// Source span of the expression.
+        span: Span,
+    },
+    /// Literal token could not be decoded into an exact semantic constant.
+    #[error("invalid {kind} literal at {span:?}")]
+    InvalidLiteral {
+        /// Literal category (`"int"`, `"rat"`, `"float"`, `"string"`).
+        kind: &'static str,
+        /// Source span of the literal.
+        span: Span,
+    },
+    /// Local or parameter binding could not be matched to a resolved [`DefId`].
+    #[error("unresolved binding `{name:?}` at {span:?}")]
+    UnresolvedBinding {
+        /// Interned symbol of the binding.
+        name: SymId,
+        /// Binding source span.
+        span: Span,
+    },
+    /// Emitted [`ZirModule`] failed structural validation.
+    #[error("elaborated ZIR failed validation: {0}")]
+    Zir(#[from] ZirError),
+    /// Emitted [`ZirModule`] failed Perceus RC planning or balance verification.
+    #[error("elaborated ZIR failed RC verification: {0}")]
+    RcPlan(#[from] RcPlanError),
+}
+
+/// Translated `zed-kernel` reference oracle for differential verification
+/// (`JIT == AOT == kernel`).
+#[derive(Clone, Debug)]
+pub struct KernelOracle {
+    /// Flat arena holding all translated kernel terms with source spans.
+    pub arena: TermArena,
+    /// Optional entry term (for `main()` with 0 params or top-level expression).
+    pub entry: Option<TermId>,
+    /// Ordered top-level function definitions `(surface_name, def_id, synthetic_sym)`.
+    pub functions: Vec<(SymId, DefId, SymId)>,
+    /// Top-level `Let` preamble bindings `(synthetic_sym, value_term)` in evaluation order.
+    pub preamble: Vec<(SymId, TermId)>,
+    /// Map from function/binding [`DefId`] to its translated [`TermId`].
+    pub def_terms: DenseMap<DefId, TermId>,
+}
+
+impl KernelOracle {
+    /// Evaluates the module entry term (if present) using [`zed_kernel::eval_with_ports`].
+    pub fn eval_entry(&self, interner: &mut Interner) -> Result<Option<Value>, KernelError> {
+        let Some(entry) = self.entry else {
+            return Ok(None);
+        };
+        let atoms = BuiltinAtoms::from_interner(interner);
+        let mut env = BTreeMap::new();
+        let mut ports = MemoryPorts::new();
+        let val = eval_with_ports(
+            &self.arena,
+            entry,
+            &mut env,
+            &mut ports,
+            atoms,
+            EvalConfig::default(),
+        )?;
+        Ok(Some(val))
+    }
+
+    /// Evaluates a named top-level function on concrete kernel argument values.
+    pub fn eval_call(
+        &self,
+        func_name: SymId,
+        args: &[Value],
+        interner: &mut Interner,
+    ) -> Result<Value, KernelError> {
+        let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(n, _, _)| n == func_name) else {
+            return Err(KernelError::UnboundVar(func_name));
+        };
+        self.eval_call_sym(fn_sym, args, interner)
+    }
+
+    /// Evaluates a specific top-level callable [`DefId`] (disambiguating overloads)
+    /// on concrete kernel argument values.
+    pub fn eval_call_def(
+        &self,
+        def_id: DefId,
+        args: &[Value],
+        interner: &mut Interner,
+    ) -> Result<Value, KernelError> {
+        let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(_, d, _)| d == def_id) else {
+            return Err(KernelError::UnboundVar(SymId(def_id.0)));
+        };
+        self.eval_call_sym(fn_sym, args, interner)
+    }
+
+    fn eval_call_sym(
+        &self,
+        fn_sym: SymId,
+        args: &[Value],
+        interner: &mut Interner,
+    ) -> Result<Value, KernelError> {
+        let mut arena = self.arena.clone();
+        let callee = arena.alloc(Term::Var(fn_sym));
+        let arg_terms: Vec<TermId> = args
+            .iter()
+            .cloned()
+            .map(|v| arena.alloc(Term::Lit(v)))
+            .collect();
+        let mut body = arena.alloc(Term::App {
+            callee,
+            args: arg_terms,
+        });
+        for &(sym, val_term) in self.preamble.iter().rev() {
+            body = arena.alloc(Term::Let {
+                name: sym,
+                value: val_term,
+                body,
+            });
+        }
+        let atoms = BuiltinAtoms::from_interner(interner);
+        let mut env = BTreeMap::new();
+        let mut ports = MemoryPorts::new();
+        eval_with_ports(
+            &arena,
+            body,
+            &mut env,
+            &mut ports,
+            atoms,
+            EvalConfig::default(),
+        )
+    }
+}
+
+/// Verified end-to-end elaboration output produced by [`elaborate_checked`].
+#[derive(Clone, Debug)]
+pub struct ElaboratedUnit {
+    /// Structurally validated, RC-verified canonical RVSDG [`ZirModule`].
+    pub module: ZirModule,
+    /// Verified static Perceus RC plan (`verify_rc_balance(&module, &rc_plan) == Ok(())`).
+    pub rc_plan: ModuleRcPlan,
+    /// Ground-truth `zed-kernel` oracle translated from the same typed AST.
+    pub kernel: KernelOracle,
+    /// Mapping from resolved callable [`DefId`]s to emitted ZIR [`FuncId`]s.
+    pub func_ids: DenseMap<DefId, FuncId>,
+}
+
+/// Resolved source for one formal parameter slot at a call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgSource {
+    /// Explicit expression argument.
+    Expr(ExprId),
+    /// Punned `name:` argument referencing lexical variable `sym`.
+    Pun { sym: SymId, span: Span },
+    /// Omitted parameter supplied by its declaration default expression.
+    Default(ExprId),
+}
+
+/// Unwraps outer `Decl::Annotated` wrappers to reach the underlying declaration handle.
+#[must_use]
+pub(crate) fn unwrap_annotated(ast: &AstArena, mut decl_id: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(decl_id) {
+        decl_id = *decl;
+    }
+    decl_id
+}
+
+/// Indexes `(SymId, Span) -> DefId` for all parameter, local, and top-level value binders.
+#[must_use]
+pub(crate) fn build_binder_index(resolved: &ResolvedUnit) -> FastHashMap<(SymId, Span), DefId> {
+    let mut map = FastHashMap::default();
+    for (def_id, info) in resolved.defs.iter_enumerated() {
+        if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
+            map.insert((info.name, info.span), def_id);
+        }
+    }
+    map
+}
+
+/// Reconstructs top-level declaration handles from `ast` in ascending source order.
+#[must_use]
+pub(crate) fn collect_top_decls(ast: &AstArena) -> Vec<DeclId> {
+    let total = ast.decl_count();
+    let mut nested = vec![false; total];
+    for raw in 0..total {
+        let id = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let Some(Decl::Annotated { decl, .. }) = ast.decl(id)
+            && let Some(slot) = nested.get_mut(decl.0 as usize)
+        {
+            *slot = true;
+        }
+    }
+    for raw in 0..ast.stmt_count() {
+        let id = zed_syntax::ast::StmtId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let Some(Stmt::Decl(decl)) = ast.stmt(id)
+            && let Some(slot) = nested.get_mut(decl.0 as usize)
+        {
+            *slot = true;
+        }
+    }
+    let mut top: Vec<DeclId> = (0..total)
+        .filter(|&i| !nested[i])
+        .map(|i| DeclId(u32::try_from(i).unwrap_or(u32::MAX)))
+        .collect();
+    top.sort_by_key(|&id| {
+        ast.decl_span(id)
+            .map_or((0u32, 0u32), |s| (s.start.0, s.end.0))
+    });
+    top
+}
+
+/// Matches call arguments (positional, labeled, punned, UFCS receiver, defaults)
+/// into formal parameter slot order for a known callable signature.
+pub(crate) fn match_call_args(
+    params: &[Param],
+    is_method: bool,
+    receiver: Option<ExprId>,
+    args: &[CallArg],
+) -> Vec<ArgSource> {
+    let total_slots = params.len() + usize::from(is_method);
+    let mut slots: Vec<Option<ArgSource>> = vec![None; total_slots];
+    let mut next_pos = 0usize;
+
+    if let Some(recv) = receiver
+        && !slots.is_empty()
+    {
+        slots[0] = Some(ArgSource::Expr(recv));
+        next_pos = 1;
+    }
+
+    let param_offset = usize::from(is_method);
+    for arg in args {
+        let src = if let Some(val) = arg.value {
+            ArgSource::Expr(val)
+        } else if let Some(sym) = arg.label {
+            ArgSource::Pun {
+                sym,
+                span: arg.span,
+            }
+        } else {
+            continue;
+        };
+        let slot = if let Some(label) = arg.label {
+            params
+                .iter()
+                .position(|p| p.name == label)
+                .map(|i| i + param_offset)
+        } else {
+            while next_pos < slots.len() && slots[next_pos].is_some() {
+                next_pos += 1;
+            }
+            if next_pos < slots.len() {
+                let s = next_pos;
+                next_pos += 1;
+                Some(s)
+            } else {
+                None
+            }
+        };
+        if let Some(s) = slot
+            && s < slots.len()
+        {
+            slots[s] = Some(src);
+        }
+    }
+
+    let mut out = Vec::with_capacity(total_slots);
+    for (idx, item) in slots.into_iter().enumerate() {
+        if let Some(src) = item {
+            out.push(src);
+        } else if idx >= param_offset
+            && let Some(def_expr) = params.get(idx - param_offset).and_then(|p| p.default)
+        {
+            out.push(ArgSource::Default(def_expr));
+        }
+    }
+    out
+}
