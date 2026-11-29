@@ -1140,7 +1140,11 @@ fi
 # l01_39_scope_relations xst ran past its limit of 20 s alone at load 5 once the tests of
 # S4-interval-boxes joined it (s4_holed, s4_names, s4_model: 61, 232 and 103 s in a debug build
 # at load 2, against 576 s for all of xst). Each module of xst is a piece, and each test of the
-# three S4 modules (2026-11-22, S4-interval-boxes).
+# three S4 modules (2026-11-22, S4-interval-boxes). xst::s4 itself, one piece of 43 tests, then
+# took 19.1-20.1 s alone on hm1 and hm4 (merge check of L1.33a, 2026-11-28), at its limit of 20 s.
+# Each of its tests is a piece: 10.0 s for the 43 on one core at load 23-25 locally, at most
+# 5.7 s (the chain raise at eight times its benchmark size), the rest under 0.7 s
+# (FAIL-xst-s4-at-20s-limit, b31-tools, 2026-11-28).
 # l08_02_remaps ran past its limit of 29 s at load 11.5 (30.1 s, b22-misc8's merge check,
 # 2026-11-23). Without benchmarks it took 7.1 s whole at 8 threads on l43 at load 0, and its 227
 # tests one by one 41.4 s: empty 12.0 s (77 tests), rules 8.0 s (54), recursion 7.7 s (7, of
@@ -1204,6 +1208,7 @@ split="
   l01_39_scope_relations::families l01_39_scope_relations::families::answers
   l01_39_scope_relations::xst l01_39_scope_relations::xst::s4_holed
   l01_39_scope_relations::xst::s4_names l01_39_scope_relations::xst::s4_model
+  l01_39_scope_relations::xst::s4
   l01_39a_bit_words l01_39a_bit_words::scaling
   l25_08_mutate l25_08_mutate::scaling
   m0_12_refusal_census m0_12_refusal_census::seeds
