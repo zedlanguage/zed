@@ -781,13 +781,17 @@ case_benches! {
 }
 
 /// [`big`] for a test that holds two of its own meter readings to a ratio
-/// (`f.units <= 2 * b.units`), run again alone in a new process where its meter would count
-/// processor time beside other tests (`scaling::ran_alone_in_a_new_process`,
+/// (`f.units <= 2 * b.units`, or `w2.units <= 48 * w1.units` in
+/// `r8_varywidth_scales_within_input_size`), run again alone in a new process where its meter
+/// would count processor time beside other tests (`scaling::ran_alone_in_a_new_process`,
 /// BENCH-self-counted-meters-processor-time). Beside three other tests on v5e2
 /// (`--test-threads=4`), `r9_a_list_in_an_atom_payload_is_decided_as_the_list_alone` failed that
 /// ratio and passed alone in 6.3 s (FLAKE-r9-atom-payload-work-under-load): the processor time of
 /// a run of a few milliseconds varies with the load, while the instructions do not. Where the
-/// hardware or DynamoRIO counts instructions, the test runs here as before.
+/// hardware or DynamoRIO counts instructions, the test runs here as before. The same fault was
+/// measured in its group by b22-kernel15 (l41, 2026-11-24, FAIL-direct-meter-pairs-time-in-groups):
+/// the r9 atom test's 40 ratios ran 0.999 to 1.749 by instructions alone, and 0.834 to 1.994 by
+/// processor time in the whole `refusals::bench::` group at 8 threads (3.13 on hm1).
 fn big_alone(f: impl FnOnce() + Send) {
     if scaling::ran_alone_in_a_new_process(&scaling::Meter::new()) {
         return;
@@ -923,8 +927,9 @@ case_benches! {
 fn r8_varywidth_scales_within_input_size() {
     // Watch item `r5varywidth`: input has Theta(w^2) nodes (`w` boolean columns x `w` clauses),
     // so `w` to `4w` increases input size `N = w^2` by `16x` (`O(N log N)` bound <=
-    // `16 * 3 = 48x`).
-    big(|| {
+    // `16 * 3 = 48x`). Its two readings are its own, so it runs through `big_alone`
+    // (FAIL-direct-meter-pairs-time-in-groups).
+    big_alone(|| {
         Type::forget_emptiness();
         let small = r5_varying_width(16);
         let large = r5_varying_width(64);
