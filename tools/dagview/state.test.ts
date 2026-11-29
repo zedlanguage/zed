@@ -608,7 +608,18 @@ test("a ledger line with no id or row is read from its item field, and not from 
   ));
   const nodes = by(g.nodes);
   assert.deepEqual(["A", "B", "LR2", "C"].map((id) => nodes.get(id)?.state), ["blocked", "waiting", "waiting", "blocked"]);
-  assert.deepEqual(g.problems, ['LEDGER LINE WITH NO ID: {"rows":["C"],"state":"waiting"}']);
+  // Such a line is an old filing record and is skipped without a report (DAG-audit-before-shutdown).
+  assert.deepEqual(g.problems, []);
+});
+
+test("an agent's own event with no id and no state is skipped without a report; one with a state is still reported", () => {
+  const g = buildGraph(inputs("",
+    '{"id":"A","state":"open"}\n' +
+      '{"ts":"2026-11-20T06:33:59Z","agent":"seed1","event":"resumed","why":"restart"}\n' +
+      '{"agent":"seed1","event":"done","state":"done"}\n',
+  ));
+  assert.equal(by(g.nodes).get("A")!.state, "unstarted");
+  assert.deepEqual(g.problems, ['LEDGER LINE WITH NO ID: {"agent":"seed1","event":"done","state":"done"}']);
 });
 
 test("with a fixture QUESTIONS.md, every plan row an open question holds is blocked, a sub-step id (L10.3b) holds its row, and a row held only by an answered question or by nothing is not", () => {

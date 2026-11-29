@@ -25,6 +25,10 @@ export interface LedgerEntry {
   // What some agents wrote in place of id (ledgerId).
   row?: unknown;
   item?: unknown;
+  // Old lines that name no item (buildGraph skips them): a filing record's list, an agent's event.
+  rows?: unknown;
+  event?: unknown;
+  status?: unknown;
   state: string;
   by?: string;
   agent?: string;
@@ -433,6 +437,12 @@ export function buildGraph(inp: Inputs): BoardState {
   for (const e of inp.ledger) {
     const raw = ledgerId(e);
     // A line with neither (an agent wrote "item" for "id") names no item; report it, do not fail.
+    // Two kinds of old line name no item on purpose and are skipped without a report, since old
+    // ledger lines are never rewritten (DAG-audit-before-shutdown, 2026-11-29): a filing record with
+    // a "rows" list (the 8 of 2026-11-16, in the L40/L41 numbers from before 908b6b969 swapped the
+    // layers), and an agent's own event, an "agent" and an "event" with no state (the 8 "resumed"
+    // lines of 2026-11-20).
+    if (raw === "" && (Array.isArray(e.rows) || (typeof e.agent === "string" && typeof e.event === "string" && e.state === undefined && e.status === undefined))) continue;
     if (raw === "") {
       problems.push(`LEDGER LINE WITH NO ID: ${JSON.stringify(e).slice(0, 120)}`);
       continue;
