@@ -3440,9 +3440,30 @@ fn a_refusal_only_the_eager_projection_raises_is_warned_alike() {
 /// one); 624 steps warned and none had a stale leaf (2026-11-28), so this sweep cannot show
 /// a refusal the lazy scope skipped, and that count is printed, not asserted. The case is
 /// [`warnings_of_a_lazy_scope_read_its_settled_view`]. 150 seeds (300 ran on head a262708d4
-/// without a difference, 1278 steps with warnings, 2026-11-28).
-#[test]
-fn a_lazy_scope_warns_as_the_eager_one_at_every_step_of_random_refusing_systems() {
+/// without a difference, 1278 steps with warnings, 2026-11-28), in three tests of 50
+/// (TEST-lazy-warns-sweep-near-limit: the 150 in one test took 12.8-13.4 s alone on one core
+/// and passed the 20 s limit of a merge_check piece on a slow VM).
+mod a_lazy_scope_warns_as_the_eager_one_at_every_step_of_random_refusing_systems {
+    use super::*;
+
+    #[test]
+    fn seeds_0_to_49() {
+        warnings_sweep(0..50);
+    }
+
+    #[test]
+    fn seeds_50_to_99() {
+        warnings_sweep(50..100);
+    }
+
+    #[test]
+    fn seeds_100_to_149() {
+        warnings_sweep(100..150);
+    }
+}
+
+/// The sweep above over `seeds`; each run of it has a step that warns (its negative control).
+fn warnings_sweep(seeds: std::ops::Range<u64>) {
     let p = Premises::new();
     let vs = ["n", "m", "y", "z"];
     let all = names(&["a", "b", "n", "m", "y", "z"]);
@@ -3450,7 +3471,7 @@ fn a_lazy_scope_warns_as_the_eager_one_at_every_step_of_random_refusing_systems(
     let warned =
         |s: &Scope| -> Vec<String> { s.warnings().iter().map(|w| w.to_string()).collect() };
     let (mut warn_steps, mut stale_warn_steps) = (0, 0);
-    for seed in 0..150u64 {
+    for seed in seeds.clone() {
         let mut r = Rng::new(seed);
         let c = |lo: i64, hi: i64, r: &mut Rng| lo + r.below((hi - lo + 1) as usize) as i64;
         let mut steps = vec![sum3("a", "n", "m", 0, false)];
@@ -3503,10 +3524,10 @@ fn a_lazy_scope_warns_as_the_eager_one_at_every_step_of_random_refusing_systems(
         }
     }
     eprintln!(
-        "warnings sweep: {warn_steps} steps with warnings, {stale_warn_steps} of them with a \
-         stale leaf"
+        "warnings sweep, seeds {seeds:?}: {warn_steps} steps with warnings, {stale_warn_steps} \
+         of them with a stale leaf"
     );
-    assert!(warn_steps > 0, "no step warned");
+    assert!(warn_steps > 0, "no step warned at seeds {seeds:?}");
 }
 
 /// The steps before the refused test of
