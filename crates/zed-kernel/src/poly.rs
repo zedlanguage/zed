@@ -184,10 +184,16 @@ const SUPPORT_COST: f64 = 7.5;
 /// Each shape alone fits: `poly-dense 1` 48 to 67, `poly-dense 4` 67 to 84, `poly-gaps 16` 72
 /// to 96, `poly-gaps 64` 59 to 69, `poly-square 256` 57 to 62, `poly-wide 2` up to 210,
 /// `poly-wide 8` from 48. No value fits all, so the choice is off somewhere by at most 1.09
-/// times the cheaper method's instructions, at any value from 59 to 65; `poly-wide 8` is off
+/// times the cheaper method's instructions, at any value from 59 to 65; `poly-wide 8` was off
 /// by 1.30 at every value of all three constants (1.47 to 1.50 measured again on 2026-11-22),
-/// since `num::mul_cost` undercounts its packed product of 372 to 1892 words, num-bigint's
-/// Toom-3 below `MUL_LEAF` (POLY-mul-cost-gaps; the comment in `num::fast::mul_cost`).
+/// since `num::mul_cost` counted a word product of num-bigint's rows, which its 72 pairs of 32
+/// by 32 words take, at the unit, where it costs 0.77 of one. With a cost per method below
+/// `MUL_LEAF` (PERF-mul-cost-below-leaf, b31-kernel, 2026-11-29, local instruction counts,
+/// the build without tests) the choice at 60 takes the method of less work at every measured
+/// size of the seven shapes, at worst 1.0012 times it (`poly-wide 8` at 64 words, a tie);
+/// alone they fit `poly-dense 1` 44.8 to 63.6, `poly-dense 4` 72.4 to 91.8, `poly-gaps 16`
+/// 69.3 to 89.6, `poly-gaps 64` 66.4 to 78.9, `poly-square 256` 39.8 to 40.4, `poly-wide 2` 0
+/// to 209 and `poly-wide 8` 53.3 to 78.2, so 60 is kept.
 const PAIR_COST: f64 = 60.0;
 
 /// The cost of a slot of the dense product's output besides the product of the packed
@@ -2117,8 +2123,7 @@ impl<K: Key> Poly<K> {
     }
 
     /// The cost of one pair's coefficient product with `o`, at the widest coefficients' 64-bit
-    /// words `w1` and `w2`, in the units of `num::mul_cost`: `w1 w2` word products, or Toom's
-    /// count where that is less.
+    /// words `w1` and `w2`, in the units of `num::mul_cost`, by the method `num::mul` takes.
     fn pair_cost(&self, o: &Poly<K>) -> f64 {
         let w = |p: &Poly<K>| {
             let bits = p.terms.iter().map(|(_, c)| c.bits()).max().unwrap_or(0);

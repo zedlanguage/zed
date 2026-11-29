@@ -667,14 +667,20 @@ fn a_square_is_charged_two_of_its_three_transforms() {
 #[test]
 fn mul_cost_at_its_corners() {
     // An empty factor is read as one word, so that no product is free.
-    assert_eq!(mul_cost(0, 0), 1.0);
+    assert_eq!(mul_cost(0, 0), mul_cost(1, 1));
+    assert!(mul_cost(0, 0) > 0.0);
     assert_eq!(mul_cost(0, 5), mul_cost(1, 5));
     assert_eq!(mul_cost(3, 1000), mul_cost(1000, 3));
     assert_eq!(mul_cost(1, usize::MAX), f64::INFINITY);
     assert_eq!(mul_cost(usize::MAX / 4 + 1, 1), f64::INFINITY);
     assert!(mul_cost(usize::MAX / 4, usize::MAX / 4).is_finite());
-    // Below the transform, the word products; above, less than them.
-    assert_eq!(mul_cost(4, 9), 36.0);
+    // num-bigint's rows: 0.64 per word product and 2.7 per row (`fast::ROW_WORD`,
+    // `fast::NUM_BIGINT_ROW`); above the transform's crossover, less than the word products.
+    assert!((mul_cost(4, 9) - (0.64 * 36.0 + 2.7 * 4.0)).abs() < 1e-9);
+    // num-bigint's rows to 32 words, `fast::karatsuba_mul` from 33, whose rows cost 11.2
+    // each besides their word products and whose call costs 97, so 33 words cost more than
+    // num-bigint's rows would.
+    assert!(mul_cost(33, 33) > mul_cost(32, 32) * (33.0 * 33.0) / (32.0 * 32.0));
     assert!(mul_cost(1 << 16, 1 << 16) < (1u64 << 32) as f64);
 }
 

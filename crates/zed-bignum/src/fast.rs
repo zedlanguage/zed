@@ -1466,6 +1466,40 @@ const KEPT_WORDS: usize = 4 * KARATSUBA_TOP;
 /// computation has a narrower factor between 257 and 352 words.
 const KARATSUBA_TOP: usize = 400;
 
+/// The cost of one word product of the rows [`mul`] takes up to [`MUL_LEAF`] (num-bigint's rows
+/// up to [`NUM_BIGINT_ROWS`] words, the rows of [`karatsuba_words`] at its leaves), in the
+/// units of [`TRANSFORM_COST`] (a word product of [`sparse_mul`], 16.42 instructions).
+/// Measured (b31-kernel, 2026-11-29, `crossover mul-units 1`, `2` and `8`, instructions of
+/// [`mul`] on random factors of `s` by `s`, `2 s` and `8 s` words, the build without tests):
+/// num-bigint's rows fit `10.485 s l + 44.41 s + 884` instructions within 0.989 to 1.016 times
+/// from 2 to 32 words, and 10.485 / 16.42 = 0.639. A word product of rows is cheaper than one
+/// of `sparse_mul`, which skips zero words and reads its factors through num-bigint's digits.
+/// The fixed 884 instructions of a call are left out, as they were when `mul_cost` counted
+/// `s l` here: the per-pair charge of `poly`'s choice (`PAIR_COST`) covers them.
+const ROW_WORD: f64 = 0.64;
+
+/// The cost of a row of num-bigint's rows besides its word products, per word of the narrower
+/// factor, in the units of [`TRANSFORM_COST`]: 44.41 instructions of the fit in [`ROW_WORD`],
+/// 44.41 / 16.42 = 2.70.
+const NUM_BIGINT_ROW: f64 = 2.7;
+
+/// The cost of a row at a leaf of [`karatsuba_words`] besides its word products, in the units
+/// of [`TRANSFORM_COST`], with the linear work of the levels above it (the differences, the
+/// sums and the pieces' additions, each O(n) at a level of narrower factor `n`, as the leaf
+/// rows below it are) shared out among those rows. Measured with [`ROW_WORD`]: the
+/// instructions of [`mul`] from 34 to 400 words, by `s`, `2 s` and `8 s` words, fit `10.485`
+/// per leaf word product + `183.14` per leaf row + `2480` within 0.912 to 1.055 times, and
+/// 183.14 / 16.42 = 11.15. The worst are at 38 to 48 words and at 76, where the first products
+/// of a width grow the thread's buffers ([`karatsuba_mul`]); a fit with a separate cost for
+/// the linear work of a level and for the pieces did no better than 0.907 to 1.045.
+const KARATSUBA_ROW: f64 = 11.2;
+
+/// The fixed cost of a call of [`karatsuba_mul`] above num-bigint's rows', in the units of
+/// [`TRANSFORM_COST`]: the copy of the factors into the thread's buffers, the product's
+/// conversion to num-bigint's digits and the buffers' checks. From the fits of [`ROW_WORD`]
+/// and [`KARATSUBA_ROW`], (2480 - 884) / 16.42 = 97.2.
+const KARATSUBA_CALL: f64 = 97.0;
+
 /// The scratch [`karatsuba_words`] needs for a narrower factor of `n` words: `12 n + 8 L` with
 /// `L` the bit length of `n`.
 ///
@@ -1822,30 +1856,63 @@ fn dense_cost(a: usize, b: usize) -> f64 {
 }
 
 /// The cost [`mul`] is estimated to take on dense factors of `a` and `b` 64-bit words, in the
-/// units of `TRANSFORM_COST` (one word product): num-bigint's product at or below
-/// `MUL_LEAF`, `a b` word products or `toom_cost`, whichever is less; above it the less of
-/// `toom_cost` and the transforms' `transform_plan`, as `mul_method` chooses. Rows over
-/// nonzero words are not counted, so a factor with many zero words costs less than this.
-/// Infinite when the product's words do not fit in a `usize` with room to round up.
+/// units of `TRANSFORM_COST` (one word product), for the method [`mul`] takes: at or below
+/// [`NUM_BIGINT_ROWS`] words num-bigint's rows, `ROW_WORD s l + NUM_BIGINT_ROW s` for `s <= l`;
+/// up to `MUL_LEAF` [`karatsuba_mul`] ([`karatsuba_cost`]); above it the less of `toom_cost`
+/// and the transforms' `transform_plan`, as `mul_method` chooses. The fixed cost of a call of
+/// num-bigint's rows is left out ([`ROW_WORD`]). Rows over nonzero words are not counted, so a
+/// factor with many zero words costs less than this. Infinite when the product's words do not
+/// fit in a `usize` with room to round up.
 pub fn mul_cost(a: usize, b: usize) -> f64 {
-    // Complexity tradeoff: `O(log)` in the sizes, as `transform_plan`; counting the rows over
-    // nonzero words would read the factors, `O(L)`. It would not mend `crossover poly-wide 8`
-    // (POLY-mul-cost-gaps, 2026-11-22): there the dense product took up to 1.50 times the
-    // sparse one's time where it was estimated cheaper, and fewer counted words only lower its
-    // estimate. A packed integer with terms of both signs has about half its words nonzero
-    // (`poly::pack` writes `pos - neg`, so a borrow fills the gap after each term of the other
-    // sign), and rows over them cost more than `toom_cost`. The error is `toom_cost` below
-    // `MUL_LEAF`, fitted from 512 words: at 372 words num-bigint's Toom-3 took about 1.6 times
-    // the time per estimated unit of the 23-word long multiplications it was weighed against.
+    // Complexity tradeoff: `O(log)` in the sizes, as `transform_plan` (and `O(1)` calls of
+    // `karatsuba_cost`); counting the rows over nonzero words would read the factors, `O(L)`.
+    // It would not mend `crossover poly-wide 8` (POLY-mul-cost-gaps, 2026-11-22): fewer
+    // counted words only lower an estimate. A packed integer with terms of both signs has
+    // about half its words nonzero (`poly::pack` writes `pos - neg`, so a borrow fills the gap
+    // after each term of the other sign). What did mend it (PERF-mul-cost-below-leaf,
+    // b31-kernel, 2026-11-29) is a cost per method below `MUL_LEAF`: this counted `s l` there,
+    // or `toom_cost` where less, and num-bigint's rows take 12.7 instructions per such unit at
+    // 32 by 32 words and 10.8 at 32 by 256, against the unit's 16.42, so a sparse product of
+    // narrow coefficients was estimated up to 1.5 times its cost. Below `MUL_LEAF` no product
+    // is num-bigint's Toom-3: [`mul`] takes [`karatsuba_mul`] from 33 words.
     let (short, long) = (a.min(b).max(1), a.max(b).max(1));
     if long > usize::MAX / 4 {
         return f64::INFINITY;
     }
-    let toom = toom_cost(short, long);
-    match short <= MUL_LEAF {
-        true => (short as f64 * long as f64).min(toom),
-        false => toom.min(transform_plan(short, long).0),
+    match short {
+        ..=NUM_BIGINT_ROWS => ROW_WORD * short as f64 * long as f64 + NUM_BIGINT_ROW * short as f64,
+        _ if short <= MUL_LEAF => KARATSUBA_CALL + karatsuba_cost(short, long),
+        _ => toom_cost(short, long).min(transform_plan(short, long).0),
     }
+}
+
+/// The cost of [`karatsuba_words`] on factors of `s <= l` words, `s <= KARATSUBA_TOP`, in the
+/// units of [`TRANSFORM_COST`]: the method's own split, `ROW_WORD` per word product and
+/// [`KARATSUBA_ROW`] per row at each leaf.
+///
+/// It makes `O(1)` calls. Proof. Each call is a leaf (`s <= KARATSUBA_LEAF`, no call) or makes
+/// two: the balanced split computes the product of `h` by `h` words once for its two such
+/// products, with `h = ceil(l / 2)`, and that of `s - h` by `l - h <= h` words; the pieces make
+/// the product of `s` by `s` words, `s <= h`, once for all `l / s` whole pieces, and that of the
+/// last piece's `l mod s < s` by `s`. So a child's wider factor has at most `min(s, ceil(l /
+/// 2))` words (`h < s` in the split), at most `KARATSUBA_TOP` (400) words at depth 1 and at
+/// most 200, 100, 50 and 25 at depths 2 to 5. A call that is not a leaf has more than
+/// `KARATSUBA_LEAF` (48) words in its narrower factor, so none is at depth 5 or more: at most
+/// `1 + 2 + 4 + 8 + 16 = 31` calls that are not leaves, and at most 62 leaves.
+fn karatsuba_cost(s: usize, l: usize) -> f64 {
+    debug_assert!(s <= l);
+    if s <= KARATSUBA_LEAF {
+        return ROW_WORD * s as f64 * l as f64 + KARATSUBA_ROW * s as f64;
+    }
+    let h = l.div_ceil(2);
+    if s <= h {
+        let last = match l % s {
+            0 => 0.0,
+            r => karatsuba_cost(r, s),
+        };
+        return (l / s) as f64 * karatsuba_cost(s, s) + last;
+    }
+    2.0 * karatsuba_cost(h, h) + karatsuba_cost(s - h, l - h)
 }
 
 /// Whether [`mul`] squares a number of `n` 64-bit words, every one nonzero, by transforms whole

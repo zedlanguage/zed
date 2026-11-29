@@ -1254,9 +1254,17 @@ the cost models themselves: `DIV_COST` 1.089 times the less work (`div-leaf 1 1`
 to 11.9 and `div-leaf 256 1` for 7.7 to 8.2; `1 4` 10.4 to 10.5, `4 1` 9.06 to 9.22, `16 1`
 9.0 to 10.0), `TOOM_COST` 1.047 (`mul 4` against `mul 1`), and `Poly::mul`'s three constants
 1.087 (`poly-dense 4` against `poly-dense 1`) and 1.30 on `poly-wide 8` at any value (the
-POLY-nf section; 1.47 to 1.50 on 2026-11-22, caused by `num::mul_cost`'s Toom-3 estimate
-below `MUL_LEAF`, not by the zero words between slots, POLY-mul-cost-gaps); a better model, not another
-constant, would lower them. The kernel `LEAF_DIGITS` stayed at 1024 here: at 2048 the sum over
+POLY-nf section; 1.47 to 1.50 on 2026-11-22, not caused by the zero words between slots,
+POLY-mul-cost-gaps); a better model, not another constant, would lower them. For
+`poly-wide 8` it did (PERF-mul-cost-below-leaf, b31-kernel, 2026-11-29): `num::mul_cost`
+counted a word product of num-bigint's rows (to 32 words) at one unit, 16.42 instructions,
+where `crossover mul-units 1`, `2` and `8` measure 10.49 and a cost per row; and from 33 to
+400 words `num::mul` takes `num::fast::karatsuba_mul`, not num-bigint's Toom-3. With a cost
+per method fitted to those series (rows within 0.989 to 1.016 times, the Karatsuba recursion
+within 0.912 to 1.055) `poly-wide 8 pair` takes the method of less work at every size, at
+worst 1.0012 times it (64 words, a tie; 1.332 before, at 32 words), and the other six shapes
+at 1.0000, with `PAIR_COST` 60, `SLOT_COST` 40 and `DENSE_COST` 700 kept.
+The kernel `LEAF_DIGITS` stayed at 1024 here: at 2048 the sum over
 its sizes was 1.0279 times less, within its spread of 1.0340.
 
 The step at a power of two of the divisor's words (PERF-div-wide-reciprocal-step), measured
