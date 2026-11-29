@@ -1932,6 +1932,16 @@ mod a_lazy_scope_with_satellites_of_two_hubs_settles_each_name_to_the_eager_prod
         run(&bounded_hubs(), [8587960918031881184], satellites);
     }
 
+    /// Run seed 9699780675638121917 of `random_seeds` (FAIL-lazy-satellites-seed-
+    /// 9699780675638121917, b30-check's merge_check of wt/b30-check-bundle6 on hm2, 2026-11-28:
+    /// "a2 after", eager (-inf, 1] against lazy (-inf, +inf)). The case seed is not recorded,
+    /// so all eight run.
+    #[test]
+    fn seeds_from_9699780675638121917() {
+        let first = 9699780675638121917;
+        run(&bounded_hubs(), first..first + 8, satellites);
+    }
+
     // Seed 14813679539726631198 of `satellites` (FAIL-lazy-satellites-seed-14813679539726631198,
     // run seed 14813679539726631197, filed by b30-check): `n` settled apart, eager -3..=20 and
     // lazy -3..=2 after the ninth step. Both are sound, as the concrete set is empty
