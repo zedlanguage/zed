@@ -1,74 +1,24 @@
 [package]
 name = "zedc"
+description = "Thin command-line driver binary for the Zed compiler"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 publish.workspace = true
-# The `zedc` executable, `src/main.rs`, is a target of `zed-native`, which compiles programs
-# natively for `zedc build` (step L1.36a) and depends on this package.
-autobins = false
 
-# Also a dylib, so that a build with `-C prefer-dynamic` (the local zrun builds) links each test
-# binary against one shared copy instead of a static copy per binary.
-[lib]
-crate-type = ["rlib", "dylib"]
+[[bin]]
+name = "zedc"
+path = "src/main.rs"
 
 [dependencies]
-blake3.workspace = true
-# Finds the package root of a file one directory at a time (zedc::unit::Place::of).
-rustix = { workspace = true, features = ["fs"] }
-zed-collections.workspace = true
-zed-graph.workspace = true
-zed-kernel.workspace = true
-zed-numtheory.workspace = true
-zedc-base.workspace = true
-zedc-syntax.workspace = true
-zedc-int.workspace = true
-zedc-lattice.workspace = true
-zedc-solvers.workspace = true
-zedc-presburger.workspace = true
-zedc-resolve.workspace = true
-zedc-stage.workspace = true
-zedc-preimage.workspace = true
-zedc-check.workspace = true
-zedc-zir.workspace = true
-zedc-elab.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+zed-diag.workspace = true
+zed-driver.workspace = true
 
 [dev-dependencies]
-# Counts the bytes the unit tests allocate (run::tests: a bound file is read into its block once).
-zed-alloc-count.workspace = true
-# A dylib's file name does not change with its features, so `cargo test -p zedc` builds
-# zedc-presburger and zedc-solvers with the features the workspace build gives them (zedc-preimage's
-# tests turn on `two-at-a-time`, the step tests `counts`), and does not overwrite their copies.
-zedc-presburger = { workspace = true, features = ["two-at-a-time"] }
-zedc-solvers = { workspace = true, features = ["counts"] }
-zedc-preimage = { workspace = true, features = ["counts", "preimage-ref"] }
-
-[features]
-# Records each type printed on a thread with its text, for the test that parses each back
-# (OSP-diag). Off in a release build.
-printed-types = ["zedc-check/printed-types"]
-# The test-only modes of the obligation check (zedc-check's `obligation-test-modes`,
-# TEST-random-sweep-off). Off in a release build.
-obligation-test-modes = ["zedc-check/obligation-test-modes"]
-# Counts the calls of `Lin2::minus` in `store::live3` on a thread, for the test that bounds the
-# work of the linear programs by a count that does not depend on the load (SLABS-count), and the
-# nodes `LetPa::sum` enters in `store::preimage` (PA-let-narrow). Off in a release build.
-counts = ["zedc-solvers/counts", "zedc-preimage/counts"]
-# Builds `store::preimage_ref`, the backward transfer before S22a, which the tests of step L1.25
-# compare `store::preimage` with (PREIMAGE-ref-tests), and the checker's comparison of lazy and
-# eager reads (zedc-check's `preimage-ref`). Off in a release build.
-preimage-ref = ["zedc-preimage/preimage-ref", "zedc-check/preimage-ref"]
-# Truncates content addresses so that they collide (step L1.37a); see zed-kernel src/address.rs.
-short-addresses = ["zed-kernel/short-addresses"]
+zed-span.workspace = true
 
 [lints]
 workspace = true
-
-# The features zed-tests asks for, so that `cargo test -p zedc` builds this dylib as the tests
-# link it: its file name does not change with its features, so a build with others would
-# overwrite it and the next build of the tests would rebuild it (see crates/zed-native/Cargo.toml).
-[dev-dependencies.zedc]
-path = "."
-features = ["printed-types", "counts", "preimage-ref", "obligation-test-modes"]

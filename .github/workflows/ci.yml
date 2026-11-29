@@ -1,45 +1,43 @@
-# The local test suite on every commit (DESIGN.md step M0.1); it needs only the Rust toolchain.
-# Clippy also compiles the full battery, which runs locally with tools/run_tests.sh --full,
-# so that it cannot stop building unnoticed. CI=true makes insta fail on a
-# snapshot mismatch instead of writing a pending one. CI has no spec checkout, so it builds
-# without the feature `spec` and runs the tests that do not read the spec in place.
 name: CI
 on:
   push:
   pull_request:
 
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
-      CI: "true"
+      RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install LLD
+        run: sudo apt-get update && sudo apt-get install -y lld
+      # Matches rust-toolchain.toml so CI and local builds run the exact same compiler.
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --features zed-tests/full -- -D warnings
-      # Scaling tests read a perf_event counter: instructions, or the task clock on a VM with no
-      # hardware counter. A test stops with an error if neither opens.
-      - run: sudo sysctl kernel.perf_event_paranoid=1
-      - run: cargo test --workspace
+          toolchain: nightly-2026-11-18
+          components: rustfmt, clippy, llvm-tools
+      - run: cargo run -p xtask -- check-dag
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-targets
+      - run: cargo test --workspace --doc
+      - run: cargo doc --workspace --no-deps
+      - name: Verify dagview unit tests
+        working-directory: tools/dagview
+        run: node --test
 
-  # Line coverage of the compiler crates, printed in the job log. No threshold yet: the plan
-  # asks for near-full coverage, judged per step from this report.
   coverage:
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
-      CI: "true"
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install LLD
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-      - run: sudo sysctl kernel.perf_event_paranoid=1
-      - run: cargo llvm-cov --workspace --summary-only --show-missing-lines
+          toolchain: nightly-2026-11-18
+          components: llvm-tools
+      - run: cargo run -p xtask -- cov

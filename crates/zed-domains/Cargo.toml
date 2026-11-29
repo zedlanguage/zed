@@ -1,0 +1,14 @@
+[package]
+name = "zed-domains"
+description = "Exact unbounded refinement domains: intervals, congruences, and reduced products"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+zed-num.workspace = true
+
+[lints]
+workspace = true

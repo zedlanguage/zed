@@ -1,8 +1,0 @@
----
-source: tests/steps/m0_12_refusal_census/mod.rs
-expression: programs_piece(6)
----
-Growth: 2
-
-l01_29_diagnostics::refused_warning::warnings_at_several_places_keep_their_order#e90d8f4a	1:173	warning	Growth	Cannot find exactly which values meet the conditions here.
-l01_29_diagnostics::refused_warning::warnings_at_several_places_keep_their_order#e90d8f4a	2:173	warning	Growth	Cannot find exactly which values meet the conditions here.

@@ -1,5 +1,0 @@
----
-source: tests/steps/m0_12_refusal_census/mod.rs
-expression: report(&out)
----
-

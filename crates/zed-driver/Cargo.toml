@@ -1,0 +1,23 @@
+[package]
+name = "zed-driver"
+description = "Incremental compiler pipeline driver orchestrating parse, resolve, check, ZIR, opt, verify, and codegen"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zed-codegen.workspace = true
+zed-diag.workspace = true
+zed-hash.workspace = true
+zed-intern.workspace = true
+zed-opt.workspace = true
+zed-span.workspace = true
+zed-syntax.workspace = true
+zed-verify.workspace = true
+zed-zir.workspace = true
+
+[lints]
+workspace = true

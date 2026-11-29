@@ -1,0 +1,11 @@
+[package]
+name = "zed-span"
+description = "Source file identifiers, byte spans, and line/column indices for Zed"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

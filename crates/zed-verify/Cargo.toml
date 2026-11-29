@@ -1,0 +1,16 @@
+[package]
+name = "zed-verify"
+description = "Independent rewrite certificate checker and proof-grade obligation verifier"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zed-hash.workspace = true
+zed-zir.workspace = true
+
+[lints]
+workspace = true

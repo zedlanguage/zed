@@ -1,0 +1,17 @@
+[package]
+name = "zed-num"
+description = "Exact unbounded integers, canonical exact rationals, and canonical-NaN IEEE floats"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

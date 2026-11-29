@@ -1,36 +1,44 @@
 // Serves the live plan view on http://127.0.0.1:4317 (PORT overrides the port).
-// Run with `node server.ts`. Node strips the types; nothing is compiled.
+// Run with `node tools/dagview/server.ts`. Node strips TypeScript types natively.
 //
-// Reads, on each request for the state: docs/plan_dag.md, wt/running-log.md,
-// wt/ledger.jsonl, the author's open questions in
-// wt/zed0-review/pass2/QUESTIONS.md, the end of wt/landings.log, /proc/loadavg and git
-// (five small commands, and one rev-list of new commits when origin/main moves). Lays the plan out when the page posts its graph to /api/layout (see
-// layout.ts). It watches those files and the main and origin/main refs, and
-// tells the page over /api/events when one changes or a layout finishes, so an
-// idle page and server do no work.
+// Reads docs/plan_dag.md as the single source of truth, plus git refs and
+// /proc/loadavg. Optional external log/ledger paths are read only when
+// explicitly configured via DAGVIEW_WT / DAGVIEW_QUESTIONS environment vars.
+// Lays out the plan graph when the page posts to /api/layout (see layout.ts)
+// and pushes SSE notifications on /api/events when docs/plan_dag.md changes.
 
 import { execFile } from "node:child_process";
 import { watch } from "node:fs";
-import { open, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { buildGraph, CommitList, lastLanding, shapeProblems, parseLedger, parseLog, parsePlan, parseQuestions, resolveId } from "./state.ts";
+import {
+  buildGraph,
+  CommitList,
+  lastLanding,
+  shapeProblems,
+  parseLedger,
+  parseLog,
+  parsePlan,
+  parseQuestions,
+  resolveId,
+} from "./state.ts";
 import { Layouts, layoutInWorker } from "./layout.ts";
 import type { Graph } from "./layout.ts";
 
 const here = import.meta.dirname;
 const repo = process.env.DAGVIEW_REPO ?? resolve(here, "../..");
-const work = process.env.DAGVIEW_WT ?? resolve(repo, "../wt");
-// Ledger lines also name commits of the spec repository.
-const spec = process.env.DAGVIEW_SPEC ?? resolve(repo, "../zed");
-const questions = process.env.DAGVIEW_QUESTIONS ?? join(work, "zed0-review/pass2/QUESTIONS.md");
+const work = process.env.DAGVIEW_WT ?? "";
+const spec = process.env.DAGVIEW_SPEC ?? "";
+const questions = process.env.DAGVIEW_QUESTIONS ?? "";
 const port = Number(process.env.PORT ?? 4317);
 const run = promisify(execFile);
 
 async function text(path: string): Promise<string> {
+  if (path === "") return "";
   try {
     return await readFile(path, "utf8");
   } catch {
@@ -38,9 +46,8 @@ async function text(path: string): Promise<string> {
   }
 }
 
-// The last `bytes` bytes of a file that only grows by appends (landings.log, 83 kB on 2026-11-27
-// and one line a landing), so a request for the state reads O(1) of it, not the whole history.
 async function tailText(path: string, bytes: number): Promise<string> {
+  if (path === "") return "";
   let f;
   try {
     f = await open(path, "r");
@@ -68,11 +75,8 @@ async function gitIn(dir: string, ...args: string[]): Promise<string | null> {
   }
 }
 
-// The commits on origin/main of each repository (see CommitList). When the
-// tip moves forward only the commits since the old tip are listed; a tip
-// that does not descend from the old one (a forced push) lists them all.
-// Updates run one at a time, so two requests never list the same range twice.
-const onOrigin = new Map([repo, spec].map((dir) => [dir, new CommitList()]));
+const watchedRepos = spec !== "" ? [repo, spec] : [repo];
+const onOrigin = new Map(watchedRepos.map((dir) => [dir, new CommitList()]));
 let originUpdate: Promise<void> = Promise.resolve();
 
 function updateOrigin(): Promise<void> {
@@ -81,9 +85,15 @@ function updateOrigin(): Promise<void> {
       [...onOrigin].map(async ([dir, list]) => {
         const tip = await gitIn(dir, "rev-parse", "origin/main");
         if (tip === null || tip === list.tip) return;
-        const forward = list.tip !== "" && (await gitIn(dir, "merge-base", "--is-ancestor", list.tip, tip)) !== null;
+        const forward =
+          list.tip !== "" &&
+          (await gitIn(dir, "merge-base", "--is-ancestor", list.tip, tip)) !== null;
         try {
-          const { stdout } = await run("git", ["-C", dir, "rev-list", forward ? `${list.tip}..${tip}` : tip], { maxBuffer: 1 << 28 });
+          const { stdout } = await run(
+            "git",
+            ["-C", dir, "rev-list", forward ? `${list.tip}..${tip}` : tip],
+            { maxBuffer: 1 << 28 },
+          );
           const hashes = stdout.split("\n");
           if (forward) list.add(hashes, tip);
           else list.reset(hashes, tip);
@@ -97,18 +107,18 @@ function updateOrigin(): Promise<void> {
 }
 
 async function state() {
-  const [plan, logText, ledgerText, questionsText, landings, loadavg, origin, main, ahead] = await Promise.all([
-    text(join(repo, "docs/plan_dag.md")),
-    text(join(work, "running-log.md")),
-    text(join(work, "ledger.jsonl")),
-    text(questions),
-    // A landing line is about 120 bytes; 4 kB holds the last thirty.
-    tailText(join(work, "landings.log"), 4096),
-    text("/proc/loadavg"),
-    git("rev-parse", "--short", "origin/main"),
-    git("rev-parse", "--short", "main"),
-    git("rev-list", "--count", "origin/main..main"),
-  ]);
+  const [plan, logText, ledgerText, questionsText, landings, loadavg, origin, main, ahead] =
+    await Promise.all([
+      text(join(repo, "docs/plan_dag.md")),
+      work !== "" ? text(join(work, "running-log.md")) : Promise.resolve(""),
+      work !== "" ? text(join(work, "ledger.jsonl")) : Promise.resolve(""),
+      text(questions),
+      work !== "" ? tailText(join(work, "landings.log"), 4096) : Promise.resolve(""),
+      text("/proc/loadavg"),
+      git("rev-parse", "--short", "origin/main"),
+      git("rev-parse", "--short", "main"),
+      git("rev-list", "--count", "origin/main..main"),
+    ]);
   const log = parseLog(logText);
   const ledger = parseLedger(ledgerText);
   await updateOrigin();
@@ -144,8 +154,6 @@ const page = `<!doctype html>
 <link rel="stylesheet" href="/style.css"></head>
 <body><script type="module" src="/client.js"></script></body></html>`;
 
-// The pages listening on /api/events. A change is sent once its burst of file
-// events has been quiet for a quarter second.
 const listeners = new Set<ServerResponse>();
 let changeTimer: ReturnType<typeof setTimeout> | null = null;
 function changed(): void {
@@ -156,9 +164,8 @@ function changed(): void {
   }, 250);
 }
 
-// Directories are watched, not files: sed -i and git replace a file by
-// renaming a new one over it, which a watch on the old file never reports.
 function watchNames(dir: string, names: string[]): void {
+  if (dir === "") return;
   try {
     watch(dir, (_, name) => {
       if (name !== null && names.includes(String(name))) changed();
@@ -168,20 +175,25 @@ function watchNames(dir: string, names: string[]): void {
   }
 }
 watchNames(join(repo, "docs"), ["plan_dag.md"]);
-watchNames(work, ["running-log.md", "ledger.jsonl", "landings.log"]);
-watchNames(dirname(questions), [basename(questions)]);
-for (const dir of [repo, spec]) {
+if (work !== "") {
+  watchNames(work, ["running-log.md", "ledger.jsonl", "landings.log"]);
+}
+if (questions !== "") {
+  watchNames(dirname(questions), [basename(questions)]);
+}
+for (const dir of watchedRepos) {
   watchNames(join(dir, ".git"), ["packed-refs"]);
   watchNames(join(dir, ".git/refs/heads"), ["main"]);
   watchNames(join(dir, ".git/refs/remotes/origin"), ["main"]);
 }
 
-const savedLayouts = join(work, "dagview-layouts.json");
-// Each layout run is logged, so the log shows how often and for which graph one runs.
+const savedLayouts = process.env.DAGVIEW_LAYOUTS ?? join(repo, "build/dagview-layouts.json");
 const layouts = new Layouts(
   async (g, prev) => {
     const t0 = Date.now();
-    console.log(`${new Date(t0).toISOString()} layout started: ${g.nodes.length} nodes, ${g.edges.length} edges`);
+    console.log(
+      `${new Date(t0).toISOString()} layout started: ${g.nodes.length} nodes, ${g.edges.length} edges`,
+    );
     const l = await layoutInWorker(g, prev);
     console.log(`${new Date().toISOString()} layout finished in ${Date.now() - t0} ms: ${l.key}`);
     return l;
@@ -189,7 +201,9 @@ const layouts = new Layouts(
   JSON.parse(await readFile(savedLayouts, "utf8").catch(() => "{}")),
   (done) => {
     changed();
-    void writeFile(savedLayouts, JSON.stringify(done)).catch((err) => console.error(`saving layouts failed:`, err));
+    void mkdir(dirname(savedLayouts), { recursive: true })
+      .then(() => writeFile(savedLayouts, JSON.stringify(done)))
+      .catch((err) => console.error(`saving layouts failed:`, err));
   },
 );
 
@@ -225,15 +239,25 @@ const server = createServer(async (req, res) => {
       case "/api/state":
         return send("application/json", JSON.stringify(await state()));
       case "/api/layout": {
-        // GET /api/layout?mode=all only reports; see Layouts.status.
-        if (req.method === "GET") return send("application/json", JSON.stringify(layouts.status(url.searchParams.get("mode") ?? "all")));
+        if (req.method === "GET") {
+          return send(
+            "application/json",
+            JSON.stringify(layouts.status(url.searchParams.get("mode") ?? "all")),
+          );
+        }
         const { mode, graph } = JSON.parse(await body(req)) as { mode: string; graph: Graph };
         return send("application/json", JSON.stringify(layouts.request(mode, graph)));
       }
       case "/api/log": {
         const id = url.searchParams.get("id") ?? "";
-        const known = new Map(parsePlan(await text(join(repo, "docs/plan_dag.md"))).map((r) => [r.id.toLowerCase(), r.id]));
-        const lines = parseLog(await text(join(work, "running-log.md"))).filter((e) => resolveId(e.id, known)?.id === id);
+        const known = new Map(
+          parsePlan(await text(join(repo, "docs/plan_dag.md"))).map((r) => [
+            r.id.toLowerCase(),
+            r.id,
+          ]),
+        );
+        const logText = work !== "" ? await text(join(work, "running-log.md")) : "";
+        const lines = parseLog(logText).filter((e) => resolveId(e.id, known)?.id === id);
         return send("application/json", JSON.stringify(lines));
       }
       default:

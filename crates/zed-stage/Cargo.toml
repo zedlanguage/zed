@@ -1,0 +1,15 @@
+[package]
+name = "zed-stage"
+description = "Partial evaluation (mix), binding-time analysis, and deterministic staging admission"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zed-zir.workspace = true
+
+[lints]
+workspace = true

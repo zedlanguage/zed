@@ -1,52 +1,16 @@
 [package]
 name = "zed-kernel"
+description = "Small trusted 7-generator Zed kernel: terms, values, and deterministic reference evaluator"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+thiserror.workspace = true
+zed-intern.workspace = true
+zed-num.workspace = true
+
 [lints]
 workspace = true
-
-[features]
-# Truncates every content address and digest to a few bits, so that distinct values collide
-# (step L1.37a; see src/address.rs). Off in a release build.
-short-addresses = []
-# Counts the calls of `num::fast::div_rem` and `num::fast::mul` by method and operand words
-# (`num::fast::method_counts`), for the table at `l01_39_reduced_product::roots::bench`. Off
-# in every other build.
-method-counts = ["zed-bignum/method-counts"]
-
-# Also a dylib, so that a build with `-C prefer-dynamic` (the local zrun builds) links each test
-# binary against one shared copy instead of a static copy per binary.
-[lib]
-crate-type = ["rlib", "dylib"]
-
-[dependencies]
-imbl = "7.0.2"
-hashbrown.workspace = true
-foldhash.workspace = true
-num-bigint = "0.4"
-num-integer = "0.1"
-num-traits = "0.2"
-zed-graph.workspace = true
-zed-hash.workspace = true
-zed-collections.workspace = true
-zed-numtheory.workspace = true
-zed-bignum.workspace = true
-# The stack of `treap_set::Iter`, kept inline to a depth of 16 so that walking or comparing a
-# small set allocates nothing (`sharing_tied_sets_scales`). The version and `union` are those
-# zed-rt names, which the workspace build gives smallvec through cranelift-codegen.
-smallvec = { version = "1.16.4", features = ["union"] }
-
-[dev-dependencies]
-# zed-bignum's source with the unit tests' small leaves, which the unit tests take in place of
-# zed-bignum (src/num.rs, `bignum`) so that their small numbers reach the transforms, the
-# reciprocal and the half gcd (TEST-kernel-small-leaves-after-bignum-move). A package and not a
-# feature of zed-bignum: zed-bignum `fast::SMALL_LEAVES` says why.
-zed-bignum-small.workspace = true
-# The seed of a random test and the scaling test of the rule of low complexity (zed_testkit),
-# and the meter's `malloc` it measures with (zed-alloc-count's `meter_entry_points!`).
-zed-testkit.workspace = true
-zed-alloc-count.workspace = true

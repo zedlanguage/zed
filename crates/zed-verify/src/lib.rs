@@ -1,0 +1,130 @@
+//! Independent certificate checker and proof-grade obligation verifier.
+//!
+//! Intentionally depends ONLY on `zed-hash`, `zed-kernel`, and `zed-zir`—never
+//! on `zed-opt` or `zed-check`—so a bug in the optimizer or type checker cannot
+//! silently mask itself inside the verification check.
+
+use thiserror::Error;
+use zed_hash::ContentAddress;
+use zed_zir::ZirGraph;
+
+/// Strength of evidence backing a compiler obligation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Grade {
+    /// Unproved user waiver (`@assume`).
+    Assumed,
+    /// Checked on finite test/model instances.
+    Checked,
+    /// Mechanically proved and rechecked.
+    Proved,
+    /// Primitive kernel axiom.
+    Axiom,
+}
+
+/// Errors reported by the independent certificate verifier.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum VerifyError {
+    /// Either the input or output ZIR graph failed structural validation.
+    #[error("invalid ZIR graph: {0}")]
+    InvalidZir(#[from] zed_zir::ZirError),
+    /// Initial certificate hash does not match the input graph.
+    #[error("certificate initial hash mismatch")]
+    InitialHashMismatch,
+    /// Final certificate hash does not match the output graph.
+    #[error("certificate final hash mismatch")]
+    FinalHashMismatch,
+    /// Step `index` breaks the contiguous hash chain.
+    #[error("broken certificate hash chain at step {index}")]
+    BrokenChain {
+        /// Zero-based index of the disconnected step.
+        index: usize,
+    },
+}
+
+/// Independently validates that `before` and `after` are structurally valid ZIR
+/// graphs connected by a contiguous certificate hash chain `steps: &[(from, to)]`.
+pub fn verify_hash_chain(
+    before: &ZirGraph,
+    after: &ZirGraph,
+    steps: &[(ContentAddress, ContentAddress)],
+) -> Result<Grade, VerifyError> {
+    before.validate()?;
+    after.validate()?;
+    let start_addr = before.content_address();
+    let end_addr = after.content_address();
+
+    if steps.is_empty() {
+        return if start_addr == end_addr {
+            Ok(Grade::Proved)
+        } else {
+            Err(VerifyError::FinalHashMismatch)
+        };
+    }
+
+    let mut cursor = start_addr;
+    for (index, &(step_from, step_to)) in steps.iter().enumerate() {
+        if step_from != cursor {
+            return if index == 0 {
+                Err(VerifyError::InitialHashMismatch)
+            } else {
+                Err(VerifyError::BrokenChain { index })
+            };
+        }
+        cursor = step_to;
+    }
+
+    if cursor != end_addr {
+        return Err(VerifyError::FinalHashMismatch);
+    }
+    Ok(Grade::Proved)
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_zir::{NodeId, ZirNode, ZirOp, ZirRegion};
+
+    use super::*;
+
+    #[test]
+    fn accepts_valid_chain_and_rejects_tampering() {
+        let g1 = ZirGraph {
+            regions: vec![ZirRegion {
+                nodes: vec![ZirNode {
+                    op: ZirOp::ConstI64(1),
+                    inputs: vec![],
+                }],
+                result: Some(NodeId(0)),
+            }],
+        };
+        let g2 = ZirGraph {
+            regions: vec![ZirRegion {
+                nodes: vec![ZirNode {
+                    op: ZirOp::ConstI64(2),
+                    inputs: vec![],
+                }],
+                result: Some(NodeId(0)),
+            }],
+        };
+        let a1 = g1.content_address();
+        let a2 = g2.content_address();
+
+        assert_eq!(verify_hash_chain(&g1, &g1, &[]), Ok(Grade::Proved));
+        assert_eq!(verify_hash_chain(&g1, &g2, &[(a1, a2)]), Ok(Grade::Proved));
+        assert_eq!(
+            verify_hash_chain(&g1, &g2, &[]),
+            Err(VerifyError::FinalHashMismatch)
+        );
+        assert_eq!(
+            verify_hash_chain(&g1, &g2, &[(a2, a2)]),
+            Err(VerifyError::InitialHashMismatch)
+        );
+        assert_eq!(
+            verify_hash_chain(&g1, &g2, &[(a1, a1), (a2, a2)]),
+            Err(VerifyError::BrokenChain { index: 1 })
+        );
+        assert_eq!(
+            verify_hash_chain(&g1, &g2, &[(a1, a1)]),
+            Err(VerifyError::FinalHashMismatch)
+        );
+    }
+}

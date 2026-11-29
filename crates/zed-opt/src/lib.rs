@@ -1,0 +1,211 @@
+//! Algebraic ZIR rewriter, constant-folding passes, and certificate emission.
+//!
+//! Every transformation records its `(before, after, rule)` step in a
+//! [`RewriteCertificate`] that `zed-verify` revalidates independently.
+
+use thiserror::Error;
+use zed_hash::ContentAddress;
+use zed_zir::{NodeId, ZirGraph, ZirNode, ZirOp, ZirRegion};
+
+/// Named algebraic rewrite rule recorded in certificates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RewriteRule {
+    /// Constant integer folding (`ConstI64 op ConstI64 -> ConstI64`).
+    ConstFoldI64,
+}
+
+/// One atomic verified rewrite step connecting two ZIR content addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewriteStep {
+    /// Rule applied in this step.
+    pub rule: RewriteRule,
+    /// Graph content address prior to the step.
+    pub before: ContentAddress,
+    /// Graph content address after the step.
+    pub after: ContentAddress,
+}
+
+/// Chain of rewrite steps emitted by an optimization pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewriteCertificate {
+    /// Initial unoptimized graph content address.
+    pub initial: ContentAddress,
+    /// Final optimized graph content address.
+    pub final_addr: ContentAddress,
+    /// Ordered rewrite steps linking `initial` to `final_addr`.
+    pub steps: Vec<RewriteStep>,
+}
+
+/// Errors returned by optimization passes.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum OptError {
+    /// Input ZIR graph failed structural validation.
+    #[error("cannot optimize invalid ZIR: {0}")]
+    InvalidZir(#[from] zed_zir::ZirError),
+}
+
+/// Folds pure 64-bit integer constant arithmetic nodes (when no overflow occurs)
+/// and emits a [`RewriteCertificate`].
+pub fn fold_constants(graph: &ZirGraph) -> Result<(ZirGraph, RewriteCertificate), OptError> {
+    graph.validate()?;
+    let before = graph.content_address();
+    let Some(root) = graph.regions.first() else {
+        return Ok((
+            graph.clone(),
+            RewriteCertificate {
+                initial: before,
+                final_addr: before,
+                steps: Vec::new(),
+            },
+        ));
+    };
+
+    let mut consts: Vec<Option<i64>> = Vec::with_capacity(root.nodes.len());
+    let mut new_nodes: Vec<ZirNode> = Vec::with_capacity(root.nodes.len());
+    let mut changed = false;
+
+    for node in &root.nodes {
+        let folded = match (node.op, node.inputs.as_slice()) {
+            (ZirOp::ConstI64(v), []) => Some(v),
+            (ZirOp::AddI64, [a, b]) => consts
+                .get(a.0 as usize)
+                .copied()
+                .flatten()
+                .zip(consts.get(b.0 as usize).copied().flatten())
+                .and_then(|(x, y)| x.checked_add(y)),
+            (ZirOp::SubI64, [a, b]) => consts
+                .get(a.0 as usize)
+                .copied()
+                .flatten()
+                .zip(consts.get(b.0 as usize).copied().flatten())
+                .and_then(|(x, y)| x.checked_sub(y)),
+            (ZirOp::MulI64, [a, b]) => consts
+                .get(a.0 as usize)
+                .copied()
+                .flatten()
+                .zip(consts.get(b.0 as usize).copied().flatten())
+                .and_then(|(x, y)| x.checked_mul(y)),
+            _ => None,
+        };
+        consts.push(folded);
+        if let Some(val) = folded
+            && !matches!(node.op, ZirOp::ConstI64(_))
+        {
+            changed = true;
+            new_nodes.push(ZirNode {
+                op: ZirOp::ConstI64(val),
+                inputs: Vec::new(),
+            });
+        } else {
+            new_nodes.push(node.clone());
+        }
+    }
+
+    let result_node = root.result.map(|r| NodeId(r.0));
+    let out = ZirGraph {
+        regions: vec![ZirRegion {
+            nodes: new_nodes,
+            result: result_node,
+        }],
+    };
+    let after = out.content_address();
+    let steps = if changed {
+        vec![RewriteStep {
+            rule: RewriteRule::ConstFoldI64,
+            before,
+            after,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok((
+        out,
+        RewriteCertificate {
+            initial: before,
+            final_addr: after,
+            steps,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_add_sub_mul_and_leaves_overflow_and_other_ops_intact() {
+        let graph = ZirGraph {
+            regions: vec![ZirRegion {
+                nodes: vec![
+                    ZirNode {
+                        op: ZirOp::ConstI64(19),
+                        inputs: vec![],
+                    },
+                    ZirNode {
+                        op: ZirOp::ConstI64(23),
+                        inputs: vec![],
+                    },
+                    ZirNode {
+                        op: ZirOp::AddI64,
+                        inputs: vec![NodeId(0), NodeId(1)],
+                    },
+                    ZirNode {
+                        op: ZirOp::SubI64,
+                        inputs: vec![NodeId(2), NodeId(0)],
+                    },
+                    ZirNode {
+                        op: ZirOp::MulI64,
+                        inputs: vec![NodeId(3), NodeId(0)],
+                    },
+                    ZirNode {
+                        op: ZirOp::ConstBool(true),
+                        inputs: vec![],
+                    },
+                ],
+                result: Some(NodeId(4)),
+            }],
+        };
+        let (opt, cert) = fold_constants(&graph).unwrap();
+        assert_eq!(opt.regions[0].nodes[2].op, ZirOp::ConstI64(42));
+        assert_eq!(opt.regions[0].nodes[3].op, ZirOp::ConstI64(23));
+        assert_eq!(opt.regions[0].nodes[4].op, ZirOp::ConstI64(437));
+        assert_eq!(cert.steps.len(), 1);
+        assert_eq!(cert.initial, graph.content_address());
+        assert_eq!(cert.final_addr, opt.content_address());
+
+        // Second pass on already-folded graph produces zero steps.
+        let (opt2, cert2) = fold_constants(&opt).unwrap();
+        assert_eq!(opt2, opt);
+        assert!(cert2.steps.is_empty());
+
+        // Overflowing constant addition is not folded.
+        let overflow = ZirGraph {
+            regions: vec![ZirRegion {
+                nodes: vec![
+                    ZirNode {
+                        op: ZirOp::ConstI64(i64::MAX),
+                        inputs: vec![],
+                    },
+                    ZirNode {
+                        op: ZirOp::ConstI64(1),
+                        inputs: vec![],
+                    },
+                    ZirNode {
+                        op: ZirOp::AddI64,
+                        inputs: vec![NodeId(0), NodeId(1)],
+                    },
+                ],
+                result: Some(NodeId(2)),
+            }],
+        };
+        let (opt_ovf, cert_ovf) = fold_constants(&overflow).unwrap();
+        assert_eq!(opt_ovf.regions[0].nodes[2].op, ZirOp::AddI64);
+        assert!(cert_ovf.steps.is_empty());
+
+        // Invalid ZIR returns OptError::InvalidZir.
+        assert!(matches!(
+            fold_constants(&ZirGraph::default()),
+            Err(OptError::InvalidZir(_))
+        ));
+    }
+}

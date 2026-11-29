@@ -726,11 +726,11 @@ test("an agent's unsolved or todo line leaves the node unstarted; ready leaves i
 });
 
 test("the last landing is the last whole line of landings.log", () => {
-  const a = "14a171065f0ec812f8b6b07449b5a0e9758c0fd2 2026-11-26T22:55:28Z /home/luke/Work/wt/trees/pith-rows wt/pith-rows";
-  const b = "a1c20cb6845fbc0a2478955d723e3069faab53fe 2026-11-27T00:33:41Z /home/luke/Work/wt/trees/b22-scale1-b29-l2 wt/b22-scale1-b29-l2";
-  assert.equal(lastLanding(`${a}\n${b}\n`), "a1c20cb68 2026-11-27T00:33:41Z wt/b22-scale1-b29-l2");
+  const a = "14a171065f0ec812f8b6b07449b5a0e9758c0fd2 2026-11-26T22:55:28Z /tmp/work/trees/pith-rows topic/pith-rows";
+  const b = "a1c20cb6845fbc0a2478955d723e3069faab53fe 2026-11-27T00:33:41Z /tmp/work/trees/b22-scale1-b29-l2 topic/b22-scale1-b29-l2";
+  assert.equal(lastLanding(`${a}\n${b}\n`), "a1c20cb68 2026-11-27T00:33:41Z topic/b22-scale1-b29-l2");
   // The read starts part way through a line, and the last line is an append still being written.
-  assert.equal(lastLanding(`9758c0fd2 2026-11-26T22:55:28Z /x wt/y\n${a}\n${b.slice(0, 50)}`), "14a171065 2026-11-26T22:55:28Z wt/pith-rows");
+  assert.equal(lastLanding(`9758c0fd2 2026-11-26T22:55:28Z /x topic/y\n${a}\n${b.slice(0, 50)}`), "14a171065 2026-11-26T22:55:28Z topic/pith-rows");
   assert.equal(lastLanding(""), "");
-  assert.equal(lastLanding("short 2026-11-26T22:55:28Z /x wt/y\n"), "");
+  assert.equal(lastLanding("short 2026-11-26T22:55:28Z /x topic/y\n"), "");
 });

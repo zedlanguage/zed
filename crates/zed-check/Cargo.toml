@@ -1,0 +1,23 @@
+[package]
+name = "zed-check"
+description = "Local bidirectional type checker, refinement narrowing, and kernel elaborator"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zed-diag.workspace = true
+zed-domains.workspace = true
+zed-hash.workspace = true
+zed-intern.workspace = true
+zed-kernel.workspace = true
+zed-num.workspace = true
+zed-span.workspace = true
+zed-syntax.workspace = true
+zed-types.workspace = true
+
+[lints]
+workspace = true

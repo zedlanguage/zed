@@ -1,0 +1,18 @@
+[package]
+name = "zed-intern"
+description = "Arena-backed deterministic symbol interner with Copy u32 handles"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hashbrown.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
+
+[lints]
+workspace = true

@@ -1,51 +1,35 @@
 [package]
 name = "zed-rt"
+description = "Standalone minimal Zed runtime: Word ABI, precise acyclic RC heap, and scheduler interface"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# The workspace forbids `unsafe`; mapping the stack a run uses and switching to it need it, in
-# `stack.rs` only.
+[dependencies]
+thiserror.workspace = true
+
+# Replicates workspace lints verbatim while relaxing unsafe_code from forbid to deny
+# for future OS stack/signal/FFI primitives (every unsafe block still requires
+# #[expect(unsafe_code, reason = "...")] and a // SAFETY: comment).
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
-
-# Also a dylib, so that a build with `-C prefer-dynamic` (the local zrun builds) links each test
-# binary against one shared copy instead of a static copy per binary.
-[lib]
-crate-type = ["rlib", "dylib"]
-
-[dependencies]
-libc = "0.2.191"
-psm = "0.1.32"
-zed-kernel.workspace = true
-
-[features]
-# A test build: each cell records the node that allocated it, and `Heap::survivors` lists the
-# cells still live by type and by that node (OSP-diag). Off in a release build, where
-# `Heap::allocating` is empty.
-counts = []
-
-# The features zed-tests asks for, so that `cargo test -p zed-rt` builds this dylib as the tests
-# link it: its file name does not change with its features, so a build with others would
-# overwrite it and the next build of the tests would rebuild it (see crates/zed-native/Cargo.toml).
-[dev-dependencies.zed-rt]
-path = "."
-features = ["counts"]
-
-# The shared scaling checks (zed_testkit::scaling) of the benchmarks in `stack/bench.rs`, and the
-# meter's `malloc` they count bytes with (zed-alloc-count's `meter_entry_points!`). loom
-# model-checks the lock-free list of stacks under a memory limit (src/stack/weakmem.rs).
-[dev-dependencies]
-loom.workspace = true
-zed-testkit.workspace = true
-zed-alloc-count.workspace = true
-# smallvec, under loom's tracing-subscriber, with `union`, which cranelift-codegen gives it in
-# the workspace build, so that `cargo test -p zed-rt` builds it as that build does (merge_check
-# step 0a; without this line zed-rt alone got smallvec [ ]).
-smallvec = { version = "1.16.4", features = ["union"] }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+let_underscore_future = "deny"
+or_fun_call = "warn"
+undocumented_unsafe_blocks = "deny"
+large_futures = "warn"

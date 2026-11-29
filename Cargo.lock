@@ -3,25 +3,60 @@
 version = 4
 
 [[package]]
-name = "aho-corasick"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
-name = "any_ascii"
-version = "0.3.3"
+name = "anstream"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90c6333e01ba7235575b6ab53e5af10f1c327927fd97c36462917e289557ea64"
+checksum = "824a212faf96e9acacdbd09febd34438f8f711fb84e09a8916013cd7815ca28d"
+dependencies = [
+ "anstyle",
+ "anstyle-parse",
+ "anstyle-query",
+ "anstyle-wincon",
+ "colorchoice",
+ "is_terminal_polyfill",
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle"
+version = "1.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
+
+[[package]]
+name = "anstyle-parse"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52ce7f38b242319f7cabaa6813055467063ecdc9d355bbb4ce0c68908cd8130e"
+dependencies = [
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle-query"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "anstyle-wincon"
+version = "3.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
+dependencies = [
+ "anstyle",
+ "once_cell_polyfill",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "anyhow"
@@ -30,25 +65,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "ar_archive_writer"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73cd58deff2140a0a8eae87e417bd01db68a33e148aa93d1e8cd837e55e312b6"
-dependencies = [
- "object 0.39.1",
-]
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
-
-[[package]]
-name = "archery"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
 
 [[package]]
 name = "arrayvec"
@@ -97,12 +117,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bytemuck"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
-
-[[package]]
 name = "c-enum"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -125,15 +139,50 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "console"
-version = "0.16.6"
+name = "clap"
+version = "4.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
+checksum = "ac230478587d0269d8d6998b82ae69ea51509d55df66d9e92edd1f986904cd4a"
 dependencies = [
- "encode_unicode",
- "libc",
- "windows-sys 0.61.2",
+ "clap_builder",
+ "clap_derive",
 ]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "895c9d8d2ac2dd8b8a29f3724a14e72aaaa6debcf8c38c82f97305c6a172767a"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "colorchoice"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "constant_time_eq"
@@ -327,19 +376,7 @@ dependencies = [
  "cranelift-module",
  "gimli",
  "log",
- "object 0.40.0",
- "target-lexicon",
-]
-
-[[package]]
-name = "cranelift-reader"
-version = "0.137.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8e29bdf107419ae7980792cad76ac5b45a3c7dd3b7b394dd7e301dcf841b647"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "smallvec",
+ "object",
  "target-lexicon",
 ]
 
@@ -359,32 +396,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
-
-[[package]]
-name = "errno"
-version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "fastrand"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "find-msvc-tools"
@@ -403,31 +418,6 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
-
-[[package]]
-name = "generator"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6c6a73cd1aa4f4f00c02b109fa55d3a9d6ecc2fc4f53177b74ed6ee23b0c53"
-dependencies = [
- "cc",
- "libc",
- "log",
- "rustversion",
- "windows-core",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "getrandom"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
-dependencies = [
- "cfg-if",
- "libc",
- "r-efi",
-]
 
 [[package]]
 name = "gimli"
@@ -453,8 +443,6 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash",
 ]
 
@@ -463,25 +451,6 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
-name = "imbl"
-version = "7.0.2"
-dependencies = [
- "archery",
- "equivalent",
- "imbl-sized-chunks",
- "rand_core",
- "rand_xoshiro",
- "version_check",
- "wide",
-]
-
-[[package]]
-name = "imbl-sized-chunks"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
 
 [[package]]
 name = "indexmap"
@@ -494,22 +463,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "insta"
-version = "1.49.0"
+name = "is_terminal_polyfill"
+version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
-dependencies = [
- "console",
- "once_cell",
- "similar",
- "tempfile",
-]
-
-[[package]]
-name = "lazy_static"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "libc"
@@ -524,29 +481,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "linux-raw-sys"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
 name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
-
-[[package]]
-name = "loom"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
-dependencies = [
- "cfg-if",
- "generator",
- "scoped-tls",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "mach2"
@@ -562,15 +500,6 @@ name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
-
-[[package]]
-name = "matchers"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
-dependencies = [
- "regex-automata",
-]
 
 [[package]]
 name = "memchr"
@@ -594,15 +523,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "nu-ansi-term"
-version = "0.50.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
-dependencies = [
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -635,15 +555,6 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.39.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "object"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
@@ -655,10 +566,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "once_cell"
-version = "1.21.4"
+name = "once_cell_polyfill"
+version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "perf-event-data"
@@ -696,12 +607,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pin-project-lite"
-version = "0.2.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -711,43 +616,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "psm"
-version = "0.1.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
-dependencies = [
- "ar_archive_writer",
- "cc",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
-]
-
-[[package]]
-name = "r-efi"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
-name = "rand_core"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
-
-[[package]]
-name = "rand_xoshiro"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
-dependencies = [
- "rand_core",
 ]
 
 [[package]]
@@ -763,23 +637,6 @@ dependencies = [
  "rustc-hash",
  "smallvec",
 ]
-
-[[package]]
-name = "regex-automata"
-version = "0.4.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-syntax"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "region"
@@ -800,46 +657,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
-name = "rustix"
-version = "1.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
-dependencies = [
- "bitflags 2.13.2",
- "errno",
- "libc",
- "linux-raw-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rustversion"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "safe_arch"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
-name = "scoped-tls"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
-
-[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -859,16 +683,16 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn",
 ]
 
 [[package]]
-name = "sharded-slab"
-version = "0.1.7"
+name = "serde_spanned"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
- "lazy_static",
+ "serde_core",
 ]
 
 [[package]]
@@ -876,12 +700,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "smallvec"
@@ -896,34 +714,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "stacker"
-version = "0.1.25"
+name = "strsim"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "707f49d46706bacf8a2b00d51dace3f9de527c13eec3778f570c411f89e69967"
-dependencies = [
- "cc",
- "cfg-if",
- "libc",
- "psm",
- "windows-sys 0.61.2",
-]
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "syn"
-version = "2.0.119"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
-version = "3.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -937,81 +737,63 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
-name = "tempfile"
-version = "3.27.0"
+name = "thiserror"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "fastrand",
- "getrandom",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
+ "thiserror-impl",
 ]
 
 [[package]]
-name = "thread_local"
-version = "1.1.10"
+name = "thiserror-impl"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
- "cfg-if",
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
-name = "tinyvec"
-version = "1.13.3"
+name = "toml"
+version = "1.2.1+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
-name = "tracing"
-version = "0.1.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
 dependencies = [
- "pin-project-lite",
- "tracing-core",
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
 ]
 
 [[package]]
-name = "tracing-core"
-version = "0.1.36"
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
- "once_cell",
- "valuable",
+ "serde_core",
 ]
 
 [[package]]
-name = "tracing-log"
-version = "0.2.0"
+name = "toml_parser"
+version = "1.1.5+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
- "log",
- "once_cell",
- "tracing-core",
+ "winnow",
 ]
 
 [[package]]
-name = "tracing-subscriber"
-version = "0.3.23"
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
-dependencies = [
- "matchers",
- "nu-ansi-term",
- "once_cell",
- "regex-automata",
- "sharded-slab",
- "smallvec",
- "thread_local",
- "tracing",
- "tracing-core",
- "tracing-log",
-]
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "unicode-ident"
@@ -1020,47 +802,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "unicode-normalization"
-version = "0.1.26"
+name = "utf8parse"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
-dependencies = [
- "tinyvec",
-]
-
-[[package]]
-name = "unicode-script"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
-
-[[package]]
-name = "unicode-security"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a23f3d0a5f302dbfdc8c5303c943c325e67cb478611bf1f44fb4c1520c64eb7"
-dependencies = [
- "unicode-normalization",
- "unicode-script",
-]
-
-[[package]]
-name = "unicode-width"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "valuable"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "version_check"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "wasmtime-internal-core"
@@ -1084,79 +829,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "wide"
-version = "0.7.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
-dependencies = [
- "bytemuck",
- "safe_arch",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "803590c6856f51d15fa2e9fabe4f4703122c8737f72ef2741b4ac09d4c2192f5"
-dependencies = [
- "windows-implement",
- "windows-interface",
- "windows-link 0.100.0",
- "windows-result",
- "windows-strings",
-]
-
-[[package]]
-name = "windows-implement"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bc1bc82e5a1b1a4d7255861b07881a0407b552f50a4d8543c0c7276fa96f6e8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "windows-interface"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-link"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
-
-[[package]]
-name = "windows-result"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
-dependencies = [
- "windows-link 0.100.0",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
-dependencies = [
- "windows-link 0.100.0",
-]
 
 [[package]]
 name = "windows-sys"
@@ -1173,7 +849,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -1241,509 +917,206 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
-name = "zed-alloc-count"
-version = "0.0.0"
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
 dependencies = [
- "libc",
- "windows-sys 0.61.2",
+ "anyhow",
+ "clap",
+ "serde",
+ "toml",
 ]
 
 [[package]]
-name = "zed-benches"
-version = "0.0.0"
+name = "zed-benchkit"
+version = "0.1.0"
 dependencies = [
- "log",
- "num-bigint",
- "num-integer",
- "object 0.40.0",
- "rustc-hash",
- "target-lexicon",
- "zed-alloc-count",
- "zed-corpus-ref",
+ "perf-event2",
+ "thiserror",
+]
+
+[[package]]
+name = "zed-check"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "zed-diag",
+ "zed-domains",
+ "zed-hash",
+ "zed-intern",
  "zed-kernel",
- "zed-meter-settings",
- "zed-numtheory",
- "zed-tests",
- "zedc",
- "zedc-preimage",
- "zedc-presburger",
- "zedc-solvers",
+ "zed-num",
+ "zed-span",
+ "zed-syntax",
+ "zed-types",
 ]
 
 [[package]]
-name = "zed-bignum"
-version = "0.0.0"
+name = "zed-codegen"
+version = "0.1.0"
 dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
- "zed-alloc-count",
- "zed-collections",
- "zed-hash",
- "zed-numtheory",
- "zed-testkit",
-]
-
-[[package]]
-name = "zed-bignum-small"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
- "zed-collections",
- "zed-numtheory",
-]
-
-[[package]]
-name = "zed-cert"
-version = "0.0.0"
-
-[[package]]
-name = "zed-clif"
-version = "0.0.0"
-dependencies = [
- "cranelift-codegen",
- "cranelift-module",
- "cranelift-native",
- "cranelift-reader",
- "foldhash",
- "hashbrown 0.17.1",
- "indexmap",
- "log",
- "rustc-hash",
- "target-lexicon",
- "zed-alloc-count",
- "zed-testkit",
-]
-
-[[package]]
-name = "zed-collections"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "num-integer",
- "zed-alloc-count",
- "zed-hash",
- "zed-numtheory",
- "zed-testkit",
-]
-
-[[package]]
-name = "zed-corpus-ref"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "zed-graph"
-version = "0.0.0"
-dependencies = [
- "zed-alloc-count",
- "zed-hash",
- "zed-testkit",
-]
-
-[[package]]
-name = "zed-hash"
-version = "0.0.0"
-
-[[package]]
-name = "zed-kernel"
-version = "0.0.0"
-dependencies = [
- "foldhash",
- "hashbrown 0.17.1",
- "imbl",
- "num-bigint",
- "num-integer",
- "num-traits",
- "smallvec",
- "zed-alloc-count",
- "zed-bignum",
- "zed-bignum-small",
- "zed-collections",
- "zed-graph",
- "zed-hash",
- "zed-numtheory",
- "zed-testkit",
-]
-
-[[package]]
-name = "zed-meter-settings"
-version = "0.0.0"
-dependencies = [
- "libc",
- "zed-alloc-count",
-]
-
-[[package]]
-name = "zed-native"
-version = "0.0.0"
-dependencies = [
- "blake3",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
- "gimli",
- "libc",
- "log",
- "object 0.40.0",
- "perf-event2",
- "rustc-hash",
- "rustix",
- "target-lexicon",
- "zed-alloc-count",
- "zed-collections",
- "zed-graph",
- "zed-hash",
- "zed-kernel",
- "zed-native",
- "zed-rt",
- "zedc",
- "zedc-lattice",
- "zedc-presburger",
+ "object",
+ "thiserror",
+ "zed-zir",
 ]
 
 [[package]]
-name = "zed-numtheory"
-version = "0.0.0"
+name = "zed-diag"
+version = "0.1.0"
+dependencies = [
+ "zed-span",
+]
+
+[[package]]
+name = "zed-domains"
+version = "0.1.0"
+dependencies = [
+ "zed-num",
+]
+
+[[package]]
+name = "zed-driver"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "zed-codegen",
+ "zed-diag",
+ "zed-hash",
+ "zed-intern",
+ "zed-opt",
+ "zed-span",
+ "zed-syntax",
+ "zed-verify",
+ "zed-zir",
+]
+
+[[package]]
+name = "zed-hash"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rustc-hash",
+]
+
+[[package]]
+name = "zed-intern"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.17.1",
+ "rustc-hash",
+ "zed-benchkit",
+]
+
+[[package]]
+name = "zed-kernel"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "zed-intern",
+ "zed-num",
+]
+
+[[package]]
+name = "zed-num"
+version = "0.1.0"
 dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
- "zed-alloc-count",
+ "thiserror",
+]
+
+[[package]]
+name = "zed-opt"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
  "zed-hash",
- "zed-testkit",
+ "zed-zir",
+]
+
+[[package]]
+name = "zed-resolve"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "zed-hash",
+ "zed-intern",
 ]
 
 [[package]]
 name = "zed-rt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
- "libc",
- "loom",
- "psm",
- "smallvec",
- "zed-alloc-count",
- "zed-kernel",
- "zed-rt",
- "zed-testkit",
+ "thiserror",
 ]
 
 [[package]]
-name = "zed-testkit"
-version = "0.0.0"
+name = "zed-span"
+version = "0.1.0"
+
+[[package]]
+name = "zed-stage"
+version = "0.1.0"
 dependencies = [
- "perf-event2",
- "rustix",
- "stacker",
- "zed-alloc-count",
+ "thiserror",
+ "zed-zir",
+]
+
+[[package]]
+name = "zed-syntax"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "zed-intern",
+ "zed-span",
+]
+
+[[package]]
+name = "zed-types"
+version = "0.1.0"
+dependencies = [
+ "zed-domains",
  "zed-hash",
- "zed-meter-settings",
+ "zed-intern",
+ "zed-num",
 ]
 
 [[package]]
-name = "zed-tests"
-version = "0.0.0"
+name = "zed-verify"
+version = "0.1.0"
 dependencies = [
- "blake3",
- "cranelift-codegen",
- "cranelift-reader",
- "insta",
- "log",
- "num-bigint",
- "num-integer",
- "num-traits",
- "object 0.40.0",
- "perf-event2",
- "rustc-hash",
- "rustix",
- "target-lexicon",
- "unicode-normalization",
- "zed-alloc-count",
- "zed-bignum",
- "zed-collections",
- "zed-corpus-ref",
- "zed-graph",
+ "thiserror",
  "zed-hash",
- "zed-kernel",
- "zed-meter-settings",
- "zed-native",
- "zed-numtheory",
- "zed-rt",
- "zed-testkit",
- "zed-tools",
- "zedc",
- "zedc-int",
- "zedc-lattice",
- "zedc-presburger",
+ "zed-zir",
 ]
 
 [[package]]
-name = "zed-tools"
-version = "0.0.0"
+name = "zed-zir"
+version = "0.1.0"
 dependencies = [
- "zed-collections",
- "zed-graph",
- "zedc",
- "zedc-presburger",
+ "thiserror",
+ "zed-hash",
 ]
 
 [[package]]
 name = "zedc"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
- "blake3",
- "rustix",
- "zed-alloc-count",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zed-numtheory",
- "zedc",
- "zedc-base",
- "zedc-check",
- "zedc-elab",
- "zedc-int",
- "zedc-lattice",
- "zedc-preimage",
- "zedc-presburger",
- "zedc-resolve",
- "zedc-solvers",
- "zedc-stage",
- "zedc-syntax",
- "zedc-zir",
-]
-
-[[package]]
-name = "zedc-affine"
-version = "0.0.0"
-dependencies = [
- "imbl",
- "zed-collections",
- "zed-graph",
- "zed-numtheory",
- "zed-testkit",
- "zedc-int",
-]
-
-[[package]]
-name = "zedc-base"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "unicode-normalization",
- "unicode-width",
- "zed-kernel",
-]
-
-[[package]]
-name = "zedc-check"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "imbl",
- "num-bigint",
- "num-integer",
- "num-traits",
- "zed-alloc-count",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zed-numtheory",
- "zed-testkit",
- "zedc-base",
- "zedc-check",
- "zedc-int",
- "zedc-lattice",
- "zedc-preimage",
- "zedc-presburger",
- "zedc-resolve",
- "zedc-solvers",
- "zedc-syntax",
- "zedc-types",
-]
-
-[[package]]
-name = "zedc-elab"
-version = "0.0.0"
-dependencies = [
- "zed-collections",
- "zed-kernel",
- "zedc-base",
- "zedc-check",
- "zedc-preimage",
- "zedc-presburger",
- "zedc-resolve",
- "zedc-solvers",
- "zedc-stage",
- "zedc-syntax",
- "zedc-types",
-]
-
-[[package]]
-name = "zedc-int"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
- "zed-bignum",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zed-numtheory",
- "zed-testkit",
-]
-
-[[package]]
-name = "zedc-lattice"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "num-traits",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zed-numtheory",
- "zed-testkit",
- "zedc-affine",
- "zedc-base",
- "zedc-int",
- "zedc-syntax",
-]
-
-[[package]]
-name = "zedc-preimage"
-version = "0.0.0"
-dependencies = [
- "imbl",
- "num-bigint",
- "zed-alloc-count",
- "zed-collections",
- "zed-graph",
- "zed-hash",
- "zed-kernel",
- "zed-numtheory",
- "zed-testkit",
- "zedc-affine",
- "zedc-int",
- "zedc-lattice",
- "zedc-preimage",
- "zedc-presburger",
- "zedc-solvers",
- "zedc-stage",
-]
-
-[[package]]
-name = "zedc-presburger"
-version = "0.0.0"
-dependencies = [
- "imbl",
- "num-bigint",
- "num-traits",
- "zed-alloc-count",
- "zed-collections",
- "zed-graph",
- "zed-hash",
- "zed-kernel",
- "zed-numtheory",
- "zed-testkit",
- "zedc-affine",
- "zedc-int",
- "zedc-lattice",
- "zedc-presburger",
- "zedc-solvers",
-]
-
-[[package]]
-name = "zedc-resolve"
-version = "0.0.0"
-dependencies = [
- "imbl",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zedc-base",
- "zedc-syntax",
-]
-
-[[package]]
-name = "zedc-solvers"
-version = "0.0.0"
-dependencies = [
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zed-testkit",
- "zedc-affine",
- "zedc-int",
- "zedc-solvers",
-]
-
-[[package]]
-name = "zedc-stage"
-version = "0.0.0"
-dependencies = [
- "hashbrown 0.17.1",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zedc-base",
- "zedc-syntax",
-]
-
-[[package]]
-name = "zedc-syntax"
-version = "0.0.0"
-dependencies = [
- "any_ascii",
- "num-bigint",
- "unicode-normalization",
- "unicode-script",
- "unicode-security",
- "unicode-width",
- "zed-collections",
- "zed-kernel",
- "zed-testkit",
- "zedc-base",
-]
-
-[[package]]
-name = "zedc-types"
-version = "0.0.0"
-dependencies = [
- "imbl",
- "zed-alloc-count",
- "zed-collections",
- "zed-graph",
- "zed-hash",
- "zed-kernel",
- "zed-numtheory",
- "zed-testkit",
- "zedc-base",
- "zedc-syntax",
- "zedc-types",
-]
-
-[[package]]
-name = "zedc-zir"
-version = "0.0.0"
-dependencies = [
- "imbl",
- "num-bigint",
- "zed-collections",
- "zed-graph",
- "zed-kernel",
- "zedc-base",
- "zedc-int",
- "zedc-lattice",
- "zedc-syntax",
+ "anyhow",
+ "clap",
+ "zed-diag",
+ "zed-driver",
+ "zed-span",
 ]
