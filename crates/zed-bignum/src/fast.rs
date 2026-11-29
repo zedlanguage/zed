@@ -1857,10 +1857,10 @@ fn dense_cost(a: usize, b: usize) -> f64 {
 
 /// The cost [`mul`] is estimated to take on dense factors of `a` and `b` 64-bit words, in the
 /// units of `TRANSFORM_COST` (one word product), for the method [`mul`] takes: at or below
-/// [`NUM_BIGINT_ROWS`] words num-bigint's rows, `ROW_WORD s l + NUM_BIGINT_ROW s` for `s <= l`;
-/// up to `MUL_LEAF` [`karatsuba_mul`] ([`karatsuba_cost`]); above it the less of `toom_cost`
+/// `NUM_BIGINT_ROWS` words num-bigint's rows, `ROW_WORD s l + NUM_BIGINT_ROW s` for `s <= l`;
+/// up to `MUL_LEAF` `karatsuba_mul` (`karatsuba_cost`); above it the less of `toom_cost`
 /// and the transforms' `transform_plan`, as `mul_method` chooses. The fixed cost of a call of
-/// num-bigint's rows is left out ([`ROW_WORD`]). Rows over nonzero words are not counted, so a
+/// num-bigint's rows is left out (`ROW_WORD`). Rows over nonzero words are not counted, so a
 /// factor with many zero words costs less than this. Infinite when the product's words do not
 /// fit in a `usize` with room to round up.
 pub fn mul_cost(a: usize, b: usize) -> f64 {
