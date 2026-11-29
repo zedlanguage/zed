@@ -1115,7 +1115,12 @@ dependencies = [
 name = "zed-types"
 version = "0.1.0"
 dependencies = [
+ "hashbrown 0.17.1",
+ "rustc-hash",
+ "thiserror",
+ "zed-benchkit",
  "zed-domains",
+ "zed-ds",
  "zed-hash",
  "zed-intern",
  "zed-num",

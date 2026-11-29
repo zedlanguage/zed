@@ -1,6 +1,6 @@
 [package]
 name = "zed-types"
-description = "Arena-backed hash-consed set-theoretic types, subtyping, and canonical printing"
+description = "Arena-backed hash-consed set-theoretic types, semantic subtyping, emptiness checking, and canonical printing"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -8,12 +8,17 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+hashbrown.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
 zed-domains.workspace = true
+zed-ds.workspace = true
 zed-hash.workspace = true
 zed-intern.workspace = true
+zed-num.workspace = true
 
 [dev-dependencies]
-zed-num.workspace = true
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,479 @@
+//! Flat owning hash-consed [`TypeArena`], `Copy` [`TypeId`] handle, and
+//! canonical [`TypeNode`] representation.
+//!
+//! Each distinct [`TypeNode`] is stored exactly once in a `zed_ds::Arena` and
+//! deduplicated via `hashbrown::HashTable<TypeId>` with a deterministic
+//! `FxBuildHasher` (zero `.clone()` on interning, zero `Rc`/`Arc`, zero
+//! `thread_local!`).
+
+use std::fmt;
+use std::hash::BuildHasher;
+
+use hashbrown::HashTable;
+use rustc_hash::FxBuildHasher;
+use zed_domains::{
+    Congruence, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
+    IntDomain, Interval,
+};
+use zed_ds::{Arena, Id};
+use zed_intern::SymId;
+use zed_num::Int;
+
+use crate::arena_ops::{build_diff, build_inter, build_union};
+use crate::arena_repr::{classify_type_repr, compute_carriers, compute_full_carriers};
+use crate::carrier::{CarrierMask, ValueRepr};
+use crate::error::TypeRefusal;
+use crate::float_domain::{FloatDomain, FloatKind};
+
+/// Compact `Copy` handle for an interned type inside [`TypeArena`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypeId(pub u32);
+
+impl TypeId {
+    /// Returns the zero-based `usize` arena slot index.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for TypeId {
+    #[inline]
+    fn from_u32(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    fn to_u32(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for TypeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "t{}", self.0)
+    }
+}
+
+/// Structural representation of a canonical set-theoretic type node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TypeNode {
+    /// Bottom type (`never` / empty set `∅`).
+    Never,
+    /// Top type (`any` / universal set).
+    Any,
+    /// Unit type `()`.
+    Unit,
+    /// Full boolean type `bool` (`false | true`).
+    Bool,
+    /// Singleton boolean literal `true` or `false`.
+    BoolLit(bool),
+    /// Non-empty refined integer domain (`Interval × Congruence × FiniteSet`).
+    Int(IntDomain),
+    /// Exact rational type `rat`.
+    Rat,
+    /// Non-empty IEEE 754 `totalOrder` floating-point interval (`f16`/`bf16`/`f32`/`f64`).
+    Float(FloatDomain),
+    /// Immutable UTF-8 string `Utf8String`.
+    Utf8String,
+    /// Immutable byte slice `Bytes`.
+    Bytes,
+    /// Universal atom carrier `#_` (every bare or payload-carrying atom).
+    AnyAtom,
+    /// Bare singleton atom `#tag` (no payload).
+    Atom(SymId),
+    /// Payload-carrying atom `#tag(payload)` (use `payload = arena.any` for `#tag(..)`).
+    AtomPayload {
+        /// Interned atom tag name.
+        tag: SymId,
+        /// Non-empty payload type.
+        payload: TypeId,
+    },
+    /// Fixed-length tuple `(T0, T1, ...)`.
+    Tuple(Box<[TypeId]>),
+    /// First-class function type `(P0, ...) -> R`.
+    Fn {
+        /// Parameter types (contravariant).
+        params: Box<[TypeId]>,
+        /// Return type (covariant).
+        ret: TypeId,
+    },
+    /// Indexed array type `[T]`.
+    Array(TypeId),
+    /// Self-map set type `Set(T)`.
+    Set(TypeId),
+    /// Morphism / map type `K -> V` (exact) or `K ->? V` (partial).
+    Morphism {
+        /// Key domain type.
+        key: TypeId,
+        /// Value codomain type.
+        val: TypeId,
+        /// Whether keys may be absent (`->?`).
+        partial: bool,
+    },
+    /// Canonical set-theoretic union `A | B | ...` (sorted deduplicated `TypeId`s).
+    Union(Box<[TypeId]>),
+    /// Canonical set-theoretic intersection `A & B & ...` (sorted deduplicated `TypeId`s).
+    Inter(Box<[TypeId]>),
+    /// Set-theoretic complement `!T` within `any`.
+    Neg(TypeId),
+    /// Set-theoretic difference `A \ B` (semantically identical to `A & !B`).
+    Diff(TypeId, TypeId),
+}
+
+/// Owning hash-consed arena for all types in a compilation unit or session.
+#[derive(Clone, Debug)]
+pub struct TypeArena {
+    nodes: Arena<TypeId, TypeNode>,
+    carriers: Vec<CarrierMask>,
+    full_carriers: Vec<CarrierMask>,
+    table: HashTable<TypeId>,
+    /// Pre-interned `never` handle.
+    pub never: TypeId,
+    /// Pre-interned `any` handle.
+    pub any: TypeId,
+    /// Pre-interned `()` unit handle.
+    pub unit: TypeId,
+    /// Pre-interned `bool` handle.
+    pub bool_ty: TypeId,
+    /// Pre-interned `true` literal type handle.
+    pub bool_true: TypeId,
+    /// Pre-interned `false` literal type handle.
+    pub bool_false: TypeId,
+    /// Pre-interned unconstrained `int` handle.
+    pub int_ty: TypeId,
+    /// Pre-interned `rat` handle.
+    pub rat_ty: TypeId,
+    /// Pre-interned unconstrained `f16` handle.
+    pub f16_ty: TypeId,
+    /// Pre-interned unconstrained `bf16` handle.
+    pub bf16_ty: TypeId,
+    /// Pre-interned unconstrained `f32` handle.
+    pub f32_ty: TypeId,
+    /// Pre-interned unconstrained `f64` handle.
+    pub f64_ty: TypeId,
+    /// Pre-interned `Utf8String` handle.
+    pub str_ty: TypeId,
+    /// Pre-interned `Bytes` handle.
+    pub bytes_ty: TypeId,
+    /// Pre-interned universal atom `#_` handle.
+    pub any_atom: TypeId,
+}
+
+impl Default for TypeArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypeArena {
+    /// Creates a new type arena pre-populated with all primitive base types.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut arena = Self {
+            nodes: Arena::with_capacity(32),
+            carriers: Vec::with_capacity(32),
+            full_carriers: Vec::with_capacity(32),
+            table: HashTable::with_capacity(32),
+            never: TypeId(0),
+            any: TypeId(0),
+            unit: TypeId(0),
+            bool_ty: TypeId(0),
+            bool_true: TypeId(0),
+            bool_false: TypeId(0),
+            int_ty: TypeId(0),
+            rat_ty: TypeId(0),
+            f16_ty: TypeId(0),
+            bf16_ty: TypeId(0),
+            f32_ty: TypeId(0),
+            f64_ty: TypeId(0),
+            str_ty: TypeId(0),
+            bytes_ty: TypeId(0),
+            any_atom: TypeId(0),
+        };
+        arena.never = arena.intern_raw(TypeNode::Never);
+        arena.any = arena.intern_raw(TypeNode::Any);
+        arena.unit = arena.intern_raw(TypeNode::Unit);
+        arena.bool_ty = arena.intern_raw(TypeNode::Bool);
+        arena.bool_true = arena.intern_raw(TypeNode::BoolLit(true));
+        arena.bool_false = arena.intern_raw(TypeNode::BoolLit(false));
+        arena.int_ty = arena.intern_raw(TypeNode::Int(IntDomain::top()));
+        arena.rat_ty = arena.intern_raw(TypeNode::Rat);
+        arena.f16_ty = arena.intern_raw(TypeNode::Float(FloatDomain::top(FloatKind::F16)));
+        arena.bf16_ty = arena.intern_raw(TypeNode::Float(FloatDomain::top(FloatKind::Bf16)));
+        arena.f32_ty = arena.intern_raw(TypeNode::Float(FloatDomain::top(FloatKind::F32)));
+        arena.f64_ty = arena.intern_raw(TypeNode::Float(FloatDomain::top(FloatKind::F64)));
+        arena.str_ty = arena.intern_raw(TypeNode::Utf8String);
+        arena.bytes_ty = arena.intern_raw(TypeNode::Bytes);
+        arena.any_atom = arena.intern_raw(TypeNode::AnyAtom);
+        arena
+    }
+
+    /// Returns the number of interned type nodes stored in this arena.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` when the arena has no nodes (always `false` after [`Self::new`]).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Borrows the canonical [`TypeNode`] for `id`, or `None` if out of bounds.
+    #[must_use]
+    pub fn get(&self, id: TypeId) -> Option<&TypeNode> {
+        self.nodes.get(id)
+    }
+
+    /// Returns the over-approximated [`CarrierMask`] of values that may inhabit `id` in `O(1)`.
+    #[must_use]
+    pub fn carriers(&self, id: TypeId) -> CarrierMask {
+        self.carriers
+            .get(id.index())
+            .copied()
+            .unwrap_or(CarrierMask::EMPTY)
+    }
+
+    /// Returns the under-approximated [`CarrierMask`] of carriers completely covered by `id` in `O(1)`.
+    #[must_use]
+    pub fn full_carriers(&self, id: TypeId) -> CarrierMask {
+        self.full_carriers
+            .get(id.index())
+            .copied()
+            .unwrap_or(CarrierMask::EMPTY)
+    }
+
+    /// Interns `node`, returning its canonical [`TypeId`] or [`TypeRefusal`] on `u32` overflow.
+    pub fn try_intern(&mut self, node: TypeNode) -> Result<TypeId, TypeRefusal> {
+        match node {
+            TypeNode::Float(fd) if fd.is_empty() => Ok(self.never),
+            TypeNode::AtomPayload { payload, .. } if payload == self.never => Ok(self.never),
+            TypeNode::Tuple(ref elems) if elems.is_empty() => Ok(self.unit),
+            TypeNode::Tuple(ref elems) if elems.contains(&self.never) => Ok(self.never),
+            TypeNode::Neg(inner) => Ok(self.neg(inner)),
+            other => self.try_intern_raw(other),
+        }
+    }
+
+    /// Interns `node`, returning its unique canonical [`TypeId`].
+    pub fn intern(&mut self, node: TypeNode) -> TypeId {
+        self.try_intern(node).unwrap_or(self.never)
+    }
+
+    pub(crate) fn try_intern_raw(&mut self, node: TypeNode) -> Result<TypeId, TypeRefusal> {
+        let hash = FxBuildHasher.hash_one(&node);
+        if let Some(&existing) = self
+            .table
+            .find(hash, |&id| self.nodes.get(id) == Some(&node))
+        {
+            return Ok(existing);
+        }
+        let carriers = compute_carriers(self, &node);
+        let full = compute_full_carriers(self, &node);
+        let id = self.nodes.try_push(node)?;
+        self.carriers.push(carriers);
+        self.full_carriers.push(full);
+        let nodes = &self.nodes;
+        self.table.insert_unique(hash, id, |&existing| {
+            nodes.get(existing).map_or(0, |n| FxBuildHasher.hash_one(n))
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn intern_raw(&mut self, node: TypeNode) -> TypeId {
+        self.try_intern_raw(node).unwrap_or(self.never)
+    }
+
+    /// Interns a refined integer interval (collapsing empty to `never`).
+    pub fn int_interval(&mut self, interval: Interval) -> TypeId {
+        match IntDomain::reduce(interval, Congruence::top(), None) {
+            Some(dom) => self.int_domain(dom),
+            None => self.never,
+        }
+    }
+
+    /// Interns a non-empty [`IntDomain`] (reusing `self.int_ty` when unconstrained).
+    pub fn int_domain(&mut self, domain: IntDomain) -> TypeId {
+        if is_int_top(&domain) {
+            self.int_ty
+        } else {
+            self.intern_raw(TypeNode::Int(domain))
+        }
+    }
+
+    /// Interns an exact singleton integer `{n}`.
+    pub fn int_singleton(&mut self, n: Int) -> TypeId {
+        self.int_domain(IntDomain::singleton(n))
+    }
+
+    /// Interns an exact finite integer set `{v1, v2, ...}` (empty -> `never`).
+    pub fn int_set(&mut self, set: FiniteSet<Int>) -> TypeId {
+        match IntDomain::reduce(Interval::top(), Congruence::top(), Some(set)) {
+            Some(dom) => self.int_domain(dom),
+            None => self.never,
+        }
+    }
+
+    /// Interns a modular congruence `x ≡ residue (mod modulus)` over all integers.
+    pub fn int_congruence(&mut self, cong: Congruence) -> TypeId {
+        match IntDomain::reduce(Interval::top(), cong, None) {
+            Some(dom) => self.int_domain(dom),
+            None => self.never,
+        }
+    }
+
+    /// Returns the singleton boolean literal type `true` or `false`.
+    #[must_use]
+    pub const fn bool_lit(&self, value: bool) -> TypeId {
+        if value {
+            self.bool_true
+        } else {
+            self.bool_false
+        }
+    }
+
+    /// Interns a refined [`FloatDomain`] (collapsing empty to `never`).
+    pub fn float(&mut self, domain: FloatDomain) -> TypeId {
+        if domain.is_empty() {
+            return self.never;
+        }
+        if domain.is_top() {
+            return match domain.kind() {
+                FloatKind::F16 => self.f16_ty,
+                FloatKind::Bf16 => self.bf16_ty,
+                FloatKind::F32 => self.f32_ty,
+                FloatKind::F64 => self.f64_ty,
+            };
+        }
+        self.intern_raw(TypeNode::Float(domain))
+    }
+
+    /// Interns a refined `f16` interval.
+    pub fn f16_interval(&mut self, iv: FloatInterval16) -> TypeId {
+        self.float(FloatDomain::F16(iv))
+    }
+
+    /// Interns a refined `bf16` interval.
+    pub fn bf16_interval(&mut self, iv: FloatIntervalBf16) -> TypeId {
+        self.float(FloatDomain::Bf16(iv))
+    }
+
+    /// Interns a refined `f32` interval.
+    pub fn f32_interval(&mut self, iv: FloatInterval32) -> TypeId {
+        self.float(FloatDomain::F32(iv))
+    }
+
+    /// Interns a refined `f64` interval.
+    pub fn f64_interval(&mut self, iv: FloatInterval64) -> TypeId {
+        self.float(FloatDomain::F64(iv))
+    }
+
+    /// Interns a bare atom singleton `#tag`.
+    pub fn atom(&mut self, tag: SymId) -> TypeId {
+        self.intern_raw(TypeNode::Atom(tag))
+    }
+
+    /// Interns a payload-carrying atom `#tag(payload)` (`never` payload collapses to `never`).
+    pub fn atom_payload(&mut self, tag: SymId, payload: TypeId) -> TypeId {
+        if payload == self.never {
+            self.never
+        } else {
+            self.intern_raw(TypeNode::AtomPayload { tag, payload })
+        }
+    }
+
+    /// Interns `#tag(..)` (an atom `#tag` carrying any payload).
+    pub fn atom_any_payload(&mut self, tag: SymId) -> TypeId {
+        self.intern_raw(TypeNode::AtomPayload {
+            tag,
+            payload: self.any,
+        })
+    }
+
+    /// Interns a tuple `(T0, ...)` (0-tuple collapses to `()`, any `never` element collapses to `never`).
+    pub fn tuple(&mut self, elems: impl IntoIterator<Item = TypeId>) -> TypeId {
+        let items: Box<[TypeId]> = elems.into_iter().collect();
+        if items.is_empty() {
+            return self.unit;
+        }
+        if items.contains(&self.never) {
+            return self.never;
+        }
+        self.intern_raw(TypeNode::Tuple(items))
+    }
+
+    /// Interns a first-class function type `(P0, ...) -> ret`.
+    pub fn func(&mut self, params: impl IntoIterator<Item = TypeId>, ret: TypeId) -> TypeId {
+        let params: Box<[TypeId]> = params.into_iter().collect();
+        self.intern_raw(TypeNode::Fn { params, ret })
+    }
+
+    /// Interns an array type `[elem]`.
+    pub fn array(&mut self, elem: TypeId) -> TypeId {
+        self.intern_raw(TypeNode::Array(elem))
+    }
+
+    /// Interns a set type `Set(elem)`.
+    pub fn set(&mut self, elem: TypeId) -> TypeId {
+        self.intern_raw(TypeNode::Set(elem))
+    }
+
+    /// Interns a morphism type `key -> val` (or `key ->? val` when `partial`).
+    pub fn morphism(&mut self, key: TypeId, val: TypeId, partial: bool) -> TypeId {
+        self.intern_raw(TypeNode::Morphism { key, val, partial })
+    }
+
+    /// Interns canonical complement `!inner` (`!never = any`, `!any = never`, `!!T = T`).
+    pub fn neg(&mut self, inner: TypeId) -> TypeId {
+        if inner == self.never {
+            return self.any;
+        }
+        if inner == self.any {
+            return self.never;
+        }
+        if let Some(TypeNode::Neg(double)) = self.get(inner) {
+            return *double;
+        }
+        self.intern_raw(TypeNode::Neg(inner))
+    }
+
+    /// Interns a canonical set-theoretic union `A | B | ...` in `O(k log k)`.
+    pub fn union(&mut self, members: impl IntoIterator<Item = TypeId>) -> TypeId {
+        build_union(self, members.into_iter().collect())
+    }
+
+    /// Interns a canonical set-theoretic intersection `A & B & ...` in `O(k log k)`.
+    pub fn inter(&mut self, members: impl IntoIterator<Item = TypeId>) -> TypeId {
+        build_inter(self, members.into_iter().collect())
+    }
+
+    /// Interns a canonical set-theoretic difference `lhs \ rhs`.
+    pub fn diff(&mut self, lhs: TypeId, rhs: TypeId) -> TypeId {
+        build_diff(self, lhs, rhs)
+    }
+
+    /// Classifies the low-level memory representation (`UnboxedScalar`, `HeapRc`,
+    /// or `Mixed`) of `id` for Perceus RC and native codegen.
+    #[must_use]
+    pub fn classify_repr(&self, id: TypeId) -> ValueRepr {
+        classify_type_repr(self, id)
+    }
+
+    /// Returns `true` when every inhabitant of `id` is an unboxed scalar (zero RC ops).
+    #[must_use]
+    pub fn is_unboxed_scalar(&self, id: TypeId) -> bool {
+        self.classify_repr(id) == ValueRepr::UnboxedScalar
+    }
+
+    /// Returns `true` when every inhabitant of `id` is a heap RC object.
+    #[must_use]
+    pub fn is_heap_rc(&self, id: TypeId) -> bool {
+        self.classify_repr(id) == ValueRepr::HeapRc
+    }
+}
+
+pub(crate) fn is_int_top(dom: &IntDomain) -> bool {
+    dom.interval().is_top() && dom.congruence().is_top() && dom.finite_set().is_none()
+}

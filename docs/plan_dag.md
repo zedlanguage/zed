@@ -5,7 +5,7 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 3a (R1-04 Set-Theoretic Type Arena & Semantic Subtyping)
+Current wave: Wave 3b (R1-06b Perceus RC Planner + R1-07a Bidirectional Type Checker)
 
 ## How to read it
 
@@ -57,7 +57,7 @@ Current wave: Wave 3a (R1-04 Set-Theoretic Type Arena & Semantic Subtyping)
 | 3 | R1-06a | Done: zed-zir canonical RVSDG nodes/regions, alpha-invariant BLAKE3 content addressing, and structural validator | L | yes | R0-03, R0-04, R0-05, R0-07, R0-08 | `crates/zed-zir` |
 | 4 | R1-02b | Done: zed-domains tractable O(n log n) relational core: difference constraints, UTVPI, and acyclic linear systems with structural refusal | L | yes | R1-02a | `crates/zed-domains` |
 | 4 | R1-05 | Done: zed-resolve lexical scopes, shadowing, unit/import resolution, and acyclic dependency graph | M | no | R0-08, R1-01 | `crates/zed-resolve` |
-| 5 | R1-04 | zed-types set-theoretic type arena, semantic subtyping, emptiness checking, and canonical type printing | L | yes | R0-03, R0-04, R1-02b | `crates/zed-types` |
+| 5 | R1-04 | Done: zed-types set-theoretic type arena, semantic subtyping, emptiness checking, and canonical type printing | L | yes | R0-03, R0-04, R1-02b | `crates/zed-types` |
 | 6 | R1-06b | zed-zir Perceus borrow inference and exact RC insertion/drop memory planner | L | yes | R1-04, R1-06a | `crates/zed-zir` |
 | 6 | R1-07a | zed-check local bidirectional R1 type checker, occurrence narrowing, failure-atom bubbling (else #atom -> d), and verified repairs | L | yes | R1-04, R1-05 | `crates/zed-check` |
 | 7 | R1-07b | zed-check R1 AST-to-ZIR elaboration and kernel oracle translation | M | yes | R1-06b, R1-07a | `crates/zed-check` |
@@ -185,11 +185,12 @@ Current wave: Wave 3a (R1-04 Set-Theoretic Type Arena & Semantic Subtyping)
 | R1-06a | validate | Done: Iterative acyclicity, port arity, and Euler dominance validator | ir | `crates/zed-zir/src/validate.rs`, `crates/zed-zir/src/validate_arity.rs` |
 | R1-06a | hash | Done: Alpha-invariant canonical BLAKE3 content addressing | validate | `crates/zed-zir/src/hash.rs`, `crates/zed-zir/src/hash_region.rs` |
 | R1-06a | pretty | Done: Lossless round-trip S-expression text and binary ZIR codecs | hash | `crates/zed-zir/src/codec_text.rs`, `crates/zed-zir/src/codec_bin.rs`, `crates/zed-zir/src/pretty.rs` |
-| R1-04 | arena | Hash-consed TypeArena, Copy TypeId, and canonical TypeNode | none | `crates/zed-types/src/arena.rs` |
-| R1-04 | dnf | Canonical union, intersection, and complement DNF normalizer | arena | `crates/zed-types/src/dnf.rs` |
-| R1-04 | empty | Exact semantic emptiness decision procedure with domain witnesses | dnf | `crates/zed-types/src/empty.rs` |
-| R1-04 | subtype | Semantic subtyping (A <= B iff A & !B is empty) | empty | `crates/zed-types/src/subtype.rs` |
-| R1-04 | print | Deterministic canonical type formatter and diff renderer | subtype | `crates/zed-types/src/print.rs` |
+| R1-04 | carrier | Done: Wide CarrierMask bitset and scalar/heap RC classification | none | `crates/zed-types/src/carrier.rs` |
+| R1-04 | arena | Done: Hash-consed TypeArena, Copy TypeId, and canonical TypeNode | carrier | `crates/zed-types/src/arena.rs`, `crates/zed-types/src/arena_ops.rs`, `crates/zed-types/src/int_set.rs`, `crates/zed-types/src/float_domain.rs` |
+| R1-04 | dnf | Done: Canonical union, intersection, and complement DNF normalizer | arena | `crates/zed-types/src/dnf.rs`, `crates/zed-types/src/dnf_scalar.rs`, `crates/zed-types/src/dnf_atom.rs`, `crates/zed-types/src/dnf_compound.rs` |
+| R1-04 | empty | Done: Exact semantic emptiness decision procedure with domain witnesses | dnf | `crates/zed-types/src/empty.rs`, `crates/zed-types/src/empty_tuple.rs`, `crates/zed-types/src/empty_coll.rs`, `crates/zed-types/src/empty_fn.rs` |
+| R1-04 | subtype | Done: Semantic subtyping (A <= B iff A & !B is empty) | empty | `crates/zed-types/src/subtype.rs` |
+| R1-04 | print | Done: Deterministic canonical type formatter and diff renderer | subtype | `crates/zed-types/src/print.rs`, `crates/zed-types/src/print_doc.rs` |
 | R1-05 | scope | Done: Model handles, lexical scopes, prelude merging, and O(L) typo index | none | `crates/zed-resolve/src/model.rs`, `crates/zed-resolve/src/scopes.rs`, `crates/zed-resolve/src/suggest.rs` |
 | R1-05 | unit | Done: Unit table, selective imports, capability grants, and visibility exports | scope | `crates/zed-resolve/src/units.rs`, `crates/zed-resolve/src/imports.rs` |
 | R1-05 | dep-graph | Done: Acyclic unit import graph via zed-ds topo_sort and Tarjan SCC | unit | `crates/zed-resolve/src/units.rs` |
