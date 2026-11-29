@@ -1,0 +1,331 @@
+//! Iterative lambda, direct call, UFCS method call, and payload atom constructor
+//! steps for [`crate::infer::check_expr_iter`].
+
+use zed_diag::DiagDoc;
+use zed_intern::SymId;
+use zed_span::Span;
+use zed_syntax::ast::{CallArg, Expr, ExprId, Param};
+use zed_types::{TypeId, TypeNode};
+
+use crate::calls::{CallSite, ResolvedCallArg, expected_call_param_types, resolve_call};
+use crate::diag::E_UNBOUND;
+use crate::env::TypeEnv;
+use crate::infer::{CheckInputs, CheckMode, Step, record};
+use crate::ty_lower::lower_type;
+
+pub(crate) fn step_lambda_and_calls(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    step: Step,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) {
+    match step {
+        Step::EnterLambda {
+            id,
+            params,
+            body,
+            mode,
+        } => enter_lambda(env, inputs, id, &params, body, mode, work),
+        Step::FinishLambda {
+            id,
+            param_tys,
+            mark,
+        } => {
+            let body_ty = vals.pop().unwrap_or(env.arena.never);
+            env.rollback_branch_narrowings(mark);
+            let fn_ty = env.arena.func(param_tys, body_ty);
+            record(env, id, fn_ty, vals);
+        }
+        Step::EnterCall {
+            id,
+            callee,
+            args,
+            span,
+        } => enter_call(inputs, id, callee, args, span, work),
+        Step::AfterCallCallee {
+            id,
+            callee,
+            args,
+            span,
+        } => {
+            let callee_ty = vals.last().copied();
+            after_call_callee(env, inputs, (id, callee, span), &args, callee_ty, work);
+        }
+        Step::EnterMethodCall {
+            id,
+            receiver,
+            method,
+            args,
+            span,
+        } => enter_method_call(inputs, id, receiver, method, args, span, work),
+        Step::AfterMethodRecv {
+            id,
+            method,
+            args,
+            recv_span,
+            span,
+        } => after_method_recv(env, inputs, (id, method, recv_span, span), &args, work),
+        Step::FinishCall {
+            id,
+            callee,
+            callee_name,
+            arg_meta,
+            has_callee_ty,
+            span,
+        } => finish_call(
+            env,
+            inputs,
+            FinishCallState {
+                id,
+                callee,
+                callee_name,
+                arg_meta,
+                has_callee_ty,
+                span,
+            },
+            vals,
+        ),
+        Step::EvalPunArg { name, span } => eval_pun_arg(env, inputs, name, span, vals),
+        _ => {}
+    }
+}
+
+fn eval_pun_arg(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    name: SymId,
+    span: Span,
+    vals: &mut Vec<TypeId>,
+) {
+    let ty = if let Some(def_id) = env.lookup_scope_sym(name) {
+        env.effective_type(def_id).unwrap_or(env.arena.any)
+    } else {
+        let text = inputs.interner.resolve(name).unwrap_or("?");
+        env.push_diag(DiagDoc::error(
+            E_UNBOUND,
+            span,
+            format!("unbound punned argument `{text}`"),
+        ));
+        env.arena.never
+    };
+    vals.push(ty);
+}
+
+fn enter_lambda(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    params: &[Param],
+    body: ExprId,
+    mode: CheckMode,
+    work: &mut Vec<Step>,
+) {
+    let mark = env.begin_tx();
+    let (exp_params, exp_ret) = match mode {
+        CheckMode::Check(exp) => match env.arena.get(exp).cloned() {
+            Some(TypeNode::Fn { params: ep, ret }) => (Some(ep.to_vec()), Some(ret)),
+            _ => (None, None),
+        },
+        CheckMode::Synth => (None, None),
+    };
+    let mut param_tys = Vec::with_capacity(params.len());
+    for (i, p) in params.iter().enumerate() {
+        let pty = match p.ty {
+            Some(tid) => lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+            None => exp_params
+                .as_ref()
+                .and_then(|v| v.get(i).copied())
+                .unwrap_or(env.arena.any),
+        };
+        if let Some(def_id) = env.binder_def(p.name, p.span) {
+            env.set_def_type(def_id, pty);
+            env.bind_scope_sym(p.name, def_id);
+        }
+        param_tys.push(pty);
+    }
+    let body_mode = exp_ret.map_or(CheckMode::Synth, CheckMode::Check);
+    work.push(Step::FinishLambda {
+        id,
+        param_tys,
+        mark,
+    });
+    work.push(Step::EnterExpr {
+        id: body,
+        mode: body_mode,
+    });
+}
+
+fn enter_call(
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    callee: ExprId,
+    args: Vec<CallArg>,
+    span: Span,
+    work: &mut Vec<Step>,
+) {
+    if let Some(Expr::Atom(tag)) = inputs.ast.expr(callee) {
+        let arg_meta = collect_arg_meta(&args);
+        work.push(Step::FinishCall {
+            id,
+            callee: Some(callee),
+            callee_name: *tag,
+            arg_meta,
+            has_callee_ty: false,
+            span,
+        });
+        push_call_arg_steps(&args, None, work);
+    } else {
+        work.push(Step::AfterCallCallee {
+            id,
+            callee,
+            args,
+            span,
+        });
+        work.push(Step::EnterExpr {
+            id: callee,
+            mode: CheckMode::Synth,
+        });
+    }
+}
+
+fn after_call_callee(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    call: (ExprId, ExprId, Span),
+    args: &[CallArg],
+    callee_ty: Option<TypeId>,
+    work: &mut Vec<Step>,
+) {
+    let (id, callee, span) = call;
+    let callee_name = match inputs.ast.expr(callee) {
+        Some(Expr::Name(sym)) => *sym,
+        _ => SymId(0),
+    };
+    let expected_params =
+        expected_call_param_types(env, inputs.resolved, id, callee_ty, args.len());
+    let arg_meta = collect_arg_meta(args);
+    work.push(Step::FinishCall {
+        id,
+        callee: Some(callee),
+        callee_name,
+        arg_meta,
+        has_callee_ty: true,
+        span,
+    });
+    push_call_arg_steps(args, expected_params.as_deref(), work);
+}
+
+struct FinishCallState {
+    id: ExprId,
+    callee: Option<ExprId>,
+    callee_name: SymId,
+    arg_meta: Vec<(Option<SymId>, Span)>,
+    has_callee_ty: bool,
+    span: Span,
+}
+
+fn finish_call(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    st: FinishCallState,
+    vals: &mut Vec<TypeId>,
+) {
+    let start = vals.len().saturating_sub(st.arg_meta.len());
+    let arg_tys: Vec<TypeId> = vals.drain(start..).collect();
+    let callee_ty = if st.has_callee_ty { vals.pop() } else { None };
+    let resolved_args: Vec<ResolvedCallArg> = st
+        .arg_meta
+        .into_iter()
+        .zip(arg_tys)
+        .map(|((label, sp), ty)| ResolvedCallArg {
+            label,
+            ty,
+            span: sp,
+        })
+        .collect();
+    let res = resolve_call(
+        env,
+        inputs.ast,
+        inputs.resolved,
+        inputs.interner,
+        CallSite {
+            call_id: st.id,
+            callee_expr: st.callee,
+            callee_ty,
+            callee_name: st.callee_name,
+            span: st.span,
+        },
+        &resolved_args,
+    );
+    record(env, st.id, res, vals);
+}
+
+fn enter_method_call(
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    receiver: ExprId,
+    method: SymId,
+    args: Vec<CallArg>,
+    span: Span,
+    work: &mut Vec<Step>,
+) {
+    let recv_span = inputs.ast.expr_span(receiver).unwrap_or(span);
+    work.push(Step::AfterMethodRecv {
+        id,
+        method,
+        args,
+        recv_span,
+        span,
+    });
+    work.push(Step::EnterExpr {
+        id: receiver,
+        mode: CheckMode::Synth,
+    });
+}
+
+fn after_method_recv(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    call: (ExprId, SymId, Span, Span),
+    args: &[CallArg],
+    work: &mut Vec<Step>,
+) {
+    let (id, method, recv_span, span) = call;
+    let expected_params = expected_call_param_types(env, inputs.resolved, id, None, args.len());
+    let mut arg_meta = Vec::with_capacity(args.len() + 1);
+    arg_meta.push((None, recv_span));
+    arg_meta.extend(collect_arg_meta(args));
+    work.push(Step::FinishCall {
+        id,
+        callee: None,
+        callee_name: method,
+        arg_meta,
+        has_callee_ty: false,
+        span,
+    });
+    push_call_arg_steps(args, expected_params.as_deref(), work);
+}
+
+fn collect_arg_meta(args: &[CallArg]) -> Vec<(Option<SymId>, Span)> {
+    args.iter()
+        .filter(|a| a.value.is_some() || a.label.is_some())
+        .map(|a| (a.label, a.span))
+        .collect()
+}
+
+fn push_call_arg_steps(args: &[CallArg], expected: Option<&[TypeId]>, work: &mut Vec<Step>) {
+    for (idx, arg) in args.iter().enumerate().rev() {
+        let mode = expected
+            .and_then(|v| v.get(idx).copied())
+            .map_or(CheckMode::Synth, CheckMode::Check);
+        if let Some(e) = arg.value {
+            work.push(Step::EnterExpr { id: e, mode });
+        } else if let Some(name) = arg.label {
+            work.push(Step::EvalPunArg {
+                name,
+                span: arg.span,
+            });
+        }
+    }
+}

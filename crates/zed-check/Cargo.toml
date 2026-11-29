@@ -11,13 +11,18 @@ publish.workspace = true
 thiserror.workspace = true
 zed-diag.workspace = true
 zed-domains.workspace = true
+zed-ds.workspace = true
 zed-hash.workspace = true
 zed-intern.workspace = true
 zed-kernel.workspace = true
 zed-num.workspace = true
+zed-resolve = { path = "../zed-resolve" }
 zed-span.workspace = true
 zed-syntax.workspace = true
 zed-types.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

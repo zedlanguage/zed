@@ -10,6 +10,46 @@ use zed_num::Int;
 
 use crate::ir::RegionId;
 
+/// Runtime representation classification for Perceus RC planning.
+///
+/// Mirrors `zed-types::ValueRepr` without crossing crate layers: unboxed
+/// scalars never emit `Dup`, `Drop`, or `TryReuse` operations, whereas
+/// [`ValueRepr::HeapRc`] and [`ValueRepr::Mixed`] values require exact
+/// reference-count tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ValueRepr {
+    /// Guaranteed unboxed immediate scalar or compile-time token (zero RC).
+    UnboxedScalar,
+    /// Always a heap-allocated reference-counted runtime object.
+    HeapRc,
+    /// Tagged union or unknown representation that may hold a heap object.
+    Mixed,
+}
+
+impl ValueRepr {
+    /// Joins two representation classes across union arms.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::UnboxedScalar, Self::UnboxedScalar) => Self::UnboxedScalar,
+            (Self::HeapRc, Self::HeapRc) => Self::HeapRc,
+            _ => Self::Mixed,
+        }
+    }
+
+    /// Returns `true` when values of this representation never need RC ops.
+    #[must_use]
+    pub const fn is_scalar(self) -> bool {
+        matches!(self, Self::UnboxedScalar)
+    }
+
+    /// Returns `true` when values of this representation require RC tracking.
+    #[must_use]
+    pub const fn needs_rc(self) -> bool {
+        !self.is_scalar()
+    }
+}
+
 /// Static type attached to a ZIR value edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ZirType {
@@ -310,4 +350,101 @@ impl EdgeFact {
         self.fact_addr = Some(addr);
         self
     }
+
+    /// Classifies the runtime representation (`UnboxedScalar`, `HeapRc`, or `Mixed`)
+    /// using this edge's [`ZirType`] and optional [`DomainSummary`].
+    #[must_use]
+    pub fn value_repr(&self) -> ValueRepr {
+        self.ty.value_repr(self.domain.as_ref())
+    }
+
+    /// Returns `true` when values carrying this edge fact require Perceus RC ops.
+    #[must_use]
+    pub fn needs_rc(&self) -> bool {
+        self.value_repr().needs_rc()
+    }
+}
+
+impl ZirType {
+    /// Classifies this type iteratively (zero native recursion) with an optional
+    /// integer [`DomainSummary`] for machine-word unboxing checks.
+    #[must_use]
+    pub fn value_repr(&self, domain: Option<&DomainSummary>) -> ValueRepr {
+        let mut stack: Vec<&Self> = vec![self];
+        let mut acc: Option<ValueRepr> = None;
+
+        while let Some(cur) = stack.pop() {
+            let part = match cur {
+                Self::Unit
+                | Self::Bool
+                | Self::F64
+                | Self::F32
+                | Self::State(_)
+                | Self::Atom(Some(_)) => ValueRepr::UnboxedScalar,
+                Self::Int => {
+                    if domain.is_some_and(int_domain_fits_machine_word) {
+                        ValueRepr::UnboxedScalar
+                    } else {
+                        ValueRepr::Mixed
+                    }
+                }
+                Self::Rat
+                | Self::Str
+                | Self::Bytes
+                | Self::Tuple(_)
+                | Self::Array(_)
+                | Self::Function { .. } => ValueRepr::HeapRc,
+                Self::Unknown | Self::Atom(None) => ValueRepr::Mixed,
+                Self::Union(arms) => {
+                    stack.extend(arms.iter());
+                    continue;
+                }
+            };
+            acc = Some(match acc {
+                None => part,
+                Some(prev) => prev.union(part),
+            });
+            if acc == Some(ValueRepr::Mixed) {
+                return ValueRepr::Mixed;
+            }
+        }
+        acc.unwrap_or(ValueRepr::UnboxedScalar)
+    }
+}
+
+fn int_domain_fits_machine_word(dom: &DomainSummary) -> bool {
+    if dom.is_bottom {
+        return true;
+    }
+    if let Some(interval) = &dom.interval
+        && let (Some(lo), Some(hi)) = (&interval.lo, &interval.hi)
+        && range_fits_machine_word(lo, hi)
+    {
+        return true;
+    }
+    if let Some(cong) = &dom.congruence
+        && cong.modulus.is_zero()
+        && range_fits_machine_word(&cong.rem, &cong.rem)
+    {
+        return true;
+    }
+    if let Some(vals) = &dom.finite_set
+        && !vals.is_empty()
+    {
+        let i64_lo = Int::from(i64::MIN);
+        let i64_hi = Int::from(i64::MAX);
+        let u64_hi = Int::from(u64::MAX);
+        let all_i64 = vals.iter().all(|v| *v >= i64_lo && *v <= i64_hi);
+        let all_u64 = vals.iter().all(|v| !v.is_negative() && *v <= u64_hi);
+        if all_i64 || all_u64 {
+            return true;
+        }
+    }
+    false
+}
+
+fn range_fits_machine_word(lo: &Int, hi: &Int) -> bool {
+    let fits_i64 = *lo >= Int::from(i64::MIN) && *hi <= Int::from(i64::MAX);
+    let fits_u64 = !lo.is_negative() && *hi <= Int::from(u64::MAX);
+    fits_i64 || fits_u64
 }

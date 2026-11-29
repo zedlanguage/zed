@@ -5,7 +5,7 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 3b (R1-06b Perceus RC Planner + R1-07a Bidirectional Type Checker)
+Current wave: Wave 3c (R1-07b Typed AST-to-ZIR Elaboration & Kernel Oracle Bridge)
 
 ## How to read it
 
@@ -58,8 +58,8 @@ Current wave: Wave 3b (R1-06b Perceus RC Planner + R1-07a Bidirectional Type Che
 | 4 | R1-02b | Done: zed-domains tractable O(n log n) relational core: difference constraints, UTVPI, and acyclic linear systems with structural refusal | L | yes | R1-02a | `crates/zed-domains` |
 | 4 | R1-05 | Done: zed-resolve lexical scopes, shadowing, unit/import resolution, and acyclic dependency graph | M | no | R0-08, R1-01 | `crates/zed-resolve` |
 | 5 | R1-04 | Done: zed-types set-theoretic type arena, semantic subtyping, emptiness checking, and canonical type printing | L | yes | R0-03, R0-04, R1-02b | `crates/zed-types` |
-| 6 | R1-06b | zed-zir Perceus borrow inference and exact RC insertion/drop memory planner | L | yes | R1-04, R1-06a | `crates/zed-zir` |
-| 6 | R1-07a | zed-check local bidirectional R1 type checker, occurrence narrowing, failure-atom bubbling (else #atom -> d), and verified repairs | L | yes | R1-04, R1-05 | `crates/zed-check` |
+| 6 | R1-06b | Done: zed-zir Perceus borrow inference and exact RC insertion/drop memory planner | L | yes | R1-04, R1-06a | `crates/zed-zir` |
+| 6 | R1-07a | Done: zed-check local bidirectional R1 type checker, occurrence narrowing, failure-atom bubbling (else #atom -> d), and verified repairs | L | yes | R1-04, R1-05 | `crates/zed-check` |
 | 7 | R1-07b | zed-check R1 AST-to-ZIR elaboration and kernel oracle translation | M | yes | R1-06b, R1-07a | `crates/zed-check` |
 | 8 | R1-08a | zed-codegen SSA Cranelift JIT backend lowering typed ZIR functions and closures to native machine code | L | yes | R1-03b, R1-07b | `crates/zed-codegen` |
 | 9 | R1-08b | zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-08a | `crates/zed-codegen` |
@@ -195,17 +195,17 @@ Current wave: Wave 3b (R1-06b Perceus RC Planner + R1-07a Bidirectional Type Che
 | R1-05 | unit | Done: Unit table, selective imports, capability grants, and visibility exports | scope | `crates/zed-resolve/src/units.rs`, `crates/zed-resolve/src/imports.rs` |
 | R1-05 | dep-graph | Done: Acyclic unit import graph via zed-ds topo_sort and Tarjan SCC | unit | `crates/zed-resolve/src/units.rs` |
 | R1-05 | diag | Done: Iterative AST lookup, UFCS/overload resolution, and diagnostics | dep-graph | `crates/zed-resolve/src/lookup.rs`, `crates/zed-resolve/src/walk.rs`, `crates/zed-resolve/src/walk_aux.rs` |
-| R1-06b | liveness | Backward demand and last-use analysis over ZIR regions | none | `crates/zed-zir/src/liveness.rs` |
-| R1-06b | borrow | Perceus borrowed-vs-owned parameter mode inference | liveness | `crates/zed-zir/src/borrow.rs` |
-| R1-06b | rc-insert | Exact dup/drop insertion and drop specialization | borrow | `crates/zed-zir/src/rc_insert.rs` |
-| R1-06b | mem-verify | Static RC balance and zero-leak verification pass | rc-insert | `crates/zed-zir/src/mem_verify.rs` |
-| R1-07a | env | Type environment, constraint context, and failure-atom sets | none | `crates/zed-check/src/env.rs` |
-| R1-07a | narrow | Occurrence typing and branch refinement narrowing | env | `crates/zed-check/src/narrow.rs` |
-| R1-07a | infer | Local bidirectional expression synthesis and checking | narrow | `crates/zed-check/src/infer.rs` |
-| R1-07a | failure | Failure-atom bubbling (else #atom -> d) and exhaustiveness | infer | `crates/zed-check/src/failure.rs` |
-| R1-07a | repairs | Verified closed repair menu synthesis for type errors | failure | `crates/zed-check/src/repairs.rs` |
+| R1-06b | liveness | Done: Backward demand and last-use analysis over ZIR regions | none | `crates/zed-zir/src/rc_liveness.rs`, `crates/zed-zir/src/facts.rs` |
+| R1-06b | borrow | Done: Perceus borrowed-vs-owned parameter mode inference | liveness | `crates/zed-zir/src/rc_borrow.rs` |
+| R1-06b | rc-insert | Done: Exact dup/drop insertion, alias refinement, and in-place reuse pairing | borrow | `crates/zed-zir/src/rc_insert.rs`, `crates/zed-zir/src/rc_reuse.rs`, `crates/zed-zir/src/rc_alias.rs`, `crates/zed-zir/src/rc_model.rs` |
+| R1-06b | mem-verify | Done: Static RC balance and zero-leak verification pass | rc-insert | `crates/zed-zir/src/rc_verify.rs`, `crates/zed-zir/src/rc_verify_modes.rs` |
+| R1-07a | env | Done: Type environment, dual-trail TrialTx, and AST type lowering | none | `crates/zed-check/src/env.rs`, `crates/zed-check/src/tx.rs`, `crates/zed-check/src/ty_lower.rs` |
+| R1-07a | narrow | Done: Occurrence typing, preimage refinement, and forward domain ops | env | `crates/zed-check/src/narrow.rs`, `crates/zed-check/src/ops.rs` |
+| R1-07a | infer | Done: Iterative bidirectional synthesis, checking, and overload/UFCS calls | narrow | `crates/zed-check/src/infer.rs`, `crates/zed-check/src/calls.rs`, `crates/zed-check/src/infer_decl.rs` |
+| R1-07a | failure | Done: Failure-atom bubbling (else #atom -> d) and exhaustiveness | infer | `crates/zed-check/src/failure.rs`, `crates/zed-check/src/infer_else.rs` |
+| R1-07a | repairs | Done: TyDoc diagnostics and verified closed repair menus | failure | `crates/zed-check/src/repairs.rs`, `crates/zed-check/src/diag.rs` |
 | R1-07b | lower-expr | Typed expression and pattern elaboration into RVSDG ZIR | none | `crates/zed-check/src/lower_expr.rs` |
-| R1-07b | lower-closure | Lambda capture conversion and closure allocation lowering | lower-expr | `crates/zed-check/src/lower_closure.rs` |
+| R1-07b | lower-closure | Minimal free-variable closure conversion holding per-object refcounts (no full-env capture) | lower-expr | `crates/zed-check/src/lower_closure.rs` |
 | R1-07b | kernel-bridge | Direct typed AST to zed-kernel TermArena oracle translator | none | `crates/zed-check/src/kernel_bridge.rs` |
 | R1-07b | elab-check | Elaboration structural validation and parity harness | lower-closure, kernel-bridge | `crates/zed-check/src/elab_check.rs` |
 | R1-08a | abi-map | Zed 16-byte Word and zed_rt_* runtime symbol declarations | none | `crates/zed-codegen/src/abi_map.rs` |

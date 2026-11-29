@@ -1,0 +1,251 @@
+//! Undo-log transactional checkpointing ([`TrialTx`], [`TxMark`]) for
+//! speculative branch narrowings and overload trials.
+//!
+//! Reversible mutations are split across two flat trails:
+//! - `narrow_entries`: branch-local narrowing & lexical scope edits
+//!   (`NarrowedType`, `ScalarDom`, `UnreachableFlag`, `ScopeSym`), reverted in
+//!   strict `O(edits_in_branch)` by [`TrialTx::rollback_narrowings`] without
+//!   touching expression or call tables.
+//! - `spec_entries`: full-state edits (`DefType`, `ExprType`, `SelectedCall`),
+//!   reverted in `O(edits_in_tx)` by [`TrialTx::rollback`].
+//!
+//! Zero environment cloning, zero quadratic re-pushing on deeply nested blocks.
+
+use zed_domains::ScalarDomain;
+use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
+use zed_intern::SymId;
+use zed_resolve::DefId;
+use zed_types::TypeId;
+
+/// Snapshot handle returned by [`TrialTx::begin`] and consumed by
+/// [`TrialTx::commit`], [`TrialTx::rollback`], or [`TrialTx::rollback_narrowings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxMark {
+    narrow_len: usize,
+    spec_len: usize,
+    diag_len: usize,
+    depth_before: u32,
+}
+
+impl TxMark {
+    /// Returns the number of diagnostics recorded prior to this checkpoint.
+    #[must_use]
+    pub const fn diag_len(self) -> usize {
+        self.diag_len
+    }
+
+    /// Returns the transaction nesting depth prior to this checkpoint.
+    #[must_use]
+    pub const fn depth_before(self) -> u32 {
+        self.depth_before
+    }
+}
+
+/// Single reversible mutation recorded in [`TrialTx`].
+#[derive(Clone, Debug)]
+pub enum UndoEntry {
+    /// Restores `def_types[def]` to `prev`.
+    DefType {
+        /// Definition whose base type changed.
+        def: DefId,
+        /// Previous entry (`None` if previously absent).
+        prev: Option<TypeId>,
+    },
+    /// Restores `narrowed[def]` to `prev`.
+    NarrowedType {
+        /// Definition whose branch-narrowed type changed.
+        def: DefId,
+        /// Previous narrowed override (`None` if previously absent).
+        prev: Option<TypeId>,
+    },
+    /// Restores `domains[def]` to `prev`.
+    ScalarDom {
+        /// Definition whose active scalar refinement changed.
+        def: DefId,
+        /// Previous domain (`None` if previously absent).
+        prev: Option<ScalarDomain>,
+    },
+    /// Restores `expr_types[expr]` to `prev`.
+    ExprType {
+        /// Raw `ExprId.0` index whose synthesized type changed.
+        expr: u32,
+        /// Previous expression type (`None` if previously absent).
+        prev: Option<TypeId>,
+    },
+    /// Restores `selected_calls[expr]` to `prev`.
+    SelectedCall {
+        /// Raw `ExprId.0` index whose resolved callee changed.
+        expr: u32,
+        /// Previous selected target (`None` if previously absent).
+        prev: Option<DefId>,
+    },
+    /// Restores `unreachable_branch` flag to `prev`.
+    UnreachableFlag {
+        /// Previous branch reachability flag.
+        prev: bool,
+    },
+    /// Restores `scope_syms[sym]` to `prev`.
+    ScopeSym {
+        /// Interned symbol whose lexical binding changed.
+        sym: SymId,
+        /// Previous visible [`DefId`] (`None` if previously unbound).
+        prev: Option<DefId>,
+    },
+}
+
+/// Mutable state tables governed by [`TrialTx`] rollback.
+pub struct TxTables<'a> {
+    /// Base definition types.
+    pub def_types: &'a mut DenseMap<DefId, TypeId>,
+    /// Active occurrence-narrowed overrides.
+    pub narrowed: &'a mut DenseMap<DefId, TypeId>,
+    /// Active scalar refinement domains.
+    pub domains: &'a mut DenseMap<DefId, ScalarDomain>,
+    /// Synthesized expression types keyed by `ExprId.0`.
+    pub expr_types: &'a mut DenseMap<u32, TypeId>,
+    /// Selected overload/UFCS targets keyed by `ExprId.0`.
+    pub selected_calls: &'a mut DenseMap<u32, DefId>,
+    /// Active lexical `SymId -> DefId` bindings (for punned call arguments).
+    pub scope_syms: &'a mut FastHashMap<SymId, DefId>,
+    /// Whether the current narrowed branch is statically unreachable (`never`).
+    pub unreachable: &'a mut bool,
+}
+
+/// Flat dual-trail undo transaction log supporting arbitrary nesting in `O(edits)`.
+#[derive(Clone, Debug, Default)]
+pub struct TrialTx {
+    narrow_entries: Vec<UndoEntry>,
+    spec_entries: Vec<UndoEntry>,
+    depth: u32,
+}
+
+impl TrialTx {
+    /// Creates an empty transaction log at nesting depth `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            narrow_entries: Vec::new(),
+            spec_entries: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Returns `true` when at least one transaction or speculative scope is active.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Returns the current nesting depth (`0` outside any transaction).
+    #[must_use]
+    pub const fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Returns the total number of queued undo entries across active transactions.
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.narrow_entries.len() + self.spec_entries.len()
+    }
+
+    /// Opens a new checkpoint capturing `diag_len`.
+    #[must_use]
+    pub fn begin(&mut self, diag_len: usize) -> TxMark {
+        let mark = TxMark {
+            narrow_len: self.narrow_entries.len(),
+            spec_len: self.spec_entries.len(),
+            diag_len,
+            depth_before: self.depth,
+        };
+        self.depth = self.depth.saturating_add(1);
+        mark
+    }
+
+    /// Records a single reversible undo entry if a transaction is currently active.
+    #[inline]
+    pub fn record(&mut self, entry: UndoEntry) {
+        if self.depth == 0 {
+            return;
+        }
+        match entry {
+            UndoEntry::NarrowedType { .. }
+            | UndoEntry::ScalarDom { .. }
+            | UndoEntry::UnreachableFlag { .. }
+            | UndoEntry::ScopeSym { .. } => self.narrow_entries.push(entry),
+            other => self.spec_entries.push(other),
+        }
+    }
+
+    /// Commits changes since `mark` into the enclosing transaction (or drops the
+    /// trails when returning to top-level depth `0`).
+    pub fn commit(&mut self, mark: TxMark) {
+        self.depth = mark.depth_before;
+        if self.depth == 0 {
+            self.narrow_entries.clear();
+            self.spec_entries.clear();
+        }
+    }
+
+    /// Reverts every mutation recorded since `mark` in exact LIFO order and
+    /// returns the diagnostic length to truncate back to.
+    pub fn rollback(&mut self, mark: TxMark, tables: &mut TxTables<'_>) -> usize {
+        while self.narrow_entries.len() > mark.narrow_len {
+            if let Some(entry) = self.narrow_entries.pop() {
+                apply_undo(entry, tables);
+            }
+        }
+        while self.spec_entries.len() > mark.spec_len {
+            if let Some(entry) = self.spec_entries.pop() {
+                apply_undo(entry, tables);
+            }
+        }
+        self.depth = mark.depth_before;
+        mark.diag_len
+    }
+
+    /// Reverts ONLY branch-local occurrence narrowings and lexical scope bindings
+    /// recorded since `mark` in strict `O(narrowings_in_branch)`, leaving
+    /// `expr_types`, `selected_calls`, `def_types`, and diagnostics untouched.
+    pub fn rollback_narrowings(&mut self, mark: TxMark, tables: &mut TxTables<'_>) {
+        while self.narrow_entries.len() > mark.narrow_len {
+            if let Some(entry) = self.narrow_entries.pop() {
+                apply_undo(entry, tables);
+            }
+        }
+        self.depth = mark.depth_before;
+        if self.depth == 0 {
+            self.spec_entries.clear();
+        }
+    }
+}
+
+fn apply_undo(entry: UndoEntry, tables: &mut TxTables<'_>) {
+    match entry {
+        UndoEntry::DefType { def, prev } => restore_dense(tables.def_types, def, prev),
+        UndoEntry::NarrowedType { def, prev } => restore_dense(tables.narrowed, def, prev),
+        UndoEntry::ScalarDom { def, prev } => restore_dense(tables.domains, def, prev),
+        UndoEntry::ExprType { expr, prev } => restore_dense(tables.expr_types, expr, prev),
+        UndoEntry::SelectedCall { expr, prev } => restore_dense(tables.selected_calls, expr, prev),
+        UndoEntry::UnreachableFlag { prev } => *tables.unreachable = prev,
+        UndoEntry::ScopeSym { sym, prev } => match prev {
+            Some(d) => {
+                tables.scope_syms.insert(sym, d);
+            }
+            None => {
+                tables.scope_syms.remove(&sym);
+            }
+        },
+    }
+}
+
+fn restore_dense<K: zed_ds::Id, V>(map: &mut DenseMap<K, V>, key: K, prev: Option<V>) {
+    match prev {
+        Some(v) => {
+            let _ = map.insert(key, v);
+        }
+        None => {
+            let _ = map.remove(key);
+        }
+    }
+}

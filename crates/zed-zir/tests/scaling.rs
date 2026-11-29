@@ -15,9 +15,10 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    AliasClass, ConstVal, CostHint, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec,
-    PrimOp, Purity, RegionKind, ZirError, ZirModule, ZirType, alpha_hash_module, decode_binary,
-    decode_text, encode_binary, encode_text, validate_module,
+    AliasClass, ApplyTarget, ConstVal, CostHint, DomainSummary, EdgeFact, IntInterval,
+    ModuleBuilder, ParamSpec, PrimOp, Purity, RegionKind, ZirError, ZirModule, ZirType,
+    alpha_hash_module, decode_binary, decode_text, encode_binary, encode_text, plan_module_rc,
+    validate_module, verify_rc_balance,
 };
 
 #[global_allocator]
@@ -219,5 +220,183 @@ fn zir_scaling_suite() -> TestRes {
         },
     )?;
     assert_preferred(&rep_bin);
+
+    let rep_rc_chain = check_scaling(
+        "zir_rc_plan_straight_line_chain",
+        500,
+        3,
+        build_rc_reuse_chain,
+        |module| {
+            let res = plan_module_rc(module);
+            assert!(res.is_ok());
+            if let Ok(plan) = res {
+                assert!(verify_rc_balance(module, &plan).is_ok());
+                black_box(plan.op_counts());
+            }
+        },
+    )?;
+    assert_preferred(&rep_rc_chain);
+
+    let rep_rc_gamma = check_scaling(
+        "zir_rc_plan_wide_gamma_dag",
+        400,
+        3,
+        build_rc_wide_gamma_dag,
+        |module| {
+            let res = plan_module_rc(module);
+            assert!(res.is_ok());
+            if let Ok(plan) = res {
+                assert!(verify_rc_balance(module, &plan).is_ok());
+                black_box(plan.op_counts());
+            }
+        },
+    )?;
+    assert_preferred(&rep_rc_gamma);
+
+    let rep_rc_calls = check_scaling(
+        "zir_rc_plan_apply_call_graph",
+        400,
+        3,
+        build_rc_apply_call_graph,
+        |module| {
+            let res = plan_module_rc(module);
+            assert!(res.is_ok());
+            if let Ok(plan) = res {
+                assert!(verify_rc_balance(module, &plan).is_ok());
+                black_box(plan.op_counts());
+            }
+        },
+    )?;
+    assert_preferred(&rep_rc_calls);
     Ok(())
+}
+
+fn build_rc_reuse_chain_res(n: usize) -> Result<ZirModule, ZirError> {
+    let mut interner = Interner::new();
+    let f_main = interner.intern("rc_chain");
+    let syn = Span::synthetic();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let pair_f = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Str, ZirType::Str]));
+
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, params) =
+        b.begin_function(f_main, &[ParamSpec::new(pair_f.clone())], true, syn)?;
+    b.set_entry(fid);
+
+    let mut cur = params[0];
+    for _ in 0..n {
+        let (_, a) = b.emit_prim(r0, PrimOp::TupleGet(0), &[cur], str_f.clone(), syn)?;
+        let (_, c) = b.emit_prim(r0, PrimOp::TupleGet(1), &[cur], str_f.clone(), syn)?;
+        let (_, next) = b.emit_prim(r0, PrimOp::TupleMake, &[c, a], pair_f.clone(), syn)?;
+        cur = next;
+    }
+    b.set_region_results(r0, &[cur])?;
+    Ok(b.finish())
+}
+
+fn build_rc_reuse_chain(n: usize) -> ZirModule {
+    let res = build_rc_reuse_chain_res(n);
+    assert!(res.is_ok());
+    res.unwrap_or_else(|_| ZirModule::new())
+}
+
+fn build_rc_wide_gamma_dag_res(n: usize) -> Result<ZirModule, ZirError> {
+    let mut interner = Interner::new();
+    let f_main = interner.intern("rc_gamma");
+    let syn = Span::synthetic();
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let str_f = EdgeFact::typed(ZirType::Str);
+
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, params) = b.begin_function(
+        f_main,
+        &[
+            ParamSpec::new(bool_f.clone()),
+            ParamSpec::new(str_f.clone()),
+        ],
+        true,
+        syn,
+    )?;
+    b.set_entry(fid);
+
+    let mut acc = params[1];
+    for step in 0..n {
+        let (br0, bp0) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(str_f.clone())])?;
+        b.set_region_results(br0, &[bp0[0]])?;
+
+        let (br1, _bp1) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(str_f.clone())])?;
+        let (_, alt) = b.emit_const(br1, ConstVal::Str(format!("s{step}")), str_f.clone(), syn)?;
+        b.set_region_results(br1, &[alt])?;
+
+        let (_, gam) = b.emit_gamma(
+            r0,
+            params[0],
+            &[acc],
+            &[br0, br1],
+            std::slice::from_ref(&str_f),
+            syn,
+        )?;
+        acc = gam[0];
+    }
+    b.set_region_results(r0, &[acc])?;
+    Ok(b.finish())
+}
+
+fn build_rc_wide_gamma_dag(n: usize) -> ZirModule {
+    let res = build_rc_wide_gamma_dag_res(n);
+    assert!(res.is_ok());
+    res.unwrap_or_else(|_| ZirModule::new())
+}
+
+fn build_rc_apply_call_graph_res(n: usize) -> Result<ZirModule, ZirError> {
+    let mut interner = Interner::new();
+    let syn = Span::synthetic();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+
+    let mut b = ModuleBuilder::new();
+    let leaf_name = interner.intern("leaf");
+    let (mut prev_fid, r_leaf, p_leaf) = b.begin_function(
+        leaf_name,
+        &[ParamSpec::new(str_f.clone()), ParamSpec::new(str_f.clone())],
+        false,
+        syn,
+    )?;
+    let (_, _cmp) = b.emit_prim(
+        r_leaf,
+        PrimOp::Eq,
+        &[p_leaf[1], p_leaf[1]],
+        bool_f.clone(),
+        syn,
+    )?;
+    b.set_region_results(r_leaf, &[p_leaf[0]])?;
+
+    for idx in 1..n {
+        let fname = interner.intern(&format!("fn_{idx}"));
+        let (fid, rid, ps) = b.begin_function(
+            fname,
+            &[ParamSpec::new(str_f.clone()), ParamSpec::new(str_f.clone())],
+            idx + 1 == n,
+            syn,
+        )?;
+        let (_, call_out) = b.emit_apply(
+            rid,
+            ApplyTarget::Direct(prev_fid),
+            &[ps[0], ps[1]],
+            std::slice::from_ref(&str_f),
+            syn,
+        )?;
+        b.set_region_results(rid, &[call_out[0]])?;
+        prev_fid = fid;
+    }
+    b.set_entry(prev_fid);
+    Ok(b.finish())
+}
+
+fn build_rc_apply_call_graph(n: usize) -> ZirModule {
+    let res = build_rc_apply_call_graph_res(n);
+    assert!(res.is_ok());
+    res.unwrap_or_else(|_| ZirModule::new())
 }

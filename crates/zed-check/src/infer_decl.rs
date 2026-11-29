@@ -1,0 +1,493 @@
+//! Two-pass unit declaration checking (`check_unit`):
+//! 1. Collect all top-level type aliases, signatures, function/method headers,
+//!    and typed bindings so forward references and overload sets resolve cleanly.
+//! 2. Check function/method bodies against declared return types, validate
+//!    `@checked`/`@ensure`/`@invariant` contracts, and verify inline `test` rows.
+
+use zed_diag::DiagDoc;
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, ExprId, Param, TestCase};
+use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
+
+use crate::diag::{E_CONTRACT_NOT_BOOL, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
+use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
+use crate::failure::{CheckExpectation, check_subtype_with_repairs};
+use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
+use crate::infer_ctrl::bind_targets_to_type;
+use crate::ty_lower::{lower_builtin_type_name, lower_type};
+
+/// Checks a complete parsed and resolved compilation unit, returning an
+/// immutable [`TypedUnit`] containing the interned `TypeArena`, per-expression
+/// and per-definition types, selected overload/UFCS calls, and structured
+/// diagnostics with verified repairs.
+#[must_use]
+pub fn check_unit(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+    source: Option<&str>,
+) -> TypedUnit {
+    let mut env = TypeEnv::new(resolved, interner);
+    let inputs = CheckInputs {
+        ast,
+        resolved,
+        interner,
+        source,
+    };
+
+    for &decl_id in top_decls {
+        register_type_aliases(&mut env, &inputs, decl_id);
+    }
+    for &decl_id in top_decls {
+        collect_decl_signature(&mut env, &inputs, decl_id);
+    }
+    for &decl_id in top_decls {
+        check_top_decl(&mut env, &inputs, decl_id);
+    }
+
+    env.into_typed_unit()
+}
+
+fn register_type_aliases(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
+    while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
+        decl_id = *decl;
+    }
+    if let Some(Decl::TypeAlias { ty, .. }) = inputs.ast.decl(decl_id)
+        && let Some(def_id) = inputs.resolved.decl_def(decl_id)
+    {
+        env.type_aliases.insert(def_id, *ty);
+    }
+}
+
+fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
+    while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
+        decl_id = *decl;
+    }
+    let Some(decl) = inputs.ast.decl(decl_id) else {
+        return;
+    };
+    let span = inputs
+        .ast
+        .decl_span(decl_id)
+        .unwrap_or_else(Span::synthetic);
+    match decl {
+        Decl::Function {
+            name,
+            params,
+            ret_ty,
+            ..
+        } => {
+            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+                let param_sigs = lower_params(env, inputs, params);
+                let spec = FnHeaderSpec {
+                    def_id,
+                    name: *name,
+                    ret_ty_ast: *ret_ty,
+                    is_method: false,
+                    span,
+                };
+                insert_fn_sig(env, inputs, spec, param_sigs);
+            }
+        }
+        Decl::Method {
+            receiver,
+            name,
+            params,
+            ret_ty,
+            ..
+        } => {
+            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+                let recv_ty = resolve_receiver_ty(env, inputs, *receiver);
+                let mut param_sigs = Vec::with_capacity(params.len() + 1);
+                param_sigs.push(ParamSig {
+                    name: *receiver,
+                    positional: true,
+                    ty: recv_ty,
+                    has_default: false,
+                    span,
+                });
+                param_sigs.extend(lower_params(env, inputs, params));
+                let spec = FnHeaderSpec {
+                    def_id,
+                    name: *name,
+                    ret_ty_ast: *ret_ty,
+                    is_method: true,
+                    span,
+                };
+                insert_fn_sig(env, inputs, spec, param_sigs);
+            }
+        }
+        Decl::Signature { ty, .. } | Decl::Bind { ty: Some(ty), .. } => {
+            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+                let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
+                env.set_def_type(def_id, lowered);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct FnHeaderSpec {
+    def_id: DefId,
+    name: SymId,
+    ret_ty_ast: Option<zed_syntax::ast::TypeId>,
+    is_method: bool,
+    span: Span,
+}
+
+fn insert_fn_sig(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    spec: FnHeaderSpec,
+    param_sigs: Vec<ParamSig>,
+) {
+    let (ret, ret_span) = lower_opt_ret(env, inputs, spec.ret_ty_ast);
+    let param_tys: Vec<TypeId> = param_sigs.iter().map(|p| p.ty).collect();
+    let fn_ty = env.arena.func(param_tys, ret);
+    env.set_def_type(spec.def_id, fn_ty);
+    env.fn_sigs.insert(
+        spec.def_id,
+        FnSig {
+            def_id: spec.def_id,
+            name: spec.name,
+            params: param_sigs,
+            ret_ty: ret,
+            is_method: spec.is_method,
+            is_prelude: false,
+            span: spec.span,
+            ret_span,
+        },
+    );
+    if !spec.is_method {
+        env.bind_scope_sym(spec.name, spec.def_id);
+    }
+}
+
+fn resolve_receiver_ty(env: &mut TypeEnv, inputs: &CheckInputs<'_>, receiver: SymId) -> TypeId {
+    inputs
+        .interner
+        .resolve(receiver)
+        .and_then(|s| lower_builtin_type_name(&mut env.arena, s))
+        .unwrap_or(env.arena.any)
+}
+
+struct CallableDecl<'a> {
+    decl_id: DeclId,
+    params: &'a [Param],
+    ret_ty_ast: Option<zed_syntax::ast::TypeId>,
+    body: ExprId,
+    tests: &'a [TestCase],
+    annots: &'a [Annot],
+    this_ty: Option<TypeId>,
+    span: Span,
+}
+
+fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
+    let mut annots: Vec<Annot> = Vec::new();
+    while let Some(Decl::Annotated { annots: a, decl }) = inputs.ast.decl(decl_id) {
+        annots.extend(a.iter().cloned());
+        decl_id = *decl;
+    }
+    let Some(decl) = inputs.ast.decl(decl_id) else {
+        return;
+    };
+    let span = inputs
+        .ast
+        .decl_span(decl_id)
+        .unwrap_or_else(Span::synthetic);
+    match decl {
+        Decl::Function {
+            params,
+            ret_ty,
+            body,
+            tests,
+            ..
+        } => {
+            let cd = CallableDecl {
+                decl_id,
+                params,
+                ret_ty_ast: *ret_ty,
+                body: *body,
+                tests,
+                annots: &annots,
+                this_ty: None,
+                span,
+            };
+            check_callable_body(env, inputs, cd);
+        }
+        Decl::Method {
+            receiver,
+            params,
+            ret_ty,
+            body,
+            tests,
+            ..
+        } => {
+            let recv_ty = resolve_receiver_ty(env, inputs, *receiver);
+            let cd = CallableDecl {
+                decl_id,
+                params,
+                ret_ty_ast: *ret_ty,
+                body: *body,
+                tests,
+                annots: &annots,
+                this_ty: Some(recv_ty),
+                span,
+            };
+            check_callable_body(env, inputs, cd);
+        }
+        Decl::Bind {
+            targets, ty, value, ..
+        } => check_top_bind(env, inputs, decl_id, targets, *ty, *value, span),
+        Decl::Expr(e) | Decl::Push { value: e, .. } => {
+            let _ = check_expr_iter(env, inputs, *e, CheckMode::Synth, FnContext::default());
+        }
+        Decl::TypeAlias { ty, .. } => {
+            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+                let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
+                env.lowered_aliases.insert(def_id, lowered);
+            }
+        }
+        Decl::UnitAnnot(annot) => check_contract_annot(env, inputs, annot, FnContext::default()),
+        _ => {}
+    }
+}
+
+fn bind_callable_params(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decl: &CallableDecl<'_>,
+    sig: Option<&FnSig>,
+) {
+    let param_offset = usize::from(decl.this_ty.is_some());
+    for (i, p) in decl.params.iter().enumerate() {
+        let pty = sig
+            .and_then(|s| s.params.get(i + param_offset).map(|ps| ps.ty))
+            .unwrap_or(env.arena.any);
+        if let Some(pdef) = env.binder_def(p.name, p.span) {
+            env.set_def_type(pdef, pty);
+            env.bind_scope_sym(p.name, pdef);
+        }
+        if let Some(def_expr) = p.default {
+            let dty = check_expr_iter(
+                env,
+                inputs,
+                def_expr,
+                CheckMode::Check(pty),
+                FnContext::default(),
+            );
+            let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
+            let _ = check_subtype_with_repairs(
+                env,
+                inputs.interner,
+                inputs.source,
+                dty,
+                CheckExpectation {
+                    expected: pty,
+                    expr_id: Some(def_expr),
+                    span: dspan,
+                    annot_span: p.ty.and_then(|t| inputs.ast.type_span(t)),
+                    context: "default parameter value mismatch",
+                    is_return: false,
+                },
+            );
+        }
+    }
+}
+
+fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: CallableDecl<'_>) {
+    let def_id = inputs.resolved.decl_def(decl.decl_id);
+    let sig = def_id.and_then(|d| env.fn_sigs.get(&d).cloned());
+    let fn_mark = env.begin_tx();
+    bind_callable_params(env, inputs, &decl, sig.as_ref());
+
+    let declared_ret = decl.ret_ty_ast.map(|tid| {
+        let t = sig
+            .as_ref()
+            .map(|s| s.ret_ty)
+            .unwrap_or_else(|| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid));
+        (t, inputs.ast.type_span(tid).unwrap_or(decl.span))
+    });
+    let fn_ctx = FnContext {
+        ret_ty: declared_ret.map(|(t, _)| t),
+        ret_span: declared_ret.map(|(_, s)| s),
+        this_ty: decl.this_ty,
+    };
+    let mode = declared_ret.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
+    let body_ty = check_expr_iter(env, inputs, decl.body, mode, fn_ctx);
+
+    if let Some((exp_ret, ret_span)) = declared_ret {
+        let exp = CheckExpectation {
+            expected: exp_ret,
+            expr_id: Some(decl.body),
+            span: inputs.ast.expr_span(decl.body).unwrap_or(decl.span),
+            annot_span: Some(ret_span),
+            context: "return type mismatch",
+            is_return: true,
+        };
+        let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, body_ty, exp);
+    } else if let Some(d_id) = def_id
+        && let Some(fn_sig) = env.fn_sigs.get_mut(&d_id)
+    {
+        fn_sig.ret_ty = body_ty;
+        let ptys: Vec<TypeId> = fn_sig.params.iter().map(|p| p.ty).collect();
+        let updated_fn_ty = env.arena.func(ptys, body_ty);
+        env.set_def_type(d_id, updated_fn_ty);
+    }
+
+    check_callable_contracts(env, inputs, &decl, fn_ctx, body_ty, declared_ret.is_some());
+    env.rollback_branch_narrowings(fn_mark);
+    for tc in decl.tests {
+        let _ = check_expr_iter(
+            env,
+            inputs,
+            tc.input,
+            CheckMode::Synth,
+            FnContext::default(),
+        );
+        let _ = check_expr_iter(
+            env,
+            inputs,
+            tc.expected,
+            CheckMode::Synth,
+            FnContext::default(),
+        );
+    }
+}
+
+fn check_callable_contracts(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decl: &CallableDecl<'_>,
+    fn_ctx: FnContext,
+    body_ty: TypeId,
+    has_declared_ret: bool,
+) {
+    for annot in decl.annots {
+        check_contract_annot(env, inputs, annot, fn_ctx);
+        if inputs.interner.resolve(annot.name) == Some("checked") {
+            let escaped = extract_atoms(&mut env.arena, body_ty);
+            if escaped != env.arena.never && !has_declared_ret {
+                let expected = without_atoms(&mut env.arena, body_ty);
+                let exp = CheckExpectation {
+                    expected,
+                    expr_id: Some(decl.body),
+                    span: inputs.ast.expr_span(decl.body).unwrap_or(decl.span),
+                    annot_span: None,
+                    context: "`@checked` function has unhandled failure",
+                    is_return: true,
+                };
+                let _ =
+                    check_subtype_with_repairs(env, inputs.interner, inputs.source, body_ty, exp);
+            }
+        }
+    }
+}
+
+fn check_top_bind(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decl_id: DeclId,
+    targets: &[BindTarget],
+    ty_ast: Option<zed_syntax::ast::TypeId>,
+    value: ExprId,
+    span: Span,
+) {
+    let ann = ty_ast.map(|tid| {
+        let t = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
+        (t, inputs.ast.type_span(tid).unwrap_or(span))
+    });
+    let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
+    let mut val_ty = check_expr_iter(env, inputs, value, mode, FnContext::default());
+    if let Some((exp, ann_span)) = ann {
+        let vspan = inputs.ast.expr_span(value).unwrap_or(span);
+        let exp_ctx = CheckExpectation {
+            expected: exp,
+            expr_id: Some(value),
+            span: vspan,
+            annot_span: Some(ann_span),
+            context: "binding type mismatch",
+            is_return: false,
+        };
+        let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp_ctx);
+        val_ty = exp;
+    }
+    bind_targets_to_type(env, targets, val_ty, span);
+    if targets.len() == 1
+        && let Some(def_id) = inputs.resolved.decl_def(decl_id)
+    {
+        env.set_def_type(def_id, val_ty);
+    }
+}
+
+fn check_contract_annot(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    annot: &Annot,
+    fn_ctx: FnContext,
+) {
+    let name = inputs.interner.resolve(annot.name).unwrap_or("");
+    if !matches!(name, "checked" | "ensure" | "invariant") {
+        return;
+    }
+    for arg in &annot.args {
+        let Some(expr_id) = arg.value else {
+            continue;
+        };
+        let pred_ty = check_expr_iter(env, inputs, expr_id, CheckMode::Synth, fn_ctx);
+        let pure = without_atoms(&mut env.arena, pred_ty);
+        if !is_subtype(&env.arena, pure, env.arena.bool_ty).unwrap_or(false) {
+            let ctx_msg = format!("`@{name}` contract predicate must be `bool`");
+            let info = MismatchDiag {
+                code: E_CONTRACT_NOT_BOOL,
+                span: arg.span,
+                expected: env.arena.bool_ty,
+                found: pure,
+                context: &ctx_msg,
+                expected_span: None,
+                repairs: Vec::new(),
+            };
+            let d = type_mismatch_diag(&env.arena, inputs.interner, info);
+            env.push_diag(d);
+        }
+    }
+    if matches!(name, "ensure" | "invariant") && annot.args.is_empty() {
+        env.push_diag(DiagDoc::error(
+            E_TYPE_MISMATCH,
+            annot.span,
+            format!("`@{name}` requires a boolean predicate argument"),
+        ));
+    }
+}
+
+fn lower_params(env: &mut TypeEnv, inputs: &CheckInputs<'_>, params: &[Param]) -> Vec<ParamSig> {
+    params
+        .iter()
+        .map(|p| ParamSig {
+            name: p.name,
+            positional: p.positional,
+            ty: p.ty.map_or(env.arena.any, |tid| {
+                lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
+            }),
+            has_default: p.default.is_some(),
+            span: p.span,
+        })
+        .collect()
+}
+
+fn lower_opt_ret(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    ret_ty: Option<zed_syntax::ast::TypeId>,
+) -> (TypeId, Option<Span>) {
+    match ret_ty {
+        Some(tid) => (
+            lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+            inputs.ast.type_span(tid),
+        ),
+        None => (env.arena.any, None),
+    }
+}

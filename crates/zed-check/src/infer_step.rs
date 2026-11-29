@@ -1,0 +1,225 @@
+//! Explicit heap worklist frames (`Step`) driving iterative bidirectional
+//! expression synthesis and checking without native AST recursion.
+
+use zed_intern::SymId;
+use zed_span::Span;
+use zed_syntax::ast::{
+    BinOp, BindTarget, CallArg, ElseArm, ExprId, MatchArm, Param, RangeKind, StmtId, UnaryOp,
+};
+use zed_types::TypeId;
+
+use crate::infer::CheckMode;
+use crate::tx::TxMark;
+
+pub(crate) enum Step {
+    EnterExpr {
+        id: ExprId,
+        mode: CheckMode,
+    },
+    FinishUnary {
+        id: ExprId,
+        op: UnaryOp,
+        span: Span,
+    },
+    FinishBinary {
+        id: ExprId,
+        op: BinOp,
+        rhs_span: Span,
+        span: Span,
+    },
+    FinishIs {
+        id: ExprId,
+        negated: bool,
+        ast_ty: zed_syntax::ast::TypeId,
+    },
+    FinishRange {
+        id: ExprId,
+        kind: RangeKind,
+        has_end: bool,
+        span: Span,
+    },
+    FinishTuple {
+        id: ExprId,
+        count: usize,
+    },
+    FinishArray {
+        id: ExprId,
+        count: usize,
+    },
+    FinishIndex {
+        id: ExprId,
+    },
+    EnterBlock {
+        id: ExprId,
+        stmts: Vec<StmtId>,
+        tail: Option<ExprId>,
+        mode: CheckMode,
+    },
+    ExecStmt(StmtId),
+    FinishBindStmt {
+        targets: Vec<BindTarget>,
+        ann_ty: Option<(TypeId, Span)>,
+        val_expr: ExprId,
+        stmt_span: Span,
+    },
+    FinishReturnStmt {
+        expr_id: Option<ExprId>,
+        count: usize,
+        span: Span,
+    },
+    AfterShortCircuitLhs {
+        id: ExprId,
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        span: Span,
+    },
+    FinishShortCircuit {
+        id: ExprId,
+        op: BinOp,
+        mark: TxMark,
+        rhs_unreachable: bool,
+        span: Span,
+    },
+    EvalPunArg {
+        name: SymId,
+        span: Span,
+    },
+    FinishBlock {
+        id: ExprId,
+        has_tail: bool,
+        diverges: bool,
+        mark: TxMark,
+    },
+    EnterIf {
+        id: ExprId,
+        cond: ExprId,
+        then_br: ExprId,
+        else_br: Option<ExprId>,
+        mode: CheckMode,
+    },
+    AfterIfCond {
+        id: ExprId,
+        cond: ExprId,
+        then_br: ExprId,
+        else_br: Option<ExprId>,
+        mode: CheckMode,
+    },
+    AfterIfThen {
+        id: ExprId,
+        cond: ExprId,
+        else_br: Option<ExprId>,
+        mode: CheckMode,
+        then_mark: TxMark,
+        then_unreachable: bool,
+    },
+    AfterIfElse {
+        id: ExprId,
+        else_mark: TxMark,
+        else_unreachable: bool,
+    },
+    EnterLambda {
+        id: ExprId,
+        params: Vec<Param>,
+        body: ExprId,
+        mode: CheckMode,
+    },
+    FinishLambda {
+        id: ExprId,
+        param_tys: Vec<TypeId>,
+        mark: TxMark,
+    },
+    EnterCall {
+        id: ExprId,
+        callee: ExprId,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    AfterCallCallee {
+        id: ExprId,
+        callee: ExprId,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    FinishCall {
+        id: ExprId,
+        callee: Option<ExprId>,
+        callee_name: SymId,
+        arg_meta: Vec<(Option<SymId>, Span)>,
+        has_callee_ty: bool,
+        span: Span,
+    },
+    EnterMethodCall {
+        id: ExprId,
+        receiver: ExprId,
+        method: SymId,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    AfterMethodRecv {
+        id: ExprId,
+        method: SymId,
+        args: Vec<CallArg>,
+        recv_span: Span,
+        span: Span,
+    },
+    EnterElse {
+        id: ExprId,
+        base: ExprId,
+        arms: Vec<ElseArm>,
+        mode: CheckMode,
+    },
+    AfterElseBase {
+        id: ExprId,
+        arms: Vec<ElseArm>,
+        mode: CheckMode,
+    },
+    NextElseArm {
+        id: ExprId,
+        arms: Vec<ElseArm>,
+        idx: usize,
+        non_atom: TypeId,
+        remaining_atoms: TypeId,
+        arm_tys: Vec<TypeId>,
+        mode: CheckMode,
+    },
+    AfterElseArm {
+        id: ExprId,
+        arms: Vec<ElseArm>,
+        idx: usize,
+        non_atom: TypeId,
+        remaining_atoms: TypeId,
+        arm_tys: Vec<TypeId>,
+        mode: CheckMode,
+        mark: TxMark,
+    },
+    EnterMatch {
+        id: ExprId,
+        scrutinee: ExprId,
+        arms: Vec<MatchArm>,
+        mode: CheckMode,
+    },
+    AfterMatchScrutinee {
+        id: ExprId,
+        arms: Vec<MatchArm>,
+        mode: CheckMode,
+    },
+    NextMatchArm {
+        id: ExprId,
+        scrutinee_ty: TypeId,
+        arms: Vec<MatchArm>,
+        idx: usize,
+        arm_tys: Vec<TypeId>,
+        mode: CheckMode,
+    },
+    AfterMatchArm {
+        id: ExprId,
+        scrutinee_ty: TypeId,
+        arms: Vec<MatchArm>,
+        idx: usize,
+        arm_tys: Vec<TypeId>,
+        mode: CheckMode,
+        mark: TxMark,
+    },
+    PopDiscard,
+}

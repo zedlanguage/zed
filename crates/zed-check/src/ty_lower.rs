@@ -1,0 +1,459 @@
+//! Iterative AST [`zed_syntax::ast::Type`] -> [`zed_types::TypeId`] lowering
+//! and fixed-width integer/float range refinements (`u8`..`u64`, `i8`..`i64`,
+//! `int[0..=255]`, `f64[0.0..=1.0]`).
+
+use zed_diag::DiagDoc;
+use zed_domains::{
+    Bound, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16, Interval,
+};
+use zed_hash::FastHashSet;
+use zed_intern::{Interner, SymId};
+use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int};
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, ExprId, RangeKind, Type as AstType, TypeId as AstTypeId};
+use zed_types::{FloatDomain, FloatKind, TypeArena, TypeId, TypeNode};
+
+use crate::diag::{E_INVALID_RANGE, E_UNKNOWN_TYPE};
+use crate::env::TypeEnv;
+pub use crate::lit::{
+    eval_const_f64, eval_const_int, parse_float_lexeme, parse_float_singleton, parse_int_lexeme,
+};
+
+enum LowerStep {
+    Enter(AstTypeId),
+    FinishAlias(DefId),
+    FinishAtomApply(SymId, usize),
+    FinishArray,
+    FinishSet,
+    FinishTuple(usize),
+    FinishNot,
+    FinishAnd(usize),
+    FinishOr(usize),
+    FinishDiff,
+    FinishArrow {
+        param_count: usize,
+        partial: bool,
+    },
+    FinishRange {
+        low: Option<ExprId>,
+        kind: RangeKind,
+        high: Option<ExprId>,
+        span: Span,
+    },
+}
+
+struct LowerCtx<'a> {
+    env: &'a mut TypeEnv,
+    ast: &'a AstArena,
+    resolved: &'a ResolvedUnit,
+    interner: &'a Interner,
+    active_aliases: FastHashSet<DefId>,
+    work: Vec<LowerStep>,
+    out: Vec<TypeId>,
+}
+
+/// Iteratively lowers an AST type expression into `env.arena` without native
+/// recursion (safe on arbitrarily deep nested types).
+pub fn lower_type(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: AstTypeId,
+) -> TypeId {
+    let mut ctx = LowerCtx {
+        env,
+        ast,
+        resolved,
+        interner,
+        active_aliases: FastHashSet::default(),
+        work: vec![LowerStep::Enter(root)],
+        out: Vec::new(),
+    };
+    while let Some(step) = ctx.work.pop() {
+        step_lower(&mut ctx, step);
+    }
+    ctx.out.pop().unwrap_or(ctx.env.arena.never)
+}
+
+fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
+    match step {
+        LowerStep::Enter(tid) => enter_ast_type(ctx, tid),
+        LowerStep::FinishAlias(def_id) => {
+            ctx.active_aliases.remove(&def_id);
+            let lowered = ctx.out.last().copied().unwrap_or(ctx.env.arena.never);
+            ctx.env.lowered_aliases.insert(def_id, lowered);
+        }
+        LowerStep::FinishAtomApply(tag, n) => {
+            let start = ctx.out.len().saturating_sub(n);
+            let args: Vec<TypeId> = ctx.out.drain(start..).collect();
+            let payload = match args.as_slice() {
+                [] => ctx.env.arena.any,
+                [only] => *only,
+                _ => ctx.env.arena.tuple(args),
+            };
+            let ty = ctx.env.arena.atom_payload(tag, payload);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishRange {
+            low,
+            kind,
+            high,
+            span,
+        } => {
+            let base = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let refined = lower_range_type(ctx, base, low, kind, high, span);
+            ctx.out.push(refined);
+        }
+        other => step_lower_combinator(ctx, other),
+    }
+}
+
+fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
+    match step {
+        LowerStep::FinishArray => {
+            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ty = ctx.env.arena.array(elem);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishSet => {
+            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ty = ctx.env.arena.set(elem);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishTuple(n) => {
+            let start = ctx.out.len().saturating_sub(n);
+            let items: Vec<TypeId> = ctx.out.drain(start..).collect();
+            let ty = ctx.env.arena.tuple(items);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishNot => {
+            let inner = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ty = ctx.env.arena.neg(inner);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishAnd(n) => {
+            let start = ctx.out.len().saturating_sub(n);
+            let items: Vec<TypeId> = ctx.out.drain(start..).collect();
+            let ty = ctx.env.arena.inter(items);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishOr(n) => {
+            let start = ctx.out.len().saturating_sub(n);
+            let items: Vec<TypeId> = ctx.out.drain(start..).collect();
+            let ty = ctx.env.arena.union(items);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishDiff => {
+            let without = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let base = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ty = ctx.env.arena.diff(base, without);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishArrow {
+            param_count,
+            partial,
+        } => {
+            let ret = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let start = ctx.out.len().saturating_sub(param_count);
+            let params: Vec<TypeId> = ctx.out.drain(start..).collect();
+            let ty = if partial && params.len() == 1 {
+                ctx.env.arena.morphism(params[0], ret, true)
+            } else {
+                ctx.env.arena.func(params, ret)
+            };
+            ctx.out.push(ty);
+        }
+        _ => {}
+    }
+}
+
+fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
+    let Some(ty) = ctx.ast.ty(tid) else {
+        ctx.out.push(ctx.env.arena.never);
+        return;
+    };
+    let span = ctx.ast.type_span(tid).unwrap_or_else(Span::synthetic);
+    match ty {
+        AstType::Name(path) => lower_named_type(ctx, tid, path, span),
+        AstType::Apply { path, args } => {
+            if path.len() == 1 && ctx.interner.resolve(path[0]) == Some("Set") && args.len() == 1 {
+                ctx.work.push(LowerStep::FinishSet);
+                ctx.work.push(LowerStep::Enter(args[0].ty));
+            } else {
+                lower_named_type(ctx, tid, path, span);
+            }
+        }
+        AstType::Atom(sym) => ctx.out.push(ctx.env.arena.atom(*sym)),
+        AstType::AnyAtom => ctx.out.push(ctx.env.arena.any_atom),
+        AstType::Infer | AstType::Record(_) => ctx.out.push(ctx.env.arena.any),
+        AstType::LitBool(b) => ctx.out.push(ctx.env.arena.bool_lit(*b)),
+        AstType::LitInt { neg, text } => {
+            let ty = ctx
+                .interner
+                .resolve(*text)
+                .and_then(|s| parse_int_lexeme(s, *neg))
+                .map_or(ctx.env.arena.int_ty, |v| ctx.env.arena.int_singleton(v));
+            ctx.out.push(ty);
+        }
+        AstType::LitRat { .. } => ctx.out.push(ctx.env.arena.rat_ty),
+        AstType::LitFloat { neg, text } => {
+            let ty = ctx
+                .interner
+                .resolve(*text)
+                .and_then(|s| parse_float_singleton(&mut ctx.env.arena, s, *neg))
+                .unwrap_or(ctx.env.arena.f64_ty);
+            ctx.out.push(ty);
+        }
+        AstType::LitString(_) => ctx.out.push(ctx.env.arena.str_ty),
+        AstType::Error => ctx.out.push(ctx.env.arena.never),
+        _ => enter_compound_ast_type(ctx, ty, span),
+    }
+}
+
+fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, ty: &AstType, span: Span) {
+    match ty {
+        AstType::AtomApply { name, args } => {
+            ctx.work.push(LowerStep::FinishAtomApply(*name, args.len()));
+            for arg in args.iter().rev() {
+                ctx.work.push(LowerStep::Enter(arg.ty));
+            }
+        }
+        AstType::Range {
+            base,
+            low,
+            kind,
+            high,
+        } => {
+            ctx.work.push(LowerStep::FinishRange {
+                low: *low,
+                kind: *kind,
+                high: *high,
+                span,
+            });
+            ctx.work.push(LowerStep::Enter(*base));
+        }
+        AstType::Array(inner) => {
+            ctx.work.push(LowerStep::FinishArray);
+            ctx.work.push(LowerStep::Enter(*inner));
+        }
+        AstType::Not(inner) => {
+            ctx.work.push(LowerStep::FinishNot);
+            ctx.work.push(LowerStep::Enter(*inner));
+        }
+        AstType::Tuple(items) => {
+            ctx.work.push(LowerStep::FinishTuple(items.len()));
+            for &item in items.iter().rev() {
+                ctx.work.push(LowerStep::Enter(item));
+            }
+        }
+        AstType::And(items) => {
+            ctx.work.push(LowerStep::FinishAnd(items.len()));
+            for &item in items.iter().rev() {
+                ctx.work.push(LowerStep::Enter(item));
+            }
+        }
+        AstType::Or(items) => {
+            ctx.work.push(LowerStep::FinishOr(items.len()));
+            for &item in items.iter().rev() {
+                ctx.work.push(LowerStep::Enter(item));
+            }
+        }
+        AstType::Diff { base, without } => {
+            ctx.work.push(LowerStep::FinishDiff);
+            ctx.work.push(LowerStep::Enter(*without));
+            ctx.work.push(LowerStep::Enter(*base));
+        }
+        AstType::Arrow {
+            params,
+            partial,
+            ret,
+        } => {
+            ctx.work.push(LowerStep::FinishArrow {
+                param_count: params.len(),
+                partial: *partial,
+            });
+            ctx.work.push(LowerStep::Enter(*ret));
+            for p in params.iter().rev() {
+                ctx.work.push(LowerStep::Enter(p.ty));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span: Span) {
+    if let Some(Resolution::Single(def_id)) = ctx.resolved.type_resolution(tid) {
+        if let Some(&cached) = ctx.env.lowered_aliases.get(def_id) {
+            ctx.out.push(cached);
+            return;
+        }
+        if let Some(&alias_ast) = ctx.env.type_aliases.get(def_id) {
+            if !ctx.active_aliases.insert(*def_id) {
+                ctx.env.push_diag(DiagDoc::error(
+                    E_UNKNOWN_TYPE,
+                    span,
+                    "cyclic type alias definition",
+                ));
+                ctx.out.push(ctx.env.arena.never);
+                return;
+            }
+            ctx.work.push(LowerStep::FinishAlias(*def_id));
+            ctx.work.push(LowerStep::Enter(alias_ast));
+            return;
+        }
+    }
+    if path.len() == 1
+        && let Some(name) = ctx.interner.resolve(path[0])
+        && let Some(prim) = lower_builtin_type_name(&mut ctx.env.arena, name)
+    {
+        ctx.out.push(prim);
+        return;
+    }
+    let display = path
+        .iter()
+        .map(|&s| ctx.interner.resolve(s).unwrap_or("?"))
+        .collect::<Vec<_>>()
+        .join(".");
+    ctx.env.push_diag(DiagDoc::error(
+        E_UNKNOWN_TYPE,
+        span,
+        format!("unknown type `{display}`"),
+    ));
+    ctx.out.push(ctx.env.arena.never);
+}
+
+/// Maps every R1 built-in primitive and fixed-width refined integer name to its
+/// canonical [`TypeId`].
+#[must_use]
+pub fn lower_builtin_type_name(arena: &mut TypeArena, name: &str) -> Option<TypeId> {
+    match name {
+        "int" => Some(arena.int_ty),
+        "rat" => Some(arena.rat_ty),
+        "f16" => Some(arena.f16_ty),
+        "bf16" => Some(arena.bf16_ty),
+        "f32" => Some(arena.f32_ty),
+        "f64" => Some(arena.f64_ty),
+        "bool" => Some(arena.bool_ty),
+        "Utf8String" | "String" => Some(arena.str_ty),
+        "Bytes" => Some(arena.bytes_ty),
+        "Unit" => Some(arena.unit),
+        "Never" | "never" => Some(arena.never),
+        "Any" | "any" => Some(arena.any),
+        "Float" => Some(arena.union([arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty])),
+        "Num" => Some(arena.union([
+            arena.int_ty,
+            arena.rat_ty,
+            arena.f16_ty,
+            arena.bf16_ty,
+            arena.f32_ty,
+            arena.f64_ty,
+        ])),
+        "u8" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u8::MAX)))),
+        "u16" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u16::MAX)))),
+        "u32" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u32::MAX)))),
+        "u64" => Some(arena.int_interval(Interval::closed(
+            Bound::Finite(Int::zero()),
+            Bound::Finite(Int::from(u64::MAX)),
+        ))),
+        "i8" => {
+            Some(arena.int_interval(Interval::from_i64(i64::from(i8::MIN), i64::from(i8::MAX))))
+        }
+        "i16" => {
+            Some(arena.int_interval(Interval::from_i64(i64::from(i16::MIN), i64::from(i16::MAX))))
+        }
+        "i32" => {
+            Some(arena.int_interval(Interval::from_i64(i64::from(i32::MIN), i64::from(i32::MAX))))
+        }
+        "i64" => Some(arena.int_interval(Interval::from_i64(i64::MIN, i64::MAX))),
+        _ => None,
+    }
+}
+
+fn lower_range_type(
+    ctx: &mut LowerCtx<'_>,
+    base: TypeId,
+    low: Option<ExprId>,
+    kind: RangeKind,
+    high: Option<ExprId>,
+    span: Span,
+) -> TypeId {
+    match ctx.env.arena.get(base).cloned() {
+        Some(TypeNode::Int(_)) => {
+            let lo = low
+                .and_then(|e| eval_const_int(ctx.ast, ctx.interner, e))
+                .map_or(Bound::NegInf, Bound::Finite);
+            let hi = match (kind, high) {
+                (RangeKind::Open, _) | (_, None) => Bound::PosInf,
+                (RangeKind::Through, Some(e)) => {
+                    eval_const_int(ctx.ast, ctx.interner, e).map_or(Bound::PosInf, Bound::Finite)
+                }
+                (RangeKind::Below, Some(e)) => eval_const_int(ctx.ast, ctx.interner, e)
+                    .map_or(Bound::PosInf, |v| Bound::Finite(v.sub(&Int::one()))),
+            };
+            let iv = Interval::closed(lo, hi);
+            if iv.is_empty() {
+                ctx.env.push_diag(DiagDoc::error(
+                    E_INVALID_RANGE,
+                    span,
+                    "empty or inverted integer range refinement",
+                ));
+                return ctx.env.arena.never;
+            }
+            let range_ty = ctx.env.arena.int_interval(iv);
+            ctx.env.arena.inter([base, range_ty])
+        }
+        Some(TypeNode::Float(fd)) => {
+            let lo = low.and_then(|e| eval_const_f64(ctx.ast, ctx.interner, e));
+            let hi = high.and_then(|e| eval_const_f64(ctx.ast, ctx.interner, e));
+            let empty_half_open =
+                kind == RangeKind::Below && lo.zip(hi).is_some_and(|(a, b)| a >= b);
+            let range_ty = ctx.env.arena.float(build_float_range(fd.kind(), lo, hi));
+            if empty_half_open || range_ty == ctx.env.arena.never {
+                ctx.env.push_diag(DiagDoc::error(
+                    E_INVALID_RANGE,
+                    span,
+                    "empty or inverted floating-point range refinement",
+                ));
+                return ctx.env.arena.never;
+            }
+            ctx.env.arena.inter([base, range_ty])
+        }
+        _ => {
+            ctx.env.push_diag(DiagDoc::error(
+                E_INVALID_RANGE,
+                span,
+                "range refinement base must be `int` or a floating-point type",
+            ));
+            ctx.env.arena.never
+        }
+    }
+}
+
+fn build_float_range(kind: FloatKind, lo: Option<f64>, hi: Option<f64>) -> FloatDomain {
+    let lo_v = lo.unwrap_or(f64::NEG_INFINITY);
+    let hi_v = hi.unwrap_or(f64::INFINITY);
+    match kind {
+        FloatKind::F64 => FloatDomain::F64(FloatInterval64::closed(
+            CanonF64::new(lo_v),
+            CanonF64::new(hi_v),
+            false,
+        )),
+        FloatKind::F32 => FloatDomain::F32(FloatInterval32::closed(
+            CanonF32::new(lo_v as f32),
+            CanonF32::new(hi_v as f32),
+            false,
+        )),
+        FloatKind::F16 => FloatDomain::F16(FloatInterval16::closed(
+            CanonF16::from_f64(lo_v),
+            CanonF16::from_f64(hi_v),
+            false,
+        )),
+        FloatKind::Bf16 => FloatDomain::Bf16(FloatIntervalBf16::closed(
+            CanonBf16::from_f64(lo_v),
+            CanonBf16::from_f64(hi_v),
+            false,
+        )),
+    }
+}

@@ -945,12 +945,15 @@ name = "zed-check"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
  "zed-diag",
  "zed-domains",
+ "zed-ds",
  "zed-hash",
  "zed-intern",
  "zed-kernel",
  "zed-num",
+ "zed-resolve",
  "zed-span",
  "zed-syntax",
  "zed-types",

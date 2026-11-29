@@ -1,0 +1,431 @@
+//! Flat `DenseMap`-backed typing environment ([`TypeEnv`]), callable signature
+//! metadata, failure-atom provenance, and immutable [`TypedUnit`] output.
+
+use zed_diag::{DiagBag, DiagDoc};
+use zed_domains::{IntDomain, Interval, ScalarDomain};
+use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
+use zed_num::Int;
+use zed_resolve::{DefId, DefKind, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{ExprId, TypeId as AstTypeId};
+use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
+
+use crate::repairs::DivZeroOrigin;
+use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
+
+/// Single parameter signature metadata stored on a callable definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamSig {
+    /// Interned parameter name.
+    pub name: SymId,
+    /// True when declared `positional`.
+    pub positional: bool,
+    /// Lowered semantic parameter type.
+    pub ty: TypeId,
+    /// True when a default value expression was supplied on the parameter.
+    pub has_default: bool,
+    /// Source span of the parameter declaration.
+    pub span: Span,
+}
+
+/// Lowered callable signature metadata for functions, methods, and prelude funcs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnSig {
+    /// Definition handle of this callable.
+    pub def_id: DefId,
+    /// Interned function or method name.
+    pub name: SymId,
+    /// Ordered parameter signatures (for methods, `params[0]` is the receiver).
+    pub params: Vec<ParamSig>,
+    /// Declared or inferred return type (`None` only before body inference finishes).
+    pub ret_ty: TypeId,
+    /// True when declared as `Type.method(...)`.
+    pub is_method: bool,
+    /// True only when defined by the compiler standard prelude (`DefKind::Prelude`).
+    pub is_prelude: bool,
+    /// Declaration source span.
+    pub span: Span,
+    /// Return-type annotation span when explicitly written.
+    pub ret_span: Option<Span>,
+}
+
+/// Immutable checking result produced by [`crate::check_unit`] and consumed
+/// directly by downstream elaboration and diagnostics.
+#[derive(Clone, Debug)]
+pub struct TypedUnit {
+    /// Interned semantic type arena.
+    pub arena: TypeArena,
+    /// Synthesized/checked expression types keyed by `ExprId.0`.
+    pub expr_types: DenseMap<u32, TypeId>,
+    /// Definition types keyed by [`DefId`].
+    pub def_types: DenseMap<DefId, TypeId>,
+    /// Selected overload/UFCS callee handles keyed by `ExprId.0`.
+    pub selected_calls: DenseMap<u32, DefId>,
+    /// Structured diagnostics and verified repair options.
+    pub diags: DiagBag,
+}
+
+impl TypedUnit {
+    /// Returns the semantic [`TypeId`] assigned to `expr`, if any.
+    #[must_use]
+    pub fn expr_type(&self, expr: ExprId) -> Option<TypeId> {
+        self.expr_types.get(expr.0).copied()
+    }
+
+    /// Returns the semantic [`TypeId`] assigned to `def`, if any.
+    #[must_use]
+    pub fn def_type(&self, def: DefId) -> Option<TypeId> {
+        self.def_types.get(def).copied()
+    }
+
+    /// Returns the uniquely selected callable [`DefId`] for call/UFCS expression `expr`.
+    #[must_use]
+    pub fn selected_call(&self, expr: ExprId) -> Option<DefId> {
+        self.selected_calls.get(expr.0).copied()
+    }
+
+    /// Returns `true` when checking emitted at least one error-severity diagnostic.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.diags.has_errors()
+    }
+}
+
+/// Explicit mutable checking environment backed by flat `DenseMap` tables and an
+/// undo-log [`TrialTx`] (zero cloning, zero global caches).
+pub struct TypeEnv {
+    /// Hash-consed semantic type arena.
+    pub arena: TypeArena,
+    /// Base definition types (`DefId -> TypeId`).
+    pub def_types: DenseMap<DefId, TypeId>,
+    /// Active branch-narrowed type overrides (`DefId -> TypeId`).
+    pub narrowed: DenseMap<DefId, TypeId>,
+    /// Active scalar refinement domains (`DefId -> ScalarDomain`).
+    pub domains: DenseMap<DefId, ScalarDomain>,
+    /// Synthesized/checked expression types keyed by `ExprId.0`.
+    pub expr_types: DenseMap<u32, TypeId>,
+    /// Selected overload/UFCS targets keyed by `ExprId.0`.
+    pub selected_calls: DenseMap<u32, DefId>,
+    /// Lowered callable signatures keyed by [`DefId`].
+    pub fn_sigs: FastHashMap<DefId, FnSig>,
+    /// AST type-alias definitions (`DefId -> AstTypeId`) for lazy alias expansion.
+    pub type_aliases: FastHashMap<DefId, AstTypeId>,
+    /// Cached lowered type-alias bodies (`DefId -> TypeId`).
+    pub lowered_aliases: FastHashMap<DefId, TypeId>,
+    /// `O(1)` lookup from `(name, span)` to resolver-allocated `Param`/`Local` `DefId`.
+    pub binder_defs: FastHashMap<(SymId, Span), DefId>,
+    /// Active lexical `SymId -> DefId` table (undo-tracked for punned args).
+    pub scope_syms: FastHashMap<SymId, DefId>,
+    /// `O(1)` lookup for division-by-zero origin spans (feeds verified repairs).
+    pub div_origins: FastHashMap<u32, DivZeroOrigin>,
+    /// Pre-interned `#divByZero` symbol.
+    pub div_by_zero_sym: SymId,
+    /// Pre-interned `#divByZero` atom type.
+    pub div_by_zero_ty: TypeId,
+    /// Pre-interned `#outOfBounds` symbol.
+    pub out_of_bounds_sym: SymId,
+    /// Pre-interned `#outOfBounds` atom type.
+    pub out_of_bounds_ty: TypeId,
+    /// True when the active narrowed branch is statically unreachable.
+    pub unreachable: bool,
+    /// Collected structured diagnostics (stored as flat `Vec` for `O(1)` tx truncation).
+    pub diags: Vec<DiagDoc>,
+    /// Undo-trail transaction log.
+    tx: TrialTx,
+}
+
+impl TypeEnv {
+    /// Creates a checking environment seeded from `resolved`'s definition arena
+    /// and standard prelude signatures.
+    #[must_use]
+    pub fn new(resolved: &ResolvedUnit, interner: &mut Interner) -> Self {
+        let mut arena = TypeArena::new();
+        let div_by_zero_sym = interner.intern("divByZero");
+        let div_by_zero_ty = arena.atom(div_by_zero_sym);
+        let out_of_bounds_sym = interner.intern("outOfBounds");
+        let out_of_bounds_ty = arena.atom(out_of_bounds_sym);
+
+        let mut env = Self {
+            arena,
+            def_types: DenseMap::new(),
+            narrowed: DenseMap::new(),
+            domains: DenseMap::new(),
+            expr_types: DenseMap::new(),
+            selected_calls: DenseMap::new(),
+            fn_sigs: FastHashMap::default(),
+            type_aliases: FastHashMap::default(),
+            lowered_aliases: FastHashMap::default(),
+            binder_defs: FastHashMap::default(),
+            scope_syms: FastHashMap::default(),
+            div_origins: FastHashMap::default(),
+            div_by_zero_sym,
+            div_by_zero_ty,
+            out_of_bounds_sym,
+            out_of_bounds_ty,
+            unreachable: false,
+            diags: Vec::new(),
+            tx: TrialTx::new(),
+        };
+        env.index_resolved_defs(resolved, interner);
+        env
+    }
+
+    fn index_resolved_defs(&mut self, resolved: &ResolvedUnit, interner: &Interner) {
+        for (def_id, info) in resolved.defs.iter_enumerated() {
+            match info.kind {
+                DefKind::Param | DefKind::Local | DefKind::Value => {
+                    self.binder_defs.insert((info.name, info.span), def_id);
+                }
+                DefKind::Prelude { is_func: true } => {
+                    if let Some(name) = interner.resolve(info.name) {
+                        self.seed_prelude_func(def_id, info.name, name, info.span);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn seed_prelude_func(&mut self, def_id: DefId, sym: SymId, name: &str, span: Span) {
+        let int_ty = self.arena.int_ty;
+        let f64_ty = self.arena.f64_ty;
+        let f32_ty = self.arena.f32_ty;
+        let str_ty = self.arena.str_ty;
+        let any_ty = self.arena.any;
+        let unit_ty = self.arena.unit;
+        let non_neg_int = self.arena.int_interval(Interval::at_least(Int::zero()));
+        let num_ty = self
+            .arena
+            .union([int_ty, self.arena.rat_ty, f64_ty, f32_ty]);
+        let arr_any = self.arena.array(any_ty);
+        let len_arg = self.arena.union([arr_any, str_ty, self.arena.bytes_ty]);
+
+        let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
+            "abs" => (vec![int_ty], non_neg_int),
+            "min" | "max" => (vec![int_ty, int_ty], int_ty),
+            "len" => (vec![len_arg], non_neg_int),
+            "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
+            "show" => (vec![any_ty], str_ty),
+            "print" => (vec![any_ty], unit_ty),
+            "int" => (vec![num_ty], int_ty),
+            "f64" => (vec![num_ty], f64_ty),
+            "f32" => (vec![num_ty], f32_ty),
+            _ => return,
+        };
+        let fn_ty = self.arena.func(param_tys.iter().copied(), ret_ty);
+        let params: Vec<ParamSig> = param_tys
+            .into_iter()
+            .map(|ty| ParamSig {
+                name: sym,
+                positional: true,
+                ty,
+                has_default: false,
+                span,
+            })
+            .collect();
+        let _ = self.def_types.insert(def_id, fn_ty);
+        self.fn_sigs.insert(
+            def_id,
+            FnSig {
+                def_id,
+                name: sym,
+                params,
+                ret_ty,
+                is_method: false,
+                is_prelude: true,
+                span,
+                ret_span: None,
+            },
+        );
+    }
+
+    /// Looks up the resolver [`DefId`] for a parameter or local binder by `(name, span)`.
+    #[must_use]
+    pub fn binder_def(&self, name: SymId, span: Span) -> Option<DefId> {
+        self.binder_defs.get(&(name, span)).copied()
+    }
+
+    /// Binds `sym -> def` in the active lexical scope (undo-tracked by `TrialTx`).
+    pub fn bind_scope_sym(&mut self, sym: SymId, def: DefId) {
+        let prev = self.scope_syms.insert(sym, def);
+        self.tx.record(UndoEntry::ScopeSym { sym, prev });
+    }
+
+    /// Resolves the innermost lexically visible [`DefId`] for `sym`, if any.
+    #[must_use]
+    pub fn lookup_scope_sym(&self, sym: SymId) -> Option<DefId> {
+        self.scope_syms.get(&sym).copied()
+    }
+
+    /// Returns the effective semantic type of `def` (branch narrowing if active,
+    /// otherwise its base definition type).
+    #[must_use]
+    pub fn effective_type(&self, def: DefId) -> Option<TypeId> {
+        self.narrowed
+            .get(def)
+            .copied()
+            .or_else(|| self.def_types.get(def).copied())
+    }
+
+    /// Returns the active [`ScalarDomain`] for `def`, deriving it from its
+    /// effective semantic type when no separate domain entry is stored.
+    #[must_use]
+    pub fn scalar_domain(&self, def: DefId) -> ScalarDomain {
+        if let Some(dom) = self.domains.get(def) {
+            return dom.clone();
+        }
+        let Some(ty) = self.effective_type(def) else {
+            return ScalarDomain::Top;
+        };
+        type_to_scalar_domain(&self.arena, ty)
+    }
+
+    /// Begins a nested undo-log transaction covering all mutable tables and diagnostics.
+    #[must_use]
+    pub fn begin_tx(&mut self) -> TxMark {
+        self.tx.begin(self.diags.len())
+    }
+
+    /// Commits changes made since `mark`.
+    pub fn commit_tx(&mut self, mark: TxMark) {
+        self.tx.commit(mark);
+    }
+
+    /// Rolls back every table edit and diagnostic emitted since `mark`.
+    pub fn rollback_tx(&mut self, mark: TxMark) {
+        let mut tables = TxTables {
+            def_types: &mut self.def_types,
+            narrowed: &mut self.narrowed,
+            domains: &mut self.domains,
+            expr_types: &mut self.expr_types,
+            selected_calls: &mut self.selected_calls,
+            scope_syms: &mut self.scope_syms,
+            unreachable: &mut self.unreachable,
+        };
+        let diag_len = self.tx.rollback(mark, &mut tables);
+        self.diags.truncate(diag_len);
+    }
+
+    /// Reverts only branch-local narrowings since `mark` in `O(branch_edits)`,
+    /// keeping `expr_types`, `selected_calls`, and `diags` produced in the branch.
+    pub fn rollback_branch_narrowings(&mut self, mark: TxMark) {
+        let mut tables = TxTables {
+            def_types: &mut self.def_types,
+            narrowed: &mut self.narrowed,
+            domains: &mut self.domains,
+            expr_types: &mut self.expr_types,
+            selected_calls: &mut self.selected_calls,
+            scope_syms: &mut self.scope_syms,
+            unreachable: &mut self.unreachable,
+        };
+        self.tx.rollback_narrowings(mark, &mut tables);
+    }
+
+    /// Returns `true` when inside a speculative transaction.
+    #[must_use]
+    pub const fn in_tx(&self) -> bool {
+        self.tx.is_active()
+    }
+
+    /// Sets a base definition type (undo-tracked).
+    pub fn set_def_type(&mut self, def: DefId, ty: TypeId) {
+        let prev = self.def_types.insert(def, ty);
+        self.tx.record(UndoEntry::DefType { def, prev });
+    }
+
+    /// Applies a branch-local occurrence narrowing override on `def` (undo-tracked).
+    pub fn set_narrowed(&mut self, def: DefId, ty: TypeId) {
+        let prev = self.narrowed.insert(def, ty);
+        self.tx.record(UndoEntry::NarrowedType { def, prev });
+        let dom = type_to_scalar_domain(&self.arena, ty);
+        let prev_dom = self.domains.insert(def, dom);
+        self.tx.record(UndoEntry::ScalarDom {
+            def,
+            prev: prev_dom,
+        });
+    }
+
+    /// Sets the active scalar domain refinement on `def` (undo-tracked).
+    pub fn set_scalar_domain(&mut self, def: DefId, dom: ScalarDomain) {
+        let prev = self.domains.insert(def, dom);
+        self.tx.record(UndoEntry::ScalarDom { def, prev });
+    }
+
+    /// Records the synthesized/checked type of `expr` (undo-tracked).
+    pub fn set_expr_type(&mut self, expr: ExprId, ty: TypeId) {
+        let prev = self.expr_types.insert(expr.0, ty);
+        self.tx.record(UndoEntry::ExprType { expr: expr.0, prev });
+    }
+
+    /// Records the uniquely selected callee for call/UFCS expression `expr` (undo-tracked).
+    pub fn set_selected_call(&mut self, expr: ExprId, def: DefId) {
+        let prev = self.selected_calls.insert(expr.0, def);
+        self.tx
+            .record(UndoEntry::SelectedCall { expr: expr.0, prev });
+    }
+
+    /// Marks the active branch as statically unreachable (undo-tracked).
+    pub fn mark_unreachable(&mut self) {
+        if !self.unreachable {
+            self.tx.record(UndoEntry::UnreachableFlag { prev: false });
+            self.unreachable = true;
+        }
+    }
+
+    /// Pushes a structured diagnostic into the bag.
+    pub fn push_diag(&mut self, diag: DiagDoc) {
+        self.diags.push(diag);
+    }
+
+    /// Consumes this session and returns the immutable [`TypedUnit`].
+    #[must_use]
+    pub fn into_typed_unit(self) -> TypedUnit {
+        let mut bag = DiagBag::new();
+        for d in self.diags {
+            bag.push(d);
+        }
+        TypedUnit {
+            arena: self.arena,
+            expr_types: self.expr_types,
+            def_types: self.def_types,
+            selected_calls: self.selected_calls,
+            diags: bag,
+        }
+    }
+}
+
+/// Converts a semantic [`TypeId`] into its best sound [`ScalarDomain`] approximation
+/// for `zed-domains::preimage::narrow_guard`.
+#[must_use]
+pub fn type_to_scalar_domain(arena: &TypeArena, ty: TypeId) -> ScalarDomain {
+    match arena.get(ty) {
+        Some(TypeNode::Never) => ScalarDomain::Bottom,
+        Some(TypeNode::Int(dom)) => ScalarDomain::Int(dom.clone()),
+        Some(TypeNode::Float(fd)) => match fd {
+            FloatDomain::F64(iv) => ScalarDomain::Float64(*iv),
+            FloatDomain::F32(iv) => ScalarDomain::Float32(*iv),
+            FloatDomain::F16(iv) => ScalarDomain::Float16(*iv),
+            FloatDomain::Bf16(iv) => ScalarDomain::Bf16(*iv),
+        },
+        Some(TypeNode::Diff(lhs, _)) => type_to_scalar_domain(arena, *lhs),
+        Some(TypeNode::Inter(items)) => {
+            let mut acc: Option<IntDomain> = None;
+            for &item in items {
+                if let Some(TypeNode::Int(d)) = arena.get(item) {
+                    acc = Some(match acc {
+                        None => d.clone(),
+                        Some(prev) => prev
+                            .meet(d, zed_num::DEFAULT_CRT_MAX_BITS)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(prev),
+                    });
+                }
+            }
+            acc.map_or(ScalarDomain::Top, ScalarDomain::Int)
+        }
+        _ => ScalarDomain::Top,
+    }
+}

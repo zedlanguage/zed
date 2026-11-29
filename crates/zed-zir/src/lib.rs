@@ -30,8 +30,21 @@ pub mod ir;
 mod ir_ops;
 /// Human-readable pretty-printer, summary formatter, and round-trip parser facade.
 pub mod pretty;
+mod rc_alias;
+/// Interprocedural and intra-region Perceus borrow inference (`O(V + E)`).
+pub mod rc_borrow;
+/// Exact Perceus `Dup`/`Drop`/`TryReuse` insertion and alias refinement planner.
+pub mod rc_insert;
+/// Iterative `O(V + E)` backward demand and last-use analysis over ZIR regions.
+pub mod rc_liveness;
+mod rc_model;
 /// Static last-use memory planning stub and backwards-compatible [`ZirGraph`] surface.
 pub mod rc_plan;
+/// Perceus in-place reuse layout matching and drop-to-reuse pairing.
+pub mod rc_reuse;
+/// Static Perceus RC balance and ownership-conservation verifier.
+pub mod rc_verify;
+mod rc_verify_modes;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
@@ -45,7 +58,7 @@ pub use codec_text::{TEXT_FORMAT_VERSION, decode_text, encode_text};
 pub use error::{CodecError, ZirError};
 pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
-    ZirType,
+    ValueRepr, ZirType,
 };
 pub use hash::{alpha_hash_func, alpha_hash_module, alpha_hash_region};
 pub use ir::{
@@ -54,5 +67,12 @@ pub use ir::{
     ZirModule,
 };
 pub use pretty::{format_module, format_summary, parse_module};
+pub use rc_borrow::{BorrowPlan, infer_borrows};
+pub use rc_insert::{
+    ModuleRcPlan, NodeRcOps, RcPlanError, RegionRcPlan, apply_alias_facts, plan_module_rc,
+};
+pub use rc_liveness::{LastUseSite, ModuleLiveness, RegionLiveness, analyze_liveness};
 pub use rc_plan::{MemoryPlan, OwnershipMode, ZirGraph, ZirNode, ZirOp, ZirRegion};
+pub use rc_reuse::{RcOp, ReuseLayout, ReuseSizeClass, alloc_layout, infer_value_layouts};
+pub use rc_verify::verify_rc_balance;
 pub use validate::validate_module;
