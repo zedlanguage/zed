@@ -226,7 +226,7 @@ All are answered by the general path or refused by it; no wrong answer has been 
 | planted 3-SAT image, v = 7, c = 30 seeds 2, 5; c = 60 seed 1 (I4.14; generator in `archive/r4/R4_CLAUDE.md` T5) | true (c = 30), false (c = 60) | refused (round 4 rerun; not rerun since) | none; I4.21 shows the general family is NP-hard |
 | n1-p40: `x < 2^(2^40) && x >= 0` (`library/r6-end/n1-p40.zed`) | true for every x >= 0 | refused (I6.4, confirmed r6) | building the power (Claude r6) runs out; Codex r6 reports powers unbuilt but does not decide |
 | 77 shift cases (I6.2, Claude r6 T1): a shift or reflection written into the formula moves the coordinate | answered under one writing, refused under another | seat only | needs a coordinate invariant under every shift (a canonical rotation per coprime base); Claude found no O(n log n) one when the per-base data has symmetries |
-| square of a cycle on 3n vertices (I6.8) | colorable when 3 divides the length | answered on main since 58d860a9a (`brooks::cycle_square`, ported from `pncx-r7-codex`; `pncx_cycle_square_models`, `pncx_cycle_square_oracle`; `pncx_cycle_square_core_scale` 8.19x at 8x size) | Codex's recognition from one degree-4 vertex's triangles, O(v + e) |
+| square of a cycle on 3n vertices (I6.8) | colorable when 3 divides the length | answered on main since 19e3a9b7b (`brooks::cycle_square`, ported from `pncx-r7-codex`; `pncx_cycle_square_models`, `pncx_cycle_square_oracle`; `pncx_cycle_square_core_scale` 8.19x at 8x size) | Codex's recognition from one degree-4 vertex's triangles, O(v + e) |
 | random 3-SAT image v = 200, c = 800 (I4.12) | unknown | no answer in 60 s, no message (r4); Codex r5: the time is in the probe's residue search, `decide` returns Shadows in 2.86 s (seat only) | Euclidean inverses in the probe (Codex r5, branch) |
 
 Open methods: bit-length comparison of a kept power against every other bound in the
@@ -243,9 +243,9 @@ short bound by the bound's own period (e4, e5).
   decision that the compiler is free of stops); Codex r7 (branch `pncx-r7-codex`,
   R7-CODEX-5) checks unit affine images independently and returns None on failure, which
   catches I2.1 in production (seat only), O(S log S); other Empty derivations unchecked.
-- Done in 58d860a9a: Codex's check, ported as `unit_image_restores` in `map_affine_mod`
+- Done in 19e3a9b7b: Codex's check, ported as `unit_image_restores` in `map_affine_mod`
   (`a_wrong_unit_image_fails_its_check`; `pncx_unit_image_check_scale` 8.79x at 8x size).
-  Negative control, I2.1 reintroduced on 58d860a9a, `zedc_presburger` and the sign12 suite:
+  Negative control, I2.1 reintroduced on the fix (58d860a9a before its rebase), `zedc_presburger` and the sign12 suite:
   without the check four solver tests give wrong verdicts
   (`r7_tests::a_bounded_regime_the_base_cannot_write_is_decided`,
   `a_regime_with_one_bound_the_base_cannot_write_is_decided`,
@@ -293,7 +293,7 @@ Zimmermann 2010; van der Hoeven 2022. Each round's `METAn.md` §2 says which wer
    section 2) and compare it with `library/r6-end/answers-c803059a.log`.
 1. Port from `pncx-r7-codex`: the nine-way test split and the wide-alias test (ignored,
    open), keeping the candidate's I6.3 and I6.11 fixes. Cycle squares and the unit-image
-   check are ported (58d860a9a).
+   check are ported (19e3a9b7b).
 2. U1 and U2 share one fix in zed-kernel (the product); measure it with
    `r7_tests::pncx_common_factor_parts_axis` (a test that fails on main, deferred to
    /home/luke/Work/wt/scratch/deferred-tests/PERF-negated-chain-unsolved.rs) and the `crt_bit_axis` command of
