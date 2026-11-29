@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { buildGraph, buildNodes, CommitList, lastLanding, ledgerCommits, parseLedger, parseQuestions, parseLog, parsePlan, resolveId, shapeProblems, shortLabel } from "./state.ts";
+import { buildGraph, buildNodes, CommitList, dollOf, lastLanding, ledgerCommits, parseLedger, parseQuestions, parseLog, parsePlan, parseTitleStatus, parseWaveHint, resolveId, shapeProblems, shortLabel, summarizeGraph } from "./state.ts";
+import { d3dagLayout } from "./d3dag.ts";
+import { stripTypeScriptTypes } from "node:module";
 
 const plan = `# Plan
 ## Items by level
@@ -733,4 +735,107 @@ test("the last landing is the last whole line of landings.log", () => {
   assert.equal(lastLanding(`9758c0fd2 2026-11-26T22:55:28Z /x topic/y\n${a}\n${b.slice(0, 50)}`), "14a171065 2026-11-26T22:55:28Z topic/pith-rows");
   assert.equal(lastLanding(""), "");
   assert.equal(lastLanding("short 2026-11-26T22:55:28Z /x topic/y\n"), "");
+});
+
+test("plan title status prefixes parse done, verifying, active, blocked, waiting, owner, files, doll, dependents, and summary", () => {
+  const md = `# Plan
+
+Current wave: Wave 1 (R0 Foundation)
+
+## Items by level
+
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| 0 | R0-01 | Done: Workspace foundation | M | no | none | \`Cargo.toml\`, \`crates/xtask\` |
+| 1 | R0-02 | Verifying [verifier]: Span and diagnostics | S | no | R0-01 | \`crates/zed-span\`, \`crates/zed-diag\` |
+| 1 | R0-03 | Active [w-kernel]: Lazy kernel | L | yes | R0-01 | \`crates/zed-kernel\` |
+| 1 | R0-04 | Ready shared data structures | M | no | R0-01 | \`crates/zed-ds\` |
+| 1 | R0-05 | Blocked [design]: Waiting on decision | S | no | R0-01 | \`crates/zed-opt\` |
+| 1 | R0-06 | Deferred: Later feature | S | no | R0-01 | \`zed/\` |
+| 2 | R1-01 | Downstream consumer | M | no | R0-02, R0-04 | \`crates/zed-types\` |
+`;
+  assert.equal(parseWaveHint(md), "Wave 1 (R0 Foundation)");
+  assert.equal(dollOf("R0-02"), "R0");
+  assert.equal(dollOf("R9-02c"), "R9");
+  assert.equal(dollOf("OTHER"), "");
+  assert.deepEqual(parseTitleStatus("Verifying [verifier]: Span and diagnostics"), {
+    state: "verifying",
+    owner: "verifier",
+    clean: "Span and diagnostics",
+  });
+  assert.deepEqual(parseTitleStatus("Active [w-kernel]: Lazy kernel"), {
+    state: "active",
+    owner: "w-kernel",
+    clean: "Lazy kernel",
+  });
+  assert.equal(shortLabel("Active [w-kernel]: Lazy kernel"), "Lazy kernel");
+  assert.equal(shortLabel("Verifying [verifier-2]: Exact numerics"), "Exact numerics");
+
+  const rows = parsePlan(md);
+  assert.deepEqual(rows[0].files, ["Cargo.toml", "crates/xtask"]);
+  const g = buildGraph({ plan: rows, log: [], ledger: [], onOrigin: () => true, now: 1000 });
+  assert.deepEqual(g.problems, []);
+  assert.deepEqual(shapeProblems(g.nodes), []);
+
+  const m = by(g.nodes);
+  assert.equal(m.get("R0-01")!.state, "done");
+  assert.equal(m.get("R0-02")!.state, "verifying");
+  assert.equal(m.get("R0-02")!.owner, "verifier");
+  assert.equal(m.get("R0-02")!.cleanTitle, "Span and diagnostics");
+  assert.deepEqual(m.get("R0-02")!.files, ["crates/zed-span", "crates/zed-diag"]);
+  assert.deepEqual(m.get("R0-02")!.dependents, ["R1-01"]);
+  assert.equal(m.get("R0-03")!.state, "active");
+  assert.equal(m.get("R0-03")!.owner, "w-kernel");
+  assert.equal(m.get("R0-04")!.state, "unstarted");
+  assert.equal(m.get("R0-04")!.ready, true);
+  assert.equal(m.get("R0-05")!.state, "blocked");
+  assert.equal(m.get("R0-05")!.owner, "design");
+  assert.equal(m.get("R0-06")!.state, "waiting");
+  assert.equal(m.get("R1-01")!.ready, false);
+
+  const summary = summarizeGraph(g.nodes, parseWaveHint(md));
+  assert.equal(summary.total, 7);
+  assert.equal(summary.done, 1);
+  assert.equal(summary.verifying, 1);
+  assert.equal(summary.active, 1);
+  assert.equal(summary.ready, 1);
+  assert.equal(summary.waiting, 1);
+  assert.equal(summary.deferred, 1);
+  assert.equal(summary.blocked, 1);
+  assert.equal(summary.wave, "Wave 1 (R0 Foundation)");
+  assert.deepEqual(summary.dolls.map((d) => d.id), ["R0", "R1"]);
+  assert.equal(summary.dolls[0].verifying, 1);
+});
+
+test("live docs/plan_dag.md has zero graph problems, covers R0-R9, lays out cleanly with zero overlaps, and client.ts strips to valid JS", () => {
+  const md = readFileSync(new URL("../../docs/plan_dag.md", import.meta.url), "utf8");
+  const rows = parsePlan(md);
+  assert.ok(rows.length >= 50, `expected >= 50 rows, got ${rows.length}`);
+  const g = buildGraph({ plan: rows, log: [], ledger: [], onOrigin: () => true, now: Date.now() });
+  assert.deepEqual(g.problems, []);
+  assert.deepEqual(shapeProblems(g.nodes), []);
+  const summary = summarizeGraph(g.nodes, parseWaveHint(md));
+  assert.deepEqual(summary.dolls.map((d) => d.id), ["R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"]);
+
+  const l = d3dagLayout({
+    nodes: g.nodes.map((n) => ({ id: n.id, w: 236, h: 68 })),
+    edges: g.nodes.flatMap((n) => n.needs.map((need): [string, string] => [need, n.id])),
+  });
+  const aspect = l.w / l.h;
+  assert.ok(aspect >= 0.4 && aspect <= 0.65, `expected balanced aspect ratio, got ${aspect.toFixed(3)}`);
+  const bs = Object.entries(l.boxes);
+  for (let i = 0; i < bs.length; i++) {
+    for (let j = i + 1; j < bs.length; j++) {
+      const [ia, a] = bs[i], [ib, b] = bs[j];
+      const hitX = Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 1;
+      const hitY = Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 1;
+      assert.ok(!(hitX && hitY), `overlapping boxes: ${ia} and ${ib}`);
+    }
+  }
+
+  const clientTs = readFileSync(new URL("./client.ts", import.meta.url), "utf8");
+  const js = stripTypeScriptTypes(clientTs);
+  assert.ok(js.includes("function render("));
+  // Verify valid JS syntax by compiling with Function constructor (does not execute).
+  new Function(js);
 });

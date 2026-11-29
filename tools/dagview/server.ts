@@ -1,7 +1,7 @@
 // Serves the live plan view on http://127.0.0.1:4317 (PORT overrides the port).
 // Run with `node tools/dagview/server.ts`. Node strips TypeScript types natively.
 //
-// Reads docs/plan_dag.md as the single source of truth, plus git refs and
+// Reads docs/plan_dag.md as the authoritative plan, plus git refs and
 // /proc/loadavg. Optional external log/ledger paths are read only when
 // explicitly configured via DAGVIEW_WT / DAGVIEW_QUESTIONS environment vars.
 // Lays out the plan graph when the page posts to /api/layout (see layout.ts)
@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import { watch } from "node:fs";
-import { mkdir, open, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
@@ -24,7 +24,9 @@ import {
   parseLog,
   parsePlan,
   parseQuestions,
+  parseWaveHint,
   resolveId,
+  summarizeGraph,
 } from "./state.ts";
 import { Layouts, layoutInWorker } from "./layout.ts";
 import type { Graph } from "./layout.ts";
@@ -131,8 +133,10 @@ async function state() {
     now,
     held: parseQuestions(questionsText),
   });
+  const summary = summarizeGraph(nodes, parseWaveHint(plan));
   return {
     now,
+    summary,
     nodes,
     log: log.slice(-60).reverse(),
     problems: [...problems, ...shapeProblems(nodes)],
@@ -175,6 +179,24 @@ function watchNames(dir: string, names: string[]): void {
   }
 }
 watchNames(join(repo, "docs"), ["plan_dag.md"]);
+// Lightweight mtime safety fallback in case an atomic rename coalesces fs.watch events.
+const planPath = join(repo, "docs/plan_dag.md");
+let lastPlanSig = "";
+setInterval(async () => {
+  try {
+    const s = await stat(planPath);
+    const sig = `${s.mtimeMs}:${s.size}`;
+    if (lastPlanSig !== "" && sig !== lastPlanSig) changed();
+    lastPlanSig = sig;
+  } catch {
+    // Ignore transient atomic-replace window.
+  }
+}, 2000).unref();
+
+// Periodic SSE keepalive so browser tabs stay connected across idle periods.
+setInterval(() => {
+  for (const res of listeners) res.write(": ping\n\n");
+}, 25_000).unref();
 if (work !== "") {
   watchNames(work, ["running-log.md", "ledger.jsonl", "landings.log"]);
 }

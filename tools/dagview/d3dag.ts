@@ -294,7 +294,7 @@ function layoutOnce(g: Graph, ops: Operators, prev: Record<string, number> | und
       for (const n of nodes) if (had(n)) top.set(prev![n.data.id], Math.min(top.get(prev![n.data.id]) ?? Infinity, prevAt![n.data.id].y));
       half = Int8Array.from(nodes, (n) => (had(n) ? (prevAt![n.data.id].y > top.get(prev![n.data.id])! ? 1 : 0) : -1));
     }
-    const split = splitRows(balanced, x, half, parents, children);
+    const split = splitRows(balanced, x, half, parents, children, rowLimitUsed);
     // From an earlier layout, the rows after the split start from the earlier
     // picture in the same way, so that a relayout moves few nodes.
     if (seeded) {
@@ -682,10 +682,10 @@ function layersOnce(base: Int32Array, parents: number[][], children: number[][],
 // over the edges with a difference array for the lanes; counting each edge's
 // lanes row by row would cost the total edge span, O(m L).
 const LANE = 8;
-export function shapeOf(y: Int32Array, size: { w: ArrayLike<number>; h: ArrayLike<number> }, parents: number[][], children: number[][], work?: Work): { w: number; h: number } {
+export function shapeOf(y: Int32Array, size: { w: ArrayLike<number>; h: ArrayLike<number> }, parents: number[][], children: number[][], work?: Work, minLimit = 0): { w: number; h: number } {
   const n = y.length;
   if (!n) return { w: 2 * PAD, h: 2 * PAD };
-  const rows = splitRows(y, Int32Array.from({ length: n }, (_, i) => i), undefined, parents, children) ?? y;
+  const rows = splitRows(y, Int32Array.from({ length: n }, (_, i) => i), undefined, parents, children, minLimit) ?? y;
   let R = 0;
   for (const v of rows) R = Math.max(R, v + 1);
   const sum = new Float64Array(R), tall = new Float64Array(R), count = new Int32Array(R), lanes = new Int32Array(R + 1);
@@ -751,7 +751,7 @@ export function fitLayers(base: Int32Array, size: { w: ArrayLike<number>; h: Arr
     let p = probed.get(K);
     if (!p) {
       const y = layersAt(base, parents, children, K, work);
-      const s = shapeOf(y, size, parents, children, work);
+      const s = shapeOf(y, size, parents, children, work, K);
       probed.set(K, (p = { y, ratio: (e * s.w) / s.h }));
     }
     return p;
@@ -1652,7 +1652,7 @@ export function compactLayers(y: Int32Array, work?: Work): number {
 // Complexity tradeoff: O(n log n + m) for sorting the counts and each split
 // row by x and reading each source's children once, against O(n + m) with a
 // selection algorithm for the median; n log n is milliseconds here.
-export function splitRows(y: Int32Array, x: ArrayLike<number>, half?: Int8Array, parents?: number[][], children?: number[][]): Int32Array | null {
+export function splitRows(y: Int32Array, x: ArrayLike<number>, half?: Int8Array, parents?: number[][], children?: number[][], minLimit = 0): Int32Array | null {
   const n = y.length;
   let L = 0;
   for (const v of y) L = Math.max(L, v + 1);
@@ -1660,9 +1660,13 @@ export function splitRows(y: Int32Array, x: ArrayLike<number>, half?: Int8Array,
   for (const v of y) c[v]++;
   const sorted = Int32Array.from(c).sort();
   const median = L % 2 ? sorted[(L - 1) / 2] : (sorted[L / 2 - 1] + sorted[L / 2]) / 2;
+  // Never split rows that are already at or under min(minLimit, 6) cards wide,
+  // so small/medium DAGs with a low median row count (1-3) keep sibling cards
+  // on one horizontal row instead of stacking 4-6 cards vertically.
+  const limit = Math.max(1.5 * median, Math.min(minLimit, 6));
   const rows = new Map<number, number[]>();
   for (let i = 0; i < n; i++) {
-    if (c[y[i]] > 1.5 * median) {
+    if (c[y[i]] > limit) {
       let r = rows.get(y[i]);
       if (!r) rows.set(y[i], (r = []));
       r.push(i);
@@ -1679,10 +1683,10 @@ export function splitRows(y: Int32Array, x: ArrayLike<number>, half?: Int8Array,
   if (children) {
     for (let i = 0; i < n; i++) {
       if (!isSource(i, parents!, children)) continue;
-      if (c[y[i]] > 1.5 * median) lower[i] = 1;
+      if (c[y[i]] > limit) lower[i] = 1;
       let pick = -1;
       for (const k of children[i]) {
-        if (y[k] !== y[i] + 1 || !(c[y[k]] > 1.5 * median)) continue;
+        if (y[k] !== y[i] + 1 || !(c[y[k]] > limit)) continue;
         if (pick < 0 || x[k] < x[pick] || (x[k] === x[pick] && k < pick)) pick = k;
       }
       if (pick >= 0) lower[pick] = 0;

@@ -1,0 +1,233 @@
+//! Block statement parsing, binding/push helpers, and `O(1)`-bracket lookahead.
+
+use crate::ast::{BindTarget, Expr, ExprId, PushTarget, Stmt, TypeId};
+use crate::parser::Parser;
+use crate::parser::expr::BlockItem;
+use crate::token::{Keyword, TokenKind};
+
+impl Parser<'_> {
+    /// Parses one statement or trailing expression inside a `{ ... }` block.
+    pub(crate) fn parse_block_item(&mut self) -> BlockItem {
+        let start = self.current().span;
+        if self.at_kw(Keyword::Return) {
+            self.bump();
+            let mut vals = Vec::new();
+            if !self.at(TokenKind::Semi) {
+                vals.push(self.parse_expr());
+                while self.eat(TokenKind::Comma).is_some() {
+                    vals.push(self.parse_expr());
+                }
+            }
+            if self.expect(TokenKind::Semi).is_none() {
+                self.sync_to_stmt();
+            }
+            let span = start.merge(self.prev_span());
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Return(vals), span));
+        }
+        if matches!(
+            self.peek(),
+            TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local)
+        ) || self.looks_like_function_decl()
+            || self.looks_like_method_decl()
+        {
+            let decl = self.parse_decl();
+            let span = self.arena.decl_span(decl).unwrap_or(start);
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(decl), span));
+        }
+        if self.looks_like_push() {
+            let (target, value) = self.parse_push_parts();
+            let span = start.merge(self.prev_span());
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Push { target, value }, span));
+        }
+        if self.looks_like_binding() {
+            let (targets, ty, value) = self.parse_binding_parts();
+            let span = start.merge(self.prev_span());
+            return BlockItem::Stmt(
+                self.arena
+                    .alloc_stmt(Stmt::Bind { targets, ty, value }, span),
+            );
+        }
+        let expr = self.parse_expr();
+        if matches!(self.arena.expr(expr), Some(Expr::Error)) {
+            self.sync_to_stmt();
+            let span = start.merge(self.prev_span());
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Error, span));
+        }
+        if self.eat(TokenKind::Semi).is_some() {
+            let span = start.merge(self.prev_span());
+            BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(expr), span))
+        } else if self.at(TokenKind::RBrace) {
+            BlockItem::Tail(expr)
+        } else {
+            let found = self.current();
+            self.error_unexpected("`;` or `}`", found);
+            self.sync_to_stmt();
+            let span = start.merge(self.prev_span());
+            BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(expr), span))
+        }
+    }
+
+    pub(crate) fn parse_push_parts(&mut self) -> (PushTarget, ExprId) {
+        let path = self.parse_path();
+        let port = if self.eat(TokenKind::ColonColon).is_some() {
+            self.expect_ident("port name").map(|(s, _)| s)
+        } else {
+            None
+        };
+        self.expect(TokenKind::LeftArrow);
+        let value = self.parse_expr();
+        if self.expect(TokenKind::Semi).is_none() {
+            self.sync_to_stmt();
+        }
+        (PushTarget { path, port }, value)
+    }
+
+    pub(crate) fn parse_binding_parts(&mut self) -> (Vec<BindTarget>, Option<TypeId>, ExprId) {
+        // Optional contextual `let` prefix when followed by a binder (`let x = ...;`).
+        if let TokenKind::Ident(sym) = self.peek()
+            && self.interner.resolve(sym) == Some("let")
+            && matches!(self.peek_at(1), TokenKind::Ident(_) | TokenKind::Underscore)
+        {
+            self.bump();
+        }
+        let mut targets = Vec::new();
+        loop {
+            match self.peek() {
+                TokenKind::Ident(sym) => {
+                    self.bump();
+                    targets.push(BindTarget::Name(sym));
+                }
+                TokenKind::Underscore => {
+                    self.bump();
+                    targets.push(BindTarget::Wild);
+                }
+                _ => break,
+            }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let ty = if targets.len() == 1 && self.eat(TokenKind::Colon).is_some() {
+            Some(self.parse_type())
+        } else {
+            None
+        };
+        self.expect(TokenKind::Eq);
+        let value = self.parse_expr();
+        if self.expect(TokenKind::Semi).is_none() {
+            self.sync_to_stmt();
+        }
+        (targets, ty, value)
+    }
+
+    pub(crate) fn looks_like_function_decl(&self) -> bool {
+        if !matches!(self.peek(), TokenKind::Ident(_)) || self.peek_at(1) != TokenKind::LParen {
+            return false;
+        }
+        let Some(close) = self.find_matching_paren(self.pos + 1) else {
+            return false;
+        };
+        matches!(
+            self.tokens.get(close + 1).map(|t| t.kind),
+            Some(TokenKind::Arrow | TokenKind::Eq | TokenKind::LBrace)
+        )
+    }
+
+    pub(crate) fn looks_like_method_decl(&self) -> bool {
+        if !matches!(self.peek(), TokenKind::Ident(_))
+            || self.peek_at(1) != TokenKind::Dot
+            || !matches!(self.peek_at(2), TokenKind::Ident(_))
+        {
+            return false;
+        }
+        let after = if self.peek_at(3) == TokenKind::LParen {
+            let Some(close) = self.find_matching_paren(self.pos + 3) else {
+                return false;
+            };
+            close + 1
+        } else {
+            self.pos + 3
+        };
+        matches!(
+            self.tokens.get(after).map(|t| t.kind),
+            Some(TokenKind::Arrow | TokenKind::Eq | TokenKind::LBrace)
+        )
+    }
+
+    pub(crate) fn looks_like_push(&self) -> bool {
+        if !matches!(self.peek(), TokenKind::Ident(_)) {
+            return false;
+        }
+        let mut i = self.pos + 1;
+        while self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Dot)
+            && matches!(
+                self.tokens.get(i + 1).map(|t| t.kind),
+                Some(TokenKind::Ident(_))
+            )
+        {
+            i += 2;
+        }
+        if self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::ColonColon)
+            && matches!(
+                self.tokens.get(i + 1).map(|t| t.kind),
+                Some(TokenKind::Ident(_))
+            )
+        {
+            i += 2;
+        }
+        self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::LeftArrow)
+    }
+
+    pub(crate) fn looks_like_binding(&self) -> bool {
+        let mut i = self.pos;
+        if let TokenKind::Ident(sym) = self.peek()
+            && self.interner.resolve(sym) == Some("let")
+            && matches!(self.peek_at(1), TokenKind::Ident(_) | TokenKind::Underscore)
+        {
+            i += 1;
+        }
+        if !matches!(
+            self.tokens.get(i).map(|t| t.kind),
+            Some(TokenKind::Ident(_) | TokenKind::Underscore)
+        ) {
+            return false;
+        }
+        i += 1;
+        if self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Eq) {
+            return true;
+        }
+        if self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Colon) {
+            let mut j = i + 1;
+            while let Some(tok) = self.tokens.get(j) {
+                match tok.kind {
+                    TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                        if let Some(close) = self.find_matching_paren(j) {
+                            j = close + 1;
+                        } else {
+                            return false;
+                        }
+                    }
+                    TokenKind::Eq => return true,
+                    TokenKind::Semi
+                    | TokenKind::RBrace
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::Eof => return false,
+                    _ => j += 1,
+                }
+            }
+            return false;
+        }
+        while self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Comma) {
+            i += 1;
+            if !matches!(
+                self.tokens.get(i).map(|t| t.kind),
+                Some(TokenKind::Ident(_) | TokenKind::Underscore)
+            ) {
+                return false;
+            }
+            i += 1;
+        }
+        self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Eq)
+    }
+}

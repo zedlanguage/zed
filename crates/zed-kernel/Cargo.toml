@@ -9,8 +9,13 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+zed-hash.workspace = true
 zed-intern.workspace = true
 zed-num.workspace = true
+zed-span.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

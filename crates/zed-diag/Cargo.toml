@@ -1,6 +1,6 @@
 [package]
 name = "zed-diag"
-description = "Structured compiler diagnostics, verified repair edits, and plain-English rendering"
+description = "Structured compiler diagnostics, verified repair edits, and plain/ANSI/JSON rendering"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -8,7 +8,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 zed-span.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

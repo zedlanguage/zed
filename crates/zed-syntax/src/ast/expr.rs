@@ -1,0 +1,341 @@
+//! Expression AST nodes and operator enums stored in [`super::AstArena`].
+
+use zed_intern::SymId;
+use zed_span::Span;
+
+use super::{ExprId, PatId, StmtId, TypeId};
+
+/// Unary prefix operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    /// `-`
+    Neg,
+    /// `!`
+    Not,
+}
+
+/// Binary operator on expressions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    /// `||`
+    Or,
+    /// `&&`
+    And,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `in`
+    In,
+    /// `not in`
+    NotIn,
+    /// `><`
+    Reduce,
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `++`
+    Concat,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `div`
+    IntDiv,
+    /// `mod`
+    Mod,
+    /// `^`
+    Pow,
+}
+
+impl BinOp {
+    /// Returns the canonical Zed source spelling of this operator.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Or => "||",
+            Self::And => "&&",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::In => "in",
+            Self::NotIn => "not in",
+            Self::Reduce => "><",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Concat => "++",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::IntDiv => "div",
+            Self::Mod => "mod",
+            Self::Pow => "^",
+        }
+    }
+}
+
+/// Range endpoint exclusivity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RangeKind {
+    /// Half-open `a..<b`.
+    Below,
+    /// Closed `a..=b`.
+    Through,
+    /// Open upper bound `a..`.
+    Open,
+}
+
+impl RangeKind {
+    /// Returns the canonical range operator spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Below => "..<",
+            Self::Through => "..=",
+            Self::Open => "..",
+        }
+    }
+}
+
+/// Positional or named argument in a call expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallArg {
+    /// Optional argument label (`name: value` or shorthand `name:`).
+    pub label: Option<SymId>,
+    /// Argument expression (for `name:` shorthand, `None`).
+    pub value: Option<ExprId>,
+    /// Span covering the argument.
+    pub span: Span,
+}
+
+/// Field entry inside a record display `{ x: 1, y: }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordField {
+    /// Field name.
+    pub name: SymId,
+    /// Field value expression (`None` for punned `name:`).
+    pub value: Option<ExprId>,
+    /// Span covering the entry.
+    pub span: Span,
+}
+
+/// Field update entry inside `base with { path = value }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldUpdate {
+    /// Dotted field path (`x` or `c.x`).
+    pub path: Vec<SymId>,
+    /// Replacement expression.
+    pub value: ExprId,
+    /// Span covering the update.
+    pub span: Span,
+}
+
+/// Single `else` failure handler tail attached to an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElseArm {
+    /// Optional atom/union pattern (`None` for bare `else fallback`).
+    pub pat: Option<PatId>,
+    /// Fallback expression.
+    pub body: ExprId,
+    /// Span covering this `else` tail.
+    pub span: Span,
+}
+
+/// Single arm of a `match` expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchArm {
+    /// Arm pattern.
+    pub pat: PatId,
+    /// Optional `where` guard expression.
+    pub guard: Option<ExprId>,
+    /// Arm body expression.
+    pub body: ExprId,
+    /// Span covering the arm.
+    pub span: Span,
+}
+
+/// Function or lambda parameter declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Param {
+    /// Whether declared with `positional`.
+    pub positional: bool,
+    /// Parameter name.
+    pub name: SymId,
+    /// Optional type annotation.
+    pub ty: Option<TypeId>,
+    /// Optional default expression.
+    pub default: Option<ExprId>,
+    /// Span covering the parameter.
+    pub span: Span,
+}
+
+/// Surface expression stored in [`super::AstArena`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expr {
+    /// Integer literal stored as interned lexeme text.
+    Int(SymId),
+    /// Exact rational literal stored as interned lexeme text (`3r`, `0.5r`).
+    Rat(SymId),
+    /// Floating-point literal stored as interned lexeme text (`1.5f32`).
+    Float(SymId),
+    /// String literal stored as interned raw token text.
+    String(SymId),
+    /// Boolean literal.
+    Bool(bool),
+    /// Identifier reference.
+    Name(SymId),
+    /// Receiver keyword `this`.
+    This,
+    /// Atom literal `#name`.
+    Atom(SymId),
+    /// Prefix unary expression (`-x`, `!flag`).
+    Unary {
+        /// Prefix operator.
+        op: UnaryOp,
+        /// Operand expression handle.
+        operand: ExprId,
+    },
+    /// Binary expression (`lhs op rhs`).
+    Binary {
+        /// Binary operator.
+        op: BinOp,
+        /// Left operand handle.
+        lhs: ExprId,
+        /// Right operand handle.
+        rhs: ExprId,
+    },
+    /// Type test `expr is [not] ty`.
+    Is {
+        /// Tested expression.
+        expr: ExprId,
+        /// True for `is not`.
+        negated: bool,
+        /// Target type.
+        ty: TypeId,
+    },
+    /// Range expression `start..<end`, `start..=end`, or `start..`.
+    Range {
+        /// Lower bound expression.
+        start: ExprId,
+        /// Exclusivity kind.
+        kind: RangeKind,
+        /// Upper bound expression (`None` for open `start..`).
+        end: Option<ExprId>,
+    },
+    /// Function call `callee(args...)`.
+    Call {
+        /// Called expression.
+        callee: ExprId,
+        /// Call arguments.
+        args: Vec<CallArg>,
+    },
+    /// Dedicated infix call `lhs ~op~ rhs` (never a boolean flag on `Call`).
+    InfixCall {
+        /// Infix function name.
+        op: SymId,
+        /// Left operand.
+        lhs: ExprId,
+        /// Right operand.
+        rhs: ExprId,
+    },
+    /// UFCS method call `receiver.method(args...)`.
+    MethodCall {
+        /// Receiver expression.
+        receiver: ExprId,
+        /// Method name.
+        method: SymId,
+        /// Arguments after receiver.
+        args: Vec<CallArg>,
+    },
+    /// Field access `receiver.field`.
+    Field {
+        /// Receiver expression.
+        receiver: ExprId,
+        /// Field name.
+        field: SymId,
+    },
+    /// Safe field access `receiver?.field`.
+    SafeField {
+        /// Receiver expression.
+        receiver: ExprId,
+        /// Field name.
+        field: SymId,
+    },
+    /// Facet/introspection read `receiver::facet`.
+    ReadFacet {
+        /// Receiver expression.
+        receiver: ExprId,
+        /// Facet name.
+        facet: SymId,
+    },
+    /// Indexing expression `receiver[index]`.
+    Index {
+        /// Indexed expression.
+        receiver: ExprId,
+        /// Index expression.
+        index: ExprId,
+    },
+    /// Tuple expression `()`, `(a,)`, `(a, b)`.
+    Tuple(Vec<ExprId>),
+    /// Array literal `[a, b, c]`.
+    Array(Vec<ExprId>),
+    /// Record display `{ x: 1, y: 2 }`.
+    Record(Vec<RecordField>),
+    /// Block `{ stmt; ... tail? }`.
+    Block {
+        /// Statements in source order.
+        stmts: Vec<StmtId>,
+        /// Optional trailing result expression.
+        tail: Option<ExprId>,
+    },
+    /// Lambda expression `x -> body` or `(a, b) -> body`.
+    Lambda {
+        /// Lambda parameters.
+        params: Vec<Param>,
+        /// Lambda body.
+        body: ExprId,
+    },
+    /// Conditional `if cond { ... } else { ... }`.
+    If {
+        /// Condition expression.
+        cond: ExprId,
+        /// Then branch expression (block).
+        then_branch: ExprId,
+        /// Optional else branch (`If` or `Block`).
+        else_branch: Option<ExprId>,
+    },
+    /// Failure handling chain `expr else #atom -> fallback ...`.
+    Else {
+        /// Fallible base expression.
+        expr: ExprId,
+        /// Chained `else` handler arms.
+        arms: Vec<ElseArm>,
+    },
+    /// Pattern match `match scrutinee { arms... }`.
+    Match {
+        /// Matched expression.
+        scrutinee: ExprId,
+        /// Match arms.
+        arms: Vec<MatchArm>,
+    },
+    /// Functional struct update `base with { field = value, ... }`.
+    With {
+        /// Base value expression.
+        base: ExprId,
+        /// Field updates.
+        updates: Vec<FieldUpdate>,
+    },
+    /// Recovery placeholder emitted when expression parsing fails.
+    Error,
+}

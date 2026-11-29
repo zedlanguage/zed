@@ -51,6 +51,24 @@ recursive boundaries.
   Avoid god-structs and minimize monomorphization bloat via non-generic inner
   functions.
 
+### DRY & Bottom-Up Layering Across the DAG
+1. **Reuse lower layers first:** Before writing any algorithm or data structure,
+   check whether it already exists in a lower layer of the crate DAG. If it
+   does, use it—cleanly generalizing the lower-layer abstraction when needed
+   rather than copying or re-implementing it upstream.
+2. **Lift cross-crate primitives once:** When a needed algorithm or data
+   structure does not yet exist, ask whether it is broadly useful across
+   multiple crates (for example: generic `Arena<Id, T>`, `BitSet`, `UnionFind`,
+   iterative DFS/SCC/Bourdoncle weak topological ordering/dominators, radix
+   sort, interval/range operations, or persistent trees). If so, place it
+   **once** in the appropriate lower layer rather than duplicating variants
+   across `zed-domains`, `zed-types`, `zed-zir`, `zed-opt`, or other crates.
+3. **Keep local code genuinely crate-specific:** Implement an algorithm or data
+   structure locally only when it is specific to that single crate.
+4. **Enforce on every review:** Reviews check for cross-crate algorithm and
+   data-structure duplication; duplicated primitives must be lifted into the
+   right lower layer before merging.
+
 ---
 
 ## 3. Zero Hidden Global State
@@ -66,15 +84,52 @@ recursive boundaries.
 
 ---
 
-## 4. `O(n log n)` Complexity & Determinism by Construction
+## 4. `O(n log n)` Complexity, Tractable Fragments & Determinism
 
-- **Strict scaling rule:** Every compiler pass, solver path, and runtime
-  operation must scale as `O(n log n)` or better. Under `zed-benchkit`, an `8x`
-  input-size increase must stay **`<= 9.0x` preferred** and **`< 10.5x` hard
-  limit** in both CPU work (retired instructions / wall time) and allocated
-  bytes. Never add quadratic escape hatches or widen thresholds to pass tests.
-- **Zero result-changing arbitrary thresholds:** No hidden iteration caps,
-  round limits, or retry budgets whose crossing changes compiler verdicts.
+- **Default ceiling = `O(n log n)`:** Every compiler pass, solver path,
+  optimizer pass, and runtime operation must target `O(n log n)` or better.
+  Under `zed-benchkit`, an `8x` input-size increase must stay **`<= 9.0x`
+  preferred** and **`< 10.5x` hard limit** in both CPU work (retired
+  instructions / wall time) and allocated bytes. Never add quadratic escape
+  hatches or widen thresholds to pass tests.
+- **Tractable fragments & deterministic refusal for superlinear/NP-complete
+  problems:** When a problem is NP-complete or provably worse than `O(n log n)`
+  with no general `O(n log n)` algorithm:
+  1. Identify the **largest tractable subset** of practical real-world cases
+     that can be **provably solved exactly** in `O(n log n)` via a clean
+     fast-path algorithm (such as intervals, congruences, difference
+     constraints, UTVPI, acyclic or bounded-treewidth linear systems,
+     Horn/monotone fragments, or structural fast paths).
+  2. **Deterministically refuse** inputs outside that tractable fragment that
+     would trigger quadratic or exponential blowup, returning a clear
+     structural refusal diagnostic with an actionable repair menu—never
+     heuristic wall-clock timeouts or silent unsound approximations.
+- **Strict `O(n^2)` and `O(n^3)` exceptions:**
+  - `O(n^2)` is allowed **only** when all `n^2` pairs or items must genuinely
+    be examined individually and no index, tree, or hash table can reduce the
+    complexity to `O(n log n)`. Every such routine must document this proof
+    explicitly in a code comment.
+  - `O(n^3)` or worse is **never acceptable** except in the rarest provably
+    irreducible cases (for example, matrix-chain multiplication dynamic
+    programming where `O(n^3)` cannot be avoided), and even then must carry an
+    explicit bound and justification comment.
+- **Zero behavior-changing thresholds or heuristics:** Algorithm output,
+  precision, completeness, ordering, and diagnostics must **never** change
+  across any input-size threshold, iteration cap, round limit, or arbitrary
+  cutoff. Everything must be clean, generic, and predictable.
+  - *Sole quasi-exception — strictly equal-output performance crossovers:*
+    Switching between two algorithms `A` and `B` at a crossover point is
+    allowed **only** when `A` and `B` have genuinely different performance
+    strengths and weaknesses across input sizes (dramatic curve crossing) and
+    carry a **mathematical proof (documented inline in code comments) that
+    `A(x) == B(x)` for all inputs `x`**—never merely empirical testing near the
+    threshold.
+  - Every such crossover must: (a) never alter any result, ordering, or
+    diagnostic, verified by differential tests checking `A(x) == B(x)` across
+    sizes straddling the crossover on top of the mathematical proof; and (b)
+    keep the crossover parameter isolated and platform-calibrated (or
+    dynamically determined at runtime where appropriate), never baked into
+    language semantics or altered by whether instrumentation/metering is active.
 - **Deterministic collections:** Prefer dense `Vec` indexed by `u32` ID,
   `BTreeMap`/`BTreeSet`, or sorted slices. Use `zed_hash::FastHashMap` only for
   lookup-only tables and **never** iterate hash maps in order-sensitive paths

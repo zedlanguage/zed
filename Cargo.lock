@@ -975,6 +975,8 @@ dependencies = [
 name = "zed-diag"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
+ "zed-benchkit",
  "zed-span",
 ]
 
@@ -1007,6 +1009,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "rustc-hash",
+ "thiserror",
+ "zed-benchkit",
 ]
 
 [[package]]
@@ -1015,6 +1019,7 @@ version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.1",
  "rustc-hash",
+ "thiserror",
  "zed-benchkit",
 ]
 
@@ -1023,8 +1028,11 @@ name = "zed-kernel"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
+ "zed-hash",
  "zed-intern",
  "zed-num",
+ "zed-span",
 ]
 
 [[package]]
@@ -1035,6 +1043,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "thiserror",
+ "zed-benchkit",
 ]
 
 [[package]]
@@ -1065,6 +1074,9 @@ dependencies = [
 [[package]]
 name = "zed-span"
 version = "0.1.0"
+dependencies = [
+ "zed-benchkit",
+]
 
 [[package]]
 name = "zed-stage"
@@ -1079,6 +1091,7 @@ name = "zed-syntax"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
  "zed-intern",
  "zed-span",
 ]

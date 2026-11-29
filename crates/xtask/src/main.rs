@@ -64,6 +64,28 @@ struct LibSection {
     crate_type: Vec<String>,
 }
 
+/// Live execution status extracted from a `docs/plan_dag.md` row title prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanStatus {
+    Done,
+    Verifying,
+    Active,
+    Blocked,
+    Waiting,
+    Scheduled,
+}
+
+/// Summary counts computed from `docs/plan_dag.md`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlanSummary {
+    total: usize,
+    done: usize,
+    verifying: usize,
+    active: usize,
+    ready: usize,
+    blocked: usize,
+}
+
 /// Parsed row from the `## Items by level` table of `docs/plan_dag.md`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlanRow {
@@ -71,6 +93,36 @@ struct PlanRow {
     id: String,
     title: String,
     needs: Vec<String>,
+}
+
+fn parse_plan_status(title: &str) -> PlanStatus {
+    let trimmed = title.trim();
+    for (prefix, status) in [
+        ("Done", PlanStatus::Done),
+        ("Verifying", PlanStatus::Verifying),
+        ("Active", PlanStatus::Active),
+        ("Blocked", PlanStatus::Blocked),
+        ("Waiting", PlanStatus::Waiting),
+        ("Deferred", PlanStatus::Waiting),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.starts_with(':') {
+                return status;
+            }
+            if let Some(after_bracket) = rest.trim_start().strip_prefix('[')
+                && let Some((_, tail)) = after_bracket.split_once(']')
+                && tail.starts_with(':')
+            {
+                return status;
+            }
+            if status == PlanStatus::Done
+                && rest.chars().next().is_some_and(|c| !c.is_alphanumeric())
+            {
+                return PlanStatus::Done;
+            }
+        }
+    }
+    PlanStatus::Scheduled
 }
 
 fn workspace_root() -> PathBuf {
@@ -299,12 +351,52 @@ fn validate_plan_rows(rows: &[PlanRow]) -> Result<()> {
                 }
             }
         }
+        if parse_plan_status(&row.title) == PlanStatus::Done {
+            for need in &row.needs {
+                if parse_plan_status(&by_id[need].title) != PlanStatus::Done {
+                    bail!(
+                        "plan_dag row `{}` is marked Done but prerequisite `{need}` is not Done",
+                        row.id
+                    );
+                }
+            }
+        }
         ancestors.insert(id.clone(), set);
     }
     Ok(())
 }
 
-fn check_plan_dag(root: &Path) -> Result<(usize, usize)> {
+fn summarize_plan_rows(rows: &[PlanRow]) -> PlanSummary {
+    let statuses: BTreeMap<&str, PlanStatus> = rows
+        .iter()
+        .map(|r| (r.id.as_str(), parse_plan_status(&r.title)))
+        .collect();
+    let mut summary = PlanSummary {
+        total: rows.len(),
+        ..PlanSummary::default()
+    };
+    for row in rows {
+        match statuses[row.id.as_str()] {
+            PlanStatus::Done => summary.done += 1,
+            PlanStatus::Verifying => summary.verifying += 1,
+            PlanStatus::Active => summary.active += 1,
+            PlanStatus::Blocked => summary.blocked += 1,
+            PlanStatus::Waiting => {}
+            PlanStatus::Scheduled => {
+                if row
+                    .needs
+                    .iter()
+                    .all(|n| statuses.get(n.as_str()) == Some(&PlanStatus::Done))
+                {
+                    summary.ready += 1;
+                }
+            }
+        }
+    }
+    summary
+}
+
+fn check_plan_dag(root: &Path) -> Result<PlanSummary> {
     let path = root.join("docs/plan_dag.md");
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
@@ -313,8 +405,7 @@ fn check_plan_dag(root: &Path) -> Result<(usize, usize)> {
         bail!("docs/plan_dag.md parsed 0 rows");
     }
     validate_plan_rows(&rows)?;
-    let done = rows.iter().filter(|r| r.title.starts_with("Done")).count();
-    Ok((rows.len(), done))
+    Ok(summarize_plan_rows(&rows))
 }
 
 fn find_llvm_tools() -> Result<(PathBuf, PathBuf)> {
@@ -462,9 +553,10 @@ fn run_task(root: &Path, task: Task) -> Result<()> {
     match task {
         Task::CheckDag => {
             let crates = check_workspace_dag(root)?;
-            let (rows, done) = check_plan_dag(root)?;
+            let plan = check_plan_dag(root)?;
             println!(
-                "check-dag OK: {crates} workspace crates (5-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {rows} rows ({done} done, 0 cycles, 0 redundant edges)"
+                "check-dag OK: {crates} workspace crates (5-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges)",
+                plan.total, plan.done, plan.verifying, plan.active, plan.ready
             );
         }
         Task::Check => {
@@ -536,9 +628,9 @@ mod tests {
         assert_eq!(crate_layer("unknown"), None);
 
         assert_eq!(check_workspace_dag(&root).unwrap(), 21);
-        let (rows, done) = check_plan_dag(&root).unwrap();
-        assert!(rows >= 30);
-        assert!(done >= 3);
+        let plan = check_plan_dag(&root).unwrap();
+        assert!(plan.total >= 50);
+        assert!(plan.done >= 2);
         assert!(run_task(&root, Task::CheckDag).is_ok());
         assert!(find_llvm_tools().is_ok());
         assert!(run_cmd(&root, "true", &[], &[]).is_ok());
@@ -599,6 +691,85 @@ mod tests {
         );
         assert_eq!(extract_json_executable(r#"{"executable":""}"#), None);
         assert_eq!(extract_json_executable(r#"{"other":"x"}"#), None);
+
+        assert_eq!(parse_plan_status("Done: ok"), PlanStatus::Done);
+        assert_eq!(
+            parse_plan_status("Verifying [verifier]: ok"),
+            PlanStatus::Verifying
+        );
+        assert_eq!(
+            parse_plan_status("Active [w-kernel]: ok"),
+            PlanStatus::Active
+        );
+        assert_eq!(
+            parse_plan_status("Blocked [design]: ok"),
+            PlanStatus::Blocked
+        );
+        assert_eq!(parse_plan_status("Deferred: ok"), PlanStatus::Waiting);
+        assert_eq!(parse_plan_status("Scheduled item"), PlanStatus::Scheduled);
+
+        let status_rows = vec![
+            PlanRow {
+                level: 0,
+                id: "R0-01".to_owned(),
+                title: "Done: root".to_owned(),
+                needs: vec![],
+            },
+            PlanRow {
+                level: 1,
+                id: "R0-02".to_owned(),
+                title: "Verifying [verifier]: span".to_owned(),
+                needs: vec!["R0-01".to_owned()],
+            },
+            PlanRow {
+                level: 1,
+                id: "R0-03".to_owned(),
+                title: "Active [w-kernel]: kernel".to_owned(),
+                needs: vec!["R0-01".to_owned()],
+            },
+            PlanRow {
+                level: 1,
+                id: "R0-04".to_owned(),
+                title: "Ready item".to_owned(),
+                needs: vec!["R0-01".to_owned()],
+            },
+            PlanRow {
+                level: 1,
+                id: "R0-05".to_owned(),
+                title: "Blocked [q]: held".to_owned(),
+                needs: vec!["R0-01".to_owned()],
+            },
+            PlanRow {
+                level: 2,
+                id: "R1-01".to_owned(),
+                title: "Waiting on R0-02".to_owned(),
+                needs: vec!["R0-02".to_owned()],
+            },
+        ];
+        assert!(validate_plan_rows(&status_rows).is_ok());
+        let summary = summarize_plan_rows(&status_rows);
+        assert_eq!(summary.total, 6);
+        assert_eq!(summary.done, 1);
+        assert_eq!(summary.verifying, 1);
+        assert_eq!(summary.active, 1);
+        assert_eq!(summary.ready, 1);
+        assert_eq!(summary.blocked, 1);
+
+        let bad_done = vec![
+            PlanRow {
+                level: 0,
+                id: "R0-01".to_owned(),
+                title: "Active [w]: unfinished".to_owned(),
+                needs: vec![],
+            },
+            PlanRow {
+                level: 1,
+                id: "R0-02".to_owned(),
+                title: "Done: impossible".to_owned(),
+                needs: vec!["R0-01".to_owned()],
+            },
+        ];
+        assert!(validate_plan_rows(&bad_done).is_err());
     }
 
     #[test]

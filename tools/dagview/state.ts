@@ -8,6 +8,7 @@ export interface PlanRow {
   size: string;
   hard: boolean;
   needs: string[];
+  files?: string[];
 }
 
 export interface LogEntry {
@@ -73,21 +74,27 @@ export interface Sub {
   text: string;
 }
 
-// Waiting and blocked nodes are never ready. A blocked node waits on an author question; a dropped item
-// is no node at all.
-export type NodeState = "unstarted" | "active" | "done" | "waiting" | "blocked";
+// Waiting and blocked nodes are never ready. A blocked node waits on an explicit
+// blocker or author question; verifying nodes are under review or awaiting wave landing;
+// a dropped item is no node at all.
+export type NodeState = "unstarted" | "active" | "verifying" | "done" | "waiting" | "blocked";
 
 export interface ViewNode {
   id: string;
   level: number;
   title: string;
+  cleanTitle: string;
   short: string;
+  doll: string;
+  owner: string;
+  files: string[];
   size: string;
   hard: boolean;
   needs: string[];
+  dependents: string[];
   planned: boolean;
   state: NodeState;
-  ready: boolean; // unstarted, and everything it needs is merged
+  ready: boolean; // unstarted, and everything it needs is done
   pushed: boolean; // done, and on origin/main as far as the ledger tells
   awaitingBatch: boolean;
   startedAt: number | null;
@@ -103,6 +110,121 @@ export interface ViewNode {
   subs: Sub[];
   note: string;
   questions: string[]; // the unanswered author questions that hold it
+}
+
+export interface DollSummary {
+  id: string;
+  name: string;
+  total: number;
+  done: number;
+  verifying: number;
+  active: number;
+  ready: number;
+  blocked: number;
+}
+
+export interface GraphSummary {
+  total: number;
+  done: number;
+  verifying: number;
+  active: number;
+  ready: number;
+  waiting: number;
+  deferred: number;
+  blocked: number;
+  wave: string;
+  dolls: DollSummary[];
+}
+
+export const DOLL_NAMES: Record<string, string> = {
+  R0: "Foundation & Kernel",
+  R1: "Core Pure Language & Native JIT/AOT",
+  R2: "Data Modeling, Match & Modules",
+  R3: "Collections, Joins & Multicore Parallelism",
+  R4: "Generations, Loops, Recursion & Reuse",
+  R5: "Streams, Waves, Ports & DBSP",
+  R6: "Facets, Units, Linear Algebra & Proofs",
+  R7: "Staging, E-Graph, SIMD & C FFI",
+  R8: "Self-Hosting Bootstrap",
+  R9: "Tooling, Extra Targets & Ecosystem",
+};
+
+export function dollOf(id: string): string {
+  const m = /^(R\d+)\b/.exec(id);
+  return m ? m[1] : "";
+}
+
+export function parseTitleStatus(title: string): {
+  state: NodeState | null;
+  owner: string;
+  clean: string;
+} {
+  const m = /^(Done|Verifying|Active|Blocked|Waiting|Deferred)(?:\s*\[([^\]]+)\])?:\s*(.*)$/.exec(title);
+  if (m) {
+    const kind = m[1];
+    const owner = (m[2] ?? "").trim();
+    const clean = m[3].trim();
+    if (kind === "Done") return { state: "done", owner, clean };
+    if (kind === "Verifying") return { state: "verifying", owner, clean };
+    if (kind === "Active") return { state: "active", owner, clean };
+    if (kind === "Blocked") return { state: "blocked", owner, clean };
+    return { state: "waiting", owner, clean };
+  }
+  if (/^Done\b/.test(title)) {
+    return { state: "done", owner: "", clean: title.replace(/^Done(?:\s*\([^)]*\))?:?\s*/, "").trim() };
+  }
+  return { state: null, owner: "", clean: title.trim() };
+}
+
+export function parseWaveHint(markdown: string): string {
+  const m = /^Current wave:\s*(.+)$/m.exec(markdown);
+  return m ? m[1].trim() : "";
+}
+
+export function summarizeGraph(nodes: ViewNode[], waveHint = ""): GraphSummary {
+  let done = 0, verifying = 0, active = 0, ready = 0, waiting = 0, deferred = 0, blocked = 0;
+  const dollMap = new Map<string, DollSummary>();
+  for (const n of nodes) {
+    if (n.state === "done") done++;
+    else if (n.state === "verifying") verifying++;
+    else if (n.state === "active") active++;
+    else if (n.state === "blocked") blocked++;
+    else if (n.state === "waiting") deferred++;
+    else if (n.ready) ready++;
+    else waiting++;
+
+    if (n.doll) {
+      let d = dollMap.get(n.doll);
+      if (!d) {
+        d = {
+          id: n.doll,
+          name: DOLL_NAMES[n.doll] ?? n.doll,
+          total: 0,
+          done: 0,
+          verifying: 0,
+          active: 0,
+          ready: 0,
+          blocked: 0,
+        };
+        dollMap.set(n.doll, d);
+      }
+      d.total++;
+      if (n.state === "done") d.done++;
+      else if (n.state === "verifying") d.verifying++;
+      else if (n.state === "active") d.active++;
+      else if (n.state === "blocked") d.blocked++;
+      else if (n.ready) d.ready++;
+    }
+  }
+  const dolls = [...dollMap.values()].sort(
+    (a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)),
+  );
+  let wave = waveHint;
+  if (!wave) {
+    const liveDoll = dolls.find((d) => d.active > 0 || d.verifying > 0 || d.ready > 0);
+    wave = liveDoll ? `${liveDoll.id} (${liveDoll.name})` : "";
+  }
+  return { total: nodes.length, done, verifying, active, ready, waiting, deferred, blocked, wave, dolls };
 }
 
 // A row splits at each `|` not written `\|`, as zed-tools' table.rs splits it (the plan tool's
@@ -125,6 +247,13 @@ export function parsePlan(markdown: string): PlanRow[] {
     const level = Number(p[1].trim());
     if (!Number.isInteger(level) || p[1].trim() === "") continue;
     const needs = p[n - 3].trim();
+    const rawFiles = p[n - 2].trim();
+    const files = rawFiles === ""
+      ? []
+      : rawFiles
+          .split(",")
+          .map((s) => s.trim().replaceAll("`", ""))
+          .filter((s) => s !== "");
     rows.push({
       id: p[2].trim(),
       level,
@@ -132,6 +261,7 @@ export function parsePlan(markdown: string): PlanRow[] {
       size: p[n - 5].trim(),
       hard: p[n - 4].trim() === "yes",
       needs: needs === "none" || needs === "" ? [] : needs.split(/,\s*/),
+      files,
     });
   }
   return rows;
@@ -311,7 +441,7 @@ export function ledgerItems(raw: string, known: Map<string, string>): string[] {
 }
 
 export function shortLabel(title: string): string {
-  const text = title.replace(/^Done:\s*/, "").replaceAll("`", "");
+  const text = parseTitleStatus(title).clean.replaceAll("`", "");
   const head = text.split(/[:;(]| - /)[0].trim();
   // A head of one word, such as "S18", names a section and says nothing alone.
   const clause = head.includes(" ") ? head : text;
@@ -487,21 +617,25 @@ export function buildGraph(inp: Inputs): BoardState {
   const nodeIds = new Set(rows.map((r) => r.id));
 
   const states = new Map<string, NodeState>();
+  const owners = new Map<string, string>();
   for (const r of rows) {
     const last = ledger.get(r.id)?.findLast((e) => !stateless(e));
     const ls = last?.state;
     const lines = logs.get(r.id) ?? [];
+    const titleMeta = parseTitleStatus(r.title);
     let s: NodeState = "unstarted";
+    let owner = titleMeta.owner;
     // A done row's title starts with the word "Done": most write "Done: ...", some "Done (<agent>,
     // <date>): ...", "Done by <agent> ..." or "Done in <commit> ..." (as the plan tool's conflicts.rs
     // reads them; DAGVIEW-done-rows-active).
-    if (/^Done\b/.test(r.title)) s = "done";
+    if (titleMeta.state === "done") s = "done";
     // Only a merge or the orchestrator finishes a node: an impl, repair, verify or probe agent's
     // "done" means its own attempt ended, and the item may still be rejected and repaired.
     else if ((ls === "fixed" || ls === "done") && !/:(impl|repair|verify|probe)#/.test(last!.by ?? last!.agent ?? "")) s = "done";
     // Since 2026-11-12 an impl agent merges its own work, so its "fixed" line finishes the node
     // once every commit it names is on origin/main.
     else if ((ls === "fixed" || ls === "done") && ledgerCommits(last!).length > 0 && ledgerCommits(last!).every((c) => inp.onOrigin(c))) s = "done";
+    else if (ls === "verifying") s = "verifying";
     else if (ls === "fixed" || ls === "done" || ls === "verified") s = "active";
     else if (ls === "merged") s = "done";
     else if (ls === "blocked") s = "blocked";
@@ -520,9 +654,15 @@ export function buildGraph(inp: Inputs): BoardState {
     else if (ls === "assigned" || ls === "launched" || ls === "part-done") s = "active";
     else if (lines.some((l) => l.entry.role === "merge" && /\bon main\b|merged/.test(l.entry.text))) s = "done";
     else if (lines.length > 0) s = "active";
+    else if (titleMeta.state !== null) s = titleMeta.state;
+    if (!owner && last) {
+      const rawOwner = [last.owner, last.agent, last.by].find((v) => typeof v === "string" && v !== "") as string | undefined;
+      if (rawOwner) owner = rawOwner;
+    }
     // An unanswered author question holds an item that is not yet done or under way.
     if ((s === "unstarted" || s === "waiting") && held.has(r.id)) s = "blocked";
     states.set(r.id, s);
+    owners.set(r.id, owner);
   }
 
   // Edges come from the plan rows and the ledger lines, and each source adds to the other. An edge
@@ -593,11 +733,21 @@ export function buildGraph(inp: Inputs): BoardState {
     rows[i] = { ...r, needs: [...all].filter((n) => n !== r.id && !gone(n)) };
   }
 
+  const dependentsMap = new Map<string, string[]>();
+  for (const r of rows) {
+    for (const need of r.needs) {
+      let dep = dependentsMap.get(need);
+      if (!dep) dependentsMap.set(need, (dep = []));
+      dep.push(r.id);
+    }
+  }
+
   const nodes = rows.map((r): ViewNode => {
     const lines = logs.get(r.id) ?? [];
     const ledgerLines = ledger.get(r.id) ?? [];
     const lastLedger = ledgerLines.at(-1);
     const state = states.get(r.id)!;
+    const titleMeta = parseTitleStatus(r.title);
 
     const day = lines[0]?.entry.time.slice(0, 10) ?? inp.log[0]?.time.slice(0, 10) ?? "";
     const times = [
@@ -635,10 +785,15 @@ export function buildGraph(inp: Inputs): BoardState {
       id: r.id,
       level: r.level,
       title: r.title,
+      cleanTitle: titleMeta.clean,
       short: shortLabel(r.title),
+      doll: dollOf(r.id),
+      owner: owners.get(r.id) ?? "",
+      files: r.files ?? [],
       size: r.size,
       hard: r.hard,
       needs: r.needs,
+      dependents: dependentsMap.get(r.id) ?? [],
       planned: planned.has(r.id),
       state,
       ready: state === "unstarted" && r.needs.every((n) => states.get(n) === "done"),
@@ -646,7 +801,7 @@ export function buildGraph(inp: Inputs): BoardState {
       awaitingBatch: state === "done" && !onOrigin,
       startedAt,
       lastAt,
-      runtimeMs: startedAt === null || lastAt === null ? null : (state === "active" ? inp.now : lastAt) - startedAt,
+      runtimeMs: startedAt === null || lastAt === null ? null : (state === "active" || state === "verifying" ? inp.now : lastAt) - startedAt,
       retries: Math.max(0, workers.size - 1),
       rejections,
       role: last?.role ?? "",

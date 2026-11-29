@@ -1,0 +1,344 @@
+//! Numeric and string literal scanning helpers for the Zed lexer.
+
+use super::{Scanner, is_name_char};
+use crate::token::{SyntaxError, TokenKind};
+
+impl Scanner<'_> {
+    pub(super) fn scan_number(&mut self) {
+        let start = self.pos;
+        if self.bytes[self.pos] == b'0'
+            && let Some(prefix) = self.peek(1)
+            && matches!(prefix, b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+        {
+            self.scan_radix_int(start, prefix);
+            return;
+        }
+        self.scan_decimal_number(start);
+    }
+
+    fn scan_radix_int(&mut self, start: usize, prefix: u8) {
+        self.pos += 2;
+        let digits_start = self.pos;
+        let is_digit: fn(u8) -> bool = match prefix {
+            b'x' | b'X' => |b| b.is_ascii_hexdigit(),
+            b'o' | b'O' => |b| matches!(b, b'0'..=b'7'),
+            _ => |b| matches!(b, b'0' | b'1'),
+        };
+        let mut prev_under = false;
+        let mut bad_under = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if is_digit(b) {
+                prev_under = false;
+                self.pos += 1;
+            } else if b == b'_' {
+                if self.pos == digits_start || prev_under {
+                    bad_under = true;
+                }
+                prev_under = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let has_tail = self.consume_trailing_name_chars();
+        let span = self.span(start, self.pos);
+        if self.pos == digits_start || prev_under || bad_under || has_tail {
+            self.errors.push(SyntaxError::InvalidNumber {
+                reason: "malformed radix integer literal",
+                repair: None,
+                span,
+            });
+        } else {
+            self.push_tok(start, self.pos, TokenKind::IntLit);
+        }
+    }
+
+    fn scan_decimal_number(&mut self, start: usize) {
+        let leading_zero = self.bytes[self.pos] == b'0'
+            && self
+                .peek(1)
+                .is_some_and(|b| b.is_ascii_digit() || b == b'_');
+        self.skip_digits_and_underscores();
+        let mut has_dot = false;
+        let mut has_exp = false;
+        if self.peek(0) == Some(b'.') && self.peek(1).is_some_and(|b| b.is_ascii_digit()) {
+            has_dot = true;
+            self.pos += 1;
+            self.skip_digits_and_underscores();
+        }
+        if matches!(self.peek(0), Some(b'e' | b'E')) {
+            let mut look = 1usize;
+            if matches!(self.peek(look), Some(b'+' | b'-')) {
+                look += 1;
+            }
+            if self.peek(look).is_some_and(|b| b.is_ascii_digit()) {
+                has_exp = true;
+                self.pos += look;
+                self.skip_digits_and_underscores();
+            }
+        }
+        let suffix_start = self.pos;
+        self.consume_trailing_name_chars();
+        let suffix = &self.src[suffix_start..self.pos];
+        let body = &self.src[start..suffix_start];
+        let span = self.span(start, self.pos);
+
+        if leading_zero {
+            let trimmed = strip_leading_zeros(body);
+            let repair = if !has_bad_underscores(&trimmed) {
+                build_number_repair(&trimmed, has_dot || has_exp, suffix)
+            } else {
+                None
+            };
+            self.errors.push(SyntaxError::InvalidNumber {
+                reason: "leading zeros are not allowed in decimal numbers",
+                repair,
+                span,
+            });
+            return;
+        }
+        if has_bad_underscores(body) {
+            self.errors.push(SyntaxError::InvalidNumber {
+                reason: "invalid underscore placement in number",
+                repair: None,
+                span,
+            });
+            return;
+        }
+        let is_real = has_dot || has_exp;
+        match suffix {
+            "" => self.push_tok(
+                start,
+                self.pos,
+                if is_real {
+                    TokenKind::FloatLit
+                } else {
+                    TokenKind::IntLit
+                },
+            ),
+            "r" => self.push_tok(start, self.pos, TokenKind::RatLit),
+            "f16" | "bf16" | "f32" | "f64" if is_real => {
+                self.push_tok(start, self.pos, TokenKind::FloatLit);
+            }
+            "f16" | "bf16" | "f32" | "f64" => {
+                self.errors.push(SyntaxError::InvalidNumber {
+                    reason: "float suffix requires a decimal point or exponent",
+                    repair: Some(format!("{body}.0{suffix}")),
+                    span,
+                });
+            }
+            _ => {
+                let repair = repair_bad_suffix(body, is_real, suffix);
+                self.errors.push(SyntaxError::InvalidNumber {
+                    reason: "invalid suffix on numeric literal",
+                    repair,
+                    span,
+                });
+            }
+        }
+    }
+
+    fn skip_digits_and_underscores(&mut self) {
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn consume_trailing_name_chars(&mut self) -> bool {
+        let before = self.pos;
+        while self.pos < self.bytes.len() && is_name_char(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        self.pos > before
+    }
+
+    pub(super) fn scan_string(&mut self) {
+        let start = self.pos;
+        let triple = self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"');
+        self.pos += if triple { 3 } else { 1 };
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if triple {
+                if b == b'"' && self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"') {
+                    self.pos += 3;
+                    self.push_tok(start, self.pos, TokenKind::StringLit);
+                    return;
+                }
+            } else {
+                if b == b'"' {
+                    self.pos += 1;
+                    self.push_tok(start, self.pos, TokenKind::StringLit);
+                    return;
+                }
+                if b == b'\n' {
+                    break;
+                }
+            }
+            if b == b'\\' {
+                self.scan_escape();
+            } else if b == b'$' && self.peek(1) == Some(b'{') {
+                self.scan_interpolation_hole(triple);
+            } else {
+                self.advance_text_char();
+            }
+        }
+        self.errors.push(SyntaxError::UnterminatedString {
+            span: self.span(start, self.pos),
+        });
+    }
+
+    fn scan_escape(&mut self) {
+        let esc_start = self.pos;
+        self.pos += 1;
+        let Some(next) = self.peek(0) else {
+            return;
+        };
+        if matches!(next, b'n' | b't' | b'r' | b'0' | b'\\' | b'"' | b'$') {
+            self.pos += 1;
+            return;
+        }
+        if next == b'u' && self.peek(1) == Some(b'{') {
+            self.pos += 2;
+            let hex_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_hexdigit() {
+                self.pos += 1;
+            }
+            let hex = &self.src[hex_start..self.pos];
+            if self.peek(0) != Some(b'}') {
+                self.errors.push(SyntaxError::InvalidEscape {
+                    reason: "unterminated `\\u{...}` unicode escape",
+                    span: self.span(esc_start, self.pos),
+                });
+                return;
+            }
+            self.pos += 1;
+            let valid = !hex.is_empty()
+                && hex.len() <= 6
+                && u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .is_some();
+            if !valid {
+                self.errors.push(SyntaxError::InvalidEscape {
+                    reason: "unicode escape must name a valid scalar value",
+                    span: self.span(esc_start, self.pos),
+                });
+            }
+            return;
+        }
+        self.advance_text_char();
+        self.errors.push(SyntaxError::InvalidEscape {
+            reason: "unknown escape sequence",
+            span: self.span(esc_start, self.pos),
+        });
+    }
+
+    fn scan_interpolation_hole(&mut self, allow_newline: bool) {
+        self.pos += 2;
+        let mut depth = 1usize;
+        while self.pos < self.bytes.len() && depth > 0 {
+            let b = self.bytes[self.pos];
+            if !allow_newline && b == b'\n' {
+                break;
+            }
+            match b {
+                b'{' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                b'"' => self.skip_nested_string(allow_newline),
+                b'/' if self.peek(1) == Some(b'/') => self.scan_line_comment(),
+                b'/' if self.peek(1) == Some(b'*') => self.scan_block_comment(),
+                _ => self.advance_text_char(),
+            }
+        }
+    }
+
+    fn skip_nested_string(&mut self, allow_newline: bool) {
+        let triple = self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"');
+        self.pos += if triple { 3 } else { 1 };
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if triple {
+                if b == b'"' && self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"') {
+                    self.pos += 3;
+                    return;
+                }
+            } else if b == b'"' {
+                self.pos += 1;
+                return;
+            } else if !allow_newline && b == b'\n' {
+                return;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos < self.bytes.len() {
+                    self.advance_text_char();
+                }
+            } else {
+                self.advance_text_char();
+            }
+        }
+    }
+}
+
+fn has_bad_underscores(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'_' {
+            continue;
+        }
+        let prev_ok = idx > 0 && bytes[idx - 1].is_ascii_digit();
+        let next_ok = bytes.get(idx + 1).is_some_and(u8::is_ascii_digit);
+        if !prev_ok || !next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_leading_zeros(body: &str) -> String {
+    let split = body.find(['.', 'e', 'E']).unwrap_or(body.len());
+    let (whole, rest) = body.split_at(split);
+    let clean: String = whole
+        .bytes()
+        .filter(|&b| b != b'_')
+        .skip_while(|&b| b == b'0')
+        .map(char::from)
+        .collect();
+    let prefix = if clean.is_empty() {
+        "0"
+    } else {
+        clean.as_str()
+    };
+    format!("{prefix}{rest}")
+}
+
+fn build_number_repair(clean_body: &str, is_real: bool, suffix: &str) -> Option<String> {
+    match suffix {
+        "" => Some(clean_body.to_owned()),
+        "r" => Some(format!("{clean_body}r")),
+        "f16" | "bf16" | "f32" | "f64" if is_real => Some(format!("{clean_body}{suffix}")),
+        "f16" | "bf16" | "f32" | "f64" => Some(format!("{clean_body}.0{suffix}")),
+        _ => None,
+    }
+}
+
+fn repair_bad_suffix(body: &str, is_real: bool, suffix: &str) -> Option<String> {
+    if suffix.starts_with('r') {
+        Some(format!("{body}r"))
+    } else if is_real && suffix.starts_with("f64") {
+        Some(format!("{body}f64"))
+    } else if is_real && suffix.starts_with("f32") {
+        Some(format!("{body}f32"))
+    } else {
+        None
+    }
+}

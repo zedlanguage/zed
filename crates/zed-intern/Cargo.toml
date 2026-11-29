@@ -1,6 +1,6 @@
 [package]
 name = "zed-intern"
-description = "Arena-backed deterministic symbol interner with Copy u32 handles"
+description = "Arena-backed deterministic symbol interner with Copy u32 handles, dense symbol maps/sets, and O(L) prefix-hash spelling index"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 hashbrown.workspace = true
 rustc-hash.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 zed-benchkit.workspace = true

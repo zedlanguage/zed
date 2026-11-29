@@ -1,0 +1,328 @@
+//! Family-generator frame dispatch (`Fam`, `Reindex`, `Discard`, and `Fold`).
+
+use zed_hash::FastHashMap;
+use zed_intern::SymId;
+
+use crate::analysis::has_eager_port_push;
+use crate::error::KernelError;
+use crate::eval::{
+    EvalBreak, EvalSession, FoldOpEval, FrameResult, StepTarget, break_to_frame_result,
+};
+use crate::eval_frames::Frame;
+use crate::family::LazyFamilyNode;
+use crate::term::{DiscardMode, FoldOp, FoldPolicy, Prim, ReindexWitness, Term, TermId};
+use crate::value::Value;
+
+impl EvalSession<'_, '_> {
+    pub(crate) fn step_eval_generator(
+        &mut self,
+        term: &Term,
+        frames: &mut Vec<Frame>,
+    ) -> Result<StepTarget, KernelError> {
+        match term {
+            Term::Fam {
+                domain,
+                key_var,
+                body,
+            } => {
+                frames.push(Frame::FamDomain {
+                    key_var: *key_var,
+                    body: *body,
+                });
+                Ok(StepTarget::Eval(*domain))
+            }
+            Term::Reindex {
+                source,
+                key_var,
+                val_var,
+                new_key,
+                new_val,
+                witness,
+            } => {
+                frames.push(Frame::ReindexSource {
+                    key_var: *key_var,
+                    val_var: *val_var,
+                    new_key: *new_key,
+                    new_val: *new_val,
+                    witness: *witness,
+                });
+                Ok(StepTarget::Eval(*source))
+            }
+            Term::Discard {
+                source,
+                key_var,
+                val_var,
+                pred,
+                mode,
+            } => {
+                frames.push(Frame::DiscardSource {
+                    key_var: *key_var,
+                    val_var: *val_var,
+                    pred: *pred,
+                    mode: *mode,
+                });
+                Ok(StepTarget::Eval(*source))
+            }
+            Term::Fold {
+                source,
+                op,
+                identity,
+                depth,
+                policy,
+            } => {
+                frames.push(Frame::FoldSource {
+                    op: *op,
+                    identity: *identity,
+                    depth: *depth,
+                    policy: *policy,
+                });
+                Ok(StepTarget::Eval(*source))
+            }
+            _ => self.step_eval_fix_gen_port(term, frames),
+        }
+    }
+
+    pub(crate) fn step_apply_generator_frame(
+        &mut self,
+        frame: Frame,
+        val: Value,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, KernelError> {
+        match frame {
+            Frame::FamDomain { key_var, body } => {
+                break_to_frame_result(self.apply_fam_domain(val, key_var, body))
+            }
+            Frame::ReindexSource {
+                key_var,
+                val_var,
+                new_key,
+                new_val,
+                witness,
+            } => break_to_frame_result(
+                self.apply_reindex_source(val, key_var, val_var, new_key, new_val, witness),
+            ),
+            Frame::DiscardSource {
+                key_var,
+                val_var,
+                pred,
+                mode,
+            } => {
+                break_to_frame_result(self.apply_discard_source(val, key_var, val_var, pred, mode))
+            }
+            Frame::FoldSource {
+                op,
+                identity,
+                depth,
+                policy,
+            } => break_to_frame_result(
+                self.apply_fold_source(val, op, identity, depth, policy, frames),
+            ),
+            Frame::FoldOpVal {
+                source,
+                consumes_atoms,
+                identity,
+                depth,
+                policy,
+            } => {
+                let op_kind = FoldOpEval::Closure {
+                    func: val,
+                    consumes_atoms,
+                };
+                break_to_frame_result(
+                    self.apply_fold_with_op(source, op_kind, identity, depth, policy, frames),
+                )
+            }
+            Frame::FoldIdentity {
+                source,
+                op_kind,
+                depth,
+                policy,
+            } => break_to_frame_result(
+                self.eval_fold_value(source, op_kind, Some(val), depth, policy)
+                    .map(|res| FrameResult::Next(StepTarget::Apply(res))),
+            ),
+            other => self.step_apply_fix_gen_frame(other, val, frames),
+        }
+    }
+
+    fn apply_fam_domain(
+        &mut self,
+        val: Value,
+        key_var: SymId,
+        body: TermId,
+    ) -> Result<FrameResult, EvalBreak> {
+        if val.is_atom() {
+            return Ok(FrameResult::Next(StepTarget::Apply(val)));
+        }
+        let Some(dom_id) = self.families.ensure_family_id(val) else {
+            return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
+        };
+        let captures = self.capture_free_vars(body, &[key_var]);
+        let fam_id = self.families.alloc(LazyFamilyNode::Fam {
+            domain: dom_id,
+            key_var,
+            body,
+            captures,
+            cache: FastHashMap::default(),
+        });
+        if !self.families.is_unbounded(dom_id) && has_eager_port_push(self.arena, body, self.ports)
+        {
+            let forced = self.materialize_family_id(fam_id)?;
+            return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(forced))));
+        }
+        Ok(FrameResult::Next(StepTarget::Apply(Value::Lazy(fam_id))))
+    }
+
+    fn apply_reindex_source(
+        &mut self,
+        val: Value,
+        key_var: SymId,
+        val_var: Option<SymId>,
+        new_key: TermId,
+        new_val: Option<TermId>,
+        witness: ReindexWitness,
+    ) -> Result<FrameResult, EvalBreak> {
+        if val.is_atom() {
+            return Ok(FrameResult::Next(StepTarget::Apply(val)));
+        }
+        let Some(src_id) = self.families.ensure_family_id(val) else {
+            return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
+        };
+        let is_id_key = witness == ReindexWitness::Identity
+            || matches!(self.arena.get(new_key), Some(Term::Var(sym)) if *sym == key_var);
+        let mut bound = vec![key_var];
+        if let Some(vv) = val_var {
+            bound.push(vv);
+        }
+        let node = if is_id_key {
+            let Some(nv) = new_val else {
+                return Ok(FrameResult::Next(StepTarget::Apply(Value::Lazy(src_id))));
+            };
+            let captures = self.capture_free_vars(nv, &bound);
+            LazyFamilyNode::Map {
+                source: src_id,
+                key_var,
+                val_var,
+                new_val: nv,
+                captures,
+                cache: FastHashMap::default(),
+            }
+        } else {
+            let mut captures = self.capture_free_vars(new_key, &bound);
+            if let Some(nv) = new_val {
+                captures.extend(self.capture_free_vars(nv, &bound));
+            }
+            LazyFamilyNode::Reindex {
+                source: src_id,
+                key_var,
+                val_var,
+                new_key,
+                new_val,
+                witness,
+                captures,
+                materialized: None,
+            }
+        };
+        let fam_id = self.families.alloc(node);
+        let eager = !self.families.is_unbounded(src_id)
+            && (has_eager_port_push(self.arena, new_key, self.ports)
+                || new_val.is_some_and(|nv| has_eager_port_push(self.arena, nv, self.ports)));
+        if eager {
+            let forced = self.materialize_family_id(fam_id)?;
+            return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(forced))));
+        }
+        Ok(FrameResult::Next(StepTarget::Apply(Value::Lazy(fam_id))))
+    }
+
+    fn apply_discard_source(
+        &mut self,
+        val: Value,
+        key_var: SymId,
+        val_var: SymId,
+        pred: TermId,
+        mode: DiscardMode,
+    ) -> Result<FrameResult, EvalBreak> {
+        if val.is_atom() {
+            return Ok(FrameResult::Next(StepTarget::Apply(val)));
+        }
+        let Some(src_id) = self.families.ensure_family_id(val) else {
+            return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
+        };
+        let captures = self.capture_free_vars(pred, &[key_var, val_var]);
+        let fam_id = self.families.alloc(LazyFamilyNode::Discard {
+            source: src_id,
+            key_var,
+            val_var,
+            pred,
+            mode,
+            captures,
+            decided: FastHashMap::default(),
+        });
+        if !self.families.is_unbounded(src_id) && has_eager_port_push(self.arena, pred, self.ports)
+        {
+            let forced = self.materialize_family_id(fam_id)?;
+            return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(forced))));
+        }
+        Ok(FrameResult::Next(StepTarget::Apply(Value::Lazy(fam_id))))
+    }
+
+    fn apply_fold_source(
+        &mut self,
+        val: Value,
+        op: FoldOp,
+        identity: Option<TermId>,
+        depth: u32,
+        policy: FoldPolicy,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, EvalBreak> {
+        if val.is_atom() {
+            return Ok(FrameResult::Next(StepTarget::Apply(val)));
+        }
+        match op {
+            FoldOp::Prim(prim) => self.apply_fold_with_op(
+                val,
+                FoldOpEval::Prim(prim),
+                identity,
+                depth,
+                policy,
+                frames,
+            ),
+            FoldOp::Func {
+                func,
+                consumes_atoms,
+            } => {
+                frames.push(Frame::FoldOpVal {
+                    source: val,
+                    consumes_atoms,
+                    identity,
+                    depth,
+                    policy,
+                });
+                Ok(FrameResult::Next(StepTarget::Eval(func)))
+            }
+        }
+    }
+
+    fn apply_fold_with_op(
+        &mut self,
+        source: Value,
+        op_kind: FoldOpEval,
+        identity: Option<TermId>,
+        depth: u32,
+        policy: FoldPolicy,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, EvalBreak> {
+        if let Some(id_term) = identity {
+            frames.push(Frame::FoldIdentity {
+                source,
+                op_kind,
+                depth,
+                policy,
+            });
+            Ok(FrameResult::Next(StepTarget::Eval(id_term)))
+        } else {
+            let res = self.eval_fold_value(source, op_kind, None, depth, policy)?;
+            Ok(FrameResult::Next(StepTarget::Apply(res)))
+        }
+    }
+}
