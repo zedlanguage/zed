@@ -87,7 +87,7 @@ pub type DigestSet<K> = HashSet<K, BuildHasherDefault<Digest>>;
 /// (PERF-row-hash-tied-digest: 4,096 rows of one digest took 8,386,560 comparisons). The keys'
 /// `Ord` must agree with their `Eq` and `Hash`: keys equal by order hash alike.
 //
-// Complexity tradeoff (COMPLEXITY.md K142): the naive map is a `DigestMap`, one hash and one
+// Complexity tradeoff (COMPLEXITY.md K146): the naive map is a `DigestMap`, one hash and one
 // comparison per key in the usual case, but `O(b)` comparisons for a key in a bucket of `b`
 // tied keys, so `n` keys of one hash cost `n(n-1)/2`. Used: a hashed map of slots, each one key
 // or an ordered map of the keys of one hash, `O(log b)` comparisons per key. A slot of one key
