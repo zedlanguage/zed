@@ -1689,3 +1689,30 @@ fn a_meet_of_arrows_whose_values_share_none_prints_as_no_function() {
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A range `L .. U -> V` whose upper bound the printer writes with its members in another
+/// order than the reader stored them reads back as the same range, and prints the same text.
+/// The printer sorts the members of a union (DESIGN.md sec:diagnostics, "Types in a message"),
+/// so `#box(_) | #box(int)` prints `#box(int) | #box(_)`; the reader keeps the payload shapes
+/// in the order written. Before the fix, `Sig::morphism` asked `L | U == U`, which keeps
+/// `L`'s shapes first, so the read-back range failed it and printed as the meet of its two
+/// arrows, `(#box(_) -> rat) & ((#box(int) | #box(_)) ->? rat)`. The texts are the ones the
+/// seeded round trips above drew.
+#[test]
+fn a_range_whose_upper_bound_prints_in_another_order_reads_back_as_the_range() {
+    for text in [
+        "#box(_) .. (#box(_) | #box(int)) -> rat",
+        "(#box((_))) .. ((#box((_))) | (#box((int \\ (()))))) -> (rat)",
+        "((#box((1))) | (#box((f64)))) .. (((#box((1))) | (#box((f64)))) \
+         | (#box(((f64) | (int))))) -> ((#b) & (#b))",
+        "#pair(#pair(f64, _), String) .. (#pair(#pair(f64, _), String) \
+         | #pair(1 ->? (), 1 | #a)) -> rat",
+    ] {
+        let t = parse_type(text).unwrap();
+        let printed = t.to_string();
+        assert!(printed.contains(" .. "), "{text}: printed {printed}");
+        let back = parse_type(&printed).unwrap();
+        assert_eq!(back.to_string(), printed, "{text}");
+        assert!(same(&t, &back), "{text}: printed {printed}");
+    }
+}

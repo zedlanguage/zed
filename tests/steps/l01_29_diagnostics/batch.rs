@@ -166,10 +166,22 @@ fn batch_and_single_file_checking_agree() {
     assert!(
         answer.starts_with(
             "4:18: Cannot show a value that may hold a function: `c : 1 -> (\"a\" | \"b\") -> \
-             (T -> T for T in int | f32 | f64 | rat) | (T -> T for T in int | f32 | f64 | rat)` \
+             (T -> T for T in int | f32 | f64 | rat) | (U -> U for U in int | f32 | f64 | rat)` \
              in `\"${c}\"`."
         ),
         "{answer}"
     );
-    assert_eq!(batch[at("a family of functions read and applied")], None);
+    // The notes that show each function's type name its variable as the headline does: the
+    // second function is `U` there, so it is `U` in its note too, and the message never calls
+    // two distinct variables `T` (DESIGN sec:diagnostics, "Types in a message"). Before, each
+    // note named its function's variable from `T` on, and both notes read `T -> T for T in …`.
+    for (at, want) in [
+        ("1:14", "T -> T for T in int | f32 | f64 | rat"),
+        ("1:35", "U -> U for U in int | f32 | f64 | rat"),
+    ] {
+        assert!(
+            answer.contains(&format!("{at}: this expression is {want}")),
+            "{answer}"
+        );
+    }
 }

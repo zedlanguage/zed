@@ -474,8 +474,10 @@ fn a_family_held_in_two_entries_of_another_is_data_exactly_when_its_entries_are(
 #[test]
 fn each_use_that_needs_data_rejects_a_family_of_functions() {
     let b = "b = { \"a\" -> (y -> y + 1), \"b\" -> (y -> y * 2) };\n";
-    let f = "T -> T for T in int | f32 | f64 | rat";
-    let fam = format!("(\"a\" | \"b\") -> ({f}) | ({f})");
+    // The two lambdas' variables are two, so they print by two names (DESIGN.md
+    // sec:diagnostics, "Types in a message": each the next name the message does not write).
+    let fam = "(\"a\" | \"b\") -> (T -> T for T in int | f32 | f64 | rat) \
+               | (U -> U for U in int | f32 | f64 | rat)";
     let show = "Cannot show a value that may hold a function: ";
     let compare = "Cannot compare a value that may hold a function: ";
     for (use_, want) in [

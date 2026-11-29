@@ -954,7 +954,7 @@ fn a_lambda_whose_uses_the_bound_does_not_allow_is_an_error() {
         // A comparison gives a bool, not the carrier passed.
         (
             "y = p_wide(g: (x) -> x < x);\n",
-            "the lambda is `(x: T) -> bool for T in int | f32 | f64 | rat | bool | String`, \
+            "the lambda is `(x: U) -> bool for U in int | f32 | f64 | rat | bool | String`, \
              not `(x: T) -> T for T in int | f64`: it is passed where a function of that type is expected, and its own type does not fit that one. [(x) -> x < x]",
         ),
         // `a` and `b` take different carriers, so `a + b` is no sum of one carrier.

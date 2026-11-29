@@ -121,8 +121,8 @@ fn a_passed_function_comparing_a_narrowed_value_with_a_literal_ends_alike_in_eve
     // search; these programs give one signature, and no errors, in every order of their
     // statements.
     let top = "isOne(positional x) = x == 1;\napply(positional g, positional v) = g(v);\n";
-    let one = "(_, U, _) -> (int | U, bool) for U in f32 | f64 | rat";
-    let chain = "(_, T, V) -> (int | T, bool) for V in f32 | f64 | rat";
+    let one = "(_, T, _) -> (int | T, bool) for T in f32 | f64 | rat";
+    let chain = "(_, T, U) -> (int | T, bool) for U in f32 | f64 | rat";
     let cases: [(&[&str], &str); 6] = [
         (
             &[

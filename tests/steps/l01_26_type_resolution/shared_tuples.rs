@@ -36,10 +36,20 @@ fn a_value_held_twice_at_each_level_is_data() {
 fn a_function_held_twice_at_each_level_is_one_error_per_compared_operand() {
     // A tuple may hold a function (DESIGN.md step L1.17), so no tuple is an error; `==` needs
     // data, and each of its operands holds the function, once each, however many paths reach it.
-    // The value: `leaf` in `levels` levels of pairs.
-    let value = |leaf: &str, levels: usize| {
-        (0..levels).fold(leaf.to_string(), |v, _| format!("({v}, {v})"))
-    };
+    // The value: the leaves in nested pairs, halved at each level. Each copy of `scale` binds a
+    // variable of its own, and the variables of one message print by distinct names, the next
+    // in order of first occurrence (DESIGN.md sec:diagnostics, "Types in a message").
+    fn pairs(leaves: &[String]) -> String {
+        match leaves {
+            [one] => one.clone(),
+            _ => {
+                let (l, r) = leaves.split_at(leaves.len() / 2);
+                format!("({}, {})", pairs(l), pairs(r))
+            }
+        }
+    }
+    let names = ["T", "U", "V", "W", "T5", "T6", "T7", "T8"];
+    let f = |n: &str| format!("{n} -> {n} for {n} in int | f32 | f64 | rat");
     // `name` is the operand refused, `l == r` the comparison.
     let at = |name: &str, value: &str, l: &str, r: &str| {
         format!(
@@ -47,10 +57,9 @@ fn a_function_held_twice_at_each_level_is_one_error_per_compared_operand() {
              {r}`. [{l} == {r}]"
         )
     };
-    let f = "T -> T for T in int | f32 | f64 | rat";
     // One operand written twice, `t == t`, is one refusal: the second would be the same text
     // at the same span (TEST-harness-duplicate-eq-error).
-    let by_calls_value = value(f, 3);
+    let by_calls_value = pairs(&names.map(f));
     let text = by_calls(3, "scale");
     assert_eq!(type_errors(&text), [at("t", &by_calls_value, "t", "t")]);
     // Two operands, `t == u` with `u = t`, are a refusal each.
@@ -63,7 +72,12 @@ fn a_function_held_twice_at_each_level_is_one_error_per_compared_operand() {
         ]
     );
     // The bindings start from `(scale, 1)`, then pair it twice.
-    let by_bindings_value = value(&format!("({f}, 1)"), 2);
+    let by_bindings_value = pairs(
+        &names[..4]
+            .iter()
+            .map(|n| format!("({}, 1)", f(n)))
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(
         type_errors(&by_bindings(3, "scale")),
         [at("t2", &by_bindings_value, "t2", "t2")]

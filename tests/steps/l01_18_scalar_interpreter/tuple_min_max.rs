@@ -480,7 +480,7 @@ fn branches_of_an_if_stay_a_union_through_a_call() {
             &format!("{g}h(positional c) = if c {{ g((0, 5)) }} else {{ (7, 7) }};\n"),
             "h"
         ),
-        "bool -> (int, int) | (7, 7)"
+        "bool -> (7, 7) | (int, int)"
     );
     // An argument that is a union of branches is joined only where `min` takes it.
     assert_eq!(

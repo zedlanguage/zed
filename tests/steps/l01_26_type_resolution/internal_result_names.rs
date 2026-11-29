@@ -80,12 +80,12 @@ fn lambda_holding_a_class_keeps_no_forward_and_prints_apart() {
         ),
         (
             "g(positional d) = (x -> h1(z -> [(z, d)], [x]), d + 1);\na = g(1);",
-            "U -> (T -> 0 -> 0 -> (0 -> (T, U), U), U) for U in int | f32 | f64 | rat",
+            "T -> (U -> 0 -> 0 -> (0 -> (U, T), T), T) for T in int | f32 | f64 | rat",
             "(T -> 0 -> 0 -> (0 -> (T, int), int), int)",
         ),
         (
             "g(positional d) = (x -> h2(z -> [(z, d)], [x]), d + 1);\na = g(1);",
-            "U -> (T -> 0 -> 0 -> (0 -> (0 -> (T, U), U), U), U) for U in int | f32 | f64 | rat",
+            "T -> (U -> 0 -> 0 -> (0 -> (0 -> (U, T), T), T), T) for T in int | f32 | f64 | rat",
             "(T -> 0 -> 0 -> (0 -> (0 -> (T, int), int), int), int)",
         ),
     ];

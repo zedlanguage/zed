@@ -1231,9 +1231,9 @@ fn a_program_is_offered_a_one_component_shape_as_a_type_it_can_write() {
     // The first shape holds a function, so it is not left out, and the bucket is refused. A
     // domain is exact (DESIGN.md sec:type_language), so `f` also takes the tuples of `g`'s
     // first shape (FAIL-types-fn-param-exact-domain).
-    let src = "p(f: (x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+    let src = "p(f: (x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                | ((int, int),) | ((int, int, int),)) -> int) = 0;\n\
-               q(g: (x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+               q(g: (x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                | ((int, U) | (int, U, U),)) -> int for U in int | f64) = p(f: g);\n";
     let errs = type_errors(src);
     assert_eq!(errs.len(), 1, "{errs:?}");
@@ -1253,9 +1253,9 @@ fn a_program_is_offered_a_one_component_shape_as_a_type_it_can_write() {
         "{errs:?}"
     );
     // The repair written into the program is accepted.
-    let repaired = "p(f: (x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+    let repaired = "p(f: (x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                     | ((int, int),) | ((int, int, int),)) -> int) = 0;\n\
-                    q(g: (x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+                    q(g: (x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                     | ((int, int),) | ((int, U) | (int, U, U),)) -> int for U in int | f64) \
                     = p(f: g);\n";
     assert_eq!(type_errors(repaired), Vec::<String>::new());
@@ -1288,7 +1288,7 @@ fn a_bounded_type_variable_in_a_refused_bucket_prints_by_name_with_where_it_is_b
     // (`Searched::closed_left_out`, FAIL-print-two-variables-one-name) and the bucket is not
     // refused. `((int, bool) | (int, bool, bool),) | ((int, U) | (int, U, U),)` is then
     // accepted, rightly: at `U` = `int` it is `f`'s domain, value for value.
-    // `((int, bool) | (int, bool, bool),) | ((int, U) | (int, bool, bool),)` is then not taken,
+    // `((int, bool) | (int, bool, bool),) | ((int, bool, bool) | (int, U),)` is then not taken,
     // rightly: it holds `((int, int, int),)` at no `U`, and `f` takes that tuple.
     let plain = "p(f: (x: ((int, bool) | (int, bool, bool),) | ((int, int),) \
                  | ((int, int, int),)) -> int) = 0;\n";
@@ -1298,27 +1298,27 @@ fn a_bounded_type_variable_in_a_refused_bucket_prints_by_name_with_where_it_is_b
     );
     assert_eq!(type_errors(&held), Vec::<String>::new());
     let lacking = format!(
-        "{plain}q(g: (x: ((int, bool) | (int, bool, bool),) | ((int, U) | (int, bool, bool),)) \
+        "{plain}q(g: (x: ((int, bool) | (int, bool, bool),) | ((int, bool, bool) | (int, U),)) \
          -> int for U in int | f64) = p(f: g);\n"
     );
     let errs = type_errors(&lacking);
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert!(errs[0].starts_with("`p` does not take"), "{errs:?}");
     // The first shape below holds a function, so it is not left out, and the bucket is refused.
-    let p = "p(f: (x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+    let p = "p(f: (x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
              | ((int, int),) | ((int, int, int),)) -> int) = 0;\n";
     for (bucket, said) in [
         (
-            "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+            "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
              | ((int, U) | (int, U, U),)",
-            "((x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+            "((x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
              | ((int, U) | (int, U, U),)) -> int for U in int | f64)",
         ),
         (
-            "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
-             | ((int, U) | (int, bool, bool),)",
-            "((x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
-             | ((int, U) | (int, bool, bool),)) -> int for U in int | f64)",
+            "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
+             | ((int, bool, bool) | (int, U),)",
+            "((x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
+             | ((int, bool, bool) | (int, U),)) -> int for U in int | f64)",
         ),
     ] {
         let tail = if bucket.contains("U") {
@@ -1369,7 +1369,7 @@ fn a_rigid_type_variable_in_a_refused_bucket_prints_by_name_in_the_shape_offered
                  q(g: (x: W) -> ((W, W),) | ((W, W, W),) for W in int | f64) = p(f: g);\n";
     assert_eq!(type_errors(plain), Vec::<String>::new());
     // The first shape below holds a function, so it is not left out, and the bucket is refused.
-    let src = "p(f: (x: V) -> ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+    let src = "p(f: (x: V) -> ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                | ((int | V, V) | (int | V, V, V),) for V in int | f64) = 0;\n\
                q(g: (x: W) -> ((W, W),) | ((W, W, W),) for W in int | f64) = p(f: g);\n";
     assert_eq!(
@@ -1378,7 +1378,7 @@ fn a_rigid_type_variable_in_a_refused_bucket_prints_by_name_in_the_shape_offered
             "The checker could not decide whether `p` takes ((x: W) -> ((W, W),) | ((W, W, W),) \
              for W in int | f64), so it is not proved wrong.\n  because the tuples \
              ((V, V),) and ((V, V, V),) may each be held by one of the shapes ((int, bool, \
-             (y: int) -> int) | (int, bool, bool, (y: int) -> int),) | ((int | V, V) | \
+             bool, (y: int) -> int) | (int, bool, (y: int) -> int),) | ((int | V, V) | \
              (int | V, V, V),), which have no component \
              that is one \
              value, of one carrier, of one atom name or of one tuple length, and neither is held \
@@ -1432,14 +1432,14 @@ fn an_unbounded_type_variable_in_a_refused_bucket_prints_by_name_where_it_stands
     // (`Searched::closed_left_out`, FAIL-print-two-variables-one-name) and the bucket is not
     // refused. `((int, bool) | (int, bool, bool),) | ((int, T) | (int, T, T),)` then fits,
     // rightly: at `T` = `int` it is `p`'s domain, value for value.
-    // `((int, bool) | (int, bool, bool),) | ((int, T) | (int, bool, T),)` then does not, rightly:
+    // `((int, bool) | (int, bool, bool),) | ((int, bool, T) | (int, T),)` then does not, rightly:
     // it holds `((int, int, int),)` at no `T`, and `p` takes that tuple.
     let plain =
         ty("(x: ((int, bool) | (int, bool, bool),) | ((int, int),) | ((int, int, int),)) -> int");
     let held = ty("(x: ((int, bool) | (int, bool, bool),) | ((int, T) | (int, T, T),)) -> int");
     assert_eq!(held.refused(&plain), "");
     let lacking =
-        ty("(x: ((int, bool) | (int, bool, bool),) | ((int, T) | (int, bool, T),)) -> int");
+        ty("(x: ((int, bool) | (int, bool, bool),) | ((int, bool, T) | (int, T),)) -> int");
     assert!(
         !lacking.refused(&plain).contains("could not decide"),
         "{}",
@@ -1447,14 +1447,14 @@ fn an_unbounded_type_variable_in_a_refused_bucket_prints_by_name_where_it_stands
     );
     // The first shape below holds a function, so it is not left out, and the bucket is refused.
     let p = ty(
-        "(x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+        "(x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                 | ((int, int),) | ((int, int, int),)) -> int",
     );
     for bucket in [
-        "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+        "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
          | ((int, T) | (int, T, T),)",
-        "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
-         | ((int, T) | (int, bool, T),)",
+        "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
+         | ((int, bool, T) | (int, T),)",
     ] {
         let g = ty(&format!("(x: {bucket}) -> int"));
         assert_eq!(
@@ -2449,11 +2449,11 @@ fn a_function_in_a_tuple_of_a_refused_bucket_prints_as_its_type() {
         "(y: int) -> (z: int) -> int",
     ] {
         let shapes = format!(
-            "((int, bool, {h}) | (int, bool, bool, {h}),) | ((int, U, {h}) | (int, U, U, {h}),)"
+            "((int, bool, bool, {h}) | (int, bool, {h}),) | ((int, U, U, {h}) | (int, U, {h}),)"
         );
         // A domain is exact (DESIGN.md sec:type_language), so `f` also takes the tuples of
         // `g`'s first shape (FAIL-types-fn-param-exact-domain).
-        let bools = format!("((int, bool, {h}) | (int, bool, bool, {h}),)");
+        let bools = format!("((int, bool, bool, {h}) | (int, bool, {h}),)");
         let src = format!(
             "p(f: (x: {bools} | ((int, int, {h}),) | ((int, int, int, {h}),)) -> int) = 0;\n\
              q(g: (x: {shapes}) -> int for U in int | f64) = p(f: g);\n"
@@ -2476,8 +2476,8 @@ fn a_function_in_a_tuple_of_a_refused_bucket_prints_as_its_type() {
         );
         let repaired = format!(
             "p(f: (x: {bools} | ((int, int, {h}),) | ((int, int, int, {h}),)) -> int) = 0;\n\
-             q(g: (x: ((int, bool, {h}) | (int, bool, bool, {h}),) | {first} \
-             | ((int, U, {h}) | (int, U, U, {h}),)) -> int for U in int | f64) = p(f: g);\n"
+             q(g: (x: ((int, bool, bool, {h}) | (int, bool, {h}),) | {first} \
+             | ((int, U, U, {h}) | (int, U, {h}),)) -> int for U in int | f64) = p(f: g);\n"
         );
         assert_eq!(type_errors(&repaired), Vec::<String>::new(), "{h}");
     }
@@ -2488,12 +2488,12 @@ fn functions_in_several_places_of_a_tuple_of_a_refused_bucket_print_as_their_typ
     use zed_tests::step_helpers::l01_26_type_resolution::type_errors;
     let (a, b) = ("(y: int) -> int", "(z: bool) -> int");
     let shapes = format!(
-        "(({a}, bool, {b}) | ({a}, bool, bool, {b}),) | (({a}, U, {b}) | ({a}, U, U, {b}),)"
+        "(({a}, bool, bool, {b}) | ({a}, bool, {b}),) | (({a}, U, U, {b}) | ({a}, U, {b}),)"
     );
     // A domain is exact (DESIGN.md sec:type_language), so `f` also takes the tuples of `g`'s
     // first shape (FAIL-types-fn-param-exact-domain).
     let src = format!(
-        "p(f: (x: (({a}, bool, {b}) | ({a}, bool, bool, {b}),) | (({a}, int, {b}),) \
+        "p(f: (x: (({a}, bool, bool, {b}) | ({a}, bool, {b}),) | (({a}, int, {b}),) \
          | (({a}, int, int, {b}),)) -> int) = 0;\n\
          q(g: (x: {shapes}) -> int for U in int | f64) = p(f: g);\n"
     );
@@ -2526,12 +2526,12 @@ fn a_function_as_a_tuple_of_one_component_in_a_refused_bucket_prints_as_its_type
                 | ((y: int) -> int,)) -> int for U in int | f64) = p(f: g);\n";
     assert_eq!(type_errors(held), Vec::<String>::new());
     // The first shape below holds a function, so it is not left out, and the bucket is refused.
-    let shapes = "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+    let shapes = "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
                   | ((int, U) | (int, U, U),) | ((y: int) -> int,)";
     // A domain is exact (DESIGN.md sec:type_language), so `f` also takes the tuples of `g`'s
     // first and last shapes (FAIL-types-fn-param-exact-domain).
     let src = format!(
-        "p(f: (x: ((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),) \
+        "p(f: (x: ((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),) \
          | ((int, int),) | ((int, int, int),) | ((y: int) -> int,)) -> int) = 0;\n\
          q(g: (x: {shapes}) -> int for U in int | f64) = p(f: g);\n"
     );
@@ -2568,10 +2568,10 @@ fn a_function_in_a_refused_bucket_prints_the_rigid_variable_it_holds_by_name() {
         ("(y: int) -> V", "(y: int) -> W"),
     ] {
         let shapes = format!(
-            "((int, bool, {h}) | (int, bool, bool, {h}),) | ((int, W, {fw}) | (int, W, W, {fw}),)"
+            "((int, bool, bool, {h}) | (int, bool, {h}),) | ((int, W, W, {fw}) | (int, W, {fw}),)"
         );
         let src = format!(
-            "p(f: (k: (x: ((int, bool, {h}) | (int, bool, bool, {h}),) | ((int, V, {fv}),) \
+            "p(f: (k: (x: ((int, bool, bool, {h}) | (int, bool, {h}),) | ((int, V, {fv}),) \
              | ((int, V, V, {fv}),)) -> int) -> int for V in int | f64) = 0;\n\
              q(g: (k: (x: {shapes}) -> int for W in int | f64) -> int) = p(f: g);\n"
         );
@@ -2627,7 +2627,7 @@ fn a_rigid_variable_of_an_outer_comparison_and_an_own_variable_of_the_same_name_
     );
     // The first shape below holds a function, so it is not left out, and the bucket is refused
     // before the domains are found to differ; the two variables print apart.
-    let first = "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),)";
+    let first = "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),)";
     let shapes = format!("{first} | ((V, V) | (V, V, V),)");
     let src = format!(
         "p(f: (h: (k: (x: {first} | ((V, V),) | ((V, V, V),)) -> int) -> int) -> int \
@@ -2691,7 +2691,7 @@ fn a_rigid_variable_and_an_own_variable_of_the_same_name_one_level_in_print_apar
     );
     // The first shape below holds a function, so it is not left out, and the bucket is refused
     // before the domains are found to differ; the two variables print apart.
-    let first = "((int, bool, (y: int) -> int) | (int, bool, bool, (y: int) -> int),)";
+    let first = "((int, bool, bool, (y: int) -> int) | (int, bool, (y: int) -> int),)";
     let shapes = format!("{first} | ((V, V) | (V, V, V),)");
     let src = format!(
         "p(f: (h: (x: {first} | ((V, V),) | ((V, V, V),)) -> int) -> int for V in int | f64) \
@@ -2880,11 +2880,11 @@ fn arrangements(n: usize) -> (Ty, zed_kernel::value::Value) {
 fn bucket_of_functions(n: usize) -> (String, String) {
     let hs = ", (y: int) -> int".repeat(n);
     let shapes =
-        format!("((int, bool{hs}) | (int, bool, bool{hs}),) | ((int, U{hs}) | (int, U, U{hs}),)");
+        format!("((int, bool, bool{hs}) | (int, bool{hs}),) | ((int, U, U{hs}) | (int, U{hs}),)");
     // A domain is exact (DESIGN.md sec:type_language), so `f` also takes the tuples of `g`'s
     // first shape (FAIL-types-fn-param-exact-domain).
     let src = format!(
-        "p(f: (x: ((int, bool{hs}) | (int, bool, bool{hs}),) | ((int, int{hs}),) \
+        "p(f: (x: ((int, bool, bool{hs}) | (int, bool{hs}),) | ((int, int{hs}),) \
          | ((int, int, int{hs}),)) -> int) = 0;\n\
          q(g: (x: {shapes}) -> int for U in int | f64) = p(f: g);\n"
     );

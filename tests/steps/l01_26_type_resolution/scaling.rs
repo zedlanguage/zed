@@ -157,11 +157,11 @@ fn nested_lambdas_name_their_variables_as_before() {
         ),
         (
             "g(positional f) = (x) -> (y) -> f(x, y) + x;\n",
-            "((U, T) -> U) -> U -> T -> U for U in int | f32 | f64 | rat",
+            "((T, U) -> T) -> T -> U -> T for T in int | f32 | f64 | rat",
         ),
         (
             "g(positional a, positional b) = ((c) -> (d) -> (c, d), a + b);\n",
-            "(V, V) -> (T -> U -> (T, U), V) for V in int | f32 | f64 | rat",
+            "(T, T) -> (U -> V -> (U, V), T) for T in int | f32 | f64 | rat",
         ),
         // The results of `h(x)` and `f(x)` are classes of `g`'s level that first appear
         // inside the lambdas, and are named in the order they appear there.
@@ -719,7 +719,7 @@ fn needs_replayed_through_a_fan_of_calls_are_met_once() {
     let s = sig_of(&fan(3), "g2");
     assert_eq!(
         s.to_string(),
-        "(0 -> U) -> U for U in int | f32 | f64 | rat"
+        "(0 -> T) -> T for T in int | f32 | f64 | rat"
     );
     assert_eq!(s.needs.len(), 1, "one need, met once for both calls");
 }

@@ -101,7 +101,7 @@ fn a_parameter_used_only_by_lookup_prints_as_a_map() {
     assert!(!shown.contains('_'), "{shown}");
     // The carriers are those zedc has today; DESIGN lists `bf16` and `f16` too, which wait for
     // L1.18a (plan row LIT-menu-zedc-gaps).
-    assert_eq!(shown, "(0 -> U) -> U for U in int | f32 | f64 | rat");
+    assert_eq!(shown, "(0 -> T) -> T for T in int | f32 | f64 | rat");
     // Step L1.29's reader reads it back as a type that prints as the same text, and a program
     // can write it.
     let t = parse_type(&shown).unwrap_or_else(|e| panic!("{shown}: {e}"));
@@ -109,7 +109,7 @@ fn a_parameter_used_only_by_lookup_prints_as_a_map() {
     writes_back(&shown);
     // A named parameter keeps its name.
     let shown = lookup_declared("p", "p[0] + 1", "p: true");
-    assert_eq!(shown, "(p: 0 -> U) -> U for U in int | f32 | f64 | rat");
+    assert_eq!(shown, "(p: 0 -> T) -> T for T in int | f32 | f64 | rat");
     assert_eq!(parse_type(&shown).unwrap().to_string(), shown);
 }
 
@@ -118,7 +118,7 @@ fn a_parameter_looked_up_at_several_keys_prints_as_the_meet_of_their_maps() {
     let shown = lookup_declared("positional p", "p[0] + p[1]", "true");
     assert_eq!(
         shown,
-        "((0 -> U) & (1 -> U)) -> U for U in int | f32 | f64 | rat"
+        "((0 -> T) & (1 -> T)) -> T for T in int | f32 | f64 | rat"
     );
     assert_eq!(parse_type(&shown).unwrap().to_string(), shown);
     // Each result of its own: each stands twice once the parameter is a map, so each is named.
@@ -143,13 +143,13 @@ fn a_parameter_with_a_use_other_than_lookup_keeps_its_printing() {
 
 #[test]
 fn a_lookup_parameter_keeps_the_link_of_its_result() {
-    // `(0 -> U) -> U` gives a list of `int` the result `int`, as the call did before.
+    // `(0 -> T) -> T` gives a list of `int` the result `int`, as the call did before.
     let out =
         rejected("h(positional p) = p[0] + 1;\ns(positional z: String) = z;\nm = s(h([1, 2]));\n");
     assert!(out.contains("this call of `h` gives int"), "{out}");
     assert!(
         out.contains(
-            "the type the checker found for `h` is `(0 -> U) -> U for U in int | f32 | f64 | rat`"
+            "the type the checker found for `h` is `(0 -> T) -> T for T in int | f32 | f64 | rat`"
         ),
         "{out}"
     );
@@ -430,7 +430,7 @@ fn printing_signatures_of_many_variables() {
     let text = nested(4).to_string();
     assert_eq!(
         text,
-        "(((W -> W for W in int, V) -> V for V in int | rat, U) -> U for U in int | rat, T) -> T for T in int | rat"
+        "(((U -> U for U in int, V) -> V for V in int | rat, W) -> W for W in int | rat, T) -> T for T in int | rat"
     );
     writes_back(&text);
     for depth in [1, 2, 4] {
