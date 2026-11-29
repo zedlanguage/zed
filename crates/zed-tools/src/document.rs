@@ -172,7 +172,9 @@ mod tests {
             }
             std::fs::write(dir.join(path), file + body).expect("writing a test file");
         }
-        readme.push_str("\n## Anchors\n\n| sec:x | [a/z.md](a/z.md) |\n");
+        // A label the design defines: `cite` reads this file's text, and a made-up label here
+        // fails m0_03 `the_citations_of_this_repository_pass_on_the_spec`.
+        readme.push_str("\n## Anchors\n\n| sec:grammar | [a/z.md](a/z.md) |\n");
         std::fs::write(dir.join("README.md"), readme).expect("writing a test file");
         dir.display().to_string()
     }
