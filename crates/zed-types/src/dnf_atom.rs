@@ -13,7 +13,10 @@ use crate::arena::{TypeArena, TypeId};
 
 /// Compact Boolean formula over a single atom tag's payload type, stored
 /// without mutating [`TypeArena`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Uses iterative [`Drop`], [`Clone`], and [`PartialEq`] implementations so
+/// deeply nested payload formulas never recurse on the native stack.
+#[derive(Debug, Eq)]
 pub enum PayloadExpr {
     /// No payloads (`never`).
     Empty,
@@ -29,61 +32,152 @@ pub enum PayloadExpr {
     And(Vec<Self>),
 }
 
+impl Drop for PayloadExpr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Self::Not(inner) => stack.push(std::mem::replace(inner.as_mut(), Self::Empty)),
+            Self::Or(items) | Self::And(items) => stack.append(items),
+            Self::Empty | Self::Any | Self::Pos(_) => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::Not(inner) => stack.push(std::mem::replace(inner.as_mut(), Self::Empty)),
+                Self::Or(items) | Self::And(items) => stack.append(items),
+                Self::Empty | Self::Any | Self::Pos(_) => {}
+            }
+        }
+    }
+}
+
+impl PartialEq for PayloadExpr {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Empty, Self::Empty) | (Self::Any, Self::Any) => {}
+                (Self::Pos(x), Self::Pos(y)) if x == y => {}
+                (Self::Not(x), Self::Not(y)) => stack.push((x, y)),
+                (Self::Or(xs), Self::Or(ys)) | (Self::And(xs), Self::And(ys))
+                    if xs.len() == ys.len() =>
+                {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Clone for PayloadExpr {
+    fn clone(&self) -> Self {
+        enum Step<'a> {
+            Enter(&'a PayloadExpr),
+            FinishNot,
+            FinishOr(usize),
+            FinishAnd(usize),
+        }
+        let mut work = vec![Step::Enter(self)];
+        let mut out: Vec<Self> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Enter(Self::Empty) => out.push(Self::Empty),
+                Step::Enter(Self::Any) => out.push(Self::Any),
+                Step::Enter(Self::Pos(id)) => out.push(Self::Pos(*id)),
+                Step::Enter(Self::Not(inner)) => {
+                    work.push(Step::FinishNot);
+                    work.push(Step::Enter(inner));
+                }
+                Step::Enter(Self::Or(items)) => {
+                    work.push(Step::FinishOr(items.len()));
+                    for item in items.iter().rev() {
+                        work.push(Step::Enter(item));
+                    }
+                }
+                Step::Enter(Self::And(items)) => {
+                    work.push(Step::FinishAnd(items.len()));
+                    for item in items.iter().rev() {
+                        work.push(Step::Enter(item));
+                    }
+                }
+                Step::FinishNot => {
+                    let inner = out.pop().unwrap_or(Self::Empty);
+                    out.push(Self::Not(Box::new(inner)));
+                }
+                Step::FinishOr(n) => {
+                    let start = out.len().saturating_sub(n);
+                    let items: Vec<Self> = out.drain(start..).collect();
+                    out.push(Self::Or(items));
+                }
+                Step::FinishAnd(n) => {
+                    let start = out.len().saturating_sub(n);
+                    let items: Vec<Self> = out.drain(start..).collect();
+                    out.push(Self::And(items));
+                }
+            }
+        }
+        out.pop().unwrap_or(Self::Empty)
+    }
+}
+
 impl PayloadExpr {
     /// Algebraic complement `!self` (eliminating double negation).
     #[must_use]
-    pub fn complement(self) -> Self {
-        match self {
+    pub fn complement(mut self) -> Self {
+        match &mut self {
             Self::Empty => Self::Any,
             Self::Any => Self::Empty,
-            Self::Not(inner) => *inner,
-            other => Self::Not(Box::new(other)),
+            Self::Not(inner) => std::mem::replace(inner.as_mut(), Self::Empty),
+            _ => Self::Not(Box::new(self)),
         }
     }
 
     /// Algebraic disjunction `self | other`.
     #[must_use]
-    pub fn union(self, other: Self) -> Self {
-        match (self, other) {
+    pub fn union(mut self, mut other: Self) -> Self {
+        match (&mut self, &mut other) {
             (Self::Any, _) | (_, Self::Any) => Self::Any,
-            (Self::Empty, x) | (x, Self::Empty) => x,
-            (Self::Pos(a), Self::Pos(b)) if a == b => Self::Pos(a),
-            (Self::Or(mut a), Self::Or(b)) => {
-                a.extend(b);
-                Self::Or(a)
+            (Self::Empty, _) => other,
+            (_, Self::Empty) => self,
+            (Self::Pos(a), Self::Pos(b)) if a == b => self,
+            (Self::Or(a), Self::Or(b)) => {
+                a.append(b);
+                self
             }
-            (Self::Or(mut a), b) => {
-                a.push(b);
-                Self::Or(a)
+            (Self::Or(a), _) => {
+                a.push(other);
+                self
             }
-            (a, Self::Or(mut b)) => {
-                b.push(a);
-                Self::Or(b)
+            (_, Self::Or(b)) => {
+                b.push(self);
+                other
             }
-            (a, b) => Self::Or(vec![a, b]),
+            _ => Self::Or(vec![self, other]),
         }
     }
 
     /// Algebraic conjunction `self & other`.
     #[must_use]
-    pub fn inter(self, other: Self) -> Self {
-        match (self, other) {
+    pub fn inter(mut self, mut other: Self) -> Self {
+        match (&mut self, &mut other) {
             (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
-            (Self::Any, x) | (x, Self::Any) => x,
-            (Self::Pos(a), Self::Pos(b)) if a == b => Self::Pos(a),
-            (Self::And(mut a), Self::And(b)) => {
-                a.extend(b);
-                Self::And(a)
+            (Self::Any, _) => other,
+            (_, Self::Any) => self,
+            (Self::Pos(a), Self::Pos(b)) if a == b => self,
+            (Self::And(a), Self::And(b)) => {
+                a.append(b);
+                self
             }
-            (Self::And(mut a), b) => {
-                a.push(b);
-                Self::And(a)
+            (Self::And(a), _) => {
+                a.push(other);
+                self
             }
-            (a, Self::And(mut b)) => {
-                b.push(a);
-                Self::And(b)
+            (_, Self::And(b)) => {
+                b.push(self);
+                other
             }
-            (a, b) => Self::And(vec![a, b]),
+            _ => Self::And(vec![self, other]),
         }
     }
 

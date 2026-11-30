@@ -180,15 +180,9 @@ fn decode_rat_blob(raw: &[u8]) -> Option<Rat> {
     Rat::new(num, den).ok()
 }
 
-/// Fast-path floor integer division for proved non-zero, non-overflowing `i64` operands.
-pub extern "C" fn zed_jit_i64_div_floor(a: i64, b: i64) -> i64 {
-    let q = a.wrapping_div(b);
-    let r = a.wrapping_rem(b);
-    if r != 0 && (r < 0) != (b < 0) {
-        q.wrapping_sub(1)
-    } else {
-        q
-    }
+/// Fast-path Euclidean integer division for proved non-zero, non-overflowing `i64` operands.
+pub extern "C" fn zed_jit_i64_div_euclid(a: i64, b: i64) -> i64 {
+    a.wrapping_div_euclid(b)
 }
 
 /// Fast-path positive-modulus remainder for proved `b >= 1` `i64` operands.
@@ -334,7 +328,7 @@ fn eval_int_arith(ctx: &mut RtContext, op: u32, at: &AtomTable, x: &Int, y: &Int
         1 => int_to_word(ctx, &x.add(y)),
         2 => int_to_word(ctx, &x.sub(y)),
         3 => int_to_word(ctx, &x.mul(y)),
-        4 => match x.div_floor(y) {
+        4 => match x.div_euclid(y) {
             Ok(q) => int_to_word(ctx, &q),
             Err(_) => Word::atom(at.div_by_zero),
         },

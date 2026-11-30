@@ -8,7 +8,7 @@ use zed_zir::{
 };
 
 use crate::proof_opts::{ConstScalar, NodeOptInfo, OptStats};
-use crate::rt_arith::{zed_jit_i64_div_floor, zed_jit_i64_rem_pos};
+use crate::rt_arith::{zed_jit_i64_div_euclid, zed_jit_i64_rem_pos};
 use crate::ssa_entry::region_has_calls;
 
 pub(crate) fn domain_fits_signed_i64(dom: &DomainSummary) -> bool {
@@ -221,7 +221,7 @@ fn fold_binary_scalar(op: PrimOp, ca: ConstScalar, cb: ConstScalar) -> Option<Co
             PrimOp::Sub => x.checked_sub(y).map(ConstScalar::Int),
             PrimOp::Mul => x.checked_mul(y).map(ConstScalar::Int),
             PrimOp::Div if y != 0 && !(x == i64::MIN && y == -1) => {
-                Some(ConstScalar::Int(zed_jit_i64_div_floor(x, y)))
+                Some(ConstScalar::Int(zed_jit_i64_div_euclid(x, y)))
             }
             PrimOp::Mod if y >= 1 => Some(ConstScalar::Int(zed_jit_i64_rem_pos(x, y))),
             PrimOp::Eq => Some(ConstScalar::Bool(x == y)),

@@ -22,6 +22,7 @@ use zed_zir::{ConstVal, FuncId};
 use crate::StageError;
 use crate::ast_walk::unwrap_decl_id;
 use crate::residual::{ResidualZir, build_residual_zir};
+use crate::stage_guard::emit_blocked_check_diag;
 
 /// Registers top-level structs, type aliases, function/method headers, signatures,
 /// annotated bindings, and UFCS candidates into `env` without checking bodies (Pass 1).
@@ -259,8 +260,13 @@ pub(crate) fn check_top_bind_decl(
         mode,
         FnContext::default(),
     );
-    debug_assert!(!out.blocked);
-    let mut val_ty = out.expr_ty.unwrap_or(env.arena.never);
+    let Some(mut val_ty) = out.expr_ty.filter(|_| !out.blocked) else {
+        emit_blocked_check_diag(env, inputs, value);
+        for d in bind_top_targets(env, targets, def, env.arena.any, span) {
+            barrier.unblock_def(d);
+        }
+        return crate::pe_barrier::CheckOutcome::Poisoned;
+    };
     if let Some(exp_ty) = expected {
         let vspan = inputs.ast.expr_span(value).unwrap_or(span);
         let exp = CheckExpectation {

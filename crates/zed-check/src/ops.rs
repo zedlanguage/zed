@@ -395,17 +395,38 @@ fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeI
         BinOp::Add => env.arena.int_domain(dl.add(&dr)),
         BinOp::Sub => env.arena.int_domain(dl.sub(&dr)),
         BinOp::Mul => env.arena.int_domain(dl.mul(&dr)),
-        BinOp::Div | BinOp::IntDiv | BinOp::Mod => {
+        BinOp::Div | BinOp::IntDiv => {
             let zero_ty = env.arena.int_singleton(Int::zero());
             let proved_nonzero = is_disjoint(&env.arena, rhs, zero_ty).unwrap_or(false);
-            let out_iv = if matches!(input.op, BinOp::Mod) {
-                dl.interval().rem_euclid(dr.interval())
-            } else {
-                dl.interval().div_floor(dr.interval())
-            };
-            let base = IntDomain::reduce(out_iv, Congruence::top(), None)
+            let base = dl
+                .div_euclid(&dr)
                 .map_or(env.arena.never, |d| env.arena.int_domain(d));
             if proved_nonzero {
+                base
+            } else {
+                env.div_origins.insert(
+                    input.expr_id.0,
+                    DivZeroOrigin {
+                        expr_span: input.span,
+                        divisor_span: input.rhs_span,
+                    },
+                );
+                env.arena.union([base, env.div_by_zero_ty])
+            }
+        }
+        BinOp::Mod => {
+            let pos_iv = Interval::at_least(Int::one());
+            let pos_ty = env.arena.int_interval(pos_iv.clone());
+            let proved_pos = is_subtype(&env.arena, rhs, pos_ty).unwrap_or(false);
+            let pos_dr = dr.interval().meet(&pos_iv);
+            let base = if pos_dr.is_empty() {
+                env.arena.never
+            } else {
+                let out_iv = dl.interval().rem_euclid(&pos_dr);
+                IntDomain::reduce(out_iv, Congruence::top(), None)
+                    .map_or(env.arena.never, |d| env.arena.int_domain(d))
+            };
+            if proved_pos {
                 base
             } else {
                 env.div_origins.insert(

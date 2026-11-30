@@ -62,6 +62,7 @@ pub(crate) fn finish_kelse(
                 });
                 has_default = true;
             }
+            ElsePatKind::Invalid { .. } => {}
         }
     }
 

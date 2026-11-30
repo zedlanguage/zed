@@ -37,8 +37,9 @@ encodeFrame(x: int) -> int = if mask < 32 { x / 0 } else { x / (mask - 10) };
             .map(|d| &d.headline)
             .collect::<Vec<_>>()
     );
-    assert!(staged.metrics.max_check_executions <= 1);
-    assert!(staged.metrics.pruned_nodes >= 1);
+    assert_eq!(staged.metrics.max_check_executions, 1);
+    assert_eq!(staged.metrics.pruned_nodes, 1);
+    assert_eq!(staged.metrics.poisoned_nodes, 0);
     assert!(staged.metrics.refused_cycles.is_empty());
 
     let mut settled_ints: Vec<i64> = staged
@@ -82,8 +83,9 @@ encodeFrame(x: int) -> int = if mask < 32 { x / 0 } else { x / (mask - 10) };
         compile_unit_interleaved(FileId(2), chain_src, &mut interner, StageLimits::default())
             .expect("chained staging succeeds");
     assert!(!chained.typed.has_errors());
-    assert!(chained.metrics.max_check_executions <= 1);
-    assert!(chained.metrics.pruned_nodes >= 1);
+    assert_eq!(chained.metrics.max_check_executions, 1);
+    assert_eq!(chained.metrics.pruned_nodes, 1);
+    assert_eq!(chained.metrics.poisoned_nodes, 0);
     let chain_elab = chained.elaborated.expect("chained elab");
     let hw_sym = interner.intern("headerWords");
     assert_eq!(
@@ -181,8 +183,9 @@ inferred(x: int) = {
     let staged = compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())
         .expect("staging ok");
     assert!(!staged.typed.has_errors());
-    assert!(staged.metrics.max_check_executions <= 1);
-    assert!(staged.metrics.pruned_nodes >= 3);
+    assert_eq!(staged.metrics.max_check_executions, 1);
+    assert_eq!(staged.metrics.pruned_nodes, 3);
+    assert_eq!(staged.metrics.poisoned_nodes, 0);
     let elab = staged.elaborated.expect("elab");
     let pick_sym = interner.intern("pick");
     assert_eq!(
@@ -239,7 +242,8 @@ words = headerWords(6);
         compile_unit_interleaved(FileId(10), rule1_ok, &mut interner, StageLimits::default())
             .expect("ok");
     assert!(!st_ok.typed.has_errors());
-    assert!(st_ok.metrics.max_check_executions <= 1);
+    assert_eq!(st_ok.metrics.max_check_executions, 1);
+    assert_eq!(st_ok.metrics.poisoned_nodes, 0);
     let words_def = st_ok
         .resolved
         .decl_def(st_ok.parsed.top_decls[1])
@@ -319,7 +323,8 @@ maybe_one(b: bool) = if b { 1 };
             .map(|d| &d.headline)
             .collect::<Vec<_>>()
     );
-    assert!(st_nar.metrics.pruned_nodes >= 1);
+    assert_eq!(st_nar.metrics.pruned_nodes, 1);
+    assert_eq!(st_nar.metrics.max_check_executions, 1);
     let fn_ret = |typed: &zed_check::TypedUnit, def| {
         typed
             .def_type(def)
@@ -427,6 +432,7 @@ a + b;
             .map(|d| &d.headline)
             .collect::<Vec<_>>()
     );
-    assert!(staged.metrics.max_check_executions <= 1);
+    assert_eq!(staged.metrics.max_check_executions, 1);
+    assert_eq!(staged.metrics.poisoned_nodes, 0);
     assert!(staged.metrics.refused_cycles.is_empty());
 }

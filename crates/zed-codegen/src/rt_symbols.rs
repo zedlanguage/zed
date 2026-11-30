@@ -84,8 +84,8 @@ pub struct RtSymbols {
     pub prim_unary: ClifFuncId,
     /// `zed_jit_prim_binary(ctx, op, atoms, a, b) -> Word`
     pub prim_binary: ClifFuncId,
-    /// `zed_jit_i64_div_floor(a, b) -> i64`
-    pub i64_div_floor: ClifFuncId,
+    /// `zed_jit_i64_div_euclid(a, b) -> i64`
+    pub i64_div_euclid: ClifFuncId,
     /// `zed_jit_i64_rem_pos(a, b) -> i64`
     pub i64_rem_pos: ClifFuncId,
     /// `zed_jit_record_make_owned(ctx, ptr, len) -> Word`
@@ -178,7 +178,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[I64, I32, I64, I64, I64, I64, I64],
         WORD,
     ),
-    ("zed_jit_i64_div_floor", &[I64, I64], &[I64]),
+    ("zed_jit_i64_div_euclid", &[I64, I64], &[I64]),
     ("zed_jit_i64_rem_pos", &[I64, I64], &[I64]),
     ("zed_jit_record_make_owned", &[I64, I64, I64], WORD),
     (
@@ -350,8 +350,8 @@ fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
             rt_arith::zed_jit_prim_binary as *const u8,
         ),
         (
-            "zed_jit_i64_div_floor",
-            rt_arith::zed_jit_i64_div_floor as *const u8,
+            "zed_jit_i64_div_euclid",
+            rt_arith::zed_jit_i64_div_euclid as *const u8,
         ),
         (
             "zed_jit_i64_rem_pos",
@@ -406,7 +406,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         const_bytes: ids[32],
         prim_unary: ids[33],
         prim_binary: ids[34],
-        i64_div_floor: ids[35],
+        i64_div_euclid: ids[35],
         i64_rem_pos: ids[36],
         record_make: ids[37],
         record_make_reuse: ids[38],

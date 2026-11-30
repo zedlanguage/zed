@@ -366,15 +366,7 @@ fn intersect_int_clauses(a: &[IntClause], b: &[IntClause]) -> Result<IntSet, Typ
             } else if ca.pos.len() == 1 && is_int_top(&ca.pos[0]) {
                 cb.pos.clone()
             } else {
-                let mut acc = Vec::new();
-                for pa in &ca.pos {
-                    for pb in &cb.pos {
-                        if let Some(m) = pa.meet(pb, DEFAULT_CRT_MAX_BITS)? {
-                            acc.push(m);
-                        }
-                    }
-                }
-                acc
+                meet_domain_lists_sweep(&ca.pos, &cb.pos)?
             };
             if pos.is_empty() {
                 continue;
@@ -385,4 +377,67 @@ fn intersect_int_clauses(a: &[IntClause], b: &[IntClause]) -> Result<IntSet, Typ
         }
     }
     Ok(IntSet::General(out))
+}
+
+/// Output-sensitive sorted interval sweep intersecting two [`IntDomain`] lists.
+///
+/// Rule 4 complexity: sorting by interval lower bound and maintaining active
+/// non-expired domains takes `O((|a| + |b|) log(|a| + |b|) + K)` time, where
+/// `K` is the exact number of interval-overlapping pairs (each non-overlapping
+/// pair is skipped without invoking `IntDomain::meet`; every element popped by
+/// `retain` is evicted once in amortized `O(1)`).
+fn meet_domain_lists_sweep(
+    a: &[IntDomain],
+    b: &[IntDomain],
+) -> Result<Vec<IntDomain>, TypeRefusal> {
+    if a.len() <= 1 || b.len() <= 1 {
+        let mut acc = Vec::new();
+        for pa in a {
+            for pb in b {
+                if let Some(m) = pa.meet(pb, DEFAULT_CRT_MAX_BITS)? {
+                    acc.push(m);
+                }
+            }
+        }
+        return Ok(acc);
+    }
+    let mut a_ord: Vec<&IntDomain> = a.iter().filter(|d| !d.interval().is_empty()).collect();
+    let mut b_ord: Vec<&IntDomain> = b.iter().filter(|d| !d.interval().is_empty()).collect();
+    a_ord.sort_by(|x, y| x.interval().lo().cmp(&y.interval().lo()));
+    b_ord.sort_by(|x, y| x.interval().lo().cmp(&y.interval().lo()));
+    let mut active_a: Vec<&IntDomain> = Vec::new();
+    let mut active_b: Vec<&IntDomain> = Vec::new();
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a_ord.len() || j < b_ord.len() {
+        let take_a = match (a_ord.get(i), b_ord.get(j)) {
+            (Some(pa), Some(pb)) => pa.interval().lo() <= pb.interval().lo(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if take_a {
+            let pa = a_ord[i];
+            i += 1;
+            let pa_lo = pa.interval().lo();
+            active_b.retain(|pb| pb.interval().hi() >= pa_lo);
+            for &pb in &active_b {
+                if let Some(m) = pa.meet(pb, DEFAULT_CRT_MAX_BITS)? {
+                    out.push(m);
+                }
+            }
+            active_a.push(pa);
+        } else {
+            let pb = b_ord[j];
+            j += 1;
+            let pb_lo = pb.interval().lo();
+            active_a.retain(|pa| pa.interval().hi() >= pb_lo);
+            for &pa in &active_a {
+                if let Some(m) = pa.meet(pb, DEFAULT_CRT_MAX_BITS)? {
+                    out.push(m);
+                }
+            }
+            active_b.push(pb);
+        }
+    }
+    Ok(out)
 }

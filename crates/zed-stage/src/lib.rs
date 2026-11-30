@@ -15,9 +15,15 @@ pub mod pe_barrier;
 pub mod pipeline;
 mod purity;
 pub mod residual;
+mod stage_guard;
 mod unit_env;
 
 use thiserror::Error;
+use zed_check::cone::KnownFacts;
+use zed_check::{ElaboratedUnit, TypedUnit};
+use zed_hash::Digest;
+use zed_resolve::ResolvedUnit;
+use zed_syntax::ParseOutput;
 use zed_zir::{ZirGraph, ZirOp};
 
 pub use dag::{
@@ -29,11 +35,36 @@ pub use eval_r1::{
     const_val_mem_bytes, eval_kernel_term_metered, eval_r1_expr, kernel_value_to_const,
 };
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
-pub use pipeline::{StagedUnit, compile_unit_interleaved};
+pub use pipeline::compile_unit_interleaved;
 pub use residual::{
     ResidualZir, StageSideTable, StageTag, build_residual_zir, const_to_edge_fact,
     is_unboxed_scalar_fact,
 };
+
+/// Full output of [`compile_unit_interleaved`].
+#[derive(Debug)]
+pub struct StagedUnit {
+    /// Parsed AST output.
+    pub parsed: ParseOutput,
+    /// Name resolution output.
+    pub resolved: ResolvedUnit,
+    /// Settled compile-time facts discovered across interleaved layers.
+    pub known: KnownFacts,
+    /// Interleaved single-pass checked unit with exact narrowed/constant types.
+    pub typed: TypedUnit,
+    /// Zero-duplication scheduler telemetry (`max_check_executions <= 1`).
+    pub metrics: ScheduleMetrics,
+    /// Elaborated `PreSpecZir` + `ModuleRcPlan` + `KernelOracle` (when error-free).
+    pub elaborated: Option<ElaboratedUnit>,
+    /// Residualized ZIR + parallel side-table (when error-free).
+    pub residual: Option<ResidualZir>,
+    /// Content hash of `PreSpecZir` (invariant under residual folding).
+    pub pre_spec_hash: Option<Digest>,
+    /// Content-addressed PE cache hits.
+    pub pe_cache_hits: usize,
+    /// Content-addressed PE cache misses.
+    pub pe_cache_misses: usize,
+}
 
 /// Default work limit `W = 10^8` steps for partial evaluation.
 pub const DEFAULT_WORK_LIMIT: u64 = 100_000_000;
@@ -79,6 +110,12 @@ pub enum StageError {
     WorkLimitExceeded {
         /// Configured `W` limit.
         limit: u64,
+    },
+    /// Partial evaluation exceeded the configured memory bound `M`.
+    #[error("partial evaluation exceeded memory limit ({limit} bytes)")]
+    MemoryLimitExceeded {
+        /// Configured `M` limit in bytes.
+        limit: usize,
     },
     /// Typed-AST to ZIR elaboration failed.
     #[error("ZIR elaboration failed: {0}")]

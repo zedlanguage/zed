@@ -3,10 +3,10 @@
 //! or-patterns, and statically decidable or atom-tag `is` patterns).
 
 use zed_intern::SymId;
-use zed_num::{CanonF64, Int, Rat};
+use zed_num::{CanonF32, CanonF64, Int, Rat};
 use zed_span::Span;
 use zed_syntax::ast::{Pat, PatField, PatId};
-use zed_types::TypeId;
+use zed_types::{FloatKind, TypeId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::ElabError;
@@ -261,8 +261,13 @@ fn scalar_pat_const(ctx: &ZirLowerer<'_>, pat: &Pat) -> Option<(ConstVal, ZirTyp
         }
         Pat::Float { neg, text } => {
             let raw = ctx.interner.resolve(*text).unwrap_or("0.0");
-            let v = parse_float_lexeme(raw, *neg).map_or(0.0, |(f, _)| f);
-            Some((ConstVal::F64(CanonF64::new(v)), ZirType::F64))
+            let (v, kind) = parse_float_lexeme(raw, *neg).unwrap_or((0.0, FloatKind::F64));
+            match kind {
+                FloatKind::F32 | FloatKind::F16 | FloatKind::Bf16 => {
+                    Some((ConstVal::F32(CanonF32::new(v as f32)), ZirType::F32))
+                }
+                FloatKind::F64 => Some((ConstVal::F64(CanonF64::new(v)), ZirType::F64)),
+            }
         }
         Pat::String(sym) => {
             let s = ctx

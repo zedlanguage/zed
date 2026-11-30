@@ -3,18 +3,19 @@
 //! memoization and `zed-kernel` value interop.
 
 use zed_check::elab::unescape_string_lit;
-use zed_check::lit::{parse_float_lexeme, parse_int_lexeme};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_num::{CanonF32, CanonF64, DEFAULT_POW_MAX_BITS};
+use zed_num::DEFAULT_POW_MAX_BITS;
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, Stmt, UnaryOp};
-use zed_types::FloatKind;
 use zed_zir::{ConstVal, Purity};
 
 use crate::StageLimits;
 use crate::ast_walk::unwrap_decl_id;
-use crate::eval_ops::{ScopeFrames, apply_binary, apply_unary, bind_call_args, eval_prelude_const};
+use crate::eval_ops::{
+    ScopeFrames, apply_binary, apply_unary, bind_call_args, eval_prelude_const, parse_float_const,
+    parse_int_const,
+};
 use crate::purity::{is_expr_syntactically_pure, propagate_transitive_impurity};
 
 pub use crate::eval_ops::{
@@ -123,13 +124,25 @@ impl EvalBudget {
         }
     }
 
-    fn charge_val(&mut self, val: &ConstVal) -> Result<(), ResidualReason> {
-        self.mem_used = self.mem_used.saturating_add(const_val_mem_bytes(val));
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), ResidualReason> {
+        self.mem_used = self.mem_used.saturating_add(bytes);
         if self.mem_used > self.mem_limit {
             Err(ResidualReason::MemoryLimitExceeded)
         } else {
             Ok(())
         }
+    }
+
+    fn release_bytes(&mut self, bytes: usize) {
+        self.mem_used = self.mem_used.saturating_sub(bytes);
+    }
+
+    fn charge_val(&mut self, val: &ConstVal) -> Result<(), ResidualReason> {
+        self.charge_bytes(const_val_mem_bytes(val))
+    }
+
+    fn release_val(&mut self, val: &ConstVal) {
+        self.release_bytes(const_val_mem_bytes(val));
     }
 
     fn max_pow_bits(&self) -> u64 {
@@ -188,12 +201,14 @@ enum EvalStep {
     Discard,
 }
 
-fn pop_val(vals: &mut Vec<ConstVal>) -> Result<ConstVal, ResidualReason> {
-    vals.pop().ok_or(ResidualReason::RuntimeFailure)
+fn pop_val(vals: &mut Vec<ConstVal>, budget: &mut EvalBudget) -> Result<ConstVal, ResidualReason> {
+    let val = vals.pop().ok_or(ResidualReason::RuntimeFailure)?;
+    budget.release_val(&val);
+    Ok(val)
 }
 
-fn pop_bool(vals: &mut Vec<ConstVal>) -> Result<bool, ResidualReason> {
-    match pop_val(vals)? {
+fn pop_bool(vals: &mut Vec<ConstVal>, budget: &mut EvalBudget) -> Result<bool, ResidualReason> {
+    match pop_val(vals, budget)? {
         ConstVal::Bool(b) => Ok(b),
         _ => Err(ResidualReason::RuntimeFailure),
     }
@@ -224,48 +239,57 @@ fn eval_expr_iter(
                     .lookup_local(sym)
                     .cloned()
                     .ok_or(ResidualReason::NonStaticOperand)?;
-                vals.push(v);
+                push_val(v, &mut vals, budget)?;
             }
             EvalStep::Unary(op) => {
-                let out = apply_unary(op, pop_val(&mut vals)?)?;
+                let out = apply_unary(op, pop_val(&mut vals, budget)?)?;
                 push_val(out, &mut vals, budget)?;
             }
             EvalStep::Binary(op) => {
-                let r = pop_val(&mut vals)?;
-                let l = pop_val(&mut vals)?;
+                let r = pop_val(&mut vals, budget)?;
+                let l = pop_val(&mut vals, budget)?;
                 let out = apply_binary(op, l, r, budget.max_pow_bits())?;
                 push_val(out, &mut vals, budget)?;
             }
             EvalStep::ShortLhs(op, rhs) => {
-                let b = pop_bool(&mut vals)?;
+                let b = pop_bool(&mut vals, budget)?;
                 if (op == BinOp::And && !b) || (op == BinOp::Or && b) {
-                    vals.push(ConstVal::Bool(b));
+                    push_val(ConstVal::Bool(b), &mut vals, budget)?;
                 } else {
                     work.push(EvalStep::Enter(rhs));
                 }
             }
             EvalStep::IfCond(then_br, else_br) => {
-                if pop_bool(&mut vals)? {
+                if pop_bool(&mut vals, budget)? {
                     work.push(EvalStep::Enter(then_br));
                 } else if let Some(eb) = else_br {
                     work.push(EvalStep::Enter(eb));
                 } else {
-                    vals.push(ConstVal::Unit);
+                    push_val(ConstVal::Unit, &mut vals, budget)?;
                 }
             }
             EvalStep::CallFinish(call_id, argc) => {
                 finish_eval_call(ctx, call_id, argc, scopes, &mut work, &mut vals, budget)?;
             }
-            EvalStep::PopBlockScope => scopes.pop_block(),
-            EvalStep::PopCallFrame => scopes.pop_call(),
-            EvalStep::BindLocal(sym) => scopes.bind_local(sym, pop_val(&mut vals)?),
-            EvalStep::PushUnit => vals.push(ConstVal::Unit),
+            EvalStep::PopBlockScope => budget.release_bytes(scopes.pop_block()),
+            EvalStep::PopCallFrame => budget.release_bytes(scopes.pop_call()),
+            EvalStep::BindLocal(sym) => {
+                let val = vals.pop().ok_or(ResidualReason::RuntimeFailure)?;
+                let new_bytes = const_val_mem_bytes(&val);
+                let freed = scopes.bind_local(sym, val, new_bytes);
+                budget.release_bytes(freed);
+            }
+            EvalStep::PushUnit => push_val(ConstVal::Unit, &mut vals, budget)?,
             EvalStep::Discard => {
-                let _ = vals.pop();
+                if let Some(v) = vals.pop() {
+                    budget.release_val(&v);
+                }
             }
         }
     }
-    pop_val(&mut vals)
+    let out = pop_val(&mut vals, budget)?;
+    debug_assert_eq!(budget.mem_used, 0);
+    Ok(out)
 }
 
 fn enter_eval_expr(
@@ -278,8 +302,8 @@ fn enter_eval_expr(
 ) -> Result<(), ResidualReason> {
     let expr = ctx.ast.expr(eid).ok_or(ResidualReason::RuntimeFailure)?;
     match expr {
-        Expr::Int(sym) => push_val(eval_int_lit(ctx, *sym)?, vals, budget),
-        Expr::Float(sym) => push_val(eval_float_lit(ctx, *sym)?, vals, budget),
+        Expr::Int(sym) => push_val(parse_int_const(ctx.interner, *sym)?, vals, budget),
+        Expr::Float(sym) => push_val(parse_float_const(ctx.interner, *sym)?, vals, budget),
         Expr::Bool(b) => push_val(ConstVal::Bool(*b), vals, budget),
         Expr::String(sym) => {
             let raw = resolve_sym(ctx, *sym)?;
@@ -287,7 +311,7 @@ fn enter_eval_expr(
             push_val(ConstVal::Str(unescaped), vals, budget)
         }
         Expr::Atom(sym) => push_val(ConstVal::Atom(*sym), vals, budget),
-        Expr::Name(sym) => eval_name_expr(ctx, eid, *sym, scopes, vals),
+        Expr::Name(sym) => eval_name_expr(ctx, eid, *sym, scopes, vals, budget),
         Expr::Unary { op, operand } => {
             work.extend([EvalStep::Unary(*op), EvalStep::Enter(*operand)]);
             Ok(())
@@ -347,27 +371,13 @@ fn push_val(
     Ok(())
 }
 
-fn eval_int_lit(ctx: &EvalCtx<'_>, sym: SymId) -> Result<ConstVal, ResidualReason> {
-    parse_int_lexeme(resolve_sym(ctx, sym)?, false)
-        .map(ConstVal::Int)
-        .ok_or(ResidualReason::RuntimeFailure)
-}
-
-fn eval_float_lit(ctx: &EvalCtx<'_>, sym: SymId) -> Result<ConstVal, ResidualReason> {
-    let (f, kind) =
-        parse_float_lexeme(resolve_sym(ctx, sym)?, false).ok_or(ResidualReason::RuntimeFailure)?;
-    Ok(match kind {
-        FloatKind::F32 => ConstVal::F32(CanonF32::new(f as f32)),
-        _ => ConstVal::F64(CanonF64::new(f)),
-    })
-}
-
 fn eval_name_expr(
     ctx: &EvalCtx<'_>,
     eid: ExprId,
     sym: SymId,
     scopes: &ScopeFrames,
     vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
 ) -> Result<(), ResidualReason> {
     if let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(eid)
         && ctx
@@ -376,16 +386,18 @@ fn eval_name_expr(
             .get(*def_id)
             .is_some_and(|info| info.kind == DefKind::Value)
     {
-        return ctx
+        let val = ctx
             .known_consts
             .get(def_id)
-            .map(|v| vals.push(v.clone()))
-            .ok_or(ResidualReason::NonStaticOperand);
+            .cloned()
+            .ok_or(ResidualReason::NonStaticOperand)?;
+        return push_val(val, vals, budget);
     }
-    scopes
+    let val = scopes
         .lookup_local(sym)
-        .map(|v| vals.push(v.clone()))
-        .ok_or(ResidualReason::NonStaticOperand)
+        .cloned()
+        .ok_or(ResidualReason::NonStaticOperand)?;
+    push_val(val, vals, budget)
 }
 
 fn enter_block_expr(
@@ -428,6 +440,8 @@ fn finish_eval_call(
 ) -> Result<(), ResidualReason> {
     let start = vals.len().saturating_sub(argc);
     let args: Vec<ConstVal> = vals.drain(start..).collect();
+    let drained_bytes: usize = args.iter().map(const_val_mem_bytes).sum();
+    budget.release_bytes(drained_bytes);
     let ast_args = match ctx.ast.expr(call_id) {
         Some(Expr::Call { args, .. }) => args.as_slice(),
         _ => return Err(ResidualReason::RuntimeFailure),
@@ -455,7 +469,9 @@ fn finish_eval_call(
         return push_val(val.clone(), vals, budget);
     }
     let frame = bind_call_args(param_names, ast_args, args)?;
-    scopes.push_call(frame);
+    let frame_bytes: usize = frame.values().map(const_val_mem_bytes).sum();
+    budget.charge_bytes(frame_bytes)?;
+    scopes.push_call(frame, frame_bytes);
     work.extend([EvalStep::PopCallFrame, EvalStep::Enter(*body)]);
     Ok(())
 }

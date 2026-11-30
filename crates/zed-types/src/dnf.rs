@@ -167,6 +167,28 @@ impl Dnf {
         Self::union_many([self, other])
     }
 
+    /// Balanced pairwise intersection of an iterator of [`Dnf`] values so
+    /// `n`-way compound intersections copy `O(n log n)` literals instead of `O(n^2)`.
+    pub fn inter_many(items: impl IntoIterator<Item = Self>) -> Result<Self, TypeRefusal> {
+        let mut layer: Vec<Self> = items.into_iter().collect();
+        if layer.is_empty() {
+            return Ok(Self::full());
+        }
+        while layer.len() > 1 {
+            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+            let mut iter = layer.into_iter();
+            while let Some(a) = iter.next() {
+                if let Some(b) = iter.next() {
+                    next.push(a.inter(b)?);
+                } else {
+                    next.push(a);
+                }
+            }
+            layer = next;
+        }
+        Ok(layer.pop().unwrap_or_else(Self::full))
+    }
+
     /// Componentwise intersection `self & other`.
     pub fn inter(self, other: Self) -> Result<Self, TypeRefusal> {
         Ok(Self {
@@ -311,10 +333,7 @@ pub(crate) fn normalize_payload_dnf(
             }
             PStep::And(n) => {
                 let start = vals.len().saturating_sub(n);
-                let mut acc = Dnf::full();
-                for v in vals.drain(start..) {
-                    acc = acc.inter(v)?;
-                }
+                let acc = Dnf::inter_many(vals.drain(start..))?;
                 vals.push(acc);
             }
         }
@@ -323,6 +342,7 @@ pub(crate) fn normalize_payload_dnf(
 }
 
 fn eval_dnf_ops(arena: &TypeArena, mut ops: Vec<DnfOp>) -> Result<Dnf, TypeRefusal> {
+    arena.check_capacity()?;
     let mut vals: Vec<Dnf> = Vec::new();
     while let Some(op) = ops.pop() {
         match op {
@@ -339,10 +359,7 @@ fn eval_dnf_ops(arena: &TypeArena, mut ops: Vec<DnfOp>) -> Result<Dnf, TypeRefus
             }
             DnfOp::Inter(n) => {
                 let start = vals.len().saturating_sub(n);
-                let mut acc = Dnf::full();
-                for v in vals.drain(start..) {
-                    acc = acc.inter(v)?;
-                }
+                let acc = Dnf::inter_many(vals.drain(start..))?;
                 vals.push(acc);
             }
             DnfOp::Diff => {

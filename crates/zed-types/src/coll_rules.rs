@@ -461,8 +461,16 @@ fn classify_morphism_lookup(
 }
 
 fn is_contiguous_int_interval_type(arena: &TypeArena, ty: TypeId) -> bool {
-    matches!(
-        arena.get(ty),
-        Some(TypeNode::Int(dom)) if dom.congruence().is_top() && dom.finite_set().is_none()
-    )
+    let Some(TypeNode::Int(dom)) = arena.get(ty) else {
+        return false;
+    };
+    if let Some(set) = dom.finite_set() {
+        // Semantically contiguous iff cardinality equals bounding-interval width
+        // `hi - lo + 1` (covers both singletons like `0..<1` and contiguous `{0, 1, 2}`).
+        dom.interval()
+            .width()
+            .is_some_and(|w| w == Int::from(set.len() as u64))
+    } else {
+        dom.congruence().is_top()
+    }
 }

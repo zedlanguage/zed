@@ -4,7 +4,7 @@
 //! Prunes BOTH bare atoms (`#tag`) and payload-carrying atoms (`#tag(payload)`)
 //! cleanly so no stale payload branch ever survives `without_atoms`.
 
-use zed_ds::DenseMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
@@ -55,13 +55,12 @@ pub fn has_atoms(arena: &TypeArena, ty: TypeId) -> bool {
 #[must_use]
 pub fn atom_tags(arena: &TypeArena, ty: TypeId) -> Vec<SymId> {
     let mut tags = Vec::new();
-    let mut visited: DenseMap<TypeId, ()> = DenseMap::new();
+    let mut visited: FastHashSet<TypeId> = FastHashSet::default();
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
-        if visited.contains_key(cur) || !arena.carriers(cur).contains(Carrier::Atom) {
+        if !arena.carriers(cur).contains(Carrier::Atom) || !visited.insert(cur) {
             continue;
         }
-        visited.insert(cur, ());
         let Some(node) = arena.get(cur) else {
             continue;
         };
@@ -94,14 +93,14 @@ enum RewriteStep {
 }
 
 fn rewrite_atom_filter(arena: &mut TypeArena, root: TypeId, mode: AtomFilter) -> TypeId {
-    let mut memo: DenseMap<TypeId, TypeId> = DenseMap::new();
+    let mut memo: FastHashMap<TypeId, TypeId> = FastHashMap::default();
     let mut work: Vec<RewriteStep> = vec![RewriteStep::Enter(root)];
     let mut vals: Vec<TypeId> = Vec::new();
 
     while let Some(step) = work.pop() {
         match step {
             RewriteStep::Enter(id) => {
-                if let Some(&cached) = memo.get(id) {
+                if let Some(&cached) = memo.get(&id) {
                     vals.push(cached);
                     continue;
                 }

@@ -11,17 +11,15 @@ use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
-use zed_domains::{
-    Congruence, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
-    IntDomain, Interval,
-};
+use zed_domains::{Congruence, FiniteSet, IntDomain, Interval};
 use zed_ds::{Arena, Id};
 use zed_intern::SymId;
 use zed_num::Int;
 
 use crate::arena_ops::{build_diff, build_inter, build_union};
-use crate::arena_repr::{classify_type_repr, compute_carriers, compute_full_carriers};
-use crate::carrier::{CarrierMask, ValueRepr};
+pub(crate) use crate::arena_repr::is_int_top;
+use crate::arena_repr::{compute_carriers, compute_full_carriers};
+use crate::carrier::CarrierMask;
 use crate::error::TypeRefusal;
 use crate::float_domain::{FloatDomain, FloatKind};
 use crate::record::RecordType;
@@ -145,6 +143,8 @@ pub struct TypeArena {
     carriers: Vec<CarrierMask>,
     full_carriers: Vec<CarrierMask>,
     table: HashTable<TypeId>,
+    max_nodes: usize,
+    overflowed: bool,
     /// Pre-interned `never` handle.
     pub never: TypeId,
     /// Pre-interned `any` handle.
@@ -189,11 +189,22 @@ impl TypeArena {
     /// Creates a new type arena pre-populated with all primitive base types.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_nodes(u32::MAX as usize)
+    }
+
+    /// Creates a new type arena capped at `max_nodes` entries (clamped to the
+    /// 16 pre-interned primitives and `u32::MAX`) so capacity overflow can be
+    /// bounded and verified deterministically.
+    #[must_use]
+    pub fn with_max_nodes(max_nodes: usize) -> Self {
+        let cap = max_nodes.clamp(16, u32::MAX as usize);
         let mut arena = Self {
             nodes: Arena::with_capacity(32),
             carriers: Vec::with_capacity(32),
             full_carriers: Vec::with_capacity(32),
             table: HashTable::with_capacity(32),
+            max_nodes: cap,
+            overflowed: false,
             never: TypeId(0),
             any: TypeId(0),
             unit: TypeId(0),
@@ -269,7 +280,22 @@ impl TypeArena {
             .unwrap_or(CarrierMask::EMPTY)
     }
 
-    /// Interns `node`, returning its canonical [`TypeId`] or [`TypeRefusal`] on `u32` overflow.
+    /// Returns `true` if any interning operation exhausted this arena's handle capacity.
+    #[must_use]
+    pub const fn has_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Returns `Err(`[`TypeRefusal`]`)` if this arena has overflowed handle capacity.
+    pub fn check_capacity(&self) -> Result<(), TypeRefusal> {
+        if self.overflowed {
+            Err(TypeRefusal::capacity_overflow("type arena"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Interns `node`, returning its canonical [`TypeId`] or [`TypeRefusal`] on capacity overflow.
     pub fn try_intern(&mut self, node: TypeNode) -> Result<TypeId, TypeRefusal> {
         match node {
             TypeNode::Float(fd) if fd.is_empty() => Ok(self.never),
@@ -279,12 +305,16 @@ impl TypeArena {
             TypeNode::Record(ref rec) if rec.fields.iter().any(|f| f.ty == self.never) => {
                 Ok(self.never)
             }
-            TypeNode::Neg(inner) => Ok(self.neg(inner)),
+            TypeNode::Neg(inner) => self.try_neg(inner),
             other => self.try_intern_raw(other),
         }
     }
 
     /// Interns `node`, returning its unique canonical [`TypeId`].
+    ///
+    /// On handle-capacity exhaustion, records an overflow flag (causing
+    /// [`Self::check_capacity`] and semantic emptiness queries to return
+    /// [`TypeRefusal`]) rather than silently accepting unsound verdicts.
     pub fn intern(&mut self, node: TypeNode) -> TypeId {
         self.try_intern(node).unwrap_or(self.never)
     }
@@ -296,6 +326,10 @@ impl TypeArena {
             .find(hash, |&id| self.nodes.get(id) == Some(&node))
         {
             return Ok(existing);
+        }
+        if self.nodes.len() >= self.max_nodes {
+            self.overflowed = true;
+            return Err(TypeRefusal::capacity_overflow("type arena"));
         }
         let carriers = compute_carriers(self, &node);
         let full = compute_full_carriers(self, &node);
@@ -311,6 +345,20 @@ impl TypeArena {
 
     pub(crate) fn intern_raw(&mut self, node: TypeNode) -> TypeId {
         self.try_intern_raw(node).unwrap_or(self.never)
+    }
+
+    /// Interns canonical complement `!inner`, returning [`TypeRefusal`] on overflow.
+    pub fn try_neg(&mut self, inner: TypeId) -> Result<TypeId, TypeRefusal> {
+        if inner == self.never {
+            return Ok(self.any);
+        }
+        if inner == self.any {
+            return Ok(self.never);
+        }
+        if let Some(TypeNode::Neg(double)) = self.get(inner) {
+            return Ok(*double);
+        }
+        self.try_intern_raw(TypeNode::Neg(inner))
     }
 
     /// Interns a refined integer interval (collapsing empty to `never`).
@@ -377,26 +425,6 @@ impl TypeArena {
         self.intern_raw(TypeNode::Float(domain))
     }
 
-    /// Interns a refined `f16` interval.
-    pub fn f16_interval(&mut self, iv: FloatInterval16) -> TypeId {
-        self.float(FloatDomain::F16(iv))
-    }
-
-    /// Interns a refined `bf16` interval.
-    pub fn bf16_interval(&mut self, iv: FloatIntervalBf16) -> TypeId {
-        self.float(FloatDomain::Bf16(iv))
-    }
-
-    /// Interns a refined `f32` interval.
-    pub fn f32_interval(&mut self, iv: FloatInterval32) -> TypeId {
-        self.float(FloatDomain::F32(iv))
-    }
-
-    /// Interns a refined `f64` interval.
-    pub fn f64_interval(&mut self, iv: FloatInterval64) -> TypeId {
-        self.float(FloatDomain::F64(iv))
-    }
-
     /// Interns a bare atom singleton `#tag`.
     pub fn atom(&mut self, tag: SymId) -> TypeId {
         self.intern_raw(TypeNode::Atom(tag))
@@ -439,16 +467,7 @@ impl TypeArena {
 
     /// Interns canonical complement `!inner` (`!never = any`, `!any = never`, `!!T = T`).
     pub fn neg(&mut self, inner: TypeId) -> TypeId {
-        if inner == self.never {
-            return self.any;
-        }
-        if inner == self.any {
-            return self.never;
-        }
-        if let Some(TypeNode::Neg(double)) = self.get(inner) {
-            return *double;
-        }
-        self.intern_raw(TypeNode::Neg(inner))
+        self.try_neg(inner).unwrap_or(self.never)
     }
 
     /// Interns a canonical set-theoretic union `A | B | ...` in `O(k log k)`.
@@ -465,27 +484,4 @@ impl TypeArena {
     pub fn diff(&mut self, lhs: TypeId, rhs: TypeId) -> TypeId {
         build_diff(self, lhs, rhs)
     }
-
-    /// Classifies the low-level memory representation (`UnboxedScalar`, `HeapRc`,
-    /// or `Mixed`) of `id` for Perceus RC and native codegen.
-    #[must_use]
-    pub fn classify_repr(&self, id: TypeId) -> ValueRepr {
-        classify_type_repr(self, id)
-    }
-
-    /// Returns `true` when every inhabitant of `id` is an unboxed scalar (zero RC ops).
-    #[must_use]
-    pub fn is_unboxed_scalar(&self, id: TypeId) -> bool {
-        self.classify_repr(id) == ValueRepr::UnboxedScalar
-    }
-
-    /// Returns `true` when every inhabitant of `id` is a heap RC object.
-    #[must_use]
-    pub fn is_heap_rc(&self, id: TypeId) -> bool {
-        self.classify_repr(id) == ValueRepr::HeapRc
-    }
-}
-
-pub(crate) fn is_int_top(dom: &IntDomain) -> bool {
-    dom.interval().is_top() && dom.congruence().is_top() && dom.finite_set().is_none()
 }

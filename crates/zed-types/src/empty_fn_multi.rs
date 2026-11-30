@@ -82,7 +82,7 @@ enum NegArrowStep {
 
 /// Executes one non-recursive step of [`FnWorkState`].
 pub(crate) fn step_fn_work(
-    _arena: &TypeArena,
+    arena: &TypeArena,
     mut state: FnWorkState,
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
@@ -96,46 +96,60 @@ pub(crate) fn step_fn_work(
     );
     match phase {
         FnPhase::CheckPairConflict { i, j, awaiting_dom } => {
-            step_pair_conflict(state, i, j, awaiting_dom, stack, vals)
+            step_pair_conflict(arena, state, i, j, awaiting_dom, stack, vals)
         }
         FnPhase::AwaitAllRetEmpty => step_all_ret_empty(state, stack, vals),
         FnPhase::AwaitAllDomDisjoint => step_all_dom_disjoint(state, stack, vals),
         FnPhase::CheckNegArrow { neg_idx, step } => {
-            step_neg_arrow(state, neg_idx, step, stack, vals)
+            step_neg_arrow(arena, state, neg_idx, step, stack, vals)
         }
     }
 }
 
+fn fast_params_carrier_disjoint(arena: &TypeArena, a: &[TypeId], b: &[TypeId]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .any(|(&x, &y)| !arena.carriers(x).intersects(arena.carriers(y)))
+}
+
+/// Pairwise domain-conflict check across overloaded positive arrow intersections.
+///
+/// Rule 4 complexity: entered ONLY for multi-arrow intersections (`pos_conj.len() >= 2`;
+/// flat arrow unions use `O(N + M)` [`crate::empty_fn::FnDisjState`]). Checking
+/// disjointness among `k` arbitrary semantic parameter sets has an `Ω(k^2)` lower
+/// bound in general; `fast_params_carrier_disjoint` skips carrier-disjoint pairs
+/// in `O(1)` without scheduling `ConjDiff` goals.
 fn step_pair_conflict(
+    arena: &TypeArena,
     mut state: FnWorkState,
-    i: usize,
-    j: usize,
+    mut i: usize,
+    mut j: usize,
     awaiting_dom: bool,
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
     if !awaiting_dom {
-        if i + 1 >= state.pos_arrows.len() {
-            return finish_pair_conflicts(state, stack, vals);
-        }
-        if j >= state.pos_arrows.len() {
+        while i + 1 < state.pos_arrows.len() {
+            if j >= state.pos_arrows.len() {
+                i += 1;
+                j = i + 1;
+                continue;
+            }
+            if fast_params_carrier_disjoint(arena, &state.pos_arrows[i].0, &state.pos_arrows[j].0) {
+                j += 1;
+                continue;
+            }
+            let dis = params_disjoint_goal(&state.pos_arrows[i].0, &state.pos_arrows[j].0);
             state.phase = FnPhase::CheckPairConflict {
-                i: i + 1,
-                j: i + 2,
-                awaiting_dom: false,
+                i,
+                j,
+                awaiting_dom: true,
             };
             stack.push(EmptyGoal::FnWork(Box::new(state)));
+            stack.push(dis);
             return Ok(());
         }
-        let dis = params_disjoint_goal(&state.pos_arrows[i].0, &state.pos_arrows[j].0);
-        state.phase = FnPhase::CheckPairConflict {
-            i,
-            j,
-            awaiting_dom: true,
-        };
-        stack.push(EmptyGoal::FnWork(Box::new(state)));
-        stack.push(dis);
-        return Ok(());
+        return finish_pair_conflicts(state, stack, vals);
     }
     if vals.pop().unwrap_or(true) {
         state.phase = FnPhase::CheckPairConflict {
@@ -235,6 +249,7 @@ fn start_neg_arrows(
 }
 
 fn step_neg_arrow(
+    arena: &TypeArena,
     state: FnWorkState,
     neg_idx: usize,
     step: NegArrowStep,
@@ -278,7 +293,7 @@ fn step_neg_arrow(
             step_check_ret(state, neg_idx, active, idx, stack, vals)
         }
         NegArrowStep::CheckDisjoint { active, a, b } => {
-            step_check_disjoint(state, neg_idx, active, a, b, stack, vals)
+            step_check_disjoint(arena, state, neg_idx, active, (a, b), stack, vals)
         }
         NegArrowStep::CheckFullOverlap { active, idx } => {
             step_check_overlap(state, neg_idx, active, idx, stack, vals)
@@ -391,36 +406,46 @@ fn step_check_ret(
     )
 }
 
+/// Verifies pairwise domain disjointness among active overloaded arrows covering
+/// `neg_arrows[neg_idx]`. Rule 4 complexity: `active` is a subset of the
+/// single-intersection overload set (`k = |pos_conj|`), with `O(1)` carrier-mask
+/// short-circuiting before scheduling semantic `ConjDiff` goals.
 fn step_check_disjoint(
+    arena: &TypeArena,
     state: FnWorkState,
     neg_idx: usize,
     active: Vec<usize>,
-    a: usize,
-    b: usize,
+    (mut a, mut b): (usize, usize),
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
     if vals.pop().unwrap_or(false) {
-        let (na, nb) = if b + 1 < active.len() {
-            (a, b + 1)
-        } else {
-            (a + 1, a + 2)
-        };
-        if na + 1 >= active.len() {
-            return start_neg_arrows(state, neg_idx + 1, stack, vals);
+        loop {
+            if b + 1 < active.len() {
+                b += 1;
+            } else {
+                a += 1;
+                b = a + 1;
+            }
+            if a + 1 >= active.len() {
+                return start_neg_arrows(state, neg_idx + 1, stack, vals);
+            }
+            if !fast_params_carrier_disjoint(
+                arena,
+                &state.pos_arrows[active[a]].0,
+                &state.pos_arrows[active[b]].0,
+            ) {
+                break;
+            }
         }
         let dis = params_disjoint_goal(
-            &state.pos_arrows[active[na]].0,
-            &state.pos_arrows[active[nb]].0,
+            &state.pos_arrows[active[a]].0,
+            &state.pos_arrows[active[b]].0,
         );
         return push_neg_step(
             state,
             neg_idx,
-            NegArrowStep::CheckDisjoint {
-                active,
-                a: na,
-                b: nb,
-            },
+            NegArrowStep::CheckDisjoint { active, a, b },
             dis,
             stack,
         );

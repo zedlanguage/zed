@@ -7,10 +7,12 @@ use crate::error::TypeRefusal;
 
 /// Reusable memoized semantic subtyping checker borrowing a [`TypeArena`].
 ///
-/// Guarantees reflexivity (`is_subtype(t, t) == Ok(true)`), antisymmetric
-/// equivalence (`is_equiv(a, b)`), transitivity, and order-independence across
-/// all types in the tractable fragment, returning deterministic [`TypeRefusal`]
-/// diagnostics outside it.
+/// Guarantees soundness, reflexivity (`is_subtype(t, t) == Ok(true)`),
+/// antisymmetric equivalence (`is_equiv(a, b)`), and order-independence across
+/// the tractable fragment (`design/04-01 §2.3.2`): exact for scalar, atom,
+/// tuple, record, and arrow fragments, conservatively testing single-negative
+/// (and length-partitioned array) collection covers, and returning
+/// deterministic [`TypeRefusal`] diagnostics when superlinear blowup occurs.
 #[derive(Debug)]
 pub struct SubtypeChecker<'a> {
     engine: EmptyEngine<'a>,
@@ -48,6 +50,7 @@ impl<'a> SubtypeChecker<'a> {
 
     /// Decides semantic equivalence `a ≡ b` (`a <: b && b <: a`).
     pub fn is_equiv(&mut self, a: TypeId, b: TypeId) -> Result<bool, TypeRefusal> {
+        self.engine.arena().check_capacity()?;
         if a == b {
             return Ok(true);
         }
@@ -60,6 +63,7 @@ impl<'a> SubtypeChecker<'a> {
     /// Decides whether `a` and `b` share no common value (`a & b == ∅`).
     pub fn is_disjoint(&mut self, a: TypeId, b: TypeId) -> Result<bool, TypeRefusal> {
         let arena = self.engine.arena();
+        arena.check_capacity()?;
         if a == arena.never || b == arena.never {
             return Ok(true);
         }
@@ -86,8 +90,9 @@ pub fn is_disjoint(arena: &TypeArena, a: TypeId, b: TypeId) -> Result<bool, Type
 }
 
 impl TypeArena {
-    /// Decides semantic subtyping `sub <: sup`, returning [`TypeRefusal`] if the
-    /// query lies outside the provably exact `O(n log n)` tractable fragment.
+    /// Decides semantic subtyping `sub <: sup` under Zed's sound polynomial
+    /// emptiness engine (`design/04-01 §2.3.2`), returning [`TypeRefusal`] if
+    /// the query hits a superlinear structural boundary.
     pub fn try_is_subtype(&self, sub: TypeId, sup: TypeId) -> Result<bool, TypeRefusal> {
         is_subtype(self, sub, sup)
     }

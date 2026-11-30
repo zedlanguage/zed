@@ -165,7 +165,7 @@ e_bad_callee = (1 + 2)(3);
             7,
             StageLimits {
                 work_limit: 1000,
-                mem_limit_bytes: 20,
+                mem_limit_bytes: 17,
             }
         ),
         PeEvalOutcome::Residualized {

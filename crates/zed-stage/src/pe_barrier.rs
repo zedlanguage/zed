@@ -1,14 +1,9 @@
 //! Zero-duplication PE-barrier scheduler (`PeBarrierScheduler`) over [`CompileDag`].
 //!
-//! Enforces the Zero-Duplication Invariant:
-//! - Every node tracks `(unresolved_deps, pe_dirty_preds)`.
-//! - A checker or iterable SCC enters `ready_check_q` iff BOTH are `0`.
-//! - `ready_pe_q` strictly preempts ascending-topo-rank `ready_check_q`.
-//! - Dynamic `Check -> PE` promotion increments `pe_dirty_preds` ONLY on immediate
-//!   outgoing edges (`O(out_deg)`), preempting all downstream checks immediately.
-//! - Every `Check*`/`GuardSelect` node executes at most once (`check_executions <= 1`).
-//! - Cycles through any `Once` node are refused with deterministic shortest-cycle
-//!   BFS witnesses while independent definitions continue compiling.
+//! Enforces `check_executions <= 1`: nodes track `(unresolved_deps, pe_dirty_preds)`,
+//! `ready_pe_q` strictly preempts ascending-topo-rank `ready_check_q`, dynamic
+//! `Check -> PE` promotion updates immediate outgoing edges in `O(out_deg)`, and
+//! cycles through any `Once` node are refused with shortest-cycle BFS witnesses.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -98,6 +93,7 @@ pub struct PeBarrierScheduler {
     unresolved_deps: Vec<u32>,
     is_pe_node: Vec<bool>,
     pe_dirty_preds: Vec<u32>,
+    pruned_in_preds: Vec<u32>,
     contam_propagated: Vec<bool>,
     scc_solved: Vec<bool>,
     ready_pe_q: BinaryHeap<Reverse<(u32, CompileNodeId)>>,
@@ -123,6 +119,7 @@ impl PeBarrierScheduler {
             unresolved_deps,
             is_pe_node,
             pe_dirty_preds,
+            pruned_in_preds: vec![0; n],
             contam_propagated,
             scc_solved: vec![false; scc_count],
             ready_pe_q: BinaryHeap::new(),
@@ -375,11 +372,11 @@ impl PeBarrierScheduler {
             }
             self.settle_node(dag, u, NodeStatus::Pruned);
             for &(w, _) in dag.outgoing(u) {
-                let all_pruned = dag
-                    .incoming(w)
-                    .iter()
-                    .all(|&(p, _)| self.status[p.index()] == NodeStatus::Pruned);
-                if all_pruned && !self.status[w.index()].is_settled() {
+                let wi = w.index();
+                self.pruned_in_preds[wi] = self.pruned_in_preds[wi].saturating_add(1);
+                if self.pruned_in_preds[wi] as usize == dag.incoming(w).len()
+                    && !self.status[wi].is_settled()
+                {
                     q.push_back(w);
                 }
             }

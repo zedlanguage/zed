@@ -26,6 +26,7 @@ pub(crate) struct FnDisjState {
 enum FnDisjPhase {
     StartPos,
     AwaitFastRet { fast_idx: usize },
+    AwaitFastParamsEmpty,
     AwaitSelfEmpty,
     AwaitFallbackNeg { neg_idx: usize },
 }
@@ -88,6 +89,13 @@ pub(crate) fn step_fn_disj(
             }
             step_disj_try_fast(arena, state, fast_idx + 1, stack, vals)
         }
+        FnDisjPhase::AwaitFastParamsEmpty => {
+            if vals.pop().unwrap_or(false) {
+                state.pos_idx += 1;
+                return step_disj_start(arena, state, stack, vals);
+            }
+            step_disj_self_empty(arena, state, stack, vals)
+        }
         FnDisjPhase::AwaitSelfEmpty => {
             if vals.pop().unwrap_or(false) {
                 state.pos_idx += 1;
@@ -130,14 +138,34 @@ fn step_disj_try_fast(
         vals.push(true);
         return Ok(());
     };
-    if let Some(rets) = state.neg_by_params.get(params.as_ref())
-        && let Some(&r2) = rets.get(fast_idx)
-    {
-        state.phase = FnDisjPhase::AwaitFastRet { fast_idx };
-        stack.push(EmptyGoal::FnDisj(Box::new(state)));
-        stack.push(EmptyGoal::Subtype(*ret, r2));
-        return Ok(());
+    if let Some(rets) = state.neg_by_params.get(params.as_ref()) {
+        if let Some(&r2) = rets.get(fast_idx) {
+            state.phase = FnDisjPhase::AwaitFastRet { fast_idx };
+            stack.push(EmptyGoal::FnDisj(Box::new(state)));
+            stack.push(EmptyGoal::Subtype(*ret, r2));
+            return Ok(());
+        }
+        if fast_idx == rets.len() && !rets.is_empty() {
+            state.phase = FnDisjPhase::AwaitFastParamsEmpty;
+            stack.push(EmptyGoal::FnDisj(Box::new(state)));
+            stack.push(params_empty_goal(params));
+            return Ok(());
+        }
     }
+    step_disj_self_empty(arena, state, stack, vals)
+}
+
+fn step_disj_self_empty(
+    arena: &TypeArena,
+    mut state: FnDisjState,
+    stack: &mut Vec<EmptyGoal>,
+    vals: &mut Vec<bool>,
+) -> Result<(), TypeRefusal> {
+    let p = state.pos_arrows[state.pos_idx];
+    let Some(TypeNode::Fn { params, ret }) = arena.get(p) else {
+        vals.push(true);
+        return Ok(());
+    };
     let self_empty = arrow_self_empty_goal(params, *ret);
     state.phase = FnDisjPhase::AwaitSelfEmpty;
     stack.push(EmptyGoal::FnDisj(Box::new(state)));

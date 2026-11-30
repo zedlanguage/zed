@@ -10,7 +10,7 @@ use zed_zir::PrimOp;
 use crate::abi_map::{AtomTable, SsaVal, ValRepr};
 use crate::rt_arith::{
     encode_rat_blob, int_to_word, rat_to_word, word_to_int, word_to_rat, zed_jit_const_bigint,
-    zed_jit_const_rat, zed_jit_i64_div_floor, zed_jit_i64_rem_pos, zed_jit_prim_binary,
+    zed_jit_const_rat, zed_jit_i64_div_euclid, zed_jit_i64_rem_pos, zed_jit_prim_binary,
     zed_jit_prim_unary,
 };
 use crate::rt_atoms::{
@@ -342,13 +342,12 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
 )]
 #[test]
 fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
-    let mut rt = RtContext::default();
-    let at = AtomTable::default();
-    let ctx: *mut RtContext = &raw mut rt;
-    let atoms: *const AtomTable = &raw const at;
+    let (mut rt, at) = (RtContext::default(), AtomTable::default());
+    let (ctx, atoms): (*mut RtContext, *const AtomTable) = (&raw mut rt, &raw const at);
 
     assert_eq!(prim_opcode(PrimOp::TupleMake), 0);
-    assert_eq!(zed_jit_i64_div_floor(-7, 2), -4);
+    let d = |a, b| zed_jit_i64_div_euclid(a, b);
+    assert_eq!((d(-7, 2), d(7, -2), d(-7, -2), d(-1, 4)), (-4, -3, 4, -1));
     assert_eq!(zed_jit_i64_rem_pos(-7, 5), 3);
     assert!(SsaVal::from_slice(ValRepr::UnboxedI64, &[], &mut 0).is_err());
     assert!(crate::need::<u32>(None, "x").is_err());

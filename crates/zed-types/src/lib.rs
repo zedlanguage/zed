@@ -1,5 +1,6 @@
-//! Arena-backed hash-consed set-theoretic types, iterative semantic emptiness
-//! and subtyping, failure-atom stripping/extraction, and canonical printing.
+//! Arena-backed hash-consed set-theoretic types, sound polynomial semantic
+//! emptiness and subtyping (`design/04-01 §2.3.2`), failure-atom
+//! stripping/extraction, and canonical printing.
 //!
 //! Types are immutable values stored once in a flat [`TypeArena`] (`zed-ds`
 //! arena + `hashbrown::HashTable` with deterministic `FxBuildHasher`) and
@@ -38,9 +39,12 @@ pub mod error;
 pub mod float_domain;
 /// Exact `O(n log n)` integer-domain set algebra with divisor-chain modular coverage.
 pub mod int_set;
+mod int_set_cong;
+mod int_set_index;
 /// Structured [`TyDoc`] canonical type printer and subtype diff renderer.
 pub mod print;
 mod print_doc;
+mod print_sort;
 /// Canonical structural record types, width subtyping, projection, and `with` updates.
 pub mod record;
 mod record_ops;

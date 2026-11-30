@@ -378,14 +378,12 @@ impl DagBuilderState<'_> {
         pe_ready_scc: &[CompileNodeId],
     ) {
         if let Some(&bnode) = self.bind_def_node.get(&dep) {
-            if bnode != node_id {
-                let kind = if matches!(role, NodeRole::TopBind | NodeRole::FnGuard(_)) {
-                    EdgeKind::PePrecondition
-                } else {
-                    EdgeKind::HardDep
-                };
-                self.dag.add_edge(bnode, node_id, kind);
-            }
+            let kind = if matches!(role, NodeRole::TopBind | NodeRole::FnGuard(_)) {
+                EdgeKind::PePrecondition
+            } else {
+                EdgeKind::HardDep
+            };
+            self.dag.add_edge(bnode, node_id, kind);
             return;
         }
         if let Some(&callee_idx) = self.fn_idx_by_def.get(&dep) {

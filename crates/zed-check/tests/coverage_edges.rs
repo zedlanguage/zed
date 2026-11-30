@@ -391,12 +391,12 @@ fn failure_patterns_repairs_and_refusal_diagnostics() {
     );
     assert!(matches!(
         classify_else_pat(&ast, Some(field_atom)),
-        ElsePatKind::Tags { .. }
+        ElsePatKind::Invalid { .. }
     ));
     let lit_pat = ast.alloc_pat(Pat::Bool(true), sp);
     assert!(matches!(
         classify_else_pat(&ast, Some(lit_pat)),
-        ElsePatKind::CatchAll { binder: None }
+        ElsePatKind::Invalid { .. }
     ));
 
     let or_pat = ast.alloc_pat(Pat::Or(vec![name_pat, field_atom]), sp);

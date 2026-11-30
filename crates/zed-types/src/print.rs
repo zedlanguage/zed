@@ -6,23 +6,19 @@
 //! recursion) and emit structured [`TyDoc`] trees with minimal parentheses and
 //! zero Unicode sentinel characters.
 
-use std::cmp::Ordering;
-
 use zed_domains::IntDomain;
 use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::Carrier;
 use crate::coll_rules::is_finite_type;
-use crate::float_domain::FloatDomain;
-use crate::int_set::cmp_int_domain;
 use crate::print_doc::{
     MorphPrintKind, PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_NOT, PREC_UNION,
     finish_array_doc, finish_morphism_doc, finish_range_doc, finish_record_doc,
-    format_float_domain, format_int_domain, node_sort_rank, sorted_record_fields_for_print,
-    wrap_if,
+    format_float_domain, format_int_domain, sorted_record_fields_for_print, wrap_if,
 };
 pub use crate::print_doc::{TyDoc, TypeDiffDoc};
+use crate::print_sort::finish_assoc_op;
 use crate::subtype::is_subtype;
 
 /// Builds a canonical [`TyDoc`] for `id` with minimal parentheses and
@@ -145,12 +141,16 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
             BuildStep::FinishDiff { lhs_is_diff } => {
                 let (rhs, rhs_prec) = pop_doc(&mut out);
                 let (lhs, lhs_prec) = pop_doc(&mut out);
-                let lhs_w = wrap_if(lhs, !lhs_is_diff && lhs_prec < PREC_NOT);
+                let mut lhs_w = wrap_if(lhs, !lhs_is_diff && lhs_prec < PREC_NOT);
                 let rhs_w = wrap_if(rhs, rhs_prec < PREC_NOT);
-                out.push((
-                    TyDoc::Seq(vec![lhs_w, TyDoc::Text(" \\ ".to_owned()), rhs_w]),
-                    PREC_DIFF,
-                ));
+                let doc = if lhs_is_diff && let TyDoc::Seq(ref mut parts) = lhs_w {
+                    parts.push(TyDoc::Text(" \\ ".to_owned()));
+                    parts.push(rhs_w);
+                    lhs_w
+                } else {
+                    TyDoc::Seq(vec![lhs_w, TyDoc::Text(" \\ ".to_owned()), rhs_w])
+                };
+                out.push((doc, PREC_DIFF));
             }
         }
     }
@@ -158,8 +158,11 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
 }
 
 fn pop_doc(out: &mut Vec<(TyDoc, u8)>) -> (TyDoc, u8) {
-    out.pop()
-        .unwrap_or_else(|| (TyDoc::Text("<invalid-type>".to_owned()), PREC_ATOM))
+    if let Some(item) = out.pop() {
+        item
+    } else {
+        (TyDoc::Text("<invalid-type>".to_owned()), PREC_ATOM)
+    }
 }
 
 fn finish_atom_payload(interner: &Interner, tag: SymId, out: &mut Vec<(TyDoc, u8)>) {
@@ -389,104 +392,4 @@ fn enter_container_or_bool_node(
         }
         _ => {}
     }
-}
-
-enum SortKey<'a> {
-    Unit,
-    Int(&'a IntDomain),
-    Float(FloatDomain),
-    Atom(&'a str),
-    AtomPayload(&'a str, Option<String>),
-    Text(Option<String>),
-}
-
-fn make_sort_key<'a>(
-    arena: &'a TypeArena,
-    interner: &'a Interner,
-    id: TypeId,
-    doc: &TyDoc,
-) -> (usize, SortKey<'a>) {
-    let rank = usize::from(node_sort_rank(arena, id));
-    let key = match arena.get(id) {
-        Some(
-            TypeNode::Never
-            | TypeNode::Unit
-            | TypeNode::Rat
-            | TypeNode::Utf8String
-            | TypeNode::Bytes
-            | TypeNode::AnyAtom
-            | TypeNode::Any,
-        ) => SortKey::Unit,
-        Some(TypeNode::Int(dom)) => SortKey::Int(dom),
-        Some(TypeNode::Float(fd)) => SortKey::Float(*fd),
-        Some(TypeNode::Atom(sym)) => SortKey::Atom(interner.resolve(*sym).unwrap_or("?")),
-        Some(TypeNode::AtomPayload { tag, .. }) => {
-            let name = interner.resolve(*tag).unwrap_or("?");
-            let rendered = (!matches!(doc, TyDoc::Text(_))).then(|| doc.render());
-            SortKey::AtomPayload(name, rendered)
-        }
-        _ => {
-            let rendered = (!matches!(doc, TyDoc::Text(_))).then(|| doc.render());
-            SortKey::Text(rendered)
-        }
-    };
-    (rank.min(26), key)
-}
-
-fn doc_text<'a>(doc: &'a TyDoc, rendered: &'a Option<String>) -> &'a str {
-    if let Some(s) = rendered.as_deref() {
-        s
-    } else if let TyDoc::Text(s) = doc {
-        s.as_str()
-    } else {
-        ""
-    }
-}
-
-fn cmp_bucket_entry(a: &(SortKey<'_>, TyDoc), b: &(SortKey<'_>, TyDoc)) -> Ordering {
-    match (&a.0, &b.0) {
-        (SortKey::Unit, SortKey::Unit) => Ordering::Equal,
-        (SortKey::Int(da), SortKey::Int(db)) => cmp_int_domain(da, db),
-        (SortKey::Float(fa), SortKey::Float(fb)) => fa.cmp_canonical(*fb),
-        (SortKey::Atom(sa), SortKey::Atom(sb)) => sa.cmp(sb),
-        (SortKey::AtomPayload(ta, ra), SortKey::AtomPayload(tb, rb)) => ta
-            .cmp(tb)
-            .then_with(|| doc_text(&a.1, ra).cmp(doc_text(&b.1, rb))),
-        (SortKey::Text(ra), SortKey::Text(rb)) => doc_text(&a.1, ra).cmp(doc_text(&b.1, rb)),
-        _ => Ordering::Equal,
-    }
-}
-
-fn finish_assoc_op(
-    arena: &TypeArena,
-    interner: &Interner,
-    ids: &[TypeId],
-    sep: &'static str,
-    op_prec: u8,
-    out: &mut Vec<(TyDoc, u8)>,
-) {
-    let start = out.len().saturating_sub(ids.len());
-    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 27] = std::array::from_fn(|_| Vec::new());
-    for (&id, (doc, prec)) in ids.iter().zip(out.drain(start..)) {
-        let need_paren = prec < op_prec || prec == PREC_DIFF;
-        let wrapped = wrap_if(doc, need_paren);
-        let (bucket, key) = make_sort_key(arena, interner, id, &wrapped);
-        buckets[bucket].push((key, wrapped));
-    }
-    let mut parts = Vec::with_capacity(ids.len());
-    for mut bucket in buckets {
-        if bucket.len() > 1 {
-            bucket.sort_by(cmp_bucket_entry);
-        }
-        parts.extend(bucket.into_iter().map(|(_, doc)| doc));
-    }
-    out.push((
-        TyDoc::Group {
-            open: "",
-            sep,
-            close: "",
-            parts,
-        },
-        op_prec,
-    ));
 }

@@ -344,8 +344,8 @@ export_shim!(zed_jit_range_slice_owned => rt_coll_seq::zed_jit_range_slice_owned
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]
-pub extern "C" fn zed_jit_i64_div_floor(a: i64, b: i64) -> i64 {
-    rt_arith::zed_jit_i64_div_floor(a, b)
+pub extern "C" fn zed_jit_i64_div_euclid(a: i64, b: i64) -> i64 {
+    rt_arith::zed_jit_i64_div_euclid(a, b)
 }
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]

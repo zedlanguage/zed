@@ -2,12 +2,14 @@
 //! value conversion, BLAKE3 content-addressed PE memo cache, lexical scope
 //! frames, and labeled call argument binding.
 
+use zed_check::lit::{parse_float_lexeme, parse_int_lexeme};
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_kernel::{BuiltinAtoms, EvalConfig, MemoryPorts, Value, eval_with_ports};
-use zed_num::{CanonF64, Int};
+use zed_num::{CanonF32, CanonF64, Int};
 use zed_resolve::DefId;
 use zed_syntax::ast::{BinOp, CallArg, ExprId, UnaryOp};
+use zed_types::FloatKind;
 use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::StageLimits;
@@ -143,9 +145,11 @@ pub fn const_val_mem_bytes(val: &ConstVal) -> usize {
     }
 }
 
-/// Lexically scoped call and block environment frames for `eval_r1`.
+/// Lexically scoped call and block environment frames for `eval_r1`, tracking
+/// exact live value bytes per frame for [`StageLimits::mem_limit_bytes`].
 pub(crate) struct ScopeFrames {
     env_stack: Vec<FastHashMap<SymId, ConstVal>>,
+    frame_bytes: Vec<usize>,
     call_bases: Vec<usize>,
 }
 
@@ -153,35 +157,53 @@ impl ScopeFrames {
     pub(crate) fn new() -> Self {
         Self {
             env_stack: vec![FastHashMap::default()],
+            frame_bytes: vec![0],
             call_bases: vec![0],
         }
     }
 
     pub(crate) fn push_block(&mut self) {
         self.env_stack.push(FastHashMap::default());
+        self.frame_bytes.push(0);
     }
 
-    pub(crate) fn pop_block(&mut self) {
+    pub(crate) fn pop_block(&mut self) -> usize {
         let base = self.call_bases.last().copied().unwrap_or(0);
         if self.env_stack.len() > base + 1 {
             let _ = self.env_stack.pop();
+            self.frame_bytes.pop().unwrap_or(0)
+        } else {
+            0
         }
     }
 
-    pub(crate) fn push_call(&mut self, frame: FastHashMap<SymId, ConstVal>) {
+    pub(crate) fn push_call(&mut self, frame: FastHashMap<SymId, ConstVal>, bytes: usize) {
         self.call_bases.push(self.env_stack.len());
         self.env_stack.push(frame);
+        self.frame_bytes.push(bytes);
     }
 
-    pub(crate) fn pop_call(&mut self) {
+    pub(crate) fn pop_call(&mut self) -> usize {
         if let Some(base) = self.call_bases.pop() {
             self.env_stack.truncate(base);
+            self.frame_bytes.drain(base..).sum()
+        } else {
+            0
         }
     }
 
-    pub(crate) fn bind_local(&mut self, sym: SymId, val: ConstVal) {
-        if let Some(frame) = self.env_stack.last_mut() {
-            frame.insert(sym, val);
+    /// Binds `sym = val` in the active lexical frame, returning bytes released
+    /// (the overwritten prior binding, or `new_bytes` if no frame exists).
+    pub(crate) fn bind_local(&mut self, sym: SymId, val: ConstVal, new_bytes: usize) -> usize {
+        if let (Some(frame), Some(total)) = (self.env_stack.last_mut(), self.frame_bytes.last_mut())
+        {
+            let old_bytes = frame
+                .insert(sym, val)
+                .map_or(0, |old| const_val_mem_bytes(&old));
+            *total = total.saturating_sub(old_bytes).saturating_add(new_bytes);
+            old_bytes
+        } else {
+            new_bytes
         }
     }
 
@@ -273,6 +295,29 @@ pub(crate) fn eval_prelude_const(
     }
 }
 
+pub(crate) fn parse_int_const(interner: &Interner, sym: SymId) -> Result<ConstVal, ResidualReason> {
+    let raw = interner
+        .resolve(sym)
+        .ok_or(ResidualReason::RuntimeFailure)?;
+    parse_int_lexeme(raw, false)
+        .map(ConstVal::Int)
+        .ok_or(ResidualReason::RuntimeFailure)
+}
+
+pub(crate) fn parse_float_const(
+    interner: &Interner,
+    sym: SymId,
+) -> Result<ConstVal, ResidualReason> {
+    let raw = interner
+        .resolve(sym)
+        .ok_or(ResidualReason::RuntimeFailure)?;
+    let (f, kind) = parse_float_lexeme(raw, false).ok_or(ResidualReason::RuntimeFailure)?;
+    Ok(match kind {
+        FloatKind::F32 => ConstVal::F32(CanonF32::new(f as f32)),
+        _ => ConstVal::F64(CanonF64::new(f)),
+    })
+}
+
 pub(crate) fn apply_unary(op: UnaryOp, val: ConstVal) -> Result<ConstVal, ResidualReason> {
     match (op, val) {
         (UnaryOp::Neg, ConstVal::Int(n)) => Ok(ConstVal::Int(n.neg())),
@@ -293,7 +338,7 @@ pub(crate) fn apply_binary(
         (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a.sub(&b))),
         (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a.mul(&b))),
         (BinOp::Div | BinOp::IntDiv, ConstVal::Int(a), ConstVal::Int(b)) => a
-            .div_floor(&b)
+            .div_euclid(&b)
             .map(ConstVal::Int)
             .map_err(|_| ResidualReason::RuntimeFailure),
         (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) => a
@@ -335,7 +380,7 @@ pub(crate) fn apply_binary(
 }
 
 /// Shared scalar [`PrimOp`] constant folder used by `residual.rs` so ZIR folding
-/// stays 100% consistent with `eval_r1` (`rem_positive`, IEEE 754 `==`, `Pow`).
+/// stays 100% consistent with `eval_r1` (`div_euclid`, `rem_positive`, IEEE 754 `==`, `Pow`).
 pub(crate) fn eval_zir_prim_const<'a>(
     op: PrimOp,
     ins: &[ValueId],

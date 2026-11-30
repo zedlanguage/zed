@@ -61,8 +61,8 @@ fn narrow_add_cmp_const(
     rhs: Int,
 ) -> bool {
     if let (Some(x), Some(y)) = (
-        resolve_single_var(ctx.resolved, lhs),
-        resolve_single_var(ctx.resolved, inner_rhs),
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
+        resolve_single_var(ctx.ast, ctx.resolved, inner_rhs),
     ) {
         apply_two_var_guard(
             env,
@@ -78,7 +78,7 @@ fn narrow_add_cmp_const(
         return true;
     }
     if let (Some(x), Some(k)) = (
-        resolve_single_var(ctx.resolved, lhs),
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
         eval_const_int(ctx.ast, ctx.interner, inner_rhs),
     ) {
         apply_var_cmp_const(env, x, op, rhs.sub(&k));
@@ -86,7 +86,7 @@ fn narrow_add_cmp_const(
     }
     if let (Some(k), Some(x)) = (
         eval_const_int(ctx.ast, ctx.interner, lhs),
-        resolve_single_var(ctx.resolved, inner_rhs),
+        resolve_single_var(ctx.ast, ctx.resolved, inner_rhs),
     ) {
         apply_var_cmp_const(env, x, op, rhs.sub(&k));
         return true;
@@ -103,8 +103,8 @@ fn narrow_sub_cmp_const(
     rhs: Int,
 ) -> bool {
     if let (Some(x), Some(y)) = (
-        resolve_single_var(ctx.resolved, lhs),
-        resolve_single_var(ctx.resolved, inner_rhs),
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
+        resolve_single_var(ctx.ast, ctx.resolved, inner_rhs),
     ) {
         apply_two_var_guard(
             env,
@@ -120,7 +120,7 @@ fn narrow_sub_cmp_const(
         return true;
     }
     if let (Some(x), Some(k)) = (
-        resolve_single_var(ctx.resolved, lhs),
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
         eval_const_int(ctx.ast, ctx.interner, inner_rhs),
     ) {
         apply_var_cmp_const(env, x, op, rhs.add(&k));
@@ -138,9 +138,9 @@ fn narrow_mul_cmp_const(
     rhs: Int,
 ) -> bool {
     let pair = eval_const_int(ctx.ast, ctx.interner, lhs)
-        .and_then(|k| resolve_single_var(ctx.resolved, inner_rhs).map(|x| (k, x)))
+        .and_then(|k| resolve_single_var(ctx.ast, ctx.resolved, inner_rhs).map(|x| (k, x)))
         .or_else(|| {
-            resolve_single_var(ctx.resolved, lhs)
+            resolve_single_var(ctx.ast, ctx.resolved, lhs)
                 .and_then(|x| eval_const_int(ctx.ast, ctx.interner, inner_rhs).map(|k| (k, x)))
         });
     if let Some((coeff, x)) = pair {
@@ -180,7 +180,7 @@ pub(crate) fn extract_mod_guard(
     else {
         return None;
     };
-    let def_id = resolve_single_var(ctx.resolved, *x_expr)?;
+    let def_id = resolve_single_var(ctx.ast, ctx.resolved, *x_expr)?;
     let modulus = eval_const_int(ctx.ast, ctx.interner, *m_expr)?;
     if !modulus.is_positive() {
         return None;

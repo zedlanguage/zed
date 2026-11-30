@@ -61,6 +61,8 @@ pub const E_UNDISCRIMINATED_PAT: &str = "E_UNDISCRIMINATED_PAT";
 pub const E_INVALID_KEY_TYPE: &str = "E_INVALID_KEY_TYPE";
 /// Stable diagnostic code: structural `==`, `!=`, `len`, `keys`, or `values` applied to a non-finite collection.
 pub const E_NON_FINITE_OP: &str = "E_NON_FINITE_OP";
+/// Stable diagnostic code: invalid or refutable pattern in an `else` failure handler.
+pub const E_INVALID_ELSE_PAT: &str = "E_INVALID_ELSE_PAT";
 /// Stable diagnostic code: unreachable `else` handler arm (no matching failure atom).
 pub const W_UNREACHABLE_HANDLER: &str = "W_UNREACHABLE_HANDLER";
 

@@ -54,7 +54,7 @@ pub struct MatchTracker {
     covered_rats: Vec<Rat>,
     unguarded_covers: Vec<(usize, TypeId)>,
     unguarded_str_arms: FastHashMap<SymId, usize>,
-    unguarded_rat_arms: Vec<(Rat, usize)>,
+    unguarded_rat_arms: FastHashMap<Rat, usize>,
     had_subtraction: bool,
 }
 
@@ -71,13 +71,14 @@ impl MatchTracker {
             covered_rats: Vec::new(),
             unguarded_covers: Vec::new(),
             unguarded_str_arms: FastHashMap::default(),
-            unguarded_rat_arms: Vec::new(),
+            unguarded_rat_arms: FastHashMap::default(),
             had_subtraction: false,
         }
     }
 
     /// Initializes a tracker for a `match` over `scrutinee`.
     pub fn new(arena: &mut TypeArena, scrutinee: TypeId) -> Result<Self, TypeRefusal> {
+        arena.check_capacity()?;
         let mode = classify_scrutinee_mode(arena, scrutinee)?;
         Ok(Self {
             scrutinee,
@@ -86,7 +87,7 @@ impl MatchTracker {
             covered_rats: Vec::new(),
             unguarded_covers: Vec::new(),
             unguarded_str_arms: FastHashMap::default(),
-            unguarded_rat_arms: Vec::new(),
+            unguarded_rat_arms: FastHashMap::default(),
             had_subtraction: false,
         })
     }
@@ -329,11 +330,11 @@ impl MatchTracker {
             }
             Some(PatNode::RatLit(r)) => {
                 let r = r.clone();
-                if let Some((_, prev_arm)) = self.unguarded_rat_arms.iter().find(|(x, _)| *x == r) {
+                if let Some(&prev_arm) = self.unguarded_rat_arms.get(&r) {
                     return Ok(Some(ArmCheckOutcome {
                         matched_ty: arena.never,
                         reachable: false,
-                        covering_arms: vec![*prev_arm],
+                        covering_arms: vec![prev_arm],
                     }));
                 }
                 let rem = self.remaining_type(arena);
@@ -341,7 +342,7 @@ impl MatchTracker {
                 let reachable = matched != arena.never;
                 if reachable && !guarded {
                     self.covered_rats.push(r.clone());
-                    self.unguarded_rat_arms.push((r, arm_idx));
+                    self.unguarded_rat_arms.insert(r, arm_idx);
                 }
                 let covering_arms = if reachable {
                     Vec::new()
@@ -364,17 +365,11 @@ impl MatchTracker {
         if base_hit == arena.never {
             return out;
         }
-        let hits: Vec<(usize, TypeId)> = self
-            .unguarded_covers
-            .iter()
-            .filter_map(|&(idx, cov)| {
-                let hit = intersect_branch_structural(arena, base_hit, cov);
-                (hit != arena.never).then_some((idx, hit))
-            })
-            .collect();
-        let mut engine = EmptyEngine::new(arena);
-        for (idx, hit) in hits {
-            if !engine.is_empty(hit).unwrap_or(true) {
+        // Stop immediately after finding 4 covering arms rather than intersecting
+        // every earlier unguarded cover up front.
+        for &(idx, cov) in &self.unguarded_covers {
+            let hit = intersect_branch_structural(arena, base_hit, cov);
+            if hit != arena.never && !EmptyEngine::new(arena).is_empty(hit).unwrap_or(true) {
                 out.push(idx);
                 if out.len() >= 4 {
                     break;

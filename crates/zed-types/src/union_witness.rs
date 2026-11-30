@@ -13,7 +13,10 @@ use crate::union_witness_compound::witness_to_exact_type;
 use crate::union_witness_synth::synth_witness_iter;
 
 /// Concrete missing-case witness synthesized from an uninhabited-check residue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Uses iterative [`Drop`], [`Clone`], and [`PartialEq`] implementations so
+/// deeply nested compound witnesses never recurse on the native stack.
+#[derive(Debug, Eq)]
 pub enum TypeWitness {
     /// Unit literal `()`.
     Unit,
@@ -51,6 +54,153 @@ pub enum TypeWitness {
     AnyRecord,
     /// Typed wildcard fallback for function/array/set/map or opaque carriers.
     TypedWild(TypeId),
+}
+
+impl Drop for TypeWitness {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_witness_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_witness_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn drain_witness_children(w: &mut TypeWitness, stack: &mut Vec<TypeWitness>) {
+    match w {
+        TypeWitness::Atom { payload, .. } => {
+            if let Some(inner) = payload.take() {
+                stack.push(*inner);
+            }
+        }
+        TypeWitness::Tuple(elems) => stack.append(elems),
+        TypeWitness::Record(fields) => stack.extend(fields.drain(..).map(|(_, v)| v)),
+        _ => {}
+    }
+}
+
+impl PartialEq for TypeWitness {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Unit, Self::Unit)
+                | (Self::Bytes, Self::Bytes)
+                | (Self::AnyAtom, Self::AnyAtom)
+                | (Self::AnyRecord, Self::AnyRecord) => {}
+                (Self::Bool(x), Self::Bool(y)) if x == y => {}
+                (Self::Int(x), Self::Int(y)) if x == y => {}
+                (Self::Rat(x), Self::Rat(y)) if x == y => {}
+                (Self::Float { kind: k1, text: t1 }, Self::Float { kind: k2, text: t2 })
+                    if k1 == k2 && t1 == t2 => {}
+                (Self::Str(x), Self::Str(y)) if x == y => {}
+                (Self::TypedWild(x), Self::TypedWild(y)) if x == y => {}
+                (
+                    Self::Atom {
+                        name: n1,
+                        payload: p1,
+                    },
+                    Self::Atom {
+                        name: n2,
+                        payload: p2,
+                    },
+                ) if n1 == n2 => match (p1, p2) {
+                    (None, None) => {}
+                    (Some(x), Some(y)) => stack.push((x, y)),
+                    _ => return false,
+                },
+                (Self::Tuple(xs), Self::Tuple(ys)) if xs.len() == ys.len() => {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (Self::Record(xs), Self::Record(ys)) if xs.len() == ys.len() => {
+                    for ((k1, v1), (k2, v2)) in xs.iter().zip(ys.iter()) {
+                        if k1 != k2 {
+                            return false;
+                        }
+                        stack.push((v1, v2));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Clone for TypeWitness {
+    fn clone(&self) -> Self {
+        enum Step<'a> {
+            Enter(&'a TypeWitness),
+            FinishAtom(SymId),
+            FinishTuple(usize),
+            FinishRecord(Vec<SymId>),
+        }
+        let mut work = vec![Step::Enter(self)];
+        let mut out: Vec<Self> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Enter(Self::Unit) => out.push(Self::Unit),
+                Step::Enter(Self::Bool(b)) => out.push(Self::Bool(*b)),
+                Step::Enter(Self::Int(n)) => out.push(Self::Int(n.clone())),
+                Step::Enter(Self::Rat(r)) => out.push(Self::Rat(r.clone())),
+                Step::Enter(Self::Float { kind, text }) => out.push(Self::Float {
+                    kind: *kind,
+                    text: text.clone(),
+                }),
+                Step::Enter(Self::Str(s)) => out.push(Self::Str(s.clone())),
+                Step::Enter(Self::Bytes) => out.push(Self::Bytes),
+                Step::Enter(Self::AnyAtom) => out.push(Self::AnyAtom),
+                Step::Enter(Self::AnyRecord) => out.push(Self::AnyRecord),
+                Step::Enter(Self::TypedWild(id)) => out.push(Self::TypedWild(*id)),
+                Step::Enter(Self::Atom {
+                    name,
+                    payload: None,
+                }) => out.push(Self::Atom {
+                    name: *name,
+                    payload: None,
+                }),
+                Step::Enter(Self::Atom {
+                    name,
+                    payload: Some(inner),
+                }) => {
+                    work.push(Step::FinishAtom(*name));
+                    work.push(Step::Enter(inner));
+                }
+                Step::Enter(Self::Tuple(elems)) => {
+                    work.push(Step::FinishTuple(elems.len()));
+                    for e in elems.iter().rev() {
+                        work.push(Step::Enter(e));
+                    }
+                }
+                Step::Enter(Self::Record(fields)) => {
+                    let names: Vec<SymId> = fields.iter().map(|(n, _)| *n).collect();
+                    work.push(Step::FinishRecord(names));
+                    for (_, v) in fields.iter().rev() {
+                        work.push(Step::Enter(v));
+                    }
+                }
+                Step::FinishAtom(name) => {
+                    let inner = out.pop().unwrap_or(Self::Unit);
+                    out.push(Self::Atom {
+                        name,
+                        payload: Some(Box::new(inner)),
+                    });
+                }
+                Step::FinishTuple(n) => {
+                    let start = out.len().saturating_sub(n);
+                    let elems: Vec<Self> = out.drain(start..).collect();
+                    out.push(Self::Tuple(elems));
+                }
+                Step::FinishRecord(names) => {
+                    let start = out.len().saturating_sub(names.len());
+                    let fields: Vec<(SymId, Self)> =
+                        names.into_iter().zip(out.drain(start..)).collect();
+                    out.push(Self::Record(fields));
+                }
+            }
+        }
+        out.pop().unwrap_or(Self::Unit)
+    }
 }
 
 /// Optional literal exclusions already matched by earlier arms so synthesized
@@ -103,6 +253,7 @@ pub fn find_witnesses_with_hints(
     hints: &WitnessHints<'_>,
     max: usize,
 ) -> Result<Vec<TypeWitness>, TypeRefusal> {
+    arena.check_capacity()?;
     if max == 0 || ty == arena.never {
         return Ok(Vec::new());
     }
@@ -190,9 +341,9 @@ fn push_fmt_node<'a>(
         TypeWitness::Bool(false) => out.push("false".to_owned()),
         TypeWitness::Int(n) => out.push(n.to_string()),
         TypeWitness::Rat(r) => out.push(r.to_string()),
-        TypeWitness::Float { text, .. } => {
+        TypeWitness::Float { kind, text } => {
             if text == "NaN" || text == "-inf" || text == "+inf" {
-                out.push("(_ is f64)".to_owned());
+                out.push(format!("(_ is {})", kind.name()));
             } else {
                 out.push(text.clone());
             }

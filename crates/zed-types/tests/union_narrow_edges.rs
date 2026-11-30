@@ -1,7 +1,7 @@
 //! Targeted edge-case tests for `zed-types` pattern evaluation, narrowing,
 //! component projection, and refusal propagation (`R2-02` `union-narrow`).
 
-use zed_domains::{Bound, Congruence, IntDomain, Interval};
+use zed_domains::Congruence;
 use zed_intern::Interner;
 use zed_num::{Int, Rat};
 use zed_types::{
@@ -120,23 +120,11 @@ fn refusal_propagation_across_match_tracker_and_witness_synth() {
     let u_b = arena.union([t3, t4]);
     let cross = arena.inter([u_a, u_b]);
 
-    let c2_0 = arena.int_domain(
-        IntDomain::reduce(
-            Interval::top(),
-            Congruence::new(Int::from(2), Int::zero()),
-            None,
-        )
-        .unwrap(),
-    );
-    let c4_0_iv = arena.int_domain(
-        IntDomain::reduce(
-            Interval::closed(Bound::Finite(Int::zero()), Bound::Finite(Int::from(100))),
-            Congruence::new(Int::from(4), Int::zero()),
-            None,
-        )
-        .unwrap(),
-    );
-    let coprime_int = arena.diff(c2_0, c4_0_iv);
+    let c2_0 = arena.int_congruence(Congruence::new(Int::from(2), Int::zero()));
+    let c3_0 = arena.int_congruence(Congruence::new(Int::from(3), Int::zero()));
+    let c3_1 = arena.int_congruence(Congruence::new(Int::from(3), Int::one()));
+    let coprime_union = arena.union([c2_0, c3_0, c3_1]);
+    let coprime_int = arena.diff(int_ty, coprime_union);
 
     assert!(find_witness(&mut arena, &interner, cross).is_err());
     assert!(find_witness(&mut arena, &interner, coprime_int).is_err());

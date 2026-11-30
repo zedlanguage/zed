@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use zed_ds::{
     Arena, DiGraph, DiGraphBuilder, Id, NodeId, WtoElem, bourdoncle_wto_all, tarjan_scc, topo_sort,
 };
-use zed_hash::{Digest, FastHashMap};
+use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId};
@@ -199,6 +199,7 @@ pub struct CompileDag {
     nodes: Arena<CompileNodeId, CompileNode>,
     out_edges: Vec<Vec<(CompileNodeId, EdgeKind)>>,
     in_edges: Vec<Vec<(CompileNodeId, EdgeKind)>>,
+    edge_set: FastHashSet<(CompileNodeId, CompileNodeId, EdgeKind)>,
 }
 
 impl CompileDag {
@@ -225,17 +226,14 @@ impl CompileDag {
         id
     }
 
-    /// Adds a directed edge `from -> to` of kind `kind`, ignoring exact duplicate edges.
+    /// Adds a directed edge `from -> to` of kind `kind`, ignoring exact duplicate edges in `O(1)`.
     pub fn add_edge(&mut self, from: CompileNodeId, to: CompileNodeId, kind: EdgeKind) {
         let f = from.index();
         let t = to.index();
         if f >= self.nodes.len() || t >= self.nodes.len() {
             return;
         }
-        if !self.out_edges[f]
-            .iter()
-            .any(|&(dst, k)| dst == to && k == kind)
-        {
+        if self.edge_set.insert((from, to, kind)) {
             self.out_edges[f].push((to, kind));
             self.in_edges[t].push((from, kind));
         }

@@ -181,7 +181,7 @@ fn witness_synthesis_and_formatting_cover_all_carriers_and_edge_shapes() {
     ));
     assert!(matches!(
         find_witness(&mut arena, &interner, le_neg5).unwrap(),
-        Some(TypeWitness::Int(n)) if n <= Int::from(-5)
+        Some(TypeWitness::Int(ref n)) if *n <= Int::from(-5)
     ));
 
     let rec_xy = arena.record([(x, int_ty), (y, bool_ty)]);

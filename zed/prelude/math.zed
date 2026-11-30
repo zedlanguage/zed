@@ -2,7 +2,7 @@
 
 local abs_nonneg(n: int) -> int = if n < 0 { -n } else { n };
 
-local gcd_pos(a: int, b: int) -> int = if b == 0 {
+local gcd_pos(a: int, b: int) -> int = if b <= 0 {
     a
 } else {
     gcd_pos(b, a mod b)

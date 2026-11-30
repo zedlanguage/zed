@@ -12,9 +12,7 @@ use zed_types::float_domain::{
     FloatDomain, FloatKind, float_diff_is_empty, float_unions_intersect,
 };
 use zed_types::int_set::{IntSpan, cmp_int_domain, int_diff_is_empty, spans_covered_by};
-use zed_types::{
-    TypeArena, TypeRefusalKind, atom_tags, extract_atoms, without_atom_tag, without_atoms,
-};
+use zed_types::{TypeArena, atom_tags, extract_atoms, without_atom_tag, without_atoms};
 
 fn dom_iv(lo: i64, hi: i64) -> IntDomain {
     let dom = IntDomain::reduce(Interval::from_i64(lo, hi), Congruence::top(), None);
@@ -277,8 +275,7 @@ fn int_set_progressions_congruences_and_direct_helpers() {
     );
 
     let partial_neg = dom_iv_cong(0, 100, 4, 0);
-    let err = int_diff_is_empty(std::slice::from_ref(&c2_0), &[partial_neg]).unwrap_err();
-    assert_eq!(err.kind, TypeRefusalKind::CoprimeCongruenceCover);
+    assert!(!int_diff_is_empty(std::slice::from_ref(&c2_0), &[partial_neg]).unwrap());
 
     let c4_2 = dom_cong(4, 2);
     assert!(int_diff_is_empty(std::slice::from_ref(&c2_0), &[c2_0.clone(), c4_0.clone()]).unwrap());

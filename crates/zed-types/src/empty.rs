@@ -125,6 +125,7 @@ impl<'a> EmptyEngine<'a> {
     }
 
     pub(crate) fn run_goal(&mut self, root: EmptyGoal) -> Result<bool, TypeRefusal> {
+        self.arena.check_capacity()?;
         let mut stack = vec![root];
         let mut vals: Vec<bool> = Vec::new();
         while let Some(goal) = stack.pop() {
@@ -349,13 +350,18 @@ impl<'a> EmptyEngine<'a> {
         for (_, payload_expr) in dnf.atoms.sorted_payloads() {
             checks.push(EmptyGoal::Payload(payload_expr));
         }
-        if !collect_compound_checks(self.arena, &dnf.tuples, CompoundKind::Tuple, &mut checks)
-            || !collect_compound_checks(self.arena, &dnf.fns, CompoundKind::Fn, &mut checks)
-            || !collect_compound_checks(self.arena, &dnf.arrays, CompoundKind::Array, &mut checks)
-            || !collect_compound_checks(self.arena, &dnf.sets, CompoundKind::Set, &mut checks)
-            || !collect_compound_checks(self.arena, &dnf.maps, CompoundKind::Map, &mut checks)
-            || !collect_compound_checks(self.arena, &dnf.structs, CompoundKind::Struct, &mut checks)
-            || !collect_compound_checks(self.arena, &dnf.ranges, CompoundKind::Range, &mut checks)
+        if !collect_compound_checks(self.arena, &dnf.tuples, CompoundKind::Tuple, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.fns, CompoundKind::Fn, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.arrays, CompoundKind::Array, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.sets, CompoundKind::Set, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.maps, CompoundKind::Map, &mut checks)?
+            || !collect_compound_checks(
+                self.arena,
+                &dnf.structs,
+                CompoundKind::Struct,
+                &mut checks,
+            )?
+            || !collect_compound_checks(self.arena, &dnf.ranges, CompoundKind::Range, &mut checks)?
         {
             vals.push(false);
             return Ok(());
@@ -411,24 +417,33 @@ fn collect_compound_checks(
     cdnf: &CompoundDnf,
     kind: CompoundKind,
     out: &mut Vec<EmptyGoal>,
-) -> bool {
+) -> Result<bool, TypeRefusal> {
     let run = |pc: &[TypeId], pd: &[TypeId], ng: &[TypeId], out: &mut Vec<EmptyGoal>| match kind {
-        CompoundKind::Tuple => schedule_tuple_clause(arena, pc, pd, ng, out),
-        CompoundKind::Fn => schedule_fn_clause(arena, pc, pd, ng, out),
+        CompoundKind::Tuple => Ok(schedule_tuple_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Fn => Ok(schedule_fn_clause(arena, pc, pd, ng, out)),
         CompoundKind::Array => schedule_array_clause(arena, pc, pd, ng, out),
-        CompoundKind::Set => schedule_set_clause(arena, pc, pd, ng, out),
-        CompoundKind::Map => schedule_map_clause(arena, pc, pd, ng, out),
-        CompoundKind::Struct => schedule_record_clause(arena, pc, pd, ng, out),
-        CompoundKind::Range => schedule_range_clause(arena, pc, pd, ng, out),
+        CompoundKind::Set => Ok(schedule_set_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Map => Ok(schedule_map_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Struct => Ok(schedule_record_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Range => Ok(schedule_range_clause(arena, pc, pd, ng, out)),
     };
     match cdnf {
-        CompoundDnf::Empty => true,
+        CompoundDnf::Empty => Ok(true),
         CompoundDnf::UniverseMinus(neg) => {
-            !matches!(kind, CompoundKind::Tuple | CompoundKind::Fn) && run(&[], &[], neg, out)
+            if matches!(kind, CompoundKind::Tuple | CompoundKind::Fn) {
+                Ok(false)
+            } else {
+                run(&[], &[], neg, out)
+            }
         }
-        CompoundDnf::Clauses(clauses) => clauses
-            .iter()
-            .all(|c| run(&c.pos_conj, &c.pos_disj, &c.neg, out)),
+        CompoundDnf::Clauses(clauses) => {
+            for c in clauses {
+                if !run(&c.pos_conj, &c.pos_disj, &c.neg, out)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
     }
 }
 

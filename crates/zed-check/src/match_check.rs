@@ -59,7 +59,7 @@ pub(crate) fn start_match(
             MatchTracker::empty(&env.arena)
         }
     };
-    let scrutinee_var = resolve_single_var(inputs.resolved, scrutinee_expr);
+    let scrutinee_var = resolve_single_var(inputs.ast, inputs.resolved, scrutinee_expr);
     work.push(Step::NextMatchArm(Box::new(MatchCheckState {
         id,
         scrutinee_ty,

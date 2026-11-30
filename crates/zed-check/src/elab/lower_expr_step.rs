@@ -83,6 +83,7 @@ pub(crate) struct ElseBuildState {
     pub(crate) parent: RegionId,
     pub(crate) body_rid: RegionId,
     pub(crate) body_mark: ScopeMark,
+    pub(crate) base_ty: zed_types::TypeId,
     pub(crate) base_done: bool,
     pub(crate) arms: Vec<AstElseArm>,
     pub(crate) pending_tags: Vec<PendingElseTag>,

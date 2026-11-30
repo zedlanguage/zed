@@ -398,7 +398,7 @@ main() -> int = edge_host(2);
     let mut i3 = Interner::new();
     let (p3, r3, t3) = check_module_source(
         FileId(0),
-        "g() -> int | #pair(int, int) = #pair(1, 2);\nf() -> int = g() else #pair(a, b) -> { x, _ = a; x };\n",
+        "g() -> int | #pair(int, int) = #pair(1, 2);\nf() -> int = g() else #pair(a, b) -> a + b;\n",
         &mut i3,
     );
     assert!(

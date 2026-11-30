@@ -1,12 +1,16 @@
 //! Carrier-mask computation and Perceus RC value representation classification
 //! for [`TypeArena`].
 
-use zed_domains::{Bound, Congruence, IntDomain, Interval};
+use zed_domains::{
+    Bound, Congruence, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
+    IntDomain, Interval,
+};
 use zed_num::{DEFAULT_CRT_MAX_BITS, Int};
 
-use crate::arena::{TypeArena, TypeId, TypeNode, is_int_top};
+use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::{Carrier, CarrierMask, ValueRepr};
 use crate::coll_rules::is_finite_type;
+use crate::float_domain::FloatDomain;
 
 pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMask {
     match node {
@@ -214,6 +218,49 @@ impl TypeArena {
     pub fn finite_range(&mut self, elem: TypeId) -> TypeId {
         self.intern_raw(TypeNode::Range { elem, finite: true })
     }
+
+    /// Interns a refined `f16` interval.
+    pub fn f16_interval(&mut self, iv: FloatInterval16) -> TypeId {
+        self.float(FloatDomain::F16(iv))
+    }
+
+    /// Interns a refined `bf16` interval.
+    pub fn bf16_interval(&mut self, iv: FloatIntervalBf16) -> TypeId {
+        self.float(FloatDomain::Bf16(iv))
+    }
+
+    /// Interns a refined `f32` interval.
+    pub fn f32_interval(&mut self, iv: FloatInterval32) -> TypeId {
+        self.float(FloatDomain::F32(iv))
+    }
+
+    /// Interns a refined `f64` interval.
+    pub fn f64_interval(&mut self, iv: FloatInterval64) -> TypeId {
+        self.float(FloatDomain::F64(iv))
+    }
+
+    /// Classifies the low-level memory representation (`UnboxedScalar`, `HeapRc`,
+    /// or `Mixed`) of `id` for Perceus RC and native codegen.
+    #[must_use]
+    pub fn classify_repr(&self, id: TypeId) -> ValueRepr {
+        classify_type_repr(self, id)
+    }
+
+    /// Returns `true` when every inhabitant of `id` is an unboxed scalar (zero RC ops).
+    #[must_use]
+    pub fn is_unboxed_scalar(&self, id: TypeId) -> bool {
+        self.classify_repr(id) == ValueRepr::UnboxedScalar
+    }
+
+    /// Returns `true` when every inhabitant of `id` is a heap RC object.
+    #[must_use]
+    pub fn is_heap_rc(&self, id: TypeId) -> bool {
+        self.classify_repr(id) == ValueRepr::HeapRc
+    }
+}
+
+pub(crate) fn is_int_top(dom: &IntDomain) -> bool {
+    dom.interval().is_top() && dom.congruence().is_top() && dom.finite_set().is_none()
 }
 
 /// Returns the canonical non-negative integer domain `int[0..]`.

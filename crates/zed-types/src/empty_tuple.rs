@@ -396,33 +396,32 @@ fn factor_boxes(boxes: &mut Vec<NegBox>, arity: usize) {
         changed = false;
         for varying in 0..arity {
             let before = boxes.len();
-            factor_along_coord(boxes, arity, varying);
-            if boxes.len() < before {
-                changed = true;
-            }
+            factor_along_coord(boxes, varying);
+            changed |= boxes.len() < before;
         }
     }
 }
 
-fn factor_along_coord(boxes: &mut Vec<NegBox>, arity: usize, varying: usize) {
+fn factor_along_coord(boxes: &mut Vec<NegBox>, varying: usize) {
     let mut groups: FastHashMap<Vec<Vec<TypeId>>, usize> = FastHashMap::default();
     let mut out: Vec<NegBox> = Vec::with_capacity(boxes.len());
+    let mut dirty: Vec<bool> = Vec::with_capacity(boxes.len());
     for b in boxes.drain(..) {
-        let mut key = Vec::with_capacity(arity - 1);
-        for (idx, c) in b.coords.iter().enumerate() {
-            if idx != varying {
-                key.push(c.clone());
-            }
-        }
+        let mut key = Vec::with_capacity(b.coords.len() - 1);
+        key.extend(b.coords[..varying].iter().cloned());
+        key.extend(b.coords[varying + 1..].iter().cloned());
         if let Some(&slot) = groups.get(&key) {
             out[slot].coords[varying].extend(b.coords[varying].iter().copied());
-            out[slot].coords[varying].sort_unstable();
-            out[slot].coords[varying].dedup();
+            dirty[slot] = true;
         } else {
-            let slot = out.len();
-            groups.insert(key, slot);
+            groups.insert(key, out.len());
             out.push(b);
+            dirty.push(false);
         }
+    }
+    for (b, _) in out.iter_mut().zip(dirty).filter(|&(_, t)| t) {
+        b.coords[varying].sort_unstable();
+        b.coords[varying].dedup();
     }
     *boxes = out;
 }
@@ -465,20 +464,20 @@ fn coord_covers_goal(coord: &CoordSpec, box_union: &[TypeId]) -> EmptyGoal {
 }
 
 fn coord_disjoint_goal(arena: &TypeArena, coord: &CoordSpec, box_union: &[TypeId]) -> EmptyGoal {
-    let mut pending: Vec<EmptyGoal> = Vec::with_capacity(box_union.len());
-    for &b in box_union {
-        if b == arena.never {
-            continue;
-        }
-        let mut pos = Vec::with_capacity(coord.pos.len() + 1);
-        pos.extend(coord.pos.iter().copied());
-        pos.push(b);
-        pending.push(EmptyGoal::ConjDiff {
-            pos,
-            neg: coord.neg.clone(),
-        });
-    }
-    pending.reverse();
+    let pending = box_union
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&b| b != arena.never)
+        .map(|b| {
+            let mut pos = coord.pos.clone();
+            pos.push(b);
+            EmptyGoal::ConjDiff {
+                pos,
+                neg: coord.neg.clone(),
+            }
+        })
+        .collect();
     EmptyGoal::All {
         pending,
         memo: None,

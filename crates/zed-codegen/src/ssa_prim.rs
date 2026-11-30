@@ -280,7 +280,7 @@ fn try_fast_i64_binop<M: Module>(
             let callee = fl
                 .mctx
                 .clif
-                .declare_func_in_func(fl.mctx.rt.i64_div_floor, fl.builder.func);
+                .declare_func_in_func(fl.mctx.rt.i64_div_euclid, fl.builder.func);
             let call = fl.builder.ins().call(callee, &[a, b]);
             Some(SsaVal::I64(fl.builder.inst_results(call)[0]))
         }

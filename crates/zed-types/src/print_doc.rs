@@ -4,10 +4,10 @@
 use zed_domains::{Bound, CanonFloat, FloatInterval, IntDomain, Interval};
 use zed_intern::{Interner, SymId};
 
-use crate::arena::{TypeArena, TypeId, TypeNode, is_int_top};
+use crate::arena::is_int_top;
 use crate::carrier::Carrier;
 use crate::error::TypeRefusal;
-use crate::float_domain::{FloatDomain, FloatKind, format_float_endpoint};
+use crate::float_domain::{FloatDomain, format_float_endpoint};
 use crate::record::{RecordField, RecordType};
 
 pub(crate) const PREC_ARROW: u8 = 1;
@@ -37,6 +37,29 @@ pub enum TyDoc {
     },
     /// Parenthesized sub-document `(<inner>)`.
     Paren(Box<Self>),
+}
+
+impl Drop for TyDoc {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_doc_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_doc_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn drain_doc_children(doc: &mut TyDoc, stack: &mut Vec<TyDoc>) {
+    match doc {
+        TyDoc::Seq(parts) | TyDoc::Group { parts, .. } => stack.append(parts),
+        TyDoc::Paren(inner) => {
+            stack.push(std::mem::replace(
+                inner.as_mut(),
+                TyDoc::Text(String::new()),
+            ));
+        }
+        TyDoc::Text(_) => {}
+    }
 }
 
 impl TyDoc {
@@ -219,14 +242,18 @@ pub(crate) fn format_int_domain(dom: &IntDomain) -> String {
         let parts: Vec<String> = elems.iter().map(ToString::to_string).collect();
         return format!("{{{}}}", parts.join(", "));
     }
+    format!("int[{}]", format_int_domain_constraint(dom))
+}
+
+fn format_int_domain_constraint(dom: &IntDomain) -> String {
     let iv_text = format_int_interval_inner(dom.interval());
     let cong = dom.congruence();
     if cong.is_top() {
-        format!("int[{iv_text}]")
+        iv_text
     } else if iv_text.is_empty() {
-        format!("int[x mod {} == {}]", cong.modulus, cong.residue)
+        format!("x mod {} == {}", cong.modulus, cong.residue)
     } else {
-        format!("int[{iv_text}, x mod {} == {}]", cong.modulus, cong.residue)
+        format!("{iv_text}, x mod {} == {}", cong.modulus, cong.residue)
     }
 }
 
@@ -289,42 +316,6 @@ fn format_float_iv<F: CanonFloat>(name: &str, iv: FloatInterval<F>) -> (String, 
                 (range, PREC_ATOM)
             }
         }
-    }
-}
-
-pub(crate) fn node_sort_rank(arena: &TypeArena, id: TypeId) -> u8 {
-    let Some(node) = arena.get(id) else {
-        return 255;
-    };
-    match node {
-        TypeNode::Never => 0,
-        TypeNode::Unit => 1,
-        TypeNode::Bool | TypeNode::BoolLit(_) => 2,
-        TypeNode::Int(_) => 3,
-        TypeNode::Rat => 4,
-        TypeNode::Float(fd) => match fd.kind() {
-            FloatKind::F16 => 5,
-            FloatKind::Bf16 => 6,
-            FloatKind::F32 => 7,
-            FloatKind::F64 => 8,
-        },
-        TypeNode::Utf8String => 9,
-        TypeNode::Bytes => 10,
-        TypeNode::Tuple(_) => 11,
-        TypeNode::Record(_) => 12,
-        TypeNode::Array { .. } => 13,
-        TypeNode::Set(_) => 14,
-        TypeNode::Morphism { .. } => 15,
-        TypeNode::Range { .. } => 16,
-        TypeNode::Fn { .. } => 17,
-        TypeNode::Inter(_) => 18,
-        TypeNode::Diff(_, _) => 19,
-        TypeNode::Neg(_) => 20,
-        TypeNode::Union(_) => 21,
-        TypeNode::Atom(_) => 22,
-        TypeNode::AtomPayload { .. } => 23,
-        TypeNode::AnyAtom => 24,
-        TypeNode::Any => 25,
     }
 }
 
@@ -394,8 +385,11 @@ pub(crate) fn finish_array_doc(len: Option<&IntDomain>, out: &mut Vec<(TyDoc, u8
     };
     let len_suffix = if let Some(single) = dom.interval().as_singleton() {
         format!("; {single}]")
+    } else if let Some(set) = dom.finite_set() {
+        let parts: Vec<String> = set.as_slice().iter().map(ToString::to_string).collect();
+        format!("; len {{{}}}]", parts.join(", "))
     } else {
-        format!("; len {}]", format_int_interval_inner(dom.interval()))
+        format!("; len {}]", format_int_domain_constraint(dom))
     };
     out.push((
         TyDoc::Seq(vec![

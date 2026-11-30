@@ -6,6 +6,7 @@ use zed_hash::FastHashSet;
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::coll_rules::{is_finite_type, is_provably_infinite_domain};
 use crate::empty::EmptyGoal;
+use crate::empty_coll::{PureIntCoverIndex, pure_int_bounds};
 
 #[derive(Clone, Copy)]
 struct MorphParts {
@@ -39,12 +40,48 @@ pub(crate) fn schedule_map_clause(
         out.push(map_conj_goal(arena, &pos_maps, &neg_maps));
         return true;
     }
+    let mut int_entries = Vec::new();
+    let mut other_negs: Vec<MorphParts> = Vec::new();
+    let mut rep_guar_never: Option<MorphParts> = None;
+    for (idx, &nm) in neg_maps.iter().enumerate() {
+        if nm.guarantee == arena.never {
+            if rep_guar_never.is_none() {
+                rep_guar_never = Some(nm);
+            }
+            if let Some((lo, hi)) = pure_int_bounds(arena, nm.permission) {
+                int_entries.push((lo, hi, idx));
+                continue;
+            }
+        }
+        other_negs.push(nm);
+    }
+    let has_other_guar_never = other_negs.iter().any(|nm| nm.guarantee == arena.never);
+    let int_index = PureIntCoverIndex::new(int_entries);
+    let mut hits = Vec::new();
+    let mut filtered_negs = Vec::new();
     for &p in pos_disj {
         if neg_set.contains(&p) {
             continue;
         }
         if let Some(mp) = extract_morphism(arena, p) {
-            out.push(map_single_goal(arena, mp, &neg_maps));
+            let neg_slice: &[MorphParts] = if mp.guarantee == arena.never
+                && let Some((lo, hi)) = pure_int_bounds(arena, mp.permission)
+            {
+                int_index.collect_covering(&lo, &hi, &mut hits);
+                filtered_negs.clear();
+                filtered_negs.extend(hits.iter().map(|&i| neg_maps[i]));
+                filtered_negs.extend(other_negs.iter().copied());
+                if hits.is_empty()
+                    && !has_other_guar_never
+                    && let Some(rep) = rep_guar_never
+                {
+                    filtered_negs.push(rep);
+                }
+                &filtered_negs
+            } else {
+                &neg_maps
+            };
+            out.push(map_single_goal(arena, mp, neg_slice));
         }
     }
     true
@@ -185,10 +222,23 @@ fn map_conj_goal(arena: &TypeArena, pos_maps: &[MorphParts], neg_maps: &[MorphPa
     }
 
     let mut or_goals: Vec<EmptyGoal> = Vec::new();
-    // (a) `(⋃ L_i) ⊄ (⋂ U_j)` iff `∃ i, j: L_i ⊄ U_j`
-    for &li in &ls {
-        for &uj in &us {
-            or_goals.push(EmptyGoal::Negate(Box::new(EmptyGoal::Subtype(li, uj))));
+    // (a) `(⋃ L_i) ⊄ (⋂ U_j)` iff `∃ i, j: L_i ⊄ U_j`.
+    // Filter trivial `L_i == never` (all `Map(K, V)` types) and `U_j == any`,
+    // then deduplicate before checking pairs. Rule 4 complexity: for `Map`
+    // intersections `ls_uniq` is empty (`0` goals); for `k` distinct non-trivial
+    // two-bound morphisms without arena mutation, checking `∀ i, j: L_i <: U_j`
+    // has an exact `|ls_uniq| * |us_uniq|` lower bound over incomparable sets.
+    let mut ls_uniq: Vec<TypeId> = ls.iter().copied().filter(|&l| l != arena.never).collect();
+    let mut us_uniq: Vec<TypeId> = us.iter().copied().filter(|&u| u != arena.any).collect();
+    ls_uniq.sort_unstable();
+    ls_uniq.dedup();
+    us_uniq.sort_unstable();
+    us_uniq.dedup();
+    for &li in &ls_uniq {
+        for &uj in &us_uniq {
+            if li != uj {
+                or_goals.push(EmptyGoal::Negate(Box::new(EmptyGoal::Subtype(li, uj))));
+            }
         }
     }
     // (b) `(⋂ V_i) == ∅` while `(⋃ L_i) != ∅`

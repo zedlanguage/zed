@@ -2,13 +2,14 @@
 //! optional length refinements, `Set(T)`, and `Range(T)` with finiteness).
 
 use zed_domains::{Bound, Congruence, IntDomain, Interval};
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::{DEFAULT_CRT_MAX_BITS, Int};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::arena_repr::nonneg_int_domain;
 use crate::coll_rules::is_finite_type;
 use crate::empty::EmptyGoal;
+use crate::error::TypeRefusal;
 use crate::int_set::int_diff_is_empty;
 
 #[derive(Clone)]
@@ -30,13 +31,13 @@ pub(crate) fn schedule_array_clause(
     pos_disj: &[TypeId],
     neg: &[TypeId],
     out: &mut Vec<EmptyGoal>,
-) -> bool {
+) -> Result<bool, TypeRefusal> {
     let neg_arrs: Vec<ArrayParts> = neg
         .iter()
         .filter_map(|&n| extract_array(arena, n))
         .collect();
     if pos_conj.is_empty() && pos_disj.is_empty() {
-        return schedule_universe_minus_arrays(arena, &neg_arrs, out);
+        return Ok(schedule_universe_minus_arrays(arena, &neg_arrs, out));
     }
     let neg_set: FastHashSet<TypeId> = neg.iter().copied().collect();
     if !pos_conj.is_empty() {
@@ -44,19 +45,39 @@ pub(crate) fn schedule_array_clause(
             .iter()
             .filter_map(|&p| extract_array(arena, p))
             .collect();
-        return schedule_array_conj(&pos_arrs, &neg_arrs, out);
+        return schedule_array_conj(arena, &pos_arrs, &neg_arrs, out);
     }
+    let mut exact_len_negs: FastHashMap<Int, Vec<usize>> = FastHashMap::default();
+    let mut general_negs: Vec<usize> = Vec::new();
+    for (idx, n) in neg_arrs.iter().enumerate() {
+        if let Some(k) = n.len.interval().as_singleton() {
+            exact_len_negs.entry(k.clone()).or_default().push(idx);
+        } else {
+            general_negs.push(idx);
+        }
+    }
+    let mut filtered_negs: Vec<ArrayParts> = Vec::new();
     for &p in pos_disj {
         if neg_set.contains(&p) {
             continue;
         }
-        if let Some(ap) = extract_array(arena, p)
-            && !schedule_array_conj(&[ap], &neg_arrs, out)
-        {
-            return false;
+        if let Some(ap) = extract_array(arena, p) {
+            let neg_slice: &[ArrayParts] = if let Some(k) = ap.len.interval().as_singleton() {
+                filtered_negs.clear();
+                if let Some(idxs) = exact_len_negs.get(k) {
+                    filtered_negs.extend(idxs.iter().map(|&i| neg_arrs[i].clone()));
+                }
+                filtered_negs.extend(general_negs.iter().map(|&i| neg_arrs[i].clone()));
+                &filtered_negs
+            } else {
+                &neg_arrs
+            };
+            if !schedule_array_conj(arena, &[ap], neg_slice, out)? {
+                return Ok(false);
+            }
         }
     }
-    true
+    Ok(true)
 }
 
 fn schedule_universe_minus_arrays(
@@ -82,21 +103,25 @@ fn schedule_universe_minus_arrays(
 }
 
 fn schedule_array_conj(
+    arena: &TypeArena,
     pos_arrs: &[ArrayParts],
     neg_arrs: &[ArrayParts],
     out: &mut Vec<EmptyGoal>,
-) -> bool {
-    let Some(pos_len) = meet_array_lens(pos_arrs) else {
-        return true;
+) -> Result<bool, TypeRefusal> {
+    let Some(pos_len) = meet_array_lens(pos_arrs)? else {
+        return Ok(true);
     };
     let pos_elems: Vec<TypeId> = pos_arrs.iter().map(|a| a.elem).collect();
     let zero = Int::zero();
     if pos_len.contains(&zero) && !neg_arrs.iter().any(|n| n.len.contains(&zero)) {
-        return false;
+        return Ok(false);
     }
-    let Some(pos_len_ge1) = intersect_pos_len(&pos_len) else {
-        return true;
+    let Some(pos_len_ge1) = intersect_pos_len(&pos_len)? else {
+        return Ok(true);
     };
+    if pos_elems.contains(&arena.never) {
+        return Ok(true);
+    }
     let mut or_goals: Vec<EmptyGoal> = Vec::new();
     // If `⋂ pos_elems == ∅`, no non-empty array inhabits this conjunction.
     or_goals.push(if pos_elems.len() == 1 {
@@ -115,19 +140,15 @@ fn schedule_array_conj(
     }
     // Length-partitioned cover: `pos_len_ge1 \ ⋃ neg_i.len == ∅` and every
     // overlapping negative arm covers `pos_elems`.
-    let overlapping: Vec<&ArrayParts> = neg_arrs
-        .iter()
-        .filter(|n| {
-            pos_len_ge1
-                .meet(&n.len, DEFAULT_CRT_MAX_BITS)
-                .ok()
-                .flatten()
-                .is_some()
-        })
-        .collect();
+    let mut overlapping: Vec<&ArrayParts> = Vec::new();
+    for n in neg_arrs {
+        if pos_len_ge1.meet(&n.len, DEFAULT_CRT_MAX_BITS)?.is_some() {
+            overlapping.push(n);
+        }
+    }
     if overlapping.len() > 1 {
         let neg_lens: Vec<IntDomain> = overlapping.iter().map(|n| n.len.clone()).collect();
-        if int_diff_is_empty(&[pos_len_ge1], &neg_lens).unwrap_or(false) {
+        if int_diff_is_empty(&[pos_len_ge1], &neg_lens)? {
             let pending: Vec<EmptyGoal> = overlapping
                 .iter()
                 .rev()
@@ -144,7 +165,7 @@ fn schedule_array_conj(
         pending: or_goals,
         memo: None,
     });
-    true
+    Ok(true)
 }
 
 fn extract_array(arena: &TypeArena, id: TypeId) -> Option<ArrayParts> {
@@ -157,22 +178,25 @@ fn extract_array(arena: &TypeArena, id: TypeId) -> Option<ArrayParts> {
     }
 }
 
-fn meet_array_lens(pos_arrs: &[ArrayParts]) -> Option<IntDomain> {
+fn meet_array_lens(pos_arrs: &[ArrayParts]) -> Result<Option<IntDomain>, TypeRefusal> {
     let mut acc = nonneg_int_domain();
     for arr in pos_arrs {
-        acc = acc.meet(&arr.len, DEFAULT_CRT_MAX_BITS).ok().flatten()?;
+        let Some(next) = acc.meet(&arr.len, DEFAULT_CRT_MAX_BITS)? else {
+            return Ok(None);
+        };
+        acc = next;
     }
-    Some(acc)
+    Ok(Some(acc))
 }
 
-fn intersect_pos_len(dom: &IntDomain) -> Option<IntDomain> {
+fn intersect_pos_len(dom: &IntDomain) -> Result<Option<IntDomain>, TypeRefusal> {
     let ge1 = IntDomain::reduce(
         Interval::closed(Bound::Finite(Int::one()), Bound::PosInf),
         Congruence::top(),
         None,
     )
     .unwrap_or_else(IntDomain::top);
-    dom.meet(&ge1, DEFAULT_CRT_MAX_BITS).ok().flatten()
+    Ok(dom.meet(&ge1, DEFAULT_CRT_MAX_BITS)?)
 }
 
 /// Schedules emptiness checks for a `Set(T)` clause.
@@ -217,11 +241,29 @@ pub(crate) fn schedule_set_clause(
         out.push(coll_covered_goal(&pos_elems, &neg_elems));
         return true;
     }
+    let mut int_entries: Vec<(Bound, Bound, usize)> = Vec::new();
+    let mut has_general_neg = false;
+    for (idx, &f) in neg_elems.iter().enumerate() {
+        if let Some((lo, hi)) = pure_int_bounds(arena, f) {
+            int_entries.push((lo, hi, idx));
+        } else {
+            has_general_neg = true;
+        }
+    }
+    let int_index = PureIntCoverIndex::new(int_entries);
     for &p in pos_disj {
         if neg_set.contains(&p) {
             continue;
         }
         if let Some(TypeNode::Set(elem)) = arena.get(p) {
+            if let Some((lo, hi)) = pure_int_bounds(arena, *elem) {
+                if int_index.any_covering(&lo, &hi) {
+                    continue;
+                }
+                if !has_general_neg {
+                    return false;
+                }
+            }
             out.push(coll_covered_goal(&[*elem], &neg_elems));
         }
     }
@@ -333,5 +375,106 @@ fn coll_covered_goal(pos_elems: &[TypeId], neg_elems: &[TypeId]) -> EmptyGoal {
     EmptyGoal::Any {
         pending,
         memo: None,
+    }
+}
+
+/// Extracts inclusive `(lo, hi)` bounds for a pure contiguous integer interval
+/// (`congruence().is_top() && finite_set().is_none()`).
+pub(crate) fn pure_int_bounds(arena: &TypeArena, ty: TypeId) -> Option<(Bound, Bound)> {
+    let Some(TypeNode::Int(dom)) = arena.get(ty) else {
+        return None;
+    };
+    if !dom.congruence().is_top() || dom.finite_set().is_some() {
+        return None;
+    }
+    match dom.interval() {
+        Interval::Empty => None,
+        Interval::Range { lo, hi } => Some((lo.clone(), hi.clone())),
+    }
+}
+
+/// Static max-`hi` segment tree indexing pure integer intervals `(lo, hi, idx)`
+/// sorted by `lo` so covering-interval queries run in `O(log N + k log N)`.
+pub(crate) struct PureIntCoverIndex {
+    entries: Vec<(Bound, Bound, usize)>,
+    size: usize,
+    max_hi: Vec<Bound>,
+}
+
+impl PureIntCoverIndex {
+    pub(crate) fn new(mut entries: Vec<(Bound, Bound, usize)>) -> Self {
+        if entries.is_empty() {
+            return Self {
+                entries,
+                size: 0,
+                max_hi: Vec::new(),
+            };
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let size = entries.len().next_power_of_two();
+        let mut max_hi = vec![Bound::NegInf; 2 * size];
+        for (i, e) in entries.iter().enumerate() {
+            max_hi[size + i] = e.1.clone();
+        }
+        for i in (1..size).rev() {
+            let (l, r) = (&max_hi[2 * i], &max_hi[2 * i + 1]);
+            max_hi[i] = if l >= r { l.clone() } else { r.clone() };
+        }
+        Self {
+            entries,
+            size,
+            max_hi,
+        }
+    }
+
+    pub(crate) fn any_covering(&self, lo: &Bound, hi: &Bound) -> bool {
+        if self.size == 0 {
+            return false;
+        }
+        let upper = self.entries.partition_point(|e| e.0 <= *lo);
+        if upper == 0 {
+            return false;
+        }
+        let mut stack = vec![(1usize, 0usize, self.size)];
+        while let Some((node, l, r)) = stack.pop() {
+            if l >= upper || self.max_hi[node] < *hi {
+                continue;
+            }
+            if r - l == 1 {
+                return true;
+            }
+            let mid = (l + r) / 2;
+            if mid < upper {
+                stack.push((2 * node + 1, mid, r));
+            }
+            stack.push((2 * node, l, mid));
+        }
+        false
+    }
+
+    pub(crate) fn collect_covering(&self, lo: &Bound, hi: &Bound, out: &mut Vec<usize>) {
+        out.clear();
+        if self.size == 0 {
+            return;
+        }
+        let upper = self.entries.partition_point(|e| e.0 <= *lo);
+        if upper == 0 {
+            return;
+        }
+        let mut stack = vec![(1usize, 0usize, self.size)];
+        while let Some((node, l, r)) = stack.pop() {
+            if l >= upper || self.max_hi[node] < *hi {
+                continue;
+            }
+            if r - l == 1 {
+                out.push(self.entries[l].2);
+                continue;
+            }
+            let mid = (l + r) / 2;
+            if mid < upper {
+                stack.push((2 * node + 1, mid, r));
+            }
+            stack.push((2 * node, l, mid));
+        }
     }
 }

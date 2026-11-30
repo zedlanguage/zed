@@ -1,11 +1,14 @@
 //! Typed errors and deterministic structural refusals for set-theoretic types.
 //!
-//! Whenever a type query falls outside the provably exact `O(n log n)` tractable
-//! fragment (such as multi-way compound CNF-to-DNF cross-products, coupled
-//! multi-box tuple covers, partially overlapping arrow intersections, or
-//! non-dividing coprime congruence covers), [`TypeRefusal`] is returned with a
-//! plain-English explanation and actionable repair hint rather than timing out
-//! or silently returning an unsound verdict.
+//! Emptiness and subtyping are sound and polynomial (`design/04-01 §2.3.2`):
+//! exact over scalars, atoms, tuples, records, and single-clause arrows,
+//! conservatively checking single-negative (and length-partitioned array)
+//! collection covers so unproven disjunctions remain inhabited rather than
+//! unsoundly empty. Whenever a query falls outside the `O(n log n)` tractable
+//! fragment (multi-way compound CNF-to-DNF cross-products, coupled multi-box
+//! tuple covers, partially overlapping arrow intersections, or non-dividing
+//! coprime congruence covers), [`TypeRefusal`] is returned with a plain-English
+//! explanation and actionable repair hint.
 
 use thiserror::Error;
 use zed_domains::{DomainRefusal, RefusalKind};

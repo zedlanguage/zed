@@ -9,7 +9,7 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
-use zed_types::{TypeId, is_empty, is_subtype};
+use zed_types::{FloatDomain, TypeId, is_empty, is_subtype};
 
 use crate::env::TypeEnv;
 use crate::narrow_arith::{
@@ -61,7 +61,7 @@ pub fn narrow_condition(
                 let effective_pos = pol ^ *negated;
                 narrow_is_test(env, ast, resolved, interner, *target, *ty, effective_pos);
             }
-            Expr::Name(_) => narrow_bool_var(env, resolved, expr_id, pol),
+            Expr::Name(_) => narrow_bool_var(env, ast, resolved, expr_id, pol),
             Expr::Binary { op, lhs, rhs } => {
                 if let Some(cmp) = binop_to_cmp(*op, pol) {
                     let ctx = NarrowCtx {
@@ -86,7 +86,7 @@ fn narrow_is_test(
     ast_ty: zed_syntax::ast::TypeId,
     positive: bool,
 ) {
-    let Some(def_id) = resolve_single_var(resolved, target_expr) else {
+    let Some(def_id) = resolve_single_var(ast, resolved, target_expr) else {
         return;
     };
     let Some(cur_ty) = env.effective_type(def_id) else {
@@ -101,8 +101,14 @@ fn narrow_is_test(
     apply_narrowed_type(env, def_id, narrowed);
 }
 
-fn narrow_bool_var(env: &mut TypeEnv, resolved: &ResolvedUnit, expr_id: ExprId, val: bool) {
-    let Some(def_id) = resolve_single_var(resolved, expr_id) else {
+fn narrow_bool_var(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    expr_id: ExprId,
+    val: bool,
+) {
+    let Some(def_id) = resolve_single_var(ast, resolved, expr_id) else {
         return;
     };
     narrow_bool_def(env, def_id, val, true);
@@ -131,9 +137,15 @@ fn try_narrow_bool_cmp(
     if !matches!(cmp, CmpOp::Eq | CmpOp::Ne) {
         return false;
     }
-    let target = match (resolve_single_var(ctx.resolved, lhs), ctx.ast.expr(rhs)) {
+    let target = match (
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
+        ctx.ast.expr(rhs),
+    ) {
         (Some(def_id), Some(Expr::Bool(b))) => Some((def_id, *b)),
-        _ => match (ctx.ast.expr(lhs), resolve_single_var(ctx.resolved, rhs)) {
+        _ => match (
+            ctx.ast.expr(lhs),
+            resolve_single_var(ctx.ast, ctx.resolved, rhs),
+        ) {
             (Some(Expr::Bool(b)), Some(def_id)) => Some((def_id, *b)),
             _ => None,
         },
@@ -155,7 +167,7 @@ fn narrow_comparison(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: Exp
 
     // 1. Direct `x cmp const` or `const cmp x`.
     if let (Some(def_id), Some(c)) = (
-        resolve_single_var(ctx.resolved, lhs),
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
         eval_const_int(ctx.ast, ctx.interner, rhs),
     ) {
         apply_var_cmp_const(env, def_id, cmp, c);
@@ -163,7 +175,7 @@ fn narrow_comparison(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: Exp
     }
     if let (Some(c), Some(def_id)) = (
         eval_const_int(ctx.ast, ctx.interner, lhs),
-        resolve_single_var(ctx.resolved, rhs),
+        resolve_single_var(ctx.ast, ctx.resolved, rhs),
     ) {
         apply_var_cmp_const(env, def_id, flip_cmp(cmp), c);
         return;
@@ -206,8 +218,8 @@ fn narrow_comparison(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: Exp
 
     // 4. Two-variable comparison `x cmp y`.
     if let (Some(x_def), Some(y_def)) = (
-        resolve_single_var(ctx.resolved, lhs),
-        resolve_single_var(ctx.resolved, rhs),
+        resolve_single_var(ctx.ast, ctx.resolved, lhs),
+        resolve_single_var(ctx.ast, ctx.resolved, rhs),
     ) {
         let g = Guard::VarCmpVar {
             x: VarId(0),
@@ -279,6 +291,17 @@ pub(crate) fn apply_guard_1(env: &mut TypeEnv, def_id: DefId, guard: &Guard) {
 
 pub(crate) fn apply_two_var_guard(env: &mut TypeEnv, x_def: DefId, y_def: DefId, guard: Guard) {
     if x_def == y_def {
+        if let Guard::VarCmpVar { op, .. } = guard {
+            apply_guard_1(
+                env,
+                x_def,
+                &Guard::VarCmpVar {
+                    x: VarId(0),
+                    op,
+                    y: VarId(0),
+                },
+            );
+        }
         return;
     }
     let dx = env.scalar_domain(x_def);
@@ -305,13 +328,19 @@ fn merge_narrowed_domain(env: &mut TypeEnv, def_id: DefId, dom: ScalarDomain) {
     let Some(cur_ty) = env.effective_type(def_id) else {
         return;
     };
-    if !is_subtype(&env.arena, cur_ty, env.arena.int_ty).unwrap_or(false) {
-        return;
-    }
-    let ScalarDomain::Int(int_dom) = dom else {
-        return;
+    let dom_ty = match dom {
+        ScalarDomain::Int(int_dom) => {
+            if !is_subtype(&env.arena, cur_ty, env.arena.int_ty).unwrap_or(false) {
+                return;
+            }
+            env.arena.int_domain(int_dom)
+        }
+        ScalarDomain::Float64(iv) => env.arena.float(FloatDomain::F64(iv)),
+        ScalarDomain::Float32(iv) => env.arena.float(FloatDomain::F32(iv)),
+        ScalarDomain::Float16(iv) => env.arena.float(FloatDomain::F16(iv)),
+        ScalarDomain::Bf16(iv) => env.arena.float(FloatDomain::Bf16(iv)),
+        _ => return,
     };
-    let dom_ty = env.arena.int_domain(int_dom);
     let narrowed = env.arena.inter([cur_ty, dom_ty]);
     apply_narrowed_type(env, def_id, narrowed);
 }
@@ -326,7 +355,14 @@ fn apply_narrowed_type(env: &mut TypeEnv, def_id: DefId, narrowed: TypeId) {
     }
 }
 
-pub(crate) fn resolve_single_var(resolved: &ResolvedUnit, expr_id: ExprId) -> Option<DefId> {
+pub(crate) fn resolve_single_var(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    expr_id: ExprId,
+) -> Option<DefId> {
+    if !matches!(ast.expr(expr_id), Some(Expr::Name(_))) {
+        return None;
+    }
     match resolved.expr_resolution(expr_id) {
         Some(Resolution::Single(def_id)) => Some(*def_id),
         _ => None,

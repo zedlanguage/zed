@@ -428,7 +428,7 @@ run_rich(cap: int) -> int = {
     f = (x: int = cap) -> x + 1;
     m1 = 10.mix(2, b: 5);
     m2 = 10.mix(b: 5);
-    n1 = may_nested(true) else #outer(#inner(v)) -> v;
+    n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
     n2 = (10 div 0) else 3 else 4;
     f(cap) + m1 + m2 + n1 + n2
 };

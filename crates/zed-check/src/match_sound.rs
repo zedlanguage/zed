@@ -16,7 +16,6 @@ use zed_types::{
 use crate::diag::undiscriminated_pat_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
-use crate::lit::parse_float_lexeme;
 use crate::match_pat::LoweredArmPat;
 use crate::match_sound_rec::{check_record_node, lowered_record_struct_ty, try_fast_record_arm};
 
@@ -152,9 +151,7 @@ fn check_pat_node(
             }
         }
         Pat::Range { .. } => check_range_node(env, inputs, pid, cur_ty),
-        Pat::Tuple(items) if items.is_empty() => {
-            check_scalar_lit_guard(env, inputs, pid, pat, cur_ty)
-        }
+        Pat::Tuple(items) if items.is_empty() => check_scalar_lit_guard(env, pid, pat, cur_ty),
         Pat::Tuple(items) => {
             check_tuple_node(env, inputs, pats, lowered, pid, items, cur_ty, work);
         }
@@ -167,7 +164,7 @@ fn check_pat_node(
                 env, inputs, pats, lowered, pid, fields, struct_ty, cur_ty, work,
             );
         }
-        lit => check_scalar_lit_guard(env, inputs, pid, lit, cur_ty),
+        lit => check_scalar_lit_guard(env, pid, lit, cur_ty),
     }
 }
 
@@ -190,32 +187,16 @@ fn check_range_node(env: &mut TypeEnv, inputs: &CheckInputs<'_>, pid: PatId, cur
     }
 }
 
-fn check_scalar_lit_guard(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    pid: PatId,
-    pat: &Pat,
-    cur_ty: TypeId,
-) {
-    let carrier = match pat {
-        Pat::Tuple(items) if items.is_empty() => Carrier::Unit,
-        Pat::Bool(_) => Carrier::Bool,
-        Pat::Int { .. } => Carrier::Int,
-        Pat::Rat { .. } => Carrier::Rat,
-        Pat::String(_) => Carrier::Utf8String,
-        Pat::Float { neg, text } => inputs
-            .interner
-            .resolve(*text)
-            .and_then(|s| parse_float_lexeme(s, *neg))
-            .map_or(Carrier::F64, |(_, k)| k.carrier()),
-        _ => return,
-    };
+fn check_scalar_lit_guard(env: &mut TypeEnv, pid: PatId, pat: &Pat, cur_ty: TypeId) {
+    let is_scalar = matches!(
+        pat,
+        Pat::Bool(_) | Pat::Int { .. } | Pat::Rat { .. } | Pat::String(_) | Pat::Float { .. }
+    ) || matches!(pat, Pat::Tuple(items) if items.is_empty());
+    if !is_scalar {
+        return;
+    }
     let carriers = env.arena.carriers(cur_ty);
-    let allowed = carrier.mask().union(Carrier::Atom.mask());
-    if carriers.contains(carrier)
-        && carriers.contains(Carrier::Atom)
-        && carriers.diff(allowed).is_empty()
-    {
+    if carriers.contains(Carrier::Atom) {
         env.pat_guard_plans.insert(pid, PatGuardPlan::not_atom());
     }
 }
