@@ -1,0 +1,424 @@
+//! Thin C-ABI runtime shims for tuples, arrays, slicing, and length queries
+//! over [`zed_rt::RtContext`].
+
+use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
+
+use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_RAT_TAG};
+
+pub(crate) fn or_alloc_failed(res: Result<Word, RtError>) -> Word {
+    or_atom(res, builtin_atom::ALLOC_FAILED)
+}
+
+pub(crate) fn or_atom(res: Result<Word, RtError>, fallback: u32) -> Word {
+    match res {
+        Ok(w) => w,
+        Err(_) => Word::atom(fallback),
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "converting non-null C-ABI *mut RtContext into exclusive &mut RtContext for call duration"
+)]
+pub(crate) unsafe fn ctx_mut<'a>(ctx: *mut RtContext) -> Option<&'a mut RtContext> {
+    // SAFETY: JIT caller passes a valid exclusively-borrowed `RtContext` pointer.
+    unsafe { ctx.as_mut() }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "converting non-null C-ABI *const RtContext into shared &RtContext for call duration"
+)]
+pub(crate) unsafe fn ctx_ref<'a>(ctx: *const RtContext) -> Option<&'a RtContext> {
+    // SAFETY: JIT caller passes a valid live `RtContext` pointer.
+    unsafe { ctx.as_ref() }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "converting aligned non-null C-ABI *const AtomTable into &AtomTable"
+)]
+pub(crate) unsafe fn atoms_ref<'a>(atoms: *const AtomTable) -> &'a AtomTable {
+    if atoms.is_null() || !atoms.is_aligned() {
+        return &DEFAULT_ATOMS;
+    }
+    // SAFETY: Verified non-null and aligned to `align_of::<AtomTable>()`; JIT pins
+    // `Box<AtomTable>` and AOT emits 4-byte-aligned `zed_atoms_table` in `.rodata`.
+    unsafe { &*atoms }
+}
+
+static DEFAULT_ATOMS: AtomTable = AtomTable {
+    div_by_zero: builtin_atom::DIV_BY_ZERO,
+    int_overflow: builtin_atom::INT_OVERFLOW,
+    out_of_bounds: builtin_atom::OUT_OF_BOUNDS,
+    invalid: builtin_atom::TYPE_MISMATCH,
+    stack_overflow: builtin_atom::STACK_OVERFLOW,
+    type_mismatch: builtin_atom::TYPE_MISMATCH,
+    arity_mismatch: builtin_atom::ARITY_MISMATCH,
+    alloc_failed: builtin_atom::ALLOC_FAILED,
+    errs: builtin_atom::TYPE_MISMATCH,
+    stderr_port: u32::MAX,
+};
+
+#[expect(
+    unsafe_code,
+    reason = "borrowing C-ABI (ptr, len) slice argument after null, alignment, and size checks"
+)]
+pub(crate) unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    let bytes = len.checked_mul(std::mem::size_of::<T>())?;
+    if ptr.is_null() || !ptr.is_aligned() || bytes > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: Caller passed a non-null aligned pointer to `len` initialized `T` values.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Returns `Some(atom_id)` when `word` is a user/failure atom (excluding internal
+/// `Rat` and `Bytes` runtime encodings), or `None` otherwise.
+#[must_use]
+pub fn user_atom_id_of(ctx: &RtContext, word: Word) -> Option<u32> {
+    if let Some(id) = word.as_atom() {
+        return Some(id);
+    }
+    if let Ok((id, _)) = ctx.heap.atom_payload_parts(word)
+        && id != INTERNAL_RAT_TAG
+        && id != INTERNAL_BYTES_TAG
+    {
+        return Some(id);
+    }
+    None
+}
+
+pub(crate) fn release_items(ctx: &mut RtContext, items: &[Word]) {
+    for &w in items {
+        let _ = ctx.heap.dec_rc(w);
+    }
+}
+
+/// Allocates a tuple consuming owned references in `items[0..len]`.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move tuple allocation")]
+pub(crate) unsafe extern "C" fn zed_jit_tuple_new_owned(
+    ctx: *mut RtContext,
+    ptr: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` word buffer.
+    let (Some(c), Some(items)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let out = or_alloc_failed(c.heap.alloc_tuple(items));
+    release_items(c, items);
+    out
+}
+
+/// Reuses `old` in place via Perceus for a tuple of matching arity when unique,
+/// consuming `old` and owned `items[0..len]`.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus tuple reuse")]
+pub(crate) unsafe extern "C" fn zed_jit_tuple_reuse_owned(
+    ctx: *mut RtContext,
+    old_tag: u64,
+    old_payload: u64,
+    ptr: *const Word,
+    len: usize,
+) -> Word {
+    let old = Word {
+        tag: old_tag,
+        payload: old_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` word buffer.
+    let (Some(c), Some(items)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let can_inplace = !items.is_empty()
+        && c.heap.is_unique(old)
+        && c.heap
+            .tuple_items(old)
+            .is_ok_and(|s| s.len() == items.len());
+    let out = if can_inplace {
+        reuse_slots_inplace(c, old, items, true)
+    } else {
+        let fresh = or_alloc_failed(c.heap.alloc_tuple(items));
+        let _ = c.heap.dec_rc(old);
+        fresh
+    };
+    release_items(c, items);
+    out
+}
+
+fn reuse_slots_inplace(c: &mut RtContext, old: Word, items: &[Word], is_tuple: bool) -> Word {
+    let mut cur = old;
+    for (idx, &val) in items.iter().enumerate() {
+        let next = if is_tuple {
+            c.heap.tuple_set_or_reuse(cur, idx, val)
+        } else {
+            c.heap.array_set_or_reuse(cur, idx, val)
+        };
+        if let Ok(w) = next {
+            cur = w;
+        } else {
+            let _ = c.heap.dec_rc(cur);
+            return Word::atom(builtin_atom::ALLOC_FAILED);
+        }
+    }
+    cur
+}
+
+/// Projects tuple element `idx` and retains the returned word as an owned reference.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for retained tuple projection")]
+pub(crate) unsafe extern "C" fn zed_jit_tuple_get_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    w_tag: u64,
+    w_payload: u64,
+    idx: usize,
+) -> Word {
+    let word = Word {
+        tag: w_tag,
+        payload: w_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, word).is_some() {
+        let _ = c.heap.inc_rc(word);
+        return word;
+    }
+    match c.heap.tuple_get(word, idx) {
+        Ok(elem) => {
+            let _ = c.heap.inc_rc(elem);
+            elem
+        }
+        Err(_) => Word::atom(at.out_of_bounds),
+    }
+}
+
+/// Allocates a flat array consuming owned references in `items[0..len]`.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move array allocation")]
+pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
+    ctx: *mut RtContext,
+    ptr: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` word buffer.
+    let (Some(c), Some(items)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let out = or_alloc_failed(c.heap.alloc_array(items));
+    release_items(c, items);
+    out
+}
+
+/// Reuses `old` in place via Perceus for an array of matching length when unique.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus array reuse")]
+pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
+    ctx: *mut RtContext,
+    old_tag: u64,
+    old_payload: u64,
+    ptr: *const Word,
+    len: usize,
+) -> Word {
+    let old = Word {
+        tag: old_tag,
+        payload: old_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` word buffer.
+    let (Some(c), Some(items)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let can_inplace = !items.is_empty()
+        && c.heap.is_unique(old)
+        && c.heap
+            .array_items(old)
+            .is_ok_and(|s| s.len() == items.len());
+    let out = if can_inplace {
+        reuse_slots_inplace(c, old, items, false)
+    } else {
+        let fresh = or_alloc_failed(c.heap.alloc_array(items));
+        let _ = c.heap.dec_rc(old);
+        fresh
+    };
+    release_items(c, items);
+    out
+}
+
+/// Indexes an array or tuple by a [`Word`] integer index and retains the result.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT shim for retained array/tuple indexing"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    c_tag: u64,
+    c_payload: u64,
+    i_tag: u64,
+    i_payload: u64,
+) -> Word {
+    let coll = Word {
+        tag: c_tag,
+        payload: c_payload,
+    };
+    let index = Word {
+        tag: i_tag,
+        payload: i_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, coll).is_some() {
+        let _ = c.heap.inc_rc(coll);
+        return coll;
+    }
+    if user_atom_id_of(c, index).is_some() {
+        let _ = c.heap.inc_rc(index);
+        return index;
+    }
+    let Some(idx) = index.as_int().and_then(|n| usize::try_from(n).ok()) else {
+        return Word::atom(at.out_of_bounds);
+    };
+    let elem = c
+        .heap
+        .array_get(coll, idx)
+        .or_else(|_| c.heap.tuple_get(coll, idx));
+    match elem {
+        Ok(w) => {
+            let _ = c.heap.inc_rc(w);
+            w
+        }
+        Err(_) => Word::atom(at.out_of_bounds),
+    }
+}
+
+/// Fast-path array indexing when `proof-opts` proved `arr` is an `ArrayMake`
+/// and `idx` is an unboxed `i64` strictly within `0..len`.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT fast-path shim for proof-elided array indexing"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
+    ctx: *mut RtContext,
+    a_tag: u64,
+    a_payload: u64,
+    idx: i64,
+) -> Word {
+    let arr = Word {
+        tag: a_tag,
+        payload: a_payload,
+    };
+    // SAFETY: JIT caller provides valid live `ctx`.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let Ok(elem) = c.heap.array_get(arr, idx as usize) else {
+        return Word::atom(builtin_atom::OUT_OF_BOUNDS);
+    };
+    let _ = c.heap.inc_rc(elem);
+    elem
+}
+
+/// Slices an array `arr[start..end]`, returning an owned new array or `#outOfBounds`.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for array slicing")]
+pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    a_tag: u64,
+    a_payload: u64,
+    s_tag: u64,
+    s_payload: u64,
+    e_tag: u64,
+    e_payload: u64,
+) -> Word {
+    let arr = Word {
+        tag: a_tag,
+        payload: a_payload,
+    };
+    let start = Word {
+        tag: s_tag,
+        payload: s_payload,
+    };
+    let end = Word {
+        tag: e_tag,
+        payload: e_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    for &w in &[arr, start, end] {
+        if user_atom_id_of(c, w).is_some() {
+            let _ = c.heap.inc_rc(w);
+            return w;
+        }
+    }
+    let (Some(s), Some(e)) = (
+        start.as_int().and_then(|v| usize::try_from(v).ok()),
+        end.as_int().and_then(|v| usize::try_from(v).ok()),
+    ) else {
+        return Word::atom(at.out_of_bounds);
+    };
+    c.heap
+        .array_slice(arr, s, e)
+        .unwrap_or_else(|_| Word::atom(at.out_of_bounds))
+}
+
+/// Returns the length of an array, tuple, UTF-8 string (in chars), or bytes buffer.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT shim for polymorphic collection/string length"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_len(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    w_tag: u64,
+    w_payload: u64,
+) -> Word {
+    let word = Word {
+        tag: w_tag,
+        payload: w_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, word).is_some() {
+        let _ = c.heap.inc_rc(word);
+        return word;
+    }
+    let Ok(hdr) = c.heap.header(word) else {
+        return Word::atom(at.type_mismatch);
+    };
+    let n: Option<i64> = match hdr.tag {
+        ObjTag::Array => c
+            .heap
+            .array_items(word)
+            .ok()
+            .and_then(|s| i64::try_from(s.len()).ok()),
+        ObjTag::Tuple => c
+            .heap
+            .tuple_items(word)
+            .ok()
+            .and_then(|s| i64::try_from(s.len()).ok()),
+        ObjTag::RopeLeaf | ObjTag::RopeConcat => c
+            .heap
+            .rope_char_len(word)
+            .ok()
+            .and_then(|v| i64::try_from(v).ok()),
+        ObjTag::AtomPayload if hdr.len == INTERNAL_BYTES_TAG => c
+            .heap
+            .atom_payload_parts(word)
+            .ok()
+            .and_then(|(_, inner)| c.heap.array_items(inner).ok())
+            .and_then(|s| i64::try_from(s.len()).ok()),
+        _ => None,
+    };
+    n.map_or_else(|| Word::atom(at.type_mismatch), Word::int)
+}

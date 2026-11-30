@@ -1,6 +1,6 @@
 [package]
 name = "zed-stage"
-description = "Partial evaluation (mix), binding-time analysis, and deterministic staging admission"
+description = "Interleaved check/PE compilation DAG, zero-duplication barrier scheduler, and R1 partial evaluation"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -9,7 +9,22 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+zed-span.workspace = true
+zed-intern.workspace = true
+zed-hash.workspace = true
+zed-num.workspace = true
+zed-diag.workspace = true
+zed-ds.workspace = true
+zed-syntax.workspace = true
+zed-kernel.workspace = true
+zed-domains.workspace = true
 zed-zir.workspace = true
+zed-types.workspace = true
+zed-resolve = { path = "../zed-resolve" }
+zed-check = { path = "../zed-check" }
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

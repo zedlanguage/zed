@@ -1,0 +1,134 @@
+//! Complete iterative AST expression, statement, and declaration walker for
+//! dependency discovery and transitive purity analysis (`zed-stage`).
+
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
+
+/// Unwraps outer `Decl::Annotated` wrappers to reach the inner declaration.
+#[must_use]
+pub(crate) fn unwrap_decl_id(ast: &AstArena, mut id: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
+        id = *decl;
+    }
+    id
+}
+
+/// Pushes every direct child [`ExprId`] of `eid` onto `stack`, covering every
+/// AST `Expr`, `Stmt`, and nested `Decl` form iteratively.
+pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
+    use Expr as E;
+    let Some(expr) = ast.expr(eid) else { return };
+    match expr {
+        E::Unary { operand: e, .. }
+        | E::Is { expr: e, .. }
+        | E::Field { receiver: e, .. }
+        | E::SafeField { receiver: e, .. }
+        | E::ReadFacet { receiver: e, .. } => s.push(*e),
+        E::Binary { lhs: a, rhs: b, .. }
+        | E::InfixCall { lhs: a, rhs: b, .. }
+        | E::Index {
+            receiver: a,
+            index: b,
+        } => s.extend([*a, *b]),
+        E::Range { start, end, .. } => s.extend([*start].into_iter().chain(*end)),
+        E::Call { callee: c, args }
+        | E::MethodCall {
+            receiver: c, args, ..
+        } => {
+            s.extend([*c].into_iter().chain(args.iter().filter_map(|a| a.value)));
+        }
+        E::Tuple(xs) | E::Array(xs) => s.extend(xs.iter().copied()),
+        E::Record(fs) => s.extend(fs.iter().filter_map(|f| f.value)),
+        E::Lambda { params, body } => {
+            s.extend(params.iter().filter_map(|p| p.default).chain([*body]));
+        }
+        E::If {
+            cond: c,
+            then_branch: t,
+            else_branch: e,
+        } => s.extend([*c, *t].into_iter().chain(*e)),
+        E::Else { expr, arms } => s.extend([*expr].into_iter().chain(arms.iter().map(|a| a.body))),
+        E::Match { scrutinee, arms } => {
+            s.push(*scrutinee);
+            for arm in arms {
+                s.extend(arm.guard.into_iter().chain([arm.body]));
+            }
+        }
+        E::With { base, updates } => {
+            s.extend([*base].into_iter().chain(updates.iter().map(|u| u.value)))
+        }
+        E::For { gens, guard, body } => {
+            s.extend(gens.iter().map(|g| g.iter).chain(*guard).chain([*body]));
+        }
+        E::Block { stmts, tail } => {
+            s.extend(*tail);
+            for &sid in stmts {
+                push_stmt_children(ast, sid, s);
+            }
+        }
+        E::Int(_)
+        | E::Rat(_)
+        | E::Float(_)
+        | E::String(_)
+        | E::Bool(_)
+        | E::Name(_)
+        | E::This
+        | E::Atom(_)
+        | E::OpFunc(_)
+        | E::Error => {}
+    }
+}
+
+fn push_stmt_children(ast: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
+    match ast.stmt(sid) {
+        Some(Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. }) => {
+            stack.push(*value);
+        }
+        Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
+        Some(Stmt::Decl(did)) => push_decl_exprs(ast, *did, stack),
+        Some(Stmt::Error) | None => {}
+    }
+}
+
+pub(crate) fn push_decl_exprs(ast: &AstArena, decl_id: DeclId, stack: &mut Vec<ExprId>) {
+    let inner = unwrap_decl_id(ast, decl_id);
+    match ast.decl(inner) {
+        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+            stack.extend(params.iter().filter_map(|p| p.default));
+            stack.push(*body);
+        }
+        Some(Decl::Bind { value, .. } | Decl::Push { value, .. } | Decl::Expr(value)) => {
+            stack.push(*value);
+        }
+        _ => {}
+    }
+}
+
+/// Collects every resolved [`DefId`] referenced anywhere inside `root`
+/// (including overload-set and UFCS candidates).
+pub(crate) fn collect_expr_def_refs(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    root: ExprId,
+    out: &mut Vec<DefId>,
+) {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        collect_resolution_defs(resolved, eid, out);
+        push_expr_children(ast, eid, &mut stack);
+    }
+}
+
+/// Appends every resolved [`DefId`] attached to expression `eid`.
+pub(crate) fn collect_resolution_defs(resolved: &ResolvedUnit, eid: ExprId, out: &mut Vec<DefId>) {
+    match resolved.expr_resolution(eid) {
+        Some(Resolution::Single(d)) => out.push(*d),
+        Some(Resolution::Overload(oid)) => {
+            if let Some(os) = resolved.overloads.get(*oid) {
+                out.extend(os.candidates.iter().copied());
+            }
+        }
+        Some(Resolution::Ufcs { candidates, .. }) => out.extend(candidates.iter().copied()),
+        _ => {}
+    }
+}

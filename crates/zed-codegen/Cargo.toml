@@ -14,14 +14,25 @@ cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-native.workspace = true
 cranelift-object.workspace = true
+gimli = { version = "0.33.0", default-features = false, features = ["read", "write"] }
+num-bigint.workspace = true
+object = { workspace = true, features = ["write"] }
 thiserror.workspace = true
+zed-ds.workspace = true
+zed-hash.workspace = true
+zed-intern.workspace = true
+zed-num.workspace = true
+zed-rt = { path = "../zed-rt" }
+zed-span.workspace = true
 zed-zir.workspace = true
 
 [dev-dependencies]
-object.workspace = true
+zed-benchkit.workspace = true
+zed-check = { path = "../zed-check" }
+zed-kernel.workspace = true
 
 # Replicates workspace lints verbatim while relaxing unsafe_code from forbid to deny
-# solely for casting finalized Cranelift JIT function pointers.
+# solely for C-ABI runtime shims and casting finalized Cranelift JIT function pointers.
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "deny"

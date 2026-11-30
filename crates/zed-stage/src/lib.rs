@@ -1,10 +1,39 @@
-//! Partial evaluation (`mix`), two-stage binding-time analysis, and deterministic admission limits.
+//! Interleaved static checking and partial-evaluation compilation DAG,
+//! zero-duplication PE-barrier scheduler, and deterministic R1 partial evaluation.
 //!
 //! Uses only the specification-defined staging limits (`W = 10^8` work units,
 //! `M = 64 MiB` memory) with zero ad-hoc hidden cutoffs.
 
+#![forbid(unsafe_code)]
+
+mod ast_walk;
+pub mod dag;
+mod dag_build;
+mod eval_ops;
+pub mod eval_r1;
+pub mod pe_barrier;
+pub mod pipeline;
+mod purity;
+pub mod residual;
+mod unit_env;
+
 use thiserror::Error;
 use zed_zir::{ZirGraph, ZirOp};
+
+pub use dag::{
+    CompileDag, CompileNode, CompileNodeId, CompileNodeKind, CycleWitness, DagAnalysis, EdgeKind,
+    NodeClass, NodeStatus,
+};
+pub use eval_r1::{
+    PeCache, PeEvalOutcome, PureFnTable, ResidualReason, const_to_kernel_value,
+    const_val_mem_bytes, eval_kernel_term_metered, eval_r1_expr, kernel_value_to_const,
+};
+pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
+pub use pipeline::{StagedUnit, compile_unit_interleaved};
+pub use residual::{
+    ResidualZir, StageSideTable, StageTag, build_residual_zir, const_to_edge_fact,
+    is_unboxed_scalar_fact,
+};
 
 /// Default work limit `W = 10^8` steps for partial evaluation.
 pub const DEFAULT_WORK_LIMIT: u64 = 100_000_000;
@@ -12,7 +41,7 @@ pub const DEFAULT_WORK_LIMIT: u64 = 100_000_000;
 /// Default memory limit `M = 64 MiB` for partial evaluation.
 pub const DEFAULT_MEM_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Explicit resource bounds governing partial evaluation (`mix`).
+/// Explicit resource bounds governing partial evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageLimits {
     /// Maximum abstract evaluation steps (`W`).
@@ -39,7 +68,7 @@ pub enum BindingTime {
     Dynamic,
 }
 
-/// Errors produced during binding-time analysis or staging.
+/// Errors produced during binding-time analysis, DAG scheduling, or residualization.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum StageError {
     /// Graph failed structural validation before staging.
@@ -51,6 +80,12 @@ pub enum StageError {
         /// Configured `W` limit.
         limit: u64,
     },
+    /// Typed-AST to ZIR elaboration failed.
+    #[error("ZIR elaboration failed: {0}")]
+    Elab(String),
+    /// Residual ZIR failed Perceus RC planning or verification.
+    #[error("residual ZIR RC verification failed: {0}")]
+    RcPlan(String),
 }
 
 /// Classifies every node in region 0 as [`BindingTime::Static`] or [`BindingTime::Dynamic`]
@@ -60,33 +95,37 @@ pub fn classify_binding_times(
     limits: StageLimits,
 ) -> Result<Vec<BindingTime>, StageError> {
     graph.validate()?;
-    let Some(root) = graph.regions.first() else {
-        return Ok(Vec::new());
-    };
-    let mut times = Vec::with_capacity(root.nodes.len());
+    let mut times = Vec::new();
     let mut steps = 0u64;
-    for node in &root.nodes {
-        steps = steps.saturating_add(1);
-        if steps > limits.work_limit {
-            return Err(StageError::WorkLimitExceeded {
-                limit: limits.work_limit,
-            });
-        }
-        let bt = match node.op {
-            ZirOp::ConstI64(_) | ZirOp::ConstBool(_) => BindingTime::Static,
-            ZirOp::AddI64 | ZirOp::SubI64 | ZirOp::MulI64 | ZirOp::MakeTuple | ZirOp::Select => {
-                if node
-                    .inputs
-                    .iter()
-                    .all(|&inp| times.get(inp.0 as usize) == Some(&BindingTime::Static))
-                {
-                    BindingTime::Static
-                } else {
-                    BindingTime::Dynamic
-                }
+    if let Some(root) = graph.regions.first() {
+        times.reserve(root.nodes.len());
+        for node in &root.nodes {
+            steps = steps.saturating_add(1);
+            if steps > limits.work_limit {
+                return Err(StageError::WorkLimitExceeded {
+                    limit: limits.work_limit,
+                });
             }
-        };
-        times.push(bt);
+            let bt = match node.op {
+                ZirOp::ConstI64(_) | ZirOp::ConstBool(_) => BindingTime::Static,
+                ZirOp::AddI64
+                | ZirOp::SubI64
+                | ZirOp::MulI64
+                | ZirOp::MakeTuple
+                | ZirOp::Select => {
+                    let all_static = node
+                        .inputs
+                        .iter()
+                        .all(|&inp| times.get(inp.0 as usize) == Some(&BindingTime::Static));
+                    if all_static {
+                        BindingTime::Static
+                    } else {
+                        BindingTime::Dynamic
+                    }
+                }
+            };
+            times.push(bt);
+        }
     }
     Ok(times)
 }
@@ -129,5 +168,10 @@ mod tests {
             classify_binding_times(&graph, tight),
             Err(StageError::WorkLimitExceeded { limit: 2 })
         );
+        let empty = ZirGraph { regions: vec![] };
+        assert!(matches!(
+            classify_binding_times(&empty, StageLimits::default()),
+            Err(StageError::InvalidZir(_))
+        ));
     }
 }

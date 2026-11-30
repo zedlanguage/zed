@@ -61,9 +61,9 @@ Current wave: Wave 4a (R1-07c Interleaved Check/PE DAG + R1-08a Cranelift JIT Ba
 | 6 | R1-06b | Done: zed-zir Perceus borrow inference and exact RC insertion/drop memory planner | L | yes | R1-04, R1-06a | `crates/zed-zir` |
 | 6 | R1-07a | Done: zed-check local bidirectional R1 type checker, occurrence narrowing, failure-atom bubbling (else #atom -> d), and verified repairs | L | yes | R1-04, R1-05 | `crates/zed-check` |
 | 7 | R1-07b | Done: zed-check R1 AST-to-ZIR elaboration and kernel oracle translation | M | yes | R1-06b, R1-07a | `crates/zed-check` |
-| 8 | R1-07c | Active [audit-types]: Interleaved Check/PE compilation DAG foundation: barrier-aware zed-check cone entry points, zed-stage CompileDag scheduler, and R1 pure constant/call PE | M | yes | R1-07b | `crates/zed-check`, `crates/zed-stage` |
-| 8 | R1-08a | Active [audit-backend-build]: zed-codegen SSA Cranelift JIT backend lowering typed ZIR functions and closures to native machine code | L | yes | R1-03b, R1-07b | `crates/zed-codegen` |
-| 9 | R1-08b | zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-08a | `crates/zed-codegen` |
+| 8 | R1-07c | Done: Interleaved Check/PE compilation DAG foundation: barrier-aware zed-check cone entry points, zed-stage CompileDag scheduler, and R1 pure constant/call PE | M | yes | R1-07b | `crates/zed-check`, `crates/zed-stage` |
+| 8 | R1-08a | Done: zed-codegen SSA Cranelift JIT backend lowering typed ZIR functions and closures to native machine code | L | yes | R1-03b, R1-07b | `crates/zed-codegen` |
+| 9 | R1-08b | Done: zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-08a | `crates/zed-codegen` |
 | 10 | R1-09 | End-to-end R1 milestone: DAG-driven zedc run/build/fmt/test/replay with permanent differential oracle (JIT == AOT == kernel) and scaling checks | M | no | R1-07c, R1-08b | `crates/zed-driver`, `crates/zedc` |
 | 11 | R2-01 | R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
 | 11 | R2-03 | R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver` |
@@ -210,18 +210,18 @@ Current wave: Wave 4a (R1-07c Interleaved Check/PE DAG + R1-08a Cranelift JIT Ba
 | R1-07b | lower-closure | Done: Minimal free-variable closure conversion holding per-object refcounts (no full-env capture) | lower-expr | `crates/zed-check/src/elab/lower_closure.rs` |
 | R1-07b | kernel-bridge | Done: Direct typed AST to zed-kernel TermArena oracle translator | none | `crates/zed-check/src/elab/kernel_bridge.rs`, `crates/zed-check/src/elab/kernel_bridge_ops.rs` |
 | R1-07b | elab-check | Done: Elaboration structural validation and parity harness | lower-closure, kernel-bridge | `crates/zed-check/src/elab/verify.rs`, `crates/zed-check/src/elab/mod.rs` |
-| R1-07c | cone-check | Active [audit-types]: Barrier-aware zed-check incremental cone entry points and GuardSelect narrowing skipping PE-blocked nodes | none | `crates/zed-check/src/cone.rs` |
-| R1-07c | compile-dag | Fact-level interleaved Check/PE CompileDag, zero-duplication pe_dirty barrier, and Tarjan SCC stratification | cone-check | `crates/zed-stage/src/dag.rs`, `crates/zed-stage/src/pe_barrier.rs` |
-| R1-07c | r1-pe-eval | Pure R1 constant and checked-call PE via zed-kernel with StageLimits(W, M) and zero-duplication assertions | compile-dag | `crates/zed-stage/src/eval_r1.rs` |
-| R1-08a | abi-map | Active [audit-backend-build]: Zed 16-byte Word and zed_rt_* runtime symbol declarations | none | `crates/zed-codegen/src/abi_map.rs` |
-| R1-08a | ssa-lower | Active [audit-backend-build]: RVSDG ZIR region-to-Cranelift SSA CFG translator | abi-map | `crates/zed-codegen/src/ssa_lower.rs` |
-| R1-08a | closure-gen | Closure environment packing and indirect call codegen | ssa-lower | `crates/zed-codegen/src/closure_gen.rs` |
-| R1-08a | proof-opts | Proof-driven lowering optimizations using EdgeFact unboxed scalars, trap elision, Perceus reuse, and pure DCE | ssa-lower | `crates/zed-codegen/src/proof_opts.rs` |
-| R1-08a | jit-module | Cranelift JITModule compilation and entrypoint execution | closure-gen, proof-opts | `crates/zed-codegen/src/jit.rs` |
-| R1-08b | obj-emit | Cranelift ObjectModule ELF relocatable emission | none | `crates/zed-codegen/src/obj_emit.rs` |
-| R1-08b | dwarf5 | SourceMap span to DWARF5 line-program debug info | obj-emit | `crates/zed-codegen/src/dwarf5.rs` |
-| R1-08b | rt-archive | Static libzed_rt.a bundling and entry shim generation | obj-emit | `crates/zed-codegen/src/rt_archive.rs` |
-| R1-08b | lld-link | Standalone <1 MB native binary linking via LLD | dwarf5, rt-archive | `crates/zed-codegen/src/lld_link.rs` |
+| R1-07c | cone-check | Done: Barrier-aware zed-check incremental cone entry points and GuardSelect narrowing skipping PE-blocked nodes | none | `crates/zed-check/src/cone.rs` |
+| R1-07c | compile-dag | Done: Fact-level interleaved Check/PE CompileDag, zero-duplication pe_dirty barrier, and Tarjan SCC stratification | cone-check | `crates/zed-stage/src/dag.rs`, `crates/zed-stage/src/dag_build.rs`, `crates/zed-stage/src/pe_barrier.rs` |
+| R1-07c | r1-pe-eval | Done: Pure R1 constant and checked-call PE via zed-kernel with StageLimits(W, M) and zero-duplication assertions | compile-dag | `crates/zed-stage/src/eval_r1.rs`, `crates/zed-stage/src/pipeline.rs`, `crates/zed-stage/src/residual.rs` |
+| R1-08a | abi-map | Done: Zed 16-byte Word and zed_rt_* runtime symbol declarations | none | `crates/zed-codegen/src/abi_map.rs`, `crates/zed-codegen/src/rt_symbols.rs`, `crates/zed-codegen/src/rt_shims.rs` |
+| R1-08a | ssa-lower | Done: RVSDG ZIR region-to-Cranelift SSA CFG translator | abi-map | `crates/zed-codegen/src/ssa_lower.rs`, `crates/zed-codegen/src/ssa_entry.rs`, `crates/zed-codegen/src/ssa_ctrl.rs`, `crates/zed-codegen/src/ssa_prim.rs` |
+| R1-08a | closure-gen | Done: Closure environment packing and indirect call codegen | ssa-lower | `crates/zed-codegen/src/closure_gen.rs` |
+| R1-08a | proof-opts | Done: Proof-driven lowering optimizations using EdgeFact unboxed scalars, trap elision, Perceus reuse, and pure DCE | ssa-lower | `crates/zed-codegen/src/proof_opts.rs`, `crates/zed-codegen/src/proof_fold.rs` |
+| R1-08a | jit-module | Done: Cranelift JITModule compilation and entrypoint execution | closure-gen, proof-opts | `crates/zed-codegen/src/jit.rs` |
+| R1-08b | obj-emit | Done: Cranelift ObjectModule ELF relocatable emission | none | `crates/zed-codegen/src/obj_emit.rs` |
+| R1-08b | dwarf5 | Done: SourceMap span to DWARF5 line-program debug info | obj-emit | `crates/zed-codegen/src/dwarf5.rs` |
+| R1-08b | rt-archive | Done: Static libzed_rt.a bundling and entry shim generation | obj-emit | `crates/zed-codegen/src/rt_archive.rs` |
+| R1-08b | lld-link | Done: Standalone <1 MB native binary linking via LLD | dwarf5, rt-archive | `crates/zed-codegen/src/lld_link.rs` |
 | R1-09 | pipeline | End-to-end interleaved DAG compile pipeline (parse -> resolve -> CompileDag(check <-> PE) -> ZIR -> codegen) | none | `crates/zed-driver/src/pipeline.rs` |
 | R1-09 | cli | zedc run, build, fmt, test, and replay commands | pipeline | `crates/zedc/src/main.rs` |
 | R1-09 | oracle | Permanent differential test oracle (JIT == AOT == kernel) | pipeline | `crates/zed-driver/src/oracle.rs` |

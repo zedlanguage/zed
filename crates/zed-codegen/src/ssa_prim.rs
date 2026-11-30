@@ -1,0 +1,371 @@
+//! Constant and scalar primitive operation SSA lowering (`R1-08a` `ssa-lower` + `proof-opts`).
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_module::Module;
+use num_bigint::Sign;
+use zed_rt::CANON_NAN_BITS;
+use zed_zir::{ConstId, ConstVal, PrimOp, ValueId};
+
+use crate::CodegenError;
+use crate::abi_map::{
+    SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, convert_repr, unbox_from_word,
+};
+use crate::proof_opts::{ConstScalar, NodeOptInfo};
+use crate::rt_arith::encode_rat_blob;
+use crate::ssa_coll::{
+    emit_array_get, emit_array_slice, emit_atom_is, emit_atom_wrap, emit_tuple_get,
+    emit_unary_rt_word, emit_word_seq_alloc,
+};
+use crate::ssa_lower::FuncLowerCtx;
+
+/// Encodes a [`PrimOp`] into a compact C-ABI `u32` opcode for runtime dispatch.
+#[must_use]
+pub const fn prim_opcode(op: PrimOp) -> u32 {
+    match op {
+        PrimOp::Add => 1,
+        PrimOp::Sub => 2,
+        PrimOp::Mul => 3,
+        PrimOp::Div => 4,
+        PrimOp::Mod => 5,
+        PrimOp::Neg => 6,
+        PrimOp::Abs => 7,
+        PrimOp::Pow => 8,
+        PrimOp::Eq => 9,
+        PrimOp::Ne => 10,
+        PrimOp::Lt => 11,
+        PrimOp::Le => 12,
+        PrimOp::Gt => 13,
+        PrimOp::Ge => 14,
+        PrimOp::And => 15,
+        PrimOp::Or => 16,
+        PrimOp::Not => 17,
+        PrimOp::Xor => 18,
+        PrimOp::BitAnd => 19,
+        PrimOp::BitOr => 20,
+        PrimOp::BitXor => 21,
+        PrimOp::BitNot => 22,
+        PrimOp::Shl => 23,
+        PrimOp::Shr => 24,
+        _ => 0,
+    }
+}
+
+/// Emits a folded [`ConstScalar`] directly into `target` representation.
+pub fn emit_const_scalar<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    scalar: ConstScalar,
+    target: ValRepr,
+) -> SsaVal {
+    let raw = match scalar {
+        ConstScalar::Unit => SsaVal::Unit,
+        ConstScalar::Bool(b) => SsaVal::Bool(fl.builder.ins().iconst(types::I8, i64::from(b))),
+        ConstScalar::Int(k) => SsaVal::I64(fl.builder.ins().iconst(types::I64, k)),
+        ConstScalar::F64Bits(bits) => SsaVal::F64(fl.builder.ins().f64const(f64::from_bits(bits))),
+    };
+    convert_repr(&mut fl.builder, raw, target)
+}
+
+/// Lowers `NodeKind::Const(cid)` into `out_repr`.
+pub fn emit_const<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    cid: ConstId,
+    out_repr: ValRepr,
+) -> Result<SsaVal, CodegenError> {
+    let mut raw = SsaVal::Unit;
+    if let Some(cv) = fl.mctx.zir.const_val(cid).cloned() {
+        raw = match &cv {
+            ConstVal::Unit => SsaVal::Unit,
+            ConstVal::Bool(b) => SsaVal::Bool(fl.builder.ins().iconst(types::I8, i64::from(*b))),
+            ConstVal::Int(n) => {
+                if let Some(k) = n.to_i64() {
+                    SsaVal::I64(fl.builder.ins().iconst(types::I64, k))
+                } else {
+                    emit_bigint_const(fl, n)?
+                }
+            }
+            ConstVal::F64(f) => SsaVal::F64(fl.builder.ins().f64const(f.get())),
+            ConstVal::F32(f) => {
+                let v = f64::from(f.get());
+                let bits = if v.is_nan() {
+                    CANON_NAN_BITS
+                } else {
+                    v.to_bits()
+                };
+                SsaVal::F64(fl.builder.ins().f64const(f64::from_bits(bits)))
+            }
+            ConstVal::Atom(sym) => {
+                SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
+            }
+            ConstVal::Str(s) => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.str_new)?,
+            ConstVal::Bytes(b) => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
+            ConstVal::Rat(r) => {
+                let blob = encode_rat_blob(r);
+                emit_blob_call(fl, &blob, fl.mctx.rt.const_rat)?
+            }
+        };
+    }
+    Ok(convert_repr(&mut fl.builder, raw, out_repr))
+}
+
+fn emit_bigint_const<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    n: &zed_num::Int,
+) -> Result<SsaVal, CodegenError> {
+    let (sign, digits) = n.to_bigint().to_u64_digits();
+    let sign_i8: i64 = match sign {
+        Sign::Minus => -1,
+        Sign::NoSign => 0,
+        Sign::Plus => 1,
+    };
+    let mut bytes = Vec::with_capacity(digits.len() * 8);
+    for d in digits {
+        bytes.extend_from_slice(&d.to_le_bytes());
+    }
+    let (pv, lv) = fl.intern_blob_val(&bytes)?;
+    let sv = fl.builder.ins().iconst(types::I8, sign_i8);
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.const_bigint, fl.builder.func);
+    let call = fl.builder.ins().call(callee, &[fl.ctx_val, sv, pv, lv]);
+    let res = fl.builder.inst_results(call);
+    Ok(SsaVal::Word(res[0], res[1]))
+}
+
+fn emit_blob_call<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    bytes: &[u8],
+    rt_fn: cranelift_module::FuncId,
+) -> Result<SsaVal, CodegenError> {
+    let (pv, lv) = fl.intern_blob_val(bytes)?;
+    let callee = fl.mctx.clif.declare_func_in_func(rt_fn, fl.builder.func);
+    let call = fl.builder.ins().call(callee, &[fl.ctx_val, pv, lv]);
+    let res = fl.builder.inst_results(call);
+    Ok(SsaVal::Word(res[0], res[1]))
+}
+
+/// Lowers `NodeKind::Prim(op)` using proof-driven unboxed SSA fast paths where
+/// proved safe, falling back to `zed-rt`/`rt_shims`/`rt_arith` on boxed values.
+pub fn emit_prim<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+    opt: NodeOptInfo,
+) -> SsaVal {
+    match op {
+        PrimOp::TupleMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, true),
+        PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
+        PrimOp::TupleGet(idx) => emit_tuple_get(fl, inputs, idx, out_repr),
+        PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
+        PrimOp::ArrayLen => emit_unary_rt_word(fl, inputs, fl.mctx.rt.len, out_repr),
+        PrimOp::ArraySlice => emit_array_slice(fl, inputs, out_repr),
+        PrimOp::AtomWrap(sym) => emit_atom_wrap(fl, sym.0, inputs, opt.reuse_from),
+        PrimOp::AtomTag => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_tag, out_repr),
+        PrimOp::AtomPayload => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_payload, out_repr),
+        PrimOp::AtomIs(sym) => emit_atom_is(fl, sym.0, inputs, out_repr),
+        _ => emit_scalar_or_boxed_prim(fl, op, inputs, out_repr, opt),
+    }
+}
+
+fn emit_scalar_or_boxed_prim<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+    opt: NodeOptInfo,
+) -> SsaVal {
+    let vals = fl.vals(inputs);
+    if let Some(fast) = try_emit_unboxed_fast_path(fl, op, &vals, opt) {
+        return convert_repr(&mut fl.builder, fast, out_repr);
+    }
+    let atoms_ptr = fl.atoms_ptr_val();
+    let opcode = fl
+        .builder
+        .ins()
+        .iconst(types::I32, i64::from(prim_opcode(op)));
+    let (rt, rp) = match vals.as_slice() {
+        [a] => {
+            let (at, ap) = box_to_word(&mut fl.builder, *a);
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.prim_unary, fl.builder.func);
+            let call = fl
+                .builder
+                .ins()
+                .call(callee, &[fl.ctx_val, opcode, atoms_ptr, at, ap]);
+            let r = fl.builder.inst_results(call);
+            (r[0], r[1])
+        }
+        [a, b] => {
+            let (at, ap) = box_to_word(&mut fl.builder, *a);
+            let (bt, bp) = box_to_word(&mut fl.builder, *b);
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+            let call = fl
+                .builder
+                .ins()
+                .call(callee, &[fl.ctx_val, opcode, atoms_ptr, at, ap, bt, bp]);
+            let r = fl.builder.inst_results(call);
+            (r[0], r[1])
+        }
+        _ => return SsaVal::Unit,
+    };
+    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+}
+
+fn try_emit_unboxed_fast_path<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    vals: &[SsaVal],
+    opt: NodeOptInfo,
+) -> Option<SsaVal> {
+    match vals {
+        [SsaVal::I64(a)] => match op {
+            PrimOp::Neg if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(*a))),
+            PrimOp::Abs if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().iabs(*a))),
+            PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
+            _ => None,
+        },
+        [SsaVal::F64(a)] => match op {
+            PrimOp::Neg => {
+                let v = fl.builder.ins().fneg(*a);
+                Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, v)))
+            }
+            PrimOp::Abs => {
+                let v = fl.builder.ins().fabs(*a);
+                Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, v)))
+            }
+            _ => None,
+        },
+        [SsaVal::Bool(a)] if op == PrimOp::Not => {
+            let one = fl.builder.ins().iconst(types::I8, 1);
+            Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
+        }
+        [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, *a, *b, opt),
+        [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_f64_binop(fl, op, *a, *b),
+        [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, *a, *b),
+        _ => None,
+    }
+}
+
+fn try_fast_i64_binop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    a: Value,
+    b: Value,
+    opt: NodeOptInfo,
+) -> Option<SsaVal> {
+    match op {
+        PrimOp::Add if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().iadd(a, b))),
+        PrimOp::Sub if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().isub(a, b))),
+        PrimOp::Mul if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().imul(a, b))),
+        PrimOp::Div if opt.elide_div_zero && opt.elide_overflow => {
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.i64_div_floor, fl.builder.func);
+            let call = fl.builder.ins().call(callee, &[a, b]);
+            Some(SsaVal::I64(fl.builder.inst_results(call)[0]))
+        }
+        PrimOp::Mod if opt.elide_div_zero => {
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.i64_rem_pos, fl.builder.func);
+            let call = fl.builder.ins().call(callee, &[a, b]);
+            Some(SsaVal::I64(fl.builder.inst_results(call)[0]))
+        }
+        PrimOp::BitAnd => Some(SsaVal::I64(fl.builder.ins().band(a, b))),
+        PrimOp::BitOr => Some(SsaVal::I64(fl.builder.ins().bor(a, b))),
+        PrimOp::BitXor => Some(SsaVal::I64(fl.builder.ins().bxor(a, b))),
+        PrimOp::Eq => Some(SsaVal::Bool(fl.builder.ins().icmp(IntCC::Equal, a, b))),
+        PrimOp::Ne => Some(SsaVal::Bool(fl.builder.ins().icmp(IntCC::NotEqual, a, b))),
+        PrimOp::Lt => Some(SsaVal::Bool(fl.builder.ins().icmp(
+            IntCC::SignedLessThan,
+            a,
+            b,
+        ))),
+        PrimOp::Le => Some(SsaVal::Bool(fl.builder.ins().icmp(
+            IntCC::SignedLessThanOrEqual,
+            a,
+            b,
+        ))),
+        PrimOp::Gt => Some(SsaVal::Bool(fl.builder.ins().icmp(
+            IntCC::SignedGreaterThan,
+            a,
+            b,
+        ))),
+        PrimOp::Ge => Some(SsaVal::Bool(fl.builder.ins().icmp(
+            IntCC::SignedGreaterThanOrEqual,
+            a,
+            b,
+        ))),
+        _ => None,
+    }
+}
+
+fn try_fast_f64_binop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    a: Value,
+    b: Value,
+) -> Option<SsaVal> {
+    let arith = match op {
+        PrimOp::Add => Some(fl.builder.ins().fadd(a, b)),
+        PrimOp::Sub => Some(fl.builder.ins().fsub(a, b)),
+        PrimOp::Mul => Some(fl.builder.ins().fmul(a, b)),
+        PrimOp::Div => Some(fl.builder.ins().fdiv(a, b)),
+        _ => None,
+    };
+    if let Some(raw) = arith {
+        return Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, raw)));
+    }
+    let cc = match op {
+        PrimOp::Eq => FloatCC::Equal,
+        PrimOp::Ne => FloatCC::NotEqual,
+        PrimOp::Lt => FloatCC::LessThan,
+        PrimOp::Le => FloatCC::LessThanOrEqual,
+        PrimOp::Gt => FloatCC::GreaterThan,
+        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
+        _ => return None,
+    };
+    Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)))
+}
+
+fn try_fast_bool_binop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    a: Value,
+    b: Value,
+) -> Option<SsaVal> {
+    let bdr = &mut fl.builder;
+    match op {
+        PrimOp::And => Some(SsaVal::Bool(bdr.ins().band(a, b))),
+        PrimOp::Or => Some(SsaVal::Bool(bdr.ins().bor(a, b))),
+        PrimOp::Xor => Some(SsaVal::Bool(bdr.ins().bxor(a, b))),
+        PrimOp::Eq => Some(SsaVal::Bool(bdr.ins().icmp(IntCC::Equal, a, b))),
+        PrimOp::Ne => Some(SsaVal::Bool(bdr.ins().icmp(IntCC::NotEqual, a, b))),
+        PrimOp::Lt => Some(SsaVal::Bool(bdr.ins().icmp(IntCC::UnsignedLessThan, a, b))),
+        PrimOp::Le => Some(SsaVal::Bool(bdr.ins().icmp(
+            IntCC::UnsignedLessThanOrEqual,
+            a,
+            b,
+        ))),
+        PrimOp::Gt => Some(SsaVal::Bool(bdr.ins().icmp(
+            IntCC::UnsignedGreaterThan,
+            a,
+            b,
+        ))),
+        PrimOp::Ge => Some(SsaVal::Bool(bdr.ins().icmp(
+            IntCC::UnsignedGreaterThanOrEqual,
+            a,
+            b,
+        ))),
+        _ => None,
+    }
+}

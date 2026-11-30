@@ -970,8 +970,19 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "gimli",
+ "num-bigint",
  "object",
  "thiserror",
+ "zed-benchkit",
+ "zed-check",
+ "zed-ds",
+ "zed-hash",
+ "zed-intern",
+ "zed-kernel",
+ "zed-num",
+ "zed-rt",
+ "zed-span",
  "zed-zir",
 ]
 
@@ -1102,6 +1113,19 @@ name = "zed-stage"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
+ "zed-check",
+ "zed-diag",
+ "zed-domains",
+ "zed-ds",
+ "zed-hash",
+ "zed-intern",
+ "zed-kernel",
+ "zed-num",
+ "zed-resolve",
+ "zed-span",
+ "zed-syntax",
+ "zed-types",
  "zed-zir",
 ]
 
