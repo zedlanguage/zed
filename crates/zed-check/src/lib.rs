@@ -61,9 +61,14 @@ pub use elab::{
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_decl::check_unit;
-pub use record::{StructFieldInfo, StructInfo};
+pub use record::{
+    StructFieldInfo, StructInfo, check_struct_defaults, lower_all_structs, register_struct_decl,
+    resolve_named_receiver_ty,
+};
 pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};
+pub use ufcs::index_ufcs_candidates;
+pub use ufcs_coherence::check_unit_overload_coherence;
 
 /// End-to-end pure convenience pipeline: parses `source`, resolves names against
 /// the standard Zed prelude, and runs [`check_unit`], returning all three

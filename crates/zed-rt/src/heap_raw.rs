@@ -7,6 +7,7 @@ use std::ptr::NonNull;
 use thiserror::Error;
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtHeap};
+use crate::record::RecordField;
 use crate::word::Word;
 
 /// Runtime error returned by checked heap, rope, and object operations.
@@ -63,13 +64,18 @@ const _: () = {
     assert!(HEADER_ALIGN == 8);
     assert!(std::mem::size_of::<RopeConcatBody>() == 64);
     assert!(std::mem::align_of::<RopeConcatBody>() == 8);
+    assert!(std::mem::size_of::<RecordField>() == 24);
+    assert!(std::mem::align_of::<RecordField>() == 8);
     assert!(CLOSURE_WORDS_OFFSET == 32);
 };
 
 /// Converts a host `usize` element/byte count to `u32`, returning [`RtError::OutOfMemory`]
 /// on overflow.
 pub(crate) fn len_to_u32(len: usize) -> Result<u32, RtError> {
-    u32::try_from(len).map_err(|_| RtError::OutOfMemory { bytes: len })
+    match u32::try_from(len) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(RtError::OutOfMemory { bytes: len }),
+    }
 }
 
 /// Computes the exact contiguous [`Layout`] for an object with `(tag, cap)`.
@@ -84,12 +90,16 @@ pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
         ObjTag::Closure => cap_usize
             .checked_mul(std::mem::size_of::<Word>())
             .and_then(|n| n.checked_add(std::mem::size_of::<u64>())),
+        ObjTag::Record => cap_usize.checked_mul(std::mem::size_of::<RecordField>()),
     }
     .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
     let total = HEADER_SIZE
         .checked_add(payload_bytes)
         .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
-    Layout::from_size_align(total, HEADER_ALIGN).map_err(|_| RtError::OutOfMemory { bytes: total })
+    match Layout::from_size_align(total, HEADER_ALIGN) {
+        Ok(layout) => Ok(layout),
+        Err(_) => Err(RtError::OutOfMemory { bytes: total }),
+    }
 }
 
 impl RtHeap {
@@ -277,6 +287,80 @@ impl RtHeap {
             let caps =
                 std::slice::from_raw_parts(raw.add(CLOSURE_WORDS_OFFSET).cast::<Word>(), len);
             (fn_ptr, caps)
+        }
+    }
+
+    /// Reads the trailing `[RecordField; len]` slice of a live `Record` allocation.
+    pub(crate) fn record_slice_raw(&self, ptr: NonNull<RcHeader>, len: usize) -> &[RecordField] {
+        #[expect(
+            unsafe_code,
+            reason = "borrowing aligned trailing [RecordField; len] payload after RcHeader"
+        )]
+        // SAFETY: Payload starts at 8-byte aligned offset 24 and `len <= cap` entries
+        // were initialized at construction.
+        unsafe {
+            let base = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<RecordField>();
+            std::slice::from_raw_parts(base, len)
+        }
+    }
+
+    /// Mutably borrows trailing `[RecordField; len]` of a uniquely-owned live `Record`.
+    pub(crate) fn record_slice_mut_raw(
+        &mut self,
+        ptr: NonNull<RcHeader>,
+        len: usize,
+    ) -> &mut [RecordField] {
+        #[expect(
+            unsafe_code,
+            reason = "mutably borrowing initialized trailing [RecordField; len] under &mut self"
+        )]
+        // SAFETY: `&mut self` grants exclusive access, offset 24 is 8-byte aligned,
+        // and all `len` trailing `RecordField` entries were initialized at construction.
+        unsafe {
+            let base = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<RecordField>();
+            std::slice::from_raw_parts_mut(base, len)
+        }
+    }
+
+    /// Initializes trailing `[RecordField]` payload in a freshly allocated `Record`.
+    pub(crate) fn write_record_fields_at(ptr: NonNull<RcHeader>, fields: &[RecordField]) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing trailing [RecordField] payload immediately after fresh RcHeader"
+        )]
+        // SAFETY: Caller allocated capacity >= `fields.len()` starting at 8-byte aligned offset 24.
+        unsafe {
+            let base = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<RecordField>();
+            std::ptr::copy_nonoverlapping(fields.as_ptr(), base, fields.len());
+        }
+    }
+
+    /// Initializes one trailing `RecordField` slot at `idx` in a freshly allocated `Record`.
+    pub(crate) fn write_record_field_at(ptr: NonNull<RcHeader>, idx: usize, field: RecordField) {
+        #[expect(
+            unsafe_code,
+            reason = "initializing one trailing RecordField slot via raw write on fresh allocation"
+        )]
+        // SAFETY: Caller allocated capacity > `idx` starting at 8-byte aligned offset 24.
+        unsafe {
+            let base = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<RecordField>();
+            base.add(idx).write(field);
         }
     }
 }

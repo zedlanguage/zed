@@ -48,6 +48,18 @@ fn word_compound_eq_step(ctx: &RtContext, a: Word, b: Word, stack: &mut Vec<(Wor
     if let (Ok(xs), Ok(ys)) = (ctx.heap.array_items(a), ctx.heap.array_items(b)) {
         return push_slice_pairs(xs, ys, stack);
     }
+    if let (Ok(xs), Ok(ys)) = (ctx.heap.record_fields(a), ctx.heap.record_fields(b)) {
+        if xs.len() != ys.len() {
+            return false;
+        }
+        for (fx, fy) in xs.iter().zip(ys.iter()) {
+            if fx.key != fy.key {
+                return false;
+            }
+            stack.push((fx.value, fy.value));
+        }
+        return true;
+    }
     if let (Ok((ia, pa)), Ok((ib, pb))) = (
         ctx.heap.atom_payload_parts(a),
         ctx.heap.atom_payload_parts(b),
@@ -153,19 +165,24 @@ fn word_bytes_items(ctx: &RtContext, word: Word) -> Option<&[Word]> {
 enum FmtStep {
     Word(Word),
     Text(&'static str),
+    FieldKey(u32),
 }
 
 /// Formats any runtime [`Word`] into a deterministic canonical string encoding
 /// exact bit-level identity (distinguishing `-0.0` vs `+0.0`, canonical `NaN`,
-/// `BigInt`, `Rat`, `Str`, `Bytes`, tuples, arrays, closures, and failure atoms)
-/// using an explicit heap worklist (zero native stack recursion).
+/// `BigInt`, `Rat`, `Str`, `Bytes`, tuples, arrays, records, closures, and
+/// failure atoms) using an explicit heap worklist (zero native stack recursion).
 #[must_use]
 pub fn format_word_canonical(ctx: &RtContext, word: Word) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     let mut work = vec![FmtStep::Word(word)];
     while let Some(step) = work.pop() {
         match step {
             FmtStep::Text(s) => out.push_str(s),
+            FmtStep::FieldKey(k) => {
+                let _ = write!(out, "{k}");
+            }
             FmtStep::Word(w) => format_one_word(ctx, w, &mut out, &mut work),
         }
     }
@@ -228,6 +245,19 @@ fn format_heap_word_step(ctx: &RtContext, word: Word, out: &mut String, work: &m
     if let Ok(items) = ctx.heap.array_items(word) {
         out.push_str("array:[");
         push_seq_work(items, "]", work);
+        return;
+    }
+    if let Ok(fields) = ctx.heap.record_fields(word) {
+        out.push_str("record:{");
+        work.push(FmtStep::Text("}"));
+        for (idx, f) in fields.iter().enumerate().rev() {
+            work.push(FmtStep::Word(f.value));
+            work.push(FmtStep::Text("="));
+            work.push(FmtStep::FieldKey(f.key));
+            if idx > 0 {
+                work.push(FmtStep::Text(","));
+            }
+        }
         return;
     }
     if let Ok((id, pay)) = ctx.heap.atom_payload_parts(word) {

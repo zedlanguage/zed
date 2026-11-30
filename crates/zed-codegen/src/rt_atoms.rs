@@ -1,7 +1,7 @@
 //! C-ABI runtime shims for failure-atom payloads, closure allocations, batch drops,
 //! and raw `Bytes` constants over [`zed_rt::RtContext`].
 
-use zed_rt::{RtContext, Word, builtin_atom};
+use zed_rt::{RtContext, RtError, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_RAT_TAG};
 use crate::rt_shims::{
@@ -242,5 +242,158 @@ pub(crate) unsafe extern "C" fn zed_jit_const_bytes(
             out
         }
         Err(_) => Word::atom(builtin_atom::ALLOC_FAILED),
+    }
+}
+
+fn unpack_record_pairs(items: &[Word]) -> Option<Vec<(u32, Word)>> {
+    let (chunks, rem) = items.as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(chunks.len());
+    for &[tag_w, val_w] in chunks {
+        let key = tag_w.as_atom()?;
+        pairs.push((key, val_w));
+    }
+    Some(pairs)
+}
+
+/// Allocates a sorted-field immutable record from interleaved `[tag0, val0, ...]`
+/// owned words, consuming all owned references in `items[0..len]`.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT shim for owned-move record allocation"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_record_make_owned(
+    ctx: *mut RtContext,
+    ptr: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` word buffer.
+    let (Some(c), Some(items)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let out = match unpack_record_pairs(items) {
+        Some(pairs) => or_alloc_failed(c.heap.alloc_record(&pairs)),
+        None => Word::atom(builtin_atom::TYPE_MISMATCH),
+    };
+    release_items(c, items);
+    out
+}
+
+/// Reuses `old` in place via Perceus for a record allocation when unique and
+/// layout-compatible, consuming `old` and all owned words in `items[0..len]`.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus record reuse")]
+pub(crate) unsafe extern "C" fn zed_jit_record_make_reuse_owned(
+    ctx: *mut RtContext,
+    old_tag: u64,
+    old_payload: u64,
+    ptr: *const Word,
+    len: usize,
+) -> Word {
+    let old = Word {
+        tag: old_tag,
+        payload: old_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` word buffer.
+    let (Some(c), Some(items)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let out = match unpack_record_pairs(items) {
+        Some(pairs) => match c.heap.record_alloc_or_reuse(old, &pairs) {
+            Ok(w) => w,
+            Err(_) => {
+                let _ = c.heap.dec_rc(old);
+                Word::atom(builtin_atom::ALLOC_FAILED)
+            }
+        },
+        None => {
+            let _ = c.heap.dec_rc(old);
+            Word::atom(builtin_atom::TYPE_MISMATCH)
+        }
+    };
+    release_items(c, items);
+    out
+}
+
+/// Projects record field `field_id` in `O(log F)` and retains the returned word
+/// (bubbling user/failure atoms unchanged to match `zed-kernel`).
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT shim for retained record field projection"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_record_get_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    w_tag: u64,
+    w_payload: u64,
+    field_id: u32,
+) -> Word {
+    let word = Word {
+        tag: w_tag,
+        payload: w_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, word).is_some() {
+        let _ = c.heap.inc_rc(word);
+        return word;
+    }
+    match c.heap.record_get(word, field_id) {
+        Ok(val) => {
+            let _ = c.heap.inc_rc(val);
+            val
+        }
+        Err(_) => Word::atom(at.type_mismatch),
+    }
+}
+
+/// Functional record update (`base with { field_id = val }`), consuming owned
+/// `base` and `val` and reusing `base` in place via Perceus when uniquely owned.
+#[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move record update")]
+pub(crate) unsafe extern "C" fn zed_jit_record_with_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    b_tag: u64,
+    b_payload: u64,
+    field_id: u32,
+    v_tag: u64,
+    v_payload: u64,
+) -> Word {
+    let base = Word {
+        tag: b_tag,
+        payload: b_payload,
+    };
+    let val = Word {
+        tag: v_tag,
+        payload: v_payload,
+    };
+    // SAFETY: JIT caller provides valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, base).is_some() {
+        let _ = c.heap.dec_rc(val);
+        return base;
+    }
+    match c.heap.record_with_or_reuse(base, field_id, val) {
+        Ok(updated) => {
+            let _ = c.heap.dec_rc(val);
+            updated
+        }
+        Err(err) => {
+            let _ = c.heap.dec_rc(base);
+            let _ = c.heap.dec_rc(val);
+            let atom = if matches!(err, RtError::OutOfMemory { .. }) {
+                at.alloc_failed
+            } else {
+                at.type_mismatch
+            };
+            Word::atom(atom)
+        }
     }
 }

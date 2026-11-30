@@ -2,6 +2,7 @@
 //! and closures.
 
 use crate::abi::{ctx_mut, ctx_ref, error_atom, slice_from_raw};
+use crate::record::RecordField;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
@@ -280,6 +281,76 @@ pub unsafe extern "C" fn zed_rt_closure_capture(
             .get(idx)
             .copied()
             .unwrap_or_else(|| Word::atom(builtin_atom::OUT_OF_BOUNDS)),
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Allocates an immutable sorted-field record from `(fields_ptr, len)`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; when `len > 0`, `fields_ptr` must
+/// point to `len` initialized [`RecordField`] entries whose values belong to `ctx`.
+#[expect(unsafe_code, reason = "C-ABI record constructor")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_record_new(
+    ctx: *mut RtContext,
+    fields_ptr: *const RecordField,
+    len: usize,
+) -> Word {
+    // SAFETY: `ctx` and `(fields_ptr, len)` satisfy C-ABI caller preconditions.
+    let (Some(c), Some(fields)) = (unsafe { ctx_mut(ctx) }, unsafe {
+        slice_from_raw(fields_ptr, len)
+    }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let pairs: Vec<(u32, Word)> = fields.iter().map(|f| (f.key, f.value)).collect();
+    match c.heap.alloc_record(&pairs) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Reads field `field_id` of a record in `O(log F)`, or returns an error atom.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI record field lookup")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_record_get(
+    ctx: *const RtContext,
+    word: Word,
+    field_id: u32,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.record_get(word, field_id) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Updates or inserts `field_id` in a record, reusing `old` in place via Perceus
+/// when `old` is uniquely owned and `field_id` already exists.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `old` and `val` must be live words
+/// from `ctx` with one owned reference transferred for `old`.
+#[expect(unsafe_code, reason = "C-ABI Perceus record update entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_record_with(
+    ctx: *mut RtContext,
+    old: Word,
+    field_id: u32,
+    val: Word,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.record_with_or_reuse(old, field_id, val) {
+        Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
 }

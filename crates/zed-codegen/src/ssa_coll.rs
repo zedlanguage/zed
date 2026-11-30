@@ -1,5 +1,6 @@
-//! Tuple, array, and failure-atom primitive SSA lowering helpers (`R1-08a`).
+//! Tuple, array, record, and failure-atom primitive SSA lowering helpers.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_zir::ValueId;
@@ -197,4 +198,109 @@ pub(crate) fn emit_atom_is<M: Module>(
     let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp, id_v]);
     let b = fl.builder.inst_results(call)[0];
     convert_repr(&mut fl.builder, SsaVal::Bool(b), out_repr)
+}
+
+pub(crate) fn emit_is_any_atom<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let raw_bool = match val {
+        SsaVal::Unit | SsaVal::Bool(_) | SsaVal::I64(_) | SsaVal::F64(_) => {
+            fl.builder.ins().iconst(types::I8, 0)
+        }
+        SsaVal::Atom(_) => fl.builder.ins().iconst(types::I8, 1),
+        SsaVal::Word(wt, wp) => {
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
+            let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+            let id = fl.builder.inst_results(call)[0];
+            let neg1 = fl.builder.ins().iconst(types::I64, -1);
+            fl.builder.ins().icmp(IntCC::NotEqual, id, neg1)
+        }
+    };
+    convert_repr(&mut fl.builder, SsaVal::Bool(raw_bool), out_repr)
+}
+
+pub(crate) fn emit_record_make<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    reuse_from: Option<ValueId>,
+) -> SsaVal {
+    let vals = fl.vals(inputs);
+    let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
+    let call = if let Some(old_vid) = reuse_from {
+        let old_val = fl.val(old_vid);
+        let (ot, op) = box_to_word(&mut fl.builder, old_val);
+        let callee = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.record_make_reuse, fl.builder.func);
+        fl.builder
+            .ins()
+            .call(callee, &[fl.ctx_val, ot, op, ptr, len])
+    } else {
+        let callee = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.record_make, fl.builder.func);
+        fl.builder.ins().call(callee, &[fl.ctx_val, ptr, len])
+    };
+    let res = fl.builder.inst_results(call);
+    SsaVal::Word(res[0], res[1])
+}
+
+pub(crate) fn emit_record_get<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    field_id: u32,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
+    let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.record_get, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, rt, rp, fid]);
+    let (ot, op) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    unbox_from_word(&mut fl.builder, out_repr, ot, op)
+}
+
+pub(crate) fn emit_record_with<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    field_id: u32,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let base_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let new_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (bt, bp) = box_to_word(&mut fl.builder, base_val);
+    let (vt, vp) = box_to_word(&mut fl.builder, new_val);
+    let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.record_with, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, bt, bp, fid, vt, vp]);
+    let (ot, op) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    unbox_from_word(&mut fl.builder, out_repr, ot, op)
 }

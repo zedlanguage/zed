@@ -21,7 +21,8 @@ use crate::ufcs_buckets::{ParamBucket, classify_param_bucket};
 /// Checks declaration-site overload coherence across all user-defined callable
 /// groups using `O(N log N)` singleton/carrier bucketing and `Int` interval
 /// sweep-lines.
-pub(crate) fn check_unit_overload_coherence(env: &mut TypeEnv, inputs: &CheckInputs<'_>) {
+/// Validates pairwise overload coherence for every overload set in `env`.
+pub fn check_unit_overload_coherence(env: &mut TypeEnv, inputs: &CheckInputs<'_>) {
     let mut groups: FastHashMap<SymId, Vec<FnSig>> = FastHashMap::default();
     for sig in env.fn_sigs.values() {
         if sig.is_prelude {

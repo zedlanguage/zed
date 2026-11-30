@@ -6,7 +6,10 @@ use zed_check::cone::{
     GuardDecision, KnownFacts, PendingPeBarrier, check_expr_frontier, check_guard_frontier,
     const_val_to_type,
 };
-use zed_check::{CheckInputs, CheckMode, ElaboratedUnit, FnContext, TypeEnv, TypedUnit};
+use zed_check::{
+    CheckInputs, CheckMode, ElaboratedUnit, FnContext, TypeEnv, TypedUnit, check_struct_defaults,
+    check_unit_overload_coherence,
+};
 use zed_diag::Severity;
 use zed_hash::{Digest, FastHashMap};
 use zed_intern::Interner;
@@ -106,6 +109,7 @@ pub fn compile_unit_interleaved(
 
     let mut scheduler = PeBarrierScheduler::new(&built.dag);
     let metrics = scheduler.run(&built.dag, &mut exec);
+    check_unit_overload_coherence(exec.env, &exec.inputs);
     let (known, pe_cache_hits, pe_cache_misses) =
         (exec.known, exec.pe_cache.hits, exec.pe_cache.misses);
     let typed = env.into_typed_unit();
@@ -208,6 +212,15 @@ impl InterleavedExecutor<'_> {
             ),
             Decl::Function { body, .. } | Decl::Method { body, .. } => {
                 self.check_fn_body(decl, def, *body)
+            }
+            Decl::Struct { .. } => {
+                let diag_before = self.env.diags.len();
+                check_struct_defaults(self.env, &self.inputs, decl);
+                if self.has_new_error(diag_before) {
+                    CheckOutcome::Poisoned
+                } else {
+                    CheckOutcome::SettledDynamic
+                }
             }
             Decl::Expr(e) | Decl::Push { value: e, .. } => self.check_top_expr(*e),
             _ => CheckOutcome::SettledDynamic,

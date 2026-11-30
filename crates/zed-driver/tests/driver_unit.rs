@@ -205,13 +205,40 @@ fn value_codec_roundtrips_all_r1_types_and_checks_bit_identity() -> TestRes {
         },
     ));
 
-    // Unsupported kernel value (Record) cleanly returns DriverError::Runtime with 0 leaks.
-    let bad = Value::Tuple(vec![
-        Value::Int(Int::from(1)),
-        Value::Record(Default::default()),
-    ]);
+    // Record round-trip, surface formatting, bit-identity, and nested-error cleanup.
+    let mut rec_map = std::collections::BTreeMap::new();
+    let ka = interner.intern("a");
+    let kb = interner.intern("b");
+    rec_map.insert(ka, Value::Int(Int::from(42)));
+    rec_map.insert(kb, Value::F64(CanonF64::new(-0.0)));
+    let rec_val = Value::Record(rec_map.clone());
+    let rec_w = kernel_to_word(&mut rt, &rec_val)?;
+    assert_eq!(
+        format_word_surface(&rt, rec_w, &interner),
+        "{ a: 42, b: -0 }"
+    );
+    let rec_back = word_to_kernel(&rt, rec_w)?;
+    assert!(values_bit_identical(&rec_val, &rec_back));
+    let mut rec_pos = rec_map;
+    rec_pos.insert(kb, Value::F64(CanonF64::new(0.0)));
+    assert!(!values_bit_identical(&rec_val, &Value::Record(rec_pos)));
+    rt.heap.dec_rc(rec_w)?;
+
+    let empty_rec_w = kernel_to_word(&mut rt, &Value::Record(Default::default()))?;
+    assert_eq!(format_word_surface(&rt, empty_rec_w, &interner), "{}");
+    rt.heap.dec_rc(empty_rec_w)?;
+
+    // Unsupported kernel value (`KeyPath`) cleanly returns DriverError::Runtime with 0 leaks.
+    let bad = Value::Tuple(vec![Value::Int(Int::from(1)), Value::KeyPath(Vec::new())]);
     assert!(matches!(
         kernel_to_word(&mut rt, &bad),
+        Err(DriverError::Runtime(_))
+    ));
+    let mut bad_rec = std::collections::BTreeMap::new();
+    bad_rec.insert(ka, Value::Str("clean".to_owned()));
+    bad_rec.insert(kb, Value::KeyPath(Vec::new()));
+    assert!(matches!(
+        kernel_to_word(&mut rt, &Value::Record(bad_rec)),
         Err(DriverError::Runtime(_))
     ));
     // Closure word formats as `<fn>` and rejects `word_to_kernel`.

@@ -2,7 +2,7 @@
 
 use cranelift_codegen::ir::{InstBuilder, SourceLoc, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataId, FuncId as ClifFuncId, Linkage, Module};
+use cranelift_module::{DataId, Linkage, Module};
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
@@ -22,8 +22,8 @@ use crate::ssa_ctrl::{
 };
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{
-    define_entry_wrapper, emit_rc_ops, emit_stack_guard_prologue, extract_compiled_debug,
-    finish_top_func_body, func_specialized_sig, intern_blob_in_func, region_has_calls,
+    define_entry_wrapper, emit_rc_ops, emit_stack_guard_prologue, finish_top_func_body,
+    func_specialized_sig, intern_blob_in_func, region_has_calls,
 };
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 
@@ -70,41 +70,10 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub span_table: Vec<Span>,
     /// Collected per-function machine-code debug records.
     pub debug_funcs: Vec<FuncDebugInfo>,
-}
-
-impl<M: Module> LowerModuleCtx<'_, M> {
-    /// Interns `span` into `span_table` and returns its Cranelift [`SourceLoc`].
-    pub fn alloc_srcloc(&mut self, span: Span) -> SourceLoc {
-        if span.is_synthetic() {
-            return SourceLoc::default();
-        }
-        let idx = self.span_table.len() as u32;
-        self.span_table.push(span);
-        SourceLoc::new(idx)
-    }
-
-    /// Resolves a human-readable DWARF function name for `meta`.
-    #[must_use]
-    pub fn func_debug_name(&self, meta: FuncMeta) -> String {
-        self.names
-            .and_then(|i| i.resolve(meta.name))
-            .map_or_else(|| format!("zed_fn_{}", meta.zir_id.0), str::to_owned)
-    }
-
-    /// Extracts machine-code size and sorted `(offset, Span)` locations from `ctx`.
-    pub fn record_compiled_debug(
-        &mut self,
-        clif_id: ClifFuncId,
-        name: String,
-        span: Span,
-        ctx: &cranelift_codegen::Context,
-    ) {
-        if self.record_debug
-            && let Some(info) = extract_compiled_debug(clif_id, name, span, &self.span_table, ctx)
-        {
-            self.debug_funcs.push(info);
-        }
-    }
+    /// Precomputed total module use counts per [`ValueId`] for `O(1)` switch analysis.
+    pub val_uses: Vec<u32>,
+    /// Optional textual CLIF dump accumulator (used only by [`crate::dump_module_clif`]).
+    pub clif_dump: Option<String>,
 }
 
 /// Per-function SSA lowering state holding one [`FunctionBuilder`].
@@ -154,6 +123,15 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
     }
 }
 
+#[derive(Default)]
+struct LowerOpts<'a> {
+    atoms_ptr: i64,
+    atoms_data: Option<DataId>,
+    names: Option<&'a Interner>,
+    record_debug: bool,
+    capture_clif: bool,
+}
+
 /// Lowers every top-level function, closure trampoline, and uniform C-ABI
 /// entrypoint wrapper in `zir` into JIT module `clif`.
 pub fn lower_module<M: Module>(
@@ -165,7 +143,26 @@ pub fn lower_module<M: Module>(
     atoms: AtomTable,
     atoms_ptr: i64,
 ) -> Result<LoweredModule, CodegenError> {
-    lower_module_inner(zir, rc, opt, clif, rt, atoms, atoms_ptr, None, None, false)
+    let opts = LowerOpts {
+        atoms_ptr,
+        ..LowerOpts::default()
+    };
+    Ok(lower_module_inner(zir, rc, opt, clif, rt, atoms, opts)?.0)
+}
+
+pub(crate) fn lower_module_with_clif_dump<M: Module>(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt: &ModuleOptPlan,
+    clif: &mut M,
+    rt: RtSymbols,
+    atoms: AtomTable,
+) -> Result<(LoweredModule, String), CodegenError> {
+    let opts = LowerOpts {
+        capture_clif: true,
+        ..LowerOpts::default()
+    };
+    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts)
 }
 
 /// Lowers every top-level function, closure trampoline, and uniform C-ABI
@@ -186,24 +183,15 @@ pub fn lower_module_aot<M: Module>(
     names: Option<&Interner>,
     record_debug: bool,
 ) -> Result<LoweredModule, CodegenError> {
-    lower_module_inner(
-        zir,
-        rc,
-        opt,
-        clif,
-        rt,
-        atoms,
-        0,
-        Some(atoms_data),
+    let opts = LowerOpts {
+        atoms_data: Some(atoms_data),
         names,
         record_debug,
-    )
+        ..LowerOpts::default()
+    };
+    Ok(lower_module_inner(zir, rc, opt, clif, rt, atoms, opts)?.0)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared JIT/AOT module lowering entry threads mode-specific storage and debug flags"
-)]
 fn lower_module_inner<M: Module>(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
@@ -211,11 +199,8 @@ fn lower_module_inner<M: Module>(
     clif: &mut M,
     rt: RtSymbols,
     atoms: AtomTable,
-    atoms_ptr: i64,
-    atoms_data: Option<DataId>,
-    names: Option<&Interner>,
-    record_debug: bool,
-) -> Result<LoweredModule, CodegenError> {
+    opts: LowerOpts<'_>,
+) -> Result<(LoweredModule, String), CodegenError> {
     let mut funcs: DenseMap<FuncId, FuncMeta> = DenseMap::with_capacity(zir.funcs.len());
     let wrap_sig = entry_wrapper_sig(clif);
     for (fid, fdef) in zir.funcs.iter_enumerated() {
@@ -244,15 +229,17 @@ fn lower_module_inner<M: Module>(
         clif,
         rt,
         atoms,
-        atoms_ptr,
-        atoms_data,
+        atoms_ptr: opts.atoms_ptr,
+        atoms_data: opts.atoms_data,
         funcs,
         lambdas,
         blobs: ConstBlobPool::default(),
-        names,
-        record_debug,
+        names: opts.names,
+        record_debug: opts.record_debug,
         span_table: Vec::new(),
         debug_funcs: Vec::new(),
+        val_uses: crate::proof_opts::count_value_uses(zir),
+        clif_dump: opts.capture_clif.then(String::new),
     };
 
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -265,11 +252,13 @@ fn lower_module_inner<M: Module>(
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
 
-    Ok(LoweredModule {
+    let dump = mctx.clif_dump.unwrap_or_default();
+    let lowered = LoweredModule {
         funcs: mctx.funcs,
         blobs: mctx.blobs,
         debug_funcs: mctx.debug_funcs,
-    })
+    };
+    Ok((lowered, dump))
 }
 
 fn define_top_function<M: Module>(
@@ -338,6 +327,10 @@ fn define_top_function<M: Module>(
         finish_top_func_body(fl, meta.body, &result_reprs, needs_stack_guard, target_cfg)?;
     }
 
+    if let Some(buf) = &mut mctx.clif_dump {
+        buf.push_str(&ctx.func.display().to_string());
+        buf.push('\n');
+    }
     mctx.clif.define_function(meta.clif_id, &mut ctx)?;
     let dbg_name = mctx.func_debug_name(meta);
     mctx.record_compiled_debug(meta.clif_id, dbg_name, meta.span, &ctx);

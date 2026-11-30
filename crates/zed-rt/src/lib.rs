@@ -29,6 +29,7 @@ pub mod limits;
 pub mod objects;
 mod port_cap;
 pub mod ports;
+pub mod record;
 pub mod replay;
 mod replay_codec;
 pub mod rope;
@@ -42,6 +43,7 @@ pub use limits::{LimitError, LimitTracker, MainLimits};
 pub use ports::{
     ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
 };
+pub use record::RecordField;
 pub use replay::{RecordingHost, ReplayEvent, ReplayHost, ReplayLog};
 pub use stack::{DEFAULT_STACK_LIMIT, RtContext, StackGuard};
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};

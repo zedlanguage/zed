@@ -77,6 +77,41 @@ pub struct FuncDebugInfo {
     pub line_locs: Vec<(u32, Span)>,
 }
 
+impl<M: Module> LowerModuleCtx<'_, M> {
+    /// Interns `span` into `span_table` and returns its Cranelift [`SourceLoc`].
+    pub fn alloc_srcloc(&mut self, span: Span) -> SourceLoc {
+        if span.is_synthetic() {
+            return SourceLoc::default();
+        }
+        let idx = self.span_table.len() as u32;
+        self.span_table.push(span);
+        SourceLoc::new(idx)
+    }
+
+    /// Resolves a human-readable DWARF function name for `meta`.
+    #[must_use]
+    pub fn func_debug_name(&self, meta: FuncMeta) -> String {
+        self.names
+            .and_then(|i| i.resolve(meta.name))
+            .map_or_else(|| format!("zed_fn_{}", meta.zir_id.0), str::to_owned)
+    }
+
+    /// Extracts machine-code size and sorted `(offset, Span)` locations from `ctx`.
+    pub fn record_compiled_debug(
+        &mut self,
+        clif_id: ClifFuncId,
+        name: String,
+        span: Span,
+        ctx: &cranelift_codegen::Context,
+    ) {
+        if self.record_debug
+            && let Some(info) = extract_compiled_debug(clif_id, name, span, &self.span_table, ctx)
+        {
+            self.debug_funcs.push(info);
+        }
+    }
+}
+
 pub(crate) fn func_specialized_sig<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,

@@ -135,6 +135,17 @@ impl DagBuilderState<'_> {
                 );
                 self.expr_nodes.push((NodeRole::TopExpr, nid, *e));
             }
+            Decl::Struct { name, .. } => {
+                let label = self.interner.resolve(*name).unwrap_or("struct");
+                self.dag.add_node(
+                    CompileNodeKind::CheckDecl {
+                        decl: inner,
+                        def: def_opt,
+                    },
+                    format!("struct:{label}"),
+                    span,
+                );
+            }
             Decl::TypeAlias { .. } => {
                 if let Some(d) = def_opt {
                     let nid =

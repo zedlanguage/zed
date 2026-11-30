@@ -286,7 +286,7 @@ fn seed_value_facts(
     }
 }
 
-fn count_value_uses(module: &ZirModule) -> Vec<u32> {
+pub(crate) fn count_value_uses(module: &ZirModule) -> Vec<u32> {
     let mut uses = vec![0u32; module.values.len()];
     for (_, region) in module.regions.iter_enumerated() {
         for &res in &region.results {

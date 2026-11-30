@@ -1,13 +1,14 @@
 //! Shared, zero-duplication conversion and canonical formatting between
 //! `zed-kernel` [`Value`]s and standalone `zed-rt` [`Word`]s.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use zed_codegen::{rt_arith, rt_cmp, rt_shims};
 use zed_intern::{Interner, SymId};
 use zed_kernel::Value;
 use zed_num::CanonF64;
-use zed_rt::{ObjTag, RtContext, Word};
+use zed_rt::{ObjTag, RecordField, RtContext, Word};
 
 use crate::{DriverError, rt_err};
 
@@ -24,6 +25,7 @@ pub fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, DriverEr
         Value::Str(s) => ctx.heap.alloc_rope_str(s).map_err(rt_err),
         Value::Atom { name, payload } => atom_to_word(ctx, *name, payload),
         Value::Tuple(xs) => seq_to_tuple_word(ctx, xs),
+        Value::Record(fields) => record_to_word(ctx, fields),
         other => Err(DriverError::Runtime(format!(
             "unsupported kernel value conversion: {other:?}"
         ))),
@@ -63,6 +65,29 @@ fn seq_to_tuple_word(ctx: &mut RtContext, xs: &[Value]) -> Result<Word, DriverEr
     }
     let out = ctx.heap.alloc_tuple(&items);
     for w in items {
+        let _ = ctx.heap.dec_rc(w);
+    }
+    out.map_err(rt_err)
+}
+
+fn record_to_word(
+    ctx: &mut RtContext,
+    fields: &BTreeMap<SymId, Value>,
+) -> Result<Word, DriverError> {
+    let mut pairs: Vec<(u32, Word)> = Vec::with_capacity(fields.len());
+    for (&k, v) in fields {
+        match kernel_to_word(ctx, v) {
+            Ok(w) => pairs.push((k.0, w)),
+            Err(err) => {
+                for (_, prev) in pairs {
+                    let _ = ctx.heap.dec_rc(prev);
+                }
+                return Err(err);
+            }
+        }
+    }
+    let out = ctx.heap.alloc_record(&pairs);
+    for (_, w) in pairs {
         let _ = ctx.heap.dec_rc(w);
     }
     out.map_err(rt_err)
@@ -109,6 +134,7 @@ fn heap_word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, DriverError
             .map_err(rt_err),
         ObjTag::Tuple => decode_word_seq(ctx, ctx.heap.tuple_items(word).map_err(rt_err)?),
         ObjTag::Array => decode_word_seq(ctx, ctx.heap.array_items(word).map_err(rt_err)?),
+        ObjTag::Record => decode_record_fields(ctx, ctx.heap.record_fields(word).map_err(rt_err)?),
         other => Err(DriverError::Runtime(format!(
             "cannot decode runtime heap tag {other:?} into kernel value"
         ))),
@@ -121,6 +147,14 @@ fn decode_word_seq(ctx: &RtContext, xs: &[Word]) -> Result<Value, DriverError> {
         vals.push(word_to_kernel(ctx, w)?);
     }
     Ok(Value::Tuple(vals))
+}
+
+fn decode_record_fields(ctx: &RtContext, fields: &[RecordField]) -> Result<Value, DriverError> {
+    let mut map = BTreeMap::new();
+    for f in fields {
+        map.insert(SymId(f.key), word_to_kernel(ctx, f.value)?);
+    }
+    Ok(Value::Record(map))
 }
 
 /// Formats `word` in the exact canonical wire representation shared with AOT
@@ -195,7 +229,37 @@ fn write_heap_surface(ctx: &RtContext, word: Word, interner: &Interner, out: &mu
         write_seq_surface(ctx, items, '[', ']', interner, out);
         return;
     }
+    if let Ok(fields) = ctx.heap.record_fields(word) {
+        write_record_surface(ctx, fields, interner, out);
+        return;
+    }
     out.push_str("<fn>");
+}
+
+fn write_record_surface(
+    ctx: &RtContext,
+    fields: &[RecordField],
+    interner: &Interner,
+    out: &mut String,
+) {
+    if fields.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push_str("{ ");
+    for (idx, f) in fields.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        if let Some(name) = interner.resolve(SymId(f.key)) {
+            out.push_str(name);
+        } else {
+            let _ = write!(out, "f{}", f.key);
+        }
+        out.push_str(": ");
+        write_word_surface(ctx, f.value, interner, out);
+    }
+    out.push_str(" }");
 }
 
 fn write_seq_surface(
@@ -236,6 +300,13 @@ pub fn values_bit_identical(lhs: &Value, rhs: &Value) -> bool {
                     .iter()
                     .zip(ys.iter())
                     .all(|(x, y)| values_bit_identical(x, y))
+        }
+        (Value::Record(xs), Value::Record(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|((kx, vx), (ky, vy))| kx == ky && values_bit_identical(vx, vy))
         }
         (
             Value::Atom {

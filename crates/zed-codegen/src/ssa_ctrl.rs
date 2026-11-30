@@ -12,7 +12,11 @@ use crate::proof_opts::NodeOptInfo;
 pub use crate::ssa_entry::emit_port_call;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
 
-fn bind_region_params<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, rid: RegionId, args: &[SsaVal]) {
+pub(crate) fn bind_region_params<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
+    args: &[SsaVal],
+) {
     let params = fl
         .mctx
         .zir
@@ -27,7 +31,7 @@ fn bind_region_params<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, rid: RegionId
     }
 }
 
-fn append_merge_params(
+pub(crate) fn append_merge_params(
     builder: &mut cranelift_frontend::FunctionBuilder<'_>,
     blk: Block,
     reprs: &[ValRepr],
@@ -41,7 +45,7 @@ fn append_merge_params(
     }
 }
 
-fn jump_with_results(
+pub(crate) fn jump_with_results(
     builder: &mut cranelift_frontend::FunctionBuilder<'_>,
     target: Block,
     vals: &[SsaVal],
@@ -57,7 +61,7 @@ fn jump_with_results(
     builder.ins().jump(target, &args);
 }
 
-fn unpack_block_results(
+pub(crate) fn unpack_block_results(
     builder: &cranelift_frontend::FunctionBuilder<'_>,
     blk: Block,
     reprs: &[ValRepr],
@@ -97,6 +101,15 @@ pub fn emit_gamma<M: Module>(
             .collect());
     }
 
+    if br_ids.len() == 2
+        && fwd_vids.is_empty()
+        && let Some(res) = crate::match_gen::try_emit_gamma_switch_chain(
+            fl, sel_vid, br_ids[0], br_ids[1], outputs, &out_reprs,
+        )?
+    {
+        return Ok(res);
+    }
+
     let sel_i64 = selector_as_i64(fl, sel_vid);
     let merge_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, merge_blk, &out_reprs);
@@ -109,18 +122,13 @@ pub fn emit_gamma<M: Module>(
             .ins()
             .brif(is_one, br_blocks[1], &[], br_blocks[0], &[]);
     } else {
-        for (idx, &blk) in br_blocks.iter().enumerate() {
-            if idx + 1 == br_blocks.len() {
-                fl.builder.ins().jump(blk, &[]);
-            } else {
-                let next_test = fl.builder.create_block();
-                let k = fl.builder.ins().iconst(types::I64, idx as i64);
-                let eq = fl.builder.ins().icmp(IntCC::Equal, sel_i64, k);
-                fl.builder.ins().brif(eq, blk, &[], next_test, &[]);
-                fl.builder.switch_to_block(next_test);
-                fl.builder.seal_block(next_test);
-            }
-        }
+        let default_blk = *crate::need(br_blocks.last(), "empty gamma branches")?;
+        let cases: Vec<(i64, Block)> = br_blocks[..br_blocks.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(idx, &blk)| (idx as i64, blk))
+            .collect();
+        crate::match_gen::emit_switch_dispatch(&mut fl.builder, sel_i64, &cases, default_blk);
     }
 
     for (&br_rid, &blk) in br_ids.iter().zip(br_blocks.iter()) {
@@ -296,27 +304,39 @@ fn emit_else_dispatch<M: Module>(
     handler_args.push(SsaVal::Word(caught.0, caught.1));
     handler_args.extend_from_slice(fwd_vals);
 
-    for arm in arm_list {
-        let hit_blk = fl.builder.create_block();
-        let next_blk = fl.builder.create_block();
-        let target_id = fl.builder.ins().iconst(types::I64, i64::from(arm.atom.0));
-        let matches = fl.builder.ins().icmp(IntCC::Equal, atom_id_val, target_id);
-        fl.builder.ins().brif(matches, hit_blk, &[], next_blk, &[]);
-
-        fl.builder.switch_to_block(hit_blk);
-        fl.builder.seal_block(hit_blk);
-        emit_else_arm(
+    if arm_list.len() >= 3 {
+        emit_else_switch(
             fl,
-            arm.handler,
-            caught,
+            arm_list,
             atom_id_val,
+            caught,
             &handler_args,
             merge_blk,
             out_reprs,
         )?;
+    } else {
+        for arm in arm_list {
+            let hit_blk = fl.builder.create_block();
+            let next_blk = fl.builder.create_block();
+            let target_id = fl.builder.ins().iconst(types::I64, i64::from(arm.atom.0));
+            let matches = fl.builder.ins().icmp(IntCC::Equal, atom_id_val, target_id);
+            fl.builder.ins().brif(matches, hit_blk, &[], next_blk, &[]);
 
-        fl.builder.switch_to_block(next_blk);
-        fl.builder.seal_block(next_blk);
+            fl.builder.switch_to_block(hit_blk);
+            fl.builder.seal_block(hit_blk);
+            emit_else_arm(
+                fl,
+                arm.handler,
+                caught,
+                atom_id_val,
+                &handler_args,
+                merge_blk,
+                out_reprs,
+            )?;
+
+            fl.builder.switch_to_block(next_blk);
+            fl.builder.seal_block(next_blk);
+        }
     }
 
     if let Some(def_rid) = default_arm {
@@ -332,6 +352,47 @@ fn emit_else_dispatch<M: Module>(
     } else {
         jump_with_results(&mut fl.builder, merge_blk, body_res, out_reprs);
     }
+    Ok(())
+}
+
+fn emit_else_switch<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    arm_list: &[zed_zir::ElseArm],
+    atom_id_val: Value,
+    caught: (Value, Value),
+    handler_args: &[SsaVal],
+    merge_blk: Block,
+    out_reprs: &[ValRepr],
+) -> Result<(), CodegenError> {
+    let mut key_map: std::collections::BTreeMap<i64, Block> = std::collections::BTreeMap::new();
+    let mut arm_blocks: Vec<(Block, RegionId)> = Vec::with_capacity(arm_list.len());
+    for arm in arm_list {
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            key_map.entry(i64::from(arm.atom.0))
+        {
+            let blk = fl.builder.create_block();
+            slot.insert(blk);
+            arm_blocks.push((blk, arm.handler));
+        }
+    }
+    let default_blk = fl.builder.create_block();
+    let cases: Vec<(i64, Block)> = key_map.into_iter().collect();
+    crate::match_gen::emit_switch_dispatch(&mut fl.builder, atom_id_val, &cases, default_blk);
+    for (blk, handler) in arm_blocks {
+        fl.builder.switch_to_block(blk);
+        fl.builder.seal_block(blk);
+        emit_else_arm(
+            fl,
+            handler,
+            caught,
+            atom_id_val,
+            handler_args,
+            merge_blk,
+            out_reprs,
+        )?;
+    }
+    fl.builder.switch_to_block(default_blk);
+    fl.builder.seal_block(default_blk);
     Ok(())
 }
 

@@ -14,8 +14,9 @@ use crate::abi_map::{
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
 use crate::ssa_coll::{
-    emit_array_get, emit_array_slice, emit_atom_is, emit_atom_wrap, emit_tuple_get,
-    emit_unary_rt_word, emit_word_seq_alloc,
+    emit_array_get, emit_array_slice, emit_atom_is, emit_atom_wrap, emit_is_any_atom,
+    emit_record_get, emit_record_make, emit_record_with, emit_tuple_get, emit_unary_rt_word,
+    emit_word_seq_alloc,
 };
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -165,6 +166,10 @@ pub fn emit_prim<M: Module>(
         PrimOp::AtomTag => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_tag, out_repr),
         PrimOp::AtomPayload => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_payload, out_repr),
         PrimOp::AtomIs(sym) => emit_atom_is(fl, sym.0, inputs, out_repr),
+        PrimOp::IsAnyAtom => emit_is_any_atom(fl, inputs, out_repr),
+        PrimOp::RecordMake => emit_record_make(fl, inputs, opt.reuse_from),
+        PrimOp::RecordGet(sym) => emit_record_get(fl, inputs, sym.0, out_repr),
+        PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
         _ => emit_scalar_or_boxed_prim(fl, op, inputs, out_repr, opt),
     }
 }

@@ -26,6 +26,8 @@ pub enum ObjTag {
     AtomPayload = 6,
     /// Closure carrying function pointer, arity (`flags`), and captured [`Word`]s.
     Closure = 7,
+    /// Sorted-field immutable structural record (`payload`: `[RecordField; cap]`).
+    Record = 8,
 }
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated Zed runtime object.
@@ -190,6 +192,11 @@ impl RtHeap {
     /// Decrements the reference count of an already-validated live heap word or scalar.
     pub(crate) fn release_live(&mut self, word: Word) {
         let _ = self.dec_rc(word);
+    }
+
+    /// Records one Perceus in-place reuse event in heap statistics.
+    pub(crate) fn bump_reuse_count(&mut self) {
+        self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
     }
 
     /// Increments the reference count of `word` (no-op for immediate scalars).
@@ -416,6 +423,19 @@ impl RtHeap {
                 let len = unsafe { ptr.as_ref().len as usize };
                 for i in 0..len {
                     if let Ok(child) = Self::ptr_of(self.closure_raw(ptr, len).1[i]) {
+                        self.drop_work.push(child);
+                    }
+                }
+            }
+            ObjTag::Record => {
+                #[expect(
+                    unsafe_code,
+                    reason = "reading field count of record being dropped or reused"
+                )]
+                // SAFETY: `ptr` is a live `Record` allocation owned by `&mut self`.
+                let len = unsafe { ptr.as_ref().len as usize };
+                for i in 0..len {
+                    if let Ok(child) = Self::ptr_of(self.record_slice_raw(ptr, len)[i].value) {
                         self.drop_work.push(child);
                     }
                 }

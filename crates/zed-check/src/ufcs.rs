@@ -29,7 +29,7 @@ pub(crate) struct MatchedCandidate {
 
 /// Builds the deterministic `SymId -> Vec<DefId>` UFCS/overload index from all
 /// registered callable signatures in `env.fn_sigs`.
-pub(crate) fn index_ufcs_candidates(env: &mut TypeEnv) {
+pub fn index_ufcs_candidates(env: &mut TypeEnv) {
     env.ufcs_by_name.clear();
     let mut entries: Vec<(SymId, DefId)> = env
         .fn_sigs

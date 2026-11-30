@@ -87,11 +87,7 @@ pub(crate) enum WithNode {
 }
 
 /// Registers a top-level `Decl::Struct` handle and name index during Pass 1a.
-pub(crate) fn register_struct_decl(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    mut decl_id: DeclId,
-) {
+pub fn register_struct_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
     while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
         decl_id = *decl;
     }
@@ -114,7 +110,7 @@ pub(crate) fn register_struct_decl(
 
 /// Lowers every registered top-level `struct` declaration in source order so
 /// method headers, function signatures, and constructors see canonical record types.
-pub(crate) fn lower_all_structs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
+pub fn lower_all_structs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
     for &(mut decl_id) in top_decls {
         while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
             decl_id = *decl;
@@ -129,7 +125,7 @@ pub(crate) fn lower_all_structs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top
 
 /// Resolves a `Type.method(...)` receiver name against lowered `struct`s,
 /// `type` aliases, and built-in primitive types.
-pub(crate) fn resolve_named_receiver_ty(
+pub fn resolve_named_receiver_ty(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     receiver: SymId,
@@ -390,7 +386,7 @@ fn handle_duplicate_struct_field(
 
 /// Checks default value expressions on a lowered `Decl::Struct` in declaration
 /// order, exposing earlier sibling fields in scope when bound by the resolver.
-pub(crate) fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_id: DeclId) {
+pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_id: DeclId) {
     let Some(def_id) = inputs.resolved.decl_def(decl_id) else {
         return;
     };

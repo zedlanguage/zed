@@ -268,6 +268,9 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         9 => abi::zed_rt_port_stderr_write as *const () as usize,
         10 => abi::zed_rt_port_stdin_read_line as *const () as usize,
         11 => abi::zed_rt_port_clock_monotonic_ns as *const () as usize,
+        12 => abi::zed_rt_record_new as *const () as usize,
+        13 => abi::zed_rt_record_get as *const () as usize,
+        14 => abi::zed_rt_record_with as *const () as usize,
         _ => 0,
     }
 }
@@ -298,6 +301,10 @@ export_shim!(zed_jit_atom_tag => rt_atoms::zed_jit_atom_tag : (c: *mut RtContext
 export_shim!(zed_jit_atom_payload_owned => rt_atoms::zed_jit_atom_payload_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
 export_shim!(zed_jit_atom_is => rt_atoms::zed_jit_atom_is : (c: *mut RtContext, wt: u64, wp: u64, id: u32) -> u8);
 export_shim!(zed_jit_user_atom_id => rt_atoms::zed_jit_user_atom_id : (c: *mut RtContext, wt: u64, wp: u64) -> i64);
+export_shim!(zed_jit_record_make_owned => rt_atoms::zed_jit_record_make_owned : (c: *mut RtContext, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_record_make_reuse_owned => rt_atoms::zed_jit_record_make_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_record_get_owned => rt_atoms::zed_jit_record_get_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, f: u32) -> Word);
+export_shim!(zed_jit_record_with_owned => rt_atoms::zed_jit_record_with_owned : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64, f: u32, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_closure_new_owned => rt_atoms::zed_jit_closure_new_owned : (c: *mut RtContext, fp: usize, ar: u16, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_closure_reuse_owned => rt_atoms::zed_jit_closure_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, fp: usize, ar: u16, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_drop_words => rt_atoms::zed_jit_drop_words : (c: *mut RtContext, p: *const Word, l: usize) -> ());

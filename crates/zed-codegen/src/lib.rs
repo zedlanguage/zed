@@ -8,6 +8,8 @@ pub mod closure_gen;
 pub mod dwarf5;
 pub mod jit;
 pub mod lld_link;
+pub mod match_gen;
+mod match_plan;
 pub mod obj_emit;
 mod proof_fold;
 pub mod proof_opts;
@@ -17,6 +19,8 @@ pub mod rt_atoms;
 pub mod rt_cmp;
 #[cfg(test)]
 mod rt_oom_tests;
+#[cfg(test)]
+mod rt_record_tests;
 pub mod rt_shims;
 pub mod rt_symbols;
 #[cfg(test)]
@@ -44,6 +48,7 @@ pub use abi_map::{AtomTable, SsaVal, ValRepr};
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
 pub use lld_link::{LinkConfig, LinkedBinary, link_executable};
+pub use match_gen::dump_module_clif;
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
     check_standalone_elf, decode_port_caps, emit_module_object, encode_port_caps,

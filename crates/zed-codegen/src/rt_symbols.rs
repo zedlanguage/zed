@@ -87,6 +87,14 @@ pub struct RtSymbols {
     pub i64_div_floor: ClifFuncId,
     /// `zed_jit_i64_rem_pos(a, b) -> i64`
     pub i64_rem_pos: ClifFuncId,
+    /// `zed_jit_record_make_owned(ctx, ptr, len) -> Word`
+    pub record_make: ClifFuncId,
+    /// `zed_jit_record_make_reuse_owned(ctx, old, ptr, len) -> Word`
+    pub record_make_reuse: ClifFuncId,
+    /// `zed_jit_record_get_owned(ctx, atoms, rec, field_id) -> Word`
+    pub record_get: ClifFuncId,
+    /// `zed_jit_record_with_owned(ctx, atoms, base, field_id, val) -> Word`
+    pub record_with: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -169,6 +177,18 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ),
     ("zed_jit_i64_div_floor", &[I64, I64], &[I64]),
     ("zed_jit_i64_rem_pos", &[I64, I64], &[I64]),
+    ("zed_jit_record_make_owned", &[I64, I64, I64], WORD),
+    (
+        "zed_jit_record_make_reuse_owned",
+        &[I64, I64, I64, I64, I64],
+        WORD,
+    ),
+    ("zed_jit_record_get_owned", &[I64, I64, I64, I64, I32], WORD),
+    (
+        "zed_jit_record_with_owned",
+        &[I64, I64, I64, I64, I32, I64, I64],
+        WORD,
+    ),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -263,6 +283,22 @@ fn register_jit_coll_symbols(builder: &mut JITBuilder) {
         (
             "zed_jit_atom_payload_owned",
             rt_atoms::zed_jit_atom_payload_owned as *const u8,
+        ),
+        (
+            "zed_jit_record_make_owned",
+            rt_atoms::zed_jit_record_make_owned as *const u8,
+        ),
+        (
+            "zed_jit_record_make_reuse_owned",
+            rt_atoms::zed_jit_record_make_reuse_owned as *const u8,
+        ),
+        (
+            "zed_jit_record_get_owned",
+            rt_atoms::zed_jit_record_get_owned as *const u8,
+        ),
+        (
+            "zed_jit_record_with_owned",
+            rt_atoms::zed_jit_record_with_owned as *const u8,
         ),
     ];
     for &(name, ptr) in entries {
@@ -368,5 +404,9 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         prim_binary: ids[34],
         i64_div_floor: ids[35],
         i64_rem_pos: ids[36],
+        record_make: ids[37],
+        record_make_reuse: ids[38],
+        record_get: ids[39],
+        record_with: ids[40],
     })
 }

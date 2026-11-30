@@ -6,7 +6,8 @@ use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
 use zed_check::{
     CheckInputs, CheckMode, ElaboratedUnit, FnContext, FnSig, ParamSig, TypeEnv, TypedUnit,
-    elaborate_unit_checked, lower_builtin_type_name, lower_type,
+    elaborate_unit_checked, index_ufcs_candidates, lower_all_structs, lower_type,
+    register_struct_decl, resolve_named_receiver_ty,
 };
 use zed_diag::Severity;
 use zed_hash::{Digest, FastHashMap};
@@ -22,20 +23,17 @@ use crate::StageError;
 use crate::ast_walk::unwrap_decl_id;
 use crate::residual::{ResidualZir, build_residual_zir};
 
-/// Registers top-level type aliases, function/method headers, signatures, and
-/// annotated bindings into `env` without checking bodies (Pass 1).
+/// Registers top-level structs, type aliases, function/method headers, signatures,
+/// annotated bindings, and UFCS candidates into `env` without checking bodies (Pass 1).
 pub(crate) fn seed_unit_headers(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
     for &raw_id in top_decls {
-        let id = unwrap_decl_id(inputs.ast, raw_id);
-        if let Some(Decl::TypeAlias { ty, .. }) = inputs.ast.decl(id)
-            && let Some(def_id) = inputs.resolved.decl_def(id)
-        {
-            env.type_aliases.insert(def_id, *ty);
-        }
+        register_struct_decl(env, inputs, raw_id);
     }
+    lower_all_structs(env, inputs, top_decls);
     for &raw_id in top_decls {
         seed_single_decl_header(env, inputs, unwrap_decl_id(inputs.ast, raw_id));
     }
+    index_ufcs_candidates(env);
 }
 
 fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: DeclId) {
@@ -152,11 +150,7 @@ fn insert_callable_sig(
 }
 
 fn resolve_receiver_ty(env: &mut TypeEnv, inputs: &CheckInputs<'_>, receiver: SymId) -> TypeId {
-    inputs
-        .interner
-        .resolve(receiver)
-        .and_then(|s| lower_builtin_type_name(&mut env.arena, s))
-        .unwrap_or(env.arena.any)
+    resolve_named_receiver_ty(env, inputs, receiver)
 }
 
 /// Binds a function or method declaration's parameters into `env` and returns its [`FnContext`].
