@@ -1,18 +1,53 @@
-//! Incremental compilation pipeline driver for Zed.
+//! End-to-end interleaved compilation pipeline driver for Zed (`R1-09`).
 //!
-//! Connects the strictly acyclic compiler layers in order:
-//! `Source -> Lex/Parse -> Check -> ZIR -> Opt -> Verify -> Codegen/Eval`.
+//! Connects all strictly acyclic compiler layers without hidden global state:
+//! `SourceMap -> zed-syntax -> zed-resolve -> zed-stage (Check <-> PE DAG) ->
+//! ResidualZir + ModuleRcPlan -> zed-codegen (Cranelift JIT / DWARF5 AOT ELF)`
+//! alongside the permanent differential oracle (`JIT == AOT == zed-kernel`).
+
+#![forbid(unsafe_code)]
+
+pub mod diag_bridge;
+pub mod oracle;
+pub mod pipeline;
+mod replay_host;
+pub mod test_runner;
+pub mod value_codec;
 
 use thiserror::Error;
-use zed_codegen::{CodegenError, OptLevel};
+use zed_codegen::CodegenError;
 use zed_diag::Diagnostic;
 use zed_hash::ContentAddress;
 use zed_intern::Interner;
+use zed_kernel::KernelError;
 use zed_opt::{OptError, fold_constants};
+use zed_rt::PortError;
 use zed_span::FileId;
+use zed_stage::StageError;
 use zed_syntax::{SyntaxError, lex};
 use zed_verify::{Grade, VerifyError, verify_hash_chain};
 use zed_zir::ZirGraph;
+
+pub use diag_bridge::{
+    DiagFormat, collect_unit_diagnostics, cycle_witnesses_to_docs, render_diagnostics,
+    resolve_errors_to_docs, syntax_errors_to_docs,
+};
+pub use oracle::{
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, verify_differential,
+    verify_native_parity, verify_port_replay_parity,
+};
+pub use pipeline::{
+    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
+    RunOutput, build_aot, compile_source, emit_aot_object, format_source, link_aot_object,
+    replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
+};
+pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_source};
+pub use value_codec::{
+    format_word_canonical, format_word_surface, kernel_to_word, values_bit_identical,
+    word_to_kernel,
+};
+pub use zed_codegen::{AotOutputMode, OptLevel};
+pub use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, StdPortHost};
 
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,15 +64,73 @@ pub enum DriverError {
     /// Lexical or syntax failure.
     #[error("syntax error: {0}")]
     Syntax(#[from] SyntaxError),
+    /// Interleaved staging or elaboration error.
+    #[error("staging error: {0}")]
+    Stage(#[from] StageError),
     /// Optimization pass failure.
     #[error("optimization error: {0}")]
     Opt(#[from] OptError),
     /// Independent certificate verification failure.
     #[error("certificate verification failed: {0}")]
     Verify(#[from] VerifyError),
-    /// Native code generation error.
+    /// Native code generation or linking error.
     #[error("codegen error: {0}")]
     Codegen(#[from] CodegenError),
+    /// Reference kernel evaluation failure.
+    #[error("kernel error: {0}")]
+    Kernel(#[from] KernelError),
+    /// Runtime port or replay log verification failure.
+    #[error("port/replay error: {0}")]
+    Port(#[from] PortError),
+    /// Runtime heap or value conversion error.
+    #[error("runtime error: {0}")]
+    Runtime(String),
+    /// Filesystem or subprocess I/O failure.
+    #[error("I/O error: {0}")]
+    Io(String),
+    /// Compilation stopped due to one or more frontend/type/staging diagnostics.
+    #[error("compilation failed with {error_count} error(s):\n{rendered}")]
+    CompileFailed {
+        /// Number of error diagnostics emitted.
+        error_count: usize,
+        /// Rendered diagnostic text.
+        rendered: String,
+    },
+    /// Compiled unit lacked a runnable entry function (`main`).
+    #[error("compiled module has no entry function")]
+    MissingEntry,
+    /// Native execution left unreleased RC heap objects.
+    #[error("runtime RC heap leak detected ({live_objects} live object(s))")]
+    HeapLeak {
+        /// Number of leaked heap objects.
+        live_objects: u64,
+    },
+    /// Differential oracle detected divergence between execution tiers.
+    #[error("differential oracle mismatch at {stage}: expected `{expected}`, got `{actual}`")]
+    OracleMismatch {
+        /// Comparison stage identifier.
+        stage: &'static str,
+        /// Expected canonical value or invariant.
+        expected: String,
+        /// Observed value.
+        actual: String,
+    },
+}
+
+pub(crate) fn rt_err(err: impl std::fmt::Display) -> DriverError {
+    DriverError::Runtime(err.to_string())
+}
+
+pub(crate) fn io_err(err: impl std::fmt::Display) -> DriverError {
+    DriverError::Io(err.to_string())
+}
+
+pub(crate) fn check_zero_leaks(rt: &zed_rt::RtContext) -> Result<u64, DriverError> {
+    let live_objects = rt.heap.live_objects();
+    if live_objects != 0 {
+        return Err(DriverError::HeapLeak { live_objects });
+    }
+    Ok(0)
 }
 
 /// Summary produced by checking a source unit.
@@ -60,13 +153,15 @@ pub struct RunSummary {
     pub result: i64,
 }
 
-/// Lexes and checks `source`, returning token statistics and sorted diagnostics.
+/// Lexes and checks `source` through the interleaved `Check <-> PE` pipeline,
+/// returning token statistics and canonically sorted [`Diagnostic`]s.
 pub fn check_source(source: &str) -> Result<CheckSummary, DriverError> {
     let mut interner = Interner::new();
     let tokens = lex(FileId(0), source, &mut interner)?;
+    let unit = compile_source("<memory>", source, CompileConfig::default())?;
     Ok(CheckSummary {
         token_count: tokens.len().saturating_sub(1),
-        diagnostics: Vec::new(),
+        diagnostics: unit.diagnostics.as_slice().to_vec(),
     })
 }
 
@@ -122,5 +217,34 @@ mod tests {
         let run = optimize_verify_and_run_i64(&graph, OptLevel::Fast).unwrap();
         assert_eq!(run.grade, Grade::Proved);
         assert_eq!(run.result, 42);
+
+        // Cover lex failure in `check_source`, invalid graph, and leak/error helpers.
+        assert!(matches!(
+            check_source("x = @;\n"),
+            Err(DriverError::Syntax(_))
+        ));
+        let bad_graph = ZirGraph { regions: vec![] };
+        assert!(optimize_verify_and_run_i64(&bad_graph, OptLevel::Fast).is_err());
+        let bad_op_graph = ZirGraph {
+            regions: vec![ZirRegion {
+                nodes: vec![ZirNode {
+                    op: ZirOp::MakeTuple,
+                    inputs: vec![],
+                }],
+                result: Some(NodeId(0)),
+            }],
+        };
+        assert!(optimize_verify_and_run_i64(&bad_op_graph, OptLevel::Fast).is_err());
+
+        let mut rt = zed_rt::RtContext::default();
+        assert_eq!(check_zero_leaks(&rt), Ok(0));
+        let w = rt.heap.alloc_rope_str("probe").unwrap();
+        assert_eq!(
+            check_zero_leaks(&rt),
+            Err(DriverError::HeapLeak { live_objects: 1 })
+        );
+        rt.heap.dec_rc(w).unwrap();
+        assert!(matches!(rt_err("r"), DriverError::Runtime(_)));
+        assert!(matches!(io_err("i"), DriverError::Io(_)));
     }
 }

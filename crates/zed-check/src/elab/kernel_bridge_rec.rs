@@ -1,16 +1,197 @@
 //! Call-graph collection and call-by-value Z-combinator lowering for self and
 //! mutually recursive functions in [`KernelLowerer`].
 
+use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{AstArena, BindTarget, CallArg, Decl, Expr, ExprId, Param, Stmt, StmtId};
 
-use crate::elab::ElabError;
-use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge::{KTopBind, KernelLowerer, def_sym};
+use crate::elab::{ElabError, unwrap_annotated};
 use crate::env::TypedUnit;
+
+/// Emits all top-level bindings and functions in unified Tarjan SCC dependency
+/// order so top-level bindings calling pure functions and functions referencing
+/// top-level bindings both see every dependency bound in `preamble`.
+pub(crate) fn emit_items_in_scc_order(ctx: &mut KernelLowerer<'_>) -> Result<(), ElabError> {
+    let mut binds: Vec<Option<KTopBind>> = std::mem::take(&mut ctx.top_binds)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let bind_count = binds.len();
+    if bind_count + ctx.func_order.len() == 0 {
+        return Ok(());
+    }
+    let graph = build_top_item_graph(ctx, &binds);
+    let sccs = tarjan_scc(&graph);
+    for comp in &sccs.components {
+        emit_scc_component(ctx, &graph, &mut binds, bind_count, comp)?;
+    }
+    Ok(())
+}
+
+struct TopItemIndex {
+    by_def: FastHashMap<DefId, u32>,
+    by_name: FastHashMap<SymId, u32>,
+}
+
+fn build_top_item_graph(ctx: &KernelLowerer<'_>, binds: &[Option<KTopBind>]) -> DiGraph {
+    let bind_count = binds.len();
+    let mut idx = TopItemIndex {
+        by_def: FastHashMap::default(),
+        by_name: FastHashMap::default(),
+    };
+    let mut scratch = Vec::new();
+    for (bi, slot) in binds.iter().enumerate() {
+        if let Some(b) = slot {
+            scratch.clear();
+            ctx.bind_def_ids(b, &mut scratch);
+            let node_idx = u32::try_from(bi).unwrap_or(u32::MAX);
+            for &d in &scratch {
+                idx.by_def.insert(d, node_idx);
+            }
+            for target in &b.targets {
+                if let BindTarget::Name(sym) = *target {
+                    idx.by_name.insert(sym, node_idx);
+                }
+            }
+        }
+    }
+    for (fi, &def_id) in ctx.func_order.iter().enumerate() {
+        let node_idx = u32::try_from(bind_count + fi).unwrap_or(u32::MAX);
+        idx.by_def.insert(def_id, node_idx);
+        if let Some(info) = ctx.func_infos.get(&def_id)
+            && !info.is_method
+        {
+            idx.by_name.insert(info.name, node_idx);
+        }
+    }
+    let mut gb = DiGraphBuilder::with_nodes(bind_count + ctx.func_order.len());
+    let mut deps = CalleeDeps::default();
+    for (bi, slot) in binds.iter().enumerate() {
+        if let Some(b) = slot {
+            add_item_edges(ctx, &idx, bi, &[b.value], &[], &mut deps, &mut gb);
+        }
+    }
+    let mut roots = Vec::new();
+    for (fi, &def_id) in ctx.func_order.iter().enumerate() {
+        if let Some(info) = ctx.func_infos.get(&def_id) {
+            roots.clear();
+            roots.push(info.body);
+            roots.extend(info.params.iter().filter_map(|p| p.default));
+            add_item_edges(
+                ctx,
+                &idx,
+                bind_count + fi,
+                &roots,
+                &info.params,
+                &mut deps,
+                &mut gb,
+            );
+        }
+    }
+    gb.build()
+}
+
+#[derive(Default)]
+struct CalleeDeps {
+    defs: Vec<DefId>,
+    pun_syms: Vec<SymId>,
+}
+
+fn add_item_edges(
+    ctx: &KernelLowerer<'_>,
+    idx: &TopItemIndex,
+    src_idx: usize,
+    roots: &[ExprId],
+    shadowed_params: &[Param],
+    deps: &mut CalleeDeps,
+    gb: &mut DiGraphBuilder,
+) {
+    deps.defs.clear();
+    deps.pun_syms.clear();
+    for &expr in roots {
+        collect_direct_callees(ctx.ast, ctx.resolved, ctx.typed, expr, deps);
+    }
+    let src = DsNodeId(u32::try_from(src_idx).unwrap_or(u32::MAX));
+    for &dep in &deps.defs {
+        if let Some(&dst) = idx.by_def.get(&dep) {
+            gb.add_edge(src, DsNodeId(dst));
+        }
+    }
+    for &sym in &deps.pun_syms {
+        if !shadowed_params.iter().any(|p| p.name == sym)
+            && let Some(&dst) = idx.by_name.get(&sym)
+        {
+            gb.add_edge(src, DsNodeId(dst));
+        }
+    }
+}
+
+fn emit_scc_component(
+    ctx: &mut KernelLowerer<'_>,
+    graph: &DiGraph,
+    binds: &mut [Option<KTopBind>],
+    bind_count: usize,
+    comp: &[DsNodeId],
+) -> Result<(), ElabError> {
+    let mut fn_defs = Vec::new();
+    for &u in comp {
+        let raw = u.0 as usize;
+        if raw < bind_count {
+            if let Some(b) = binds[raw].take() {
+                ctx.emit_single_bind(b)?;
+            }
+        } else {
+            fn_defs.push((u, ctx.func_order[raw - bind_count]));
+        }
+    }
+    match fn_defs.as_slice() {
+        [] => Ok(()),
+        &[(u, def_id)] => ctx.emit_single_func(def_id, graph.successors(u).contains(&u)),
+        many => {
+            let defs: Vec<DefId> = many.iter().map(|&(_, d)| d).collect();
+            emit_mutual_scc(ctx, &defs)
+        }
+    }
+}
+
+fn alloc_tuple_get(ctx: &mut KernelLowerer<'_>, tup_sym: SymId, slot: usize, span: Span) -> TermId {
+    let tup_ref = ctx.arena.alloc_spanned(Term::Var(tup_sym), span);
+    let idx = ctx
+        .arena
+        .alloc_spanned(Term::Lit(Value::Int(Int::from(slot as i64))), span);
+    ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::TupleGet,
+            args: vec![tup_ref, idx],
+        },
+        span,
+    )
+}
+
+fn alloc_app(ctx: &mut KernelLowerer<'_>, callee: TermId, args: Vec<TermId>, span: Span) -> TermId {
+    ctx.arena.alloc_spanned(Term::App { callee, args }, span)
+}
+
+fn alloc_lam(ctx: &mut KernelLowerer<'_>, params: Vec<SymId>, body: TermId, span: Span) -> TermId {
+    ctx.arena.alloc_spanned(Term::Lambda { params, body }, span)
+}
+
+fn alloc_let(
+    ctx: &mut KernelLowerer<'_>,
+    name: SymId,
+    value: TermId,
+    body: TermId,
+    span: Span,
+) -> TermId {
+    ctx.arena
+        .alloc_spanned(Term::Let { name, value, body }, span)
+}
 
 pub(crate) fn emit_mutual_scc(
     ctx: &mut KernelLowerer<'_>,
@@ -27,29 +208,13 @@ pub(crate) fn emit_mutual_scc(
     let tup = ctx
         .arena
         .alloc_spanned(Term::Tuple(lam_terms.iter().map(|x| x.2).collect()), span);
-    let pack = ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: vec![rec_fn_sym],
-            body: tup,
-        },
-        span,
-    );
+    let pack = alloc_lam(ctx, vec![rec_fn_sym], tup, span);
     let fixed_tup = apply_thunk_z(ctx, pack, span);
     let scc_sym = ctx.fresh_sym();
     ctx.preamble.push((scc_sym, fixed_tup));
 
     for (slot, (def_id, name, _, fspan)) in lam_terms.into_iter().enumerate() {
-        let scc_ref = ctx.arena.alloc_spanned(Term::Var(scc_sym), fspan);
-        let idx = ctx
-            .arena
-            .alloc_spanned(Term::Lit(Value::Int(Int::from(slot as i64))), fspan);
-        let proj = ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::TupleGet,
-                args: vec![scc_ref, idx],
-            },
-            fspan,
-        );
+        let proj = alloc_tuple_get(ctx, scc_sym, slot, fspan);
         let fn_sym = def_sym(def_id);
         ctx.preamble.push((fn_sym, proj));
         let _ = ctx.def_terms.insert(def_id, proj);
@@ -64,18 +229,16 @@ fn lower_mutual_member(
     defs: &[DefId],
     rec_fn_sym: SymId,
 ) -> Result<Option<(DefId, SymId, TermId, Span)>, ElabError> {
-    let (name, params, is_method, body_expr, span) = {
-        let Some(info) = ctx.func_infos.get(&def_id) else {
-            return Ok(None);
-        };
-        (
-            info.name,
-            info.params.clone(),
-            info.is_method,
-            info.body,
-            info.span,
-        )
+    let Some(info) = ctx.func_infos.get(&def_id) else {
+        return Ok(None);
     };
+    let (name, params, is_method, body_expr, span) = (
+        info.name,
+        info.params.clone(),
+        info.is_method,
+        info.body,
+        info.span,
+    );
     let mark = ctx.sym_undo.len();
     let param_syms = ctx.bind_func_params(&params, is_method);
     let mut body_term = ctx.lower_expr_iter(body_expr)?;
@@ -83,49 +246,13 @@ fn lower_mutual_member(
 
     let tup_sym = ctx.fresh_sym();
     for (slot, &peer_def) in defs.iter().enumerate().rev() {
-        let tup_ref = ctx.arena.alloc_spanned(Term::Var(tup_sym), span);
-        let idx = ctx
-            .arena
-            .alloc_spanned(Term::Lit(Value::Int(Int::from(slot as i64))), span);
-        let get = ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::TupleGet,
-                args: vec![tup_ref, idx],
-            },
-            span,
-        );
-        body_term = ctx.arena.alloc_spanned(
-            Term::Let {
-                name: def_sym(peer_def),
-                value: get,
-                body: body_term,
-            },
-            span,
-        );
+        let get = alloc_tuple_get(ctx, tup_sym, slot, span);
+        body_term = alloc_let(ctx, def_sym(peer_def), get, body_term, span);
     }
     let rec_var = ctx.arena.alloc_spanned(Term::Var(rec_fn_sym), span);
-    let call_rec = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: rec_var,
-            args: Vec::new(),
-        },
-        span,
-    );
-    let wrapped_body = ctx.arena.alloc_spanned(
-        Term::Let {
-            name: tup_sym,
-            value: call_rec,
-            body: body_term,
-        },
-        span,
-    );
-    let lam = ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: param_syms,
-            body: wrapped_body,
-        },
-        span,
-    );
+    let call_rec = alloc_app(ctx, rec_var, Vec::new(), span);
+    let wrapped_body = alloc_let(ctx, tup_sym, call_rec, body_term, span);
+    let lam = alloc_lam(ctx, param_syms, wrapped_body, span);
     Ok(Some((def_id, name, lam, span)))
 }
 
@@ -136,142 +263,54 @@ pub(crate) fn wrap_z_combinator(
     arity: usize,
     span: Span,
 ) -> TermId {
-    let gen_f = ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: vec![fn_sym],
-            body: inner_lam,
-        },
-        span,
-    );
-    let f_sym = ctx.fresh_sym();
-    let h1 = z_half(ctx, f_sym, arity, span);
-    let h2 = z_half(ctx, f_sym, arity, span);
-    let app_z = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: h1,
-            args: vec![h2],
-        },
-        span,
-    );
-    ctx.arena.alloc_spanned(
-        Term::Let {
-            name: f_sym,
-            value: gen_f,
-            body: app_z,
-        },
-        span,
-    )
-}
-
-fn z_half(ctx: &mut KernelLowerer<'_>, f_sym: SymId, arity: usize, span: Span) -> TermId {
-    let x_sym = ctx.fresh_sym();
-    let arg_syms: Vec<SymId> = (0..arity).map(|_| ctx.fresh_sym()).collect();
-    let x1 = ctx.arena.alloc_spanned(Term::Var(x_sym), span);
-    let x2 = ctx.arena.alloc_spanned(Term::Var(x_sym), span);
-    let xx = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: x1,
-            args: vec![x2],
-        },
-        span,
-    );
-    let fwd_args: Vec<TermId> = arg_syms
-        .iter()
-        .map(|&s| ctx.arena.alloc_spanned(Term::Var(s), span))
-        .collect();
-    let eta_body = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: xx,
-            args: fwd_args,
-        },
-        span,
-    );
-    let eta = ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: arg_syms,
-            body: eta_body,
-        },
-        span,
-    );
-    let f_ref = ctx.arena.alloc_spanned(Term::Var(f_sym), span);
-    let call_f = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: f_ref,
-            args: vec![eta],
-        },
-        span,
-    );
-    ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: vec![x_sym],
-            body: call_f,
-        },
-        span,
-    )
+    let gen_f = alloc_lam(ctx, vec![fn_sym], inner_lam, span);
+    apply_z_fixed(ctx, gen_f, Some(arity), span)
 }
 
 fn apply_thunk_z(ctx: &mut KernelLowerer<'_>, pack: TermId, span: Span) -> TermId {
-    let p_sym = ctx.fresh_sym();
-    let h1 = thunk_z_half(ctx, p_sym, span);
-    let h2 = thunk_z_half(ctx, p_sym, span);
-    let app = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: h1,
-            args: vec![h2],
-        },
-        span,
-    );
-    ctx.arena.alloc_spanned(
-        Term::Let {
-            name: p_sym,
-            value: pack,
-            body: app,
-        },
-        span,
-    )
+    apply_z_fixed(ctx, pack, None, span)
 }
 
-fn thunk_z_half(ctx: &mut KernelLowerer<'_>, p_sym: SymId, span: Span) -> TermId {
+fn apply_z_fixed(
+    ctx: &mut KernelLowerer<'_>,
+    gen_term: TermId,
+    arity: Option<usize>,
+    span: Span,
+) -> TermId {
+    let f_sym = ctx.fresh_sym();
+    let h1 = z_half(ctx, f_sym, arity, span);
+    let h2 = z_half(ctx, f_sym, arity, span);
+    let app = alloc_app(ctx, h1, vec![h2], span);
+    alloc_let(ctx, f_sym, gen_term, app, span)
+}
+
+fn z_half(ctx: &mut KernelLowerer<'_>, f_sym: SymId, arity: Option<usize>, span: Span) -> TermId {
     let x_sym = ctx.fresh_sym();
     let x1 = ctx.arena.alloc_spanned(Term::Var(x_sym), span);
     let x2 = ctx.arena.alloc_spanned(Term::Var(x_sym), span);
-    let xx = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: x1,
-            args: vec![x2],
-        },
-        span,
-    );
-    let thunk = ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: Vec::new(),
-            body: xx,
-        },
-        span,
-    );
-    let p_ref = ctx.arena.alloc_spanned(Term::Var(p_sym), span);
-    let call_p = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: p_ref,
-            args: vec![thunk],
-        },
-        span,
-    );
-    ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: vec![x_sym],
-            body: call_p,
-        },
-        span,
-    )
+    let xx = alloc_app(ctx, x1, vec![x2], span);
+    let wrapped = if let Some(n) = arity {
+        let arg_syms: Vec<SymId> = (0..n).map(|_| ctx.fresh_sym()).collect();
+        let fwd_args: Vec<TermId> = arg_syms
+            .iter()
+            .map(|&s| ctx.arena.alloc_spanned(Term::Var(s), span))
+            .collect();
+        let eta_body = alloc_app(ctx, xx, fwd_args, span);
+        alloc_lam(ctx, arg_syms, eta_body, span)
+    } else {
+        alloc_lam(ctx, Vec::new(), xx, span)
+    };
+    let f_ref = ctx.arena.alloc_spanned(Term::Var(f_sym), span);
+    let call_f = alloc_app(ctx, f_ref, vec![wrapped], span);
+    alloc_lam(ctx, vec![x_sym], call_f, span)
 }
 
-pub(crate) fn collect_direct_callees(
+fn collect_direct_callees(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     typed: &TypedUnit,
     root: ExprId,
-    out: &mut Vec<DefId>,
+    out: &mut CalleeDeps,
 ) {
     let mut expr_work = vec![root];
     let mut stmt_work: Vec<StmtId> = Vec::new();
@@ -282,17 +321,42 @@ pub(crate) fn collect_direct_callees(
                     expr_work.push(*value);
                 }
                 Some(Stmt::Return(es)) => expr_work.extend(es.iter().copied()),
+                Some(Stmt::Decl(did)) => push_nested_decl(ast, *did, &mut expr_work),
                 _ => {}
             }
         }
         if let Some(eid) = expr_work.pop() {
             if let Some(def_id) = typed.selected_call(eid) {
-                out.push(def_id);
+                out.defs.push(def_id);
             }
             if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
-                out.push(*def_id);
+                out.defs.push(*def_id);
             }
-            push_expr_children(ast, eid, &mut expr_work, &mut stmt_work);
+            push_expr_children(ast, eid, &mut expr_work, &mut stmt_work, &mut out.pun_syms);
+        }
+    }
+}
+
+fn push_nested_decl(ast: &AstArena, raw_id: zed_syntax::ast::DeclId, exprs: &mut Vec<ExprId>) {
+    let did = unwrap_annotated(ast, raw_id);
+    match ast.decl(did) {
+        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+            exprs.extend(params.iter().filter_map(|p| p.default));
+            exprs.push(*body);
+        }
+        Some(Decl::Bind { value, .. } | Decl::Push { value, .. } | Decl::Expr(value)) => {
+            exprs.push(*value);
+        }
+        _ => {}
+    }
+}
+
+fn push_call_args(args: &[CallArg], exprs: &mut Vec<ExprId>, pun_syms: &mut Vec<SymId>) {
+    for a in args {
+        if let Some(v) = a.value {
+            exprs.push(v);
+        } else if let Some(sym) = a.label {
+            pun_syms.push(sym);
         }
     }
 }
@@ -302,6 +366,7 @@ fn push_expr_children(
     eid: ExprId,
     exprs: &mut Vec<ExprId>,
     stmts: &mut Vec<StmtId>,
+    pun_syms: &mut Vec<SymId>,
 ) {
     let Some(expr) = ast.expr(eid) else {
         return;
@@ -328,27 +393,24 @@ fn push_expr_children(
             }
         }
         Expr::Tuple(items) | Expr::Array(items) => exprs.extend(items.iter().copied()),
-        _ => push_ctrl_children(expr, exprs, stmts),
+        _ => push_ctrl_children(expr, exprs, stmts, pun_syms),
     }
 }
 
-fn push_ctrl_children(expr: &Expr, exprs: &mut Vec<ExprId>, stmts: &mut Vec<StmtId>) {
+fn push_ctrl_children(
+    expr: &Expr,
+    exprs: &mut Vec<ExprId>,
+    stmts: &mut Vec<StmtId>,
+    pun_syms: &mut Vec<SymId>,
+) {
     match expr {
         Expr::Call { callee, args } => {
             exprs.push(*callee);
-            for a in args {
-                if let Some(v) = a.value {
-                    exprs.push(v);
-                }
-            }
+            push_call_args(args, exprs, pun_syms);
         }
         Expr::MethodCall { receiver, args, .. } => {
             exprs.push(*receiver);
-            for a in args {
-                if let Some(v) = a.value {
-                    exprs.push(v);
-                }
-            }
+            push_call_args(args, exprs, pun_syms);
         }
         Expr::Block {
             stmts: bstmts,
@@ -359,7 +421,10 @@ fn push_ctrl_children(expr: &Expr, exprs: &mut Vec<ExprId>, stmts: &mut Vec<Stmt
                 exprs.push(*t);
             }
         }
-        Expr::Lambda { body, .. } => exprs.push(*body),
+        Expr::Lambda { params, body } => {
+            exprs.extend(params.iter().filter_map(|p| p.default));
+            exprs.push(*body);
+        }
         Expr::If {
             cond,
             then_branch,
@@ -380,6 +445,9 @@ fn push_ctrl_children(expr: &Expr, exprs: &mut Vec<ExprId>, stmts: &mut Vec<Stmt
         Expr::Match { scrutinee, arms } => {
             exprs.push(*scrutinee);
             for a in arms {
+                if let Some(g) = a.guard {
+                    exprs.push(g);
+                }
                 exprs.push(a.body);
             }
         }

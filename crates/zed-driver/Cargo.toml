@@ -1,6 +1,6 @@
 [package]
 name = "zed-driver"
-description = "Incremental compiler pipeline driver orchestrating parse, resolve, check, ZIR, opt, verify, and codegen"
+description = "End-to-end interleaved compiler pipeline driver, native JIT/AOT/replay runner, and permanent differential oracle"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -9,15 +9,24 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+zed-check = { path = "../zed-check" }
 zed-codegen.workspace = true
 zed-diag.workspace = true
 zed-hash.workspace = true
 zed-intern.workspace = true
+zed-kernel.workspace = true
+zed-num.workspace = true
 zed-opt.workspace = true
+zed-resolve = { path = "../zed-resolve" }
+zed-rt = { path = "../zed-rt" }
 zed-span.workspace = true
+zed-stage = { path = "../zed-stage" }
 zed-syntax.workspace = true
 zed-verify.workspace = true
 zed-zir.workspace = true
+
+[dev-dependencies]
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

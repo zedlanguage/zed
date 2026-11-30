@@ -5,7 +5,7 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 4a (R1-07c Interleaved Check/PE DAG + R1-08a Cranelift JIT Backend)
+Current wave: Wave 4b (R1-09 Driver, CLI & Permanent JIT==AOT==Kernel Oracle)
 
 ## How to read it
 
@@ -64,7 +64,7 @@ Current wave: Wave 4a (R1-07c Interleaved Check/PE DAG + R1-08a Cranelift JIT Ba
 | 8 | R1-07c | Done: Interleaved Check/PE compilation DAG foundation: barrier-aware zed-check cone entry points, zed-stage CompileDag scheduler, and R1 pure constant/call PE | M | yes | R1-07b | `crates/zed-check`, `crates/zed-stage` |
 | 8 | R1-08a | Done: zed-codegen SSA Cranelift JIT backend lowering typed ZIR functions and closures to native machine code | L | yes | R1-03b, R1-07b | `crates/zed-codegen` |
 | 9 | R1-08b | Done: zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-08a | `crates/zed-codegen` |
-| 10 | R1-09 | End-to-end R1 milestone: DAG-driven zedc run/build/fmt/test/replay with permanent differential oracle (JIT == AOT == kernel) and scaling checks | M | no | R1-07c, R1-08b | `crates/zed-driver`, `crates/zedc` |
+| 10 | R1-09 | Done: End-to-end R1 milestone: DAG-driven zedc run/build/fmt/test/replay with permanent differential oracle (JIT == AOT == kernel) and scaling checks | M | no | R1-07c, R1-08b | `crates/zed-driver`, `crates/zedc` |
 | 11 | R2-01 | R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
 | 11 | R2-03 | R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver` |
 | 12 | R2-02 | R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-codegen` |
@@ -222,10 +222,10 @@ Current wave: Wave 4a (R1-07c Interleaved Check/PE DAG + R1-08a Cranelift JIT Ba
 | R1-08b | dwarf5 | Done: SourceMap span to DWARF5 line-program debug info | obj-emit | `crates/zed-codegen/src/dwarf5.rs` |
 | R1-08b | rt-archive | Done: Static libzed_rt.a bundling and entry shim generation | obj-emit | `crates/zed-codegen/src/rt_archive.rs` |
 | R1-08b | lld-link | Done: Standalone <1 MB native binary linking via LLD | dwarf5, rt-archive | `crates/zed-codegen/src/lld_link.rs` |
-| R1-09 | pipeline | End-to-end interleaved DAG compile pipeline (parse -> resolve -> CompileDag(check <-> PE) -> ZIR -> codegen) | none | `crates/zed-driver/src/pipeline.rs` |
-| R1-09 | cli | zedc run, build, fmt, test, and replay commands | pipeline | `crates/zedc/src/main.rs` |
-| R1-09 | oracle | Permanent differential test oracle (JIT == AOT == kernel) | pipeline | `crates/zed-driver/src/oracle.rs` |
-| R1-09 | scale-suite | End-to-end 1x-vs-8x compiler, runtime, and zero-duplication check-count scaling suite | cli, oracle | `crates/zed-driver/tests/scaling.rs` |
+| R1-09 | pipeline | Done: End-to-end interleaved DAG compile pipeline (parse -> resolve -> CompileDag(check <-> PE) -> ZIR -> codegen) | none | `crates/zed-driver/src/pipeline.rs`, `crates/zed-driver/src/diag_bridge.rs` |
+| R1-09 | cli | Done: zedc run, build, fmt, test, and replay commands | pipeline | `crates/zedc/src/main.rs`, `crates/zedc/src/commands.rs` |
+| R1-09 | oracle | Done: Permanent differential test oracle (JIT == AOT == kernel) | pipeline | `crates/zed-driver/src/oracle.rs` |
+| R1-09 | scale-suite | Done: End-to-end 1x-vs-8x compiler, runtime, and zero-duplication check-count scaling suite | cli, oracle | `crates/zed-driver/tests/scaling.rs` |
 | R2-01 | struct-ty | Canonical structural record types and width subtyping | none | `crates/zed-types/src/record.rs` |
 | R2-01 | with-update | Record with-update elaboration and field projection | struct-ty | `crates/zed-check/src/record.rs` |
 | R2-01 | ufcs-overload | UFCS method lookup and unambiguous overload resolution | with-update | `crates/zed-check/src/ufcs.rs` |

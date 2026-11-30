@@ -1,6 +1,6 @@
 //! Direct iterative typed-AST to [`zed_kernel::TermArena`] oracle translator (`R1-07b`).
 
-use zed_ds::{DenseMap, DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
+use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_kernel::{Prim, Term, TermArena, TermId, Value};
@@ -10,7 +10,7 @@ use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param};
 
 use crate::elab::kernel_bridge_ops::{lower_compound_kexpr, run_k_ctrl_step};
-use crate::elab::kernel_bridge_rec::{collect_direct_callees, emit_mutual_scc, wrap_z_combinator};
+use crate::elab::kernel_bridge_rec::{emit_items_in_scc_order, wrap_z_combinator};
 use crate::elab::kernel_bridge_step::{KStep, emit_kfloat, emit_kint, emit_krat, emit_kstr};
 use crate::elab::{ElabError, KernelOracle, build_binder_index, unwrap_annotated};
 use crate::env::TypedUnit;
@@ -32,8 +32,7 @@ pub fn lower_unit_to_kernel(
 ) -> Result<KernelOracle, ElabError> {
     let mut ctx = KernelLowerer::new(ast, resolved, typed, interner);
     ctx.collect_decls(top_decls);
-    ctx.emit_top_binds()?;
-    ctx.emit_functions_in_scc_order()?;
+    emit_items_in_scc_order(&mut ctx)?;
     let entry = ctx.build_entry(top_decls)?;
     Ok(KernelOracle {
         arena: ctx.arena,
@@ -52,11 +51,11 @@ pub(crate) struct KFuncInfo {
     pub(crate) span: Span,
 }
 
-struct KTopBind {
-    decl_id: DeclId,
-    targets: Vec<BindTarget>,
-    value: ExprId,
-    span: Span,
+pub(crate) struct KTopBind {
+    pub(crate) decl_id: DeclId,
+    pub(crate) targets: Vec<BindTarget>,
+    pub(crate) value: ExprId,
+    pub(crate) span: Span,
 }
 
 pub(crate) struct KernelLowerer<'a> {
@@ -67,8 +66,8 @@ pub(crate) struct KernelLowerer<'a> {
     pub(crate) arena: TermArena,
     pub(crate) binder_defs: FastHashMap<(SymId, Span), DefId>,
     pub(crate) func_infos: FastHashMap<DefId, KFuncInfo>,
-    func_order: Vec<DefId>,
-    top_binds: Vec<KTopBind>,
+    pub(crate) func_order: Vec<DefId>,
+    pub(crate) top_binds: Vec<KTopBind>,
     pub(crate) functions: Vec<(SymId, DefId, SymId)>,
     pub(crate) preamble: Vec<(SymId, TermId)>,
     pub(crate) def_terms: DenseMap<DefId, TermId>,
@@ -197,105 +196,92 @@ impl<'a> KernelLowerer<'a> {
                     }
                 }
                 Decl::Bind { targets, value, .. } => {
-                    self.top_binds.push(KTopBind {
+                    let b = KTopBind {
                         decl_id,
                         targets: targets.clone(),
                         value: *value,
                         span,
-                    });
+                    };
+                    self.register_bind_scope(&b);
+                    self.top_binds.push(b);
                 }
                 _ => {}
             }
         }
     }
 
-    fn emit_top_binds(&mut self) -> Result<(), ElabError> {
-        let binds = std::mem::take(&mut self.top_binds);
-        for b in binds {
-            let val_term = self.lower_expr_iter(b.value)?;
-            if b.targets.len() == 1 {
-                if let BindTarget::Name(sym) = b.targets[0]
-                    && let Some(d) = self.resolved.decl_def(b.decl_id)
-                {
-                    let s = def_sym(d);
-                    self.preamble.push((s, val_term));
-                    let _ = self.def_terms.insert(d, val_term);
-                    self.bind_scope(sym, s);
-                }
-                continue;
+    pub(crate) fn emit_single_bind(&mut self, b: KTopBind) -> Result<(), ElabError> {
+        let val_term = self.lower_expr_iter(b.value)?;
+        if b.targets.len() == 1 {
+            if let BindTarget::Name(sym) = b.targets[0]
+                && let Some(d) = self.resolved.decl_def(b.decl_id)
+            {
+                let s = def_sym(d);
+                self.preamble.push((s, val_term));
+                let _ = self.def_terms.insert(d, val_term);
+                self.bind_scope(sym, s);
             }
-            let tmp = self.fresh_sym();
-            self.preamble.push((tmp, val_term));
-            for (i, target) in b.targets.iter().enumerate() {
-                if let BindTarget::Name(sym) = *target
-                    && let Some(&d) = self.binder_defs.get(&(sym, b.span))
-                {
-                    let tmp_ref = self.arena.alloc_spanned(Term::Var(tmp), b.span);
-                    let idx_lit = self
-                        .arena
-                        .alloc_spanned(Term::Lit(Value::Int(Int::from(i as i64))), b.span);
-                    let proj = self.arena.alloc_spanned(
-                        Term::Prim {
-                            prim: Prim::TupleGet,
-                            args: vec![tmp_ref, idx_lit],
-                        },
-                        b.span,
-                    );
-                    let s = def_sym(d);
-                    self.preamble.push((s, proj));
-                    let _ = self.def_terms.insert(d, proj);
-                    self.bind_scope(sym, s);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_functions_in_scc_order(&mut self) -> Result<(), ElabError> {
-        let count = self.func_order.len();
-        if count == 0 {
             return Ok(());
         }
-        let mut idx_by_def: FastHashMap<DefId, u32> = FastHashMap::default();
-        for (i, &def_id) in self.func_order.iter().enumerate() {
-            idx_by_def.insert(def_id, u32::try_from(i).unwrap_or(u32::MAX));
-        }
-        let mut gb = DiGraphBuilder::with_nodes(count);
-        for (i, &def_id) in self.func_order.iter().enumerate() {
-            if let Some(info) = self.func_infos.get(&def_id) {
-                let mut callees = Vec::new();
-                collect_direct_callees(
-                    self.ast,
-                    self.resolved,
-                    self.typed,
-                    info.body,
-                    &mut callees,
+        let tmp = self.fresh_sym();
+        self.preamble.push((tmp, val_term));
+        for (i, target) in b.targets.iter().enumerate() {
+            if let BindTarget::Name(sym) = *target
+                && let Some(&d) = self.binder_defs.get(&(sym, b.span))
+            {
+                let tmp_ref = self.arena.alloc_spanned(Term::Var(tmp), b.span);
+                let idx_lit = self
+                    .arena
+                    .alloc_spanned(Term::Lit(Value::Int(Int::from(i as i64))), b.span);
+                let proj = self.arena.alloc_spanned(
+                    Term::Prim {
+                        prim: Prim::TupleGet,
+                        args: vec![tmp_ref, idx_lit],
+                    },
+                    b.span,
                 );
-                let src = DsNodeId(u32::try_from(i).unwrap_or(u32::MAX));
-                for callee in callees {
-                    if let Some(&dst_idx) = idx_by_def.get(&callee) {
-                        gb.add_edge(src, DsNodeId(dst_idx));
-                    }
-                }
-            }
-        }
-        let graph = gb.build();
-        let sccs = tarjan_scc(&graph);
-        for comp in &sccs.components {
-            if comp.len() == 1 {
-                let u = comp[0];
-                let def_id = self.func_order[u.0 as usize];
-                let self_rec = graph.successors(u).contains(&u);
-                self.emit_single_func(def_id, self_rec)?;
-            } else {
-                let defs: Vec<DefId> = comp.iter().map(|u| self.func_order[u.0 as usize]).collect();
-                emit_mutual_scc(self, &defs)?;
+                let s = def_sym(d);
+                self.preamble.push((s, proj));
+                let _ = self.def_terms.insert(d, proj);
+                self.bind_scope(sym, s);
             }
         }
         Ok(())
     }
 
-    fn emit_single_func(&mut self, def_id: DefId, self_rec: bool) -> Result<(), ElabError> {
+    fn register_bind_scope(&mut self, b: &KTopBind) {
+        let mut defs = Vec::new();
+        self.bind_def_ids(b, &mut defs);
+        let names = b.targets.iter().filter_map(|t| match *t {
+            BindTarget::Name(sym) => Some(sym),
+            BindTarget::Wild => None,
+        });
+        for (sym, d) in names.zip(defs) {
+            self.scope_syms.insert(sym, def_sym(d));
+        }
+    }
+
+    pub(crate) fn bind_def_ids(&self, b: &KTopBind, out: &mut Vec<DefId>) {
+        if b.targets.len() == 1 {
+            if let Some(d) = self.resolved.decl_def(b.decl_id) {
+                out.push(d);
+            }
+            return;
+        }
+        for target in &b.targets {
+            if let BindTarget::Name(sym) = *target
+                && let Some(&d) = self.binder_defs.get(&(sym, b.span))
+            {
+                out.push(d);
+            }
+        }
+    }
+
+    pub(crate) fn emit_single_func(
+        &mut self,
+        def_id: DefId,
+        self_rec: bool,
+    ) -> Result<(), ElabError> {
         let (name, params, is_method, body_expr, span) = {
             let Some(info) = self.func_infos.get(&def_id) else {
                 return Ok(());

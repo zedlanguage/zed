@@ -176,9 +176,33 @@ fn verify_repair(opt: &RepairOption, source: Option<&str>, sp: Span) -> bool {
         return false;
     }
     match source {
-        Some(src) => opt.apply(src, sp.file).is_ok(),
+        Some(src) => verify_edits_against_source(&opt.edits, src, sp.file),
         None => opt.edits.iter().all(|e| e.span.start <= e.span.end),
     }
+}
+
+/// Validates edit spans against `src` in `O(e log e)` time and `O(e)` bytes
+/// (matching `RepairOption::apply`'s exact checks without allocating a full
+/// copy of `src`).
+fn verify_edits_against_source(edits: &[TextEdit], src: &str, file: zed_span::FileId) -> bool {
+    let valid_single = |e: &TextEdit| -> bool {
+        let start = e.span.start.as_usize();
+        let end = e.span.end.as_usize();
+        e.span.file == file
+            && start <= end
+            && end <= src.len()
+            && src.is_char_boundary(start)
+            && src.is_char_boundary(end)
+    };
+    if edits.len() <= 1 {
+        return edits.iter().all(valid_single);
+    }
+    if !edits.iter().all(valid_single) {
+        return false;
+    }
+    let mut spans: Vec<Span> = edits.iter().map(|e| e.span).collect();
+    spans.sort_by_key(|s| (s.start, s.end));
+    spans.windows(2).all(|w| w[1].start >= w[0].end)
 }
 
 fn slice_span(source: &str, span: Span) -> Option<&str> {
@@ -213,5 +237,71 @@ fn default_fallback_for_expected(arena: &TypeArena, expected: TypeId) -> &'stati
         "()"
     } else {
         "0"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_span::FileId;
+
+    use super::*;
+
+    #[test]
+    fn verify_edits_against_source_matches_apply_without_copying_source() {
+        let src = "a = 1; // αβ\n";
+        let f0 = FileId(0);
+        let f1 = FileId(1);
+        let sp = |a: u32, b: u32| Span::new(f0, BytePos(a), BytePos(b));
+
+        // Valid single and multi edits match `RepairOption::apply`.
+        let valid_single = RepairOption::single(sp(4, 5), "2", "fix");
+        assert!(verify_repair(&valid_single, Some(src), sp(4, 5)));
+        assert!(valid_single.apply(src, f0).is_ok());
+
+        let valid_multi = RepairOption::multi(
+            "wrap",
+            vec![
+                TextEdit {
+                    span: sp(0, 1),
+                    replacement: "(".into(),
+                },
+                TextEdit {
+                    span: sp(4, 5),
+                    replacement: ")".into(),
+                },
+            ],
+        );
+        assert!(verify_repair(&valid_multi, Some(src), sp(0, 5)));
+        assert!(valid_multi.apply(src, f0).is_ok());
+
+        // Overlapping multi-edits, wrong file, OOB, and mid-UTF-8 boundaries all rejected.
+        let overlap = RepairOption::multi(
+            "bad",
+            vec![
+                TextEdit {
+                    span: sp(0, 4),
+                    replacement: "x".into(),
+                },
+                TextEdit {
+                    span: sp(2, 5),
+                    replacement: "y".into(),
+                },
+            ],
+        );
+        assert!(!verify_repair(&overlap, Some(src), sp(0, 5)));
+        assert!(overlap.apply(src, f0).is_err());
+
+        let wrong_file = RepairOption::single(Span::new(f1, BytePos(0), BytePos(1)), "x", "bad");
+        assert!(!verify_repair(&wrong_file, Some(src), sp(0, 1)));
+        assert!(wrong_file.apply(src, f0).is_err());
+
+        let oob = RepairOption::single(sp(0, 999), "x", "oob");
+        assert!(!verify_repair(&oob, Some(src), sp(0, 999)));
+        assert!(oob.apply(src, f0).is_err());
+
+        // Byte 11 lands inside multi-byte UTF-8 `α` (starts at byte 10).
+        let mid_utf8 = RepairOption::single(sp(11, 12), "x", "utf8");
+        assert!(!verify_repair(&mid_utf8, Some(src), sp(11, 12)));
+        assert!(mid_utf8.apply(src, f0).is_err());
     }
 }

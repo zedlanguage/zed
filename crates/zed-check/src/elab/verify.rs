@@ -113,5 +113,49 @@ mod tests {
         let mut i4 = Interner::new();
         let (p, r, t) = check_module_source(FileId(0), "g(x: int) -> int = x + 1;\n", &mut i4);
         assert!(elaborate_checked(&p.arena, &r, &t, &i4).is_ok());
+
+        // Interleaved top-level pure functions + top-level binds calling them + downstream fns.
+        let mut i5 = Interner::new();
+        let inter = "\
+step(v: int) -> int = v * 3 + 1;
+pair(v: int) -> (int, int) = (v, v + 1);
+c0 = step(4);
+a, b = pair(c0);
+main() -> int = a + b;
+";
+        let (_, _, _, elab) = elaborate_module_source(FileId(0), inter, &mut i5).unwrap();
+        let val = elab.kernel.eval_entry(&mut i5).unwrap();
+        assert_eq!(val, Some(zed_kernel::Value::Int(zed_num::Int::from(27))));
+
+        // Top-level SCC ordering across match guards, nested Stmt::Decl (Function + Bind),
+        // function & lambda param defaults, punned call arguments, and shadowed params.
+        let mut i6 = Interner::new();
+        let dep_edges = "\
+c_def = 10;
+with_def(x: int = c_def) -> int = x + 2;
+m_def = with_def();
+k_lam = ((x: int = c_def) -> x + 1)(5);
+
+pred(v: int) -> bool = v > 0;
+k_guard = match 5 { x where pred(x) -> x, _ -> 0 };
+
+helper(v: int) -> int = v + 1;
+k_decl = {
+    nested(x: int = c_def) -> int = helper(x);
+    local y = helper(4);
+    4
+};
+
+apply_k(k_pun: int -> int) -> int = k_pun(10);
+k_pun(x: int) -> int = x + 1;
+m_pun = apply_k(k_pun:);
+use_shadow(k_pun: int -> int) -> int = apply_k(k_pun:);
+
+main() -> int = k_guard + k_decl + m_def + k_lam + m_pun + use_shadow(k_pun);
+";
+        let (_, _, _, elab6) = elaborate_module_source(FileId(0), dep_edges, &mut i6).unwrap();
+        let val6 = elab6.kernel.eval_entry(&mut i6).unwrap();
+        // 5 + 4 + 12 + 6 + 11 + 11 = 49
+        assert_eq!(val6, Some(zed_kernel::Value::Int(zed_num::Int::from(49))));
     }
 }
