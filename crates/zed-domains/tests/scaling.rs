@@ -2,16 +2,16 @@
 //! `zed_benchkit` (verifying `<= 9.0x` on BOTH `RetiredInstructions` and
 //! `CountingAllocator` heap bytes across all 6 core domain workloads).
 
-use std::hint::black_box;
-
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+};
 use zed_ds::{DiGraphBuilder, NodeId};
 use zed_num::{CanonF16, CanonF64, Int, Rat};
 
 use zed_domains::{
     AcyclicLinearSolver, CmpOp, Congruence, FloatInterval16, FloatInterval64, Guard, IntDomain,
-    Interval, LinearConstraint, LinearTerm, ScalarDomain, UtvpiConstraint, UtvpiSolver, VarId,
-    WtoConfig, narrow_guards, solve_wto,
+    Interval, LinearConstraint, LinearTerm, ScalarDomain, UtvpiConstraint, UtvpiSolution,
+    UtvpiSolver, VarId, WtoConfig, narrow_guards, solve_wto,
 };
 
 #[global_allocator]
@@ -33,7 +33,7 @@ fn assert_scaling(report: &ScalingReport) {
         PREFERRED_RATIO
     );
     assert!(
-        report.bytes_ratio.is_some(),
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
         "{} CountingAllocator must observe heap allocations",
         report.name
     );
@@ -56,7 +56,7 @@ fn assert_scaling(report: &ScalingReport) {
 #[test]
 fn zed_domains_o_n_log_n_scaling_suite() {
     // 1. Scalar reduced-product meet + join batch.
-    let scalar_rep = check_scaling(
+    let scalar_rep = check_scaling_allocating(
         "scalar_product_meet_join",
         2_048,
         3,
@@ -89,14 +89,14 @@ fn zed_domains_o_n_log_n_scaling_suite() {
                 let met = a.meet(b, 256).unwrap();
                 out.push((joined, met));
             }
-            black_box(out);
+            out
         },
     )
     .unwrap();
     assert_scaling(&scalar_rep);
 
     // 2. FloatInterval batch ops (f64 + f16).
-    let float_rep = check_scaling(
+    let float_rep = check_scaling_allocating(
         "float_interval_batch_ops",
         4_096,
         3,
@@ -121,28 +121,39 @@ fn zed_domains_o_n_log_n_scaling_suite() {
                 let m = a16.add(&a16.neg()).abs();
                 out.push((s, m));
             }
-            black_box(out);
+            out
         },
     )
     .unwrap();
     assert_scaling(&float_rep);
 
-    // 3. Bourdoncle WTO fixpoint over DAG + loop CFG (n/4 sequential loops of 4 nodes).
-    let wto_rep = check_scaling(
+    // 3. Bourdoncle WTO fixpoint over cascading nested loops (outer + inner loops carrying
+    //    monotonically propagating intervals across the entire CFG without resetting to 0).
+    let wto_rep = check_scaling_allocating(
         "wto_fixpoint_cfg",
         512,
         3,
         |n| {
-            let loops = n / 4;
-            let nodes = loops * 4 + 1;
+            let gadgets = n / 6;
+            let nodes = gadgets * 6 + 1;
             let mut b = DiGraphBuilder::with_nodes(nodes);
-            for k in 0..loops {
-                let base = (k * 4) as u32;
-                b.add_edge(NodeId(base), NodeId(base + 1));
-                b.add_edge(NodeId(base + 1), NodeId(base + 2));
-                b.add_edge(NodeId(base + 2), NodeId(base + 1));
-                b.add_edge(NodeId(base + 1), NodeId(base + 3));
-                b.add_edge(NodeId(base + 3), NodeId(base + 4));
+            for k in 0..gadgets {
+                let base = (k * 6) as u32;
+                let entry = NodeId(base);
+                let outer_h = NodeId(base + 1);
+                let inner_h = NodeId(base + 2);
+                let inner_body = NodeId(base + 3);
+                let outer_latch = NodeId(base + 4);
+                let exit = NodeId(base + 5);
+                let next = NodeId(base + 6);
+                b.add_edge(entry, outer_h);
+                b.add_edge(outer_h, inner_h);
+                b.add_edge(inner_h, inner_body);
+                b.add_edge(inner_body, inner_h);
+                b.add_edge(inner_h, outer_latch);
+                b.add_edge(outer_latch, outer_h);
+                b.add_edge(outer_h, exit);
+                b.add_edge(exit, next);
             }
             b.build()
         },
@@ -159,25 +170,29 @@ fn zed_domains_o_n_log_n_scaling_suite() {
                     for &p in preds {
                         acc = acc.join(&states[p.index()]);
                     }
-                    match node.0 % 4 {
-                        2 => acc
-                            .meet(&Interval::at_most(Int::from(9)))
+                    let stage_cap = Int::from(i64::from(node.0 / 6 + 1) * 12);
+                    match node.0 % 6 {
+                        3 => acc
+                            .meet(&Interval::at_most(stage_cap.clone()))
                             .add(&Interval::singleton(Int::one())),
-                        3 => acc.meet(&Interval::at_least(Int::from(10))),
-                        0 => Interval::singleton(Int::zero()),
+                        4 => acc
+                            .meet(&Interval::at_most(stage_cap))
+                            .add(&Interval::singleton(Int::from(2))),
+                        5 => acc.meet(&Interval::at_least(Int::from(i64::from(node.0 / 6)))),
                         _ => acc,
                     }
                 },
             )
             .unwrap();
-            black_box(rep);
+            assert!(!rep.states.is_empty());
+            rep
         },
     )
     .unwrap();
     assert_scaling(&wto_rep);
 
-    // 4. UTVPI chain + binary tree solve over n variables.
-    let utvpi_rep = check_scaling(
+    // 4. UTVPI genuine depth-n chain + simple feasible cycles + sum bounds over n variables.
+    let utvpi_rep = check_scaling_allocating(
         "utvpi_chain_tree_solve",
         512,
         3,
@@ -189,28 +204,43 @@ fn zed_domains_o_n_log_n_scaling_suite() {
             solver
                 .add(UtvpiConstraint::upper(VarId(0), Int::from(10)))
                 .unwrap();
+            // Depth-n chain of vertex-disjoint feasible 4-node simple cycles (`|E_C| == |C|`)
+            // connected by forward chain edges, with alternating negative/positive weights
+            // and sum bounds — exercising BOTH depth-n chain propagation AND Tarjan SCC
+            // simple-cycle solving within the tractable O((V + E) log V) fragment.
             for i in 1..n {
-                let parent = VarId(((i - 1) / 2) as u32);
+                let prev = VarId((i - 1) as u32);
                 let cur = VarId(i as u32);
+                let weight = if (i & 1) == 0 { -1 } else { 3 };
                 solver
-                    .add(UtvpiConstraint::diff(cur, parent, Int::from(3)))
+                    .add(UtvpiConstraint::diff(cur, prev, Int::from(weight)))
                     .unwrap();
-                solver
-                    .add(UtvpiConstraint::sum(cur, parent, Int::from(1000)))
-                    .unwrap();
+                if i % 4 == 3 {
+                    // Close a vertex-disjoint 4-node simple cycle `{i-3, i-2, i-1, i}`
+                    // with strictly non-negative cycle weight sum.
+                    let anchor = VarId((i - 3) as u32);
+                    solver
+                        .add(UtvpiConstraint::diff(anchor, cur, Int::from(8)))
+                        .unwrap();
+                } else {
+                    solver
+                        .add(UtvpiConstraint::sum(cur, prev, Int::from(10_000)))
+                        .unwrap();
+                }
             }
             solver
         },
         |solver| {
             let sol = solver.solve().unwrap();
-            black_box(sol);
+            assert!(matches!(sol, UtvpiSolution::Sat { .. }));
+            sol
         },
     )
     .unwrap();
     assert_scaling(&utvpi_rep);
 
     // 5. Acyclic linear equality + inequality propagation over n variables.
-    let lin_rep = check_scaling(
+    let lin_rep = check_scaling_allocating(
         "acyclic_linear_prop",
         512,
         3,
@@ -267,16 +297,13 @@ fn zed_domains_o_n_log_n_scaling_suite() {
             }
             solver
         },
-        |solver| {
-            let sol = solver.solve().unwrap();
-            black_box(sol);
-        },
+        |solver| solver.solve().unwrap(),
     )
     .unwrap();
     assert_scaling(&lin_rep);
 
     // 6. Preimage guard narrowing batch over n variables.
-    let preimage_rep = check_scaling(
+    let preimage_rep = check_scaling_allocating(
         "preimage_guard_narrowing",
         1_024,
         3,
@@ -305,10 +332,7 @@ fn zed_domains_o_n_log_n_scaling_suite() {
             }
             (env, guards)
         },
-        |(env, guards)| {
-            let res = narrow_guards(env, guards).unwrap();
-            black_box(res);
-        },
+        |(env, guards)| narrow_guards(env, guards).unwrap(),
     )
     .unwrap();
     assert_scaling(&preimage_rep);

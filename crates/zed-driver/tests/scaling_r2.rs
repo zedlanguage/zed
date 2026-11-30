@@ -5,16 +5,16 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
-    BenchError, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, check_scaling_allocating,
 };
 use zed_driver::{
     CompileConfig, LoadedWorkspace, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, pin_workspace, prepare_source_with_prelude, splice_inline_hash_pins,
+    load_workspace_from_file, pin_workspace, splice_inline_hash_pins,
 };
 use zed_hash::{Domain, Hasher};
 use zed_intern::Interner;
@@ -35,6 +35,11 @@ fn assert_scaling(report: &ScalingReport) {
         report.bytes_small,
         report.bytes_large,
         report.bytes_ratio
+    );
+    assert!(
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+        "{} CountingAllocator must observe heap allocations: {report:?}",
+        report.name
     );
     assert!(
         report.work_ratio < HARD_LIMIT_RATIO && !report.above_preferred,
@@ -60,7 +65,7 @@ fn assert_scaling(report: &ScalingReport) {
 }
 
 fn bench_splice_inline_hash_pins() -> Result<(), BenchError> {
-    let report = check_scaling(
+    let report = check_scaling_allocating(
         "zed_driver_r2_splice_inline_hash_pins",
         256,
         3,
@@ -88,7 +93,7 @@ fn bench_splice_inline_hash_pins() -> Result<(), BenchError> {
                 false,
             );
             assert_eq!(count, hashes.len());
-            black_box(out);
+            out
         },
     )?;
     assert_scaling(&report);
@@ -121,26 +126,26 @@ fn build_multi_unit_workspace(n: usize) -> Option<LoadedWorkspace> {
     let main_path = root.join("main.zed");
     assert!(fs::write(&main_path, main_src).is_ok());
 
-    let ws = load_workspace_from_file(&main_path, &PackageConfig::default()).ok();
+    let loaded = load_workspace_from_file(&main_path, &PackageConfig::default()).ok();
     let _ = fs::remove_dir_all(&root);
-    if let Some(ref loaded) = ws {
-        assert!(!loaded.has_errors());
-    }
-    assert!(ws.is_some());
-    ws
+    assert!(loaded.as_ref().is_some_and(|w| !w.has_errors()));
+    loaded
 }
 
 fn bench_link_workspace_to_source() -> Result<(), BenchError> {
-    let report = check_scaling(
+    let report = check_scaling_allocating(
         "zed_driver_r2_link_workspace_to_source",
-        16,
+        48,
         3,
         build_multi_unit_workspace,
-        |ws| {
-            if let Some(loaded) = ws {
-                let linked = link_workspace_to_source(loaded);
+        |loaded| {
+            assert!(loaded.is_some());
+            if let Some(ws) = loaded {
+                let linked = link_workspace_to_source(ws);
                 assert!(!linked.is_empty());
-                black_box(linked);
+                linked.len()
+            } else {
+                0
             }
         },
     )?;
@@ -181,9 +186,9 @@ fn setup_pinned_workspace(n: usize) -> (ScaleTmpDir, PathBuf) {
 }
 
 fn bench_strict_pin_verification() -> Result<(), BenchError> {
-    let report = check_scaling(
+    let report = check_scaling_allocating(
         "zed_driver_r2_strict_pin_verify",
-        16,
+        48,
         3,
         setup_pinned_workspace,
         |(_guard, main_path)| {
@@ -197,7 +202,9 @@ fn bench_strict_pin_verification() -> Result<(), BenchError> {
             assert!(ws.is_ok());
             if let Ok(loaded) = ws {
                 assert!(!loaded.has_errors());
-                black_box(loaded.units.len());
+                loaded.units.len()
+            } else {
+                0
             }
         },
     )?;
@@ -206,9 +213,11 @@ fn bench_strict_pin_verification() -> Result<(), BenchError> {
 }
 
 fn bench_prelude_link_and_compile() -> Result<(), BenchError> {
-    let report = check_scaling(
+    // Uses n = 48 -> 384 (reducing fixed embedded prelude overhead) and calls
+    // `compile_source` directly without a redundant `prepare_source_with_prelude` call.
+    let report = check_scaling_allocating(
         "zed_driver_r2_prelude_prepare_and_compile",
-        16,
+        48,
         3,
         |n| {
             let mut src = String::with_capacity(n * 96);
@@ -223,15 +232,15 @@ fn bench_prelude_link_and_compile() -> Result<(), BenchError> {
             src
         },
         |src| {
-            let prep = prepare_source_with_prelude(src, true);
-            assert!(prep.prelude_used);
             let unit = compile_source("scale_prel.zed", src, CompileConfig::default());
             assert!(unit.is_ok());
             if let Ok(u) = unit {
                 assert!(!u.has_errors());
                 assert!(u.prelude_used);
                 assert_eq!(u.metrics().max_check_executions, 1);
-                black_box(prep.included_decls);
+                u.metrics().pruned_nodes
+            } else {
+                0
             }
         },
     )?;
@@ -306,18 +315,21 @@ fn build_ufcs_linking_workspaces(n: usize) -> (Option<LoadedWorkspace>, Option<L
 }
 
 fn bench_multi_unit_zero_arg_ufcs_linking() -> Result<(), BenchError> {
-    let report = check_scaling(
+    let report = check_scaling_allocating(
         "zed_driver_r2_multi_unit_zero_arg_ufcs",
         32,
         3,
         build_ufcs_linking_workspaces,
         |(ws1, ws2)| {
+            assert!(ws1.is_some() && ws2.is_some());
             if let (Some(w1), Some(w2)) = (ws1, ws2) {
                 let l1 = link_workspace_to_source(w1);
                 let l2 = link_workspace_to_source(w2);
                 assert!(l1.contains(".__zed_u") && l1.contains(".is_big"));
                 assert!(l2.contains(".__zed_prel_is_even") && l2.contains(".is_even"));
-                black_box((l1.len(), l2.len()));
+                (l1.len(), l2.len())
+            } else {
+                (0, 0)
             }
         },
     )?;

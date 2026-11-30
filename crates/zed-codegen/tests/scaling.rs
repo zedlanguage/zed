@@ -3,9 +3,11 @@
 //! emission.
 
 use std::error::Error;
-use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+    check_scaling_fresh,
+};
 use zed_codegen::{AotConfig, AtomTable, JitConfig, JitModule, OptLevel, emit_module_object};
 use zed_intern::Interner;
 use zed_num::Int;
@@ -133,7 +135,7 @@ fn try_build_theta_loop_module() -> Result<(ZirModule, ModuleRcPlan), Box<dyn Er
     Ok((module, rc))
 }
 
-fn assert_scaling(rep: &ScalingReport) {
+fn assert_scaling(rep: &ScalingReport, expected_bytes: BytesExpectation) {
     eprintln!(
         "[scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({:?}->{:?})",
         rep.name,
@@ -144,6 +146,12 @@ fn assert_scaling(rep: &ScalingReport) {
         rep.bytes_ratio,
         rep.bytes_small,
         rep.bytes_large,
+    );
+    assert!(
+        rep.assert_bytes(expected_bytes).is_ok(),
+        "{} failed bytes expectation {:?}: {rep:?}",
+        rep.name,
+        expected_bytes
     );
     assert!(
         rep.work_ratio <= PREFERRED_RATIO,
@@ -165,31 +173,26 @@ fn assert_scaling(rep: &ScalingReport) {
 
 #[test]
 fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
-    let compile_report = check_scaling(
+    let compile_report = check_scaling_allocating(
         "zed_codegen_jit_compile",
-        16,
+        32,
         3,
-        |n| try_build_multi_func_module(n).ok(),
-        |pair| {
-            assert!(pair.is_some());
-            if let Some((m, rc)) = pair {
-                let jit = JitModule::compile(
-                    m,
-                    rc,
-                    JitConfig {
-                        opt_level: OptLevel::Fast,
-                        enable_proof_opts: true,
-                        atoms: AtomTable::default(),
-                    },
-                );
-                assert!(jit.is_ok());
-                if let Ok(compiled) = jit {
-                    black_box(compiled.opt_stats().unboxed_scalars);
-                }
-            }
+        |n| try_build_multi_func_module(n).expect("build multi-func module"),
+        |(m, rc)| {
+            let compiled = JitModule::compile(
+                m,
+                rc,
+                JitConfig {
+                    opt_level: OptLevel::Fast,
+                    enable_proof_opts: true,
+                    atoms: AtomTable::default(),
+                },
+            )
+            .expect("JIT compile must succeed");
+            compiled.opt_stats().unboxed_scalars
         },
     )?;
-    assert_scaling(&compile_report);
+    assert_scaling(&compile_report, BytesExpectation::MustAllocate);
 
     let (lm, lrc) = try_build_theta_loop_module()?;
     let loop_jit = JitModule::compile(
@@ -202,50 +205,46 @@ fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
         },
     )?;
     let fid = lm.entry.ok_or("missing loop entry")?;
-    let exec_report = check_scaling(
+    let exec_report = check_scaling_fresh(
         "zed_codegen_jit_exec_theta",
         20_000,
         5,
-        |n| n as i64,
-        |&n| {
-            let mut rt = RtContext::default();
-            let w = loop_jit.call_func(fid, &mut rt, &[Word::int(n)]);
+        |n| (n as i64, RtContext::default()),
+        |(n, mut rt)| {
+            let w = loop_jit
+                .call_func(fid, &mut rt, &[Word::int(n)])
+                .expect("theta loop call must succeed");
             let expected = n * (n + 1) / 2;
-            assert_eq!(w, Ok(Word::int(expected)));
-            black_box(w.ok());
+            assert_eq!(w, Word::int(expected));
+            w
         },
     )?;
-    assert_scaling(&exec_report);
+    assert_scaling(&exec_report, BytesExpectation::ExpectZero);
 
-    let aot_report = check_scaling(
+    let aot_report = check_scaling_allocating(
         "zed_codegen_aot_emit_object",
-        16,
+        32,
         3,
-        |n| try_build_multi_func_aot_input(n).ok(),
-        |input| {
-            assert!(input.is_some());
-            if let Some((m, rc, sm, interner)) = input {
-                let obj = emit_module_object(
-                    m,
-                    rc,
-                    Some(sm),
-                    Some(interner),
-                    &AotConfig {
-                        opt_level: OptLevel::Fast,
-                        enable_proof_opts: true,
-                        emit_dwarf: true,
-                        emit_main: true,
-                        ..AotConfig::default()
-                    },
-                );
-                assert!(obj.is_ok());
-                if let Ok(emitted) = obj {
-                    black_box((emitted.bytes.len(), emitted.debug_summary.line_rows));
-                }
-            }
+        |n| try_build_multi_func_aot_input(n).expect("build AOT input"),
+        |(m, rc, sm, interner)| {
+            let emitted = emit_module_object(
+                m,
+                rc,
+                Some(sm),
+                Some(interner),
+                &AotConfig {
+                    opt_level: OptLevel::Fast,
+                    enable_proof_opts: true,
+                    emit_dwarf: true,
+                    emit_main: true,
+                    ..AotConfig::default()
+                },
+            )
+            .expect("AOT object emission must succeed");
+            (emitted.bytes.len(), emitted.debug_summary.line_rows)
         },
     )?;
-    assert_scaling(&aot_report);
+    assert_scaling(&aot_report, BytesExpectation::MustAllocate);
     Ok(())
 }
 

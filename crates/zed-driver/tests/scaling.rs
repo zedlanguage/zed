@@ -9,9 +9,11 @@
 
 use std::error::Error;
 use std::fmt::Write as _;
-use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+    check_scaling_fresh,
+};
 use zed_codegen::{JitConfig, JitModule};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, OptLevel, compile_source, emit_aot_object,
@@ -45,7 +47,7 @@ fn gen_multi_error_program(n: usize) -> String {
     s
 }
 
-fn assert_scaling(rep: &ScalingReport) {
+fn assert_scaling(rep: &ScalingReport, expected_bytes: BytesExpectation) {
     eprintln!(
         "[scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({:?}->{:?})",
         rep.name,
@@ -56,6 +58,12 @@ fn assert_scaling(rep: &ScalingReport) {
         rep.bytes_ratio,
         rep.bytes_small,
         rep.bytes_large,
+    );
+    assert!(
+        rep.assert_bytes(expected_bytes).is_ok(),
+        "{} failed bytes expectation {:?}: {rep:?}",
+        rep.name,
+        expected_bytes
     );
     assert!(
         !rep.above_preferred && rep.work_ratio <= PREFERRED_RATIO,
@@ -78,86 +86,75 @@ fn assert_scaling(rep: &ScalingReport) {
 #[test]
 fn zed_driver_end_to_end_scaling_suite() -> Result<(), Box<dyn Error>> {
     // 1. Full compile pipeline: SourceMap -> parse -> resolve -> Check<->PE -> ResidualZir -> JIT
-    let jit_compile_rep = check_scaling(
+    let jit_compile_rep = check_scaling_allocating(
         "driver_full_compile_jit",
-        16,
+        48,
         3,
         |n| (n, gen_interleaved_program(n)),
         |(n, src)| {
-            let unit = compile_source("scale_jit.zed", src, CompileConfig::default());
-            assert!(unit.is_ok());
-            if let Ok(u) = unit {
-                assert!(!u.has_errors());
-                assert_eq!(u.metrics().max_check_executions, 1);
-                assert_eq!(u.metrics().pruned_nodes, *n);
-                if let Some(res) = u.residual() {
-                    let jit = JitModule::compile(
-                        &res.residual_module,
-                        &res.residual_rc_plan,
-                        JitConfig {
-                            opt_level: OptLevel::Fast,
-                            enable_proof_opts: true,
-                            atoms: u.atoms,
-                        },
-                    );
-                    assert!(jit.is_ok());
-                    if let Ok(m) = jit {
-                        black_box(m.opt_stats().unboxed_scalars);
-                    }
-                }
-            }
+            let u = compile_source("scale_jit.zed", src, CompileConfig::default())
+                .expect("compile_source must succeed");
+            assert!(!u.has_errors());
+            assert_eq!(u.metrics().max_check_executions, 1);
+            assert_eq!(u.metrics().pruned_nodes, *n);
+            let res = u.residual().expect("residual ZIR must be present");
+            let m = JitModule::compile(
+                &res.residual_module,
+                &res.residual_rc_plan,
+                JitConfig {
+                    opt_level: OptLevel::Fast,
+                    enable_proof_opts: true,
+                    atoms: u.atoms,
+                },
+            )
+            .expect("JIT compile must succeed");
+            m.opt_stats().unboxed_scalars
         },
     )?;
-    assert_scaling(&jit_compile_rep);
+    assert_scaling(&jit_compile_rep, BytesExpectation::MustAllocate);
 
     // 2. Full compile pipeline -> AOT DWARF5 ELF object emission
-    let aot_compile_rep = check_scaling(
+    let aot_compile_rep = check_scaling_allocating(
         "driver_full_compile_aot_object",
-        16,
+        48,
         3,
         |n| (n, gen_interleaved_program(n)),
         |(n, src)| {
-            let unit = compile_source("scale_aot.zed", src, CompileConfig::default());
-            assert!(unit.is_ok());
-            if let Ok(u) = unit {
-                assert!(!u.has_errors());
-                assert_eq!(u.metrics().max_check_executions, 1);
-                assert_eq!(u.metrics().pruned_nodes, *n);
-                let mut bcfg = BuildConfig::new("/tmp/unused_scale_aot");
-                bcfg.opt_level = OptLevel::Fast;
-                bcfg.emit_dwarf = true;
-                let obj = emit_aot_object(&u, &bcfg);
-                assert!(obj.is_ok());
-                if let Ok(emitted) = obj {
-                    black_box((emitted.bytes.len(), emitted.debug_summary.line_rows));
-                }
-            }
+            let u = compile_source("scale_aot.zed", src, CompileConfig::default())
+                .expect("compile_source must succeed");
+            assert!(!u.has_errors());
+            assert_eq!(u.metrics().max_check_executions, 1);
+            assert_eq!(u.metrics().pruned_nodes, *n);
+            let mut bcfg = BuildConfig::new("/tmp/unused_scale_aot");
+            bcfg.opt_level = OptLevel::Fast;
+            bcfg.emit_dwarf = true;
+            let emitted = emit_aot_object(&u, &bcfg).expect("emit_aot_object must succeed");
+            (emitted.bytes.len(), emitted.debug_summary.line_rows)
         },
     )?;
-    assert_scaling(&aot_compile_rep);
+    assert_scaling(&aot_compile_rep, BytesExpectation::MustAllocate);
 
     // 3. Explicit zero-duplication check-count scaling (`max_check_executions <= 1`)
-    let zero_dup_rep = check_scaling(
+    let zero_dup_rep = check_scaling_allocating(
         "driver_zero_dup_check_count",
-        24,
+        48,
         3,
         |n| (n, gen_interleaved_program(n)),
         |(n, src)| {
-            let unit = compile_source("scale_dup.zed", src, CompileConfig::default());
-            assert!(unit.is_ok());
-            if let Ok(u) = unit {
-                assert!(!u.has_errors());
-                let m = u.metrics();
-                assert_eq!(m.max_check_executions, 1);
-                let total_checks: u64 = m.check_executions.iter().map(|&c| u64::from(c)).sum();
-                assert!(total_checks >= *n as u64);
-                black_box((total_checks, m.pruned_nodes));
-            }
+            let u = compile_source("scale_dup.zed", src, CompileConfig::default())
+                .expect("compile_source must succeed");
+            assert!(!u.has_errors());
+            let m = u.metrics();
+            assert_eq!(m.max_check_executions, 1);
+            let total_checks: u64 = m.check_executions.iter().map(|&c| u64::from(c)).sum();
+            assert!(total_checks >= *n as u64);
+            (total_checks, m.pruned_nodes)
         },
     )?;
-    assert_scaling(&zero_dup_rep);
+    assert_scaling(&zero_dup_rep, BytesExpectation::MustAllocate);
 
-    // 4. Native JIT runtime execution scaling (recursive O(n) accumulator with bounded depth)
+    // 4. Native JIT runtime execution scaling (tail-call lowered O(n) accumulator,
+    //    10_000 -> 80_000 steps under stack_limit = 64, RtContext built outside timing).
     let rt_src = "sum_down(n: int, acc: int) -> int = if n <= 0 { acc } else { sum_down(n - 1, acc + n) };\n";
     let rt_unit = compile_source("scale_rt.zed", rt_src, CompileConfig::default())?;
     assert!(!rt_unit.has_errors());
@@ -172,40 +169,39 @@ fn zed_driver_end_to_end_scaling_suite() -> Result<(), Box<dyn Error>> {
         },
     )?;
     let sum_sym = rt_unit.interner.get("sum_down").ok_or("missing sum_down")?;
-    let exec_rep = check_scaling(
+    let exec_rep = check_scaling_fresh(
         "driver_jit_runtime_exec",
-        200,
+        10_000,
         5,
-        |n| n as i64,
-        |&n| {
-            let mut rt = RtContext::new(4_096);
-            let res = rt_jit.call_by_name(sum_sym, &mut rt, &[Word::int(n), Word::int(0)]);
+        |n| (n as i64, RtContext::new(64)),
+        |(n, mut rt)| {
+            let res = rt_jit
+                .call_by_name(sum_sym, &mut rt, &[Word::int(n), Word::int(0)])
+                .expect("sum_down JIT call must succeed");
             let expected = n * (n + 1) / 2;
-            assert_eq!(res, Ok(Word::int(expected)));
+            assert_eq!(res, Word::int(expected));
             assert_eq!(rt.heap.live_objects(), 0);
-            black_box(res.ok());
+            res
         },
     )?;
-    assert_scaling(&exec_rep);
+    assert_scaling(&exec_rep, BytesExpectation::ExpectZero);
 
     // 5. Multi-error diagnostic pipeline & rendering scaling
-    let diag_rep = check_scaling(
+    let diag_rep = check_scaling_allocating(
         "driver_diag_render_pipeline",
-        24,
+        48,
         3,
         gen_multi_error_program,
         |src| {
-            let unit = compile_source("scale_err.zed", src, CompileConfig::default());
-            assert!(unit.is_ok());
-            if let Ok(u) = unit {
-                assert!(u.has_errors());
-                let plain = u.render_diagnostics(DiagFormat::Plain);
-                let json = u.render_diagnostics(DiagFormat::Json);
-                black_box((plain.len(), json.len()));
-            }
+            let u = compile_source("scale_err.zed", src, CompileConfig::default())
+                .expect("compile_source must return unit with diagnostics");
+            assert!(u.has_errors());
+            let plain = u.render_diagnostics(DiagFormat::Plain);
+            let json = u.render_diagnostics(DiagFormat::Json);
+            (plain.len(), json.len())
         },
     )?;
-    assert_scaling(&diag_rep);
+    assert_scaling(&diag_rep, BytesExpectation::MustAllocate);
 
     Ok(())
 }

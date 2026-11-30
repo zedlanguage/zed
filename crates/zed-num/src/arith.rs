@@ -129,23 +129,62 @@ pub fn crt(
     Ok(Some((residue, combined_mod)))
 }
 
-/// Solves a slice of congruences `[(r_i, m_i)]` via iterative [`crt`], refusing
+fn normalize_congruence(r: &Int, m: &Int, max_bits: u64) -> Result<(Int, Int), NumError> {
+    if !m.is_positive() {
+        return Err(NumError::NonPositiveModulus);
+    }
+    if m.bit_len() > max_bits {
+        return Err(NumError::ModulusOverflow { max_bits });
+    }
+    Ok((r.mod_floor_nonzero(m), m.clone()))
+}
+
+/// Solves a slice of congruences `[(r_i, m_i)]` via an iterative bottom-up
+/// balanced binary tree of [`crt`] merges, keeping lower tree levels inside
+/// inline `i64` arithmetic before promoting to wide `BigInt` and refusing
 /// cleanly if any intermediate combined modulus exceeds `max_bits`.
 ///
 /// An empty slice represents the unconstrained congruence `x ≡ 0 (mod 1)`.
 pub fn crt_many(congruences: &[(Int, Int)], max_bits: u64) -> Result<Option<(Int, Int)>, NumError> {
-    let mut acc_r = Int::zero();
-    let mut acc_m = Int::one();
-    for (r, m) in congruences {
-        match crt(&acc_r, &acc_m, r, m, max_bits)? {
-            Some((next_r, next_m)) => {
-                acc_r = next_r;
-                acc_m = next_m;
-            }
-            None => return Ok(None),
-        }
+    if congruences.is_empty() {
+        return Ok(Some((Int::zero(), Int::one())));
     }
-    Ok(Some((acc_r, acc_m)))
+    if congruences.len() == 1 {
+        let (r, m) = &congruences[0];
+        return normalize_congruence(r, m, max_bits).map(Some);
+    }
+
+    let mut layer = Vec::with_capacity(congruences.len().div_ceil(2));
+    let (pairs, rem) = congruences.as_chunks::<2>();
+    for [(r1, m1), (r2, m2)] in pairs {
+        let Some(merged) = crt(r1, m1, r2, m2, max_bits)? else {
+            return Ok(None);
+        };
+        layer.push(merged);
+    }
+    if let [(r, m)] = rem {
+        layer.push(normalize_congruence(r, m, max_bits)?);
+    }
+
+    let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+    while layer.len() > 1 {
+        next.clear();
+        {
+            let mut iter = layer.drain(..);
+            while let Some((r1, m1)) = iter.next() {
+                if let Some((r2, m2)) = iter.next() {
+                    let Some(merged) = crt(&r1, &m1, &r2, &m2, max_bits)? else {
+                        return Ok(None);
+                    };
+                    next.push(merged);
+                } else {
+                    next.push((r1, m1));
+                }
+            }
+        }
+        std::mem::swap(&mut layer, &mut next);
+    }
+    Ok(layer.pop())
 }
 
 /// Exact integer square root `floor(sqrt(n))` for `n >= 0`.

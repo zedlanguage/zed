@@ -118,6 +118,76 @@ fn arith_crt_coprime_non_coprime_and_overflow_refusal() {
     );
     let bad_many = vec![(Int::from(0), Int::from(4)), (Int::from(1), Int::from(2))];
     assert_eq!(crt_many(&bad_many, DEFAULT_CRT_MAX_BITS), Ok(None));
+
+    // Balanced-tree crt_many regressions: single-element normalization & validation,
+    // odd/even multi-level merges, upper-level conflict, upper-level overflow, and
+    // wide (> 64-bit) coprime systems.
+    assert_eq!(
+        crt_many(&[(Int::from(-1), Int::from(5))], 64),
+        Ok(Some((Int::from(4), Int::from(5))))
+    );
+    assert_eq!(
+        crt_many(&[(Int::from(1), Int::zero())], 64),
+        Err(NumError::NonPositiveModulus)
+    );
+    assert_eq!(
+        crt_many(&[(Int::from(1), Int::from(1000))], 8),
+        Err(NumError::ModulusOverflow { max_bits: 8 })
+    );
+    // Odd-length remainder validation error.
+    assert_eq!(
+        crt_many(
+            &[
+                (Int::from(1), Int::from(3)),
+                (Int::from(2), Int::from(5)),
+                (Int::from(0), Int::from(-7)),
+            ],
+            64
+        ),
+        Err(NumError::NonPositiveModulus)
+    );
+    // Pairwise-consistent leaves whose upper tree merge conflicts (`x ≡ 1 mod 6` vs `x ≡ 2 mod 9`).
+    let upper_conflict = vec![
+        (Int::from(1), Int::from(2)),
+        (Int::from(1), Int::from(3)),
+        (Int::from(2), Int::from(9)),
+        (Int::from(0), Int::from(5)),
+        (Int::from(3), Int::from(7)),
+    ];
+    assert_eq!(crt_many(&upper_conflict, DEFAULT_CRT_MAX_BITS), Ok(None));
+    // Upper-level bit-width refusal (leaves and pairs fit in 16 bits, combined 4-way exceeds).
+    let upper_overflow = vec![
+        (Int::from(1), Int::from(101)),
+        (Int::from(2), Int::from(103)),
+        (Int::from(3), Int::from(107)),
+        (Int::from(4), Int::from(109)),
+    ];
+    assert_eq!(
+        crt_many(&upper_overflow, 16),
+        Err(NumError::ModulusOverflow { max_bits: 16 })
+    );
+    // 32 pairwise-coprime primes (> 256-bit combined modulus) verified against every congruence.
+    let primes32 = [
+        101u64, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181,
+        191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269,
+    ];
+    let target = Int::from(1u128 << 95).add(&Int::from(987_654_321u64));
+    let wide_congs: Vec<(Int, Int)> = primes32
+        .iter()
+        .map(|&p| {
+            let m = Int::from(p);
+            let r = target.mod_floor(&m).unwrap();
+            (r, m)
+        })
+        .collect();
+    let (solved_r, solved_m) = crt_many(&wide_congs, DEFAULT_CRT_MAX_BITS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(solved_r, target);
+    assert!(solved_m.bit_len() > 200);
+    for (r, m) in &wide_congs {
+        assert_eq!(solved_r.mod_floor(m).unwrap(), *r);
+    }
 }
 
 #[test]

@@ -2,19 +2,68 @@
 //! `zed_benchkit` (retired instructions / wall time AND allocated heap bytes).
 
 use std::collections::HashSet;
-use std::hint::black_box;
+use std::hash::{BuildHasherDefault, Hasher};
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+};
 use zed_num::{CanonF64, DEFAULT_CRT_MAX_BITS, Int, Rat, crt_many, egcd, gcd};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
+
+/// Deterministic fixed-seed SplitMix64 hasher for benchmarking `Int::hash`
+/// without `std`'s randomized SipHash seed variance.
+#[derive(Default)]
+struct DetTestHasher {
+    state: u64,
+}
+
+impl Hasher for DetTestHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = self
+                .state
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.state ^= self.state >> 30;
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut z = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
 
 fn lcg(seed: &mut u64) -> u64 {
     *seed = seed
         .wrapping_mul(6_364_136_223_846_793_005)
         .wrapping_add(1_442_695_040_888_963_407);
     *seed
+}
+
+fn first_primes_from(start: u64, count: usize) -> Vec<u64> {
+    let mut primes = Vec::with_capacity(count);
+    let mut cand = start.max(2);
+    while primes.len() < count {
+        let mut is_prime = true;
+        let mut d = 2u64;
+        while d * d <= cand {
+            if cand.is_multiple_of(d) {
+                is_prime = false;
+                break;
+            }
+            d += 1;
+        }
+        if is_prime {
+            primes.push(cand);
+        }
+        cand += 1;
+    }
+    primes
 }
 
 fn assert_scaling(report: &ScalingReport) {
@@ -26,7 +75,7 @@ fn assert_scaling(report: &ScalingReport) {
         PREFERRED_RATIO
     );
     assert!(
-        report.bytes_ratio.is_some(),
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
         "{} CountingAllocator must observe heap allocations",
         report.name
     );
@@ -48,8 +97,8 @@ fn assert_scaling(report: &ScalingReport) {
 
 #[test]
 fn zed_num_o_n_log_n_scaling_suite() {
-    // 1. Int arithmetic + wide Int hashing (verifies linear wide-integer hashing).
-    let int_report = check_scaling(
+    // 1. Int arithmetic + deterministic wide Int hashing (verifies linear wide-integer hashing).
+    let int_report = check_scaling_allocating(
         "int_arith_and_hash",
         2_048,
         3,
@@ -66,7 +115,8 @@ fn zed_num_o_n_log_n_scaling_suite() {
             pairs
         },
         |pairs| {
-            let mut set = HashSet::with_capacity(pairs.len());
+            let mut set: HashSet<Int, BuildHasherDefault<DetTestHasher>> =
+                HashSet::with_capacity_and_hasher(pairs.len(), BuildHasherDefault::default());
             let mut acc = Int::zero();
             for (a, b, wide) in pairs {
                 let prod = a.mul(b);
@@ -74,14 +124,14 @@ fn zed_num_o_n_log_n_scaling_suite() {
                 acc = acc.add(&q);
                 set.insert(wide.clone());
             }
-            black_box((acc, set));
+            (acc, set)
         },
     )
     .unwrap();
     assert_scaling(&int_report);
 
     // 2. Rat reduction and exact mathematical sorting.
-    let rat_report = check_scaling(
+    let rat_report = check_scaling_allocating(
         "rat_reduce_and_sort",
         2_048,
         3,
@@ -101,14 +151,14 @@ fn zed_num_o_n_log_n_scaling_suite() {
                 rats.push(Rat::new(Int::from(n), Int::from(d)).unwrap());
             }
             Rat::sort_slice(&mut rats);
-            black_box(rats);
+            rats
         },
     )
     .unwrap();
     assert_scaling(&rat_report);
 
     // 3. CanonF64 canonicalization + totalOrder sorting.
-    let f64_report = check_scaling(
+    let f64_report = check_scaling_allocating(
         "canon_f64_sort",
         8_192,
         3,
@@ -131,14 +181,14 @@ fn zed_num_o_n_log_n_scaling_suite() {
         |raw| {
             let mut vals: Vec<CanonF64> = raw.iter().map(|&v| CanonF64::new(v)).collect();
             CanonF64::sort_slice(&mut vals);
-            black_box(vals);
+            vals
         },
     )
     .unwrap();
     assert_scaling(&f64_report);
 
     // 4. gcd, egcd, and 3-modulus CRT batches.
-    let arith_report = check_scaling(
+    let arith_report = check_scaling_allocating(
         "gcd_and_crt_batch",
         2_048,
         3,
@@ -178,16 +228,50 @@ fn zed_num_o_n_log_n_scaling_suite() {
                     DEFAULT_CRT_MAX_BITS,
                 )
                 .unwrap();
+                assert!(solved.is_some());
                 out.push((g, eg, solved));
             }
-            black_box(out);
+            out
         },
     )
     .unwrap();
     assert_scaling(&arith_report);
 
+    // 5. Growing congruence-list length CRT (`k = 64 -> 512`) over bounded-bit-width
+    //    `lcm` divisors (the real `zed-domains` congruence-intersection workload, verifying
+    //    O(k) balanced-tree merge across both work and heap bytes).
+    let crt_grow_report = check_scaling_allocating(
+        "crt_many_growing_moduli",
+        64,
+        3,
+        |k| {
+            // 16 distinct primes whose combined product fits cleanly within ~90 bits
+            // (well under `DEFAULT_CRT_MAX_BITS`), combined into diverse coprime and
+            // overlapping composite moduli across `k` congruences.
+            let base_primes = first_primes_from(3, 16);
+            let target = 42_424_242_123u64;
+            (0..k)
+                .map(|i| {
+                    let p1 = base_primes[i % base_primes.len()];
+                    let p2 = base_primes[(i * 7 + 3) % base_primes.len()];
+                    let m = if p1 == p2 { p1 } else { p1 * p2 };
+                    (Int::from(target % m), Int::from(m))
+                })
+                .collect::<Vec<_>>()
+        },
+        |congruences| {
+            let solved = crt_many(congruences, DEFAULT_CRT_MAX_BITS)
+                .unwrap()
+                .expect("consistent bounded-lcm CRT must have a solution");
+            assert_eq!(solved.0, Int::from(42_424_242_123u64));
+            solved
+        },
+    )
+    .unwrap();
+    assert_scaling(&crt_grow_report);
+
     eprintln!(
-        "SCALING SUMMARY:\n  int_arith_and_hash:  work={:.2}x ({:?}) bytes={:.2}x\n  rat_reduce_and_sort: work={:.2}x ({:?}) bytes={:.2}x\n  canon_f64_sort:      work={:.2}x ({:?}) bytes={:.2}x\n  gcd_and_crt_batch:   work={:.2}x ({:?}) bytes={:.2}x",
+        "SCALING SUMMARY:\n  int_arith_and_hash:      work={:.2}x ({:?}) bytes={:.2}x\n  rat_reduce_and_sort:     work={:.2}x ({:?}) bytes={:.2}x\n  canon_f64_sort:          work={:.2}x ({:?}) bytes={:.2}x\n  gcd_and_crt_batch:       work={:.2}x ({:?}) bytes={:.2}x\n  crt_many_growing_moduli: work={:.2}x ({:?}) bytes={:.2}x",
         int_report.work_ratio,
         int_report.metric,
         int_report.bytes_ratio.unwrap_or(0.0),
@@ -200,5 +284,8 @@ fn zed_num_o_n_log_n_scaling_suite() {
         arith_report.work_ratio,
         arith_report.metric,
         arith_report.bytes_ratio.unwrap_or(0.0),
+        crt_grow_report.work_ratio,
+        crt_grow_report.metric,
+        crt_grow_report.bytes_ratio.unwrap_or(0.0),
     );
 }

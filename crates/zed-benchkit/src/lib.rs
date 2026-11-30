@@ -6,6 +6,7 @@
 //! the goal. Deliberately provides **no** `power >= 2` escape hatch.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -33,6 +34,11 @@ pub fn allocated_bytes() -> u64 {
 ///
 /// Install with `#[global_allocator] static ALLOC: CountingAllocator = CountingAllocator;`
 /// in benchmark binaries to meter allocation scaling alongside work scaling.
+///
+/// Explicitly implements `alloc_zeroed` delegating directly to
+/// [`GlobalAlloc::alloc_zeroed`] on [`System`] so OS zero-page (`calloc`)
+/// behavior is preserved without double-zeroing while maintaining exact byte
+/// accounting.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CountingAllocator;
 
@@ -47,6 +53,12 @@ unsafe impl GlobalAlloc for CountingAllocator {
         ALLOCATED_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         // SAFETY: forwarded verbatim to `System::alloc` with caller's layout preconditions.
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // SAFETY: forwarded verbatim to `System::alloc_zeroed` with caller's layout preconditions.
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -70,6 +82,15 @@ pub enum WorkMetric {
     WallNanos,
 }
 
+/// Expected heap-allocation activity observed by [`CountingAllocator`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BytesExpectation {
+    /// Workload must allocate observable heap bytes (`bytes_ratio.is_some()`).
+    MustAllocate,
+    /// Workload must perform zero heap allocations (`bytes_small == 0 && bytes_large == 0`).
+    ExpectZero,
+}
+
 /// Outcome of a single `n` vs `8n` scaling measurement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScalingReport {
@@ -79,7 +100,7 @@ pub struct ScalingReport {
     pub small_n: usize,
     /// Large input size `8 * n`.
     pub large_n: usize,
-    /// Metric used for CPU work.
+    /// Metric used for CPU work (guaranteed identical across `small` and `large`).
     pub metric: WorkMetric,
     /// Measured work at `n`.
     pub work_small: u64,
@@ -95,6 +116,13 @@ pub struct ScalingReport {
     pub bytes_ratio: Option<f64>,
     /// True when either CPU work or allocated-bytes ratio exceeded `9.0x`.
     pub above_preferred: bool,
+}
+
+impl ScalingReport {
+    /// Verifies that observed heap allocations match [`BytesExpectation`].
+    pub fn assert_bytes(&self, expected: BytesExpectation) -> Result<(), BenchError> {
+        assert_bytes_ratio(self, expected)
+    }
 }
 
 /// Error returned when a benchmark violates the `< 10.5x` scaling invariant or
@@ -153,6 +181,53 @@ pub enum BenchError {
         /// Observed ratio.
         ratio: f64,
     },
+    /// Expected heap allocations (`BytesExpectation::MustAllocate`), but observed zero bytes.
+    #[error("benchmark `{name}` observed zero heap allocations (expected MustAllocate)")]
+    UnexpectedZeroBytes {
+        /// Benchmark name.
+        name: String,
+    },
+    /// Expected zero heap allocations (`BytesExpectation::ExpectZero`), but observed allocations.
+    #[error(
+        "benchmark `{name}` allocated heap bytes ({bytes_small} at n, {bytes_large} at 8n; expected ExpectZero)"
+    )]
+    UnexpectedAllocation {
+        /// Benchmark name.
+        name: String,
+        /// Bytes measured at `n`.
+        bytes_small: u64,
+        /// Bytes measured at `8 * n`.
+        bytes_large: u64,
+    },
+}
+
+/// Verifies that `report` satisfies the caller's [`BytesExpectation`].
+pub fn assert_bytes_ratio(
+    report: &ScalingReport,
+    expected: BytesExpectation,
+) -> Result<(), BenchError> {
+    match expected {
+        BytesExpectation::MustAllocate => {
+            if report.bytes_ratio.is_some() {
+                Ok(())
+            } else {
+                Err(BenchError::UnexpectedZeroBytes {
+                    name: report.name.clone(),
+                })
+            }
+        }
+        BytesExpectation::ExpectZero => {
+            if report.bytes_small == 0 && report.bytes_large == 0 {
+                Ok(())
+            } else {
+                Err(BenchError::UnexpectedAllocation {
+                    name: report.name.clone(),
+                    bytes_small: report.bytes_small,
+                    bytes_large: report.bytes_large,
+                })
+            }
+        }
+    }
 }
 
 /// Evaluates raw `(work_small, bytes_small)` vs `(work_large, bytes_large)`
@@ -218,179 +293,194 @@ pub fn evaluate_measurements(
     })
 }
 
-/// Measures `run` on pre-built inputs at `n` and `8 * n`, taking the coupled
-/// `(work, bytes)` pair from the minimum-work run per size, and enforces
-/// `< 10.5x` on both CPU work and allocated bytes.
-///
-/// Inputs are constructed via `setup` *outside* the timed/counted region.
-pub fn check_scaling<I>(
-    name: &str,
-    n: usize,
-    runs: usize,
-    mut setup: impl FnMut(usize) -> I,
-    mut run: impl FnMut(&I),
-) -> Result<ScalingReport, BenchError> {
+fn validate_scale_size(name: &str, n: usize) -> Result<usize, BenchError> {
     if n == 0 {
         return Err(BenchError::ZeroInputSize {
             name: name.to_owned(),
         });
     }
-    let large_n = n
-        .checked_mul(FACTOR)
+    n.checked_mul(FACTOR)
         .ok_or_else(|| BenchError::InputOverflow {
             name: name.to_owned(),
             n,
-        })?;
+        })
+}
+
+/// Measures `run` on pre-built inputs at `n` and `8 * n`, taking the coupled
+/// `(work, bytes)` pair from the minimum-work run per size, and enforces
+/// `< 10.5x` on both CPU work and allocated bytes.
+///
+/// Inputs are constructed via `setup` *outside* the timed/counted region.
+/// When `runs >= 2`, one untimed warmup pass is executed per size before
+/// sampling. The return value of `run` is passed to [`std::hint::black_box`].
+/// Both `n` and `8 * n` are guaranteed to be compared using the exact same
+/// [`WorkMetric`].
+pub fn check_scaling<I, R>(
+    name: &str,
+    n: usize,
+    runs: usize,
+    mut setup: impl FnMut(usize) -> I,
+    mut run: impl FnMut(&I) -> R,
+) -> Result<ScalingReport, BenchError> {
+    let large_n = validate_scale_size(name, n)?;
     let small_input = setup(n);
     let large_input = setup(large_n);
     let reps = runs.max(1);
 
-    let (metric, best_small) = best_sample(reps, || run(&small_input));
-    let (_, best_large) = best_sample(reps, || run(&large_input));
+    let small_samples = best_sample_shared(reps, &small_input, &mut run);
+    let large_samples = best_sample_shared(reps, &large_input, &mut run);
+    let (metric, best_small, best_large) = select_coupled_metric(small_samples, large_samples);
 
     evaluate_measurements(name, n, large_n, metric, best_small, best_large)
 }
 
-fn best_sample(reps: usize, mut f: impl FnMut()) -> (WorkMetric, (u64, u64)) {
-    let mut best_metric = WorkMetric::WallNanos;
-    let mut best_work = u64::MAX;
-    let mut best_bytes = 0u64;
-    for _ in 0..reps {
-        let (metric, work, bytes) = measure_once(&mut f);
-        if work < best_work {
-            best_metric = metric;
-            best_work = work;
-            best_bytes = bytes;
-        }
-    }
-    (best_metric, (best_work, best_bytes))
+/// Like [`check_scaling`], and additionally requires [`CountingAllocator`] to
+/// observe heap allocations (`BytesExpectation::MustAllocate`).
+pub fn check_scaling_allocating<I, R>(
+    name: &str,
+    n: usize,
+    runs: usize,
+    setup: impl FnMut(usize) -> I,
+    run: impl FnMut(&I) -> R,
+) -> Result<ScalingReport, BenchError> {
+    let report = check_scaling(name, n, runs, setup, run)?;
+    assert_bytes_ratio(&report, BytesExpectation::MustAllocate)?;
+    Ok(report)
 }
 
-fn measure_once(mut f: impl FnMut()) -> (WorkMetric, u64, u64) {
+/// Measures a consuming workload `run(I) -> R` by constructing a fresh owned
+/// input via `setup(size)` *outside* the timed and counted region for every
+/// warmup and measured repetition.
+///
+/// Use this for APIs that take inputs by value (such as `into_sorted` or
+/// in-place Perceus collection updates) so setup cloning never contaminates
+/// measured CPU instructions or allocated bytes.
+pub fn check_scaling_fresh<I, R>(
+    name: &str,
+    n: usize,
+    runs: usize,
+    mut setup: impl FnMut(usize) -> I,
+    mut run: impl FnMut(I) -> R,
+) -> Result<ScalingReport, BenchError> {
+    let large_n = validate_scale_size(name, n)?;
+    let reps = runs.max(1);
+
+    let small_samples = best_sample_fresh(n, reps, &mut setup, &mut run);
+    let large_samples = best_sample_fresh(large_n, reps, &mut setup, &mut run);
+    let (metric, best_small, best_large) = select_coupled_metric(small_samples, large_samples);
+
+    evaluate_measurements(name, n, large_n, metric, best_small, best_large)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawSample {
+    instrs: Option<u64>,
+    nanos: u64,
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BestSamples {
+    instrs: Option<(u64, u64)>,
+    nanos: Option<(u64, u64)>,
+}
+
+fn accumulate_sample(best: &mut BestSamples, sample: RawSample) {
+    if let Some(ins) = sample.instrs
+        && ins > 0
+        && best.instrs.is_none_or(|(prev, _)| ins < prev)
+    {
+        best.instrs = Some((ins, sample.bytes));
+    }
+    if best.nanos.is_none_or(|(prev, _)| sample.nanos < prev) {
+        best.nanos = Some((sample.nanos, sample.bytes));
+    }
+}
+
+/// Resolves a matched `(metric, small, large)` measurement pair.
+///
+/// Uses [`WorkMetric::RetiredInstructions`] if and only if *both* `small` and
+/// `large` recorded valid hardware instruction counts; otherwise falls back to
+/// [`WorkMetric::WallNanos`] on *both* sides so incommensurable units are never
+/// compared or divided.
+fn select_coupled_metric(
+    small: BestSamples,
+    large: BestSamples,
+) -> (WorkMetric, (u64, u64), (u64, u64)) {
+    if let (Some(s), Some(l)) = (small.instrs, large.instrs) {
+        return (WorkMetric::RetiredInstructions, s, l);
+    }
+    (
+        WorkMetric::WallNanos,
+        small.nanos.unwrap_or((0, 0)),
+        large.nanos.unwrap_or((0, 0)),
+    )
+}
+
+fn best_sample_shared<I, R>(reps: usize, input: &I, run: &mut impl FnMut(&I) -> R) -> BestSamples {
+    if reps >= 2 {
+        black_box(run(input));
+    }
+    let mut best = BestSamples::default();
+    for _ in 0..reps {
+        let sample = measure_once_with(input, run);
+        accumulate_sample(&mut best, sample);
+    }
+    best
+}
+
+fn best_sample_fresh<I, R>(
+    size: usize,
+    reps: usize,
+    setup: &mut impl FnMut(usize) -> I,
+    run: &mut impl FnMut(I) -> R,
+) -> BestSamples {
+    if reps >= 2 {
+        let warmup = setup(size);
+        black_box(run(warmup));
+    }
+    let mut best = BestSamples::default();
+    for _ in 0..reps {
+        let input = setup(size);
+        let sample = measure_once_with(input, run);
+        accumulate_sample(&mut best, sample);
+    }
+    best
+}
+
+fn measure_once_with<I, R>(input: I, run: &mut impl FnMut(I) -> R) -> RawSample {
     #[cfg(target_os = "linux")]
-    if let Ok(mut counter) = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS)
+    let mut counter = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS)
         .inherit(true)
         .build()
-    {
-        let b0 = allocated_bytes();
-        let t0 = Instant::now();
-        if counter.enable().is_ok() {
-            f();
-            let _ = counter.disable();
-            let dt = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let b1 = allocated_bytes();
-            let bytes = b1.saturating_sub(b0);
-            if let Ok(instrs) = counter.read()
-                && instrs > 0
-            {
-                return (WorkMetric::RetiredInstructions, instrs, bytes);
-            }
-            return (WorkMetric::WallNanos, dt, bytes);
-        }
-    }
+        .ok();
 
     let b0 = allocated_bytes();
+    #[cfg(target_os = "linux")]
+    let enabled = counter.as_mut().is_some_and(|c| c.enable().is_ok());
     let t0 = Instant::now();
-    f();
-    let dt = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let b1 = allocated_bytes();
-    (WorkMetric::WallNanos, dt, b1.saturating_sub(b0))
+    let out = run(input);
+    black_box(out);
+    let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    #[cfg(target_os = "linux")]
+    let instrs = enabled
+        .then(|| {
+            counter.as_mut().and_then(|c| {
+                let _ = c.disable();
+                c.read().ok().filter(|&v| v > 0)
+            })
+        })
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let instrs = None;
+    let bytes = allocated_bytes().saturating_sub(b0);
+
+    RawSample {
+        instrs,
+        nanos,
+        bytes,
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::hint::black_box;
-
-    use super::*;
-
-    #[test]
-    fn linear_workload_passes_and_quadratic_control_fails() {
-        let ok = check_scaling(
-            "linear_sum",
-            4_000,
-            3,
-            |n| (0..n as u64).collect::<Vec<_>>(),
-            |xs| {
-                let mut acc = 0u64;
-                for &x in xs {
-                    acc = acc.wrapping_add(x);
-                }
-                black_box(acc);
-            },
-        )
-        .unwrap();
-        assert!(ok.work_ratio < HARD_LIMIT_RATIO);
-
-        let bad = check_scaling(
-            "quadratic_negative_control",
-            200,
-            2,
-            |n| (0..n as u64).collect::<Vec<_>>(),
-            |xs| {
-                let mut acc = 0u64;
-                for &x in xs {
-                    for &y in xs {
-                        acc = acc.wrapping_add(x ^ y);
-                    }
-                }
-                black_box(acc);
-            },
-        );
-        assert!(matches!(bad, Err(BenchError::WorkLimitExceeded { .. })));
-    }
-
-    #[test]
-    fn rejects_zero_input_overflow_zero_measurement_and_byte_blowup() {
-        let zero_n = check_scaling("z", 0, 1, |n| n, |_| {});
-        assert_eq!(
-            zero_n,
-            Err(BenchError::ZeroInputSize {
-                name: "z".to_owned()
-            })
-        );
-
-        let ovf = check_scaling("ovf", usize::MAX, 1, |n| n, |_| {});
-        assert_eq!(
-            ovf,
-            Err(BenchError::InputOverflow {
-                name: "ovf".to_owned(),
-                n: usize::MAX,
-            })
-        );
-
-        let zero_work = evaluate_measurements(
-            "zw",
-            10,
-            80,
-            WorkMetric::RetiredInstructions,
-            (0, 0),
-            (0, 0),
-        );
-        assert!(matches!(zero_work, Err(BenchError::ZeroMeasurement { .. })));
-
-        let bytes_bad = evaluate_measurements(
-            "b",
-            10,
-            80,
-            WorkMetric::RetiredInstructions,
-            (100, 100),
-            (800, 1_100),
-        );
-        assert!(matches!(
-            bytes_bad,
-            Err(BenchError::BytesLimitExceeded { .. })
-        ));
-
-        let near = evaluate_measurements(
-            "near",
-            10,
-            80,
-            WorkMetric::RetiredInstructions,
-            (100, 100),
-            (800, 950),
-        )
-        .unwrap();
-        assert!(near.above_preferred);
-        assert_eq!(near.bytes_ratio, Some(9.5));
-    }
-}
+mod tests;

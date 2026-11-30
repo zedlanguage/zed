@@ -9,10 +9,15 @@ use crate::abi_map::INTERNAL_BYTES_TAG;
 use crate::rt_arith::{is_rope, word_to_int, word_to_rat};
 
 /// Iterative IEEE-754 structural equality matching `zed_kernel::surface_eq`.
+///
+/// Inline scalar comparisons (`F64`, `Int`, `Bool`, `Unit`, `Atom`) execute with
+/// **zero heap allocation**; the iterative worklist `Vec` is only allocated when
+/// descending into compound heap containers.
 #[must_use]
 pub fn word_surface_eq(ctx: &RtContext, lhs: Word, rhs: Word) -> bool {
-    let mut stack = vec![(lhs, rhs)];
-    while let Some((a, b)) = stack.pop() {
+    let mut cur = Some((lhs, rhs));
+    let mut stack: Vec<(Word, Word)> = Vec::new();
+    while let Some((a, b)) = cur.take().or_else(|| stack.pop()) {
         if a.tag == tag::F64 && b.tag == tag::F64 {
             if f64::from_bits(a.payload) != f64::from_bits(b.payload) {
                 return false;
@@ -113,12 +118,15 @@ fn push_slice_pairs(xs: &[Word], ys: &[Word], stack: &mut Vec<(Word, Word)>) -> 
 /// Iterative IEEE-754 relational ordering matching `zed_kernel::ieee_order`.
 ///
 /// Returns `None` on incompatible types, `Some(None)` on unordered NaN, or
-/// `Some(Some(Ordering))` for comparable values.
+/// `Some(Some(Ordering))` for comparable values. Inline scalar comparisons
+/// (`Int`, `F64`, `Bool`) execute with **zero heap allocation**; the iterative
+/// worklist `Vec` is only allocated when descending into `Tuple` elements.
 #[must_use]
 pub fn word_ieee_order(ctx: &RtContext, lhs: Word, rhs: Word) -> Option<Option<Ordering>> {
-    let mut stack = vec![(lhs, rhs)];
-    while let Some((a, b)) = stack.pop() {
-        if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
+    let mut cur = Some((lhs, rhs));
+    let mut stack: Vec<(Word, Word)> = Vec::new();
+    while let Some((a, b)) = cur.take().or_else(|| stack.pop()) {
+        if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
             match x.cmp(&y) {
                 Ordering::Equal => continue,
                 ord => return Some(Some(ord)),
@@ -133,13 +141,19 @@ pub fn word_ieee_order(ctx: &RtContext, lhs: Word, rhs: Word) -> Option<Option<O
             }
             continue;
         }
-        if let (Some(x), Some(y)) = (word_to_rat(ctx, a), word_to_rat(ctx, b)) {
+        if let (Some(x), Some(y)) = (a.as_bool(), b.as_bool()) {
             match x.cmp(&y) {
                 Ordering::Equal => continue,
                 ord => return Some(Some(ord)),
             }
         }
-        if let (Some(x), Some(y)) = (a.as_bool(), b.as_bool()) {
+        if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
+            match x.cmp(&y) {
+                Ordering::Equal => continue,
+                ord => return Some(Some(ord)),
+            }
+        }
+        if let (Some(x), Some(y)) = (word_to_rat(ctx, a), word_to_rat(ctx, b)) {
             match x.cmp(&y) {
                 Ordering::Equal => continue,
                 ord => return Some(Some(ord)),
@@ -373,7 +387,7 @@ mod tests {
 
     use zed_rt::{RtContext, Word};
 
-    use super::word_ieee_order;
+    use super::{format_word_canonical, word_ieee_order};
     use crate::abi_map::INTERNAL_BYTES_TAG;
 
     #[test]
@@ -389,6 +403,7 @@ mod tests {
         let b1 = make(&mut rt, &[1, 2]);
         let b2 = make(&mut rt, &[1, 3]);
         let b3 = make(&mut rt, &[1, 2, 0]);
+        assert_eq!(format_word_canonical(&rt, b1), "bytes:[1,2]");
         assert_eq!(word_ieee_order(&rt, b1, b1), Some(Some(Ordering::Equal)));
         assert_eq!(word_ieee_order(&rt, b1, b2), Some(Some(Ordering::Less)));
         assert_eq!(word_ieee_order(&rt, b1, b3), Some(Some(Ordering::Less)));

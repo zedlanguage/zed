@@ -1,8 +1,8 @@
 //! 1x-vs-8x scaling benchmarks for `zed-rt` enforcing `<= 9.0x` on retired instructions and bytes.
 
-use std::hint::black_box;
-
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+};
 use zed_rt::{
     MemoryPortHost, PortCaps, PortError, RecordingHost, ReplayHost, ReplayLog, RtError, RtHeap,
     RtPortHost, Word,
@@ -11,7 +11,7 @@ use zed_rt::{
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
-fn assert_preferred_scaling(report: &ScalingReport) {
+fn assert_preferred_scaling(report: &ScalingReport, expected_bytes: BytesExpectation) {
     eprintln!(
         "[scaling] {} ({:?}): work={:.2}x ({} -> {}), bytes={:?} ({} -> {})",
         report.name,
@@ -22,6 +22,12 @@ fn assert_preferred_scaling(report: &ScalingReport) {
         report.bytes_ratio,
         report.bytes_small,
         report.bytes_large,
+    );
+    assert!(
+        report.assert_bytes(expected_bytes).is_ok(),
+        "bytes expectation {:?} failed in `{}`: {report:?}",
+        expected_bytes,
+        report.name
     );
     assert!(
         !report.above_preferred,
@@ -44,6 +50,10 @@ fn assert_preferred_scaling(report: &ScalingReport) {
     }
 }
 
+fn require_int(w: Word) -> Result<i64, RtError> {
+    w.as_int().ok_or(RtError::NotHeapPtr { tag: w.tag })
+}
+
 fn run_rc_alloc_inc_dec(n: usize) -> Result<i64, RtError> {
     let mut heap = RtHeap::new();
     let mut acc = 0i64;
@@ -52,9 +62,8 @@ fn run_rc_alloc_inc_dec(n: usize) -> Result<i64, RtError> {
         let a = heap.alloc_atom_payload(7, b)?;
         let t = heap.alloc_tuple(&[a, Word::int(i)])?;
         heap.inc_rc(t)?;
-        if let Some(v) = heap.tuple_get(t, 1)?.as_int() {
-            acc = acc.wrapping_add(v);
-        }
+        let v = require_int(heap.tuple_get(t, 1)?)?;
+        acc = acc.wrapping_add(v);
         heap.dec_rc(t)?;
         heap.dec_rc(t)?;
         heap.dec_rc(a)?;
@@ -72,7 +81,7 @@ fn run_perceus_reuse_loop(n: usize) -> Result<i64, RtError> {
     }
     assert_eq!(heap.stats().total_reuses, n as u64);
     assert_eq!(heap.stats().total_allocs, 1);
-    let sum = heap.tuple_get(tup, 0)?.as_int().unwrap_or(0);
+    let sum = require_int(heap.tuple_get(tup, 0)?)?;
     heap.dec_rc(tup)?;
     assert_eq!(heap.live_objects(), 0);
     Ok(sum)
@@ -126,7 +135,11 @@ fn run_tuple_closure_lifecycle(n: usize) -> Result<usize, RtError> {
     Ok(acc)
 }
 
-fn run_memory_port_io_batch(n: usize) -> Result<usize, PortError> {
+/// Exercises `MemoryPortHost` with `n` distinct file paths so the virtual
+/// filesystem map genuinely grows `O(n)` (`n -> 8n`) rather than overwriting
+/// a single static filename.
+fn run_memory_port_io_batch(paths: &[String]) -> Result<usize, PortError> {
+    let n = paths.len();
     let caps = PortCaps::stdio()
         .with_clock(true)
         .allow_read("io")?
@@ -137,7 +150,7 @@ fn run_memory_port_io_batch(n: usize) -> Result<usize, PortError> {
         .with_file("io/cfg.txt", b"config-value")?
         .with_clock(1_000_000, 0, 100);
     let mut total = 0usize;
-    for _ in 0..n {
+    for path in paths {
         if let Some(line) = host.stdin_read_line()? {
             total += line.len();
             host.stdout_write(line.as_bytes())?;
@@ -145,8 +158,10 @@ fn run_memory_port_io_batch(n: usize) -> Result<usize, PortError> {
         let reading = host.clock_now()?;
         total += (reading.monotonic_ns as usize) & 0xff;
         let cfg = host.file_read("io/cfg.txt")?;
-        host.file_write("io/out.txt", &cfg)?;
-        total += cfg.len();
+        host.file_write(path, &cfg)?;
+        let roundtrip = host.file_read(path)?;
+        assert_eq!(roundtrip, cfg);
+        total += roundtrip.len();
     }
     Ok(total + host.stdout_bytes().len())
 }
@@ -190,67 +205,56 @@ fn run_replay_record_codec_replay(n: usize) -> Result<usize, PortError> {
 fn zed_rt_scaling_suite() {
     // Run sequentially in a single test so the process-global CountingAllocator
     // observes zero cross-thread allocation interference.
-    let r1 = check_scaling(
+    let r1 = check_scaling_allocating(
         "rt_rc_alloc_inc_dec",
         4_000,
         3,
         |n| n,
-        |&n| {
-            black_box(run_rc_alloc_inc_dec(n).unwrap());
-        },
+        |&n| run_rc_alloc_inc_dec(n).unwrap(),
     )
     .unwrap();
-    let r2 = check_scaling(
+    let r2 = check_scaling_allocating(
         "rt_perceus_reuse_loop",
         10_000,
         3,
         |n| n,
-        |&n| {
-            black_box(run_perceus_reuse_loop(n).unwrap());
-        },
+        |&n| run_perceus_reuse_loop(n).unwrap(),
     )
     .unwrap();
-    let r3 = check_scaling(
+    let r3 = check_scaling_allocating(
         "rt_rope_concat_index_drop",
         2_000,
         3,
         |n| n,
-        |&n| {
-            black_box(run_rope_concat_index_drop(n).unwrap());
-        },
+        |&n| run_rope_concat_index_drop(n).unwrap(),
     )
     .unwrap();
-    let r4 = check_scaling(
+    let r4 = check_scaling_allocating(
         "rt_tuple_closure_lifecycle",
         3_000,
         3,
         |n| n,
-        |&n| {
-            black_box(run_tuple_closure_lifecycle(n).unwrap());
-        },
+        |&n| run_tuple_closure_lifecycle(n).unwrap(),
     )
     .unwrap();
-    let r5 = check_scaling(
+    let r5 = check_scaling_allocating(
         "rt_memory_port_io_batch",
         2_000,
         3,
-        |n| n,
-        |&n| {
-            black_box(run_memory_port_io_batch(n).unwrap());
-        },
+        |n| (0..n).map(|i| format!("io/f_{i}.txt")).collect::<Vec<_>>(),
+        |paths| run_memory_port_io_batch(paths).unwrap(),
     )
     .unwrap();
-    let r6 = check_scaling(
+    let r6 = check_scaling_allocating(
         "rt_replay_record_codec_replay",
         1_000,
         3,
         |n| n,
-        |&n| {
-            black_box(run_replay_record_codec_replay(n).unwrap());
-        },
+        |&n| run_replay_record_codec_replay(n).unwrap(),
     )
     .unwrap();
+    assert_eq!(r2.bytes_ratio, Some(1.0));
     for report in [r1, r2, r3, r4, r5, r6] {
-        assert_preferred_scaling(&report);
+        assert_preferred_scaling(&report, BytesExpectation::MustAllocate);
     }
 }

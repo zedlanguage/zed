@@ -3,9 +3,11 @@
 //! runtime dispatch (`~1.00x` at 8x arms), and Perceus record update ops.
 
 use std::error::Error;
-use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+    check_scaling_fresh,
+};
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::Interner;
 use zed_num::Int;
@@ -26,7 +28,7 @@ fn bounded_int(lo: i64, hi: i64) -> EdgeFact {
     )))
 }
 
-fn assert_scaling(rep: &ScalingReport) {
+fn assert_scaling(rep: &ScalingReport, expected_bytes: BytesExpectation) {
     eprintln!(
         "[scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({:?}->{:?})",
         rep.name,
@@ -37,6 +39,12 @@ fn assert_scaling(rep: &ScalingReport) {
         rep.bytes_ratio,
         rep.bytes_small,
         rep.bytes_large,
+    );
+    assert!(
+        rep.assert_bytes(expected_bytes).is_ok(),
+        "{} failed bytes expectation {:?}: {rep:?}",
+        rep.name,
+        expected_bytes
     );
     assert!(
         rep.work_ratio <= PREFERRED_RATIO,
@@ -180,84 +188,105 @@ fn try_build_record_update_module(updates: usize) -> Result<(JitModule, FuncId),
 
 #[test]
 fn r2_switch_compile_dispatch_and_record_ops_scale_cleanly() -> Result<(), Box<dyn Error>> {
-    let sw_compile = check_scaling(
+    // 1. Dense jump-table switch compile time (32 -> 256 arms; avoids tiny-n dilution).
+    let sw_compile = check_scaling_allocating(
         "zed_codegen_switch_compile",
-        16,
+        32,
         3,
-        |n| try_build_dense_switch_module(n).ok(),
-        |pair| {
-            assert!(pair.is_some());
-            if let Some((m, rc)) = pair {
-                let jit = JitModule::compile(
-                    m,
-                    rc,
-                    JitConfig {
-                        opt_level: OptLevel::Fast,
-                        enable_proof_opts: true,
-                        atoms: AtomTable::default(),
-                    },
-                );
-                assert!(jit.is_ok());
-                black_box(jit.ok().map(|j| j.opt_stats().unboxed_scalars));
-            }
-        },
-    )?;
-    assert_scaling(&sw_compile);
-
-    let sw_dispatch = check_scaling(
-        "zed_codegen_switch_dispatch",
-        16,
-        5,
-        |n| {
-            let (m, rc) = try_build_dense_switch_module(n).ok()?;
-            let fid = m.entry?;
-            let jit = JitModule::compile(
-                &m,
-                &rc,
+        |n| try_build_dense_switch_module(n).expect("build dense switch"),
+        |(m, rc)| {
+            let compiled = JitModule::compile(
+                m,
+                rc,
                 JitConfig {
-                    opt_level: OptLevel::Speed,
+                    opt_level: OptLevel::Fast,
                     enable_proof_opts: true,
                     atoms: AtomTable::default(),
                 },
             )
-            .ok()?;
-            Some((jit, fid, (n as i64) - 1))
-        },
-        |entry| {
-            assert!(entry.is_some());
-            if let Some((jit, fid, target_key)) = entry {
-                let mut rt = RtContext::default();
-                let mut acc = 0_i64;
-                for _ in 0..25_000 {
-                    let w = jit.call_func(*fid, &mut rt, &[Word::int(*target_key)]);
-                    if let Ok(word) = w {
-                        acc = acc.wrapping_add(word.as_int().unwrap_or(0));
-                    }
-                }
-                black_box(acc);
-            }
+            .expect("switch JIT compile must succeed");
+            compiled.opt_stats().unboxed_scalars
         },
     )?;
-    assert_scaling(&sw_dispatch);
+    assert_scaling(&sw_compile, BytesExpectation::MustAllocate);
 
-    let rec_ops = check_scaling(
-        "zed_codegen_record_ops",
-        16,
-        5,
-        |n| try_build_record_update_module(n).ok(),
-        |entry| {
-            assert!(entry.is_some());
-            if let Some((jit, fid)) = entry {
-                let mut rt = RtContext::default();
-                let res = jit.call_func(*fid, &mut rt, &[Word::int(1)]);
-                assert!(res.is_ok());
-                if let Ok(w) = res {
-                    let _ = rt.heap.dec_rc(w);
-                }
-                assert_eq!(rt.heap.live_objects(), 0);
-            }
+    // 2. O(1) jump-table runtime dispatch (32 -> 256 arms), asserting every single call result
+    //    and constructing RtContext outside the timed window.
+    let (sw_m_s, sw_rc_s) = try_build_dense_switch_module(32)?;
+    let sw_fid_s = sw_m_s.entry.ok_or("missing switch entry")?;
+    let sw_jit_s = JitModule::compile(
+        &sw_m_s,
+        &sw_rc_s,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms: AtomTable::default(),
         },
     )?;
-    assert_scaling(&rec_ops);
+    let (sw_m_l, sw_rc_l) = try_build_dense_switch_module(256)?;
+    let sw_fid_l = sw_m_l.entry.ok_or("missing switch entry")?;
+    let sw_jit_l = JitModule::compile(
+        &sw_m_l,
+        &sw_rc_l,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms: AtomTable::default(),
+        },
+    )?;
+    let sw_dispatch = check_scaling_fresh(
+        "zed_codegen_switch_dispatch",
+        32,
+        5,
+        |n| (n, RtContext::default()),
+        |(n, mut rt)| {
+            let (jit, fid) = if n == 32 {
+                (&sw_jit_s, sw_fid_s)
+            } else {
+                (&sw_jit_l, sw_fid_l)
+            };
+            let target_key = (n as i64) - 1;
+            let expected = target_key * 3 + 1;
+            let mut acc = 0_i64;
+            for _ in 0..25_000 {
+                let word = jit
+                    .call_func(fid, &mut rt, &[Word::int(target_key)])
+                    .expect("switch_dispatch call must succeed");
+                assert_eq!(word, Word::int(expected));
+                acc = acc.wrapping_add(expected);
+            }
+            acc
+        },
+    )?;
+    assert_scaling(&sw_dispatch, BytesExpectation::ExpectZero);
+
+    // 3. Record update ops (128 -> 1_024 updates) with pre-compiled JIT modules and
+    //    RtContext built outside the timed window (eliminating tiny-n dilution and
+    //    enforcing black_box on the verified return word).
+    let (rec_jit_s, rec_fid_s) = try_build_record_update_module(128)?;
+    let (rec_jit_l, rec_fid_l) = try_build_record_update_module(1_024)?;
+    let rec_ops = check_scaling_fresh(
+        "zed_codegen_record_ops",
+        128,
+        5,
+        |n| (n, RtContext::default()),
+        |(n, mut rt)| {
+            let (jit, fid) = if n == 128 {
+                (&rec_jit_s, rec_fid_s)
+            } else {
+                (&rec_jit_l, rec_fid_l)
+            };
+            let w = jit
+                .call_func(fid, &mut rt, &[Word::int(1)])
+                .expect("record_ops call must succeed");
+            // Last `i` with `i % 3 == 0` in `0..n` is `((n - 1) / 3) * 3`.
+            let expected = (((n - 1) / 3) * 3) as i64;
+            assert_eq!(w, Word::int(expected));
+            rt.heap.dec_rc(w).expect("dec_rc");
+            assert_eq!(rt.heap.live_objects(), 0);
+            w
+        },
+    )?;
+    assert_scaling(&rec_ops, BytesExpectation::MustAllocate);
     Ok(())
 }
