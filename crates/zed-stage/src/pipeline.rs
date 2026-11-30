@@ -8,12 +8,12 @@ use zed_check::cone::{
 };
 use zed_check::{
     CheckInputs, CheckMode, ElaboratedUnit, FnContext, TypeEnv, TypedUnit, check_struct_defaults,
-    check_unit_overload_coherence,
+    check_unit_overload_coherence, standard_prelude_with_collections,
 };
 use zed_diag::Severity;
 use zed_hash::{Digest, FastHashMap};
 use zed_intern::Interner;
-use zed_resolve::{DefId, PreludeConfig, ResolvedUnit, resolve_unit};
+use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{Decl, DeclId, Expr, ExprId};
 use zed_syntax::{ParseOutput, parse_module};
@@ -30,7 +30,7 @@ use crate::pe_barrier::{
 use crate::residual::ResidualZir;
 use crate::unit_env::{
     ElabFoldOut, bind_fn_params, check_top_bind_decl, elaborate_and_fold, fn_return_ctx,
-    seed_unit_headers, verify_fn_return,
+    prune_resolved_builtin_method_errors, seed_unit_headers, verify_fn_return,
 };
 use crate::{StageError, StageLimits};
 
@@ -69,8 +69,8 @@ pub fn compile_unit_interleaved(
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
     let parsed = parse_module(file, source, interner);
-    let prelude = PreludeConfig::standard(interner);
-    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let prelude = standard_prelude_with_collections(interner);
+    let mut resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
     let built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
 
     let mut env = TypeEnv::new(&resolved, interner);
@@ -113,6 +113,7 @@ pub fn compile_unit_interleaved(
     let (known, pe_cache_hits, pe_cache_misses) =
         (exec.known, exec.pe_cache.hits, exec.pe_cache.misses);
     let typed = env.into_typed_unit();
+    prune_resolved_builtin_method_errors(&parsed.arena, &typed, interner, &mut resolved);
 
     let can_elab = parsed.errors.is_empty()
         && resolved.errors.is_empty()

@@ -118,6 +118,9 @@ fn compute_archive_key(
         "crates/zed-codegen/src/rt_atoms.rs",
         "crates/zed-codegen/src/rt_arith.rs",
         "crates/zed-codegen/src/rt_cmp.rs",
+        "crates/zed-codegen/src/rt_coll.rs",
+        "crates/zed-codegen/src/rt_coll_seq.rs",
+        "crates/zed-codegen/src/rt_coll_map.rs",
     ] {
         let p = ws_root.join(rel);
         let bytes = fs::read(&p).map_err(io_err)?;
@@ -243,6 +246,8 @@ pub mod abi_map {
         pub alloc_failed: u32,
         pub errs: u32,
         pub stderr_port: u32,
+        pub not_found: u32,
+        pub empty: u32,
     }
 }
 "#;
@@ -313,6 +318,29 @@ export_shim!(zed_jit_const_bigint => rt_arith::zed_jit_const_bigint : (c: *mut R
 export_shim!(zed_jit_const_rat => rt_arith::zed_jit_const_rat : (c: *mut RtContext, p: *const u8, l: usize) -> Word);
 export_shim!(zed_jit_prim_unary => rt_arith::zed_jit_prim_unary : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64) -> Word);
 export_shim!(zed_jit_prim_binary => rt_arith::zed_jit_prim_binary : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_pvec_push_owned => rt_coll::zed_jit_pvec_push_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pvec_pop_owned => rt_coll::zed_jit_pvec_pop_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64) -> Word);
+export_shim!(zed_jit_pvec_set_owned => rt_coll::zed_jit_pvec_set_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pvec_concat_owned => rt_coll::zed_jit_pvec_concat_owned : (c: *mut RtContext, a: *const AtomTable, lt: u64, lp: u64, rt: u64, rp: u64) -> Word);
+export_shim!(zed_jit_pmap_make_owned => rt_coll_map::zed_jit_pmap_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_pmap_get_owned => rt_coll_map::zed_jit_pmap_get_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64) -> Word);
+export_shim!(zed_jit_pmap_set_owned => rt_coll_map::zed_jit_pmap_set_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pmap_remove_owned => rt_coll_map::zed_jit_pmap_remove_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64) -> Word);
+export_shim!(zed_jit_pmap_contains => rt_coll_map::zed_jit_pmap_contains : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64) -> Word);
+export_shim!(zed_jit_pmap_extract_owned => rt_coll_map::zed_jit_pmap_extract_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, v: u8) -> Word);
+export_shim!(zed_jit_pset_make_owned => rt_coll_map::zed_jit_pset_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_pset_insert_owned => rt_coll_map::zed_jit_pset_insert_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_pset_remove_owned => rt_coll_map::zed_jit_pset_remove_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_pset_binary_owned => rt_coll_map::zed_jit_pset_binary_owned : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_bytes_make_owned => rt_coll_seq::zed_jit_bytes_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_bytes_get => rt_coll_seq::zed_jit_bytes_get : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_bytes_slice_owned => rt_coll_seq::zed_jit_bytes_slice_owned : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_bytes_concat_owned => rt_coll_seq::zed_jit_bytes_concat_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_range_make_owned => rt_coll_seq::zed_jit_range_make_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, et: u64, ep: u64, i: u8) -> Word);
+export_shim!(zed_jit_range_make_open_owned => rt_coll_seq::zed_jit_range_make_open_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_range_get => rt_coll_seq::zed_jit_range_get : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_range_contains => rt_coll_seq::zed_jit_range_contains : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_range_slice_owned => rt_coll_seq::zed_jit_range_slice_owned : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, st: u64, sp: u64, et: u64, ep: u64) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]
@@ -369,11 +397,17 @@ fn render_archive_lib_rs(ws_root: &Path) -> String {
     let atoms = cg_src.join("rt_atoms.rs");
     let arith = cg_src.join("rt_arith.rs");
     let cmp = cg_src.join("rt_cmp.rs");
+    let coll = cg_src.join("rt_coll.rs");
+    let coll_seq = cg_src.join("rt_coll_seq.rs");
+    let coll_map = cg_src.join("rt_coll_map.rs");
     format!(
-        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n{ARCHIVE_SHIMS_SUFFIX}",
+        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n{ARCHIVE_SHIMS_SUFFIX}",
         shims.display().to_string(),
         atoms.display().to_string(),
         arith.display().to_string(),
         cmp.display().to_string(),
+        coll.display().to_string(),
+        coll_seq.display().to_string(),
+        coll_map.display().to_string(),
     )
 }

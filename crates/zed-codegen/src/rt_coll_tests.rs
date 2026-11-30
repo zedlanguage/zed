@@ -1,0 +1,487 @@
+//! Unit coverage for `R3-01` collection C-ABI runtime shims (`rt_coll`,
+//! `rt_coll_seq`, `rt_coll_map`, and PVec/length branches in `rt_shims`),
+//! covering null contexts, OOM, tag mismatches, `#errs` flattening, legacy
+//! `ObjTag::Array`/`INTERNAL_BYTES_TAG`, `BigInt` bounds, and non-unit steps.
+
+use zed_num::Int;
+use zed_rt::{RtContext, RtError, Word, builtin_atom};
+
+use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG};
+use crate::rt_arith::int_to_word;
+use crate::rt_coll::{
+    or_rt_err, rt_err_atom, zed_jit_pvec_concat_owned, zed_jit_pvec_pop_owned,
+    zed_jit_pvec_push_owned, zed_jit_pvec_set_owned,
+};
+use crate::rt_coll_map::{
+    zed_jit_pmap_contains, zed_jit_pmap_extract_owned, zed_jit_pmap_get_owned,
+    zed_jit_pmap_make_owned, zed_jit_pmap_remove_owned, zed_jit_pmap_set_owned,
+    zed_jit_pset_binary_owned, zed_jit_pset_insert_owned, zed_jit_pset_make_owned,
+    zed_jit_pset_remove_owned,
+};
+use crate::rt_coll_seq::{
+    zed_jit_bytes_concat_owned, zed_jit_bytes_get, zed_jit_bytes_make_owned,
+    zed_jit_bytes_slice_owned, zed_jit_range_contains, zed_jit_range_get,
+    zed_jit_range_make_open_owned, zed_jit_range_make_owned, zed_jit_range_slice_owned,
+};
+use crate::rt_shims::{zed_jit_array_reuse_owned, zed_jit_array_slice_owned, zed_jit_len};
+
+type Shim1 = unsafe extern "C" fn(*mut RtContext, *const AtomTable, u64, u64) -> Word;
+type Shim2 = unsafe extern "C" fn(*mut RtContext, *const AtomTable, u64, u64, u64, u64) -> Word;
+type Shim3 =
+    unsafe extern "C" fn(*mut RtContext, *const AtomTable, u64, u64, u64, u64, u64, u64) -> Word;
+
+#[expect(
+    unsafe_code,
+    reason = "test wrapper forwarding valid ctx/atoms to C-ABI shim"
+)]
+unsafe fn c1(f: Shim1, c: *mut RtContext, a: *const AtomTable, x: Word) -> Word {
+    // SAFETY: Caller passes valid `c` and `a` (or intentional null for null-guard tests).
+    unsafe { f(c, a, x.tag, x.payload) }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "test wrapper forwarding valid ctx/atoms to C-ABI shim"
+)]
+unsafe fn c2(f: Shim2, c: *mut RtContext, a: *const AtomTable, x: Word, y: Word) -> Word {
+    // SAFETY: Caller passes valid `c` and `a` (or intentional null for null-guard tests).
+    unsafe { f(c, a, x.tag, x.payload, y.tag, y.payload) }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "test wrapper forwarding valid ctx/atoms to C-ABI shim"
+)]
+unsafe fn c3(f: Shim3, c: *mut RtContext, a: *const AtomTable, x: Word, y: Word, z: Word) -> Word {
+    // SAFETY: Caller passes valid `c` and `a` (or intentional null for null-guard tests).
+    unsafe { f(c, a, x.tag, x.payload, y.tag, y.payload, z.tag, z.payload) }
+}
+
+fn mk_tup(c: &mut RtContext) -> Word {
+    c.heap.alloc_tuple(&[Word::int(1)]).unwrap_or(Word::unit())
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit-testing C-ABI collection runtime shims directly"
+)]
+fn rt_coll_null_and_error_branches_cover_pvec_and_errs_merge() {
+    let at = AtomTable::default();
+    let a = &raw const at;
+    let null_m: *mut RtContext = std::ptr::null_mut();
+    let tm = Word::atom(builtin_atom::TYPE_MISMATCH);
+    let oob = Word::atom(at.out_of_bounds);
+    let (i0, i1, i9, m1) = (Word::int(0), Word::int(1), Word::int(9), Word::int(-1));
+    let (a50, a51, a52) = (Word::atom(50), Word::atom(51), Word::atom(52));
+    let mut rt = RtContext::default();
+    let c = &raw mut rt;
+
+    assert_eq!(or_rt_err(&at, Ok(Word::int(7))), Word::int(7));
+    assert_eq!(
+        or_rt_err(&at, Err(RtError::OutOfMemory { bytes: 8 })),
+        Word::atom(at.alloc_failed)
+    );
+    assert_eq!(
+        rt_err_atom(&at, &RtError::OutOfBounds { index: 1, len: 0 }),
+        oob
+    );
+    assert_eq!(
+        rt_err_atom(&at, &RtError::InvalidRange { reason: "step" }),
+        Word::atom(at.invalid)
+    );
+    assert_eq!(rt_err_atom(&at, &RtError::NotHeapPtr { tag: 0 }), tm);
+
+    // SAFETY: `c` is exclusively owned; `null_m` exercises null-context guards.
+    unsafe {
+        for w in [
+            c2(zed_jit_pvec_push_owned, null_m, a, i0, i0),
+            c1(zed_jit_pvec_pop_owned, null_m, a, i0),
+            c3(zed_jit_pvec_set_owned, null_m, a, i0, i0, i0),
+            c2(zed_jit_pvec_concat_owned, null_m, a, i0, i0),
+        ] {
+            assert_eq!(w, tm);
+        }
+
+        // Legacy ObjTag::Array reuse, len, slice, push, pop + legacy INTERNAL_BYTES_TAG len
+        let a1 = (*c)
+            .heap
+            .alloc_array(&[i1, Word::int(2)])
+            .unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, a1), Word::int(2));
+        let leg_b = (*c)
+            .heap
+            .alloc_atom_payload(INTERNAL_BYTES_TAG, a1)
+            .unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, leg_b), Word::int(2));
+        let _ = (*c).heap.dec_rc(leg_b);
+        let repl = [i9, Word::int(8)];
+        let a1_r = zed_jit_array_reuse_owned(c, a1.tag, a1.payload, repl.as_ptr(), 2);
+        let a1_sl = c3(zed_jit_array_slice_owned, c, a, a1_r, Word::int(-5), i1);
+        assert_eq!(c1(zed_jit_len, c, a, a1_sl), i1);
+        let _ = (*c).heap.dec_rc(a1_sl);
+        let pushed = c2(zed_jit_pvec_push_owned, c, a, a1_r, Word::int(7));
+        let popped = c1(zed_jit_pvec_pop_owned, c, a, pushed);
+        assert_eq!(c1(zed_jit_len, c, a, popped), Word::int(2));
+        let _ = (*c).heap.dec_rc(popped);
+
+        // Empty PVec pop -> #empty; atom receiver on push/pop/set; OOB & tag mismatches
+        let pe0 = (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_pvec_pop_owned, c, a, pe0), Word::atom(at.empty));
+        let hv1 = mk_tup(&mut *c);
+        assert_eq!(c2(zed_jit_pvec_push_owned, c, a, a50, hv1), a50);
+        let hv2 = mk_tup(&mut *c);
+        assert_eq!(c3(zed_jit_pvec_set_owned, c, a, a50, i0, hv2), a50);
+        let t1 = mk_tup(&mut *c);
+        assert_eq!(c2(zed_jit_pvec_push_owned, c, a, t1, i1), tm);
+        let t2 = mk_tup(&mut *c);
+        assert_eq!(c1(zed_jit_pvec_pop_owned, c, a, t2), tm);
+        let t3 = mk_tup(&mut *c);
+        assert_eq!(c3(zed_jit_pvec_set_owned, c, a, t3, m1, i1), tm);
+        let pv_tm = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());
+        assert_eq!(
+            c3(zed_jit_pvec_set_owned, c, a, pv_tm, Word::bool(true), i1),
+            tm
+        );
+
+        let pv1 = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());
+        assert_eq!(c3(zed_jit_pvec_set_owned, c, a, pv1, m1, i1), oob);
+        let pv2 = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());
+        assert_eq!(c3(zed_jit_pvec_set_owned, c, a, pv2, i9, i1), oob);
+        let big_i = int_to_word(&mut *c, &Int::from(i128::MAX));
+        let pv_big = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());
+        assert_eq!(c3(zed_jit_pvec_set_owned, c, a, pv_big, big_i, i1), oob);
+        let _ = (*c).heap.dec_rc(big_i);
+
+        let pe1 = (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit());
+        let pv3 = (*c)
+            .heap
+            .alloc_pvec(&[Word::int(3)])
+            .unwrap_or(Word::unit());
+        let cc = c2(zed_jit_pvec_concat_owned, c, a, pe1, pv3);
+        let pe2 = (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit());
+        let cc2 = c2(zed_jit_pvec_concat_owned, c, a, cc, pe2);
+        let _ = (*c).heap.dec_rc(cc2);
+
+        let (tl, pr) = (
+            mk_tup(&mut *c),
+            (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit()),
+        );
+        assert_eq!(c2(zed_jit_pvec_concat_owned, c, a, tl, pr), tm);
+        let (pl, tr) = (
+            (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit()),
+            mk_tup(&mut *c),
+        );
+        assert_eq!(c2(zed_jit_pvec_concat_owned, c, a, pl, tr), tm);
+
+        // Multi-atom merge -> #errs(PSet) -> nested #errs flattening & pop atom bubbling
+        let errs = c2(zed_jit_pvec_concat_owned, c, a, a50, a51);
+        let errs2 = c2(zed_jit_pvec_concat_owned, c, a, errs, a52);
+        let _ = (*c).heap.dec_rc(errs2);
+        assert_eq!(c1(zed_jit_pvec_pop_owned, c, a, a50), a50);
+
+        // Reuse fallback, non-int slice bounds, and wrong-tag slice
+        let tu = mk_tup(&mut *c);
+        assert_eq!(c3(zed_jit_array_slice_owned, c, a, tu, i0, i1), tm);
+        let rf = zed_jit_array_reuse_owned(c, tu.tag, tu.payload, [Word::int(2)].as_ptr(), 1);
+        let _ = (*c).heap.dec_rc(rf);
+        let b_true = Word::bool(true);
+        let ps = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());
+        assert_eq!(c3(zed_jit_array_slice_owned, c, a, ps, b_true, i1), oob);
+        let _ = (*c).heap.dec_rc(ps);
+        let as_w = (*c).heap.alloc_array(&[i1]).unwrap_or(Word::unit());
+        assert_eq!(c3(zed_jit_array_slice_owned, c, a, as_w, b_true, i1), oob);
+        let _ = (*c).heap.dec_rc(as_w);
+
+        // OOM with custom AtomTable (alloc_failed != builtin_atom::ALLOC_FAILED)
+        let custom_at = AtomTable {
+            alloc_failed: 777,
+            ..AtomTable::default()
+        };
+        let ca = &raw const custom_at;
+        let caf = Word::atom(777);
+        let mut oom = RtContext::with_limits(64, 0);
+        let af = Word::atom(at.alloc_failed);
+        assert_eq!(
+            c2(zed_jit_pvec_concat_owned, &raw mut oom, ca, a50, a51),
+            caf
+        );
+        assert_eq!(
+            zed_jit_pmap_make_owned(&raw mut oom, ca, [i1, i1].as_ptr(), 2),
+            caf
+        );
+        assert_eq!(
+            zed_jit_pset_make_owned(&raw mut oom, ca, [i1].as_ptr(), 1),
+            caf
+        );
+        assert_eq!(oom.heap.live_objects(), 0);
+        // Tight OOM where PSet allocation succeeds but AtomPayload wrapping fails -> 777
+        let probe_set = (*c).heap.alloc_pset(&[a50, a51]).unwrap_or(Word::unit());
+        let pset_bytes = (*c).heap.stats().live_bytes;
+        let _ = (*c).heap.dec_rc(probe_set);
+        let mut oom_wrap = RtContext::with_limits(64, pset_bytes);
+        assert_eq!(
+            c2(zed_jit_pvec_concat_owned, &raw mut oom_wrap, ca, a50, a51),
+            caf
+        );
+        assert_eq!(oom_wrap.heap.live_objects(), 0);
+
+        let elems: Vec<Word> = (0..32).map(Word::int).collect();
+        let probe = (*c).heap.alloc_pvec(&elems).unwrap_or(Word::unit());
+        let pv_bytes = (*c).heap.stats().live_bytes;
+        let _ = (*c).heap.dec_rc(probe);
+
+        let mut oom_push = RtContext::with_limits(64, pv_bytes);
+        let p_in = oom_push.heap.alloc_pvec(&elems).unwrap_or(Word::unit());
+        assert_eq!(
+            c2(zed_jit_pvec_push_owned, &raw mut oom_push, a, p_in, i1),
+            af
+        );
+        assert_eq!(oom_push.heap.live_objects(), 0);
+
+        let mut oom_pop = RtContext::with_limits(64, pv_bytes);
+        let p_sh = oom_pop.heap.alloc_pvec(&elems).unwrap_or(Word::unit());
+        let _ = oom_pop.heap.inc_rc(p_sh);
+        assert_eq!(c1(zed_jit_pvec_pop_owned, &raw mut oom_pop, a, p_sh), af);
+        let _ = oom_pop.heap.dec_rc(p_sh);
+        assert_eq!(oom_pop.heap.live_objects(), 0);
+
+        let mut oom_cat = RtContext::with_limits(64, pv_bytes * 2);
+        let p_l = oom_cat.heap.alloc_pvec(&elems).unwrap_or(Word::unit());
+        let p_r = oom_cat.heap.alloc_pvec(&elems).unwrap_or(Word::unit());
+        assert_eq!(
+            c2(zed_jit_pvec_concat_owned, &raw mut oom_cat, a, p_l, p_r),
+            af
+        );
+        assert_eq!(oom_cat.heap.live_objects(), 0);
+    }
+    assert_eq!(rt.heap.live_objects(), 0);
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit-testing C-ABI map/set/bytes/range shims directly"
+)]
+fn rt_coll_map_and_seq_cover_null_oom_bigint_and_edge_branches() {
+    let at = AtomTable::default();
+    let a = &raw const at;
+    let null_m: *mut RtContext = std::ptr::null_mut();
+    let (tm, oob, nf, ovf) = (
+        Word::atom(builtin_atom::TYPE_MISMATCH),
+        Word::atom(at.out_of_bounds),
+        Word::atom(at.not_found),
+        Word::atom(at.int_overflow),
+    );
+    let (i0, i1, i4, i5, i6) = (
+        Word::int(0),
+        Word::int(1),
+        Word::int(4),
+        Word::int(5),
+        Word::int(6),
+    );
+    let (i20, i99, m1, bt, a9) = (
+        Word::int(20),
+        Word::int(99),
+        Word::int(-1),
+        Word::bool(true),
+        Word::atom(9),
+    );
+    let mut rt = RtContext::default();
+    let c = &raw mut rt;
+
+    // SAFETY: `c` is exclusively owned; `null_m` exercises null-context guards.
+    unsafe {
+        for w in [
+            zed_jit_pmap_make_owned(null_m, a, std::ptr::null(), 0),
+            c2(zed_jit_pmap_get_owned, null_m, a, i0, i0),
+            c3(zed_jit_pmap_set_owned, null_m, a, i0, i0, i0),
+            c2(zed_jit_pmap_remove_owned, null_m, a, i0, i0),
+            c2(zed_jit_pmap_contains, null_m, a, i0, i0),
+            zed_jit_pmap_extract_owned(null_m, a, 0, 0, 0),
+            zed_jit_pset_make_owned(null_m, a, std::ptr::null(), 0),
+            c2(zed_jit_pset_insert_owned, null_m, a, i0, i0),
+            c2(zed_jit_pset_remove_owned, null_m, a, i0, i0),
+            zed_jit_pset_binary_owned(null_m, 0, a, 0, 0, 0, 0),
+            zed_jit_bytes_make_owned(null_m, a, std::ptr::null(), 0),
+            c2(zed_jit_bytes_get, null_m, a, i0, i0),
+            c3(zed_jit_bytes_slice_owned, null_m, a, i0, i0, i0),
+            c2(zed_jit_bytes_concat_owned, null_m, a, i0, i0),
+            zed_jit_range_make_owned(null_m, a, 0, 0, 0, 0, 0),
+            c1(zed_jit_range_make_open_owned, null_m, a, i0),
+            c2(zed_jit_range_get, null_m, a, i0, i0),
+            c2(zed_jit_range_contains, null_m, a, i0, i0),
+            c3(zed_jit_range_slice_owned, null_m, a, i0, i0, i0),
+        ] {
+            assert_eq!(w, tm);
+        }
+
+        // Map/Set mismatches, odd-length MapMake, hit/miss, heap removal, atom bubbling
+        assert_eq!(zed_jit_pmap_make_owned(c, a, [i1].as_ptr(), 1), tm);
+        let tup = mk_tup(&mut *c);
+        assert_eq!(c2(zed_jit_pmap_get_owned, c, a, a9, i1), a9);
+        assert_eq!(c2(zed_jit_pmap_get_owned, c, a, i1, i1), tm);
+        assert_eq!(c2(zed_jit_pmap_get_owned, c, a, tup, i1), tm);
+        assert_eq!(c2(zed_jit_pmap_contains, c, a, tup, i1), tm);
+        assert_eq!(c2(zed_jit_pmap_contains, c, a, i1, i1), tm);
+        assert_eq!(
+            zed_jit_pmap_extract_owned(c, a, tup.tag, tup.payload, 0),
+            tm
+        );
+        assert_eq!(zed_jit_pmap_extract_owned(c, a, a9.tag, a9.payload, 0), a9);
+        assert_eq!(c2(zed_jit_pmap_contains, c, a, a9, i1), a9);
+        assert_eq!(c3(zed_jit_pmap_set_owned, c, a, a9, i1, i1), a9);
+        assert_eq!(c2(zed_jit_pmap_remove_owned, c, a, a9, i1), a9);
+        assert_eq!(c2(zed_jit_pset_insert_owned, c, a, a9, i1), a9);
+        assert_eq!(c2(zed_jit_pset_remove_owned, c, a, a9, i1), a9);
+        let mp = zed_jit_pmap_make_owned(c, a, [i1, tup].as_ptr(), 2);
+        let _ = (*c).heap.inc_rc(mp);
+        let got = c2(zed_jit_pmap_get_owned, c, a, mp, i1);
+        let _ = (*c).heap.dec_rc(got);
+        assert_eq!(c2(zed_jit_pmap_get_owned, c, a, mp, i99), nf);
+        assert_eq!(c2(zed_jit_pmap_contains, c, a, mp, i1), bt);
+        let ks = zed_jit_pmap_extract_owned(c, a, mp.tag, mp.payload, 0);
+        let vs = zed_jit_pmap_extract_owned(c, a, mp.tag, mp.payload, 1);
+        let _ = (*c).heap.dec_rc(ks);
+        let _ = (*c).heap.dec_rc(vs);
+        let mp2 = c3(zed_jit_pmap_set_owned, c, a, mp, i4, i5);
+        let mp_rm = c2(zed_jit_pmap_remove_owned, c, a, mp2, i1);
+        let mp_rm2 = c2(zed_jit_pmap_remove_owned, c, a, mp_rm, i99);
+        let _ = (*c).heap.dec_rc(mp_rm2);
+        let _ = (*c).heap.dec_rc(mp);
+
+        for k in 0..4 {
+            let t = mk_tup(&mut *c);
+            let out = match k {
+                0 => c3(zed_jit_pmap_set_owned, c, a, t, i1, i1),
+                1 => c2(zed_jit_pmap_remove_owned, c, a, t, i1),
+                2 => c2(zed_jit_pset_insert_owned, c, a, t, i1),
+                _ => c2(zed_jit_pset_remove_owned, c, a, t, i1),
+            };
+            assert_eq!(out, tm);
+        }
+        let ps = zed_jit_pset_make_owned(c, a, [i1].as_ptr(), 1);
+        let ps2 = c2(zed_jit_pset_insert_owned, c, a, ps, i4);
+        assert_eq!(c2(zed_jit_pmap_contains, c, a, ps2, i1), bt);
+        assert_eq!(c2(zed_jit_pmap_get_owned, c, a, ps2, i1), i1);
+        assert_eq!(c2(zed_jit_pmap_get_owned, c, a, ps2, i99), nf);
+        for op in 0..3 {
+            let sr =
+                zed_jit_pset_binary_owned(c, op, a, ps2.tag, ps2.payload, ps2.tag, ps2.payload);
+            let _ = (*c).heap.dec_rc(sr);
+        }
+        assert_eq!(
+            zed_jit_pset_binary_owned(c, 0, a, a9.tag, a9.payload, ps2.tag, ps2.payload),
+            a9
+        );
+        assert_eq!(
+            zed_jit_pset_binary_owned(c, 99, a, ps2.tag, ps2.payload, ps2.tag, ps2.payload),
+            tm
+        );
+        assert_eq!(
+            zed_jit_pset_binary_owned(c, 0, a, ps2.tag, ps2.payload, i1.tag, i1.payload),
+            tm
+        );
+        let ps3 = c2(zed_jit_pset_remove_owned, c, a, ps2, i4);
+        let _ = (*c).heap.dec_rc(ps3);
+
+        // Bytes happy + error/atom/OOB/invalid-byte branches
+        assert_eq!(zed_jit_bytes_make_owned(c, a, [a9].as_ptr(), 1), a9);
+        assert_eq!(
+            zed_jit_bytes_make_owned(c, a, [Word::int(300)].as_ptr(), 1),
+            Word::atom(at.invalid)
+        );
+        let bs = zed_jit_bytes_make_owned(c, a, [i1, Word::int(2)].as_ptr(), 2);
+        assert_eq!(c2(zed_jit_bytes_get, c, a, bs, i0), i1);
+        assert_eq!(c2(zed_jit_bytes_get, c, a, a9, i0), a9);
+        assert_eq!(c2(zed_jit_bytes_get, c, a, bs, m1), oob);
+        assert_eq!(c2(zed_jit_bytes_get, c, a, bs, i99), oob);
+        let bsl = c3(zed_jit_bytes_slice_owned, c, a, bs, i0, i1);
+        let bcc = c2(zed_jit_bytes_concat_owned, c, a, bs, bsl);
+        let _ = (*c).heap.dec_rc(bsl);
+        let _ = (*c).heap.dec_rc(bcc);
+        assert_eq!(c3(zed_jit_bytes_slice_owned, c, a, a9, i0, i1), a9);
+        assert_eq!(c3(zed_jit_bytes_slice_owned, c, a, i1, i0, i1), tm);
+        assert_eq!(c3(zed_jit_bytes_slice_owned, c, a, bs, bt, i1), tm);
+        assert_eq!(c2(zed_jit_bytes_concat_owned, c, a, a9, bs), a9);
+        assert_eq!(c2(zed_jit_bytes_concat_owned, c, a, bs, i1), tm);
+        let _ = (*c).heap.dec_rc(bs);
+
+        // Range happy + error, atom, BigInt, non-unit step, open range, OOB, and clamping
+        let big = int_to_word(&mut *c, &Int::from(i128::MAX));
+        assert_eq!(
+            zed_jit_range_make_owned(c, a, a9.tag, a9.payload, i1.tag, i1.payload, 0),
+            a9
+        );
+        assert_eq!(
+            zed_jit_range_make_owned(c, a, big.tag, big.payload, i1.tag, i1.payload, 0),
+            ovf
+        );
+        assert_eq!(c1(zed_jit_range_make_open_owned, c, a, a9), a9);
+        assert_eq!(c1(zed_jit_range_make_open_owned, c, a, big), ovf);
+        let r_inc = zed_jit_range_make_owned(c, a, i0.tag, i0.payload, i5.tag, i5.payload, 1);
+        assert_eq!(c2(zed_jit_range_get, c, a, r_inc, i1), i1);
+        assert_eq!(c2(zed_jit_range_contains, c, a, r_inc, i5), bt);
+        let _ = (*c).heap.dec_rc(r_inc);
+        let r_op0 = c1(zed_jit_range_make_open_owned, c, a, i0);
+        let _ = (*c).heap.dec_rc(r_op0);
+
+        let rs = (*c)
+            .heap
+            .alloc_range(0, 10, 2, true)
+            .unwrap_or(Word::unit());
+        assert_eq!(c2(zed_jit_range_contains, c, a, rs, i4), Word::bool(true));
+        assert_eq!(c2(zed_jit_range_contains, c, a, rs, big), Word::bool(false));
+        assert_eq!(c2(zed_jit_range_contains, c, a, a9, i1), a9);
+        assert_eq!(c2(zed_jit_range_contains, c, a, i1, i1), tm);
+        assert_eq!(c2(zed_jit_range_contains, c, a, rs, bt), tm);
+        assert_eq!(c2(zed_jit_range_get, c, a, a9, i0), a9);
+        assert_eq!(c2(zed_jit_range_get, c, a, i1, i0), tm);
+        assert_eq!(c2(zed_jit_range_get, c, a, rs, bt), tm);
+        assert_eq!(c2(zed_jit_range_get, c, a, rs, m1), oob);
+        assert_eq!(c2(zed_jit_range_get, c, a, rs, i99), oob);
+        assert_eq!(c3(zed_jit_range_slice_owned, c, a, a9, i0, i1), a9);
+        assert_eq!(c3(zed_jit_range_slice_owned, c, a, i1, i0, i1), tm);
+        assert_eq!(c3(zed_jit_range_slice_owned, c, a, rs, bt, i1), tm);
+        let sa = c3(zed_jit_range_slice_owned, c, a, rs, m1, i99);
+        let sb = c3(zed_jit_range_slice_owned, c, a, rs, i0, i6);
+        let sc = c3(zed_jit_range_slice_owned, c, a, rs, i99, i99);
+        assert_eq!((*c).heap.range_body(sa).ok(), (*c).heap.range_body(sb).ok());
+        assert_eq!(c1(zed_jit_len, c, a, sc), i0);
+        for w in [sa, sb, sc, rs] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+
+        let ro = (*c).heap.alloc_range_open(10, 1).unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, ro), tm);
+        assert_eq!(c2(zed_jit_range_contains, c, a, ro, i4), Word::bool(false));
+        assert_eq!(c2(zed_jit_range_contains, c, a, ro, i20), Word::bool(true));
+        assert_eq!(c3(zed_jit_range_slice_owned, c, a, ro, i0, big), ovf);
+        let sl = c3(zed_jit_range_slice_owned, c, a, ro, i4, i1);
+        let ro2 = (*c).heap.alloc_range_open(0, 2).unwrap_or(Word::unit());
+        let ro_neg = (*c).heap.alloc_range_open(0, -2).unwrap_or(Word::unit());
+        let big_even = int_to_word(&mut *c, &Int::from(i128::MAX - 1));
+        let big_neg = int_to_word(&mut *c, &Int::from(i128::MIN));
+        assert_eq!(c2(zed_jit_range_contains, c, a, ro2, big_even), bt);
+        assert_eq!(
+            c2(zed_jit_range_contains, c, a, ro2, big),
+            Word::bool(false)
+        );
+        assert_eq!(c2(zed_jit_range_contains, c, a, ro_neg, big_neg), bt);
+        assert_eq!(
+            c2(zed_jit_range_contains, c, a, ro_neg, big),
+            Word::bool(false)
+        );
+        for w in [sl, ro, ro2, ro_neg, big, big_even, big_neg] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+
+        let re = (*c)
+            .heap
+            .alloc_range(0, 5, 1, false)
+            .unwrap_or(Word::unit());
+        assert_eq!(c2(zed_jit_range_contains, c, a, re, i5), Word::bool(false));
+        let _ = (*c).heap.dec_rc(re);
+    }
+    assert_eq!(rt.heap.live_objects(), 0);
+}

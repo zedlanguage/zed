@@ -11,6 +11,7 @@ use crate::CodegenError;
 use crate::abi_map::{
     SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, convert_repr, unbox_from_word,
 };
+use crate::coll_ops::try_emit_r3_coll_prim;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
 use crate::ssa_coll::{
@@ -170,7 +171,13 @@ pub fn emit_prim<M: Module>(
         PrimOp::RecordMake => emit_record_make(fl, inputs, opt.reuse_from),
         PrimOp::RecordGet(sym) => emit_record_get(fl, inputs, sym.0, out_repr),
         PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
-        _ => emit_scalar_or_boxed_prim(fl, op, inputs, out_repr, opt),
+        _ => {
+            if let Some(res) = try_emit_r3_coll_prim(fl, op, inputs, out_repr, opt.reuse_from) {
+                res
+            } else {
+                emit_scalar_or_boxed_prim(fl, op, inputs, out_repr, opt)
+            }
+        }
     }
 }
 

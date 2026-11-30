@@ -1,9 +1,12 @@
 //! Thin C-ABI runtime shims for tuples, arrays, slicing, and length queries
 //! over [`zed_rt::RtContext`].
 
+use zed_num::Int;
 use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_RAT_TAG};
+use crate::rt_arith::int_to_word;
+use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
 
 pub(crate) fn or_alloc_failed(res: Result<Word, RtError>) -> Word {
     or_atom(res, builtin_atom::ALLOC_FAILED)
@@ -58,6 +61,8 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     alloc_failed: builtin_atom::ALLOC_FAILED,
     errs: builtin_atom::TYPE_MISMATCH,
     stderr_port: u32::MAX,
+    not_found: builtin_atom::NOT_FOUND,
+    empty: 16,
 };
 
 #[expect(
@@ -198,7 +203,7 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_get_owned(
     }
 }
 
-/// Allocates a flat array consuming owned references in `items[0..len]`.
+/// Allocates a persistent radix-32 vector consuming owned references in `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move array allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
     ctx: *mut RtContext,
@@ -210,12 +215,13 @@ pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    let out = or_alloc_failed(c.heap.alloc_array(items));
+    let out = or_alloc_failed(c.heap.alloc_pvec(items));
     release_items(c, items);
     out
 }
 
-/// Reuses `old` in place via Perceus for an array of matching length when unique.
+/// Reuses `old` in place via Perceus for a persistent vector or flat array of
+/// matching length when uniquely owned.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus array reuse")]
 pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
     ctx: *mut RtContext,
@@ -233,15 +239,22 @@ pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    let can_inplace = !items.is_empty()
-        && c.heap.is_unique(old)
-        && c.heap
+    let out = if !items.is_empty() && c.heap.is_unique(old) {
+        if c.heap.pvec_len(old).ok() == Some(items.len() as u64) {
+            reuse_pvec_slots_inplace(c, old, items)
+        } else if c
+            .heap
             .array_items(old)
-            .is_ok_and(|s| s.len() == items.len());
-    let out = if can_inplace {
-        reuse_slots_inplace(c, old, items, false)
+            .is_ok_and(|s| s.len() == items.len())
+        {
+            reuse_slots_inplace(c, old, items, false)
+        } else {
+            let fresh = or_alloc_failed(c.heap.alloc_pvec(items));
+            let _ = c.heap.dec_rc(old);
+            fresh
+        }
     } else {
-        let fresh = or_alloc_failed(c.heap.alloc_array(items));
+        let fresh = or_alloc_failed(c.heap.alloc_pvec(items));
         let _ = c.heap.dec_rc(old);
         fresh
     };
@@ -249,7 +262,22 @@ pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
     out
 }
 
-/// Indexes an array or tuple by a [`Word`] integer index and retains the result.
+fn reuse_pvec_slots_inplace(c: &mut RtContext, old: Word, items: &[Word]) -> Word {
+    let mut cur = old;
+    for (idx, &val) in items.iter().enumerate() {
+        match c.heap.pvec_set(cur, idx as u64, val) {
+            Ok(w) => cur = w,
+            Err(_) => {
+                let _ = c.heap.dec_rc(cur);
+                return Word::atom(builtin_atom::ALLOC_FAILED);
+            }
+        }
+    }
+    cur
+}
+
+/// Indexes a persistent vector, flat array, or tuple by a [`Word`] integer index
+/// and retains the result.
 #[expect(
     unsafe_code,
     reason = "C-ABI JIT shim for retained array/tuple indexing"
@@ -274,20 +302,16 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
     let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    if user_atom_id_of(c, coll).is_some() {
-        let _ = c.heap.inc_rc(coll);
-        return coll;
-    }
-    if user_atom_id_of(c, index).is_some() {
-        let _ = c.heap.inc_rc(index);
-        return index;
+    if let Some(merged) = propagate_borrowed_atoms(c, at, &[coll, index]) {
+        return merged;
     }
     let Some(idx) = index.as_int().and_then(|n| usize::try_from(n).ok()) else {
         return Word::atom(at.out_of_bounds);
     };
     let elem = c
         .heap
-        .array_get(coll, idx)
+        .pvec_get(coll, idx as u64)
+        .or_else(|_| c.heap.array_get(coll, idx))
         .or_else(|_| c.heap.tuple_get(coll, idx));
     match elem {
         Ok(w) => {
@@ -318,14 +342,19 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    let Ok(elem) = c.heap.array_get(arr, idx as usize) else {
+    let elem = c
+        .heap
+        .pvec_get(arr, idx as u64)
+        .or_else(|_| c.heap.array_get(arr, idx as usize));
+    let Ok(w) = elem else {
         return Word::atom(builtin_atom::OUT_OF_BOUNDS);
     };
-    let _ = c.heap.inc_rc(elem);
-    elem
+    let _ = c.heap.inc_rc(w);
+    w
 }
 
-/// Slices an array `arr[start..end]`, returning an owned new array or `#outOfBounds`.
+/// Slices a persistent vector or array `arr[start..end]` with clamped bounds
+/// matching `zed_kernel::eval_array_slice`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for array slicing")]
 pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
     ctx: *mut RtContext,
@@ -353,24 +382,33 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
     let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    for &w in &[arr, start, end] {
-        if user_atom_id_of(c, w).is_some() {
-            let _ = c.heap.inc_rc(w);
-            return w;
-        }
+    if let Some(merged) = propagate_borrowed_atoms(c, at, &[arr, start, end]) {
+        return merged;
     }
-    let (Some(s), Some(e)) = (
-        start.as_int().and_then(|v| usize::try_from(v).ok()),
-        end.as_int().and_then(|v| usize::try_from(v).ok()),
-    ) else {
-        return Word::atom(at.out_of_bounds);
+    let Ok(hdr) = c.heap.header(arr) else {
+        return Word::atom(at.type_mismatch);
     };
-    c.heap
-        .array_slice(arr, s, e)
-        .unwrap_or_else(|_| Word::atom(at.out_of_bounds))
+    match hdr.tag {
+        ObjTag::PVecRoot => {
+            let len = usize::try_from(c.heap.pvec_len(arr).unwrap_or(0)).unwrap_or(usize::MAX);
+            let Some((lo, hi)) = clamp_slice_words(c, start, end, len) else {
+                return Word::atom(at.out_of_bounds);
+            };
+            or_rt_err(at, c.heap.pvec_slice(arr, lo as u64, hi as u64))
+        }
+        ObjTag::Array => {
+            let xs = c.heap.array_items(arr).unwrap_or(&[]);
+            let Some((lo, hi)) = clamp_slice_words(c, start, end, xs.len()) else {
+                return Word::atom(at.out_of_bounds);
+            };
+            let sub = xs[lo..hi].to_vec();
+            or_rt_err(at, c.heap.alloc_pvec(&sub))
+        }
+        _ => Word::atom(at.type_mismatch),
+    }
 }
 
-/// Returns the length of an array, tuple, UTF-8 string (in chars), or bytes buffer.
+/// Returns the cardinality/length of any finite collection, string, bytes, or range.
 #[expect(
     unsafe_code,
     reason = "C-ABI JIT shim for polymorphic collection/string length"
@@ -396,29 +434,28 @@ pub(crate) unsafe extern "C" fn zed_jit_len(
     let Ok(hdr) = c.heap.header(word) else {
         return Word::atom(at.type_mismatch);
     };
-    let n: Option<i64> = match hdr.tag {
-        ObjTag::Array => c
-            .heap
-            .array_items(word)
-            .ok()
-            .and_then(|s| i64::try_from(s.len()).ok()),
-        ObjTag::Tuple => c
-            .heap
-            .tuple_items(word)
-            .ok()
-            .and_then(|s| i64::try_from(s.len()).ok()),
-        ObjTag::RopeLeaf | ObjTag::RopeConcat => c
-            .heap
-            .rope_char_len(word)
-            .ok()
-            .and_then(|v| i64::try_from(v).ok()),
-        ObjTag::AtomPayload if hdr.len == INTERNAL_BYTES_TAG => c
+    match word_len_u128(c, hdr.tag, hdr.len, word) {
+        Some(n) => int_to_word(c, &Int::from(n)),
+        None => Word::atom(at.type_mismatch),
+    }
+}
+
+fn word_len_u128(c: &RtContext, tag: ObjTag, hdr_len: u32, word: Word) -> Option<u128> {
+    match tag {
+        ObjTag::PVecRoot => c.heap.pvec_len(word).ok().map(u128::from),
+        ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u128),
+        ObjTag::Tuple => c.heap.tuple_items(word).ok().map(|s| s.len() as u128),
+        ObjTag::RopeLeaf | ObjTag::RopeConcat => c.heap.rope_char_len(word).ok().map(|v| v as u128),
+        ObjTag::BytesSlice => c.heap.bytes_len(word).ok().map(|v| v as u128),
+        ObjTag::PMap => c.heap.pmap_len(word).ok().map(u128::from),
+        ObjTag::PSet => c.heap.pset_len(word).ok().map(u128::from),
+        ObjTag::Range => c.heap.range_len(word).ok().flatten(),
+        ObjTag::AtomPayload if hdr_len == INTERNAL_BYTES_TAG => c
             .heap
             .atom_payload_parts(word)
             .ok()
             .and_then(|(_, inner)| c.heap.array_items(inner).ok())
-            .and_then(|s| i64::try_from(s.len()).ok()),
+            .map(|s| s.len() as u128),
         _ => None,
-    };
-    n.map_or_else(|| Word::atom(at.type_mismatch), Word::int)
+    }
 }

@@ -174,4 +174,31 @@ mod tests {
             Err(StageError::InvalidZir(_))
         ));
     }
+
+    #[test]
+    fn type_contains_collection_dedups_deep_shared_dag_and_handles_diff() {
+        use zed_types::{TypeArena, TypeNode};
+        let mut arena = TypeArena::new();
+        let leaf_ty = arena.intern(TypeNode::Bool);
+        let coll_ty = arena.intern(TypeNode::Set(leaf_ty));
+
+        // 50-deep alternating Union/Inter shared DAG with 2^50 paths and no collection leaf.
+        let mut cur = leaf_ty;
+        for depth in 0..50 {
+            cur = if depth % 2 == 0 {
+                arena.intern(TypeNode::Union(Box::from([cur, cur])))
+            } else {
+                arena.intern(TypeNode::Inter(Box::from([cur, cur])))
+            };
+        }
+        assert!(!unit_env::type_contains_collection(&arena, cur));
+
+        let with_coll = arena.intern(TypeNode::Union(Box::from([cur, coll_ty])));
+        assert!(unit_env::type_contains_collection(&arena, with_coll));
+
+        let diff_hit = arena.intern(TypeNode::Diff(coll_ty, leaf_ty));
+        let diff_miss = arena.intern(TypeNode::Diff(leaf_ty, coll_ty));
+        assert!(unit_env::type_contains_collection(&arena, diff_hit));
+        assert!(!unit_env::type_contains_collection(&arena, diff_miss));
+    }
 }

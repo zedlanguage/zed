@@ -249,7 +249,7 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
                 0,
                 0
             ),
-            Word::atom(at.out_of_bounds)
+            Word::atom(at.type_mismatch)
         );
         assert_eq!(zed_jit_len(ctx, atoms, err_a.tag, err_a.payload), err_a);
         assert_eq!(
@@ -280,7 +280,11 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
             Word::int(1).tag,
             1,
         );
-        assert_eq!(bad_sl, Word::atom(at.out_of_bounds));
+        assert_eq!(
+            zed_jit_len(ctx, atoms, bad_sl.tag, bad_sl.payload),
+            Word::int(0)
+        );
+        (*ctx).heap.dec_rc(bad_sl).unwrap();
         (*ctx).heap.dec_rc(arr).unwrap();
         (*ctx).heap.dec_rc(arr2).unwrap();
 

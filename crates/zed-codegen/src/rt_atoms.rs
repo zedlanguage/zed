@@ -222,7 +222,7 @@ pub(crate) unsafe extern "C" fn zed_jit_drop_words(
     }
 }
 
-/// Materializes a raw `Bytes` constant as an internal tagged `AtomPayload(INTERNAL_BYTES_TAG, Array)`.
+/// Materializes a raw `Bytes` constant as a zero-copy [`zed_rt::ObjTag::BytesSlice`].
 #[expect(unsafe_code, reason = "C-ABI JIT shim for Bytes constant allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_const_bytes(
     ctx: *mut RtContext,
@@ -234,15 +234,7 @@ pub(crate) unsafe extern "C" fn zed_jit_const_bytes(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    let words: Vec<Word> = bytes.iter().map(|&b| Word::int(i64::from(b))).collect();
-    match c.heap.alloc_array(&words) {
-        Ok(arr) => {
-            let out = or_alloc_failed(c.heap.alloc_atom_payload(INTERNAL_BYTES_TAG, arr));
-            let _ = c.heap.dec_rc(arr);
-            out
-        }
-        Err(_) => Word::atom(builtin_atom::ALLOC_FAILED),
-    }
+    or_alloc_failed(c.heap.alloc_bytes(bytes))
 }
 
 fn unpack_record_pairs(items: &[Word]) -> Option<Vec<(u32, Word)>> {

@@ -344,8 +344,8 @@ fn perceus_try_reuse_reuses_tuple_array_and_atom_payload_in_place() -> TestRes {
     rt.heap.dec_rc(t_out)?;
 
     let a_out = jit_on.call_func(fid_arr, &mut rt, &[])?;
-    assert_eq!(rt.heap.array_get(a_out, 0)?, Word::int(10));
-    assert_eq!(rt.heap.array_get(a_out, 1)?, Word::int(10));
+    assert_eq!(rt.heap.pvec_get(a_out, 0)?, Word::int(10));
+    assert_eq!(rt.heap.pvec_get(a_out, 1)?, Word::int(10));
     rt.heap.dec_rc(a_out)?;
 
     let atom_out = jit_on.call_func(fid_atom, &mut rt, &[])?;
@@ -365,7 +365,7 @@ fn perceus_try_reuse_reuses_tuple_array_and_atom_payload_in_place() -> TestRes {
     let mut rt_off = RtContext::default();
     let a_off = jit_off.call_func(fid_arr, &mut rt_off, &[])?;
     let atom_off = jit_off.call_func(fid_atom, &mut rt_off, &[])?;
-    assert_eq!(rt_off.heap.array_get(a_off, 0)?, Word::int(10));
+    assert_eq!(rt_off.heap.pvec_get(a_off, 0)?, Word::int(10));
     assert_eq!(
         rt_off.heap.atom_payload_parts(atom_off)?,
         (tag_sym.0, Word::int(6))

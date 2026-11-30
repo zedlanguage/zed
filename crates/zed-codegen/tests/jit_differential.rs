@@ -104,6 +104,14 @@ fn word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, Box<dyn Error>> 
                     .collect::<Result<_, _>>()?,
             )
         }
+        ObjTag::PVecRoot => {
+            let xs = ctx.heap.pvec_to_vec(word)?;
+            Value::Tuple(
+                xs.iter()
+                    .map(|&w| word_to_kernel(ctx, w))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
         other => return Err(format!("unexpected heap tag in word_to_kernel: {other:?}").into()),
     })
 }

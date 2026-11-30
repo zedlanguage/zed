@@ -5,6 +5,7 @@
 
 pub mod abi_map;
 pub mod closure_gen;
+pub mod coll_ops;
 pub mod dwarf5;
 pub mod jit;
 pub mod lld_link;
@@ -17,6 +18,11 @@ pub mod rt_archive;
 pub mod rt_arith;
 pub mod rt_atoms;
 pub mod rt_cmp;
+pub mod rt_coll;
+pub mod rt_coll_map;
+pub mod rt_coll_seq;
+#[cfg(test)]
+mod rt_coll_tests;
 #[cfg(test)]
 mod rt_oom_tests;
 #[cfg(test)]

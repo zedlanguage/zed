@@ -8,6 +8,7 @@ use zed_rt::abi;
 
 use crate::CodegenError;
 use crate::abi_map::make_sig;
+use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
 use crate::{rt_arith, rt_atoms, rt_shims};
 
 /// Declared Cranelift `FuncId` handles for `zed_rt_*` and `zed_jit_*` runtime calls.
@@ -95,6 +96,8 @@ pub struct RtSymbols {
     pub record_get: ClifFuncId,
     /// `zed_jit_record_with_owned(ctx, atoms, base, field_id, val) -> Word`
     pub record_with: ClifFuncId,
+    /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
+    pub coll: CollRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -196,6 +199,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_core_rt_symbols(builder);
     register_jit_coll_symbols(builder);
     register_jit_atom_arith_symbols(builder);
+    register_coll_rt_symbols(builder);
 }
 
 fn register_core_rt_symbols(builder: &mut JITBuilder) {
@@ -408,5 +412,6 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         record_make_reuse: ids[38],
         record_get: ids[39],
         record_with: ids[40],
+        coll: declare_coll_rt_symbols(module)?,
     })
 }

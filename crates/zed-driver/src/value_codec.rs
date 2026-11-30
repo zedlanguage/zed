@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 
 use zed_codegen::{rt_arith, rt_cmp, rt_shims};
 use zed_intern::{Interner, SymId};
-use zed_kernel::Value;
-use zed_num::CanonF64;
-use zed_rt::{ObjTag, RecordField, RtContext, Word};
+use zed_kernel::{IntRange, Value};
+use zed_num::{CanonF64, Int};
+use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RecordField, RtContext, Word};
 
 use crate::{DriverError, rt_err};
 
@@ -23,9 +23,12 @@ pub fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, DriverEr
         Value::Rat(r) => Ok(rt_arith::rat_to_word(ctx, r)),
         Value::F64(f) => Ok(Word::f64(f.get())),
         Value::Str(s) => ctx.heap.alloc_rope_str(s).map_err(rt_err),
+        Value::Bytes(raw) => ctx.heap.alloc_bytes(raw).map_err(rt_err),
         Value::Atom { name, payload } => atom_to_word(ctx, *name, payload),
         Value::Tuple(xs) => seq_to_tuple_word(ctx, xs),
         Value::Record(fields) => record_to_word(ctx, fields),
+        Value::Range(r) => range_to_word(ctx, r),
+        Value::Family(entries) => family_to_word(ctx, entries),
         other => Err(DriverError::Runtime(format!(
             "unsupported kernel value conversion: {other:?}"
         ))),
@@ -93,6 +96,59 @@ fn record_to_word(
     out.map_err(rt_err)
 }
 
+fn range_to_word(ctx: &mut RtContext, r: &IntRange) -> Result<Word, DriverError> {
+    let start = r
+        .start
+        .to_i64()
+        .ok_or_else(|| DriverError::Runtime("range start exceeds i64".to_owned()))?;
+    match &r.end {
+        None => ctx.heap.alloc_range_open(start, 1).map_err(rt_err),
+        Some(end_i) => {
+            let end = end_i
+                .to_i64()
+                .ok_or_else(|| DriverError::Runtime("range end exceeds i64".to_owned()))?;
+            ctx.heap
+                .alloc_range(start, end, 1, r.inclusive)
+                .map_err(rt_err)
+        }
+    }
+}
+
+fn family_to_word(
+    ctx: &mut RtContext,
+    entries: &BTreeMap<Value, Value>,
+) -> Result<Word, DriverError> {
+    let mut pairs: Vec<(Word, Word)> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let kw = match kernel_to_word(ctx, k) {
+            Ok(w) => w,
+            Err(err) => {
+                release_word_pairs(ctx, &pairs);
+                return Err(err);
+            }
+        };
+        let vw = match kernel_to_word(ctx, v) {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = ctx.heap.dec_rc(kw);
+                release_word_pairs(ctx, &pairs);
+                return Err(err);
+            }
+        };
+        pairs.push((kw, vw));
+    }
+    let out = ctx.heap.alloc_pmap(&pairs);
+    release_word_pairs(ctx, &pairs);
+    out.map_err(rt_err)
+}
+
+fn release_word_pairs(ctx: &mut RtContext, pairs: &[(Word, Word)]) {
+    for &(k, v) in pairs {
+        let _ = ctx.heap.dec_rc(k);
+        let _ = ctx.heap.dec_rc(v);
+    }
+}
+
 /// Converts a live runtime [`Word`] back into a [`zed_kernel::Value`] without
 /// altering reference counts.
 pub fn word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, DriverError> {
@@ -134,11 +190,46 @@ fn heap_word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, DriverError
             .map_err(rt_err),
         ObjTag::Tuple => decode_word_seq(ctx, ctx.heap.tuple_items(word).map_err(rt_err)?),
         ObjTag::Array => decode_word_seq(ctx, ctx.heap.array_items(word).map_err(rt_err)?),
+        ObjTag::PVecRoot => decode_word_seq(ctx, &ctx.heap.pvec_to_vec(word).map_err(rt_err)?),
+        ObjTag::BytesSlice => Ok(Value::Bytes(
+            ctx.heap.bytes_as_slice(word).map_err(rt_err)?.to_vec(),
+        )),
         ObjTag::Record => decode_record_fields(ctx, ctx.heap.record_fields(word).map_err(rt_err)?),
+        ObjTag::PMap => decode_pmap(ctx, &ctx.heap.pmap_entries(word).map_err(rt_err)?),
+        ObjTag::PSet => decode_pset(ctx, &ctx.heap.pset_to_vec(word).map_err(rt_err)?),
+        ObjTag::Range => {
+            let b = ctx.heap.range_body(word).map_err(rt_err)?;
+            let start = Int::from(b.start);
+            let rng = if (b.flags & RANGE_FLAG_OPEN) != 0 {
+                IntRange::open(start)
+            } else if (b.flags & RANGE_FLAG_INCLUSIVE) != 0 {
+                IntRange::closed(start, Int::from(b.end))
+            } else {
+                IntRange::half_open(start, Int::from(b.end))
+            };
+            Ok(Value::Range(rng))
+        }
         other => Err(DriverError::Runtime(format!(
             "cannot decode runtime heap tag {other:?} into kernel value"
         ))),
     }
+}
+
+fn decode_pmap(ctx: &RtContext, entries: &[(Word, Word)]) -> Result<Value, DriverError> {
+    let mut map = BTreeMap::new();
+    for &(k, v) in entries {
+        map.insert(word_to_kernel(ctx, k)?, word_to_kernel(ctx, v)?);
+    }
+    Ok(Value::Family(map))
+}
+
+fn decode_pset(ctx: &RtContext, items: &[Word]) -> Result<Value, DriverError> {
+    let mut map = BTreeMap::new();
+    for &w in items {
+        let v = word_to_kernel(ctx, w)?;
+        map.insert(v.clone(), v);
+    }
+    Ok(Value::Family(map))
 }
 
 fn decode_word_seq(ctx: &RtContext, xs: &[Word]) -> Result<Value, DriverError> {
@@ -229,6 +320,51 @@ fn write_heap_surface(ctx: &RtContext, word: Word, interner: &Interner, out: &mu
         write_seq_surface(ctx, items, '[', ']', interner, out);
         return;
     }
+    if let Ok(items) = ctx.heap.pvec_to_vec(word) {
+        write_seq_surface(ctx, &items, '[', ']', interner, out);
+        return;
+    }
+    if let Ok(bytes) = ctx.heap.bytes_as_slice(word) {
+        out.push_str("Bytes(");
+        for (i, &b) in bytes.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{b}");
+        }
+        out.push(')');
+        return;
+    }
+    if let Ok(entries) = ctx.heap.pmap_entries(word) {
+        out.push_str("Map(");
+        for (i, &(k, v)) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push('(');
+            write_word_surface(ctx, k, interner, out);
+            out.push_str(", ");
+            write_word_surface(ctx, v, interner, out);
+            out.push(')');
+        }
+        out.push(')');
+        return;
+    }
+    if let Ok(items) = ctx.heap.pset_to_vec(word) {
+        out.push_str("Set");
+        write_seq_surface(ctx, &items, '(', ')', interner, out);
+        return;
+    }
+    if let Ok(b) = ctx.heap.range_body(word) {
+        if (b.flags & RANGE_FLAG_OPEN) != 0 {
+            let _ = write!(out, "{}..", b.start);
+        } else if (b.flags & RANGE_FLAG_INCLUSIVE) != 0 {
+            let _ = write!(out, "{}..={}", b.start, b.end);
+        } else {
+            let _ = write!(out, "{}..<{}", b.start, b.end);
+        }
+        return;
+    }
     if let Ok(fields) = ctx.heap.record_fields(word) {
         write_record_surface(ctx, fields, interner, out);
         return;
@@ -307,6 +443,12 @@ pub fn values_bit_identical(lhs: &Value, rhs: &Value) -> bool {
                     .iter()
                     .zip(ys.iter())
                     .all(|((kx, vx), (ky, vy))| kx == ky && values_bit_identical(vx, vy))
+        }
+        (Value::Family(xs), Value::Family(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|((kx, vx), (ky, vy))| {
+                    values_bit_identical(kx, ky) && values_bit_identical(vx, vy)
+                })
         }
         (
             Value::Atom {

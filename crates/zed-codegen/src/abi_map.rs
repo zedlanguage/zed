@@ -46,6 +46,10 @@ pub struct AtomTable {
     pub errs: u32,
     /// Interned `stderr` port symbol ID for routing `PortOp::Push` to `zed_rt_port_stderr_write`.
     pub stderr_port: u32,
+    /// `#notFound` lookup-miss atom identifier.
+    pub not_found: u32,
+    /// `#empty` empty-collection pop atom identifier.
+    pub empty: u32,
 }
 
 impl Default for AtomTable {
@@ -61,6 +65,8 @@ impl Default for AtomTable {
             alloc_failed: builtin_atom::ALLOC_FAILED,
             errs: builtin_atom::TYPE_MISMATCH,
             stderr_port: u32::MAX,
+            not_found: builtin_atom::NOT_FOUND,
+            empty: 16,
         }
     }
 }
@@ -81,13 +87,15 @@ impl AtomTable {
             alloc_failed: interner.intern("allocFailed").0,
             errs: interner.intern("errs").0,
             stderr_port: interner.intern("stderr").0,
+            not_found: interner.intern("notFound").0,
+            empty: interner.intern("empty").0,
         }
     }
 
-    /// Serializes this `#[repr(C)]` table into its exact 40-byte little-endian layout
+    /// Serializes this `#[repr(C)]` table into its exact 48-byte little-endian layout
     /// for embedding inside AOT `.rodata` sections.
     #[must_use]
-    pub fn to_le_bytes(&self) -> [u8; 40] {
+    pub fn to_le_bytes(&self) -> [u8; 48] {
         let fields = [
             self.div_by_zero,
             self.int_overflow,
@@ -99,8 +107,10 @@ impl AtomTable {
             self.alloc_failed,
             self.errs,
             self.stderr_port,
+            self.not_found,
+            self.empty,
         ];
-        let mut out = [0u8; 40];
+        let mut out = [0u8; 48];
         for (idx, f) in fields.iter().enumerate() {
             let off = idx * 4;
             out[off..off + 4].copy_from_slice(&f.to_le_bytes());
@@ -374,5 +384,5 @@ pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) ->
 const _: () = {
     assert!(std::mem::size_of::<Word>() == 16);
     assert!(std::mem::align_of::<Word>() == 8);
-    assert!(std::mem::size_of::<AtomTable>() == 40);
+    assert!(std::mem::size_of::<AtomTable>() == 48);
 };

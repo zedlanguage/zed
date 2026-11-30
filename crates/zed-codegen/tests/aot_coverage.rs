@@ -221,7 +221,15 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         }),
         Err(CodegenError::Io(_))
     ));
-    for f in ["rt_shims.rs", "rt_atoms.rs", "rt_arith.rs", "rt_cmp.rs"] {
+    for f in [
+        "rt_shims.rs",
+        "rt_atoms.rs",
+        "rt_arith.rs",
+        "rt_cmp.rs",
+        "rt_coll.rs",
+        "rt_coll_seq.rs",
+        "rt_coll_map.rs",
+    ] {
         fs::write(fake_ws.join("crates/zed-codegen/src").join(f), "")?;
     }
 

@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use zed_rt::{RtContext, Word, tag};
+use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, tag};
 
 use crate::abi_map::INTERNAL_BYTES_TAG;
 use crate::rt_arith::{is_rope, word_to_int, word_to_rat};
@@ -45,8 +45,27 @@ fn word_compound_eq_step(ctx: &RtContext, a: Word, b: Word, stack: &mut Vec<(Wor
     if let (Ok(xs), Ok(ys)) = (ctx.heap.tuple_items(a), ctx.heap.tuple_items(b)) {
         return push_slice_pairs(xs, ys, stack);
     }
-    if let (Ok(xs), Ok(ys)) = (ctx.heap.array_items(a), ctx.heap.array_items(b)) {
-        return push_slice_pairs(xs, ys, stack);
+    if let (Some(xs), Some(ys)) = (seq_vec_items(ctx, a), seq_vec_items(ctx, b)) {
+        return push_slice_pairs(&xs, &ys, stack);
+    }
+    if let (Ok(ba), Ok(bb)) = (ctx.heap.bytes_as_slice(a), ctx.heap.bytes_as_slice(b)) {
+        return ba == bb;
+    }
+    if let (Ok(ea), Ok(eb)) = (ctx.heap.pmap_entries(a), ctx.heap.pmap_entries(b)) {
+        if ea.len() != eb.len() {
+            return false;
+        }
+        for ((ka, va), (kb, vb)) in ea.into_iter().zip(eb) {
+            stack.push((ka, kb));
+            stack.push((va, vb));
+        }
+        return true;
+    }
+    if let (Ok(sa), Ok(sb)) = (ctx.heap.pset_to_vec(a), ctx.heap.pset_to_vec(b)) {
+        return push_slice_pairs(&sa, &sb, stack);
+    }
+    if let (Ok(ra), Ok(rb)) = (ctx.heap.range_body(a), ctx.heap.range_body(b)) {
+        return ra == rb;
     }
     if let (Ok(xs), Ok(ys)) = (ctx.heap.record_fields(a), ctx.heap.record_fields(b)) {
         if xs.len() != ys.len() {
@@ -71,6 +90,14 @@ fn word_compound_eq_step(ctx: &RtContext, a: Word, b: Word, stack: &mut Vec<(Wor
         return true;
     }
     false
+}
+
+fn seq_vec_items(ctx: &RtContext, word: Word) -> Option<Vec<Word>> {
+    match ctx.heap.header(word).ok()?.tag {
+        ObjTag::PVecRoot => ctx.heap.pvec_to_vec(word).ok(),
+        ObjTag::Array => ctx.heap.array_items(word).ok().map(<[Word]>::to_vec),
+        _ => None,
+    }
 }
 
 fn push_slice_pairs(xs: &[Word], ys: &[Word], stack: &mut Vec<(Word, Word)>) -> bool {
@@ -124,6 +151,12 @@ pub fn word_ieee_order(ctx: &RtContext, lhs: Word, rhs: Word) -> Option<Option<O
                 ctx.heap.rope_to_string(b).ok()?,
             );
             match sa.cmp(&sb) {
+                Ordering::Equal => continue,
+                ord => return Some(Some(ord)),
+            }
+        }
+        if let (Ok(ba), Ok(bb)) = (ctx.heap.bytes_as_slice(a), ctx.heap.bytes_as_slice(b)) {
+            match ba.cmp(bb) {
                 Ordering::Equal => continue,
                 ord => return Some(Some(ord)),
             }
@@ -220,15 +253,7 @@ fn format_heap_word_step(ctx: &RtContext, word: Word, out: &mut String, work: &m
         let _ = write!(out, "rat:{}/{}", r.num(), r.den());
         return;
     }
-    if let Some(bytes) = word_bytes_items(ctx, word) {
-        out.push_str("bytes:[");
-        for (i, w) in bytes.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{}", w.as_int().unwrap_or(0));
-        }
-        out.push(']');
+    if format_coll_heap_step(ctx, word, out, work) {
         return;
     }
     if is_rope(ctx, word)
@@ -242,9 +267,9 @@ fn format_heap_word_step(ctx: &RtContext, word: Word, out: &mut String, work: &m
         push_seq_work(items, ")", work);
         return;
     }
-    if let Ok(items) = ctx.heap.array_items(word) {
+    if let Some(items) = seq_vec_items(ctx, word) {
         out.push_str("array:[");
-        push_seq_work(items, "]", work);
+        push_seq_work(&items, "]", work);
         return;
     }
     if let Ok(fields) = ctx.heap.record_fields(word) {
@@ -267,6 +292,69 @@ fn format_heap_word_step(ctx: &RtContext, word: Word, out: &mut String, work: &m
         return;
     }
     out.push_str("closure");
+}
+
+fn format_coll_heap_step(
+    ctx: &RtContext,
+    word: Word,
+    out: &mut String,
+    work: &mut Vec<FmtStep>,
+) -> bool {
+    use std::fmt::Write as _;
+    if let Ok(bytes) = ctx.heap.bytes_as_slice(word) {
+        out.push_str("bytes:[");
+        for (i, &b) in bytes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{b}");
+        }
+        out.push(']');
+        return true;
+    }
+    if let Some(bytes) = word_bytes_items(ctx, word) {
+        out.push_str("bytes:[");
+        for (i, w) in bytes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}", w.as_int().unwrap_or(0));
+        }
+        out.push(']');
+        return true;
+    }
+    if let Ok(entries) = ctx.heap.pmap_entries(word) {
+        out.push_str("map:{");
+        work.push(FmtStep::Text("}"));
+        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+            work.push(FmtStep::Word(v));
+            work.push(FmtStep::Text("=>"));
+            work.push(FmtStep::Word(k));
+            if idx > 0 {
+                work.push(FmtStep::Text(","));
+            }
+        }
+        return true;
+    }
+    if let Ok(items) = ctx.heap.pset_to_vec(word) {
+        out.push_str("set:{");
+        push_seq_work(&items, "}", work);
+        return true;
+    }
+    if let Ok(body) = ctx.heap.range_body(word) {
+        if (body.flags & RANGE_FLAG_OPEN) != 0 {
+            let _ = write!(out, "range:{}..", body.start);
+        } else if (body.flags & RANGE_FLAG_INCLUSIVE) != 0 {
+            let _ = write!(out, "range:{}..={}", body.start, body.end);
+        } else {
+            let _ = write!(out, "range:{}..<{}", body.start, body.end);
+        }
+        if body.step != 1 {
+            let _ = write!(out, ":{}", body.step);
+        }
+        return true;
+    }
+    false
 }
 
 fn push_seq_work(items: &[Word], close: &'static str, work: &mut Vec<FmtStep>) {

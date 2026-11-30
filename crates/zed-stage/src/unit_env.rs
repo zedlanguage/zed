@@ -10,12 +10,12 @@ use zed_check::{
     register_struct_decl, resolve_named_receiver_ty,
 };
 use zed_diag::Severity;
-use zed_hash::{Digest, FastHashMap};
+use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, ResolvedUnit};
+use zed_resolve::{DefId, ResolveError, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ParseOutput;
-use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param};
 use zed_types::{TypeId, TypeNode};
 use zed_zir::{ConstVal, FuncId};
 
@@ -396,4 +396,90 @@ pub(crate) fn elaborate_and_fold(
         residual: Some(res),
         pre_spec_hash: Some(hash),
     })
+}
+
+const BUILTIN_COLL_METHODS: &[&str] = &[
+    "push", "pop", "set", "slice", "get", "remove", "contains", "insert", "union", "inter", "diff",
+    "concat", "len", "count", "keys", "values",
+];
+
+/// Prunes `ResolveError::UnresolvedName` errors for built-in collection methods
+/// and zero-arg collection properties (`push`, `set`, `slice`, `len`, etc.) that
+/// `zed-check` resolved on a collection receiver.
+pub(crate) fn prune_resolved_builtin_method_errors(
+    ast: &AstArena,
+    typed: &TypedUnit,
+    interner: &Interner,
+    resolved: &mut ResolvedUnit,
+) {
+    if resolved.errors.is_empty() {
+        return;
+    }
+    let err_spans: FastHashSet<Span> = resolved
+        .errors
+        .iter()
+        .filter_map(|e| match e {
+            ResolveError::UnresolvedName { span, .. } => Some(*span),
+            _ => None,
+        })
+        .collect();
+    if err_spans.is_empty() {
+        return;
+    }
+    let mut ok_spans: FastHashSet<Span> = FastHashSet::default();
+    for (raw_id, _) in typed.expr_types.iter() {
+        let eid = ExprId(raw_id);
+        let Some(span) = ast.expr_span(eid).filter(|s| err_spans.contains(s)) else {
+            continue;
+        };
+        let (recv, sym) = match ast.expr(eid) {
+            Some(Expr::MethodCall {
+                receiver, method, ..
+            }) => (*receiver, *method),
+            Some(Expr::Field {
+                receiver, field, ..
+            }) => (*receiver, *field),
+            _ => continue,
+        };
+        if typed
+            .expr_type(recv)
+            .is_some_and(|rty| type_contains_collection(&typed.arena, rty))
+            && interner
+                .resolve(sym)
+                .is_some_and(|n| BUILTIN_COLL_METHODS.contains(&n))
+        {
+            ok_spans.insert(span);
+        }
+    }
+    if !ok_spans.is_empty() {
+        resolved.errors.retain(|e| {
+            !matches!(
+                e,
+                ResolveError::UnresolvedName { span, .. } if ok_spans.contains(span)
+            )
+        });
+    }
+}
+
+pub(crate) fn type_contains_collection(arena: &zed_types::TypeArena, root: TypeId) -> bool {
+    let mut visited: FastHashSet<TypeId> = FastHashSet::default();
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        if !visited.insert(tid) {
+            continue;
+        }
+        match arena.get(tid) {
+            Some(
+                TypeNode::Array { .. }
+                | TypeNode::Morphism { .. }
+                | TypeNode::Set(_)
+                | TypeNode::Bytes
+                | TypeNode::Range { .. },
+            ) => return true,
+            Some(TypeNode::Union(xs) | TypeNode::Inter(xs)) => stack.extend(xs.iter().copied()),
+            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
+            _ => {}
+        }
+    }
+    false
 }

@@ -5,15 +5,14 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 6a (R3-01 Part 1: Persistent Vectors, Canonical Maps/Sets, Bytes & Ranges)
+Current wave: Wave 6b Complete — R3-01 Sealed (Ready for R3-02a)
 
 ## Status
 
-### Wave 6a — `R3-01` Part 1 Sealed, Ready for `coll-codegen` (`3/10` Rings, `27/59` Macro Goals, `143/281` Tasks Done Across All `59/59` Sub-DAGs)
+### Wave 6b Complete — `R3-01` Sealed, Ready for `R3-02a` (`3/10` Rings, `28/59` Macro Goals, `144/281` Tasks Done Across All `59/59` Sub-DAGs)
 
-- **`R3-01` Track A (`pvec`, `pmap-set`, `bytes-range` in `crates/zed-rt`) sealed (`@verifier-2` PASS):** standalone radix-32 persistent vectors, canonical AVL `PMap`/`PSet`, zero-copy `Bytes` slices, exact `Range` iterators, and 37 `zed_rt_*` C-ABI hooks — `48/48` tests passing, `97.57% R / 100.00% F / 98.18% L`, `14/14` scaling benchmarks `<= 8.81x` (`1.00x` Perceus reuse bytes on `pvec`/`pmap`/`bytes`/`range`).
-- **`R3-01` Track B (`zed-types`, `zed-zir`, `zed-kernel`, `zed-check`) sealed (`@verifier` PASS):** first-class `Map(K, V)`, `Set(T)`, `Bytes`, `Range(T)`, length-refined `[T; len]`, 27 collection ZIR `PrimOp`s + Perceus RC modes, surface checking, and `KernelOracle` elaboration — `399` tests passing across 7 crates, `97.18% R / 99.71% F / 98.32% L` across `61` prod files, all scaling `<= 8.95x`.
-- **Ready next inside `R3-01`:** `coll-codegen` native Cranelift JIT/AOT lowering (`crates/zed-codegen/src/coll_ops.rs`) and full 4-way R3-01 differential parity (`crates/zed-driver/tests/r3_collections.rs`).
+- **`R3-01` (`pvec`, `pmap-set`, `bytes-range`, `coll-codegen`) 100% sealed:** standalone `zed-rt` radix-32 persistent vectors, canonical AVL `PMap`/`PSet`, zero-copy `Bytes` slices, exact `i128` `Range` iterators (`97.57% R / 100% F / 98.18% L`), first-class `Map(K, V)`/`Set(T)`/`Bytes`/`Range(T)` types + 27 collection ZIR `PrimOp`s + checker + `KernelOracle` (`9e960bdb4`, `97.18% R / 99.71% F / 98.32% L`, `616` workspace tests), and native Cranelift JIT & `< 1 MB` stripped AOT ELF lowering + 4-way differential parity (`97.10% R / 100% F / 98.47% L`, `1.00x` Perceus reuse bytes on `pvec`/`pmap`/`bytes`/`range`, all scaling `<= 8.95x`).
+- **Ready next in Layer `R3`:** `R3-02a` keypath provenance (`keypaths`), 9 algebraic injectivity witnesses (`witness-cat`), remap law typing (`remap-check`), keyed grouping (`group-check`), and canonical ZIR remap lowering (`remap-zir`).
 
 ## How to read it
 
@@ -77,7 +76,7 @@ Current wave: Wave 6a (R3-01 Part 1: Persistent Vectors, Canonical Maps/Sets, By
 | 11 | R2-03 | Done: R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver`, `crates/zedc` |
 | 12 | R2-02 | Done: R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zed-stage` |
 | 13 | R2-04 | Done: R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-resolve`, `crates/zed-driver`, `crates/zed-zir`, `crates/zed-codegen` |
-| 14 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-zir`, `crates/zed-check`, `crates/zed-kernel`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver` |
+| 14 | R3-01 | Done: R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-zir`, `crates/zed-check`, `crates/zed-kernel`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zed-stage` |
 | 15 | R3-02a | R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-check`, `crates/zed-zir` |
 | 16 | R3-02b | R3 ordered sequences, prefix scans, balanced augmented trees, and 3-region relational joins | L | yes | R3-02a | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen` |
 | 17 | R3-03a | R3 canonical balanced-tree reductions, compensated float folds, and 28-law zed-opt + Weld builder fusion | L | yes | R3-02b | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
@@ -257,7 +256,7 @@ Current wave: Wave 6a (R3-01 Part 1: Persistent Vectors, Canonical Maps/Sets, By
 | R3-01 | pvec | Done: Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
 | R3-01 | pmap-set | Done: Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
 | R3-01 | bytes-range | Done: Zero-copy Bytes slices and exact Range iterators | none | `crates/zed-rt/src/bytes.rs` |
-| R3-01 | coll-codegen | Native Cranelift JIT/AOT collection lowering and R3-01 4-way differential parity | pmap-set, bytes-range | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_collections.rs` |
+| R3-01 | coll-codegen | Done: Native Cranelift JIT/AOT collection lowering and R3-01 4-way differential parity | pmap-set, bytes-range | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_collections.rs` |
 | R3-02a | keypaths | Immutable keypath provenance descriptors, origin tracking, and on-demand lineage maps | none | `crates/zed-kernel/src/keypath.rs`, `crates/zed-zir/src/keypath.rs` |
 | R3-02a | witness-cat | Nine algebraic injectivity witnesses and deterministic structural collision checks | none | `crates/zed-check/src/witness.rs`, `crates/zed-domains/src/injective.rs` |
 | R3-02a | remap-check | Remap law typing for rekey, inverse, image, and collision atom bubbling | keypaths, witness-cat | `crates/zed-check/src/remap.rs` |
@@ -505,3 +504,7 @@ Completed algebraic unions, exhaustive set-theoretic `match`, native sorted-fiel
 ### R2-04 — 2026-11-30T12:22:32Z
 
 Completed Zed standard prelude (`zed/prelude/{core,math}.zed`), BLAKE3-hashed prelude loader & multi-unit UFCS linker, dominator tail-lambda contification, and zero-frame Cranelift tail-call lowering across Parts 1 (`b9a02666f`: `564` workspace tests across `202` suites; Track A `96.96% R / 100.00% F / 98.04% L`, `5.06x` prelude compile & `5.71x` multi-unit zero-arg UFCS scaling; Track B `contify-zir` `96.98% R / 100.00% F / 98.06% L`, `7.44x–7.98x` work / `7.79x–8.05x` bytes) and 2 (`d9e121f6b`: `1,148` workspace tests passing across `412` suites, `96.21% R / 100.00% F / 99.15% L` across `11` prod files, **`8.00x` work / `1.00x` bytes `160k`-step tail recursion under `stack_limit = 32`**, `7.79x` work / `8.71x` bytes contify+lower scaling, full Layer `R2` 4-way differential parity `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB` with alpha-invariant ZIR snapshots) — sealing **100% of Architectural Layer `R2` (`3/10` Rings, `27/59` Goals, `140/280` Tasks)**. Caught and solved `15` independent audit defects across Tracks A/B and Part 2, including quadratic multi-unit UFCS probing (`31.1x -> 5.71x`), nested `HostGroup` capture dominance & joint Fluet-Weeks dominator fixed-point iteration, loop-carried `I8` `owned_flag` RC accounting on borrowed tail parameters, boxed `PreparedModule::Owned`, and redundant `validate_module` elimination.
+
+### R3-01 — 2026-11-30T15:33:27Z
+
+Completed persistent vectors (`pvec` radix-32), canonical insertion-order-independent AVL `Map(K, V)` and `Set(T)` (`pmap-set`), zero-copy refcounted `Bytes` slices, exact `i128` `Range` iterators (`bytes-range`), first-class collection types + 27 collection ZIR `PrimOp`s + checker + `KernelOracle`, and native Cranelift JIT/AOT lowering (`coll-codegen`) across Parts 1 (`9e960bdb4`: `616` workspace tests passing; `zed-rt` `97.57% R / 100.00% F / 98.18% L`, `14/14` scaling `<= 8.81x`; `zed-{types,zir,kernel,check}` `97.18% R / 99.71% F / 98.32% L` across `61` prod files, all scaling `<= 8.95x`) and 2 (`coll-codegen`: `136/136` stage+codegen+driver tests, `97.10% R / 100.00% F / 98.47% L` across `16` prod files, **`1.00x` Perceus reuse bytes** on `pvec`/`pmap`/`bytes`/`range`, `1.00x` work & bytes on zero-copy `Bytes` slicing, all scaling `<= 8.80x`, full 4-way differential parity `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB` with `0` compiler symbols and `live_objects() == 0`). Caught and solved `12` independent audit defects across Tracks A/B and Part 2, including `BytesBuf` tag dispatch & atom comparator antisymmetry, zero-alloc LR/RL Perceus rotations (cutting heap bytes 31%), strong OOM-safe `pmap`/`pvec_pop` ownership, data-atom key/element preservation, 0-based ordinal `Range` indexing, `O(V+E)` memoized DAG finiteness & collection-type traversal (eliminating `O(2^D)` blowup), `AtomTable` OOM threading, and exact `BigInt` `mod_floor` strided open-range membership.
