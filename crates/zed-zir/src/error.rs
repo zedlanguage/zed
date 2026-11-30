@@ -165,6 +165,37 @@ pub enum ZirError {
         /// Parent region recorded on the orphan node.
         region: RegionId,
     },
+    /// A region exists in the module region arena but is neither a function body
+    /// nor owned by any structural node.
+    #[error("orphan region {region:?} is neither a function body nor owned by any structural node")]
+    OrphanRegion {
+        /// Unowned region handle.
+        region: RegionId,
+    },
+    /// A region contains more than one explicit `Return` node.
+    #[error("region {region:?} contains multiple return nodes (duplicate {node:?})")]
+    DuplicateReturn {
+        /// Enclosing region.
+        region: RegionId,
+        /// Duplicate `Return` node handle.
+        node: NodeId,
+    },
+    /// A `Return` node's input value does not match the enclosing region's result value.
+    #[error(
+        "return node {node:?} in region {region:?} slot {slot} returns {got:?}, expected region result {expected:?}"
+    )]
+    ReturnResultMismatch {
+        /// Enclosing region.
+        region: RegionId,
+        /// Offending `Return` node handle.
+        node: NodeId,
+        /// Zero-based result slot index.
+        slot: usize,
+        /// Value declared in `region.results[slot]`.
+        expected: ValueId,
+        /// Value supplied in `Return`'s `inputs[slot]`.
+        got: ValueId,
+    },
     /// Region nesting forms a cycle rather than a strict hierarchy tree.
     #[error("region containment forms a cycle: {regions:?}")]
     RegionCycle {

@@ -24,6 +24,17 @@ fn converts_every_syntax_error_to_structured_diag_with_verified_repairs() {
             ch: '\u{202E}',
             span: sp,
         },
+        SyntaxError::ForbiddenBom { span: sp },
+        SyntaxError::NonNfcSource { span: sp },
+        SyntaxError::SourceTooLarge {
+            len: 5_000_000_000,
+            span: sp,
+        },
+        SyntaxError::NestingTooDeep {
+            limit: 256,
+            span: sp,
+        },
+        SyntaxError::NonAssociativeOp { op: "==", span: sp },
         SyntaxError::UnterminatedString { span: sp },
         SyntaxError::UnterminatedBlockComment { span: sp },
         SyntaxError::InvalidEscape {
@@ -77,7 +88,7 @@ fn converts_every_syntax_error_to_structured_diag_with_verified_repairs() {
     }
 
     // UnclosedDelimiter carries BOTH primary (missing closer) and secondary (opening delimiter) spans.
-    let unclosed_diag = syntax_error_to_diag(&all_errors[9]);
+    let unclosed_diag = syntax_error_to_diag(&all_errors[14]);
     assert_eq!(unclosed_diag.code, "E_SYN_UNCLOSED_DELIMITER");
     assert_eq!(unclosed_diag.labels.len(), 2);
     assert!(unclosed_diag.labels[0].primary);
@@ -87,9 +98,9 @@ fn converts_every_syntax_error_to_structured_diag_with_verified_repairs() {
 
     // Deterministic sorting and deduplication.
     let doubled = vec![
-        all_errors[2].clone(),
+        all_errors[7].clone(),
         all_errors[0].clone(),
-        all_errors[2].clone(),
+        all_errors[7].clone(),
     ];
     let diags = syntax_errors_to_diags(&doubled);
     assert_eq!(diags.len(), 2);

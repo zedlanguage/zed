@@ -1,0 +1,169 @@
+//! Iterative precedence, head-safety, and open-`if` analysis helpers for [`super::Fmt`].
+
+use crate::ast::{BinOp, Expr, ExprId};
+
+use super::{
+    Fmt, PREC_ADD, PREC_AND, PREC_ATOM, PREC_ELSE, PREC_EQ, PREC_INFIX, PREC_LAMBDA, PREC_MUL,
+    PREC_OR, PREC_POSTFIX, PREC_POW, PREC_PREFIX, PREC_RANGE, PREC_REDUCE, PREC_REL,
+};
+
+impl Fmt<'_> {
+    /// True if `id` begins with `{ ... }` at expression-start (iterative `O(depth)`).
+    pub(super) fn starts_with_block(&self, mut id: ExprId) -> bool {
+        loop {
+            match self.arena.expr(id) {
+                Some(Expr::Block { .. } | Expr::Record(_)) => return true,
+                Some(
+                    Expr::Binary { lhs, .. }
+                    | Expr::InfixCall { lhs, .. }
+                    | Expr::Is { expr: lhs, .. }
+                    | Expr::Range { start: lhs, .. }
+                    | Expr::Call { callee: lhs, .. }
+                    | Expr::MethodCall { receiver: lhs, .. }
+                    | Expr::Field { receiver: lhs, .. }
+                    | Expr::SafeField { receiver: lhs, .. }
+                    | Expr::ReadFacet { receiver: lhs, .. }
+                    | Expr::Index { receiver: lhs, .. }
+                    | Expr::Else { expr: lhs, .. }
+                    | Expr::With { base: lhs, .. },
+                ) => id = *lhs,
+                _ => return false,
+            }
+        }
+    }
+
+    /// True if `id` contains an unparenthesized `{ ... }` that would confuse an
+    /// `if`/`match`/`for` head (iterative DFS, invoked at most once per head root).
+    pub(super) fn head_unsafe(&self, root: ExprId) -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(e) = self.arena.expr(id) else {
+                continue;
+            };
+            match e {
+                Expr::Block { .. } | Expr::Record(_) => return true,
+                Expr::Unary { operand, .. } => stack.push(*operand),
+                Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
+                    stack.push(*lhs);
+                    stack.push(*rhs);
+                }
+                Expr::Is { expr, .. }
+                | Expr::Call { callee: expr, .. }
+                | Expr::MethodCall { receiver: expr, .. }
+                | Expr::Field { receiver: expr, .. }
+                | Expr::SafeField { receiver: expr, .. }
+                | Expr::ReadFacet { receiver: expr, .. }
+                | Expr::Index { receiver: expr, .. }
+                | Expr::With { base: expr, .. } => stack.push(*expr),
+                Expr::Range { start, end, .. } => {
+                    stack.push(*start);
+                    if let Some(hi) = end {
+                        stack.push(*hi);
+                    }
+                }
+                Expr::Else { expr, arms } => {
+                    stack.push(*expr);
+                    for arm in arms {
+                        stack.push(arm.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn expr_prec(&self, id: ExprId) -> u8 {
+        match self.arena.expr(id) {
+            Some(Expr::Lambda { .. }) => PREC_LAMBDA,
+            Some(Expr::Else { .. }) => PREC_ELSE,
+            Some(Expr::Binary { op, .. }) => bin_prec(*op),
+            Some(Expr::Is { .. }) => PREC_REL,
+            Some(Expr::With { .. }) => PREC_REDUCE,
+            Some(Expr::Range { .. }) => PREC_RANGE,
+            Some(Expr::InfixCall { .. }) => PREC_INFIX,
+            Some(Expr::Unary { .. }) => PREC_PREFIX,
+            Some(
+                Expr::Call { .. }
+                | Expr::MethodCall { .. }
+                | Expr::Field { .. }
+                | Expr::SafeField { .. }
+                | Expr::ReadFacet { .. }
+                | Expr::Index { .. },
+            ) => PREC_POSTFIX,
+            _ => PREC_ATOM,
+        }
+    }
+
+    /// True if formatting `id` without outer parens ends with an open `if ... { ... }`
+    /// lacking an `else` clause, which would steal a following `else`.
+    pub(super) fn ends_with_open_if(&self, mut id: ExprId) -> bool {
+        loop {
+            match self.arena.expr(id) {
+                Some(Expr::If {
+                    else_branch: None, ..
+                }) => return true,
+                Some(Expr::If {
+                    else_branch: Some(eb),
+                    ..
+                }) => id = *eb,
+                Some(Expr::Binary { op, rhs, .. }) => {
+                    let (_, rp) = bin_prec_bounds(*op);
+                    if self.expr_prec(*rhs) < rp {
+                        return false;
+                    }
+                    id = *rhs;
+                }
+                Some(Expr::InfixCall { rhs, .. }) => {
+                    if self.expr_prec(*rhs) < PREC_INFIX + 1 {
+                        return false;
+                    }
+                    id = *rhs;
+                }
+                Some(Expr::Unary { operand, .. }) => {
+                    if self.expr_prec(*operand) < PREC_PREFIX {
+                        return false;
+                    }
+                    id = *operand;
+                }
+                Some(Expr::Range { end: Some(hi), .. }) => {
+                    if self.expr_prec(*hi) < PREC_RANGE + 1 {
+                        return false;
+                    }
+                    id = *hi;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+pub(super) const fn bin_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => PREC_OR,
+        BinOp::And => PREC_AND,
+        BinOp::Eq | BinOp::Ne => PREC_EQ,
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::In | BinOp::NotIn => PREC_REL,
+        BinOp::Reduce => PREC_REDUCE,
+        BinOp::Add | BinOp::Sub | BinOp::Concat => PREC_ADD,
+        BinOp::Mul | BinOp::Div | BinOp::IntDiv | BinOp::Mod => PREC_MUL,
+        BinOp::Pow => PREC_POW,
+    }
+}
+
+pub(super) const fn bin_prec_bounds(op: BinOp) -> (u8, u8) {
+    let p = bin_prec(op);
+    match op {
+        BinOp::Pow => (PREC_POSTFIX, PREC_PREFIX),
+        BinOp::Reduce => (PREC_REDUCE, PREC_POSTFIX),
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::In
+        | BinOp::NotIn => (p + 1, p + 1),
+        _ => (p, p + 1),
+    }
+}

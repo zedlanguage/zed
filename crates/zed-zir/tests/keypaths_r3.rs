@@ -312,7 +312,9 @@ fn zir_lineage_map_trace_and_standalone_regions() -> TestRes {
 
     let mut b = ModuleBuilder::new();
     let int_f = EdgeFact::typed(ZirType::Int);
-    let (r_solo, ps) = b.create_region(RegionKind::Function, &[ParamSpec::new(int_f)])?;
+    let f_solo = interner.intern("solo_fn");
+    let (_, r_solo, ps) =
+        b.begin_function(f_solo, &[ParamSpec::new(int_f)], false, Span::synthetic())?;
     b.set_region_results(r_solo, &[ps[0]])?;
     b.attach_keypath(ValueKeyPath::root(
         ps[0],

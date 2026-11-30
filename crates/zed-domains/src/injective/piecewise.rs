@@ -78,10 +78,20 @@ fn collect_linear_pieces(
 ) -> PieceCollect {
     let mut pieces = Vec::with_capacity(branches.len());
     for (idx, br) in branches.iter().enumerate() {
-        let Some(active_dom) = IntDomain::reduce(br.domain.clone(), Congruence::top(), None)
-            .and_then(|d| d.meet(base_dom, DEFAULT_CRT_MAX_BITS).ok().flatten())
-        else {
+        let Some(br_dom) = IntDomain::reduce(br.domain.clone(), Congruence::top(), None) else {
             continue;
+        };
+        let active_dom = match br_dom.meet(base_dom, DEFAULT_CRT_MAX_BITS) {
+            Ok(Some(dom)) => dom,
+            Ok(None) => continue,
+            Err(domain_refusal) => {
+                return PieceCollect::Early(InjectivityOutcome::Refused(InjectivityRefusal {
+                    nearest_entry: CatalogEntry::StrictMonotone,
+                    domain_refusal: Some(domain_refusal),
+                    reason: format!("piecewise branch {idx} exceeded congruence bit bound"),
+                    repair_hint: "use compatible congruence moduli or widen with `.group(...)`",
+                }));
+            }
         };
         let Some((a, b)) = extract_univariate_int_linear(&br.expr, coord) else {
             return PieceCollect::Early(piecewise_refusal(

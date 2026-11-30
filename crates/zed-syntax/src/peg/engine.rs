@@ -8,6 +8,10 @@
 //! expand bottom-up until match length stops strictly increasing.
 
 use super::compile::{ClauseId, CompiledClause, CompiledPeg, PegExecError, RuleId};
+use super::memo::SparseMemo;
+
+/// Maximum rule recursion depth before returning [`PegExecError::NestingTooDeep`].
+const MAX_PEG_DEPTH: u32 = 512;
 
 /// Compact `Copy` handle for a matched rule node in [`PegTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,7 +113,7 @@ const MATCH_MISMATCH: i32 = -1;
 
 /// Per-`(rule, pos)` memo entry implementing the Squirrel O(1) cycle-closing trick.
 #[derive(Clone, Copy, Debug)]
-struct MemoEntry {
+pub(super) struct MemoEntry {
     /// `-2` = unset, `-1` = mismatch, `>= 0` = longest matched byte length so far.
     match_len: i32,
     /// Match node handle when `match_len >= 0`.
@@ -183,7 +187,7 @@ impl RuleOutcome {
 }
 
 impl CompiledPeg {
-    /// Parses `input` starting from `top_rule` at byte 0 using rule-granularity
+    /// Parses `input` starting from `top_rule` at byte 0 using sparse rule-granularity
     /// packrat memoization with the Squirrel O(1) cycle-closing left-recursion trick.
     pub fn parse(&self, top_rule: &str, input: &str) -> Result<PegParseResult, PegExecError> {
         let Some(top_id) = self.rule_id(top_rule) else {
@@ -191,28 +195,31 @@ impl CompiledPeg {
                 name: top_rule.to_owned(),
             });
         };
-        let num_rules = self.rule_count();
-        let positions = input.len() + 1;
-        let table_len = num_rules
-            .checked_mul(positions)
-            .ok_or(PegExecError::TableOverflow {
-                rules: num_rules,
+        if input.len() >= u32::MAX as usize {
+            return Err(PegExecError::TableOverflow {
+                rules: self.rule_count(),
                 input_len: input.len(),
-            })?;
+            });
+        }
 
         let mut engine = PegEngine {
             grammar: self,
             input,
             bytes: input.as_bytes(),
-            num_rules,
-            memo: vec![MemoEntry::default(); table_len],
-            memo_version_for_pos: vec![0u32; positions],
+            memo: SparseMemo::new(),
             tree: PegTree::default(),
             child_stack: Vec::new(),
             stats: PegParseStats::default(),
+            depth: 0,
+            depth_exceeded: false,
         };
 
         let outcome = engine.match_rule(top_id, 0);
+        if engine.depth_exceeded {
+            return Err(PegExecError::NestingTooDeep {
+                limit: MAX_PEG_DEPTH,
+            });
+        }
         let (root, matched_len) = match outcome {
             RuleOutcome::Mismatch => (None, 0),
             RuleOutcome::Matched { len, node } => (Some(node), len),
@@ -231,72 +238,106 @@ struct PegEngine<'a> {
     grammar: &'a CompiledPeg,
     input: &'a str,
     bytes: &'a [u8],
-    num_rules: usize,
-    memo: Vec<MemoEntry>,
-    memo_version_for_pos: Vec<u32>,
+    memo: SparseMemo,
     tree: PegTree,
     child_stack: Vec<MatchId>,
     stats: PegParseStats,
+    depth: u32,
+    depth_exceeded: bool,
 }
 
 impl PegEngine<'_> {
     fn match_rule(&mut self, rule: RuleId, pos: usize) -> RuleOutcome {
-        if pos > self.bytes.len() {
+        if self.depth_exceeded || pos > self.bytes.len() {
             return RuleOutcome::Mismatch;
         }
-        let idx = pos * self.num_rules + rule.0 as usize;
-        let cur_ver = self.memo_version_for_pos[pos];
-        let entry = self.memo[idx];
-
-        // Fast path 1 (O(1)): fresh memo hit, or cycle re-entry with a known seed.
-        if entry.has_result() && (entry.in_rec_path || entry.memo_version == cur_ver) {
-            self.stats.cache_hits += 1;
-            return entry.to_outcome();
+        let cur_ver = self.memo.version(pos);
+        if let Some(entry) = self.memo.get(pos, rule) {
+            // Fast path 1 (O(1)): fresh memo hit, or cycle re-entry with a known seed.
+            if entry.has_result() && (entry.in_rec_path || entry.memo_version == cur_ver) {
+                self.stats.cache_hits += 1;
+                return entry.to_outcome();
+            }
+            // Fast path 2 (O(1) cycle closing): first re-entry on active recursion path.
+            if entry.in_rec_path {
+                let slot = self.memo.entry_mut(pos, rule);
+                slot.found_left_rec = true;
+                slot.match_len = MATCH_MISMATCH;
+                self.stats.cycles_closed += 1;
+                return RuleOutcome::Mismatch;
+            }
         }
-        // Fast path 2 (O(1) cycle closing): first re-entry on active recursion path.
-        if entry.in_rec_path {
-            self.memo[idx].found_left_rec = true;
-            self.memo[idx].match_len = MATCH_MISMATCH;
-            self.stats.cycles_closed += 1;
+        if self.depth >= MAX_PEG_DEPTH {
+            self.depth_exceeded = true;
             return RuleOutcome::Mismatch;
         }
 
-        self.memo[idx].in_rec_path = true;
+        self.depth += 1;
+        let out = self.eval_rule_body(rule, pos);
+        self.depth -= 1;
+        out
+    }
+
+    fn eval_rule_body(&mut self, rule: RuleId, pos: usize) -> RuleOutcome {
+        {
+            // Reset any stale result from an earlier `memo_version` before evaluating.
+            let slot = self.memo.entry_mut(pos, rule);
+            slot.match_len = MATCH_UNSET;
+            slot.found_left_rec = false;
+            slot.in_rec_path = true;
+        }
         let clause = self.grammar.rule_clauses[rule.0 as usize];
         loop {
             self.stats.rule_evals += 1;
             let stack_base = self.child_stack.len();
             let outcome = match self.eval_clause(clause, pos) {
-                Some(end_pos) => {
+                Some(end_pos) if !self.depth_exceeded => {
                     let len = end_pos - pos;
                     let node = self
                         .tree
                         .alloc(rule, pos, len, &self.child_stack[stack_base..]);
                     RuleOutcome::Matched { len, node }
                 }
-                None => RuleOutcome::Mismatch,
+                _ => RuleOutcome::Mismatch,
             };
             self.child_stack.truncate(stack_base);
+            if self.depth_exceeded {
+                break;
+            }
 
-            let prev = self.memo[idx];
+            let prev = *self.memo.entry_mut(pos, rule);
             if prev.has_result() && outcome.signed_len() <= prev.match_len {
                 break;
             }
-            self.memo[idx].set_outcome(outcome);
-            if !self.memo[idx].found_left_rec {
+            let found_lr = {
+                let slot = self.memo.entry_mut(pos, rule);
+                slot.set_outcome(outcome);
+                slot.found_left_rec
+            };
+            if !found_lr {
                 break;
             }
             self.stats.lr_expansions += 1;
-            let next_ver = self.memo_version_for_pos[pos].wrapping_add(1);
-            self.memo_version_for_pos[pos] = next_ver;
-            self.memo[idx].memo_version = next_ver;
+            let next_ver = self.memo.bump_version(pos);
+            self.memo.entry_mut(pos, rule).memo_version = next_ver;
         }
-        self.memo[idx].in_rec_path = false;
-        self.memo[idx].memo_version = self.memo_version_for_pos[pos];
-        self.memo[idx].to_outcome()
+        let was_lr = self.memo.entry_mut(pos, rule).found_left_rec;
+        // Evict intermediate cycle/lookahead memo entries at `pos` once LR settles.
+        let final_ver = if was_lr {
+            self.memo.bump_version(pos)
+        } else {
+            self.memo.version(pos)
+        };
+        let slot = self.memo.entry_mut(pos, rule);
+        slot.in_rec_path = false;
+        slot.memo_version = final_ver;
+        slot.to_outcome()
     }
 
     fn eval_clause(&mut self, clause: ClauseId, pos: usize) -> Option<usize> {
+        if self.depth_exceeded {
+            return None;
+        }
         match self.grammar.clauses[clause.0 as usize] {
             CompiledClause::Choice { start, len } => self.eval_choice(start, len, pos),
             CompiledClause::Seq { start, len } => self.eval_seq(start, len, pos),

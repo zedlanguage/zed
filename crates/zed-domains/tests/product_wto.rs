@@ -269,10 +269,7 @@ fn wto_solver_converges_on_dag_and_nested_loops_with_narrowing() {
     // solve_wto_all with FloatInterval64 and ScalarDomain lattices.
     let f_rep = solve_wto_all(
         &g,
-        WtoConfig {
-            widen_after: 2,
-            narrow_rounds: 0,
-        },
+        WtoConfig::default(),
         |node, preds, states: &[FloatInterval64]| {
             if node.0 == 0 {
                 FloatInterval64::singleton(CanonF64::new(0.0))

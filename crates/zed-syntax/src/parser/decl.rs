@@ -12,6 +12,17 @@ impl Parser<'_> {
     /// Parses a single top-level item (annotated decl, unit annotation, or plain decl)
     /// with linear non-cascading panic-mode recovery.
     pub(crate) fn parse_decl(&mut self) -> DeclId {
+        let start = self.current().span;
+        if !self.enter_depth() {
+            self.sync_to_decl();
+            return self.arena.alloc_decl(Decl::Error, start);
+        }
+        let id = self.parse_decl_inner();
+        self.leave_depth();
+        id
+    }
+
+    fn parse_decl_inner(&mut self) -> DeclId {
         if let TokenKind::Annot(_) = self.peek() {
             let start = self.current().span;
             let first = self.parse_annot();
@@ -88,12 +99,15 @@ impl Parser<'_> {
         }
     }
 
+    fn abort_decl(&mut self, start: Span) -> DeclId {
+        self.sync_to_decl();
+        self.arena
+            .alloc_decl(Decl::Error, start.merge(self.prev_span()))
+    }
+
     fn parse_signature_decl(&mut self, start: Span, local: bool) -> DeclId {
         let Some((name, _)) = self.expect_ident("signature name") else {
-            self.sync_to_decl();
-            return self
-                .arena
-                .alloc_decl(Decl::Error, start.merge(self.prev_span()));
+            return self.abort_decl(start);
         };
         self.expect(TokenKind::Colon);
         let ty = self.parse_type();
@@ -136,7 +150,7 @@ impl Parser<'_> {
             };
             ImportKind::Unit { alias }
         };
-        let pin = if let TokenKind::Annot(_) = self.peek() {
+        let (pin_annot, pin) = if let TokenKind::Annot(annot_sym) = self.peek() {
             self.bump();
             self.expect(TokenKind::LParen);
             let lit = if self.at(TokenKind::StringLit) {
@@ -149,25 +163,27 @@ impl Parser<'_> {
             };
             self.eat(TokenKind::Comma);
             self.expect(TokenKind::RParen);
-            lit
+            (Some(annot_sym), lit)
         } else {
-            None
+            (None, None)
         };
         if self.expect(TokenKind::Semi).is_none() {
             self.sync_to_decl();
         }
         let span = start.merge(self.prev_span());
-        self.arena
-            .alloc_decl(Decl::Import { path, kind, pin }, span)
+        let id = self
+            .arena
+            .alloc_decl(Decl::Import { path, kind, pin }, span);
+        if let Some(annot_sym) = pin_annot {
+            self.arena.set_import_pin_annot(id, annot_sym);
+        }
+        id
     }
 
     fn parse_struct(&mut self, start: Span, local: bool) -> DeclId {
         self.bump(); // `struct`
         let Some((name, _)) = self.expect_ident("struct name") else {
-            self.sync_to_decl();
-            return self
-                .arena
-                .alloc_decl(Decl::Error, start.merge(self.prev_span()));
+            return self.abort_decl(start);
         };
         let type_params = if self.at(TokenKind::LParen) {
             self.parse_type_param_decls()
@@ -249,10 +265,7 @@ impl Parser<'_> {
     fn parse_type_alias(&mut self, start: Span, local: bool) -> DeclId {
         self.bump(); // `type`
         let Some((name, _)) = self.expect_ident("type name") else {
-            self.sync_to_decl();
-            return self
-                .arena
-                .alloc_decl(Decl::Error, start.merge(self.prev_span()));
+            return self.abort_decl(start);
         };
         let type_params = if self.at(TokenKind::LParen) {
             self.parse_type_param_decls()
@@ -305,10 +318,7 @@ impl Parser<'_> {
 
     fn parse_function(&mut self, start: Span, local: bool) -> DeclId {
         let Some((name, _)) = self.expect_ident("function name") else {
-            self.sync_to_decl();
-            return self
-                .arena
-                .alloc_decl(Decl::Error, start.merge(self.prev_span()));
+            return self.abort_decl(start);
         };
         let params = self.parse_param_list();
         let ret_ty = if self.eat(TokenKind::Arrow).is_some() {
@@ -333,17 +343,11 @@ impl Parser<'_> {
 
     fn parse_method(&mut self, start: Span, local: bool) -> DeclId {
         let Some((receiver, _)) = self.expect_ident("receiver type name") else {
-            self.sync_to_decl();
-            return self
-                .arena
-                .alloc_decl(Decl::Error, start.merge(self.prev_span()));
+            return self.abort_decl(start);
         };
         self.expect(TokenKind::Dot);
         let Some((name, _)) = self.expect_ident("method name") else {
-            self.sync_to_decl();
-            return self
-                .arena
-                .alloc_decl(Decl::Error, start.merge(self.prev_span()));
+            return self.abort_decl(start);
         };
         let params = if self.at(TokenKind::LParen) {
             self.parse_param_list()
@@ -391,42 +395,6 @@ impl Parser<'_> {
             block
         };
         (body, tests)
-    }
-
-    fn parse_test_table(&mut self) -> Vec<TestCase> {
-        self.bump(); // `test`
-        let Some(open_tok) = self.expect(TokenKind::LBrace) else {
-            return Vec::new();
-        };
-        let open_brace = open_tok.span;
-        let mut cases = Vec::new();
-        while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let c_start = self.current().span;
-            let input = self.parse_expr12(false);
-            if self.eat(TokenKind::Arrow).is_none() {
-                if self.errors.len() == err_before {
-                    let found = self.current();
-                    self.error_unexpected("`->`", found);
-                }
-                if !self.sync_to_delim_item(TokenKind::RBrace) {
-                    break;
-                }
-                continue;
-            }
-            let expected = self.parse_expr12(false);
-            let span = c_start.merge(self.prev_span());
-            cases.push(TestCase {
-                input,
-                expected,
-                span,
-            });
-            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
-                break;
-            }
-        }
-        self.expect_close("{", open_brace, TokenKind::RBrace);
-        cases
     }
 
     pub(crate) fn parse_param_list(&mut self) -> Vec<Param> {

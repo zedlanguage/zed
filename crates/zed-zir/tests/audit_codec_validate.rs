@@ -135,3 +135,77 @@ fn orphan_nodes_rejected_by_validator_and_binary_decoder() -> TestRes {
     ));
     Ok(())
 }
+
+#[test]
+fn orphan_regions_duplicate_returns_and_return_mismatch_rejected() -> TestRes {
+    let mut interner = Interner::new();
+    let span = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let main_sym = interner.intern("main");
+
+    // Case 1: unreferenced orphan region rejected by validator and binary decoder.
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, _) = b.begin_function(main_sym, &[], true, span)?;
+    b.set_entry(fid);
+    let (_, c0) = b.emit_const(r0, ConstVal::Int(Int::from(1)), int_f.clone(), span)?;
+    b.set_region_results(r0, &[c0])?;
+    let (r_orphan, _) = b.create_region(RegionKind::Function, &[])?;
+    b.set_region_results(r_orphan, &[])?;
+    let m_orphan = b.finish();
+    assert!(matches!(
+        validate_module(&m_orphan),
+        Err(ZirError::OrphanRegion { region }) if region == r_orphan
+    ));
+    let wire_orphan = encode_binary(&m_orphan, &interner)?;
+    assert!(matches!(
+        decode_binary(&wire_orphan, &mut interner),
+        Err(CodecError::Validation(ZirError::OrphanRegion { region })) if region == r_orphan
+    ));
+
+    // Case 2: multiple Return nodes in one region rejected by validator and binary decoder.
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, _) = b.begin_function(main_sym, &[], true, span)?;
+    b.set_entry(fid);
+    let (_, c0) = b.emit_const(r0, ConstVal::Int(Int::from(7)), int_f.clone(), span)?;
+    b.set_region_results(r0, &[c0])?;
+    let _ = b.emit_return(r0, &[c0], span)?;
+    let dup_ret = b.emit_return(r0, &[c0], span)?;
+    let m_dup = b.finish();
+    assert!(matches!(
+        validate_module(&m_dup),
+        Err(ZirError::DuplicateReturn { region, node }) if region == r0 && node == dup_ret
+    ));
+    let wire_dup = encode_binary(&m_dup, &interner)?;
+    assert!(matches!(
+        decode_binary(&wire_dup, &mut interner),
+        Err(CodecError::Validation(ZirError::DuplicateReturn { .. }))
+    ));
+
+    // Case 3: Return inputs with matching arity but wrong ValueId rejected.
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, _) = b.begin_function(main_sym, &[], true, span)?;
+    b.set_entry(fid);
+    let (_, c0) = b.emit_const(r0, ConstVal::Int(Int::from(7)), int_f.clone(), span)?;
+    let (_, c1) = b.emit_const(r0, ConstVal::Int(Int::from(9)), int_f, span)?;
+    b.set_region_results(r0, &[c0])?;
+    let bad_ret = b.emit_return(r0, &[c1], span)?;
+    let m_mismatch = b.finish();
+    assert!(matches!(
+        validate_module(&m_mismatch),
+        Err(ZirError::ReturnResultMismatch {
+            region,
+            node,
+            slot: 0,
+            expected,
+            got,
+        }) if region == r0 && node == bad_ret && expected == c0 && got == c1
+    ));
+    let wire_mismatch = encode_binary(&m_mismatch, &interner)?;
+    assert!(matches!(
+        decode_binary(&wire_mismatch, &mut interner),
+        Err(CodecError::Validation(
+            ZirError::ReturnResultMismatch { .. }
+        ))
+    ));
+    Ok(())
+}

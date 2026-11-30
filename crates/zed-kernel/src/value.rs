@@ -240,37 +240,28 @@ pub enum SurfaceOrdering {
 }
 
 /// Surface equality (`==`) using IEEE 754 semantics on floats (`-0.0 == 0.0`,
-/// `NaN != NaN`) and structural recursion through compound values iteratively.
+/// `NaN != NaN`), canonical key equality on family domains (`{NaN -> 1} ==
+/// {NaN -> 1}` is `true`, `{-0.0 -> 1} == {0.0 -> 1}` is `false`), and `None`
+/// when comparing closures (rejected per `design/03-02 §2.3`), iteratively.
 #[must_use]
-pub fn surface_eq(lhs: &Value, rhs: &Value) -> bool {
+pub fn try_surface_eq(lhs: &Value, rhs: &Value) -> Option<bool> {
     let mut stack: Vec<(&Value, &Value)> = vec![(lhs, rhs)];
     while let Some((a, b)) = stack.pop() {
         match (a, b) {
+            (Value::Closure(_), _) | (_, Value::Closure(_)) => return None,
             (Value::Unit, Value::Unit) | (Value::UnboundKey, Value::UnboundKey) => {}
             (Value::Bool(x), Value::Bool(y)) if x == y => {}
             (Value::Int(x), Value::Int(y)) if x == y => {}
             (Value::Rat(x), Value::Rat(y)) if x == y => {}
             (Value::F64(x), Value::F64(y)) => {
                 if x.get() != y.get() {
-                    return false;
+                    return Some(false);
                 }
             }
             (Value::Str(x), Value::Str(y)) if x == y => {}
             (Value::Bytes(x), Value::Bytes(y)) if x == y => {}
             (Value::Range(x), Value::Range(y)) if x == y => {}
             (Value::Lazy(x), Value::Lazy(y)) if x == y => {}
-            (Value::Closure(x), Value::Closure(y)) => {
-                if x.params != y.params || x.body != y.body || x.captures.len() != y.captures.len()
-                {
-                    return false;
-                }
-                for ((kx, vx), (ky, vy)) in x.captures.iter().zip(y.captures.iter()) {
-                    if kx != ky {
-                        return false;
-                    }
-                    stack.push((vx, vy));
-                }
-            }
             (
                 Value::Atom {
                     name: nx,
@@ -282,7 +273,7 @@ pub fn surface_eq(lhs: &Value, rhs: &Value) -> bool {
                 },
             ) => {
                 if nx != ny || px.len() != py.len() {
-                    return false;
+                    return Some(false);
                 }
                 for (vx, vy) in px.iter().zip(py.iter()) {
                     stack.push((vx, vy));
@@ -290,7 +281,7 @@ pub fn surface_eq(lhs: &Value, rhs: &Value) -> bool {
             }
             (Value::Tuple(xs), Value::Tuple(ys)) | (Value::KeyPath(xs), Value::KeyPath(ys)) => {
                 if xs.len() != ys.len() {
-                    return false;
+                    return Some(false);
                 }
                 for (vx, vy) in xs.iter().zip(ys.iter()) {
                     stack.push((vx, vy));
@@ -298,28 +289,36 @@ pub fn surface_eq(lhs: &Value, rhs: &Value) -> bool {
             }
             (Value::Record(xs), Value::Record(ys)) => {
                 if xs.len() != ys.len() {
-                    return false;
+                    return Some(false);
                 }
                 for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
                     if kx != ky {
-                        return false;
+                        return Some(false);
                     }
                     stack.push((vx, vy));
                 }
             }
             (Value::Family(xs), Value::Family(ys)) => {
                 if xs.len() != ys.len() {
-                    return false;
+                    return Some(false);
                 }
                 for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
-                    stack.push((kx, ky));
+                    if kx != ky {
+                        return Some(false);
+                    }
                     stack.push((vx, vy));
                 }
             }
-            _ => return false,
+            _ => return Some(false),
         }
     }
-    true
+    Some(true)
+}
+
+/// Convenience wrapper around [`try_surface_eq`], returning `false` on closure comparisons.
+#[must_use]
+pub fn surface_eq(lhs: &Value, rhs: &Value) -> bool {
+    try_surface_eq(lhs, rhs).unwrap_or(false)
 }
 
 /// Surface order for numeric values, strings, booleans, and equal-length tuples.

@@ -28,7 +28,7 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 kind: k2,
                 pin: n2,
             }),
-        ) => p1 == p2 && k1 == k2 && n1 == n2,
+        ) => p1 == p2 && k1 == k2 && n1 == n2 && a.import_pin_annot(d1) == b.import_pin_annot(d2),
         (
             Some(Decl::Struct {
                 local: l1,

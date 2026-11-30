@@ -331,7 +331,8 @@ run(p: P, a: int) -> int {
     inner_fn(val);
     res = match (val, val2) {
         (q, q) -> q,
-        #tag(k: v, 1) -> v,
+        #tag(k: v) -> v,
+        #tag(1) -> 1,
         (is int) -> 0,
         (0..=5) -> 1,
         _ -> 2,

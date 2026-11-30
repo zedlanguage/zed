@@ -60,6 +60,7 @@ pub(crate) fn check_contiguous_mod(
         return constant_collision(
             expr,
             domains,
+            &[c],
             CatalogEntry::ContiguousMod,
             "constant expression modulo `p` maps every input key to the same residue",
             mode,

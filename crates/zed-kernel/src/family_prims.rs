@@ -8,9 +8,10 @@ use zed_num::Int;
 
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, FoldOpEval, break_to_outcome};
-use crate::family::{LazyFamilyNode, disjoint_union_maps};
+use crate::family::{LazyFamilyNode, disjoint_union_maps, is_contiguous_int_interval};
 use crate::term::{FoldPolicy, Prim};
 use crate::value::{FamilyId, IntRange, Value, merge_failure_atoms};
+use crate::value_ord::{canonical_first_entry, canonical_last_entry, value_variant_rank};
 
 impl EvalSession<'_, '_> {
     /// Returns the appropriate missing-key atom (`#outOfBounds` for integer
@@ -66,15 +67,25 @@ impl EvalSession<'_, '_> {
         if fam_val.is_atom() {
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
-        if let Value::Lazy(fid) = fam_val
-            && self.active_fixes.contains(fid)
-        {
-            return self.lookup_active_fix_entry(*fid, key);
+        match fam_val {
+            Value::Family(entries) => {
+                if let Some(v) = entries.get(key) {
+                    return Ok(EvalOutcome::Value(v.clone()));
+                }
+                let miss = if is_contiguous_int_interval(entries) {
+                    self.atoms.out_of_bounds
+                } else {
+                    self.atoms.not_found
+                };
+                Ok(EvalOutcome::Value(Value::atom(miss)))
+            }
+            Value::Range(r) => Ok(EvalOutcome::Value(match key {
+                Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
+                _ => Value::atom(self.atoms.out_of_bounds),
+            })),
+            Value::Lazy(fid) => self.demand_lookup(*fid, key).map(EvalOutcome::Value),
+            _ => Err(KernelError::TypeMismatch { prim: Prim::At }.into()),
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
-        };
-        self.demand_lookup(fid, key).map(EvalOutcome::Value)
     }
 
     fn eval_prim_contains_key(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
@@ -87,14 +98,21 @@ impl EvalSession<'_, '_> {
         if fam_val.is_atom() {
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch {
+        match fam_val {
+            Value::Family(entries) => {
+                Ok(EvalOutcome::Value(Value::Bool(entries.contains_key(key))))
+            }
+            Value::Range(r) => Ok(EvalOutcome::Value(Value::Bool(
+                matches!(key, Value::Int(k) if r.contains_int(k)),
+            ))),
+            Value::Lazy(fid) => self
+                .family_contains_key(*fid, key)
+                .map(|b| EvalOutcome::Value(Value::Bool(b))),
+            _ => Err(KernelError::TypeMismatch {
                 prim: Prim::ContainsKey,
             }
-            .into());
-        };
-        self.family_contains_key(fid, key)
-            .map(|b| EvalOutcome::Value(Value::Bool(b)))
+            .into()),
+        }
     }
 
     fn eval_prim_count(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
@@ -104,19 +122,20 @@ impl EvalSession<'_, '_> {
         if fam_val.is_atom() {
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
-        if let Value::Range(r) = fam_val {
-            let len = r.len().ok_or(KernelError::UnboundedFamily("count"))?;
-            return Ok(EvalOutcome::Value(Value::Int(len)));
+        match fam_val {
+            Value::Family(entries) => {
+                let n = i64::try_from(entries.len()).unwrap_or(i64::MAX);
+                Ok(EvalOutcome::Value(Value::Int(Int::from(n))))
+            }
+            Value::Range(r) => {
+                let len = r.len().ok_or(KernelError::UnboundedFamily("count"))?;
+                Ok(EvalOutcome::Value(Value::Int(len)))
+            }
+            Value::Lazy(fid) => self
+                .count_family_domain(*fid)
+                .map(|n| EvalOutcome::Value(Value::Int(n))),
+            _ => Err(KernelError::TypeMismatch { prim: Prim::Count }.into()),
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch { prim: Prim::Count }.into());
-        };
-        if self.families.is_unbounded(fid) {
-            return Err(KernelError::UnboundedFamily("count").into());
-        }
-        let map = self.materialize_family_id(fid)?;
-        let n = i64::try_from(map.len()).unwrap_or(i64::MAX);
-        Ok(EvalOutcome::Value(Value::Int(Int::from(n))))
     }
 
     fn eval_prim_union(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
@@ -153,13 +172,31 @@ impl EvalSession<'_, '_> {
         if fam_val.is_atom() {
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch { prim: Prim::First }.into());
-        };
-        let mut cursor = self.open_cursor(fid)?;
-        match self.next_cursor_item(&mut cursor)? {
-            Some((_, v)) => Ok(EvalOutcome::Value(v)),
-            None => Ok(EvalOutcome::Value(Value::atom(self.atoms.none))),
+        match fam_val {
+            Value::Family(entries) => Ok(EvalOutcome::Value(
+                canonical_first_entry(entries, self.interner)
+                    .map_or_else(|| Value::atom(self.atoms.none), |(_, v)| v.clone()),
+            )),
+            Value::Range(r) => Ok(EvalOutcome::Value(
+                r.nth(0)
+                    .map_or_else(|| Value::atom(self.atoms.none), Value::Int),
+            )),
+            Value::Lazy(fid) => {
+                if let Some(LazyFamilyNode::PMap { root }) = self.families.get(*fid) {
+                    let Some((k, v)) = self.families.pmaps.first(*root) else {
+                        return Ok(EvalOutcome::Value(Value::atom(self.atoms.none)));
+                    };
+                    if self.interner.is_none() || value_variant_rank(k) < 7 {
+                        return Ok(EvalOutcome::Value(v.clone()));
+                    }
+                }
+                let mut cursor = self.open_cursor(*fid)?;
+                match self.next_cursor_item(&mut cursor)? {
+                    Some((_, v)) => Ok(EvalOutcome::Value(v)),
+                    None => Ok(EvalOutcome::Value(Value::atom(self.atoms.none))),
+                }
+            }
+            _ => Err(KernelError::TypeMismatch { prim: Prim::First }.into()),
         }
     }
 
@@ -170,28 +207,23 @@ impl EvalSession<'_, '_> {
         if fam_val.is_atom() {
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
-        if let Value::Range(r) = fam_val {
-            if r.is_unbounded() {
-                return Err(KernelError::UnboundedFamily("last").into());
+        match fam_val {
+            Value::Family(entries) => Ok(EvalOutcome::Value(
+                canonical_last_entry(entries, self.interner)
+                    .map_or_else(|| Value::atom(self.atoms.none), |(_, v)| v.clone()),
+            )),
+            Value::Range(r) => {
+                if r.is_unbounded() {
+                    return Err(KernelError::UnboundedFamily("last").into());
+                }
+                Ok(EvalOutcome::Value(
+                    r.last()
+                        .map_or_else(|| Value::atom(self.atoms.none), Value::Int),
+                ))
             }
-            return Ok(EvalOutcome::Value(
-                r.last()
-                    .map(Value::Int)
-                    .unwrap_or_else(|| Value::atom(self.atoms.none)),
-            ));
+            Value::Lazy(fid) => self.last_family_value(*fid).map(EvalOutcome::Value),
+            _ => Err(KernelError::TypeMismatch { prim: Prim::Last }.into()),
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch { prim: Prim::Last }.into());
-        };
-        if self.families.is_unbounded(fid) {
-            return Err(KernelError::UnboundedFamily("last").into());
-        }
-        let map = self.materialize_family_id(fid)?;
-        Ok(EvalOutcome::Value(
-            map.into_values()
-                .next_back()
-                .unwrap_or_else(|| Value::atom(self.atoms.none)),
-        ))
     }
 
     fn eval_prim_take(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
@@ -378,54 +410,25 @@ impl EvalSession<'_, '_> {
             }
             .into());
         };
-        let map = self.materialize_family_id(fid)?;
+        if self.families.is_unbounded(fid) {
+            return Err(KernelError::UnboundedFamily("orderedValues").into());
+        }
+        let mut cursor = self.open_cursor(fid)?;
         let mut out = BTreeMap::new();
-        for (rank, val) in map.into_values().enumerate() {
-            let r = i64::try_from(rank).unwrap_or(i64::MAX);
-            out.insert(Value::Int(Int::from(r)), val);
+        let mut rank: i64 = 0;
+        while let Some((_, val)) = self.next_cursor_item(&mut cursor)? {
+            let mv = self.materialize_value(val)?;
+            out.insert(Value::Int(Int::from(rank)), mv);
+            rank = rank.saturating_add(1);
         }
-        Ok(EvalOutcome::Value(Value::Family(out)))
-    }
-
-    fn eval_prim_group(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
-        let [fam_val, key_fn] = args.as_slice() else {
-            return Err(KernelError::TypeMismatch { prim: Prim::Group }.into());
-        };
-        if fam_val.is_atom() || key_fn.is_atom() {
-            return propagate_two_atoms(
-                Prim::Group,
-                fam_val,
-                key_fn,
-                fam_val.is_family_like() || matches!(fam_val, Value::Tuple(_)),
-                matches!(key_fn, Value::Closure(_)),
-                self.atoms,
-            );
-        }
-        let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
-        let two_arg = matches!(key_fn, Value::Closure(cl) if cl.params.len() == 2);
-        let mut groups: BTreeMap<Value, BTreeMap<Value, Value>> = BTreeMap::new();
-        for (k, v) in map {
-            let call_args = if two_arg {
-                vec![k.clone(), v.clone()]
-            } else {
-                vec![v.clone()]
-            };
-            let gk = match self.apply_value_call(key_fn.clone(), call_args)? {
-                EvalOutcome::Value(gv) => gv,
-                dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
-            };
-            groups.entry(gk).or_default().insert(k, v);
-        }
-        let out = groups
-            .into_iter()
-            .map(|(gk, inner)| (gk, Value::Family(inner)))
-            .collect();
         Ok(EvalOutcome::Value(Value::Family(out)))
     }
 
     fn eval_prim_sum(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
-        let [fam_val] = args.as_slice() else {
-            return Err(KernelError::TypeMismatch { prim: Prim::Sum }.into());
+        let (fam_val, identity) = match args.as_slice() {
+            [fam] => (fam, None),
+            [fam, id] => (fam, Some(id.clone())),
+            _ => return Err(KernelError::TypeMismatch { prim: Prim::Sum }.into()),
         };
         if fam_val.is_atom() {
             return Ok(EvalOutcome::Value(fam_val.clone()));
@@ -433,32 +436,11 @@ impl EvalSession<'_, '_> {
         let res = self.eval_fold_value(
             fam_val.clone(),
             FoldOpEval::Prim(Prim::Add),
-            None,
+            identity,
             1,
             FoldPolicy::Default,
         )?;
         Ok(EvalOutcome::Value(res))
-    }
-
-    fn eval_prim_refine(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
-        let [val, pred] = args.as_slice() else {
-            return Err(KernelError::TypeMismatch { prim: Prim::Refine }.into());
-        };
-        if val.is_atom() {
-            return Ok(EvalOutcome::Value(val.clone()));
-        }
-        if pred.is_atom() {
-            return Ok(EvalOutcome::Value(pred.clone()));
-        }
-        match self.apply_value_call(pred.clone(), vec![val.clone()])? {
-            EvalOutcome::Value(Value::Bool(true)) => Ok(EvalOutcome::Value(val.clone())),
-            EvalOutcome::Value(Value::Bool(false)) => {
-                Ok(EvalOutcome::Value(Value::atom(self.atoms.invalid)))
-            }
-            EvalOutcome::Value(a) if a.is_atom() => Ok(EvalOutcome::Value(a)),
-            EvalOutcome::Value(_) => Err(KernelError::TypeMismatch { prim: Prim::Refine }.into()),
-            dep @ EvalOutcome::UndefinedDep { .. } => Ok(dep),
-        }
     }
 }
 
@@ -468,7 +450,7 @@ fn int_to_nonneg_usize(n: &Int, prim: Prim) -> Result<usize, KernelError> {
         .ok_or(KernelError::TypeMismatch { prim })
 }
 
-fn propagate_two_atoms(
+pub(crate) fn propagate_two_atoms(
     prim: Prim,
     lhs: &Value,
     rhs: &Value,

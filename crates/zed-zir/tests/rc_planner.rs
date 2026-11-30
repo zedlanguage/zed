@@ -322,8 +322,7 @@ fn interprocedural_borrow_inference_mutual_recursion_and_alias_safe_call() -> Te
     b.set_region_results(r_c, &[o_fwd[0], o_al[0]])?;
 
     let m = b.finish();
-    let live = analyze_liveness(&m)?;
-    let borrows = infer_borrows(&m, &live)?;
+    let borrows = infer_borrows(&m)?;
     assert_eq!(borrows.func_params(fid_len), &[OwnershipMode::Borrowed]);
     assert_eq!(borrows.func_params(fid_store), &[OwnershipMode::Owned]);
     assert_eq!(borrows.func_params(fid_fwd), &[OwnershipMode::Owned]);
@@ -414,5 +413,81 @@ fn handles_out_of_order_region_nodes_and_direct_outer_capture() -> TestRes {
         Some(&[RcOp::Drop(s_local)][..])
     );
     assert_eq!(plan.alias(s_local), AliasClass::Shared);
+    Ok(())
+}
+
+#[test]
+fn reuse_pool_exact_size_class_fallback_lazy_delete_and_retain() -> TestRes {
+    let mut interner = Interner::new();
+    let f_main = interner.intern("reuse_pool_edges");
+    let tag_err = interner.intern("err");
+    let syn = Span::synthetic();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let tup1_f = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Str]));
+    let atom_f = EdgeFact::typed(ZirType::Atom(None));
+
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, ps) = b.begin_function(f_main, &[ParamSpec::new(str_f.clone())], true, syn)?;
+    b.set_entry(fid);
+
+    // Allocate all three Unique Tuple(1)s first while all are still live, then drop
+    // all three via TupleGet(0) so all three accumulate simultaneously in WordSeq(1).
+    let (_, s0) = b.emit_const(r0, ConstVal::Str("s0".to_owned()), str_f.clone(), syn)?;
+    let (_, s1) = b.emit_const(r0, ConstVal::Str("s1".to_owned()), str_f.clone(), syn)?;
+    let (_, s2) = b.emit_const(r0, ConstVal::Str("s2".to_owned()), str_f.clone(), syn)?;
+    let (_, s_b) = b.emit_const(r0, ConstVal::Str("sb".to_owned()), str_f.clone(), syn)?;
+    let (_, t0) = b.emit_prim(r0, PrimOp::TupleMake, &[s0], tup1_f.clone(), syn)?;
+    let (_, t1) = b.emit_prim(r0, PrimOp::TupleMake, &[s1], tup1_f.clone(), syn)?;
+    let (_, t2) = b.emit_prim(r0, PrimOp::TupleMake, &[s2], tup1_f.clone(), syn)?;
+    let (_, _g0) = b.emit_prim(r0, PrimOp::TupleGet(0), &[t0], str_f.clone(), syn)?;
+    let (_, _g1) = b.emit_prim(r0, PrimOp::TupleGet(0), &[t1], str_f.clone(), syn)?;
+    let (_, _g2) = b.emit_prim(r0, PrimOp::TupleGet(0), &[t2], str_f, syn)?;
+
+    // Two AtomWrap(1)s miss by_exact[AtomPayload] and fall back to by_class[WordSeq(1)],
+    // reusing t2 then t1 (LIFO) and marking both lazily deleted in by_exact[Tuple(1)].
+    let (n_wrap1, w1) = b.emit_prim(r0, PrimOp::AtomWrap(tag_err), &[s_b], atom_f.clone(), syn)?;
+    let (n_wrap2, w2) = b.emit_prim(r0, PrimOp::AtomWrap(tag_err), &[w1], atom_f, syn)?;
+    // TupleMake(1) hits by_exact[Tuple(1)], skips lazily-deleted t2 & t1 in O(1) amortized,
+    // and reuses t0!
+    let (n_tup_out, t_out) = b.emit_prim(r0, PrimOp::TupleMake, &[ps[0]], tup1_f, syn)?;
+    let (_, pair_out) = b.emit_prim(
+        r0,
+        PrimOp::TupleMake,
+        &[w2, t_out],
+        EdgeFact::typed(ZirType::Tuple(vec![ZirType::Atom(None), ZirType::Unknown])),
+        syn,
+    )?;
+    b.set_region_results(r0, &[pair_out])?;
+
+    let m = b.finish();
+    let plan = plan_module_rc(&m)?;
+    verify_rc_balance(&m, &plan)?;
+    assert_eq!(
+        plan.node(n_wrap1).map(|n| &n.pre[..]),
+        Some(
+            &[RcOp::TryReuse {
+                from: t2,
+                target_node: n_wrap1,
+            }][..]
+        )
+    );
+    assert_eq!(
+        plan.node(n_wrap2).map(|n| &n.pre[..]),
+        Some(
+            &[RcOp::TryReuse {
+                from: t1,
+                target_node: n_wrap2,
+            }][..]
+        )
+    );
+    assert_eq!(
+        plan.node(n_tup_out).map(|n| &n.pre[..]),
+        Some(
+            &[RcOp::TryReuse {
+                from: t0,
+                target_node: n_tup_out,
+            }][..]
+        )
+    );
     Ok(())
 }

@@ -159,35 +159,121 @@ impl Scanner<'_> {
         let start = self.pos;
         let triple = self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"');
         self.pos += if triple { 3 } else { 1 };
+        let mut stack = vec![StringFrame {
+            triple,
+            brace_depth: 0,
+        }];
+        let mut single_line_depth = usize::from(!triple);
+
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if triple {
-                if b == b'"' && self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"') {
-                    self.pos += 3;
+            let allow_newline = single_line_depth == 0;
+            let in_hole = stack.last().is_some_and(|f| f.brace_depth > 0);
+            let done = if in_hole {
+                self.step_string_hole(&mut stack, &mut single_line_depth, allow_newline)
+            } else {
+                self.step_string_text(&mut stack, &mut single_line_depth, allow_newline)
+            };
+            match done {
+                StringStep::Continue => {}
+                StringStep::Complete => {
                     self.push_tok(start, self.pos, TokenKind::StringLit);
                     return;
                 }
-            } else {
-                if b == b'"' {
-                    self.pos += 1;
-                    self.push_tok(start, self.pos, TokenKind::StringLit);
-                    return;
-                }
-                if b == b'\n' {
-                    break;
-                }
-            }
-            if b == b'\\' {
-                self.scan_escape();
-            } else if b == b'$' && self.peek(1) == Some(b'{') {
-                self.scan_interpolation_hole(triple);
-            } else {
-                self.advance_text_char();
+                StringStep::Unterminated => break,
             }
         }
         self.errors.push(SyntaxError::UnterminatedString {
             span: self.span(start, self.pos),
         });
+    }
+
+    fn step_string_text(
+        &mut self,
+        stack: &mut Vec<StringFrame>,
+        single_line_depth: &mut usize,
+        allow_newline: bool,
+    ) -> StringStep {
+        let b = self.bytes[self.pos];
+        let triple = stack.last().is_some_and(|f| f.triple);
+        if triple {
+            if b == b'"' && self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"') {
+                self.pos += 3;
+                stack.pop();
+                return if stack.is_empty() {
+                    StringStep::Complete
+                } else {
+                    StringStep::Continue
+                };
+            }
+        } else if b == b'"' {
+            self.pos += 1;
+            stack.pop();
+            *single_line_depth -= 1;
+            return if stack.is_empty() {
+                StringStep::Complete
+            } else {
+                StringStep::Continue
+            };
+        }
+        if !allow_newline && matches!(b, b'\n' | b'\r') {
+            return StringStep::Unterminated;
+        }
+        if b == b'\\' {
+            self.scan_escape();
+        } else if b == b'$' && self.peek(1) == Some(b'{') {
+            self.pos += 2;
+            if let Some(frame) = stack.last_mut() {
+                frame.brace_depth = 1;
+            }
+        } else {
+            self.advance_text_char();
+        }
+        StringStep::Continue
+    }
+
+    fn step_string_hole(
+        &mut self,
+        stack: &mut Vec<StringFrame>,
+        single_line_depth: &mut usize,
+        allow_newline: bool,
+    ) -> StringStep {
+        let b = self.bytes[self.pos];
+        if !allow_newline && matches!(b, b'\n' | b'\r') {
+            return StringStep::Unterminated;
+        }
+        match b {
+            b'{' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.brace_depth += 1;
+                }
+                self.pos += 1;
+            }
+            b'}' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.brace_depth -= 1;
+                }
+                self.pos += 1;
+            }
+            b'"' => {
+                let inner_triple = self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"');
+                self.pos += if inner_triple { 3 } else { 1 };
+                if !inner_triple {
+                    *single_line_depth += 1;
+                }
+                stack.push(StringFrame {
+                    triple: inner_triple,
+                    brace_depth: 0,
+                });
+            }
+            b'/' if self.peek(1) == Some(b'/') => self.scan_line_comment(),
+            b'/' if self.peek(1) == Some(b'*') => {
+                if !self.scan_block_comment_bounded(allow_newline) && !allow_newline {
+                    return StringStep::Unterminated;
+                }
+            }
+            _ => self.advance_text_char(),
+        }
+        StringStep::Continue
     }
 
     fn scan_escape(&mut self) {
@@ -229,64 +315,25 @@ impl Scanner<'_> {
             }
             return;
         }
-        self.advance_text_char();
+        if !matches!(next, b'\n' | b'\r') {
+            self.advance_text_char();
+        }
         self.errors.push(SyntaxError::InvalidEscape {
             reason: "unknown escape sequence",
             span: self.span(esc_start, self.pos),
         });
     }
+}
 
-    fn scan_interpolation_hole(&mut self, allow_newline: bool) {
-        self.pos += 2;
-        let mut depth = 1usize;
-        while self.pos < self.bytes.len() && depth > 0 {
-            let b = self.bytes[self.pos];
-            if !allow_newline && b == b'\n' {
-                break;
-            }
-            match b {
-                b'{' => {
-                    depth += 1;
-                    self.pos += 1;
-                }
-                b'}' => {
-                    depth -= 1;
-                    self.pos += 1;
-                }
-                b'"' => self.skip_nested_string(allow_newline),
-                b'/' if self.peek(1) == Some(b'/') => self.scan_line_comment(),
-                b'/' if self.peek(1) == Some(b'*') => self.scan_block_comment(),
-                _ => self.advance_text_char(),
-            }
-        }
-    }
+struct StringFrame {
+    triple: bool,
+    brace_depth: usize,
+}
 
-    fn skip_nested_string(&mut self, allow_newline: bool) {
-        let triple = self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"');
-        self.pos += if triple { 3 } else { 1 };
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if triple {
-                if b == b'"' && self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"') {
-                    self.pos += 3;
-                    return;
-                }
-            } else if b == b'"' {
-                self.pos += 1;
-                return;
-            } else if !allow_newline && b == b'\n' {
-                return;
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                if self.pos < self.bytes.len() {
-                    self.advance_text_char();
-                }
-            } else {
-                self.advance_text_char();
-            }
-        }
-    }
+enum StringStep {
+    Continue,
+    Complete,
+    Unterminated,
 }
 
 fn has_bad_underscores(body: &str) -> bool {

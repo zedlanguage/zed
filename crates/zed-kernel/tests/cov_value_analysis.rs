@@ -358,7 +358,9 @@ fn value_ranges_surface_eq_and_surface_order_all_variants() {
         &Value::Lazy(FamilyId(0)),
         &Value::Lazy(FamilyId(0))
     ));
-    assert!(surface_eq(&c1, &c1));
+    assert_eq!(zed_kernel::try_surface_eq(&c1, &c1), None);
+    assert_eq!(zed_kernel::try_surface_eq(&c1, &c2), None);
+    assert!(!surface_eq(&c1, &c1));
     assert!(!surface_eq(&c1, &c2));
     assert!(surface_eq(&r1, &r1));
     assert!(!surface_eq(&r1, &r2));

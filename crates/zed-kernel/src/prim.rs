@@ -7,7 +7,8 @@ use zed_num::{CanonF64, DEFAULT_POW_MAX_BITS, Int, NumError, Rat, float_pow_int}
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::term::Prim;
 use crate::value::{
-    SurfaceOrdering, Value, ieee_order, merge_failure_atoms, surface_eq, surface_max, surface_min,
+    SurfaceOrdering, Value, ieee_order, merge_failure_atoms, surface_max, surface_min,
+    try_surface_eq,
 };
 
 /// Homogeneous value carrier recognized by built-in binary primitives and folds.
@@ -101,11 +102,17 @@ pub fn eval_prim_scalar(
 ) -> Result<Value, KernelError> {
     match prim {
         Prim::Eq => match args {
-            [a, b] => Ok(Value::Bool(surface_eq(a, b))),
+            [a, b] => {
+                let eq = try_surface_eq(a, b).ok_or(KernelError::TypeMismatch { prim })?;
+                Ok(Value::Bool(eq))
+            }
             _ => Err(KernelError::TypeMismatch { prim }),
         },
         Prim::Ne => match args {
-            [a, b] => Ok(Value::Bool(!surface_eq(a, b))),
+            [a, b] => {
+                let eq = try_surface_eq(a, b).ok_or(KernelError::TypeMismatch { prim })?;
+                Ok(Value::Bool(!eq))
+            }
             _ => Err(KernelError::TypeMismatch { prim }),
         },
         Prim::IsAtom => match args {
@@ -212,7 +219,7 @@ fn eval_arith_prim(
         (Prim::Mul, Value::F64(a), Value::F64(b)) => {
             Ok(Value::F64(CanonF64::new(a.get() * b.get())))
         }
-        (Prim::Div, Value::Int(a), Value::Int(b)) => match a.div_floor(b) {
+        (Prim::Div, Value::Int(a), Value::Int(b)) => match a.div_euclid(b) {
             Ok(q) => Ok(Value::Int(q)),
             Err(_) => Ok(Value::atom(atoms.div_by_zero)),
         },

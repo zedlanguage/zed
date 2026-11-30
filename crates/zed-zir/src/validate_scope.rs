@@ -63,24 +63,14 @@ pub(crate) fn build_region_dominators(
         let regions = cycle.into_iter().map(|n| RegionId(n.0)).collect();
         return Err(ZirError::RegionCycle { regions });
     }
-
-    let mut gb_full = DiGraphBuilder::with_nodes(r_count + 1);
-    for u in graph.nodes() {
-        for &v in graph.successors(u) {
-            gb_full.add_edge(u, v);
-        }
-    }
     for (rid, _) in module.regions.iter_enumerated() {
         if !owned.contains(rid.index()) {
-            gb_full.add_edge(root_id, DsNodeId(rid.0));
-            root_regions.push(rid);
+            return Err(ZirError::OrphanRegion { region: rid });
         }
     }
-    let full_graph = gb_full.build();
-    let dom =
-        Dominators::compute(&full_graph, root_id).map_err(|_| ZirError::CapacityOverflow {
-            what: "region dominators",
-        })?;
+    let dom = Dominators::compute(&graph, root_id).map_err(|_| ZirError::CapacityOverflow {
+        what: "region dominators",
+    })?;
     Ok((dom, root_regions))
 }
 

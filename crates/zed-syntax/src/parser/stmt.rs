@@ -1,6 +1,6 @@
 //! Block statement parsing, binding/push helpers, and `O(1)`-bracket lookahead.
 
-use crate::ast::{BindTarget, Expr, ExprId, PushTarget, Stmt, TypeId};
+use crate::ast::{BindTarget, Expr, ExprId, PushTarget, Stmt, TestCase, TypeId};
 use crate::parser::Parser;
 use crate::parser::expr::BlockItem;
 use crate::token::{Keyword, TokenKind};
@@ -258,5 +258,41 @@ impl Parser<'_> {
             }
         }
         false
+    }
+
+    pub(crate) fn parse_test_table(&mut self) -> Vec<TestCase> {
+        self.bump(); // `test`
+        let Some(open_tok) = self.expect(TokenKind::LBrace) else {
+            return Vec::new();
+        };
+        let open_brace = open_tok.span;
+        let mut cases = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let err_before = self.errors.len();
+            let c_start = self.current().span;
+            let input = self.parse_expr12(false);
+            if self.eat(TokenKind::Arrow).is_none() {
+                if self.errors.len() == err_before {
+                    let found = self.current();
+                    self.error_unexpected("`->`", found);
+                }
+                if !self.sync_to_delim_item(TokenKind::RBrace) {
+                    break;
+                }
+                continue;
+            }
+            let expected = self.parse_expr12(false);
+            let span = c_start.merge(self.prev_span());
+            cases.push(TestCase {
+                input,
+                expected,
+                span,
+            });
+            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
+                break;
+            }
+        }
+        self.expect_close("{", open_brace, TokenKind::RBrace);
+        cases
     }
 }

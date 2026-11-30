@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use zed_ds::DenseMap;
+use zed_ds::{DenseMap, Id};
 
 use crate::facts::{AliasClass, ZirType};
 use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
@@ -241,12 +241,124 @@ const fn is_reuse_barrier(kind: NodeKind) -> bool {
     )
 }
 
+/// Reusable `O(V + E)` Perceus candidate pool with exact-layout and size-class
+/// LIFO stacks, lazy deletion, and `O(1)` input-overlap stamping.
+pub(crate) struct ReusePool {
+    candidates: Vec<Option<ReuseCandidate>>,
+    by_exact: BTreeMap<ReuseLayout, Vec<u32>>,
+    by_class: BTreeMap<ReuseSizeClass, Vec<u32>>,
+    skipped: Vec<u32>,
+    input_stamp: Vec<u32>,
+    cur_stamp: u32,
+}
+
+impl ReusePool {
+    pub(crate) fn new(value_count: usize) -> Self {
+        Self {
+            candidates: Vec::new(),
+            by_exact: BTreeMap::new(),
+            by_class: BTreeMap::new(),
+            skipped: Vec::new(),
+            input_stamp: vec![0u32; value_count],
+            cur_stamp: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.candidates.clear();
+        self.by_exact.clear();
+        self.by_class.clear();
+        self.skipped.clear();
+    }
+
+    fn push(&mut self, cand: ReuseCandidate) {
+        let Ok(id) = u32::try_from(self.candidates.len()) else {
+            return;
+        };
+        self.candidates.push(Some(cand));
+        self.by_exact.entry(cand.layout).or_default().push(id);
+        self.by_class
+            .entry(cand.layout.size_class())
+            .or_default()
+            .push(id);
+    }
+
+    fn stamp_inputs(&mut self, inputs: &[ValueId]) -> u32 {
+        if self.cur_stamp == u32::MAX {
+            self.input_stamp.fill(0);
+            self.cur_stamp = 1;
+        } else {
+            self.cur_stamp += 1;
+        }
+        let stamp = self.cur_stamp;
+        for &inp in inputs {
+            if let Some(slot) = self.input_stamp.get_mut(inp.index()) {
+                *slot = stamp;
+            }
+        }
+        stamp
+    }
+
+    fn take(&mut self, target_layout: ReuseLayout, inputs: &[ValueId]) -> Option<ReuseCandidate> {
+        let stamp = self.stamp_inputs(inputs);
+        if let Some(stack) = self.by_exact.get_mut(&target_layout)
+            && let Some(cand) = pop_non_input(
+                stack,
+                &mut self.candidates,
+                &self.input_stamp,
+                stamp,
+                &mut self.skipped,
+            )
+        {
+            return Some(cand);
+        }
+        let stack = self.by_class.get_mut(&target_layout.size_class())?;
+        pop_non_input(
+            stack,
+            &mut self.candidates,
+            &self.input_stamp,
+            stamp,
+            &mut self.skipped,
+        )
+    }
+}
+
+fn pop_non_input(
+    stack: &mut Vec<u32>,
+    candidates: &mut [Option<ReuseCandidate>],
+    input_stamp: &[u32],
+    stamp: u32,
+    skipped: &mut Vec<u32>,
+) -> Option<ReuseCandidate> {
+    skipped.clear();
+    let mut chosen = None;
+    while let Some(id) = stack.pop() {
+        let Some(slot) = candidates.get_mut(id as usize) else {
+            continue;
+        };
+        let Some(cand) = *slot else {
+            continue;
+        };
+        if input_stamp.get(cand.from.index()).copied() == Some(stamp) {
+            skipped.push(id);
+            continue;
+        }
+        *slot = None;
+        chosen = Some(cand);
+        break;
+    }
+    while let Some(id) = skipped.pop() {
+        stack.push(id);
+    }
+    chosen
+}
+
 /// Pairs eligible last-use [`RcOp::Drop`]s in `region` with subsequent
 /// layout-compatible allocations into [`RcOp::TryReuse`], compacting consumed
-/// drops from `entry_ops` and `post_ops`.
+/// drops from `entry_ops` and `post_ops` in `O(V + E)` amortized time.
 #[expect(
     clippy::too_many_arguments,
-    reason = "reuse pass updates entry_ops and per-node pre/post buffers using layout and alias tables"
+    reason = "reuse pass updates entry_ops and per-node pre/post buffers using shared pool, layout, and alias tables"
 )]
 pub(crate) fn pair_region_reuse(
     module: &ZirModule,
@@ -254,17 +366,18 @@ pub(crate) fn pair_region_reuse(
     node_order: &[NodeId],
     layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     aliases: &DenseMap<ValueId, AliasClass>,
+    pool: &mut ReusePool,
     entry_ops: &mut Vec<RcOp>,
     pre_ops: &mut DenseMap<NodeId, Vec<RcOp>>,
     post_ops: &mut DenseMap<NodeId, Vec<RcOp>>,
 ) {
-    let mut pool: BTreeMap<ReuseSizeClass, Vec<ReuseCandidate>> = BTreeMap::new();
+    pool.clear();
     let mut removed_entry: Vec<usize> = Vec::new();
     let mut removed_post: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
 
     for (idx, &op) in entry_ops.iter().enumerate() {
         if let RcOp::Drop(v) = op {
-            push_candidate(v, DropSource::Entry(idx), layouts, aliases, &mut pool);
+            push_candidate(v, DropSource::Entry(idx), layouts, aliases, pool);
         }
     }
 
@@ -277,7 +390,7 @@ pub(crate) fn pair_region_reuse(
                 .node_outputs(nid)
                 .and_then(|outs| outs.first())
                 .is_some_and(|&out| value_needs_rc(module, out))
-            && let Some(cand) = take_matching_candidate(module, nid, target_layout, &mut pool)
+            && let Some(cand) = pool.take(target_layout, module.node_inputs(nid).unwrap_or(&[]))
         {
             if let Some(pre) = pre_ops.get_mut(nid) {
                 pre.push(RcOp::TryReuse {
@@ -304,7 +417,7 @@ pub(crate) fn pair_region_reuse(
             .enumerate()
         {
             if let RcOp::Drop(v) = op {
-                push_candidate(v, DropSource::Post(nid, idx), layouts, aliases, &mut pool);
+                push_candidate(v, DropSource::Post(nid, idx), layouts, aliases, pool);
             }
         }
     }
@@ -322,7 +435,7 @@ fn push_candidate(
     source: DropSource,
     layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     aliases: &DenseMap<ValueId, AliasClass>,
-    pool: &mut BTreeMap<ReuseSizeClass, Vec<ReuseCandidate>>,
+    pool: &mut ReusePool,
 ) {
     let alias = aliases.get(v).copied().unwrap_or(AliasClass::Unknown);
     if matches!(alias, AliasClass::Shared | AliasClass::Borrowed) {
@@ -331,33 +444,30 @@ fn push_candidate(
     let Some(layout) = layouts.get(v).copied().flatten() else {
         return;
     };
-    pool.entry(layout.size_class())
-        .or_default()
-        .push(ReuseCandidate {
-            from: v,
-            layout,
-            source,
-        });
-}
-
-fn take_matching_candidate(
-    module: &ZirModule,
-    target_node: NodeId,
-    target_layout: ReuseLayout,
-    pool: &mut BTreeMap<ReuseSizeClass, Vec<ReuseCandidate>>,
-) -> Option<ReuseCandidate> {
-    let inputs = module.node_inputs(target_node).unwrap_or(&[]);
-    let bucket = pool.get_mut(&target_layout.size_class())?;
-    let exact_pos = bucket
-        .iter()
-        .rposition(|c| c.layout == target_layout && !inputs.contains(&c.from));
-    let chosen = exact_pos.or_else(|| bucket.iter().rposition(|c| !inputs.contains(&c.from)))?;
-    Some(bucket.remove(chosen))
+    pool.push(ReuseCandidate {
+        from: v,
+        layout,
+        source,
+    });
 }
 
 fn remove_indices(ops: &mut Vec<RcOp>, indices: &mut [usize]) {
-    indices.sort_unstable();
-    for &idx in indices.iter().rev() {
-        ops.remove(idx);
+    if indices.is_empty() {
+        return;
     }
+    indices.sort_unstable();
+    let mut rem = 0usize;
+    let mut cur = 0usize;
+    ops.retain(|_| {
+        while rem < indices.len() && indices[rem] < cur {
+            rem += 1;
+        }
+        let drop_this = rem < indices.len() && indices[rem] == cur;
+        cur += 1;
+        !drop_this
+    });
 }
+
+#[cfg(test)]
+#[path = "rc_reuse_tests.rs"]
+mod tests;

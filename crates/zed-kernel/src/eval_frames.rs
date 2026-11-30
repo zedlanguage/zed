@@ -84,6 +84,10 @@ pub(crate) enum Frame {
     FieldAccess {
         field: SymId,
     },
+    VarIndex {
+        prim: Prim,
+        var: SymId,
+    },
     RangeStart {
         end: Option<TermId>,
         inclusive: bool,
@@ -369,6 +373,7 @@ impl EvalSession<'_, '_> {
             self.env = callee_env;
         } else {
             let saved = std::mem::replace(&mut self.env, callee_env);
+            self.active_cap_fids.push(None);
             frames.push(Frame::RestoreEnv(saved));
         }
         Ok(FrameResult::Next(StepTarget::Eval(closure.body)))
@@ -397,7 +402,9 @@ impl EvalSession<'_, '_> {
             callee_env.insert(param, arg);
         }
         let saved = std::mem::replace(&mut self.env, callee_env);
+        self.active_cap_fids.push(None);
         let outcome = self.eval_term_internal(closure.body);
+        self.active_cap_fids.pop();
         self.env = saved;
         outcome
     }

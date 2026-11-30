@@ -1,13 +1,14 @@
 //! Deterministic fixpoint evaluation (`fix`): monotone lattice ascent and
 //! definedness partial-map fixpoints under `Pull`, `Rounds`, and `Chaotic`
-//! schedules with transactional port buffering.
+//! schedules with transactional port & cache rollback (`S2-02`) and single-pass
+//! multi-dependency discovery (`S2-24`/`S2-38`).
 //!
-//! All three definedness schedules use reverse-dependency waiter wakeups and
-//! zero-copy round staging (`O((V + E) log V)`), roll back uncommitted `#all`
-//! and `log` port pushes on `Stop::Undefined`, and commit completed entries'
-//! port pushes in canonical key order so values and port traces are bit-identical
-//! across schedules.
+//! All three definedness schedules use multi-dependency discovery, waiter-count
+//! wakeups (`O((V + E) log V)`), transactional rollback of port pushes and
+//! memoized caches on `UndefinedDep`, and canonical key-order port commits so
+//! values and port traces are bit-identical across schedules and interners.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
 use zed_hash::{FastHashMap, FastHashSet, SplitMix64};
@@ -16,10 +17,12 @@ use zed_intern::SymId;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::LazyFamilyNode;
+use crate::fix_tx::{AttemptResult, CacheUndo, FixDiscovery, restore_env_binding};
 use crate::keypath::{KeyPath, OriginKind};
 use crate::port::{BufferedPush, PureRegionCtx, PureRegionKind};
 use crate::term::TermId;
 use crate::value::{FamilyId, Value};
+use crate::value_ord::canonical_value_cmp;
 
 /// Evaluation schedule for definedness `fix` regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,14 +38,81 @@ pub enum FixSchedule {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct DefinednessSpec {
     self_var: SymId,
     key_var: SymId,
     domain: Option<FamilyId>,
     step: TermId,
-    captures: BTreeMap<SymId, Value>,
     schedule: FixSchedule,
+}
+
+enum PullStep {
+    Try(Value),
+    Retry(Value),
+}
+
+struct WaiterGraph {
+    cone: FastHashSet<Value>,
+    waiters: FastHashMap<Value, Vec<Value>>,
+    remaining: FastHashMap<Value, usize>,
+    in_ready: FastHashSet<Value>,
+}
+
+impl WaiterGraph {
+    fn new(target: Value) -> (Self, Vec<Value>) {
+        let mut cone = FastHashSet::default();
+        let mut in_ready = FastHashSet::default();
+        cone.insert(target.clone());
+        in_ready.insert(target.clone());
+        (
+            Self {
+                cone,
+                waiters: FastHashMap::default(),
+                remaining: FastHashMap::default(),
+                in_ready,
+            },
+            vec![target],
+        )
+    }
+
+    fn register_deferred(&mut self, key: Value, undef: Vec<Value>, ready: &mut Vec<Value>) {
+        let mut uniq = Vec::with_capacity(undef.len());
+        let mut seen = FastHashSet::default();
+        for d in undef {
+            if seen.insert(d.clone()) {
+                uniq.push(d);
+            }
+        }
+        self.remaining.insert(key.clone(), uniq.len());
+        for dep in uniq {
+            self.waiters
+                .entry(dep.clone())
+                .or_default()
+                .push(key.clone());
+            if self.cone.insert(dep.clone()) && self.in_ready.insert(dep.clone()) {
+                ready.push(dep);
+            }
+        }
+    }
+
+    fn mark_defined(&mut self, key: &Value, ready: &mut Vec<Value>) {
+        self.cone.remove(key);
+        self.remaining.remove(key);
+        if let Some(woken) = self.waiters.remove(key) {
+            for waiter in woken {
+                if let Some(rem) = self.remaining.get_mut(&waiter) {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0
+                        && self.cone.contains(&waiter)
+                        && self.in_ready.insert(waiter.clone())
+                    {
+                        ready.push(waiter);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl EvalSession<'_, '_> {
@@ -85,6 +155,17 @@ impl EvalSession<'_, '_> {
         }
     }
 
+    pub(crate) fn cmp_keys(&self, a: &Value, b: &Value) -> Ordering {
+        match self.interner {
+            Some(interner) => canonical_value_cmp(a, b, interner),
+            None => a.cmp(b),
+        }
+    }
+
+    fn sort_keys(&self, keys: &mut [Value]) {
+        keys.sort_by(|a, b| self.cmp_keys(a, b));
+    }
+
     /// Resolves `target_key` in a definedness `fix` family using its configured
     /// schedule (`Pull`, `Rounds`, or `Chaotic`), returning either the defined
     /// value, `#outOfBounds`/`#notFound` when outside `domain`, or
@@ -94,12 +175,15 @@ impl EvalSession<'_, '_> {
         fix_id: FamilyId,
         target_key: &Value,
     ) -> Result<Value, EvalBreak> {
-        let spec = self.read_definedness_spec(fix_id)?;
-
-        // Fast path: already defined.
+        // Fast path BEFORE reading spec or cloning anything (`S2-37`).
         if let Some(val) = self.lookup_defined_entry(fix_id, target_key) {
             return Ok(val);
         }
+        // Defense-in-depth active-fix guard (`S2-01`).
+        if self.is_fix_active(fix_id) {
+            return self.lookup_active_fix_value(fix_id, target_key);
+        }
+        let spec = self.read_definedness_spec(fix_id)?;
 
         // Domain membership check before entering the demanded cone.
         if let Some(dom_id) = spec.domain
@@ -108,18 +192,16 @@ impl EvalSession<'_, '_> {
             return Ok(self.miss_atom_for(dom_id));
         }
 
-        let committed_ports = match spec.schedule {
-            FixSchedule::Pull => self.run_definedness_pull(fix_id, &spec, target_key.clone())?,
-            FixSchedule::Rounds => {
-                self.run_definedness_rounds(fix_id, &spec, target_key.clone())?
-            }
+        let mut committed_ports = match spec.schedule {
+            FixSchedule::Pull => self.run_definedness_pull(fix_id, spec, target_key.clone())?,
+            FixSchedule::Rounds => self.run_definedness_rounds(fix_id, spec, target_key.clone())?,
             FixSchedule::Chaotic { seed } => {
-                self.run_definedness_chaotic(fix_id, &spec, target_key.clone(), seed)?
+                self.run_definedness_chaotic(fix_id, spec, target_key.clone(), seed)?
             }
         };
 
-        // Flush committed port pushes in canonical key order so Pull, Rounds,
-        // and Chaotic produce bit-identical traces and lineage maps.
+        // Flush committed port pushes in canonical key order (interning-order-independent!).
+        committed_ports.sort_by(|(ka, _), (kb, _)| self.cmp_keys(ka, kb));
         let mut ordered_pushes = Vec::new();
         let record_prov = self.provenance.is_some();
         let mut prov_keys: Vec<Value> = Vec::new();
@@ -159,7 +241,6 @@ impl EvalSession<'_, '_> {
             key_var,
             domain,
             step,
-            captures,
             schedule,
             ..
         }) = self.families.get(fix_id)
@@ -171,12 +252,11 @@ impl EvalSession<'_, '_> {
             key_var: *key_var,
             domain: *domain,
             step: *step,
-            captures: captures.clone(),
             schedule: *schedule,
         })
     }
 
-    fn lookup_defined_entry(&self, fix_id: FamilyId, key: &Value) -> Option<Value> {
+    pub(crate) fn lookup_defined_entry(&self, fix_id: FamilyId, key: &Value) -> Option<Value> {
         let LazyFamilyNode::DefinednessFix { defined, .. } = self.families.get(fix_id)? else {
             return None;
         };
@@ -185,92 +265,102 @@ impl EvalSession<'_, '_> {
 
     fn insert_defined_entry(&mut self, fix_id: FamilyId, key: Value, val: Value) {
         if let Some(LazyFamilyNode::DefinednessFix { defined, .. }) = self.families.get_mut(fix_id)
+            && defined.insert(key.clone(), val).is_none()
+            && self.tx_journal_depth > 0
         {
-            defined.insert(key, val);
+            self.cache_journal
+                .push(CacheUndo::FixDefinedInsert(fix_id, key));
         }
     }
 
     /// Evaluates one candidate key `key` of `fix_id` inside a rollback-capable
-    /// port transaction. On `UndefinedDep`, rolls back all uncommitted port
-    /// pushes cleanly and returns `Ok(AttemptResult::Deferred(dep))`.
+    /// port + cache transaction with single-pass multi-dependency discovery.
     fn attempt_definedness_key(
         &mut self,
         fix_id: FamilyId,
-        spec: &DefinednessSpec,
+        spec: DefinednessSpec,
         key: &Value,
     ) -> Result<AttemptResult, EvalBreak> {
         self.consume_fuel()?;
+        if let Some(trace) = &mut self.fix_trace {
+            trace.push(key.clone());
+        }
         let tx_mark = self.ports.begin_tx();
-        let saved_env = std::mem::replace(&mut self.env, spec.captures.clone());
-        self.env.insert(spec.self_var, Value::Lazy(fix_id));
-        self.env.insert(spec.key_var, key.clone());
+        let journal_mark = self.cache_journal.len();
+        self.tx_journal_depth += 1;
+        let prev_disc = self.fix_discovery.replace(FixDiscovery::new(fix_id));
+        let mut local_env = BTreeMap::new();
+        local_env.insert(spec.self_var, Value::Lazy(fix_id));
+        local_env.insert(spec.key_var, key.clone());
+        let saved_env = std::mem::replace(&mut self.env, local_env);
+        self.active_cap_fids.push(Some(fix_id));
         self.pure_stack.push(PureRegionCtx {
             kind: PureRegionKind::Fix,
             keypath: vec![key.clone()],
         });
-        self.active_fixes.push(fix_id);
+        self.active_fixes.push((fix_id, key.clone()));
 
         let result = self.eval_term_internal(spec.step);
 
         self.active_fixes.pop();
         self.pure_stack.pop();
+        self.active_cap_fids.pop();
         self.env = saved_env;
-
-        match result {
-            Ok(EvalOutcome::Value(val)) => {
-                let pushes = self.ports.take_tx(tx_mark);
-                Ok(AttemptResult::Defined(val, pushes))
-            }
-            Ok(EvalOutcome::UndefinedDep {
-                fix_id: dep_fix,
-                key: dep_key,
-            }) => {
-                self.ports.rollback_tx(tx_mark);
-                if dep_fix == fix_id {
-                    Ok(AttemptResult::Deferred(dep_key))
-                } else {
-                    Err(EvalBreak::UndefinedDep {
-                        fix_id: dep_fix,
-                        key: dep_key,
-                    })
-                }
-            }
-            Err(err) => {
-                self.ports.rollback_tx(tx_mark);
-                Err(EvalBreak::Err(err))
-            }
-        }
+        let deps = self.fix_discovery.take().map_or_else(Vec::new, |d| d.deps);
+        self.fix_discovery = prev_disc;
+        self.tx_journal_depth = self.tx_journal_depth.saturating_sub(1);
+        self.finish_attempt_result(fix_id, tx_mark, journal_mark, deps, result)
     }
 
     fn run_definedness_pull(
         &mut self,
         fix_id: FamilyId,
-        spec: &DefinednessSpec,
+        spec: DefinednessSpec,
         target: Value,
-    ) -> Result<BTreeMap<Value, Vec<BufferedPush>>, EvalBreak> {
-        let mut committed_ports: BTreeMap<Value, Vec<BufferedPush>> = BTreeMap::new();
-        let mut stack: Vec<Value> = vec![target.clone()];
-        let mut on_stack: FastHashSet<Value> = FastHashSet::default();
-        on_stack.insert(target);
+    ) -> Result<Vec<(Value, Vec<BufferedPush>)>, EvalBreak> {
+        let mut committed_ports: Vec<(Value, Vec<BufferedPush>)> = Vec::new();
+        let mut stack: Vec<PullStep> = vec![PullStep::Try(target)];
+        let mut gray: FastHashSet<Value> = FastHashSet::default();
 
-        while let Some(cur) = stack.last().cloned() {
-            match self.attempt_definedness_key(fix_id, spec, &cur)? {
-                AttemptResult::Defined(val, pushes) => {
-                    self.insert_defined_entry(fix_id, cur.clone(), val);
-                    if !pushes.is_empty() || self.provenance.is_some() {
-                        committed_ports.insert(cur.clone(), pushes);
-                    }
-                    stack.pop();
-                    on_stack.remove(&cur);
+        while let Some(step) = stack.pop() {
+            match step {
+                PullStep::Retry(cur) => {
+                    gray.remove(&cur);
+                    stack.push(PullStep::Try(cur));
                 }
-                AttemptResult::Deferred(dep) => {
-                    if on_stack.contains(&dep) {
-                        let mut cycle_keys: Vec<Value> = on_stack.into_iter().collect();
-                        cycle_keys.sort();
-                        return Err(KernelError::UndefinedCycle { keys: cycle_keys }.into());
+                PullStep::Try(cur) => {
+                    if self.lookup_defined_entry(fix_id, &cur).is_some() {
+                        continue;
                     }
-                    on_stack.insert(dep.clone());
-                    stack.push(dep);
+                    match self.attempt_definedness_key(fix_id, spec, &cur)? {
+                        AttemptResult::Defined(val, pushes) => {
+                            self.insert_defined_entry(fix_id, cur.clone(), val);
+                            if !pushes.is_empty() || self.provenance.is_some() {
+                                committed_ports.push((cur, pushes));
+                            }
+                        }
+                        AttemptResult::Deferred(deps) => {
+                            let mut undef = Vec::new();
+                            for dep in deps {
+                                if dep == cur || gray.contains(&dep) {
+                                    gray.insert(cur);
+                                    let mut cycle_keys: Vec<Value> = gray.into_iter().collect();
+                                    self.sort_keys(&mut cycle_keys);
+                                    return Err(
+                                        KernelError::UndefinedCycle { keys: cycle_keys }.into()
+                                    );
+                                }
+                                if self.lookup_defined_entry(fix_id, &dep).is_none() {
+                                    undef.push(dep);
+                                }
+                            }
+                            gray.insert(cur.clone());
+                            stack.push(PullStep::Retry(cur));
+                            for dep in undef.into_iter().rev() {
+                                stack.push(PullStep::Try(dep));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -280,39 +370,28 @@ impl EvalSession<'_, '_> {
     fn run_definedness_rounds(
         &mut self,
         fix_id: FamilyId,
-        spec: &DefinednessSpec,
+        spec: DefinednessSpec,
         target: Value,
-    ) -> Result<BTreeMap<Value, Vec<BufferedPush>>, EvalBreak> {
-        let mut committed_ports: BTreeMap<Value, Vec<BufferedPush>> = BTreeMap::new();
-        let mut cone: FastHashSet<Value> = FastHashSet::default();
-        let mut waiters: FastHashMap<Value, Vec<Value>> = FastHashMap::default();
-        let mut ready: Vec<Value> = Vec::new();
-        let mut in_ready: FastHashSet<Value> = FastHashSet::default();
-
-        cone.insert(target.clone());
-        ready.push(target.clone());
-        in_ready.insert(target);
+    ) -> Result<Vec<(Value, Vec<BufferedPush>)>, EvalBreak> {
+        let mut committed_ports: Vec<(Value, Vec<BufferedPush>)> = Vec::new();
+        let (mut wg, mut ready) = WaiterGraph::new(target);
 
         while !ready.is_empty() {
             let current_round = std::mem::take(&mut ready);
-            in_ready.clear();
+            wg.in_ready.clear();
             let mut round_defined: Vec<(Value, Value, Vec<BufferedPush>)> = Vec::new();
 
-            // Evaluate every ready entry against the frozen previous-round
-            // `defined` map (zero-copy snapshot).
             for key in current_round {
                 match self.attempt_definedness_key(fix_id, spec, &key)? {
                     AttemptResult::Defined(val, pushes) => {
                         round_defined.push((key, val, pushes));
                     }
-                    AttemptResult::Deferred(dep) => {
-                        waiters.entry(dep.clone()).or_default().push(key);
-                        if self.lookup_defined_entry(fix_id, &dep).is_none()
-                            && cone.insert(dep.clone())
-                            && in_ready.insert(dep.clone())
-                        {
-                            ready.push(dep);
-                        }
+                    AttemptResult::Deferred(deps) => {
+                        let undef: Vec<Value> = deps
+                            .into_iter()
+                            .filter(|d| self.lookup_defined_entry(fix_id, d).is_none())
+                            .collect();
+                        wg.register_deferred(key, undef, &mut ready);
                     }
                 }
             }
@@ -320,22 +399,15 @@ impl EvalSession<'_, '_> {
             for (k, val, pushes) in round_defined {
                 self.insert_defined_entry(fix_id, k.clone(), val);
                 if !pushes.is_empty() || self.provenance.is_some() {
-                    committed_ports.insert(k.clone(), pushes);
+                    committed_ports.push((k.clone(), pushes));
                 }
-                cone.remove(&k);
-                if let Some(woken) = waiters.remove(&k) {
-                    for waiter in woken {
-                        if cone.contains(&waiter) && in_ready.insert(waiter.clone()) {
-                            ready.push(waiter);
-                        }
-                    }
-                }
+                wg.mark_defined(&k, &mut ready);
             }
         }
 
-        if !cone.is_empty() {
-            let mut keys: Vec<Value> = cone.into_iter().collect();
-            keys.sort();
+        if !wg.cone.is_empty() {
+            let mut keys: Vec<Value> = wg.cone.into_iter().collect();
+            self.sort_keys(&mut keys);
             return Err(KernelError::UndefinedCycle { keys }.into());
         }
         Ok(committed_ports)
@@ -344,85 +416,43 @@ impl EvalSession<'_, '_> {
     fn run_definedness_chaotic(
         &mut self,
         fix_id: FamilyId,
-        spec: &DefinednessSpec,
+        spec: DefinednessSpec,
         target: Value,
         seed: u64,
-    ) -> Result<BTreeMap<Value, Vec<BufferedPush>>, EvalBreak> {
-        let mut committed_ports: BTreeMap<Value, Vec<BufferedPush>> = BTreeMap::new();
-        let mut cone: FastHashSet<Value> = FastHashSet::default();
-        let mut waiters: FastHashMap<Value, Vec<Value>> = FastHashMap::default();
-        let mut ready_vec: Vec<Value> = Vec::new();
-        let mut in_ready: FastHashSet<Value> = FastHashSet::default();
+    ) -> Result<Vec<(Value, Vec<BufferedPush>)>, EvalBreak> {
+        let mut committed_ports: Vec<(Value, Vec<BufferedPush>)> = Vec::new();
+        let (mut wg, mut ready_vec) = WaiterGraph::new(target);
         let mut rng = SplitMix64::new(seed);
-
-        cone.insert(target.clone());
-        ready_vec.push(target.clone());
-        in_ready.insert(target);
 
         while !ready_vec.is_empty() {
             let idx = usize::try_from(rng.next_u64()).unwrap_or(0) % ready_vec.len();
             let key = ready_vec.swap_remove(idx);
-            in_ready.remove(&key);
+            wg.in_ready.remove(&key);
 
             match self.attempt_definedness_key(fix_id, spec, &key)? {
                 AttemptResult::Defined(val, pushes) => {
                     self.insert_defined_entry(fix_id, key.clone(), val);
                     if !pushes.is_empty() || self.provenance.is_some() {
-                        committed_ports.insert(key.clone(), pushes);
+                        committed_ports.push((key.clone(), pushes));
                     }
-                    cone.remove(&key);
-                    if let Some(woken) = waiters.remove(&key) {
-                        for waiter in woken {
-                            if cone.contains(&waiter) && in_ready.insert(waiter.clone()) {
-                                ready_vec.push(waiter);
-                            }
-                        }
-                    }
+                    wg.mark_defined(&key, &mut ready_vec);
                 }
-                AttemptResult::Deferred(dep) => {
-                    waiters.entry(dep.clone()).or_default().push(key);
-                    if self.lookup_defined_entry(fix_id, &dep).is_none()
-                        && cone.insert(dep.clone())
-                        && in_ready.insert(dep.clone())
-                    {
-                        ready_vec.push(dep);
-                    }
+                AttemptResult::Deferred(deps) => {
+                    let undef: Vec<Value> = deps
+                        .into_iter()
+                        .filter(|d| self.lookup_defined_entry(fix_id, d).is_none())
+                        .collect();
+                    wg.register_deferred(key, undef, &mut ready_vec);
                 }
             }
         }
 
-        if !cone.is_empty() {
-            let mut keys: Vec<Value> = cone.into_iter().collect();
-            keys.sort();
+        if !wg.cone.is_empty() {
+            let mut keys: Vec<Value> = wg.cone.into_iter().collect();
+            self.sort_keys(&mut keys);
             return Err(KernelError::UndefinedCycle { keys }.into());
         }
         Ok(committed_ports)
-    }
-
-    /// Evaluates a read `fix_id[key]` when `fix_id` is currently active on
-    /// `self.active_fixes`, returning either the defined value, the domain miss
-    /// atom, or [`EvalOutcome::UndefinedDep`].
-    pub(crate) fn lookup_active_fix_entry(
-        &mut self,
-        fix_id: FamilyId,
-        key: &Value,
-    ) -> Result<EvalOutcome, EvalBreak> {
-        if let Some(val) = self.lookup_defined_entry(fix_id, key) {
-            return Ok(EvalOutcome::Value(val));
-        }
-        let domain = match self.families.get(fix_id) {
-            Some(LazyFamilyNode::DefinednessFix { domain, .. }) => *domain,
-            _ => None,
-        };
-        if let Some(dom_id) = domain
-            && !self.family_contains_key(dom_id, key)?
-        {
-            return Ok(EvalOutcome::Value(self.miss_atom_for(dom_id)));
-        }
-        Ok(EvalOutcome::UndefinedDep {
-            fix_id,
-            key: key.clone(),
-        })
     }
 
     /// Materializes a finite definedness `fix` family by resolving every key
@@ -449,25 +479,5 @@ impl EvalSession<'_, '_> {
             out.insert(k, v);
         }
         Ok(out)
-    }
-}
-
-enum AttemptResult {
-    Defined(Value, Vec<BufferedPush>),
-    Deferred(Value),
-}
-
-pub(crate) fn restore_env_binding(
-    env: &mut BTreeMap<SymId, Value>,
-    key: SymId,
-    prev: Option<Value>,
-) {
-    match prev {
-        Some(old) => {
-            env.insert(key, old);
-        }
-        None => {
-            env.remove(&key);
-        }
     }
 }

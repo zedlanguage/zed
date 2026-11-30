@@ -8,6 +8,7 @@ mod decl;
 mod expr;
 mod ty_pat;
 
+use zed_intern::SymId;
 use zed_span::Span;
 
 pub use decl::{
@@ -52,6 +53,7 @@ pub struct AstArena {
     stmt_spans: Vec<Span>,
     decls: Vec<Decl>,
     decl_spans: Vec<Span>,
+    import_pin_annots: Vec<(DeclId, SymId)>,
 }
 
 impl AstArena {
@@ -69,6 +71,7 @@ impl AstArena {
             stmt_spans: Vec::new(),
             decls: Vec::new(),
             decl_spans: Vec::new(),
+            import_pin_annots: Vec::new(),
         }
     }
 
@@ -170,6 +173,27 @@ impl AstArena {
     #[must_use]
     pub fn decl_span(&self, id: DeclId) -> Option<Span> {
         self.decl_spans.get(id.0 as usize).copied()
+    }
+
+    /// Associates a custom import pin annotation name (e.g. `@blake3(...)`)
+    /// with an import declaration without altering [`Decl::Import`].
+    pub fn set_import_pin_annot(&mut self, id: DeclId, annot: SymId) {
+        match self
+            .import_pin_annots
+            .binary_search_by_key(&id, |&(decl_id, _)| decl_id)
+        {
+            Ok(idx) => self.import_pin_annots[idx].1 = annot,
+            Err(idx) => self.import_pin_annots.insert(idx, (id, annot)),
+        }
+    }
+
+    /// Returns the preserved import pin annotation name for `id`, if recorded.
+    #[must_use]
+    pub fn import_pin_annot(&self, id: DeclId) -> Option<SymId> {
+        self.import_pin_annots
+            .binary_search_by_key(&id, |&(decl_id, _)| decl_id)
+            .ok()
+            .map(|idx| self.import_pin_annots[idx].1)
     }
 
     /// Returns total allocated expression nodes.

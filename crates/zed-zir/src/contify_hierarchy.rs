@@ -118,7 +118,6 @@ pub(crate) fn build_region_hierarchy(
     let root_ds = DsNodeId(idx_u32(r_count, "regions")?);
     let mut gb = DiGraphBuilder::with_nodes(r_count + 1);
     let mut parent_region = vec![None; r_count];
-    let mut owned = BitSet::with_capacity(r_count);
     let mut enclosing_callable = vec![None; r_count];
     let mut is_tail_region = vec![false; r_count];
     let mut tail_node = vec![None; r_count];
@@ -140,7 +139,6 @@ pub(crate) fn build_region_hierarchy(
 
     let mut roots: Vec<(RegionId, Option<CallableId>, bool)> = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
-        owned.insert(rid_idx(func.body));
         gb.add_edge(root_ds, DsNodeId(func.body.0));
         roots.push((func.body, Some(CallableId::Func(fid)), true));
     }
@@ -149,18 +147,11 @@ pub(crate) fn build_region_hierarchy(
         for &nid in &region.nodes {
             if let Some(node) = module.nodes.get(nid) {
                 let _ = for_each_child_region(module, node.kind, |child, _| {
-                    owned.insert(rid_idx(child));
                     parent_region[rid_idx(child)] = Some(rid);
                     gb.add_edge(DsNodeId(rid.0), DsNodeId(child.0));
                     Ok(())
                 });
             }
-        }
-    }
-    for (rid, _) in module.regions.iter_enumerated() {
-        if !owned.contains(rid_idx(rid)) {
-            gb.add_edge(root_ds, DsNodeId(rid.0));
-            roots.push((rid, None, false));
         }
     }
 
@@ -298,23 +289,93 @@ pub(crate) fn find_tail_node(
 const fn node_is_pure_total_leaf(kind: NodeKind) -> bool {
     match kind {
         NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Lambda { .. } => true,
-        NodeKind::Prim(op) => !matches!(
-            op,
-            PrimOp::Div
-                | PrimOp::Mod
-                | PrimOp::Pow
-                | PrimOp::ArrayGet
-                | PrimOp::ArraySlice
-                | PrimOp::AtomPayload
-                | PrimOp::RecordGet(_)
-                | PrimOp::RecordWith(_)
-        ),
+        NodeKind::Prim(op) => prim_is_pure_total(op),
         NodeKind::Apply { .. }
         | NodeKind::Gamma { .. }
         | NodeKind::Theta { .. }
         | NodeKind::ElseHandle { .. }
         | NodeKind::PortCall { .. }
         | NodeKind::Return => false,
+    }
+}
+
+const fn prim_is_pure_total(op: PrimOp) -> bool {
+    match op {
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mul
+        | PrimOp::Neg
+        | PrimOp::Abs
+        | PrimOp::Eq
+        | PrimOp::Ne
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::And
+        | PrimOp::Or
+        | PrimOp::Not
+        | PrimOp::Xor
+        | PrimOp::BitAnd
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::BitNot
+        | PrimOp::TupleMake
+        | PrimOp::TupleGet(_)
+        | PrimOp::ArrayMake
+        | PrimOp::ArrayLen
+        | PrimOp::ArrayPush
+        | PrimOp::ArrayConcat
+        | PrimOp::AtomWrap(_)
+        | PrimOp::AtomTag
+        | PrimOp::AtomIs(_)
+        | PrimOp::IsAnyAtom
+        | PrimOp::RecordMake
+        | PrimOp::MapMake
+        | PrimOp::MapSet
+        | PrimOp::MapRemove
+        | PrimOp::MapLen
+        | PrimOp::MapContains
+        | PrimOp::MapKeys
+        | PrimOp::MapValues
+        | PrimOp::MapImage
+        | PrimOp::SetMake
+        | PrimOp::SetInsert
+        | PrimOp::SetRemove
+        | PrimOp::SetContains
+        | PrimOp::SetLen
+        | PrimOp::SetUnion
+        | PrimOp::SetInter
+        | PrimOp::SetDiff
+        | PrimOp::BytesMake
+        | PrimOp::BytesLen
+        | PrimOp::BytesConcat
+        | PrimOp::RangeMake { .. }
+        | PrimOp::RangeMakeOpen
+        | PrimOp::RangeContains => true,
+        PrimOp::Div
+        | PrimOp::Mod
+        | PrimOp::Pow
+        | PrimOp::Shl
+        | PrimOp::Shr
+        | PrimOp::ArrayGet
+        | PrimOp::ArraySlice
+        | PrimOp::ArrayPop
+        | PrimOp::ArraySet
+        | PrimOp::MapGet
+        | PrimOp::MapInverse
+        | PrimOp::BytesGet
+        | PrimOp::BytesSlice
+        | PrimOp::RangeLen
+        | PrimOp::RangeGet
+        | PrimOp::RangeSlice
+        | PrimOp::AtomPayload
+        | PrimOp::RecordGet(_)
+        | PrimOp::RecordWith(_)
+        | PrimOp::Reindex
+        | PrimOp::Group
+        | PrimOp::Discard
+        | PrimOp::Classes => false,
     }
 }
 

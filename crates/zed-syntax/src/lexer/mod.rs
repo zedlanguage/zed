@@ -5,11 +5,16 @@
 //! `unsafe`, and guaranteed UTF-8 boundary safety on every error.
 
 mod literal;
+mod nfc;
+mod nfc_tables;
 
 use zed_intern::Interner;
 use zed_span::{BytePos, FileId, Span};
 
 use crate::token::{Keyword, SyntaxError, Token, TokenKind};
+
+/// Maximum supported source file size (`u32::MAX` bytes) to prevent silent span clamping.
+const MAX_SOURCE_BYTES: usize = u32::MAX as usize;
 
 /// Output of [`lex_recovering`]: all tokens produced plus any lexical errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,13 +38,44 @@ pub fn lex(file: FileId, source: &str, interner: &mut Interner) -> Result<Vec<To
 /// without halting so downstream recovery sees all remaining tokens.
 #[must_use]
 pub fn lex_recovering(file: FileId, source: &str, interner: &mut Interner) -> Lexed {
+    lex_recovering_bounded(file, source, interner, MAX_SOURCE_BYTES)
+}
+
+fn lex_recovering_bounded(
+    file: FileId,
+    source: &str,
+    interner: &mut Interner,
+    max_bytes: usize,
+) -> Lexed {
+    if source.len() > max_bytes {
+        return Lexed {
+            tokens: vec![make_tok(file, 0, 0, TokenKind::Eof)],
+            errors: vec![SyntaxError::SourceTooLarge {
+                len: source.len(),
+                span: make_span(file, 0, 0),
+            }],
+        };
+    }
+    let mut errors = Vec::new();
+    let mut pos = 0usize;
+    if source.starts_with('\u{FEFF}') {
+        errors.push(SyntaxError::ForbiddenBom {
+            span: make_span(file, 0, 3),
+        });
+        pos = 3;
+    }
+    for (start, end) in nfc::find_non_nfc_spans(&source[pos..], pos) {
+        errors.push(SyntaxError::NonNfcSource {
+            span: make_span(file, start, end),
+        });
+    }
     let mut scanner = Scanner {
         file,
         src: source,
         bytes: source.as_bytes(),
-        pos: 0,
+        pos,
         tokens: Vec::with_capacity(source.len() / 4 + 1),
-        errors: Vec::new(),
+        errors,
     };
     scanner.run(interner);
     scanner.tokens.push(make_tok(
@@ -67,7 +103,7 @@ impl<'a> Scanner<'a> {
     fn run(&mut self, interner: &mut Interner) {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            if b.is_ascii_whitespace() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
                 continue;
             }
@@ -121,20 +157,28 @@ impl<'a> Scanner<'a> {
 
     pub(super) fn scan_line_comment(&mut self) {
         self.pos += 2;
-        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+        while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\n' | b'\r') {
             self.advance_text_char();
         }
     }
 
     pub(super) fn scan_block_comment(&mut self) {
+        let _ = self.scan_block_comment_bounded(true);
+    }
+
+    pub(super) fn scan_block_comment_bounded(&mut self, allow_newline: bool) -> bool {
         let start = self.pos;
         self.pos += 2;
         let mut depth = 1usize;
         while self.pos < self.bytes.len() && depth > 0 {
-            if self.bytes[self.pos] == b'/' && self.peek(1) == Some(b'*') {
+            let b = self.bytes[self.pos];
+            if !allow_newline && matches!(b, b'\n' | b'\r') {
+                return false;
+            }
+            if b == b'/' && self.peek(1) == Some(b'*') {
                 depth += 1;
                 self.pos += 2;
-            } else if self.bytes[self.pos] == b'*' && self.peek(1) == Some(b'/') {
+            } else if b == b'*' && self.peek(1) == Some(b'/') {
                 depth -= 1;
                 self.pos += 2;
             } else {
@@ -142,10 +186,14 @@ impl<'a> Scanner<'a> {
             }
         }
         if depth > 0 {
-            self.errors.push(SyntaxError::UnterminatedBlockComment {
-                span: self.span(start, self.bytes.len()),
-            });
+            if allow_newline {
+                self.errors.push(SyntaxError::UnterminatedBlockComment {
+                    span: self.span(start, self.bytes.len()),
+                });
+            }
+            return false;
         }
+        true
     }
 
     pub(super) fn advance_text_char(&mut self) {
@@ -249,10 +297,7 @@ impl<'a> Scanner<'a> {
         let start = self.pos;
         self.pos += 1;
         let body_start = self.pos;
-        while self.pos < self.bytes.len()
-            && self.bytes[self.pos] != b'~'
-            && self.bytes[self.pos] != b'\n'
-        {
+        while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'~' | b'\n' | b'\r') {
             self.pos += 1;
         }
         if self.peek(0) != Some(b'~') {
@@ -395,5 +440,22 @@ fn make_tok(file: FileId, start: usize, end: usize, kind: TokenKind) -> Token {
     Token {
         kind,
         span: make_span(file, start, end),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_source_up_front() {
+        let mut interner = Interner::new();
+        let lexed = lex_recovering_bounded(FileId(0), "abcd", &mut interner, 3);
+        assert_eq!(lexed.tokens.len(), 1);
+        assert_eq!(lexed.tokens[0].kind, TokenKind::Eof);
+        assert!(matches!(
+            lexed.errors.as_slice(),
+            [SyntaxError::SourceTooLarge { len: 4, .. }]
+        ));
     }
 }

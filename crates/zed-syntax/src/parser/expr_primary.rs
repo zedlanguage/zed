@@ -1,7 +1,7 @@
 //! Primary and composite expression parsing (literals, tuples, arrays, records,
 //! blocks, `if`, `match`, `for` comprehensions, and operator functions).
 
-use crate::ast::{BinOp, BindTarget, Expr, ExprId, ForGen, MatchArm, RecordField};
+use crate::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, ForGen, MatchArm, RecordField};
 use crate::parser::Parser;
 use crate::parser::expr::BlockItem;
 use crate::token::{Keyword, TokenKind};
@@ -98,7 +98,11 @@ impl Parser<'_> {
     }
 
     fn parse_array_expr(&mut self) -> ExprId {
-        let start = self.bump().span; // `[`
+        let start = self.current().span;
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, start);
+        }
+        self.bump(); // `[`
         let mut items = Vec::new();
         while !self.at(TokenKind::RBracket) && !self.at_eof() {
             let err_before = self.errors.len();
@@ -108,6 +112,7 @@ impl Parser<'_> {
             }
         }
         self.expect_close("[", start, TokenKind::RBracket);
+        self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Array(items), span)
     }
@@ -205,38 +210,56 @@ impl Parser<'_> {
     }
 
     fn parse_if_expr(&mut self) -> ExprId {
-        let start = self.bump().span; // `if`
-        let err_before = self.errors.len();
-        let cond = self.parse_head_expr();
-        self.recover_before_block(err_before);
-        let then_branch = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
-            self.arena.alloc_expr(Expr::Error, self.current().span)
-        } else {
-            self.parse_block_expr()
-        };
-        let else_branch = if self.at_kw(Keyword::Else)
-            && matches!(
-                self.peek_at(1),
-                TokenKind::Kw(Keyword::If) | TokenKind::LBrace
-            ) {
-            self.bump(); // `else`
-            if self.at_kw(Keyword::If) {
-                Some(self.parse_if_expr())
+        let mut chain: Vec<(zed_span::Span, ExprId, ExprId)> = Vec::new();
+        let mut final_else: Option<ExprId> = None;
+        loop {
+            let start = self.bump().span; // `if`
+            let err_before = self.errors.len();
+            let cond = self.parse_head_expr();
+            self.recover_before_block(err_before);
+            let then_branch = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
+                self.arena.alloc_expr(Expr::Error, self.current().span)
             } else {
-                Some(self.parse_block_expr())
+                self.parse_block_expr()
+            };
+            chain.push((start, cond, then_branch));
+            if self.at_kw(Keyword::Else)
+                && matches!(
+                    self.peek_at(1),
+                    TokenKind::Kw(Keyword::If) | TokenKind::LBrace
+                )
+            {
+                self.bump(); // `else`
+                if self.at_kw(Keyword::If) {
+                    continue;
+                }
+                final_else = Some(self.parse_block_expr());
             }
-        } else {
-            None
+            break;
+        }
+        let end_span = self.prev_span();
+        let Some((last_start, last_cond, last_then)) = chain.pop() else {
+            return self.arena.alloc_expr(Expr::Error, end_span);
         };
-        let span = start.merge(self.prev_span());
-        self.arena.alloc_expr(
+        let mut cur = self.arena.alloc_expr(
             Expr::If {
-                cond,
-                then_branch,
-                else_branch,
+                cond: last_cond,
+                then_branch: last_then,
+                else_branch: final_else,
             },
-            span,
-        )
+            last_start.merge(end_span),
+        );
+        while let Some((start, cond, then_branch)) = chain.pop() {
+            cur = self.arena.alloc_expr(
+                Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch: Some(cur),
+                },
+                start.merge(end_span),
+            );
+        }
+        cur
     }
 
     fn parse_match_expr(&mut self) -> ExprId {
@@ -348,6 +371,36 @@ impl Parser<'_> {
         };
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::For { gens, guard, body }, span)
+    }
+
+    pub(crate) fn parse_call_args(&mut self) -> Vec<CallArg> {
+        let open_span = self.bump().span; // `(`
+        let mut args = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            let err_before = self.errors.len();
+            let arg_start = self.current().span;
+            let (label, value) = if matches!(self.peek(), TokenKind::Ident(_))
+                && self.peek_at(1) == TokenKind::Colon
+            {
+                let sym = self.expect_ident("argument name").map(|(s, _)| s);
+                self.bump(); // `:`
+                let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
+                    None
+                } else {
+                    Some(self.parse_expr())
+                };
+                (sym, val)
+            } else {
+                (None, Some(self.parse_expr()))
+            };
+            let span = arg_start.merge(self.prev_span());
+            args.push(CallArg { label, value, span });
+            if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
+                break;
+            }
+        }
+        self.expect_close("(", open_span, TokenKind::RParen);
+        args
     }
 
     pub(crate) fn eat_ident_word(&mut self, word: &str) -> bool {

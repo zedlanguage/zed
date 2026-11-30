@@ -73,6 +73,7 @@ pub(crate) fn check_expr_for_active(
         KeyExpr::ConstInt(_) | KeyExpr::ConstRat(_) | KeyExpr::ConstTag(_) => constant_collision(
             expr,
             domains,
+            active,
             CatalogEntry::Identity,
             "constant key map sends every input key to a single output key",
             mode,
@@ -167,6 +168,7 @@ fn check_int_linear(
             return constant_collision(
                 expr,
                 domains,
+                active,
                 CatalogEntry::StrictMonotone,
                 "zero linear slope maps every input key to a constant",
                 mode,
@@ -232,6 +234,7 @@ fn check_rat_linear(
             return constant_collision(
                 expr,
                 domains,
+                active,
                 CatalogEntry::StrictMonotone,
                 "zero rational slope maps every input key to a constant",
                 mode,

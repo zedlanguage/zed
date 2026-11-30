@@ -6,20 +6,23 @@
 
 use std::collections::BTreeMap;
 
-use zed_intern::SymId;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
 
-use crate::analysis::free_vars;
 use crate::error::{BuiltinAtoms, KernelError};
 pub(crate) use crate::eval_frames::{EvalBreak, break_to_frame_result, break_to_outcome};
 use crate::eval_frames::{
     Frame, SeqKind, apply_match_arms, apply_range_end, apply_range_start, start_seq,
 };
 use crate::family::FamilyArena;
-use crate::fix::{FixSchedule, restore_env_binding};
+use crate::fix::FixSchedule;
+use crate::fix_tx::{
+    CacheUndo, FixDiscovery, fix_pending_atom, restore_env_binding, value_contains_fix_pending,
+};
 use crate::keypath::{KeyPath, OriginKind};
 use crate::lineage::ProvenanceTracker;
-use crate::port::{PortHost, PureRegionCtx, check_port_in_pure_regions};
-use crate::term::{PortOp, Prim, Term, TermArena, TermId};
+use crate::port::{PortHost, PureRegionCtx};
+use crate::term::{Prim, Term, TermArena, TermId};
 use crate::value::{Closure, FamilyId, Value};
 
 /// Configuration for a kernel evaluation session.
@@ -52,6 +55,7 @@ pub(crate) enum EvalOutcome {
 /// arena, port host reference, and fixpoint contexts.
 pub struct EvalSession<'a, 'p> {
     pub(crate) arena: &'a TermArena,
+    pub(crate) interner: Option<&'a Interner>,
     pub(crate) env: BTreeMap<SymId, Value>,
     pub(crate) families: FamilyArena,
     pub(crate) ports: &'p mut dyn PortHost,
@@ -59,7 +63,13 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) config: EvalConfig,
     pub(crate) fuel_left: Option<u64>,
     pub(crate) pure_stack: Vec<PureRegionCtx>,
-    pub(crate) active_fixes: Vec<FamilyId>,
+    pub(crate) active_fixes: Vec<(FamilyId, Value)>,
+    pub(crate) active_cap_fids: Vec<Option<FamilyId>>,
+    pub(crate) fix_discovery: Option<FixDiscovery>,
+    pub(crate) fix_trace: Option<Vec<Value>>,
+    pub(crate) tx_journal_depth: usize,
+    pub(crate) cache_journal: Vec<CacheUndo>,
+    pub(crate) fv_cache: FastHashMap<(TermId, Vec<SymId>), Vec<SymId>>,
     pub(crate) provenance: Option<Box<ProvenanceTracker>>,
 }
 
@@ -90,6 +100,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
     ) -> Self {
         Self {
             arena,
+            interner: None,
             env,
             families: FamilyArena::new(),
             ports,
@@ -98,6 +109,12 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             fuel_left: config.fuel,
             pure_stack: Vec::new(),
             active_fixes: Vec::new(),
+            active_cap_fids: Vec::new(),
+            fix_discovery: None,
+            fix_trace: None,
+            tx_journal_depth: 0,
+            cache_journal: Vec::new(),
+            fv_cache: FastHashMap::default(),
             provenance: None,
         }
     }
@@ -164,21 +181,6 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         out
     }
 
-    pub(crate) fn capture_free_vars(
-        &self,
-        root: TermId,
-        bound: &[SymId],
-    ) -> BTreeMap<SymId, Value> {
-        let fvs = free_vars(self.arena, root, bound);
-        let mut captures = BTreeMap::new();
-        for sym in fvs {
-            if let Some(val) = self.env.get(&sym) {
-                captures.insert(sym, val.clone());
-            }
-        }
-        captures
-    }
-
     /// Core explicit iterative stack-machine loop (zero native recursion).
     pub(crate) fn eval_term_internal(&mut self, root: TermId) -> Result<EvalOutcome, KernelError> {
         let mut frames: Vec<Frame> = Vec::new();
@@ -214,7 +216,10 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 Frame::RestoreBind { name, prev } => {
                     restore_env_binding(&mut self.env, name, prev);
                 }
-                Frame::RestoreEnv(saved) => self.env = saved,
+                Frame::RestoreEnv(saved) => {
+                    self.env = saved;
+                    self.active_cap_fids.pop();
+                }
                 _ => {}
             }
         }
@@ -229,8 +234,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         match term {
             Term::Lit(val) => Ok(StepTarget::Apply(val.clone())),
             Term::Var(sym) => self
-                .env
-                .get(sym)
+                .lookup_var_ref(*sym)
                 .cloned()
                 .map(StepTarget::Apply)
                 .ok_or(KernelError::UnboundVar(*sym)),
@@ -275,7 +279,22 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 frames.push(Frame::FieldAccess { field: *field });
                 Ok(StepTarget::Eval(*target))
             }
-            Term::Prim { prim, args } => start_seq(SeqKind::Prim(*prim), args, frames),
+            Term::Prim { prim, args } => {
+                if matches!(
+                    prim,
+                    Prim::TupleGet | Prim::At | Prim::MapGet | Prim::BytesGet
+                ) && let [base_tid, idx_tid] = args.as_slice()
+                    && let Some(Term::Var(var)) = self.arena.get(*base_tid)
+                    && self.lookup_var_ref(*var).is_some()
+                {
+                    frames.push(Frame::VarIndex {
+                        prim: *prim,
+                        var: *var,
+                    });
+                    return Ok(StepTarget::Eval(*idx_tid));
+                }
+                start_seq(SeqKind::Prim(*prim), args, frames)
+            }
             _ => self.step_eval_control(term, frames),
         }
     }
@@ -329,38 +348,6 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         }
     }
 
-    pub(crate) fn step_eval_port(
-        &mut self,
-        op: PortOp,
-        frames: &mut Vec<Frame>,
-    ) -> Result<StepTarget, KernelError> {
-        match op {
-            PortOp::Read { port } => {
-                check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;
-                let kp = self.current_keypath();
-                self.ports.read(port, &kp).map(StepTarget::Apply)
-            }
-            PortOp::Lookup { port, key } => {
-                check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;
-                frames.push(Frame::PortLookupKey { port });
-                Ok(StepTarget::Eval(key))
-            }
-            PortOp::Push { port, key, value } => {
-                check_port_in_pure_regions(&self.pure_stack, port, true, self.ports)?;
-                if let Some(key_term) = key {
-                    frames.push(Frame::PortPushKey {
-                        port,
-                        value_term: value,
-                    });
-                    Ok(StepTarget::Eval(key_term))
-                } else {
-                    frames.push(Frame::PortPushVal { port, key: None });
-                    Ok(StepTarget::Eval(value))
-                }
-            }
-        }
-    }
-
     fn step_apply_frame(
         &mut self,
         frame: Frame,
@@ -374,6 +361,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             }
             Frame::RestoreEnv(saved) => {
                 self.env = saved;
+                self.active_cap_fids.pop();
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
             Frame::LetValue { name, body } => {
@@ -403,7 +391,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 }
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
-            Frame::MatchScrutinee { arms } => apply_match_arms(&mut self.env, arms, &val, frames),
+            Frame::MatchScrutinee { arms } => self.apply_match_frame(arms, &val, frames),
             Frame::FieldAccess { field } => match val {
                 Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
                 Value::Record(mut fields) => fields
@@ -412,6 +400,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     .ok_or(KernelError::MissingField(field)),
                 _ => Err(KernelError::MissingField(field)),
             },
+            Frame::VarIndex { prim, var } => self.apply_var_index_fast(prim, var, val),
             Frame::RangeStart { end, inclusive } => apply_range_start(val, end, inclusive, frames),
             Frame::RangeEnd { start, inclusive } => apply_range_end(start, val, inclusive),
             Frame::SeqEval {
@@ -436,6 +425,18 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             Frame::AppCallee { args } => self.apply_app_callee(val, args, frames),
             other => self.step_apply_generator_frame(other, val, frames),
         }
+    }
+
+    fn apply_match_frame(
+        &mut self,
+        arms: Vec<crate::term::MatchArm>,
+        val: &Value,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, KernelError> {
+        if self.in_fix_discovery() && value_contains_fix_pending(val) {
+            return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
+        }
+        apply_match_arms(&mut self.env, arms, val, frames)
     }
 
     fn apply_app_callee(

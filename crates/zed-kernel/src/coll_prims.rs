@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 use crate::coll_seq_prims::{eval_array_prim, eval_bytes_prim, eval_range_get, eval_range_slice};
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
+use crate::family::LazyFamilyNode;
 use crate::term::Prim;
 use crate::value::{Value, merge_failure_atoms};
+use crate::value_ord::{canonical_sorted_entries, map_has_symbol_key};
 
 impl EvalSession<'_, '_> {
     /// Evaluates collection primitives on already-evaluated operand values.
@@ -68,36 +70,48 @@ impl EvalSession<'_, '_> {
         }
     }
 
+    fn ensure_pmap_root(
+        &mut self,
+        prim: Prim,
+        op_name: &'static str,
+        val: Value,
+    ) -> Result<u32, EvalBreak> {
+        match val {
+            Value::Lazy(fid) => {
+                if let Some(LazyFamilyNode::PMap { root }) = self.families.get(fid) {
+                    return Ok(*root);
+                }
+                let map = self.materialize_checked(prim, op_name, Value::Lazy(fid))?;
+                Ok(self.families.pmaps.build_from_btree(&map))
+            }
+            Value::Family(map) => Ok(self.families.pmaps.build_from_btree(&map)),
+            other => {
+                let map = self.materialize_checked(prim, op_name, other)?;
+                Ok(self.families.pmaps.build_from_btree(&map))
+            }
+        }
+    }
+
     fn eval_map_set_prim(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
         match prim {
-            Prim::MapGet => {
-                let [base, key] = take_n::<2>(args, prim)?;
-                if base.is_atom() {
-                    return Ok(base);
-                }
-                let map = self.materialize_checked(prim, "map.get", base)?;
-                Ok(map
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| Value::atom(self.atoms.not_found)))
-            }
+            Prim::MapGet => self.eval_prim_map_get(args),
             Prim::MapSet => {
                 let [base, key, val] = take_n::<3>(args, prim)?;
                 if base.is_atom() {
                     return Ok(base);
                 }
-                let mut map = self.materialize_checked(prim, "map.set", base)?;
-                map.insert(key, val);
-                Ok(Value::Family(map))
+                let root = self.ensure_pmap_root(prim, "map.set", base)?;
+                let next = self.families.pmaps.insert(root, key, val);
+                Ok(Value::Lazy(self.families.alloc_pmap(next)))
             }
             Prim::MapRemove | Prim::SetRemove => {
                 let [base, key] = take_n::<2>(args, prim)?;
                 if base.is_atom() {
                     return Ok(base);
                 }
-                let mut map = self.materialize_checked(prim, "remove", base)?;
-                map.remove(&key);
-                Ok(Value::Family(map))
+                let root = self.ensure_pmap_root(prim, "remove", base)?;
+                let next = self.families.pmaps.remove(root, &key);
+                Ok(Value::Lazy(self.families.alloc_pmap(next)))
             }
             Prim::MapKeys | Prim::MapValues => {
                 let [base] = take_n::<1>(args, prim)?;
@@ -110,7 +124,16 @@ impl EvalSession<'_, '_> {
                     "values"
                 };
                 let map = self.materialize_checked(prim, op_name, base)?;
-                let elems = if prim == Prim::MapKeys {
+                let elems = if let Some(interner) = self.interner
+                    && map_has_symbol_key(&map)
+                {
+                    let sorted = canonical_sorted_entries(&map, interner);
+                    if prim == Prim::MapKeys {
+                        sorted.into_iter().map(|(k, _)| k).collect()
+                    } else {
+                        sorted.into_iter().map(|(_, v)| v).collect()
+                    }
+                } else if prim == Prim::MapKeys {
                     map.into_keys().collect()
                 } else {
                     map.into_values().collect()
@@ -122,11 +145,51 @@ impl EvalSession<'_, '_> {
                 if base.is_atom() {
                     return Ok(base);
                 }
-                let mut map = self.materialize_checked(prim, "set.insert", base)?;
-                map.insert(elem.clone(), elem);
-                Ok(Value::Family(map))
+                let root = self.ensure_pmap_root(prim, "set.insert", base)?;
+                let next = self.families.pmaps.insert(root, elem.clone(), elem);
+                Ok(Value::Lazy(self.families.alloc_pmap(next)))
             }
             _ => self.eval_set_binary(prim, args),
+        }
+    }
+
+    fn eval_prim_map_get(&mut self, args: Vec<Value>) -> Result<Value, EvalBreak> {
+        let [base, key] = take_n::<2>(args, Prim::MapGet)?;
+        if base.is_atom() {
+            return Ok(base);
+        }
+        match base {
+            Value::Family(map) => Ok(map
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| Value::atom(self.atoms.not_found))),
+            Value::Range(r) => {
+                if r.is_unbounded() {
+                    return Err(KernelError::UnboundedFamily("map.get").into());
+                }
+                Ok(match key {
+                    Value::Int(k) if r.contains_int(&k) => Value::Int(k),
+                    _ => Value::atom(self.atoms.not_found),
+                })
+            }
+            Value::Lazy(fid) => {
+                if let Some(LazyFamilyNode::PMap { root }) = self.families.get(fid) {
+                    return Ok(self
+                        .families
+                        .pmaps
+                        .get(*root, &key)
+                        .cloned()
+                        .unwrap_or_else(|| Value::atom(self.atoms.not_found)));
+                }
+                if self.families.is_unbounded(fid) {
+                    return Err(KernelError::UnboundedFamily("map.get").into());
+                }
+                if !self.family_contains_key(fid, &key)? {
+                    return Ok(Value::atom(self.atoms.not_found));
+                }
+                self.demand_lookup(fid, &key)
+            }
+            _ => Err(KernelError::TypeMismatch { prim: Prim::MapGet }.into()),
         }
     }
 

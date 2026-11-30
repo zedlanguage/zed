@@ -14,11 +14,21 @@ use crate::ir::{
 /// for every node across every region in `module`.
 pub(crate) fn validate_all_arities(module: &ZirModule) -> Result<(), ZirError> {
     for (rid, region) in module.regions.iter_enumerated() {
+        let mut seen_return = false;
         for &nid in &region.nodes {
             let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
                 node: nid,
                 count: module.nodes.len(),
             })?;
+            if matches!(node.kind, NodeKind::Return) {
+                if seen_return {
+                    return Err(ZirError::DuplicateReturn {
+                        region: rid,
+                        node: nid,
+                    });
+                }
+                seen_return = true;
+            }
             let inputs = module
                 .node_inputs(nid)
                 .ok_or(ZirError::PoolRangeOutOfBounds {
@@ -71,7 +81,19 @@ fn validate_node_arity(
         }
         NodeKind::Return => {
             expect_out(rid, nid, 0, outputs.len())?;
-            expect_in(rid, nid, region.results.len(), inputs.len())
+            expect_in(rid, nid, region.results.len(), inputs.len())?;
+            for (slot, (&got, &expected)) in inputs.iter().zip(region.results.iter()).enumerate() {
+                if got != expected {
+                    return Err(ZirError::ReturnResultMismatch {
+                        region: rid,
+                        node: nid,
+                        slot,
+                        expected,
+                        got,
+                    });
+                }
+            }
+            Ok(())
         }
         NodeKind::Lambda {
             body,

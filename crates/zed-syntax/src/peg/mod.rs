@@ -7,6 +7,7 @@
 
 mod compile;
 mod engine;
+mod memo;
 mod parse;
 mod verify;
 

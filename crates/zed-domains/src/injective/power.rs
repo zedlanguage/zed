@@ -33,6 +33,7 @@ pub(crate) fn check_int_pow(
         return constant_collision(
             expr,
             domains,
+            &[coord],
             CatalogEntry::StrictMonotone,
             "zero exponent maps every input key to `1`",
             mode,

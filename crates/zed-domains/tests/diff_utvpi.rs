@@ -4,8 +4,8 @@
 use zed_num::{Int, Rat};
 
 use zed_domains::{
-    CmpOp, DiffConstraint, DiffGraph, DiffSolution, DomainRefusal, Interval, LinearConstraint,
-    LinearTerm, RefusalKind, UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId,
+    CmpOp, DiffConstraint, DiffGraph, DiffSolution, DiffUnsatWitness, DomainRefusal, Interval,
+    LinearConstraint, LinearTerm, RefusalKind, UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId,
 };
 
 #[test]
@@ -97,14 +97,20 @@ fn diff_graph_acyclic_simple_cycle_dijkstra_unsat_and_refusal() {
         assert!(model[2].sub(&model[1]) <= Int::from(4));
     }
 
-    // 2. Negative self-loop => UNSAT.
+    // 2. Negative self-loop => UNSAT with length-1 negative-cycle witness.
     let mut g_self = DiffGraph::new(1);
     g_self
         .add(DiffConstraint::diff(VarId(0), VarId(0), Int::from(-1)))
         .unwrap();
-    assert_eq!(g_self.solve(), Ok(DiffSolution::Unsat));
+    assert_eq!(
+        g_self.solve(),
+        Ok(DiffSolution::Unsat(DiffUnsatWitness::NegativeCycle {
+            cycle: vec![VarId(0)],
+            total_weight: Int::from(-1),
+        }))
+    );
 
-    // 3. Negative simple cycle => UNSAT.
+    // 3. Negative simple cycle => UNSAT with verified negative-cycle witness.
     let mut g_neg_cyc = DiffGraph::new(3);
     g_neg_cyc
         .add(DiffConstraint::diff(VarId(1), VarId(0), Int::from(1)))
@@ -115,7 +121,14 @@ fn diff_graph_acyclic_simple_cycle_dijkstra_unsat_and_refusal() {
     g_neg_cyc
         .add(DiffConstraint::diff(VarId(0), VarId(2), Int::from(-3)))
         .unwrap();
-    assert_eq!(g_neg_cyc.solve(), Ok(DiffSolution::Unsat));
+    let neg_res = g_neg_cyc.solve().unwrap();
+    assert!(matches!(
+        neg_res,
+        DiffSolution::Unsat(DiffUnsatWitness::NegativeCycle {
+            ref cycle,
+            ref total_weight
+        }) if cycle.len() == 3 && *total_weight == Int::from(-1)
+    ));
 
     // 4. Dense non-negative-weight SCC (solved exactly via Dijkstra in O((V+E) log V)).
     let mut g_dijk = DiffGraph::new(3);
@@ -146,24 +159,28 @@ fn diff_graph_acyclic_simple_cycle_dijkstra_unsat_and_refusal() {
         assert_eq!(db[2], Interval::from_i64(-1, 15));
     }
 
-    // 5. Dense multi-cycle negative-weight SCC => deterministic CoupledDenseSystem refusal!
-    let mut g_refuse = DiffGraph::new(3);
-    g_refuse
+    // 5. Satisfiable multi-cycle negative-weight SCC => exact Sat via per-SCC Bellman-Ford!
+    let mut g_multi_sat = DiffGraph::new(3);
+    g_multi_sat
         .add(DiffConstraint::diff(VarId(1), VarId(0), Int::from(-1)))
         .unwrap();
-    g_refuse
+    g_multi_sat
         .add(DiffConstraint::diff(VarId(2), VarId(1), Int::from(2)))
         .unwrap();
-    g_refuse
+    g_multi_sat
         .add(DiffConstraint::diff(VarId(0), VarId(2), Int::from(1)))
         .unwrap();
-    g_refuse
+    g_multi_sat
         .add(DiffConstraint::diff(VarId(0), VarId(1), Int::from(3)))
         .unwrap();
-    assert_eq!(
-        g_refuse.solve().unwrap_err().kind,
-        RefusalKind::CoupledDenseSystem
-    );
+    let multi_sol = g_multi_sat.solve().unwrap();
+    assert!(matches!(multi_sol, DiffSolution::Sat { .. }));
+    if let DiffSolution::Sat { model, .. } = multi_sol {
+        assert!(model[1].sub(&model[0]) <= Int::from(-1));
+        assert!(model[2].sub(&model[1]) <= Int::from(2));
+        assert!(model[0].sub(&model[2]) <= Int::from(1));
+        assert!(model[0].sub(&model[1]) <= Int::from(3));
+    }
 
     // 6. Out-of-bounds variable check.
     let mut g_oob = DiffGraph::new(2);
@@ -215,7 +232,7 @@ fn utvpi_exact_integer_tightening_models_and_odd_cycle_soundness() {
         .unwrap();
     assert_eq!(u_unsat.solve(), Ok(UtvpiSolution::Unsat));
 
-    // 3. Odd-parity half-integral system (x = y = 0.5): must NEVER return false Sat!
+    // 3. Odd-parity half-integral system (2x = 1, x = y = 0.5): exact Unsat (never Refused)!
     let mut u_odd = UtvpiSolver::new(2);
     u_odd
         .add(UtvpiConstraint::sum(VarId(0), VarId(1), Int::from(1)))
@@ -229,17 +246,7 @@ fn utvpi_exact_integer_tightening_models_and_odd_cycle_soundness() {
     u_odd
         .add(UtvpiConstraint::diff(VarId(1), VarId(0), Int::zero()))
         .unwrap();
-    let odd_res = u_odd.solve();
-    assert!(
-        !matches!(odd_res, Ok(UtvpiSolution::Sat { .. })),
-        "half-integral system has no integer solution"
-    );
-    if let Err(refusal) = odd_res {
-        assert!(matches!(
-            refusal.kind,
-            RefusalKind::CoupledDenseSystem | RefusalKind::UnboundedSplit
-        ));
-    }
+    assert_eq!(u_odd.solve(), Ok(UtvpiSolution::Unsat));
 
     // 4. Out-of-bounds check.
     assert_eq!(

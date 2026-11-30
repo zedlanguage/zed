@@ -2,7 +2,9 @@
 
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{
+    Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId, StructField,
+};
 
 use crate::grants::DirectCapabilityUse;
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
@@ -104,11 +106,18 @@ fn step_scan_decl(
             check_push_target_cap(&target.path, target.port, span, interner, caps);
             work.push(ScanWork::Expr(*value));
         }
-        Decl::Struct { .. }
-        | Decl::TypeAlias { .. }
-        | Decl::Import { .. }
-        | Decl::Signature { .. }
-        | Decl::Error => {}
+        Decl::Struct { fields, .. } => {
+            for field in fields {
+                if let StructField::Typed {
+                    default: Some(expr_id),
+                    ..
+                } = field
+                {
+                    work.push(ScanWork::Expr(*expr_id));
+                }
+            }
+        }
+        Decl::TypeAlias { .. } | Decl::Import { .. } | Decl::Signature { .. } | Decl::Error => {}
     }
 }
 
@@ -162,22 +171,26 @@ fn step_scan_expr(
         && let Some(res) = ures.expr_resolution(id)
     {
         record_resolution_callees(res, ws, callees);
-        if let Resolution::Single(def_id) = res
-            && let Some(info) = ws.defs.get(*def_id)
-        {
-            shadowed_by_user = !matches!(info.kind, DefKind::Prelude { .. });
-        }
+        let allow_method = matches!(expr, Expr::MethodCall { .. });
+        shadowed_by_user = is_shadowed_by_user(res, ws, allow_method);
     }
     match expr {
         Expr::Name(sym) => {
-            if !shadowed_by_user
-                && let Some(cap) = builtin_call_capability(interner.resolve_or_empty(*sym))
-            {
-                caps.push(DirectCapabilityUse {
-                    capability: cap,
-                    span,
-                });
-            }
+            maybe_record_builtin_cap(*sym, shadowed_by_user, span, interner, caps);
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            maybe_record_builtin_cap(*method, shadowed_by_user, span, interner, caps);
+            push_args(args, work);
+            work.push(ScanWork::Expr(*receiver));
+        }
+        Expr::InfixCall { op, lhs, rhs } => {
+            maybe_record_builtin_cap(*op, shadowed_by_user, span, interner, caps);
+            work.push(ScanWork::Expr(*rhs));
+            work.push(ScanWork::Expr(*lhs));
         }
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
             if let Some(cap) = port_member_capability(interner.resolve_or_empty(*field)) {
@@ -201,15 +214,46 @@ fn step_scan_expr(
     }
 }
 
+fn maybe_record_builtin_cap(
+    sym: SymId,
+    shadowed_by_user: bool,
+    span: Span,
+    interner: &StringInterner,
+    caps: &mut Vec<DirectCapabilityUse>,
+) {
+    if !shadowed_by_user && let Some(cap) = builtin_call_capability(interner.resolve_or_empty(sym))
+    {
+        caps.push(DirectCapabilityUse {
+            capability: cap,
+            span,
+        });
+    }
+}
+
+fn is_shadowed_by_user(res: &Resolution, ws: &ResolvedWorkspace, allow_method: bool) -> bool {
+    let is_user_def = |d: &DefId| {
+        ws.defs.get(*d).is_some_and(|info| {
+            !matches!(info.kind, DefKind::Prelude { .. })
+                && (allow_method || !matches!(info.kind, DefKind::Method { .. }))
+        })
+    };
+    match res {
+        Resolution::Single(def_id) => is_user_def(def_id),
+        Resolution::Overload(set_id) => ws.overloads.get(*set_id).is_some_and(|set| {
+            !set.candidates.is_empty() && set.candidates.iter().all(is_user_def)
+        }),
+        Resolution::Ufcs { candidates, .. } => {
+            !candidates.is_empty() && candidates.iter().all(is_user_def)
+        }
+        Resolution::UnitQual(_) | Resolution::Error => false,
+    }
+}
+
 fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
     match expr {
         Expr::Call { callee, args } => {
             push_args(args, work);
             work.push(ScanWork::Expr(*callee));
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            push_args(args, work);
-            work.push(ScanWork::Expr(*receiver));
         }
         Expr::Unary { operand, .. } | Expr::Is { expr: operand, .. } => {
             work.push(ScanWork::Expr(*operand));
@@ -218,8 +262,7 @@ fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
         | Expr::Index {
             receiver: lhs,
             index: rhs,
-        }
-        | Expr::InfixCall { lhs, rhs, .. } => {
+        } => {
             work.push(ScanWork::Expr(*rhs));
             work.push(ScanWork::Expr(*lhs));
         }
@@ -251,17 +294,11 @@ fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             if let Some(t) = tail {
                 work.push(ScanWork::Expr(*t));
             }
-            for &s in stmts {
-                work.push(ScanWork::Stmt(s));
-            }
+            work.extend(stmts.iter().copied().map(ScanWork::Stmt));
         }
         Expr::Lambda { params, body } => {
             work.push(ScanWork::Expr(*body));
-            for p in params {
-                if let Some(d) = p.default {
-                    work.push(ScanWork::Expr(d));
-                }
-            }
+            work.extend(params.iter().filter_map(|p| p.default).map(ScanWork::Expr));
         }
         Expr::If {
             cond,
@@ -275,15 +312,11 @@ fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             work.push(ScanWork::Expr(*cond));
         }
         Expr::With { base, updates } => {
-            for u in updates {
-                work.push(ScanWork::Expr(u.value));
-            }
+            work.extend(updates.iter().map(|u| ScanWork::Expr(u.value)));
             work.push(ScanWork::Expr(*base));
         }
         Expr::Else { expr, arms } => {
-            for a in arms {
-                work.push(ScanWork::Expr(a.body));
-            }
+            work.extend(arms.iter().map(|a| ScanWork::Expr(a.body)));
             work.push(ScanWork::Expr(*expr));
         }
         Expr::Match { scrutinee, arms } => {
@@ -300,9 +333,7 @@ fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             if let Some(g) = guard {
                 work.push(ScanWork::Expr(*g));
             }
-            for g in gens {
-                work.push(ScanWork::Expr(g.iter));
-            }
+            work.extend(gens.iter().map(|g| ScanWork::Expr(g.iter)));
         }
         _ => {}
     }

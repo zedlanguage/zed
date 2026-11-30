@@ -1,25 +1,27 @@
 //! Explicit capability extraction and transitive call-DAG grant verification (`R2-03`).
 //!
-//! Performs `O(V + E)` reachability traversal over `zed_ds::DenseMap` tables
-//! from program entry points (`main` or all public exports for a library) and
-//! verifies that every reached capability is explicitly granted by both the
-//! root manifest and every distinct intermediate dependency package manifest
-//! along any reached call path (most restrictive wins; same-package siblings
-//! need no self-grant from their own package manifest).
+//! Performs `O(V + E)` reachability and condensed-SCC forward denier
+//! propagation over `zed_ds::DenseMap` tables from program entry points (`main`
+//! or all public exports for a library), verifying that every reached capability
+//! is explicitly granted by both the root manifest and every distinct
+//! intermediate dependency package manifest along any reached call path (most
+//! restrictive wins; same-package siblings need no self-grant from their own
+//! package manifest).
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 
 use zed_ds::DenseMap;
 use zed_intern::StringInterner;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId};
 
-use crate::grants_graph::{
-    ReachedRevGraph, RevBfsScratch, bfs_reached_parents, build_reached_rev_graph,
-    collect_entry_roots, reconstruct_chain, reconstruct_denying_chain,
+use crate::grants_dp::{
+    DenierPair, check_fallback_caps, collect_mentioned_prefixes, pick_denier_for_pkg,
+    propagate_deniers_decl, reconstruct_dp_chain, unit_prefix_signature,
 };
-use crate::grants_scan::{
-    collect_annot_caps, collect_decl_subtree, decl_display_name, decl_is_local, unwrap_decl_annots,
+use crate::grants_graph::{
+    ManifestGrantIndex, ReachedCallDag, bfs_reached_parents, build_decl_graph,
+    build_reached_call_dag, collect_entry_roots, reconstruct_chain,
 };
 use crate::lookup::ResolvedWorkspace;
 use crate::manifest::{Capability, PackageManifest};
@@ -100,8 +102,22 @@ pub(crate) struct DeclNode {
 
 pub use crate::grants_scan::scan_unit_direct_capabilities;
 
+pub(crate) struct GrantCheckCtx<'a> {
+    pub(crate) policy: GrantPolicy,
+    pub(crate) active_root: &'a PackageManifest,
+    pub(crate) root_idx: ManifestGrantIndex<'a>,
+    pub(crate) dep_indices: Vec<Option<ManifestGrantIndex<'a>>>,
+    pub(crate) all_manifest_units: Vec<bool>,
+    pub(crate) unit_paths: Vec<String>,
+    pub(crate) reached_parents: &'a DenseMap<DefId, Option<DefId>>,
+    pub(crate) decl_nodes: &'a DenseMap<DefId, DeclNode>,
+    pub(crate) dag: &'a ReachedCallDag,
+    pub(crate) unit_index: &'a DenseMap<UnitId, usize>,
+    pub(crate) inputs: &'a [UnitGrantInput<'a>],
+}
+
 /// Verifies explicit capability grants along the multi-unit reached call DAG
-/// in `O(V + E)` using dense-table reachability from `entry_unit` roots.
+/// in `O(V + E)` using dense-table reachability and forward SCC propagation.
 #[must_use]
 pub fn check_package_grants(
     entry_unit: UnitId,
@@ -121,34 +137,46 @@ pub fn check_package_grants(
     let roots = collect_entry_roots(entry_unit, &decl_nodes);
     let def_cap = resolved.defs.len();
     let reached_parents = bfs_reached_parents(&roots, &decl_nodes, def_cap);
-    let rev = build_reached_rev_graph(&reached_parents, &decl_nodes, inputs, def_cap, graph.len());
+    let dag = build_reached_call_dag(&reached_parents, &decl_nodes, inputs, def_cap, graph.len());
 
     let empty_manifest = PackageManifest::default();
     let active_root = root_manifest.unwrap_or(&empty_manifest);
-    let mut violations = Vec::new();
-    check_reached_decl_caps(
+    let dep_indices: Vec<Option<ManifestGrantIndex<'_>>> = inputs
+        .iter()
+        .map(|i| {
+            (i.is_dependency)
+                .then_some(i.own_manifest)
+                .flatten()
+                .map(ManifestGrantIndex::from_manifest)
+        })
+        .collect();
+    let all_manifest_units: Vec<bool> = dep_indices.iter().map(Option::is_some).collect();
+    let unit_paths: Vec<String> = inputs.iter().map(|i| i.path.join(".")).collect();
+
+    let ctx = GrantCheckCtx {
         policy,
         active_root,
-        &reached_parents,
-        &decl_nodes,
-        &rev,
+        root_idx: ManifestGrantIndex::from_manifest(active_root),
+        dep_indices,
+        all_manifest_units,
+        unit_paths,
+        reached_parents: &reached_parents,
+        decl_nodes: &decl_nodes,
+        dag: &dag,
+        unit_index: &unit_index,
         inputs,
-        def_cap,
-        &mut violations,
-    );
+    };
+
+    let mut violations = Vec::new();
+    check_reached_decl_caps(&ctx, &mut violations);
     check_fallback_caps(
         entry_unit,
-        policy,
-        active_root,
-        &reached_parents,
-        &decl_nodes,
+        &ctx,
         &unit_fallback_caps,
-        &rev,
-        &unit_index,
-        inputs,
         graph.len(),
         &mut violations,
     );
+
     violations.sort_by(|a, b| {
         (a.span, a.unit_path.as_str(), &a.capability).cmp(&(
             b.span,
@@ -161,211 +189,208 @@ pub fn check_package_grants(
     violations
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks capability demands on reached declarations against transitive package manifests"
-)]
-fn check_reached_decl_caps(
-    policy: GrantPolicy,
-    active_root: &PackageManifest,
-    reached_parents: &DenseMap<DefId, Option<DefId>>,
-    decl_nodes: &DenseMap<DefId, DeclNode>,
-    rev: &ReachedRevGraph,
-    inputs: &[UnitGrantInput<'_>],
-    def_cap: usize,
-    violations: &mut Vec<GrantViolation>,
-) {
-    let mut scratch = RevBfsScratch::new(def_cap);
-    for (def_id, _) in reached_parents.iter() {
-        let Some(node) = decl_nodes.get(def_id) else {
+type PrefixSig<'a> = Vec<&'a [String]>;
+
+struct PendingDeclCap {
+    def_id: DefId,
+    unit_idx: usize,
+    spans: Vec<Span>,
+}
+
+fn check_reached_decl_caps(ctx: &GrantCheckCtx<'_>, violations: &mut Vec<GrantViolation>) {
+    let mut pending: BTreeMap<&Capability, Vec<PendingDeclCap>> = BTreeMap::new();
+    for &def_id in &ctx.dag.defs {
+        let Some(node) = ctx.decl_nodes.get(def_id) else {
             continue;
         };
         if node.direct_caps.is_empty() {
             continue;
         }
-        let inp = &inputs[node.unit_idx];
-        if !unit_needs_grant(inp, policy) {
+        let inp = &ctx.inputs[node.unit_idx];
+        if !unit_needs_grant(inp, ctx.policy) {
             continue;
         }
+        let mut spans_by_cap: BTreeMap<&Capability, Vec<Span>> = BTreeMap::new();
         for cap_use in &node.direct_caps {
-            if let Some((denying, denying_def)) = check_decl_cap_chain(
-                def_id,
-                inp,
-                &cap_use.capability,
-                active_root,
-                rev,
-                decl_nodes,
-                inputs,
-                &mut scratch,
-            ) {
-                let unit_path = inp.path.join(".");
-                let call_chain = match denying_def {
-                    Some(anc) => reconstruct_denying_chain(
-                        anc,
-                        def_id,
-                        reached_parents,
-                        &scratch.next_hop,
-                        decl_nodes,
-                    ),
-                    None => reconstruct_chain(def_id, reached_parents, decl_nodes),
-                };
-                violations.push(GrantViolation {
-                    unit: node.unit,
-                    unit_path: unit_path.clone(),
-                    capability: cap_use.capability.clone(),
-                    decl_name: node.name.clone(),
-                    call_chain,
-                    span: cap_use.span,
-                    denying_package: denying,
-                    suggested_grant_line: active_root
-                        .format_grant_addition(&unit_path, &cap_use.capability),
+            spans_by_cap
+                .entry(&cap_use.capability)
+                .or_default()
+                .push(cap_use.span);
+        }
+        for (cap, spans) in spans_by_cap {
+            if !ctx.root_idx.allows(inp.path, cap) {
+                let chain = reconstruct_chain(def_id, ctx.reached_parents, ctx.decl_nodes);
+                push_decl_violations(ctx, node, cap, &spans, chain, None, violations);
+            } else if inp.is_dependency && ctx.dag.has_dep_manifest {
+                pending.entry(cap).or_default().push(PendingDeclCap {
+                    def_id,
+                    unit_idx: node.unit_idx,
+                    spans,
                 });
             }
         }
     }
-}
-
-type FallbackCaps = Vec<Vec<(String, DirectCapabilityUse)>>;
-
-fn build_decl_graph(
-    entry_unit: UnitId,
-    resolved: &ResolvedWorkspace,
-    inputs: &[UnitGrantInput<'_>],
-    interner: &StringInterner,
-) -> (DenseMap<DefId, DeclNode>, FallbackCaps) {
-    let mut decl_nodes = DenseMap::with_capacity(resolved.defs.len());
-    let mut fallback = vec![Vec::new(); inputs.len()];
-
-    for (u_idx, inp) in inputs.iter().enumerate() {
-        let Some(unit_res) = resolved.units.get(inp.unit) else {
-            continue;
-        };
-        let unit_dotted = inp.path.join(".");
-        for &raw_id in inp.top_decls {
-            let mut annots = Vec::new();
-            let inner = unwrap_decl_annots(inp.arena, raw_id, &mut annots);
-            let mut caps = Vec::new();
-            let mut callees = Vec::new();
-            for annot in &annots {
-                collect_annot_caps(annot, inp.arena, interner, &mut caps);
-            }
-            collect_decl_subtree(
-                inp.arena,
-                inner,
-                interner,
-                Some(unit_res),
-                Some(resolved),
-                &mut caps,
-                &mut callees,
-            );
-            let name = decl_display_name(inp.arena, inner, interner);
-            let is_public = !decl_is_local(inp.arena, inner);
-            if let Some(def_id) = unit_res
-                .decl_def(inner)
-                .or_else(|| unit_res.decl_def(raw_id))
-            {
-                let qualified_name = if inp.unit == entry_unit {
-                    name.clone()
-                } else {
-                    format!("{unit_dotted}.{name}")
-                };
-                let _ = decl_nodes.insert(
-                    def_id,
-                    DeclNode {
-                        unit: inp.unit,
-                        unit_idx: u_idx,
-                        name,
-                        qualified_name,
-                        is_public,
-                        direct_caps: caps,
-                        callees,
-                    },
-                );
-            } else {
-                for cap in caps {
-                    fallback[u_idx].push((name.clone(), cap));
-                }
-            }
-        }
-    }
-    (decl_nodes, fallback)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks unit-level fallback capability demands against the reached call DAG"
-)]
-fn check_fallback_caps(
-    entry_unit: UnitId,
-    policy: GrantPolicy,
-    active_root: &PackageManifest,
-    reached_parents: &DenseMap<DefId, Option<DefId>>,
-    decl_nodes: &DenseMap<DefId, DeclNode>,
-    unit_fallback_caps: &FallbackCaps,
-    rev: &ReachedRevGraph,
-    unit_index: &DenseMap<UnitId, usize>,
-    inputs: &[UnitGrantInput<'_>],
-    unit_count: usize,
-    violations: &mut Vec<GrantViolation>,
-) {
-    if unit_fallback_caps.iter().all(Vec::is_empty) {
+    if pending.is_empty() {
         return;
     }
-    let mut reached_units = vec![false; unit_count];
-    if entry_unit.index() < reached_units.len() {
-        reached_units[entry_unit.index()] = true;
-    }
-    for (d, _) in reached_parents.iter() {
-        if let Some(n) = decl_nodes.get(d)
-            && n.unit.index() < reached_units.len()
-        {
-            reached_units[n.unit.index()] = true;
-        }
-    }
-    let mut unit_stamp = vec![0u32; unit_count];
-    let mut cur_stamp = 0u32;
-    let mut queue = VecDeque::new();
 
-    for (u_idx, caps) in unit_fallback_caps.iter().enumerate() {
-        let inp = &inputs[u_idx];
-        let is_reached = reached_units
-            .get(inp.unit.index())
-            .copied()
-            .unwrap_or(false);
-        if !is_reached || !unit_needs_grant(inp, policy) {
+    let global_anc = propagate_deniers_decl(
+        ctx.dag,
+        &ctx.all_manifest_units,
+        ctx.decl_nodes,
+        ctx.inputs,
+        &ctx.unit_paths,
+    );
+    for (cap, targets) in pending {
+        resolve_cap_targets_with_dp(ctx, cap, &targets, &global_anc, violations);
+    }
+}
+
+fn resolve_cap_targets_with_dp(
+    ctx: &GrantCheckCtx<'_>,
+    cap: &Capability,
+    targets: &[PendingDeclCap],
+    global_anc: &[DenierPair],
+    violations: &mut Vec<GrantViolation>,
+) {
+    let mentioned = collect_mentioned_prefixes(ctx.inputs, &ctx.all_manifest_units, cap);
+    let mut buckets: BTreeMap<PrefixSig<'_>, Vec<&PendingDeclCap>> = BTreeMap::new();
+
+    for entry in targets {
+        let Some(&ridx) = ctx.dag.def_to_idx.get(entry.def_id) else {
+            continue;
+        };
+        let inp = &ctx.inputs[entry.unit_idx];
+        let Some(best) =
+            pick_denier_for_pkg(&global_anc[ridx as usize], inp.package_id, ctx.inputs)
+        else {
+            continue;
+        };
+        if !dep_allows(ctx, best.unit_idx, inp.path, cap) {
+            emit_dp_violation(
+                ctx,
+                entry.def_id,
+                cap,
+                &entry.spans,
+                best.unit_idx,
+                global_anc,
+                violations,
+            );
             continue;
         }
-        let unit_path = inp.path.join(".");
-        for (decl_name, cap_use) in caps {
-            cur_stamp = cur_stamp.wrapping_add(1);
-            if let Some(denying) = check_unit_cap_chain(
-                inp,
-                &cap_use.capability,
-                active_root,
-                rev,
-                unit_index,
-                inputs,
-                &mut unit_stamp,
-                cur_stamp,
-                &mut queue,
-            ) {
-                violations.push(GrantViolation {
-                    unit: inp.unit,
-                    unit_path: unit_path.clone(),
-                    capability: cap_use.capability.clone(),
-                    decl_name: decl_name.clone(),
-                    call_chain: vec![format!("{unit_path}.{decl_name}")],
-                    span: cap_use.span,
-                    denying_package: denying,
-                    suggested_grant_line: active_root
-                        .format_grant_addition(&unit_path, &cap_use.capability),
-                });
+        buckets
+            .entry(unit_prefix_signature(inp.path, &mentioned))
+            .or_default()
+            .push(entry);
+    }
+
+    for bucket_targets in buckets.into_values() {
+        let rep_path = ctx.inputs[bucket_targets[0].unit_idx].path;
+        let unit_denies: Vec<bool> = (0..ctx.inputs.len())
+            .map(|u| ctx.all_manifest_units[u] && !dep_allows(ctx, u, rep_path, cap))
+            .collect();
+        if !unit_denies.iter().any(|&d| d) {
+            continue;
+        }
+        let state = propagate_deniers_decl(
+            ctx.dag,
+            &unit_denies,
+            ctx.decl_nodes,
+            ctx.inputs,
+            &ctx.unit_paths,
+        );
+        for entry in bucket_targets {
+            if let Some(&ridx) = ctx.dag.def_to_idx.get(entry.def_id)
+                && let Some(hit) = pick_denier_for_pkg(
+                    &state[ridx as usize],
+                    ctx.inputs[entry.unit_idx].package_id,
+                    ctx.inputs,
+                )
+            {
+                emit_dp_violation(
+                    ctx,
+                    entry.def_id,
+                    cap,
+                    &entry.spans,
+                    hit.unit_idx,
+                    &state,
+                    violations,
+                );
             }
         }
     }
 }
 
-fn unit_needs_grant(inp: &UnitGrantInput<'_>, policy: GrantPolicy) -> bool {
+fn emit_dp_violation(
+    ctx: &GrantCheckCtx<'_>,
+    def_id: DefId,
+    cap: &Capability,
+    spans: &[Span],
+    denying_unit_idx: usize,
+    state: &[DenierPair],
+    violations: &mut Vec<GrantViolation>,
+) {
+    let Some(node) = ctx.decl_nodes.get(def_id) else {
+        return;
+    };
+    let denying_pkg_id = ctx.inputs[denying_unit_idx].package_id;
+    let chain = reconstruct_dp_chain(
+        def_id,
+        denying_pkg_id,
+        state,
+        &ctx.dag.def_to_idx,
+        ctx.reached_parents,
+        ctx.decl_nodes,
+        ctx.inputs,
+    );
+    push_decl_violations(
+        ctx,
+        node,
+        cap,
+        spans,
+        chain,
+        Some(ctx.unit_paths[denying_unit_idx].clone()),
+        violations,
+    );
+}
+
+fn push_decl_violations(
+    ctx: &GrantCheckCtx<'_>,
+    node: &DeclNode,
+    cap: &Capability,
+    spans: &[Span],
+    call_chain: Vec<String>,
+    denying_package: Option<String>,
+    violations: &mut Vec<GrantViolation>,
+) {
+    let unit_path = &ctx.unit_paths[node.unit_idx];
+    let suggested = ctx.active_root.format_grant_addition(unit_path, cap);
+    for &span in spans {
+        violations.push(GrantViolation {
+            unit: node.unit,
+            unit_path: unit_path.clone(),
+            capability: cap.clone(),
+            decl_name: node.name.clone(),
+            call_chain: call_chain.clone(),
+            span,
+            denying_package: denying_package.clone(),
+            suggested_grant_line: suggested.clone(),
+        });
+    }
+}
+
+pub(crate) fn dep_allows(
+    ctx: &GrantCheckCtx<'_>,
+    dep_u_idx: usize,
+    target_path: &[String],
+    cap: &Capability,
+) -> bool {
+    ctx.dep_indices[dep_u_idx]
+        .as_ref()
+        .is_some_and(|idx| idx.allows(target_path, cap))
+}
+
+pub(crate) fn unit_needs_grant(inp: &UnitGrantInput<'_>, policy: GrantPolicy) -> bool {
     if inp.is_prelude {
         return false;
     }
@@ -373,121 +398,4 @@ fn unit_needs_grant(inp: &UnitGrantInput<'_>, policy: GrantPolicy) -> bool {
         GrantPolicy::DependenciesOnly => inp.is_dependency,
         GrantPolicy::AllNonPrelude => true,
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks root manifest plus all reached intermediate dependency manifests via stamp BFS"
-)]
-fn check_decl_cap_chain(
-    target_def: DefId,
-    target: &UnitGrantInput<'_>,
-    cap: &Capability,
-    root_manifest: &PackageManifest,
-    rev: &ReachedRevGraph,
-    decl_nodes: &DenseMap<DefId, DeclNode>,
-    inputs: &[UnitGrantInput<'_>],
-    scratch: &mut RevBfsScratch,
-) -> Option<(Option<String>, Option<DefId>)> {
-    if !root_manifest.granted_for_unit(target.path).contains(cap) {
-        return Some((None, None));
-    }
-    if !target.is_dependency || !rev.has_dep_manifest {
-        return None;
-    }
-    scratch.cur_stamp = scratch.cur_stamp.wrapping_add(1);
-    let st = scratch.cur_stamp;
-    scratch.queue.clear();
-    let tidx = target_def.index();
-    if tidx < scratch.stamp.len() {
-        scratch.stamp[tidx] = st;
-        scratch.next_hop[tidx] = None;
-    }
-    scratch.queue.push_back(target_def);
-
-    let mut best: Option<(String, DefId)> = None;
-    while let Some(cur) = scratch.queue.pop_front() {
-        let Some(preds) = rev.rev_decl.get(cur.index()) else {
-            continue;
-        };
-        for &anc in preds {
-            let aidx = anc.index();
-            if aidx >= scratch.stamp.len() || scratch.stamp[aidx] == st {
-                continue;
-            }
-            scratch.stamp[aidx] = st;
-            scratch.next_hop[aidx] = Some(cur);
-            scratch.queue.push_back(anc);
-            if let Some(anc_node) = decl_nodes.get(anc) {
-                let parent = &inputs[anc_node.unit_idx];
-                if parent.is_dependency
-                    && parent.package_id != target.package_id
-                    && let Some(pm) = parent.own_manifest
-                    && !pm.granted_for_unit(target.path).contains(cap)
-                {
-                    let name = parent.path.join(".");
-                    if best.as_ref().is_none_or(|(b, _)| name < *b) {
-                        best = Some((name, anc));
-                    }
-                }
-            }
-        }
-    }
-    best.map(|(name, anc)| (Some(name), Some(anc)))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks root and reached unit-level intermediate manifests for fallback capabilities"
-)]
-fn check_unit_cap_chain(
-    target: &UnitGrantInput<'_>,
-    cap: &Capability,
-    root_manifest: &PackageManifest,
-    rev: &ReachedRevGraph,
-    unit_index: &DenseMap<UnitId, usize>,
-    inputs: &[UnitGrantInput<'_>],
-    unit_stamp: &mut [u32],
-    st: u32,
-    queue: &mut VecDeque<UnitId>,
-) -> Option<Option<String>> {
-    if !root_manifest.granted_for_unit(target.path).contains(cap) {
-        return Some(None);
-    }
-    if !target.is_dependency || !rev.has_dep_manifest {
-        return None;
-    }
-    queue.clear();
-    if target.unit.index() < unit_stamp.len() {
-        unit_stamp[target.unit.index()] = st;
-    }
-    queue.push_back(target.unit);
-    let mut best: Option<String> = None;
-    while let Some(cur) = queue.pop_front() {
-        let Some(preds) = rev.rev_unit.get(cur.index()) else {
-            continue;
-        };
-        for &anc in preds {
-            let aidx = anc.index();
-            if aidx >= unit_stamp.len() || unit_stamp[aidx] == st {
-                continue;
-            }
-            unit_stamp[aidx] = st;
-            queue.push_back(anc);
-            if let Some(&p_idx) = unit_index.get(anc) {
-                let parent = &inputs[p_idx];
-                if parent.is_dependency
-                    && parent.package_id != target.package_id
-                    && let Some(pm) = parent.own_manifest
-                    && !pm.granted_for_unit(target.path).contains(cap)
-                {
-                    let name = parent.path.join(".");
-                    if best.as_deref().is_none_or(|b| name.as_str() < b) {
-                        best = Some(name);
-                    }
-                }
-            }
-        }
-    }
-    best.map(Some)
 }

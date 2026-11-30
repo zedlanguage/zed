@@ -28,10 +28,12 @@ mod family_fold;
 mod family_prims;
 mod family_stream;
 pub mod fix;
+mod fix_tx;
 mod gen_eval;
 pub mod keypath;
 mod keypath_hash;
 pub mod lineage;
+mod pmap;
 pub mod port;
 pub mod prim;
 pub mod reduce;
@@ -39,6 +41,7 @@ mod remap_prims;
 pub mod term;
 mod term_prim;
 pub mod value;
+mod value_ord;
 
 use std::collections::BTreeMap;
 
@@ -65,8 +68,9 @@ pub use crate::term::{
 };
 pub use crate::value::{
     Closure, FamilyId, IntRange, SurfaceOrdering, Value, ieee_order, merge_failure_atoms,
-    surface_eq, surface_max, surface_min, surface_order,
+    surface_eq, surface_max, surface_min, surface_order, try_surface_eq,
 };
+pub use crate::value_ord::canonical_value_cmp;
 
 /// Deterministic reference evaluator over [`TermArena`] using an empty
 /// [`MemoryPorts`] host and default [`EvalConfig`].

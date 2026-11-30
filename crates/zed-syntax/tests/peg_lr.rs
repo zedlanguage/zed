@@ -347,11 +347,25 @@ AnyTwo = ANY ANY L1
         Err(PegExecError::DuplicateRule { .. })
     ));
 
-    let undef = parse_peg("A = Missing L1").unwrap();
-    assert!(matches!(
-        CompiledPeg::compile(&undef),
-        Err(PegExecError::UndefinedRule { .. })
-    ));
+    for bad_undef in [
+        "A = Missing L1",
+        "A = 'a' | Missing L1",
+        "A = 'a' Missing L1",
+        "A = Missing % ',' L1",
+        "A = 'a' % Missing L1",
+        "A = Missing* L1",
+        "A = Missing+ L1",
+        "A = Missing? L1",
+        "A = &Missing L1",
+        "A = !Missing L1",
+        "A = ('a' | Missing) L1",
+    ] {
+        let g = parse_peg(bad_undef).unwrap();
+        assert!(matches!(
+            CompiledPeg::compile(&g),
+            Err(PegExecError::UndefinedRule { .. })
+        ));
+    }
 
     let inv_range = parse_peg("A = [z-a] L1").unwrap();
     assert!(matches!(
@@ -387,6 +401,20 @@ AnyTwo = ANY ANY L1
         CompiledPeg::compile(&raw_g),
         Err(PegExecError::InvalidCharClass { .. })
     ));
+
+    let raw_lit = zed_syntax::peg::PegGrammar {
+        rules: vec![zed_syntax::peg::PegRule {
+            name: "A".into(),
+            line: 1,
+            alternatives: vec![zed_syntax::peg::PegAlt {
+                expr: zed_syntax::peg::PegExpr::Literal(r"\u{ZZZZ}\".into()),
+                layer: Some(1),
+                line: 1,
+            }],
+        }],
+    };
+    let compiled_lit = CompiledPeg::compile(&raw_lit).unwrap();
+    assert!(compiled_lit.parse("A", "").unwrap().full_match);
 
     let sep_lr = parse_peg("A = A 'x' | (B % ',') L1\nN = 'a'? L1\nB = N % 'b' L1").unwrap();
     verify_peg(&sep_lr, &[]).expect("SepList base alternative verifies");

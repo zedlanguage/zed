@@ -6,6 +6,7 @@
 
 mod decl;
 mod expr;
+mod expr_postfix;
 mod expr_primary;
 mod pat;
 mod stmt;
@@ -101,6 +102,11 @@ pub fn parse_pat(
     (parser.arena, pat_id, parser.errors)
 }
 
+/// Maximum recursive syntax nesting depth for expressions, types, and declarations.
+pub(crate) const MAX_PARSE_DEPTH: u32 = 384;
+/// Maximum recursive pattern nesting depth (lightweight frames safely support deep or-patterns).
+pub(crate) const MAX_PAT_DEPTH: u32 = 1024;
+
 /// Internal recursive-descent and Pratt parser cursor.
 pub(crate) struct Parser<'a> {
     pub(crate) source: &'a str,
@@ -111,6 +117,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) arena: AstArena,
     pub(crate) errors: Vec<SyntaxError>,
     last_error_pos: Option<usize>,
+    depth: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -130,7 +137,30 @@ impl<'a> Parser<'a> {
             arena: AstArena::new(),
             errors,
             last_error_pos: None,
+            depth: 0,
         }
+    }
+
+    /// Increments the nesting depth counter, emitting [`SyntaxError::NestingTooDeep`]
+    /// and returning `false` if [`MAX_PARSE_DEPTH`] would be exceeded.
+    pub(crate) fn enter_depth(&mut self) -> bool {
+        self.enter_depth_limit(MAX_PARSE_DEPTH)
+    }
+
+    /// Increments the nesting depth counter against an explicit `limit`.
+    pub(crate) fn enter_depth_limit(&mut self, limit: u32) -> bool {
+        if self.depth >= limit {
+            let span = self.current().span;
+            self.push_error(SyntaxError::NestingTooDeep { limit, span });
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    /// Decrements the nesting depth counter on exit from a guarded rule.
+    pub(crate) fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     /// Returns the index of the matching `)`, `]`, or `}` for `open` in `O(1)`.

@@ -12,9 +12,13 @@ use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param, PatId, StmtId, TypeId};
 
-use crate::export_hash_expr::{hash_ident_ref, hash_step_expr, hash_step_stmt, hash_struct_decl};
+use crate::export_hash_expr::{
+    hash_ident_ref, hash_local_ref, hash_step_expr, hash_step_stmt, hash_struct_decl,
+};
 use crate::export_hash_local::compute_local_helper_hashes;
-use crate::export_hash_ty::{hash_annots, hash_step_pat, hash_step_type, hash_type_params};
+use crate::export_hash_ty::{
+    AlphaScope, hash_annots, hash_step_pat, hash_step_type, hash_type_params,
+};
 
 /// Summary of a single public exported declaration for re-pin change reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,11 +79,31 @@ pub fn compute_export_summaries(
         if is_local_decl(arena, inner) || is_non_export_decl(arena, inner) {
             continue;
         }
-        let Some((name, kind)) = export_name_kind(arena, inner, interner) else {
+        let Some(kind) = export_decl_kind(arena, inner) else {
             continue;
         };
-        let digest = hash_decl_alpha(arena, raw_id, interner, &env, true);
-        summaries.push(ExportSummary { name, kind, digest });
+        let bound = decl_bound_syms(arena, inner);
+        if bound.is_empty() {
+            continue;
+        }
+        let base_digest = hash_decl_alpha(arena, raw_id, interner, &env, true);
+        let multi = bound.len() > 1;
+        for (sym, target_idx) in bound {
+            let digest = if multi {
+                let mut h = Hasher::new(Domain::Ast);
+                h.write_tag(0xE5);
+                h.write_digest(base_digest);
+                h.write_u64(u64::try_from(target_idx).unwrap_or(u64::MAX));
+                h.finish()
+            } else {
+                base_digest
+            };
+            summaries.push(ExportSummary {
+                name: interner.resolve_or_empty(sym).to_owned(),
+                kind,
+                digest,
+            });
+        }
     }
     summaries.sort_by(|a, b| (&a.name, a.kind, a.digest).cmp(&(&b.name, b.kind, b.digest)));
     summaries
@@ -130,50 +154,6 @@ pub(crate) enum HashWork {
     PopScope,
 }
 
-pub(crate) struct AlphaScope {
-    scopes: Vec<Vec<(SymId, u32)>>,
-    next_slot: u32,
-}
-
-impl AlphaScope {
-    fn new() -> Self {
-        Self {
-            scopes: vec![Vec::new()],
-            next_slot: 0,
-        }
-    }
-
-    pub(crate) fn push_scope(&mut self) {
-        self.scopes.push(Vec::new());
-    }
-
-    pub(crate) fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
-            let _ = self.scopes.pop();
-        }
-    }
-
-    pub(crate) fn bind(&mut self, sym: SymId) -> u32 {
-        let slot = self.next_slot;
-        self.next_slot = self.next_slot.saturating_add(1);
-        if let Some(top) = self.scopes.last_mut() {
-            top.push((sym, slot));
-        }
-        slot
-    }
-
-    pub(crate) fn lookup(&self, sym: SymId) -> Option<u32> {
-        for scope in self.scopes.iter().rev() {
-            for &(s, slot) in scope.iter().rev() {
-                if s == sym {
-                    return Some(slot);
-                }
-            }
-        }
-        None
-    }
-}
-
 pub(crate) fn hash_decl_alpha(
     arena: &AstArena,
     root: DeclId,
@@ -181,7 +161,7 @@ pub(crate) fn hash_decl_alpha(
     local_env: &LocalHashEnv<'_>,
     include_decl_name: bool,
 ) -> Digest {
-    let mut hasher = Hasher::new(Domain::Ast);
+    let mut h = Hasher::new(Domain::Ast);
     let mut alpha = AlphaScope::new();
     let mut work = vec![HashWork::Decl(root)];
     let mut is_root = true;
@@ -190,61 +170,37 @@ pub(crate) fn hash_decl_alpha(
         match item {
             HashWork::BindLocal(sym) => {
                 let slot = alpha.bind(sym);
-                hasher.write_tag(0xA0);
-                hasher.write_u32(slot);
+                h.write_tag(0xA0);
+                h.write_u32(slot);
             }
-            HashWork::NameRef(sym) => {
-                hash_ident_ref(sym, interner, local_env, &alpha, &mut hasher);
-            }
+            HashWork::NameRef(sym) => hash_ident_ref(sym, interner, local_env, &alpha, &mut h),
             HashWork::PushScope => alpha.push_scope(),
             HashWork::PopScope => alpha.pop_scope(),
             HashWork::Decl(id) => {
                 let is_annot = matches!(arena.decl(id), Some(Decl::Annotated { .. }));
-                let keep_name = is_root && include_decl_name;
-                let bind_in_alpha = !is_root;
+                let (keep, bind) = (is_root && include_decl_name, !is_root);
                 if !is_annot {
                     is_root = false;
                 }
                 hash_step_decl(
-                    arena,
-                    id,
-                    interner,
-                    keep_name,
-                    bind_in_alpha,
-                    &mut hasher,
-                    &mut alpha,
-                    &mut work,
+                    arena, id, interner, local_env, keep, bind, &mut h, &mut alpha, &mut work,
                 );
             }
             HashWork::Stmt(id) => {
-                hash_step_stmt(
-                    arena,
-                    id,
-                    interner,
-                    local_env,
-                    &mut hasher,
-                    &alpha,
-                    &mut work,
-                );
+                hash_step_stmt(arena, id, interner, local_env, &mut h, &alpha, &mut work);
             }
             HashWork::Expr(id) => {
-                hash_step_expr(
-                    arena,
-                    id,
-                    interner,
-                    local_env,
-                    &mut hasher,
-                    &alpha,
-                    &mut work,
-                );
+                hash_step_expr(arena, id, interner, local_env, &mut h, &alpha, &mut work);
             }
-            HashWork::Type(id) => hash_step_type(arena, id, interner, &mut hasher, &mut work),
+            HashWork::Type(id) => hash_step_type(arena, id, interner, local_env, &mut h, &mut work),
             HashWork::Pat(id) => {
-                hash_step_pat(arena, id, interner, &mut hasher, &mut alpha, &mut work);
+                hash_step_pat(
+                    arena, id, interner, local_env, &mut h, &mut alpha, &mut work,
+                );
             }
         }
     }
-    hasher.finish()
+    h.finish()
 }
 
 #[expect(
@@ -255,6 +211,7 @@ fn hash_step_decl(
     arena: &AstArena,
     id: DeclId,
     interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
     include_name: bool,
     bind_in_alpha: bool,
     h: &mut Hasher,
@@ -270,6 +227,50 @@ fn hash_step_decl(
             hash_annots(annots, interner, h, work);
             work.push(HashWork::Decl(*decl));
         }
+        Decl::Function { .. } | Decl::Method { .. } => hash_callable_decl(
+            decl,
+            interner,
+            local_env,
+            include_name,
+            bind_in_alpha,
+            h,
+            alpha,
+            work,
+        ),
+        Decl::Struct {
+            name,
+            type_params,
+            fields,
+            ..
+        } => hash_struct_decl(
+            *name,
+            include_name,
+            type_params,
+            fields,
+            interner,
+            local_env,
+            h,
+            work,
+        ),
+        other => hash_step_non_callable_decl(other, include_name, interner, h, work),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "callable alpha-hasher updates shared hasher, alpha scope, and worklist"
+)]
+fn hash_callable_decl(
+    decl: &Decl,
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    include_name: bool,
+    bind_in_alpha: bool,
+    h: &mut Hasher,
+    alpha: &mut AlphaScope,
+    work: &mut Vec<HashWork>,
+) {
+    match decl {
         Decl::Function {
             name,
             params,
@@ -303,7 +304,7 @@ fn hash_step_decl(
             ..
         } => {
             h.write_tag(0x03);
-            h.write_str(interner.resolve_or_empty(*receiver));
+            hash_local_ref(*receiver, interner, local_env, h);
             if include_name {
                 h.write_str(interner.resolve_or_empty(*name));
             }
@@ -318,13 +319,7 @@ fn hash_step_decl(
                 work,
             );
         }
-        Decl::Struct {
-            name,
-            type_params,
-            fields,
-            ..
-        } => hash_struct_decl(*name, include_name, type_params, fields, interner, h, work),
-        other => hash_step_non_callable_decl(other, include_name, interner, h, work),
+        _ => {}
     }
 }
 
@@ -462,7 +457,7 @@ fn is_non_export_decl(arena: &AstArena, id: DeclId) -> bool {
     )
 }
 
-pub(crate) fn decl_primary_sym(arena: &AstArena, id: DeclId) -> Option<SymId> {
+pub(crate) fn decl_bound_syms(arena: &AstArena, id: DeclId) -> Vec<(SymId, usize)> {
     match arena.decl(id) {
         Some(
             Decl::Function { name, .. }
@@ -470,29 +465,27 @@ pub(crate) fn decl_primary_sym(arena: &AstArena, id: DeclId) -> Option<SymId> {
             | Decl::Struct { name, .. }
             | Decl::TypeAlias { name, .. }
             | Decl::Signature { name, .. },
-        ) => Some(*name),
-        Some(Decl::Bind { targets, .. }) => targets.first().and_then(|t| match t {
-            BindTarget::Name(s) => Some(*s),
-            BindTarget::Wild => None,
-        }),
-        _ => None,
+        ) => vec![(*name, 0)],
+        Some(Decl::Bind { targets, .. }) => targets
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| match t {
+                BindTarget::Name(s) => Some((*s, idx)),
+                BindTarget::Wild => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
-fn export_name_kind(
-    arena: &AstArena,
-    id: DeclId,
-    interner: &StringInterner,
-) -> Option<(String, &'static str)> {
-    let kind = match arena.decl(id) {
-        Some(Decl::Function { .. }) => "func",
-        Some(Decl::Method { .. }) => "method",
-        Some(Decl::Struct { .. }) => "struct",
-        Some(Decl::TypeAlias { .. }) => "type",
-        Some(Decl::Bind { .. }) => "value",
-        Some(Decl::Signature { .. }) => "sig",
-        _ => return None,
-    };
-    let sym = decl_primary_sym(arena, id)?;
-    Some((interner.resolve_or_empty(sym).to_owned(), kind))
+fn export_decl_kind(arena: &AstArena, id: DeclId) -> Option<&'static str> {
+    match arena.decl(id) {
+        Some(Decl::Function { .. }) => Some("func"),
+        Some(Decl::Method { .. }) => Some("method"),
+        Some(Decl::Struct { .. }) => Some("struct"),
+        Some(Decl::TypeAlias { .. }) => Some("type"),
+        Some(Decl::Bind { .. }) => Some("value"),
+        Some(Decl::Signature { .. }) => Some("sig"),
+        _ => None,
+    }
 }

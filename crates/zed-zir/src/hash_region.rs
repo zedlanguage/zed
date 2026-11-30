@@ -60,10 +60,6 @@ impl<'a> RegionHasher<'a> {
         }
     }
 
-    pub(crate) fn has_region_digest(&self, rid: RegionId) -> bool {
-        self.region_digests.contains_key(rid)
-    }
-
     pub(crate) fn into_value_digests(self) -> DenseMap<ValueId, Digest> {
         self.value_digests
     }

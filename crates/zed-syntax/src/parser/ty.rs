@@ -20,6 +20,15 @@ impl Parser<'_> {
 
     fn parse_arrow_type(&mut self) -> TypeId {
         let start = self.current().span;
+        if !self.enter_depth() {
+            return self.arena.alloc_type(Type::Error, start);
+        }
+        let id = self.parse_arrow_type_inner(start);
+        self.leave_depth();
+        id
+    }
+
+    fn parse_arrow_type_inner(&mut self, start: zed_span::Span) -> TypeId {
         if let Some(params) = self.try_parse_arrow_params()
             && let Some(partial) = self.eat_arrow_op()
         {
@@ -156,7 +165,11 @@ impl Parser<'_> {
 
     fn parse_type_not(&mut self) -> TypeId {
         if let Some(tok) = self.eat(TokenKind::Bang) {
+            if !self.enter_depth() {
+                return self.arena.alloc_type(Type::Error, tok.span);
+            }
             let inner = self.parse_type_not();
+            self.leave_depth();
             let span = tok.span.merge(self.prev_span());
             return self.arena.alloc_type(Type::Not(inner), span);
         }

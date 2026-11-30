@@ -7,7 +7,8 @@ use zed_num::Int;
 
 use crate::coll_prims::take_n;
 use crate::error::KernelError;
-use crate::eval::{EvalBreak, EvalSession};
+use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
+use crate::family_prims::propagate_two_atoms;
 use crate::term::{ClassesMode, Prim};
 use crate::value::Value;
 
@@ -23,6 +24,63 @@ impl EvalSession<'_, '_> {
             Prim::MapImage => self.eval_map_image(args),
             Prim::Classes(mode) => self.eval_classes(mode, args),
             _ => self.eval_array_to_family(args),
+        }
+    }
+
+    pub(crate) fn eval_prim_group(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
+        let [fam_val, key_fn] = args.as_slice() else {
+            return Err(KernelError::TypeMismatch { prim: Prim::Group }.into());
+        };
+        if fam_val.is_atom() || key_fn.is_atom() {
+            return propagate_two_atoms(
+                Prim::Group,
+                fam_val,
+                key_fn,
+                fam_val.is_family_like() || matches!(fam_val, Value::Tuple(_)),
+                matches!(key_fn, Value::Closure(_)),
+                self.atoms,
+            );
+        }
+        let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
+        let two_arg = matches!(key_fn, Value::Closure(cl) if cl.params.len() == 2);
+        let mut groups: BTreeMap<Value, BTreeMap<Value, Value>> = BTreeMap::new();
+        for (k, v) in map {
+            let call_args = if two_arg {
+                vec![k.clone(), v.clone()]
+            } else {
+                vec![v.clone()]
+            };
+            let gk = match self.apply_value_call(key_fn.clone(), call_args)? {
+                EvalOutcome::Value(gv) => gv,
+                dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
+            };
+            groups.entry(gk).or_default().insert(k, v);
+        }
+        let out = groups
+            .into_iter()
+            .map(|(gk, inner)| (gk, Value::Family(inner)))
+            .collect();
+        Ok(EvalOutcome::Value(Value::Family(out)))
+    }
+
+    pub(crate) fn eval_prim_refine(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
+        let [val, pred] = args.as_slice() else {
+            return Err(KernelError::TypeMismatch { prim: Prim::Refine }.into());
+        };
+        if val.is_atom() {
+            return Ok(EvalOutcome::Value(val.clone()));
+        }
+        if pred.is_atom() {
+            return Ok(EvalOutcome::Value(pred.clone()));
+        }
+        match self.apply_value_call(pred.clone(), vec![val.clone()])? {
+            EvalOutcome::Value(Value::Bool(true)) => Ok(EvalOutcome::Value(val.clone())),
+            EvalOutcome::Value(Value::Bool(false)) => {
+                Ok(EvalOutcome::Value(Value::atom(self.atoms.invalid)))
+            }
+            EvalOutcome::Value(a) if a.is_atom() => Ok(EvalOutcome::Value(a)),
+            EvalOutcome::Value(_) => Err(KernelError::TypeMismatch { prim: Prim::Refine }.into()),
+            dep @ EvalOutcome::UndefinedDep { .. } => Ok(dep),
         }
     }
 

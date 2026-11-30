@@ -41,7 +41,7 @@ impl DomainProduct {
         let r = &congruence.residue;
         let new_lo = match lo {
             Bound::Finite(a) => {
-                let rem = a.sub(r).rem_positive(m).unwrap_or_else(|_| Int::zero());
+                let rem = a.sub(r).rem_positive(m).unwrap_or_default();
                 if rem.is_zero() {
                     Bound::Finite(a)
                 } else {
@@ -52,7 +52,7 @@ impl DomainProduct {
         };
         let new_hi = match hi {
             Bound::Finite(b) => {
-                let rem = b.sub(r).rem_positive(m).unwrap_or_else(|_| Int::zero());
+                let rem = b.sub(r).rem_positive(m).unwrap_or_default();
                 Bound::Finite(b.sub(&rem))
             }
             other => other,
@@ -238,16 +238,23 @@ impl IntDomain {
         Self::reduce(interval, congruence, None).unwrap_or_else(Self::top)
     }
 
-    /// Narrowing `self Δ next`.
+    /// Narrowing `self Δ next` satisfying `(self ⊓ next) ⊑ (self Δ next) ⊑ self`
+    /// with finite descending chains for zero-budget WTO narrowing.
     #[must_use]
     pub fn narrow(&self, next: &Self) -> Option<Self> {
         let interval = self.interval.narrow(&next.interval);
         let congruence = match self.congruence.meet(&next.congruence, DEFAULT_CRT_MAX_BITS) {
             Ok(Some(c)) => c,
             Ok(None) => return None,
-            Err(_) => next.congruence.clone(),
+            Err(_) => self.congruence.clone(),
         };
-        Self::reduce(interval, congruence, next.finite.clone())
+        let finite = match (&self.finite, &next.finite) {
+            (Some(a), Some(b)) => Some(a.intersect(b)),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        Self::reduce(interval, congruence, finite)
     }
 
     /// Exact forward addition `self + other`.
@@ -272,6 +279,18 @@ impl IntDomain {
         let interval = self.interval.mul(&other.interval);
         let congruence = self.congruence.mul(&other.congruence);
         Self::reduce(interval, congruence, None).unwrap_or_else(Self::top)
+    }
+
+    /// Sound forward Euclidean division `self div_euclid other` over nonzero divisors.
+    ///
+    /// Returns `None` when `other` contains only `0`.
+    #[must_use]
+    pub fn div_euclid(&self, other: &Self) -> Option<Self> {
+        let interval = self.interval.div_euclid(&other.interval);
+        if interval.is_empty() {
+            return None;
+        }
+        Self::reduce(interval, Congruence::top(), None)
     }
 }
 

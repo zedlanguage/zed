@@ -2,6 +2,7 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
+use zed_num::Int;
 
 use crate::error::KernelError;
 use crate::eval::{
@@ -9,10 +10,12 @@ use crate::eval::{
     break_to_outcome,
 };
 use crate::eval_frames::Frame;
-use crate::family::LazyFamilyNode;
+use crate::family::{LazyFamilyNode, is_contiguous_int_interval};
+use crate::fix_tx::{fix_pending_atom, is_fix_pending, value_contains_fix_pending};
 use crate::keypath::{KeyPath, KeyStep, OriginKind};
+use crate::port::check_port_in_pure_regions;
 use crate::prim::eval_prim_scalar;
-use crate::term::{FixKind, GuardPos, Prim, Term, TermId};
+use crate::term::{FixKind, GuardPos, PortOp, Prim, Term, TermId};
 use crate::value::{FamilyId, Value};
 
 impl EvalSession<'_, '_> {
@@ -101,6 +104,11 @@ impl EvalSession<'_, '_> {
                 Ok(FrameResult::Next(StepTarget::Eval(value_term)))
             }
             Frame::PortPushVal { port, key } => {
+                if self.in_fix_discovery() {
+                    return Ok(FrameResult::Next(StepTarget::Apply(Value::atom(
+                        self.atoms.ok,
+                    ))));
+                }
                 let kp = self.current_keypath();
                 let ack = self.ports.push(port, key, val, &kp, self.atoms)?;
                 Ok(FrameResult::Next(StepTarget::Apply(ack)))
@@ -259,6 +267,9 @@ impl EvalSession<'_, '_> {
         prim: Prim,
         args: Vec<Value>,
     ) -> Result<EvalOutcome, KernelError> {
+        if self.in_fix_discovery() && args.iter().any(is_fix_pending) {
+            return Ok(EvalOutcome::Value(fix_pending_atom()));
+        }
         match prim {
             Prim::Eq | Prim::Ne => break_to_outcome(self.eval_prim_eq_ne(prim, &args)),
             Prim::At
@@ -286,10 +297,146 @@ impl EvalSession<'_, '_> {
         let [lhs, rhs] = args else {
             return Err(KernelError::TypeMismatch { prim }.into());
         };
-        let lhs_m = self.materialize_if_finite_lazy(lhs.clone())?;
-        let rhs_m = self.materialize_if_finite_lazy(rhs.clone())?;
+        if self.in_fix_discovery()
+            && (value_contains_fix_pending(lhs) || value_contains_fix_pending(rhs))
+        {
+            return Ok(EvalOutcome::Value(fix_pending_atom()));
+        }
+        let lhs_m = self.materialize_finite_lazy_deep(lhs.clone())?;
+        let rhs_m = self.materialize_finite_lazy_deep(rhs.clone())?;
+        if self.in_fix_discovery()
+            && (value_contains_fix_pending(&lhs_m) || value_contains_fix_pending(&rhs_m))
+        {
+            return Ok(EvalOutcome::Value(fix_pending_atom()));
+        }
         eval_prim_scalar(prim, &[lhs_m, rhs_m], self.atoms)
             .map(EvalOutcome::Value)
             .map_err(EvalBreak::Err)
+    }
+
+    pub(crate) fn step_eval_port(
+        &mut self,
+        op: PortOp,
+        frames: &mut Vec<Frame>,
+    ) -> Result<StepTarget, KernelError> {
+        match op {
+            PortOp::Read { port } => {
+                check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;
+                let kp = self.current_keypath();
+                self.ports.read(port, &kp).map(StepTarget::Apply)
+            }
+            PortOp::Lookup { port, key } => {
+                check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;
+                frames.push(Frame::PortLookupKey { port });
+                Ok(StepTarget::Eval(key))
+            }
+            PortOp::Push { port, key, value } => {
+                check_port_in_pure_regions(&self.pure_stack, port, true, self.ports)?;
+                if let Some(key_term) = key {
+                    frames.push(Frame::PortPushKey {
+                        port,
+                        value_term: value,
+                    });
+                    Ok(StepTarget::Eval(key_term))
+                } else {
+                    frames.push(Frame::PortPushVal { port, key: None });
+                    Ok(StepTarget::Eval(value))
+                }
+            }
+        }
+    }
+
+    /// Evaluates `var[idx_val]` for `TupleGet`, `At`, `MapGet`, and `BytesGet`
+    /// by borrowing `var` directly without cloning `n`-element containers (`S2-37`).
+    pub(crate) fn apply_var_index_fast(
+        &mut self,
+        prim: Prim,
+        var: SymId,
+        idx_val: Value,
+    ) -> Result<FrameResult, KernelError> {
+        if self.in_fix_discovery() && is_fix_pending(&idx_val) {
+            return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
+        }
+        let Some(base_ref) = self.lookup_var_ref(var) else {
+            return Err(KernelError::UnboundVar(var));
+        };
+        if let Some(res) = self.try_borrowed_var_index(prim, base_ref, &idx_val) {
+            return res.map(|v| FrameResult::Next(StepTarget::Apply(v)));
+        }
+        if let Value::Lazy(fid) = *base_ref
+            && matches!(prim, Prim::At | Prim::MapGet)
+        {
+            let outcome = match prim {
+                Prim::At => {
+                    break_to_outcome(self.demand_lookup(fid, &idx_val).map(EvalOutcome::Value))?
+                }
+                _ => self.eval_coll_prim(Prim::MapGet, vec![Value::Lazy(fid), idx_val])?,
+            };
+            return Ok(match outcome {
+                EvalOutcome::Value(v) => FrameResult::Next(StepTarget::Apply(v)),
+                dep @ EvalOutcome::UndefinedDep { .. } => FrameResult::Suspend(dep),
+            });
+        }
+        let base = base_ref.clone();
+        match self.eval_prim_dispatch(prim, vec![base, idx_val])? {
+            EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
+            dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
+        }
+    }
+
+    fn try_borrowed_var_index(
+        &self,
+        prim: Prim,
+        base: &Value,
+        idx_val: &Value,
+    ) -> Option<Result<Value, KernelError>> {
+        match (prim, base) {
+            (Prim::TupleGet, Value::Tuple(xs)) if !idx_val.is_atom() => {
+                let Value::Int(idx) = idx_val else {
+                    return Some(Err(KernelError::TypeMismatch { prim }));
+                };
+                let val = idx
+                    .to_i64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .and_then(|i| xs.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| Value::atom(self.atoms.out_of_bounds));
+                Some(Ok(val))
+            }
+            (Prim::BytesGet, Value::Bytes(bs)) if !idx_val.is_atom() => {
+                let Value::Int(idx) = idx_val else {
+                    return Some(Err(KernelError::TypeMismatch { prim }));
+                };
+                let val = idx
+                    .to_i64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .and_then(|i| bs.get(i).copied())
+                    .map_or_else(
+                        || Value::atom(self.atoms.out_of_bounds),
+                        |b| Value::Int(Int::from(i64::from(b))),
+                    );
+                Some(Ok(val))
+            }
+            (Prim::At, Value::Family(entries)) => {
+                if let Some(v) = entries.get(idx_val) {
+                    return Some(Ok(v.clone()));
+                }
+                let miss = if is_contiguous_int_interval(entries) {
+                    self.atoms.out_of_bounds
+                } else {
+                    self.atoms.not_found
+                };
+                Some(Ok(Value::atom(miss)))
+            }
+            (Prim::MapGet, Value::Family(entries)) => Some(Ok(entries
+                .get(idx_val)
+                .cloned()
+                .unwrap_or_else(|| Value::atom(self.atoms.not_found)))),
+            (Prim::At, Value::Range(r)) => Some(Ok(match idx_val {
+                Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
+                _ => Value::atom(self.atoms.out_of_bounds),
+            })),
+            _ => None,
+        }
     }
 }

@@ -10,8 +10,11 @@ use crate::acyclic_lin::exclude_int;
 use crate::congruence::Congruence;
 use crate::constraint::{CmpOp, UtvpiConstraint, VarId};
 use crate::interval::Interval;
+use crate::preimage_float::{narrow_float_same_var, narrow_float_var_cmp_var};
 use crate::product::{IntDomain, ScalarDomain};
 use crate::refusal::DomainRefusal;
+
+pub use crate::preimage_float::narrow_float_cmp_const;
 
 /// Guard expression whose truth tightens variable domains via backward preimage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -308,30 +311,30 @@ fn narrow_scale_cmp_const(dom: &IntDomain, coeff: &Int, op: CmpOp, rhs: &Int) ->
             if !b.rem_positive(&a).is_ok_and(|r| r.is_zero()) {
                 return None;
             }
-            let exact = floor_div(&b, &a).unwrap_or_else(|_| Int::zero());
+            let exact = floor_div(&b, &a).unwrap_or_default();
             narrow_int_cmp_const(dom, CmpOp::Eq, &exact)
         }
         CmpOp::Ne => {
             if !b.rem_positive(&a).is_ok_and(|r| r.is_zero()) {
                 return Some(dom.clone());
             }
-            let exact = floor_div(&b, &a).unwrap_or_else(|_| Int::zero());
+            let exact = floor_div(&b, &a).unwrap_or_default();
             narrow_int_cmp_const(dom, CmpOp::Ne, &exact)
         }
         CmpOp::Le => {
-            let hi = floor_div(&b, &a).unwrap_or_else(|_| Int::zero());
+            let hi = floor_div(&b, &a).unwrap_or_default();
             narrow_int_cmp_const(dom, CmpOp::Le, &hi)
         }
         CmpOp::Lt => {
-            let hi = floor_div(&b.sub(&Int::one()), &a).unwrap_or_else(|_| Int::zero());
+            let hi = floor_div(&b.sub(&Int::one()), &a).unwrap_or_default();
             narrow_int_cmp_const(dom, CmpOp::Le, &hi)
         }
         CmpOp::Ge => {
-            let lo = ceil_div(&b, &a).unwrap_or_else(|_| Int::zero());
+            let lo = ceil_div(&b, &a).unwrap_or_default();
             narrow_int_cmp_const(dom, CmpOp::Ge, &lo)
         }
         CmpOp::Gt => {
-            let lo = ceil_div(&b.add(&Int::one()), &a).unwrap_or_else(|_| Int::zero());
+            let lo = ceil_div(&b.add(&Int::one()), &a).unwrap_or_default();
             narrow_int_cmp_const(dom, CmpOp::Ge, &lo)
         }
     }
@@ -403,7 +406,19 @@ fn narrow_var_cmp_var(
     let ix = check_var(env, x)?;
     let iy = check_var(env, y)?;
     if x == y {
-        let holds = matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge);
+        if let Some(holds) = narrow_float_same_var(env, ix, op) {
+            return Ok(holds);
+        }
+        let holds = match &env[ix] {
+            ScalarDomain::Top => !matches!(op, CmpOp::Lt | CmpOp::Gt),
+            _ => matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge),
+        };
+        if !holds {
+            env[ix] = ScalarDomain::Bottom;
+        }
+        return Ok(holds);
+    }
+    if let Some(holds) = narrow_float_var_cmp_var(env, ix, op, iy) {
         return Ok(holds);
     }
     if op == CmpOp::Eq {

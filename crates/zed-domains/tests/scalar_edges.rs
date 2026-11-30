@@ -6,8 +6,8 @@ use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int};
 
 use zed_domains::{
     CanonFloat, Congruence, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64,
-    FloatIntervalBf16, IntDomain, Interval, RefusalKind, ScalarDomain, UtvpiConstraint,
-    UtvpiSolution, UtvpiSolver, VarId, WtoConfig, WtoLattice, solve_wto,
+    FloatIntervalBf16, IntDomain, Interval, ScalarDomain, UtvpiConstraint, UtvpiSolution,
+    UtvpiSolver, VarId, WtoConfig, WtoLattice, solve_wto,
 };
 
 fn check_carrier<F: CanonFloat>(unrepresentable: f64) {
@@ -148,7 +148,7 @@ fn canon_float_carriers_and_scalar_product_matrix() {
     .unwrap();
     assert!(!big_iv.is_subset_of(&small_set));
     assert!(!IntDomain::top().is_subset_of(&small_set));
-    // narrow: disjoint congruences -> None; modulus overflow -> soundly falls back to next.congruence.
+    // narrow: disjoint congruences -> None; modulus overflow -> soundly preserves self.congruence.
     let odd_iv = IntDomain::reduce(
         Interval::from_i64(0, 10),
         Congruence::new(Int::from(2), Int::one()),
@@ -164,17 +164,17 @@ fn canon_float_carriers_and_scalar_product_matrix() {
     for _ in 0..11 {
         huge_p2 = huge_p2.mul(&huge_p2);
     }
-    let c1 =
-        IntDomain::reduce(Interval::top(), Congruence::new(huge_p1, Int::zero()), None).unwrap();
-    let c2 = IntDomain::reduce(
+    let c1 = IntDomain::reduce(
         Interval::top(),
-        Congruence::new(huge_p2.clone(), Int::one()),
+        Congruence::new(huge_p1.clone(), Int::zero()),
         None,
     )
     .unwrap();
+    let c2 =
+        IntDomain::reduce(Interval::top(), Congruence::new(huge_p2, Int::one()), None).unwrap();
     assert_eq!(
         c1.narrow(&c2).unwrap().congruence(),
-        &Congruence::new(huge_p2, Int::one())
+        &Congruence::new(huge_p1, Int::zero())
     );
 
     let f64_a = ScalarDomain::float64(FloatInterval64::singleton(CanonF64::new(1.0)));
@@ -247,10 +247,7 @@ fn wto_nested_loops_and_default_narrow() {
     let rep = solve_wto(
         &g,
         NodeId(0),
-        WtoConfig {
-            widen_after: 1,
-            narrow_rounds: 3,
-        },
+        WtoConfig::default(),
         |node, preds, states: &[Interval]| match node.0 {
             0 => Interval::singleton(Int::zero()),
             1 | 2 => {
@@ -314,8 +311,13 @@ fn utvpi_diff_unsat_ceil_model_and_unbounded_split() {
     u_split
         .add(UtvpiConstraint::neg_sum(VarId(0), VarId(1), Int::from(-1)))
         .unwrap();
-    assert_eq!(
-        u_split.solve().unwrap_err().kind,
-        RefusalKind::UnboundedSplit
-    );
+    let split_sol = u_split.solve().unwrap();
+    assert!(matches!(split_sol, UtvpiSolution::Sat { .. }));
+    if let UtvpiSolution::Sat { bounds, model } = split_sol {
+        assert_eq!(bounds[0], Interval::from_i64(0, 1));
+        assert_eq!(bounds[1], Interval::from_i64(0, 1));
+        assert_eq!(model[0].add(&model[1]), Int::one());
+        assert!(model[0] >= Int::zero() && model[0] <= Int::one());
+        assert!(model[1] >= Int::zero() && model[1] <= Int::one());
+    }
 }

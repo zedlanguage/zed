@@ -238,8 +238,9 @@ pub(crate) fn opaque_is_invariant(expr: &KeyExpr, k1: &[WitnessVal], k2: &[Witne
             }
             KeyExpr::VerifiedCall { args, .. } => {
                 for a in args {
-                    if eval_key_expr(a, k1) != eval_key_expr(a, k2) {
-                        return false;
+                    match (eval_key_expr(a, k1), eval_key_expr(a, k2)) {
+                        (Some(v1), Some(v2)) if v1 == v2 => {}
+                        _ => return false,
                     }
                     stack.push(a);
                 }
@@ -294,17 +295,22 @@ pub(crate) fn verify_collision_pair(
     })
 }
 
-/// Builds a concrete collision for a constant expression on any non-singleton domain.
+/// Builds a concrete collision for a constant expression by varying only a
+/// coordinate owned by `active` (never perturbing sibling coordinates).
 pub(crate) fn constant_collision(
     expr: &KeyExpr,
     domains: &[KeyDomain],
+    active: &[u32],
     nearest_entry: CatalogEntry,
     reason: &str,
     mode: CheckMode,
 ) -> InjectivityOutcome {
     if mode.wants_collision() {
-        for (idx, dom) in domains.iter().enumerate() {
-            if let Some((v1, v2)) = pick_two_distinct_vals(dom) {
+        for &coord in active {
+            let idx = coord as usize;
+            if let Some(dom) = domains.get(idx)
+                && let Some((v1, v2)) = pick_two_distinct_vals(dom)
+            {
                 let mut k1 = default_witness_vec(domains);
                 let mut k2 = k1.clone();
                 k1[idx] = v1;

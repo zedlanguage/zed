@@ -2,9 +2,11 @@
 //! (`zed/grammar/syntax.peg:112-236`), including lambdas, `else` failure tails,
 //! `~infix~` calls, UFCS method calls, and `with` updates.
 
-use crate::ast::{BinOp, CallArg, ElseArm, Expr, ExprId, FieldUpdate, Param, UnaryOp};
+use zed_span::Span;
+
+use crate::ast::{BinOp, ElseArm, Expr, ExprId, Param, RangeKind, UnaryOp};
 use crate::parser::Parser;
-use crate::token::{Keyword, TokenKind};
+use crate::token::{Keyword, SyntaxError, TokenKind};
 
 /// Operator binding powers (higher binds tighter).
 const BP_OR: u8 = 2;
@@ -27,20 +29,36 @@ impl Parser<'_> {
     /// Parses an expression in `if`/`match` head position (disallowing bare
     /// `{ ... }` blocks as `else` fallback or standalone primary).
     pub(crate) fn parse_head_expr(&mut self) -> ExprId {
-        self.parse_expr12(true)
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
+        let id = self.parse_expr12(true);
+        self.leave_depth();
+        id
     }
 
     /// Parses an additive-or-tighter expression (used for type range bounds
     /// like `int[0..=n - 1]`).
     pub(crate) fn parse_additive_expr(&mut self) -> ExprId {
-        self.parse_pratt(BP_ADD, false)
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
+        let id = self.parse_pratt(BP_ADD, false);
+        self.leave_depth();
+        id
     }
 
     pub(crate) fn parse_expr_ctx(&mut self, in_head: bool) -> ExprId {
-        if let Some(lambda) = self.try_parse_lambda() {
-            return lambda;
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
         }
-        self.parse_expr12(in_head)
+        let id = if let Some(lambda) = self.try_parse_lambda() {
+            lambda
+        } else {
+            self.parse_expr12(in_head)
+        };
+        self.leave_depth();
+        id
     }
 
     /// Parses `Expr12` (`Or` with zero or more chained `else` failure tails).
@@ -151,154 +169,186 @@ impl Parser<'_> {
         }
     }
 
+    fn check_non_assoc(
+        &mut self,
+        last_non_assoc: Option<u8>,
+        tier_bp: u8,
+        op: &'static str,
+        span: Span,
+    ) {
+        if last_non_assoc == Some(tier_bp) {
+            self.push_error(SyntaxError::NonAssociativeOp { op, span });
+        }
+    }
+
     fn parse_pratt(&mut self, min_bp: u8, in_head: bool) -> ExprId {
         let start = self.current().span;
         let mut lhs = self.parse_prefix(in_head);
         if matches!(self.arena.expr(lhs), Some(Expr::Error)) {
             return lhs;
         }
+        let mut max_next_bp = u8::MAX;
+        let mut last_non_assoc: Option<u8> = None;
 
         loop {
-            if BP_REL >= min_bp && self.at_kw(Keyword::Is) {
-                self.bump();
-                let negated = self.eat_kw(Keyword::Not).is_some();
-                let ty = self.parse_type_union();
-                let span = start.merge(self.prev_span());
-                lhs = self.arena.alloc_expr(
-                    Expr::Is {
-                        expr: lhs,
-                        negated,
-                        ty,
-                    },
-                    span,
-                );
-                continue;
-            }
-            if BP_REL >= min_bp
-                && self.at_kw(Keyword::Not)
-                && self.peek_at(1) == TokenKind::Kw(Keyword::In)
-            {
-                self.bump();
-                self.bump();
-                let rhs = self.parse_pratt(BP_REL + 1, in_head);
-                let span = start.merge(self.prev_span());
-                lhs = self.arena.alloc_expr(
-                    Expr::Binary {
-                        op: BinOp::NotIn,
-                        lhs,
-                        rhs,
-                    },
-                    span,
-                );
-                continue;
-            }
-            if BP_REDUCE >= min_bp
-                && self.at_kw(Keyword::With)
-                && self.peek_at(1) == TokenKind::LBrace
-            {
-                lhs = self.parse_with_tail(start, lhs);
-                continue;
-            }
-            if BP_RANGE >= min_bp
-                && let Some(kind) = self.eat_range_op()
-            {
-                let end = match kind {
-                    crate::ast::RangeKind::Open => None,
-                    crate::ast::RangeKind::Below | crate::ast::RangeKind::Through => {
-                        Some(self.parse_pratt(BP_RANGE + 1, in_head))
-                    }
-                };
-                let span = start.merge(self.prev_span());
-                lhs = self.arena.alloc_expr(
-                    Expr::Range {
-                        start: lhs,
-                        kind,
-                        end,
-                    },
-                    span,
-                );
-                continue;
-            }
-            if BP_INFIX >= min_bp
-                && let TokenKind::Infix(op) = self.peek()
-            {
-                self.bump();
-                let rhs = self.parse_pratt(BP_INFIX + 1, in_head);
-                let span = start.merge(self.prev_span());
-                lhs = self
-                    .arena
-                    .alloc_expr(Expr::InfixCall { op, lhs, rhs }, span);
+            if let Some((next_lhs, tier_bp, non_assoc)) = self.try_parse_special_infix(
+                start,
+                lhs,
+                min_bp,
+                max_next_bp,
+                in_head,
+                last_non_assoc,
+            ) {
+                lhs = next_lhs;
+                max_next_bp = tier_bp;
+                last_non_assoc = non_assoc;
                 continue;
             }
             let Some((op, l_bp, r_bp)) = infix_bin_op(self.peek()) else {
                 break;
             };
-            if l_bp < min_bp {
+            if l_bp < min_bp || l_bp > max_next_bp {
                 break;
             }
-            self.bump();
+            let op_tok = self.bump();
+            if matches!(l_bp, BP_EQ | BP_REL) {
+                self.check_non_assoc(last_non_assoc, l_bp, op.as_str(), op_tok.span);
+                last_non_assoc = Some(l_bp);
+            } else {
+                last_non_assoc = None;
+            }
+            max_next_bp = l_bp;
             let rhs = self.parse_pratt(r_bp, in_head);
-            let span = start.merge(self.prev_span());
-            lhs = self.arena.alloc_expr(Expr::Binary { op, lhs, rhs }, span);
+            lhs = self
+                .arena
+                .alloc_expr(Expr::Binary { op, lhs, rhs }, start.merge(self.prev_span()));
         }
         lhs
     }
 
-    fn parse_with_tail(&mut self, start: zed_span::Span, base: ExprId) -> ExprId {
-        self.bump(); // `with`
-        let open_span = self.bump().span; // `{`
-        let mut updates = Vec::new();
-        while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let u_start = self.current().span;
-            let path = self.parse_path();
-            if path.is_empty() || self.expect(TokenKind::Eq).is_none() {
-                if !self.sync_to_delim_item(TokenKind::RBrace) {
-                    break;
-                }
-                continue;
+    fn try_parse_special_infix(
+        &mut self,
+        start: Span,
+        lhs: ExprId,
+        min_bp: u8,
+        max_next_bp: u8,
+        in_head: bool,
+        last_non_assoc: Option<u8>,
+    ) -> Option<(ExprId, u8, Option<u8>)> {
+        if BP_REL >= min_bp && BP_REL <= max_next_bp {
+            if self.at_kw(Keyword::Is) {
+                let next = self.parse_is_tail(start, lhs, last_non_assoc);
+                return Some((next, BP_REL, Some(BP_REL)));
             }
-            let value = self.parse_expr();
-            let span = u_start.merge(self.prev_span());
-            updates.push(FieldUpdate { path, value, span });
-            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
-                break;
+            if self.at_kw(Keyword::Not) && self.peek_at(1) == TokenKind::Kw(Keyword::In) {
+                let op_span = self.bump().span.merge(self.bump().span);
+                self.check_non_assoc(last_non_assoc, BP_REL, "not in", op_span);
+                let rhs = self.parse_pratt(BP_REL + 1, in_head);
+                let next = self.arena.alloc_expr(
+                    Expr::Binary {
+                        op: BinOp::NotIn,
+                        lhs,
+                        rhs,
+                    },
+                    start.merge(self.prev_span()),
+                );
+                return Some((next, BP_REL, Some(BP_REL)));
             }
         }
-        self.expect_close("{", open_span, TokenKind::RBrace);
+        if BP_REDUCE >= min_bp && BP_REDUCE <= max_next_bp {
+            if self.at_kw(Keyword::With) && self.peek_at(1) == TokenKind::LBrace {
+                return Some((self.parse_with_tail(start, lhs), BP_REDUCE, None));
+            }
+            if self.eat(TokenKind::Reduce).is_some() {
+                let rhs = self.parse_postfix(in_head);
+                let next = self.arena.alloc_expr(
+                    Expr::Binary {
+                        op: BinOp::Reduce,
+                        lhs,
+                        rhs,
+                    },
+                    start.merge(self.prev_span()),
+                );
+                return Some((next, BP_REDUCE, None));
+            }
+        }
+        if BP_RANGE >= min_bp
+            && BP_RANGE <= max_next_bp
+            && let Some(next) = self.try_parse_range_tail(start, lhs, in_head, last_non_assoc)
+        {
+            return Some((next, BP_RANGE, Some(BP_RANGE)));
+        }
+        if BP_INFIX >= min_bp
+            && BP_INFIX <= max_next_bp
+            && let TokenKind::Infix(op) = self.peek()
+        {
+            self.bump();
+            let rhs = self.parse_pratt(BP_INFIX + 1, in_head);
+            let next = self.arena.alloc_expr(
+                Expr::InfixCall { op, lhs, rhs },
+                start.merge(self.prev_span()),
+            );
+            return Some((next, BP_INFIX, None));
+        }
+        None
+    }
+
+    fn parse_is_tail(&mut self, start: Span, lhs: ExprId, last_non_assoc: Option<u8>) -> ExprId {
+        let op_tok = self.bump();
+        let negated = self.eat_kw(Keyword::Not).is_some();
+        let op_name = if negated { "is not" } else { "is" };
+        self.check_non_assoc(last_non_assoc, BP_REL, op_name, op_tok.span);
+        let ty = self.parse_type_union();
+        self.arena.alloc_expr(
+            Expr::Is {
+                expr: lhs,
+                negated,
+                ty,
+            },
+            start.merge(self.prev_span()),
+        )
+    }
+
+    fn try_parse_range_tail(
+        &mut self,
+        start: Span,
+        lhs: ExprId,
+        in_head: bool,
+        last_non_assoc: Option<u8>,
+    ) -> Option<ExprId> {
+        let op_span = self.current().span;
+        let kind = self.eat_range_op()?;
+        self.check_non_assoc(last_non_assoc, BP_RANGE, kind.as_str(), op_span);
+        let end = match kind {
+            RangeKind::Open => None,
+            RangeKind::Below | RangeKind::Through => Some(self.parse_pratt(BP_RANGE + 1, in_head)),
+        };
         let span = start.merge(self.prev_span());
-        self.arena.alloc_expr(Expr::With { base, updates }, span)
+        Some(self.arena.alloc_expr(
+            Expr::Range {
+                start: lhs,
+                kind,
+                end,
+            },
+            span,
+        ))
     }
 
     fn parse_prefix(&mut self, in_head: bool) -> ExprId {
         let tok = self.current();
-        match tok.kind {
-            TokenKind::Minus => {
-                self.bump();
-                let operand = self.parse_pratt(BP_PREFIX, in_head);
-                let span = tok.span.merge(self.prev_span());
-                self.arena.alloc_expr(
-                    Expr::Unary {
-                        op: UnaryOp::Neg,
-                        operand,
-                    },
-                    span,
-                )
-            }
-            TokenKind::Bang => {
-                self.bump();
-                let operand = self.parse_pratt(BP_PREFIX, in_head);
-                let span = tok.span.merge(self.prev_span());
-                self.arena.alloc_expr(
-                    Expr::Unary {
-                        op: UnaryOp::Not,
-                        operand,
-                    },
-                    span,
-                )
-            }
-            _ => self.parse_power(in_head),
+        let op = match tok.kind {
+            TokenKind::Minus => UnaryOp::Neg,
+            TokenKind::Bang => UnaryOp::Not,
+            _ => return self.parse_power(in_head),
+        };
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, tok.span);
         }
+        self.bump();
+        let operand = self.parse_pratt(BP_PREFIX, in_head);
+        self.leave_depth();
+        let span = tok.span.merge(self.prev_span());
+        self.arena.alloc_expr(Expr::Unary { op, operand }, span)
     }
 
     fn parse_power(&mut self, in_head: bool) -> ExprId {
@@ -308,8 +358,12 @@ impl Parser<'_> {
             return base;
         }
         if self.eat(TokenKind::Caret).is_some() {
+            if !self.enter_depth() {
+                return self.arena.alloc_expr(Expr::Error, self.current().span);
+            }
             // Right-associative: `a ^ b ^ c == a ^ (b ^ c)` and `2 ^ -1 == 2 ^ (-1)`.
             let exp = self.parse_prefix(in_head);
+            self.leave_depth();
             let span = start.merge(self.prev_span());
             return self.arena.alloc_expr(
                 Expr::Binary {
@@ -321,125 +375,6 @@ impl Parser<'_> {
             );
         }
         base
-    }
-
-    fn parse_postfix(&mut self, in_head: bool) -> ExprId {
-        let start = self.current().span;
-        let mut cur = self.parse_primary(in_head);
-        if matches!(self.arena.expr(cur), Some(Expr::Error)) {
-            return cur;
-        }
-        loop {
-            match self.peek() {
-                TokenKind::LParen => {
-                    let args = self.parse_call_args();
-                    let span = start.merge(self.prev_span());
-                    cur = self
-                        .arena
-                        .alloc_expr(Expr::Call { callee: cur, args }, span);
-                }
-                TokenKind::LBracket => {
-                    self.bump();
-                    let index = self.parse_expr();
-                    self.expect(TokenKind::RBracket);
-                    let span = start.merge(self.prev_span());
-                    cur = self.arena.alloc_expr(
-                        Expr::Index {
-                            receiver: cur,
-                            index,
-                        },
-                        span,
-                    );
-                }
-                TokenKind::Dot => {
-                    self.bump();
-                    let Some((field, _)) = self.expect_ident("field or method name") else {
-                        break;
-                    };
-                    if self.at(TokenKind::LParen) {
-                        let args = self.parse_call_args();
-                        let span = start.merge(self.prev_span());
-                        cur = self.arena.alloc_expr(
-                            Expr::MethodCall {
-                                receiver: cur,
-                                method: field,
-                                args,
-                            },
-                            span,
-                        );
-                    } else {
-                        let span = start.merge(self.prev_span());
-                        cur = self.arena.alloc_expr(
-                            Expr::Field {
-                                receiver: cur,
-                                field,
-                            },
-                            span,
-                        );
-                    }
-                }
-                TokenKind::QuestionDot => {
-                    self.bump();
-                    let Some((field, _)) = self.expect_ident("field name after `?.`") else {
-                        break;
-                    };
-                    let span = start.merge(self.prev_span());
-                    cur = self.arena.alloc_expr(
-                        Expr::SafeField {
-                            receiver: cur,
-                            field,
-                        },
-                        span,
-                    );
-                }
-                TokenKind::ColonColon => {
-                    self.bump();
-                    let Some((facet, _)) = self.expect_ident("facet name after `::`") else {
-                        break;
-                    };
-                    let span = start.merge(self.prev_span());
-                    cur = self.arena.alloc_expr(
-                        Expr::ReadFacet {
-                            receiver: cur,
-                            facet,
-                        },
-                        span,
-                    );
-                }
-                _ => break,
-            }
-        }
-        cur
-    }
-
-    pub(crate) fn parse_call_args(&mut self) -> Vec<CallArg> {
-        let open_span = self.bump().span; // `(`
-        let mut args = Vec::new();
-        while !self.at(TokenKind::RParen) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let arg_start = self.current().span;
-            let (label, value) = if matches!(self.peek(), TokenKind::Ident(_))
-                && self.peek_at(1) == TokenKind::Colon
-            {
-                let sym = self.expect_ident("argument name").map(|(s, _)| s);
-                self.bump(); // `:`
-                let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
-                    None
-                } else {
-                    Some(self.parse_expr())
-                };
-                (sym, val)
-            } else {
-                (None, Some(self.parse_expr()))
-            };
-            let span = arg_start.merge(self.prev_span());
-            args.push(CallArg { label, value, span });
-            if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
-                break;
-            }
-        }
-        self.expect_close("(", open_span, TokenKind::RParen);
-        args
     }
 }
 
@@ -459,7 +394,6 @@ fn infix_bin_op(kind: TokenKind) -> Option<(BinOp, u8, u8)> {
         TokenKind::Gt => Some((BinOp::Gt, BP_REL, BP_REL + 1)),
         TokenKind::Ge => Some((BinOp::Ge, BP_REL, BP_REL + 1)),
         TokenKind::Kw(Keyword::In) => Some((BinOp::In, BP_REL, BP_REL + 1)),
-        TokenKind::Reduce => Some((BinOp::Reduce, BP_REDUCE, BP_REDUCE + 1)),
         TokenKind::Plus => Some((BinOp::Add, BP_ADD, BP_ADD + 1)),
         TokenKind::Minus => Some((BinOp::Sub, BP_ADD, BP_ADD + 1)),
         TokenKind::PlusPlus => Some((BinOp::Concat, BP_ADD, BP_ADD + 1)),

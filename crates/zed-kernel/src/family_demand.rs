@@ -1,6 +1,6 @@
 //! Zero-clone demand-driven lookups and key membership over lazy families.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
 
 use zed_intern::SymId;
 
@@ -25,8 +25,8 @@ impl EvalSession<'_, '_> {
         match tag {
             ContainsTag::Known(res) => Ok(res),
             ContainsTag::Delegate(next) => self.family_contains_key(next, key),
-            ContainsTag::Discard(source, kv, vv, pred, mode, caps) => {
-                self.discard_contains_key(fid, key, source, kv, vv, pred, mode, &caps)
+            ContainsTag::Discard(source, kv, vv, pred, mode) => {
+                self.discard_contains_key(fid, key, source, kv, vv, pred, mode)
             }
             ContainsTag::Reindex => {
                 self.ensure_reindex_materialized(fid)?;
@@ -54,6 +54,9 @@ impl EvalSession<'_, '_> {
             LazyFamilyNode::Concrete { entries, .. } => {
                 ContainsTag::Known(entries.contains_key(key))
             }
+            LazyFamilyNode::PMap { root } => {
+                ContainsTag::Known(self.families.pmaps.contains_key(*root, key))
+            }
             LazyFamilyNode::Range(r) => {
                 ContainsTag::Known(matches!(key, Value::Int(k) if r.contains_int(k)))
             }
@@ -76,18 +79,11 @@ impl EvalSession<'_, '_> {
                 val_var,
                 pred,
                 mode,
-                captures,
                 decided,
+                ..
             } => match decided.get(key) {
                 Some(dec) => ContainsTag::Known(!matches!(dec, DiscardDecision::Drop)),
-                None => ContainsTag::Discard(
-                    *source,
-                    *key_var,
-                    *val_var,
-                    *pred,
-                    *mode,
-                    captures.clone(),
-                ),
+                None => ContainsTag::Discard(*source, *key_var, *val_var, *pred, *mode),
             },
             LazyFamilyNode::Reindex {
                 materialized: Some(m),
@@ -104,7 +100,7 @@ impl EvalSession<'_, '_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "explicit field copies avoid cloning the LazyFamilyNode cache"
+        reason = "passes unpacked copyable Discard fields without cloning captures or caches"
     )]
     fn discard_contains_key(
         &mut self,
@@ -115,31 +111,25 @@ impl EvalSession<'_, '_> {
         vv: SymId,
         pred: TermId,
         mode: DiscardMode,
-        caps: &BTreeMap<SymId, Value>,
     ) -> Result<bool, EvalBreak> {
         if !self.family_contains_key(source, key)? {
             return Ok(false);
         }
         let src_val = self.demand_lookup(source, key)?;
-        let dec = self.eval_discard_entry(key, &src_val, kv, vv, pred, mode, caps)?;
+        let dec = self.eval_discard_entry(fid, key, &src_val, kv, vv, pred, mode)?;
         let kept = !matches!(dec, DiscardDecision::Drop);
-        if let Some(LazyFamilyNode::Discard { decided, .. }) = self.families.get_mut(fid) {
-            decided.insert(key.clone(), dec);
-        }
+        self.cache_discard_entry(fid, key.clone(), dec);
         Ok(kept)
     }
 
     fn drop_contains_key(&mut self, fid: FamilyId, key: &Value) -> Result<bool, EvalBreak> {
-        let mut cursor = self.open_cursor(fid)?;
-        while let Some((k, _)) = self.next_cursor_item(&mut cursor)? {
-            if &k == key {
-                return Ok(true);
-            }
-            if &k > key {
-                return Ok(false);
-            }
+        let (source, Some(first_kept)) = self.drop_first_kept_key(fid)? else {
+            return Ok(false);
+        };
+        if self.cmp_keys(key, &first_kept) == Ordering::Less {
+            return Ok(false);
         }
-        Ok(false)
+        self.family_contains_key(source, key)
     }
 
     fn gen_contains_key(&mut self, fid: FamilyId, key: &Value) -> Result<bool, EvalBreak> {
@@ -157,11 +147,17 @@ impl EvalSession<'_, '_> {
     }
 
     /// Evaluates a demand-driven single-key lookup `fid[key]` without cloning
-    /// caches or materializing unrelated entries.
+    /// captures/caches or materializing unrelated entries (`S2-01`/`S2-37`).
     pub(crate) fn demand_lookup(&mut self, fid: FamilyId, key: &Value) -> Result<Value, EvalBreak> {
         match self.classify_lookup(fid, key) {
             LookupPlan::Ready(val) => Ok(val),
-            LookupPlan::Fix => self.resolve_definedness_key(fid, key),
+            LookupPlan::Fix => {
+                if self.is_fix_active(fid) {
+                    self.lookup_active_fix_value(fid, key)
+                } else {
+                    self.resolve_definedness_key(fid, key)
+                }
+            }
             LookupPlan::Defer(action) => self.finish_demand_lookup(fid, key, action),
         }
     }
@@ -187,6 +183,13 @@ impl EvalSession<'_, '_> {
                         .unwrap_or_else(|| Value::atom(miss)),
                 )
             }
+            LazyFamilyNode::PMap { root } => LookupPlan::Ready(
+                self.families
+                    .pmaps
+                    .get(*root, key)
+                    .cloned()
+                    .unwrap_or_else(|| self.miss_atom_for(fid)),
+            ),
             LazyFamilyNode::Range(r) => LookupPlan::Ready(match key {
                 Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                 _ => Value::atom(self.atoms.out_of_bounds),
@@ -195,33 +198,22 @@ impl EvalSession<'_, '_> {
                 domain,
                 key_var,
                 body,
-                captures,
                 cache,
+                ..
             } => match cache.get(key) {
                 Some(cached) => LookupPlan::Ready(cached.clone()),
-                None => LookupPlan::Defer(LookupAction::Fam(
-                    *domain,
-                    *key_var,
-                    *body,
-                    captures.clone(),
-                )),
+                None => LookupPlan::Defer(LookupAction::Fam(*domain, *key_var, *body)),
             },
             LazyFamilyNode::Map {
                 source,
                 key_var,
                 val_var,
                 new_val,
-                captures,
                 cache,
+                ..
             } => match cache.get(key) {
                 Some(cached) => LookupPlan::Ready(cached.clone()),
-                None => LookupPlan::Defer(LookupAction::Map(
-                    *source,
-                    *key_var,
-                    *val_var,
-                    *new_val,
-                    captures.clone(),
-                )),
+                None => LookupPlan::Defer(LookupAction::Map(*source, *key_var, *val_var, *new_val)),
             },
             other => self.classify_derived_lookup(other, key),
         }
@@ -246,17 +238,12 @@ impl EvalSession<'_, '_> {
                 val_var,
                 pred,
                 mode,
-                captures,
                 decided,
+                ..
             } => match decided.get(key) {
                 Some(dec) => LookupPlan::Ready(decision_to_value(dec, self.atoms.not_found)),
                 None => LookupPlan::Defer(LookupAction::Discard(
-                    *source,
-                    *key_var,
-                    *val_var,
-                    *pred,
-                    *mode,
-                    captures.clone(),
+                    *source, *key_var, *val_var, *pred, *mode,
                 )),
             },
             LazyFamilyNode::Take { .. } | LazyFamilyNode::Slice { .. } => {
@@ -276,15 +263,15 @@ impl EvalSession<'_, '_> {
         action: LookupAction,
     ) -> Result<Value, EvalBreak> {
         match action {
-            LookupAction::Fam(domain, key_var, body, captures) => {
-                self.finish_fam_lookup(fid, key, domain, key_var, body, &captures)
+            LookupAction::Fam(domain, key_var, body) => {
+                self.finish_fam_lookup(fid, key, domain, key_var, body)
             }
-            LookupAction::Map(source, key_var, val_var, new_val, captures) => {
-                self.finish_map_lookup(fid, key, source, key_var, val_var, new_val, &captures)
+            LookupAction::Map(source, key_var, val_var, new_val) => {
+                self.finish_map_lookup(fid, key, source, key_var, val_var, new_val)
             }
             LookupAction::Reindex => self.finish_reindex_lookup(fid, key),
-            LookupAction::Discard(source, kv, vv, pred, mode, caps) => {
-                self.finish_discard_lookup(fid, key, source, kv, vv, pred, mode, &caps)
+            LookupAction::Discard(source, kv, vv, pred, mode) => {
+                self.finish_discard_lookup(fid, key, source, kv, vv, pred, mode)
             }
             LookupAction::Materialize => {
                 let map = self.materialize_family_id(fid)?;
@@ -305,19 +292,18 @@ impl EvalSession<'_, '_> {
         domain: FamilyId,
         key_var: SymId,
         body: TermId,
-        captures: &BTreeMap<SymId, Value>,
     ) -> Result<Value, EvalBreak> {
         if !self.family_contains_key(domain, key)? {
             return Ok(self.miss_atom_for(domain));
         }
         let val = self.eval_entry_body(
             PureRegionKind::Fam,
+            fid,
             key,
-            captures,
             &[(key_var, key.clone())],
             body,
         )?;
-        if self.provenance.is_some() {
+        if self.provenance.is_some() && !self.in_fix_discovery() {
             self.record_entry_provenance(
                 body,
                 KeyPath::from_value(key),
@@ -326,16 +312,10 @@ impl EvalSession<'_, '_> {
                 &val,
             );
         }
-        if let Some(LazyFamilyNode::Fam { cache, .. }) = self.families.get_mut(fid) {
-            cache.insert(key.clone(), val.clone());
-        }
+        self.cache_fam_entry(fid, key.clone(), val.clone());
         Ok(val)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "identity-key map lookup passes family id, key, source, binders, body, and captures"
-    )]
     fn finish_map_lookup(
         &mut self,
         fid: FamilyId,
@@ -344,7 +324,6 @@ impl EvalSession<'_, '_> {
         key_var: SymId,
         val_var: Option<SymId>,
         new_val: TermId,
-        captures: &BTreeMap<SymId, Value>,
     ) -> Result<Value, EvalBreak> {
         if !self.family_contains_key(source, key)? {
             return Ok(self.miss_atom_for(source));
@@ -354,14 +333,12 @@ impl EvalSession<'_, '_> {
         if let Some(vv) = val_var {
             binds.push((vv, src_val));
         }
-        let val = self.eval_entry_body(PureRegionKind::Reindex, key, captures, &binds, new_val)?;
-        if self.provenance.is_some() {
+        let val = self.eval_entry_body(PureRegionKind::Reindex, fid, key, &binds, new_val)?;
+        if self.provenance.is_some() && !self.in_fix_discovery() {
             let kp = KeyPath::from_value(key);
             self.record_entry_provenance(new_val, kp.clone(), vec![kp], OriginKind::MapEntry, &val);
         }
-        if let Some(LazyFamilyNode::Map { cache, .. }) = self.families.get_mut(fid) {
-            cache.insert(key.clone(), val.clone());
-        }
+        self.cache_map_entry(fid, key.clone(), val.clone());
         Ok(val)
     }
 
@@ -381,7 +358,7 @@ impl EvalSession<'_, '_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "discard lookup passes family id, key, source, binders, pred, mode, and captures"
+        reason = "passes unpacked copyable Discard fields without cloning captures or caches"
     )]
     fn finish_discard_lookup(
         &mut self,
@@ -392,20 +369,17 @@ impl EvalSession<'_, '_> {
         vv: SymId,
         pred: TermId,
         mode: DiscardMode,
-        caps: &BTreeMap<SymId, Value>,
     ) -> Result<Value, EvalBreak> {
         if !self.family_contains_key(source, key)? {
             return Ok(Value::atom(self.atoms.not_found));
         }
         let src_val = self.demand_lookup(source, key)?;
-        let dec = self.eval_discard_entry(key, &src_val, kv, vv, pred, mode, caps)?;
+        let dec = self.eval_discard_entry(fid, key, &src_val, kv, vv, pred, mode)?;
         let out = decision_to_value(&dec, self.atoms.not_found);
-        if self.provenance.is_some() {
+        if self.provenance.is_some() && !self.in_fix_discovery() {
             self.record_discard_provenance(pred, key, &out, &dec);
         }
-        if let Some(LazyFamilyNode::Discard { decided, .. }) = self.families.get_mut(fid) {
-            decided.insert(key.clone(), dec);
-        }
+        self.cache_discard_entry(fid, key.clone(), dec);
         Ok(out)
     }
 }
@@ -413,14 +387,7 @@ impl EvalSession<'_, '_> {
 enum ContainsTag {
     Known(bool),
     Delegate(FamilyId),
-    Discard(
-        FamilyId,
-        SymId,
-        SymId,
-        TermId,
-        DiscardMode,
-        BTreeMap<SymId, Value>,
-    ),
+    Discard(FamilyId, SymId, SymId, TermId, DiscardMode),
     Reindex,
     Materialize,
     Drop,
@@ -434,23 +401,10 @@ enum LookupPlan {
 }
 
 enum LookupAction {
-    Fam(FamilyId, SymId, TermId, BTreeMap<SymId, Value>),
-    Map(
-        FamilyId,
-        SymId,
-        Option<SymId>,
-        TermId,
-        BTreeMap<SymId, Value>,
-    ),
+    Fam(FamilyId, SymId, TermId),
+    Map(FamilyId, SymId, Option<SymId>, TermId),
     Reindex,
-    Discard(
-        FamilyId,
-        SymId,
-        SymId,
-        TermId,
-        DiscardMode,
-        BTreeMap<SymId, Value>,
-    ),
+    Discard(FamilyId, SymId, SymId, TermId, DiscardMode),
     Materialize,
     DropScan,
     Gen,

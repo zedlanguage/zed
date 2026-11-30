@@ -15,8 +15,10 @@ use crate::value::{Value, merge_failure_atoms};
 /// Iterative binary-decomposition canonical balanced tree reducer.
 ///
 /// For `n` elements in order, maintains complete power-of-two blocks from
-/// largest to smallest (`<= 64` entries) and combines remaining blocks left to
-/// right on [`Self::finish`]. Exact cost: `n - 1` combines, `O(log n)` space.
+/// largest to smallest (`<= 64` entries) and combines remaining blocks right to
+/// left (smallest upward) on [`Self::finish`] matching `design/03-03 §3.4`
+/// (`reduce_tree(x[0..<n]) = op(reduce_tree(x[0..<p]), reduce_tree(x[p..<n]))`).
+/// Exact cost: `n - 1` combines, `O(log n)` space.
 #[derive(Clone, Debug, Default)]
 pub struct CanonicalTreeFold {
     blocks: Vec<(u32, Value)>,
@@ -45,33 +47,34 @@ impl CanonicalTreeFold {
         Ok(())
     }
 
-    /// Finishes the reduction by combining remaining power-of-two blocks left to right.
+    /// Finishes the reduction by combining remaining power-of-two blocks right to left
+    /// (smallest upward) matching `design/03-03 §3.4`.
     pub fn finish(
         self,
         combine: &mut impl FnMut(Value, Value) -> Result<Value, KernelError>,
     ) -> Result<Option<Value>, KernelError> {
-        let mut iter = self.blocks.into_iter().map(|(_, v)| v);
+        let mut iter = self.blocks.into_iter().rev().map(|(_, v)| v);
         let Some(mut acc) = iter.next() else {
             return Ok(None);
         };
-        for right in iter {
-            acc = combine(acc, right)?;
+        for left in iter {
+            acc = combine(left, acc)?;
         }
         Ok(Some(acc))
     }
 
     /// Evaluates the current prefix reduction without consuming the tree
-    /// (used for canonical-tree prefix scans).
+    /// (used for canonical-tree prefix scans), combining blocks right to left.
     pub fn current_prefix(
         &self,
         combine: &mut impl FnMut(Value, Value) -> Result<Value, KernelError>,
     ) -> Result<Option<Value>, KernelError> {
-        let mut iter = self.blocks.iter().map(|(_, v)| v.clone());
+        let mut iter = self.blocks.iter().rev().map(|(_, v)| v.clone());
         let Some(mut acc) = iter.next() else {
             return Ok(None);
         };
-        for right in iter {
-            acc = combine(acc, right)?;
+        for left in iter {
+            acc = combine(left, acc)?;
         }
         Ok(Some(acc))
     }
@@ -101,16 +104,17 @@ impl CompensatedSum {
         self.blocks.push((height, cur));
     }
 
-    /// Finishes the compensated sum and canonicalizes any NaN result.
+    /// Finishes the compensated sum right-to-left (smallest upward), preserving
+    /// IEEE `-0.0` when compensation is zero, and canonicalizes any NaN result.
     #[must_use]
     pub fn finish(self) -> Option<CanonF64> {
-        let mut iter = self.blocks.into_iter().map(|(_, pair)| pair);
+        let mut iter = self.blocks.into_iter().rev().map(|(_, pair)| pair);
         let mut acc = iter.next()?;
-        for right in iter {
-            acc = neumaier_combine(acc, right);
+        for left in iter {
+            acc = neumaier_combine(left, acc);
         }
         let (s, c) = acc;
-        let final_val = if s.is_finite() { s + c } else { s };
+        let final_val = if s.is_finite() && c != 0.0 { s + c } else { s };
         Some(CanonF64::new(final_val))
     }
 }
@@ -138,7 +142,16 @@ pub fn fold_values_prim(
 ) -> Result<Value, KernelError> {
     let mut iter = values.into_iter();
     let Some(first) = iter.next() else {
-        return Ok(identity.unwrap_or_else(|| default_empty_identity(prim, atoms)));
+        if matches!(policy, FoldPolicy::Compensated) && prim != Prim::Add {
+            return Err(KernelError::TypeMismatch { prim });
+        }
+        return Ok(identity.unwrap_or_else(|| {
+            if matches!(policy, FoldPolicy::Compensated) {
+                Value::F64(CanonF64::new(-0.0))
+            } else {
+                default_empty_identity(prim, atoms)
+            }
+        }));
     };
 
     let mut found_atoms = Vec::new();
@@ -168,6 +181,9 @@ pub fn fold_values_prim(
     if matches!(policy, FoldPolicy::Compensated) {
         return Err(KernelError::TypeMismatch { prim });
     }
+    if prim == Prim::Concat && matches!(expected_kind, Some(CarrierKind::Str)) {
+        return Ok(fold_concat_strings(first, iter));
+    }
     if matches!(policy, FoldPolicy::CanonicalTree) {
         let mut tree = CanonicalTreeFold::new();
         let mut combine = |a: Value, b: Value| eval_prim_scalar(prim, &[a, b], atoms);
@@ -185,6 +201,28 @@ pub fn fold_values_prim(
         acc = eval_prim_scalar(prim, &[acc, next], atoms)?;
     }
     Ok(acc)
+}
+
+fn fold_concat_strings(first: Value, rest: std::vec::IntoIter<Value>) -> Value {
+    let mut total_len = match &first {
+        Value::Str(s) => s.len(),
+        _ => 0,
+    };
+    for v in rest.as_slice() {
+        if let Value::Str(s) = v {
+            total_len = total_len.saturating_add(s.len());
+        }
+    }
+    let mut out = String::with_capacity(total_len);
+    if let Value::Str(s) = first {
+        out.push_str(&s);
+    }
+    for v in rest {
+        if let Value::Str(s) = v {
+            out.push_str(&s);
+        }
+    }
+    Value::Str(out)
 }
 
 fn fold_f64_values(

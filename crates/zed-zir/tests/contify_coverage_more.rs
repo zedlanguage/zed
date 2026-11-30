@@ -173,9 +173,9 @@ fn multi_continuation_unsaturated_post_tail_ops_zero_result_and_kept_tail_apply(
     )?;
     b.set_region_results(b_km, &kmc)?;
 
-    // Also unowned region to cover unowned-root handling in hierarchy builder.
-    let (orphan_r, _) = b.create_region(RegionKind::Function, &[])?;
-    b.set_region_results(orphan_r, &[])?;
+    // Empty secondary helper function.
+    let (_, empty_r, _) = b.begin_function(interner.intern("empty_helper"), &[], false, syn)?;
+    b.set_region_results(empty_r, &[])?;
 
     let (_, sel) = b.emit_const(r0, ConstVal::Int(Int::from(0)), int_f.clone(), syn)?;
     let (_, top_g) = b.emit_gamma(r0, sel, &[], &[b_div, b_ok, b_km], &[int_f], syn)?;
@@ -329,5 +329,77 @@ fn single_entry_asymmetric_mutual_loop_pads_missing_initial_slots() -> TestRes {
     )?;
     assert_eq!(stats.recursive_lambdas_lowered, 2);
     assert_eq!(stats.theta_loops_created, 1);
+    Ok(())
+}
+
+#[test]
+fn partial_collection_ops_after_call_block_tail_contification_while_total_ops_allow_it() -> TestRes
+{
+    let mut interner = Interner::new();
+    let syn = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let map_f = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+    let bytes_f = EdgeFact::typed(ZirType::Bytes);
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let rng_f = EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int)));
+    let fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, ps) = b.begin_function(
+        interner.intern("partial_leaf_cases"),
+        &[
+            ParamSpec::new(int_f.clone()),
+            ParamSpec::new(map_f),
+            ParamSpec::new(bytes_f),
+            ParamSpec::new(arr_f),
+            ParamSpec::new(rng_f),
+        ],
+        true,
+        syn,
+    )?;
+    b.set_entry(fid);
+
+    // Helper: creates a gamma branch calling a local lambda `k`, followed by an extra op.
+    let mut mk_branch = |op: PrimOp, args: &[zed_zir::ValueId]| -> Result<_, zed_zir::ZirError> {
+        let (lr, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
+        b.set_region_results(lr, &[lp[0]])?;
+        let (ln, lv) = b.emit_lambda(r0, lr, 1, 1, &[], fn_f.clone(), syn)?;
+        let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, call_out) = b.emit_apply(
+            br,
+            ApplyTarget::Indirect,
+            &[lv, ps[0]],
+            std::slice::from_ref(&int_f),
+            syn,
+        )?;
+        let _ = b.emit_prim(br, op, args, int_f.clone(), syn)?;
+        b.set_region_results(br, &call_out)?;
+        Ok((ln, br))
+    };
+
+    let (map_get_lam, b0) = mk_branch(PrimOp::MapGet, &[ps[1], ps[0]])?;
+    let (bytes_get_lam, b1) = mk_branch(PrimOp::BytesGet, &[ps[2], ps[0]])?;
+    let (arr_pop_lam, b2) = mk_branch(PrimOp::ArrayPop, &[ps[3]])?;
+    let (rng_len_lam, b3) = mk_branch(PrimOp::RangeLen, &[ps[4]])?;
+    let (map_len_lam, b4) = mk_branch(PrimOp::MapLen, &[ps[1]])?;
+
+    let (_, g_out) = b.emit_gamma(r0, ps[0], &[], &[b0, b1, b2, b3, b4], &[int_f], syn)?;
+    b.set_region_results(r0, &g_out)?;
+    let module = b.finish();
+
+    let plan = analyze_contification(&module)?;
+    for partial_lam in [map_get_lam, bytes_get_lam, arr_pop_lam, rng_len_lam] {
+        assert_eq!(
+            plan.decision(partial_lam),
+            Some(ContifyDecision::Kept(ContifySkipReason::NonTailCall))
+        );
+    }
+    assert!(
+        plan.decision(map_len_lam)
+            .is_some_and(ContifyDecision::is_contified)
+    );
     Ok(())
 }

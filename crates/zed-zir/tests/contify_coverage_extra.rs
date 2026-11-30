@@ -284,20 +284,25 @@ fn escape_refinement_param_merge_uncalled_cycle_and_unowned_caller() -> TestRes 
         syn,
     )?;
 
-    // (4) Uncalled self-referencing lambda in an unowned region (tests `caller == None` & `Uncalled`).
-    let (unowned_r, up) =
-        b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+    // (4) Helper function with a non-tail indirect call to local lambda `ul` (`NonTailCall`).
+    let (_, helper_r, up) = b.begin_function(
+        interner.intern("non_tail_helper"),
+        &[ParamSpec::new(int_f.clone())],
+        false,
+        syn,
+    )?;
     let (ul_r, ulp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
     b.set_region_results(ul_r, &[ulp[0]])?;
-    let (ul_n, ul_v) = b.emit_lambda(unowned_r, ul_r, 1, 1, &[], unk_f.clone(), syn)?;
+    let (ul_n, ul_v) = b.emit_lambda(helper_r, ul_r, 1, 1, &[], unk_f.clone(), syn)?;
     let (_, uc) = b.emit_apply(
-        unowned_r,
+        helper_r,
         ApplyTarget::Indirect,
         &[ul_v, up[0]],
         std::slice::from_ref(&int_f),
         syn,
     )?;
-    b.set_region_results(unowned_r, &uc)?;
+    let (_, u_add) = b.emit_prim(helper_r, PrimOp::Add, &[uc[0], up[0]], int_f.clone(), syn)?;
+    b.set_region_results(helper_r, &[u_add])?;
 
     // (5) Non-tail call `u_arg(a4)` where `u_arg` is a non-contified lambda, triggering `propagate_closing_refinement`!
     let (a4_r, a4p) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;

@@ -8,8 +8,8 @@ use zed_intern::Interner;
 use zed_num::Int;
 
 use zed_kernel::{
-    BuiltinAtoms, Commutes, DiscardMode, EvalConfig, FixKind, FixSchedule, KernelError,
-    MemoryPorts, PortOp, Prim, ReindexWitness, Term, TermArena, TermId, Value, eval,
+    BuiltinAtoms, Commutes, DiscardMode, EvalConfig, EvalSession, FixKind, FixSchedule,
+    KernelError, MemoryPorts, PortOp, Prim, ReindexWitness, Term, TermArena, TermId, Value, eval,
     eval_with_ports,
 };
 
@@ -276,15 +276,14 @@ fn definedness_fix_schedule_equivalence_with_transactional_ports_and_cycles() {
     ];
     let mut ref_log = None;
     let mut ref_all = None;
+    let mut traces: Vec<Vec<Value>> = Vec::new();
     for sched in schedules {
         let mut ports = MemoryPorts::new();
         ports.add_log(log_port);
         ports.add_output(metrics_port, Commutes::All, None);
-        let mut env = BTreeMap::new();
-        let val = eval_with_ports(
+        let mut sess = EvalSession::new(
             &arena,
-            ask_fib8,
-            &mut env,
+            BTreeMap::new(),
             &mut ports,
             atoms,
             EvalConfig {
@@ -292,7 +291,9 @@ fn definedness_fix_schedule_equivalence_with_transactional_ports_and_cycles() {
                 fix_schedule: sched,
             },
         )
-        .unwrap();
+        .with_fix_trace();
+        let val = sess.eval(ask_fib8).unwrap();
+        traces.push(sess.fix_attempt_trace().to_vec());
         assert_eq!(val, Value::Int(Int::from(21)));
         let log_entries = ports.output_entries(log_port).to_vec();
         let all_entries = ports.output_entries(metrics_port).to_vec();
@@ -310,6 +311,105 @@ fn definedness_fix_schedule_equivalence_with_transactional_ports_and_cycles() {
             ref_all = Some(all_entries);
         }
     }
+    // S2-24: Chaotic differs from Pull/Rounds on fib(8), and on a branching DAG
+    // (k -> 2*k+1, 2*k+2) Pull (DFS), Rounds (BFS/Jacobi), and Chaotic (seeded)
+    // all execute pairwise distinct attempt traces while producing identical values & ports.
+    assert!(
+        traces[0] != traces[2] || traces[0] != traces[3] || traces[0] != traces[4],
+        "Chaotic schedules must explore distinct orders from Pull on fib(8)"
+    );
+    let two_n = arena.alloc(Term::Prim {
+        prim: Prim::Mul,
+        args: vec![n_var, two],
+    });
+    let tree_l = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![two_n, one],
+    });
+    let tree_r = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![two_n, two],
+    });
+    let tl_at = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![fib_var, tree_l],
+    });
+    let tr_at = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![fib_var, tree_r],
+    });
+    let tree_sum = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![tl_at, tr_at],
+    });
+    let three = int_lit(&mut arena, 3);
+    let is_leaf = arena.alloc(Term::Prim {
+        prim: Prim::Ge,
+        args: vec![n_var, three],
+    });
+    let tree_val = arena.alloc(Term::If {
+        cond: is_leaf,
+        then_br: n_var,
+        else_br: tree_sum,
+    });
+    let tree_step = arena.alloc(Term::Let {
+        name: ack1,
+        value: p_log,
+        body: tree_val,
+    });
+    let empty_tree_seed = arena.alloc(Term::Lit(Value::Family(BTreeMap::new())));
+    let tree_fix = arena.alloc(Term::Fix {
+        self_var: fib,
+        init: empty_tree_seed,
+        step: tree_step,
+        kind: FixKind::Definedness {
+            key_var: n,
+            domain: Some(dom),
+        },
+    });
+    let ask_tree0 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![tree_fix, zero],
+    });
+    let mut tree_traces = Vec::new();
+    let mut tree_ref_log = None;
+    for sched in schedules {
+        let mut ports = MemoryPorts::new();
+        ports.add_log(log_port);
+        let mut sess = EvalSession::new(
+            &arena,
+            BTreeMap::new(),
+            &mut ports,
+            atoms,
+            EvalConfig {
+                fuel: None,
+                fix_schedule: sched,
+            },
+        )
+        .with_fix_trace();
+        assert_eq!(sess.eval(ask_tree0).unwrap(), Value::Int(Int::from(18)));
+        tree_traces.push(sess.fix_attempt_trace().to_vec());
+        let logged = ports.output_entries(log_port).to_vec();
+        assert_eq!(logged.len(), 7);
+        if let Some(ref exp) = tree_ref_log {
+            assert_eq!(&logged, exp);
+        } else {
+            tree_ref_log = Some(logged);
+        }
+    }
+    assert_ne!(tree_traces[0], tree_traces[1], "Pull vs Rounds must differ");
+    assert_ne!(
+        tree_traces[0], tree_traces[3],
+        "Pull vs Chaotic must differ"
+    );
+    assert_ne!(
+        tree_traces[1], tree_traces[3],
+        "Rounds vs Chaotic must differ"
+    );
+    assert!(
+        tree_traces[2] != tree_traces[3] || tree_traces[3] != tree_traces[4],
+        "distinct Chaotic seeds must explore distinct orders"
+    );
 
     // Out-of-domain read on integer-interval definedness fix returns `#outOfBounds` (not `#notFound`).
     let neg1 = int_lit(&mut arena, -1);

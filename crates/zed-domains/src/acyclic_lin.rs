@@ -55,7 +55,8 @@ impl AcyclicLinearSolver {
         }
     }
 
-    /// Appends a linear constraint after validating every referenced [`crate::constraint::VarId`].
+    /// Appends a linear constraint after validating every referenced [`crate::constraint::VarId`]
+    /// and rejecting malformed zero-coefficient terms.
     pub fn add(&mut self, constraint: LinearConstraint) -> Result<(), DomainRefusal> {
         for term in &constraint.terms {
             if term.var.0 as usize >= self.bounds.len() {
@@ -64,8 +65,14 @@ impl AcyclicLinearSolver {
                     self.bounds.len(),
                 ));
             }
+            if term.coeff.is_zero() {
+                return Err(DomainRefusal::invalid_constraint(
+                    "linear constraint term has zero coefficient",
+                ));
+            }
         }
-        self.constraints.push(constraint);
+        let canonical = LinearConstraint::new(constraint.terms, constraint.op, constraint.rhs);
+        self.constraints.push(canonical);
         Ok(())
     }
 
@@ -146,7 +153,7 @@ fn eval_const_cmp(lhs: &Rat, op: CmpOp, rhs: &Rat) -> bool {
 /// Tightens `bounds[term.var]` for `term.coeff * x op rhs`, returning `false` on empty.
 fn tighten_unary(bounds: &mut [Interval], term: &LinearTerm, op: CmpOp, rhs: &Rat) -> bool {
     let Ok(ratio) = rhs.div(&term.coeff) else {
-        return false;
+        return eval_const_cmp(&Rat::zero(), op, rhs);
     };
     let eff_op = if term.coeff.is_negative() {
         op.flip()

@@ -7,10 +7,13 @@ use zed_num::Int;
 
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalSession};
-use crate::family::{DiscardDecision, LazyFamilyNode, is_contiguous_int_interval};
+use crate::family::{DiscardDecision, LazyFamilyNode};
 use crate::port::PureRegionKind;
 use crate::term::Prim;
 use crate::value::{FamilyId, IntRange, Value};
+use crate::value_ord::{
+    canonical_sorted_entries, canonical_value_cmp, map_has_symbol_key, value_has_symbol,
+};
 
 /// Demand-driven cursor yielding `(key, value)` entries in canonical key order
 /// without cloning concrete maps or caches.
@@ -62,6 +65,10 @@ pub(crate) enum StreamCursor {
         gen_id: FamilyId,
         next_idx: usize,
     },
+    ActiveFix {
+        fix_id: FamilyId,
+        domain: Box<StreamCursor>,
+    },
 }
 
 impl EvalSession<'_, '_> {
@@ -103,27 +110,72 @@ impl EvalSession<'_, '_> {
             }),
             CursorOpen::Reindex => {
                 self.ensure_reindex_materialized(fid)?;
+                if let Some(interner) = self.interner
+                    && let Some(LazyFamilyNode::Reindex {
+                        materialized: Some(entries),
+                        ..
+                    }) = self.families.get(fid)
+                    && map_has_symbol_key(entries)
+                {
+                    return Ok(StreamCursor::OwnedMap {
+                        entries: canonical_sorted_entries(entries, interner),
+                        pos: 0,
+                    });
+                }
                 Ok(StreamCursor::ReindexCached {
                     fid,
                     last_key: None,
                 })
             }
+            CursorOpen::ActiveFix(domain) => {
+                let Some(dom_id) = domain else {
+                    return Err(KernelError::UnboundedFamily("fix").into());
+                };
+                Ok(StreamCursor::ActiveFix {
+                    fix_id: fid,
+                    domain: Box::new(self.open_cursor(dom_id)?),
+                })
+            }
             CursorOpen::Fix => {
                 let map = self.materialize_definedness_fix(fid)?;
-                Ok(StreamCursor::OwnedMap {
-                    entries: map.into_iter().collect(),
-                    pos: 0,
-                })
+                let entries = if let Some(interner) = self.interner
+                    && map_has_symbol_key(&map)
+                {
+                    canonical_sorted_entries(&map, interner)
+                } else {
+                    map.into_iter().collect()
+                };
+                Ok(StreamCursor::OwnedMap { entries, pos: 0 })
             }
         }
     }
 
     fn classify_cursor_open(&self, fid: FamilyId) -> Option<CursorOpen> {
         Some(match self.families.get(fid)? {
-            LazyFamilyNode::Concrete { .. } => CursorOpen::Ready(StreamCursor::Concrete {
-                fid,
-                last_key: None,
-            }),
+            LazyFamilyNode::Concrete { entries, .. } => {
+                if let Some(interner) = self.interner
+                    && map_has_symbol_key(entries)
+                {
+                    CursorOpen::Ready(StreamCursor::OwnedMap {
+                        entries: canonical_sorted_entries(entries, interner),
+                        pos: 0,
+                    })
+                } else {
+                    CursorOpen::Ready(StreamCursor::Concrete {
+                        fid,
+                        last_key: None,
+                    })
+                }
+            }
+            LazyFamilyNode::PMap { root } => {
+                let mut entries = self.families.pmaps.to_entries(*root);
+                if let Some(interner) = self.interner
+                    && entries.iter().any(|(k, _)| value_has_symbol(k))
+                {
+                    entries.sort_by(|a, b| canonical_value_cmp(&a.0, &b.0, interner));
+                }
+                CursorOpen::Ready(StreamCursor::OwnedMap { entries, pos: 0 })
+            }
             LazyFamilyNode::Range(r) => CursorOpen::Ready(StreamCursor::Range {
                 range: r.clone(),
                 offset: 0,
@@ -141,7 +193,13 @@ impl EvalSession<'_, '_> {
                 next_idx: 0,
             }),
             LazyFamilyNode::Reindex { .. } => CursorOpen::Reindex,
-            LazyFamilyNode::DefinednessFix { .. } => CursorOpen::Fix,
+            LazyFamilyNode::DefinednessFix { domain, .. } => {
+                if self.is_fix_active(fid) {
+                    CursorOpen::ActiveFix(*domain)
+                } else {
+                    CursorOpen::Fix
+                }
+            }
         })
     }
 
@@ -257,6 +315,13 @@ impl EvalSession<'_, '_> {
                 let gen_key = Value::Int(Int::from(i64::try_from(idx).unwrap_or(0) - 1));
                 Ok(Some((gen_key, val)))
             }
+            StreamCursor::ActiveFix { fix_id, domain } => {
+                let Some((k, _)) = self.next_cursor_item(domain)? else {
+                    return Ok(None);
+                };
+                let v = self.demand_lookup(*fix_id, &k)?;
+                Ok(Some((k, v)))
+            }
             _ => Ok(None),
         }
     }
@@ -286,19 +351,18 @@ impl EvalSession<'_, '_> {
         key: &Value,
         src_val: Value,
     ) -> Result<Value, EvalBreak> {
-        let (key_var, val_var, new_val, captures) = match self.families.get(map_id) {
+        let (key_var, val_var, new_val) = match self.families.get(map_id) {
             Some(LazyFamilyNode::Map {
                 key_var,
                 val_var,
                 new_val,
-                captures,
                 cache,
                 ..
             }) => {
                 if let Some(v) = cache.get(key) {
                     return Ok(v.clone());
                 }
-                (*key_var, *val_var, *new_val, captures.clone())
+                (*key_var, *val_var, *new_val)
             }
             _ => return Err(KernelError::TypeMismatch { prim: Prim::At }.into()),
         };
@@ -306,10 +370,8 @@ impl EvalSession<'_, '_> {
         if let Some(vv) = val_var {
             binds.push((vv, src_val));
         }
-        let val = self.eval_entry_body(PureRegionKind::Reindex, key, &captures, &binds, new_val)?;
-        if let Some(LazyFamilyNode::Map { cache, .. }) = self.families.get_mut(map_id) {
-            cache.insert(key.clone(), val.clone());
-        }
+        let val = self.eval_entry_body(PureRegionKind::Reindex, map_id, key, &binds, new_val)?;
+        self.cache_map_entry(map_id, key.clone(), val.clone());
         Ok(val)
     }
 
@@ -319,13 +381,12 @@ impl EvalSession<'_, '_> {
         key: &Value,
         src_val: &Value,
     ) -> Result<Option<Value>, EvalBreak> {
-        let (key_var, val_var, pred, mode, captures) = match self.families.get(disc_id) {
+        let (key_var, val_var, pred, mode) = match self.families.get(disc_id) {
             Some(LazyFamilyNode::Discard {
                 key_var,
                 val_var,
                 pred,
                 mode,
-                captures,
                 decided,
                 ..
             }) => {
@@ -335,94 +396,17 @@ impl EvalSession<'_, '_> {
                         DiscardDecision::Drop => None,
                     });
                 }
-                (*key_var, *val_var, *pred, *mode, captures.clone())
+                (*key_var, *val_var, *pred, *mode)
             }
             _ => return Err(KernelError::TypeMismatch { prim: Prim::At }.into()),
         };
-        let dec = self.eval_discard_entry(key, src_val, key_var, val_var, pred, mode, &captures)?;
+        let dec = self.eval_discard_entry(disc_id, key, src_val, key_var, val_var, pred, mode)?;
         let out = match &dec {
             DiscardDecision::Drop => None,
             DiscardDecision::Keep(v) | DiscardDecision::Boundary(v) => Some(v.clone()),
         };
-        if let Some(LazyFamilyNode::Discard { decided, .. }) = self.families.get_mut(disc_id) {
-            decided.insert(key.clone(), dec);
-        }
+        self.cache_discard_entry(disc_id, key.clone(), dec);
         Ok(out)
-    }
-
-    /// Materializes a finite [`FamilyId`] into a deterministic `BTreeMap`.
-    ///
-    /// Propagates `EvalBreak::GenAtom` and `EvalBreak::UndefinedDep` without
-    /// caching a partial map in the arena.
-    pub(crate) fn materialize_family_id(
-        &mut self,
-        fid: FamilyId,
-    ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
-        if self.families.is_unbounded(fid) {
-            return Err(KernelError::UnboundedFamily("materialize").into());
-        }
-        let mut cursor = self.open_cursor(fid)?;
-        let mut out = BTreeMap::new();
-        while let Some((k, v)) = self.next_cursor_item(&mut cursor)? {
-            let mv = self.materialize_value(v)?;
-            out.insert(k, mv);
-        }
-        let is_interval = is_contiguous_int_interval(&out);
-        if let Some(slot) = self.families.get_mut(fid) {
-            *slot = LazyFamilyNode::Concrete {
-                entries: out.clone(),
-                is_interval,
-            };
-        }
-        Ok(out)
-    }
-
-    /// Materializes finite lazy families inside `val`, leaving pure `Range`s as
-    /// `Value::Range` and surfacing `Gen` guard failure atoms directly.
-    pub(crate) fn materialize_value(&mut self, val: Value) -> Result<Value, EvalBreak> {
-        match val {
-            Value::Lazy(fid) => {
-                if let Some(LazyFamilyNode::Range(r)) = self.families.get(fid) {
-                    return Ok(Value::Range(r.clone()));
-                }
-                match self.materialize_family_id(fid) {
-                    Ok(map) => Ok(Value::Family(map)),
-                    Err(EvalBreak::GenAtom(atom)) => Ok(atom),
-                    Err(other) => Err(other),
-                }
-            }
-            Value::Tuple(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.materialize_value(item)?);
-                }
-                Ok(Value::Tuple(out))
-            }
-            Value::Record(fields) => {
-                let mut out = BTreeMap::new();
-                for (k, v) in fields {
-                    out.insert(k, self.materialize_value(v)?);
-                }
-                Ok(Value::Record(out))
-            }
-            Value::Atom { name, payload } => {
-                let mut out = Vec::with_capacity(payload.len());
-                for item in payload {
-                    out.push(self.materialize_value(item)?);
-                }
-                Ok(Value::Atom { name, payload: out })
-            }
-            other => Ok(other),
-        }
-    }
-
-    pub(crate) fn materialize_if_finite_lazy(&mut self, val: Value) -> Result<Value, EvalBreak> {
-        match val {
-            Value::Lazy(fid) if !self.families.is_unbounded(fid) => {
-                self.materialize_value(Value::Lazy(fid))
-            }
-            other => Ok(other),
-        }
     }
 }
 
@@ -435,6 +419,7 @@ enum CursorOpen {
     Drop(FamilyId, usize),
     Slice(FamilyId, usize, usize),
     Reindex,
+    ActiveFix(Option<FamilyId>),
     Fix,
 }
 

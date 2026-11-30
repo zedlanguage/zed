@@ -49,6 +49,7 @@ fn roundtrip_full_l0_to_l2_module_and_formatter_edge_cases() {
     let src = r#"
 import std.math;
 import geo.point as pt @hash("sha256:abc");
+import geo.pin as p2 @blake3("def");
 import collections.map.{get, insert};
 
 local struct Pair(positional A, B) {
@@ -180,9 +181,15 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "(if c { 1 }) else #err -> 0",
         "(if c { 1 }) else { 2 }",
         "(if a { 1 } else if b { 2 }) else { 3 }",
+        "(a + if c { b }) else { d }",
+        "x else (if c { 1 }) else { 2 }",
+        "(a.f)(x)",
+        "p with { x = 1 }.x",
         "(a, b) -> a + b",
         "() -> 42",
         "a >< b",
+        "xs >< (f + 1)",
+        "2^3^4",
     ] {
         let (a1, x1, e1) = parse_expr(FileId(0), expr_src, &mut interner);
         assert!(e1.is_empty(), "errors parsing `{expr_src}`: {e1:?}");
@@ -196,6 +203,9 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "(#a | #b)",
         "(n is int | f64)",
         "(0..=255)",
+        "#p(0..=9)",
+        "#some(n is int)",
+        "#x(#a | #b)",
         "[a, b, ..rest]",
         "#err(pos: p, code:)",
     ] {

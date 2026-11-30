@@ -20,6 +20,7 @@ pub mod congruence;
 pub mod constraint;
 /// Tractable `O((V + E) log V)` sparse difference-constraint solver.
 pub mod diff_graph;
+mod diff_scc;
 /// Exact canonical sorted finite-set domain (`FiniteSet<T>`).
 pub mod finite_set;
 /// Exact IEEE 754 `totalOrder` floating-point interval domain (`f64`/`f32`/`f16`/`bf16`).
@@ -30,12 +31,15 @@ pub mod injective;
 pub mod interval;
 /// Exact backward preimage narrowing for arithmetic and comparison guards.
 pub mod preimage;
+mod preimage_float;
 /// Granger reduced product (`DomainProduct`, `IntDomain`, `ScalarDomain`).
 pub mod product;
 /// Structured deterministic refusal diagnostics (`DomainRefusal`, `RefusalKind`).
 pub mod refusal;
 /// Doubled-variable `O((V + E) log V)` UTVPI (`±x ± y <= c`) solver.
 pub mod utvpi;
+mod utvpi_model;
+mod utvpi_tight;
 /// Generic iterative Bourdoncle WTO fixpoint solver built on `zed-ds`.
 pub mod wto_solver;
 
@@ -43,7 +47,7 @@ pub use acyclic_lin::{AcyclicLinearSolver, LinearSolution};
 pub use bound::Bound;
 pub use congruence::Congruence;
 pub use constraint::{CmpOp, DiffConstraint, LinearConstraint, LinearTerm, UtvpiConstraint, VarId};
-pub use diff_graph::{DiffGraph, DiffSolution};
+pub use diff_graph::{DiffGraph, DiffSolution, DiffUnsatWitness};
 pub use finite_set::FiniteSet;
 pub use float_interval::{
     CanonFloat, FloatInterval, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
@@ -54,7 +58,9 @@ pub use injective::{
     KeyDomain, KeyExpr, PieceBranch, WitnessDetail, WitnessVal, check_injective,
 };
 pub use interval::{IntInterval, Interval};
-pub use preimage::{Guard, PreimageOutcome, guard_to_utvpi, narrow_guard, narrow_guards};
+pub use preimage::{
+    Guard, PreimageOutcome, guard_to_utvpi, narrow_float_cmp_const, narrow_guard, narrow_guards,
+};
 pub use product::{DomainProduct, IntDomain, ScalarDomain};
 pub use refusal::{DomainRefusal, RefusalKind};
 pub use utvpi::{UtvpiSolution, UtvpiSolver};

@@ -251,10 +251,26 @@ fn gen_fix_and_family_prim_error_and_fuel_propagation() {
         new_val: Some(bad_add),
         witness: ReindexWitness::Identity,
     });
+    // S2-14: `count` queries the domain of a `Map` without forcing its entry bodies.
+    let count_bad_map = arena.alloc(Term::Prim {
+        prim: Prim::Count,
+        args: vec![bad_map],
+    });
+    assert_eq!(
+        eval(&arena, count_bad_map, &mut env, atoms),
+        Ok(Value::Int(Int::from(2)))
+    );
+    let bad_discard = arena.alloc(Term::Discard {
+        source: r02,
+        key_var: k,
+        val_var: k,
+        pred: bad_add,
+        mode: zed_kernel::DiscardMode::Shallow,
+    });
     for t in [
         arena.alloc(Term::Prim {
             prim: Prim::Count,
-            args: vec![bad_map],
+            args: vec![bad_discard],
         }),
         arena.alloc(Term::Prim {
             prim: Prim::Union,

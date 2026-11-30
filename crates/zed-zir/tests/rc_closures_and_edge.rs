@@ -179,9 +179,13 @@ fn else_handle_unique_container_propagation_entry_reuse_and_liveness_edges() -> 
 
     let mut b = ModuleBuilder::new();
     let (_, r0, _) = b.begin_function(f_main, &[], true, syn)?;
-    // Standalone unowned root region (exercises root discovery in rc_liveness).
-    let (r_orphan, p_orphan) =
-        b.create_region(RegionKind::Function, &[ParamSpec::new(str_f.clone())])?;
+    // Secondary root function (exercises multi-root discovery & direct liveness error tests).
+    let (_, r_orphan, p_orphan) = b.begin_function(
+        interner.intern("rc_helper"),
+        &[ParamSpec::new(str_f.clone())],
+        false,
+        syn,
+    )?;
     let (_, v_un) = b.emit_const(r_orphan, ConstVal::Str("un".to_owned()), str_f.clone(), syn)?;
     b.set_region_results(r_orphan, &[p_orphan[0]])?;
 

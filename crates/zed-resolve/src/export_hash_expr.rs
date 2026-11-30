@@ -7,8 +7,10 @@ use zed_syntax::ast::{
     AstArena, BindTarget, Expr, ExprId, Stmt, StmtId, StructField, TypeParamDecl,
 };
 
-use crate::export_hash::{AlphaScope, HashWork, LocalHashEnv};
-use crate::export_hash_ty::{hash_call_args, hash_lit, hash_sym_slice, hash_type_params};
+use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash_ty::{
+    AlphaScope, hash_call_args, hash_lit, hash_sym_slice, hash_type_params,
+};
 
 pub(crate) fn hash_ident_ref(
     sym: SymId,
@@ -20,7 +22,18 @@ pub(crate) fn hash_ident_ref(
     if let Some(slot) = alpha.lookup(sym) {
         h.write_tag(0x46);
         h.write_u32(slot);
-    } else if local_env.self_sym == Some(sym) {
+    } else {
+        hash_local_ref(sym, interner, local_env, h);
+    }
+}
+
+pub(crate) fn hash_local_ref(
+    sym: SymId,
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    h: &mut Hasher,
+) {
+    if local_env.self_sym == Some(sym) {
         h.write_tag(0x49);
     } else if let Some(&scc_slot) = local_env.scc_slots.get(&sym) {
         h.write_tag(0x62);
@@ -34,12 +47,32 @@ pub(crate) fn hash_ident_ref(
     }
 }
 
+pub(crate) fn hash_type_path(
+    path: &[SymId],
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    h: &mut Hasher,
+) {
+    if let [sym] = path {
+        h.write_tag(0x6A);
+        hash_local_ref(*sym, interner, local_env, h);
+    } else {
+        h.write_tag(0x6B);
+        hash_sym_slice(path, interner, h);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "struct alpha-hasher hashes header, fields, and local type imports into shared hasher"
+)]
 pub(crate) fn hash_struct_decl(
     name: SymId,
     include_name: bool,
     type_params: &[TypeParamDecl],
     fields: &[StructField],
     interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
     h: &mut Hasher,
     work: &mut Vec<HashWork>,
 ) {
@@ -69,7 +102,7 @@ pub(crate) fn hash_struct_decl(
             }
             StructField::Import { path, args, .. } => {
                 h.write_tag(0x11);
-                hash_sym_slice(path, interner, h);
+                hash_type_path(path, interner, local_env, h);
                 h.write_u64(u64::try_from(args.len()).unwrap_or(u64::MAX));
                 for arg in args.iter().rev() {
                     h.write_bool(arg.name.is_some());
@@ -204,7 +237,7 @@ fn hash_step_expr_ops(
             args,
         } => {
             h.write_tag(0x4E);
-            h.write_str(interner.resolve_or_empty(*method));
+            hash_local_ref(*method, interner, local_env, h);
             hash_call_args(args, interner, h, work);
             work.push(HashWork::Expr(*receiver));
         }

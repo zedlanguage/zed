@@ -1,8 +1,8 @@
 //! Exact unbounded integer interval domain (`[lo, hi]` or empty).
 //!
 //! All endpoints use arbitrary-precision [`Int`] via [`Bound`] with sound
-//! forward transfer functions (`+`, `-`, `*`, `div_floor`, `rem_euclid`,
-//! `min`, `max`, `abs`, `neg`) and Cousot–Cousot widening/narrowing.
+//! forward transfer functions (`+`, `-`, `*`, `div_floor`, `div_euclid`,
+//! `rem_euclid`, `min`, `max`, `abs`, `neg`) and Cousot–Cousot widening/narrowing.
 
 use std::fmt;
 
@@ -53,10 +53,11 @@ impl Interval {
         }
     }
 
-    /// Builds `[lo, hi]`, returning [`Self::Empty`] if `lo > hi`.
+    /// Builds `[lo, hi]`, returning [`Self::Empty`] if `lo > hi` or if either
+    /// endpoint excludes every finite integer (`lo == +∞` or `hi == -∞`).
     #[must_use]
     pub fn closed(lo: Bound, hi: Bound) -> Self {
-        if lo > hi {
+        if lo > hi || matches!(lo, Bound::PosInf) || matches!(hi, Bound::NegInf) {
             Self::Empty
         } else {
             Self::Range { lo, hi }
@@ -330,6 +331,33 @@ impl Interval {
         res_pos.join(&res_neg)
     }
 
+    /// Sound forward Euclidean division `self.div_euclid(other)` over nonzero divisors,
+    /// matching [`Int::div_euclid`] (`a = q * b + r` with `0 <= r < |b|`).
+    ///
+    /// For `b > 0`, `a.div_euclid(b) == a.div_floor(b)`.
+    /// For `b < 0`, `a.div_euclid(b) == -(a.div_floor(-b))`.
+    /// Returns [`Self::Empty`] when either operand is empty or `other == [0, 0]`.
+    #[must_use]
+    pub fn div_euclid(&self, other: &Self) -> Self {
+        let Self::Range { lo: l1, hi: h1 } = self else {
+            return Self::Empty;
+        };
+        if other.is_empty() {
+            return Self::Empty;
+        }
+        let pos_part = other.meet(&Self::at_least(Int::one()));
+        let neg_part = other.meet(&Self::at_most(Int::from(-1)));
+        let res_pos = match pos_part {
+            Self::Empty => Self::Empty,
+            Self::Range { lo: c, hi: d } => div_same_sign(l1, h1, &c, &d, true),
+        };
+        let res_neg = match neg_part.neg() {
+            Self::Empty => Self::Empty,
+            Self::Range { lo: c, hi: d } => div_same_sign(l1, h1, &c, &d, true).neg(),
+        };
+        res_pos.join(&res_neg)
+    }
+
     /// Sound forward Euclidean remainder `self rem_euclid other` (`0 <= r < |d|`).
     #[must_use]
     pub fn rem_euclid(&self, other: &Self) -> Self {
@@ -347,8 +375,8 @@ impl Interval {
             if let (Bound::Finite(a), Bound::Finite(b)) = (l1, h1)
                 && a.div_floor(&m_abs) == b.div_floor(&m_abs)
             {
-                let ra = a.rem_euclid(&m_abs).unwrap_or_else(|_| Int::zero());
-                let rb = b.rem_euclid(&m_abs).unwrap_or_else(|_| Int::zero());
+                let ra = a.rem_euclid(&m_abs).unwrap_or_default();
+                let rb = b.rem_euclid(&m_abs).unwrap_or_default();
                 return Self::closed(Bound::Finite(ra), Bound::Finite(rb));
             }
             return Self::closed(
@@ -416,9 +444,7 @@ fn div_same_sign(l1: &Bound, h1: &Bound, c: &Bound, d: &Bound, positive_div: boo
 
 fn div_corner(num: &Bound, den: &Bound, positive_div: bool) -> Bound {
     match (num, den) {
-        (Bound::Finite(a), Bound::Finite(b)) => {
-            Bound::Finite(a.div_floor(b).unwrap_or_else(|_| Int::zero()))
-        }
+        (Bound::Finite(a), Bound::Finite(b)) => Bound::Finite(a.div_floor(b).unwrap_or_default()),
         (Bound::Finite(a), Bound::PosInf) => {
             if a.is_negative() {
                 Bound::Finite(Int::from(-1))

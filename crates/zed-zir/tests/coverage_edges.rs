@@ -22,12 +22,15 @@ fn covers_validator_origin_orphan_region_and_arity_edge_branches() -> TestRes {
     let span = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
 
-    // 1. Orphan region (unattached to any FuncDef) is still validated via root attachment.
+    // 1. Orphan region (unattached to any FuncDef or structural node) is rejected.
     let mut b = ModuleBuilder::new();
     let (r_orphan, p_orph) =
         b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
     b.set_region_results(r_orphan, &[p_orph[0]])?;
-    validate_module(&b.finish())?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::OrphanRegion { region }) if region == r_orphan
+    ));
 
     // 2. Duplicate child region ownership (same GammaBranch used twice).
     let mut b = ModuleBuilder::new();
@@ -124,7 +127,6 @@ fn covers_validator_origin_orphan_region_and_arity_edge_branches() -> TestRes {
     // Gamma with 0 inputs.
     let mut b = ModuleBuilder::new();
     let (_, r0, _) = b.begin_function(f, &[], true, span)?;
-    let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let _ = b.emit_node(
         r0,
         NodeKind::Gamma {
@@ -134,7 +136,6 @@ fn covers_validator_origin_orphan_region_and_arity_edge_branches() -> TestRes {
         &[],
         span,
     )?;
-    let _ = br;
     assert!(matches!(
         validate_module(&b.finish()),
         Err(ZirError::ArityMismatch {

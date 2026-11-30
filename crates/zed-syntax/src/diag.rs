@@ -192,7 +192,115 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             found,
             span,
         } => unexpected_token_diag(err, expected, found, *span),
+        SyntaxError::NestingTooDeep { limit, span } => SyntaxDiag {
+            code: "E_SYN_NESTING_TOO_DEEP",
+            severity: SyntaxSeverity::Error,
+            headline: err.to_string(),
+            labels: vec![SyntaxLabel::primary(
+                *span,
+                format!("nesting exceeds maximum depth of {limit}"),
+            )],
+            notes: vec!["extract deeply nested subexpressions into named bindings".to_owned()],
+            repairs: Vec::new(),
+        },
+        SyntaxError::NonAssociativeOp { op, span } => SyntaxDiag {
+            code: "E_SYN_NON_ASSOCIATIVE",
+            severity: SyntaxSeverity::Error,
+            headline: err.to_string(),
+            labels: vec![SyntaxLabel::primary(
+                *span,
+                format!("`{op}` cannot be chained without parentheses"),
+            )],
+            notes: vec![
+                "parenthesize explicitly, e.g. `(a == b) == c` or `(a < b) && (b < c)`".to_owned(),
+            ],
+            repairs: Vec::new(),
+        },
+        SyntaxError::UnexpectedChar { ch, span } => SyntaxDiag {
+            code: "E_LEX_UNEXPECTED_CHAR",
+            severity: SyntaxSeverity::Error,
+            headline: err.to_string(),
+            labels: vec![SyntaxLabel::primary(
+                *span,
+                format!("unexpected character `{ch}`"),
+            )],
+            notes: vec!["remove or escape this character".to_owned()],
+            repairs: vec![SyntaxRepair::single(
+                format!("remove unexpected `{ch}`"),
+                *span,
+                "",
+            )],
+        },
+        SyntaxError::ForbiddenBidiChar { ch, span } => bidi_diag(err, *ch, *span),
+        SyntaxError::ForbiddenBom { span } => bom_diag(err, *span),
+        SyntaxError::NonNfcSource { span } => non_nfc_diag(err, *span),
+        SyntaxError::SourceTooLarge { len, span } => source_too_large_diag(err, *len, *span),
         _ => lex_error_to_diag(err),
+    }
+}
+
+fn bidi_diag(err: &SyntaxError, ch: char, span: Span) -> SyntaxDiag {
+    SyntaxDiag {
+        code: "E_LEX_BIDI_CHAR",
+        severity: SyntaxSeverity::Error,
+        headline: err.to_string(),
+        labels: vec![SyntaxLabel::primary(
+            span,
+            format!("forbidden bidi control U+{:04X}", ch as u32),
+        )],
+        notes: vec![
+            "Unicode bidirectional control characters are forbidden in Zed source files".to_owned(),
+        ],
+        repairs: vec![SyntaxRepair::single(
+            "remove bidirectional control character",
+            span,
+            "",
+        )],
+    }
+}
+
+fn bom_diag(err: &SyntaxError, span: Span) -> SyntaxDiag {
+    SyntaxDiag {
+        code: "E_LEX_FORBIDDEN_BOM",
+        severity: SyntaxSeverity::Error,
+        headline: err.to_string(),
+        labels: vec![SyntaxLabel::primary(
+            span,
+            "remove leading UTF-8 BOM (U+FEFF)",
+        )],
+        notes: vec!["Zed source files must be UTF-8 without a byte order mark".to_owned()],
+        repairs: vec![SyntaxRepair::single("remove leading UTF-8 BOM", span, "")],
+    }
+}
+
+fn non_nfc_diag(err: &SyntaxError, span: Span) -> SyntaxDiag {
+    SyntaxDiag {
+        code: "E_LEX_NON_NFC",
+        severity: SyntaxSeverity::Error,
+        headline: err.to_string(),
+        labels: vec![SyntaxLabel::primary(
+            span,
+            "sequence is not in Unicode NFC form",
+        )],
+        notes: vec![
+            "normalize source files to Unicode Normalization Form C (NFC) before compiling"
+                .to_owned(),
+        ],
+        repairs: Vec::new(),
+    }
+}
+
+fn source_too_large_diag(err: &SyntaxError, len: usize, span: Span) -> SyntaxDiag {
+    SyntaxDiag {
+        code: "E_LEX_SOURCE_TOO_LARGE",
+        severity: SyntaxSeverity::Error,
+        headline: err.to_string(),
+        labels: vec![SyntaxLabel::primary(
+            span,
+            format!("file is {len} bytes (maximum is {} bytes)", u32::MAX),
+        )],
+        notes: vec!["split oversized source files into smaller modules".to_owned()],
+        repairs: Vec::new(),
     }
 }
 
@@ -228,39 +336,6 @@ fn unexpected_token_diag(
 
 fn lex_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
     match err {
-        SyntaxError::UnexpectedChar { ch, span } => SyntaxDiag {
-            code: "E_LEX_UNEXPECTED_CHAR",
-            severity: SyntaxSeverity::Error,
-            headline: err.to_string(),
-            labels: vec![SyntaxLabel::primary(
-                *span,
-                format!("unexpected character `{ch}`"),
-            )],
-            notes: vec!["remove or escape this character".to_owned()],
-            repairs: vec![SyntaxRepair::single(
-                format!("remove unexpected `{ch}`"),
-                *span,
-                "",
-            )],
-        },
-        SyntaxError::ForbiddenBidiChar { ch, span } => SyntaxDiag {
-            code: "E_LEX_BIDI_CHAR",
-            severity: SyntaxSeverity::Error,
-            headline: err.to_string(),
-            labels: vec![SyntaxLabel::primary(
-                *span,
-                format!("forbidden bidi control U+{:04X}", *ch as u32),
-            )],
-            notes: vec![
-                "Unicode bidirectional control characters are forbidden in Zed source files"
-                    .to_owned(),
-            ],
-            repairs: vec![SyntaxRepair::single(
-                "remove bidirectional control character",
-                *span,
-                "",
-            )],
-        },
         SyntaxError::UnterminatedString { span } => SyntaxDiag {
             code: "E_LEX_UNTERMINATED_STRING",
             severity: SyntaxSeverity::Error,
@@ -338,13 +413,14 @@ fn lex_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             ],
             repairs: Vec::new(),
         },
-        SyntaxError::InvalidAtom { span }
-        | SyntaxError::UnclosedDelimiter { span, .. }
-        | SyntaxError::UnexpectedToken { span, .. } => SyntaxDiag {
+        _ => SyntaxDiag {
             code: "E_LEX_INVALID_ATOM",
             severity: SyntaxSeverity::Error,
             headline: err.to_string(),
-            labels: vec![SyntaxLabel::primary(*span, "expected atom name after `#`")],
+            labels: vec![SyntaxLabel::primary(
+                err.span(),
+                "expected atom name after `#`",
+            )],
             notes: vec!["atoms have the form `#name` or wildcard `#_`".to_owned()],
             repairs: Vec::new(),
         },

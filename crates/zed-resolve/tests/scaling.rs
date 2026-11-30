@@ -107,35 +107,27 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
             let span = Span::new(FileId(0), BytePos(0), BytePos(1));
 
             let mut arena = AstArena::new();
-            // Build depth nested blocks referencing both `outer_x` (at depth 0!) and `shadow`.
-            let mut inner = {
-                let a = arena.alloc_expr(Expr::Name(outer_x), span);
-                let b = arena.alloc_expr(Expr::Name(shadow), span);
-                arena.alloc_expr(
-                    Expr::Binary {
-                        op: BinOp::Add,
-                        lhs: a,
-                        rhs: b,
-                    },
-                    span,
-                )
-            };
-            for _ in 0..depth {
+            let mk_sum = |arena: &mut AstArena| {
                 let lhs = arena.alloc_expr(Expr::Name(outer_x), span);
                 let rhs = arena.alloc_expr(Expr::Name(shadow), span);
-                let sum = arena.alloc_expr(
+                arena.alloc_expr(
                     Expr::Binary {
                         op: BinOp::Add,
                         lhs,
                         rhs,
                     },
                     span,
-                );
+                )
+            };
+            // Build depth nested blocks referencing both `outer_x` (at depth 0!) and `shadow`.
+            let mut inner = mk_sum(&mut arena);
+            for _ in 0..depth {
+                let value = mk_sum(&mut arena);
                 let bind = arena.alloc_stmt(
                     Stmt::Bind {
                         targets: vec![BindTarget::Name(shadow)],
                         ty: None,
-                        value: sum,
+                        value,
                     },
                     span,
                 );
@@ -147,26 +139,18 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
                     span,
                 );
             }
+            let mk_param = |name| Param {
+                positional: false,
+                name,
+                ty: None,
+                default: None,
+                span,
+            };
             let decl = arena.alloc_decl(
                 Decl::Function {
                     local: false,
                     name: fn_name,
-                    params: vec![
-                        Param {
-                            positional: false,
-                            name: outer_x,
-                            ty: None,
-                            default: None,
-                            span,
-                        },
-                        Param {
-                            positional: false,
-                            name: shadow,
-                            ty: None,
-                            default: None,
-                            span,
-                        },
-                    ],
+                    params: vec![mk_param(outer_x), mk_param(shadow)],
                     ret_ty: None,
                     body: inner,
                     tests: Vec::new(),
@@ -235,38 +219,24 @@ fn bench_multi_unit_import_graph_topo_and_cycle() -> Result<(), BenchError> {
             let ids_dag: Vec<_> = names.iter().map(|&s| dag.add_unit(vec![s])).collect();
             let ids_cyc: Vec<_> = names.iter().map(|&s| cyclic.add_unit(vec![s])).collect();
 
+            let mk_spec = |dep| ImportSpec {
+                path: vec![dep],
+                target: ImportTarget::Unit { alias: None },
+                pin: None,
+                span,
+            };
             for i in 1..n {
-                let dep = names[i - 1];
-                let spec = ImportSpec {
-                    path: vec![dep],
-                    target: ImportTarget::Unit { alias: None },
-                    pin: None,
-                    span,
-                };
+                let spec = mk_spec(names[i - 1]);
                 dag.add_import(ids_dag[i], spec.clone());
                 cyclic.add_import(ids_cyc[i], spec);
                 if i >= 2 {
-                    let dep2 = names[i - 2];
-                    let spec2 = ImportSpec {
-                        path: vec![dep2],
-                        target: ImportTarget::Unit { alias: None },
-                        pin: None,
-                        span,
-                    };
+                    let spec2 = mk_spec(names[i - 2]);
                     dag.add_import(ids_dag[i], spec2.clone());
                     cyclic.add_import(ids_cyc[i], spec2);
                 }
             }
             // Close a single cycle in `cyclic`.
-            cyclic.add_import(
-                ids_cyc[0],
-                ImportSpec {
-                    path: vec![names[n - 1]],
-                    target: ImportTarget::Unit { alias: None },
-                    pin: None,
-                    span,
-                },
-            );
+            cyclic.add_import(ids_cyc[0], mk_spec(names[n - 1]));
             (dag, cyclic)
         },
         |(dag, cyclic)| {
@@ -288,29 +258,52 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
         128,
         3,
         |n| {
-            let mut interner = StringInterner::new();
+            let (mut interner, mut graph) = (StringInterner::new(), UnitGraph::new());
             let prelude = PreludeConfig::standard(&mut interner);
-            let mut graph = UnitGraph::new();
-            let mut parsed_units = Vec::with_capacity(n);
-            let mut paths = Vec::with_capacity(n);
-            let mut ids = Vec::with_capacity(n);
+            let (mut parsed_units, mut paths, mut ids) = (
+                Vec::with_capacity(n + 1),
+                Vec::with_capacity(n + 1),
+                Vec::with_capacity(n + 1),
+            );
+            let dep_sym = interner.intern("dep");
+
+            // Auxiliary sibling dep with empty manifest forces the full O(V+E)
+            // forward denier-propagation DP to run across all `n` chain nodes.
+            ids.push(graph.add_unit(vec![interner.intern("aux")]));
+            paths.push(vec!["aux".to_owned()]);
+            let aux_p = parse_module(FileId(0), "noop() -> int = 1;\n", &mut interner);
+            assert!(aux_p.errors.is_empty());
+            parsed_units.push(aux_p);
 
             for i in 0..n {
                 let name = format!("u{i:04}");
                 let sym = interner.intern(&name);
-                let uid = graph.add_unit(vec![sym]);
-                let src = if i == 0 {
-                    "leaf() -> int = now();\n".to_owned()
+                let is_root = i + 1 == n;
+                let uid = if is_root {
+                    paths.push(vec![name.clone()]);
+                    graph.add_unit(vec![sym])
                 } else {
-                    let prev = format!("u{:04}", i - 1);
-                    let fn_name = if i + 1 == n { "main" } else { "step" };
-                    let call_target = if i == 1 { "leaf" } else { "step" };
-                    format!("import {prev};\n{fn_name}() -> int = {prev}.{call_target}();\n")
+                    paths.push(vec!["dep".to_owned(), name.clone()]);
+                    graph.add_unit(vec![dep_sym, sym])
                 };
-                let parsed = parse_module(FileId(i as u32), &src, &mut interner);
-                assert!(parsed.errors.is_empty());
+                let src = if i == 0 {
+                    "step() -> int = now();\n".to_owned()
+                } else if is_root {
+                    format!(
+                        "import aux;\nimport dep.u{:04};\nmain() -> int = aux.noop() + u{:04}.step();\n",
+                        i - 1,
+                        i - 1
+                    )
+                } else {
+                    format!(
+                        "import dep.u{:04};\nstep() -> int = now() + u{:04}.step();\n",
+                        i - 1,
+                        i - 1
+                    )
+                };
+                let parsed = parse_module(FileId((i + 1) as u32), &src, &mut interner);
+                assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
                 ids.push(uid);
-                paths.push(vec![name]);
                 parsed_units.push(parsed);
             }
             let inputs: Vec<WorkspaceUnitInput<'_>> = ids
@@ -323,8 +316,9 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
                 })
                 .collect();
             let resolved = resolve_workspace(&mut graph, &inputs, &interner, &prelude);
-            let manifest =
-                parse_manifest(FileId(0), "grants = \"u0000: clock;\";\n").unwrap_or_default();
+            let dep_m =
+                parse_manifest(FileId(0), "grants = \"dep: clock;\";\n").unwrap_or_default();
+            let empty_m = parse_manifest(FileId(1), "version = \"0.1.0\";\n").unwrap_or_default();
             (
                 interner,
                 graph,
@@ -332,12 +326,14 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
                 paths,
                 parsed_units,
                 resolved,
-                manifest,
+                dep_m,
+                empty_m,
             )
         },
-        |(interner, graph, ids, paths, parsed_units, resolved, manifest)| {
+        |(interner, graph, ids, paths, parsed_units, resolved, dep_m, empty_m)| {
             let cyc = canonical_import_cycles(graph, interner);
             assert!(cyc.is_empty());
+            let last = ids.len().saturating_sub(1);
             let grant_inputs: Vec<UnitGrantInput<'_>> = ids
                 .iter()
                 .enumerate()
@@ -346,23 +342,23 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
                     path: &paths[i],
                     arena: &parsed_units[i].arena,
                     top_decls: &parsed_units[i].top_decls,
-                    package_id: u32::from(i == 0),
-                    own_manifest: None,
-                    is_dependency: i == 0,
+                    package_id: if i == last { 0 } else { (i + 1) as u32 },
+                    own_manifest: (i != last).then_some(if i == 0 { empty_m } else { dep_m }),
+                    is_dependency: i != last,
                     is_prelude: false,
                 })
                 .collect();
             let entry = ids.last().copied().unwrap_or(zed_resolve::UnitId(0));
             let violations = check_package_grants(
                 entry,
-                Some(manifest),
+                Some(dep_m),
                 GrantPolicy::AllNonPrelude,
                 graph,
                 resolved,
                 &grant_inputs,
                 interner,
             );
-            assert!(violations.is_empty());
+            assert!(violations.is_empty(), "violations: {violations:?}");
             black_box((cyc, violations));
         },
     )?;
@@ -378,17 +374,16 @@ fn bench_r2_pin_file_parse_and_serialize() -> Result<(), BenchError> {
         |n| {
             let mut pf = PinFile::new();
             pf.upsert_many((0..n).map(|i| {
-                let key = format!("pkg.u{i:05}");
-                let digest = zed_hash::Hasher::hash_str(zed_hash::Domain::Module, &key);
-                (PinKind::Unit, key, digest)
+                let k = format!("pkg.u{i:05}");
+                let d = zed_hash::Hasher::hash_str(zed_hash::Domain::Module, &k);
+                (PinKind::Unit, k, d)
             }));
             pf.format_canonical()
         },
         |text| {
             let parsed = PinFile::parse(FileId(0), text).unwrap_or_default();
             assert!(!parsed.entries.is_empty());
-            let canon = parsed.format_canonical();
-            black_box((parsed.entries.len(), canon));
+            black_box((parsed.entries.len(), parsed.format_canonical()));
         },
     )?;
     assert_scaling(&report);
@@ -401,14 +396,13 @@ fn bench_r2_pin_batch_upsert_and_index() -> Result<(), BenchError> {
         512,
         3,
         |n| {
-            let updates: Vec<(PinKind, String, zed_hash::Digest)> = (0..n)
+            (0..n)
                 .map(|i| {
-                    let key = format!("pkg.u{:05}", n - 1 - i);
-                    let digest = zed_hash::Hasher::hash_str(zed_hash::Domain::Module, &key);
-                    (PinKind::Unit, key, digest)
+                    let k = format!("pkg.u{:05}", n - 1 - i);
+                    let d = zed_hash::Hasher::hash_str(zed_hash::Domain::Module, &k);
+                    (PinKind::Unit, k, d)
                 })
-                .collect();
-            updates
+                .collect::<Vec<_>>()
         },
         |updates| {
             let mut pf = PinFile::new();
@@ -436,19 +430,34 @@ fn bench_r2_export_and_byte_tree_hash() -> Result<(), BenchError> {
         256,
         3,
         |n| {
-            let mut src = String::with_capacity(n * 48);
+            let mut src = String::with_capacity(n * 112);
             let mut entries = Vec::with_capacity(n);
             for i in 0..n {
-                let _ = writeln!(src, "fn_{i:04}(x: int) -> int = x + {i};");
+                let _ = writeln!(src, "local type T{i:04} = int;");
+                if i == 0 {
+                    let _ = writeln!(src, "local h{i:04}(x: T{i:04}) -> T{i:04} = x + 1;");
+                } else {
+                    let _ = writeln!(
+                        src,
+                        "local h{i:04}(x: T{i:04}) -> T{i:04} = x.h{:04}() + 1;",
+                        i - 1
+                    );
+                }
                 entries.push(PackageByteEntry {
                     rel_path: format!("dir/file_{i:04}.zed"),
                     kind: ByteEntryKind::File,
                     content: format!("v = {i};\n").into_bytes(),
                 });
             }
+            // Also exercise `AlphaScope::lookup` across `n` sequential bindings inside one block.
+            let _ = writeln!(src, "pub_api(b0: T{:04}) -> int {{", n - 1);
+            for i in 0..n {
+                let _ = writeln!(src, "    b{} = b{i} + 1;", i + 1);
+            }
+            let _ = writeln!(src, "    return h{:04}(b{n});\n}}", n - 1);
             let mut interner = StringInterner::new();
             let parsed = parse_module(FileId(0), &src, &mut interner);
-            assert!(parsed.errors.is_empty());
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
             (interner, parsed, entries)
         },
         |(interner, parsed, entries)| {

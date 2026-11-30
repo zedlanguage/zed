@@ -1,0 +1,396 @@
+//! Differential oracle executing the REAL normative `zed/grammar/syntax.peg`
+//! directly over lexed `Token` streams and asserting 100% accept/reject agreement
+//! with `zed_syntax::parser` (`S2-23`), catching precedence, non-associativity,
+//! postfix-after-`with`, and atom-pattern divergences automatically.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use zed_intern::Interner;
+use zed_span::FileId;
+use zed_syntax::lexer::lex;
+use zed_syntax::parser::{parse_expr, parse_module, parse_pat};
+use zed_syntax::peg::{PegExpr, PegGrammar, parse_peg};
+use zed_syntax::token::{Token, TokenKind};
+
+/// Minimal packrat + Squirrel O(1) cycle-closing LR token-stream interpreter for
+/// executing `zed/grammar/syntax.peg` directly on `Token`s.
+struct TokenPeg {
+    rule_idx: BTreeMap<String, usize>,
+    bodies: Vec<PegExpr>,
+}
+
+impl TokenPeg {
+    /// Compiles `grammar`, keeping only alternatives at `layer <= max_layer`.
+    fn compile(grammar: &PegGrammar, max_layer: u8) -> Self {
+        let mut rule_idx = BTreeMap::new();
+        let mut bodies = Vec::with_capacity(grammar.rules.len());
+        for (i, rule) in grammar.rules.iter().enumerate() {
+            rule_idx.insert(rule.name.clone(), i);
+            let alts: Vec<PegExpr> = rule
+                .alternatives
+                .iter()
+                .filter(|a| a.layer.unwrap_or(1) <= max_layer)
+                .map(|a| a.expr.clone())
+                .collect();
+            let body = if alts.len() == 1 {
+                alts.into_iter()
+                    .next()
+                    .unwrap_or_else(|| PegExpr::Choice(Vec::new()))
+            } else {
+                PegExpr::Choice(alts)
+            };
+            bodies.push(body);
+        }
+        Self { rule_idx, bodies }
+    }
+
+    fn matches_full(&self, top_rule: &str, source: &str, tokens: &[Token]) -> bool {
+        let Some(&top_id) = self.rule_idx.get(top_rule) else {
+            return false;
+        };
+        let mut run = TokenRun {
+            peg: self,
+            source,
+            tokens,
+            memo: BTreeMap::new(),
+            pos_ver: BTreeMap::new(),
+        };
+        let eof_pos = tokens.len().saturating_sub(1);
+        match run.match_rule(top_id, 0, false) {
+            Some(end) => end == eof_pos || end == tokens.len(),
+            None => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TokMemo {
+    end_pos: i32, // -2 = unset, -1 = mismatch, >= 0 = matched end token idx
+    in_rec: bool,
+    found_lr: bool,
+    ver: u32,
+}
+
+impl Default for TokMemo {
+    fn default() -> Self {
+        Self {
+            end_pos: -2,
+            in_rec: false,
+            found_lr: false,
+            ver: 0,
+        }
+    }
+}
+
+struct TokenRun<'a> {
+    peg: &'a TokenPeg,
+    source: &'a str,
+    tokens: &'a [Token],
+    memo: BTreeMap<(usize, usize, bool), TokMemo>,
+    pos_ver: BTreeMap<(usize, bool), u32>,
+}
+
+impl TokenRun<'_> {
+    fn match_rule(&mut self, rule: usize, pos: usize, in_head: bool) -> Option<usize> {
+        let key = (pos, rule, in_head);
+        let cur_ver = self.pos_ver.get(&(pos, in_head)).copied().unwrap_or(0);
+        if let Some(&entry) = self.memo.get(&key) {
+            if entry.end_pos != -2 && (entry.in_rec || entry.ver == cur_ver) {
+                return (entry.end_pos >= 0).then_some(entry.end_pos as usize);
+            }
+            if entry.in_rec {
+                let slot = self.memo.entry(key).or_default();
+                slot.found_lr = true;
+                slot.end_pos = -1;
+                return None;
+            }
+        }
+
+        {
+            let slot = self.memo.entry(key).or_default();
+            slot.end_pos = -2;
+            slot.found_lr = false;
+            slot.in_rec = true;
+        }
+        let body = self.peg.bodies[rule].clone();
+        loop {
+            let res = self.eval(&body, pos, in_head);
+            let res_i = res.map_or(-1, |e| e as i32);
+            let prev = self.memo[&key];
+            if prev.end_pos != -2 && res_i <= prev.end_pos {
+                break;
+            }
+            let found_lr = {
+                let slot = self.memo.entry(key).or_default();
+                slot.end_pos = res_i;
+                slot.found_lr
+            };
+            if !found_lr {
+                break;
+            }
+            let next_ver = self
+                .pos_ver
+                .entry((pos, in_head))
+                .and_modify(|v| *v = v.wrapping_add(1))
+                .or_insert(1);
+            let next_ver = *next_ver;
+            self.memo.entry(key).or_default().ver = next_ver;
+        }
+        let was_lr = self.memo[&key].found_lr;
+        let final_ver = if was_lr {
+            *self
+                .pos_ver
+                .entry((pos, in_head))
+                .and_modify(|v| *v = v.wrapping_add(1))
+                .or_insert(1)
+        } else {
+            self.pos_ver.get(&(pos, in_head)).copied().unwrap_or(0)
+        };
+        let slot = self.memo.entry(key).or_default();
+        slot.in_rec = false;
+        slot.ver = final_ver;
+        (slot.end_pos >= 0).then_some(slot.end_pos as usize)
+    }
+
+    fn eval(&mut self, expr: &PegExpr, pos: usize, in_head: bool) -> Option<usize> {
+        match expr {
+            PegExpr::Choice(xs) => {
+                for x in xs {
+                    if let Some(end) = self.eval(x, pos, in_head) {
+                        return Some(end);
+                    }
+                }
+                None
+            }
+            PegExpr::Seq(xs) => {
+                let mut cur = pos;
+                for x in xs {
+                    cur = self.eval(x, cur, in_head)?;
+                }
+                Some(cur)
+            }
+            PegExpr::SepList { item, sep } => {
+                let mut cur = self.eval(item, pos, in_head)?;
+                while let Some(after_sep) = self.eval(sep, cur, in_head) {
+                    let Some(after_item) = self.eval(item, after_sep, in_head) else {
+                        break;
+                    };
+                    if after_item == cur {
+                        break;
+                    }
+                    cur = after_item;
+                }
+                Some(cur)
+            }
+            PegExpr::ZeroOrMore(inner) => Some(self.eval_repeat(inner, pos, in_head)),
+            PegExpr::OneOrMore(inner) => {
+                let first = self.eval(inner, pos, in_head)?;
+                if first == pos {
+                    return Some(first);
+                }
+                Some(self.eval_repeat(inner, first, in_head))
+            }
+            PegExpr::Optional(inner) => Some(self.eval(inner, pos, in_head).unwrap_or(pos)),
+            PegExpr::AndPred(inner) => self.eval(inner, pos, in_head).is_some().then_some(pos),
+            PegExpr::NotPred(inner) => self.eval(inner, pos, in_head).is_none().then_some(pos),
+            PegExpr::Wrapper { name, inner } => match name.as_str() {
+                "head" => self.eval(inner, pos, true),
+                "nest" => self.eval(inner, pos, false),
+                _ => self.eval(inner, pos, in_head),
+            },
+            PegExpr::Ref(name) | PegExpr::Transparent(name) => self.eval_ref(name, pos, in_head),
+            PegExpr::Literal(lit) => self.eval_literal(lit, pos),
+            PegExpr::CharClass(_) => None,
+        }
+    }
+
+    fn eval_repeat(&mut self, inner: &PegExpr, mut cur: usize, in_head: bool) -> usize {
+        while let Some(next) = self.eval(inner, cur, in_head) {
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    fn eval_ref(&mut self, name: &str, pos: usize, in_head: bool) -> Option<usize> {
+        let tok = self.tokens.get(pos)?;
+        match name {
+            "HEAD" => in_head.then_some(pos),
+            "END" => (tok.kind == TokenKind::Eof).then_some(pos),
+            "IDENT" => matches!(tok.kind, TokenKind::Ident(_)).then_some(pos + 1),
+            "INT" => (tok.kind == TokenKind::IntLit).then_some(pos + 1),
+            "FLOAT" => (tok.kind == TokenKind::FloatLit).then_some(pos + 1),
+            "RAT" => (tok.kind == TokenKind::RatLit).then_some(pos + 1),
+            "STRING" => (tok.kind == TokenKind::StringLit).then_some(pos + 1),
+            "ATOM" => matches!(tok.kind, TokenKind::Atom(_)).then_some(pos + 1),
+            "ANNOT" => matches!(tok.kind, TokenKind::Annot(_)).then_some(pos + 1),
+            "INFIX" => matches!(tok.kind, TokenKind::Infix(_)).then_some(pos + 1),
+            "WILD" => (tok.kind == TokenKind::Underscore).then_some(pos + 1),
+            _ => {
+                let rule_id = *self.peg.rule_idx.get(name)?;
+                self.match_rule(rule_id, pos, in_head)
+            }
+        }
+    }
+
+    fn eval_literal(&self, lit: &str, pos: usize) -> Option<usize> {
+        let tok = self.tokens.get(pos)?;
+        if matches!(tok.kind, TokenKind::StringLit | TokenKind::Eof) {
+            return None;
+        }
+        let s = self
+            .source
+            .get(tok.span.start.as_usize()..tok.span.end.as_usize())?;
+        (s == lit).then_some(pos + 1)
+    }
+}
+
+fn load_syntax_peg(max_layer: u8) -> Result<TokenPeg, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/grammar/syntax.peg");
+    let src = fs::read_to_string(&path).map_err(|e| format!("read syntax.peg: {e}"))?;
+    let grammar = parse_peg(&src).map_err(|e| format!("parse syntax.peg: {e}"))?;
+    Ok(TokenPeg::compile(&grammar, max_layer))
+}
+
+#[test]
+fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
+    // Restrict `syntax.peg` to L1..L7 (excluding L22 EqChain/AscChain/DescChain).
+    let peg = load_syntax_peg(7).expect("load syntax.peg");
+    let mut interner = Interner::new();
+
+    let expr_cases = [
+        // Positive cases — both syntax.peg and parse_expr MUST accept.
+        ("a + b * c", true),
+        ("2^3^4", true),
+        ("(a^b)^c", true),
+        ("a < b == c < d", true),
+        ("(a == b) == c", true),
+        ("a is int == true", true),
+        ("(a.f)(x)", true),
+        ("a.f(x)", true),
+        ("p with { x = 1 }.x", true),
+        ("p with { x = 1 }.x.f(2)", true),
+        ("xs >< (+)", true),
+        ("xs >< f(1)", true),
+        ("a + b >< f", true),
+        ("(xs >< f) + 1", true),
+        ("1..=10 >< (+)", true),
+        ("(a + if c { 1 } else { 2 }) else { 3 }", true),
+        ("match x { p where (a else #b) -> 1 }", true),
+        ("if a + b { 1 } else { 2 }", true),
+        ("for i -> x in xs where x > 0 { x + i }", true),
+        ("({ a: 1 } ~f~ k)", true),
+        // Negative cases — both syntax.peg (L1..L7) and parse_expr MUST reject!
+        ("a == b == c", false),
+        ("a == b != c", false),
+        ("0 < x < 10", false),
+        ("a < b <= c", false),
+        ("a in s in t", false),
+        ("a < b not in s", false),
+        ("a is int is bool", false),
+        ("a is int < b", false),
+        ("1..<2..<3", false),
+        ("1..=2..=3", false),
+        ("xs >< f + 1", false),
+        ("xs >< -f", false),
+        ("a is int + 1", false),
+        ("1.. + 2", false),
+        ("p with { x = 1 } + 1", false),
+    ];
+
+    for (src, expect_ok) in expr_cases {
+        let toks = lex(FileId(0), src, &mut interner).expect("lex expr case");
+        let peg_ok = peg.matches_full("Expr", src, &toks);
+        let (_, _, errs) = parse_expr(FileId(0), src, &mut interner);
+        let parser_ok = errs.is_empty();
+        assert_eq!(
+            peg_ok, expect_ok,
+            "syntax.peg unexpected verdict for `{src}`"
+        );
+        assert_eq!(
+            parser_ok, peg_ok,
+            "differential mismatch on expr `{src}`: syntax.peg={peg_ok}, parse_expr={parser_ok} ({errs:?})"
+        );
+    }
+
+    let pat_cases = [
+        ("#p(0..=9)", true),
+        ("#p(0..<10)", true),
+        ("#p(0..)", true),
+        ("#some(n is int)", true),
+        ("#some(is int | f64)", true),
+        ("#x(#a | #b)", true),
+        ("#err(pos: p, code:)", true),
+        ("#pt(a, b)", true),
+        ("(0..=9)", true),
+        ("(n is int)", true),
+        ("(#a | #b)", true),
+        ("[h, ..rest]", true),
+        ("{ k: kv, v: }", true),
+    ];
+    for (src, expect_ok) in pat_cases {
+        let toks = lex(FileId(0), src, &mut interner).expect("lex pat case");
+        let peg_ok = peg.matches_full("Pattern", src, &toks);
+        let (_, _, errs) = parse_pat(FileId(0), src, &mut interner);
+        let parser_ok = errs.is_empty();
+        assert_eq!(peg_ok, expect_ok, "syntax.peg unexpected pat `{src}`");
+        assert_eq!(
+            parser_ok, peg_ok,
+            "differential mismatch on pat `{src}`: syntax.peg={peg_ok}, parse_pat={parser_ok} ({errs:?})"
+        );
+    }
+
+    // Whole modules + real corpus files: BOTH syntax.peg (`Unit`) and `parse_module` accept!
+    let custom_modules = [r#"
+import a.b @blake3("abc");
+import std.math.{sin, cos} @hash("sha256:1");
+struct Pt(positional T) { x: T, y: T = 0 }
+type Byte = int[0..=255];
+f(x: int) -> int = x^2 + 1 test { (a else #b) -> 1 }
+g(p: Pt(int)) -> int {
+  v = p with { x = 1 }.x;
+  w = (p.f)(v);
+  match w {
+    #p(0..=9) -> 1,
+    #some(n is int) -> n,
+    #x(#a | #b) -> 2,
+    _ -> 0,
+  }
+}
+"#];
+    for src in custom_modules {
+        let toks = lex(FileId(0), src, &mut interner).expect("lex module");
+        let peg_ok = peg.matches_full("Unit", src, &toks);
+        let out = parse_module(FileId(0), src, &mut interner);
+        assert!(peg_ok, "syntax.peg rejected valid module");
+        assert!(
+            out.errors.is_empty(),
+            "parse_module rejected valid module: {:?}",
+            out.errors
+        );
+    }
+
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/corpus");
+    for rel in [
+        "01-word-count.zed",
+        "02-histogram.zed",
+        "09-canonical-equal.zed",
+        "21-stats-module/main.zed",
+        "21-stats-module/stats.zed",
+    ] {
+        let src = fs::read_to_string(corpus_dir.join(rel)).expect("read corpus file");
+        let toks = lex(FileId(0), &src, &mut interner).expect("lex corpus");
+        let peg_ok = peg.matches_full("Unit", &src, &toks);
+        let out = parse_module(FileId(0), &src, &mut interner);
+        assert!(peg_ok, "syntax.peg rejected corpus file {rel}");
+        assert!(
+            out.errors.is_empty(),
+            "parse_module rejected corpus file {rel}: {:?}",
+            out.errors
+        );
+    }
+}

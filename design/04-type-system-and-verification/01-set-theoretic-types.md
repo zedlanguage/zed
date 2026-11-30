@@ -112,7 +112,7 @@ Runtime testing `x is T` evaluates to `true` iff value `x` inhabits `T`'s set; c
 
 | Aspect | Classical Castagna Semantic Subtyping | Zed Specification |
 |---|---|---|
-| Morphisms | Relations defined on any subset of domain (`int -> int <: int[0..<10] -> int`) | Observable two-bound total/partial morphisms `(L ⊆ dom ⊆ U) -> V`; `int -> int` is **not** `<: int[0..<10] -> int`, and `t -> never` is empty whenever `t` is inhabited |
+| Morphisms & Callables | Relations defined on any subset of domain (`int -> int <: int[0..<10] -> int`) | One two-bound law `(L ⊆ dom ⊆ U) -> V` (`L2 <: L1 ∧ U1 <: U2 ∧ V1 <: V2`): **callable functions** `(P...) -> R` / `A -> B` (`TypeNode::Fn`) carry open permission `U = _` (`P .. _ -> R`, contravariant in `P`), while **observable data morphisms** `L .. U -> V` (`TypeNode::Morphism`, including exact `K .. K -> V`, `K ->? V`, `Map(K, V)`, `[T]`) enforce bounded `U` (`int .. int -> int` is **not** `<: int[0..<10] .. int[0..<10] -> int`); `t -> never` is empty whenever `t` is inhabited |
 | Arrow intersections | Unrestricted intersection of arrows | A single morphism has one value type; an overload set is a list of arrows sharing parameter arity, named/positional slots, and carrier bounds, resolved by [Chapter 03 §4](03-checking-and-narrowing.md#4-ufcs-infix-precedence-and-overload-coherence) |
 | Recursive emptiness | Arbitrary guarded negation | Monotone-in-emptiness restriction (rejects self-referential empty-codomain arrows) |
 | Polymorphism | EXPTIME polymorphic regular subtyping | Universally quantified signature variables treated as rigid opaque carriers in polynomial checking; concrete instantiation at every call site |
@@ -131,18 +131,23 @@ Every morphism type carries two domain bounds:
 
 Surface forms fix `L` and `U` unambiguously:
 
-| Surface Form | Guarantee `L` | Permission `U` | Lookup `m[k]` when `k` may miss |
-|---|---|---|---|
-| `K -> V` (exact) | `K` | `K` | `V \| #outOfBounds` if `K = int[lo..<hi]`; else `V \| #notFound` |
-| `K ->? V` (partial) | `never` | `K` | `V \| #notFound` |
-| `L .. U -> V` | `L` | `U` | `V \| #notFound` (since `L` is strictly narrower than `U`) |
-| `{ x: T1, y: T2 }` | `{#x, #y}` | open (`#_`) | Field projection `s.x` total on `L`; computed `s[k]` widens to `_` outside `L` |
+| Surface Form | Internal Node | Guarantee `L` | Permission `U` | Lookup `m[k]` / Call `f(x)` |
+|---|---|---|---|---|
+| `(P1, ..., Pn) -> R` / `A -> B` (callable) | `TypeNode::Fn` | `P` (or `A`) | open (`_`) | Total call `R` on `P`; `::domain` / `::card` / `for` disallowed (`U` open) |
+| `K .. K -> V` / `[T]` / literal displays (exact) | `TypeNode::Morphism` | `K` | `K` | `V \| #outOfBounds` if `K = int[lo..<hi]`; else `V \| #notFound` |
+| `K ->? V` / `Map(K, V)` (partial) | `TypeNode::Morphism` | `never` | `K` | `V \| #notFound` |
+| `L .. U -> V` (bounded) | `TypeNode::Morphism` | `L` | `U` | `V \| #notFound` (when `L` is strictly narrower than `U`) |
+| `{ x: T1, y: T2 }` (open record) | `TypeNode::Record` | `{#x, #y}` | open (`#_`) | Field projection `s.x` total on `L`; computed `s[k]` widens to `_` outside `L` |
 
 **Unified variance law (Normative):**
 
 $$(L_1 .. U_1 \to V_1) <: (L_2 .. U_2 \to V_2) \iff L_2 <: L_1 \;\land\; U_1 <: U_2 \;\land\; V_1 <: V_2$$
 
-Records, maps, arrays, sets, and functions obey this single variance law: contravariant in `L`, covariant in `U` and `V`. Thus `{"a", "b"} -> int <: Utf8String ->? int` and `{ x: int, y: bool } <: { x: int }`.
+Records, maps, arrays, sets, and callable functions obey this single variance law: contravariant in `L`, covariant in `U` and `V`. Three immediate consequences follow:
+
+1. **Callable functions (`TypeNode::Fn` = `P .. _ -> R`):** Dual to open structural records (`{#x} .. #_ -> T`), callable function types carry open permission `U = _`. Substituting `U_1 = U_2 = _` reduces the unified law to classical contravariant parameter / covariant return subtyping (`P_2 <: P_1 ∧ R_1 <: R_2`), so `int -> int <: int[0..<10] -> int` holds for callables (enabling zero-ceremony higher-order calls and non-empty overload intersections `(int -> S) & (Point -> S)`), while preventing domain observation (`::domain`, `::card`, `for`) over unenumerable callables.
+2. **Observable data morphisms (`TypeNode::Morphism` = `L .. U -> V`):** Bounded and exact collections enforce `U_1 <: U_2`, so `{"a", "b"} .. {"a", "b"} -> int <: Utf8String ->? int` and `{ x: int, y: bool } <: { x: int }`, while `int .. int -> int` is **not** `<: int[0..<10] .. int[0..<10] -> int` (protecting exact `::domain`, `::card`, `.inverse`, and iteration bounds).
+3. **Collection-to-callable bridge:** Because `U <: _`, a single-level data morphism `Morphism(L, U, V)` subtypes a callable `Fn([P], R)` if and only if `P <: L ∧ V <: R` — so arrays and exact maps pass directly wherever a callable function is expected (preserving Pillar `P1`, application ≡ indexing), whereas an open-permission callable `Fn` (`U = _`) never subtypes a bounded data morphism with `U_2 != _`.
 
 **Lookup miss-atom law (Normative):**
 

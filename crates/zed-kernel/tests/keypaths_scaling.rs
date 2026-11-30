@@ -203,12 +203,64 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
     )?;
     assert_scaling(&rep_map);
 
+    // S2-25: Measure provenance-OFF scaling AND verify provenance-ON vs OFF output parity + bounded overhead.
+    let rep_plain = check_scaling(
+        "kernel_keypath_eval_no_provenance",
+        500,
+        3,
+        build_provenance_pipeline,
+        |fx| {
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                BTreeMap::new(),
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let res = sess.eval(fx.root);
+            assert!(res.is_ok());
+            assert!(sess.take_lineage().is_none());
+            black_box(res.ok());
+        },
+    )?;
+    assert_scaling(&rep_plain);
+
+    assert!(
+        rep_plain.work_large < rep_eval.work_large && rep_plain.bytes_large < rep_eval.bytes_large,
+        "provenance-OFF must do strictly less work & bytes than provenance-ON: off=({}, {}), on=({}, {})",
+        rep_plain.work_large,
+        rep_plain.bytes_large,
+        rep_eval.work_large,
+        rep_eval.bytes_large
+    );
+    assert!(
+        rep_eval.work_large <= rep_plain.work_large * 8,
+        "provenance-ON work overhead must remain bounded: off={}, on={}",
+        rep_plain.work_large,
+        rep_eval.work_large
+    );
+
     let fx = build_provenance_pipeline(500);
-    let mut ports = MemoryPorts::new();
+    let mut ports_on = MemoryPorts::new();
+    let root_seed = KeyPath::root().digest(&fx.interner);
+    let root_addr = term_node_digest(&fx.arena, fx.root, root_seed);
+    let (prov_val, lineage) = eval_with_provenance(
+        &fx.arena,
+        fx.root,
+        &mut BTreeMap::new(),
+        &mut ports_on,
+        fx.atoms,
+        EvalConfig::default(),
+        root_addr,
+    )?;
+    assert!(!lineage.is_empty());
+
+    let mut ports_off = MemoryPorts::new();
     let mut sess = EvalSession::new(
         &fx.arena,
         BTreeMap::new(),
-        &mut ports,
+        &mut ports_off,
         fx.atoms,
         EvalConfig::default(),
     );
@@ -217,6 +269,7 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
 
     let mut env2 = BTreeMap::new();
     let plain_val2 = eval(&fx.arena, fx.root, &mut env2, fx.atoms)?;
+    assert_eq!(prov_val, plain_val);
     assert_eq!(plain_val, plain_val2);
     Ok(())
 }

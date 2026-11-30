@@ -380,7 +380,14 @@ impl FlowState {
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
             } => self.propagate_indirect_apply(module, lambdas, node_id, slot, cur),
-            _ => self.escape_if_lambda(cur),
+            NodeKind::Const(_)
+            | NodeKind::Prim(_)
+            | NodeKind::Apply {
+                target: ApplyTarget::Direct(_),
+            }
+            | NodeKind::PortCall { .. }
+            | NodeKind::LoadParam { .. }
+            | NodeKind::Return => self.escape_if_lambda(cur),
         }
     }
 

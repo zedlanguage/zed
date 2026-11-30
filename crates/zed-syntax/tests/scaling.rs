@@ -3,7 +3,9 @@
 //! including the Squirrel O(1) cycle-closing left-recursive PEG engine.
 
 use std::fmt::Write;
+use std::fs;
 use std::hint::black_box;
+use std::path::Path;
 
 use zed_benchkit::{
     CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
@@ -11,9 +13,9 @@ use zed_benchkit::{
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::diag::syntax_errors_to_diags;
-use zed_syntax::format::format_module;
+use zed_syntax::format::{format_expr, format_module};
 use zed_syntax::lexer::lex;
-use zed_syntax::parser::parse_module;
+use zed_syntax::parser::{parse_expr, parse_module};
 use zed_syntax::peg::{CompiledPeg, parse_peg, verify_peg};
 
 #[global_allocator]
@@ -72,6 +74,36 @@ fn generate_lr_expr_input(n: usize) -> String {
         let digit = b'0' + (i % 10) as u8;
         out.push(digit as char);
     }
+    out
+}
+
+fn generate_if_head_chain(n: usize) -> String {
+    let mut out = String::with_capacity(n * 4 + 32);
+    out.push_str("if a");
+    for _ in 1..n {
+        out.push_str(" + a");
+    }
+    out.push_str(" { 1 } else { 2 }");
+    out
+}
+
+fn generate_long_expr(n: usize) -> String {
+    let mut out = String::with_capacity(n * 8);
+    out.push_str("x0");
+    for i in 1..n {
+        let op = if i % 2 == 0 { " + " } else { " * " };
+        let _ = write!(out, "{op}x{}", i % 64);
+    }
+    out
+}
+
+fn generate_long_block(n: usize) -> String {
+    let mut out = String::with_capacity(n * 24 + 32);
+    out.push_str("f(a: int) -> int {\n");
+    for i in 0..n {
+        let _ = writeln!(out, "  v{i} = a + {i};");
+    }
+    out.push_str("  a\n}\n");
     out
 }
 
@@ -205,4 +237,76 @@ fn zed_syntax_scaling_suite() {
     )
     .unwrap();
     report_and_assert(&diag_rep);
+
+    // S2-26 / S2-39: long `if`-head chain catches quadratic `head_unsafe` formatting.
+    let head_chain_rep = check_scaling(
+        "zed_syntax_format_if_head_chain",
+        500,
+        3,
+        |n| {
+            let src = generate_if_head_chain(n);
+            let mut interner = Interner::new();
+            let (arena, root, errs) = parse_expr(FileId(0), &src, &mut interner);
+            assert!(errs.is_empty());
+            (arena, root, interner)
+        },
+        |(arena, root, interner)| {
+            let text = format_expr(arena, interner, *root);
+            black_box(text.len());
+        },
+    )
+    .unwrap();
+    report_and_assert(&head_chain_rep);
+
+    // S2-26: long single expression (parse + iterative format).
+    let long_expr_rep = check_scaling(
+        "zed_syntax_parse_format_long_expr",
+        500,
+        3,
+        generate_long_expr,
+        |src| {
+            let mut interner = Interner::new();
+            let (arena, root, errs) = parse_expr(FileId(0), src, &mut interner);
+            assert!(errs.is_empty());
+            let text = format_expr(&arena, &interner, root);
+            black_box(text.len());
+        },
+    )
+    .unwrap();
+    report_and_assert(&long_expr_rep);
+
+    // S2-26: single function with long sequential block.
+    let long_block_rep = check_scaling(
+        "zed_syntax_parse_format_long_block",
+        300,
+        3,
+        generate_long_block,
+        |src| {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty());
+            let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
+            black_box(text.len());
+        },
+    )
+    .unwrap();
+    report_and_assert(&long_block_rep);
+
+    // S2-40: sparse PEG memo scaling on real `lexical.peg`.
+    let lex_peg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/grammar/lexical.peg");
+    let lex_peg_src = fs::read_to_string(&lex_peg_path).expect("read lexical.peg");
+    let lex_peg_compiled = CompiledPeg::compile(&parse_peg(&lex_peg_src).unwrap()).unwrap();
+    let sparse_peg_rep = check_scaling(
+        "zed_syntax_peg_lexical_sparse",
+        10,
+        3,
+        generate_valid_program,
+        |src| {
+            let res = lex_peg_compiled.parse("Source", src).unwrap();
+            assert!(res.full_match);
+            black_box(res.tree.node_count());
+        },
+    )
+    .unwrap();
+    report_and_assert(&sparse_peg_rep);
 }

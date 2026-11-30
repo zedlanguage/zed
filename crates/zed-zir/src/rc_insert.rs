@@ -19,7 +19,7 @@ use crate::rc_borrow::{BorrowPlan, infer_borrows, value_needs_rc};
 use crate::rc_liveness::{LastUseSite, ModuleLiveness, analyze_liveness, collect_child_regions};
 pub use crate::rc_model::{ModuleRcPlan, NodeRcOps, RcPlanError, RegionRcPlan};
 use crate::rc_plan::OwnershipMode;
-use crate::rc_reuse::{RcOp, infer_value_layouts, pair_region_reuse};
+use crate::rc_reuse::{RcOp, ReusePool, infer_value_layouts, pair_region_reuse};
 use crate::rc_verify::check_no_uncaptured_lambda_refs;
 pub use crate::rc_verify::verify_rc_balance;
 use crate::validate::validate_module;
@@ -30,7 +30,7 @@ pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
     validate_module(module)?;
     let liveness = analyze_liveness(module)?;
     check_no_uncaptured_lambda_refs(module, &liveness)?;
-    let borrows = infer_borrows(module, &liveness)?;
+    let borrows = infer_borrows(module)?;
     let layouts = infer_value_layouts(module, &liveness);
 
     let (mut pre_map, mut post_map, mut inferred_alias) = init_plan_tables(module);
@@ -61,6 +61,7 @@ pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
         &scratch.was_duped,
         &mut inferred_alias,
     );
+    let mut reuse_pool = ReusePool::new(module.values.len());
     for &rid in &liveness.region_postorder {
         if let Some(reg_plan) = regions.get_mut(rid) {
             pair_region_reuse(
@@ -69,6 +70,7 @@ pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
                 &reg_plan.node_order,
                 &layouts,
                 &inferred_alias,
+                &mut reuse_pool,
                 &mut reg_plan.entry_ops,
                 &mut pre_map,
                 &mut post_map,

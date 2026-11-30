@@ -22,6 +22,45 @@ pub enum SyntaxError {
         /// Byte span of the character.
         span: Span,
     },
+    /// Forbidden leading UTF-8 byte order mark (`U+FEFF`, `design/02-01 §1.1`).
+    #[error("forbidden leading UTF-8 byte order mark (U+FEFF)")]
+    ForbiddenBom {
+        /// Byte span covering the 3-byte leading BOM.
+        span: Span,
+    },
+    /// Source text is not in Unicode Normalization Form C (`design/02-01 §1.2`).
+    #[error("source text must be in Unicode Normalization Form C (NFC)")]
+    NonNfcSource {
+        /// Byte span covering the non-NFC character cluster.
+        span: Span,
+    },
+    /// Source file exceeds the 4 GiB (`u32::MAX`) span limit.
+    #[error(
+        "source file length {len} exceeds maximum supported size of {} bytes",
+        u32::MAX
+    )]
+    SourceTooLarge {
+        /// Actual source length in bytes.
+        len: usize,
+        /// Start-of-file span.
+        span: Span,
+    },
+    /// Nesting depth exceeded the parser safety bound.
+    #[error("syntax nesting depth exceeds maximum limit of {limit}")]
+    NestingTooDeep {
+        /// Maximum supported nesting depth.
+        limit: u32,
+        /// Source span where the nesting limit was exceeded.
+        span: Span,
+    },
+    /// Chained non-associative comparison, equality, or range operator (`syntax.peg:125-139,149`).
+    #[error("non-associative operator `{op}` cannot be chained without parentheses")]
+    NonAssociativeOp {
+        /// Operator spelling.
+        op: &'static str,
+        /// Source span of the chained operator.
+        span: Span,
+    },
     /// Unterminated string literal.
     #[error("unterminated string literal")]
     UnterminatedString {
@@ -97,6 +136,11 @@ impl SyntaxError {
         match self {
             Self::UnexpectedChar { span, .. }
             | Self::ForbiddenBidiChar { span, .. }
+            | Self::ForbiddenBom { span }
+            | Self::NonNfcSource { span }
+            | Self::SourceTooLarge { span, .. }
+            | Self::NestingTooDeep { span, .. }
+            | Self::NonAssociativeOp { span, .. }
             | Self::UnterminatedString { span }
             | Self::UnterminatedBlockComment { span }
             | Self::InvalidEscape { span, .. }

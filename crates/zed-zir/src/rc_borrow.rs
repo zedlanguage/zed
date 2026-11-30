@@ -18,7 +18,6 @@ use crate::ir::{
     ZirModule,
 };
 use crate::prim_meta::prim_consumes_slot;
-use crate::rc_liveness::ModuleLiveness;
 use crate::rc_plan::OwnershipMode;
 
 /// Inferred Perceus ownership modes for every function, region, and node slot.
@@ -62,10 +61,7 @@ pub(crate) fn value_needs_rc(module: &ZirModule, value: ValueId) -> bool {
 
 /// Infers Perceus [`OwnershipMode`] assignments across all functions, regions,
 /// and nodes in `module` in `O(V + E)` time.
-pub fn infer_borrows(
-    module: &ZirModule,
-    _liveness: &ModuleLiveness,
-) -> Result<BorrowPlan, ZirError> {
+pub fn infer_borrows(module: &ZirModule) -> Result<BorrowPlan, ZirError> {
     let mut ctx = BorrowCtx::new(module);
     ctx.collect_all()?;
     ctx.propagate();
@@ -260,9 +256,11 @@ impl<'a> BorrowCtx<'a> {
     }
 
     fn collect_else(&mut self, arms: IdSpan, default_arm: Option<RegionId>) {
-        // Forwarded ElseHandle params are fixed Borrowed because `body` may raise
-        // mid-execution into a handler receiving the exact same forwarded inputs;
-        // only each handler's caught failure atom (`params[0]`) is Owned.
+        // Failures are ordinary return values inspected after `body` finishes.
+        // Forwarded ElseHandle params are fixed Borrowed so `body` cannot consume
+        // them before a handler arm reads the same forwarded inputs when `body`
+        // returns a failure atom; only each handler's caught failure atom
+        // (`params[0]`) is Owned.
         let arm_slice = self.module.else_arms(arms).unwrap_or(&[]);
         for arm in arm_slice {
             if let Some(&atom_p) = self

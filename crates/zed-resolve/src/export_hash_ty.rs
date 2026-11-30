@@ -5,13 +5,66 @@
 //! framing (lengths, booleans, signs, range kinds, and presence flags) so no
 //! two semantically distinct ASTs can collide under `@hash`.
 
-use zed_hash::Hasher;
+use zed_hash::{FastHashMap, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{
     Annot, AstArena, CallArg, Pat, PatField, PatId, Type, TypeArg, TypeId, TypeParamDecl,
 };
 
-use crate::export_hash::{AlphaScope, HashWork};
+use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash_expr::hash_type_path;
+
+/// `O(1)`-lookup alpha-renaming environment backed by per-symbol slot stacks
+/// and a scope undo trail (lookup-only hash map; never iterated).
+pub(crate) struct AlphaScope {
+    bindings: FastHashMap<SymId, Vec<u32>>,
+    trail: Vec<SymId>,
+    scope_marks: Vec<usize>,
+    next_slot: u32,
+}
+
+impl AlphaScope {
+    pub(crate) fn new() -> Self {
+        Self {
+            bindings: FastHashMap::default(),
+            trail: Vec::new(),
+            scope_marks: vec![0],
+            next_slot: 0,
+        }
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.scope_marks.push(self.trail.len());
+    }
+
+    pub(crate) fn pop_scope(&mut self) {
+        if self.scope_marks.len() > 1
+            && let Some(mark) = self.scope_marks.pop()
+        {
+            while self.trail.len() > mark {
+                if let Some(sym) = self.trail.pop()
+                    && let Some(stack) = self.bindings.get_mut(&sym)
+                {
+                    let _ = stack.pop();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn bind(&mut self, sym: SymId) -> u32 {
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        self.bindings.entry(sym).or_default().push(slot);
+        self.trail.push(sym);
+        slot
+    }
+
+    pub(crate) fn lookup(&self, sym: SymId) -> Option<u32> {
+        self.bindings
+            .get(&sym)
+            .and_then(|stack| stack.last().copied())
+    }
+}
 
 pub(crate) fn hash_annots(
     annots: &[Annot],
@@ -74,6 +127,7 @@ pub(crate) fn hash_step_type(
     arena: &AstArena,
     id: TypeId,
     interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
     h: &mut Hasher,
     work: &mut Vec<HashWork>,
 ) {
@@ -83,11 +137,11 @@ pub(crate) fn hash_step_type(
     match ty {
         Type::Name(path) => {
             h.write_tag(0x70);
-            hash_sym_slice(path, interner, h);
+            hash_type_path(path, interner, local_env, h);
         }
         Type::Apply { path, args } => {
             h.write_tag(0x71);
-            hash_sym_slice(path, interner, h);
+            hash_type_path(path, interner, local_env, h);
             hash_type_args(args, interner, h, work);
         }
         Type::Atom(sym) => hash_lit(0x72, *sym, interner, h),
@@ -194,6 +248,7 @@ pub(crate) fn hash_step_pat(
     arena: &AstArena,
     id: PatId,
     interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
     h: &mut Hasher,
     alpha: &mut AlphaScope,
     work: &mut Vec<HashWork>,
@@ -215,13 +270,14 @@ pub(crate) fn hash_step_pat(
         Pat::Rat { neg, text } => hash_signed_lit(0x94, *neg, *text, interner, h),
         Pat::Float { neg, text } => hash_signed_lit(0x95, *neg, *text, interner, h),
         Pat::String(s) => hash_lit(0x96, *s, interner, h),
-        other => hash_step_pat_compound(other, interner, h, work),
+        other => hash_step_pat_compound(other, interner, local_env, h, work),
     }
 }
 
 fn hash_step_pat_compound(
     pat: &Pat,
     interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
     h: &mut Hasher,
     work: &mut Vec<HashWork>,
 ) {
@@ -241,7 +297,7 @@ fn hash_step_pat_compound(
         }
         Pat::Ctor { path, fields } => {
             h.write_tag(0x98);
-            hash_sym_slice(path, interner, h);
+            hash_type_path(path, interner, local_env, h);
             hash_pat_fields(fields, interner, h, work);
         }
         Pat::Tuple(items) => hash_pat_list(0x99, items, h, work),

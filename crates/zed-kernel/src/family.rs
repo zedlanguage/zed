@@ -8,6 +8,7 @@ use zed_intern::SymId;
 
 use crate::error::KernelError;
 use crate::fix::FixSchedule;
+use crate::pmap::PMapArena;
 use crate::term::{DiscardMode, GuardPos, ReindexWitness, TermId};
 use crate::value::{FamilyId, IntRange, Value};
 
@@ -168,19 +169,49 @@ pub enum LazyFamilyNode {
         /// Active schedule (`Pull`, `Rounds`, or `Chaotic`).
         schedule: FixSchedule,
     },
+    /// Arena-backed persistent balanced map (`O(log n)` update/lookup, zero `Rc`).
+    PMap {
+        /// Root node handle inside [`FamilyArena`]'s internal persistent tree pool.
+        root: u32,
+    },
 }
 
 /// Flat owning arena of lazy family nodes indexed by [`FamilyId`].
 #[derive(Clone, Debug, Default)]
 pub struct FamilyArena {
     nodes: Vec<LazyFamilyNode>,
+    pub(crate) pmaps: PMapArena,
+    pub(crate) drop_first_kept: BTreeMap<FamilyId, Option<Value>>,
 }
 
 impl FamilyArena {
     /// Creates an empty family arena.
     #[must_use]
     pub const fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            pmaps: PMapArena::new(),
+            drop_first_kept: BTreeMap::new(),
+        }
+    }
+
+    /// Borrows the captured lexical environment of a lazy family node without cloning.
+    #[must_use]
+    pub(crate) fn captures_of(&self, id: FamilyId) -> Option<&BTreeMap<SymId, Value>> {
+        match self.get(id)? {
+            LazyFamilyNode::Fam { captures, .. }
+            | LazyFamilyNode::Map { captures, .. }
+            | LazyFamilyNode::Reindex { captures, .. }
+            | LazyFamilyNode::Discard { captures, .. }
+            | LazyFamilyNode::Gen { captures, .. }
+            | LazyFamilyNode::DefinednessFix { captures, .. } => Some(captures),
+            _ => None,
+        }
+    }
+
+    /// Allocates a persistent map node wrapping `root`.
+    pub(crate) fn alloc_pmap(&mut self, root: u32) -> FamilyId {
+        self.alloc(LazyFamilyNode::PMap { root })
     }
 
     /// Allocates a new lazy family node and returns its [`FamilyId`].
@@ -230,6 +261,7 @@ impl FamilyArena {
             };
             match node {
                 LazyFamilyNode::Concrete { .. }
+                | LazyFamilyNode::PMap { .. }
                 | LazyFamilyNode::Take { .. }
                 | LazyFamilyNode::Slice { .. }
                 | LazyFamilyNode::Gen { .. } => return false,
@@ -261,6 +293,9 @@ impl FamilyArena {
             };
             match node {
                 LazyFamilyNode::Concrete { is_interval, .. } => return *is_interval,
+                LazyFamilyNode::PMap { root } => {
+                    return self.pmaps.is_contiguous_int_interval(*root);
+                }
                 LazyFamilyNode::Range(_) | LazyFamilyNode::Gen { .. } => return true,
                 LazyFamilyNode::Fam { domain, .. } => id = *domain,
                 LazyFamilyNode::Map { source, .. } => id = *source,

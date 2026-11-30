@@ -6,7 +6,7 @@
 //! modules hash strictly in `O(V + E)` time and memory without ever depending on
 //! binder `SymId`s, arena ID numbering, or the order of independent pure defs.
 
-use zed_ds::{BitSet, DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
+use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
@@ -17,6 +17,8 @@ use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueDef, Value
 use crate::validate::for_each_child_region;
 
 const TAG_MODULE: u8 = 0x10;
+const TAG_SCC_GROUP: u8 = 0x11;
+const TAG_SCC_MEMBER: u8 = 0x12;
 
 /// Computes the α-invariant BLAKE3-256 content address of an entire [`ZirModule`].
 ///
@@ -89,27 +91,12 @@ pub fn alpha_hash_region(
 }
 
 /// Computes α-invariant BLAKE3 digests for every [`ValueId`] across all functions
-/// and standalone root regions in `module`.
+/// in a validated `module`.
 pub(crate) fn compute_module_value_digests(
     module: &ZirModule,
     interner: &Interner,
 ) -> Result<DenseMap<ValueId, Digest>, ZirError> {
-    let (func_digests, mut hasher) = compute_all_func_digests_with_hasher(module, interner)?;
-    let mut handled = BitSet::with_capacity(module.regions.len());
-    for (_, func) in module.funcs.iter_enumerated() {
-        handled.insert(func.body.index());
-    }
-    for (_, node) in module.nodes.iter_enumerated() {
-        for_each_child_region(module, node.kind, |child, _| {
-            handled.insert(child.index());
-            Ok(())
-        })?;
-    }
-    for (rid, _) in module.regions.iter_enumerated() {
-        if !handled.contains(rid.index()) && !hasher.has_region_digest(rid) {
-            let _ = hasher.hash_region_tree(rid, &func_digests, None, None)?;
-        }
-    }
+    let (_func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner)?;
     Ok(hasher.into_value_digests())
 }
 
@@ -192,8 +179,22 @@ fn hash_recursive_scc(
         }
 
         if new_distinct <= prev_distinct {
+            // Mix every sorted member digest into a single α-invariant group digest
+            // before finalizing each member, so editing ANY peer body in the SCC
+            // changes every member's digest and every downstream caller's digest.
+            let mut gh = Hasher::new(Domain::Zir);
+            gh.write_tag(TAG_SCC_GROUP);
+            gh.write_u64(round.len() as u64);
+            for &(d, _) in &round {
+                gh.write_digest(d);
+            }
+            let group_digest = gh.finish();
             for &(d, fid) in &round {
-                digests.insert(fid, d);
+                let mut mh = Hasher::new(Domain::Zir);
+                mh.write_tag(TAG_SCC_MEMBER);
+                mh.write_digest(group_digest);
+                mh.write_digest(d);
+                digests.insert(fid, mh.finish());
             }
             return Ok(());
         }

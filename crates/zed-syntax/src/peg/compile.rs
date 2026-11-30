@@ -45,13 +45,19 @@ pub enum PegExecError {
         /// Explanation.
         reason: &'static str,
     },
-    /// Memo table size `rules * (input.len() + 1)` overflowed `usize`.
-    #[error("memo table size overflow for {rules} rules over {input_len} bytes")]
+    /// Input size exceeds the 32-bit byte-offset limit of the PEG engine.
+    #[error("PEG input size {input_len} exceeds 32-bit offset limit for {rules} rules")]
     TableOverflow {
         /// Number of rules.
         rules: usize,
         /// Input byte length.
         input_len: usize,
+    },
+    /// PEG rule recursion depth exceeded the engine safety limit.
+    #[error("PEG recursion depth exceeds maximum limit of {limit}")]
+    NestingTooDeep {
+        /// Maximum supported rule recursion depth.
+        limit: u32,
     },
 }
 

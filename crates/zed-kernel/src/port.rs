@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::FramedHasher;
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::value::Value;
+use crate::value_ord::cmp_port_entry;
 
 /// Declared commutation class of a port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -205,6 +206,7 @@ pub struct MemoryPorts {
     interchangeable_seeds: BTreeMap<SymId, u64>,
     outputs: BTreeMap<SymId, OutputPortState>,
     tx_stack: Vec<Vec<BufferedPush>>,
+    pending_counts: BTreeMap<SymId, usize>,
 }
 
 impl MemoryPorts {
@@ -218,6 +220,7 @@ impl MemoryPorts {
             interchangeable_seeds: BTreeMap::new(),
             outputs: BTreeMap::new(),
             tx_stack: Vec::new(),
+            pending_counts: BTreeMap::new(),
         }
     }
 
@@ -291,12 +294,29 @@ impl MemoryPorts {
         sorted.into_iter().map(|entry| entry.value).collect()
     }
 
+    /// Returns committed values written to `port` ordered canonically by
+    /// `(keypath, key, value)` using `interner` for interning-order-independent
+    /// symbol comparison.
+    #[must_use]
+    pub fn canonical_values_with_interner(&self, port: SymId, interner: &Interner) -> Vec<Value> {
+        let Some(state) = self.outputs.get(&port) else {
+            return Vec::new();
+        };
+        let mut sorted = state.entries.clone();
+        if matches!(state.commutes, Commutes::Keypath | Commutes::All) {
+            sorted.sort_by(|a, b| cmp_port_entry(a, b, interner));
+        }
+        sorted.into_iter().map(|entry| entry.value).collect()
+    }
+
     fn pending_count_for(&self, port: SymId) -> usize {
-        self.tx_stack
-            .iter()
-            .flat_map(|frame| frame.iter())
-            .filter(|push| push.port == port)
-            .count()
+        self.pending_counts.get(&port).copied().unwrap_or(0)
+    }
+
+    fn dec_pending_for(&mut self, port: SymId) {
+        if let Some(cnt) = self.pending_counts.get_mut(&port) {
+            *cnt = cnt.saturating_sub(1);
+        }
     }
 
     fn commit_single(
@@ -398,6 +418,7 @@ impl PortHost for MemoryPorts {
         };
         if let Some(tx_frame) = self.tx_stack.last_mut() {
             tx_frame.push(buffered);
+            *self.pending_counts.entry(port).or_insert(0) += 1;
             return Ok(Value::atom(atoms.ok));
         }
         self.commit_single(buffered, atoms)
@@ -410,13 +431,22 @@ impl PortHost for MemoryPorts {
     }
 
     fn rollback_tx(&mut self, mark: PortTxMark) {
-        self.tx_stack.truncate(mark.0);
+        while self.tx_stack.len() > mark.0 {
+            if let Some(frame) = self.tx_stack.pop() {
+                for push in frame {
+                    self.dec_pending_for(push.port);
+                }
+            }
+        }
     }
 
     fn take_tx(&mut self, mark: PortTxMark) -> Vec<BufferedPush> {
         let mut collected = Vec::new();
         while self.tx_stack.len() > mark.0 {
             if let Some(mut frame) = self.tx_stack.pop() {
+                for push in &frame {
+                    self.dec_pending_for(push.port);
+                }
                 frame.append(&mut collected);
                 collected = frame;
             }
@@ -430,7 +460,10 @@ impl PortHost for MemoryPorts {
         atoms: BuiltinAtoms,
     ) -> Result<(), KernelError> {
         if let Some(parent_tx) = self.tx_stack.last_mut() {
-            parent_tx.extend(pushes);
+            for push in pushes {
+                *self.pending_counts.entry(push.port).or_insert(0) += 1;
+                parent_tx.push(push);
+            }
             return Ok(());
         }
         for push in pushes {

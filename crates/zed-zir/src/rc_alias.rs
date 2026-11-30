@@ -197,7 +197,13 @@ fn node_produces_unique(
                     .all(|arm| region_result_unique(module, arm.handler, out_idx, aliases))
                 && default_arm.is_none_or(|d| region_result_unique(module, d, out_idx, aliases))
         }
-        _ => false,
+        NodeKind::Apply { .. }
+        | NodeKind::Theta { .. }
+        | NodeKind::PortCall {
+            op: PortOp::Push, ..
+        }
+        | NodeKind::LoadParam { .. }
+        | NodeKind::Return => false,
     }
 }
 

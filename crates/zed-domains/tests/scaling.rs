@@ -9,9 +9,10 @@ use zed_ds::{DiGraphBuilder, NodeId};
 use zed_num::{CanonF16, CanonF64, Int, Rat};
 
 use zed_domains::{
-    AcyclicLinearSolver, CmpOp, Congruence, FloatInterval16, FloatInterval64, Guard, IntDomain,
-    Interval, LinearConstraint, LinearTerm, ScalarDomain, UtvpiConstraint, UtvpiSolution,
-    UtvpiSolver, VarId, WtoConfig, narrow_guards, solve_wto,
+    AcyclicLinearSolver, CmpOp, Congruence, DiffConstraint, DiffGraph, DiffSolution,
+    FloatInterval16, FloatInterval64, Guard, IntDomain, Interval, LinearConstraint, LinearTerm,
+    ScalarDomain, UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId, WtoConfig, narrow_guards,
+    solve_wto,
 };
 
 #[global_allocator]
@@ -337,8 +338,87 @@ fn zed_domains_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&preimage_rep);
 
+    // 7. UTVPI diagonal 2x <= c tightening + O(V + E) 2-SAT half-integral rounding (S3-02/S3-15/S3-18).
+    let utvpi_tight_rep = check_scaling_allocating(
+        "utvpi_diagonal_tightening_2sat",
+        512,
+        3,
+        |n| {
+            let blocks = n / 4;
+            let mut solver = UtvpiSolver::new(blocks * 4);
+            for b in 0..blocks {
+                let v0 = VarId((b * 4) as u32);
+                let v1 = VarId((b * 4 + 1) as u32);
+                let v2 = VarId((b * 4 + 2) as u32);
+                let v3 = VarId((b * 4 + 3) as u32);
+                // Multi-hop derived 2*v0 <= 5 => v0 <= 2 via v0 - v1 <= 0, v1 - v2 <= 0, v0 + v2 <= 5.
+                solver
+                    .add(UtvpiConstraint::diff(v0, v1, Int::zero()))
+                    .unwrap();
+                solver
+                    .add(UtvpiConstraint::diff(v1, v2, Int::zero()))
+                    .unwrap();
+                solver
+                    .add(UtvpiConstraint::sum(v0, v2, Int::from(5)))
+                    .unwrap();
+                // Tight half-integral pair v2 + v3 == 1 with v2, v3 <= 1 => 2-SAT rounds to (0, 1).
+                solver.add(UtvpiConstraint::upper(v2, Int::one())).unwrap();
+                solver.add(UtvpiConstraint::upper(v3, Int::one())).unwrap();
+                solver
+                    .add(UtvpiConstraint::sum(v2, v3, Int::one()))
+                    .unwrap();
+                solver
+                    .add(UtvpiConstraint::neg_sum(v2, v3, Int::from(-1)))
+                    .unwrap();
+            }
+            solver
+        },
+        |solver| {
+            let sol = solver.solve().unwrap();
+            assert!(matches!(sol, UtvpiSolution::Sat { .. }));
+            sol
+        },
+    )
+    .unwrap();
+    assert_scaling(&utvpi_tight_rep);
+
+    // 8. DiffGraph multi-cycle negative-edge SCCs via per-SCC Bellman-Ford + Johnson Dijkstra (S3-08/S3-18).
+    let diff_scc_rep = check_scaling_allocating(
+        "diff_graph_negative_edge_sccs",
+        512,
+        3,
+        |n| {
+            let blocks = n / 3;
+            let mut g = DiffGraph::new(blocks * 3);
+            g.add(DiffConstraint::lower(VarId(0), Int::zero())).unwrap();
+            g.add(DiffConstraint::upper(VarId(0), Int::from(10)))
+                .unwrap();
+            for b in 0..blocks {
+                let v0 = VarId((b * 3) as u32);
+                let v1 = VarId((b * 3 + 1) as u32);
+                let v2 = VarId((b * 3 + 2) as u32);
+                g.add(DiffConstraint::diff(v1, v0, Int::from(-1))).unwrap();
+                g.add(DiffConstraint::diff(v2, v1, Int::from(2))).unwrap();
+                g.add(DiffConstraint::diff(v0, v2, Int::from(1))).unwrap();
+                g.add(DiffConstraint::diff(v0, v1, Int::from(3))).unwrap();
+                if b + 1 < blocks {
+                    let next = VarId(((b + 1) * 3) as u32);
+                    g.add(DiffConstraint::diff(next, v2, Int::from(4))).unwrap();
+                }
+            }
+            g
+        },
+        |g| {
+            let sol = g.solve().unwrap();
+            assert!(matches!(sol, DiffSolution::Sat { .. }));
+            sol
+        },
+    )
+    .unwrap();
+    assert_scaling(&diff_scc_rep);
+
     eprintln!(
-        "ZED-DOMAINS SCALING SUMMARY:\n  scalar_product_meet_join: work={:.2}x ({:?}) bytes={:.2}x\n  float_interval_batch_ops: work={:.2}x ({:?}) bytes={:.2}x\n  wto_fixpoint_cfg:         work={:.2}x ({:?}) bytes={:.2}x\n  utvpi_chain_tree_solve:   work={:.2}x ({:?}) bytes={:.2}x\n  acyclic_linear_prop:      work={:.2}x ({:?}) bytes={:.2}x\n  preimage_guard_narrowing: work={:.2}x ({:?}) bytes={:.2}x",
+        "ZED-DOMAINS SCALING SUMMARY:\n  scalar_product_meet_join:      work={:.2}x ({:?}) bytes={:.2}x\n  float_interval_batch_ops:      work={:.2}x ({:?}) bytes={:.2}x\n  wto_fixpoint_cfg:              work={:.2}x ({:?}) bytes={:.2}x\n  utvpi_chain_tree_solve:        work={:.2}x ({:?}) bytes={:.2}x\n  acyclic_linear_prop:           work={:.2}x ({:?}) bytes={:.2}x\n  preimage_guard_narrowing:      work={:.2}x ({:?}) bytes={:.2}x\n  utvpi_diagonal_tightening_2sat: work={:.2}x ({:?}) bytes={:.2}x\n  diff_graph_negative_edge_sccs: work={:.2}x ({:?}) bytes={:.2}x",
         scalar_rep.work_ratio,
         scalar_rep.metric,
         scalar_rep.bytes_ratio.unwrap_or(0.0),
@@ -357,5 +437,11 @@ fn zed_domains_o_n_log_n_scaling_suite() {
         preimage_rep.work_ratio,
         preimage_rep.metric,
         preimage_rep.bytes_ratio.unwrap_or(0.0),
+        utvpi_tight_rep.work_ratio,
+        utvpi_tight_rep.metric,
+        utvpi_tight_rep.bytes_ratio.unwrap_or(0.0),
+        diff_scc_rep.work_ratio,
+        diff_scc_rep.metric,
+        diff_scc_rep.bytes_ratio.unwrap_or(0.0),
     );
 }

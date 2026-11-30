@@ -1,9 +1,12 @@
 //! Generic iterative Bourdoncle Weak Topological Ordering (WTO) fixpoint solver.
 //!
 //! Reuses `zed_ds::{DiGraph, NodeId, WtoElem, bourdoncle_wto, bourdoncle_wto_all}`
-//! and runs Bourdoncle's recursive iteration strategy using an explicit heap
-//! frame stack (`Vec<WtoFrame>`) so deeply nested loops never overflow the call
-//! stack.
+//! and runs Bourdoncle's canonical two-phase iteration strategy on an explicit
+//! heap frame stack (`Vec<WtoFrame>`) with **zero empirical iteration budgets**:
+//! - Phase 1 (Ascending): joins on first component-head entry and widens on
+//!   subsequent growing revisits until post-fixpoint stability.
+//! - Phase 2 (Descending): narrows against finite landmarks until exact
+//!   fixpoint stability.
 
 use zed_ds::{DiGraph, DsError, NodeId, WtoElem, bourdoncle_wto, bourdoncle_wto_all};
 
@@ -21,7 +24,8 @@ pub trait WtoLattice: Clone + Eq {
     fn join(&self, other: &Self) -> Self;
     /// Widening operator `self ∇ next` ensuring finite ascending chains.
     fn widen(&self, next: &Self) -> Self;
-    /// Optional descending narrowing operator `self Δ next`.
+    /// Descending finite-landmark narrowing operator `self Δ next` satisfying
+    /// `(self ⊓ next) ⊑ (self Δ next) ⊑ self` with finite descending chains.
     fn narrow(&self, _next: &Self) -> Self {
         self.clone()
     }
@@ -89,22 +93,14 @@ impl WtoLattice for ScalarDomain {
     }
 }
 
-/// Configuration for [`solve_wto`] and [`solve_wto_all`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Canonical zero-budget configuration marker for [`solve_wto`] and [`solve_wto_all`].
+///
+/// Per `design/04-02` (§3.1, §4.1), WTO iteration uses no empirical iteration
+/// caps or precision-altering budgets: Phase 1 widens at component heads on
+/// revisit and Phase 2 narrows against finite landmarks to an exact fixpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WtoConfig {
-    /// Number of ascending iterations at a loop head before applying `widen`.
-    pub widen_after: u32,
-    /// Number of descending narrowing passes over each loop component after stabilization.
-    pub narrow_rounds: u32,
-}
-
-impl Default for WtoConfig {
-    fn default() -> Self {
-        Self {
-            widen_after: 1,
-            narrow_rounds: 1,
-        }
-    }
+    _private: (),
 }
 
 /// Result returned by [`solve_wto`] and [`solve_wto_all`].
@@ -120,14 +116,14 @@ pub struct WtoSolveReport<L> {
     pub narrowings: u64,
 }
 
-/// Computes the Bourdoncle WTO fixpoint over all vertices reachable from `entry`.
+/// Computes the canonical Bourdoncle WTO fixpoint over all vertices reachable from `entry`.
 ///
 /// `transfer(node, &preds, &states)` computes the new abstract state for `node`
 /// given its incoming predecessor list and the current state table.
 pub fn solve_wto<L, F>(
     graph: &DiGraph,
     entry: NodeId,
-    config: WtoConfig,
+    _config: WtoConfig,
     transfer: F,
 ) -> Result<WtoSolveReport<L>, DsError>
 where
@@ -135,17 +131,17 @@ where
     F: FnMut(NodeId, &[NodeId], &[L]) -> L,
 {
     let wto = bourdoncle_wto(graph, entry)?;
-    Ok(run_wto(graph, &wto, config, transfer))
+    Ok(run_wto(graph, &wto, transfer))
 }
 
-/// Computes the Bourdoncle WTO fixpoint over every vertex in `graph`.
-pub fn solve_wto_all<L, F>(graph: &DiGraph, config: WtoConfig, transfer: F) -> WtoSolveReport<L>
+/// Computes the canonical Bourdoncle WTO fixpoint over every vertex in `graph`.
+pub fn solve_wto_all<L, F>(graph: &DiGraph, _config: WtoConfig, transfer: F) -> WtoSolveReport<L>
 where
     L: WtoLattice,
     F: FnMut(NodeId, &[NodeId], &[L]) -> L,
 {
     let wto = bourdoncle_wto_all(graph);
-    run_wto(graph, &wto, config, transfer)
+    run_wto(graph, &wto, transfer)
 }
 
 enum WtoFrame<'a> {
@@ -156,7 +152,7 @@ enum WtoFrame<'a> {
     Component {
         head: NodeId,
         body: &'a [WtoElem],
-        iter: u32,
+        revisited: bool,
         phase: ComponentPhase,
     },
 }
@@ -164,13 +160,12 @@ enum WtoFrame<'a> {
 enum ComponentPhase {
     AscendHead,
     AscendAfterBody,
-    NarrowHead { remaining: u32 },
-    NarrowAfterBody { remaining: u32 },
+    NarrowHead,
+    NarrowAfterBody,
 }
 
 struct WtoRunner<'a, L, F> {
     rev: DiGraph,
-    config: WtoConfig,
     states: Vec<L>,
     evaluations: u64,
     widenings: u64,
@@ -184,87 +179,75 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
         &mut self,
         head: NodeId,
         body: &'a [WtoElem],
-        iter: u32,
+        revisited: bool,
         phase: ComponentPhase,
     ) {
         match phase {
-            ComponentPhase::AscendHead => self.step_ascend_head(head, body, iter),
+            ComponentPhase::AscendHead => self.step_ascend_head(head, body, revisited),
             ComponentPhase::AscendAfterBody => {
                 self.stack.push(WtoFrame::Component {
                     head,
                     body,
-                    iter,
+                    revisited: true,
                     phase: ComponentPhase::AscendHead,
                 });
             }
-            ComponentPhase::NarrowHead { remaining } => {
-                self.step_narrow_head(head, body, iter, remaining);
-            }
-            ComponentPhase::NarrowAfterBody { remaining } => {
-                if remaining > 0 {
-                    self.stack.push(WtoFrame::Component {
-                        head,
-                        body,
-                        iter,
-                        phase: ComponentPhase::NarrowHead { remaining },
-                    });
-                }
+            ComponentPhase::NarrowHead => self.step_narrow_head(head, body),
+            ComponentPhase::NarrowAfterBody => {
+                self.stack.push(WtoFrame::Component {
+                    head,
+                    body,
+                    revisited: true,
+                    phase: ComponentPhase::NarrowHead,
+                });
             }
         }
     }
 
-    fn step_ascend_head(&mut self, head: NodeId, body: &'a [WtoElem], iter: u32) {
+    fn step_ascend_head(&mut self, head: NodeId, body: &'a [WtoElem], revisited: bool) {
         let next = (self.transfer)(head, self.rev.successors(head), &self.states);
         self.evaluations += 1;
         let old = &self.states[head.index()];
-        let updated = if iter > 0 && iter >= self.config.widen_after {
+        if revisited && next.is_leq(old) {
+            self.stack.push(WtoFrame::Component {
+                head,
+                body,
+                revisited: true,
+                phase: ComponentPhase::NarrowHead,
+            });
+            return;
+        }
+        let updated = if revisited {
             self.widenings += 1;
             old.widen(&next)
         } else {
             old.join(&next)
         };
-        let stable = iter > 0 && updated.is_leq(old);
         self.states[head.index()] = updated;
-        if stable {
-            if self.config.narrow_rounds > 0 {
-                self.stack.push(WtoFrame::Component {
-                    head,
-                    body,
-                    iter,
-                    phase: ComponentPhase::NarrowHead {
-                        remaining: self.config.narrow_rounds,
-                    },
-                });
-            }
-        } else {
-            self.stack.push(WtoFrame::Component {
-                head,
-                body,
-                iter: iter.saturating_add(1),
-                phase: ComponentPhase::AscendAfterBody,
-            });
-            self.stack.push(WtoFrame::Seq {
-                elems: body,
-                next_idx: 0,
-            });
-        }
+        self.stack.push(WtoFrame::Component {
+            head,
+            body,
+            revisited: true,
+            phase: ComponentPhase::AscendAfterBody,
+        });
+        self.stack.push(WtoFrame::Seq {
+            elems: body,
+            next_idx: 0,
+        });
     }
 
-    fn step_narrow_head(&mut self, head: NodeId, body: &'a [WtoElem], iter: u32, remaining: u32) {
+    fn step_narrow_head(&mut self, head: NodeId, body: &'a [WtoElem]) {
         let next = (self.transfer)(head, self.rev.successors(head), &self.states);
         self.evaluations += 1;
         let narrowed = self.states[head.index()].narrow(&next);
-        let changed = narrowed != self.states[head.index()];
-        self.states[head.index()] = narrowed;
-        if changed {
+        if narrowed != self.states[head.index()] {
+            self.states[head.index()] = narrowed;
             self.narrowings += 1;
             self.stack.push(WtoFrame::Component {
                 head,
                 body,
-                iter,
-                phase: ComponentPhase::NarrowAfterBody {
-                    remaining: remaining - 1,
-                },
+                revisited: true,
+                phase: ComponentPhase::NarrowAfterBody,
             });
             self.stack.push(WtoFrame::Seq {
                 elems: body,
@@ -274,19 +257,13 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
     }
 }
 
-fn run_wto<L, F>(
-    graph: &DiGraph,
-    wto: &[WtoElem],
-    config: WtoConfig,
-    transfer: F,
-) -> WtoSolveReport<L>
+fn run_wto<L, F>(graph: &DiGraph, wto: &[WtoElem], transfer: F) -> WtoSolveReport<L>
 where
     L: WtoLattice,
     F: FnMut(NodeId, &[NodeId], &[L]) -> L,
 {
     let mut runner = WtoRunner {
         rev: graph.reverse(),
-        config,
         states: vec![L::bottom(); graph.node_count()],
         evaluations: 0,
         widenings: 0,
@@ -318,7 +295,7 @@ where
                         runner.stack.push(WtoFrame::Component {
                             head: *head,
                             body,
-                            iter: 0,
+                            revisited: false,
                             phase: ComponentPhase::AscendHead,
                         });
                     }
@@ -327,9 +304,9 @@ where
             WtoFrame::Component {
                 head,
                 body,
-                iter,
+                revisited,
                 phase,
-            } => runner.step_component(head, body, iter, phase),
+            } => runner.step_component(head, body, revisited, phase),
         }
     }
 
