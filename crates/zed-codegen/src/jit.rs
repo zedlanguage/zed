@@ -10,11 +10,12 @@ use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_rt::{RtContext, Word};
-use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule, verify_rc_balance};
+use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
 
 use crate::abi_map::{AtomTable, ConstBlobPool, declare_rt_symbols, register_rt_symbols};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_lower::lower_module;
+use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, host_isa};
 
 /// Configuration for [`JitModule::compile`].
@@ -61,8 +62,10 @@ impl JitModule {
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
     ) -> Result<Self, CodegenError> {
-        verify_rc_balance(module, rc_plan)?;
-        let opt_plan = analyze_module_opts(module, rc_plan, config.enable_proof_opts);
+        let prepared = prepare_module_for_codegen(module, rc_plan)?;
+        let zir = prepared.zir();
+        let rc = prepared.rc();
+        let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
         let isa = host_isa(config.opt_level)?;
         let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
@@ -72,29 +75,23 @@ impl JitModule {
 
         let boxed_atoms = Box::new(config.atoms);
         let atoms_ptr = (&raw const *boxed_atoms) as usize as i64;
-        let lowered = lower_module(
-            module,
-            rc_plan,
-            &opt_plan,
-            &mut jit,
-            rt,
-            config.atoms,
-            atoms_ptr,
-        )?;
+        let lowered = lower_module(zir, rc, &opt_plan, &mut jit, rt, config.atoms, atoms_ptr)?;
+        opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
+        opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
         jit.finalize_definitions()?;
 
-        let mut wrappers = DenseMap::with_capacity(module.funcs.len());
-        let mut param_modes = DenseMap::with_capacity(module.funcs.len());
+        let mut wrappers = DenseMap::with_capacity(zir.funcs.len());
+        let mut param_modes = DenseMap::with_capacity(zir.funcs.len());
         let mut names = FastHashMap::default();
         for (fid, &meta) in lowered.funcs.iter() {
             wrappers.insert(fid, jit.get_finalized_function(meta.wrapper_id));
-            param_modes.insert(fid, rc_plan.func_params(fid).to_vec());
+            param_modes.insert(fid, rc.func_params(fid).to_vec());
             names.entry(meta.name).or_insert(fid);
         }
 
         Ok(Self {
             jit,
-            entry: module.entry,
+            entry: zir.entry,
             wrappers,
             param_modes,
             names,

@@ -18,7 +18,8 @@ use crate::abi_map::{
     SsaVal, ValRepr, box_to_word, convert_repr, entry_wrapper_sig, unbox_from_word,
 };
 use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region};
+use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region_outcome};
+use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
 
 /// Declared Cranelift handles for one top-level ZIR function.
 #[derive(Clone, Copy, Debug)]
@@ -44,20 +45,24 @@ pub(crate) fn finish_top_func_body<M: Module>(
     needs_stack_guard: bool,
     target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
 ) -> Result<(), CodegenError> {
-    let results = lower_region(&mut fl, body)?;
-    if needs_stack_guard {
-        let leave = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.stack_leave, fl.builder.func);
-        fl.builder.ins().call(leave, &[fl.ctx_val]);
+    let outcome = lower_region_outcome(&mut fl, body, true)?;
+    seal_tail_loop_header(&mut fl);
+    if let RegionOutcome::Value(results) = outcome {
+        emit_tail_borrowed_exit_drops(&mut fl);
+        if needs_stack_guard {
+            let leave = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.stack_leave, fl.builder.func);
+            fl.builder.ins().call(leave, &[fl.ctx_val]);
+        }
+        let mut ret_raw = Vec::new();
+        for (idx, &repr) in result_reprs.iter().enumerate() {
+            let v = results.get(idx).copied().unwrap_or(SsaVal::Unit);
+            convert_repr(&mut fl.builder, v, repr).push_values(&mut ret_raw);
+        }
+        fl.builder.ins().return_(&ret_raw);
     }
-    let mut ret_raw = Vec::new();
-    for (idx, &repr) in result_reprs.iter().enumerate() {
-        let v = results.get(idx).copied().unwrap_or(SsaVal::Unit);
-        convert_repr(&mut fl.builder, v, repr).push_values(&mut ret_raw);
-    }
-    fl.builder.ins().return_(&ret_raw);
     fl.builder.finalize(target_cfg);
     Ok(())
 }

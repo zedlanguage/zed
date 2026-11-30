@@ -295,56 +295,39 @@ fn indirect_apply_and_stack_overflow_cleanup_release_owned_args() -> TestRes {
         &[ParamSpec::new(EdgeFact::typed(ZirType::Str))],
     )?;
     b.set_region_results(lam_rid, &[lam_p[0]])?;
-    let (_, clo) = b.emit_lambda(rid_arity, lam_rid, 1, 1, &[], EdgeFact::unknown(), sp)?;
-    let (_, s1) = b.emit_const(
-        rid_arity,
-        ConstVal::Str("a".to_owned()),
-        EdgeFact::typed(ZirType::Str),
-        sp,
-    )?;
-    let (_, s2) = b.emit_const(
-        rid_arity,
-        ConstVal::Str("b".to_owned()),
-        EdgeFact::typed(ZirType::Str),
-        sp,
-    )?;
-    let (_, tup) = b.emit_prim(
-        rid_arity,
-        PrimOp::TupleMake,
-        &[clo],
-        EdgeFact::unknown(),
-        sp,
-    )?;
-    let (_, clo_dyn) = b.emit_prim(
-        rid_arity,
-        PrimOp::TupleGet(0),
-        &[tup],
-        EdgeFact::unknown(),
-        sp,
-    )?;
+    let unk = EdgeFact::unknown();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let (_, clo) = b.emit_lambda(rid_arity, lam_rid, 1, 1, &[], unk.clone(), sp)?;
+    let (_, s1) = b.emit_const(rid_arity, ConstVal::Str("a".to_owned()), str_f.clone(), sp)?;
+    let (_, s2) = b.emit_const(rid_arity, ConstVal::Str("b".to_owned()), str_f.clone(), sp)?;
+    let (_, tup) = b.emit_prim(rid_arity, PrimOp::TupleMake, &[clo], unk.clone(), sp)?;
+    let (_, clo_dyn) = b.emit_prim(rid_arity, PrimOp::TupleGet(0), &[tup], unk.clone(), sp)?;
     let (_, r_ar) = b.emit_apply(
         rid_arity,
         ApplyTarget::Indirect,
         &[clo_dyn, s1, s2],
-        &[EdgeFact::unknown()],
+        std::slice::from_ref(&unk),
         sp,
     )?;
     b.set_region_results(rid_arity, &[r_ar[0]])?;
 
-    let (fid_rec, rid_rec, p_rec) = b.begin_function(
+    let (fid_rec, rid_rec, _) = b.begin_function(
         interner.intern("rec_str"),
-        &[ParamSpec::new(EdgeFact::typed(ZirType::Str))],
+        &[ParamSpec::new(str_f.clone())],
         true,
         sp,
     )?;
+    let (_, rec_s) = b.emit_load_param(rid_rec, 0, str_f, sp)?;
+    let (_, rec_z) = b.emit_const(rid_rec, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)?;
     let (_, rec_out) = b.emit_apply(
         rid_rec,
         ApplyTarget::Direct(fid_rec),
-        &[p_rec[0]],
-        &[EdgeFact::unknown()],
+        &[rec_s],
+        std::slice::from_ref(&unk),
         sp,
     )?;
-    b.set_region_results(rid_rec, &[rec_out[0]])?;
+    let (_, rec_add) = b.emit_prim(rid_rec, PrimOp::Add, &[rec_z, rec_out[0]], unk, sp)?;
+    b.set_region_results(rid_rec, &[rec_add])?;
 
     let (fid_usel, rid_usel, p_usel) = b.begin_function(
         interner.intern("unit_sel"),

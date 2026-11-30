@@ -30,6 +30,8 @@ pub mod ssa_ctrl;
 mod ssa_entry;
 pub mod ssa_lower;
 pub mod ssa_prim;
+pub mod tail_call;
+mod tail_lower;
 
 use std::path::Path;
 
@@ -56,6 +58,7 @@ pub use obj_emit::{
 };
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
 pub use rt_archive::{RuntimeArchive, RuntimeArchiveConfig, ensure_runtime_archive};
+pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 
 /// Code generation or linking error.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

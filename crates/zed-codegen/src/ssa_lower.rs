@@ -1,6 +1,6 @@
 //! RVSDG [`ZirModule`] region-to-Cranelift SSA CFG translator (`R1-08a` `ssa-lower`).
 
-use cranelift_codegen::ir::{InstBuilder, SourceLoc, Value, types};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataId, Linkage, Module};
 use zed_ds::{DenseMap, Id};
@@ -22,10 +22,10 @@ use crate::ssa_ctrl::{
 };
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{
-    define_entry_wrapper, emit_rc_ops, emit_stack_guard_prologue, finish_top_func_body,
-    func_specialized_sig, intern_blob_in_func, region_has_calls,
+    define_entry_wrapper, emit_rc_ops, func_specialized_sig, intern_blob_in_func,
 };
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
+use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 
 /// Output handles returned by [`lower_module`] and [`lower_module_aot`].
 #[derive(Debug)]
@@ -36,6 +36,8 @@ pub struct LoweredModule {
     pub blobs: ConstBlobPool,
     /// Per-function DWARF5 source-location records (populated in AOT mode).
     pub debug_funcs: Vec<FuncDebugInfo>,
+    /// Count of self-recursive tail calls lowered to zero-frame loop jumps.
+    pub tail_calls_lowered: usize,
 }
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
@@ -74,6 +76,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub val_uses: Vec<u32>,
     /// Optional textual CLIF dump accumulator (used only by [`crate::dump_module_clif`]).
     pub clif_dump: Option<String>,
+    /// Running count of self-tail-calls lowered across top-level functions.
+    pub tail_calls_lowered: usize,
 }
 
 /// Per-function SSA lowering state holding one [`FunctionBuilder`].
@@ -86,6 +90,8 @@ pub struct FuncLowerCtx<'a, 'b, M: Module> {
     pub ctx_val: Value,
     /// SSA register bindings for ZIR [`ValueId`]s (zero per-def stack slots).
     pub val_map: DenseMap<ValueId, SsaVal>,
+    /// Active zero-frame self-tail-call loop state for top-level functions.
+    pub(crate) tail_loop: Option<TailLoopState>,
 }
 
 impl<M: Module> FuncLowerCtx<'_, '_, M> {
@@ -240,6 +246,7 @@ fn lower_module_inner<M: Module>(
         debug_funcs: Vec::new(),
         val_uses: crate::proof_opts::count_value_uses(zir),
         clif_dump: opts.capture_clif.then(String::new),
+        tail_calls_lowered: 0,
     };
 
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -257,85 +264,9 @@ fn lower_module_inner<M: Module>(
         funcs: mctx.funcs,
         blobs: mctx.blobs,
         debug_funcs: mctx.debug_funcs,
+        tail_calls_lowered: mctx.tail_calls_lowered,
     };
     Ok((lowered, dump))
-}
-
-fn define_top_function<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    meta: FuncMeta,
-    fb_ctx: &mut FunctionBuilderContext,
-) -> Result<(), CodegenError> {
-    let param_vids: Vec<ValueId> = mctx
-        .zir
-        .regions
-        .get(meta.body)
-        .map_or(&[][..], |r| &r.params)
-        .to_vec();
-    let result_reprs: Vec<ValRepr> = mctx
-        .zir
-        .regions
-        .get(meta.body)
-        .map_or(&[][..], |r| &r.results)
-        .iter()
-        .map(|&r| mctx.opt.repr(r))
-        .collect();
-    let needs_stack_guard = region_has_calls(mctx.zir, meta.body)
-        && result_reprs.len() == 1
-        && result_reprs[0] == ValRepr::BoxedWord;
-    let target_cfg = mctx.clif.target_config();
-    let init_loc = if mctx.record_debug {
-        mctx.alloc_srcloc(meta.span)
-    } else {
-        SourceLoc::default()
-    };
-    let mut ctx = mctx.clif.make_context();
-    ctx.func.signature = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-        builder.set_srcloc(init_loc);
-        let entry = builder.create_block();
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-        let raw_params = builder.block_params(entry).to_vec();
-        let ctx_val = raw_params[0];
-        let mut val_map: DenseMap<ValueId, SsaVal> = DenseMap::with_capacity(mctx.zir.values.len());
-        let mut pos = 1usize;
-        for &pvid in &param_vids {
-            val_map.insert(
-                pvid,
-                SsaVal::from_slice(mctx.opt.repr(pvid), &raw_params, &mut pos)?,
-            );
-        }
-        if needs_stack_guard {
-            emit_stack_guard_prologue(
-                mctx,
-                &mut builder,
-                ctx_val,
-                meta.body,
-                &param_vids,
-                &val_map,
-            );
-        }
-        let fl = FuncLowerCtx {
-            mctx,
-            builder,
-            ctx_val,
-            val_map,
-        };
-        finish_top_func_body(fl, meta.body, &result_reprs, needs_stack_guard, target_cfg)?;
-    }
-
-    if let Some(buf) = &mut mctx.clif_dump {
-        buf.push_str(&ctx.func.display().to_string());
-        buf.push('\n');
-    }
-    mctx.clif.define_function(meta.clif_id, &mut ctx)?;
-    let dbg_name = mctx.func_debug_name(meta);
-    mctx.record_compiled_debug(meta.clif_id, dbg_name, meta.span, &ctx);
-    mctx.clif.clear_context(&mut ctx);
-    Ok(())
 }
 
 /// Lowers one RVSDG region in its verified [`ModuleRcPlan`] topological order,
@@ -344,6 +275,14 @@ pub fn lower_region<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
 ) -> Result<Vec<SsaVal>, CodegenError> {
+    lower_region_outcome(fl, rid, false).map(RegionOutcome::into_values)
+}
+
+pub(crate) fn lower_region_outcome<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
+    in_tail: bool,
+) -> Result<RegionOutcome, CodegenError> {
     let entry_ops = fl
         .mctx
         .rc
@@ -369,13 +308,29 @@ pub fn lower_region<M: Module>(
         .get(rid)
         .map_or(&[][..], |r| &r.results)
         .to_vec();
+    let tail_nid = if in_tail {
+        fl.tail_loop
+            .as_ref()
+            .and_then(|tl| tl.plan.tail_node_of(rid))
+    } else {
+        None
+    };
 
     emit_rc_ops(fl, &entry_ops, None);
     for &nid in &node_order {
-        lower_node(fl, rid, nid)?;
+        if tail_nid == Some(nid) {
+            if matches!(
+                lower_tail_node(fl, rid, nid, &exit_ops)?,
+                RegionOutcome::TailJumped
+            ) {
+                return Ok(RegionOutcome::TailJumped);
+            }
+        } else {
+            lower_node(fl, rid, nid)?;
+        }
     }
     emit_rc_ops(fl, &exit_ops, None);
-    Ok(fl.vals(&region_results))
+    Ok(RegionOutcome::Value(fl.vals(&region_results)))
 }
 
 fn lower_node<M: Module>(

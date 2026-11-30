@@ -10,7 +10,7 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use zed_rt::tag;
-use zed_zir::{ModuleRcPlan, RegionId, ValueId, ZirModule, verify_rc_balance};
+use zed_zir::{ModuleRcPlan, RegionId, ValueId, ZirModule};
 
 use crate::abi_map::{AtomTable, SsaVal, ValRepr};
 use crate::match_plan::{
@@ -19,11 +19,13 @@ use crate::match_plan::{
 use crate::proof_opts::analyze_module_opts;
 use crate::rt_symbols::declare_rt_symbols;
 use crate::ssa_coll::{emit_record_get, emit_tuple_get};
-use crate::ssa_ctrl::{
-    append_merge_params, bind_region_params, jump_with_results, unpack_block_results,
-};
+use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_entry::emit_rc_ops;
-use crate::ssa_lower::{FuncLowerCtx, lower_module_with_clif_dump};
+use crate::ssa_lower::{FuncLowerCtx, lower_module_with_clif_dump, lower_region_outcome};
+use crate::tail_call::prepare_module_for_codegen;
+use crate::tail_lower::{
+    RegionOutcome, finish_lazy_merge, jump_to_lazy_merge, pop_tail_cleanup, push_tail_cleanup,
+};
 use crate::{CodegenError, OptLevel, host_isa};
 
 const MAX_BR_TABLE_SPAN: u128 = 4096;
@@ -143,7 +145,8 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     then0: RegionId,
     outputs: &[ValueId],
     out_reprs: &[ValRepr],
-) -> Result<Option<Vec<SsaVal>>, CodegenError> {
+    in_tail: bool,
+) -> Result<Option<RegionOutcome>, CodegenError> {
     let actx = SwitchAnalysisCtx {
         zir: fl.mctx.zir,
         rc: fl.mctx.rc,
@@ -154,8 +157,7 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     let Some(plan) = collect_switch_chain(&actx, sel_vid, else0, then0, outputs.len()) else {
         return Ok(None);
     };
-    let merge_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, merge_blk, out_reprs);
+    let mut merge_blk: Option<Block> = None;
     let default_blk = fl.builder.create_block();
     let key_i64 = extract_switch_key(fl, plan.scrut, plan.kind, default_blk);
 
@@ -178,30 +180,66 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     emit_switch_dispatch(&mut fl.builder, key_i64, &cases, default_blk);
 
     for (blk, arm) in active_arms {
-        fl.builder.switch_to_block(blk);
-        fl.builder.seal_block(blk);
-        emit_rc_ops(fl, &arm.prefix_rc, None);
-        bind_region_params(fl, arm.then_rid, &[]);
-        let res = crate::ssa_lower::lower_region(fl, arm.then_rid)?;
-        emit_rc_ops(fl, &arm.suffix_rc, None);
-        jump_with_results(&mut fl.builder, merge_blk, &res, out_reprs);
+        emit_switch_arm_block(
+            fl,
+            blk,
+            arm.then_rid,
+            &arm.prefix_rc,
+            &arm.suffix_rc,
+            &mut merge_blk,
+            out_reprs,
+            in_tail,
+        )?;
     }
 
-    fl.builder.switch_to_block(default_blk);
-    fl.builder.seal_block(default_blk);
-    emit_rc_ops(fl, &plan.default_prefix_rc, None);
-    bind_region_params(fl, plan.default_rid, &[]);
-    let def_res = crate::ssa_lower::lower_region(fl, plan.default_rid)?;
-    emit_rc_ops(fl, &plan.default_suffix_rc, None);
-    jump_with_results(&mut fl.builder, merge_blk, &def_res, out_reprs);
+    emit_switch_arm_block(
+        fl,
+        default_blk,
+        plan.default_rid,
+        &plan.default_prefix_rc,
+        &plan.default_suffix_rc,
+        &mut merge_blk,
+        out_reprs,
+        in_tail,
+    )?;
 
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    Ok(Some(unpack_block_results(
-        &fl.builder,
+    Ok(Some(finish_lazy_merge(
+        &mut fl.builder,
         merge_blk,
         out_reprs,
     )?))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lowers one collapsed switch arm with prefix/suffix RC ops and optional tail-jump cleanup"
+)]
+fn emit_switch_arm_block<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    blk: Block,
+    rid: RegionId,
+    prefix_rc: &[zed_zir::RcOp],
+    suffix_rc: &[zed_zir::RcOp],
+    merge_blk: &mut Option<Block>,
+    out_reprs: &[ValRepr],
+    in_tail: bool,
+) -> Result<(), CodegenError> {
+    fl.builder.switch_to_block(blk);
+    fl.builder.seal_block(blk);
+    emit_rc_ops(fl, prefix_rc, None);
+    bind_region_params(fl, rid, &[]);
+    if in_tail {
+        push_tail_cleanup(fl, suffix_rc, &[]);
+    }
+    let outcome = lower_region_outcome(fl, rid, in_tail)?;
+    if in_tail {
+        pop_tail_cleanup(fl);
+    }
+    if let RegionOutcome::Value(res) = outcome {
+        emit_rc_ops(fl, suffix_rc, None);
+        jump_to_lazy_merge(&mut fl.builder, merge_blk, &res, out_reprs);
+    }
+    Ok(())
 }
 
 fn extract_switch_key<M: Module>(
@@ -268,12 +306,14 @@ pub fn dump_module_clif(
     opt: OptLevel,
     enable_proof_opts: bool,
 ) -> Result<String, CodegenError> {
-    verify_rc_balance(zir, rc)?;
-    let opt_plan = analyze_module_opts(zir, rc, enable_proof_opts);
+    let prepared = prepare_module_for_codegen(zir, rc)?;
+    let p_zir = prepared.zir();
+    let p_rc = prepared.rc();
+    let opt_plan = analyze_module_opts(p_zir, p_rc, enable_proof_opts);
     let isa = host_isa(opt)?;
     let builder = ObjectBuilder::new(isa, "zed_clif_dump", default_libcall_names())?;
     let mut obj = ObjectModule::new(builder);
     let rt = declare_rt_symbols(&mut obj)?;
-    let (_, dump) = lower_module_with_clif_dump(zir, rc, &opt_plan, &mut obj, rt, atoms)?;
+    let (_, dump) = lower_module_with_clif_dump(p_zir, p_rc, &opt_plan, &mut obj, rt, atoms)?;
     Ok(dump)
 }

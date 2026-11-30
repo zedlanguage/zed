@@ -410,7 +410,7 @@ main() -> int = top_base + handle_div(10, 5);
 fn stack_guard_catches_deep_recursion_with_zero_leaks() -> TestRes {
     let src = r#"
 recurse(n: int, s: Utf8String) -> int = {
-    if n <= 0 { len(s) } else { recurse(n - 1, s) }
+    if n <= 0 { len(s) } else { 1 + recurse(n - 1, s) }
 };
 "#;
     let mut interner = Interner::new();

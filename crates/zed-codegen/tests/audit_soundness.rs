@@ -101,7 +101,8 @@ fn stack_guard_protects_unboxed_recursive_fn_and_recursive_closure() -> TestRes 
     let mut b = ModuleBuilder::new();
     let sp = Span::synthetic();
 
-    // 1. Unboxed-typed recursive function: boom(n: int[0..=10]) -> int[0..=10] = if n == 0 { 0 } else { boom(n) }
+    // 1. Unboxed-typed non-tail recursive function:
+    //    boom(n: int[0..=10]) -> int[0..=10] = if n == 0 { 0 } else { 0 + boom(n) }
     let (fid_boom, rid_boom, p_boom) = b.begin_function(
         interner.intern("boom"),
         &[ParamSpec::new(bounded_i64(0, 10))],
@@ -124,7 +125,14 @@ fn stack_guard_protects_unboxed_recursive_fn_and_recursive_closure() -> TestRes 
         &[bounded_i64(0, 10)],
         sp,
     )?;
-    b.set_region_results(br_rec, &[rec_v[0]])?;
+    let (_, rec_add) = b.emit_prim(
+        br_rec,
+        PrimOp::Add,
+        &[c0, rec_v[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    b.set_region_results(br_rec, &[rec_add])?;
     let (br_base, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(br_base, &[c0])?;
     let (_, g_res) = b.emit_gamma(
@@ -137,7 +145,8 @@ fn stack_guard_protects_unboxed_recursive_fn_and_recursive_closure() -> TestRes 
     )?;
     b.set_region_results(rid_boom, &[g_res[0]])?;
 
-    // 2. Recursive closure: self_call(self_fn, n, owned_str) -> recurses until n == 0 or stack overflow
+    // 2. Non-tail recursive closure:
+    //    self_call(self_fn, n, owned_str) -> 0 + self_fn(...) until n == 0 or #stackOverflow
     let (fid_clo, rid_clo, p_clo) = b.begin_function(
         interner.intern("run_rec_clo"),
         &[
@@ -173,7 +182,14 @@ fn stack_guard_protects_unboxed_recursive_fn_and_recursive_closure() -> TestRes 
         &[EdgeFact::unknown()],
         sp,
     )?;
-    b.set_region_results(l_rec, &[next_v[0]])?;
+    let (_, next_add) = b.emit_prim(
+        l_rec,
+        PrimOp::Add,
+        &[lz, next_v[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    b.set_region_results(l_rec, &[next_add])?;
     let (l_base, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, ok_v) = b.emit_const(
         l_base,

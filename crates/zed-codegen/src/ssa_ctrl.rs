@@ -2,7 +2,7 @@
 //! call (`ApplyTarget::Direct`), and port-call SSA CFG lowering (`R1-08a`).
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Type, Value, types};
+use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_zir::{FuncId, IdSpan, RegionId, ValueId};
 
@@ -10,7 +10,11 @@ use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
 pub use crate::ssa_entry::emit_port_call;
-use crate::ssa_lower::{FuncLowerCtx, lower_region};
+use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
+use crate::tail_lower::{
+    RegionOutcome, append_merge_params, finish_lazy_merge, jump_to_lazy_merge, jump_with_results,
+    unpack_block_results,
+};
 
 pub(crate) fn bind_region_params<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -31,50 +35,6 @@ pub(crate) fn bind_region_params<M: Module>(
     }
 }
 
-pub(crate) fn append_merge_params(
-    builder: &mut cranelift_frontend::FunctionBuilder<'_>,
-    blk: Block,
-    reprs: &[ValRepr],
-) {
-    let mut tys: Vec<Type> = Vec::new();
-    for &r in reprs {
-        r.push_block_types(&mut tys);
-    }
-    for ty in tys {
-        builder.append_block_param(blk, ty);
-    }
-}
-
-pub(crate) fn jump_with_results(
-    builder: &mut cranelift_frontend::FunctionBuilder<'_>,
-    target: Block,
-    vals: &[SsaVal],
-    reprs: &[ValRepr],
-) {
-    let mut raw: Vec<Value> = Vec::new();
-    for (idx, &r) in reprs.iter().enumerate() {
-        let v = vals.get(idx).copied().unwrap_or(SsaVal::Unit);
-        let conv = convert_repr(builder, v, r);
-        conv.push_values(&mut raw);
-    }
-    let args: Vec<BlockArg> = raw.into_iter().map(BlockArg::Value).collect();
-    builder.ins().jump(target, &args);
-}
-
-pub(crate) fn unpack_block_results(
-    builder: &cranelift_frontend::FunctionBuilder<'_>,
-    blk: Block,
-    reprs: &[ValRepr],
-) -> Result<Vec<SsaVal>, CodegenError> {
-    let raw = builder.block_params(blk);
-    let mut pos = 0;
-    let mut out = Vec::with_capacity(reprs.len());
-    for &r in reprs {
-        out.push(SsaVal::from_slice(r, raw, &mut pos)?);
-    }
-    Ok(out)
-}
-
 /// Lowers `NodeKind::Gamma` into an SSA CFG with block-parameter merges, or
 /// directly lowers the single live branch when `proof_opts` folded the selector.
 pub fn emit_gamma<M: Module>(
@@ -84,6 +44,17 @@ pub fn emit_gamma<M: Module>(
     outputs: &[ValueId],
     opt: NodeOptInfo,
 ) -> Result<Vec<SsaVal>, CodegenError> {
+    emit_gamma_outcome(fl, branches, inputs, outputs, opt, false).map(RegionOutcome::into_values)
+}
+
+pub(crate) fn emit_gamma_outcome<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    branches: IdSpan,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    opt: NodeOptInfo,
+    in_tail: bool,
+) -> Result<RegionOutcome, CodegenError> {
     let br_ids = fl.mctx.zir.gamma_branches(branches).unwrap_or(&[]).to_vec();
     let (&sel_vid, fwd_vids) = crate::need(inputs.split_first(), "gamma missing selector")?;
     let fwd_vals = fl.vals(fwd_vids);
@@ -93,26 +64,28 @@ pub fn emit_gamma<M: Module>(
         && let Some(&br_rid) = br_ids.get(chosen)
     {
         bind_region_params(fl, br_rid, &fwd_vals);
-        let res = lower_region(fl, br_rid)?;
-        return Ok(res
-            .into_iter()
-            .zip(out_reprs)
-            .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
-            .collect());
+        return match lower_region_outcome(fl, br_rid, in_tail)? {
+            RegionOutcome::TailJumped => Ok(RegionOutcome::TailJumped),
+            RegionOutcome::Value(res) => Ok(RegionOutcome::Value(
+                res.into_iter()
+                    .zip(out_reprs)
+                    .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
+                    .collect(),
+            )),
+        };
     }
 
     if br_ids.len() == 2
         && fwd_vids.is_empty()
         && let Some(res) = crate::match_gen::try_emit_gamma_switch_chain(
-            fl, sel_vid, br_ids[0], br_ids[1], outputs, &out_reprs,
+            fl, sel_vid, br_ids[0], br_ids[1], outputs, &out_reprs, in_tail,
         )?
     {
         return Ok(res);
     }
 
     let sel_i64 = selector_as_i64(fl, sel_vid);
-    let merge_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, merge_blk, &out_reprs);
+    let mut merge_blk: Option<Block> = None;
 
     let br_blocks: Vec<Block> = br_ids.iter().map(|_| fl.builder.create_block()).collect();
     if br_blocks.len() == 2 {
@@ -135,13 +108,12 @@ pub fn emit_gamma<M: Module>(
         fl.builder.switch_to_block(blk);
         fl.builder.seal_block(blk);
         bind_region_params(fl, br_rid, &fwd_vals);
-        let res = lower_region(fl, br_rid)?;
-        jump_with_results(&mut fl.builder, merge_blk, &res, &out_reprs);
+        if let RegionOutcome::Value(res) = lower_region_outcome(fl, br_rid, in_tail)? {
+            jump_to_lazy_merge(&mut fl.builder, &mut merge_blk, &res, &out_reprs);
+        }
     }
 
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    unpack_block_results(&fl.builder, merge_blk, &out_reprs)
+    finish_lazy_merge(&mut fl.builder, merge_blk, &out_reprs)
 }
 
 fn selector_as_i64<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, sel_vid: ValueId) -> Value {
@@ -183,9 +155,13 @@ pub fn emit_theta<M: Module>(
     let body_res = lower_region(fl, body)?;
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
-    let cond_i8 = match convert_repr(&mut fl.builder, cond_val, ValRepr::UnboxedBool) {
+    let cond_i8 = match cond_val {
         SsaVal::Bool(b) => b,
-        _ => fl.builder.ins().iconst(types::I8, 0),
+        other => {
+            let (_, wp) = box_to_word(&mut fl.builder, other);
+            let zero = fl.builder.ins().iconst(types::I64, 0);
+            fl.builder.ins().icmp(IntCC::NotEqual, wp, zero)
+        }
     };
 
     let exit_blk = fl.builder.create_block();
@@ -224,6 +200,19 @@ pub fn emit_else_handle<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Vec<SsaVal>, CodegenError> {
+    emit_else_handle_outcome(fl, body, arms, default_arm, inputs, outputs, false)
+        .map(RegionOutcome::into_values)
+}
+
+pub(crate) fn emit_else_handle_outcome<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    arms: IdSpan,
+    default_arm: Option<RegionId>,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    in_tail: bool,
+) -> Result<RegionOutcome, CodegenError> {
     let fwd_vals = fl.vals(inputs);
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
 
@@ -235,11 +224,13 @@ pub fn emit_else_handle<M: Module>(
         first_val.repr(),
         ValRepr::UnboxedUnit | ValRepr::UnboxedBool | ValRepr::UnboxedI64 | ValRepr::UnboxedF64
     ) {
-        return Ok(body_res
-            .into_iter()
-            .zip(out_reprs)
-            .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
-            .collect());
+        return Ok(RegionOutcome::Value(
+            body_res
+                .into_iter()
+                .zip(out_reprs)
+                .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
+                .collect(),
+        ));
     }
 
     let arm_list = fl.mctx.zir.else_arms(arms).unwrap_or(&[]).to_vec();
@@ -268,71 +259,58 @@ pub fn emit_else_handle<M: Module>(
 
     fl.builder.switch_to_block(dispatch_blk);
     fl.builder.seal_block(dispatch_blk);
-    emit_else_dispatch(
-        fl,
-        &arm_list,
-        default_arm,
+    let ectx = ElseCtx {
         atom_id_val,
-        (bt, bp),
-        &fwd_vals,
-        &body_res,
+        caught: (bt, bp),
+        fwd_vals: &fwd_vals,
+        body_res: &body_res,
         merge_blk,
-        &out_reprs,
-    )?;
+        out_reprs: &out_reprs,
+        in_tail,
+    };
+    emit_else_dispatch(fl, &arm_list, default_arm, &ectx)?;
 
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
-    unpack_block_results(&fl.builder, merge_blk, &out_reprs)
+    Ok(RegionOutcome::Value(unpack_block_results(
+        &fl.builder,
+        merge_blk,
+        &out_reprs,
+    )?))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emits ElseHandle atom-id dispatch chain into merge_blk"
-)]
+struct ElseCtx<'a> {
+    atom_id_val: Value,
+    caught: (Value, Value),
+    fwd_vals: &'a [SsaVal],
+    body_res: &'a [SsaVal],
+    merge_blk: Block,
+    out_reprs: &'a [ValRepr],
+    in_tail: bool,
+}
+
 fn emit_else_dispatch<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     arm_list: &[zed_zir::ElseArm],
     default_arm: Option<RegionId>,
-    atom_id_val: Value,
-    caught: (Value, Value),
-    fwd_vals: &[SsaVal],
-    body_res: &[SsaVal],
-    merge_blk: Block,
-    out_reprs: &[ValRepr],
+    ectx: &ElseCtx<'_>,
 ) -> Result<(), CodegenError> {
-    let mut handler_args = Vec::with_capacity(fwd_vals.len() + 1);
-    handler_args.push(SsaVal::Word(caught.0, caught.1));
-    handler_args.extend_from_slice(fwd_vals);
-
     if arm_list.len() >= 3 {
-        emit_else_switch(
-            fl,
-            arm_list,
-            atom_id_val,
-            caught,
-            &handler_args,
-            merge_blk,
-            out_reprs,
-        )?;
+        emit_else_switch(fl, arm_list, ectx)?;
     } else {
         for arm in arm_list {
             let hit_blk = fl.builder.create_block();
             let next_blk = fl.builder.create_block();
             let target_id = fl.builder.ins().iconst(types::I64, i64::from(arm.atom.0));
-            let matches = fl.builder.ins().icmp(IntCC::Equal, atom_id_val, target_id);
+            let matches = fl
+                .builder
+                .ins()
+                .icmp(IntCC::Equal, ectx.atom_id_val, target_id);
             fl.builder.ins().brif(matches, hit_blk, &[], next_blk, &[]);
 
             fl.builder.switch_to_block(hit_blk);
             fl.builder.seal_block(hit_blk);
-            emit_else_arm(
-                fl,
-                arm.handler,
-                caught,
-                atom_id_val,
-                &handler_args,
-                merge_blk,
-                out_reprs,
-            )?;
+            emit_else_arm(fl, arm.handler, ectx)?;
 
             fl.builder.switch_to_block(next_blk);
             fl.builder.seal_block(next_blk);
@@ -340,17 +318,14 @@ fn emit_else_dispatch<M: Module>(
     }
 
     if let Some(def_rid) = default_arm {
-        emit_else_arm(
-            fl,
-            def_rid,
-            caught,
-            atom_id_val,
-            &handler_args,
-            merge_blk,
-            out_reprs,
-        )?;
+        emit_else_arm(fl, def_rid, ectx)?;
     } else {
-        jump_with_results(&mut fl.builder, merge_blk, body_res, out_reprs);
+        jump_with_results(
+            &mut fl.builder,
+            ectx.merge_blk,
+            ectx.body_res,
+            ectx.out_reprs,
+        );
     }
     Ok(())
 }
@@ -358,11 +333,7 @@ fn emit_else_dispatch<M: Module>(
 fn emit_else_switch<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     arm_list: &[zed_zir::ElseArm],
-    atom_id_val: Value,
-    caught: (Value, Value),
-    handler_args: &[SsaVal],
-    merge_blk: Block,
-    out_reprs: &[ValRepr],
+    ectx: &ElseCtx<'_>,
 ) -> Result<(), CodegenError> {
     let mut key_map: std::collections::BTreeMap<i64, Block> = std::collections::BTreeMap::new();
     let mut arm_blocks: Vec<(Block, RegionId)> = Vec::with_capacity(arm_list.len());
@@ -377,19 +348,11 @@ fn emit_else_switch<M: Module>(
     }
     let default_blk = fl.builder.create_block();
     let cases: Vec<(i64, Block)> = key_map.into_iter().collect();
-    crate::match_gen::emit_switch_dispatch(&mut fl.builder, atom_id_val, &cases, default_blk);
+    crate::match_gen::emit_switch_dispatch(&mut fl.builder, ectx.atom_id_val, &cases, default_blk);
     for (blk, handler) in arm_blocks {
         fl.builder.switch_to_block(blk);
         fl.builder.seal_block(blk);
-        emit_else_arm(
-            fl,
-            handler,
-            caught,
-            atom_id_val,
-            handler_args,
-            merge_blk,
-            out_reprs,
-        )?;
+        emit_else_arm(fl, handler, ectx)?;
     }
     fl.builder.switch_to_block(default_blk);
     fl.builder.seal_block(default_blk);
@@ -399,24 +362,21 @@ fn emit_else_switch<M: Module>(
 fn emit_else_arm<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     handler: RegionId,
-    caught: (Value, Value),
-    atom_id_val: Value,
-    handler_args: &[SsaVal],
-    merge_blk: Block,
-    out_reprs: &[ValRepr],
+    ectx: &ElseCtx<'_>,
 ) -> Result<(), CodegenError> {
-    let released = release_untracked_handler_atom(fl, handler, caught.0, caught.1);
-    if released {
-        let mut bare_args = handler_args.to_vec();
-        if let Some(first) = bare_args.first_mut() {
-            *first = SsaVal::Atom(atom_id_val);
-        }
-        bind_region_params(fl, handler, &bare_args);
+    let released = release_untracked_handler_atom(fl, handler, ectx.caught.0, ectx.caught.1);
+    let first = if released {
+        SsaVal::Atom(ectx.atom_id_val)
     } else {
-        bind_region_params(fl, handler, handler_args);
+        SsaVal::Word(ectx.caught.0, ectx.caught.1)
+    };
+    let mut args = Vec::with_capacity(ectx.fwd_vals.len() + 1);
+    args.push(first);
+    args.extend_from_slice(ectx.fwd_vals);
+    bind_region_params(fl, handler, &args);
+    if let RegionOutcome::Value(hres) = lower_region_outcome(fl, handler, ectx.in_tail)? {
+        jump_with_results(&mut fl.builder, ectx.merge_blk, &hres, ectx.out_reprs);
     }
-    let hres = lower_region(fl, handler)?;
-    jump_with_results(&mut fl.builder, merge_blk, &hres, out_reprs);
     Ok(())
 }
 

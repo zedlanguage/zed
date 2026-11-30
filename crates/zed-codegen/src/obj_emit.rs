@@ -12,13 +12,14 @@ use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use zed_intern::Interner;
 use zed_rt::PortCaps;
 use zed_span::{SourceMap, Span};
-use zed_zir::{ModuleRcPlan, ZirModule, verify_rc_balance};
+use zed_zir::{ModuleRcPlan, ZirModule};
 
 use crate::abi_map::{AtomTable, aot_run_sig, declare_rt_symbols, make_sig};
 use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::{FuncDebugInfo, lower_module_aot};
+use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, backend_err, host_isa_pic};
 
 /// Execution output protocol for AOT-compiled standalone executables.
@@ -267,8 +268,10 @@ pub fn emit_module_object(
     names: Option<&Interner>,
     config: &AotConfig,
 ) -> Result<AotObject, CodegenError> {
-    verify_rc_balance(module, rc_plan)?;
-    let opt_plan = analyze_module_opts(module, rc_plan, config.enable_proof_opts);
+    let prepared = prepare_module_for_codegen(module, rc_plan)?;
+    let zir = prepared.zir();
+    let rc = prepared.rc();
+    let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
     let isa = host_isa_pic(config.opt_level)?;
     let mut builder = ObjectBuilder::new(isa, config.module_name.clone(), default_libcall_names())?;
@@ -283,8 +286,8 @@ pub fn emit_module_object(
     obj_mod.define_data(atoms_did, &atoms_desc)?;
 
     let mut lowered = lower_module_aot(
-        module,
-        rc_plan,
+        zir,
+        rc,
         &opt_plan,
         &mut obj_mod,
         rt,
@@ -293,9 +296,11 @@ pub fn emit_module_object(
         names,
         config.emit_dwarf,
     )?;
+    opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
+    opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
 
     if config.emit_main {
-        let entry_meta = module
+        let entry_meta = zir
             .entry
             .and_then(|fid| lowered.funcs.get(fid).copied())
             .ok_or(CodegenError::MissingEntry)?;

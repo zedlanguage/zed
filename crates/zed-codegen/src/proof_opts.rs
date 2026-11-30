@@ -56,6 +56,10 @@ pub struct OptStats {
     pub lvn_eliminated: usize,
     /// Allocation nodes paired with Perceus [`RcOp::TryReuse`] in-place reuse.
     pub reuse_sites: usize,
+    /// Local tail-called lambdas eliminated via dominator contification (`R2-04`).
+    pub contified_lambdas: usize,
+    /// Self-recursive tail calls lowered to zero-frame loop-header jumps (`R2-04`).
+    pub tail_calls_lowered: usize,
 }
 
 /// Per-node optimization decisions consumed by SSA lowering.
