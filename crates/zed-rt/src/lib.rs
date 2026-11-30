@@ -31,6 +31,20 @@ mod heap_coll;
 mod heap_raw;
 pub mod limits;
 pub mod objects;
+pub mod pam;
+mod pam_balance;
+mod pam_bulk;
+mod pam_f64;
+mod pam_iter;
+mod pam_join;
+mod pam_join3;
+pub mod pam_monoid;
+mod pam_mutate;
+mod pam_node;
+pub mod pam_ops;
+mod pam_scan;
+mod pam_split;
+mod pam_types;
 pub mod pmap;
 mod pmap_balance;
 mod pmap_ops;
@@ -57,6 +71,14 @@ pub use heap_coll::{
 };
 pub use heap_raw::object_layout;
 pub use limits::{LimitError, LimitTracker, MainLimits};
+pub use pam::{
+    Join3Policy, JoinRegion, PamBudget, PamError, PamIter, PamOrder, PamStats, PamTree,
+    RegionPolicy, StdOrd, WB_DELTA, WB_GAMMA, WordOrder, is_wb_balanced,
+};
+pub use pam_monoid::{
+    AsF64, AsI64, AugMonoid, CanonicalF64Sum, ExactF64Acc, ExactF64Sum, MinMax, PairMonoid,
+    SizeOnly, SumI64,
+};
 pub use ports::{
     ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
 };
