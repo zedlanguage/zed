@@ -10,19 +10,31 @@ Zed's tooling ecosystem is built directly on the compiler's single-assignment va
 
 ### Normative Subcommands
 
-The `zedc` driver SHALL expose a deterministic, scriptable command surface whose subcommands share a single compilation pipeline and content-addressed cache:
+The `zedc` driver SHALL expose a deterministic, scriptable command surface whose subcommands share a single compilation pipeline and content-addressed cache. Canonical `.zed` files remain the **sole canonical source** of every package (no separate dual binary AST/graph store synchronized against text). All interactive commands follow a **plain-text-first** convention (concise, ANSI-free text by default for human and agent token efficiency), while accepting `--json` for exact schema-versioned machine consumption:
 
 | Subcommand | Purpose |
 | --- | --- |
 | `zedc fmt` | Format source files to their unique canonical layout ([Canonical Formatting](../02-lexical-and-syntax/03-canonical-formatting.md)); `--check` exits non-zero on any byte difference. |
-| `zedc check` | Run parsing, resolution, type checking, domain verification, and interleaved check/partial-evaluation without emitting machine code. |
+| `zedc check` | Run parsing, resolution, type checking, domain verification, and interleaved check/partial-evaluation without emitting machine code; accepts `--replay-only` and `--fix-plan [--json]` (non-mutating plan emitting verified repairs tagged with `RepairSafety`). |
 | `zedc run` | Compile and execute a unit or entry point via the native JIT backend; `--interp` executes through the definitional kernel interpreter as a semantic oracle. |
-| `zedc build` | Emit native executables, static/shared C libraries (`--c-library`), WebAssembly modules, or GPU kernels; accepts `--debug`, `--strict`, `--total`, `--strip`, and `--explain-plan`. |
-| `zedc test` | Execute inline `test { ... }` tables, `@exhaustive` checks, and documentation code fences; `--mutate` runs boundary-condition and law mutation analysis (§1.2). |
+| `zedc build` | Emit native executables, static/shared C libraries (`--c-library`), WebAssembly modules, or GPU kernels; accepts `--debug`, `--strict`, `--total`, `--replay-only`, `--strip`, and `--explain-plan`. |
+| `zedc test` | Execute inline `test { ... }` tables, `test reject <DiagRuleId>` negative controls, `@exhaustive` checks, and documentation code fences; accepts `--replay-only` and `--mutate` (§1.2). |
+| `zedc explain [--json] <rule-id>` | Offline lookup of any diagnostic rule contract, required witness schema, and closed repair family without triggering a build. |
+| `zedc skills [get <topic> [--section <prefix>]]` | Serve version-locked, ring-accurate, doc-fence-verified agent documentation directly from the installed compiler (paired with a thin ~2 KB repository `SKILL.md` pointer). |
+| `zedc view <unit>` | Token-budgeted scoped reads over canonical `.zed` (`--decl <name>`, `--outline`, `--around <text>`, `--handles`) assigning deterministic `O(n log n)` shortest-unique-prefix structural handles (`#a3f1`, `#head..tail`). |
+| `zedc query <unit>` | Exact structural queries over the checked unit (`--refs <sym>`, `--calls <sym>`, `--uses-port <port>`, `--handle <id>`). |
+| `zedc edit <unit> --expect-hash <blake3>` | Optimistic-hash checked atomic edits (`--replace-in`, `--replace-decl`, package-wide `rename` / `add-param`) that write canonical formatted `.zed` only after `zedc check` succeeds; supports `--dry-run` and `--check-only`. |
+| `zedc rewrite '<pattern>' --to '<template>'` | Typed `$A..$Z` metavariable structural rewrite-by-example over canonical `.zed` / ZIR (`--scope <decl>`, dry-run by default, `--apply` to write, optional `--verify-equiv` calling `verify(equivalence, witness)`). |
+| `zedc dev --json <unit>` | Stateless single-shot IDE/agent snapshot returning `unit_hash`, `interface_fingerprint`, diagnostics, symbols, binding summaries, and obligations without LSP daemon startup overhead. |
+| `zedc mem [--json]` | Project `zed-zir::ModuleRcPlan` and `EdgeFact::{repr, alias}`: unboxed vs. heap-RC counts, static/dynamic `TryReuse` hits/misses, outcome-conditioned restitutions, residual-shell field takes, `Shareable` atomic transitions, `::frames` ring widths, and `@preallocated`/`@stack` budgets. |
+| `zedc size [--json]` | Report per-function, per-`mix`-specialization, and per-runtime-helper byte breakdowns, shortest reachability retention chains from `main` / `@export`, and actionable size-reduction hints. |
+| `zedc targets [--json]` | Print the target port-kind capability matrix, required strictness tiers, backend lifecycle status (`release` / `experimental`), and detected linker/toolchain readiness. |
+| `zedc proof update \| check \| inspect` | Manage canonical `zed.proof` witness artifacts (`update` runs workspace search; `check` verifies via `--replay-only`; `inspect` prints per-obligation certificate summaries and interface pins). |
+| `zedc abi dump --json` | Emit canonical C ABI metadata (structs, explicit `_pad` offsets, `TypeNamePlan` shape IDs, exported symbols, and `ABI_HASH`) for `--c-library` targets. |
 | `zedc cover` | Perform static reachability analysis, deterministic witness synthesis, and failure-atom exit-site auditing (§1.3). |
-| `zedc ports` | Walk the static call graph and report every port, capability, isolation domain, and shortest reachability path (§1.3). |
+| `zedc ports` | Walk the static call graph and report every port, capability, isolation domain, shortest reachability path, cross-target `linkPlan` host-path leak audit, and structured `scope`/`premises` TCB summary (§1.3). |
 | `zedc replay` | Re-execute a recorded port trace (and optional live-edit sequence) bit-for-bit against the recorded `--option` set. |
-| `zedc pin` | Lock transitive package digests and external toolchain digests in the workspace manifest. |
+| `zedc pin` | Lock transitive package digests, `zed.proof` digests, native library closures, and external toolchain digests in `zed.pins`. |
 | `zedc kernel` | Run the Jupyter execution and inspection kernel over ZeroMQ (§1.5). |
 | `zedc info` | Print compiler version, target triple, prelude BLAKE3 digest, and active workspace configuration. |
 
@@ -70,9 +82,16 @@ clampUnit(positional x: int) -> int =
 **Normative:**
 
 - A `test { ... }` trailer is ordinary checked Zed data whose `input -> expected` rows are type-checked against the attached definition's signature (including its domain refinements and failure-atom return type).
+- **Negative compile-time controls (`test reject <DiagRuleId> { ... }`):** Package test suites MAY declare negative tests asserting that an embedded snippet is statically rejected with a specific diagnostic rule identifier (`DiagRuleId`); a `test reject` block that unexpectedly passes checking fails `zedc test`.
+- **Deterministic fixture tracking (`tracked("fixtures/...")`):** Test rows referencing external fixture files via `tracked("fixtures/...")` record the fixture's BLAKE3 digest in the test dependency cone so edits to any fixture trigger exact incremental re-execution and prevent untracked workspace reads.
+- **`--replay-only` verification:** `zedc test --replay-only` verifies all `zed.proof` witnesses via cold-cache `zed-verify` replay with tactic and e-graph search disabled.
 - `@exhaustive` instructs the test runner to enumerate the entire finite input domain of a function (for example, all `2^32` bit patterns of a unary `f32 -> T` routine, or every member of a bounded integer or enum domain) in parallel across worker threads.
 - **Dependency-cone selection:** When a source file changes, `zedc test` computes the reverse dependency cone in the verified call/value graph and executes only tests whose transitive dependencies changed, while guaranteeing identical pass/fail outcomes to a full suite run.
 - **Cost-drift reporting:** Every test run records measured runtimes keyed by content address alongside predicted symbolic cost (`f::cost`), printing an informational drift report sorted by measured-to-predicted ratio (with no arbitrary pass/fail timing cutoff).
+
+### Zero-Shot Agent Learnability Harness (`zed-evals`)
+
+To measure machine-readability and specification clarity quantitatively (Goal `G4`), the toolchain ships a deterministic **zero-shot agent learnability harness (`zed-evals`)** evaluated against the 31-program falsification corpus. Evaluated agents receive **only** `zedc skills` (plus the thin repository `SKILL.md` pointer) and `zedc`'s 4-part diagnostics (`RepairSafety`, `active_constraints`, `zedc explain`, `zedc dev --json`) — zero external hints or undocumented prompt crutches. `zed-evals` tracks pass rate, turn count, check cycles, and token consumption across releases as an objective regression metric for Zed's syntax, diagnostics, and CLI ergonomics.
 
 ### Executable Documentation Code Fences
 
@@ -132,6 +151,7 @@ In addition, `zedc cover` lists every **failure-atom exit site** (`#atom` constr
 - The port type, direction (input/output/bidirectional), and declared `commutes` / ordering property.
 - Active security policies, taint labels, isolation compartment (process, sandbox, or Wasm), and resource limits.
 - Every explicit capability grant and the **shortest call path** from `main` (or the exported entry point) to the site that invokes the port.
+- Under `zedc ports --json` (and cross-target builds), the static `linkPlan` host-path leak audit verifying zero ambient host library/sysroot paths leak into target link plans, plus the structured `scope`/`premises` TCB summary ([Self-Hosting and Bootstrap §2.3](./02-self-hosting-and-bootstrap.md#normative-fixpoint-hermeticity-and-determinism-checks)).
 
 No hidden ambient I/O can escape `zedc ports`: if a port does not appear in the report, the compiled binary cannot perform that effect.
 
@@ -204,16 +224,18 @@ The IDE integration (VS Code extension and browser-hosted Wasm editor) surfaces 
 
 `zedc kernel` implements the standard Jupyter messaging protocol over ZeroMQ with HMAC-SHA256 message signing and pairs with `jupyter-lsp` over the same underlying incremental memo cache as the editor. Notebook cells share a single typed, content-addressed dependency DAG: editing an upstream cell invalidates and recomputes only its downstream dirty cone, eliminating stale out-of-order cell state.
 
-### Agent JSON API
+### Agent JSON API and Command Contracts
 
-To support automated refactoring tools, proof assistants, and code-generation agents without brittle text scraping, `zedc` exposes a deterministic, schema-versioned JSON RPC interface with four core queries:
+To support automated refactoring tools, proof assistants, and code-generation agents without brittle text scraping, `zedc` exposes a deterministic, schema-versioned JSON surface pairing four RPC queries with stateless CLI commands (`zedc dev --json`, `zedc explain --json`, `zedc skills`, `zedc view`/`query`/`edit`/`rewrite`, `zedc check --fix-plan --json`, `zedc mem --json`, `zedc size --json`, `zedc targets --json`, `zedc abi dump --json`):
 
 | Endpoint | Input | Output |
 | --- | --- | --- |
-| `explain(value)` | Unit + keypath address (and optional run trace) | Complete static constraint-store record, derivation tree of premise spans, and (when traced) runtime provenance tree. |
-| `obligations(unit)` | Unit path or digest | Every open verification obligation, domain refinement, termination measure, and **transitive `Assumed(site)` foreign assertion** with exact source spans and closed repair menus. |
+| `explain(value)` | Unit + keypath address (and optional run trace) | Complete static constraint-store record (`active_constraints`), derivation tree of premise spans, and (when traced) runtime provenance tree. |
+| `obligations(unit)` | Unit path or digest | Every open verification obligation, domain refinement, termination measure, and **transitive `Assumed(site)` foreign assertion** with exact source spans and `RepairSafety`-classified closed repair menus. |
 | `check(proof)` | Candidate proof term / law witness + target obligation ID | Structured verdict from the sealed proof kernel (`Accepted(cert)` or `Rejected(mismatch_span, expected, actual)`). |
-| `verify(equivalence, witness)` | Original unit, transformed unit, and optional rewrite witness | Formal equivalence verdict certified by the compiler's equality/certificate checker, enabling semantics-preserving automated refactoring. |
+| `verify(equivalence, witness)` | Original unit, transformed unit, and optional rewrite witness | Formal equivalence verdict certified by the compiler's equality/certificate checker, backing both LSP refactorings and `zedc rewrite --verify-equiv`. |
+
+Every CLI diagnostic and JSON schema is tested under two dedicated conformance classes — **`command-contracts`** (exact exit codes, plain-text-first output stability, `--expect-hash` atomicity, `--replay-only` isolation, `TargetBlocker` stages) and **`agent-surface`** (schema stability of `zedc dev --json`, `active_constraints`, `RepairSafety`, `zedc explain`, `zedc skills`, and `zed-evals` zero-shot learnability).
 
 ---
 

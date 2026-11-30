@@ -53,6 +53,10 @@ Unboxed scalar ZIR edges (`ValueRepr::UnboxedScalar`) stay directly in native 64
 ### 1.3 Core Runtime Heap Objects, Limits, and Deterministic Replay
 
 - **Heap objects (`ObjTag`):** `BigInt` (exact arbitrary-precision integer when overflowing inline `i64`), AVL-balanced immutable UTF-8 `Rope` (`O(1)` amortized concatenation, `O(log N)` byte/char indexing and boundary-checked splitting), `Tuple`, `Array`, `Record`, `AtomPayload` (tagged union payloads), and `Closure`.
+- **RC header discipline, `REFCOUNT_FRAME`, and zero-allocation intrusive `DropQueue`:**
+  - Non-escaping closures allocated on the caller's stack frame carry sentinel refcount `REFCOUNT_FRAME = isize::MIN`, making `Dup`/`Drop` no-ops and `TryReuse` (`rc == 1`) false while sharing the exact heap `Closure` ABI ([ZIR and Memory §2.4.3](./01-zir-and-memory.md#243-value-hole-trmc-and-frame-callables-refcount_frame)).
+  - For shared/atomic heap objects (`Shareable`), teardown decisions MUST observe the return value of the `AcqRel` atomic decrement (`fetch_sub(1, AcqRel) == 1`) — runtime code MUST NEVER pre-read `rc == 1` non-atomically before decrementing.
+  - Recursive/cyclic layouts (`layoutOnCycle == true`) drain in `O(1)` stack via a **zero-allocation intrusive `DropQueue`** that reuses the dead `rc == 0` header word directly as the intrusive next-object pointer (100% OOM-safe, including Step 2 stop-release walks); acyclic layouts bypass the queue completely with zero overhead.
 - **Resource accounting (`MainLimits`, `LimitTracker`, `StackGuard`):** Enforces declared memory, CPU/step, and stack limits cleanly, returning typed failure atoms or entering the stop-release protocol ([06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
 - **Capability ports and lossless replay (`RtPortHost`, `ReplayLog`):** `StdPortHost` binds live OS capabilities (`stdio`, `fs`, `clock`, `net`, `process`); `MemoryPortHost` provides deterministic in-memory test doubles; `RecordingHost` and `ReplayHost` capture and replay every external port event losslessly in binary form.
 
@@ -171,7 +175,7 @@ table = @memoized [i in 0..N -> expensive(i)];
 | 7 | Generation History Ring (`w::frames[-k..]`) | Fixed `k + 1` circular slot ring | Oldest slot overwritten on wave advance | Wave barrier |
 | 8 | `@cryptosafe` Locked Slab | `mlock` + `MADV_DONTDUMP` + `MADV_WIPEONFORK` | `zed_wipe` + unlock on drop | Thread-local / explicit lock |
 | 9 | `@cryptosafe` Trampoline Stack | `mincore`-verified locked stack | Full `zed_wipe` + register scrub on return | Per-thread dedicated |
-| 10 | Heartbeat Retire Queue | Deferred large-drop worklist | Amortized ~100 µs heartbeat / budget pressure | Per-worker local |
+| 10 | Intrusive `DropQueue` & Heartbeat Retire Queue | Zero-alloc intrusive next pointer in dead `rc == 0` word (cyclic layouts) + deferred large-drop worklist | Immediate `O(1)` stack drain (OOM-safe) + amortized ~100 µs heartbeat / budget pressure | Per-worker local |
 | 11 | PAM Augmented Join-Tree Slab | Persistent balanced tree nodes | Exact RC on unshared nodes | Atomic/deferred RC across parallel join |
 | 12 | SDF Stream Ring Buffer | Statically derived power-of-two FIFO | Pipeline shutdown | Lock-free SPSC head/tail atomics |
 | 13 | DBSP Weighted Delta Table | Signed-multiplicity Z-set map | Wave commit / compaction | Partitioned per keypath |

@@ -149,6 +149,29 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 
 **Static reuse specialization:** When `AliasClass::Unique` is statically proved across all callers (via borrow/uniqueness analysis), the runtime `rc == 1` branch is elided completely into unconditional in-place overwrite.
 
+#### 2.4.1 Outcome-Conditioned Argument Restitution
+
+**Normative:** Standard Perceus borrow/consume summaries force a conservative caller `Dup` whenever a fallible callee consumes a value on its success arm (`TryReuse` in place) while returning a failure atom on its error arm (`xs.patch(d) else #missing -> xs`, `xs.splice(e) else #outOfBounds -> xs`, `m[k] <- v else #notFound -> m`). To preserve `rc == 1` in-place reuse across fallible operations without paying a speculative `Dup`:
+
+1. **Polynomial per-outcome tracking (`O(P · (V + E))`):** `zed-zir::rc_borrow` and `zed-zir::rc_insert` solve independent two-point per-parameter rows (`present_p < spent_p`) over `(stmt, return_discriminant)` — explicitly forbidding `2^P` subset enumeration — to compute per-return-discriminant **untouched-parameter masks** across `ElseHandle` and `Gamma` regions.
+2. **Ownership restitution on failure:** When a callee's signature publishes an `rc_outcomes` summary proving parameter `p` is untouched along failure discriminant `#err`, the caller moves `p` into the callee at `rc == 1` with **zero `Dup`**. On the success path, the callee consumes `p` (unlocking in-place `TryReuse`); on the `#err` path, ownership of `p` is **restituted** unchanged to the caller's `else #err -> ...` arm.
+3. **Interface publication & verification:** Complete ZIR unit interfaces publish `rc_outcomes` alongside `OwnershipMode`, and `zed-zir::rc_verify` / `zed-verify` independently check exact per-discriminant ownership conservation before codegen.
+
+#### 2.4.2 Field Takes From Dying Aggregates (Residual Shells)
+
+**Normative:** Updating one refcounted field inside a uniquely owned struct (`state' = state with { map = state.map.patch(delta) }`) must not retain an extra reference count on `state.map` while constructing `state'`:
+
+1. **Flattened ownership-slot masks:** Every `ZirType::Record` / struct descriptor flattens nested refcounted fields into contiguous `ownership_slots: u32` bitmasks (scalar fields and union discriminants carry zero ownership bits).
+2. **`DismantleTake` and `DropResidual`:** On a dying owned aggregate, `DismantleTake(agg, slot_range)` moves the projected refcounted field out at `rc == 1` into the update pipeline, leaving a **residual shell** whose bitmask records only the remaining sibling slots (inline scalar fields and discriminants remain readable without copying). On scope exit or error unwinding, `DropResidual(agg, remaining_mask)` drops strictly the un-taken slots.
+3. **Composition with restitution:** Combining `DismantleTake` with outcome-conditioned argument restitution (§2.4.1) refills the taken slot in the residual shell on a fallible operation's error path with **zero `Dup`**. `zed-zir::rc_verify` checks exact per-slot ownership conservation across every branch and `ElseHandle` arm.
+
+#### 2.4.3 Value-Hole TRMC and Frame Callables (`REFCOUNT_FRAME`)
+
+**Normative:**
+
+1. **Value-Hole Tail Recursion Modulo Constructor (`zed-zir::trmc`):** Running prior to RC insertion alongside dominator contification (`zed-zir::contify`), `zed-zir::trmc` lowers self-recursive constructor-tail functions over `mu`-types (such as recursive list/tree `map`, `filter`, and AST rewriters) into `Theta` loops threading an output-slot address (`hole: ptr(Ret)`) into freshly allocated zero-filled cells (`box_alloc_zeroed`). Because null child pointers are defined as RC drop no-ops, partially populated constructor trees remain unconditionally drop-safe on early failure or abort while executing in `O(1)` call-stack space.
+2. **Frame Callables (`REFCOUNT_FRAME`):** A post-RC greatest-fixpoint escape pass publishes a 64-bit `nonescaping_fn_params` bitmask in every complete ZIR interface. Closures flowing exclusively into non-escaping callee parameter positions allocate directly in the caller's stack frame with the sentinel refcount header `REFCOUNT_FRAME = isize::MIN`. `Dup` and `Drop` treat `REFCOUNT_FRAME` as no-ops and `TryReuse` evaluates `rc == 1` as false, preserving an identical closure ABI for both heap and stack closures without polymorphic closure wrappers (independently verified by `zed-zir::rc_verify`).
+
 ### 2.5 Parallel Reference Counts
 
 **Normative:** Objects that never cross a parallel fork or inter-thread share point use **non-atomic** reference count increments/decrements (zero `lock xadd` / `ldxr` overhead).
@@ -187,7 +210,10 @@ Unchanged subtrees are shared at zero copy cost, and the compiler chooses betwee
 
 **Normative:**
 
-1. **Zero stack overflow on deep drop:** Dropping a deeply nested structure (e.g., a 10-million-element linked structure or deep rope) **must** execute in `O(1)` call-stack space using an explicit iterative deallocation worklist (implemented in `zed-rt::heap`). Recursive destructors on the C/native call stack are forbidden.
+1. **Zero stack overflow on deep drop (Zero-Allocation Intrusive `DropQueue`):** Dropping a deeply nested structure (e.g., a 10-million-element linked structure or deep rope) **must** execute in `O(1)` call-stack space without heap allocation (`zed-rt::heap`). Recursive destructors on the native call stack are forbidden:
+   - Layout descriptors mark whether a type lies on a recursive cycle (`layoutOnCycle`); acyclic layouts bypass the queue completely with zero overhead.
+   - For recursive layouts, once an object's `rc` reaches `0` (exclusively owned), teardown repurposes the dead `rc` header word directly as an intrusive singly-linked next pointer — **strictly zero heap allocation**, guaranteeing 100% OOM safety including Step 2 stop-release walks.
+   - Heterogeneous mutual recursion nests a stack-allocated `DropQueue.outer` pointer bounded strictly by the number of distinct teardown kinds (never value depth).
 2. **Amortized heartbeat retire queue:** When dropping a large root whose transitive deallocation exceeds one scheduling quantum, the runtime places the root's children onto a per-worker retire queue drained incrementally at scheduler heartbeat intervals (~100 µs) or under memory-budget backpressure (`LimitTracker`), preventing latency spikes in interactive and streaming programs.
 3. **`EXIT-nofree`:** At normal exit of an optimized standalone executable, after all values whose types carry explicit release functions (ports, FFI resources, tokens) have completed their DAG-postorder releases, pure heap memory with no release functions is **not walked or freed**; the operating system reclaims the process address space in `O(1)`.
 4. **Leak-counting test builds:** Under `zedc test` and differential verification harnesses, `EXIT-nofree` is disabled; `RtHeap` runs full teardown and asserts `live_objects == 0 && live_bytes == 0` via `RtStats`, failing the test immediately on any reference-count leak.
@@ -238,8 +264,8 @@ For allocator-heavy inner phases and runtime object storage, `zed-rt` uses two s
 |---|---|---|
 | Memory safety without GC pauses | Construction-rank acyclicity + exact RC | Zero tracing, zero cycle collector |
 | Zero RC on scalars & literals | `ValueRepr::UnboxedScalar` + immortal `RO-data` sentinel | `0` instructions |
-| Functional updates in place | Perceus `Dup`/`Drop`/`TryReuse` + uniqueness specialization | `O(1)` in-place mutation when `rc == 1` |
-| Deep drop stack safety | Iterative worklist + amortized heartbeat retire queue | `O(1)` call stack |
+| Functional updates in place | Perceus `Dup`/`Drop`/`TryReuse`, outcome-conditioned restitution, residual-shell field takes, Value-Hole TRMC, and `REFCOUNT_FRAME` stack closures | `O(1)` in-place mutation when `rc == 1`; zero speculative `Dup` on fallible updates |
+| Deep drop stack safety | Zero-allocation intrusive `DropQueue` (cyclic layouts only) + amortized heartbeat retire queue | `O(1)` call stack, zero heap allocation (OOM-safe) |
 | Parallel RC scalability | Share-point escape analysis (non-atomic local, atomic/deferred shared) | Zero atomics on thread-local data |
 | Cryptographic secret hygiene | `zed_wipe` + `mlock`/`MADV_DONTDUMP`/`MADV_WIPEONFORK` + locked trampoline | Bounded to `@cryptosafe` regions only |
 | Leak verification | `RtStats` zero-balance assertion in `zedc test` | Zero overhead in release (`EXIT-nofree`) |

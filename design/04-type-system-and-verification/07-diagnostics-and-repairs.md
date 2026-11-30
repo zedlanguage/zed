@@ -40,7 +40,7 @@ Diagnostics are structured first-class artifacts implemented in Layer 0 crate [`
 |---|---|---|
 | `DiagDoc` | [`model.rs`](../../crates/zed-diag/src/model.rs) | Complete diagnostic: `code: DiagCode`, `severity: Severity` (`Error` \| `Warning` \| `Note`), `headline`, `labels: Vec<Label>`, `derivation: Vec<DerivationStep>`, `notes: Vec<String>`, `repairs: Vec<RepairOption>` |
 | `DiagBag` | [`model.rs`](../../crates/zed-diag/src/model.rs) | Deterministic diagnostic collector with sorted, deduplicated emission (`push`, `extend_docs`, `has_errors`) |
-| `RepairOption`, `TextEdit`, `DiagError` | [`repair.rs`](../../crates/zed-diag/src/repair.rs) | Multi-edit surface repair validated in $O(n + e \log e)$ against `FileMismatch`, `InvertedSpan`, `OutOfBounds`, `InvalidCharBoundary`, and `OverlappingEdits` |
+| `RepairOption`, `RepairSafety`, `TextEdit`, `DiagError` | [`repair.rs`](../../crates/zed-diag/src/repair.rs) | Multi-edit surface repair classified by closed `RepairSafety` semantics and validated in $O(n + e \log e)$ against `FileMismatch`, `InvertedSpan`, `OutOfBounds`, `InvalidCharBoundary`, and `OverlappingEdits` |
 | `render_plain`, `render_ansi` | [`render_text.rs`](../../crates/zed-diag/src/render_text.rs) | UTF-8 scalar-aligned plain/ANSI text renderers (`^` primary, `-` secondary, `MAX_VERBATIM_MULTILINE = 5` elision) |
 | `render_json`, `render_json_batch` | [`render_json.rs`](../../crates/zed-diag/src/render_json.rs) | Zero-dependency deterministic RFC 8259 JSON serializer for LSP and Agent APIs |
 
@@ -102,6 +102,22 @@ A repair menu **never** offers a cast or conversion that can fail or lose inform
   - Range/domain guard repairs bind non-name arguments to the target parameter's name (or suffixed with the smallest integer $\ge 2$ not appearing in the argument or call, e.g., `x2 = x - 1; if x2 >= 0 { popCount(x2) } else { ... }`).
   - Split repairs for linear-domain refusals on function `f` name helper functions `f1`, `f2` (or the least unused integer suffixes in that unit's text, independent of external importers).
   - Integer power with possibly negative exponent (`2 ^ k`) offers exact `2r^k` (or `rat(x)^k`) first in the headline whenever the surrounding context accepts `rat`, followed by an explicit `k >= 0` guard and `f64` power.
+
+### 4.3 `RepairSafety` Taxonomy (Normative)
+
+Every `RepairOption` emitted by `zed-diag` carries a mandatory closed **`RepairSafety`** classification so IDEs, `zedc check --fix-plan`, and automated code-generation agents can distinguish strictly semantics-preserving edits from edits that alter control flow, public APIs, capabilities, precision, or proof obligations:
+
+| Variant | Semantic Impact | Examples |
+|---|---|---|
+| `FormatOnly` | Changes whitespace, canonical layout, or redundant parentheses only | Canonical `zedc fmt` fix, removing redundant parentheses |
+| `BehaviorPreserving` | Preserves runtime behavior identically for every accepted input | Exact non-narrowing widening (`rat(n)`), disambiguating qualification (`m.x`), dead-branch guard cleanup |
+| `LocalControlOrFallback` | Introduces explicit local error handling or runtime refinement check without changing exported types | Chained `else #notFound -> default`, guarded `if`, runtime `.refine(p)` |
+| `ApiChanging` | Modifies an exported function signature, struct field, or return union | Adding `#atom` to exported return type, renaming/adding parameter |
+| `CapabilityOrTargetChanging` | Alters manifest capability grants, port signatures, or target requirements | Adding a manifest `grants` entry, switching target mode |
+| `PrecisionOrOrderRelaxing` | Opts into bounded approximation, unordered reduction, or fixed/quantized carriers | Adding `@approx(...)`, `unordered` reduction policy, `Fixed`/`Quant` |
+| `ProofWaiver` | Introduces an explicit unchecked assumption site | Inserting `@assume(reason: "...")` (rejected under `--strict`) |
+
+Regardless of `RepairSafety` class, every machine-applicable `RepairOption` MUST still pass `zed-check` against the unit's current content digest before application.
 
 ---
 
@@ -180,7 +196,7 @@ The tables below consolidate the normative rejection and warning families across
 ## 7. Diagnostics as First-Class Values and Tooling Integration
 
 The compiler represents diagnostics as a keyed morphism indexed by semantic diagnostic address (`Address -> DiagDoc`), unifying four surfaces without duplicating logic:
-- **CLI (`zedc build` / `run` / `test`):** Plain or ANSI formatted via `zed-diag::render_plain` / `render_ansi`, with optional `--addresses` and `--suppress`.
+- **CLI (`zedc build` / `check` / `run` / `test` / `explain`):** Plain or ANSI formatted via `zed-diag::render_plain` / `render_ansi`, with optional `--addresses` and `--suppress`. `zedc explain [--json] <rule-id>` provides offline rule-contract lookup, and `zedc check --fix-plan [--json]` outputs a non-mutating verified repair plan tagged by `RepairSafety` (§4.3).
 - **LSP Server:** Every published diagnostic and quick fix carries the unit's **content address**; quick-fix edits computed for a stale content address are rejected, and edits are derived solely from the server's own verified analysis (never echoed from untrusted client diagnostics).
-- **Agent JSON API:** Serialized directly via `zed-diag::render_json_batch`, exposing `code`, `severity`, `headline`, `labels`, `derivation`, `notes`, and machine-applicable `repairs`.
+- **Agent JSON API:** Serialized directly via `zed-diag::render_json_batch`, exposing `code`, `severity`, `headline`, `labels`, `derivation`, `notes`, `active_constraints` (canonical surface-syntax intervals, congruences, and linear premises from the failing cell's `Constraints` store, plus exact failing conjunct and exit span on `@ensure`/`law` rejections), optional `target_blocker` (`TargetBlocker { target, backend, stage, unsupported_feature, required_mode }`; see [Codegen and Targets §5](../05-compilation-and-runtime/04-codegen-and-targets.md#5-target-port-kind-capability-matrix-and-targetblocker-contract)), and machine-applicable `repairs` tagged with `RepairSafety`.
 - **Obligations Report:** The same diagnostic morphism restricted to proof obligations (grade, evidence, residual, counterexample history trace), feeding both CLI summaries and time-travel debugger replay.

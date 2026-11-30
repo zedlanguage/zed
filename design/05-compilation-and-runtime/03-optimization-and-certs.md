@@ -165,16 +165,17 @@ When closure escape/flow analysis determines that every closure reaching an indi
   - `steps[i].before == steps[i - 1].after` for all `i > 0`,
   - `steps.last().after == final_addr`.
 
-Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal witness payload (matched node IDs, domain-fact proof reference, or polynomial normalization witness) enabling fast `O(|step|)` re-checking without re-running e-graph search.
+Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal witness payload (matched node IDs, a 3-opcode Farkas / Gomory–Chvátal `LinearCert` witness for domain-fact rewrites such as bounds, overflow, `#divByZero`, or congruence elisions in §2.2, or a polynomial normalization witness) enabling fast `O(|step|)` re-checking without re-running e-graph search or invoking `zed-domains`. Non-trivial e-graph and linear-arithmetic certificates persist into the canonical `zed.proof` artifact so `--replay-only` builds verify every optimization step directly without search ([Contracts and Proofs §4.3](../04-type-system-and-verification/06-contracts-and-proofs.md#43-canonical-zedproof-artifacts---replay-only-and-interface-pinned-reuse)).
 
 ### 7.2 Independent Verification Boundary (`zed-verify`)
 
-**Normative:** `zed-verify` sits at Layer 3 (independent of peer Layer 3 crates) and depends **exclusively** on Layer 0/1 crates `zed-hash`, `zed-kernel`, and `zed-zir`. It must **never** depend on `zed-opt`, `zed-stage`, `zed-check`, or `zed-codegen`.
+**Normative:** `zed-verify` sits at Layer 3 (independent of peer Layer 3 crates) and depends **exclusively** on Layer 0/1 crates `zed-hash`, `zed-kernel`, and `zed-zir`. It must **never** depend on `zed-domains`, `zed-opt`, `zed-stage`, `zed-check`, or `zed-codegen`.
 
-1. `zed-verify` re-validates structural well-formedness of both input and output ZIR graphs (`validate_module`), checks exact contiguous hash chaining (`verify_hash_chain`), and checks each rule witness against the trusted rule kernel.
+1. `zed-verify` re-validates structural well-formedness of both input and output ZIR graphs (`validate_module`), checks exact contiguous hash chaining (`verify_hash_chain`), replays embedded 3-opcode Farkas / Gomory–Chvátal `LinearCert` steps in `O(|cert|)`, and checks each rule witness against the trusted rule kernel.
 2. Verification outputs an explicit evidence grade: `Grade::{Assumed, Checked, Proved, Axiom}`.
 3. If any certificate fails verification (hash mismatch, broken chain, invalid witness, or semantic drift), compilation **aborts immediately** with an internal compiler error (`VerifyError`) rather than silently emitting unverified code.
 4. **Permanent 4-Way Differential Oracle:** Across the test suite and fuzz corpus, compiled outputs are cross-checked for exact bit-for-bit equality across four paths: `zed-kernel` evaluator == pre-opt ZIR == post-opt JIT == post-opt AOT.
+5. **Early Lean 4 Formal Audit:** Starting with `zed-verify`'s initial certificate replayer, its core verification rules (`verify_hash_chain`, Farkas / Gomory–Chvátal replay, the 10-constructor `Proof` rules, and `FPTaylor` interval-bound checks) are formally audited in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or hidden axioms, exporting canonical conformance vectors checked by `zed-verify`'s test suite.
 
 ---
 

@@ -71,20 +71,24 @@ flowchart LR
     Stage2 -->|"DDC compare"| DDCCheck
 ```
 
-### Normative Fixpoint and Determinism Checks
+### Normative Fixpoint, Hermeticity, and Determinism Checks
 
 1. **Three-stage fixpoint (`stage2 == stage3`):**
    - `stage1` is built by compiling `zed/compiler/` with the Rust bootstrap compiler (`Zed₀`).
    - `stage2` is built by compiling `zed/compiler/` with `stage1`.
    - `stage3` is built by compiling `zed/compiler/` with `stage2`.
    - **Requirement:** `stage2` and `stage3` MUST be **bit-for-bit identical** (identical BLAKE3 digest across the entire binary and all emitted metadata).
-2. **Parallelism determinism:** Compiling `zed/compiler/` with `stage2` using `1` worker thread and using `32` worker threads MUST produce **bit-for-bit identical** binaries, proving zero thread-scheduling nondeterminism in interning, hashing, solver order, or code layout.
-3. **Diverse Double-Compiling (DDC):** To defend against Ken Thompson "Trusting Trust" self-reproducing compiler trojans, `zed/compiler/` is additionally compiled via an independent bootstrap path (for example, an alternate Rust compiler version / host backend or the definitional interpreter backend) producing `alt-stage1`, which in turn compiles `zed/compiler/` to `alt-stage2`.
+2. **Hermetic `PATH=/nonexistent` invariance and pre/post identity check:** Bootstrap and release builds MUST succeed under `env PATH=/nonexistent` (ensuring zero accidental reliance on ambient host tools), verify all compiler proofs under `--replay-only`, and assert identical BLAKE3 release-candidate identity hashes both before and after running every release verification suite.
+3. **Structured `scope` and `premises` TCB reports:** Every verification and release build emits a machine-readable trusted-computing-base (TCB) report separating:
+   - **`scope`:** checked obligations, verified proof certificates, covered compiler units, and binary-verified TCB functions;
+   - **`premises`:** unchecked environmental assumptions (OS kernel, dynamic loader, CPU ISA / DOIT / DIT contract, explicit `Assumed(site)` waivers, and cryptographically pinned foreign native libraries).
+4. **Parallelism determinism:** Compiling `zed/compiler/` with `stage2` using `1` worker thread and using `32` worker threads MUST produce **bit-for-bit identical** binaries, proving zero thread-scheduling nondeterminism in interning, hashing, solver order, or code layout.
+5. **Diverse Double-Compiling (DDC):** To defend against Ken Thompson "Trusting Trust" self-reproducing compiler trojans, `zed/compiler/` is additionally compiled via an independent bootstrap path (for example, an alternate Rust compiler version / host backend or the definitional interpreter backend) producing `alt-stage1`, which in turn compiles `zed/compiler/` to `alt-stage2`.
    - **Requirement:** `alt-stage2` MUST be **bit-for-bit identical** to `stage2`.
 
 ### Rust Compiler Retirement Criteria
 
-The Rust bootstrap compiler (`Zed₀`) is archived (moved to a preserved `rust-bootstrap` branch and removed from `main`) only when **all six conditions** pass simultaneously:
+The Rust bootstrap compiler (`Zed₀`) is archived (moved to a preserved `rust-bootstrap` branch and removed from `main`) only when **all seven conditions** pass simultaneously:
 
 | # | Retirement Condition | Verification Criterion |
 | --- | --- | --- |
@@ -92,8 +96,9 @@ The Rust bootstrap compiler (`Zed₀`) is archived (moved to a preserved `rust-b
 | 2 | **Differential fuzzing** | Structured grammar- and type-directed fuzzing across thousands of generated programs finds zero divergences between `Zed₀` and `stage2`. |
 | 3 | **Zero open compiler defects** | Zero `#bug(m)` failures, zero sanitizer findings under Counting/Checked/Guard-page/8-bit-collision diagnostic builds, and zero known soundness regressions. |
 | 4 | **Performance parity report** | Compile time, peak allocation, and runtime benchmarks on the corpus are measured for `stage2` vs. `Zed₀` (and `1x` vs. `8x` scaling passes `<= 9.0x` target / `< 10.5x` hard ceiling), with any slower benchmark explicitly documented. |
-| 5 | **Partial-evaluation & certificate verification** | Every partial-evaluation theorem, rewrite certificate, and law witness emitted by `stage2` is independently accepted by the sealed proof kernel. |
+| 5 | **Partial-evaluation & certificate verification** | Every partial-evaluation theorem, rewrite certificate, and law witness emitted by `stage2` is independently accepted by the sealed proof kernel under `--replay-only`. |
 | 6 | **Complete `libzed` runtime port** | The memory manager (Perceus RC + arena/region runtime), work-stealing scheduler, DBSP incremental engine, and port/FFI runtime run natively in self-hosted `libzed`. |
+| 7 | **Post-link TCB binary verification & hermeticity** | `Zed₀`'s post-link machine-code verifier audits the emitted TCB-critical functions inside `stage2` (`zed-verify` replayer, `zed-rt` RC / `zed_rt_stack_enter` / FFI FP-state shims, and branch-displacement encoders), and the full bootstrap passes under `PATH=/nonexistent` with pre/post BLAKE3 identity invariance and a clean `scope`/`premises` report. |
 
 ---
 
@@ -109,7 +114,7 @@ In `R9`, backend lowering and native JIT code generation are implemented pass-by
   - Unplaced live intervals reside in a min-heap ordered by start position.
   - Placed intervals per physical register reside in a balanced tree ordered by program position.
   - Live ranges are computed from linear program positions and the loop-nesting tree: each interval spans from definition to last use, extending to loop end whenever a use lies inside a loop enclosing a definition outside that loop, in `O(U log D)` time for `U` uses and loop depth `D`.
-- **Native Zed JIT and Rust removal:** A fast compile-time pass pipeline built on the Zed instruction selector and linear-scan allocator produces relocatable in-memory code images for `zedc run` and runtime `compile`, replacing `zed-clif`. Once every test passes and performance deltas are recorded, `crates/zed-clif/`, Cargo manifests, and all Rust sources leave `main`. A fresh clone on a machine with **no Rust toolchain installed** MUST build `zedc` directly from the latest bootstrap release and pass the complete test and scaling suites.
+- **Patchable `UnitImage`s, Fast Dev Link, and Rust removal:** A fast compile-time pass pipeline built on the Zed instruction selector and linear-scan allocator emits deterministic, format-neutral **`UnitImage`** caches (relocatable atoms, relocations, DWARF fragments, and out-of-hash `CodeLocations`) serving in-process `zedc run`/`zedc test`, parallel **Fast Dev Link** patching onto a prelinked `libzed_rt` host base image (zero external `ld.lld` on the edit loop; `ld.lld --gc-sections --icf=safe` retained for `--opt=speed` releases), and live-session `RunImage` swaps — retiring `zed-clif` ([Codegen and Targets §2.2](../05-compilation-and-runtime/04-codegen-and-targets.md#22-object-emission-patchable-unitimages-fast-dev-link-and-native-linkers)). Once every test passes and performance deltas are recorded, `crates/zed-clif/`, Cargo manifests, and all Rust sources leave `main`. A fresh clone on a machine with **no Rust toolchain installed** MUST build `zedc` directly from the latest bootstrap release and pass the complete test and scaling suites.
 
 ### Single-Binary Static Release Builds
 
@@ -119,15 +124,15 @@ For distribution, a documented release build links the self-hosted compiler unit
 - **glibc Linux targets:** The binary MUST depend exclusively on standard system glibc, `libm`, and the platform dynamic loader — zero Zed shared libraries.
 - **Performance check:** Static LTO release binaries are benchmarked against non-LTO development builds across the corpus and lowering suites and MUST NOT regress on any benchmark.
 
-### Self-Checked Compiler Metatheory
+### Self-Checked Compiler Metatheory and Continuous Lean 4 Audit
 
-Once the compiler and prelude are written entirely in Zed (`R9`), Zed's own verification engine is run over the compiler's own source code and standard prelude to audit how much of Zed's metatheory the language proves about itself:
+Building on the early Lean 4 audit of `zed-verify` (`lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards starting in `R3`/`R6`; see [Contracts and Proofs §5](../04-type-system-and-verification/06-contracts-and-proofs.md#5-sealed-proof-kernel-zed-verify)), once the compiler and prelude are written entirely in Zed (`R9`), Zed's own verification engine is run over the compiler's own source code and standard prelude to audit how much of Zed's metatheory the language proves about itself:
 
 - **Audited theorems:** Keypath uniqueness, progress and preservation, confluence for pure regions, standard law catalog soundness, evaluation-order invariance, canonicalization termination, dependency soundness, domain transfer-rule soundness, and internal `#bug(m)` unreachability.
 - **Checked-in verdict report:** Every theorem and internal invariant receives an explicit machine-verified verdict:
   - **`Proved(grade, cert)`:** Independently accepted by the sealed proof kernel.
-  - **`Gap(reason, lean_statement, lean_metrics)`:** Explicitly records why Zed's tractable checker cannot discharge the property (for example, an alternating quantifier outside the tractable fragment), paired with the corresponding formal statement and proof effort under a pinned Lean version.
-- **Gap closure rule:** Any gap that Lean discharges cheaply while Zed cannot is flagged for targeted checker strengthening; gaps requiring high-degree polynomial or exponential search even in an interactive theorem prover are documented as acceptable boundaries of an `O(n log n)` automated checker. Every CI run re-checks the compiler source against the checked-in report and fails on any unrecorded verdict regression.
+  - **`Gap(reason, lean_statement, lean_metrics)`:** Explicitly records why Zed's tractable checker cannot discharge the property (for example, an alternating quantifier outside the tractable fragment), paired with the corresponding formal statement and proof effort verified under pinned Lean 4 (`--trust=0 -DwarningAsError=true` and `#print axioms`).
+- **Gap closure rule:** Any gap that Lean discharges cheaply while Zed cannot is flagged for targeted checker strengthening; gaps requiring high-degree polynomial or exponential search even in an interactive theorem prover are documented as acceptable boundaries of an `O(n log n)` automated checker. Every CI run re-checks the compiler source against the checked-in report under `--replay-only` and fails on any unrecorded verdict regression.
 
 ---
 

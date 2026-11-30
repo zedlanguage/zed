@@ -213,8 +213,9 @@ Every generated `<prefix>.h` guarantees ABI soundness at compile time and load t
 
 1. **C11 / C++11 compile-time guards:** Verifies `__STDC_VERSION__ >= 201112L` or `__cplusplus`, wraps declarations in `extern "C"`, defines `<PREFIX>_VERSION`, and emits `<PREFIX>_LAYOUT(T, size, align)` and `<PREFIX>_FIELD(T, f, offset)` macros expanding to `_Static_assert` / `static_assert` and `_Alignof` / `alignof` for **every exported struct, enum, and union**.
 2. **Explicit padding fields:** All struct alignment gaps are emitted as explicit `uint8_t _pad0[k]` fields (guaranteed zeroed in returned results, ignored in incoming arguments).
-3. **ABI content-address handshake:** Defines `<PREFIX>_ABI_HASH` (64-char hex BLAKE3 digest of all exported signatures) and exports `const char *<prefix>_abi_hash(void)` so callers can verify header-to-library binary compatibility at startup.
-4. **Canonical C value mappings:**
+3. **ABI content-address handshake and introspection:** Defines `<PREFIX>_ABI_HASH` (64-char hex BLAKE3 digest of all exported signatures) and exports `const char *<prefix>_abi_hash(void)` so callers can verify header-to-library binary compatibility at startup. All anonymous/structural exported record and union types are deduplicated deterministically via a canonical **`TypeNamePlan`** (keyed by structural shape ID), and `zedc abi dump --json` emits the complete machine-readable ABI schema (types, exact byte offsets, padding, symbol names, and `ABI_HASH`) for automated cross-language binding generation and CI checks.
+4. **Sealed Object Boundary and host-path leak auditing:** Every `--c-library` artifact enforces the **Sealed Object Boundary** ([Codegen and Targets §1.4](./04-codegen-and-targets.md#14-standalone--1-mb-executables-and-sealed-object-boundary)): all compiler-owned, runtime (`zed_rt_*`), and compiler-rt symbols are localized to local symbol binding inside a single relocatable object checked against the exact export/import allowlist (`defined == @export("c")`, `undefined == @foreign ∪ fixed_os_abi`), eliminating link-time symbol collisions across host binaries and multiple loaded Zed shared libraries. Cross-target `linkPlan` outputs are statically audited to guarantee zero leaked host filesystem paths (`-L`, rpaths, or sysroot prefixes).
+5. **Canonical C value mappings:**
    - `Utf8String` -> `struct <prefix>_str { size_t len; const char *ptr; }` (always NUL-terminated at `ptr[len]` for C compatibility, while `len` allows embedded `U+0000`; helper `<prefix>_str_of(const char *)` and `<prefix>_str_cmp()`).
    - `[T]` -> `struct { size_t len; const T *items; }` (`items == NULL` iff `len == 0`).
    - `Set(T)` -> strictly ascending array by `<T>_cmp()` (compatible with C `bsearch()`).
@@ -250,3 +251,26 @@ Every generated `<prefix>.h` guarantees ABI soundness at compile time and load t
 | Compile-time layout `_Static_assert`s | **Automatic on every type/field** | Manual | No | C++ header coupling | No |
 | Entry UB validation (`invalidArgument`) | **Automatic** (UTF-8, NULL, tags, order) | Manual `unsafe` checks | Partial | Partial | Runtime exceptions |
 | Caller FP mode save/restore | **Automatic** (`MXCSR`/`FPCR`/`fcsr`) | No | No | No | Platform-dependent |
+
+---
+
+## 10. Cryptographic Native-Bundle Locks and Zero-Preprocessor Target Variants
+
+### 10.1 Cryptographic Native-Bundle Locks and Transitive Loader-Closure Auditing
+
+**Normative:** Linking external native libraries introduces a supply-chain and dynamic-loader trust boundary beyond Zed source digests. Zed hardens native dependencies through three mechanisms:
+
+1. **Transitive loader-closure pins in `zed.pins`:** `zed.pins` supports `native <target> <lib> <blake3>` entries (optional in default mode; **required under `--strict`** for every non-libc `@foreign` shared library) that cryptographically pin both the foreign library itself and its complete transitive dynamic-loader closure (`DT_NEEDED` on ELF, `@rpath`/install-name closure on Mach-O, DLL import closure on PE).
+2. **Embedded binary digest section:** At build and staging time, `zedc` verifies every pinned native library against `zed.pins` and embeds a 32-byte BLAKE3 closure digest inside a read-only `.note.zed.native` (ELF) / `__zedproof` (Mach-O) binary section for runtime and audit inspection.
+3. **Private non-executable staging and atomic publication:** Candidate binaries are assembled inside a private staging directory with non-executable permissions, validated against symbol allowlists, `linkPlan` host-path checks, and native-bundle digests, and atomically renamed into their final executable destination only after every check succeeds.
+
+### 10.2 Zero-`#ifdef` Target-Variant Package Directories
+
+**Normative:** Zed has **no conditional-compilation preprocessor** (`#ifdef` / `#[cfg]`) inside `.zed` source files, so every `.zed` file remains unconditionally parsable, formattable, and checkable regardless of host architecture. Platform-specific FFI adapters and OS capability shims are selected declaratively at the package boundary via `zed.manifest`:
+
+```text
+variants = "x86_64-linux = linux, aarch64-linux = linux, aarch64-macos = macos, wasm32 = wasm;"
+```
+
+1. Each variant directory exposes the identical typed module interface required by the root package; missing or mismatched exports are rejected statically by `zedc check`.
+2. `zed.pins` locks the combined digest `BLAKE3(root_manifest || variant_manifest)`, ensuring cross-target builds remain deterministic and reproducible without source-level conditional syntax.

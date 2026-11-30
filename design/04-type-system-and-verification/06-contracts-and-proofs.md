@@ -128,7 +128,7 @@ Proofs are erased compile-time values of the prelude union `Proof`, checked rule
 
 ```zed
 type Proof = #eval                                               // rung 1 enumeration
-           | #domain                                             // rung 2 domain/algebraic core
+           | #domain(cert: LinearCert)                           // rung 2 domain/algebraic core + Farkas/Chvátal witness
            | #rewrite(rule: LawId, at: Path, bindings: Bindings) // single equational rewrite
            | #chain(steps: [Proof], claims: [Zir])               // transitivity chain
            | #cases(on: Zir, arms: Member -> Proof)              // exhaustive member or bool split
@@ -139,6 +139,8 @@ type Proof = #eval                                               // rung 1 enume
            | #assume(why: Utf8String);                           // rung 9 waiver with reason
 ```
 
+`#domain(cert: LinearCert)` carries the compact 3-opcode Farkas / Gomory–Chvátal linear contradiction witness (`Premise(id)`, `NegatedGoal`, `Combine(w1, ref1, w2, ref2)` with exact positive weights and GCD-divide-and-floor tightening, plus exact congruence witnesses) produced by `zed-domains` ([Chapter 02 §3.3](./02-domains-and-solvers.md#33-sparse-relational-solvers-crateszed-domains-normative)).
+
 ### 4.2 Standard LCF Tactics and Proof by Reflection
 
 Tactics are ordinary compile-time Zed functions returning `Proof` (subject to the algebraic totality and compile-time-stage rules of [Facets §2.2](./04-facets-units-and-security.md#22-core-prelude-structs)):
@@ -147,12 +149,17 @@ Tactics are ordinary compile-time Zed functions returning `Proof` (subject to th
 - Prelude quantifier lemmas: `anyIntro`, `anyElim`, `allElim`, and `allIntro` (`law allIntro(m: _ -> V, p: (V) -> bool where m.map(p) == m.map(v -> true)) = m.all(p)`).
 - **Proof by reflection (`#reflect(sound: LawId)`):** Reifies an obligation into a `Formula` via `::zir`, verifies canonically that `eval(f, env)` equals the obligation body, confirms `sound: decide(f).implies(eval(f, env))` is at proof grade, and evaluates `decide(f) == true` via the kernel evaluator to produce `Proved(#reflect)`.
 
-### 4.3 Proof Pins and Cache Keys
+### 4.3 Canonical `zed.proof` Artifacts, `--replay-only`, and Interface-Pinned Reuse
 
-Certificates discovered by tactics or external tools are stored beside source files as content-addressed **proof pins** (the same pin mechanism used for imports and measured plan parameters). Subsequent builds check pinned certificates directly without re-running search; stale pins are reported and re-searched. Every cached verification verdict is keyed by:
-1. the obligation's canonical normal form hash;
-2. the proof kernel version;
-3. the content addresses of every `@decides` procedure used.
+**Normative:** Proof **search** and proof **checking** are strictly separated across package boundaries:
+
+1. **Canonical `zed.proof` file and `zed.pins` entry:** Non-trivial certificates discovered by tactics, e-graph rewrite search, Farkas/Chvátal linear refutation, or `FPTaylor` error-bound verification are serialized into a deterministic, canonically sorted, BLAKE3-addressed `zed.proof` artifact committed beside `zed.manifest` and pinned independently as `proof <blake3> <pkg>` in `zed.pins`. Subject digests and content-addressed judgment witness blocks are decoupled so untouched obligations survive unrelated edits cleanly. Routine `R1`–`R5` domain checks that discharge instantaneously without search are **never** written to `zed.proof`.
+2. **Mandatory `--replay-only` dependency verification:** Editable workspace units may run proof search explicitly via `zedc proof update` (with `zedc proof check` and `zedc proof inspect` for verification and auditing). Every **imported dependency** — and any workspace build invoked with `--replay-only` (`zedc check --replay-only`, `zedc build --replay-only`, `zedc test --replay-only`) — **MUST** verify strictly via cold-cache `zed-verify` replay with tactic search and e-graph search disabled. A missing, stale, or invalid witness under `--replay-only` is a hard compile error.
+3. **Cache keys and interface-pinned provider reuse:** Every cached verification verdict is keyed by:
+   - the obligation's canonical normal form hash,
+   - the proof kernel version, and
+   - the content addresses of every `@decides` procedure and referenced **interface/theory signature** — **never** the content address of a bound provider implementation. Consequently, swapping a verified provider model (for example, `LinearMap` ↔ `PamMap` implementing the same `OrderedMap` theory) reuses every caller's proofs in `zed.proof` without re-checking callers.
+4. **No hardcoded library predicates:** Library-specific proof predicates and domain theories **MUST NOT** be hardcoded into `zed-check`, `zed-domains`, or `zed-verify`; custom library automation belongs exclusively in user-level Zed via `#reflect` and `@decides`.
 
 ### 4.4 Value Holes and Proof Holes (`?`)
 
@@ -166,13 +173,15 @@ Certificates discovered by tactics or external tools are stored beside source fi
 
 To guarantee that no bug in type inference, domain propagation, or optimization can validate its own unsoundness, the independent proof verifier lives in crate [`zed-verify`](../../crates/zed-verify/src/lib.rs) (Layer 3):
 
-1. **Strict Cargo isolation (normative):** `zed-verify` depends **solely** on Layer 0/1 primitives `zed-hash`, `zed-kernel`, and `zed-zir` — **never** on `zed-check`, `zed-opt`, `zed-stage`, or `zed-codegen`.
+1. **Strict Cargo isolation (normative):** `zed-verify` depends **solely** on Layer 0/1 primitives `zed-hash`, `zed-kernel`, and `zed-zir` — **never** on `zed-domains`, `zed-check`, `zed-opt`, `zed-stage`, or `zed-codegen`.
 2. **Core certificate verification:** `zed-verify` exposes `Grade` (`Assumed < Checked < Proved < Axiom`), `VerifyError` (`InvalidZir`, `InitialHashMismatch`, `FinalHashMismatch`, `BrokenChain`), and `verify_hash_chain(before, after, steps)`, validating structural integrity of both ZIR graphs and verifying every step in a contiguous BLAKE3 content-address certificate chain.
 3. **Full verification responsibilities across `R3`–`R9`:**
+   - **3-opcode Farkas / Gomory–Chvátal linear replay:** Independently replays `LinearCert` contradiction witnesses (`Premise`, `NegatedGoal`, `Combine` with positive exact weights + GCD-divide-and-floor tightening) in `O(|cert|)` with zero dependency on `zed-domains`.
    - **ZIR-to-ZIR optimizer rewrites:** Independently re-checks every e-graph rewrite chain and fusion step emitted by `zed-opt` ([Optimization and Certificates](../05-compilation-and-runtime/03-optimization-and-certs.md)).
-   - **Memory and `@cryptosafe` plans:** Verifies ownership/borrowing/reuse safety invariants and constant-time preservation/wiping obligations.
-   - **User `Proof` terms:** Executes the 10-constructor checking rules of §4.1 and Pratt primality certificates.
-   - **Numerical error-bound certificates (`R6-03`):** Verifies `FPTaylor`/symbolic Taylor first-order error bounds (`jvp`/`vjp` sensitivities + `zed-domains` interval enclosures) for `@approx(...)` and `Fixed(m, n)` auto-integerization ([Numerics and Approximation §4.3](./05-numerics-and-approx.md#43-static-symbolic-taylor-error-verification-zed-verify)), issuing concrete worst-case witness points on refusal.
+   - **Memory and `@cryptosafe` plans:** Verifies ownership/borrowing/restitution/residual-shell/reuse safety invariants and constant-time preservation/wiping obligations.
+   - **User `Proof` terms:** Executes the 10-constructor checking rules of §4.1 and Pratt primality certificates, including `--replay-only` checking of canonical `zed.proof` artifacts.
+   - **Numerical error-bound certificates (`R6-03`):** Verifies `FPTaylor`/symbolic Taylor first-order error bounds (`jvp`/`vjp` sensitivities + interval enclosures) for `@approx(...)` and `Fixed(m, n)` auto-integerization ([Numerics and Approximation §4.3](./05-numerics-and-approx.md#43-static-symbolic-taylor-error-verification-zed-verify)), issuing concrete worst-case witness points on refusal.
+4. **Early Lean 4 Formal Audit (normative):** Beginning in `R3` alongside `zed-verify`'s initial certificate replayer and expanding through `R6`–`R9`, the core replay kernel of `zed-verify` (`verify_hash_chain`, Farkas / Gomory–Chvátal linear replay, the 10-constructor `Proof` rules, and `FPTaylor` interval-bound checks) is formally verified in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or unreviewed axioms. The Lean formalization exports canonical conformance vectors checked directly by `zed-verify`'s test suite.
 
 ---
 

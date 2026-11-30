@@ -28,12 +28,24 @@ Before emitting Cranelift IR, `analyze_module_opts` produces a `ModuleOptPlan` (
 
 AOT objects emit standard **DWARF 5** line-number programs (`.debug_line`), source file tables, and variable/frame descriptions, validated by `inspect_dwarf5_lines` (`DecodedLineEntry`, `DwarfSummary`). Debug builds preserve `zed_debug_task` and `zed_debug_keypath` metadata so native debuggers (`gdb`, `lldb`) inspect logical parallel tasks and keypath provenance.
 
-### 1.4 Standalone `< 1 MB` Executables and Symbol Hygiene
+### 1.4 Standalone `< 1 MB` Executables and Sealed Object Boundary
 
 **Normative:**
 1. The standalone native runtime crate (`zed-rt`) has **zero dependencies** on compiler, type-checker, solver, kernel, or Cranelift crates.
-2. Every AOT build is checked by `check_standalone_elf` against `COMPILER_SYMBOL_DENYLIST` (`find_disallowed_symbols`) to verify that zero compiler or Cranelift symbols leak into the emitted ELF/Mach-O/PE binary.
-3. Minimal standalone Zed executables link to **well under 1 MB** stripped (typically tens to low hundreds of kilobytes).
+2. **Sealed Object Boundary:** Before linking foreign code — for both standalone executables and `--c-library` static/shared archives — the linker pipeline localizes **every** compiler-owned, runtime (`zed_rt_*`), and compiler-rt symbol to local ELF/Mach-O/COFF symbol binding (stronger than `STV_HIDDEN`) inside a single relocatable object verified against an **exact symbol allowlist** (`defined_global == @export("c")`, `undefined_global == @foreign ∪ fixed_os_abi`). This prevents symbol collisions with host C/C++ code or across multiple concurrently loaded Zed shared libraries and guarantees deterministic dead-section stripping (`--gc-sections`).
+3. Every AOT build is additionally checked by `check_standalone_elf` against `COMPILER_SYMBOL_DENYLIST` (`find_disallowed_symbols`) to verify that zero compiler or Cranelift symbols leak into the emitted ELF/Mach-O/PE binary.
+4. Minimal standalone Zed executables link to **well under 1 MB** stripped (typically tens to low hundreds of kilobytes).
+
+### 1.5 Dual-Strategy Lowering (Layout-Polymorphic Fast Path vs. Specialized Speed Path)
+
+**Normative:** To combine sub-100 ms incremental edit-compile-check loops with peak specialized release throughput without code-size explosions across polymorphic libraries:
+
+1. **Two lowering strategies behind one semantics:**
+   - **Specialized path (`OptLevel::Speed`):** Monomorphizes polymorphic ZIR functions and `mix`-staged kernels for full register allocation, inlining, and SIMD/loop fusion.
+   - **Layout-polymorphic witness-table path (`OptLevel::Fast`, `OptLevel::Size`, `zedc test`, `zedc check`, LSP):** Emits one shared machine-code body per polymorphic function parameterized by pointer-sized layout descriptors (`size`, `align`, `ownership_slots`, `drop_fn`, `dup_fn`, `eq_fn`, `cmp_fn`), avoiding `O(instantiations)` codegen blowup during interactive development and code-size-constrained builds.
+2. **One Representation Per Type:** Concrete values keep the **exact same unboxed layout** in both strategies — caller-owned `desc.size` buffers passed by address to layout-polymorphic callees — eliminating boxing/unboxing conversion thunks across specialized/unspecialized call boundaries.
+3. **Sealed Result Rows:** Open failure-atom return unions in positive position remain monomorphic at each concrete call site without layout-descriptor overhead.
+4. **Differential equivalence invariant:** The permanent differential oracle verifies exact bit-for-bit equivalence between unspecialized layout-polymorphic execution and specialized monomorphized execution (`Unspecialized == Specialized`).
 
 ---
 
@@ -47,17 +59,21 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 2. ThinLTO / WHOPR cross-unit importing pulls only the specific pure callees selected for inlining, specialization, or monomorphization by their BLAKE3 `ContentAddress`.
 3. Duplicate monomorphizations across compilation units share the exact same BLAKE3 digest and are compiled to machine code **once**.
 
-### 2.2 Object Emission, Prelinked Runtime, and Native Linker Selection
+### 2.2 Object Emission, Patchable `UnitImage`s, Fast Dev Link, and Native Linkers
 
 1. **Per-unit `.o` caching:** Each ZIR unit lowers to a cached object file keyed by `(unit_zir_hash, target_triple, opt_level, flags)`.
-2. **Prelinked runtime archive (`rt_archive`):** `zed-rt` is compiled once per `(target, profile)` into `libzed_rt.a` (or a relocatable `-r --gc-sections` prelinked object) via `ensure_runtime_archive`, avoiding re-compiling runtime C/Rust code on user builds.
-3. **Linker selection (`LinkerKind`):**
+2. **Patchable `UnitImage`s and Prelinked-Host Fast Dev Link:** The pure-Zed backend caches one deterministic, format-neutral **`UnitImage`** per compiled module (containing relocatable code/data atoms, structured relocations, DWARF fragments, and a separate `CodeLocations` table outside content hashes). One cached `UnitImage` serves three consumers without invoking an external linker:
+   - **In-process execution:** Direct memory mapping for `zedc test`, `zedc run`, and compile-time partial evaluation;
+   - **Fast Dev Link:** Patches only reached module atoms in parallel directly onto a prelinked `libzed_rt` host base image (zero external `ld.lld` invocation on the edit-compile-run loop; `ld.lld --gc-sections --icf=safe` remains used for `--opt=speed` and release builds);
+   - **Live sessions:** Hot-swappable `RunImage` updates for interactive `Continue` and `Replay` sessions ([Tooling and IDE §1.6](../06-tooling-and-architecture/01-tooling-and-ide.md#16-live-programming-sketchbook-and-reactive-documents)).
+3. **Prelinked runtime archive (`rt_archive`):** `zed-rt` is compiled once per `(target, profile)` into `libzed_rt.a` (or a relocatable `-r --gc-sections` prelinked object) via `ensure_runtime_archive`, avoiding re-compiling runtime code on user builds.
+4. **Linker selection (`LinkerKind`):**
    - Automatically selects **`ld.lld`** (`-fuse-ld=lld`) when present on `PATH`, passing `--gc-sections` and `--icf=safe` (identical code folding preserving distinct function-pointer identities where observable).
    - Supports **`mold`** and **GNU `ld`** / system `cc` driver (`LinkerKind::SystemDriver`) as fallbacks.
-4. **Static vs. dynamic linking:**
+5. **Static vs. dynamic linking:**
    - Pure Zed programs (and static FFI dependencies) link into **fully static standalone binaries** (e.g., `musl` on Linux) with zero external shared-library dependencies.
    - Programs linking dynamic system libraries (e.g., `glibc`, Vulkan, SQLite, libcurl) link dynamically with explicit ABI version verification.
-5. **Embedded launcher for isolated foreign libraries:** Executables that declare `isolate: true` on any `@foreign` library embed a small sealed worker launcher binary inside an ELF/Mach-O data section. At runtime, the parent spawns the isolated child via `memfd_create` + `execveat` (falling back to `/proc/self/exe` with an internal dispatch flag where `memfd_create` is disallowed), applying Landlock ABI 1–6 and seccomp anti-ptrace/signal isolation before loading the foreign `.so` (full protocol in [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
+6. **Embedded launcher for isolated foreign libraries:** Executables that declare `isolate: true` on any `@foreign` library embed a small sealed worker launcher binary inside an ELF/Mach-O data section. At runtime, the parent spawns the isolated child via `memfd_create` + `execveat` (falling back to `/proc/self/exe` with an internal dispatch flag where `memfd_create` is disallowed), applying Landlock ABI 1–6 and seccomp anti-ptrace/signal isolation before loading the foreign `.so` (full protocol in [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
 
 ---
 
@@ -118,9 +134,12 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 
 ---
 
-## 5. Target Port-Kind Capability Matrix
+## 5. Target Port-Kind Capability Matrix and `TargetBlocker` Contract
 
-**Normative:** Attempting to use an unsupported port kind on a target (outside a pruned `GuardSelect` branch) is a compile-time error.
+**Normative:** Attempting to use an unsupported port kind, feature, strictness tier, or backend on an explicitly selected target (outside a pruned `GuardSelect` branch) is a hard compile-time error:
+
+1. **No-silent-fallback contract:** An explicit `--target` (such as `--target gpu` or `--target mcu`) or `--backend` (such as `--backend llvm`) **MUST NOT** silently fall back to `#cpu` or an alternate backend when a feature, strictness mode, or external toolchain is unavailable.
+2. **Structured `TargetBlocker` diagnostics:** Pre-emission buildability rejects unsupported requests deterministically across six named pipeline stages — `backend-selection`, `target-selection`, `lower`, `buildability`, `toolchain`, and `emit` — emitting a structured `TargetBlocker { target, backend, stage, unsupported_feature, required_mode }` payload rendered in both plain CLI diagnostics and `zed-diag` Agent JSON ([Diagnostics and Repairs §7](../04-type-system-and-verification/07-diagnostics-and-repairs.md#7-diagnostics-as-first-class-values-and-tooling-integration)).
 
 | Port Kind | `#cpu` | `#wasm` (WASI) | `#gpu` | `#cluster` | `#hdl` | `#c_library` | `#mcu` |
 |---|---|---|---|---|---|---|---|
@@ -164,13 +183,16 @@ Compiler optimization passes can accidentally convert branchless IR back into co
 | **AArch64 (Arm DIT)** | `PSTATE.DIT` (`msr dit, #1` on trampoline entry; restored on exit) | Only instructions in Arm's **FEAT_DIT** data-independent-timing subset (`add`, `sub`, `and`, `orr`, `eor`, `csel`, `mul`, `madd`, `lsl`/`lsr`/`asr`, NEON fixed-latency ops) are permitted. `sdiv`/`udiv` and variable-latency instructions are forbidden. |
 | **Wasm / RISC-V** | Software branchless + `Zkt` (RISC-V data-independent execution latency extension) | Enforces `Zkt` subset on RISC-V where present; bitwise masking on Wasm (no `br_if` on secret operands). |
 
-### 6.4 Post-Codegen Machine-Code Verification
+### 6.4 Post-Codegen and Post-Link Machine-Code Verification
 
-**Normative:** After register allocation and instruction selection, a dedicated post-lowering verifier inspects the emitted machine code of every `@cryptosafe` function and rejects the build if it detects:
-- any conditional branch depending on a `#secret`-tainted register or flag,
-- any memory load/store whose effective address depends on a `#secret`-tainted register,
-- any emitted opcode outside the target's DOIT / DIT / `Zkt` constant-time instruction whitelist, or
-- missing `zed_wipe` + register-scrubbing epilogue on exit from the locked trampoline stack ([01-zir-and-memory.md](./01-zir-and-memory.md)).
+**Normative:** After register allocation, instruction selection, and final linking, a dedicated machine-code verifier inspects emitted binary sections across two mandatory scopes:
+
+1. **`@cryptosafe` functions:** Rejects the build if any `@cryptosafe` function contains:
+   - any conditional branch depending on a `#secret`-tainted register or flag,
+   - any memory load/store whose effective address depends on a `#secret`-tainted register,
+   - any emitted opcode outside the target's DOIT / DIT / `Zkt` constant-time instruction whitelist, or
+   - missing `zed_wipe` + register-scrubbing epilogue on exit from the locked trampoline stack ([01-zir-and-memory.md](./01-zir-and-memory.md)).
+2. **TCB-critical compiler & runtime functions:** Inside self-hosted `zedc` and release runtime binaries, post-link binary inspection additionally audits TCB-critical functions (`zed-verify` certificate replayer, `zed-rt` Perceus RC / `zed_rt_stack_enter` / FFI FP-state save-restore shims, and `pure-zed-be` branch-displacement encoders) for ABI calling-convention compliance, relocation/PLT integrity (zero unexpected dynamic indirections), and stack-guard entry/exit invariants ([Self-Hosting and Bootstrap §2.3](../06-tooling-and-architecture/02-self-hosting-and-bootstrap.md#rust-compiler-retirement-criteria)).
 
 ### 6.5 Taint Enforcement Boundary and Explicit Threat-Model Exclusions
 
