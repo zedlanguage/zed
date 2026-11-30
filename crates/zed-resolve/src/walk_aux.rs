@@ -72,6 +72,16 @@ impl WalkCtx<'_> {
             let _ = self.expr_res.insert(expr_id.0, res);
             return;
         }
+        let candidates = self.env.lookup_ufcs(field);
+        if !candidates.is_empty() {
+            let _ = self.expr_res.insert(
+                expr_id.0,
+                Resolution::Ufcs {
+                    method_name: field,
+                    candidates,
+                },
+            );
+        }
         work.push(Work::Expr(receiver));
     }
 
@@ -316,11 +326,9 @@ impl WalkCtx<'_> {
             return Resolution::UnitQual(unit_id);
         }
         if let Some(ty_def) = self.env.lookup_type(name)
-            && self
-                .env
-                .defs
-                .get(ty_def)
-                .is_some_and(|info| matches!(info.kind, DefKind::Struct))
+            && self.env.defs.get(ty_def).is_some_and(|info| {
+                matches!(info.kind, DefKind::Struct) || self.prelude_struct_defs.contains(&ty_def)
+            })
         {
             return Resolution::Single(ty_def);
         }

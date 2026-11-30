@@ -1,0 +1,124 @@
+// Standard Zed core prelude: identity, constant combinators, ordering,
+// pairs, option, result, and failure-handling helpers.
+
+type Ordering = #lt | #eq | #gt;
+type IntOption = int | #none;
+type BoolOption = bool | #none;
+type StrOption = Utf8String | #none;
+type IntResult = int | #err(Utf8String);
+type StrResult = Utf8String | #err(Utf8String);
+
+struct Pair {
+    first: int,
+    second: int,
+}
+
+identity(x: int) -> int = x;
+identity(x: bool) -> bool = x;
+identity(x: f64) -> f64 = x;
+identity(x: Utf8String) -> Utf8String = x;
+
+always(x: int, _ignored: int) -> int = x;
+always(x: bool, _ignored: bool) -> bool = x;
+always(x: Utf8String, _ignored: Utf8String) -> Utf8String = x;
+
+bool_not(b: bool) -> bool = !b;
+
+compare(a: int, b: int) -> Ordering = if a < b {
+    #lt
+} else if a > b {
+    #gt
+} else {
+    #eq
+};
+
+compare(a: f64, b: f64) -> Ordering = if a < b {
+    #lt
+} else if a > b {
+    #gt
+} else {
+    #eq
+};
+
+is_lt(o: Ordering) -> bool = match o {
+    #lt -> true,
+    #eq -> false,
+    #gt -> false,
+};
+
+is_eq(o: Ordering) -> bool = match o {
+    #lt -> false,
+    #eq -> true,
+    #gt -> false,
+};
+
+is_gt(o: Ordering) -> bool = match o {
+    #lt -> false,
+    #eq -> false,
+    #gt -> true,
+};
+
+flip_ordering(o: Ordering) -> Ordering = match o {
+    #lt -> #gt,
+    #eq -> #eq,
+    #gt -> #lt,
+};
+
+ordering_to_int(o: Ordering) -> int = match o {
+    #lt -> -1,
+    #eq -> 0,
+    #gt -> 1,
+};
+
+swap_pair(p: Pair) -> Pair = Pair(first: p.second, second: p.first);
+
+is_some(v: IntOption) -> bool = match v {
+    #none -> false,
+    _ -> true,
+};
+
+is_none(v: IntOption) -> bool = match v {
+    #none -> true,
+    _ -> false,
+};
+
+unwrap_or(v: IntOption, fallback: int) -> int = v else #none -> fallback;
+unwrap_or(v: BoolOption, fallback: bool) -> bool = v else #none -> fallback;
+unwrap_or(v: StrOption, fallback: Utf8String) -> Utf8String = v else #none -> fallback;
+
+map_option(v: IntOption, f: int -> int) -> IntOption = match v {
+    #none -> #none,
+    x -> f(x),
+};
+
+and_then_option(v: IntOption, f: int -> IntOption) -> IntOption = match v {
+    #none -> #none,
+    x -> f(x),
+};
+
+is_ok(v: IntResult) -> bool = match v {
+    #err(_) -> false,
+    _ -> true,
+};
+
+is_err(v: IntResult) -> bool = match v {
+    #err(_) -> true,
+    _ -> false,
+};
+
+result_or(v: IntResult, fallback: int) -> int = v else #err(_) -> fallback;
+result_or(v: StrResult, fallback: Utf8String) -> Utf8String = v else #err(_) -> fallback;
+
+map_result(v: IntResult, f: int -> int) -> IntResult = match v {
+    #err(msg) -> #err(msg),
+    x -> f(x),
+};
+
+err_message(v: IntResult, default_msg: Utf8String) -> Utf8String = match v {
+    #err(msg) -> msg,
+    _ -> default_msg,
+};
+
+checked_div(a: int, b: int) -> int | #divByZero = a div b;
+div_or(a: int, b: int, fallback: int) -> int = (a div b) else #divByZero -> fallback;
+mod_or(a: int, b: int, fallback: int) -> int = (a mod b) else #divByZero -> fallback;

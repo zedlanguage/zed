@@ -107,6 +107,12 @@ fn build_test_harness(
     let mut idx = 0usize;
 
     for &raw_id in top_decls {
+        if ast
+            .decl_span(raw_id)
+            .is_some_and(|sp| sp.start.as_usize() >= source.len())
+        {
+            continue;
+        }
         let mut id = raw_id;
         while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
             id = *decl;

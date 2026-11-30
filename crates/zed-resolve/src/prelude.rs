@@ -142,13 +142,74 @@ pub const STANDARD_PRELUDE_FUNCS: &[&str] = &[
     "trunc", "show", "print", "int", "f64", "f32",
 ];
 
+/// Sorted canonical list of public export names exposed by the embedded standard prelude.
+///
+/// Verified against the parsed embedded units by unit tests so this fast-path
+/// lookup slice can never drift from `zed/prelude/*.zed`.
+pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
+    "BoolOption",
+    "IntOption",
+    "IntResult",
+    "Ordering",
+    "Pair",
+    "StrOption",
+    "StrResult",
+    "abs_diff",
+    "always",
+    "and_then_option",
+    "bool_not",
+    "checked_div",
+    "clamp",
+    "compare",
+    "cube",
+    "div_or",
+    "err_message",
+    "factorial",
+    "flip_ordering",
+    "gcd",
+    "identity",
+    "in_range",
+    "is_eq",
+    "is_err",
+    "is_even",
+    "is_gt",
+    "is_lt",
+    "is_none",
+    "is_odd",
+    "is_ok",
+    "is_some",
+    "lcm",
+    "lerp",
+    "map_option",
+    "map_result",
+    "midpoint",
+    "mod_or",
+    "ordering_to_int",
+    "pow_int",
+    "result_or",
+    "sat_sub",
+    "sign",
+    "square",
+    "swap_pair",
+    "unwrap_or",
+];
+
+/// Sorted canonical list of public struct names exposed by the embedded standard prelude.
+pub const EMBEDDED_PRELUDE_STRUCT_NAMES: &[&str] = &["Pair"];
+
 /// Configuration specifying which prelude types and functions seed a [`crate::LexicalEnv`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreludeConfig {
-    /// Interned prelude type names.
+    /// Interned compiler built-in prelude type names.
     pub types: Vec<SymId>,
-    /// Interned overloadable prelude function names.
+    /// Interned compiler built-in overloadable prelude function names.
     pub funcs: Vec<SymId>,
+    /// Interned prelude-unit exported type names (Tier 4, shadowed by unit declarations).
+    pub unit_types: Vec<SymId>,
+    /// Interned prelude-unit exported struct names (Tier 4, type + ctor lookup after values).
+    pub unit_structs: Vec<SymId>,
+    /// Interned prelude-unit exported value/function names (Tier 4, shadowed by unit declarations).
+    pub unit_values: Vec<SymId>,
 }
 
 impl PreludeConfig {
@@ -169,7 +230,13 @@ impl PreludeConfig {
             .iter()
             .map(|&name| interner.intern(name))
             .collect();
-        Self { types, funcs }
+        Self {
+            types,
+            funcs,
+            unit_types: Vec::new(),
+            unit_structs: Vec::new(),
+            unit_values: Vec::new(),
+        }
     }
 
     /// Adds a custom prelude type symbol.
@@ -180,5 +247,20 @@ impl PreludeConfig {
     /// Adds a custom overloadable prelude function symbol.
     pub fn add_func(&mut self, name: SymId) {
         self.funcs.push(name);
+    }
+
+    /// Adds a Tier-4 prelude-unit exported type symbol.
+    pub fn add_unit_type(&mut self, name: SymId) {
+        self.unit_types.push(name);
+    }
+
+    /// Adds a Tier-4 prelude-unit exported struct symbol.
+    pub fn add_unit_struct(&mut self, name: SymId) {
+        self.unit_structs.push(name);
+    }
+
+    /// Adds a Tier-4 prelude-unit exported value/function symbol.
+    pub fn add_unit_value(&mut self, name: SymId) {
+        self.unit_values.push(name);
     }
 }

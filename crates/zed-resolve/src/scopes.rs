@@ -427,7 +427,15 @@ impl LexicalEnv {
         self.val_stacks
             .get(name.0)
             .and_then(|s| s.last())
-            .is_some_and(|e| e.scope != ScopeId(0))
+            .is_some_and(|e| {
+                e.scope != ScopeId(0)
+                    && e.defs.iter().any(|&d| {
+                        !matches!(
+                            self.defs.get(d).map(|info| info.kind),
+                            Some(DefKind::Prelude { .. })
+                        )
+                    })
+            })
     }
 
     /// Returns `true` if `name` is bound directly inside the current innermost scope.
@@ -435,6 +443,26 @@ impl LexicalEnv {
     pub fn is_bound_in_current_scope(&self, name: SymId) -> bool {
         let cur = self.current_scope();
         self.val_stacks
+            .get(name.0)
+            .and_then(|s| s.last())
+            .is_some_and(|e| e.scope == cur)
+    }
+
+    /// Returns `true` if `name` is bound as a type directly inside the current innermost scope.
+    #[must_use]
+    pub fn is_type_bound_in_current_scope(&self, name: SymId) -> bool {
+        let cur = self.current_scope();
+        self.ty_stacks
+            .get(name.0)
+            .and_then(|s| s.last())
+            .is_some_and(|e| e.scope == cur)
+    }
+
+    /// Returns `true` if `name` is bound as a unit qualifier directly inside the current scope.
+    #[must_use]
+    pub fn is_unit_bound_in_current_scope(&self, name: SymId) -> bool {
+        let cur = self.current_scope();
+        self.unit_stacks
             .get(name.0)
             .and_then(|s| s.last())
             .is_some_and(|e| e.scope == cur)

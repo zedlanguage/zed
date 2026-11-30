@@ -5,15 +5,15 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 5b (R2-02 Algebraic Unions, Exhaustive Match & Decision-Tree Codegen)
+Current wave: Wave 5c (R2-04 Part 1: Zed Prelude & Direct-Style Contification)
 
 ## Status
 
-### Wave 5b Complete — `R2-02` Sealed, Ready for `R2-04` (`26/59` Macro Goals, `136/280` Module Sub-Nodes Done Across All `59/59` Sub-DAGs)
+### Wave 5c — `R2-04` Part 1 Sealed, Ready for `tail-codegen` (`26/59` Macro Goals, `139/280` Module Sub-Nodes Done Across All `59/59` Sub-DAGs)
 
-- **`R2-02` (`union-narrow`, `exhaust`, `switch-gen`) sealed:** algebraic union narrowing, emptiness-based match exhaustiveness, `PatGuardPlan` runtime soundness, native sorted-field immutable Record heap objects (`1.00x`-byte Perceus reuse), `O(1)` dense Cranelift `br_table` switch codegen (`1.00x` dispatch scaling), `zed-stage` `Decl::Struct`/UFCS wiring, and full 4-way R2 differential parity (`< 1 MB` stripped AOT ELF) — `96.30%–97.80%` coverage (`100%` functions on Part 2), all scaling benchmarks `<= 8.52x`.
-- **Full `59/59` three-level DAG & completion log live:** all 59 macro goals carry fine-grained module sub-DAGs (`280` sub-nodes total), and all 26 completed goals carry timestamped verification entries in `## Completion log`.
-- **Ready next to complete Layer `R2`:** `R2-04` Zed prelude standard library (`prelude-core` -> `prelude-load`) and dominator-based direct-style tail-lambda contification (`contify-zir` -> `tail-codegen`).
+- **`R2-04` Track A (`prelude-core` + `prelude-load`) sealed (`@verifier` PASS):** `zed/prelude/{core,math}.zed`, BLAKE3-hashed compile-time embedding, Tier-4 prelude resolution, manifest overrides, and fixed-point zero-arg UFCS disambiguation — `85` tests passing, `96.96% R / 100.00% F / 98.04% L` across `14` prod files, `18/18` scaling benchmarks `<= 8.80x` (`5.06x–5.71x` on new prelude/UFCS workloads), 4-way oracle green.
+- **`R2-04` Track B (`contify-zir`) sealed (`@verifier-2` PASS):** Fluet-Weeks/Kennedy dominator-based direct-style tail-lambda contification in `crates/zed-zir` reusing `zed-ds::dom` & `zed-ds::scc` — `96.98% R / 100.00% F / 98.06% L` across `10` prod files, `4` new scaling benchmarks `7.44x–7.98x` work / `7.79x–8.05x` bytes, full `validate_module` + `plan_module_rc` + `verify_rc_balance` parity.
+- **Ready next to seal Layer `R2`:** `R2-04/tail-codegen` zero-frame Cranelift tail calls & R2 baseline parity harness (`R2` `4/4` complete -> unlocks Layer `R3`).
 
 ## How to read it
 
@@ -76,7 +76,7 @@ Current wave: Wave 5b (R2-02 Algebraic Unions, Exhaustive Match & Decision-Tree 
 | 11 | R2-01 | Done: R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
 | 11 | R2-03 | Done: R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver`, `crates/zedc` |
 | 12 | R2-02 | Done: R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zed-stage` |
-| 13 | R2-04 | R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-zir`, `crates/zed-codegen` |
+| 13 | R2-04 | R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-resolve`, `crates/zed-driver`, `crates/zed-zir`, `crates/zed-codegen` |
 | 14 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-rt`, `crates/zed-codegen` |
 | 15 | R3-02a | R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-check`, `crates/zed-zir` |
 | 16 | R3-02b | R3 ordered sequences, prefix scans, balanced augmented trees, and 3-region relational joins | L | yes | R3-02a | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen` |
@@ -250,9 +250,9 @@ Current wave: Wave 5b (R2-02 Algebraic Unions, Exhaustive Match & Decision-Tree 
 | R2-03 | unit-loader | Done: Multi-file unit discovery, visibility-checked imports, and acyclic import DAG | none | `crates/zed-resolve/src/cycles.rs`, `crates/zed-driver/src/workspace_loader.rs`, `crates/zed-driver/src/unit_link.rs` |
 | R2-03 | cap-grants | Done: Explicit capability grant checking along the unit import DAG with repair diagnostics | unit-loader | `crates/zed-resolve/src/grants.rs`, `crates/zed-resolve/src/grants_graph.rs`, `crates/zed-resolve/src/manifest.rs`, `crates/zed-driver/src/workspace_diags.rs` |
 | R2-03 | hash-pins | Done: Framed BLAKE3 @hash content addressing and canonical zed.pins lockfile verification | cap-grants | `crates/zed-resolve/src/pins.rs`, `crates/zed-resolve/src/export_hash.rs`, `crates/zed-driver/src/pin_ops.rs`, `crates/zedc/src/pkg_commands.rs` |
-| R2-04 | prelude-core | Core scalar, comparison, ordering, option, and failure-handling prelude library in Zed | none | `zed/prelude/core.zed`, `zed/prelude/math.zed` |
-| R2-04 | prelude-load | Precompiled prelude unit interface embedding and deterministic module linking | prelude-core | `crates/zed-driver/src/prelude.rs`, `crates/zed-resolve/src/prelude_load.rs` |
-| R2-04 | contify-zir | Dominator-based direct-style tail-lambda contification analysis and ZIR rewrite | none | `crates/zed-zir/src/contify.rs` |
+| R2-04 | prelude-core | Done: Core scalar, comparison, ordering, option, and failure-handling prelude library in Zed | none | `zed/prelude/core.zed`, `zed/prelude/math.zed` |
+| R2-04 | prelude-load | Done: Precompiled prelude unit interface embedding and deterministic module linking | prelude-core | `crates/zed-driver/src/prelude.rs`, `crates/zed-resolve/src/prelude_load.rs` |
+| R2-04 | contify-zir | Done: Dominator-based direct-style tail-lambda contification analysis and ZIR rewrite | none | `crates/zed-zir/src/contify.rs` |
 | R2-04 | tail-codegen | Zero-frame tail-call lowering in Cranelift and R2 baseline ZIR snapshot parity harness | prelude-load, contify-zir | `crates/zed-codegen/src/tail_call.rs`, `crates/zed-driver/tests/r2_parity.rs` |
 | R3-01 | pvec | Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
 | R3-01 | pmap-set | Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
@@ -499,4 +499,4 @@ Implemented multi-file units, acyclic import linking, transitive capability gran
 
 ### R2-02 — 2026-11-30T09:03:08Z
 
-Completed algebraic unions, exhaustive set-theoretic `match`, native sorted-field records, and `O(1)` dense `br_table` switch codegen across Parts 1 (`a43e17c7e`: `505` workspace tests, `96.81%` regions / `99.59%` functions / `97.56%` lines, `9` new scaling benchmarks `6.03x–8.19x` with zero `2^k` nested or-pattern blowup) and 2 (`96.30%` regions / `100.00%` functions / `97.80%` lines across `27` touched/new files, **`1.00x` `O(1)` `br_table` switch dispatch**, **`1.00x`-byte Perceus in-place record reuse**, `5.57x–8.52x` compile/record/match scaling, full 4-way `zed-kernel == JIT Pre-PE == JIT Post-PE == AOT ELF < 1 MB` differential parity). Caught and solved during independent audits: dependency-ordered `PatGuardPlan` runtime distinguishability (`E_UNDISCRIMINATED_PAT`), `0.0`/`-0.0`/`NaN` float pattern soundness, `zed-stage` `Decl::Struct`/UFCS wiring, 1-arm multi-key or-pattern UAF on unique heap scrutinees, first-match-wins duplicate-atom `ElseHandle` dispatch, COW self-cycle prevention in unique `record_with_or_reuse`, and iterative `CloseGuard` unwrapping.
+Completed algebraic unions, exhaustive set-theoretic `match`, native sorted-field records, and `O(1)` dense `br_table` switch codegen across Parts 1 (`a43e17c7e`: `505` workspace tests, `96.81%` regions / `99.59%` functions / `97.56%` lines, `9` new scaling benchmarks `6.03x–8.19x` with zero `2^k` nested or-pattern blowup) and 2 (`edd843149`: `525` workspace tests passing, `96.30%` regions / `100.00%` functions / `97.80%` lines across `27` touched/new files, **`1.00x` `O(1)` `br_table` switch dispatch**, **`1.00x`-byte Perceus in-place record reuse**, all workspace scaling `<= 8.77x`, full 4-way `zed-kernel == JIT Pre-PE == JIT Post-PE == AOT ELF < 1 MB` differential parity). Caught and solved during independent audits: dependency-ordered `PatGuardPlan` runtime distinguishability (`E_UNDISCRIMINATED_PAT`), `0.0`/`-0.0`/`NaN` float pattern soundness, `zed-stage` `Decl::Struct`/UFCS wiring, 1-arm multi-key or-pattern UAF on unique heap scrutinees, first-match-wins duplicate-atom `ElseHandle` dispatch, COW self-cycle prevention in unique `record_with_or_reuse`, and iterative `CloseGuard` unwrapping.

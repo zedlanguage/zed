@@ -17,6 +17,17 @@ mod codec_text_lex;
 mod codec_text_ops;
 mod codec_text_parse;
 mod codec_text_parse_nodes;
+/// Dominator-based direct-style tail-lambda contification analysis and RVSDG rewrite.
+pub mod contify;
+mod contify_ctrl;
+mod contify_dispatch;
+mod contify_dom;
+mod contify_flow;
+mod contify_hierarchy;
+mod contify_lower;
+mod contify_plan;
+mod contify_region_ops;
+mod contify_rewrite;
 /// Typed structural validation and codec error enums.
 pub mod error;
 /// Explicit edge facts ([`EdgeFact`], [`ZirType`], [`DomainSummary`], [`AliasClass`], [`Purity`], [`CostHint`]).
@@ -55,6 +66,10 @@ pub use codec_bin::{
     BINARY_FLAGS_FULL, BINARY_MAGIC, BINARY_VERSION, decode_binary, encode_binary,
 };
 pub use codec_text::{TEXT_FORMAT_VERSION, decode_text, encode_text};
+pub use contify::{
+    ContifyDecision, ContifyPlan, ContifySkipReason, ContifyStats, analyze_contification,
+    contify_module, contify_module_in_place,
+};
 pub use error::{CodecError, ZirError};
 pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,

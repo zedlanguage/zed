@@ -29,6 +29,7 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) type_res: DenseMap<u32, Resolution>,
     pub(crate) pat_res: DenseMap<u32, Resolution>,
     pub(crate) decl_defs: DenseMap<u32, DefId>,
+    pub(crate) prelude_struct_defs: zed_hash::FastHashSet<DefId>,
     pub(crate) errors: Vec<ResolveError>,
 }
 

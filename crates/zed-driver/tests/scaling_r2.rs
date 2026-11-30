@@ -13,8 +13,8 @@ use zed_benchkit::{
     BenchError, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
 };
 use zed_driver::{
-    LoadedWorkspace, PackageConfig, link_workspace_to_source, load_workspace_from_file,
-    pin_workspace, splice_inline_hash_pins,
+    CompileConfig, LoadedWorkspace, PackageConfig, compile_source, link_workspace_to_source,
+    load_workspace_from_file, pin_workspace, prepare_source_with_prelude, splice_inline_hash_pins,
 };
 use zed_hash::{Domain, Hasher};
 use zed_intern::Interner;
@@ -205,10 +205,132 @@ fn bench_strict_pin_verification() -> Result<(), BenchError> {
     Ok(())
 }
 
+fn bench_prelude_link_and_compile() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_driver_r2_prelude_prepare_and_compile",
+        16,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 96);
+            for i in 0..n {
+                let _ = writeln!(
+                    src,
+                    "fn_{i}(x: int) -> int = clamp(x + {i}, 0, 100) + gcd(x + 12, 18) + sign(x);"
+                );
+            }
+            let last = n.saturating_sub(1);
+            let _ = writeln!(src, "main() -> int = fn_{last}(7);");
+            src
+        },
+        |src| {
+            let prep = prepare_source_with_prelude(src, true);
+            assert!(prep.prelude_used);
+            let unit = compile_source("scale_prel.zed", src, CompileConfig::default());
+            assert!(unit.is_ok());
+            if let Ok(u) = unit {
+                assert!(!u.has_errors());
+                assert!(u.prelude_used);
+                assert_eq!(u.metrics().max_check_executions, 1);
+                black_box(prep.included_decls);
+            }
+        },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
+fn build_ufcs_linking_workspaces(n: usize) -> (Option<LoadedWorkspace>, Option<LoadedWorkspace>) {
+    let seq = SCALING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root1 = std::env::temp_dir().join(format!(
+        "zed-r2-scale-ufcs-prel-{n}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root1);
+    assert!(fs::create_dir_all(root1.join("custom")).is_ok());
+    assert!(
+        fs::write(
+            root1.join("zed.manifest"),
+            "version = \"0.1.0\";\nprelude = \"custom.prel\";\n",
+        )
+        .is_ok()
+    );
+    assert!(
+        fs::write(
+            root1.join("custom/prel.zed"),
+            "is_big(n: int) -> bool = n > 100;\nwrap_big(n: int) -> { is_big: bool } = { is_big: n > 50 };\n",
+        )
+        .is_ok()
+    );
+    let mut m1 = String::with_capacity(n * 110);
+    for i in 0..n {
+        let _ = writeln!(
+            m1,
+            "f{i}(x: int) -> bool = {{ v = x.wrap_big; (x + {i}).is_big && {{ is_big: true }}.is_big && v.is_big }};"
+        );
+    }
+    let last = n.saturating_sub(1);
+    let _ = writeln!(m1, "main() -> bool = f{last}(200);");
+    let main1 = root1.join("main.zed");
+    assert!(fs::write(&main1, m1).is_ok());
+    let ws1 = load_workspace_from_file(&main1, &PackageConfig::default()).ok();
+    let _ = fs::remove_dir_all(&root1);
+    assert!(ws1.as_ref().is_some_and(|w| !w.has_errors()));
+
+    let root2 = std::env::temp_dir().join(format!(
+        "zed-r2-scale-ufcs-shadow-{n}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root2);
+    assert!(fs::create_dir_all(&root2).is_ok());
+    assert!(fs::write(root2.join("zed.manifest"), "version = \"0.1.0\";\n").is_ok());
+    let mut h2 = String::with_capacity(n * 80);
+    for i in 0..n {
+        let _ = writeln!(
+            h2,
+            "h{i}(x: int) -> bool = (x + {i}).is_even && {{ is_even: true }}.is_even;"
+        );
+    }
+    assert!(fs::write(root2.join("helper.zed"), h2).is_ok());
+    let main2 = root2.join("main.zed");
+    assert!(
+        fs::write(
+            &main2,
+            format!("import helper.{{h{last}}};\nis_even = true;\nmain() -> bool = is_even && h{last}(42);\n")
+        )
+        .is_ok()
+    );
+    let ws2 = load_workspace_from_file(&main2, &PackageConfig::default()).ok();
+    let _ = fs::remove_dir_all(&root2);
+    assert!(ws2.as_ref().is_some_and(|w| !w.has_errors()));
+    (ws1, ws2)
+}
+
+fn bench_multi_unit_zero_arg_ufcs_linking() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_driver_r2_multi_unit_zero_arg_ufcs",
+        32,
+        3,
+        build_ufcs_linking_workspaces,
+        |(ws1, ws2)| {
+            if let (Some(w1), Some(w2)) = (ws1, ws2) {
+                let l1 = link_workspace_to_source(w1);
+                let l2 = link_workspace_to_source(w2);
+                assert!(l1.contains(".__zed_u") && l1.contains(".is_big"));
+                assert!(l2.contains(".__zed_prel_is_even") && l2.contains(".is_even"));
+                black_box((l1.len(), l2.len()));
+            }
+        },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
 #[test]
 fn zed_driver_r2_scaling_suite() -> Result<(), BenchError> {
     bench_splice_inline_hash_pins()?;
     bench_link_workspace_to_source()?;
     bench_strict_pin_verification()?;
+    bench_prelude_link_and_compile()?;
+    bench_multi_unit_zero_arg_ufcs_linking()?;
     Ok(())
 }

@@ -13,7 +13,7 @@ use zed_resolve::{
     GrantPolicy, PackageManifest, PinMismatch, PreludeConfig, ResolvedWorkspace, UnitGrantInput,
     UnitGraph, UnitId, WorkspaceUnitInput, canonical_import_cycles, check_package_grants,
     compute_unit_export_address, extract_all_imports_from_ast, extract_imports_from_ast,
-    resolve_workspace,
+    load_embedded_prelude, resolve_workspace_with_prelude,
 };
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
@@ -162,8 +162,8 @@ pub fn load_workspace_from_file(
     let entry_path = compute_entry_unit_path(st.package_root.as_deref(), &abs_entry);
     let entry_unit = register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?;
     let mut queue = VecDeque::from([(entry_path, false)]);
-    enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
-    let missing_count = discover_transitive_units(&mut st, &mut queue)?;
+    let missing_prelude = enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
+    let missing_count = missing_prelude + discover_transitive_units(&mut st, &mut queue)?;
     let cycle_graph = populate_import_graphs(&mut st);
 
     let cycles = canonical_import_cycles(&cycle_graph, &st.interner);
@@ -257,20 +257,33 @@ fn enqueue_manifest_prelude(
     manifest: Option<&PackageManifest>,
     st: &mut LoaderState,
     queue: &mut VecDeque<(Vec<String>, bool)>,
-) -> Result<(), DriverError> {
+) -> Result<usize, DriverError> {
     let Some(root) = st.package_root.clone() else {
-        return Ok(());
+        return Ok(0);
     };
     let Some(prelude_segs) = manifest.and_then(|m| m.prelude.as_ref()) else {
-        return Ok(());
+        return Ok(0);
     };
     let p_file = resolve_unit_file(&root, prelude_segs);
     let p_dotted = prelude_segs.join(".");
-    if p_file.is_file() && !st.loaded_by_dotted.contains_key(&p_dotted) {
+    if !p_file.is_file() {
+        let span = manifest
+            .and_then(|m| m.key_spans.get("prelude").copied())
+            .unwrap_or_else(Span::synthetic);
+        let avail = discover_all_zed_units(&root);
+        st.diagnostics.push(missing_unit_file_doc(
+            &p_dotted,
+            &p_file.display().to_string(),
+            span,
+            &avail,
+        ));
+        return Ok(1);
+    }
+    if !st.loaded_by_dotted.contains_key(&p_dotted) {
         let _ = register_and_load_unit(prelude_segs, &p_file, true, st)?;
         queue.push_back((prelude_segs.clone(), true));
     }
-    Ok(())
+    Ok(0)
 }
 
 fn discover_transitive_units(
@@ -326,6 +339,21 @@ fn discover_transitive_units(
     Ok(missing_reported.len())
 }
 
+fn select_workspace_prelude(
+    manifest: Option<&PackageManifest>,
+    st: &mut LoaderState,
+) -> (PreludeConfig, Vec<UnitId>) {
+    let manifest_prelude_uid = manifest
+        .and_then(|m| m.prelude.as_ref())
+        .and_then(|segs| st.loaded_by_dotted.get(&segs.join(".")).copied());
+    if let Some(pid) = manifest_prelude_uid {
+        (PreludeConfig::standard(&mut st.interner), vec![pid])
+    } else {
+        let embedded = load_embedded_prelude(&mut st.interner, 0);
+        (embedded.to_prelude_config(&mut st.interner), Vec::new())
+    }
+}
+
 fn resolve_and_check_grants(
     entry_unit: UnitId,
     manifest: Option<&PackageManifest>,
@@ -335,7 +363,7 @@ fn resolve_and_check_grants(
     cycle_graph: &UnitGraph,
     st: &mut LoaderState,
 ) -> (Option<ResolvedWorkspace>, Vec<UnitId>) {
-    let prelude = PreludeConfig::standard(&mut st.interner);
+    let (prelude, prelude_units) = select_workspace_prelude(manifest, st);
     let inputs: Vec<WorkspaceUnitInput<'_>> = st
         .units
         .iter()
@@ -345,7 +373,13 @@ fn resolve_and_check_grants(
             top_decls: &u.parsed.top_decls,
         })
         .collect();
-    let ws_res = resolve_workspace(&mut st.graph, &inputs, &st.interner, &prelude);
+    let ws_res = resolve_workspace_with_prelude(
+        &mut st.graph,
+        &inputs,
+        &st.interner,
+        &prelude,
+        &prelude_units,
+    );
     let compile_order = ws_res.compile_order.clone();
     for doc in resolve_errors_to_docs(&ws_res.errors, &st.interner) {
         st.diagnostics.push(doc);

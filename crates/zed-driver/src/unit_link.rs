@@ -7,23 +7,23 @@
 //! compiles through the interleaved `Check <-> PE` pipeline to Cranelift JIT
 //! or standalone native AOT ELF executables.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use zed_diag::DiagBag;
-use zed_intern::Interner;
-use zed_resolve::{
-    DefId, DefKind, Resolution, ResolvedWorkspace, UnitId, UnitResolution, Visibility,
-    extract_all_imports_from_ast,
-};
+use zed_resolve::{Resolution, UnitResolution, extract_all_imports_from_ast};
 use zed_rt::RtPortHost;
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Pat, PatId, Type, TypeId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Pat, PatId, Type, TypeId};
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput, build_aot,
     compile_source, run_jit,
+};
+use crate::unit_link_ufcs::{
+    FieldUfcsCandidate, LinkCtx, UnitDraftSpec, build_mangle_table, collect_unary_mangled_defs,
+    decl_header_parts, find_member_ident_span, resolution_has_unary_def,
+    resolve_field_ufcs_rewrites, resolve_mangled_target,
 };
 use crate::workspace_fs::{
     apply_non_overlapping_edits, find_ident_offset, push_valid_edit, source_has_imports,
@@ -101,6 +101,7 @@ pub fn compile_workspace_file(
             &source,
             CompileConfig {
                 stage_limits: config.stage_limits,
+                use_prelude: true,
             },
         )?;
         let diagnostics = unit.diagnostics.clone();
@@ -124,11 +125,17 @@ pub fn compile_workspace_file(
     }
 
     let linked = link_workspace_to_source(&ws);
+    let use_embedded_prelude = ws
+        .manifest
+        .as_ref()
+        .and_then(|m| m.prelude.as_ref())
+        .is_none();
     let unit = compile_source(
         &entry_file.display().to_string(),
         &linked,
         CompileConfig {
             stage_limits: config.stage_limits,
+            use_prelude: use_embedded_prelude,
         },
     )?;
     let diagnostics = unit.diagnostics.clone();
@@ -175,61 +182,64 @@ pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
     };
 
     let mangled = build_mangle_table(ws.entry_unit, resolved, &ws.interner);
-    let mut out = String::new();
+    let unary_mangled = collect_unary_mangled_defs(&ws.units, resolved, &mangled, &ws.interner);
+    let ctx = LinkCtx {
+        resolved,
+        mangled: &mangled,
+        unary_mangled: &unary_mangled,
+        interner: &ws.interner,
+    };
+    let mut drafts: Vec<UnitDraftSpec<'_>> = Vec::with_capacity(ws.compile_order.len());
+    let mut field_cands: Vec<FieldUfcsCandidate> = Vec::new();
     for &uid in &ws.compile_order {
         if let (Some(unit), Some(unit_res)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
-            let rewritten = rewrite_unit_source(
+            let draft_idx = drafts.len();
+            let base_edits = collect_unit_edits(
                 unit,
                 uid == ws.entry_unit,
                 unit_res,
-                resolved,
-                &mangled,
-                &ws.interner,
+                &ctx,
+                draft_idx,
+                &mut field_cands,
             );
-            let trimmed = rewritten.trim();
-            if !trimmed.is_empty() {
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(trimmed);
+            drafts.push(UnitDraftSpec {
+                source: &unit.source,
+                base_edits,
+            });
+        }
+    }
+    if !field_cands.is_empty() {
+        let use_embedded_prelude = ws
+            .manifest
+            .as_ref()
+            .and_then(|m| m.prelude.as_ref())
+            .is_none();
+        return resolve_field_ufcs_rewrites(&drafts, &field_cands, use_embedded_prelude);
+    }
+
+    let mut out = String::new();
+    for draft in drafts {
+        let rewritten = apply_non_overlapping_edits(draft.source, draft.base_edits);
+        let trimmed = rewritten.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
             }
+            out.push_str(trimmed);
         }
     }
     out.push('\n');
     out
 }
 
-fn build_mangle_table(
-    entry_unit: UnitId,
-    resolved: &ResolvedWorkspace,
-    interner: &Interner,
-) -> BTreeMap<DefId, String> {
-    let mut table = BTreeMap::new();
-    for (def_id, info) in resolved.defs.iter_enumerated() {
-        if !info.is_top || info.unit == entry_unit || matches!(info.kind, DefKind::Method { .. }) {
-            continue;
-        }
-        let raw_name = interner.resolve_or_empty(info.name);
-        let vis_tag = match info.visibility {
-            Visibility::Public => "",
-            Visibility::Local => "loc_",
-        };
-        table.insert(
-            def_id,
-            format!("__zed_u{}_{vis_tag}{raw_name}", info.unit.0),
-        );
-    }
-    table
-}
-
-fn rewrite_unit_source(
+fn collect_unit_edits(
     unit: &LoadedUnit,
     is_entry: bool,
     unit_res: &UnitResolution,
-    resolved: &ResolvedWorkspace,
-    mangled: &BTreeMap<DefId, String>,
-    interner: &Interner,
-) -> String {
+    ctx: &LinkCtx<'_>,
+    draft_idx: usize,
+    field_cands: &mut Vec<FieldUfcsCandidate>,
+) -> Vec<(usize, usize, String)> {
     let source = &unit.source;
     let arena = &unit.parsed.arena;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -245,26 +255,30 @@ fn rewrite_unit_source(
     }
     if !is_entry {
         for &raw_id in &unit.parsed.top_decls {
-            collect_decl_rename_edit(
-                raw_id, source, arena, unit_res, mangled, interner, &mut edits,
-            );
+            collect_decl_rename_edit(raw_id, source, arena, unit_res, ctx, &mut edits);
         }
     }
     collect_expr_edits(
-        source, arena, unit_res, resolved, mangled, interner, &mut edits,
+        source,
+        arena,
+        unit_res,
+        ctx,
+        draft_idx,
+        &mut edits,
+        field_cands,
     );
-    collect_type_and_pat_edits(source, arena, unit_res, resolved, mangled, &mut edits);
-    apply_non_overlapping_edits(source, edits)
+    collect_type_and_pat_edits(source, arena, unit_res, ctx, &mut edits);
+    edits
 }
 
 fn collect_expr_edits(
     source: &str,
     arena: &AstArena,
     unit_res: &UnitResolution,
-    resolved: &ResolvedWorkspace,
-    mangled: &BTreeMap<DefId, String>,
-    interner: &Interner,
+    ctx: &LinkCtx<'_>,
+    draft_idx: usize,
     edits: &mut Vec<(usize, usize, String)>,
+    field_cands: &mut Vec<FieldUfcsCandidate>,
 ) {
     for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
         let eid = ExprId(raw);
@@ -274,24 +288,37 @@ fn collect_expr_edits(
         let (s, e) = (span.start.as_usize(), span.end.as_usize());
         match arena.expr(eid) {
             Some(Expr::Name(_)) => {
-                if let Some(target) = resolve_mangled_target(res, resolved, mangled) {
+                if let Some(target) = resolve_mangled_target(res, ctx.resolved, ctx.mangled) {
                     push_valid_edit(source, s, e, target, edits);
                 }
             }
-            Some(Expr::Field { receiver, .. })
+            Some(Expr::Field { receiver, field }) => {
+                let Some(target) = resolve_mangled_target(res, ctx.resolved, ctx.mangled) else {
+                    continue;
+                };
                 if matches!(
                     unit_res.expr_resolution(*receiver),
                     Some(Resolution::UnitQual(_))
-                ) =>
-            {
-                if let Some(target) = resolve_mangled_target(res, resolved, mangled) {
+                ) {
                     push_valid_edit(source, s, e, target, edits);
+                } else if resolution_has_unary_def(res, ctx.unary_mangled)
+                    && let Some((start, end)) =
+                        find_member_ident_span(source, arena, *receiver, e, *field, ctx.interner)
+                {
+                    field_cands.push(FieldUfcsCandidate {
+                        unit_idx: draft_idx,
+                        expr_end: e,
+                        ident_start: start,
+                        ident_end: end,
+                        orig: ctx.interner.resolve_or_empty(*field).to_owned(),
+                        target,
+                    });
                 }
             }
             Some(Expr::MethodCall {
                 receiver, method, ..
             }) => {
-                let Some(target) = resolve_mangled_target(res, resolved, mangled) else {
+                let Some(target) = resolve_mangled_target(res, ctx.resolved, ctx.mangled) else {
                     continue;
                 };
                 if matches!(
@@ -301,23 +328,18 @@ fn collect_expr_edits(
                     if let Some(paren_rel) = source.get(s..e).and_then(|sl| sl.find('(')) {
                         push_valid_edit(source, s, s + paren_rel, target, edits);
                     }
-                } else if let Some(r_span) = arena.expr_span(*receiver)
-                    && let Some(tail) = source.get(r_span.end.as_usize()..e)
-                    && let Some(dot_rel) = tail.find('.')
+                } else if let Some((start, end)) =
+                    find_member_ident_span(source, arena, *receiver, e, *method, ctx.interner)
                 {
-                    let orig = interner.resolve_or_empty(*method);
-                    if let Some(ident_rel) = find_ident_offset(&tail[dot_rel + 1..], orig) {
-                        let start = r_span.end.as_usize() + dot_rel + 1 + ident_rel;
-                        push_valid_edit(source, start, start + orig.len(), target, edits);
-                    }
+                    push_valid_edit(source, start, end, target, edits);
                 }
             }
             Some(Expr::InfixCall { op, lhs, rhs }) => {
-                if let Some(target) = resolve_mangled_target(res, resolved, mangled)
+                if let Some(target) = resolve_mangled_target(res, ctx.resolved, ctx.mangled)
                     && let (Some(ls), Some(rs)) = (arena.expr_span(*lhs), arena.expr_span(*rhs))
                     && let Some(mid) = source.get(ls.end.as_usize()..rs.start.as_usize())
                 {
-                    let orig = interner.resolve_or_empty(*op);
+                    let orig = ctx.interner.resolve_or_empty(*op);
                     if let Some(ident_rel) = find_ident_offset(mid, orig) {
                         let start = ls.end.as_usize() + ident_rel;
                         push_valid_edit(source, start, start + orig.len(), target, edits);
@@ -333,8 +355,7 @@ fn collect_type_and_pat_edits(
     source: &str,
     arena: &AstArena,
     unit_res: &UnitResolution,
-    resolved: &ResolvedWorkspace,
-    mangled: &BTreeMap<DefId, String>,
+    ctx: &LinkCtx<'_>,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     for raw in 0..u32::try_from(arena.type_count()).unwrap_or(u32::MAX) {
@@ -342,7 +363,7 @@ fn collect_type_and_pat_edits(
         let (Some(target), Some(span)) = (
             unit_res
                 .type_resolution(tid)
-                .and_then(|r| resolve_mangled_target(r, resolved, mangled)),
+                .and_then(|r| resolve_mangled_target(r, ctx.resolved, ctx.mangled)),
             arena.type_span(tid),
         ) else {
             continue;
@@ -361,7 +382,7 @@ fn collect_type_and_pat_edits(
         if matches!(arena.pat(pid), Some(Pat::Ctor { .. }))
             && let Some(target) = unit_res
                 .pat_resolution(pid)
-                .and_then(|r| resolve_mangled_target(r, resolved, mangled))
+                .and_then(|r| resolve_mangled_target(r, ctx.resolved, ctx.mangled))
             && let Some(span) = arena.pat_span(pid)
         {
             let (s, e) = (span.start.as_usize(), span.end.as_usize());
@@ -377,8 +398,7 @@ fn collect_decl_rename_edit(
     source: &str,
     arena: &AstArena,
     unit_res: &UnitResolution,
-    mangled: &BTreeMap<DefId, String>,
-    interner: &Interner,
+    ctx: &LinkCtx<'_>,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     let mut inner = raw_id;
@@ -388,13 +408,13 @@ fn collect_decl_rename_edit(
     let Some(new_name) = unit_res
         .decl_def(inner)
         .or_else(|| unit_res.decl_def(raw_id))
-        .and_then(|def_id| mangled.get(&def_id))
+        .and_then(|def_id| ctx.mangled.get(&def_id))
     else {
         return;
     };
     if let (Some(span), Some((kw_prefix, orig_name))) = (
         arena.decl_span(inner),
-        decl_header_parts(arena, inner, interner),
+        decl_header_parts(arena, inner, ctx.interner),
     ) && let Some(slice) = source.get(span.start.as_usize()..span.end.as_usize())
         && let Some(pos) = find_ident_offset(slice, &orig_name)
     {
@@ -406,53 +426,6 @@ fn collect_decl_rename_edit(
             format!("{kw_prefix}{new_name}"),
             edits,
         );
-    }
-}
-
-fn decl_header_parts(
-    arena: &AstArena,
-    id: DeclId,
-    interner: &Interner,
-) -> Option<(&'static str, String)> {
-    match arena.decl(id)? {
-        Decl::Function { name, .. } | Decl::Signature { name, .. } => {
-            Some(("", interner.resolve_or_empty(*name).to_owned()))
-        }
-        Decl::Bind { targets, .. } => match targets.first()? {
-            BindTarget::Name(sym) => Some(("", interner.resolve_or_empty(*sym).to_owned())),
-            BindTarget::Wild => None,
-        },
-        Decl::Struct { name, .. } => Some(("struct ", interner.resolve_or_empty(*name).to_owned())),
-        Decl::TypeAlias { name, .. } => {
-            Some(("type ", interner.resolve_or_empty(*name).to_owned()))
-        }
-        _ => None,
-    }
-}
-
-fn resolve_mangled_target(
-    res: &Resolution,
-    resolved: &ResolvedWorkspace,
-    mangled: &BTreeMap<DefId, String>,
-) -> Option<String> {
-    match res {
-        Resolution::Single(def_id) => mangled.get(def_id).cloned(),
-        Resolution::Overload(set_id) => {
-            let set = resolved.overloads.get(*set_id)?;
-            let first = mangled.get(set.candidates.first()?)?;
-            set.candidates
-                .iter()
-                .all(|d| mangled.get(d) == Some(first))
-                .then(|| first.clone())
-        }
-        Resolution::Ufcs { candidates, .. } => {
-            let first = mangled.get(candidates.first()?)?;
-            candidates
-                .iter()
-                .all(|d| mangled.get(d) == Some(first))
-                .then(|| first.clone())
-        }
-        Resolution::UnitQual(_) | Resolution::Error => None,
     }
 }
 

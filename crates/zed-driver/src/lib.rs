@@ -12,9 +12,12 @@ pub mod oracle;
 pub mod pin_ops;
 pub mod pin_workflow;
 pub mod pipeline;
+pub mod prelude;
+mod prelude_scan;
 mod replay_host;
 pub mod test_runner;
 pub mod unit_link;
+mod unit_link_ufcs;
 pub mod value_codec;
 pub mod workspace_diags;
 mod workspace_fs;
@@ -50,6 +53,10 @@ pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
     RunOutput, build_aot, compile_source, emit_aot_object, format_source, link_aot_object,
     replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
+};
+pub use prelude::{
+    PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, embedded_prelude_exports, embedded_prelude_hash,
+    might_reference_embedded_prelude, prepare_source_with_prelude,
 };
 pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_source};
 pub use unit_link::{

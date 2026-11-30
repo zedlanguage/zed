@@ -14,6 +14,9 @@ use crate::model::{
     ScopeKind, UnitId,
 };
 use crate::prelude::PreludeConfig;
+use crate::prelude_load::{
+    UnitPreludeSource, bind_unit_prelude_tier, collect_prelude_reach, order_prelude_first,
+};
 use crate::scopes::LexicalEnv;
 use crate::units::{ImportSpec, UnitExports, UnitGraph};
 use crate::walk::WalkCtx;
@@ -219,8 +222,18 @@ pub fn resolve_unit_with_graph(
             || extract_imports_from_ast(arena, top_decls),
             |u| u.imports.clone(),
         );
-    let mut unit_res =
-        resolve_single_in_env(unit, arena, top_decls, &imports, interner, units, &mut env);
+    let mut unit_res = resolve_single_in_env(
+        WorkspaceUnitInput {
+            unit,
+            arena,
+            top_decls,
+        },
+        &imports,
+        interner,
+        units,
+        UnitPreludeSource::Config(prelude),
+        &mut env,
+    );
     unit_res.errors.sort_by_key(ResolveError::sort_key);
     ResolvedUnit {
         unit,
@@ -245,26 +258,31 @@ pub fn resolve_workspace(
     interner: &StringInterner,
     prelude: &PreludeConfig,
 ) -> ResolvedWorkspace {
-    let mut input_map: DenseMap<UnitId, WorkspaceUnitInput<'_>> =
-        DenseMap::with_capacity(inputs.len());
-    for &inp in inputs {
-        let _ = input_map.insert(inp.unit, inp);
-        if graph
-            .unit(inp.unit)
-            .is_some_and(|info| info.imports.is_empty())
-        {
-            for spec in extract_imports_from_ast(inp.arena, inp.top_decls) {
-                graph.add_import(inp.unit, spec);
-            }
-        }
-    }
+    resolve_workspace_with_prelude(graph, inputs, interner, prelude, &[])
+}
 
+/// Resolves an entire multi-unit workspace in topological dependency order,
+/// injecting public exports from `prelude_units` (or `prelude.unit_*` when
+/// `prelude_units` is empty) at Tier 4 for every non-prelude unit.
+///
+/// Prelude units and any units they transitively import see only compiler
+/// built-ins (`prelude.types` / `prelude.funcs`) so preludes can never close
+/// an import cycle.
+#[must_use]
+pub fn resolve_workspace_with_prelude(
+    graph: &mut UnitGraph,
+    inputs: &[WorkspaceUnitInput<'_>],
+    interner: &StringInterner,
+    prelude: &PreludeConfig,
+    prelude_units: &[UnitId],
+) -> ResolvedWorkspace {
+    let input_map = register_workspace_inputs(graph, inputs);
     let mut env = LexicalEnv::with_prelude(prelude);
     let mut resolved_units = DenseMap::with_capacity(graph.len());
     let mut all_errors = Vec::new();
 
     let topo_graph = build_workspace_topo_graph(graph, &input_map);
-    let compile_order = match topo_graph.topo_order() {
+    let raw_order = match topo_graph.topo_order() {
         Ok(order) => order,
         Err(errs) => {
             all_errors.extend(errs);
@@ -279,6 +297,9 @@ pub fn resolve_workspace(
         }
     };
 
+    let prelude_reach = collect_prelude_reach(&topo_graph, prelude_units);
+    let compile_order = order_prelude_first(&raw_order, &prelude_reach);
+
     for &unit_id in &compile_order {
         let Some(&inp) = input_map.get(unit_id) else {
             continue;
@@ -286,15 +307,14 @@ pub fn resolve_workspace(
         let imports = graph
             .unit(unit_id)
             .map_or_else(Vec::new, |u| u.imports.clone());
-        let unit_res = resolve_single_in_env(
-            unit_id,
-            inp.arena,
-            inp.top_decls,
-            &imports,
-            interner,
-            graph,
-            &mut env,
-        );
+        let prelude_src = if prelude_reach.contains(&unit_id) {
+            UnitPreludeSource::None
+        } else if !prelude_units.is_empty() {
+            UnitPreludeSource::Units(prelude_units)
+        } else {
+            UnitPreludeSource::Config(prelude)
+        };
+        let unit_res = resolve_single_in_env(inp, &imports, interner, graph, prelude_src, &mut env);
         if let Some(info) = graph.unit_mut(unit_id) {
             info.exports = unit_res.exports.clone();
         }
@@ -311,6 +331,26 @@ pub fn resolve_workspace(
         units: resolved_units,
         errors: all_errors,
     }
+}
+
+fn register_workspace_inputs<'a>(
+    graph: &mut UnitGraph,
+    inputs: &[WorkspaceUnitInput<'a>],
+) -> DenseMap<UnitId, WorkspaceUnitInput<'a>> {
+    let mut input_map: DenseMap<UnitId, WorkspaceUnitInput<'a>> =
+        DenseMap::with_capacity(inputs.len());
+    for &inp in inputs {
+        let _ = input_map.insert(inp.unit, inp);
+        if graph
+            .unit(inp.unit)
+            .is_some_and(|info| info.imports.is_empty())
+        {
+            for spec in extract_imports_from_ast(inp.arena, inp.top_decls) {
+                graph.add_import(inp.unit, spec);
+            }
+        }
+    }
+    input_map
 }
 
 fn build_workspace_topo_graph(
@@ -343,32 +383,33 @@ fn build_workspace_topo_graph(
 }
 
 fn resolve_single_in_env(
-    unit: UnitId,
-    arena: &AstArena,
-    top_decls: &[DeclId],
+    input: WorkspaceUnitInput<'_>,
     imports: &[ImportSpec],
     interner: &StringInterner,
     units: &UnitGraph,
+    prelude_src: UnitPreludeSource<'_>,
     env: &mut LexicalEnv,
 ) -> UnitResolution {
-    let root_scope = env.enter_scope(ScopeKind::Unit, unit, Span::synthetic());
+    let root_scope = env.enter_scope(ScopeKind::Unit, input.unit, Span::synthetic());
     let mut exports = UnitExports::new();
     let mut ctx = WalkCtx {
-        arena,
+        arena: input.arena,
         interner,
         units,
-        unit,
+        unit: input.unit,
         env,
-        expr_res: DenseMap::with_capacity(arena.expr_count()),
-        type_res: DenseMap::with_capacity(arena.type_count()),
-        pat_res: DenseMap::with_capacity(arena.pat_count()),
-        decl_defs: DenseMap::with_capacity(arena.decl_count()),
+        expr_res: DenseMap::with_capacity(input.arena.expr_count()),
+        type_res: DenseMap::with_capacity(input.arena.type_count()),
+        pat_res: DenseMap::with_capacity(input.arena.pat_count()),
+        decl_defs: DenseMap::with_capacity(input.arena.decl_count()),
+        prelude_struct_defs: zed_hash::FastHashSet::default(),
         errors: Vec::new(),
     };
 
-    collect_top_decls(&mut ctx, top_decls, &mut exports);
+    collect_top_decls(&mut ctx, input.top_decls, &mut exports);
     bind_unit_imports(&mut ctx, imports);
-    ctx.resolve_top_decls(top_decls);
+    bind_unit_prelude_tier(&mut ctx, prelude_src);
+    ctx.resolve_top_decls(input.top_decls);
     ctx.env.exit_scope();
     ctx.errors.sort_by_key(ResolveError::sort_key);
 

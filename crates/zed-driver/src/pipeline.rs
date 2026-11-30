@@ -27,15 +27,27 @@ use zed_zir::{ModuleRcPlan, ZirModule};
 use crate::diag_bridge::{
     DiagFormat, collect_unit_diagnostics, render_diagnostics, syntax_errors_to_docs,
 };
+use crate::prelude::prepare_source_with_prelude;
 use crate::replay_host::{DroppingRecorder, DroppingReplayer};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
 /// Configuration for [`compile_source`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CompileConfig {
     /// Staging work and memory bounds (`W = 10^8`, `M = 64 MiB` by default).
     pub stage_limits: StageLimits,
+    /// Automatically links referenced exports from the embedded standard prelude (`true` by default).
+    pub use_prelude: bool,
+}
+
+impl Default for CompileConfig {
+    fn default() -> Self {
+        Self {
+            stage_limits: StageLimits::default(),
+            use_prelude: true,
+        }
+    }
 }
 
 /// Complete immutable output of compiling one Zed unit through the interleaved
@@ -54,6 +66,8 @@ pub struct CompiledUnit {
     pub staged: StagedUnit,
     /// Sorted, deduplicated diagnostics from all frontend and staging passes.
     pub diagnostics: DiagBag,
+    /// `true` when one or more embedded standard prelude declarations were linked.
+    pub prelude_used: bool,
 }
 
 impl CompiledUnit {
@@ -111,14 +125,17 @@ pub fn compile_source(
     source: &str,
     config: CompileConfig,
 ) -> Result<CompiledUnit, DriverError> {
+    let prepared = prepare_source_with_prelude(source, config.use_prelude);
+    let effective = prepared.source.as_ref();
+
     let mut sources = SourceMap::new();
-    let file_id = sources.add_file_raw(file_name, source).map_err(io_err)?;
+    let file_id = sources.add_file_raw(file_name, effective).map_err(io_err)?;
 
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
     let _kernel_atoms = BuiltinAtoms::from_interner(&mut interner);
 
-    let staged = compile_unit_interleaved(file_id, source, &mut interner, config.stage_limits)?;
+    let staged = compile_unit_interleaved(file_id, effective, &mut interner, config.stage_limits)?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
 
     Ok(CompiledUnit {
@@ -128,6 +145,7 @@ pub fn compile_source(
         atoms,
         staged,
         diagnostics,
+        prelude_used: prepared.prelude_used,
     })
 }
 
@@ -300,14 +318,8 @@ pub fn run_zir_recorded<H: RtPortHost + 'static>(
     host: H,
 ) -> Result<(RunOutput, ReplayLog), DriverError> {
     let (recorder, rx) = DroppingRecorder::new(host);
-    let out = run_zir_jit(
-        module,
-        rc_plan,
-        atoms,
-        interner,
-        config,
-        Some(Box::new(recorder)),
-    )?;
+    let boxed: Option<Box<dyn RtPortHost>> = Some(Box::new(recorder));
+    let out = run_zir_jit(module, rc_plan, atoms, interner, config, boxed)?;
     let log = rx.recv().map_err(rt_err)?;
     Ok((out, log))
 }
@@ -346,14 +358,8 @@ pub fn replay_zir(
     config: &RunConfig,
 ) -> Result<ReplayOutput, DriverError> {
     let (replayer, rx) = DroppingReplayer::new(config.port_caps.clone(), log);
-    let run = run_zir_jit(
-        module,
-        rc_plan,
-        atoms,
-        interner,
-        config,
-        Some(Box::new(replayer)),
-    )?;
+    let host: Option<Box<dyn RtPortHost>> = Some(Box::new(replayer));
+    let run = run_zir_jit(module, rc_plan, atoms, interner, config, host)?;
     let verdict = rx.recv().map_err(rt_err)?;
     if let Some(err) = verdict.error {
         return Err(DriverError::Port(err));

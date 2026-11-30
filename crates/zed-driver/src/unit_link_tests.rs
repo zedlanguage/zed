@@ -1,7 +1,12 @@
 //! Unit tests covering fallback and truncated-span guard paths in [`super`].
 
+use std::collections::BTreeMap;
+
 use super::*;
+use zed_intern::Interner;
+use zed_resolve::{DefId, UnitId};
 use zed_span::Span;
+use zed_syntax::ast::BindTarget;
 
 #[test]
 fn covers_unit_link_fallback_helpers() {
@@ -156,11 +161,27 @@ fn covers_unit_link_fallback_helpers() {
         &pr,
     );
     let mangled_u = build_mangle_table(um, &rw, &i2);
+    let empty_unary = zed_hash::FastHashSet::default();
+    let empty_ctx = LinkCtx {
+        resolved: &rw,
+        mangled: &empty_map,
+        unary_mangled: &empty_unary,
+        interner: &i2,
+    };
+    let u_ctx = LinkCtx {
+        resolved: &rw,
+        mangled: &mangled_u,
+        unary_mangled: &empty_unary,
+        interner: &i2,
+    };
     if let Some(ures) = rw.units.get(um) {
         let mut edits = Vec::new();
-        collect_expr_edits(src_m, &pm.arena, ures, &rw, &empty_map, &i2, &mut edits);
-        collect_expr_edits("short", &pm.arena, ures, &rw, &mangled_u, &i2, &mut edits);
-        collect_type_and_pat_edits("short", &pm.arena, ures, &rw, &mangled_u, &mut edits);
+        let mut cands = Vec::new();
+        collect_expr_edits(
+            src_m, &pm.arena, ures, &empty_ctx, 0, &mut edits, &mut cands,
+        );
+        collect_expr_edits("short", &pm.arena, ures, &u_ctx, 0, &mut edits, &mut cands);
+        collect_type_and_pat_edits("short", &pm.arena, ures, &u_ctx, &mut edits);
         assert!(edits.is_empty());
         let mut miss_edits = Vec::new();
         let blanks = " ".repeat(src_m.len());
@@ -168,29 +189,29 @@ fn covers_unit_link_fallback_helpers() {
             &blanks,
             &pm.arena,
             ures,
-            &rw,
-            &mangled_u,
-            &i2,
+            &u_ctx,
+            0,
             &mut miss_edits,
+            &mut cands,
         );
         let dots = ".".repeat(src_m.len());
         collect_expr_edits(
             &dots,
             &pm.arena,
             ures,
-            &rw,
-            &mangled_u,
-            &i2,
+            &u_ctx,
+            0,
             &mut miss_edits,
+            &mut cands,
         );
         let mut ok_edits = Vec::new();
-        collect_expr_edits(src_m, &pm.arena, ures, &rw, &mangled_u, &i2, &mut ok_edits);
+        collect_expr_edits(src_m, &pm.arena, ures, &u_ctx, 0, &mut ok_edits, &mut cands);
         assert!(ok_edits.len() >= 4);
     }
     if let Some(ures_u) = rw.units.get(uu) {
         let mut edits = Vec::new();
         for &d in &pu.top_decls {
-            collect_decl_rename_edit(d, "short", &pu.arena, ures_u, &mangled_u, &i2, &mut edits);
+            collect_decl_rename_edit(d, "short", &pu.arena, ures_u, &u_ctx, &mut edits);
         }
         assert!(edits.is_empty());
     }

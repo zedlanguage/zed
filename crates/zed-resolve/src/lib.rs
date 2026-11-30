@@ -37,6 +37,7 @@ pub mod manifest_parse;
 pub mod model;
 pub mod pins;
 pub mod prelude;
+pub mod prelude_load;
 pub mod scopes;
 mod suggest;
 pub mod units;
@@ -55,7 +56,7 @@ pub use grants::{
 pub use imports::{extract_all_imports_from_ast, extract_imports_from_ast, verify_acyclic_imports};
 pub use lookup::{
     ResolvedUnit, ResolvedWorkspace, UnitResolution, WorkspaceUnitInput, resolve_unit,
-    resolve_unit_with_graph, resolve_workspace,
+    resolve_unit_with_graph, resolve_workspace, resolve_workspace_with_prelude,
 };
 pub use manifest::{
     Capability, GrantEntry, LibraryEntry, MANIFEST_KEYS, ManifestError, PackageManifest,
@@ -74,6 +75,12 @@ pub use pins::{
 };
 pub use prelude::{
     OverloadInterner, PreludeConfig, STANDARD_PRELUDE_FUNCS, STANDARD_PRELUDE_TYPES, ScopeStack,
+};
+pub use prelude_load::{
+    EMBEDDED_PRELUDE_CORE_SOURCE, EMBEDDED_PRELUDE_EXPORT_NAMES, EMBEDDED_PRELUDE_MATH_SOURCE,
+    EMBEDDED_PRELUDE_STRUCT_NAMES, EMBEDDED_PRELUDE_UNITS, EmbeddedPreludeUnit, LoadedPrelude,
+    PreludeUnitData, compute_embedded_prelude_hash, compute_prelude_bundle_hash,
+    load_embedded_prelude, load_prelude_units,
 };
 pub use scopes::LexicalEnv;
 pub use units::{
