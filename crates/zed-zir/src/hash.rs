@@ -6,13 +6,14 @@
 //! modules hash strictly in `O(V + E)` time and memory without ever depending on
 //! binder `SymId`s, arena ID numbering, or the order of independent pure defs.
 
-use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
+use zed_ds::{BitSet, DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
+use crate::facts::{EdgeFact, Purity};
 use crate::hash_region::RegionHasher;
-use crate::ir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
+use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueDef, ValueId, ZirModule};
 use crate::validate::for_each_child_region;
 
 const TAG_MODULE: u8 = 0x10;
@@ -87,19 +88,52 @@ pub fn alpha_hash_region(
     state.hash_region_tree(region, &func_digests, None, None)
 }
 
+/// Computes α-invariant BLAKE3 digests for every [`ValueId`] across all functions
+/// and standalone root regions in `module`.
+pub(crate) fn compute_module_value_digests(
+    module: &ZirModule,
+    interner: &Interner,
+) -> Result<DenseMap<ValueId, Digest>, ZirError> {
+    let (func_digests, mut hasher) = compute_all_func_digests_with_hasher(module, interner)?;
+    let mut handled = BitSet::with_capacity(module.regions.len());
+    for (_, func) in module.funcs.iter_enumerated() {
+        handled.insert(func.body.index());
+    }
+    for (_, node) in module.nodes.iter_enumerated() {
+        for_each_child_region(module, node.kind, |child, _| {
+            handled.insert(child.index());
+            Ok(())
+        })?;
+    }
+    for (rid, _) in module.regions.iter_enumerated() {
+        if !handled.contains(rid.index()) && !hasher.has_region_digest(rid) {
+            let _ = hasher.hash_region_tree(rid, &func_digests, None, None)?;
+        }
+    }
+    Ok(hasher.into_value_digests())
+}
+
 fn compute_all_func_digests(
     module: &ZirModule,
     interner: &Interner,
 ) -> Result<DenseMap<FuncId, Digest>, ZirError> {
+    let (digests, _) = compute_all_func_digests_with_hasher(module, interner)?;
+    Ok(digests)
+}
+
+fn compute_all_func_digests_with_hasher<'a>(
+    module: &'a ZirModule,
+    interner: &'a Interner,
+) -> Result<(DenseMap<FuncId, Digest>, RegionHasher<'a>), ZirError> {
     let f_count = module.funcs.len();
     let mut digests: DenseMap<FuncId, Digest> = DenseMap::with_capacity(f_count);
+    let mut hasher = RegionHasher::new(module, interner);
     if f_count == 0 {
-        return Ok(digests);
+        return Ok((digests, hasher));
     }
 
     let call_graph = build_call_graph(module)?;
     let sccs = tarjan_scc(&call_graph);
-    let mut hasher = RegionHasher::new(module, interner);
 
     for comp in &sccs.components {
         let is_recursive = comp.len() > 1
@@ -116,7 +150,7 @@ fn compute_all_func_digests(
             hash_recursive_scc(module, comp, &mut hasher, &mut digests)?;
         }
     }
-    Ok(digests)
+    Ok((digests, hasher))
 }
 
 fn hash_recursive_scc(
@@ -228,4 +262,62 @@ fn build_call_graph(module: &ZirModule) -> Result<DiGraph, ZirError> {
         }
     }
     Ok(gb.build())
+}
+
+pub(crate) fn is_order_sensitive(module: &ZirModule, nid: NodeId) -> bool {
+    let Some(node) = module.nodes.get(nid) else {
+        return false;
+    };
+    if matches!(node.kind, NodeKind::PortCall { .. } | NodeKind::Return) {
+        return true;
+    }
+    module.node_outputs(nid).unwrap_or(&[]).iter().any(|&v| {
+        module
+            .edge_fact(v)
+            .is_some_and(|f| f.purity == Purity::Impure)
+    })
+}
+
+pub(crate) fn module_inputs(module: &ZirModule, nid: NodeId) -> Result<&[ValueId], ZirError> {
+    let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
+        node: nid,
+        count: module.nodes.len(),
+    })?;
+    module
+        .node_inputs(nid)
+        .ok_or(ZirError::PoolRangeOutOfBounds {
+            pool: "value_pool",
+            start: node.inputs.start,
+            len: node.inputs.len,
+            pool_len: module.value_pool.len(),
+        })
+}
+
+pub(crate) fn module_outputs(module: &ZirModule, nid: NodeId) -> Result<&[ValueId], ZirError> {
+    let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
+        node: nid,
+        count: module.nodes.len(),
+    })?;
+    module
+        .node_outputs(nid)
+        .ok_or(ZirError::PoolRangeOutOfBounds {
+            pool: "value_pool",
+            start: node.outputs.start,
+            len: node.outputs.len,
+            pool_len: module.value_pool.len(),
+        })
+}
+
+pub(crate) fn module_value(module: &ZirModule, vid: ValueId) -> Result<&ValueDef, ZirError> {
+    module.values.get(vid).ok_or(ZirError::ValueOutOfBounds {
+        value: vid,
+        count: module.values.len(),
+    })
+}
+
+pub(crate) fn module_fact(module: &ZirModule, vid: ValueId) -> Result<&EdgeFact, ZirError> {
+    module.edge_fact(vid).ok_or(ZirError::ValueOutOfBounds {
+        value: vid,
+        count: module.values.len(),
+    })
 }

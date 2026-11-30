@@ -16,6 +16,8 @@ use crate::eval_frames::{
 };
 use crate::family::FamilyArena;
 use crate::fix::{FixSchedule, restore_env_binding};
+use crate::keypath::{KeyPath, OriginKind};
+use crate::lineage::ProvenanceTracker;
 use crate::port::{PortHost, PureRegionCtx, check_port_in_pure_regions};
 use crate::term::{PortOp, Prim, Term, TermArena, TermId};
 use crate::value::{Closure, FamilyId, Value};
@@ -58,6 +60,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) fuel_left: Option<u64>,
     pub(crate) pure_stack: Vec<PureRegionCtx>,
     pub(crate) active_fixes: Vec<FamilyId>,
+    pub(crate) provenance: Option<Box<ProvenanceTracker>>,
 }
 
 pub(crate) enum FoldOpEval {
@@ -95,19 +98,30 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             fuel_left: config.fuel,
             pure_stack: Vec::new(),
             active_fixes: Vec::new(),
+            provenance: None,
         }
     }
 
     /// Evaluates `root` and materializes any finite lazy family in the result.
     pub fn eval(&mut self, root: TermId) -> Result<Value, KernelError> {
         let raw = self.eval_raw(root)?;
-        match self.materialize_value(raw) {
+        let result = match self.materialize_value(raw) {
             Ok(v) | Err(EvalBreak::GenAtom(v)) => Ok(v),
             Err(EvalBreak::Err(err)) => Err(err),
             Err(EvalBreak::UndefinedDep { key, .. }) => {
                 Err(KernelError::UndefinedCycle { keys: vec![key] })
             }
+        }?;
+        if self.provenance.is_some() && !self.has_recorded_provenance(&KeyPath::root()) {
+            self.record_entry_provenance(
+                root,
+                KeyPath::root(),
+                Vec::new(),
+                OriginKind::Root,
+                &result,
+            );
         }
+        Ok(result)
     }
 
     /// Evaluates `root` without forcing top-level lazy families.
@@ -463,31 +477,12 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 let map = names.into_iter().zip(vals).collect();
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
             }
-            SeqKind::RecordWith(names) => apply_record_with(names, vals),
+            SeqKind::RecordWith(names) => crate::eval_frames::apply_record_with(names, vals),
             SeqKind::Prim(prim) => match self.eval_prim_dispatch(prim, vals)? {
                 EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
                 dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
             },
             SeqKind::App(callee) => self.invoke_closure_frame(callee, vals, frames),
         }
-    }
-}
-
-fn apply_record_with(names: Vec<SymId>, vals: Vec<Value>) -> Result<FrameResult, KernelError> {
-    let mut iter = vals.into_iter();
-    let base = iter
-        .next()
-        .ok_or_else(|| KernelError::MissingField(names.first().copied().unwrap_or(SymId(0))))?;
-    match base {
-        Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
-        Value::Record(mut map) => {
-            for (name, val) in names.into_iter().zip(iter) {
-                map.insert(name, val);
-            }
-            Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
-        }
-        _ => Err(KernelError::MissingField(
-            names.first().copied().unwrap_or(SymId(0)),
-        )),
     }
 }

@@ -402,3 +402,25 @@ impl EvalSession<'_, '_> {
         outcome
     }
 }
+
+pub(crate) fn apply_record_with(
+    names: Vec<SymId>,
+    vals: Vec<Value>,
+) -> Result<FrameResult, KernelError> {
+    let mut iter = vals.into_iter();
+    let base = iter
+        .next()
+        .ok_or_else(|| KernelError::MissingField(names.first().copied().unwrap_or(SymId(0))))?;
+    match base {
+        Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
+        Value::Record(mut map) => {
+            for (name, val) in names.into_iter().zip(iter) {
+                map.insert(name, val);
+            }
+            Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
+        }
+        _ => Err(KernelError::MissingField(
+            names.first().copied().unwrap_or(SymId(0)),
+        )),
+    }
+}

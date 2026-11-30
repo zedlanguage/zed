@@ -29,6 +29,9 @@ mod family_prims;
 mod family_stream;
 pub mod fix;
 mod gen_eval;
+pub mod keypath;
+mod keypath_hash;
+pub mod lineage;
 pub mod port;
 pub mod prim;
 pub mod reduce;
@@ -38,6 +41,7 @@ pub mod value;
 
 use std::collections::BTreeMap;
 
+use zed_hash::Digest;
 use zed_intern::SymId;
 
 pub use crate::analysis::{collect_pattern_bindings, free_vars};
@@ -45,6 +49,9 @@ pub use crate::error::{BuiltinAtoms, KernelError};
 pub use crate::eval::{EvalConfig, EvalSession};
 pub use crate::family::{FamilyArena, LazyFamilyNode};
 pub use crate::fix::FixSchedule;
+pub use crate::keypath::{FactAddr, KeyPath, KeyStep, Origin, OriginKind};
+pub use crate::keypath_hash::term_node_digest;
+pub use crate::lineage::{LineageEntry, LineageMap};
 pub use crate::port::{
     BufferedPush, Commutes, MemoryPorts, PortEntry, PortHost, PortTxMark, PureRegionCtx,
     PureRegionKind,
@@ -87,4 +94,25 @@ pub fn eval_with_ports(
     let res = session.eval(root);
     *env = session.into_env();
     res
+}
+
+/// Opt-in reference evaluator recording full keypath provenance, opaque
+/// `::origin` metadata, failure forensics, and an on-demand [`LineageMap`]
+/// anchored at `root_node_addr`.
+pub fn eval_with_provenance(
+    arena: &TermArena,
+    root: TermId,
+    env: &mut BTreeMap<SymId, Value>,
+    ports: &mut dyn PortHost,
+    atoms: BuiltinAtoms,
+    config: EvalConfig,
+    root_node_addr: Digest,
+) -> Result<(Value, LineageMap), KernelError> {
+    let taken_env = std::mem::take(env);
+    let mut session =
+        EvalSession::with_provenance(arena, taken_env, ports, atoms, config, root_node_addr);
+    let res = session.eval(root);
+    let lineage = session.take_lineage().unwrap_or_default();
+    *env = session.into_env();
+    res.map(|val| (val, lineage))
 }

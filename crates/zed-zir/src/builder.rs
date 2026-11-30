@@ -3,7 +3,7 @@
 //! All allocations append directly into [`ZirModule`]'s flat arenas and pools
 //! with parallel `node_spans` and `edge_facts` maintained in lockstep.
 
-use zed_ds::Id;
+use zed_ds::{BitSet, Id};
 use zed_intern::SymId;
 use zed_span::Span;
 
@@ -14,6 +14,8 @@ use crate::ir::{
     PortOp, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
     arena_push, checked_u32,
 };
+use crate::keypath::ValueKeyPath;
+use crate::keypath_hash::validate_keypath_entry;
 
 /// Parameter descriptor passed when creating a region.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +56,7 @@ impl ParamSpec {
 #[derive(Clone, Debug, Default)]
 pub struct ModuleBuilder {
     module: ZirModule,
+    keypath_seen: BitSet,
 }
 
 impl ModuleBuilder {
@@ -62,6 +65,7 @@ impl ModuleBuilder {
     pub const fn new() -> Self {
         Self {
             module: ZirModule::new(),
+            keypath_seen: BitSet::new(),
         }
     }
 
@@ -185,6 +189,19 @@ impl ModuleBuilder {
             .get_mut(value.index())
             .ok_or(ZirError::ValueOutOfBounds { value, count })?;
         *slot = fact;
+        Ok(())
+    }
+
+    /// Attaches a provenance [`ValueKeyPath`] descriptor to an existing SSA value.
+    pub fn attach_keypath(&mut self, kp: ValueKeyPath) -> Result<(), ZirError> {
+        validate_keypath_entry(&kp, self.module.values.len())?;
+        if !self.keypath_seen.insert(kp.value.index()) {
+            return Err(ZirError::InvalidKeyPath {
+                value: kp.value,
+                reason: "duplicate keypath annotation on value",
+            });
+        }
+        self.module.keypaths.push(kp);
         Ok(())
     }
 

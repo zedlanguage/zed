@@ -13,6 +13,7 @@ use crate::facts::AliasClass;
 use crate::ir::{
     ApplyTarget, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule,
 };
+use crate::keypath_hash::validate_keypath_entry;
 use crate::validate_arity::validate_all_arities;
 use crate::validate_scope::{
     build_region_dominators, check_dominance_and_scoping, check_intra_region_acyclicity,
@@ -81,6 +82,24 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
                     reason: "invalid congruence modulus or remainder",
                 });
             }
+        }
+    }
+    check_keypath_table(module)
+}
+
+fn check_keypath_table(module: &ZirModule) -> Result<(), ZirError> {
+    if module.keypaths.is_empty() {
+        return Ok(());
+    }
+    let count = module.values.len();
+    let mut seen = BitSet::with_capacity(count);
+    for kp in &module.keypaths {
+        validate_keypath_entry(kp, count)?;
+        if !seen.insert(kp.value.index()) {
+            return Err(ZirError::InvalidKeyPath {
+                value: kp.value,
+                reason: "duplicate keypath annotation on value",
+            });
         }
     }
     Ok(())

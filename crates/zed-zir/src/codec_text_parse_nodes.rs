@@ -6,8 +6,8 @@ use zed_span::{BytePos, FileId, Span};
 use crate::codec_text_lex::TextLexer;
 use crate::error::CodecError;
 use crate::ir::{
-    ApplyTarget, ConstId, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind, PortOp, PrimOp,
-    Region, RegionId, RegionKind, ValueId, ZirModule, checked_u32,
+    ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind,
+    PortOp, PrimOp, Region, RegionId, RegionKind, ValueId, ZirModule, checked_u32,
 };
 
 pub(crate) fn parse_nodes_section(
@@ -289,7 +289,34 @@ pub(crate) fn parse_funcs_section(
     lex.expect_rparen()
 }
 
-fn parse_span(lex: &mut TextLexer<'_>) -> Result<Span, CodecError> {
+pub(crate) fn parse_const_val(
+    lex: &mut TextLexer<'_>,
+    interner: &mut Interner,
+) -> Result<ConstVal, CodecError> {
+    if !lex.peek_lparen() {
+        lex.expect_kw("unit")?;
+        return Ok(ConstVal::Unit);
+    }
+    lex.expect_lparen()?;
+    let val = match lex.next_atom()? {
+        "bool" => ConstVal::Bool(lex.parse_bool()?),
+        "int" => ConstVal::Int(lex.parse_int()?),
+        "rat" => ConstVal::Rat(lex.parse_rat()?),
+        "f64" => ConstVal::F64(lex.parse_f64()?),
+        "f32" => ConstVal::F32(lex.parse_f32()?),
+        "str" => ConstVal::Str(lex.next_string()?),
+        "bytes" => ConstVal::Bytes(lex.parse_hex_bytes()?),
+        "atom" => {
+            let s = lex.next_string()?;
+            ConstVal::Atom(interner.intern(&s))
+        }
+        other => return Err(lex.err(format!("unknown const tag `{other}`"))),
+    };
+    lex.expect_rparen()?;
+    Ok(val)
+}
+
+pub(crate) fn parse_span(lex: &mut TextLexer<'_>) -> Result<Span, CodecError> {
     lex.expect_lparen()?;
     lex.expect_kw("span")?;
     let first = lex.next_atom()?;

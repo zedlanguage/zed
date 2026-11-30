@@ -8,6 +8,7 @@ use zed_num::Int;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::{GenEnd, LazyFamilyNode};
+use crate::keypath::{KeyPath, KeyStep, OriginKind};
 use crate::term::{GuardPos, TermId};
 use crate::value::{FamilyId, Value};
 
@@ -113,6 +114,16 @@ impl EvalSession<'_, '_> {
                     _ => return Err(KernelError::InvalidCondition { context: "gen" }.into()),
                 }
                 let next = self.eval_gen_expr(info, &info.last_frame, info.step)?;
+                if self.provenance.is_some() {
+                    let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
+                    self.record_entry_provenance(
+                        info.step,
+                        KeyPath::from_steps(vec![KeyStep::Gen(t)]),
+                        vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
+                        OriginKind::GenFrame,
+                        &next,
+                    );
+                }
                 self.push_gen_frame(gen_id, next);
             }
             GuardPos::After => {
@@ -120,10 +131,30 @@ impl EvalSession<'_, '_> {
                 let stop_cond = self.eval_gen_expr(info, &next, info.guard)?;
                 match stop_cond {
                     Value::Bool(true) => {
+                        if self.provenance.is_some() {
+                            let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
+                            self.record_entry_provenance(
+                                info.step,
+                                KeyPath::from_steps(vec![KeyStep::Gen(t)]),
+                                vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
+                                OriginKind::GenFrame,
+                                &next,
+                            );
+                        }
                         self.push_gen_frame(gen_id, next);
                         self.set_gen_finished(gen_id, GenEnd::Stopped);
                     }
                     Value::Bool(false) => {
+                        if self.provenance.is_some() {
+                            let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
+                            self.record_entry_provenance(
+                                info.step,
+                                KeyPath::from_steps(vec![KeyStep::Gen(t)]),
+                                vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
+                                OriginKind::GenFrame,
+                                &next,
+                            );
+                        }
                         self.push_gen_frame(gen_id, next);
                     }
                     Value::Atom { .. } => {

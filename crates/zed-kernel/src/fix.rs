@@ -16,6 +16,7 @@ use zed_intern::SymId;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::LazyFamilyNode;
+use crate::keypath::{KeyPath, OriginKind};
 use crate::port::{BufferedPush, PureRegionCtx, PureRegionKind};
 use crate::term::TermId;
 use crate::value::{FamilyId, Value};
@@ -118,12 +119,30 @@ impl EvalSession<'_, '_> {
         };
 
         // Flush committed port pushes in canonical key order so Pull, Rounds,
-        // and Chaotic produce bit-identical traces.
+        // and Chaotic produce bit-identical traces and lineage maps.
         let mut ordered_pushes = Vec::new();
-        for (_key, mut pushes) in committed_ports {
+        let record_prov = self.provenance.is_some();
+        let mut prov_keys: Vec<Value> = Vec::new();
+        for (key, mut pushes) in committed_ports {
+            if record_prov {
+                prov_keys.push(key);
+            }
             ordered_pushes.append(&mut pushes);
         }
         self.ports.apply_committed(ordered_pushes, self.atoms)?;
+        if record_prov {
+            for key in prov_keys {
+                if let Some(val) = self.lookup_defined_entry(fix_id, &key) {
+                    self.record_entry_provenance(
+                        spec.step,
+                        KeyPath::from_value(&key),
+                        Vec::new(),
+                        OriginKind::FixEntry,
+                        &val,
+                    );
+                }
+            }
+        }
 
         match self.lookup_defined_entry(fix_id, target_key) {
             Some(val) => Ok(val),
@@ -238,7 +257,7 @@ impl EvalSession<'_, '_> {
             match self.attempt_definedness_key(fix_id, spec, &cur)? {
                 AttemptResult::Defined(val, pushes) => {
                     self.insert_defined_entry(fix_id, cur.clone(), val);
-                    if !pushes.is_empty() {
+                    if !pushes.is_empty() || self.provenance.is_some() {
                         committed_ports.insert(cur.clone(), pushes);
                     }
                     stack.pop();
@@ -300,7 +319,7 @@ impl EvalSession<'_, '_> {
 
             for (k, val, pushes) in round_defined {
                 self.insert_defined_entry(fix_id, k.clone(), val);
-                if !pushes.is_empty() {
+                if !pushes.is_empty() || self.provenance.is_some() {
                     committed_ports.insert(k.clone(), pushes);
                 }
                 cone.remove(&k);
@@ -348,7 +367,7 @@ impl EvalSession<'_, '_> {
             match self.attempt_definedness_key(fix_id, spec, &key)? {
                 AttemptResult::Defined(val, pushes) => {
                     self.insert_defined_entry(fix_id, key.clone(), val);
-                    if !pushes.is_empty() {
+                    if !pushes.is_empty() || self.provenance.is_some() {
                         committed_ports.insert(key.clone(), pushes);
                     }
                     cone.remove(&key);

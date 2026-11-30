@@ -39,6 +39,13 @@ mod hash_region;
 /// Compact `Copy` handles and flat-arena RVSDG IR types.
 pub mod ir;
 mod ir_ops;
+/// Immutable keypath provenance descriptors and content-addressed fact addresses.
+pub mod keypath;
+mod keypath_codec;
+mod keypath_hash;
+/// On-demand ZIR lineage maps and strictly opaque diagnostic origins.
+pub mod keypath_lineage;
+mod keypath_text;
 /// Human-readable pretty-printer, summary formatter, and round-trip parser facade.
 pub mod pretty;
 mod prim_meta;
@@ -64,7 +71,8 @@ mod validate_scope;
 
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
-    BINARY_FLAGS_FULL, BINARY_MAGIC, BINARY_VERSION, decode_binary, encode_binary,
+    BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_MAGIC, BINARY_VERSION, decode_binary,
+    encode_binary,
 };
 pub use codec_text::{TEXT_FORMAT_VERSION, decode_text, encode_text};
 pub use contify::{
@@ -81,6 +89,10 @@ pub use ir::{
     ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind,
     PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin,
     ZirModule,
+};
+pub use keypath::{FactAddr, KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
+pub use keypath_lineage::{
+    ZirLineageEntry, ZirLineageMap, ZirOrigin, build_zir_lineage, value_fact_addr,
 };
 pub use pretty::{format_module, format_summary, parse_module};
 pub use rc_borrow::{BorrowPlan, infer_borrows};

@@ -1,0 +1,369 @@
+//! Surface key-map witness checking, deterministic BLAKE3 [`InjectivityCertificate`]
+//! synthesis, `@injective` annotation collection, and `TypeId -> KeyDomain` lowering
+//! (`R3-02a`).
+
+use zed_diag::DiagDoc;
+use zed_domains::{
+    CatalogEntry, CollisionCounterexample, FacetProofGrade, INJECTIVITY_CATALOG_VERSION,
+    InjectivityOutcome, InjectivityRefusal, InjectivityWitness, KeyDomain, KeyExpr,
+    check_injective,
+};
+use zed_hash::{ContentAddress, FastHashMap};
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
+use zed_types::{TypeArena, TypeId};
+
+mod algebra;
+mod cert;
+mod diag;
+mod domain;
+mod extract;
+mod extract_opaque;
+mod piecewise_ast;
+
+pub use cert::hash_witness_certificate;
+pub use diag::{
+    E_REMAP_COLLISION, E_REMAP_UNPROVED_INJECTIVE, build_collision_diag, build_refusal_diag,
+    catalog_entry_name, format_witness_val,
+};
+pub use domain::type_to_key_domain;
+
+use diag::{build_collision_diag_for_key, build_refusal_diag_for_key};
+use domain::{build_coord_domains, collision_key_inhabits_params};
+use extract::extract_key_expr;
+
+/// Declared `@injective` metadata for a callable definition (Catalog Entry 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InjectiveFnInfo {
+    /// Definition handle of the callable.
+    pub def_id: DefId,
+    /// Interned function name.
+    pub name: SymId,
+    /// Proof grade backing the `@injective` claim.
+    pub grade: FacetProofGrade,
+    /// Whether the callable is also known bijective.
+    pub bijective: bool,
+}
+
+/// Declared `unique` field metadata on a record/struct type (Catalog Entry 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniqueFieldInfo {
+    /// Field name symbol.
+    pub field: SymId,
+    /// Proof grade backing the `unique` claim.
+    pub grade: FacetProofGrade,
+    /// True for `#transactional` store unique constraints surfacing `| #collision`.
+    pub transactional: bool,
+}
+
+/// Explicit read-only context passed into surface key-map witness checking.
+pub struct WitnessContext<'a> {
+    /// Parsed AST arena.
+    pub ast: &'a AstArena,
+    /// Resolved symbol table.
+    pub resolved: &'a ResolvedUnit,
+    /// Symbol interner.
+    pub interner: &'a Interner,
+    /// Interned semantic type arena.
+    pub arena: &'a TypeArena,
+    /// Ordered source key parameters `(sym, def_id, ty)` (coordinates `0..d`).
+    pub key_params: Vec<(SymId, Option<DefId>, TypeId)>,
+    /// Optional entry-value parameter `(sym, def_id)` in `(k, v) -> k'`.
+    pub value_param: Option<(SymId, Option<DefId>)>,
+    /// Known `@injective`-annotated callables keyed by [`DefId`].
+    pub injective_fns: FastHashMap<DefId, InjectiveFnInfo>,
+    /// Known `unique` field projections keyed by `(receiver_ty, field_sym)`.
+    pub unique_fields: FastHashMap<(TypeId, SymId), UniqueFieldInfo>,
+}
+
+/// Borrowed inputs for [`check_key_lambda`].
+pub struct LambdaCheckInputs<'a> {
+    /// Parsed AST arena.
+    pub ast: &'a AstArena,
+    /// Resolved symbol table.
+    pub resolved: &'a ResolvedUnit,
+    /// Symbol interner.
+    pub interner: &'a Interner,
+    /// Semantic type arena.
+    pub arena: &'a TypeArena,
+    /// Known `@injective` functions.
+    pub injective_fns: FastHashMap<DefId, InjectiveFnInfo>,
+    /// Known `unique` fields.
+    pub unique_fields: FastHashMap<(TypeId, SymId), UniqueFieldInfo>,
+    /// Optional source slice for span-attached surface repair synthesis.
+    pub source: Option<&'a str>,
+}
+
+/// Spec-versioned, content-addressed injectivity certificate ready for
+/// `remap-check`, `remap-zir`, and independent `zed-verify` replay.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InjectivityCertificate {
+    /// Spec catalog version ([`INJECTIVITY_CATALOG_VERSION`]).
+    pub catalog_version: u32,
+    /// Verified structural injectivity witness.
+    pub witness: InjectivityWitness,
+    /// Framed BLAKE3-256 certificate digest (`Domain::Cert`).
+    pub digest: ContentAddress,
+}
+
+impl InjectivityCertificate {
+    /// Wraps a verified [`InjectivityWitness`] with its canonical BLAKE3 digest.
+    #[must_use]
+    pub fn from_witness(witness: InjectivityWitness) -> Self {
+        let digest = hash_witness_certificate(&witness);
+        Self {
+            catalog_version: witness.catalog_version,
+            witness,
+            digest,
+        }
+    }
+
+    /// Recomputes and verifies that `self.digest` matches `self.witness`.
+    #[must_use]
+    pub fn verify_digest(&self) -> bool {
+        self.catalog_version == self.witness.catalog_version
+            && self.catalog_version == INJECTIVITY_CATALOG_VERSION
+            && hash_witness_certificate(&self.witness) == self.digest
+    }
+}
+
+/// Outcome of checking a surface key-map expression or lambda against the
+/// fixed 9-entry injectivity catalog.
+#[derive(Clone, Debug)]
+pub enum KeyMapCheckResult {
+    /// Key map proved injective with a content-addressed certificate.
+    Certified(InjectivityCertificate),
+    /// Concrete counterexample proved a key collision, with a 4-part diagnostic.
+    Collision {
+        /// Verified concrete collision pair.
+        counterexample: CollisionCounterexample,
+        /// Structured diagnostic with closed repair menu.
+        diag: DiagDoc,
+    },
+    /// Key map deterministically refused outside the 9-entry catalog.
+    Refused {
+        /// Structural refusal details.
+        refusal: InjectivityRefusal,
+        /// Structured diagnostic with closed repair menu.
+        diag: DiagDoc,
+    },
+}
+
+/// Checks a key-mapping expression `key_expr` under `ctx`, producing either a
+/// verified [`InjectivityCertificate`], a concrete collision with diagnostic,
+/// or a deterministic structural refusal with diagnostic.
+#[must_use]
+pub fn check_key_map_expr(
+    ctx: &WitnessContext<'_>,
+    key_expr: ExprId,
+    site_span: Span,
+    source: Option<&str>,
+) -> KeyMapCheckResult {
+    let (domains, all_exact) = build_coord_domains(ctx);
+    let expr = extract_key_expr(ctx, key_expr);
+    evaluate_extracted(ctx, &expr, &domains, all_exact, site_span, source)
+}
+
+/// Checks a surface key-map lambda `k -> body` or `(k, v) -> body` given the
+/// source key type `key_ty`.
+#[must_use]
+pub fn check_key_lambda(
+    inputs: LambdaCheckInputs<'_>,
+    lambda_expr: ExprId,
+    key_ty: TypeId,
+) -> KeyMapCheckResult {
+    let site_span = inputs
+        .ast
+        .expr_span(lambda_expr)
+        .unwrap_or_else(Span::synthetic);
+    let Some(Expr::Lambda { params, body }) = inputs.ast.expr(lambda_expr) else {
+        let refusal = InjectivityRefusal {
+            nearest_entry: CatalogEntry::Identity,
+            domain_refusal: None,
+            reason: "expected a key-mapping lambda expression".to_string(),
+            repair_hint: "pass a lambda `k -> ...` or `(k, v) -> ...`",
+        };
+        let diag = build_refusal_diag_for_key(site_span, &refusal, inputs.source, None);
+        return KeyMapCheckResult::Refused { refusal, diag };
+    };
+    let mut key_params = Vec::new();
+    let mut value_param = None;
+    if let Some(first) = params.first() {
+        let def_id = find_param_def(inputs.resolved, first.name, first.span);
+        key_params.push((first.name, def_id, key_ty));
+    }
+    if let Some(second) = params.get(1) {
+        let def_id = find_param_def(inputs.resolved, second.name, second.span);
+        value_param = Some((second.name, def_id));
+    }
+    let body_span = inputs.ast.expr_span(*body).unwrap_or(site_span);
+    let ctx = WitnessContext {
+        ast: inputs.ast,
+        resolved: inputs.resolved,
+        interner: inputs.interner,
+        arena: inputs.arena,
+        key_params,
+        value_param,
+        injective_fns: inputs.injective_fns,
+        unique_fields: inputs.unique_fields,
+    };
+    check_key_map_expr(&ctx, *body, body_span, inputs.source)
+}
+
+pub(crate) fn resolved_expr_def(resolved: &ResolvedUnit, eid: ExprId) -> Option<DefId> {
+    match resolved.expr_resolution(eid) {
+        Some(Resolution::Single(def_id)) => Some(*def_id),
+        _ => None,
+    }
+}
+
+fn find_param_def(resolved: &ResolvedUnit, name: SymId, span: Span) -> Option<DefId> {
+    resolved
+        .defs
+        .iter_enumerated()
+        .find(|(_, d)| d.name == name && d.span == span)
+        .map(|(id, _)| id)
+}
+
+fn format_key_params_label(ctx: &WitnessContext<'_>) -> Option<String> {
+    match ctx.key_params.len() {
+        0 => None,
+        1 => ctx
+            .interner
+            .resolve(ctx.key_params[0].0)
+            .map(str::to_string),
+        _ => {
+            let names: Vec<&str> = ctx
+                .key_params
+                .iter()
+                .filter_map(|(sym, _, _)| ctx.interner.resolve(*sym))
+                .collect();
+            (!names.is_empty()).then(|| format!("({})", names.join(", ")))
+        }
+    }
+}
+
+fn evaluate_extracted(
+    ctx: &WitnessContext<'_>,
+    expr: &KeyExpr,
+    domains: &[KeyDomain],
+    all_exact: bool,
+    site_span: Span,
+    source: Option<&str>,
+) -> KeyMapCheckResult {
+    let key_label = format_key_params_label(ctx);
+    match check_injective(expr, domains) {
+        InjectivityOutcome::Proven(witness) => {
+            KeyMapCheckResult::Certified(InjectivityCertificate::from_witness(witness))
+        }
+        InjectivityOutcome::Collision(counterexample) => {
+            let valid_in_exact = all_exact
+                || (collision_key_inhabits_params(ctx, &counterexample.first_key)
+                    && collision_key_inhabits_params(ctx, &counterexample.second_key));
+            if valid_in_exact {
+                let diag = build_collision_diag_for_key(
+                    site_span,
+                    &counterexample,
+                    ctx.interner,
+                    source,
+                    key_label.as_deref(),
+                );
+                KeyMapCheckResult::Collision {
+                    counterexample,
+                    diag,
+                }
+            } else {
+                let refusal = InjectivityRefusal {
+                    nearest_entry: counterexample.nearest_entry,
+                    domain_refusal: None,
+                    reason: "over-approximated key type could not prove injectivity and candidate collision fell outside exact type".to_string(),
+                    repair_hint: "narrow the key type, widen with `.group(...)`, or reduce with `><`",
+                };
+                let diag =
+                    build_refusal_diag_for_key(site_span, &refusal, source, key_label.as_deref());
+                KeyMapCheckResult::Refused { refusal, diag }
+            }
+        }
+        InjectivityOutcome::Refused(refusal) => {
+            let diag =
+                build_refusal_diag_for_key(site_span, &refusal, source, key_label.as_deref());
+            KeyMapCheckResult::Refused { refusal, diag }
+        }
+    }
+}
+
+/// Scans top-level declarations for `@injective` / `@bijective` / `@assume(#injective)`
+/// annotations and builds an explicit lookup map keyed by [`DefId`].
+#[must_use]
+pub fn collect_injective_annots(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+) -> FastHashMap<DefId, InjectiveFnInfo> {
+    let mut out = FastHashMap::default();
+    for &root in top_decls {
+        if let Some(info) = scan_single_decl_injective(ast, root, resolved, interner) {
+            out.insert(info.def_id, info);
+        }
+    }
+    out
+}
+
+fn scan_single_decl_injective(
+    ast: &AstArena,
+    root: DeclId,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+) -> Option<InjectiveFnInfo> {
+    let mut cur = root;
+    let mut proved = false;
+    let mut assumed = false;
+    let mut bijective = false;
+    while let Some(Decl::Annotated { annots, decl }) = ast.decl(cur) {
+        for a in annots {
+            match interner.resolve(a.name) {
+                Some("injective") => proved = true,
+                Some("bijective") => {
+                    proved = true;
+                    bijective = true;
+                }
+                Some("assume") => {
+                    for arg in &a.args {
+                        if let Some(e) = arg.value
+                            && let Some(Expr::Atom(sym) | Expr::Name(sym)) = ast.expr(e)
+                            && interner.resolve(*sym) == Some("injective")
+                        {
+                            assumed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        cur = *decl;
+    }
+    if !proved && !assumed {
+        return None;
+    }
+    let grade = if assumed {
+        FacetProofGrade::Assumed
+    } else {
+        FacetProofGrade::Proved
+    };
+    let def_id = match resolved.decl_def(cur) {
+        Some(d) => d,
+        None => resolved.decl_def(root)?,
+    };
+    let (Decl::Function { name, .. } | Decl::Method { name, .. }) = ast.decl(cur)? else {
+        return None;
+    };
+    Some(InjectiveFnInfo {
+        def_id,
+        name: *name,
+        grade,
+        bijective,
+    })
+}

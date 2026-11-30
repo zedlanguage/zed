@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, FoldOpEval};
 use crate::family::{LazyFamilyNode, cut_unbound_keypath, flatten_keypaths, insert_keypath};
+use crate::keypath::KeyStep;
 use crate::port::{PureRegionCtx, PureRegionKind};
 use crate::reduce::{CanonicalTreeFold, fold_values_prim};
 use crate::term::{FoldPolicy, Prim};
@@ -76,7 +77,15 @@ impl EvalSession<'_, '_> {
             } else {
                 leaf
             };
+            let leaf_for_prov = if self.provenance.is_some() {
+                Some(out_leaf.clone())
+            } else {
+                None
+            };
             insert_keypath(&mut out, &target_path, out_leaf)?;
+            if let Some(leaf_val) = leaf_for_prov {
+                self.record_reindex_provenance(new_key, &path, &target_path, &leaf_val);
+            }
         }
 
         if let Some(LazyFamilyNode::Reindex { materialized, .. }) = self.families.get_mut(fid) {
@@ -129,10 +138,19 @@ impl EvalSession<'_, '_> {
                 }
                 .into());
             };
+            if self.provenance.is_some() {
+                self.push_provenance_step(KeyStep::Key(k.clone()));
+            }
             let folded = if current_depth + 1 == target_depth {
-                self.fold_flat_family(child_id, op, identity.clone(), policy)?
+                self.fold_flat_family(child_id, op, identity.clone(), policy)
             } else {
-                let child_map = self.materialize_family_id(child_id)?;
+                let child_map = match self.materialize_family_id(child_id) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.pop_provenance_step();
+                        return Err(e);
+                    }
+                };
                 self.fold_nested_map(
                     child_map,
                     op,
@@ -140,9 +158,10 @@ impl EvalSession<'_, '_> {
                     target_depth,
                     current_depth + 1,
                     policy,
-                )?
+                )
             };
-            out.insert(k, folded);
+            self.pop_provenance_step();
+            out.insert(k, folded?);
         }
         Ok(Value::Family(out))
     }
@@ -159,17 +178,27 @@ impl EvalSession<'_, '_> {
         }
         let mut cursor = self.open_cursor(fid)?;
         let mut values = Vec::new();
-        while let Some((_, v)) = self.next_cursor_item(&mut cursor)? {
+        let mut folded_keys = Vec::new();
+        while let Some((k, v)) = self.next_cursor_item(&mut cursor)? {
+            if self.provenance.is_some() {
+                folded_keys.push(k);
+            }
             values.push(v);
         }
-        match op {
+        let result = match op {
             FoldOpEval::Prim(prim) => fold_values_prim(*prim, values, identity, policy, self.atoms)
-                .map_err(EvalBreak::Err),
+                .map_err(EvalBreak::Err)?,
             FoldOpEval::Closure {
                 func,
                 consumes_atoms,
-            } => self.fold_values_closure(func.clone(), *consumes_atoms, values, identity, policy),
+            } => {
+                self.fold_values_closure(func.clone(), *consumes_atoms, values, identity, policy)?
+            }
+        };
+        if self.provenance.is_some() {
+            self.record_fold_provenance(&folded_keys, &result);
         }
+        Ok(result)
     }
 
     fn fold_values_closure(

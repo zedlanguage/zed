@@ -15,6 +15,7 @@ use crate::codec_text_parse::decode_text_impl;
 use crate::error::{CodecError, ZirError};
 use crate::facts::{AliasClass, CostHint, DomainSummary, EdgeFact, Purity};
 use crate::ir::{RegionKind, ValueDef, ValueOrigin, ZirModule};
+use crate::keypath_text::write_keypaths_section;
 
 /// Current text format version emitted by [`encode_text`].
 pub const TEXT_FORMAT_VERSION: u32 = 1;
@@ -50,6 +51,7 @@ pub fn encode_text(module: &ZirModule, interner: &Interner) -> Result<String, Co
     write_nodes_section(&mut out, module, interner)?;
     write_regions_section(&mut out, module);
     write_funcs_section(&mut out, module, interner);
+    write_keypaths_section(&mut out, module, interner);
     out.push_str(")\n");
     Ok(out)
 }
@@ -267,7 +269,7 @@ fn write_funcs_section(out: &mut String, module: &ZirModule, interner: &Interner
     out.push_str(")\n");
 }
 
-fn write_span(out: &mut String, span: Span) {
+pub(crate) fn write_span(out: &mut String, span: Span) {
     if span.is_synthetic() {
         out.push_str("(span synthetic)");
     } else {

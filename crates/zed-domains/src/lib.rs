@@ -8,6 +8,8 @@
 //!   [`AcyclicLinearSolver`], backward [`preimage`] narrowing, and structured
 //!   [`DomainRefusal`] diagnostics.
 
+#![forbid(unsafe_code)]
+
 /// Acyclic / triangular linear equality and inequality propagation over `Rat`.
 pub mod acyclic_lin;
 /// Exact unbounded integer interval endpoints (`-∞`, `Finite(Int)`, `+∞`).
@@ -22,6 +24,8 @@ pub mod diff_graph;
 pub mod finite_set;
 /// Exact IEEE 754 `totalOrder` floating-point interval domain (`f64`/`f32`/`f16`/`bf16`).
 pub mod float_interval;
+/// Fixed spec-versioned 9-entry algebraic injectivity witness catalog (`R3-02a`).
+pub mod injective;
 /// Exact unbounded integer interval lattice and transfer operations.
 pub mod interval;
 /// Exact backward preimage narrowing for arithmetic and comparison guards.
@@ -43,6 +47,11 @@ pub use diff_graph::{DiffGraph, DiffSolution};
 pub use finite_set::FiniteSet;
 pub use float_interval::{
     CanonFloat, FloatInterval, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
+};
+pub use injective::{
+    CatalogEntry, CollisionCounterexample, EdgeInvertibility, FacetProofGrade,
+    INJECTIVITY_CATALOG_VERSION, InjectivityOutcome, InjectivityRefusal, InjectivityWitness,
+    KeyDomain, KeyExpr, PieceBranch, WitnessDetail, WitnessVal, check_injective,
 };
 pub use interval::{IntInterval, Interval};
 pub use preimage::{Guard, PreimageOutcome, guard_to_utvpi, narrow_guard, narrow_guards};

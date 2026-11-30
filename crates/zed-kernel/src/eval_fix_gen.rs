@@ -10,6 +10,7 @@ use crate::eval::{
 };
 use crate::eval_frames::Frame;
 use crate::family::LazyFamilyNode;
+use crate::keypath::{KeyPath, KeyStep, OriginKind};
 use crate::prim::eval_prim_scalar;
 use crate::term::{FixKind, GuardPos, Prim, Term, TermId};
 use crate::value::{FamilyId, Value};
@@ -201,6 +202,15 @@ impl EvalSession<'_, '_> {
         }
         let mut captures = self.capture_free_vars(step, &bound);
         captures.extend(self.capture_free_vars(guard, &bound));
+        if self.provenance.is_some() {
+            self.record_entry_provenance(
+                step,
+                KeyPath::from_steps(vec![KeyStep::Gen(-1)]),
+                Vec::new(),
+                OriginKind::GenFrame,
+                &val,
+            );
+        }
         let fam_id = self.families.alloc(LazyFamilyNode::Gen {
             state_var,
             step_var,

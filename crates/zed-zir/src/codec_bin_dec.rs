@@ -4,7 +4,7 @@ use zed_hash::Digest;
 use zed_intern::{Interner, SymId};
 use zed_num::{CanonF32, CanonF64, Rat};
 
-use crate::codec_bin::{BINARY_FLAGS_FULL, BINARY_MAGIC, BINARY_VERSION};
+use crate::codec_bin::{BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_MAGIC, BINARY_VERSION};
 use crate::codec_bin_dec_nodes::{read_funcs, read_nodes, read_regions};
 use crate::codec_bin_dec_reader::{BinReader, read_type};
 use crate::error::CodecError;
@@ -12,6 +12,7 @@ use crate::facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
 };
 use crate::ir::{ConstVal, FuncId, NodeId, RegionId, ValueDef, ValueOrigin, ZirModule};
+use crate::keypath_codec::read_keypaths;
 use crate::validate::validate_module;
 
 pub(crate) fn decode_binary_impl(
@@ -28,7 +29,7 @@ pub(crate) fn decode_binary_impl(
         return Err(CodecError::UnsupportedVersion { version });
     }
     let flags = r.read_u16()?;
-    if flags != BINARY_FLAGS_FULL {
+    if flags != BINARY_FLAGS_FULL && flags != BINARY_FLAGS_KEYPATHS {
         return Err(CodecError::UnsupportedFlags { flags });
     }
 
@@ -41,6 +42,9 @@ pub(crate) fn decode_binary_impl(
     read_nodes(&mut r, &syms, &mut module)?;
     read_regions(&mut r, &mut module)?;
     read_funcs(&mut r, &syms, &mut module)?;
+    if flags == BINARY_FLAGS_KEYPATHS {
+        read_keypaths(&mut r, &syms, &mut module)?;
+    }
 
     if r.remaining() != 0 {
         return Err(CodecError::TrailingBytes {
@@ -71,37 +75,41 @@ fn read_consts(
 ) -> Result<(), CodecError> {
     let count = r.read_count(1)?;
     for _ in 0..count {
-        let offset = r.pos;
-        let val = match r.read_u8()? {
-            0 => ConstVal::Unit,
-            1 => ConstVal::Bool(r.read_bool()?),
-            2 => ConstVal::Int(r.read_int()?),
-            3 => {
-                let num = r.read_int()?;
-                let den = r.read_int()?;
-                let rat =
-                    Rat::new(num, den).map_err(|_| CodecError::InvalidRatDenominator { offset })?;
-                ConstVal::Rat(rat)
-            }
-            4 => ConstVal::F64(CanonF64::from_bits(r.read_u64()?)),
-            5 => ConstVal::F32(CanonF32::from_bits(r.read_u32()?)),
-            6 => ConstVal::Str(r.read_str()?.to_owned()),
-            7 => {
-                let len = r.read_count(1)?;
-                ConstVal::Bytes(r.read_slice(len)?.to_vec())
-            }
-            8 => ConstVal::Atom(r.read_sym(syms)?),
-            tag => {
-                return Err(CodecError::UnknownTag {
-                    offset,
-                    what: "const",
-                    tag,
-                });
-            }
-        };
-        module.consts.push(val);
+        module.consts.push(read_const_val(r, syms)?);
     }
     Ok(())
+}
+
+pub(crate) fn read_const_val(
+    r: &mut BinReader<'_>,
+    syms: &[SymId],
+) -> Result<ConstVal, CodecError> {
+    let offset = r.pos;
+    match r.read_u8()? {
+        0 => Ok(ConstVal::Unit),
+        1 => Ok(ConstVal::Bool(r.read_bool()?)),
+        2 => Ok(ConstVal::Int(r.read_int()?)),
+        3 => {
+            let num = r.read_int()?;
+            let den = r.read_int()?;
+            let rat =
+                Rat::new(num, den).map_err(|_| CodecError::InvalidRatDenominator { offset })?;
+            Ok(ConstVal::Rat(rat))
+        }
+        4 => Ok(ConstVal::F64(CanonF64::from_bits(r.read_u64()?))),
+        5 => Ok(ConstVal::F32(CanonF32::from_bits(r.read_u32()?))),
+        6 => Ok(ConstVal::Str(r.read_str()?.to_owned())),
+        7 => {
+            let len = r.read_count(1)?;
+            Ok(ConstVal::Bytes(r.read_slice(len)?.to_vec()))
+        }
+        8 => Ok(ConstVal::Atom(r.read_sym(syms)?)),
+        tag => Err(CodecError::UnknownTag {
+            offset,
+            what: "const",
+            tag,
+        }),
+    }
 }
 
 fn read_values(

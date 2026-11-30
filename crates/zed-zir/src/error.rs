@@ -129,6 +129,14 @@ pub enum ZirError {
         /// Description of the violated invariant.
         reason: &'static str,
     },
+    /// A [`crate::ValueKeyPath`] attachment violates structural keypath invariants.
+    #[error("invalid keypath on {value:?}: {reason}")]
+    InvalidKeyPath {
+        /// Value carrying the malformed keypath attachment.
+        value: ValueId,
+        /// Description of the violated invariant.
+        reason: &'static str,
+    },
     /// A region is owned by more than one function or structural node.
     #[error("region {region:?} is owned by multiple parents")]
     DuplicateRegionOwnership {

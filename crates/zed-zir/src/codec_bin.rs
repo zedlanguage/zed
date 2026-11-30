@@ -17,6 +17,7 @@ use crate::codec_bin_nodes::{
 use crate::error::{CodecError, ZirError};
 use crate::facts::{AliasClass, CostHint, DomainSummary, EdgeFact, Purity, ZirType};
 use crate::ir::{ConstVal, NodeKind, PrimOp, ValueOrigin, ZirModule};
+use crate::keypath_codec::{collect_keypath_syms, write_keypaths};
 
 /// Four-byte binary magic prefix (`ZIR\0`).
 pub const BINARY_MAGIC: [u8; 4] = *b"ZIR\0";
@@ -26,6 +27,9 @@ pub const BINARY_VERSION: u16 = 1;
 
 /// Flags value indicating full ZIR with all edge facts and spans preserved.
 pub const BINARY_FLAGS_FULL: u16 = 0;
+
+/// Flags value indicating full ZIR with an appended keypath provenance section.
+pub const BINARY_FLAGS_KEYPATHS: u16 = 0x0002;
 
 /// Encodes `module` into a self-contained versioned binary byte stream.
 pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>, CodecError> {
@@ -45,11 +49,20 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     let mut syms = SymEncoder::new();
     collect_module_syms(module, &mut syms);
 
-    let est = 64 + module.nodes.len() * 24 + module.values.len() * 20 + module.consts.len() * 12;
+    let flags = if module.keypaths.is_empty() {
+        BINARY_FLAGS_FULL
+    } else {
+        BINARY_FLAGS_KEYPATHS
+    };
+    let est = 64
+        + module.nodes.len() * 24
+        + module.values.len() * 20
+        + module.consts.len() * 12
+        + module.keypaths.len() * 24;
     let mut out = Vec::with_capacity(est);
     out.extend_from_slice(&BINARY_MAGIC);
     write_u16(&mut out, BINARY_VERSION);
-    write_u16(&mut out, BINARY_FLAGS_FULL);
+    write_u16(&mut out, flags);
 
     write_sym_table(&mut out, &syms, interner);
     write_opt_u32(&mut out, module.entry.map(|f| f.0));
@@ -58,6 +71,9 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     write_nodes(&mut out, module, &syms)?;
     write_regions(&mut out, module);
     write_funcs(&mut out, module, &syms);
+    if !module.keypaths.is_empty() {
+        write_keypaths(&mut out, module, &syms);
+    }
     Ok(out)
 }
 
@@ -82,7 +98,7 @@ impl SymEncoder {
         }
     }
 
-    fn record(&mut self, sym: SymId) {
+    pub(crate) fn record(&mut self, sym: SymId) {
         if self.map.get(sym.0).is_none() {
             let idx = u32::try_from(self.order.len()).unwrap_or(u32::MAX);
             self.map.insert(sym.0, idx);
@@ -129,6 +145,7 @@ fn collect_module_syms(module: &ZirModule, syms: &mut SymEncoder) {
     for (_, func) in module.funcs.iter_enumerated() {
         syms.record(func.name);
     }
+    collect_keypath_syms(module, syms);
 }
 
 fn collect_type_syms(root: &ZirType, syms: &mut SymEncoder) {
@@ -175,41 +192,45 @@ fn write_sym_table(out: &mut Vec<u8>, syms: &SymEncoder, interner: &Interner) {
 fn write_consts(out: &mut Vec<u8>, module: &ZirModule, syms: &SymEncoder) {
     write_len(out, module.consts.len());
     for (_, val) in module.consts.iter_enumerated() {
-        match val {
-            ConstVal::Unit => out.push(0),
-            ConstVal::Bool(b) => {
-                out.push(1);
-                out.push(u8::from(*b));
-            }
-            ConstVal::Int(i) => {
-                out.push(2);
-                write_int(out, i);
-            }
-            ConstVal::Rat(r) => {
-                out.push(3);
-                write_int(out, r.num_ref());
-                write_int(out, r.den_ref());
-            }
-            ConstVal::F64(f) => {
-                out.push(4);
-                write_u64(out, f.to_bits());
-            }
-            ConstVal::F32(f) => {
-                out.push(5);
-                write_u32(out, f.to_bits());
-            }
-            ConstVal::Str(s) => {
-                out.push(6);
-                write_bytes_prefixed(out, s.as_bytes());
-            }
-            ConstVal::Bytes(b) => {
-                out.push(7);
-                write_bytes_prefixed(out, b);
-            }
-            ConstVal::Atom(sym) => {
-                out.push(8);
-                write_u32(out, syms.lookup(*sym));
-            }
+        write_const_val(out, val, syms);
+    }
+}
+
+pub(crate) fn write_const_val(out: &mut Vec<u8>, val: &ConstVal, syms: &SymEncoder) {
+    match val {
+        ConstVal::Unit => out.push(0),
+        ConstVal::Bool(b) => {
+            out.push(1);
+            out.push(u8::from(*b));
+        }
+        ConstVal::Int(i) => {
+            out.push(2);
+            write_int(out, i);
+        }
+        ConstVal::Rat(r) => {
+            out.push(3);
+            write_int(out, r.num_ref());
+            write_int(out, r.den_ref());
+        }
+        ConstVal::F64(f) => {
+            out.push(4);
+            write_u64(out, f.to_bits());
+        }
+        ConstVal::F32(f) => {
+            out.push(5);
+            write_u32(out, f.to_bits());
+        }
+        ConstVal::Str(s) => {
+            out.push(6);
+            write_bytes_prefixed(out, s.as_bytes());
+        }
+        ConstVal::Bytes(b) => {
+            out.push(7);
+            write_bytes_prefixed(out, b);
+        }
+        ConstVal::Atom(sym) => {
+            out.push(8);
+            write_u32(out, syms.lookup(*sym));
         }
     }
 }

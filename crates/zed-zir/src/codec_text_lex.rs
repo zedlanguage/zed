@@ -133,6 +133,12 @@ impl<'a> TextLexer<'a> {
             .map_err(|_| self.err(format!("invalid u64 literal `{tok}`")))
     }
 
+    pub(crate) fn parse_i64(&mut self) -> Result<i64, CodecError> {
+        let tok = self.next_atom()?;
+        tok.parse::<i64>()
+            .map_err(|_| self.err(format!("invalid i64 literal `{tok}`")))
+    }
+
     pub(crate) fn parse_prefixed_id(&mut self, prefix: char) -> Result<u32, CodecError> {
         let tok = self.next_atom()?;
         let rest = tok

@@ -1,11 +1,12 @@
 //! Region dominance tree, intra-region acyclicity, and `O(1)` Euler-interval scoping checks.
 
-use zed_ds::{BitSet, DiGraphBuilder, Dominators, Id, NodeId as DsNodeId, topo_sort};
+use zed_ds::{BitSet, DenseMap, DiGraphBuilder, Dominators, Id, NodeId as DsNodeId, topo_sort};
 
 use crate::error::ZirError;
 use crate::ir::{
     NodeId, NodeKind, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
 };
+use crate::keypath::ValueKeyPath;
 use crate::validate::for_each_child_region;
 
 pub(crate) fn build_region_dominators(
@@ -93,6 +94,7 @@ pub(crate) fn check_intra_region_acyclicity(
             local_pos[nid.index()] = u32::try_from(pos).unwrap_or(u32::MAX);
         }
     }
+    let node_kp_deps = build_node_keypath_deps(module)?;
 
     let mut orders = Vec::with_capacity(module.regions.len());
     for (rid, region) in module.regions.iter_enumerated() {
@@ -100,26 +102,31 @@ pub(crate) fn check_intra_region_acyclicity(
         let mut already_ordered = true;
         for (u_pos, &nid) in region.nodes.iter().enumerate() {
             for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-                let def = get_value(module, inp)?;
-                if !dom.dominates(DsNodeId(def.region.0), DsNodeId(rid.0)) {
-                    return Err(ZirError::ScopeViolation {
-                        value: inp,
-                        def_region: def.region,
-                        use_region: rid,
-                        use_node: Some(nid),
-                    });
-                }
-                if def.region == rid
-                    && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
-                {
-                    let d_pos = local_pos[def_nid.index()] as usize;
-                    if d_pos >= u_pos {
-                        already_ordered = false;
-                    }
-                    gb.add_edge(
-                        DsNodeId(u32::try_from(d_pos).unwrap_or(u32::MAX)),
-                        DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
-                    );
+                record_node_dep(
+                    module,
+                    dom,
+                    rid,
+                    nid,
+                    u_pos,
+                    inp,
+                    &local_pos,
+                    &mut already_ordered,
+                    &mut gb,
+                )?;
+            }
+            if let Some(deps) = node_kp_deps.get(nid) {
+                for &dep in deps {
+                    record_node_dep(
+                        module,
+                        dom,
+                        rid,
+                        nid,
+                        u_pos,
+                        dep,
+                        &local_pos,
+                        &mut already_ordered,
+                        &mut gb,
+                    )?;
                 }
             }
         }
@@ -139,6 +146,77 @@ pub(crate) fn check_intra_region_acyclicity(
         }
     }
     Ok(orders)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared dependency edge helper for node inputs and keypath references"
+)]
+fn record_node_dep(
+    module: &ZirModule,
+    dom: &Dominators,
+    rid: RegionId,
+    nid: NodeId,
+    u_pos: usize,
+    dep: ValueId,
+    local_pos: &[u32],
+    already_ordered: &mut bool,
+    gb: &mut DiGraphBuilder,
+) -> Result<(), ZirError> {
+    let def = get_value(module, dep)?;
+    if !dom.dominates(DsNodeId(def.region.0), DsNodeId(rid.0)) {
+        return Err(ZirError::ScopeViolation {
+            value: dep,
+            def_region: def.region,
+            use_region: rid,
+            use_node: Some(nid),
+        });
+    }
+    if def.region == rid
+        && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
+    {
+        let d_pos = local_pos[def_nid.index()] as usize;
+        if d_pos >= u_pos {
+            *already_ordered = false;
+        }
+        gb.add_edge(
+            DsNodeId(u32::try_from(d_pos).unwrap_or(u32::MAX)),
+            DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
+        );
+    }
+    Ok(())
+}
+
+fn build_node_keypath_deps(module: &ZirModule) -> Result<DenseMap<NodeId, Vec<ValueId>>, ZirError> {
+    if module.keypaths.is_empty() {
+        return Ok(DenseMap::new());
+    }
+    let mut deps: DenseMap<NodeId, Vec<ValueId>> = DenseMap::with_capacity(module.nodes.len());
+    for kp in &module.keypaths {
+        let owner = get_value(module, kp.value)?;
+        let ValueOrigin::NodeOutput { node, .. } = owner.origin else {
+            continue;
+        };
+        collect_keypath_deps(kp, |dep| {
+            if let Some(list) = deps.get_mut(node) {
+                list.push(dep);
+            } else {
+                deps.insert(node, vec![dep]);
+            }
+        });
+    }
+    Ok(deps)
+}
+
+fn collect_keypath_deps(kp: &ValueKeyPath, mut f: impl FnMut(ValueId)) {
+    if let Some(src) = kp.source {
+        f(src);
+    }
+    for step in kp.keypath.as_slice() {
+        if let Some(dep) = step.dynamic_value() {
+            f(dep);
+        }
+    }
 }
 
 struct TourFrame {
@@ -260,6 +338,73 @@ fn verify_all_uses(module: &ZirModule, dom: &Dominators, st: &TourState) -> Resu
                     use_region: rid,
                     use_node: None,
                 });
+            }
+        }
+    }
+    verify_keypath_uses(module, dom, st)
+}
+
+fn verify_keypath_uses(
+    module: &ZirModule,
+    dom: &Dominators,
+    st: &TourState,
+) -> Result<(), ZirError> {
+    if module.keypaths.is_empty() {
+        return Ok(());
+    }
+    for kp in &module.keypaths {
+        let owner = get_value(module, kp.value)?;
+        let check_dep = |dep: ValueId| -> Result<(), ZirError> {
+            let def = get_value(module, dep)?;
+            match owner.origin {
+                ValueOrigin::NodeOutput { node: nid, .. } => {
+                    let ok = dom.dominates(DsNodeId(def.region.0), DsNodeId(owner.region.0))
+                        && st.live_from[dep.index()] <= st.node_start[nid.index()]
+                        && st.node_end[nid.index()] <= st.region_end[def.region.index()];
+                    if !ok {
+                        return Err(ZirError::ScopeViolation {
+                            value: dep,
+                            def_region: def.region,
+                            use_region: owner.region,
+                            use_node: Some(nid),
+                        });
+                    }
+                }
+                ValueOrigin::RegionParam {
+                    region: rid,
+                    index: owner_idx,
+                } => {
+                    let ok = if def.region == rid {
+                        matches!(
+                            def.origin,
+                            ValueOrigin::RegionParam {
+                                region: r2,
+                                index: dep_idx,
+                            } if r2 == rid && dep_idx < owner_idx
+                        )
+                    } else {
+                        dom.dominates(DsNodeId(def.region.0), DsNodeId(rid.0))
+                            && st.live_from[dep.index()] <= st.region_start[rid.index()]
+                            && st.region_end[rid.index()] <= st.region_end[def.region.index()]
+                    };
+                    if !ok {
+                        return Err(ZirError::ScopeViolation {
+                            value: dep,
+                            def_region: def.region,
+                            use_region: rid,
+                            use_node: None,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some(src) = kp.source {
+            check_dep(src)?;
+        }
+        for step in kp.keypath.as_slice() {
+            if let Some(dep) = step.dynamic_value() {
+                check_dep(dep)?;
             }
         }
     }

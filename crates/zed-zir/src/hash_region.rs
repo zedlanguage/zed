@@ -5,11 +5,10 @@ use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
-use crate::facts::{EdgeFact, Purity};
+use crate::hash::{is_order_sensitive, module_fact, module_inputs, module_outputs, module_value};
 use crate::hash_facts::{NodeHashCtx, hash_edge_fact, hash_node_kind, hash_region_kind};
-use crate::ir::{
-    FuncId, NodeId, NodeKind, Region, RegionId, ValueDef, ValueId, ValueOrigin, ZirModule,
-};
+use crate::ir::{FuncId, NodeId, Region, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::keypath_hash::{build_keypath_index, for_each_outputs_keypath_dep, hash_value_keypath};
 use crate::validate::for_each_child_region;
 
 const TAG_REGION: u8 = 0x20;
@@ -30,6 +29,7 @@ pub(crate) struct RegionHasher<'a> {
     interner: &'a Interner,
     region_digests: DenseMap<RegionId, Digest>,
     value_digests: DenseMap<ValueId, Digest>,
+    keypath_index: DenseMap<ValueId, usize>,
     region_depths: DenseMap<RegionId, u32>,
     node_digests: DenseMap<NodeId, Digest>,
     local_pos: Vec<u32>,
@@ -46,6 +46,7 @@ impl<'a> RegionHasher<'a> {
             interner,
             region_digests: DenseMap::with_capacity(module.regions.len()),
             value_digests: DenseMap::with_capacity(module.values.len()),
+            keypath_index: build_keypath_index(module),
             region_depths: DenseMap::with_capacity(module.regions.len()),
             node_digests: DenseMap::with_capacity(module.nodes.len()),
             local_pos: vec![u32::MAX; module.nodes.len()],
@@ -54,6 +55,14 @@ impl<'a> RegionHasher<'a> {
             next_used_stamp: 0,
             visited_regions_scratch: Vec::new(),
         }
+    }
+
+    pub(crate) fn has_region_digest(&self, rid: RegionId) -> bool {
+        self.region_digests.contains_key(rid)
+    }
+
+    pub(crate) fn into_value_digests(self) -> DenseMap<ValueId, Digest> {
+        self.value_digests
     }
 
     pub(crate) fn hash_region_tree_fresh(
@@ -155,6 +164,7 @@ impl<'a> RegionHasher<'a> {
             h.write_u32(depth);
             h.write_u32(u32::try_from(idx).unwrap_or(u32::MAX));
             hash_edge_fact(&mut h, fact, self.interner, &self.region_depths);
+            self.hash_opt_keypath(&mut h, param_vid)?;
             self.value_digests.insert(param_vid, h.finish());
         }
         let order = self.region_topo_order(rid, reg)?;
@@ -189,15 +199,21 @@ impl<'a> RegionHasher<'a> {
         let mut ordered = true;
         for (u_pos, &nid) in reg.nodes.iter().enumerate() {
             for &inp in module_inputs(self.module, nid)? {
-                let def = module_value(self.module, inp)?;
-                if def.region == rid
-                    && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
-                    && let Some(&d_pos) = self.local_pos.get(def_nid.index())
-                    && d_pos != u32::MAX
-                    && (d_pos as usize) >= u_pos
-                {
+                if self.is_back_edge(rid, u_pos, inp)? {
                     ordered = false;
                 }
+            }
+            if !self.keypath_index.is_empty() {
+                for_each_outputs_keypath_dep(
+                    self.module,
+                    &self.keypath_index,
+                    module_outputs(self.module, nid)?,
+                    |dep| {
+                        if self.is_back_edge(rid, u_pos, dep).unwrap_or(false) {
+                            ordered = false;
+                        }
+                    },
+                );
             }
         }
         if ordered {
@@ -208,18 +224,16 @@ impl<'a> RegionHasher<'a> {
         let mut gb = DiGraphBuilder::with_nodes(count);
         for (u_pos, &nid) in reg.nodes.iter().enumerate() {
             for &inp in module_inputs(self.module, nid)? {
-                let def = module_value(self.module, inp)?;
-                if def.region == rid
-                    && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
-                    && let Some(&d_pos) = self.local_pos.get(def_nid.index())
-                    && d_pos != u32::MAX
-                {
-                    gb.add_edge(
-                        DsNodeId(d_pos),
-                        DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
-                    );
-                }
+                self.add_intra_dep(&mut gb, rid, u_pos, inp)?;
             }
+            for_each_outputs_keypath_dep(
+                self.module,
+                &self.keypath_index,
+                module_outputs(self.module, nid)?,
+                |dep| {
+                    let _ = self.add_intra_dep(&mut gb, rid, u_pos, dep);
+                },
+            );
         }
         self.clear_local_pos(reg);
         let sorted = topo_sort(&gb.build()).map_err(|cycle| ZirError::ValueCycle {
@@ -235,6 +249,43 @@ impl<'a> RegionHasher<'a> {
                 *slot = u32::MAX;
             }
         }
+    }
+
+    fn is_back_edge(&self, rid: RegionId, u_pos: usize, dep: ValueId) -> Result<bool, ZirError> {
+        let def = module_value(self.module, dep)?;
+        Ok(def.region == rid
+            && matches!(def.origin, ValueOrigin::NodeOutput { node: def_nid, .. }
+                if self.local_pos.get(def_nid.index()).is_some_and(|&d| d != u32::MAX && (d as usize) >= u_pos)))
+    }
+
+    fn add_intra_dep(
+        &self,
+        gb: &mut DiGraphBuilder,
+        rid: RegionId,
+        u_pos: usize,
+        dep: ValueId,
+    ) -> Result<(), ZirError> {
+        let def = module_value(self.module, dep)?;
+        if def.region == rid
+            && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
+            && let Some(&d_pos) = self.local_pos.get(def_nid.index())
+            && d_pos != u32::MAX
+        {
+            gb.add_edge(
+                DsNodeId(d_pos),
+                DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
+            );
+        }
+        Ok(())
+    }
+
+    fn hash_opt_keypath(&self, h: &mut Hasher, vid: ValueId) -> Result<(), ZirError> {
+        if let Some(&kp_idx) = self.keypath_index.get(vid)
+            && let Some(kp) = self.module.keypaths.get(kp_idx)
+        {
+            hash_value_keypath(h, self.module, kp, &self.value_digests, self.interner)?;
+        }
+        Ok(())
     }
 
     fn next_unhashed_child(&self, nid: NodeId) -> Result<Option<RegionId>, ZirError> {
@@ -305,6 +356,7 @@ impl<'a> RegionHasher<'a> {
                 self.interner,
                 &self.region_depths,
             );
+            self.hash_opt_keypath(&mut h, out_vid)?;
         }
         let nd = h.finish();
         self.node_digests.insert(nid, nd);
@@ -342,6 +394,7 @@ impl<'a> RegionHasher<'a> {
                 self.interner,
                 &self.region_depths,
             );
+            self.hash_opt_keypath(&mut h, param)?;
         }
         h.write_u64(reg.results.len() as u64);
         for &res in &reg.results {
@@ -379,6 +432,12 @@ impl<'a> RegionHasher<'a> {
                 }
                 self.used_stamp[nid.index()] = stamp;
                 work.extend_from_slice(module_inputs(self.module, nid)?);
+                for_each_outputs_keypath_dep(
+                    self.module,
+                    &self.keypath_index,
+                    module_outputs(self.module, nid)?,
+                    |dep| work.push(dep),
+                );
             }
         }
         while let Some(vid) = work.pop() {
@@ -389,6 +448,12 @@ impl<'a> RegionHasher<'a> {
             {
                 self.used_stamp[nid.index()] = stamp;
                 work.extend_from_slice(module_inputs(self.module, nid)?);
+                for_each_outputs_keypath_dep(
+                    self.module,
+                    &self.keypath_index,
+                    module_outputs(self.module, nid)?,
+                    |dep| work.push(dep),
+                );
             }
         }
 
@@ -405,62 +470,4 @@ impl<'a> RegionHasher<'a> {
         h.write_slice(&unreached, |h, &d| h.write_digest(d));
         Ok(())
     }
-}
-
-fn is_order_sensitive(module: &ZirModule, nid: NodeId) -> bool {
-    let Some(node) = module.nodes.get(nid) else {
-        return false;
-    };
-    if matches!(node.kind, NodeKind::PortCall { .. } | NodeKind::Return) {
-        return true;
-    }
-    module.node_outputs(nid).unwrap_or(&[]).iter().any(|&v| {
-        module
-            .edge_fact(v)
-            .is_some_and(|f| f.purity == Purity::Impure)
-    })
-}
-
-fn module_inputs(module: &ZirModule, nid: NodeId) -> Result<&[ValueId], ZirError> {
-    let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
-        node: nid,
-        count: module.nodes.len(),
-    })?;
-    module
-        .node_inputs(nid)
-        .ok_or(ZirError::PoolRangeOutOfBounds {
-            pool: "value_pool",
-            start: node.inputs.start,
-            len: node.inputs.len,
-            pool_len: module.value_pool.len(),
-        })
-}
-
-fn module_outputs(module: &ZirModule, nid: NodeId) -> Result<&[ValueId], ZirError> {
-    let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
-        node: nid,
-        count: module.nodes.len(),
-    })?;
-    module
-        .node_outputs(nid)
-        .ok_or(ZirError::PoolRangeOutOfBounds {
-            pool: "value_pool",
-            start: node.outputs.start,
-            len: node.outputs.len,
-            pool_len: module.value_pool.len(),
-        })
-}
-
-fn module_value(module: &ZirModule, vid: ValueId) -> Result<&ValueDef, ZirError> {
-    module.values.get(vid).ok_or(ZirError::ValueOutOfBounds {
-        value: vid,
-        count: module.values.len(),
-    })
-}
-
-fn module_fact(module: &ZirModule, vid: ValueId) -> Result<&EdgeFact, ZirError> {
-    module.edge_fact(vid).ok_or(ZirError::ValueOutOfBounds {
-        value: vid,
-        count: module.values.len(),
-    })
 }

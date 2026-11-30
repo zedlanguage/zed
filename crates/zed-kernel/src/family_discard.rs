@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use zed_intern::SymId;
 
 use crate::error::KernelError;
-use crate::eval::{EvalBreak, EvalSession};
+use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::DiscardDecision;
-use crate::port::PureRegionKind;
+use crate::port::{PureRegionCtx, PureRegionKind};
 use crate::term::{DiscardMode, TermId};
-use crate::value::Value;
+use crate::value::{FamilyId, Value};
 
 impl EvalSession<'_, '_> {
     #[expect(
@@ -105,6 +105,76 @@ impl EvalSession<'_, '_> {
             }
         }
         Ok(out)
+    }
+
+    pub(crate) fn drop_demand_lookup(
+        &mut self,
+        fid: FamilyId,
+        key: &Value,
+    ) -> Result<Value, EvalBreak> {
+        let mut cursor = self.open_cursor(fid)?;
+        while let Some((k, v)) = self.next_cursor_item(&mut cursor)? {
+            if &k == key {
+                return Ok(v);
+            }
+            if &k > key {
+                return Ok(Value::atom(self.atoms.not_found));
+            }
+        }
+        Ok(Value::atom(self.atoms.not_found))
+    }
+
+    pub(crate) fn gen_demand_lookup(
+        &mut self,
+        fid: FamilyId,
+        key: &Value,
+    ) -> Result<Value, EvalBreak> {
+        let Value::Int(idx_int) = key else {
+            return Ok(Value::atom(self.atoms.out_of_bounds));
+        };
+        let Some(idx_i64) = idx_int.to_i64() else {
+            return Ok(Value::atom(self.atoms.out_of_bounds));
+        };
+        if idx_i64 < -1 {
+            return Ok(Value::atom(self.atoms.out_of_bounds));
+        }
+        let target_idx = usize::try_from(idx_i64 + 1).unwrap_or(usize::MAX);
+        match self.ensure_gen_frame(fid, target_idx)? {
+            Some(v) => Ok(v),
+            None => Ok(Value::atom(self.atoms.out_of_bounds)),
+        }
+    }
+
+    pub(crate) fn eval_entry_body(
+        &mut self,
+        kind: PureRegionKind,
+        key: &Value,
+        captures: &BTreeMap<SymId, Value>,
+        binds: &[(SymId, Value)],
+        body: TermId,
+    ) -> Result<Value, EvalBreak> {
+        let mut entry_env = if captures.is_empty() {
+            BTreeMap::new()
+        } else {
+            captures.clone()
+        };
+        for (sym, val) in binds {
+            entry_env.insert(*sym, val.clone());
+        }
+        let saved_env = std::mem::replace(&mut self.env, entry_env);
+        self.pure_stack.push(PureRegionCtx {
+            kind,
+            keypath: vec![key.clone()],
+        });
+        let outcome = self.eval_term_internal(body);
+        self.pure_stack.pop();
+        self.env = saved_env;
+        match outcome? {
+            EvalOutcome::Value(v) => Ok(v),
+            EvalOutcome::UndefinedDep { fix_id, key: dep } => {
+                Err(EvalBreak::UndefinedDep { fix_id, key: dep })
+            }
+        }
     }
 }
 

@@ -15,6 +15,7 @@ use zed_span::Span;
 
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
+use crate::keypath::ValueKeyPath;
 
 pub use crate::ir_ops::{ApplyTarget, ConstVal, ElseArm, NodeKind, PortOp, PrimArity, PrimOp};
 
@@ -241,6 +242,8 @@ pub struct ZirModule {
     pub region_pool: Vec<RegionId>,
     /// Flat backing pool for [`NodeKind::ElseHandle`] handler arm lists.
     pub else_arm_pool: Vec<ElseArm>,
+    /// Optional provenance keypath attachments (empty when provenance is unrequested).
+    pub keypaths: Vec<ValueKeyPath>,
 }
 
 impl ZirModule {
@@ -259,6 +262,7 @@ impl ZirModule {
             value_pool: Vec::new(),
             region_pool: Vec::new(),
             else_arm_pool: Vec::new(),
+            keypaths: Vec::new(),
         }
     }
 
@@ -314,5 +318,11 @@ impl ZirModule {
     #[must_use]
     pub fn const_val(&self, id: ConstId) -> Option<&ConstVal> {
         self.consts.get(id)
+    }
+
+    /// Returns the optional [`ValueKeyPath`] attached to `value`, if present.
+    #[must_use]
+    pub fn keypath_of(&self, value: ValueId) -> Option<&ValueKeyPath> {
+        self.keypaths.iter().find(|kp| kp.value == value)
     }
 }

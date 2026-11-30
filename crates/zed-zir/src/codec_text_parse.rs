@@ -6,14 +6,15 @@ use zed_intern::Interner;
 use crate::codec_text::TEXT_FORMAT_VERSION;
 use crate::codec_text_lex::{TextLexer, parse_int_str};
 use crate::codec_text_parse_nodes::{
-    parse_funcs_section, parse_nodes_section, parse_regions_section,
+    parse_const_val, parse_funcs_section, parse_nodes_section, parse_regions_section,
 };
 use crate::error::CodecError;
 use crate::facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
     ZirType,
 };
-use crate::ir::{ConstVal, FuncId, NodeId, RegionId, ValueDef, ValueOrigin, ZirModule};
+use crate::ir::{FuncId, NodeId, RegionId, ValueDef, ValueOrigin, ZirModule};
+use crate::keypath_text::parse_keypaths_section;
 use crate::validate::validate_module;
 
 pub(crate) fn decode_text_impl(
@@ -51,6 +52,9 @@ pub(crate) fn decode_text_impl(
     parse_nodes_section(&mut lex, &mut module, interner)?;
     parse_regions_section(&mut lex, &mut module)?;
     parse_funcs_section(&mut lex, &mut module, interner)?;
+    if lex.peek_lparen() {
+        parse_keypaths_section(&mut lex, &mut module, interner)?;
+    }
 
     lex.expect_rparen()?;
     lex.ensure_eof()?;
@@ -78,33 +82,6 @@ fn parse_consts_section(
         expected += 1;
     }
     lex.expect_rparen()
-}
-
-fn parse_const_val(
-    lex: &mut TextLexer<'_>,
-    interner: &mut Interner,
-) -> Result<ConstVal, CodecError> {
-    if !lex.peek_lparen() {
-        lex.expect_kw("unit")?;
-        return Ok(ConstVal::Unit);
-    }
-    lex.expect_lparen()?;
-    let val = match lex.next_atom()? {
-        "bool" => ConstVal::Bool(lex.parse_bool()?),
-        "int" => ConstVal::Int(lex.parse_int()?),
-        "rat" => ConstVal::Rat(lex.parse_rat()?),
-        "f64" => ConstVal::F64(lex.parse_f64()?),
-        "f32" => ConstVal::F32(lex.parse_f32()?),
-        "str" => ConstVal::Str(lex.next_string()?),
-        "bytes" => ConstVal::Bytes(lex.parse_hex_bytes()?),
-        "atom" => {
-            let s = lex.next_string()?;
-            ConstVal::Atom(interner.intern(&s))
-        }
-        other => return Err(lex.err(format!("unknown const tag `{other}`"))),
-    };
-    lex.expect_rparen()?;
-    Ok(val)
 }
 
 fn parse_values_section(

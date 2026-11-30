@@ -45,6 +45,7 @@ pub mod ty_lower;
 pub mod ufcs;
 mod ufcs_buckets;
 mod ufcs_coherence;
+pub mod witness;
 
 use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
@@ -72,6 +73,11 @@ pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};
 pub use ufcs::index_ufcs_candidates;
 pub use ufcs_coherence::check_unit_overload_coherence;
+pub use witness::{
+    E_REMAP_COLLISION, E_REMAP_UNPROVED_INJECTIVE, InjectiveFnInfo, InjectivityCertificate,
+    KeyMapCheckResult, LambdaCheckInputs, UniqueFieldInfo, WitnessContext, check_key_lambda,
+    check_key_map_expr, collect_injective_annots, hash_witness_certificate, type_to_key_domain,
+};
 
 /// Builds the standard prelude augmented with built-in collection type names
 /// (`Map`, `Set`, `Range`, `Vec`) and constructors (`Map`, `Set`, `Bytes`).
