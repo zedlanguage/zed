@@ -1,0 +1,468 @@
+# 3. Collections, Remapping, Reductions, Joins, and Codecs
+
+This chapter specifies Zed's collection algebra: the remap conservation law,
+explicit grouping and the fixed injectivity witness catalog, ranking and sort
+stability, deterministic canonical-tree reductions and scans, the three-region
+join algebra, string carriers and views, push-pull edge duality, and composable
+stream/value codec stacks.
+
+---
+
+## 3.1 The Remap Conservation Law
+
+**Normative.** Every transformation of a collection's key structure
+(`m as k into k'`, elaborated to `reindex`) obeys the **Remap Conservation
+Law**:
+
+> Distinct input keypaths never merge silently into one output keypath. Every
+> keypath present in the source family corresponds injectively to a distinct
+> keypath in the target family unless entries are explicitly removed by
+> `discard` (`where`) or explicitly aggregated by `fold` (`><`).
+
+### Three Legal Structural Moves
+
+| Move | Shape | Meaning | Static Obligation |
+|---|---|---|---|
+| **Repack** | `(k1, k2) -> (k2, k1)` or nest/unnest | Reorders or regroups keypath coordinates without losing information | Bijection / injectivity witness |
+| **Widen** | `k -> (g(k, v), k)` | Adds a derived outer key while preserving the original key `k` as the inner residue | Automatically injective (`Residue` witness) |
+| **Truncate** | `(k1, k2) -> k1` | Drops an inner key level | Proved cardinality `<= 1` per `k1`, OR explicit `fold` (`><`) reducing the dropped level |
+
+### Empty-Level Preservation vs `#emptyLevelDropped`
+
+When filtering a nested family (`K1 ->? (K2 ->? V)`) with a multi-level
+prefix-closed `discard` (`TopDown`), an outer key `k1` whose inner entries are
+all discarded remains present with value `{}` (the empty family) rather than
+vanishing silently. Dropping outer keys whose inner level became empty is always
+explicit (e.g., `.where(inner -> inner::len > 0)` or an explicit drop policy
+flagged via `#emptyLevelDropped`).
+
+### Key Collision Errors
+
+If two distinct input keypaths may map to the same output key and no
+injectivity witness holds, the compiler **rejects** the remap at compile time
+with a closed repair menu:
+1. Widen via `.group(f)` (keeping source keys as an inner residue level).
+2. Aggregate colliding entries via a reduction (`><` or `with reducer(op)`).
+3. Supply a witness (use a catalog key map or attach a proved `@injective`
+   witness).
+
+---
+
+## 3.2 Grouping and the Injectivity Witness Catalog
+
+### Grouping Is Written, Never Implicit
+
+**Normative.** Grouping is the **Widen** move:
+
+```zed
+// m : K1 ->? V
+// m.group(f) : K2 ->? (K1 ->? V)
+byDept = employees.group(e -> e.dept);
+```
+
+Because `byDept[d]` retains the original employee key `k1`, no provenance is
+lost, lookups remain addressable by `(dept, empId)`, and subsequent reductions
+(`byDept.map(g -> g.map(e -> e.salary) >< (+))`) are explicit.
+
+- **`.image`:** Extracts the distinct set of values `Set(V)` from `K ->? V`
+  when explicit value deduplication is desired.
+- **`classes(links)`:** Partitions keys into equivalence classes under a link
+  relation `links`, producing a canonical `ClassId ->? (NodeId ->? ())`
+  partition derived deterministically from the minimum key in each connected
+  component.
+
+### Fixed Spec-Versioned Injectivity Witness Catalog
+
+**Normative.** To keep compilation deterministic and solver-independent across
+compiler versions, `reindex` injectivity is discharged by a fixed,
+spec-versioned catalog of syntactic and algebraic witnesses (in addition to
+`Identity` and `Residue`):
+
+1. **Identity / literal occurrence:** `k -> k` or constant-tagged injection
+   `k -> #tag(k)`.
+2. **Tupling and permutation:** Reordering or re-associating keypath tuples
+   (`(a, b, c) -> (c, (a, b))`).
+3. **Componentwise product:** `(a, b) -> (f(a), g(b))` where `f` and `g` are
+   independently witnessed injective.
+4. **Widening (residue retention):** `k -> (g(k, v), k)` for any `g`.
+5. **Strictly monotone integer or rational arithmetic:** `k -> a * k + b`
+   (`a != 0`), negation `k -> -k`, and strictly monotone piecewise functions on
+   disjoint intervals.
+6. **Contiguous modulo:** `k -> k mod p` (`p > 0`) when `dom(m)` is proved to
+   lie within an integer interval of length `<= p`.
+7. **Euclidean affine packing and unpacking:** `(i, j) -> i * W + j` when
+   `0 <= j < W` (with closed-form inverse `(idx div W, idx mod W)` under
+   Euclidean `div`/`mod`).
+8. **Full-column-rank integer affine maps:** `k -> A * k + b` over `int^d`
+   where integer matrix `A` has full column rank (`rank(A) == d`).
+9. **Verified `@injective` and `unique` facets:** A function carrying a
+   proof-grade `@injective` witness verified by `zed-verify`, or projection of
+   a field carrying a proven `unique` constraint (or `#transactional` store
+   unique constraint carrying `| #collision`; see
+   [Section 6.8](./06-ports-capabilities-and-units.md#68-stored-collections-and-schema-agreement)).
+
+---
+
+## 3.3 Ranking, Sort Stability, and `.orderedValues`
+
+**Normative.** Sorting and dense ranking convert an arbitrary ordered level into
+a dense rank family `int[0..<n] -> V`:
+
+- **`m.orderedValues`:** Bijectively reindexes `m : K ->? V` onto `0..<m::len`
+  in `m`'s key order.
+- **`m.sort(asc k1, desc k2, ...)`:** Reindexes `m` onto `0..<m::len` ordered
+  lexicographically by the specified key projections (`asc` / `desc`).
+
+### Sort Stability Theorem
+
+**Normative.** Whenever two entries `k_a ↦ v_a` and `k_b ↦ v_b` compare equal
+on every sort criterion in `m.sort(...)`, their relative order is broken
+**strictly by `m`'s source key order (`k_a < k_b`)**. Because `m`'s keys are
+distinct and totally ordered (otherwise `sort` requires an explicit tie-breaker
+completing the order), every sort defines a **unique deterministic bijection**,
+independent of sorting algorithm or parallel partitioning.
+
+---
+
+## 3.4 Reductions, Canonical Trees, and Scans
+
+**Normative.** Reduction collapses one collection level (`fold` in the kernel),
+written `m >< (op, z)`, `m.reduce(op, z)`, or specialized prelude forms
+(`m.sum`, `m.min`, `m.max`, `m.all`, `m.any`).
+
+### The Boom Hierarchy of Algebraic Carriers
+
+| Collection Level | Required Algebra on `(op, z)` | Examples |
+|---|---|---|
+| Ordered sequence / rank array | Associative monoid (or canonical tree for non-associative float ops) | `++`, matrix product, canonical `f64` `+` |
+| Bag / multiset | Associative + commutative monoid | `Int` `+`, `Int` `*`, `unordered` float `+` |
+| Set (key-only) | Associative + commutative + idempotent semilattice | `min`, `max`, `bitOr`, `bitAnd`, `&&`, `\|\|` |
+
+### Identity Is Explicit Data
+
+Every monoid fold supplies its exact identity `z` as an explicit value (returned
+on empty families by Law 7):
+
+| Operator | Carrier | Exact Identity `z` | Normative Reason |
+|---|---|---|---|
+| `+` | `Int`, `Rat` | `0`, `0r` | Exact additive identity |
+| `+` | `f64`, `f32`, `f16`, `bf16` | **`-0.0`** | Unique IEEE additive identity: `(-0.0) + (-0.0) == -0.0`, whereas `(+0.0) + (-0.0) == +0.0` |
+| `*` | `Int`, `Rat`, floats | `1`, `1r`, `1.0` | Exact multiplicative identity |
+| `bitAnd` | `Int` (unbounded two's complement) | **`-1`** | Infinite leading 1-bits (`-1 & x == x` for all `x: Int`) |
+| `bitOr`, `bitXor` | `Int` | `0` | Exact bitwise identity |
+| `&&` / `\|\|` | `Bool` | `true` / `false` | Boolean monoid identities |
+| `++` | `Utf8String`, `Bytes`, `[T]` | `""`, `[]` | Sequence identity |
+
+### Canonical Balanced Binary-Decomposition Tree
+
+**Normative.** Floating-point addition and multiplication are **not**
+associative (`(a + b) + c != a + (b + c)`). To guarantee bit-identical results
+across sequential, SIMD, multicore, and distributed execution while keeping
+rounding error logarithmic, `Default` and `CanonicalTree` reductions over an
+ordered sequence `x_0, x_1, ..., x_{n-1}` of length `n` are defined inductively
+by **binary decomposition**:
+
+```text
+reduce_tree([])       = z
+reduce_tree([x0])     = x0
+reduce_tree(x[0..<n]) = op(reduce_tree(x[0..<p]), reduce_tree(x[p..<n]))
+                        where p = largest power of 2 strictly less than n
+```
+
+- **Tree depth:** `⌈log2 n⌉`.
+- **Error bound:** `O(ε log n)` worst-case rounding error (versus `O(ε n)` for
+  left-to-right summation).
+- **Parallel determinism:** Parallel workers may reduce disjoint maximal
+  power-of-two subtrees concurrently in any schedule and combine partial roots
+  at the exact canonical split points, yielding **bit-identical** outputs at any
+  core count `P`.
+
+### Reduction Policies
+
+| Policy | Behavior | Determinism |
+|---|---|---|
+| `Default` | Exact associative fold for exact carriers (`Int`, `Rat`, `Bool`); `CanonicalTree` for IEEE floats | Bit-identical across schedules |
+| `CanonicalTree` | Explicit canonical balanced binary-decomposition tree on any carrier | Bit-identical across schedules |
+| `Compensated` | Neumaier compensated `(sum, err)` summation combined on the canonical balanced tree (`O(ε)` error) | Bit-identical across schedules |
+| `Unordered` | Opt-in arbitrary reassociation/reordering requiring associativity + commutativity evidence | Explicitly nondeterministic for floats (enumerated in the determinism contract) |
+
+### Unlifted-Carrier Rule for Failures in Reductions
+
+**Normative.** A binary operator `op : (V, V) -> V` is **not** silently lifted
+over loose failure atoms. If `m : K ->? (V | #err)` contains failure atoms and
+`op` does not accept `#err` (`consumes_atoms == false`):
+
+- The fold aborts and returns the failures without running `op` on partial good
+  elements.
+- To reduce valid entries while preserving failures as inspectable data, split
+  the family explicitly:
+
+```zed
+good = xs.where(v -> !(v is #atom));
+bad  = xs.where(v -> v is #atom);
+total = good >< ((+), 0);
+```
+
+Complementary `where` filters over the same source fuse in `zed-opt` into a
+single traversal with two builders, paying one pass while keeping failure
+handling completely explicit.
+
+### First-Class Prefix Scans
+
+**Normative.** Sequential prefix recurrences `y[i] = op(y[i - 1], x[i])` are
+parallelized by parallel prefix scan whenever `op` is associative, and more
+generally whenever state-transition composition (`f_i(s) = op(s, x[i])`, which
+is **always** associative under function composition `∘`) admits a finite
+representation. Three synthesis paths dispatch on the accumulator's tracked
+domain:
+
+1. **Finite-state accumulators:** Compiled to transition-table monoids run via
+   parallel prefix scan.
+2. **Semiring-affine accumulators:** Recurrences affine over `(+, *)`,
+   `(max, +)`, `(min, +)`, `(max, min)`, or `(or, and)` compile to small
+   matrix-multiplication monoids (making maximum subarray / Kadane's algorithm
+   and linear recurrences `O(log n)`-span parallel scans).
+3. **Linear-arithmetic accumulators:** Synthesized via weak right inverse
+   (third-homomorphism theorem) with obligations discharged in Presburger
+   arithmetic.
+
+---
+
+## 3.5 The Three-Region Join Algebra
+
+**Normative.** Joining two families `A : K ->? V_A` and `B : K ->? V_B` over a
+common key space `K` partitions `dom(A) ∪ dom(B)` into three disjoint Venn
+regions:
+
+1. **Left-only:** `L = dom(A) \ dom(B)`
+2. **Both:** `M = dom(A) ∩ dom(B)`
+3. **Right-only:** `R = dom(B) \ dom(A)`
+
+Each region is assigned one of three policies: `#keep`, `#drop`, or
+`#assertEmpty`.
+
+### Policy Catalog (15 Meaningful Triples)
+
+Out of `3^3 = 27` triples, `12` are degenerate (either dropping/forbidding all
+entries or keeping nothing), leaving **15 meaningful relational joins**. The
+principal named forms are:
+
+| Named Form | `(Left-only, Both, Right-only)` | Result Value Type | Meaning |
+|---|---|---|---|
+| `innerJoin` / `join` | `(#drop, #keep, #drop)` | `(V_A, V_B)` | Keys present in both `A` and `B` |
+| `zip` | `(#assertEmpty, #keep, #assertEmpty)` | `(V_A, V_B)` | Exact keyspace equality (`dom(A) == dom(B)`) |
+| `leftJoin` | `(#keep, #keep, #drop)` | `(V_A, V_B \| #none)` | All keys of `A`; `#none` where `B` lacks `k` |
+| `rightJoin` | `(#drop, #keep, #keep)` | `(V_A \| #none, V_B)` | All keys of `B`; `#none` where `A` lacks `k` |
+| `outerJoin` | `(#keep, #keep, #keep)` | `(V_A \| #none, V_B \| #none)` | Union of keys; `#none` on missing sides |
+| `leftAntiJoin` | `(#keep, #drop, #drop)` | `V_A` | Keys of `A` absent from `B` |
+| `rightAntiJoin` | `(#drop, #drop, #keep)` | `V_B` | Keys of `B` absent from `A` |
+| `symmetricDiff` | `(#keep, #drop, #keep)` | `#left(V_A) \| #right(V_B)` | Keys present in exactly one side |
+| `disjointUnion` (`⊎`) | `(#keep, #assertEmpty, #keep)` | `V_A \| V_B` | Disjoint key domains (`dom(A) ∩ dom(B) == ∅`) |
+
+### Static Region Deletion, `#none` Distinction, and Flat Chains
+
+- **Static region deletion:** If static domain bounds prove a region empty
+  (for instance, two arrays both typed `int[0..<n] -> T`), `#assertEmpty` is
+  discharged at compile time with zero runtime check, and `#keep` on that
+  empty region adds no `#none` to the output value type.
+- **Missing `#none` vs stored `#none`:** When `V_B` already includes `#none`
+  (e.g., a nullable store column), a `leftJoin` distinguishes "row absent"
+  (`#notFound` / outer absence) from "row present with stored `#none`" rather
+  than conflating the two.
+- **Flat chain tuples vs parenthesized slots:** A flat chain
+  `A.join(B).join(C)` produces flat 3-tuples `(a, b, c)` (key sets read left
+  to right for query planning), whereas explicit grouping `A.join((B.join(C)))`
+  preserves nested tuple structure `(a, (b, c))`.
+
+---
+
+## 3.6 Strings, Character Carriers, and Named Views
+
+**Normative.** Text in Zed separates wire/storage representation from character
+level explicitly through four string carriers and named `::` views. `Utf8String`
+(the sole string-literal type), `Bytes`, and `char32` are core built-ins from
+`R1`–`R3`; `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16`
+extend the same carrier and `::` view model in `R5` codecs and standard
+libraries.
+
+### Four String Carriers and Character Types
+
+| Carrier | Stored Unit | Character Level | Count Unit | Validity Invariant |
+|---|---|---|---|---|
+| `U8String` | `u8` / `char8` | Raw bytes (`u8`) | `B` (bytes) | Arbitrary byte sequence (no UTF-8 check) |
+| `Utf8String` | Validated UTF-8 `u8` | Unicode scalar values (`char32`) | `codepoint` (bytes via `::u8` in `B`) | Always well-formed UTF-8 |
+| `Utf16String` | `char16` | UTF-16 code units (`char16`) / scalar values via `::codepoints` | `char16` | Sequence of 16-bit units (surrogates validated on `::codepoints`) |
+| `Utf32String` | `char32` | Unicode scalar values (`char32`) | `codepoint` | Always valid Unicode scalar values |
+
+### Named Views and Normalization
+
+Every string exposes named `::` views that act as ordinary families (and are
+defined as codec layer chains over the carrier's stored units):
+
+- `s::u8` — raw byte family (`int[0..<b] -> u8`, length in `B`).
+- `s::char8` — 8-bit character view (`B`).
+- `s::chars` / `s::codepoints` — Unicode scalar value family (`codepoint`).
+- `s::nfc`, `s::nfd`, `s::nfkc`, `s::nfkd` — Unicode UAX #15 normalization
+  views (lossy branching layers: `==` on strings never normalizes implicitly;
+  compare normalized views explicitly when canonical equivalence is wanted).
+- User-defined views via `countedIn(u)` (e.g.,
+  `type Grapheme = Utf8String with countedIn("grapheme");`).
+
+**Cost Model (Cursor vs Lazy Index).** Sequential traversal of `s::codepoints`
+runs as an `O(n)` zero-allocation cursor directly over UTF-8 bytes. Random
+indexing `s::codepoints[k]` builds a compact block-offset index lazily on first
+random lookup (`O(n)` once) and serves subsequent lookups in `O(1)`/`O(log n)`.
+
+### Sorted Views and Order Reversal (`rev(o)`)
+
+- **Hash-consed sorted views:** Multiple consumers requesting the same sorted
+  order of a collection share a single hash-consed sorted index node.
+- **`rev(o)` and Law 28:** Reversing an order flips comparison metadata in
+  `O(1)` without copying storage. Folding over `rev(m)` satisfies Law 28:
+  `fold(rev(m), op, z) = fold(m, flip(op), z)` (with Cayley function-carrier
+  lifting for non-associative sequential scans).
+
+---
+
+## 3.7 Push–Pull Edge Duality
+
+**Normative.** Every dataflow transformation between a source family `S` and a
+target family `T` admits both a pull orientation (demand `T[k']`, compute
+required `S[k]`) and a push orientation (given delta on `S[k]`, emit delta on
+`T[k']`). How efficiently an edge executes in both directions is classified
+into four invertibility tiers:
+
+| Tier | Edge Class | Key Map Property | Pull Cost | Push Cost | Examples |
+|---|---|---|---|---|---|
+| 1 | **Bijective** | Closed-form bijection `φ`, `φ^{-1}` | `O(1)` | `O(1)` | `k -> k + c`, transpose `(i, j) -> (j, i)`, `CanonicalCodec` |
+| 2 | **Injective (Inverse / Bisect)** | Injective with analytic inverse or monotone `O(log n)` bisection | `O(1)` or `O(log n)` | `O(1)` | Affine pack, strictly monotone map, `Codec` |
+| 3 | **Finitely Invertible** | Non-injective with statically bounded finite preimage (`card(φ^{-1}(k')) <= B`) | `O(B)` | `O(1)` | Stencil / tile window `i -> i div B` |
+| 4 | **Backlinked / General** | Unbounded or data-dependent preimage | Indexed lookup (secondary index / backlink) | `O(1)` delta update | `group(f)`, arbitrary hash rekey, `LossyCodec` |
+
+- **Compositional meet rule:** Composing edge `e1` and edge `e2` yields the
+  meet (weakest tier) of their classes (`Bijective > Injective >
+  FinitelyInvertible > Backlinked`).
+- **Reduction is the sole keypath fan-in:** Non-reductive edges preserve
+  keypaths (at worst via widening); only `fold` merges multiple keypaths into a
+  single value.
+
+---
+
+## 3.8 Layered Codecs (`via` and `then`)
+
+**Normative.** Every port carries raw bytes (`p::bytes : Stream(u8)`, keyed by
+byte offset in `B` from `0`), and every file, socket, process pipe, stored
+collection, or string view transforms bytes into typed values through a
+composable stack of **codec layers**.
+
+### Three Codec Classes
+
+Codec layers mirror push-pull invertibility on streams. Three loose decode
+failure atoms have fixed prelude payload types:
+
+- `#badEncoding(at: int, layer: Utf8String, why: Utf8String)`
+- `#syntaxError(pos: int, expected: [Utf8String], open: [#open(rule: Utf8String, pos: int)])`
+- `#parseError(pos: int, expected: [Utf8String], open: [#open(rule: Utf8String, pos: int)], msg: Utf8String)`
+
+`at` and `pos` always count **byte offsets in `B` from the base byte stream**,
+propagated across arbitrarily deep stacks so a failure in layer 4 reports the
+exact byte offset in the underlying input.
+
+```zed
+type LossyCodec(positional W, positional V) = {
+  name: Utf8String,
+  decode: (Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)))
+          -> Stream(V | #badEncoding(..) | #syntaxError(..) | #parseError(..)),
+  encode: (Stream(V)) -> Stream(W),
+};
+
+interface Codec(positional W, positional V) {
+  name: Utf8String,
+  decode: (Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)))
+          -> Stream(V | #badEncoding(..) | #syntaxError(..) | #parseError(..)),
+  encode: (Stream(V)) -> Stream(W),
+  law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
+}
+
+interface CanonicalCodec(positional W, positional V) {
+  import Codec(W, V),
+  law canonical(ws: Stream(W), vs: Stream(V)) =
+    (decode(ws) == vs).implies(encode(vs) == ws),
+}
+```
+
+### Stack Composition (`then`) and Bidirectional Port Views (`via`)
+
+- **`a.then(b)`:** Composes `a : Codec(A, B)` with `b : Codec(B, C)` into
+  `Codec(A, C)` (`decode = ws -> b.decode(a.decode(ws))`,
+  `encode = vs -> a.encode(b.encode(vs))`). The stack's class is the **meet**
+  of its layers' classes (`CanonicalCodec > Codec > LossyCodec`), proved by
+  three-step induction on `roundTrip` and `canonical`.
+- **`s.via(c)`:** On an input stream or finite `[W]`, evaluates `c.decode(s)`;
+  on an output port push target (`out = p::bytes.via(c); out <- vs;`), encodes
+  pushed items through `c.encode`.
+- **Count unit of decoded streams:** Keyed from `0` in the count unit of `V`:
+  `B` for `u8`/`char8`, `char16` for `char16`, `codepoint` for `char32`, `u`
+  for a type declared with `countedIn(u)`, and dimensionless item count `1`
+  otherwise.
+- **Multiple views of one port:** Reading `m.stdin` and `m.stdin::bytes` reads
+  the same underlying byte stream (streams are values; reading consumes
+  nothing). Pushing to `m.stdout` and `m.stdout::bytes` orders both pushes on
+  one port without interleaving bytes mid-push.
+
+### `Lines` and Standard Prelude/Library Layers
+
+```zed
+type Line = (s: Utf8String where !s.contains("\n") && !s.contains("\r"));
+type RawLine = (s: Utf8String where !s.contains("\n"));
+type Lines = Stream(Utf8String);
+
+textLines = utf8Text().then(lines());
+```
+
+| Layer | Type | Class | Semantics |
+|---|---|---|---|
+| `utf8Text()` | `u8` ↔ `char32` | `CanonicalCodec` | Rejects overlong/surrogate/truncated bytes as `#badEncoding`, resynchronizing at next non-continuation byte |
+| `utf8Text(invalid: #replace)` | `u8` ↔ `char32` | `Codec` | Replaces each maximal ill-formed subpart with U+FFFD (WHATWG rule) |
+| `utf16Text(endian:)`, `utf32Text(endian:)` | `u8` ↔ `char32` | `CanonicalCodec` (`Codec` with `#replace`) | Endian-explicit UTF-16/UTF-32 codecs |
+| `utf16Units()` | `char16` ↔ `char32` | `CanonicalCodec` | Surrogate pair codec backing `Utf16String` |
+| `normalize(form)` (`#nfc`..`#nfkd`) | `char32` ↔ `char32` | `LossyCodec` | UAX #15 normalization backing `::nfc`..`::nfkd` |
+| `lines()`, `lines(newline: #crlf)` | `char32` ↔ `Line` / `Utf8String` | `Codec(char32, Line) & LossyCodec(char32, Utf8String)` | Reads `\n`, `\r\n`, and lone `\r` incrementally without blocking after `\r`; writes `\n` (or `\r\n` if specified); empty input has 0 lines |
+| `rawLines()` | `char32` ↔ `RawLine` / `Utf8String` | `Codec(char32, RawLine) & LossyCodec(char32, Utf8String)` | Splits on `\n` only, preserving `\r` |
+| `records(T)` (struct grammar) | `u8` or `char32` ↔ `T` | `Codec` (`CanonicalCodec` when canonical) | Derived from struct grammar or foreign `Ptr`-free C struct (zero-padding on encode) |
+| `json(T)`, `csv(T)` | `char32` ↔ `T` | `Codec` | Uses `T::names` for headers/fields; missing level name is a compile error |
+| `each(c)` | `[W]` ↔ `V` | Class of `c` | Decodes each framed item whole |
+| `delimited(b)`, `lengthPrefixed(width:, endian:)`, `fixedSize(n)` | `u8` ↔ `[u8]` | `CanonicalCodec` | Byte framing (`n`/`width` in `B`) |
+| `escaped()` | `char32` ↔ `char32` | `CanonicalCodec` | Control-char escaping used by `log` port |
+| `base64()`, `hex()`, `contentLength()` | `char32`/`u8` ↔ `u8`/`[u8]` | `CanonicalCodec` | Standard library canonical encodings and JSON-RPC framing |
+| `deflate()`, `gzip()`, `zstd()`, `crc32Checked(...)`, `aesGcm(key:)` | `u8` ↔ `u8`/`[u8]` | `Codec` | Standard/library compression, integrity, and authenticated encryption |
+
+### Streaming Windows, Zero-Copy Cost, and Static Class Discharge
+
+- **Streaming windows:** A layer's memory is bounded by its inferred dependence
+  window (`utf8Text()`: at most 3 unfinished bytes; `lines()`: current line;
+  `map`: 1 item). An input ending inside an incomplete item emits
+  `#badEncoding(why: "the input ended inside ...")` as the final item.
+- **Zero-copy reference-counted blocks:** Runtime reads land in
+  reference-counted byte blocks; items wholly inside a block are returned as
+  zero-copy views, while items straddling two reads copy once into a doubling
+  buffer (`O(1)` amortized byte copies). Seekable or independently framed
+  formats (`fixedSize`, `lines`, BGZF) decode frames in parallel as `map`.
+- **Static codec class verification:** The checker certifies `Codec` /
+  `CanonicalCodec` without running code via five routes: (1) struct grammar
+  emission-disjointness by construction, (2) stack induction (`then`), (3)
+  unit-checked prelude/library proofs, (4) pointwise ladder proof over `map`
+  inverses, or (5) explicit user `proof` block.
+
+---
+
+## Cross-References
+
+- Kernel `reindex`, `discard`, `fold`, and Laws 1–10 / 24–28:
+  [Chapter 1: Kernel Calculus](./01-kernel-calculus.md)
+- IEEE 754-2019 conformance and failure bubbling:
+  [Chapter 2: Values, Equality & Failure](./02-values-and-equality.md)
+- `patch` and `splice` over keyed and rank levels:
+  [Section 4.5](./04-generations-and-recursion.md#45-batch-mutation-patch-and-positional-edits-splice)
+- Ports, byte streams, and stored collection formats:
+  [Chapter 6: Ports, Capabilities & Units](./06-ports-capabilities-and-units.md)

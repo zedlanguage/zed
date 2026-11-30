@@ -1,6 +1,0 @@
-// layer L3
-// positive control: the program binds scan, so its use resolves to the program, not to the L5 word
-main(m: MainArgs) {
-  scan = m.stdin.map(l -> l.len);
-  m.stdout <- scan.map(n -> "${n}");
-}

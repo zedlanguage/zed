@@ -1,0 +1,70 @@
+# Part V: Compilation and Runtime
+
+This part specifies how verified Zed programs are represented in intermediate form, staged and partially evaluated, optimized with independently checkable certificates, lowered to native and heterogeneous targets, executed by the runtime and memory system, and integrated with foreign code and libraries.
+
+Part V is normative for compiler and runtime implementations across nested architectural layers `R0`–`R9` (see [plan_dag.md](../../docs/plan_dag.md)) and follows the crate layering and Rust engineering invariants in [RUST_STANDARDS.md](../../RUST_STANDARDS.md).
+
+## Reading Guide
+
+| Chapter | Document | Normative Scope |
+|---|---|---|
+| 5.1 | [01-zir-and-memory.md](./01-zir-and-memory.md) | Canonical RVSDG ZIR (`zed-zir`), explicit `EdgeFact` annotations, α-invariant BLAKE3 content addressing, lossless codecs, legalization, dominator tail-lambda contification, construction-rank acyclicity, Perceus exact RC/borrow/reuse, arenas, regions, stack bounds, and `@cryptosafe` secret wiping. |
+| 5.2 | [02-interleaved-check-pe-dag.md](./02-interleaved-check-pe-dag.md) | Fact-level interleaved checking and partial evaluation (`zed-stage`), zero-duplication PE-blocker barrier, dynamic Check-to-PE promotion, `GuardSelect` pruning, `PreSpecZir` vs `ResidualZir`, unified `mix` staging, Futamura projections, `--total`/`@total` termination, and resource verdicts. |
+| 5.3 | [03-optimization-and-certs.md](./03-optimization-and-certs.md) | 28-law algebraic catalog, two-tier e-graph saturation with flattened AC multisets, abelian/ring normal forms, Weld loop and builder fusion, parallelization and fixpoint synthesis dispatch, NTT+CRT exact convolution, rope slice rewrites, witness-carrying certificates (`zed-opt` / `zed-verify`), debug-build location filtering, and cross-compiler survey methodology. |
+| 5.4 | [04-codegen-and-targets.md](./04-codegen-and-targets.md) | SSA Cranelift JIT/AOT lowering (`zed-codegen`), `< 1 MB` standalone binaries, DWARF 5, ZIR-level ThinLTO/WHOPR linking, MLIR/LLVM and pure-Zed self-hosted backends, all 7 compilation targets (Native, Wasm, GPU, Distributed, Hardware, FFI/Auto-RPC, Microcontrollers), port capability matrices, and constant-time `@cryptosafe` lowering. |
+| 5.5 | [05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md) | 16-byte `Word` runtime ABI (`zed-rt`), 6 compiler-chosen execution strategies, heartbeat work-stealing, deterministic placement approximation, symbolic+calibrated cost models, `@memoized` and `@memoizationArena` with automatic SCC-invariant factoring, unified arena taxonomy, DBSP/Adapton incremental execution, live edits, and fault tolerance/robustness primitives. |
+| 5.6 | [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md) | `@foreign` calls and structs, ownership and lifetime facets, resource and library-state tokens, DAG-postorder stop-release protocol, dedicated OS threads, isolated child processes, OS sandboxing (`restrict`), opaque/integer handles, callbacks, FP-environment isolation, and symmetric `O(N)` DAG-preserving C library export (`--c-library`). |
+
+## End-to-End Compilation and Execution Pipeline
+
+```text
+  Source & Imports
+        │
+        ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Interleaved Check ↔ PE CompileDag (zed-check L2 ↔ zed-stage L3)    │
+  │  • PE-barrier zero-duplication PE-before-Check scheduling           │
+  │  • Dynamic Check → PE promotion & GuardSelect dead-arm pruning      │
+  │  • PreSpecZir (::zir) ──▶ mix staging ──▶ ResidualZir (::residual)  │
+  └─────────────────────────────────────────────────────────────────────┘
+        │  validated RVSDG ZirModule + EdgeFacts + α-invariant BLAKE3
+        ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Proof-Carrying Optimization (zed-opt L3 ──▶ zed-verify L3)         │
+  │  • Contification (Fluet-Weeks/Kennedy) + 28 laws + 2-tier e-graph   │
+  │  • Weld fusion, parallel/fixpoint synthesis, string-slice rewrites  │
+  │  • Independent certificate verification (zed-verify ≠ zed-opt)      │
+  └─────────────────────────────────────────────────────────────────────┘
+        │  certified ZirModule + verified Perceus RC/borrow/reuse plan
+        ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Legalization, Lowering & Linking (zed-codegen L4, zed-driver L4)   │
+  │  • Cranelift SSA JIT/AOT (R1–R7), pure-Zed backend (R8), MLIR/LLVM  │
+  │  • Targets: Native, Wasm, GPU, Distributed, HDL, C Library, MCU     │
+  │  • Content-addressed ZIR ThinLTO/WHOPR + LLD standalone linking     │
+  └─────────────────────────────────────────────────────────────────────┘
+        │  executable / library / Wasm / kernel
+        ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Standalone Native Runtime (zed-rt, zero workspace dependencies)    │
+  │  • 16B Word ABI, exact RC (zero cycle GC), Perceus reuse, slabs     │
+  │  • 6 execution strategies, heartbeat work-stealing, @memoized       │
+  │  • DBSP/Adapton incremental waves, capability ports, FFI isolation  │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+## Normative Conventions
+
+1. **Normative vs. Rationale:** Requirement statements written with **must**, **must not**, **shall**, or inside numbered specification rules are normative. Blocks marked `> **Note (Rationale):**` or subsections titled **Design Rationale** explain motivation, trade-offs, and implementation guidance without adding extra language obligations.
+2. **Strict Layering:** Every runtime artifact (`zed-rt`) has zero dependencies on compiler, solver, or code-generator crates. Every verification pass (`zed-verify`) depends only on `zed-hash`, `zed-kernel`, and `zed-zir`—never on `zed-opt` or `zed-check`—so a defect in an optimizer or checker cannot mask itself during verification.
+3. **Numeric and Failure Defaults:** Strict IEEE 754 `f64`/`f32` semantics with canonical quiet NaN and `totalOrder` apply everywhere by default; relaxed precision is strictly opt-in via `@approx(...)`, `Fixed(m, n)`, or `Quant(...)` (see [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md)). Every failure-handling branch in Zed code uses explicit failure-atom matching (`else #atom -> fallback` or `else #_ -> fallback`).
+4. **Complexity and Refusal Contract:** All compiler analyses and solvers operate within `O((V + E) log V)` or documented polynomial bounds with deterministic structural refusal on inputs outside their tractable fragment (see [02-domains-and-solvers.md](../04-type-system-and-verification/02-domains-and-solvers.md)).
+
+## Cross-Part Links
+
+- **Master Specification Index:** [design/README.md](../README.md)
+- **Part I — Philosophy & Overview:** [01-design-philosophy.md](../01-philosophy-and-overview/01-design-philosophy.md), [02-language-overview.md](../01-philosophy-and-overview/02-language-overview.md)
+- **Part III — Core Calculus & Semantics:** [01-kernel-calculus.md](../03-core-calculus-and-semantics/01-kernel-calculus.md), [04-generations-and-recursion.md](../03-core-calculus-and-semantics/04-generations-and-recursion.md), [05-streams-waves-and-dbsp.md](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md), [06-ports-capabilities-and-units.md](../03-core-calculus-and-semantics/06-ports-capabilities-and-units.md)
+- **Part IV — Type System & Verification:** [02-domains-and-solvers.md](../04-type-system-and-verification/02-domains-and-solvers.md), [04-facets-units-and-security.md](../04-type-system-and-verification/04-facets-units-and-security.md), [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md), [06-contracts-and-proofs.md](../04-type-system-and-verification/06-contracts-and-proofs.md)
+- **Part VI — Tooling & Architecture:** [02-self-hosting-and-bootstrap.md](../06-tooling-and-architecture/02-self-hosting-and-bootstrap.md), [03-compiler-architecture.md](../06-tooling-and-architecture/03-compiler-architecture.md)
+- **Part VII — Bibliography:** [bibliography.md](../07-references/bibliography.md)

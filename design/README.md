@@ -1,0 +1,123 @@
+# The Zed Language Specification & Architecture
+
+This directory contains the authoritative specification and implementation architecture for the **Zed** programming language. It defines the language from its founding dataflow premise through its lexical and syntactic grammar, core 7-generator semantics, set-theoretic type and domain system, facets and verification kernel, compilation and runtime model, and tooling and self-hosting architecture.
+
+Every document in this specification is synchronized with the executable artifacts in this repository:
+
+- **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
+- **Standard Prelude (in Zed):** [`../zed/prelude/core.zed`](../zed/prelude/core.zed) and [`../zed/prelude/math.zed`](../zed/prelude/math.zed)
+- **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)
+- **Implementation Plan DAG (`R0`–`R9`):** [`../docs/plan_dag.md`](../docs/plan_dag.md)
+- **Workspace Engineering Standards:** [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md)
+- **Repository Overview:** [`../README.md`](../README.md)
+
+---
+
+## Normative Conventions
+
+Throughout `design/`, normative requirements and informative explanations are explicitly separated:
+
+- The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** denote normative conformance requirements (following RFC 2119). A conforming Zed compiler, interpreter, verifier, or formatter obeys every **MUST** / **SHALL** rule in the chapters covering its supported architectural layer (`R0`–`R9`).
+- Callout blocks labeled **Note (informative)**, **Rationale (informative)**, and **Example (informative)** provide motivation, comparisons, or illustrations; they do not add requirements beyond the normative rules.
+- Where prose in Part II and a grammar production in `../zed/grammar/{lexical,syntax,notation}.peg` appear to disagree on token acceptance, the PEG file defines the syntactic acceptance boundary and the prose defines the static-semantic rejection and repair rules applied after parsing.
+- Typing judgments in prose use spaced colons (`e : T`); valid Zed source text writes colons flush against names (`x: T = e;`). Lines marked `// ✗` inside code blocks denote programs that a conforming compiler **MUST** reject.
+
+---
+
+## Specification Map (7 Parts, 30 Chapters)
+
+### [Part I — Philosophy and Overview](01-philosophy-and-overview/README.md)
+
+Foundational goals, the acyclic dataflow premise, an example-driven tour of the surface language, and tracked open design questions.
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [I.1](01-philosophy-and-overview/01-design-philosophy.md) | Design Philosophy, Goals & Pillars | Fundamental Principle, `G1`–`G10`, formal limits, structural consequences, query-iteration duality, `P1`–`P13`, `R0`–`R9` layering, non-goals |
+| [I.2](01-philosophy-and-overview/02-language-overview.md) | Language Overview & Power Gallery | End-to-end tour of Zed's surface constructs and 20 representative programs illustrating core mechanisms |
+| [I.3](01-philosophy-and-overview/03-open-design-questions.md) | Open Design Questions & Surface Ratifications | Tracked open language-design items and upcoming ring API ratifications with working defaults |
+
+### [Part II — Lexical and Syntactic Structure](02-lexical-and-syntax/README.md)
+
+Exact tokenization, PEG surface grammar, disambiguation, kernel desugaring, and canonical round-trip formatting.
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [II.1](02-lexical-and-syntax/01-lexical-structure.md) | Lexical Structure | UTF-8 NFC & BOM checks, 12-codepoint `Bidi_Control` ban, ASCII identifiers, 37 keywords, numbers, strings & interpolation, atoms, annotations, infix tokens, comments |
+| [II.2](02-lexical-and-syntax/02-grammar-and-surface.md) | Surface Grammar & Desugaring | PEG notation, `HEAD` flag, 15-tier expression ladder, type & pattern ladders, remap/join calculus, embedded grammars, `DocFence`, kernel desugaring |
+| [II.3](02-lexical-and-syntax/03-canonical-formatting.md) | Canonical Minimal-Parentheses Formatting | Round-trip fixed-point laws, AST-only formatter purity, precedence constants, head-safety & block-start guards, layout & trivia rules |
+
+### [Part III — Core Calculus and Operational Semantics](03-core-calculus-and-semantics/README.md)
+
+The 7-generator pure semantic kernel, values, keypaths, collections, generations, streams, DBSP incrementality, and capability ports.
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [III.1](03-core-calculus-and-semantics/01-kernel-calculus.md) | The 7-Generator Kernel Calculus | `fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`; evaluation order independence; algebraic kernel laws |
+| [III.2](03-core-calculus-and-semantics/02-values-and-equality.md) | Values, Morphisms & Equality | Universal morphism model, structural records & tuples, IEEE `totalOrder`, failure atoms, extensional equality |
+| [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) | Collections, Keypaths, Remapping & Joins | Keypath provenance, remap collision law, witness catalog, grouping, ordering, scans, 3-region joins |
+| [III.4](03-core-calculus-and-semantics/04-generations-and-recursion.md) | Generations, Loops & Recursion | Time-ordered frames (`-1` sentinel, `t`), `while`/`until`/`break;` checkpoints (`U_k`), `#skippedByBreak`, definedness & lattice `fix` |
+| [III.5](03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) | Streams, Waves & DBSP Incrementality | Ordered streams, bounded epoch waves, `Z^-1` delay, differential delta operators, arrangement sharing, push-pull fusion |
+| [III.6](03-core-calculus-and-semantics/06-ports-capabilities-and-units.md) | Ports, Capabilities, Codecs & Units | Pure-by-default I/O via `MainArgs`, capability grants, replay determinism, lossless codecs, unit/module system & `@hash` pinning |
+
+### [Part IV — Type System, Domains, Facets and Verification](04-type-system-and-verification/README.md)
+
+Set-theoretic semantic subtyping, polynomial abstract domains, bidirectional checking, facets, numerics, proofs, and diagnostics.
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [IV.1](04-type-system-and-verification/01-set-theoretic-types.md) | Set-Theoretic Types & Subtyping | Carriers, unions/intersections/complements/differences, DNF, open/closed records, coinductive subtyping, emptiness |
+| [IV.2](04-type-system-and-verification/02-domains-and-solvers.md) | Domains & Tractable Relational Solvers | Exact intervals, finite sets, congruences, IEEE float intervals, `O(n log n)` difference/UTVPI/acyclic-linear core, WTO solver, deterministic structural refusal |
+| [IV.3](04-type-system-and-verification/03-checking-and-narrowing.md) | Type Checking, Narrowing & Overloads | Bidirectional Rules 1–6, occurrence narrowing, failure-atom bubbling (`else #atom -> d`), exhaustive `match`, UFCS & overload dispatch |
+| [IV.4](04-type-system-and-verification/04-facets-units-and-security.md) | Facets, Physical Units & Security | Unified facet mechanism, dimensional analysis (`Q^n`), affine/log units, taint tracking, sanitizers, `@cryptosafe` constant-time guarantees |
+| [IV.5](04-type-system-and-verification/05-numerics-and-approx.md) | Numerics, Linear Algebra & Opt-In Approximation | Strict IEEE `f64`/`f32` default, precision lattice, `@approx`, `Fixed(m, n)`, `Quant(...)`, seeded stochastic rounding, tensors, forward/reverse AD |
+| [IV.6](04-type-system-and-verification/06-contracts-and-proofs.md) | Contracts, Laws, Cost Bounds & Proof Kernel | `@ensure`/`@invariant`, discharge ladder, symbolic Taylor error bounds, `@cost` assertions, sealed `zed-verify` certificate kernel |
+| [IV.7](04-type-system-and-verification/07-diagnostics-and-repairs.md) | Diagnostics & Verified Repair Menus | 4-part rejection contract (witness, span/rule-hash, verified closed repair menu, causal derivation), stable `--suppress` hashes |
+
+### [Part V — Compilation, Staging, Optimization and Runtime](05-compilation-and-runtime/README.md)
+
+ZIR representation, interleaved checking and partial evaluation, certificate-verified optimization, codegen targets, runtime, and C FFI.
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [V.1](05-compilation-and-runtime/01-zir-and-memory.md) | ZIR Representation & Perceus Memory Planning | RVSDG graph arena, typed `EdgeFact`s, alpha-invariant BLAKE3 addressing, borrow inference, exact RC, Perceus reuse, contification |
+| [V.2](05-compilation-and-runtime/02-interleaved-check-pe-dag.md) | Interleaved Check/PE DAG & Multi-Stage `mix` | Fact-level `CompileDag`, `pe_dirty` zero-duplication barrier, binding-time specialization, `::zir` introspection, `ends()` |
+| [V.3](05-compilation-and-runtime/03-optimization-and-certs.md) | Algebraic Optimization, Fusion & Certificates | 28 algebraic laws, Weld builder fusion, congruence-closure e-graphs, cost models, independent `zed-verify` certificates |
+| [V.4](05-compilation-and-runtime/04-codegen-and-targets.md) | Code Generation & Execution Targets | SSA Cranelift JIT/AOT (`< 1 MB` static binary, DWARF5), SIMD, opt-in quantization lowering, Wasm, MCU/HDL, GPU/MLIR, pure-Zed backend |
+| [V.5](05-compilation-and-runtime/05-runtime-and-parallelism.md) | Runtime, Work-Stealing Parallelism & Arenas | 16-byte `Word` ABI, share-analyzed RC, heartbeat work-stealing scheduler, bit-identical parallel folds, `@memoized` arenas |
+| [V.6](05-compilation-and-runtime/06-ffi-and-interoperability.md) | Foreign Function Interface & Interoperability | `@foreign`, `@export("c")`, symmetric `O(n)` DAG-preserving arena marshaling, handle safety (`#lost`), isolation boundaries |
+
+### [Part VI — Tooling, Self-Hosting and System Architecture](06-tooling-and-architecture/README.md)
+
+Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture, and cross-cutting consistency invariants.
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [VI.1](06-tooling-and-architecture/01-tooling-and-ide.md) | Tooling, CLI, LSP & Debugging | `zedc` CLI, LSP server with `↑ #atom` inlays, structured JSON Agent API, mutation testing, doc-fence checks, DWARF5 debugging |
+| [VI.2](06-tooling-and-architecture/02-self-hosting-and-bootstrap.md) | Self-Hosting & Bootstrap Architecture | 3-stage `Zed_0` bootstrap (`stage1 -> stage2 -> stage3` byte identity), diverse double-compiling (DDC), pure-Zed migration path |
+| [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) | Compiler Architecture & Layer Plan (`R0`–`R9`) | 5-layer 22-crate acyclic DAG, 10 strictly nested architectural layers `R0`–`R9`, 4-way differential oracle, `O(n log n)` scaling discipline |
+| [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md) | Cross-Cutting Consistency & Invariants | End-to-end language invariants, corner-case resolutions, cross-chapter coherence rules |
+
+### [Part VII — References](07-references/README.md)
+
+| Chapter | Title | Scope |
+|---|---|---|
+| [VII.1](07-references/bibliography.md) | Bibliography & Theoretical Foundations | Primary research citations across dataflow, set-theoretic types, abstract interpretation, Perceus RC, DBSP, e-graphs, and numerical error analysis |
+
+---
+
+## Suggested Reading Orders
+
+- **Learning Zed as a programmer:** [I.1](01-philosophy-and-overview/01-design-philosophy.md) → [I.2](01-philosophy-and-overview/02-language-overview.md) → [II.1](02-lexical-and-syntax/01-lexical-structure.md) → [II.2](02-lexical-and-syntax/02-grammar-and-surface.md) → [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) → [IV.3](04-type-system-and-verification/03-checking-and-narrowing.md).
+- **Implementing a compiler layer (`R0`–`R9`):** [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) → [`../docs/plan_dag.md`](../docs/plan_dag.md) → [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md) → the target Part (II, III, IV, or V) → [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md).
+- **Auditing semantics, safety, and verification:** [I.1](01-philosophy-and-overview/01-design-philosophy.md) → [III.1](03-core-calculus-and-semantics/01-kernel-calculus.md) → [IV.1](04-type-system-and-verification/01-set-theoretic-types.md)–[IV.6](04-type-system-and-verification/06-contracts-and-proofs.md) → [V.3](05-compilation-and-runtime/03-optimization-and-certs.md).
+
+---
+
+## Core Architectural Invariants (At a Glance)
+
+1. **Acyclic Value Dependency Graph:** No mutable places; every binding writes once and evaluation order is solely data dependency.
+2. **Seven-Generator Kernel:** All surface constructs lower to `fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, and `port`, checked by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE JIT == standalone AOT ELF).
+3. **Explicit Failure Handling:** Loose failure atoms propagate through expressions and **MUST** be handled by explicit atom patterns (`else #atom -> fallback`, `else (#a | #b) -> fallback`, or `match`).
+4. **Strict IEEE Default, Opt-In Approximation:** Floating-point arithmetic uses strict IEEE 754 `f64`/`f32` and bit-identical canonical tree reductions by default; `@approx`, `Fixed(m, n)`, and `Quant(...)` are strictly opt-in and statically error-bound tracked.
+5. **Tractable Polynomial Verification Core:** Core domain analysis runs in deterministic polynomial time (`O(n log n)` relational core) with deterministic structural refusal instead of wall-clock timeouts.
+6. **Strictly Acyclic 5-Layer Workspace & Nested Rings `R0`–`R9`:** Every crate dependency points strictly downward across 22 workspace members, and every outer layer `R(k+1)` strictly extends `R(k)` without reinterpreting valid `R(k)` programs.

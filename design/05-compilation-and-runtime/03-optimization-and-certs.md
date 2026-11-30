@@ -1,0 +1,205 @@
+# 5.3 Optimization, Fusion, Parallel Synthesis, and Verification Certificates
+
+This chapter specifies Zed's **proof-carrying optimization pipeline** (`zed-opt`), its **independent certificate verifier** (`zed-verify`), algebraic and e-graph normalization, loop/builder fusion, automatic parallelization and fixpoint synthesis, exact convolution, rope string rewrites, debug-build location filtering, and cross-compiler optimization methodology.
+
+---
+
+## 1. Optimization Principles and Soundness Contract
+
+**Normative:** Every optimization in `zed-opt` operates on validated ZIR (`ZirModule`) and obeys three inviolable invariants:
+
+1. **Semantic preservation under strict defaults:** Exact `Int`/`Rat` semantics, failure-atom semantics, DAG release ordering, and strict IEEE 754 `f64`/`f32` rounding (with canonical quiet NaN) are strictly preserved. Floating-point reassociation, contraction, or precision trade-offs are **forbidden** unless the expression explicitly carries `@approx(relErr:, absErr:)` or uses a canonical balanced-tree compensated reduction (see [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md)).
+2. **Polynomial boundedness:** No optimization pass may exhibit exponential worst-case blowup. E-matching over associative-commutative operators uses `O(m log m)` flattened multisets; saturation and fusion run under explicit work/node limits with deterministic fallback.
+3. **Witness-carrying certificates:** Every transformation emits a machine-checkable `RewriteCertificate` verified independently by `zed-verify`, which has **zero dependency** on `zed-opt` or `zed-check`.
+
+---
+
+## 2. Rewrite Rule Sources
+
+Rewrites draw from exactly three vetted rule sources:
+
+### 2.1 The 28-Law Core Algebraic Catalog
+
+Built into the compiler and verified against the kernel semantics (`zed-kernel`):
+
+| Group | Laws (28 Total) | Example Transformation |
+|---|---|---|
+| **Collection & Generator Fusion (1–8)** | `fam`-`fam` fusion, `map`-`map` fusion, `filter`-`filter` merge, `map`-`filter` commute/fuse, `fold`-`fam` fusion, `fold`-`discard` fusion, `reindex`-`fam` composition, `reindex`-`reindex` composition | `fold(f, z, fam(g, xs)) -> fold((a, x) -> f(a, g(x)), z, xs)` |
+| **Algebraic Identities & Annihilators (9–15)** | Additive/multiplicative identities, zero annihilator (exact types only), boolean identities (`and`/`or`/`not`), double negation, involution, self-cancellation (`x - x -> 0` for exact `Int`/`Rat`), idempotence (`min`/`max`/`and`/`or`/`union`) | `x + 0 -> x`, `x * 0 -> 0` (exact `Int`/`Rat`; **not** `f64` where `NaN * 0` is `NaN`) |
+| **Associativity, Commutativity & Distributivity (16–20)** | AC flattening for exact `+`, `*`, `min`, `max`, `and`, `or`, set `union`/`intersect`; left/right distributivity of exact `*` over `+`; factoring common multipliers; De Morgan's laws | `a * c + b * c -> (a + b) * c` |
+| **Structure & Control Simplification (21–25)** | Tuple/record projection cancellation (`(a, b).0 -> a`), `Gamma` constant-selector folding, identical-arm `Gamma` collapse, `ElseHandle` dead-arm removal when failure atom is statically absent, `Theta` zero-trip / single-trip elimination | `record { x: e1, y: e2 }.x -> e1` (preserving side-effect/failure semantics of `e2`) |
+| **Relational & Join Laws (26–28)** | Selection pushdown past `join`/`reindex`, projection pushdown to shrink intermediate tuple width, join reordering over proved-small relations | `discard(p(a), join(A, B)) -> join(discard(p(a), A), B)` |
+
+### 2.2 Domain-Fact Rewrites
+
+Consuming `EdgeFact.domain` summaries computed by `zed-domains`:
+- **Check elimination:** Elides `#divByZero` checks when `0 ∉ interval`, `#outOfBounds` checks when `0 <= i < len`, and `#intOverflow` traps when exact `Int` intervals fit within machine `i64` / `u64`.
+- **Congruence strength reduction:** Replaces exact division/modulo by powers of two or known divisors (`x ≡ 0 (mod 2^k)`) with shifts and masks.
+- **Finite-set branch pruning:** Eliminates impossible `match` and `ElseHandle` arms when the scrutinee domain is disjoint from the arm's pattern set.
+
+### 2.3 Proof-Grade User Laws (`@law`)
+
+Users may declare algebraic laws on custom types and functions (e.g., declaring a custom matrix or monoid operation associative, commutative, or having an identity element).
+- **Normative:** A user `@law` enters `zed-opt`'s active rewrite table **only** when discharged to `Grade::Proved` by `zed-verify` (see [06-contracts-and-proofs.md](../04-type-system-and-verification/06-contracts-and-proofs.md)). Laws backed only by `@assume` (`Grade::Assumed`) are never applied silently in verified builds.
+
+---
+
+## 3. Two-Tier E-Graph Saturation and Algebraic Normal Forms
+
+### 3.1 Tier 1: Acyclic Linear Canonicalizer (`O(V + E)`)
+
+Before constructing any e-graph, Tier 1 makes a single topological pass over each ZIR region performing deterministic local reductions:
+- Exact constant folding (`ConstFoldI64`, exact `Int`/`Rat`, canonical `f64`/`f32` literals via `zed-num`),
+- Projection and dead-node elimination,
+- Canonical argument ordering for commutative ops,
+- Trivial identity/annihilator simplification.
+
+Most boilerplate redundancies vanish in linear time without ever allocating an e-node.
+
+### 3.2 Tier 2: Bounded Equality Saturation with Flattened AC Multisets
+
+Regions that benefit from algebraic restructuring (inner numerical loops, query/join plans, symbolic expressions, auto-diff graphs) enter Tier 2 equality saturation:
+
+1. **Flattened sorted AC multisets (`O(m log m)`):** Every associative-commutative operator (`+`, `*`, `and`, `or`, `min`, `max`, set union/intersection) is represented natively as a single n-ary e-node whose children are stored in a **canonically sorted multiset** of e-class IDs rather than nested binary trees.
+   - This eliminates the combinatorial `O(2^m)` / Catalan e-graph explosion caused by naive binary `(a + b) + c == a + (b + c)` rewriting.
+   - E-matching an AC pattern of size `k` against an AC multiset of size `m` executes in `O(m log m)` via sorted multiset intersection.
+   - When multiple overlapping AC rules match simultaneously, a **non-backtracking ordered pass** deterministically selects rule order by specificity, preventing exponential search backtracking.
+2. **Abelian-group and sparse commutative-ring normal forms:**
+   - Linear combinations over `Int`/`Rat` normalize to canonical sorted sparse coefficient maps `Σ c_i · v_i + c_0`.
+   - Polynomial sub-DAGs normalize to canonical sparse multivariate polynomials (sorted lexicographically by monomial) within an explicit term-count bound.
+   - **Schwartz-Zippel rapid refutation:** When verifying whether two large algebraic DAGs are equivalent before investing in symbolic expansion, `zed-opt` evaluates both DAGs at deterministic pseudo-random points modulo large primes (`p > 2^61`). A mismatch yields an immediate concrete counterexample witness in `O(n)` time; only matching candidates proceed to exact symbolic normalization and certificate emission.
+3. **Bottom-up cost extraction:** Once saturation reaches fixpoint or hits its explicit iteration/node budget, a bottom-up dynamic program extracts the minimum-cost acyclic ZIR DAG according to the target cost model ([05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md)), taking shared subexpressions (DAG sharing) into account.
+
+---
+
+## 4. Weld Loop/Builder Fusion and Coroutine Flattening
+
+### 4.1 Weld Loop and Builder Fusion
+
+Pipelines of collection producers and consumers (`fam`, `reindex`, `discard`, `fold`, `map`, `filter`, `flatMap`, multi-aggregate reductions) are fused using Weld-style parallel loop + builder IR lowering:
+
+| High-ZIR Pattern | Fused Builder | Intermediate Allocation |
+|---|---|---|
+| `map` / `filter` / `flatMap` -> array | `Appender(T)` (segmented per-worker buffer merged in `O(p)`) | Zero intermediate arrays |
+| `fold` / `sum` / `min` / `max` | `Merger(T, op)` (thread-local accumulator + tree combine) | `O(1)` registers |
+| `groupBy` / `reduceByKey` | `DictMerger(K, V, op)` / `GroupMerger(K, V)` | Single output map |
+| Indexed scatter / histogram | `VecMerger(T, op)` (in-place when unique; per-worker merge when parallel) | Single output vector |
+
+Multiple consumers reading the same producer (`(sum(xs), max(xs), count(xs))`) undergo **horizontal loop fusion**, executing a single memory pass over `xs` with all accumulators live in registers.
+
+### 4.2 Implicit Generator and Coroutine Flattening
+
+Lazy collection producers and stateful pull-streams (`gen`, ranges, nested comprehensions) are flattened into single zero-allocation `Theta` state machines:
+- No heap-allocated coroutine frames,
+- No indirect iterator vtables,
+- Direct register-carried loop induction variables eligible for SIMD vectorization.
+
+---
+
+## 5. Parallelization and Fixpoint Synthesis Dispatch
+
+**Normative:** `zed-opt` automatically recognizes structural loop, fold, and fixpoint patterns in ZIR and lowers them to asymptotically optimal parallel or best-first algorithms according to the following closed dispatch table:
+
+| Pattern Recognized | Required Proof / Property | Synthesized Algorithm | Work | Parallel Span / Depth |
+|---|---|---|---|---|
+| **Associative `fold`** (incl. compensated `f64` sum) | Proved associative `op` (or canonical tree sum) | **Balanced Tree Reduction** | `O(n)` | `O(log n)` |
+| **Finite-State Loop (`ScanFSM`)** | Loop-carried state inhabits finite set `S` (`size(S) <= k`) | **Parallel Blelloch Prefix Scan** over state-transition maps `S -> S` | `O(n · size(S))` | `O(log n)` |
+| **Linear / Affine Recurrence** | `x_i = A_i · x_{i-1} + b_i` over a semiring (`k × k` state) | **Semiring Matrix Prefix Scan** | `O(n · k^3)` | `O(log n)` |
+| **Sequential Fold Pair / Auxiliary State** | Matching left/right folds (**Third Homomorphism Theorem**) or affine/scalar template (**AUX-homsynth**) | **Synthesized List Homomorphism** (parallel map-reduce with synthesized `⊕`) | `O(n)` | `O(log n)` |
+| **Constant-Coefficient Linear Recurrence** | `x_n = A · x_{n-1}` with loop-invariant `k × k` matrix `A` | **Repeated Matrix Squaring** (`A^n · x_0`) | `O(k^3 log n)` | `O(log n)` |
+| **Monotone Relational `fix`** | Monotone Datalog / set-inclusion step `S_{t+1} = S_t ∪ F(S_t)` | **Semi-Naive Delta Fixpoint** (`Δ_{t+1} = F(S_t, Δ_t) \ S_t`) | Proportional to newly derived facts | Parallel per delta wave |
+| **Closed-Semiring Graph Closure** | Linear fixpoint `X = B ⊕ A ⊗ X` on directed graph `G` (SCC sizes `c_i`) | **Tarjan-SCC Block-Triangular Bellman Closure** (diagonal SCCs solved by Kleene closure, DAG propagated topologically) | `Σ O(c_i^3) + O(E)` (respects Kerr `Ω(n^3)` dense lower bound) | `O(max_i (c_i · log c_i) + dag_depth)` |
+| **Selective & Superior Fixpoint** | Semiring is **selective** (`a ⊕ b ∈ {a, b}`) and **superior** (`a ⊗ b >= a, b`; e.g., non-negative shortest paths, Viterbi) | **Knuth-Dijkstra Best-First Fixpoint** (priority queue, each node settled once) | `O((V + E) log V)` | Sequential priority wave or Δ-stepping |
+| **Arbitrary-Shape Tree Reduction / DP** | Associative/semiring tree fold over unbalanced algebraic tree | **Heavy-Path / Rake-Compress Tree Contraction** | `O(n log n)` | `O(log^2 n)` |
+| **Monotone Distributed / Parallel Subgraph** | Proven monotone under **CALM** theorem | **Coordination-Free Parallel Execution** (barriers strictly at non-monotone ops) | `O(work)` | Zero barrier latency inside monotone cones |
+
+> **Note (Rationale):** For dense arbitrary closed-semiring closure where no sparsity or selectivity holds, Kerr's `Ω(n^3)` lower bound proves no sub-cubic general algebraic algorithm exists without additive inverses (Strassen-style subtraction); the cost model records the exact SCC block sizes so users can inspect `::cost` and confirm performance statically.
+
+---
+
+## 6. Specialized Domain Optimizations
+
+### 6.1 Exact NTT + CRT Integer and Rational Convolution
+
+When a nested sum or polynomial product matches the discrete convolution pattern `c[k] = Σ_{i+j=k} a[i] · b[j]` over exact `Int` or `Rat` (with `n` above the calibrated schoolbook crossover):
+
+1. `zed-opt` lowers the `O(n^2)` loop to a **Number-Theoretic Transform (NTT)** evaluated modulo `r` word-sized NTT-friendly primes `p_1, …, p_r` chosen so `Π p_j > 2 · n · M_a · M_b` (derived from `zed-domains` coefficient bounds or dynamic max-magnitude inspection).
+2. Results are reconstructed losslessly via exact refusal-safe **Chinese Remainder Theorem** (`zed-num::arith`).
+3. **Complexity & exactness:** `O(n log n)` work, `O(log^2 n)` parallel span, and **bit-for-bit exactness** with zero floating-point rounding drift.
+
+### 6.2 F1–F3 String-Slice Byte-Offset Rewrites on Finger-Tree Ropes
+
+UTF-8, UTF-16, and UTF-32 string operations on immutable ropes (`zed-rt::rope` / augmented finger-tree ropes) undergo three dedicated rewrites:
+
+| Rewrite | Trigger | Effect |
+|---|---|---|
+| **F1 (Boundary Proof Elision)** | `zed-domains` / provenance proves byte offsets come from UTF-8 char boundaries (e.g., `find`, `split`, regex match, or previous valid slice) | Elides `#invalidUtf8` boundary validation scans (`O(1)` unchecked slice). |
+| **F2 (Multi-Encoding Finger-Tree Indexing)** | Indexing or slicing by Unicode scalar (`char`), UTF-8 byte, or UTF-16 code unit | Uses monoidal `(bytes, chars, utf16_units)` subtree annotations on rope nodes for `O(log n)` seeking across all three encodings without flattening. |
+| **F3 (Slice-Composition Fusion)** | Chained slices `s[a..b][c..d]` or slice-of-concatenation `(s1 ++ s2)[a..b]` | Fuses into a single byte-offset range query `s[a+c .. a+d]` or routes directly to the non-empty sub-rope without allocating intermediate slice headers. |
+
+### 6.3 Finite Closure Families (Defunctionalization)
+
+When closure escape/flow analysis determines that every closure reaching an indirect `Apply` site belongs to a known finite set `{λ_1, …, λ_k}`:
+1. Each closure `λ_i` is represented by a compact integer tag `i` plus a flat value record of its captured variables (no function pointer, no heap closure wrapper if unboxed).
+2. The indirect `Apply` rewrites into a direct `Gamma` branch over `i ∈ {0..k-1}`, calling each `λ_i` directly—unlocking inlining, Perceus borrow inference, and loop fusion across higher-order combinators (`map`, `fold`, custom comparators).
+
+---
+
+## 7. Witness-Carrying Certificates and `zed-verify`
+
+### 7.1 Certificate Structure (`zed-opt`)
+
+**Normative:** Every optimization pipeline run returns `(ZirModule, RewriteCertificate)`:
+
+- `initial: ContentAddress`: α-invariant BLAKE3 hash of the input `ZirModule`.
+- `final_addr: ContentAddress`: α-invariant BLAKE3 hash of the optimized `ZirModule`.
+- `steps: Vec<RewriteStep>`: ordered sequence of atomic `(rule, witness, before, after)` transitions where:
+  - `steps[0].before == initial`,
+  - `steps[i].before == steps[i - 1].after` for all `i > 0`,
+  - `steps.last().after == final_addr`.
+
+Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal witness payload (matched node IDs, domain-fact proof reference, or polynomial normalization witness) enabling fast `O(|step|)` re-checking without re-running e-graph search.
+
+### 7.2 Independent Verification Boundary (`zed-verify`)
+
+**Normative:** `zed-verify` sits at Layer 3 (independent of peer Layer 3 crates) and depends **exclusively** on Layer 0/1 crates `zed-hash`, `zed-kernel`, and `zed-zir`. It must **never** depend on `zed-opt`, `zed-stage`, `zed-check`, or `zed-codegen`.
+
+1. `zed-verify` re-validates structural well-formedness of both input and output ZIR graphs (`validate_module`), checks exact contiguous hash chaining (`verify_hash_chain`), and checks each rule witness against the trusted rule kernel.
+2. Verification outputs an explicit evidence grade: `Grade::{Assumed, Checked, Proved, Axiom}`.
+3. If any certificate fails verification (hash mismatch, broken chain, invalid witness, or semantic drift), compilation **aborts immediately** with an internal compiler error (`VerifyError`) rather than silently emitting unverified code.
+4. **Permanent 4-Way Differential Oracle:** Across the test suite and fuzz corpus, compiled outputs are cross-checked for exact bit-for-bit equality across four paths: `zed-kernel` evaluator == pre-opt ZIR == post-opt JIT == post-opt AOT.
+
+---
+
+## 8. Debug-Build Location Rewrite Filter
+
+**Normative:** When compiling with `--debug` (`OptLevel::Fast`), `zed-opt` activates a **source-location preservation filter**:
+
+1. Any algebraic rewrite, loop fusion, or defunctionalization step that would merge distinct source-line expressions, eliminate a named user binding before its lexical end, or reorder observable debug steps is **suppressed** (only location-preserving constant folding and dead-arm pruning remain active).
+2. Parallel task forks and keypath-provenance nodes emit dedicated debug metadata hooks (`zed_debug_task`, `zed_debug_keypath`) carried into DWARF 5 sections so debuggers display logical task hierarchies and exact element keypath origins even during parallel execution.
+
+---
+
+## 9. Cross-Compiler Optimization Survey and Defect-Study Methodology
+
+### 9.1 Mapping Classical Compiler Passes to Zed's Static Proofs
+
+Because Zed guarantees heap immutability, construction-rank acyclicity, explicit linear state edges, structured RVSDG regions, and carried `EdgeFact` domain summaries, many costly heuristic analyses in C/C++ compilers (LLVM, GCC) become exact and linear-time—or completely unnecessary:
+
+| Classical C/C++ Pass (LLVM / GCC) | Cost & Fragility in C/C++ | Zed Equivalent on RVSDG ZIR |
+|---|---|---|
+| Points-to / alias analysis (Andersen, Steensgaard, TBAA) | `O(n^2)`–`O(n^3)` conservative approximations; defeated by raw pointers | **Exact by construction:** immutable heap values never alias mutably; `AliasClass::Unique` comes from `O(V + E)` Perceus analysis; state edges are explicit. |
+| Natural-loop & CFG dominance recovery | Requires dominator tree + irreducible-CFG workarounds | **Structural:** all loops are `Theta` regions; all branches are `Gamma` regions. |
+| Scalar Evolution (SCEV) & bounds-check elimination | Brittle pattern matching over lowered CFG phis | **Direct `EdgeFact` query:** `zed-domains` intervals, congruences, and UTVPI relations are attached directly to every `ValueId`. |
+| Pure function / side-effect inference (`ReadNone` / `ArgMemOnly`) | Whole-program call-graph fixpoint defeated by indirect calls | **Explicit in type & IR:** `Purity` and linear `State` tokens statically separate pure computation from ports. |
+| Speculative hoisting & trap safety | Requires proving instructions cannot segfault or divide by zero | **Static failure-atom typing:** absence of `#divByZero` / `#outOfBounds` in the edge type guarantees trap-free hoisting. |
+| Auto-vectorization & auto-parallelization | Blocked by loop-carried pointer aliasing | **Direct on `Fam` / `Fold` / Weld builders:** data parallelism is explicit in High/Mid ZIR before loop lowering. |
+
+This survey directly guides the phase ordering of `zed-opt` and informs the compact **pure-Zed self-hosted backend** ([04-codegen-and-targets.md](./04-codegen-and-targets.md)), which can achieve competitive native code quality with a fraction of LLVM's pass count and compile time.
+
+### 9.2 Three-Implementation Defect Studies and Clean-Room Libraries
+
+When designing Zed's standard libraries (such as Dates & Times, Unicode, networking, parsing, and numerical routines) and core compiler passes:
+1. **Three-implementation defect study:** Before freezing a library or pass specification, engineers audit known defect classes across at least **three independent prior implementations** (e.g., POSIX/glibc, ICU/`java.time`, Go/Rust standard libraries) so recurring corner cases (leap seconds, DST fold/gap ambiguity, timezone transition tables, calendar arithmetic, UTF-8 overlong sequences, IEEE NaN sign-bit leaks) are eliminated by design.
+2. **Three-ring library architecture & pushing-down rule:** Functionality lives in Ring 0 (prelude/core), Ring 1 (standard library), or Ring 2 (ecosystem). Whenever an invariant or safety guarantee benefits from compiler verification (e.g., units, codecs, taint, bounds), it is **pushed down** into the type system or core library rather than left to fragile runtime conventions.
+3. **Clean-room MIT-compatible licensing:** All core libraries and compiler components are original clean-room implementations under permissive MIT-compatible licensing with zero copyleft contamination in generated binaries.

@@ -409,7 +409,7 @@ fn corpus_harness_verifies_all_31_programs_lexes_every_file_and_checks_errors() 
     let manifest = load_corpus(&corpus_dir).unwrap();
     assert_eq!(manifest.entries.len(), EXPECTED_CORPUS_COUNT);
 
-    // Exact layer distribution verified against zed/corpus/LEDGER.md.
+    // Exact layer distribution across the 31 corpus programs.
     assert_eq!(manifest.entries_at_layer(3).len(), 2);
     assert_eq!(manifest.entries_at_layer(4).len(), 2);
     assert_eq!(manifest.entries_at_layer(5).len(), 7);

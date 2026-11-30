@@ -1,0 +1,156 @@
+[Zed Language Specification](../README.md) › [Part VI — Tooling, Self-Hosting, and Compiler Architecture](README.md) › **02 — Self-Hosting and Bootstrap**
+
+# 2. Self-Hosting and Bootstrap
+
+Zed is designed from the beginning to compile itself. The initial implementation (`Zed₀`) is written in a disciplined, bootstrap-ready subset of Rust ("Zed-esque Rust"; see [Compiler Architecture](03-compiler-architecture.md) and [RUST_STANDARDS.md](../../RUST_STANDARDS.md)) so that every front-end, verification, partial-evaluation, optimization, runtime, and eventually lowering pass translates cleanly and mechanically into Zed itself.
+
+---
+
+## 2.1 Bootstrap Philosophy and Scope
+
+**Normative Staging Principle:** Self-hosting (`R8`) begins **only after** the complete core language (`R0`–`R7`) — including set-theoretic types, domain solvers, interleaved checking and partial evaluation, equality-saturation certificates, concurrency, incremental DBSP streams, GPU/Wasm targets, and the full 31-program falsification corpus — is implemented, verified, and sealed in the Rust bootstrap compiler. Attempting to self-host an incomplete subset forces maintaining two diverging compiler implementations simultaneously and is explicitly avoided.
+
+### Structure of the Self-Hosted Compiler
+
+The self-hosted codebase lives under `zed/compiler/` (mirroring the Rust crate DAG) and `zed/runtime/` (`libzed`), consuming the exact same compiled standard prelude (`zed/prelude/core.zed`, `zed/prelude/math.zed`) used by all user programs.
+
+Outside the normative prelude, the self-hosted system rests on **four minimal compiled base components**:
+
+| Component | Responsibility | Trust Boundary |
+| --- | --- | --- |
+| **Core evaluator (`mix`)** | Executes pure compile-time staging, partial evaluation, and the definitional oracle semantics. | Verified against the formal kernel calculus and differential oracle. |
+| **Sealed proof kernel** | Independently checks every optimization certificate, refinement proof, and law witness. | **Sole trusted checking core:** only one trusted proof kernel is active in any build; no optimizer or solver may bypass it. |
+| **Canonicalizer** | Enforces unique α-normal form, structural hashing (BLAKE3), and canonical source formatting. | Verified for confluence and idempotence (`canon(canon(x)) == canon(x)`). |
+| **Quotation & reflection bridge** | Exposes checked `::zir` representations to compile-time metaprograms and symbolic passes. | Read-only immutable views; cannot construct unverified ZIR directly. |
+
+### Normative Self-Hosting Engineering Invariants
+
+Every unit inside `zed/compiler/` and `libzed` MUST satisfy four strict internal invariants:
+
+1. **Mandatory complexity annotations (`@cost(#required);`):** Every compiler and runtime unit declares `@cost(#required);` at unit scope. Any pass whose inferred asymptotic cost exceeds its declared `O(n log n)` bound (or an explicitly justified structural exception) is rejected at compile time by Zed's own cost checker.
+2. **Broken-invariant atom discipline (`#bug(m)`):** Internal compiler impossibility branches (states expected to be ruled out by compiler invariants, not user errors) use the reserved failure atom `#bug(m)` carrying a diagnostic message `m`.
+   - Under default builds, `#bug(m)` emits a compiler warning (marking an unproved internal invariant).
+   - Under `--strict` and `--total` builds, any reachable `#bug(m)` exit is **rejected at compile time**, driving the compiler toward statically checked internal invariants.
+3. **Zero runtime panics on compiler state:** Every compiler pass parses, checks, optimizes, and lowers arbitrary (including malformed or adversarial) input without panicking, trapping, or exhausting stack depth. Termination is established via structural descent or explicit worklists (`--total` on core pure passes).
+4. **Clean-room MIT implementation:** When porting algorithms studied from external compiler infrastructures (such as Cranelift, LLVM, or GCC), every Zed pass is authored cleanly from first principles under the repository's MIT license, and every known defect studied in reference compilers is captured as an explicit regression test.
+
+---
+
+## 2.2 Temporary Cranelift C-ABI Backend Shim (`zed-clif`)
+
+During initial self-hosting (`R8`), the entire compiler front end, type checker, domain solver, partial evaluator, optimizer, proof verifier, and runtime (`libzed`) compile through Zed itself, while native machine-code emission temporarily delegates to a minimal Rust C-ABI shim crate (`crates/zed-clif/`) wrapping Cranelift.
+
+**Normative Shim Contract:**
+
+- `zed-clif` exposes a narrow, stateless `#[no_mangle] extern "C"` interface consisting exclusively of:
+  1. Target ISA selection and capability query.
+  2. CLIF text parsing, structural verification, and compilation to relocatable machine code + relocation records.
+  3. Read-only buffer extraction of emitted code, read-only data, and symbol relocations.
+  4. Explicit buffer deallocation.
+- **Panic isolation:** Every `extern "C"` entry point catches all Rust unwinds at the FFI boundary and translates any internal backend failure into a typed `#codegenRejected(reason)` failure atom returned cleanly to the Zed compiler. No panic may ever unwind across the C ABI.
+- **Source-built only:** `zed-clif` is built purely from source with Cargo during `R8`; no precompiled native binaries are checked into the repository.
+- **Planned retirement (`R9`):** `zed-clif` is strictly temporary. Once pure-Zed lowering and native code generation pass full equivalence and performance checks in `R9` (§2.4), `crates/zed-clif/`, `zed/compiler/clif/`, and every remaining Cargo/Rust file are removed from the main branch.
+
+---
+
+## 2.3 Three-Stage Fixpoint (`Zed₀`) and Diverse Double-Compiling (DDC)
+
+Bootstrapping correctness is established by two complementary end-to-end cryptographic checks: a **three-stage self-hosting fixpoint** and **Diverse Double-Compiling (DDC)**.
+
+```mermaid
+flowchart LR
+    RustSrc["Rust Bootstrap Compiler (Zed0)"] -->|"compiles zed/compiler"| Stage1["stage1 compiler binary"]
+    Stage1 -->|"compiles zed/compiler"| Stage2["stage2 compiler binary"]
+    Stage2 -->|"compiles zed/compiler"| Stage3["stage3 compiler binary"]
+    Stage2 -->|"BLAKE3 compare"| Fixpoint{"stage2 == stage3 (byte-identical)"}
+    Stage3 -->|"BLAKE3 compare"| Fixpoint
+
+    AltBackend["Independent Backend / Host Compiler"] -->|"compiles zed/compiler"| AltStage1["alt-stage1 binary"]
+    AltStage1 -->|"compiles zed/compiler"| AltStage2["alt-stage2 binary"]
+    AltStage2 -->|"DDC compare"| DDCCheck{"stage2 == alt-stage2 (byte-identical)"}
+    Stage2 -->|"DDC compare"| DDCCheck
+```
+
+### Normative Fixpoint and Determinism Checks
+
+1. **Three-stage fixpoint (`stage2 == stage3`):**
+   - `stage1` is built by compiling `zed/compiler/` with the Rust bootstrap compiler (`Zed₀`).
+   - `stage2` is built by compiling `zed/compiler/` with `stage1`.
+   - `stage3` is built by compiling `zed/compiler/` with `stage2`.
+   - **Requirement:** `stage2` and `stage3` MUST be **bit-for-bit identical** (identical BLAKE3 digest across the entire binary and all emitted metadata).
+2. **Parallelism determinism:** Compiling `zed/compiler/` with `stage2` using `1` worker thread and using `32` worker threads MUST produce **bit-for-bit identical** binaries, proving zero thread-scheduling nondeterminism in interning, hashing, solver order, or code layout.
+3. **Diverse Double-Compiling (DDC):** To defend against Ken Thompson "Trusting Trust" self-reproducing compiler trojans, `zed/compiler/` is additionally compiled via an independent bootstrap path (for example, an alternate Rust compiler version / host backend or the definitional interpreter backend) producing `alt-stage1`, which in turn compiles `zed/compiler/` to `alt-stage2`.
+   - **Requirement:** `alt-stage2` MUST be **bit-for-bit identical** to `stage2`.
+
+### Rust Compiler Retirement Criteria
+
+The Rust bootstrap compiler (`Zed₀`) is archived (moved to a preserved `rust-bootstrap` branch and removed from `main`) only when **all six conditions** pass simultaneously:
+
+| # | Retirement Condition | Verification Criterion |
+| --- | --- | --- |
+| 1 | **Full test & corpus equivalence** | Every test in the workspace suite and all 31 falsification corpus programs produce identical outputs across `Zed₀`, `stage2`, and the definitional interpreter. |
+| 2 | **Differential fuzzing** | Structured grammar- and type-directed fuzzing across thousands of generated programs finds zero divergences between `Zed₀` and `stage2`. |
+| 3 | **Zero open compiler defects** | Zero `#bug(m)` failures, zero sanitizer findings under Counting/Checked/Guard-page/8-bit-collision diagnostic builds, and zero known soundness regressions. |
+| 4 | **Performance parity report** | Compile time, peak allocation, and runtime benchmarks on the corpus are measured for `stage2` vs. `Zed₀` (and `1x` vs. `8x` scaling passes `<= 9.0x` target / `< 10.5x` hard ceiling), with any slower benchmark explicitly documented. |
+| 5 | **Partial-evaluation & certificate verification** | Every partial-evaluation theorem, rewrite certificate, and law witness emitted by `stage2` is independently accepted by the sealed proof kernel. |
+| 6 | **Complete `libzed` runtime port** | The memory manager (Perceus RC + arena/region runtime), work-stealing scheduler, DBSP incremental engine, and port/FFI runtime run natively in self-hosted `libzed`. |
+
+---
+
+## 2.4 Pure-Zed Lowering, Static Release Binaries, and Self-Checked Metatheory (`R9`)
+
+### Pure-Zed Lowering and `O(N log N)` Register Allocation
+
+In `R9`, backend lowering and native JIT code generation are implemented pass-by-pass in pure Zed, retiring both LLVM dependencies on the hot path and the temporary `zed-clif` shim:
+
+- **Incremental replacement:** Each lowering pass replaces its external counterpart only after passing the 4-way differential oracle across every target architecture (verified under target emulators on every change, not solely the host architecture) and recording measured compile-time and runtime deltas.
+- **SSA block parameters (no phi nodes):** Post-structured-control-flow lowering operates strictly on SSA form with block parameters (analogous to MLIR's `cf` dialect), avoiding phi-node edge-splitting complications.
+- **Target-independent `O(N log N)` SSA linear-scan register allocation:** Register allocation implements SSA linear scan (`[WimmerFranz]`) parameterized purely by declarative per-target register-class and constraint tables (zero per-target branching inside the allocator core):
+  - Unplaced live intervals reside in a min-heap ordered by start position.
+  - Placed intervals per physical register reside in a balanced tree ordered by program position.
+  - Live ranges are computed from linear program positions and the loop-nesting tree: each interval spans from definition to last use, extending to loop end whenever a use lies inside a loop enclosing a definition outside that loop, in `O(U log D)` time for `U` uses and loop depth `D`.
+- **Native Zed JIT and Rust removal:** A fast compile-time pass pipeline built on the Zed instruction selector and linear-scan allocator produces relocatable in-memory code images for `zedc run` and runtime `compile`, replacing `zed-clif`. Once every test passes and performance deltas are recorded, `crates/zed-clif/`, Cargo manifests, and all Rust sources leave `main`. A fresh clone on a machine with **no Rust toolchain installed** MUST build `zedc` directly from the latest bootstrap release and pass the complete test and scaling suites.
+
+### Single-Binary Static Release Builds
+
+For distribution, a documented release build links the self-hosted compiler units and `libzed` statically into a single executable with whole-program link-time optimization (LTO):
+
+- **musl Linux targets:** The resulting `zedc` binary MUST be fully static, containing zero `PT_INTERP` header and zero `DT_NEEDED` dynamic library entries.
+- **glibc Linux targets:** The binary MUST depend exclusively on standard system glibc, `libm`, and the platform dynamic loader — zero Zed shared libraries.
+- **Performance check:** Static LTO release binaries are benchmarked against non-LTO development builds across the corpus and lowering suites and MUST NOT regress on any benchmark.
+
+### Self-Checked Compiler Metatheory
+
+Once the compiler and prelude are written entirely in Zed (`R9`), Zed's own verification engine is run over the compiler's own source code and standard prelude to audit how much of Zed's metatheory the language proves about itself:
+
+- **Audited theorems:** Keypath uniqueness, progress and preservation, confluence for pure regions, standard law catalog soundness, evaluation-order invariance, canonicalization termination, dependency soundness, domain transfer-rule soundness, and internal `#bug(m)` unreachability.
+- **Checked-in verdict report:** Every theorem and internal invariant receives an explicit machine-verified verdict:
+  - **`Proved(grade, cert)`:** Independently accepted by the sealed proof kernel.
+  - **`Gap(reason, lean_statement, lean_metrics)`:** Explicitly records why Zed's tractable checker cannot discharge the property (for example, an alternating quantifier outside the tractable fragment), paired with the corresponding formal statement and proof effort under a pinned Lean version.
+- **Gap closure rule:** Any gap that Lean discharges cheaply while Zed cannot is flagged for targeted checker strengthening; gaps requiring high-degree polynomial or exponential search even in an interactive theorem prover are documented as acceptable boundaries of an `O(n log n)` automated checker. Every CI run re-checks the compiler source against the checked-in report and fails on any unrecorded verdict regression.
+
+---
+
+## 2.5 Bootstrap Chain, Tagged Releases, and Multi-Platform Targets
+
+### Verifiable Release Chain (`BOOTSTRAP.md`)
+
+**Normative Repository Hygiene:** Compiled binaries MUST NEVER be committed to git history. Instead:
+
+- The final Rust bootstrap compiler (`Zed₀`) is preserved permanently on an archived `rust-bootstrap` branch.
+- Every tagged self-hosted release publishes:
+  1. Source archives and human-readable canonical ZIR artifacts.
+  2. Platform release binaries uploaded as release assets (outside git).
+  3. Cryptographic BLAKE3 digests recorded in a linear append-only chain in `BOOTSTRAP.md`, mapping each release `Zed_{k}` to the exact prior release `Zed_{k-1}` (anchored back to `Zed₀` on `rust-bootstrap`) that built it.
+- Anyone auditing the toolchain can replay the linear chain from `Zed₀` (or verify any single link via DDC) and reproduce identical BLAKE3 hashes.
+
+### Multi-Platform Target and Security Rules
+
+Linux (`x86_64` and `aarch64`) is the primary bring-up platform, followed by macOS (`aarch64`, `x86_64`), Windows (`x86_64`, `aarch64`), and RISC-V (`riscv64`). Platform-specific runtime rules are strictly isolated behind typed capability adapters:
+
+| Platform | Path, Process, and Isolation Requirements |
+| --- | --- |
+| **Linux** | POSIX paths (`/`), ELF executables, `seccomp-bpf` + user/mount/network namespaces for sandboxed port execution, `io_uring`/epoll event loops. |
+| **macOS** | POSIX paths (`/`), Mach-O executables, **Seatbelt** sandbox profiles for isolated capability execution. |
+| **Windows** | Explicit `\` path separator handling in host path adapters (never conflating normalized internal `/` package paths with OS filesystem paths); **AppContainer** isolation; strict `osSpawn` hardening: executable lookup resolves strictly via `PATH` (never implicitly searching the current working directory), trailing dots on `.bat`/`.cmd` filenames are normalized/rejected, and `cmd.exe` argument quoting strictly escapes metacharacters to prevent command-injection vulnerabilities such as CVE-2024-43402. |
+| **WebAssembly** | `wasm32` linear-memory target with host-imported typed port bindings and zero ambient filesystem/network capabilities. |

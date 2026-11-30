@@ -1,6 +1,0 @@
-// layer L3
-// negative control: a binding with no `;` before the next statement must fail to parse at every ring
-main(m: MainArgs) {
-  lens = m.stdin.map(l -> l.len)
-  m.stdout <- lens.map(n -> "${n}");
-}

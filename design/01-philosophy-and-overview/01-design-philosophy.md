@@ -1,0 +1,168 @@
+# I.1 — Design Philosophy, Goals & Pillars
+
+[Specification Index](../README.md) › [Part I](README.md) › Design Philosophy, Goals & Pillars
+
+Zed is a general-purpose programming language designed from one foundational premise: **a program's source text directly expresses its acyclic data-dependency graph**. This chapter specifies the design goals (`G1`–`G10`), the Fundamental Principle and its structural consequences, the query-iteration duality, the architectural pillars (`P1`–`P13`), the core-versus-optional layering discipline (`R0`–`R9`), and Zed's intentional non-goals.
+
+---
+
+## 1. Design Goals (`G1`–`G10`)
+
+Every mechanism in Zed serves one or more of ten explicit goals. These goals are normative design criteria for resolving specification ambiguities and evaluating proposed extensions.
+
+| ID | Goal | Normative Criterion |
+|---|---|---|
+| **G1** | **Fast, predictable, parallel-by-default execution** | Ordinary sequential-looking Zed code **SHALL** expose maximal safe parallelism across multicore CPUs (and optional GPU/cluster targets) without threads, locks, or async function coloring, while achieving zero-allocation, zero-overhead native performance on scalar and array kernels. |
+| **G2** | **Safety without ceremony** | Memory safety, data-race freedom, bounds safety, null absence, and exhaustive failure handling **SHALL** hold by default without lifetime annotations, manual borrow management, or tracing GC pauses. |
+| **G3** | **Deterministic, reproducible semantics** | Pure computations **SHALL** produce bit-identical results regardless of core count, task scheduling, or evaluation order. External nondeterminism **SHALL** enter exclusively through typed capability ports that support deterministic replay. |
+| **G4** | **Human and machine ergonomics** | The surface language **SHALL** be concise, familiar, low-ceremony, and mechanically predictable: one canonical meaning per symbol, fast compilation, and actionable diagnostics with concrete counterexamples and machine-verified closed repair menus. |
+| **G5** | **Scripting-to-systems spectrum** | The same language **SHALL** scale smoothly from short unannotated scripts to statically verified, bounded-memory, zero-allocation systems and numerical code, without requiring a rewrite when requirements tighten. |
+| **G6** | **Unified semantic core** | Arrays, maps, sets, records, blocks, functions, loops, generations, and streams **SHALL** share one morphism model (`K -> V`) and lower into a small, checkable 7-generator kernel calculus. |
+| **G7** | **Opt-in progressive rigor** | Written types, refinement domains, physical units, taint policies, laws, proofs, cost bounds, and opt-in precision tradeoffs **SHALL** form optional layers that check or accelerate programs without altering the semantics of core code. |
+| **G8** | **Explicitness and zero hidden magic** | There **SHALL** be no implicit numeric coercions, no user-defined operator overloading, no silent lossy conversions, no silent collision overwrites, and no unchecked exceptions. |
+| **G9** | **Verifiable compilation** | Every non-trivial algebraic rewrite, fusion pass, or proof discharge **SHALL** be backed by either a small trusted kernel or an independently verifiable certificate, with differential oracle parity across kernel, JIT, and AOT backends. |
+| **G10** | **Self-hosted, modular simplicity** | The language and its standard library **SHALL** be expressive enough to implement Zed's own compiler cleanly in pure value-to-value Zed with strictly acyclic architecture and `O(n log n)` scaling. |
+
+### Goal Precedence
+
+When two goals conflict, conflicts **MUST** be resolved in the following order:
+
+1. **Soundness and determinism (`G2`, `G3`, `G8`, `G9`)** outrank performance heuristics (`G1`) and surface brevity (`G4`). An optimization that changes observable semantics without explicit opt-in is invalid.
+2. **Explicit opt-in (`G7`, `G8`)** resolves tension between strict defaults (`G3`) and specialized performance (`G1`, `G5`) — for example, strict IEEE `f64`/`f32` and bit-identical tree reductions are mandatory by default, while `unordered` folds, `@approx`, `Fixed(m, n)`, and `Quant(...)` are explicit opt-ins.
+3. **Predictable polynomial checking (`G4`, `G10`)** outranks maximal proof completeness: the core checker **MUST** run in deterministic polynomial time and issue structured refusals rather than stalling or timing out on undecidable queries.
+
+> **Note (informative) — Formal Design Limits:**
+> Zed's design explicitly respects five mathematical limits of static analysis:
+> 1. **Undecidability of arbitrary program properties (Rice's theorem):** Core checking stays inside decidable polynomial fragments (`O(n log n)` relational domains) and moves unbounded theorems to explicit laws and proof obligations.
+> 2. **Termination undecidability (Halting problem):** Non-structural recursion and unbounded scans are accepted in normal mode with explicit warnings, and rejected only under `--total` unless termination evidence (`@measure` or structural descent) is provided.
+> 3. **Floating-point non-associativity:** IEEE 754 addition and multiplication are not associative; Zed never silently reassociates floats and instead fixes a canonical balanced-tree reduction unless `unordered` or `@approx` is written explicitly.
+> 4. **Cost-model approximations:** Asymptotic and hardware cost estimates are bounded over declared models, not universal wall-clock predictions.
+> 5. **Trust base minimization:** Proof search and e-graph optimization are untrusted; soundness rests solely on a small, sealed certificate verifier (`zed-verify`) and the 7-generator semantic kernel (`zed-kernel`).
+
+---
+
+## 2. The Fundamental Principle
+
+> **Fundamental Principle (Normative):**
+> A Zed program **SHALL NOT** read the "current" value of a mutable memory location. Every binding names an immutable value defined exactly once from values that already exist. The only ordering relation between two pure computations is data dependency.
+
+Mainstream imperative languages treat memory as mutable *places* whose contents change over time. Because reading a place observes whichever write ran most recently, execution order becomes part of program meaning, serializing independent work and creating aliasing, data races, and deadlocks.
+
+Zed replaces mutable *places* with immutable *facts*:
+
+- A local binding `x = e;` asserts one immutable value for `x`. Rebinding `x` in the same scope is a static error.
+- An update to a struct or collection (`p with { x = 3 }`) produces a new value; when the old value is at its static last use (reference count `1`), the compiler reuses its storage in place transparently.
+- State evolving over time is represented as an indexed sequence of immutable frames (`loop t { initial x = e; x' = step(x); }`), where `x` reads frame `t` and `x'` defines frame `t + 1`.
+- Multiple concurrent contributions to one key are never racy writes; they are combined by a declared associative/commutative reducer (`with reducer((+))`) or separated by distinct keys.
+
+### Three Acyclicity Claims
+
+From the Fundamental Principle follow three structural acyclicity guarantees enforced across the specification:
+
+1. **Value-graph acyclicity:** Pure value definitions within any block or module form a directed acyclic graph (DAG). Cyclic *data* structures (such as arbitrary graphs) are modeled explicitly as maps from node identifiers to node records (`Id ->? Node`), never as cyclic heap pointers.
+2. **Heap-pointer acyclicity:** Because a newly allocated heap object can reference only objects that already exist, runtime heap pointers form a strict DAG. Heap reference cycles cannot occur, making exact reference counting complete without a tracing garbage collector or cycle detector.
+3. **Evaluation-order independence:** Within a block, source lines enforce human-readable top-down scoping (a name is written above its use), yet line order **SHALL NOT** constrain evaluation order. Any valid topological schedule of the pure dependency DAG produces the exact same value.
+
+---
+
+## 3. Structural Consequences
+
+Removing mutable places simultaneously simplifies nine subsystems that mainstream languages solve with separate, interacting mechanisms:
+
+| # | Subsystem | Direct Consequence in Zed |
+|---|---|---|
+| **1** | **Automatic Parallelism** | Any two pure subgraphs with no dependency path between them are independent and **MAY** execute concurrently on separate cores with zero race conditions and zero user locks. |
+| **2** | **Memory Management** | Exact pause-free reference counting with static last-use drops, borrow inference, domain-driven scalar unboxing, and Perceus refcount-1 in-place reuse — zero tracing GC and zero lifetime annotations. |
+| **3** | **Bit-Identical Determinism** | Pure parallel maps and canonical balanced-tree reductions yield bit-identical results across `1` to `N` cores. |
+| **4** | **Incremental Computation** | Values and ZIR nodes carry alpha-invariant BLAKE3 content addresses and keypaths; editing an input or function recomputes only the downstream dirty cone (DBSP delta propagation and `@memoized` caches). |
+| **5** | **Dead-Code & Demand Pruning** | Unused struct fields, unused block exports, and unqueried collection indexes have no downstream dependents and are pruned statically. |
+| **6** | **Keypath Provenance** | Every derived element carries a structural keypath across loop indices, collection keys, generations, and stream waves, unifying debugging provenance, error attribution, and distributed partitioning. |
+| **7** | **Equational Optimization** | Pure referential transparency allows algebraic rewrite laws, loop/builder fusion, partial evaluation (`mix`), and e-graph equality saturation without alias analysis. |
+| **8** | **Capability-Isolated Effects** | External state enters only through explicit capability ports passed to `main(m: MainArgs)`, making unit testing and deterministic execution replay trivial. |
+| **9** | **No Function Coloring** | Waiting on a port value is a data dependency in the graph rather than a separate `async`/`await` type world; latency is tracked as an optional facet, not a coloring split. |
+
+---
+
+## 4. Query-Iteration Duality & Three-Region Joins
+
+In Zed, imperative-style loops over collections and declarative relational queries denote the **same semantic morphisms**:
+
+- A `for` comprehension over two generators filtered by a key equality (`for a in xs, b in ys where a.id == b.id { ... }`) elaborates to the same kernel join as a declarative keyspace remap or `.join(...)`.
+- Scatter (`words.group(w -> w.len).count`) and gather (`for n in 0..=maxLen { words.where(w -> w.len == n).count }`) share one kernel normal form up to declared domain bounds.
+- Secondary indexes are **demand-driven**: declaring a map `Id ->? Row` that is only ever scanned compiles to a flat unindexed array; an index is materialized only when a keyed probe demands it.
+
+### The Universal Three-Region Join Model
+
+Given two morphisms `A` (domain `D_A`) and `B` (domain `D_B`), every key `k` falls into exactly one of three disjoint regions: **left-only** (`D_A \ D_B`), **shared** (`D_A ∩ D_B`), or **right-only** (`D_B \ D_A`). Every binary collection combination in Zed is defined by choosing for each region whether to *keep* it, *drop* it, or *assert empty* (checked statically when domains suffice, or yielding `#assertEmpty` otherwise):
+
+| Operation | Left-Only (`A \ B`) | Shared (`A ∩ B`) | Right-Only (`B \ A`) | Surface Form / Join Term |
+|---|---|---|---|---|
+| **Inner join** | drop | keep `(a, b)` | drop | `a && b` / `A.join(B, kind: #inner)` |
+| **Left join** | keep `(a, #none)` | keep `(a, b)` | drop | `a && ?b` / `A.join(B, kind: #left)` |
+| **Right join** | drop | keep `(a, b)` | keep `(#none, b)` | `b && ?a` / `A.join(B, kind: #right)` |
+| **Full outer join** | keep `(a, #none)` | keep `(a, b)` | keep `(#none, b)` | `a \|\| b` / `A.join(B, kind: #outer)` |
+| **Anti-join (difference)** | keep `a` | drop | drop | `a && !b` |
+| **Exact-domain zip / align** | assert empty | keep `(a, b)` | assert empty | `a == b` / `A.zip(B)` |
+| **Disjoint union (`++` / merge)** | keep `a` | assert empty (`#collision`) | keep `b` | `A ++ B` (origin-keyed `Seq`) |
+
+---
+
+## 5. Architectural Pillars (`P1`–`P13`)
+
+Thirteen normative pillars bind the specification together. No language feature or compiler pass **MAY** violate any pillar.
+
+| ID | Pillar | Normative Requirement |
+|---|---|---|
+| **P1** | **Everything is a morphism** | Scalars (`() -> T`), arrays (`int[0..<n] -> T`), maps (`K ->? V`), sets (`T ->? T`), records, blocks, functions, loops, generations, and streams all share one semantic model `K -> V`. Calling and indexing are one operation. |
+| **P2** | **Seven-generator core** | Every surface construct **MUST** elaborate to core pure value forms plus seven kernel generators partitioned into Tier 0 pure (`fam`, `reindex`, `discard`, `fold`, `fix`) and Tier 1 causal (`gen`, `port`). |
+| **P3** | **Explicit collision handling** | Keyspace remapping (`as ... into ...`) **MUST NOT** silently overwrite colliding keys. Collisions are resolved statically via injectivity witnesses, preserved inner keys, an explicit reducer `><`, or an explicit `#collision` failure union. |
+| **P4** | **Set-theoretic types & exact domains** | Types denote sets of values with true unions (`\|`), intersections (`&`), complements (`!`), differences (`\`), structural records, and domain refinements (`int[lo..=hi]`, `f64[finite]`, `Utf8String[len 1..=80]`). |
+| **P5** | **Failure as data** | Partial operations return ordinary union types containing loose failure atoms (`#notFound`, `#outOfBounds`, `#divByZero`, `#ioError`, `#syntaxError`). There are no unchecked exceptions and no implicit `null`. Every `else` fallback **MUST** explicitly name the atom(s) it handles (`else #atom -> d` or `else (#a \| #b) -> d`). |
+| **P6** | **Generational time, never mutation** | Iterative state is modeled as immutable frames indexed by step number (`-1` initial sentinel, `0..` steps) with explicit primed updates (`x'`) and checkpointed `break;` barriers (`#skippedByBreak`). |
+| **P7** | **Capability ports & replay** | All external I/O, clocks, randomness, files, sockets, and processes flow through typed ports injected via `main(m: MainArgs)`. Recording port responses enables deterministic replay. |
+| **P8** | **Unified facet metadata** | Physical units, taint labels, algebraic properties, storage bounds, target hints, and precision tags all use one typed facet mechanism (`with facet(...)` / `@facet`), inspected via `::`. |
+| **P9** | **Staging via partial evaluation** | Compile-time computation, generic specialization, and grammar/codec derivation use one uniform partial evaluator (`mix`) over the same Zed language — no separate macro language or template preprocessor. |
+| **P10** | **Actionable 4-part diagnostics** | Every compiler rejection **MUST** provide: (1) a concrete witness or counterexample, (2) exact span and stable rule hash, (3) a verified closed repair menu whose edits compile past the error, and (4) a concise causal derivation. |
+| **P11** | **Certificate-verified optimization** | Optimizations beyond the trusted lowering core (algebraic rewrites, fusion, e-graph saturation, proof tactics) emit checkable certificates validated independently by `zed-verify`. |
+| **P12** | **Content-addressed identity** | Every top-level unit and canonical ZIR subgraph has a deterministic, alpha-invariant BLAKE3-256 content address enabling exact caching, reproducible builds, and `@hash(...)` dependency pinning. |
+| **P13** | **No-surprises invariance (Inviolable)** | Three strict rules that **SHALL NEVER** be broken: **(1) Context invariance** — every operator and core construct has the exact same meaning in every module (no user operator overloading, no implicit coercions); **(2) No ambient semantic modes** — no compiler flag, pragma, or annotation may silently change the semantics of unmodified arithmetic or control-flow syntax (strict IEEE `f64`/`f32` is always the default; opt-in approximation/quantization is locally explicit); **(3) Layer monotonicity** — enabling a higher architectural layer `R(k+1)` **MUST NOT** change the parse tree, type, or value of any valid program accepted in `R(k)`. |
+
+---
+
+## 6. Core vs. Optional Architectural Layers (`R0`–`R9`)
+
+Zed is constructed as ten strictly nested architectural layers (`R0` through `R9`), tracked live in [`../../docs/plan_dag.md`](../../docs/plan_dag.md):
+
+| Band | Ring | Title | Role |
+|---|---|---|---|
+| **Core** | **R0** | Foundation & Kernel | Spans, interner, BLAKE3 hashing, exact numerics, PEG syntax & round-trip formatter, 7-generator kernel evaluator, shared graph/arena data structures |
+| **Core** | **R1** | Core Pure Language & Native JIT/AOT | Intervals, congruences, `O(n log n)` relational domains, set-theoretic types, ZIR & Perceus RC planner, bidirectional checking, interleaved Check/PE foundation, Cranelift JIT/AOT + LLD, deterministic `R1` ports |
+| **Core** | **R2** | Data Modeling, Match & Modules | Structural structs, width subtyping, `with` updates, UFCS methods, infix calls, overloads, exhaustive `match`, acyclic modules & `@hash` pinning, Zed prelude & contified tail calls |
+| **Core** | **R3** | Collections, Joins & Multicore Parallelism | Persistent vectors/ropes/`Map`/`Set`, keypath remapping, ordered sequences, 3-region joins, canonical tree/compensated folds, 28-law optimizer, `zed-verify`, heartbeat work-stealing runtime |
+| **Core** | **R4** | Generations, Loops, Recursion & Reuse | Acyclic DAG generations & `loop` (`while`/`until`/`break;`), `::frames` windows, `patch`/`splice`, recursive functions & structural termination, Perceus in-place reuse |
+| **Core** | **R5** | Streams, Waves, Ports & DBSP | Full capability ports & test doubles, lossless codecs, ordered streams, bounded epoch waves, DBSP incremental deltas, `@memoized` fact-address caches |
+| **Optional** | **R6** | Facets, Units, Linear Algebra & Proofs | Physical units, taint & `@cryptosafe`, opt-in `@approx`/`Fixed(m, n)`/`Quant(...)`, tensors/linalg, symbolic & automatic differentiation, `@ensure`/`@invariant` ladder & proof kernel |
+| **Optional** | **R7** | Staging, E-Graph, SIMD & C FFI | Full `mix` partial evaluation, congruence-closure e-graphs, CPU SIMD & opt-in quantized lowering, symmetric `O(n)` C FFI, embedded PEG grammars & algebraic theories |
+| **Self-Host** | **R8** | Self-Hosting Bootstrap | Compiler crates ported 1-to-1 into pure Zed; `stage1 -> stage2 -> stage3` byte-identical self-hosted binary |
+| **Ecosystem** | **R9** | Tooling, Extra Targets & Ecosystem | LSP & Agent JSON API, Wasm & FPU-less MCU/HDL backends, MLIR/LLVM & GPU/distributed targets, REPL/debugger, standard ecosystem libraries |
+
+### Three Optional-Layer Rules (Normative)
+
+Every feature introduced in optional layers (`R6`–`R9`) **MUST** obey three rules:
+
+1. **Zero cost when unused:** A core (`R0`–`R5`) program that does not name an optional facet, proof, grammar, or target annotation **SHALL** compile and run with no additional annotations and no semantic change.
+2. **Conservative refinement:** Adding a checking annotation (such as `@ensure`, `@invariant`, `units(...)`, `taint(...)`, or `@cost(...)`) **MAY** reject an invalid program or enable a provably equivalent optimization, and **MUST NOT** alter the observable output of an accepted program.
+3. **Explicit opt-in for semantic relaxation:** Any feature that permits controlled approximation or non-canonical ordering (`unordered`, `@approx`, `Fixed(m, n)`, `Quant(...)`) **MUST** be written explicitly at the declaration or expression site and tracked through the facet system so strict code cannot silently absorb approximate values.
+
+---
+
+## 7. Intentional Non-Goals
+
+To preserve simplicity, fast compilation, and `P13`, Zed intentionally excludes six features common in other languages:
+
+1. **No user-defined operator overloading or custom precedence:** Built-in operators have fixed precedence and compiler-owned semantics across all programs. User binary functions can be written infix via `a ~func~ b` at a single fixed precedence tier.
+2. **No implicit numeric coercions:** Mixing `int`, `f64`, `f32`, and `rat` requires explicit type application (`f64(n)`, `rat(x)`), eliminating silent precision loss and integer-division surprises.
+3. **No shared mutable state, raw locks, or manual thread primitives:** Concurrency is derived from the acyclic data-dependency DAG; external coordination happens exclusively through typed ports.
+4. **No tracing garbage collector and no surface lifetime parameters:** Exact reference counting with static borrow inference and Perceus in-place reuse handles memory without GC pauses or borrow-checker annotations.
+5. **No unchecked exceptions and no pervasive `null`:** Partiality and errors are ordinary union members (`T | #none`, `T | #notFound`, `T | #ioError`), checked exhaustively.
+6. **No separate preprocessor or syntactic macro language:** Compile-time specialization, generic decoding, and parser generation operate through ordinary Zed functions specialized by partial evaluation (`mix`) and typed `::zir` / `T::fields` introspection.

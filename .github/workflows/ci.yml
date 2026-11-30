@@ -18,12 +18,8 @@ jobs:
         with:
           toolchain: nightly-2026-11-18
           components: rustfmt, clippy, llvm-tools
-      - run: cargo run -p xtask -- check-dag
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --workspace --all-targets
-      - run: cargo test --workspace --doc
-      - run: cargo doc --workspace --no-deps
+      - run: cargo run -p xtask -- check
+      - run: cargo test --workspace --profile bench-test -- --test-threads=1
 
   coverage:
     runs-on: ubuntu-latest

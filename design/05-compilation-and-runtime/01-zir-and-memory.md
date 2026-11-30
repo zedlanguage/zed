@@ -1,0 +1,243 @@
+# 5.1 ZIR Intermediate Representation and Memory Architecture
+
+This chapter specifies **ZIR** (the Zed Intermediate Representation, implemented in `zed-zir`) and the **Zed Memory Architecture** (static ownership planning, exact reference counting, Perceus reuse, region/slab allocation, stack bounds, and cryptographic secret wiping).
+
+---
+
+## 1. ZIR: Regionalized Value-State Dependence Graph (RVSDG)
+
+### 1.1 Structural Model
+
+**Normative:** ZIR is a hierarchical, strictly acyclic **Regionalized Value-State Dependence Graph (RVSDG)**.
+
+1. **No unstructured control flow:** ZIR contains no basic-block CFG, no arbitrary `goto`, and no SSA `phi` nodes. Control flow is represented exclusively by structured nested regions (`Lambda`, `Gamma`, `Theta`, `Fam`, `Fix`).
+2. **Nodes and edges:**
+   - Every node lives in exactly one owning region and has an ordered list of input `ValueId`s and output `ValueId`s.
+   - Data edges represent immutable values; linear **state edges** (`ZirType::State(port)`) explicitly serialize port operations, memory-region effects, and foreign calls without introducing hidden global mutation.
+   - Within every region, the intra-region node graph must be a strict DAG (topologically ordered from region arguments to region results).
+3. **Kernel correspondence:** Every term in Zed's 7-generator core calculus (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`; see [01-kernel-calculus.md](../03-core-calculus-and-semantics/01-kernel-calculus.md)) elaborates directly into ZIR nodes and regions without losing algebraic structure, provenance, or parallelism.
+
+### 1.2 Flat-Arena Data Layout (`zed-zir::ZirModule`)
+
+**Normative:** A canonical `ZirModule` stores all graph entities in dense, cache-friendly flat arenas indexed by 4-byte `Copy` handles (`zed_ds::Id`):
+
+| Handle | Display Prefix | Backing Pool in `ZirModule` | Semantics |
+|---|---|---|---|
+| `RegionId(u32)` | `r0`, `r1`, … | `regions: Arena<RegionId, Region>` | Lexical/structured region with argument `ValueId`s, owned `NodeId`s, and result `ValueId`s. |
+| `NodeId(u32)` | `n0`, `n1`, … | `nodes: Arena<NodeId, Node>` | Compact `Copy` operation node (`<= 48` bytes) referencing flat pools via `IdSpan`. |
+| `ValueId(u32)` | `v0`, `v1`, … | `values: Arena<ValueId, ValueDef>` | SSA value definition paired 1-to-1 with parallel `facts: Vec<EdgeFact>`. |
+| `FuncId(u32)` | `f0`, `f1`, … | `funcs: Arena<FuncId, FuncDef>` | Top-level function definition owning a body `RegionId` and signature metadata. |
+| `ConstId(u32)` | `c0`, `c1`, … | `consts: Arena<ConstId, ConstVal>` | Deduplicated constant pool entry (scalars, exact `Int`/`Rat`, strings, atoms, byte blobs). |
+
+Variable-length operand lists, result lists, branch regions, and `ElseArm` dispatch tables reside in flat module pools addressed by half-open `IdSpan { start: u32, len: u32 }`. Source spans reside in a parallel `Vec<Span>` so optimization and hashing never touch diagnostic metadata.
+
+### 1.3 Core `NodeKind` Operations and Derived Constructs
+
+| Category | ZIR Node Kinds | Role |
+|---|---|---|
+| **Constants & Scalars** | `Const(ConstId)`, `Prim(PrimOp)` | Immediate literals and pure primitive arithmetic, comparison, bitwise, conversion, and container primitives. |
+| **Structured Control** | `Gamma { branches }`, `Theta { body }`, `ElseHandle { arms }` | Multi-way conditional/pattern dispatch, tail-controlled structured loops, and typed failure-atom interception (`else #atom -> fallback`). |
+| **Abstraction & Calls** | `Lambda { body, captures }`, `Apply { target }`, `LoadParam`, `Return` | First-class closures, direct/indirect/tail calls, region parameter projection, and region termination. |
+| **Collections & Parallelism** | `Fam`, `Reindex`, `Discard`, `Fold`, `Fix`, `Gen` | Direct RVSDG encodings of the pure data-parallel kernel generators (lowered during Mid-ZIR/Low-ZIR descent). |
+| **Ports & State** | `PortCall { op }` | Linear-state-threaded capability operations (`stdio`, `fs`, `clock`, `net`, `process`, `@foreign` calls). |
+
+### 1.4 Explicit `EdgeFact` Annotations
+
+**Normative:** Every `ValueId` carries an explicit `EdgeFact` record so downstream passes (optimizer, RC planner, verifier, codegen) never re-derive type or domain information from scratch:
+
+| Field | Type | Normative Content |
+|---|---|---|
+| `ty` | `ZirType` | Concrete or polymorphic structural type (`Unit`, `Bool`, `Int`, `Rat`, `F64`, `F32`, `Str`, `Bytes`, `Atom`, `State`, `Tuple`, `Record`, `Array`, `Function`, `Union`). |
+| `repr` | `ValueRepr` | Memory representation class: `UnboxedScalar` (zero RC traffic), `HeapRc` (always heap-allocated RC object), or `Mixed` (tagged union that may hold either). |
+| `domain` | `DomainSummary` | Tractable `zed-domains` facts: exact `IntInterval` (`[lo..=hi]`), `Congruence` (`a mod m`), finite-set membership, non-zero / non-NaN flags, and container length bounds. |
+| `alias` | `AliasClass` | Disjointness and uniqueness class (`Unique`, `Borrowed`, `Shared`, `StaticReadOnly`) refined by Perceus analysis. |
+| `purity` | `Purity` | `Pure`, `ReadOnly`, `PortEffect(mask)`, or `Secret` (`@cryptosafe`). |
+| `cost` | `CostHint` | Symbolic work/depth metadata used by cost-model placement and specialization (never alters observable program semantics). |
+| `fact_addr` | `Option<FactAddress>` | Content-addressed memoization identity linking value definitions to incremental/memoized runtime caches. |
+
+### 1.5 Carried Facts vs. `stripped` Form (`zedc check-exe`)
+
+**Normative:** ZIR exists in two lossless verification states:
+
+1. **Full (carried-facts) ZIR:** Retains all `EdgeFact` domain summaries, proof obligations, facet metadata, and source-span maps. Used for separate compilation, cross-package checking, `::zir` compile-time inspection, optimization, and certificate checking.
+2. **Stripped ZIR:** Drops non-operational proof witnesses, source spans, and compile-time-only hint metadata while preserving exact operational semantics, types, layouts, and content addresses.
+3. **`zedc check-exe`:** A standalone build can embed or accompany its stripped ZIR digest so `zedc check-exe <binary> <pkg.zir>` independently verifies that the compiled executable corresponds to the certified, type-checked ZIR module without requiring source files or trusting the build host.
+
+### 1.6 Dialect Descent
+
+ZIR progressively lowers across three well-defined internal dialects while keeping the same flat-arena RVSDG container:
+
+| Dialect | Allowed Constructs | Primary Producers / Consumers |
+|---|---|---|
+| **High ZIR** | All 7 kernel generators (`Fam`, `Reindex`, `Discard`, `Fold`, `Fix`, `Gen`, `Port`), high-level algebraic unions, units/facets, proof assertions. | Produced by `zed-check` (`PreSpecZir`) and `zed-stage` (`ResidualZir`); consumed by `zed-opt` algebraic/fusion passes. |
+| **Mid ZIR** | Contified `Theta` loops, fused builders, segmented/vectorized loops, explicit Perceus `Dup`/`Drop`/`TryReuse` plan, lowered union tags. | Produced by `zed-zir::contify`, `zed-opt`, and `zed-zir::rc_insert`; checked by `zed-verify` and `rc_verify`. |
+| **Low ZIR** | Target-legal scalar/SIMD ops, explicit struct/word layouts, runtime ABI calls (`zed_rt_*`), explicit constant-time `ctselect` ops. | Produced by single-pass Legalization; consumed directly by `zed-codegen` (Cranelift, MLIR/LLVM, Wasm, or pure-Zed backend). |
+
+### 1.7 Complete ZIR Interfaces, Codecs, and Introspection
+
+**Normative:**
+
+1. **Lossless Text and Binary Codecs (`codec_text`, `codec_bin`):**
+   - `codec_text` serializes any valid `ZirModule` to a deterministic, human-readable versioned S-expression format (`TEXT_FORMAT_VERSION`) and parses it back identically (`decode(encode(m)) == m`).
+   - `codec_bin` serializes `ZirModule` with explicit magic (`BINARY_MAGIC`), version (`BINARY_VERSION`), flags (`BINARY_FLAGS_FULL` or stripped), and bounds-checked iterative decoding (zero recursion on untrusted input, preventing decoder stack overflow).
+2. **Complete ZIR Library Interfaces:** Every compiled Zed package publishes its complete checked ZIR interface for exported definitions (types, contracts, laws, pure bodies eligible for cross-unit specialization/inlining). Separate compilation checks callers directly against this ZIR interface.
+3. **Compile-Time `::zir` Introspection Only:** Programs may inspect a definition's pre-specialization ZIR via `f::zir` (and post-specialization ZIR via `f::residual`) strictly at compile time (see [02-interleaved-check-pe-dag.md](./02-interleaved-check-pe-dag.md)). Zed intentionally provides **no source-AST reflection** and **no runtime reflection**; compiled binaries carry no AST or source strings unless explicitly included as ordinary data.
+
+### 1.8 α-Invariant BLAKE3 Content Addressing
+
+**Normative:** `zed-zir::hash` computes a 32-byte domain-separated, length-framed BLAKE3 `ContentAddress` (`alpha_hash_region`, `alpha_hash_func`, `alpha_hash_module`) in `O(V + E)` iterative time:
+
+1. **α-invariance:** Local `ValueId`, `NodeId`, and `RegionId` numbering is canonicalized via deterministic structural de Bruijn / DFS-order indexing. Renaming local variables or reordering independent arena allocations produces the **exact same digest**.
+2. **Semantic sensitivity:** Every operator tag, constant payload, edge type/representation, region structure, and operand position is length-framed into the hash. Source spans and non-semantic comments are excluded from operational digests.
+3. **Uses:** Content addressing drives `CompileDag` incremental caching, ZIR-level ThinLTO/WHOPR deduplication, `@hash` dependency pinning, and `zed-verify` rewrite certificate chains.
+
+### 1.9 Single-Pass Structural Validation and Legalization
+
+1. **Structural Validator (`zed-zir::validate_module`):** Runs iteratively in `O((V + E) log V)` time, verifying region ownership, intra-region acyclicity, lexical dominance of every value use, exact operand/result arity, valid `IdSpan` bounds, and well-formed state-token linearity.
+2. **Single-Pass Legalization:** Before target codegen, a single linear pass lowers any remaining dialect-specific or unsupported operations (e.g., wide integers, exact `Rat` calls, `f16`/`bf16` soft-float or native ops, target calling conventions, and constant-time masking) into target-legal Low ZIR. No multi-pass fixpoint lowering is required.
+
+### 1.10 Dominator-Based Tail-Lambda Contification (`zed-zir::contify`)
+
+**Normative:** Following Fluet & Weeks (ICFP 2001) and Kennedy (ICFP 2007), `zed-zir::contify` transforms eligible local/helper functions into direct-style structured continuations (`Theta` loops or direct region jumps) prior to codegen:
+
+1. **Eligibility analysis (`analyze_contification`):** Builds the direct-call graph and computes immediate dominators (`zed_ds::dominators`) in `O((V + E) log V)` time. A function `g` is contifiable into a unique target `k` (either an enclosing `FuncId` or a shared return continuation) iff every use of `g` is a direct tail call (`ApplyTarget::Direct(g)`) dominated by `k` with no escaping closure value.
+2. **Mutual tail recursion:** Mutually tail-recursive SCCs whose callers all share a single dominating return target are lowered into a single tagged state-machine `Theta` loop inside the dominating region, eliminating inter-function frames and closure allocations.
+3. **Observability and safety:** Contification preserves exact `EdgeFact` invariants, α-invariant semantics, and Perceus RC balance. Non-eligible functions (escaping closures, non-tail recursive calls, unknown indirect targets) are recorded with explicit `ContifySkipReason` diagnostics and left intact.
+
+---
+
+## 2. Memory Architecture and Exact Reference Counting
+
+### 2.1 Core Theorem: Construction-Rank Acyclicity
+
+**Theorem (Acyclicity of the Zed Value Heap):** Every Zed value is immutable once constructed, and constructing a composite value `v` references only previously constructed values `u_1, …, u_k`. Defining `rank(v) = 1 + max_i rank(u_i)` (with `rank = 0` for scalars and constants), every pointer edge `v -> u` on the Zed heap satisfies `rank(u) < rank(v)`.
+
+**Normative Consequence:**
+1. The Zed heap is **mathematically guaranteed to be a DAG**. Reference cycles between heap-allocated Zed values are unconstructible.
+2. Therefore, **exact reference counting is sound and complete**: every unreachable object reaches `rc == 0` deterministically at its exact last use.
+3. The Zed runtime has **no tracing garbage collector**, **no cycle collector**, and **no stop-the-world GC pauses**.
+
+> **Note (Rationale):** Cyclic graphs (such as compiler CFGs, social graphs, or doubly linked meshes) are represented explicitly in Zed using dense **arenas and ID-tables** (Section 2.6). Because edges inside an arena are integer indices (`u32`) rather than heap pointers, the arena itself is a single acyclic value reclaimed in `O(1)` when its reference count hits zero.
+
+### 2.2 Static Lifetime Plan and Uncounted Read-Only Data
+
+1. **Static read-only data (`RO-data`):** Compile-time constant heap structures (string literals, constant arrays, constant tables, immutable closure code descriptors) are placed in read-only static memory with an **immortal sentinel reference count** (`rc = u32::MAX` or static flag bit). `Dup` and `Drop` treat sentinel headers as no-ops—never writing to read-only pages and avoiding cache-line bouncing across threads.
+2. **Unified readiness and release count:** In dataflow execution, a node's output edge count simultaneously governs scheduler readiness and memory lifetime: each consumer decrements the producer's remaining-consumer count as it finishes reading, unifying synchronization and deallocation.
+
+### 2.3 DAG-Postorder Release Semantics
+
+**Normative:** Deallocation and resource release strictly follow **DAG consumer postorder**, never arbitrary call-stack LIFO order:
+
+1. A value `x` is released **immediately after its last operational use**, even if the lexical block or function frame has not returned.
+2. If value `a` holds or depends on value `b` (e.g., a database statement `stmt` referencing a connection `db`), `a` is **guaranteed** to be released before `b`, because `a` holds a live reference count on `b` until `a`'s own release completes.
+3. **Port and resource teardown:** Any value whose type carries a release function (files, sockets, handles, tokens, child processes; see [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)) executes its release deterministically at last use in this exact DAG order.
+
+### 2.4 Perceus Exact RC, Borrow Inference, and In-Place Reuse
+
+**Normative:** `zed-zir` computes and verifies a complete static Perceus memory plan (`ModuleRcPlan`) before codegen:
+
+| Pass | Module | Complexity | Function |
+|---|---|---|---|
+| **Backward Liveness** | `zed-zir::rc_liveness` | `O(V + E)` | Iterative backward demand analysis locating exact `LastUseSite` for every `ValueId` in every region and branch arm. |
+| **Borrow Inference** | `zed-zir::rc_borrow` | `O(V + E)` | Interprocedural and intra-region inference determining which parameters are read-only (`OwnershipMode::Borrowed`) vs. consumed (`OwnershipMode::Owned`), eliminating caller `Dup` + callee `Drop` pairs. |
+| **Exact RC & Reuse Planning** | `zed-zir::rc_insert`, `zed-zir::rc_reuse` | `O(V + E)` | Inserts minimal `RcOp::{Dup, Drop, TryReuse}` on `HeapRc` and `Mixed` values (zero ops on `UnboxedScalar`). Pairs last-use `Drop`s with subsequent allocations of matching `ReuseLayout` / `ReuseSizeClass` to emit in-place `TryReuse`. |
+| **Balance Verifier** | `zed-zir::rc_verify` | `O(V + E)` | Independently checks ownership conservation across every branch arm, `Theta` loop back-edge, `ElseHandle` path, and function return; rejects any unbalanced plan before codegen. |
+
+**In-place reuse semantics (`TryReuse`):** At runtime, if a dropped heap object has `rc == 1` (unique owner), `TryReuse` retains the backing allocation, drops its overwritten child fields, and initializes the new object directly in that slot—turning purely functional updates (such as list/tree/record updates and functional map pipelines) into **zero-allocation in-place mutation** without exposing mutability in the language. Where `rc > 1`, `TryReuse` decrements `rc` and allocates a fresh slot normally.
+
+**Static reuse specialization:** When `AliasClass::Unique` is statically proved across all callers (via borrow/uniqueness analysis), the runtime `rc == 1` branch is elided completely into unconditional in-place overwrite.
+
+### 2.5 Parallel Reference Counts
+
+**Normative:** Objects that never cross a parallel fork or inter-thread share point use **non-atomic** reference count increments/decrements (zero `lock xadd` / `ldxr` overhead).
+
+1. **Share-point escape analysis:** The compiler marks every allocation that may cross a parallel fork, work-stealing steal point, or actor/stream channel boundary as `Shareable`.
+2. **Thread-local vs. shared fast path:**
+   - Unshared objects update `rc` with ordinary non-atomic integer instructions.
+   - When an object first crosses a share point (or is statically marked `Shareable`), its header transitions to atomic mode (biased/atomic bit in `RcHeader`), using relaxed increments and release-acquire decrements (`Acquire` fence on `rc == 0` before deallocation).
+   - High-fanout read-only shared objects (e.g., broadcast lookup tables across a parallel `fam`) use deferred/batched count transfers at fork/join boundaries rather than per-element atomic traffic.
+
+### 2.6 Cyclic Data via Arenas and ID-Tables
+
+Graphs, ASTs, parent-pointer trees, and cyclic state machines are represented as immutable or uniquely-updated arenas (`[Node]` or `Map(Id, Node)`) addressed by compact integer handles. Because handles are `UnboxedScalar` values:
+- Creating cycles of handles introduces zero heap reference cycles.
+- Dropping the arena drops all nodes together in linear time.
+- Updating a unique arena mutates its dense backing slab in place via Perceus uniqueness.
+
+### 2.7 Pebble-Game Graph Separators and Retention Windows
+
+1. **Pebble-game scheduling:** For pure DAG regions with multiple independent sub-computations, the compiler orders evaluations using pebble-game separator heuristics (preferring subtrees with smaller live-cut memory footprints first) so intermediate buffers are reclaimed before sibling allocations begin.
+2. **Generation retention windows:** For generational computations (see [04-generations-and-recursion.md](../03-core-calculus-and-semantics/04-generations-and-recursion.md)), the compiler statically determines the maximum lookback `k` referenced via `w::frames[-j]` (`1 <= j <= k`) and allocates a bounded ring buffer of exactly `k + 1` frame slots. Older frames are dropped immediately upon advancing the generation counter.
+3. **Stored-collection opt-out:** A collection explicitly stored into a persistent history or output does not pin unrelated fields of its originating frame; the compiler projects and retains only the escaped sub-values.
+
+### 2.8 Zero-Copy Updates and Persistent Augmented Join-Trees (`splice` Waves)
+
+**Normative:** Sequence and map updates follow a two-regime cost guarantee:
+
+| Regime | Backing Representation | Work | Parallel Span | When Chosen |
+|---|---|---|---|---|
+| **Unique Single-Pass / Flat Rebuild** | Contiguous flat array / dense slab | `O(1)` in-place point write or `O(n + k)` flat bulk pass | `O(1)` or `O(log n)` | Value is uniquely owned (`rc == 1`) or update density `q / n` exceeds the rebuild crossover. |
+| **Persistent Count-Annotated Join-Tree (PAM / FingerTree)** | Weight-balanced / AVL join-tree augmented with subtree counts and monoidal summaries | `O(k + q log(n / q + 1))` for a batch of `q` edits totaling `k` inserted elements | `O(log n · log q + r)` (where `r` is max single-splice span) | Shared value (`rc > 1`) with sparse/batched `splice` waves (`q << n`), or incremental stream deltas requiring structural sharing. |
+
+Unchanged subtrees are shared at zero copy cost, and the compiler chooses between flat and tree representations automatically using the cost model in [05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md).
+
+### 2.9 Iterative Deallocation, Heartbeat Retire Queue, and `EXIT-nofree`
+
+**Normative:**
+
+1. **Zero stack overflow on deep drop:** Dropping a deeply nested structure (e.g., a 10-million-element linked structure or deep rope) **must** execute in `O(1)` call-stack space using an explicit iterative deallocation worklist (implemented in `zed-rt::heap`). Recursive destructors on the C/native call stack are forbidden.
+2. **Amortized heartbeat retire queue:** When dropping a large root whose transitive deallocation exceeds one scheduling quantum, the runtime places the root's children onto a per-worker retire queue drained incrementally at scheduler heartbeat intervals (~100 µs) or under memory-budget backpressure (`LimitTracker`), preventing latency spikes in interactive and streaming programs.
+3. **`EXIT-nofree`:** At normal exit of an optimized standalone executable, after all values whose types carry explicit release functions (ports, FFI resources, tokens) have completed their DAG-postorder releases, pure heap memory with no release functions is **not walked or freed**; the operating system reclaims the process address space in `O(1)`.
+4. **Leak-counting test builds:** Under `zedc test` and differential verification harnesses, `EXIT-nofree` is disabled; `RtHeap` runs full teardown and asserts `live_objects == 0 && live_bytes == 0` via `RtStats`, failing the test immediately on any reference-count leak.
+
+### 2.10 Bump Regions and Sparse-Set Packed Slabs
+
+For allocator-heavy inner phases and runtime object storage, `zed-rt` uses two specialized backing strategies beneath `RtHeap`:
+
+1. **Bump regions:** Ephemeral phase-local allocations whose escape analysis proves none survive the enclosing region are allocated sequentially from a contiguous bump slab and freed in `O(1)` by resetting the bump pointer at region exit.
+2. **Sparse-set packed slabs:** Long-lived homogeneous fixed-size objects use power-of-two aligned slab chunks with:
+   - **Lazy high-water mark:** New pages are initialized on demand up to peak occupancy.
+   - **Generational stale-ID protection:** Arena/slab handles in debug and checked modes embed a generation tag to catch stale references immediately.
+   - **Power-of-two chunk chaining:** Slabs grow via doubling chunks without moving existing live objects (preserving pointer stability).
+   - **Remote free lists:** Cross-thread frees push onto a lock-free per-slab remote free list drained locally by the owning thread on refill, avoiding global allocator contention.
+
+### 2.11 `@preallocated`, `preallocated` Mode, and Bounded Parallel Stacks
+
+**Normative:** For hard real-time, embedded, and safety-critical scopes:
+
+1. **`@preallocated` / `preallocated` mode:** Every allocation inside a `@preallocated` definition or module built in `preallocated` mode must have a statically provable upper bound computed by the compiler from `@total` bounds and `zed-domains` size intervals. The runtime reserves the exact worst-case slab/arena memory before entry; dynamic OS allocation (`malloc`/`mmap`) is forbidden inside the region.
+2. **Blumofe-Leiserson parallel stack bound:** Under work-stealing execution on `p` workers, total active stack space is strictly bounded by `p · S_1`, where `S_1` is the maximum sequential call-stack depth of the computation. Combined with static per-frame sizes, `@preallocated` proves an exact upper bound on combined heap + stack bytes.
+
+### 2.12 `@stack(#explicit)` / `@stack(bytes: b)` and Overflow Diagnosis
+
+**Normative:**
+
+1. **Explicit stack budgets:** Functions or entry points may declare `@stack(bytes: b)` (enforcing a static/runtime byte cap `b`) or `@stack(#explicit)` (requiring all recursion exceeding constant frame depth to either contify to a `Theta` loop or run on an explicit heap-backed work stack checked against the memory limit).
+2. **Deterministic overflow diagnosis:** Every runtime thread is given a guarded stack (`DEFAULT_STACK_LIMIT` or `main` stack budget) plus an OS alternate signal stack (`sigaltstack` with `SA_ONSTACK`). On native stack overflow (`SIGSEGV` hitting the guard page), the signal handler runs safely on the alternate stack, identifies the offending frame/recursion cycle, hands off to the stop-release protocol (see [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)), emits a crisp stack-overflow diagnostic with source lines, and exits with status 3.
+
+### 2.13 `@cryptosafe` Secret Wiping and Memory Hardening
+
+**Normative:** Values marked `@cryptosafe` (or carrying the `#secret` security facet; see [04-facets-units-and-security.md](../04-type-system-and-verification/04-facets-units-and-security.md)) obey strict memory-lifetime hardening in addition to constant-time execution ([04-codegen-and-targets.md](./04-codegen-and-targets.md)):
+
+1. **Guaranteed zeroization (`zed_wipe`):** Every drop, reuse, or region exit of a `@cryptosafe` buffer overwrites its entire allocated extent (including alignment padding) via a volatile memory write followed by a full compiler/hardware memory barrier (`zed_wipe`), which the optimizer is forbidden to dead-store-eliminate.
+2. **Page locking and dump exclusion:** Heap slabs backing `@cryptosafe` values are allocated on dedicated locked pages configured with:
+   - `mlock` (prevents paging secrets to swap),
+   - `MADV_DONTDUMP` (excludes pages from core dumps),
+   - `MADV_WIPEONFORK` (zeroes pages automatically in any forked child process).
+3. **Locked trampoline stack and register scrub:** Entering a `@cryptosafe` boundary switches onto a dedicated locked trampoline stack (verified resident via `mincore` at setup). Before returning to ordinary code, the trampoline epilogue:
+   - wipes the entire used portion of the trampoline stack with `zed_wipe`,
+   - zeroes all caller-saved and callee-saved scratch GPRs, vector/SIMD registers (`xmm`/`ymm`/`zmm` on x86-64; `v0`–`v31` on AArch64), and arithmetic condition flags (`RFLAGS` / `NZCV`), leaving only the declared non-secret return value (if any) intact.
+
+---
+
+## 3. Summary of Memory Guarantees
+
+| Property | Mechanism | Overhead / Complexity |
+|---|---|---|
+| Memory safety without GC pauses | Construction-rank acyclicity + exact RC | Zero tracing, zero cycle collector |
+| Zero RC on scalars & literals | `ValueRepr::UnboxedScalar` + immortal `RO-data` sentinel | `0` instructions |
+| Functional updates in place | Perceus `Dup`/`Drop`/`TryReuse` + uniqueness specialization | `O(1)` in-place mutation when `rc == 1` |
+| Deep drop stack safety | Iterative worklist + amortized heartbeat retire queue | `O(1)` call stack |
+| Parallel RC scalability | Share-point escape analysis (non-atomic local, atomic/deferred shared) | Zero atomics on thread-local data |
+| Cryptographic secret hygiene | `zed_wipe` + `mlock`/`MADV_DONTDUMP`/`MADV_WIPEONFORK` + locked trampoline | Bounded to `@cryptosafe` regions only |
+| Leak verification | `RtStats` zero-balance assertion in `zedc test` | Zero overhead in release (`EXIT-nofree`) |

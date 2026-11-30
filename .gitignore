@@ -1,16 +1,10 @@
-# Every generated file goes under build/ (docs/layout.md).
+# All generated build and coverage artifacts stay under build/.
 /build/
 
-# Rust. Cargo.lock is committed, since the workspace builds binaries.
+# Rust and profiling artifacts, should any tool write outside build/.
 /target/
 **/*.rs.bk
 *.pdb
-
-# insta writes a pending snapshot beside the accepted one when a test fails.
-*.snap.new
-*.pending-snap
-
-# Coverage and profiling output, should a tool write it outside build/.
 *.profraw
 *.profdata
 lcov.info

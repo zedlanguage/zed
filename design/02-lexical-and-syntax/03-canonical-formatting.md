@@ -1,0 +1,130 @@
+# II.3 — Canonical Minimal-Parentheses Formatting
+
+[Specification Index](../README.md) › [Part II](README.md) › Canonical Minimal-Parentheses Formatting
+
+Zed defines a single canonical surface representation for every AST node. Because Zed's grammar is completely layout-independent ([II.1 §1](01-lexical-structure.md)), formatting never changes program semantics, and compiler diagnostics, repair menus, type printers, and `zedc fmt` all emit the same canonical style.
+
+This chapter is strictly synchronized with [`../../crates/zed-syntax/src/format/mod.rs`](../../crates/zed-syntax/src/format/mod.rs), [`../../crates/zed-syntax/src/format/expr.rs`](../../crates/zed-syntax/src/format/expr.rs), and [`../../crates/zed-syntax/src/format/ty_pat.rs`](../../crates/zed-syntax/src/format/ty_pat.rs).
+
+---
+
+## 1. Normative Formatter Invariants
+
+Every conforming Zed canonical AST formatter (`format_module`, `format_expr`, `format_type`, `format_pat`, `format_stmt`) **MUST** satisfy four laws:
+
+1. **Lossless AST Round-Trip:** For every valid AST `A`,
+   ```text
+   parse(format(A)) == A   (modulo recalculated byte spans)
+   ```
+2. **Idempotent Fixed Point:** Formatting an already-formatted program **MUST** produce byte-for-byte identical output:
+   ```text
+   format(parse(format(A))) == format(A)
+   ```
+3. **Minimal Parentheses:** Grouping parentheses `(...)` **SHALL** be emitted if and only if required by:
+   - operator precedence or associativity (§2),
+   - `starts_with_block` protection on expression statements (§3.1),
+   - `head_unsafe` protection inside `if`/`match`/`for` heads (§3.2),
+   - `ends_with_open_if` protection before an `else` fallback tail (§3.3), or
+   - mandatory syntactic grouping (`(op)` sections, `OrPat`/`RangePat`/`IsPat`, `((A, B)) -> C` tuple-key arrows, `(A | B) \ C` type differences, join sub-groups, or displaying `{ ... }` in body position).
+4. **Zero Raw-Source Slicing:** The AST formatter **MUST** operate solely on `(AstArena, Interner)` and **SHALL NEVER** slice raw source strings by byte span — making span-slicing panics impossible by construction and ensuring compiler-synthesized ASTs (such as verified repair suggestions and residual `mix` outputs) format identically to user code.
+
+---
+
+## 2. Numeric Precedence Tables
+
+### 2.1 Expression Precedence (`crates/zed-syntax/src/format/mod.rs`)
+
+| Constant | Value | AST Nodes | Child Minimum Precedence `(left, right)` |
+|---|---:|---|---|
+| `PREC_LAMBDA` | `0` | `Expr::Lambda` | Body: `PREC_LAMBDA` |
+| `PREC_ELSE` | `1` | `Expr::Else` | Base: `PREC_OR` (wrapped if `ends_with_open_if`); each arm body: `PREC_OR` |
+| `PREC_OR` | `2` | `BinOp::Or` (`\|\|`) | `(PREC_OR, PREC_OR + 1)` |
+| `PREC_AND` | `4` | `BinOp::And` (`&&`) | `(PREC_AND, PREC_AND + 1)` |
+| `PREC_EQ` | `6` | `BinOp::Eq`, `BinOp::Ne` | `(PREC_EQ, PREC_EQ + 1)` |
+| `PREC_REL` | `8` | `Lt`, `Le`, `Gt`, `Ge`, `In`, `NotIn`, `Expr::Is` | Binary: `(PREC_REL, PREC_REL + 1)`; `Is`: expr at `PREC_REL + 1`, type at `TPREC_UNION` |
+| `PREC_REDUCE` | `10` | `BinOp::Reduce` (`><`), `Expr::With` | `Reduce`: `(PREC_REDUCE, PREC_REDUCE + 1)`; `With`: base at `PREC_REDUCE`, update values at `PREC_LAMBDA` |
+| `PREC_RANGE` | `12` | `Expr::Range` (`..<`, `..=`, `..`) | `(PREC_RANGE + 1, PREC_RANGE + 1)` |
+| `PREC_INFIX` | `14` | `Expr::InfixCall` (`~f~`) | `(PREC_INFIX, PREC_INFIX + 1)` |
+| `PREC_ADD` | `16` | `Add`, `Sub`, `Concat` (`+`, `-`, `++`) | `(PREC_ADD, PREC_ADD + 1)` |
+| `PREC_MUL` | `18` | `Mul`, `Div`, `IntDiv`, `Mod` | `(PREC_MUL, PREC_MUL + 1)` |
+| `PREC_PREFIX` | `20` | `Expr::Unary` (`-`, `!`) | Operand: `PREC_PREFIX` |
+| `PREC_POW` | `22` | `BinOp::Pow` (`^`) | **`(PREC_POSTFIX, PREC_PREFIX)`** (right-assoc; tighter than `-` on LHS; allows prefix on RHS) |
+| `PREC_POSTFIX` | `24` | `Call`, `MethodCall`, `Field`, `SafeField`, `ReadFacet`, `Index` | Receiver/callee: `PREC_POSTFIX`; index/args reset to `PREC_LAMBDA` |
+| `PREC_ATOM` | `26` | Literals, names, atoms, `this`, tuples, arrays, records, blocks, `if`, `match`, `for`, `(op)` | Self-delimited primaries |
+
+An expression node with precedence `prec` printed under required minimum precedence `min_prec` and head flag `in_head` emits outer parentheses if and only if:
+
+```text
+needs_parens = (prec < min_prec) || (in_head && head_unsafe(id))
+```
+
+Whenever `needs_parens` is `true`, `child_head` resets to `false` inside the parentheses, avoiding redundant nested parentheses.
+
+### 2.2 Type Precedence (`crates/zed-syntax/src/format/ty_pat.rs`)
+
+| Constant | Value | AST Nodes | Child Minimum Precedence Rules |
+|---|---:|---|---|
+| `TPREC_ARROW` | `1` | `Type::Arrow` (`->`, `->?`) | Single unnamed non-positional non-tuple param: `TPREC_NOT`; parenthesized params: `TPREC_ARROW`; return type: `TPREC_ARROW` |
+| `TPREC_UNION` | `2` | `Type::Or` (`\|`), `Type::Diff` (`\`) | `Or` items: `TPREC_AND`; `Diff`: left at `TPREC_UNION` if itself `Type::Diff` else `TPREC_NOT`, right at `TPREC_NOT` |
+| `TPREC_AND` | `3` | `Type::And` (`&`) | Each item: `TPREC_NOT` |
+| `TPREC_NOT` | `4` | `Type::Not` (`!`) | Inner: `TPREC_NOT` |
+| `TPREC_POSTFIX` | `5` | `Type::Range` (`T[lo..hi]`) | Base: `TPREC_POSTFIX`; bound expressions at `PREC_ADD` |
+| `TPREC_ATOM` | `6` | Names, `Type::Apply`, atoms, arrays, tuples, records, literals, `_` | Self-delimited primaries |
+
+---
+
+## 3. Syntactic Protection Predicates
+
+Three structural predicates preserve exact parse round-trip across context boundaries:
+
+### 3.1 `starts_with_block(id)` (Expression Statements)
+
+An expression statement (`ExprStmt`) whose leftmost token is `{` (either `Expr::Block`, `Expr::Record`, or any left-recursive binary, infix, `is`, range, postfix, `else`, or `with` expression whose leftmost operand begins with `{`, such as `{ a: 1 } ~f~ k`) **MUST** be wrapped in `(...);` so the parser does not misread the statement as a standalone block.
+
+### 3.2 `head_unsafe(id)` (`if`, `match`, and `for` Heads)
+
+When formatting an expression inside a head context (`in_head = true`: `if` condition, `match` scrutinee, `for` generator iterable, or `for` `where` guard — all formatted at `min_prec = PREC_ELSE` with `in_head = true`), any expression containing an unparenthesized `Expr::Block` or `Expr::Record` along an exposed branch **MUST** be wrapped in `(...)`. Crucially, `head_unsafe` inspects:
+- both `lhs` and `rhs` of `Expr::Binary` and `Expr::InfixCall`,
+- `operand` of `Expr::Unary`,
+- base/receiver of `Expr::Is`, `Expr::With`, and all postfix chains,
+- `start` and optional `end` of `Expr::Range`, and
+- `expr` and every arm `body` of `Expr::Else`.
+
+Once wrapped in `(...)`, `child_head` becomes `false` inside the parentheses.
+
+### 3.3 `ends_with_open_if(id)` (`else` Fallback Base)
+
+If the base expression of `Expr::Else` (`e else #atom -> d`) ends in an `Expr::If` lacking an `else` branch (recursively through `else if` chains), the formatter **MUST** wrap the base in `(...)` so the fallback `else` does not attach to the inner `if`.
+
+---
+
+## 4. Canonical Layout, Spacing, and Punctuation Rules
+
+Every canonical printer (formatter, type printer, diagnostic renderer) obeys these exact layout rules:
+
+| Element | Canonical Output | Notes |
+|---|---|---|
+| **Indentation** | 2 ASCII spaces (`"  "`) per block level | Zero tabs in formatted output. |
+| **Top-level separation** | One blank line (`\n\n`) between top-level declarations; trailing `\n` at EOF | Unit annotations print `@name;`; declaration annotations print one per line directly above the declaration. |
+| **Colons (`:`)** | Flush to name, one space after: `x: int = 1;`, `Point(x: 1, y: 2)`, `Point(x:, y:)` | Never `x : int` in source text (`:` spaced on both sides is prose typing-judgment notation only). |
+| **Binary operators** | Single space on each side: `a + b`, `a == b`, `a ~f~ b`, `a -> b`, `p <- v` | **Power exception:** `^` is canonically printed tight without spaces (`2^48`, `x^2`, `(x + 1r)^2`) in source, types, and diagnostics (`2 ^ 48` parses identically). |
+| **Unary operators** | Tight to operand: `-x`, `!ok`, `!T` | |
+| **Ranges** | Tight endpoints: `0..<n`, `1..=10`, `0..`, `int[0..=255]` | Open type-range bounds print `_` (`int[_..<0]`). |
+| **Tuples** | `()`, `(a,)`, `(a, b)` | One-tuples always retain the trailing comma across expressions, types, and patterns. |
+| **Arrays & Displays** | `[a, b, c]`, `{ x: 1, y: 2 }`, `{}` | Non-empty inline braces carry one space inside `{ ... }`; empty block/display is `{}`; empty open record type is `{..}`. |
+| **Lambdas** | Single simple param: `x -> x + 1`; otherwise: `(x: int) -> x + 1`, `(a, b) -> a + b`, `() -> 0` | Single parameter omits parens iff `!positional && ty.is_none() && default.is_none()`. |
+| **Function / Method bodies** | Block body: `f(x) {\n  ...\n}` (no `=`, no `;`); expr body: `f(x) = x + 1;` | If a `test { a -> b, ... }` trailer follows an expr body, the `;` before `test` is omitted. |
+| **Method with 0 extra params** | `T.m = e;` or `T.m { ... }` | Empty `()` parameter list omitted on zero-extra-argument methods. |
+| **Patterns** | Operator patterns always parenthesized: `(a \| b)`, `(0..=9)`, `(n is T)`, `(is T)` | Matches `syntax.peg` directly; `pat_list` prints `[a, ..rest]`; `pat_record` prints `{ x:, y: 1 }`. |
+| **Shared diagnostic types** | `T -> (Part1, Part1) with type Part1 = (T, T)` | Large repeated sub-types factor into `with type PartN = ...` rather than expanding exponentially. |
+
+---
+
+## 5. Trivia and Comment Preservation Contract (`zedc fmt`)
+
+While `zed-syntax::format` defines the lossless, trivia-free AST canonical form used for AST round-tripping, verification, and synthesized repairs, source-level `zedc fmt` preserves all user comments (`//`, nested `/* ... */`, and `///` doc comments) as attached trivia:
+
+1. **Leading comments and `///` doc blocks** stay attached directly above their target declaration, statement, or match arm at the target's canonical indentation level.
+2. **Trailing end-of-line comments** (`// note`) stay on the same line as the statement or comma-separated item they follow, separated by two spaces when inline.
+3. **Comment content** is preserved verbatim (never reflowing doc-comment prose or altering code fences inside `///` blocks).
+4. **Fixed-point guarantee:** Running `zedc fmt` twice on any syntactically valid Zed source file with comments **MUST** produce byte-for-byte identical output on the second pass (`fmt(fmt(src)) == fmt(src)`).

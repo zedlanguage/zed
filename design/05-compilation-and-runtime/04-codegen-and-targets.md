@@ -1,0 +1,181 @@
+# 5.4 Code Generation, Linking, Targets, and Constant-Time Lowering
+
+This chapter specifies Zed's **code generation backends** (`zed-codegen`), **content-addressed linking architecture**, **7 compilation targets**, **target port-kind capability matrix**, and **`@cryptosafe` constant-time lowering guarantees**.
+
+---
+
+## 1. SSA Cranelift JIT and AOT Backend (`zed-codegen`)
+
+From nested architectural layer `R1` through `R7`, Zed's primary native backend lowers legalized Low ZIR to machine code via **Cranelift** (`x86_64`, `aarch64`, `riscv64`).
+
+### 1.1 True SSA Lowering
+
+**Normative:**
+1. **No stack-slot spilling of SSA values:** Every ZIR `ValueId` maps directly to a Cranelift SSA `Value` (`SsaVal`) classified by `ValRepr` (unboxed `i64`/`f64`/`i8` register scalars, or 16-byte `(tag: i64, payload: i64)` `Word` pairs for `Mixed` tagged unions). Values live in virtual registers across uses and are lowered through Cranelift's block-parameter SSA without artificial alloca-style stack slots.
+2. **Single lowering path for JIT and AOT:** Both `JitModule` (`cranelift-jit`, for `zedc run`, `zedc test`, and interactive REPL) and `AotObject` (`cranelift-object`, for `zedc build`) invoke the exact same SSA translator (`ssa_lower`), guaranteeing identical semantics between JIT and AOT execution.
+3. **Optimization profiles (`OptLevel`):**
+   - `OptLevel::Fast` (`opt_level = none`): sub-100 ms incremental edit-compile-run turnaround and strict DWARF 5 location fidelity.
+   - `OptLevel::Speed` (`opt_level = speed`): full Cranelift backend instruction selection, GVN, LICM, and register optimization for release builds and benchmarks.
+
+### 1.2 Proof-Driven Lowering (`proof_opts`)
+
+Before emitting Cranelift IR, `analyze_module_opts` produces a `ModuleOptPlan` (`NodeOptInfo`, `ConstScalar`) directly from `EdgeFact` domain summaries:
+- **Elided overflow & division guards:** Exact `Int` operations whose `IntInterval` fits strictly within `[i64::MIN..=i64::MAX]` lower directly to raw native `iadd`/`isub`/`imul` instructions without checked-overflow traps or `BigInt` fallback calls; divisors proved non-zero omit `#divByZero` branches.
+- **Elided tag checks and dead `ElseHandle` arms:** `ValueRepr::UnboxedScalar` and narrowed union arms emit unboxed operations directly without runtime `Word.tag` dispatch.
+- **Zero-frame tail-call lowering (`tail_call`):** Functions analyzed by `analyze_func_tail_calls` (`FuncTailPlan`) lower contified `Theta` loops and direct self-tail calls into SSA loop back-edges or `return_call` jumps, executing unbounded tail recursion in **`O(1)` native stack frames**.
+
+### 1.3 DWARF 5 Debug Information (`dwarf5`)
+
+AOT objects emit standard **DWARF 5** line-number programs (`.debug_line`), source file tables, and variable/frame descriptions, validated by `inspect_dwarf5_lines` (`DecodedLineEntry`, `DwarfSummary`). Debug builds preserve `zed_debug_task` and `zed_debug_keypath` metadata so native debuggers (`gdb`, `lldb`) inspect logical parallel tasks and keypath provenance.
+
+### 1.4 Standalone `< 1 MB` Executables and Symbol Hygiene
+
+**Normative:**
+1. The standalone native runtime crate (`zed-rt`) has **zero dependencies** on compiler, type-checker, solver, kernel, or Cranelift crates.
+2. Every AOT build is checked by `check_standalone_elf` against `COMPILER_SYMBOL_DENYLIST` (`find_disallowed_symbols`) to verify that zero compiler or Cranelift symbols leak into the emitted ELF/Mach-O/PE binary.
+3. Minimal standalone Zed executables link to **well under 1 MB** stripped (typically tens to low hundreds of kilobytes).
+
+---
+
+## 2. Content-Addressed ZIR Linking and Native Linkers
+
+### 2.1 ZIR-Level ThinLTO / WHOPR Linking
+
+Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-unit optimization directly at the **content-addressed ZIR level**:
+
+1. Each compiled unit exports a compact summary index plus α-invariant BLAKE3 hashes for every exported `FuncDef` and `Region`.
+2. ThinLTO / WHOPR cross-unit importing pulls only the specific pure callees selected for inlining, specialization, or monomorphization by their BLAKE3 `ContentAddress`.
+3. Duplicate monomorphizations across compilation units share the exact same BLAKE3 digest and are compiled to machine code **once**.
+
+### 2.2 Object Emission, Prelinked Runtime, and Native Linker Selection
+
+1. **Per-unit `.o` caching:** Each ZIR unit lowers to a cached object file keyed by `(unit_zir_hash, target_triple, opt_level, flags)`.
+2. **Prelinked runtime archive (`rt_archive`):** `zed-rt` is compiled once per `(target, profile)` into `libzed_rt.a` (or a relocatable `-r --gc-sections` prelinked object) via `ensure_runtime_archive`, avoiding re-compiling runtime C/Rust code on user builds.
+3. **Linker selection (`LinkerKind`):**
+   - Automatically selects **`ld.lld`** (`-fuse-ld=lld`) when present on `PATH`, passing `--gc-sections` and `--icf=safe` (identical code folding preserving distinct function-pointer identities where observable).
+   - Supports **`mold`** and **GNU `ld`** / system `cc` driver (`LinkerKind::SystemDriver`) as fallbacks.
+4. **Static vs. dynamic linking:**
+   - Pure Zed programs (and static FFI dependencies) link into **fully static standalone binaries** (e.g., `musl` on Linux) with zero external shared-library dependencies.
+   - Programs linking dynamic system libraries (e.g., `glibc`, Vulkan, SQLite, libcurl) link dynamically with explicit ABI version verification.
+5. **Embedded launcher for isolated foreign libraries:** Executables that declare `isolate: true` on any `@foreign` library embed a small sealed worker launcher binary inside an ELF/Mach-O data section. At runtime, the parent spawns the isolated child via `memfd_create` + `execveat` (falling back to `/proc/self/exe` with an internal dispatch flag where `memfd_create` is disallowed), applying Landlock ABI 1–6 and seccomp anti-ptrace/signal isolation before loading the foreign `.so` (full protocol in [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
+
+---
+
+## 3. Additional Backend Paths: MLIR/LLVM, WAMI, and Pure-Zed Self-Hosted
+
+| Backend | Target Layer | Architecture | Primary Role |
+|---|---|---|---|
+| **Cranelift SSA** | `R1`–`R7` | Flat-arena Low ZIR -> Cranelift CLIF SSA -> native JIT & AOT | Fast developer loop, JIT/REPL, compact AOT binaries, bootstrap host. |
+| **Pure-Zed Self-Hosted Backend** | `R8`–`R9` | Written 100% in Zed: **SSA with block parameters** (no phi nodes) + **Wimmer–Franz linear-scan register allocator** + direct ELF/Mach-O/PE emitter | Self-hosted `stage1 -> stage2 -> stage3` byte-identical compiler with zero external Rust/C++ backend dependencies; validated on hardware and QEMU emulators (`x86_64`, `aarch64`, `riscv64`). |
+| **MLIR / LLVM Optimizing Path** | `R9-02b` | Mid/Low ZIR -> MLIR (`arith`, `scf`, `linalg`, `vector`, `gpu`, `llvm`) -> LLVM | Peak HPC SIMD/auto-vectorization, GPU PTX/SPIR-V/Metal kernels, and cross-language LLVM IR inlining with C/C++ libraries. |
+| **WAMI / Direct Wasm** | `R9-02a` | Structured RVSDG `Gamma`/`Theta` -> Wasm structured `block`/`loop`/`if` directly | Zero Relooper/Stackifier overhead; emits compact WasmGC / linear-memory + WASI + SIMD128 modules. |
+
+---
+
+## 4. The Seven Compilation Targets
+
+**Normative:** Every valid Zed program has one mathematical semantics across all targets; targets differ only in their supported port kinds (Section 5), resource limits, and target-specific lowering strategies.
+
+### 4.1 Target 1: Native Multicore CPU (`#cpu`)
+- **Architectures:** `x86_64`, `aarch64`, `riscv64` (Linux, macOS, Windows).
+- **Vectorization:** Canonical-tree vectorization over `Fam`/`Fold`/Weld loops targeting AVX2, AVX-512, NEON, SVE, and RVV.
+- **Opt-in quantized kernels:** `Quant(...)`, `i4`, and ternary `t1_58` weights lower to SIMD byte-shuffle lookup tables (`vpshufb` / `vtbl`) and dot-product instructions (`vpdpbusd` / `sdot`) only when explicitly requested via type/facet annotations.
+- **Parallelism:** Heartbeat work-stealing runtime with share-analyzed RC ([05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md)).
+
+### 4.2 Target 2: WebAssembly (`#wasm`)
+- **Formats:** Wasm32 / Wasm64 with linear memory (and optional WasmGC interop), WASI capability ports matching Zed's capability model 1-to-1.
+- **Structured lowering:** RVSDG `Gamma` and `Theta` regions emit structured Wasm `if`/`block`/`loop` instructions directly without CFG restructuring.
+- **SIMD128:** Vectorizes canonical loops and `i4`/`t1_58` lookup tables via `i8x16.swizzle`.
+- **Execution:** Deterministic single-thread cooperative runtime by default, with optional Wasm threads + shared-memory atomics when enabled.
+
+### 4.3 Target 3: GPU (`#gpu`)
+- **Backends:** SPIR-V (Vulkan / WebGPU), CUDA PTX, Metal Shading Language.
+- **Multi-versioned segmented flattening (NESL / Futhark style):** Arbitrarily nested data-parallel `Fam` and `Fold` expressions undergo **incremental segmented flattening**, emitting multiple kernel versions (intra-warp, intra-workgroup, and multi-kernel segmented scan) selected dynamically at launch based on input dimensions and occupancy.
+- **Recursion-free device tree folds:** Algebraic tree reductions on GPU sort nodes by **height and constructor tag** and execute level-by-level bottom-up parallel sweeps—eliminating device call-stack recursion completely.
+- **Floating-point fidelity:** Strict IEEE `f64` uses native hardware `fp64` where available; on consumer/ML GPUs where native `fp64` is absent or severely throttled, Zed provides opt-in **Ozaki II** exact/high-precision `fp64` emulation over `fp32`/`int8` matrix cores alongside explicit `f32`/`f16`/`bf16`/`Quant` types (see [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md)).
+
+### 4.4 Target 4: Distributed Dataflow (`#cluster`)
+- **Model:** Naiad / Timely / DBSP partitioned streaming and batch workers.
+- **Coordination:** CALM analysis places cross-node shuffle and epoch barriers strictly at non-monotone operators (`count`, global aggregation, negation, `else #notFound`).
+- **Fault explicitness:** Every cross-node edge or remote port call carries `#lost` in its static type so failure handling is statically verified across the whole cluster.
+
+### 4.5 Target 5: Hardware Synthesis (`#hdl` / `#fpga`)
+- **Admitted subset:** Strictly the **`--total` + static-shape (`@preallocated`)** subset (no unbounded recursion, no dynamic heap growth, no OS ports).
+- **Bitwise backward bit-width propagation:** Uses `zed-domains` intervals backward and forward through the RVSDG to infer exact minimal bit widths on every wire, eliminating wasted LUTs and DSP slices.
+- **Bluespec guarded atomic rules:** State-transition generations lower to conflict-free guarded atomic rules scheduled statically per clock cycle.
+- **SDF statically sized FIFOs:** Stream edges between pipeline stages lower to Synchronous Dataflow (SDF) hardware FIFOs whose exact deadlock-free buffer depths are solved statically at compile time.
+- **Output:** Synthesizable SystemVerilog / FIRRTL.
+
+### 4.6 Target 6: C Library Export, Cross-Language Inlining, and Auto-RPC (`#c_library` / `#rpc`)
+- **Symmetric C export (`--c-library`):** Emits an ABI-checked C11/C++11 header with explicit `_pad` fields, `_Static_assert` layout checks, entry validation (`invalidArgument`), and `O(N)` DAG-preserving single-arena result marshalling (detailed in [06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
+- **LLVM IR cross-language inlining:** When compiling via the LLVM path alongside Clang bitcode (`.bc`), tiny foreign helpers can be inlined directly into Zed callers across the C boundary while retaining ownership/isolation semantics.
+- **Auto-RPC cut edges:** Partitioning a program across process or network boundaries automatically synthesizes typed RPC stubs and a content-addressed schema handshake verifying matching ABI hashes (`#contractMismatch` on mismatch).
+
+### 4.7 Target 7: Microcontrollers (`#mcu`)
+- **Architectures:** ARM Cortex-M, RISC-V RV32IMAC, Xtensa/ESP32.
+- **No-heap / bounded-stack guarantee:** Compiled in `--total` + `preallocated` mode with static stack-depth proofs (`@stack(bytes: b)`).
+- **FPU-less auto-integerization and CORDIC:** On targets lacking hardware floating-point units, `Fixed(m, n)` types and bounded `@approx` transcendental functions (`sin`, `cos`, `atan2`, `exp`, `log`, `sqrt`) automatically lower to pure integer arithmetic and shift-add **CORDIC** pipelines with statically proved error bounds.
+
+---
+
+## 5. Target Port-Kind Capability Matrix
+
+**Normative:** Attempting to use an unsupported port kind on a target (outside a pruned `GuardSelect` branch) is a compile-time error.
+
+| Port Kind | `#cpu` | `#wasm` (WASI) | `#gpu` | `#cluster` | `#hdl` | `#c_library` | `#mcu` |
+|---|---|---|---|---|---|---|---|
+| `stdio` | Native | WASI | Reject | Coordinator / Bridged | Reject | Host Callback | UART / Serial |
+| `fs` | Native | WASI Cap | Reject | Partitioned / Bridged | Reject | Capability Arg | Flash / SD Driver |
+| `clock` | Native | WASI | Reject | Logical Epoch + Wall | Cycle Counter | Native | Hardware Timer |
+| `net` | Native | WASI Sockets | Reject | Native + Auto-RPC | Reject | Capability Arg | lwIP / Driver |
+| `process` / `signals` | Native | Reject | Reject | Cluster Supervisor | Reject | Reject | Reset / Watchdog |
+| `@foreign` (C ABI) | Native + Isolate | Wasm Imports | Device Intrinsics | Per-Node Native | Reject | Native | Bare-Metal MMIO / C |
+| `gpu_buffer` | Host Dispatch | WebGPU | Native | Per-Node GPU | Reject | Host Dispatch | Reject |
+| `fifo_pin` / MMIO | Reject | Reject | Reject | Reject | Native SDF Pin | Reject | Native MMIO |
+
+---
+
+## 6. `@cryptosafe` Constant-Time Lowering and Security Verification
+
+**Normative:** Programs carrying `#secret` facets or entering `@cryptosafe` regions (see [04-facets-units-and-security.md](../04-type-system-and-verification/04-facets-units-and-security.md)) must satisfy a formal **constant-time leakage model** (following FaCT, CT-Wasm, and `ct-verif`): observable execution traces (instruction addresses, branch outcomes, memory addresses, and data-dependent instruction latencies) must be **strictly independent** of `#secret` inputs.
+
+### 6.1 Branchless and Cache-Oblivious Lowering Rules
+
+1. **No secret-dependent control flow:** `if`, `match`, boolean short-circuiting (`and`/`or`), and comparisons involving any `#secret` value **must not** emit conditional jumps (`je`/`jne`/`b.eq`). Both arms execute eagerly (required to be pure and total) and merge through a constant-time mask/select primitive (`ctselect`).
+2. **No secret-dependent memory indexing:** Indexing an array or table by a `#secret` index is statically rejected unless lowered via a **constant-time full linear scan** (touching every element in fixed order and selecting with `ctselect`).
+3. **Fixed-iteration padded loops:** Loops whose trip count would depend on a `#secret` value are rejected unless given a public upper bound `N`; the loop always executes all `N` iterations and masks updates with `ctselect` once the secret stop condition triggers.
+4. **Constant-time binary-grammar parsing:** Parsers executing on `#secret` wire buffers (e.g., padding checks, MAC/key unwrapping) run to fixed buffer length without early error exits, accumulating validity in a secret mask byte.
+5. **Constant-time Euclidean `div` and `mod`:** Hardware integer division instructions (`idiv`, `div`, `sdiv`, `udiv`) have data-dependent cycle latencies on x86-64, AArch64, and RISC-V. Any division or remainder with a `#secret` dividend or divisor lowers to either:
+   - constant-time Barrett/Montgomery multiplication (when the divisor is public), or
+   - a fixed-width branchless binary restoring/non-restoring division loop using `ctselect` (when the divisor is secret).
+6. **Floating-point prohibition on `#secret`:** Because IEEE floating-point hardware exhibits subnormal/denormal timing penalties and variable-latency `fdiv`/`fsqrt`, native `f32`/`f64` operations on `#secret` operands are **statically forbidden**; constant-time fixed-point `Fixed(m, n)` must be used instead.
+
+### 6.2 Cranelift and Backend Codegen Mitigations
+
+Compiler optimization passes can accidentally convert branchless IR back into conditional jumps (e.g., `select` lowering to compare-and-branch). Therefore `zed-codegen` enforces:
+1. All secret selections lower exclusively through Cranelift's **`select_spectre_guard`** (guaranteed branchless `cmov` / `csel` + speculation barrier) or explicit bitwise `(mask & a) | (~mask & b)` arithmetic—never generic `select` or conditional branches.
+2. Backend instruction-combining and if-conversion passes are locked against introducing secret branches or secret float-bitcast sequences.
+
+### 6.3 Hardware Data-Independent Timing (Intel DOIT / Arm DIT)
+
+| Architecture | Hardware Control | Normative Requirement Inside `@cryptosafe` |
+|---|---|---|
+| **x86-64 (Intel DOIT)** | `IA32_UARCH_MISC_CTL` (`DOITM` bit, OS/kernel-configured or verified at startup) | Only instructions in Intel's published **DOIT-safe** subset are permitted (basic ALU `add`/`sub`/`and`/`or`/`xor`/`shl`/`shr` with immediate or public shift, `imul`, `cmovcc`, fixed-address `mov`, vector `pand`/`por`/`pxor`/`padd*`/`pshufb` with public control). Variable-latency `div`/`idiv`, secret-index gathers (`vpgather*`), and non-DOIT ops are forbidden. |
+| **AArch64 (Arm DIT)** | `PSTATE.DIT` (`msr dit, #1` on trampoline entry; restored on exit) | Only instructions in Arm's **FEAT_DIT** data-independent-timing subset (`add`, `sub`, `and`, `orr`, `eor`, `csel`, `mul`, `madd`, `lsl`/`lsr`/`asr`, NEON fixed-latency ops) are permitted. `sdiv`/`udiv` and variable-latency instructions are forbidden. |
+| **Wasm / RISC-V** | Software branchless + `Zkt` (RISC-V data-independent execution latency extension) | Enforces `Zkt` subset on RISC-V where present; bitwise masking on Wasm (no `br_if` on secret operands). |
+
+### 6.4 Post-Codegen Machine-Code Verification
+
+**Normative:** After register allocation and instruction selection, a dedicated post-lowering verifier inspects the emitted machine code of every `@cryptosafe` function and rejects the build if it detects:
+- any conditional branch depending on a `#secret`-tainted register or flag,
+- any memory load/store whose effective address depends on a `#secret`-tainted register,
+- any emitted opcode outside the target's DOIT / DIT / `Zkt` constant-time instruction whitelist, or
+- missing `zed_wipe` + register-scrubbing epilogue on exit from the locked trampoline stack ([01-zir-and-memory.md](./01-zir-and-memory.md)).
+
+### 6.5 Taint Enforcement Boundary and Explicit Threat-Model Exclusions
+
+1. **Taint lattice & provenance boundary:** Taint facets (`#clean < #untrusted`) are verified statically by the type system up to explicitly audited `@sanitizer` boundaries; runtime binaries carry zero taint-tag overhead unless dynamic provenance logging is explicitly requested via the 4-face provenance engine (see [04-facets-units-and-security.md](../04-type-system-and-verification/04-facets-units-and-security.md)).
+2. **Explicit threat-model exclusions:** `@cryptosafe` guarantees software-level constant-time execution, cache/branch-address independence, and memory/register zeroization against local co-resident and remote timing attackers under an honest OS/hardware ISA contract. It explicitly does **not** claim defense against:
+   - physical power/electromagnetic side channels (DPA/SPA/EM) or fault-injection (Rowhammer, voltage glitching),
+   - a compromised OS kernel, hypervisor, or malicious debugger with root privileges, or
+   - undocumented CPU microarchitectural errata beyond published Intel DOIT, Arm DIT, RISC-V `Zkt`, and `select_spectre_guard` mitigations.
