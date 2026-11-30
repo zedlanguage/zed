@@ -9,8 +9,10 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{DeclId, ExprId, TypeId as AstTypeId};
+use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
+
+use crate::match_sound::PatGuardPlan;
 
 use crate::record::StructInfo;
 use crate::record_ctor::CtorAtomBubble;
@@ -70,6 +72,8 @@ pub struct TypedUnit {
     pub structs: FastHashMap<DefId, StructInfo>,
     /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
+    /// Per-pattern runtime guard and field-ordering plans shared by ZIR and kernel lowering.
+    pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
@@ -79,6 +83,12 @@ impl TypedUnit {
     #[must_use]
     pub fn struct_info(&self, def: DefId) -> Option<&StructInfo> {
         self.structs.get(&def)
+    }
+
+    /// Returns the runtime guard/field-ordering plan for match pattern `pid`, if any.
+    #[must_use]
+    pub(crate) fn pat_guard_plan(&self, pid: PatId) -> Option<&PatGuardPlan> {
+        self.pat_guard_plans.get(&pid)
     }
 
     /// Returns the runtime atom-bubbling policy for a struct constructor field argument.
@@ -146,6 +156,8 @@ pub struct TypeEnv {
     pub struct_defs: FastHashMap<DefId, StructInfo>,
     /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
+    /// Per-pattern runtime guard and field-ordering plans.
+    pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
     /// AST type-alias definitions (`DefId -> AstTypeId`) for lazy alias expansion.
@@ -202,6 +214,7 @@ impl TypeEnv {
             struct_by_name: FastHashMap::default(),
             struct_defs: FastHashMap::default(),
             ctor_arg_bubbles: FastHashMap::default(),
+            pat_guard_plans: FastHashMap::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),
@@ -442,6 +455,7 @@ impl TypeEnv {
             selected_calls: self.selected_calls,
             structs: self.struct_defs,
             ctor_arg_bubbles: self.ctor_arg_bubbles,
+            pat_guard_plans: self.pat_guard_plans,
             diags: bag,
         }
     }

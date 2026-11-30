@@ -44,6 +44,19 @@ pub const E_INVALID_OPERATOR: &str = "E_INVALID_OPERATOR";
 pub const E_CONTRACT_NOT_BOOL: &str = "E_CONTRACT_NOT_BOOL";
 /// Stable diagnostic code: structural type-system refusal from `zed-types`.
 pub const E_TYPE_REFUSAL: &str = "E_TYPE_REFUSAL";
+/// Stable diagnostic code: `match` expression does not cover all values of its scrutinee.
+pub const E_NON_EXHAUSTIVE_MATCH: &str = "E_NON_EXHAUSTIVE_MATCH";
+/// Stable diagnostic code: `match` arm or or-pattern alternative can never match.
+pub const E_UNREACHABLE_MATCH_ARM: &str = "E_UNREACHABLE_MATCH_ARM";
+/// Stable diagnostic code: alternatives of an `|` or-pattern bind different sets of names.
+pub const E_OR_PAT_BINDING_MISMATCH: &str = "E_OR_PAT_BINDING_MISMATCH";
+/// Stable diagnostic code: guarded `|` or-pattern with binders has overlapping alternatives.
+pub const E_GUARDED_OR_PAT_OVERLAP: &str = "E_GUARDED_OR_PAT_OVERLAP";
+/// Stable diagnostic code: `where` guard in a `match` arm is not `bool`.
+pub const E_MATCH_GUARD_NOT_BOOL: &str = "E_MATCH_GUARD_NOT_BOOL";
+/// Stable diagnostic code: `match` pattern requires a runtime shape/type test not
+/// distinguished by its tested fields or atom tags.
+pub const E_UNDISCRIMINATED_PAT: &str = "E_UNDISCRIMINATED_PAT";
 /// Stable diagnostic code: unreachable `else` handler arm (no matching failure atom).
 pub const W_UNREACHABLE_HANDLER: &str = "W_UNREACHABLE_HANDLER";
 
@@ -239,4 +252,182 @@ pub fn ambiguous_call_diag_with_repairs(
 #[must_use]
 pub fn refusal_diag(span: Span, refusal: &TypeRefusal) -> DiagDoc {
     DiagDoc::error(E_TYPE_REFUSAL, span, refusal.reason.clone()).with_note(refusal.repair_hint)
+}
+
+/// Builds a non-exhaustive `match` diagnostic listing concrete missing-case
+/// witness patterns, the remaining uncovered type, and verified surface repairs.
+#[must_use]
+pub fn non_exhaustive_match_diag(
+    arena: &TypeArena,
+    interner: &Interner,
+    span: Span,
+    uncovered_ty: TypeId,
+    witnesses: &[String],
+    repairs: Vec<RepairOption>,
+) -> DiagDoc {
+    let uncovered_s = format_type(arena, interner, uncovered_ty);
+    let witness_summary = if witnesses.is_empty() {
+        format!("`{uncovered_s}`")
+    } else {
+        witnesses
+            .iter()
+            .map(|w| format!("`{w}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let case_word = if witnesses.len() <= 1 {
+        "case"
+    } else {
+        "cases"
+    };
+    let headline = format!("non-exhaustive `match`: missing {case_word} {witness_summary}");
+    DiagDoc {
+        code: E_NON_EXHAUSTIVE_MATCH.into(),
+        severity: Severity::Error,
+        headline,
+        labels: vec![Label::primary(
+            span,
+            format!("unmatched {case_word}: {witness_summary}"),
+        )],
+        derivation: vec![DerivationStep::new(
+            Some(span),
+            format!("uncovered scrutinee residue is `{uncovered_s}`"),
+        )],
+        notes: vec![format!(
+            "add an arm covering {witness_summary} or a trailing `_ -> ...` catch-all"
+        )],
+        repairs,
+    }
+}
+
+/// Builds an unreachable `match` arm (or or-pattern alternative) diagnostic naming
+/// earlier covering arms/alternatives and attaching verified delete repairs.
+#[must_use]
+pub fn unreachable_match_arm_diag(
+    span: Span,
+    subject: &str,
+    covering: &[(Span, String)],
+    repairs: Vec<RepairOption>,
+) -> DiagDoc {
+    let headline = if covering.is_empty() {
+        format!("unreachable {subject}: pattern cannot match the scrutinee type")
+    } else {
+        let names: Vec<&str> = covering.iter().map(|(_, s)| s.as_str()).collect();
+        format!(
+            "unreachable {subject}: already covered by {}",
+            names.join(", ")
+        )
+    };
+    let mut doc = DiagDoc {
+        code: E_UNREACHABLE_MATCH_ARM.into(),
+        severity: Severity::Error,
+        headline,
+        labels: vec![Label::primary(
+            span,
+            format!("this {subject} can never match"),
+        )],
+        derivation: Vec::new(),
+        notes: Vec::new(),
+        repairs,
+    };
+    for (cov_span, desc) in covering {
+        doc.labels.push(Label::secondary(
+            *cov_span,
+            format!("covered here ({desc})"),
+        ));
+    }
+    doc
+}
+
+/// Builds an or-pattern binder-mismatch diagnostic listing missing names and
+/// which alternatives bind versus omit them.
+#[must_use]
+pub fn or_pat_binding_mismatch_diag(
+    span: Span,
+    name: &str,
+    bound_in: &[usize],
+    missing_in: &[usize],
+) -> DiagDoc {
+    let fmt_list = |xs: &[usize]| -> String {
+        xs.iter()
+            .map(|i| format!("#{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let headline = format!(
+        "or-pattern alternatives must bind the same names: `{name}` is bound in alternative(s) {} but missing in {}",
+        fmt_list(bound_in),
+        fmt_list(missing_in),
+    );
+    DiagDoc::error(E_OR_PAT_BINDING_MISMATCH, span, headline)
+        .with_note("bind the same variables in every alternative of an `|` pattern, or split into separate arms")
+}
+
+/// Builds a guarded or-pattern overlap diagnostic (`L2.7b`) reporting a concrete
+/// overlap witness and the split-into-separate-arms repair.
+#[must_use]
+pub fn guarded_or_pat_overlap_diag(
+    span: Span,
+    witness: &str,
+    repairs: Vec<RepairOption>,
+) -> DiagDoc {
+    let headline = format!(
+        "guarded or-pattern alternatives that bind names must be disjoint: `{witness}` matches multiple alternatives"
+    );
+    DiagDoc {
+        code: E_GUARDED_OR_PAT_OVERLAP.into(),
+        severity: Severity::Error,
+        headline,
+        labels: vec![Label::primary(
+            span,
+            format!("value `{witness}` matches more than one alternative under this guard"),
+        )],
+        derivation: vec![DerivationStep::new(
+            Some(span),
+            format!("concrete overlap witness: `{witness}`"),
+        )],
+        notes: vec![
+            "split the alternatives into separate guarded arms so binding order is unambiguous"
+                .to_owned(),
+        ],
+        repairs,
+    }
+}
+
+/// Builds a `where`-guard non-`bool` diagnostic.
+#[must_use]
+pub fn match_guard_not_bool_diag(
+    arena: &TypeArena,
+    interner: &Interner,
+    span: Span,
+    found: TypeId,
+) -> DiagDoc {
+    let found_s = format_type(arena, interner, found);
+    DiagDoc::error(
+        E_MATCH_GUARD_NOT_BOOL,
+        span,
+        format!("`match` guard must have type `bool`, found `{found_s}`"),
+    )
+}
+
+/// Builds an undiscriminated pattern diagnostic when a record, struct, tuple,
+/// or range pattern claims coverage/narrowing that runtime tests cannot
+/// distinguish from `rem_ty`.
+#[must_use]
+pub fn undiscriminated_pat_diag(
+    arena: &TypeArena,
+    interner: &Interner,
+    span: Span,
+    reason: &str,
+    rem_ty: TypeId,
+) -> DiagDoc {
+    let rem_s = format_type(arena, interner, rem_ty);
+    DiagDoc::error(
+        E_UNDISCRIMINATED_PAT,
+        span,
+        format!("pattern cannot be distinguished from remaining scrutinee `{rem_s}`: {reason}"),
+    )
+    .with_note(
+        "discriminate union variants with a shared tag field (e.g., `tag: #variant`) or tagged atoms",
+    )
 }

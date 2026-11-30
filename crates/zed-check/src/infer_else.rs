@@ -1,12 +1,15 @@
 //! Iterative failure-atom `else` chains, `match` arm checking, and short-circuit
 //! `&&`/`||` narrowing steps for [`crate::infer::check_expr_iter`].
 
-use zed_syntax::ast::{BinOp, ElseArm, ExprId, MatchArm};
+use zed_syntax::ast::{BinOp, ElseArm, ExprId};
 use zed_types::{TypeId, extract_atoms, without_atoms};
 
 use crate::env::TypeEnv;
-use crate::failure::{apply_else_arm_pat, bind_pat_type};
+use crate::failure::apply_else_arm_pat;
 use crate::infer::{CheckInputs, CheckMode, Step, record};
+use crate::match_check::{
+    start_match, step_after_match_arm, step_after_match_guard, step_next_match_arm,
+};
 use crate::narrow::narrow_condition;
 use crate::ops::synth_logical;
 
@@ -278,111 +281,33 @@ fn step_match(
             arms,
             mode,
         } => {
-            work.push(Step::AfterMatchScrutinee { id, arms, mode });
+            work.push(Step::AfterMatchScrutinee {
+                id,
+                scrutinee,
+                arms,
+                mode,
+            });
             work.push(Step::EnterExpr {
                 id: scrutinee,
                 mode: CheckMode::Synth,
             });
         }
-        Step::AfterMatchScrutinee { id, arms, mode } => {
-            let scrutinee_ty = vals.pop().unwrap_or(env.arena.never);
-            work.push(Step::NextMatchArm {
-                id,
-                scrutinee_ty,
-                arms,
-                idx: 0,
-                arm_tys: Vec::new(),
-                mode,
-            });
-        }
-        Step::NextMatchArm {
+        Step::AfterMatchScrutinee {
             id,
-            scrutinee_ty,
+            scrutinee,
             arms,
-            idx,
-            arm_tys,
             mode,
-        } => next_match_arm(
-            env,
-            inputs,
-            MatchState {
-                id,
-                scrutinee_ty,
-                arms,
-                idx,
-                arm_tys,
-                mode,
-            },
-            work,
-            vals,
-        ),
-        Step::AfterMatchArm {
-            id,
-            scrutinee_ty,
-            arms,
-            idx,
-            mut arm_tys,
-            mode,
-            mark,
         } => {
-            let ty = vals.pop().unwrap_or(env.arena.never);
-            env.rollback_branch_narrowings(mark);
-            arm_tys.push(ty);
-            work.push(Step::NextMatchArm {
-                id,
-                scrutinee_ty,
-                arms,
-                idx: idx + 1,
-                arm_tys,
-                mode,
-            });
+            let scrutinee_ty = vals.pop().unwrap_or(env.arena.never);
+            start_match(env, inputs, id, scrutinee, scrutinee_ty, arms, mode, work);
         }
+        Step::NextMatchArm(st) => step_next_match_arm(env, inputs, *st, work, vals),
+        Step::AfterMatchGuard {
+            guard_expr,
+            arm_body,
+            mode,
+        } => step_after_match_guard(env, inputs, guard_expr, arm_body, mode, work, vals),
+        Step::AfterMatchArm { state, mark } => step_after_match_arm(env, *state, mark, work, vals),
         _ => {}
-    }
-}
-
-struct MatchState {
-    id: ExprId,
-    scrutinee_ty: TypeId,
-    arms: Vec<MatchArm>,
-    idx: usize,
-    arm_tys: Vec<TypeId>,
-    mode: CheckMode,
-}
-
-fn next_match_arm(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    st: MatchState,
-    work: &mut Vec<Step>,
-    vals: &mut Vec<TypeId>,
-) {
-    if st.idx >= st.arms.len() {
-        let res = env.arena.union(st.arm_tys);
-        record(env, st.id, res, vals);
-        return;
-    }
-    let arm = st.arms[st.idx];
-    let mark = env.begin_tx();
-    bind_pat_type(env, inputs.ast, inputs.resolved, arm.pat, st.scrutinee_ty);
-    work.push(Step::AfterMatchArm {
-        id: st.id,
-        scrutinee_ty: st.scrutinee_ty,
-        arms: st.arms,
-        idx: st.idx,
-        arm_tys: st.arm_tys,
-        mode: st.mode,
-        mark,
-    });
-    work.push(Step::EnterExpr {
-        id: arm.body,
-        mode: st.mode,
-    });
-    if let Some(g) = arm.guard {
-        work.push(Step::PopDiscard);
-        work.push(Step::EnterExpr {
-            id: g,
-            mode: CheckMode::Synth,
-        });
     }
 }

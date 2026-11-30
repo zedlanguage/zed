@@ -179,7 +179,7 @@ fn lower_kctrl_expr(
             ];
             enter_kselected_call(ctx, eid, None, &args, span, work)
         }
-        Expr::Else { .. } | Expr::Match { .. } => lower_kelse_or_match(expr, span, work),
+        Expr::Else { .. } | Expr::Match { .. } => lower_kelse_or_match(ctx, expr, span, work),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "non-R1 kernel expression",
             span,
@@ -226,7 +226,12 @@ fn enter_kis(
     Ok(())
 }
 
-fn lower_kelse_or_match(expr: Expr, span: Span, work: &mut Vec<KStep>) -> Result<(), ElabError> {
+fn lower_kelse_or_match(
+    ctx: &KernelLowerer<'_>,
+    expr: Expr,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
     match expr {
         Expr::Else { expr: base, arms } => {
             work.push(KStep::FinishElse {
@@ -245,7 +250,12 @@ fn lower_kelse_or_match(expr: Expr, span: Span, work: &mut Vec<KStep>) -> Result
             Ok(())
         }
         Expr::Match { scrutinee, arms } => {
+            let scrutinee_ty = ctx
+                .typed
+                .expr_type(scrutinee)
+                .unwrap_or(ctx.typed.arena.any);
             work.push(KStep::FinishMatch {
+                scrutinee_ty,
                 arms: arms.clone(),
                 span,
             });
@@ -331,7 +341,11 @@ pub(crate) fn run_k_ctrl_step(
             span,
         } => finish_kblock(ctx, &bindings, has_result, mark, span, vals),
         KStep::FinishElse { arms, span } => finish_kelse(ctx, &arms, span, vals),
-        KStep::FinishMatch { arms, span } => finish_kmatch(ctx, &arms, span, vals),
+        KStep::FinishMatch {
+            scrutinee_ty,
+            arms,
+            span,
+        } => finish_kmatch(ctx, scrutinee_ty, &arms, span, vals),
         KStep::Record(rs) => run_krecord_step(ctx, rs, work, vals),
         other => finish_kterm_step(ctx, other, vals),
     }

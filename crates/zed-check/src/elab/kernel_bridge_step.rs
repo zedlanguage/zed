@@ -111,6 +111,7 @@ pub(crate) enum KStep {
         span: Span,
     },
     FinishMatch {
+        scrutinee_ty: zed_types::TypeId,
         arms: Vec<MatchArm>,
         span: Span,
     },

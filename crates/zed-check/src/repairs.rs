@@ -224,7 +224,7 @@ pub(crate) fn slice_span(source: &str, span: Span) -> Option<&str> {
     }
 }
 
-fn default_fallback_for_expected(arena: &TypeArena, expected: TypeId) -> &'static str {
+pub(crate) fn default_fallback_for_expected(arena: &TypeArena, expected: TypeId) -> &'static str {
     let carriers = arena.carriers(expected);
     if carriers.contains(zed_types::Carrier::Int) {
         "0"

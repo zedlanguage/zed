@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use zed_intern::SymId;
-use zed_resolve::{DefId, DefKind, Resolution};
+use zed_resolve::{DefId, DefKind};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId, Pat, PatId};
+use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId};
 use zed_types::is_subtype;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, ParamSpec, PrimOp, RegionKind, ValueId, ZirType,
@@ -344,60 +344,6 @@ pub(crate) fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> V
         }
     }
     out
-}
-
-pub(crate) fn bind_pat_value(ctx: &mut ZirLowerer<'_>, pid: PatId, val: ValueId, span: Span) {
-    let mut stack = vec![(pid, val)];
-    while let Some((cur_pid, cur_val)) = stack.pop() {
-        let Some(pat) = ctx.ast.pat(cur_pid).cloned() else {
-            continue;
-        };
-        match pat {
-            Pat::Name(sym) => {
-                if let Some(Resolution::Single(def_id)) = ctx.resolved.pat_resolution(cur_pid) {
-                    ctx.bind_local(*def_id, Some(sym), cur_val);
-                }
-            }
-            Pat::Tuple(items) => {
-                for (i, &sub) in items.iter().enumerate() {
-                    let idx = u32::try_from(i).unwrap_or(u32::MAX);
-                    let elem = ctx.emit_prim(
-                        ctx.cur_region,
-                        PrimOp::TupleGet(idx),
-                        &[cur_val],
-                        EdgeFact::unknown(),
-                        span,
-                    );
-                    stack.push((sub, elem));
-                }
-            }
-            Pat::Atom { positional, .. } if !positional.is_empty() => {
-                let pay = ctx.emit_prim(
-                    ctx.cur_region,
-                    PrimOp::AtomPayload,
-                    &[cur_val],
-                    EdgeFact::unknown(),
-                    span,
-                );
-                if positional.len() == 1 {
-                    stack.push((positional[0], pay));
-                } else {
-                    for (i, &sub) in positional.iter().enumerate() {
-                        let idx = u32::try_from(i).unwrap_or(u32::MAX);
-                        let elem = ctx.emit_prim(
-                            ctx.cur_region,
-                            PrimOp::TupleGet(idx),
-                            &[pay],
-                            EdgeFact::unknown(),
-                            span,
-                        );
-                        stack.push((sub, elem));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn raw_arg_sources(args: &[CallArg]) -> Vec<ArgSource> {

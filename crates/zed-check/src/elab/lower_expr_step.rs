@@ -105,6 +105,7 @@ pub(crate) struct MatchGuardState {
 pub(crate) struct MatchBuildState {
     pub(crate) parent: RegionId,
     pub(crate) scrutinee: ValueId,
+    pub(crate) scrutinee_ty: zed_types::TypeId,
     pub(crate) arms: Vec<AstMatchArm>,
     pub(crate) idx: usize,
     pub(crate) pending_gammas: Vec<(RegionId, ValueId, RegionId, RegionId)>,

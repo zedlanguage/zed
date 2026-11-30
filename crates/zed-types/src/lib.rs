@@ -43,6 +43,16 @@ pub mod record;
 mod record_ops;
 /// Memoized semantic subtyping (`sub <: sup ⇔ is_empty(sub \ sup)`).
 pub mod subtype;
+/// Set-theoretic union narrowing, pattern acceptance, and incremental `match` coverage.
+pub mod union;
+mod union_project;
+mod union_tracker;
+mod union_tracker_fast;
+mod union_tracker_spans;
+/// Concrete missing-case witness synthesis from non-empty residual types.
+pub mod union_witness;
+mod union_witness_compound;
+mod union_witness_synth;
 
 pub use arena::{TypeArena, TypeId, TypeNode};
 pub use atoms::{atom_tags, extract_atoms, has_atoms, without_atom_tag, without_atoms};
@@ -59,3 +69,12 @@ pub use record::{
     record_with_fields,
 };
 pub use subtype::{SubtypeChecker, is_disjoint, is_equiv, is_subtype};
+pub use union::{
+    ArmCheckOutcome, MatchTracker, PatArena, PatIdx, PatNode, narrow_union_type,
+    project_atom_payload, project_record_field, project_tuple_elem,
+};
+pub use union_tracker::ArmResidueSnapshot;
+pub use union_witness::{
+    TypeWitness, WitnessHints, find_witness, find_witnesses, find_witnesses_with_hints,
+    format_witness,
+};

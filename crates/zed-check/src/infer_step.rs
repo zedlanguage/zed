@@ -10,6 +10,7 @@ use zed_syntax::ast::{
 use zed_types::TypeId;
 
 use crate::infer::CheckMode;
+use crate::match_check::MatchCheckState;
 use crate::tx::TxMark;
 
 pub(crate) enum Step {
@@ -231,24 +232,18 @@ pub(crate) enum Step {
     },
     AfterMatchScrutinee {
         id: ExprId,
+        scrutinee: ExprId,
         arms: Vec<MatchArm>,
         mode: CheckMode,
     },
-    NextMatchArm {
-        id: ExprId,
-        scrutinee_ty: TypeId,
-        arms: Vec<MatchArm>,
-        idx: usize,
-        arm_tys: Vec<TypeId>,
+    NextMatchArm(Box<MatchCheckState>),
+    AfterMatchGuard {
+        guard_expr: ExprId,
+        arm_body: ExprId,
         mode: CheckMode,
     },
     AfterMatchArm {
-        id: ExprId,
-        scrutinee_ty: TypeId,
-        arms: Vec<MatchArm>,
-        idx: usize,
-        arm_tys: Vec<TypeId>,
-        mode: CheckMode,
+        state: Box<MatchCheckState>,
         mark: TxMark,
     },
     PopDiscard,

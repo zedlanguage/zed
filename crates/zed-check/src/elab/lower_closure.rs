@@ -382,17 +382,66 @@ fn visit_pat(
                 scratch.mark_bound(*def_id);
             }
         }
-        Pat::Atom { positional, .. } => {
+        Pat::Is {
+            binder: Some(sym), ..
+        } => {
+            bound_names.push(*sym);
+            if let Some(Resolution::Single(def_id)) = inputs.resolved.pat_resolution(pid) {
+                scratch.mark_bound(*def_id);
+            }
+        }
+        Pat::Atom {
+            fields, positional, ..
+        } => {
+            visit_pat_fields(inputs, fields, bound_names, scratch);
             for &sub in positional.iter().rev() {
                 scratch.work.push(CapWork::Pat(sub));
             }
         }
-        Pat::Tuple(items) | Pat::Or(items) | Pat::List { items, .. } => {
+        Pat::Record(fields) | Pat::Ctor { fields, .. } => {
+            visit_pat_fields(inputs, fields, bound_names, scratch);
+        }
+        Pat::List { items, rest } => {
+            if let Some(sym) = rest {
+                bound_names.push(*sym);
+                let span = inputs.ast.pat_span(pid).unwrap_or_else(Span::synthetic);
+                let rest_span = if items.is_empty() {
+                    span
+                } else {
+                    Span::new(span.file, span.end, span.end)
+                };
+                if let Some(&def_id) = inputs.binder_defs.get(&(*sym, rest_span)) {
+                    scratch.mark_bound(def_id);
+                }
+            }
+            for &sub in items.iter().rev() {
+                scratch.work.push(CapWork::Pat(sub));
+            }
+        }
+        Pat::Tuple(items) | Pat::Or(items) => {
             for &sub in items.iter().rev() {
                 scratch.work.push(CapWork::Pat(sub));
             }
         }
         _ => {}
+    }
+}
+
+fn visit_pat_fields(
+    inputs: &CaptureInputs<'_>,
+    fields: &[zed_syntax::ast::PatField],
+    bound_names: &mut Vec<SymId>,
+    scratch: &mut CaptureScratch,
+) {
+    for f in fields.iter().rev() {
+        if let Some(sub) = f.pat {
+            scratch.work.push(CapWork::Pat(sub));
+        } else {
+            bound_names.push(f.name);
+            if let Some(&def_id) = inputs.binder_defs.get(&(f.name, f.span)) {
+                scratch.mark_bound(def_id);
+            }
+        }
     }
 }
 

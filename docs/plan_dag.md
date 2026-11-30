@@ -5,18 +5,15 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 5a (R2-01 Structural Structs/UFCS + R2-03 Units/Grants/@hash Pins)
+Current wave: Wave 5b (R2-02 Algebraic Unions, Exhaustive Match & Decision-Tree Codegen)
 
 ## Status
 
-### Wave 5a Sealed — `R2-01` & `R2-03` Done (`25/59` Macro Nodes, `126/160` Module Sub-Nodes)
+### Wave 5b — `R2-02` Part 1 Sealed, Ready for `switch-gen` (`25/59` Macro Nodes, `128/160` Module Sub-Nodes Done)
 
-- **Layers `R0` (`8/8`) & `R1` (`15/15`) sealed (`76706b3cb`):** full pure R1 compiler & native JIT/AOT pipeline, `424.9 KiB` stripped DWARF5 LLD standalone binaries, and permanent `JIT == AOT == kernel` oracle.
-- **`R2-01` done:** open/closed structural records, `Term::RecordWith` in `zed-kernel`, α-invariant record hashing, DAG-memoized struct imports, zero-threshold `OverloadBuckets` & coherence, and `L2.6c` infix repairs.
-- **`R2-03` done:** multi-file unit linking, reached-call-DAG transitive capability grants, and collision-free `@hash` / `zed.pins` verification (`38/38` files `>= 95.15% R`, `16/16` scaling `<= 8.90x`).
-- **Research (`d21750d`):** completed quantization/integerization & fast numerical approximation study (`arXiv:2609.37693` Ozaki II, `Fixed(m, n)`, `@approx` error-bound proofs).
-
-> Ready next once Wave 5a pushes: `R2-02` algebraic unions & exhaustive `match` narrowing + decision-tree codegen.
+- **Wave 5a (`R2-01` & `R2-03`) sealed (`7cfc4aee1`):** structural records, `Term::RecordWith`, UFCS/infix & overload coherence, multi-file unit linking, transitive capability grants, and `@hash`/`zed.pins` — `966` tests passing, `91/91` scaling benchmarks `<= 8.74x`.
+- **`R2-02` Part 1 (`union-narrow` + `exhaust`) sealed:** algebraic union narrowing, emptiness-based match exhaustiveness, `PatGuardPlan` runtime soundness, float `0.0`/`-0.0` & `NaN` pattern rules, and witness repairs — passed `@verifier` (`390` tests, `96.81% R / 99.59% F / 97.56% L`, `9/9` new scaling `6.03x–8.19x`).
+- **Ready next inside `R2-02`:** `switch-gen` (native record objects, dense `br_table` decision-tree codegen, and full `AOT == JIT == kernel` parity), followed by `R2-04` prelude & contified tail calls to complete Layer `R2`.
 
 ## How to read it
 
@@ -240,8 +237,8 @@ Current wave: Wave 5a (R2-01 Structural Structs/UFCS + R2-03 Units/Grants/@hash 
 | R2-01 | struct-ty | Done: Canonical structural record types and width subtyping | none | `crates/zed-types/src/record.rs`, `crates/zed-types/src/empty_record.rs` |
 | R2-01 | with-update | Done: Record with-update elaboration, field projection, and ZIR/kernel lowering | struct-ty | `crates/zed-check/src/record.rs`, `crates/zed-check/src/record_expr.rs`, `crates/zed-check/src/record_ctor.rs` |
 | R2-01 | ufcs-overload | Done: UFCS method lookup, infix calls, and unambiguous overload coherence | with-update | `crates/zed-check/src/ufcs.rs`, `crates/zed-check/src/ufcs_buckets.rs`, `crates/zed-check/src/ufcs_coherence.rs` |
-| R2-02 | union-narrow | Set-theoretic tagged union narrowing across match arms | none | `crates/zed-types/src/union.rs` |
-| R2-02 | exhaust | Emptiness-based match exhaustiveness and redundancy checks | union-narrow | `crates/zed-check/src/match_check.rs` |
+| R2-02 | union-narrow | Done: Set-theoretic tagged union narrowing across match arms | none | `crates/zed-types/src/union.rs`, `crates/zed-types/src/union_tracker.rs`, `crates/zed-types/src/union_witness.rs` |
+| R2-02 | exhaust | Done: Emptiness-based match exhaustiveness and redundancy checks | union-narrow | `crates/zed-check/src/match_check.rs`, `crates/zed-check/src/match_pat.rs`, `crates/zed-check/src/match_bind.rs`, `crates/zed-check/src/match_sound.rs`, `crates/zed-check/src/match_repairs.rs` |
 | R2-02 | switch-gen | Decision-tree match lowering to dense jump tables | exhaust | `crates/zed-codegen/src/match_gen.rs` |
 | R2-03 | unit-loader | Done: Multi-file unit discovery, visibility-checked imports, and acyclic import DAG | none | `crates/zed-resolve/src/cycles.rs`, `crates/zed-driver/src/workspace_loader.rs`, `crates/zed-driver/src/unit_link.rs` |
 | R2-03 | cap-grants | Done: Explicit capability grant checking along the unit import DAG with repair diagnostics | unit-loader | `crates/zed-resolve/src/grants.rs`, `crates/zed-resolve/src/grants_graph.rs`, `crates/zed-resolve/src/manifest.rs`, `crates/zed-driver/src/workspace_diags.rs` |

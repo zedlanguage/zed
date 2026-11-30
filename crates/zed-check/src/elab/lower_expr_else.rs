@@ -12,8 +12,9 @@ use zed_zir::{
 };
 
 use crate::elab::ElabError;
-use crate::elab::lower_expr_call::{bind_pat_value, collect_pat_atoms};
+use crate::elab::lower_expr_call::collect_pat_atoms;
 use crate::elab::lower_expr_pat::emit_pat_predicate;
+use crate::elab::lower_expr_pat_bind::bind_pat_value;
 use crate::elab::lower_expr_step::{
     ElseBuildState, LowerStep, MatchBuildState, MatchGuardState, PendingElseTag, ScopeMark,
     ZirLowerer, pop_val,
@@ -237,8 +238,9 @@ fn bind_else_payloads(
         EdgeFact::unknown(),
         span,
     );
+    let any_ty = ctx.typed.arena.any;
     if matching.len() == 1 {
-        bind_pat_value(ctx, matching[0], payload, span);
+        let _ = bind_pat_value(ctx, matching[0], payload, any_ty, span);
     } else {
         for (i, &pid) in matching.iter().enumerate() {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
@@ -249,7 +251,7 @@ fn bind_else_payloads(
                 EdgeFact::unknown(),
                 span,
             );
-            bind_pat_value(ctx, pid, elem, span);
+            let _ = bind_pat_value(ctx, pid, elem, any_ty, span);
         }
     }
 }
@@ -262,9 +264,14 @@ fn enter_match(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    let scrutinee_ty = ctx
+        .typed
+        .expr_type(scrutinee)
+        .unwrap_or(ctx.typed.arena.any);
     let st = MatchBuildState {
         parent: ctx.cur_region,
         scrutinee: ValueId(0),
+        scrutinee_ty,
         arms,
         idx: 0,
         pending_gammas: Vec::new(),
@@ -342,9 +349,9 @@ fn step_match(
     st.idx += 1;
 
     if is_last && arm.guard.is_none() {
-        let _ = emit_pat_predicate(ctx, arm.pat, st.scrutinee, arm.span)?;
+        let _ = emit_pat_predicate(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
         let mark = ctx.mark_scope();
-        bind_pat_value(ctx, arm.pat, st.scrutinee, arm.span);
+        bind_pat_value(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
         st.active_then = Some((ctx.cur_region, mark));
         work.push(LowerStep::StepMatch(st));
         work.push(LowerStep::EnterExpr(arm.body));
@@ -352,12 +359,12 @@ fn step_match(
     }
 
     let owner = ctx.cur_region;
-    let pat_pred = emit_pat_predicate(ctx, arm.pat, st.scrutinee, arm.span)?;
+    let pat_pred = emit_pat_predicate(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
     if let Some(guard_expr) = arm.guard {
         let (guard_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         ctx.cur_region = guard_rid;
         let mark = ctx.mark_scope();
-        bind_pat_value(ctx, arm.pat, st.scrutinee, arm.span);
+        bind_pat_value(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
         work.push(LowerStep::AfterMatchGuard(Box::new(MatchGuardState {
             owner,
             pat_pred,
@@ -371,7 +378,7 @@ fn step_match(
         work.push(LowerStep::EnterExpr(guard_expr));
         return Ok(());
     }
-    launch_match_arm_branch(ctx, st, owner, pat_pred, arm, work);
+    launch_match_arm_branch(ctx, st, owner, pat_pred, arm, work)?;
     Ok(())
 }
 
@@ -402,7 +409,7 @@ fn after_match_guard(
         &bool_f,
         gs.arm.span,
     );
-    launch_match_arm_branch(ctx, gs.st, gs.owner, eff_pred, gs.arm, work);
+    launch_match_arm_branch(ctx, gs.st, gs.owner, eff_pred, gs.arm, work)?;
     Ok(())
 }
 
@@ -413,15 +420,16 @@ fn launch_match_arm_branch(
     pred: ValueId,
     arm: AstMatchArm,
     work: &mut Vec<LowerStep>,
-) {
+) -> Result<(), ElabError> {
     let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     let (else_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     st.pending_gammas.push((owner, pred, else_rid, then_rid));
 
     ctx.cur_region = then_rid;
     let mark = ctx.mark_scope();
-    bind_pat_value(ctx, arm.pat, st.scrutinee, arm.span);
+    bind_pat_value(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
     st.active_then = Some((then_rid, mark));
     work.push(LowerStep::StepMatch(st));
     work.push(LowerStep::EnterExpr(arm.body));
+    Ok(())
 }

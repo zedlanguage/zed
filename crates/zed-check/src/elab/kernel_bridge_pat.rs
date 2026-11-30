@@ -11,6 +11,7 @@ use zed_syntax::ast::{ElseArm, MatchArm, Pat, PatId};
 
 use crate::elab::ElabError;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge_pat_ext::{lower_karm_decision, pat_needs_decision_lowering};
 use crate::elab::kernel_bridge_step::{drain_terms, pop_term};
 use crate::elab::lower_ty::unescape_string_lit;
 use crate::failure::{ElsePatKind, classify_else_pat};
@@ -129,6 +130,7 @@ fn push_else_tag_arms(
 
 pub(crate) fn finish_kmatch(
     ctx: &mut KernelLowerer<'_>,
+    scrutinee_ty: zed_types::TypeId,
     arms: &[MatchArm],
     span: Span,
     vals: &mut Vec<TermId>,
@@ -141,10 +143,13 @@ pub(crate) fn finish_kmatch(
     let scrutinee = pop_term(vals);
 
     let mut lowered: Vec<(&MatchArm, Option<TermId>, TermId)> = Vec::with_capacity(arms.len());
-    let mut any_guard = false;
+    let mut needs_chain = false;
     for arm in arms {
+        if pat_needs_decision_lowering(ctx.ast, ctx.typed, arm.pat) {
+            needs_chain = true;
+        }
         let guard_term = if arm.guard.is_some() {
-            any_guard = true;
+            needs_chain = true;
             flat_vals.next()
         } else {
             None
@@ -153,7 +158,7 @@ pub(crate) fn finish_kmatch(
         lowered.push((arm, guard_term, body));
     }
 
-    if !any_guard {
+    if !needs_chain {
         let mut karms = Vec::with_capacity(arms.len());
         for (arm, _, body) in lowered {
             for pat in lower_kpatterns(ctx, arm.pat, arm.span)? {
@@ -171,7 +176,7 @@ pub(crate) fn finish_kmatch(
     }
 
     let s_sym = ctx.fresh_sym();
-    let rest = build_guarded_kmatch(ctx, s_sym, lowered, span)?;
+    let rest = build_guarded_kmatch(ctx, s_sym, scrutinee_ty, lowered, span)?;
     vals.push(ctx.arena.alloc_spanned(
         Term::Let {
             name: s_sym,
@@ -186,11 +191,25 @@ pub(crate) fn finish_kmatch(
 fn build_guarded_kmatch(
     ctx: &mut KernelLowerer<'_>,
     s_sym: SymId,
+    scrutinee_ty: zed_types::TypeId,
     lowered: Vec<(&MatchArm, Option<TermId>, TermId)>,
     span: Span,
 ) -> Result<TermId, ElabError> {
     let mut rest = ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span);
     for (arm, guard_opt, body) in lowered.into_iter().rev() {
+        if pat_needs_decision_lowering(ctx.ast, ctx.typed, arm.pat) {
+            rest = lower_karm_decision(
+                ctx,
+                s_sym,
+                arm.pat,
+                scrutinee_ty,
+                guard_opt,
+                body,
+                rest,
+                arm.span,
+            )?;
+            continue;
+        }
         let pats = lower_kpatterns(ctx, arm.pat, arm.span)?;
         let s_var = ctx.arena.alloc_spanned(Term::Var(s_sym), arm.span);
         if let Some(g_term) = guard_opt {
@@ -374,13 +393,36 @@ pub(crate) fn bind_kpat_syms(ctx: &mut KernelLowerer<'_>, root: PatId) {
             continue;
         };
         match pat {
-            Pat::Name(sym) => {
+            Pat::Name(sym)
+            | Pat::Is {
+                binder: Some(sym), ..
+            } => {
                 if let Some(Resolution::Single(d)) = ctx.resolved.pat_resolution(pid) {
                     ctx.bind_scope(sym, def_sym(*d));
                 }
             }
             Pat::Tuple(items) | Pat::Or(items) => stack.extend(items),
-            Pat::Atom { positional, .. } => stack.extend(positional),
+            Pat::Atom {
+                fields, positional, ..
+            } => {
+                for f in fields {
+                    if let Some(sub) = f.pat {
+                        stack.push(sub);
+                    } else if let Some(&d) = ctx.binder_defs.get(&(f.name, f.span)) {
+                        ctx.bind_scope(f.name, def_sym(d));
+                    }
+                }
+                stack.extend(positional);
+            }
+            Pat::Record(fields) | Pat::Ctor { fields, .. } => {
+                for f in fields {
+                    if let Some(sub) = f.pat {
+                        stack.push(sub);
+                    } else if let Some(&d) = ctx.binder_defs.get(&(f.name, f.span)) {
+                        ctx.bind_scope(f.name, def_sym(d));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -411,5 +453,40 @@ mod tests {
                 Some(Value::Int(Int::from(1)))
             );
         }
+        for bad in [
+            "f(x: int | bool) -> int = match x { (n is int) -> n, _ -> 0 };",
+            "f(x: (int, int)) -> int = match x { (is (int, int)) -> 1 };",
+            "struct S { x: int }\nf(x: S) -> int = match x { (is S) -> 1 };",
+            "f(x: any) -> int = match x { ({ a: 1 }, [a, ..rest]) -> 2, _ -> 0 };",
+            "f(x: any) -> int = match x { ([a, ..rest], 1) -> 1, (#ok([a, ..rest]) | #err) -> 2, _ -> 0 };",
+            r#"f(x: int) -> int = match x { ("a"..=5) -> 1, _ -> 0 };"#,
+            "f(x: int) -> int = match x { (0..=1.5) -> 1, _ -> 0 };",
+        ] {
+            let mut i2 = Interner::new();
+            let (p2, r2, t2) = check_module_source(FileId(0), bad, &mut i2);
+            assert!(lower_unit_to_kernel(&p2.arena, &p2.top_decls, &r2, &t2, &i2).is_err());
+        }
+        // Always-false `is` carrier + full R2 `is`/range/or patterns in direct unit-test kernel lowering.
+        let mut i3 = Interner::new();
+        let (p3, r3, t3) = check_module_source(
+            FileId(0),
+            r#"
+f_false(x: int) -> int = match x { (is bool) -> 1, _ -> 0 };
+f_all(u: int | #ok, f: f64 | #none, f3: f32 | #none, q: rat | #none, s: Utf8String | #none, b: Bytes | #none, un: () | #none, k: int, v: { tag: #a, x: int } | { tag: #b, x: int }) -> int = {
+    a = match u { (is #_) -> 1, (n is int) -> n };
+    c = match f { (is f64) -> 1, (is #none) -> 0 };
+    d = match f3 { (is f32) -> 1, (is #none) -> 0 };
+    e = match q { (is rat) -> 1, (is #none) -> 0 };
+    g = match s { (is Utf8String) -> 1, (is #none) -> 0 };
+    h = match b { (is Bytes) -> 1, (is #none) -> 0 };
+    j = match un { (is Unit) -> 1, (is #none) -> 0 };
+    m = match k { (0..=5) -> 1, (6..<10) -> 2, (10..) -> 3, _ -> 0 };
+    o = match v { ({ tag: #a, x: } | { tag: #b, x: }) -> x };
+    a + c + d + e + g + h + j + m + o
+};
+"#,
+            &mut i3,
+        );
+        assert!(lower_unit_to_kernel(&p3.arena, &p3.top_decls, &r3, &t3, &i3).is_ok());
     }
 }

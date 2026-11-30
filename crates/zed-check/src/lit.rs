@@ -132,6 +132,70 @@ pub fn parse_float_singleton(arena: &mut TypeArena, raw: &str, neg: bool) -> Opt
     Some(arena.float(dom))
 }
 
+/// Interns the semantic acceptance type of a floating-point `match` literal
+/// pattern under IEEE surface equality (`==`):
+/// - `0.0` and `-0.0` both cover `[-0.0, +0.0]` (`{-0.0, +0.0}`), since `-0.0 == +0.0`.
+/// - `NaN` covers nothing (`never`), since `NaN == x` is always `false`.
+/// - All other values cover their exact singleton.
+#[must_use]
+pub fn parse_float_pat_type(arena: &mut TypeArena, raw: &str, neg: bool) -> Option<TypeId> {
+    let (v, kind) = parse_float_lexeme(raw, neg)?;
+    if v.is_nan() {
+        return Some(arena.never);
+    }
+    let dom = match kind {
+        FloatKind::F64 => {
+            let c = CanonF64::new(v);
+            if c.get() == 0.0 {
+                FloatDomain::F64(FloatInterval64::closed(
+                    CanonF64::new(-0.0),
+                    CanonF64::new(0.0),
+                    false,
+                ))
+            } else {
+                FloatDomain::F64(FloatInterval64::singleton(c))
+            }
+        }
+        FloatKind::F32 => {
+            let c = CanonF32::new(v as f32);
+            if c.get() == 0.0 {
+                FloatDomain::F32(FloatInterval32::closed(
+                    CanonF32::new(-0.0_f32),
+                    CanonF32::new(0.0_f32),
+                    false,
+                ))
+            } else {
+                FloatDomain::F32(FloatInterval32::singleton(c))
+            }
+        }
+        FloatKind::F16 => {
+            let c = CanonF16::from_f64(v);
+            if c.to_f64() == 0.0 {
+                FloatDomain::F16(FloatInterval16::closed(
+                    CanonF16::from_f64(-0.0),
+                    CanonF16::from_f64(0.0),
+                    false,
+                ))
+            } else {
+                FloatDomain::F16(FloatInterval16::singleton(c))
+            }
+        }
+        FloatKind::Bf16 => {
+            let c = CanonBf16::from_f64(v);
+            if c.to_f64() == 0.0 {
+                FloatDomain::Bf16(FloatIntervalBf16::closed(
+                    CanonBf16::from_f64(-0.0),
+                    CanonBf16::from_f64(0.0),
+                    false,
+                ))
+            } else {
+                FloatDomain::Bf16(FloatIntervalBf16::singleton(c))
+            }
+        }
+    };
+    Some(arena.float(dom))
+}
+
 /// Packed AST bounds for [`lower_range_refinement`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RangeSpec {
