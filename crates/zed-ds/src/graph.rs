@@ -98,7 +98,47 @@ pub struct DiGraph {
 }
 
 impl DiGraph {
-    /// Constructs a CSR graph from `node_count` and an edge slice in `O(V + E)`.
+    /// Constructs a CSR graph from `node_count` and an edge slice in `O(V + E)`,
+    /// validating that every endpoint lies in `0..node_count` and total edges
+    /// fit in `u32`.
+    pub fn try_from_edges(node_count: usize, edges: &[(NodeId, NodeId)]) -> Result<Self, DsError> {
+        if u32::try_from(edges.len()).is_err() {
+            return Err(DsError::CapacityOverflow { what: "digraph" });
+        }
+        let mut offsets = vec![0u32; node_count + 1];
+        for &(from, to) in edges {
+            if from.index() >= node_count {
+                return Err(DsError::NodeOutOfBounds {
+                    node: from,
+                    node_count,
+                });
+            }
+            if to.index() >= node_count {
+                return Err(DsError::NodeOutOfBounds {
+                    node: to,
+                    node_count,
+                });
+            }
+            offsets[from.index() + 1] = offsets[from.index() + 1].saturating_add(1);
+        }
+        for i in 1..=node_count {
+            offsets[i] = offsets[i].saturating_add(offsets[i - 1]);
+        }
+        let edge_len = offsets[node_count] as usize;
+        let mut targets = vec![NodeId(0); edge_len];
+        let mut cursor = offsets[..node_count].to_vec();
+        for &(from, to) in edges {
+            let slot = cursor[from.index()] as usize;
+            cursor[from.index()] += 1;
+            targets[slot] = to;
+        }
+        Ok(Self { offsets, targets })
+    }
+
+    /// Constructs a CSR graph from `node_count` and an edge slice in `O(V + E)`,
+    /// ignoring any edges with out-of-range endpoints.
+    ///
+    /// Prefer [`Self::try_from_edges`] when out-of-bounds edges must be rejected.
     #[must_use]
     pub fn from_edges(node_count: usize, edges: &[(NodeId, NodeId)]) -> Self {
         let mut offsets = vec![0u32; node_count + 1];

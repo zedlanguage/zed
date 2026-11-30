@@ -1,5 +1,5 @@
 //! Canonical IEEE 754 `f64` and `f32` wrappers with total ordering and
-//! exact `f64 ^ Int` integer exponentiation.
+//! faithfully rounded (`< 1 ulp`) `f64 ^ Int` integer exponentiation.
 
 use std::cmp::Ordering;
 use std::fmt;

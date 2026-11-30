@@ -1,16 +1,22 @@
-//! Iterative Bourdoncle Weak Topological Ordering (WTO) for fixpoint iteration.
+//! Almost-linear `O((V + E) alpha(V))` Bourdoncle Weak Topological Ordering
+//! (WTO) via loop-nesting forests.
 //!
-//! Reference: F. Bourdoncle, "Efficient chaotic iteration strategies with
-//! widenings", Formal Methods in Programming and Their Applications, LNCS 735,
-//! Springer, 1993, pp. 128–141, doi:10.1007/BFb0039704 (checked 2026-11-29,
-//! Figure 4).
+//! References:
+//! - F. Bourdoncle, "Efficient chaotic iteration strategies with widenings",
+//!   FMPA, LNCS 735, Springer, 1993, pp. 128-141, doi:10.1007/BFb0039704.
+//! - G. Ramalingam, "Identifying loops in almost linear time", ACM TOPLAS
+//!   21(2), 1999, pp. 175-188, doi:10.1145/316686.316687 (loop-nesting forest
+//!   via DFS-LCA cross-edge activation + union-find).
+//! - S. K. Kim, A. J. Venet, and A. V. Thakur, "Deterministic parallel
+//!   fixpoint computation", POPL 2020 (emitting Bourdoncle WTO from the
+//!   loop-nesting forest in reverse DFS finish order).
 //!
-//! Complexity: `O(e * d)` where `e` is the number of edges and `d` is the loop
-//! nesting depth (linear `O(V + E)` on graphs with bounded loop nesting depth).
-//! Uses an explicit heap frame stack (`Vec<Frame>`) so deep chains and nested
-//! loops never overflow the native call stack.
+//! Complexity: `O((V + E) alpha(V))` worst case regardless of loop nesting
+//! depth, with explicit iterative DFS, union-find, bottom-up emission, and
+//! non-recursive [`Drop`] so arbitrarily deep loop towers never overflow the
+//! native call stack.
 
-use crate::{DiGraph, DsError, NodeId};
+use crate::{DiGraph, DsError, NodeId, UnionFind};
 
 /// Element of a hierarchical Weak Topological Ordering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +30,21 @@ pub enum WtoElem {
         /// Ordered WTO elements inside the component (excluding `head`).
         body: Vec<WtoElem>,
     },
+}
+
+impl Drop for WtoElem {
+    fn drop(&mut self) {
+        if let Self::Component { body, .. } = self
+            && !body.is_empty()
+        {
+            let mut stack = std::mem::take(body);
+            while let Some(mut elem) = stack.pop() {
+                if let Self::Component { body: inner, .. } = &mut elem {
+                    stack.append(inner);
+                }
+            }
+        }
+    }
 }
 
 impl WtoElem {
@@ -59,185 +80,274 @@ impl WtoElem {
     }
 }
 
-enum Frame {
-    Visit {
-        u: u32,
-        next_edge: usize,
-        head_low: u32,
-        is_loop: bool,
-        part_idx: usize,
-    },
-    Component {
-        head: u32,
-        next_edge: usize,
-        body_part: usize,
-        parent_part: usize,
-    },
+/// Output of the single-pass iterative DFS + inline Tarjan DFS-LCA edge classifier.
+struct DfsForest {
+    /// 1-indexed DFS preorder -> `NodeId` (`vertex[0]` is a sentinel).
+    vertex: Vec<NodeId>,
+    /// 1-indexed DFS tree parent (`0` for DFS roots).
+    parent: Vec<u32>,
+    /// DFS preorder numbers in strictly ascending finish (postorder) time.
+    postorder: Vec<u32>,
+    /// Intrusive linked lists of back-edge sources `p -> y` indexed by `y`.
+    back_head: Vec<u32>,
+    back_nodes: Vec<(u32, u32)>,
+    /// Intrusive linked lists of cross-edges `p -> y` bucketed at `LCA_T(p, y)`.
+    cross_head: Vec<u32>,
+    cross_nodes: Vec<(u32, u32, u32)>,
 }
 
-struct WtoState {
+struct DfsBuilder {
     dfn: Vec<u32>,
-    next_dfn: u32,
-    tarjan_stack: Vec<u32>,
-    parts: Vec<Vec<WtoElem>>,
-    frames: Vec<Frame>,
+    vertex: Vec<NodeId>,
+    parent: Vec<u32>,
+    postorder: Vec<u32>,
+    on_stack: Vec<bool>,
+    lca_uf: UnionFind,
+    lca_anc: Vec<u32>,
+    back_head: Vec<u32>,
+    back_nodes: Vec<(u32, u32)>,
+    cross_head: Vec<u32>,
+    cross_nodes: Vec<(u32, u32, u32)>,
+    stack: Vec<(NodeId, u32, usize)>,
 }
 
-impl WtoState {
+impl DfsBuilder {
     fn new(n: usize) -> Self {
+        let cap = n + 1;
+        let lca_anc: Vec<u32> = (0..cap)
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect();
         Self {
             dfn: vec![0u32; n],
-            next_dfn: 0,
-            tarjan_stack: Vec::with_capacity(n),
-            parts: vec![Vec::new()],
-            frames: Vec::new(),
+            vertex: vec![NodeId(0)],
+            parent: vec![0u32],
+            postorder: Vec::with_capacity(n),
+            on_stack: vec![false; cap],
+            lca_uf: UnionFind::with_len(cap),
+            lca_anc,
+            back_head: vec![0u32; cap],
+            back_nodes: vec![(0, 0)],
+            cross_head: vec![0u32; cap],
+            cross_nodes: vec![(0, 0, 0)],
+            stack: Vec::new(),
         }
     }
 
-    fn visit_root(&mut self, g: &DiGraph, root: u32) {
-        if self.dfn[root as usize] != 0 {
+    fn push_node(&mut self, node: NodeId, par_dfn: u32) -> u32 {
+        let id = u32::try_from(self.vertex.len()).unwrap_or(u32::MAX);
+        self.dfn[node.index()] = id;
+        self.vertex.push(node);
+        self.parent.push(par_dfn);
+        self.on_stack[id as usize] = true;
+        id
+    }
+
+    fn visit_root(&mut self, g: &DiGraph, root: NodeId) {
+        if self.dfn[root.index()] != 0 {
             return;
         }
-        self.push_visit(root, 0);
-        self.drive(g);
-    }
+        let r_dfn = self.push_node(root, 0);
+        self.stack.push((root, r_dfn, 0));
 
-    fn push_visit(&mut self, v: u32, part_idx: usize) {
-        self.next_dfn += 1;
-        let d = self.next_dfn;
-        self.dfn[v as usize] = d;
-        self.tarjan_stack.push(v);
-        self.frames.push(Frame::Visit {
-            u: v,
-            next_edge: 0,
-            head_low: d,
-            is_loop: false,
-            part_idx,
-        });
-    }
-
-    fn drive(&mut self, g: &DiGraph) {
-        while let Some(top) = self.frames.last_mut() {
-            match top {
-                Frame::Visit {
-                    u,
-                    next_edge,
-                    head_low,
-                    is_loop,
-                    part_idx,
-                } => {
-                    let u_val = *u;
-                    let part = *part_idx;
-                    let succs = g.successors(NodeId(u_val));
-                    if *next_edge < succs.len() {
-                        let w = succs[*next_edge].0;
-                        *next_edge += 1;
-                        let w_dfn = self.dfn[w as usize];
-                        if w_dfn == 0 {
-                            self.push_visit(w, part);
-                        } else if w_dfn <= *head_low {
-                            *head_low = w_dfn;
-                            *is_loop = true;
-                        }
-                    } else {
-                        self.finish_visit();
+        while let Some(&mut (u, u_dfn, ref mut edge_idx)) = self.stack.last_mut() {
+            let succs = g.successors(u);
+            if *edge_idx < succs.len() {
+                let v = succs[*edge_idx];
+                *edge_idx += 1;
+                let v_dfn = self.dfn[v.index()];
+                if v_dfn == 0 {
+                    let next_dfn = self.push_node(v, u_dfn);
+                    self.stack.push((v, next_dfn, 0));
+                } else if self.on_stack[v_dfn as usize] {
+                    let idx = u32::try_from(self.back_nodes.len()).unwrap_or(u32::MAX);
+                    self.back_nodes
+                        .push((u_dfn, self.back_head[v_dfn as usize]));
+                    self.back_head[v_dfn as usize] = idx;
+                } else if v_dfn < u_dfn {
+                    let lca = self.lca_anc[self.lca_uf.find(v_dfn) as usize];
+                    if self.on_stack[lca as usize] {
+                        let idx = u32::try_from(self.cross_nodes.len()).unwrap_or(u32::MAX);
+                        self.cross_nodes
+                            .push((u_dfn, v_dfn, self.cross_head[lca as usize]));
+                        self.cross_head[lca as usize] = idx;
                     }
                 }
-                Frame::Component {
-                    head,
-                    next_edge,
-                    body_part,
-                    ..
-                } => {
-                    let h_val = *head;
-                    let b_part = *body_part;
-                    let succs = g.successors(NodeId(h_val));
-                    if *next_edge < succs.len() {
-                        let w = succs[*next_edge].0;
-                        *next_edge += 1;
-                        if self.dfn[w as usize] == 0 {
-                            self.push_visit(w, b_part);
-                        }
-                    } else {
-                        self.finish_component();
-                    }
-                }
-            }
-        }
-    }
-
-    fn finish_visit(&mut self) {
-        let Some(Frame::Visit {
-            u,
-            head_low,
-            is_loop,
-            part_idx,
-            ..
-        }) = self.frames.pop()
-        else {
-            return;
-        };
-        let u_dfn = self.dfn[u as usize];
-        if head_low == u_dfn {
-            self.dfn[u as usize] = u32::MAX;
-            if is_loop {
-                while let Some(elem) = self.tarjan_stack.pop() {
-                    if elem == u {
-                        break;
-                    }
-                    self.dfn[elem as usize] = 0;
-                }
-                let body_part = self.parts.len();
-                self.parts.push(Vec::new());
-                self.frames.push(Frame::Component {
-                    head: u,
-                    next_edge: 0,
-                    body_part,
-                    parent_part: part_idx,
-                });
             } else {
-                let _ = self.tarjan_stack.pop();
-                self.parts[part_idx].push(WtoElem::Vertex(NodeId(u)));
+                self.stack.pop();
+                self.on_stack[u_dfn as usize] = false;
+                self.postorder.push(u_dfn);
+                let p_dfn = self.parent[u_dfn as usize];
+                if p_dfn != 0 {
+                    let rep = self.lca_uf.union(p_dfn, u_dfn);
+                    self.lca_anc[rep as usize] = p_dfn;
+                }
             }
-        } else if let Some(Frame::Visit {
-            head_low: p_head,
-            is_loop: p_loop,
-            ..
-        }) = self.frames.last_mut()
-            && head_low <= *p_head
-        {
-            *p_head = head_low;
-            *p_loop = true;
         }
     }
 
-    fn finish_component(&mut self) {
-        let Some(Frame::Component {
-            head,
-            body_part,
-            parent_part,
-            ..
-        }) = self.frames.pop()
-        else {
-            return;
-        };
-        let mut body = std::mem::take(&mut self.parts[body_part]);
-        body.reverse();
-        self.parts[parent_part].push(WtoElem::Component {
-            head: NodeId(head),
-            body,
-        });
+    fn finish(self) -> DfsForest {
+        DfsForest {
+            vertex: self.vertex,
+            parent: self.parent,
+            postorder: self.postorder,
+            back_head: self.back_head,
+            back_nodes: self.back_nodes,
+            cross_head: self.cross_head,
+            cross_nodes: self.cross_nodes,
+        }
+    }
+}
+
+struct LoopNestState {
+    uf: UnionFind,
+    header_of: Vec<u32>,
+    loop_parent: Vec<u32>,
+    is_header: Vec<bool>,
+    in_body: Vec<u32>,
+    active_cross_head: Vec<u32>,
+    active_cross_nodes: Vec<(u32, u32)>,
+    body: Vec<u32>,
+}
+
+impl LoopNestState {
+    fn new(k: usize) -> Self {
+        let len = k + 1;
+        let header_of: Vec<u32> = (0..len)
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect();
+        Self {
+            uf: UnionFind::with_len(len),
+            header_of,
+            loop_parent: vec![0u32; len],
+            is_header: vec![false; len],
+            in_body: vec![0u32; len],
+            active_cross_head: vec![0u32; len],
+            active_cross_nodes: vec![(0, 0)],
+            body: Vec::new(),
+        }
     }
 
-    fn finish(mut self) -> Vec<WtoElem> {
-        let mut root = std::mem::take(&mut self.parts[0]);
-        root.reverse();
-        root
+    #[inline]
+    fn find_header(&mut self, x: u32) -> u32 {
+        let r = self.uf.find(x);
+        self.header_of[r as usize]
     }
+
+    #[inline]
+    fn enqueue_member(&mut self, cand: u32, h_u32: u32) {
+        let rep = self.find_header(cand);
+        if rep != h_u32 && self.in_body[rep as usize] != h_u32 {
+            self.in_body[rep as usize] = h_u32;
+            self.body.push(rep);
+        }
+    }
+
+    fn process_header(&mut self, h: usize, dfs: &DfsForest) {
+        let h_u32 = u32::try_from(h).unwrap_or(u32::MAX);
+
+        // 1. Activate cross-edges `p -> y` whose `LCA_T(p, y) == h` once on `find_header(y)`.
+        let mut c_idx = dfs.cross_head[h];
+        while c_idx != 0 {
+            let (p_dfn, y_dfn, next) = dfs.cross_nodes[c_idx as usize];
+            let y_top = self.find_header(y_dfn);
+            let node_id = u32::try_from(self.active_cross_nodes.len()).unwrap_or(u32::MAX);
+            self.active_cross_nodes
+                .push((p_dfn, self.active_cross_head[y_top as usize]));
+            self.active_cross_head[y_top as usize] = node_id;
+            c_idx = next;
+        }
+
+        // 2. Seed `body` from back-edges `p -> h` (self-loops mark `h` as a header).
+        self.body.clear();
+        let mut b_idx = dfs.back_head[h];
+        while b_idx != 0 {
+            let (p_dfn, next) = dfs.back_nodes[b_idx as usize];
+            if p_dfn == h_u32 {
+                self.is_header[h] = true;
+            } else {
+                self.enqueue_member(p_dfn, h_u32);
+            }
+            b_idx = next;
+        }
+        if self.body.is_empty() {
+            return;
+        }
+
+        // 3. Backward reachability inside `h`'s subtree via tree parents + active cross-edges.
+        self.is_header[h] = true;
+        let mut qi = 0usize;
+        while qi < self.body.len() {
+            let cur = self.body[qi];
+            qi += 1;
+            let par = dfs.parent[cur as usize];
+            if par != 0 && par != h_u32 {
+                self.enqueue_member(par, h_u32);
+            }
+            let mut x_idx = self.active_cross_head[cur as usize];
+            while x_idx != 0 {
+                let (p_dfn, next) = self.active_cross_nodes[x_idx as usize];
+                self.enqueue_member(p_dfn, h_u32);
+                x_idx = next;
+            }
+        }
+
+        // 4. Contract discovered loop body into `h` and record loop-nesting parent.
+        for i in 0..self.body.len() {
+            let member = self.body[i];
+            self.loop_parent[member as usize] = h_u32;
+            let rep = self.uf.union(h_u32, member);
+            self.header_of[rep as usize] = h_u32;
+        }
+    }
+}
+
+fn emit_wto(dfs: &DfsForest) -> Vec<WtoElem> {
+    let k = dfs.vertex.len() - 1;
+    if k == 0 {
+        return Vec::new();
+    }
+
+    let mut nest = LoopNestState::new(k);
+    for h in (1..=k).rev() {
+        nest.process_header(h, dfs);
+    }
+
+    let mut slot_of = vec![0u32; k + 1];
+    let mut buckets: Vec<Vec<WtoElem>> = vec![Vec::new()];
+    for u in 1..=k {
+        if nest.is_header[u] {
+            slot_of[u] = u32::try_from(buckets.len()).unwrap_or(u32::MAX);
+            buckets.push(Vec::new());
+        }
+    }
+
+    // Bottom-up emission in ascending DFS finish time; reversing each bucket
+    // yields descending finish time, a proven valid topological order of every
+    // component's sibling DAG.
+    for &u_u32 in &dfs.postorder {
+        let u = u_u32 as usize;
+        let elem = if nest.is_header[u] {
+            let mut body = std::mem::take(&mut buckets[slot_of[u] as usize]);
+            body.reverse();
+            WtoElem::Component {
+                head: dfs.vertex[u],
+                body,
+            }
+        } else {
+            WtoElem::Vertex(dfs.vertex[u])
+        };
+        let par = nest.loop_parent[u] as usize;
+        let par_slot = if par == 0 { 0 } else { slot_of[par] as usize };
+        buckets[par_slot].push(elem);
+    }
+
+    let mut root = std::mem::take(&mut buckets[0]);
+    root.reverse();
+    root
 }
 
 /// Computes Bourdoncle's Weak Topological Ordering over all vertices reachable
-/// from `entry` in `g`.
+/// from `entry` in `g` in `O((V + E) alpha(V))` worst-case time.
 pub fn bourdoncle_wto(g: &DiGraph, entry: NodeId) -> Result<Vec<WtoElem>, DsError> {
     if entry.index() >= g.node_count() {
         return Err(DsError::NodeOutOfBounds {
@@ -245,18 +355,19 @@ pub fn bourdoncle_wto(g: &DiGraph, entry: NodeId) -> Result<Vec<WtoElem>, DsErro
             node_count: g.node_count(),
         });
     }
-    let mut state = WtoState::new(g.node_count());
-    state.visit_root(g, entry.0);
-    Ok(state.finish())
+    let mut dfs = DfsBuilder::new(g.node_count());
+    dfs.visit_root(g, entry);
+    Ok(emit_wto(&dfs.finish()))
 }
 
 /// Computes Bourdoncle's Weak Topological Ordering covering every vertex in `g`
-/// (handling disconnected components deterministically in ascending [`NodeId`] order).
+/// (handling disconnected components deterministically in ascending [`NodeId`]
+/// order) in `O((V + E) alpha(V))` worst-case time.
 #[must_use]
 pub fn bourdoncle_wto_all(g: &DiGraph) -> Vec<WtoElem> {
-    let mut state = WtoState::new(g.node_count());
+    let mut dfs = DfsBuilder::new(g.node_count());
     for u in g.nodes() {
-        state.visit_root(g, u.0);
+        dfs.visit_root(g, u);
     }
-    state.finish()
+    emit_wto(&dfs.finish())
 }

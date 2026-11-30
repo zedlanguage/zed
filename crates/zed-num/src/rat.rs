@@ -324,6 +324,30 @@ impl Rat {
         })
     }
 
+    /// Exact integer power `self ^ exp` with an explicit bit-width cap
+    /// (`Err(NumError::ExponentOverflow)` if either the resulting numerator or
+    /// denominator would exceed `max_bits` bits).
+    ///
+    /// Supports arbitrary [`Int`] exponents including negative exponents when
+    /// `self != 0` (`0^0 == 1`, `0^(-k)` returns `Err(NumError::DivisionByZero)`).
+    pub fn pow_checked(&self, exp: &Int, max_bits: u64) -> Result<Self, NumError> {
+        if exp.is_zero() {
+            return Ok(Self::one());
+        }
+        let (base_num, base_den, abs_exp) = if exp.is_negative() {
+            let inv = self.recip()?;
+            (inv.num, inv.den, exp.neg())
+        } else {
+            (self.num.clone(), self.den.clone(), exp.clone())
+        };
+        if base_num.is_zero() {
+            return Ok(Self::zero());
+        }
+        let num = base_num.pow_checked(&abs_exp, max_bits)?;
+        let den = base_den.pow_checked(&abs_exp, max_bits)?;
+        Ok(Self { num, den })
+    }
+
     /// Largest integer `<= self`.
     #[must_use]
     pub fn floor(&self) -> Int {
@@ -424,12 +448,31 @@ impl Ord for Rat {
         ) {
             return (i128::from(an) * i128::from(bd)).cmp(&(i128::from(bn) * i128::from(ad)));
         }
-        let sign_ord = self.num.signum().cmp(&other.num.signum());
+        let sign = self.num.signum();
+        let sign_ord = sign.cmp(&other.num.signum());
         if sign_ord != Ordering::Equal {
             return sign_ord;
         }
         if self.den == other.den {
             return self.num.cmp(&other.num);
+        }
+        // O(1) bit-length pre-check: 2^(L-2) <= |a|*d < 2^L and 2^(R-2) <= |c|*b < 2^R,
+        // so |L - R| >= 2 strictly decides |a|*d vs |c|*b with zero multiplication.
+        let lhs_bits = u128::from(self.num.bit_len()) + u128::from(other.den.bit_len());
+        let rhs_bits = u128::from(other.num.bit_len()) + u128::from(self.den.bit_len());
+        if lhs_bits >= rhs_bits + 2 {
+            return if sign < 0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        if rhs_bits >= lhs_bits + 2 {
+            return if sign < 0 {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
         }
         self.num.mul(&other.den).cmp(&other.num.mul(&self.den))
     }

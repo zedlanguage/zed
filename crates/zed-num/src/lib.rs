@@ -9,7 +9,7 @@ use thiserror::Error;
 
 /// Exact integer arithmetic (`gcd`, `lcm`, `egcd`, `crt`, roots, floor/ceil division).
 pub mod arith;
-/// Canonical IEEE 754 `f64`/`f32` wrappers and exact `f64 ^ Int` exponentiation.
+/// Canonical IEEE 754 `f64`/`f32` wrappers and faithfully rounded (`< 1 ulp`) `f64 ^ Int` exponentiation.
 pub mod float;
 /// Canonical IEEE 754 binary16 (`f16`) and bfloat16 (`bf16`) types.
 pub mod float16;

@@ -347,3 +347,98 @@ fn bag_sorts_deterministically_and_deduplicates() {
         None
     );
 }
+
+#[test]
+fn terminal_safe_escaping_tab_alignment_and_all_12_bidi_controls() {
+    let mut sources = SourceMap::new();
+    // Tab expansion (4 spaces) + ANSI ESC + RLO bidi override + ZWSP + NBSP on one source line.
+    let src = "\tlet\t\x1b[31m\u{202E}\u{200B}\u{A0}bad = 1;\n";
+    let bad_start = src.find("bad").unwrap() as u32;
+    let bad_span = Span::new(FileId(0), BytePos(bad_start), BytePos(bad_start + 3));
+    let f0 = sources.add_file("dep\x1b[2K.zed", src).unwrap();
+    let bad_span = Span::new(f0, bad_span.start, bad_span.end);
+
+    let all_bidi = "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let doc = DiagDoc::error("E_SAFE", bad_span, format!("bad \x1b[31m{all_bidi}"))
+        .with_primary_label(bad_span, "label \u{202E}ok")
+        .with_note("note \x07\u{3000}end")
+        .with_repair(RepairOption::single(bad_span, "x\x1b", "fix \t\u{200B}id"));
+    let plain = render_plain(&doc, &sources);
+
+    // Zero raw ESC, BEL, tab, or any Bidi_Control / ZWSP byte may escape into plain output!
+    assert!(!plain.contains('\x1b'));
+    assert!(!plain.contains('\t'));
+    assert!(!plain.contains('\x07'));
+    for ch in all_bidi.chars() {
+        assert!(
+            !plain.contains(ch),
+            "raw bidi/zw char U+{:X} leaked",
+            u32::from(ch)
+        );
+        assert!(plain.contains(&format!("\\u{{{:X}}}", u32::from(ch))));
+    }
+    assert!(plain.contains("dep\\u{1B}[2K.zed:1:"));
+    assert!(plain.contains("note \\u{7}\\u{3000}end"));
+    assert!(plain.contains("try: fix     \\u{200B}id (`x\\u{1B}`)"));
+
+    // Verify exact display-column caret alignment under `bad` after tabs + escaped chars!
+    let lines: Vec<&str> = plain.lines().collect();
+    let src_line = lines.iter().find(|l| l.contains("1 |")).unwrap();
+    let caret_line = lines.iter().find(|l| l.contains("^^^")).unwrap();
+    let src_col = src_line.find("bad").unwrap();
+    let caret_col = caret_line.find("^^^").unwrap();
+    assert_eq!(src_col, caret_col);
+}
+
+#[test]
+fn derivation_truncates_at_five_lines_except_for_cycles_and_long_lines_elide() {
+    let mut sources = SourceMap::new();
+    // 20 KB single line with multi-byte UTF-8 `α` straddling window boundaries.
+    let mut long_line = "α".repeat(4_000);
+    let target_start = long_line.len() as u32;
+    long_line.push_str("TARGET_IDENT");
+    let target_end = long_line.len() as u32;
+    long_line.push_str(&"β".repeat(4_000));
+    long_line.push('\n');
+    let f0 = sources.add_file("min.zed", long_line).unwrap();
+    let span = Span::new(f0, BytePos(target_start), BytePos(target_end));
+
+    // 9-step non-cycle derivation truncates to last 5 steps + normative remainder line.
+    let mut doc = DiagDoc::error("E_CHAIN", span, "type mismatch along binding chain");
+    for i in 1..=9 {
+        doc = doc.with_derivation_step(Some(span), format!("step {i}"));
+    }
+    let out = render_plain(&doc, &sources);
+    assert!(
+        out.len() < 1_000,
+        "long line must be windowed, got {} bytes",
+        out.len()
+    );
+    assert!(out.contains("..."));
+    assert!(out.contains("TARGET_IDENT"));
+    assert!(!out.contains("    4. "));
+    assert!(out.contains("    5. "));
+    assert!(out.contains("    9. "));
+    assert!(out.contains("... (additional lines not shown: 4)"));
+
+    // Exact caret alignment inside windowed multi-byte UTF-8 line!
+    let src_line = out.lines().find(|l| l.contains("1 |")).unwrap();
+    let caret_line = out.lines().find(|l| l.contains("^^^^^^^^^^^^")).unwrap();
+    let src_chars = src_line[..src_line.find("TARGET_IDENT").unwrap()]
+        .chars()
+        .count();
+    let caret_chars = caret_line[..caret_line.find("^^^^^^^^^^^^").unwrap()]
+        .chars()
+        .count();
+    assert_eq!(src_chars, caret_chars);
+
+    // Cycle exception: all 9 steps of a cycle diagnostic print in full!
+    let mut cyc = DiagDoc::error("E_RES_CYCLE", span, "cyclic unit imports");
+    for i in 1..=9 {
+        cyc = cyc.with_derivation_step(None, format!("edge {i}"));
+    }
+    let cyc_out = render_plain(&cyc, &sources);
+    assert!(cyc_out.contains("    1. edge 1"));
+    assert!(cyc_out.contains("    9. edge 9"));
+    assert!(!cyc_out.contains("additional lines not shown"));
+}

@@ -109,16 +109,49 @@ fn normalize_newlines_is_zero_copy_for_lf_and_handles_crlf_and_cr() {
     let orig_ptr = owned_lf.as_ptr();
     let id = map.add_file("lf.zed", owned_lf).unwrap();
     let file = map.get(id).unwrap();
-    // Owned `\n`-only String moves straight into `SourceFile` with zero copy.
+    // Owned String moves straight into `SourceFile` with zero copy.
     assert_eq!(file.text().as_ptr(), orig_ptr);
 
-    let id_crlf = map.add_file("crlf.zed", "a\r\nb\r\n").unwrap();
-    assert_eq!(map.get(id_crlf).unwrap().text(), "a\nb\n");
+    // `add_file` preserves exact raw bytes so diagnostic spans stay exact byte offsets
+    // (`b` in `"a\r\nb\r\n"` remains at byte offset 3 -> line 2, col 1).
+    let owned_crlf = String::from("a\r\nb\r\n");
+    let crlf_ptr = owned_crlf.as_ptr();
+    let id_crlf = map.add_file("crlf.zed", owned_crlf).unwrap();
+    let file_crlf = map.get(id_crlf).unwrap();
+    assert_eq!(file_crlf.text(), "a\r\nb\r\n");
+    assert_eq!(file_crlf.text().as_ptr(), crlf_ptr);
+    assert_eq!(file_crlf.line_count(), 3);
+    assert_eq!(file_crlf.line_text(1), Some("a"));
+    assert_eq!(file_crlf.line_text(2), Some("b"));
+    assert_eq!(file_crlf.line_text(3), Some(""));
+    assert_eq!(file_crlf.line_col(BytePos(3)), LineCol { line: 2, col: 1 });
+    assert_eq!(
+        file_crlf.slice(Span::new(id_crlf, BytePos(3), BytePos(4))),
+        Some("b")
+    );
 
-    let id_raw = map.add_file_raw("raw.zed", "a\r\nb").unwrap();
-    assert_eq!(map.get(id_raw).unwrap().text(), "a\r\nb");
+    // Bare `\r` breaks lines identically in both `add_file` and `add_file_raw`.
+    let id_cr = map.add_file("cr.zed", "a\rb\r\rc").unwrap();
+    let file_cr = map.get(id_cr).unwrap();
+    assert_eq!(file_cr.text(), "a\rb\r\rc");
+    assert_eq!(file_cr.line_count(), 4);
+    assert_eq!(file_cr.line_text(1), Some("a"));
+    assert_eq!(file_cr.line_text(2), Some("b"));
+    assert_eq!(file_cr.line_text(3), Some(""));
+    assert_eq!(file_cr.line_text(4), Some("c"));
+    assert_eq!(file_cr.line_col(BytePos(2)), LineCol { line: 2, col: 1 });
+    assert_eq!(file_cr.line_col(BytePos(4)), LineCol { line: 3, col: 1 });
+    assert_eq!(file_cr.line_col(BytePos(5)), LineCol { line: 4, col: 1 });
+
+    let id_raw = map.add_file_raw("raw.zed", "a\r\nb\rc").unwrap();
+    assert_eq!(map.get(id_raw).unwrap().text(), "a\r\nb\rc");
     assert_eq!(map.line_text(id_raw, 1), Some("a"));
     assert_eq!(map.line_text(id_raw, 2), Some("b"));
+    assert_eq!(map.line_text(id_raw, 3), Some("c"));
+    assert_eq!(
+        map.line_col(id_raw, BytePos(5)),
+        Some(LineCol { line: 3, col: 1 })
+    );
 }
 
 #[test]
@@ -202,13 +235,15 @@ fn source_map_slices_and_char_boundary_safety() {
     assert_eq!(map.slice_clamped(inverted), "");
 }
 
-/// Brute-force char-by-char reference oracle for exact 1-based UTF-8 scalar `(line, col)`.
+/// Brute-force reference oracle for exact 1-based UTF-8 scalar `(line, col)`,
+/// recognizing `\r\n`, bare `\r`, and `\n` each as a single line break.
 fn naive_line_col(src: &str, byte_offset: usize) -> LineCol {
     let snapped = floor_char_boundary(src, byte_offset);
+    let bytes = src.as_bytes();
     let mut line = 1u32;
     let mut col = 1u32;
-    for ch in src[..snapped].chars() {
-        if ch == '\n' {
+    for (idx, ch) in src[..snapped].char_indices() {
+        if ch == '\n' || (ch == '\r' && bytes.get(idx + 1) != Some(&b'\n')) {
             line += 1;
             col = 1;
         } else {
@@ -224,9 +259,15 @@ fn line_index_matches_naive_oracle_across_128_byte_block_boundaries() {
         String::new(),
         "a".repeat(127) + "\n",
         "a".repeat(128) + "\n" + "b",
+        // CRLF and bare CR straddling the exact 127..128 block boundary.
+        "a".repeat(127) + "\r\nb",
+        "a".repeat(127) + "\rb",
+        "a".repeat(128) + "\r\nb",
         "\n".repeat(300),
-        // 4-byte emoji straddling byte 127..131 across a block boundary, plus multi-block UTF-8.
-        "x".repeat(126) + "😀αβ\n" + &"λ漢".repeat(70) + "\n" + &"z".repeat(128),
+        "\r".repeat(300),
+        "\r\n".repeat(150),
+        // 4-byte emoji straddling byte 127..131 across a block boundary, plus mixed line breaks.
+        "x".repeat(126) + "😀αβ\r\n" + &"λ漢".repeat(70) + "\r" + &"z".repeat(128) + "\r\n",
     ];
     for src in &cases {
         let idx = LineIndex::new(src);

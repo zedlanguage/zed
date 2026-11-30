@@ -4,10 +4,10 @@
 //! 4-pass 8-bit LSD radix sort on `(key, index)`, permutes the slice, and
 //! refines only equal-key tie runs with exact [`Rat::cmp`].
 
-use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use crate::float::CanonF64;
+use crate::int::Int;
 use crate::rat::Rat;
 
 /// Threshold above which `i64` values convert exactly to `f64` (`2^53`).
@@ -97,15 +97,8 @@ impl Rat {
         } else if approx_e < -127 {
             0x0000_0001
         } else {
-            let num_abs = self.num_ref().abs().to_bigint();
-            let den_big = self.den_ref().to_bigint();
             let shift = 24 - approx_e;
-            let q_big: BigInt = if shift >= 0 {
-                (num_abs << (shift as usize)) / den_big
-            } else {
-                num_abs / (den_big << ((-shift) as usize))
-            };
-            let q = q_big.to_u32().unwrap_or(1u32 << 24);
+            let q = scaled_ratio_top25(self.num_ref(), self.den_ref(), shift);
             let (exp, mant) = if q >= (1u32 << 24) {
                 (approx_e, (q >> 1) & 0x007f_ffff)
             } else {
@@ -125,6 +118,35 @@ impl Rat {
             raw | 0x8000_0000
         }
     }
+}
+
+/// Computes `floor((|num| / den) * 2^shift)` without cloning `BigInt` operands.
+///
+/// Precondition: `num != 0`, `den > 0`, and `shift == 24 - (bit_len(|num|) - bit_len(den))`,
+/// guaranteeing the exact quotient lies in `[2^23, 2^25 - 1]`.
+fn scaled_ratio_top25(num: &Int, den: &Int, shift: i64) -> u32 {
+    if let (Some(n), Some(d)) = (num.as_small(), den.as_small()) {
+        let un = u128::from(n.unsigned_abs());
+        let ud = u128::from(d as u64);
+        let q = if shift >= 0 {
+            (un << (shift as u32)) / ud
+        } else {
+            un / (ud << ((-shift) as u32))
+        };
+        return q as u32;
+    }
+    num.with_bigint(|nb| {
+        den.with_bigint(|db| {
+            let num_mag = nb.magnitude();
+            let den_mag = db.magnitude();
+            let q_mag = if shift >= 0 {
+                (num_mag << (shift as usize)) / den_mag
+            } else {
+                num_mag / (den_mag << ((-shift) as usize))
+            };
+            q_mag.to_u32().unwrap_or(1u32 << 24)
+        })
+    })
 }
 
 fn radix_sort_pairs(pairs: &mut [(u32, usize)]) {

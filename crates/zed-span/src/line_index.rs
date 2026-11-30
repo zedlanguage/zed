@@ -34,15 +34,6 @@ pub fn normalize_newlines(text: &str) -> Cow<'_, str> {
     Cow::Owned(normalize_crlf_alloc(text))
 }
 
-/// Normalizes an owned `String` in place when already `\n`-only (zero copy, zero
-/// reallocation), allocating only if `\r` is actually present.
-pub(crate) fn normalize_owned_newlines(text: String) -> String {
-    if !text.as_bytes().contains(&b'\r') {
-        return text;
-    }
-    normalize_crlf_alloc(&text)
-}
-
 fn normalize_crlf_alloc(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -112,6 +103,9 @@ pub struct LineIndex {
 
 impl LineIndex {
     /// Builds a line index for `source` in a single `O(n)` byte scan.
+    ///
+    /// Recognizes `\r\n`, bare `\r`, and `\n` each as a single line break while
+    /// preserving original byte offsets verbatim.
     #[must_use]
     pub fn new(source: &str) -> Self {
         let text_len = u32::try_from(source.len()).unwrap_or(u32::MAX);
@@ -119,15 +113,16 @@ impl LineIndex {
         let mut line_starts = vec![0u32];
         let mut line_blocks = Vec::with_capacity(num_blocks);
         let mut cont_bytes = Vec::new();
+        let bytes = source.as_bytes();
 
-        for (idx, byte) in source.bytes().enumerate() {
+        for (idx, &byte) in bytes.iter().enumerate() {
             // Invariant: before inspecting `bytes[idx]`, `line_starts` contains
             // every line start `<= idx` and nothing `> idx`.
             if (idx & BLOCK_MASK) == 0 {
                 let cur_line = u32::try_from(line_starts.len() - 1).unwrap_or(u32::MAX);
                 line_blocks.push(cur_line);
             }
-            if byte == b'\n' {
+            if byte == b'\n' || (byte == b'\r' && bytes.get(idx + 1) != Some(&b'\n')) {
                 if let Ok(next) = u32::try_from(idx + 1) {
                     line_starts.push(next);
                 }
@@ -284,8 +279,8 @@ impl LineIndex {
         lo + window.partition_point(|&p| p < pos)
     }
 
-    /// Returns the byte range `(start, end)` (excluding trailing `\n` / `\r\n`)
-    /// for a one-based line number, or `None` if out of range.
+    /// Returns the byte range `(start, end)` (excluding trailing `\n`, `\r\n`,
+    /// or bare `\r`) for a one-based line number, or `None` if out of range.
     #[must_use]
     pub fn line_byte_range(&self, source: &str, line: u32) -> Option<(usize, usize)> {
         let idx = usize::try_from(line.checked_sub(1)?).ok()?;

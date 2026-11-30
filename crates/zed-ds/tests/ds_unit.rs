@@ -64,7 +64,10 @@ fn id_arena_and_dense_map_non_clone_and_determinism() {
         v.0 += 1;
     }
     assert_eq!(map.remove(c), Some(NonClone(34)));
+    assert_eq!(map.remove(c), None);
     assert_eq!(map.remove(NodeId(99)), None);
+    assert_eq!(map.get_or_insert_with(NodeId(9), || NonClone(99)).0, 99);
+    assert_eq!(map.remove(NodeId(9)), Some(NonClone(99)));
 
     let mut other: DenseMap<NodeId, NonClone> = DenseMap::default();
     other.insert(b, NonClone(21));

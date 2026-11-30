@@ -85,12 +85,14 @@ impl<I: Id, T> Arena<I, T> {
 
     /// Allocates `value` in the arena and returns its typed [`Id`].
     ///
-    /// Prefer [`Self::try_push`] when handling untrusted sizes; `push` saturates
-    /// without panicking if `u32::MAX` is ever reached.
+    /// Wrapper over [`Self::try_push`] that returns the sentinel ID `u32::MAX`
+    /// without growing past `u32::MAX` capacity if overflow occurs. Prefer
+    /// [`Self::try_push`] when handling untrusted sizes.
     pub fn push(&mut self, value: T) -> I {
-        let raw = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
-        self.items.push(value);
-        I::from_u32(raw)
+        match self.try_push(value) {
+            Ok(id) => id,
+            Err(_) => I::from_u32(u32::MAX),
+        }
     }
 
     /// Returns a shared reference to the item at `id`, or `None` if out of bounds.

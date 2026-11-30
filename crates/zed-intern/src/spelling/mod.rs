@@ -5,13 +5,19 @@
 //! - exact full-word hash,
 //! - all `L` single-character deletion hashes (without position, for insert/delete),
 //! - all `L` positioned single-character deletion hashes (for substitution), and
-//! - case-and-underscore folded hash (`myVar` <-> `my_var`).
+//! - case-and-underscore folded hash (`myVar` <-> `my_var`) stored in an
+//!   AVL-ordered bucket ([`folded::FoldedIndex`]) so even adversarial buckets
+//!   containing `k` case variants of one word answer top-`m` queries in
+//!   `O(log k + m * L)` without scanning or sorting all `k` postings.
 //!
 //! Queries probe `O(L)` keys (exact, deletions, positioned deletions, adjacent
 //! swaps, and folded spelling), verify every candidate against the interned
 //! string, and rank results deterministically by `(distance, text, sym)`.
-//! Buckets are stored in a flat `Vec` posting arena with zero per-bucket heap
-//! allocations and zero hash-table iteration.
+
+mod folded;
+
+#[cfg(test)]
+mod tests;
 
 use std::hash::BuildHasher;
 
@@ -19,11 +25,9 @@ use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
 use crate::interner::{StringInterner, SymId};
-use crate::rolling::{PrefixHash, hash_folded, matches_folded, osa_distance_le_one};
+use crate::rolling::{PrefixHash, hash_folded, osa_distance_le_one};
+use crate::spelling::folded::{FoldedIndex, dedup_and_rank, merge_folded_bucket};
 use crate::sym_set::SymSet;
-
-#[cfg(test)]
-mod tests;
 
 const NO_NEXT: u32 = u32::MAX;
 
@@ -55,7 +59,6 @@ enum KeyKind {
     Exact = 0,
     Del = 1,
     DelAt = 2,
-    Folded = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,15 +96,6 @@ impl SpellingKey {
             hash,
         }
     }
-
-    const fn folded(len: u32, hash: u64) -> Self {
-        Self {
-            kind: KeyKind::Folded,
-            len,
-            pos: 0,
-            hash,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +115,7 @@ struct BucketHead {
 pub struct SpellingIndex {
     buckets: HashTable<BucketHead>,
     postings: Vec<Posting>,
+    folded: FoldedIndex,
     indexed: SymSet,
 }
 
@@ -135,12 +130,11 @@ impl SpellingIndex {
     /// `approx_total_chars` Unicode scalars.
     #[must_use]
     pub fn with_capacity(symbols: usize, approx_total_chars: usize) -> Self {
-        let est_postings = approx_total_chars
-            .saturating_mul(2)
-            .saturating_add(symbols.saturating_mul(2));
+        let est_postings = approx_total_chars.saturating_mul(2).saturating_add(symbols);
         Self {
             buckets: HashTable::with_capacity(est_postings),
             postings: Vec::with_capacity(est_postings),
+            folded: FoldedIndex::with_capacity(symbols),
             indexed: SymSet::with_capacity(symbols),
         }
     }
@@ -177,6 +171,7 @@ impl SpellingIndex {
     pub fn clear(&mut self) {
         self.buckets.clear();
         self.postings.clear();
+        self.folded.clear();
         self.indexed.clear();
     }
 
@@ -205,7 +200,7 @@ impl SpellingIndex {
 
         let (folded_len, folded_hash) = hash_folded(text);
         if folded_len > 0 {
-            self.push_posting(SpellingKey::folded(folded_len, folded_hash), sym);
+            self.folded.insert(interner, folded_len, folded_hash, sym);
         }
         true
     }
@@ -222,9 +217,7 @@ impl SpellingIndex {
         if max_results == 0 || self.is_empty() {
             return Vec::new();
         }
-        let mut results = self.collect_matches(interner, query, None, true);
-        results.truncate(max_results);
-        results
+        self.collect_matches(interner, query, None, true, max_results)
     }
 
     /// Returns up to `max_results` non-exact typo suggestions (`distance > 0`),
@@ -239,9 +232,7 @@ impl SpellingIndex {
         if max_results == 0 || self.is_empty() {
             return Vec::new();
         }
-        let mut results = self.collect_matches(interner, query, None, false);
-        results.truncate(max_results);
-        results
+        self.collect_matches(interner, query, None, false, max_results)
     }
 
     /// Returns the single highest-ranked suggestion for `query`, if any.
@@ -262,8 +253,9 @@ impl SpellingIndex {
         if self.is_empty() || visible.is_empty() {
             return None;
         }
-        let results = self.collect_matches(interner, query, Some(visible), true);
-        results.into_iter().next()
+        self.collect_matches(interner, query, Some(visible), true, 1)
+            .into_iter()
+            .next()
     }
 
     fn collect_matches(
@@ -272,6 +264,7 @@ impl SpellingIndex {
         query: &str,
         visible: Option<&SymSet>,
         include_exact: bool,
+        max_results: usize,
     ) -> Vec<Suggestion> {
         let ph = PrefixHash::new(query);
         let len = u32::try_from(ph.char_len()).unwrap_or(u32::MAX);
@@ -280,6 +273,15 @@ impl SpellingIndex {
         if include_exact {
             let key = SpellingKey::exact(len, ph.full_hash());
             self.probe_edit_bucket(key, interner, query, visible, true, &mut out);
+            // Fast path: if exact matches alone saturate `max_results`, no distance-1
+            // edit or folded candidate can displace them.
+            if out.len() >= max_results {
+                dedup_and_rank(interner, &mut out);
+                if out.len() >= max_results {
+                    out.truncate(max_results);
+                    return out;
+                }
+            }
         }
 
         let del_key = SpellingKey::del(len, ph.full_hash());
@@ -312,13 +314,23 @@ impl SpellingIndex {
             self.probe_edit_bucket(swap_key, interner, query, visible, include_exact, &mut out);
         }
 
+        dedup_and_rank(interner, &mut out);
+        out.truncate(max_results);
+
         let (folded_len, folded_hash) = hash_folded(query);
         if folded_len > 0 {
-            let fold_key = SpellingKey::folded(folded_len, folded_hash);
-            self.probe_folded_bucket(fold_key, interner, query, visible, include_exact, &mut out);
+            merge_folded_bucket(
+                &self.folded,
+                &self.indexed,
+                folded_len,
+                folded_hash,
+                interner,
+                query,
+                visible,
+                max_results,
+                &mut out,
+            );
         }
-
-        dedup_and_rank(interner, &mut out);
         out
     }
 
@@ -358,50 +370,6 @@ impl SpellingIndex {
                     sym: posting.sym,
                     distance: dist,
                     kind,
-                });
-            }
-        }
-    }
-
-    fn probe_folded_bucket(
-        &self,
-        key: SpellingKey,
-        interner: &StringInterner,
-        query: &str,
-        visible: Option<&SymSet>,
-        include_exact: bool,
-        out: &mut Vec<Suggestion>,
-    ) {
-        let Some(mut cursor) = self.bucket_head(key) else {
-            return;
-        };
-        while cursor != NO_NEXT {
-            let Some(&posting) = self.postings.get(cursor as usize) else {
-                break;
-            };
-            cursor = posting.next;
-            if visible.is_some_and(|set| !set.contains(posting.sym)) {
-                continue;
-            }
-            let Some(cand) = interner.resolve(posting.sym) else {
-                continue;
-            };
-            if !matches_folded(query, cand) {
-                continue;
-            }
-            if query == cand {
-                if include_exact {
-                    out.push(Suggestion {
-                        sym: posting.sym,
-                        distance: 0,
-                        kind: MatchKind::Exact,
-                    });
-                }
-            } else {
-                out.push(Suggestion {
-                    sym: posting.sym,
-                    distance: 1,
-                    kind: MatchKind::CaseFolded,
                 });
             }
         }
@@ -447,22 +415,4 @@ impl SpellingIndex {
 
 fn hash_key(key: SpellingKey) -> u64 {
     FxBuildHasher.hash_one(key)
-}
-
-fn dedup_and_rank(interner: &StringInterner, out: &mut Vec<Suggestion>) {
-    if out.len() <= 1 {
-        return;
-    }
-    out.sort_unstable_by_key(|s| (s.sym, s.distance, s.kind));
-    out.dedup_by_key(|s| s.sym);
-    out.sort_unstable_by(|a, b| {
-        a.distance
-            .cmp(&b.distance)
-            .then_with(|| {
-                interner
-                    .resolve_or_empty(a.sym)
-                    .cmp(interner.resolve_or_empty(b.sym))
-            })
-            .then_with(|| a.sym.cmp(&b.sym))
-    });
 }

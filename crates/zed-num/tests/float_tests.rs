@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use zed_num::{
     CANON_BF16_NAN_BITS, CANON_F16_NAN_BITS, CANON_F32_NAN_BITS, CANON_F64_NAN_BITS, CanonBf16,
-    CanonF16, CanonF32, CanonF64, FloatClass, Int, float_pow_int,
+    CanonF16, CanonF32, CanonF64, FloatClass, Int, Rat, float_pow_int,
 };
 
 #[test]
@@ -216,8 +216,11 @@ fn float_pow_int_large_exponents_and_edge_cases() {
     assert_eq!(float_pow_int(m500, &Int::from(-3)), f64::INFINITY);
     assert_eq!(float_pow_int(2.0, &Int::from(-1076)), 0.0);
 
-    // Exact IEEE 754 special cases.
-    assert_eq!(float_pow_int(f64::NAN, &Int::zero()), 1.0);
+    // Zed numeric semantics: NaN ^ 0 == NaN (propagates NaN before exp == 0).
+    let nan_pow_0 = float_pow_int(f64::NAN, &Int::zero());
+    assert!(nan_pow_0.is_nan());
+    assert_eq!(nan_pow_0.to_bits(), CANON_F64_NAN_BITS);
+    assert!(CanonF64::new(f64::NAN).pow_int(&Int::zero()).is_nan());
     assert_eq!(float_pow_int(f64::INFINITY, &Int::zero()), 1.0);
     assert_eq!(float_pow_int(-0.0, &Int::zero()), 1.0);
     assert!(float_pow_int(f64::NAN, &Int::from(3)).is_nan());
@@ -421,4 +424,71 @@ fn canon_f16_and_bf16_exhaustive_roundtrip_order_and_rounding() {
         CanonBf16::from_f64(f64::NAN),
         CanonBf16::from_bits(CANON_BF16_NAN_BITS)
     );
+
+    // Double-rounding boundary tests (S1-18): converting f64 -> f32 -> f16/bf16 would
+    // drop the 2^-40 sticky bit and misround ties down to even; direct f64 conversion rounds up.
+    assert_eq!(
+        CanonF16::from_f64(1.0 + 2.0_f64.powi(-11)),
+        CanonF16::from_bits(0x3c00)
+    );
+    assert_eq!(
+        CanonF16::from_f64(1.0 + 2.0_f64.powi(-11) + 2.0_f64.powi(-40)),
+        CanonF16::from_bits(0x3c01)
+    );
+    assert_eq!(
+        CanonBf16::from_f64(1.0 + 2.0_f64.powi(-8)),
+        CanonBf16::from_bits(0x3f80)
+    );
+    assert_eq!(
+        CanonBf16::from_f64(1.0 + 2.0_f64.powi(-8) + 2.0_f64.powi(-40)),
+        CanonBf16::from_bits(0x3f81)
+    );
+}
+
+#[test]
+fn float_pow_int_faithful_rounding_against_exact_rat_oracle() {
+    // Faithful rounding (< 1 ulp): exact value must equal actual OR lie strictly
+    // between actual and an adjacent IEEE 754 f64 neighbor.
+    let assert_faithful = |base: f64, exp: i32| {
+        let actual = float_pow_int(base, &Int::from(exp));
+        let exact = Rat::from_f64(base).unwrap().pow(exp).unwrap();
+        let cmp = exact.cmp_f64(actual).unwrap();
+        match cmp {
+            Ordering::Equal => {}
+            Ordering::Less => {
+                assert_eq!(
+                    exact.cmp_f64(actual.next_down()),
+                    Some(Ordering::Greater),
+                    "base={base} exp={exp} actual={actual} exceeded 1 ulp above exact"
+                );
+            }
+            Ordering::Greater => {
+                assert_eq!(
+                    exact.cmp_f64(actual.next_up()),
+                    Some(Ordering::Less),
+                    "base={base} exp={exp} actual={actual} exceeded 1 ulp below exact"
+                );
+            }
+        }
+    };
+
+    let bases = [
+        0.1_f64,
+        0.3_f64,
+        1.1_f64,
+        -1.3_f64,
+        3.0_f64 / 7.0_f64,
+        1.0 + 2.0_f64.powi(-20),
+        1.0 - 2.0_f64.powi(-20),
+        1.0_f64.next_up(),
+        10.0_f64,
+    ];
+    for &base in &bases {
+        for &exp in &[-40, -17, -7, -3, -1, 0, 1, 2, 3, 7, 17, 40] {
+            assert_faithful(base, exp);
+        }
+    }
+    // Subnormal result oracle check.
+    assert_faithful(10.0_f64, -315);
+    assert_faithful(10.0_f64, -320);
 }

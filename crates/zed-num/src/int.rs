@@ -178,7 +178,7 @@ impl Int {
                 Some(d) => Self(IntRepr::Small(d)),
                 None => Self::from(i128::from(*a) - i128::from(*b)),
             },
-            (IntRepr::Small(a), IntRepr::Big(b)) => Self::from_bigint(BigInt::from(*a) - &**b),
+            (IntRepr::Small(a), IntRepr::Big(b)) => Self::from_bigint(*a - &**b),
             (IntRepr::Big(a), IntRepr::Small(b)) => Self::from_bigint(&**a - *b),
             (IntRepr::Big(a), IntRepr::Big(b)) => Self::from_bigint(&**a - &**b),
         }

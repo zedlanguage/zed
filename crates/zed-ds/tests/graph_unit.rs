@@ -93,6 +93,22 @@ fn digraph_csr_reverse_and_topo_sort_dag_and_cycle_witness() {
     let filtered = DiGraph::from_edges(2, &[(NodeId(0), NodeId(1)), (NodeId(0), NodeId(99))]);
     assert_eq!(filtered.edge_count(), 1);
     assert_eq!(DiGraph::default().node_count(), 0);
+    let checked = DiGraph::try_from_edges(2, &[(NodeId(0), NodeId(1))]).unwrap();
+    assert_eq!(checked, filtered);
+    assert!(matches!(
+        DiGraph::try_from_edges(2, &[(NodeId(9), NodeId(1))]),
+        Err(DsError::NodeOutOfBounds {
+            node: NodeId(9),
+            node_count: 2
+        })
+    ));
+    assert!(matches!(
+        DiGraph::try_from_edges(2, &[(NodeId(0), NodeId(99))]),
+        Err(DsError::NodeOutOfBounds {
+            node: NodeId(99),
+            node_count: 2
+        })
+    ));
 
     // Min-heap tie-breaking produces strictly ascending deterministic order `[0, 1, 2, 3]`.
     assert_eq!(topo_sort(&g), Ok(vec![n0, n1, n2, n3]));

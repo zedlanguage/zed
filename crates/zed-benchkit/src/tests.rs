@@ -1,3 +1,9 @@
+use std::ffi::OsStr;
+
+use super::measure::{
+    BestSamples, MeasurementGuard, RawSample, accumulate_sample, parse_pmu_env_value,
+    select_coupled_metric, select_coupled_metric_3,
+};
 use super::*;
 
 fn id_usize(n: usize) -> usize {
@@ -8,8 +14,12 @@ fn noop_ref(n: &usize) -> usize {
     *n
 }
 
+/// Runs all live `check_scaling*` unit checks sequentially inside one `#[test]`
+/// so parallel `cargo test` threads never race on the process-global
+/// [`MeasurementGuard`], while explicitly verifying concurrent acquisition fails.
 #[test]
-fn linear_workload_passes_and_quadratic_control_fails() {
+fn live_scaling_checks_fresh_three_point_and_concurrency_guard() {
+    // 1. Linear workload passes and quadratic negative control fails.
     let ok = check_scaling(
         "linear_sum",
         4_000,
@@ -25,6 +35,10 @@ fn linear_workload_passes_and_quadratic_control_fails() {
     )
     .unwrap();
     assert!(ok.work_ratio < HARD_LIMIT_RATIO);
+    assert!(
+        ok.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok()
+    );
 
     let bad = check_scaling(
         "quadratic_negative_control",
@@ -42,10 +56,8 @@ fn linear_workload_passes_and_quadratic_control_fails() {
         },
     );
     assert!(matches!(bad, Err(BenchError::WorkLimitExceeded { .. })));
-}
 
-#[test]
-fn fresh_input_scaling_builds_owned_inputs_outside_measurement() {
+    // 2. Fresh owned inputs built outside measurement.
     let mut setup_calls = 0usize;
     let rep = check_scaling_fresh(
         "fresh_sort",
@@ -62,7 +74,6 @@ fn fresh_input_scaling_builds_owned_inputs_outside_measurement() {
     )
     .unwrap();
     assert!(rep.work_ratio < HARD_LIMIT_RATIO);
-    // 2 sizes * (1 warmup + 3 measured reps) = 8 fresh inputs built outside measurement.
     assert_eq!(setup_calls, 8);
 
     // Exercise `reps == 1` path on `check_scaling_fresh` (no warmup call).
@@ -81,11 +92,90 @@ fn fresh_input_scaling_builds_owned_inputs_outside_measurement() {
     assert!(single_rep.work_ratio < HARD_LIMIT_RATIO);
     assert_eq!(single_calls, 2);
 
-    let zero_fresh = check_scaling_fresh("zf", 0, 1, id_usize, id_usize);
+    // 3. Opt-in 3-point `(n, 8n, 64n)` check on linear workload (`S1-04`).
+    let tp = check_scaling_three_point(
+        "three_point_linear",
+        2_048,
+        2,
+        0.20,
+        |n| (0..n as u64).collect::<Vec<_>>(),
+        |xs| xs.iter().copied().fold(0u64, u64::wrapping_add),
+    )
+    .unwrap();
+    assert!(tp.first.work_ratio < HARD_LIMIT_RATIO);
+    assert!(tp.second.work_ratio < HARD_LIMIT_RATIO);
+    assert!(tp.acceleration <= tp.max_acceleration);
+
+    // 4. Input validation errors (zero n & overflow) across all entry points.
     assert_eq!(
-        zero_fresh,
+        check_scaling("z", 0, 1, id_usize, noop_ref),
+        Err(BenchError::ZeroInputSize {
+            name: "z".to_owned()
+        })
+    );
+    assert_eq!(
+        check_scaling("ovf", usize::MAX, 1, id_usize, noop_ref),
+        Err(BenchError::InputOverflow {
+            name: "ovf".to_owned(),
+            n: usize::MAX,
+        })
+    );
+    assert_eq!(
+        check_scaling_fresh("zf", 0, 1, id_usize, id_usize),
         Err(BenchError::ZeroInputSize {
             name: "zf".to_owned()
+        })
+    );
+    assert_eq!(
+        check_scaling_three_point("tp_ovf", usize::MAX / 16, 1, 0.1, id_usize, noop_ref),
+        Err(BenchError::InputOverflow {
+            name: "tp_ovf".to_owned(),
+            n: usize::MAX / 16,
+        })
+    );
+    assert_eq!(
+        check_scaling_three_point("tp_zero", 0, 1, 0.1, id_usize, noop_ref),
+        Err(BenchError::ZeroInputSize {
+            name: "tp_zero".to_owned()
+        })
+    );
+    assert_eq!(
+        check_scaling_allocating("alloc_zero_n", 0, 1, id_usize, noop_ref),
+        Err(BenchError::ZeroInputSize {
+            name: "alloc_zero_n".to_owned()
+        })
+    );
+    assert_eq!(noop_ref(&id_usize(7)), 7);
+    let _alloc = CountingAllocator;
+
+    // 5. Process-global concurrency guard (`S1-07`): overlapping calls fail cleanly.
+    let held = MeasurementGuard::acquire("outer").unwrap();
+    assert_eq!(
+        check_scaling("nested_shared", 64, 1, id_usize, noop_ref),
+        Err(BenchError::ConcurrentMeasurement {
+            name: "nested_shared".to_owned()
+        })
+    );
+    assert_eq!(
+        check_scaling_fresh("nested_fresh", 64, 1, id_usize, id_usize),
+        Err(BenchError::ConcurrentMeasurement {
+            name: "nested_fresh".to_owned()
+        })
+    );
+    assert_eq!(
+        check_scaling_three_point("nested_tp", 64, 1, 0.1, id_usize, noop_ref),
+        Err(BenchError::ConcurrentMeasurement {
+            name: "nested_tp".to_owned()
+        })
+    );
+    drop(held);
+
+    // After releasing the guard, subsequent measurements succeed again.
+    let alloc_err = check_scaling_allocating("no_alloc", 64, 1, |n| n, |&n| n + 1);
+    assert_eq!(
+        alloc_err,
+        Err(BenchError::UnexpectedZeroBytes {
+            name: "no_alloc".to_owned()
         })
     );
 }
@@ -93,7 +183,6 @@ fn fresh_input_scaling_builds_owned_inputs_outside_measurement() {
 #[test]
 fn metric_coupling_never_mixes_instructions_and_nanos() {
     let mut small = BestSamples::default();
-    // Rep 0: valid retired instructions (100_000), wall 8_000ns.
     accumulate_sample(
         &mut small,
         RawSample {
@@ -102,8 +191,6 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
             bytes: 512,
         },
     );
-    // Rep 1: transient PMU failure with numerically smaller wall nanos (7_500 < 100_000).
-    // Must NEVER overwrite the RetiredInstructions sample!
     accumulate_sample(
         &mut small,
         RawSample {
@@ -112,7 +199,6 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
             bytes: 512,
         },
     );
-    // Rep 2: faster RetiredInstructions rep (95_000) updates instrs cleanly.
     accumulate_sample(
         &mut small,
         RawSample {
@@ -124,10 +210,13 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
     assert_eq!(small.instrs, Some((95_000, 512)));
     assert_eq!(small.nanos, Some((7_500, 512)));
 
-    // Case 1: both have RetiredInstructions -> uses RetiredInstructions on both.
     let large_ok = BestSamples {
         instrs: Some((760_000, 4_096)),
         nanos: Some((60_000, 4_096)),
+    };
+    let huge_ok = BestSamples {
+        instrs: Some((6_080_000, 32_768)),
+        nanos: Some((480_000, 32_768)),
     };
     assert_eq!(
         select_coupled_metric(small, large_ok),
@@ -137,8 +226,14 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
             (760_000, 4_096)
         )
     );
+    assert_eq!(
+        select_coupled_metric_3(small, large_ok, huge_ok),
+        (
+            WorkMetric::RetiredInstructions,
+            [(95_000, 512), (760_000, 4_096), (6_080_000, 32_768)],
+        )
+    );
 
-    // Case 2: large fell back to WallNanos -> BOTH use WallNanos (no cross-unit division!).
     let large_wall_only = BestSamples {
         instrs: None,
         nanos: Some((60_000, 4_096)),
@@ -147,8 +242,14 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
         select_coupled_metric(small, large_wall_only),
         (WorkMetric::WallNanos, (7_500, 512), (60_000, 4_096))
     );
+    assert_eq!(
+        select_coupled_metric_3(small, large_wall_only, huge_ok),
+        (
+            WorkMetric::WallNanos,
+            [(7_500, 512), (60_000, 4_096), (480_000, 32_768)],
+        )
+    );
 
-    // Case 3: small fell back to WallNanos -> BOTH use WallNanos.
     let small_wall_only = BestSamples {
         instrs: None,
         nanos: Some((7_500, 512)),
@@ -157,8 +258,6 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
         select_coupled_metric(small_wall_only, large_ok),
         (WorkMetric::WallNanos, (7_500, 512), (60_000, 4_096))
     );
-
-    // Case 4: neither has RetiredInstructions -> BOTH use WallNanos.
     assert_eq!(
         select_coupled_metric(small_wall_only, large_wall_only),
         (WorkMetric::WallNanos, (7_500, 512), (60_000, 4_096))
@@ -166,26 +265,8 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
 }
 
 #[test]
-fn rejects_zero_input_overflow_zero_measurement_and_byte_expectations() {
-    let zero_n = check_scaling("z", 0, 1, id_usize, noop_ref);
-    assert_eq!(
-        zero_n,
-        Err(BenchError::ZeroInputSize {
-            name: "z".to_owned()
-        })
-    );
-
-    let ovf = check_scaling("ovf", usize::MAX, 1, id_usize, noop_ref);
-    assert_eq!(
-        ovf,
-        Err(BenchError::InputOverflow {
-            name: "ovf".to_owned(),
-            n: usize::MAX,
-        })
-    );
-    assert_eq!(noop_ref(&id_usize(7)), 7);
-    let _alloc = CountingAllocator;
-
+fn evaluation_work_expectations_three_point_and_pmu_policy() {
+    // Zero measurement, normal bytes overflow, and 0 -> >0 infinite byte jump (`S1-17`).
     let zero_work = evaluate_measurements(
         "zw",
         10,
@@ -209,6 +290,25 @@ fn rejects_zero_input_overflow_zero_measurement_and_byte_expectations() {
         Err(BenchError::BytesLimitExceeded { .. })
     ));
 
+    let zero_to_nonzero_bytes = evaluate_measurements(
+        "z2nz",
+        10,
+        80,
+        WorkMetric::RetiredInstructions,
+        (100, 0),
+        (800, 8),
+    );
+    assert_eq!(
+        zero_to_nonzero_bytes,
+        Err(BenchError::BytesLimitExceeded {
+            name: "z2nz".to_owned(),
+            bytes_small: 0,
+            bytes_large: 8,
+            ratio: f64::INFINITY,
+        })
+    );
+
+    // Byte expectations & preferred threshold.
     let near = evaluate_measurements(
         "near",
         10,
@@ -251,11 +351,108 @@ fn rejects_zero_input_overflow_zero_measurement_and_byte_expectations() {
         })
     );
 
-    let alloc_err = check_scaling_allocating("no_alloc", 64, 1, |n| n, |&n| n + 1);
+    // `WorkExpectation::{Linear, Sublinear}` (`S1-05`).
+    let dce_report = evaluate_measurements(
+        "dce",
+        100,
+        800,
+        WorkMetric::RetiredInstructions,
+        (1_000, 0),
+        (1_100, 0),
+    )
+    .unwrap();
     assert_eq!(
-        alloc_err,
-        Err(BenchError::UnexpectedZeroBytes {
-            name: "no_alloc".to_owned()
+        dce_report.assert_work(WorkExpectation::Linear { min_ratio: 5.0 }),
+        Err(BenchError::WorkBelowMinimum {
+            name: "dce".to_owned(),
+            work_ratio: 1.1,
+            min_ratio: 5.0,
         })
     );
+    assert!(
+        dce_report
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })
+            .is_ok()
+    );
+    assert_eq!(
+        near.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
+        Err(BenchError::SublinearLimitExceeded {
+            name: "near".to_owned(),
+            work_ratio: 8.0,
+            max_ratio: 2.0,
+        })
+    );
+
+    // `nlogn_ratio_limit` (`S1-04`, `design/06-03 §3.4`).
+    assert!((nlogn_ratio_limit(512, 0.0) - (8.0 * 12.0 / 9.0)).abs() < 1e-12);
+    assert!((nlogn_ratio_limit(4_096, 0.0) - 10.0).abs() < 1e-12);
+    assert!((nlogn_ratio_limit(4_096, 0.05) - 10.5).abs() < 1e-12);
+    assert!((nlogn_ratio_limit(1, 0.0) - 32.0).abs() < 1e-12);
+
+    // 3-point validation, step-error propagation, and acceleration checks (`S1-04`).
+    let eval3 = |name, n, a, b, c| {
+        evaluate_three_point(
+            name,
+            n,
+            WorkMetric::RetiredInstructions,
+            (a, 0),
+            (b, 0),
+            (c, 0),
+            0.10,
+        )
+    };
+    assert_eq!(
+        eval3("tp_z", 0, 10, 80, 640),
+        Err(BenchError::ZeroInputSize {
+            name: "tp_z".to_owned()
+        })
+    );
+    assert!(matches!(
+        eval3("tp_bad1", 100, 100, 1_200, 9_600),
+        Err(BenchError::WorkLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        eval3("tp_bad2", 100, 100, 800, 9_600),
+        Err(BenchError::WorkLimitExceeded { .. })
+    ));
+    // Sneaky small-quadratic (`8.4x -> 10.2x`, accel `1.214x > 1.10x`) trips.
+    assert!(matches!(
+        eval3("sneaky_quad", 100, 1_000, 8_400, 85_680),
+        Err(BenchError::SuperlinearAcceleration { .. })
+    ));
+    // Clean O(n log n) decelerates (`9.0x -> 8.8x`, accel `0.978 <= 1.10`).
+    assert!(
+        eval3("clean_nlogn", 100, 1_000, 9_000, 79_200)
+            .unwrap()
+            .acceleration
+            < 1.0
+    );
+    // Fixed-overhead linear (`c0 + c1*n`, `6.2x -> 7.7x`) does not falsely trip,
+    // while superlinear growth (`7.5x -> 9.5x`) still trips cleanly.
+    assert!(
+        eval3("linear_with_c0", 100, 1_000, 6_200, 47_740)
+            .unwrap()
+            .acceleration
+            <= 1.0
+    );
+    assert!(matches!(
+        eval3("superlinear_from_c0", 100, 1_000, 7_500, 71_250),
+        Err(BenchError::SuperlinearAcceleration { .. })
+    ));
+
+    // PMU policy enforcement & env parser (`S1-06`).
+    assert!(enforce_pmu_policy("p", WorkMetric::RetiredInstructions, true).is_ok());
+    assert!(enforce_pmu_policy("p", WorkMetric::WallNanos, false).is_ok());
+    assert_eq!(
+        enforce_pmu_policy("p", WorkMetric::WallNanos, true),
+        Err(BenchError::PmuUnavailable {
+            name: "p".to_owned()
+        })
+    );
+    assert!(!parse_pmu_env_value(None));
+    assert!(!parse_pmu_env_value(Some(OsStr::new("0"))));
+    assert!(parse_pmu_env_value(Some(OsStr::new("1"))));
+    assert!(parse_pmu_env_value(Some(OsStr::new("true"))));
+    assert!(parse_pmu_env_value(Some(OsStr::new("TRUE"))));
+    assert!(!parse_pmu_env_value(Some(OsStr::new("false"))));
 }

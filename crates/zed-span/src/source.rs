@@ -1,8 +1,6 @@
 //! Immutable source file storage and arena-indexed [`SourceMap`].
 
-use crate::line_index::{
-    LineIndex, ceil_char_boundary, floor_char_boundary, normalize_owned_newlines,
-};
+use crate::line_index::{LineIndex, ceil_char_boundary, floor_char_boundary};
 use crate::{BytePos, FileId, LineCol, Span, SpanError};
 
 /// Single immutable source file owned by a [`SourceMap`].
@@ -122,18 +120,20 @@ impl SourceMap {
         Self { files: Vec::new() }
     }
 
-    /// Adds a source file, normalizing `\r\n`/`\r` line endings only when `\r`
-    /// is present (`\n`-only `String`s move in with zero copy and zero reallocation).
+    /// Adds a source file preserving its exact raw UTF-8 bytes so diagnostic
+    /// spans always remain exact byte offsets into the original file.
+    ///
+    /// Line indexing treats `\r\n`, bare `\r`, and `\n` each as a single line
+    /// break without copying or rewriting the stored source text.
     pub fn add_file(
         &mut self,
         name: impl Into<String>,
         source: impl Into<String>,
     ) -> Result<FileId, SpanError> {
-        let normalized = normalize_owned_newlines(source.into());
-        self.push_checked(name.into(), normalized)
+        self.push_checked(name.into(), source.into())
     }
 
-    /// Adds a source file preserving its exact raw bytes without newline normalization.
+    /// Adds a source file preserving its exact raw bytes (identical to [`Self::add_file`]).
     pub fn add_file_raw(
         &mut self,
         name: impl Into<String>,

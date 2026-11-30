@@ -1,26 +1,27 @@
-//! Exact `f64 ^ Int` exponentiation using normalized double-double arithmetic
-//! with an unbounded integer binary exponent.
+//! Faithfully rounded (`< 1 ulp`) `f64 ^ Int` exponentiation using normalized
+//! double-double arithmetic with an unbounded integer binary exponent.
 
 use std::cmp::Ordering;
 
 use crate::float::CANON_F64_NAN_BITS;
 use crate::int::Int;
 
-/// Computes `base ^ exp` for an IEEE 754 `f64` base and an arbitrary exact
-/// integer exponent `exp`.
+/// Computes a faithfully rounded (`< 1 ulp`) `base ^ exp` for an IEEE 754 `f64`
+/// base and an arbitrary exact integer exponent `exp`.
 ///
-/// Unlike naive `powf` or `±2^53`-clamped approximations, this uses
-/// double-double binary exponentiation with a separate integer binary exponent
-/// for `|exp| < 2^63` and only saturates once `|exp| >= 2^63` (where even
-/// `(1 - 2^-53)^exp` provably overflows `f64::MAX` or underflows below
+/// Propagates `NaN` before checking `exp == 0` (`NaN ^ 0 == NaN` per Zed
+/// numeric semantics). Unlike naive `powf` or `±2^53`-clamped approximations,
+/// this uses double-double binary exponentiation with a separate integer binary
+/// exponent for `|exp| < 2^63` and only saturates once `|exp| >= 2^63` (where
+/// even `(1 - 2^-53)^exp` provably overflows `f64::MAX` or underflows below
 /// `2^-1075`).
 #[must_use]
 pub fn float_pow_int(base: f64, exp: &Int) -> f64 {
-    if exp.is_zero() {
-        return 1.0;
-    }
     if base.is_nan() {
         return f64::from_bits(CANON_F64_NAN_BITS);
+    }
+    if exp.is_zero() {
+        return 1.0;
     }
     let odd = exp.is_odd();
     let neg_result = base.is_sign_negative() && odd;

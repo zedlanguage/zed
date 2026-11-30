@@ -110,8 +110,10 @@ impl StringInterner {
 
     /// Interns `text` and returns its stable [`SymId`].
     ///
-    /// Returns an existing handle if `text` is already present. For explicit
-    /// capacity-overflow error handling, use [`StringInterner::try_intern`].
+    /// Wrapper over [`StringInterner::try_intern`] that returns an existing
+    /// handle if `text` is already present, or the sentinel `SymId(u32::MAX)`
+    /// without mutating the arena if 32-bit capacity is exhausted. Prefer
+    /// [`StringInterner::try_intern`] when handling untrusted input sizes.
     pub fn intern(&mut self, text: &str) -> SymId {
         match self.try_intern(text) {
             Ok(id) => id,

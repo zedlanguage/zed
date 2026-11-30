@@ -1,13 +1,15 @@
-//! Plain-text and ANSI colored diagnostic renderers with UTF-8 scalar column
-//! alignment, multi-line underlines, overlapping label support, derivations, and
-//! repair menus.
+//! Plain-text and ANSI colored diagnostic renderers with terminal-safe escaping
+//! (`design/04-07 §3.2`), 4-space tab expansion, bounded long-line windowing,
+//! multi-line underlines, sweep-line overlapping label support, bounded
+//! derivations (`design/04-07 §3.1`), and repair menus.
 
 use std::fmt::Write as _;
 
-use zed_span::{LineCol, SourceFile, SourceMap, Span};
+use zed_span::{LineCol, SourceFile, SourceMap};
 
 use crate::model::{DiagDoc, Label, LabelStyle, Severity};
-use crate::repair::RepairOption;
+use crate::render_sections::{write_derivation, write_repairs};
+use crate::sanitize::{build_source_window, decimal_digits, push_sanitized_inline};
 
 /// Maximum number of consecutive lines printed verbatim for a single multi-line
 /// label before eliding middle lines to guarantee `O(1)` output per diagnostic.
@@ -23,15 +25,15 @@ pub enum RenderStyle {
 }
 
 #[derive(Clone, Copy)]
-struct Palette {
-    reset: &'static str,
-    bold: &'static str,
-    error: &'static str,
-    warning: &'static str,
-    note: &'static str,
-    gutter: &'static str,
-    secondary: &'static str,
-    repair: &'static str,
+pub(crate) struct Palette {
+    pub(crate) reset: &'static str,
+    pub(crate) bold: &'static str,
+    pub(crate) error: &'static str,
+    pub(crate) warning: &'static str,
+    pub(crate) note: &'static str,
+    pub(crate) gutter: &'static str,
+    pub(crate) secondary: &'static str,
+    pub(crate) repair: &'static str,
 }
 
 impl Palette {
@@ -69,12 +71,14 @@ impl Palette {
     }
 }
 
-/// Visual span segment resolved to 1-based UTF-8 scalar line/column bounds.
+/// Visual span segment resolved to 1-based line/column bounds and file-relative byte endpoints.
 #[derive(Clone, Copy)]
 struct ResolvedLabel<'a> {
     label: &'a Label,
     start: LineCol,
-    end: LineCol,
+    end_line: u32,
+    start_byte: usize,
+    end_byte: usize,
     multiline: bool,
 }
 
@@ -179,21 +183,24 @@ fn render_batch_with_style(diags: &[DiagDoc], sources: &SourceMap, style: Render
 
 fn write_doc(out: &mut String, diag: &DiagDoc, sources: &SourceMap, p: Palette) {
     let sev_color = p.severity_color(diag.severity);
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "{sev_color}{}[{}]{}: {}{}{}",
+        "{sev_color}{}[{}]{}: {}",
         diag.severity.as_str(),
         diag.code.as_str(),
         p.reset,
         p.bold,
-        diag.headline,
-        p.reset,
     );
+    push_sanitized_inline(out, &diag.headline);
+    out.push_str(p.reset);
+    out.push('\n');
 
     write_labels(out, diag, sources, p);
     write_derivation(out, diag, sources, p);
     for note in &diag.notes {
-        let _ = writeln!(out, "  {}note:{} {note}", p.note, p.reset);
+        let _ = write!(out, "  {}note:{} ", p.note, p.reset);
+        push_sanitized_inline(out, note);
+        out.push('\n');
     }
     write_repairs(out, &diag.repairs, sources, p);
 }
@@ -222,24 +229,27 @@ fn write_labels(out: &mut String, diag: &DiagDoc, sources: &SourceMap, p: Palett
 fn resolve_label<'a>(label: &'a Label, file: &SourceFile) -> ResolvedLabel<'a> {
     let start = file.line_col(label.span.start);
     let raw_end = file.line_col(label.span.end);
+    let start_byte = label.span.start.as_usize().min(file.text().len());
+    let raw_end_byte = label.span.end.as_usize().min(file.text().len());
     // Half-open `[start, end)` ending right after `\n` (col 1 of next line) visually
-    // terminates at the end of the previous line.
-    let end = if raw_end.line > start.line && raw_end.col == 1 {
+    // terminates at the end of the previous line in O(1) via `line_byte_range`.
+    let (end_line, end_byte) = if raw_end.line > start.line && raw_end.col == 1 {
         let prev_line = raw_end.line - 1;
-        let prev_len = line_scalar_len(file, prev_line);
-        LineCol {
-            line: prev_line,
-            col: prev_len.saturating_add(1),
-        }
+        let prev_end = file
+            .line_index()
+            .line_byte_range(file.text(), prev_line)
+            .map_or(raw_end_byte, |(_, e)| e);
+        (prev_line, prev_end)
     } else {
-        raw_end
+        (raw_end.line, raw_end_byte)
     };
-    let multiline = end.line > start.line;
     ResolvedLabel {
         label,
         start,
-        end,
-        multiline,
+        end_line,
+        start_byte,
+        end_byte,
+        multiline: end_line > start.line,
     }
 }
 
@@ -250,10 +260,11 @@ fn write_file_label_group(
     file: &SourceFile,
     p: Palette,
 ) {
-    let resolved: Vec<ResolvedLabel<'_>> = labels.iter().map(|l| resolve_label(l, file)).collect();
+    let mut resolved: Vec<ResolvedLabel<'_>> =
+        labels.iter().map(|l| resolve_label(l, file)).collect();
     let max_line = resolved
         .iter()
-        .map(|r| r.end.line)
+        .map(|r| r.end_line)
         .max()
         .unwrap_or(1)
         .max(1);
@@ -265,35 +276,55 @@ fn write_file_label_group(
         .find(|r| r.label.primary)
         .or_else(|| resolved.first())
         .map_or(LineCol { line: 1, col: 1 }, |r| r.start);
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "{:>width$}{}-->{} {}:{header_loc}",
+        "{:>width$}{}-->{} ",
         "",
         p.gutter,
         p.reset,
-        file.name(),
         width = gutter_w
     );
+    push_sanitized_inline(out, file.name());
+    let _ = writeln!(out, ":{header_loc}");
 
-    // Collect every line touched by at least one single-line or bounded multi-line label.
+    // Sort labels once by start line for O(lines + labels) sweep-line traversal.
+    resolved.sort_by_key(|r| (r.start.line, !r.label.primary, r.start_byte, r.end_byte));
     let lines_to_show = collect_display_lines(&resolved);
+
+    let mut active: Vec<usize> = Vec::new();
+    let mut next_idx = 0usize;
     let mut prev_line: Option<u32> = None;
     for line_no in lines_to_show {
         if let Some(prev) = prev_line
             && line_no > prev + 1
         {
             let skipped = line_no - prev - 1;
+            let suffix = if skipped == 1 { "" } else { "s" };
             let _ = writeln!(
                 out,
-                "{:>width$} {}...{} ({skipped} line{} omitted)",
+                "{:>width$} {}...{} ({skipped} line{suffix} omitted)",
                 "",
                 p.gutter,
                 p.reset,
-                if skipped == 1 { "" } else { "s" },
                 width = gutter_w
             );
         }
-        write_source_line_with_underlines(out, severity, file, line_no, gutter_w, &resolved, p);
+        while next_idx < resolved.len() && resolved[next_idx].start.line <= line_no {
+            if resolved[next_idx].end_line >= line_no {
+                active.push(next_idx);
+            }
+            next_idx += 1;
+        }
+        active.retain(|&idx| resolved[idx].end_line >= line_no);
+        if active.len() > 1 {
+            active.sort_by_key(|&idx| {
+                let r = &resolved[idx];
+                (!r.label.primary, r.start_byte, r.end_byte)
+            });
+        }
+        write_source_line_with_underlines(
+            out, severity, file, line_no, gutter_w, &resolved, &active, p,
+        );
         prev_line = Some(line_no);
     }
 }
@@ -301,14 +332,14 @@ fn write_file_label_group(
 fn collect_display_lines(resolved: &[ResolvedLabel<'_>]) -> Vec<u32> {
     let mut lines = Vec::new();
     for r in resolved {
-        if !r.multiline || r.end.line - r.start.line < MAX_VERBATIM_MULTILINE {
-            for ln in r.start.line..=r.end.line {
+        if !r.multiline || r.end_line - r.start.line < MAX_VERBATIM_MULTILINE {
+            for ln in r.start.line..=r.end_line {
                 lines.push(ln);
             }
         } else {
             lines.push(r.start.line);
             lines.push(r.start.line + 1);
-            lines.push(r.end.line);
+            lines.push(r.end_line);
         }
     }
     lines.sort_unstable();
@@ -316,6 +347,31 @@ fn collect_display_lines(resolved: &[ResolvedLabel<'_>]) -> Vec<u32> {
     lines
 }
 
+fn label_line_byte_span(
+    r: &ResolvedLabel<'_>,
+    line_no: u32,
+    line_start: usize,
+    raw_len: usize,
+) -> (usize, usize, bool) {
+    if !r.multiline {
+        let s = r.start_byte.saturating_sub(line_start).min(raw_len);
+        let e = r.end_byte.saturating_sub(line_start).min(raw_len).max(s);
+        (s, e, true)
+    } else if line_no == r.start.line {
+        let s = r.start_byte.saturating_sub(line_start).min(raw_len);
+        (s, raw_len, false)
+    } else if line_no == r.end_line {
+        let e = r.end_byte.saturating_sub(line_start).min(raw_len);
+        (0, e, true)
+    } else {
+        (0, raw_len, false)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "line renderer needs output buffer, severity, file, line number, gutter width, labels, active indices, and palette"
+)]
 fn write_source_line_with_underlines(
     out: &mut String,
     severity: Severity,
@@ -323,42 +379,33 @@ fn write_source_line_with_underlines(
     line_no: u32,
     gutter_w: usize,
     resolved: &[ResolvedLabel<'_>],
+    active: &[usize],
     p: Palette,
 ) {
-    let text = file.line_text(line_no).unwrap_or("");
-    let line_len = text.chars().count() as u32;
+    let (line_start, line_end) = file
+        .line_index()
+        .line_byte_range(file.text(), line_no)
+        .unwrap_or((0, 0));
+    let raw_line = file.text().get(line_start..line_end).unwrap_or("");
+    let focus_byte = active.first().map_or(0, |&idx| {
+        label_line_byte_span(&resolved[idx], line_no, line_start, raw_line.len()).0
+    });
+    let win = build_source_window(raw_line, focus_byte);
+
     let _ = writeln!(
         out,
-        "{}{line_no:>width$} |{} {text}",
+        "{}{line_no:>width$} |{} {}",
         p.gutter,
         p.reset,
+        win.rendered,
         width = gutter_w
     );
 
-    // Emit one underline row per label touching `line_no`, primary labels first.
-    let mut active: Vec<&ResolvedLabel<'_>> = resolved
-        .iter()
-        .filter(|r| line_no >= r.start.line && line_no <= r.end.line)
-        .collect();
-    active.sort_by_key(|r| (!r.label.primary, r.start.col, r.end.col));
-
-    for r in active {
-        let (col_start, col_end, show_msg) = if !r.multiline {
-            (r.start.col, r.end.col, true)
-        } else if line_no == r.start.line {
-            (
-                r.start.col,
-                line_len.saturating_add(1).max(r.start.col),
-                false,
-            )
-        } else if line_no == r.end.line {
-            (1, r.end.col.max(2), true)
-        } else {
-            (1, line_len.saturating_add(1).max(2), false)
-        };
-
-        let pad = col_start.saturating_sub(1) as usize;
-        let width = col_end.saturating_sub(col_start).max(1) as usize;
+    for &idx in active {
+        let r = &resolved[idx];
+        let (b_start, b_end, show_msg) =
+            label_line_byte_span(r, line_no, line_start, raw_line.len());
+        let (pad, width) = win.span_pad_and_width(b_start, b_end);
         let (marker, color) = match r.label.style() {
             LabelStyle::Primary => ('^', p.severity_color(severity)),
             LabelStyle::Secondary => ('-', p.secondary),
@@ -373,75 +420,9 @@ fn write_source_line_with_underlines(
         }
         if show_msg && !r.label.message.is_empty() {
             out.push(' ');
-            out.push_str(&r.label.message);
+            push_sanitized_inline(out, &r.label.message);
         }
         out.push_str(p.reset);
         out.push('\n');
     }
-}
-
-fn write_derivation(out: &mut String, diag: &DiagDoc, sources: &SourceMap, p: Palette) {
-    if diag.derivation.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "  {}because:{}", p.note, p.reset);
-    for (idx, step) in diag.derivation.iter().enumerate() {
-        let num = idx + 1;
-        if let Some((name, lc)) = step.span.and_then(|s| resolve_span_loc(s, sources)) {
-            let _ = writeln!(out, "    {num}. [{name}:{lc}] {}", step.message);
-        } else {
-            let _ = writeln!(out, "    {num}. {}", step.message);
-        }
-    }
-}
-
-fn write_repairs(out: &mut String, repairs: &[RepairOption], sources: &SourceMap, p: Palette) {
-    for (idx, repair) in repairs.iter().enumerate() {
-        if repairs.len() > 1 {
-            let _ = write!(out, "  {}try [{}]:{}", p.repair, idx + 1, p.reset);
-        } else {
-            let _ = write!(out, "  {}try:{}", p.repair, p.reset);
-        }
-        match repair.edits.as_slice() {
-            [] => {
-                let _ = writeln!(out, " {}", repair.description);
-            }
-            [only] => {
-                let _ = writeln!(out, " {} (`{}`)", repair.description, only.replacement);
-            }
-            many => {
-                let _ = writeln!(out, " {} ({} edits)", repair.description, many.len());
-                for edit in many {
-                    if let Some((name, lc)) = resolve_span_loc(edit.span, sources) {
-                        let _ = writeln!(out, "    at {name}:{lc}: `{}`", edit.replacement);
-                    } else {
-                        let _ = writeln!(out, "    replace: `{}`", edit.replacement);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn resolve_span_loc(span: Span, sources: &SourceMap) -> Option<(&str, LineCol)> {
-    if span.is_synthetic() {
-        return None;
-    }
-    let file = sources.get(span.file)?;
-    Some((file.name(), file.line_col(span.start)))
-}
-
-fn line_scalar_len(file: &SourceFile, line: u32) -> u32 {
-    file.line_text(line)
-        .and_then(|s| u32::try_from(s.chars().count()).ok())
-        .unwrap_or(0)
-}
-
-fn decimal_digits(mut n: u32) -> usize {
-    let mut d = 1usize;
-    while n >= 10 {
-        n /= 10;
-        d += 1;
-    }
-    d
 }

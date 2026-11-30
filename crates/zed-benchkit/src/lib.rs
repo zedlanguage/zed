@@ -6,11 +6,17 @@
 //! the goal. Deliberately provides **no** `power >= 2` escape hatch.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
-use thiserror::Error;
+mod error;
+mod measure;
+
+pub use error::BenchError;
+pub use measure::enforce_pmu_policy;
+use measure::{
+    MeasurementGuard, best_sample_fresh, best_sample_shared, require_pmu_env,
+    select_coupled_metric, select_coupled_metric_3,
+};
 
 /// Input scale factor (`n` vs `8 * n`).
 pub const FACTOR: usize = 8;
@@ -20,6 +26,10 @@ pub const PREFERRED_RATIO: f64 = 9.0;
 
 /// Hard 8x-to-1x ratio failure ceiling (`< 10.5x`).
 pub const HARD_LIMIT_RATIO: f64 = 10.5;
+
+/// Environment variable requiring hardware PMU instruction counters (disallowing
+/// silent wall-clock fallback when set to `"1"` or `"true"`).
+pub const REQUIRE_PMU_ENV: &str = "ZED_BENCH_REQUIRE_PMU";
 
 /// Global monotonic counter of heap bytes requested through [`CountingAllocator`].
 static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -37,8 +47,10 @@ pub fn allocated_bytes() -> u64 {
 ///
 /// Explicitly implements `alloc_zeroed` delegating directly to
 /// [`GlobalAlloc::alloc_zeroed`] on [`System`] so OS zero-page (`calloc`)
-/// behavior is preserved without double-zeroing while maintaining exact byte
-/// accounting.
+/// behavior is preserved without double-zeroing. `alloc` and `alloc_zeroed`
+/// record `layout.size()`; `realloc` records `new_size` as a conservative upper
+/// bound on requested heap traffic because a reallocation may copy into a newly
+/// allocated `new_size`-byte buffer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CountingAllocator;
 
@@ -91,6 +103,23 @@ pub enum BytesExpectation {
     ExpectZero,
 }
 
+/// Expected work-scaling regime for [`ScalingReport::assert_work`] (`S1-05`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WorkExpectation {
+    /// Linear or `O(n log n)` workload: work ratio must be at least `min_ratio`
+    /// (catches accidentally DCE'd or constant-time benchmarks).
+    Linear {
+        /// Minimum acceptable `8n / n` work ratio (e.g. `5.0`).
+        min_ratio: f64,
+    },
+    /// Intentionally sublinear (e.g. `O(log n)` persistent lookup/update)
+    /// workload: work ratio must stay at or below `max_ratio`.
+    Sublinear {
+        /// Maximum acceptable `8n / n` work ratio (e.g. `2.5`).
+        max_ratio: f64,
+    },
+}
+
 /// Outcome of a single `n` vs `8n` scaling measurement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScalingReport {
@@ -123,82 +152,44 @@ impl ScalingReport {
     pub fn assert_bytes(&self, expected: BytesExpectation) -> Result<(), BenchError> {
         assert_bytes_ratio(self, expected)
     }
+
+    /// Verifies that observed CPU work scaling matches [`WorkExpectation`].
+    pub fn assert_work(&self, expected: WorkExpectation) -> Result<(), BenchError> {
+        assert_work_expectation(self, expected)
+    }
 }
 
-/// Error returned when a benchmark violates the `< 10.5x` scaling invariant or
-/// produces an invalid measurement.
-#[derive(Clone, Debug, PartialEq, Error)]
-pub enum BenchError {
-    /// Input size `n` was zero.
-    #[error("benchmark `{name}` requires n >= 1")]
-    ZeroInputSize {
-        /// Benchmark name.
-        name: String,
-    },
-    /// `n * FACTOR` overflowed `usize`.
-    #[error("benchmark `{name}` input size {n} overflows `n * {FACTOR}`")]
-    InputOverflow {
-        /// Benchmark name.
-        name: String,
-        /// Small input size `n`.
-        n: usize,
-    },
-    /// Measured work was zero, so a scaling ratio cannot be established.
-    #[error("benchmark `{name}` recorded zero work ({work_small} at n, {work_large} at 8n)")]
-    ZeroMeasurement {
-        /// Benchmark name.
-        name: String,
-        /// Measured work at `n`.
-        work_small: u64,
-        /// Measured work at `8 * n`.
-        work_large: u64,
-    },
-    /// CPU work ratio met or exceeded [`HARD_LIMIT_RATIO`].
-    #[error(
-        "benchmark `{name}` failed scaling: {work_large}/{work_small} = {ratio:.2}x at 8n (limit < {HARD_LIMIT_RATIO:.1}x)"
-    )]
-    WorkLimitExceeded {
-        /// Benchmark name.
-        name: String,
-        /// Work measured at `n`.
-        work_small: u64,
-        /// Work measured at `8 * n`.
-        work_large: u64,
-        /// Observed ratio.
-        ratio: f64,
-    },
-    /// Allocated bytes ratio met or exceeded [`HARD_LIMIT_RATIO`].
-    #[error(
-        "benchmark `{name}` failed byte scaling: {bytes_large}/{bytes_small} = {ratio:.2}x at 8n (limit < {HARD_LIMIT_RATIO:.1}x)"
-    )]
-    BytesLimitExceeded {
-        /// Benchmark name.
-        name: String,
-        /// Bytes measured at `n`.
-        bytes_small: u64,
-        /// Bytes measured at `8 * n`.
-        bytes_large: u64,
-        /// Observed ratio.
-        ratio: f64,
-    },
-    /// Expected heap allocations (`BytesExpectation::MustAllocate`), but observed zero bytes.
-    #[error("benchmark `{name}` observed zero heap allocations (expected MustAllocate)")]
-    UnexpectedZeroBytes {
-        /// Benchmark name.
-        name: String,
-    },
-    /// Expected zero heap allocations (`BytesExpectation::ExpectZero`), but observed allocations.
-    #[error(
-        "benchmark `{name}` allocated heap bytes ({bytes_small} at n, {bytes_large} at 8n; expected ExpectZero)"
-    )]
-    UnexpectedAllocation {
-        /// Benchmark name.
-        name: String,
-        /// Bytes measured at `n`.
-        bytes_small: u64,
-        /// Bytes measured at `8 * n`.
-        bytes_large: u64,
-    },
+/// Outcome of an opt-in 3-point `(n, 8n, 64n)` acceleration check (`S1-04`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreePointReport {
+    /// Benchmark name.
+    pub name: String,
+    /// First step report (`n -> 8n`).
+    pub first: ScalingReport,
+    /// Second step report (`8n -> 64n`).
+    pub second: ScalingReport,
+    /// Superlinear ratio acceleration `second.work_ratio / first.work_ratio.max(FACTOR as f64)`.
+    ///
+    /// Clamping the denominator at `FACTOR` (`8.0`) prevents fixed-overhead
+    /// `c0 + c1 * n` linear workloads (whose step ratio approaches `8.0x` from
+    /// below) from falsely tripping superlinear acceleration, while any genuine
+    /// `O(n^2)` acceleration above `8.0x` triggers `acceleration > 1.0 + tolerance`.
+    pub acceleration: f64,
+    /// Maximum allowed acceleration (`1.0 + tolerance`).
+    pub max_acceleration: f64,
+}
+
+/// Computes the `n`-aware theoretical `8x` ratio ceiling for an exact `O(n log n)`
+/// algorithm with relative tolerance `tolerance >= 0.0` (`S1-04`, `design/06-03 §3.4`):
+///
+/// `8 * log2(8 * n) / log2(n) * (1 + tolerance)`.
+///
+/// Clamps `n < 2` to `2` so `log2(n) >= 1.0`.
+#[must_use]
+pub fn nlogn_ratio_limit(n: usize, tolerance: f64) -> f64 {
+    let log2_n = (n.max(2) as f64).log2();
+    let exact_ratio = (FACTOR as f64) * (1.0 + (FACTOR as f64).log2() / log2_n);
+    exact_ratio * (1.0 + tolerance.max(0.0))
 }
 
 /// Verifies that `report` satisfies the caller's [`BytesExpectation`].
@@ -224,6 +215,37 @@ pub fn assert_bytes_ratio(
                     name: report.name.clone(),
                     bytes_small: report.bytes_small,
                     bytes_large: report.bytes_large,
+                })
+            }
+        }
+    }
+}
+
+/// Verifies that `report` satisfies the caller's [`WorkExpectation`] (`S1-05`).
+pub fn assert_work_expectation(
+    report: &ScalingReport,
+    expected: WorkExpectation,
+) -> Result<(), BenchError> {
+    match expected {
+        WorkExpectation::Linear { min_ratio } => {
+            if report.work_ratio >= min_ratio {
+                Ok(())
+            } else {
+                Err(BenchError::WorkBelowMinimum {
+                    name: report.name.clone(),
+                    work_ratio: report.work_ratio,
+                    min_ratio,
+                })
+            }
+        }
+        WorkExpectation::Sublinear { max_ratio } => {
+            if report.work_ratio <= max_ratio {
+                Ok(())
+            } else {
+                Err(BenchError::SublinearLimitExceeded {
+                    name: report.name.clone(),
+                    work_ratio: report.work_ratio,
+                    max_ratio,
                 })
             }
         }
@@ -260,19 +282,28 @@ pub fn evaluate_measurements(
         });
     }
 
-    let bytes_ratio = if bytes_small > 0 || bytes_large > 0 {
-        let br = bytes_large as f64 / bytes_small.max(1) as f64;
-        if br >= HARD_LIMIT_RATIO {
+    let bytes_ratio = match (bytes_small, bytes_large) {
+        (0, 0) => None,
+        (0, _) => {
             return Err(BenchError::BytesLimitExceeded {
                 name: name.to_owned(),
                 bytes_small,
                 bytes_large,
-                ratio: br,
+                ratio: f64::INFINITY,
             });
         }
-        Some(br)
-    } else {
-        None
+        (bs, bl) => {
+            let br = bl as f64 / bs as f64;
+            if br >= HARD_LIMIT_RATIO {
+                return Err(BenchError::BytesLimitExceeded {
+                    name: name.to_owned(),
+                    bytes_small: bs,
+                    bytes_large: bl,
+                    ratio: br,
+                });
+            }
+            Some(br)
+        }
     };
 
     let above_preferred =
@@ -293,6 +324,43 @@ pub fn evaluate_measurements(
     })
 }
 
+/// Evaluates three raw `(work, bytes)` points at `(n, 8n, 64n)` (`S1-04`).
+///
+/// Both `n -> 8n` and `8n -> 64n` must individually pass [`evaluate_measurements`],
+/// and the ratio must not accelerate beyond `1.0 + tolerance`.
+pub fn evaluate_three_point(
+    name: &str,
+    n: usize,
+    metric: WorkMetric,
+    s1: (u64, u64),
+    s2: (u64, u64),
+    s3: (u64, u64),
+    tolerance: f64,
+) -> Result<ThreePointReport, BenchError> {
+    let (n2, n3) = validate_three_point_sizes(name, n)?;
+    let first = evaluate_measurements(name, n, n2, metric, s1, s2)?;
+    let second = evaluate_measurements(name, n2, n3, metric, s2, s3)?;
+    let baseline = first.work_ratio.max(FACTOR as f64);
+    let acceleration = second.work_ratio / baseline;
+    let max_acceleration = 1.0 + tolerance.max(0.0);
+    if acceleration > max_acceleration {
+        return Err(BenchError::SuperlinearAcceleration {
+            name: name.to_owned(),
+            first_ratio: first.work_ratio,
+            second_ratio: second.work_ratio,
+            acceleration,
+            max_acceleration,
+        });
+    }
+    Ok(ThreePointReport {
+        name: name.to_owned(),
+        first,
+        second,
+        acceleration,
+        max_acceleration,
+    })
+}
+
 fn validate_scale_size(name: &str, n: usize) -> Result<usize, BenchError> {
     if n == 0 {
         return Err(BenchError::ZeroInputSize {
@@ -306,15 +374,26 @@ fn validate_scale_size(name: &str, n: usize) -> Result<usize, BenchError> {
         })
 }
 
+fn validate_three_point_sizes(name: &str, n: usize) -> Result<(usize, usize), BenchError> {
+    let n2 = validate_scale_size(name, n)?;
+    let n3 = n2
+        .checked_mul(FACTOR)
+        .ok_or_else(|| BenchError::InputOverflow {
+            name: name.to_owned(),
+            n,
+        })?;
+    Ok((n2, n3))
+}
+
 /// Measures `run` on pre-built inputs at `n` and `8 * n`, taking the coupled
 /// `(work, bytes)` pair from the minimum-work run per size, and enforces
 /// `< 10.5x` on both CPU work and allocated bytes.
 ///
 /// Inputs are constructed via `setup` *outside* the timed/counted region.
 /// When `runs >= 2`, one untimed warmup pass is executed per size before
-/// sampling. The return value of `run` is passed to [`std::hint::black_box`].
-/// Both `n` and `8 * n` are guaranteed to be compared using the exact same
-/// [`WorkMetric`].
+/// sampling. Both the input and return value of `run` are passed through
+/// [`std::hint::black_box`]. Both `n` and `8 * n` are guaranteed to be compared
+/// using the exact same [`WorkMetric`].
 pub fn check_scaling<I, R>(
     name: &str,
     n: usize,
@@ -323,6 +402,7 @@ pub fn check_scaling<I, R>(
     mut run: impl FnMut(&I) -> R,
 ) -> Result<ScalingReport, BenchError> {
     let large_n = validate_scale_size(name, n)?;
+    let _guard = MeasurementGuard::acquire(name)?;
     let small_input = setup(n);
     let large_input = setup(large_n);
     let reps = runs.max(1);
@@ -330,6 +410,7 @@ pub fn check_scaling<I, R>(
     let small_samples = best_sample_shared(reps, &small_input, &mut run);
     let large_samples = best_sample_shared(reps, &large_input, &mut run);
     let (metric, best_small, best_large) = select_coupled_metric(small_samples, large_samples);
+    enforce_pmu_policy(name, metric, require_pmu_env())?;
 
     evaluate_measurements(name, n, large_n, metric, best_small, best_large)
 }
@@ -363,123 +444,44 @@ pub fn check_scaling_fresh<I, R>(
     mut run: impl FnMut(I) -> R,
 ) -> Result<ScalingReport, BenchError> {
     let large_n = validate_scale_size(name, n)?;
+    let _guard = MeasurementGuard::acquire(name)?;
     let reps = runs.max(1);
 
     let small_samples = best_sample_fresh(n, reps, &mut setup, &mut run);
     let large_samples = best_sample_fresh(large_n, reps, &mut setup, &mut run);
     let (metric, best_small, best_large) = select_coupled_metric(small_samples, large_samples);
+    enforce_pmu_policy(name, metric, require_pmu_env())?;
 
     evaluate_measurements(name, n, large_n, metric, best_small, best_large)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RawSample {
-    instrs: Option<u64>,
-    nanos: u64,
-    bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct BestSamples {
-    instrs: Option<(u64, u64)>,
-    nanos: Option<(u64, u64)>,
-}
-
-fn accumulate_sample(best: &mut BestSamples, sample: RawSample) {
-    if let Some(ins) = sample.instrs
-        && ins > 0
-        && best.instrs.is_none_or(|(prev, _)| ins < prev)
-    {
-        best.instrs = Some((ins, sample.bytes));
-    }
-    if best.nanos.is_none_or(|(prev, _)| sample.nanos < prev) {
-        best.nanos = Some((sample.nanos, sample.bytes));
-    }
-}
-
-/// Resolves a matched `(metric, small, large)` measurement pair.
+/// Opt-in 3-point `(n, 8n, 64n)` acceleration check (`S1-04`).
 ///
-/// Uses [`WorkMetric::RetiredInstructions`] if and only if *both* `small` and
-/// `large` recorded valid hardware instruction counts; otherwise falls back to
-/// [`WorkMetric::WallNanos`] on *both* sides so incommensurable units are never
-/// compared or divided.
-fn select_coupled_metric(
-    small: BestSamples,
-    large: BestSamples,
-) -> (WorkMetric, (u64, u64), (u64, u64)) {
-    if let (Some(s), Some(l)) = (small.instrs, large.instrs) {
-        return (WorkMetric::RetiredInstructions, s, l);
-    }
-    (
-        WorkMetric::WallNanos,
-        small.nanos.unwrap_or((0, 0)),
-        large.nanos.unwrap_or((0, 0)),
-    )
-}
+/// Measures `run` at `n`, `8 * n`, and `64 * n` using one coupled [`WorkMetric`]
+/// across all three sizes, verifying both 8x steps stay `< 10.5x` and that the
+/// second step does not accelerate beyond `1.0 + tolerance`.
+pub fn check_scaling_three_point<I, R>(
+    name: &str,
+    n: usize,
+    runs: usize,
+    tolerance: f64,
+    mut setup: impl FnMut(usize) -> I,
+    mut run: impl FnMut(&I) -> R,
+) -> Result<ThreePointReport, BenchError> {
+    let (n2, n3) = validate_three_point_sizes(name, n)?;
+    let _guard = MeasurementGuard::acquire(name)?;
+    let in1 = setup(n);
+    let in2 = setup(n2);
+    let in3 = setup(n3);
+    let reps = runs.max(1);
 
-fn best_sample_shared<I, R>(reps: usize, input: &I, run: &mut impl FnMut(&I) -> R) -> BestSamples {
-    if reps >= 2 {
-        black_box(run(input));
-    }
-    let mut best = BestSamples::default();
-    for _ in 0..reps {
-        let sample = measure_once_with(input, run);
-        accumulate_sample(&mut best, sample);
-    }
-    best
-}
+    let s1 = best_sample_shared(reps, &in1, &mut run);
+    let s2 = best_sample_shared(reps, &in2, &mut run);
+    let s3 = best_sample_shared(reps, &in3, &mut run);
+    let (metric, [b1, b2, b3]) = select_coupled_metric_3(s1, s2, s3);
+    enforce_pmu_policy(name, metric, require_pmu_env())?;
 
-fn best_sample_fresh<I, R>(
-    size: usize,
-    reps: usize,
-    setup: &mut impl FnMut(usize) -> I,
-    run: &mut impl FnMut(I) -> R,
-) -> BestSamples {
-    if reps >= 2 {
-        let warmup = setup(size);
-        black_box(run(warmup));
-    }
-    let mut best = BestSamples::default();
-    for _ in 0..reps {
-        let input = setup(size);
-        let sample = measure_once_with(input, run);
-        accumulate_sample(&mut best, sample);
-    }
-    best
-}
-
-fn measure_once_with<I, R>(input: I, run: &mut impl FnMut(I) -> R) -> RawSample {
-    #[cfg(target_os = "linux")]
-    let mut counter = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS)
-        .inherit(true)
-        .build()
-        .ok();
-
-    let b0 = allocated_bytes();
-    #[cfg(target_os = "linux")]
-    let enabled = counter.as_mut().is_some_and(|c| c.enable().is_ok());
-    let t0 = Instant::now();
-    let out = run(input);
-    black_box(out);
-    let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    #[cfg(target_os = "linux")]
-    let instrs = enabled
-        .then(|| {
-            counter.as_mut().and_then(|c| {
-                let _ = c.disable();
-                c.read().ok().filter(|&v| v > 0)
-            })
-        })
-        .flatten();
-    #[cfg(not(target_os = "linux"))]
-    let instrs = None;
-    let bytes = allocated_bytes().saturating_sub(b0);
-
-    RawSample {
-        instrs,
-        nanos,
-        bytes,
-    }
+    evaluate_three_point(name, n, metric, b1, b2, b3, tolerance)
 }
 
 #[cfg(test)]

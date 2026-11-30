@@ -1,4 +1,4 @@
-//! 1x-vs-8x scaling benchmarks for all 7 `zed-ds` core primitives and algorithms.
+//! 1x-vs-8x scaling benchmarks for all `zed-ds` core primitives and algorithms.
 //!
 //! All benchmarks execute sequentially in one test entrypoint so the global
 //! [`CountingAllocator`] records exact heap-byte ratios with zero cross-thread noise,
@@ -12,7 +12,7 @@ use zed_benchkit::{
 };
 use zed_ds::{
     Arena, BitSet, DenseMap, DiGraph, DiGraphBuilder, Dominators, NodeId, UnionFind,
-    bourdoncle_wto, radix_sort_by_u64, tarjan_scc,
+    bourdoncle_wto, radix_sort_by_u64, tarjan_scc, topo_sort,
 };
 
 #[global_allocator]
@@ -43,7 +43,7 @@ fn assert_preferred(report: &ScalingReport, expect_bytes: bool) {
 ///
 /// Each 8-node tower contains an outer loop (`0..=7`), a mid loop (`1..=6`),
 /// and an inner diamond (`2 -> {3, 4} -> 5 -> 2`) chained sequentially so
-/// Tarjan SCC, Bourdoncle WTO, and Cooper-Harvey-Kennedy dominators are
+/// Tarjan SCC, loop-nesting-forest WTO, and Lengauer-Tarjan dominators are
 /// exercised on genuine multi-level nested loop hierarchies rather than flat
 /// depth-1 gadgets.
 fn build_structured_cfg(blocks: usize) -> DiGraph {
@@ -78,6 +78,51 @@ fn build_structured_cfg(blocks: usize) -> DiGraph {
         }
         if g + 1 < blocks {
             b.add_edge(outer_exit, NodeId(base + 8));
+        }
+    }
+    b.build()
+}
+
+/// Builds the `S1-01` adversarial chain-with-joins graph (`V = 2m + 1, E = 3m`):
+/// chain `0 -> 1 -> ... -> m` plus `m` join nodes `J_k` each with predecessors
+/// `{0, m}`. Cooper-Harvey-Kennedy takes `Theta(m^2)` steps; Lengauer-Tarjan is
+/// `O(m alpha(m))`.
+fn build_chain_with_joins(m: usize) -> DiGraph {
+    let mut b = DiGraphBuilder::with_nodes(2 * m + 1).with_edge_capacity(3 * m);
+    for i in 0..m {
+        b.add_edge(NodeId(i as u32), NodeId((i + 1) as u32));
+    }
+    for k in 0..m {
+        let j = NodeId((m + 1 + k) as u32);
+        b.add_edge(NodeId(0), j);
+        b.add_edge(NodeId(m as u32), j);
+    }
+    b.build()
+}
+
+/// Builds the `S1-02` adversarial deeply-nested dispatcher graph (`V = n, E = 2n - 1`):
+/// chain `0 -> 1 -> ... -> n-1` plus back-edges `(n-1) -> i` for all `i < n`.
+/// Classical Bourdoncle WTO takes `Theta(n^2)`; loop-nesting-forest WTO is
+/// `O(n alpha(n))`.
+fn build_deep_dispatcher(n: usize) -> DiGraph {
+    let mut b = DiGraphBuilder::with_nodes(n).with_edge_capacity(2 * n);
+    for i in 0..n.saturating_sub(1) {
+        b.add_edge(NodeId(i as u32), NodeId((i + 1) as u32));
+    }
+    let last = NodeId(n.saturating_sub(1) as u32);
+    for i in 0..n {
+        b.add_edge(last, NodeId(i as u32));
+    }
+    b.build()
+}
+
+/// Builds a layered DAG of `n` nodes with `~2n` edges for Kahn `topo_sort` scaling.
+fn build_layered_dag(n: usize) -> DiGraph {
+    let mut b = DiGraphBuilder::with_nodes(n).with_edge_capacity(n * 2);
+    for i in 0..n.saturating_sub(1) {
+        b.add_edge(NodeId(i as u32), NodeId((i + 1) as u32));
+        if i + 3 < n {
+            b.add_edge(NodeId(i as u32), NodeId((i + 3) as u32));
         }
     }
     b.build()
@@ -188,7 +233,7 @@ fn zed_ds_scaling_suite() {
     .expect("bourdoncle_wto scaling");
     assert_preferred(&wto_rep, true);
 
-    // 6. Iterative Cooper-Harvey-Kennedy Dominators + O(1) queries + frontiers (O(V + E)).
+    // 6. Iterative Lengauer-Tarjan Dominators + O(1) queries + frontiers (O((V + E) alpha(V, E))).
     let dom_rep = check_scaling_allocating(
         "dominators_and_frontiers",
         512,
@@ -210,7 +255,55 @@ fn zed_ds_scaling_suite() {
     .expect("dominators_and_frontiers scaling");
     assert_preferred(&dom_rep, true);
 
-    // 7. Stable O(n) LSD radix sort on full 64-bit keys.
+    // 7. S1-01 adversarial chain-with-joins dominators (O(m alpha(m)), beats Theta(m^2) CHK).
+    let dom_join_rep = check_scaling_allocating(
+        "dominators_chain_with_joins",
+        1_024,
+        3,
+        build_chain_with_joins,
+        |g| {
+            let dom = Dominators::compute(g, NodeId(0)).expect("valid entry");
+            let mut sum = 0usize;
+            for u in g.nodes() {
+                if let Some(p) = dom.idom(u) {
+                    sum = sum.wrapping_add(p.index());
+                }
+            }
+            black_box(sum)
+        },
+    )
+    .expect("dominators_chain_with_joins scaling");
+    assert_preferred(&dom_join_rep, true);
+
+    // 8. S1-02 adversarial deeply-nested dispatcher WTO (O(n alpha(n)), beats Theta(n^2) Bourdoncle).
+    let wto_deep_rep = check_scaling_allocating(
+        "wto_deep_nested_dispatcher",
+        1_024,
+        3,
+        build_deep_dispatcher,
+        |g| {
+            let wto = bourdoncle_wto(g, NodeId(0)).expect("valid entry");
+            let mut flat = Vec::with_capacity(g.node_count());
+            for elem in &wto {
+                elem.flatten_into(&mut flat);
+            }
+            assert_eq!(flat.len(), g.node_count());
+            black_box(flat.len())
+        },
+    )
+    .expect("wto_deep_nested_dispatcher scaling");
+    assert_preferred(&wto_deep_rep, true);
+
+    // 9. S1-22 Kahn topological sort with min-heap tie-breaking (O((V + E) log V)).
+    let topo_rep = check_scaling_allocating("topo_sort_dag", 4_096, 3, build_layered_dag, |g| {
+        let order = topo_sort(g).expect("acyclic DAG");
+        assert_eq!(order.len(), g.node_count());
+        black_box(order.last().map_or(0, |n| n.index()))
+    })
+    .expect("topo_sort_dag scaling");
+    assert_preferred(&topo_rep, true);
+
+    // 10. Stable O(n) LSD radix sort on full 64-bit keys.
     let radix_rep = check_scaling(
         "radix_sort_by_u64",
         4_096,

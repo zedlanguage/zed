@@ -38,11 +38,44 @@ fn arith_gcd_lcm_and_egcd() {
             Int::from(2).pow(90).add(&Int::from(11)),
         ),
         (Int::from(2).pow(100).neg(), Int::from(3).pow(60).neg()),
+        // i64::MIN boundary cases (S1-18).
+        (Int::from(i64::MIN), Int::from(i64::MIN)),
+        (Int::from(i64::MIN), Int::zero()),
+        (Int::zero(), Int::from(i64::MIN)),
+        (Int::from(i64::MIN), Int::from(7)),
+        (Int::from(7), Int::from(i64::MIN)),
+        (Int::from(i64::MIN), Int::from(i64::MAX)),
     ] {
         let (g, x, y) = egcd(&a, &b);
         assert_eq!(g, gcd(&a, &b));
         assert_eq!(a.mul(&x).add(&b.mul(&y)), g);
     }
+
+    assert_eq!(
+        gcd(&Int::from(i64::MIN), &Int::from(i64::MIN)),
+        Int::from(1u128 << 63)
+    );
+    assert_eq!(gcd(&Int::from(i64::MIN), &Int::from(6)), Int::from(2));
+    assert_eq!(
+        lcm(&Int::from(i64::MIN), &Int::from(3)),
+        Int::from(3u128 << 63)
+    );
+    assert_eq!(
+        lcm(&Int::from(i64::MIN), &Int::from(i64::MIN)),
+        Int::from(1u128 << 63)
+    );
+
+    // Upfront O(1) bit-length guard before gcd (S1-09).
+    let giant_a = Int::from(2).pow(10_000).add(&Int::one());
+    let giant_b = Int::from(2).pow(10_000).add(&Int::from(3));
+    assert_eq!(
+        lcm_checked(&giant_a, &Int::from(5), 4096),
+        Err(NumError::ModulusOverflow { max_bits: 4096 })
+    );
+    assert_eq!(
+        lcm_checked(&Int::from(5), &giant_b, 4096),
+        Err(NumError::ModulusOverflow { max_bits: 4096 })
+    );
 }
 
 #[test]
@@ -188,6 +221,71 @@ fn arith_crt_coprime_non_coprime_and_overflow_refusal() {
     for (r, m) in &wide_congs {
         assert_eq!(solved_r.mod_floor(m).unwrap(), *r);
     }
+
+    // S1-09: upfront O(1) bit-length check in `crt` before `egcd`.
+    let giant_m1 = Int::from(2).pow(20_000).add(&Int::one());
+    let giant_m2 = Int::from(2).pow(20_000).add(&Int::from(3));
+    assert_eq!(
+        crt(
+            &Int::one(),
+            &giant_m1,
+            &Int::from(2),
+            &Int::from(5),
+            DEFAULT_CRT_MAX_BITS
+        ),
+        Err(NumError::ModulusOverflow {
+            max_bits: DEFAULT_CRT_MAX_BITS
+        })
+    );
+    assert_eq!(
+        crt(
+            &Int::one(),
+            &Int::from(5),
+            &Int::from(2),
+            &giant_m2,
+            DEFAULT_CRT_MAX_BITS
+        ),
+        Err(NumError::ModulusOverflow {
+            max_bits: DEFAULT_CRT_MAX_BITS
+        })
+    );
+
+    // S1-10: upfront O(k) validation in `crt_many` is order-independent even after an
+    // inconsistent prefix.
+    let trailing_zero = vec![
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(2)),
+        (Int::zero(), Int::zero()),
+    ];
+    let leading_zero = vec![
+        (Int::zero(), Int::zero()),
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(2)),
+    ];
+    assert_eq!(
+        crt_many(&trailing_zero, DEFAULT_CRT_MAX_BITS),
+        Err(NumError::NonPositiveModulus)
+    );
+    assert_eq!(
+        crt_many(&leading_zero, DEFAULT_CRT_MAX_BITS),
+        Err(NumError::NonPositiveModulus)
+    );
+    let trailing_overflow = vec![
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(2)),
+        (Int::zero(), Int::from(1000)),
+    ];
+    assert_eq!(
+        crt_many(&trailing_overflow, 8),
+        Err(NumError::ModulusOverflow { max_bits: 8 })
+    );
+    assert_eq!(
+        crt_many(
+            &[(Int::zero(), Int::from(1000)), (Int::zero(), Int::zero())],
+            8
+        ),
+        Err(NumError::NonPositiveModulus)
+    );
 }
 
 #[test]

@@ -26,6 +26,9 @@ pub fn lcm_checked(a: &Int, b: &Int, max_bits: u64) -> Result<Int, NumError> {
     if a.is_zero() || b.is_zero() {
         return Ok(Int::zero());
     }
+    if a.bit_len() > max_bits || b.bit_len() > max_bits {
+        return Err(NumError::ModulusOverflow { max_bits });
+    }
     let g = a.gcd(b);
     let a_div_g = a.div_floor_nonzero(&g);
     let min_bits = a_div_g.bit_len() + b.bit_len() - 1;
@@ -106,6 +109,9 @@ pub fn crt(
     if !m1.is_positive() || !m2.is_positive() {
         return Err(NumError::NonPositiveModulus);
     }
+    if m1.bit_len() > max_bits || m2.bit_len() > max_bits {
+        return Err(NumError::ModulusOverflow { max_bits });
+    }
     let r1_norm = r1.mod_floor_nonzero(m1);
     let r2_norm = r2.mod_floor_nonzero(m2);
     let (g, s, _) = egcd(m1, m2);
@@ -129,29 +135,33 @@ pub fn crt(
     Ok(Some((residue, combined_mod)))
 }
 
-fn normalize_congruence(r: &Int, m: &Int, max_bits: u64) -> Result<(Int, Int), NumError> {
-    if !m.is_positive() {
-        return Err(NumError::NonPositiveModulus);
-    }
-    if m.bit_len() > max_bits {
-        return Err(NumError::ModulusOverflow { max_bits });
-    }
-    Ok((r.mod_floor_nonzero(m), m.clone()))
-}
-
 /// Solves a slice of congruences `[(r_i, m_i)]` via an iterative bottom-up
 /// balanced binary tree of [`crt`] merges, keeping lower tree levels inside
 /// inline `i64` arithmetic before promoting to wide `BigInt` and refusing
-/// cleanly if any intermediate combined modulus exceeds `max_bits`.
+/// cleanly if any modulus is non-positive or exceeds `max_bits`.
 ///
+/// Validates all input moduli upfront in `O(k)` so error reporting is
+/// order-independent even when an earlier prefix is inconsistent.
 /// An empty slice represents the unconstrained congruence `x ≡ 0 (mod 1)`.
 pub fn crt_many(congruences: &[(Int, Int)], max_bits: u64) -> Result<Option<(Int, Int)>, NumError> {
     if congruences.is_empty() {
         return Ok(Some((Int::zero(), Int::one())));
     }
+    let mut overflow = false;
+    for (_, m) in congruences {
+        if !m.is_positive() {
+            return Err(NumError::NonPositiveModulus);
+        }
+        if m.bit_len() > max_bits {
+            overflow = true;
+        }
+    }
+    if overflow {
+        return Err(NumError::ModulusOverflow { max_bits });
+    }
     if congruences.len() == 1 {
         let (r, m) = &congruences[0];
-        return normalize_congruence(r, m, max_bits).map(Some);
+        return Ok(Some((r.mod_floor_nonzero(m), m.clone())));
     }
 
     let mut layer = Vec::with_capacity(congruences.len().div_ceil(2));
@@ -163,7 +173,7 @@ pub fn crt_many(congruences: &[(Int, Int)], max_bits: u64) -> Result<Option<(Int
         layer.push(merged);
     }
     if let [(r, m)] = rem {
-        layer.push(normalize_congruence(r, m, max_bits)?);
+        layer.push((r.mod_floor_nonzero(m), m.clone()));
     }
 
     let mut next = Vec::with_capacity(layer.len().div_ceil(2));

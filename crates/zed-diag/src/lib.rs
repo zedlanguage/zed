@@ -6,8 +6,10 @@
 
 mod model;
 mod render_json;
+mod render_sections;
 mod render_text;
 mod repair;
+mod sanitize;
 
 #[cfg(test)]
 mod tests;

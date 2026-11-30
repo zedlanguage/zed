@@ -1,16 +1,16 @@
-//! Iterative Cooper-Harvey-Kennedy dominator tree and dominance frontiers.
+//! Iterative Lengauer-Tarjan dominator tree and dominance frontiers.
 //!
-//! Reference: K. D. Cooper, T. J. Harvey, and K. Kennedy, "A simple, fast
-//! dominance algorithm", Software: Practice and Experience / Rice CS
-//! TR-06-33870, 2001 (checked 2026-11-29): Figures 3 and 5.
+//! Reference: T. Lengauer and R. E. Tarjan, "A fast algorithm for finding
+//! dominators in a flowgraph", ACM TOPLAS 1(1), 1979, pp. 121-141,
+//! doi:10.1145/357062.357071 (balanced link-eval variant, Appendix B),
+//! paired with Cooper-Harvey-Kennedy Figure 5 dominance frontiers.
 //!
-//! Complexity: near-linear `O(V + E)` in practice on structured CFGs; `O(1)`
-//! `dominates(a, b)` queries via iterative Euler tour `(tin, tout)` timestamps
-//! on the dominator tree (avoiding `O(depth)` ancestor walks).
+//! Complexity: `O((V + E) alpha(V, E))` worst-case dominator computation with
+//! zero recursion (explicit DFS and path-compression stacks), flat intrusive
+//! buckets, and `O(1)` `dominates(a, b)` queries via iterative Euler tour
+//! `(tin, tout)` timestamps on the dominator tree.
 
 use crate::{DiGraph, DsError, NodeId};
-
-const UNREACHABLE: u32 = u32::MAX;
 
 /// Precomputed dominator tree for vertices reachable from `entry`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,8 @@ pub struct Dominators {
 }
 
 impl Dominators {
-    /// Computes the dominator tree of `g` rooted at `entry` without recursion.
+    /// Computes the dominator tree of `g` rooted at `entry` without recursion
+    /// in `O((V + E) alpha(V, E))` worst-case time.
     pub fn compute(g: &DiGraph, entry: NodeId) -> Result<Self, DsError> {
         let n = g.node_count();
         if entry.index() >= n {
@@ -39,23 +40,18 @@ impl Dominators {
             });
         }
 
-        // Step 1: iterative DFS postorder -> reverse postorder (`rpo[0] == entry`).
-        let rpo = compute_rpo(g, entry);
-        let mut rpo_of = vec![UNREACHABLE; n];
-        let mut reachable = vec![false; n];
-        for (pos, &node) in rpo.iter().enumerate() {
-            rpo_of[node.index()] = u32::try_from(pos).unwrap_or(u32::MAX);
-            reachable[node.index()] = true;
-        }
+        // Step 1: iterative DFS preorder (`vertex[1] == entry`, 1-indexed DFS numbers).
+        let (dfn, vertex, parent, reachable) = compute_dfs_preorder(g, entry);
+        let k = vertex.len() - 1;
 
         // Step 2: predecessors via CSR transpose (`O(V + E)`).
         let preds = g.reverse();
 
-        // Step 3: Cooper-Harvey-Kennedy iterative fixed point in RPO space.
-        let idom_rpo = solve_idom_rpo(&rpo, &rpo_of, &preds);
+        // Step 3: balanced Lengauer-Tarjan semi-dominators and immediate dominators.
+        let idom_dfn = solve_lengauer_tarjan(k, &dfn, &vertex, &parent, &preds);
 
         // Step 4: map immediate dominators to CSR dom tree and run Euler tour for O(1) queries.
-        let (idom, dom_offsets, dom_children) = build_dom_tree_csr(n, &rpo, &idom_rpo);
+        let (idom, dom_offsets, dom_children) = build_dom_tree_csr(n, &vertex, &idom_dfn);
         let (tin, tout) = compute_euler_tour(n, entry, &dom_offsets, &dom_children);
 
         Ok(Self {
@@ -172,48 +168,202 @@ impl Dominators {
     }
 }
 
-fn solve_idom_rpo(rpo: &[NodeId], rpo_of: &[u32], preds: &DiGraph) -> Vec<u32> {
-    let r_len = rpo.len();
-    let mut idom_rpo = vec![UNREACHABLE; r_len];
-    idom_rpo[0] = 0;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b_rpo in 1..r_len {
-            let b_node = rpo[b_rpo];
-            let mut new_idom = UNREACHABLE;
-            for &p in preds.successors(b_node) {
-                let p_rpo = rpo_of[p.index()];
-                if p_rpo == UNREACHABLE || idom_rpo[p_rpo as usize] == UNREACHABLE {
-                    continue;
-                }
-                new_idom = if new_idom == UNREACHABLE {
-                    p_rpo
-                } else {
-                    intersect_rpo(&idom_rpo, p_rpo, new_idom)
-                };
+/// Iterative DFS preorder numbering (`1..=k`) with 0-sentinel at index 0.
+fn compute_dfs_preorder(
+    g: &DiGraph,
+    entry: NodeId,
+) -> (Vec<u32>, Vec<NodeId>, Vec<u32>, Vec<bool>) {
+    let n = g.node_count();
+    let mut dfn = vec![0u32; n];
+    let mut reachable = vec![false; n];
+    let mut vertex = Vec::with_capacity(n + 1);
+    let mut parent = Vec::with_capacity(n + 1);
+    vertex.push(NodeId(0));
+    parent.push(0);
+
+    dfn[entry.index()] = 1;
+    reachable[entry.index()] = true;
+    vertex.push(entry);
+    parent.push(0);
+
+    let mut stack: Vec<(NodeId, u32, usize)> = vec![(entry, 1, 0)];
+    while let Some(&mut (u, u_dfn, ref mut edge_idx)) = stack.last_mut() {
+        let succs = g.successors(u);
+        if *edge_idx < succs.len() {
+            let v = succs[*edge_idx];
+            *edge_idx += 1;
+            if dfn[v.index()] == 0 {
+                let v_dfn = u32::try_from(vertex.len()).unwrap_or(u32::MAX);
+                dfn[v.index()] = v_dfn;
+                reachable[v.index()] = true;
+                vertex.push(v);
+                parent.push(u_dfn);
+                stack.push((v, v_dfn, 0));
             }
-            if new_idom != UNREACHABLE && idom_rpo[b_rpo] != new_idom {
-                idom_rpo[b_rpo] = new_idom;
-                changed = true;
+        } else {
+            stack.pop();
+        }
+    }
+
+    (dfn, vertex, parent, reachable)
+}
+
+/// Balanced Lengauer-Tarjan link-eval forest state (1-indexed `1..=k`, `0` = null).
+struct LtForest {
+    semi: Vec<u32>,
+    ancestor: Vec<u32>,
+    label: Vec<u32>,
+    size: Vec<u32>,
+    child: Vec<u32>,
+    path_buf: Vec<u32>,
+}
+
+impl LtForest {
+    fn new(k: usize) -> Self {
+        let len = k + 1;
+        let semi: Vec<u32> = (0..len)
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect();
+        let label = semi.clone();
+        let mut size = vec![1u32; len];
+        size[0] = 0;
+        Self {
+            semi,
+            ancestor: vec![0u32; len],
+            label,
+            size,
+            child: vec![0u32; len],
+            path_buf: Vec::new(),
+        }
+    }
+
+    fn compress(&mut self, v: u32) {
+        self.path_buf.clear();
+        let mut cur = v;
+        while self.ancestor[self.ancestor[cur as usize] as usize] != 0 {
+            self.path_buf.push(cur);
+            cur = self.ancestor[cur as usize];
+        }
+        while let Some(x) = self.path_buf.pop() {
+            let anc = self.ancestor[x as usize] as usize;
+            let anc_lbl = self.label[anc];
+            let x_lbl = self.label[x as usize];
+            if self.semi[anc_lbl as usize] < self.semi[x_lbl as usize] {
+                self.label[x as usize] = anc_lbl;
+            }
+            self.ancestor[x as usize] = self.ancestor[anc];
+        }
+    }
+
+    fn eval(&mut self, v: u32) -> u32 {
+        if self.ancestor[v as usize] == 0 {
+            self.label[v as usize]
+        } else {
+            self.compress(v);
+            let anc = self.ancestor[v as usize] as usize;
+            let anc_lbl = self.label[anc];
+            let v_lbl = self.label[v as usize];
+            if self.semi[anc_lbl as usize] >= self.semi[v_lbl as usize] {
+                v_lbl
+            } else {
+                anc_lbl
             }
         }
     }
-    idom_rpo
+
+    fn link(&mut self, v: u32, w: u32) {
+        let mut s = w;
+        let w_semi = self.semi[self.label[w as usize] as usize];
+        while w_semi < self.semi[self.label[self.child[s as usize] as usize] as usize] {
+            let cs = self.child[s as usize];
+            let ccs = self.child[cs as usize];
+            if self.size[s as usize] + self.size[ccs as usize] >= 2 * self.size[cs as usize] {
+                self.ancestor[cs as usize] = s;
+                self.child[s as usize] = ccs;
+            } else {
+                self.size[cs as usize] = self.size[s as usize];
+                self.ancestor[s as usize] = cs;
+                s = cs;
+            }
+        }
+        self.label[s as usize] = self.label[w as usize];
+        self.size[v as usize] = self.size[v as usize].saturating_add(self.size[w as usize]);
+        if self.size[v as usize] < 2 * self.size[w as usize] {
+            std::mem::swap(&mut s, &mut self.child[v as usize]);
+        }
+        while s != 0 {
+            self.ancestor[s as usize] = v;
+            s = self.child[s as usize];
+        }
+    }
+}
+
+fn solve_lengauer_tarjan(
+    k: usize,
+    dfn: &[u32],
+    vertex: &[NodeId],
+    parent: &[u32],
+    preds: &DiGraph,
+) -> Vec<u32> {
+    let mut lt = LtForest::new(k);
+    let mut dom = vec![0u32; k + 1];
+    let mut bucket_head = vec![0u32; k + 1];
+    let mut bucket_next = vec![0u32; k + 1];
+
+    for w in (2..=k).rev() {
+        let w_u32 = u32::try_from(w).unwrap_or(u32::MAX);
+        for &p_node in preds.successors(vertex[w]) {
+            let v = dfn[p_node.index()];
+            if v == 0 {
+                continue;
+            }
+            let u = lt.eval(v);
+            if lt.semi[u as usize] < lt.semi[w] {
+                lt.semi[w] = lt.semi[u as usize];
+            }
+        }
+        let s = lt.semi[w] as usize;
+        bucket_next[w] = bucket_head[s];
+        bucket_head[s] = w_u32;
+
+        let pw = parent[w];
+        lt.link(pw, w_u32);
+
+        let mut cur = bucket_head[pw as usize];
+        bucket_head[pw as usize] = 0;
+        while cur != 0 {
+            let next = bucket_next[cur as usize];
+            let u = lt.eval(cur);
+            dom[cur as usize] = if lt.semi[u as usize] < lt.semi[cur as usize] {
+                u
+            } else {
+                pw
+            };
+            cur = next;
+        }
+    }
+
+    for w in 2..=k {
+        if dom[w] != lt.semi[w] {
+            dom[w] = dom[dom[w] as usize];
+        }
+    }
+    dom[1] = 0;
+    dom
 }
 
 fn build_dom_tree_csr(
     n: usize,
-    rpo: &[NodeId],
-    idom_rpo: &[u32],
+    vertex: &[NodeId],
+    idom_dfn: &[u32],
 ) -> (Vec<Option<NodeId>>, Vec<u32>, Vec<NodeId>) {
     let mut idom = vec![None; n];
     let mut dom_offsets = vec![0u32; n + 1];
-    for b_rpo in 1..rpo.len() {
-        let b = rpo[b_rpo];
-        let p_rpo = idom_rpo[b_rpo];
-        if p_rpo != UNREACHABLE {
-            let parent = rpo[p_rpo as usize];
+    for w in 2..vertex.len() {
+        let b = vertex[w];
+        let p_dfn = idom_dfn[w];
+        if p_dfn != 0 {
+            let parent = vertex[p_dfn as usize];
             idom[b.index()] = Some(parent);
             dom_offsets[parent.index() + 1] = dom_offsets[parent.index() + 1].saturating_add(1);
         }
@@ -223,7 +373,7 @@ fn build_dom_tree_csr(
     }
     let mut dom_children = vec![NodeId(0); dom_offsets[n] as usize];
     let mut cursor = dom_offsets[..n].to_vec();
-    for &b in rpo.iter().skip(1) {
+    for &b in vertex.iter().skip(2) {
         if let Some(parent) = idom[b.index()] {
             let slot = cursor[parent.index()] as usize;
             cursor[parent.index()] += 1;
@@ -231,46 +381,6 @@ fn build_dom_tree_csr(
         }
     }
     (idom, dom_offsets, dom_children)
-}
-
-fn compute_rpo(g: &DiGraph, entry: NodeId) -> Vec<NodeId> {
-    let n = g.node_count();
-    let mut visited = vec![false; n];
-    let mut postorder = Vec::new();
-    let mut stack: Vec<(NodeId, usize)> = vec![(entry, 0)];
-    visited[entry.index()] = true;
-
-    while let Some((u, edge_idx)) = stack.last_mut() {
-        let u_val = *u;
-        let succs = g.successors(u_val);
-        if *edge_idx < succs.len() {
-            let v = succs[*edge_idx];
-            *edge_idx += 1;
-            if !visited[v.index()] {
-                visited[v.index()] = true;
-                stack.push((v, 0));
-            }
-        } else {
-            postorder.push(u_val);
-            stack.pop();
-        }
-    }
-
-    postorder.reverse();
-    postorder
-}
-
-#[inline]
-fn intersect_rpo(idom_rpo: &[u32], mut f1: u32, mut f2: u32) -> u32 {
-    while f1 != f2 {
-        while f1 > f2 {
-            f1 = idom_rpo[f1 as usize];
-        }
-        while f2 > f1 {
-            f2 = idom_rpo[f2 as usize];
-        }
-    }
-    f1
 }
 
 fn compute_euler_tour(

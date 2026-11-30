@@ -133,4 +133,66 @@ fn zed_diag_scaling_suite() {
     )
     .expect("diag_render_json_batch must scale within < 10.5x");
     assert_preferred_alloc(&json_report);
+
+    // 5. Long-line bounded window elision (`S1-13`): `n` diagnostics on a 32 KiB
+    //    minified line render in strictly O(n) work & bytes instead of O(L * n).
+    let long_line_report = check_scaling_allocating(
+        "diag_render_long_line_windowed",
+        256,
+        3,
+        |n| {
+            let mut src = String::with_capacity(32_768 + 64);
+            src.push_str(&"x".repeat(128));
+            src.push_str("bad_tok");
+            src.push_str(&"y".repeat(32_512));
+            src.push('\n');
+            let mut map = SourceMap::new();
+            let file = map.add_file("minified.zed", src).unwrap();
+            let sp = Span::new(file, BytePos(128), BytePos(135));
+            let docs: Vec<DiagDoc> = (0..n)
+                .map(|i| DiagDoc::error("E_LONG", sp, format!("err {i}")))
+                .collect();
+            (map, docs)
+        },
+        |(sources, docs)| {
+            let rendered = render_plain_batch(docs, sources);
+            // Output stays bounded (< 320 bytes/diag, vs 32 KiB/diag without windowing).
+            assert!(rendered.len() < docs.len() * 320);
+            rendered.len()
+        },
+    )
+    .expect("diag_render_long_line_windowed must scale within < 10.5x");
+    assert_preferred_alloc(&long_line_report);
+
+    // 6. Sweep-line multi-label single-doc rendering (`S1-25`): `n` labels across
+    //    `n` distinct lines in one DiagDoc scales O(n log n) instead of O(n^2).
+    let sweep_report = check_scaling_allocating(
+        "diag_render_many_labels_sweep",
+        128,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 20);
+            let mut spans = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = src.len() as u32;
+                let _ = writeln!(src, "let v{i:04} = {i};");
+                spans.push((s, s + 9));
+            }
+            let mut map = SourceMap::new();
+            let file = map.add_file("many_labels.zed", src).unwrap();
+            let first = Span::new(file, BytePos(spans[0].0), BytePos(spans[0].1));
+            let mut doc = DiagDoc::error("E_MANY", first, "many labels");
+            for &(s, e) in spans.iter().skip(1) {
+                doc = doc.with_secondary_label(Span::new(file, BytePos(s), BytePos(e)), "ref");
+            }
+            (map, doc)
+        },
+        |(sources, doc)| {
+            let rendered = zed_diag::render_plain(doc, sources);
+            assert!(!rendered.is_empty());
+            rendered.len()
+        },
+    )
+    .expect("diag_render_many_labels_sweep must scale within < 10.5x");
+    assert_preferred_alloc(&sweep_report);
 }

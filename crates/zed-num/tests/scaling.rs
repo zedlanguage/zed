@@ -1,5 +1,10 @@
 //! Strict `O(n log n)` 1x-vs-8x scaling benchmarks for `zed-num` using
 //! `zed_benchkit` (retired instructions / wall time AND allocated heap bytes).
+//!
+//! Rule 4 bit-width note: these scaling suites vary element count `n -> 8n`
+//! while holding integer bit widths bounded (inline `i64` or fixed 80-128 bit
+//! `BigInt`), isolating algorithmic complexity in `n` from multi-word
+//! multiplication complexity `M(b)` in `num-bigint`.
 
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -270,14 +275,57 @@ fn zed_num_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&crt_grow_report);
 
+    // 6. Wide (> 2^53) and 96-bit Rat sorting with deliberate equal-key tie runs
+    //    (exercises `trunc_f32_total_key`, `scaled_ratio_top25`, and exact `Rat::cmp`
+    //    tie-bucket refinement across both `BigInt` and wide `i64` paths, S1-15).
+    let rat_wide_report = check_scaling_allocating(
+        "rat_wide_sort_and_ties",
+        1_024,
+        3,
+        |n| {
+            let big = Int::from(1u128 << 96);
+            let mut seed = 0x7777_1234_5678_9abcu64;
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                if (i & 1) == 0 {
+                    // Equal-key tie runs of 4 wide 96-bit rationals per integer bucket
+                    // (`(bucket + 1) - 1 / (2^96 + off)` all share one truncated f32 key).
+                    let bucket = Int::from(((i / 8) as i64) + 1);
+                    let off = ((lcg(&mut seed) & 0xffff) as i64) + 1;
+                    let den = big.add(&Int::from(off));
+                    let num = bucket.mul(&den).sub(&Int::one());
+                    vals.push(Rat::new(num, den).unwrap());
+                } else {
+                    // Wide > 2^53 `(Small, Small)` rationals spanning negative/positive values.
+                    let sign = if (i & 2) == 0 { 1i64 } else { -1i64 };
+                    let num =
+                        Int::from(sign * ((1i64 << 55) + ((lcg(&mut seed) & 0x00ff_ffff) as i64)));
+                    let den = Int::from((1i64 << 54) + ((lcg(&mut seed) & 0x00ff_ffff) as i64) + 1);
+                    vals.push(Rat::new(num, den).unwrap());
+                }
+            }
+            vals
+        },
+        |input| {
+            let mut rats = input.to_vec();
+            Rat::sort_slice(&mut rats);
+            rats
+        },
+    )
+    .unwrap();
+    assert_scaling(&rat_wide_report);
+
     eprintln!(
-        "SCALING SUMMARY:\n  int_arith_and_hash:      work={:.2}x ({:?}) bytes={:.2}x\n  rat_reduce_and_sort:     work={:.2}x ({:?}) bytes={:.2}x\n  canon_f64_sort:          work={:.2}x ({:?}) bytes={:.2}x\n  gcd_and_crt_batch:       work={:.2}x ({:?}) bytes={:.2}x\n  crt_many_growing_moduli: work={:.2}x ({:?}) bytes={:.2}x",
+        "SCALING SUMMARY:\n  int_arith_and_hash:      work={:.2}x ({:?}) bytes={:.2}x\n  rat_reduce_and_sort:     work={:.2}x ({:?}) bytes={:.2}x\n  rat_wide_sort_and_ties:  work={:.2}x ({:?}) bytes={:.2}x\n  canon_f64_sort:          work={:.2}x ({:?}) bytes={:.2}x\n  gcd_and_crt_batch:       work={:.2}x ({:?}) bytes={:.2}x\n  crt_many_growing_moduli: work={:.2}x ({:?}) bytes={:.2}x",
         int_report.work_ratio,
         int_report.metric,
         int_report.bytes_ratio.unwrap_or(0.0),
         rat_report.work_ratio,
         rat_report.metric,
         rat_report.bytes_ratio.unwrap_or(0.0),
+        rat_wide_report.work_ratio,
+        rat_wide_report.metric,
+        rat_wide_report.bytes_ratio.unwrap_or(0.0),
         f64_report.work_ratio,
         f64_report.metric,
         f64_report.bytes_ratio.unwrap_or(0.0),
