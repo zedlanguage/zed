@@ -101,18 +101,32 @@ pub enum TypeNode {
         /// Return type (covariant).
         ret: TypeId,
     },
-    /// Indexed array type `[T]`.
-    Array(TypeId),
+    /// Indexed array / persistent vector type `[T]` with optional non-negative length refinement.
+    Array {
+        /// Element type (covariant).
+        elem: TypeId,
+        /// Optional non-negative length domain (`None` means unconstrained `int[0..]`).
+        len: Option<IntDomain>,
+    },
     /// Self-map set type `Set(T)`.
     Set(TypeId),
-    /// Morphism / map type `K -> V` (exact) or `K ->? V` (partial).
+    /// Two-bound morphism / map type `(guarantee .. permission) -> val`.
     Morphism {
-        /// Key domain type.
-        key: TypeId,
-        /// Value codomain type.
+        /// Keys statically guaranteed present (`L`, contravariant).
+        guarantee: TypeId,
+        /// Keys statically permitted present (`U`, covariant).
+        permission: TypeId,
+        /// Value codomain (`V`, covariant).
         val: TypeId,
-        /// Whether keys may be absent (`->?`).
-        partial: bool,
+        /// Whether domain cardinality is statically guaranteed finite (`Map(K, V)`).
+        finite: bool,
+    },
+    /// Ordered interval range type `Range(T)` (finite or unbounded open `a..`).
+    Range {
+        /// Element domain type (covariant).
+        elem: TypeId,
+        /// Whether this range is statically guaranteed finite (`a..=b`, `a..<b`).
+        finite: bool,
     },
     /// Canonical set-theoretic union `A | B | ...` (sorted deduplicated `TypeId`s).
     Union(Box<[TypeId]>),
@@ -421,21 +435,6 @@ impl TypeArena {
     pub fn func(&mut self, params: impl IntoIterator<Item = TypeId>, ret: TypeId) -> TypeId {
         let params: Box<[TypeId]> = params.into_iter().collect();
         self.intern_raw(TypeNode::Fn { params, ret })
-    }
-
-    /// Interns an array type `[elem]`.
-    pub fn array(&mut self, elem: TypeId) -> TypeId {
-        self.intern_raw(TypeNode::Array(elem))
-    }
-
-    /// Interns a set type `Set(elem)`.
-    pub fn set(&mut self, elem: TypeId) -> TypeId {
-        self.intern_raw(TypeNode::Set(elem))
-    }
-
-    /// Interns a morphism type `key -> val` (or `key ->? val` when `partial`).
-    pub fn morphism(&mut self, key: TypeId, val: TypeId, partial: bool) -> TypeId {
-        self.intern_raw(TypeNode::Morphism { key, val, partial })
     }
 
     /// Interns canonical complement `!inner` (`!never = any`, `!any = never`, `!!T = T`).

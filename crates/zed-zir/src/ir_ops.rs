@@ -135,6 +135,71 @@ pub enum PrimOp {
     RecordGet(SymId),
     /// Functional structural record update `(record, new_value) -> updated_record`.
     RecordWith(SymId),
+    /// Persistent array append `(array, elem) -> array`.
+    ArrayPush,
+    /// Persistent array pop `(array) -> (array, elem) | #empty`.
+    ArrayPop,
+    /// Persistent array element update `(array, index, value) -> array | #outOfBounds`.
+    ArraySet,
+    /// Persistent array concatenation `(lhs, rhs) -> array`.
+    ArrayConcat,
+    /// Persistent map construction from alternating `(k0, v0, ...)` inputs.
+    MapMake,
+    /// Persistent map lookup `(map, key) -> value | #notFound`.
+    MapGet,
+    /// Persistent map insertion/update `(map, key, value) -> map`.
+    MapSet,
+    /// Persistent map deletion `(map, key) -> map`.
+    MapRemove,
+    /// Persistent map entry count `(map) -> int`.
+    MapLen,
+    /// Persistent map key membership test `(map, key) -> bool`.
+    MapContains,
+    /// Persistent map key array extraction `(map) -> [K]`.
+    MapKeys,
+    /// Persistent map value array extraction `(map) -> [V]`.
+    MapValues,
+    /// Persistent set construction from `0..` elements.
+    SetMake,
+    /// Persistent set insertion `(set, elem) -> set`.
+    SetInsert,
+    /// Persistent set deletion `(set, elem) -> set`.
+    SetRemove,
+    /// Persistent set membership test `(set, elem) -> bool`.
+    SetContains,
+    /// Persistent set cardinality `(set) -> int`.
+    SetLen,
+    /// Persistent set union `(lhs, rhs) -> set`.
+    SetUnion,
+    /// Persistent set intersection `(lhs, rhs) -> set`.
+    SetInter,
+    /// Persistent set difference `(lhs, rhs) -> set`.
+    SetDiff,
+    /// Byte-sequence construction from `0..` byte integer inputs.
+    BytesMake,
+    /// Byte-sequence length `(bytes) -> int`.
+    BytesLen,
+    /// Byte-sequence indexing `(bytes, index) -> int[0..=255] | #outOfBounds`.
+    BytesGet,
+    /// Zero-copy byte slice `(bytes, start, end) -> Bytes`.
+    BytesSlice,
+    /// Byte-sequence concatenation `(lhs, rhs) -> Bytes`.
+    BytesConcat,
+    /// Finite integer range construction `(start, end) -> Range(int)`.
+    RangeMake {
+        /// `true` for inclusive (`start..=end`), `false` for exclusive (`start..<end`).
+        inclusive: bool,
+    },
+    /// Open-ended integer range construction `(start) -> Range(int)`.
+    RangeMakeOpen,
+    /// Finite range cardinality `(range) -> int`.
+    RangeLen,
+    /// Range lookup `(range, key) -> int | #outOfBounds`.
+    RangeGet,
+    /// Range membership test `(range, val) -> bool`.
+    RangeContains,
+    /// Range sub-slice `(range, start, end) -> Range(int)`.
+    RangeSlice,
 }
 
 impl PrimOp {
@@ -148,6 +213,14 @@ impl PrimOp {
             | Self::BitNot
             | Self::TupleGet(_)
             | Self::ArrayLen
+            | Self::ArrayPop
+            | Self::MapLen
+            | Self::MapKeys
+            | Self::MapValues
+            | Self::SetLen
+            | Self::BytesLen
+            | Self::RangeMakeOpen
+            | Self::RangeLen
             | Self::AtomTag
             | Self::AtomPayload
             | Self::AtomIs(_)
@@ -174,9 +247,34 @@ impl PrimOp {
             | Self::Shl
             | Self::Shr
             | Self::ArrayGet
+            | Self::ArrayPush
+            | Self::ArrayConcat
+            | Self::MapGet
+            | Self::MapRemove
+            | Self::MapContains
+            | Self::SetInsert
+            | Self::SetRemove
+            | Self::SetContains
+            | Self::SetUnion
+            | Self::SetInter
+            | Self::SetDiff
+            | Self::BytesGet
+            | Self::BytesConcat
+            | Self::RangeMake { .. }
+            | Self::RangeGet
+            | Self::RangeContains
             | Self::RecordWith(_) => PrimArity::Exact(2),
-            Self::ArraySlice => PrimArity::Exact(3),
-            Self::TupleMake | Self::ArrayMake | Self::RecordMake => PrimArity::AtLeast(0),
+            Self::ArraySlice
+            | Self::ArraySet
+            | Self::MapSet
+            | Self::BytesSlice
+            | Self::RangeSlice => PrimArity::Exact(3),
+            Self::TupleMake
+            | Self::ArrayMake
+            | Self::RecordMake
+            | Self::MapMake
+            | Self::SetMake
+            | Self::BytesMake => PrimArity::AtLeast(0),
             Self::AtomWrap(_) => PrimArity::AtLeast(1),
         }
     }

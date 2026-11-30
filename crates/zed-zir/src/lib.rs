@@ -41,6 +41,7 @@ pub mod ir;
 mod ir_ops;
 /// Human-readable pretty-printer, summary formatter, and round-trip parser facade.
 pub mod pretty;
+mod prim_meta;
 mod rc_alias;
 /// Interprocedural and intra-region Perceus borrow inference (`O(V + E)`).
 pub mod rc_borrow;

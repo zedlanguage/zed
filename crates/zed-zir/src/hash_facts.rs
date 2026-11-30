@@ -88,8 +88,13 @@ pub(crate) fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
                     stack.push(elem);
                 }
             }
-            ZirType::Array(elem) => {
-                h.write_tag(12);
+            ZirType::Array(elem) | ZirType::Set(elem) | ZirType::Range(elem) => {
+                let tag = match ty {
+                    ZirType::Array(_) => 12,
+                    ZirType::Set(_) => 17,
+                    _ => 18,
+                };
+                h.write_tag(tag);
                 stack.push(elem);
             }
             ZirType::Function { params, results } => {
@@ -124,6 +129,11 @@ pub(crate) fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
                 for (_, fty) in ordered.into_iter().rev() {
                     stack.push(fty);
                 }
+            }
+            ZirType::Map(k, v) => {
+                h.write_tag(16);
+                stack.push(v);
+                stack.push(k);
             }
         }
     }
@@ -421,52 +431,24 @@ fn hash_port_op(h: &mut Hasher, op: PortOp) {
 }
 
 fn hash_prim_op(h: &mut Hasher, op: PrimOp, interner: &Interner) {
+    if let Some((tag, _)) = crate::prim_meta::prim_simple_meta(op) {
+        h.write_tag(tag);
+        return;
+    }
     match op {
-        PrimOp::Add => h.write_tag(0),
-        PrimOp::Sub => h.write_tag(1),
-        PrimOp::Mul => h.write_tag(2),
-        PrimOp::Div => h.write_tag(3),
-        PrimOp::Mod => h.write_tag(4),
-        PrimOp::Neg => h.write_tag(5),
-        PrimOp::Abs => h.write_tag(6),
-        PrimOp::Pow => h.write_tag(7),
-        PrimOp::Eq => h.write_tag(8),
-        PrimOp::Ne => h.write_tag(9),
-        PrimOp::Lt => h.write_tag(10),
-        PrimOp::Le => h.write_tag(11),
-        PrimOp::Gt => h.write_tag(12),
-        PrimOp::Ge => h.write_tag(13),
-        PrimOp::And => h.write_tag(14),
-        PrimOp::Or => h.write_tag(15),
-        PrimOp::Not => h.write_tag(16),
-        PrimOp::Xor => h.write_tag(17),
-        PrimOp::BitAnd => h.write_tag(18),
-        PrimOp::BitOr => h.write_tag(19),
-        PrimOp::BitXor => h.write_tag(20),
-        PrimOp::BitNot => h.write_tag(21),
-        PrimOp::Shl => h.write_tag(22),
-        PrimOp::Shr => h.write_tag(23),
-        PrimOp::TupleMake => h.write_tag(24),
         PrimOp::TupleGet(idx) => h.write_variant(25, |h| h.write_u32(idx)),
-        PrimOp::ArrayMake => h.write_tag(26),
-        PrimOp::ArrayGet => h.write_tag(27),
-        PrimOp::ArrayLen => h.write_tag(28),
-        PrimOp::ArraySlice => h.write_tag(29),
         PrimOp::AtomWrap(sym) => {
             h.write_variant(30, |h| h.write_str(interner.resolve_or_empty(sym)));
         }
-        PrimOp::AtomTag => h.write_tag(31),
-        PrimOp::AtomPayload => h.write_tag(32),
         PrimOp::AtomIs(sym) => {
             h.write_variant(33, |h| h.write_str(interner.resolve_or_empty(sym)));
         }
-        PrimOp::RecordMake => h.write_tag(34),
         PrimOp::RecordGet(sym) => {
             h.write_variant(35, |h| h.write_str(interner.resolve_or_empty(sym)));
         }
         PrimOp::RecordWith(sym) => {
             h.write_variant(36, |h| h.write_str(interner.resolve_or_empty(sym)));
         }
-        PrimOp::IsAnyAtom => h.write_tag(37),
+        _ => {}
     }
 }

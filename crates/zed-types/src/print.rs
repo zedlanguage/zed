@@ -13,10 +13,12 @@ use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::Carrier;
+use crate::coll_rules::is_finite_type;
 use crate::float_domain::FloatDomain;
 use crate::int_set::cmp_int_domain;
 use crate::print_doc::{
-    PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_NOT, PREC_UNION, finish_record_doc,
+    MorphPrintKind, PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_NOT, PREC_UNION,
+    finish_array_doc, finish_morphism_doc, finish_range_doc, finish_record_doc,
     format_float_domain, format_int_domain, node_sort_rank, sorted_record_fields_for_print,
     wrap_if,
 };
@@ -91,9 +93,10 @@ enum BuildStep {
         param_count: usize,
         single_tuple: bool,
     },
-    FinishArray,
+    FinishArray(Option<IntDomain>),
     FinishSet,
-    FinishMorphism(bool),
+    FinishRange(bool),
+    FinishMorphism(MorphPrintKind),
     FinishUnion(TypeId),
     FinishInter(TypeId),
     FinishNeg,
@@ -117,9 +120,10 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
                 param_count,
                 single_tuple,
             } => finish_fn(param_count, single_tuple, &mut out),
-            BuildStep::FinishArray => finish_unary("[", "]", &mut out),
+            BuildStep::FinishArray(len) => finish_array_doc(len.as_ref(), &mut out),
             BuildStep::FinishSet => finish_unary("Set(", ")", &mut out),
-            BuildStep::FinishMorphism(partial) => finish_morphism(partial, &mut out),
+            BuildStep::FinishRange(exp_fin) => finish_range_doc(exp_fin, &mut out),
+            BuildStep::FinishMorphism(kind) => finish_morphism_doc(kind, &mut out),
             BuildStep::FinishUnion(parent) => {
                 if let Some(TypeNode::Union(ids)) = arena.get(parent) {
                     finish_assoc_op(arena, interner, ids, " | ", PREC_UNION, &mut out);
@@ -222,17 +226,6 @@ fn finish_unary(open: &'static str, close: &'static str, out: &mut Vec<(TyDoc, u
     ));
 }
 
-fn finish_morphism(partial: bool, out: &mut Vec<(TyDoc, u8)>) {
-    let (val_doc, _) = pop_doc(out);
-    let (key_doc, key_prec) = pop_doc(out);
-    let key_wrapped = wrap_if(key_doc, key_prec <= PREC_ARROW);
-    let arrow = if partial { " ->? " } else { " -> " };
-    out.push((
-        TyDoc::Seq(vec![key_wrapped, TyDoc::Text(arrow.to_owned()), val_doc]),
-        PREC_ARROW,
-    ));
-}
-
 fn enter_node(
     arena: &TypeArena,
     interner: &Interner,
@@ -331,18 +324,46 @@ fn enter_container_or_bool_node(
     work: &mut Vec<BuildStep>,
 ) {
     match node {
-        TypeNode::Array(elem) => {
-            work.push(BuildStep::FinishArray);
+        TypeNode::Array { elem, len } => {
+            work.push(BuildStep::FinishArray(len.clone()));
             work.push(BuildStep::Enter(*elem));
         }
         TypeNode::Set(elem) => {
             work.push(BuildStep::FinishSet);
             work.push(BuildStep::Enter(*elem));
         }
-        TypeNode::Morphism { key, val, partial } => {
-            work.push(BuildStep::FinishMorphism(*partial));
-            work.push(BuildStep::Enter(*val));
-            work.push(BuildStep::Enter(*key));
+        TypeNode::Range { elem, finite } => {
+            let explicit_finite = *finite && !is_finite_type(arena, *elem);
+            work.push(BuildStep::FinishRange(explicit_finite));
+            work.push(BuildStep::Enter(*elem));
+        }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            finite,
+        } => {
+            if *guarantee == arena.never {
+                let kind = if *finite {
+                    MorphPrintKind::Map
+                } else {
+                    MorphPrintKind::Partial
+                };
+                work.push(BuildStep::FinishMorphism(kind));
+                work.push(BuildStep::Enter(*val));
+                work.push(BuildStep::Enter(*permission));
+            } else if *guarantee == *permission && !*finite {
+                work.push(BuildStep::FinishMorphism(MorphPrintKind::Exact));
+                work.push(BuildStep::Enter(*val));
+                work.push(BuildStep::Enter(*guarantee));
+            } else {
+                work.push(BuildStep::FinishMorphism(MorphPrintKind::TwoBound {
+                    finite: *finite,
+                }));
+                work.push(BuildStep::Enter(*val));
+                work.push(BuildStep::Enter(*permission));
+                work.push(BuildStep::Enter(*guarantee));
+            }
         }
         TypeNode::Union(items) => {
             work.push(BuildStep::FinishUnion(id));
@@ -409,7 +430,7 @@ fn make_sort_key<'a>(
             SortKey::Text(rendered)
         }
     };
-    (rank.min(25), key)
+    (rank.min(26), key)
 }
 
 fn doc_text<'a>(doc: &'a TyDoc, rendered: &'a Option<String>) -> &'a str {
@@ -445,7 +466,7 @@ fn finish_assoc_op(
     out: &mut Vec<(TyDoc, u8)>,
 ) {
     let start = out.len().saturating_sub(ids.len());
-    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 26] = std::array::from_fn(|_| Vec::new());
+    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 27] = std::array::from_fn(|_| Vec::new());
     for (&id, (doc, prec)) in ids.iter().zip(out.drain(start..)) {
         let need_paren = prec < op_prec || prec == PREC_DIFF;
         let wrapped = wrap_if(doc, need_paren);

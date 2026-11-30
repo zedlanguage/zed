@@ -83,7 +83,38 @@ pub(crate) fn resolve_call_with_source(
         return check_struct_ctor_call(env, inputs, site.call_id, struct_def, args, site.span);
     }
 
+    if let Some(ce) = site.callee_expr
+        && let Some(Expr::Name(sym)) = inputs.ast.expr(ce)
+        && let Some(cname) = inputs.interner.resolve(*sym)
+        && crate::coll_ops::is_builtin_coll_ctor_name(cname)
+        && is_prelude_or_unresolved(inputs.resolved, ce)
+    {
+        let cspan = inputs.ast.expr_span(ce).unwrap_or(site.span);
+        return crate::coll_ops::check_coll_ctor(
+            env,
+            inputs.interner,
+            site.call_id,
+            cspan,
+            cname,
+            args,
+            site.span,
+        );
+    }
+
     if let Some(ty) = try_resolve_direct_call(env, inputs, site, args) {
+        return ty;
+    }
+
+    if site.callee_expr.is_none()
+        && let Some(ty) = crate::coll_methods::try_check_coll_method(
+            env,
+            inputs.interner,
+            site.call_id,
+            site.callee_name,
+            args,
+            site.span,
+        )
+    {
         return ty;
     }
 
@@ -100,6 +131,42 @@ pub(crate) fn resolve_call_with_source(
     env.arena.never
 }
 
+fn is_prelude_or_unresolved(resolved: &ResolvedUnit, expr_id: ExprId) -> bool {
+    match resolved.expr_resolution(expr_id) {
+        None | Some(Resolution::Error) => true,
+        Some(Resolution::Single(def_id)) => resolved
+            .def(*def_id)
+            .is_some_and(|d| matches!(d.kind, zed_resolve::DefKind::Prelude { .. })),
+        _ => false,
+    }
+}
+
+fn is_prelude_len_def(env: &TypeEnv, interner: &Interner, def_id: DefId) -> bool {
+    env.fn_sigs
+        .get(&def_id)
+        .is_some_and(|s| s.is_prelude && interner.resolve(s.name) == Some("len"))
+}
+
+fn try_prelude_len_shortcut(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    def_id: DefId,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    if is_prelude_len_def(env, inputs.interner, def_id) && args.len() == 1 {
+        crate::coll_methods::try_check_prelude_len(
+            env,
+            inputs.interner,
+            site.call_id,
+            args[0].ty,
+            site.span,
+        )
+    } else {
+        None
+    }
+}
+
 fn try_resolve_direct_call(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -108,6 +175,9 @@ fn try_resolve_direct_call(
 ) -> Option<TypeId> {
     match inputs.resolved.expr_resolution(site.call_id) {
         Some(Resolution::Single(def_id)) if env.fn_sigs.contains_key(def_id) => {
+            if let Some(ty) = try_prelude_len_shortcut(env, inputs, site, *def_id, args) {
+                return Some(ty);
+            }
             return Some(resolve_overload_set(
                 env,
                 inputs.interner,
@@ -134,6 +204,11 @@ fn try_resolve_direct_call(
             }
         }
         Some(Resolution::Ufcs { candidates, .. }) if !candidates.is_empty() => {
+            if candidates.len() == 1
+                && let Some(ty) = try_prelude_len_shortcut(env, inputs, site, candidates[0], args)
+            {
+                return Some(ty);
+            }
             return Some(resolve_overload_set(
                 env,
                 inputs.interner,

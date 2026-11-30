@@ -147,7 +147,11 @@ fn collect_type_syms(root: &ZirType, syms: &mut SymEncoder) {
                     stack.push(fty);
                 }
             }
-            ZirType::Array(elem) => stack.push(elem),
+            ZirType::Array(elem) | ZirType::Set(elem) | ZirType::Range(elem) => stack.push(elem),
+            ZirType::Map(k, v) => {
+                stack.push(v);
+                stack.push(k);
+            }
             ZirType::Function { params, results } => {
                 for r in results.iter().rev() {
                     stack.push(r);
@@ -369,6 +373,19 @@ fn write_type(out: &mut Vec<u8>, root: &ZirType, syms: &SymEncoder) {
                 for (_, fty) in fields.iter().rev() {
                     stack.push(fty);
                 }
+            }
+            ZirType::Map(k, v) => {
+                out.push(16);
+                stack.push(v);
+                stack.push(k);
+            }
+            ZirType::Set(elem) => {
+                out.push(17);
+                stack.push(elem);
+            }
+            ZirType::Range(elem) => {
+                out.push(18);
+                stack.push(elem);
             }
         }
     }

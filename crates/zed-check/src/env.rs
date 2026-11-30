@@ -2,7 +2,7 @@
 //! metadata, failure-atom provenance, and immutable [`TypedUnit`] output.
 
 use zed_diag::{DiagBag, DiagDoc};
-use zed_domains::{IntDomain, Interval, ScalarDomain};
+use zed_domains::{Interval, ScalarDomain};
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
@@ -10,9 +10,11 @@ use zed_num::Int;
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
-use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
+use zed_types::{TypeArena, TypeId};
 
+use crate::coll_ops::CollectionOp;
 use crate::match_sound::PatGuardPlan;
+pub use crate::ops_num::type_to_scalar_domain;
 
 use crate::record::StructInfo;
 use crate::record_ctor::CtorAtomBubble;
@@ -74,6 +76,10 @@ pub struct TypedUnit {
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
     /// Per-pattern runtime guard and field-ordering plans shared by ZIR and kernel lowering.
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
+    /// Resolved built-in collection operations keyed by expression id.
+    pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
+    /// Source spans of built-in collection types/constructors/methods accepted by `zed-check`.
+    pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
@@ -83,6 +89,12 @@ impl TypedUnit {
     #[must_use]
     pub fn struct_info(&self, def: DefId) -> Option<&StructInfo> {
         self.structs.get(&def)
+    }
+
+    /// Returns the resolved built-in [`CollectionOp`] for expression `eid`, if any.
+    #[must_use]
+    pub(crate) fn coll_op(&self, eid: ExprId) -> Option<CollectionOp> {
+        self.coll_ops.get(&eid).copied()
     }
 
     /// Returns the runtime guard/field-ordering plan for match pattern `pid`, if any.
@@ -158,6 +170,10 @@ pub struct TypeEnv {
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
     /// Per-pattern runtime guard and field-ordering plans.
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
+    /// Resolved built-in collection operations keyed by expression id.
+    pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
+    /// Source spans of built-in collection types/constructors/methods accepted by `zed-check`.
+    pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
     /// AST type-alias definitions (`DefId -> AstTypeId`) for lazy alias expansion.
@@ -180,6 +196,14 @@ pub struct TypeEnv {
     pub out_of_bounds_sym: SymId,
     /// Pre-interned `#outOfBounds` atom type.
     pub out_of_bounds_ty: TypeId,
+    /// Pre-interned `#notFound` symbol.
+    pub not_found_sym: SymId,
+    /// Pre-interned `#notFound` atom type.
+    pub not_found_ty: TypeId,
+    /// Pre-interned `#empty` symbol.
+    pub empty_sym: SymId,
+    /// Pre-interned `#empty` atom type.
+    pub empty_ty: TypeId,
     /// True when the active narrowed branch is statically unreachable.
     pub unreachable: bool,
     /// Collected structured diagnostics (stored as flat `Vec` for `O(1)` tx truncation).
@@ -198,6 +222,10 @@ impl TypeEnv {
         let div_by_zero_ty = arena.atom(div_by_zero_sym);
         let out_of_bounds_sym = interner.intern("outOfBounds");
         let out_of_bounds_ty = arena.atom(out_of_bounds_sym);
+        let not_found_sym = interner.intern("notFound");
+        let not_found_ty = arena.atom(not_found_sym);
+        let empty_sym = interner.intern("empty");
+        let empty_ty = arena.atom(empty_sym);
 
         let mut env = Self {
             arena,
@@ -215,6 +243,8 @@ impl TypeEnv {
             struct_defs: FastHashMap::default(),
             ctor_arg_bubbles: FastHashMap::default(),
             pat_guard_plans: FastHashMap::default(),
+            coll_ops: FastHashMap::default(),
+            resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),
@@ -226,6 +256,10 @@ impl TypeEnv {
             div_by_zero_ty,
             out_of_bounds_sym,
             out_of_bounds_ty,
+            not_found_sym,
+            not_found_ty,
+            empty_sym,
+            empty_ty,
             unreachable: false,
             diags: Vec::new(),
             tx: TrialTx::new(),
@@ -251,18 +285,18 @@ impl TypeEnv {
     }
 
     fn seed_prelude_func(&mut self, def_id: DefId, sym: SymId, name: &str, span: Span) {
-        let int_ty = self.arena.int_ty;
-        let f64_ty = self.arena.f64_ty;
-        let f32_ty = self.arena.f32_ty;
-        let str_ty = self.arena.str_ty;
-        let any_ty = self.arena.any;
-        let unit_ty = self.arena.unit;
-        let non_neg_int = self.arena.int_interval(Interval::at_least(Int::zero()));
-        let num_ty = self
-            .arena
-            .union([int_ty, self.arena.rat_ty, f64_ty, f32_ty]);
-        let arr_any = self.arena.array(any_ty);
-        let len_arg = self.arena.union([arr_any, str_ty, self.arena.bytes_ty]);
+        let a = &mut self.arena;
+        let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
+            (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
+        let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
+        let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
+        let (arr_any, set_any, map_any, rng_any) = (
+            a.array(any_ty),
+            a.set(any_ty),
+            a.map(any_ty, any_ty),
+            a.range(any_ty),
+        );
+        let len_arg = a.union([arr_any, set_any, map_any, rng_any, str_ty, a.bytes_ty]);
 
         let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
             "abs" => (vec![int_ty], non_neg_int),
@@ -357,22 +391,16 @@ impl TypeEnv {
 
     /// Rolls back every table edit and diagnostic emitted since `mark`.
     pub fn rollback_tx(&mut self, mark: TxMark) {
-        let mut tables = TxTables {
-            def_types: &mut self.def_types,
-            narrowed: &mut self.narrowed,
-            domains: &mut self.domains,
-            expr_types: &mut self.expr_types,
-            selected_calls: &mut self.selected_calls,
-            scope_syms: &mut self.scope_syms,
-            unreachable: &mut self.unreachable,
-        };
-        let diag_len = self.tx.rollback(mark, &mut tables);
-        self.diags.truncate(diag_len);
+        self.run_tx_rollback(mark, true);
     }
 
     /// Reverts only branch-local narrowings since `mark` in `O(branch_edits)`,
     /// keeping `expr_types`, `selected_calls`, and `diags` produced in the branch.
     pub fn rollback_branch_narrowings(&mut self, mark: TxMark) {
+        self.run_tx_rollback(mark, false);
+    }
+
+    fn run_tx_rollback(&mut self, mark: TxMark, full: bool) {
         let mut tables = TxTables {
             def_types: &mut self.def_types,
             narrowed: &mut self.narrowed,
@@ -382,7 +410,12 @@ impl TypeEnv {
             scope_syms: &mut self.scope_syms,
             unreachable: &mut self.unreachable,
         };
-        self.tx.rollback_narrowings(mark, &mut tables);
+        if full {
+            let diag_len = self.tx.rollback(mark, &mut tables);
+            self.diags.truncate(diag_len);
+        } else {
+            self.tx.rollback_narrowings(mark, &mut tables);
+        }
     }
 
     /// Returns `true` when inside a speculative transaction.
@@ -456,41 +489,9 @@ impl TypeEnv {
             structs: self.struct_defs,
             ctor_arg_bubbles: self.ctor_arg_bubbles,
             pat_guard_plans: self.pat_guard_plans,
+            coll_ops: self.coll_ops,
+            resolved_builtin_spans: self.resolved_builtin_spans,
             diags: bag,
         }
-    }
-}
-
-/// Converts a semantic [`TypeId`] into its best sound [`ScalarDomain`] approximation
-/// for `zed-domains::preimage::narrow_guard`.
-#[must_use]
-pub fn type_to_scalar_domain(arena: &TypeArena, ty: TypeId) -> ScalarDomain {
-    match arena.get(ty) {
-        Some(TypeNode::Never) => ScalarDomain::Bottom,
-        Some(TypeNode::Int(dom)) => ScalarDomain::Int(dom.clone()),
-        Some(TypeNode::Float(fd)) => match fd {
-            FloatDomain::F64(iv) => ScalarDomain::Float64(*iv),
-            FloatDomain::F32(iv) => ScalarDomain::Float32(*iv),
-            FloatDomain::F16(iv) => ScalarDomain::Float16(*iv),
-            FloatDomain::Bf16(iv) => ScalarDomain::Bf16(*iv),
-        },
-        Some(TypeNode::Diff(lhs, _)) => type_to_scalar_domain(arena, *lhs),
-        Some(TypeNode::Inter(items)) => {
-            let mut acc: Option<IntDomain> = None;
-            for &item in items {
-                if let Some(TypeNode::Int(d)) = arena.get(item) {
-                    acc = Some(match acc {
-                        None => d.clone(),
-                        Some(prev) => prev
-                            .meet(d, zed_num::DEFAULT_CRT_MAX_BITS)
-                            .ok()
-                            .flatten()
-                            .unwrap_or(prev),
-                    });
-                }
-            }
-            acc.map_or(ScalarDomain::Top, ScalarDomain::Int)
-        }
-        _ => ScalarDomain::Top,
     }
 }

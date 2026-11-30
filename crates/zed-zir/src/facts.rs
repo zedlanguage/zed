@@ -82,6 +82,12 @@ pub enum ZirType {
     Record(Vec<(SymId, ZirType)>),
     /// Homogeneous array of elements.
     Array(Box<ZirType>),
+    /// Persistent map from keys to values (`Map(K, V)`).
+    Map(Box<ZirType>, Box<ZirType>),
+    /// Persistent set of unique elements (`Set(T)`).
+    Set(Box<ZirType>),
+    /// Lazy integer/ordered range (`Range(T)`).
+    Range(Box<ZirType>),
     /// Function/closure signature `(params) -> (results)`.
     Function {
         /// Parameter types.
@@ -396,6 +402,9 @@ impl ZirType {
                 | Self::Tuple(_)
                 | Self::Record(_)
                 | Self::Array(_)
+                | Self::Map(_, _)
+                | Self::Set(_)
+                | Self::Range(_)
                 | Self::Function { .. } => ValueRepr::HeapRc,
                 Self::Unknown | Self::Atom(None) => ValueRepr::Mixed,
                 Self::Union(arms) => {

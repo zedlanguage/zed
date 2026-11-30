@@ -168,12 +168,21 @@ impl<'a> BinReader<'a> {
     }
 }
 
+enum UnaryBinType {
+    Array,
+    Set,
+    Range,
+}
+
 enum BinTypeFrame {
     Tuple {
         remaining: usize,
         elems: Vec<ZirType>,
     },
-    Array,
+    Unary(UnaryBinType),
+    Map {
+        key: Option<ZirType>,
+    },
     Union {
         remaining: usize,
         alts: Vec<ZirType>,
@@ -197,76 +206,95 @@ pub(crate) fn read_type(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirType
 
     loop {
         if let Some(ty) = pending.take() {
-            match stack.pop() {
-                None => return Ok(ty),
-                Some(BinTypeFrame::Array) => {
-                    pending = Some(ZirType::Array(Box::new(ty)));
-                    continue;
-                }
-                Some(BinTypeFrame::Tuple {
-                    mut remaining,
-                    mut elems,
-                }) => {
-                    elems.push(ty);
-                    remaining -= 1;
-                    if remaining == 0 {
-                        pending = Some(ZirType::Tuple(elems));
-                    } else {
-                        stack.push(BinTypeFrame::Tuple { remaining, elems });
-                    }
-                    continue;
-                }
-                Some(BinTypeFrame::Union {
-                    mut remaining,
-                    mut alts,
-                }) => {
-                    alts.push(ty);
-                    remaining -= 1;
-                    if remaining == 0 {
-                        pending = Some(ZirType::Union(alts));
-                    } else {
-                        stack.push(BinTypeFrame::Union { remaining, alts });
-                    }
-                    continue;
-                }
-                Some(BinTypeFrame::Fn {
-                    mut rem_params,
-                    mut rem_results,
-                    mut params,
-                    mut results,
-                }) => {
-                    if rem_params > 0 {
-                        params.push(ty);
-                        rem_params -= 1;
-                    } else {
-                        results.push(ty);
-                        rem_results -= 1;
-                    }
-                    if rem_params == 0 && rem_results == 0 {
-                        pending = Some(ZirType::Function { params, results });
-                    } else {
-                        stack.push(BinTypeFrame::Fn {
-                            rem_params,
-                            rem_results,
-                            params,
-                            results,
-                        });
-                    }
-                    continue;
-                }
-                Some(BinTypeFrame::Record { names, mut fields }) => {
-                    let sym = names[fields.len()];
-                    fields.push((sym, ty));
-                    if fields.len() == names.len() {
-                        pending = Some(ZirType::Record(fields));
-                    } else {
-                        stack.push(BinTypeFrame::Record { names, fields });
-                    }
-                    continue;
-                }
+            let Some(frame) = stack.pop() else {
+                return Ok(ty);
+            };
+            if let Some(done) = step_type_frame(frame, ty, &mut stack) {
+                pending = Some(done);
             }
+            continue;
         }
         pending = read_one_type(r, syms, &mut stack, &mut pending_slots)?;
+    }
+}
+
+fn step_type_frame(
+    frame: BinTypeFrame,
+    ty: ZirType,
+    stack: &mut Vec<BinTypeFrame>,
+) -> Option<ZirType> {
+    match frame {
+        BinTypeFrame::Unary(kind) => Some(match kind {
+            UnaryBinType::Array => ZirType::Array(Box::new(ty)),
+            UnaryBinType::Set => ZirType::Set(Box::new(ty)),
+            UnaryBinType::Range => ZirType::Range(Box::new(ty)),
+        }),
+        BinTypeFrame::Map { key: None } => {
+            stack.push(BinTypeFrame::Map { key: Some(ty) });
+            None
+        }
+        BinTypeFrame::Map { key: Some(k) } => Some(ZirType::Map(Box::new(k), Box::new(ty))),
+        BinTypeFrame::Tuple {
+            mut remaining,
+            mut elems,
+        } => {
+            elems.push(ty);
+            remaining -= 1;
+            if remaining == 0 {
+                Some(ZirType::Tuple(elems))
+            } else {
+                stack.push(BinTypeFrame::Tuple { remaining, elems });
+                None
+            }
+        }
+        BinTypeFrame::Union {
+            mut remaining,
+            mut alts,
+        } => {
+            alts.push(ty);
+            remaining -= 1;
+            if remaining == 0 {
+                Some(ZirType::Union(alts))
+            } else {
+                stack.push(BinTypeFrame::Union { remaining, alts });
+                None
+            }
+        }
+        BinTypeFrame::Fn {
+            mut rem_params,
+            mut rem_results,
+            mut params,
+            mut results,
+        } => {
+            if rem_params > 0 {
+                params.push(ty);
+                rem_params -= 1;
+            } else {
+                results.push(ty);
+                rem_results -= 1;
+            }
+            if rem_params == 0 && rem_results == 0 {
+                Some(ZirType::Function { params, results })
+            } else {
+                stack.push(BinTypeFrame::Fn {
+                    rem_params,
+                    rem_results,
+                    params,
+                    results,
+                });
+                None
+            }
+        }
+        BinTypeFrame::Record { names, mut fields } => {
+            let sym = names[fields.len()];
+            fields.push((sym, ty));
+            if fields.len() == names.len() {
+                Some(ZirType::Record(fields))
+            } else {
+                stack.push(BinTypeFrame::Record { names, fields });
+                None
+            }
+        }
     }
 }
 
@@ -306,12 +334,27 @@ fn read_one_type(
         11 => read_seq_type_frame(r, offset, stack, pending_slots, false),
         12 => {
             reserve_type_slots(r, r.pos, pending_slots, 1)?;
-            stack.push(BinTypeFrame::Array);
+            stack.push(BinTypeFrame::Unary(UnaryBinType::Array));
             Ok(None)
         }
         13 => read_fn_type_frame(r, offset, stack, pending_slots),
         14 => read_seq_type_frame(r, offset, stack, pending_slots, true),
         15 => read_record_type_frame(r, syms, offset, stack, pending_slots),
+        16 => {
+            reserve_type_slots(r, r.pos, pending_slots, 2)?;
+            stack.push(BinTypeFrame::Map { key: None });
+            Ok(None)
+        }
+        17 => {
+            reserve_type_slots(r, r.pos, pending_slots, 1)?;
+            stack.push(BinTypeFrame::Unary(UnaryBinType::Set));
+            Ok(None)
+        }
+        18 => {
+            reserve_type_slots(r, r.pos, pending_slots, 1)?;
+            stack.push(BinTypeFrame::Unary(UnaryBinType::Range));
+            Ok(None)
+        }
         other => Err(CodecError::UnknownTag {
             offset,
             what: "type",

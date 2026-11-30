@@ -7,6 +7,7 @@ use zed_span::Span;
 use zed_syntax::ast::{BinOp, BindTarget, ElseArm, ExprId, MatchArm, PatId, StmtId, UnaryOp};
 
 use crate::elab::kernel_bridge::KernelLowerer;
+use crate::elab::kernel_bridge_coll::KCollStep;
 use crate::elab::kernel_bridge_record::KRecordStep;
 use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, ElabError};
@@ -76,9 +77,6 @@ pub(crate) enum KStep {
         has_end: bool,
         span: Span,
     },
-    FinishIndex {
-        span: Span,
-    },
     FinishIs {
         negated: bool,
         atom_tag: Option<SymId>,
@@ -116,6 +114,7 @@ pub(crate) enum KStep {
         span: Span,
     },
     Record(KRecordStep),
+    Coll(KCollStep),
 }
 
 pub(crate) fn emit_kint(

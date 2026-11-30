@@ -1,0 +1,184 @@
+//! Core primitive operator enum ([`Prim`]) for the reference kernel.
+
+/// Core primitive operations in the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Prim {
+    /// Exact integer, rational, or IEEE `f64` addition.
+    Add,
+    /// Exact integer, rational, or IEEE `f64` subtraction.
+    Sub,
+    /// Exact integer, rational, or IEEE `f64` multiplication.
+    Mul,
+    /// Floor integer division (returns `#divByZero` atom on 0).
+    Div,
+    /// Positive-modulus Euclidean remainder (returns `#divByZero` on <= 0).
+    Mod,
+    /// Exact rational or IEEE `f64` division.
+    FDiv,
+    /// Numeric negation `-a`.
+    Neg,
+    /// Absolute value `abs(a)`.
+    Abs,
+    /// Exponentiation `a ^ b` (exact for `Int`, accurate for `F64 ^ Int`).
+    Pow,
+    /// Surface equality `==` (IEEE float equality; compares atoms as data).
+    Eq,
+    /// Surface inequality `!=`.
+    Ne,
+    /// Surface less-than `<`.
+    Lt,
+    /// Surface less-than-or-equal `<=`.
+    Le,
+    /// Surface greater-than `>`.
+    Gt,
+    /// Surface greater-than-or-equal `>=`.
+    Ge,
+    /// IEEE 754-2019 `minimum` on numbers and numeric tuples.
+    Min,
+    /// IEEE 754-2019 `maximum` on numbers and numeric tuples.
+    Max,
+    /// Boolean negation `!a`.
+    Not,
+    /// Strict kernel boolean conjunction (evaluates both operands).
+    And,
+    /// Strict kernel boolean disjunction (evaluates both operands).
+    Or,
+    /// Bitwise AND on unbounded integers (two's complement).
+    BitAnd,
+    /// Bitwise OR on unbounded integers.
+    BitOr,
+    /// Bitwise XOR on unbounded integers.
+    BitXor,
+    /// Bitwise NOT on unbounded integers (`-x - 1`).
+    BitNot,
+    /// String concatenation `a ++ b`.
+    Concat,
+    /// String code-point length.
+    StrLen,
+    /// Family lookup `f[k]` (`#outOfBounds` on interval domains, `#notFound` otherwise).
+    At,
+    /// Family membership test `k in f`.
+    ContainsKey,
+    /// Family cardinality `f.count`.
+    Count,
+    /// Disjoint keypath union `a ⊎ b`.
+    Union,
+    /// First value of a family in key order, or `#none`.
+    First,
+    /// Last value of a family in key order, or `#none`.
+    Last,
+    /// Lazy prefix `f.take(n)` of the first `n` entries in key order.
+    Take,
+    /// Lazy suffix `f.drop(n)` skipping the first `n` entries in key order.
+    Drop,
+    /// Lazy rank slice `f.slice(lo, hi)` keeping ranks in `lo ..< hi`.
+    Slice,
+    /// Short-circuiting search `f.find(pred)` in key order, or `#none`.
+    Find,
+    /// Short-circuiting existential `f.any(pred)` in key order.
+    Any,
+    /// Short-circuiting universal `f.all(pred)` in key order.
+    All,
+    /// Bijective rank pass `f.orderedValues` onto `0 ..< n`.
+    OrderedValues,
+    /// Widen grouping `f.group(key_fn)` returning nested `K2 -> (K1 -> V)`.
+    Group,
+    /// Sum reduction over a family (uses canonical balanced tree for `f64`).
+    Sum,
+    /// Tuple component projection `t[i]`.
+    TupleGet,
+    /// Keypath component projection `p[i]` (returns `UnboundKey` if past end).
+    PathGet,
+    /// Keypath component count.
+    PathLen,
+    /// Atom tag test `x is #atom`.
+    IsAtom,
+    /// Refinement check `x.refine(pred)` (returns `x` if true, `#invalid` if false).
+    Refine,
+    /// Array element count `arr.len`.
+    ArrayLen,
+    /// Persistent array append `arr.push(elem)`.
+    ArrayPush,
+    /// Persistent array pop `arr.pop()` -> `(rest, elem) | #empty`.
+    ArrayPop,
+    /// Persistent array element update `arr.set(idx, val)` -> `arr | #outOfBounds`.
+    ArraySet,
+    /// Persistent array slice `arr.slice(start, end)`.
+    ArraySlice,
+    /// Persistent array concatenation `a ++ b`.
+    ArrayConcat,
+    /// Map literal construction `Map(k0, v0, ...)` from alternating key/value args.
+    MapMake,
+    /// Canonical keyed map/set lookup `m[k]` -> `val | #notFound`.
+    MapGet,
+    /// Persistent map insertion/update `m.set(key, val)`.
+    MapSet,
+    /// Persistent map deletion `m.remove(key)`.
+    MapRemove,
+    /// Persistent map key array extraction `m.keys` in canonical key order.
+    MapKeys,
+    /// Persistent map value array extraction `m.values` in canonical key order.
+    MapValues,
+    /// Set literal construction `Set(e0, e1, ...)` represented as self-map `e -> e`.
+    SetMake,
+    /// Persistent set insertion `s.insert(elem)`.
+    SetInsert,
+    /// Persistent set removal `s.remove(elem)`.
+    SetRemove,
+    /// Persistent set union `a.union(b)`.
+    SetUnion,
+    /// Persistent set intersection `a.inter(b)`.
+    SetInter,
+    /// Persistent set difference `a.diff(b)`.
+    SetDiff,
+    /// Byte-sequence construction `Bytes(b0, b1, ...)`.
+    BytesMake,
+    /// Byte-sequence length `bs.len`.
+    BytesLen,
+    /// Byte-sequence indexing `bs[idx]` -> `int[0..=255] | #outOfBounds`.
+    BytesGet,
+    /// Byte-sequence slice `bs.slice(start, end)`.
+    BytesSlice,
+    /// Byte-sequence concatenation `a ++ b`.
+    BytesConcat,
+    /// Range 0-based ordinal indexing `r[idx]` -> `elem | #outOfBounds`.
+    RangeGet,
+    /// Range rank sub-slice `r.slice(start, end)`.
+    RangeSlice,
+}
+
+impl Prim {
+    /// Returns `true` when this primitive is handled by `EvalSession::eval_coll_prim`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_coll_prim(self) -> bool {
+        matches!(
+            self,
+            Self::ArrayLen
+                | Self::ArrayPush
+                | Self::ArrayPop
+                | Self::ArraySet
+                | Self::ArraySlice
+                | Self::ArrayConcat
+                | Self::MapMake
+                | Self::MapGet
+                | Self::MapSet
+                | Self::MapRemove
+                | Self::MapKeys
+                | Self::MapValues
+                | Self::SetMake
+                | Self::SetInsert
+                | Self::SetRemove
+                | Self::SetUnion
+                | Self::SetInter
+                | Self::SetDiff
+                | Self::BytesMake
+                | Self::BytesLen
+                | Self::BytesGet
+                | Self::BytesSlice
+                | Self::BytesConcat
+                | Self::RangeGet
+                | Self::RangeSlice
+        )
+    }
+}

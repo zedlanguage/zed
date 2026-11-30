@@ -46,10 +46,12 @@ pub enum Carrier {
     Fn = 15,
     /// Bare and payload-carrying atoms (`#tag`, `#tag(v)`).
     Atom = 16,
+    /// Integer or ordered interval ranges (`Range(T)`).
+    Range = 17,
 }
 
 /// Number of defined [`Carrier`] variants.
-pub const CARRIER_COUNT: usize = 17;
+pub const CARRIER_COUNT: usize = 18;
 
 /// All carriers in canonical ascending bit order.
 pub const ALL_CARRIERS: [Carrier; CARRIER_COUNT] = [
@@ -70,6 +72,7 @@ pub const ALL_CARRIERS: [Carrier; CARRIER_COUNT] = [
     Carrier::Set,
     Carrier::Fn,
     Carrier::Atom,
+    Carrier::Range,
 ];
 
 /// Low-level memory representation category for Perceus RC and codegen.
@@ -118,6 +121,7 @@ impl Carrier {
             14 => Some(Self::Set),
             15 => Some(Self::Fn),
             16 => Some(Self::Atom),
+            17 => Some(Self::Range),
             _ => None,
         }
     }
@@ -161,6 +165,7 @@ impl Carrier {
             Self::Set => "Set",
             Self::Fn => "fn",
             Self::Atom => "atom",
+            Self::Range => "Range",
         }
     }
 
@@ -188,6 +193,7 @@ impl Carrier {
                 | Self::Map
                 | Self::Set
                 | Self::Fn
+                | Self::Range
         )
     }
 
@@ -221,7 +227,13 @@ impl Carrier {
     pub const fn is_compound(self) -> bool {
         matches!(
             self,
-            Self::Tuple | Self::Struct | Self::Array | Self::Map | Self::Set | Self::Fn
+            Self::Tuple
+                | Self::Struct
+                | Self::Array
+                | Self::Map
+                | Self::Set
+                | Self::Fn
+                | Self::Range
         )
     }
 }
@@ -273,7 +285,8 @@ impl CarrierMask {
             | (1u32 << Carrier::Array as u32)
             | (1u32 << Carrier::Map as u32)
             | (1u32 << Carrier::Set as u32)
-            | (1u32 << Carrier::Fn as u32),
+            | (1u32 << Carrier::Fn as u32)
+            | (1u32 << Carrier::Range as u32),
     );
 
     /// Constructs a singleton mask for `carrier`.

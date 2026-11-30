@@ -191,6 +191,10 @@ pub(crate) fn start_seq(
             SeqKind::Record(_) | SeqKind::RecordWith(_) => {
                 Ok(StepTarget::Apply(Value::Record(BTreeMap::new())))
             }
+            SeqKind::Prim(Prim::MapMake | Prim::SetMake) => {
+                Ok(StepTarget::Apply(Value::Family(BTreeMap::new())))
+            }
+            SeqKind::Prim(Prim::BytesMake) => Ok(StepTarget::Apply(Value::Bytes(Vec::new()))),
             SeqKind::Prim(prim) => Err(KernelError::TypeMismatch { prim }),
             SeqKind::App(_) => Err(KernelError::NotCallable),
         };

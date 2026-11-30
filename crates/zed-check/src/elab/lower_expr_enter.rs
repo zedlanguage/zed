@@ -3,13 +3,14 @@
 use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
-use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, Stmt, StmtId, Type as AstType};
+use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, RangeKind, Stmt, StmtId, Type as AstType};
 use zed_types::TypeNode;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::elab::ElabError;
 use crate::elab::block_plan::BranchSpec;
 use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
+use crate::elab::lower_expr_coll::{CollStep, enter_coll_op};
 use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter_with_expr};
 use crate::elab::lower_expr_step::{
     LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
@@ -101,6 +102,9 @@ fn enter_op_or_coll_expr(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
+    if let Some(cop) = ctx.typed.coll_op(eid) {
+        return enter_coll_op(ctx, eid, cop, expr, fact, span, work);
+    }
     match expr {
         Expr::Unary { op, operand } => {
             work.push(LowerStep::FinishUnary { op, fact, span });
@@ -183,14 +187,6 @@ fn enter_coll_or_is_expr(
             }
             Ok(())
         }
-        Expr::Index { receiver, index } => {
-            work.push(LowerStep::FinishIndex { fact, span });
-            work.push(LowerStep::PopNonTail);
-            ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(index));
-            work.push(LowerStep::EnterExpr(receiver));
-            Ok(())
-        }
         Expr::Record(fields) => enter_record_lit(ctx, &fields, fact, span, work),
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
             enter_field_access(ctx, eid, receiver, field, fact, span, work)
@@ -201,9 +197,13 @@ fn enter_coll_or_is_expr(
             negated,
             ty,
         } => enter_is_expr(ctx, eid, target, negated, ty, fact, span, work),
-        Expr::Range { start, end, .. } => {
-            let count = 1 + usize::from(end.is_some());
-            work.push(LowerStep::FinishTuple { count, fact, span });
+        Expr::Range { start, kind, end } => {
+            work.push(LowerStep::Coll(CollStep::Range {
+                inclusive: kind == RangeKind::Through,
+                has_end: end.is_some(),
+                fact,
+                span,
+            }));
             work.push(LowerStep::PopNonTail);
             ctx.non_tail_depth += 1;
             if let Some(e) = end {

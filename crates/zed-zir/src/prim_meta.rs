@@ -1,0 +1,270 @@
+//! Centralized metadata, codec tags, S-expression names, Perceus slot
+//! ownership rules, and allocation uniqueness flags for [`PrimOp`].
+
+use crate::ir::PrimOp;
+
+/// Returns the `(binary_tag, text_name)` pair for every payload-free [`PrimOp`],
+/// or `None` for the five payload-carrying primitives (`TupleGet`, `AtomWrap`,
+/// `AtomIs`, `RecordGet`, `RecordWith`).
+#[must_use]
+pub(crate) const fn prim_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
+    match op {
+        PrimOp::Add => Some((0, "add")),
+        PrimOp::Sub => Some((1, "sub")),
+        PrimOp::Mul => Some((2, "mul")),
+        PrimOp::Div => Some((3, "div")),
+        PrimOp::Mod => Some((4, "mod")),
+        PrimOp::Neg => Some((5, "neg")),
+        PrimOp::Abs => Some((6, "abs")),
+        PrimOp::Pow => Some((7, "pow")),
+        PrimOp::Eq => Some((8, "eq")),
+        PrimOp::Ne => Some((9, "ne")),
+        PrimOp::Lt => Some((10, "lt")),
+        PrimOp::Le => Some((11, "le")),
+        PrimOp::Gt => Some((12, "gt")),
+        PrimOp::Ge => Some((13, "ge")),
+        PrimOp::And => Some((14, "and")),
+        PrimOp::Or => Some((15, "or")),
+        PrimOp::Not => Some((16, "not")),
+        PrimOp::Xor => Some((17, "xor")),
+        PrimOp::BitAnd => Some((18, "bit-and")),
+        PrimOp::BitOr => Some((19, "bit-or")),
+        PrimOp::BitXor => Some((20, "bit-xor")),
+        PrimOp::BitNot => Some((21, "bit-not")),
+        PrimOp::Shl => Some((22, "shl")),
+        PrimOp::Shr => Some((23, "shr")),
+        PrimOp::TupleMake => Some((24, "tuple-make")),
+        PrimOp::ArrayMake => Some((26, "array-make")),
+        PrimOp::ArrayGet => Some((27, "array-get")),
+        PrimOp::ArrayLen => Some((28, "array-len")),
+        PrimOp::ArraySlice => Some((29, "array-slice")),
+        PrimOp::AtomTag => Some((31, "atom-tag")),
+        PrimOp::AtomPayload => Some((32, "atom-payload")),
+        PrimOp::RecordMake => Some((34, "record-make")),
+        PrimOp::IsAnyAtom => Some((37, "is-any-atom")),
+        PrimOp::ArrayPush => Some((38, "array-push")),
+        PrimOp::ArrayPop => Some((39, "array-pop")),
+        PrimOp::ArraySet => Some((40, "array-set")),
+        PrimOp::ArrayConcat => Some((41, "array-concat")),
+        PrimOp::MapMake => Some((42, "map-make")),
+        PrimOp::MapGet => Some((43, "map-get")),
+        PrimOp::MapSet => Some((44, "map-set")),
+        PrimOp::MapRemove => Some((45, "map-remove")),
+        PrimOp::MapLen => Some((46, "map-len")),
+        PrimOp::MapContains => Some((47, "map-contains")),
+        PrimOp::MapKeys => Some((48, "map-keys")),
+        PrimOp::MapValues => Some((49, "map-values")),
+        PrimOp::SetMake => Some((50, "set-make")),
+        PrimOp::SetInsert => Some((51, "set-insert")),
+        PrimOp::SetRemove => Some((52, "set-remove")),
+        PrimOp::SetContains => Some((53, "set-contains")),
+        PrimOp::SetLen => Some((54, "set-len")),
+        PrimOp::SetUnion => Some((55, "set-union")),
+        PrimOp::SetInter => Some((56, "set-inter")),
+        PrimOp::SetDiff => Some((57, "set-diff")),
+        PrimOp::BytesMake => Some((58, "bytes-make")),
+        PrimOp::BytesLen => Some((59, "bytes-len")),
+        PrimOp::BytesGet => Some((60, "bytes-get")),
+        PrimOp::BytesSlice => Some((61, "bytes-slice")),
+        PrimOp::BytesConcat => Some((62, "bytes-concat")),
+        PrimOp::RangeMake { inclusive: true } => Some((63, "range-make-incl")),
+        PrimOp::RangeMake { inclusive: false } => Some((64, "range-make-excl")),
+        PrimOp::RangeMakeOpen => Some((65, "range-make-open")),
+        PrimOp::RangeLen => Some((66, "range-len")),
+        PrimOp::RangeGet => Some((67, "range-get")),
+        PrimOp::RangeContains => Some((68, "range-contains")),
+        PrimOp::RangeSlice => Some((69, "range-slice")),
+        PrimOp::TupleGet(_)
+        | PrimOp::AtomWrap(_)
+        | PrimOp::AtomIs(_)
+        | PrimOp::RecordGet(_)
+        | PrimOp::RecordWith(_) => None,
+    }
+}
+
+/// Decodes a payload-free [`PrimOp`] from its binary wire tag.
+#[must_use]
+pub(crate) const fn prim_from_simple_tag(tag: u8) -> Option<PrimOp> {
+    match tag {
+        0 => Some(PrimOp::Add),
+        1 => Some(PrimOp::Sub),
+        2 => Some(PrimOp::Mul),
+        3 => Some(PrimOp::Div),
+        4 => Some(PrimOp::Mod),
+        5 => Some(PrimOp::Neg),
+        6 => Some(PrimOp::Abs),
+        7 => Some(PrimOp::Pow),
+        8 => Some(PrimOp::Eq),
+        9 => Some(PrimOp::Ne),
+        10 => Some(PrimOp::Lt),
+        11 => Some(PrimOp::Le),
+        12 => Some(PrimOp::Gt),
+        13 => Some(PrimOp::Ge),
+        14 => Some(PrimOp::And),
+        15 => Some(PrimOp::Or),
+        16 => Some(PrimOp::Not),
+        17 => Some(PrimOp::Xor),
+        18 => Some(PrimOp::BitAnd),
+        19 => Some(PrimOp::BitOr),
+        20 => Some(PrimOp::BitXor),
+        21 => Some(PrimOp::BitNot),
+        22 => Some(PrimOp::Shl),
+        23 => Some(PrimOp::Shr),
+        24 => Some(PrimOp::TupleMake),
+        26 => Some(PrimOp::ArrayMake),
+        27 => Some(PrimOp::ArrayGet),
+        28 => Some(PrimOp::ArrayLen),
+        29 => Some(PrimOp::ArraySlice),
+        31 => Some(PrimOp::AtomTag),
+        32 => Some(PrimOp::AtomPayload),
+        34 => Some(PrimOp::RecordMake),
+        37 => Some(PrimOp::IsAnyAtom),
+        38 => Some(PrimOp::ArrayPush),
+        39 => Some(PrimOp::ArrayPop),
+        40 => Some(PrimOp::ArraySet),
+        41 => Some(PrimOp::ArrayConcat),
+        42 => Some(PrimOp::MapMake),
+        43 => Some(PrimOp::MapGet),
+        44 => Some(PrimOp::MapSet),
+        45 => Some(PrimOp::MapRemove),
+        46 => Some(PrimOp::MapLen),
+        47 => Some(PrimOp::MapContains),
+        48 => Some(PrimOp::MapKeys),
+        49 => Some(PrimOp::MapValues),
+        50 => Some(PrimOp::SetMake),
+        51 => Some(PrimOp::SetInsert),
+        52 => Some(PrimOp::SetRemove),
+        53 => Some(PrimOp::SetContains),
+        54 => Some(PrimOp::SetLen),
+        55 => Some(PrimOp::SetUnion),
+        56 => Some(PrimOp::SetInter),
+        57 => Some(PrimOp::SetDiff),
+        58 => Some(PrimOp::BytesMake),
+        59 => Some(PrimOp::BytesLen),
+        60 => Some(PrimOp::BytesGet),
+        61 => Some(PrimOp::BytesSlice),
+        62 => Some(PrimOp::BytesConcat),
+        63 => Some(PrimOp::RangeMake { inclusive: true }),
+        64 => Some(PrimOp::RangeMake { inclusive: false }),
+        65 => Some(PrimOp::RangeMakeOpen),
+        66 => Some(PrimOp::RangeLen),
+        67 => Some(PrimOp::RangeGet),
+        68 => Some(PrimOp::RangeContains),
+        69 => Some(PrimOp::RangeSlice),
+        _ => None,
+    }
+}
+
+/// Decodes a payload-free [`PrimOp`] from its canonical S-expression name.
+#[must_use]
+pub(crate) fn prim_from_simple_text(name: &str) -> Option<PrimOp> {
+    match name {
+        "add" => Some(PrimOp::Add),
+        "sub" => Some(PrimOp::Sub),
+        "mul" => Some(PrimOp::Mul),
+        "div" => Some(PrimOp::Div),
+        "mod" => Some(PrimOp::Mod),
+        "neg" => Some(PrimOp::Neg),
+        "abs" => Some(PrimOp::Abs),
+        "pow" => Some(PrimOp::Pow),
+        "eq" => Some(PrimOp::Eq),
+        "ne" => Some(PrimOp::Ne),
+        "lt" => Some(PrimOp::Lt),
+        "le" => Some(PrimOp::Le),
+        "gt" => Some(PrimOp::Gt),
+        "ge" => Some(PrimOp::Ge),
+        "and" => Some(PrimOp::And),
+        "or" => Some(PrimOp::Or),
+        "not" => Some(PrimOp::Not),
+        "xor" => Some(PrimOp::Xor),
+        "bit-and" => Some(PrimOp::BitAnd),
+        "bit-or" => Some(PrimOp::BitOr),
+        "bit-xor" => Some(PrimOp::BitXor),
+        "bit-not" => Some(PrimOp::BitNot),
+        "shl" => Some(PrimOp::Shl),
+        "shr" => Some(PrimOp::Shr),
+        "tuple-make" => Some(PrimOp::TupleMake),
+        "array-make" => Some(PrimOp::ArrayMake),
+        "array-get" => Some(PrimOp::ArrayGet),
+        "array-len" => Some(PrimOp::ArrayLen),
+        "array-slice" => Some(PrimOp::ArraySlice),
+        "atom-tag" => Some(PrimOp::AtomTag),
+        "atom-payload" => Some(PrimOp::AtomPayload),
+        "record-make" => Some(PrimOp::RecordMake),
+        "is-any-atom" => Some(PrimOp::IsAnyAtom),
+        "array-push" => Some(PrimOp::ArrayPush),
+        "array-pop" => Some(PrimOp::ArrayPop),
+        "array-set" => Some(PrimOp::ArraySet),
+        "array-concat" => Some(PrimOp::ArrayConcat),
+        "map-make" => Some(PrimOp::MapMake),
+        "map-get" => Some(PrimOp::MapGet),
+        "map-set" => Some(PrimOp::MapSet),
+        "map-remove" => Some(PrimOp::MapRemove),
+        "map-len" => Some(PrimOp::MapLen),
+        "map-contains" => Some(PrimOp::MapContains),
+        "map-keys" => Some(PrimOp::MapKeys),
+        "map-values" => Some(PrimOp::MapValues),
+        "set-make" => Some(PrimOp::SetMake),
+        "set-insert" => Some(PrimOp::SetInsert),
+        "set-remove" => Some(PrimOp::SetRemove),
+        "set-contains" => Some(PrimOp::SetContains),
+        "set-len" => Some(PrimOp::SetLen),
+        "set-union" => Some(PrimOp::SetUnion),
+        "set-inter" => Some(PrimOp::SetInter),
+        "set-diff" => Some(PrimOp::SetDiff),
+        "bytes-make" => Some(PrimOp::BytesMake),
+        "bytes-len" => Some(PrimOp::BytesLen),
+        "bytes-get" => Some(PrimOp::BytesGet),
+        "bytes-slice" => Some(PrimOp::BytesSlice),
+        "bytes-concat" => Some(PrimOp::BytesConcat),
+        "range-make-incl" => Some(PrimOp::RangeMake { inclusive: true }),
+        "range-make-excl" => Some(PrimOp::RangeMake { inclusive: false }),
+        "range-make-open" => Some(PrimOp::RangeMakeOpen),
+        "range-len" => Some(PrimOp::RangeLen),
+        "range-get" => Some(PrimOp::RangeGet),
+        "range-contains" => Some(PrimOp::RangeContains),
+        "range-slice" => Some(PrimOp::RangeSlice),
+        _ => None,
+    }
+}
+
+/// Returns `true` when operand `slot` of `op` transfers ownership (`Owned`)
+/// into the result or copy-on-write persistent collection root.
+#[inline]
+#[must_use]
+pub(crate) const fn prim_consumes_slot(op: PrimOp, slot: usize) -> bool {
+    match op {
+        PrimOp::TupleMake
+        | PrimOp::ArrayMake
+        | PrimOp::AtomWrap(_)
+        | PrimOp::RecordMake
+        | PrimOp::RecordWith(_)
+        | PrimOp::ArrayPush
+        | PrimOp::ArrayPop
+        | PrimOp::ArrayConcat
+        | PrimOp::MapMake
+        | PrimOp::MapSet
+        | PrimOp::SetMake
+        | PrimOp::SetInsert => true,
+        PrimOp::ArraySet => slot == 0 || slot == 2,
+        PrimOp::MapRemove | PrimOp::SetRemove => slot == 0,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `op` produces a freshly allocated value (never aliasing
+/// an existing container element).
+#[inline]
+#[must_use]
+pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
+    !matches!(
+        op,
+        PrimOp::TupleGet(_)
+            | PrimOp::ArrayGet
+            | PrimOp::RecordGet(_)
+            | PrimOp::AtomPayload
+            | PrimOp::MapGet
+            | PrimOp::RangeGet
+            | PrimOp::BytesGet
+    )
+}

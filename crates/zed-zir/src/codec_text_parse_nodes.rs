@@ -175,45 +175,16 @@ fn parse_else_handle_body(
 }
 
 fn parse_prim_op(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<PrimOp, CodecError> {
-    match lex.next_atom()? {
-        "add" => Ok(PrimOp::Add),
-        "sub" => Ok(PrimOp::Sub),
-        "mul" => Ok(PrimOp::Mul),
-        "div" => Ok(PrimOp::Div),
-        "mod" => Ok(PrimOp::Mod),
-        "neg" => Ok(PrimOp::Neg),
-        "abs" => Ok(PrimOp::Abs),
-        "pow" => Ok(PrimOp::Pow),
-        "eq" => Ok(PrimOp::Eq),
-        "ne" => Ok(PrimOp::Ne),
-        "lt" => Ok(PrimOp::Lt),
-        "le" => Ok(PrimOp::Le),
-        "gt" => Ok(PrimOp::Gt),
-        "ge" => Ok(PrimOp::Ge),
-        "and" => Ok(PrimOp::And),
-        "or" => Ok(PrimOp::Or),
-        "not" => Ok(PrimOp::Not),
-        "xor" => Ok(PrimOp::Xor),
-        "bit-and" => Ok(PrimOp::BitAnd),
-        "bit-or" => Ok(PrimOp::BitOr),
-        "bit-xor" => Ok(PrimOp::BitXor),
-        "bit-not" => Ok(PrimOp::BitNot),
-        "shl" => Ok(PrimOp::Shl),
-        "shr" => Ok(PrimOp::Shr),
-        "tuple-make" => Ok(PrimOp::TupleMake),
+    let tok = lex.next_atom()?;
+    if let Some(op) = crate::prim_meta::prim_from_simple_text(tok) {
+        return Ok(op);
+    }
+    match tok {
         "tuple-get" => Ok(PrimOp::TupleGet(lex.parse_u32()?)),
-        "array-make" => Ok(PrimOp::ArrayMake),
-        "array-get" => Ok(PrimOp::ArrayGet),
-        "array-len" => Ok(PrimOp::ArrayLen),
-        "array-slice" => Ok(PrimOp::ArraySlice),
         "atom-wrap" => Ok(PrimOp::AtomWrap(interner.intern(&lex.next_string()?))),
-        "atom-tag" => Ok(PrimOp::AtomTag),
-        "atom-payload" => Ok(PrimOp::AtomPayload),
         "atom-is" => Ok(PrimOp::AtomIs(interner.intern(&lex.next_string()?))),
-        "record-make" => Ok(PrimOp::RecordMake),
         "record-get" => Ok(PrimOp::RecordGet(interner.intern(&lex.next_string()?))),
         "record-with" => Ok(PrimOp::RecordWith(interner.intern(&lex.next_string()?))),
-        "is-any-atom" => Ok(PrimOp::IsAnyAtom),
         other => Err(lex.err(format!("unknown primitive op `{other}`"))),
     }
 }

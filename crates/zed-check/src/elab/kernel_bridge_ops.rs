@@ -1,11 +1,12 @@
 //! Operator, collection, and expression dispatch for [`KernelLowerer`].
 
-use zed_kernel::{Prim, Term, TermId, Value};
+use zed_kernel::{Term, TermId, Value};
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind, Type as AstType};
 use zed_types::{TypeNode, is_subtype};
 
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge_coll::{enter_kcoll_op, run_kcoll_step};
 use crate::elab::kernel_bridge_flow::{
     enter_kblock, enter_kcall, enter_klambda, enter_kselected_call, finish_kblock, finish_kcall,
 };
@@ -28,6 +29,9 @@ pub(crate) fn lower_compound_kexpr(
     work: &mut Vec<KStep>,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
+    if let Some(cop) = ctx.typed.coll_op(eid) {
+        return enter_kcoll_op(ctx, eid, cop, expr, span, work);
+    }
     match expr {
         Expr::Unary { op, operand } => {
             work.push(KStep::FinishUnary { op, span });
@@ -65,7 +69,7 @@ pub(crate) fn lower_compound_kexpr(
             work.push(KStep::PushNonTail);
             Ok(())
         }
-        Expr::Tuple(_) | Expr::Array(_) | Expr::Range { .. } | Expr::Index { .. } => {
+        Expr::Tuple(_) | Expr::Array(_) | Expr::Range { .. } => {
             lower_kcoll_expr(ctx, expr, span, work, vals)
         }
         _ => lower_kctrl_expr(ctx, eid, expr, span, work),
@@ -107,14 +111,6 @@ fn lower_kcoll_expr(
                 work.push(KStep::EnterExpr(e));
             }
             work.push(KStep::EnterExpr(start));
-            work.push(KStep::PushNonTail);
-            Ok(())
-        }
-        Expr::Index { receiver, index } => {
-            work.push(KStep::FinishIndex { span });
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(index));
-            work.push(KStep::EnterExpr(receiver));
             work.push(KStep::PushNonTail);
             Ok(())
         }
@@ -347,6 +343,7 @@ pub(crate) fn run_k_ctrl_step(
             span,
         } => finish_kmatch(ctx, scrutinee_ty, &arms, span, vals),
         KStep::Record(rs) => run_krecord_step(ctx, rs, work, vals),
+        KStep::Coll(cs) => run_kcoll_step(ctx, cs, vals),
         other => finish_kterm_step(ctx, other, vals),
     }
 }
@@ -383,18 +380,6 @@ fn finish_kterm_step(
                     start,
                     end,
                     inclusive,
-                },
-                span,
-            ));
-            Ok(())
-        }
-        KStep::FinishIndex { span } => {
-            let idx = pop_term(vals);
-            let recv = pop_term(vals);
-            vals.push(ctx.arena.alloc_spanned(
-                Term::Prim {
-                    prim: Prim::TupleGet,
-                    args: vec![recv, idx],
                 },
                 span,
             ));

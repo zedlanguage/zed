@@ -139,22 +139,7 @@ pub fn eval_prim_scalar(
         | Prim::Ge
         | Prim::TupleGet
         | Prim::PathGet => eval_binary_prim(prim, args, atoms),
-        Prim::At
-        | Prim::ContainsKey
-        | Prim::Count
-        | Prim::Union
-        | Prim::First
-        | Prim::Last
-        | Prim::Take
-        | Prim::Drop
-        | Prim::Slice
-        | Prim::Find
-        | Prim::Any
-        | Prim::All
-        | Prim::OrderedValues
-        | Prim::Group
-        | Prim::Sum
-        | Prim::Refine => Err(KernelError::TypeMismatch { prim }),
+        _ => Err(KernelError::TypeMismatch { prim }),
     }
 }
 
@@ -364,7 +349,12 @@ fn is_orderable_carrier(val: &Value) -> bool {
     let mut stack = vec![val];
     while let Some(v) = stack.pop() {
         match v {
-            Value::Int(_) | Value::Rat(_) | Value::F64(_) | Value::Bool(_) | Value::Str(_) => {}
+            Value::Int(_)
+            | Value::Rat(_)
+            | Value::F64(_)
+            | Value::Bool(_)
+            | Value::Str(_)
+            | Value::Bytes(_) => {}
             Value::Tuple(items) => stack.extend(items.iter()),
             _ => return false,
         }

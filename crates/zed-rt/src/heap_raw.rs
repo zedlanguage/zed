@@ -7,6 +7,7 @@ use std::ptr::NonNull;
 use thiserror::Error;
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtHeap};
+use crate::heap_coll::{BytesSliceBody, PMapNodeBody, PVecRootBody, RangeBody};
 use crate::record::RecordField;
 use crate::word::Word;
 
@@ -53,6 +54,12 @@ pub enum RtError {
         /// Requested allocation size in bytes.
         bytes: usize,
     },
+    /// Invalid range specification (e.g., zero step or unbounded length query).
+    #[error("invalid range operation: {reason}")]
+    InvalidRange {
+        /// Description of the invalid range condition.
+        reason: &'static str,
+    },
 }
 
 pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<RcHeader>();
@@ -83,14 +90,20 @@ pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
     let cap_usize = cap as usize;
     let payload_bytes = match tag {
         ObjTag::BigInt => cap_usize.checked_mul(std::mem::size_of::<u64>()),
-        ObjTag::RopeLeaf => Some(cap_usize),
+        ObjTag::RopeLeaf | ObjTag::BytesBuf => Some(cap_usize),
         ObjTag::RopeConcat => Some(std::mem::size_of::<RopeConcatBody>()),
-        ObjTag::Tuple | ObjTag::Array => cap_usize.checked_mul(std::mem::size_of::<Word>()),
-        ObjTag::AtomPayload => Some(std::mem::size_of::<Word>()),
+        ObjTag::Tuple | ObjTag::Array | ObjTag::PVecNode => {
+            cap_usize.checked_mul(std::mem::size_of::<Word>())
+        }
+        ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet => Some(std::mem::size_of::<Word>()),
         ObjTag::Closure => cap_usize
             .checked_mul(std::mem::size_of::<Word>())
             .and_then(|n| n.checked_add(std::mem::size_of::<u64>())),
         ObjTag::Record => cap_usize.checked_mul(std::mem::size_of::<RecordField>()),
+        ObjTag::PVecRoot => Some(std::mem::size_of::<PVecRootBody>()),
+        ObjTag::PMapNode => Some(std::mem::size_of::<PMapNodeBody>()),
+        ObjTag::BytesSlice => Some(std::mem::size_of::<BytesSliceBody>()),
+        ObjTag::Range => Some(std::mem::size_of::<RangeBody>()),
     }
     .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
     let total = HEADER_SIZE

@@ -19,6 +19,7 @@ use zed_zir::{
 };
 
 use crate::elab::block_plan::BranchSpec;
+use crate::elab::lower_expr_coll::CollStep;
 use crate::elab::lower_expr_record::RecordStep;
 use crate::elab::lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, CaptureScratch, ElabError, build_binder_index};
@@ -138,10 +139,6 @@ pub(crate) enum LowerStep {
         fact: EdgeFact,
         span: Span,
     },
-    FinishIndex {
-        fact: EdgeFact,
-        span: Span,
-    },
     FinishIs {
         negated: bool,
         atom_tag: Option<SymId>,
@@ -253,6 +250,7 @@ pub(crate) enum LowerStep {
     StepMatch(MatchBuildState),
     AfterMatchGuard(Box<MatchGuardState>),
     Record(RecordStep),
+    Coll(CollStep),
 }
 
 pub(crate) struct ZirLowerer<'a> {

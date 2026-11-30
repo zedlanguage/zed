@@ -5,15 +5,15 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 5d Complete — Layers R0–R2 Sealed (Ready for Layer R3)
+Current wave: Wave 6a (R3-01 Part 1: Persistent Vectors, Canonical Maps/Sets, Bytes & Ranges)
 
 ## Status
 
-### Layers `R0`–`R2` 100% Sealed (`3/10` Rings, `27/59` Macro Goals, `140/280` Tasks Done — `50%` of All Tasks)
+### Wave 6a — `R3-01` Part 1 Sealed, Ready for `coll-codegen` (`3/10` Rings, `27/59` Macro Goals, `143/281` Tasks Done Across All `59/59` Sub-DAGs)
 
-- **`R2-04` (`prelude-core`, `prelude-load`, `contify-zir`, `tail-codegen`) sealed:** `zed/prelude/{core,math}.zed`, BLAKE3-hashed prelude loader & `O(n log n)` multi-unit zero-arg UFCS linker (`96.96% R / 100% F / 98.04% L`, `5.06x–5.71x`), Fluet-Weeks/Kennedy dominator tail-lambda contification (`96.98% R / 100% F / 98.06% L`, `7.44x–7.98x`), and zero-frame Cranelift tail-call lowering (`160k`-step tail recursion in `8.00x` work / `1.00x` bytes under `stack_limit = 32`, `96.21% R / 100% F / 99.15% L`, 4-way Layer `R2` oracle `< 1 MB` stripped ELF) — completing **100% of Architectural Layers `R0` (`8/8`), `R1` (`15/15`), and `R2` (`4/4`)**.
-- **Self-contained public specification & clean repo layout:** full 38-file `design/` specification verified consistent (`0` broken links, `0` hygiene issues), and `112` obsolete legacy files removed with a single ignored `build/{cargo,cov}/` artifact root.
-- **Ready next to launch Layer `R3`:** `R3-01` persistent vectors (`pvec`), canonical HAMT/B-tree `Map(K, V)`/`Set(T)` (`pmap-set`), zero-copy `Bytes` slices & exact `Range` iterators (`bytes-range`).
+- **`R3-01` Track A (`pvec`, `pmap-set`, `bytes-range` in `crates/zed-rt`) sealed (`@verifier-2` PASS):** standalone radix-32 persistent vectors, canonical AVL `PMap`/`PSet`, zero-copy `Bytes` slices, exact `Range` iterators, and 37 `zed_rt_*` C-ABI hooks — `48/48` tests passing, `97.57% R / 100.00% F / 98.18% L`, `14/14` scaling benchmarks `<= 8.81x` (`1.00x` Perceus reuse bytes on `pvec`/`pmap`/`bytes`/`range`).
+- **`R3-01` Track B (`zed-types`, `zed-zir`, `zed-kernel`, `zed-check`) sealed (`@verifier` PASS):** first-class `Map(K, V)`, `Set(T)`, `Bytes`, `Range(T)`, length-refined `[T; len]`, 27 collection ZIR `PrimOp`s + Perceus RC modes, surface checking, and `KernelOracle` elaboration — `399` tests passing across 7 crates, `97.18% R / 99.71% F / 98.32% L` across `61` prod files, all scaling `<= 8.95x`.
+- **Ready next inside `R3-01`:** `coll-codegen` native Cranelift JIT/AOT lowering (`crates/zed-codegen/src/coll_ops.rs`) and full 4-way R3-01 differential parity (`crates/zed-driver/tests/r3_collections.rs`).
 
 ## How to read it
 
@@ -77,7 +77,7 @@ Current wave: Wave 5d Complete — Layers R0–R2 Sealed (Ready for Layer R3)
 | 11 | R2-03 | Done: R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver`, `crates/zedc` |
 | 12 | R2-02 | Done: R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zed-stage` |
 | 13 | R2-04 | Done: R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-resolve`, `crates/zed-driver`, `crates/zed-zir`, `crates/zed-codegen` |
-| 14 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-rt`, `crates/zed-codegen` |
+| 14 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-zir`, `crates/zed-check`, `crates/zed-kernel`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver` |
 | 15 | R3-02a | R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-check`, `crates/zed-zir` |
 | 16 | R3-02b | R3 ordered sequences, prefix scans, balanced augmented trees, and 3-region relational joins | L | yes | R3-02a | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen` |
 | 17 | R3-03a | R3 canonical balanced-tree reductions, compensated float folds, and 28-law zed-opt + Weld builder fusion | L | yes | R3-02b | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
@@ -254,9 +254,10 @@ Current wave: Wave 5d Complete — Layers R0–R2 Sealed (Ready for Layer R3)
 | R2-04 | prelude-load | Done: Precompiled prelude unit interface embedding and deterministic module linking | prelude-core | `crates/zed-driver/src/prelude.rs`, `crates/zed-resolve/src/prelude_load.rs` |
 | R2-04 | contify-zir | Done: Dominator-based direct-style tail-lambda contification analysis and ZIR rewrite | none | `crates/zed-zir/src/contify.rs` |
 | R2-04 | tail-codegen | Done: Zero-frame tail-call lowering in Cranelift and R2 baseline ZIR snapshot parity harness | prelude-load, contify-zir | `crates/zed-codegen/src/tail_call.rs`, `crates/zed-codegen/src/tail_lower.rs`, `crates/zed-driver/tests/r2_parity.rs` |
-| R3-01 | pvec | Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
-| R3-01 | pmap-set | Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
-| R3-01 | bytes-range | Zero-copy Bytes slices and exact Range iterators | none | `crates/zed-rt/src/bytes.rs` |
+| R3-01 | pvec | Done: Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
+| R3-01 | pmap-set | Done: Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
+| R3-01 | bytes-range | Done: Zero-copy Bytes slices and exact Range iterators | none | `crates/zed-rt/src/bytes.rs` |
+| R3-01 | coll-codegen | Native Cranelift JIT/AOT collection lowering and R3-01 4-way differential parity | pmap-set, bytes-range | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_collections.rs` |
 | R3-02a | keypaths | Immutable keypath provenance descriptors, origin tracking, and on-demand lineage maps | none | `crates/zed-kernel/src/keypath.rs`, `crates/zed-zir/src/keypath.rs` |
 | R3-02a | witness-cat | Nine algebraic injectivity witnesses and deterministic structural collision checks | none | `crates/zed-check/src/witness.rs`, `crates/zed-domains/src/injective.rs` |
 | R3-02a | remap-check | Remap law typing for rekey, inverse, image, and collision atom bubbling | keypaths, witness-cat | `crates/zed-check/src/remap.rs` |
@@ -503,4 +504,4 @@ Completed algebraic unions, exhaustive set-theoretic `match`, native sorted-fiel
 
 ### R2-04 — 2026-11-30T12:22:32Z
 
-Completed Zed standard prelude (`zed/prelude/{core,math}.zed`), BLAKE3-hashed prelude loader & multi-unit UFCS linker, dominator tail-lambda contification, and zero-frame Cranelift tail-call lowering across Parts 1 (`b9a02666f`: `564` workspace tests across `202` suites; Track A `96.96% R / 100.00% F / 98.04% L`, `5.06x` prelude compile & `5.71x` multi-unit zero-arg UFCS scaling; Track B `contify-zir` `96.98% R / 100.00% F / 98.06% L`, `7.44x–7.98x` work / `7.79x–8.05x` bytes) and 2 (`tail-codegen`: `99/99` codegen+driver tests, `96.21% R / 100.00% F / 99.15% L` across `11` prod files, **`8.00x` work / `1.00x` bytes `160k`-step tail recursion under `stack_limit = 32`**, `7.81x` work / `8.71x` bytes contify+lower scaling, full Layer `R2` 4-way differential parity `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB` with alpha-invariant ZIR snapshots) — sealing **100% of Architectural Layer `R2` (`3/10` Rings, `27/59` Goals, `140/280` Tasks)**. Caught and solved `15` independent audit defects across Tracks A/B and Part 2, including quadratic multi-unit UFCS probing (`31.1x -> 5.71x`), nested `HostGroup` capture dominance & joint Fluet-Weeks dominator fixed-point iteration, loop-carried `I8` `owned_flag` RC accounting on borrowed tail parameters, boxed `PreparedModule::Owned`, and redundant `validate_module` elimination.
+Completed Zed standard prelude (`zed/prelude/{core,math}.zed`), BLAKE3-hashed prelude loader & multi-unit UFCS linker, dominator tail-lambda contification, and zero-frame Cranelift tail-call lowering across Parts 1 (`b9a02666f`: `564` workspace tests across `202` suites; Track A `96.96% R / 100.00% F / 98.04% L`, `5.06x` prelude compile & `5.71x` multi-unit zero-arg UFCS scaling; Track B `contify-zir` `96.98% R / 100.00% F / 98.06% L`, `7.44x–7.98x` work / `7.79x–8.05x` bytes) and 2 (`d9e121f6b`: `1,148` workspace tests passing across `412` suites, `96.21% R / 100.00% F / 99.15% L` across `11` prod files, **`8.00x` work / `1.00x` bytes `160k`-step tail recursion under `stack_limit = 32`**, `7.79x` work / `8.71x` bytes contify+lower scaling, full Layer `R2` 4-way differential parity `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB` with alpha-invariant ZIR snapshots) — sealing **100% of Architectural Layer `R2` (`3/10` Rings, `27/59` Goals, `140/280` Tasks)**. Caught and solved `15` independent audit defects across Tracks A/B and Part 2, including quadratic multi-unit UFCS probing (`31.1x -> 5.71x`), nested `HostGroup` capture dominance & joint Fluet-Weeks dominator fixed-point iteration, loop-carried `I8` `owned_flag` RC accounting on borrowed tail parameters, boxed `PreparedModule::Owned`, and redundant `validate_module` elimination.

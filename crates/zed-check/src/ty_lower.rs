@@ -3,20 +3,20 @@
 //! `int[0..=255]`, `f64[0.0..=1.0]`).
 
 use zed_diag::DiagDoc;
-use zed_domains::{Bound, Interval};
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
-use zed_num::Int;
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId, RangeKind, Type as AstType, TypeId as AstTypeId};
-use zed_types::{TypeArena, TypeId};
+use zed_types::TypeId;
 
+use crate::coll_ops::check_key_type;
 use crate::diag::E_UNKNOWN_TYPE;
 use crate::env::TypeEnv;
 use crate::lit::{RangeSpec, lower_range_refinement};
 pub use crate::lit::{
-    eval_const_f64, eval_const_int, parse_float_lexeme, parse_float_singleton, parse_int_lexeme,
+    eval_const_f64, eval_const_int, lower_builtin_type_name, parse_float_lexeme,
+    parse_float_singleton, parse_int_lexeme,
 };
 use crate::record::{StructLowerPlan, collect_raw_struct_fields, finish_struct_lowering};
 
@@ -27,7 +27,9 @@ enum LowerStep {
     FinishRecord(Vec<SymId>),
     FinishAtomApply(SymId, usize),
     FinishArray,
-    FinishSet,
+    FinishSet(Span),
+    FinishMap(Span),
+    FinishRangeType,
     FinishTuple(usize),
     FinishNot,
     FinishAnd(usize),
@@ -36,6 +38,7 @@ enum LowerStep {
     FinishArrow {
         param_count: usize,
         partial: bool,
+        span: Span,
     },
     FinishRange {
         low: Option<ExprId>,
@@ -173,9 +176,22 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let ty = ctx.env.arena.array(elem);
             ctx.out.push(ty);
         }
-        LowerStep::FinishSet => {
+        LowerStep::FinishSet(span) => {
             let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            check_key_type(ctx.env, ctx.interner, elem, span);
             let ty = ctx.env.arena.set(elem);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishMap(span) => {
+            let val = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let key = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            check_key_type(ctx.env, ctx.interner, key, span);
+            let ty = ctx.env.arena.map(key, val);
+            ctx.out.push(ty);
+        }
+        LowerStep::FinishRangeType => {
+            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ty = ctx.env.arena.range(elem);
             ctx.out.push(ty);
         }
         LowerStep::FinishTuple(n) => {
@@ -210,11 +226,13 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
         LowerStep::FinishArrow {
             param_count,
             partial,
+            span,
         } => {
             let ret = ctx.out.pop().unwrap_or(ctx.env.arena.never);
             let start = ctx.out.len().saturating_sub(param_count);
             let params: Vec<TypeId> = ctx.out.drain(start..).collect();
             let ty = if partial && params.len() == 1 {
+                check_key_type(ctx.env, ctx.interner, params[0], span);
                 ctx.env.arena.morphism(params[0], ret, true)
             } else {
                 ctx.env.arena.func(params, ret)
@@ -234,11 +252,32 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
     match ty {
         AstType::Name(path) => lower_named_type(ctx, tid, path, span),
         AstType::Apply { path, args } => {
-            if path.len() == 1 && ctx.interner.resolve(path[0]) == Some("Set") && args.len() == 1 {
-                ctx.work.push(LowerStep::FinishSet);
-                ctx.work.push(LowerStep::Enter(args[0].ty));
-            } else {
-                lower_named_type(ctx, tid, path, span);
+            let head = (path.len() == 1 && !is_user_type_def(ctx.resolved, tid))
+                .then(|| ctx.interner.resolve(path[0]))
+                .flatten();
+            match (head, args.as_slice()) {
+                (Some("Set"), [a0]) => {
+                    ctx.env.resolved_builtin_spans.insert(span);
+                    ctx.work.push(LowerStep::FinishSet(span));
+                    ctx.work.push(LowerStep::Enter(a0.ty));
+                }
+                (Some("Map"), [k, v]) => {
+                    ctx.env.resolved_builtin_spans.insert(span);
+                    ctx.work.push(LowerStep::FinishMap(span));
+                    ctx.work.push(LowerStep::Enter(v.ty));
+                    ctx.work.push(LowerStep::Enter(k.ty));
+                }
+                (Some("Range"), [a0]) => {
+                    ctx.env.resolved_builtin_spans.insert(span);
+                    ctx.work.push(LowerStep::FinishRangeType);
+                    ctx.work.push(LowerStep::Enter(a0.ty));
+                }
+                (Some("Vec"), [a0]) => {
+                    ctx.env.resolved_builtin_spans.insert(span);
+                    ctx.work.push(LowerStep::FinishArray);
+                    ctx.work.push(LowerStep::Enter(a0.ty));
+                }
+                _ => lower_named_type(ctx, tid, path, span),
             }
         }
         AstType::Atom(sym) => ctx.out.push(ctx.env.arena.atom(*sym)),
@@ -340,6 +379,7 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, ty: &AstType, span: Span) {
             ctx.work.push(LowerStep::FinishArrow {
                 param_count: params.len(),
                 partial: *partial,
+                span,
             });
             ctx.work.push(LowerStep::Enter(*ret));
             for p in params.iter().rev() {
@@ -348,6 +388,16 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, ty: &AstType, span: Span) {
         }
         _ => {}
     }
+}
+
+fn is_user_type_def(resolved: &ResolvedUnit, tid: AstTypeId) -> bool {
+    matches!(
+        resolved.type_resolution(tid),
+        Some(Resolution::Single(def_id))
+            if resolved
+                .def(*def_id)
+                .is_some_and(|d| !matches!(d.kind, DefKind::Prelude { .. }))
+    )
 }
 
 fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span: Span) {
@@ -395,6 +445,9 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
         && let Some(name) = ctx.interner.resolve(path[0])
         && let Some(prim) = lower_builtin_type_name(&mut ctx.env.arena, name)
     {
+        if name == "NaN" {
+            ctx.env.resolved_builtin_spans.insert(span);
+        }
         ctx.out.push(prim);
         return;
     }
@@ -409,51 +462,4 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
         format!("unknown type `{display}`"),
     ));
     ctx.out.push(ctx.env.arena.never);
-}
-
-/// Maps every R1 built-in primitive and fixed-width refined integer name to its
-/// canonical [`TypeId`].
-#[must_use]
-pub fn lower_builtin_type_name(arena: &mut TypeArena, name: &str) -> Option<TypeId> {
-    match name {
-        "int" => Some(arena.int_ty),
-        "rat" => Some(arena.rat_ty),
-        "f16" => Some(arena.f16_ty),
-        "bf16" => Some(arena.bf16_ty),
-        "f32" => Some(arena.f32_ty),
-        "f64" => Some(arena.f64_ty),
-        "bool" => Some(arena.bool_ty),
-        "Utf8String" | "String" => Some(arena.str_ty),
-        "Bytes" => Some(arena.bytes_ty),
-        "Unit" => Some(arena.unit),
-        "Never" | "never" => Some(arena.never),
-        "Any" | "any" => Some(arena.any),
-        "Float" => Some(arena.union([arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty])),
-        "Num" => Some(arena.union([
-            arena.int_ty,
-            arena.rat_ty,
-            arena.f16_ty,
-            arena.bf16_ty,
-            arena.f32_ty,
-            arena.f64_ty,
-        ])),
-        "u8" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u8::MAX)))),
-        "u16" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u16::MAX)))),
-        "u32" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u32::MAX)))),
-        "u64" => Some(arena.int_interval(Interval::closed(
-            Bound::Finite(Int::zero()),
-            Bound::Finite(Int::from(u64::MAX)),
-        ))),
-        "i8" => {
-            Some(arena.int_interval(Interval::from_i64(i64::from(i8::MIN), i64::from(i8::MAX))))
-        }
-        "i16" => {
-            Some(arena.int_interval(Interval::from_i64(i64::from(i16::MIN), i64::from(i16::MAX))))
-        }
-        "i32" => {
-            Some(arena.int_interval(Interval::from_i64(i64::from(i32::MIN), i64::from(i32::MAX))))
-        }
-        "i64" => Some(arena.int_interval(Interval::from_i64(i64::MIN, i64::MAX))),
-        _ => None,
-    }
 }

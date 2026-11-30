@@ -1,0 +1,218 @@
+//! Iterative `zed-kernel` lowering for built-in collection constructors,
+//! indexing, membership (`in` / `not in`), concatenation, methods, and
+//! properties (`R3-01` Track B).
+
+use zed_kernel::{Prim, Term, TermId, Value};
+use zed_num::Int;
+use zed_span::Span;
+use zed_syntax::ast::{CallArg, Expr, ExprId};
+
+use crate::coll_ops::CollectionOp;
+use crate::elab::kernel_bridge::KernelLowerer;
+use crate::elab::kernel_bridge_step::{KStep, drain_terms};
+use crate::elab::lower_expr_coll::collect_coll_sources;
+use crate::elab::{ArgSource, ElabError};
+
+/// Collection lowering worklist frames for [`KernelLowerer`].
+pub(crate) enum KCollStep {
+    Op {
+        op: CollectionOp,
+        count: usize,
+        span: Span,
+    },
+    Map {
+        entries: Vec<bool>,
+        span: Span,
+    },
+}
+
+/// Enqueues kernel lowering for a checked built-in [`CollectionOp`] expression.
+pub(crate) fn enter_kcoll_op(
+    ctx: &KernelLowerer<'_>,
+    _eid: ExprId,
+    op: CollectionOp,
+    expr: Expr,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    if op == CollectionOp::MapMake {
+        let Expr::Call { args, .. } = expr else {
+            return Err(ElabError::UnsupportedExpr {
+                kind: "invalid Map constructor expression",
+                span,
+            });
+        };
+        return enter_kmap_make(ctx, &args, span, work);
+    }
+
+    let sources = collect_coll_sources(op, expr, span)?;
+    work.push(KStep::Coll(KCollStep::Op {
+        op,
+        count: sources.len(),
+        span,
+    }));
+    work.push(KStep::PopNonTail);
+    for src in sources.into_iter().rev() {
+        work.push(KStep::EvalArg(src));
+    }
+    work.push(KStep::PushNonTail);
+    Ok(())
+}
+
+/// Executes a [`KCollStep`] completion frame inside [`crate::elab::kernel_bridge_ops`].
+pub(crate) fn run_kcoll_step(
+    ctx: &mut KernelLowerer<'_>,
+    step: KCollStep,
+    vals: &mut Vec<TermId>,
+) -> Result<(), ElabError> {
+    match step {
+        KCollStep::Op { op, count, span } => {
+            let args = drain_terms(vals, count);
+            let out = emit_kcoll_prim(ctx, op, args, span);
+            vals.push(out);
+            Ok(())
+        }
+        KCollStep::Map { entries, span } => {
+            let total: usize = entries.iter().map(|&inl| if inl { 2 } else { 1 }).sum();
+            let raw = drain_terms(vals, total);
+            let mut pairs = Vec::with_capacity(entries.len() * 2);
+            let mut idx = 0usize;
+            for inl in entries {
+                if inl {
+                    pairs.push(raw[idx]);
+                    pairs.push(raw[idx + 1]);
+                    idx += 2;
+                } else {
+                    let pair = raw[idx];
+                    idx += 1;
+                    let i0 = ctx
+                        .arena
+                        .alloc_spanned(Term::Lit(Value::Int(Int::zero())), span);
+                    let i1 = ctx
+                        .arena
+                        .alloc_spanned(Term::Lit(Value::Int(Int::one())), span);
+                    let k = ctx.arena.alloc_spanned(
+                        Term::Prim {
+                            prim: Prim::TupleGet,
+                            args: vec![pair, i0],
+                        },
+                        span,
+                    );
+                    let v = ctx.arena.alloc_spanned(
+                        Term::Prim {
+                            prim: Prim::TupleGet,
+                            args: vec![pair, i1],
+                        },
+                        span,
+                    );
+                    pairs.push(k);
+                    pairs.push(v);
+                }
+            }
+            let out = ctx.arena.alloc_spanned(
+                Term::Prim {
+                    prim: Prim::MapMake,
+                    args: pairs,
+                },
+                span,
+            );
+            vals.push(out);
+            Ok(())
+        }
+    }
+}
+
+fn enter_kmap_make(
+    ctx: &KernelLowerer<'_>,
+    args: &[CallArg],
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    let mut entries = Vec::with_capacity(args.len());
+    let mut sources = Vec::with_capacity(args.len() * 2);
+    for a in args {
+        if let Some(eid) = a.value {
+            if let Some(Expr::Tuple(items)) = ctx.ast.expr(eid)
+                && items.len() == 2
+            {
+                entries.push(true);
+                sources.push(ArgSource::Expr(items[0]));
+                sources.push(ArgSource::Expr(items[1]));
+            } else {
+                entries.push(false);
+                sources.push(ArgSource::Expr(eid));
+            }
+        } else if let Some(sym) = a.label {
+            entries.push(false);
+            sources.push(ArgSource::Pun { sym, span: a.span });
+        }
+    }
+    work.push(KStep::Coll(KCollStep::Map { entries, span }));
+    work.push(KStep::PopNonTail);
+    for src in sources.into_iter().rev() {
+        work.push(KStep::EvalArg(src));
+    }
+    work.push(KStep::PushNonTail);
+    Ok(())
+}
+
+fn emit_kcoll_prim(
+    ctx: &mut KernelLowerer<'_>,
+    op: CollectionOp,
+    mut args: Vec<TermId>,
+    span: Span,
+) -> TermId {
+    let (prim, swap_contains, negated) = match op {
+        CollectionOp::ArrayGet => (Prim::TupleGet, false, false),
+        CollectionOp::ArrayLen => (Prim::ArrayLen, false, false),
+        CollectionOp::ArrayPush => (Prim::ArrayPush, false, false),
+        CollectionOp::ArrayPop => (Prim::ArrayPop, false, false),
+        CollectionOp::ArraySet => (Prim::ArraySet, false, false),
+        CollectionOp::ArraySlice => (Prim::ArraySlice, false, false),
+        CollectionOp::ArrayConcat => (Prim::ArrayConcat, false, false),
+        CollectionOp::MapMake => (Prim::MapMake, false, false),
+        CollectionOp::MapGet | CollectionOp::SetGet => (Prim::MapGet, false, false),
+        CollectionOp::RangeGet => (Prim::RangeGet, false, false),
+        CollectionOp::MapSet => (Prim::MapSet, false, false),
+        CollectionOp::MapRemove => (Prim::MapRemove, false, false),
+        CollectionOp::MapLen | CollectionOp::SetLen | CollectionOp::RangeLen => {
+            (Prim::Count, false, false)
+        }
+        CollectionOp::MapContains | CollectionOp::SetContains | CollectionOp::RangeContains => {
+            (Prim::ContainsKey, true, false)
+        }
+        CollectionOp::MapNotContains
+        | CollectionOp::SetNotContains
+        | CollectionOp::RangeNotContains => (Prim::ContainsKey, true, true),
+        CollectionOp::MapKeys => (Prim::MapKeys, false, false),
+        CollectionOp::MapValues => (Prim::MapValues, false, false),
+        CollectionOp::SetMake => (Prim::SetMake, false, false),
+        CollectionOp::SetInsert => (Prim::SetInsert, false, false),
+        CollectionOp::SetRemove => (Prim::SetRemove, false, false),
+        CollectionOp::SetUnion => (Prim::SetUnion, false, false),
+        CollectionOp::SetInter => (Prim::SetInter, false, false),
+        CollectionOp::SetDiff => (Prim::SetDiff, false, false),
+        CollectionOp::BytesMake => (Prim::BytesMake, false, false),
+        CollectionOp::BytesGet => (Prim::BytesGet, false, false),
+        CollectionOp::BytesLen => (Prim::BytesLen, false, false),
+        CollectionOp::BytesSlice => (Prim::BytesSlice, false, false),
+        CollectionOp::BytesConcat => (Prim::BytesConcat, false, false),
+        CollectionOp::RangeSlice => (Prim::RangeSlice, false, false),
+    };
+    // Kernel `Prim::ContainsKey` takes `(key, collection)` whereas internal order is `(collection, key)`.
+    if swap_contains && args.len() == 2 {
+        args.swap(0, 1);
+    }
+    let inner = ctx.arena.alloc_spanned(Term::Prim { prim, args }, span);
+    if negated {
+        ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::Not,
+                args: vec![inner],
+            },
+            span,
+        )
+    } else {
+        inner
+    }
+}

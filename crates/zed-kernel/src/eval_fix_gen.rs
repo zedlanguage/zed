@@ -267,6 +267,7 @@ impl EvalSession<'_, '_> {
             | Prim::Group
             | Prim::Sum
             | Prim::Refine => self.eval_family_prim(prim, args),
+            p if p.is_coll_prim() => self.eval_coll_prim(p, args),
             _ => eval_prim_scalar(prim, &args, self.atoms).map(EvalOutcome::Value),
         }
     }

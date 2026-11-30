@@ -101,7 +101,7 @@ f(
     m: PartialMap,
     l: LitTypes,
     w: WildRec,
-) -> Utf8String | #outOfBounds = m[0];
+) -> Utf8String | #notFound = m[0];
 "#;
     let (_interner, typed) = check(src);
     assert!(
@@ -139,7 +139,7 @@ arr_cat(a: [int], b: [bool]) -> [int | bool] = a ++ b;
 pow_const() -> 8 = 2 ^ 3;
 pow_unbounded(a: int, b: int) -> int = a ^ b;
 
-range_bubble(x: int, y: int) -> [int] | #divByZero = (x / y)..=10;
+range_bubble(x: int, y: int) -> Range(int) | #divByZero = (x / y)..=10;
 unary_only_atom() -> #err = -#err;
 binary_only_atom() -> #err = #err + 1;
 bad_ord() -> bool = true < false;

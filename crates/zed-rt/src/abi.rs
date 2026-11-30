@@ -5,6 +5,19 @@ use crate::heap::RtError;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+pub use crate::abi_collections::{
+    zed_rt_bytes_cmp, zed_rt_bytes_concat, zed_rt_bytes_get, zed_rt_bytes_len, zed_rt_bytes_new,
+    zed_rt_bytes_slice, zed_rt_pvec_empty, zed_rt_pvec_get, zed_rt_pvec_len, zed_rt_pvec_new,
+    zed_rt_pvec_pop, zed_rt_pvec_push, zed_rt_pvec_set, zed_rt_pvec_slice, zed_rt_range_contains,
+    zed_rt_range_get, zed_rt_range_len, zed_rt_range_new, zed_rt_range_open, zed_rt_range_slice,
+    zed_rt_word_cmp,
+};
+pub use crate::abi_maps::{
+    zed_rt_pmap_contains, zed_rt_pmap_diff, zed_rt_pmap_empty, zed_rt_pmap_get, zed_rt_pmap_insert,
+    zed_rt_pmap_intersect, zed_rt_pmap_len, zed_rt_pmap_remove, zed_rt_pmap_union,
+    zed_rt_pset_contains, zed_rt_pset_diff, zed_rt_pset_empty, zed_rt_pset_insert,
+    zed_rt_pset_intersect, zed_rt_pset_len, zed_rt_pset_remove, zed_rt_pset_union,
+};
 pub use crate::abi_objects::{
     zed_rt_array_get, zed_rt_array_new, zed_rt_array_set_reuse, zed_rt_atom_payload_get,
     zed_rt_atom_payload_new, zed_rt_atom_payload_tag, zed_rt_closure_arity, zed_rt_closure_capture,
@@ -27,6 +40,7 @@ pub(crate) fn error_atom(err: &RtError) -> Word {
         RtError::OutOfBounds { .. } => builtin_atom::OUT_OF_BOUNDS,
         RtError::InvalidUtf8 { .. } => builtin_atom::INVALID_UTF8,
         RtError::OutOfMemory { .. } => builtin_atom::ALLOC_FAILED,
+        RtError::InvalidRange { .. } => builtin_atom::INVALID_LIMIT,
     };
     Word::atom(id)
 }

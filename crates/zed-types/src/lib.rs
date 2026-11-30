@@ -14,6 +14,8 @@ mod arena_repr;
 pub mod atoms;
 /// Wide disjoint value [`Carrier`], [`CarrierMask`], and [`ValueRepr`] classification.
 pub mod carrier;
+/// Collection constructors, key validity (NaN exclusion), `finite()`, and lookup miss-atom rules.
+pub mod coll_rules;
 /// Carrier-partitioned DNF normalizer over scalar and compound types.
 pub mod dnf;
 /// Closed `O(N + M)` Boolean algebra over `Carrier::Atom`.
@@ -27,6 +29,7 @@ pub mod empty;
 mod empty_coll;
 mod empty_fn;
 mod empty_fn_multi;
+mod empty_map;
 mod empty_record;
 mod empty_tuple;
 /// Typed errors and deterministic structural [`TypeRefusal`] diagnostics.
@@ -57,6 +60,10 @@ mod union_witness_synth;
 pub use arena::{TypeArena, TypeId, TypeNode};
 pub use atoms::{atom_tags, extract_atoms, has_atoms, without_atom_tag, without_atoms};
 pub use carrier::{ALL_CARRIERS, CARRIER_COUNT, Carrier, CarrierIter, CarrierMask, ValueRepr};
+pub use coll_rules::{
+    KeyValidity, LookupOutcome, MissAtomKind, classify_lookup, is_finite_collection,
+    is_finite_type, is_provably_infinite_domain, is_valid_key_type,
+};
 pub use dnf::{Dnf, FloatSet, IntClause, IntSet, normalize_diff_dnf, normalize_dnf};
 pub use dnf_atom::{AtomSet, PayloadExpr};
 pub use dnf_compound::{CompoundClause, CompoundDnf};

@@ -135,49 +135,20 @@ fn read_else_handle_kind(
 
 fn read_prim_op(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<PrimOp, CodecError> {
     let offset = r.pos;
-    match r.read_u8()? {
-        0 => Ok(PrimOp::Add),
-        1 => Ok(PrimOp::Sub),
-        2 => Ok(PrimOp::Mul),
-        3 => Ok(PrimOp::Div),
-        4 => Ok(PrimOp::Mod),
-        5 => Ok(PrimOp::Neg),
-        6 => Ok(PrimOp::Abs),
-        7 => Ok(PrimOp::Pow),
-        8 => Ok(PrimOp::Eq),
-        9 => Ok(PrimOp::Ne),
-        10 => Ok(PrimOp::Lt),
-        11 => Ok(PrimOp::Le),
-        12 => Ok(PrimOp::Gt),
-        13 => Ok(PrimOp::Ge),
-        14 => Ok(PrimOp::And),
-        15 => Ok(PrimOp::Or),
-        16 => Ok(PrimOp::Not),
-        17 => Ok(PrimOp::Xor),
-        18 => Ok(PrimOp::BitAnd),
-        19 => Ok(PrimOp::BitOr),
-        20 => Ok(PrimOp::BitXor),
-        21 => Ok(PrimOp::BitNot),
-        22 => Ok(PrimOp::Shl),
-        23 => Ok(PrimOp::Shr),
-        24 => Ok(PrimOp::TupleMake),
+    let tag = r.read_u8()?;
+    if let Some(op) = crate::prim_meta::prim_from_simple_tag(tag) {
+        return Ok(op);
+    }
+    match tag {
         25 => Ok(PrimOp::TupleGet(r.read_u32()?)),
-        26 => Ok(PrimOp::ArrayMake),
-        27 => Ok(PrimOp::ArrayGet),
-        28 => Ok(PrimOp::ArrayLen),
-        29 => Ok(PrimOp::ArraySlice),
         30 => Ok(PrimOp::AtomWrap(r.read_sym(syms)?)),
-        31 => Ok(PrimOp::AtomTag),
-        32 => Ok(PrimOp::AtomPayload),
         33 => Ok(PrimOp::AtomIs(r.read_sym(syms)?)),
-        34 => Ok(PrimOp::RecordMake),
         35 => Ok(PrimOp::RecordGet(r.read_sym(syms)?)),
         36 => Ok(PrimOp::RecordWith(r.read_sym(syms)?)),
-        37 => Ok(PrimOp::IsAnyAtom),
-        tag => Err(CodecError::UnknownTag {
+        other => Err(CodecError::UnknownTag {
             offset,
             what: "prim_op",
-            tag,
+            tag: other,
         }),
     }
 }

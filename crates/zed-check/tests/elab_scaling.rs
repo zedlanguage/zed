@@ -7,9 +7,9 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 
 use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
-use zed_check::{check_unit, elaborate_unit_checked};
+use zed_check::{check_unit, elaborate_unit_checked, standard_prelude_with_collections};
 use zed_intern::Interner;
-use zed_resolve::{PreludeConfig, ResolvedUnit, resolve_unit};
+use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::{ParseOutput, parse_module};
 
@@ -25,10 +25,11 @@ struct Prepared {
 fn prepare(src: &str) -> Prepared {
     let mut interner = Interner::new();
     let parsed = parse_module(FileId(0), src, &mut interner);
-    let prelude = PreludeConfig::standard(&mut interner);
+    let prelude = standard_prelude_with_collections(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
     let _ = interner.intern("divByZero");
     let _ = interner.intern("outOfBounds");
+    let _ = interner.intern("notFound");
     Prepared {
         parsed,
         resolved,
@@ -129,6 +130,17 @@ fn build_r2_records_source(n: usize) -> String {
     src
 }
 
+fn build_r3_collections_source(n: usize) -> String {
+    let mut src = String::with_capacity(n * 300);
+    for i in 0..n {
+        let _ = writeln!(
+            src,
+            "coll_fn_{i}(x: int) -> int = {{\n    m = Map((1, x), (2, {i})).set(3, x + 1);\n    s = Set(1, 2).union(Set(2, 3));\n    b = Bytes(1, 2) ++ Bytes(3, 4);\n    r = (0..=10).slice(1, 5);\n    v = [10, 20, 30];\n    hit = m[1] else #notFound -> 0;\n    in_s = if 2 in s {{ 1 }} else {{ 0 }};\n    v[0] + hit + in_s + b.len + r.len\n}};"
+        );
+    }
+    src
+}
+
 #[test]
 fn elab_scaling_suite() -> Result<(), Box<dyn Error>> {
     let r1 = check_scaling(
@@ -157,5 +169,14 @@ fn elab_scaling_suite() -> Result<(), Box<dyn Error>> {
         run_check_and_elab,
     )?;
     assert_scaling(&r3);
+
+    let r4 = check_scaling(
+        "elab_r3_collections_module",
+        24,
+        3,
+        |n| prepare(&build_r3_collections_source(n)),
+        run_check_and_elab,
+    )?;
+    assert_scaling(&r4);
     Ok(())
 }

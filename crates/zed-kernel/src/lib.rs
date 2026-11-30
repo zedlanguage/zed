@@ -14,6 +14,8 @@
 //! 7. `Port` — sole boundary to the outside world
 
 pub mod analysis;
+mod coll_prims;
+mod coll_seq_prims;
 pub mod error;
 pub mod eval;
 mod eval_fix_gen;
@@ -31,6 +33,7 @@ pub mod port;
 pub mod prim;
 pub mod reduce;
 pub mod term;
+mod term_prim;
 pub mod value;
 
 use std::collections::BTreeMap;

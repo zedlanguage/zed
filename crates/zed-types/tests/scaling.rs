@@ -9,7 +9,10 @@ use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scal
 use zed_domains::{FloatInterval64, Interval};
 use zed_intern::Interner;
 use zed_num::CanonF64;
-use zed_types::{SubtypeChecker, TypeArena, format_type, record_with_field};
+use zed_types::{
+    KeyValidity, LookupOutcome, SubtypeChecker, TypeArena, classify_lookup, format_type,
+    is_finite_collection, is_valid_key_type, record_with_field,
+};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -278,8 +281,51 @@ fn zed_types_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&record_rep);
 
+    // 7. R3-01 collections: Map, Set, Bytes, Range, length-refined Array subtyping + rules + print.
+    let coll_rep = check_scaling(
+        "collections_subtyping_and_key_check",
+        256,
+        3,
+        |n| n,
+        |&n| {
+            let mut arena = TypeArena::new();
+            let interner = Interner::new();
+            let mut acc_len = 0usize;
+            for i in 0..n {
+                let lo = i as i64;
+                let k_sub = arena.int_interval(Interval::from_i64(lo, lo + 2));
+                let k_sup = arena.int_interval(Interval::from_i64(lo, lo + 5));
+                let m_sub = arena.map(k_sub, arena.bool_true);
+                let m_sup = arena.map(k_sup, arena.bool_ty);
+                let s_sub = arena.set(k_sub);
+                let s_sup = arena.set(k_sup);
+                let r_sub = arena.finite_range(k_sub);
+                let r_sup = arena.range(arena.int_ty);
+                let a_fix = arena.array_exact_len(arena.int_ty, (i % 16) + 2);
+                let a_any = arena.array(arena.int_ty);
+                let mut checker = SubtypeChecker::new(&arena);
+                assert!(checker.is_subtype(m_sub, m_sup).unwrap());
+                assert!(checker.is_subtype(s_sub, s_sup).unwrap());
+                assert!(checker.is_subtype(r_sub, r_sup).unwrap());
+                assert!(checker.is_subtype(a_fix, a_any).unwrap());
+                assert_eq!(is_valid_key_type(&arena, k_sub), KeyValidity::Valid);
+                assert!(is_finite_collection(&arena, m_sub));
+                assert!(!is_finite_collection(&arena, r_sup));
+                let idx0 = arena.int_interval(Interval::from_i64(0, 0));
+                assert!(matches!(
+                    classify_lookup(&mut arena, a_fix, idx0),
+                    LookupOutcome::Total(_)
+                ));
+                acc_len += format_type(&arena, &interner, m_sub).len();
+            }
+            black_box(acc_len);
+        },
+    )
+    .unwrap();
+    assert_scaling(&coll_rep);
+
     eprintln!(
-        "ZED-TYPES SCALING SUMMARY:\n  type_arena_hash_consing:                work={:.2}x ({:?}) bytes={:.2}x\n  union_inter_canonicalize:               work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_scalars_and_atoms:   work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_tuples_and_arrows:   work={:.2}x ({:?}) bytes={:.2}x\n  ty_doc_canonical_printing:              work={:.2}x ({:?}) bytes={:.2}x\n  structural_records_subtyping_and_print: work={:.2}x ({:?}) bytes={:.2}x",
+        "ZED-TYPES SCALING SUMMARY:\n  type_arena_hash_consing:                work={:.2}x ({:?}) bytes={:.2}x\n  union_inter_canonicalize:               work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_scalars_and_atoms:   work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_tuples_and_arrows:   work={:.2}x ({:?}) bytes={:.2}x\n  ty_doc_canonical_printing:              work={:.2}x ({:?}) bytes={:.2}x\n  structural_records_subtyping_and_print: work={:.2}x ({:?}) bytes={:.2}x\n  collections_subtyping_and_key_check:    work={:.2}x ({:?}) bytes={:.2}x",
         intern_rep.work_ratio,
         intern_rep.metric,
         intern_rep.bytes_ratio.unwrap_or(0.0),
@@ -298,5 +344,8 @@ fn zed_types_o_n_log_n_scaling_suite() {
         record_rep.work_ratio,
         record_rep.metric,
         record_rep.bytes_ratio.unwrap_or(0.0),
+        coll_rep.work_ratio,
+        coll_rep.metric,
+        coll_rep.bytes_ratio.unwrap_or(0.0),
     );
 }

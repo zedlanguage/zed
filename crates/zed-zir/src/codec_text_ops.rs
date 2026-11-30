@@ -133,39 +133,37 @@ fn push_type_emit<'a>(
             write_escaped_str(out, interner.resolve_or_empty(*sym));
             out.push(')');
         }
-        ZirType::Tuple(elems) => {
-            out.push_str("(tuple");
+        ZirType::Tuple(items) | ZirType::Union(items) => {
+            out.push_str(if matches!(ty, ZirType::Tuple(_)) {
+                "(tuple"
+            } else {
+                "(union"
+            });
             stack.push(TypeEmit::Raw(")"));
-            for elem in elems.iter().rev() {
-                stack.push(TypeEmit::Ty(elem));
-                stack.push(TypeEmit::Raw(" "));
-            }
+            push_spaced_types(items, stack);
         }
-        ZirType::Array(elem) => {
-            out.push_str("(array ");
+        ZirType::Array(elem) | ZirType::Set(elem) | ZirType::Range(elem) => {
+            out.push_str(match ty {
+                ZirType::Array(_) => "(array ",
+                ZirType::Set(_) => "(set ",
+                _ => "(range ",
+            });
             stack.push(TypeEmit::Raw(")"));
             stack.push(TypeEmit::Ty(elem));
+        }
+        ZirType::Map(k, v) => {
+            out.push_str("(map ");
+            stack.push(TypeEmit::Raw(")"));
+            stack.push(TypeEmit::Ty(v));
+            stack.push(TypeEmit::Raw(" "));
+            stack.push(TypeEmit::Ty(k));
         }
         ZirType::Function { params, results } => {
             out.push_str("(fn (params");
             stack.push(TypeEmit::Raw("))"));
-            for res in results.iter().rev() {
-                stack.push(TypeEmit::Ty(res));
-                stack.push(TypeEmit::Raw(" "));
-            }
+            push_spaced_types(results, stack);
             stack.push(TypeEmit::Raw(") (results"));
-            for param in params.iter().rev() {
-                stack.push(TypeEmit::Ty(param));
-                stack.push(TypeEmit::Raw(" "));
-            }
-        }
-        ZirType::Union(alts) => {
-            out.push_str("(union");
-            stack.push(TypeEmit::Raw(")"));
-            for alt in alts.iter().rev() {
-                stack.push(TypeEmit::Ty(alt));
-                stack.push(TypeEmit::Raw(" "));
-            }
+            push_spaced_types(params, stack);
         }
         ZirType::Record(fields) => {
             out.push_str("(record");
@@ -176,6 +174,13 @@ fn push_type_emit<'a>(
                 stack.push(TypeEmit::FieldName(*name));
             }
         }
+    }
+}
+
+fn push_spaced_types<'a>(items: &'a [ZirType], stack: &mut Vec<TypeEmit<'a>>) {
+    for item in items.iter().rev() {
+        stack.push(TypeEmit::Ty(item));
+        stack.push(TypeEmit::Raw(" "));
     }
 }
 
@@ -288,50 +293,22 @@ fn write_else_handle_text(
 }
 
 fn write_prim_op(out: &mut String, op: PrimOp, interner: &Interner) {
+    if let Some((_, name)) = crate::prim_meta::prim_simple_meta(op) {
+        out.push_str(name);
+        return;
+    }
     match op {
-        PrimOp::Add => out.push_str("add"),
-        PrimOp::Sub => out.push_str("sub"),
-        PrimOp::Mul => out.push_str("mul"),
-        PrimOp::Div => out.push_str("div"),
-        PrimOp::Mod => out.push_str("mod"),
-        PrimOp::Neg => out.push_str("neg"),
-        PrimOp::Abs => out.push_str("abs"),
-        PrimOp::Pow => out.push_str("pow"),
-        PrimOp::Eq => out.push_str("eq"),
-        PrimOp::Ne => out.push_str("ne"),
-        PrimOp::Lt => out.push_str("lt"),
-        PrimOp::Le => out.push_str("le"),
-        PrimOp::Gt => out.push_str("gt"),
-        PrimOp::Ge => out.push_str("ge"),
-        PrimOp::And => out.push_str("and"),
-        PrimOp::Or => out.push_str("or"),
-        PrimOp::Not => out.push_str("not"),
-        PrimOp::Xor => out.push_str("xor"),
-        PrimOp::BitAnd => out.push_str("bit-and"),
-        PrimOp::BitOr => out.push_str("bit-or"),
-        PrimOp::BitXor => out.push_str("bit-xor"),
-        PrimOp::BitNot => out.push_str("bit-not"),
-        PrimOp::Shl => out.push_str("shl"),
-        PrimOp::Shr => out.push_str("shr"),
-        PrimOp::TupleMake => out.push_str("tuple-make"),
         PrimOp::TupleGet(idx) => {
             let _ = write!(out, "tuple-get {idx}");
         }
-        PrimOp::ArrayMake => out.push_str("array-make"),
-        PrimOp::ArrayGet => out.push_str("array-get"),
-        PrimOp::ArrayLen => out.push_str("array-len"),
-        PrimOp::ArraySlice => out.push_str("array-slice"),
         PrimOp::AtomWrap(sym) => {
             out.push_str("atom-wrap ");
             write_escaped_str(out, interner.resolve_or_empty(sym));
         }
-        PrimOp::AtomTag => out.push_str("atom-tag"),
-        PrimOp::AtomPayload => out.push_str("atom-payload"),
         PrimOp::AtomIs(sym) => {
             out.push_str("atom-is ");
             write_escaped_str(out, interner.resolve_or_empty(sym));
         }
-        PrimOp::RecordMake => out.push_str("record-make"),
         PrimOp::RecordGet(sym) => {
             out.push_str("record-get ");
             write_escaped_str(out, interner.resolve_or_empty(sym));
@@ -340,7 +317,7 @@ fn write_prim_op(out: &mut String, op: PrimOp, interner: &Interner) {
             out.push_str("record-with ");
             write_escaped_str(out, interner.resolve_or_empty(sym));
         }
-        PrimOp::IsAnyAtom => out.push_str("is-any-atom"),
+        _ => {}
     }
 }
 

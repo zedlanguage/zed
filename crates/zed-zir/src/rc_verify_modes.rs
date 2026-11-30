@@ -3,8 +3,11 @@
 use zed_ds::{DenseMap, Id};
 
 use crate::error::ZirError;
-use crate::ir::{ApplyTarget, NodeId, NodeKind, PortOp, Region, RegionId, ValueId, ZirModule};
-use crate::rc_borrow::{prim_consumes_operands, value_needs_rc};
+use crate::ir::{
+    ApplyTarget, NodeId, NodeKind, PortOp, PrimOp, Region, RegionId, ValueId, ZirModule,
+};
+use crate::prim_meta::prim_consumes_slot;
+use crate::rc_borrow::value_needs_rc;
 use crate::rc_model::{ModuleRcPlan, RcPlanError, RegionRcPlan};
 use crate::rc_plan::OwnershipMode;
 use crate::rc_reuse::{RcOp, ReuseLayout, alloc_layout};
@@ -207,9 +210,7 @@ fn verify_node_modes(
     }
 
     match kind {
-        NodeKind::Prim(op) if prim_consumes_operands(op) => {
-            expect_rc_owned_slots(module, rid, nid, inputs, in_modes, 0)
-        }
+        NodeKind::Prim(op) => verify_prim_modes(module, rid, nid, op, inputs, in_modes),
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         } => {
@@ -247,13 +248,39 @@ fn verify_node_modes(
             body, param_count, ..
         } => verify_lambda_modes(module, plan, rid, nid, body, param_count, inputs, in_modes),
         NodeKind::Const(_)
-        | NodeKind::Prim(_)
         | NodeKind::PortCall {
             op: PortOp::Read, ..
         }
         | NodeKind::LoadParam { .. }
         | NodeKind::Return => expect_borrowed_range(rid, nid, in_modes, 0..in_modes.len()),
     }
+}
+
+fn verify_prim_modes(
+    module: &ZirModule,
+    rid: RegionId,
+    nid: NodeId,
+    op: PrimOp,
+    inputs: &[ValueId],
+    in_modes: &[OwnershipMode],
+) -> Result<(), RcPlanError> {
+    for (slot, (&inp, &got)) in inputs.iter().zip(in_modes.iter()).enumerate() {
+        let expected = if value_needs_rc(module, inp) && prim_consumes_slot(op, slot) {
+            OwnershipMode::Owned
+        } else {
+            OwnershipMode::Borrowed
+        };
+        if got != expected {
+            return Err(RcPlanError::ModeMismatch {
+                region: rid,
+                node: nid,
+                slot,
+                expected,
+                got,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn expect_borrowed_range(

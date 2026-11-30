@@ -1,11 +1,12 @@
 //! Carrier-mask computation and Perceus RC value representation classification
 //! for [`TypeArena`].
 
-use zed_domains::{Bound, IntDomain};
-use zed_num::Int;
+use zed_domains::{Bound, Congruence, IntDomain, Interval};
+use zed_num::{DEFAULT_CRT_MAX_BITS, Int};
 
 use crate::arena::{TypeArena, TypeId, TypeNode, is_int_top};
 use crate::carrier::{Carrier, CarrierMask, ValueRepr};
+use crate::coll_rules::is_finite_type;
 
 pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMask {
     match node {
@@ -24,9 +25,10 @@ pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMas
         TypeNode::Tuple(_) => Carrier::Tuple.mask(),
         TypeNode::Record(_) => Carrier::Struct.mask(),
         TypeNode::Fn { .. } => Carrier::Fn.mask(),
-        TypeNode::Array(_) => Carrier::Array.mask(),
+        TypeNode::Array { .. } => Carrier::Array.mask(),
         TypeNode::Set(_) => Carrier::Set.mask(),
         TypeNode::Morphism { .. } => Carrier::Map.mask(),
+        TypeNode::Range { .. } => Carrier::Range.mask(),
         TypeNode::Union(items) => items
             .iter()
             .fold(CarrierMask::EMPTY, |acc, &id| acc.union(arena.carriers(id))),
@@ -90,9 +92,10 @@ pub(crate) fn classify_type_repr(arena: &TypeArena, id: TypeId) -> ValueRepr {
             | TypeNode::Tuple(_)
             | TypeNode::Record(_)
             | TypeNode::Fn { .. }
-            | TypeNode::Array(_)
+            | TypeNode::Array { .. }
             | TypeNode::Set(_)
-            | TypeNode::Morphism { .. } => ValueRepr::HeapRc,
+            | TypeNode::Morphism { .. }
+            | TypeNode::Range { .. } => ValueRepr::HeapRc,
             TypeNode::Union(items) => {
                 stack.extend(items.iter().copied());
                 continue;
@@ -125,4 +128,111 @@ fn int_fits_machine_word(dom: &IntDomain) -> bool {
     let fits_i64 = *lo >= Int::from(i64::MIN) && *hi <= Int::from(i64::MAX);
     let fits_u64 = !lo.is_negative() && *hi <= Int::from(u64::MAX);
     fits_i64 || fits_u64
+}
+
+impl TypeArena {
+    /// Interns an unconstrained-length array / persistent vector type `[elem]`.
+    pub fn array(&mut self, elem: TypeId) -> TypeId {
+        self.intern_raw(TypeNode::Array { elem, len: None })
+    }
+
+    /// Interns a length-refined array / persistent vector type `[elem; len]`.
+    ///
+    /// Intersects `len` with `int[0..]`, collapsing empty length domains to `never`
+    /// and unconstrained `int[0..]` to `len: None`.
+    pub fn array_len(&mut self, elem: TypeId, len: IntDomain) -> TypeId {
+        let nonneg = nonneg_int_domain();
+        let Ok(Some(reduced)) = len.meet(&nonneg, DEFAULT_CRT_MAX_BITS) else {
+            return self.never;
+        };
+        let stored = if is_unconstrained_nonneg(&reduced) {
+            None
+        } else {
+            Some(reduced)
+        };
+        self.intern_raw(TypeNode::Array { elem, len: stored })
+    }
+
+    /// Interns an exact-length array type `[elem; n]`.
+    pub fn array_exact_len(&mut self, elem: TypeId, n: usize) -> TypeId {
+        let len_int = Int::from(i128::try_from(n).unwrap_or(i128::MAX));
+        self.array_len(elem, IntDomain::singleton(len_int))
+    }
+
+    /// Interns a set type `Set(elem)`.
+    pub fn set(&mut self, elem: TypeId) -> TypeId {
+        self.intern_raw(TypeNode::Set(elem))
+    }
+
+    /// Interns a finite canonical map type `Map(key, val)` (`guarantee = never`,
+    /// `permission = key`, `finite = true`).
+    pub fn map(&mut self, key: TypeId, val: TypeId) -> TypeId {
+        self.intern_raw(TypeNode::Morphism {
+            guarantee: self.never,
+            permission: key,
+            val,
+            finite: true,
+        })
+    }
+
+    /// Interns a morphism type `key -> val` (exact) or `key ->? val` (partial).
+    pub fn morphism(&mut self, key: TypeId, val: TypeId, partial: bool) -> TypeId {
+        let guarantee = if partial { self.never } else { key };
+        self.intern_raw(TypeNode::Morphism {
+            guarantee,
+            permission: key,
+            val,
+            finite: false,
+        })
+    }
+
+    /// Interns a general two-bound morphism `(guarantee .. permission) -> val`
+    /// with optional static finiteness (`finite`).
+    pub fn bounded_morphism(
+        &mut self,
+        guarantee: TypeId,
+        permission: TypeId,
+        val: TypeId,
+        finite: bool,
+    ) -> TypeId {
+        self.intern_raw(TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            finite,
+        })
+    }
+
+    /// Interns a range type `Range(elem)` (canonicalizing `finite = true` when
+    /// `elem` is statically finite).
+    pub fn range(&mut self, elem: TypeId) -> TypeId {
+        let finite = is_finite_type(self, elem);
+        self.intern_raw(TypeNode::Range { elem, finite })
+    }
+
+    /// Interns a statically finite range type `Range(elem)[finite]`.
+    pub fn finite_range(&mut self, elem: TypeId) -> TypeId {
+        self.intern_raw(TypeNode::Range { elem, finite: true })
+    }
+}
+
+/// Returns the canonical non-negative integer domain `int[0..]`.
+#[must_use]
+pub(crate) fn nonneg_int_domain() -> IntDomain {
+    IntDomain::reduce(Interval::at_least(Int::zero()), Congruence::top(), None)
+        .unwrap_or_else(IntDomain::top)
+}
+
+/// Returns `true` when `dom` represents the unconstrained domain `int[0..]`.
+#[must_use]
+pub(crate) fn is_unconstrained_nonneg(dom: &IntDomain) -> bool {
+    dom.finite_set().is_none()
+        && dom.congruence().is_top()
+        && matches!(
+            dom.interval(),
+            Interval::Range {
+                lo: Bound::Finite(lo),
+                hi: Bound::PosInf,
+            } if lo.is_zero()
+        )
 }

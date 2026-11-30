@@ -9,6 +9,7 @@
 
 mod block_plan;
 mod kernel_bridge;
+mod kernel_bridge_coll;
 mod kernel_bridge_flow;
 mod kernel_bridge_ops;
 mod kernel_bridge_pat;
@@ -21,6 +22,7 @@ mod kernel_bridge_with;
 pub mod lower_closure;
 pub mod lower_expr;
 mod lower_expr_call;
+mod lower_expr_coll;
 mod lower_expr_ctrl;
 mod lower_expr_decl;
 mod lower_expr_else;

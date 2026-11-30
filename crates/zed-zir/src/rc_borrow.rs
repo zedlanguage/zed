@@ -14,9 +14,10 @@ use zed_ds::{BitSet, DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId};
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
 use crate::ir::{
-    ApplyTarget, FuncId, IdSpan, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueId, ValueOrigin,
+    ApplyTarget, FuncId, IdSpan, NodeId, NodeKind, PortOp, RegionId, ValueId, ValueOrigin,
     ZirModule,
 };
+use crate::prim_meta::prim_consumes_slot;
 use crate::rc_liveness::ModuleLiveness;
 use crate::rc_plan::OwnershipMode;
 
@@ -57,19 +58,6 @@ impl BorrowPlan {
 #[inline]
 pub(crate) fn value_needs_rc(module: &ZirModule, value: ValueId) -> bool {
     module.edge_fact(value).is_some_and(EdgeFact::needs_rc)
-}
-
-/// Returns `true` when `op` stores its operands into a newly allocated heap object.
-#[inline]
-pub(crate) const fn prim_consumes_operands(op: PrimOp) -> bool {
-    matches!(
-        op,
-        PrimOp::TupleMake
-            | PrimOp::ArrayMake
-            | PrimOp::AtomWrap(_)
-            | PrimOp::RecordMake
-            | PrimOp::RecordWith(_)
-    )
 }
 
 /// Infers Perceus [`OwnershipMode`] assignments across all functions, regions,
@@ -181,7 +169,13 @@ impl<'a> BorrowCtx<'a> {
         let inputs = self.module.node_inputs(nid).unwrap_or(&[]);
 
         match node.kind {
-            NodeKind::Prim(op) if prim_consumes_operands(op) => self.seed_local_inputs(rid, inputs),
+            NodeKind::Prim(op) => {
+                for (slot, &inp) in inputs.iter().enumerate() {
+                    if prim_consumes_slot(op, slot) && self.is_local_candidate(rid, inp) {
+                        self.seed(inp);
+                    }
+                }
+            }
             NodeKind::Lambda {
                 body, param_count, ..
             } => {
@@ -225,7 +219,6 @@ impl<'a> BorrowCtx<'a> {
                 }
             }
             NodeKind::Const(_)
-            | NodeKind::Prim(_)
             | NodeKind::PortCall {
                 op: PortOp::Read, ..
             }
@@ -405,7 +398,7 @@ fn compute_node_input_modes(
                 return OwnershipMode::Borrowed;
             }
             match kind {
-                NodeKind::Prim(op) => mode_of(prim_consumes_operands(op)),
+                NodeKind::Prim(op) => mode_of(prim_consumes_slot(op, slot)),
                 NodeKind::Lambda { .. } => OwnershipMode::Owned,
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(fid),

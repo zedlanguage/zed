@@ -134,3 +134,29 @@ fn join_float_domains(a: FloatDomain, b: FloatDomain) -> FloatDomain {
         _ => FloatDomain::top(a.kind()),
     }
 }
+
+/// Converts a semantic [`TypeId`] into its best sound [`zed_domains::ScalarDomain`]
+/// approximation for `zed-domains::preimage::narrow_guard`.
+#[must_use]
+pub fn type_to_scalar_domain(arena: &TypeArena, ty: TypeId) -> zed_domains::ScalarDomain {
+    use zed_domains::ScalarDomain;
+    match arena.get(ty) {
+        Some(TypeNode::Never) => ScalarDomain::Bottom,
+        Some(TypeNode::Int(dom)) => ScalarDomain::Int(dom.clone()),
+        Some(TypeNode::Float(fd)) => match fd {
+            FloatDomain::F64(iv) => ScalarDomain::Float64(*iv),
+            FloatDomain::F32(iv) => ScalarDomain::Float32(*iv),
+            FloatDomain::F16(iv) => ScalarDomain::Float16(*iv),
+            FloatDomain::Bf16(iv) => ScalarDomain::Bf16(*iv),
+        },
+        Some(TypeNode::Diff(lhs, _)) => type_to_scalar_domain(arena, *lhs),
+        Some(TypeNode::Inter(items)) => items
+            .iter()
+            .find_map(|&item| match arena.get(item) {
+                Some(TypeNode::Int(d)) => Some(ScalarDomain::Int(d.clone())),
+                _ => None,
+            })
+            .unwrap_or(ScalarDomain::Top),
+        _ => ScalarDomain::Top,
+    }
+}

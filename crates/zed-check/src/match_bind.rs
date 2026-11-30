@@ -464,7 +464,7 @@ fn pat_has_binders_or_nested_or(ast: &AstArena, root: PatId) -> bool {
 
 fn extract_array_elem_ty(arena: &TypeArena, ty: TypeId) -> TypeId {
     match arena.get(ty) {
-        Some(TypeNode::Array(elem)) => *elem,
+        Some(TypeNode::Array { elem, .. }) => *elem,
         _ => arena.any,
     }
 }

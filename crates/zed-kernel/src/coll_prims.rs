@@ -1,0 +1,221 @@
+//! Collection primitive evaluation (`Array*`, `Map*`, `Set*`, `Bytes*`,
+//! `RangeSlice`) for the reference kernel.
+
+use std::collections::BTreeMap;
+
+use crate::coll_seq_prims::{eval_array_prim, eval_bytes_prim, eval_range_get, eval_range_slice};
+use crate::error::{BuiltinAtoms, KernelError};
+use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
+use crate::term::Prim;
+use crate::value::{Value, merge_failure_atoms};
+
+impl EvalSession<'_, '_> {
+    /// Evaluates collection primitives on already-evaluated operand values.
+    pub(crate) fn eval_coll_prim(
+        &mut self,
+        prim: Prim,
+        args: Vec<Value>,
+    ) -> Result<EvalOutcome, KernelError> {
+        break_to_outcome(self.eval_coll_prim_inner(prim, args))
+    }
+
+    fn eval_coll_prim_inner(
+        &mut self,
+        prim: Prim,
+        args: Vec<Value>,
+    ) -> Result<EvalOutcome, EvalBreak> {
+        let val = match prim {
+            Prim::ArrayLen
+            | Prim::ArrayPush
+            | Prim::ArrayPop
+            | Prim::ArraySet
+            | Prim::ArraySlice
+            | Prim::ArrayConcat => eval_array_prim(prim, args, self.atoms)?,
+            Prim::BytesMake
+            | Prim::BytesLen
+            | Prim::BytesGet
+            | Prim::BytesSlice
+            | Prim::BytesConcat => eval_bytes_prim(prim, args, self.atoms)?,
+            Prim::RangeGet => eval_range_get(args, self.atoms)?,
+            Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
+            Prim::MapMake => eval_coll_make(true, prim, args)?,
+            Prim::SetMake => eval_coll_make(false, prim, args)?,
+            _ => self.eval_map_set_prim(prim, args)?,
+        };
+        Ok(EvalOutcome::Value(val))
+    }
+
+    fn materialize_checked(
+        &mut self,
+        prim: Prim,
+        op_name: &'static str,
+        val: Value,
+    ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
+        match val {
+            Value::Family(map) => Ok(map),
+            other => {
+                let Some(fid) = self.families.ensure_family_id(other) else {
+                    return Err(KernelError::TypeMismatch { prim }.into());
+                };
+                if self.families.is_unbounded(fid) {
+                    return Err(KernelError::UnboundedFamily(op_name).into());
+                }
+                self.materialize_family_id(fid)
+            }
+        }
+    }
+
+    fn eval_map_set_prim(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
+        match prim {
+            Prim::MapGet => {
+                let [base, key] = take_n::<2>(args, prim)?;
+                if base.is_atom() {
+                    return Ok(base);
+                }
+                let map = self.materialize_checked(prim, "map.get", base)?;
+                Ok(map
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| Value::atom(self.atoms.not_found)))
+            }
+            Prim::MapSet => {
+                let [base, key, val] = take_n::<3>(args, prim)?;
+                if base.is_atom() {
+                    return Ok(base);
+                }
+                let mut map = self.materialize_checked(prim, "map.set", base)?;
+                map.insert(key, val);
+                Ok(Value::Family(map))
+            }
+            Prim::MapRemove | Prim::SetRemove => {
+                let [base, key] = take_n::<2>(args, prim)?;
+                if base.is_atom() {
+                    return Ok(base);
+                }
+                let mut map = self.materialize_checked(prim, "remove", base)?;
+                map.remove(&key);
+                Ok(Value::Family(map))
+            }
+            Prim::MapKeys | Prim::MapValues => {
+                let [base] = take_n::<1>(args, prim)?;
+                if base.is_atom() {
+                    return Ok(base);
+                }
+                let op_name = if prim == Prim::MapKeys {
+                    "keys"
+                } else {
+                    "values"
+                };
+                let map = self.materialize_checked(prim, op_name, base)?;
+                let elems = if prim == Prim::MapKeys {
+                    map.into_keys().collect()
+                } else {
+                    map.into_values().collect()
+                };
+                Ok(Value::Tuple(elems))
+            }
+            Prim::SetInsert => {
+                let [base, elem] = take_n::<2>(args, prim)?;
+                if base.is_atom() {
+                    return Ok(base);
+                }
+                let mut map = self.materialize_checked(prim, "set.insert", base)?;
+                map.insert(elem.clone(), elem);
+                Ok(Value::Family(map))
+            }
+            _ => self.eval_set_binary(prim, args),
+        }
+    }
+
+    fn eval_set_binary(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
+        let [lhs, rhs] = take_n::<2>(args, prim)?;
+        if lhs.is_atom() || rhs.is_atom() {
+            return propagate_args(
+                prim,
+                &[(&lhs, lhs.is_family_like()), (&rhs, rhs.is_family_like())],
+                self.atoms,
+            )
+            .map_err(EvalBreak::Err);
+        }
+        let op_name = match prim {
+            Prim::SetUnion => "set.union",
+            Prim::SetInter => "set.inter",
+            _ => "set.diff",
+        };
+        let mut lm = self.materialize_checked(prim, op_name, lhs)?;
+        let rm = self.materialize_checked(prim, op_name, rhs)?;
+        if prim == Prim::SetUnion {
+            lm.extend(rm);
+        } else {
+            retain_sorted_set(&mut lm, &rm, prim == Prim::SetInter);
+        }
+        Ok(Value::Family(lm))
+    }
+}
+
+fn retain_sorted_set(
+    lm: &mut BTreeMap<Value, Value>,
+    rm: &BTreeMap<Value, Value>,
+    keep_matches: bool,
+) {
+    let mut rit = rm.keys().peekable();
+    lm.retain(|k, _| {
+        let mut found = false;
+        while let Some(&rk) = rit.peek() {
+            match rk.cmp(k) {
+                std::cmp::Ordering::Less => {
+                    rit.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    rit.next();
+                    found = true;
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        found == keep_matches
+    });
+}
+
+fn eval_coll_make(is_map: bool, prim: Prim, args: Vec<Value>) -> Result<Value, KernelError> {
+    let mut map = BTreeMap::new();
+    if is_map {
+        if !args.len().is_multiple_of(2) {
+            return Err(KernelError::TypeMismatch { prim });
+        }
+        let mut it = args.into_iter();
+        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+            map.insert(k, v);
+        }
+    } else {
+        for elem in args {
+            map.insert(elem.clone(), elem);
+        }
+    }
+    Ok(Value::Family(map))
+}
+
+pub(crate) fn propagate_args(
+    prim: Prim,
+    args: &[(&Value, bool)],
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
+    let mut found = Vec::new();
+    for &(val, valid) in args {
+        if val.is_atom() {
+            found.push(val.clone());
+        } else if !valid {
+            return Err(KernelError::TypeMismatch { prim });
+        }
+    }
+    Ok(merge_failure_atoms(found, atoms))
+}
+
+pub(crate) fn take_n<const N: usize>(
+    args: Vec<Value>,
+    prim: Prim,
+) -> Result<[Value; N], KernelError> {
+    args.try_into()
+        .map_err(|_| KernelError::TypeMismatch { prim })
+}

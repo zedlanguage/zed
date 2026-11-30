@@ -288,9 +288,17 @@ fn parse_cost(lex: &mut TextLexer<'_>) -> Result<CostHint, CodecError> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnaryTextType {
+    Array,
+    Set,
+    Range,
+}
+
 enum TypeFrame {
     Tuple(Vec<ZirType>),
-    Array,
+    Unary(UnaryTextType),
+    Map(Option<ZirType>),
     Union(Vec<ZirType>),
     Record(Vec<(zed_intern::SymId, ZirType)>),
     RecordField(zed_intern::SymId),
@@ -357,10 +365,29 @@ fn attach_parsed_type(
             results.push(ty);
             Ok(AttachResult::Consumed)
         }
-        Some(TypeFrame::Array) => {
+        Some(TypeFrame::Unary(kind)) => {
+            let kind = *kind;
             stack.pop();
             lex.expect_rparen()?;
-            Ok(AttachResult::NextPending(ZirType::Array(Box::new(ty))))
+            let wrapped = match kind {
+                UnaryTextType::Array => ZirType::Array(Box::new(ty)),
+                UnaryTextType::Set => ZirType::Set(Box::new(ty)),
+                UnaryTextType::Range => ZirType::Range(Box::new(ty)),
+            };
+            Ok(AttachResult::NextPending(wrapped))
+        }
+        Some(TypeFrame::Map(slot)) => {
+            if let Some(k) = slot.take() {
+                stack.pop();
+                lex.expect_rparen()?;
+                Ok(AttachResult::NextPending(ZirType::Map(
+                    Box::new(k),
+                    Box::new(ty),
+                )))
+            } else {
+                *slot = Some(ty);
+                Ok(AttachResult::Consumed)
+            }
         }
         Some(TypeFrame::RecordField(_)) => {
             if let Some(TypeFrame::RecordField(name)) = stack.pop() {
@@ -410,7 +437,7 @@ fn finish_rparen_frame(
             lex.expect_rparen()?;
             Ok(Some(ZirType::Function { params, results }))
         }
-        TypeFrame::Array | TypeFrame::RecordField(_) => {
+        TypeFrame::Unary(_) | TypeFrame::Map(_) | TypeFrame::RecordField(_) => {
             Err(lex.err("expected element type inside compound type"))
         }
     }
@@ -437,45 +464,36 @@ fn parse_one_type_step(
         return Ok(Some(ty));
     }
     lex.expect_lparen()?;
-    match lex.next_atom()? {
+    let frame = match lex.next_atom()? {
         "atom" => {
             let sym = if lex.peek_byte() == Some(b'"') {
-                let s = lex.next_string()?;
-                Some(interner.intern(&s))
+                Some(interner.intern(&lex.next_string()?))
             } else {
                 lex.expect_kw("any")?;
                 None
             };
             lex.expect_rparen()?;
-            Ok(Some(ZirType::Atom(sym)))
+            return Ok(Some(ZirType::Atom(sym)));
         }
         "state" => {
             let s = lex.next_string()?;
             lex.expect_rparen()?;
-            Ok(Some(ZirType::State(interner.intern(&s))))
+            return Ok(Some(ZirType::State(interner.intern(&s))));
         }
-        "tuple" => {
-            stack.push(TypeFrame::Tuple(Vec::new()));
-            Ok(None)
-        }
-        "array" => {
-            stack.push(TypeFrame::Array);
-            Ok(None)
-        }
-        "union" => {
-            stack.push(TypeFrame::Union(Vec::new()));
-            Ok(None)
-        }
-        "record" => {
-            stack.push(TypeFrame::Record(Vec::new()));
-            Ok(None)
-        }
+        "tuple" => TypeFrame::Tuple(Vec::new()),
+        "array" => TypeFrame::Unary(UnaryTextType::Array),
+        "set" => TypeFrame::Unary(UnaryTextType::Set),
+        "range" => TypeFrame::Unary(UnaryTextType::Range),
+        "map" => TypeFrame::Map(None),
+        "union" => TypeFrame::Union(Vec::new()),
+        "record" => TypeFrame::Record(Vec::new()),
         "fn" => {
             lex.expect_lparen()?;
             lex.expect_kw("params")?;
-            stack.push(TypeFrame::FnParams(Vec::new()));
-            Ok(None)
+            TypeFrame::FnParams(Vec::new())
         }
-        other => Err(lex.err(format!("unknown compound type `{other}`"))),
-    }
+        other => return Err(lex.err(format!("unknown compound type `{other}`"))),
+    };
+    stack.push(frame);
+    Ok(None)
 }

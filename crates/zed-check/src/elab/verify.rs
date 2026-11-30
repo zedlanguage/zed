@@ -6,7 +6,7 @@
 //! `zed_zir::verify_rc_balance` before reaching Cranelift code generation.
 
 use zed_intern::Interner;
-use zed_resolve::ResolvedUnit;
+use zed_resolve::{ResolveError, ResolvedUnit};
 use zed_span::FileId;
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{AstArena, DeclId};
@@ -46,7 +46,17 @@ pub fn elaborate_unit_checked(
     interner: &Interner,
 ) -> Result<ElaboratedUnit, ElabError> {
     let type_errors = typed.diags.error_count();
-    let resolve_errors = resolved.errors.len();
+    let resolve_errors = resolved
+        .errors
+        .iter()
+        .filter(|err| {
+            !matches!(
+                err,
+                ResolveError::UnresolvedName { span, .. }
+                    if typed.resolved_builtin_spans.contains(span)
+            )
+        })
+        .count();
     if type_errors > 0 || resolve_errors > 0 {
         return Err(ElabError::UntypecheckedInput {
             error_count: type_errors.saturating_add(resolve_errors),

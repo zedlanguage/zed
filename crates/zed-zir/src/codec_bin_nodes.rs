@@ -155,51 +155,23 @@ fn write_else_handle_kind(
 }
 
 fn write_prim_op(out: &mut Vec<u8>, op: PrimOp, syms: &SymEncoder) {
+    if let Some((tag, _)) = crate::prim_meta::prim_simple_meta(op) {
+        out.push(tag);
+        return;
+    }
     match op {
-        PrimOp::Add => out.push(0),
-        PrimOp::Sub => out.push(1),
-        PrimOp::Mul => out.push(2),
-        PrimOp::Div => out.push(3),
-        PrimOp::Mod => out.push(4),
-        PrimOp::Neg => out.push(5),
-        PrimOp::Abs => out.push(6),
-        PrimOp::Pow => out.push(7),
-        PrimOp::Eq => out.push(8),
-        PrimOp::Ne => out.push(9),
-        PrimOp::Lt => out.push(10),
-        PrimOp::Le => out.push(11),
-        PrimOp::Gt => out.push(12),
-        PrimOp::Ge => out.push(13),
-        PrimOp::And => out.push(14),
-        PrimOp::Or => out.push(15),
-        PrimOp::Not => out.push(16),
-        PrimOp::Xor => out.push(17),
-        PrimOp::BitAnd => out.push(18),
-        PrimOp::BitOr => out.push(19),
-        PrimOp::BitXor => out.push(20),
-        PrimOp::BitNot => out.push(21),
-        PrimOp::Shl => out.push(22),
-        PrimOp::Shr => out.push(23),
-        PrimOp::TupleMake => out.push(24),
         PrimOp::TupleGet(idx) => {
             out.push(25);
             write_u32(out, idx);
         }
-        PrimOp::ArrayMake => out.push(26),
-        PrimOp::ArrayGet => out.push(27),
-        PrimOp::ArrayLen => out.push(28),
-        PrimOp::ArraySlice => out.push(29),
         PrimOp::AtomWrap(s) => {
             out.push(30);
             write_u32(out, syms.lookup(s));
         }
-        PrimOp::AtomTag => out.push(31),
-        PrimOp::AtomPayload => out.push(32),
         PrimOp::AtomIs(s) => {
             out.push(33);
             write_u32(out, syms.lookup(s));
         }
-        PrimOp::RecordMake => out.push(34),
         PrimOp::RecordGet(s) => {
             out.push(35);
             write_u32(out, syms.lookup(s));
@@ -208,7 +180,7 @@ fn write_prim_op(out: &mut Vec<u8>, op: PrimOp, syms: &SymEncoder) {
             out.push(36);
             write_u32(out, syms.lookup(s));
         }
-        PrimOp::IsAnyAtom => out.push(37),
+        _ => {}
     }
 }
 

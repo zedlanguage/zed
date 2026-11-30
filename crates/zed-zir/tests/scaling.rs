@@ -268,6 +268,32 @@ fn zir_scaling_suite() -> TestRes {
         },
     )?;
     assert_preferred(&rep_rc_calls);
+
+    let rep_coll = check_scaling(
+        "zir_collections_rc_hash_and_codecs",
+        250,
+        3,
+        build_collections_pipeline,
+        |(module, interner)| {
+            assert!(validate_module(module).is_ok());
+            if let Ok(plan) = plan_module_rc(module) {
+                assert!(verify_rc_balance(module, &plan).is_ok());
+                black_box(plan.op_counts());
+            }
+            if let Ok(h) = alpha_hash_module(module, interner) {
+                black_box(h);
+            }
+            if let Ok(bin) = encode_binary(module, interner) {
+                let mut i2 = Interner::new();
+                assert!(decode_binary(&bin, &mut i2).is_ok());
+            }
+            if let Ok(txt) = encode_text(module, interner) {
+                let mut i3 = Interner::new();
+                assert!(decode_text(&txt, &mut i3).is_ok());
+            }
+        },
+    )?;
+    assert_preferred(&rep_coll);
     Ok(())
 }
 
@@ -399,4 +425,67 @@ fn build_rc_apply_call_graph(n: usize) -> ZirModule {
     let res = build_rc_apply_call_graph_res(n);
     assert!(res.is_ok());
     res.unwrap_or_else(|_| ZirModule::new())
+}
+
+fn build_collections_pipeline_res(n: usize) -> Result<(ZirModule, Interner), ZirError> {
+    let mut interner = Interner::new();
+    let f_main = interner.intern("coll_pipe");
+    let sp = Span::synthetic();
+    let f_int = EdgeFact::typed(ZirType::Int);
+    let f_map = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+    let f_set = EdgeFact::typed(ZirType::Set(Box::new(ZirType::Int)));
+    let f_arr = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let f_rng = EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int)));
+    let mut b = ModuleBuilder::new();
+    let (fid, rid, _) = b.begin_function(f_main, &[], true, sp)?;
+    b.set_entry(fid);
+    let (_, mut m) = b.emit_prim(rid, PrimOp::MapMake, &[], f_map.clone(), sp)?;
+    let (_, mut s) = b.emit_prim(rid, PrimOp::SetMake, &[], f_set.clone(), sp)?;
+    let (_, mut a) = b.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr.clone(), sp)?;
+    let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), f_int.clone(), sp)?;
+    let (_, mut r) = b.emit_prim(
+        rid,
+        PrimOp::RangeMake { inclusive: true },
+        &[c0, c0],
+        f_rng.clone(),
+        sp,
+    )?;
+    for step in 0..n {
+        let (_, k) = b.emit_const(
+            rid,
+            ConstVal::Int(Int::from(step as i64)),
+            f_int.clone(),
+            sp,
+        )?;
+        let (_, m_next) = b.emit_prim(rid, PrimOp::MapSet, &[m, k, k], f_map.clone(), sp)?;
+        let (_, s_next) = b.emit_prim(rid, PrimOp::SetInsert, &[s, k], f_set.clone(), sp)?;
+        let (_, a_next) = b.emit_prim(rid, PrimOp::ArrayPush, &[a, k], f_arr.clone(), sp)?;
+        let (_, r_next) = b.emit_prim(
+            rid,
+            PrimOp::RangeMake { inclusive: true },
+            &[c0, k],
+            f_rng.clone(),
+            sp,
+        )?;
+        let (_, _) = b.emit_prim(rid, PrimOp::RangeLen, &[r], f_int.clone(), sp)?;
+        m = m_next;
+        s = s_next;
+        a = a_next;
+        r = r_next;
+    }
+    let (_, ml) = b.emit_prim(rid, PrimOp::MapLen, &[m], f_int.clone(), sp)?;
+    let (_, sl) = b.emit_prim(rid, PrimOp::SetLen, &[s], f_int.clone(), sp)?;
+    let (_, al) = b.emit_prim(rid, PrimOp::ArrayLen, &[a], f_int.clone(), sp)?;
+    let (_, rl) = b.emit_prim(rid, PrimOp::RangeLen, &[r], f_int.clone(), sp)?;
+    let (_, t1) = b.emit_prim(rid, PrimOp::Add, &[ml, sl], f_int.clone(), sp)?;
+    let (_, t2) = b.emit_prim(rid, PrimOp::Add, &[al, rl], f_int.clone(), sp)?;
+    let (_, out) = b.emit_prim(rid, PrimOp::Add, &[t1, t2], f_int, sp)?;
+    b.set_region_results(rid, &[out])?;
+    Ok((b.finish(), interner))
+}
+
+fn build_collections_pipeline(n: usize) -> (ZirModule, Interner) {
+    let res = build_collections_pipeline_res(n);
+    assert!(res.is_ok());
+    res.unwrap_or_else(|_| (ZirModule::new(), Interner::new()))
 }

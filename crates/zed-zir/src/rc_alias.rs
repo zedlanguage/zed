@@ -10,7 +10,8 @@
 use zed_ds::{BitSet, DenseMap, Id};
 
 use crate::facts::AliasClass;
-use crate::ir::{NodeKind, PortOp, PrimOp, RegionId, ValueId, ZirModule};
+use crate::ir::{NodeKind, PortOp, RegionId, ValueId, ZirModule};
+use crate::prim_meta::prim_produces_unique;
 use crate::rc_borrow::{BorrowPlan, value_needs_rc};
 use crate::rc_liveness::ModuleLiveness;
 use crate::rc_model::{ModuleRcPlan, RegionRcPlan};
@@ -171,10 +172,7 @@ fn node_produces_unique(
 ) -> bool {
     match kind {
         NodeKind::Const(_) | NodeKind::Lambda { .. } => true,
-        NodeKind::Prim(op) => !matches!(
-            op,
-            PrimOp::TupleGet(_) | PrimOp::ArrayGet | PrimOp::RecordGet(_) | PrimOp::AtomPayload
-        ),
+        NodeKind::Prim(op) => prim_produces_unique(op),
         NodeKind::PortCall {
             op: PortOp::Read | PortOp::Sync,
             ..

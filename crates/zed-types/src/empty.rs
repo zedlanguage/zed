@@ -11,8 +11,9 @@ use crate::dnf::{
 };
 use crate::dnf_atom::PayloadExpr;
 use crate::dnf_compound::CompoundDnf;
-use crate::empty_coll::{CollKind, schedule_coll_clause, schedule_map_clause};
+use crate::empty_coll::{schedule_array_clause, schedule_range_clause, schedule_set_clause};
 use crate::empty_fn::{FnDisjState, FnWorkState, schedule_fn_clause, step_fn_disj, step_fn_work};
+use crate::empty_map::schedule_map_clause;
 use crate::empty_record::schedule_record_clause;
 use crate::empty_tuple::{TupleWorkState, schedule_tuple_clause, step_tuple_work};
 use crate::error::TypeRefusal;
@@ -354,6 +355,7 @@ impl<'a> EmptyEngine<'a> {
             || !collect_compound_checks(self.arena, &dnf.sets, CompoundKind::Set, &mut checks)
             || !collect_compound_checks(self.arena, &dnf.maps, CompoundKind::Map, &mut checks)
             || !collect_compound_checks(self.arena, &dnf.structs, CompoundKind::Struct, &mut checks)
+            || !collect_compound_checks(self.arena, &dnf.ranges, CompoundKind::Range, &mut checks)
         {
             vals.push(false);
             return Ok(());
@@ -401,6 +403,7 @@ enum CompoundKind {
     Set,
     Map,
     Struct,
+    Range,
 }
 
 fn collect_compound_checks(
@@ -409,40 +412,23 @@ fn collect_compound_checks(
     kind: CompoundKind,
     out: &mut Vec<EmptyGoal>,
 ) -> bool {
+    let run = |pc: &[TypeId], pd: &[TypeId], ng: &[TypeId], out: &mut Vec<EmptyGoal>| match kind {
+        CompoundKind::Tuple => schedule_tuple_clause(arena, pc, pd, ng, out),
+        CompoundKind::Fn => schedule_fn_clause(arena, pc, pd, ng, out),
+        CompoundKind::Array => schedule_array_clause(arena, pc, pd, ng, out),
+        CompoundKind::Set => schedule_set_clause(arena, pc, pd, ng, out),
+        CompoundKind::Map => schedule_map_clause(arena, pc, pd, ng, out),
+        CompoundKind::Struct => schedule_record_clause(arena, pc, pd, ng, out),
+        CompoundKind::Range => schedule_range_clause(arena, pc, pd, ng, out),
+    };
     match cdnf {
         CompoundDnf::Empty => true,
-        CompoundDnf::UniverseMinus(neg) => match kind {
-            CompoundKind::Tuple | CompoundKind::Fn => false,
-            CompoundKind::Array => schedule_coll_clause(arena, CollKind::Array, &[], &[], neg, out),
-            CompoundKind::Set => schedule_coll_clause(arena, CollKind::Set, &[], &[], neg, out),
-            CompoundKind::Map => schedule_map_clause(arena, &[], &[], neg, out),
-            CompoundKind::Struct => schedule_record_clause(arena, &[], &[], neg, out),
-        },
-        CompoundDnf::Clauses(clauses) => {
-            for c in clauses {
-                let (pc, pd, ng) = (
-                    c.pos_conj.as_slice(),
-                    c.pos_disj.as_slice(),
-                    c.neg.as_slice(),
-                );
-                let ok = match kind {
-                    CompoundKind::Tuple => schedule_tuple_clause(arena, pc, pd, ng, out),
-                    CompoundKind::Fn => schedule_fn_clause(arena, pc, pd, ng, out),
-                    CompoundKind::Array => {
-                        schedule_coll_clause(arena, CollKind::Array, pc, pd, ng, out)
-                    }
-                    CompoundKind::Set => {
-                        schedule_coll_clause(arena, CollKind::Set, pc, pd, ng, out)
-                    }
-                    CompoundKind::Map => schedule_map_clause(arena, pc, pd, ng, out),
-                    CompoundKind::Struct => schedule_record_clause(arena, pc, pd, ng, out),
-                };
-                if !ok {
-                    return false;
-                }
-            }
-            true
+        CompoundDnf::UniverseMinus(neg) => {
+            !matches!(kind, CompoundKind::Tuple | CompoundKind::Fn) && run(&[], &[], neg, out)
         }
+        CompoundDnf::Clauses(clauses) => clauses
+            .iter()
+            .all(|c| run(&c.pos_conj, &c.pos_disj, &c.neg, out)),
     }
 }
 
@@ -461,8 +447,7 @@ fn int_set_is_empty(set: &IntSet) -> Result<bool, TypeRefusal> {
 }
 
 fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
-    let node = arena.get(ty)?;
-    match node {
+    match arena.get(ty)? {
         TypeNode::Never => Some(true),
         TypeNode::Any
         | TypeNode::Unit
@@ -475,9 +460,10 @@ fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
         | TypeNode::Bytes
         | TypeNode::AnyAtom
         | TypeNode::Atom(_)
-        | TypeNode::Array(_)
-        | TypeNode::Set(_) => Some(false),
-        TypeNode::Morphism { partial: true, .. } => Some(false),
+        | TypeNode::Array { len: None, .. }
+        | TypeNode::Set(_)
+        | TypeNode::Range { .. } => Some(false),
+        TypeNode::Morphism { guarantee, .. } if *guarantee == arena.never => Some(false),
         TypeNode::Record(rec) if rec.fields.is_empty() => Some(false),
         _ => None,
     }

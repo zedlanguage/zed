@@ -6,7 +6,7 @@ use zed_domains::{
     Bound, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16, Interval,
 };
 use zed_intern::Interner;
-use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int};
+use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int, Rat};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Expr, ExprId, RangeKind, UnaryOp};
 use zed_types::{FloatDomain, FloatKind, TypeArena, TypeId, TypeNode};
@@ -296,5 +296,115 @@ fn build_float_range(kind: FloatKind, lo: Option<f64>, hi: Option<f64>) -> Float
             CanonBf16::from_f64(hi_v),
             false,
         )),
+    }
+}
+
+/// Maps every built-in primitive and fixed-width refined integer name to its
+/// canonical [`TypeId`].
+#[must_use]
+pub fn lower_builtin_type_name(arena: &mut TypeArena, name: &str) -> Option<TypeId> {
+    match name {
+        "int" => Some(arena.int_ty),
+        "rat" => Some(arena.rat_ty),
+        "f16" => Some(arena.f16_ty),
+        "bf16" => Some(arena.bf16_ty),
+        "f32" => Some(arena.f32_ty),
+        "f64" => Some(arena.f64_ty),
+        "bool" => Some(arena.bool_ty),
+        "Utf8String" | "String" => Some(arena.str_ty),
+        "Bytes" => Some(arena.bytes_ty),
+        "Unit" => Some(arena.unit),
+        "Never" | "never" => Some(arena.never),
+        "Any" | "any" => Some(arena.any),
+        "NaN" => {
+            let n16 = arena.float(FloatDomain::F16(FloatInterval16::nan_only()));
+            let nb16 = arena.float(FloatDomain::Bf16(FloatIntervalBf16::nan_only()));
+            let n32 = arena.float(FloatDomain::F32(FloatInterval32::nan_only()));
+            let n64 = arena.float(FloatDomain::F64(FloatInterval64::nan_only()));
+            Some(arena.union([n16, nb16, n32, n64]))
+        }
+        "Float" => Some(arena.union([arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty])),
+        "Num" => Some(arena.union([
+            arena.int_ty,
+            arena.rat_ty,
+            arena.f16_ty,
+            arena.bf16_ty,
+            arena.f32_ty,
+            arena.f64_ty,
+        ])),
+        "u8" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u8::MAX)))),
+        "u16" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u16::MAX)))),
+        "u32" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u32::MAX)))),
+        "u64" => Some(arena.int_interval(Interval::closed(
+            Bound::Finite(Int::zero()),
+            Bound::Finite(Int::from(u64::MAX)),
+        ))),
+        "i8" => {
+            Some(arena.int_interval(Interval::from_i64(i64::from(i8::MIN), i64::from(i8::MAX))))
+        }
+        "i16" => {
+            Some(arena.int_interval(Interval::from_i64(i64::from(i16::MIN), i64::from(i16::MAX))))
+        }
+        "i32" => {
+            Some(arena.int_interval(Interval::from_i64(i64::from(i32::MIN), i64::from(i32::MAX))))
+        }
+        "i64" => Some(arena.int_interval(Interval::from_i64(i64::MIN, i64::MAX))),
+        _ => None,
+    }
+}
+
+/// Unescapes a raw Zed string literal token (`"..."` or `"""..."""`).
+#[must_use]
+pub fn unescape_string_lit(raw: &str) -> Option<String> {
+    let inner = if raw.len() >= 6 && raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") {
+        &raw[3..raw.len() - 3]
+    } else if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let esc = chars.next()?;
+        match esc {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact [`Rat`].
+#[must_use]
+pub fn parse_rat_lit(raw: &str) -> Option<Rat> {
+    let trimmed = raw.strip_suffix('r').unwrap_or(raw).replace('_', "");
+    let (neg, body) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.as_str()),
+    };
+    if let Some((whole, frac)) = body.split_once('.') {
+        let mut combined = String::with_capacity(whole.len() + frac.len());
+        combined.push_str(whole);
+        combined.push_str(frac);
+        let num = parse_int_lexeme(&combined, neg)?;
+        let mut den = Int::one();
+        let ten = Int::from(10);
+        for _ in 0..frac.len() {
+            den = den.mul(&ten);
+        }
+        Rat::new(num, den).ok()
+    } else {
+        let num = parse_int_lexeme(body, neg)?;
+        Rat::new(num, Int::one()).ok()
     }
 }

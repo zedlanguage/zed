@@ -198,7 +198,8 @@ fn finish_field_access(
     }
 
     if !safe
-        && let Some(ret_ty) = try_zero_arg_ufcs(env, inputs, id, field, recv_ty, recv_span, span)
+        && let Some(ret_ty) =
+            try_field_coll_or_ufcs(env, inputs, id, field, recv_ty, recv_span, span)
     {
         record(env, id, ret_ty, vals);
         return;
@@ -244,6 +245,34 @@ fn finish_field_access(
         atoms
     };
     record(env, id, fallback, vals);
+}
+
+fn try_field_coll_or_ufcs(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    field: SymId,
+    recv_ty: TypeId,
+    recv_span: Span,
+    span: Span,
+) -> Option<TypeId> {
+    let has_user_ufcs = env.ufcs_by_name.get(&field).is_some_and(|defs| {
+        defs.iter()
+            .any(|d| env.fn_sigs.get(d).is_some_and(|s| !s.is_prelude))
+    });
+    if !has_user_ufcs
+        && let Some(ret_ty) = crate::coll_methods::try_check_coll_field(
+            env,
+            inputs.interner,
+            id,
+            field,
+            recv_ty,
+            span,
+        )
+    {
+        return Some(ret_ty);
+    }
+    try_zero_arg_ufcs(env, inputs, id, field, recv_ty, recv_span, span)
 }
 
 fn enter_with_expr(

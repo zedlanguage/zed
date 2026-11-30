@@ -1,0 +1,484 @@
+//! Iterative canonical total ordering over runtime [`Word`] values.
+//!
+//! Used by canonical persistent [`ObjTag::PMap`] and [`ObjTag::PSet`] trees so
+//! iteration order is 100% deterministic and independent of insertion history:
+//! - Inline `i64` and boxed `ObjTag::BigInt` share one exact integer order.
+//! - IEEE-754 `f64` values use `f64::total_cmp` (`-Inf < -0.0 < +0.0 < +Inf < NaN`).
+//! - Strings (`Rope`) compare in UTF-8 byte / Unicode code-point order without
+//!   materializing temporary `String` allocations.
+//! - Nested collections (`Tuple`, `Array`, `PVec`, `Record`, `PMap`, `PSet`) compare
+//!   lexicographically via an explicit heap worklist (`O(1)` native stack).
+
+use std::cmp::Ordering;
+use std::ptr::NonNull;
+
+use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
+use crate::word::{Word, tag};
+
+enum CmpTask {
+    Words(Word, Word),
+    Seq {
+        a: NonNull<RcHeader>,
+        b: NonNull<RcHeader>,
+        idx: usize,
+        len_a: usize,
+        len_b: usize,
+    },
+    Rec {
+        a: NonNull<RcHeader>,
+        b: NonNull<RcHeader>,
+        idx: usize,
+        len_a: usize,
+        len_b: usize,
+    },
+    Tree {
+        stack_a: Vec<NonNull<RcHeader>>,
+        stack_b: Vec<NonNull<RcHeader>>,
+        compare_vals: bool,
+    },
+}
+
+fn compare_limbs(a: &[u64], b: &[u64]) -> Ordering {
+    if a.len() != b.len() {
+        return a.len().cmp(&b.len());
+    }
+    for (&la, &lb) in a.iter().rev().zip(b.iter().rev()) {
+        let ord = la.cmp(&lb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn cmp_signed_limbs(sign_a: i8, limbs_a: &[u64], sign_b: i8, limbs_b: &[u64]) -> Ordering {
+    let s_ord = sign_a.cmp(&sign_b);
+    if s_ord != Ordering::Equal || sign_a == 0 {
+        return s_ord;
+    }
+    let mag = compare_limbs(limbs_a, limbs_b);
+    if sign_a > 0 { mag } else { mag.reverse() }
+}
+
+fn i64_parts(n: i64) -> (i8, [u64; 1], usize) {
+    if n == 0 {
+        (0, [0], 0)
+    } else if n > 0 {
+        (1, [n.unsigned_abs()], 1)
+    } else {
+        (-1, [n.unsigned_abs()], 1)
+    }
+}
+
+fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
+    match word.tag {
+        tag::UNIT => 0,
+        tag::BOOL => 1,
+        tag::INT => 2,
+        tag::F64 => 3,
+        tag::ATOM => 4,
+        tag::HEAP_PTR => match heap_tag {
+            Some(ObjTag::BigInt) => 2,
+            Some(ObjTag::AtomPayload) => 4,
+            Some(ObjTag::RopeLeaf | ObjTag::RopeConcat) => 5,
+            Some(ObjTag::BytesBuf | ObjTag::BytesSlice) => 6,
+            Some(ObjTag::Tuple) => 7,
+            Some(ObjTag::Array | ObjTag::PVecRoot) => 8,
+            Some(ObjTag::Record) => 9,
+            Some(ObjTag::PMap) => 10,
+            Some(ObjTag::PSet) => 11,
+            Some(ObjTag::Range) => 12,
+            Some(ObjTag::Closure) => 13,
+            _ => 14,
+        },
+        _ => 15,
+    }
+}
+
+impl RtHeap {
+    /// Compares two live [`Word`] values under Zed's canonical structural total order.
+    ///
+    /// Iterative (`O(1)` native stack) and zero-allocation for scalars, strings, and bytes.
+    pub fn cmp_words(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
+        if a == b {
+            return Ok(Ordering::Equal);
+        }
+        if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
+            return Ok(x.cmp(&y));
+        }
+        if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
+            return Ok(x.total_cmp(&y));
+        }
+        let mut work = vec![CmpTask::Words(a, b)];
+        while let Some(task) = work.pop() {
+            let ord = match task {
+                CmpTask::Words(x, y) => self.step_cmp_words(x, y, &mut work)?,
+                CmpTask::Seq {
+                    a: sa,
+                    b: sb,
+                    idx,
+                    len_a,
+                    len_b,
+                } => self.step_cmp_seq(sa, sb, idx, len_a, len_b, &mut work),
+                CmpTask::Rec {
+                    a: ra,
+                    b: rb,
+                    idx,
+                    len_a,
+                    len_b,
+                } => self.step_cmp_rec(ra, rb, idx, len_a, len_b, &mut work),
+                CmpTask::Tree {
+                    mut stack_a,
+                    mut stack_b,
+                    compare_vals,
+                } => self.step_cmp_tree(&mut stack_a, &mut stack_b, compare_vals, &mut work),
+            };
+            if ord != Ordering::Equal {
+                return Ok(ord);
+            }
+        }
+        Ok(Ordering::Equal)
+    }
+
+    /// Returns `true` iff `a` and `b` are canonically equal under [`Self::cmp_words`].
+    pub fn words_eq(&self, a: Word, b: Word) -> Result<bool, RtError> {
+        Ok(self.cmp_words(a, b)? == Ordering::Equal)
+    }
+
+    fn inspect_heap_word(
+        &self,
+        word: Word,
+    ) -> Result<Option<(NonNull<RcHeader>, ObjTag)>, RtError> {
+        if !word.is_heap_ptr() {
+            return Ok(None);
+        }
+        let ptr = Self::ptr_of(word)?;
+        let hdr = self.header(word)?;
+        Ok(Some((ptr, hdr.tag)))
+    }
+
+    fn step_cmp_words(
+        &self,
+        a: Word,
+        b: Word,
+        work: &mut Vec<CmpTask>,
+    ) -> Result<Ordering, RtError> {
+        if a == b {
+            return Ok(Ordering::Equal);
+        }
+        let ha = self.inspect_heap_word(a)?;
+        let hb = self.inspect_heap_word(b)?;
+        let (ra, rb) = (tag_rank(a, ha.map(|x| x.1)), tag_rank(b, hb.map(|x| x.1)));
+        if ra != rb {
+            return Ok(ra.cmp(&rb));
+        }
+        let pa = ha.map(|x| x.0);
+        let pb = hb.map(|x| x.0);
+        match (ra, pa, pb) {
+            (1, _, _) => Ok(a.payload.cmp(&b.payload)),
+            (2, _, _) => Ok(self.cmp_exact_ints(a, pa, b, pb)),
+            (3, _, _) => Ok(f64::from_bits(a.payload).total_cmp(&f64::from_bits(b.payload))),
+            (4, _, _) => Ok(self.cmp_atoms(a, pa, b, pb, work)),
+            (5, Some(xa), Some(xb)) => Ok(self.cmp_ropes(xa, xb)),
+            (6, Some(xa), Some(xb)) => Ok(self
+                .bytes_slice_from_ptr(xa)
+                .cmp(self.bytes_slice_from_ptr(xb))),
+            (7 | 8, Some(xa), Some(xb)) => {
+                work.push(CmpTask::Seq {
+                    a: xa,
+                    b: xb,
+                    idx: 0,
+                    len_a: self.seq_len_ptr(xa),
+                    len_b: self.seq_len_ptr(xb),
+                });
+                Ok(Ordering::Equal)
+            }
+            (9, Some(xa), Some(xb)) => {
+                work.push(CmpTask::Rec {
+                    a: xa,
+                    b: xb,
+                    idx: 0,
+                    len_a: self.header_ref(xa).len as usize,
+                    len_b: self.header_ref(xb).len as usize,
+                });
+                Ok(Ordering::Equal)
+            }
+            (10, Some(xa), Some(xb)) => Ok(self.enqueue_tree(xa, xb, true, work)),
+            (11, Some(xa), Some(xb)) => Ok(self.enqueue_tree(xa, xb, false, work)),
+            (12, Some(xa), Some(xb)) => Ok(self.cmp_ranges(xa, xb)),
+            (13, Some(xa), Some(xb)) => Ok(self.cmp_closures(xa, xb, work)),
+            _ => Ok(a.payload.cmp(&b.payload)),
+        }
+    }
+
+    fn bigint_parts_ptr(&self, ptr: NonNull<RcHeader>) -> (i8, &[u64]) {
+        let hdr = self.header_ref(ptr);
+        let sign = match hdr.aux {
+            0 => 0,
+            1 => 1,
+            _ => -1,
+        };
+        (sign, self.limbs_slice_raw(ptr, hdr.len as usize))
+    }
+
+    fn cmp_exact_ints(
+        &self,
+        a: Word,
+        pa: Option<NonNull<RcHeader>>,
+        b: Word,
+        pb: Option<NonNull<RcHeader>>,
+    ) -> Ordering {
+        match (a.as_int(), pa, b.as_int(), pb) {
+            (Some(x), _, Some(y), _) => x.cmp(&y),
+            (Some(x), _, None, Some(p)) => {
+                let (sa, la, na) = i64_parts(x);
+                let (sb, lb) = self.bigint_parts_ptr(p);
+                cmp_signed_limbs(sa, &la[..na], sb, lb)
+            }
+            (None, Some(p), Some(y), _) => {
+                let (sa, la) = self.bigint_parts_ptr(p);
+                let (sb, lb, nb) = i64_parts(y);
+                cmp_signed_limbs(sa, la, sb, &lb[..nb])
+            }
+            (None, Some(xa), None, Some(xb)) => {
+                let (sa, la) = self.bigint_parts_ptr(xa);
+                let (sb, lb) = self.bigint_parts_ptr(xb);
+                cmp_signed_limbs(sa, la, sb, lb)
+            }
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn atom_parts(&self, w: Word, ptr: Option<NonNull<RcHeader>>) -> (u32, Option<Word>) {
+        match (w.as_atom(), ptr) {
+            (Some(id), _) => (id, None),
+            (None, Some(p)) => (self.header_ref(p).len, Some(self.words_slice_raw(p, 1)[0])),
+            _ => (0, None),
+        }
+    }
+
+    fn cmp_atoms(
+        &self,
+        a: Word,
+        pa: Option<NonNull<RcHeader>>,
+        b: Word,
+        pb: Option<NonNull<RcHeader>>,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        let (id_a, pay_a) = self.atom_parts(a, pa);
+        let (id_b, pay_b) = self.atom_parts(b, pb);
+        if id_a != id_b {
+            return id_a.cmp(&id_b);
+        }
+        match (pay_a, pay_b) {
+            (Some(xa), Some(xb)) => {
+                work.push(CmpTask::Words(xa, xb));
+                Ordering::Equal
+            }
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+        }
+    }
+
+    fn cmp_ropes(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {
+        let mut sa = vec![a];
+        let mut sb = vec![b];
+        let mut chunk_a: &[u8] = &[];
+        let mut chunk_b: &[u8] = &[];
+        loop {
+            if chunk_a.is_empty() {
+                chunk_a = self.next_rope_chunk(&mut sa);
+            }
+            if chunk_b.is_empty() {
+                chunk_b = self.next_rope_chunk(&mut sb);
+            }
+            if chunk_a.is_empty() || chunk_b.is_empty() {
+                return (!chunk_a.is_empty()).cmp(&!chunk_b.is_empty());
+            }
+            let n = chunk_a.len().min(chunk_b.len());
+            let ord = chunk_a[..n].cmp(&chunk_b[..n]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            chunk_a = &chunk_a[n..];
+            chunk_b = &chunk_b[n..];
+        }
+    }
+
+    fn next_rope_chunk(&self, stack: &mut Vec<NonNull<RcHeader>>) -> &[u8] {
+        while let Some(ptr) = stack.pop() {
+            let hdr = self.header_ref(ptr);
+            if hdr.tag == ObjTag::RopeConcat {
+                let body = self.concat_body_ref(ptr);
+                if let Some(rp) = Self::opt_ptr(body.right) {
+                    stack.push(rp);
+                }
+                if let Some(lp) = Self::opt_ptr(body.left) {
+                    stack.push(lp);
+                }
+            } else {
+                let slice = self.bytes_slice_raw(ptr, hdr.len as usize);
+                if !slice.is_empty() {
+                    return slice;
+                }
+            }
+        }
+        &[]
+    }
+
+    fn seq_len_ptr(&self, ptr: NonNull<RcHeader>) -> usize {
+        let hdr = self.header_ref(ptr);
+        if hdr.tag == ObjTag::PVecRoot {
+            self.pvec_root_ref(ptr).len as usize
+        } else {
+            hdr.len as usize
+        }
+    }
+
+    fn seq_get_ptr(&self, ptr: NonNull<RcHeader>, idx: usize) -> Word {
+        let hdr = self.header_ref(ptr);
+        if hdr.tag == ObjTag::PVecRoot {
+            let body = *self.pvec_root_ref(ptr);
+            self.pvec_get_from_body(body, idx as u64)
+        } else {
+            self.words_slice_raw(ptr, hdr.len as usize)[idx]
+        }
+    }
+
+    fn step_cmp_seq(
+        &self,
+        a: NonNull<RcHeader>,
+        b: NonNull<RcHeader>,
+        idx: usize,
+        len_a: usize,
+        len_b: usize,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        if idx >= len_a || idx >= len_b {
+            return len_a.cmp(&len_b);
+        }
+        let (va, vb) = (self.seq_get_ptr(a, idx), self.seq_get_ptr(b, idx));
+        work.push(CmpTask::Seq {
+            a,
+            b,
+            idx: idx + 1,
+            len_a,
+            len_b,
+        });
+        work.push(CmpTask::Words(va, vb));
+        Ordering::Equal
+    }
+
+    fn step_cmp_rec(
+        &self,
+        a: NonNull<RcHeader>,
+        b: NonNull<RcHeader>,
+        idx: usize,
+        len_a: usize,
+        len_b: usize,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        if idx >= len_a || idx >= len_b {
+            return len_a.cmp(&len_b);
+        }
+        let fa = self.record_slice_raw(a, len_a)[idx];
+        let fb = self.record_slice_raw(b, len_b)[idx];
+        if fa.key != fb.key {
+            return fa.key.cmp(&fb.key);
+        }
+        work.push(CmpTask::Rec {
+            a,
+            b,
+            idx: idx + 1,
+            len_a,
+            len_b,
+        });
+        work.push(CmpTask::Words(fa.value, fb.value));
+        Ordering::Equal
+    }
+
+    fn enqueue_tree(
+        &self,
+        a: NonNull<RcHeader>,
+        b: NonNull<RcHeader>,
+        compare_vals: bool,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        let ra = self.words_slice_raw(a, 1)[0];
+        let rb = self.words_slice_raw(b, 1)[0];
+        let mut stack_a = Vec::new();
+        let mut stack_b = Vec::new();
+        self.push_left_spine(ra, &mut stack_a);
+        self.push_left_spine(rb, &mut stack_b);
+        work.push(CmpTask::Tree {
+            stack_a,
+            stack_b,
+            compare_vals,
+        });
+        Ordering::Equal
+    }
+
+    fn step_cmp_tree(
+        &self,
+        stack_a: &mut Vec<NonNull<RcHeader>>,
+        stack_b: &mut Vec<NonNull<RcHeader>>,
+        compare_vals: bool,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        match (stack_a.pop(), stack_b.pop()) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(na), Some(nb)) => {
+                let ba = *self.pmap_node_ref(na);
+                let bb = *self.pmap_node_ref(nb);
+                self.push_left_spine(ba.right, stack_a);
+                self.push_left_spine(bb.right, stack_b);
+                work.push(CmpTask::Tree {
+                    stack_a: std::mem::take(stack_a),
+                    stack_b: std::mem::take(stack_b),
+                    compare_vals,
+                });
+                if compare_vals {
+                    work.push(CmpTask::Words(ba.val, bb.val));
+                }
+                work.push(CmpTask::Words(ba.key, bb.key));
+                Ordering::Equal
+            }
+        }
+    }
+
+    pub(crate) fn push_left_spine(&self, mut node: Word, stack: &mut Vec<NonNull<RcHeader>>) {
+        while let Some(ptr) = Self::opt_ptr(node) {
+            stack.push(ptr);
+            node = self.pmap_node_ref(ptr).left;
+        }
+    }
+
+    fn cmp_ranges(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {
+        let ra = *self.range_body_ref(a);
+        let rb = *self.range_body_ref(b);
+        (ra.flags, ra.start, ra.end, ra.step).cmp(&(rb.flags, rb.start, rb.end, rb.step))
+    }
+
+    fn cmp_closures(
+        &self,
+        a: NonNull<RcHeader>,
+        b: NonNull<RcHeader>,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        let ha = self.header_ref(a);
+        let hb = self.header_ref(b);
+        let (fa, ca) = self.closure_raw(a, ha.len as usize);
+        let (fb, cb) = self.closure_raw(b, hb.len as usize);
+        let ord = (fa, ha.flags, ca.len()).cmp(&(fb, hb.flags, cb.len()));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        for i in (0..ca.len()).rev() {
+            work.push(CmpTask::Words(ca[i], cb[i]));
+        }
+        Ordering::Equal
+    }
+}

@@ -57,6 +57,10 @@ pub const E_MATCH_GUARD_NOT_BOOL: &str = "E_MATCH_GUARD_NOT_BOOL";
 /// Stable diagnostic code: `match` pattern requires a runtime shape/type test not
 /// distinguished by its tested fields or atom tags.
 pub const E_UNDISCRIMINATED_PAT: &str = "E_UNDISCRIMINATED_PAT";
+/// Stable diagnostic code: invalid key type for `Map`, `Set`, or morphism (e.g. NaN float or `Fn`).
+pub const E_INVALID_KEY_TYPE: &str = "E_INVALID_KEY_TYPE";
+/// Stable diagnostic code: structural `==`, `!=`, `len`, `keys`, or `values` applied to a non-finite collection.
+pub const E_NON_FINITE_OP: &str = "E_NON_FINITE_OP";
 /// Stable diagnostic code: unreachable `else` handler arm (no matching failure atom).
 pub const W_UNREACHABLE_HANDLER: &str = "W_UNREACHABLE_HANDLER";
 
@@ -430,4 +434,42 @@ pub fn undiscriminated_pat_diag(
     .with_note(
         "discriminate union variants with a shared tag field (e.g., `tag: #variant`) or tagged atoms",
     )
+}
+
+/// Builds an invalid-key-type diagnostic for `Map`, `Set`, or morphism domains
+/// (e.g., float types that include `NaN` or opaque function types).
+#[must_use]
+pub fn invalid_key_type_diag(
+    arena: &TypeArena,
+    interner: &Interner,
+    span: Span,
+    key_ty: TypeId,
+    reason: &str,
+) -> DiagDoc {
+    let key_s = format_type(arena, interner, key_ty);
+    DiagDoc::error(
+        E_INVALID_KEY_TYPE,
+        span,
+        format!("invalid collection key type `{key_s}`: {reason}"),
+    )
+    .with_note("exclude `NaN` (e.g. `f64[0.0..=1.0]` or `f64 \\ NaN`) or use a comparable key type")
+}
+
+/// Builds a non-finite collection operation diagnostic (`==`, `!=`, `len`,
+/// `count`, `keys`, `values` on open ranges, non-finite morphisms, or functions).
+#[must_use]
+pub fn non_finite_op_diag(
+    arena: &TypeArena,
+    interner: &Interner,
+    span: Span,
+    op_name: &str,
+    ty: TypeId,
+) -> DiagDoc {
+    let ty_s = format_type(arena, interner, ty);
+    DiagDoc::error(
+        E_NON_FINITE_OP,
+        span,
+        format!("operation `{op_name}` requires a finite collection, found `{ty_s}`"),
+    )
+    .with_note("bound the collection domain (e.g. a finite range `a..=b`, `Map`, `Set`, or `[T]`)")
 }

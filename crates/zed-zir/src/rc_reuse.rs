@@ -42,6 +42,8 @@ pub enum ReuseSizeClass {
     WordSeq(u32),
     /// Contiguous `[RcHeader (24B) | fn_ptr (8B) | Word; captures]` (`Closure`).
     ClosureWords(u32),
+    /// Fixed `[RcHeader (24B) | RangeBody (32B)]` (`ObjTag::Range`).
+    Range,
 }
 
 /// Statically known heap allocation layout for Perceus reuse pairing.
@@ -55,6 +57,8 @@ pub enum ReuseLayout {
     AtomPayload,
     /// Closure carrying `capture_count` environment words (`ObjTag::Closure`).
     Closure(u32),
+    /// Fixed-size integer range allocation (`ObjTag::Range`).
+    Range,
 }
 
 impl ReuseLayout {
@@ -65,6 +69,7 @@ impl ReuseLayout {
             Self::Tuple(n) | Self::Array(n) => ReuseSizeClass::WordSeq(n),
             Self::AtomPayload => ReuseSizeClass::WordSeq(1),
             Self::Closure(n) => ReuseSizeClass::ClosureWords(n),
+            Self::Range => ReuseSizeClass::Range,
         }
     }
 
@@ -76,20 +81,27 @@ impl ReuseLayout {
             (ReuseSizeClass::WordSeq(a), ReuseSizeClass::WordSeq(b))
                 | (ReuseSizeClass::ClosureWords(a), ReuseSizeClass::ClosureWords(b))
                 if a == b
+        ) || matches!(
+            (self.size_class(), other.size_class()),
+            (ReuseSizeClass::Range, ReuseSizeClass::Range)
         )
     }
 }
 
 /// Returns the static heap allocation layout produced by `nid`, if it is a
-/// reuse-eligible allocation node (`TupleMake`, `ArrayMake`, 1-arg `AtomWrap`, `Lambda`).
+/// reuse-eligible allocation node (`TupleMake`, `ArrayMake`, 1-arg `AtomWrap`, `Lambda`, `Range`).
 #[must_use]
 pub fn alloc_layout(module: &ZirModule, nid: NodeId) -> Option<ReuseLayout> {
     let node = module.nodes.get(nid)?;
-    let in_len = u32::try_from(module.node_inputs(nid)?.len()).ok()?;
+    let in_len =
+        u32::try_from(module.node_inputs(nid).map_or(0, <[ValueId]>::len)).unwrap_or(u32::MAX);
     match node.kind {
         NodeKind::Prim(PrimOp::TupleMake) => Some(ReuseLayout::Tuple(in_len)),
         NodeKind::Prim(PrimOp::ArrayMake) => Some(ReuseLayout::Array(in_len)),
         NodeKind::Prim(PrimOp::AtomWrap(_)) if in_len == 1 => Some(ReuseLayout::AtomPayload),
+        NodeKind::Prim(PrimOp::RangeMake { .. } | PrimOp::RangeMakeOpen | PrimOp::RangeSlice) => {
+            Some(ReuseLayout::Range)
+        }
         NodeKind::Lambda { .. } => Some(ReuseLayout::Closure(in_len)),
         _ => None,
     }
@@ -133,10 +145,14 @@ fn direct_value_layout(
     {
         return Some(layout);
     }
-    if let Some(fact) = module.edge_fact(vid)
-        && let ZirType::Tuple(elems) = &fact.ty
-    {
-        return u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple);
+    if let Some(fact) = module.edge_fact(vid) {
+        match &fact.ty {
+            ZirType::Tuple(elems) => {
+                return u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple);
+            }
+            ZirType::Range(_) => return Some(ReuseLayout::Range),
+            _ => {}
+        }
     }
     None
 }

@@ -247,7 +247,7 @@ fn defect_5_refuses_dynamic_non_atom_is_and_unsupported_prelude_stubs() -> TestR
         "dyn_is_not(x: int | Utf8String) -> bool = x is not int;\n",
         "use_show(x: int) -> Utf8String = show(x);\n",
         "use_print(s: Utf8String) -> () = print(s);\n",
-        "use_arr_len(xs: [int]) -> int = len(xs);\n",
+        "use_round(x: f64) -> int = round(x);\n",
         "use_coerce(x: f64) -> int = int(x);\n",
     ];
     for src in cases {

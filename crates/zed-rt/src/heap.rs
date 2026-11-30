@@ -28,6 +28,22 @@ pub enum ObjTag {
     Closure = 7,
     /// Sorted-field immutable structural record (`payload`: `[RecordField; cap]`).
     Record = 8,
+    /// Persistent radix-32 vector root (`payload`: [`crate::heap_coll::PVecRootBody`]).
+    PVecRoot = 9,
+    /// Persistent radix-32 vector internal or tail node (`payload`: `[Word; cap]`, `len <= cap`).
+    PVecNode = 10,
+    /// Persistent AVL ordered map/set node (`payload`: [`crate::heap_coll::PMapNodeBody`]).
+    PMapNode = 11,
+    /// Canonical persistent ordered `Map(K, V)` wrapper (`payload`: `[Word; 1]` root).
+    PMap = 12,
+    /// Canonical persistent ordered `Set(T)` wrapper (`payload`: `[Word; 1]` root).
+    PSet = 13,
+    /// Immutable raw byte buffer (`payload`: `[u8; cap]`).
+    BytesBuf = 14,
+    /// Zero-copy refcounted byte slice view (`payload`: [`crate::heap_coll::BytesSliceBody`]).
+    BytesSlice = 15,
+    /// Exact integer range descriptor (`payload`: [`crate::heap_coll::RangeBody`]).
+    Range = 16,
 }
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated Zed runtime object.
@@ -384,62 +400,11 @@ impl RtHeap {
         Ok(Self::word_from_ptr(fresh))
     }
 
-    fn push_children(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag) {
-        match tag {
-            ObjTag::BigInt | ObjTag::RopeLeaf => {}
-            ObjTag::RopeConcat => {
-                let body = self.concat_body_raw(ptr);
-                if let Ok(l) = Self::ptr_of(body.left) {
-                    self.drop_work.push(l);
-                }
-                if let Ok(r) = Self::ptr_of(body.right) {
-                    self.drop_work.push(r);
-                }
-            }
-            ObjTag::Tuple | ObjTag::Array => {
-                #[expect(
-                    unsafe_code,
-                    reason = "reading len field of object being dropped or reused"
-                )]
-                // SAFETY: `ptr` is a live allocation owned by `&mut self`.
-                let len = unsafe { ptr.as_ref().len as usize };
-                for i in 0..len {
-                    if let Ok(child) = Self::ptr_of(self.words_slice_raw(ptr, len)[i]) {
-                        self.drop_work.push(child);
-                    }
-                }
-            }
-            ObjTag::AtomPayload => {
-                if let Ok(child) = Self::ptr_of(self.words_slice_raw(ptr, 1)[0]) {
-                    self.drop_work.push(child);
-                }
-            }
-            ObjTag::Closure => {
-                #[expect(
-                    unsafe_code,
-                    reason = "reading capture len of closure being dropped or reused"
-                )]
-                // SAFETY: `ptr` is a live `Closure` allocation owned by `&mut self`.
-                let len = unsafe { ptr.as_ref().len as usize };
-                for i in 0..len {
-                    if let Ok(child) = Self::ptr_of(self.closure_raw(ptr, len).1[i]) {
-                        self.drop_work.push(child);
-                    }
-                }
-            }
-            ObjTag::Record => {
-                #[expect(
-                    unsafe_code,
-                    reason = "reading field count of record being dropped or reused"
-                )]
-                // SAFETY: `ptr` is a live `Record` allocation owned by `&mut self`.
-                let len = unsafe { ptr.as_ref().len as usize };
-                for i in 0..len {
-                    if let Ok(child) = Self::ptr_of(self.record_slice_raw(ptr, len)[i].value) {
-                        self.drop_work.push(child);
-                    }
-                }
-            }
+    /// Enqueues `word`'s header pointer on the iterative drop worklist when it is a heap pointer.
+    #[inline]
+    pub(crate) fn push_if_heap_ptr(&mut self, word: Word) {
+        if let Ok(child) = Self::ptr_of(word) {
+            self.drop_work.push(child);
         }
     }
 

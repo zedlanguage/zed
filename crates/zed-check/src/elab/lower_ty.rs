@@ -4,11 +4,11 @@
 
 use zed_domains::{Bound, IntDomain, Interval};
 use zed_intern::SymId;
-use zed_num::{Int, Rat};
+use zed_num::Int;
 use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
 use zed_zir::{Congruence as ZirCongruence, DomainSummary, EdgeFact, IntInterval, ZirType};
 
-use crate::lit::parse_int_lexeme;
+pub use crate::lit::{parse_rat_lit, unescape_string_lit};
 
 /// Translates a semantic [`TypeId`] into an explicit [`EdgeFact`] carrying both
 /// exact runtime representation (`ZirType`) and `zed-domains` refinement bounds
@@ -23,9 +23,16 @@ pub fn lower_type_to_edge_fact(arena: &TypeArena, root: TypeId) -> EdgeFact {
     fact
 }
 
-enum TyFrame {
+#[derive(Clone, Copy)]
+enum UnaryCollTy {
     Array,
-    Morphism,
+    Set,
+    Range,
+}
+
+enum TyFrame {
+    Unary(UnaryCollTy),
+    Map,
     Tuple(usize),
     Record(Vec<SymId>),
     Union(usize),
@@ -69,14 +76,24 @@ fn enter_type_node(arena: &TypeArena, id: TypeId, work: &mut Vec<TyStep>, vals: 
         TypeNode::Bytes => vals.push(ZirType::Bytes),
         TypeNode::AnyAtom | TypeNode::AtomPayload { .. } => vals.push(ZirType::Atom(None)),
         TypeNode::Atom(sym) => vals.push(ZirType::Atom(Some(*sym))),
-        TypeNode::Array(elem) | TypeNode::Set(elem) => {
-            work.push(TyStep::Finish(TyFrame::Array));
+        TypeNode::Array { elem, .. } => {
+            work.push(TyStep::Finish(TyFrame::Unary(UnaryCollTy::Array)));
             work.push(TyStep::Enter(*elem));
         }
-        TypeNode::Morphism { key, val, .. } => {
-            work.push(TyStep::Finish(TyFrame::Morphism));
+        TypeNode::Set(elem) => {
+            work.push(TyStep::Finish(TyFrame::Unary(UnaryCollTy::Set)));
+            work.push(TyStep::Enter(*elem));
+        }
+        TypeNode::Range { elem, .. } => {
+            work.push(TyStep::Finish(TyFrame::Unary(UnaryCollTy::Range)));
+            work.push(TyStep::Enter(*elem));
+        }
+        TypeNode::Morphism {
+            permission, val, ..
+        } => {
+            work.push(TyStep::Finish(TyFrame::Map));
             work.push(TyStep::Enter(*val));
-            work.push(TyStep::Enter(*key));
+            work.push(TyStep::Enter(*permission));
         }
         TypeNode::Tuple(items) => {
             work.push(TyStep::Finish(TyFrame::Tuple(items.len())));
@@ -116,14 +133,18 @@ fn enter_type_node(arena: &TypeArena, id: TypeId, work: &mut Vec<TyStep>, vals: 
 
 fn finish_type_frame(frame: TyFrame, vals: &mut Vec<ZirType>) {
     match frame {
-        TyFrame::Array => {
+        TyFrame::Unary(kind) => {
             let elem = vals.pop().unwrap_or(ZirType::Unknown);
-            vals.push(ZirType::Array(Box::new(elem)));
+            vals.push(match kind {
+                UnaryCollTy::Array => ZirType::Array(Box::new(elem)),
+                UnaryCollTy::Set => ZirType::Set(Box::new(elem)),
+                UnaryCollTy::Range => ZirType::Range(Box::new(elem)),
+            });
         }
-        TyFrame::Morphism => {
+        TyFrame::Map => {
             let val = vals.pop().unwrap_or(ZirType::Unknown);
             let key = vals.pop().unwrap_or(ZirType::Unknown);
-            vals.push(ZirType::Array(Box::new(ZirType::Tuple(vec![key, val]))));
+            vals.push(ZirType::Map(Box::new(key), Box::new(val)));
         }
         TyFrame::Tuple(n) => {
             let start = vals.len().saturating_sub(n);
@@ -304,61 +325,6 @@ fn int_domain_to_summary(dom: &IntDomain) -> Option<DomainSummary> {
     }
 }
 
-/// Unescapes a raw Zed string literal token (`"..."` or `"""..."""`).
-pub fn unescape_string_lit(raw: &str) -> Option<String> {
-    let inner = if raw.len() >= 6 && raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") {
-        &raw[3..raw.len() - 3]
-    } else if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        &raw[1..raw.len() - 1]
-    } else {
-        raw
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let esc = chars.next()?;
-        match esc {
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            '0' => out.push('\0'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            other => out.push(other),
-        }
-    }
-    Some(out)
-}
-
-/// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact [`Rat`].
-#[must_use]
-pub fn parse_rat_lit(raw: &str) -> Option<Rat> {
-    let trimmed = raw.strip_suffix('r').unwrap_or(raw).replace('_', "");
-    let (neg, body) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed.as_str()),
-    };
-    if let Some((whole, frac)) = body.split_once('.') {
-        let mut combined = String::with_capacity(whole.len() + frac.len());
-        combined.push_str(whole);
-        combined.push_str(frac);
-        let num = parse_int_lexeme(&combined, neg)?;
-        let mut den = Int::one();
-        let ten = Int::from(10);
-        for _ in 0..frac.len() {
-            den = den.mul(&ten);
-        }
-        Rat::new(num, den).ok()
-    } else {
-        let num = parse_int_lexeme(body, neg)?;
-        Rat::new(num, Int::one()).ok()
-    }
-}
-
 /// Read-only iterative field-type projection over `&TypeArena` (zero cloning).
 ///
 /// Returns `Some(ty)` only when every non-atom union branch guarantees `field`
@@ -447,6 +413,7 @@ fn is_atom_or_never(arena: &TypeArena, ty: TypeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zed_num::Rat;
 
     #[test]
     fn literal_and_empty_domain_helpers_cover_all_edges() {

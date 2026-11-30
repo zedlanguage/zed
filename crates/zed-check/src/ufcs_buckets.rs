@@ -149,9 +149,10 @@ impl OverloadBuckets {
             | TypeNode::Unit
             | TypeNode::Record(_)
             | TypeNode::Tuple(_)
-            | TypeNode::Array(_)
+            | TypeNode::Array { .. }
             | TypeNode::Set(_)
             | TypeNode::Morphism { .. }
+            | TypeNode::Range { .. }
             | TypeNode::Fn { .. } => classify_param_bucket(arena, arg0_ty),
             _ => return None,
         };

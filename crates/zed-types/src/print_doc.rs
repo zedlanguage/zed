@@ -312,18 +312,19 @@ pub(crate) fn node_sort_rank(arena: &TypeArena, id: TypeId) -> u8 {
         TypeNode::Bytes => 10,
         TypeNode::Tuple(_) => 11,
         TypeNode::Record(_) => 12,
-        TypeNode::Array(_) => 13,
+        TypeNode::Array { .. } => 13,
         TypeNode::Set(_) => 14,
         TypeNode::Morphism { .. } => 15,
-        TypeNode::Fn { .. } => 16,
-        TypeNode::Inter(_) => 17,
-        TypeNode::Diff(_, _) => 18,
-        TypeNode::Neg(_) => 19,
-        TypeNode::Union(_) => 20,
-        TypeNode::Atom(_) => 21,
-        TypeNode::AtomPayload { .. } => 22,
-        TypeNode::AnyAtom => 23,
-        TypeNode::Any => 24,
+        TypeNode::Range { .. } => 16,
+        TypeNode::Fn { .. } => 17,
+        TypeNode::Inter(_) => 18,
+        TypeNode::Diff(_, _) => 19,
+        TypeNode::Neg(_) => 20,
+        TypeNode::Union(_) => 21,
+        TypeNode::Atom(_) => 22,
+        TypeNode::AtomPayload { .. } => 23,
+        TypeNode::AnyAtom => 24,
+        TypeNode::Any => 25,
     }
 }
 
@@ -367,4 +368,125 @@ pub(crate) fn finish_record_doc(
         },
         PREC_ATOM,
     ));
+}
+
+fn pop_doc(out: &mut Vec<(TyDoc, u8)>) -> (TyDoc, u8) {
+    if let Some(item) = out.pop() {
+        item
+    } else {
+        (TyDoc::Text("<invalid-type>".to_owned()), PREC_ATOM)
+    }
+}
+
+pub(crate) fn finish_array_doc(len: Option<&IntDomain>, out: &mut Vec<(TyDoc, u8)>) {
+    let (elem, _) = pop_doc(out);
+    let Some(dom) = len else {
+        out.push((
+            TyDoc::Group {
+                open: "[",
+                sep: "",
+                close: "]",
+                parts: vec![elem],
+            },
+            PREC_ATOM,
+        ));
+        return;
+    };
+    let len_suffix = if let Some(single) = dom.interval().as_singleton() {
+        format!("; {single}]")
+    } else {
+        format!("; len {}]", format_int_interval_inner(dom.interval()))
+    };
+    out.push((
+        TyDoc::Seq(vec![
+            TyDoc::Text("[".to_owned()),
+            elem,
+            TyDoc::Text(len_suffix),
+        ]),
+        PREC_ATOM,
+    ));
+}
+
+pub(crate) fn finish_range_doc(explicit_finite: bool, out: &mut Vec<(TyDoc, u8)>) {
+    let (elem, _) = pop_doc(out);
+    let close = if explicit_finite { ")[finite]" } else { ")" };
+    out.push((
+        TyDoc::Group {
+            open: "Range(",
+            sep: "",
+            close,
+            parts: vec![elem],
+        },
+        PREC_ATOM,
+    ));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MorphPrintKind {
+    Map,
+    Partial,
+    Exact,
+    TwoBound { finite: bool },
+}
+
+pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8)>) {
+    let (val_doc, _) = pop_doc(out);
+    match kind {
+        MorphPrintKind::Map => {
+            let (key_doc, _) = pop_doc(out);
+            out.push((
+                TyDoc::Group {
+                    open: "Map(",
+                    sep: ", ",
+                    close: ")",
+                    parts: vec![key_doc, val_doc],
+                },
+                PREC_ATOM,
+            ));
+        }
+        MorphPrintKind::Partial | MorphPrintKind::Exact => {
+            let (key_doc, key_prec) = pop_doc(out);
+            let key_wrapped = wrap_if(key_doc, key_prec <= PREC_ARROW);
+            let arrow = if matches!(kind, MorphPrintKind::Partial) {
+                " ->? "
+            } else {
+                " -> "
+            };
+            out.push((
+                TyDoc::Seq(vec![key_wrapped, TyDoc::Text(arrow.to_owned()), val_doc]),
+                PREC_ARROW,
+            ));
+        }
+        MorphPrintKind::TwoBound { finite } => {
+            let (perm_doc, perm_prec) = pop_doc(out);
+            let (guar_doc, guar_prec) = pop_doc(out);
+            if finite {
+                let bounds = TyDoc::Seq(vec![
+                    wrap_if(guar_doc, guar_prec <= PREC_ARROW),
+                    TyDoc::Text(" .. ".to_owned()),
+                    wrap_if(perm_doc, perm_prec <= PREC_ARROW),
+                ]);
+                out.push((
+                    TyDoc::Group {
+                        open: "Map(",
+                        sep: ", ",
+                        close: ")",
+                        parts: vec![bounds, val_doc],
+                    },
+                    PREC_ATOM,
+                ));
+            } else {
+                out.push((
+                    TyDoc::Seq(vec![
+                        wrap_if(guar_doc, guar_prec <= PREC_ARROW),
+                        TyDoc::Text(" .. ".to_owned()),
+                        wrap_if(perm_doc, perm_prec <= PREC_ARROW),
+                        TyDoc::Text(" -> ".to_owned()),
+                        val_doc,
+                    ]),
+                    PREC_ARROW,
+                ));
+            }
+        }
+    }
 }

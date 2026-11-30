@@ -264,4 +264,144 @@ fn scaling_1x_vs_8x_suite() {
         .unwrap();
         assert_scaling(&rep);
     }
+
+    // 5. R3-01 collections: MapKeys/Values, SetUnion/Inter/Diff, Array/Bytes/Range ops.
+    let coll = check_scaling(
+        "kernel_collections_map_set_bytes_range",
+        1_000,
+        3,
+        build_collections_fixture,
+        |(fx, base_env)| {
+            let mut env = base_env.clone();
+            let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
+            black_box(v);
+        },
+    )
+    .unwrap();
+    assert_scaling(&coll);
+}
+
+fn build_collections_fixture(n: usize) -> (EvalFixture, BTreeMap<zed_intern::SymId, Value>) {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let m_sym = interner.intern("m");
+    let s1_sym = interner.intern("s1");
+    let s2_sym = interner.intern("s2");
+    let a_sym = interner.intern("a");
+    let b_sym = interner.intern("b");
+    let r_sym = interner.intern("r");
+
+    let mut m_map = BTreeMap::new();
+    let mut s1_map = BTreeMap::new();
+    let mut s2_map = BTreeMap::new();
+    let mut arr_elems = Vec::with_capacity(n);
+    let mut bytes_buf = Vec::with_capacity(n);
+    for i in 0..n {
+        let k = Value::Int(Int::from(i as i64));
+        let v = Value::Int(Int::from((i * 2) as i64));
+        m_map.insert(k.clone(), v);
+        s1_map.insert(k.clone(), k.clone());
+        let k2 = Value::Int(Int::from((i + n / 2) as i64));
+        s2_map.insert(k2.clone(), k2);
+        arr_elems.push(k);
+        bytes_buf.push((i % 256) as u8);
+    }
+    let mut base_env = BTreeMap::new();
+    base_env.insert(m_sym, Value::Family(m_map));
+    base_env.insert(s1_sym, Value::Family(s1_map));
+    base_env.insert(s2_sym, Value::Family(s2_map));
+    base_env.insert(a_sym, Value::Tuple(arr_elems));
+    base_env.insert(b_sym, Value::Bytes(bytes_buf));
+    base_env.insert(
+        r_sym,
+        Value::Range(zed_kernel::IntRange {
+            start: Int::zero(),
+            end: Some(Int::from(n as i64)),
+            inclusive: false,
+        }),
+    );
+
+    let mut arena = TermArena::new();
+    let m_var = arena.alloc(Term::Var(m_sym));
+    let s1_var = arena.alloc(Term::Var(s1_sym));
+    let s2_var = arena.alloc(Term::Var(s2_sym));
+    let a_var = arena.alloc(Term::Var(a_sym));
+    let b_var = arena.alloc(Term::Var(b_sym));
+    let r_var = arena.alloc(Term::Var(r_sym));
+    let c0 = arena.alloc(Term::Lit(Value::Int(Int::zero())));
+    let ch = arena.alloc(Term::Lit(Value::Int(Int::from((n / 2) as i64))));
+
+    let ks = arena.alloc(Term::Prim {
+        prim: Prim::MapKeys,
+        args: vec![m_var],
+    });
+    let vs = arena.alloc(Term::Prim {
+        prim: Prim::MapValues,
+        args: vec![m_var],
+    });
+    let kl = arena.alloc(Term::Prim {
+        prim: Prim::ArrayLen,
+        args: vec![ks],
+    });
+    let vl = arena.alloc(Term::Prim {
+        prim: Prim::ArrayLen,
+        args: vec![vs],
+    });
+    let si = arena.alloc(Term::Prim {
+        prim: Prim::SetInter,
+        args: vec![s1_var, s2_var],
+    });
+    let sd = arena.alloc(Term::Prim {
+        prim: Prim::SetDiff,
+        args: vec![s1_var, s2_var],
+    });
+    let sil = arena.alloc(Term::Prim {
+        prim: Prim::Count,
+        args: vec![si],
+    });
+    let sdl = arena.alloc(Term::Prim {
+        prim: Prim::Count,
+        args: vec![sd],
+    });
+    let asl = arena.alloc(Term::Prim {
+        prim: Prim::ArraySlice,
+        args: vec![a_var, c0, ch],
+    });
+    let ac = arena.alloc(Term::Prim {
+        prim: Prim::ArrayConcat,
+        args: vec![asl, asl],
+    });
+    let al = arena.alloc(Term::Prim {
+        prim: Prim::ArrayLen,
+        args: vec![ac],
+    });
+    let bsl = arena.alloc(Term::Prim {
+        prim: Prim::BytesSlice,
+        args: vec![b_var, c0, ch],
+    });
+    let bc = arena.alloc(Term::Prim {
+        prim: Prim::BytesConcat,
+        args: vec![bsl, bsl],
+    });
+    let bl = arena.alloc(Term::Prim {
+        prim: Prim::BytesLen,
+        args: vec![bc],
+    });
+    let rsl = arena.alloc(Term::Prim {
+        prim: Prim::RangeSlice,
+        args: vec![r_var, c0, ch],
+    });
+    let rl = arena.alloc(Term::Prim {
+        prim: Prim::Count,
+        args: vec![rsl],
+    });
+
+    let mut root = kl;
+    for part in [vl, sil, sdl, al, bl, rl] {
+        root = arena.alloc(Term::Prim {
+            prim: Prim::Add,
+            args: vec![root, part],
+        });
+    }
+    (EvalFixture { arena, root, atoms }, base_env)
 }

@@ -12,6 +12,7 @@ use zed_types::{
     FloatDomain, TypeArena, TypeId, TypeNode, extract_atoms, is_disjoint, is_subtype, without_atoms,
 };
 
+use crate::coll_ops::{CollectionOp, check_eq_finiteness, check_in_op};
 use crate::diag::invalid_op_diag;
 use crate::env::TypeEnv;
 use crate::ops_num::{synth_float_arith, synth_int_pow};
@@ -117,6 +118,17 @@ pub struct BinOpInput {
 /// Synthesizes the result type of a binary operator `lhs op rhs`, proving
 /// division-by-zero safety statically whenever `rhs` is disjoint from `0`.
 pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -> TypeId {
+    if matches!(input.op, BinOp::In | BinOp::NotIn) {
+        return check_in_op(
+            env,
+            interner,
+            input.expr_id,
+            input.op == BinOp::NotIn,
+            input.lhs_ty,
+            input.rhs_ty,
+            input.span,
+        );
+    }
     let atoms_l = extract_atoms(&mut env.arena, input.lhs_ty);
     let atoms_r = extract_atoms(&mut env.arena, input.rhs_ty);
     let bubbled = env.arena.union([atoms_l, atoms_r]);
@@ -129,11 +141,14 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
         BinOp::And | BinOp::Or => {
             synth_logical(env, interner, input.op, pure_l, pure_r, input.span)
         }
-        BinOp::Eq | BinOp::Ne | BinOp::In | BinOp::NotIn => env.arena.bool_ty,
+        BinOp::Eq | BinOp::Ne => {
+            check_eq_finiteness(env, interner, input.op, pure_l, pure_r, input.span);
+            env.arena.bool_ty
+        }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             synth_ordering(env, interner, input.op, pure_l, pure_r, input.span)
         }
-        BinOp::Concat => synth_concat(env, interner, pure_l, pure_r, input.span),
+        BinOp::Concat => synth_concat(env, interner, input.expr_id, pure_l, pure_r, input.span),
         BinOp::Add
         | BinOp::Sub
         | BinOp::Mul
@@ -141,7 +156,7 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
         | BinOp::IntDiv
         | BinOp::Mod
         | BinOp::Pow => synth_arith(env, interner, input, pure_l, pure_r),
-        BinOp::Reduce => env.arena.any,
+        BinOp::In | BinOp::NotIn | BinOp::Reduce => env.arena.any,
     };
     if bubbled == env.arena.never {
         core
@@ -229,11 +244,15 @@ pub fn synth_range(
             env.arena.int_ty
         }
     };
-    let arr = env.arena.array(elem);
-    if bubbled == env.arena.never {
-        arr
+    let rng = if end_ty.is_some() {
+        env.arena.finite_range(elem)
     } else {
-        env.arena.union([arr, bubbled])
+        env.arena.range(elem)
+    };
+    if bubbled == env.arena.never {
+        rng
+    } else {
+        env.arena.union([rng, bubbled])
     }
 }
 
@@ -280,6 +299,7 @@ fn same_ordered_carrier(arena: &TypeArena, lhs: TypeId, rhs: TypeId) -> bool {
 fn synth_concat(
     env: &mut TypeEnv,
     interner: &Interner,
+    expr_id: ExprId,
     lhs: TypeId,
     rhs: TypeId,
     span: Span,
@@ -292,14 +312,20 @@ fn synth_concat(
     if is_subtype(&env.arena, lhs, env.arena.bytes_ty).unwrap_or(false)
         && is_subtype(&env.arena, rhs, env.arena.bytes_ty).unwrap_or(false)
     {
+        env.coll_ops.insert(expr_id, CollectionOp::BytesConcat);
         return env.arena.bytes_ty;
     }
-    if let (Some(TypeNode::Array(a)), Some(TypeNode::Array(b))) =
-        (env.arena.get(lhs), env.arena.get(rhs))
+    if let (
+        Some(TypeNode::Array { elem: a, len: la }),
+        Some(TypeNode::Array { elem: b, len: lb }),
+    ) = (env.arena.get(lhs).cloned(), env.arena.get(rhs).cloned())
     {
-        let (a, b) = (*a, *b);
         let elem = env.arena.union([a, b]);
-        return env.arena.array(elem);
+        env.coll_ops.insert(expr_id, CollectionOp::ArrayConcat);
+        return match (la, lb) {
+            (Some(da), Some(db)) => env.arena.array_len(elem, da.add(&db)),
+            _ => env.arena.array(elem),
+        };
     }
     let d = invalid_op_diag(
         &env.arena,

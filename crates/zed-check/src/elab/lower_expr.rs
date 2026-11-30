@@ -66,7 +66,6 @@ fn run_step(
         LowerStep::FinishBinary { op, fact, span } => finish_binary(ctx, op, fact, span, vals),
         LowerStep::FinishTuple { .. }
         | LowerStep::FinishArray { .. }
-        | LowerStep::FinishIndex { .. }
         | LowerStep::EnterBlock { .. }
         | LowerStep::PopDiscard => run_value_or_block_step(ctx, step, work, vals),
         LowerStep::FinishIs {
@@ -107,6 +106,7 @@ fn run_step(
             Ok(())
         }
         LowerStep::Record(rs) => run_record_step(ctx, rs, work, vals),
+        LowerStep::Coll(cs) => crate::elab::lower_expr_coll::run_coll_step(ctx, cs, vals),
         other => step_control_flow(ctx, other, work, vals),
     }
 }
@@ -126,12 +126,6 @@ fn run_value_or_block_step(
         LowerStep::FinishArray { count, fact, span } => {
             let items = drain_vals(vals, count);
             let v = ctx.emit_prim(ctx.cur_region, PrimOp::ArrayMake, &items, fact, span);
-            vals.push(v);
-        }
-        LowerStep::FinishIndex { fact, span } => {
-            let idx = pop_val(vals);
-            let recv = pop_val(vals);
-            let v = ctx.emit_prim(ctx.cur_region, PrimOp::ArrayGet, &[recv, idx], fact, span);
             vals.push(v);
         }
         LowerStep::EnterBlock {

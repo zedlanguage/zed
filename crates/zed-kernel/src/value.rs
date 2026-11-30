@@ -170,6 +170,8 @@ pub enum Value {
     F64(CanonF64),
     /// UTF-8 string value.
     Str(String),
+    /// Raw byte sequence (`Bytes`).
+    Bytes(Vec<u8>),
     /// Named atom (used for both data tags and failure values like `#divByZero`).
     Atom {
         /// Interned atom name.
@@ -254,6 +256,7 @@ pub fn surface_eq(lhs: &Value, rhs: &Value) -> bool {
                 }
             }
             (Value::Str(x), Value::Str(y)) if x == y => {}
+            (Value::Bytes(x), Value::Bytes(y)) if x == y => {}
             (Value::Range(x), Value::Range(y)) if x == y => {}
             (Value::Lazy(x), Value::Lazy(y)) if x == y => {}
             (Value::Closure(x), Value::Closure(y)) => {
@@ -338,20 +341,23 @@ pub fn ieee_order(lhs: &Value, rhs: &Value) -> Option<SurfaceOrdering> {
     compare_values(lhs, rhs, false)
 }
 
+fn cmp_step(ord: Ordering) -> Option<SurfaceOrdering> {
+    match ord {
+        Ordering::Less => Some(SurfaceOrdering::Less),
+        Ordering::Greater => Some(SurfaceOrdering::Greater),
+        Ordering::Equal => None,
+    }
+}
+
 fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Option<SurfaceOrdering> {
     let mut stack: Vec<(&Value, &Value)> = vec![(lhs, rhs)];
     while let Some((a, b)) = stack.pop() {
-        match (a, b) {
-            (Value::Int(x), Value::Int(y)) => match x.cmp(y) {
-                Ordering::Less => return Some(SurfaceOrdering::Less),
-                Ordering::Greater => return Some(SurfaceOrdering::Greater),
-                Ordering::Equal => {}
-            },
-            (Value::Rat(x), Value::Rat(y)) => match x.cmp(y) {
-                Ordering::Less => return Some(SurfaceOrdering::Less),
-                Ordering::Greater => return Some(SurfaceOrdering::Greater),
-                Ordering::Equal => {}
-            },
+        let ord = match (a, b) {
+            (Value::Int(x), Value::Int(y)) => cmp_step(x.cmp(y)),
+            (Value::Rat(x), Value::Rat(y)) => cmp_step(x.cmp(y)),
+            (Value::Bool(x), Value::Bool(y)) => cmp_step(x.cmp(y)),
+            (Value::Str(x), Value::Str(y)) => cmp_step(x.cmp(y)),
+            (Value::Bytes(x), Value::Bytes(y)) => cmp_step(x.cmp(y)),
             (Value::F64(x), Value::F64(y)) => {
                 let x_nan = x.get().is_nan();
                 let y_nan = y.get().is_nan();
@@ -361,37 +367,26 @@ fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Optio
                         right_nan: y_nan,
                     });
                 }
-                let ord = if signed_zero_distinct {
+                let o = if signed_zero_distinct {
                     x.cmp(y)
                 } else {
                     x.get().partial_cmp(&y.get()).unwrap_or(Ordering::Equal)
                 };
-                match ord {
-                    Ordering::Less => return Some(SurfaceOrdering::Less),
-                    Ordering::Greater => return Some(SurfaceOrdering::Greater),
-                    Ordering::Equal => {}
-                }
+                cmp_step(o)
             }
-            (Value::Bool(x), Value::Bool(y)) => match x.cmp(y) {
-                Ordering::Less => return Some(SurfaceOrdering::Less),
-                Ordering::Greater => return Some(SurfaceOrdering::Greater),
-                Ordering::Equal => {}
-            },
-            (Value::Str(x), Value::Str(y)) => match x.cmp(y) {
-                Ordering::Less => return Some(SurfaceOrdering::Less),
-                Ordering::Greater => return Some(SurfaceOrdering::Greater),
-                Ordering::Equal => {}
-            },
             (Value::Tuple(xs), Value::Tuple(ys)) => {
                 if xs.len() != ys.len() {
                     return None;
                 }
-                // Push in reverse so index 0 is compared first.
                 for (vx, vy) in xs.iter().zip(ys.iter()).rev() {
                     stack.push((vx, vy));
                 }
+                None
             }
             _ => return None,
+        };
+        if let Some(res) = ord {
+            return Some(res);
         }
     }
     Some(SurfaceOrdering::Equal)

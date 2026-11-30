@@ -46,6 +46,8 @@ pub struct Dnf {
     pub maps: CompoundDnf,
     /// Structural record / struct carrier factored DNF.
     pub structs: CompoundDnf,
+    /// Ordered interval range carrier factored DNF.
+    pub ranges: CompoundDnf,
 }
 
 impl Dnf {
@@ -70,6 +72,7 @@ impl Dnf {
             sets: CompoundDnf::Empty,
             maps: CompoundDnf::Empty,
             structs: CompoundDnf::Empty,
+            ranges: CompoundDnf::Empty,
         }
     }
 
@@ -94,6 +97,7 @@ impl Dnf {
             sets: CompoundDnf::UniverseMinus(Vec::new()),
             maps: CompoundDnf::UniverseMinus(Vec::new()),
             structs: CompoundDnf::UniverseMinus(Vec::new()),
+            ranges: CompoundDnf::UniverseMinus(Vec::new()),
         }
     }
 
@@ -117,6 +121,7 @@ impl Dnf {
             sets: self.sets.neg(Carrier::Set)?,
             maps: self.maps.neg(Carrier::Map)?,
             structs: self.structs.neg(Carrier::Struct)?,
+            ranges: self.ranges.neg(Carrier::Range)?,
         })
     }
 
@@ -146,6 +151,7 @@ impl Dnf {
             acc.sets = acc.sets.union(item.sets);
             acc.maps = acc.maps.union(item.maps);
             acc.structs = acc.structs.union(item.structs);
+            acc.ranges = acc.ranges.union(item.ranges);
         }
         acc.int = IntSet::union_many(int_items);
         acc.f16.finish_merge();
@@ -181,6 +187,7 @@ impl Dnf {
             sets: self.sets.inter(other.sets, Carrier::Set)?,
             maps: self.maps.inter(other.maps, Carrier::Map)?,
             structs: self.structs.inter(other.structs, Carrier::Struct)?,
+            ranges: self.ranges.inter(other.ranges, Carrier::Range)?,
         })
     }
 
@@ -205,6 +212,7 @@ impl Dnf {
             (!self.sets.is_empty(), Carrier::Set),
             (!self.maps.is_empty(), Carrier::Map),
             (!self.structs.is_empty(), Carrier::Struct),
+            (!self.ranges.is_empty(), Carrier::Range),
         ];
         flags.into_iter().fold(CarrierMask::EMPTY, |acc, (on, c)| {
             if on { acc.union(c.mask()) } else { acc }
@@ -415,9 +423,10 @@ fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Dnf {
         }
         TypeNode::Record(_) => dnf.structs = CompoundDnf::single(id),
         TypeNode::Fn { .. } => dnf.fns = CompoundDnf::single(id),
-        TypeNode::Array(_) => dnf.arrays = CompoundDnf::single(id),
+        TypeNode::Array { .. } => dnf.arrays = CompoundDnf::single(id),
         TypeNode::Set(_) => dnf.sets = CompoundDnf::single(id),
         TypeNode::Morphism { .. } => dnf.maps = CompoundDnf::single(id),
+        TypeNode::Range { .. } => dnf.ranges = CompoundDnf::single(id),
         TypeNode::Union(_) | TypeNode::Inter(_) | TypeNode::Neg(_) | TypeNode::Diff(_, _) => {}
     }
     dnf

@@ -7,7 +7,7 @@ use zed_intern::{Interner, SymId};
 use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Expr, ExprId};
-use zed_types::{TypeId, TypeNode, extract_atoms, is_disjoint, is_subtype, without_atoms};
+use zed_types::{TypeId, extract_atoms, is_disjoint, is_subtype, without_atoms};
 
 use crate::diag::E_UNBOUND;
 use crate::env::TypeEnv;
@@ -168,25 +168,19 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
             let start = vals.len().saturating_sub(count);
             let items: Vec<TypeId> = vals.drain(start..).collect();
             let elem = env.arena.union(items);
-            let res = env.arena.array(elem);
+            let res = env.arena.array_exact_len(elem, count);
             record(env, id, res, vals);
         }
-        Step::FinishIndex { id } => finish_index(env, id, vals),
+        Step::FinishIndex { id } => finish_index(env, inputs, id, vals),
         _ => {}
     }
 }
 
-fn finish_index(env: &mut TypeEnv, id: ExprId, vals: &mut Vec<TypeId>) {
-    let _idx = vals.pop();
+fn finish_index(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: ExprId, vals: &mut Vec<TypeId>) {
+    let idx_ty = vals.pop().unwrap_or(env.arena.never);
     let recv_ty = vals.pop().unwrap_or(env.arena.never);
-    let pure = without_atoms(&mut env.arena, recv_ty);
-    let atoms = extract_atoms(&mut env.arena, recv_ty);
-    let elem = match env.arena.get(pure) {
-        Some(TypeNode::Array(e)) => *e,
-        Some(TypeNode::Morphism { val, .. }) => *val,
-        _ => env.arena.any,
-    };
-    let res = env.arena.union([elem, env.out_of_bounds_ty, atoms]);
+    let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
+    let res = crate::coll_ops::check_index_op(env, inputs.interner, id, recv_ty, idx_ty, span);
     record(env, id, res, vals);
 }
 

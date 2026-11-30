@@ -1,0 +1,296 @@
+//! Built-in collection methods for `Array`, `Map`/`Morphism`, and `Set`
+//! (delegating `Bytes`, `Range`, and zero-arg properties to [`crate::coll_seq`]).
+
+use zed_domains::{IntDomain, Interval};
+use zed_intern::{Interner, SymId};
+use zed_num::Int;
+use zed_span::Span;
+use zed_syntax::ast::ExprId;
+use zed_types::{LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, without_atoms};
+
+use crate::calls::ResolvedCallArg;
+use crate::coll_ops::{CollectionOp, check_key_type, miss_atom_ty};
+use crate::coll_seq::{
+    check_bytes_method, check_range_method, check_slice_args, expect_arity, require_finite,
+    require_int, split_arg,
+};
+pub(crate) use crate::coll_seq::{try_check_coll_field, try_check_prelude_len};
+use crate::diag::invalid_op_diag;
+use crate::env::TypeEnv;
+
+/// Checks built-in collection methods when no user UFCS overload matched.
+///
+/// `args[0]` is the receiver; remaining entries are explicit call arguments.
+pub(crate) fn try_check_coll_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    method: SymId,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> Option<TypeId> {
+    let mname = interner.resolve(method)?;
+    let recv_arg = args.first()?;
+    let rest = &args[1..];
+    let atoms_r = extract_atoms(&mut env.arena, recv_arg.ty);
+    let pure_r = without_atoms(&mut env.arena, recv_arg.ty);
+    let node = env.arena.get(pure_r)?.clone();
+
+    let (mut atoms, core) = match node {
+        TypeNode::Array { elem, len } => {
+            check_array_method(env, interner, call_id, mname, elem, len, rest, span)?
+        }
+        TypeNode::Morphism {
+            permission, val, ..
+        } => check_map_method(
+            env,
+            interner,
+            call_id,
+            mname,
+            pure_r,
+            (permission, val),
+            rest,
+            span,
+        )?,
+        TypeNode::Set(elem) => check_set_method(env, interner, call_id, mname, elem, rest, span)?,
+        TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
+        TypeNode::Range { elem, .. } => {
+            check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span)?
+        }
+        _ => return None,
+    };
+
+    env.resolved_builtin_spans.insert(span);
+    if atoms_r != env.arena.never {
+        atoms.push(atoms_r);
+    }
+    if atoms.is_empty() {
+        Some(core)
+    } else {
+        atoms.push(core);
+        Some(env.arena.union(atoms))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "array method checker needs env, interner, call_id, method name, elem/len parts, args, and span"
+)]
+fn check_array_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    name: &str,
+    elem: TypeId,
+    len: Option<IntDomain>,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> Option<(Vec<TypeId>, TypeId)> {
+    match name {
+        "push" => {
+            if !expect_arity(env, name, 1, args.len(), span) {
+                return Some((Vec::new(), env.arena.array(elem)));
+            }
+            let next_elem = env.arena.union([elem, args[0].ty]);
+            let one = IntDomain::singleton(Int::one());
+            let res = match len {
+                Some(d) => env.arena.array_len(next_elem, d.add(&one)),
+                None => env.arena.array(next_elem),
+            };
+            env.coll_ops.insert(call_id, CollectionOp::ArrayPush);
+            Some((Vec::new(), res))
+        }
+        "pop" => {
+            let _ = expect_arity(env, name, 0, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::ArrayPop);
+            let rest_ty = env.arena.array(elem);
+            let pair = env.arena.tuple([rest_ty, elem]);
+            Some((Vec::new(), env.arena.union([pair, env.empty_ty])))
+        }
+        "set" => {
+            if !expect_arity(env, name, 2, args.len(), span) {
+                return Some((Vec::new(), env.arena.array(elem)));
+            }
+            let (atoms, idx_p) = split_arg(env, args[0].ty);
+            require_int(env, interner, "set", idx_p, args[0].span);
+            let next_elem = env.arena.union([elem, args[1].ty]);
+            let arr_ty = match len.clone() {
+                Some(d) => env.arena.array_len(next_elem, d),
+                None => env.arena.array(next_elem),
+            };
+            let orig = match len {
+                Some(d) => env.arena.array_len(elem, d),
+                None => env.arena.array(elem),
+            };
+            let res = match classify_lookup(&mut env.arena, orig, idx_p) {
+                LookupOutcome::Total(_) => arr_ty,
+                _ => env.arena.union([arr_ty, env.out_of_bounds_ty]),
+            };
+            env.coll_ops.insert(call_id, CollectionOp::ArraySet);
+            Some((atoms, res))
+        }
+        "slice" => {
+            let atoms = check_slice_args(env, interner, args, span);
+            env.coll_ops.insert(call_id, CollectionOp::ArraySlice);
+            Some((atoms, env.arena.array(elem)))
+        }
+        "len" | "count" => {
+            let _ = expect_arity(env, name, 0, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::ArrayLen);
+            let ty = match len {
+                Some(d) => env.arena.int_domain(d),
+                None => env.arena.int_interval(Interval::at_least(Int::zero())),
+            };
+            Some((Vec::new(), ty))
+        }
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "map method checker inspects morphism bounds, receiver type, args, and span"
+)]
+fn check_map_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    name: &str,
+    recv_ty: TypeId,
+    parts: (TypeId, TypeId),
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> Option<(Vec<TypeId>, TypeId)> {
+    let (perm, val) = parts;
+    match name {
+        "get" => Some(check_map_get(env, call_id, recv_ty, val, args, span)),
+        "set" => {
+            if !expect_arity(env, name, 2, args.len(), span) {
+                return Some((Vec::new(), recv_ty));
+            }
+            check_key_type(env, interner, args[0].ty, args[0].span);
+            let next_k = env.arena.union([perm, args[0].ty]);
+            let next_v = env.arena.union([val, args[1].ty]);
+            env.coll_ops.insert(call_id, CollectionOp::MapSet);
+            Some((Vec::new(), env.arena.map(next_k, next_v)))
+        }
+        "remove" => {
+            let _ = expect_arity(env, name, 1, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::MapRemove);
+            Some((Vec::new(), env.arena.map(perm, val)))
+        }
+        "contains" => {
+            let _ = expect_arity(env, name, 1, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::MapContains);
+            Some((Vec::new(), env.arena.bool_ty))
+        }
+        "len" | "count" | "keys" | "values" => {
+            let _ = expect_arity(env, name, 0, args.len(), span);
+            require_finite(env, interner, name, recv_ty, span);
+            let (cop, ty) = match name {
+                "keys" => (CollectionOp::MapKeys, env.arena.array(perm)),
+                "values" => (CollectionOp::MapValues, env.arena.array(val)),
+                _ => (
+                    CollectionOp::MapLen,
+                    env.arena.int_interval(Interval::at_least(Int::zero())),
+                ),
+            };
+            env.coll_ops.insert(call_id, cop);
+            Some((Vec::new(), ty))
+        }
+        _ => None,
+    }
+}
+
+fn check_map_get(
+    env: &mut TypeEnv,
+    call_id: ExprId,
+    recv_ty: TypeId,
+    val: TypeId,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> (Vec<TypeId>, TypeId) {
+    if !expect_arity(env, "get", 1, args.len(), span) {
+        return (Vec::new(), env.arena.union([val, env.not_found_ty]));
+    }
+    let res = match classify_lookup(&mut env.arena, recv_ty, args[0].ty) {
+        LookupOutcome::Total(val_ty) => val_ty,
+        LookupOutcome::Fallible { val, miss } => {
+            let m = miss_atom_ty(env, miss);
+            env.arena.union([val, m])
+        }
+        LookupOutcome::AlwaysMiss => env.not_found_ty,
+        LookupOutcome::InvalidReceiver => env.arena.never,
+    };
+    env.coll_ops.insert(call_id, CollectionOp::MapGet);
+    (Vec::new(), res)
+}
+
+fn check_set_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    name: &str,
+    elem: TypeId,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> Option<(Vec<TypeId>, TypeId)> {
+    match name {
+        "insert" => {
+            if !expect_arity(env, name, 1, args.len(), span) {
+                return Some((Vec::new(), env.arena.set(elem)));
+            }
+            check_key_type(env, interner, args[0].ty, args[0].span);
+            let next = env.arena.union([elem, args[0].ty]);
+            env.coll_ops.insert(call_id, CollectionOp::SetInsert);
+            Some((Vec::new(), env.arena.set(next)))
+        }
+        "remove" => {
+            let _ = expect_arity(env, name, 1, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::SetRemove);
+            Some((Vec::new(), env.arena.set(elem)))
+        }
+        "contains" => {
+            let _ = expect_arity(env, name, 1, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::SetContains);
+            Some((Vec::new(), env.arena.bool_ty))
+        }
+        "union" | "inter" | "diff" => {
+            if !expect_arity(env, name, 1, args.len(), span) {
+                return Some((Vec::new(), env.arena.set(elem)));
+            }
+            let (atoms, other_p) = split_arg(env, args[0].ty);
+            let other_elem = match env.arena.get(other_p) {
+                Some(TypeNode::Set(e)) => *e,
+                _ => {
+                    let d = invalid_op_diag(
+                        &env.arena,
+                        interner,
+                        args[0].span,
+                        name,
+                        &[other_p],
+                        "set algebra methods require a `Set(...)` argument",
+                    );
+                    env.push_diag(d);
+                    env.arena.never
+                }
+            };
+            let (cop, res_elem) = match name {
+                "union" => (CollectionOp::SetUnion, env.arena.union([elem, other_elem])),
+                "inter" => (CollectionOp::SetInter, env.arena.inter([elem, other_elem])),
+                _ => (CollectionOp::SetDiff, elem),
+            };
+            env.coll_ops.insert(call_id, cop);
+            Some((atoms, env.arena.set(res_elem)))
+        }
+        "len" | "count" => {
+            let _ = expect_arity(env, name, 0, args.len(), span);
+            env.coll_ops.insert(call_id, CollectionOp::SetLen);
+            Some((
+                Vec::new(),
+                env.arena.int_interval(Interval::at_least(Int::zero())),
+            ))
+        }
+        _ => None,
+    }
+}

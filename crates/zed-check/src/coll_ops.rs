@@ -1,0 +1,414 @@
+//! Collection constructors (`Map`, `Set`, `Bytes`), indexing miss-atom law,
+//! membership (`in` / `not in`), float-key NaN exclusion, and `finite()`
+//! enforcement for `zed-check`.
+
+use zed_domains::Interval;
+use zed_intern::Interner;
+use zed_span::Span;
+use zed_syntax::ast::{BinOp, ExprId};
+use zed_types::{
+    KeyValidity, LookupOutcome, MissAtomKind, TypeId, TypeNode, classify_lookup, extract_atoms,
+    is_disjoint, is_finite_collection, is_subtype, is_valid_key_type, without_atoms,
+};
+
+use crate::calls::ResolvedCallArg;
+use crate::diag::{
+    E_TYPE_MISMATCH, MismatchDiag, invalid_key_type_diag, invalid_op_diag, non_finite_op_diag,
+    type_mismatch_diag,
+};
+use crate::env::TypeEnv;
+
+/// Resolved built-in collection primitive recorded per expression for ZIR and
+/// kernel elaboration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionOp {
+    ArrayGet,
+    ArrayLen,
+    ArrayPush,
+    ArrayPop,
+    ArraySet,
+    ArraySlice,
+    ArrayConcat,
+    MapMake,
+    MapGet,
+    MapSet,
+    MapRemove,
+    MapLen,
+    MapContains,
+    MapNotContains,
+    MapKeys,
+    MapValues,
+    SetMake,
+    SetGet,
+    SetInsert,
+    SetRemove,
+    SetLen,
+    SetContains,
+    SetNotContains,
+    SetUnion,
+    SetInter,
+    SetDiff,
+    BytesMake,
+    BytesGet,
+    BytesLen,
+    BytesSlice,
+    BytesConcat,
+    RangeGet,
+    RangeLen,
+    RangeContains,
+    RangeNotContains,
+    RangeSlice,
+}
+
+/// Returns `true` when `name` is one of the built-in polymorphic collection
+/// constructor names (`Map`, `Set`, `Bytes`).
+#[must_use]
+pub(crate) fn is_builtin_coll_ctor_name(name: &str) -> bool {
+    matches!(name, "Map" | "Set" | "Bytes")
+}
+
+/// Validates that `key_ty` is a legal map/set key type (rejecting NaN-capable
+/// floats and functions with [`crate::diag::E_INVALID_KEY_TYPE`]).
+pub(crate) fn check_key_type(env: &mut TypeEnv, interner: &Interner, key_ty: TypeId, span: Span) {
+    let reason = match is_valid_key_type(&env.arena, key_ty) {
+        KeyValidity::Valid => return,
+        KeyValidity::MayContainNan(kind) => format!(
+            "floating-point key type `{}` may contain `NaN`",
+            kind.name()
+        ),
+        KeyValidity::ContainsFunction => {
+            "function types do not have decidable equality or ordering".to_owned()
+        }
+    };
+    let diag = invalid_key_type_diag(&env.arena, interner, span, key_ty, &reason);
+    env.push_diag(diag);
+}
+
+/// Enforces Zed's `finite()` requirement on `==` and `!=` operands.
+pub(crate) fn check_eq_finiteness(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    op: BinOp,
+    lhs: TypeId,
+    rhs: TypeId,
+    span: Span,
+) {
+    if !is_finite_collection(&env.arena, lhs) {
+        let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), lhs);
+        env.push_diag(diag);
+    }
+    if !is_finite_collection(&env.arena, rhs) {
+        let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), rhs);
+        env.push_diag(diag);
+    }
+}
+
+/// Checks a built-in collection constructor call `Map(...)`, `Set(...)`, or `Bytes(...)`.
+pub(crate) fn check_coll_ctor(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    callee_span: Span,
+    name: &str,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> TypeId {
+    env.resolved_builtin_spans.insert(callee_span);
+    env.resolved_builtin_spans.insert(span);
+    match name {
+        "Map" => check_map_ctor(env, interner, call_id, args, span),
+        "Set" => check_set_ctor(env, interner, call_id, args, span),
+        "Bytes" => check_bytes_ctor(env, interner, call_id, args),
+        _ => env.arena.never,
+    }
+}
+
+fn check_map_ctor(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    args: &[ResolvedCallArg],
+    _span: Span,
+) -> TypeId {
+    let mut keys = Vec::with_capacity(args.len());
+    let mut vals = Vec::with_capacity(args.len());
+    for arg in args {
+        match env.arena.get(arg.ty).cloned() {
+            Some(TypeNode::Tuple(items)) if items.len() == 2 => {
+                check_key_type(env, interner, items[0], arg.span);
+                keys.push(items[0]);
+                vals.push(items[1]);
+            }
+            _ => {
+                let d = invalid_op_diag(
+                    &env.arena,
+                    interner,
+                    arg.span,
+                    "Map",
+                    &[arg.ty],
+                    "`Map(...)` entries must be `(key, value)` 2-tuples",
+                );
+                env.push_diag(d);
+            }
+        }
+    }
+    env.coll_ops.insert(call_id, CollectionOp::MapMake);
+    let k_ty = env.arena.union(keys);
+    let v_ty = env.arena.union(vals);
+    env.arena.map(k_ty, v_ty)
+}
+
+fn check_set_ctor(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    args: &[ResolvedCallArg],
+    _span: Span,
+) -> TypeId {
+    let mut elems = Vec::with_capacity(args.len());
+    for arg in args {
+        check_key_type(env, interner, arg.ty, arg.span);
+        elems.push(arg.ty);
+    }
+    env.coll_ops.insert(call_id, CollectionOp::SetMake);
+    let elem_ty = env.arena.union(elems);
+    env.arena.set(elem_ty)
+}
+
+fn check_bytes_ctor(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    args: &[ResolvedCallArg],
+) -> TypeId {
+    let byte_ty = env.arena.int_interval(Interval::from_i64(0, 255));
+    let mut atoms = Vec::new();
+    for arg in args {
+        let a = extract_atoms(&mut env.arena, arg.ty);
+        if a != env.arena.never {
+            atoms.push(a);
+        }
+        let pure = without_atoms(&mut env.arena, arg.ty);
+        if pure != env.arena.never && !is_subtype(&env.arena, pure, byte_ty).unwrap_or(false) {
+            let d = type_mismatch_diag(
+                &env.arena,
+                interner,
+                MismatchDiag {
+                    code: E_TYPE_MISMATCH,
+                    span: arg.span,
+                    expected: byte_ty,
+                    found: pure,
+                    context: "`Bytes(...)` element must be in `0..=255`",
+                    expected_span: None,
+                    repairs: Vec::new(),
+                },
+            );
+            env.push_diag(d);
+        }
+    }
+    env.coll_ops.insert(call_id, CollectionOp::BytesMake);
+    if atoms.is_empty() {
+        env.arena.bytes_ty
+    } else {
+        atoms.push(env.arena.bytes_ty);
+        env.arena.union(atoms)
+    }
+}
+
+/// Checks `recv[idx]` using Zed's exact lookup miss-atom law (`#outOfBounds`
+/// on `Array`/`Bytes`/`Range`, `#notFound` on `Map`/`Morphism`/`Set`, total on
+/// proved-in-bounds accesses, error on incompatible index carriers).
+pub(crate) fn check_index_op(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    id: ExprId,
+    recv_ty: TypeId,
+    idx_ty: TypeId,
+    span: Span,
+) -> TypeId {
+    let atoms_r = extract_atoms(&mut env.arena, recv_ty);
+    let pure_r = without_atoms(&mut env.arena, recv_ty);
+    if pure_r == env.arena.never {
+        return atoms_r;
+    }
+
+    let Some(cop) = index_coll_op(&env.arena, pure_r) else {
+        if recv_ty == env.arena.any {
+            env.coll_ops.insert(id, CollectionOp::ArrayGet);
+            let atoms_i = extract_atoms(&mut env.arena, idx_ty);
+            return env
+                .arena
+                .union([env.arena.any, env.out_of_bounds_ty, atoms_r, atoms_i]);
+        }
+        let d = invalid_op_diag(
+            &env.arena,
+            interner,
+            span,
+            "[]",
+            &[pure_r, idx_ty],
+            "indexing requires an array, `Bytes`, `Range`, `Map`, `Set`, or morphism",
+        );
+        env.push_diag(d);
+        return env.arena.union([env.arena.never, atoms_r]);
+    };
+    env.coll_ops.insert(id, cop);
+
+    // Keyed maps/sets preserve data-atom keys verbatim; integer-indexed carriers bubble index atoms.
+    let (bubbled, key_ty) = if matches!(cop, CollectionOp::MapGet | CollectionOp::SetGet) {
+        (atoms_r, idx_ty)
+    } else {
+        let atoms_i = extract_atoms(&mut env.arena, idx_ty);
+        let pure_i = without_atoms(&mut env.arena, idx_ty);
+        let bub = env.arena.union([atoms_r, atoms_i]);
+        if pure_i == env.arena.never {
+            return bub;
+        }
+        (bub, pure_i)
+    };
+
+    let outcome = classify_lookup(&mut env.arena, pure_r, key_ty);
+    let core = match outcome {
+        LookupOutcome::Total(val_ty) => val_ty,
+        LookupOutcome::Fallible { val, miss } => {
+            let miss_ty = miss_atom_ty(env, miss);
+            env.arena.union([val, miss_ty])
+        }
+        LookupOutcome::AlwaysMiss => {
+            if !index_carrier_compatible(&env.arena, pure_r, key_ty) {
+                let d = invalid_op_diag(
+                    &env.arena,
+                    interner,
+                    span,
+                    "[]",
+                    &[pure_r, key_ty],
+                    "index type is incompatible with collection key domain",
+                );
+                env.push_diag(d);
+                env.arena.never
+            } else {
+                miss_atom_ty(env, default_miss_kind(cop))
+            }
+        }
+        LookupOutcome::InvalidReceiver => env.arena.never,
+    };
+    if bubbled == env.arena.never {
+        core
+    } else {
+        env.arena.union([core, bubbled])
+    }
+}
+
+/// Checks `key in coll` / `key not in coll` on `Map`, `Morphism`, `Set`, and `Range`.
+pub(crate) fn check_in_op(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    id: ExprId,
+    negated: bool,
+    key_ty: TypeId,
+    coll_ty: TypeId,
+    span: Span,
+) -> TypeId {
+    let op_str = if negated { "not in" } else { "in" };
+    let atoms_r = extract_atoms(&mut env.arena, coll_ty);
+    let pure_r = without_atoms(&mut env.arena, coll_ty);
+    if pure_r == env.arena.never {
+        return atoms_r;
+    }
+    let cop = match env.arena.get(pure_r) {
+        Some(TypeNode::Morphism { .. }) => {
+            if negated {
+                CollectionOp::MapNotContains
+            } else {
+                CollectionOp::MapContains
+            }
+        }
+        Some(TypeNode::Set(_)) => {
+            if negated {
+                CollectionOp::SetNotContains
+            } else {
+                CollectionOp::SetContains
+            }
+        }
+        Some(TypeNode::Range { .. }) => {
+            if !is_subtype(&env.arena, key_ty, env.arena.int_ty).unwrap_or(false) {
+                let d = invalid_op_diag(
+                    &env.arena,
+                    interner,
+                    span,
+                    op_str,
+                    &[key_ty, pure_r],
+                    "range membership requires an integer key",
+                );
+                env.push_diag(d);
+            }
+            if negated {
+                CollectionOp::RangeNotContains
+            } else {
+                CollectionOp::RangeContains
+            }
+        }
+        _ => {
+            let d = invalid_op_diag(
+                &env.arena,
+                interner,
+                span,
+                op_str,
+                &[key_ty, pure_r],
+                "`in` / `not in` requires a `Map`, `Set`, `Range`, or morphism on the right-hand side",
+            );
+            env.push_diag(d);
+            return env.arena.bool_ty;
+        }
+    };
+    env.coll_ops.insert(id, cop);
+    if atoms_r == env.arena.never {
+        env.arena.bool_ty
+    } else {
+        env.arena.union([env.arena.bool_ty, atoms_r])
+    }
+}
+
+pub(crate) fn miss_atom_ty(env: &TypeEnv, kind: MissAtomKind) -> TypeId {
+    match kind {
+        MissAtomKind::OutOfBounds => env.out_of_bounds_ty,
+        MissAtomKind::NotFound => env.not_found_ty,
+    }
+}
+
+const fn default_miss_kind(op: CollectionOp) -> MissAtomKind {
+    match op {
+        CollectionOp::ArrayGet | CollectionOp::BytesGet | CollectionOp::RangeGet => {
+            MissAtomKind::OutOfBounds
+        }
+        _ => MissAtomKind::NotFound,
+    }
+}
+
+fn index_coll_op(arena: &zed_types::TypeArena, recv_ty: TypeId) -> Option<CollectionOp> {
+    match arena.get(recv_ty)? {
+        TypeNode::Array { .. } => Some(CollectionOp::ArrayGet),
+        TypeNode::Bytes => Some(CollectionOp::BytesGet),
+        TypeNode::Range { .. } => Some(CollectionOp::RangeGet),
+        TypeNode::Morphism { .. } => Some(CollectionOp::MapGet),
+        TypeNode::Set(_) => Some(CollectionOp::SetGet),
+        _ => None,
+    }
+}
+
+fn index_carrier_compatible(arena: &zed_types::TypeArena, recv_ty: TypeId, idx_ty: TypeId) -> bool {
+    match arena.get(recv_ty) {
+        Some(TypeNode::Array { .. } | TypeNode::Bytes | TypeNode::Range { .. }) => {
+            is_subtype(arena, idx_ty, arena.int_ty).unwrap_or(false)
+        }
+        Some(TypeNode::Morphism { permission, .. }) => {
+            *permission == arena.never
+                || arena
+                    .carriers(idx_ty)
+                    .intersects(arena.carriers(*permission))
+        }
+        Some(TypeNode::Set(elem)) => {
+            *elem == arena.never || arena.carriers(idx_ty).intersects(arena.carriers(*elem))
+        }
+        _ => !is_disjoint(arena, recv_ty, idx_ty).unwrap_or(true),
+    }
+}

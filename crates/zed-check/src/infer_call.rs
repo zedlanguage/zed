@@ -227,6 +227,17 @@ fn enter_call(
             span,
         });
         push_call_arg_steps(&args, expected.as_deref(), work);
+    } else if let Some(ctor_sym) = resolve_builtin_coll_ctor(inputs, callee) {
+        let arg_meta = collect_arg_meta(&args);
+        work.push(Step::FinishCall {
+            id,
+            callee: Some(callee),
+            callee_name: ctor_sym,
+            arg_meta,
+            has_callee_ty: false,
+            span,
+        });
+        push_call_arg_steps(&args, None, work);
     } else {
         work.push(Step::AfterCallCallee {
             id,
@@ -239,6 +250,28 @@ fn enter_call(
             mode: CheckMode::Synth,
         });
     }
+}
+
+fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option<SymId> {
+    let Expr::Name(sym) = inputs.ast.expr(callee)? else {
+        return None;
+    };
+    let name = inputs.interner.resolve(*sym)?;
+    if !crate::coll_ops::is_builtin_coll_ctor_name(name) {
+        return None;
+    }
+    let is_user_def = matches!(
+        inputs.resolved.expr_resolution(callee),
+        Some(zed_resolve::Resolution::Single(def_id))
+            if inputs
+                .resolved
+                .def(*def_id)
+                .is_some_and(|d| !matches!(d.kind, zed_resolve::DefKind::Prelude { .. }))
+    ) || matches!(
+        inputs.resolved.expr_resolution(callee),
+        Some(zed_resolve::Resolution::Overload(_))
+    );
+    (!is_user_def).then_some(*sym)
 }
 
 fn expected_ctor_arg_types(

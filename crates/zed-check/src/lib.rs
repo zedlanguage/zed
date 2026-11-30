@@ -9,6 +9,9 @@
 
 pub mod calls;
 mod calls_match;
+mod coll_methods;
+mod coll_ops;
+mod coll_seq;
 pub mod compat;
 pub mod cone;
 pub mod diag;
@@ -44,7 +47,7 @@ mod ufcs_buckets;
 mod ufcs_coherence;
 
 use zed_intern::Interner;
-use zed_resolve::{PreludeConfig, ResolvedUnit, resolve_unit};
+use zed_resolve::{PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::{ParseOutput, parse_module};
 
@@ -70,6 +73,20 @@ pub use ty_lower::{lower_builtin_type_name, lower_type};
 pub use ufcs::index_ufcs_candidates;
 pub use ufcs_coherence::check_unit_overload_coherence;
 
+/// Builds the standard prelude augmented with built-in collection type names
+/// (`Map`, `Set`, `Range`, `Vec`) and constructors (`Map`, `Set`, `Bytes`).
+#[must_use]
+pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConfig {
+    let mut prelude = PreludeConfig::standard(interner);
+    for name in ["Map", "Set", "Range", "Vec", "NaN"] {
+        prelude.types.push(interner.intern(name));
+    }
+    for name in ["Map", "Set", "Bytes"] {
+        prelude.funcs.push(interner.intern(name));
+    }
+    prelude
+}
+
 /// End-to-end pure convenience pipeline: parses `source`, resolves names against
 /// the standard Zed prelude, and runs [`check_unit`], returning all three
 /// immutable outputs.
@@ -80,8 +97,8 @@ pub fn check_module_source(
     interner: &mut Interner,
 ) -> (ParseOutput, ResolvedUnit, TypedUnit) {
     let parsed = parse_module(file, source, interner);
-    let prelude = PreludeConfig::standard(interner);
-    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let prelude = standard_prelude_with_collections(interner);
+    let mut resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
     let typed = check_unit(
         &parsed.arena,
         &parsed.top_decls,
@@ -89,5 +106,12 @@ pub fn check_module_source(
         interner,
         Some(source),
     );
+    resolved.errors.retain(|err| {
+        !matches!(
+            err,
+            ResolveError::UnresolvedName { span, .. }
+                if typed.resolved_builtin_spans.contains(span)
+        )
+    });
     (parsed, resolved, typed)
 }

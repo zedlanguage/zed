@@ -21,14 +21,27 @@
 //! - [`abi`]: Unmangled `extern "C" fn zed_rt_*` entrypoints for Cranelift JIT & AOT.
 
 pub mod abi;
+pub mod abi_collections;
+pub mod abi_maps;
 pub mod abi_objects;
 pub mod abi_ports;
+pub mod bytes;
 pub mod heap;
+mod heap_coll;
 mod heap_raw;
 pub mod limits;
 pub mod objects;
+pub mod pmap;
+mod pmap_balance;
+mod pmap_ops;
+mod pmap_remove;
 mod port_cap;
 pub mod ports;
+pub mod pset;
+pub mod pvec;
+mod pvec_pop;
+mod pvec_push;
+pub mod range;
 pub mod record;
 pub mod replay;
 mod replay_codec;
@@ -36,13 +49,18 @@ pub mod rope;
 mod rope_balance;
 pub mod stack;
 pub mod word;
+pub mod word_cmp;
 
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
+pub use heap_coll::{
+    BytesSliceBody, PMapNodeBody, PVecRootBody, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RangeBody,
+};
 pub use heap_raw::object_layout;
 pub use limits::{LimitError, LimitTracker, MainLimits};
 pub use ports::{
     ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
 };
+pub use range::RangeIter;
 pub use record::RecordField;
 pub use replay::{RecordingHost, ReplayEvent, ReplayHost, ReplayLog};
 pub use stack::{DEFAULT_STACK_LIMIT, RtContext, StackGuard};

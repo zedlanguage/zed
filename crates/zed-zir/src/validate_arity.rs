@@ -65,6 +65,14 @@ fn validate_node_arity(
                     got: inputs.len(),
                 });
             }
+            if matches!(op, crate::ir::PrimOp::MapMake) && !inputs.len().is_multiple_of(2) {
+                return Err(ZirError::ArityMismatch {
+                    region: rid,
+                    node: nid,
+                    expected: inputs.len() + 1,
+                    got: inputs.len(),
+                });
+            }
             expect_out(rid, nid, 1, outputs.len())
         }
         NodeKind::LoadParam { index } => {
