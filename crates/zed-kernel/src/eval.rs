@@ -247,6 +247,16 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 let vals: Vec<TermId> = fields.iter().map(|(_, v)| *v).collect();
                 start_seq(SeqKind::Record(names), &vals, frames)
             }
+            Term::RecordWith { target, updates } => {
+                let mut names = Vec::with_capacity(updates.len());
+                let mut items = Vec::with_capacity(updates.len() + 1);
+                items.push(*target);
+                for &(n, v) in updates {
+                    names.push(n);
+                    items.push(v);
+                }
+                start_seq(SeqKind::RecordWith(names), &items, frames)
+            }
             Term::Field { target, field } => {
                 frames.push(Frame::FieldAccess { field: *field });
                 Ok(StepTarget::Eval(*target))
@@ -453,11 +463,31 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 let map = names.into_iter().zip(vals).collect();
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
             }
+            SeqKind::RecordWith(names) => apply_record_with(names, vals),
             SeqKind::Prim(prim) => match self.eval_prim_dispatch(prim, vals)? {
                 EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
                 dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
             },
             SeqKind::App(callee) => self.invoke_closure_frame(callee, vals, frames),
         }
+    }
+}
+
+fn apply_record_with(names: Vec<SymId>, vals: Vec<Value>) -> Result<FrameResult, KernelError> {
+    let mut iter = vals.into_iter();
+    let base = iter
+        .next()
+        .ok_or_else(|| KernelError::MissingField(names.first().copied().unwrap_or(SymId(0))))?;
+    match base {
+        Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
+        Value::Record(mut map) => {
+            for (name, val) in names.into_iter().zip(iter) {
+                map.insert(name, val);
+            }
+            Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
+        }
+        _ => Err(KernelError::MissingField(
+            names.first().copied().unwrap_or(SymId(0)),
+        )),
     }
 }

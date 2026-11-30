@@ -272,6 +272,14 @@ pub enum Term {
     Tuple(Vec<TermId>),
     /// Record construction `{ field: expr, ... }`.
     Record(Vec<(SymId, TermId)>),
+    /// Functional record update `target with { field = expr, ... }`, preserving
+    /// all unmodified fields and passing through loose failure atoms.
+    RecordWith {
+        /// Base record (or loose atom) term.
+        target: TermId,
+        /// Replacement `(field, value)` pairs evaluated left-to-right.
+        updates: Vec<(SymId, TermId)>,
+    },
     /// Dynamic atom construction `#name(payload...)`.
     Atom {
         /// Interned atom name.

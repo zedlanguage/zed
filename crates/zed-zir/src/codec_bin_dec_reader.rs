@@ -184,6 +184,10 @@ enum BinTypeFrame {
         params: Vec<ZirType>,
         results: Vec<ZirType>,
     },
+    Record {
+        names: Vec<SymId>,
+        fields: Vec<(SymId, ZirType)>,
+    },
 }
 
 pub(crate) fn read_type(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirType, CodecError> {
@@ -250,6 +254,16 @@ pub(crate) fn read_type(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirType
                     }
                     continue;
                 }
+                Some(BinTypeFrame::Record { names, mut fields }) => {
+                    let sym = names[fields.len()];
+                    fields.push((sym, ty));
+                    if fields.len() == names.len() {
+                        pending = Some(ZirType::Record(fields));
+                    } else {
+                        stack.push(BinTypeFrame::Record { names, fields });
+                    }
+                    continue;
+                }
             }
         }
         pending = read_one_type(r, syms, &mut stack, &mut pending_slots)?;
@@ -297,6 +311,7 @@ fn read_one_type(
         }
         13 => read_fn_type_frame(r, offset, stack, pending_slots),
         14 => read_seq_type_frame(r, offset, stack, pending_slots, true),
+        15 => read_record_type_frame(r, syms, offset, stack, pending_slots),
         other => Err(CodecError::UnknownTag {
             offset,
             what: "type",
@@ -374,6 +389,29 @@ fn read_fn_type_frame(
         rem_results: nr,
         params: Vec::with_capacity(np),
         results: Vec::with_capacity(nr),
+    });
+    Ok(None)
+}
+
+fn read_record_type_frame(
+    r: &mut BinReader<'_>,
+    syms: &[SymId],
+    offset: usize,
+    stack: &mut Vec<BinTypeFrame>,
+    pending_slots: &mut usize,
+) -> Result<Option<ZirType>, CodecError> {
+    let n = r.read_count(5)?;
+    let mut names = Vec::with_capacity(n);
+    for _ in 0..n {
+        names.push(r.read_sym(syms)?);
+    }
+    if n == 0 {
+        return Ok(Some(ZirType::Record(Vec::new())));
+    }
+    reserve_type_slots(r, offset, pending_slots, n)?;
+    stack.push(BinTypeFrame::Record {
+        names,
+        fields: Vec::with_capacity(n),
     });
     Ok(None)
 }

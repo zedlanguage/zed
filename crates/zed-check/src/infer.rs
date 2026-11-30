@@ -11,13 +11,15 @@ use zed_types::{TypeId, TypeNode, extract_atoms, is_disjoint, is_subtype, withou
 
 use crate::diag::E_UNBOUND;
 use crate::env::TypeEnv;
-use crate::infer_call::step_lambda_and_calls;
+use crate::infer_call::{enter_infix_call, step_lambda_and_calls};
 use crate::infer_ctrl::step_block_and_if;
 use crate::infer_else::step_else_and_match;
 pub(crate) use crate::infer_step::Step;
 use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
+use crate::record_expr::{step_record_expr, try_enter_record_or_with};
 use crate::ty_lower::lower_type;
+use crate::ufcs_coherence::compute_overload_set_type;
 
 /// Bidirectional checking mode (`Synth` infers bottom-up; `Check(expected)`
 /// pushes an expected type downward into lambdas, blocks, `if`, and `else`).
@@ -97,6 +99,11 @@ fn step_engine(
         | Step::AfterIfCond { .. }
         | Step::AfterIfThen { .. }
         | Step::AfterIfElse { .. } => step_block_and_if(env, inputs, fn_ctx, step, work, vals),
+        Step::EnterRecord { .. }
+        | Step::FinishRecord { .. }
+        | Step::FinishField { .. }
+        | Step::EnterWith { .. }
+        | Step::FinishWith { .. } => step_record_expr(env, inputs, step, work, vals),
         Step::EnterLambda { .. }
         | Step::FinishLambda { .. }
         | Step::EnterCall { .. }
@@ -250,17 +257,12 @@ fn enter_expr(
         }
         Expr::This => record(env, id, fn_ctx.this_ty.unwrap_or(env.arena.any), vals),
         Expr::Name(sym) => enter_name_expr(env, inputs, id, *sym, span, vals),
-        Expr::OpFunc(_)
-        | Expr::Error
-        | Expr::Record(_)
-        | Expr::Field { .. }
-        | Expr::SafeField { .. }
-        | Expr::ReadFacet { .. }
-        | Expr::With { .. }
-        | Expr::For { .. } => record(env, id, env.arena.any, vals),
+        Expr::OpFunc(_) | Expr::Error | Expr::ReadFacet { .. } | Expr::For { .. } => {
+            record(env, id, env.arena.any, vals);
+        }
         _ => {
             if !enter_op_or_coll(inputs, id, expr, span, work) {
-                enter_ctrl_or_call(inputs, id, expr, mode, span, work);
+                enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
             }
         }
     }
@@ -348,6 +350,7 @@ fn enter_op_or_coll(
 }
 
 fn enter_ctrl_or_call(
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     id: ExprId,
     expr: &Expr,
@@ -355,6 +358,9 @@ fn enter_ctrl_or_call(
     span: Span,
     work: &mut Vec<Step>,
 ) {
+    if try_enter_record_or_with(inputs, id, expr, mode, span, work) {
+        return;
+    }
     match expr {
         Expr::Block { stmts, tail } => work.push(Step::EnterBlock {
             id,
@@ -386,17 +392,7 @@ fn enter_ctrl_or_call(
             span,
         }),
         Expr::InfixCall { op, lhs, rhs } => {
-            let lspan = inputs.ast.expr_span(*lhs).unwrap_or(span);
-            let rspan = inputs.ast.expr_span(*rhs).unwrap_or(span);
-            work.push(Step::FinishCall {
-                id,
-                callee: None,
-                callee_name: *op,
-                arg_meta: vec![(None, lspan), (None, rspan)],
-                has_callee_ty: false,
-                span,
-            });
-            push_synth_rev(&[*lhs, *rhs], work);
+            enter_infix_call(env, inputs, id, *op, (*lhs, *rhs), span, work);
         }
         Expr::MethodCall {
             receiver,
@@ -445,20 +441,17 @@ fn enter_name_expr(
     let ty = match inputs.resolved.expr_resolution(id) {
         Some(Resolution::Single(def_id)) => env.effective_type(*def_id).unwrap_or(env.arena.any),
         Some(Resolution::Overload(set_id)) => {
-            let arm_tys: Vec<TypeId> = inputs
-                .resolved
-                .overload_set(*set_id)
-                .map(|s| {
-                    s.candidates
-                        .iter()
-                        .filter_map(|&d| env.effective_type(d))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if arm_tys.is_empty() {
-                env.arena.any
+            if let Some(&cached) = env.overload_set_tys.get(&set_id.0) {
+                cached
             } else {
-                env.arena.inter(arm_tys)
+                let inter = inputs
+                    .resolved
+                    .overload_set(*set_id)
+                    .map_or(env.arena.any, |s| {
+                        compute_overload_set_type(env, &s.candidates)
+                    });
+                env.overload_set_tys.insert(set_id.0, inter);
+                inter
             }
         }
         Some(Resolution::Error) | None => {

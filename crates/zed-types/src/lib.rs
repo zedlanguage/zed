@@ -27,6 +27,7 @@ pub mod empty;
 mod empty_coll;
 mod empty_fn;
 mod empty_fn_multi;
+mod empty_record;
 mod empty_tuple;
 /// Typed errors and deterministic structural [`TypeRefusal`] diagnostics.
 pub mod error;
@@ -37,6 +38,9 @@ pub mod int_set;
 /// Structured [`TyDoc`] canonical type printer and subtype diff renderer.
 pub mod print;
 mod print_doc;
+/// Canonical structural record types, width subtyping, projection, and `with` updates.
+pub mod record;
+mod record_ops;
 /// Memoized semantic subtyping (`sub <: sup ⇔ is_empty(sub \ sup)`).
 pub mod subtype;
 
@@ -50,4 +54,8 @@ pub use empty::{EmptyEngine, is_empty};
 pub use error::{TypeRefusal, TypeRefusalKind};
 pub use float_domain::{FloatDomain, FloatKind, float_diff_is_empty, merge_float_domains};
 pub use print::{TyDoc, TypeDiffDoc, build_ty_doc, format_type, format_type_diff};
+pub use record::{
+    RecordField, RecordType, record_field_type, record_fields, record_with_field,
+    record_with_fields,
+};
 pub use subtype::{SubtypeChecker, is_disjoint, is_equiv, is_subtype};

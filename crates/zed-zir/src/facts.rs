@@ -78,6 +78,8 @@ pub enum ZirType {
     State(SymId),
     /// Positional tuple of element types.
     Tuple(Vec<ZirType>),
+    /// Structural record with sorted `(field_name, field_type)` entries.
+    Record(Vec<(SymId, ZirType)>),
     /// Homogeneous array of elements.
     Array(Box<ZirType>),
     /// Function/closure signature `(params) -> (results)`.
@@ -392,6 +394,7 @@ impl ZirType {
                 | Self::Str
                 | Self::Bytes
                 | Self::Tuple(_)
+                | Self::Record(_)
                 | Self::Array(_)
                 | Self::Function { .. } => ValueRepr::HeapRc,
                 Self::Unknown | Self::Atom(None) => ValueRepr::Mixed,

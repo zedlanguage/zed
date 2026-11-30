@@ -203,4 +203,81 @@ fn zed_check_o_n_log_n_scaling_suite() {
     )
     .unwrap();
     assert_scaling(&overload_rep);
+
+    // 5. `R2-01` structs, `with` updates, UFCS/infix, and `n` disjoint singleton
+    //    overloads (proves `O(N)` singleton/carrier coherence bucketing).
+    let r2_rep = check_scaling(
+        "r2_records_with_ufcs_and_overloads",
+        48,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 180 + 512);
+            src.push_str("struct Point { x: int, y: int }\n");
+            src.push_str("Point.shift(d: int) -> Point = this with { x = this.x + d };\n");
+            src.push_str("Point.sum() -> int = this.x + this.y;\n");
+            src.push_str(
+                "combine(a: Point, b: Point) -> Point = Point(x: a.x + b.x, y: a.y + b.y);\n",
+            );
+            for i in 0..n {
+                let _ = writeln!(src, "tag_fn(k: {i}) -> int = {i};");
+            }
+            src.push_str("driver(p: Point) -> int = {\n");
+            for i in 0..n {
+                let _ = writeln!(
+                    src,
+                    "    q_{i} = (p with {{ x = p.y, y = p.x }}).shift({i});"
+                );
+                let _ = writeln!(src, "    r_{i} = (p ~combine~ q_{i}).sum + tag_fn({i});");
+            }
+            src.push_str("    0\n};\n");
+            prepare(src)
+        },
+        run_prepared,
+    )
+    .unwrap();
+    assert_scaling(&r2_rep);
+
+    // 6. Wide `n`-field struct + `n`-field constructor + `n`-field `with` update +
+    //    `n` diamond-import families + `n` disjoint `Int`-interval & `AtomPayload`
+    //    overloads (proves zero `O(N^2)` regressions across wide records & coherence).
+    let wide_rep = check_scaling(
+        "r2_wide_record_with_diamond_and_interval_overloads",
+        32,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 260 + 512);
+            src.push_str("struct Wide {\n");
+            for i in 0..n {
+                let _ = writeln!(src, "    f{i}: int,");
+            }
+            src.push_str("}\n");
+            for i in 0..n {
+                let _ = writeln!(src, "struct Base{i} {{ a: int }}");
+                let _ = writeln!(src, "struct Left{i} {{ import Base{i}, b: int }}");
+                let _ = writeln!(src, "struct Right{i} {{ import Base{i}, c: int }}");
+                let _ = writeln!(
+                    src,
+                    "struct Top{i} {{ import Left{i}, import Right{i}, a: int, d: int }}"
+                );
+                let lo = i * 10;
+                let hi = lo + 9;
+                let _ = writeln!(src, "band(x: int[{lo}..={hi}]) -> int = {i};");
+                let _ = writeln!(src, "pay(x: #p{i}(int)) -> int = {i};");
+            }
+            src.push_str("use_wide(w: Wide) -> Wide = w with {\n");
+            for i in 0..n {
+                let _ = writeln!(src, "    f{i} = {i},");
+            }
+            src.push_str("};\n");
+            src.push_str("ctor_wide() -> Wide = Wide(\n");
+            for i in 0..n {
+                let _ = writeln!(src, "    f{i}: {i},");
+            }
+            src.push_str(");\n");
+            prepare(src)
+        },
+        run_prepared,
+    )
+    .unwrap();
+    assert_scaling(&wide_rep);
 }

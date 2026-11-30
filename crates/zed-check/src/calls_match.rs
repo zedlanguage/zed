@@ -5,7 +5,7 @@ use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_types::{
-    TypeArena, TypeId, TypeNode, extract_atoms, format_type, is_subtype, without_atoms,
+    TypeArena, TypeId, TypeNode, extract_atoms, format_type, is_disjoint, is_subtype, without_atoms,
 };
 
 use crate::calls::ResolvedCallArg;
@@ -15,15 +15,6 @@ use crate::diag::{
 };
 use crate::env::{FnSig, TypeEnv};
 use crate::ops::extract_int_domain;
-
-pub(crate) fn pick_most_specific(arena: &TypeArena, matched: &[FnSig]) -> Option<FnSig> {
-    let param_vecs: Vec<Vec<TypeId>> = matched
-        .iter()
-        .map(|s| s.params.iter().map(|p| p.ty).collect())
-        .collect();
-    let best = pick_most_specific_param_lists(arena, &param_vecs)?;
-    Some(matched[best].clone())
-}
 
 fn pick_most_specific_param_lists(arena: &TypeArena, lists: &[Vec<TypeId>]) -> Option<usize> {
     let mut best_idx: Option<usize> = None;
@@ -238,14 +229,18 @@ fn resolve_inter_arrow_call(
 
     let ret = match matched.len() {
         0 => {
-            let name = interner.resolve(callee_name).unwrap_or("fn");
-            let arg_s = format_arg_list(&env.arena, interner, &pure_args);
-            let notes: Vec<(Span, String)> = arms
-                .iter()
-                .map(|(p, r)| (span, format_arrow(&env.arena, interner, p, *r)))
-                .collect();
-            env.push_diag(no_matching_overload_diag(span, name, &arg_s, notes));
-            return all_atoms;
+            if let Some(union_ret) = try_union_domain_arrow_ret(env, arms, &pure_args) {
+                union_ret
+            } else {
+                let name = interner.resolve(callee_name).unwrap_or("fn");
+                let arg_s = format_arg_list(&env.arena, interner, &pure_args);
+                let notes: Vec<(Span, String)> = arms
+                    .iter()
+                    .map(|(p, r)| (span, format_arrow(&env.arena, interner, p, *r)))
+                    .collect();
+                env.push_diag(no_matching_overload_diag(span, name, &arg_s, notes));
+                return all_atoms;
+            }
         }
         1 => arms[matched[0]].1,
         _ => {
@@ -274,6 +269,36 @@ fn resolve_inter_arrow_call(
     } else {
         env.arena.union([ret, all_atoms])
     }
+}
+
+fn try_union_domain_arrow_ret(
+    env: &mut TypeEnv,
+    arms: &[(Vec<TypeId>, TypeId)],
+    pure_args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    if pure_args.is_empty() {
+        return None;
+    }
+    let arg_tup = env.arena.tuple(pure_args.iter().map(|a| a.ty));
+    let mut doms = Vec::new();
+    let mut rets = Vec::new();
+    for (params, ret) in arms {
+        if params.len() != pure_args.len() {
+            continue;
+        }
+        let dom_tup = env.arena.tuple(params.clone());
+        if !is_disjoint(&env.arena, arg_tup, dom_tup).unwrap_or(true) {
+            doms.push(dom_tup);
+            rets.push(*ret);
+        }
+    }
+    if doms.is_empty() {
+        return None;
+    }
+    let covered = env.arena.union(doms);
+    is_subtype(&env.arena, arg_tup, covered)
+        .unwrap_or(false)
+        .then(|| env.arena.union(rets))
 }
 
 pub(crate) fn format_arg_list(

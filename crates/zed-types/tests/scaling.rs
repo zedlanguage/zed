@@ -9,7 +9,7 @@ use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scal
 use zed_domains::{FloatInterval64, Interval};
 use zed_intern::Interner;
 use zed_num::CanonF64;
-use zed_types::{SubtypeChecker, TypeArena, format_type};
+use zed_types::{SubtypeChecker, TypeArena, format_type, record_with_field};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -241,8 +241,45 @@ fn zed_types_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&print_rep);
 
+    // 6. Wide structural records: interning, width+depth subtyping, `with` update, and TyDoc print.
+    let record_rep = check_scaling(
+        "structural_records_subtyping_and_print",
+        256,
+        3,
+        |n| {
+            let mut interner = Interner::new();
+            let syms: Vec<_> = (0..n)
+                .map(|i| interner.intern(&format!("field_{i:05}")))
+                .collect();
+            (interner, syms)
+        },
+        |(interner, syms)| {
+            let mut arena = TypeArena::new();
+            let r0_5 = arena.int_interval(Interval::from_i64(0, 5));
+            let r0_10 = arena.int_interval(Interval::from_i64(0, 10));
+            let wide_fields: Vec<_> = syms.iter().map(|&s| (s, r0_5)).collect();
+            let narrow_fields: Vec<_> = syms
+                .iter()
+                .take(syms.len() / 2)
+                .map(|&s| (s, r0_10))
+                .collect();
+            let wide = arena.record(wide_fields);
+            let narrow = arena.record(narrow_fields);
+            let str_ty = arena.str_ty;
+            let updated = record_with_field(&mut arena, wide, syms[0], str_ty).unwrap();
+            let mut checker = SubtypeChecker::new(&arena);
+            assert!(checker.is_subtype(wide, narrow).unwrap());
+            assert!(!checker.is_subtype(narrow, wide).unwrap());
+            assert!(!checker.is_subtype(updated, narrow).unwrap());
+            let printed = format_type(&arena, interner, wide);
+            black_box((wide, narrow, updated, printed.len()));
+        },
+    )
+    .unwrap();
+    assert_scaling(&record_rep);
+
     eprintln!(
-        "ZED-TYPES SCALING SUMMARY:\n  type_arena_hash_consing:              work={:.2}x ({:?}) bytes={:.2}x\n  union_inter_canonicalize:             work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_scalars_and_atoms: work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_tuples_and_arrows: work={:.2}x ({:?}) bytes={:.2}x\n  ty_doc_canonical_printing:            work={:.2}x ({:?}) bytes={:.2}x",
+        "ZED-TYPES SCALING SUMMARY:\n  type_arena_hash_consing:                work={:.2}x ({:?}) bytes={:.2}x\n  union_inter_canonicalize:               work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_scalars_and_atoms:   work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_tuples_and_arrows:   work={:.2}x ({:?}) bytes={:.2}x\n  ty_doc_canonical_printing:              work={:.2}x ({:?}) bytes={:.2}x\n  structural_records_subtyping_and_print: work={:.2}x ({:?}) bytes={:.2}x",
         intern_rep.work_ratio,
         intern_rep.metric,
         intern_rep.bytes_ratio.unwrap_or(0.0),
@@ -258,5 +295,8 @@ fn zed_types_o_n_log_n_scaling_suite() {
         print_rep.work_ratio,
         print_rep.metric,
         print_rep.bytes_ratio.unwrap_or(0.0),
+        record_rep.work_ratio,
+        record_rep.metric,
+        record_rep.bytes_ratio.unwrap_or(0.0),
     );
 }

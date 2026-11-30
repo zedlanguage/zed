@@ -115,6 +115,20 @@ fn build_closure_heavy_source(n: usize) -> String {
     src
 }
 
+fn build_r2_records_source(n: usize) -> String {
+    let mut src = String::with_capacity(n * 220 + 256);
+    src.push_str("struct Point { x: int = 0, y: int = 1 }\n");
+    src.push_str("Point.sum() -> int = this.x + this.y;\n");
+    src.push_str("add_p(a: Point, b: Point) -> Point = Point(x: a.x + b.x, y: a.y + b.y);\n");
+    for i in 0..n {
+        let _ = writeln!(
+            src,
+            "rec_fn_{i}(a: int, b: int) -> int = {{\n    p = Point(x: a + {i}, y: b);\n    q = p with {{ x = p.y, y = p.x }};\n    (p ~add_p~ q).sum\n}};"
+        );
+    }
+    src
+}
+
 #[test]
 fn elab_scaling_suite() -> Result<(), Box<dyn Error>> {
     let r1 = check_scaling(
@@ -134,5 +148,14 @@ fn elab_scaling_suite() -> Result<(), Box<dyn Error>> {
         run_check_and_elab,
     )?;
     assert_scaling(&r2);
+
+    let r3 = check_scaling(
+        "elab_r2_records_and_with_module",
+        32,
+        3,
+        |n| prepare(&build_r2_records_source(n)),
+        run_check_and_elab,
+    )?;
+    assert_scaling(&r3);
     Ok(())
 }

@@ -13,6 +13,7 @@ use crate::dnf_atom::PayloadExpr;
 use crate::dnf_compound::CompoundDnf;
 use crate::empty_coll::{CollKind, schedule_coll_clause, schedule_map_clause};
 use crate::empty_fn::{FnDisjState, FnWorkState, schedule_fn_clause, step_fn_disj, step_fn_work};
+use crate::empty_record::schedule_record_clause;
 use crate::empty_tuple::{TupleWorkState, schedule_tuple_clause, step_tuple_work};
 use crate::error::TypeRefusal;
 use crate::int_set::int_diff_is_empty;
@@ -331,7 +332,6 @@ impl<'a> EmptyEngine<'a> {
             || !dnf.f64.is_empty()
             || dnf.str_ty
             || dnf.bytes_ty
-            || dnf.structs
         {
             vals.push(false);
             return Ok(());
@@ -353,6 +353,7 @@ impl<'a> EmptyEngine<'a> {
             || !collect_compound_checks(self.arena, &dnf.arrays, CompoundKind::Array, &mut checks)
             || !collect_compound_checks(self.arena, &dnf.sets, CompoundKind::Set, &mut checks)
             || !collect_compound_checks(self.arena, &dnf.maps, CompoundKind::Map, &mut checks)
+            || !collect_compound_checks(self.arena, &dnf.structs, CompoundKind::Struct, &mut checks)
         {
             vals.push(false);
             return Ok(());
@@ -399,6 +400,7 @@ enum CompoundKind {
     Array,
     Set,
     Map,
+    Struct,
 }
 
 fn collect_compound_checks(
@@ -414,6 +416,7 @@ fn collect_compound_checks(
             CompoundKind::Array => schedule_coll_clause(arena, CollKind::Array, &[], &[], neg, out),
             CompoundKind::Set => schedule_coll_clause(arena, CollKind::Set, &[], &[], neg, out),
             CompoundKind::Map => schedule_map_clause(arena, &[], &[], neg, out),
+            CompoundKind::Struct => schedule_record_clause(arena, &[], &[], neg, out),
         },
         CompoundDnf::Clauses(clauses) => {
             for c in clauses {
@@ -432,6 +435,7 @@ fn collect_compound_checks(
                         schedule_coll_clause(arena, CollKind::Set, pc, pd, ng, out)
                     }
                     CompoundKind::Map => schedule_map_clause(arena, pc, pd, ng, out),
+                    CompoundKind::Struct => schedule_record_clause(arena, pc, pd, ng, out),
                 };
                 if !ok {
                     return false;
@@ -474,6 +478,7 @@ fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
         | TypeNode::Array(_)
         | TypeNode::Set(_) => Some(false),
         TypeNode::Morphism { partial: true, .. } => Some(false),
+        TypeNode::Record(rec) if rec.fields.is_empty() => Some(false),
         _ => None,
     }
 }

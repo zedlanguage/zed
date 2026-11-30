@@ -19,6 +19,7 @@ use zed_zir::{
 };
 
 use crate::elab::block_plan::BranchSpec;
+use crate::elab::lower_expr_record::RecordStep;
 use crate::elab::lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, CaptureScratch, ElabError, build_binder_index};
 use crate::env::TypedUnit;
@@ -250,6 +251,7 @@ pub(crate) enum LowerStep {
     },
     StepMatch(MatchBuildState),
     AfterMatchGuard(Box<MatchGuardState>),
+    Record(RecordStep),
 }
 
 pub(crate) struct ZirLowerer<'a> {

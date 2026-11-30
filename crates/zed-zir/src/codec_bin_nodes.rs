@@ -199,6 +199,16 @@ fn write_prim_op(out: &mut Vec<u8>, op: PrimOp, syms: &SymEncoder) {
             out.push(33);
             write_u32(out, syms.lookup(s));
         }
+        PrimOp::RecordMake => out.push(34),
+        PrimOp::RecordGet(s) => {
+            out.push(35);
+            write_u32(out, syms.lookup(s));
+        }
+        PrimOp::RecordWith(s) => {
+            out.push(36);
+            write_u32(out, syms.lookup(s));
+        }
+        PrimOp::IsAnyAtom => out.push(37),
     }
 }
 

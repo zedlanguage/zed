@@ -8,12 +8,13 @@ use zed_syntax::ast::{
     TypeId, TypeParamDecl,
 };
 
+use crate::imports::{bind_single_import, import_decl_to_spec};
 use crate::model::{
     DefId, DefKind, Namespace, Resolution, ResolveError, ScopeKind, UnitId, Visibility,
 };
 use crate::scopes::LexicalEnv;
 use crate::units::UnitGraph;
-use crate::walk_expr::push_annot_args;
+use crate::walk_expr::{push_annot_args, push_bind_decl};
 
 pub(crate) const MAX_TYPO_SUGGESTIONS: usize = 3;
 
@@ -141,21 +142,9 @@ impl WalkCtx<'_> {
                 ret_ty,
                 body,
                 tests,
-            } => {
-                if !is_top {
-                    self.bind_nested_value(*name, DefKind::Func, *local, span, true, id);
-                }
-                self.schedule_callable(
-                    ScopeKind::Function,
-                    params,
-                    *ret_ty,
-                    *body,
-                    tests,
-                    &[],
-                    span,
-                    work,
-                );
-            }
+            } => self.step_fn_decl(
+                id, *local, *name, params, *ret_ty, *body, tests, is_top, span, work,
+            ),
             Decl::Method {
                 local,
                 receiver,
@@ -164,22 +153,20 @@ impl WalkCtx<'_> {
                 ret_ty,
                 body,
                 tests,
-            } => {
-                self.step_method_decl(
-                    id,
-                    *local,
-                    *receiver,
-                    *name,
-                    params,
-                    *ret_ty,
-                    *body,
-                    tests,
-                    &[],
-                    is_top,
-                    span,
-                    work,
-                );
-            }
+            } => self.step_method_decl(
+                id,
+                *local,
+                *receiver,
+                *name,
+                params,
+                *ret_ty,
+                *body,
+                tests,
+                &[],
+                is_top,
+                span,
+                work,
+            ),
             Decl::Struct {
                 local,
                 name,
@@ -202,6 +189,10 @@ impl WalkCtx<'_> {
             Decl::Signature { ty, .. } => work.push(Work::Type(*ty)),
             Decl::UnitAnnot(annot) => push_annot_args(annot, work),
             Decl::Expr(expr) => work.push(Work::Expr(*expr)),
+            Decl::Import { path, kind, pin } if !is_top => {
+                let spec = import_decl_to_spec(path, kind, *pin, span);
+                bind_single_import(self, &spec);
+            }
             Decl::Import { .. } | Decl::Error => {}
         }
     }
@@ -339,7 +330,17 @@ impl WalkCtx<'_> {
         work.push(Work::ExitScope);
         for field in fields.iter().rev() {
             match field {
-                StructField::Typed { ty, default, .. } => {
+                StructField::Typed {
+                    name: fname,
+                    ty,
+                    default,
+                    span: fspan,
+                    ..
+                } => {
+                    work.push(Work::BindLocal {
+                        target: BindTarget::Name(*fname),
+                        span: *fspan,
+                    });
                     if let Some(expr) = default {
                         work.push(Work::Expr(*expr));
                     }
@@ -399,7 +400,7 @@ impl WalkCtx<'_> {
         clippy::too_many_arguments,
         reason = "shared callable worklist scheduler for Function and Method declarations"
     )]
-    fn schedule_callable(
+    pub(crate) fn schedule_callable(
         &mut self,
         kind: ScopeKind,
         params: &[Param],
@@ -428,7 +429,7 @@ impl WalkCtx<'_> {
         work.push(Work::EnterScope { kind, span });
     }
 
-    fn bind_nested_value(
+    pub(crate) fn bind_nested_value(
         &mut self,
         name: SymId,
         kind: DefKind,
@@ -472,27 +473,5 @@ impl WalkCtx<'_> {
             }
             Err(err) => self.errors.push(err),
         }
-    }
-}
-
-fn push_bind_decl(
-    targets: &[BindTarget],
-    ty: Option<TypeId>,
-    value: ExprId,
-    is_top: bool,
-    span: Span,
-    work: &mut Vec<Work>,
-) {
-    if !is_top {
-        for target in targets.iter().rev() {
-            work.push(Work::BindLocal {
-                target: *target,
-                span,
-            });
-        }
-    }
-    work.push(Work::Expr(value));
-    if let Some(ty_id) = ty {
-        work.push(Work::Type(ty_id));
     }
 }

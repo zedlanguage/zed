@@ -10,6 +10,7 @@ use zed_types::is_subtype;
 
 use crate::elab::block_plan::{BlockEnding, BranchSpec, plan_block};
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge_record::enter_kstruct_ctor;
 use crate::elab::kernel_bridge_step::{KBlockItem, KCallKind, KStep, drain_terms, pop_term};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
@@ -343,6 +344,9 @@ pub(crate) fn enter_kselected_call(
             name: SymId(0),
             span,
         })?;
+    if ctx.typed.struct_info(def_id).is_some() {
+        return enter_kstruct_ctor(call_id, def_id, args, span, work);
+    }
     if let Some(info) = ctx.func_infos.get(&def_id) {
         let ordered = match_call_args(&info.params, info.is_method, receiver, args);
         work.push(KStep::FinishCall {

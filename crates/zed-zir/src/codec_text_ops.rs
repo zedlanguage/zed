@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_num::{CanonF32, CanonF64};
 
 use crate::error::{CodecError, ZirError};
@@ -88,6 +88,7 @@ fn write_f32_token(out: &mut String, f: CanonF32) {
 enum TypeEmit<'a> {
     Ty(&'a ZirType),
     Raw(&'static str),
+    FieldName(SymId),
 }
 
 pub(crate) fn write_zir_type(out: &mut String, root: &ZirType, interner: &Interner) {
@@ -95,6 +96,11 @@ pub(crate) fn write_zir_type(out: &mut String, root: &ZirType, interner: &Intern
     while let Some(item) = stack.pop() {
         match item {
             TypeEmit::Raw(s) => out.push_str(s),
+            TypeEmit::FieldName(sym) => {
+                out.push_str(" (");
+                write_escaped_str(out, interner.resolve_or_empty(sym));
+                out.push(' ');
+            }
             TypeEmit::Ty(ty) => push_type_emit(out, ty, interner, &mut stack),
         }
     }
@@ -159,6 +165,15 @@ fn push_type_emit<'a>(
             for alt in alts.iter().rev() {
                 stack.push(TypeEmit::Ty(alt));
                 stack.push(TypeEmit::Raw(" "));
+            }
+        }
+        ZirType::Record(fields) => {
+            out.push_str("(record");
+            stack.push(TypeEmit::Raw(")"));
+            for (name, fty) in fields.iter().rev() {
+                stack.push(TypeEmit::Raw(")"));
+                stack.push(TypeEmit::Ty(fty));
+                stack.push(TypeEmit::FieldName(*name));
             }
         }
     }
@@ -316,6 +331,16 @@ fn write_prim_op(out: &mut String, op: PrimOp, interner: &Interner) {
             out.push_str("atom-is ");
             write_escaped_str(out, interner.resolve_or_empty(sym));
         }
+        PrimOp::RecordMake => out.push_str("record-make"),
+        PrimOp::RecordGet(sym) => {
+            out.push_str("record-get ");
+            write_escaped_str(out, interner.resolve_or_empty(sym));
+        }
+        PrimOp::RecordWith(sym) => {
+            out.push_str("record-with ");
+            write_escaped_str(out, interner.resolve_or_empty(sym));
+        }
+        PrimOp::IsAnyAtom => out.push_str("is-any-atom"),
     }
 }
 

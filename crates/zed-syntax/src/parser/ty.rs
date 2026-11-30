@@ -335,6 +335,11 @@ impl Parser<'_> {
 
     fn parse_record_type(&mut self) -> TypeId {
         let start = self.bump().span; // `{`
+        if self.eat(TokenKind::DotDot).is_some() {
+            self.expect_close("{", start, TokenKind::RBrace);
+            let span = start.merge(self.prev_span());
+            return self.arena.alloc_type(Type::Record(Vec::new()), span);
+        }
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let err_before = self.errors.len();

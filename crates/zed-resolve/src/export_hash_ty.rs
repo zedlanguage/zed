@@ -1,0 +1,340 @@
+//! Exhaustive type, pattern, call-argument, and symbol-slice hashing helpers
+//! backing [`crate::export_hash`].
+//!
+//! Every `Type` and `Pat` AST variant carries a distinct tag plus complete
+//! framing (lengths, booleans, signs, range kinds, and presence flags) so no
+//! two semantically distinct ASTs can collide under `@hash`.
+
+use zed_hash::Hasher;
+use zed_intern::{StringInterner, SymId};
+use zed_syntax::ast::{
+    Annot, AstArena, CallArg, Pat, PatField, PatId, Type, TypeArg, TypeId, TypeParamDecl,
+};
+
+use crate::export_hash::{AlphaScope, HashWork};
+
+pub(crate) fn hash_annots(
+    annots: &[Annot],
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_u64(u64::try_from(annots.len()).unwrap_or(u64::MAX));
+    for a in annots {
+        h.write_str(interner.resolve_or_empty(a.name));
+        h.write_bool(a.has_parens);
+        hash_call_args(&a.args, interner, h, work);
+    }
+}
+
+pub(crate) fn hash_type_params(
+    params: &[TypeParamDecl],
+    interner: &StringInterner,
+    h: &mut Hasher,
+) {
+    h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
+    for p in params {
+        h.write_bool(p.positional);
+        if !p.positional {
+            h.write_str(interner.resolve_or_empty(p.name));
+        }
+    }
+}
+
+pub(crate) fn hash_lit(tag: u8, sym: SymId, interner: &StringInterner, h: &mut Hasher) {
+    h.write_tag(tag);
+    h.write_str(interner.resolve_or_empty(sym));
+}
+
+fn hash_signed_lit(tag: u8, neg: bool, text: SymId, interner: &StringInterner, h: &mut Hasher) {
+    h.write_tag(tag);
+    h.write_bool(neg);
+    h.write_str(interner.resolve_or_empty(text));
+}
+
+fn hash_type_args(
+    args: &[TypeArg],
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_u64(u64::try_from(args.len()).unwrap_or(u64::MAX));
+    for arg in args {
+        h.write_bool(arg.name.is_some());
+        if let Some(name) = arg.name {
+            h.write_str(interner.resolve_or_empty(name));
+        }
+    }
+    for arg in args.iter().rev() {
+        work.push(HashWork::Type(arg.ty));
+    }
+}
+
+pub(crate) fn hash_step_type(
+    arena: &AstArena,
+    id: TypeId,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    let Some(ty) = arena.ty(id) else {
+        return;
+    };
+    match ty {
+        Type::Name(path) => {
+            h.write_tag(0x70);
+            hash_sym_slice(path, interner, h);
+        }
+        Type::Apply { path, args } => {
+            h.write_tag(0x71);
+            hash_sym_slice(path, interner, h);
+            hash_type_args(args, interner, h, work);
+        }
+        Type::Atom(sym) => hash_lit(0x72, *sym, interner, h),
+        Type::AtomApply { name, args } => {
+            h.write_tag(0x73);
+            h.write_str(interner.resolve_or_empty(*name));
+            hash_type_args(args, interner, h, work);
+        }
+        Type::AnyAtom => h.write_tag(0x74),
+        Type::Infer => h.write_tag(0x75),
+        Type::LitInt { neg, text } => hash_signed_lit(0x76, *neg, *text, interner, h),
+        Type::LitRat { neg, text } => hash_signed_lit(0x77, *neg, *text, interner, h),
+        Type::LitFloat { neg, text } => hash_signed_lit(0x78, *neg, *text, interner, h),
+        Type::LitBool(b) => {
+            h.write_tag(0x79);
+            h.write_bool(*b);
+        }
+        Type::LitString(s) => hash_lit(0x7A, *s, interner, h),
+        other => hash_step_type_compound(other, interner, h, work),
+    }
+}
+
+fn hash_step_type_compound(
+    ty: &Type,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    match ty {
+        Type::Range {
+            base,
+            low,
+            kind,
+            high,
+        } => {
+            h.write_tag(0x7B);
+            h.write_u8(*kind as u8);
+            h.write_bool(low.is_some());
+            h.write_bool(high.is_some());
+            if let Some(hi) = high {
+                work.push(HashWork::Expr(*hi));
+            }
+            if let Some(lo) = low {
+                work.push(HashWork::Expr(*lo));
+            }
+            work.push(HashWork::Type(*base));
+        }
+        Type::Array(inner) => {
+            h.write_tag(0x7C);
+            work.push(HashWork::Type(*inner));
+        }
+        Type::Tuple(items) => hash_type_list(0x7D, items, h, work),
+        Type::Record(fields) => {
+            h.write_tag(0x7E);
+            h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
+            for f in fields {
+                h.write_str(interner.resolve_or_empty(f.name));
+            }
+            for f in fields.iter().rev() {
+                work.push(HashWork::Type(f.ty));
+            }
+        }
+        Type::Not(inner) => {
+            h.write_tag(0x7F);
+            work.push(HashWork::Type(*inner));
+        }
+        Type::And(items) => hash_type_list(0x80, items, h, work),
+        Type::Or(items) => hash_type_list(0x81, items, h, work),
+        Type::Diff { base, without } => {
+            h.write_tag(0x82);
+            work.push(HashWork::Type(*without));
+            work.push(HashWork::Type(*base));
+        }
+        Type::Arrow {
+            params,
+            partial,
+            ret,
+        } => {
+            h.write_tag(0x83);
+            h.write_bool(*partial);
+            h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
+            for p in params {
+                h.write_bool(p.positional);
+                h.write_bool(p.name.is_some());
+                if let Some(name) = p.name {
+                    h.write_str(interner.resolve_or_empty(name));
+                }
+            }
+            work.push(HashWork::Type(*ret));
+            work.extend(params.iter().rev().map(|p| HashWork::Type(p.ty)));
+        }
+        Type::Error => h.write_tag(0x84),
+        _ => {}
+    }
+}
+
+fn hash_type_list(tag: u8, items: &[TypeId], h: &mut Hasher, work: &mut Vec<HashWork>) {
+    h.write_tag(tag);
+    h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+    work.extend(items.iter().rev().copied().map(HashWork::Type));
+}
+
+pub(crate) fn hash_step_pat(
+    arena: &AstArena,
+    id: PatId,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    alpha: &mut AlphaScope,
+    work: &mut Vec<HashWork>,
+) {
+    let Some(pat) = arena.pat(id) else {
+        return;
+    };
+    match pat {
+        Pat::Wild => h.write_tag(0x90),
+        Pat::Name(sym) => {
+            h.write_tag(0x91);
+            h.write_u32(alpha.bind(*sym));
+        }
+        Pat::Bool(b) => {
+            h.write_tag(0x92);
+            h.write_bool(*b);
+        }
+        Pat::Int { neg, text } => hash_signed_lit(0x93, *neg, *text, interner, h),
+        Pat::Rat { neg, text } => hash_signed_lit(0x94, *neg, *text, interner, h),
+        Pat::Float { neg, text } => hash_signed_lit(0x95, *neg, *text, interner, h),
+        Pat::String(s) => hash_lit(0x96, *s, interner, h),
+        other => hash_step_pat_compound(other, interner, h, work),
+    }
+}
+
+fn hash_step_pat_compound(
+    pat: &Pat,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    match pat {
+        Pat::Atom {
+            name,
+            fields,
+            positional,
+        } => {
+            h.write_tag(0x97);
+            h.write_str(interner.resolve_or_empty(*name));
+            h.write_u64(u64::try_from(positional.len()).unwrap_or(u64::MAX));
+            hash_pat_fields(fields, interner, h, work);
+            for &p in positional.iter().rev() {
+                work.push(HashWork::Pat(p));
+            }
+        }
+        Pat::Ctor { path, fields } => {
+            h.write_tag(0x98);
+            hash_sym_slice(path, interner, h);
+            hash_pat_fields(fields, interner, h, work);
+        }
+        Pat::Tuple(items) => hash_pat_list(0x99, items, h, work),
+        Pat::List { items, rest } => {
+            h.write_tag(0x9A);
+            h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+            h.write_bool(rest.is_some());
+            if let Some(sym) = rest {
+                work.push(HashWork::BindLocal(*sym));
+            }
+            for &p in items.iter().rev() {
+                work.push(HashWork::Pat(p));
+            }
+        }
+        Pat::Record(fields) => {
+            h.write_tag(0x9B);
+            hash_pat_fields(fields, interner, h, work);
+        }
+        Pat::Or(items) => hash_pat_list(0x9C, items, h, work),
+        Pat::Is { binder, ty } => {
+            h.write_tag(0x9D);
+            h.write_bool(binder.is_some());
+            if let Some(sym) = binder {
+                work.push(HashWork::BindLocal(*sym));
+            }
+            work.push(HashWork::Type(*ty));
+        }
+        Pat::Range { low, kind, high } => {
+            h.write_tag(0x9E);
+            h.write_u8(*kind as u8);
+            h.write_bool(high.is_some());
+            if let Some(hi) = high {
+                work.push(HashWork::Pat(*hi));
+            }
+            work.push(HashWork::Pat(*low));
+        }
+        Pat::Error => h.write_tag(0x9F),
+        _ => {}
+    }
+}
+
+fn hash_pat_list(tag: u8, items: &[PatId], h: &mut Hasher, work: &mut Vec<HashWork>) {
+    h.write_tag(tag);
+    h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+    for &p in items.iter().rev() {
+        work.push(HashWork::Pat(p));
+    }
+}
+
+fn hash_pat_fields(
+    fields: &[PatField],
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
+    for f in fields {
+        h.write_str(interner.resolve_or_empty(f.name));
+    }
+    for f in fields.iter().rev() {
+        if let Some(sub) = f.pat {
+            work.push(HashWork::Pat(sub));
+        } else {
+            work.push(HashWork::BindLocal(f.name));
+        }
+    }
+}
+
+pub(crate) fn hash_call_args(
+    args: &[CallArg],
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_u64(u64::try_from(args.len()).unwrap_or(u64::MAX));
+    for arg in args {
+        h.write_bool(arg.label.is_some());
+        if let Some(lbl) = arg.label {
+            h.write_str(interner.resolve_or_empty(lbl));
+        }
+    }
+    for arg in args.iter().rev() {
+        if let Some(val) = arg.value {
+            work.push(HashWork::Expr(val));
+        } else if let Some(lbl) = arg.label {
+            work.push(HashWork::NameRef(lbl));
+        }
+    }
+}
+
+pub(crate) fn hash_sym_slice(syms: &[SymId], interner: &StringInterner, h: &mut Hasher) {
+    h.write_u64(u64::try_from(syms.len()).unwrap_or(u64::MAX));
+    for &s in syms {
+        h.write_str(interner.resolve_or_empty(s));
+    }
+}

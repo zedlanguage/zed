@@ -3,6 +3,7 @@
 //! decoders shared across ZIR and kernel lowering.
 
 use zed_domains::{Bound, IntDomain, Interval};
+use zed_intern::SymId;
 use zed_num::{Int, Rat};
 use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
 use zed_zir::{Congruence as ZirCongruence, DomainSummary, EdgeFact, IntInterval, ZirType};
@@ -26,6 +27,7 @@ enum TyFrame {
     Array,
     Morphism,
     Tuple(usize),
+    Record(Vec<SymId>),
     Union(usize),
     Fn { params: usize },
 }
@@ -82,6 +84,13 @@ fn enter_type_node(arena: &TypeArena, id: TypeId, work: &mut Vec<TyStep>, vals: 
                 work.push(TyStep::Enter(it));
             }
         }
+        TypeNode::Record(rec) => {
+            let names: Vec<SymId> = rec.fields.iter().map(|f| f.name).collect();
+            work.push(TyStep::Finish(TyFrame::Record(names)));
+            for f in rec.fields.iter().rev() {
+                work.push(TyStep::Enter(f.ty));
+            }
+        }
         TypeNode::Fn { params, ret } => {
             work.push(TyStep::Finish(TyFrame::Fn {
                 params: params.len(),
@@ -124,6 +133,11 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<ZirType>) {
             } else {
                 vals.push(ZirType::Tuple(elems));
             }
+        }
+        TyFrame::Record(names) => {
+            let start = vals.len().saturating_sub(names.len());
+            let ftys: Vec<ZirType> = vals.drain(start..).collect();
+            vals.push(ZirType::Record(names.into_iter().zip(ftys).collect()));
         }
         TyFrame::Union(n) => {
             let start = vals.len().saturating_sub(n);
@@ -345,6 +359,91 @@ pub fn parse_rat_lit(raw: &str) -> Option<Rat> {
     }
 }
 
+/// Read-only iterative field-type projection over `&TypeArena` (zero cloning).
+///
+/// Returns `Some(ty)` only when every non-atom union branch guarantees `field`
+/// and agrees on the same exact `TypeId`; otherwise returns `None`.
+pub(crate) fn readonly_record_field_type(
+    arena: &TypeArena,
+    root: TypeId,
+    field: SymId,
+) -> Option<TypeId> {
+    enum Step {
+        Enter(TypeId),
+        Finish(usize, bool),
+    }
+    let mut work = vec![Step::Enter(root)];
+    let mut vals: Vec<Option<TypeId>> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Enter(cur) => match arena.get(cur) {
+                Some(TypeNode::Record(rec)) => vals.push(rec.field(field)),
+                Some(TypeNode::Union(arms)) => {
+                    let live: Vec<TypeId> = arms
+                        .iter()
+                        .copied()
+                        .filter(|&a| !is_atom_or_never(arena, a))
+                        .collect();
+                    if live.is_empty() {
+                        vals.push(None);
+                    } else {
+                        work.push(Step::Finish(live.len(), true));
+                        work.extend(live.into_iter().rev().map(Step::Enter));
+                    }
+                }
+                Some(TypeNode::Inter(arms)) => {
+                    let pos: Vec<TypeId> = arms
+                        .iter()
+                        .copied()
+                        .filter(|&a| !matches!(arena.get(a), Some(TypeNode::Neg(_))))
+                        .collect();
+                    if pos.is_empty() {
+                        vals.push(None);
+                    } else {
+                        work.push(Step::Finish(pos.len(), false));
+                        work.extend(pos.into_iter().rev().map(Step::Enter));
+                    }
+                }
+                Some(TypeNode::Diff(lhs, _)) => work.push(Step::Enter(*lhs)),
+                _ => vals.push(None),
+            },
+            Step::Finish(n, require_all) => {
+                let start = vals.len().saturating_sub(n);
+                let res = agree_opts(vals.drain(start..), require_all);
+                vals.push(res);
+            }
+        }
+    }
+    vals.pop().flatten()
+}
+
+fn agree_opts(iter: impl Iterator<Item = Option<TypeId>>, require_all: bool) -> Option<TypeId> {
+    let mut agreed: Option<TypeId> = None;
+    for v in iter {
+        let Some(t) = v else {
+            if require_all {
+                return None;
+            }
+            continue;
+        };
+        match agreed {
+            None => agreed = Some(t),
+            Some(prev) if prev == t => {}
+            Some(_) => return None,
+        }
+    }
+    agreed
+}
+
+fn is_atom_or_never(arena: &TypeArena, ty: TypeId) -> bool {
+    matches!(
+        arena.get(ty),
+        Some(
+            TypeNode::Never | TypeNode::Atom(_) | TypeNode::AnyAtom | TypeNode::AtomPayload { .. }
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +464,26 @@ mod tests {
             parse_rat_lit("-0.5r"),
             Rat::new(Int::from(-1), Int::from(2)).ok()
         );
+        let mut arena = TypeArena::new();
+        let (x, y, err, it, bt) = (SymId(1), SymId(2), SymId(3), arena.int_ty, arena.bool_ty);
+        let r1 = arena.record([(x, it), (y, bt)]);
+        let r2 = arena.record([(x, bt)]);
+        let z0 = arena.int_singleton(Int::zero());
+        let r0 = arena.record([(x, z0)]);
+        let ae = arena.atom(err);
+        let (u, um) = (arena.union([r1, ae]), arena.union([r1, r2]));
+        let (neg0, diff) = (arena.neg(r0), arena.diff(r1, r0));
+        let inter = arena.inter([r1, neg0]);
+        let get = |t, f| readonly_record_field_type(&arena, t, f);
+        assert_eq!((get(u, x), get(um, x), get(um, y)), (Some(it), None, None));
+        assert_eq!(
+            (get(inter, x), get(diff, x), get(it, x)),
+            (Some(it), Some(it), None)
+        );
+        assert_eq!(
+            agree_opts([Some(it), None, Some(it)].into_iter(), false),
+            Some(it)
+        );
+        assert_eq!(agree_opts([Some(it), Some(bt)].into_iter(), false), None);
     }
 }

@@ -12,6 +12,9 @@ use crate::elab::kernel_bridge_flow::{
 use crate::elab::kernel_bridge_pat::{
     bind_else_pat_syms, bind_kpat_syms, finish_kelse, finish_kmatch,
 };
+use crate::elab::kernel_bridge_record::{
+    enter_kfield, enter_krecord, enter_kwith, run_krecord_step,
+};
 use crate::elab::kernel_bridge_step::{
     KStep, drain_terms, finish_kbinary, finish_kis, finish_kshort, finish_kunary, pop_term,
 };
@@ -127,6 +130,11 @@ fn lower_kctrl_expr(
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
     match expr {
+        Expr::Record(fields) => enter_krecord(&fields, span, work),
+        Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+            enter_kfield(ctx, eid, receiver, field, span, work)
+        }
+        Expr::With { base, updates } => enter_kwith(base, updates, span, work),
         Expr::Is {
             expr: target,
             negated,
@@ -324,6 +332,7 @@ pub(crate) fn run_k_ctrl_step(
         } => finish_kblock(ctx, &bindings, has_result, mark, span, vals),
         KStep::FinishElse { arms, span } => finish_kelse(ctx, &arms, span, vals),
         KStep::FinishMatch { arms, span } => finish_kmatch(ctx, &arms, span, vals),
+        KStep::Record(rs) => run_krecord_step(ctx, rs, work, vals),
         other => finish_kterm_step(ctx, other, vals),
     }
 }

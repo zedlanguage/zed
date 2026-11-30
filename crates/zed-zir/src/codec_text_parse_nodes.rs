@@ -210,6 +210,10 @@ fn parse_prim_op(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<Pri
         "atom-tag" => Ok(PrimOp::AtomTag),
         "atom-payload" => Ok(PrimOp::AtomPayload),
         "atom-is" => Ok(PrimOp::AtomIs(interner.intern(&lex.next_string()?))),
+        "record-make" => Ok(PrimOp::RecordMake),
+        "record-get" => Ok(PrimOp::RecordGet(interner.intern(&lex.next_string()?))),
+        "record-with" => Ok(PrimOp::RecordWith(interner.intern(&lex.next_string()?))),
+        "is-any-atom" => Ok(PrimOp::IsAnyAtom),
         other => Err(lex.err(format!("unknown primitive op `{other}`"))),
     }
 }

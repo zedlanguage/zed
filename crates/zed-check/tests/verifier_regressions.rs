@@ -348,7 +348,7 @@ ov(x: int[0..=10]) -> bool = true;
 ov(x: int) -> int = x;
 ov(x: Utf8String) -> Utf8String = x;
 
-use_all(y: int) -> (int, int, int, bool, int, Utf8String) = {
+use_all(y: int) -> (int, int, int, bool, int | bool, int, Utf8String) = {
     x = 5;
     flag = true;
     a = pair(x:, y: flag);
@@ -356,9 +356,10 @@ use_all(y: int) -> (int, int, int, bool, int, Utf8String) = {
     c = pos_fn(1, y: 2);
     f = ov;
     d: bool = f(5);
-    e: int = f(y);
+    e_split: int | bool = f(y);
+    e_hi: int = f(100);
     g: Utf8String = f("hi");
-    (a, b, c, d, e, g)
+    (a, b, c, d, e_split, e_hi, g)
 };
 "#,
     );

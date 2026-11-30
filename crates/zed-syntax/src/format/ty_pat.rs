@@ -136,6 +136,10 @@ impl Fmt<'_> {
     }
 
     fn ty_record(&mut self, fields: &[TypeField]) {
+        if fields.is_empty() {
+            self.out.push_str("{..}");
+            return;
+        }
         self.out.push_str("{ ");
         for (i, f) in fields.iter().enumerate() {
             if i > 0 {

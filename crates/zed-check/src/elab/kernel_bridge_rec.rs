@@ -328,6 +328,9 @@ fn collect_direct_callees(
         if let Some(eid) = expr_work.pop() {
             if let Some(def_id) = typed.selected_call(eid) {
                 out.defs.push(def_id);
+                if let Some(sinfo) = typed.struct_info(def_id) {
+                    expr_work.extend(sinfo.fields.iter().filter_map(|f| f.default));
+                }
             }
             if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
                 out.defs.push(*def_id);
@@ -376,6 +379,9 @@ fn push_expr_children(
         | Expr::Is { expr: operand, .. }
         | Expr::Field {
             receiver: operand, ..
+        }
+        | Expr::SafeField {
+            receiver: operand, ..
         } => exprs.push(*operand),
         Expr::Binary { lhs, rhs, .. }
         | Expr::InfixCall { lhs, rhs, .. }
@@ -393,6 +399,19 @@ fn push_expr_children(
             }
         }
         Expr::Tuple(items) | Expr::Array(items) => exprs.extend(items.iter().copied()),
+        Expr::Record(fields) => {
+            for f in fields {
+                if let Some(v) = f.value {
+                    exprs.push(v);
+                } else {
+                    pun_syms.push(f.name);
+                }
+            }
+        }
+        Expr::With { base, updates } => {
+            exprs.push(*base);
+            exprs.extend(updates.iter().map(|u| u.value));
+        }
         _ => push_ctrl_children(expr, exprs, stmts, pun_syms),
     }
 }

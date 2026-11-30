@@ -8,6 +8,7 @@ use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::{Carrier, CarrierMask};
 use crate::float_domain::{FloatDomain, FloatKind, merge_float_domains};
 use crate::int_set::{IntSpan, merge_int_spans};
+use crate::record::{RecordType, intersect_records};
 
 /// Iteratively flattens nested `Union` nodes and canonicalizes in `O(k log k)`.
 pub(crate) fn build_union(arena: &mut TypeArena, mut stack: Vec<TypeId>) -> TypeId {
@@ -43,6 +44,7 @@ fn merge_union_members(arena: &mut TypeArena, flat: &[TypeId]) -> Vec<TypeId> {
     let mut finite_int_elems: Vec<Int> = Vec::new();
     let mut float_buckets: [Vec<FloatDomain>; 4] = Default::default();
     let mut has_any_atom = false;
+    let mut has_any_struct = false;
     let mut rest: Vec<TypeId> = Vec::new();
 
     for &id in flat {
@@ -69,6 +71,10 @@ fn merge_union_members(arena: &mut TypeArena, flat: &[TypeId]) -> Vec<TypeId> {
                 has_any_atom = true;
                 rest.push(id);
             }
+            TypeNode::Record(rec) if rec.is_any_struct() => {
+                has_any_struct = true;
+                rest.push(id);
+            }
             _ => rest.push(id),
         }
     }
@@ -79,6 +85,11 @@ fn merge_union_members(arena: &mut TypeArena, flat: &[TypeId]) -> Vec<TypeId> {
                 arena.get(id),
                 Some(TypeNode::Atom(_) | TypeNode::AtomPayload { .. })
             )
+        });
+    }
+    if has_any_struct {
+        rest.retain(|&id| {
+            id == arena.any_struct || !matches!(arena.get(id), Some(TypeNode::Record(_)))
         });
     }
     emit_bool_union(arena, bool_bits, &mut rest);
@@ -226,6 +237,7 @@ struct InterAcc {
     bare_atom: Option<zed_intern::SymId>,
     payload_tag: Option<zed_intern::SymId>,
     payload_parts: Vec<TypeId>,
+    records: Vec<RecordType>,
     rest: Vec<TypeId>,
 }
 
@@ -239,6 +251,7 @@ impl InterAcc {
             bare_atom: None,
             payload_tag: None,
             payload_parts: Vec::new(),
+            records: Vec::new(),
             rest: Vec::new(),
         }
     }
@@ -286,6 +299,7 @@ impl InterAcc {
                     self.rest.push(id);
                 }
             }
+            TypeNode::Record(rec) => self.records.push(rec.clone()),
             TypeNode::Neg(inner) => self.absorb_neg(arena, id, *inner, pos_mask),
             _ => self.rest.push(id),
         }
@@ -333,6 +347,17 @@ impl InterAcc {
                 return arena.never;
             }
             self.rest.push(atom_id);
+        }
+        if !self.records.is_empty() {
+            let Some(merged) = intersect_records(arena, &self.records) else {
+                return arena.never;
+            };
+            let rec_id = if merged.is_any_struct() {
+                arena.any_struct
+            } else {
+                arena.intern_raw(TypeNode::Record(merged))
+            };
+            self.rest.push(rec_id);
         }
         finalize_inter(arena, self.rest)
     }

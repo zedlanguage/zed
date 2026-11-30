@@ -26,9 +26,15 @@ pub mod narrow;
 mod narrow_arith;
 pub mod ops;
 mod ops_num;
+pub mod record;
+mod record_ctor;
+mod record_expr;
 pub mod repairs;
 pub mod tx;
 pub mod ty_lower;
+pub mod ufcs;
+mod ufcs_buckets;
+mod ufcs_coherence;
 
 use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, ResolvedUnit, resolve_unit};
@@ -48,6 +54,7 @@ pub use elab::{
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_decl::check_unit;
+pub use record::{StructFieldInfo, StructInfo};
 pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};
 

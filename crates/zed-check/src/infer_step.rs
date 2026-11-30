@@ -4,7 +4,8 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BinOp, BindTarget, CallArg, ElseArm, ExprId, MatchArm, Param, RangeKind, StmtId, UnaryOp,
+    BinOp, BindTarget, CallArg, ElseArm, ExprId, FieldUpdate, MatchArm, Param, RangeKind,
+    RecordField as AstRecordField, StmtId, UnaryOp,
 };
 use zed_types::TypeId;
 
@@ -48,6 +49,35 @@ pub(crate) enum Step {
     },
     FinishIndex {
         id: ExprId,
+    },
+    EnterRecord {
+        id: ExprId,
+        fields: Vec<AstRecordField>,
+        mode: CheckMode,
+        span: Span,
+    },
+    FinishRecord {
+        id: ExprId,
+        field_meta: Vec<(SymId, Span)>,
+        span: Span,
+    },
+    FinishField {
+        id: ExprId,
+        field: SymId,
+        safe: bool,
+        recv_span: Span,
+        span: Span,
+    },
+    EnterWith {
+        id: ExprId,
+        base: ExprId,
+        updates: Vec<FieldUpdate>,
+        span: Span,
+    },
+    FinishWith {
+        id: ExprId,
+        updates: Vec<FieldUpdate>,
+        span: Span,
     },
     EnterBlock {
         id: ExprId,

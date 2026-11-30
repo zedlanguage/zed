@@ -1,0 +1,235 @@
+//! Exhaustive iterative AST import extractor backing [`crate::imports`].
+
+use zed_span::Span;
+use zed_syntax::ast::{
+    Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId, StructField,
+};
+
+use crate::imports::import_decl_to_spec;
+use crate::units::ImportSpec;
+
+enum ImpWork {
+    Decl(DeclId),
+    Stmt(StmtId),
+    Expr(ExprId),
+}
+
+/// Extracts ALL [`ImportSpec`] declarations in source order, including nested
+/// `import` statements inside any block or sub-expression (iteratively, zero recursion).
+#[must_use]
+pub fn extract_all_imports_from_ast(arena: &AstArena, top_decls: &[DeclId]) -> Vec<ImportSpec> {
+    let mut specs = Vec::new();
+    let mut work: Vec<ImpWork> = top_decls.iter().rev().copied().map(ImpWork::Decl).collect();
+    while let Some(item) = work.pop() {
+        match item {
+            ImpWork::Decl(id) => step_decl(arena, id, &mut specs, &mut work),
+            ImpWork::Stmt(id) => step_stmt(arena, id, &mut work),
+            ImpWork::Expr(id) => step_expr(arena, id, &mut work),
+        }
+    }
+    specs
+}
+
+fn step_decl(arena: &AstArena, id: DeclId, specs: &mut Vec<ImportSpec>, work: &mut Vec<ImpWork>) {
+    let Some(decl) = arena.decl(id) else {
+        return;
+    };
+    match decl {
+        Decl::Import { path, kind, pin } => {
+            let span = arena.decl_span(id).unwrap_or_else(Span::synthetic);
+            specs.push(import_decl_to_spec(path, kind, *pin, span));
+        }
+        Decl::Annotated { annots, decl } => {
+            work.push(ImpWork::Decl(*decl));
+            for a in annots.iter().rev() {
+                push_annot_args(a, work);
+            }
+        }
+        Decl::UnitAnnot(a) => push_annot_args(a, work),
+        Decl::Function {
+            params,
+            body,
+            tests,
+            ..
+        }
+        | Decl::Method {
+            params,
+            body,
+            tests,
+            ..
+        } => {
+            for tc in tests.iter().rev() {
+                work.push(ImpWork::Expr(tc.expected));
+                work.push(ImpWork::Expr(tc.input));
+            }
+            work.push(ImpWork::Expr(*body));
+            for p in params.iter().rev() {
+                if let Some(d) = p.default {
+                    work.push(ImpWork::Expr(d));
+                }
+            }
+        }
+        Decl::Struct { fields, .. } => {
+            for f in fields.iter().rev() {
+                if let StructField::Typed {
+                    default: Some(d), ..
+                } = f
+                {
+                    work.push(ImpWork::Expr(*d));
+                }
+            }
+        }
+        Decl::Bind { value, .. } | Decl::Push { value, .. } | Decl::Expr(value) => {
+            work.push(ImpWork::Expr(*value));
+        }
+        Decl::TypeAlias { .. } | Decl::Signature { .. } | Decl::Error => {}
+    }
+}
+
+fn step_stmt(arena: &AstArena, id: StmtId, work: &mut Vec<ImpWork>) {
+    let Some(stmt) = arena.stmt(id) else {
+        return;
+    };
+    match stmt {
+        Stmt::Decl(d) => work.push(ImpWork::Decl(*d)),
+        Stmt::Bind { value, .. } | Stmt::Push { value, .. } | Stmt::Expr(value) => {
+            work.push(ImpWork::Expr(*value));
+        }
+        Stmt::Return(es) => {
+            for &e in es.iter().rev() {
+                work.push(ImpWork::Expr(e));
+            }
+        }
+        Stmt::Error => {}
+    }
+}
+
+fn step_expr(arena: &AstArena, id: ExprId, work: &mut Vec<ImpWork>) {
+    let Some(expr) = arena.expr(id) else {
+        return;
+    };
+    match expr {
+        Expr::Block { stmts, tail } => {
+            if let Some(t) = tail {
+                work.push(ImpWork::Expr(*t));
+            }
+            for &s in stmts.iter().rev() {
+                work.push(ImpWork::Stmt(s));
+            }
+        }
+        Expr::Lambda { params, body } => {
+            work.push(ImpWork::Expr(*body));
+            for p in params.iter().rev() {
+                if let Some(d) = p.default {
+                    work.push(ImpWork::Expr(d));
+                }
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            if let Some(eb) = else_branch {
+                work.push(ImpWork::Expr(*eb));
+            }
+            work.push(ImpWork::Expr(*then_branch));
+            work.push(ImpWork::Expr(*cond));
+        }
+        Expr::Match { scrutinee, arms } => {
+            for arm in arms.iter().rev() {
+                work.push(ImpWork::Expr(arm.body));
+                if let Some(g) = arm.guard {
+                    work.push(ImpWork::Expr(g));
+                }
+            }
+            work.push(ImpWork::Expr(*scrutinee));
+        }
+        Expr::Else { expr, arms } => {
+            for arm in arms.iter().rev() {
+                work.push(ImpWork::Expr(arm.body));
+            }
+            work.push(ImpWork::Expr(*expr));
+        }
+        Expr::For { gens, guard, body } => {
+            work.push(ImpWork::Expr(*body));
+            if let Some(g) = guard {
+                work.push(ImpWork::Expr(*g));
+            }
+            for g in gens.iter().rev() {
+                work.push(ImpWork::Expr(g.iter));
+            }
+        }
+        other => step_expr_ops(other, work),
+    }
+}
+
+fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
+    match expr {
+        Expr::Call { callee, args } => {
+            push_call_args(args, work);
+            work.push(ImpWork::Expr(*callee));
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            push_call_args(args, work);
+            work.push(ImpWork::Expr(*receiver));
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::InfixCall { lhs, rhs, .. }
+        | Expr::Index {
+            receiver: lhs,
+            index: rhs,
+        } => {
+            work.push(ImpWork::Expr(*rhs));
+            work.push(ImpWork::Expr(*lhs));
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Is { expr: operand, .. }
+        | Expr::Field {
+            receiver: operand, ..
+        }
+        | Expr::SafeField {
+            receiver: operand, ..
+        }
+        | Expr::ReadFacet {
+            receiver: operand, ..
+        } => work.push(ImpWork::Expr(*operand)),
+        Expr::Range { start, end, .. } => {
+            if let Some(e) = end {
+                work.push(ImpWork::Expr(*e));
+            }
+            work.push(ImpWork::Expr(*start));
+        }
+        Expr::Tuple(items) | Expr::Array(items) => {
+            for &e in items.iter().rev() {
+                work.push(ImpWork::Expr(e));
+            }
+        }
+        Expr::Record(fields) => {
+            for f in fields.iter().rev() {
+                if let Some(v) = f.value {
+                    work.push(ImpWork::Expr(v));
+                }
+            }
+        }
+        Expr::With { base, updates } => {
+            for u in updates.iter().rev() {
+                work.push(ImpWork::Expr(u.value));
+            }
+            work.push(ImpWork::Expr(*base));
+        }
+        _ => {}
+    }
+}
+
+fn push_annot_args(annot: &Annot, work: &mut Vec<ImpWork>) {
+    push_call_args(&annot.args, work);
+}
+
+fn push_call_args(args: &[CallArg], work: &mut Vec<ImpWork>) {
+    for arg in args.iter().rev() {
+        if let Some(v) = arg.value {
+            work.push(ImpWork::Expr(v));
+        }
+    }
+}

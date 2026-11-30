@@ -190,32 +190,37 @@ fn register_struct_fields(ctx: &mut WalkCtx<'_>, owner: DefId, fields: &[StructF
 /// Pass 1b: binds whole-unit qualifiers and selective imports into the unit scope.
 pub(crate) fn bind_unit_imports(ctx: &mut WalkCtx<'_>, imports: &[ImportSpec]) {
     for spec in imports {
-        let Some(target_id) = ctx.units.lookup_path(&spec.path) else {
-            ctx.errors.push(ResolveError::UnknownUnit {
-                path: spec.path.clone(),
-                span: spec.span,
-            });
-            continue;
-        };
-        match &spec.target {
-            ImportTarget::Unit { .. } => {
-                if let Some(alias) = spec.qualifier()
-                    && let Err(err) = ctx.env.define_unit_alias(alias, target_id, spec.span)
-                {
-                    ctx.errors.push(err);
-                }
-                if let Some(info) = ctx.units.unit(target_id) {
-                    for (name, methods) in info.exports.all_public_methods() {
-                        for &def_id in methods {
-                            ctx.env.register_method(name, def_id);
-                        }
+        bind_single_import(ctx, spec);
+    }
+}
+
+/// Binds a single [`ImportSpec`] into the currently active lexical scope.
+pub(crate) fn bind_single_import(ctx: &mut WalkCtx<'_>, spec: &ImportSpec) {
+    let Some(target_id) = ctx.units.lookup_path(&spec.path) else {
+        ctx.errors.push(ResolveError::UnknownUnit {
+            path: spec.path.clone(),
+            span: spec.span,
+        });
+        return;
+    };
+    match &spec.target {
+        ImportTarget::Unit { .. } => {
+            if let Some(alias) = spec.qualifier()
+                && let Err(err) = ctx.env.define_unit_alias(alias, target_id, spec.span)
+            {
+                ctx.errors.push(err);
+            }
+            if let Some(info) = ctx.units.unit(target_id) {
+                for (name, methods) in info.exports.all_public_methods() {
+                    for &def_id in methods {
+                        ctx.env.register_method(name, def_id);
                     }
                 }
             }
-            ImportTarget::Selective(items) => {
-                for item in items {
-                    bind_selective_item(ctx, target_id, *item);
-                }
+        }
+        ImportTarget::Selective(items) => {
+            for item in items {
+                bind_selective_item(ctx, target_id, *item);
             }
         }
     }
@@ -285,6 +290,34 @@ const fn vis_of(local: bool) -> Visibility {
     }
 }
 
+/// Converts a [`Decl::Import`] payload into an [`ImportSpec`].
+pub(crate) fn import_decl_to_spec(
+    path: &[SymId],
+    kind: &ImportKind,
+    pin: Option<SymId>,
+    span: Span,
+) -> ImportSpec {
+    let target = match kind {
+        ImportKind::Unit { alias } => ImportTarget::Unit { alias: *alias },
+        ImportKind::Selective { names } => ImportTarget::Selective(
+            names
+                .iter()
+                .map(|&sym| ImportItem {
+                    original: sym,
+                    local_name: sym,
+                    span,
+                })
+                .collect(),
+        ),
+    };
+    ImportSpec {
+        path: path.to_vec(),
+        target,
+        pin,
+        span,
+    }
+}
+
 /// Extracts all top-level [`ImportSpec`] declarations from a parsed AST module,
 /// properly unwrapping `@annot` wrappers without losing import visibility.
 #[must_use]
@@ -297,29 +330,13 @@ pub fn extract_imports_from_ast(arena: &AstArena, top_decls: &[DeclId]) -> Vec<I
         }
         if let Some(Decl::Import { path, kind, pin }) = arena.decl(cur) {
             let span = arena.decl_span(cur).unwrap_or_else(Span::synthetic);
-            let target = match kind {
-                ImportKind::Unit { alias } => ImportTarget::Unit { alias: *alias },
-                ImportKind::Selective { names } => ImportTarget::Selective(
-                    names
-                        .iter()
-                        .map(|&sym| ImportItem {
-                            original: sym,
-                            local_name: sym,
-                            span,
-                        })
-                        .collect(),
-                ),
-            };
-            specs.push(ImportSpec {
-                path: path.clone(),
-                target,
-                pin: *pin,
-                span,
-            });
+            specs.push(import_decl_to_spec(path, kind, *pin, span));
         }
     }
     specs
 }
+
+pub use crate::imports_walk::extract_all_imports_from_ast;
 
 /// Verifies that a unit import graph is strictly acyclic in `O((V + E) log V)`
 /// using [`zed_ds::DiGraph`] and [`zed_ds::topo_sort`].

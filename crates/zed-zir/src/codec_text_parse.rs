@@ -292,6 +292,8 @@ enum TypeFrame {
     Tuple(Vec<ZirType>),
     Array,
     Union(Vec<ZirType>),
+    Record(Vec<(zed_intern::SymId, ZirType)>),
+    RecordField(zed_intern::SymId),
     FnParams(Vec<ZirType>),
     FnResults {
         params: Vec<ZirType>,
@@ -305,58 +307,112 @@ fn parse_zir_type(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<Zi
 
     loop {
         if let Some(ty) = pending.take() {
-            match stack.last_mut() {
-                None => return Ok(ty),
-                Some(TypeFrame::Tuple(v) | TypeFrame::Union(v) | TypeFrame::FnParams(v)) => {
-                    v.push(ty);
-                }
-                Some(TypeFrame::FnResults { results, .. }) => results.push(ty),
-                Some(TypeFrame::Array) => {
-                    stack.pop();
-                    lex.expect_rparen()?;
-                    pending = Some(ZirType::Array(Box::new(ty)));
+            match attach_parsed_type(lex, &mut stack, ty)? {
+                AttachResult::Done(done) => return Ok(done),
+                AttachResult::NextPending(next) => {
+                    pending = Some(next);
                     continue;
                 }
+                AttachResult::Consumed => {}
             }
         }
         let Some(top) = stack.pop() else {
             return Err(lex.err("incomplete type expression"));
         };
         if lex.peek_rparen() {
-            match top {
-                TypeFrame::Tuple(v) => {
-                    lex.expect_rparen()?;
-                    pending = Some(ZirType::Tuple(v));
-                    continue;
-                }
-                TypeFrame::Union(v) => {
-                    lex.expect_rparen()?;
-                    pending = Some(ZirType::Union(v));
-                    continue;
-                }
-                TypeFrame::FnParams(params) => {
-                    lex.expect_rparen()?;
-                    lex.expect_lparen()?;
-                    lex.expect_kw("results")?;
-                    stack.push(TypeFrame::FnResults {
-                        params,
-                        results: Vec::new(),
-                    });
-                    continue;
-                }
-                TypeFrame::FnResults { params, results } => {
-                    lex.expect_rparen()?;
-                    lex.expect_rparen()?;
-                    pending = Some(ZirType::Function { params, results });
-                    continue;
-                }
-                TypeFrame::Array => {
-                    return Err(lex.err("expected element type inside `(array ...)`"));
-                }
-            }
+            pending = finish_rparen_frame(lex, top, &mut stack)?;
+            continue;
+        }
+        if let TypeFrame::Record(fields) = top {
+            lex.expect_lparen()?;
+            let name = interner.intern(&lex.next_string()?);
+            stack.push(TypeFrame::Record(fields));
+            stack.push(TypeFrame::RecordField(name));
+            pending = parse_one_type_step(lex, interner, &mut stack)?;
+            continue;
         }
         stack.push(top);
         pending = parse_one_type_step(lex, interner, &mut stack)?;
+    }
+}
+
+enum AttachResult {
+    Done(ZirType),
+    NextPending(ZirType),
+    Consumed,
+}
+
+fn attach_parsed_type(
+    lex: &mut TextLexer<'_>,
+    stack: &mut Vec<TypeFrame>,
+    ty: ZirType,
+) -> Result<AttachResult, CodecError> {
+    match stack.last_mut() {
+        None => Ok(AttachResult::Done(ty)),
+        Some(TypeFrame::Tuple(v) | TypeFrame::Union(v) | TypeFrame::FnParams(v)) => {
+            v.push(ty);
+            Ok(AttachResult::Consumed)
+        }
+        Some(TypeFrame::FnResults { results, .. }) => {
+            results.push(ty);
+            Ok(AttachResult::Consumed)
+        }
+        Some(TypeFrame::Array) => {
+            stack.pop();
+            lex.expect_rparen()?;
+            Ok(AttachResult::NextPending(ZirType::Array(Box::new(ty))))
+        }
+        Some(TypeFrame::RecordField(_)) => {
+            if let Some(TypeFrame::RecordField(name)) = stack.pop() {
+                lex.expect_rparen()?;
+                if let Some(TypeFrame::Record(fields)) = stack.last_mut() {
+                    fields.push((name, ty));
+                }
+            }
+            Ok(AttachResult::Consumed)
+        }
+        Some(TypeFrame::Record(_)) => {
+            Err(lex.err("expected `(\"field\" type)` inside `(record ...)`"))
+        }
+    }
+}
+
+fn finish_rparen_frame(
+    lex: &mut TextLexer<'_>,
+    top: TypeFrame,
+    stack: &mut Vec<TypeFrame>,
+) -> Result<Option<ZirType>, CodecError> {
+    match top {
+        TypeFrame::Tuple(v) => {
+            lex.expect_rparen()?;
+            Ok(Some(ZirType::Tuple(v)))
+        }
+        TypeFrame::Union(v) => {
+            lex.expect_rparen()?;
+            Ok(Some(ZirType::Union(v)))
+        }
+        TypeFrame::Record(fields) => {
+            lex.expect_rparen()?;
+            Ok(Some(ZirType::Record(fields)))
+        }
+        TypeFrame::FnParams(params) => {
+            lex.expect_rparen()?;
+            lex.expect_lparen()?;
+            lex.expect_kw("results")?;
+            stack.push(TypeFrame::FnResults {
+                params,
+                results: Vec::new(),
+            });
+            Ok(None)
+        }
+        TypeFrame::FnResults { params, results } => {
+            lex.expect_rparen()?;
+            lex.expect_rparen()?;
+            Ok(Some(ZirType::Function { params, results }))
+        }
+        TypeFrame::Array | TypeFrame::RecordField(_) => {
+            Err(lex.err("expected element type inside compound type"))
+        }
     }
 }
 
@@ -408,6 +464,10 @@ fn parse_one_type_step(
         }
         "union" => {
             stack.push(TypeFrame::Union(Vec::new()));
+            Ok(None)
+        }
+        "record" => {
+            stack.push(TypeFrame::Record(Vec::new()));
             Ok(None)
         }
         "fn" => {

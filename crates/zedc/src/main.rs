@@ -1,11 +1,16 @@
-//! Thin command-line driver binary (`zedc`) for the Zed compiler (`R1-09`).
+//! Thin command-line driver binary (`zedc`) for the Zed compiler (`R1-09` + `R2-03`).
 //!
-//! Supports `run`, `build`, `check`, `fmt`, `test`, `replay`, and `info` with
-//! zero hidden global state and `#![forbid(unsafe_code)]`.
+//! Supports `run`, `build`, `check`, `fmt`, `test`, `replay`, `pin`, and `info`
+//! with multi-unit package discovery, explicit capability grant enforcement,
+//! framed BLAKE3 `@hash` / `zed.pins` verification, zero hidden global state,
+//! and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
 mod commands;
+#[cfg(test)]
+mod commands_tests;
+mod pkg_commands;
 
 use std::path::PathBuf;
 
@@ -13,9 +18,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use zed_driver::{AotOutputMode, DEFAULT_STACK_LIMIT, DiagFormat, OptLevel};
 
-use crate::commands::{
-    BuildArgs, RunArgs, cmd_build, cmd_check, cmd_fmt, cmd_replay, cmd_run, cmd_test,
-};
+use crate::commands::{BuildArgs, RunArgs, cmd_fmt, cmd_replay, cmd_test};
+use crate::pkg_commands::{cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliDiagFormat {
@@ -79,9 +83,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Compile and run a Zed file natively via Cranelift JIT.
+    /// Compile and run a Zed file or multi-unit package natively via Cranelift JIT.
     Run {
-        /// Path to the `.zed` source file.
+        /// Path to the `.zed` entry source file.
         file: PathBuf,
         /// Maximum recursion call depth before `#stackOverflow`.
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
@@ -95,10 +99,13 @@ pub(crate) enum Command {
         /// Disable proof-driven lowering optimizations.
         #[arg(long)]
         no_proof_opts: bool,
+        /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
+        #[arg(long)]
+        verify_pins: bool,
     },
-    /// Compile a Zed file into a standalone native ELF executable via LLD.
+    /// Compile a Zed file or multi-unit package into a standalone native ELF executable via LLD.
     Build {
-        /// Path to the `.zed` source file.
+        /// Path to the `.zed` entry source file.
         file: PathBuf,
         /// Destination executable path.
         #[arg(short = 'o', long = "output")]
@@ -118,14 +125,31 @@ pub(crate) enum Command {
         /// Executable output protocol (`print`, `silent`, or `exit-code`).
         #[arg(long, value_enum, default_value_t = CliOutputMode::Print)]
         output_mode: CliOutputMode,
+        /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
+        #[arg(long)]
+        verify_pins: bool,
     },
-    /// Run interleaved type checking and partial evaluation, rendering diagnostics.
+    /// Run multi-unit loading, grant/pin verification, and interleaved checking.
     Check {
-        /// Path to the `.zed` source file.
+        /// Path to the `.zed` entry source file.
         file: PathBuf,
         /// Diagnostic rendering format (`plain`, `ansi`, or `json`).
         #[arg(long, value_enum, default_value_t = CliDiagFormat::Plain)]
         format: CliDiagFormat,
+        /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
+        #[arg(long)]
+        verify_pins: bool,
+    },
+    /// Compute, write, or verify framed BLAKE3 `@hash` import pins and `zed.pins`.
+    Pin {
+        /// Path to a `.zed` entry file or package directory containing `zed.manifest`.
+        path: PathBuf,
+        /// Verify existing pins without modifying any files on disk.
+        #[arg(long)]
+        check: bool,
+        /// Update stale `@hash` and `zed.pins` entries to match current contents.
+        #[arg(long)]
+        repin: bool,
     },
     /// Canonically format a Zed source file in `O(n)` time.
     Fmt {
@@ -165,13 +189,17 @@ pub(crate) fn execute(command: Command) -> Result<String> {
             replay_record,
             opt,
             no_proof_opts,
-        } => cmd_run(&RunArgs {
-            file: &file,
-            stack_limit,
-            replay_record: replay_record.as_deref(),
-            opt: opt.into(),
-            enable_proof_opts: !no_proof_opts,
-        }),
+            verify_pins,
+        } => cmd_run_pkg(
+            &RunArgs {
+                file: &file,
+                stack_limit,
+                replay_record: replay_record.as_deref(),
+                opt: opt.into(),
+                enable_proof_opts: !no_proof_opts,
+            },
+            verify_pins,
+        ),
         Command::Build {
             file,
             output,
@@ -180,16 +208,25 @@ pub(crate) fn execute(command: Command) -> Result<String> {
             opt,
             stack_limit,
             output_mode,
-        } => cmd_build(&BuildArgs {
-            file: &file,
-            output: &output,
-            strip,
-            emit_dwarf: !no_dwarf,
-            opt: opt.into(),
-            stack_limit,
-            output_mode: output_mode.into(),
-        }),
-        Command::Check { file, format } => cmd_check(&file, format.into()),
+            verify_pins,
+        } => cmd_build_pkg(
+            &BuildArgs {
+                file: &file,
+                output: &output,
+                strip,
+                emit_dwarf: !no_dwarf,
+                opt: opt.into(),
+                stack_limit,
+                output_mode: output_mode.into(),
+            },
+            verify_pins,
+        ),
+        Command::Check {
+            file,
+            format,
+            verify_pins,
+        } => cmd_check_pkg(&file, format.into(), verify_pins),
+        Command::Pin { path, check, repin } => cmd_pin(&path, check, repin),
         Command::Fmt { file, check } => cmd_fmt(&file, check),
         Command::Test { file, stack_limit } => cmd_test(&file, stack_limit),
         Command::Replay {
@@ -220,6 +257,15 @@ mod tests {
         assert!(info.starts_with("zedc "));
         let parsed = Cli::try_parse_from(["zedc", "info"]).unwrap();
         assert!(matches!(parsed.command, Command::Info));
+        let pin_parsed = Cli::try_parse_from(["zedc", "pin", "--check", "--repin", "pkg"]).unwrap();
+        assert!(matches!(
+            pin_parsed.command,
+            Command::Pin {
+                check: true,
+                repin: true,
+                ..
+            }
+        ));
         assert_eq!(DiagFormat::from(CliDiagFormat::Plain), DiagFormat::Plain);
         assert_eq!(DiagFormat::from(CliDiagFormat::Ansi), DiagFormat::Ansi);
         assert_eq!(DiagFormat::from(CliDiagFormat::Json), DiagFormat::Json);

@@ -7,18 +7,18 @@ use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Expr, ExprId};
-use zed_types::{
-    TypeArena, TypeId, TypeNode, extract_atoms, format_type, is_subtype, without_atoms,
-};
+use zed_types::{TypeId, TypeNode, is_subtype};
 
-use crate::calls_match::{
-    format_arg_list, format_sig, pick_most_specific, refine_prelude_return, resolve_indirect_call,
-};
+use crate::calls_match::{format_arg_list, resolve_indirect_call};
 use crate::diag::{
-    E_ARITY_MISMATCH, E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, ambiguous_call_diag,
-    no_matching_overload_diag, type_mismatch_diag,
+    E_ARITY_MISMATCH, E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, no_matching_overload_diag,
+    type_mismatch_diag,
 };
 use crate::env::{FnSig, TypeEnv};
+use crate::infer::CheckInputs;
+use crate::record_ctor::check_struct_ctor_call;
+use crate::ufcs::resolve_overload_set;
+use crate::ufcs_buckets::BucketCacheKey;
 
 /// Summarized argument passed into call resolution (after evaluating non-lambda args).
 #[derive(Clone, Copy, Debug)]
@@ -56,43 +56,127 @@ pub fn resolve_call(
     site: CallSite,
     args: &[ResolvedCallArg],
 ) -> TypeId {
+    let inputs = CheckInputs {
+        ast,
+        resolved,
+        interner,
+        source: None,
+    };
+    resolve_call_with_source(env, &inputs, site, args)
+}
+
+/// Resolves a call, struct constructor, UFCS method call, or infix call with
+/// access to raw source text for verified repair synthesis.
+pub(crate) fn resolve_call_with_source(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    args: &[ResolvedCallArg],
+) -> TypeId {
     if let Some(ce) = site.callee_expr
-        && let Some(Expr::Atom(tag)) = ast.expr(ce)
+        && let Some(Expr::Atom(tag)) = inputs.ast.expr(ce)
     {
         return synth_atom_ctor(env, *tag, args);
     }
 
-    let candidates: Vec<DefId> = match resolved.expr_resolution(site.call_id) {
-        Some(Resolution::Single(def_id)) => {
-            if env.fn_sigs.contains_key(def_id) {
-                vec![*def_id]
-            } else {
-                Vec::new()
-            }
-        }
-        Some(Resolution::Overload(set_id)) => resolved
-            .overload_set(*set_id)
-            .map(|s| s.candidates.clone())
-            .unwrap_or_default(),
-        Some(Resolution::Ufcs { candidates, .. }) => candidates.clone(),
-        _ => Vec::new(),
-    };
+    if let Some(struct_def) = resolve_struct_ctor_def(env, inputs, site.callee_expr) {
+        return check_struct_ctor_call(env, inputs, site.call_id, struct_def, args, site.span);
+    }
 
-    if !candidates.is_empty() {
-        return resolve_overload_candidates(env, interner, site, &candidates, args);
+    if let Some(ty) = try_resolve_direct_call(env, inputs, site, args) {
+        return ty;
     }
 
     if let Some(cty) = site.callee_ty {
-        return resolve_indirect_call(env, interner, cty, site.callee_name, args, site.span);
+        return resolve_indirect_call(env, inputs.interner, cty, site.callee_name, args, site.span);
     }
 
-    let name = interner.resolve(site.callee_name).unwrap_or("?");
+    let name = inputs.interner.resolve(site.callee_name).unwrap_or("?");
     env.push_diag(DiagDoc::error(
         E_NOT_CALLABLE,
         site.span,
         format!("cannot call non-function `{name}`"),
     ));
     env.arena.never
+}
+
+fn try_resolve_direct_call(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    match inputs.resolved.expr_resolution(site.call_id) {
+        Some(Resolution::Single(def_id)) if env.fn_sigs.contains_key(def_id) => {
+            return Some(resolve_overload_set(
+                env,
+                inputs.interner,
+                inputs.source,
+                site,
+                None,
+                std::slice::from_ref(def_id),
+                args,
+            ));
+        }
+        Some(Resolution::Overload(set_id)) => {
+            if let Some(set) = inputs.resolved.overload_set(*set_id)
+                && !set.candidates.is_empty()
+            {
+                return Some(resolve_overload_set(
+                    env,
+                    inputs.interner,
+                    inputs.source,
+                    site,
+                    Some(BucketCacheKey::OverloadSet(set_id.0)),
+                    &set.candidates,
+                    args,
+                ));
+            }
+        }
+        Some(Resolution::Ufcs { candidates, .. }) if !candidates.is_empty() => {
+            return Some(resolve_overload_set(
+                env,
+                inputs.interner,
+                inputs.source,
+                site,
+                Some(BucketCacheKey::UfcsName(site.callee_name)),
+                candidates,
+                args,
+            ));
+        }
+        _ => {}
+    }
+    if site.callee_expr.is_none()
+        && let Some(ufcs) = env.ufcs_by_name.get(&site.callee_name).cloned()
+        && !ufcs.is_empty()
+    {
+        return Some(resolve_overload_set(
+            env,
+            inputs.interner,
+            inputs.source,
+            site,
+            Some(BucketCacheKey::UfcsName(site.callee_name)),
+            &ufcs,
+            args,
+        ));
+    }
+    None
+}
+
+/// Returns the target `struct` [`DefId`] if `callee_expr` refers to a known
+/// structural `struct` constructor.
+pub(crate) fn resolve_struct_ctor_def(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    callee_expr: Option<ExprId>,
+) -> Option<DefId> {
+    let ce = callee_expr?;
+    if let Some(Resolution::Single(def_id)) = inputs.resolved.expr_resolution(ce)
+        && env.struct_defs.contains_key(def_id)
+    {
+        return Some(*def_id);
+    }
+    None
 }
 
 fn synth_atom_ctor(env: &mut TypeEnv, tag: SymId, args: &[ResolvedCallArg]) -> TypeId {
@@ -107,80 +191,7 @@ fn synth_atom_ctor(env: &mut TypeEnv, tag: SymId, args: &[ResolvedCallArg]) -> T
     }
 }
 
-fn resolve_overload_candidates(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    site: CallSite,
-    candidates: &[DefId],
-    args: &[ResolvedCallArg],
-) -> TypeId {
-    let mut pure_args = Vec::with_capacity(args.len());
-    let mut bubbled_atoms = Vec::new();
-    for a in args {
-        let atoms = extract_atoms(&mut env.arena, a.ty);
-        if atoms != env.arena.never {
-            bubbled_atoms.push(atoms);
-        }
-        let pure = without_atoms(&mut env.arena, a.ty);
-        pure_args.push(ResolvedCallArg {
-            label: a.label,
-            ty: pure,
-            span: a.span,
-        });
-    }
-    let bubbled = env.arena.union(bubbled_atoms);
-
-    let mut matched: Vec<FnSig> = Vec::new();
-    let mut failures: Vec<(Span, String)> = Vec::new();
-
-    for &cand_id in candidates {
-        let Some(sig) = env.fn_sigs.get(&cand_id).cloned() else {
-            continue;
-        };
-        let mark = env.begin_tx();
-        match match_candidate_args(&env.arena, interner, &sig, &pure_args) {
-            Ok(()) => {
-                env.rollback_tx(mark);
-                matched.push(sig);
-            }
-            Err(reason) => {
-                env.rollback_tx(mark);
-                failures.push((sig.span, reason));
-            }
-        }
-    }
-
-    let chosen = match matched.len() {
-        0 => {
-            emit_no_match_diag(env, interner, site, candidates, &pure_args, failures);
-            return bubbled;
-        }
-        1 => matched.swap_remove(0),
-        _ => match pick_most_specific(&env.arena, &matched) {
-            Some(best) => best,
-            None => {
-                let name = interner.resolve(site.callee_name).unwrap_or("?");
-                let arg_s = format_arg_list(&env.arena, interner, &pure_args);
-                let match_info: Vec<(Span, String)> = matched
-                    .iter()
-                    .map(|s| (s.span, format_sig(&env.arena, interner, s)))
-                    .collect();
-                env.push_diag(ambiguous_call_diag(site.span, name, &arg_s, match_info));
-                return env.arena.never;
-            }
-        },
-    };
-
-    env.set_selected_call(site.call_id, chosen.def_id);
-    let ret = refine_prelude_return(env, interner, &chosen, &pure_args);
-    if bubbled == env.arena.never {
-        ret
-    } else {
-        env.arena.union([ret, bubbled])
-    }
-}
-
-fn emit_no_match_diag(
+pub(crate) fn emit_no_match_diag(
     env: &mut TypeEnv,
     interner: &Interner,
     site: CallSite,
@@ -238,7 +249,7 @@ fn emit_no_match_diag(
     env.push_diag(no_matching_overload_diag(site.span, name, &arg_s, failures));
 }
 
-fn assign_arg_slots(
+pub(crate) fn assign_arg_slots(
     interner: &Interner,
     sig: &FnSig,
     args: &[ResolvedCallArg],
@@ -280,36 +291,6 @@ fn assign_arg_slots(
         assigned[slot] = Some(arg_idx);
     }
     Ok(assigned)
-}
-
-fn match_candidate_args(
-    arena: &TypeArena,
-    interner: &Interner,
-    sig: &FnSig,
-    args: &[ResolvedCallArg],
-) -> Result<(), String> {
-    let assigned = assign_arg_slots(interner, sig, args)?;
-    for (idx, (param, got)) in sig.params.iter().zip(assigned.iter()).enumerate() {
-        match got {
-            Some(arg_idx) => {
-                let arg_ty = args[*arg_idx].ty;
-                if !is_subtype(arena, arg_ty, param.ty).unwrap_or(false) {
-                    return Err(format!(
-                        "argument #{} has type `{}`, expected `{}`",
-                        idx + 1,
-                        format_type(arena, interner, arg_ty),
-                        format_type(arena, interner, param.ty),
-                    ));
-                }
-            }
-            None if param.has_default => {}
-            None => {
-                let pname = interner.resolve(param.name).unwrap_or("?");
-                return Err(format!("missing required argument `{pname}`"));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Returns expected parameter types for bidirectional lambda argument checking

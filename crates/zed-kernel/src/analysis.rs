@@ -106,6 +106,12 @@ fn push_free_vars_work(
                 work.push(FvWork::Visit(val));
             }
         }
+        Term::RecordWith { target, updates } => {
+            for &(_, val) in updates.iter().rev() {
+                work.push(FvWork::Visit(val));
+            }
+            work.push(FvWork::Visit(*target));
+        }
         Term::Field { target, .. } => work.push(FvWork::Visit(*target)),
         Term::Range { start, end, .. } => {
             if let Some(e) = end {
@@ -333,6 +339,12 @@ pub fn has_eager_port_push(arena: &TermArena, root: TermId, ports: &dyn PortHost
             }
             Term::Record(fields) => {
                 for &(_, v) in fields {
+                    work.push(v);
+                }
+            }
+            Term::RecordWith { target, updates } => {
+                work.push(*target);
+                for &(_, v) in updates {
                     work.push(v);
                 }
             }

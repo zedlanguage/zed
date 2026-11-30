@@ -6,7 +6,9 @@ use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId, ExprId, PatId, TypeId};
 
-use crate::imports::{bind_unit_imports, collect_top_decls, extract_imports_from_ast};
+use crate::imports::{
+    bind_unit_imports, collect_top_decls, extract_all_imports_from_ast, extract_imports_from_ast,
+};
 use crate::model::{
     DefId, DefInfo, OverloadSet, OverloadSetId, Resolution, ResolveError, Scope, ScopeId,
     ScopeKind, UnitId,
@@ -261,7 +263,8 @@ pub fn resolve_workspace(
     let mut resolved_units = DenseMap::with_capacity(graph.len());
     let mut all_errors = Vec::new();
 
-    let compile_order = match graph.topo_order() {
+    let topo_graph = build_workspace_topo_graph(graph, &input_map);
+    let compile_order = match topo_graph.topo_order() {
         Ok(order) => order,
         Err(errs) => {
             all_errors.extend(errs);
@@ -308,6 +311,35 @@ pub fn resolve_workspace(
         units: resolved_units,
         errors: all_errors,
     }
+}
+
+fn build_workspace_topo_graph(
+    graph: &UnitGraph,
+    input_map: &DenseMap<UnitId, WorkspaceUnitInput<'_>>,
+) -> UnitGraph {
+    let mut topo = UnitGraph::new();
+    for (uid, info) in graph.iter() {
+        let tid = topo.add_unit(info.path.clone());
+        for cap in info.granted_capabilities.iter() {
+            topo.grant_capability(tid, cap);
+        }
+        for cap in info.required_capabilities.iter() {
+            topo.require_capability(tid, cap);
+        }
+        let mut seen_spans = zed_hash::FastHashSet::default();
+        for spec in &info.imports {
+            seen_spans.insert(spec.span);
+            topo.add_import(tid, spec.clone());
+        }
+        if let Some(&inp) = input_map.get(uid) {
+            for spec in extract_all_imports_from_ast(inp.arena, inp.top_decls) {
+                if seen_spans.insert(spec.span) {
+                    topo.add_import(tid, spec);
+                }
+            }
+        }
+    }
+    topo
 }
 
 fn resolve_single_in_env(

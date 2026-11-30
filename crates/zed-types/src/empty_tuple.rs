@@ -329,7 +329,7 @@ fn advance_classify(
         }
         let coord = &state.coords[ctx.coord_idx];
         let box_c = &state.boxes[ctx.box_idx].coords[ctx.coord_idx];
-        if fast_coord_covers(coord, box_c) {
+        if fast_coord_covers(arena, coord, box_c) {
             ctx.coord_idx += 1;
             continue;
         }
@@ -427,8 +427,8 @@ fn factor_along_coord(boxes: &mut Vec<NegBox>, arity: usize, varying: usize) {
     *boxes = out;
 }
 
-fn fast_coord_covers(coord: &CoordSpec, box_union: &[TypeId]) -> bool {
-    coord.pos.iter().any(|p| box_union.contains(p))
+fn fast_coord_covers(arena: &TypeArena, coord: &CoordSpec, box_union: &[TypeId]) -> bool {
+    box_union.contains(&arena.any) || coord.pos.iter().any(|p| box_union.contains(p))
 }
 
 fn fast_coord_disjoint(arena: &TypeArena, coord: &CoordSpec, box_union: &[TypeId]) -> bool {

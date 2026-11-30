@@ -10,6 +10,7 @@ use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 use crate::elab::ElabError;
 use crate::elab::block_plan::BranchSpec;
 use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
+use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter_with_expr};
 use crate::elab::lower_expr_step::{
     LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
 };
@@ -190,6 +191,11 @@ fn enter_coll_or_is_expr(
             work.push(LowerStep::EnterExpr(receiver));
             Ok(())
         }
+        Expr::Record(fields) => enter_record_lit(ctx, &fields, fact, span, work),
+        Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+            enter_field_access(ctx, eid, receiver, field, fact, span, work)
+        }
+        Expr::With { base, updates } => enter_with_expr(ctx, base, updates, fact, span, work),
         Expr::Is {
             expr: target,
             negated,

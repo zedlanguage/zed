@@ -388,7 +388,7 @@ maybe_one(b: bool) = if b { 1 };
             .any(|t| *t == StageTag::StaticConst(ConstVal::Int(Int::from(42))))
     );
 
-    let elab_err_src = "mk() = { x: 1 };\n";
+    let elab_err_src = "mk() = for x in 0..=3 { x };\n";
     let err = compile_unit_interleaved(
         FileId(17),
         elab_err_src,
@@ -397,7 +397,7 @@ maybe_one(b: bool) = if b { 1 };
     );
     assert!(
         matches!(err, Err(zed_stage::StageError::Elab(_))),
-        "expected StageError::Elab for unsupported record elaboration, got {err:?}"
+        "expected StageError::Elab for unsupported `for` elaboration, got {err:?}"
     );
 }
 

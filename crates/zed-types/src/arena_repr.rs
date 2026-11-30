@@ -22,6 +22,7 @@ pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMas
             Carrier::Atom.mask()
         }
         TypeNode::Tuple(_) => Carrier::Tuple.mask(),
+        TypeNode::Record(_) => Carrier::Struct.mask(),
         TypeNode::Fn { .. } => Carrier::Fn.mask(),
         TypeNode::Array(_) => Carrier::Array.mask(),
         TypeNode::Set(_) => Carrier::Set.mask(),
@@ -48,6 +49,7 @@ pub(crate) fn compute_full_carriers(arena: &TypeArena, node: &TypeNode) -> Carri
         TypeNode::Utf8String => Carrier::Utf8String.mask(),
         TypeNode::Bytes => Carrier::Bytes.mask(),
         TypeNode::AnyAtom => Carrier::Atom.mask(),
+        TypeNode::Record(rec) if rec.is_any_struct() => Carrier::Struct.mask(),
         TypeNode::Union(items) => items.iter().fold(CarrierMask::EMPTY, |acc, &id| {
             acc.union(arena.full_carriers(id))
         }),
@@ -86,6 +88,7 @@ pub(crate) fn classify_type_repr(arena: &TypeArena, id: TypeId) -> ValueRepr {
             | TypeNode::Bytes
             | TypeNode::AtomPayload { .. }
             | TypeNode::Tuple(_)
+            | TypeNode::Record(_)
             | TypeNode::Fn { .. }
             | TypeNode::Array(_)
             | TypeNode::Set(_)

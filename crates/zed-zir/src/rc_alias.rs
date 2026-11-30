@@ -173,7 +173,7 @@ fn node_produces_unique(
         NodeKind::Const(_) | NodeKind::Lambda { .. } => true,
         NodeKind::Prim(op) => !matches!(
             op,
-            PrimOp::TupleGet(_) | PrimOp::ArrayGet | PrimOp::AtomPayload
+            PrimOp::TupleGet(_) | PrimOp::ArrayGet | PrimOp::RecordGet(_) | PrimOp::AtomPayload
         ),
         NodeKind::PortCall {
             op: PortOp::Read | PortOp::Sync,

@@ -9,10 +9,16 @@
 
 pub mod diag_bridge;
 pub mod oracle;
+pub mod pin_ops;
+pub mod pin_workflow;
 pub mod pipeline;
 mod replay_host;
 pub mod test_runner;
+pub mod unit_link;
 pub mod value_codec;
+pub mod workspace_diags;
+mod workspace_fs;
+pub mod workspace_loader;
 
 use thiserror::Error;
 use zed_codegen::CodegenError;
@@ -36,17 +42,34 @@ pub use oracle::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, verify_differential,
     verify_native_parity, verify_port_replay_parity,
 };
+pub use pin_ops::{
+    PinReport, collect_package_byte_entries, compute_package_bytes_digest, splice_inline_hash_pins,
+};
+pub use pin_workflow::pin_workspace;
 pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
     RunOutput, build_aot, compile_source, emit_aot_object, format_source, link_aot_object,
     replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
 };
 pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_source};
+pub use unit_link::{
+    CompiledWorkspace, build_workspace_aot, compile_workspace_file, link_workspace_to_source,
+    run_workspace_jit,
+};
 pub use value_codec::{
     format_word_canonical, format_word_surface, kernel_to_word, values_bit_identical,
     word_to_kernel,
 };
+pub use workspace_diags::{
+    grant_violation_to_doc, import_cycle_to_doc, manifest_error_to_doc, missing_manifest_doc,
+    missing_unit_file_doc, pin_mismatch_to_doc, pin_parse_error_to_doc,
+};
+pub use workspace_loader::{
+    LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,
+    resolve_unit_file, unit_path_from_file,
+};
 pub use zed_codegen::{AotOutputMode, OptLevel};
+pub use zed_resolve::{Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind};
 pub use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, StdPortHost};
 
 /// Execution backend selected for `zedc run`.

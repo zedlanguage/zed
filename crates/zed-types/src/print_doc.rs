@@ -2,11 +2,13 @@
 //! ([`TypeDiffDoc`]), and scalar domain formatters.
 
 use zed_domains::{Bound, CanonFloat, FloatInterval, IntDomain, Interval};
+use zed_intern::{Interner, SymId};
 
-use crate::arena::is_int_top;
+use crate::arena::{TypeArena, TypeId, TypeNode, is_int_top};
 use crate::carrier::Carrier;
 use crate::error::TypeRefusal;
-use crate::float_domain::{FloatDomain, format_float_endpoint};
+use crate::float_domain::{FloatDomain, FloatKind, format_float_endpoint};
+use crate::record::{RecordField, RecordType};
 
 pub(crate) const PREC_ARROW: u8 = 1;
 pub(crate) const PREC_UNION: u8 = 2;
@@ -197,6 +199,14 @@ impl TypeDiffDoc {
     }
 }
 
+pub(crate) fn wrap_if(doc: TyDoc, parens: bool) -> TyDoc {
+    if parens {
+        TyDoc::Paren(Box::new(doc))
+    } else {
+        doc
+    }
+}
+
 pub(crate) fn format_int_domain(dom: &IntDomain) -> String {
     if is_int_top(dom) {
         return "int".to_owned();
@@ -280,4 +290,81 @@ fn format_float_iv<F: CanonFloat>(name: &str, iv: FloatInterval<F>) -> (String, 
             }
         }
     }
+}
+
+pub(crate) fn node_sort_rank(arena: &TypeArena, id: TypeId) -> u8 {
+    let Some(node) = arena.get(id) else {
+        return 255;
+    };
+    match node {
+        TypeNode::Never => 0,
+        TypeNode::Unit => 1,
+        TypeNode::Bool | TypeNode::BoolLit(_) => 2,
+        TypeNode::Int(_) => 3,
+        TypeNode::Rat => 4,
+        TypeNode::Float(fd) => match fd.kind() {
+            FloatKind::F16 => 5,
+            FloatKind::Bf16 => 6,
+            FloatKind::F32 => 7,
+            FloatKind::F64 => 8,
+        },
+        TypeNode::Utf8String => 9,
+        TypeNode::Bytes => 10,
+        TypeNode::Tuple(_) => 11,
+        TypeNode::Record(_) => 12,
+        TypeNode::Array(_) => 13,
+        TypeNode::Set(_) => 14,
+        TypeNode::Morphism { .. } => 15,
+        TypeNode::Fn { .. } => 16,
+        TypeNode::Inter(_) => 17,
+        TypeNode::Diff(_, _) => 18,
+        TypeNode::Neg(_) => 19,
+        TypeNode::Union(_) => 20,
+        TypeNode::Atom(_) => 21,
+        TypeNode::AtomPayload { .. } => 22,
+        TypeNode::AnyAtom => 23,
+        TypeNode::Any => 24,
+    }
+}
+
+pub(crate) fn sorted_record_fields_for_print(
+    rec: &RecordType,
+    interner: &Interner,
+) -> Vec<RecordField> {
+    let mut sorted: Vec<RecordField> = rec.fields.to_vec();
+    sorted.sort_by(|a, b| {
+        interner
+            .resolve(a.name)
+            .unwrap_or("?")
+            .cmp(interner.resolve(b.name).unwrap_or("?"))
+    });
+    sorted
+}
+
+pub(crate) fn finish_record_doc(
+    interner: &Interner,
+    names: &[SymId],
+    open: bool,
+    out: &mut Vec<(TyDoc, u8)>,
+) {
+    let start = out.len().saturating_sub(names.len());
+    let val_docs: Vec<TyDoc> = out.drain(start..).map(|(d, _)| d).collect();
+    let parts: Vec<TyDoc> = names
+        .iter()
+        .zip(val_docs)
+        .map(|(&sym, val_doc)| {
+            let fname = interner.resolve(sym).unwrap_or("?");
+            TyDoc::Seq(vec![TyDoc::Text(format!("{fname}: ")), val_doc])
+        })
+        .collect();
+    let (open_d, close_d) = if open { ("{ ", " }") } else { ("{| ", " |}") };
+    out.push((
+        TyDoc::Group {
+            open: open_d,
+            sep: ", ",
+            close: close_d,
+            parts,
+        },
+        PREC_ATOM,
+    ));
 }

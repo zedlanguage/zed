@@ -5,7 +5,18 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 4b (R1-09 Driver, CLI & Permanent JIT==AOT==Kernel Oracle)
+Current wave: Wave 5a (R2-01 Structural Structs/UFCS + R2-03 Units/Grants/@hash Pins)
+
+## Status
+
+### Wave 5a Sealed — `R2-01` & `R2-03` Done (`25/59` Macro Nodes, `126/160` Module Sub-Nodes)
+
+- **Layers `R0` (`8/8`) & `R1` (`15/15`) sealed (`76706b3cb`):** full pure R1 compiler & native JIT/AOT pipeline, `424.9 KiB` stripped DWARF5 LLD standalone binaries, and permanent `JIT == AOT == kernel` oracle.
+- **`R2-01` done:** open/closed structural records, `Term::RecordWith` in `zed-kernel`, α-invariant record hashing, DAG-memoized struct imports, zero-threshold `OverloadBuckets` & coherence, and `L2.6c` infix repairs.
+- **`R2-03` done:** multi-file unit linking, reached-call-DAG transitive capability grants, and collision-free `@hash` / `zed.pins` verification (`38/38` files `>= 95.15% R`, `16/16` scaling `<= 8.90x`).
+- **Research (`d21750d`):** completed quantization/integerization & fast numerical approximation study (`arXiv:2609.37693` Ozaki II, `Fixed(m, n)`, `@approx` error-bound proofs).
+
+> Ready next once Wave 5a pushes: `R2-02` algebraic unions & exhaustive `match` narrowing + decision-tree codegen.
 
 ## How to read it
 
@@ -65,8 +76,8 @@ Current wave: Wave 4b (R1-09 Driver, CLI & Permanent JIT==AOT==Kernel Oracle)
 | 8 | R1-08a | Done: zed-codegen SSA Cranelift JIT backend lowering typed ZIR functions and closures to native machine code | L | yes | R1-03b, R1-07b | `crates/zed-codegen` |
 | 9 | R1-08b | Done: zed-codegen AOT ELF/DWARF5 object emission and LLD standalone native executable linking | L | yes | R1-08a | `crates/zed-codegen` |
 | 10 | R1-09 | Done: End-to-end R1 milestone: DAG-driven zedc run/build/fmt/test/replay with permanent differential oracle (JIT == AOT == kernel) and scaling checks | M | no | R1-07c, R1-08b | `crates/zed-driver`, `crates/zedc` |
-| 11 | R2-01 | R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
-| 11 | R2-03 | R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver` |
+| 11 | R2-01 | Done: R2 structural structs, width subtyping, record updates (with), UFCS methods, infix calls, and overloads | L | yes | R1-09 | `crates/zed-syntax`, `crates/zed-types`, `crates/zed-check` |
+| 11 | R2-03 | Done: R2 units/modules, acyclic imports, capability grants, and @hash pinning (zed.pins) | M | no | R1-09 | `crates/zed-resolve`, `crates/zed-driver`, `crates/zedc` |
 | 12 | R2-02 | R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-codegen` |
 | 13 | R2-04 | R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-zir`, `crates/zed-codegen` |
 | 14 | R3-01 | R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-rt`, `crates/zed-codegen` |
@@ -84,20 +95,20 @@ Current wave: Wave 4b (R1-09 Driver, CLI & Permanent JIT==AOT==Kernel Oracle)
 | 24 | R5-02a | R5 ordered streams, waves, push-pull fusion, and DBSP incremental delta operators | L | yes | R5-01a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
 | 25 | R5-02b | R5 @memoized fact-address cache, dirty-cone recomputation, and all 27 core corpus + 20 Power Gallery programs passing | L | yes | R5-01b, R5-02a | `crates/zed-rt`, `crates/zed-driver`, `zed/corpus/` |
 | 26 | R6-01a | R6 physical units of measure with lossless rescaling, affine/log, and user facets | M | no | R5-02b | `crates/zed-domains`, `crates/zed-types`, `crates/zed-check` |
-| 27 | R6-01b | R6 taint, capability, ordering, and inexact-arithmetic safety facets | M | yes | R6-01a | `crates/zed-types`, `crates/zed-check` |
+| 27 | R6-01b | R6 taint, capability, ordering, inexact-arithmetic safety facets, and opt-in precision-tradeoff, quantization, and integerization annotations (strict IEEE fp64 default) | M | yes | R6-01a | `crates/zed-types`, `crates/zed-check` |
 | 27 | R6-02a | R6 number and linear algebra facets, tensor shapes, and structured matrices | M | yes | R6-01a | `crates/zed-domains`, `crates/zed-check`, `crates/zed-codegen` |
 | 28 | R6-02b | R6 symbolic differentiation and reverse/forward-mode automatic differentiation | M | yes | R6-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-check` |
-| 29 | R6-03 | R6 @ensure/@invariant discharge ladder, cost/plan assertions, and sealed zed-verify proof kernel | L | yes | R6-01b, R6-02b | `crates/zed-verify`, `crates/zed-check` |
+| 29 | R6-03 | R6 @ensure/@invariant discharge ladder, FPTaylor symbolic Taylor static error-bound proofs for @approx/Fixed, cost/plan assertions, and sealed zed-verify proof kernel | L | yes | R6-01b, R6-02b | `crates/zed-verify`, `crates/zed-check` |
 | 30 | R7-00 | Cross-compiler optimization and lowering survey (LLVM, GCC, MLIR, Cranelift): map passes made trivial by Zed static proofs and design optimal phase-ordering and pure-Zed backend strategy | M | yes | R6-03 | `crates/zed-opt`, `crates/zed-codegen` |
 | 30 | R7-01 | R7 zed-stage direct memoized partial evaluation (mix / Futamura projection with explicit W/M limits) | L | yes | R6-03 | `crates/zed-stage`, `crates/zed-driver` |
 | 30 | R7-03a | R7 symmetric O(N) DAG-preserving C FFI and zero-copy interop | M | yes | R6-03 | `crates/zed-codegen`, `crates/zed-rt` |
 | 31 | R7-02a | R7 zed-opt congruence-closure equality-saturation e-graph emitting zed-verify certificates | L | yes | R7-00 | `crates/zed-opt`, `crates/zed-verify` |
-| 32 | R7-02b | R7 SIMD vectorization and cost-driven multicore/GPU placement solver | L | yes | R7-01, R7-02a | `crates/zed-opt`, `crates/zed-codegen` |
+| 32 | R7-02b | R7 CPU SIMD vectorization, opt-in quantization and fast-approx lowering, and cost-driven multicore/GPU placement solver | L | yes | R7-01, R7-02a | `crates/zed-opt`, `crates/zed-codegen` |
 | 33 | R7-03b | R7 embedded PEG user grammars, persistent stores, and algebraic theories (all 31 corpus programs passing) | L | yes | R7-02b, R7-03a | `crates/zed-syntax`, `crates/zed-stage`, `zed/corpus/` |
 | 34 | R8-01 | R8 core modular compiler crates reimplemented in Zed (direct 1-to-1 port from Zed-esque Rust) | L | yes | R7-03b | `zed/` |
 | 35 | R8-02 | R8 self-hosting bootstrap milestone: stage1 -> stage2 -> stage3 byte-identical Zed compiler binary | L | yes | R8-01 | `crates/zedc`, `zed/` |
 | 36 | R9-01a | R9 incremental LSP server and structured LLM Agent JSON API with verified closed repair menus | M | no | R8-02 | `zed/` |
-| 36 | R9-02a | R9 WebAssembly (WasmGC/WASI) compilation backend | M | no | R8-02 | `zed/` |
+| 36 | R9-02a | R9 WebAssembly (WasmGC/WASI, SIMD128 i4/t1_58 LUTs) and FPU-less MCU/HDL Fixed(m, n) auto-integerization/CORDIC compilation backend | M | no | R8-02 | `zed/` |
 | 36 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R8-02 | `zed/` |
 | 37 | R9-01b | R9 interactive REPL/script runner, zedc doc, and live sketchbook/debugger | M | no | R9-01a | `zed/` |
 | 38 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-01b, R9-02a, R9-02b | `zed/` |
@@ -226,12 +237,15 @@ Current wave: Wave 4b (R1-09 Driver, CLI & Permanent JIT==AOT==Kernel Oracle)
 | R1-09 | cli | Done: zedc run, build, fmt, test, and replay commands | pipeline | `crates/zedc/src/main.rs`, `crates/zedc/src/commands.rs` |
 | R1-09 | oracle | Done: Permanent differential test oracle (JIT == AOT == kernel) | pipeline | `crates/zed-driver/src/oracle.rs` |
 | R1-09 | scale-suite | Done: End-to-end 1x-vs-8x compiler, runtime, and zero-duplication check-count scaling suite | cli, oracle | `crates/zed-driver/tests/scaling.rs` |
-| R2-01 | struct-ty | Canonical structural record types and width subtyping | none | `crates/zed-types/src/record.rs` |
-| R2-01 | with-update | Record with-update elaboration and field projection | struct-ty | `crates/zed-check/src/record.rs` |
-| R2-01 | ufcs-overload | UFCS method lookup and unambiguous overload resolution | with-update | `crates/zed-check/src/ufcs.rs` |
+| R2-01 | struct-ty | Done: Canonical structural record types and width subtyping | none | `crates/zed-types/src/record.rs`, `crates/zed-types/src/empty_record.rs` |
+| R2-01 | with-update | Done: Record with-update elaboration, field projection, and ZIR/kernel lowering | struct-ty | `crates/zed-check/src/record.rs`, `crates/zed-check/src/record_expr.rs`, `crates/zed-check/src/record_ctor.rs` |
+| R2-01 | ufcs-overload | Done: UFCS method lookup, infix calls, and unambiguous overload coherence | with-update | `crates/zed-check/src/ufcs.rs`, `crates/zed-check/src/ufcs_buckets.rs`, `crates/zed-check/src/ufcs_coherence.rs` |
 | R2-02 | union-narrow | Set-theoretic tagged union narrowing across match arms | none | `crates/zed-types/src/union.rs` |
 | R2-02 | exhaust | Emptiness-based match exhaustiveness and redundancy checks | union-narrow | `crates/zed-check/src/match_check.rs` |
 | R2-02 | switch-gen | Decision-tree match lowering to dense jump tables | exhaust | `crates/zed-codegen/src/match_gen.rs` |
+| R2-03 | unit-loader | Done: Multi-file unit discovery, visibility-checked imports, and acyclic import DAG | none | `crates/zed-resolve/src/cycles.rs`, `crates/zed-driver/src/workspace_loader.rs`, `crates/zed-driver/src/unit_link.rs` |
+| R2-03 | cap-grants | Done: Explicit capability grant checking along the unit import DAG with repair diagnostics | unit-loader | `crates/zed-resolve/src/grants.rs`, `crates/zed-resolve/src/grants_graph.rs`, `crates/zed-resolve/src/manifest.rs`, `crates/zed-driver/src/workspace_diags.rs` |
+| R2-03 | hash-pins | Done: Framed BLAKE3 @hash content addressing and canonical zed.pins lockfile verification | cap-grants | `crates/zed-resolve/src/pins.rs`, `crates/zed-resolve/src/export_hash.rs`, `crates/zed-driver/src/pin_ops.rs`, `crates/zedc/src/pkg_commands.rs` |
 | R3-01 | pvec | Flat persistent radix-balanced vectors in zed-rt | none | `crates/zed-rt/src/pvec.rs` |
 | R3-01 | pmap-set | Canonical HAMT and B-tree Map(K,V) and Set(T) | pvec | `crates/zed-rt/src/pmap.rs` |
 | R3-01 | bytes-range | Zero-copy Bytes slices and exact Range iterators | none | `crates/zed-rt/src/bytes.rs` |
@@ -259,3 +273,7 @@ Current wave: Wave 4b (R1-09 Driver, CLI & Permanent JIT==AOT==Kernel Oracle)
 | R7-01 | interleave-sched | Multi-layer Check <-> mix <-> Spec orchestration over CompileDag with zero-duplication barrier and f::residual | mix-eval | `crates/zed-stage/src/interleave.rs` |
 | R7-01 | rt-compile | Runtime compile Futamura projection keyed by static-input content address with taint check and fallback | interleave-sched | `crates/zed-stage/src/rt_compile.rs` |
 | R7-01 | stage-suite | Corpus #10 regex specialization, self-interpreter optimality, zero-duplication assertions, and 1x-vs-8x scaling | rt-compile | `crates/zed-stage/tests/staging.rs` |
+| R9-02b | mlir-llvm | MLIR/LLVM optimizing backend and GPU dialect lowering | none | `zed/backend/mlir_llvm.zed` |
+| R9-02b | approx-quant | Opt-in quantization and integerization (i1/i2/i4/i8, fixed-point, fp4/fp6/fp8/fp16/bf*, microscaling), non-matmul fast approximations, and arXiv:2609.37693 GPU fp64 approximation (IEEE-exact default) | mlir-llvm | `zed/backend/approx_quant.zed` |
+| R9-02b | dist-exec | Distributed execution runtime and cross-device wave scheduling | mlir-llvm | `zed/backend/dist_exec.zed` |
+| R9-02b | gpu-verify | GPU/distributed differential parity, error-bound auditing for opt-in approx/quantized code, and scaling harness | approx-quant, dist-exec | `zed/backend/gpu_verify.zed` |

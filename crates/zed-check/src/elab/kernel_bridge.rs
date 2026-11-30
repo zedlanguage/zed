@@ -429,9 +429,13 @@ mod tests {
     use zed_span::FileId;
 
     #[test]
-    fn kernel_bridge_rejects_non_r1_record_expr() {
+    fn kernel_bridge_rejects_unsupported_for_expr() {
         let mut interner = Interner::new();
-        let (p, r, t) = check_module_source(FileId(0), "f() -> int = { x: 1 };\n", &mut interner);
+        let (p, r, t) = check_module_source(
+            FileId(0),
+            "f() -> int = for x in 0..3 { x };\n",
+            &mut interner,
+        );
         let res = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner);
         assert!(matches!(res, Err(ElabError::UnsupportedExpr { .. })));
 

@@ -2,8 +2,8 @@
 
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, CallArg, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param, RecordField, Stmt,
-    StmtId,
+    Annot, BindTarget, CallArg, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
+    RecordField, Stmt, StmtId, TypeId,
 };
 
 use crate::model::{Resolution, ResolveError, ScopeKind};
@@ -146,6 +146,28 @@ pub(crate) fn push_call_args(args: &[CallArg], work: &mut Vec<Work>) {
     }
 }
 
+pub(crate) fn push_bind_decl(
+    targets: &[BindTarget],
+    ty: Option<TypeId>,
+    value: ExprId,
+    is_top: bool,
+    span: Span,
+    work: &mut Vec<Work>,
+) {
+    if !is_top {
+        for target in targets.iter().rev() {
+            work.push(Work::BindLocal {
+                target: *target,
+                span,
+            });
+        }
+    }
+    work.push(Work::Expr(value));
+    if let Some(ty_id) = ty {
+        work.push(Work::Type(ty_id));
+    }
+}
+
 pub(crate) fn push_annot_args(annot: &Annot, work: &mut Vec<Work>) {
     push_call_args(&annot.args, work);
 }
@@ -272,4 +294,38 @@ fn push_for(
         kind: ScopeKind::ForLoop,
         span,
     });
+}
+
+impl crate::walk::WalkCtx<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "function declaration walker forwards parsed declaration fields to callable scheduler"
+    )]
+    pub(crate) fn step_fn_decl(
+        &mut self,
+        id: zed_syntax::ast::DeclId,
+        local: bool,
+        name: zed_intern::SymId,
+        params: &[zed_syntax::ast::Param],
+        ret_ty: Option<zed_syntax::ast::TypeId>,
+        body: ExprId,
+        tests: &[zed_syntax::ast::TestCase],
+        is_top: bool,
+        span: Span,
+        work: &mut Vec<Work>,
+    ) {
+        if !is_top {
+            self.bind_nested_value(name, crate::model::DefKind::Func, local, span, true, id);
+        }
+        self.schedule_callable(
+            ScopeKind::Function,
+            params,
+            ret_ty,
+            body,
+            tests,
+            &[],
+            span,
+            work,
+        );
+    }
 }

@@ -7,11 +7,46 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Param};
 use zed_types::{TypeId, TypeNode};
 
-use crate::calls::{CallSite, ResolvedCallArg, expected_call_param_types, resolve_call};
+use crate::calls::{
+    CallSite, ResolvedCallArg, expected_call_param_types, resolve_call_with_source,
+    resolve_struct_ctor_def,
+};
 use crate::diag::E_UNBOUND;
 use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode, Step, record};
 use crate::ty_lower::lower_type;
+use crate::ufcs_buckets::check_infix_precedence;
+
+pub(crate) fn enter_infix_call(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    op: SymId,
+    operands: (ExprId, ExprId),
+    span: Span,
+    work: &mut Vec<Step>,
+) {
+    let (lhs, rhs) = operands;
+    check_infix_precedence(env, inputs, span, op, lhs, rhs);
+    let lspan = inputs.ast.expr_span(lhs).unwrap_or(span);
+    let rspan = inputs.ast.expr_span(rhs).unwrap_or(span);
+    work.push(Step::FinishCall {
+        id,
+        callee: None,
+        callee_name: op,
+        arg_meta: vec![(None, lspan), (None, rspan)],
+        has_callee_ty: false,
+        span,
+    });
+    work.push(Step::EnterExpr {
+        id: rhs,
+        mode: CheckMode::Synth,
+    });
+    work.push(Step::EnterExpr {
+        id: lhs,
+        mode: CheckMode::Synth,
+    });
+}
 
 pub(crate) fn step_lambda_and_calls(
     env: &mut TypeEnv,
@@ -42,7 +77,7 @@ pub(crate) fn step_lambda_and_calls(
             callee,
             args,
             span,
-        } => enter_call(inputs, id, callee, args, span, work),
+        } => enter_call(env, inputs, id, callee, args, span, work),
         Step::AfterCallCallee {
             id,
             callee,
@@ -157,6 +192,7 @@ fn enter_lambda(
 }
 
 fn enter_call(
+    env: &TypeEnv,
     inputs: &CheckInputs<'_>,
     id: ExprId,
     callee: ExprId,
@@ -175,6 +211,22 @@ fn enter_call(
             span,
         });
         push_call_arg_steps(&args, None, work);
+    } else if let Some(struct_def) = resolve_struct_ctor_def(env, inputs, Some(callee)) {
+        let callee_name = env
+            .struct_defs
+            .get(&struct_def)
+            .map_or(SymId(0), |s| s.name);
+        let expected = expected_ctor_arg_types(env, struct_def, &args);
+        let arg_meta = collect_arg_meta(&args);
+        work.push(Step::FinishCall {
+            id,
+            callee: Some(callee),
+            callee_name,
+            arg_meta,
+            has_callee_ty: false,
+            span,
+        });
+        push_call_arg_steps(&args, expected.as_deref(), work);
     } else {
         work.push(Step::AfterCallCallee {
             id,
@@ -187,6 +239,23 @@ fn enter_call(
             mode: CheckMode::Synth,
         });
     }
+}
+
+fn expected_ctor_arg_types(
+    env: &TypeEnv,
+    struct_def: zed_resolve::DefId,
+    args: &[CallArg],
+) -> Option<Vec<TypeId>> {
+    let info = env.struct_defs.get(&struct_def)?;
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        let ty = arg
+            .label
+            .and_then(|lbl| info.field_index.get(&lbl).copied())
+            .map_or(env.arena.any, |idx| info.fields[idx].ty);
+        out.push(ty);
+    }
+    Some(out)
 }
 
 fn after_call_callee(
@@ -244,11 +313,9 @@ fn finish_call(
             span: sp,
         })
         .collect();
-    let res = resolve_call(
+    let res = resolve_call_with_source(
         env,
-        inputs.ast,
-        inputs.resolved,
-        inputs.interner,
+        inputs,
         CallSite {
             call_id: st.id,
             callee_expr: st.callee,

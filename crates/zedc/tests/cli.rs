@@ -212,3 +212,128 @@ fn zedc_binary_fmt_run_replay_build_and_test() -> TestRes {
     assert_eq!(String::from_utf8_lossy(&exec.stdout).trim(), "int:42");
     Ok(())
 }
+
+#[test]
+fn zedc_binary_multi_unit_grants_and_pin_verification() -> TestRes {
+    let bin = env!("CARGO_BIN_EXE_zedc");
+    let tmp = TempDir::new("r2-pkg")?;
+
+    fs::write(tmp.0.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        tmp.0.join("math.zed"),
+        "local offset = 2;\n@capability(\"clock\")\ntick_add(a: int, b: int) -> int = a + b + offset;\n",
+    )?;
+    let main_file = tmp.0.join("main.zed");
+    fs::write(
+        &main_file,
+        "import math as m;\nmain() -> int = m.tick_add(19, 21);\n",
+    )?;
+
+    // 1. Ungranted `clock` capability is rejected by `zedc check`.
+    let denied = Command::new(bin).args(["check"]).arg(&main_file).output()?;
+    assert!(!denied.status.success());
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_err.contains("E_CAP_UNGRANTED") && denied_err.contains("clock"),
+        "got: {denied_err}"
+    );
+
+    // 2. Grant `clock` to `math` in `zed.manifest`; now `zedc check` succeeds!
+    fs::write(
+        tmp.0.join("zed.manifest"),
+        "version = \"0.1.0\";\ngrants = \"math: clock;\";\n",
+    )?;
+    let chk_unpinned = Command::new(bin)
+        .args(["check", "--verify-pins"])
+        .arg(&main_file)
+        .output()?;
+    assert!(!chk_unpinned.status.success());
+
+    // 3. `zedc pin` writes canonical `zed.pins` and inline `@hash("...")`.
+    let pin_ok = Command::new(bin).args(["pin"]).arg(&tmp.0).output()?;
+    assert!(
+        pin_ok.status.success(),
+        "zedc pin failed: {}",
+        String::from_utf8_lossy(&pin_ok.stderr)
+    );
+    assert!(tmp.0.join("zed.pins").is_file());
+
+    // 4. `zedc pin --check`, `zedc check --verify-pins`, `zedc run --verify-pins`, `zedc build --verify-pins` all pass!
+    let pin_chk = Command::new(bin)
+        .args(["pin", "--check"])
+        .arg(&tmp.0)
+        .output()?;
+    assert!(pin_chk.status.success());
+
+    let chk_ok = Command::new(bin)
+        .args(["check", "--verify-pins"])
+        .arg(&main_file)
+        .output()?;
+    assert!(chk_ok.status.success());
+    assert!(String::from_utf8_lossy(&chk_ok.stdout).contains("2 units, 0 errors"));
+
+    let run_ok = Command::new(bin)
+        .args(["run", "--verify-pins"])
+        .arg(&main_file)
+        .output()?;
+    assert!(run_ok.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout).trim(), "42");
+
+    let out_bin = tmp.0.join("pkg_bin");
+    let build_ok = Command::new(bin)
+        .args(["build", "--strip", "--verify-pins", "-o"])
+        .arg(&out_bin)
+        .arg(&main_file)
+        .output()?;
+    assert!(build_ok.status.success());
+    let exec = Command::new(&out_bin).output()?;
+    assert!(exec.status.success());
+    assert_eq!(String::from_utf8_lossy(&exec.stdout).trim(), "int:42");
+
+    // 5. Tamper `math.zed` -> `--verify-pins` fails with exact expected vs actual hash; `--repin` updates!
+    fs::write(
+        tmp.0.join("math.zed"),
+        "local offset = 3;\n@capability(\"clock\")\ntick_add(a: int, b: int) -> int = a + b + offset;\n",
+    )?;
+    let stale = Command::new(bin)
+        .args(["check", "--verify-pins"])
+        .arg(&main_file)
+        .output()?;
+    assert!(!stale.status.success());
+    let stale_err = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stale_err.contains("E_PIN_MISMATCH")
+            && stale_err.contains("expected:")
+            && stale_err.contains("actual:"),
+        "got: {stale_err}"
+    );
+
+    let repin_ok = Command::new(bin)
+        .args(["pin", "--repin"])
+        .arg(&main_file)
+        .output()?;
+    assert!(repin_ok.status.success());
+    let run_after = Command::new(bin)
+        .args(["run", "--verify-pins"])
+        .arg(&main_file)
+        .output()?;
+    assert!(run_after.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_after.stdout).trim(), "43");
+
+    // 6. Corrupt inline `@hash` causes `zedc pin --check` to exit non-zero with `E_PIN_DIGEST`.
+    fs::write(
+        &main_file,
+        "import math @hash(\"NOT_HEX\");\nmain() -> int = math.tick_add(20, 20);\n",
+    )?;
+    let bad_chk = Command::new(bin)
+        .args(["pin", "--check"])
+        .arg(&main_file)
+        .output()?;
+    assert!(!bad_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_chk.stderr).contains("E_PIN_DIGEST"),
+        "got: {}",
+        String::from_utf8_lossy(&bad_chk.stderr)
+    );
+    Ok(())
+}

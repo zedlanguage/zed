@@ -4,16 +4,19 @@
 use zed_diag::{DiagBag, DiagDoc};
 use zed_domains::{IntDomain, Interval, ScalarDomain};
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{ExprId, TypeId as AstTypeId};
+use zed_syntax::ast::{DeclId, ExprId, TypeId as AstTypeId};
 use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
 
+use crate::record::StructInfo;
+use crate::record_ctor::CtorAtomBubble;
 use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
+use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 
 /// Single parameter signature metadata stored on a callable definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +66,30 @@ pub struct TypedUnit {
     pub def_types: DenseMap<DefId, TypeId>,
     /// Selected overload/UFCS callee handles keyed by `ExprId.0`.
     pub selected_calls: DenseMap<u32, DefId>,
+    /// Lowered `struct` definitions keyed by their [`DefId`].
+    pub structs: FastHashMap<DefId, StructInfo>,
+    /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
+    pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
 
 impl TypedUnit {
+    /// Returns the lowered [`StructInfo`] for struct definition `def`, if any.
+    #[must_use]
+    pub fn struct_info(&self, def: DefId) -> Option<&StructInfo> {
+        self.structs.get(&def)
+    }
+
+    /// Returns the runtime atom-bubbling policy for a struct constructor field argument.
+    #[must_use]
+    pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> CtorAtomBubble {
+        self.ctor_arg_bubbles
+            .get(&(call_id, field))
+            .cloned()
+            .unwrap_or(CtorAtomBubble::None)
+    }
+
     /// Returns the semantic [`TypeId`] assigned to `expr`, if any.
     #[must_use]
     pub fn expr_type(&self, expr: ExprId) -> Option<TypeId> {
@@ -110,8 +132,26 @@ pub struct TypeEnv {
     pub selected_calls: DenseMap<u32, DefId>,
     /// Lowered callable signatures keyed by [`DefId`].
     pub fn_sigs: FastHashMap<DefId, FnSig>,
+    /// `O(1)` lookup from method/function name to all visible UFCS/overload candidates.
+    pub ufcs_by_name: FastHashMap<SymId, Vec<DefId>>,
+    /// Cached intersection types for `OverloadSetId`s (avoids `O(N^2)` rebuild per call).
+    pub(crate) overload_set_tys: FastHashMap<u32, TypeId>,
+    /// Cached first-parameter dispatch buckets per overload/UFCS set (`O(1)` call dispatch).
+    pub(crate) overload_buckets: FastHashMap<BucketCacheKey, OverloadBuckets>,
+    /// AST `struct` declaration handles (`DefId -> DeclId`) for lazy/ordered lowering.
+    pub struct_ast_decls: FastHashMap<DefId, DeclId>,
+    /// `O(1)` lookup from struct name symbol to its `DefId`.
+    pub struct_by_name: FastHashMap<SymId, DefId>,
+    /// Lowered structural `struct` metadata (`DefId -> StructInfo`).
+    pub struct_defs: FastHashMap<DefId, StructInfo>,
+    /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
+    pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
+    /// Cycle guard while lowering mutually importing `struct` declarations.
+    pub active_structs: FastHashSet<DefId>,
     /// AST type-alias definitions (`DefId -> AstTypeId`) for lazy alias expansion.
     pub type_aliases: FastHashMap<DefId, AstTypeId>,
+    /// `O(1)` lookup from type-alias name symbol to its `DefId` (for method receivers).
+    pub type_alias_by_name: FastHashMap<SymId, DefId>,
     /// Cached lowered type-alias bodies (`DefId -> TypeId`).
     pub lowered_aliases: FastHashMap<DefId, TypeId>,
     /// `O(1)` lookup from `(name, span)` to resolver-allocated `Param`/`Local` `DefId`.
@@ -155,7 +195,16 @@ impl TypeEnv {
             expr_types: DenseMap::new(),
             selected_calls: DenseMap::new(),
             fn_sigs: FastHashMap::default(),
+            ufcs_by_name: FastHashMap::default(),
+            overload_set_tys: FastHashMap::default(),
+            overload_buckets: FastHashMap::default(),
+            struct_ast_decls: FastHashMap::default(),
+            struct_by_name: FastHashMap::default(),
+            struct_defs: FastHashMap::default(),
+            ctor_arg_bubbles: FastHashMap::default(),
+            active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
+            type_alias_by_name: FastHashMap::default(),
             lowered_aliases: FastHashMap::default(),
             binder_defs: FastHashMap::default(),
             scope_syms: FastHashMap::default(),
@@ -391,6 +440,8 @@ impl TypeEnv {
             expr_types: self.expr_types,
             def_types: self.def_types,
             selected_calls: self.selected_calls,
+            structs: self.struct_defs,
+            ctor_arg_bubbles: self.ctor_arg_bubbles,
             diags: bag,
         }
     }

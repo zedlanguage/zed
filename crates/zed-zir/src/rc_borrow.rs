@@ -64,7 +64,11 @@ pub(crate) fn value_needs_rc(module: &ZirModule, value: ValueId) -> bool {
 pub(crate) const fn prim_consumes_operands(op: PrimOp) -> bool {
     matches!(
         op,
-        PrimOp::TupleMake | PrimOp::ArrayMake | PrimOp::AtomWrap(_)
+        PrimOp::TupleMake
+            | PrimOp::ArrayMake
+            | PrimOp::AtomWrap(_)
+            | PrimOp::RecordMake
+            | PrimOp::RecordWith(_)
     )
 }
 

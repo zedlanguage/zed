@@ -111,7 +111,12 @@ fn collect_module_syms(module: &ZirModule, syms: &mut SymEncoder) {
     }
     for (_, node) in module.nodes.iter_enumerated() {
         match node.kind {
-            NodeKind::Prim(PrimOp::AtomWrap(s) | PrimOp::AtomIs(s))
+            NodeKind::Prim(
+                PrimOp::AtomWrap(s)
+                | PrimOp::AtomIs(s)
+                | PrimOp::RecordGet(s)
+                | PrimOp::RecordWith(s),
+            )
             | NodeKind::PortCall { port: s, .. } => syms.record(s),
             NodeKind::ElseHandle { arms, .. } => {
                 for arm in module.else_arms(arms).unwrap_or(&[]) {
@@ -134,6 +139,12 @@ fn collect_type_syms(root: &ZirType, syms: &mut SymEncoder) {
             ZirType::Tuple(xs) | ZirType::Union(xs) => {
                 for x in xs.iter().rev() {
                     stack.push(x);
+                }
+            }
+            ZirType::Record(fields) => {
+                for (name, fty) in fields.iter().rev() {
+                    syms.record(*name);
+                    stack.push(fty);
                 }
             }
             ZirType::Array(elem) => stack.push(elem),
@@ -347,6 +358,16 @@ fn write_type(out: &mut Vec<u8>, root: &ZirType, syms: &SymEncoder) {
                 write_len(out, xs.len());
                 for x in xs.iter().rev() {
                     stack.push(x);
+                }
+            }
+            ZirType::Record(fields) => {
+                out.push(15);
+                write_len(out, fields.len());
+                for (name, _) in fields {
+                    write_u32(out, syms.lookup(*name));
+                }
+                for (_, fty) in fields.iter().rev() {
+                    stack.push(fty);
                 }
             }
         }

@@ -448,9 +448,10 @@ main() -> int = run_rich(3);
     let (z_unit, mut z_int) = eval_src("type MyInt = int;\n")?;
     assert_eq!(z_unit.kernel.eval_entry(&mut z_int)?, None);
 
-    // 4. Direct `lower_unit_to_zir` on non-R1 `Expr::Record` -> `ElabError::UnsupportedExpr`.
+    // 4. Direct `lower_unit_to_zir` on unsupported `Expr::For` -> `ElabError::UnsupportedExpr`.
     let mut u_int = Interner::new();
-    let (up, ur, ut) = check_module_source(FileId(0), "f() -> int = { x: 1 };\n", &mut u_int);
+    let (up, ur, ut) =
+        check_module_source(FileId(0), "f() -> int = for x in 0..3 { x };\n", &mut u_int);
     let zir_err =
         zed_check::elab::lower_expr::lower_unit_to_zir(&up.arena, &up.top_decls, &ur, &ut, &u_int);
     assert!(matches!(zir_err, Err(ElabError::UnsupportedExpr { .. })));

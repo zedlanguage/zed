@@ -1,25 +1,41 @@
-//! Lexical name resolution, overload and UFCS candidate resolution, and acyclic
-//! multi-unit import graph verification for Zed.
+//! Lexical name resolution, overload and UFCS candidate resolution, acyclic
+//! multi-unit import graph verification, manifest capability grants, and framed
+//! BLAKE3 content-address pinning for Zed (`R1-05` + `R2-03`).
 //!
 //! # Architecture
 //!
 //! - [`model`]: Typed `Copy` `u32` arena handles ([`DefId`], [`ScopeId`],
 //!   [`UnitId`], [`OverloadSetId`]) implementing [`zed_ds::Id`], [`DefInfo`],
 //!   [`Scope`], [`OverloadSet`], [`Resolution`], and [`ResolveError`].
-//! - [`units`]: Multi-unit [`UnitGraph`], selective/qualified imports,
-//!   capability grants, strict public/local [`UnitExports`] isolation, and
-//!   `O(V + E)` cycle/SCC checks built on [`zed_ds::DiGraph`], `topo_sort`, and
-//!   `tarjan_scc`.
-//! - [`scopes`]: `O(1)`-depth per-symbol undo-trail [`LexicalEnv`], prelude +
-//!   import + local overload merging, unified UFCS candidate lookup, and lazy
-//!   `O(L)` [`zed_intern::SpellingIndex`] typo suggestions.
-//! - [`lookup`]: Pure value-to-value single-unit ([`resolve_unit`]) and
-//!   workspace ([`resolve_workspace`]) resolvers using an explicit iterative
-//!   worklist with zero native recursion and zero `zed-kernel` dependency.
+//! - [`units`] & [`cycles`]: Multi-unit [`UnitGraph`], selective/qualified
+//!   imports, strict public/local [`UnitExports`] isolation, and `O(V + E)`
+//!   Tarjan SCC canonical shortest-cycle diagnostics.
+//! - [`manifest`] & [`grants`]: `zed.manifest` parser and `O(V + E)` transitive
+//!   capability-grant verification across the unit import and call DAG.
+//! - [`pins`] & [`export_hash`]: Canonical `zed.pins` lockfile parser/serializer,
+//!   framed BLAKE3 dependency byte-tree hashing, and alpha-normalized unit export
+//!   content addressing.
+//! - [`scopes`] & [`lookup`]: `O(1)`-depth per-symbol undo-trail [`LexicalEnv`],
+//!   iterative worklist single-unit ([`resolve_unit`]) and multi-unit
+//!   ([`resolve_workspace`]) resolution with zero native recursion.
 
+#![forbid(unsafe_code)]
+
+pub mod cycles;
+pub mod export_hash;
+mod export_hash_expr;
+mod export_hash_local;
+mod export_hash_ty;
+pub mod grants;
+mod grants_graph;
+mod grants_scan;
 mod imports;
+mod imports_walk;
 pub mod lookup;
+pub mod manifest;
+pub mod manifest_parse;
 pub mod model;
+pub mod pins;
 pub mod prelude;
 pub mod scopes;
 mod suggest;
@@ -28,14 +44,33 @@ mod walk;
 mod walk_aux;
 mod walk_expr;
 
-pub use imports::{extract_imports_from_ast, verify_acyclic_imports};
+pub use cycles::{ImportCycleReport, canonical_import_cycles, format_dotted_path};
+pub use export_hash::{
+    ExportSummary, compute_export_summaries, compute_unit_export_address, diff_export_summaries,
+};
+pub use grants::{
+    DirectCapabilityUse, GrantPolicy, GrantViolation, UnitGrantInput, check_package_grants,
+    scan_unit_direct_capabilities,
+};
+pub use imports::{extract_all_imports_from_ast, extract_imports_from_ast, verify_acyclic_imports};
 pub use lookup::{
     ResolvedUnit, ResolvedWorkspace, UnitResolution, WorkspaceUnitInput, resolve_unit,
     resolve_unit_with_graph, resolve_workspace,
 };
+pub use manifest::{
+    Capability, GrantEntry, LibraryEntry, MANIFEST_KEYS, ManifestError, PackageManifest,
+    parse_manifest,
+};
+pub use manifest_parse::{
+    is_valid_zed_name, parse_dotted_name, parse_grants_str, unescape_zed_string,
+};
 pub use model::{
     BindingId, DefId, DefInfo, DefKind, Namespace, OverloadSet, OverloadSetId, Resolution,
     ResolveError, Scope, ScopeId, ScopeKind, TypoSuggestion, UnitId, Visibility,
+};
+pub use pins::{
+    ByteEntryKind, PackageByteEntry, PinEntry, PinFile, PinIndex, PinKind, PinMismatch,
+    PinParseError, PinSource, hash_package_byte_entries, parse_strict_lowercase_hex,
 };
 pub use prelude::{
     OverloadInterner, PreludeConfig, STANDARD_PRELUDE_FUNCS, STANDARD_PRELUDE_TYPES, ScopeStack,

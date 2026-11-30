@@ -16,6 +16,7 @@ use crate::elab::lower_expr_call::{bind_targets, eval_arg_source, finish_call};
 use crate::elab::lower_expr_ctrl::step_control_flow;
 use crate::elab::lower_expr_decl::{lower_registered_decls, register_top_decls};
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
+use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
 use crate::env::TypedUnit;
 
@@ -105,6 +106,7 @@ fn run_step(
             finish_block(ctx, has_result, mark, span, vals);
             Ok(())
         }
+        LowerStep::Record(rs) => run_record_step(ctx, rs, work, vals),
         other => step_control_flow(ctx, other, work, vals),
     }
 }

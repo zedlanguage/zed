@@ -6,7 +6,7 @@
 //! patching.
 
 use zed_diag::{RepairOption, TextEdit};
-use zed_intern::{Interner, SymId};
+use zed_intern::{Interner, SpellingIndex, SymId};
 use zed_span::{BytePos, Span};
 use zed_types::{TypeArena, TypeId, format_type};
 
@@ -165,13 +165,18 @@ pub fn wrap_span_repair(
     }
 }
 
-fn push_verified(out: &mut Vec<RepairOption>, opt: RepairOption, source: Option<&str>, sp: Span) {
+pub(crate) fn push_verified(
+    out: &mut Vec<RepairOption>,
+    opt: RepairOption,
+    source: Option<&str>,
+    sp: Span,
+) {
     if verify_repair(&opt, source, sp) {
         out.push(opt);
     }
 }
 
-fn verify_repair(opt: &RepairOption, source: Option<&str>, sp: Span) -> bool {
+pub(crate) fn verify_repair(opt: &RepairOption, source: Option<&str>, sp: Span) -> bool {
     if sp.start == BytePos(0) && sp.end == BytePos(0) && source.is_some_and(str::is_empty) {
         return false;
     }
@@ -205,7 +210,7 @@ fn verify_edits_against_source(edits: &[TextEdit], src: &str, file: zed_span::Fi
     spans.windows(2).all(|w| w[1].start >= w[0].end)
 }
 
-fn slice_span(source: &str, span: Span) -> Option<&str> {
+pub(crate) fn slice_span(source: &str, span: Span) -> Option<&str> {
     let start = span.start.as_usize();
     let end = span.end.as_usize();
     if start < end
@@ -238,6 +243,131 @@ fn default_fallback_for_expected(arena: &TypeArena, expected: TypeId) -> &'stati
     } else {
         "0"
     }
+}
+
+/// Builds deterministic verified typo-replacement repairs for an unknown field
+/// or method name using [`SpellingIndex`].
+#[must_use]
+pub(crate) fn suggest_field_typo_repairs(
+    interner: &Interner,
+    source: Option<&str>,
+    query: SymId,
+    replace_span: Span,
+    candidates: &[SymId],
+) -> Vec<RepairOption> {
+    let mut out = Vec::new();
+    let Some(query_text) = interner.resolve(query) else {
+        return out;
+    };
+    if candidates.is_empty() {
+        return out;
+    }
+    let mut index = SpellingIndex::with_capacity(candidates.len(), candidates.len() * 8);
+    for &cand in candidates {
+        let _ = index.insert(interner, cand);
+    }
+    for sug in index.suggest_typos(interner, query_text, 3) {
+        if let Some(sug_text) = interner.resolve(sug.sym) {
+            let opt = RepairOption::single(
+                replace_span,
+                sug_text,
+                format!("replace `{query_text}` with `{sug_text}`"),
+            );
+            push_verified(&mut out, opt, source, replace_span);
+        }
+    }
+    out
+}
+
+/// Computes the exact source span of the trailing field identifier in `recv.field`.
+#[must_use]
+pub(crate) fn field_ident_span(source: Option<&str>, expr_span: Span, field_name: &str) -> Span {
+    if let Some(src) = source
+        && let Some(slice) = slice_span(src, expr_span)
+        && slice.ends_with(field_name)
+    {
+        let start = expr_span.end.as_usize().saturating_sub(field_name.len());
+        return Span::new(
+            expr_span.file,
+            BytePos(u32::try_from(start).unwrap_or(expr_span.start.0)),
+            expr_span.end,
+        );
+    }
+    expr_span
+}
+
+/// Computes the exact source span of a field label inside `label: val` or `label:`.
+#[must_use]
+pub(crate) fn arg_label_span(source: Option<&str>, arg_span: Span, label_name: &str) -> Span {
+    if let Some(src) = source
+        && let Some(slice) = slice_span(src, arg_span)
+        && slice.starts_with(label_name)
+    {
+        let end = arg_span.start.as_usize().saturating_add(label_name.len());
+        return Span::new(
+            arg_span.file,
+            arg_span.start,
+            BytePos(u32::try_from(end).unwrap_or(arg_span.end.0)),
+        );
+    }
+    arg_span
+}
+
+/// Computes the exact source span of a missing path segment inside `a.b = val`.
+#[must_use]
+pub(crate) fn with_path_segment_span(
+    source: Option<&str>,
+    update_span: Span,
+    seg_name: &str,
+) -> Span {
+    if let Some(src) = source
+        && let Some(slice) = slice_span(src, update_span)
+        && let Some(eq_pos) = slice.find('=')
+        && let Some(rel) = slice[..eq_pos].find(seg_name)
+    {
+        let start = update_span.start.as_usize().saturating_add(rel);
+        let end = start.saturating_add(seg_name.len());
+        return Span::new(
+            update_span.file,
+            BytePos(u32::try_from(start).unwrap_or(update_span.start.0)),
+            BytePos(u32::try_from(end).unwrap_or(update_span.end.0)),
+        );
+    }
+    update_span
+}
+
+/// Synthesizes verified named-argument labeling repairs for positional struct constructor calls.
+pub(crate) fn synthesize_positional_ctor_repairs(
+    interner: &Interner,
+    source: Option<&str>,
+    sname: &str,
+    field_names: &[SymId],
+    arg_labels: &[(Option<SymId>, Span)],
+    span: Span,
+) -> Vec<RepairOption> {
+    let mut repairs = Vec::new();
+    if arg_labels.len() <= field_names.len() {
+        let mut edits = Vec::new();
+        for (idx, &(lbl, arg_span)) in arg_labels.iter().enumerate() {
+            if lbl.is_none()
+                && let Some(&field_sym) = field_names.get(idx)
+                && let Some(fname) = interner.resolve(field_sym)
+            {
+                edits.push(TextEdit {
+                    span: Span::new(arg_span.file, arg_span.start, arg_span.start),
+                    replacement: format!("{fname}: "),
+                });
+            }
+        }
+        if !edits.is_empty() {
+            let opt = RepairOption::multi(
+                format!("label arguments by field name in `{sname}(...)`"),
+                edits,
+            );
+            push_verified(&mut repairs, opt, source, span);
+        }
+    }
+    repairs
 }
 
 #[cfg(test)]

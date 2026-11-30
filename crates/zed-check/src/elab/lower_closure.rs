@@ -221,6 +221,27 @@ fn visit_compound_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
                 scratch.work.push(CapWork::Expr(it));
             }
         }
+        Expr::Record(fields) => {
+            for f in fields.iter().rev() {
+                if let Some(v) = f.value {
+                    scratch.work.push(CapWork::Expr(v));
+                } else {
+                    scratch.work.push(CapWork::PunArg(f.name));
+                }
+            }
+        }
+        Expr::With { base, updates } => {
+            for u in updates.iter().rev() {
+                scratch.work.push(CapWork::Expr(u.value));
+            }
+            scratch.work.push(CapWork::Expr(*base));
+        }
+        _ => visit_control_expr(eid, expr, scratch),
+    }
+}
+
+fn visit_control_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
+    match expr {
         Expr::Block { stmts, tail } => {
             scratch.work.push(CapWork::PopBoundScope);
             if let Some(t) = tail {

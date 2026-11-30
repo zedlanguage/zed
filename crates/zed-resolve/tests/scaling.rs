@@ -11,7 +11,12 @@ use zed_benchkit::{
     BenchError, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
 };
 use zed_intern::StringInterner;
-use zed_resolve::{ImportSpec, ImportTarget, PreludeConfig, UnitGraph, resolve_unit};
+use zed_resolve::{
+    ByteEntryKind, GrantPolicy, ImportSpec, ImportTarget, PackageByteEntry, PinFile, PinKind,
+    PreludeConfig, UnitGrantInput, UnitGraph, WorkspaceUnitInput, canonical_import_cycles,
+    check_package_grants, compute_unit_export_address, hash_package_byte_entries, parse_manifest,
+    resolve_unit, resolve_workspace,
+};
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{AstArena, BinOp, BindTarget, Decl, Expr, Param, Stmt};
 use zed_syntax::parse_module;
@@ -277,11 +282,195 @@ fn bench_multi_unit_import_graph_topo_and_cycle() -> Result<(), BenchError> {
     Ok(())
 }
 
+fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_r2_cycles_and_grants",
+        128,
+        3,
+        |n| {
+            let mut interner = StringInterner::new();
+            let prelude = PreludeConfig::standard(&mut interner);
+            let mut graph = UnitGraph::new();
+            let mut parsed_units = Vec::with_capacity(n);
+            let mut paths = Vec::with_capacity(n);
+            let mut ids = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let name = format!("u{i:04}");
+                let sym = interner.intern(&name);
+                let uid = graph.add_unit(vec![sym]);
+                let src = if i == 0 {
+                    "leaf() -> int = now();\n".to_owned()
+                } else {
+                    let prev = format!("u{:04}", i - 1);
+                    let fn_name = if i + 1 == n { "main" } else { "step" };
+                    let call_target = if i == 1 { "leaf" } else { "step" };
+                    format!("import {prev};\n{fn_name}() -> int = {prev}.{call_target}();\n")
+                };
+                let parsed = parse_module(FileId(i as u32), &src, &mut interner);
+                assert!(parsed.errors.is_empty());
+                ids.push(uid);
+                paths.push(vec![name]);
+                parsed_units.push(parsed);
+            }
+            let inputs: Vec<WorkspaceUnitInput<'_>> = ids
+                .iter()
+                .zip(parsed_units.iter())
+                .map(|(&unit, p)| WorkspaceUnitInput {
+                    unit,
+                    arena: &p.arena,
+                    top_decls: &p.top_decls,
+                })
+                .collect();
+            let resolved = resolve_workspace(&mut graph, &inputs, &interner, &prelude);
+            let manifest =
+                parse_manifest(FileId(0), "grants = \"u0000: clock;\";\n").unwrap_or_default();
+            (
+                interner,
+                graph,
+                ids,
+                paths,
+                parsed_units,
+                resolved,
+                manifest,
+            )
+        },
+        |(interner, graph, ids, paths, parsed_units, resolved, manifest)| {
+            let cyc = canonical_import_cycles(graph, interner);
+            assert!(cyc.is_empty());
+            let grant_inputs: Vec<UnitGrantInput<'_>> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &unit)| UnitGrantInput {
+                    unit,
+                    path: &paths[i],
+                    arena: &parsed_units[i].arena,
+                    top_decls: &parsed_units[i].top_decls,
+                    package_id: u32::from(i == 0),
+                    own_manifest: None,
+                    is_dependency: i == 0,
+                    is_prelude: false,
+                })
+                .collect();
+            let entry = ids.last().copied().unwrap_or(zed_resolve::UnitId(0));
+            let violations = check_package_grants(
+                entry,
+                Some(manifest),
+                GrantPolicy::AllNonPrelude,
+                graph,
+                resolved,
+                &grant_inputs,
+                interner,
+            );
+            assert!(violations.is_empty());
+            black_box((cyc, violations));
+        },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
+fn bench_r2_pin_file_parse_and_serialize() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_r2_pin_file_roundtrip",
+        512,
+        3,
+        |n| {
+            let mut pf = PinFile::new();
+            pf.upsert_many((0..n).map(|i| {
+                let key = format!("pkg.u{i:05}");
+                let digest = zed_hash::Hasher::hash_str(zed_hash::Domain::Module, &key);
+                (PinKind::Unit, key, digest)
+            }));
+            pf.format_canonical()
+        },
+        |text| {
+            let parsed = PinFile::parse(FileId(0), text).unwrap_or_default();
+            assert!(!parsed.entries.is_empty());
+            let canon = parsed.format_canonical();
+            black_box((parsed.entries.len(), canon));
+        },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
+fn bench_r2_pin_batch_upsert_and_index() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_r2_pin_batch_upsert_and_index",
+        512,
+        3,
+        |n| {
+            let updates: Vec<(PinKind, String, zed_hash::Digest)> = (0..n)
+                .map(|i| {
+                    let key = format!("pkg.u{:05}", n - 1 - i);
+                    let digest = zed_hash::Hasher::hash_str(zed_hash::Domain::Module, &key);
+                    (PinKind::Unit, key, digest)
+                })
+                .collect();
+            updates
+        },
+        |updates| {
+            let mut pf = PinFile::new();
+            pf.upsert_many(
+                updates
+                    .iter()
+                    .map(|(k, key, d)| (k.clone(), key.clone(), *d)),
+            );
+            let idx = pf.index();
+            let hits = updates
+                .iter()
+                .filter(|(k, key, _)| idx.contains(k, key))
+                .count();
+            assert_eq!(hits, updates.len());
+            black_box((pf.entries.len(), hits));
+        },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
+fn bench_r2_export_and_byte_tree_hash() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_r2_export_and_byte_hash",
+        256,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 48);
+            let mut entries = Vec::with_capacity(n);
+            for i in 0..n {
+                let _ = writeln!(src, "fn_{i:04}(x: int) -> int = x + {i};");
+                entries.push(PackageByteEntry {
+                    rel_path: format!("dir/file_{i:04}.zed"),
+                    kind: ByteEntryKind::File,
+                    content: format!("v = {i};\n").into_bytes(),
+                });
+            }
+            let mut interner = StringInterner::new();
+            let parsed = parse_module(FileId(0), &src, &mut interner);
+            assert!(parsed.errors.is_empty());
+            (interner, parsed, entries)
+        },
+        |(interner, parsed, entries)| {
+            let exp_digest =
+                compute_unit_export_address(&parsed.arena, &parsed.top_decls, interner);
+            let byte_digest = hash_package_byte_entries(entries);
+            black_box((exp_digest, byte_digest));
+        },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
 #[test]
 fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_large_single_unit_resolution()?;
     bench_deep_lexical_nesting_and_shadowing()?;
     bench_overload_and_ufcs_resolution()?;
     bench_multi_unit_import_graph_topo_and_cycle()?;
+    bench_r2_canonical_cycles_and_grants()?;
+    bench_r2_pin_file_parse_and_serialize()?;
+    bench_r2_pin_batch_upsert_and_index()?;
+    bench_r2_export_and_byte_tree_hash()?;
     Ok(())
 }

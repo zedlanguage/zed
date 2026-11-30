@@ -124,8 +124,10 @@ pub fn apply_else_arm_pat(
             let mut matched_any = false;
             let present_tags = atom_tags(&env.arena, remaining_atoms);
             for &tag in &tags {
-                let tag_present =
-                    present_tags.contains(&tag) || remaining_atoms == env.arena.any_atom;
+                let tag_ty = env.arena.atom(tag);
+                let tag_present = present_tags.contains(&tag)
+                    || remaining_atoms == env.arena.any_atom
+                    || is_subtype(&env.arena, tag_ty, remaining_atoms).unwrap_or(false);
                 if tag_present {
                     matched_any = true;
                 }

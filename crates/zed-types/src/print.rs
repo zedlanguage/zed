@@ -13,11 +13,12 @@ use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::Carrier;
-use crate::float_domain::{FloatDomain, FloatKind};
+use crate::float_domain::FloatDomain;
 use crate::int_set::cmp_int_domain;
 use crate::print_doc::{
-    PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_NOT, PREC_UNION, format_float_domain,
-    format_int_domain,
+    PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_NOT, PREC_UNION, finish_record_doc,
+    format_float_domain, format_int_domain, node_sort_rank, sorted_record_fields_for_print,
+    wrap_if,
 };
 pub use crate::print_doc::{TyDoc, TypeDiffDoc};
 use crate::subtype::is_subtype;
@@ -82,6 +83,10 @@ enum BuildStep {
     Enter(TypeId),
     FinishAtomPayload(SymId),
     FinishTuple(usize),
+    FinishRecord {
+        names: Vec<SymId>,
+        open: bool,
+    },
     FinishFn {
         param_count: usize,
         single_tuple: bool,
@@ -105,6 +110,9 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
             BuildStep::Enter(id) => enter_node(arena, interner, id, &mut work, &mut out),
             BuildStep::FinishAtomPayload(tag) => finish_atom_payload(interner, tag, &mut out),
             BuildStep::FinishTuple(n) => finish_tuple(n, &mut out),
+            BuildStep::FinishRecord { names, open } => {
+                finish_record_doc(interner, &names, open, &mut out);
+            }
             BuildStep::FinishFn {
                 param_count,
                 single_tuple,
@@ -284,6 +292,22 @@ fn enter_compound_node(
                 work.push(BuildStep::Enter(child));
             }
         }
+        TypeNode::Record(rec) if rec.fields.is_empty() => {
+            out.push((
+                TyDoc::Text(if rec.open { "{..}" } else { "{}" }.to_owned()),
+                PREC_ATOM,
+            ));
+        }
+        TypeNode::Record(rec) => {
+            let sorted = sorted_record_fields_for_print(rec, interner);
+            work.push(BuildStep::FinishRecord {
+                names: sorted.iter().map(|f| f.name).collect(),
+                open: rec.open,
+            });
+            for f in sorted.into_iter().rev() {
+                work.push(BuildStep::Enter(f.ty));
+            }
+        }
         TypeNode::Fn { params, ret } => {
             let single_tuple =
                 params.len() == 1 && matches!(arena.get(params[0]), Some(TypeNode::Tuple(_)));
@@ -296,6 +320,17 @@ fn enter_compound_node(
                 work.push(BuildStep::Enter(p));
             }
         }
+        _ => enter_container_or_bool_node(arena, id, node, work),
+    }
+}
+
+fn enter_container_or_bool_node(
+    arena: &TypeArena,
+    id: TypeId,
+    node: &TypeNode,
+    work: &mut Vec<BuildStep>,
+) {
+    match node {
         TypeNode::Array(elem) => {
             work.push(BuildStep::FinishArray);
             work.push(BuildStep::Enter(*elem));
@@ -374,7 +409,7 @@ fn make_sort_key<'a>(
             SortKey::Text(rendered)
         }
     };
-    (rank.min(24), key)
+    (rank.min(25), key)
 }
 
 fn doc_text<'a>(doc: &'a TyDoc, rendered: &'a Option<String>) -> &'a str {
@@ -410,7 +445,7 @@ fn finish_assoc_op(
     out: &mut Vec<(TyDoc, u8)>,
 ) {
     let start = out.len().saturating_sub(ids.len());
-    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 25] = std::array::from_fn(|_| Vec::new());
+    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 26] = std::array::from_fn(|_| Vec::new());
     for (&id, (doc, prec)) in ids.iter().zip(out.drain(start..)) {
         let need_paren = prec < op_prec || prec == PREC_DIFF;
         let wrapped = wrap_if(doc, need_paren);
@@ -433,46 +468,4 @@ fn finish_assoc_op(
         },
         op_prec,
     ));
-}
-
-fn node_sort_rank(arena: &TypeArena, id: TypeId) -> u8 {
-    let Some(node) = arena.get(id) else {
-        return 255;
-    };
-    match node {
-        TypeNode::Never => 0,
-        TypeNode::Unit => 1,
-        TypeNode::Bool | TypeNode::BoolLit(_) => 2,
-        TypeNode::Int(_) => 3,
-        TypeNode::Rat => 4,
-        TypeNode::Float(fd) => match fd.kind() {
-            FloatKind::F16 => 5,
-            FloatKind::Bf16 => 6,
-            FloatKind::F32 => 7,
-            FloatKind::F64 => 8,
-        },
-        TypeNode::Utf8String => 9,
-        TypeNode::Bytes => 10,
-        TypeNode::Tuple(_) => 11,
-        TypeNode::Array(_) => 12,
-        TypeNode::Set(_) => 13,
-        TypeNode::Morphism { .. } => 14,
-        TypeNode::Fn { .. } => 15,
-        TypeNode::Inter(_) => 16,
-        TypeNode::Diff(_, _) => 17,
-        TypeNode::Neg(_) => 18,
-        TypeNode::Union(_) => 19,
-        TypeNode::Atom(_) => 20,
-        TypeNode::AtomPayload { .. } => 21,
-        TypeNode::AnyAtom => 22,
-        TypeNode::Any => 23,
-    }
-}
-
-fn wrap_if(doc: TyDoc, parens: bool) -> TyDoc {
-    if parens {
-        TyDoc::Paren(Box::new(doc))
-    } else {
-        doc
-    }
 }

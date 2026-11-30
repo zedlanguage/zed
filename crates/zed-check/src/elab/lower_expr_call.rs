@@ -11,6 +11,7 @@ use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, ParamSpec, PrimOp, RegionKind, ValueId, ZirType,
 };
 
+use crate::elab::lower_expr_record::enter_struct_ctor;
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
@@ -73,6 +74,9 @@ pub(crate) fn enter_selected_call(
             name: SymId(0),
             span,
         })?;
+    if ctx.typed.struct_info(def_id).is_some() {
+        return enter_struct_ctor(ctx, call_id, def_id, args, ret_fact, span, work);
+    }
     if let Some(meta) = ctx.func_meta.get(&def_id) {
         let fid = meta.func_id;
         let ordered = match_call_args(&meta.ast_params, meta.is_method, receiver, args);

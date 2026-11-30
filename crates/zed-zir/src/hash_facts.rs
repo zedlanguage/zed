@@ -110,6 +110,21 @@ pub(crate) fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
                     stack.push(alt);
                 }
             }
+            ZirType::Record(fields) => {
+                h.write_tag(15);
+                h.write_u64(fields.len() as u64);
+                let mut ordered: Vec<(&str, &ZirType)> = fields
+                    .iter()
+                    .map(|(name, fty)| (interner.resolve_or_empty(*name), fty))
+                    .collect();
+                ordered.sort_by(|a, b| a.0.cmp(b.0));
+                for (name_str, _) in &ordered {
+                    h.write_str(name_str);
+                }
+                for (_, fty) in ordered.into_iter().rev() {
+                    stack.push(fty);
+                }
+            }
         }
     }
 }
@@ -445,5 +460,13 @@ fn hash_prim_op(h: &mut Hasher, op: PrimOp, interner: &Interner) {
         PrimOp::AtomIs(sym) => {
             h.write_variant(33, |h| h.write_str(interner.resolve_or_empty(sym)));
         }
+        PrimOp::RecordMake => h.write_tag(34),
+        PrimOp::RecordGet(sym) => {
+            h.write_variant(35, |h| h.write_str(interner.resolve_or_empty(sym)));
+        }
+        PrimOp::RecordWith(sym) => {
+            h.write_variant(36, |h| h.write_str(interner.resolve_or_empty(sym)));
+        }
+        PrimOp::IsAnyAtom => h.write_tag(37),
     }
 }

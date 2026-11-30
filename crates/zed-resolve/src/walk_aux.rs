@@ -315,6 +315,15 @@ impl WalkCtx<'_> {
         if let Some(unit_id) = self.env.lookup_unit_alias(name) {
             return Resolution::UnitQual(unit_id);
         }
+        if let Some(ty_def) = self.env.lookup_type(name)
+            && self
+                .env
+                .defs
+                .get(ty_def)
+                .is_some_and(|info| matches!(info.kind, DefKind::Struct))
+        {
+            return Resolution::Single(ty_def);
+        }
         let suggestions = self
             .env
             .suggest_value_typos(self.interner, name, MAX_TYPO_SUGGESTIONS);
@@ -353,19 +362,30 @@ impl WalkCtx<'_> {
                 });
                 Resolution::Error
             }
-            PublicLookup::Missing => {
-                let query = self.interner.resolve_or_empty(member);
-                let suggestions =
-                    info.exports
-                        .suggest_public(self.interner, query, MAX_TYPO_SUGGESTIONS);
-                self.errors.push(ResolveError::UnknownImportItem {
-                    unit: info.name,
-                    item: member,
-                    span,
-                    suggestions,
-                });
-                Resolution::Error
-            }
+            PublicLookup::Missing => match info.exports.lookup_public_type(member) {
+                PublicLookup::Found(ty_def) => Resolution::Single(ty_def),
+                PublicLookup::Private => {
+                    self.errors.push(ResolveError::PrivateItem {
+                        name: member,
+                        unit: info.name,
+                        span,
+                    });
+                    Resolution::Error
+                }
+                PublicLookup::Missing => {
+                    let query = self.interner.resolve_or_empty(member);
+                    let suggestions =
+                        info.exports
+                            .suggest_public(self.interner, query, MAX_TYPO_SUGGESTIONS);
+                    self.errors.push(ResolveError::UnknownImportItem {
+                        unit: info.name,
+                        item: member,
+                        span,
+                        suggestions,
+                    });
+                    Resolution::Error
+                }
+            },
         }
     }
 

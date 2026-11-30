@@ -16,7 +16,12 @@ use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 use crate::infer_ctrl::bind_targets_to_type;
-use crate::ty_lower::{lower_builtin_type_name, lower_type};
+use crate::record::{
+    check_struct_defaults, lower_all_structs, register_struct_decl, resolve_named_receiver_ty,
+};
+use crate::ty_lower::lower_type;
+use crate::ufcs::index_ufcs_candidates;
+use crate::ufcs_coherence::check_unit_overload_coherence;
 
 /// Checks a complete parsed and resolved compilation unit, returning an
 /// immutable [`TypedUnit`] containing the interned `TypeArena`, per-expression
@@ -39,27 +44,19 @@ pub fn check_unit(
     };
 
     for &decl_id in top_decls {
-        register_type_aliases(&mut env, &inputs, decl_id);
+        register_struct_decl(&mut env, &inputs, decl_id);
     }
+    lower_all_structs(&mut env, &inputs, top_decls);
     for &decl_id in top_decls {
         collect_decl_signature(&mut env, &inputs, decl_id);
     }
+    index_ufcs_candidates(&mut env);
     for &decl_id in top_decls {
         check_top_decl(&mut env, &inputs, decl_id);
     }
+    check_unit_overload_coherence(&mut env, &inputs);
 
     env.into_typed_unit()
-}
-
-fn register_type_aliases(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
-    while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
-        decl_id = *decl;
-    }
-    if let Some(Decl::TypeAlias { ty, .. }) = inputs.ast.decl(decl_id)
-        && let Some(def_id) = inputs.resolved.decl_def(decl_id)
-    {
-        env.type_aliases.insert(def_id, *ty);
-    }
 }
 
 fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
@@ -100,7 +97,7 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
             ..
         } => {
             if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                let recv_ty = resolve_receiver_ty(env, inputs, *receiver);
+                let recv_ty = resolve_named_receiver_ty(env, inputs, *receiver);
                 let mut param_sigs = Vec::with_capacity(params.len() + 1);
                 param_sigs.push(ParamSig {
                     name: *receiver,
@@ -166,14 +163,6 @@ fn insert_fn_sig(
     }
 }
 
-fn resolve_receiver_ty(env: &mut TypeEnv, inputs: &CheckInputs<'_>, receiver: SymId) -> TypeId {
-    inputs
-        .interner
-        .resolve(receiver)
-        .and_then(|s| lower_builtin_type_name(&mut env.arena, s))
-        .unwrap_or(env.arena.any)
-}
-
 struct CallableDecl<'a> {
     decl_id: DeclId,
     params: &'a [Param],
@@ -226,7 +215,7 @@ fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: Decl
             tests,
             ..
         } => {
-            let recv_ty = resolve_receiver_ty(env, inputs, *receiver);
+            let recv_ty = resolve_named_receiver_ty(env, inputs, *receiver);
             let cd = CallableDecl {
                 decl_id,
                 params,
@@ -245,6 +234,7 @@ fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: Decl
         Decl::Expr(e) | Decl::Push { value: e, .. } => {
             let _ = check_expr_iter(env, inputs, *e, CheckMode::Synth, FnContext::default());
         }
+        Decl::Struct { .. } => check_struct_defaults(env, inputs, decl_id),
         Decl::TypeAlias { ty, .. } => {
             if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
                 let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);

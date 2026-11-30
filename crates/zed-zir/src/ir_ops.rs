@@ -127,6 +127,14 @@ pub enum PrimOp {
     AtomPayload,
     /// Tests whether a value carries atom `#sym`.
     AtomIs(SymId),
+    /// Tests whether a value is any bare or payload-carrying atom (`#_`).
+    IsAnyAtom,
+    /// Structural record construction from alternating `(Const(Atom(field)), value)` pairs.
+    RecordMake,
+    /// Structural record field projection `(record) -> field_value`.
+    RecordGet(SymId),
+    /// Functional structural record update `(record, new_value) -> updated_record`.
+    RecordWith(SymId),
 }
 
 impl PrimOp {
@@ -142,7 +150,9 @@ impl PrimOp {
             | Self::ArrayLen
             | Self::AtomTag
             | Self::AtomPayload
-            | Self::AtomIs(_) => PrimArity::Exact(1),
+            | Self::AtomIs(_)
+            | Self::IsAnyAtom
+            | Self::RecordGet(_) => PrimArity::Exact(1),
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -163,9 +173,10 @@ impl PrimOp {
             | Self::BitXor
             | Self::Shl
             | Self::Shr
-            | Self::ArrayGet => PrimArity::Exact(2),
+            | Self::ArrayGet
+            | Self::RecordWith(_) => PrimArity::Exact(2),
             Self::ArraySlice => PrimArity::Exact(3),
-            Self::TupleMake | Self::ArrayMake => PrimArity::AtLeast(0),
+            Self::TupleMake | Self::ArrayMake | Self::RecordMake => PrimArity::AtLeast(0),
             Self::AtomWrap(_) => PrimArity::AtLeast(1),
         }
     }

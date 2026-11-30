@@ -229,6 +229,7 @@ fn build_literals_and_prims_module(interner: &mut Interner) -> Result<ZirModule,
         PrimOp::AtomTag,
         PrimOp::AtomPayload,
         PrimOp::AtomIs(a_div),
+        PrimOp::IsAnyAtom,
     ] {
         let _ = b.emit_prim(r0, op, &[i0], EdgeFact::unknown(), syn)?;
     }

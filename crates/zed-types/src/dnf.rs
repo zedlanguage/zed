@@ -44,8 +44,8 @@ pub struct Dnf {
     pub sets: CompoundDnf,
     /// Morphism/Map carrier factored DNF.
     pub maps: CompoundDnf,
-    /// Struct carrier membership (reserved for structural records).
-    pub structs: bool,
+    /// Structural record / struct carrier factored DNF.
+    pub structs: CompoundDnf,
 }
 
 impl Dnf {
@@ -69,7 +69,7 @@ impl Dnf {
             arrays: CompoundDnf::Empty,
             sets: CompoundDnf::Empty,
             maps: CompoundDnf::Empty,
-            structs: false,
+            structs: CompoundDnf::Empty,
         }
     }
 
@@ -93,7 +93,7 @@ impl Dnf {
             arrays: CompoundDnf::UniverseMinus(Vec::new()),
             sets: CompoundDnf::UniverseMinus(Vec::new()),
             maps: CompoundDnf::UniverseMinus(Vec::new()),
-            structs: true,
+            structs: CompoundDnf::UniverseMinus(Vec::new()),
         }
     }
 
@@ -116,7 +116,7 @@ impl Dnf {
             arrays: self.arrays.neg(Carrier::Array)?,
             sets: self.sets.neg(Carrier::Set)?,
             maps: self.maps.neg(Carrier::Map)?,
-            structs: !self.structs,
+            structs: self.structs.neg(Carrier::Struct)?,
         })
     }
 
@@ -145,7 +145,7 @@ impl Dnf {
             acc.arrays = acc.arrays.union(item.arrays);
             acc.sets = acc.sets.union(item.sets);
             acc.maps = acc.maps.union(item.maps);
-            acc.structs |= item.structs;
+            acc.structs = acc.structs.union(item.structs);
         }
         acc.int = IntSet::union_many(int_items);
         acc.f16.finish_merge();
@@ -180,7 +180,7 @@ impl Dnf {
             arrays: self.arrays.inter(other.arrays, Carrier::Array)?,
             sets: self.sets.inter(other.sets, Carrier::Set)?,
             maps: self.maps.inter(other.maps, Carrier::Map)?,
-            structs: self.structs && other.structs,
+            structs: self.structs.inter(other.structs, Carrier::Struct)?,
         })
     }
 
@@ -204,7 +204,7 @@ impl Dnf {
             (!self.arrays.is_empty(), Carrier::Array),
             (!self.sets.is_empty(), Carrier::Set),
             (!self.maps.is_empty(), Carrier::Map),
-            (self.structs, Carrier::Struct),
+            (!self.structs.is_empty(), Carrier::Struct),
         ];
         flags.into_iter().fold(CarrierMask::EMPTY, |acc, (on, c)| {
             if on { acc.union(c.mask()) } else { acc }
@@ -410,6 +410,10 @@ fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Dnf {
             dnf.atoms = AtomSet::payload_tag(arena, *tag, *payload);
         }
         TypeNode::Tuple(_) => dnf.tuples = CompoundDnf::single(id),
+        TypeNode::Record(rec) if rec.is_any_struct() => {
+            dnf.structs = CompoundDnf::UniverseMinus(Vec::new());
+        }
+        TypeNode::Record(_) => dnf.structs = CompoundDnf::single(id),
         TypeNode::Fn { .. } => dnf.fns = CompoundDnf::single(id),
         TypeNode::Array(_) => dnf.arrays = CompoundDnf::single(id),
         TypeNode::Set(_) => dnf.sets = CompoundDnf::single(id),

@@ -24,6 +24,7 @@ use crate::arena_repr::{classify_type_repr, compute_carriers, compute_full_carri
 use crate::carrier::{CarrierMask, ValueRepr};
 use crate::error::TypeRefusal;
 use crate::float_domain::{FloatDomain, FloatKind};
+use crate::record::RecordType;
 
 /// Compact `Copy` handle for an interned type inside [`TypeArena`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +92,8 @@ pub enum TypeNode {
     },
     /// Fixed-length tuple `(T0, T1, ...)`.
     Tuple(Box<[TypeId]>),
+    /// Structural record / struct `{ f1: T1, ... }` (open or closed).
+    Record(RecordType),
     /// First-class function type `(P0, ...) -> R`.
     Fn {
         /// Parameter types (contravariant).
@@ -158,6 +161,8 @@ pub struct TypeArena {
     pub bytes_ty: TypeId,
     /// Pre-interned universal atom `#_` handle.
     pub any_atom: TypeId,
+    /// Pre-interned universal structural record `{..}` handle.
+    pub any_struct: TypeId,
 }
 
 impl Default for TypeArena {
@@ -190,6 +195,7 @@ impl TypeArena {
             str_ty: TypeId(0),
             bytes_ty: TypeId(0),
             any_atom: TypeId(0),
+            any_struct: TypeId(0),
         };
         arena.never = arena.intern_raw(TypeNode::Never);
         arena.any = arena.intern_raw(TypeNode::Any);
@@ -206,6 +212,10 @@ impl TypeArena {
         arena.str_ty = arena.intern_raw(TypeNode::Utf8String);
         arena.bytes_ty = arena.intern_raw(TypeNode::Bytes);
         arena.any_atom = arena.intern_raw(TypeNode::AnyAtom);
+        arena.any_struct = arena.intern_raw(TypeNode::Record(RecordType {
+            fields: Box::new([]),
+            open: true,
+        }));
         arena
     }
 
@@ -252,6 +262,9 @@ impl TypeArena {
             TypeNode::AtomPayload { payload, .. } if payload == self.never => Ok(self.never),
             TypeNode::Tuple(ref elems) if elems.is_empty() => Ok(self.unit),
             TypeNode::Tuple(ref elems) if elems.contains(&self.never) => Ok(self.never),
+            TypeNode::Record(ref rec) if rec.fields.iter().any(|f| f.ty == self.never) => {
+                Ok(self.never)
+            }
             TypeNode::Neg(inner) => Ok(self.neg(inner)),
             other => self.try_intern_raw(other),
         }

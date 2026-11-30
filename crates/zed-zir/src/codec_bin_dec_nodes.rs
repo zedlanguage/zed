@@ -170,6 +170,10 @@ fn read_prim_op(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<PrimOp, CodecEr
         31 => Ok(PrimOp::AtomTag),
         32 => Ok(PrimOp::AtomPayload),
         33 => Ok(PrimOp::AtomIs(r.read_sym(syms)?)),
+        34 => Ok(PrimOp::RecordMake),
+        35 => Ok(PrimOp::RecordGet(r.read_sym(syms)?)),
+        36 => Ok(PrimOp::RecordWith(r.read_sym(syms)?)),
+        37 => Ok(PrimOp::IsAnyAtom),
         tag => Err(CodecError::UnknownTag {
             offset,
             what: "prim_op",
@@ -200,21 +204,9 @@ pub(crate) fn read_regions(
                 });
             }
         };
-        let p_len = r.read_count(4)?;
-        let mut params = Vec::with_capacity(p_len);
-        for _ in 0..p_len {
-            params.push(ValueId(r.read_u32()?));
-        }
-        let n_len = r.read_count(4)?;
-        let mut nodes = Vec::with_capacity(n_len);
-        for _ in 0..n_len {
-            nodes.push(NodeId(r.read_u32()?));
-        }
-        let r_len = r.read_count(4)?;
-        let mut results = Vec::with_capacity(r_len);
-        for _ in 0..r_len {
-            results.push(ValueId(r.read_u32()?));
-        }
+        let params = read_u32_list(r)?.into_iter().map(ValueId).collect();
+        let nodes = read_u32_list(r)?.into_iter().map(NodeId).collect();
+        let results = read_u32_list(r)?.into_iter().map(ValueId).collect();
         module.regions.push(Region {
             kind,
             params,
@@ -223,6 +215,15 @@ pub(crate) fn read_regions(
         });
     }
     Ok(())
+}
+
+fn read_u32_list(r: &mut BinReader<'_>) -> Result<Vec<u32>, CodecError> {
+    let len = r.read_count(4)?;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(r.read_u32()?);
+    }
+    Ok(out)
 }
 
 pub(crate) fn read_funcs(

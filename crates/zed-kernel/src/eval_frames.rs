@@ -173,6 +173,7 @@ pub(crate) enum SeqKind {
     KeyPath,
     Atom(SymId),
     Record(Vec<SymId>),
+    RecordWith(Vec<SymId>),
     Prim(Prim),
     App(Value),
 }
@@ -187,7 +188,9 @@ pub(crate) fn start_seq(
             SeqKind::Tuple => Ok(StepTarget::Apply(Value::Tuple(Vec::new()))),
             SeqKind::KeyPath => Ok(StepTarget::Apply(Value::KeyPath(Vec::new()))),
             SeqKind::Atom(name) => Ok(StepTarget::Apply(Value::atom(name))),
-            SeqKind::Record(_) => Ok(StepTarget::Apply(Value::Record(BTreeMap::new()))),
+            SeqKind::Record(_) | SeqKind::RecordWith(_) => {
+                Ok(StepTarget::Apply(Value::Record(BTreeMap::new())))
+            }
             SeqKind::Prim(prim) => Err(KernelError::TypeMismatch { prim }),
             SeqKind::App(_) => Err(KernelError::NotCallable),
         };

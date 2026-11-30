@@ -26,6 +26,18 @@ pub const E_ARITY_MISMATCH: &str = "E_ARITY_MISMATCH";
 pub const E_NO_MATCHING_OVERLOAD: &str = "E_NO_MATCHING_OVERLOAD";
 /// Stable diagnostic code: multiple equally specific overloads match call arguments.
 pub const E_AMBIGUOUS_CALL: &str = "E_AMBIGUOUS_CALL";
+/// Stable diagnostic code: two incomparable overloads overlap with no disambiguating specialization.
+pub const E_OVERLOAD_OVERLAP: &str = "E_OVERLOAD_OVERLAP";
+/// Stable diagnostic code: unknown or missing field on a structural record or struct.
+pub const E_UNKNOWN_FIELD: &str = "E_UNKNOWN_FIELD";
+/// Stable diagnostic code: duplicate field name or conflicting path in a struct, record, or `with`.
+pub const E_DUPLICATE_FIELD: &str = "E_DUPLICATE_FIELD";
+/// Stable diagnostic code: missing required field in a struct constructor call.
+pub const E_MISSING_FIELD: &str = "E_MISSING_FIELD";
+/// Stable diagnostic code: positional argument passed to a named-only struct constructor.
+pub const E_POSITIONAL_CTOR: &str = "E_POSITIONAL_CTOR";
+/// Stable diagnostic code: unparenthesized arithmetic/prefix operand adjacent to an infix `~op~` call.
+pub const E_INFIX_PRECEDENCE: &str = "E_INFIX_PRECEDENCE";
 /// Stable diagnostic code: operator applied to incompatible operand types.
 pub const E_INVALID_OPERATOR: &str = "E_INVALID_OPERATOR";
 /// Stable diagnostic code: `@ensure` / `@invariant` / `@checked` predicate is not `bool`.
@@ -189,13 +201,26 @@ pub fn no_matching_overload_diag(
     doc
 }
 
-/// Builds an ambiguous-call diagnostic listing every equally specific matching candidate.
+/// Builds an ambiguous-call diagnostic listing every equally specific matching
+/// candidate with optional verified surface repairs.
 #[must_use]
 pub fn ambiguous_call_diag(
     span: Span,
     callee_name: &str,
     arg_summary: &str,
     matches: Vec<(Span, String)>,
+) -> DiagDoc {
+    ambiguous_call_diag_with_repairs(span, callee_name, arg_summary, matches, Vec::new())
+}
+
+/// Builds an ambiguous-call diagnostic with verified closed repair options.
+#[must_use]
+pub fn ambiguous_call_diag_with_repairs(
+    span: Span,
+    callee_name: &str,
+    arg_summary: &str,
+    matches: Vec<(Span, String)>,
+    repairs: Vec<RepairOption>,
 ) -> DiagDoc {
     let headline = format!("ambiguous call to `{callee_name}({arg_summary})`");
     let mut doc = DiagDoc::error(E_AMBIGUOUS_CALL, span, headline);
@@ -205,6 +230,7 @@ pub fn ambiguous_call_diag(
             format!("candidate `{sig}` matches"),
         ));
     }
+    doc.repairs = repairs;
     doc
 }
 
