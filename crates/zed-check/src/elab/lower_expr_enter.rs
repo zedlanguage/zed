@@ -15,6 +15,7 @@ use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter
 use crate::elab::lower_expr_step::{
     LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
 };
+use crate::elab::lower_remap::enter_remap_op;
 
 pub(crate) fn enter_expr(
     ctx: &mut ZirLowerer<'_>,
@@ -102,6 +103,9 @@ fn enter_op_or_coll_expr(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
+    if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
+        return enter_remap_op(ctx, eid, plan, expr, fact, span, work);
+    }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_coll_op(ctx, eid, cop, expr, fact, span, work);
     }

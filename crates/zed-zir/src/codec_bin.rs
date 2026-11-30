@@ -18,6 +18,7 @@ use crate::error::{CodecError, ZirError};
 use crate::facts::{AliasClass, CostHint, DomainSummary, EdgeFact, Purity, ZirType};
 use crate::ir::{ConstVal, NodeKind, PrimOp, ValueOrigin, ZirModule};
 use crate::keypath_codec::{collect_keypath_syms, write_keypaths};
+use crate::remap_codec::{collect_remap_syms, write_remaps};
 
 /// Four-byte binary magic prefix (`ZIR\0`).
 pub const BINARY_MAGIC: [u8; 4] = *b"ZIR\0";
@@ -28,8 +29,11 @@ pub const BINARY_VERSION: u16 = 1;
 /// Flags value indicating full ZIR with all edge facts and spans preserved.
 pub const BINARY_FLAGS_FULL: u16 = 0;
 
-/// Flags value indicating full ZIR with an appended keypath provenance section.
+/// Flags bit indicating full ZIR with an appended keypath provenance section.
 pub const BINARY_FLAGS_KEYPATHS: u16 = 0x0002;
+
+/// Flags bit indicating full ZIR with an appended remap & injectivity certificate section.
+pub const BINARY_FLAGS_REMAPS: u16 = 0x0004;
 
 /// Encodes `module` into a self-contained versioned binary byte stream.
 pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>, CodecError> {
@@ -49,16 +53,19 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     let mut syms = SymEncoder::new();
     collect_module_syms(module, &mut syms);
 
-    let flags = if module.keypaths.is_empty() {
-        BINARY_FLAGS_FULL
-    } else {
-        BINARY_FLAGS_KEYPATHS
-    };
+    let mut flags = BINARY_FLAGS_FULL;
+    if !module.keypaths.is_empty() {
+        flags |= BINARY_FLAGS_KEYPATHS;
+    }
+    if !module.remaps.is_empty() {
+        flags |= BINARY_FLAGS_REMAPS;
+    }
     let est = 64
         + module.nodes.len() * 24
         + module.values.len() * 20
         + module.consts.len() * 12
-        + module.keypaths.len() * 24;
+        + module.keypaths.len() * 24
+        + module.remaps.len() * 64;
     let mut out = Vec::with_capacity(est);
     out.extend_from_slice(&BINARY_MAGIC);
     write_u16(&mut out, BINARY_VERSION);
@@ -73,6 +80,9 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     write_funcs(&mut out, module, &syms);
     if !module.keypaths.is_empty() {
         write_keypaths(&mut out, module, &syms);
+    }
+    if !module.remaps.is_empty() {
+        write_remaps(&mut out, module, &syms);
     }
     Ok(out)
 }
@@ -146,6 +156,7 @@ fn collect_module_syms(module: &ZirModule, syms: &mut SymEncoder) {
         syms.record(func.name);
     }
     collect_keypath_syms(module, syms);
+    collect_remap_syms(module, syms);
 }
 
 fn collect_type_syms(root: &ZirType, syms: &mut SymEncoder) {

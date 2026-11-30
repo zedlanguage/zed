@@ -4,7 +4,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-pub use crate::term_prim::Prim;
+pub use crate::term_prim::{ClassesMode, Prim};
 use crate::value::Value;
 
 /// Compact `Copy` arena handle for a kernel [`Term`] inside [`TermArena`].

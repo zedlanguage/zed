@@ -174,6 +174,26 @@ pub fn check_key_lambda(
     lambda_expr: ExprId,
     key_ty: TypeId,
 ) -> KeyMapCheckResult {
+    check_key_lambda_impl(inputs, lambda_expr, key_ty, None)
+}
+
+/// Checks a surface key-map lambda using an `O(1)` pre-indexed `(SymId, Span) -> DefId` table.
+#[must_use]
+pub(crate) fn check_key_lambda_indexed(
+    inputs: LambdaCheckInputs<'_>,
+    lambda_expr: ExprId,
+    key_ty: TypeId,
+    binder_defs: &FastHashMap<(SymId, Span), DefId>,
+) -> KeyMapCheckResult {
+    check_key_lambda_impl(inputs, lambda_expr, key_ty, Some(binder_defs))
+}
+
+fn check_key_lambda_impl(
+    inputs: LambdaCheckInputs<'_>,
+    lambda_expr: ExprId,
+    key_ty: TypeId,
+    binder_defs: Option<&FastHashMap<(SymId, Span), DefId>>,
+) -> KeyMapCheckResult {
     let site_span = inputs
         .ast
         .expr_span(lambda_expr)
@@ -190,12 +210,16 @@ pub fn check_key_lambda(
     };
     let mut key_params = Vec::new();
     let mut value_param = None;
+    let lookup_def = |name: SymId, span: Span| match binder_defs {
+        Some(idx) => idx.get(&(name, span)).copied(),
+        None => find_param_def(inputs.resolved, name, span),
+    };
     if let Some(first) = params.first() {
-        let def_id = find_param_def(inputs.resolved, first.name, first.span);
+        let def_id = lookup_def(first.name, first.span);
         key_params.push((first.name, def_id, key_ty));
     }
     if let Some(second) = params.get(1) {
-        let def_id = find_param_def(inputs.resolved, second.name, second.span);
+        let def_id = lookup_def(second.name, second.span);
         value_param = Some((second.name, def_id));
     }
     let body_span = inputs.ast.expr_span(*body).unwrap_or(site_span);

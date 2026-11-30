@@ -172,7 +172,7 @@ pub(crate) fn hash_value_keypath(
     Ok(())
 }
 
-fn hash_transform(h: &mut Hasher, transform: &LineageTransform) {
+pub(crate) fn hash_transform(h: &mut Hasher, transform: &LineageTransform) {
     match transform {
         LineageTransform::Root => h.write_tag(0),
         LineageTransform::Preserve => h.write_tag(1),

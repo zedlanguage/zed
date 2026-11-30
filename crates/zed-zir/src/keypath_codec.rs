@@ -45,7 +45,7 @@ pub(crate) fn write_keypaths(out: &mut Vec<u8>, module: &ZirModule, syms: &SymEn
     }
 }
 
-fn write_transform(out: &mut Vec<u8>, transform: &LineageTransform) {
+pub(crate) fn write_transform(out: &mut Vec<u8>, transform: &LineageTransform) {
     match transform {
         LineageTransform::Root => out.push(0),
         LineageTransform::Preserve => out.push(1),
@@ -145,7 +145,7 @@ pub(crate) fn read_keypaths(
     Ok(())
 }
 
-fn read_transform(r: &mut BinReader<'_>) -> Result<LineageTransform, CodecError> {
+pub(crate) fn read_transform(r: &mut BinReader<'_>) -> Result<LineageTransform, CodecError> {
     let offset = r.pos;
     match r.read_u8()? {
         0 => Ok(LineageTransform::Root),

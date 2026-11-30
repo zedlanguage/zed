@@ -51,6 +51,7 @@ pub fn check_unit(
         collect_decl_signature(&mut env, &inputs, decl_id);
     }
     index_ufcs_candidates(&mut env);
+    crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
     for &decl_id in top_decls {
         check_top_decl(&mut env, &inputs, decl_id);
     }

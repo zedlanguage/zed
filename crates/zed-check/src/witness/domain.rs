@@ -114,11 +114,15 @@ pub(crate) fn build_coord_domains(ctx: &WitnessContext<'_>) -> (Vec<KeyDomain>, 
     let mut out = Vec::new();
     let mut all_exact = true;
     for &(_, _, ty) in &ctx.key_params {
-        if let Some(TypeNode::Tuple(elems)) = ctx.arena.get(ty)
-            && ctx.key_params.len() == 1
+        if ctx.key_params.len() == 1
+            && let Some(elems) = uniform_tuple_columns(ctx.arena, ty)
         {
-            for &elem_ty in elems {
-                let (d, ex) = lower_type_to_key_domain(ctx.arena, elem_ty);
+            for col in elems {
+                let (d, ex) = if col.len() == 1 {
+                    lower_type_to_key_domain(ctx.arena, col[0])
+                } else {
+                    (lower_union_domain(ctx.arena, &col).0, false)
+                };
                 all_exact &= ex;
                 out.push(d);
             }
@@ -129,6 +133,32 @@ pub(crate) fn build_coord_domains(ctx: &WitnessContext<'_>) -> (Vec<KeyDomain>, 
         }
     }
     (out, all_exact)
+}
+
+fn uniform_tuple_columns(arena: &TypeArena, ty: TypeId) -> Option<Vec<Vec<TypeId>>> {
+    match arena.get(ty)? {
+        TypeNode::Tuple(elems) => Some(elems.iter().map(|&e| vec![e]).collect()),
+        TypeNode::Union(members) if !members.is_empty() => {
+            let first = match arena.get(members[0])? {
+                TypeNode::Tuple(elems) => elems.len(),
+                _ => return None,
+            };
+            let mut cols = vec![Vec::with_capacity(members.len()); first];
+            for &m in members {
+                let TypeNode::Tuple(elems) = arena.get(m)? else {
+                    return None;
+                };
+                if elems.len() != first {
+                    return None;
+                }
+                for (i, &e) in elems.iter().enumerate() {
+                    cols[i].push(e);
+                }
+            }
+            Some(cols)
+        }
+        _ => None,
+    }
 }
 
 /// Returns `true` iff concrete witness key `key` is verified to inhabit the

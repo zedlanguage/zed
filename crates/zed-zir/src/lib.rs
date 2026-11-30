@@ -64,6 +64,12 @@ pub mod rc_reuse;
 /// Static Perceus RC balance and ownership-conservation verifier.
 pub mod rc_verify;
 mod rc_verify_modes;
+/// Canonical RVSDG remap metadata, injectivity certificates, and builder emitters (`R3-02a`).
+pub mod remap;
+mod remap_codec;
+mod remap_emit;
+mod remap_hash;
+mod remap_text;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
@@ -71,8 +77,8 @@ mod validate_scope;
 
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
-    BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_MAGIC, BINARY_VERSION, decode_binary,
-    encode_binary,
+    BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_REMAPS, BINARY_MAGIC, BINARY_VERSION,
+    decode_binary, encode_binary,
 };
 pub use codec_text::{TEXT_FORMAT_VERSION, decode_text, encode_text};
 pub use contify::{
@@ -103,4 +109,9 @@ pub use rc_liveness::{LastUseSite, ModuleLiveness, RegionLiveness, analyze_liven
 pub use rc_plan::{MemoryPlan, OwnershipMode, ZirGraph, ZirNode, ZirOp, ZirRegion};
 pub use rc_reuse::{RcOp, ReuseLayout, ReuseSizeClass, alloc_layout, infer_value_layouts};
 pub use rc_verify::verify_rc_balance;
+pub use remap::{
+    EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, RemapMoveKind,
+    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirClassesMode, ZirEdgeInvertibility,
+    ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
+};
 pub use validate::validate_module;

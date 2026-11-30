@@ -100,7 +100,11 @@ pub(crate) fn step_lambda_and_calls(
             args,
             recv_span,
             span,
-        } => after_method_recv(env, inputs, (id, method, recv_span, span), &args, work),
+        } => {
+            let recv_ty = vals.last().copied();
+            let site = (id, method, recv_span, span);
+            after_method_recv(env, inputs, site, recv_ty, &args, work);
+        }
         Step::FinishCall {
             id,
             callee,
@@ -108,19 +112,17 @@ pub(crate) fn step_lambda_and_calls(
             arg_meta,
             has_callee_ty,
             span,
-        } => finish_call(
-            env,
-            inputs,
-            FinishCallState {
+        } => {
+            let state = FinishCallState {
                 id,
                 callee,
                 callee_name,
                 arg_meta,
                 has_callee_ty,
                 span,
-            },
-            vals,
-        ),
+            };
+            finish_call(env, inputs, state, vals);
+        }
         Step::EvalPunArg { name, span } => eval_pun_arg(env, inputs, name, span, vals),
         _ => {}
     }
@@ -201,43 +203,43 @@ fn enter_call(
     work: &mut Vec<Step>,
 ) {
     if let Some(Expr::Atom(tag)) = inputs.ast.expr(callee) {
-        let arg_meta = collect_arg_meta(&args);
-        work.push(Step::FinishCall {
-            id,
-            callee: Some(callee),
-            callee_name: *tag,
-            arg_meta,
-            has_callee_ty: false,
-            span,
-        });
-        push_call_arg_steps(&args, None, work);
+        push_direct_call_steps(id, callee, *tag, &args, None, span, work);
     } else if let Some(struct_def) = resolve_struct_ctor_def(env, inputs, Some(callee)) {
         let callee_name = env
             .struct_defs
             .get(&struct_def)
             .map_or(SymId(0), |s| s.name);
         let expected = expected_ctor_arg_types(env, struct_def, &args);
-        let arg_meta = collect_arg_meta(&args);
-        work.push(Step::FinishCall {
+        push_direct_call_steps(
             id,
-            callee: Some(callee),
+            callee,
             callee_name,
-            arg_meta,
-            has_callee_ty: false,
+            &args,
+            expected.as_deref(),
             span,
-        });
-        push_call_arg_steps(&args, expected.as_deref(), work);
+            work,
+        );
     } else if let Some(ctor_sym) = resolve_builtin_coll_ctor(inputs, callee) {
-        let arg_meta = collect_arg_meta(&args);
-        work.push(Step::FinishCall {
-            id,
-            callee: Some(callee),
-            callee_name: ctor_sym,
-            arg_meta,
-            has_callee_ty: false,
-            span,
-        });
-        push_call_arg_steps(&args, None, work);
+        push_direct_call_steps(id, callee, ctor_sym, &args, None, span, work);
+    } else if let Some((remap_sym, name)) = resolve_builtin_remap_fn(inputs, callee) {
+        if name != "classes"
+            && let Some(recv) = args.first().and_then(|a| a.value)
+        {
+            let recv_span = inputs.ast.expr_span(recv).unwrap_or(span);
+            work.push(Step::AfterMethodRecv {
+                id,
+                method: remap_sym,
+                args: args[1..].to_vec(),
+                recv_span,
+                span,
+            });
+            work.push(Step::EnterExpr {
+                id: recv,
+                mode: CheckMode::Synth,
+            });
+        } else {
+            push_direct_call_steps(id, callee, remap_sym, &args, None, span, work);
+        }
     } else {
         work.push(Step::AfterCallCallee {
             id,
@@ -252,14 +254,47 @@ fn enter_call(
     }
 }
 
+fn push_direct_call_steps(
+    id: ExprId,
+    callee: ExprId,
+    callee_name: SymId,
+    args: &[CallArg],
+    expected: Option<&[TypeId]>,
+    span: Span,
+    work: &mut Vec<Step>,
+) {
+    work.push(Step::FinishCall {
+        id,
+        callee: Some(callee),
+        callee_name,
+        arg_meta: collect_arg_meta(args),
+        has_callee_ty: false,
+        span,
+    });
+    push_call_arg_steps(args, expected, work);
+}
+
 fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option<SymId> {
+    let (sym, name) = unshadowed_builtin_callee(inputs, callee)?;
+    crate::coll_ops::is_builtin_coll_ctor_name(name).then_some(sym)
+}
+
+fn resolve_builtin_remap_fn<'a>(
+    inputs: &'a CheckInputs<'_>,
+    callee: ExprId,
+) -> Option<(SymId, &'a str)> {
+    let (sym, name) = unshadowed_builtin_callee(inputs, callee)?;
+    crate::remap::is_builtin_remap_fn_name(name).then_some((sym, name))
+}
+
+fn unshadowed_builtin_callee<'a>(
+    inputs: &'a CheckInputs<'_>,
+    callee: ExprId,
+) -> Option<(SymId, &'a str)> {
     let Expr::Name(sym) = inputs.ast.expr(callee)? else {
         return None;
     };
     let name = inputs.interner.resolve(*sym)?;
-    if !crate::coll_ops::is_builtin_coll_ctor_name(name) {
-        return None;
-    }
     let is_user_def = matches!(
         inputs.resolved.expr_resolution(callee),
         Some(zed_resolve::Resolution::Single(def_id))
@@ -271,7 +306,7 @@ fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option
         inputs.resolved.expr_resolution(callee),
         Some(zed_resolve::Resolution::Overload(_))
     );
-    (!is_user_def).then_some(*sym)
+    (!is_user_def).then_some((*sym, name))
 }
 
 fn expected_ctor_arg_types(
@@ -385,14 +420,18 @@ fn enter_method_call(
 }
 
 fn after_method_recv(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     call: (ExprId, SymId, Span, Span),
+    recv_ty: Option<TypeId>,
     args: &[CallArg],
     work: &mut Vec<Step>,
 ) {
     let (id, method, recv_span, span) = call;
-    let expected_params = expected_call_param_types(env, inputs.resolved, id, None, args.len());
+    let expected_params = expected_call_param_types(env, inputs.resolved, id, None, args.len())
+        .or_else(|| {
+            crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
+        });
     let mut arg_meta = Vec::with_capacity(args.len() + 1);
     arg_meta.push((None, recv_span));
     arg_meta.extend(collect_arg_meta(args));

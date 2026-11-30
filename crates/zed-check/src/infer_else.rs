@@ -2,7 +2,7 @@
 //! `&&`/`||` narrowing steps for [`crate::infer::check_expr_iter`].
 
 use zed_syntax::ast::{BinOp, ElseArm, ExprId};
-use zed_types::{TypeId, extract_atoms, without_atoms};
+use zed_types::{Carrier, TypeArena, TypeId, TypeNode, extract_atoms, without_atoms};
 
 use crate::env::TypeEnv;
 use crate::failure::apply_else_arm_pat;
@@ -158,8 +158,7 @@ fn step_else(
         }
         Step::AfterElseBase { id, arms, mode } => {
             let base_ty = vals.pop().unwrap_or(env.arena.never);
-            let non_atom = without_atoms(&mut env.arena, base_ty);
-            let remaining_atoms = extract_atoms(&mut env.arena, base_ty);
+            let (non_atom, remaining_atoms) = split_top_level_atoms(&mut env.arena, base_ty);
             work.push(Step::NextElseArm {
                 id,
                 arms,
@@ -224,6 +223,34 @@ struct ElseState {
     remaining_atoms: TypeId,
     arm_tys: Vec<TypeId>,
     mode: CheckMode,
+}
+
+fn split_top_level_atoms(arena: &mut TypeArena, ty: TypeId) -> (TypeId, TypeId) {
+    let carriers = arena.carriers(ty);
+    if !carriers.contains(Carrier::Atom) {
+        return (ty, arena.never);
+    }
+    if carriers == Carrier::Atom.mask() {
+        return (arena.never, ty);
+    }
+    if let Some(TypeNode::Union(items)) = arena.get(ty).cloned()
+        && items.iter().all(|&m| {
+            let c = arena.carriers(m);
+            !c.contains(Carrier::Atom) || c == Carrier::Atom.mask()
+        })
+    {
+        let mut pure = Vec::with_capacity(items.len());
+        let mut atoms = Vec::with_capacity(items.len());
+        for m in items {
+            if arena.carriers(m) == Carrier::Atom.mask() {
+                atoms.push(m);
+            } else {
+                pure.push(m);
+            }
+        }
+        return (arena.union(pure), arena.union(atoms));
+    }
+    (without_atoms(arena, ty), extract_atoms(arena, ty))
 }
 
 fn next_else_arm(

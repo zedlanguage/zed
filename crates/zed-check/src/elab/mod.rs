@@ -17,8 +17,11 @@ mod kernel_bridge_pat_cond;
 mod kernel_bridge_pat_ext;
 mod kernel_bridge_rec;
 mod kernel_bridge_record;
+mod kernel_bridge_remap;
 mod kernel_bridge_step;
 mod kernel_bridge_with;
+mod lower_as_into;
+mod lower_as_into_kernel;
 pub mod lower_closure;
 pub mod lower_expr;
 mod lower_expr_call;
@@ -32,6 +35,7 @@ mod lower_expr_pat_bind;
 mod lower_expr_record;
 mod lower_expr_step;
 mod lower_expr_with;
+pub mod lower_remap;
 pub mod lower_ty;
 pub mod verify;
 
@@ -53,6 +57,7 @@ use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
 pub use kernel_bridge::lower_unit_to_kernel;
 pub use lower_closure::{CaptureScratch, CaptureSet, compute_lambda_captures};
 pub use lower_expr::lower_unit_to_zir;
+pub use lower_remap::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
 pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 pub use verify::{elaborate_checked, elaborate_module_source, elaborate_unit_checked};
 

@@ -1,5 +1,6 @@
 # All generated build and coverage artifacts stay under build/.
 /build/
+/scratch/
 
 # Rust and profiling artifacts, should any tool write outside build/.
 /target/

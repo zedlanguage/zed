@@ -25,7 +25,8 @@ pub(crate) fn try_check_coll_field(
 ) -> Option<TypeId> {
     let fname = interner.resolve(field)?;
     let atoms = extract_atoms(&mut env.arena, recv_ty);
-    let pure = without_atoms(&mut env.arena, recv_ty);
+    let raw_pure = without_atoms(&mut env.arena, recv_ty);
+    let pure = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
     let (cop, res) = match (env.arena.get(pure).cloned()?, fname) {
         (TypeNode::Array { len, .. }, "len" | "count") => {

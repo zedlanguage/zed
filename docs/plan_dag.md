@@ -5,16 +5,15 @@ viewed live by [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag) on `h
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 6c (R3-02a Part 1: Keypath Provenance & 9-Entry Injectivity Witness Catalog)
+Current wave: Wave 6d (R3-02a Complete & Benchmark/Hot-Path Hardening)
 
 ## Status
 
-### Wave 6c — `R3-02a` Part 1 Sealed, Ready for Part 2 (`3/10` Rings, `28/59` Macro Goals, `146/281` Tasks Done Across All `59/59` Sub-DAGs)
+### Wave 6d Sealed — `R3-02a` 100% Complete (`3/10` Rings, `29/59` Macro Goals, `149/281` Tasks Done Across All `59/59` Sub-DAGs)
 
-- **`R3-01` 100% sealed (`31e2a1eef`):** standalone `zed-rt` radix-32 persistent vectors, canonical AVL `PMap`/`PSet`, zero-copy `Bytes`, exact `i128` `Range`, 27 collection ZIR ops, `KernelOracle`, and native Cranelift JIT/AOT `< 1 MB` ELF lowering — `1,254` workspace tests passing, `54/54` scaling benchmarks `<= 9.0x` (`1.00x` Perceus reuse bytes on `pvec`/`pmap`/`bytes`/`range`).
-- **`R3-02a/keypaths` sealed (`crates/zed-kernel`, `crates/zed-zir`):** immutable `KeyPath`/`KeyStep`/`FactAddr` provenance descriptors, opaque `Origin`/`ZirOrigin` tracking, iterative 3-color DFS lineage maps, and α-invariant BLAKE3 hashing/codecs (`95.93% R / 99.28% F / 98.46% L`, `19/19` scaling benchmarks `<= 8.95x`).
-- **`R3-02a/witness-cat` sealed (`crates/zed-domains`, `crates/zed-check`):** spec-versioned 9-entry algebraic injectivity witness catalog, structural collision counterexamples, and deterministic refusal certificates (`97.43% R / 100.00% F / 98.11% L`, `17/17` scaling benchmarks `<= 8.74x`).
-- **Ready next inside `R3-02a`:** `remap-check` -> `group-check` -> `remap-zir`.
+- **`R3-02a` complete (`5/5` tasks done):** immutable keypath provenance/lineage (`zed-kernel` + `zed-zir`), 9-entry algebraic injectivity witness catalog (`zed-domains` + `zed-check`), remap conservation & grouping (`as`/`into`, flat & nested tupled keys, `.inverse`, `discardTopDown`, explicit `ClassesMode`, layout-abstract ZIR lowering), and `design/` Logical KeyPath vs. Physical Layout updates (`96.94% R / 99.88% F / 98.69% L` over `59` prod files, `7.20x–8.45x` scaling), sealed alongside the benchmark and hot-path wave (`98.31% R / 100.00% F / 99.08% L`, all `11` suites `<= 8.84x`).
+- **Active:** Running final full-workspace seal & push for `R3-02a` + benchmark/hot-path fixes, plus read-only crate-by-crate correctness, optimality, test, and benchmark audits.
+- **Next:** Launch `R3-02b` (`pam-tree` persistent weight-balanced augmented trees in `zed-rt`) alongside verified remediation waves for confirmed audit findings (`zed-syntax`, `zed-domains`, `zed-resolve`, `zed-kernel`, `zed-types`).
 
 ## How to read it
 
@@ -79,7 +78,7 @@ Current wave: Wave 6c (R3-02a Part 1: Keypath Provenance & 9-Entry Injectivity W
 | 12 | R2-02 | Done: R2 algebraic unions, exhaustive match with set-theoretic narrowing, and redundancy diagnostics | M | yes | R2-01 | `crates/zed-types`, `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zed-stage` |
 | 13 | R2-04 | Done: R2 prelude standard library written in Zed and contified tail-call lambdas | M | no | R2-02, R2-03 | `zed/prelude/`, `crates/zed-resolve`, `crates/zed-driver`, `crates/zed-zir`, `crates/zed-codegen` |
 | 14 | R3-01 | Done: R3 flat persistent vectors, ropes, Map(K,V), Set(T), ranges, Utf8String, and Bytes | L | yes | R2-04 | `crates/zed-types`, `crates/zed-zir`, `crates/zed-check`, `crates/zed-kernel`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zed-stage` |
-| 15 | R3-02a | R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-domains`, `crates/zed-check`, `crates/zed-zir` |
+| 15 | R3-02a | Done: R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-domains`, `crates/zed-check`, `crates/zed-zir` |
 | 16 | R3-02b | R3 ordered sequences, prefix scans, balanced augmented trees, and 3-region relational joins | L | yes | R3-02a | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen` |
 | 17 | R3-03a | R3 canonical balanced-tree reductions, compensated float folds, and 28-law zed-opt + Weld builder fusion | L | yes | R3-02b | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 18 | R3-03b | zed-verify independent certificate checker verifying algebraic rewrite and fusion soundness | L | yes | R3-03a | `crates/zed-verify` |
@@ -261,9 +260,9 @@ Current wave: Wave 6c (R3-02a Part 1: Keypath Provenance & 9-Entry Injectivity W
 | R3-01 | coll-codegen | Done: Native Cranelift JIT/AOT collection lowering and R3-01 4-way differential parity | pmap-set, bytes-range | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_collections.rs` |
 | R3-02a | keypaths | Done: Immutable keypath provenance descriptors, origin tracking, and on-demand lineage maps | none | `crates/zed-kernel/src/keypath.rs`, `crates/zed-kernel/src/lineage.rs`, `crates/zed-zir/src/keypath.rs`, `crates/zed-zir/src/keypath_lineage.rs` |
 | R3-02a | witness-cat | Done: Nine algebraic injectivity witnesses and deterministic structural collision checks | none | `crates/zed-check/src/witness.rs`, `crates/zed-domains/src/injective.rs` |
-| R3-02a | remap-check | Remap law typing for rekey, inverse, image, and collision atom bubbling | keypaths, witness-cat | `crates/zed-check/src/remap.rs` |
-| R3-02a | group-check | Keyed grouping, nested morphism inference, and calculus-register as/into elaboration | remap-check | `crates/zed-check/src/group.rs` |
-| R3-02a | remap-zir | Canonical ZIR lowering for reindex, group, and discard nodes with witness certificates | group-check | `crates/zed-zir/src/remap.rs`, `crates/zed-check/src/elab/lower_remap.rs` |
+| R3-02a | remap-check | Done: Remap law typing for rekey, inverse, image, and collision atom bubbling | keypaths, witness-cat | `crates/zed-check/src/remap.rs` |
+| R3-02a | group-check | Done: Keyed grouping, nested morphism inference, and calculus-register as/into elaboration | remap-check | `crates/zed-check/src/group.rs` |
+| R3-02a | remap-zir | Done: Canonical ZIR lowering for reindex, group, and discard nodes with witness certificates | group-check | `crates/zed-zir/src/remap.rs`, `crates/zed-check/src/elab/lower_remap.rs`, `crates/zed-kernel/src/remap_prims.rs` |
 | R3-02b | pam-tree | Persistent weight-balanced augmented trees (PAM) with monoid summary tags in zed-rt | none | `crates/zed-rt/src/pam.rs`, `crates/zed-rt/src/pam_ops.rs` |
 | R3-02b | seq-order | Stable-key Seq order relation, chunkBy, sort pruning, and range-slice views | pam-tree | `crates/zed-rt/src/seq.rs`, `crates/zed-check/src/order.rs` |
 | R3-02b | scan-comb | Prefix scan lowering, tupling, and associative combiner synthesis | seq-order | `crates/zed-check/src/scan.rs`, `crates/zed-zir/src/scan.rs` |
@@ -510,3 +509,7 @@ Completed Zed standard prelude (`zed/prelude/{core,math}.zed`), BLAKE3-hashed pr
 ### R3-01 — 2026-11-30T15:33:27Z
 
 Completed persistent vectors (`pvec` radix-32), canonical insertion-order-independent AVL `Map(K, V)` and `Set(T)` (`pmap-set`), zero-copy refcounted `Bytes` slices, exact `i128` `Range` iterators (`bytes-range`), first-class collection types + 27 collection ZIR `PrimOp`s + checker + `KernelOracle`, and native Cranelift JIT/AOT lowering (`coll-codegen`) across Parts 1 (`9e960bdb4`: `616` workspace tests passing; `zed-rt` `97.57% R / 100.00% F / 98.18% L`, `14/14` scaling `<= 8.81x`; `zed-{types,zir,kernel,check}` `97.18% R / 99.71% F / 98.32% L` across `61` prod files, all scaling `<= 8.95x`) and 2 (`31e2a1eef`: `1,254` workspace tests passing, `54/54` scaling benchmarks `<= 9.0x`, `97.10% R / 100.00% F / 98.47% L` across `16` prod files, **`1.00x` Perceus reuse bytes** on `pvec`/`pmap`/`bytes`/`range`, `1.00x` work & bytes on zero-copy `Bytes` slicing, full 4-way differential parity `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB` with `0` compiler symbols and `live_objects() == 0`). Caught and solved `12` independent audit defects across Tracks A/B and Part 2, including `BytesBuf` tag dispatch & atom comparator antisymmetry, zero-alloc LR/RL Perceus rotations (cutting heap bytes 31%), strong OOM-safe `pmap`/`pvec_pop` ownership, data-atom key/element preservation, 0-based ordinal `Range` indexing, `O(V+E)` memoized DAG finiteness & collection-type traversal (eliminating `O(2^D)` blowup), `AtomTable` OOM threading, and exact `BigInt` `mod_floor` strided open-range membership.
+
+### R3-02a — 2026-11-30T19:57:13Z
+
+Completed keypath provenance, the 9-entry algebraic injectivity witness catalog, remap conservation and keyed grouping, and layout-abstract ZIR lowering (`29/59` macro goals, `149/281` tasks) across Parts 1 (`2a3e9485d`: `1,364` workspace tests passing, max scaling `8.36x` work / `8.19x` bytes; `keypaths` `95.93% R / 99.28% F / 98.46% L` in `zed-kernel` + `zed-zir`; `witness-cat` `97.43% R / 100.00% F / 98.11% L` in `zed-domains` + `zed-check`) and 2 (`remap-check`, `group-check`, `remap-zir`: `96.94% R / 99.88% F / 98.69% L` across `59` prod files, `7.20x–8.45x` scaling): immutable `KeyPath`/`KeyStep`/`FactAddr` lineage maps with α-invariant BLAKE3 hashing and codecs, spec-versioned 9-entry injectivity witnesses with structural collision counterexamples, remap conservation and grouping (`as`/`into`, flat & nested tupled keys, `.inverse`, `discardTopDown`, explicit `ClassesMode`), layout-abstract RVSDG `reindex`/`group`/`discard` lowering with witness certificates and `KernelOracle` parity, and `design/` Logical KeyPath vs. Physical Layout updates. Sealed together with the companion benchmark and hot-path wave (`98.31% R / 100.00% F / 99.08% L`, all `11` hardened suites `<= 8.84x`): coupled work/time metrics and `BytesExpectation::{MustAllocate, ExpectZero}` in `zed-benchkit`, zero-alloc inline scalar comparisons in `zed-codegen/src/rt_cmp.rs` (`driver_jit_runtime_exec` `-22.8%` retired instructions, `2.56 MB -> 0` bytes `ExpectZero`), and iterative bottom-up balanced-tree `crt_many` in `zed-num/src/arith.rs` (`8.16x` work / `8.62x` bytes on `k = 64 -> 512`).

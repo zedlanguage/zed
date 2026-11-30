@@ -137,6 +137,14 @@ pub enum ZirError {
         /// Description of the violated invariant.
         reason: &'static str,
     },
+    /// A [`crate::NodeRemapInfo`] attachment violates remap or certificate invariants.
+    #[error("invalid remap metadata on {node:?}: {reason}")]
+    InvalidRemap {
+        /// Node carrying the malformed remap attachment.
+        node: NodeId,
+        /// Description of the violated invariant.
+        reason: &'static str,
+    },
     /// A region is owned by more than one function or structural node.
     #[error("region {region:?} is owned by multiple parents")]
     DuplicateRegionOwnership {

@@ -2,11 +2,10 @@
 //! metadata, failure-atom provenance, and immutable [`TypedUnit`] output.
 
 use zed_diag::{DiagBag, DiagDoc};
-use zed_domains::{Interval, ScalarDomain};
+use zed_domains::ScalarDomain;
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_num::Int;
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
@@ -18,6 +17,7 @@ pub use crate::ops_num::type_to_scalar_domain;
 
 use crate::record::StructInfo;
 use crate::record_ctor::CtorAtomBubble;
+use crate::remap::{RemapPlan, RemapTable};
 use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
@@ -78,6 +78,8 @@ pub struct TypedUnit {
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Resolved built-in collection operations keyed by expression id.
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
+    /// Checked remap, grouping, and filter plans keyed by expression id.
+    pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
     /// Source spans of built-in collection types/constructors/methods accepted by `zed-check`.
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
@@ -95,6 +97,12 @@ impl TypedUnit {
     #[must_use]
     pub(crate) fn coll_op(&self, eid: ExprId) -> Option<CollectionOp> {
         self.coll_ops.get(&eid).copied()
+    }
+
+    /// Returns the checked [`RemapPlan`] for expression `eid`, if any.
+    #[must_use]
+    pub fn remap_plan(&self, eid: ExprId) -> Option<&RemapPlan> {
+        self.remaps.get(&eid)
     }
 
     /// Returns the runtime guard/field-ordering plan for match pattern `pid`, if any.
@@ -172,6 +180,8 @@ pub struct TypeEnv {
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Resolved built-in collection operations keyed by expression id.
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
+    /// Checked remap plans, `@injective`/`unique` annotations, and pre-interned remap atoms.
+    pub(crate) remaps: RemapTable,
     /// Source spans of built-in collection types/constructors/methods accepted by `zed-check`.
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
@@ -226,6 +236,7 @@ impl TypeEnv {
         let not_found_ty = arena.atom(not_found_sym);
         let empty_sym = interner.intern("empty");
         let empty_ty = arena.atom(empty_sym);
+        let remaps = RemapTable::new(&mut arena, interner);
 
         let mut env = Self {
             arena,
@@ -244,6 +255,7 @@ impl TypeEnv {
             ctor_arg_bubbles: FastHashMap::default(),
             pat_guard_plans: FastHashMap::default(),
             coll_ops: FastHashMap::default(),
+            remaps,
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -276,65 +288,12 @@ impl TypeEnv {
                 }
                 DefKind::Prelude { is_func: true } => {
                     if let Some(name) = interner.resolve(info.name) {
-                        self.seed_prelude_func(def_id, info.name, name, info.span);
+                        crate::seed_prelude_func(self, def_id, info.name, name, info.span);
                     }
                 }
                 _ => {}
             }
         }
-    }
-
-    fn seed_prelude_func(&mut self, def_id: DefId, sym: SymId, name: &str, span: Span) {
-        let a = &mut self.arena;
-        let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
-            (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
-        let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
-        let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
-        let (arr_any, set_any, map_any, rng_any) = (
-            a.array(any_ty),
-            a.set(any_ty),
-            a.map(any_ty, any_ty),
-            a.range(any_ty),
-        );
-        let len_arg = a.union([arr_any, set_any, map_any, rng_any, str_ty, a.bytes_ty]);
-
-        let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
-            "abs" => (vec![int_ty], non_neg_int),
-            "min" | "max" => (vec![int_ty, int_ty], int_ty),
-            "len" => (vec![len_arg], non_neg_int),
-            "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
-            "show" => (vec![any_ty], str_ty),
-            "print" => (vec![any_ty], unit_ty),
-            "int" => (vec![num_ty], int_ty),
-            "f64" => (vec![num_ty], f64_ty),
-            "f32" => (vec![num_ty], f32_ty),
-            _ => return,
-        };
-        let fn_ty = self.arena.func(param_tys.iter().copied(), ret_ty);
-        let params: Vec<ParamSig> = param_tys
-            .into_iter()
-            .map(|ty| ParamSig {
-                name: sym,
-                positional: true,
-                ty,
-                has_default: false,
-                span,
-            })
-            .collect();
-        let _ = self.def_types.insert(def_id, fn_ty);
-        self.fn_sigs.insert(
-            def_id,
-            FnSig {
-                def_id,
-                name: sym,
-                params,
-                ret_ty,
-                is_method: false,
-                is_prelude: true,
-                span,
-                ret_span: None,
-            },
-        );
     }
 
     /// Looks up the resolver [`DefId`] for a parameter or local binder by `(name, span)`.
@@ -490,6 +449,7 @@ impl TypeEnv {
             ctor_arg_bubbles: self.ctor_arg_bubbles,
             pat_guard_plans: self.pat_guard_plans,
             coll_ops: self.coll_ops,
+            remaps: self.remaps.plans,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags: bag,
         }

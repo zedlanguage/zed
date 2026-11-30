@@ -27,6 +27,29 @@ Law**:
 | **Widen** | `k -> (g(k, v), k)` | Adds a derived outer key while preserving the original key `k` as the inner residue | Automatically injective (`Residue` witness) |
 | **Truncate** | `(k1, k2) -> k1` | Drops an inner key level | Proved cardinality `<= 1` per `k1`, OR explicit `fold` (`><`) reducing the dropped level |
 
+### Logical Keypaths vs. Physical Memory Layout
+
+**Normative.** A morphism's keypath defines its **logical coordinate space and
+provenance**, never a mandatory physical memory layout:
+
+1. **Zero-materialization producer-consumer fusion:** A morphism whose output is
+   consumed directly by downstream operations (`fam`, `reindex`, `discard`,
+   `fold`) need not be materialized in memory at all. Producer-consumer fusion
+   threads logical keypaths purely through loop indices and registers without
+   allocating an intermediate container
+   ([Section 4](../05-compilation-and-runtime/03-optimization-and-certs.md#4-weld-loopbuilder-fusion-and-coroutine-flattening)).
+2. **Bijective dimension remapping over arbitrary storage order:** A logical
+   keypath view — for example, row-major `(r, c)` — may be backed by a
+   different physical storage layout such as column-major `(c, r)`, blocked/tiled
+   coordinates `(r div B, c div B, r mod B, c mod B)`, or Struct-of-Arrays
+   (`SoA`). Prior to lowering, the compiler may freely apply any
+   witness-certified **bijective** dimension remapping (such as Catalog
+   Entries 2, 7, or 8 below) and its inverse at consumer boundaries without loss
+   of generality and without collapsing distinct keys. Protected by the Remap
+   Conservation Law, physical layout changes never alter observable logical
+   keypaths, indexing semantics, provenance, or sort tie-breaking
+   ([ZIR Layout Abstraction](../05-compilation-and-runtime/01-zir-and-memory.md#13-core-nodekind-operations-and-derived-constructs)).
+
 ### Empty-Level Preservation vs `#emptyLevelDropped`
 
 When filtering a nested family (`K1 ->? (K2 ->? V)`) with a multi-level

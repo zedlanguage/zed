@@ -16,6 +16,7 @@ use crate::elab::kernel_bridge_pat::{
 use crate::elab::kernel_bridge_record::{
     enter_kfield, enter_krecord, enter_kwith, run_krecord_step,
 };
+use crate::elab::kernel_bridge_remap::{enter_kremap_op, run_kremap_step};
 use crate::elab::kernel_bridge_step::{
     KStep, drain_terms, finish_kbinary, finish_kis, finish_kshort, finish_kunary, pop_term,
 };
@@ -29,6 +30,9 @@ pub(crate) fn lower_compound_kexpr(
     work: &mut Vec<KStep>,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
+    if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
+        return enter_kremap_op(ctx, eid, plan, expr, span, work);
+    }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_kcoll_op(ctx, eid, cop, expr, span, work);
     }
@@ -344,6 +348,7 @@ pub(crate) fn run_k_ctrl_step(
         } => finish_kmatch(ctx, scrutinee_ty, &arms, span, vals),
         KStep::Record(rs) => run_krecord_step(ctx, rs, work, vals),
         KStep::Coll(cs) => run_kcoll_step(ctx, cs, vals),
+        KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
         other => finish_kterm_step(ctx, other, vals),
     }
 }

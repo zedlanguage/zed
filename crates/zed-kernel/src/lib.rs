@@ -35,6 +35,7 @@ pub mod lineage;
 pub mod port;
 pub mod prim;
 pub mod reduce;
+mod remap_prims;
 pub mod term;
 mod term_prim;
 pub mod value;
@@ -59,8 +60,8 @@ pub use crate::port::{
 pub use crate::prim::{eval_prim_scalar, f64_pow_int};
 pub use crate::reduce::{CanonicalTreeFold, CompensatedSum, fold_values_prim};
 pub use crate::term::{
-    DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, Pattern, PortOp, Prim,
-    ReindexWitness, Term, TermArena, TermId,
+    ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, Pattern, PortOp,
+    Prim, ReindexWitness, Term, TermArena, TermId,
 };
 pub use crate::value::{
     Closure, FamilyId, IntRange, SurfaceOrdering, Value, ieee_order, merge_failure_atoms,

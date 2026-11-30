@@ -38,8 +38,10 @@ Variable-length operand lists, result lists, branch regions, and `ElseArm` dispa
 | **Constants & Scalars** | `Const(ConstId)`, `Prim(PrimOp)` | Immediate literals and pure primitive arithmetic, comparison, bitwise, conversion, and container primitives. |
 | **Structured Control** | `Gamma { branches }`, `Theta { body }`, `ElseHandle { arms }` | Multi-way conditional/pattern dispatch, tail-controlled structured loops, and typed failure-atom interception (`else #atom -> fallback`). |
 | **Abstraction & Calls** | `Lambda { body, captures }`, `Apply { target }`, `LoadParam`, `Return` | First-class closures, direct/indirect/tail calls, region parameter projection, and region termination. |
-| **Collections & Parallelism** | `Fam`, `Reindex`, `Discard`, `Fold`, `Fix`, `Gen` | Direct RVSDG encodings of the pure data-parallel kernel generators (lowered during Mid-ZIR/Low-ZIR descent). |
+| **Collections & Parallelism** | `Fam`, `Reindex`, `Group`, `Discard`, `Fold`, `Fix`, `Gen` | Direct RVSDG encodings of the pure data-parallel kernel generators (lowered during Mid-ZIR/Low-ZIR descent). |
 | **Ports & State** | `PortCall { op }` | Linear-state-threaded capability operations (`stdio`, `fs`, `clock`, `net`, `process`, `@foreign` calls). |
+
+**Normative (Layout Abstraction of Logical Morphism Nodes):** High-ZIR `Fam`, `Reindex`, `Group`, `Discard`, and `Fold` nodes represent **layout-abstract, fusible logical morphism operations** carrying their `InjectivityCertificate` / `EdgeInvertibility` (`Bijective`, `Injective`, `Backlinked`) and logical `KeyPath` provenance. High ZIR **MUST NOT** mandate intermediate memory materialization or hard-code a fixed physical storage order (such as row-major layout). Producer-consumer deforestation and compiler-chosen bijective dimension remapping (e.g., logical row-major `(r, c)` backed by column-major `(c, r)`, tiled, or SoA storage) occur strictly during Mid-ZIR/Low-ZIR optimization and lowering without altering logical keypaths or collapsing keys (see [03-collections-and-remapping.md](../03-core-calculus-and-semantics/03-collections-and-remapping.md#logical-keypaths-vs-physical-memory-layout) and [03-optimization-and-certs.md](./03-optimization-and-certs.md#43-layout-abstract-deforestation-and-bijective-dimension-remapping)).
 
 ### 1.4 Explicit `EdgeFact` Annotations
 

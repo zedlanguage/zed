@@ -133,7 +133,7 @@ fn zed_check_o_n_log_n_scaling_suite() {
         |n| {
             let mut src = String::with_capacity(n * 16 + 128);
             src.push_str("deep(x: int[0..=10]) -> int = ");
-            let blocks = (n / 16).min(64);
+            let blocks = n / 16;
             for _ in 0..blocks {
                 src.push_str("{ ");
             }

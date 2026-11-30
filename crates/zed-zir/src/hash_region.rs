@@ -9,6 +9,7 @@ use crate::hash::{is_order_sensitive, module_fact, module_inputs, module_outputs
 use crate::hash_facts::{NodeHashCtx, hash_edge_fact, hash_node_kind, hash_region_kind};
 use crate::ir::{FuncId, NodeId, Region, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::keypath_hash::{build_keypath_index, for_each_outputs_keypath_dep, hash_value_keypath};
+use crate::remap_hash::{build_remap_index, hash_node_remap};
 use crate::validate::for_each_child_region;
 
 const TAG_REGION: u8 = 0x20;
@@ -30,6 +31,7 @@ pub(crate) struct RegionHasher<'a> {
     region_digests: DenseMap<RegionId, Digest>,
     value_digests: DenseMap<ValueId, Digest>,
     keypath_index: DenseMap<ValueId, usize>,
+    remap_index: DenseMap<NodeId, usize>,
     region_depths: DenseMap<RegionId, u32>,
     node_digests: DenseMap<NodeId, Digest>,
     local_pos: Vec<u32>,
@@ -47,6 +49,7 @@ impl<'a> RegionHasher<'a> {
             region_digests: DenseMap::with_capacity(module.regions.len()),
             value_digests: DenseMap::with_capacity(module.values.len()),
             keypath_index: build_keypath_index(module),
+            remap_index: build_remap_index(module),
             region_depths: DenseMap::with_capacity(module.regions.len()),
             node_digests: DenseMap::with_capacity(module.nodes.len()),
             local_pos: vec![u32::MAX; module.nodes.len()],
@@ -334,6 +337,11 @@ impl<'a> RegionHasher<'a> {
             current_func,
         };
         hash_node_kind(&mut h, &ctx, nid, node)?;
+        if let Some(&r_idx) = self.remap_index.get(nid)
+            && let Some(info) = module.remaps.get(r_idx)
+        {
+            hash_node_remap(&mut h, info, self.interner);
+        }
         h.write_u64(inputs.len() as u64);
         for &inp in inputs {
             let d =

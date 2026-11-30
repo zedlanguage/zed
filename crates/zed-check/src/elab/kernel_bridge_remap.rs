@@ -1,0 +1,346 @@
+//! Iterative `zed-kernel` lowering for remap, grouping, filtering, inversion,
+//! image, and connected-component operations providing exact `KernelOracle`
+//! semantic parity (`R3-02a`).
+
+use zed_domains::{CatalogEntry, WitnessDetail};
+use zed_intern::SymId;
+use zed_kernel::{ClassesMode, DiscardMode, MatchArm, Pattern, Prim, ReindexWitness, Term, TermId};
+use zed_span::Span;
+use zed_syntax::ast::{Expr, ExprId};
+use zed_zir::ZirClassesMode;
+
+use crate::elab::ElabError;
+use crate::elab::kernel_bridge::KernelLowerer;
+use crate::elab::kernel_bridge_step::{KStep, drain_terms};
+use crate::elab::lower_remap::collect_remap_sources;
+use crate::remap::{RemapOpKind, RemapPlan};
+
+/// Kernel lowering completion frame for checked [`RemapPlan`] expressions.
+pub(crate) struct KRemapStep {
+    pub(crate) plan: RemapPlan,
+    pub(crate) count: usize,
+    pub(crate) span: Span,
+}
+
+/// Enqueues `zed-kernel` lowering for a checked [`RemapPlan`] expression.
+pub(crate) fn enter_kremap_op(
+    _ctx: &KernelLowerer<'_>,
+    _eid: ExprId,
+    plan: RemapPlan,
+    expr: Expr,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    let sources = collect_remap_sources(expr, span)?;
+    work.push(KStep::Remap(Box::new(KRemapStep {
+        plan,
+        count: sources.len(),
+        span,
+    })));
+    work.push(KStep::PopNonTail);
+    for src in sources.into_iter().rev() {
+        work.push(KStep::EvalArg(src));
+    }
+    work.push(KStep::PushNonTail);
+    Ok(())
+}
+
+/// Executes a [`KRemapStep`] completion frame inside [`crate::elab::kernel_bridge_ops`].
+pub(crate) fn run_kremap_step(
+    ctx: &mut KernelLowerer<'_>,
+    step: KRemapStep,
+    vals: &mut Vec<TermId>,
+) -> Result<(), ElabError> {
+    let args = drain_terms(vals, step.count);
+    let span = step.span;
+    let out = match step.plan.op {
+        RemapOpKind::Rekey {
+            key_two_arg,
+            val_two_arg,
+            value_only,
+            is_array_src,
+            ..
+        } => emit_krekey(
+            ctx,
+            &args,
+            &step.plan,
+            key_two_arg,
+            val_two_arg,
+            value_only,
+            is_array_src,
+            span,
+        ),
+        RemapOpKind::Group { .. } => {
+            let src = args.first().copied().unwrap_or(TermId(0));
+            let key_fn = args.get(1).copied().unwrap_or(TermId(0));
+            ctx.arena.alloc_spanned(
+                Term::Prim {
+                    prim: Prim::Group,
+                    args: vec![src, key_fn],
+                },
+                span,
+            )
+        }
+        RemapOpKind::Discard {
+            top_down,
+            two_arg,
+            is_array_src,
+        } => emit_kdiscard(ctx, &args, top_down, two_arg, is_array_src, span),
+        RemapOpKind::Inverse => emit_kunary(ctx, Prim::MapInverse, &args, span),
+        RemapOpKind::Image => emit_kunary(ctx, Prim::MapImage, &args, span),
+        RemapOpKind::Classes { mode } => {
+            let km = match mode {
+                ZirClassesMode::PairSeq => ClassesMode::PairSeq,
+                ZirClassesMode::PairSet => ClassesMode::PairSet,
+                ZirClassesMode::LinkMap => ClassesMode::LinkMap,
+                ZirClassesMode::AdjMap => ClassesMode::AdjMap,
+            };
+            emit_kunary(ctx, Prim::Classes(km), &args, span)
+        }
+    };
+    vals.push(out);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kernel rekey lowering threads ctx, operand terms, plan, arity flags, and span"
+)]
+fn emit_krekey(
+    ctx: &mut KernelLowerer<'_>,
+    args: &[TermId],
+    plan: &RemapPlan,
+    key_two_arg: bool,
+    val_two_arg: bool,
+    value_only: bool,
+    is_array_src: bool,
+    span: Span,
+) -> TermId {
+    let raw_src = args.first().copied().unwrap_or(TermId(0));
+    let source = maybe_wrap_array_src(ctx, raw_src, is_array_src, span);
+    let key_var = ctx.fresh_sym();
+    let val_var = ctx.fresh_sym();
+
+    if value_only {
+        return emit_krekey_value_only(
+            ctx,
+            source,
+            args.get(1).copied().unwrap_or(TermId(0)),
+            val_two_arg,
+            span,
+        );
+    }
+
+    let kf_term = args.get(1).copied().unwrap_or(TermId(0));
+    let kf_sym = ctx.fresh_sym();
+    let new_key = make_closure_call(ctx, kf_sym, key_var, val_var, key_two_arg, true, span);
+    let witness = remap_plan_kernel_witness(plan);
+    let (new_val, vf_bind) = if let Some(&vf_term) = args.get(2) {
+        let vf_sym = ctx.fresh_sym();
+        let nv = make_closure_call(ctx, vf_sym, key_var, val_var, val_two_arg, false, span);
+        (Some(nv), Some((vf_sym, vf_term)))
+    } else {
+        (None, None)
+    };
+    let mut body = ctx.arena.alloc_spanned(
+        Term::Reindex {
+            source,
+            key_var,
+            val_var: Some(val_var),
+            new_key,
+            new_val,
+            witness,
+        },
+        span,
+    );
+    if let Some((vf_sym, vf_term)) = vf_bind {
+        body = guard_atom_operand(ctx, vf_sym, body, span);
+        body = ctx.arena.alloc_spanned(
+            Term::Let {
+                name: vf_sym,
+                value: vf_term,
+                body,
+            },
+            span,
+        );
+    }
+    let body = guard_atom_operand(ctx, kf_sym, body, span);
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: kf_sym,
+            value: kf_term,
+            body,
+        },
+        span,
+    )
+}
+
+fn emit_krekey_value_only(
+    ctx: &mut KernelLowerer<'_>,
+    source: TermId,
+    vf_term: TermId,
+    val_two_arg: bool,
+    span: Span,
+) -> TermId {
+    let key_var = ctx.fresh_sym();
+    let val_var = ctx.fresh_sym();
+    let vf_sym = ctx.fresh_sym();
+    let new_key = ctx.arena.alloc_spanned(Term::Var(key_var), span);
+    let new_val = make_closure_call(ctx, vf_sym, key_var, val_var, val_two_arg, false, span);
+    let reindex = ctx.arena.alloc_spanned(
+        Term::Reindex {
+            source,
+            key_var,
+            val_var: Some(val_var),
+            new_key,
+            new_val: Some(new_val),
+            witness: ReindexWitness::Identity,
+        },
+        span,
+    );
+    let guarded = guard_atom_operand(ctx, vf_sym, reindex, span);
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: vf_sym,
+            value: vf_term,
+            body: guarded,
+        },
+        span,
+    )
+}
+
+fn emit_kdiscard(
+    ctx: &mut KernelLowerer<'_>,
+    args: &[TermId],
+    top_down: bool,
+    two_arg: bool,
+    is_array_src: bool,
+    span: Span,
+) -> TermId {
+    let raw_src = args.first().copied().unwrap_or(TermId(0));
+    let source = maybe_wrap_array_src(ctx, raw_src, is_array_src, span);
+    let pred_term = args.get(1).copied().unwrap_or(TermId(0));
+    let pred_sym = ctx.fresh_sym();
+    let key_var = ctx.fresh_sym();
+    let val_var = ctx.fresh_sym();
+    let pred = make_closure_call(ctx, pred_sym, key_var, val_var, two_arg, false, span);
+    let mode = if top_down {
+        DiscardMode::TopDown
+    } else {
+        DiscardMode::Shallow
+    };
+    let disc = ctx.arena.alloc_spanned(
+        Term::Discard {
+            source,
+            key_var,
+            val_var,
+            pred,
+            mode,
+        },
+        span,
+    );
+    let guarded = guard_atom_operand(ctx, pred_sym, disc, span);
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: pred_sym,
+            value: pred_term,
+            body: guarded,
+        },
+        span,
+    )
+}
+
+fn guard_atom_operand(
+    ctx: &mut KernelLowerer<'_>,
+    op_sym: SymId,
+    body: TermId,
+    span: Span,
+) -> TermId {
+    let scrutinee = ctx.arena.alloc_spanned(Term::Var(op_sym), span);
+    let atom_sym = ctx.fresh_sym();
+    let ret_atom = ctx.arena.alloc_spanned(Term::Var(atom_sym), span);
+    ctx.arena.alloc_spanned(
+        Term::Match {
+            scrutinee,
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::AnyAtom(Some(atom_sym)),
+                    body: ret_atom,
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body,
+                },
+            ],
+        },
+        span,
+    )
+}
+
+fn emit_kunary(ctx: &mut KernelLowerer<'_>, prim: Prim, args: &[TermId], span: Span) -> TermId {
+    let input = args.first().copied().unwrap_or(TermId(0));
+    ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim,
+            args: vec![input],
+        },
+        span,
+    )
+}
+
+fn maybe_wrap_array_src(
+    ctx: &mut KernelLowerer<'_>,
+    src: TermId,
+    is_array_src: bool,
+    span: Span,
+) -> TermId {
+    if is_array_src {
+        ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::ArrayToFamily,
+                args: vec![src],
+            },
+            span,
+        )
+    } else {
+        src
+    }
+}
+
+fn make_closure_call(
+    ctx: &mut KernelLowerer<'_>,
+    fn_sym: SymId,
+    key_var: SymId,
+    val_var: SymId,
+    two_arg: bool,
+    unary_takes_key: bool,
+    span: Span,
+) -> TermId {
+    let callee = ctx.arena.alloc_spanned(Term::Var(fn_sym), span);
+    let call_args = if two_arg {
+        vec![
+            ctx.arena.alloc_spanned(Term::Var(key_var), span),
+            ctx.arena.alloc_spanned(Term::Var(val_var), span),
+        ]
+    } else if unary_takes_key {
+        vec![ctx.arena.alloc_spanned(Term::Var(key_var), span)]
+    } else {
+        vec![ctx.arena.alloc_spanned(Term::Var(val_var), span)]
+    };
+    ctx.arena.alloc_spanned(
+        Term::App {
+            callee,
+            args: call_args,
+        },
+        span,
+    )
+}
+
+fn remap_plan_kernel_witness(plan: &RemapPlan) -> ReindexWitness {
+    match plan.cert.as_ref() {
+        Some(c) if matches!(c.witness.detail, WitnessDetail::Identity) => ReindexWitness::Identity,
+        Some(c) if c.witness.entry == CatalogEntry::WideningResidue => ReindexWitness::Residue,
+        Some(c) => ReindexWitness::Catalog(SymId(u32::from(c.witness.entry.number()))),
+        None => ReindexWitness::Residue,
+    }
+}

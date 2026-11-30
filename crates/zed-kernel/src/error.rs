@@ -132,6 +132,8 @@ pub struct BuiltinAtoms {
     pub full: SymId,
     /// `#ioError`
     pub io_error: SymId,
+    /// `#collision`
+    pub collision: SymId,
 }
 
 impl BuiltinAtoms {
@@ -150,6 +152,7 @@ impl BuiltinAtoms {
             ok: interner.intern("ok"),
             full: interner.intern("full"),
             io_error: interner.intern("ioError"),
+            collision: interner.intern("collision"),
         }
     }
 }

@@ -215,6 +215,36 @@ fn check_bytes_ctor(
     }
 }
 
+fn try_index_tuple_const(
+    arena: &mut zed_types::TypeArena,
+    pure_r: TypeId,
+    idx_ty: TypeId,
+) -> Option<TypeId> {
+    let pure_i = without_atoms(arena, idx_ty);
+    let idx = match arena.get(pure_i) {
+        Some(TypeNode::Int(dom)) => dom
+            .interval()
+            .as_singleton()
+            .and_then(|n| n.to_i64())
+            .and_then(|v| usize::try_from(v).ok())?,
+        _ => return None,
+    };
+    match arena.get(pure_r)?.clone() {
+        TypeNode::Tuple(items) => items.get(idx).copied(),
+        TypeNode::Union(members) if !members.is_empty() => {
+            let mut cols = Vec::with_capacity(members.len());
+            for m in members {
+                let TypeNode::Tuple(items) = arena.get(m)? else {
+                    return None;
+                };
+                cols.push(*items.get(idx)?);
+            }
+            Some(arena.union(cols))
+        }
+        _ => None,
+    }
+}
+
 /// Checks `recv[idx]` using Zed's exact lookup miss-atom law (`#outOfBounds`
 /// on `Array`/`Bytes`/`Range`, `#notFound` on `Map`/`Morphism`/`Set`, total on
 /// proved-in-bounds accesses, error on incompatible index carriers).
@@ -227,9 +257,16 @@ pub(crate) fn check_index_op(
     span: Span,
 ) -> TypeId {
     let atoms_r = extract_atoms(&mut env.arena, recv_ty);
-    let pure_r = without_atoms(&mut env.arena, recv_ty);
-    if pure_r == env.arena.never {
+    let raw_pure = without_atoms(&mut env.arena, recv_ty);
+    if raw_pure == env.arena.never {
         return atoms_r;
+    }
+    let pure_r = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
+
+    if let Some(elem_ty) = try_index_tuple_const(&mut env.arena, pure_r, idx_ty) {
+        let atoms_i = extract_atoms(&mut env.arena, idx_ty);
+        env.coll_ops.insert(id, CollectionOp::ArrayGet);
+        return env.arena.union([elem_ty, atoms_r, atoms_i]);
     }
 
     let Some(cop) = index_coll_op(&env.arena, pure_r) else {
@@ -267,7 +304,24 @@ pub(crate) fn check_index_op(
     };
 
     let outcome = classify_lookup(&mut env.arena, pure_r, key_ty);
-    let core = match outcome {
+    let core = resolve_lookup_outcome(env, interner, cop, pure_r, key_ty, outcome, span);
+    if bubbled == env.arena.never {
+        core
+    } else {
+        env.arena.union([core, bubbled])
+    }
+}
+
+fn resolve_lookup_outcome(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    cop: CollectionOp,
+    pure_r: TypeId,
+    key_ty: TypeId,
+    outcome: LookupOutcome,
+    span: Span,
+) -> TypeId {
+    match outcome {
         LookupOutcome::Total(val_ty) => val_ty,
         LookupOutcome::Fallible { val, miss } => {
             let miss_ty = miss_atom_ty(env, miss);
@@ -290,11 +344,6 @@ pub(crate) fn check_index_op(
             }
         }
         LookupOutcome::InvalidReceiver => env.arena.never,
-    };
-    if bubbled == env.arena.never {
-        core
-    } else {
-        env.arena.union([core, bubbled])
     }
 }
 

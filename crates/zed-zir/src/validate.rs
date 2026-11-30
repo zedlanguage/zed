@@ -14,6 +14,7 @@ use crate::ir::{
     ApplyTarget, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule,
 };
 use crate::keypath_hash::validate_keypath_entry;
+use crate::remap_emit::validate_remap_entry;
 use crate::validate_arity::validate_all_arities;
 use crate::validate_scope::{
     build_region_dominators, check_dominance_and_scoping, check_intra_region_acyclicity,
@@ -84,7 +85,25 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
             }
         }
     }
-    check_keypath_table(module)
+    check_keypath_table(module)?;
+    check_remap_table(module)
+}
+
+fn check_remap_table(module: &ZirModule) -> Result<(), ZirError> {
+    if module.remaps.is_empty() {
+        return Ok(());
+    }
+    let mut seen = BitSet::with_capacity(module.nodes.len());
+    for info in &module.remaps {
+        validate_remap_entry(module, info)?;
+        if !seen.insert(info.node.index()) {
+            return Err(ZirError::InvalidRemap {
+                node: info.node,
+                reason: "duplicate remap metadata on node",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_keypath_table(module: &ZirModule) -> Result<(), ZirError> {

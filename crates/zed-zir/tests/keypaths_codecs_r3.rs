@@ -290,11 +290,11 @@ fn validation_and_codec_negative_cases() -> TestRes {
     // Binary negative cases: flags, trailing bytes, OOM count, bad tags, bad symbol index.
     let mut bin = encode_binary(&base, &interner)?;
     let mut bad_flags = bin.clone();
-    bad_flags[6] = 0x04;
+    bad_flags[6] = 0x08;
     bad_flags[7] = 0x00;
     assert!(matches!(
         decode_binary(&bad_flags, &mut Interner::new()),
-        Err(CodecError::UnsupportedFlags { flags: 4 })
+        Err(CodecError::UnsupportedFlags { flags: 8 })
     ));
     bin.push(0xaa);
     assert!(matches!(

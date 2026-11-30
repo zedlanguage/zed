@@ -145,6 +145,30 @@ pub enum Prim {
     RangeGet,
     /// Range rank sub-slice `r.slice(start, end)`.
     RangeSlice,
+    /// Map inversion `m.inverse` (`V ->? K | #collision`).
+    MapInverse,
+    /// Distinct value set extraction `m.image` (`Set(V)`).
+    MapImage,
+    /// Connected-component partitioning `classes(links)` (`ClassId ->? (NodeId ->? ())`).
+    Classes(ClassesMode),
+    /// Converts a positional array tuple `[e0, e1, ...]` into a `0..<n` family map.
+    ArrayToFamily,
+}
+
+/// Static graph input encoding mode for [`Prim::Classes`].
+///
+/// Determined statically by `zed-check` so tuple-keyed link maps (e.g.
+/// `Map(((1, 2), (3, 4)))`) are never ambiguously misclassified at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClassesMode {
+    /// Positional array of `(a, b)` node pairs (`[(T, T)]`).
+    PairSeq,
+    /// Self-map set of `(a, b)` node pairs (`Set((T, T))`).
+    PairSet,
+    /// Direct key-to-target link map (`Map(T, T)`).
+    LinkMap,
+    /// Adjacency map from node to set or array of neighbor nodes (`Map(T, Set(T) | [T])`).
+    AdjMap,
 }
 
 impl Prim {
@@ -166,6 +190,10 @@ impl Prim {
                 | Self::MapRemove
                 | Self::MapKeys
                 | Self::MapValues
+                | Self::MapInverse
+                | Self::MapImage
+                | Self::Classes(_)
+                | Self::ArrayToFamily
                 | Self::SetMake
                 | Self::SetInsert
                 | Self::SetRemove

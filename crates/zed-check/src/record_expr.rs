@@ -261,6 +261,12 @@ fn try_field_coll_or_ufcs(
             .any(|d| env.fn_sigs.get(d).is_some_and(|s| !s.is_prelude))
     });
     if !has_user_ufcs
+        && let Some(ret_ty) =
+            crate::remap::try_check_remap_field(env, inputs, id, field, recv_ty, span)
+    {
+        return Some(ret_ty);
+    }
+    if !has_user_ufcs
         && let Some(ret_ty) = crate::coll_methods::try_check_coll_field(
             env,
             inputs.interner,

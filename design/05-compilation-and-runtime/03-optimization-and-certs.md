@@ -94,6 +94,13 @@ Lazy collection producers and stateful pull-streams (`gen`, ranges, nested compr
 - No indirect iterator vtables,
 - Direct register-carried loop induction variables eligible for SIMD vectorization.
 
+### 4.3 Layout-Abstract Deforestation and Bijective Dimension Remapping
+
+**Normative:** Because High-ZIR `Fam`, `Reindex`, `Group`, and `Discard` nodes specify logical keypaths strictly decoupled from physical storage ([01-zir-and-memory.md](./01-zir-and-memory.md#13-core-nodekind-operations-and-derived-constructs), [03-collections-and-remapping.md](../03-core-calculus-and-semantics/03-collections-and-remapping.md#logical-keypaths-vs-physical-memory-layout)), `zed-opt` performs two complementary layout optimizations prior to Low-ZIR lowering:
+
+1. **Zero-materialization deforestation:** When a producer morphism's output feeds exclusively into fusible consumers (`Fam`, `Reindex`, `Discard`, `Fold`, or joins), no backing container is allocated for the intermediate keyspace; producer-consumer fusion streams elements directly through loop indices and registers.
+2. **Compiler-chosen bijective dimension remapping:** When a morphism is materialized (e.g., reused across multiple consumers or staged for cache locality, SIMD lanes, or GPU memory coalescing), `zed-opt` may wrap the materialized storage in any witness-certified **bijective** remapping `π` (Catalog Entries 2, 7, or 8 — such as row-major `(r, c)` ↔ column-major `(c, r)`, blocked/tiled coordinates, or AoS ↔ SoA) and fuse `π⁻¹` into every consumer's indexing expression. Because `π` is a bijection protected by the Remap Conservation Law, distinct keys never collapse, logical keypaths remain invariant, and `zed-verify` certifies the rewrite directly via `Reindex`-`Reindex` / `Reindex`-`Fam` composition (Laws 7–8).
+
 ---
 
 ## 5. Parallelization and Fixpoint Synthesis Dispatch

@@ -396,18 +396,21 @@ impl EvalSession<'_, '_> {
                 Prim::Group,
                 fam_val,
                 key_fn,
-                fam_val.is_family_like(),
+                fam_val.is_family_like() || matches!(fam_val, Value::Tuple(_)),
                 matches!(key_fn, Value::Closure(_)),
                 self.atoms,
             );
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch { prim: Prim::Group }.into());
-        };
-        let map = self.materialize_family_id(fid)?;
+        let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
+        let two_arg = matches!(key_fn, Value::Closure(cl) if cl.params.len() == 2);
         let mut groups: BTreeMap<Value, BTreeMap<Value, Value>> = BTreeMap::new();
         for (k, v) in map {
-            let gk = match self.apply_value_call(key_fn.clone(), vec![v.clone()])? {
+            let call_args = if two_arg {
+                vec![k.clone(), v.clone()]
+            } else {
+                vec![v.clone()]
+            };
+            let gk = match self.apply_value_call(key_fn.clone(), call_args)? {
                 EvalOutcome::Value(gv) => gv,
                 dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
             };

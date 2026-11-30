@@ -200,6 +200,18 @@ pub enum PrimOp {
     RangeContains,
     /// Range sub-slice `(range, start, end) -> Range(int)`.
     RangeSlice,
+    /// Certified key/value remap `(source, key_fn, [val_fn]) -> collection` (`R3-02a`).
+    Reindex,
+    /// Keyed widening group `(source, key_fn) -> Map(K2, Map(K1, V))` (`R3-02a`).
+    Group,
+    /// Collection filter `(source, pred_fn) -> collection` (`R3-02a`).
+    Discard,
+    /// Map inversion `(source) -> Map(V, K) | #collision` (`R3-02a`).
+    MapInverse,
+    /// Distinct value set extraction `(source) -> Set(V)` (`R3-02a`).
+    MapImage,
+    /// Connected-component partitioning `(links) -> Map(K, Map(K, ()))` (`R3-02a`).
+    Classes,
 }
 
 impl PrimOp {
@@ -217,6 +229,9 @@ impl PrimOp {
             | Self::MapLen
             | Self::MapKeys
             | Self::MapValues
+            | Self::MapInverse
+            | Self::MapImage
+            | Self::Classes
             | Self::SetLen
             | Self::BytesLen
             | Self::RangeMakeOpen
@@ -263,6 +278,8 @@ impl PrimOp {
             | Self::RangeMake { .. }
             | Self::RangeGet
             | Self::RangeContains
+            | Self::Group
+            | Self::Discard
             | Self::RecordWith(_) => PrimArity::Exact(2),
             Self::ArraySlice
             | Self::ArraySet
@@ -276,6 +293,7 @@ impl PrimOp {
             | Self::SetMake
             | Self::BytesMake => PrimArity::AtLeast(0),
             Self::AtomWrap(_) => PrimArity::AtLeast(1),
+            Self::Reindex => PrimArity::AtLeast(2),
         }
     }
 }

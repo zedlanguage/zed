@@ -16,6 +16,7 @@ use crate::error::{CodecError, ZirError};
 use crate::facts::{AliasClass, CostHint, DomainSummary, EdgeFact, Purity};
 use crate::ir::{RegionKind, ValueDef, ValueOrigin, ZirModule};
 use crate::keypath_text::write_keypaths_section;
+use crate::remap_text::write_remaps_section;
 
 /// Current text format version emitted by [`encode_text`].
 pub const TEXT_FORMAT_VERSION: u32 = 1;
@@ -52,6 +53,7 @@ pub fn encode_text(module: &ZirModule, interner: &Interner) -> Result<String, Co
     write_regions_section(&mut out, module);
     write_funcs_section(&mut out, module, interner);
     write_keypaths_section(&mut out, module, interner);
+    write_remaps_section(&mut out, module, interner);
     out.push_str(")\n");
     Ok(out)
 }

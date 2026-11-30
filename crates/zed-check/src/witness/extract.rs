@@ -303,9 +303,9 @@ pub(crate) fn resolve_sym_only(
     for (idx, &(k_sym, _, k_ty)) in ctx.key_params.iter().enumerate() {
         if sym == k_sym {
             if ctx.key_params.len() == 1
-                && let Some(TypeNode::Tuple(elems)) = ctx.arena.get(k_ty)
+                && let Some(arity) = uniform_tuple_arity(ctx.arena, k_ty)
             {
-                return KeyExpr::Tuple((0..elems.len() as u32).map(KeyExpr::Coord).collect());
+                return KeyExpr::Tuple((0..arity as u32).map(KeyExpr::Coord).collect());
             }
             return KeyExpr::Coord(idx as u32);
         }
@@ -342,9 +342,9 @@ fn resolve_name(
         };
         if same {
             if ctx.key_params.len() == 1
-                && let Some(TypeNode::Tuple(elems)) = ctx.arena.get(k_ty)
+                && let Some(arity) = uniform_tuple_arity(ctx.arena, k_ty)
             {
-                return KeyExpr::Tuple((0..elems.len() as u32).map(KeyExpr::Coord).collect());
+                return KeyExpr::Tuple((0..arity as u32).map(KeyExpr::Coord).collect());
             }
             return KeyExpr::Coord(idx as u32);
         }
@@ -373,12 +373,27 @@ fn try_tuple_index(
     if !same {
         return None;
     }
-    let Some(TypeNode::Tuple(elems)) = ctx.arena.get(k_ty) else {
-        return None;
-    };
+    let arity = uniform_tuple_arity(ctx.arena, k_ty)?;
     let idx = eval_const_int(ctx.ast, ctx.interner, index)?.as_small()?;
     let u = u32::try_from(idx).ok()?;
-    ((u as usize) < elems.len()).then_some(u)
+    ((u as usize) < arity).then_some(u)
+}
+
+fn uniform_tuple_arity(arena: &zed_types::TypeArena, ty: zed_types::TypeId) -> Option<usize> {
+    match arena.get(ty)? {
+        TypeNode::Tuple(elems) => Some(elems.len()),
+        TypeNode::Union(members) if !members.is_empty() => {
+            let first = match arena.get(members[0])? {
+                TypeNode::Tuple(elems) => elems.len(),
+                _ => return None,
+            };
+            members
+                .iter()
+                .all(|&m| matches!(arena.get(m), Some(TypeNode::Tuple(e)) if e.len() == first))
+                .then_some(first)
+        }
+        _ => None,
+    }
 }
 
 fn parse_rat_lexeme(raw: &str) -> Option<Rat> {

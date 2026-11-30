@@ -14,7 +14,8 @@ use crate::facts::{
     ZirType,
 };
 use crate::ir::{FuncId, NodeId, RegionId, ValueDef, ValueOrigin, ZirModule};
-use crate::keypath_text::parse_keypaths_section;
+use crate::keypath_text::parse_keypaths_body;
+use crate::remap_text::parse_remaps_body;
 use crate::validate::validate_module;
 
 pub(crate) fn decode_text_impl(
@@ -52,8 +53,21 @@ pub(crate) fn decode_text_impl(
     parse_nodes_section(&mut lex, &mut module, interner)?;
     parse_regions_section(&mut lex, &mut module)?;
     parse_funcs_section(&mut lex, &mut module, interner)?;
-    if lex.peek_lparen() {
-        parse_keypaths_section(&mut lex, &mut module, interner)?;
+    let mut saw_keypaths = false;
+    let mut saw_remaps = false;
+    while lex.peek_lparen() {
+        lex.expect_lparen()?;
+        match lex.next_atom()? {
+            "keypaths" if !saw_keypaths => {
+                saw_keypaths = true;
+                parse_keypaths_body(&mut lex, &mut module, interner)?;
+            }
+            "remaps" if !saw_remaps => {
+                saw_remaps = true;
+                parse_remaps_body(&mut lex, &mut module, interner)?;
+            }
+            other => return Err(lex.err(format!("unexpected trailing section `{other}`"))),
+        }
     }
 
     lex.expect_rparen()?;

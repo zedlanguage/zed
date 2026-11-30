@@ -276,18 +276,26 @@ fn zir_scaling_suite() -> TestRes {
         build_collections_pipeline,
         |(module, interner)| {
             assert!(validate_module(module).is_ok());
-            if let Ok(plan) = plan_module_rc(module) {
+            let plan_res = plan_module_rc(module);
+            assert!(plan_res.is_ok());
+            if let Ok(plan) = plan_res {
                 assert!(verify_rc_balance(module, &plan).is_ok());
                 black_box(plan.op_counts());
             }
-            if let Ok(h) = alpha_hash_module(module, interner) {
+            let hash_res = alpha_hash_module(module, interner);
+            assert!(hash_res.is_ok());
+            if let Ok(h) = hash_res {
                 black_box(h);
             }
-            if let Ok(bin) = encode_binary(module, interner) {
+            let bin_res = encode_binary(module, interner);
+            assert!(bin_res.is_ok());
+            if let Ok(bin) = bin_res {
                 let mut i2 = Interner::new();
                 assert!(decode_binary(&bin, &mut i2).is_ok());
             }
-            if let Ok(txt) = encode_text(module, interner) {
+            let txt_res = encode_text(module, interner);
+            assert!(txt_res.is_ok());
+            if let Ok(txt) = txt_res {
                 let mut i3 = Interner::new();
                 assert!(decode_text(&txt, &mut i3).is_ok());
             }

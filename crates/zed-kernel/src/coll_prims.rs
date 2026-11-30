@@ -40,6 +40,9 @@ impl EvalSession<'_, '_> {
             Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
             Prim::MapMake => eval_coll_make(true, prim, args)?,
             Prim::SetMake => eval_coll_make(false, prim, args)?,
+            Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
+                self.eval_remap_prim(prim, args)?
+            }
             _ => self.eval_map_set_prim(prim, args)?,
         };
         Ok(EvalOutcome::Value(val))

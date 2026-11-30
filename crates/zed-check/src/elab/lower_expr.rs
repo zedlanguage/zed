@@ -107,6 +107,7 @@ fn run_step(
         }
         LowerStep::Record(rs) => run_record_step(ctx, rs, work, vals),
         LowerStep::Coll(cs) => crate::elab::lower_expr_coll::run_coll_step(ctx, cs, vals),
+        LowerStep::Remap(rs) => crate::elab::lower_remap::run_remap_step(ctx, *rs, vals),
         other => step_control_flow(ctx, other, work, vals),
     }
 }
@@ -303,7 +304,7 @@ const fn binop_to_prim(op: BinOp) -> PrimOp {
 }
 
 impl ZirLowerer<'_> {
-    fn try_zir<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
+    pub(crate) fn try_zir<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
         match res {
             Ok(v) => v,
             Err(e) => {

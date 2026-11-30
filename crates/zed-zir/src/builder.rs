@@ -16,6 +16,7 @@ use crate::ir::{
 };
 use crate::keypath::ValueKeyPath;
 use crate::keypath_hash::validate_keypath_entry;
+use crate::remap::NodeRemapInfo;
 
 /// Parameter descriptor passed when creating a region.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +58,7 @@ impl ParamSpec {
 pub struct ModuleBuilder {
     module: ZirModule,
     keypath_seen: BitSet,
+    remap_seen: BitSet,
 }
 
 impl ModuleBuilder {
@@ -66,6 +68,7 @@ impl ModuleBuilder {
         Self {
             module: ZirModule::new(),
             keypath_seen: BitSet::new(),
+            remap_seen: BitSet::new(),
         }
     }
 
@@ -202,6 +205,17 @@ impl ModuleBuilder {
             });
         }
         self.module.keypaths.push(kp);
+        Ok(())
+    }
+
+    pub(crate) fn push_remap_unchecked(&mut self, info: NodeRemapInfo) -> Result<(), ZirError> {
+        if !self.remap_seen.insert(info.node.index()) {
+            return Err(ZirError::InvalidRemap {
+                node: info.node,
+                reason: "duplicate remap metadata on node",
+            });
+        }
+        self.module.remaps.push(info);
         Ok(())
     }
 

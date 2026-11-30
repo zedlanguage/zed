@@ -33,7 +33,8 @@ pub(crate) fn try_check_coll_method(
     let recv_arg = args.first()?;
     let rest = &args[1..];
     let atoms_r = extract_atoms(&mut env.arena, recv_arg.ty);
-    let pure_r = without_atoms(&mut env.arena, recv_arg.ty);
+    let raw_pure = without_atoms(&mut env.arena, recv_arg.ty);
+    let pure_r = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let node = env.arena.get(pure_r)?.clone();
 
     let (mut atoms, core) = match node {

@@ -74,6 +74,12 @@ pub(crate) const fn prim_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
         PrimOp::RangeGet => Some((67, "range-get")),
         PrimOp::RangeContains => Some((68, "range-contains")),
         PrimOp::RangeSlice => Some((69, "range-slice")),
+        PrimOp::Reindex => Some((70, "reindex")),
+        PrimOp::Group => Some((71, "group")),
+        PrimOp::Discard => Some((72, "discard")),
+        PrimOp::MapInverse => Some((73, "map-inverse")),
+        PrimOp::MapImage => Some((74, "map-image")),
+        PrimOp::Classes => Some((75, "classes")),
         PrimOp::TupleGet(_)
         | PrimOp::AtomWrap(_)
         | PrimOp::AtomIs(_)
@@ -151,6 +157,12 @@ pub(crate) const fn prim_from_simple_tag(tag: u8) -> Option<PrimOp> {
         67 => Some(PrimOp::RangeGet),
         68 => Some(PrimOp::RangeContains),
         69 => Some(PrimOp::RangeSlice),
+        70 => Some(PrimOp::Reindex),
+        71 => Some(PrimOp::Group),
+        72 => Some(PrimOp::Discard),
+        73 => Some(PrimOp::MapInverse),
+        74 => Some(PrimOp::MapImage),
+        75 => Some(PrimOp::Classes),
         _ => None,
     }
 }
@@ -224,6 +236,12 @@ pub(crate) fn prim_from_simple_text(name: &str) -> Option<PrimOp> {
         "range-get" => Some(PrimOp::RangeGet),
         "range-contains" => Some(PrimOp::RangeContains),
         "range-slice" => Some(PrimOp::RangeSlice),
+        "reindex" => Some(PrimOp::Reindex),
+        "group" => Some(PrimOp::Group),
+        "discard" => Some(PrimOp::Discard),
+        "map-inverse" => Some(PrimOp::MapInverse),
+        "map-image" => Some(PrimOp::MapImage),
+        "classes" => Some(PrimOp::Classes),
         _ => None,
     }
 }

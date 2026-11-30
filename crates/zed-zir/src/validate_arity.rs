@@ -55,26 +55,7 @@ fn validate_node_arity(
             expect_in(rid, nid, 0, inputs.len())?;
             expect_out(rid, nid, 1, outputs.len())
         }
-        NodeKind::Prim(op) => {
-            let arity = op.arity();
-            if !arity.matches(inputs.len()) {
-                return Err(ZirError::ArityMismatch {
-                    region: rid,
-                    node: nid,
-                    expected: arity.expected_count(),
-                    got: inputs.len(),
-                });
-            }
-            if matches!(op, crate::ir::PrimOp::MapMake) && !inputs.len().is_multiple_of(2) {
-                return Err(ZirError::ArityMismatch {
-                    region: rid,
-                    node: nid,
-                    expected: inputs.len() + 1,
-                    got: inputs.len(),
-                });
-            }
-            expect_out(rid, nid, 1, outputs.len())
-        }
+        NodeKind::Prim(op) => check_prim_arity(rid, nid, op, inputs, outputs),
         NodeKind::LoadParam { index } => {
             expect_in(rid, nid, 0, inputs.len())?;
             expect_out(rid, nid, 1, outputs.len())?;
@@ -116,6 +97,41 @@ fn validate_node_arity(
         } => check_else_handle(module, rid, nid, body, arms, default_arm, inputs, outputs),
         NodeKind::PortCall { op, .. } => check_port_call(rid, nid, op, inputs, outputs),
     }
+}
+
+fn check_prim_arity(
+    rid: RegionId,
+    nid: NodeId,
+    op: crate::ir::PrimOp,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) -> Result<(), ZirError> {
+    let arity = op.arity();
+    if !arity.matches(inputs.len()) {
+        return Err(ZirError::ArityMismatch {
+            region: rid,
+            node: nid,
+            expected: arity.expected_count(),
+            got: inputs.len(),
+        });
+    }
+    if matches!(op, crate::ir::PrimOp::MapMake) && !inputs.len().is_multiple_of(2) {
+        return Err(ZirError::ArityMismatch {
+            region: rid,
+            node: nid,
+            expected: inputs.len() + 1,
+            got: inputs.len(),
+        });
+    }
+    if matches!(op, crate::ir::PrimOp::Reindex) && inputs.len() > 3 {
+        return Err(ZirError::ArityMismatch {
+            region: rid,
+            node: nid,
+            expected: 3,
+            got: inputs.len(),
+        });
+    }
+    expect_out(rid, nid, 1, outputs.len())
 }
 
 #[expect(

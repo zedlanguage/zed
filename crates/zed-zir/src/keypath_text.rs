@@ -47,7 +47,7 @@ pub(crate) fn write_keypaths_section(out: &mut String, module: &ZirModule, inter
     out.push_str(")\n");
 }
 
-fn write_transform_text(out: &mut String, transform: &LineageTransform) {
+pub(crate) fn write_transform_text(out: &mut String, transform: &LineageTransform) {
     out.push_str("(transform ");
     match transform {
         LineageTransform::Root => out.push_str("root"),
@@ -105,14 +105,12 @@ fn write_step_text(out: &mut String, step: &KeyStep, interner: &Interner) {
     }
 }
 
-/// Parses the optional `(keypaths ...)` section into `module.keypaths`.
-pub(crate) fn parse_keypaths_section(
+/// Parses the body of a `(keypaths ...)` section (after `(keypaths` has been consumed).
+pub(crate) fn parse_keypaths_body(
     lex: &mut TextLexer<'_>,
     module: &mut ZirModule,
     interner: &mut Interner,
 ) -> Result<(), CodecError> {
-    lex.expect_lparen()?;
-    lex.expect_kw("keypaths")?;
     while !lex.peek_rparen() {
         lex.expect_lparen()?;
         lex.expect_kw("kp")?;
@@ -148,7 +146,9 @@ pub(crate) fn parse_keypaths_section(
     lex.expect_rparen()
 }
 
-fn parse_transform_text(lex: &mut TextLexer<'_>) -> Result<LineageTransform, CodecError> {
+pub(crate) fn parse_transform_text(
+    lex: &mut TextLexer<'_>,
+) -> Result<LineageTransform, CodecError> {
     lex.expect_lparen()?;
     lex.expect_kw("transform")?;
     let transform = if lex.peek_lparen() {

@@ -445,7 +445,7 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
         && let Some(name) = ctx.interner.resolve(path[0])
         && let Some(prim) = lower_builtin_type_name(&mut ctx.env.arena, name)
     {
-        if name == "NaN" {
+        if matches!(name, "NaN" | "String" | "Utf8String") {
             ctx.env.resolved_builtin_spans.insert(span);
         }
         ctx.out.push(prim);

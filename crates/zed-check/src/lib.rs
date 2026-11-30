@@ -18,6 +18,9 @@ pub mod diag;
 pub mod elab;
 pub mod env;
 pub mod failure;
+pub mod group;
+mod group_as_into;
+mod group_parse;
 pub mod infer;
 mod infer_call;
 mod infer_ctrl;
@@ -39,6 +42,10 @@ mod ops_num;
 pub mod record;
 mod record_ctor;
 mod record_expr;
+pub mod remap;
+mod remap_filter;
+mod remap_lit;
+mod remap_ops;
 pub mod repairs;
 pub mod tx;
 pub mod ty_lower;
@@ -47,10 +54,13 @@ mod ufcs_buckets;
 mod ufcs_coherence;
 pub mod witness;
 
-use zed_intern::Interner;
-use zed_resolve::{PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
-use zed_span::FileId;
+use zed_domains::Interval;
+use zed_intern::{Interner, SymId};
+use zed_num::Int;
+use zed_resolve::{DefId, PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
+use zed_span::{FileId, Span};
 use zed_syntax::{ParseOutput, parse_module};
+use zed_types::TypeId;
 
 pub use compat::{CheckError, CheckSession, CheckedExpr};
 pub use cone::{
@@ -59,15 +69,25 @@ pub use cone::{
     extract_singleton_const, find_pending_barriers,
 };
 pub use elab::{
-    ElabError, ElaboratedUnit, KernelOracle, elaborate_checked, elaborate_module_source,
-    elaborate_unit_checked, lower_type_to_edge_fact,
+    ElabError, ElaboratedAsInto, ElaboratedUnit, KernelOracle, elaborate_checked,
+    elaborate_module_source, elaborate_unit_checked, lower_as_into_to_zir_and_kernel,
+    lower_cert_to_zir, lower_type_to_edge_fact,
 };
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
+pub use group::{
+    AsIntoClause, CheckedAsInto, IntoKeyLevel, LevelNameSource, MorphismLevel,
+    check_as_into_source, infer_nested_morphism, parse_as_into_clause, peel_morphism_levels,
+    propagate_level_names, reduction_op_word,
+};
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_decl::check_unit;
 pub use record::{
     StructFieldInfo, StructInfo, check_struct_defaults, lower_all_structs, register_struct_decl,
     resolve_named_receiver_ty,
+};
+pub use remap::{
+    CollShape, ConservationOutcome, RemapOpKind, RemapPlan, build_widen_certificate,
+    check_truncate_conservation, extract_collection_shape, type_empty_level_filter,
 };
 pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};
@@ -80,17 +100,86 @@ pub use witness::{
 };
 
 /// Builds the standard prelude augmented with built-in collection type names
-/// (`Map`, `Set`, `Range`, `Vec`) and constructors (`Map`, `Set`, `Bytes`).
+/// (`Map`, `Set`, `Range`, `Vec`), constructors (`Map`, `Set`, `Bytes`), and
+/// calculus-register remap/partition built-ins (`classes`, `reindex`, `discard`,
+/// `discardTopDown`).
 #[must_use]
 pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConfig {
     let mut prelude = PreludeConfig::standard(interner);
     for name in ["Map", "Set", "Range", "Vec", "NaN"] {
         prelude.types.push(interner.intern(name));
     }
-    for name in ["Map", "Set", "Bytes"] {
+    for name in [
+        "Map",
+        "Set",
+        "Bytes",
+        "classes",
+        "reindex",
+        "discard",
+        "discardTopDown",
+    ] {
         prelude.funcs.push(interner.intern(name));
     }
     prelude
+}
+
+pub(crate) fn seed_prelude_func(
+    env: &mut TypeEnv,
+    def_id: DefId,
+    sym: SymId,
+    name: &str,
+    span: Span,
+) {
+    let a = &mut env.arena;
+    let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
+        (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
+    let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
+    let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
+    let (arr_any, set_any, map_any, rng_any) = (
+        a.array(any_ty),
+        a.set(any_ty),
+        a.map(any_ty, any_ty),
+        a.range(any_ty),
+    );
+    let len_arg = a.union([arr_any, set_any, map_any, rng_any, str_ty, a.bytes_ty]);
+
+    let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
+        "abs" => (vec![int_ty], non_neg_int),
+        "min" | "max" => (vec![int_ty, int_ty], int_ty),
+        "len" => (vec![len_arg], non_neg_int),
+        "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
+        "show" => (vec![any_ty], str_ty),
+        "print" => (vec![any_ty], unit_ty),
+        "int" => (vec![num_ty], int_ty),
+        "f64" => (vec![num_ty], f64_ty),
+        "f32" => (vec![num_ty], f32_ty),
+        _ => return,
+    };
+    let fn_ty = env.arena.func(param_tys.iter().copied(), ret_ty);
+    let params: Vec<ParamSig> = param_tys
+        .into_iter()
+        .map(|ty| ParamSig {
+            name: sym,
+            positional: true,
+            ty,
+            has_default: false,
+            span,
+        })
+        .collect();
+    let _ = env.def_types.insert(def_id, fn_ty);
+    env.fn_sigs.insert(
+        def_id,
+        FnSig {
+            def_id,
+            name: sym,
+            params,
+            ret_ty,
+            is_method: false,
+            is_prelude: true,
+            span,
+            ret_span: None,
+        },
+    );
 }
 
 /// End-to-end pure convenience pipeline: parses `source`, resolves names against

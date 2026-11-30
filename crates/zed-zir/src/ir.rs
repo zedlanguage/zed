@@ -16,6 +16,7 @@ use zed_span::Span;
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
 use crate::keypath::ValueKeyPath;
+use crate::remap::NodeRemapInfo;
 
 pub use crate::ir_ops::{ApplyTarget, ConstVal, ElseArm, NodeKind, PortOp, PrimArity, PrimOp};
 
@@ -244,6 +245,8 @@ pub struct ZirModule {
     pub else_arm_pool: Vec<ElseArm>,
     /// Optional provenance keypath attachments (empty when provenance is unrequested).
     pub keypaths: Vec<ValueKeyPath>,
+    /// Optional remap conservation & injectivity certificate attachments (`R3-02a`).
+    pub remaps: Vec<NodeRemapInfo>,
 }
 
 impl ZirModule {
@@ -263,6 +266,7 @@ impl ZirModule {
             region_pool: Vec::new(),
             else_arm_pool: Vec::new(),
             keypaths: Vec::new(),
+            remaps: Vec::new(),
         }
     }
 
@@ -324,5 +328,11 @@ impl ZirModule {
     #[must_use]
     pub fn keypath_of(&self, value: ValueId) -> Option<&ValueKeyPath> {
         self.keypaths.iter().find(|kp| kp.value == value)
+    }
+
+    /// Returns the optional [`NodeRemapInfo`] attached to `node`, if present.
+    #[must_use]
+    pub fn remap_of(&self, node: NodeId) -> Option<&NodeRemapInfo> {
+        self.remaps.iter().find(|r| r.node == node)
     }
 }

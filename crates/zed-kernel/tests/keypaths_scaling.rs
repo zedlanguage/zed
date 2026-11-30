@@ -163,6 +163,8 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
             let mut lm = LineageMap::new();
             let base_seed = KeyPath::root().digest(interner);
             let mut shard_acc = 0u64;
+            let mut prev_kp: Option<KeyPath> = None;
+            let mut root_kp: Option<KeyPath> = None;
             for i in 0..n {
                 let kp = KeyPath::from_steps(vec![
                     KeyStep::Rank((i / 8) as u64),
@@ -173,21 +175,17 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
                 shard_acc = shard_acc.wrapping_add(kp.shard_for_prefix(2, 64, interner));
                 let seed = kp.derive_prng_seed(base_seed, interner);
                 shard_acc = shard_acc.wrapping_add(u64::from(seed.as_bytes()[0]));
-                let parent_src = if i % 8 == 0 {
-                    Vec::new()
-                } else {
-                    vec![KeyPath::from_steps(vec![
-                        KeyStep::Rank((i / 8) as u64),
-                        KeyStep::Field(f_col),
-                        KeyStep::SeqKey((i - 1) as u64),
-                    ])]
-                };
+                let parent_src: Vec<KeyPath> = prev_kp.into_iter().collect();
+                if i == 0 {
+                    root_kp = Some(kp.clone());
+                }
                 let origin = Origin::new(
                     FactAddr::new(d, kp.clone()),
                     Span::synthetic(),
                     parent_src.first().cloned(),
                     OriginKind::MapEntry,
                 );
+                prev_kp = Some(kp.clone());
                 lm.record(LineageEntry {
                     target: kp,
                     sources: parent_src,
@@ -195,14 +193,12 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
                     failure_atom: None,
                 });
             }
-            let tail = KeyPath::from_steps(vec![
-                KeyStep::Rank(((n - 1) / 8) as u64),
-                KeyStep::Field(f_col),
-                KeyStep::SeqKey((n - 1) as u64),
-            ]);
-            let chain = lm.trace_back(&tail);
-            assert!(!chain.is_empty());
-            black_box((shard_acc, lm.len(), chain.len()));
+            assert!(prev_kp.is_some() && root_kp.is_some());
+            if let (Some(tail), Some(root)) = (prev_kp, root_kp) {
+                let chain = lm.trace_back(&tail);
+                assert_eq!(chain, vec![root]);
+                black_box((shard_acc, lm.len(), chain.len()));
+            }
         },
     )?;
     assert_scaling(&rep_map);

@@ -83,25 +83,24 @@ pub(crate) fn resolve_call_with_source(
         return check_struct_ctor_call(env, inputs, site.call_id, struct_def, args, site.span);
     }
 
-    if let Some(ce) = site.callee_expr
-        && let Some(Expr::Name(sym)) = inputs.ast.expr(ce)
-        && let Some(cname) = inputs.interner.resolve(*sym)
-        && crate::coll_ops::is_builtin_coll_ctor_name(cname)
-        && is_prelude_or_unresolved(inputs.resolved, ce)
-    {
-        let cspan = inputs.ast.expr_span(ce).unwrap_or(site.span);
-        return crate::coll_ops::check_coll_ctor(
-            env,
-            inputs.interner,
-            site.call_id,
-            cspan,
-            cname,
-            args,
-            site.span,
-        );
+    if let Some(ty) = try_check_builtin_callee(env, inputs, site, args) {
+        return ty;
     }
 
     if let Some(ty) = try_resolve_direct_call(env, inputs, site, args) {
+        return ty;
+    }
+
+    if site.callee_expr.is_none()
+        && let Some(ty) = crate::remap::try_check_remap_method(
+            env,
+            inputs,
+            site.call_id,
+            site.callee_name,
+            args,
+            site.span,
+        )
+    {
         return ty;
     }
 
@@ -129,6 +128,55 @@ pub(crate) fn resolve_call_with_source(
         format!("cannot call non-function `{name}`"),
     ));
     env.arena.never
+}
+
+fn try_check_builtin_callee(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    let ce = site.callee_expr?;
+    let Some(Expr::Name(sym)) = inputs.ast.expr(ce) else {
+        return None;
+    };
+    let cname = inputs.interner.resolve(*sym)?;
+    if !is_prelude_or_unresolved(inputs.resolved, ce) {
+        return None;
+    }
+    let cspan = inputs.ast.expr_span(ce).unwrap_or(site.span);
+    if crate::coll_ops::is_builtin_coll_ctor_name(cname) {
+        return Some(crate::coll_ops::check_coll_ctor(
+            env,
+            inputs.interner,
+            site.call_id,
+            cspan,
+            cname,
+            args,
+            site.span,
+        ));
+    }
+    if cname == "classes" {
+        return Some(crate::group::check_classes_op(
+            env,
+            inputs.interner,
+            site.call_id,
+            cspan,
+            args,
+            site.span,
+        ));
+    }
+    if crate::remap::is_builtin_remap_fn_name(cname) {
+        return crate::remap::try_check_remap_method(
+            env,
+            inputs,
+            site.call_id,
+            *sym,
+            args,
+            site.span,
+        );
+    }
+    None
 }
 
 fn is_prelude_or_unresolved(resolved: &ResolvedUnit, expr_id: ExprId) -> bool {
@@ -203,7 +251,9 @@ fn try_resolve_direct_call(
                 ));
             }
         }
-        Some(Resolution::Ufcs { candidates, .. }) if !candidates.is_empty() => {
+        Some(Resolution::Ufcs { candidates, .. })
+            if candidates.iter().any(|d| env.fn_sigs.contains_key(d)) =>
+        {
             if candidates.len() == 1
                 && let Some(ty) = try_prelude_len_shortcut(env, inputs, site, candidates[0], args)
             {
