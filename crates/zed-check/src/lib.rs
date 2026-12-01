@@ -55,6 +55,7 @@ mod remap_filter;
 mod remap_lit;
 mod remap_ops;
 pub mod repairs;
+pub mod scan;
 pub mod tx;
 pub mod ty_lower;
 pub mod ufcs;
@@ -105,6 +106,12 @@ pub use record::{
 pub use remap::{
     CollShape, ConservationOutcome, RemapOpKind, RemapPlan, build_widen_certificate,
     check_truncate_conservation, extract_collection_shape, type_empty_level_filter,
+};
+pub use scan::{
+    CheckedScanPlan, E_SCAN_MISSING_IDENTITY, E_SCAN_NON_ASSOCIATIVE, E_SCAN_UNLIFTED_ATOMS,
+    ScanMethodKind, ScanOrderInputs, ScanRefusalReason, ScanStrategyOverride, ScanSynthCtx,
+    derive_scan_output_order, finite_state_cardinality, parse_scan_method_name,
+    scalar_carrier_of_type, synthesize_scan_combiner,
 };
 pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};

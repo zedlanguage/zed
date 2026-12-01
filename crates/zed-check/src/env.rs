@@ -15,12 +15,13 @@ use crate::atom_bubble::AtomBubblePolicy;
 use crate::coll_ops::CollectionOp;
 use crate::match_sound::PatGuardPlan;
 pub use crate::ops_num::type_to_scalar_domain;
-use crate::order::OrderTable;
-use crate::record::StructInfo;
-use crate::remap::{RemapPlan, RemapTable};
-use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
+use crate::{order::OrderTable, record::StructInfo, scan::ScanTable};
+use crate::{
+    remap::{RemapPlan, RemapTable},
+    repairs::DivZeroOrigin,
+};
 
 /// Single parameter signature metadata stored on a callable definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,16 +73,13 @@ pub struct TypedUnit {
     pub selected_calls: DenseMap<u32, DefId>,
     /// Lowered `struct` definitions keyed by their [`DefId`].
     pub structs: FastHashMap<DefId, StructInfo>,
-    /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
-    /// Per-call runtime atom-bubbling policies in formal parameter slot order.
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
-    /// Per-pattern runtime guard and field-ordering plans shared by ZIR and kernel lowering.
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
-    /// Resolved built-in collection operations keyed by expression id.
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
     pub(crate) orders: OrderTable,
+    pub(crate) scans: ScanTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
@@ -191,6 +189,7 @@ pub struct TypeEnv {
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) remaps: RemapTable,
     pub(crate) orders: OrderTable,
+    pub(crate) scans: ScanTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
@@ -269,6 +268,7 @@ impl TypeEnv {
             coll_ops: FastHashMap::default(),
             remaps,
             orders: OrderTable::new(),
+            scans: ScanTable::new(),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -490,6 +490,7 @@ impl TypeEnv {
             coll_ops: self.coll_ops,
             remaps: self.remaps.plans,
             orders: self.orders,
+            scans: self.scans,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags: bag,
         }

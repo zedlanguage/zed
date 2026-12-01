@@ -20,12 +20,15 @@ mod monotone;
 mod propagate;
 mod slice_diag;
 
+pub(crate) use ast_walk::{contains_control_or_discarded_stmt, push_expr_children};
 pub(crate) use check::{
     expected_builtin_method_param_types, try_check_order_field, try_check_order_method,
 };
+pub(crate) use check_slice::extract_order_coll_shape;
 pub use chunk::{ChunkByCertificate, ChunkByGrouping, synthesize_chunk_by_cert};
 pub use discharge::{SortPruningDecision, SortPruningPlan, SortRequest, discharge_sort_pruning};
 pub use field_alg::canonicalize_key_expr;
+pub(crate) use field_alg::{array_len_bounds, preserve_array_len_type};
 pub use lattice::{OrderDir, OrderKeyId, OrderRelation, SeqOrderFact};
 pub use mono_alg::{Monotonicity, propagate_monotone_order};
 pub use monotone::{

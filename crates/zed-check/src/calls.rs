@@ -149,6 +149,9 @@ fn try_check_builtin_method(
     ) {
         return Some(ty);
     }
+    if let Some(ty) = crate::scan::try_check_scan_method(env, inputs, site, args) {
+        return Some(ty);
+    }
     crate::coll_methods::try_check_coll_method(
         env,
         inputs.interner,

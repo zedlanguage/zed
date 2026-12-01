@@ -88,6 +88,15 @@ mod remap_codec;
 mod remap_emit;
 mod remap_hash;
 mod remap_text;
+/// Canonical ZIR prefix-scan descriptors, algebraic combiner algebra, Blelloch lowering, and evaluator (`R3-02b2`).
+pub mod scan;
+mod scan_eval;
+mod scan_hash;
+mod scan_lower;
+mod scan_lower_driver;
+mod scan_lower_ext;
+mod scan_lower_ops;
+mod scan_validate;
 /// Static thread-escape and share-point analysis for RC specialization (§2.5, `R3-04`).
 pub mod share;
 mod share_analyze;
@@ -150,6 +159,16 @@ pub use remap::{
     EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, RemapMoveKind,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirClassesMode, ZirEdgeInvertibility,
     ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
+};
+pub use scan::{
+    AffineElem, AssociativeCombiner, AtomicCombiner, BlellochPhase, ExtInt, FsmMap, MAX_FSM_STATES,
+    MAX_MATRIX_DIM, SCAN_LOWER_HASH_TAG, SCAN_PLAN_HASH_TAG, ScanAlgebraicProof, ScanCombineSlot,
+    ScanDirection, ScanError, ScanExecutionStrategy, ScanIdentity, ScanLoweredIr, ScanMonoidOp,
+    ScanPlan, ScanScalarCarrier, ScanSemiring, SemiringMatrix, affine_identity, apply_affine,
+    apply_fsm, apply_matrix, blelloch_scan_monoid, canonical_monoid_identity, compose_affine,
+    compose_fsm, compose_matrix, compute_scan_lowered_digest, compute_scan_plan_digest,
+    fsm_identity, is_exact_associative_monoid, is_valid_monoid_pair, is_valid_semiring_carrier,
+    lower_scan_plan_to_zir, matrix_identity, sequential_scan_monoid, validate_scan_plan,
 };
 pub use share::{
     FuncShareSummary, PromoteKind, PromoteSite, RcKind, ShareError, ShareMode, SharePlan,

@@ -56,6 +56,11 @@ pub(crate) fn expected_builtin_method_param_types(
     if let Some(order_exp) = expected_order_method_param_types(env, inputs, method, recv_ty, args) {
         return Some(order_exp);
     }
+    if let Some(scan_exp) =
+        crate::scan::expected_scan_method_param_types(env, inputs, method, recv_ty, args)
+    {
+        return Some(scan_exp);
+    }
     crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
 }
 
