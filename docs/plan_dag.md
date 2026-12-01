@@ -5,19 +5,21 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 8a (L18 Parallel Frontier: R3-02h-audit, R3-02b2/seq-order, R3-03a1/fold-rt & R3-03b1/verify-farkas)
+Current wave: Wave 8b (R3-04/share-ana, R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish)
 
 ## Status
 
-### Wave 8a Active — 4 Parallel L18 Frontier Goals (`3/10` Rings, `31/71` Macro Goals, `154/312` Tasks Done Across All `71/71` Sub-DAGs)
+### Wave 8b Active — `3/10` Rings, `33/71` Macro Goals, `158/312` Tasks Done Across All `71/71` Sub-DAGs
 
-- **`R3-02h` sealed (`be8659249`, `d6d5d044d`, `a4ca2651f`, `494e4697c`):** Layer-0 hardening, sealed-layer soundness fixes, Perceus+ Outcome-Conditioned Argument Restitution & Dying-Aggregate Field Takes (`1.00x` `O(1)` loop heap bytes), and canonical-source agent diagnostics/CLI (`4/4` tasks Done), unlocking a **4-way parallel L18 frontier** across Ring `R3` (with 8 false serial edges eliminated across `R3`–`R9`, cutting critical-path depth to `38` levels).
-- **Active now on L18 (4 concurrent macro goals):**
-  - **`R3-02h-audit` (`audit-r1` active):** Wave 7d Part 1 sealed (`3e7063be6`..`0f83d435c`, `953/953` hardware-PMU tests PASS); Part 2 Tracks B–F (`zed-{zir,check,stage,codegen,driver}` & `zedc`) closing Round-1 remediation, followed by pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`) before `R3-03a2`.
-  - **`R3-02b2` (`seq-order` active, `@rust-standards, @audit-types`):** stable-key `Seq` order relation, `chunkBy`, sort pruning, and range-slice views (leading into `scan-comb`, `join-3reg`, and `join-codegen`).
-  - **`R3-03a1` (`fold-rt` active, `@w-intern-hash`):** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt` (unlocking both `R3-03a2` and parallel `R3-04`).
-  - **`R3-03b1` (`cert-schema`, `farkas-cert` active, `@audit-solvers`):** self-contained `zed-verify` certificate schema, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and Lean 4 `--trust=0` audit scaffold.
-- **Pipelined N-1 Ring Audits:** `R3-audit`..`R9-audit` run one ring behind active development (`R(k)-audit` converges before `R(k+2)` starts, with `R8-audit` and `R9-audit` closing final completion).
+- **Massive Wave 8a seal pushed (`f8564edf3`..`75679f2a8` — `798` suites / `2,368` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
+  - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt` (unlocking `R3-04`).
+  - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
+  - **`R3-02b2/seq-order` (`55c49c181`, `75679f2a8`) Done:** persistent `Seq` runtime + static order-relation lattice, `chunkBy` certs, sort pruning, and `O(log n)` range slices (unlocking `scan-comb` and `join-3reg`).
+  - **Wave 7d Part 1 & Part 2 + Part 3 Track 1 (`0a00c753c`) sealed:** all Tracks A–F cross-review remediations plus iterative explicit-worklist `Drop` and `O(1)` consuming accessors for `zed-kernel::Value` landed cleanly.
+- **Active now across 3 concurrent goals:**
+  - **`R3-04` (`share-ana` active, `@w-intern-hash`):** static thread-escape share analysis for RC specialization in `crates/zed-zir/src/share*.rs` (leading into `heartbeat` and `par-fold`).
+  - **`R3-02b2` (`scan-comb` & `join-3reg` ready):** prefix scan lowering/associative combiner synthesis and 3-region relational joins (`join-codegen` next).
+  - **`R3-02h-audit` (`audit-r1` active):** finishing the last 3 cross-crate polish items ahead of pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`).
 
 ## How to read it
 
@@ -89,10 +91,10 @@ Current wave: Wave 8a (L18 Parallel Frontier: R3-02h-audit, R3-02b2/seq-order, R
 | 17 | R3-02h | Done: R3 sealed-layer soundness, Layer-0 hardening, Perceus+ RC restitution, and canonical-source agent diagnostics/CLI | L | yes | R3-02b1 | `crates/zed-check`, `crates/zed-types`, `crates/zed-stage`, `crates/zed-zir`, `crates/zed-codegen`, `crates/zed-diag`, `crates/zed-driver`, `crates/zedc`, `crates/zed-ds`, `crates/zed-intern`, `crates/zed-num`, `crates/zed-span`, `crates/zed-benchkit`, `crates/zed-rt` |
 | 18 | R3-02b2 | Active: R3 ordered sequences, prefix scans, and 3-region relational joins | L | yes | R3-02h | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver` |
 | 18 | R3-02h-audit | Active: Multi-reviewer cross-review remediation and Round-2 convergence for R0–R3-02h (runs concurrently with L18 frontier, joins before R3-03a2) | M | yes | R3-02h | `crates/zed-check`, `crates/zed-zir`, `crates/zed-stage`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zedc`, `crates/zed-rt` |
-| 18 | R3-03a1 | Active [w-intern-hash]: R3 canonical balanced-tree reductions and compensated float fold planner/runtime in zed-opt | M | yes | R3-02h | `crates/zed-opt` |
-| 18 | R3-03b1 | Active [audit-solvers]: zed-verify self-contained certificate schema, 3-opcode Farkas/Gomory-Chvatal verifier (zero zed-domains/zed-opt dep), and Lean 4 --trust=0 scaffold | M | yes | R3-02h | `crates/zed-verify`, `verify/lean/` |
+| 18 | R3-03a1 | Done: R3 canonical balanced-tree reductions and compensated float fold planner/runtime in zed-opt | M | yes | R3-02h | `crates/zed-opt` |
+| 18 | R3-03b1 | Done: zed-verify self-contained certificate schema, 3-opcode Farkas/Gomory-Chvatal verifier (zero zed-domains/zed-opt dep), and Lean 4 --trust=0 scaffold | M | yes | R3-02h | `crates/zed-verify`, `verify/lean/` |
 | 19 | R3-03a2 | R3 28 algebraic rewrite laws over RVSDG with certificates and Weld builder loop/map-filter-fold fusion | L | yes | R3-02b2, R3-03a1, R3-02h-audit | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
-| 19 | R3-04 | zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03a1 | `crates/zed-rt`, `crates/zed-zir`, `crates/zed-codegen` |
+| 19 | R3-04 | Active: zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03a1 | `crates/zed-rt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 20 | R3-03b2 | zed-verify independent 28-law replay, Weld fusion equivalence checker, and adversarial certificate mutation audit | L | yes | R3-03a2, R3-03b1 | `crates/zed-verify` |
 | 21 | R3-audit | Pipelined N-1 multi-reviewer cross-review convergence for Ring R3 (concurrent with R4; funnels into R4-02b ahead of R5) | M | yes | R3-03b2, R3-04 | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
 | 21 | R4-01a | R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-03b2, R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
@@ -290,19 +292,19 @@ Current wave: Wave 8a (L18 Parallel Frontier: R3-02h-audit, R3-02b2/seq-order, R
 | R3-02h-audit | r2-review | Round-2 multi-reviewer cross-review pass (>= 3 independent external reviewers + independent orchestrator pass) over R0–R3-02h crates, tests, and hardware-PMU scaling benchmarks | audit-r1 | `crates/zed-check`, `crates/zed-zir`, `crates/zed-stage`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zedc`, `crates/zed-rt` |
 | R3-02h-audit | r2-remediate | Independently evaluate every Round-2 finding on its own merits against source, design/, and RUST_STANDARDS.md, back-patching confirmed findings concurrently with L18 frontier | r2-review | `crates/zed-check`, `crates/zed-zir`, `crates/zed-stage`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zedc`, `crates/zed-rt` |
 | R3-02h-audit | r2-seal | Confirm monotone convergence with zero open confirmed findings and pass all downstream workspace tests and hardware-PMU scaling benchmarks before R3-03a2 | r2-remediate | `crates/zed-driver`, `crates/zedc` |
-| R3-02b2 | seq-order | Active [rust-standards, audit-types]: Stable-key Seq order relation, chunkBy, sort pruning, and range-slice views | none | `crates/zed-rt/src/seq.rs`, `crates/zed-check/src/order.rs` |
+| R3-02b2 | seq-order | Done: Stable-key Seq order relation, chunkBy, sort pruning, and range-slice views | none | `crates/zed-rt/src/seq.rs`, `crates/zed-check/src/order.rs` |
 | R3-02b2 | scan-comb | Prefix scan lowering, tupling, and associative combiner synthesis | seq-order | `crates/zed-check/src/scan.rs`, `crates/zed-zir/src/scan.rs` |
 | R3-02b2 | join-3reg | Three-region binary and n-way relational joins, diff, and range-algebra join domains | seq-order | `crates/zed-check/src/join.rs`, `crates/zed-rt/src/join.rs` |
 | R3-02b2 | join-codegen | Native Cranelift lowering for PAM trees, scans, joins, and corpus parity checks | scan-comb, join-3reg | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_joins.rs` |
-| R3-03a1 | fold-rt | Active [w-intern-hash]: Canonical balanced-tree and compensated float fold planner/runtime in zed-opt | none | `crates/zed-opt/src/fold_plan.rs` |
+| R3-03a1 | fold-rt | Done: Canonical balanced-tree and compensated float fold planner/runtime in zed-opt | none | `crates/zed-opt/src/fold_plan.rs` |
 | R3-03a2 | laws-28 | 28 algebraic rewrite laws over RVSDG with certificates | none | `crates/zed-opt/src/laws.rs` |
 | R3-03a2 | weld-fuse | Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
-| R3-03b1 | cert-schema | Active [audit-solvers]: Self-contained ZIR rewrite, fusion, and algebra certificate IR decoupled from zed-opt | none | `crates/zed-verify/src/cert.rs` |
-| R3-03b1 | farkas-cert | Active [audit-solvers]: Three-opcode Farkas and Gomory-Chvatal linear contradiction verifier in zed-verify (zero zed-domains dep) plus Lean 4 --trust=0 audit scaffold | cert-schema | `crates/zed-verify/src/farkas.rs`, `verify/lean/ZedVerify.lean` |
+| R3-03b1 | cert-schema | Done: Self-contained ZIR rewrite, fusion, and algebra certificate IR decoupled from zed-opt | none | `crates/zed-verify/src/cert.rs` |
+| R3-03b1 | farkas-cert | Done: Three-opcode Farkas and Gomory-Chvatal linear contradiction verifier in zed-verify (zero zed-domains dep) plus Lean 4 --trust=0 audit scaffold | cert-schema | `crates/zed-verify/src/farkas.rs`, `verify/lean/ZedVerify.lean` |
 | R3-03b2 | law-replay | Independent structural replay verifier for all 28 algebraic rewrite laws | none | `crates/zed-verify/src/law_replay.rs` |
 | R3-03b2 | fuse-check | Independent Weld builder fusion equivalence and memory-plan audit pass | none | `crates/zed-verify/src/fuse_check.rs` |
 | R3-03b2 | mutation-audit | Adversarial negative-control certificate mutation suite ensuring zero false accepts | law-replay, fuse-check | `crates/zed-verify/tests/mutation_audit.rs` |
-| R3-04 | share-ana | Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
+| R3-04 | share-ana | Active [w-intern-hash]: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
 | R3-04 | heartbeat | Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
 | R3-04 | par-fold | Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
 | R3-audit | review-pass | Independent orchestrator plus >= 3 external reviewers audit all Ring R3 crates, unit tests, and hardware-PMU scaling benchmarks concurrently with R4 | none | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
@@ -570,3 +572,11 @@ Implemented standalone persistent `WB(3, 2)` weight-balanced augmented trees (`P
 ### R3-02h — 2026-12-01T03:34:34Z
 
 Completed sealed-layer soundness fixes, Layer-0 hardening, Perceus+ RC restitution, and canonical-source agent diagnostics/CLI across 4 verified seal commits (`be8659249`, `d6d5d044d`, `a4ca2651f`, `494e4697c`): iterative Lengauer-Tarjan dominators, loop-nesting-forest WTO, terminal-safe diagnostic rendering, `NaN^0`/`crt` validation, and `zed-benchkit` `WorkExpectation` + PMU toggle (`be8659249`); `else`/match payload & `not_atom` soundness, float narrowing, Euclidean `div` / positive-modulus `mod`, fail-closed `StageLimits`, and `zed-types` congruence/contiguity fixes (`d6d5d044d`, `807/807` hardware-PMU tests PASS); S-Tier Outcome-Conditioned Argument Restitution (`ElseHandle`/`Gamma` untouched-parameter masks) and Dying-Aggregate Field Takes / Residual Shells (`a4ca2651f`: `96.36% R / 100.00% F / 98.00% L`, **`1.00x` `O(1)` loop heap bytes**); and A-Tier `RepairSafety` taxonomy, `active_constraints`, offline 78-rule `zedc explain`, `--fix-plan`, embedded doc-fence-verified `zedc skills`, canonical-source `zedc view`/`query`/`edit --expect-hash`/`dev`/`mem`/`size`/`targets` + `TargetBlocker` (`494e4697c`: `97.35%–97.81% R`), decoupling cross-review remediation/convergence into parallel `R3-02h-audit`.
+
+### R3-03a1 — 2026-12-01T13:52:45Z
+
+Implemented the canonical balanced-tree and compensated float fold planner and runtime in `crates/zed-opt` (`2d3c1e281`), verified inside the Wave 8a seal (`f8564edf3`..`75679f2a8`, `798` workspace suites / `2,368` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1`), unlocking both `R3-03a2` and parallel `R3-04` (`share-ana` -> `heartbeat` -> `par-fold`).
+
+### R3-03b1 — 2026-12-01T13:52:45Z
+
+Implemented the self-contained `zed-verify` certificate IR (`cert-schema`) and 3-opcode Farkas / Gomory-Chvatal linear contradiction verifier (`farkas-cert`, strictly zero `zed-domains` and zero `zed-opt` dependency) alongside a machine-checked Lean 4 soundness proof (`lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS) in `3f48e2f36`, verified in the Wave 8a workspace seal (`798` suites / `2,368` passed / `0` failed / `0` ignored with hardware PMU).
