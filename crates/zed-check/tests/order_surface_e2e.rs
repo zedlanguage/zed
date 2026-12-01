@@ -66,7 +66,7 @@ fn full_pipeline_propagates_order_elides_sort_certifies_chunk_by_and_proves_slic
             g = f.sortBy(z -> z);\n\
             h = g.chunkBy(w -> w);\n\
             s = g.sliceByKey(10..=50);\n\
-            s\n\
+            (h, s)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
@@ -128,7 +128,7 @@ fn strict_opposite_uses_reverse_only_while_non_strict_opposite_stays_stable_sort
             s2 = neg.sort();\n\
             set_rev = Set(3, 1, 2).reverse;\n\
             s3 = set_rev.sort();\n\
-            s3\n\
+            (s1, s2, s3)\n\
         };\n\
         non_strict_rev(xs: [int]) = {\n\
             a = xs.sortBy(x -> x);\n\
@@ -169,7 +169,7 @@ fn power_and_piecewise_monotonicity_in_map_and_field_algebra() -> TestRes {
             s_mix = mix.sortBy(x -> x);\n\
             relu = [-2, -1, 0, 1, 2].map(x -> if x < 0 { 0 } else { x });\n\
             s_relu = relu.sortBy(x -> x);\n\
-            s_relu\n\
+            (s_pos, s_neg, s_mix, s_relu)\n\
         };\n\
         events_ops(evs: [Event]) = {\n\
             by_ts = evs.sortBy(e -> e.ts);\n\
@@ -178,13 +178,13 @@ fn power_and_piecewise_monotonicity_in_map_and_field_algebra() -> TestRes {
             kept_sort = updated.sortBy(e -> e.ts);\n\
             broken = by_ts.map(e -> e with { ts = 0 });\n\
             resorted = broken.sortBy(e -> e.ts);\n\
-            rec_fwd = by_ts.map(e -> { ts: e.ts, s: e.score });\n\
+            rec_fwd = by_ts.map(e -> ({ ts: e.ts, s: e.score }));\n\
             fwd_sort = rec_fwd.sortBy(e -> e.ts);\n\
             buckets = by_ts.chunkBy(e -> e.ts div 60);\n\
             proj = by_ts.map(e -> e.ts);\n\
             proj_sort = proj.sortBy(t -> t);\n\
             win = by_ts.sliceByKey(100..=200);\n\
-            win\n\
+            (same_alpha, kept_sort, resorted, fwd_sort, buckets, proj_sort, win)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
@@ -267,7 +267,7 @@ fn chunk_by_proves_non_empty_inner_chunks_and_slice_by_key_repair_round_trips() 
             s = Set(3, 1, 2);\n\
             a = m.sliceByKey(1..=2);\n\
             b = s.sliceByKey(1, 3);\n\
-            a\n\
+            (a, b)\n\
         };\n";
     let (_, mr, mt, _) = check(map_ok);
     assert!(mr.errors.is_empty(), "{:?}", mr.errors);
@@ -307,7 +307,7 @@ fn control_flow_joins_callees_tuples_named_keys_and_bytes_slices() -> TestRes {
                 false -> [4, 5, 6],\n\
             };\n\
             s_match = m_br.sort();\n\
-            s_match\n\
+            (s_if, s_call, s_early, t, comp, named, s_desc, s_filt, ov, s_bs, k_arr, s_match)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);

@@ -5,6 +5,7 @@
 //! runs in `O(1)` without backtracking node leaks or quadratic rescans.
 
 mod decl;
+mod display;
 mod expr;
 mod expr_postfix;
 mod expr_primary;

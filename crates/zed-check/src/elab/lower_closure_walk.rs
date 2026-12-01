@@ -21,11 +21,20 @@ pub(crate) fn visit_compound_expr(eid: ExprId, expr: &Expr, scratch: &mut Captur
             push_call_args(args, scratch);
             scratch.push_work(CapWork::Expr(*receiver));
         }
-        Expr::Tuple(items) | Expr::Array(items) => {
+        Expr::Tuple(items)
+        | Expr::Array(items)
+        | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             for &it in items.iter().rev() {
                 scratch.push_work(CapWork::Expr(it));
             }
         }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
+            for &(k, v) in entries.iter().rev() {
+                scratch.push_work(CapWork::Expr(v));
+                scratch.push_work(CapWork::Expr(k));
+            }
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         Expr::Record(fields) => {
             for f in fields.iter().rev() {
                 if let Some(v) = f.value {

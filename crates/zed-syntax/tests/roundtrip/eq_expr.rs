@@ -271,6 +271,29 @@ fn push_expr_eq(
                     .zip(ys)
                     .all(|(x, y)| x.name == y.name && push_opt_expr(x.value, y.value, work))
         }
+        (Some(Expr::Display(x)), Some(Expr::Display(y))) => match (x, y) {
+            (zed_syntax::ast::DisplayExpr::Empty, zed_syntax::ast::DisplayExpr::Empty) => true,
+            (zed_syntax::ast::DisplayExpr::Set(xs), zed_syntax::ast::DisplayExpr::Set(ys)) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                for (&a, &b) in xs.iter().zip(ys) {
+                    work.push(EqTask::Expr(a, b));
+                }
+                true
+            }
+            (zed_syntax::ast::DisplayExpr::Map(xs), zed_syntax::ast::DisplayExpr::Map(ys)) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                for (&(k1, v1), &(k2, v2)) in xs.iter().zip(ys) {
+                    work.push(EqTask::Expr(k1, k2));
+                    work.push(EqTask::Expr(v1, v2));
+                }
+                true
+            }
+            _ => false,
+        },
         (
             Some(Expr::Block {
                 stmts: s1,

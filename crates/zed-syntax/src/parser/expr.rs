@@ -95,7 +95,7 @@ impl Parser<'_> {
 
     fn parse_else_body(&mut self, in_head: bool) -> ExprId {
         if !in_head && self.at(TokenKind::LBrace) {
-            self.parse_block_or_record()
+            self.parse_body_block(false)
         } else {
             self.parse_pratt(BP_OR, in_head)
         }
@@ -163,7 +163,7 @@ impl Parser<'_> {
 
     pub(crate) fn parse_lambda_body(&mut self) -> ExprId {
         if self.at(TokenKind::LBrace) {
-            self.parse_block_or_record()
+            self.parse_body_block(false)
         } else {
             self.parse_expr_ctx(false)
         }

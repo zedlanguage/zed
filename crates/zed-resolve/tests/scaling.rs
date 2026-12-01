@@ -13,10 +13,10 @@ use zed_benchkit::{
 };
 use zed_intern::StringInterner;
 use zed_resolve::{
-    ByteEntryKind, DefKind, GrantPolicy, ImportSpec, ImportTarget, LexicalEnv, PackageByteEntry,
-    PinFile, PinKind, PreludeConfig, ScopeKind, UnitGrantInput, UnitGraph, UnitId, Visibility,
-    WorkspaceUnitInput, canonical_import_cycles, check_package_grants, compute_unit_export_address,
-    hash_package_byte_entries, parse_manifest, resolve_unit, resolve_workspace,
+    ByteEntryKind, GrantPolicy, ImportSpec, ImportTarget, PackageByteEntry, PinFile, PinKind,
+    PreludeConfig, UnitGrantInput, UnitGraph, UnitId, WorkspaceUnitInput, canonical_import_cycles,
+    check_package_grants, compute_unit_export_address, hash_package_byte_entries, parse_manifest,
+    resolve_unit, resolve_workspace,
 };
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{AstArena, BinOp, BindTarget, Decl, Expr, Param, Stmt};
@@ -448,31 +448,30 @@ fn bench_r2_package_byte_tree_hash() -> Result<(), BenchError> {
     assert_scaling(&report)
 }
 
-fn bench_shared_name_ufcs_set_lookup() -> Result<(), BenchError> {
+fn bench_shared_name_ufcs_resolution() -> Result<(), BenchError> {
     let report = check_scaling(
-        "zed_resolve_shared_name_ufcs_set",
-        256,
+        "zed_resolve_shared_name_ufcs_end_to_end",
+        64,
         3,
         |n| {
-            let mut interner = StringInterner::new();
-            let prelude = PreludeConfig::standard(&mut interner);
-            let show = interner.intern("show");
-            (prelude, show, n)
+            let mut src = String::with_capacity(n * 110);
+            for i in 0..n {
+                let _ = writeln!(src, "struct T{i:04} {{ v: int }}");
+                let _ = writeln!(src, "T{i:04}.show() -> int = this.v;");
+            }
+            src.push_str("run(a: T0000) -> int {\n  v0000 = a.show();\n");
+            for i in 1..n {
+                let prev = i - 1;
+                let _ = writeln!(src, "  v{i:04} = v{prev:04} + a.show();");
+            }
+            let last = n - 1;
+            let _ = writeln!(src, "  v{last:04}\n}}");
+            parse_with_prelude(&src)
         },
-        |(prelude, show, n)| {
-            let mut env = LexicalEnv::with_prelude(prelude);
-            let sp = Span::new(FileId(0), BytePos(0), BytePos(1));
-            let _ = env.enter_scope(ScopeKind::Unit, UnitId(0), sp);
-            for _ in 0..*n {
-                let _ = env.define_value(*show, DefKind::Func, Visibility::Public, sp, true, true);
-            }
-            let mut acc = 0usize;
-            for _ in 0..*n {
-                if let Some(id) = env.lookup_ufcs_set(*show) {
-                    acc = acc.wrapping_add(id.0 as usize);
-                }
-            }
-            black_box(acc);
+        |(interner, parsed, prelude)| {
+            let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
+            assert!(!resolved.has_errors());
+            black_box(resolved);
         },
     )?;
     assert_scaling(&report)
@@ -489,6 +488,6 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_r2_pin_batch_upsert_and_index()?;
     bench_r2_export_address_hash()?;
     bench_r2_package_byte_tree_hash()?;
-    bench_shared_name_ufcs_set_lookup()?;
+    bench_shared_name_ufcs_resolution()?;
     Ok(())
 }

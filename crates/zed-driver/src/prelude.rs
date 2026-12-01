@@ -206,16 +206,14 @@ fn record_resolution_prelude_refs(
         Resolution::Single(def_id) => {
             maybe_record_prelude_def(*def_id, resolved, loaded, interner, needed);
         }
-        Resolution::Overload(set_id) => {
+        Resolution::Overload(set_id)
+        | Resolution::Ufcs {
+            candidates: set_id, ..
+        } => {
             if let Some(set) = resolved.overload_set(*set_id) {
                 for &def_id in &set.candidates {
                     maybe_record_prelude_def(def_id, resolved, loaded, interner, needed);
                 }
-            }
-        }
-        Resolution::Ufcs { candidates, .. } => {
-            for &def_id in candidates {
-                maybe_record_prelude_def(def_id, resolved, loaded, interner, needed);
             }
         }
         Resolution::UnitQual(_) | Resolution::Error => {}

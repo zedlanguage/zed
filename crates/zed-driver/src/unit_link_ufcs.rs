@@ -192,8 +192,19 @@ fn embedded_prelude_unary_names() -> BTreeSet<String> {
     names
 }
 
-pub(crate) fn resolution_has_unary_def(res: &Resolution, unary_defs: &FastHashSet<DefId>) -> bool {
-    matches!(res, Resolution::Ufcs { candidates, .. } if candidates.iter().any(|d| unary_defs.contains(d)))
+pub(crate) fn resolution_has_unary_def(
+    res: &Resolution,
+    resolved: &ResolvedWorkspace,
+    unary_defs: &FastHashSet<DefId>,
+) -> bool {
+    matches!(
+        res,
+        Resolution::Ufcs { candidates, .. }
+            if resolved
+                .overload_candidates(*candidates)
+                .iter()
+                .any(|d| unary_defs.contains(d))
+    )
 }
 
 pub(crate) fn find_member_ident_span(
@@ -241,17 +252,13 @@ pub(crate) fn resolve_mangled_target(
 ) -> Option<String> {
     match res {
         Resolution::Single(def_id) => mangled.get(def_id).cloned(),
-        Resolution::Overload(set_id) => {
+        Resolution::Overload(set_id)
+        | Resolution::Ufcs {
+            candidates: set_id, ..
+        } => {
             let set = resolved.overloads.get(*set_id)?;
             let first = mangled.get(set.candidates.first()?)?;
             set.candidates
-                .iter()
-                .all(|d| mangled.get(d) == Some(first))
-                .then(|| first.clone())
-        }
-        Resolution::Ufcs { candidates, .. } => {
-            let first = mangled.get(candidates.first()?)?;
-            candidates
                 .iter()
                 .all(|d| mangled.get(d) == Some(first))
                 .then(|| first.clone())
@@ -277,7 +284,7 @@ pub(crate) fn resolve_mangled_or_shim(
         Resolution::Ufcs {
             method_name,
             candidates,
-        } => (*method_name, candidates.as_slice()),
+        } => (*method_name, ctx.resolved.overload_candidates(*candidates)),
         _ => return None,
     };
     if cands.len() < 2 || !cands.iter().any(|d| ctx.mangled.contains_key(d)) {

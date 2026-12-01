@@ -125,13 +125,14 @@ use_all(v: Vec2) -> f64 {
                     candidates,
                 },
             ) => {
+                let cands = resolved.overload_candidates(*candidates);
                 if *method == scale_sym && *method_name == scale_sym {
                     // Both `Vec2.scale` method AND free `scale` function collected.
-                    assert_eq!(candidates.len(), 2);
+                    assert_eq!(cands.len(), 2);
                     saw_scale_ufcs = true;
                 }
                 if *method == abs_sym && *method_name == abs_sym {
-                    assert_eq!(candidates.len(), 2);
+                    assert_eq!(cands.len(), 2);
                     saw_abs_ufcs = true;
                 }
             }
@@ -234,7 +235,7 @@ demo(xs: [int], p: Node(int), flag: bool) -> int {
     upd = p with { value = a };
     chk = a is int;
     rng = 0..=a;
-    tup = (rec, upd, chk, rng, [1, 2], -a, a::size);
+    _tup = (rec, upd, chk, rng, [1, 2], -a, a::size);
 
     matched = match xs {
         [head, ..rest] where flag -> head,

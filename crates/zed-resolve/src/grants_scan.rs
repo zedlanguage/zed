@@ -353,11 +353,13 @@ fn is_shadowed_by_user(res: &Resolution, ws: &ResolvedWorkspace, allow_method: b
         Resolution::Single(def_id) => {
             are_all_user_defs(std::slice::from_ref(def_id), ws, allow_method)
         }
-        Resolution::Overload(set_id) => ws
+        Resolution::Overload(set_id)
+        | Resolution::Ufcs {
+            candidates: set_id, ..
+        } => ws
             .overloads
             .get(*set_id)
             .is_some_and(|set| are_all_user_defs(&set.candidates, ws, allow_method)),
-        Resolution::Ufcs { candidates, .. } => are_all_user_defs(candidates, ws, allow_method),
         Resolution::UnitQual(_) | Resolution::Error => false,
     }
 }
@@ -381,11 +383,20 @@ fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             }
             work.push(ScanWork::Expr(*start));
         }
-        Expr::Tuple(items) | Expr::Array(items) => {
+        Expr::Tuple(items)
+        | Expr::Array(items)
+        | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             for &e in items {
                 work.push(ScanWork::Expr(e));
             }
         }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
+            for &(k, v) in entries {
+                work.push(ScanWork::Expr(k));
+                work.push(ScanWork::Expr(v));
+            }
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         other => push_expr_ctrl_children(other, work),
     }
 }
@@ -448,12 +459,14 @@ fn record_resolution_callees(
 ) {
     match res {
         Resolution::Single(d) => callees.push(*d),
-        Resolution::Overload(set_id) => {
+        Resolution::Overload(set_id)
+        | Resolution::Ufcs {
+            candidates: set_id, ..
+        } => {
             if let Some(set) = workspace.overloads.get(*set_id) {
                 callees.extend_from_slice(&set.candidates);
             }
         }
-        Resolution::Ufcs { candidates, .. } => callees.extend_from_slice(candidates),
         Resolution::UnitQual(_) | Resolution::Error => {}
     }
 }

@@ -65,6 +65,7 @@ fn covers_all_resolve_error_spans_sort_keys_ids_and_prelude_helpers() {
             span,
         },
         ResolveError::InvalidThis { span },
+        ResolveError::UnusedBinding { name: a, span },
     ];
     for err in &errors {
         let _ = err.span();

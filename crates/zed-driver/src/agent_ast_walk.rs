@@ -121,6 +121,18 @@ pub(crate) fn push_expr_children(arena: &AstArena, eid: ExprId, stack: &mut Vec<
         Expr::Tuple(items) | Expr::Array(items) => {
             stack.extend(items.iter().copied().map(WalkItem::Expr));
         }
+        Expr::Display(d) => match d {
+            zed_syntax::ast::DisplayExpr::Empty => {}
+            zed_syntax::ast::DisplayExpr::Set(items) => {
+                stack.extend(items.iter().copied().map(WalkItem::Expr));
+            }
+            zed_syntax::ast::DisplayExpr::Map(entries) => {
+                for &(k, v) in entries {
+                    stack.push(WalkItem::Expr(k));
+                    stack.push(WalkItem::Expr(v));
+                }
+            }
+        },
         Expr::Record(fields) => {
             stack.extend(fields.iter().filter_map(|f| f.value).map(WalkItem::Expr));
         }

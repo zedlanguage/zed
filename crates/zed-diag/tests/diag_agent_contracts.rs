@@ -263,5 +263,13 @@ fn offline_diag_catalog_is_sorted_complete_and_renders_plain_and_json() -> TestR
     assert!(all_json.starts_with('[') && all_json.ends_with(']'));
     assert!(all_json.contains(r#""code":"E_TARGET_BLOCKED""#));
     assert!(all_json.contains(r#""code":"W_UNREACHABLE_HANDLER""#));
+    for code in [
+        "E_RES_UNUSED_BINDING",
+        "E_SYN_BLOCK_IN_HEAD",
+        "E_SYN_DISPLAY_IN_BODY",
+        "E_SYN_MIXED_DISPLAY",
+    ] {
+        assert!(lookup_rule(code).is_some(), "missing rule {code}");
+    }
     Ok(())
 }

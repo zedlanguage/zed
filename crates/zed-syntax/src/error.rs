@@ -139,6 +139,26 @@ pub enum SyntaxError {
         /// Span of the unexpected token.
         span: Span,
     },
+    /// Block `{ ... }` expression written directly inside an `if`/`match`/`for` head (`design/02-02 §3.1`).
+    #[error("block expression in condition/head position must be parenthesized")]
+    BlockInHead {
+        /// Span covering the offending `{ ... }` block.
+        span: Span,
+    },
+    /// Display literal (`{ x: 1 }`, `{ 1, 2 }`, `{ "a" -> 1 }`) written directly in body position (`design/02-02 §3.1`).
+    #[error("display literal in body position must be parenthesized")]
+    DisplayInBody {
+        /// Span covering the offending `{ ... }` display.
+        span: Span,
+        /// When `true` (`if`/`for`/`fn` block), the verified repair wraps as `{ ({ ... }) }` instead of `({ ... })`.
+        wrap_in_block: bool,
+    },
+    /// Mixed map (`k -> v`) and set (`k`) entries inside a single `{ ... }` display (`design/02-02 §3.1`).
+    #[error("cannot mix map `k -> v` entries and set elements in one display")]
+    MixedDisplayEntries {
+        /// Span covering the offending `{ ... }` display.
+        span: Span,
+    },
 }
 
 impl SyntaxError {
@@ -161,7 +181,10 @@ impl SyntaxError {
             | Self::InvalidInfix { span, .. }
             | Self::InvalidAtom { span }
             | Self::UnclosedDelimiter { span, .. }
-            | Self::UnexpectedToken { span, .. } => *span,
+            | Self::UnexpectedToken { span, .. }
+            | Self::BlockInHead { span }
+            | Self::DisplayInBody { span, .. }
+            | Self::MixedDisplayEntries { span } => *span,
         }
     }
 }

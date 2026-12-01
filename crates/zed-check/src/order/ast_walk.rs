@@ -53,6 +53,7 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.extend(end.iter().copied());
         }
         Expr::Tuple(elems) | Expr::Array(elems) => stack.extend(elems.iter().copied()),
+        Expr::Display(d) => push_display_children(d, stack),
         Expr::Call { callee, args } => {
             stack.push(*callee);
             stack.extend(args.iter().filter_map(|a| a.value));
@@ -89,6 +90,19 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.extend(gens.iter().map(|g| g.iter));
             stack.extend(guard.iter().copied());
             stack.push(*body);
+        }
+    }
+}
+
+fn push_display_children(d: &zed_syntax::ast::DisplayExpr, stack: &mut Vec<ExprId>) {
+    match d {
+        zed_syntax::ast::DisplayExpr::Empty => {}
+        zed_syntax::ast::DisplayExpr::Set(elems) => stack.extend(elems.iter().copied()),
+        zed_syntax::ast::DisplayExpr::Map(entries) => {
+            for &(k, v) in entries {
+                stack.push(k);
+                stack.push(v);
+            }
         }
     }
 }

@@ -1,9 +1,8 @@
 //! Primary and composite expression parsing (literals, tuples, arrays, records,
 //! blocks, `if`, `match`, `for` comprehensions, and operator functions).
 
-use crate::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, ForGen, MatchArm, RecordField};
+use crate::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, ForGen, MatchArm};
 use crate::parser::Parser;
-use crate::parser::expr::BlockItem;
 use crate::token::{Keyword, TokenKind};
 
 impl Parser<'_> {
@@ -53,7 +52,7 @@ impl Parser<'_> {
             }
             TokenKind::LParen => self.parse_paren_or_tuple_expr(),
             TokenKind::LBracket => self.parse_array_expr(),
-            TokenKind::LBrace if !in_head => self.parse_block_or_record(),
+            TokenKind::LBrace => self.parse_expr_brace(in_head),
             TokenKind::Kw(Keyword::If) => self.parse_if_expr(),
             TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
             TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
@@ -118,98 +117,6 @@ impl Parser<'_> {
         self.arena.alloc_expr(Expr::Array(items), span)
     }
 
-    /// Parses either a record display `{ x: 1, y: }` or a block `{ stmts... tail? }`.
-    pub(crate) fn parse_block_or_record(&mut self) -> ExprId {
-        if self.looks_like_record_display() {
-            return self.parse_record_display();
-        }
-        self.parse_block_expr()
-    }
-
-    fn looks_like_record_display(&self) -> bool {
-        if !self.at(TokenKind::LBrace) {
-            return false;
-        }
-        if !matches!(self.peek_at(1), TokenKind::Ident(_)) || self.peek_at(2) != TokenKind::Colon {
-            return false;
-        }
-        let mut j = self.pos + 3;
-        while let Some(tok) = self.tokens.get(j) {
-            match tok.kind {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                    if let Some(close) = self.find_matching_paren(j) {
-                        j = close + 1;
-                    } else {
-                        return false;
-                    }
-                }
-                TokenKind::RBrace | TokenKind::Comma => return true,
-                TokenKind::Eq | TokenKind::Semi | TokenKind::Eof => return false,
-                _ => j += 1,
-            }
-        }
-        false
-    }
-
-    fn parse_record_display(&mut self) -> ExprId {
-        let start = self.bump().span; // `{`
-        let mut fields = Vec::new();
-        while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let f_start = self.current().span;
-            let Some((name, _)) = self.expect_ident("record field name") else {
-                if !self.sync_to_delim_item(TokenKind::RBrace) {
-                    break;
-                }
-                continue;
-            };
-            if self.expect(TokenKind::Colon).is_none() {
-                if !self.sync_to_delim_item(TokenKind::RBrace) {
-                    break;
-                }
-                continue;
-            }
-            let value = if matches!(self.peek(), TokenKind::Comma | TokenKind::RBrace) {
-                None
-            } else {
-                Some(self.parse_expr())
-            };
-            let span = f_start.merge(self.prev_span());
-            fields.push(RecordField { name, value, span });
-            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
-                break;
-            }
-        }
-        self.expect_close("{", start, TokenKind::RBrace);
-        let span = start.merge(self.prev_span());
-        self.arena.alloc_expr(Expr::Record(fields), span)
-    }
-
-    pub(crate) fn parse_block_expr(&mut self) -> ExprId {
-        let start = self.current().span;
-        if self.expect(TokenKind::LBrace).is_none() {
-            return self.arena.alloc_expr(Expr::Error, start);
-        }
-        let mut stmts = Vec::new();
-        let mut tail = None;
-        while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let before = self.pos;
-            match self.parse_block_item() {
-                BlockItem::Stmt(stmt) => stmts.push(stmt),
-                BlockItem::Tail(expr) => {
-                    tail = Some(expr);
-                    break;
-                }
-            }
-            if self.pos == before && !self.at(TokenKind::RBrace) && !self.at_eof() {
-                self.bump();
-            }
-        }
-        self.expect_close("{", start, TokenKind::RBrace);
-        let span = start.merge(self.prev_span());
-        self.arena.alloc_expr(Expr::Block { stmts, tail }, span)
-    }
-
     fn parse_if_expr(&mut self) -> ExprId {
         let mut chain: Vec<(zed_span::Span, ExprId, ExprId)> = Vec::new();
         let mut final_else: Option<ExprId> = None;
@@ -221,7 +128,7 @@ impl Parser<'_> {
             let then_branch = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
                 self.arena.alloc_expr(Expr::Error, self.current().span)
             } else {
-                self.parse_block_expr()
+                self.parse_body_block(true)
             };
             chain.push((start, cond, then_branch));
             if self.at_kw(Keyword::Else)
@@ -234,7 +141,7 @@ impl Parser<'_> {
                 if self.at_kw(Keyword::If) {
                     continue;
                 }
-                final_else = Some(self.parse_block_expr());
+                final_else = Some(self.parse_body_block(true));
             }
             break;
         }
@@ -374,7 +281,7 @@ impl Parser<'_> {
         let body = if !self.at(TokenKind::LBrace) && self.errors.len() > head_err {
             self.arena.alloc_expr(Expr::Error, self.current().span)
         } else {
-            self.parse_block_expr()
+            self.parse_body_block(true)
         };
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::For { gens, guard, body }, span)

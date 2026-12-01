@@ -1,0 +1,206 @@
+//! Invariant 18 unused block/`local` binding tracking for [`WalkCtx`].
+
+use std::collections::BTreeMap;
+
+use zed_ds::DenseMap;
+use zed_intern::{StringInterner, SymId};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, DeclId, ExprId, Param, TestCase, TypeId};
+
+use crate::model::{DefId, OverloadSetId, Resolution, ResolveError, ScopeKind, UnitId};
+use crate::scopes::LexicalEnv;
+use crate::units::UnitGraph;
+use crate::walk::{WalkCtx, Work};
+
+/// Returns `true` when `sym` is explicitly exempt via a leading `_` prefix.
+#[must_use]
+pub(crate) fn is_underscore_exempt(interner: &StringInterner, sym: SymId) -> bool {
+    interner.resolve(sym).is_some_and(|s| s.starts_with('_'))
+}
+
+fn mark_read_bit(
+    read_defs: &mut Vec<bool>,
+    base_def_idx: usize,
+    active_decl_defs: &[DefId],
+    id: DefId,
+) {
+    let Some(rel) = id.index().checked_sub(base_def_idx) else {
+        return;
+    };
+    if active_decl_defs.contains(&id) {
+        return;
+    }
+    if rel >= read_defs.len() {
+        read_defs.resize(rel + 1, false);
+    }
+    read_defs[rel] = true;
+}
+
+impl<'a> WalkCtx<'a> {
+    /// Constructs a fresh resolution pass context for one compilation unit.
+    pub(crate) fn new(
+        arena: &'a AstArena,
+        interner: &'a StringInterner,
+        units: &'a UnitGraph,
+        unit: UnitId,
+        env: &'a mut LexicalEnv,
+    ) -> Self {
+        let base_def_idx = env.defs.len();
+        Self {
+            arena,
+            interner,
+            units,
+            unit,
+            env,
+            expr_res: DenseMap::with_capacity(arena.expr_count()),
+            type_res: DenseMap::with_capacity(arena.type_count()),
+            pat_res: DenseMap::with_capacity(arena.pat_count()),
+            decl_defs: DenseMap::with_capacity(arena.decl_count()),
+            decl_all_defs: DenseMap::with_capacity(arena.decl_count()),
+            call_arg_pun_res: BTreeMap::new(),
+            record_field_pun_res: BTreeMap::new(),
+            struct_import_res: BTreeMap::new(),
+            prelude_struct_defs: zed_hash::FastHashSet::default(),
+            base_def_idx,
+            read_defs: Vec::new(),
+            marked_overload_sets: zed_hash::FastHashSet::default(),
+            must_read_defs: Vec::new(),
+            scope_must_read_marks: Vec::new(),
+            active_decl_defs: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+}
+
+impl WalkCtx<'_> {
+    /// Enters a lexical scope and snapshots the `must_read_defs` stack mark.
+    pub(crate) fn enter_tracked_scope(&mut self, kind: ScopeKind, span: Span) {
+        let _ = self.env.enter_scope(kind, self.unit, span);
+        self.scope_must_read_marks.push(self.must_read_defs.len());
+    }
+
+    /// Checks unread `MustRead` bindings in the exiting scope and pops it.
+    pub(crate) fn exit_tracked_scope(&mut self) {
+        if let Some(mark) = self.scope_must_read_marks.pop() {
+            self.check_unread_since(mark);
+        }
+        self.env.exit_scope();
+    }
+
+    /// Marks a single definition as read unless currently inside its own body.
+    pub(crate) fn mark_def_read(&mut self, id: DefId) {
+        mark_read_bit(
+            &mut self.read_defs,
+            self.base_def_idx,
+            &self.active_decl_defs,
+            id,
+        );
+    }
+
+    /// Marks every candidate definition in `set_id` as read in `O(1)` amortized
+    /// time across repeated calls targeting the same immutable overload set.
+    pub(crate) fn mark_overload_set_read(&mut self, set_id: OverloadSetId) {
+        if self.marked_overload_sets.contains(&set_id) {
+            return;
+        }
+        let mut skipped_active = false;
+        if let Some(set) = self.env.overloads.get(set_id) {
+            for &def_id in &set.candidates {
+                if self.active_decl_defs.contains(&def_id) {
+                    skipped_active = true;
+                    continue;
+                }
+                mark_read_bit(
+                    &mut self.read_defs,
+                    self.base_def_idx,
+                    &self.active_decl_defs,
+                    def_id,
+                );
+            }
+        }
+        if !skipped_active {
+            self.marked_overload_sets.insert(set_id);
+        }
+    }
+
+    /// Marks every definition referenced by `res` as read.
+    pub(crate) fn mark_resolution_read(&mut self, res: Resolution) {
+        match res {
+            Resolution::Single(def_id) => self.mark_def_read(def_id),
+            Resolution::Overload(set_id)
+            | Resolution::Ufcs {
+                candidates: set_id, ..
+            } => self.mark_overload_set_read(set_id),
+            Resolution::UnitQual(_) | Resolution::Error => {}
+        }
+    }
+
+    /// Registers `def_id` as requiring at least one read before its scope exits
+    /// unless exempt via leading `_`.
+    pub(crate) fn record_must_read(&mut self, def_id: DefId, name: SymId) {
+        if !is_underscore_exempt(self.interner, name) {
+            self.must_read_defs.push(def_id);
+        }
+    }
+
+    /// Emits [`ResolveError::UnusedBinding`] for every `MustRead` definition
+    /// pushed since `mark` that was never read, unwinding the stack to `mark`.
+    pub(crate) fn check_unread_since(&mut self, mark: usize) {
+        let start = mark.min(self.must_read_defs.len());
+        for &def_id in &self.must_read_defs[start..] {
+            let was_read = def_id
+                .index()
+                .checked_sub(self.base_def_idx)
+                .and_then(|rel| self.read_defs.get(rel))
+                .copied()
+                .unwrap_or(false);
+            if !was_read && let Some(info) = self.env.defs.get(def_id) {
+                self.errors.push(ResolveError::UnusedBinding {
+                    name: info.name,
+                    span: info.span,
+                });
+            }
+        }
+        self.must_read_defs.truncate(start);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared callable worklist scheduler for Function and Method declarations"
+    )]
+    pub(crate) fn schedule_callable(
+        &mut self,
+        kind: ScopeKind,
+        params: &[Param],
+        ret_ty: Option<TypeId>,
+        body: ExprId,
+        tests: &[TestCase],
+        annot_decls: &[DeclId],
+        owner_def: Option<DefId>,
+        span: Span,
+        work: &mut Vec<Work>,
+    ) {
+        for tc in tests.iter().rev() {
+            work.push(Work::Expr(tc.expected));
+            work.push(Work::Expr(tc.input));
+        }
+        if let Some(def_id) = owner_def {
+            work.push(Work::LeaveDeclBody(def_id));
+        }
+        work.push(Work::ExitScope);
+        work.push(Work::Expr(body));
+        for &ad in annot_decls.iter().rev() {
+            work.push(Work::ResolveAnnots(ad));
+        }
+        if let Some(rt) = ret_ty {
+            work.push(Work::Type(rt));
+        }
+        for p in params.iter().rev() {
+            work.push(Work::BindParam(*p));
+        }
+        work.push(Work::EnterScope { kind, span });
+        if let Some(def_id) = owner_def {
+            work.push(Work::EnterDeclBody(def_id));
+        }
+    }
+}

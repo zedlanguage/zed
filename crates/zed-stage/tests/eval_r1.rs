@@ -278,7 +278,7 @@ pow_fn(n: int) -> int = n ^ 2;
 a = 10;
 b = 3;
 fold_all(x: int) -> int = {
-  t3 = (a, b, a);
+  _t3 = (a, b, a);
   z = (-a) + (-x) + (a / b) + (a mod b) + (a ^ b) + zero_arg() + dbl(x) + choose(a) + pow_fn(a);
   p = (!(a == b)) && (!(x == 0)) && ((a != b) || (a <= b) || (a >= b));
   if p { x + z } else { 0 }

@@ -25,7 +25,6 @@ use crate::walk::WalkCtx;
 #[derive(Clone, Debug)]
 struct ResolutionTables {
     expr_res: DenseMap<u32, Resolution>,
-    ufcs_sets: DenseMap<u32, OverloadSetId>,
     type_res: DenseMap<u32, Resolution>,
     pat_res: DenseMap<u32, Resolution>,
     decl_defs: DenseMap<u32, DefId>,
@@ -65,7 +64,10 @@ impl ResolvedUnit {
     /// Returns the interned [`OverloadSetId`] recorded for a UFCS call/field `expr`, if any.
     #[must_use]
     pub fn expr_ufcs_set(&self, expr: ExprId) -> Option<OverloadSetId> {
-        self.tables.ufcs_sets.get(expr.0).copied()
+        match self.tables.expr_res.get(expr.0) {
+            Some(Resolution::Ufcs { candidates, .. }) => Some(*candidates),
+            _ => None,
+        }
     }
 
     /// Returns the resolution recorded for `ty`, if any.
@@ -139,6 +141,14 @@ impl ResolvedUnit {
         self.overloads.get(id)
     }
 
+    /// Borrows the candidate slice of an [`OverloadSetId`] (empty if missing).
+    #[must_use]
+    pub fn overload_candidates(&self, id: OverloadSetId) -> &[DefId] {
+        self.overloads
+            .get(id)
+            .map_or(&[], |s| s.candidates.as_slice())
+    }
+
     /// Iterates over all expression resolutions in deterministic ascending [`ExprId`] order.
     pub fn expr_resolutions(&self) -> impl DoubleEndedIterator<Item = (ExprId, &Resolution)> {
         self.tables
@@ -209,7 +219,10 @@ impl UnitResolution {
     /// Returns the interned [`OverloadSetId`] recorded for a UFCS call/field `expr`, if any.
     #[must_use]
     pub fn expr_ufcs_set(&self, expr: ExprId) -> Option<OverloadSetId> {
-        self.tables.ufcs_sets.get(expr.0).copied()
+        match self.tables.expr_res.get(expr.0) {
+            Some(Resolution::Ufcs { candidates, .. }) => Some(*candidates),
+            _ => None,
+        }
     }
 
     /// Returns the resolution recorded for `ty`, if any.
@@ -287,6 +300,14 @@ impl ResolvedWorkspace {
     #[must_use]
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
+    }
+
+    /// Borrows the candidate slice of an [`OverloadSetId`] (empty if missing).
+    #[must_use]
+    pub fn overload_candidates(&self, id: OverloadSetId) -> &[DefId] {
+        self.overloads
+            .get(id)
+            .map_or(&[], |s| s.candidates.as_slice())
     }
 }
 
@@ -436,24 +457,7 @@ fn resolve_single_in_env(
     // Tier 4 (prelude) < Tier 3 (top-level imports) < Tier 2 (unit top level) < Tier 1 (blocks).
     let _prelude_tier = env.enter_scope(ScopeKind::Prelude, input.unit, Span::synthetic());
     let mut exports = UnitExports::new();
-    let mut ctx = WalkCtx {
-        arena: input.arena,
-        interner,
-        units,
-        unit: input.unit,
-        env,
-        expr_res: DenseMap::with_capacity(input.arena.expr_count()),
-        ufcs_sets: DenseMap::with_capacity(input.arena.expr_count()),
-        type_res: DenseMap::with_capacity(input.arena.type_count()),
-        pat_res: DenseMap::with_capacity(input.arena.pat_count()),
-        decl_defs: DenseMap::with_capacity(input.arena.decl_count()),
-        decl_all_defs: DenseMap::with_capacity(input.arena.decl_count()),
-        call_arg_pun_res: BTreeMap::new(),
-        record_field_pun_res: BTreeMap::new(),
-        struct_import_res: BTreeMap::new(),
-        prelude_struct_defs: zed_hash::FastHashSet::default(),
-        errors: Vec::new(),
-    };
+    let mut ctx = WalkCtx::new(input.arena, interner, units, input.unit, env);
 
     bind_unit_prelude_tier(&mut ctx, prelude_src);
     let _import_tier = ctx
@@ -475,7 +479,6 @@ fn resolve_single_in_env(
         exports,
         tables: ResolutionTables {
             expr_res: ctx.expr_res,
-            ufcs_sets: ctx.ufcs_sets,
             type_res: ctx.type_res,
             pat_res: ctx.pat_res,
             decl_defs: ctx.decl_defs,

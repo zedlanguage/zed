@@ -35,7 +35,6 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) unit: UnitId,
     pub(crate) env: &'a mut LexicalEnv,
     pub(crate) expr_res: DenseMap<u32, Resolution>,
-    pub(crate) ufcs_sets: DenseMap<u32, OverloadSetId>,
     pub(crate) type_res: DenseMap<u32, Resolution>,
     pub(crate) pat_res: DenseMap<u32, Resolution>,
     pub(crate) decl_defs: DenseMap<u32, DefId>,
@@ -44,6 +43,12 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) record_field_pun_res: BTreeMap<(u32, u32), Resolution>,
     pub(crate) struct_import_res: BTreeMap<(u32, u32), Resolution>,
     pub(crate) prelude_struct_defs: zed_hash::FastHashSet<DefId>,
+    pub(crate) base_def_idx: usize,
+    pub(crate) read_defs: Vec<bool>,
+    pub(crate) marked_overload_sets: zed_hash::FastHashSet<OverloadSetId>,
+    pub(crate) must_read_defs: Vec<DefId>,
+    pub(crate) scope_must_read_marks: Vec<usize>,
+    pub(crate) active_decl_defs: Vec<DefId>,
     pub(crate) errors: Vec<ResolveError>,
 }
 
@@ -68,6 +73,7 @@ pub(crate) enum Work {
     BindLocal {
         target: BindTarget,
         span: Span,
+        must_read: bool,
     },
     BindParam(Param),
     DefineParam {
@@ -85,6 +91,8 @@ pub(crate) enum Work {
         call_id: ExprId,
         callee: ExprId,
     },
+    EnterDeclBody(DefId),
+    LeaveDeclBody(DefId),
     EnterScope {
         kind: ScopeKind,
         span: Span,
@@ -127,7 +135,11 @@ impl WalkCtx<'_> {
                     span,
                     allow_or_rebind,
                 } => self.bind_pat_var(pat_id, name, span, allow_or_rebind),
-                Work::BindLocal { target, span } => self.step_bind_local(target, span),
+                Work::BindLocal {
+                    target,
+                    span,
+                    must_read,
+                } => self.step_bind_local(target, span, must_read),
                 Work::BindParam(param) => self.step_bind_param(param, work),
                 Work::DefineParam { name, span } => self.step_define_param(name, span),
                 Work::BindTypeParam(tp) => self.step_bind_type_param(tp),
@@ -145,16 +157,20 @@ impl WalkCtx<'_> {
                     }
                 }
                 Work::PropagateCall { call_id, callee } => {
-                    if let Some(res) = self.expr_res.get(callee.0).cloned()
+                    if let Some(&res) = self.expr_res.get(callee.0)
                         && matches!(res, Resolution::Single(_) | Resolution::Overload(_))
                     {
                         let _ = self.expr_res.insert(call_id.0, res);
                     }
                 }
-                Work::EnterScope { kind, span } => {
-                    let _ = self.env.enter_scope(kind, self.unit, span);
+                Work::EnterDeclBody(def_id) => self.active_decl_defs.push(def_id),
+                Work::LeaveDeclBody(def_id) => {
+                    if let Some(pos) = self.active_decl_defs.iter().rposition(|&d| d == def_id) {
+                        let _ = self.active_decl_defs.remove(pos);
+                    }
                 }
-                Work::ExitScope => self.env.exit_scope(),
+                Work::EnterScope { kind, span } => self.enter_tracked_scope(kind, span),
+                Work::ExitScope => self.exit_tracked_scope(),
             }
         }
     }
@@ -256,9 +272,11 @@ impl WalkCtx<'_> {
                 body,
                 tests,
             }) => {
-                if !is_top {
-                    self.bind_nested_value(*name, DefKind::Func, *local, span, true, inner_id);
-                }
+                let owner = if is_top {
+                    None
+                } else {
+                    self.bind_nested_value(*name, DefKind::Func, *local, span, true, inner_id)
+                };
                 self.schedule_callable(
                     ScopeKind::Function,
                     params,
@@ -266,6 +284,7 @@ impl WalkCtx<'_> {
                     *body,
                     tests,
                     &annot_ids,
+                    owner,
                     span,
                     work,
                 );
@@ -315,12 +334,14 @@ impl WalkCtx<'_> {
         span: Span,
         work: &mut Vec<Work>,
     ) {
-        if !is_top {
+        let owner = if is_top {
+            None
+        } else {
             let kind = DefKind::Method { receiver };
-            self.bind_nested_value(name, kind, local, span, true, id);
-        }
+            self.bind_nested_value(name, kind, local, span, true, id)
+        };
         match self.env.lookup_type_checked(receiver) {
-            Ok(Some(_)) => {}
+            Ok(Some(def_id)) => self.mark_def_read(def_id),
             Err(candidates) => self.errors.push(ResolveError::AmbiguousName {
                 name: receiver,
                 span,
@@ -345,6 +366,7 @@ impl WalkCtx<'_> {
             body,
             tests,
             annot_decls,
+            owner,
             span,
             work,
         );
@@ -365,8 +387,14 @@ impl WalkCtx<'_> {
         span: Span,
         work: &mut Vec<Work>,
     ) {
-        if !is_top {
-            self.bind_nested_type(name, DefKind::Struct, local, span, id);
+        let owner_def = if is_top {
+            None
+        } else {
+            self.bind_nested_type(name, DefKind::Struct, local, span, id)
+        };
+        if let Some(def_id) = owner_def {
+            work.push(Work::LeaveDeclBody(def_id));
+            self.active_decl_defs.push(def_id);
         }
         work.push(Work::ExitScope);
         for (f_idx, field) in fields.iter().enumerate().rev() {
@@ -381,6 +409,7 @@ impl WalkCtx<'_> {
                     work.push(Work::BindLocal {
                         target: BindTarget::Name(*fname),
                         span: *fspan,
+                        must_read: false,
                     });
                     if let Some(expr) = default {
                         work.push(Work::Expr(*expr));
@@ -401,6 +430,9 @@ impl WalkCtx<'_> {
                 }
             }
         }
+        if owner_def.is_some() {
+            let _ = self.active_decl_defs.pop();
+        }
         for tp in type_params.iter().rev() {
             work.push(Work::BindTypeParam(*tp));
         }
@@ -408,6 +440,9 @@ impl WalkCtx<'_> {
             kind: ScopeKind::Struct,
             span,
         });
+        if let Some(def_id) = owner_def {
+            work.push(Work::EnterDeclBody(def_id));
+        }
     }
 
     #[expect(
@@ -425,8 +460,13 @@ impl WalkCtx<'_> {
         span: Span,
         work: &mut Vec<Work>,
     ) {
-        if !is_top {
-            self.bind_nested_type(name, DefKind::Type, local, span, id);
+        let owner_def = if is_top {
+            None
+        } else {
+            self.bind_nested_type(name, DefKind::Type, local, span, id)
+        };
+        if let Some(def_id) = owner_def {
+            work.push(Work::LeaveDeclBody(def_id));
         }
         work.push(Work::ExitScope);
         work.push(Work::Type(ty));
@@ -437,38 +477,8 @@ impl WalkCtx<'_> {
             kind: ScopeKind::TypeAlias,
             span,
         });
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared callable worklist scheduler for Function and Method declarations"
-    )]
-    pub(crate) fn schedule_callable(
-        &mut self,
-        kind: ScopeKind,
-        params: &[Param],
-        ret_ty: Option<TypeId>,
-        body: ExprId,
-        tests: &[TestCase],
-        annot_decls: &[DeclId],
-        span: Span,
-        work: &mut Vec<Work>,
-    ) {
-        for tc in tests.iter().rev() {
-            work.push(Work::Expr(tc.expected));
-            work.push(Work::Expr(tc.input));
+        if let Some(def_id) = owner_def {
+            work.push(Work::EnterDeclBody(def_id));
         }
-        work.push(Work::ExitScope);
-        work.push(Work::Expr(body));
-        for &ad in annot_decls.iter().rev() {
-            work.push(Work::ResolveAnnots(ad));
-        }
-        if let Some(rt) = ret_ty {
-            work.push(Work::Type(rt));
-        }
-        for p in params.iter().rev() {
-            work.push(Work::BindParam(*p));
-        }
-        work.push(Work::EnterScope { kind, span });
     }
 }

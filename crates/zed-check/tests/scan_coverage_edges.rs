@@ -227,7 +227,7 @@ fn tupling_matrix_and_scalar_refusal_edge_cases() -> TestRes {
         // Float `<`-conditional extremum is NON-associative on NaN / -0.0
         "f(fs: [f64]) = { y = fs.scan(0.0, (a, x) -> if a < x { a } else { x }, #parallel); y };",
         // Record field punning (rf.value == None) and nested `with` path
-        "f(xs: [int]) = { y = xs.scan({ a: 0, b: 0 }, (st, x) -> { a = st.a + x; { a, b: st.b + 1 } }, #parallel); y };",
+        "f(xs: [int]) = { y = xs.scan({ a: 0, b: 0 }, (st, x) -> { a = st.a + x; { a:, b: st.b + 1 } }, #parallel); y };",
         "f(xs: [int]) = { y = xs.scan({ inner: { a: 0 }, b: 0 }, (st, x) -> st with { inner.a = x }, #parallel); y };",
     ];
     for src in cases {

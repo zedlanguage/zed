@@ -123,6 +123,36 @@ fn generate_transparent_lr_input(n: usize) -> String {
     "x".repeat(n)
 }
 
+fn generate_display_and_brace_program(n: usize) -> String {
+    let mut out = String::with_capacity(n * 110 + 128);
+    out.push_str("wide_set = { ");
+    for i in 0..n {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{i}");
+    }
+    out.push_str(" };\nwide_map = { ");
+    for i in 0..n {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{i} -> ({i} + 1)");
+    }
+    out.push_str(" };\n");
+    for i in 0..n {
+        let _ = writeln!(
+            out,
+            "f{i}(k: int) -> int {{\n  \
+               empty = {{}};\n  \
+               rec = {{ a: k, b: {{ k, k + 1 }} }};\n  \
+               if k in {{ {i}, {i} + 1 }} {{ rec.a }} else {{ k }}\n\
+             }}"
+        );
+    }
+    out
+}
+
 fn report_and_assert(rep: &ScalingReport) {
     eprintln!(
         "[scaling] {}: work={:.2}x ({} -> {}, {:?}), bytes={:?} ({} -> {} B)",
@@ -359,4 +389,20 @@ fn zed_syntax_scaling_suite() {
     )
     .unwrap();
     report_and_assert(&trans_lr_rep);
+
+    let display_rep = check_scaling(
+        "zed_syntax_parse_format_display_braces",
+        200,
+        3,
+        generate_display_and_brace_program,
+        |src| {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
+            black_box(text.len());
+        },
+    )
+    .unwrap();
+    report_and_assert(&display_rep);
 }

@@ -312,6 +312,24 @@ fn hash_step_expr_data(
                 }
             }
         }
+        Expr::Display(display) => match display {
+            zed_syntax::ast::DisplayExpr::Empty => h.write_tag(0x5A),
+            zed_syntax::ast::DisplayExpr::Set(items) => {
+                h.write_tag(0x5B);
+                h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+                for &e in items.iter().rev() {
+                    work.push(HashWork::Expr(e));
+                }
+            }
+            zed_syntax::ast::DisplayExpr::Map(entries) => {
+                h.write_tag(0x5C);
+                h.write_u64(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+                for &(k, v) in entries.iter().rev() {
+                    work.push(HashWork::Expr(v));
+                    work.push(HashWork::Expr(k));
+                }
+            }
+        },
         Expr::Is { expr, negated, ty } => {
             h.write_tag(0x58);
             h.write_bool(*negated);

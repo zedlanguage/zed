@@ -59,6 +59,9 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             found,
             span,
         } => unexpected_token_diag(err, expected, found, *span),
+        SyntaxError::BlockInHead { .. }
+        | SyntaxError::DisplayInBody { .. }
+        | SyntaxError::MixedDisplayEntries { .. } => brace_error_to_diag(err),
         SyntaxError::NestingTooDeep { limit, span } => primary_err(
             "E_SYN_NESTING_TOO_DEEP",
             err,
@@ -90,6 +93,82 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             )
         }
         _ => hygiene_error_to_diag(err),
+    }
+}
+
+fn wrap_span_repair(
+    span: Span,
+    title: impl Into<String>,
+    prefix: &str,
+    suffix: &str,
+) -> SyntaxRepair {
+    let open = Span::new(span.file, span.start, span.start);
+    let close = Span::new(span.file, span.end, span.end);
+    SyntaxRepair {
+        title: title.into(),
+        edits: vec![
+            crate::diag::SyntaxEdit {
+                span: open,
+                replacement: prefix.to_owned(),
+            },
+            crate::diag::SyntaxEdit {
+                span: close,
+                replacement: suffix.to_owned(),
+            },
+        ],
+        safety: SyntaxRepairSafety::BehaviorPreserving,
+    }
+}
+
+fn brace_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
+    match err {
+        SyntaxError::BlockInHead { span } => primary_err(
+            "E_SYN_BLOCK_IN_HEAD",
+            err,
+            *span,
+            "wrap block expression in parentheses when used inside a condition or head",
+            Some(
+                "braces in `if`/`match`/`for` heads parse only as displays; wrap blocks as `({ ... })`",
+            ),
+            vec![wrap_span_repair(
+                *span,
+                "parenthesize block expression",
+                "(",
+                ")",
+            )],
+        ),
+        SyntaxError::DisplayInBody {
+            span,
+            wrap_in_block,
+        } => {
+            let (prefix, suffix, title) = if *wrap_in_block {
+                (
+                    "{ (",
+                    ") }",
+                    "wrap display literal inside a block `{ ({ ... }) }`",
+                )
+            } else {
+                ("(", ")", "parenthesize display literal `({ ... })`")
+            };
+            primary_err(
+                "E_SYN_DISPLAY_IN_BODY",
+                err,
+                *span,
+                "braces directly in body position always begin a block",
+                Some(
+                    "wrap record, set, or map displays in parentheses `({ ... })` in body position",
+                ),
+                vec![wrap_span_repair(*span, title, prefix, suffix)],
+            )
+        }
+        _ => primary_err(
+            "E_SYN_MIXED_DISPLAY",
+            err,
+            err.span(),
+            "cannot mix map `k -> v` entries with bare set elements in one `{ ... }` display",
+            Some("use `{ k -> v, ... }` for maps or `{ x, ... }` for sets"),
+            Vec::new(),
+        ),
     }
 }
 

@@ -147,10 +147,10 @@ struct BadDef { x: int = "nope" }
 struct Point { x: int, y: int }
 bad() -> Point = {
     a = Point(xx: 1, y: 2);
-    b = Point(x: 1, x: 2, y: 3);
-    c = Point(x: 1);
-    d = Point(x: "no", y: 2);
-    dup_lit = { x: 1, x: 2 };
+    _b = Point(x: 1, x: 2, y: 3);
+    _c = Point(x: 1);
+    _d = Point(x: "no", y: 2);
+    _dup_lit = { x: 1, x: 2 };
     a
 };
 "#;
@@ -216,13 +216,13 @@ width_with(r: { x: int }) -> { x: Utf8String } = r with { x = "ok" };
 struct Point { x: int, y: int }
 struct Circle { center: Point, radius: int }
 errs(p: Point, c: Circle, mp: Point | #none) -> int = {
-    a = p.xx;
-    b = mp?.yy;
-    d = p with { xx = 1 };
-    e = p with { x = 1, x = 2 };
-    f = c with { center = p, center.x = 1 };
-    g = c with { center.x = 1, center = p };
-    h = c with { nope.x = 1 };
+    _a = p.xx;
+    _b = mp?.yy;
+    _d = p with { xx = 1 };
+    _e = p with { x = 1, x = 2 };
+    _f = c with { center = p, center.x = 1 };
+    _g = c with { center.x = 1, center = p };
+    _h = c with { nope.x = 1 };
     0
 };
 "#;

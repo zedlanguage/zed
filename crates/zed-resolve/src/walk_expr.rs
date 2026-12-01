@@ -22,6 +22,7 @@ impl WalkCtx<'_> {
                     work.push(Work::BindLocal {
                         target: *target,
                         span,
+                        must_read: true,
                     });
                 }
                 work.push(Work::Expr(*value));
@@ -94,6 +95,15 @@ impl WalkCtx<'_> {
             }
             Expr::Tuple(items) | Expr::Array(items) => push_exprs_rev(items, work),
             Expr::Record(fields) => push_record_fields(id, fields, work),
+            Expr::Display(display) => match display {
+                zed_syntax::ast::DisplayExpr::Empty => {}
+                zed_syntax::ast::DisplayExpr::Set(items) => push_exprs_rev(items, work),
+                zed_syntax::ast::DisplayExpr::Map(entries) => {
+                    for &(k, v) in entries.iter().rev() {
+                        push_pair(k, v, work);
+                    }
+                }
+            },
             Expr::Block { stmts, tail } => push_block(stmts, *tail, span, work),
             Expr::Lambda { params, body } => push_lambda(params, *body, span, work),
             Expr::If {
@@ -168,6 +178,7 @@ pub(crate) fn push_bind_decl(
             work.push(Work::BindLocal {
                 target: *target,
                 span,
+                must_read: true,
             });
         }
     }
@@ -299,6 +310,7 @@ fn push_for(
             work.push(Work::BindLocal {
                 target: *b,
                 span: clause.span,
+                must_read: false,
             });
         }
         work.push(Work::Expr(clause.iter));
@@ -327,9 +339,11 @@ impl crate::walk::WalkCtx<'_> {
         span: Span,
         work: &mut Vec<Work>,
     ) {
-        if !is_top {
-            self.bind_nested_value(name, crate::model::DefKind::Func, local, span, true, id);
-        }
+        let owner = if is_top {
+            None
+        } else {
+            self.bind_nested_value(name, crate::model::DefKind::Func, local, span, true, id)
+        };
         self.schedule_callable(
             ScopeKind::Function,
             params,
@@ -337,6 +351,7 @@ impl crate::walk::WalkCtx<'_> {
             body,
             tests,
             &[],
+            owner,
             span,
             work,
         );
@@ -350,7 +365,7 @@ impl crate::walk::WalkCtx<'_> {
         span: Span,
         overloadable: bool,
         decl_id: zed_syntax::ast::DeclId,
-    ) {
+    ) -> Option<crate::model::DefId> {
         let vis = if local {
             crate::model::Visibility::Local
         } else {
@@ -360,8 +375,17 @@ impl crate::walk::WalkCtx<'_> {
             .env
             .define_value(name, kind, vis, span, false, overloadable)
         {
-            Ok(def_id) => self.record_decl_def(decl_id, def_id),
-            Err(err) => self.errors.push(err),
+            Ok(def_id) => {
+                self.record_decl_def(decl_id, def_id);
+                if local {
+                    self.record_must_read(def_id, name);
+                }
+                Some(def_id)
+            }
+            Err(err) => {
+                self.errors.push(err);
+                None
+            }
         }
     }
 
@@ -412,19 +436,14 @@ impl crate::walk::WalkCtx<'_> {
 
     fn record_ufcs_resolution(&mut self, expr_id: ExprId, method_name: SymId) {
         if let Some(set_id) = self.env.lookup_ufcs_set(method_name) {
-            let _ = self.ufcs_sets.insert(expr_id.0, set_id);
-            let candidates = self
-                .env
-                .overloads
-                .get(set_id)
-                .map_or_else(Vec::new, |s| s.candidates.clone());
             let _ = self.expr_res.insert(
                 expr_id.0,
                 Resolution::Ufcs {
                     method_name,
-                    candidates,
+                    candidates: set_id,
                 },
             );
+            self.mark_overload_set_read(set_id);
         }
     }
 
@@ -445,15 +464,24 @@ impl crate::walk::WalkCtx<'_> {
         local: bool,
         span: Span,
         decl_id: zed_syntax::ast::DeclId,
-    ) {
+    ) -> Option<crate::model::DefId> {
         let vis = if local {
             crate::model::Visibility::Local
         } else {
             crate::model::Visibility::Public
         };
         match self.env.define_type(name, kind, vis, span, false) {
-            Ok(def_id) => self.record_decl_def(decl_id, def_id),
-            Err(err) => self.errors.push(err),
+            Ok(def_id) => {
+                self.record_decl_def(decl_id, def_id);
+                if local {
+                    self.record_must_read(def_id, name);
+                }
+                Some(def_id)
+            }
+            Err(err) => {
+                self.errors.push(err);
+                None
+            }
         }
     }
 }

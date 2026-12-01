@@ -51,7 +51,7 @@ impl Fmt<'_> {
     pub(super) fn starts_with_block(&self, mut id: ExprId) -> bool {
         loop {
             match self.arena.expr(id) {
-                Some(Expr::Block { .. } | Expr::Record(_)) => return true,
+                Some(Expr::Block { .. } | Expr::Record(_) | Expr::Display(_)) => return true,
                 Some(
                     Expr::Binary { lhs, .. }
                     | Expr::InfixCall { lhs, .. }
@@ -80,7 +80,7 @@ impl Fmt<'_> {
                 continue;
             };
             match e {
-                Expr::Block { .. } | Expr::Record(_) => return true,
+                Expr::Block { .. } => return true,
                 Expr::Unary { operand, .. } => stack.push(*operand),
                 Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
                     stack.push(*lhs);

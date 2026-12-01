@@ -395,7 +395,7 @@ impl Parser<'_> {
             }
             expr
         } else {
-            let block = self.parse_block_expr();
+            let block = self.parse_body_block(true);
             while self.at_kw(Keyword::Test) {
                 tests.extend(self.parse_test_table());
             }

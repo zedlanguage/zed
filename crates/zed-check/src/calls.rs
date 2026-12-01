@@ -283,23 +283,27 @@ fn try_resolve_direct_call(
                 ));
             }
         }
-        Some(Resolution::Ufcs { candidates, .. })
-            if candidates.iter().any(|d| env.fn_sigs.contains_key(d)) =>
-        {
-            if candidates.len() == 1
-                && let Some(ty) = try_prelude_len_shortcut(env, inputs, site, candidates[0], args)
-            {
-                return Some(ty);
+        Some(Resolution::Ufcs {
+            candidates: set_id, ..
+        }) => {
+            let candidates = inputs.resolved.overload_candidates(*set_id);
+            if candidates.iter().any(|d| env.fn_sigs.contains_key(d)) {
+                if candidates.len() == 1
+                    && let Some(ty) =
+                        try_prelude_len_shortcut(env, inputs, site, candidates[0], args)
+                {
+                    return Some(ty);
+                }
+                return Some(resolve_overload_set(
+                    env,
+                    inputs.interner,
+                    inputs.source,
+                    site,
+                    Some(BucketCacheKey::OverloadSet(set_id.0)),
+                    candidates,
+                    args,
+                ));
             }
-            return Some(resolve_overload_set(
-                env,
-                inputs.interner,
-                inputs.source,
-                site,
-                Some(BucketCacheKey::UfcsName(site.callee_name)),
-                candidates,
-                args,
-            ));
         }
         _ => {}
     }
@@ -476,8 +480,12 @@ pub fn expected_call_param_types(
                 return Some(sig.params.iter().map(|p| p.ty).collect());
             }
         }
-        Some(Resolution::Ufcs { candidates, .. }) if candidates.len() == 1 => {
-            if let Some(sig) = env.fn_sigs.get(&candidates[0])
+        Some(Resolution::Ufcs {
+            candidates: set_id, ..
+        }) => {
+            let candidates = resolved.overload_candidates(*set_id);
+            if candidates.len() == 1
+                && let Some(sig) = env.fn_sigs.get(&candidates[0])
                 && sig.params.len() == arg_count + 1
             {
                 return Some(sig.params.iter().skip(1).map(|p| p.ty).collect());

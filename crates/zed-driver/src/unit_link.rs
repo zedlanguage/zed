@@ -306,14 +306,31 @@ fn collect_unit_edits(
     let arena = &unit.parsed.arena;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
 
+    let top_import_spans: BTreeSet<(usize, usize)> = unit
+        .parsed
+        .top_decls
+        .iter()
+        .filter_map(|&did| {
+            let mut inner = did;
+            while let Some(Decl::Annotated { decl, .. }) = arena.decl(inner) {
+                inner = *decl;
+            }
+            matches!(arena.decl(inner), Some(Decl::Import { .. }))
+                .then(|| arena.decl_span(inner))
+                .flatten()
+                .map(|sp| (sp.start.as_usize(), sp.end.as_usize()))
+        })
+        .collect();
     for spec in extract_all_imports_from_ast(arena, &unit.parsed.top_decls) {
-        push_valid_edit(
-            source,
-            spec.span.start.as_usize(),
-            spec.span.end.as_usize(),
-            String::new(),
-            &mut edits,
-        );
+        let key = (spec.span.start.as_usize(), spec.span.end.as_usize());
+        // Preserve block classification (`&('{' Item)`) when erasing nested
+        // block-level imports so `{ import m; m.f() }` stays a `Block`.
+        let repl = if top_import_spans.contains(&key) {
+            String::new()
+        } else {
+            "_ = ();".to_owned()
+        };
+        push_valid_edit(source, key.0, key.1, repl, &mut edits);
     }
     for &raw_id in &unit.parsed.top_decls {
         collect_decl_edits(unit, raw_id, is_entry, unit_res, ctx, &mut edits);

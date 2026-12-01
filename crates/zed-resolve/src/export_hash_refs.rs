@@ -328,6 +328,16 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
         Expr::Tuple(items) | Expr::Array(items) => {
             work.extend(items.iter().rev().copied().map(RefWork::Expr));
         }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
+            work.extend(items.iter().rev().copied().map(RefWork::Expr));
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
+            for &(k, v) in entries.iter().rev() {
+                work.push(RefWork::Expr(v));
+                work.push(RefWork::Expr(k));
+            }
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         Expr::Lambda { params, body } => push_callable_refs(params, None, *body, work),
         Expr::If {
             cond,

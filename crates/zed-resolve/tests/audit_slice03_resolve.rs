@@ -183,7 +183,7 @@ api() -> int = ({ evil:, k: 1 }.evil)();
         "punned record `{{ evil: }}` must not bypass grants: {v_pr:?}"
     );
 
-    let dep_pun_builtin = "api() -> int = { r = { print:, k: 1 }; 0 };\n";
+    let dep_pun_builtin = "api() -> int = { _r = { print:, k: 1 }; 0 };\n";
     let v_pb = run_grant_check(
         &[
             (&["dep"], 1, true, None, dep_pun_builtin),

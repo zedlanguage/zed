@@ -52,14 +52,26 @@ fn covers_unit_link_fallback_helpers() {
         zed_resolve::PreludeConfig::empty(),
         BTreeMap::new(),
     );
-    let ws = zed_resolve::resolve_workspace(&mut g, &[], &interner, &p);
+    let mut ws = zed_resolve::resolve_workspace(&mut g, &[], &interner, &p);
+    let empty_set = ws.overloads.push(zed_resolve::OverloadSet {
+        name: zed_intern::SymId(0),
+        candidates: Vec::new(),
+    });
+    let single_set = ws.overloads.push(zed_resolve::OverloadSet {
+        name: zed_intern::SymId(0),
+        candidates: vec![DefId(0)],
+    });
+    let pair_set = ws.overloads.push(zed_resolve::OverloadSet {
+        name: zed_intern::SymId(0),
+        candidates: vec![DefId(0), DefId(1)],
+    });
     assert!(resolve_mangled_target(&Resolution::Error, &ws, &empty_map).is_none());
     assert!(resolve_mangled_target(&Resolution::UnitQual(UnitId(0)), &ws, &empty_map).is_none());
     assert!(
         resolve_mangled_target(
             &Resolution::Ufcs {
                 method_name: zed_intern::SymId(0),
-                candidates: Vec::new(),
+                candidates: empty_set,
             },
             &ws,
             &empty_map,
@@ -70,7 +82,7 @@ fn covers_unit_link_fallback_helpers() {
         resolve_mangled_target(
             &Resolution::Ufcs {
                 method_name: zed_intern::SymId(0),
-                candidates: vec![DefId(0)],
+                candidates: single_set,
             },
             &ws,
             &empty_map,
@@ -84,7 +96,7 @@ fn covers_unit_link_fallback_helpers() {
         resolve_mangled_target(
             &Resolution::Ufcs {
                 method_name: zed_intern::SymId(0),
-                candidates: vec![DefId(0), DefId(1)],
+                candidates: pair_set,
             },
             &ws,
             &mixed_map,
@@ -95,7 +107,7 @@ fn covers_unit_link_fallback_helpers() {
         resolve_mangled_target(
             &Resolution::Ufcs {
                 method_name: zed_intern::SymId(0),
-                candidates: vec![DefId(0)],
+                candidates: single_set,
             },
             &ws,
             &mixed_map,

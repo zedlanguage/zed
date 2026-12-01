@@ -135,7 +135,7 @@ fn zed_check_o_n_log_n_scaling_suite() {
             src.push_str("deep(x: int[0..=10]) -> int = ");
             let blocks = n / 16;
             for _ in 0..blocks {
-                src.push_str("{ ");
+                src.push_str("{ _ = 0; ");
             }
             src.push('x');
             for _ in 0..n {

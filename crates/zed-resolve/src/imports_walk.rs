@@ -203,9 +203,17 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
             }
             work.push(ImpWork::Expr(*start));
         }
-        Expr::Tuple(items) | Expr::Array(items) => {
+        Expr::Tuple(items)
+        | Expr::Array(items)
+        | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             for &e in items.iter().rev() {
                 work.push(ImpWork::Expr(e));
+            }
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
+            for &(k, v) in entries.iter().rev() {
+                work.push(ImpWork::Expr(v));
+                work.push(ImpWork::Expr(k));
             }
         }
         Expr::Record(fields) => {

@@ -193,8 +193,9 @@ pub fn find_pending_barriers(
         } else {
             match res.expr_resolution(eid) {
                 Some(Resolution::Single(d)) if bar.is_def_blocked(*d) => Some(Some(*d)),
-                Some(Resolution::Overload(o)) => ov(*o).map(Some),
-                Some(Resolution::Ufcs { candidates, .. }) => pick(candidates).map(Some),
+                Some(Resolution::Overload(o) | Resolution::Ufcs { candidates: o, .. }) => {
+                    ov(*o).map(Some)
+                }
                 _ => None,
             }
         };

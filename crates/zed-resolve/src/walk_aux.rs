@@ -172,15 +172,20 @@ impl WalkCtx<'_> {
         }
     }
 
-    pub(crate) fn step_bind_local(&mut self, target: BindTarget, span: Span) {
+    pub(crate) fn step_bind_local(&mut self, target: BindTarget, span: Span, must_read: bool) {
         let BindTarget::Name(sym) = target else {
             return;
         };
-        if let Err(err) =
-            self.env
-                .define_value(sym, DefKind::Local, Visibility::Local, span, false, false)
+        match self
+            .env
+            .define_value(sym, DefKind::Local, Visibility::Local, span, false, false)
         {
-            self.errors.push(err);
+            Ok(def_id) => {
+                if must_read {
+                    self.record_must_read(def_id, sym);
+                }
+            }
+            Err(err) => self.errors.push(err),
         }
     }
 
@@ -232,12 +237,21 @@ impl WalkCtx<'_> {
             && let Some(target_unit) = self.env.lookup_unit_alias(path[0])
         {
             let _ = self.resolve_unit_value_member(target_unit, path[1], span);
+            return;
+        }
+        if let Some(&first) = path.first()
+            && let Ok(Some(res)) = self.env.lookup_value_checked(first)
+        {
+            self.mark_resolution_read(res);
         }
     }
 
     pub(crate) fn resolve_value_ref(&mut self, name: SymId, span: Span) -> Resolution {
         match self.env.lookup_value_checked(name) {
-            Ok(Some(res)) => return res,
+            Ok(Some(res)) => {
+                self.mark_resolution_read(res);
+                return res;
+            }
             Err(candidates) => {
                 self.errors.push(ResolveError::AmbiguousName {
                     name,
@@ -258,6 +272,7 @@ impl WalkCtx<'_> {
                         || self.prelude_struct_defs.contains(&ty_def)
                 }) =>
             {
+                self.mark_def_read(ty_def);
                 return Resolution::Single(ty_def);
             }
             Err(candidates) => {
@@ -338,7 +353,10 @@ impl WalkCtx<'_> {
     pub(crate) fn resolve_type_path(&mut self, path: &[SymId], span: Span) -> Resolution {
         if let [single] = path {
             match self.env.lookup_type_checked(*single) {
-                Ok(Some(def)) => return Resolution::Single(def),
+                Ok(Some(def)) => {
+                    self.mark_def_read(def);
+                    return Resolution::Single(def);
+                }
                 Err(candidates) => {
                     self.errors.push(ResolveError::AmbiguousName {
                         name: *single,

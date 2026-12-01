@@ -220,9 +220,8 @@ fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) };
 is_even(n: int) -> bool = if n == 0 { true } else { is_odd(n - 1) };
 is_odd(n: int) -> bool = if n == 0 { false } else { is_even(n - 1) };
 
-make_adder(base: int, tag: Utf8String) -> (int -> (int, Utf8String)) = {
-    (x: int) -> (base + x, tag ++ "!")
-};
+make_adder(base: int, tag: Utf8String) -> (int -> (int, Utf8String)) =
+    (x: int) -> (base + x, tag ++ "!");
 
 apply_twice(f: int -> int, x: int) -> int = f(f(x));
 

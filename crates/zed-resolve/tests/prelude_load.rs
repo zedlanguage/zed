@@ -291,7 +291,7 @@ fn prelude_struct_shadowing_zero_arg_ufcs_and_multi_prelude_overloads() {
     assert!(r3.expr_resolutions().any(|(_, r)| matches!(
         r,
         Resolution::Ufcs { method_name, candidates }
-            if *method_name == is_even && !candidates.is_empty()
+            if *method_name == is_even && !r3.overload_candidates(*candidates).is_empty()
     )));
 
     // Bug #7: multiple explicit prelude units merge overloads across units while yielding to user decls.

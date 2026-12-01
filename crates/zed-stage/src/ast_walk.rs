@@ -38,6 +38,16 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
             s.extend([*c].into_iter().chain(args.iter().filter_map(|a| a.value)));
         }
         E::Tuple(xs) | E::Array(xs) => s.extend(xs.iter().copied()),
+        E::Display(d) => match d {
+            zed_syntax::ast::DisplayExpr::Empty => {}
+            zed_syntax::ast::DisplayExpr::Set(xs) => s.extend(xs.iter().copied()),
+            zed_syntax::ast::DisplayExpr::Map(es) => {
+                for &(k, v) in es {
+                    s.push(k);
+                    s.push(v);
+                }
+            }
+        },
         E::Record(fs) => s.extend(fs.iter().filter_map(|f| f.value)),
         E::Lambda { params, body } => {
             s.extend(params.iter().filter_map(|p| p.default).chain([*body]));
@@ -154,12 +164,14 @@ pub(crate) fn collect_resolution_defs(resolved: &ResolvedUnit, eid: ExprId, out:
 fn push_res_defs(resolved: &ResolvedUnit, res: &Resolution, out: &mut Vec<DefId>) {
     match res {
         Resolution::Single(d) => out.push(*d),
-        Resolution::Overload(oid) => {
+        Resolution::Overload(oid)
+        | Resolution::Ufcs {
+            candidates: oid, ..
+        } => {
             if let Some(os) = resolved.overloads.get(*oid) {
                 out.extend(os.candidates.iter().copied());
             }
         }
-        Resolution::Ufcs { candidates, .. } => out.extend(candidates.iter().copied()),
         _ => {}
     }
 }

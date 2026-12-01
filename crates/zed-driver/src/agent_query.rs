@@ -175,10 +175,12 @@ pub(crate) fn resolution_matches_defs(
 ) -> bool {
     match res {
         Resolution::Single(id) => targets.contains(id),
-        Resolution::Overload(os_id) => resolved
+        Resolution::Overload(os_id)
+        | Resolution::Ufcs {
+            candidates: os_id, ..
+        } => resolved
             .overload_set(*os_id)
             .is_some_and(|os| os.candidates.iter().any(|c| targets.contains(c))),
-        Resolution::Ufcs { candidates, .. } => candidates.iter().any(|c| targets.contains(c)),
         Resolution::UnitQual(_) | Resolution::Error => false,
     }
 }

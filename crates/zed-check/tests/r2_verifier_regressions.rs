@@ -304,7 +304,7 @@ use_all(y: int) -> int = {
     m = multi_ov;
     ma = mix_arity;
     a: int = s(3);
-    b: int | bool = m(y, 1);
+    _b: int | bool = m(y, 1);
     c: int = ma(7);
     a + c
 };

@@ -419,11 +419,10 @@ pub(crate) fn ws_res_matches(
 ) -> bool {
     match res {
         Resolution::Single(id) => targets.contains(id),
-        Resolution::Overload(os) => resolved
+        Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. } => resolved
             .overloads
             .get(*os)
             .is_some_and(|s| s.candidates.iter().any(|c| targets.contains(c))),
-        Resolution::Ufcs { candidates, .. } => candidates.iter().any(|c| targets.contains(c)),
         Resolution::UnitQual(_) | Resolution::Error => false,
     }
 }

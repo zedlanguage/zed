@@ -217,7 +217,7 @@ fn index_named_resolutions(
             Some(Expr::Field { .. } | Expr::SafeField { .. })
         );
         if let Some(span) = expr_ident_span_exact(source, arena, eid, interner, ident) {
-            out.insert(span, (res.clone(), is_field));
+            out.insert(span, (*res, is_field));
         }
     }
     for (tid, res) in resolved.type_resolutions() {
@@ -226,7 +226,7 @@ fn index_named_resolutions(
             && let Some(key) =
                 last_path_ident_span(source, sp.start.as_usize(), sp.end.as_usize(), ident)
         {
-            out.insert(key, (res.clone(), false));
+            out.insert(key, (*res, false));
         }
     }
     for (pid, res) in resolved.pat_resolutions() {
@@ -235,7 +235,7 @@ fn index_named_resolutions(
             && let Some(key) =
                 last_path_ident_span(source, sp.start.as_usize(), sp.end.as_usize(), ident)
         {
-            out.insert(key, (res.clone(), false));
+            out.insert(key, (*res, false));
         }
     }
     out
@@ -250,10 +250,9 @@ pub(crate) fn check_res_targets(
 ) -> Result<(), DriverError> {
     let ok = match res {
         Resolution::Single(id) => new_targets.contains(id),
-        Resolution::Overload(os) => resolved
+        Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. } => resolved
             .overload_set(*os)
             .is_some_and(|s| s.candidates.iter().any(|c| new_targets.contains(c))),
-        Resolution::Ufcs { candidates, .. } => candidates.iter().any(|c| new_targets.contains(c)),
         Resolution::UnitQual(_) | Resolution::Error => true,
     };
     if !ok {

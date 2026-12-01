@@ -36,13 +36,31 @@ pub(crate) fn enter_kcoll_op(
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
     if op == CollectionOp::MapMake {
-        let Expr::Call { args, .. } = expr else {
-            return Err(ElabError::UnsupportedExpr {
+        return match expr {
+            Expr::Call { args, .. } => enter_kmap_make(ctx, &args, span, work),
+            Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {
+                work.push(KStep::Coll(KCollStep::Map {
+                    entries: Vec::new(),
+                    span,
+                }));
+                Ok(())
+            }
+            Expr::Display(zed_syntax::ast::DisplayExpr::Map(pairs)) => {
+                let entries = vec![true; pairs.len()];
+                work.push(KStep::Coll(KCollStep::Map { entries, span }));
+                work.push(KStep::PopNonTail);
+                for (k, v) in pairs.into_iter().rev() {
+                    work.push(KStep::EvalArg(ArgSource::Expr(v)));
+                    work.push(KStep::EvalArg(ArgSource::Expr(k)));
+                }
+                work.push(KStep::PushNonTail);
+                Ok(())
+            }
+            _ => Err(ElabError::UnsupportedExpr {
                 kind: "invalid Map constructor expression",
                 span,
-            });
+            }),
         };
-        return enter_kmap_make(ctx, &args, span, work);
     }
 
     let sources = collect_coll_sources(op, expr, span)?;

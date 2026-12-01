@@ -109,14 +109,14 @@ fn r2_dense_36_arm_int_and_atom_switches_emit_br_table_and_pass_4way_oracle() ->
         r#"    _ -> (-999, "def"),
 };
 
-main() -> ((int, Utf8String), (int, Utf8String), (int, Utf8String), (int, Utf8String)) = {
+main() -> ((int, Utf8String), (int, Utf8String), (int, Utf8String), (int, Utf8String)) {
     (
         dispatch_int(-4, "first"),
         dispatch_int(0, "mid"),
         dispatch_int(31, "last"),
         dispatch_int(500, "miss"),
     )
-};
+}
 "#,
     );
     let clif_int = dump_source_clif(&int_src)?;

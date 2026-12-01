@@ -16,6 +16,7 @@ use crate::infer_ctrl::step_block_and_if;
 use crate::infer_else::step_else_and_match;
 use crate::infer_local_decl::step_local_decl;
 pub(crate) use crate::infer_step::{CallableFrame, Step};
+use crate::infer_step::{enter_display_expr, push_synth_rev};
 use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
 use crate::record_expr::{step_record_expr, try_enter_record_or_with};
@@ -101,6 +102,7 @@ fn step_engine(
         | Step::FinishRange { .. }
         | Step::FinishTuple { .. }
         | Step::FinishArray { .. }
+        | Step::FinishDisplay { .. }
         | Step::FinishIndex { .. } => step_finish_op(env, inputs, step, vals),
         Step::PopDiscard => {
             let _ = vals.pop();
@@ -199,17 +201,23 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
             let res = env.arena.array_exact_len(elem, count);
             record(env, id, res, vals);
         }
-        Step::FinishIndex { id } => finish_index(env, inputs, id, vals),
+        Step::FinishDisplay { id, is_map, spans } => {
+            let res = crate::infer_step::finish_display_expr(
+                env,
+                inputs.interner,
+                id,
+                is_map,
+                &spans,
+                vals,
+            );
+            record(env, id, res, vals);
+        }
+        Step::FinishIndex { id } => {
+            let res = crate::infer_step::finish_index_expr(env, inputs, id, vals);
+            record(env, id, res, vals);
+        }
         _ => {}
     }
-}
-
-fn finish_index(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: ExprId, vals: &mut Vec<TypeId>) {
-    let idx_ty = vals.pop().unwrap_or(env.arena.never);
-    let recv_ty = vals.pop().unwrap_or(env.arena.never);
-    let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
-    let res = crate::coll_ops::check_index_op(env, inputs.interner, id, recv_ty, idx_ty, span);
-    record(env, id, res, vals);
 }
 
 fn finish_is(
@@ -278,6 +286,7 @@ fn enter_expr(
         }
         Expr::This => record(env, id, fn_ctx.this_ty.unwrap_or(env.arena.any), vals),
         Expr::Name(sym) => enter_name_expr(env, inputs, id, *sym, span, vals),
+        Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
         Expr::OpFunc(_) | Expr::Error | Expr::ReadFacet { .. } | Expr::For { .. } => {
             record(env, id, env.arena.any, vals);
         }
@@ -439,15 +448,6 @@ fn enter_ctrl_or_call(
             mode,
         }),
         _ => {}
-    }
-}
-
-fn push_synth_rev(items: &[ExprId], work: &mut Vec<Step>) {
-    for &it in items.iter().rev() {
-        work.push(Step::EnterExpr {
-            id: it,
-            mode: CheckMode::Synth,
-        });
     }
 }
 

@@ -41,13 +41,36 @@ pub(crate) fn enter_coll_op(
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
     if op == CollectionOp::MapMake {
-        let Expr::Call { args, .. } = expr else {
-            return Err(ElabError::UnsupportedExpr {
+        return match expr {
+            Expr::Call { args, .. } => enter_map_make(ctx, &args, fact, span, work),
+            Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {
+                work.push(LowerStep::Coll(CollStep::Map {
+                    entries: Vec::new(),
+                    fact,
+                    span,
+                }));
+                Ok(())
+            }
+            Expr::Display(zed_syntax::ast::DisplayExpr::Map(pairs)) => {
+                let entries = vec![true; pairs.len()];
+                work.push(LowerStep::Coll(CollStep::Map {
+                    entries,
+                    fact,
+                    span,
+                }));
+                work.push(LowerStep::PopNonTail);
+                ctx.non_tail_depth += 1;
+                for (k, v) in pairs.into_iter().rev() {
+                    work.push(LowerStep::EvalArg(ArgSource::Expr(v)));
+                    work.push(LowerStep::EvalArg(ArgSource::Expr(k)));
+                }
+                Ok(())
+            }
+            _ => Err(ElabError::UnsupportedExpr {
                 kind: "invalid Map constructor expression",
                 span,
-            });
+            }),
         };
-        return enter_map_make(ctx, &args, fact, span, work);
     }
 
     let sources = collect_coll_sources(op, expr, span)?;
@@ -204,6 +227,10 @@ pub(crate) fn collect_coll_sources(
 ) -> Result<Vec<ArgSource>, ElabError> {
     match expr {
         Expr::Call { args, .. } => Ok(args_to_sources(&args)),
+        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => Ok(Vec::new()),
+        Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
+            Ok(items.into_iter().map(ArgSource::Expr).collect())
+        }
         Expr::MethodCall { receiver, args, .. } => {
             let mut out = Vec::with_capacity(args.len() + 1);
             out.push(ArgSource::Expr(receiver));

@@ -263,6 +263,14 @@ fn push_expr_children(ast: &AstArena, eid: ExprId, stack: &mut Vec<ExprId>) {
             }
         }
         Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter().copied()),
+        Expr::Display(zed_syntax::ast::DisplayExpr::Set(xs)) => stack.extend(xs.iter().copied()),
+        Expr::Display(zed_syntax::ast::DisplayExpr::Map(es)) => {
+            for &(k, v) in es {
+                stack.push(k);
+                stack.push(v);
+            }
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         Expr::Record(fs) => stack.extend(fs.iter().filter_map(|f| f.value)),
         Expr::With { base, updates } => {
             stack.push(*base);

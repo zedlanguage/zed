@@ -343,3 +343,151 @@ fn r3_collections_value_codec_surface_and_roundtrip_coverage() -> TestRes {
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())
 }
+
+#[test]
+fn r3_display_literals_4way_parity_and_unused_binding_diag_bridge() -> TestRes {
+    let display_src = r#"
+empty_m() -> Map(Utf8String, int) = {};
+empty_s() -> Set(int) = {};
+
+main() -> int {
+    em = empty_m();
+    es = empty_s();
+    prices = { "apple" -> 3, "pear" -> 5, "plum" -> 2 };
+    allowed = { "apple", "plum" };
+    a = if "apple" in allowed { prices["apple"] else #notFound -> 0 } else { 0 };
+    b = if "pear" in { "pear", "plum" } { prices["pear"] else #notFound -> 0 } else { 0 };
+    c = if { x: 2 } == { x: 2 } { 10 } else { 0 };
+    d = em["none"] else #notFound -> 1;
+    a + b + c + d + es.len + allowed.len
+}
+"#;
+    // 3 + 5 + 10 + 1 + 0 + 2 = 21
+    assert_4way("r3_display_literals", display_src, Some("int:21"))?;
+
+    // Verify `E_RES_UNUSED_BINDING` and `E_SYN_*` bridge cleanly through `compile_source`.
+    let unused_out = zed_driver::compile_source(
+        "unused.zed",
+        "main() -> int {\n  dead = 1;\n  2\n}\n",
+        zed_driver::CompileConfig::default(),
+    )?;
+    assert!(unused_out.has_errors());
+    assert!(
+        unused_out
+            .diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code == "E_RES_UNUSED_BINDING"),
+        "expected E_RES_UNUSED_BINDING, got {:?}",
+        unused_out.diagnostics.as_slice()
+    );
+
+    for (code, src) in [
+        (
+            "E_SYN_BLOCK_IN_HEAD",
+            "f() -> int = if { x = 1; x > 0 } { 1 } else { 0 };\n",
+        ),
+        (
+            "E_SYN_DISPLAY_IN_BODY",
+            "f() -> int = if true { 1, 2 } else { 0 };\n",
+        ),
+        (
+            "E_SYN_MIXED_DISPLAY",
+            "f() -> int = { \"a\" -> 1, 2 }.len;\n",
+        ),
+    ] {
+        let out = zed_driver::compile_source("syn.zed", src, zed_driver::CompileConfig::default())?;
+        assert!(out.has_errors());
+        assert!(
+            out.diagnostics.as_slice().iter().any(|d| d.code == code),
+            "expected {code} for `{src}`, got {:?}",
+            out.diagnostics.as_slice()
+        );
+    }
+
+    // Exercise `agent_query` + `agent_ast_walk` across `Expr::Display` (`Empty`/`Set`/`Map`) and UFCS.
+    let q_src = r#"
+struct Boxed { v: int }
+Boxed.bump() -> int = this.v + 1;
+helper() -> int = 7;
+add_pair(a: int, b: int) -> int = a + b;
+
+use_it(b: Boxed) -> int {
+    e = {};
+    s = { helper(), b.bump() };
+    m = { 1 -> helper(), 2 -> b.bump };
+    pv = match b { Boxed(v:) -> v };
+    inf = 1 ~add_pair~ 2;
+    e.len + s.len + m.len + pv + inf
+}
+"#;
+    let refs = zed_driver::query_source(
+        "q.zed",
+        q_src,
+        &zed_driver::QueryMode::Refs("helper".to_owned()),
+    )?;
+    assert!(
+        refs.hits.len() >= 2,
+        "expected refs inside displays: {refs:?}"
+    );
+    let box_refs = zed_driver::query_source(
+        "q.zed",
+        q_src,
+        &zed_driver::QueryMode::Refs("Boxed".to_owned()),
+    )?;
+    assert!(
+        box_refs.hits.iter().any(|h| h.kind == "pat_ref"),
+        "expected pat_ref hit for Boxed: {box_refs:?}"
+    );
+    let calls = zed_driver::query_source(
+        "q.zed",
+        q_src,
+        &zed_driver::QueryMode::Calls("Boxed.bump".to_owned()),
+    )?;
+    assert!(
+        calls.hits.len() >= 2,
+        "expected UFCS calls inside displays: {calls:?}"
+    );
+    let helper_calls = zed_driver::query_source(
+        "q.zed",
+        q_src,
+        &zed_driver::QueryMode::Calls("helper".to_owned()),
+    )?;
+    assert!(
+        helper_calls.hits.len() >= 2,
+        "expected helper calls inside displays: {helper_calls:?}"
+    );
+    let inf_calls = zed_driver::query_source(
+        "q.zed",
+        q_src,
+        &zed_driver::QueryMode::Calls("add_pair".to_owned()),
+    )?;
+    assert!(
+        inf_calls.hits.iter().any(|h| h.kind == "incoming_call"),
+        "expected infix incoming_call: {inf_calls:?}"
+    );
+    // Fallback `resolution_matches_defs` on `Resolution::Ufcs` when `selected_call` is `None`.
+    let ufcs_fallback_src = r#"
+struct Boxed { v: int }
+Boxed.bump() -> int = this.v + 1;
+bad_call(b: Boxed) -> int = b.bump(999);
+"#;
+    let ufcs_refs = zed_driver::query_source(
+        "q_fb.zed",
+        ufcs_fallback_src,
+        &zed_driver::QueryMode::Refs("Boxed.bump".to_owned()),
+    )?;
+    assert!(
+        !ufcs_refs.hits.is_empty(),
+        "expected UFCS fallback ref hit: {ufcs_refs:?}"
+    );
+    // Exercise non-matching Decl::Push and Stmt::Push port-query branches in `agent_query`.
+    let port_src = "p_a <- 1;\nf(p_b: int) -> int {\n  p_b <- 2;\n  0\n}\n";
+    let port_hits = zed_driver::query_source(
+        "q_port.zed",
+        port_src,
+        &zed_driver::QueryMode::UsesPort("other_port".to_owned()),
+    )?;
+    assert!(port_hits.hits.is_empty());
+    Ok(())
+}

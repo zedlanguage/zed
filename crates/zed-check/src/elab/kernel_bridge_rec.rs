@@ -398,7 +398,18 @@ fn push_expr_children(
                 exprs.push(*e);
             }
         }
-        Expr::Tuple(items) | Expr::Array(items) => exprs.extend(items.iter().copied()),
+        Expr::Tuple(items)
+        | Expr::Array(items)
+        | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
+            exprs.extend(items.iter().copied());
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
+            for &(k, v) in entries {
+                exprs.push(k);
+                exprs.push(v);
+            }
+        }
+        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         Expr::Record(fields) => {
             for f in fields {
                 if let Some(v) = f.value {

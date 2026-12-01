@@ -211,12 +211,24 @@ fn dispatch_eval(
             dispatch_method_call(ctx, *receiver, args, locals, work);
         }
         Expr::Array(elems) => push_opaque_children(work, elems),
+        Expr::Display(d) => dispatch_display(d, work),
         Expr::Record(fields) => dispatch_record(ctx, fields, locals, work),
         Expr::Else { expr: base, arms } => dispatch_else(*base, arms, work),
         Expr::Match { scrutinee, arms } => dispatch_match(*scrutinee, arms, work),
         Expr::With { base, updates } => dispatch_with(*base, updates, work),
         Expr::For { gens, guard, body } => dispatch_for(gens, *guard, *body, work),
         Expr::Lambda { params, body } => dispatch_nested_lambda(params, *body, locals, work),
+    }
+}
+
+fn dispatch_display(d: &zed_syntax::ast::DisplayExpr, work: &mut Vec<Frame>) {
+    match d {
+        zed_syntax::ast::DisplayExpr::Empty => push_opaque_children(work, &[]),
+        zed_syntax::ast::DisplayExpr::Set(elems) => push_opaque_children(work, elems),
+        zed_syntax::ast::DisplayExpr::Map(entries) => {
+            let flat: Vec<_> = entries.iter().flat_map(|&(k, v)| [k, v]).collect();
+            push_opaque_children(work, &flat);
+        }
     }
 }
 

@@ -241,18 +241,18 @@ pub struct OverloadSet {
 }
 
 /// Resolved target recorded for an expression, type, or pattern node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Resolution {
     /// Uniquely resolved definition handle.
     Single(DefId),
     /// Multi-candidate overload set preserving every candidate arm.
     Overload(OverloadSetId),
-    /// UFCS method call `x.f(y)` collecting all matching methods and functions.
+    /// UFCS method call `x.f(y)` referencing an interned [`OverloadSetId`].
     Ufcs {
         /// Method or function name written after `.`.
         method_name: SymId,
-        /// Sorted, deduplicated candidate definitions (methods + functions + prelude).
-        candidates: Vec<DefId>,
+        /// Interned handle to the sorted, deduplicated candidate set.
+        candidates: OverloadSetId,
     },
     /// Qualified unit prefix (`unit.item`).
     UnitQual(UnitId),
@@ -369,6 +369,14 @@ pub enum ResolveError {
         /// Source span of the `this` expression.
         span: Span,
     },
+    /// Block or `local` binding was never read in its scope (Invariant 18).
+    #[error("unused binding `{name:?}`")]
+    UnusedBinding {
+        /// Unused binding symbol.
+        name: SymId,
+        /// Source span of the binding site.
+        span: Span,
+    },
 }
 
 impl ResolveError {
@@ -385,7 +393,8 @@ impl ResolveError {
             | Self::UnknownImportItem { span, .. }
             | Self::AmbiguousName { span, .. }
             | Self::MissingCapability { span, .. }
-            | Self::InvalidThis { span } => *span,
+            | Self::InvalidThis { span }
+            | Self::UnusedBinding { span, .. } => *span,
             Self::DuplicateDef { second, .. } => *second,
             Self::UnitImportCycle { .. } => Span::synthetic(),
         }
@@ -408,6 +417,7 @@ impl ResolveError {
             Self::UnitImportCycle { names, .. } => (9, names.first().map_or(u32::MAX, |s| s.0)),
             Self::MissingCapability { capability, .. } => (10, capability.0),
             Self::InvalidThis { .. } => (11, 0),
+            Self::UnusedBinding { name, .. } => (12, name.0),
         };
         (self.span(), rank, sym)
     }

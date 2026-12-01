@@ -120,7 +120,11 @@ fn build_multi_unit_workspace(n: usize) -> Option<LoadedWorkspace> {
     }
     let _ = writeln!(main_src, "main() -> int = {{");
     for i in 0..n {
-        let _ = writeln!(main_src, "    a{i} = f{i}({i});");
+        if i == 0 {
+            let _ = writeln!(main_src, "    a0 = f0(0);");
+        } else {
+            let _ = writeln!(main_src, "    _a{i} = f{i}({i});");
+        }
     }
     let _ = writeln!(main_src, "    a0\n}};");
     let main_path = root.join("main.zed");

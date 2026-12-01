@@ -130,6 +130,17 @@ pub struct RecordField {
     pub span: Span,
 }
 
+/// Collection or empty morphism display literal (`{}`, `{ 1, 2 }`, `{ k -> v }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayExpr {
+    /// Empty morphism display `{}`.
+    Empty,
+    /// Set display `{ e1, e2, ... }`.
+    Set(Vec<ExprId>),
+    /// Map display `{ k1 -> v1, k2 -> v2, ... }`.
+    Map(Vec<(ExprId, ExprId)>),
+}
+
 /// Field update entry inside `base with { path = value }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldUpdate {
@@ -303,6 +314,8 @@ pub enum Expr {
     Array(Vec<ExprId>),
     /// Record display `{ x: 1, y: 2 }`.
     Record(Vec<RecordField>),
+    /// Collection or empty morphism display (`{}`, `{ 1, 2 }`, `{ "a" -> 1 }`).
+    Display(DisplayExpr),
     /// Block `{ stmt; ... tail? }`.
     Block {
         /// Statements in source order.

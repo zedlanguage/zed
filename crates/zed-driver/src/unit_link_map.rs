@@ -466,7 +466,7 @@ pub(crate) fn collect_field_link_edit(
         Some(Resolution::UnitQual(_))
     ) {
         push_valid_edit(source, s, e, target, edits);
-    } else if resolution_has_unary_def(res, ctx.unary_mangled)
+    } else if resolution_has_unary_def(res, ctx.resolved, ctx.unary_mangled)
         && let Some((start, end)) =
             find_member_ident_span(source, arena, receiver, e, field, ctx.interner)
     {

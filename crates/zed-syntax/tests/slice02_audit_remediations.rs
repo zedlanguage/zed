@@ -128,7 +128,9 @@ fn formatter_preserves_fortress_infix_and_brace_body_parens() {
         ),
         ("y else #err -> ({ a: 1 }.a)", "y else #err -> ({ a: 1 }.a)"),
         ("y else ({ a: 1 }.a)", "y else ({ a: 1 }.a)"),
-        ("x -> { a: 1 }", "x -> { a: 1 }"),
+        ("x -> ({ a: 1 })", "x -> ({ a: 1 })"),
+        ("x -> ({ 1, 2 })", "x -> ({ 1, 2 })"),
+        ("x -> ({})", "x -> ({})"),
     ] {
         let (a1, e1, errs1) = parse_expr(FileId(0), src, &mut interner);
         assert!(errs1.is_empty(), "parse1 error on `{src}`: {errs1:?}");

@@ -12,7 +12,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART2: [RuleExplain; 39] = [
+pub(crate) const RULES_PART2: [RuleExplain; 43] = [
     RuleExplain {
         code: "E_OVERLOAD_OVERLAP",
         title: "Incomparable overlapping overloads",
@@ -224,6 +224,16 @@ pub(crate) const RULES_PART2: [RuleExplain; 39] = [
         typical_safety: PRES,
     },
     RuleExplain {
+        code: "E_RES_UNUSED_BINDING",
+        title: "Unused block or `local` binding",
+        severity: ERR,
+        summary: "Every named binding in a block, function body, or nested `local` declaration must be read at least once in its scope (Invariant 18).",
+        spec_ref: "design/06-tooling-and-architecture/04-consistency-and-invariants.md §4.3",
+        bad_example: "f(x: int) -> int { t = x * 2; return x; }",
+        good_example: "f(x: int) -> int { _ = x * 2; return x; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
         code: "E_RETURN_TYPE_MISMATCH",
         title: "Function return type mismatch",
         severity: ERR,
@@ -251,6 +261,36 @@ pub(crate) const RULES_PART2: [RuleExplain; 39] = [
         spec_ref: "design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md §2.6",
         bad_example: "a = b + 1; b = a + 1;",
         good_example: "Break the cycle so compile-time bindings form a DAG.",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_SYN_BLOCK_IN_HEAD",
+        title: "Unparenthesized block in head position",
+        severity: ERR,
+        summary: "Block expressions inside `if`, `match`, or `for` heads must be wrapped in parentheses.",
+        spec_ref: "design/02-lexical-and-syntax/02-grammar-and-surface.md §3.1",
+        bad_example: "if { x = 1; x > 0 } { 1 } else { 0 }",
+        good_example: "if ({ x = 1; x > 0 }) { 1 } else { 0 }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_DISPLAY_IN_BODY",
+        title: "Unparenthesized display literal in body position",
+        severity: ERR,
+        summary: "Braces in body position parse as blocks; wrap record, set, or map displays in parentheses.",
+        spec_ref: "design/02-lexical-and-syntax/02-grammar-and-surface.md §3.1",
+        bad_example: "x -> { a: x }",
+        good_example: "x -> ({ a: x })",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_MIXED_DISPLAY",
+        title: "Mixed map and set entries in display literal",
+        severity: ERR,
+        summary: "A `{ ... }` display literal cannot mix `k -> v` map entries with bare set elements.",
+        spec_ref: "design/02-lexical-and-syntax/02-grammar-and-surface.md §3.1",
+        bad_example: "{ \"a\" -> 1, \"b\" }",
+        good_example: "{ \"a\" -> 1, \"b\" -> 2 }",
         typical_safety: LOCAL,
     },
     RuleExplain {

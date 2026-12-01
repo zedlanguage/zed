@@ -1,8 +1,8 @@
 //! Iterative expression formatting expansion helpers for [`super::Fmt`].
 
 use crate::ast::{
-    BinOp, BindTarget, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param, RecordField,
-    StmtId, UnaryOp,
+    BinOp, BindTarget, DisplayExpr, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
+    RecordField, StmtId, UnaryOp,
 };
 
 use super::prec::{bin_prec_bounds, infix_operand_needs_parens};
@@ -47,6 +47,7 @@ impl Fmt<'_> {
             Expr::Tuple(items) => self.expand_tuple(items, ind),
             Expr::Array(items) => self.expand_array(items, ind),
             Expr::Record(fields) => self.expand_record(fields, ind),
+            Expr::Display(display) => self.expand_display(display, ind),
             Expr::Block { stmts, tail } => self.expand_block(stmts, *tail, ind),
             Expr::Lambda { params, body } => self.expand_lambda(params, *body, ind),
             Expr::If {
@@ -120,10 +121,7 @@ impl Fmt<'_> {
     }
 
     fn needs_brace_body_parens(&self, body: ExprId) -> bool {
-        !matches!(
-            self.arena.expr(body),
-            Some(Expr::Block { .. } | Expr::Record(_))
-        ) && self.starts_with_block(body)
+        !matches!(self.arena.expr(body), Some(Expr::Block { .. })) && self.starts_with_block(body)
     }
 
     fn push_arrow_body(&mut self, body: ExprId, min_prec: u8, ind: usize) {
@@ -240,6 +238,34 @@ impl Fmt<'_> {
             }
         }
         self.push_str(" }");
+    }
+
+    fn expand_display(&mut self, display: &DisplayExpr, ind: usize) {
+        match display {
+            DisplayExpr::Empty => self.push_str("{}"),
+            DisplayExpr::Set(items) => {
+                self.push_str("{ ");
+                for (i, &item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.push_str(", ");
+                    }
+                    self.push_expr(item, PREC_ELSE, ind, false);
+                }
+                self.push_str(" }");
+            }
+            DisplayExpr::Map(entries) => {
+                self.push_str("{ ");
+                for (i, &(k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.push_str(", ");
+                    }
+                    self.push_expr(k, PREC_ELSE, ind, false);
+                    self.push_str(" -> ");
+                    self.push_expr(v, PREC_ELSE, ind, false);
+                }
+                self.push_str(" }");
+            }
+        }
     }
 
     fn expand_block(&mut self, stmts: &[StmtId], tail: Option<ExprId>, ind: usize) {

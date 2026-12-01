@@ -412,7 +412,11 @@ run(v: int) -> int {
                     candidates,
                 },
             ) if *method == norm_sym && *method_name == norm_sym => {
-                assert!(candidates.contains(&DefId(3)));
+                assert!(
+                    resolved
+                        .overload_candidates(*candidates)
+                        .contains(&DefId(3))
+                );
                 saw_norm_ufcs = true;
             }
             _ => {}

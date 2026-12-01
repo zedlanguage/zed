@@ -245,14 +245,14 @@ float_edge(x: f64, y: f64) -> (f64, f64, bool, bool, bool) = {
 short_and_no_bubble(d: int) -> bool | #divByZero = false && ((10 div d) > 0);
 short_or_no_bubble(d: int) -> bool | #divByZero = true || ((10 div d) > 0);
 
-early_ret(x: int) -> int = {
+early_ret(x: int) -> int {
     if x < 0 {
         return -x;
     } else {
         a, b = (x, x + 1);
         a + b
     }
-};
+}
 
 str_ops(a: Utf8String, b: Utf8String) -> (Utf8String, int, bool, bool) = {
     c = a ++ "-" ++ b;
@@ -320,9 +320,8 @@ fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) };
 is_even(n: int) -> bool = if n == 0 { true } else { is_odd(n - 1) };
 is_odd(n: int) -> bool = if n == 0 { false } else { is_even(n - 1) };
 
-make_adder(base: int, tag: Utf8String) -> (int -> (int, Utf8String)) = {
-    (x: int) -> (base + x, tag ++ "!")
-};
+make_adder(base: int, tag: Utf8String) -> (int -> (int, Utf8String)) =
+    (x: int) -> (base + x, tag ++ "!");
 
 apply_twice(f: int -> int, x: int) -> int = f(f(x));
 
@@ -339,21 +338,17 @@ closure_test(a: int, s: Utf8String) -> (int, Utf8String, int) = {
 
 safe_div(a: int, b: int) -> int | #divByZero = a div b;
 
-handle_div(a: int, b: int) -> int = {
-    safe_div(a, b) else #divByZero -> -42
-};
+handle_div(a: int, b: int) -> int =
+    safe_div(a, b) else #divByZero -> -42;
 
-payload_fail(flag: bool) -> int | #bad(Utf8String) = {
-    if flag { #bad("oops") } else { 77 }
-};
+payload_fail(flag: bool) -> int | #bad(Utf8String) =
+    if flag { #bad("oops") } else { 77 };
 
-handle_payload(flag: bool) -> Utf8String = {
-    (if flag { #bad("oops") } else { "ok" }) else #bad(msg) -> msg ++ "!"
-};
+handle_payload(flag: bool) -> Utf8String =
+    (if flag { #bad("oops") } else { "ok" }) else #bad(msg) -> msg ++ "!";
 
-handle_bare_drop(flag: bool) -> int = {
-    payload_fail(flag) else #bad -> 99
-};
+handle_bare_drop(flag: bool) -> int =
+    payload_fail(flag) else #bad -> 99;
 
 catch_all_else(b: int) -> int = (10 div b) else 999;
 
@@ -411,9 +406,8 @@ main() -> int = top_base + handle_div(10, 5);
 #[test]
 fn stack_guard_catches_deep_recursion_with_zero_leaks() -> TestRes {
     let src = r#"
-recurse(n: int, s: Utf8String) -> int = {
-    if n <= 0 { len(s) } else { 1 + recurse(n - 1, s) }
-};
+recurse(n: int, s: Utf8String) -> int =
+    if n <= 0 { len(s) } else { 1 + recurse(n - 1, s) };
 "#;
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
@@ -453,9 +447,8 @@ check_atom(flag: bool) -> (bool, bool) = {
     b = (if flag { #ok } else { #err }) else #err -> true else false;
     (a, b)
 };
-run_misc(n: int) -> (bool, int, int, int) = {
-    (pick(5), pick(100), n.double() + n.triple(), abs(-n) + min(n, 3) + max(n, 10))
-};
+run_misc(n: int) -> (bool, int, int, int) =
+    (pick(5), pick(100), n.double() + n.triple(), abs(-n) + min(n, 3) + max(n, 10));
 "#;
     check_parity(
         src,

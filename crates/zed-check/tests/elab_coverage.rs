@@ -116,13 +116,13 @@ main() -> int = big_closure_host(3, 3, 999, (4, 6));
 fn closure_match_patterns_and_nested_decl_and_punned_calls() -> TestRes {
     let src = r#"
 @checked
-pair_out(flag: bool) -> (int, int) = {
+pair_out(flag: bool) -> (int, int) {
     if flag {
         return 10, 20;
     } else {
         (30, 40)
     }
-};
+}
 
 unit_ret(flag: bool) -> () = {
     if flag {

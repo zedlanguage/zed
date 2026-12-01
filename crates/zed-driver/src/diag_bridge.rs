@@ -200,6 +200,19 @@ fn resolve_error_to_doc(err: &ResolveError, interner: &Interner) -> DiagDoc {
             *span,
             "`this` may only be used inside a method body",
         ),
+        ResolveError::UnusedBinding { name, span } => {
+            let n = sym_str(interner, *name);
+            let mut doc = DiagDoc::error(
+                "E_RES_UNUSED_BINDING",
+                *span,
+                format!("unused binding `{n}`"),
+            );
+            doc.notes.push(
+                "every block or local binding must be read at least once (Invariant 18); discard intentionally with `_ = ...` or prefix with `_`"
+                    .to_owned(),
+            );
+            doc
+        }
         other => resolve_unit_error_to_doc(other, interner),
     }
 }

@@ -164,7 +164,7 @@ main() -> int = sum_tail(100000, 0);
 #[test]
 fn tail_calls_in_br_table_match_and_else_arms_and_non_tail_else_body() -> TestRes {
     let src = r#"
-step_match(n: int, state: int, acc: int, tag: Utf8String) -> (int, Utf8String) = {
+step_match(n: int, state: int, acc: int, tag: Utf8String) -> (int, Utf8String) {
     if n <= 0 {
         (acc, tag)
     } else {
@@ -176,9 +176,9 @@ step_match(n: int, state: int, acc: int, tag: Utf8String) -> (int, Utf8String) =
             _ -> step_match(n - 1, 0, acc + 5, tag),
         }
     }
-};
+}
 
-maybe_fail(n: int, acc: int) -> int | #r0(Utf8String) | #r1 | #r2 | #r3 | #stop = {
+maybe_fail(n: int, acc: int) -> int | #r0(Utf8String) | #r1 | #r2 | #r3 | #stop {
     if n <= 0 {
         acc
     } else if n == 1 && acc == -1 {
@@ -191,20 +191,20 @@ maybe_fail(n: int, acc: int) -> int | #r0(Utf8String) | #r1 | #r2 | #r3 | #stop 
             _ -> #r3,
         }
     }
-};
+}
 
-retry_loop(n: int, acc: int) -> int = {
+retry_loop(n: int, acc: int) -> int {
     maybe_fail(n, acc)
         else #r0(msg) -> retry_loop(n - 1, acc + len(msg))
         else #r1 -> retry_loop(n - 1, acc + 1)
         else #r2 -> retry_loop(n - 1, acc + 3)
         else #stop -> 42
         else retry_loop(n - 1, acc + 5)
-};
+}
 
-else_body_rec(n: int) -> int | #boom = {
+else_body_rec(n: int) -> int | #boom {
     if n <= 0 { #boom } else { (else_body_rec(n - 1) else #boom -> n) }
-};
+}
 
 main() -> (int, int, int, int) = {
     m_acc, m_tag = step_match(100000, 0, 0, "ok");

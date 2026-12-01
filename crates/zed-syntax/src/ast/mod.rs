@@ -15,8 +15,8 @@ pub use decl::{
     Annot, BindTarget, Decl, ImportKind, PushTarget, Stmt, StructField, TestCase, TypeParamDecl,
 };
 pub use expr::{
-    BinOp, CallArg, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind, RecordField,
-    UnaryOp,
+    BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind,
+    RecordField, UnaryOp,
 };
 pub use ty_pat::{ArrowParam, Pat, PatField, Type, TypeArg, TypeField};
 

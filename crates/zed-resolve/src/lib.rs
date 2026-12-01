@@ -47,6 +47,7 @@ pub mod units;
 mod walk;
 mod walk_aux;
 mod walk_expr;
+mod walk_unused;
 
 pub use cycles::{ImportCycleReport, canonical_import_cycles, format_dotted_path};
 pub use export_hash::{

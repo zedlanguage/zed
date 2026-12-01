@@ -54,14 +54,14 @@ short_or_safe(flag: bool, d: int) -> bool = flag || (((10 div d) > 0) else #divB
 short_and_no_bubble(d: int) -> bool | #divByZero = false && ((10 div d) > 0);
 short_or_no_bubble(d: int) -> bool | #divByZero = true || ((10 div d) > 0);
 
-early_ret(x: int) -> int = {
+early_ret(x: int) -> int {
     if x < 0 {
         return -x;
     } else {
         a, b = (x, x + 1);
         a + b
     }
-};
+}
 "#;
     let res = call_fn(
         src,

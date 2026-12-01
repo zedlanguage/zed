@@ -225,8 +225,8 @@ enc(k: int) -> int = k + 1;
 
 op_not() = k -> !k;
 op_arr() = k -> [k];
-op_rec() = k -> { id: k };
-op_rec_pun() = k -> { k: };
+op_rec() = k -> ({ id: k });
+op_rec_pun() = k -> ({ k: });
 op_method() = k -> k.abs();
 op_infix() = k -> k ~add~ 1;
 op_safe() = k -> k?.x;

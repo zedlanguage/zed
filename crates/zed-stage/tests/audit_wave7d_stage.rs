@@ -223,7 +223,7 @@ fn block_tail_if_and_else_if_chains_decompose_into_guard_select_with_narrowing()
 mask = 47;
 a = false;
 b = true;
-block_if(x: int) -> int = { if mask < 32 { x / 0 } else { x + 1 } };
+block_if(x: int) -> int { if mask < 32 { x / 0 } else { x + 1 } }
 elif_mid(x: int) -> int = if a { x / 0 } else if b { x + 2 } else { x / 0 };
 elif_first(x: int) -> int = if b { x + 3 } else if a { x / 0 } else { x / 0 };
 elif_dyn(x: int) -> int = if x == 0 { 1 } else if x == 1 { 2 } else { 10 / x };
