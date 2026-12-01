@@ -162,14 +162,14 @@ fn value_codec_roundtrips_all_r1_types_and_checks_bit_identity() -> TestRes {
         rt.heap.dec_rc(w)?;
     }
 
-    // Multi-payload atom wraps into tuple payload.
+    // Multi-payload atom preserves exact arity distinct from a single tuple payload.
     let multi = Value::Atom {
         name: tag_pair,
         payload: vec![Value::Int(Int::from(1)), Value::Int(Int::from(2))],
     };
     let mw = kernel_to_word(&mut rt, &multi)?;
-    let ms = format_word_surface(&rt, mw, &interner);
-    assert_eq!(ms, "#pair((1, 2))");
+    assert_eq!(format_word_surface(&rt, mw, &interner), "#pair(1, 2)");
+    assert_eq!(word_to_kernel(&rt, mw)?, multi);
     rt.heap.dec_rc(mw)?;
 
     // Array surface formatting + decoding + unknown atom ID fallback.

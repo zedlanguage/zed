@@ -10,12 +10,13 @@ use zed_hash::Digest;
 use zed_resolve::{PinFile, PinKind, PinMismatch, PinSource};
 use zed_span::{FileId, Span};
 
+use crate::DriverError;
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pin_ops::{PinReport, compute_package_bytes_digest, splice_inline_hash_pins};
+use crate::workspace_fs::atomic_write_file;
 use crate::workspace_loader::{
     LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,
 };
-use crate::{DriverError, io_err};
 
 /// Computes and writes (or verifies under `check_only`) canonical `zed.pins`
 /// and inline `@hash("...")` import annotations for a `.zed` file or package
@@ -47,13 +48,14 @@ pub fn pin_workspace(
         });
     }
 
-    let target_hashes = refresh_pin_entries(&ws, &mut pin_file)?;
+    let target_hashes = collect_unit_export_hashes(&ws);
     let updated_files = rewrite_inline_pins(&ws, &target_hashes, repin)?;
+    refresh_pin_entries(&ws, &mut pin_file)?;
     let canonical_pins = pin_file.format_canonical();
     let old_pins = fs::read_to_string(&pins_path).ok();
     let pins_file_changed = old_pins.as_deref() != Some(canonical_pins.as_str());
     if pins_file_changed {
-        fs::write(&pins_path, canonical_pins.as_bytes()).map_err(io_err)?;
+        atomic_write_file(&pins_path, canonical_pins.as_bytes())?;
     }
 
     Ok(PinReport {
@@ -88,21 +90,24 @@ fn check_blocking_workspace_errors(ws: &LoadedWorkspace) -> Result<(), DriverErr
     })
 }
 
-fn refresh_pin_entries(
-    ws: &LoadedWorkspace,
-    pin_file: &mut PinFile,
-) -> Result<BTreeMap<String, Digest>, DriverError> {
+fn collect_unit_export_hashes(ws: &LoadedWorkspace) -> BTreeMap<String, Digest> {
+    let mut target_hashes = BTreeMap::new();
+    for u in &ws.units {
+        target_hashes.insert(u.dotted.clone(), u.export_address);
+    }
+    target_hashes
+}
+
+fn refresh_pin_entries(ws: &LoadedWorkspace, pin_file: &mut PinFile) -> Result<(), DriverError> {
     let active_prelude = ws
         .manifest
         .as_ref()
         .and_then(|m| m.prelude.as_ref())
         .map(|p| p.join("."));
-    let mut target_hashes: BTreeMap<String, Digest> = BTreeMap::new();
     let mut active_units: BTreeSet<&str> = BTreeSet::new();
     let mut updates: Vec<(PinKind, String, Digest)> =
         Vec::with_capacity(ws.units.len() + ws.dep_roots.len());
     for u in &ws.units {
-        target_hashes.insert(u.dotted.clone(), u.export_address);
         let kind = if u.is_prelude {
             PinKind::Prelude
         } else {
@@ -122,7 +127,7 @@ fn refresh_pin_entries(
         PinKind::File | PinKind::Unknown(_) => true,
     });
     pin_file.upsert_many(updates);
-    Ok(target_hashes)
+    Ok(())
 }
 
 fn rewrite_inline_pins(
@@ -141,7 +146,7 @@ fn rewrite_inline_pins(
             repin,
         );
         if count > 0 && rewritten != u.source {
-            fs::write(&u.disk_path, rewritten.as_bytes()).map_err(io_err)?;
+            atomic_write_file(&u.disk_path, rewritten.as_bytes())?;
             updated_files.push(u.disk_path.clone());
         }
     }

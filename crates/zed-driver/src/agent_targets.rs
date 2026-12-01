@@ -328,12 +328,12 @@ pub fn validate_target_with_toolchain(
         }
         return Err(blocker);
     }
-    if !tc.cc && !tc.lld {
+    if !tc.cc {
         return Err(TargetBlocker::new(
             spec.atom,
             bspec.id,
             TargetBlockerStage::Toolchain,
-            "native linker (`cc` or `ld.lld`) not found on PATH",
+            "native C linker driver (`cc`) not found on PATH",
         ));
     }
     Ok(spec)

@@ -2,21 +2,29 @@
 //! supporting `--refs`, `--calls`, `--uses-port`, and `--handle` over canonical `.zed`.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 
 use zed_check::TypedUnit;
 use zed_intern::Interner;
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_span::{SourceFile, Span};
-use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Pat, PatId, PushTarget, Stmt, Type, TypeId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt};
 
-use crate::DriverError;
 use crate::agent_ast_walk::{
     WalkItem, collect_decl_exprs_iter, push_decl_children, push_expr_children, push_stmt_children,
 };
-use crate::agent_handles::{DeclEntry, extract_decl_entries, resolve_handle};
+use crate::agent_handles::{DeclEntry, extract_decl_entries, resolve_handle, unwrap_annotated};
 use crate::agent_json::hash_source_hex;
 pub use crate::agent_query_render::{QueryHit, QueryMode, QueryOutput, render_query};
+pub(crate) use crate::agent_query_render::{
+    enclosing_decl_name, expr_matches_port_sem, expr_name, pat_name, push_target_matches,
+    sort_hits, type_name,
+};
+use crate::agent_query_ws::query_workspace_file;
 use crate::pipeline::{CompileConfig, compile_source};
+use crate::workspace_fs::{discover_package_root, source_has_imports};
+use crate::{DriverError, io_err};
 
 struct QueryCtx<'a> {
     arena: &'a AstArena,
@@ -27,6 +35,17 @@ struct QueryCtx<'a> {
     sf: &'a SourceFile,
     raw_lines: &'a [&'a str],
     user_len: usize,
+}
+
+/// Executes a resolved structural query against `path`, automatically using
+/// multi-unit workspace compilation when `path` belongs to a `zed.manifest`
+/// package or contains `import` declarations.
+pub fn query_file(path: &Path, mode: &QueryMode) -> Result<QueryOutput, DriverError> {
+    let source = fs::read_to_string(path).map_err(io_err)?;
+    if discover_package_root(path).is_some() || source_has_imports(&source) {
+        return query_workspace_file(path, &source, mode);
+    }
+    query_source(&path.display().to_string(), &source, mode)
 }
 
 /// Executes a resolved structural query against canonical `.zed` `source`.
@@ -122,12 +141,23 @@ pub(crate) fn find_defs_by_name(
     name: &str,
     user_byte_len: usize,
 ) -> BTreeSet<DefId> {
+    let method_parts = name.split_once('.');
     let mut top = BTreeSet::new();
     let mut locals = BTreeSet::new();
     for (def_id, info) in resolved.defs.iter_enumerated() {
         let resolved_name = interner.resolve_or_empty(info.name);
         let in_user = info.span.is_synthetic() || (info.span.start.0 as usize) < user_byte_len;
-        if in_user && resolved_name == name {
+        if !in_user {
+            continue;
+        }
+        let matched = match (method_parts, info.kind) {
+            (Some((rq, mq)), DefKind::Method { receiver }) => {
+                interner.resolve_or_empty(receiver) == rq && resolved_name == mq
+            }
+            (Some(_), _) => false,
+            (None, _) => resolved_name == name,
+        };
+        if matched {
             if info.is_top {
                 top.insert(def_id);
             } else {
@@ -166,7 +196,7 @@ fn collect_ref_hits(ctx: &QueryCtx<'_>, targets: &BTreeSet<DefId>) -> Vec<QueryH
         }
     }
     for (eid, res) in ctx.resolved.expr_resolutions() {
-        if resolution_matches_defs(res, ctx.resolved, targets)
+        if expr_ref_hit_matches(ctx, eid, res, targets)
             && let Some(span) = ctx.arena.expr_span(eid)
             && is_user_span(span, ctx.user_len)
         {
@@ -209,7 +239,11 @@ fn collect_call_hits(
     for d in ctx.decls {
         let mut exprs = Vec::new();
         collect_decl_exprs_iter(ctx.arena, d.decl_id, &mut exprs);
-        let in_target_decl = d.name == target_name;
+        let decl_def = ctx
+            .resolved
+            .decl_def(unwrap_annotated(ctx.arena, d.decl_id));
+        let in_target_decl =
+            d.name == target_name || decl_def.is_some_and(|id| targets.contains(&id));
         for eid in exprs {
             let Some(span) = ctx.arena.expr_span(eid) else {
                 continue;
@@ -269,6 +303,14 @@ fn resolve_call_site(ctx: &QueryCtx<'_>, eid: ExprId) -> Option<(String, Option<
         Expr::InfixCall { op, .. } => {
             Some((ctx.interner.resolve_or_empty(*op).to_owned(), selected))
         }
+        Expr::Field { field, .. } => {
+            let sel = selected?;
+            let name = match ctx.resolved.def(sel) {
+                Some(info) => ctx.interner.resolve_or_empty(info.name).to_owned(),
+                None => ctx.interner.resolve_or_empty(*field).to_owned(),
+            };
+            Some((name, Some(sel)))
+        }
         _ => None,
     }
 }
@@ -284,19 +326,29 @@ fn collect_port_hits(ctx: &QueryCtx<'_>, port: &str) -> Vec<QueryHit> {
     let mut hits = Vec::new();
     let mut seen = BTreeSet::new();
     for d in ctx.decls {
+        let tgt = PortWalkTarget {
+            decl_id: d.decl_id,
+            decl_name: &d.name,
+            port,
+        };
         let mut work = vec![WalkItem::Decl(d.decl_id)];
         while let Some(item) = work.pop() {
-            step_port_walk(ctx, &d.name, port, item, &mut work, &mut hits, &mut seen);
+            step_port_item(ctx, &tgt, item, &mut work, &mut hits, &mut seen);
         }
     }
     sort_hits(&mut hits);
     hits
 }
 
-fn step_port_walk(
+struct PortWalkTarget<'a> {
+    decl_id: DeclId,
+    decl_name: &'a str,
+    port: &'a str,
+}
+
+fn step_port_item(
     ctx: &QueryCtx<'_>,
-    decl_name: &str,
-    port: &str,
+    tgt: &PortWalkTarget<'_>,
     item: WalkItem,
     work: &mut Vec<WalkItem>,
     hits: &mut Vec<QueryHit>,
@@ -306,7 +358,7 @@ fn step_port_walk(
         WalkItem::Decl(did) => {
             if let Some(Decl::Push { target, value }) = ctx.arena.decl(did) {
                 let span = ctx.arena.decl_span(did).unwrap_or_else(Span::synthetic);
-                if push_target_matches(target, ctx.interner, port)
+                if push_target_matches(target, ctx.interner, tgt.port)
                     && is_user_span(span, ctx.user_len)
                 {
                     push_hit(
@@ -314,8 +366,8 @@ fn step_port_walk(
                         hits,
                         seen,
                         "port_push",
-                        port,
-                        Some(decl_name.to_owned()),
+                        tgt.port,
+                        Some(tgt.decl_name.to_owned()),
                         span,
                     );
                 }
@@ -327,7 +379,7 @@ fn step_port_walk(
         WalkItem::Stmt(sid) => {
             if let Some(Stmt::Push { target, value }) = ctx.arena.stmt(sid) {
                 let span = ctx.arena.stmt_span(sid).unwrap_or_else(Span::synthetic);
-                if push_target_matches(target, ctx.interner, port)
+                if push_target_matches(target, ctx.interner, tgt.port)
                     && is_user_span(span, ctx.user_len)
                 {
                     push_hit(
@@ -335,8 +387,8 @@ fn step_port_walk(
                         hits,
                         seen,
                         "port_push",
-                        port,
-                        Some(decl_name.to_owned()),
+                        tgt.port,
+                        Some(tgt.decl_name.to_owned()),
                         span,
                     );
                 }
@@ -348,15 +400,23 @@ fn step_port_walk(
         WalkItem::Expr(eid) => {
             if let Some(span) = ctx.arena.expr_span(eid)
                 && is_user_span(span, ctx.user_len)
-                && expr_matches_port(ctx.arena, eid, ctx.interner, port)
+                && expr_matches_port_sem(
+                    ctx.arena,
+                    tgt.decl_id,
+                    ctx.resolved,
+                    ctx.typed,
+                    ctx.interner,
+                    eid,
+                    tgt.port,
+                )
             {
                 push_hit(
                     ctx,
                     hits,
                     seen,
                     "port_ref",
-                    port,
-                    Some(decl_name.to_owned()),
+                    tgt.port,
+                    Some(tgt.decl_name.to_owned()),
                     span,
                 );
             }
@@ -365,23 +425,32 @@ fn step_port_walk(
     }
 }
 
-fn push_target_matches(target: &PushTarget, interner: &Interner, port: &str) -> bool {
-    target
-        .port
-        .is_some_and(|p| interner.resolve_or_empty(p) == port)
-        || target
-            .path
-            .iter()
-            .any(|&seg| interner.resolve_or_empty(seg) == port)
-}
-
-fn expr_matches_port(arena: &AstArena, eid: ExprId, interner: &Interner, port: &str) -> bool {
-    match arena.expr(eid) {
-        Some(Expr::Field { field, .. } | Expr::SafeField { field, .. }) => {
-            interner.resolve_or_empty(*field) == port
+fn expr_ref_hit_matches(
+    ctx: &QueryCtx<'_>,
+    eid: ExprId,
+    res: &Resolution,
+    targets: &BTreeSet<DefId>,
+) -> bool {
+    match ctx.arena.expr(eid) {
+        Some(Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. }) => {
+            if matches!(
+                ctx.resolved.expr_resolution(*receiver),
+                Some(Resolution::UnitQual(_))
+            ) {
+                resolution_matches_defs(res, ctx.resolved, targets)
+            } else {
+                ctx.typed
+                    .selected_call(eid)
+                    .is_some_and(|sel| targets.contains(&sel))
+            }
         }
-        Some(Expr::ReadFacet { facet, .. }) => interner.resolve_or_empty(*facet) == port,
-        _ => false,
+        Some(Expr::MethodCall { .. } | Expr::InfixCall { .. } | Expr::Call { .. }) => {
+            match ctx.typed.selected_call(eid) {
+                Some(sel) => targets.contains(&sel),
+                None => resolution_matches_defs(res, ctx.resolved, targets),
+            }
+        }
+        _ => resolution_matches_defs(res, ctx.resolved, targets),
     }
 }
 
@@ -418,52 +487,4 @@ fn push_hit(
         span_end: span.end.0,
         snippet,
     });
-}
-
-fn sort_hits(hits: &mut [QueryHit]) {
-    hits.sort_by(|a, b| {
-        (a.span_start, a.span_end, a.kind, a.name.as_str()).cmp(&(
-            b.span_start,
-            b.span_end,
-            b.kind,
-            b.name.as_str(),
-        ))
-    });
-}
-
-fn enclosing_decl_name(decls: &[DeclEntry], span: Span) -> Option<String> {
-    let idx = decls.partition_point(|d| d.span.end.0 <= span.start.0);
-    decls
-        .get(idx)
-        .filter(|d| d.span.start.0 <= span.start.0 && span.end.0 <= d.span.end.0)
-        .map(|d| d.name.clone())
-}
-
-fn expr_name<'a>(arena: &AstArena, eid: ExprId, interner: &'a Interner) -> &'a str {
-    match arena.expr(eid) {
-        Some(Expr::Name(sym)) => interner.resolve_or_empty(*sym),
-        Some(Expr::Field { field, .. } | Expr::SafeField { field, .. }) => {
-            interner.resolve_or_empty(*field)
-        }
-        _ => "<expr>",
-    }
-}
-
-fn type_name<'a>(arena: &AstArena, tid: TypeId, interner: &'a Interner) -> &'a str {
-    match arena.ty(tid) {
-        Some(Type::Name(path) | Type::Apply { path, .. }) => path
-            .last()
-            .map_or("<type>", |&s| interner.resolve_or_empty(s)),
-        _ => "<type>",
-    }
-}
-
-fn pat_name<'a>(arena: &AstArena, pid: PatId, interner: &'a Interner) -> &'a str {
-    match arena.pat(pid) {
-        Some(Pat::Name(sym)) => interner.resolve_or_empty(*sym),
-        Some(Pat::Ctor { path, .. }) => path
-            .last()
-            .map_or("<pat>", |&s| interner.resolve_or_empty(s)),
-        _ => "<pat>",
-    }
 }

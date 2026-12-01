@@ -6,8 +6,10 @@ use std::fmt::Write as _;
 use zed_hash::{Domain, Hasher};
 use zed_intern::Interner;
 use zed_span::{SourceFile, Span};
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ImportKind, Param, TypeParamDecl};
-use zed_syntax::format::{format_module, format_type};
+use zed_syntax::ast::{
+    AstArena, BindTarget, Decl, DeclId, ImportKind, Param, StructField, TypeParamDecl,
+};
+use zed_syntax::format::{format_expr, format_module, format_type};
 
 use crate::DriverError;
 use crate::agent_json::hash_framed_str;
@@ -67,7 +69,8 @@ pub fn extract_decl_entries(
         let doc_first_line = preceding_doc_line(&raw_lines, line_start);
         let canonical = format_module(arena, interner, &[decl_id]);
         let full_hash = hash_decl_payload(kind, &name, ordinal, &canonical);
-        let iface_payload = format!("{kind}:{local}:{name}:{signature}");
+        let iface_detail = format_decl_interface_detail(arena, inner, interner);
+        let iface_payload = format!("{kind}:{local}:{name}:{signature}{iface_detail}");
         let interface_fingerprint = hash_framed_str(Domain::Ast, "iface", &iface_payload).to_hex();
         entries.push(DeclEntry {
             decl_id,
@@ -418,5 +421,76 @@ fn format_fn_sig(
     if let Some(ret) = ret_ty {
         let _ = write!(out, " -> {}", format_type(arena, interner, ret));
     }
+    out
+}
+
+fn format_decl_interface_detail(arena: &AstArena, decl_id: DeclId, interner: &Interner) -> String {
+    match arena.decl(decl_id) {
+        Some(Decl::Struct { fields, .. }) => format_struct_fields_iface(arena, fields, interner),
+        Some(Decl::Function { params, .. } | Decl::Method { params, .. }) => params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.default
+                    .map(|e| format!("|d{i}={}", format_expr(arena, interner, e)))
+            })
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+fn format_struct_fields_iface(
+    arena: &AstArena,
+    fields: &[StructField],
+    interner: &Interner,
+) -> String {
+    let mut out = String::from("{");
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        match field {
+            StructField::Typed {
+                local,
+                name,
+                ty,
+                default,
+                ..
+            } => {
+                if *local {
+                    out.push_str("local ");
+                }
+                let _ = write!(
+                    out,
+                    "{}:{}",
+                    interner.resolve_or_empty(*name),
+                    format_type(arena, interner, *ty)
+                );
+                if let Some(def_e) = default {
+                    let _ = write!(out, "={}", format_expr(arena, interner, *def_e));
+                }
+            }
+            StructField::Import { path, args, .. } => {
+                out.push_str("import ");
+                let joined: Vec<&str> =
+                    path.iter().map(|&s| interner.resolve_or_empty(s)).collect();
+                out.push_str(&joined.join("."));
+                if !args.is_empty() {
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            let ty = format_type(arena, interner, a.ty);
+                            match a.name {
+                                Some(l) => format!("{}:{ty}", interner.resolve_or_empty(l)),
+                                None => ty,
+                            }
+                        })
+                        .collect();
+                    let _ = write!(out, "({})", parts.join(","));
+                }
+            }
+        }
+    }
+    out.push('}');
     out
 }

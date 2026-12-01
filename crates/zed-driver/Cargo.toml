@@ -22,6 +22,7 @@ zed-rt = { path = "../zed-rt" }
 zed-span.workspace = true
 zed-stage = { path = "../zed-stage" }
 zed-syntax.workspace = true
+zed-types = { path = "../zed-types" }
 zed-verify.workspace = true
 zed-zir.workspace = true
 

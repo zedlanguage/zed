@@ -85,8 +85,14 @@ pub fn prepare_source_with_prelude<'a>(
 
     let (user_top_vals, user_top_types) =
         collect_user_top_names(&user_parsed.arena, &user_parsed.top_decls, &interner);
-    let (needed_public, forced) =
-        collect_referenced_prelude_names(&user_parsed.arena, &user_res, &loaded, &interner);
+    let (needed_public, forced) = collect_referenced_prelude_names(
+        &user_parsed.arena,
+        &user_res,
+        &loaded,
+        &interner,
+        &user_top_vals,
+        &user_top_types,
+    );
 
     if needed_public.is_empty() {
         return PreparedPreludeSource {
@@ -160,6 +166,8 @@ fn collect_referenced_prelude_names(
     resolved: &ResolvedUnit,
     loaded: &LoadedPrelude,
     interner: &Interner,
+    user_vals: &BTreeSet<String>,
+    user_types: &BTreeSet<String>,
 ) -> (BTreeSet<String>, ForcedMangled) {
     let mut needed = BTreeSet::new();
     let mut forced = ForcedMangled {
@@ -176,7 +184,14 @@ fn collect_referenced_prelude_names(
     for (_, res) in resolved.pat_resolutions() {
         record_resolution_prelude_refs(res, resolved, loaded, interner, &mut needed);
     }
-    scan_forced_mangled_refs(arena, interner, &mut needed, &mut forced);
+    scan_forced_mangled_refs(
+        arena,
+        interner,
+        user_vals,
+        user_types,
+        &mut needed,
+        &mut forced,
+    );
     (needed, forced)
 }
 
@@ -227,11 +242,16 @@ fn maybe_record_prelude_def(
 fn scan_forced_mangled_refs(
     arena: &AstArena,
     interner: &Interner,
+    user_vals: &BTreeSet<String>,
+    user_types: &BTreeSet<String>,
     needed: &mut BTreeSet<String>,
     forced: &mut ForcedMangled,
 ) {
     let mut record = |sym: SymId, is_type: bool| {
         let name = interner.resolve_or_empty(sym);
+        if (is_type && user_types.contains(name)) || (!is_type && user_vals.contains(name)) {
+            return;
+        }
         if let Some(orig) = name.strip_prefix(PRELUDE_MANGLE_PREFIX)
             && EMBEDDED_PRELUDE_EXPORT_NAMES.binary_search(&orig).is_ok()
         {

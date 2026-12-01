@@ -9,9 +9,9 @@ use zed_benchkit::{
     BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
 };
 use zed_driver::{
-    QueryMode, ViewMode, ViewOptions, dev_snapshot_source, mem_report_source, query_source,
-    render_dev_snapshot, render_mem_report, render_query, render_size_report, render_view,
-    size_source, view_source,
+    EditOp, EditOptions, QueryMode, ViewMode, ViewOptions, dev_snapshot_source, edit_source,
+    hash_source_hex, mem_report_source, query_source, render_dev_snapshot, render_edit,
+    render_mem_report, render_query, render_size_report, render_view, size_source, view_source,
 };
 
 #[global_allocator]
@@ -193,6 +193,60 @@ fn agent_cli_pmu_scaling_suite() -> Result<(), Box<dyn Error>> {
         },
     )?;
     assert_scaling(&size_rep);
+
+    // 6. `zedc edit --rename` + `--add-param` (capture-safe O(n log n) verification + call-site updates)
+    let edit_rep = check_scaling_allocating(
+        "zedc_edit_rename_and_add_param",
+        32,
+        3,
+        |n| {
+            let src = gen_agent_program(n);
+            let hash = hash_source_hex(&src);
+            (n, src, hash)
+        },
+        |(n, src, hash)| {
+            let ren = edit_source(
+                "scale_edit.zed",
+                src,
+                &EditOptions {
+                    expect_hash: hash.clone(),
+                    op: EditOp::Rename {
+                        old: "base".to_owned(),
+                        new: "core_base".to_owned(),
+                    },
+                    dry_run: true,
+                    force: false,
+                },
+            );
+            assert!(ren.is_ok(), "rename failed: {ren:?}");
+            let Ok(ren_out) = ren else {
+                return 0;
+            };
+            assert_eq!(ren_out.edits_applied, *n + 1);
+            let add = edit_source(
+                "scale_edit.zed",
+                src,
+                &EditOptions {
+                    expect_hash: hash.clone(),
+                    op: EditOp::AddParam {
+                        func: "base".to_owned(),
+                        param_name: "bias".to_owned(),
+                        param_type: "int".to_owned(),
+                        default_expr: "0".to_owned(),
+                    },
+                    dry_run: true,
+                    force: false,
+                },
+            );
+            assert!(add.is_ok(), "add-param failed: {add:?}");
+            let Ok(add_out) = add else {
+                return 0;
+            };
+            assert_eq!(add_out.edits_applied, *n + 1);
+            render_edit(&ren_out, true).len() + render_edit(&add_out, true).len()
+        },
+    )?;
+    assert_scaling(&edit_rep);
 
     Ok(())
 }

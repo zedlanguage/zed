@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use zed_driver::{
     DEFAULT_AROUND_RADIUS, EditOp, EditOptions, QueryMode, ViewMode, ViewOptions,
-    dev_snapshot_source, edit_file, get_skill_topic, parse_param_spec, query_source,
+    dev_snapshot_file, edit_file, get_skill_topic, parse_param_spec, query_file,
     render_dev_snapshot, render_edit, render_query, render_skill_slice, render_skills_list,
     render_view, view_source,
 };
@@ -182,8 +182,7 @@ pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
     } else {
         bail!("specify one of --refs <name>, --calls <name>, --uses-port <port>, or --handle <id>");
     };
-    let (name, source) = read_source(&args.file)?;
-    let out = query_source(&name, &source, &mode)?;
+    let out = query_file(&args.file, &mode)?;
     Ok(render_query(&out, args.json))
 }
 
@@ -232,7 +231,6 @@ pub(crate) fn cmd_edit(args: EditArgs) -> Result<String> {
 }
 
 pub(crate) fn cmd_dev(args: DevArgs) -> Result<String> {
-    let (name, source) = read_source(&args.file)?;
-    let snap = dev_snapshot_source(&name, &source)?;
+    let snap = dev_snapshot_file(&args.file)?;
     Ok(render_dev_snapshot(&snap, args.json))
 }

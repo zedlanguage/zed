@@ -14,8 +14,10 @@ use crate::agent_json::JsonWriter;
 use crate::agent_size_chains::{compute_zir_retention_chains, infer_runtime_helper_reasons};
 use crate::diag_bridge::DiagFormat;
 use crate::oracle::MAX_STANDALONE_AOT_BYTES;
-use crate::pipeline::{BuildConfig, CompileConfig, compile_source, emit_aot_object};
+use crate::pipeline::{BuildConfig, CompileConfig, CompiledUnit, compile_source, emit_aot_object};
 use crate::prelude::PRELUDE_MANGLE_PREFIX;
+use crate::unit_link::compile_workspace_file;
+use crate::workspace_loader::PackageConfig;
 use crate::{DriverError, io_err};
 
 /// One attributed function, prelude helper, or runtime helper symbol in a size report.
@@ -58,16 +60,19 @@ pub struct SizeReport {
     pub hints: Vec<String>,
 }
 
-/// Inspects either a compiled ELF binary/object (by `\x7fELF` magic) or a `.zed` source file.
+/// Inspects either a compiled ELF binary/object (by `\x7fELF` magic) or a `.zed`
+/// source file (automatically linking multi-unit packages when needed).
 pub fn size_path(path: &Path) -> Result<SizeReport, DriverError> {
     let raw = fs::read(path).map_err(io_err)?;
     let label = path.display().to_string();
     if is_elf_magic(&raw) {
         size_elf_bytes(&label, &raw)
     } else {
-        let source = String::from_utf8(raw)
+        let _source = String::from_utf8(raw)
             .map_err(|e| DriverError::Io(format!("invalid UTF-8 in `{label}`: {e}")))?;
-        size_source(&label, &source)
+        let ws = compile_workspace_file(path, PackageConfig::default())?;
+        let unit = ws.require_compiled()?;
+        size_compiled_unit(&label, unit)
     }
 }
 
@@ -81,9 +86,16 @@ pub fn size_source(file_name: &str, source: &str) -> Result<SizeReport, DriverEr
             rendered: unit.render_diagnostics(DiagFormat::Plain),
         });
     }
+    size_compiled_unit(file_name, &unit)
+}
+
+pub(crate) fn size_compiled_unit(
+    file_name: &str,
+    unit: &CompiledUnit,
+) -> Result<SizeReport, DriverError> {
     let mut bcfg = BuildConfig::new("<size-probe>");
     bcfg.emit_dwarf = false;
-    let obj = emit_aot_object(&unit, &bcfg)?;
+    let obj = emit_aot_object(unit, &bcfg)?;
     let elf = inspect_elf64(&obj.bytes)?;
     let res = unit.residual().ok_or(DriverError::MissingEntry)?;
     let chains = compute_zir_retention_chains(&res.residual_module, &unit.interner);
@@ -271,7 +283,7 @@ fn report_from_elf_only(label: &str, elf: &ElfInspect) -> SizeReport {
     }
 }
 
-fn classify_binary_sym(name: &str, section: &str) -> (&'static str, String) {
+pub(crate) fn classify_binary_sym(name: &str, section: &str) -> (&'static str, String) {
     if name == "main" || name.starts_with("zed_entry_") || name == "zed_aot_run" {
         (
             "entry_shim",
@@ -289,7 +301,7 @@ fn classify_binary_sym(name: &str, section: &str) -> (&'static str, String) {
     }
 }
 
-fn classify_object_sym(
+pub(crate) fn classify_object_sym(
     sym_name: &str,
     size: u64,
     module: &ZirModule,
@@ -305,38 +317,50 @@ fn classify_object_sym(
             retention_reason: "exported C entrypoint calling zed_aot_run".to_owned(),
         };
     }
-    if let Some(raw_id) = sym_name
+    if let Some(rest) = sym_name
         .strip_prefix("zed_fn_")
         .or_else(|| sym_name.strip_prefix("zed_entry_"))
-        && let Ok(idx) = raw_id.parse::<u32>()
     {
-        let fid = FuncId(idx);
-        if let Some(fdef) = module.funcs.get(fid) {
-            let fn_name = interner.resolve_or_empty(fdef.name);
-            let is_entry_wrap = sym_name.starts_with("zed_entry_");
-            let category = if is_entry_wrap {
-                "entry_shim"
-            } else if fn_name.starts_with(PRELUDE_MANGLE_PREFIX) {
-                "prelude_fn"
-            } else {
-                "user_fn"
-            };
-            let display_name = if is_entry_wrap {
-                format!("{fn_name} (wrapper)")
-            } else {
-                fn_name.to_owned()
-            };
-            let reason = match chains.get(&fid) {
-                Some(r) => r.clone(),
-                None => format!("compiled function `{fn_name}`"),
-            };
-            return SizeItem {
-                symbol: sym_name.to_owned(),
-                display_name,
-                category,
-                bytes: size,
-                retention_reason: reason,
-            };
+        let (raw_id, is_restitute) = match rest.strip_suffix("_rest") {
+            Some(id) => (id, true),
+            None => (rest, false),
+        };
+        if let Ok(idx) = raw_id.parse::<u32>() {
+            let fid = FuncId(idx);
+            if let Some(fdef) = module.funcs.get(fid) {
+                let fn_name = interner.resolve_or_empty(fdef.name);
+                let is_entry_wrap = sym_name.starts_with("zed_entry_");
+                let category = if is_entry_wrap {
+                    "entry_shim"
+                } else if fn_name.starts_with(PRELUDE_MANGLE_PREFIX) {
+                    "prelude_fn"
+                } else {
+                    "user_fn"
+                };
+                let display_name = if is_entry_wrap {
+                    format!("{fn_name} (wrapper)")
+                } else if is_restitute {
+                    format!("{fn_name} (restitute)")
+                } else {
+                    fn_name.to_owned()
+                };
+                let base_reason = match chains.get(&fid) {
+                    Some(r) => r.clone(),
+                    None => format!("compiled function `{fn_name}`"),
+                };
+                let reason = if is_restitute {
+                    format!("{base_reason} (restitution companion)")
+                } else {
+                    base_reason
+                };
+                return SizeItem {
+                    symbol: sym_name.to_owned(),
+                    display_name,
+                    category,
+                    bytes: size,
+                    retention_reason: reason,
+                };
+            }
         }
     }
     SizeItem {

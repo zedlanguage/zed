@@ -2,13 +2,14 @@
 //! canonical import cycles, capability grant violations, and `@hash`/`zed.pins`
 //! verification errors — each carrying verified surface [`RepairOption`]s.
 
-use zed_diag::{DiagDoc, RepairOption};
+use zed_diag::{DiagBag, DiagDoc, RepairOption, RepairSafety};
 use zed_intern::{Interner, SpellingIndex, StringInterner};
 use zed_resolve::{
     GrantViolation, ImportCycleReport, ManifestError, PackageManifest, PinMismatch, PinParseError,
     PinSource,
 };
 use zed_span::{BytePos, FileId, Span};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId};
 
 /// Converts a [`ManifestError`] into a structured [`DiagDoc`] with repair hints.
 #[must_use]
@@ -193,14 +194,17 @@ pub fn grant_violation_to_doc(
         if let Some(m) = manifest
             && let Some(&grants_span) = m.key_spans.get("grants")
         {
-            doc.repairs.push(RepairOption::single(
-                grants_span,
-                violation.suggested_grant_line.clone(),
-                format!(
-                    "grant `{}` to `{}` in `zed.manifest`",
-                    violation.capability, violation.unit_path
-                ),
-            ));
+            doc.repairs.push(
+                RepairOption::single(
+                    grants_span,
+                    violation.suggested_grant_line.clone(),
+                    format!(
+                        "grant `{}` to `{}` in `zed.manifest`",
+                        violation.capability, violation.unit_path
+                    ),
+                )
+                .with_safety(RepairSafety::CapabilityOrTargetChanging),
+            );
         } else {
             let end = u32::try_from(msrc.len()).unwrap_or(u32::MAX);
             let insert_span = Span::new(mfile, BytePos(end), BytePos(end));
@@ -209,11 +213,14 @@ pub fn grant_violation_to_doc(
             } else {
                 "\n"
             };
-            doc.repairs.push(RepairOption::single(
-                insert_span,
-                format!("{prefix}{}\n", violation.suggested_grant_line),
-                format!("add `{}` to `zed.manifest`", violation.suggested_grant_line),
-            ));
+            doc.repairs.push(
+                RepairOption::single(
+                    insert_span,
+                    format!("{prefix}{}\n", violation.suggested_grant_line),
+                    format!("add `{}` to `zed.manifest`", violation.suggested_grant_line),
+                )
+                .with_safety(RepairSafety::CapabilityOrTargetChanging),
+            );
         }
     }
     doc
@@ -294,4 +301,75 @@ pub fn pin_mismatch_to_doc(mismatch: &PinMismatch) -> DiagDoc {
         }
     }
     doc
+}
+
+/// Compiler-reserved internal identifier prefix rejected in user declarations.
+pub(crate) const RESERVED_IDENT_PREFIX: &str = "__zed_";
+
+/// Checks top-level declarations in a user unit for compiler-reserved `__zed_*`
+/// identifiers so user code can never collide with generated linker/test symbols.
+pub(crate) fn check_reserved_user_decls(
+    arena: &AstArena,
+    top_decls: &[DeclId],
+    interner: &Interner,
+    allow_test_prefix: bool,
+    diagnostics: &mut DiagBag,
+) {
+    for &raw_id in top_decls {
+        let mut id = raw_id;
+        while let Some(Decl::Annotated { decl, .. }) = arena.decl(id) {
+            id = *decl;
+        }
+        let span = arena.decl_span(id).unwrap_or_else(Span::synthetic);
+        match arena.decl(id) {
+            Some(
+                Decl::Function { name, .. }
+                | Decl::Method { name, .. }
+                | Decl::Struct { name, .. }
+                | Decl::TypeAlias { name, .. }
+                | Decl::Signature { name, .. },
+            ) => push_reserved_if_needed(
+                interner.resolve_or_empty(*name),
+                span,
+                allow_test_prefix,
+                diagnostics,
+            ),
+            Some(Decl::Bind { targets, .. }) => {
+                for t in targets {
+                    if let BindTarget::Name(sym) = t {
+                        push_reserved_if_needed(
+                            interner.resolve_or_empty(*sym),
+                            span,
+                            allow_test_prefix,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_reserved_if_needed(
+    name: &str,
+    span: Span,
+    allow_test_prefix: bool,
+    diagnostics: &mut DiagBag,
+) {
+    if allow_test_prefix && name.starts_with("__zed_test_") {
+        return;
+    }
+    if name.starts_with(RESERVED_IDENT_PREFIX) {
+        let mut doc = DiagDoc::error(
+            "E_RES_RESERVED",
+            span,
+            format!("identifier `{name}` uses compiler-reserved prefix `{RESERVED_IDENT_PREFIX}`"),
+        );
+        doc.notes.push(
+            "identifiers beginning with `__zed_` are reserved for internal linking and test harnesses"
+                .to_owned(),
+        );
+        diagnostics.push(doc);
+    }
 }

@@ -103,10 +103,12 @@ pub fn fix_plan_workspace(
     json: bool,
 ) -> FixPlanReport {
     let empty_sources = SourceMap::new();
-    let (diags, sources) = if let Some(loaded) = &ws.workspace
-        && loaded.has_errors()
-    {
-        (loaded.diagnostics.as_slice(), &loaded.sources)
+    let (diags, sources) = if let Some(loaded) = &ws.workspace {
+        if loaded.has_errors() {
+            (loaded.diagnostics.as_slice(), &loaded.sources)
+        } else {
+            (ws.diagnostics.as_slice(), &loaded.sources)
+        }
     } else if let Some(unit) = &ws.compiled {
         (unit.diagnostics.as_slice(), &unit.sources)
     } else {

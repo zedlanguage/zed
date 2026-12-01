@@ -6,6 +6,7 @@
 //! canonical formatting, structured `DiagDoc` rendering, and deterministic
 //! `ZEDRLOG2` recording/replay (decodes legacy `ZEDRLOG1`).
 
+use std::fs;
 use std::path::PathBuf;
 
 use zed_check::ElaboratedUnit;
@@ -137,7 +138,6 @@ pub fn compile_source(
 
     let staged = compile_unit_interleaved(file_id, effective, &mut interner, config.stage_limits)?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
-
     Ok(CompiledUnit {
         sources,
         file_id,
@@ -466,7 +466,8 @@ pub fn emit_aot_object(
 }
 
 /// Links an already-emitted [`AotObject`] against the standalone runtime
-/// archive via LLVM LLD into a native executable.
+/// archive via LLVM LLD into a native executable and verifies standalone ELF
+/// hygiene (zero compiler symbols and strict `< 1 MB` size when stripped).
 pub fn link_aot_object(obj: &AotObject, config: &BuildConfig) -> Result<BuildOutput, DriverError> {
     let link_cfg = LinkConfig {
         output_path: config.output_path.clone(),
@@ -475,6 +476,12 @@ pub fn link_aot_object(obj: &AotObject, config: &BuildConfig) -> Result<BuildOut
         archive: config.archive.clone(),
     };
     let binary = link_executable(obj, &link_cfg)?;
+    if let Err(err) =
+        crate::agent_elf::verify_standalone_aot_hygiene(&obj.bytes, &binary.path, config.strip)
+    {
+        let _ = fs::remove_file(&binary.path);
+        return Err(err);
+    }
     Ok(BuildOutput {
         binary,
         object_bytes: obj.bytes.len(),

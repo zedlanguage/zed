@@ -20,8 +20,10 @@ use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
 use zed_zir::ZirType;
 
 use crate::prelude::{PRELUDE_MANGLE_PREFIX, prepare_source_with_prelude};
-use crate::workspace_fs::{apply_non_overlapping_edits, find_ident_offset};
-use crate::workspace_loader::LoadedUnit;
+use crate::unit_link_map::{AppliedRun, LinkedSpanMap, apply_edits_tracked, record_unit_segments};
+use crate::unit_link_shims::OverloadShimRegistry;
+use crate::workspace_fs::find_ident_offset;
+use crate::workspace_loader::{LoadedUnit, LoadedWorkspace};
 
 /// Shared read-only context threaded through multi-unit AST edit collection.
 pub(crate) struct LinkCtx<'a> {
@@ -29,18 +31,22 @@ pub(crate) struct LinkCtx<'a> {
     pub(crate) mangled: &'a BTreeMap<DefId, String>,
     pub(crate) unary_mangled: &'a FastHashSet<DefId>,
     pub(crate) interner: &'a Interner,
+    pub(crate) graph: &'a zed_resolve::UnitGraph,
 }
 
 /// Builds the deterministic `DefId -> mangled_name` table for all non-entry
-/// units, keeping value and type shadow namespaces strictly separate.
+/// units, keeping value and type shadow namespaces strictly separate and using
+/// mandatory disjoint visibility tags (`pub_` vs `loc_`).
 pub(crate) fn build_mangle_table(
     entry_unit: UnitId,
     resolved: &ResolvedWorkspace,
     interner: &Interner,
-) -> BTreeMap<DefId, String> {
+) -> (BTreeMap<DefId, String>, BTreeSet<String>) {
     let mut entry_top_vals = BTreeSet::new();
     let mut entry_top_types = BTreeSet::new();
+    let mut used_names = BTreeSet::new();
     for (_, info) in resolved.defs.iter_enumerated() {
+        used_names.insert(interner.resolve_or_empty(info.name).to_owned());
         if info.is_top && info.unit == entry_unit {
             match info.kind {
                 DefKind::Value | DefKind::Func => {
@@ -55,7 +61,10 @@ pub(crate) fn build_mangle_table(
     }
     let mut table = BTreeMap::new();
     for (def_id, info) in resolved.defs.iter_enumerated() {
-        if !info.is_top || info.unit == entry_unit || matches!(info.kind, DefKind::Method { .. }) {
+        if !info.is_top || info.unit == entry_unit {
+            continue;
+        }
+        if matches!(info.kind, DefKind::Method { .. }) && info.visibility == Visibility::Public {
             continue;
         }
         let raw_name = interner.resolve_or_empty(info.name);
@@ -74,20 +83,29 @@ pub(crate) fn build_mangle_table(
                     .binary_search(&raw_name)
                     .is_ok()
             {
-                table.insert(def_id, format!("{PRELUDE_MANGLE_PREFIX}{raw_name}"));
+                let m = format!("{PRELUDE_MANGLE_PREFIX}{raw_name}");
+                used_names.insert(m.clone());
+                table.insert(def_id, m);
             }
             continue;
         }
         let vis_tag = match info.visibility {
-            Visibility::Public => "",
+            Visibility::Public => "pub_",
             Visibility::Local => "loc_",
         };
-        table.insert(
-            def_id,
-            format!("__zed_u{}_{vis_tag}{raw_name}", info.unit.0),
-        );
+        let mut cand = format!("__zed_u{}_{vis_tag}{raw_name}", info.unit.0);
+        let mut salt = 0usize;
+        while !used_names.insert(cand.clone()) {
+            let existing = table.values().any(|v| v == &cand);
+            if existing {
+                break;
+            }
+            salt += 1;
+            cand = format!("__zed_u{}_{vis_tag}s{salt}_{raw_name}", info.unit.0);
+        }
+        table.insert(def_id, cand);
     }
-    table
+    (table, used_names)
 }
 
 /// Collects the subset of mangled `DefId`s that can be invoked as a unary
@@ -242,6 +260,33 @@ pub(crate) fn resolve_mangled_target(
     }
 }
 
+pub(crate) fn resolve_mangled_or_shim(
+    res: &Resolution,
+    ctx: &LinkCtx<'_>,
+    shims: &mut OverloadShimRegistry,
+    used_names: &mut BTreeSet<String>,
+) -> Option<String> {
+    if let Some(direct) = resolve_mangled_target(res, ctx.resolved, ctx.mangled) {
+        return Some(direct);
+    }
+    let (orig_sym, cands): (SymId, &[DefId]) = match res {
+        Resolution::Overload(set_id) => {
+            let set = ctx.resolved.overloads.get(*set_id)?;
+            (set.name, &set.candidates)
+        }
+        Resolution::Ufcs {
+            method_name,
+            candidates,
+        } => (*method_name, candidates.as_slice()),
+        _ => return None,
+    };
+    if cands.len() < 2 || !cands.iter().any(|d| ctx.mangled.contains_key(d)) {
+        return None;
+    }
+    let orig = ctx.interner.resolve_or_empty(orig_sym);
+    Some(shims.intern(orig, cands, used_names))
+}
+
 /// One candidate `recv.field` site in a linked unit whose field name matches a
 /// mangled unary callable in scope.
 pub(crate) struct FieldUfcsCandidate {
@@ -261,29 +306,48 @@ pub(crate) struct FieldUfcsCandidate {
 
 /// Per-unit original source and non-field committed edits for multi-unit assembly.
 pub(crate) struct UnitDraftSpec<'a> {
+    pub(crate) unit_id: UnitId,
+    pub(crate) file_id: FileId,
     pub(crate) source: &'a str,
     pub(crate) base_edits: Vec<(usize, usize, String)>,
 }
 
-const MAX_UFCS_DISAMBIG_ROUNDS: usize = 8;
+/// Assembles all drafted units (plus any cross-unit overload shims) into a
+/// single linked source string and exact [`LinkedSpanMap`].
+pub(crate) fn assemble_units_mapped(
+    ws: &LoadedWorkspace,
+    ctx: &LinkCtx<'_>,
+    units: &[UnitDraftSpec<'_>],
+    shims: &OverloadShimRegistry,
+) -> (String, LinkedSpanMap) {
+    let empty_by_unit = vec![Vec::new(); units.len()];
+    let (draft, _, span_map) =
+        assemble_draft_mapped(ws, ctx, units, &empty_by_unit, &[], &[], shims);
+    (draft, span_map)
+}
 
-/// Disambiguates every [`FieldUfcsCandidate`] in `O(n log n)` via optimistic
-/// fixed-point receiver-type inspection (zero `E_UNKNOWN_FIELD` typo scans),
+/// Disambiguates every [`FieldUfcsCandidate`] to exact monotone fixed-point
+/// convergence via receiver-type inspection (zero arbitrary round cap),
 /// handling arbitrary `let`-binding chains and nested field/UFCS mixtures.
 pub(crate) fn resolve_field_ufcs_rewrites(
+    ws: &LoadedWorkspace,
+    ctx: &LinkCtx<'_>,
     units: &[UnitDraftSpec<'_>],
     candidates: &[FieldUfcsCandidate],
+    shims: &OverloadShimRegistry,
     use_embedded_prelude: bool,
-) -> String {
+) -> (String, LinkedSpanMap) {
     let mut by_unit: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
     for (ci, c) in candidates.iter().enumerate() {
         by_unit[c.unit_idx].push(ci);
     }
     let mut is_ufcs = vec![true; candidates.len()];
-    let max_rounds = candidates.len().clamp(1, MAX_UFCS_DISAMBIG_ROUNDS);
+    let mut seen_states: BTreeSet<Vec<bool>> = BTreeSet::new();
+    seen_states.insert(is_ufcs.clone());
 
-    for _ in 0..max_rounds {
-        let (draft, cand_ends) = assemble_draft(units, &by_unit, candidates, &is_ufcs);
+    loop {
+        let (draft, cand_ends, span_map) =
+            assemble_draft_mapped(ws, ctx, units, &by_unit, candidates, &is_ufcs, shims);
         let prep = prepare_source_with_prelude(&draft, use_embedded_prelude);
         let mut interner = Interner::new();
         let (parsed, _, typed) =
@@ -319,12 +383,10 @@ pub(crate) fn resolve_field_ufcs_rewrites(
                 changed = true;
             }
         }
-        if !changed {
-            return draft;
+        if !changed || !seen_states.insert(is_ufcs.clone()) {
+            return (draft, span_map);
         }
     }
-
-    assemble_draft(units, &by_unit, candidates, &is_ufcs).0
 }
 
 fn zir_type_has_field(root: &ZirType, field: SymId) -> bool {
@@ -350,14 +412,19 @@ fn zir_type_has_field(root: &ZirType, field: SymId) -> bool {
     saw_non_atom
 }
 
-fn assemble_draft(
+fn assemble_draft_mapped(
+    ws: &LoadedWorkspace,
+    ctx: &LinkCtx<'_>,
     units: &[UnitDraftSpec<'_>],
     by_unit: &[Vec<usize>],
     candidates: &[FieldUfcsCandidate],
     is_ufcs: &[bool],
-) -> (String, Vec<usize>) {
+    shims: &OverloadShimRegistry,
+) -> (String, Vec<usize>, LinkedSpanMap) {
     let mut out = String::new();
     let mut mapped_ends = vec![0usize; candidates.len()];
+    let mut span_map = LinkedSpanMap::new();
+    let mut unit_rewrites: BTreeMap<UnitId, (String, Vec<AppliedRun>)> = BTreeMap::new();
 
     for (uidx, spec) in units.iter().enumerate() {
         let unit_cands = &by_unit[uidx];
@@ -371,7 +438,7 @@ fn assemble_draft(
             }
             probe_pos.push(c.expr_end);
         }
-        let (rewritten, unit_mapped) = apply_edits_and_map_offsets(spec.source, edits, &probe_pos);
+        let (rewritten, unit_mapped, runs) = apply_edits_tracked(spec.source, edits, &probe_pos);
         let leading_trim = rewritten.len().saturating_sub(rewritten.trim_start().len());
         let trimmed = rewritten.trim();
         if !trimmed.is_empty() {
@@ -380,51 +447,33 @@ fn assemble_draft(
             }
             let base_offset = out.len();
             out.push_str(trimmed);
+            record_unit_segments(
+                &runs,
+                spec.file_id,
+                leading_trim,
+                trimmed.len(),
+                base_offset,
+                &mut span_map,
+            );
             for (&ci, pos_in_unit) in unit_cands.iter().zip(unit_mapped) {
                 mapped_ends[ci] =
                     base_offset.saturating_add(pos_in_unit.saturating_sub(leading_trim));
             }
         }
-    }
-    out.push('\n');
-    (out, mapped_ends)
-}
-
-fn apply_edits_and_map_offsets(
-    source: &str,
-    mut edits: Vec<(usize, usize, String)>,
-    probes: &[usize],
-) -> (String, Vec<usize>) {
-    if probes.is_empty() {
-        return (apply_non_overlapping_edits(source, edits), Vec::new());
-    }
-    edits.sort_by_key(|e| (e.0, e.1));
-    let mut applied: Vec<(usize, usize, usize)> = Vec::with_capacity(edits.len());
-    let mut out = String::with_capacity(source.len() + 64);
-    let mut cursor = 0usize;
-    for (s, e, rep) in edits {
-        if s >= cursor && e <= source.len() && s <= e {
-            out.push_str(&source[cursor..s]);
-            out.push_str(&rep);
-            applied.push((s, e, rep.len()));
-            cursor = e;
+        if !shims.is_empty() {
+            unit_rewrites.insert(spec.unit_id, (rewritten, runs));
         }
     }
-    out.push_str(&source[cursor..]);
-
-    let mut prefix: Vec<(usize, isize)> = Vec::with_capacity(applied.len());
-    let mut running = 0isize;
-    for &(s, e, rlen) in &applied {
-        running +=
-            isize::try_from(rlen).unwrap_or(0) - isize::try_from(e.saturating_sub(s)).unwrap_or(0);
-        prefix.push((e, running));
+    if !shims.is_empty() {
+        let shim_code = shims.emit_shims(ws, ctx.resolved, ctx.mangled, &unit_rewrites);
+        let trimmed = shim_code.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(trimmed);
+        }
     }
-    let mut mapped = Vec::with_capacity(probes.len());
-    for &p in probes {
-        let count = prefix.partition_point(|&(e, _)| e <= p);
-        let delta = if count == 0 { 0 } else { prefix[count - 1].1 };
-        let shifted = isize::try_from(p).unwrap_or(0).saturating_add(delta);
-        mapped.push(usize::try_from(shifted).unwrap_or(0));
-    }
-    (out, mapped)
+    out.push('\n');
+    (out, mapped_ends, span_map)
 }

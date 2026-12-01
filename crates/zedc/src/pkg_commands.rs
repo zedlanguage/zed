@@ -162,6 +162,9 @@ pub(crate) fn cmd_build_pkg(
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(args.file, cfg)?;
+    if ws.has_errors() && json {
+        bail!("{}", ws.render_diagnostics(DiagFormat::Json));
+    }
     let unit = ws.require_compiled()?;
     let mut bcfg = BuildConfig::new(args.output);
     bcfg.strip = args.strip;

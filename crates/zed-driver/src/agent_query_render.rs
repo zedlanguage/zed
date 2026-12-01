@@ -3,7 +3,14 @@
 
 use std::fmt::Write as _;
 
-use crate::agent_handles::DeclEntry;
+use zed_check::TypedUnit;
+use zed_intern::Interner;
+use zed_resolve::{DefKind, Resolution, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Pat, PatId, PushTarget, Type, TypeId};
+use zed_types::TypeNode;
+
+use crate::agent_handles::{DeclEntry, unwrap_annotated};
 use crate::agent_json::JsonWriter;
 
 /// Exact structural query selector for `zedc query`.
@@ -122,4 +129,137 @@ fn render_query_json(q: &QueryOutput) -> String {
     w.end_arr();
     w.end_obj();
     w.finish()
+}
+
+pub(crate) fn sort_hits(hits: &mut [QueryHit]) {
+    hits.sort_by(|a, b| {
+        (a.span_start, a.span_end, a.kind, a.name.as_str()).cmp(&(
+            b.span_start,
+            b.span_end,
+            b.kind,
+            b.name.as_str(),
+        ))
+    });
+}
+
+pub(crate) fn enclosing_decl_name(decls: &[DeclEntry], span: Span) -> Option<String> {
+    let idx = decls.partition_point(|d| d.span.end.0 <= span.start.0);
+    decls
+        .get(idx)
+        .filter(|d| d.span.start.0 <= span.start.0 && span.end.0 <= d.span.end.0)
+        .map(|d| d.name.clone())
+}
+
+pub(crate) fn expr_name<'a>(arena: &AstArena, eid: ExprId, interner: &'a Interner) -> &'a str {
+    match arena.expr(eid) {
+        Some(Expr::Name(sym)) => interner.resolve_or_empty(*sym),
+        Some(Expr::Field { field, .. } | Expr::SafeField { field, .. }) => {
+            interner.resolve_or_empty(*field)
+        }
+        _ => "<expr>",
+    }
+}
+
+pub(crate) fn type_name<'a>(arena: &AstArena, tid: TypeId, interner: &'a Interner) -> &'a str {
+    match arena.ty(tid) {
+        Some(Type::Name(path) | Type::Apply { path, .. }) => path
+            .last()
+            .map_or("<type>", |&s| interner.resolve_or_empty(s)),
+        _ => "<type>",
+    }
+}
+
+pub(crate) fn pat_name<'a>(arena: &AstArena, pid: PatId, interner: &'a Interner) -> &'a str {
+    match arena.pat(pid) {
+        Some(Pat::Name(sym)) => interner.resolve_or_empty(*sym),
+        Some(Pat::Ctor { path, .. }) => path
+            .last()
+            .map_or("<pat>", |&s| interner.resolve_or_empty(s)),
+        _ => "<pat>",
+    }
+}
+
+pub(crate) fn push_target_matches(target: &PushTarget, interner: &Interner, port: &str) -> bool {
+    target
+        .port
+        .is_some_and(|p| interner.resolve_or_empty(p) == port)
+        || target
+            .path
+            .iter()
+            .any(|&seg| interner.resolve_or_empty(seg) == port)
+}
+
+/// Semantic check that `eid` accesses port `port` (through `::facet` or a
+/// port/ambient/unit receiver) rather than a pure record/struct field or UFCS call.
+pub(crate) fn expr_matches_port_sem(
+    arena: &AstArena,
+    enclosing_decl: DeclId,
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+    eid: ExprId,
+    port: &str,
+) -> bool {
+    match arena.expr(eid) {
+        Some(Expr::ReadFacet { facet, .. }) => interner.resolve_or_empty(*facet) == port,
+        Some(Expr::Field { receiver, field } | Expr::SafeField { receiver, field }) => {
+            if interner.resolve_or_empty(*field) != port || typed.selected_call(eid).is_some() {
+                return false;
+            }
+            if let Some(ty) = typed.expr_type(*receiver)
+                && !matches!(
+                    typed.arena.get(ty),
+                    Some(TypeNode::Any | TypeNode::Never) | None
+                )
+            {
+                return false;
+            }
+            match resolved.expr_resolution(*receiver) {
+                Some(Resolution::UnitQual(_)) => true,
+                Some(Resolution::Single(def_id)) => {
+                    let Some(info) = resolved.def(*def_id) else {
+                        return false;
+                    };
+                    matches!(info.kind, DefKind::Prelude { .. })
+                        || (info.kind == DefKind::Param
+                            && !decl_param_is_any(arena, enclosing_decl, info.span, interner))
+                }
+                Some(Resolution::Error) | None => matches!(
+                    arena.expr(*receiver),
+                    Some(Expr::Name(sym)) if matches!(
+                        interner.resolve_or_empty(*sym),
+                        "io" | "sys" | "os" | "std" | "stdio" | "fs" | "net" | "env" | "port"
+                    )
+                ),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn decl_param_is_any(
+    arena: &AstArena,
+    decl_id: DeclId,
+    param_span: Span,
+    interner: &Interner,
+) -> bool {
+    let inner = unwrap_annotated(arena, decl_id);
+    let params = match arena.decl(inner) {
+        Some(Decl::Function { params, .. } | Decl::Method { params, .. }) => params.as_slice(),
+        _ => return false,
+    };
+    params.iter().any(|p| {
+        p.span == param_span
+            && p.ty.is_some_and(|tid| {
+                matches!(
+                    arena.ty(tid),
+                    Some(Type::Name(path)) if path.len() == 1
+                        && matches!(
+                            interner.resolve_or_empty(path[0]),
+                            "any" | "Any" | "never" | "Never"
+                        )
+                )
+            })
+    })
 }

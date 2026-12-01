@@ -1,6 +1,8 @@
 //! Safe, zero-dependency ELF64 little-endian section and symbol-table reader
 //! backing `zedc size` (`#![forbid(unsafe_code)]`).
 
+use std::collections::BTreeMap;
+
 use crate::DriverError;
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -39,7 +41,7 @@ pub struct ElfInspect {
     pub data_bytes: u64,
     /// Bytes across DWARF `.debug_*` sections.
     pub debug_bytes: u64,
-    /// Defined non-empty symbols with exact byte sizes.
+    /// Defined non-empty symbols with exact byte sizes (deduplicated across tables).
     pub defined: Vec<ElfSymEntry>,
     /// Undefined imported symbol names (`SHN_UNDEF`).
     pub undefined: Vec<String>,
@@ -78,7 +80,7 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<ElfInspect, DriverError> {
             "only little-endian ELF64 images are supported".to_owned(),
         ));
     }
-    let shoff = le_u64(hdr, 40) as usize;
+    let shoff = usize::try_from(le_u64(hdr, 40)).unwrap_or(usize::MAX);
     let shentsize = usize::from(le_u16(hdr, 58));
     let shnum = usize::from(le_u16(hdr, 60));
     let shstrndx = usize::from(le_u16(hdr, 62));
@@ -89,19 +91,34 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<ElfInspect, DriverError> {
     }
 
     let sections = parse_section_headers(bytes, shoff, shentsize, shnum)?;
-    let shstr = sections
-        .get(shstrndx)
-        .and_then(|s| slice_section(bytes, s))
-        .unwrap_or(&[]);
+    for sec in &sections {
+        if sec.sh_type != SHT_NOBITS && sec.size > 0 && slice_section(bytes, sec).is_none() {
+            return Err(elf_err());
+        }
+    }
+    let shstr = if shstrndx == 0 || shnum == 0 {
+        &[][..]
+    } else {
+        let sh_sec = sections.get(shstrndx).ok_or_else(elf_err)?;
+        slice_section(bytes, sh_sec).ok_or_else(elf_err)?
+    };
     let sec_names: Vec<String> = sections
         .iter()
         .map(|s| read_cstr(shstr, s.name_off as usize).to_owned())
         .collect();
+    collect_elf_sections_and_syms(bytes, &sections, &sec_names)
+}
 
+fn collect_elf_sections_and_syms(
+    bytes: &[u8],
+    sections: &[SectionHdr],
+    sec_names: &[String],
+) -> Result<ElfInspect, DriverError> {
     let mut report = ElfInspect {
         total_bytes: bytes.len() as u64,
         ..ElfInspect::default()
     };
+    let mut defined_map: BTreeMap<(String, String, u8), u64> = BTreeMap::new();
 
     for (idx, sec) in sections.iter().enumerate() {
         let name = sec_names.get(idx).map_or("", String::as_str);
@@ -117,12 +134,28 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<ElfInspect, DriverError> {
             }
         }
         if sec.sh_type == SHT_SYMTAB || sec.sh_type == SHT_DYNSYM {
-            parse_symtab(bytes, sec, &sections, &sec_names, &mut report);
+            parse_symtab(
+                bytes,
+                sec,
+                sections,
+                sec_names,
+                &mut defined_map,
+                &mut report.undefined,
+            )?;
         }
     }
 
     report.undefined.sort();
     report.undefined.dedup();
+    report.defined = defined_map
+        .into_iter()
+        .map(|((name, section, sym_type), size)| ElfSymEntry {
+            name,
+            size,
+            sym_type,
+            section,
+        })
+        .collect();
     report.defined.sort_by(|a, b| {
         b.size
             .cmp(&a.size)
@@ -138,25 +171,25 @@ fn parse_section_headers(
     shentsize: usize,
     shnum: usize,
 ) -> Result<Vec<SectionHdr>, DriverError> {
+    let total = shnum.saturating_mul(shentsize);
+    let end = shoff.checked_add(total).ok_or_else(elf_err)?;
+    if end > bytes.len() {
+        return Err(elf_err());
+    }
     let mut sections = Vec::with_capacity(shnum);
     for idx in 0..shnum {
-        let Some(base) = idx
-            .checked_mul(shentsize)
-            .and_then(|o| shoff.checked_add(o))
-        else {
-            return Err(elf_err());
-        };
-        let Some(sh) = base.checked_add(64).and_then(|end| bytes.get(base..end)) else {
-            return Err(elf_err());
-        };
+        let base = shoff + idx * shentsize;
+        let sh = &bytes[base..base + 64];
+        let offset = usize::try_from(le_u64(sh, 24)).unwrap_or(usize::MAX);
+        let entsize = usize::try_from(le_u64(sh, 56)).unwrap_or(usize::MAX);
         sections.push(SectionHdr {
             name_off: le_u32(sh, 0),
             sh_type: le_u32(sh, 4),
             flags: le_u64(sh, 8),
-            offset: le_u64(sh, 24) as usize,
+            offset,
             size: le_u64(sh, 32),
             link: le_u32(sh, 40),
-            entsize: le_u64(sh, 56) as usize,
+            entsize,
         });
     }
     Ok(sections)
@@ -167,22 +200,26 @@ fn parse_symtab(
     sec: &SectionHdr,
     sections: &[SectionHdr],
     sec_names: &[String],
-    out: &mut ElfInspect,
-) {
-    let Some(table) = slice_section(bytes, sec) else {
-        return;
+    defined_map: &mut BTreeMap<(String, String, u8), u64>,
+    undefined: &mut Vec<String>,
+) -> Result<(), DriverError> {
+    let table = slice_section(bytes, sec).ok_or_else(elf_err)?;
+    let str_sec = sections.get(sec.link as usize).ok_or_else(elf_err)?;
+    let strtab = slice_section(bytes, str_sec).ok_or_else(elf_err)?;
+    let stride = if sec.entsize == 0 {
+        24
+    } else if sec.entsize < 24 {
+        return Err(elf_err());
+    } else {
+        sec.entsize
     };
-    let strtab = sections
-        .get(sec.link as usize)
-        .and_then(|s| slice_section(bytes, s))
-        .unwrap_or(&[]);
-    let stride = sec.entsize.max(24);
+    if !table.len().is_multiple_of(stride) {
+        return Err(elf_err());
+    }
     let count = table.len() / stride;
     for i in 0..count {
         let base = i * stride;
-        let Some(ent) = table.get(base..base + 24) else {
-            break;
-        };
+        let ent = &table[base..base + 24];
         let st_name = le_u32(ent, 0) as usize;
         let st_info = ent[4];
         let st_shndx = le_u16(ent, 6);
@@ -192,24 +229,22 @@ fn parse_symtab(
             continue;
         }
         if st_shndx == 0 {
-            out.undefined.push(name.to_owned());
+            undefined.push(name.to_owned());
         } else {
             let section = sec_names
                 .get(usize::from(st_shndx))
                 .cloned()
                 .unwrap_or_default();
-            out.defined.push(ElfSymEntry {
-                name: name.to_owned(),
-                size: st_size,
-                sym_type: st_info & 0x0f,
-                section,
-            });
+            let key = (name.to_owned(), section, st_info & 0x0f);
+            let entry = defined_map.entry(key).or_insert(0);
+            *entry = (*entry).max(st_size);
         }
     }
+    Ok(())
 }
 
 fn slice_section<'a>(bytes: &'a [u8], sec: &SectionHdr) -> Option<&'a [u8]> {
-    let len = usize::try_from(sec.size).ok()?;
+    let len = usize::try_from(sec.size).unwrap_or(usize::MAX);
     let end = sec.offset.checked_add(len)?;
     bytes.get(sec.offset..end)
 }
@@ -245,4 +280,24 @@ fn le_u64(slice: &[u8], off: usize) -> u64 {
 
 fn elf_err() -> DriverError {
     DriverError::Runtime("malformed or truncated ELF64 image".to_owned())
+}
+
+/// Verifies standalone AOT ELF hygiene: zero compiler/kernel symbols in both
+/// `obj_bytes` and `linked_path`, plus strict `< MAX_STANDALONE_AOT_BYTES`
+/// size enforcement when `enforce_1mb_budget` is `true`.
+pub(crate) fn verify_standalone_aot_hygiene(
+    obj_bytes: &[u8],
+    linked_path: &std::path::Path,
+    enforce_1mb_budget: bool,
+) -> Result<(), DriverError> {
+    zed_codegen::check_standalone_elf(obj_bytes, zed_codegen::COMPILER_SYMBOL_DENYLIST, None)?;
+    let linked_bytes = std::fs::read(linked_path).map_err(crate::io_err)?;
+    let strict_max =
+        enforce_1mb_budget.then_some(crate::oracle::MAX_STANDALONE_AOT_BYTES.saturating_sub(1));
+    zed_codegen::check_standalone_elf(
+        &linked_bytes,
+        zed_codegen::COMPILER_SYMBOL_DENYLIST,
+        strict_max,
+    )?;
+    Ok(())
 }

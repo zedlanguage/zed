@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::unit_link_ufcs::resolve_mangled_target;
 use zed_intern::Interner;
 use zed_resolve::{DefId, UnitId};
 use zed_span::Span;
@@ -160,27 +161,48 @@ fn covers_unit_link_fallback_helpers() {
         &i2,
         &pr,
     );
-    let mangled_u = build_mangle_table(um, &rw, &i2);
+    let (mangled_u, mut used_u) = build_mangle_table(um, &rw, &i2);
     let empty_unary = zed_hash::FastHashSet::default();
     let empty_ctx = LinkCtx {
         resolved: &rw,
         mangled: &empty_map,
         unary_mangled: &empty_unary,
         interner: &i2,
+        graph: &g2,
     };
     let u_ctx = LinkCtx {
         resolved: &rw,
         mangled: &mangled_u,
         unary_mangled: &empty_unary,
         interner: &i2,
+        graph: &g2,
     };
+    let mut shims = OverloadShimRegistry::default();
     if let Some(ures) = rw.units.get(um) {
         let mut edits = Vec::new();
         let mut cands = Vec::new();
         collect_expr_edits(
-            src_m, &pm.arena, ures, &empty_ctx, 0, &mut edits, &mut cands,
+            src_m,
+            &pm.arena,
+            ures,
+            &empty_ctx,
+            0,
+            &mut shims,
+            &mut used_u,
+            &mut edits,
+            &mut cands,
         );
-        collect_expr_edits("short", &pm.arena, ures, &u_ctx, 0, &mut edits, &mut cands);
+        collect_expr_edits(
+            "short",
+            &pm.arena,
+            ures,
+            &u_ctx,
+            0,
+            &mut shims,
+            &mut used_u,
+            &mut edits,
+            &mut cands,
+        );
         collect_type_and_pat_edits("short", &pm.arena, ures, &u_ctx, &mut edits);
         assert!(edits.is_empty());
         let mut miss_edits = Vec::new();
@@ -191,6 +213,8 @@ fn covers_unit_link_fallback_helpers() {
             ures,
             &u_ctx,
             0,
+            &mut shims,
+            &mut used_u,
             &mut miss_edits,
             &mut cands,
         );
@@ -201,17 +225,42 @@ fn covers_unit_link_fallback_helpers() {
             ures,
             &u_ctx,
             0,
+            &mut shims,
+            &mut used_u,
             &mut miss_edits,
             &mut cands,
         );
         let mut ok_edits = Vec::new();
-        collect_expr_edits(src_m, &pm.arena, ures, &u_ctx, 0, &mut ok_edits, &mut cands);
+        collect_expr_edits(
+            src_m,
+            &pm.arena,
+            ures,
+            &u_ctx,
+            0,
+            &mut shims,
+            &mut used_u,
+            &mut ok_edits,
+            &mut cands,
+        );
         assert!(ok_edits.len() >= 4);
     }
     if let Some(ures_u) = rw.units.get(uu) {
         let mut edits = Vec::new();
-        for &d in &pu.top_decls {
-            collect_decl_rename_edit(d, "short", &pu.arena, ures_u, &u_ctx, &mut edits);
+        let fake_u = LoadedUnit {
+            id: uu,
+            path: vec!["u".to_owned()],
+            dotted: "u".to_owned(),
+            file_id: zed_span::FileId(0),
+            disk_path: std::path::PathBuf::from("u.zed"),
+            source: "short".to_owned(),
+            parsed: pu,
+            package_root: std::path::PathBuf::from("."),
+            is_dependency: false,
+            is_prelude: false,
+            export_address: zed_hash::Digest::ZERO,
+        };
+        for &d in &fake_u.parsed.top_decls {
+            collect_decl_edits(&fake_u, d, false, ures_u, &u_ctx, &mut edits);
         }
         assert!(edits.is_empty());
     }

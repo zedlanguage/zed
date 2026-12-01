@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use zed_driver::{
-    AotOutputMode, CompileConfig, OptLevel, PortCaps, ReplayLog, RunConfig, compile_source,
-    format_source, replay_jit, run_tests_source,
+    AotOutputMode, OptLevel, PackageConfig, PortCaps, ReplayLog, RunConfig, atomic_write_file,
+    compile_workspace_file, format_source, replay_jit, run_tests_file,
 };
 
 pub(crate) struct RunArgs<'a> {
@@ -65,7 +65,7 @@ pub(crate) fn cmd_fmt(file: &Path, check: bool) -> Result<String> {
         return Ok(format!("{} is formatted", file.display()));
     }
     if out.changed {
-        write_bytes(file, out.formatted.as_bytes())?;
+        atomic_write_file(file, out.formatted.as_bytes())?;
         Ok(format!("formatted {}", file.display()))
     } else {
         Ok(format!("{} unchanged", file.display()))
@@ -73,12 +73,11 @@ pub(crate) fn cmd_fmt(file: &Path, check: bool) -> Result<String> {
 }
 
 pub(crate) fn cmd_test(file: &Path, stack_limit: u32) -> Result<String> {
-    let (name, source) = read_source(file)?;
     let cfg = RunConfig {
         stack_limit,
         ..RunConfig::default()
     };
-    let report = run_tests_source(&name, &source, &cfg)?;
+    let report = run_tests_file(file, &cfg)?;
     let mut out = String::new();
     for case in &report.cases {
         if case.passed {
@@ -103,18 +102,18 @@ pub(crate) fn cmd_test(file: &Path, stack_limit: u32) -> Result<String> {
 }
 
 pub(crate) fn cmd_replay(file: &Path, log_path: &Path, stack_limit: u32) -> Result<String> {
-    let (name, source) = read_source(file)?;
     let raw = fs::read(log_path)
         .with_context(|| format!("failed to read replay log `{}`", log_path.display()))?;
     let log = ReplayLog::decode(&raw)
         .with_context(|| format!("invalid replay log `{}`", log_path.display()))?;
-    let unit = compile_source(&name, &source, CompileConfig::default())?;
+    let ws = compile_workspace_file(file, PackageConfig::default())?;
+    let unit = ws.require_compiled()?;
     let cfg = RunConfig {
         stack_limit,
         port_caps: default_cli_caps(),
         ..RunConfig::default()
     };
-    let out = replay_jit(&unit, log, &cfg)?;
+    let out = replay_jit(unit, log, &cfg)?;
     Ok(format!(
         "{}\nreplayed {} ({} events verified)",
         out.run.surface,

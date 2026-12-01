@@ -1,7 +1,10 @@
 //! Native Cranelift JIT test runner for inline `test { input -> expected }`
 //! tables and zero-argument `test_*() -> bool` declarations (`zedc test`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 use zed_codegen::{JitConfig, JitModule, rt_cmp};
 use zed_intern::Interner;
@@ -10,8 +13,11 @@ use zed_syntax::ast::{AstArena, Decl, Expr, ExprId};
 use zed_syntax::format::format_expr;
 
 use crate::pipeline::{CompileConfig, RunConfig, compile_source};
+use crate::unit_link::{compile_workspace_file, compile_workspace_with_overlays_opts};
 use crate::value_codec::format_word_surface;
-use crate::{DriverError, check_zero_leaks, rt_err};
+use crate::workspace_fs::{discover_package_root, source_has_imports};
+use crate::workspace_loader::PackageConfig;
+use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
 /// Outcome of executing a single Zed test case natively via Cranelift JIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,8 +49,57 @@ struct PlannedTest {
     expect_fn: String,
 }
 
-/// Compiles `source` and runs all inline `test { input -> expected }` rows and
-/// zero-argument `test_*() -> bool` functions natively via Cranelift JIT.
+/// Compiles `path` (automatically using multi-unit workspace linking when
+/// `path` belongs to a `zed.manifest` package or contains `import`s) and runs
+/// all inline `test { ... }` tables (on functions and methods) and `test_*`
+/// functions natively via Cranelift JIT.
+pub fn run_tests_file(path: &Path, config: &RunConfig) -> Result<TestSuiteReport, DriverError> {
+    let source = fs::read_to_string(path).map_err(io_err)?;
+    let label = path.display().to_string();
+    if discover_package_root(path).is_none() && !source_has_imports(&source) {
+        return run_tests_source(&label, &source, config);
+    }
+    let ws = compile_workspace_file(path, PackageConfig::default())?;
+    let _ = ws.require_compiled()?;
+    let Some(loaded) = ws.workspace.as_ref() else {
+        return Err(DriverError::MissingEntry);
+    };
+    let entry_u = &loaded.units[loaded.entry_unit.index()];
+    let (harness_src, planned) = build_test_harness(
+        &entry_u.source,
+        &entry_u.parsed.arena,
+        &entry_u.parsed.top_decls,
+        &loaded.interner,
+    );
+    if planned.is_empty() {
+        return Ok(TestSuiteReport {
+            cases: Vec::new(),
+            passed: 0,
+            failed: 0,
+        });
+    }
+    let canon = fs::canonicalize(path).map_err(io_err)?;
+    let mut overlays = BTreeMap::new();
+    overlays.insert(canon, harness_src);
+    let (ws_harness, _) =
+        compile_workspace_with_overlays_opts(path, PackageConfig::default(), &overlays, true)?;
+    let compiled = ws_harness.require_compiled()?;
+    let res = compiled.residual().ok_or(DriverError::MissingEntry)?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: config.opt_level,
+            enable_proof_opts: config.enable_proof_opts,
+            atoms: compiled.atoms,
+        },
+    )?;
+    execute_planned_tests(&jit, &compiled.interner, &planned, config.stack_limit)
+}
+
+/// Compiles `source` and runs all inline `test { input -> expected }` rows (on
+/// functions and methods) and zero-argument `test_*() -> bool` functions
+/// natively via Cranelift JIT.
 pub fn run_tests_source(
     file_name: &str,
     source: &str,
@@ -117,47 +172,118 @@ fn build_test_harness(
         while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
             id = *decl;
         }
-        let Some(Decl::Function {
+        append_decl_tests(ast, id, interner, &mut harness, &mut planned, &mut idx);
+    }
+    (harness, planned)
+}
+
+fn append_decl_tests(
+    ast: &AstArena,
+    id: zed_syntax::ast::DeclId,
+    interner: &Interner,
+    harness: &mut String,
+    planned: &mut Vec<PlannedTest>,
+    idx: &mut usize,
+) {
+    match ast.decl(id) {
+        Some(Decl::Function {
             name,
             params,
             tests,
             ..
-        }) = ast.decl(id)
-        else {
-            continue;
-        };
-        let Some(fname) = interner.resolve(*name) else {
-            continue;
-        };
-        if !tests.is_empty() {
-            for (row_idx, case) in tests.iter().enumerate() {
-                let call_args = format_test_args(ast, interner, case.input, params.len());
-                let exp_text = format_expr(ast, interner, case.expected);
-                let actual_fn = format!("__zed_test_actual_{idx}");
-                let expect_fn = format!("__zed_test_expect_{idx}");
-                let _ = writeln!(harness, "{actual_fn}() = {fname}({call_args});");
-                let _ = writeln!(harness, "{expect_fn}() = {exp_text};");
+        }) => {
+            let Some(fname) = interner.resolve(*name) else {
+                return;
+            };
+            if !tests.is_empty() {
+                for (row_idx, case) in tests.iter().enumerate() {
+                    let call_args = format_test_args(ast, interner, case.input, params.len());
+                    let exp_text = format_expr(ast, interner, case.expected);
+                    let (actual_fn, expect_fn) = next_fresh_test_pair(interner, idx);
+                    let _ = writeln!(harness, "{actual_fn}() = {fname}({call_args});");
+                    let _ = writeln!(harness, "{expect_fn}() = {exp_text};");
+                    planned.push(PlannedTest {
+                        label: format!("{fname}[{row_idx}]"),
+                        actual_fn,
+                        expect_fn,
+                    });
+                }
+            } else if params.is_empty() && fname.starts_with("test_") {
+                let (actual_fn, expect_fn) = next_fresh_test_pair(interner, idx);
+                let _ = writeln!(harness, "{actual_fn}() = {fname}();");
+                let _ = writeln!(harness, "{expect_fn}() = true;");
                 planned.push(PlannedTest {
-                    label: format!("{fname}[{row_idx}]"),
+                    label: fname.to_owned(),
                     actual_fn,
                     expect_fn,
                 });
-                idx += 1;
             }
-        } else if params.is_empty() && fname.starts_with("test_") {
-            let actual_fn = format!("__zed_test_actual_{idx}");
-            let expect_fn = format!("__zed_test_expect_{idx}");
-            let _ = writeln!(harness, "{actual_fn}() = {fname}();");
-            let _ = writeln!(harness, "{expect_fn}() = true;");
-            planned.push(PlannedTest {
-                label: fname.to_owned(),
-                actual_fn,
-                expect_fn,
-            });
-            idx += 1;
+        }
+        Some(Decl::Method {
+            receiver,
+            name,
+            params,
+            tests,
+            ..
+        }) if !tests.is_empty() => {
+            let (Some(rname), Some(mname)) = (interner.resolve(*receiver), interner.resolve(*name))
+            else {
+                return;
+            };
+            for (row_idx, case) in tests.iter().enumerate() {
+                let call_expr =
+                    format_method_test_call(ast, interner, mname, case.input, params.len());
+                let exp_text = format_expr(ast, interner, case.expected);
+                let (actual_fn, expect_fn) = next_fresh_test_pair(interner, idx);
+                let _ = writeln!(harness, "{actual_fn}() = {call_expr};");
+                let _ = writeln!(harness, "{expect_fn}() = {exp_text};");
+                planned.push(PlannedTest {
+                    label: format!("{rname}.{mname}[{row_idx}]"),
+                    actual_fn,
+                    expect_fn,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn next_fresh_test_pair(interner: &Interner, idx: &mut usize) -> (String, String) {
+    loop {
+        let cur = *idx;
+        *idx = cur.saturating_add(1);
+        let actual_fn = format!("__zed_test_actual_{cur}");
+        let expect_fn = format!("__zed_test_expect_{cur}");
+        if interner.get(&actual_fn).is_none() && interner.get(&expect_fn).is_none() {
+            return (actual_fn, expect_fn);
         }
     }
-    (harness, planned)
+}
+
+fn format_method_test_call(
+    ast: &AstArena,
+    interner: &Interner,
+    mname: &str,
+    input: ExprId,
+    extra_param_count: usize,
+) -> String {
+    if extra_param_count == 0 {
+        let recv = format_expr(ast, interner, input);
+        return format!("({recv}).{mname}()");
+    }
+    if let Some(Expr::Tuple(items)) = ast.expr(input)
+        && items.len() == extra_param_count + 1
+    {
+        let recv = format_expr(ast, interner, items[0]);
+        let rest = items[1..]
+            .iter()
+            .map(|&e| format_expr(ast, interner, e))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("({recv}).{mname}({rest})");
+    }
+    let recv = format_expr(ast, interner, input);
+    format!("({recv}).{mname}()")
 }
 
 fn format_test_args(

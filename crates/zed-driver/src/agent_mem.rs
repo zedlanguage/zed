@@ -2,17 +2,21 @@
 //! directly over `zed-zir::ZirModule` and `zed-zir::ModuleRcPlan`.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 use zed_intern::Interner;
 use zed_zir::{
     AliasClass, FuncId, ModuleRcPlan, NodeKind, OwnershipMode, RcOp, RegionId, ValueRepr, ZirModule,
 };
 
-use crate::DriverError;
 use crate::agent_json::{JsonWriter, hash_source_hex};
 use crate::diag_bridge::DiagFormat;
 use crate::pipeline::{CompileConfig, compile_source};
 use crate::prelude::PRELUDE_MANGLE_PREFIX;
+use crate::unit_link::compile_workspace_file;
+use crate::workspace_loader::PackageConfig;
+use crate::{DriverError, io_err};
 
 /// Tallied Perceus RC and reuse operations for one function or module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +137,23 @@ pub struct MemReport {
     pub total_rc_ops: RcOpCounts,
     /// Per-function summaries in canonical `FuncId` order.
     pub functions: Vec<FuncMemSummary>,
+}
+
+/// Compiles `path` (using multi-unit workspace linking when needed) and
+/// projects its residual [`ModuleRcPlan`] into a [`MemReport`].
+pub fn mem_report_file(path: &Path) -> Result<MemReport, DriverError> {
+    let source = fs::read_to_string(path).map_err(io_err)?;
+    let label = path.display().to_string();
+    let ws = compile_workspace_file(path, PackageConfig::default())?;
+    let unit = ws.require_compiled()?;
+    let res = unit.residual().ok_or(DriverError::MissingEntry)?;
+    Ok(project_module_rc_plan(
+        &label,
+        &source,
+        &res.residual_module,
+        &res.residual_rc_plan,
+        &unit.interner,
+    ))
 }
 
 /// Compiles `source` and projects its residual [`ModuleRcPlan`] into a [`MemReport`].

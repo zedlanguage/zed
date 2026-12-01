@@ -1,19 +1,31 @@
-//! Span-planning helpers for [`crate::agent_edit`] (`replace-decl`, `rename`,
-//! and `add-param` with resolved call-site updates).
+//! Span-planning helpers for [`crate::agent_edit`] (`replace-decl`, capture-safe
+//! `rename`, and UFCS/method-aware `add-param` with resolved call-site updates).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_check::TypedUnit;
 use zed_intern::Interner;
-use zed_resolve::{DefId, Resolution, ResolvedUnit, is_valid_zed_name};
+use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit, is_valid_zed_name};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, Expr, Param};
+use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, StructField};
 
 use crate::DriverError;
 use crate::agent_ast_walk::collect_decl_exprs_iter;
+pub(crate) use crate::agent_edit_param::{find_closing_paren, plan_add_param};
+use crate::agent_edit_verify::{
+    RenameSite, RenameVerifyInput, expr_ident_span_exact, last_path_ident_span,
+    verify_rename_capture_safe,
+};
 use crate::agent_handles::{DeclEntry, resolve_handle, unwrap_annotated};
 use crate::agent_query::{find_defs_by_name, resolution_matches_defs};
 use crate::workspace_fs::{find_ident_offset, push_valid_edit};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedCallState {
+    Local(DefId),
+    External,
+    Unresolved,
+}
 
 pub(crate) struct EditPlanCtx<'a> {
     pub(crate) source: &'a str,
@@ -22,6 +34,35 @@ pub(crate) struct EditPlanCtx<'a> {
     pub(crate) resolved: &'a ResolvedUnit,
     pub(crate) typed: &'a TypedUnit,
     pub(crate) interner: &'a Interner,
+    pub(crate) ws_selected: Option<&'a BTreeMap<(usize, usize), Option<DefId>>>,
+    pub(crate) callee_call_spans: Option<&'a BTreeMap<ExprId, (usize, usize)>>,
+}
+
+impl EditPlanCtx<'_> {
+    pub(crate) fn selected_call_state(&self, eid: ExprId) -> SelectedCallState {
+        if let Some(ws_map) = self.ws_selected {
+            let key = self
+                .callee_call_spans
+                .and_then(|m| m.get(&eid).copied())
+                .or_else(|| {
+                    self.arena
+                        .expr_span(eid)
+                        .map(|sp| (sp.start.as_usize(), sp.end.as_usize()))
+                });
+            if let Some(k) = key
+                && let Some(&mapped) = ws_map.get(&k)
+            {
+                return match mapped {
+                    Some(id) => SelectedCallState::Local(id),
+                    None => SelectedCallState::External,
+                };
+            }
+        }
+        match self.typed.selected_call(eid) {
+            Some(id) => SelectedCallState::Local(id),
+            None => SelectedCallState::Unresolved,
+        }
+    }
 }
 
 pub(crate) fn plan_replace_decl(
@@ -52,17 +93,7 @@ pub(crate) fn plan_rename(
     old: &str,
     new: &str,
 ) -> Result<Vec<(usize, usize, String)>, DriverError> {
-    if !is_valid_zed_name(old) {
-        return Err(DriverError::Runtime(format!("invalid source name `{old}`")));
-    }
-    if !is_valid_zed_name(new) {
-        return Err(DriverError::Runtime(format!("invalid target name `{new}`")));
-    }
-    if old == new {
-        return Err(DriverError::Runtime(format!(
-            "rename target `{new}` matches existing name"
-        )));
-    }
+    let old_ident = validate_rename_names(old, new)?;
     let targets = find_defs_by_name(ctx.resolved, ctx.interner, old, ctx.source.len());
     if targets.is_empty() {
         return Err(DriverError::Runtime(format!(
@@ -70,135 +101,325 @@ pub(crate) fn plan_rename(
         )));
     }
     let mut edits = Vec::new();
+    let mut sites = Vec::new();
     let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
 
-    for info in targets
-        .iter()
-        .filter_map(|&def_id| ctx.resolved.def(def_id))
-    {
-        push_ident_edit(ctx.source, info.span, old, new, &mut edits, &mut seen);
-    }
-    for (eid, res) in ctx.resolved.expr_resolutions() {
-        if resolution_matches_defs(res, ctx.resolved, &targets) {
-            let span = ctx.arena.expr_span(eid).unwrap_or_else(Span::synthetic);
-            push_ident_edit(ctx.source, span, old, new, &mut edits, &mut seen);
-        }
-    }
-    for (tid, res) in ctx.resolved.type_resolutions() {
-        if resolution_matches_defs(res, ctx.resolved, &targets) {
-            let span = ctx.arena.type_span(tid).unwrap_or_else(Span::synthetic);
-            push_ident_edit(ctx.source, span, old, new, &mut edits, &mut seen);
-        }
-    }
-    for (pid, res) in ctx.resolved.pat_resolutions() {
-        if resolution_matches_defs(res, ctx.resolved, &targets) {
-            let span = ctx.arena.pat_span(pid).unwrap_or_else(Span::synthetic);
-            push_ident_edit(ctx.source, span, old, new, &mut edits, &mut seen);
-        }
-    }
+    collect_def_rename_edits(
+        ctx, &targets, old_ident, new, &mut edits, &mut sites, &mut seen,
+    );
+    collect_ref_rename_edits(
+        ctx, &targets, old_ident, new, &mut edits, &mut sites, &mut seen,
+    );
     if edits.is_empty() {
         return Err(DriverError::Runtime(format!("no occurrences of `{old}`")));
     }
+    verify_rename_capture_safe(&RenameVerifyInput {
+        source: ctx.source,
+        orig_resolved: ctx.resolved,
+        orig_interner: ctx.interner,
+        targets: &targets,
+        old,
+        new,
+        edits: &edits,
+        sites: &sites,
+    })?;
     Ok(edits)
 }
 
-pub(crate) fn plan_add_param(
-    ctx: &EditPlanCtx<'_>,
-    func: &str,
-    param_name: &str,
-    param_type: &str,
-    default_expr: &str,
-) -> Result<Vec<(usize, usize, String)>, DriverError> {
-    if !is_valid_zed_name(param_name) {
-        return Err(DriverError::Runtime(format!(
-            "invalid parameter name `{param_name}`"
-        )));
-    }
-    if default_expr.trim().is_empty() {
-        return Err(DriverError::Runtime(
-            "default expression cannot be empty".to_owned(),
-        ));
-    }
-    let target_decl = select_decl_for_edit(ctx.decls, func)?;
-    let inner = unwrap_annotated(ctx.arena, target_decl.decl_id);
-    let Some(Decl::Function { name, params, .. }) = ctx.arena.decl(inner) else {
-        return Err(DriverError::Runtime(format!(
-            "`{}` is not a function declaration",
-            target_decl.name
-        )));
-    };
-    if params
-        .iter()
-        .any(|p| ctx.interner.resolve_or_empty(p.name) == param_name)
-    {
-        return Err(DriverError::Runtime(format!(
-            "function `{}` already has parameter `{param_name}`",
-            target_decl.name
-        )));
-    }
-    let Some(fn_def) = ctx.resolved.decl_def(inner) else {
-        return Err(DriverError::Runtime(format!("unresolved `{func}`")));
-    };
-    let fn_name_str = ctx.interner.resolve_or_empty(*name);
-    let inner_span = ctx.arena.decl_span(inner).unwrap_or(target_decl.span);
-    let param_close = find_param_list_close(ctx.source, inner_span, fn_name_str, params)?;
-    let param_insert = if params.is_empty() {
-        format!("{param_name}: {param_type}")
+fn validate_rename_names<'a>(old: &'a str, new: &str) -> Result<&'a str, DriverError> {
+    let old_ident = if let Some((recv, meth)) = old.split_once('.') {
+        if !is_valid_zed_name(recv) || !is_valid_zed_name(meth) {
+            return Err(DriverError::Runtime(format!("invalid source name `{old}`")));
+        }
+        meth
+    } else if is_valid_zed_name(old) {
+        old
     } else {
-        format!(", {param_name}: {param_type}")
+        return Err(DriverError::Runtime(format!("invalid source name `{old}`")));
     };
-
-    let mut edits = Vec::new();
-    push_valid_edit(
-        ctx.source,
-        param_close,
-        param_close,
-        param_insert,
-        &mut edits,
-    );
-    append_call_site_defaults(ctx, fn_def, default_expr, &mut edits);
-    Ok(edits)
+    if !is_valid_zed_name(new) {
+        return Err(DriverError::Runtime(format!("invalid target name `{new}`")));
+    }
+    if old_ident == new {
+        return Err(DriverError::Runtime(format!(
+            "rename target `{new}` matches existing name"
+        )));
+    }
+    Ok(old_ident)
 }
 
-fn append_call_site_defaults(
+fn collect_def_rename_edits(
     ctx: &EditPlanCtx<'_>,
-    fn_def: DefId,
-    default_expr: &str,
+    targets: &BTreeSet<DefId>,
+    old_ident: &str,
+    new: &str,
     edits: &mut Vec<(usize, usize, String)>,
+    sites: &mut Vec<RenameSite>,
+    seen: &mut BTreeSet<(usize, usize)>,
 ) {
-    for d in ctx.decls {
-        let mut exprs = Vec::new();
-        collect_decl_exprs_iter(ctx.arena, d.decl_id, &mut exprs);
-        for eid in exprs {
-            let Some(Expr::Call { callee, args }) = ctx.arena.expr(eid) else {
-                continue;
-            };
-            let matches_call = ctx.typed.selected_call(eid) == Some(fn_def)
-                || ctx
-                    .resolved
-                    .expr_resolution(*callee)
-                    .is_some_and(|r| matches!(r, Resolution::Single(id) if *id == fn_def));
-            if !matches_call {
-                continue;
-            }
-            let Some(close_pos) = ctx
-                .arena
-                .expr_span(eid)
-                .and_then(|s| find_closing_paren(ctx.source, s))
-            else {
-                continue;
-            };
-            let arg_insert = if args.is_empty() {
-                default_expr.trim().to_owned()
-            } else {
-                format!(", {}", default_expr.trim())
-            };
-            push_valid_edit(ctx.source, close_pos, close_pos, arg_insert, edits);
+    for &def_id in targets {
+        let Some(info) = ctx.resolved.def(def_id) else {
+            continue;
+        };
+        let span = match info.kind {
+            DefKind::Method { .. } => find_method_def_ident_span(ctx.source, info.span, old_ident),
+            _ => find_ident_span_in(ctx.source, info.span, old_ident),
+        };
+        if let Some((start, end)) = span
+            && seen.insert((start, end))
+        {
+            push_valid_edit(ctx.source, start, end, new.to_owned(), edits);
+            sites.push(RenameSite {
+                start,
+                end,
+                is_def: true,
+                is_pun: false,
+            });
         }
     }
 }
 
-fn select_decl_for_edit<'a>(
+fn collect_ref_rename_edits(
+    ctx: &EditPlanCtx<'_>,
+    targets: &BTreeSet<DefId>,
+    old_ident: &str,
+    new: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+    sites: &mut Vec<RenameSite>,
+    seen: &mut BTreeSet<(usize, usize)>,
+) {
+    for (eid, res) in ctx.resolved.expr_resolutions() {
+        if !expr_ref_matches_targets(ctx, eid, res, targets) {
+            continue;
+        }
+        if let Some((start, end)) =
+            expr_ident_span_exact(ctx.source, ctx.arena, eid, ctx.interner, old_ident)
+            && seen.insert((start, end))
+        {
+            push_valid_edit(ctx.source, start, end, new.to_owned(), edits);
+            sites.push(RenameSite {
+                start,
+                end,
+                is_def: false,
+                is_pun: false,
+            });
+        }
+    }
+    collect_pun_and_struct_import_edits(ctx, targets, old_ident, new, edits, sites, seen);
+    for (tid, res) in ctx.resolved.type_resolutions() {
+        if resolution_matches_defs(res, ctx.resolved, targets)
+            && let Some(sp) = ctx.arena.type_span(tid)
+            && let Some((start, end)) = last_path_ident_span(
+                ctx.source,
+                sp.start.as_usize(),
+                sp.end.as_usize(),
+                old_ident,
+            )
+            && seen.insert((start, end))
+        {
+            push_valid_edit(ctx.source, start, end, new.to_owned(), edits);
+            sites.push(RenameSite {
+                start,
+                end,
+                is_def: false,
+                is_pun: false,
+            });
+        }
+    }
+    for (pid, res) in ctx.resolved.pat_resolutions() {
+        if resolution_matches_defs(res, ctx.resolved, targets)
+            && let Some(sp) = ctx.arena.pat_span(pid)
+            && let Some((start, end)) = last_path_ident_span(
+                ctx.source,
+                sp.start.as_usize(),
+                sp.end.as_usize(),
+                old_ident,
+            )
+            && seen.insert((start, end))
+        {
+            push_valid_edit(ctx.source, start, end, new.to_owned(), edits);
+            sites.push(RenameSite {
+                start,
+                end,
+                is_def: false,
+                is_pun: false,
+            });
+        }
+    }
+}
+
+fn expr_ref_matches_targets(
+    ctx: &EditPlanCtx<'_>,
+    eid: ExprId,
+    res: &Resolution,
+    targets: &BTreeSet<DefId>,
+) -> bool {
+    match ctx.arena.expr(eid) {
+        Some(Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. }) => {
+            if matches!(
+                ctx.resolved.expr_resolution(*receiver),
+                Some(Resolution::UnitQual(_))
+            ) {
+                resolution_matches_defs(res, ctx.resolved, targets)
+            } else {
+                matches!(
+                    ctx.selected_call_state(eid),
+                    SelectedCallState::Local(sel) if targets.contains(&sel)
+                )
+            }
+        }
+        Some(Expr::MethodCall { .. } | Expr::InfixCall { .. } | Expr::Call { .. }) => {
+            match ctx.selected_call_state(eid) {
+                SelectedCallState::Local(sel) => targets.contains(&sel),
+                SelectedCallState::External => false,
+                SelectedCallState::Unresolved => {
+                    resolution_matches_defs(res, ctx.resolved, targets)
+                }
+            }
+        }
+        _ => match ctx.selected_call_state(eid) {
+            SelectedCallState::Local(sel) => targets.contains(&sel),
+            SelectedCallState::External => false,
+            SelectedCallState::Unresolved => resolution_matches_defs(res, ctx.resolved, targets),
+        },
+    }
+}
+
+fn collect_pun_and_struct_import_edits(
+    ctx: &EditPlanCtx<'_>,
+    targets: &BTreeSet<DefId>,
+    old_ident: &str,
+    new: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+    sites: &mut Vec<RenameSite>,
+    seen: &mut BTreeSet<(usize, usize)>,
+) {
+    let renaming_type = targets.iter().any(|&id| {
+        ctx.resolved
+            .def(id)
+            .is_some_and(|info| matches!(info.kind, DefKind::Struct | DefKind::Type))
+    });
+    for d in ctx.decls {
+        let inner = unwrap_annotated(ctx.arena, d.decl_id);
+        if renaming_type
+            && let Some(Decl::Method { receiver, .. }) = ctx.arena.decl(inner)
+            && ctx.interner.resolve_or_empty(*receiver) == old_ident
+            && let Some(span) = ctx.arena.decl_span(inner)
+            && let Some(slice) = ctx.source.get(span.start.as_usize()..span.end.as_usize())
+            && let Some(dot) = slice.find('.')
+            && let Some(rel) = find_ident_offset(&slice[..dot], old_ident)
+        {
+            let start = span.start.as_usize() + rel;
+            let end = start + old_ident.len();
+            if seen.insert((start, end)) {
+                push_valid_edit(ctx.source, start, end, new.to_owned(), edits);
+                sites.push(RenameSite {
+                    start,
+                    end,
+                    is_def: false,
+                    is_pun: false,
+                });
+            }
+        }
+        if let Some(Decl::Struct { fields, .. }) = ctx.arena.decl(inner) {
+            for (idx, field) in fields.iter().enumerate() {
+                if let StructField::Import { span, .. } = field
+                    && ctx
+                        .resolved
+                        .struct_import_resolution(inner, idx)
+                        .is_some_and(|r| resolution_matches_defs(r, ctx.resolved, targets))
+                    && let Some((start, end)) = last_path_ident_span(
+                        ctx.source,
+                        span.start.as_usize(),
+                        span.end.as_usize(),
+                        old_ident,
+                    )
+                    && seen.insert((start, end))
+                {
+                    push_valid_edit(ctx.source, start, end, new.to_owned(), edits);
+                    sites.push(RenameSite {
+                        start,
+                        end,
+                        is_def: false,
+                        is_pun: false,
+                    });
+                }
+            }
+        }
+        let mut exprs = Vec::new();
+        collect_decl_exprs_iter(ctx.arena, d.decl_id, &mut exprs);
+        for eid in exprs {
+            collect_expr_pun_renames(ctx, eid, targets, new, edits, sites, seen);
+        }
+    }
+}
+
+fn collect_expr_pun_renames(
+    ctx: &EditPlanCtx<'_>,
+    eid: ExprId,
+    targets: &BTreeSet<DefId>,
+    new: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+    sites: &mut Vec<RenameSite>,
+    seen: &mut BTreeSet<(usize, usize)>,
+) {
+    match ctx.arena.expr(eid) {
+        Some(Expr::Record(fields)) => {
+            for (idx, f) in fields.iter().enumerate() {
+                if f.value.is_none()
+                    && ctx
+                        .resolved
+                        .record_field_pun_resolution(eid, idx)
+                        .is_some_and(|r| resolution_matches_defs(r, ctx.resolved, targets))
+                {
+                    push_pun_expand_edit(ctx.source, f.span, new, edits, sites, seen);
+                }
+            }
+        }
+        Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+            for (idx, a) in args.iter().enumerate() {
+                if a.value.is_none()
+                    && a.label.is_some()
+                    && ctx
+                        .resolved
+                        .call_arg_pun_resolution(eid, idx)
+                        .is_some_and(|r| resolution_matches_defs(r, ctx.resolved, targets))
+                {
+                    push_pun_expand_edit(ctx.source, a.span, new, edits, sites, seen);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_pun_expand_edit(
+    source: &str,
+    span: Span,
+    new: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+    sites: &mut Vec<RenameSite>,
+    seen: &mut BTreeSet<(usize, usize)>,
+) {
+    let Some(slice) = source.get(span.start.as_usize()..span.end.as_usize()) else {
+        return;
+    };
+    let Some(colon_rel) = slice.find(':') else {
+        return;
+    };
+    let pos = span.start.as_usize() + colon_rel + 1;
+    if seen.insert((pos, pos)) {
+        push_valid_edit(source, pos, pos, format!(" {new}"), edits);
+        sites.push(RenameSite {
+            start: pos,
+            end: pos,
+            is_def: false,
+            is_pun: true,
+        });
+    }
+}
+
+pub(crate) fn select_decl_for_edit<'a>(
     decls: &'a [DeclEntry],
     selector: &str,
 ) -> Result<&'a DeclEntry, DriverError> {
@@ -222,135 +443,27 @@ fn select_decl_for_edit<'a>(
     }
 }
 
-fn push_ident_edit(
-    source: &str,
-    span: Span,
-    old: &str,
-    new: &str,
-    edits: &mut Vec<(usize, usize, String)>,
-    seen: &mut BTreeSet<(usize, usize)>,
-) {
+pub(crate) fn find_ident_span_in(source: &str, span: Span, ident: &str) -> Option<(usize, usize)> {
     let s = span.start.0 as usize;
     let e = span.end.0 as usize;
-    if span.is_synthetic()
-        || e > source.len()
-        || s >= e
-        || !source.is_char_boundary(s)
-        || !source.is_char_boundary(e)
-    {
-        return;
+    if span.is_synthetic() || e > source.len() || s >= e {
+        return None;
     }
-    let slice = &source[s..e];
-    if let Some(rel) = find_ident_offset(slice, old) {
-        let start = s + rel;
-        let end = start + old.len();
-        if seen.insert((start, end)) {
-            push_valid_edit(source, start, end, new.to_owned(), edits);
-        }
-    }
-}
-
-fn find_param_list_close(
-    source: &str,
-    decl_span: Span,
-    fn_name: &str,
-    params: &[Param],
-) -> Result<usize, DriverError> {
-    let start = decl_span.start.0 as usize;
-    let end = (decl_span.end.0 as usize).min(source.len());
-    let Some(slice) = source.get(start..end) else {
-        return Err(DriverError::Runtime(format!(
-            "invalid span for `{fn_name}`"
-        )));
-    };
-    let search_from = if let Some(last) = params.last() {
-        (last.span.end.0 as usize).saturating_sub(start)
-    } else {
-        find_ident_offset(slice, fn_name).map_or(0, |rel| rel + fn_name.len())
-    };
-    let Some(tail) = slice.get(search_from..) else {
-        return Err(DriverError::Runtime(format!(
-            "invalid span for `{fn_name}`"
-        )));
-    };
-    match tail.find(')') {
-        Some(rel_close) => Ok(start + search_from + rel_close),
-        None => Err(DriverError::Runtime(format!("missing `)` in `{fn_name}`"))),
-    }
-}
-
-fn find_closing_paren(source: &str, span: Span) -> Option<usize> {
-    let s = span.start.0 as usize;
-    let e = (span.end.0 as usize).min(source.len());
     let slice = source.get(s..e)?;
-    let rel = slice.rfind(')')?;
-    Some(s + rel)
+    let rel = find_ident_offset(slice, ident)?;
+    Some((s + rel, s + rel + ident.len()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zed_span::{BytePos, FileId};
-    use zed_syntax::ast::DeclId;
-
-    #[test]
-    fn edit_ops_defensive_span_guards() {
-        let synthetic = DeclEntry {
-            decl_id: DeclId(0),
-            kind: "function",
-            name: "ghost".to_owned(),
-            local: false,
-            span: Span::synthetic(),
-            line_start: 1,
-            line_end: 1,
-            signature: "ghost()".to_owned(),
-            doc_first_line: None,
-            full_hash: String::new(),
-            short_handle: "#0000".to_owned(),
-            interface_fingerprint: String::new(),
-        };
-        assert!(plan_replace_decl(&[synthetic], "ghost", "ghost() -> int = 1;", 10).is_err());
-
-        let mut edits = Vec::new();
-        let mut seen = BTreeSet::new();
-        let oob = Span::new(FileId(0), BytePos(0), BytePos(999));
-        let ok = Span::new(FileId(0), BytePos(0), BytePos(5));
-        push_ident_edit(
-            "hello",
-            Span::synthetic(),
-            "hello",
-            "world",
-            &mut edits,
-            &mut seen,
-        );
-        push_ident_edit("hello", oob, "hello", "world", &mut edits, &mut seen);
-        push_ident_edit("hello", ok, "other", "world", &mut edits, &mut seen);
-        assert!(edits.is_empty());
-
-        let no_paren = Span::new(FileId(0), BytePos(0), BytePos(8));
-        let inverted = Span::new(FileId(0), BytePos(5), BytePos(2));
-        let mid_utf8 = Span::new(FileId(0), BytePos(1), BytePos(4));
-        assert!(find_param_list_close("fn broken", no_paren, "broken", &[]).is_err());
-        assert!(find_param_list_close("hi", Span::synthetic(), "hi", &[]).is_err());
-        assert!(find_param_list_close("hi", inverted, "hi", &[]).is_err());
-        assert!(find_param_list_close("é()", mid_utf8, "e", &[]).is_err());
-        let bad_param = Param {
-            name: zed_intern::SymId(0),
-            ty: None,
-            default: None,
-            positional: true,
-            span: Span::new(FileId(0), BytePos(0), BytePos(999)),
-        };
-        assert!(
-            find_param_list_close(
-                "f()",
-                Span::new(FileId(0), BytePos(0), BytePos(3)),
-                "f",
-                &[bad_param]
-            )
-            .is_err()
-        );
-        assert!(find_closing_paren("fn broken", no_paren).is_none());
-        assert!(find_closing_paren("hi", inverted).is_none());
-    }
+pub(crate) fn find_method_def_ident_span(
+    source: &str,
+    span: Span,
+    method: &str,
+) -> Option<(usize, usize)> {
+    let s = span.start.0 as usize;
+    let e = span.end.0 as usize;
+    let slice = source.get(s..e)?;
+    let dot_rel = slice.find('.')?;
+    let rel = find_ident_offset(&slice[dot_rel + 1..], method)?;
+    let start = s + dot_rel + 1 + rel;
+    Some((start, start + method.len()))
 }

@@ -20,9 +20,10 @@ use zed_stage::StageLimits;
 use zed_syntax::{ParseOutput, parse_module};
 
 use crate::diag_bridge::{resolve_errors_to_docs, syntax_errors_to_docs};
-use crate::pin_ops::{UnitPinMeta, verify_workspace_pins};
+use crate::pin_ops::verify_loaded_unit_pins;
 use crate::workspace_diags::{
-    grant_violation_to_doc, import_cycle_to_doc, missing_manifest_doc, missing_unit_file_doc,
+    check_reserved_user_decls, grant_violation_to_doc, import_cycle_to_doc, missing_manifest_doc,
+    missing_unit_file_doc,
 };
 use crate::workspace_fs::{
     compute_entry_unit_path, discover_all_zed_units, load_root_manifest, record_dependency_package,
@@ -121,7 +122,7 @@ impl LoadedWorkspace {
     }
 }
 
-struct LoaderState {
+struct LoaderState<'a> {
     package_root: Option<PathBuf>,
     sources: SourceMap,
     interner: Interner,
@@ -131,6 +132,8 @@ struct LoaderState {
     dep_roots: BTreeMap<String, PathBuf>,
     dep_manifests: BTreeMap<PathBuf, PackageManifest>,
     diagnostics: DiagBag,
+    overlays: &'a BTreeMap<PathBuf, String>,
+    allow_test_harness: bool,
 }
 
 /// Loads `entry_file` and all transitively imported units, verifying manifest
@@ -139,6 +142,15 @@ struct LoaderState {
 pub fn load_workspace_from_file(
     entry_file: &Path,
     config: &PackageConfig,
+) -> Result<LoadedWorkspace, DriverError> {
+    load_workspace_with_overlays_opts(entry_file, config, &BTreeMap::new(), false)
+}
+
+pub(crate) fn load_workspace_with_overlays_opts(
+    entry_file: &Path,
+    config: &PackageConfig,
+    overlays: &BTreeMap<PathBuf, String>,
+    allow_test_harness: bool,
 ) -> Result<LoadedWorkspace, DriverError> {
     let abs_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
     let mut st = LoaderState {
@@ -151,6 +163,8 @@ pub fn load_workspace_from_file(
         dep_roots: BTreeMap::new(),
         dep_manifests: BTreeMap::new(),
         diagnostics: DiagBag::new(),
+        overlays,
+        allow_test_harness,
     };
 
     let (manifest, manifest_file_id, manifest_source) = load_root_manifest(
@@ -164,7 +178,7 @@ pub fn load_workspace_from_file(
     let mut queue = VecDeque::from([(entry_path, false)]);
     let missing_prelude = enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
     let missing_count = missing_prelude + discover_transitive_units(&mut st, &mut queue)?;
-    let cycle_graph = populate_import_graphs(&mut st);
+    let cycle_graph = populate_import_graphs(&mut st, entry_unit);
 
     let cycles = canonical_import_cycles(&cycle_graph, &st.interner);
     for report in &cycles {
@@ -184,10 +198,16 @@ pub fn load_workspace_from_file(
     } else {
         (None, Vec::new())
     };
-
-    let pin_mismatches = run_pin_checks(&mut st, config.verify_pins)?;
+    let pin_mismatches = verify_loaded_unit_pins(
+        st.package_root.as_deref(),
+        &st.units,
+        &st.dep_roots,
+        &st.interner,
+        &mut st.sources,
+        config.verify_pins,
+        &mut st.diagnostics,
+    )?;
     st.diagnostics.sort_and_dedup();
-
     Ok(LoadedWorkspace {
         package_root: st.package_root,
         manifest,
@@ -207,7 +227,7 @@ pub fn load_workspace_from_file(
     })
 }
 
-fn populate_import_graphs(st: &mut LoaderState) -> UnitGraph {
+fn populate_import_graphs(st: &mut LoaderState<'_>, entry_unit: UnitId) -> UnitGraph {
     let mut cycle_graph = UnitGraph::new();
     for u in &st.units {
         let syms: Vec<_> = u.path.iter().map(|s| st.interner.intern(s)).collect();
@@ -218,44 +238,20 @@ fn populate_import_graphs(st: &mut LoaderState) -> UnitGraph {
         for spec in extract_all_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
             cycle_graph.add_import(cid, spec);
         }
+        check_reserved_user_decls(
+            &u.parsed.arena,
+            &u.parsed.top_decls,
+            &st.interner,
+            st.allow_test_harness && u.id == entry_unit,
+            &mut st.diagnostics,
+        );
     }
     cycle_graph
 }
 
-fn run_pin_checks(
-    st: &mut LoaderState,
-    verify_pins: bool,
-) -> Result<Vec<PinMismatch>, DriverError> {
-    let pin_metas: Vec<UnitPinMeta<'_>> = st
-        .units
-        .iter()
-        .map(|u| UnitPinMeta {
-            dotted: &u.dotted,
-            file_id: u.file_id,
-            source: &u.source,
-            arena: &u.parsed.arena,
-            top_decls: &u.parsed.top_decls,
-            export_address: u.export_address,
-            is_prelude: u.is_prelude,
-        })
-        .collect();
-    let (pin_mismatches, pin_diags) = verify_workspace_pins(
-        st.package_root.as_deref(),
-        &pin_metas,
-        &st.dep_roots,
-        &st.interner,
-        &mut st.sources,
-        verify_pins,
-    )?;
-    for doc in pin_diags {
-        st.diagnostics.push(doc);
-    }
-    Ok(pin_mismatches)
-}
-
 fn enqueue_manifest_prelude(
     manifest: Option<&PackageManifest>,
-    st: &mut LoaderState,
+    st: &mut LoaderState<'_>,
     queue: &mut VecDeque<(Vec<String>, bool)>,
 ) -> Result<usize, DriverError> {
     let Some(root) = st.package_root.clone() else {
@@ -287,7 +283,7 @@ fn enqueue_manifest_prelude(
 }
 
 fn discover_transitive_units(
-    st: &mut LoaderState,
+    st: &mut LoaderState<'_>,
     queue: &mut VecDeque<(Vec<String>, bool)>,
 ) -> Result<usize, DriverError> {
     let mut available_cache: Option<Vec<String>> = None;
@@ -341,7 +337,7 @@ fn discover_transitive_units(
 
 fn select_workspace_prelude(
     manifest: Option<&PackageManifest>,
-    st: &mut LoaderState,
+    st: &mut LoaderState<'_>,
 ) -> (PreludeConfig, Vec<UnitId>) {
     let manifest_prelude_uid = manifest
         .and_then(|m| m.prelude.as_ref())
@@ -361,7 +357,7 @@ fn resolve_and_check_grants(
     manifest_source: Option<&str>,
     grant_policy: GrantPolicy,
     cycle_graph: &UnitGraph,
-    st: &mut LoaderState,
+    st: &mut LoaderState<'_>,
 ) -> (Option<ResolvedWorkspace>, Vec<UnitId>) {
     let (prelude, prelude_units) = select_workspace_prelude(manifest, st);
     let inputs: Vec<WorkspaceUnitInput<'_>> = st
@@ -434,9 +430,17 @@ fn register_and_load_unit(
     segs: &[String],
     disk_path: &Path,
     is_prelude: bool,
-    st: &mut LoaderState,
+    st: &mut LoaderState<'_>,
 ) -> Result<UnitId, DriverError> {
-    let source = fs::read_to_string(disk_path).map_err(io_err)?;
+    let canon = fs::canonicalize(disk_path).unwrap_or_else(|_| disk_path.to_path_buf());
+    let source = match st
+        .overlays
+        .get(&canon)
+        .or_else(|| st.overlays.get(disk_path))
+    {
+        Some(text) => text.clone(),
+        None => fs::read_to_string(disk_path).map_err(io_err)?,
+    };
     let file_id = st
         .sources
         .add_file_raw(disk_path.display().to_string(), &source)

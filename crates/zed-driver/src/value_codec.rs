@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use zed_codegen::{rt_arith, rt_cmp, rt_shims};
+use zed_codegen::{rt_arith, rt_atoms, rt_cmp};
 use zed_intern::{Interner, SymId};
 use zed_kernel::{IntRange, Value};
 use zed_num::{CanonF64, Int};
@@ -36,21 +36,26 @@ pub fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, DriverEr
 }
 
 fn atom_to_word(ctx: &mut RtContext, name: SymId, payload: &[Value]) -> Result<Word, DriverError> {
-    match payload {
-        [] => Ok(Word::atom(name.0)),
-        [single] => {
-            let pw = kernel_to_word(ctx, single)?;
-            let out = ctx.heap.alloc_atom_payload(name.0, pw);
-            let _ = ctx.heap.dec_rc(pw);
-            out.map_err(rt_err)
-        }
-        many => {
-            let tup = seq_to_tuple_word(ctx, many)?;
-            let out = ctx.heap.alloc_atom_payload(name.0, tup);
-            let _ = ctx.heap.dec_rc(tup);
-            out.map_err(rt_err)
+    if payload.is_empty() {
+        return Ok(Word::atom(name.0));
+    }
+    let mut items = Vec::with_capacity(payload.len());
+    for v in payload {
+        match kernel_to_word(ctx, v) {
+            Ok(w) => items.push(w),
+            Err(err) => {
+                for prev in items {
+                    let _ = ctx.heap.dec_rc(prev);
+                }
+                return Err(err);
+            }
         }
     }
+    let out = rt_atoms::encode_atom_payload(ctx, name.0, &items);
+    for w in items {
+        let _ = ctx.heap.dec_rc(w);
+    }
+    out.map_err(rt_err)
 }
 
 fn seq_to_tuple_word(ctx: &mut RtContext, xs: &[Value]) -> Result<Word, DriverError> {
@@ -167,14 +172,14 @@ pub fn word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, DriverError>
     if let Some(r) = rt_arith::word_to_rat(ctx, word) {
         return Ok(Value::Rat(r));
     }
-    if let Some(id) = word.as_atom() {
-        return Ok(Value::atom(SymId(id)));
-    }
-    if let Some(id) = rt_shims::user_atom_id_of(ctx, word) {
-        let (_, pay) = ctx.heap.atom_payload_parts(word).map_err(rt_err)?;
+    if let Some((id, payloads)) = rt_atoms::decode_atom_payload(ctx, word) {
+        let mut decoded = Vec::with_capacity(payloads.len());
+        for pw in payloads {
+            decoded.push(word_to_kernel(ctx, pw)?);
+        }
         return Ok(Value::Atom {
             name: SymId(id),
-            payload: vec![word_to_kernel(ctx, pay)?],
+            payload: decoded,
         });
     }
     heap_word_to_kernel(ctx, word)
@@ -199,6 +204,12 @@ fn heap_word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, DriverError
         ObjTag::PSet => decode_pset(ctx, &ctx.heap.pset_to_vec(word).map_err(rt_err)?),
         ObjTag::Range => {
             let b = ctx.heap.range_body(word).map_err(rt_err)?;
+            if b.step != 1 {
+                return Err(DriverError::Runtime(format!(
+                    "cannot decode stepped runtime range (step={}) into unit-step kernel IntRange",
+                    b.step
+                )));
+            }
             let start = Int::from(b.start);
             let rng = if (b.flags & RANGE_FLAG_OPEN) != 0 {
                 IntRange::open(start)
@@ -294,13 +305,11 @@ fn write_word_surface(ctx: &RtContext, word: Word, interner: &Interner, out: &mu
 }
 
 fn write_heap_surface(ctx: &RtContext, word: Word, interner: &Interner, out: &mut String) {
-    if let Some(id) = rt_shims::user_atom_id_of(ctx, word)
-        && let Ok((_, pay)) = ctx.heap.atom_payload_parts(word)
-    {
+    if let Some((id, payloads)) = rt_atoms::decode_atom_payload(ctx, word) {
         write_atom_name(interner, id, out);
-        out.push('(');
-        write_word_surface(ctx, pay, interner, out);
-        out.push(')');
+        if !payloads.is_empty() {
+            write_seq_surface(ctx, &payloads, '(', ')', interner, out);
+        }
         return;
     }
     if ctx
@@ -362,6 +371,9 @@ fn write_heap_surface(ctx: &RtContext, word: Word, interner: &Interner, out: &mu
             let _ = write!(out, "{}..={}", b.start, b.end);
         } else {
             let _ = write!(out, "{}..<{}", b.start, b.end);
+        }
+        if b.step != 1 {
+            let _ = write!(out, " by {}", b.step);
         }
         return;
     }

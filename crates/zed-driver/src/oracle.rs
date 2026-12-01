@@ -7,23 +7,28 @@
 //! `< 1 MB`, and zero compiler/kernel symbols in AOT artifacts.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_codegen::{
-    AotConfig, AotOutputMode, AtomTable, COMPILER_SYMBOL_DENYLIST, LinkConfig, OptLevel,
-    check_standalone_elf, emit_module_object, link_executable,
-};
-use zed_intern::Interner;
-use zed_rt::{DEFAULT_STACK_LIMIT, MemoryPortHost, PortCaps, ReplayLog, RtContext};
-use zed_zir::{ModuleRcPlan, ZirModule};
+use zed_codegen::{AotOutputMode, OptLevel};
+use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, RtContext};
+use zed_types::{TypeArena, TypeId, TypeNode};
 
+#[cfg(test)]
+use crate::agent_elf::verify_standalone_aot_hygiene;
+#[cfg(test)]
+use crate::oracle_port::verify_port_replay_outputs;
+pub use crate::oracle_port::{PortReplayReport, verify_port_replay_parity};
 use crate::pipeline::{
-    BuildConfig, CompileConfig, RunConfig, compile_source, emit_aot_object, link_aot_object,
-    replay_zir, run_jit, run_jit_opt_kernel, run_zir_recorded,
+    BuildConfig, CompileConfig, CompiledUnit, RunConfig, compile_source, emit_aot_object,
+    link_aot_object, run_jit, run_jit_opt_kernel,
 };
-use crate::value_codec::{format_word_canonical, kernel_to_word, values_bit_identical};
+#[cfg(test)]
+use crate::value_codec::kernel_to_word;
+use crate::value_codec::{format_word_canonical, values_bit_identical};
+use crate::value_codec_typed::kernel_to_word_typed;
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
 /// Maximum permitted byte size for stripped standalone AOT executables (`1 MB`).
@@ -31,21 +36,55 @@ pub const MAX_STANDALONE_AOT_BYTES: u64 = 1_000_000;
 
 static ORACLE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard {
+    pub(crate) dir: PathBuf,
+    pub(crate) safe_tag: String,
+}
 
 impl TempDirGuard {
-    fn new(tag: &str) -> Result<Self, DriverError> {
-        let seq = ORACLE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("zed-oracle-{tag}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(io_err)?;
-        Ok(Self(dir))
+    pub(crate) fn new(tag: &str) -> Result<Self, DriverError> {
+        if tag.contains('\0') {
+            return Err(DriverError::Io("invalid NUL byte in oracle tag".to_owned()));
+        }
+        let safe_tag = sanitize_tag(tag);
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = ORACLE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("zed-oracle-{safe_tag}-{pid}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir, safe_tag }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(io_err(err)),
+            }
+        }
+        Err(DriverError::Io(format!(
+            "could not allocate unique temp dir for `{safe_tag}`"
+        )))
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sanitize_tag(tag: &str) -> String {
+    let cleaned: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unit".to_owned()
+    } else {
+        cleaned
     }
 }
 
@@ -142,6 +181,18 @@ fn verify_unit(
         None
     };
     let native = run_native_tiers(tag, &unit, config, check_kernel)?;
+    let (kernel_canonical, exact_wire_tags) = match &kernel_val {
+        Some(k) => {
+            let main_ret = extract_main_return_type(&unit);
+            format_kernel_canonical_typed(
+                k,
+                main_ret,
+                &unit.staged.typed.arena,
+                config.stack_limit,
+            )?
+        }
+        None => (native.post_pe.clone(), false),
+    };
     verify_oracle_invariants(
         max_check,
         kernel_val.as_ref(),
@@ -150,14 +201,17 @@ fn verify_unit(
         &native.post_pe,
         &native.aot,
     )?;
+    if check_kernel && exact_wire_tags {
+        assert_parity(
+            "kernel vs JIT canonical",
+            &kernel_canonical,
+            &native.post_pe,
+        )?;
+    }
 
     let (folded_values, pruned_branches) = unit
         .residual()
         .map_or((0, 0), |r| (r.folded_values, r.pruned_branches));
-    let kernel_canonical = match &kernel_val {
-        Some(k) => format_kernel_canonical(k, config.stack_limit)?,
-        None => native.post_pe.clone(),
-    };
     Ok(OracleReport {
         kernel_canonical,
         jit_pre_pe_canonical: native.pre_pe,
@@ -191,6 +245,20 @@ fn eval_kernel_value(
     Ok(k_val)
 }
 
+pub(crate) fn extract_main_return_type(unit: &CompiledUnit) -> Option<TypeId> {
+    let main_sym = unit.interner.get("main")?;
+    for (def_id, info) in unit.staged.resolved.defs.iter_enumerated() {
+        if info.is_top && info.name == main_sym {
+            let fn_ty = unit.staged.typed.def_type(def_id)?;
+            if let Some(TypeNode::Fn { ret, .. }) = unit.staged.typed.arena.get(fn_ty) {
+                return Some(*ret);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn format_kernel_canonical(
     k_val: &zed_kernel::Value,
     stack_limit: u32,
@@ -201,6 +269,20 @@ fn format_kernel_canonical(
     k_rt.heap.dec_rc(k_word).map_err(rt_err)?;
     let _ = check_zero_leaks(&k_rt)?;
     Ok(k_canon)
+}
+
+fn format_kernel_canonical_typed(
+    k_val: &zed_kernel::Value,
+    ret_ty: Option<TypeId>,
+    type_arena: &TypeArena,
+    stack_limit: u32,
+) -> Result<(String, bool), DriverError> {
+    let mut k_rt = RtContext::new(stack_limit);
+    let (k_word, exact) = kernel_to_word_typed(&mut k_rt, k_val, ret_ty, type_arena)?;
+    let k_canon = format_word_canonical(&k_rt, k_word);
+    k_rt.heap.dec_rc(k_word).map_err(rt_err)?;
+    let _ = check_zero_leaks(&k_rt)?;
+    Ok((k_canon, exact))
 }
 
 fn run_native_tiers(
@@ -224,7 +306,7 @@ fn run_native_tiers(
     let (post_out, post_kernel) = run_jit_opt_kernel(unit, &post_cfg, None, decode_kernel)?;
 
     let tmp = TempDirGuard::new(tag)?;
-    let exe_path = tmp.0.join(tag);
+    let exe_path = tmp.dir.join(&tmp.safe_tag);
     let build_cfg = BuildConfig {
         strip: config.strip_aot,
         opt_level: config.opt_level,
@@ -236,7 +318,6 @@ fn run_native_tiers(
     };
     let obj = emit_aot_object(unit, &build_cfg)?;
     let build = link_aot_object(&obj, &build_cfg)?;
-    verify_aot_artifacts(&obj.bytes, &build.binary.path, config.strip_aot)?;
     let aot = exec_aot_stdout(&build.binary.path)?;
     Ok(NativeTierResults {
         pre_pe: pre_out.canonical,
@@ -247,16 +328,13 @@ fn run_native_tiers(
     })
 }
 
+#[cfg(test)]
 fn verify_aot_artifacts(
     obj_bytes: &[u8],
     linked_path: &std::path::Path,
     strip_aot: bool,
 ) -> Result<(), DriverError> {
-    check_standalone_elf(obj_bytes, COMPILER_SYMBOL_DENYLIST, None)?;
-    let linked_bytes = fs::read(linked_path).map_err(io_err)?;
-    let max_bytes = strip_aot.then_some(MAX_STANDALONE_AOT_BYTES);
-    check_standalone_elf(&linked_bytes, COMPILER_SYMBOL_DENYLIST, max_bytes)?;
-    Ok(())
+    verify_standalone_aot_hygiene(obj_bytes, linked_path, strip_aot)
 }
 
 fn exec_aot_stdout(path: &std::path::Path) -> Result<String, DriverError> {
@@ -264,12 +342,12 @@ fn exec_aot_stdout(path: &std::path::Path) -> Result<String, DriverError> {
     decode_utf8_trimmed(raw.stdout)
 }
 
-fn decode_utf8_trimmed(bytes: Vec<u8>) -> Result<String, DriverError> {
+pub(crate) fn decode_utf8_trimmed(bytes: Vec<u8>) -> Result<String, DriverError> {
     let s = String::from_utf8(bytes).map_err(io_err)?;
     Ok(s.trim_end_matches('\n').to_owned())
 }
 
-fn exec_aot_raw(path: &std::path::Path) -> Result<std::process::Output, DriverError> {
+pub(crate) fn exec_aot_raw(path: &std::path::Path) -> Result<std::process::Output, DriverError> {
     let run = Command::new(path).output().map_err(io_err)?;
     if run.status.code() != Some(0) {
         return Err(DriverError::Runtime(format!(
@@ -281,7 +359,7 @@ fn exec_aot_raw(path: &std::path::Path) -> Result<std::process::Output, DriverEr
     Ok(run)
 }
 
-fn verify_oracle_invariants(
+pub(crate) fn verify_oracle_invariants(
     max_check: u32,
     kernel: Option<&zed_kernel::Value>,
     jit_kernel: Option<&zed_kernel::Value>,
@@ -292,14 +370,24 @@ fn verify_oracle_invariants(
     assert_zero_dup_checks(max_check)?;
     assert_parity("pre-PE vs post-PE JIT", pre_pe, post_pe)?;
     assert_parity("AOT vs JIT", post_pe, aot)?;
-    if let (Some(k_val), Some(j_val)) = (kernel, jit_kernel)
-        && !values_bit_identical(k_val, j_val)
-    {
-        return Err(DriverError::OracleMismatch {
-            stage: "JIT vs kernel",
-            expected: format!("{k_val:?}"),
-            actual: format!("{j_val:?}"),
-        });
+    match (kernel, jit_kernel) {
+        (Some(k_val), Some(j_val)) => {
+            if !values_bit_identical(k_val, j_val) {
+                return Err(DriverError::OracleMismatch {
+                    stage: "JIT vs kernel",
+                    expected: format!("{k_val:?}"),
+                    actual: format!("{j_val:?}"),
+                });
+            }
+        }
+        (None, None) => {}
+        (k_opt, j_opt) => {
+            return Err(DriverError::OracleMismatch {
+                stage: "JIT vs kernel presence",
+                expected: format!("{k_opt:?}"),
+                actual: format!("{j_opt:?}"),
+            });
+        }
     }
     Ok(())
 }
@@ -315,7 +403,11 @@ fn assert_zero_dup_checks(max_check: u32) -> Result<(), DriverError> {
     Ok(())
 }
 
-fn assert_parity(stage: &'static str, expected: &str, actual: &str) -> Result<(), DriverError> {
+pub(crate) fn assert_parity(
+    stage: &'static str,
+    expected: &str,
+    actual: &str,
+) -> Result<(), DriverError> {
     if expected != actual {
         return Err(DriverError::OracleMismatch {
             stage,
@@ -324,106 +416,6 @@ fn assert_parity(stage: &'static str, expected: &str, actual: &str) -> Result<()
         });
     }
     Ok(())
-}
-
-fn verify_port_replay_outputs(
-    rec_canon: &str,
-    replay_canon: &str,
-    expected_out: &[u8],
-    actual_out: &[u8],
-    expected_err: &[u8],
-    actual_err: &[u8],
-) -> Result<(), DriverError> {
-    assert_parity("recorded vs replayed result", rec_canon, replay_canon)?;
-    assert_bytes_parity("port-stdout", expected_out, actual_out)?;
-    assert_bytes_parity("port-stderr", expected_err, actual_err)
-}
-
-fn assert_bytes_parity(
-    stage: &'static str,
-    expected: &[u8],
-    actual: &[u8],
-) -> Result<(), DriverError> {
-    if expected != actual {
-        return Err(DriverError::OracleMismatch {
-            stage,
-            expected: String::from_utf8_lossy(expected).into_owned(),
-            actual: String::from_utf8_lossy(actual).into_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Verified parity report for port execution, `ZEDRLOG2` replay (decodes legacy
-/// `ZEDRLOG1`), and AOT output.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PortReplayReport {
-    /// Recorded `ZEDRLOG2` binary byte length (decodes legacy `ZEDRLOG1`).
-    pub encoded_log_bytes: usize,
-    /// Number of recorded and verified port events.
-    pub events_verified: usize,
-    /// Verified `stdout` produced identically across JIT, Replay, and AOT.
-    pub stdout: Vec<u8>,
-    /// Verified `stderr` produced identically across JIT, Replay, and AOT.
-    pub stderr: Vec<u8>,
-    /// Linked AOT executable byte size.
-    pub aot_size_bytes: u64,
-}
-
-/// Proves port-execution parity across `JIT + RecordingHost -> ZEDRLOG2 ->
-/// JIT + ReplayHost == standalone AOT ELF` on a verified [`ZirModule`].
-pub fn verify_port_replay_parity(
-    tag: &str,
-    module: &ZirModule,
-    rc_plan: &ModuleRcPlan,
-    atoms: AtomTable,
-    interner: &Interner,
-    caps: PortCaps,
-) -> Result<PortReplayReport, DriverError> {
-    let run_cfg = RunConfig {
-        port_caps: caps.clone(),
-        opt_level: OptLevel::Speed,
-        ..RunConfig::default()
-    };
-    let host = MemoryPortHost::new(caps.clone()).with_clock(1_000, 42_000, 500);
-    let (rec_out, log) = run_zir_recorded(module, rc_plan, atoms, interner, &run_cfg, host)?;
-
-    let encoded = log.encode();
-    let decoded = ReplayLog::decode(&encoded)?;
-    let replay_out = replay_zir(module, rc_plan, atoms, interner, decoded, &run_cfg)?;
-
-    let tmp = TempDirGuard::new(tag)?;
-    let exe_path = tmp.0.join(tag);
-    let obj = emit_module_object(
-        module,
-        rc_plan,
-        None,
-        Some(interner),
-        &AotConfig {
-            atoms,
-            port_caps: caps,
-            output_mode: AotOutputMode::Silent,
-            ..AotConfig::default()
-        },
-    )?;
-    let linked = link_executable(&obj, &LinkConfig::new(&exe_path))?;
-    let aot = exec_aot_raw(&linked.path)?;
-    verify_port_replay_outputs(
-        &rec_out.canonical,
-        &replay_out.run.canonical,
-        &replay_out.stdout,
-        &aot.stdout,
-        &replay_out.stderr,
-        &aot.stderr,
-    )?;
-
-    Ok(PortReplayReport {
-        encoded_log_bytes: encoded.len(),
-        events_verified: replay_out.events_verified,
-        stdout: replay_out.stdout,
-        stderr: replay_out.stderr,
-        aot_size_bytes: linked.size_bytes,
-    })
 }
 
 #[cfg(test)]
@@ -480,10 +472,10 @@ mod tests {
 
         let obj = emit_aot_object(&ok_u, &BuildConfig::new("/tmp/unused_aot")).unwrap();
         let tmp = TempDirGuard::new("elf_check").unwrap();
-        let bogus = tmp.0.join("bogus.bin");
+        let bogus = tmp.dir.join("bogus.bin");
         fs::write(&bogus, b"not-an-elf").unwrap();
         assert!(verify_aot_artifacts(b"not-an-elf", &bogus, true).is_err());
-        assert!(verify_aot_artifacts(&obj.bytes, &tmp.0.join("missing"), true).is_err());
+        assert!(verify_aot_artifacts(&obj.bytes, &tmp.dir.join("missing"), true).is_err());
         assert!(verify_aot_artifacts(&obj.bytes, &bogus, true).is_err());
         assert!(TempDirGuard::new("bad\0tag").is_err());
     }

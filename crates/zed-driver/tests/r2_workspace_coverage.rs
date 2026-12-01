@@ -111,12 +111,12 @@ main() -> Boxed(int) = {
     let linked = link_workspace_to_source(&ws);
     assert!(linked.contains("struct __zed_u"));
     assert!(linked.contains("type __zed_u"));
-    assert!(linked.contains("__zed_u2_Pair(a: x, b: y)"));
-    assert!(linked.contains("__zed_u2_Boxed(int)"));
-    assert!(linked.contains("__zed_u2_over(1)"));
-    assert!(linked.contains("__zed_u2_over(2, 3)"));
-    assert!(linked.contains("__zed_u2_calc(1)"));
-    assert!(linked.contains("__zed_u2_OFFSET"));
+    assert!(linked.contains("__zed_u2_pub_Pair(a: x, b: y)"));
+    assert!(linked.contains("__zed_u2_pub_Boxed(int)"));
+    assert!(linked.contains("__zed_u2_pub_over(1)"));
+    assert!(linked.contains("__zed_u2_pub_over(2, 3)"));
+    assert!(linked.contains("__zed_u2_pub_calc(1)"));
+    assert!(linked.contains("__zed_u2_pub_OFFSET"));
 
     // 2b. Executable multi-unit workspace with type alias, local helpers, signature,
     //     overloaded functions, qualified fields & calls, and selective imports.

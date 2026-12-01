@@ -2,16 +2,22 @@
 //! declaration outline, resolved symbols, exported types, and BLAKE3 interface
 //! fingerprints in one compiler invocation without a background LSP daemon.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 use zed_resolve::{DefKind, Visibility};
 
-use crate::DriverError;
 use crate::agent_handles::{DeclEntry, extract_decl_entries, module_interface_fingerprint};
 use crate::agent_json::{JsonWriter, hash_source_hex};
 use crate::diag_bridge::DiagFormat;
 use crate::pipeline::{CompileConfig, compile_source};
 use crate::prelude::embedded_prelude_hash;
+use crate::unit_link::compile_workspace_file_mapped;
+use crate::workspace_fs::{discover_package_root, source_has_imports};
+use crate::workspace_loader::PackageConfig;
+use crate::{DriverError, io_err};
 
 /// One top-level declaration entry enriched with its checked semantic type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +72,115 @@ pub struct DevSnapshot {
     pub outline: Vec<DevDeclSummary>,
     /// Resolved user symbols in canonical source order.
     pub symbols: Vec<DevSymbol>,
+}
+
+/// Runs a single stateless check pass over `path`, automatically using
+/// multi-unit workspace compilation when `path` belongs to a `zed.manifest`
+/// package or contains `import` declarations.
+pub fn dev_snapshot_file(path: &Path) -> Result<DevSnapshot, DriverError> {
+    let source = fs::read_to_string(path).map_err(io_err)?;
+    let label = path.display().to_string();
+    if discover_package_root(path).is_none() && !source_has_imports(&source) {
+        return dev_snapshot_source(&label, &source);
+    }
+    let (ws, span_map) = compile_workspace_file_mapped(path, PackageConfig::default())?;
+    let Some(loaded) = ws.workspace.as_ref() else {
+        return dev_snapshot_source(&label, &source);
+    };
+    let entry_u = &loaded.units[loaded.entry_unit.index()];
+    let Some(entry_sf) = loaded.sources.get(entry_u.file_id) else {
+        return Err(DriverError::Runtime("missing entry source file".to_owned()));
+    };
+    let decls = extract_decl_entries(
+        &entry_u.parsed.arena,
+        &entry_u.parsed.top_decls,
+        &loaded.interner,
+        entry_sf,
+        entry_u.source.len(),
+    );
+    let interface_fingerprint = module_interface_fingerprint(&decls);
+
+    let (prelude_used, max_check_executions, decl_types, symbols) =
+        if let (Some(unit), Some(map)) = (ws.compiled.as_ref(), span_map.as_ref()) {
+            collect_ws_dev_symbols(unit, map, entry_u.file_id, entry_sf)
+        } else {
+            (false, 0, BTreeMap::new(), Vec::new())
+        };
+
+    let outline = decls
+        .into_iter()
+        .map(|decl| {
+            let inferred_type = decl_types
+                .range((decl.span.start.0, 0)..=(decl.span.end.0, u32::MAX))
+                .find(|&(&(_, e), _)| e <= decl.span.end.0)
+                .map(|(_, ty)| ty.clone());
+            DevDeclSummary {
+                decl,
+                inferred_type,
+            }
+        })
+        .collect();
+
+    Ok(DevSnapshot {
+        file: label,
+        unit_hash: hash_source_hex(&source),
+        interface_fingerprint,
+        prelude_hash: embedded_prelude_hash().to_hex(),
+        prelude_used,
+        max_check_executions,
+        error_count: ws.diagnostics.error_count(),
+        warning_count: ws.diagnostics.warning_count(),
+        diagnostics_plain: ws.render_diagnostics(DiagFormat::Plain),
+        diagnostics_json: ws.render_diagnostics(DiagFormat::Json),
+        outline,
+        symbols,
+    })
+}
+
+type WsDevSymbols = (bool, u32, BTreeMap<(u32, u32), String>, Vec<DevSymbol>);
+
+fn collect_ws_dev_symbols(
+    unit: &crate::pipeline::CompiledUnit,
+    map: &crate::unit_link_map::LinkedSpanMap,
+    entry_fid: zed_span::FileId,
+    entry_sf: &zed_span::SourceFile,
+) -> WsDevSymbols {
+    let mut decl_types = BTreeMap::new();
+    let mut symbols = Vec::new();
+    let resolved = &unit.staged.resolved;
+    let typed = &unit.staged.typed;
+    for (def_id, info) in resolved.defs.iter_enumerated() {
+        let sp = map.map_linked_span(info.span);
+        if sp.file != entry_fid || sp.is_synthetic() {
+            continue;
+        }
+        let inferred_type = typed.def_type(def_id).map(|ty| {
+            crate::unit_link_map::demangle_linker_text(&typed.arena.format_type(ty, &unit.interner))
+        });
+        if info.is_top
+            && let Some(ref ty_str) = inferred_type
+        {
+            decl_types.insert((sp.start.0, sp.end.0), ty_str.clone());
+        }
+        let lc = entry_sf.line_col(sp.start);
+        symbols.push(DevSymbol {
+            name: crate::unit_link_map::demangle_linker_text(
+                unit.interner.resolve_or_empty(info.name),
+            ),
+            kind: def_kind_str(info.kind),
+            exported: info.visibility == Visibility::Public && info.is_top,
+            inferred_type,
+            line: lc.line as usize,
+            col: lc.col as usize,
+        });
+    }
+    symbols.sort_by(|a, b| (a.line, a.col, a.name.as_str()).cmp(&(b.line, b.col, b.name.as_str())));
+    (
+        unit.prelude_used,
+        unit.metrics().max_check_executions,
+        decl_types,
+        symbols,
+    )
 }
 
 /// Runs a single stateless interleaved `Check <-> PE` pass over `source` and

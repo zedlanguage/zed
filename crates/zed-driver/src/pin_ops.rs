@@ -438,6 +438,41 @@ fn is_under_tampered_dep(unit_key: &str, tampered_deps: &BTreeSet<String>) -> bo
     false
 }
 
+pub(crate) fn verify_loaded_unit_pins(
+    package_root: Option<&Path>,
+    units: &[crate::workspace_loader::LoadedUnit],
+    dep_roots: &BTreeMap<String, PathBuf>,
+    interner: &Interner,
+    sources: &mut SourceMap,
+    verify_pins: bool,
+    diagnostics: &mut zed_diag::DiagBag,
+) -> Result<Vec<PinMismatch>, DriverError> {
+    let pin_metas: Vec<UnitPinMeta<'_>> = units
+        .iter()
+        .map(|u| UnitPinMeta {
+            dotted: &u.dotted,
+            file_id: u.file_id,
+            source: &u.source,
+            arena: &u.parsed.arena,
+            top_decls: &u.parsed.top_decls,
+            export_address: u.export_address,
+            is_prelude: u.is_prelude,
+        })
+        .collect();
+    let (pin_mismatches, pin_diags) = verify_workspace_pins(
+        package_root,
+        &pin_metas,
+        dep_roots,
+        interner,
+        sources,
+        verify_pins,
+    )?;
+    for doc in pin_diags {
+        diagnostics.push(doc);
+    }
+    Ok(pin_mismatches)
+}
+
 #[cfg(test)]
 #[path = "pin_ops_tests.rs"]
 mod tests;

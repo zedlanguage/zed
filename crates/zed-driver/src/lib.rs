@@ -11,6 +11,11 @@ mod agent_ast_walk;
 pub mod agent_dev;
 pub mod agent_edit;
 mod agent_edit_ops;
+mod agent_edit_param;
+mod agent_edit_sel;
+mod agent_edit_sib;
+mod agent_edit_verify;
+mod agent_edit_ws;
 pub mod agent_elf;
 pub mod agent_explain;
 pub mod agent_handles;
@@ -18,12 +23,14 @@ pub mod agent_json;
 pub mod agent_mem;
 pub mod agent_query;
 mod agent_query_render;
+mod agent_query_ws;
 pub mod agent_size;
 mod agent_size_chains;
 pub mod agent_targets;
 pub mod agent_view;
 pub mod diag_bridge;
 pub mod oracle;
+mod oracle_port;
 pub mod pin_ops;
 pub mod pin_workflow;
 pub mod pipeline;
@@ -33,8 +40,11 @@ mod replay_host;
 pub mod skills;
 pub mod test_runner;
 pub mod unit_link;
+mod unit_link_map;
+mod unit_link_shims;
 mod unit_link_ufcs;
 pub mod value_codec;
+mod value_codec_typed;
 pub mod workspace_diags;
 mod workspace_fs;
 pub mod workspace_loader;
@@ -54,7 +64,8 @@ use zed_verify::{Grade, VerifyError, verify_hash_chain};
 use zed_zir::ZirGraph;
 
 pub use agent_dev::{
-    DevDeclSummary, DevSnapshot, DevSymbol, dev_snapshot_source, render_dev_snapshot,
+    DevDeclSummary, DevSnapshot, DevSymbol, dev_snapshot_file, dev_snapshot_source,
+    render_dev_snapshot,
 };
 pub use agent_edit::{
     EditOp, EditOptions, EditOutput, edit_file, edit_source, parse_param_spec, render_edit,
@@ -70,10 +81,10 @@ pub use agent_handles::{
 };
 pub use agent_json::{JsonWriter, hash_source, hash_source_hex};
 pub use agent_mem::{
-    AliasCounts, FuncMemSummary, MemReport, RcOpCounts, ReprCounts, mem_report_source,
-    project_module_rc_plan, render_mem_report,
+    AliasCounts, FuncMemSummary, MemReport, RcOpCounts, ReprCounts, mem_report_file,
+    mem_report_source, project_module_rc_plan, render_mem_report,
 };
-pub use agent_query::{QueryHit, QueryMode, QueryOutput, query_source, render_query};
+pub use agent_query::{QueryHit, QueryMode, QueryOutput, query_file, query_source, render_query};
 pub use agent_size::{
     SizeItem, SizeReport, render_size_report, size_elf_bytes, size_path, size_source,
 };
@@ -110,7 +121,7 @@ pub use skills::{
     ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
     extract_doc_fences, find_skill_topic, get_skill_topic, render_skill_slice, render_skills_list,
 };
-pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_source};
+pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_file, run_tests_source};
 pub use unit_link::{
     CompiledWorkspace, build_workspace_aot, compile_workspace_file, link_workspace_to_source,
     run_workspace_jit,
@@ -123,6 +134,7 @@ pub use workspace_diags::{
     grant_violation_to_doc, import_cycle_to_doc, manifest_error_to_doc, missing_manifest_doc,
     missing_unit_file_doc, pin_mismatch_to_doc, pin_parse_error_to_doc,
 };
+pub use workspace_fs::atomic_write_file;
 pub use workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,
     resolve_unit_file, unit_path_from_file,
@@ -334,3 +346,23 @@ mod tests {
         assert!(matches!(io_err("i"), DriverError::Io(_)));
     }
 }
+
+#[cfg(test)]
+#[path = "coverage_unit_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "coverage_ext_tests.rs"]
+mod cov_tests_ext;
+
+#[cfg(test)]
+#[path = "coverage_final_tests.rs"]
+mod cov_tests_final;
+
+#[cfg(test)]
+#[path = "coverage_final2_tests.rs"]
+mod cov_tests_final2;
+
+#[cfg(test)]
+#[path = "coverage_final3_tests.rs"]
+mod cov_tests_final3;

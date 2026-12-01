@@ -17,10 +17,11 @@ mod inspect_commands;
 mod pkg_commands;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use zed_driver::{AotOutputMode, DEFAULT_STACK_LIMIT, DiagFormat, OptLevel};
+use zed_driver::{AotOutputMode, DEFAULT_STACK_LIMIT, DiagFormat, JsonWriter, OptLevel};
 
 use crate::agent_commands::{
     DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs, cmd_dev, cmd_edit, cmd_query, cmd_skills,
@@ -319,11 +320,61 @@ fn execute_pkg_command(command: Command) -> Result<String> {
     }
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let out = execute(cli.command)?;
-    if !out.is_empty() {
-        println!("{out}");
+pub(crate) fn command_wants_json(command: &Command) -> bool {
+    match command {
+        Command::Build { json, .. } => *json,
+        Command::Check { format, json, .. } => *json || *format == CliDiagFormat::Json,
+        Command::Skills(a) => a.json,
+        Command::View(a) => a.json,
+        Command::Query(a) => a.json,
+        Command::Edit(a) => a.json,
+        Command::Dev(a) => a.json,
+        Command::Mem(a) => a.json,
+        Command::Size(a) => a.json,
+        Command::Targets(a) => a.json,
+        Command::Explain(a) => a.json,
+        Command::Run { .. }
+        | Command::Pin { .. }
+        | Command::Fmt { .. }
+        | Command::Test { .. }
+        | Command::Replay { .. }
+        | Command::Info => false,
     }
-    Ok(())
+}
+
+pub(crate) fn format_json_error_payload(msg: &str) -> String {
+    let trimmed = msg.trim();
+    let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if looks_json {
+        return trimmed.to_owned();
+    }
+    let mut w = JsonWriter::with_capacity(96 + trimmed.len());
+    w.begin_obj();
+    w.field_str("schema", "zedc.error.v1");
+    w.field_str("error", trimmed);
+    w.end_obj();
+    w.finish()
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let wants_json = command_wants_json(&cli.command);
+    match execute(cli.command) {
+        Ok(out) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if wants_json {
+                eprintln!("{}", format_json_error_payload(&msg));
+            } else {
+                eprintln!("Error: {msg}");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }

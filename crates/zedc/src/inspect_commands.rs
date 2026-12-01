@@ -6,11 +6,9 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    explain_rule, mem_report_source, render_mem_report, render_size_report, render_target_blocker,
+    explain_rule, mem_report_file, render_mem_report, render_size_report, render_target_blocker,
     render_targets_report, size_path, validate_target_request,
 };
-
-use crate::commands::read_source;
 
 /// CLI arguments for `zedc mem`.
 #[derive(Debug, Args)]
@@ -57,8 +55,7 @@ pub(crate) struct ExplainArgs {
 }
 
 pub(crate) fn cmd_mem(args: MemArgs) -> Result<String> {
-    let (name, source) = read_source(&args.file)?;
-    let report = mem_report_source(&name, &source)?;
+    let report = mem_report_file(&args.file)?;
     Ok(render_mem_report(&report, args.json))
 }
 

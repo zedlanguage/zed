@@ -6,19 +6,17 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_resolve::is_valid_zed_name;
 
-use crate::agent_edit_ops::{EditPlanCtx, plan_add_param, plan_rename, plan_replace_decl};
-use crate::agent_handles::extract_decl_entries;
+use crate::agent_edit_ws::{edit_package_file, plan_local_unit_edits};
 use crate::agent_json::{JsonWriter, hash_source_hex};
 use crate::diag_bridge::DiagFormat;
 use crate::pipeline::{CompileConfig, compile_source, format_source};
-use crate::workspace_fs::apply_non_overlapping_edits;
+use crate::workspace_fs::{
+    acquire_path_lock, apply_non_overlapping_edits, atomic_write_file, discover_package_root,
+};
 use crate::{DriverError, io_err};
-
-static EDIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Checked semantic edit operation applied to a canonical `.zed` unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,42 +124,7 @@ pub fn edit_source(
         )));
     }
 
-    let unit = compile_source(file_name, source, CompileConfig::default())?;
-    let Some(sf) = unit.sources.get(unit.file_id) else {
-        return Err(DriverError::Runtime("missing source file entry".to_owned()));
-    };
-    let decls = extract_decl_entries(
-        &unit.staged.parsed.arena,
-        &unit.staged.parsed.top_decls,
-        &unit.interner,
-        sf,
-        source.len(),
-    );
-    let ctx = EditPlanCtx {
-        source,
-        arena: &unit.staged.parsed.arena,
-        decls: &decls,
-        resolved: &unit.staged.resolved,
-        typed: &unit.staged.typed,
-        interner: &unit.interner,
-    };
-
-    let (op_tag, edits) = match &opts.op {
-        EditOp::ReplaceDecl { name, body } => (
-            "replace-decl",
-            plan_replace_decl(&decls, name, body, source.len())?,
-        ),
-        EditOp::Rename { old, new } => ("rename", plan_rename(&ctx, old, new)?),
-        EditOp::AddParam {
-            func,
-            param_name,
-            param_type,
-            default_expr,
-        } => (
-            "add-param",
-            plan_add_param(&ctx, func, param_name, param_type, default_expr)?,
-        ),
-    };
+    let (_, op_tag, edits) = plan_local_unit_edits(file_name, source, &opts.op)?;
 
     let edits_applied = edits.len();
     let rewritten = apply_non_overlapping_edits(source, edits);
@@ -191,9 +154,15 @@ pub fn edit_source(
     })
 }
 
-/// Reads `path`, validates and applies `opts`, and atomically writes the canonical
-/// formatted `.zed` file to disk unless `opts.dry_run` is set.
+/// Reads `path` under an exclusive advisory file lock, validates `--expect-hash`
+/// against the locked on-disk bytes, applies `opts` (including workspace sibling
+/// callers when inside a `zed.manifest` package), and atomically writes the
+/// canonical formatted `.zed` file(s) to disk unless `opts.dry_run` is set.
 pub fn edit_file(path: &Path, opts: &EditOptions) -> Result<EditOutput, DriverError> {
+    if let Some(pkg_root) = discover_package_root(path) {
+        return edit_package_file(path, &pkg_root, opts);
+    }
+    let _lock = acquire_path_lock(path)?;
     let source = fs::read_to_string(path).map_err(io_err)?;
     let name = path.display().to_string();
     let mut out = edit_source(&name, &source, opts)?;
@@ -252,17 +221,4 @@ pub fn render_edit(out: &EditOutput, json: bool) -> String {
     w.field_str("formatted", &out.formatted);
     w.end_obj();
     w.finish()
-}
-
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), DriverError> {
-    let seq = EDIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".zedc-edit-{}-{seq}.tmp", std::process::id()));
-    let tmp_path = std::path::PathBuf::from(tmp);
-    fs::write(&tmp_path, bytes).map_err(io_err)?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(io_err(err));
-    }
-    Ok(())
 }
