@@ -5,22 +5,22 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 8b (R3-04/heartbeat, R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish)
+Current wave: Wave 8b (R3-04/par-fold, R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish)
 
 ## Status
 
-### Wave 8b Active — `3/10` Rings, `33/71` Macro Goals, `159/312` Tasks Done Across All `71/71` Sub-DAGs
+### Wave 8b Active — `3/10` Rings, `33/71` Macro Goals, `160/312` Tasks Done Across All `71/71` Sub-DAGs
 
-- **Wave 8a + `R3-04/share-ana` sealed and pushed (`f8564edf3`..`cd087ec1e` — `812` suites / `2,400` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
+- **Wave 8a + `R3-04/{share-ana, heartbeat}` sealed and pushed (`f8564edf3`..`3f3a3ce1b` — `816` suites / `2,444` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt` (unlocking `R3-04`).
   - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
   - **`R3-02b2/seq-order` (`55c49c181`, `75679f2a8`) Done:** persistent `Seq` runtime + static order-relation lattice, `chunkBy` certs, sort pruning, and `O(log n)` range slices (unlocking `scan-comb` and `join-3reg`).
-  - **`R3-04/share-ana` (`cd087ec1e`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting and independent soundness verifier in `crates/zed-zir` (unlocking `heartbeat`).
+  - **`R3-04/share-ana` (`cd087ec1e`) & `R3-04/heartbeat` (`3f3a3ce1b`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting and lock-free Chase–Lev + heartbeat promotion scheduler in `crates/zed-rt` (unlocking `par-fold`).
   - **Wave 7d Part 1 & Part 2 + Part 3 Track 1 (`0a00c753c`) sealed:** all Tracks A–F cross-review remediations plus iterative explicit-worklist `Drop` and `O(1)` consuming accessors for `zed-kernel::Value` landed cleanly.
-- **Ready / active next across 3 concurrent goals:**
-  - **`R3-04` (`heartbeat` ready):** heartbeat work-stealing deque and task promotion scheduler in `crates/zed-rt/src/heartbeat.rs` (leading into `par-fold`).
-  - **`R3-02b2` (`scan-comb` & `join-3reg` ready):** prefix scan lowering/associative combiner synthesis and 3-region relational joins (`join-codegen` next).
-  - **`R3-02h-audit` (`audit-r1` active):** finishing the last 3 cross-crate polish items ahead of pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`).
+- **Active now across 5 disjoint Wave 8b tracks (3 concurrent macro goals):**
+  - **`R3-04` (`par-fold` active, `@w-intern-hash`):** bit-identical parallel tree reduction runtime atop `heartbeat` and `pam`/`seq` in `crates/zed-rt/src/par_fold*.rs` (final sub-task of `R3-04`).
+  - **`R3-02b2` (`scan-comb` active, `@audit-types`; `join-3reg` active, `@audit-solvers`):** prefix scan lowering, linear-recurrence tupling, and associative combiner synthesis (`crates/zed-{check,zir}/src/scan*.rs`), plus 3-region binary/n-way PAM joins, `diff`, and range-algebra join domains (`crates/zed-{rt,check}/src/join*.rs`).
+  - **`R3-02h-audit` (`audit-r1` active, `@audit-backend-build` & `@audit-frontend`):** Part 3 Track 2 (`zed_rt::Word` `pub(crate)` fields & `unsafe fn` raw-`Word` `RtHeap` sealing) and Part 3 Track 3 (unused block/`local` bindings, `OverloadSetId` interning, AST cleanup) ahead of pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`).
 
 ## How to read it
 
@@ -294,8 +294,8 @@ Current wave: Wave 8b (R3-04/heartbeat, R3-02b2/{scan-comb, join-3reg} & R3-02h-
 | R3-02h-audit | r2-remediate | Independently evaluate every Round-2 finding on its own merits against source, design/, and RUST_STANDARDS.md, back-patching confirmed findings concurrently with L18 frontier | r2-review | `crates/zed-check`, `crates/zed-zir`, `crates/zed-stage`, `crates/zed-codegen`, `crates/zed-driver`, `crates/zedc`, `crates/zed-rt` |
 | R3-02h-audit | r2-seal | Confirm monotone convergence with zero open confirmed findings and pass all downstream workspace tests and hardware-PMU scaling benchmarks before R3-03a2 | r2-remediate | `crates/zed-driver`, `crates/zedc` |
 | R3-02b2 | seq-order | Done: Stable-key Seq order relation, chunkBy, sort pruning, and range-slice views | none | `crates/zed-rt/src/seq.rs`, `crates/zed-check/src/order.rs` |
-| R3-02b2 | scan-comb | Prefix scan lowering, tupling, and associative combiner synthesis | seq-order | `crates/zed-check/src/scan.rs`, `crates/zed-zir/src/scan.rs` |
-| R3-02b2 | join-3reg | Three-region binary and n-way relational joins, diff, and range-algebra join domains | seq-order | `crates/zed-check/src/join.rs`, `crates/zed-rt/src/join.rs` |
+| R3-02b2 | scan-comb | Active [audit-types]: Prefix scan lowering, tupling, and associative combiner synthesis | seq-order | `crates/zed-check/src/scan.rs`, `crates/zed-zir/src/scan.rs` |
+| R3-02b2 | join-3reg | Active [audit-solvers]: Three-region binary and n-way relational joins, diff, and range-algebra join domains | seq-order | `crates/zed-check/src/join.rs`, `crates/zed-rt/src/join.rs` |
 | R3-02b2 | join-codegen | Native Cranelift lowering for PAM trees, scans, joins, and corpus parity checks | scan-comb, join-3reg | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_joins.rs` |
 | R3-03a1 | fold-rt | Done: Canonical balanced-tree and compensated float fold planner/runtime in zed-opt | none | `crates/zed-opt/src/fold_plan.rs` |
 | R3-03a2 | laws-28 | 28 algebraic rewrite laws over RVSDG with certificates | none | `crates/zed-opt/src/laws.rs` |
@@ -306,8 +306,8 @@ Current wave: Wave 8b (R3-04/heartbeat, R3-02b2/{scan-comb, join-3reg} & R3-02h-
 | R3-03b2 | fuse-check | Independent Weld builder fusion equivalence and memory-plan audit pass | none | `crates/zed-verify/src/fuse_check.rs` |
 | R3-03b2 | mutation-audit | Adversarial negative-control certificate mutation suite ensuring zero false accepts | law-replay, fuse-check | `crates/zed-verify/tests/mutation_audit.rs` |
 | R3-04 | share-ana | Done: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
-| R3-04 | heartbeat | Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
-| R3-04 | par-fold | Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
+| R3-04 | heartbeat | Done: Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
+| R3-04 | par-fold | Active [w-intern-hash]: Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
 | R3-audit | review-pass | Independent orchestrator plus >= 3 external reviewers audit all Ring R3 crates, unit tests, and hardware-PMU scaling benchmarks concurrently with R4 | none | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
 | R3-audit | merit-patch | Independently verify every R3 finding against source, design/, and RUST_STANDARDS.md and back-patch confirmed findings into R3 | review-pass | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
 | R3-audit | conv-seal | Iterate monotone rounds until R3 cross-review converges and verify all downstream workspace tests and hardware-PMU scaling benchmarks pass before R5 | merit-patch | `crates/zed-driver`, `crates/zed-verify` |
