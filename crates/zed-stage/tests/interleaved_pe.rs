@@ -22,6 +22,7 @@ cfg = 6;
 words = headerWords(cfg);
 mask = alignMask(words);
 encodeFrame(x: int) -> int = if mask < 32 { x / 0 } else { x / (mask - 10) };
+inlinePick(x: int) -> int = (if mask < 32 { x + 1 } else { x + 2 }) + 0;
 ";
     let staged = compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())
         .expect("interleaved staging succeeds");
@@ -64,6 +65,13 @@ encodeFrame(x: int) -> int = if mask < 32 { x / 0 } else { x / (mask - 10) };
 
     assert!(res.side_table.values().any(|t| *t == StageTag::Pruned));
     assert!(
+        !res.residual_module
+            .nodes
+            .values()
+            .any(|n| matches!(n.kind, zed_zir::NodeKind::Gamma { .. })),
+        "both GuardSelect-pruned and statically folded Gamma branches must be absent from ResidualZir"
+    );
+    assert!(
         res.residual_module
             .edge_facts
             .iter()
@@ -78,6 +86,7 @@ words = cfg * 2;
 mask = words * 4 - 1;
 closed_mask = (6 * 2) * 4 - 1;
 encodeFrame(x: int) -> int = if mask < 32 { x / 0 } else { x / (mask - 10) };
+inlinePick(x: int) -> int = (if mask < 32 { x + 1 } else { x + 2 }) + 0;
 ";
     let chained =
         compile_unit_interleaved(FileId(2), chain_src, &mut interner, StageLimits::default())

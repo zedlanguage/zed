@@ -6,10 +6,12 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId};
 
 use crate::ast_walk::{collect_expr_def_refs, unwrap_decl_id};
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
+pub(crate) use crate::dag_build_if::IfJoinInfo;
+use crate::dag_build_if::collect_if_chain;
 use crate::eval_r1::PureFnTable;
 
 pub(crate) struct BuiltUnitDag {
@@ -17,23 +19,24 @@ pub(crate) struct BuiltUnitDag {
     pub(crate) pure_fns: PureFnTable,
     pub(crate) bind_defs: Vec<(DefId, CompileNodeId)>,
     pub(crate) arm_parent_if: FastHashMap<CompileNodeId, ExprId>,
-    pub(crate) if_join_nodes: FastHashMap<CompileNodeId, ExprId>,
+    pub(crate) if_join_nodes: FastHashMap<CompileNodeId, IfJoinInfo>,
+    pub(crate) guard_prune_subtrees: FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
 }
 
 #[derive(Clone, Copy)]
-enum NodeRole {
+pub(crate) enum NodeRole {
     TopBind,
     TopExpr,
     FnGuard(DefId),
     FnBody(DefId),
 }
 
-struct DagBuilderState<'a> {
-    ast: &'a AstArena,
+pub(crate) struct DagBuilderState<'a> {
+    pub(crate) ast: &'a AstArena,
     resolved: &'a ResolvedUnit,
     interner: &'a Interner,
     binder_index: FastHashMap<(SymId, Span), DefId>,
-    dag: CompileDag,
+    pub(crate) dag: CompileDag,
     def_sig_node: FastHashMap<DefId, CompileNodeId>,
     fn_body_done: FastHashMap<DefId, CompileNodeId>,
     fn_idx_by_def: FastHashMap<DefId, usize>,
@@ -42,9 +45,10 @@ struct DagBuilderState<'a> {
     bind_def_node: FastHashMap<DefId, CompileNodeId>,
     bind_defs: Vec<(DefId, CompileNodeId)>,
     alias_def_node: FastHashMap<DefId, CompileNodeId>,
-    arm_parent_if: FastHashMap<CompileNodeId, ExprId>,
-    if_join_nodes: FastHashMap<CompileNodeId, ExprId>,
-    expr_nodes: Vec<(NodeRole, CompileNodeId, ExprId)>,
+    pub(crate) arm_parent_if: FastHashMap<CompileNodeId, ExprId>,
+    pub(crate) if_join_nodes: FastHashMap<CompileNodeId, IfJoinInfo>,
+    pub(crate) guard_prune_subtrees: FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
+    pub(crate) expr_nodes: Vec<(NodeRole, CompileNodeId, ExprId)>,
 }
 
 pub(crate) fn build_unit_compile_dag(
@@ -76,6 +80,7 @@ pub(crate) fn build_unit_compile_dag(
         alias_def_node: FastHashMap::default(),
         arm_parent_if: FastHashMap::default(),
         if_join_nodes: FastHashMap::default(),
+        guard_prune_subtrees: FastHashMap::default(),
         expr_nodes: Vec::new(),
     };
 
@@ -92,6 +97,7 @@ pub(crate) fn build_unit_compile_dag(
         bind_defs: st.bind_defs,
         arm_parent_if: st.arm_parent_if,
         if_join_nodes: st.if_join_nodes,
+        guard_prune_subtrees: st.guard_prune_subtrees,
     }
 }
 
@@ -104,13 +110,30 @@ impl DagBuilderState<'_> {
         };
         match decl {
             Decl::Function {
-                name, ret_ty, body, ..
+                name,
+                params,
+                ret_ty,
+                body,
+                ..
             }
             | Decl::Method {
-                name, ret_ty, body, ..
+                name,
+                params,
+                ret_ty,
+                body,
+                ..
             } => {
                 let label = self.interner.resolve(*name).unwrap_or("fn").to_owned();
-                self.add_callable_decl(inner, def_opt, label, ret_ty.is_some(), *body, span);
+                let defaults: Vec<ExprId> = params.iter().filter_map(|p| p.default).collect();
+                self.add_callable_decl(
+                    inner,
+                    def_opt,
+                    label,
+                    ret_ty.is_some(),
+                    &defaults,
+                    *body,
+                    span,
+                );
             }
             Decl::Bind { targets, value, .. } => {
                 let nid = self.dag.add_node(
@@ -182,12 +205,17 @@ impl DagBuilderState<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "callable lowering takes decl, def, label, ret flag, param defaults, body, and span"
+    )]
     fn add_callable_decl(
         &mut self,
         inner: DeclId,
         def_opt: Option<DefId>,
         label: String,
         has_ret_ann: bool,
+        param_defaults: &[ExprId],
         body: ExprId,
         span: Span,
     ) {
@@ -201,23 +229,9 @@ impl DagBuilderState<'_> {
             self.fn_has_ret_ann.push(has_ret_ann);
             sid
         });
-        let done_id = if let Some(Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        }) = self.ast.expr(body)
-        {
-            self.add_if_callable_nodes(
-                inner,
-                def_opt,
-                sig_id,
-                &label,
-                body,
-                *cond,
-                *then_branch,
-                *else_branch,
-                span,
-            )
+        let levels = collect_if_chain(self.ast, body, span);
+        let done_id = if !levels.is_empty() {
+            self.add_if_chain_nodes(inner, def_opt, sig_id, &label, param_defaults, levels)
         } else {
             let nid = self.dag.add_node(
                 CompileNodeKind::CheckDecl {
@@ -231,85 +245,15 @@ impl DagBuilderState<'_> {
                 self.dag.add_edge(sid, nid, EdgeKind::HardDep);
             }
             let role = def_opt.map_or(NodeRole::TopExpr, NodeRole::FnBody);
+            for &def_expr in param_defaults {
+                self.expr_nodes.push((role, nid, def_expr));
+            }
             self.expr_nodes.push((role, nid, body));
             nid
         };
         if let Some(d) = def_opt {
             self.fn_body_done.insert(d, done_id);
         }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "if-bodied callable lowering binds decl, def, sig, label, if_expr, cond, arms, and span"
-    )]
-    fn add_if_callable_nodes(
-        &mut self,
-        inner: DeclId,
-        def_opt: Option<DefId>,
-        sig_id: Option<CompileNodeId>,
-        label: &str,
-        body: ExprId,
-        cond: ExprId,
-        then_branch: ExprId,
-        else_branch: Option<ExprId>,
-        span: Span,
-    ) -> CompileNodeId {
-        let then_id = self.dag.add_node(
-            CompileNodeKind::CheckExpr {
-                decl: inner,
-                expr: then_branch,
-            },
-            format!("{label}::then"),
-            self.ast.expr_span(then_branch).unwrap_or(span),
-        );
-        let else_id = else_branch.map(|eb| {
-            self.dag.add_node(
-                CompileNodeKind::CheckExpr {
-                    decl: inner,
-                    expr: eb,
-                },
-                format!("{label}::else"),
-                self.ast.expr_span(eb).unwrap_or(span),
-            )
-        });
-        let guard_id = self.dag.add_node(
-            CompileNodeKind::GuardSelect {
-                decl: inner,
-                if_expr: body,
-                then_node: Some(then_id),
-                else_node: else_id,
-            },
-            format!("{label}::guard"),
-            span,
-        );
-        let join_id = self.dag.add_node(
-            CompileNodeKind::CheckDecl {
-                decl: inner,
-                def: def_opt,
-            },
-            format!("{label}::join"),
-            span,
-        );
-        self.if_join_nodes.insert(join_id, body);
-        if let Some(sid) = sig_id {
-            self.dag.add_edge(sid, guard_id, EdgeKind::HardDep);
-        }
-        self.dag.add_edge(guard_id, then_id, EdgeKind::PeOutcome);
-        self.dag.add_edge(then_id, join_id, EdgeKind::HardDep);
-        self.dag.add_edge(guard_id, join_id, EdgeKind::HardDep);
-        self.arm_parent_if.insert(then_id, body);
-        let body_role = def_opt.map_or(NodeRole::TopExpr, NodeRole::FnBody);
-        let guard_role = def_opt.map_or(NodeRole::TopExpr, NodeRole::FnGuard);
-        self.expr_nodes.push((body_role, then_id, then_branch));
-        if let (Some(eid), Some(eb)) = (else_id, else_branch) {
-            self.dag.add_edge(guard_id, eid, EdgeKind::PeOutcome);
-            self.dag.add_edge(eid, join_id, EdgeKind::HardDep);
-            self.arm_parent_if.insert(eid, body);
-            self.expr_nodes.push((body_role, eid, eb));
-        }
-        self.expr_nodes.push((guard_role, guard_id, cond));
-        join_id
     }
 
     fn wire_dependencies(&mut self) {

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Stmt};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, Type, TypeId};
 use zed_zir::Purity;
 
 use crate::ast_walk::push_expr_children;
@@ -37,7 +37,10 @@ pub(crate) fn is_expr_syntactically_pure(ast: &AstArena, root: ExprId) -> bool {
                 stack.extend([*cond, *then_branch]);
                 stack.extend(*else_branch);
             }
-            Expr::Call { args, .. } => stack.extend(args.iter().filter_map(|a| a.value)),
+            Expr::Call { callee, args } => {
+                stack.push(*callee);
+                stack.extend(args.iter().filter_map(|a| a.value));
+            }
             Expr::Block { stmts, tail } => {
                 stack.extend(*tail);
                 for &sid in stmts {
@@ -66,11 +69,22 @@ pub(crate) fn propagate_transitive_impurity(
     let mut callers_of: FastHashMap<DefId, Vec<DefId>> = FastHashMap::default();
     let mut worklist: VecDeque<DefId> = VecDeque::new();
     let mut visited: FastHashSet<DefId> = FastHashSet::default();
-    let candidates: Vec<(DefId, ExprId)> = funcs.iter().map(|(&d, &(_, _, b))| (d, b)).collect();
+    let candidates: Vec<(DefId, DeclId, ExprId)> =
+        funcs.iter().map(|(&d, &(did, _, b))| (d, did, b)).collect();
 
-    for (fn_def, body) in candidates {
+    for (fn_def, decl_id, body) in candidates {
         let mut stack = vec![body];
         let mut is_impure = false;
+        if let Some(Decl::Function { params, ret_ty, .. } | Decl::Method { params, ret_ty, .. }) =
+            ast.decl(decl_id)
+        {
+            stack.extend(params.iter().filter_map(|p| p.default));
+            if let Some(ret_id) = *ret_ty
+                && ast_type_contains_atom(ast, ret_id, interner, "stackOverflow")
+            {
+                is_impure = true;
+            }
+        }
         while let Some(eid) = stack.pop() {
             if let Some(Expr::Call { callee, .. }) = ast.expr(eid) {
                 let res = resolved
@@ -140,4 +154,33 @@ fn is_pure_prelude_def(resolved: &ResolvedUnit, interner: &Interner, def_id: Def
                 Some("abs" | "min" | "max" | "len")
             )
     })
+}
+
+fn ast_type_contains_atom(
+    ast: &AstArena,
+    root: TypeId,
+    interner: &Interner,
+    atom_name: &str,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        match ast.ty(tid) {
+            Some(Type::Atom(sym) | Type::AtomApply { name: sym, .. })
+                if interner.resolve(*sym) == Some(atom_name) =>
+            {
+                return true;
+            }
+            Some(Type::Or(xs) | Type::And(xs) | Type::Tuple(xs)) => {
+                stack.extend(xs.iter().copied());
+            }
+            Some(Type::Record(fields)) => {
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            Some(Type::Diff { base, .. }) => stack.push(*base),
+            _ => {}
+        }
+    }
+    false
 }

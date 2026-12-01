@@ -105,7 +105,7 @@ pub(crate) fn push_decl_exprs(ast: &AstArena, decl_id: DeclId, stack: &mut Vec<E
 }
 
 /// Collects every resolved [`DefId`] referenced anywhere inside `root`
-/// (including overload-set and UFCS candidates).
+/// (including overload-set, UFCS, and punned call/record resolutions).
 pub(crate) fn collect_expr_def_refs(
     ast: &AstArena,
     resolved: &ResolvedUnit,
@@ -115,20 +115,51 @@ pub(crate) fn collect_expr_def_refs(
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
         collect_resolution_defs(resolved, eid, out);
+        collect_pun_defs(ast, resolved, eid, out);
         push_expr_children(ast, eid, &mut stack);
+    }
+}
+
+fn collect_pun_defs(ast: &AstArena, resolved: &ResolvedUnit, eid: ExprId, out: &mut Vec<DefId>) {
+    match ast.expr(eid) {
+        Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+            for (idx, arg) in args.iter().enumerate() {
+                if arg.value.is_none()
+                    && let Some(res) = resolved.call_arg_pun_resolution(eid, idx)
+                {
+                    push_res_defs(resolved, res, out);
+                }
+            }
+        }
+        Some(Expr::Record(fields)) => {
+            for (idx, field) in fields.iter().enumerate() {
+                if field.value.is_none()
+                    && let Some(res) = resolved.record_field_pun_resolution(eid, idx)
+                {
+                    push_res_defs(resolved, res, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 /// Appends every resolved [`DefId`] attached to expression `eid`.
 pub(crate) fn collect_resolution_defs(resolved: &ResolvedUnit, eid: ExprId, out: &mut Vec<DefId>) {
-    match resolved.expr_resolution(eid) {
-        Some(Resolution::Single(d)) => out.push(*d),
-        Some(Resolution::Overload(oid)) => {
+    if let Some(res) = resolved.expr_resolution(eid) {
+        push_res_defs(resolved, res, out);
+    }
+}
+
+fn push_res_defs(resolved: &ResolvedUnit, res: &Resolution, out: &mut Vec<DefId>) {
+    match res {
+        Resolution::Single(d) => out.push(*d),
+        Resolution::Overload(oid) => {
             if let Some(os) = resolved.overloads.get(*oid) {
                 out.extend(os.candidates.iter().copied());
             }
         }
-        Some(Resolution::Ufcs { candidates, .. }) => out.extend(candidates.iter().copied()),
+        Resolution::Ufcs { candidates, .. } => out.extend(candidates.iter().copied()),
         _ => {}
     }
 }

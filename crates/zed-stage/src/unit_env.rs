@@ -10,19 +10,20 @@ use zed_check::{
     register_struct_decl, resolve_named_receiver_ty,
 };
 use zed_diag::Severity;
-use zed_hash::{Digest, FastHashMap, FastHashSet};
+use zed_hash::{Digest, FastHashMap};
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, ResolveError, ResolvedUnit};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ParseOutput;
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param};
-use zed_types::{TypeId, TypeNode};
+use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
+use zed_types::{TypeId, project_tuple_elem, without_atoms};
 use zed_zir::{ConstVal, FuncId};
 
-use crate::StageError;
 use crate::ast_walk::unwrap_decl_id;
-use crate::residual::{ResidualZir, build_residual_zir};
+use crate::residual::{ResidualZir, build_residual_zir_with_limits};
 use crate::stage_guard::emit_blocked_check_diag;
+use crate::unit_env_prune::build_pruned_ast_for_elab;
+use crate::{StageError, StageLimits};
 
 /// Registers top-level structs, type aliases, function/method headers, signatures,
 /// annotated bindings, and UFCS candidates into `env` without checking bodies (Pass 1).
@@ -262,7 +263,7 @@ pub(crate) fn check_top_bind_decl(
     );
     let Some(mut val_ty) = out.expr_ty.filter(|_| !out.blocked) else {
         emit_blocked_check_diag(env, inputs, value);
-        for d in bind_top_targets(env, targets, def, env.arena.any, span) {
+        for d in bind_top_targets(env, inputs, targets, def, value, env.arena.any, span) {
             barrier.unblock_def(d);
         }
         return crate::pe_barrier::CheckOutcome::Poisoned;
@@ -280,7 +281,7 @@ pub(crate) fn check_top_bind_decl(
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
         val_ty = exp_ty;
     }
-    let target_defs = bind_top_targets(env, targets, def, val_ty, span);
+    let target_defs = bind_top_targets(env, inputs, targets, def, value, val_ty, span);
     let has_err = env.diags[diag_before..]
         .iter()
         .any(|dg| dg.severity == Severity::Error);
@@ -299,11 +300,14 @@ pub(crate) fn check_top_bind_decl(
     crate::pe_barrier::CheckOutcome::PromoteToPe
 }
 
-/// Binds single- or multi-target top-level `Decl::Bind` names into `env`.
+/// Binds single- or multi-target top-level `Decl::Bind` names into `env`,
+/// validating tuple shape, arity, and failure atoms on destructuring binds.
 pub(crate) fn bind_top_targets(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     targets: &[BindTarget],
     def: Option<DefId>,
+    value: ExprId,
     val_ty: TypeId,
     span: Span,
 ) -> Vec<DefId> {
@@ -318,18 +322,22 @@ pub(crate) fn bind_top_targets(
         }
         return defs;
     }
-    let elem_tys = match env.arena.get(val_ty) {
-        Some(TypeNode::Tuple(items)) => Some(items.to_vec()),
-        _ => None,
+    let expected = env.arena.tuple(vec![env.arena.any; targets.len()]);
+    let exp = CheckExpectation {
+        expected,
+        expr_id: Some(value),
+        span,
+        annot_span: None,
+        context: "tuple destructuring mismatch",
+        is_return: false,
     };
+    let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
+    let pure_val = without_atoms(&mut env.arena, val_ty);
     for (i, target) in targets.iter().enumerate() {
         if let BindTarget::Name(sym) = *target
             && let Some(def_id) = env.binder_def(sym, span)
         {
-            let sub = elem_tys
-                .as_ref()
-                .and_then(|v| v.get(i).copied())
-                .unwrap_or(env.arena.any);
+            let sub = project_tuple_elem(&mut env.arena, pure_val, targets.len(), i);
             env.set_def_type(def_id, sub);
             env.bind_scope_sym(sym, def_id);
             defs.push(def_id);
@@ -378,16 +386,24 @@ pub(crate) struct ElabFoldOut {
 
 /// Elaborates `PreSpecZir`, propagates any elaboration error as
 /// [`StageError::Elab`], and folds settled compile-time constants into
-/// [`ResidualZir`].
+/// [`ResidualZir`] under `limits`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "elaboration threads parsed, resolved, typed, known, pruned arms, zero-arg consts, limits, and interner"
+)]
 pub(crate) fn elaborate_and_fold(
     parsed: &ParseOutput,
     resolved: &ResolvedUnit,
     typed: &TypedUnit,
     known: &KnownFacts,
+    pruned_if_arms: &FastHashMap<ExprId, bool>,
     settled_zero_arg: &FastHashMap<DefId, ConstVal>,
+    limits: StageLimits,
     interner: &mut Interner,
 ) -> Result<ElabFoldOut, StageError> {
-    let elab = elaborate_unit_checked(&parsed.arena, &parsed.top_decls, resolved, typed, interner)
+    let pruned_arena = build_pruned_ast_for_elab(&parsed.arena, pruned_if_arms, known, typed);
+    let elab_ast = pruned_arena.as_ref().unwrap_or(&parsed.arena);
+    let elab = elaborate_unit_checked(elab_ast, &parsed.top_decls, resolved, typed, interner)
         .map_err(|e| StageError::Elab(e.to_string()))?;
     let mut settled_fn_consts: FastHashMap<FuncId, ConstVal> = FastHashMap::default();
     for (&def_id, val) in known.const_defs.iter().chain(settled_zero_arg.iter()) {
@@ -395,97 +411,11 @@ pub(crate) fn elaborate_and_fold(
             settled_fn_consts.insert(fid, val.clone());
         }
     }
-    let res = build_residual_zir(&elab.module, &settled_fn_consts, interner)?;
+    let res = build_residual_zir_with_limits(&elab.module, &settled_fn_consts, interner, limits)?;
     let hash = res.pre_spec_hash;
     Ok(ElabFoldOut {
         elaborated: Some(elab),
         residual: Some(res),
         pre_spec_hash: Some(hash),
     })
-}
-
-const BUILTIN_COLL_METHODS: &[&str] = &[
-    "push", "pop", "set", "slice", "get", "remove", "contains", "insert", "union", "inter", "diff",
-    "concat", "len", "count", "keys", "values",
-];
-
-/// Prunes `ResolveError::UnresolvedName` errors for built-in collection methods
-/// and zero-arg collection properties (`push`, `set`, `slice`, `len`, etc.) that
-/// `zed-check` resolved on a collection receiver.
-pub(crate) fn prune_resolved_builtin_method_errors(
-    ast: &AstArena,
-    typed: &TypedUnit,
-    interner: &Interner,
-    resolved: &mut ResolvedUnit,
-) {
-    if resolved.errors.is_empty() {
-        return;
-    }
-    let err_spans: FastHashSet<Span> = resolved
-        .errors
-        .iter()
-        .filter_map(|e| match e {
-            ResolveError::UnresolvedName { span, .. } => Some(*span),
-            _ => None,
-        })
-        .collect();
-    if err_spans.is_empty() {
-        return;
-    }
-    let mut ok_spans: FastHashSet<Span> = FastHashSet::default();
-    for (raw_id, _) in typed.expr_types.iter() {
-        let eid = ExprId(raw_id);
-        let Some(span) = ast.expr_span(eid).filter(|s| err_spans.contains(s)) else {
-            continue;
-        };
-        let (recv, sym) = match ast.expr(eid) {
-            Some(Expr::MethodCall {
-                receiver, method, ..
-            }) => (*receiver, *method),
-            Some(Expr::Field {
-                receiver, field, ..
-            }) => (*receiver, *field),
-            _ => continue,
-        };
-        if typed
-            .expr_type(recv)
-            .is_some_and(|rty| type_contains_collection(&typed.arena, rty))
-            && interner
-                .resolve(sym)
-                .is_some_and(|n| BUILTIN_COLL_METHODS.contains(&n))
-        {
-            ok_spans.insert(span);
-        }
-    }
-    if !ok_spans.is_empty() {
-        resolved.errors.retain(|e| {
-            !matches!(
-                e,
-                ResolveError::UnresolvedName { span, .. } if ok_spans.contains(span)
-            )
-        });
-    }
-}
-
-pub(crate) fn type_contains_collection(arena: &zed_types::TypeArena, root: TypeId) -> bool {
-    let mut visited: FastHashSet<TypeId> = FastHashSet::default();
-    let mut stack = vec![root];
-    while let Some(tid) = stack.pop() {
-        if !visited.insert(tid) {
-            continue;
-        }
-        match arena.get(tid) {
-            Some(
-                TypeNode::Array { .. }
-                | TypeNode::Morphism { .. }
-                | TypeNode::Set(_)
-                | TypeNode::Bytes
-                | TypeNode::Range { .. },
-            ) => return true,
-            Some(TypeNode::Union(xs) | TypeNode::Inter(xs)) => stack.extend(xs.iter().copied()),
-            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
-            _ => {}
-        }
-    }
-    false
 }

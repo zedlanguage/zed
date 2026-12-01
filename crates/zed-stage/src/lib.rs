@@ -9,14 +9,25 @@
 mod ast_walk;
 pub mod dag;
 mod dag_build;
+mod dag_build_if;
+mod dag_cycle;
+mod eval_cache;
 mod eval_ops;
 pub mod eval_r1;
+mod eval_r1_call;
 pub mod pe_barrier;
 pub mod pipeline;
+mod pipeline_pe;
 mod purity;
 pub mod residual;
+mod residual_fold;
+mod residual_nodes;
+mod residual_regions;
+mod residual_rewrite;
+mod residual_topo;
 mod stage_guard;
 mod unit_env;
+mod unit_env_prune;
 
 use thiserror::Error;
 use zed_check::cone::KnownFacts;
@@ -35,10 +46,10 @@ pub use eval_r1::{
     const_val_mem_bytes, eval_kernel_term_metered, eval_r1_expr, kernel_value_to_const,
 };
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
-pub use pipeline::compile_unit_interleaved;
+pub use pipeline::{compile_parsed_unit_interleaved, compile_unit_interleaved};
 pub use residual::{
-    ResidualZir, StageSideTable, StageTag, build_residual_zir, const_to_edge_fact,
-    is_unboxed_scalar_fact,
+    ResidualZir, StageSideTable, StageTag, build_residual_zir, build_residual_zir_with_limits,
+    const_to_edge_fact, is_unboxed_scalar_fact,
 };
 
 /// Full output of [`compile_unit_interleaved`].
@@ -228,14 +239,14 @@ mod tests {
                 arena.intern(TypeNode::Inter(Box::from([cur, cur])))
             };
         }
-        assert!(!unit_env::type_contains_collection(&arena, cur));
+        assert!(!unit_env_prune::type_contains_collection(&arena, cur));
 
         let with_coll = arena.intern(TypeNode::Union(Box::from([cur, coll_ty])));
-        assert!(unit_env::type_contains_collection(&arena, with_coll));
+        assert!(unit_env_prune::type_contains_collection(&arena, with_coll));
 
         let diff_hit = arena.intern(TypeNode::Diff(coll_ty, leaf_ty));
         let diff_miss = arena.intern(TypeNode::Diff(leaf_ty, coll_ty));
-        assert!(unit_env::type_contains_collection(&arena, diff_hit));
-        assert!(!unit_env::type_contains_collection(&arena, diff_miss));
+        assert!(unit_env_prune::type_contains_collection(&arena, diff_hit));
+        assert!(!unit_env_prune::type_contains_collection(&arena, diff_miss));
     }
 }

@@ -12,6 +12,7 @@ use zed_ds::{Id, WtoElem};
 use zed_zir::ConstVal;
 
 use crate::dag::{CompileDag, CompileNodeId, CycleWitness, DagAnalysis, NodeStatus};
+use crate::dag_cycle::{compute_initial_degrees, propagate_initial_pe_dirty};
 
 /// Result returned by [`DagExecutor::execute_check`] for a checker node.
 #[derive(Clone, Debug)]
@@ -94,6 +95,7 @@ pub struct PeBarrierScheduler {
     is_pe_node: Vec<bool>,
     pe_dirty_preds: Vec<u32>,
     pruned_in_preds: Vec<u32>,
+    poison_pending: Vec<bool>,
     contam_propagated: Vec<bool>,
     scc_solved: Vec<bool>,
     ready_pe_q: BinaryHeap<Reverse<(u32, CompileNodeId)>>,
@@ -120,6 +122,7 @@ impl PeBarrierScheduler {
             is_pe_node,
             pe_dirty_preds,
             pruned_in_preds: vec![0; n],
+            poison_pending: vec![false; n],
             contam_propagated,
             scc_solved: vec![false; scc_count],
             ready_pe_q: BinaryHeap::new(),
@@ -175,7 +178,10 @@ impl PeBarrierScheduler {
 
     fn maybe_enqueue(&mut self, id: CompileNodeId) {
         let i = id.index();
-        if self.status[i] != NodeStatus::Pending || self.unresolved_deps[i] != 0 {
+        if self.status[i] != NodeStatus::Pending
+            || self.unresolved_deps[i] != 0
+            || self.poison_pending[i]
+        {
             return;
         }
         if let Some(scc_idx) = self.analysis.node_iterable_scc[i] {
@@ -202,6 +208,7 @@ impl PeBarrierScheduler {
             self.status[mi] == NodeStatus::Pending
                 && self.unresolved_deps[mi] == 0
                 && self.pe_dirty_preds[mi] == 0
+                && !self.poison_pending[mi]
         });
         if !all_ready {
             return;
@@ -299,6 +306,18 @@ impl PeBarrierScheduler {
     }
 
     fn settle_node(&mut self, dag: &CompileDag, id: CompileNodeId, next_status: NodeStatus) {
+        let mut deferred_poisons = Vec::new();
+        self.settle_node_inner(dag, id, next_status, &mut deferred_poisons);
+        self.drain_poison_queue(dag, deferred_poisons);
+    }
+
+    fn settle_node_inner(
+        &mut self,
+        dag: &CompileDag,
+        id: CompileNodeId,
+        next_status: NodeStatus,
+        deferred_poisons: &mut Vec<CompileNodeId>,
+    ) {
         let i = id.index();
         if self.status[i].is_settled() {
             return;
@@ -307,7 +326,7 @@ impl PeBarrierScheduler {
         self.status[i] = next_status;
 
         if self.contam_propagated[i] {
-            self.clear_pe_dirty_cone(dag, id);
+            self.clear_pe_dirty_cone(dag, id, deferred_poisons);
         }
         let my_scc = self.analysis.node_iterable_scc[i];
         for &(w, _) in dag.outgoing(id) {
@@ -327,7 +346,12 @@ impl PeBarrierScheduler {
         })
     }
 
-    fn clear_pe_dirty_cone(&mut self, dag: &CompileDag, root: CompileNodeId) {
+    fn clear_pe_dirty_cone(
+        &mut self,
+        dag: &CompileDag,
+        root: CompileNodeId,
+        deferred_poisons: &mut Vec<CompileNodeId>,
+    ) {
         let mut q = VecDeque::from([root]);
         while let Some(u) = q.pop_front() {
             let ui = u.index();
@@ -345,7 +369,10 @@ impl PeBarrierScheduler {
                 if let Some(w_scc) = self.analysis.node_iterable_scc[wi] {
                     if self.iterable_scc_clean(w_scc) {
                         for &m in &self.analysis.iterable_sccs[w_scc] {
-                            if self.contam_propagated[m.index()] {
+                            let mi = m.index();
+                            if self.poison_pending[mi] && !self.status[mi].is_settled() {
+                                deferred_poisons.push(m);
+                            } else if self.contam_propagated[mi] {
                                 q.push_back(m);
                             }
                         }
@@ -353,6 +380,11 @@ impl PeBarrierScheduler {
                     }
                 } else {
                     if self.pe_dirty_preds[wi] == 0
+                        && self.poison_pending[wi]
+                        && !self.status[wi].is_settled()
+                    {
+                        deferred_poisons.push(w);
+                    } else if self.pe_dirty_preds[wi] == 0
                         && !self.is_pe_node[wi]
                         && self.contam_propagated[wi]
                     {
@@ -384,14 +416,26 @@ impl PeBarrierScheduler {
     }
 
     fn poison_from(&mut self, dag: &CompileDag, root: CompileNodeId) {
-        let mut q = VecDeque::from([root]);
+        self.drain_poison_queue(dag, vec![root]);
+    }
+
+    fn drain_poison_queue(&mut self, dag: &CompileDag, roots: Vec<CompileNodeId>) {
+        let mut q: VecDeque<CompileNodeId> = roots.into();
+        let mut deferred = Vec::new();
         while let Some(u) = q.pop_front() {
             if self.status[u.index()].is_settled() {
                 continue;
             }
-            self.settle_node(dag, u, NodeStatus::Poisoned);
+            self.settle_node_inner(dag, u, NodeStatus::Poisoned, &mut deferred);
+            q.extend(deferred.drain(..));
             for &(w, _) in dag.outgoing(u) {
-                if !self.status[w.index()].is_settled() {
+                let wi = w.index();
+                if self.status[wi].is_settled() {
+                    continue;
+                }
+                if self.pe_dirty_preds[wi] > 0 {
+                    self.poison_pending[wi] = true;
+                } else {
                     q.push_back(w);
                 }
             }
@@ -439,56 +483,4 @@ impl PeBarrierScheduler {
             max_check_executions: self.check_executions.iter().copied().max().unwrap_or(0),
         }
     }
-}
-
-fn compute_initial_degrees(dag: &CompileDag, analysis: &DagAnalysis) -> (Vec<u32>, Vec<bool>) {
-    let n = dag.len();
-    let (mut unresolved, mut is_pe) = (vec![0u32; n], vec![false; n]);
-    for i in 0..n {
-        let id = CompileNodeId(i as u32);
-        is_pe[i] = dag.node(id).is_some_and(|nd| nd.kind.is_initial_pe());
-        let my_scc = analysis.node_iterable_scc[i];
-        for &(pred, _) in dag.incoming(id) {
-            if !(my_scc.is_some() && my_scc == analysis.node_iterable_scc[pred.index()]) {
-                unresolved[i] = unresolved[i].saturating_add(1);
-            }
-        }
-    }
-    (unresolved, is_pe)
-}
-
-fn propagate_initial_pe_dirty(
-    dag: &CompileDag,
-    analysis: &DagAnalysis,
-    is_pe: &[bool],
-) -> (Vec<u32>, Vec<bool>) {
-    let n = dag.len();
-    let (mut dirty, mut contam) = (vec![0u32; n], vec![false; n]);
-    let mut scc_done = vec![false; analysis.iterable_sccs.len()];
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| (analysis.topo_rank[i], i));
-    for u in order {
-        if let Some(si) = analysis.node_iterable_scc[u] {
-            if !scc_done[si] {
-                scc_done[si] = true;
-                let ms = &analysis.iterable_sccs[si];
-                if ms.iter().any(|&m| is_pe[m.index()] || dirty[m.index()] > 0) {
-                    for &m in ms {
-                        contam[m.index()] = true;
-                        for &(v, _) in dag.outgoing(m) {
-                            if analysis.node_iterable_scc[v.index()] != Some(si) {
-                                dirty[v.index()] = dirty[v.index()].saturating_add(1);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if is_pe[u] || dirty[u] > 0 {
-            contam[u] = true;
-            for &(v, _) in dag.outgoing(CompileNodeId(u as u32)) {
-                dirty[v.index()] = dirty[v.index()].saturating_add(1);
-            }
-        }
-    }
-    (dirty, contam)
 }

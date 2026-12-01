@@ -1,0 +1,251 @@
+//! Scalar/call node rewrite methods (`Const`, `LoadParam`, `Prim`, `Apply`)
+//! and remap/keypath metadata migration for [`ResidualRewriter`].
+
+use zed_ds::Id;
+use zed_hash::FastHashSet;
+use zed_span::Span;
+use zed_zir::{
+    ApplyTarget, ConstId, ConstVal, EdgeFact, KeyPath, KeyStep, NodeId, PrimOp, RegionId, ValueId,
+    ZirError,
+};
+
+use crate::eval_ops::eval_zir_prim_const;
+use crate::residual::{StageTag, const_to_edge_fact};
+use crate::residual_fold::fold_direct_pure_call;
+use crate::residual_rewrite::{RegionWork, ResidualRewriter};
+
+impl ResidualRewriter<'_> {
+    pub(crate) fn step_const(
+        &mut self,
+        dst_region: RegionId,
+        nid: NodeId,
+        cid: ConstId,
+        old_outs: &[ValueId],
+        span: Span,
+    ) {
+        let Some(cval) = self.src.const_val(cid).cloned() else {
+            let err = ZirError::ConstOutOfBounds {
+                constant: cid,
+                count: self.src.consts.len(),
+            };
+            self.latch(Err::<(), _>(err), ());
+            return;
+        };
+        let fact = const_to_edge_fact(&cval);
+        let res = self
+            .builder
+            .emit_const(dst_region, cval.clone(), fact, span);
+        let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
+        self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+        if self.budget.can_fit_val(&cval) {
+            self.val_consts.insert(old_outs[0], cval.clone());
+        }
+        let _ = self
+            .side_table
+            .insert(old_outs[0], StageTag::StaticConst(cval));
+    }
+
+    pub(crate) fn step_load_param(
+        &mut self,
+        rw: &RegionWork,
+        nid: NodeId,
+        index: u32,
+        old_outs: &[ValueId],
+        out_facts: &[EdgeFact],
+        span: Span,
+    ) {
+        let src_pvid = self
+            .src
+            .regions
+            .get(rw.src_region)
+            .and_then(|r| r.params.get(index as usize))
+            .copied();
+        if rw.spliced {
+            self.val_map[old_outs[0].index()] = Some(rw.spliced_params[index as usize]);
+        } else {
+            let res =
+                self.builder
+                    .emit_load_param(rw.dst_region, index, out_facts[0].clone(), span);
+            let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
+            self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+        }
+        if let Some(pvid) = src_pvid
+            && let Some(cval) = self.val_consts.get(&pvid).cloned()
+        {
+            self.val_consts.insert(old_outs[0], cval);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prim rewrite threads region, node id, op, inputs, outputs, facts, and span"
+    )]
+    pub(crate) fn step_prim(
+        &mut self,
+        dst_region: RegionId,
+        nid: NodeId,
+        op: PrimOp,
+        old_ins: &[ValueId],
+        old_outs: &[ValueId],
+        out_facts: &[EdgeFact],
+        span: Span,
+    ) {
+        if !old_outs.is_empty()
+            && old_ins.iter().all(|v| self.val_consts.contains_key(v))
+            && self.budget.tick()
+            && let Some(cval) = eval_zir_prim_const(
+                op,
+                old_ins,
+                |v| self.val_consts.get(&v),
+                self.budget.max_pow_bits(),
+            )
+            && self.budget.charge_val(&cval)
+        {
+            self.emit_folded_const(dst_region, nid, old_outs, cval, span);
+            return;
+        }
+        let new_ins = self.map_vals(old_ins);
+        let res = self
+            .builder
+            .emit_prim(dst_region, op, &new_ins, out_facts[0].clone(), span);
+        let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
+        self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "apply rewrite threads region, node id, target, inputs, outputs, facts, and span"
+    )]
+    pub(crate) fn step_apply(
+        &mut self,
+        dst_region: RegionId,
+        nid: NodeId,
+        target: ApplyTarget,
+        old_ins: &[ValueId],
+        old_outs: &[ValueId],
+        out_facts: &[EdgeFact],
+        span: Span,
+    ) {
+        if let ApplyTarget::Direct(old_fid) = target
+            && old_outs.len() == 1
+            && self
+                .func_is_pure
+                .get(old_fid.index())
+                .copied()
+                .unwrap_or(false)
+        {
+            let folded = if old_ins.is_empty()
+                && let Some(cval) = self.settled_fn_consts.get(&old_fid).cloned()
+                && self.budget.tick()
+            {
+                Some(cval)
+            } else if old_ins.iter().all(|v| self.val_consts.contains_key(v)) {
+                fold_direct_pure_call(
+                    self.src,
+                    old_fid,
+                    old_ins,
+                    &self.val_consts,
+                    self.settled_fn_consts,
+                    &self.func_is_pure,
+                    self.interner,
+                    &mut self.fold_cache,
+                    &mut self.budget,
+                )
+            } else {
+                None
+            };
+            if let Some(cval) = folded
+                && self.budget.charge_val(&cval)
+            {
+                self.emit_folded_const(dst_region, nid, old_outs, cval, span);
+                return;
+            }
+        }
+        let new_ins = self.map_vals(old_ins);
+        let new_target = match target {
+            ApplyTarget::Direct(fid) => ApplyTarget::Direct(self.func_map[fid.index()]),
+            ApplyTarget::Indirect => ApplyTarget::Indirect,
+        };
+        let res = self
+            .builder
+            .emit_apply(dst_region, new_target, &new_ins, out_facts, span);
+        let (new_nid, outs) = self.latch(res, (NodeId(0), Vec::new()));
+        self.record_node_outs(nid, new_nid, old_outs, &outs);
+    }
+
+    fn emit_folded_const(
+        &mut self,
+        dst_region: RegionId,
+        nid: NodeId,
+        old_outs: &[ValueId],
+        cval: ConstVal,
+        span: Span,
+    ) {
+        let fact = const_to_edge_fact(&cval);
+        let res = self
+            .builder
+            .emit_const(dst_region, cval.clone(), fact, span);
+        let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
+        self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+        self.val_consts.insert(old_outs[0], cval.clone());
+        let _ = self
+            .side_table
+            .insert(old_outs[0], StageTag::StaticConst(cval));
+        self.folded_values += 1;
+    }
+
+    pub(crate) fn copy_metadata(&mut self) {
+        for info in &self.src.remaps {
+            if let Some(new_nid) = self.node_map.get(info.node.index()).copied().flatten() {
+                let mut cloned = info.clone();
+                cloned.node = new_nid;
+                let res = self.builder.attach_remap(cloned);
+                self.latch(res, ());
+            }
+        }
+        let mut seen_kp: FastHashSet<ValueId> = FastHashSet::default();
+        for kp in &self.src.keypaths {
+            let Some(new_vid) = self.val_map.get(kp.value.index()).copied().flatten() else {
+                continue;
+            };
+            if !seen_kp.insert(new_vid) {
+                continue;
+            }
+            let mut cloned = kp.clone();
+            cloned.value = new_vid;
+            let mut all_ok = true;
+            if let Some(src_vid) = cloned.source {
+                if let Some(mapped_src) = self.val_map.get(src_vid.index()).copied().flatten() {
+                    if mapped_src == new_vid {
+                        cloned.source = None;
+                        cloned.transform = zed_zir::LineageTransform::Root;
+                    } else {
+                        cloned.source = Some(mapped_src);
+                    }
+                } else {
+                    all_ok = false;
+                }
+            }
+            let mut new_steps = Vec::with_capacity(kp.keypath.len());
+            for step in kp.keypath.as_slice() {
+                if let KeyStep::DynamicKey(dv) = step {
+                    if let Some(mapped) = self.val_map.get(dv.index()).copied().flatten()
+                        && mapped != new_vid
+                    {
+                        new_steps.push(KeyStep::DynamicKey(mapped));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                } else {
+                    new_steps.push(step.clone());
+                }
+            }
+            if all_ok {
+                cloned.keypath = KeyPath::from_steps(new_steps);
+                let res = self.builder.attach_keypath(cloned);
+                self.latch(res, ());
+            }
+        }
+    }
+}

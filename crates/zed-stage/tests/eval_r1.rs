@@ -244,7 +244,7 @@ fn pe_cache_value_conversions_and_residual_helpers_cover_all_variants() {
             assert!(is_unboxed_scalar_fact(&fact));
         }
         let kv = const_to_kernel_value(v);
-        if !matches!(v, ConstVal::F32(_) | ConstVal::Bytes(_)) {
+        if !matches!(v, ConstVal::F32(_)) {
             assert_eq!(kernel_value_to_const(&kv), Some(v.clone()));
         }
         let key = PeCache::key_for_expr(ExprId(idx as u32), &[(DefId(idx as u32), v)]);

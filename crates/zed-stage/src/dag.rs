@@ -2,8 +2,6 @@
 //! CSR graphs, Tarjan SCC condensation, Kahn topological ranking, and
 //! Bourdoncle Weak Topological Ordering (WTO).
 
-use std::collections::VecDeque;
-
 use zed_ds::{
     Arena, DiGraph, DiGraphBuilder, Id, NodeId, WtoElem, bourdoncle_wto_all, tarjan_scc, topo_sort,
 };
@@ -12,6 +10,8 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId};
 use zed_zir::ConstVal;
+
+use crate::dag_cycle;
 
 /// Compact `Copy` handle for a fact node in [`CompileDag`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -370,125 +370,6 @@ impl CompileDag {
     /// BFS witness anchored at the canonically smallest `Once` vertex.
     #[must_use]
     pub fn extract_once_cycle_witnesses(&self, waiting: &[bool]) -> Vec<CycleWitness> {
-        let (wait_nodes, to_local, g) = self.build_waiting_subgraph(waiting);
-        if wait_nodes.is_empty() {
-            return Vec::new();
-        }
-        let scc = tarjan_scc(&g);
-        let mut witnesses = Vec::new();
-        for comp in &scc.components {
-            let mut members: Vec<usize> = comp.iter().map(|n| n.index()).collect();
-            members.sort_unstable();
-            let in_comp = |loc: usize| members.binary_search(&loc).is_ok();
-            let has_external_pred = members.iter().any(|&u_loc| {
-                self.incoming(wait_nodes[u_loc]).iter().any(|&(p_glob, _)| {
-                    to_local[p_glob.index()].is_some_and(|p_loc| !in_comp(p_loc as usize))
-                })
-            });
-            if has_external_pred {
-                continue;
-            }
-            let Some(&anchor_loc) = members.iter().find(|&&loc| {
-                self.node(wait_nodes[loc])
-                    .is_some_and(|nd| nd.kind.class() == NodeClass::Once)
-            }) else {
-                continue;
-            };
-            if let Some(path) = shortest_cycle_bfs(&g, anchor_loc, &wait_nodes, &in_comp) {
-                witnesses.push(CycleWitness {
-                    once_node: wait_nodes[anchor_loc],
-                    cycle_nodes: path,
-                });
-            }
-        }
-        witnesses.sort_by_key(|w| w.once_node);
-        witnesses
+        dag_cycle::extract_once_cycle_witnesses(self, waiting)
     }
-
-    fn build_waiting_subgraph(
-        &self,
-        waiting: &[bool],
-    ) -> (Vec<CompileNodeId>, Vec<Option<u32>>, DiGraph) {
-        let mut wait_nodes = Vec::new();
-        let mut to_local = vec![None; self.len()];
-        for (i, &is_w) in waiting.iter().enumerate() {
-            if is_w {
-                to_local[i] = Some(wait_nodes.len() as u32);
-                wait_nodes.push(CompileNodeId(i as u32));
-            }
-        }
-        let mut b = DiGraphBuilder::with_nodes(wait_nodes.len());
-        for (u_loc, &u_glob) in wait_nodes.iter().enumerate() {
-            for &(v_glob, _) in self.outgoing(u_glob) {
-                if let Some(v_loc) = to_local[v_glob.index()] {
-                    b.add_edge(NodeId(u_loc as u32), NodeId(v_loc));
-                }
-            }
-        }
-        (wait_nodes, to_local, b.build())
-    }
-}
-
-fn shortest_cycle_bfs(
-    g: &DiGraph,
-    start: usize,
-    wait_nodes: &[CompileNodeId],
-    in_comp: &impl Fn(usize) -> bool,
-) -> Option<Vec<CompileNodeId>> {
-    let n = g.node_count();
-    let mut parent: Vec<Option<usize>> = vec![None; n];
-    let mut visited = vec![false; n];
-    let mut q = VecDeque::new();
-
-    for &succ in g.successors(NodeId(start as u32)) {
-        let s = succ.index();
-        if !in_comp(s) {
-            continue;
-        }
-        if s == start {
-            return Some(vec![wait_nodes[start], wait_nodes[start]]);
-        }
-        if !visited[s] {
-            visited[s] = true;
-            parent[s] = Some(start);
-            q.push_back(s);
-        }
-    }
-
-    while let Some(u) = q.pop_front() {
-        for &succ in g.successors(NodeId(u as u32)) {
-            let v = succ.index();
-            if !in_comp(v) {
-                continue;
-            }
-            if v == start {
-                return Some(reconstruct_cycle(start, u, &parent, wait_nodes));
-            }
-            if !visited[v] {
-                visited[v] = true;
-                parent[v] = Some(u);
-                q.push_back(v);
-            }
-        }
-    }
-    None
-}
-
-fn reconstruct_cycle(
-    start: usize,
-    end: usize,
-    parent: &[Option<usize>],
-    wait_nodes: &[CompileNodeId],
-) -> Vec<CompileNodeId> {
-    let mut rev = vec![wait_nodes[start], wait_nodes[end]];
-    let mut cur = end;
-    while let Some(p) = parent[cur] {
-        rev.push(wait_nodes[p]);
-        if p == start {
-            break;
-        }
-        cur = p;
-    }
-    rev.reverse();
-    rev
 }

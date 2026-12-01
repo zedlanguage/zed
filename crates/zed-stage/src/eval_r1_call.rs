@@ -1,0 +1,319 @@
+//! Pure R1 call dispatch for `eval_r1`: parenthesized callee resolution,
+//! omitted default parameter evaluation, and sound 3-way failure-atom bubbling.
+
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefKind, Resolution};
+use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Param, Type as AstType, TypeId as AstTypeId};
+use zed_zir::ConstVal;
+
+use crate::eval_ops::{
+    ScopeFrames, const_val_mem_bytes, eval_prelude_const, match_call_args_partial,
+};
+use crate::eval_r1::{EvalBudget, EvalCtx, EvalStep, ResidualReason, push_val};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomParamFit {
+    Accept,
+    Bubble,
+    Unknown,
+}
+
+enum FitTask {
+    Enter(AstTypeId),
+    CombineOr(usize),
+    CombineAnd(usize),
+}
+
+pub(crate) fn finish_eval_call(
+    ctx: &EvalCtx<'_>,
+    call_id: ExprId,
+    argc: usize,
+    scopes: &mut ScopeFrames,
+    work: &mut Vec<EvalStep>,
+    vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
+) -> Result<(), ResidualReason> {
+    let start = vals.len().saturating_sub(argc);
+    let args: Vec<ConstVal> = vals.drain(start..).collect();
+    let drained_bytes: usize = args.iter().map(const_val_mem_bytes).sum();
+    budget.release_bytes(drained_bytes);
+    let (callee_id, ast_args) = match ctx.ast.expr(call_id) {
+        Some(Expr::Call { callee, args }) => (*callee, args.as_slice()),
+        _ => return Err(ResidualReason::RuntimeFailure),
+    };
+    let Some(Resolution::Single(def_id)) = ctx
+        .resolved
+        .expr_resolution(call_id)
+        .or_else(|| ctx.resolved.expr_resolution(callee_id))
+    else {
+        return Err(ResidualReason::NonStaticOperand);
+    };
+    if let Some(info) = ctx.resolved.defs.get(*def_id)
+        && matches!(info.kind, DefKind::Prelude { is_func: true })
+        && let Some(name) = ctx.interner.resolve(info.name)
+    {
+        if ast_args.iter().any(|a| a.label.is_some()) {
+            return Err(ResidualReason::NonStaticOperand);
+        }
+        let out = eval_prelude_const(name, &args)?;
+        return push_val(out, vals, budget);
+    }
+    let Some((decl_id, param_names, body)) = ctx.pure_fns.funcs.get(def_id) else {
+        return Err(ResidualReason::Impure);
+    };
+    if args.is_empty()
+        && param_names.is_empty()
+        && let Some(val) = ctx.pure_fns.settled_zero_arg.get(def_id)
+    {
+        return push_val(val.clone(), vals, budget);
+    }
+    let assigned = match_call_args_partial(param_names, ast_args, args)?;
+    let ast_params = match ctx.ast.decl(*decl_id) {
+        Some(Decl::Function { params, .. } | Decl::Method { params, .. }) => params.as_slice(),
+        _ => &[],
+    };
+    if let Some(atom_val) = first_bubbled_atom_arg(ctx.ast, ctx.interner, ast_params, &assigned)? {
+        return push_val(atom_val, vals, budget);
+    }
+
+    let mut frame: FastHashMap<SymId, ConstVal> = FastHashMap::default();
+    let mut missing_defaults: Vec<(SymId, Option<AstTypeId>, ExprId)> = Vec::new();
+    for (idx, (&pname, slot)) in param_names.iter().zip(assigned).enumerate() {
+        if let Some(v) = slot {
+            frame.insert(pname, v);
+        } else if let Some(param) = ast_params.get(idx)
+            && let Some(def_expr) = param.default
+        {
+            missing_defaults.push((pname, param.ty, def_expr));
+        } else {
+            return Err(ResidualReason::NonStaticOperand);
+        }
+    }
+    let frame_bytes: usize = frame.values().map(const_val_mem_bytes).sum();
+    budget.charge_bytes(frame_bytes)?;
+    scopes.push_call(frame, frame_bytes);
+    work.push(EvalStep::PopCallFrame);
+    work.push(EvalStep::Enter(*body));
+    for (pname, pty, def_expr) in missing_defaults.into_iter().rev() {
+        work.push(EvalStep::BindCallDefault(pname, pty));
+        work.push(EvalStep::Enter(def_expr));
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_call_default_arg(
+    ctx: &EvalCtx<'_>,
+    sym: SymId,
+    param_ty: Option<AstTypeId>,
+    scopes: &mut ScopeFrames,
+    work: &mut Vec<EvalStep>,
+    vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
+) -> Result<(), ResidualReason> {
+    let val = vals.pop().ok_or(ResidualReason::RuntimeFailure)?;
+    let new_bytes = const_val_mem_bytes(&val);
+    if let ConstVal::Atom(tag) = val {
+        match classify_atom_param_fit(ctx.ast, ctx.interner, param_ty, tag) {
+            AtomParamFit::Accept => {}
+            AtomParamFit::Bubble => {
+                budget.release_bytes(new_bytes);
+                while let Some(step) = work.pop() {
+                    if matches!(step, EvalStep::PopCallFrame) {
+                        break;
+                    }
+                }
+                budget.release_bytes(scopes.pop_call());
+                return push_val(val, vals, budget);
+            }
+            AtomParamFit::Unknown => {
+                budget.release_bytes(new_bytes);
+                return Err(ResidualReason::NonStaticOperand);
+            }
+        }
+    }
+    let freed = scopes.bind_local(sym, val, new_bytes);
+    budget.release_bytes(freed);
+    Ok(())
+}
+
+fn first_bubbled_atom_arg(
+    ast: &AstArena,
+    interner: &Interner,
+    params: &[Param],
+    assigned: &[Option<ConstVal>],
+) -> Result<Option<ConstVal>, ResidualReason> {
+    for (param, slot) in params.iter().zip(assigned.iter()) {
+        if let Some(ConstVal::Atom(tag)) = slot {
+            match classify_atom_param_fit(ast, interner, param.ty, *tag) {
+                AtomParamFit::Accept => {}
+                AtomParamFit::Bubble => return Ok(Some(ConstVal::Atom(*tag))),
+                AtomParamFit::Unknown => return Err(ResidualReason::NonStaticOperand),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Iteratively classifies whether a parameter type annotation accepts a bare
+/// atom `#tag`, provably rejects it (must bubble), or requires full type
+/// resolution (fail closed to dynamic residualization).
+pub(crate) fn classify_atom_param_fit(
+    ast: &AstArena,
+    interner: &Interner,
+    param_ty: Option<AstTypeId>,
+    tag: SymId,
+) -> AtomParamFit {
+    let Some(root_ty) = param_ty else {
+        return AtomParamFit::Unknown;
+    };
+    let mut tasks = vec![FitTask::Enter(root_ty)];
+    let mut results: Vec<AtomParamFit> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            FitTask::Enter(tid) => step_fit_type(ast, interner, tid, tag, &mut tasks, &mut results),
+            FitTask::CombineOr(n) => {
+                let start = results.len().saturating_sub(n);
+                let mut saw_accept = false;
+                let mut all_bubble = true;
+                for f in results.drain(start..) {
+                    saw_accept |= f == AtomParamFit::Accept;
+                    all_bubble &= f == AtomParamFit::Bubble;
+                }
+                results.push(if saw_accept {
+                    AtomParamFit::Accept
+                } else if all_bubble {
+                    AtomParamFit::Bubble
+                } else {
+                    AtomParamFit::Unknown
+                });
+            }
+            FitTask::CombineAnd(n) => {
+                let start = results.len().saturating_sub(n);
+                let mut saw_bubble = false;
+                let mut all_accept = true;
+                for f in results.drain(start..) {
+                    saw_bubble |= f == AtomParamFit::Bubble;
+                    all_accept &= f == AtomParamFit::Accept;
+                }
+                results.push(if saw_bubble {
+                    AtomParamFit::Bubble
+                } else if all_accept {
+                    AtomParamFit::Accept
+                } else {
+                    AtomParamFit::Unknown
+                });
+            }
+        }
+    }
+    results.pop().unwrap_or(AtomParamFit::Unknown)
+}
+
+fn step_fit_type(
+    ast: &AstArena,
+    interner: &Interner,
+    tid: AstTypeId,
+    tag: SymId,
+    tasks: &mut Vec<FitTask>,
+    results: &mut Vec<AtomParamFit>,
+) {
+    match ast.ty(tid) {
+        Some(AstType::Atom(sym)) => results.push(if *sym == tag {
+            AtomParamFit::Accept
+        } else {
+            AtomParamFit::Bubble
+        }),
+        Some(AstType::AnyAtom) => results.push(AtomParamFit::Accept),
+        Some(AstType::Name(path)) if path.len() == 1 => {
+            let fit = match interner.resolve(path[0]) {
+                Some("any") => AtomParamFit::Accept,
+                Some(
+                    "int" | "bool" | "f64" | "f32" | "f16" | "bf16" | "rat" | "Utf8String"
+                    | "Bytes" | "Unit" | "never",
+                ) => AtomParamFit::Bubble,
+                _ => AtomParamFit::Unknown,
+            };
+            results.push(fit);
+        }
+        Some(
+            AstType::AtomApply { .. }
+            | AstType::LitInt { .. }
+            | AstType::LitRat { .. }
+            | AstType::LitFloat { .. }
+            | AstType::LitBool(_)
+            | AstType::LitString(_)
+            | AstType::Range { .. }
+            | AstType::Array(_)
+            | AstType::Tuple(_)
+            | AstType::Record(_)
+            | AstType::Arrow { .. },
+        ) => results.push(AtomParamFit::Bubble),
+        Some(AstType::Or(xs)) if !xs.is_empty() => {
+            tasks.push(FitTask::CombineOr(xs.len()));
+            tasks.extend(xs.iter().rev().map(|&x| FitTask::Enter(x)));
+        }
+        Some(AstType::And(xs)) if !xs.is_empty() => {
+            tasks.push(FitTask::CombineAnd(xs.len()));
+            tasks.extend(xs.iter().rev().map(|&x| FitTask::Enter(x)));
+        }
+        _ => results.push(AtomParamFit::Unknown),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_span::Span;
+
+    use super::*;
+
+    #[test]
+    fn atom_param_fit_classifies_unions_intersections_any_and_unknown_precisely() {
+        let mut interner = Interner::new();
+        let mut ast = AstArena::new();
+        let sp = Span::synthetic();
+        let ok = interner.intern("ok");
+        let bad = interner.intern("bad");
+        let any_sym = interner.intern("any");
+        let int_sym = interner.intern("int");
+        let alias_sym = interner.intern("MyInt");
+
+        let t_ok = ast.alloc_type(AstType::Atom(ok), sp);
+        let t_any_atom = ast.alloc_type(AstType::AnyAtom, sp);
+        let t_any = ast.alloc_type(AstType::Name(vec![any_sym]), sp);
+        let t_int = ast.alloc_type(AstType::Name(vec![int_sym]), sp);
+        let t_alias = ast.alloc_type(AstType::Name(vec![alias_sym]), sp);
+        let t_or_unk = ast.alloc_type(AstType::Or(vec![t_int, t_alias]), sp);
+        let t_and_acc = ast.alloc_type(AstType::And(vec![t_ok, t_any]), sp);
+        let t_and_bub = ast.alloc_type(AstType::And(vec![t_alias, t_int]), sp);
+        let t_and_unk = ast.alloc_type(AstType::And(vec![t_alias, t_ok]), sp);
+
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, None, bad),
+            AtomParamFit::Unknown
+        );
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, Some(t_any_atom), bad),
+            AtomParamFit::Accept
+        );
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, Some(t_any), bad),
+            AtomParamFit::Accept
+        );
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, Some(t_or_unk), bad),
+            AtomParamFit::Unknown
+        );
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, Some(t_and_acc), ok),
+            AtomParamFit::Accept
+        );
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, Some(t_and_bub), bad),
+            AtomParamFit::Bubble
+        );
+        assert_eq!(
+            classify_atom_param_fit(&ast, &interner, Some(t_and_unk), ok),
+            AtomParamFit::Unknown
+        );
+    }
+}

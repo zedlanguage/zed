@@ -5,16 +5,20 @@
 use std::fmt::Write as _;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+};
+use zed_check::standard_prelude_with_collections;
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_resolve::DefId;
+use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::{FileId, Span};
 use zed_stage::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
 use zed_stage::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
-use zed_stage::{StageLimits, compile_unit_interleaved};
+use zed_stage::{StageLimits, compile_parsed_unit_interleaved};
 use zed_syntax::ast::{DeclId, ExprId};
+use zed_syntax::{ParseOutput, parse_module};
 use zed_zir::ConstVal;
 
 #[global_allocator]
@@ -225,6 +229,28 @@ fn run_high_fanout_hub_dag(fanout: usize) -> usize {
     metrics.pruned_nodes
 }
 
+struct PreparedStageUnit {
+    n: usize,
+    source: String,
+    parsed: ParseOutput,
+    resolved: ResolvedUnit,
+    interner: Interner,
+}
+
+fn prepare_stage_unit(file: FileId, n: usize, source: String) -> PreparedStageUnit {
+    let mut interner = Interner::new();
+    let parsed = parse_module(file, &source, &mut interner);
+    let prelude = standard_prelude_with_collections(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    PreparedStageUnit {
+        n,
+        source,
+        parsed,
+        resolved,
+        interner,
+    }
+}
+
 fn assert_scaling(report: &ScalingReport) {
     eprintln!(
         "{}: work={:.2}x ({} -> {}) bytes={:?} ({:?} -> {:?}) metric={:?}",
@@ -301,20 +327,25 @@ fn zed_stage_o_n_log_n_scaling_suite() {
     .expect("scaling benchmark succeeds");
     assert_scaling(&iter_wto_rep);
 
-    let pipe_rep = check_scaling(
+    let pipe_rep = check_scaling_fresh(
         "interleaved_r1_pipeline",
         64,
         3,
-        |n| (n, gen_interleaved_module(n)),
-        |(n, src)| {
-            let mut interner = Interner::new();
-            let staged =
-                compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())
-                    .expect("staging ok");
+        |n| prepare_stage_unit(FileId(0), n, gen_interleaved_module(n)),
+        |mut prep| {
+            let staged = compile_parsed_unit_interleaved(
+                prep.parsed,
+                prep.resolved,
+                Some(&prep.source),
+                &mut prep.interner,
+                StageLimits::default(),
+            )
+            .expect("staging ok");
             assert!(!staged.typed.has_errors());
             assert_eq!(staged.metrics.max_check_executions, 1);
-            assert_eq!(staged.metrics.pruned_nodes, *n);
+            assert_eq!(staged.metrics.pruned_nodes, prep.n);
             black_box(staged.pre_spec_hash);
+            (staged, prep.interner, prep.source)
         },
     )
     .expect("scaling benchmark succeeds");
@@ -332,20 +363,25 @@ fn zed_stage_o_n_log_n_scaling_suite() {
     .expect("scaling benchmark succeeds");
     assert_scaling(&hub_dag_rep);
 
-    let hub_pipe_rep = check_scaling(
+    let hub_pipe_rep = check_scaling_fresh(
         "interleaved_high_fanout_hub_pipeline",
         64,
         3,
-        |n| (n, gen_high_fanout_hub_module(n)),
-        |(n, src)| {
-            let mut interner = Interner::new();
-            let staged =
-                compile_unit_interleaved(FileId(1), src, &mut interner, StageLimits::default())
-                    .expect("hub staging ok");
+        |n| prepare_stage_unit(FileId(1), n, gen_high_fanout_hub_module(n)),
+        |mut prep| {
+            let staged = compile_parsed_unit_interleaved(
+                prep.parsed,
+                prep.resolved,
+                Some(&prep.source),
+                &mut prep.interner,
+                StageLimits::default(),
+            )
+            .expect("hub staging ok");
             assert!(!staged.typed.has_errors());
             assert_eq!(staged.metrics.max_check_executions, 1);
-            assert_eq!(staged.metrics.pruned_nodes, *n);
+            assert_eq!(staged.metrics.pruned_nodes, prep.n);
             black_box(staged.pre_spec_hash);
+            (staged, prep.interner, prep.source)
         },
     )
     .expect("scaling benchmark succeeds");

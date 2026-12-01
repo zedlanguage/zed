@@ -2,38 +2,31 @@
 //! wiring `zed-check::cone`, [`CompileDag`], [`PeBarrierScheduler`], `eval_r1`,
 //! `PreSpecZir` elaboration, and [`crate::ResidualZir`] folding.
 
-use zed_check::cone::{
-    GuardDecision, KnownFacts, PendingPeBarrier, check_expr_frontier, check_guard_frontier,
-    const_val_to_type,
-};
+use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
     CheckInputs, CheckMode, FnContext, TypeEnv, check_struct_defaults,
     check_unit_overload_coherence, standard_prelude_with_collections,
 };
 use zed_diag::Severity;
-use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
-use zed_resolve::{DefId, resolve_unit};
+use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
-use zed_syntax::ast::{Decl, DeclId, Expr, ExprId};
-use zed_syntax::parse_module;
-use zed_types::{TypeId, extract_atoms};
-use zed_zir::ConstVal;
+use zed_syntax::ast::{Decl, DeclId, ExprId};
+use zed_syntax::{ParseOutput, parse_module};
+use zed_types::TypeId;
 
 pub use crate::StagedUnit;
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind};
-use crate::dag_build::build_unit_compile_dag;
+use crate::dag_build::{BuiltUnitDag, IfJoinInfo, build_unit_compile_dag};
 use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
-use crate::stage_guard::{
-    apply_guard_decision, check_stage_limit_errors, compute_guard_feeders, emit_blocked_check_diag,
-    eval_cached_expr, limit_err_from_reason,
-};
+use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
     ElabFoldOut, bind_fn_params, check_top_bind_decl, elaborate_and_fold, fn_return_ctx,
-    prune_resolved_builtin_method_errors, seed_unit_headers, verify_fn_return,
+    seed_unit_headers, verify_fn_return,
 };
+use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
 
 /// Compiles `source` through the interleaved `Check <-> PE` compilation DAG,
@@ -47,7 +40,19 @@ pub fn compile_unit_interleaved(
 ) -> Result<StagedUnit, StageError> {
     let parsed = parse_module(file, source, interner);
     let prelude = standard_prelude_with_collections(interner);
-    let mut resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    compile_parsed_unit_interleaved(parsed, resolved, Some(source), interner, limits)
+}
+
+/// Runs the interleaved `Check <-> PE` compilation DAG and residual ZIR builder
+/// over an already-parsed and already-resolved unit.
+pub fn compile_parsed_unit_interleaved(
+    parsed: ParseOutput,
+    mut resolved: ResolvedUnit,
+    source: Option<&str>,
+    interner: &mut Interner,
+    limits: StageLimits,
+) -> Result<StagedUnit, StageError> {
     let built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
 
     let mut env = TypeEnv::new(&resolved, interner);
@@ -55,7 +60,7 @@ pub fn compile_unit_interleaved(
         ast: &parsed.arena,
         resolved: &resolved,
         interner,
-        source: Some(source),
+        source,
     };
     seed_unit_headers(&mut env, &inputs, &parsed.top_decls);
 
@@ -63,18 +68,32 @@ pub fn compile_unit_interleaved(
         purity: built.pure_fns.purity.clone(),
         ..PureFnTable::default()
     };
-    let (metrics, known, pe_cache_hits, pe_cache_misses) =
-        run_interleaved_dag(&built, inputs, &mut env, &mut active_pure_fns, limits)?;
+    let dag_out = run_interleaved_dag(&built, inputs, &mut env, &mut active_pure_fns, limits)?;
     let typed = env.into_typed_unit();
-    prune_resolved_builtin_method_errors(&parsed.arena, &typed, interner, &mut resolved);
+    prune_resolved_builtin_method_errors(
+        &parsed.arena,
+        &typed,
+        interner,
+        &dag_out.pruned_dead_exprs,
+        &mut resolved,
+    );
 
     let can_elab = parsed.errors.is_empty()
         && resolved.errors.is_empty()
         && !typed.has_errors()
-        && metrics.refused_cycles.is_empty();
+        && dag_out.metrics.refused_cycles.is_empty();
     let folded = if can_elab {
         let zargs = &active_pure_fns.settled_zero_arg;
-        elaborate_and_fold(&parsed, &resolved, &typed, &known, zargs, interner)?
+        elaborate_and_fold(
+            &parsed,
+            &resolved,
+            &typed,
+            &dag_out.known,
+            &dag_out.pruned_if_arms,
+            zargs,
+            limits,
+            interner,
+        )?
     } else {
         ElabFoldOut::default()
     };
@@ -82,24 +101,33 @@ pub fn compile_unit_interleaved(
     Ok(StagedUnit {
         parsed,
         resolved,
-        known,
+        known: dag_out.known,
         typed,
-        metrics,
+        metrics: dag_out.metrics,
         elaborated: folded.elaborated,
         residual: folded.residual,
         pre_spec_hash: folded.pre_spec_hash,
-        pe_cache_hits,
-        pe_cache_misses,
+        pe_cache_hits: dag_out.pe_cache_hits,
+        pe_cache_misses: dag_out.pe_cache_misses,
     })
 }
 
+struct InterleavedDagOut {
+    metrics: crate::ScheduleMetrics,
+    known: KnownFacts,
+    pruned_if_arms: FastHashMap<ExprId, bool>,
+    pruned_dead_exprs: Vec<ExprId>,
+    pe_cache_hits: usize,
+    pe_cache_misses: usize,
+}
+
 fn run_interleaved_dag(
-    built: &crate::dag_build::BuiltUnitDag,
+    built: &BuiltUnitDag,
     inputs: CheckInputs<'_>,
     env: &mut TypeEnv,
     active_pure_fns: &mut PureFnTable,
     limits: StageLimits,
-) -> Result<(crate::ScheduleMetrics, KnownFacts, usize, usize), StageError> {
+) -> Result<InterleavedDagOut, StageError> {
     let mut barrier = PendingPeBarrier::new();
     for &(def_id, _) in &built.bind_defs {
         barrier.block_def(def_id);
@@ -115,8 +143,11 @@ fn run_interleaved_dag(
         active_pure_fns,
         arm_parent_if: &built.arm_parent_if,
         if_join_nodes: &built.if_join_nodes,
+        guard_prune_subtrees: &built.guard_prune_subtrees,
         arm_narrowings: FastHashMap::default(),
         arm_results: FastHashMap::default(),
+        pruned_if_arms: FastHashMap::default(),
+        pruned_dead_exprs: Vec::new(),
         limits,
         pe_cache: PeCache::new(),
         limit_error: None,
@@ -133,12 +164,14 @@ fn run_interleaved_dag(
         &exec.errored_nodes,
     )?;
     check_unit_overload_coherence(exec.env, &exec.inputs);
-    Ok((
+    Ok(InterleavedDagOut {
         metrics,
-        exec.known,
-        exec.pe_cache.hits,
-        exec.pe_cache.misses,
-    ))
+        known: exec.known,
+        pruned_if_arms: exec.pruned_if_arms,
+        pruned_dead_exprs: exec.pruned_dead_exprs,
+        pe_cache_hits: exec.pe_cache.hits,
+        pe_cache_misses: exec.pe_cache.misses,
+    })
 }
 
 pub(crate) struct InterleavedExecutor<'a> {
@@ -149,9 +182,12 @@ pub(crate) struct InterleavedExecutor<'a> {
     pub(crate) all_pure_fns: &'a PureFnTable,
     pub(crate) active_pure_fns: &'a mut PureFnTable,
     pub(crate) arm_parent_if: &'a FastHashMap<CompileNodeId, ExprId>,
-    pub(crate) if_join_nodes: &'a FastHashMap<CompileNodeId, ExprId>,
+    pub(crate) if_join_nodes: &'a FastHashMap<CompileNodeId, IfJoinInfo>,
+    pub(crate) guard_prune_subtrees: &'a FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
     pub(crate) arm_narrowings: FastHashMap<CompileNodeId, Vec<(DefId, TypeId)>>,
     pub(crate) arm_results: FastHashMap<ExprId, Vec<TypeId>>,
+    pub(crate) pruned_if_arms: FastHashMap<ExprId, bool>,
+    pub(crate) pruned_dead_exprs: Vec<ExprId>,
     pub(crate) limits: StageLimits,
     pub(crate) pe_cache: PeCache,
     pub(crate) limit_error: Option<StageError>,
@@ -164,8 +200,8 @@ impl DagExecutor for InterleavedExecutor<'_> {
     fn execute_check(&mut self, dag: &CompileDag, node_id: CompileNodeId) -> CheckOutcome {
         let out = match dag.node(node_id).map(|n| &n.kind) {
             Some(CompileNodeKind::CheckDecl { decl, def }) => {
-                if let Some(&if_expr) = self.if_join_nodes.get(&node_id) {
-                    self.check_if_join_node(*decl, *def, if_expr)
+                if let Some(info) = self.if_join_nodes.get(&node_id) {
+                    self.check_if_join_node(node_id, *decl, *def, info)
                 } else {
                     self.check_decl_node(*decl, *def)
                 }
@@ -191,7 +227,7 @@ impl DagExecutor for InterleavedExecutor<'_> {
                 if_expr,
                 then_node,
                 else_node,
-            }) => self.eval_guard_pe(*decl, *if_expr, *then_node, *else_node),
+            }) => self.eval_guard_pe(node_id, *decl, *if_expr, *then_node, *else_node),
             _ => PeOutcome::Residualized,
         };
         if matches!(out, PeOutcome::Poisoned) {
@@ -208,7 +244,7 @@ impl InterleavedExecutor<'_> {
         }
     }
 
-    fn has_new_error(&self, diag_before: usize) -> bool {
+    pub(crate) fn has_new_error(&self, diag_before: usize) -> bool {
         self.env.diags[diag_before..]
             .iter()
             .any(|dg| dg.severity == Severity::Error)
@@ -347,20 +383,30 @@ impl InterleavedExecutor<'_> {
 
     pub(crate) fn check_if_join_node(
         &mut self,
+        node_id: CompileNodeId,
         decl: DeclId,
         def: Option<DefId>,
-        if_expr: ExprId,
+        info: &IfJoinInfo,
     ) -> CheckOutcome {
         let diag_before = self.env.diags.len();
-        let tys = self.arm_results.remove(&if_expr).unwrap_or_default();
+        let tys = self.arm_results.remove(&info.if_expr).unwrap_or_default();
         let joined = if tys.is_empty() {
             self.env.arena.unit
         } else {
             self.env.arena.union(tys)
         };
-        self.env.set_expr_type(if_expr, joined);
+        self.env.set_expr_type(info.if_expr, joined);
+        for &blk in &info.wrapper_blocks {
+            self.env.set_expr_type(blk, joined);
+        }
+        if !info.is_root {
+            if let Some(&parent_if) = self.arm_parent_if.get(&node_id) {
+                self.arm_results.entry(parent_if).or_default().push(joined);
+            }
+            return CheckOutcome::SettledDynamic;
+        }
         let fn_ctx = fn_return_ctx(self.env, &self.inputs, decl);
-        verify_fn_return(self.env, &self.inputs, decl, if_expr, joined, fn_ctx);
+        verify_fn_return(self.env, &self.inputs, decl, info.if_expr, joined, fn_ctx);
         if self.has_new_error(diag_before) {
             CheckOutcome::Poisoned
         } else {
@@ -380,120 +426,5 @@ impl InterleavedExecutor<'_> {
                 self.active_pure_fns.settled_zero_arg.insert(d, val);
             }
         }
-    }
-
-    pub(crate) fn eval_bind_pe(
-        &mut self,
-        dag: &CompileDag,
-        node_id: CompileNodeId,
-        decl: DeclId,
-        def: Option<DefId>,
-    ) -> PeOutcome {
-        let Some(Decl::Bind { value, .. }) = self.inputs.ast.decl(decl) else {
-            return PeOutcome::Residualized;
-        };
-        let outcome = self.eval_cached(*value);
-        if let Some(d) = def {
-            self.barrier.unblock_def(d);
-        }
-        match outcome {
-            PeEvalOutcome::Evaluated(val) => {
-                self.known.const_exprs.insert(value.0, val.clone());
-                if let Some(d) = def {
-                    self.known.const_defs.insert(d, val.clone());
-                    let cty = const_val_to_type(&mut self.env.arena, &val);
-                    self.env.set_def_type(d, cty);
-                }
-                PeOutcome::Evaluated(val)
-            }
-            PeEvalOutcome::Residualized { reason } => {
-                if let Some(err) = limit_err_from_reason(reason, self.limits) {
-                    let feeders = self
-                        .guard_feeders
-                        .get_or_insert_with(|| compute_guard_feeders(dag));
-                    if feeders.get(node_id.index()).copied().unwrap_or(false) {
-                        self.record_limit_error(err);
-                        return PeOutcome::Poisoned;
-                    }
-                    self.deferred_limit_errors.push((node_id, err));
-                }
-                PeOutcome::Residualized
-            }
-        }
-    }
-
-    fn eval_guard_pe(
-        &mut self,
-        decl: DeclId,
-        if_expr: ExprId,
-        then_node: Option<CompileNodeId>,
-        else_node: Option<CompileNodeId>,
-    ) -> PeOutcome {
-        let diag_before = self.env.diags.len();
-        let mark = self.env.begin_tx();
-        let _ = bind_fn_params(self.env, &self.inputs, decl);
-        let decision =
-            check_guard_frontier(self.env, &self.inputs, &self.known, &self.barrier, if_expr);
-        if let Some(Expr::If { cond, .. }) = self.inputs.ast.expr(if_expr)
-            && let Some(&cty) = self.env.expr_types.get(cond.0)
-        {
-            let atoms = extract_atoms(&mut self.env.arena, cty);
-            if atoms != self.env.arena.never {
-                self.arm_results.entry(if_expr).or_default().push(atoms);
-            }
-        }
-        self.env.rollback_branch_narrowings(mark);
-        if self.has_new_error(diag_before) {
-            return PeOutcome::Poisoned;
-        }
-        if matches!(decision, GuardDecision::BothLive { .. })
-            && let Some(Expr::If { cond, .. }) = self.inputs.ast.expr(if_expr)
-        {
-            match self.eval_cached(*cond) {
-                PeEvalOutcome::Evaluated(ConstVal::Bool(b)) => {
-                    self.known.const_exprs.insert(cond.0, ConstVal::Bool(b));
-                    let cty = self.env.arena.bool_lit(b);
-                    self.env.set_expr_type(*cond, cty);
-                    if !b && else_node.is_none() {
-                        self.arm_results
-                            .entry(if_expr)
-                            .or_default()
-                            .push(self.env.arena.unit);
-                    }
-                    return PeOutcome::PrunedArms {
-                        value: ConstVal::Bool(b),
-                        pruned: if b { else_node } else { then_node }.into_iter().collect(),
-                    };
-                }
-                PeEvalOutcome::Residualized { reason } => {
-                    if let Some(err) = limit_err_from_reason(reason, self.limits) {
-                        self.record_limit_error(err);
-                        return PeOutcome::Poisoned;
-                    }
-                }
-                PeEvalOutcome::Evaluated(_) => {}
-            }
-        }
-        apply_guard_decision(
-            self.env,
-            &self.inputs,
-            &mut self.arm_narrowings,
-            &mut self.arm_results,
-            if_expr,
-            then_node,
-            else_node,
-            decision,
-        )
-    }
-
-    fn eval_cached(&mut self, expr: ExprId) -> PeEvalOutcome {
-        eval_cached_expr(
-            &self.inputs,
-            &self.known,
-            self.active_pure_fns,
-            self.limits,
-            &mut self.pe_cache,
-            expr,
-        )
     }
 }

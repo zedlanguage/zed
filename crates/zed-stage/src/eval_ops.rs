@@ -1,65 +1,18 @@
 //! Pure R1 scalar/prelude operations, IEEE 754 surface equality, `zed-kernel`
-//! value conversion, BLAKE3 content-addressed PE memo cache, lexical scope
-//! frames, and labeled call argument binding.
+//! value conversion, lexical scope frames, and labeled call argument binding.
 
 use zed_check::lit::{parse_float_lexeme, parse_int_lexeme};
-use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_kernel::{BuiltinAtoms, EvalConfig, MemoryPorts, Value, eval_with_ports};
 use zed_num::{CanonF32, CanonF64, Int};
-use zed_resolve::DefId;
-use zed_syntax::ast::{BinOp, CallArg, ExprId, UnaryOp};
+use zed_syntax::ast::{BinOp, CallArg, UnaryOp};
 use zed_types::FloatKind;
 use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::StageLimits;
+pub use crate::eval_cache::PeCache;
 use crate::eval_r1::{PeEvalOutcome, ResidualReason};
-
-/// Content-addressed BLAKE3 memo table preventing duplicate PE executions.
-#[derive(Clone, Debug, Default)]
-pub struct PeCache {
-    entries: FastHashMap<Digest, PeEvalOutcome>,
-    /// Number of cache lookups satisfied without re-evaluating.
-    pub hits: usize,
-    /// Number of cache misses that executed evaluation.
-    pub misses: usize,
-}
-
-impl PeCache {
-    /// Creates an empty memo table.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Computes a deterministic domain-separated BLAKE3 content key for `(expr, deps)`.
-    #[must_use]
-    pub fn key_for_expr(expr: ExprId, deps: &[(DefId, &ConstVal)]) -> Digest {
-        let mut h = Hasher::new(Domain::Value);
-        h.write_u32(expr.0);
-        for (def, val) in deps {
-            h.write_u32(def.0);
-            hash_const_val(&mut h, val);
-        }
-        h.finish()
-    }
-
-    /// Looks up a cached PE outcome by content digest.
-    pub fn get(&mut self, key: &Digest) -> Option<PeEvalOutcome> {
-        if let Some(v) = self.entries.get(key) {
-            self.hits += 1;
-            Some(v.clone())
-        } else {
-            self.misses += 1;
-            None
-        }
-    }
-
-    /// Inserts a settled PE outcome into the cache.
-    pub fn insert(&mut self, key: Digest, outcome: PeEvalOutcome) {
-        self.entries.insert(key, outcome);
-    }
-}
 
 /// Converts a `zed-kernel` [`Value`] to a ZIR [`ConstVal`] when representable.
 #[must_use]
@@ -71,6 +24,7 @@ pub fn kernel_value_to_const(val: &Value) -> Option<ConstVal> {
         Value::Rat(r) => Some(ConstVal::Rat(r.clone())),
         Value::F64(f) => Some(ConstVal::F64(*f)),
         Value::Str(s) => Some(ConstVal::Str(s.clone())),
+        Value::Bytes(b) => Some(ConstVal::Bytes(b.clone())),
         Value::Atom { name, payload } if payload.is_empty() => Some(ConstVal::Atom(*name)),
         _ => None,
     }
@@ -87,7 +41,7 @@ pub fn const_to_kernel_value(val: &ConstVal) -> Value {
         ConstVal::F64(f) => Value::F64(*f),
         ConstVal::F32(f) => Value::F64(CanonF64::new(f64::from(f.get()))),
         ConstVal::Str(s) => Value::Str(s.clone()),
-        ConstVal::Bytes(b) => Value::Str(String::from_utf8_lossy(b).into_owned()),
+        ConstVal::Bytes(b) => Value::Bytes(b.clone()),
         ConstVal::Atom(sym) => Value::atom(*sym),
     }
 }
@@ -129,7 +83,8 @@ pub fn eval_kernel_term_metered(
     }
 }
 
-/// Estimates heap/word footprint of `val` in bytes for `StageLimits::mem_limit_bytes`.
+/// Estimates heap/word footprint of `val` in bytes in strict `O(1)` time for
+/// `StageLimits::mem_limit_bytes`.
 #[must_use]
 pub fn const_val_mem_bytes(val: &ConstVal) -> usize {
     match val {
@@ -138,11 +93,24 @@ pub fn const_val_mem_bytes(val: &ConstVal) -> usize {
         | ConstVal::F64(_)
         | ConstVal::F32(_)
         | ConstVal::Atom(_) => 16,
-        ConstVal::Int(n) => 16 + n.to_string().len(),
-        ConstVal::Rat(r) => 32 + r.to_string().len(),
+        ConstVal::Int(n) => int_mem_bytes(n),
+        ConstVal::Rat(r) => 32 + int_payload_bytes(&r.num()) + int_payload_bytes(&r.den()),
         ConstVal::Str(s) => 24 + s.len(),
         ConstVal::Bytes(b) => 24 + b.len(),
     }
+}
+
+fn int_payload_bytes(n: &Int) -> usize {
+    let bytes = (n.bit_len() as usize).div_ceil(8) + usize::from(n.is_negative());
+    if n.as_small().is_some() {
+        bytes
+    } else {
+        24 + bytes
+    }
+}
+
+fn int_mem_bytes(n: &Int) -> usize {
+    16 + int_payload_bytes(n)
 }
 
 /// Lexically scoped call and block environment frames for `eval_r1`, tracking
@@ -218,12 +186,13 @@ impl ScopeFrames {
     }
 }
 
-/// Maps positional and labeled call arguments to formal parameter names.
-pub(crate) fn bind_call_args(
+/// Maps positional and labeled call arguments to formal parameter slots,
+/// leaving omitted parameters as `None` for callee default evaluation.
+pub(crate) fn match_call_args_partial(
     param_names: &[SymId],
     ast_args: &[CallArg],
     arg_vals: Vec<ConstVal>,
-) -> Result<FastHashMap<SymId, ConstVal>, ResidualReason> {
+) -> Result<Vec<Option<ConstVal>>, ResidualReason> {
     if ast_args.len() != arg_vals.len() {
         return Err(ResidualReason::RuntimeFailure);
     }
@@ -251,12 +220,7 @@ pub(crate) fn bind_call_args(
         }
         assigned[slot] = Some(val);
     }
-    let mut frame = FastHashMap::default();
-    for (&pname, slot) in param_names.iter().zip(assigned) {
-        let v = slot.ok_or(ResidualReason::NonStaticOperand)?;
-        frame.insert(pname, v);
-    }
-    Ok(frame)
+    Ok(assigned)
 }
 
 /// IEEE 754 surface equality matching `zed-kernel` (`-0.0 == +0.0`, `NaN != NaN`).
@@ -322,6 +286,7 @@ pub(crate) fn apply_unary(op: UnaryOp, val: ConstVal) -> Result<ConstVal, Residu
     match (op, val) {
         (UnaryOp::Neg, ConstVal::Int(n)) => Ok(ConstVal::Int(n.neg())),
         (UnaryOp::Neg, ConstVal::F64(f)) => Ok(ConstVal::F64(CanonF64::new(-f.get()))),
+        (UnaryOp::Neg, ConstVal::F32(f)) => Ok(ConstVal::F32(CanonF32::new(-f.get()))),
         (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
         _ => Err(ResidualReason::RuntimeFailure),
     }
@@ -361,6 +326,18 @@ pub(crate) fn apply_binary(
         (BinOp::Div, ConstVal::F64(a), ConstVal::F64(b)) => {
             Ok(ConstVal::F64(CanonF64::new(a.get() / b.get())))
         }
+        (BinOp::Add, ConstVal::F32(a), ConstVal::F32(b)) => {
+            Ok(ConstVal::F32(CanonF32::new(a.get() + b.get())))
+        }
+        (BinOp::Sub, ConstVal::F32(a), ConstVal::F32(b)) => {
+            Ok(ConstVal::F32(CanonF32::new(a.get() - b.get())))
+        }
+        (BinOp::Mul, ConstVal::F32(a), ConstVal::F32(b)) => {
+            Ok(ConstVal::F32(CanonF32::new(a.get() * b.get())))
+        }
+        (BinOp::Div, ConstVal::F32(a), ConstVal::F32(b)) => {
+            Ok(ConstVal::F32(CanonF32::new(a.get() / b.get())))
+        }
         (BinOp::Eq, a, b) => Ok(ConstVal::Bool(const_surface_eq(&a, &b))),
         (BinOp::Ne, a, b) => Ok(ConstVal::Bool(!const_surface_eq(&a, &b))),
         (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a < b)),
@@ -371,6 +348,10 @@ pub(crate) fn apply_binary(
         (BinOp::Le, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() <= b.get())),
         (BinOp::Gt, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() > b.get())),
         (BinOp::Ge, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() >= b.get())),
+        (BinOp::Lt, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() < b.get())),
+        (BinOp::Le, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() <= b.get())),
+        (BinOp::Gt, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() > b.get())),
+        (BinOp::Ge, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() >= b.get())),
         (BinOp::Concat, ConstVal::Str(mut a), ConstVal::Str(b)) => {
             a.push_str(&b);
             Ok(ConstVal::Str(a))
@@ -425,40 +406,82 @@ const fn prim_to_binop(op: PrimOp) -> Option<BinOp> {
     }
 }
 
-pub(crate) fn hash_const_val(h: &mut Hasher, val: &ConstVal) {
-    match val {
-        ConstVal::Unit => h.write_tag(0),
-        ConstVal::Bool(b) => {
-            h.write_tag(1);
-            h.write_bool(*b);
-        }
-        ConstVal::Int(n) => {
-            h.write_tag(2);
-            h.write_str(&n.to_string());
-        }
-        ConstVal::Rat(r) => {
-            h.write_tag(3);
-            h.write_str(&r.to_string());
-        }
-        ConstVal::F64(f) => {
-            h.write_tag(4);
-            h.write_u64(f.to_bits());
-        }
-        ConstVal::F32(f) => {
-            h.write_tag(5);
-            h.write_u32(f.to_bits());
-        }
-        ConstVal::Str(s) => {
-            h.write_tag(6);
-            h.write_str(s);
-        }
-        ConstVal::Bytes(b) => {
-            h.write_tag(7);
-            h.write_bytes(b);
-        }
-        ConstVal::Atom(sym) => {
-            h.write_tag(8);
-            h.write_u32(sym.0);
-        }
+#[cfg(test)]
+mod tests {
+    use zed_num::Int;
+    use zed_zir::{ConstVal, PrimOp, ValueId};
+
+    use super::*;
+
+    #[test]
+    fn eval_ops_edge_branches_cover_min_max_ge_and_missing_zir_operands() {
+        let i2 = ConstVal::Int(Int::from(2));
+        let i5 = ConstVal::Int(Int::from(5));
+        assert_eq!(
+            eval_prelude_const("min", &[i5.clone(), i2.clone()]),
+            Ok(i2.clone())
+        );
+        assert_eq!(
+            eval_prelude_const("max", &[i2.clone(), i5.clone()]),
+            Ok(i5.clone())
+        );
+
+        let v0 = ValueId(0);
+        let v1 = ValueId(1);
+        assert_eq!(eval_zir_prim_const(PrimOp::Neg, &[v0], |_| None, 64), None);
+        assert_eq!(eval_zir_prim_const(PrimOp::Not, &[v0], |_| None, 64), None);
+        assert_eq!(eval_zir_prim_const(PrimOp::Abs, &[v0], |_| None, 64), None);
+        assert_eq!(
+            eval_zir_prim_const(PrimOp::And, &[v0, v1], |_| None, 64),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(PrimOp::Or, &[v0, v1], |_| None, 64),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(PrimOp::Add, &[v0, v1], |_| None, 64),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(
+                PrimOp::And,
+                &[v0, v1],
+                |v| Some(if v == v0 { &i5 } else { &i2 }),
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(
+                PrimOp::Or,
+                &[v0, v1],
+                |v| Some(if v == v0 { &i5 } else { &i2 }),
+                64
+            ),
+            None
+        );
+        let bt = ConstVal::Bool(true);
+        assert_eq!(
+            eval_zir_prim_const(PrimOp::And, &[v0, v1], |v| (v == v0).then_some(&bt), 64),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(PrimOp::Or, &[v0, v1], |v| (v == v0).then_some(&bt), 64),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(PrimOp::Add, &[v0, v1], |v| (v == v0).then_some(&i5), 64),
+            None
+        );
+        assert_eq!(
+            eval_zir_prim_const(
+                PrimOp::Ge,
+                &[v0, v1],
+                |v| Some(if v == v0 { &i5 } else { &i2 }),
+                64
+            ),
+            Some(ConstVal::Bool(true))
+        );
     }
 }

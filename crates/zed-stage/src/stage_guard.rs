@@ -1,9 +1,9 @@
-//! Fail-closed stage limit propagation (`S4-03`), DAG reachability queries,
-//! content-addressed PE memo lookup, and blocked-check diagnostics (`S4-09`).
+//! Fail-closed stage limit propagation, DAG reachability queries,
+//! content-addressed PE memo lookup, and blocked-check diagnostics.
 
 use std::collections::VecDeque;
 
-use zed_check::cone::{GuardDecision, KnownFacts};
+use zed_check::cone::GuardDecision;
 use zed_check::{CheckInputs, TypeEnv};
 use zed_diag::{DiagCode, DiagDoc};
 use zed_ds::Id;
@@ -14,9 +14,9 @@ use zed_syntax::ast::ExprId;
 use zed_types::TypeId;
 use zed_zir::ConstVal;
 
-use crate::ast_walk::collect_expr_def_refs;
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
-use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable, ResidualReason, eval_r1_expr};
+pub(crate) use crate::eval_cache::eval_cached_expr;
+use crate::eval_r1::ResidualReason;
 use crate::pe_barrier::PeOutcome;
 use crate::{StageError, StageLimits};
 
@@ -52,7 +52,8 @@ pub(crate) const fn limit_err_from_reason(
 
 /// Computes in `O(V + E)` (reverse BFS) the boolean mask of nodes that reach
 /// any `GuardSelect` node or `PeOutcome` edge along a non-empty outgoing path,
-/// so a resource limit at any marked node could alter dead-arm pruning (`S4-03`).
+/// so a resource limit at any marked node fails closed instead of altering
+/// dead-arm pruning.
 #[must_use]
 pub(crate) fn compute_guard_feeders(dag: &CompileDag) -> Vec<bool> {
     let n = dag.len();
@@ -79,41 +80,6 @@ pub(crate) fn compute_guard_feeders(dag: &CompileDag) -> Vec<bool> {
         }
     }
     feeds
-}
-
-/// Evaluates `expr` via `pe_cache` using settled `known` constants and
-/// `active_pure_fns` under `limits`.
-pub(crate) fn eval_cached_expr(
-    inputs: &CheckInputs<'_>,
-    known: &KnownFacts,
-    active_pure_fns: &PureFnTable,
-    limits: StageLimits,
-    pe_cache: &mut PeCache,
-    expr: ExprId,
-) -> PeEvalOutcome {
-    let mut refs = Vec::new();
-    collect_expr_def_refs(inputs.ast, inputs.resolved, expr, &mut refs);
-    refs.sort_unstable();
-    refs.dedup();
-    let deps: Vec<(DefId, &ConstVal)> = refs
-        .iter()
-        .filter_map(|&d| known.const_defs.get(&d).map(|v| (d, v)))
-        .collect();
-    let key = PeCache::key_for_expr(expr, &deps);
-    if let Some(cached) = pe_cache.get(&key) {
-        return cached;
-    }
-    let outcome = eval_r1_expr(
-        inputs.ast,
-        inputs.resolved,
-        inputs.interner,
-        expr,
-        &known.const_defs,
-        active_pure_fns,
-        limits,
-    );
-    pe_cache.insert(key, outcome.clone());
-    outcome
 }
 
 /// Checks in `O(V + E)` total whether a fatal or error-reaching deferred stage
@@ -222,7 +188,7 @@ mod tests {
 
     use super::*;
     use crate::dag::CompileDag;
-    use crate::eval_r1::{PeCache, PureFnTable};
+    use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable, eval_r1_expr};
     use crate::pe_barrier::CheckOutcome;
     use crate::pipeline::InterleavedExecutor;
     use crate::unit_env::{check_top_bind_decl, seed_unit_headers};
@@ -334,7 +300,9 @@ g() -> int = if true { k + 4 } else { 0 };
         // 2-5. Top expr, fn body, if arm, and GuardDecision::Blocked (`pipeline` + `stage_guard`)
         let all_pure = PureFnTable::default();
         let mut active_pure = PureFnTable::default();
-        let empty_map = FastHashMap::default();
+        let empty_arms = FastHashMap::default();
+        let empty_joins = FastHashMap::default();
+        let empty_subtrees = FastHashMap::default();
         let mut exec = InterleavedExecutor {
             inputs,
             env: &mut env,
@@ -342,10 +310,13 @@ g() -> int = if true { k + 4 } else { 0 };
             barrier,
             all_pure_fns: &all_pure,
             active_pure_fns: &mut active_pure,
-            arm_parent_if: &empty_map,
-            if_join_nodes: &empty_map,
+            arm_parent_if: &empty_arms,
+            if_join_nodes: &empty_joins,
+            guard_prune_subtrees: &empty_subtrees,
             arm_narrowings: FastHashMap::default(),
             arm_results: FastHashMap::default(),
+            pruned_if_arms: FastHashMap::default(),
+            pruned_dead_exprs: Vec::new(),
             limits: StageLimits::default(),
             pe_cache: PeCache::new(),
             limit_error: None,
@@ -414,8 +385,13 @@ g() -> int = if true { k + 4 } else { 0 };
             exec.check_decl_node(zed_syntax::ast::DeclId(99_999), None),
             CheckOutcome::SettledDynamic
         ));
+        let dummy_join = crate::dag_build::IfJoinInfo {
+            if_expr: ExprId(99_999),
+            wrapper_blocks: Vec::new(),
+            is_root: true,
+        };
         assert!(matches!(
-            exec.check_if_join_node(f_decl, None, ExprId(99_999)),
+            exec.check_if_join_node(sig_n, f_decl, None, &dummy_join),
             CheckOutcome::Poisoned
         ));
         assert!(matches!(

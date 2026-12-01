@@ -7,15 +7,15 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_num::DEFAULT_POW_MAX_BITS;
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, Stmt, UnaryOp};
+use zed_syntax::ast::{
+    AstArena, BinOp, Decl, DeclId, Expr, ExprId, Stmt, TypeId as AstTypeId, UnaryOp,
+};
 use zed_zir::{ConstVal, Purity};
 
 use crate::StageLimits;
 use crate::ast_walk::unwrap_decl_id;
-use crate::eval_ops::{
-    ScopeFrames, apply_binary, apply_unary, bind_call_args, eval_prelude_const, parse_float_const,
-    parse_int_const,
-};
+use crate::eval_ops::{ScopeFrames, apply_binary, apply_unary, parse_float_const, parse_int_const};
+use crate::eval_r1_call::{bind_call_default_arg, finish_eval_call};
 use crate::purity::{is_expr_syntactically_pure, propagate_transitive_impurity};
 
 pub use crate::eval_ops::{
@@ -72,7 +72,11 @@ impl PureFnTable {
         };
         match ast.decl(cur) {
             Some(Decl::Function { params, body, .. }) => {
-                let pure = is_expr_syntactically_pure(ast, *body);
+                let pure = is_expr_syntactically_pure(ast, *body)
+                    && params
+                        .iter()
+                        .filter_map(|p| p.default)
+                        .all(|d| is_expr_syntactically_pure(ast, d));
                 self.purity
                     .insert(def_id, if pure { Purity::Pure } else { Purity::Impure });
                 if pure {
@@ -98,7 +102,7 @@ impl PureFnTable {
     }
 }
 
-struct EvalBudget {
+pub(crate) struct EvalBudget {
     steps_used: u64,
     work_limit: u64,
     mem_used: usize,
@@ -124,7 +128,7 @@ impl EvalBudget {
         }
     }
 
-    fn charge_bytes(&mut self, bytes: usize) -> Result<(), ResidualReason> {
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), ResidualReason> {
         self.mem_used = self.mem_used.saturating_add(bytes);
         if self.mem_used > self.mem_limit {
             Err(ResidualReason::MemoryLimitExceeded)
@@ -133,7 +137,7 @@ impl EvalBudget {
         }
     }
 
-    fn release_bytes(&mut self, bytes: usize) {
+    pub(crate) fn release_bytes(&mut self, bytes: usize) {
         self.mem_used = self.mem_used.saturating_sub(bytes);
     }
 
@@ -147,7 +151,8 @@ impl EvalBudget {
 
     fn max_pow_bits(&self) -> u64 {
         let rem = self.mem_limit.saturating_sub(self.mem_used);
-        (rem as u64).saturating_mul(8).min(DEFAULT_POW_MAX_BITS)
+        let payload = rem.saturating_sub(16);
+        (payload as u64).saturating_mul(8).min(DEFAULT_POW_MAX_BITS)
     }
 }
 
@@ -178,17 +183,17 @@ pub fn eval_r1_expr(
     }
 }
 
-struct EvalCtx<'a> {
-    ast: &'a AstArena,
-    resolved: &'a ResolvedUnit,
-    interner: &'a Interner,
-    known_consts: &'a FastHashMap<DefId, ConstVal>,
-    pure_fns: &'a PureFnTable,
+pub(crate) struct EvalCtx<'a> {
+    pub(crate) ast: &'a AstArena,
+    pub(crate) resolved: &'a ResolvedUnit,
+    pub(crate) interner: &'a Interner,
+    pub(crate) known_consts: &'a FastHashMap<DefId, ConstVal>,
+    pub(crate) pure_fns: &'a PureFnTable,
 }
 
-enum EvalStep {
+pub(crate) enum EvalStep {
     Enter(ExprId),
-    LookupPun(SymId),
+    LookupPun(ExprId, usize, SymId),
     Unary(UnaryOp),
     Binary(BinOp),
     ShortLhs(BinOp, ExprId),
@@ -197,6 +202,7 @@ enum EvalStep {
     PopBlockScope,
     PopCallFrame,
     BindLocal(SymId),
+    BindCallDefault(SymId, Option<AstTypeId>),
     PushUnit,
     Discard,
 }
@@ -234,11 +240,8 @@ fn eval_expr_iter(
             EvalStep::Enter(eid) => {
                 enter_eval_expr(ctx, eid, scopes, &mut work, &mut vals, budget)?;
             }
-            EvalStep::LookupPun(sym) => {
-                let v = scopes
-                    .lookup_local(sym)
-                    .cloned()
-                    .ok_or(ResidualReason::NonStaticOperand)?;
+            EvalStep::LookupPun(call_id, arg_idx, sym) => {
+                let v = eval_pun_lookup(ctx, call_id, arg_idx, sym, scopes)?;
                 push_val(v, &mut vals, budget)?;
             }
             EvalStep::Unary(op) => {
@@ -278,6 +281,9 @@ fn eval_expr_iter(
                 let new_bytes = const_val_mem_bytes(&val);
                 let freed = scopes.bind_local(sym, val, new_bytes);
                 budget.release_bytes(freed);
+            }
+            EvalStep::BindCallDefault(sym, param_ty) => {
+                bind_call_default_arg(ctx, sym, param_ty, scopes, &mut work, &mut vals, budget)?;
             }
             EvalStep::PushUnit => push_val(ConstVal::Unit, &mut vals, budget)?,
             EvalStep::Discard => {
@@ -345,11 +351,11 @@ fn enter_eval_expr(
         }
         Expr::Call { args, .. } => {
             work.push(EvalStep::CallFinish(eid, args.len()));
-            for a in args.iter().rev() {
+            for (idx, a) in args.iter().enumerate().rev() {
                 if let Some(e) = a.value {
                     work.push(EvalStep::Enter(e));
                 } else if let Some(lbl) = a.label {
-                    work.push(EvalStep::LookupPun(lbl));
+                    work.push(EvalStep::LookupPun(eid, idx, lbl));
                 } else {
                     return Err(ResidualReason::NonStaticOperand);
                 }
@@ -361,7 +367,7 @@ fn enter_eval_expr(
     }
 }
 
-fn push_val(
+pub(crate) fn push_val(
     val: ConstVal,
     vals: &mut Vec<ConstVal>,
     budget: &mut EvalBudget,
@@ -369,6 +375,32 @@ fn push_val(
     budget.charge_val(&val)?;
     vals.push(val);
     Ok(())
+}
+
+fn eval_pun_lookup(
+    ctx: &EvalCtx<'_>,
+    call_id: ExprId,
+    arg_idx: usize,
+    sym: SymId,
+    scopes: &ScopeFrames,
+) -> Result<ConstVal, ResidualReason> {
+    if let Some(Resolution::Single(def_id)) = ctx.resolved.call_arg_pun_resolution(call_id, arg_idx)
+        && ctx
+            .resolved
+            .defs
+            .get(*def_id)
+            .is_some_and(|info| info.kind == DefKind::Value)
+    {
+        return ctx
+            .known_consts
+            .get(def_id)
+            .cloned()
+            .ok_or(ResidualReason::NonStaticOperand);
+    }
+    scopes
+        .lookup_local(sym)
+        .cloned()
+        .ok_or(ResidualReason::NonStaticOperand)
 }
 
 fn eval_name_expr(
@@ -426,52 +458,5 @@ fn enter_block_expr(
             _ => return Err(ResidualReason::NonStaticOperand),
         }
     }
-    Ok(())
-}
-
-fn finish_eval_call(
-    ctx: &EvalCtx<'_>,
-    call_id: ExprId,
-    argc: usize,
-    scopes: &mut ScopeFrames,
-    work: &mut Vec<EvalStep>,
-    vals: &mut Vec<ConstVal>,
-    budget: &mut EvalBudget,
-) -> Result<(), ResidualReason> {
-    let start = vals.len().saturating_sub(argc);
-    let args: Vec<ConstVal> = vals.drain(start..).collect();
-    let drained_bytes: usize = args.iter().map(const_val_mem_bytes).sum();
-    budget.release_bytes(drained_bytes);
-    let ast_args = match ctx.ast.expr(call_id) {
-        Some(Expr::Call { args, .. }) => args.as_slice(),
-        _ => return Err(ResidualReason::RuntimeFailure),
-    };
-    let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(call_id) else {
-        return Err(ResidualReason::NonStaticOperand);
-    };
-    if let Some(info) = ctx.resolved.defs.get(*def_id)
-        && matches!(info.kind, DefKind::Prelude { is_func: true })
-        && let Some(name) = ctx.interner.resolve(info.name)
-    {
-        if ast_args.iter().any(|a| a.label.is_some()) {
-            return Err(ResidualReason::NonStaticOperand);
-        }
-        let out = eval_prelude_const(name, &args)?;
-        return push_val(out, vals, budget);
-    }
-    let Some((_, param_names, body)) = ctx.pure_fns.funcs.get(def_id) else {
-        return Err(ResidualReason::Impure);
-    };
-    if args.is_empty()
-        && param_names.is_empty()
-        && let Some(val) = ctx.pure_fns.settled_zero_arg.get(def_id)
-    {
-        return push_val(val.clone(), vals, budget);
-    }
-    let frame = bind_call_args(param_names, ast_args, args)?;
-    let frame_bytes: usize = frame.values().map(const_val_mem_bytes).sum();
-    budget.charge_bytes(frame_bytes)?;
-    scopes.push_call(frame, frame_bytes);
-    work.extend([EvalStep::PopCallFrame, EvalStep::Enter(*body)]);
     Ok(())
 }
