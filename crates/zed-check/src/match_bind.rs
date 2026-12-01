@@ -15,8 +15,9 @@ use zed_types::{
 use crate::diag::or_pat_binding_mismatch_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
+use crate::match_or::FlatAtomUnionIndex;
 use crate::match_pat::LoweredArmPat;
-use crate::ty_lower::lower_type;
+use crate::narrow::lower_is_test_type;
 
 /// Metadata captured for one `Pat::Or` site encountered inside an arm pattern.
 #[derive(Clone, Debug)]
@@ -44,12 +45,8 @@ enum BindStep {
         in_top_or_chain: bool,
     },
     FinishOr {
-        or_pid: PatId,
-        or_pat_idx: PatIdx,
-        or_span: Span,
+        info: OrSiteInfo,
         alts_len: usize,
-        local_ctx_ty: TypeId,
-        is_top_or_chain: bool,
     },
 }
 
@@ -66,6 +63,11 @@ pub(crate) fn bind_and_collect_or_sites(
 ) -> Vec<OrSiteInfo> {
     let mut scopes: Vec<BindMap> = vec![BTreeMap::new()];
     let mut or_sites: Vec<OrSiteInfo> = Vec::new();
+    let atom_index = if matches!(inputs.ast.pat(root_pid), Some(Pat::Or(_))) {
+        FlatAtomUnionIndex::try_build(&env.arena, root_ty)
+    } else {
+        None
+    };
     let mut work = vec![BindStep::Visit {
         pid: root_pid,
         ty: root_ty,
@@ -98,6 +100,7 @@ pub(crate) fn bind_and_collect_or_sites(
                 env,
                 inputs,
                 pat_arena,
+                atom_index.as_ref(),
                 alt_pid,
                 parent_ty,
                 alt_pat_idx,
@@ -105,26 +108,12 @@ pub(crate) fn bind_and_collect_or_sites(
                 &mut scopes,
                 &mut work,
             ),
-            BindStep::FinishOr {
-                or_pid,
-                or_pat_idx,
-                or_span,
-                alts_len,
-                local_ctx_ty,
-                is_top_or_chain,
-            } => {
+            BindStep::FinishOr { mut info, alts_len } => {
                 let start = scopes.len().saturating_sub(alts_len);
                 let alt_maps: Vec<BindMap> = scopes.drain(start..).collect();
-                let binds_names =
-                    merge_or_bindings(env, inputs.interner, or_span, alt_maps, &mut scopes);
-                or_sites.push(OrSiteInfo {
-                    ast_pat: or_pid,
-                    pat_idx: or_pat_idx,
-                    span: or_span,
-                    local_ctx_ty,
-                    binds_names,
-                    is_top_or_chain,
-                });
+                info.binds_names =
+                    merge_or_bindings(env, inputs.interner, info.span, alt_maps, &mut scopes);
+                or_sites.push(info);
             }
         }
     }
@@ -152,6 +141,7 @@ fn start_or_alt_step(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     pat_arena: &PatArena,
+    atom_index: Option<&FlatAtomUnionIndex>,
     alt_pid: PatId,
     parent_ty: TypeId,
     alt_pat_idx: PatIdx,
@@ -163,7 +153,12 @@ fn start_or_alt_step(
     let is_nested_top_or = in_top_or_chain && matches!(inputs.ast.pat(alt_pid), Some(Pat::Or(_)));
     let alt_ty = if !is_nested_top_or && pat_has_binders_or_nested_or(inputs.ast, alt_pid) {
         let (accept_ty, _) = pat_arena.pat_types(&mut env.arena, alt_pat_idx);
-        narrow_union_type(&mut env.arena, parent_ty, accept_ty).unwrap_or(parent_ty)
+        let fast = atom_index
+            .filter(|idx| idx.source_ty() == parent_ty)
+            .and_then(|idx| idx.narrow_atom(&mut env.arena, accept_ty));
+        fast.unwrap_or_else(|| {
+            narrow_union_type(&mut env.arena, parent_ty, accept_ty).unwrap_or(parent_ty)
+        })
     } else {
         parent_ty
     };
@@ -206,7 +201,8 @@ fn visit_bind_pat(
             binder: Some(sym),
             ty: ast_ty,
         } => {
-            let test_ty = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ast_ty);
+            let test_ty =
+                lower_is_test_type(env, inputs.ast, inputs.resolved, inputs.interner, *ast_ty);
             let narrowed = narrow_union_type(&mut env.arena, ty, test_ty).unwrap_or(test_ty);
             let def_id = match inputs.resolved.pat_resolution(pid) {
                 Some(Resolution::Single(d)) => Some(*d),
@@ -257,12 +253,15 @@ fn visit_bind_or(
         .copied()
         .unwrap_or(lowered.root);
     work.push(BindStep::FinishOr {
-        or_pid: pid,
-        or_pat_idx,
-        or_span,
+        info: OrSiteInfo {
+            ast_pat: pid,
+            pat_idx: or_pat_idx,
+            span: or_span,
+            local_ctx_ty: ty,
+            binds_names: false,
+            is_top_or_chain: in_top_or_chain,
+        },
         alts_len: alts.len(),
-        local_ctx_ty: ty,
-        is_top_or_chain: in_top_or_chain,
     });
     for &alt in alts.iter().rev() {
         let alt_pat_idx = lowered.ast_to_pat.get(&alt).copied().unwrap_or(or_pat_idx);

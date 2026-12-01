@@ -23,7 +23,11 @@ mod extract;
 mod extract_opaque;
 mod piecewise_ast;
 
-pub use cert::hash_witness_certificate;
+pub(crate) use cert::{
+    canonical_verified_call_key, collect_canonical_tables, hash_witness_with_interner_and_targets,
+    hash_witness_with_tables, stable_verified_call_id,
+};
+pub use cert::{hash_witness_certificate, hash_witness_certificate_with_interner};
 pub use diag::{
     E_REMAP_COLLISION, E_REMAP_UNPROVED_INJECTIVE, build_collision_diag, build_refusal_diag,
     catalog_entry_name, format_witness_val,
@@ -106,6 +110,10 @@ pub struct InjectivityCertificate {
     pub witness: InjectivityWitness,
     /// Framed BLAKE3-256 certificate digest (`Domain::Cert`).
     pub digest: ContentAddress,
+    /// Sorted `(SymId.0, spelling)` table for symbol-bearing details in `witness`.
+    pub(crate) canonical_syms: Vec<(u32, String)>,
+    /// Sorted `(target_id, canonical_key)` table for `@injective` calls in `witness`.
+    pub(crate) canonical_targets: Vec<(u32, String)>,
 }
 
 impl InjectivityCertificate {
@@ -117,6 +125,35 @@ impl InjectivityCertificate {
             catalog_version: witness.catalog_version,
             witness,
             digest,
+            canonical_syms: Vec::new(),
+            canonical_targets: Vec::new(),
+        }
+    }
+
+    /// Wraps a verified [`InjectivityWitness`] with an interner-independent
+    /// BLAKE3 digest resolved through `interner`.
+    #[must_use]
+    pub fn from_witness_with_interner(witness: InjectivityWitness, interner: &Interner) -> Self {
+        Self::from_witness_resolved(witness, interner, &[])
+    }
+
+    /// Wraps a verified [`InjectivityWitness`] with canonical symbol spellings
+    /// and `@injective` target keys resolved through `interner`.
+    #[must_use]
+    pub(crate) fn from_witness_resolved(
+        witness: InjectivityWitness,
+        interner: &Interner,
+        extracted_targets: &[(u32, String)],
+    ) -> Self {
+        let (canonical_syms, canonical_targets) =
+            collect_canonical_tables(&witness, interner, extracted_targets);
+        let digest = hash_witness_with_tables(&witness, &canonical_syms, &canonical_targets);
+        Self {
+            catalog_version: witness.catalog_version,
+            witness,
+            digest,
+            canonical_syms,
+            canonical_targets,
         }
     }
 
@@ -125,7 +162,24 @@ impl InjectivityCertificate {
     pub fn verify_digest(&self) -> bool {
         self.catalog_version == self.witness.catalog_version
             && self.catalog_version == INJECTIVITY_CATALOG_VERSION
-            && hash_witness_certificate(&self.witness) == self.digest
+            && hash_witness_with_tables(
+                &self.witness,
+                &self.canonical_syms,
+                &self.canonical_targets,
+            ) == self.digest
+    }
+
+    /// Recomputes and verifies `self.digest` directly against canonical symbol
+    /// spellings from `interner`.
+    #[must_use]
+    pub fn verify_digest_with_interner(&self, interner: &Interner) -> bool {
+        self.catalog_version == self.witness.catalog_version
+            && self.catalog_version == INJECTIVITY_CATALOG_VERSION
+            && hash_witness_with_interner_and_targets(
+                &self.witness,
+                interner,
+                &self.canonical_targets,
+            ) == self.digest
     }
 }
 
@@ -162,8 +216,8 @@ pub fn check_key_map_expr(
     source: Option<&str>,
 ) -> KeyMapCheckResult {
     let (domains, all_exact) = build_coord_domains(ctx);
-    let expr = extract_key_expr(ctx, key_expr);
-    evaluate_extracted(ctx, &expr, &domains, all_exact, site_span, source)
+    let (expr, targets) = extract_key_expr(ctx, key_expr);
+    evaluate_extracted(ctx, &expr, &targets, &domains, all_exact, site_span, source)
 }
 
 /// Checks a surface key-map lambda `k -> body` or `(k, v) -> body` given the
@@ -287,6 +341,7 @@ fn key_param_constraints(ctx: &WitnessContext<'_>) -> Vec<String> {
 fn evaluate_extracted(
     ctx: &WitnessContext<'_>,
     expr: &KeyExpr,
+    targets: &[(u32, String)],
     domains: &[KeyDomain],
     all_exact: bool,
     site_span: Span,
@@ -294,9 +349,9 @@ fn evaluate_extracted(
 ) -> KeyMapCheckResult {
     let key_label = format_key_params_label(ctx);
     match check_injective(expr, domains) {
-        InjectivityOutcome::Proven(witness) => {
-            KeyMapCheckResult::Certified(InjectivityCertificate::from_witness(witness))
-        }
+        InjectivityOutcome::Proven(witness) => KeyMapCheckResult::Certified(
+            InjectivityCertificate::from_witness_resolved(witness, ctx.interner, targets),
+        ),
         InjectivityOutcome::Collision(counterexample) => {
             let valid_in_exact = all_exact
                 || (collision_key_inhabits_params(ctx, &counterexample.first_key)

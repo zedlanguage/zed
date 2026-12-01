@@ -4,11 +4,13 @@ use zed_diag::DiagDoc;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{Expr, ExprId};
 use zed_types::{TypeArena, TypeId, TypeNode, is_subtype, without_atoms};
 use zed_zir::{ConstVal, EdgeFact, Purity};
 
+use crate::cone_walk::walk_expr_preorder;
 use crate::diag::E_TYPE_MISMATCH;
+use crate::diag_constraints::push_constrained_diag;
 use crate::elab::lower_type_to_edge_fact;
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
@@ -284,33 +286,37 @@ pub fn check_guard_frontier(
     bar: &PendingPeBarrier,
     if_expr: ExprId,
 ) -> GuardDecision {
-    let mk_both = |tn, en, ts, es| GuardDecision::BothLive {
-        then_narrowed: tn,
-        else_narrowed: en,
-        then_singletons: ts,
-        else_singletons: es,
-    };
     let (cond, tb, eb) = match inp.ast.expr(if_expr) {
         Some(Expr::If {
             cond,
             then_branch,
             else_branch,
         }) => (*cond, *then_branch, *else_branch),
-        _ => return mk_both(vec![], vec![], vec![], vec![]),
+        _ => {
+            return GuardDecision::BothLive {
+                then_narrowed: vec![],
+                else_narrowed: vec![],
+                then_singletons: vec![],
+                else_singletons: vec![],
+            };
+        }
     };
     let blockers = find_pending_barriers(inp, bar, cond);
     if !blockers.is_empty() {
         return GuardDecision::Blocked { blockers };
     }
-    let decide = |b, from_static| match b {
-        true => GuardDecision::TakeThen {
-            pruned_else: eb,
-            from_static,
-        },
-        false => GuardDecision::TakeElse {
-            pruned_then: tb,
-            from_static,
-        },
+    let decide = |b, from_static| {
+        if b {
+            GuardDecision::TakeThen {
+                pruned_else: eb,
+                from_static,
+            }
+        } else {
+            GuardDecision::TakeElse {
+                pruned_then: tb,
+                from_static,
+            }
+        }
     };
     seed_facts(env, inp, known, cond);
     if let Some(ConstVal::Bool(b)) = known.const_exprs.get(&cond.0) {
@@ -321,20 +327,25 @@ pub fn check_guard_frontier(
     if !is_subtype(&env.arena, found, env.arena.bool_ty).unwrap_or(false) {
         let sp = inp.ast.expr_span(cond).unwrap_or_else(Span::synthetic);
         let msg = "`if` condition must be `bool`";
-        env.push_diag(DiagDoc::error(E_TYPE_MISMATCH, sp, msg));
+        push_constrained_diag(env, inp.interner, DiagDoc::error(E_TYPE_MISMATCH, sp, msg));
     }
     if cond_ty == env.arena.bool_true || cond_ty == env.arena.bool_false {
         return decide(cond_ty == env.arena.bool_true, false);
     }
     let (tu, tn, ts) = probe_branch(env, inp, cond, true);
-    if tu {
+    let (eu, en, es) = probe_branch(env, inp, cond, false);
+    if tu && !eu {
         return decide(false, false);
     }
-    let (eu, en, es) = probe_branch(env, inp, cond, false);
-    if eu {
+    if eu && !tu {
         return decide(true, false);
     }
-    mk_both(tn, en, ts, es)
+    GuardDecision::BothLive {
+        then_narrowed: tn,
+        else_narrowed: en,
+        then_singletons: ts,
+        else_singletons: es,
+    }
 }
 
 /// Converts a settled ZIR [`ConstVal`] into its exact singleton [`TypeId`].
@@ -373,14 +384,16 @@ type ProbeOut = (bool, Vec<(DefId, TypeId)>, Vec<(DefId, ConstVal)>);
 
 fn probe_branch(env: &mut TypeEnv, inp: &CheckInputs<'_>, cond: ExprId, pol: bool) -> ProbeOut {
     let mark = env.begin_tx();
-    let prev = env.unreachable;
+    let (narrow_base, prev) = (env.narrowed_stack.len(), env.unreachable);
     narrow_condition(env, inp.ast, inp.resolved, inp.interner, cond, pol);
     let unreach = env.unreachable && !prev;
     let (mut narrowed, mut singletons) = (Vec::new(), Vec::new());
-    for (def_id, &ty) in env.narrowed.iter() {
-        narrowed.push((def_id, ty));
-        if let Some(c) = extract_singleton_const(&env.arena, ty) {
-            singletons.push((def_id, c));
+    for &def_id in &env.narrowed_stack[narrow_base..] {
+        if let Some(&ty) = env.narrowed.get(def_id) {
+            narrowed.push((def_id, ty));
+            if let Some(c) = extract_singleton_const(&env.arena, ty) {
+                singletons.push((def_id, c));
+            }
         }
     }
     env.rollback_branch_narrowings(mark);
@@ -405,95 +418,4 @@ fn seed_facts(env: &mut TypeEnv, inp: &CheckInputs<'_>, k: &KnownFacts, root: Ex
         }
         true
     });
-}
-
-fn walk_expr_preorder(ast: &AstArena, root: ExprId, mut visit: impl FnMut(ExprId) -> bool) {
-    let mut s = vec![root];
-    while let Some(eid) = s.pop() {
-        if visit(eid) {
-            push_children_rev(ast, eid, &mut s);
-        }
-    }
-}
-
-fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
-    use Expr as E;
-    let Some(expr) = ast.expr(eid) else { return };
-    match expr {
-        E::Unary { operand: e, .. }
-        | E::Is { expr: e, .. }
-        | E::Field { receiver: e, .. }
-        | E::SafeField { receiver: e, .. }
-        | E::ReadFacet { receiver: e, .. } => s.push(*e),
-        E::Binary { lhs: a, rhs: b, .. }
-        | E::InfixCall { lhs: a, rhs: b, .. }
-        | E::Index {
-            receiver: a,
-            index: b,
-        } => s.extend([*b, *a]),
-        E::Range { start, end, .. } => s.extend(end.iter().copied().chain([*start])),
-        E::Tuple(xs) | E::Array(xs) => s.extend(xs.iter().rev().copied()),
-        E::Record(fs) => s.extend(fs.iter().rev().filter_map(|f| f.value)),
-        E::Call { callee: c, args }
-        | E::MethodCall {
-            receiver: c, args, ..
-        } => {
-            s.extend(args.iter().rev().filter_map(|a| a.value).chain([*c]));
-        }
-        E::Lambda { params, body } => {
-            s.push(*body);
-            s.extend(params.iter().rev().filter_map(|p| p.default));
-        }
-        E::If {
-            cond: c,
-            then_branch: t,
-            else_branch: e,
-        } => {
-            s.extend(e.iter().chain([t, c]).copied());
-        }
-        E::Else { expr, arms } => s.extend(arms.iter().rev().map(|a| a.body).chain([*expr])),
-        E::Match { scrutinee, arms } => {
-            for a in arms.iter().rev() {
-                s.push(a.body);
-                s.extend(a.guard);
-            }
-            s.push(*scrutinee);
-        }
-        E::With { base, updates } => s.extend(updates.iter().rev().map(|u| u.value).chain([*base])),
-        E::For { gens, guard, body } => {
-            s.extend([*body].into_iter().chain(*guard));
-            s.extend(gens.iter().rev().map(|g| g.iter));
-        }
-        E::Block { stmts, tail } => push_block_rev(ast, stmts, *tail, s),
-        _ => {}
-    }
-}
-
-fn push_block_rev(ast: &AstArena, stmts: &[StmtId], tail: Option<ExprId>, s: &mut Vec<ExprId>) {
-    s.extend(tail);
-    for &sid in stmts.iter().rev() {
-        let Some(st) = ast.stmt(sid) else { continue };
-        match st {
-            Stmt::Bind { value: e, .. } | Stmt::Expr(e) | Stmt::Push { value: e, .. } => s.push(*e),
-            Stmt::Return(es) => s.extend(es.iter().rev().copied()),
-            Stmt::Decl(did) => {
-                let mut id = *did;
-                while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
-                    id = *decl;
-                }
-                let Some(d) = ast.decl(id) else { continue };
-                match d {
-                    Decl::Function { params, body, .. } | Decl::Method { params, body, .. } => {
-                        s.push(*body);
-                        s.extend(params.iter().rev().filter_map(|p| p.default));
-                    }
-                    Decl::Bind { value: e, .. } | Decl::Push { value: e, .. } | Decl::Expr(e) => {
-                        s.push(*e);
-                    }
-                    _ => {}
-                }
-            }
-            Stmt::Error => {}
-        }
-    }
 }

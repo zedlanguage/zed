@@ -82,16 +82,25 @@ fn run_step(
             span,
         } => finish_top_bind(ctx, def_id, tuple_slot, fact, span, vals),
         LowerStep::FinishCall {
+            call_id,
             kind,
             arg_count,
             ret_fact,
             span,
-        } => finish_call(ctx, kind, arg_count, ret_fact, span, vals),
+        } => finish_call(ctx, call_id, kind, arg_count, ret_fact, span, vals),
         LowerStep::ExecStmt(sid) => exec_stmt(ctx, sid, work),
         LowerStep::FinishBindStmt { targets, span } => {
             let val = pop_val(vals);
             bind_targets(ctx, &targets, val, span);
             Ok(())
+        }
+        LowerStep::BindLocalDef { def_id, name } => {
+            let val = pop_val(vals);
+            ctx.bind_local(def_id, Some(name), val);
+            Ok(())
+        }
+        LowerStep::FinishLocalFunc(st) => {
+            crate::elab::lower_local_decl::finish_zir_local_func(ctx, *st, vals)
         }
         LowerStep::FinishReturnStmt { count, fact, span } => {
             finish_return_stmt(ctx, count, fact, span, vals);

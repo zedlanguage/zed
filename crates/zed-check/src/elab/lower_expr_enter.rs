@@ -445,7 +445,10 @@ pub(crate) fn exec_stmt(
             ctx.non_tail_depth += 1;
             work.push(LowerStep::EnterExpr(e));
         }
-        Stmt::Decl(_) | Stmt::Error => {}
+        Stmt::Decl(did) => {
+            crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work)?;
+        }
+        Stmt::Error => {}
     }
     Ok(())
 }

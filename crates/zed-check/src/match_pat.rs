@@ -16,8 +16,9 @@ use crate::elab::lower_ty::parse_rat_lit;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::lit::{parse_float_pat_type, parse_int_lexeme};
+use crate::narrow::lower_is_test_type;
 use crate::repairs::suggest_field_typo_repairs;
-use crate::ty_lower::{lower_struct_by_def, lower_type};
+use crate::ty_lower::lower_struct_by_def;
 
 /// Output of lowering one `match` arm's AST pattern into [`PatArena`].
 pub(crate) struct LoweredArmPat {
@@ -202,7 +203,8 @@ fn enter_lower_pat(
             Some(lower_range_pat(env, inputs, *low, *kind, *high, span))
         }
         Pat::Is { ty, .. } => {
-            let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
+            let lowered =
+                lower_is_test_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
             Some(PatNode::Exact(lowered))
         }
         Pat::List { .. } => Some(PatNode::Opaque(env.arena.any)),

@@ -1,18 +1,17 @@
 //! Exact numeric literal lexeme parsers and constant bound evaluators shared
 //! across type lowering, occurrence narrowing, and expression synthesis.
 
-use zed_diag::DiagDoc;
 use zed_domains::{
     Bound, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16, Interval,
 };
 use zed_intern::Interner;
 use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int, Rat};
-use zed_span::Span;
-use zed_syntax::ast::{AstArena, Expr, ExprId, RangeKind, UnaryOp};
-use zed_types::{FloatDomain, FloatKind, TypeArena, TypeId, TypeNode};
+use zed_syntax::ast::{AstArena, Expr, ExprId, UnaryOp};
+use zed_types::{FloatDomain, FloatKind, TypeArena, TypeId};
 
-use crate::diag::E_INVALID_RANGE;
-use crate::env::TypeEnv;
+mod range;
+
+pub(crate) use self::range::{RangeSpec, lower_range_refinement, seed_const_bind_defs};
 
 /// Evaluates a constant integer literal expression (including unary `-`).
 #[must_use]
@@ -119,17 +118,21 @@ pub fn parse_float_lexeme(raw: &str, neg: bool) -> Option<(f64, FloatKind)> {
     Some((if neg { -v } else { v }, kind))
 }
 
-/// Interns a singleton float literal type with exact precision suffix handling.
-#[must_use]
-pub fn parse_float_singleton(arena: &mut TypeArena, raw: &str, neg: bool) -> Option<TypeId> {
-    let (v, kind) = parse_float_lexeme(raw, neg)?;
-    let dom = match kind {
+/// Builds a singleton [`FloatDomain`] for `v` at precision `kind`.
+pub(crate) fn float_singleton_domain(v: f64, kind: FloatKind) -> FloatDomain {
+    match kind {
         FloatKind::F64 => FloatDomain::F64(FloatInterval64::singleton(CanonF64::new(v))),
         FloatKind::F32 => FloatDomain::F32(FloatInterval32::singleton(CanonF32::new(v as f32))),
         FloatKind::F16 => FloatDomain::F16(FloatInterval16::singleton(CanonF16::from_f64(v))),
         FloatKind::Bf16 => FloatDomain::Bf16(FloatIntervalBf16::singleton(CanonBf16::from_f64(v))),
-    };
-    Some(arena.float(dom))
+    }
+}
+
+/// Interns a singleton float literal type with exact precision suffix handling.
+#[must_use]
+pub fn parse_float_singleton(arena: &mut TypeArena, raw: &str, neg: bool) -> Option<TypeId> {
+    let (v, kind) = parse_float_lexeme(raw, neg)?;
+    Some(arena.float(float_singleton_domain(v, kind)))
 }
 
 /// Interns the semantic acceptance type of a floating-point `match` literal
@@ -194,109 +197,6 @@ pub fn parse_float_pat_type(arena: &mut TypeArena, raw: &str, neg: bool) -> Opti
         }
     };
     Some(arena.float(dom))
-}
-
-/// Packed AST bounds for [`lower_range_refinement`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RangeSpec {
-    pub(crate) base: TypeId,
-    pub(crate) low: Option<ExprId>,
-    pub(crate) kind: RangeKind,
-    pub(crate) high: Option<ExprId>,
-    pub(crate) span: Span,
-}
-
-/// Refines a lowered integer or float base type by a constant `[lo..=hi]` / `[lo..<hi]` range.
-pub(crate) fn lower_range_refinement(
-    env: &mut TypeEnv,
-    ast: &AstArena,
-    interner: &Interner,
-    spec: RangeSpec,
-) -> TypeId {
-    let RangeSpec {
-        base,
-        low,
-        kind,
-        high,
-        span,
-    } = spec;
-    match env.arena.get(base).cloned() {
-        Some(TypeNode::Int(_)) => {
-            let lo = low
-                .and_then(|e| eval_const_int(ast, interner, e))
-                .map_or(Bound::NegInf, Bound::Finite);
-            let hi = match (kind, high) {
-                (RangeKind::Open, _) | (_, None) => Bound::PosInf,
-                (RangeKind::Through, Some(e)) => {
-                    eval_const_int(ast, interner, e).map_or(Bound::PosInf, Bound::Finite)
-                }
-                (RangeKind::Below, Some(e)) => eval_const_int(ast, interner, e)
-                    .map_or(Bound::PosInf, |v| Bound::Finite(v.sub(&Int::one()))),
-            };
-            let iv = Interval::closed(lo, hi);
-            if iv.is_empty() {
-                env.push_diag(DiagDoc::error(
-                    E_INVALID_RANGE,
-                    span,
-                    "empty or inverted integer range refinement",
-                ));
-                return env.arena.never;
-            }
-            let range_ty = env.arena.int_interval(iv);
-            env.arena.inter([base, range_ty])
-        }
-        Some(TypeNode::Float(fd)) => {
-            let lo = low.and_then(|e| eval_const_f64(ast, interner, e));
-            let hi = high.and_then(|e| eval_const_f64(ast, interner, e));
-            let empty_half_open =
-                kind == RangeKind::Below && lo.zip(hi).is_some_and(|(a, b)| a >= b);
-            let range_ty = env.arena.float(build_float_range(fd.kind(), lo, hi));
-            if empty_half_open || range_ty == env.arena.never {
-                env.push_diag(DiagDoc::error(
-                    E_INVALID_RANGE,
-                    span,
-                    "empty or inverted floating-point range refinement",
-                ));
-                return env.arena.never;
-            }
-            env.arena.inter([base, range_ty])
-        }
-        _ => {
-            env.push_diag(DiagDoc::error(
-                E_INVALID_RANGE,
-                span,
-                "range refinement base must be `int` or a floating-point type",
-            ));
-            env.arena.never
-        }
-    }
-}
-
-fn build_float_range(kind: FloatKind, lo: Option<f64>, hi: Option<f64>) -> FloatDomain {
-    let lo_v = lo.unwrap_or(f64::NEG_INFINITY);
-    let hi_v = hi.unwrap_or(f64::INFINITY);
-    match kind {
-        FloatKind::F64 => FloatDomain::F64(FloatInterval64::closed(
-            CanonF64::new(lo_v),
-            CanonF64::new(hi_v),
-            false,
-        )),
-        FloatKind::F32 => FloatDomain::F32(FloatInterval32::closed(
-            CanonF32::new(lo_v as f32),
-            CanonF32::new(hi_v as f32),
-            false,
-        )),
-        FloatKind::F16 => FloatDomain::F16(FloatInterval16::closed(
-            CanonF16::from_f64(lo_v),
-            CanonF16::from_f64(hi_v),
-            false,
-        )),
-        FloatKind::Bf16 => FloatDomain::Bf16(FloatIntervalBf16::closed(
-            CanonBf16::from_f64(lo_v),
-            CanonBf16::from_f64(hi_v),
-            false,
-        )),
-    }
 }
 
 /// Maps every built-in primitive and fixed-width refined integer name to its

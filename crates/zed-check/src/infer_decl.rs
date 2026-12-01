@@ -16,6 +16,10 @@ use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 use crate::infer_ctrl::bind_targets_to_type;
+mod order;
+
+use self::order::{invalidate_overload_cache, order_top_decls};
+use crate::lit::seed_const_bind_defs;
 use crate::record::{
     check_struct_defaults, lower_all_structs, register_struct_decl, resolve_named_receiver_ty,
 };
@@ -43,6 +47,7 @@ pub fn check_unit(
         source,
     };
 
+    seed_const_bind_defs(&mut env, ast, top_decls, resolved, interner);
     for &decl_id in top_decls {
         register_struct_decl(&mut env, &inputs, decl_id);
     }
@@ -52,7 +57,8 @@ pub fn check_unit(
     }
     index_ufcs_candidates(&mut env);
     crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
-    for &decl_id in top_decls {
+    let ordered_decls = order_top_decls(ast, top_decls, resolved);
+    for decl_id in ordered_decls {
         check_top_decl(&mut env, &inputs, decl_id);
     }
     check_unit_overload_coherence(&mut env, &inputs);
@@ -323,10 +329,14 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     } else if let Some(d_id) = def_id
         && let Some(fn_sig) = env.fn_sigs.get_mut(&d_id)
     {
+        let prev_ret = fn_sig.ret_ty;
         fn_sig.ret_ty = body_ty;
         let ptys: Vec<TypeId> = fn_sig.params.iter().map(|p| p.ty).collect();
         let updated_fn_ty = env.arena.func(ptys, body_ty);
         env.set_def_type(d_id, updated_fn_ty);
+        if body_ty != prev_ret {
+            invalidate_overload_cache(env, inputs.resolved, d_id);
+        }
     }
 
     check_callable_contracts(env, inputs, &decl, fn_ctx, body_ty, declared_ret.is_some());
@@ -406,7 +416,7 @@ fn check_top_bind(
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp_ctx);
         val_ty = exp;
     }
-    bind_targets_to_type(env, targets, val_ty, span);
+    bind_targets_to_type(env, inputs, targets, val_ty, Some(value), span);
     if targets.len() == 1
         && let Some(def_id) = inputs.resolved.decl_def(decl_id)
     {

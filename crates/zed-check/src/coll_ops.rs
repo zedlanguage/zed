@@ -8,7 +8,8 @@ use zed_span::Span;
 use zed_syntax::ast::{BinOp, ExprId};
 use zed_types::{
     KeyValidity, LookupOutcome, MissAtomKind, TypeId, TypeNode, classify_lookup, extract_atoms,
-    is_disjoint, is_finite_collection, is_subtype, is_valid_key_type, without_atoms,
+    is_disjoint, is_finite_collection, is_subtype, is_valid_key_type, project_tuple_elem,
+    without_atoms,
 };
 
 use crate::calls::ResolvedCallArg;
@@ -16,6 +17,7 @@ use crate::diag::{
     E_TYPE_MISMATCH, MismatchDiag, invalid_key_type_diag, invalid_op_diag, non_finite_op_diag,
     type_mismatch_diag,
 };
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 
 /// Resolved built-in collection primitive recorded per expression for ZIR and
@@ -130,32 +132,47 @@ fn check_map_ctor(
     args: &[ResolvedCallArg],
     _span: Span,
 ) -> TypeId {
+    let pair_any = env.arena.tuple([env.arena.any, env.arena.any]);
     let mut keys = Vec::with_capacity(args.len());
     let mut vals = Vec::with_capacity(args.len());
+    let mut atoms = Vec::new();
     for arg in args {
-        match env.arena.get(arg.ty).cloned() {
-            Some(TypeNode::Tuple(items)) if items.len() == 2 => {
-                check_key_type(env, interner, items[0], arg.span);
-                keys.push(items[0]);
-                vals.push(items[1]);
-            }
-            _ => {
-                let d = invalid_op_diag(
-                    &env.arena,
-                    interner,
-                    arg.span,
-                    "Map",
-                    &[arg.ty],
-                    "`Map(...)` entries must be `(key, value)` 2-tuples",
-                );
-                env.push_diag(d);
-            }
+        let a = extract_atoms(&mut env.arena, arg.ty);
+        if a != env.arena.never {
+            atoms.push(a);
+        }
+        let pure = without_atoms(&mut env.arena, arg.ty);
+        if pure == env.arena.never {
+            continue;
+        }
+        if is_subtype(&env.arena, pure, pair_any).unwrap_or(false) {
+            let k = project_tuple_elem(&mut env.arena, pure, 2, 0);
+            let v = project_tuple_elem(&mut env.arena, pure, 2, 1);
+            check_key_type(env, interner, k, arg.span);
+            keys.push(k);
+            vals.push(v);
+        } else {
+            let d = invalid_op_diag(
+                &env.arena,
+                interner,
+                arg.span,
+                "Map",
+                &[pure],
+                "`Map(...)` entries must be `(key, value)` 2-tuples",
+            );
+            push_constrained_diag(env, interner, d);
         }
     }
     env.coll_ops.insert(call_id, CollectionOp::MapMake);
     let k_ty = env.arena.union(keys);
     let v_ty = env.arena.union(vals);
-    env.arena.map(k_ty, v_ty)
+    let map_ty = env.arena.map(k_ty, v_ty);
+    if atoms.is_empty() {
+        map_ty
+    } else {
+        atoms.push(map_ty);
+        env.arena.union(atoms)
+    }
 }
 
 fn check_set_ctor(
@@ -203,7 +220,7 @@ fn check_bytes_ctor(
                     repairs: Vec::new(),
                 },
             );
-            env.push_diag(d);
+            push_constrained_diag(env, interner, d);
         }
     }
     env.coll_ops.insert(call_id, CollectionOp::BytesMake);
@@ -285,7 +302,7 @@ pub(crate) fn check_index_op(
             &[pure_r, idx_ty],
             "indexing requires an array, `Bytes`, `Range`, `Map`, `Set`, or morphism",
         );
-        env.push_diag(d);
+        push_constrained_diag(env, interner, d);
         return env.arena.union([env.arena.never, atoms_r]);
     };
     env.coll_ops.insert(id, cop);
@@ -337,7 +354,7 @@ fn resolve_lookup_outcome(
                     &[pure_r, key_ty],
                     "index type is incompatible with collection key domain",
                 );
-                env.push_diag(d);
+                push_constrained_diag(env, interner, d);
                 env.arena.never
             } else {
                 miss_atom_ty(env, default_miss_kind(cop))
@@ -388,7 +405,7 @@ pub(crate) fn check_in_op(
                     &[key_ty, pure_r],
                     "range membership requires an integer key",
                 );
-                env.push_diag(d);
+                push_constrained_diag(env, interner, d);
             }
             if negated {
                 CollectionOp::RangeNotContains
@@ -405,7 +422,7 @@ pub(crate) fn check_in_op(
                 &[key_ty, pure_r],
                 "`in` / `not in` requires a `Map`, `Set`, `Range`, or morphism on the right-hand side",
             );
-            env.push_diag(d);
+            push_constrained_diag(env, interner, d);
             return env.arena.bool_ty;
         }
     };

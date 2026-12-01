@@ -3,25 +3,25 @@
 //! or-patterns, and statically decidable or atom-tag `is` patterns).
 
 use zed_intern::SymId;
-use zed_num::{CanonF32, CanonF64, Int, Rat};
 use zed_span::Span;
 use zed_syntax::ast::{Pat, PatField, PatId};
-use zed_types::{FloatKind, TypeId};
+use zed_types::TypeId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::lower_expr_pat_bind::{emit_is_pat_pred, emit_range_pred};
+use crate::elab::lower_expr_pat_pred::{
+    emit_atom_tag_pred, emit_is_pat_pred, emit_range_pred, scalar_pat_const,
+};
 use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
-use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
-use crate::lit::{parse_float_lexeme, parse_int_lexeme};
+use crate::elab::pat_ty::PatType;
 
 enum GuardedProj {
-    Field(SymId, PatId, Span),
-    Elem(u32, PatId, Span),
+    Field(SymId, PatId, PatType, Span),
+    Elem(u32, PatId, PatType, Span),
 }
 
 enum PatWork {
-    Eval(PatId, ValueId, TypeId, bool),
+    Eval(PatId, ValueId, PatType, bool),
     Combine(PrimOp),
     CloseGuard {
         owner: RegionId,
@@ -33,7 +33,6 @@ enum PatWork {
         scrut: ValueId,
         items: Vec<GuardedProj>,
         next_idx: usize,
-        any_ty: TypeId,
         span: Span,
     },
 }
@@ -45,6 +44,16 @@ pub(crate) fn emit_pat_predicate(
     root_pid: PatId,
     root_scrut: ValueId,
     root_ty: TypeId,
+    span: Span,
+) -> Result<ValueId, ElabError> {
+    emit_pat_predicate_ty(ctx, root_pid, root_scrut, PatType::single(root_ty), span)
+}
+
+pub(crate) fn emit_pat_predicate_ty(
+    ctx: &mut ZirLowerer<'_>,
+    root_pid: PatId,
+    root_scrut: ValueId,
+    root_ty: PatType,
     span: Span,
 ) -> Result<ValueId, ElabError> {
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -77,7 +86,6 @@ pub(crate) fn emit_pat_predicate(
                 scrut,
                 items,
                 next_idx,
-                any_ty,
                 span: gspan,
             } => {
                 let prev_pred = pop_val(&mut preds);
@@ -90,7 +98,7 @@ pub(crate) fn emit_pat_predicate(
                     sub_rid,
                     span: gspan,
                 });
-                schedule_guarded_item(ctx, scrut, items, next_idx, any_ty, gspan, &mut work);
+                schedule_guarded_item(ctx, scrut, items, next_idx, gspan, &mut work);
             }
             PatWork::Eval(pid, scrut, ty, guarded) => {
                 eval_pat_node(
@@ -107,30 +115,29 @@ fn schedule_guarded_item(
     scrut: ValueId,
     items: Vec<GuardedProj>,
     idx: usize,
-    any_ty: TypeId,
     span: Span,
     work: &mut Vec<PatWork>,
 ) {
-    let (sub, proj_val) = match items[idx] {
-        GuardedProj::Field(name, sub, fspan) => {
+    let (sub, proj_val, sub_ty) = match &items[idx] {
+        GuardedProj::Field(name, sub, sub_ty, fspan) => {
             let fv = ctx.emit_prim(
                 ctx.cur_region,
-                PrimOp::RecordGet(name),
+                PrimOp::RecordGet(*name),
                 &[scrut],
                 EdgeFact::unknown(),
-                fspan,
+                *fspan,
             );
-            (sub, fv)
+            (*sub, fv, sub_ty.clone())
         }
-        GuardedProj::Elem(pos, sub, espan) => {
+        GuardedProj::Elem(pos, sub, sub_ty, espan) => {
             let ev = ctx.emit_prim(
                 ctx.cur_region,
-                PrimOp::TupleGet(pos),
+                PrimOp::TupleGet(*pos),
                 &[scrut],
                 EdgeFact::unknown(),
-                espan,
+                *espan,
             );
-            (sub, ev)
+            (*sub, ev, sub_ty.clone())
         }
     };
     if idx + 1 < items.len() {
@@ -138,11 +145,10 @@ fn schedule_guarded_item(
             scrut,
             items,
             next_idx: idx + 1,
-            any_ty,
             span,
         });
     }
-    work.push(PatWork::Eval(sub, proj_val, any_ty, false));
+    work.push(PatWork::Eval(sub, proj_val, sub_ty, false));
 }
 
 pub(crate) fn emit_lit_eq(
@@ -191,7 +197,7 @@ fn eval_pat_node(
     ctx: &mut ZirLowerer<'_>,
     pid: PatId,
     scrut: ValueId,
-    ty: TypeId,
+    ty: PatType,
     guarded: bool,
     bool_f: &EdgeFact,
     span: Span,
@@ -229,7 +235,7 @@ fn eval_pat_node(
             Ok(())
         }
         Pat::Is { ty: ast_ty, .. } => {
-            preds.push(emit_is_pat_pred(ctx, scrut, ty, ast_ty, bool_f, span)?);
+            preds.push(emit_is_pat_pred(ctx, scrut, &ty, ast_ty, bool_f, span)?);
             Ok(())
         }
         other => {
@@ -237,47 +243,8 @@ fn eval_pat_node(
                 preds.push(emit_lit_eq(ctx, scrut, val, zty, bool_f, span));
                 return Ok(());
             }
-            eval_compound_pat(ctx, pid, other, scrut, ty, bool_f, span, work, preds)
+            eval_compound_pat(ctx, pid, other, scrut, &ty, bool_f, span, work, preds)
         }
-    }
-}
-
-fn scalar_pat_const(ctx: &ZirLowerer<'_>, pat: &Pat) -> Option<(ConstVal, ZirType)> {
-    match pat {
-        Pat::Bool(b) => Some((ConstVal::Bool(*b), ZirType::Bool)),
-        Pat::Int { neg, text } => {
-            let raw = ctx.interner.resolve(*text).unwrap_or("0");
-            let n = parse_int_lexeme(raw, *neg).unwrap_or_else(Int::zero);
-            Some((ConstVal::Int(n), ZirType::Int))
-        }
-        Pat::Rat { neg, text } => {
-            let raw = ctx.interner.resolve(*text).unwrap_or("0r");
-            let base = match parse_rat_lit(raw) {
-                Some(r) => r,
-                None => Rat::from_int(Int::zero()),
-            };
-            let r = if *neg { base.neg() } else { base };
-            Some((ConstVal::Rat(r), ZirType::Rat))
-        }
-        Pat::Float { neg, text } => {
-            let raw = ctx.interner.resolve(*text).unwrap_or("0.0");
-            let (v, kind) = parse_float_lexeme(raw, *neg).unwrap_or((0.0, FloatKind::F64));
-            match kind {
-                FloatKind::F32 | FloatKind::F16 | FloatKind::Bf16 => {
-                    Some((ConstVal::F32(CanonF32::new(v as f32)), ZirType::F32))
-                }
-                FloatKind::F64 => Some((ConstVal::F64(CanonF64::new(v)), ZirType::F64)),
-            }
-        }
-        Pat::String(sym) => {
-            let s = ctx
-                .interner
-                .resolve(*sym)
-                .and_then(unescape_string_lit)
-                .unwrap_or_default();
-            Some((ConstVal::Str(s), ZirType::Str))
-        }
-        _ => None,
     }
 }
 
@@ -290,20 +257,19 @@ fn eval_compound_pat(
     pid: PatId,
     pat: Pat,
     scrut: ValueId,
-    ty: TypeId,
+    ty: &PatType,
     bool_f: &EdgeFact,
     span: Span,
     work: &mut Vec<PatWork>,
     preds: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
-    let any = ctx.typed.arena.any;
     match pat {
         Pat::Tuple(items) => {
-            eval_tuple_items_pred(ctx, &items, scrut, any, bool_f, span, work, preds);
+            eval_tuple_items_pred(ctx, &items, scrut, ty, bool_f, span, work, preds);
             Ok(())
         }
         Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-            eval_record_fields_pred(ctx, pid, &fields, scrut, any, bool_f, span, work, preds);
+            eval_record_fields_pred(ctx, pid, &fields, scrut, ty, bool_f, span, work, preds);
             Ok(())
         }
         Pat::Or(items) if !items.is_empty() => {
@@ -311,7 +277,7 @@ fn eval_compound_pat(
                 work.push(PatWork::Combine(PrimOp::Or));
             }
             for &sub in items.iter().rev() {
-                work.push(PatWork::Eval(sub, scrut, ty, false));
+                work.push(PatWork::Eval(sub, scrut, ty.clone(), false));
             }
             Ok(())
         }
@@ -327,7 +293,7 @@ fn eval_compound_pat(
                 &positional,
                 &fields,
                 scrut,
-                any,
+                ty,
                 bool_f,
                 span,
                 work,
@@ -350,28 +316,34 @@ fn eval_tuple_items_pred(
     ctx: &mut ZirLowerer<'_>,
     items: &[PatId],
     scrut: ValueId,
-    any_ty: TypeId,
+    tup_ty: &PatType,
     bool_f: &EdgeFact,
     span: Span,
     work: &mut Vec<PatWork>,
     preds: &mut Vec<ValueId>,
 ) {
-    let active: Vec<GuardedProj> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &sub)| {
-            if matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_))) {
-                return None;
-            }
+    let mut cur_ty = tup_ty.clone();
+    let mut active = Vec::new();
+    for (i, &sub) in items.iter().enumerate() {
+        if !matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_))) {
+            let sub_ty = cur_ty.project_tuple_elem(&ctx.typed.arena, items.len(), i);
             let pos = u32::try_from(i).unwrap_or(u32::MAX);
-            Some(GuardedProj::Elem(pos, sub, span))
-        })
-        .collect();
+            active.push(GuardedProj::Elem(pos, sub, sub_ty, span));
+            cur_ty = cur_ty.filter_tuple_elem(
+                &ctx.typed.arena,
+                ctx.ast,
+                ctx.interner,
+                items.len(),
+                i,
+                sub,
+            );
+        }
+    }
     if active.is_empty() {
         preds.push(ctx.emit_const(ctx.cur_region, ConstVal::Bool(true), bool_f.clone(), span));
         return;
     }
-    schedule_guarded_item(ctx, scrut, active, 0, any_ty, span, work);
+    schedule_guarded_item(ctx, scrut, active, 0, span, work);
 }
 
 #[expect(
@@ -383,7 +355,7 @@ fn eval_record_fields_pred(
     pid: PatId,
     fields: &[PatField],
     scrut: ValueId,
-    any_ty: TypeId,
+    rec_ty: &PatType,
     bool_f: &EdgeFact,
     span: Span,
     work: &mut Vec<PatWork>,
@@ -397,22 +369,27 @@ fn eval_record_fields_pred(
         Some(plan) => plan.active_field_order.clone(),
         None => (0..fields.len()).collect(),
     };
-    let active: Vec<GuardedProj> = order
-        .into_iter()
-        .filter_map(|idx| {
-            let f = fields.get(idx)?;
-            let sub = f.pat?;
-            if matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_))) {
-                return None;
-            }
-            Some(GuardedProj::Field(f.name, sub, f.span))
-        })
-        .collect();
+    let mut cur_ty = rec_ty.clone();
+    let mut active = Vec::new();
+    for idx in order {
+        let Some(f) = fields.get(idx) else {
+            continue;
+        };
+        let Some(sub) = f.pat else {
+            continue;
+        };
+        if !matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_))) {
+            let sub_ty = cur_ty.project_record_field(&ctx.typed.arena, f.name);
+            active.push(GuardedProj::Field(f.name, sub, sub_ty, f.span));
+            cur_ty =
+                cur_ty.filter_record_field(&ctx.typed.arena, ctx.ast, ctx.interner, f.name, sub);
+        }
+    }
     if active.is_empty() {
         preds.push(ctx.emit_const(ctx.cur_region, ConstVal::Bool(true), bool_f.clone(), span));
         return;
     }
-    schedule_guarded_item(ctx, scrut, active, 0, any_ty, span, work);
+    schedule_guarded_item(ctx, scrut, active, 0, span, work);
 }
 
 #[expect(
@@ -426,20 +403,15 @@ fn eval_atom_pat(
     positional: &[PatId],
     fields: &[PatField],
     scrut: ValueId,
-    any_ty: TypeId,
+    ty: &PatType,
     bool_f: &EdgeFact,
     span: Span,
     work: &mut Vec<PatWork>,
     preds: &mut Vec<ValueId>,
 ) {
-    let tag_p = ctx.emit_prim(
-        ctx.cur_region,
-        PrimOp::AtomIs(name),
-        &[scrut],
-        bool_f.clone(),
-        span,
-    );
-    if positional.is_empty() && fields.is_empty() {
+    let has_payload_pat = !positional.is_empty() || !fields.is_empty();
+    let tag_p = emit_atom_tag_pred(ctx, name, has_payload_pat, scrut, ty, bool_f, span);
+    if !has_payload_pat {
         preds.push(tag_p);
         return;
     }
@@ -466,11 +438,12 @@ fn eval_atom_pat(
     {
         open_not_atom_guard(ctx, pay, bool_f, span, work);
     }
+    let pay_ty = ty.project_atom_payload(&ctx.typed.arena, name);
     if !fields.is_empty() {
-        eval_record_fields_pred(ctx, pid, fields, pay, any_ty, bool_f, span, work, preds);
+        eval_record_fields_pred(ctx, pid, fields, pay, &pay_ty, bool_f, span, work, preds);
     } else if positional.len() == 1 {
-        work.push(PatWork::Eval(positional[0], pay, any_ty, false));
+        work.push(PatWork::Eval(positional[0], pay, pay_ty, false));
     } else {
-        eval_tuple_items_pred(ctx, positional, pay, any_ty, bool_f, span, work, preds);
+        eval_tuple_items_pred(ctx, positional, pay, &pay_ty, bool_f, span, work, preds);
     }
 }

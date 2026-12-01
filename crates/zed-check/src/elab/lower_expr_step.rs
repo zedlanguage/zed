@@ -21,6 +21,7 @@ use zed_zir::{
 use crate::elab::block_plan::BranchSpec;
 use crate::elab::lower_expr_coll::CollStep;
 use crate::elab::lower_expr_record::RecordStep;
+use crate::elab::lower_local_decl::LocalFuncStep;
 use crate::elab::lower_remap::RemapStep;
 use crate::elab::lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, CaptureScratch, ElabError, build_binder_index};
@@ -155,6 +156,7 @@ pub(crate) enum LowerStep {
         span: Span,
     },
     FinishCall {
+        call_id: ExprId,
         kind: CallFinishKind,
         arg_count: usize,
         ret_fact: EdgeFact,
@@ -172,6 +174,11 @@ pub(crate) enum LowerStep {
         targets: Vec<BindTarget>,
         span: Span,
     },
+    BindLocalDef {
+        def_id: DefId,
+        name: SymId,
+    },
+    FinishLocalFunc(Box<LocalFuncStep>),
     FinishReturnStmt {
         count: usize,
         fact: EdgeFact,

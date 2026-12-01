@@ -162,7 +162,8 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
                 high,
                 span,
             };
-            let refined = lower_range_refinement(ctx.env, ctx.ast, ctx.interner, spec);
+            let refined =
+                lower_range_refinement(ctx.env, ctx.ast, ctx.resolved, ctx.interner, spec);
             ctx.out.push(refined);
         }
         other => step_lower_combinator(ctx, other),

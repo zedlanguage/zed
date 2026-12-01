@@ -289,15 +289,6 @@ fn build_infix_prec_repairs(
     op_name: &str,
 ) -> Vec<RepairOption> {
     let mut repairs = Vec::new();
-    let wrap_desc = if is_lhs {
-        format!("parenthesize left operand before `~{op_name}~`")
-    } else {
-        format!("parenthesize right operand after `~{op_name}~`")
-    };
-    if let Some(opt) = wrap_span_repair(child_span, "(", ")", wrap_desc, inputs.source) {
-        repairs.push(opt);
-    }
-
     let alt = if is_lhs {
         adjacent_spine_span(inputs.ast, inputs.source, operand, child_span, true).map(|sp| {
             (
@@ -316,6 +307,22 @@ fn build_infix_prec_repairs(
         })
     };
 
+    // Reserve `FormatOnly` strictly for unambiguous grouping-preserving edits;
+    // competing parenthesizations select distinct evaluations and require user choice.
+    let primary_safety = if alt.is_some() {
+        zed_diag::RepairSafety::LocalControlOrFallback
+    } else {
+        zed_diag::RepairSafety::FormatOnly
+    };
+    let wrap_desc = if is_lhs {
+        format!("parenthesize left operand before `~{op_name}~`")
+    } else {
+        format!("parenthesize right operand after `~{op_name}~`")
+    };
+    if let Some(opt) = wrap_span_repair(child_span, "(", ")", wrap_desc, inputs.source) {
+        repairs.push(opt.with_safety(primary_safety));
+    }
+
     if let Some((open_sp, close_sp, desc)) = alt {
         let opt = RepairOption::multi(
             desc,
@@ -330,7 +337,7 @@ fn build_infix_prec_repairs(
                 },
             ],
         )
-        .with_safety(zed_diag::RepairSafety::FormatOnly);
+        .with_safety(zed_diag::RepairSafety::LocalControlOrFallback);
         push_verified(&mut repairs, opt, inputs.source, outer_span);
     }
     repairs

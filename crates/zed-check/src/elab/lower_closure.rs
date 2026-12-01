@@ -10,10 +10,13 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{
-    AstArena, BindTarget, CallArg, Expr, ExprId, Param, Pat, PatId, Stmt, StmtId,
-};
+use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Param, PatId, StmtId};
 use zed_zir::ValueId;
+
+use crate::elab::lower_closure_walk::{
+    bind_decl_params, bind_decl_targets, bind_lambda_params, bind_stmt_targets,
+    visit_compound_expr, visit_pat, visit_stmt,
+};
 
 /// Exact minimal free-variable capture list computed for one `Expr::Lambda`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,11 +51,15 @@ impl CaptureScratch {
         }
     }
 
-    fn mark_bound(&mut self, def: DefId) {
+    pub(crate) fn mark_bound(&mut self, def: DefId) {
         let idx = def.index();
         if self.bound_defs.insert(idx) {
             self.touched_bound.push(idx);
         }
+    }
+
+    pub(crate) fn push_work(&mut self, step: CapWork) {
+        self.work.push(step);
     }
 
     fn record_free(&mut self, def: DefId, out: &mut Vec<DefId>) {
@@ -75,11 +82,13 @@ impl CaptureScratch {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CapWork {
+pub(crate) enum CapWork {
     Expr(ExprId),
     Stmt(StmtId),
     BindStmtTargets(StmtId),
+    BindDeclTargets(DeclId),
     BindLambdaParams(ExprId),
+    BindDeclParams(DeclId),
     Pat(PatId),
     PunArg(SymId),
     PushBoundScope,
@@ -126,12 +135,18 @@ pub fn compute_lambda_captures(
     while let Some(step) = scratch.work.pop() {
         match step {
             CapWork::Expr(eid) => visit_expr(inputs, eid, &mut captures, scratch),
-            CapWork::Stmt(sid) => visit_stmt(inputs, sid, scratch),
+            CapWork::Stmt(sid) => visit_stmt(inputs, sid, &mut bound_names, scratch),
             CapWork::BindStmtTargets(sid) => {
                 bind_stmt_targets(inputs, sid, &mut bound_names, scratch);
             }
+            CapWork::BindDeclTargets(did) => {
+                bind_decl_targets(inputs, did, &mut bound_names, scratch);
+            }
             CapWork::BindLambdaParams(eid) => {
                 bind_lambda_params(inputs, eid, &mut bound_names, scratch);
+            }
+            CapWork::BindDeclParams(did) => {
+                bind_decl_params(inputs, did, &mut bound_names, scratch);
             }
             CapWork::Pat(pid) => visit_pat(inputs, pid, &mut bound_names, scratch),
             CapWork::PunArg(sym) => {
@@ -203,245 +218,6 @@ fn visit_expr(
             scratch.work.push(CapWork::Expr(*start));
         }
         _ => visit_compound_expr(eid, expr, scratch),
-    }
-}
-
-fn visit_compound_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
-    match expr {
-        Expr::Call { callee, args } => {
-            push_call_args(args, &mut scratch.work);
-            scratch.work.push(CapWork::Expr(*callee));
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            push_call_args(args, &mut scratch.work);
-            scratch.work.push(CapWork::Expr(*receiver));
-        }
-        Expr::Tuple(items) | Expr::Array(items) => {
-            for &it in items.iter().rev() {
-                scratch.work.push(CapWork::Expr(it));
-            }
-        }
-        Expr::Record(fields) => {
-            for f in fields.iter().rev() {
-                if let Some(v) = f.value {
-                    scratch.work.push(CapWork::Expr(v));
-                } else {
-                    scratch.work.push(CapWork::PunArg(f.name));
-                }
-            }
-        }
-        Expr::With { base, updates } => {
-            for u in updates.iter().rev() {
-                scratch.work.push(CapWork::Expr(u.value));
-            }
-            scratch.work.push(CapWork::Expr(*base));
-        }
-        _ => visit_control_expr(eid, expr, scratch),
-    }
-}
-
-fn visit_control_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
-    match expr {
-        Expr::Block { stmts, tail } => {
-            scratch.work.push(CapWork::PopBoundScope);
-            if let Some(t) = tail {
-                scratch.work.push(CapWork::Expr(*t));
-            }
-            for &sid in stmts.iter().rev() {
-                scratch.work.push(CapWork::Stmt(sid));
-            }
-            scratch.work.push(CapWork::PushBoundScope);
-        }
-        Expr::Lambda { params, body } => {
-            scratch.work.push(CapWork::PopBoundScope);
-            scratch.work.push(CapWork::Expr(*body));
-            scratch.work.push(CapWork::BindLambdaParams(eid));
-            scratch.work.push(CapWork::PushBoundScope);
-            for p in params.iter().rev() {
-                if let Some(def_e) = p.default {
-                    scratch.work.push(CapWork::Expr(def_e));
-                }
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            if let Some(eb) = else_branch {
-                scratch.work.push(CapWork::Expr(*eb));
-            }
-            scratch.work.push(CapWork::Expr(*then_branch));
-            scratch.work.push(CapWork::Expr(*cond));
-        }
-        Expr::Else { expr: base, arms } => {
-            for arm in arms.iter().rev() {
-                scratch.work.push(CapWork::PopBoundScope);
-                scratch.work.push(CapWork::Expr(arm.body));
-                if let Some(pid) = arm.pat {
-                    scratch.work.push(CapWork::Pat(pid));
-                }
-                scratch.work.push(CapWork::PushBoundScope);
-            }
-            scratch.work.push(CapWork::Expr(*base));
-        }
-        Expr::Match { scrutinee, arms } => {
-            for arm in arms.iter().rev() {
-                scratch.work.push(CapWork::PopBoundScope);
-                scratch.work.push(CapWork::Expr(arm.body));
-                if let Some(g) = arm.guard {
-                    scratch.work.push(CapWork::Expr(g));
-                }
-                scratch.work.push(CapWork::Pat(arm.pat));
-                scratch.work.push(CapWork::PushBoundScope);
-            }
-            scratch.work.push(CapWork::Expr(*scrutinee));
-        }
-        _ => {}
-    }
-}
-
-fn bind_lambda_params(
-    inputs: &CaptureInputs<'_>,
-    eid: ExprId,
-    bound_names: &mut Vec<SymId>,
-    scratch: &mut CaptureScratch,
-) {
-    if let Some(Expr::Lambda { params, .. }) = inputs.ast.expr(eid) {
-        for p in params {
-            bound_names.push(p.name);
-            if let Some(&def_id) = inputs.binder_defs.get(&(p.name, p.span)) {
-                scratch.mark_bound(def_id);
-            }
-        }
-    }
-}
-
-fn push_call_args(args: &[CallArg], work: &mut Vec<CapWork>) {
-    for arg in args.iter().rev() {
-        if let Some(val) = arg.value {
-            work.push(CapWork::Expr(val));
-        } else if let Some(sym) = arg.label {
-            work.push(CapWork::PunArg(sym));
-        }
-    }
-}
-
-fn visit_stmt(inputs: &CaptureInputs<'_>, sid: StmtId, scratch: &mut CaptureScratch) {
-    let Some(stmt) = inputs.ast.stmt(sid) else {
-        return;
-    };
-    match stmt {
-        Stmt::Bind { value, .. } => {
-            scratch.work.push(CapWork::BindStmtTargets(sid));
-            scratch.work.push(CapWork::Expr(*value));
-        }
-        Stmt::Return(exprs) => {
-            for &e in exprs.iter().rev() {
-                scratch.work.push(CapWork::Expr(e));
-            }
-        }
-        Stmt::Expr(e) | Stmt::Push { value: e, .. } => scratch.work.push(CapWork::Expr(*e)),
-        Stmt::Decl(_) | Stmt::Error => {}
-    }
-}
-
-fn bind_stmt_targets(
-    inputs: &CaptureInputs<'_>,
-    sid: StmtId,
-    bound_names: &mut Vec<SymId>,
-    scratch: &mut CaptureScratch,
-) {
-    let Some(Stmt::Bind { targets, .. }) = inputs.ast.stmt(sid) else {
-        return;
-    };
-    let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-    for target in targets {
-        if let BindTarget::Name(sym) = *target {
-            bound_names.push(sym);
-            if let Some(&def_id) = inputs.binder_defs.get(&(sym, span)) {
-                scratch.mark_bound(def_id);
-            }
-        }
-    }
-}
-
-fn visit_pat(
-    inputs: &CaptureInputs<'_>,
-    pid: PatId,
-    bound_names: &mut Vec<SymId>,
-    scratch: &mut CaptureScratch,
-) {
-    let Some(pat) = inputs.ast.pat(pid) else {
-        return;
-    };
-    match pat {
-        Pat::Name(sym) => {
-            bound_names.push(*sym);
-            if let Some(Resolution::Single(def_id)) = inputs.resolved.pat_resolution(pid) {
-                scratch.mark_bound(*def_id);
-            }
-        }
-        Pat::Is {
-            binder: Some(sym), ..
-        } => {
-            bound_names.push(*sym);
-            if let Some(Resolution::Single(def_id)) = inputs.resolved.pat_resolution(pid) {
-                scratch.mark_bound(*def_id);
-            }
-        }
-        Pat::Atom {
-            fields, positional, ..
-        } => {
-            visit_pat_fields(inputs, fields, bound_names, scratch);
-            for &sub in positional.iter().rev() {
-                scratch.work.push(CapWork::Pat(sub));
-            }
-        }
-        Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-            visit_pat_fields(inputs, fields, bound_names, scratch);
-        }
-        Pat::List { items, rest } => {
-            if let Some(sym) = rest {
-                bound_names.push(*sym);
-                let span = inputs.ast.pat_span(pid).unwrap_or_else(Span::synthetic);
-                let rest_span = if items.is_empty() {
-                    span
-                } else {
-                    Span::new(span.file, span.end, span.end)
-                };
-                if let Some(&def_id) = inputs.binder_defs.get(&(*sym, rest_span)) {
-                    scratch.mark_bound(def_id);
-                }
-            }
-            for &sub in items.iter().rev() {
-                scratch.work.push(CapWork::Pat(sub));
-            }
-        }
-        Pat::Tuple(items) | Pat::Or(items) => {
-            for &sub in items.iter().rev() {
-                scratch.work.push(CapWork::Pat(sub));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn visit_pat_fields(
-    inputs: &CaptureInputs<'_>,
-    fields: &[zed_syntax::ast::PatField],
-    bound_names: &mut Vec<SymId>,
-    scratch: &mut CaptureScratch,
-) {
-    for f in fields.iter().rev() {
-        if let Some(sub) = f.pat {
-            scratch.work.push(CapWork::Pat(sub));
-        } else {
-            bound_names.push(f.name);
-            if let Some(&def_id) = inputs.binder_defs.get(&(f.name, f.span)) {
-                scratch.mark_bound(def_id);
-            }
-        }
     }
 }
 

@@ -11,12 +11,11 @@ use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
+use crate::atom_bubble::AtomBubblePolicy;
 use crate::coll_ops::CollectionOp;
 use crate::match_sound::PatGuardPlan;
 pub use crate::ops_num::type_to_scalar_domain;
-
 use crate::record::StructInfo;
-use crate::record_ctor::CtorAtomBubble;
 use crate::remap::{RemapPlan, RemapTable};
 use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
@@ -73,7 +72,9 @@ pub struct TypedUnit {
     /// Lowered `struct` definitions keyed by their [`DefId`].
     pub structs: FastHashMap<DefId, StructInfo>,
     /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
-    pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
+    pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
+    /// Per-call runtime atom-bubbling policies in formal parameter slot order.
+    pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
     /// Per-pattern runtime guard and field-ordering plans shared by ZIR and kernel lowering.
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Resolved built-in collection operations keyed by expression id.
@@ -113,11 +114,17 @@ impl TypedUnit {
 
     /// Returns the runtime atom-bubbling policy for a struct constructor field argument.
     #[must_use]
-    pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> CtorAtomBubble {
+    pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
         self.ctor_arg_bubbles
             .get(&(call_id, field))
             .cloned()
-            .unwrap_or(CtorAtomBubble::None)
+            .unwrap_or(AtomBubblePolicy::None)
+    }
+
+    /// Returns per-parameter-slot runtime atom-bubbling policies for call `call_id`, if any.
+    #[must_use]
+    pub fn call_arg_bubbles(&self, call_id: ExprId) -> Option<&[AtomBubblePolicy]> {
+        self.call_arg_bubbles.get(&call_id).map(Vec::as_slice)
     }
 
     /// Returns the semantic [`TypeId`] assigned to `expr`, if any.
@@ -175,7 +182,9 @@ pub struct TypeEnv {
     /// Lowered structural `struct` metadata (`DefId -> StructInfo`).
     pub struct_defs: FastHashMap<DefId, StructInfo>,
     /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
-    pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), CtorAtomBubble>,
+    pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
+    /// Per-call runtime atom-bubbling policies in formal parameter slot order.
+    pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
     /// Per-pattern runtime guard and field-ordering plans.
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Resolved built-in collection operations keyed by expression id.
@@ -229,19 +238,16 @@ pub struct TypeEnv {
 }
 
 impl TypeEnv {
-    /// Creates a checking environment seeded from `resolved`'s definition arena
-    /// and standard prelude signatures.
+    /// Creates a checking environment seeded from `resolved` and standard prelude signatures.
     #[must_use]
     pub fn new(resolved: &ResolvedUnit, interner: &mut Interner) -> Self {
         let mut arena = TypeArena::new();
-        let div_by_zero_sym = interner.intern("divByZero");
-        let div_by_zero_ty = arena.atom(div_by_zero_sym);
-        let out_of_bounds_sym = interner.intern("outOfBounds");
-        let out_of_bounds_ty = arena.atom(out_of_bounds_sym);
-        let not_found_sym = interner.intern("notFound");
-        let not_found_ty = arena.atom(not_found_sym);
-        let empty_sym = interner.intern("empty");
-        let empty_ty = arena.atom(empty_sym);
+        let (div_by_zero_sym, out_of_bounds_sym) =
+            (interner.intern("divByZero"), interner.intern("outOfBounds"));
+        let (not_found_sym, empty_sym) = (interner.intern("notFound"), interner.intern("empty"));
+        let (div_by_zero_ty, out_of_bounds_ty) =
+            (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
+        let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
         let remaps = RemapTable::new(&mut arena, interner);
 
         let mut env = Self {
@@ -259,6 +265,7 @@ impl TypeEnv {
             struct_by_name: FastHashMap::default(),
             struct_defs: FastHashMap::default(),
             ctor_arg_bubbles: FastHashMap::default(),
+            call_arg_bubbles: FastHashMap::default(),
             pat_guard_plans: FastHashMap::default(),
             coll_ops: FastHashMap::default(),
             remaps,
@@ -332,8 +339,7 @@ impl TypeEnv {
         self.scope_syms.get(&sym).copied()
     }
 
-    /// Returns the effective semantic type of `def` (branch narrowing if active,
-    /// otherwise its base definition type).
+    /// Returns the effective type of `def` (branch narrowing if active, else base type).
     #[must_use]
     pub fn effective_type(&self, def: DefId) -> Option<TypeId> {
         self.narrowed
@@ -342,17 +348,15 @@ impl TypeEnv {
             .or_else(|| self.def_types.get(def).copied())
     }
 
-    /// Returns the active [`ScalarDomain`] for `def`, deriving it from its
-    /// effective semantic type when no separate domain entry is stored.
+    /// Returns the active [`ScalarDomain`] for `def`, derived from its type when absent.
     #[must_use]
     pub fn scalar_domain(&self, def: DefId) -> ScalarDomain {
         if let Some(dom) = self.domains.get(def) {
             return dom.clone();
         }
-        let Some(ty) = self.effective_type(def) else {
-            return ScalarDomain::Top;
-        };
-        type_to_scalar_domain(&self.arena, ty)
+        self.effective_type(def).map_or(ScalarDomain::Top, |ty| {
+            type_to_scalar_domain(&self.arena, ty)
+        })
     }
 
     /// Begins a nested undo-log transaction covering all mutable tables and diagnostics.
@@ -458,6 +462,15 @@ impl TypeEnv {
         self.diags.push(diag);
     }
 
+    /// Records per-parameter-slot runtime atom-bubbling policies for `call_id`.
+    pub(crate) fn set_call_arg_bubbles(&mut self, call_id: ExprId, bubbles: Vec<AtomBubblePolicy>) {
+        if bubbles.iter().any(|b| !b.is_none()) {
+            self.call_arg_bubbles.insert(call_id, bubbles);
+        } else if !self.call_arg_bubbles.is_empty() {
+            self.call_arg_bubbles.remove(&call_id);
+        }
+    }
+
     /// Consumes this session and returns the immutable [`TypedUnit`].
     #[must_use]
     pub fn into_typed_unit(self) -> TypedUnit {
@@ -472,6 +485,7 @@ impl TypeEnv {
             selected_calls: self.selected_calls,
             structs: self.struct_defs,
             ctor_arg_bubbles: self.ctor_arg_bubbles,
+            call_arg_bubbles: self.call_arg_bubbles,
             pat_guard_plans: self.pat_guard_plans,
             coll_ops: self.coll_ops,
             remaps: self.remaps.plans,

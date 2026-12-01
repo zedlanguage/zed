@@ -14,6 +14,7 @@ use crate::diag::{
     E_ARITY_MISMATCH, E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, no_matching_overload_diag,
     type_mismatch_diag,
 };
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::CheckInputs;
 use crate::record_ctor::check_struct_ctor_call;
@@ -118,15 +119,27 @@ pub(crate) fn resolve_call_with_source(
     }
 
     if let Some(cty) = site.callee_ty {
-        return resolve_indirect_call(env, inputs.interner, cty, site.callee_name, args, site.span);
+        return resolve_indirect_call(
+            env,
+            inputs.interner,
+            site.call_id,
+            cty,
+            site.callee_name,
+            args,
+            site.span,
+        );
     }
 
     let name = inputs.interner.resolve(site.callee_name).unwrap_or("?");
-    env.push_diag(DiagDoc::error(
-        E_NOT_CALLABLE,
-        site.span,
-        format!("cannot call non-function `{name}`"),
-    ));
+    push_constrained_diag(
+        env,
+        inputs.interner,
+        DiagDoc::error(
+            E_NOT_CALLABLE,
+            site.span,
+            format!("cannot call non-function `{name}`"),
+        ),
+    );
     env.arena.never
 }
 
@@ -331,15 +344,19 @@ pub(crate) fn emit_no_match_diag(
             || pure_args.len() < sig.params.iter().filter(|p| !p.has_default).count()
         {
             let name = interner.resolve(site.callee_name).unwrap_or("?");
-            env.push_diag(DiagDoc::error(
-                E_ARITY_MISMATCH,
-                site.span,
-                format!(
-                    "`{name}` expects {} argument(s), found {}",
-                    sig.params.len(),
-                    pure_args.len()
+            push_constrained_diag(
+                env,
+                interner,
+                DiagDoc::error(
+                    E_ARITY_MISMATCH,
+                    site.span,
+                    format!(
+                        "`{name}` expects {} argument(s), found {}",
+                        sig.params.len(),
+                        pure_args.len()
+                    ),
                 ),
-            ));
+            );
             return;
         }
         if let Ok(slots) = assign_arg_slots(interner, &sig, pure_args) {
@@ -363,7 +380,7 @@ pub(crate) fn emit_no_match_diag(
                             repairs: Vec::new(),
                         },
                     );
-                    env.push_diag(d);
+                    push_constrained_diag(env, interner, d);
                     return;
                 }
             }
@@ -371,7 +388,11 @@ pub(crate) fn emit_no_match_diag(
     }
     let name = interner.resolve(site.callee_name).unwrap_or("?");
     let arg_s = format_arg_list(&env.arena, interner, pure_args);
-    env.push_diag(no_matching_overload_diag(site.span, name, &arg_s, failures));
+    push_constrained_diag(
+        env,
+        interner,
+        no_matching_overload_diag(site.span, name, &arg_s, failures),
+    );
 }
 
 pub(crate) fn assign_arg_slots(

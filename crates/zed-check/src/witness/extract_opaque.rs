@@ -12,7 +12,9 @@ use zed_syntax::ast::{
 
 use crate::witness::algebra::opaque_empty;
 use crate::witness::extract::{Frame, resolve_sym_only};
-use crate::witness::{WitnessContext, resolved_expr_def};
+use crate::witness::{
+    WitnessContext, canonical_verified_call_key, resolved_expr_def, stable_verified_call_id,
+};
 
 /// Pushes frames evaluating a call argument list (including punned `name:`
 /// shorthands) onto `work` in reverse evaluation order, returning the pushed
@@ -166,6 +168,7 @@ pub(crate) fn dispatch_call(
     callee: ExprId,
     args: &[CallArg],
     locals: &FastHashMap<SymId, KeyExpr>,
+    targets: &mut Vec<(u32, String)>,
     work: &mut Vec<Frame>,
     vals: &mut Vec<KeyExpr>,
 ) {
@@ -188,8 +191,10 @@ pub(crate) fn dispatch_call(
     if let Some(def_id) = resolved_expr_def(ctx.resolved, callee)
         && let Some(info) = ctx.injective_fns.get(&def_id)
     {
+        let target_id = stable_verified_call_id(info, ctx.interner);
+        targets.push((target_id, canonical_verified_call_key(info, ctx.interner)));
         work.push(Frame::VerifiedCall {
-            target_id: info.def_id.0,
+            target_id,
             arity: arg_count,
             grade: info.grade,
             bijective: info.bijective,

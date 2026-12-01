@@ -4,7 +4,9 @@ use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::CanonF64;
 use zed_span::Span;
-use zed_syntax::ast::{BinOp, BindTarget, ElseArm, ExprId, MatchArm, PatId, StmtId, UnaryOp};
+use zed_syntax::ast::{
+    BinOp, BindTarget, ElseArm, ExprId, MatchArm, Param, PatId, StmtId, UnaryOp,
+};
 
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_coll::KCollStep;
@@ -30,6 +32,10 @@ pub(crate) enum KBlockItem {
         targets: Vec<BindTarget>,
         span: Span,
     },
+    BindDef {
+        sym: SymId,
+        span: Span,
+    },
     Discard,
     Return {
         count: usize,
@@ -52,6 +58,16 @@ pub(crate) enum KStep {
     PopScopeMark,
     BindKStmt {
         targets: Vec<BindTarget>,
+        span: Span,
+    },
+    BindLocalSym {
+        name: SymId,
+        synth: SymId,
+    },
+    EnterKLambda {
+        params: Vec<Param>,
+        body: ExprId,
+        self_rec_sym: Option<(SymId, SymId)>,
         span: Span,
     },
     BindElseArm(Option<PatId>),
@@ -92,9 +108,11 @@ pub(crate) enum KStep {
         params: Vec<SymId>,
         mark: usize,
         prev_non_tail: u32,
+        self_rec_sym: Option<SymId>,
         span: Span,
     },
     FinishCall {
+        call_id: ExprId,
         kind: KCallKind,
         arg_count: usize,
         span: Span,
@@ -308,5 +326,51 @@ const fn binop_to_kprim(op: BinOp, use_fdiv: bool) -> Prim {
         BinOp::Ge => Prim::Ge,
         BinOp::Concat => Prim::Concat,
         _ => Prim::Add,
+    }
+}
+
+pub(crate) fn emit_kprelude(
+    ctx: &mut KernelLowerer<'_>,
+    sym: SymId,
+    arg_is_str: bool,
+    identity_ok: bool,
+    args: &[TermId],
+    span: Span,
+) -> Result<TermId, ElabError> {
+    let text = ctx.interner.resolve(sym).unwrap_or("");
+    match (text, args) {
+        ("abs", [x]) => Ok(ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::Abs,
+                args: vec![*x],
+            },
+            span,
+        )),
+        ("min", [a, b]) => Ok(ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::Min,
+                args: vec![*a, *b],
+            },
+            span,
+        )),
+        ("max", [a, b]) => Ok(ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::Max,
+                args: vec![*a, *b],
+            },
+            span,
+        )),
+        ("len", [x]) if arg_is_str => Ok(ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::StrLen,
+                args: vec![*x],
+            },
+            span,
+        )),
+        ("int" | "f64" | "f32", [x]) if identity_ok => Ok(*x),
+        _ => Err(ElabError::UnsupportedExpr {
+            kind: "unsupported prelude function",
+            span,
+        }),
     }
 }

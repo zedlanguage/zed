@@ -18,7 +18,8 @@ use crate::coll_seq::{expect_arity, require_finite};
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::remap::{
-    CollShape, ConservationOutcome, RemapOpKind, RemapPlan, extract_fn_ret, wrap_atoms,
+    CallbackInput, CollShape, ConservationOutcome, RemapOpKind, RemapPlan, check_remap_callback,
+    wrap_atoms,
 };
 use crate::remap_lit::{
     LiteralInverseCheck, check_literal_map_inverse, exact_literal_vals_guarantee,
@@ -48,38 +49,44 @@ pub(crate) fn check_rekey_op(
         return env.arena.map(shape.permission, shape.val);
     }
     require_finite(env, inputs.interner, "rekey", pure_r, span);
-    let (key_two_arg, kf_atoms, out_key_ty) =
-        extract_fn_ret(env, inputs.interner, "rekey", rest[0].ty, rest[0].span);
+    let (key_two_arg, kf_atoms, out_key_ty) = check_remap_callback(
+        env,
+        inputs.interner,
+        CallbackInput {
+            op_name: "rekey",
+            fn_ty: rest[0].ty,
+            unary_in: shape.permission,
+            binary_in: (shape.permission, shape.val),
+            span: rest[0].span,
+        },
+    );
     check_key_type(env, inputs.interner, out_key_ty, rest[0].span);
     let (has_val_fn, val_two_arg, vf_atoms, out_val_ty) = if let Some(v_arg) = rest.get(1) {
-        let (v2, va, vt) = extract_fn_ret(env, inputs.interner, "reindex", v_arg.ty, v_arg.span);
+        let (v2, va, vt) = check_remap_callback(
+            env,
+            inputs.interner,
+            CallbackInput {
+                op_name: "reindex",
+                fn_ty: v_arg.ty,
+                unary_in: shape.val,
+                binary_in: (shape.permission, shape.val),
+                span: v_arg.span,
+            },
+        );
         (true, v2, va, vt)
     } else {
         (false, false, env.arena.never, shape.val)
     };
     let fn_atoms = env.arena.union([kf_atoms, vf_atoms]);
+    let plan_args = RekeyPlanArgs {
+        has_val_fn,
+        key_two_arg,
+        val_two_arg,
+        out_key_ty,
+        out_val_ty,
+    };
     if kf_atoms != env.arena.never && out_key_ty == env.arena.never {
-        let cert = synthesize_identity_cert();
-        env.remaps.plans.insert(
-            call_id,
-            RemapPlan {
-                op: RemapOpKind::Rekey {
-                    move_kind: RemapMoveKind::Repack,
-                    has_val_fn,
-                    key_two_arg,
-                    val_two_arg,
-                    value_only: false,
-                    is_array_src: shape.is_array,
-                },
-                cert: Some(cert),
-                lineage: LineageTransform::Preserve,
-                empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
-                may_collide: false,
-                source_key_ty: shape.permission,
-                target_key_ty: shape.permission,
-                val_ty: out_val_ty,
-            },
-        );
+        record_atom_only_rekey_plan(env, call_id, shape, &plan_args);
         return fn_atoms;
     }
     let outcome = check_rekey_arg_witness(
@@ -89,20 +96,36 @@ pub(crate) fn check_rekey_op(
         shape.permission,
         rest[0].span,
     );
-    let core = finish_rekey_plan(
-        env,
+    let core = finish_rekey_plan(env, call_id, shape, outcome, plan_args);
+    wrap_atoms(env, core, fn_atoms)
+}
+
+fn record_atom_only_rekey_plan(
+    env: &mut TypeEnv,
+    call_id: ExprId,
+    shape: CollShape,
+    args: &RekeyPlanArgs,
+) {
+    env.remaps.plans.insert(
         call_id,
-        shape,
-        outcome,
-        RekeyPlanArgs {
-            has_val_fn,
-            key_two_arg,
-            val_two_arg,
-            out_key_ty,
-            out_val_ty,
+        RemapPlan {
+            op: RemapOpKind::Rekey {
+                move_kind: RemapMoveKind::Repack,
+                has_val_fn: args.has_val_fn,
+                key_two_arg: args.key_two_arg,
+                val_two_arg: args.val_two_arg,
+                value_only: false,
+                is_array_src: shape.is_array,
+            },
+            cert: Some(synthesize_identity_cert()),
+            lineage: LineageTransform::Preserve,
+            empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+            may_collide: false,
+            source_key_ty: shape.permission,
+            target_key_ty: shape.permission,
+            val_ty: args.out_val_ty,
         },
     );
-    wrap_atoms(env, core, fn_atoms)
 }
 
 struct RekeyPlanArgs {
@@ -242,15 +265,21 @@ fn verify_named_fn_witness(
         return ConservationOutcome::Rejected;
     };
     let dom = type_to_key_domain(&env.arena, key_ty);
+    let target_id = crate::witness::stable_verified_call_id(&info, inputs.interner);
+    let target_key = crate::witness::canonical_verified_call_key(&info, inputs.interner);
     let expr = KeyExpr::VerifiedCall {
-        target_id: info.def_id.0,
+        target_id,
         args: vec![KeyExpr::Coord(0)],
         grade: info.grade,
         bijective: info.bijective,
     };
     match check_injective(&expr, &[dom]) {
         InjectivityOutcome::Proven(w) => {
-            classify_cert_outcome(InjectivityCertificate::from_witness(w))
+            classify_cert_outcome(InjectivityCertificate::from_witness_resolved(
+                w,
+                inputs.interner,
+                &[(target_id, target_key)],
+            ))
         }
         InjectivityOutcome::Collision(col) => {
             let diag = build_collision_diag(span, &col, inputs.interner, inputs.source);

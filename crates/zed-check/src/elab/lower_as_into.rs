@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 
 use zed_intern::{Interner, SymId};
 use zed_kernel::{
-    BuiltinAtoms, EvalConfig, KernelError, MemoryPorts, Prim, TermArena, TermId, Value,
-    eval_with_ports,
+    BuiltinAtoms, EvalConfig, KernelError, MemoryPorts, TermArena, TermId, Value, eval_with_ports,
 };
 use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::{FileId, Span};
@@ -21,6 +20,10 @@ use zed_zir::{
 };
 
 use crate::elab::ElabError;
+use crate::elab::lower_as_into_fold::{
+    ReducerOp, collect_reindex_level_key_tys, emit_reduced_folds, intern_fold_helper_syms,
+    nested_map_zir_type,
+};
 use crate::elab::lower_as_into_kernel::build_as_into_kernel_term;
 use crate::elab::lower_expr::lower_expr_iter;
 use crate::elab::lower_expr_step::ZirLowerer;
@@ -88,44 +91,45 @@ pub fn lower_as_into_to_zir_and_kernel(
             error_count: checked.diags.len(),
         });
     }
-    let reduced_prim = match &checked.clause.reduced_op {
-        Some(op_str) => Some(
-            reducer_op_to_prim(op_str).ok_or(ElabError::UnsupportedExpr {
-                kind: "unsupported `as`/`into` reduction operator",
-                span,
-            })?,
-        ),
+    let reduced_op = match &checked.clause.reduced_op {
+        Some(op_str) => Some(ReducerOp::parse(op_str).ok_or(ElabError::UnsupportedExpr {
+            kind: "unsupported `as`/`into` reduction operator",
+            span,
+        })?),
         None => None,
     };
 
     let (in_key_tys, in_val_ty, input_is_flat_tuple) = peel_input_level_tys(arena, checked);
-    let helper_src = format_helper_functions(checked, arena, interner, &in_key_tys, in_val_ty);
-    let parsed = parse_module(FileId(0), &helper_src, interner);
-    let prelude = standard_prelude_with_collections(interner);
-    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
-    let typed = check_unit(
-        &parsed.arena,
-        &parsed.top_decls,
-        &resolved,
+    let helper_src = format_helper_functions(
+        checked,
+        arena,
         interner,
-        Some(&helper_src),
+        &in_key_tys,
+        in_val_ty,
+        reduced_op.is_some(),
     );
-    if typed.has_errors() {
-        return Err(ElabError::UntypecheckedInput {
-            error_count: typed.diags.len(),
-        });
-    }
-
+    let (parsed, resolved, typed) = compile_helper_unit(&helper_src, interner)?;
     let fn_name = interner.intern("as_into_remap");
+    let fold_syms = if reduced_op.is_some() {
+        intern_fold_helper_syms(
+            interner,
+            checked.clause.into_keys.len(),
+            checked.clause.key_binders.len(),
+        )
+    } else {
+        Vec::new()
+    };
     let module = build_as_into_zir_module(
         &parsed.arena,
         &parsed.top_decls,
         &resolved,
         &typed,
         checked,
+        &in_key_tys,
+        reduced_op,
         arena,
         interner,
-        fn_name,
+        (fn_name, &fold_syms),
         span,
     )?;
     validate_module(&module)?;
@@ -138,7 +142,7 @@ pub fn lower_as_into_to_zir_and_kernel(
         &resolved,
         &typed,
         checked,
-        reduced_prim,
+        reduced_op.map(ReducerOp::to_kernel_prim),
         input_is_flat_tuple,
         interner,
         span,
@@ -154,9 +158,31 @@ pub fn lower_as_into_to_zir_and_kernel(
     })
 }
 
+fn compile_helper_unit(
+    helper_src: &str,
+    interner: &mut Interner,
+) -> Result<(zed_syntax::ParseOutput, ResolvedUnit, TypedUnit), ElabError> {
+    let parsed = parse_module(FileId(0), helper_src, interner);
+    let prelude = standard_prelude_with_collections(interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let typed = check_unit(
+        &parsed.arena,
+        &parsed.top_decls,
+        &resolved,
+        interner,
+        Some(helper_src),
+    );
+    if typed.has_errors() {
+        return Err(ElabError::UntypecheckedInput {
+            error_count: typed.diags.len(),
+        });
+    }
+    Ok((parsed, resolved, typed))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "ZIR as/into lowering threads helper AST, resolved/typed units, checked clause, arena, interner, fn name, and span"
+    reason = "ZIR as/into lowering threads helper AST, resolved/typed units, checked clause, input key types, optional reducer op, arena, interner, fn names, and span"
 )]
 fn build_as_into_zir_module(
     ast: &AstArena,
@@ -164,11 +190,14 @@ fn build_as_into_zir_module(
     resolved: &ResolvedUnit,
     typed: &TypedUnit,
     checked: &CheckedAsInto,
+    in_key_tys: &[TypeId],
+    reduced_op: Option<ReducerOp>,
     arena: &TypeArena,
     interner: &Interner,
-    fn_name: SymId,
+    names: (SymId, &[SymId]),
     span: Span,
 ) -> Result<ZirModule, ElabError> {
+    let (fn_name, fold_syms) = names;
     let mut ctx = ZirLowerer::new(ast, resolved, typed, interner);
     let src_fact = lower_type_to_edge_fact(arena, checked.source_ty);
     let res_fact = lower_type_to_edge_fact(arena, checked.result_ty);
@@ -176,15 +205,62 @@ fn build_as_into_zir_module(
     let src_val = fn_params.first().copied().unwrap_or(ValueId(0));
     ctx.cur_region = fn_rid;
 
-    let Some(((kp, kb), (vp, vb))) = extract_helper_decls(ast, top_decls) else {
+    let Some(((kp, kb), (vp, vb), red_k)) = extract_helper_decls(ast, top_decls) else {
         return Err(ElabError::UnsupportedExpr {
             kind: "missing or malformed helper functions for `as`/`into` ZIR lowering",
             span,
         });
     };
-    let key_fn = lower_helper_lambda(&mut ctx, fn_rid, kp, kb, span)?;
+    let in_count = checked.clause.key_binders.len();
+    let out_count = checked.clause.into_keys.len();
+    let (eff_kp, eff_kb) = if reduced_op.is_some() && out_count < in_count {
+        red_k.unwrap_or((kp, kb))
+    } else {
+        (kp, kb)
+    };
+    let key_fn = lower_helper_lambda(&mut ctx, fn_rid, eff_kp, eff_kb, span)?;
     let val_fn = lower_helper_lambda(&mut ctx, fn_rid, vp, vb, span)?;
+    let spec = build_reindex_spec(checked, src_val, span);
+    let leaf_fact = lower_type_to_edge_fact(arena, checked.out_val_ty);
+    let level_key_tys = collect_reindex_level_key_tys(arena, checked, in_key_tys, out_count);
+    let reindex_fact = if reduced_op.is_some() {
+        EdgeFact::typed(nested_map_zir_type(&level_key_tys, &leaf_fact.ty))
+    } else {
+        res_fact
+    };
+    let reindex_res = ctx.builder.emit_reindex(
+        fn_rid,
+        src_val,
+        key_fn,
+        Some(val_fn),
+        spec,
+        reindex_fact,
+        span,
+    );
+    let reindexed = ctx.try_zir(reindex_res, (NodeId(0), ValueId(0))).1;
+    let out_val = match reduced_op {
+        Some(op) => emit_reduced_folds(
+            &mut ctx,
+            fn_rid,
+            reindexed,
+            &level_key_tys,
+            out_count,
+            in_count,
+            &leaf_fact,
+            op,
+            fold_syms,
+            span,
+        ),
+        None => reindexed,
+    };
+    ctx.set_region_results(fn_rid, &[out_val]);
+    let entry_fid = ctx.add_function(fn_name, fn_rid, true, span);
+    ctx.builder.set_entry(entry_fid);
+    ctx.take_err()?;
+    Ok(ctx.finish().0)
+}
 
+fn build_reindex_spec(checked: &CheckedAsInto, src_val: ValueId, span: Span) -> ReindexEmitSpec {
     let cert = match &checked.cert {
         Some(c) => lower_cert_to_zir(c),
         None => lower_cert_to_zir(&synthesize_identity_cert()),
@@ -196,31 +272,24 @@ fn build_as_into_zir_module(
         KeyPath::root(),
         OriginDescriptor::with_span(span),
     );
-    let spec = ReindexEmitSpec {
+    ReindexEmitSpec {
         move_kind: checked.move_kind,
         cert,
         lineage: checked.lineage.clone(),
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: checked.may_collide,
         keypath: Some(kp),
-    };
-    let reindex_res =
-        ctx.builder
-            .emit_reindex(fn_rid, src_val, key_fn, Some(val_fn), spec, res_fact, span);
-    let out_val = ctx.try_zir(reindex_res, (NodeId(0), ValueId(0))).1;
-    ctx.set_region_results(fn_rid, &[out_val]);
-    ctx.add_function(fn_name, fn_rid, true, span);
-    ctx.take_err()?;
-    Ok(ctx.finish().0)
+    }
 }
 
 type HelperFnSig<'a> = (&'a [Param], ExprId);
+type ExtractedHelpers<'a> = (HelperFnSig<'a>, HelperFnSig<'a>, Option<HelperFnSig<'a>>);
 
 fn extract_helper_decls<'a>(
     ast: &'a AstArena,
     top_decls: &[DeclId],
-) -> Option<(HelperFnSig<'a>, HelperFnSig<'a>)> {
-    let &[kd, vd, ..] = top_decls else {
+) -> Option<ExtractedHelpers<'a>> {
+    let &[kd, vd, ref rest @ ..] = top_decls else {
         return None;
     };
     let (
@@ -238,7 +307,11 @@ fn extract_helper_decls<'a>(
     else {
         return None;
     };
-    Some(((kp.as_slice(), *kb), (vp.as_slice(), *vb)))
+    let red_k = rest.first().and_then(|&rd| match ast.decl(rd) {
+        Some(Decl::Function { params, body, .. }) => Some((params.as_slice(), *body)),
+        _ => None,
+    });
+    Some(((kp.as_slice(), *kb), (vp.as_slice(), *vb), red_k))
 }
 
 fn lower_helper_lambda(
@@ -315,6 +388,7 @@ fn format_helper_functions(
     interner: &Interner,
     in_key_tys: &[TypeId],
     in_val_ty: TypeId,
+    reduced: bool,
 ) -> String {
     let mut params = String::new();
     for (idx, &sym) in checked.clause.key_binders.iter().enumerate() {
@@ -333,30 +407,31 @@ fn format_helper_functions(
     }
     params.push_str(&format!("{vname}: {vty}"));
 
-    let key_body = if checked.clause.into_keys.len() == 1 {
-        checked.clause.into_keys[0].expr_src.clone()
+    let key_parts: Vec<&str> = checked
+        .clause
+        .into_keys
+        .iter()
+        .map(|l| l.expr_src.as_str())
+        .collect();
+    let key_body = if key_parts.len() == 1 {
+        key_parts[0].to_string()
     } else {
-        let parts: Vec<&str> = checked
-            .clause
-            .into_keys
-            .iter()
-            .map(|l| l.expr_src.as_str())
-            .collect();
-        format!("({})", parts.join(", "))
+        format!("({})", key_parts.join(", "))
     };
     let val_body = &checked.clause.into_val_src;
-    format!("__kfn({params}) = {key_body};\n__vfn({params}) = {val_body};\n")
-}
-
-fn reducer_op_to_prim(op: &str) -> Option<Prim> {
-    match op {
-        "+" => Some(Prim::Add),
-        "*" => Some(Prim::Mul),
-        "++" => Some(Prim::Concat),
-        "&&" => Some(Prim::And),
-        "||" => Some(Prim::Or),
-        _ => None,
+    let out_count = checked.clause.into_keys.len();
+    let in_count = checked.clause.key_binders.len();
+    if reduced && out_count < in_count {
+        let mut red_parts: Vec<String> = key_parts.iter().map(|s| (*s).to_string()).collect();
+        for &sym in &checked.clause.key_binders[out_count..] {
+            red_parts.push(interner.resolve(sym).unwrap_or("_k").to_string());
+        }
+        return format!(
+            "__kfn({params}) = {key_body};\n__vfn({params}) = {val_body};\n__rkfn({params}) = ({});\n",
+            red_parts.join(", ")
+        );
     }
+    format!("__kfn({params}) = {key_body};\n__vfn({params}) = {val_body};\n")
 }
 
 #[cfg(test)]
@@ -372,38 +447,29 @@ mod tests {
         assert!(extract_helper_decls(&empty.arena, &empty.top_decls).is_none());
         let binds = parse_module(FileId(0), "a = 1;\nb = 2;\n", &mut interner);
         assert!(extract_helper_decls(&binds.arena, &binds.top_decls).is_none());
-        let resolved = resolve_unit(
-            &empty.arena,
-            &empty.top_decls,
-            &interner,
-            &zed_resolve::PreludeConfig::default(),
-        );
-        let typed = check_unit(
-            &empty.arena,
-            &empty.top_decls,
-            &resolved,
-            &mut interner,
-            None,
-        );
+        let pc = zed_resolve::PreludeConfig::default();
+        let res = resolve_unit(&empty.arena, &empty.top_decls, &interner, &pc);
+        let typed = check_unit(&empty.arena, &empty.top_decls, &res, &mut interner, None);
+        let int_ty = typed.arena.int_ty;
         let checked = CheckedAsInto {
             clause: AsIntoClause {
-                source_src: "m".to_string(),
+                source_src: "m".into(),
                 key_binders: Vec::new(),
                 val_binder: interner.intern("v"),
                 into_keys: vec![IntoKeyLevel {
                     label: None,
-                    expr_src: "0".to_string(),
+                    expr_src: "0".into(),
                 }],
-                into_val_src: "v".to_string(),
+                into_val_src: "v".into(),
                 reduced_op: None,
                 empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
                 input_tupled: false,
                 output_tupled: false,
             },
-            source_ty: typed.arena.int_ty,
-            result_ty: typed.arena.int_ty,
-            out_key_tys: vec![typed.arena.int_ty],
-            out_val_ty: typed.arena.int_ty,
+            source_ty: int_ty,
+            result_ty: int_ty,
+            out_key_tys: vec![int_ty],
+            out_val_ty: int_ty,
             move_kind: RemapMoveKind::Repack,
             cert: None,
             lineage: LineageTransform::Preserve,
@@ -411,24 +477,22 @@ mod tests {
             level_names: Vec::new(),
             diags: Vec::new(),
         };
-        assert!(
-            format_helper_functions(&checked, &typed.arena, &interner, &[], typed.arena.int_ty)
-                .contains("__kfn(v:")
-        );
+        let src = format_helper_functions(&checked, &typed.arena, &interner, &[], int_ty, false);
+        assert!(src.contains("__kfn(v:"));
         let fn_name = interner.intern("bad");
-        assert!(matches!(
-            build_as_into_zir_module(
-                &empty.arena,
-                &empty.top_decls,
-                &resolved,
-                &typed,
-                &checked,
-                &typed.arena,
-                &interner,
-                fn_name,
-                Span::synthetic(),
-            ),
-            Err(ElabError::UnsupportedExpr { .. })
-        ));
+        let err = build_as_into_zir_module(
+            &empty.arena,
+            &empty.top_decls,
+            &res,
+            &typed,
+            &checked,
+            &[],
+            None,
+            &typed.arena,
+            &interner,
+            (fn_name, &[]),
+            Span::synthetic(),
+        );
+        assert!(matches!(err, Err(ElabError::UnsupportedExpr { .. })));
     }
 }

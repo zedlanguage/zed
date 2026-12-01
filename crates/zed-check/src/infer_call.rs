@@ -13,7 +13,7 @@ use crate::calls::{
 };
 use crate::diag::E_UNBOUND;
 use crate::env::TypeEnv;
-use crate::infer::{CheckInputs, CheckMode, Step, record};
+use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
 use crate::ty_lower::lower_type;
 use crate::ufcs_buckets::check_infix_precedence;
 
@@ -51,6 +51,7 @@ pub(crate) fn enter_infix_call(
 pub(crate) fn step_lambda_and_calls(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    callables: &mut Vec<CallableFrame>,
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -61,17 +62,12 @@ pub(crate) fn step_lambda_and_calls(
             params,
             body,
             mode,
-        } => enter_lambda(env, inputs, id, &params, body, mode, work),
+        } => enter_lambda(env, inputs, callables, id, &params, body, mode, work),
         Step::FinishLambda {
             id,
             param_tys,
             mark,
-        } => {
-            let body_ty = vals.pop().unwrap_or(env.arena.never);
-            env.rollback_branch_narrowings(mark);
-            let fn_ty = env.arena.func(param_tys, body_ty);
-            record(env, id, fn_ty, vals);
-        }
+        } => finish_lambda(env, callables, id, param_tys, mark, vals),
         Step::EnterCall {
             id,
             callee,
@@ -128,6 +124,27 @@ pub(crate) fn step_lambda_and_calls(
     }
 }
 
+fn finish_lambda(
+    env: &mut TypeEnv,
+    callables: &mut Vec<CallableFrame>,
+    id: ExprId,
+    param_tys: Vec<TypeId>,
+    mark: crate::TxMark,
+    vals: &mut Vec<TypeId>,
+) {
+    let body_ty = vals.pop().unwrap_or(env.arena.never);
+    let actual_ret = match callables.pop() {
+        Some(mut frame) if !frame.return_tys.is_empty() => {
+            frame.return_tys.push(body_ty);
+            env.arena.union(frame.return_tys)
+        }
+        _ => body_ty,
+    };
+    env.rollback_branch_narrowings(mark);
+    let fn_ty = env.arena.func(param_tys, actual_ret);
+    record(env, id, fn_ty, vals);
+}
+
 fn eval_pun_arg(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -149,9 +166,14 @@ fn eval_pun_arg(
     vals.push(ty);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lambda entry binds parameters, pushes a callable frame, and schedules the body step"
+)]
 fn enter_lambda(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    callables: &mut Vec<CallableFrame>,
     id: ExprId,
     params: &[Param],
     body: ExprId,
@@ -181,6 +203,12 @@ fn enter_lambda(
         }
         param_tys.push(pty);
     }
+    let this_ty = callables.last().and_then(|frame| frame.ctx.this_ty);
+    callables.push(CallableFrame::new(FnContext {
+        ret_ty: exp_ret,
+        ret_span: None,
+        this_ty,
+    }));
     let body_mode = exp_ret.map_or(CheckMode::Synth, CheckMode::Check);
     work.push(Step::FinishLambda {
         id,

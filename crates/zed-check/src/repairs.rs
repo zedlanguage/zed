@@ -10,6 +10,8 @@ use zed_intern::{Interner, SpellingIndex, SymId};
 use zed_span::{BytePos, Span};
 use zed_types::{TypeArena, TypeId, format_type};
 
+use crate::failure_else::{build_return_widen_repair, format_else_tag_pat};
+
 /// Context describing where a fallible expression originated so repairs can
 /// offer targeted guards (`if y != 0 { ... }`) in addition to `else` handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +49,16 @@ pub fn synthesize_failure_repairs(
     interner: &Interner,
     req: FailureRepairRequest<'_>,
 ) -> Vec<RepairOption> {
+    synthesize_failure_repairs_with_atoms(arena, interner, req, &[])
+}
+
+#[must_use]
+pub(crate) fn synthesize_failure_repairs_with_atoms(
+    arena: &TypeArena,
+    interner: &Interner,
+    req: FailureRepairRequest<'_>,
+    escaped_atom_strs: &[String],
+) -> Vec<RepairOption> {
     let mut out = Vec::new();
     let Some(&first_tag) = req.unhandled_tags.first() else {
         return out;
@@ -54,13 +66,14 @@ pub fn synthesize_failure_repairs(
     let tag_name = interner.resolve(first_tag).unwrap_or("error");
     let default_val = default_fallback_for_expected(arena, req.expected);
 
-    // Option 1: handle with `else #<tag> -> <default>`.
+    // Option 1: handle with `else #<tag> -> <default>` (or `else (#a | #b) -> <default>`).
     let insert_at_end = Span::new(req.expr_span.file, req.expr_span.end, req.expr_span.end);
-    let else_text = format!(" else #{tag_name} -> {default_val}");
+    let pat_str = format_else_tag_pat(interner, req.unhandled_tags);
+    let else_text = format!(" else {pat_str} -> {default_val}");
     let else_opt = RepairOption::single(
         insert_at_end,
         else_text,
-        format!("handle `#{tag_name}` with `else #{tag_name} -> {default_val}`"),
+        format!("handle `{pat_str}` with `else {pat_str} -> {default_val}`"),
     )
     .with_safety(RepairSafety::LocalControlOrFallback);
     push_verified(&mut out, else_opt, req.source, req.expr_span);
@@ -84,21 +97,15 @@ pub fn synthesize_failure_repairs(
         push_verified(&mut out, guard_opt, req.source, origin.expr_span);
     }
 
-    // Option 3: widen enclosing return type annotation.
+    // Option 3: widen enclosing return type annotation (carrying payload types when present).
     if let Some(ret_sp) = req.ret_annot_span {
-        let mut union_suffix = String::new();
-        for &tag in req.unhandled_tags {
-            let name = interner.resolve(tag).unwrap_or("error");
-            union_suffix.push_str(" | #");
-            union_suffix.push_str(name);
-        }
-        let end_sp = Span::new(ret_sp.file, ret_sp.end, ret_sp.end);
-        let widen_opt = RepairOption::single(
-            end_sp,
-            union_suffix.clone(),
-            format!("widen return type annotation with `{union_suffix}`"),
-        )
-        .with_safety(RepairSafety::ApiChanging);
+        let widen_opt = build_return_widen_repair(
+            interner,
+            req.source,
+            ret_sp,
+            req.unhandled_tags,
+            escaped_atom_strs,
+        );
         push_verified(&mut out, widen_opt, req.source, ret_sp);
     }
 

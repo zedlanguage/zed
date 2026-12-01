@@ -469,7 +469,7 @@ fn unsupported_dynamic_is_and_range_and_list_patterns_return_clean_elab_errors()
     for bad_zir in [
         r#"f(x: int) -> int = match x { ("a"..=5) -> 1, _ -> 0 };"#,
         "f(x: int) -> int = match x { (0..=1.5) -> 1, _ -> 0 };",
-        "f(t: (int, int)) -> int = match t { (1, (is int)) -> 1, _ -> 0 };",
+        "f(t: (int, any)) -> int = match t { (1, (is int)) -> 1, _ -> 0 };",
     ] {
         let mut interner = Interner::new();
         let (parsed, resolved, typed) = check_module_source(FileId(0), bad_zir, &mut interner);

@@ -16,6 +16,7 @@ use zed_types::{
 use crate::diag::undiscriminated_pat_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
+use crate::match_or::FlatAtomUnionIndex;
 use crate::match_pat::LoweredArmPat;
 use crate::match_sound_rec::{check_record_node, lowered_record_struct_ty, try_fast_record_arm};
 
@@ -64,13 +65,26 @@ pub(crate) fn check_arm_pat_soundness(
         return;
     }
     let mut work: Vec<(PatId, TypeId)> = Vec::new();
+    let mut atom_index: Option<FlatAtomUnionIndex> = None;
     if !try_fast_record_arm(env, inputs, tracker, pats, lowered, arm_pat, &mut work) {
         let rem_ty = tracker.remaining_type(&mut env.arena);
+        if matches!(inputs.ast.pat(arm_pat), Some(Pat::Or(_))) {
+            atom_index = FlatAtomUnionIndex::try_build(&env.arena, rem_ty);
+        }
         work.push((arm_pat, rem_ty));
     }
     while let Some((pid, cur_ty)) = work.pop() {
         if cur_ty != env.arena.never {
-            check_pat_node(env, inputs, pats, lowered, pid, cur_ty, &mut work);
+            check_pat_node(
+                env,
+                inputs,
+                pats,
+                lowered,
+                atom_index.as_ref(),
+                pid,
+                cur_ty,
+                &mut work,
+            );
         }
     }
 }
@@ -108,11 +122,16 @@ fn is_bare_atom_or_wild(ast: &AstArena, root: PatId) -> bool {
     true
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pattern soundness visitor threads env, AST inputs, lowered maps, optional atom index, and worklist"
+)]
 fn check_pat_node(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     pats: &PatArena,
     lowered: &LoweredArmPat,
+    atom_index: Option<&FlatAtomUnionIndex>,
     pid: PatId,
     cur_ty: TypeId,
     work: &mut Vec<(PatId, TypeId)>,
@@ -132,7 +151,12 @@ fn check_pat_node(
             positional,
             fields,
         } => {
-            let pay_ty = project_atom_payload(&mut env.arena, cur_ty, *name);
+            let pay_ty = match atom_index {
+                Some(idx) if idx.source_ty() == cur_ty => {
+                    idx.project_payload(&mut env.arena, *name)
+                }
+                _ => project_atom_payload(&mut env.arena, cur_ty, *name),
+            };
             if pay_ty == env.arena.never {
                 return;
             }
@@ -264,7 +288,7 @@ fn check_tuple_node(
     }
     let mut cur = tup_ty;
     for (idx, &sub) in items.iter().enumerate() {
-        let ety = project_tuple_elem(&mut env.arena, cur, idx, items.len());
+        let ety = project_tuple_elem(&mut env.arena, cur, items.len(), idx);
         work.push((sub, ety));
         if is_active_subpat(inputs.ast, sub)
             && let Some(&sub_idx) = lowered.ast_to_pat.get(&sub)

@@ -17,8 +17,8 @@ use crate::diag::invalid_op_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::remap::{
-    CollShape, RemapOpKind, RemapPlan, build_widen_certificate, extract_collection_shape,
-    extract_fn_ret, wrap_atoms,
+    CallbackInput, CollShape, RemapOpKind, RemapPlan, build_widen_certificate,
+    check_remap_callback, extract_collection_shape, wrap_atoms,
 };
 use crate::witness::type_to_key_domain;
 
@@ -200,8 +200,17 @@ pub(crate) fn check_group_op(
         return env.arena.map(env.arena.any, inner);
     }
     require_finite(env, inputs.interner, "group", pure_r, span);
-    let (two_arg, fn_atoms, group_key_ty) =
-        extract_fn_ret(env, inputs.interner, "group", rest[0].ty, rest[0].span);
+    let (two_arg, fn_atoms, group_key_ty) = check_remap_callback(
+        env,
+        inputs.interner,
+        CallbackInput {
+            op_name: "group",
+            fn_ty: rest[0].ty,
+            unary_in: shape.val,
+            binary_in: (shape.permission, shape.val),
+            span: rest[0].span,
+        },
+    );
     check_key_type(env, inputs.interner, group_key_ty, rest[0].span);
     check_key_type(env, inputs.interner, shape.permission, span);
 

@@ -40,9 +40,9 @@ fn check_src(src: &str) -> (SourceMap, zed_check::TypedUnit) {
 
 #[test]
 fn repair_safety_classifications_cover_format_preserving_local_and_api_tiers() -> TestRes {
-    // 1. FormatOnly: infix precedence parenthesization.
+    // 1. FormatOnly on grouping-preserving parenthesization vs non-FormatOnly on competing groupings.
     let (_s1, t1) = check_src(
-        "add2(x: int, y: int) -> int = x + y;\nf(a: int, b: int, c: int) -> int = a + b ~add2~ c;\n",
+        "times(x: int, y: int) -> int = x * y;\nf(a: int, b: int) -> int = a ~times~ -b;\n",
     );
     let infix_diag = t1
         .diags
@@ -50,14 +50,25 @@ fn repair_safety_classifications_cover_format_preserving_local_and_api_tiers() -
         .iter()
         .find(|d| d.code == E_INFIX_PRECEDENCE)
         .ok_or("expected E_INFIX_PRECEDENCE")?;
-    assert!(!infix_diag.repairs.is_empty());
+    assert_eq!(infix_diag.repairs.len(), 1);
+    assert_eq!(infix_diag.repairs[0].safety, RepairSafety::FormatOnly);
+
+    let (_s1b, t1b) =
+        check_src("times(x: int, y: int) -> int = x * y;\ng() -> int = 2 + 3 ~times~ 4;\n");
+    let amb_infix = t1b
+        .diags
+        .as_slice()
+        .iter()
+        .find(|d| d.code == E_INFIX_PRECEDENCE)
+        .ok_or("expected E_INFIX_PRECEDENCE on mixed infix")?;
+    assert_eq!(amb_infix.repairs.len(), 2);
     assert!(
-        infix_diag
+        amb_infix
             .repairs
             .iter()
-            .all(|r| r.safety == RepairSafety::FormatOnly),
-        "expected FormatOnly on infix parenthesization, got {:?}",
-        infix_diag.repairs
+            .all(|r| r.safety == RepairSafety::LocalControlOrFallback),
+        "competing infix groupings must not be FormatOnly, got {:?}",
+        amb_infix.repairs
     );
 
     // 2. BehaviorPreserving: positional struct constructor labeling, field typo,

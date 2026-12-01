@@ -8,10 +8,11 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_types::{
-    SubtypeChecker, TypeArena, TypeId, TypeNode, extract_atoms, format_type, has_atoms,
+    SubtypeChecker, TypeArena, TypeId, TypeNode, extract_atoms, format_type, has_atoms, is_subtype,
     without_atoms,
 };
 
+use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms};
 use crate::calls::{CallSite, ResolvedCallArg, assign_arg_slots, emit_no_match_diag};
 use crate::calls_match::{format_arg_list, format_sig, refine_prelude_return};
 use crate::diag::ambiguous_call_diag_with_repairs;
@@ -125,30 +126,28 @@ pub(crate) fn resolve_overload_set(
     args: &[ResolvedCallArg],
 ) -> TypeId {
     let any_atoms = args.iter().any(|a| has_atoms(&env.arena, a.ty));
+    if !any_atoms {
+        let Some(matched) =
+            match_or_diagnose_candidates(env, interner, site, bucket_key, candidates, args)
+        else {
+            return env.arena.never;
+        };
+        return finalize_overload_selection(env, interner, source, site, args, None, matched);
+    }
 
-    if any_atoms {
-        let narrowed_raw = narrow_candidates_via_buckets(env, bucket_key, candidates, args);
-        let raw_cands: &[DefId] = narrowed_raw.as_deref().unwrap_or(candidates);
-        let (raw_matches, _) = collect_matching_candidates(env, interner, raw_cands, args);
-        if !raw_matches.is_empty() {
-            return finalize_overload_selection(
-                env,
-                interner,
-                source,
-                site,
-                args,
-                raw_matches,
-                env.arena.never,
-            );
-        }
+    let narrowed_raw = narrow_candidates_via_buckets(env, bucket_key, candidates, args);
+    let raw_cands: &[DefId] = narrowed_raw.as_deref().unwrap_or(candidates);
+    let (raw_matches, _) = collect_matching_candidates(env, interner, raw_cands, args);
+    if !raw_matches.is_empty() {
+        return finalize_overload_selection(env, interner, source, site, args, None, raw_matches);
     }
 
     let mut pure_args = Vec::with_capacity(args.len());
-    let mut bubbled_atoms = Vec::new();
+    let mut fallback_atoms = Vec::new();
     for a in args {
         let atoms = extract_atoms(&mut env.arena, a.ty);
         if atoms != env.arena.never {
-            bubbled_atoms.push(atoms);
+            fallback_atoms.push(atoms);
         }
         pure_args.push(ResolvedCallArg {
             label: a.label,
@@ -156,23 +155,37 @@ pub(crate) fn resolve_overload_set(
             span: a.span,
         });
     }
-    let bubbled = env.arena.union(bubbled_atoms);
 
-    let narrowed_buf = narrow_candidates_via_buckets(env, bucket_key, candidates, &pure_args);
+    let Some(matched) =
+        match_or_diagnose_candidates(env, interner, site, bucket_key, candidates, &pure_args)
+    else {
+        return env.arena.union(fallback_atoms);
+    };
+    finalize_overload_selection(env, interner, source, site, &pure_args, Some(args), matched)
+}
+
+fn match_or_diagnose_candidates(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    site: CallSite,
+    bucket_key: Option<BucketCacheKey>,
+    candidates: &[DefId],
+    args: &[ResolvedCallArg],
+) -> Option<Vec<MatchedCandidate>> {
+    let narrowed_buf = narrow_candidates_via_buckets(env, bucket_key, candidates, args);
     let active_cands: &[DefId] = narrowed_buf.as_deref().unwrap_or(candidates);
-
-    let (matched, failures) = collect_matching_candidates(env, interner, active_cands, &pure_args);
+    let (matched, failures) = collect_matching_candidates(env, interner, active_cands, args);
     if matched.is_empty() {
         let diag_failures = if narrowed_buf.is_some() {
-            collect_matching_candidates(env, interner, candidates, &pure_args).1
+            collect_matching_candidates(env, interner, candidates, args).1
         } else {
             failures
         };
-        emit_no_match_diag(env, interner, site, candidates, &pure_args, diag_failures);
-        return bubbled;
+        emit_no_match_diag(env, interner, site, candidates, args, diag_failures);
+        env.set_call_arg_bubbles(site.call_id, Vec::new());
+        return None;
     }
-
-    finalize_overload_selection(env, interner, source, site, &pure_args, matched, bubbled)
+    Some(matched)
 }
 
 fn narrow_candidates_via_buckets(
@@ -263,8 +276,8 @@ fn finalize_overload_selection(
     source: Option<&str>,
     site: CallSite,
     effective_args: &[ResolvedCallArg],
+    raw_args: Option<&[ResolvedCallArg]>,
     mut matched: Vec<MatchedCandidate>,
-    bubbled: TypeId,
 ) -> TypeId {
     let chosen = if matched.len() == 1 {
         matched.swap_remove(0).sig
@@ -274,17 +287,58 @@ fn finalize_overload_selection(
             matched.swap_remove(best_idx).sig
         } else {
             emit_ambiguous_overload_diag(env, interner, source, site, effective_args, &matched);
+            env.set_call_arg_bubbles(site.call_id, Vec::new());
             return env.arena.never;
         }
     };
 
     env.set_selected_call(site.call_id, chosen.def_id);
     let ret = refine_prelude_return(env, interner, &chosen, effective_args);
+    let Some(raw) = raw_args else {
+        env.set_call_arg_bubbles(site.call_id, Vec::new());
+        return ret;
+    };
+    let (bubbles, bubbled) = compute_call_arg_bubbles(&mut env.arena, interner, &chosen, raw);
+    env.set_call_arg_bubbles(site.call_id, bubbles);
     if bubbled == env.arena.never {
         ret
     } else {
         env.arena.union([ret, bubbled])
     }
+}
+
+fn compute_call_arg_bubbles(
+    arena: &mut TypeArena,
+    interner: &Interner,
+    sig: &FnSig,
+    raw_args: &[ResolvedCallArg],
+) -> (Vec<AtomBubblePolicy>, TypeId) {
+    let Ok(assigned) = assign_arg_slots(interner, sig, raw_args) else {
+        return (Vec::new(), arena.never);
+    };
+    let mut bubbles = Vec::with_capacity(sig.params.len());
+    let mut bubbled_atoms = Vec::new();
+    for (param, got) in sig.params.iter().zip(assigned.iter()) {
+        let Some(&arg_idx) = got.as_ref() else {
+            bubbles.push(AtomBubblePolicy::None);
+            continue;
+        };
+        let raw_ty = raw_args[arg_idx].ty;
+        if is_subtype(arena, raw_ty, param.ty).unwrap_or(false) {
+            bubbles.push(AtomBubblePolicy::None);
+            continue;
+        }
+        if let Some((_, disallowed, policy)) = split_arg_atoms(arena, raw_ty, param.ty) {
+            if disallowed != arena.never {
+                bubbled_atoms.push(disallowed);
+            }
+            bubbles.push(policy);
+        } else {
+            bubbles.push(AtomBubblePolicy::None);
+        }
+    }
+    let bubbled = arena.union(bubbled_atoms);
+    (bubbles, bubbled)
 }
 
 fn pick_unique_minimum(

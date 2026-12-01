@@ -25,7 +25,7 @@ use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::elab::{ArgSource, ElabError};
 use crate::remap::{RemapOpKind, RemapPlan, build_widen_certificate};
 use crate::remap_lit::synthesize_identity_cert;
-use crate::witness::{InjectivityCertificate, hash_witness_certificate};
+use crate::witness::{InjectivityCertificate, hash_witness_with_tables};
 
 pub use crate::elab::lower_as_into::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel};
 
@@ -41,12 +41,19 @@ pub(crate) struct RemapStep {
 /// [`ZirInjectivityCert`] for attachment to a ZIR remap node.
 #[must_use]
 pub fn lower_cert_to_zir(cert: &InjectivityCertificate) -> ZirInjectivityCert {
-    lower_witness_iter(&cert.witness, Some(cert.digest))
+    lower_witness_iter(
+        &cert.witness,
+        Some(cert.digest),
+        &cert.canonical_syms,
+        &cert.canonical_targets,
+    )
 }
 
 fn lower_witness_iter(
     root: &InjectivityWitness,
     root_digest: Option<zed_hash::Digest>,
+    syms: &[(u32, String)],
+    targets: &[(u32, String)],
 ) -> ZirInjectivityCert {
     enum Frame<'a> {
         Enter(&'a InjectivityWitness, Option<zed_hash::Digest>),
@@ -68,7 +75,8 @@ fn lower_witness_iter(
             Frame::Build(w, digest_opt, sub_count) => {
                 let start = done.len().saturating_sub(sub_count);
                 let sub_witnesses: Vec<ZirInjectivityCert> = done.drain(start..).collect();
-                let digest = digest_opt.unwrap_or_else(|| hash_witness_certificate(w));
+                let digest =
+                    digest_opt.unwrap_or_else(|| hash_witness_with_tables(w, syms, targets));
                 let built = ZirInjectivityCert {
                     catalog_version: w.catalog_version,
                     entry: lower_catalog_entry(w.entry),

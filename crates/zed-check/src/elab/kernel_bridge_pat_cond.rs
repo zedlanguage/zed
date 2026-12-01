@@ -4,16 +4,56 @@
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_kernel::{MatchArm as KMatchArm, Pattern as KPattern, Prim, Term, TermId, Value};
-use zed_num::Int;
-use zed_resolve::Resolution;
+use zed_num::{CanonF64, Int, Rat};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Pat, PatField, PatId, RangeKind, Type as AstType};
-use zed_types::{Carrier, TypeId};
+use zed_syntax::ast::{Pat, PatField, PatId, RangeKind, Type as AstType};
+use zed_types::Carrier;
 
 use crate::elab::ElabError;
-use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_pat_ext::PatObligation;
-use crate::lit::parse_int_lexeme;
+use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
+use crate::elab::pat_ty::PatType;
+use crate::lit::{parse_float_lexeme, parse_int_lexeme};
+
+pub(crate) fn scalar_pat_kvalue(ctx: &KernelLowerer<'_>, pat: &Pat) -> Option<Value> {
+    match pat {
+        Pat::Bool(v) => Some(Value::Bool(*v)),
+        Pat::Int { neg, text } => {
+            let n = ctx
+                .interner
+                .resolve(*text)
+                .and_then(|s| parse_int_lexeme(s, *neg))
+                .unwrap_or_else(Int::zero);
+            Some(Value::Int(n))
+        }
+        Pat::Rat { neg, text } => {
+            let raw = ctx.interner.resolve(*text).unwrap_or("0r");
+            let base = match parse_rat_lit(raw) {
+                Some(r) => r,
+                None => Rat::from_int(Int::zero()),
+            };
+            Some(Value::Rat(if *neg { base.neg() } else { base }))
+        }
+        Pat::Float { neg, text } => {
+            let v = ctx
+                .interner
+                .resolve(*text)
+                .and_then(|s| parse_float_lexeme(s, *neg))
+                .map_or(0.0, |(f, _)| f);
+            Some(Value::F64(CanonF64::new(v)))
+        }
+        Pat::String(sym) => {
+            let s = ctx
+                .interner
+                .resolve(*sym)
+                .and_then(unescape_string_lit)
+                .unwrap_or_default();
+            Some(Value::Str(s))
+        }
+        _ => None,
+    }
+}
 
 pub(crate) enum WrapFrame {
     Let {
@@ -147,10 +187,31 @@ pub(crate) fn push_kfield_obligations(
     pid: PatId,
     fields: &[PatField],
     rec_val: TermId,
-    any_ty: TypeId,
+    rec_ty: &PatType,
     sym_map: &FastHashMap<SymId, SymId>,
     queue: &mut Vec<PatObligation>,
 ) {
+    let indices: Vec<usize> = match ctx
+        .typed
+        .pat_guard_plan(pid)
+        .filter(|p| !p.active_field_order.is_empty())
+    {
+        Some(plan) => plan.active_field_order.clone(),
+        None => (0..fields.len()).collect(),
+    };
+    let mut cur_ty = rec_ty.clone();
+    let mut active_items = Vec::new();
+    for idx in indices {
+        if let Some(f) = fields.get(idx)
+            && let Some(sub) = f.pat
+            && !matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_)))
+        {
+            let fty = cur_ty.project_record_field(&ctx.typed.arena, f.name);
+            active_items.push((f, sub, fty));
+            cur_ty =
+                cur_ty.filter_record_field(&ctx.typed.arena, ctx.ast, ctx.interner, f.name, sub);
+        }
+    }
     // Queue pure bindings FIRST (LIFO -> run LAST, strictly AFTER all tag/literal
     // field tests have passed so missing variant fields are never projected).
     for f in fields.iter().rev() {
@@ -169,34 +230,22 @@ pub(crate) fn push_kfield_obligations(
             f.span,
         );
         if let Some(sub) = f.pat {
-            queue.push(PatObligation::Sub(sub, fv, any_ty));
+            let fty = cur_ty.project_record_field(&ctx.typed.arena, f.name);
+            queue.push(PatObligation::Sub(sub, fv, fty));
         } else if let Some(&dsym) = sym_map.get(&f.name) {
             queue.push(PatObligation::Bind(dsym, fv));
         }
     }
     // Queue non-trivial field tests SECOND in reverse dependency order (LIFO -> pop FIRST!).
-    let indices: Vec<usize> = match ctx
-        .typed
-        .pat_guard_plan(pid)
-        .filter(|p| !p.active_field_order.is_empty())
-    {
-        Some(plan) => plan.active_field_order.clone(),
-        None => (0..fields.len()).collect(),
-    };
-    for idx in indices.into_iter().rev() {
-        if let Some(f) = fields.get(idx)
-            && let Some(sub) = f.pat
-            && !matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_)))
-        {
-            let fv = ctx.arena.alloc_spanned(
-                Term::Field {
-                    target: rec_val,
-                    field: f.name,
-                },
-                f.span,
-            );
-            queue.push(PatObligation::Sub(sub, fv, any_ty));
-        }
+    for (f, sub, fty) in active_items.into_iter().rev() {
+        let fv = ctx.arena.alloc_spanned(
+            Term::Field {
+                target: rec_val,
+                field: f.name,
+            },
+            f.span,
+        );
+        queue.push(PatObligation::Sub(sub, fv, fty));
     }
 }
 
@@ -204,11 +253,27 @@ pub(crate) fn push_ktuple_obligations(
     ctx: &mut KernelLowerer<'_>,
     items: &[PatId],
     val: TermId,
-    any_ty: TypeId,
+    tup_ty: &PatType,
     span: Span,
     queue: &mut Vec<PatObligation>,
 ) {
-    for (i, &sub) in items.iter().enumerate().rev() {
+    let mut cur_ty = tup_ty.clone();
+    let mut elem_tys = Vec::with_capacity(items.len());
+    for (i, &sub) in items.iter().enumerate() {
+        let ety = cur_ty.project_tuple_elem(&ctx.typed.arena, items.len(), i);
+        elem_tys.push(ety);
+        if !matches!(ctx.ast.pat(sub), Some(Pat::Wild | Pat::Name(_))) {
+            cur_ty = cur_ty.filter_tuple_elem(
+                &ctx.typed.arena,
+                ctx.ast,
+                ctx.interner,
+                items.len(),
+                i,
+                sub,
+            );
+        }
+    }
+    for (i, (&sub, ety)) in items.iter().zip(elem_tys).enumerate().rev() {
         let idx_t = ctx
             .arena
             .alloc_spanned(Term::Lit(Value::Int(Int::from(i as i64))), span);
@@ -219,7 +284,7 @@ pub(crate) fn push_ktuple_obligations(
             },
             span,
         );
-        queue.push(PatObligation::Sub(sub, ev, any_ty));
+        queue.push(PatObligation::Sub(sub, ev, ety));
     }
 }
 
@@ -284,7 +349,7 @@ fn kpat_int(ctx: &KernelLowerer<'_>, pid: PatId, span: Span) -> Result<Int, Elab
 pub(crate) fn emit_kis_pat_cond(
     ctx: &mut KernelLowerer<'_>,
     val: TermId,
-    scrut_ty: TypeId,
+    scrut_ty: &PatType,
     ast_ty: zed_syntax::ast::TypeId,
     span: Span,
 ) -> Result<TermId, ElabError> {
@@ -358,7 +423,7 @@ pub(crate) fn emit_kis_pat_cond(
 fn emit_knamed_is_cond(
     ctx: &mut KernelLowerer<'_>,
     val: TermId,
-    scrut_ty: TypeId,
+    scrut_ty: &PatType,
     name: &str,
     span: Span,
 ) -> Result<TermId, ElabError> {
@@ -379,7 +444,7 @@ fn emit_knamed_is_cond(
             span,
         });
     };
-    let scrut_carriers = ctx.typed.arena.carriers(scrut_ty);
+    let scrut_carriers = scrut_ty.carriers(&ctx.typed.arena);
     if !scrut_carriers.contains(carrier) {
         return Ok(ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span));
     }
@@ -410,86 +475,4 @@ fn emit_knamed_is_cond(
         kind: "dynamic multi-carrier `is` match pattern",
         span,
     })
-}
-
-pub(crate) fn flatten_top_or(ast: &AstArena, root: PatId) -> Vec<PatId> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        if let Some(Pat::Or(alts)) = ast.pat(pid) {
-            for &a in alts.iter().rev() {
-                stack.push(a);
-            }
-        } else {
-            out.push(pid);
-        }
-    }
-    out
-}
-
-pub(crate) fn collect_kpat_binders(ctx: &KernelLowerer<'_>, root: PatId) -> Vec<(SymId, SymId)> {
-    let mut out = Vec::new();
-    let mut seen: FastHashMap<SymId, ()> = FastHashMap::default();
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        let Some(pat) = ctx.ast.pat(pid) else {
-            continue;
-        };
-        match pat {
-            Pat::Name(sym)
-            | Pat::Is {
-                binder: Some(sym), ..
-            } => {
-                if let Some(Resolution::Single(d)) = ctx.resolved.pat_resolution(pid)
-                    && seen.insert(*sym, ()).is_none()
-                {
-                    out.push((*sym, def_sym(*d)));
-                }
-            }
-            Pat::Tuple(items) => stack.extend(items.iter().rev().copied()),
-            Pat::Or(alts) => {
-                if let Some(&first) = alts.first() {
-                    stack.push(first);
-                }
-            }
-            Pat::Atom {
-                fields, positional, ..
-            } => {
-                collect_kfield_binders(ctx, fields, &mut seen, &mut out, &mut stack);
-                stack.extend(positional.iter().rev().copied());
-            }
-            Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-                collect_kfield_binders(ctx, fields, &mut seen, &mut out, &mut stack);
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn collect_kfield_binders(
-    ctx: &KernelLowerer<'_>,
-    fields: &[PatField],
-    seen: &mut FastHashMap<SymId, ()>,
-    out: &mut Vec<(SymId, SymId)>,
-    stack: &mut Vec<PatId>,
-) {
-    for f in fields.iter().rev() {
-        if let Some(sub) = f.pat {
-            stack.push(sub);
-        } else if let Some(&d) = ctx.binder_defs.get(&(f.name, f.span))
-            && seen.insert(f.name, ()).is_none()
-        {
-            out.push((f.name, def_sym(d)));
-        }
-    }
-}
-
-pub(crate) fn resolve_ksym(
-    _ctx: &KernelLowerer<'_>,
-    _pid: PatId,
-    sym: SymId,
-    sym_map: &FastHashMap<SymId, SymId>,
-) -> Option<SymId> {
-    sym_map.get(&sym).copied()
 }

@@ -8,8 +8,8 @@ use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId, Pat, PatId};
 use zed_types::{
-    TypeArena, TypeId, TypeNode, atom_tags, extract_atoms, is_disjoint, is_subtype,
-    project_tuple_elem, without_atom_tag, without_atoms,
+    TypeArena, TypeId, TypeNode, atom_tags, extract_atoms, is_subtype, project_tuple_elem,
+    without_atom_tag, without_atoms,
 };
 
 use crate::diag::{
@@ -19,8 +19,12 @@ use crate::diag::{
 };
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
+use crate::failure_else::{
+    ElseTagArmEntry, bind_else_tag_entries, check_else_payload_irrefutable,
+    collect_escaped_atom_repairs,
+};
 use crate::repairs::{
-    DivZeroOrigin, FailureRepairRequest, synthesize_failure_repairs,
+    DivZeroOrigin, FailureRepairRequest, synthesize_failure_repairs_with_atoms,
     synthesize_mismatch_repairs_with_safety,
 };
 
@@ -54,14 +58,16 @@ pub fn classify_else_pat(ast: &AstArena, pat: Option<PatId>) -> ElsePatKind {
     };
     let mut tags = Vec::new();
     let mut payload_binders = Vec::new();
+    let mut saw_or = false;
     let mut stack = vec![root];
     while let Some(pid) = stack.pop() {
         let Some(node) = ast.pat(pid) else {
             continue;
         };
+        let span = ast.pat_span(pid).unwrap_or_else(Span::synthetic);
         match node {
-            Pat::Wild => return ElsePatKind::CatchAll { binder: None },
-            Pat::Name(sym) => {
+            Pat::Wild if !saw_or => return ElsePatKind::CatchAll { binder: None },
+            Pat::Name(sym) if !saw_or => {
                 return ElsePatKind::CatchAll {
                     binder: Some((pid, *sym)),
                 };
@@ -72,25 +78,20 @@ pub fn classify_else_pat(ast: &AstArena, pat: Option<PatId>) -> ElsePatKind {
                 fields,
             } => {
                 if !fields.is_empty() || tags.contains(name) {
-                    return ElsePatKind::Invalid {
-                        span: ast.pat_span(pid).unwrap_or_else(Span::synthetic),
-                    };
+                    return ElsePatKind::Invalid { span };
                 }
                 tags.push(*name);
                 for &p in positional {
                     payload_binders.push((p, *name));
                 }
             }
-            Pat::Or(items) => {
+            Pat::Or(items) if !items.is_empty() => {
+                saw_or = true;
                 for &item in items.iter().rev() {
                     stack.push(item);
                 }
             }
-            _ => {
-                return ElsePatKind::Invalid {
-                    span: ast.pat_span(pid).unwrap_or_else(Span::synthetic),
-                };
-            }
+            _ => return ElsePatKind::Invalid { span },
         }
     }
     ElsePatKind::Tags {
@@ -161,6 +162,7 @@ fn apply_else_tag_arm(
     let mut next_remaining = remaining_atoms;
     let mut matched_any = false;
     let present_tags = atom_tags(&env.arena, remaining_atoms);
+    let mut tag_entries = Vec::with_capacity(tags.len());
     for &tag in tags {
         let tag_ty = env.arena.atom(tag);
         let tag_present = present_tags.contains(&tag)
@@ -184,15 +186,13 @@ fn apply_else_tag_arm(
         if irrefutable {
             next_remaining = without_atom_tag(&mut env.arena, next_remaining, tag);
         }
-        if matching.len() == 1 {
-            bind_pat_type(env, ast, resolved, matching[0], payload_ty);
-        } else {
-            for (i, &pid) in matching.iter().enumerate() {
-                let elem_ty = project_tuple_elem(&mut env.arena, payload_ty, matching.len(), i);
-                bind_pat_type(env, ast, resolved, pid, elem_ty);
-            }
-        }
+        tag_entries.push(ElseTagArmEntry {
+            tag_present,
+            payload_ty,
+            matching,
+        });
     }
+    bind_else_tag_entries(env, ast, resolved, interner, &tag_entries, arm_span);
     if !matched_any && remaining_atoms != env.arena.never {
         let names: Vec<String> = tags
             .iter()
@@ -214,9 +214,6 @@ fn apply_else_tag_arm(
 
 const MSG_UNSUPPORTED_ELSE: &str =
     "unsupported pattern in `else` handler: expected `#tag`, `#tag(x, ...)`, `|`, `_`, or a binder";
-const MSG_BARE_ELSE_PAYLOAD: &str = "payload binder in `else` handler cannot match a bare payloadless atom; bind the atom and use `match`";
-const MSG_REFUTABLE_ELSE_PAYLOAD: &str =
-    "refutable payload pattern is not allowed in `else` handler; bind the payload and use `match`";
 
 fn warn_unreachable_else(env: &mut TypeEnv, span: Span) {
     env.push_diag(DiagDoc::warning(
@@ -228,65 +225,6 @@ fn warn_unreachable_else(env: &mut TypeEnv, span: Span) {
 
 fn push_else_pat_err(env: &mut TypeEnv, span: Span, msg: &str) {
     env.push_diag(DiagDoc::error(E_INVALID_ELSE_PAT, span, msg));
-}
-
-fn check_else_tuple_arity(
-    env: &mut TypeEnv,
-    ty: TypeId,
-    items: &[PatId],
-    span: Span,
-    work: &mut Vec<(PatId, TypeId)>,
-) -> bool {
-    let shape = env.arena.tuple(vec![env.arena.any; items.len()]);
-    if is_subtype(&env.arena, ty, shape) != Ok(true) {
-        push_else_pat_err(env, span, MSG_REFUTABLE_ELSE_PAYLOAD);
-        return false;
-    }
-    for (i, &sub) in items.iter().enumerate().rev() {
-        let elem_ty = project_tuple_elem(&mut env.arena, ty, items.len(), i);
-        work.push((sub, elem_ty));
-    }
-    true
-}
-
-fn check_else_payload_irrefutable(
-    env: &mut TypeEnv,
-    ast: &AstArena,
-    matching: &[PatId],
-    tys: (TypeId, TypeId, TypeId),
-    arm_span: Span,
-) -> bool {
-    if matching.is_empty() {
-        return true;
-    }
-    let (remaining_atoms, bare_tag_ty, payload_ty) = tys;
-    if is_disjoint(&env.arena, remaining_atoms, bare_tag_ty) != Ok(true) {
-        push_else_pat_err(env, arm_span, MSG_BARE_ELSE_PAYLOAD);
-        return false;
-    }
-    let mut work: Vec<(PatId, TypeId)> = Vec::with_capacity(matching.len());
-    if matching.len() == 1 {
-        work.push((matching[0], payload_ty));
-    } else if !check_else_tuple_arity(env, payload_ty, matching, arm_span, &mut work) {
-        return false;
-    }
-    let mut ok = true;
-    while let Some((pid, ty)) = work.pop() {
-        let sp = ast.pat_span(pid).unwrap_or(arm_span);
-        match ast.pat(pid) {
-            Some(Pat::Wild | Pat::Name(_)) => {}
-            Some(Pat::Tuple(items)) => {
-                if !check_else_tuple_arity(env, ty, items, sp, &mut work) {
-                    ok = false;
-                }
-            }
-            _ => {
-                push_else_pat_err(env, sp, MSG_REFUTABLE_ELSE_PAYLOAD);
-                ok = false;
-            }
-        }
-    }
-    ok
 }
 
 /// Extracts the union of all payload types carried by `#tag(...)` inside `ty`.
@@ -430,34 +368,15 @@ fn emit_subtype_failure(
     let non_atom_ok = is_subtype(&env.arena, non_atom_found, exp.expected).unwrap_or(false);
 
     if !escaped_tags.is_empty() && non_atom_ok {
-        let div_origin: Option<DivZeroOrigin> = exp
-            .expr_id
-            .and_then(|id| env.div_origins.get(&id.0).copied());
-        let repairs = synthesize_failure_repairs(
-            &env.arena,
+        emit_unhandled_failure_diag(
+            env,
             interner,
-            FailureRepairRequest {
-                source,
-                expr_span: exp.span,
-                expected: exp.expected,
-                unhandled_tags: &escaped_tags,
-                ret_annot_span: exp.annot_span,
-                div_origin,
-            },
+            source,
+            found,
+            exp,
+            (found_atoms, exp_atoms, escaped),
+            &escaped_tags,
         );
-        let diag = unhandled_failure_diag(
-            &env.arena,
-            interner,
-            UnhandledFailureDiag {
-                span: exp.span,
-                expected: exp.expected,
-                found,
-                unhandled_tags: &escaped_tags,
-                expected_span: exp.annot_span,
-                repairs,
-            },
-        );
-        push_constrained_diag(env, interner, diag);
         return;
     }
 
@@ -489,6 +408,60 @@ fn emit_subtype_failure(
             expected: exp.expected,
             found,
             context: exp.context,
+            expected_span: exp.annot_span,
+            repairs,
+        },
+    );
+    push_constrained_diag(env, interner, diag);
+}
+
+fn emit_unhandled_failure_diag(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    source: Option<&str>,
+    found: TypeId,
+    exp: CheckExpectation<'_>,
+    atom_tys: (TypeId, TypeId, TypeId),
+    escaped_tags: &[SymId],
+) {
+    let (found_atoms, exp_atoms, escaped) = atom_tys;
+    let (actual_tags, escaped_atom_strs) = collect_escaped_atom_repairs(
+        &mut env.arena,
+        interner,
+        found_atoms,
+        exp_atoms,
+        escaped,
+        escaped_tags,
+    );
+    let report_tags = if actual_tags.is_empty() {
+        escaped_tags
+    } else {
+        &actual_tags
+    };
+    let div_origin: Option<DivZeroOrigin> = exp
+        .expr_id
+        .and_then(|id| env.div_origins.get(&id.0).copied());
+    let repairs = synthesize_failure_repairs_with_atoms(
+        &env.arena,
+        interner,
+        FailureRepairRequest {
+            source,
+            expr_span: exp.span,
+            expected: exp.expected,
+            unhandled_tags: report_tags,
+            ret_annot_span: exp.annot_span,
+            div_origin,
+        },
+        &escaped_atom_strs,
+    );
+    let diag = unhandled_failure_diag(
+        &env.arena,
+        interner,
+        UnhandledFailureDiag {
+            span: exp.span,
+            expected: exp.expected,
+            found,
+            unhandled_tags: report_tags,
             expected_span: exp.annot_span,
             repairs,
         },

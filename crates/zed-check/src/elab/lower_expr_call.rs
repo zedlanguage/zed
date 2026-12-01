@@ -6,12 +6,13 @@ use zed_intern::SymId;
 use zed_resolve::{DefId, DefKind};
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId};
-use zed_types::is_subtype;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, FuncId, ParamSpec, PrimOp, RegionKind, ValueId, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, FuncId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
+    ZirType,
 };
 
-use crate::elab::lower_expr_record::enter_struct_ctor;
+use crate::atom_bubble::{AtomBubblePolicy, prelude_arg_flags};
+use crate::elab::lower_expr_record::{emit_atom_bubble_pred, enter_struct_ctor};
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
@@ -27,6 +28,7 @@ pub(crate) fn enter_call(
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
         let sources = raw_arg_sources(args);
         work.push(LowerStep::FinishCall {
+            call_id,
             kind: CallFinishKind::AtomWrap(*tag),
             arg_count: sources.len(),
             ret_fact,
@@ -44,6 +46,7 @@ pub(crate) fn enter_call(
     }
     let sources = raw_arg_sources(args);
     work.push(LowerStep::FinishCall {
+        call_id,
         kind: CallFinishKind::Indirect,
         arg_count: sources.len(),
         ret_fact,
@@ -81,6 +84,7 @@ pub(crate) fn enter_selected_call(
         let fid = meta.func_id;
         let ordered = match_call_args(&meta.ast_params, meta.is_method, receiver, args);
         work.push(LowerStep::FinishCall {
+            call_id,
             kind: CallFinishKind::Direct(fid),
             arg_count: ordered.len(),
             ret_fact,
@@ -102,18 +106,10 @@ pub(crate) fn enter_selected_call(
         }
         sources.extend(raw_arg_sources(args));
         let first_ty = sources.first().and_then(|s| arg_source_type(ctx, s));
-        let arg_is_str = first_ty.is_some_and(|t| {
-            is_subtype(&ctx.typed.arena, t, ctx.typed.arena.str_ty).unwrap_or(false)
-                || is_subtype(&ctx.typed.arena, t, ctx.typed.arena.bytes_ty).unwrap_or(false)
-        });
         let name_text = ctx.interner.resolve(info.name).unwrap_or("");
-        let identity_ok = first_ty.is_some_and(|t| match name_text {
-            "int" => is_subtype(&ctx.typed.arena, t, ctx.typed.arena.int_ty).unwrap_or(false),
-            "f64" => is_subtype(&ctx.typed.arena, t, ctx.typed.arena.f64_ty).unwrap_or(false),
-            "f32" => is_subtype(&ctx.typed.arena, t, ctx.typed.arena.f32_ty).unwrap_or(false),
-            _ => false,
-        });
+        let (arg_is_str, identity_ok) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
         work.push(LowerStep::FinishCall {
+            call_id,
             kind: CallFinishKind::Prelude {
                 name: info.name,
                 arg_is_str,
@@ -189,6 +185,7 @@ pub(crate) fn eval_arg_source(
 
 pub(crate) fn finish_call(
     ctx: &mut ZirLowerer<'_>,
+    call_id: ExprId,
     kind: CallFinishKind,
     arg_count: usize,
     ret_fact: EdgeFact,
@@ -196,26 +193,33 @@ pub(crate) fn finish_call(
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     let args = drain_vals(vals, arg_count);
+    let bubbles = ctx.typed.call_arg_bubbles(call_id);
     let out = match kind {
-        CallFinishKind::Direct(fid) => ctx.emit_apply(
-            ctx.cur_region,
-            ApplyTarget::Direct(fid),
-            &args,
-            &ret_fact,
-            span,
-        ),
+        CallFinishKind::Direct(fid) => {
+            emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, |c| {
+                Ok(c.emit_apply(
+                    c.cur_region,
+                    ApplyTarget::Direct(fid),
+                    &args,
+                    &ret_fact,
+                    span,
+                ))
+            })?
+        }
         CallFinishKind::Indirect => {
             let callee = pop_val(vals);
-            let mut inputs = Vec::with_capacity(args.len() + 1);
-            inputs.push(callee);
-            inputs.extend_from_slice(&args);
-            ctx.emit_apply(
-                ctx.cur_region,
-                ApplyTarget::Indirect,
-                &inputs,
-                &ret_fact,
-                span,
-            )
+            emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, |c| {
+                let mut inputs = Vec::with_capacity(args.len() + 1);
+                inputs.push(callee);
+                inputs.extend_from_slice(&args);
+                Ok(c.emit_apply(
+                    c.cur_region,
+                    ApplyTarget::Indirect,
+                    &inputs,
+                    &ret_fact,
+                    span,
+                ))
+            })?
         }
         CallFinishKind::AtomWrap(tag) => {
             if args.is_empty() {
@@ -228,10 +232,57 @@ pub(crate) fn finish_call(
             name,
             arg_is_str,
             identity_ok,
-        } => emit_prelude_call(ctx, name, arg_is_str, identity_ok, &args, ret_fact, span)?,
+        } => emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, |c| {
+            emit_prelude_call(
+                c,
+                name,
+                arg_is_str,
+                identity_ok,
+                &args,
+                ret_fact.clone(),
+                span,
+            )
+        })?,
     };
     vals.push(out);
     Ok(())
+}
+
+fn emit_guarded_call<F>(
+    ctx: &mut ZirLowerer<'_>,
+    args: &[ValueId],
+    bubbles: Option<&[AtomBubblePolicy]>,
+    ret_fact: &EdgeFact,
+    span: Span,
+    emit_inner: F,
+) -> Result<ValueId, ElabError>
+where
+    F: FnOnce(&mut ZirLowerer<'_>) -> Result<ValueId, ElabError>,
+{
+    let Some(policies) = bubbles else {
+        return emit_inner(ctx);
+    };
+    let saved = ctx.cur_region;
+    let mut frames: Vec<(RegionId, ValueId, RegionId, RegionId)> = Vec::new();
+    for (&val, policy) in args.iter().zip(policies.iter()) {
+        if policy.is_none() {
+            continue;
+        }
+        let is_bad = emit_atom_bubble_pred(ctx, val, policy, span);
+        let (ok_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        let (err_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        ctx.set_region_results(err_br, &[val]);
+        frames.push((ctx.cur_region, is_bad, ok_br, err_br));
+        ctx.cur_region = ok_br;
+    }
+    let mut inner = emit_inner(ctx)?;
+    while let Some((parent, is_bad, ok_br, err_br)) = frames.pop() {
+        ctx.set_region_results(ok_br, &[inner]);
+        ctx.cur_region = parent;
+        inner = ctx.emit_gamma(parent, is_bad, &[], &[ok_br, err_br], ret_fact, span);
+    }
+    ctx.cur_region = saved;
+    Ok(inner)
 }
 
 fn emit_prelude_call(

@@ -6,12 +6,15 @@ use zed_num::Int;
 use zed_resolve::DefKind;
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId, Param, Stmt, StmtId};
-use zed_types::is_subtype;
 
+use crate::atom_bubble::prelude_arg_flags;
 use crate::elab::block_plan::{BlockEnding, BranchSpec, plan_block};
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
-use crate::elab::kernel_bridge_record::enter_kstruct_ctor;
-use crate::elab::kernel_bridge_step::{KBlockItem, KCallKind, KStep, drain_terms, pop_term};
+use crate::elab::kernel_bridge_record::{enter_kstruct_ctor, wrap_kcall_atom_bubbles};
+use crate::elab::kernel_bridge_step::{
+    KBlockItem, KCallKind, KStep, drain_terms, emit_kprelude, pop_term,
+};
+use crate::elab::lower_local_decl::{enter_kernel_local_decl, enter_klambda_impl, wrap_kdef_let};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
 pub(crate) fn enter_klambda(
@@ -21,22 +24,7 @@ pub(crate) fn enter_klambda(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
-    let mark = ctx.sym_undo.len();
-    let prev_non_tail = std::mem::replace(&mut ctx.non_tail_depth, 0);
-    let mut psyms = Vec::with_capacity(params.len());
-    for p in params {
-        let s = ctx.binder_or_fresh(p.name, p.span);
-        ctx.bind_scope(p.name, s);
-        psyms.push(s);
-    }
-    work.push(KStep::FinishLambda {
-        params: psyms,
-        mark,
-        prev_non_tail,
-        span,
-    });
-    work.push(KStep::EnterExpr(body));
-    Ok(())
+    enter_klambda_impl(ctx, params, body, None, span, work)
 }
 
 pub(crate) fn enter_kblock(
@@ -89,7 +77,10 @@ pub(crate) fn enter_kblock(
                 ]);
                 items.push(KBlockItem::Discard);
             }
-            Stmt::Decl(_) | Stmt::Error | Stmt::Return(_) => {}
+            Stmt::Decl(did) => {
+                enter_kernel_local_decl(ctx, did, sspan, &mut items, &mut stmt_chunks)?;
+            }
+            Stmt::Error | Stmt::Return(_) => {}
         }
     }
 
@@ -225,6 +216,10 @@ pub(crate) fn finish_kblock(
                 let expr_val = pop_term(vals);
                 body = wrap_kbind_targets(ctx, targets, expr_val, body, *bspan);
             }
+            KBlockItem::BindDef { sym, span: bspan } => {
+                let expr_val = pop_term(vals);
+                body = wrap_kdef_let(ctx, *sym, expr_val, body, *bspan);
+            }
         }
     }
     ctx.rollback_scope(mark);
@@ -300,6 +295,7 @@ pub(crate) fn enter_kcall(
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
         let sources = raw_karg_sources(args);
         work.push(KStep::FinishCall {
+            call_id,
             kind: KCallKind::Atom(*tag),
             arg_count: sources.len(),
             span,
@@ -316,6 +312,7 @@ pub(crate) fn enter_kcall(
     }
     let sources = raw_karg_sources(args);
     work.push(KStep::FinishCall {
+        call_id,
         kind: KCallKind::Indirect,
         arg_count: sources.len(),
         span,
@@ -350,6 +347,7 @@ pub(crate) fn enter_kselected_call(
     if let Some(info) = ctx.func_infos.get(&def_id) {
         let ordered = match_call_args(&info.params, info.is_method, receiver, args);
         work.push(KStep::FinishCall {
+            call_id,
             kind: KCallKind::Direct(def_sym(def_id)),
             arg_count: ordered.len(),
             span,
@@ -373,18 +371,10 @@ pub(crate) fn enter_kselected_call(
             ArgSource::Expr(eid) | ArgSource::Default(eid) => ctx.typed.expr_type(eid),
             ArgSource::Pun { .. } => None,
         });
-        let arg_is_str = first_ty.is_some_and(|t| {
-            is_subtype(&ctx.typed.arena, t, ctx.typed.arena.str_ty).unwrap_or(false)
-                || is_subtype(&ctx.typed.arena, t, ctx.typed.arena.bytes_ty).unwrap_or(false)
-        });
         let name_text = ctx.interner.resolve(info.name).unwrap_or("");
-        let identity_ok = first_ty.is_some_and(|t| match name_text {
-            "int" => is_subtype(&ctx.typed.arena, t, ctx.typed.arena.int_ty).unwrap_or(false),
-            "f64" => is_subtype(&ctx.typed.arena, t, ctx.typed.arena.f64_ty).unwrap_or(false),
-            "f32" => is_subtype(&ctx.typed.arena, t, ctx.typed.arena.f32_ty).unwrap_or(false),
-            _ => false,
-        });
+        let (arg_is_str, identity_ok) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
         work.push(KStep::FinishCall {
+            call_id,
             kind: KCallKind::Prelude {
                 name: info.name,
                 arg_is_str,
@@ -408,20 +398,38 @@ pub(crate) fn enter_kselected_call(
 
 pub(crate) fn finish_kcall(
     ctx: &mut KernelLowerer<'_>,
+    call_id: ExprId,
     kind: KCallKind,
     arg_count: usize,
     span: Span,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     let args = drain_terms(vals, arg_count);
+    let bubbles = ctx.typed.call_arg_bubbles(call_id);
     let term = match kind {
         KCallKind::Direct(sym) => {
-            let callee = ctx.arena.alloc_spanned(Term::Var(sym), span);
-            ctx.arena.alloc_spanned(Term::App { callee, args }, span)
+            wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
+                let callee = c.arena.alloc_spanned(Term::Var(sym), span);
+                Ok(c.arena.alloc_spanned(
+                    Term::App {
+                        callee,
+                        args: call_args,
+                    },
+                    span,
+                ))
+            })?
         }
         KCallKind::Indirect => {
             let callee = pop_term(vals);
-            ctx.arena.alloc_spanned(Term::App { callee, args }, span)
+            wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
+                Ok(c.arena.alloc_spanned(
+                    Term::App {
+                        callee,
+                        args: call_args,
+                    },
+                    span,
+                ))
+            })?
         }
         KCallKind::Atom(name) => {
             let payload = if args.len() > 1 {
@@ -435,56 +443,12 @@ pub(crate) fn finish_kcall(
             name,
             arg_is_str,
             identity_ok,
-        } => emit_kprelude(ctx, name, arg_is_str, identity_ok, &args, span)?,
+        } => wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
+            emit_kprelude(c, name, arg_is_str, identity_ok, &call_args, span)
+        })?,
     };
     vals.push(term);
     Ok(())
-}
-
-fn emit_kprelude(
-    ctx: &mut KernelLowerer<'_>,
-    sym: SymId,
-    arg_is_str: bool,
-    identity_ok: bool,
-    args: &[TermId],
-    span: Span,
-) -> Result<TermId, ElabError> {
-    let text = ctx.interner.resolve(sym).unwrap_or("");
-    match (text, args) {
-        ("abs", [x]) => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Abs,
-                args: vec![*x],
-            },
-            span,
-        )),
-        ("min", [a, b]) => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Min,
-                args: vec![*a, *b],
-            },
-            span,
-        )),
-        ("max", [a, b]) => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Max,
-                args: vec![*a, *b],
-            },
-            span,
-        )),
-        ("len", [x]) if arg_is_str => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::StrLen,
-                args: vec![*x],
-            },
-            span,
-        )),
-        ("int" | "f64" | "f32", [x]) if identity_ok => Ok(*x),
-        _ => Err(ElabError::UnsupportedExpr {
-            kind: "unsupported prelude function",
-            span,
-        }),
-    }
 }
 
 fn raw_karg_sources(args: &[CallArg]) -> Vec<ArgSource> {

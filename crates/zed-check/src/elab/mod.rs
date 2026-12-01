@@ -7,7 +7,7 @@
 //! emitted [`zed_zir::ZirModule`] through `validate_module`, `plan_module_rc`,
 //! and `verify_rc_balance`.
 
-mod block_plan;
+pub(crate) mod block_plan;
 mod kernel_bridge;
 mod kernel_bridge_coll;
 mod kernel_bridge_flow;
@@ -15,14 +15,17 @@ mod kernel_bridge_ops;
 mod kernel_bridge_pat;
 mod kernel_bridge_pat_cond;
 mod kernel_bridge_pat_ext;
+mod kernel_bridge_pat_or;
 mod kernel_bridge_rec;
 mod kernel_bridge_record;
 mod kernel_bridge_remap;
 mod kernel_bridge_step;
 mod kernel_bridge_with;
 mod lower_as_into;
+mod lower_as_into_fold;
 mod lower_as_into_kernel;
 pub mod lower_closure;
+mod lower_closure_walk;
 pub mod lower_expr;
 mod lower_expr_call;
 mod lower_expr_coll;
@@ -32,11 +35,14 @@ mod lower_expr_else;
 mod lower_expr_enter;
 mod lower_expr_pat;
 mod lower_expr_pat_bind;
+mod lower_expr_pat_pred;
 mod lower_expr_record;
 mod lower_expr_step;
 mod lower_expr_with;
+mod lower_local_decl;
 pub mod lower_remap;
 pub mod lower_ty;
+mod pat_ty;
 pub mod verify;
 
 use std::collections::BTreeMap;

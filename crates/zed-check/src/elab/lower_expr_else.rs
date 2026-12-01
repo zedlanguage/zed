@@ -102,7 +102,7 @@ fn step_else(
         );
         return Ok(());
     }
-    while st.arm_idx < st.arms.len() {
+    while st.default_arm.is_none() && st.arm_idx < st.arms.len() {
         let arm = st.arms[st.arm_idx];
         st.arm_idx += 1;
         match classify_else_pat(ctx.ast, arm.pat) {
@@ -130,11 +130,11 @@ fn step_else(
                     return Ok(());
                 }
             }
-            ElsePatKind::CatchAll { binder } if st.default_arm.is_none() => {
+            ElsePatKind::CatchAll { binder } => {
                 launch_default_handler(ctx, st, binder, arm.body, work);
                 return Ok(());
             }
-            ElsePatKind::CatchAll { .. } | ElsePatKind::Invalid { .. } => {}
+            ElsePatKind::Invalid { .. } => {}
         }
     }
     ctx.cur_region = st.parent;

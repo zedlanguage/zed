@@ -3,12 +3,15 @@
 
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, ExprId, Stmt, StmtId};
-use zed_types::{TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
+use zed_types::{TypeId, extract_atoms, is_subtype, project_tuple_elem, without_atoms};
 
 use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
+use crate::diag_constraints::push_constrained_diag;
+use crate::elab::block_plan::expr_always_returns;
 use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
-use crate::infer::{CheckInputs, CheckMode, FnContext, Step, record};
+use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
+use crate::infer_local_decl::exec_local_decl;
 use crate::narrow::narrow_condition;
 use crate::tx::TxMark;
 use crate::ty_lower::lower_type;
@@ -16,7 +19,7 @@ use crate::ty_lower::lower_type;
 pub(crate) fn step_block_and_if(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    fn_ctx: FnContext,
+    callables: &mut [CallableFrame],
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -26,7 +29,7 @@ pub(crate) fn step_block_and_if(
         | Step::ExecStmt(_)
         | Step::FinishBindStmt { .. }
         | Step::FinishReturnStmt { .. }
-        | Step::FinishBlock { .. } => step_block_stmt(env, inputs, fn_ctx, step, work, vals),
+        | Step::FinishBlock { .. } => step_block_stmt(env, inputs, callables, step, work, vals),
         _ => step_if(env, inputs, step, work, vals),
     }
 }
@@ -34,7 +37,7 @@ pub(crate) fn step_block_and_if(
 fn step_block_stmt(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    fn_ctx: FnContext,
+    callables: &mut [CallableFrame],
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -47,9 +50,11 @@ fn step_block_stmt(
             mode,
         } => {
             let mark = env.begin_tx();
-            let diverges = stmts
-                .iter()
-                .any(|&s| matches!(inputs.ast.stmt(s), Some(Stmt::Return(_))));
+            let diverges = stmts.iter().any(|&s| match inputs.ast.stmt(s) {
+                Some(Stmt::Return(_)) => true,
+                Some(Stmt::Expr(sub)) => expr_always_returns(inputs.ast, *sub),
+                _ => false,
+            });
             work.push(Step::FinishBlock {
                 id,
                 has_tail: tail.is_some(),
@@ -63,7 +68,7 @@ fn step_block_stmt(
                 work.push(Step::ExecStmt(s));
             }
         }
-        Step::ExecStmt(sid) => exec_stmt(env, inputs, fn_ctx, sid, work),
+        Step::ExecStmt(sid) => exec_stmt(env, inputs, callables, sid, work),
         Step::FinishBindStmt {
             targets,
             ann_ty,
@@ -74,7 +79,7 @@ fn step_block_stmt(
             expr_id,
             count,
             span,
-        } => finish_return_stmt(env, inputs, fn_ctx, expr_id, count, span, vals),
+        } => finish_return_stmt(env, inputs, callables, expr_id, count, span, vals),
         Step::FinishBlock {
             id,
             has_tail,
@@ -99,7 +104,7 @@ fn step_block_stmt(
 fn finish_return_stmt(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    fn_ctx: FnContext,
+    callables: &mut [CallableFrame],
     expr_id: Option<ExprId>,
     count: usize,
     span: Span,
@@ -114,6 +119,14 @@ fn finish_return_stmt(
             env.arena.tuple(items)
         }
     };
+    let fn_ctx = callables
+        .last()
+        .map_or_else(FnContext::default, |frame| frame.ctx);
+    if !env.unreachable
+        && let Some(frame) = callables.last_mut()
+    {
+        frame.return_tys.push(found);
+    }
     if let Some(exp) = fn_ctx.ret_ty {
         let ctx = CheckExpectation {
             expected: exp,
@@ -150,7 +163,7 @@ fn finish_bind_stmt(
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, ctx);
         val_ty = exp;
     }
-    bind_targets_to_type(env, targets, val_ty, stmt_span);
+    bind_targets_to_type(env, inputs, targets, val_ty, Some(val_expr), stmt_span);
 }
 
 fn step_if(
@@ -284,7 +297,7 @@ fn finish_if_cond(
                 repairs: Vec::new(),
             },
         );
-        env.push_diag(d);
+        push_constrained_diag(env, inputs.interner, d);
     }
     let cond_atoms = extract_atoms(&mut env.arena, cond_ty);
     vals.push(cond_atoms);
@@ -367,7 +380,7 @@ fn finish_if_then(
 fn exec_stmt(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    fn_ctx: FnContext,
+    callables: &[CallableFrame],
     sid: StmtId,
     work: &mut Vec<Step>,
 ) {
@@ -375,6 +388,7 @@ fn exec_stmt(
         return;
     };
     let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+    let cur_ret = callables.last().and_then(|frame| frame.ctx.ret_ty);
     match stmt {
         Stmt::Bind { targets, ty, value } => {
             let ann = ty.map(|tid| {
@@ -399,7 +413,7 @@ fn exec_stmt(
             }),
             [only] => {
                 let esp = inputs.ast.expr_span(*only).unwrap_or(span);
-                let mode = fn_ctx.ret_ty.map_or(CheckMode::Synth, CheckMode::Check);
+                let mode = cur_ret.map_or(CheckMode::Synth, CheckMode::Check);
                 work.push(Step::FinishReturnStmt {
                     expr_id: Some(*only),
                     count: 1,
@@ -428,37 +442,53 @@ fn exec_stmt(
                 mode: CheckMode::Synth,
             });
         }
-        Stmt::Decl(_) | Stmt::Error => {}
+        Stmt::Decl(decl_id) => exec_local_decl(env, inputs, callables, *decl_id, span, work),
+        Stmt::Error => {}
     }
 }
 
 pub(crate) fn bind_targets_to_type(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     targets: &[BindTarget],
     ty: TypeId,
-    span: Span,
+    val_expr: Option<ExprId>,
+    stmt_span: Span,
 ) {
     if targets.len() == 1 {
         if let BindTarget::Name(sym) = targets[0]
-            && let Some(def_id) = env.binder_def(sym, span)
+            && let Some(def_id) = env.binder_def(sym, stmt_span)
         {
             env.set_def_type(def_id, ty);
             env.bind_scope_sym(sym, def_id);
         }
         return;
     }
-    let elem_tys = match env.arena.get(ty) {
-        Some(TypeNode::Tuple(items)) => Some(items.to_vec()),
-        _ => None,
-    };
+    let arity = targets.len();
+    let expected_tup = env.arena.tuple(vec![env.arena.any; arity]);
+    let vspan = val_expr
+        .and_then(|e| inputs.ast.expr_span(e))
+        .unwrap_or(stmt_span);
+    let _ = check_subtype_with_repairs(
+        env,
+        inputs.interner,
+        inputs.source,
+        ty,
+        CheckExpectation {
+            expected: expected_tup,
+            expr_id: val_expr,
+            span: vspan,
+            annot_span: None,
+            context: "tuple destructuring type mismatch",
+            is_return: false,
+        },
+    );
+    let pure = without_atoms(&mut env.arena, ty);
     for (i, target) in targets.iter().enumerate() {
         if let BindTarget::Name(sym) = *target
-            && let Some(def_id) = env.binder_def(sym, span)
+            && let Some(def_id) = env.binder_def(sym, stmt_span)
         {
-            let sub = elem_tys
-                .as_ref()
-                .and_then(|v| v.get(i).copied())
-                .unwrap_or(env.arena.any);
+            let sub = project_tuple_elem(&mut env.arena, pure, arity, i);
             env.set_def_type(def_id, sub);
             env.bind_scope_sym(sym, def_id);
         }

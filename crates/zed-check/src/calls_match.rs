@@ -4,15 +4,19 @@
 use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
+use zed_syntax::ast::ExprId;
 use zed_types::{
-    TypeArena, TypeId, TypeNode, extract_atoms, format_type, is_disjoint, is_subtype, without_atoms,
+    TypeArena, TypeId, TypeNode, extract_atoms, format_type, is_disjoint, is_empty, is_subtype,
+    without_atoms,
 };
 
+use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms};
 use crate::calls::ResolvedCallArg;
 use crate::diag::{
     E_ARITY_MISMATCH, E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, ambiguous_call_diag,
     no_matching_overload_diag, type_mismatch_diag,
 };
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
 use crate::ops::extract_int_domain;
 
@@ -100,6 +104,7 @@ pub(crate) fn refine_prelude_return(
 pub(crate) fn resolve_indirect_call(
     env: &mut TypeEnv,
     interner: &Interner,
+    call_id: ExprId,
     callee_ty: TypeId,
     callee_name: SymId,
     args: &[ResolvedCallArg],
@@ -110,18 +115,34 @@ pub(crate) fn resolve_indirect_call(
     let arms = collect_arrow_arms(&env.arena, pure_callee);
     if arms.is_empty() {
         let ty_s = format_type(&env.arena, interner, pure_callee);
-        env.push_diag(DiagDoc::error(
+        let d = DiagDoc::error(
             E_NOT_CALLABLE,
             span,
             format!("value of type `{ty_s}` is not callable"),
-        ));
+        );
+        push_constrained_diag(env, interner, d);
+        env.set_call_arg_bubbles(call_id, Vec::new());
         return env.arena.never;
     }
     if arms.len() == 1 {
         let (params, ret) = &arms[0];
-        return check_single_arrow_call(env, interner, callee_atoms, params, *ret, args, span);
+        return check_single_arrow_call(
+            env,
+            interner,
+            (call_id, span),
+            callee_atoms,
+            (params, *ret),
+            args,
+        );
     }
-    resolve_inter_arrow_call(env, interner, callee_atoms, callee_name, &arms, args, span)
+    resolve_inter_arrow_call(
+        env,
+        interner,
+        (call_id, callee_name, span),
+        callee_atoms,
+        &arms,
+        args,
+    )
 }
 
 fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId)> {
@@ -141,14 +162,15 @@ fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId
 fn check_single_arrow_call(
     env: &mut TypeEnv,
     interner: &Interner,
+    site: (ExprId, Span),
     callee_atoms: TypeId,
-    params: &[TypeId],
-    ret: TypeId,
+    arrow: (&[TypeId], TypeId),
     args: &[ResolvedCallArg],
-    span: Span,
 ) -> TypeId {
+    let (call_id, span) = site;
+    let (params, ret) = arrow;
     if args.len() != params.len() {
-        env.push_diag(DiagDoc::error(
+        let d = DiagDoc::error(
             E_ARITY_MISMATCH,
             span,
             format!(
@@ -156,17 +178,21 @@ fn check_single_arrow_call(
                 params.len(),
                 args.len()
             ),
-        ));
+        );
+        push_constrained_diag(env, interner, d);
+        env.set_call_arg_bubbles(call_id, Vec::new());
         return ret;
     }
     let mut bubbled = vec![callee_atoms];
+    let mut bubbles = Vec::with_capacity(args.len());
     for (arg, &exp_param) in args.iter().zip(params.iter()) {
-        let a_atoms = extract_atoms(&mut env.arena, arg.ty);
-        if a_atoms != env.arena.never {
-            bubbled.push(a_atoms);
+        let (passed_ty, arg_bubbled, policy) =
+            split_indirect_arg_atoms(&mut env.arena, arg.ty, exp_param);
+        bubbles.push(policy);
+        if arg_bubbled != env.arena.never {
+            bubbled.push(arg_bubbled);
         }
-        let pure_arg = without_atoms(&mut env.arena, arg.ty);
-        if !is_subtype(&env.arena, pure_arg, exp_param).unwrap_or(false) {
+        if !is_subtype(&env.arena, passed_ty, exp_param).unwrap_or(false) {
             let d = type_mismatch_diag(
                 &env.arena,
                 interner,
@@ -174,100 +200,194 @@ fn check_single_arrow_call(
                     code: E_TYPE_MISMATCH,
                     span: arg.span,
                     expected: exp_param,
-                    found: pure_arg,
+                    found: passed_ty,
                     context: "function argument type mismatch",
                     expected_span: None,
                     repairs: Vec::new(),
                 },
             );
-            env.push_diag(d);
+            push_constrained_diag(env, interner, d);
         }
     }
-    let all_atoms = env.arena.union(bubbled);
-    if all_atoms == env.arena.never {
-        ret
-    } else {
-        env.arena.union([ret, all_atoms])
-    }
+    env.set_call_arg_bubbles(call_id, bubbles);
+    let bubbled_ty = env.arena.union(bubbled);
+    union_with_atoms(&mut env.arena, ret, bubbled_ty)
 }
 
 fn resolve_inter_arrow_call(
     env: &mut TypeEnv,
     interner: &Interner,
+    site: (ExprId, SymId, Span),
     callee_atoms: TypeId,
-    callee_name: SymId,
     arms: &[(Vec<TypeId>, TypeId)],
     args: &[ResolvedCallArg],
-    span: Span,
 ) -> TypeId {
-    let mut bubbled = vec![callee_atoms];
-    let mut pure_args = Vec::with_capacity(args.len());
-    for a in args {
-        let atoms = extract_atoms(&mut env.arena, a.ty);
-        if atoms != env.arena.never {
-            bubbled.push(atoms);
+    let (call_id, callee_name, span) = site;
+    // Phase 1: match raw arguments against the callable domain before stripping any atoms.
+    let raw_matched = match_arrow_arms(&env.arena, arms, args);
+    if !raw_matched.is_empty() {
+        env.set_call_arg_bubbles(call_id, Vec::new());
+        return finalize_arrow_selection(
+            env,
+            interner,
+            (callee_name, span),
+            arms,
+            args,
+            &raw_matched,
+            callee_atoms,
+        );
+    }
+    if let Some(union_ret) = try_union_domain_arrow_ret(env, arms, args) {
+        env.set_call_arg_bubbles(call_id, Vec::new());
+        return union_with_atoms(&mut env.arena, union_ret, callee_atoms);
+    }
+
+    // Phase 2: partition only unaccepted loose atoms against the arity-matching domain.
+    let (passed_args, all_atoms, bubbles) = partition_inter_args(env, callee_atoms, arms, args);
+    let matched = match_arrow_arms(&env.arena, arms, &passed_args);
+    if !matched.is_empty() {
+        env.set_call_arg_bubbles(call_id, bubbles);
+        return finalize_arrow_selection(
+            env,
+            interner,
+            (callee_name, span),
+            arms,
+            &passed_args,
+            &matched,
+            all_atoms,
+        );
+    }
+    if let Some(union_ret) = try_union_domain_arrow_ret(env, arms, &passed_args) {
+        env.set_call_arg_bubbles(call_id, bubbles);
+        return union_with_atoms(&mut env.arena, union_ret, all_atoms);
+    }
+    env.set_call_arg_bubbles(call_id, Vec::new());
+    let name = interner.resolve(callee_name).unwrap_or("fn");
+    let arg_s = format_arg_list(&env.arena, interner, &passed_args);
+    let notes: Vec<(Span, String)> = arms
+        .iter()
+        .map(|(p, r)| (span, format_arrow(&env.arena, interner, p, *r)))
+        .collect();
+    push_constrained_diag(
+        env,
+        interner,
+        no_matching_overload_diag(span, name, &arg_s, notes),
+    );
+    all_atoms
+}
+
+fn match_arrow_arms(
+    arena: &TypeArena,
+    arms: &[(Vec<TypeId>, TypeId)],
+    args: &[ResolvedCallArg],
+) -> Vec<usize> {
+    arms.iter()
+        .enumerate()
+        .filter(|(_, (params, _))| {
+            params.len() == args.len()
+                && args
+                    .iter()
+                    .zip(params.iter())
+                    .all(|(a, &p)| is_subtype(arena, a.ty, p).unwrap_or(false))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn finalize_arrow_selection(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    site: (SymId, Span),
+    arms: &[(Vec<TypeId>, TypeId)],
+    effective_args: &[ResolvedCallArg],
+    matched: &[usize],
+    all_atoms: TypeId,
+) -> TypeId {
+    let (callee_name, span) = site;
+    let ret = if matched.len() == 1 {
+        arms[matched[0]].1
+    } else if effective_args
+        .iter()
+        .any(|a| is_empty(&env.arena, a.ty).unwrap_or(false))
+    {
+        return all_atoms;
+    } else {
+        let lists: Vec<Vec<TypeId>> = matched.iter().map(|&i| arms[i].0.clone()).collect();
+        if let Some(best) = pick_most_specific_param_lists(&env.arena, &lists) {
+            arms[matched[best]].1
+        } else {
+            let name = interner.resolve(callee_name).unwrap_or("fn");
+            let arg_s = format_arg_list(&env.arena, interner, effective_args);
+            let info: Vec<(Span, String)> = matched
+                .iter()
+                .map(|&i| {
+                    (
+                        span,
+                        format_arrow(&env.arena, interner, &arms[i].0, arms[i].1),
+                    )
+                })
+                .collect();
+            push_constrained_diag(env, interner, ambiguous_call_diag(span, name, &arg_s, info));
+            return env.arena.never;
         }
-        pure_args.push(ResolvedCallArg {
+    };
+    union_with_atoms(&mut env.arena, ret, all_atoms)
+}
+
+fn partition_inter_args(
+    env: &mut TypeEnv,
+    callee_atoms: TypeId,
+    arms: &[(Vec<TypeId>, TypeId)],
+    args: &[ResolvedCallArg],
+) -> (Vec<ResolvedCallArg>, TypeId, Vec<AtomBubblePolicy>) {
+    let same_arity: Vec<&[TypeId]> = arms
+        .iter()
+        .filter(|(p, _)| p.len() == args.len())
+        .map(|(p, _)| p.as_slice())
+        .collect();
+    let mut bubbled = vec![callee_atoms];
+    let mut passed_args = Vec::with_capacity(args.len());
+    let mut bubbles = Vec::with_capacity(args.len());
+    for (idx, a) in args.iter().enumerate() {
+        let (kept, arg_bub, policy) = if same_arity.is_empty() {
+            (a.ty, env.arena.never, AtomBubblePolicy::None)
+        } else {
+            let dom_j = env.arena.union(same_arity.iter().map(|p| p[idx]));
+            split_indirect_arg_atoms(&mut env.arena, a.ty, dom_j)
+        };
+        bubbles.push(policy);
+        if arg_bub != env.arena.never {
+            bubbled.push(arg_bub);
+        }
+        passed_args.push(ResolvedCallArg {
             label: a.label,
-            ty: without_atoms(&mut env.arena, a.ty),
+            ty: kept,
             span: a.span,
         });
     }
-    let all_atoms = env.arena.union(bubbled);
-    let matched: Vec<usize> = arms
-        .iter()
-        .enumerate()
-        .filter(|(_, (params, _))| {
-            params.len() == pure_args.len()
-                && pure_args
-                    .iter()
-                    .zip(params.iter())
-                    .all(|(a, &p)| is_subtype(&env.arena, a.ty, p).unwrap_or(false))
-        })
-        .map(|(i, _)| i)
-        .collect();
+    (passed_args, env.arena.union(bubbled), bubbles)
+}
 
-    let ret = match matched.len() {
-        0 => {
-            if let Some(union_ret) = try_union_domain_arrow_ret(env, arms, &pure_args) {
-                union_ret
-            } else {
-                let name = interner.resolve(callee_name).unwrap_or("fn");
-                let arg_s = format_arg_list(&env.arena, interner, &pure_args);
-                let notes: Vec<(Span, String)> = arms
-                    .iter()
-                    .map(|(p, r)| (span, format_arrow(&env.arena, interner, p, *r)))
-                    .collect();
-                env.push_diag(no_matching_overload_diag(span, name, &arg_s, notes));
-                return all_atoms;
-            }
-        }
-        1 => arms[matched[0]].1,
-        _ => {
-            let lists: Vec<Vec<TypeId>> = matched.iter().map(|&i| arms[i].0.clone()).collect();
-            if let Some(best) = pick_most_specific_param_lists(&env.arena, &lists) {
-                arms[matched[best]].1
-            } else {
-                let name = interner.resolve(callee_name).unwrap_or("fn");
-                let arg_s = format_arg_list(&env.arena, interner, &pure_args);
-                let info: Vec<(Span, String)> = matched
-                    .iter()
-                    .map(|&i| {
-                        (
-                            span,
-                            format_arrow(&env.arena, interner, &arms[i].0, arms[i].1),
-                        )
-                    })
-                    .collect();
-                env.push_diag(ambiguous_call_diag(span, name, &arg_s, info));
-                return env.arena.never;
-            }
-        }
-    };
-    if all_atoms == env.arena.never {
+fn split_indirect_arg_atoms(
+    arena: &mut TypeArena,
+    arg_ty: TypeId,
+    expected_ty: TypeId,
+) -> (TypeId, TypeId, AtomBubblePolicy) {
+    if is_subtype(arena, arg_ty, expected_ty).unwrap_or(false) {
+        return (arg_ty, arena.never, AtomBubblePolicy::None);
+    }
+    split_arg_atoms(arena, arg_ty, expected_ty).unwrap_or((
+        arg_ty,
+        arena.never,
+        AtomBubblePolicy::None,
+    ))
+}
+
+fn union_with_atoms(arena: &mut TypeArena, ret: TypeId, atoms: TypeId) -> TypeId {
+    if atoms == arena.never {
         ret
     } else {
-        env.arena.union([ret, all_atoms])
+        arena.union([ret, atoms])
     }
 }
 

@@ -63,18 +63,36 @@ pub fn narrow_condition(
             }
             Expr::Name(_) => narrow_bool_var(env, ast, resolved, expr_id, pol),
             Expr::Binary { op, lhs, rhs } => {
-                if let Some(cmp) = binop_to_cmp(*op, pol) {
+                if let Some(raw_op) = binop_to_raw_cmp(*op) {
                     let ctx = NarrowCtx {
                         ast,
                         resolved,
                         interner,
                     };
-                    narrow_comparison(env, ctx, cmp, *lhs, *rhs);
+                    narrow_comparison(env, ctx, raw_op, pol, *lhs, *rhs);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Lowers the target type of an `is` test (`x is T` or `Pat::Is`), matching the
+/// runtime tag predicate (`AtomIs`/`IsAtom`) which accepts both bare `#tag` and
+/// payload-carrying `#tag(..)` when testing an atom tag directly.
+pub(crate) fn lower_is_test_type(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    ast_ty: zed_syntax::ast::TypeId,
+) -> TypeId {
+    let lowered = lower_type(env, ast, resolved, interner, ast_ty);
+    if let Some(zed_syntax::ast::Type::Atom(tag)) = ast.ty(ast_ty) {
+        let pay = env.arena.atom_payload(*tag, env.arena.any);
+        return env.arena.union([lowered, pay]);
+    }
+    lowered
 }
 
 fn narrow_is_test(
@@ -92,7 +110,7 @@ fn narrow_is_test(
     let Some(cur_ty) = env.effective_type(def_id) else {
         return;
     };
-    let test_ty = lower_type(env, ast, resolved, interner, ast_ty);
+    let test_ty = lower_is_test_type(env, ast, resolved, interner, ast_ty);
     let narrowed = if positive {
         env.arena.inter([cur_ty, test_ty])
     } else {
@@ -159,7 +177,20 @@ fn try_narrow_bool_cmp(
     false
 }
 
-fn narrow_comparison(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: ExprId, rhs: ExprId) {
+fn narrow_comparison(
+    env: &mut TypeEnv,
+    ctx: NarrowCtx<'_>,
+    raw_op: CmpOp,
+    truthy: bool,
+    lhs: ExprId,
+    rhs: ExprId,
+) {
+    // 0a. IEEE 754 float comparisons (NaN-safe polarity handling).
+    if crate::narrow_float::try_narrow_float_cmp(env, ctx, raw_op, truthy, lhs, rhs) {
+        return;
+    }
+    let cmp = if truthy { raw_op } else { negate_cmp(raw_op) };
+
     // 0. Boolean literal equality/inequality (`x == true`, `false != x`, etc.).
     if try_narrow_bool_cmp(env, ctx, cmp, lhs, rhs) {
         return;
@@ -183,24 +214,7 @@ fn narrow_comparison(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: Exp
 
     // 2. Modulo check `x mod m == r` / `x mod m != r` with exact range check.
     if let Some(outcome) = extract_mod_guard(ctx, cmp, lhs, rhs) {
-        match outcome {
-            ModGuardOutcome::Congruence(def_id, modulus, rem) => {
-                apply_guard_1(
-                    env,
-                    def_id,
-                    &Guard::ModEq {
-                        x: VarId(0),
-                        modulus,
-                        rem,
-                    },
-                );
-            }
-            ModGuardOutcome::Unreachable(def_id) => {
-                env.set_narrowed(def_id, env.arena.never);
-                env.mark_unreachable();
-            }
-            ModGuardOutcome::Tautology => {}
-        }
+        apply_mod_guard_outcome(env, outcome);
         return;
     }
 
@@ -227,6 +241,27 @@ fn narrow_comparison(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: Exp
             y: VarId(1),
         };
         apply_two_var_guard(env, x_def, y_def, g);
+    }
+}
+
+fn apply_mod_guard_outcome(env: &mut TypeEnv, outcome: ModGuardOutcome) {
+    match outcome {
+        ModGuardOutcome::Congruence(def_id, modulus, rem) => {
+            apply_guard_1(
+                env,
+                def_id,
+                &Guard::ModEq {
+                    x: VarId(0),
+                    modulus,
+                    rem,
+                },
+            );
+        }
+        ModGuardOutcome::Unreachable(def_id) => {
+            env.set_narrowed(def_id, env.arena.never);
+            env.mark_unreachable();
+        }
+        ModGuardOutcome::Tautology => {}
     }
 }
 
@@ -324,7 +359,7 @@ pub(crate) fn apply_two_var_guard(env: &mut TypeEnv, x_def: DefId, y_def: DefId,
     }
 }
 
-fn merge_narrowed_domain(env: &mut TypeEnv, def_id: DefId, dom: ScalarDomain) {
+pub(crate) fn merge_narrowed_domain(env: &mut TypeEnv, def_id: DefId, dom: ScalarDomain) {
     let Some(cur_ty) = env.effective_type(def_id) else {
         return;
     };
@@ -369,20 +404,19 @@ pub(crate) fn resolve_single_var(
     }
 }
 
-fn binop_to_cmp(op: BinOp, truthy: bool) -> Option<CmpOp> {
-    let base = match op {
-        BinOp::Eq => CmpOp::Eq,
-        BinOp::Ne => CmpOp::Ne,
-        BinOp::Lt => CmpOp::Lt,
-        BinOp::Le => CmpOp::Le,
-        BinOp::Gt => CmpOp::Gt,
-        BinOp::Ge => CmpOp::Ge,
-        _ => return None,
-    };
-    Some(if truthy { base } else { negate_cmp(base) })
+const fn binop_to_raw_cmp(op: BinOp) -> Option<CmpOp> {
+    match op {
+        BinOp::Eq => Some(CmpOp::Eq),
+        BinOp::Ne => Some(CmpOp::Ne),
+        BinOp::Lt => Some(CmpOp::Lt),
+        BinOp::Le => Some(CmpOp::Le),
+        BinOp::Gt => Some(CmpOp::Gt),
+        BinOp::Ge => Some(CmpOp::Ge),
+        _ => None,
+    }
 }
 
-const fn negate_cmp(op: CmpOp) -> CmpOp {
+pub(crate) const fn negate_cmp(op: CmpOp) -> CmpOp {
     use CmpOp::{Eq, Ge, Gt, Le, Lt, Ne};
     match op {
         Eq => Ne,
@@ -394,7 +428,7 @@ const fn negate_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
-const fn flip_cmp(op: CmpOp) -> CmpOp {
+pub(crate) const fn flip_cmp(op: CmpOp) -> CmpOp {
     use CmpOp::{Eq, Ge, Gt, Le, Lt, Ne};
     match op {
         Eq => Eq,

@@ -4,8 +4,7 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_kernel::{Term, TermId, Value};
-use zed_num::{CanonF64, Int, Rat};
+use zed_kernel::{Term, TermId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Pat, PatField, PatId};
 use zed_types::TypeId;
@@ -14,12 +13,13 @@ use crate::TypedUnit;
 use crate::elab::ElabError;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_pat_cond::{
-    WrapFrame, apply_wrap_frames, check_kpat_guard_plan, collect_kpat_binders, emit_kis_pat_cond,
-    emit_krange_cond, flatten_top_or, push_kfield_obligations, push_ktuple_obligations,
-    resolve_ksym,
+    WrapFrame, apply_wrap_frames, check_kpat_guard_plan, emit_kis_pat_cond, emit_krange_cond,
+    push_kfield_obligations, push_ktuple_obligations, scalar_pat_kvalue,
 };
-use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
-use crate::lit::{parse_float_lexeme, parse_int_lexeme};
+use crate::elab::kernel_bridge_pat_or::{
+    collect_kpat_binders, flatten_top_or, lower_nested_kor_obligation, resolve_ksym,
+};
+use crate::elab::pat_ty::PatType;
 
 /// Returns `true` when `root` uses any R2 pattern feature not natively
 /// representable in a single flat [`zed_kernel::Pattern`].
@@ -116,12 +116,13 @@ pub(crate) fn lower_karm_decision(
     let sym_map: FastHashMap<SymId, SymId> = binders.iter().copied().collect();
     let s_var = ctx.arena.alloc_spanned(Term::Var(s_sym), span);
     let top_leaves = flatten_top_or(ctx.ast, pat_pid);
+    let root_pat_ty = PatType::single(scrut_ty);
     let decision = if top_leaves.len() == 1 {
         compile_pat_obligations(
             ctx,
             s_var,
             top_leaves[0],
-            scrut_ty,
+            root_pat_ty,
             success_body,
             fail_call,
             &sym_map,
@@ -132,7 +133,7 @@ pub(crate) fn lower_karm_decision(
             ctx,
             s_var,
             &top_leaves,
-            scrut_ty,
+            &root_pat_ty,
             &binders,
             &sym_map,
             success_body,
@@ -158,7 +159,7 @@ fn lower_multi_leaf_or(
     ctx: &mut KernelLowerer<'_>,
     s_var: TermId,
     top_leaves: &[PatId],
-    scrut_ty: TypeId,
+    scrut_ty: &PatType,
     binders: &[(SymId, SymId)],
     sym_map: &FastHashMap<SymId, SymId>,
     success_body: TermId,
@@ -204,8 +205,16 @@ fn lower_multi_leaf_or(
             },
             span,
         );
-        let tried =
-            compile_pat_obligations(ctx, s_var, leaf, scrut_ty, ok_call, af_call, sym_map, span)?;
+        let tried = compile_pat_obligations(
+            ctx,
+            s_var,
+            leaf,
+            scrut_ty.clone(),
+            ok_call,
+            af_call,
+            sym_map,
+            span,
+        )?;
         next_alt = ctx.arena.alloc_spanned(
             Term::Let {
                 name: alt_fail_sym,
@@ -226,7 +235,7 @@ fn lower_multi_leaf_or(
 }
 
 pub(crate) enum PatObligation {
-    Sub(PatId, TermId, TypeId),
+    Sub(PatId, TermId, PatType),
     Bind(SymId, TermId),
 }
 
@@ -238,7 +247,7 @@ pub(crate) fn compile_pat_obligations(
     ctx: &mut KernelLowerer<'_>,
     root_val: TermId,
     root_pat: PatId,
-    root_ty: TypeId,
+    root_ty: PatType,
     on_ok: TermId,
     fail_call: TermId,
     sym_map: &FastHashMap<SymId, SymId>,
@@ -256,7 +265,7 @@ pub(crate) fn compile_pat_obligations(
             }
             PatObligation::Sub(pid, val, ty) => {
                 step_pat_obligation(
-                    ctx, pid, val, ty, fail_call, sym_map, span, &mut queue, &mut wraps,
+                    ctx, pid, val, &ty, fail_call, sym_map, span, &mut queue, &mut wraps,
                 )?;
             }
         }
@@ -272,14 +281,13 @@ fn step_pat_obligation(
     ctx: &mut KernelLowerer<'_>,
     pid: PatId,
     val: TermId,
-    ty: TypeId,
+    ty: &PatType,
     fail_call: TermId,
     sym_map: &FastHashMap<SymId, SymId>,
     span: Span,
     queue: &mut Vec<PatObligation>,
     wraps: &mut Vec<WrapFrame>,
 ) -> Result<(), ElabError> {
-    let any_ty = ctx.typed.arena.any;
     let pat = ctx
         .ast
         .pat(pid)
@@ -334,48 +342,9 @@ fn step_pat_obligation(
                 return Ok(());
             }
             step_compound_obligation(
-                ctx, pid, other, val, ty, any_ty, fail_call, sym_map, span, queue, wraps,
+                ctx, pid, other, val, ty, fail_call, sym_map, span, queue, wraps,
             )
         }
-    }
-}
-
-fn scalar_pat_kvalue(ctx: &KernelLowerer<'_>, pat: &Pat) -> Option<Value> {
-    match pat {
-        Pat::Bool(v) => Some(Value::Bool(*v)),
-        Pat::Int { neg, text } => {
-            let n = ctx
-                .interner
-                .resolve(*text)
-                .and_then(|s| parse_int_lexeme(s, *neg))
-                .unwrap_or_else(Int::zero);
-            Some(Value::Int(n))
-        }
-        Pat::Rat { neg, text } => {
-            let raw = ctx.interner.resolve(*text).unwrap_or("0r");
-            let base = match parse_rat_lit(raw) {
-                Some(r) => r,
-                None => Rat::from_int(Int::zero()),
-            };
-            Some(Value::Rat(if *neg { base.neg() } else { base }))
-        }
-        Pat::Float { neg, text } => {
-            let v = ctx
-                .interner
-                .resolve(*text)
-                .and_then(|s| parse_float_lexeme(s, *neg))
-                .map_or(0.0, |(f, _)| f);
-            Some(Value::F64(CanonF64::new(v)))
-        }
-        Pat::String(sym) => {
-            let s = ctx
-                .interner
-                .resolve(*sym)
-                .and_then(unescape_string_lit)
-                .unwrap_or_default();
-            Some(Value::Str(s))
-        }
-        _ => None,
     }
 }
 
@@ -388,8 +357,7 @@ fn step_compound_obligation(
     pid: PatId,
     pat: Pat,
     val: TermId,
-    ty: TypeId,
-    any_ty: TypeId,
+    ty: &PatType,
     fail_call: TermId,
     sym_map: &FastHashMap<SymId, SymId>,
     span: Span,
@@ -397,9 +365,9 @@ fn step_compound_obligation(
     wraps: &mut Vec<WrapFrame>,
 ) -> Result<(), ElabError> {
     match pat {
-        Pat::Tuple(items) => push_ktuple_obligations(ctx, &items, val, any_ty, span, queue),
+        Pat::Tuple(items) => push_ktuple_obligations(ctx, &items, val, ty, span, queue),
         Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-            push_kfield_obligations(ctx, pid, &fields, val, any_ty, sym_map, queue);
+            push_kfield_obligations(ctx, pid, &fields, val, ty, sym_map, queue);
         }
         Pat::Atom {
             name,
@@ -412,7 +380,7 @@ fn step_compound_obligation(
             &positional,
             &fields,
             val,
-            any_ty,
+            ty,
             fail_call,
             sym_map,
             span,
@@ -420,16 +388,7 @@ fn step_compound_obligation(
             wraps,
         ),
         Pat::Or(alts) if !alts.is_empty() => {
-            let t_lit = ctx.arena.alloc_spanned(Term::Lit(Value::Bool(true)), span);
-            let mut cur = ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span);
-            let empty = FastHashMap::default();
-            for &alt in alts.iter().rev() {
-                cur = compile_pat_obligations(ctx, val, alt, ty, t_lit, cur, &empty, span)?;
-            }
-            wraps.push(WrapFrame::If {
-                cond: cur,
-                fail: fail_call,
-            });
+            lower_nested_kor_obligation(ctx, &alts, val, ty, fail_call, sym_map, span, wraps)?;
         }
         _ => {
             return Err(ElabError::UnsupportedExpr {
@@ -452,7 +411,7 @@ fn step_katom_obligation(
     positional: &[PatId],
     fields: &[PatField],
     val: TermId,
-    any_ty: TypeId,
+    ty: &PatType,
     fail_call: TermId,
     sym_map: &FastHashMap<SymId, SymId>,
     span: Span,
@@ -486,11 +445,12 @@ fn step_katom_obligation(
             fail: fail_call,
         });
     }
+    let pay_ty = ty.project_atom_payload(&ctx.typed.arena, name);
     if !fields.is_empty() {
-        push_kfield_obligations(ctx, pid, fields, pay_var, any_ty, sym_map, queue);
+        push_kfield_obligations(ctx, pid, fields, pay_var, &pay_ty, sym_map, queue);
     } else if positional.len() == 1 {
-        queue.push(PatObligation::Sub(positional[0], pay_var, any_ty));
+        queue.push(PatObligation::Sub(positional[0], pay_var, pay_ty));
     } else {
-        push_ktuple_obligations(ctx, positional, pay_var, any_ty, span, queue);
+        push_ktuple_obligations(ctx, positional, pay_var, &pay_ty, span, queue);
     }
 }

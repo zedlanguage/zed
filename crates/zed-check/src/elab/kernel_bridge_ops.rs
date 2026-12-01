@@ -13,6 +13,7 @@ use crate::elab::kernel_bridge_flow::{
 use crate::elab::kernel_bridge_pat::{
     bind_else_pat_syms, bind_kpat_syms, finish_kelse, finish_kmatch,
 };
+use crate::elab::kernel_bridge_rec::wrap_z_combinator;
 use crate::elab::kernel_bridge_record::{
     enter_kfield, enter_krecord, enter_kwith, run_krecord_step,
 };
@@ -20,6 +21,7 @@ use crate::elab::kernel_bridge_remap::{enter_kremap_op, run_kremap_step};
 use crate::elab::kernel_bridge_step::{
     KStep, drain_terms, finish_kbinary, finish_kis, finish_kshort, finish_kunary, pop_term,
 };
+use crate::elab::lower_local_decl::enter_klambda_impl;
 use crate::elab::{ArgSource, ElabError};
 
 pub(crate) fn lower_compound_kexpr(
@@ -311,16 +313,17 @@ pub(crate) fn run_k_ctrl_step(
             }
             Ok(())
         }
-        KStep::BindKStmt { targets, span } => {
-            for t in &targets {
-                if let BindTarget::Name(sym) = *t
-                    && let Some(&d) = ctx.binder_defs.get(&(sym, span))
-                {
-                    ctx.bind_scope(sym, def_sym(d));
-                }
-            }
+        KStep::BindKStmt { targets, span } => bind_k_stmt(ctx, &targets, span),
+        KStep::BindLocalSym { name, synth } => {
+            ctx.bind_scope(name, synth);
             Ok(())
         }
+        KStep::EnterKLambda {
+            params,
+            body,
+            self_rec_sym,
+            span,
+        } => enter_klambda_impl(ctx, &params, body, self_rec_sym, span, work),
         KStep::BindElseArm(pat) => {
             bind_else_pat_syms(ctx, pat);
             Ok(())
@@ -330,10 +333,11 @@ pub(crate) fn run_k_ctrl_step(
             Ok(())
         }
         KStep::FinishCall {
+            call_id,
             kind,
             arg_count,
             span,
-        } => finish_kcall(ctx, kind, arg_count, span, vals),
+        } => finish_kcall(ctx, call_id, kind, arg_count, span, vals),
         KStep::FinishBlock {
             bindings,
             has_result,
@@ -351,6 +355,21 @@ pub(crate) fn run_k_ctrl_step(
         KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
         other => finish_kterm_step(ctx, other, vals),
     }
+}
+
+fn bind_k_stmt(
+    ctx: &mut KernelLowerer<'_>,
+    targets: &[BindTarget],
+    span: Span,
+) -> Result<(), ElabError> {
+    for t in targets {
+        if let BindTarget::Name(sym) = *t
+            && let Some(&d) = ctx.binder_defs.get(&(sym, span))
+        {
+            ctx.bind_scope(sym, def_sym(d));
+        }
+    }
+    Ok(())
 }
 
 fn finish_kterm_step(
@@ -409,12 +428,19 @@ fn finish_kterm_step(
             params,
             mark,
             prev_non_tail,
+            self_rec_sym,
             span,
         } => {
             let body = pop_term(vals);
             ctx.rollback_scope(mark);
             ctx.non_tail_depth = prev_non_tail;
-            vals.push(ctx.arena.alloc_spanned(Term::Lambda { params, body }, span));
+            let arity = params.len();
+            let raw = ctx.arena.alloc_spanned(Term::Lambda { params, body }, span);
+            let lam = match self_rec_sym {
+                Some(sym) => wrap_z_combinator(ctx, sym, raw, arity, span),
+                None => raw,
+            };
+            vals.push(lam);
             Ok(())
         }
         _ => Ok(()),

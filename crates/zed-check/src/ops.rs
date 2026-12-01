@@ -316,11 +316,10 @@ fn synth_concat(
         env.coll_ops.insert(expr_id, CollectionOp::BytesConcat);
         return env.arena.bytes_ty;
     }
-    if let (
-        Some(TypeNode::Array { elem: a, len: la }),
-        Some(TypeNode::Array { elem: b, len: lb }),
-    ) = (env.arena.get(lhs).cloned(), env.arena.get(rhs).cloned())
-    {
+    if let (Some((a, la)), Some((b, lb))) = (
+        extract_array_shape(&mut env.arena, lhs),
+        extract_array_shape(&mut env.arena, rhs),
+    ) {
         let elem = env.arena.union([a, b]);
         env.coll_ops.insert(expr_id, CollectionOp::ArrayConcat);
         return match (la, lb) {
@@ -338,6 +337,36 @@ fn synth_concat(
     );
     push_constrained_diag(env, interner, d);
     env.arena.never
+}
+
+fn extract_array_shape(arena: &mut TypeArena, ty: TypeId) -> Option<(TypeId, Option<IntDomain>)> {
+    let any_arr = arena.array(arena.any);
+    if !is_subtype(arena, ty, any_arr).unwrap_or(false) {
+        return None;
+    }
+    let mut stack = vec![ty];
+    let mut elems: Vec<TypeId> = Vec::new();
+    let mut len_dom: Option<Option<IntDomain>> = None;
+    while let Some(cur) = stack.pop() {
+        match arena.get(cur) {
+            Some(TypeNode::Array { elem, len }) => {
+                elems.push(*elem);
+                len_dom = Some(match (len_dom, len) {
+                    (None, l) => l.clone(),
+                    (Some(Some(prev)), Some(next)) => Some(prev.join(next)),
+                    _ => None,
+                });
+            }
+            Some(TypeNode::Union(items)) => stack.extend(items.iter().copied()),
+            Some(TypeNode::Diff(base, _)) => stack.push(*base),
+            _ => {
+                elems.push(arena.any);
+                len_dom = Some(None);
+            }
+        }
+    }
+    let elem = arena.union(elems);
+    Some((elem, len_dom.flatten()))
 }
 
 fn synth_arith(

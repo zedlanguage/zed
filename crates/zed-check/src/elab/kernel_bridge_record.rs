@@ -10,13 +10,13 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, ExprId, FieldUpdate, RecordField as AstRecordField};
 
+use crate::atom_bubble::AtomBubblePolicy;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_flow::enter_kselected_call;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms, pop_term};
 use crate::elab::kernel_bridge_with::{finish_kwith, wrap_atom_passthrough};
 use crate::elab::{ArgSource, ElabError};
 use crate::record::StructFieldInfo;
-use crate::record_ctor::CtorAtomBubble;
 
 /// Record/struct kernel-lowering worklist frames owned by this module.
 pub(crate) enum KRecordStep {
@@ -46,7 +46,7 @@ pub(crate) struct KStructCtorState {
     call_id: ExprId,
     fields: Vec<StructFieldInfo>,
     supplied: FastHashMap<SymId, TermId>,
-    bindings: Vec<(SymId, SymId, TermId, CtorAtomBubble)>,
+    bindings: Vec<(SymId, SymId, TermId, AtomBubblePolicy)>,
     next_idx: usize,
     awaiting_default: bool,
     mark: usize,
@@ -234,7 +234,7 @@ fn step_kstruct_ctor(
         let field = &st.fields[st.next_idx];
         let bsym = bind_kstruct_field(ctx, field);
         st.bindings
-            .push((field.name, bsym, term, CtorAtomBubble::None));
+            .push((field.name, bsym, term, AtomBubblePolicy::None));
         st.next_idx += 1;
     }
 
@@ -282,22 +282,60 @@ fn step_kstruct_ctor(
     Ok(())
 }
 
+/// Wraps a kernel call term in per-argument failure-atom short-circuit guards
+/// matching ZIR lowering when `bubbles` is present.
+pub(crate) fn wrap_kcall_atom_bubbles<F>(
+    ctx: &mut KernelLowerer<'_>,
+    args: Vec<TermId>,
+    bubbles: Option<&[AtomBubblePolicy]>,
+    span: Span,
+    build_inner: F,
+) -> Result<TermId, ElabError>
+where
+    F: FnOnce(&mut KernelLowerer<'_>, Vec<TermId>) -> Result<TermId, ElabError>,
+{
+    let Some(policies) = bubbles else {
+        return build_inner(ctx, args);
+    };
+    let arg_syms: Vec<SymId> = (0..args.len()).map(|_| ctx.fresh_sym()).collect();
+    let var_args: Vec<TermId> = arg_syms
+        .iter()
+        .map(|&s| ctx.arena.alloc_spanned(Term::Var(s), span))
+        .collect();
+    let mut term = build_inner(ctx, var_args)?;
+    let check_len = arg_syms.len().min(policies.len());
+    for idx in (0..check_len).rev() {
+        term = wrap_ctor_atom_bubble(ctx, arg_syms[idx], &policies[idx], term, span);
+    }
+    for (&sym, arg_term) in arg_syms.iter().zip(args).rev() {
+        term = ctx.arena.alloc_spanned(
+            Term::Let {
+                name: sym,
+                value: arg_term,
+                body: term,
+            },
+            span,
+        );
+    }
+    Ok(term)
+}
+
 fn wrap_ctor_atom_bubble(
     ctx: &mut KernelLowerer<'_>,
     val_sym: SymId,
-    bubble: &CtorAtomBubble,
+    bubble: &AtomBubblePolicy,
     body: TermId,
     span: Span,
 ) -> TermId {
     match bubble {
-        CtorAtomBubble::None => body,
-        CtorAtomBubble::AllExcept(allowed) if allowed.is_empty() => {
+        AtomBubblePolicy::None => body,
+        AtomBubblePolicy::AllExcept(allowed) if allowed.is_empty() => {
             wrap_atom_passthrough(ctx, val_sym, body, span)
         }
-        CtorAtomBubble::OnlyTags(tags) => {
+        AtomBubblePolicy::OnlyTags(tags) => {
             wrap_filtered_atom_bubble(ctx, val_sym, tags, true, body, span)
         }
-        CtorAtomBubble::AllExcept(allowed) => {
+        AtomBubblePolicy::AllExcept(allowed) => {
             wrap_filtered_atom_bubble(ctx, val_sym, allowed, false, body, span)
         }
     }

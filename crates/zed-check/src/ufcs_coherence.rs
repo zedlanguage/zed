@@ -162,13 +162,58 @@ fn check_positional_pair(
     if lo_k > hi_k {
         return;
     }
-    let pa: Vec<TypeId> = sa.params[..lo_k].iter().map(|p| p.ty).collect();
-    let pb: Vec<TypeId> = sb.params[..lo_k].iter().map(|p| p.ty).collect();
-    let da = env.arena.tuple(pa);
-    let db = env.arena.tuple(pb);
-    if check_domain_pair(env, inputs, sigs, (i, j), (da, db), Some(lo_k)) {
+    let (mut a_sub_b, mut b_sub_a) = (true, true);
+    for k in 0..=hi_k {
+        if k > 0 {
+            let mut checker = SubtypeChecker::new(&env.arena);
+            if !step_param_prefix(
+                &mut checker,
+                sa.params[k - 1].ty,
+                sb.params[k - 1].ty,
+                &mut a_sub_b,
+                &mut b_sub_a,
+            ) {
+                return;
+            }
+        }
+        if k < lo_k || (a_sub_b ^ b_sub_a) {
+            continue;
+        }
+        let identical = a_sub_b && b_sub_a;
+        if identical && sa.params.len() != sb.params.len() {
+            continue;
+        }
+        let pa: Vec<TypeId> = sa.params[..k].iter().map(|p| p.ty).collect();
+        let pb: Vec<TypeId> = sb.params[..k].iter().map(|p| p.ty).collect();
+        let (da, db) = (env.arena.tuple(pa), env.arena.tuple(pb));
+        let overlap = env.arena.inter([da, db]);
+        if !identical && is_covered_by_specialization(env, sigs, (i, j), (da, db), k, overlap) {
+            continue;
+        }
+        emit_overlap_diag(env, inputs, sa, sb, identical, overlap);
         reported.insert(ordered_pair(i, j));
+        return;
     }
+}
+
+fn step_param_prefix(
+    checker: &mut SubtypeChecker<'_>,
+    pa: TypeId,
+    pb: TypeId,
+    a_sub_b: &mut bool,
+    b_sub_a: &mut bool,
+) -> bool {
+    if checker.is_empty(pa).unwrap_or(false) || checker.is_empty(pb).unwrap_or(false) {
+        return false;
+    }
+    let ab = checker.is_subtype(pa, pb).unwrap_or(false);
+    let ba = checker.is_subtype(pb, pa).unwrap_or(false);
+    if !ab && !ba && checker.is_disjoint(pa, pb).unwrap_or(false) {
+        return false;
+    }
+    *a_sub_b &= ab;
+    *b_sub_a &= ba;
+    true
 }
 
 fn check_reordered_named_overloads(
@@ -250,49 +295,31 @@ fn check_named_set_group(
         }
         let da = env.arena.tuple(aligned[a].clone());
         let db = env.arena.tuple(aligned[b].clone());
-        if check_domain_pair(env, inputs, sigs, (i, j), (da, db), None) {
+        if check_named_domain_pair(env, inputs, (&sigs[i], &sigs[j]), (da, db)) {
             reported.insert(ordered_pair(i, j));
         }
     }
 }
 
-fn check_domain_pair(
+fn check_named_domain_pair(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    sigs: &[FnSig],
-    pair: (usize, usize),
+    sigs: (&FnSig, &FnSig),
     doms: (TypeId, TypeId),
-    pos_arity: Option<usize>,
 ) -> bool {
-    let (i, j) = pair;
+    let (sa, sb) = sigs;
     let (da, db) = doms;
-    let (sa, sb) = (&sigs[i], &sigs[j]);
     let (a_sub_b, b_sub_a, disjoint) = {
         let mut checker = SubtypeChecker::new(&env.arena);
         let ab = checker.is_subtype(da, db).unwrap_or(false);
         let ba = checker.is_subtype(db, da).unwrap_or(false);
-        let disj = if ab || ba {
-            false
-        } else {
-            checker.is_disjoint(da, db).unwrap_or(false)
-        };
+        let disj = !ab && !ba && checker.is_disjoint(da, db).unwrap_or(false);
         (ab, ba, disj)
     };
     if disjoint || (a_sub_b ^ b_sub_a) {
         return false;
     }
-    if a_sub_b && b_sub_a && pos_arity.is_some() && sa.params.len() != sb.params.len() {
-        return false;
-    }
-
     let overlap = env.arena.inter([da, db]);
-    if !(a_sub_b && b_sub_a)
-        && let Some(k) = pos_arity
-        && is_covered_by_specialization(env, sigs, (i, j), (da, db), k, overlap)
-    {
-        return false;
-    }
-
     emit_overlap_diag(env, inputs, sa, sb, a_sub_b && b_sub_a, overlap);
     true
 }

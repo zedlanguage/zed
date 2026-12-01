@@ -2,15 +2,15 @@
 //! tree builder, and deterministic `SpellingIndex` field-typo repair synthesis.
 
 use zed_diag::DiagDoc;
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, FieldUpdate};
-use zed_types::{
-    Carrier, TypeArena, TypeId, TypeNode, atom_tags, extract_atoms, has_atoms, is_empty,
-    is_subtype, without_atom_tag, without_atoms,
-};
+use zed_types::{TypeId, is_subtype};
+
+pub(crate) use crate::atom_bubble::AtomBubblePolicy as CtorAtomBubble;
+use crate::atom_bubble::split_arg_atoms;
 
 use crate::calls::ResolvedCallArg;
 use crate::diag::{
@@ -304,17 +304,6 @@ fn collect_supplied_ctor_fields(
     (supplied, bubbled_atoms)
 }
 
-/// Runtime atom-bubbling policy for a single struct constructor argument.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CtorAtomBubble {
-    /// No runtime guard required (`arg_ty <: field_ty`).
-    None,
-    /// Bubble only atoms whose tag is in this sorted deduplicated set.
-    OnlyTags(Vec<SymId>),
-    /// Bubble any atom whose tag is not in this sorted deduplicated allowed set.
-    AllExcept(Vec<SymId>),
-}
-
 fn check_ctor_field_arg(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -326,8 +315,7 @@ fn check_ctor_field_arg(
     if is_subtype(&env.arena, arg.ty, field.ty).unwrap_or(false) {
         return arg.ty;
     }
-    if let Some((kept, disallowed, bubble)) = split_ctor_arg_atoms(&mut env.arena, arg.ty, field.ty)
-    {
+    if let Some((kept, disallowed, bubble)) = split_arg_atoms(&mut env.arena, arg.ty, field.ty) {
         if bubble != CtorAtomBubble::None {
             env.ctor_arg_bubbles.insert((call_id, field.name), bubble);
         }
@@ -349,151 +337,4 @@ fn check_ctor_field_arg(
     );
     env.push_diag(d);
     field.ty
-}
-
-fn has_any_atom_carrier(arena: &TypeArena, ty: TypeId) -> bool {
-    let mut stack = vec![ty];
-    let mut seen: FastHashSet<TypeId> = FastHashSet::default();
-    while let Some(cur) = stack.pop() {
-        if !seen.insert(cur) || !arena.carriers(cur).contains(Carrier::Atom) {
-            continue;
-        }
-        match arena.get(cur) {
-            Some(TypeNode::AnyAtom | TypeNode::Any | TypeNode::Neg(_)) => return true,
-            Some(TypeNode::Union(items) | TypeNode::Inter(items)) => {
-                stack.extend(items.iter().copied());
-            }
-            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
-            _ => {}
-        }
-    }
-    false
-}
-
-fn atom_tag_universe(arena: &mut TypeArena, tag: SymId) -> TypeId {
-    let bare = arena.atom(tag);
-    let pay = arena.atom_any_payload(tag);
-    arena.union([bare, pay])
-}
-
-/// Tag-level constructor atom split shared by typechecking, ZIR, and kernel lowering:
-/// tag `t` is kept iff every atom of tag `t` in `arg_ty` is accepted by `expected_ty`;
-/// otherwise the entire tag `t` bubbles out unchanged.
-fn split_ctor_arg_atoms(
-    arena: &mut TypeArena,
-    arg_ty: TypeId,
-    expected_ty: TypeId,
-) -> Option<(TypeId, TypeId, CtorAtomBubble)> {
-    if !has_atoms(arena, arg_ty) {
-        return None;
-    }
-    let arg_atoms = extract_atoms(arena, arg_ty);
-    if arg_atoms == arena.never {
-        return None;
-    }
-    let pure = without_atoms(arena, arg_ty);
-    if !is_subtype(arena, pure, expected_ty).unwrap_or(false) {
-        return None;
-    }
-    let exp_atoms = extract_atoms(arena, expected_ty);
-    let has_any = has_any_atom_carrier(arena, arg_atoms);
-    if exp_atoms == arena.never {
-        let bubble = if has_any {
-            CtorAtomBubble::AllExcept(Vec::new())
-        } else {
-            CtorAtomBubble::OnlyTags(atom_tags(arena, arg_atoms))
-        };
-        return Some((pure, arg_atoms, bubble));
-    }
-    if has_any {
-        split_any_atom_arg(arena, pure, arg_atoms, exp_atoms, expected_ty)
-    } else {
-        split_tagged_atom_arg(arena, pure, arg_atoms, exp_atoms, expected_ty)
-    }
-}
-
-fn finish_atom_split(
-    arena: &mut TypeArena,
-    pure: TypeId,
-    kept_atoms: Vec<TypeId>,
-    disallowed: TypeId,
-    expected_ty: TypeId,
-    bubble: CtorAtomBubble,
-) -> Option<(TypeId, TypeId, CtorAtomBubble)> {
-    let kept = if kept_atoms.is_empty() {
-        pure
-    } else {
-        let ka = arena.union(kept_atoms);
-        arena.union([pure, ka])
-    };
-    is_subtype(arena, kept, expected_ty)
-        .unwrap_or(false)
-        .then_some((kept, disallowed, bubble))
-}
-
-fn split_any_atom_arg(
-    arena: &mut TypeArena,
-    pure: TypeId,
-    arg_atoms: TypeId,
-    exp_atoms: TypeId,
-    expected_ty: TypeId,
-) -> Option<(TypeId, TypeId, CtorAtomBubble)> {
-    let (mut allowed, mut kept_atoms, mut disallowed) = (Vec::new(), Vec::new(), arg_atoms);
-    for tag in atom_tags(arena, exp_atoms) {
-        let tag_all = atom_tag_universe(arena, tag);
-        let at_tag = arena.inter([arg_atoms, tag_all]);
-        if !is_empty(arena, at_tag).unwrap_or(true)
-            && is_subtype(arena, at_tag, exp_atoms).unwrap_or(false)
-        {
-            allowed.push(tag);
-            kept_atoms.push(at_tag);
-            disallowed = without_atom_tag(arena, disallowed, tag);
-        }
-    }
-    if is_empty(arena, disallowed).unwrap_or(true) {
-        return None;
-    }
-    finish_atom_split(
-        arena,
-        pure,
-        kept_atoms,
-        disallowed,
-        expected_ty,
-        CtorAtomBubble::AllExcept(allowed),
-    )
-}
-
-fn split_tagged_atom_arg(
-    arena: &mut TypeArena,
-    pure: TypeId,
-    arg_atoms: TypeId,
-    exp_atoms: TypeId,
-    expected_ty: TypeId,
-) -> Option<(TypeId, TypeId, CtorAtomBubble)> {
-    let (mut kept_atoms, mut bad_atoms, mut bad_tags) = (Vec::new(), Vec::new(), Vec::new());
-    for tag in atom_tags(arena, arg_atoms) {
-        let tag_all = atom_tag_universe(arena, tag);
-        let at_tag = arena.inter([arg_atoms, tag_all]);
-        if is_empty(arena, at_tag).unwrap_or(true) {
-            continue;
-        }
-        if is_subtype(arena, at_tag, exp_atoms).unwrap_or(false) {
-            kept_atoms.push(at_tag);
-        } else {
-            bad_atoms.push(at_tag);
-            bad_tags.push(tag);
-        }
-    }
-    if bad_tags.is_empty() {
-        return None;
-    }
-    let disallowed = arena.union(bad_atoms);
-    finish_atom_split(
-        arena,
-        pure,
-        kept_atoms,
-        disallowed,
-        expected_ty,
-        CtorAtomBubble::OnlyTags(bad_tags),
-    )
 }

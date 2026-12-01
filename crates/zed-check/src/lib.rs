@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod atom_bubble;
 pub mod calls;
 mod calls_match;
 mod coll_methods;
@@ -14,11 +15,13 @@ mod coll_ops;
 mod coll_seq;
 pub mod compat;
 pub mod cone;
+mod cone_walk;
 pub mod diag;
 pub mod diag_constraints;
 pub mod elab;
 pub mod env;
 pub mod failure;
+mod failure_else;
 pub mod group;
 mod group_as_into;
 mod group_parse;
@@ -27,6 +30,7 @@ mod infer_call;
 mod infer_ctrl;
 pub mod infer_decl;
 mod infer_else;
+mod infer_local_decl;
 mod infer_step;
 pub mod lit;
 mod match_bind;
@@ -38,6 +42,7 @@ mod match_sound;
 mod match_sound_rec;
 pub mod narrow;
 mod narrow_arith;
+mod narrow_float;
 pub mod ops;
 mod ops_num;
 pub mod record;
@@ -63,6 +68,7 @@ use zed_span::{FileId, Span};
 use zed_syntax::{ParseOutput, parse_module};
 use zed_types::TypeId;
 
+pub use atom_bubble::AtomBubblePolicy;
 pub use compat::{CheckError, CheckSession, CheckedExpr};
 pub use cone::{
     CheckStepOutput, DiscoveredPe, DynamicDemand, GuardDecision, KnownFacts, PePromotionKind,

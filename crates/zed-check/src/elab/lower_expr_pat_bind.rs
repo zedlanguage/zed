@@ -3,17 +3,16 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_num::Int;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{Pat, PatField, PatId, RangeKind, Type as AstType};
-use zed_types::{Carrier, TypeId, TypeNode};
-use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionKind, ValueId, ZirType};
+use zed_syntax::ast::{Pat, PatField, PatId};
+use zed_types::TypeId;
+use zed_zir::{EdgeFact, PrimOp, RegionKind, ValueId};
 
 use crate::elab::ElabError;
-use crate::elab::lower_expr_pat::{emit_lit_eq, emit_pat_predicate};
+use crate::elab::lower_expr_pat::emit_pat_predicate_ty;
 use crate::elab::lower_expr_step::ZirLowerer;
-use crate::lit::parse_int_lexeme;
+use crate::elab::pat_ty::PatType;
 
 /// Binds every variable introduced by `pid` against `val` inside `ctx.cur_region`,
 /// emitting `TupleGet`, `AtomPayload`, `RecordGet`, and (for binder-carrying
@@ -26,14 +25,21 @@ pub(crate) fn bind_pat_value(
     span: Span,
 ) -> Result<(), ElabError> {
     let empty_or_map = FastHashMap::default();
-    bind_pat_with_or_map(ctx, pid, val, scrut_ty, span, &empty_or_map)
+    bind_pat_with_or_map(
+        ctx,
+        pid,
+        val,
+        PatType::single(scrut_ty),
+        span,
+        &empty_or_map,
+    )
 }
 
 fn bind_pat_with_or_map(
     ctx: &mut ZirLowerer<'_>,
     root_pid: PatId,
     root_val: ValueId,
-    root_ty: TypeId,
+    root_ty: PatType,
     span: Span,
     or_sym_defs: &FastHashMap<SymId, DefId>,
 ) -> Result<(), ElabError> {
@@ -43,12 +49,8 @@ fn bind_pat_with_or_map(
             continue;
         };
         match pat {
-            Pat::Name(sym) => {
-                if let Some(def_id) = resolve_pat_binder(ctx, cur_pid, sym, or_sym_defs) {
-                    ctx.bind_local(def_id, Some(sym), cur_val);
-                }
-            }
-            Pat::Is {
+            Pat::Name(sym)
+            | Pat::Is {
                 binder: Some(sym), ..
             } => {
                 if let Some(def_id) = resolve_pat_binder(ctx, cur_pid, sym, or_sym_defs) {
@@ -56,51 +58,30 @@ fn bind_pat_with_or_map(
                 }
             }
             Pat::Tuple(items) => {
-                for (i, &sub) in items.iter().enumerate().rev() {
-                    let idx = u32::try_from(i).unwrap_or(u32::MAX);
-                    let elem = ctx.emit_prim(
-                        ctx.cur_region,
-                        PrimOp::TupleGet(idx),
-                        &[cur_val],
-                        EdgeFact::unknown(),
-                        span,
-                    );
-                    stack.push((sub, elem, ctx.typed.arena.any));
-                }
+                bind_tuple_pat(ctx, &items, cur_val, cur_ty, span, &mut stack);
             }
             Pat::Atom {
-                positional, fields, ..
+                name,
+                positional,
+                fields,
             } if !positional.is_empty() || !fields.is_empty() => {
-                let pay = ctx.emit_prim(
-                    ctx.cur_region,
-                    PrimOp::AtomPayload,
-                    &[cur_val],
-                    EdgeFact::unknown(),
+                bind_atom_pat(
+                    ctx,
+                    name,
+                    &positional,
+                    &fields,
+                    cur_val,
+                    &cur_ty,
+                    or_sym_defs,
                     span,
+                    &mut stack,
                 );
-                if !fields.is_empty() {
-                    bind_field_pats(ctx, &fields, pay, or_sym_defs, &mut stack);
-                } else if positional.len() == 1 {
-                    stack.push((positional[0], pay, ctx.typed.arena.any));
-                } else {
-                    for (i, &sub) in positional.iter().enumerate().rev() {
-                        let idx = u32::try_from(i).unwrap_or(u32::MAX);
-                        let elem = ctx.emit_prim(
-                            ctx.cur_region,
-                            PrimOp::TupleGet(idx),
-                            &[pay],
-                            EdgeFact::unknown(),
-                            span,
-                        );
-                        stack.push((sub, elem, ctx.typed.arena.any));
-                    }
-                }
             }
             Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-                bind_field_pats(ctx, &fields, cur_val, or_sym_defs, &mut stack);
+                bind_field_pats(ctx, &fields, cur_val, &cur_ty, or_sym_defs, &mut stack);
             }
             Pat::Or(alts) if !alts.is_empty() => {
-                bind_or_pat_value(ctx, &alts, cur_val, cur_ty, span)?;
+                bind_or_pat_value(ctx, &alts, cur_val, &cur_ty, or_sym_defs, span)?;
             }
             _ => {}
         }
@@ -108,15 +89,96 @@ fn bind_pat_with_or_map(
     Ok(())
 }
 
+fn bind_tuple_pat(
+    ctx: &mut ZirLowerer<'_>,
+    items: &[PatId],
+    cur_val: ValueId,
+    mut tup_ty: PatType,
+    span: Span,
+    stack: &mut Vec<(PatId, ValueId, PatType)>,
+) {
+    let mut projected = Vec::with_capacity(items.len());
+    for (i, &sub) in items.iter().enumerate() {
+        let sub_ty = tup_ty.project_tuple_elem(&ctx.typed.arena, items.len(), i);
+        projected.push((i, sub, sub_ty));
+        tup_ty =
+            tup_ty.filter_tuple_elem(&ctx.typed.arena, ctx.ast, ctx.interner, items.len(), i, sub);
+    }
+    for (i, sub, sub_ty) in projected.into_iter().rev() {
+        let idx = u32::try_from(i).unwrap_or(u32::MAX);
+        let elem = ctx.emit_prim(
+            ctx.cur_region,
+            PrimOp::TupleGet(idx),
+            &[cur_val],
+            EdgeFact::unknown(),
+            span,
+        );
+        stack.push((sub, elem, sub_ty));
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atom payload binder helper threads lowerer, tag, sub-patterns, scrutinee value/type, or-map, span, and stack"
+)]
+fn bind_atom_pat(
+    ctx: &mut ZirLowerer<'_>,
+    name: SymId,
+    positional: &[PatId],
+    fields: &[PatField],
+    cur_val: ValueId,
+    cur_ty: &PatType,
+    or_sym_defs: &FastHashMap<SymId, DefId>,
+    span: Span,
+    stack: &mut Vec<(PatId, ValueId, PatType)>,
+) {
+    let pay = ctx.emit_prim(
+        ctx.cur_region,
+        PrimOp::AtomPayload,
+        &[cur_val],
+        EdgeFact::unknown(),
+        span,
+    );
+    let pay_ty = cur_ty.project_atom_payload(&ctx.typed.arena, name);
+    if !fields.is_empty() {
+        bind_field_pats(ctx, fields, pay, &pay_ty, or_sym_defs, stack);
+    } else if positional.len() == 1 {
+        stack.push((positional[0], pay, pay_ty));
+    } else {
+        for (i, &sub) in positional.iter().enumerate().rev() {
+            let sub_ty = pay_ty.project_tuple_elem(&ctx.typed.arena, positional.len(), i);
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            let elem = ctx.emit_prim(
+                ctx.cur_region,
+                PrimOp::TupleGet(idx),
+                &[pay],
+                EdgeFact::unknown(),
+                span,
+            );
+            stack.push((sub, elem, sub_ty));
+        }
+    }
+}
+
 fn bind_field_pats(
     ctx: &mut ZirLowerer<'_>,
     fields: &[PatField],
     rec_val: ValueId,
+    rec_ty: &PatType,
     or_sym_defs: &FastHashMap<SymId, DefId>,
-    stack: &mut Vec<(PatId, ValueId, TypeId)>,
+    stack: &mut Vec<(PatId, ValueId, PatType)>,
 ) {
-    let any_ty = ctx.typed.arena.any;
-    for f in fields.iter().rev() {
+    let mut cur_ty = rec_ty.clone();
+    let mut field_tys = Vec::with_capacity(fields.len());
+    for f in fields {
+        let fty = cur_ty.project_record_field(&ctx.typed.arena, f.name);
+        field_tys.push(fty);
+        if let Some(sub) = f.pat {
+            cur_ty =
+                cur_ty.filter_record_field(&ctx.typed.arena, ctx.ast, ctx.interner, f.name, sub);
+        }
+    }
+    for (f, fty) in fields.iter().zip(field_tys).rev() {
         let fv = ctx.emit_prim(
             ctx.cur_region,
             PrimOp::RecordGet(f.name),
@@ -125,7 +187,7 @@ fn bind_field_pats(
             f.span,
         );
         if let Some(sub) = f.pat {
-            stack.push((sub, fv, any_ty));
+            stack.push((sub, fv, fty));
         } else if let Some(def_id) = or_sym_defs
             .get(&f.name)
             .copied()
@@ -140,10 +202,14 @@ fn bind_or_pat_value(
     ctx: &mut ZirLowerer<'_>,
     alts: &[PatId],
     val: ValueId,
-    scrut_ty: TypeId,
+    scrut_ty: &PatType,
+    outer_or_defs: &FastHashMap<SymId, DefId>,
     span: Span,
 ) -> Result<(), ElabError> {
-    let ordered = collect_ordered_pat_binders(ctx, alts[0]);
+    let ordered: Vec<(SymId, DefId)> = collect_ordered_pat_binders(ctx, alts[0])
+        .into_iter()
+        .map(|(sym, d)| (sym, outer_or_defs.get(&sym).copied().unwrap_or(d)))
+        .collect();
     if ordered.is_empty() {
         return Ok(());
     }
@@ -158,7 +224,7 @@ fn bind_or_pat_value(
             break;
         }
         let owner = ctx.cur_region;
-        let pred = emit_pat_predicate(ctx, alt_pid, val, scrut_ty, span)?;
+        let pred = emit_pat_predicate_ty(ctx, alt_pid, val, scrut_ty.clone(), span)?;
         let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         let (else_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         ctx.cur_region = then_rid;
@@ -203,13 +269,13 @@ fn emit_alt_bound_pack(
     ctx: &mut ZirLowerer<'_>,
     alt_pid: PatId,
     val: ValueId,
-    scrut_ty: TypeId,
+    scrut_ty: &PatType,
     ordered: &[(SymId, DefId)],
     sym_map: &FastHashMap<SymId, DefId>,
     span: Span,
 ) -> Result<ValueId, ElabError> {
     let mark = ctx.mark_scope();
-    bind_pat_with_or_map(ctx, alt_pid, val, scrut_ty, span, sym_map)?;
+    bind_pat_with_or_map(ctx, alt_pid, val, scrut_ty.clone(), span, sym_map)?;
     let vals: Vec<ValueId> = ordered
         .iter()
         .map(|&(_, d)| ctx.def_values.get(&d).copied().unwrap_or(val))
@@ -299,179 +365,4 @@ fn resolve_pat_binder(
         return Some(*def_id);
     }
     None
-}
-
-pub(crate) fn emit_range_pred(
-    ctx: &mut ZirLowerer<'_>,
-    scrut: ValueId,
-    low: PatId,
-    kind: RangeKind,
-    high: Option<PatId>,
-    bool_f: &EdgeFact,
-    span: Span,
-) -> Result<ValueId, ElabError> {
-    let lo_int = pat_int_val(ctx, low, span)?;
-    let lo_c = ctx.emit_const(
-        ctx.cur_region,
-        ConstVal::Int(lo_int),
-        EdgeFact::typed(ZirType::Int),
-        span,
-    );
-    let ge_lo = ctx.emit_prim(
-        ctx.cur_region,
-        PrimOp::Ge,
-        &[scrut, lo_c],
-        bool_f.clone(),
-        span,
-    );
-    let Some(hi_pid) = high else {
-        return Ok(ge_lo);
-    };
-    let hi_int = pat_int_val(ctx, hi_pid, span)?;
-    let hi_c = ctx.emit_const(
-        ctx.cur_region,
-        ConstVal::Int(hi_int),
-        EdgeFact::typed(ZirType::Int),
-        span,
-    );
-    let op = if matches!(kind, RangeKind::Below) {
-        PrimOp::Lt
-    } else {
-        PrimOp::Le
-    };
-    let hi_cmp = ctx.emit_prim(ctx.cur_region, op, &[scrut, hi_c], bool_f.clone(), span);
-    Ok(ctx.emit_prim(
-        ctx.cur_region,
-        PrimOp::And,
-        &[ge_lo, hi_cmp],
-        bool_f.clone(),
-        span,
-    ))
-}
-
-fn pat_int_val(ctx: &ZirLowerer<'_>, pid: PatId, span: Span) -> Result<Int, ElabError> {
-    if let Some(Pat::Int { neg, text }) = ctx.ast.pat(pid)
-        && let Some(raw) = ctx.interner.resolve(*text)
-        && let Some(n) = parse_int_lexeme(raw, *neg)
-    {
-        return Ok(n);
-    }
-    Err(ElabError::UnsupportedExpr {
-        kind: "non-integer range pattern bound",
-        span,
-    })
-}
-
-pub(crate) fn emit_is_pat_pred(
-    ctx: &mut ZirLowerer<'_>,
-    scrut: ValueId,
-    scrut_ty: TypeId,
-    ast_ty: zed_syntax::ast::TypeId,
-    bool_f: &EdgeFact,
-    span: Span,
-) -> Result<ValueId, ElabError> {
-    match ctx.ast.ty(ast_ty) {
-        Some(AstType::Atom(sym)) => Ok(ctx.emit_prim(
-            ctx.cur_region,
-            PrimOp::AtomIs(*sym),
-            &[scrut],
-            bool_f.clone(),
-            span,
-        )),
-        Some(AstType::AnyAtom) => Ok(ctx.emit_prim(
-            ctx.cur_region,
-            PrimOp::IsAnyAtom,
-            &[scrut],
-            bool_f.clone(),
-            span,
-        )),
-        Some(AstType::LitBool(b)) => Ok(emit_lit_eq(
-            ctx,
-            scrut,
-            ConstVal::Bool(*b),
-            ZirType::Bool,
-            bool_f,
-            span,
-        )),
-        Some(AstType::LitInt { neg, text }) => {
-            let raw = ctx.interner.resolve(*text).unwrap_or("0");
-            let n = parse_int_lexeme(raw, *neg).unwrap_or_else(Int::zero);
-            Ok(emit_lit_eq(
-                ctx,
-                scrut,
-                ConstVal::Int(n),
-                ZirType::Int,
-                bool_f,
-                span,
-            ))
-        }
-        Some(AstType::Name(path)) if path.len() == 1 => {
-            let name = ctx.interner.resolve(path[0]).unwrap_or("");
-            emit_named_is_pred(ctx, scrut, scrut_ty, name, bool_f, span)
-        }
-        _ => Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
-            span,
-        }),
-    }
-}
-
-fn emit_named_is_pred(
-    ctx: &mut ZirLowerer<'_>,
-    scrut: ValueId,
-    scrut_ty: TypeId,
-    name: &str,
-    bool_f: &EdgeFact,
-    span: Span,
-) -> Result<ValueId, ElabError> {
-    let target_carrier = match name {
-        "int" => Some(Carrier::Int),
-        "bool" => Some(Carrier::Bool),
-        "f64" => Some(Carrier::F64),
-        "f32" => Some(Carrier::F32),
-        "rat" => Some(Carrier::Rat),
-        "Utf8String" | "String" => Some(Carrier::Utf8String),
-        "Bytes" => Some(Carrier::Bytes),
-        "Unit" => Some(Carrier::Unit),
-        _ => None,
-    };
-    let Some(carrier) = target_carrier else {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
-            span,
-        });
-    };
-    let scrut_carriers = ctx.typed.arena.carriers(scrut_ty);
-    if !scrut_carriers.contains(carrier) {
-        return Ok(ctx.emit_const(ctx.cur_region, ConstVal::Bool(false), bool_f.clone(), span));
-    }
-    if scrut_carriers == carrier.mask() {
-        return Ok(ctx.emit_const(ctx.cur_region, ConstVal::Bool(true), bool_f.clone(), span));
-    }
-    if scrut_carriers.diff(Carrier::Atom.mask()) == carrier.mask() {
-        let is_atom = ctx.emit_prim(
-            ctx.cur_region,
-            PrimOp::IsAnyAtom,
-            &[scrut],
-            bool_f.clone(),
-            span,
-        );
-        return Ok(ctx.emit_prim(
-            ctx.cur_region,
-            PrimOp::Not,
-            &[is_atom],
-            bool_f.clone(),
-            span,
-        ));
-    }
-    if matches!(ctx.typed.arena.get(scrut_ty), Some(TypeNode::Any)) {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
-            span,
-        });
-    }
-    Err(ElabError::UnsupportedExpr {
-        kind: "dynamic multi-carrier `is` match pattern",
-        span,
-    })
 }

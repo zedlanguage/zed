@@ -9,12 +9,12 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, ExprId, FieldUpdate, RecordField as AstRecordField};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
+use crate::atom_bubble::AtomBubblePolicy;
 use crate::elab::lower_expr_call::enter_selected_call;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_expr_with::finish_with;
 use crate::elab::{ArgSource, ElabError};
 use crate::record::StructFieldInfo;
-use crate::record_ctor::CtorAtomBubble;
 
 /// Record/struct lowering worklist frames owned by this module.
 pub(crate) enum RecordStep {
@@ -49,7 +49,7 @@ pub(crate) struct StructCtorState {
     fields: Vec<StructFieldInfo>,
     supplied: FastHashMap<SymId, ValueId>,
     built: Vec<(SymId, ValueId)>,
-    bubble_guards: Vec<(ValueId, CtorAtomBubble)>,
+    bubble_guards: Vec<(ValueId, AtomBubblePolicy)>,
     next_idx: usize,
     awaiting_default: bool,
     mark: ScopeMark,
@@ -282,7 +282,7 @@ fn step_struct_ctor(
         if let Some(&val) = st.supplied.get(&field.name) {
             bind_struct_field_local(ctx, field, val);
             let bubble = ctx.typed.ctor_arg_bubble(st.call_id, field.name);
-            if bubble != CtorAtomBubble::None {
+            if !bubble.is_none() {
                 st.bubble_guards.push((val, bubble));
             }
             st.built.push((field.name, val));
@@ -318,14 +318,14 @@ fn emit_guarded_record_make(
     ctx: &mut ZirLowerer<'_>,
     names: &[SymId],
     field_vals: &[ValueId],
-    guards: &[(ValueId, CtorAtomBubble)],
+    guards: &[(ValueId, AtomBubblePolicy)],
     fact: EdgeFact,
     span: Span,
 ) -> ValueId {
     let saved = ctx.cur_region;
     let mut frames: Vec<(RegionId, ValueId, RegionId, RegionId)> = Vec::with_capacity(guards.len());
     for (val, bubble) in guards {
-        let is_bad = emit_ctor_bubble_pred(ctx, *val, bubble, span);
+        let is_bad = emit_atom_bubble_pred(ctx, *val, bubble, span);
         let (ok_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         let (err_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         ctx.set_region_results(err_br, &[*val]);
@@ -342,18 +342,18 @@ fn emit_guarded_record_make(
     inner
 }
 
-fn emit_ctor_bubble_pred(
+pub(crate) fn emit_atom_bubble_pred(
     ctx: &mut ZirLowerer<'_>,
     val: ValueId,
-    bubble: &CtorAtomBubble,
+    bubble: &AtomBubblePolicy,
     span: Span,
 ) -> ValueId {
     let bf = EdgeFact::typed(ZirType::Bool);
     match bubble {
-        CtorAtomBubble::OnlyTags(tags) if !tags.is_empty() => {
+        AtomBubblePolicy::OnlyTags(tags) if !tags.is_empty() => {
             emit_atom_tag_disjunction(ctx, val, tags, span)
         }
-        CtorAtomBubble::AllExcept(allowed) => {
+        AtomBubblePolicy::AllExcept(allowed) => {
             let is_atom =
                 ctx.emit_prim(ctx.cur_region, PrimOp::IsAnyAtom, &[val], bf.clone(), span);
             if allowed.is_empty() {

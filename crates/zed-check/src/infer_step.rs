@@ -2,16 +2,54 @@
 //! expression synthesis and checking without native AST recursion.
 
 use zed_intern::SymId;
+use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BinOp, BindTarget, CallArg, ElseArm, ExprId, FieldUpdate, MatchArm, Param, RangeKind,
+    Annot, BinOp, BindTarget, CallArg, ElseArm, ExprId, FieldUpdate, MatchArm, Param, RangeKind,
     RecordField as AstRecordField, StmtId, UnaryOp,
 };
 use zed_types::TypeId;
 
-use crate::infer::CheckMode;
+use crate::infer::{CheckMode, FnContext};
 use crate::match_check::MatchCheckState;
 use crate::tx::TxMark;
+
+/// Per-callable return-checking frame pushed for the enclosing function,
+/// each lambda expression, and each block-local function declaration.
+pub(crate) struct CallableFrame {
+    pub(crate) ctx: FnContext,
+    pub(crate) return_tys: Vec<TypeId>,
+}
+
+impl CallableFrame {
+    pub(crate) const fn new(ctx: FnContext) -> Self {
+        Self {
+            ctx,
+            return_tys: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct LocalFnBodySpec {
+    pub(crate) def_id: Option<DefId>,
+    pub(crate) params: Vec<Param>,
+    pub(crate) param_tys: Vec<TypeId>,
+    pub(crate) declared_ret: Option<(TypeId, Span)>,
+    pub(crate) body: ExprId,
+    pub(crate) this_ty: Option<TypeId>,
+    pub(crate) decl_span: Span,
+    pub(crate) annots: Vec<Annot>,
+}
+
+pub(crate) struct LocalFnFinishSpec {
+    pub(crate) def_id: Option<DefId>,
+    pub(crate) param_tys: Vec<TypeId>,
+    pub(crate) declared_ret: Option<(TypeId, Span)>,
+    pub(crate) body: ExprId,
+    pub(crate) decl_span: Span,
+    pub(crate) has_checked_annot: bool,
+    pub(crate) mark: TxMark,
+}
 
 pub(crate) enum Step {
     EnterExpr {
@@ -96,6 +134,19 @@ pub(crate) enum Step {
     FinishReturnStmt {
         expr_id: Option<ExprId>,
         count: usize,
+        span: Span,
+    },
+    EnterLocalFnBody(Box<LocalFnBodySpec>),
+    FinishLocalFn(Box<LocalFnFinishSpec>),
+    FinishLocalExpect {
+        expected: TypeId,
+        expr_id: ExprId,
+        annot_span: Option<Span>,
+        span: Span,
+        context: &'static str,
+    },
+    FinishLocalContractPred {
+        annot_name: SymId,
         span: Span,
     },
     AfterShortCircuitLhs {

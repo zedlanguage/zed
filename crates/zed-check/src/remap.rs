@@ -14,7 +14,6 @@ use zed_zir::{EmptyLevelPolicy, LineageTransform, RemapMoveKind, ZirClassesMode}
 
 use crate::calls::ResolvedCallArg;
 use crate::coll_seq::expect_arity;
-use crate::diag::invalid_op_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::remap_filter::{check_discard_op, check_map_op};
@@ -27,7 +26,9 @@ use crate::witness::{
     type_to_key_domain,
 };
 
-pub(crate) use crate::remap_filter::expected_remap_method_param_types;
+pub(crate) use crate::remap_filter::{
+    CallbackInput, check_remap_callback, expected_remap_method_param_types,
+};
 pub(crate) use crate::remap_lit::collect_unit_remap_annots;
 pub(crate) use crate::remap_ops::classify_cert_outcome;
 
@@ -434,35 +435,6 @@ pub(crate) fn try_check_remap_method(
         env.resolved_builtin_spans.insert(cspan);
     }
     Some(wrap_atoms(env, core, atoms_r))
-}
-
-pub(crate) fn extract_fn_ret(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    op_name: &str,
-    fn_ty: TypeId,
-    span: Span,
-) -> (bool, TypeId, TypeId) {
-    let fn_atoms = extract_atoms(&mut env.arena, fn_ty);
-    let pure = without_atoms(&mut env.arena, fn_ty);
-    if pure == env.arena.never {
-        return (false, fn_atoms, env.arena.never);
-    }
-    match env.arena.get(pure).cloned() {
-        Some(TypeNode::Fn { params, ret }) => (params.len() >= 2, fn_atoms, ret),
-        _ => {
-            let d = invalid_op_diag(
-                &env.arena,
-                interner,
-                span,
-                op_name,
-                &[fn_ty],
-                "expected a function or lambda argument",
-            );
-            env.push_diag(d);
-            (false, fn_atoms, env.arena.any)
-        }
-    }
 }
 
 pub(crate) fn extract_call_arg_exprs(

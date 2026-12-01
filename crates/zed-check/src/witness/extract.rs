@@ -49,23 +49,30 @@ pub(crate) enum Frame {
 }
 
 /// Extracts a pure algebraic [`KeyExpr`] from surface AST node `root`
-/// iteratively without native recursion.
-pub(crate) fn extract_key_expr(ctx: &WitnessContext<'_>, root: ExprId) -> KeyExpr {
+/// iteratively without native recursion, also recording canonical keys for any
+/// `@injective` calls referenced.
+pub(crate) fn extract_key_expr(
+    ctx: &WitnessContext<'_>,
+    root: ExprId,
+) -> (KeyExpr, Vec<(u32, String)>) {
     let mut locals: FastHashMap<SymId, KeyExpr> = FastHashMap::default();
-    extract_with_locals(ctx, root, &mut locals)
+    let mut targets: Vec<(u32, String)> = Vec::new();
+    let expr = extract_with_locals(ctx, root, &mut locals, &mut targets);
+    (expr, targets)
 }
 
 pub(crate) fn extract_with_locals(
     ctx: &WitnessContext<'_>,
     root: ExprId,
     locals: &mut FastHashMap<SymId, KeyExpr>,
+    targets: &mut Vec<(u32, String)>,
 ) -> KeyExpr {
     let mut work = vec![Frame::Eval(root)];
     let mut vals: Vec<KeyExpr> = Vec::new();
 
     while let Some(frame) = work.pop() {
         match frame {
-            Frame::Eval(eid) => dispatch_eval(ctx, eid, locals, &mut work, &mut vals),
+            Frame::Eval(eid) => dispatch_eval(ctx, eid, locals, targets, &mut work, &mut vals),
             Frame::PushVal(v) => vals.push(v),
             Frame::UnaryNeg => {
                 let inner = vals.pop().unwrap_or_else(opaque_empty);
@@ -122,24 +129,27 @@ pub(crate) fn extract_with_locals(
             Frame::DropTop => {
                 let _ = vals.pop();
             }
-            Frame::BlockRestore(saved) => {
-                for (name, prev) in saved.into_iter().rev() {
-                    if let Some(old) = prev {
-                        locals.insert(name, old);
-                    } else {
-                        locals.remove(&name);
-                    }
-                }
-            }
+            Frame::BlockRestore(saved) => restore_locals(locals, saved),
         }
     }
     vals.pop().unwrap_or_else(opaque_empty)
+}
+
+fn restore_locals(locals: &mut FastHashMap<SymId, KeyExpr>, saved: Vec<(SymId, Option<KeyExpr>)>) {
+    for (name, prev) in saved.into_iter().rev() {
+        if let Some(old) = prev {
+            locals.insert(name, old);
+        } else {
+            locals.remove(&name);
+        }
+    }
 }
 
 fn dispatch_eval(
     ctx: &WitnessContext<'_>,
     eid: ExprId,
     locals: &mut FastHashMap<SymId, KeyExpr>,
+    targets: &mut Vec<(u32, String)>,
     work: &mut Vec<Frame>,
     vals: &mut Vec<KeyExpr>,
 ) {
@@ -161,7 +171,9 @@ fn dispatch_eval(
         } => push_neg(*operand, work),
         Expr::Binary { op, lhs, rhs } => push_binary(*op, *lhs, *rhs, work),
         Expr::Tuple(elems) => push_tuple(elems, work),
-        Expr::Call { callee, args } => dispatch_call(ctx, *callee, args, locals, work, vals),
+        Expr::Call { callee, args } => {
+            dispatch_call(ctx, *callee, args, locals, targets, work, vals);
+        }
         Expr::Field { receiver, field } => {
             dispatch_field(ctx, *receiver, *field, locals, work, vals);
         }
@@ -175,6 +187,7 @@ fn dispatch_eval(
             eid,
             (*cond, *then_branch, *else_branch),
             locals,
+            targets,
             work,
             vals,
         ),
@@ -267,11 +280,12 @@ fn dispatch_if(
     eid: ExprId,
     parts: (ExprId, ExprId, Option<ExprId>),
     locals: &mut FastHashMap<SymId, KeyExpr>,
+    targets: &mut Vec<(u32, String)>,
     work: &mut Vec<Frame>,
     vals: &mut Vec<KeyExpr>,
 ) {
     let (cond, then_branch, else_branch) = parts;
-    if let Some(pw) = try_extract_if_piecewise(ctx, eid, locals) {
+    if let Some(pw) = try_extract_if_piecewise(ctx, eid, locals, targets) {
         vals.push(pw);
         return;
     }

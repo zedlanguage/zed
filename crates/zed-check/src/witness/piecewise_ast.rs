@@ -16,6 +16,7 @@ pub(crate) fn try_extract_if_piecewise(
     ctx: &WitnessContext<'_>,
     root: ExprId,
     locals: &mut FastHashMap<SymId, KeyExpr>,
+    targets: &mut Vec<(u32, String)>,
 ) -> Option<KeyExpr> {
     let mut cur = root;
     let mut target_coord: Option<u32> = None;
@@ -36,7 +37,8 @@ pub(crate) fn try_extract_if_piecewise(
         }
         target_coord = Some(coord);
         let active_then = remaining.meet(&then_iv);
-        let then_expr = extract_with_locals(ctx, unwrap_single_block(ctx, *then_branch), locals);
+        let then_expr =
+            extract_with_locals(ctx, unwrap_single_block(ctx, *then_branch), locals, targets);
         if !active_then.is_empty() {
             branches.push(PieceBranch {
                 domain: active_then,
@@ -49,7 +51,7 @@ pub(crate) fn try_extract_if_piecewise(
     }
 
     let coord = target_coord?;
-    let else_expr = extract_with_locals(ctx, cur, locals);
+    let else_expr = extract_with_locals(ctx, cur, locals, targets);
     if !remaining.is_empty() {
         branches.push(PieceBranch {
             domain: remaining,

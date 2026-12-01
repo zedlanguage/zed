@@ -1,0 +1,270 @@
+//! Unified tag-level failure-atom bubbling policies shared by struct
+//! constructors, direct/overload/UFCS/prelude calls, ZIR lowering, and
+//! `zed-kernel` oracle lowering.
+
+use zed_hash::FastHashSet;
+use zed_intern::SymId;
+use zed_types::{
+    Carrier, TypeArena, TypeId, TypeNode, atom_tags, extract_atoms, has_atoms, is_empty,
+    is_subtype, without_atom_tag, without_atoms,
+};
+
+/// Runtime failure-atom bubbling policy for a single call or constructor
+/// argument slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AtomBubblePolicy {
+    /// No runtime guard required (`arg_ty <: expected_ty`).
+    None,
+    /// Bubble only atoms whose tag is in this sorted deduplicated set.
+    OnlyTags(Vec<SymId>),
+    /// Bubble any atom whose tag is not in this sorted deduplicated allowed set.
+    AllExcept(Vec<SymId>),
+}
+
+impl AtomBubblePolicy {
+    /// Returns `true` when no runtime atom-bubbling check is required.
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Returns `true` when a runtime atom value carrying `tag` must bubble out
+    /// instead of entering the callee or constructor.
+    #[must_use]
+    pub fn should_bubble_tag(&self, tag: SymId) -> bool {
+        match self {
+            Self::None => false,
+            Self::OnlyTags(tags) => tags.contains(&tag),
+            Self::AllExcept(allowed) => !allowed.contains(&tag),
+        }
+    }
+}
+
+/// Computes `(arg_is_str, identity_ok)` for prelude call lowering after
+/// stripping failure-atom carriers, so atom-carrying arguments (`Utf8String | #e`,
+/// `int | #e`, or `#e`) lower their inner prelude body under the call-site guard.
+#[must_use]
+pub(crate) fn prelude_arg_flags(
+    arena: &TypeArena,
+    name: &str,
+    first_ty: Option<TypeId>,
+) -> (bool, bool) {
+    let Some(ty) = first_ty else {
+        return (false, false);
+    };
+    let non_atom = arena.carriers(ty).diff(Carrier::Atom.mask());
+    let arg_is_str = non_atom.diff(Carrier::Utf8String.mask()).is_empty()
+        || non_atom.diff(Carrier::Bytes.mask()).is_empty();
+    let identity_ok = match name {
+        "int" => non_atom.diff(Carrier::Int.mask()).is_empty(),
+        "f64" => non_atom.diff(Carrier::F64.mask()).is_empty(),
+        "f32" => non_atom.diff(Carrier::F32.mask()).is_empty(),
+        _ => false,
+    };
+    (arg_is_str, identity_ok)
+}
+
+/// Tag-level atom split shared by typechecking, ZIR, and kernel lowering:
+/// tag `t` is kept iff every atom of tag `t` in `arg_ty` is accepted by
+/// `expected_ty`; otherwise the entire tag `t` bubbles out unchanged.
+pub(crate) fn split_arg_atoms(
+    arena: &mut TypeArena,
+    arg_ty: TypeId,
+    expected_ty: TypeId,
+) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+    if !has_atoms(arena, arg_ty) {
+        return None;
+    }
+    let arg_atoms = extract_atoms(arena, arg_ty);
+    if arg_atoms == arena.never {
+        return None;
+    }
+    let pure = without_atoms(arena, arg_ty);
+    if !is_subtype(arena, pure, expected_ty).unwrap_or(false) {
+        return None;
+    }
+    let exp_atoms = extract_atoms(arena, expected_ty);
+    let has_any = has_any_atom_carrier(arena, arg_atoms);
+    if exp_atoms == arena.never {
+        let bubble = if has_any {
+            AtomBubblePolicy::AllExcept(Vec::new())
+        } else {
+            AtomBubblePolicy::OnlyTags(atom_tags(arena, arg_atoms))
+        };
+        return Some((pure, arg_atoms, bubble));
+    }
+    if has_any {
+        split_any_atom_arg(arena, pure, arg_atoms, exp_atoms, expected_ty)
+    } else {
+        split_tagged_atom_arg(arena, pure, arg_atoms, exp_atoms, expected_ty)
+    }
+}
+
+fn has_any_atom_carrier(arena: &TypeArena, ty: TypeId) -> bool {
+    let mut stack = vec![ty];
+    let mut seen: FastHashSet<TypeId> = FastHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) || !arena.carriers(cur).contains(Carrier::Atom) {
+            continue;
+        }
+        match arena.get(cur) {
+            Some(TypeNode::AnyAtom | TypeNode::Any | TypeNode::Neg(_)) => return true,
+            Some(TypeNode::Union(items) | TypeNode::Inter(items)) => {
+                stack.extend(items.iter().copied());
+            }
+            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn atom_tag_universe(arena: &mut TypeArena, tag: SymId) -> TypeId {
+    let bare = arena.atom(tag);
+    let pay = arena.atom_any_payload(tag);
+    arena.union([bare, pay])
+}
+
+fn finish_atom_split(
+    arena: &mut TypeArena,
+    pure: TypeId,
+    kept_atoms: Vec<TypeId>,
+    disallowed: TypeId,
+    expected_ty: TypeId,
+    bubble: AtomBubblePolicy,
+) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+    let kept = if kept_atoms.is_empty() {
+        pure
+    } else {
+        let ka = arena.union(kept_atoms);
+        arena.union([pure, ka])
+    };
+    is_subtype(arena, kept, expected_ty)
+        .unwrap_or(false)
+        .then_some((kept, disallowed, bubble))
+}
+
+fn split_any_atom_arg(
+    arena: &mut TypeArena,
+    pure: TypeId,
+    arg_atoms: TypeId,
+    exp_atoms: TypeId,
+    expected_ty: TypeId,
+) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+    let (mut allowed, mut kept_atoms, mut disallowed) = (Vec::new(), Vec::new(), arg_atoms);
+    for tag in atom_tags(arena, exp_atoms) {
+        let tag_all = atom_tag_universe(arena, tag);
+        let at_tag = arena.inter([arg_atoms, tag_all]);
+        if !is_empty(arena, at_tag).unwrap_or(true)
+            && is_subtype(arena, at_tag, exp_atoms).unwrap_or(false)
+        {
+            allowed.push(tag);
+            kept_atoms.push(at_tag);
+            disallowed = without_atom_tag(arena, disallowed, tag);
+        }
+    }
+    if is_empty(arena, disallowed).unwrap_or(true) {
+        return None;
+    }
+    finish_atom_split(
+        arena,
+        pure,
+        kept_atoms,
+        disallowed,
+        expected_ty,
+        AtomBubblePolicy::AllExcept(allowed),
+    )
+}
+
+fn split_tagged_atom_arg(
+    arena: &mut TypeArena,
+    pure: TypeId,
+    arg_atoms: TypeId,
+    exp_atoms: TypeId,
+    expected_ty: TypeId,
+) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+    let (mut kept_atoms, mut bad_atoms, mut bad_tags) = (Vec::new(), Vec::new(), Vec::new());
+    for tag in atom_tags(arena, arg_atoms) {
+        let tag_all = atom_tag_universe(arena, tag);
+        let at_tag = arena.inter([arg_atoms, tag_all]);
+        if is_empty(arena, at_tag).unwrap_or(true) {
+            continue;
+        }
+        if is_subtype(arena, at_tag, exp_atoms).unwrap_or(false) {
+            kept_atoms.push(at_tag);
+        } else {
+            bad_atoms.push(at_tag);
+            bad_tags.push(tag);
+        }
+    }
+    if bad_tags.is_empty() {
+        return None;
+    }
+    let disallowed = arena.union(bad_atoms);
+    finish_atom_split(
+        arena,
+        pure,
+        kept_atoms,
+        disallowed,
+        expected_ty,
+        AtomBubblePolicy::OnlyTags(bad_tags),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prelude_flags_and_split_edge_cases_cover_all_branches() {
+        let mut arena = TypeArena::new();
+        let (int_ty, str_ty, f64_ty, f32_ty) =
+            (arena.int_ty, arena.str_ty, arena.f64_ty, arena.f32_ty);
+        let (ok, bad) = (SymId(1), SymId(2));
+        let ok_ty = arena.atom(ok);
+        let bad_ty = arena.atom(bad);
+
+        assert_eq!(prelude_arg_flags(&arena, "int", None), (false, false));
+        assert_eq!(
+            prelude_arg_flags(&arena, "int", Some(int_ty)),
+            (false, true)
+        );
+        assert_eq!(
+            prelude_arg_flags(&arena, "f64", Some(f64_ty)),
+            (false, true)
+        );
+        assert_eq!(
+            prelude_arg_flags(&arena, "f32", Some(f32_ty)),
+            (false, true)
+        );
+        assert_eq!(
+            prelude_arg_flags(&arena, "len", Some(str_ty)),
+            (true, false)
+        );
+
+        // Pure non-atom and mismatched pure carrier return None.
+        assert!(split_arg_atoms(&mut arena, int_ty, int_ty).is_none());
+        let str_or_bad = arena.union([str_ty, bad_ty]);
+        assert!(split_arg_atoms(&mut arena, str_or_bad, int_ty).is_none());
+
+        // All tagged atoms already accepted -> None.
+        let int_or_ok = arena.union([int_ty, ok_ty]);
+        assert!(split_arg_atoms(&mut arena, int_or_ok, int_or_ok).is_none());
+
+        // Diff over AnyAtom exercises TypeNode::Diff and non-atom skip in has_any_atom_carrier.
+        let any_atom = arena.any_atom;
+        let diff_atoms = arena.diff(any_atom, bad_ty);
+        assert!(has_any_atom_carrier(&arena, diff_atoms));
+        let int_or_diff = arena.union([int_ty, diff_atoms]);
+        assert!(has_any_atom_carrier(&arena, int_or_diff));
+        let split = split_arg_atoms(&mut arena, int_or_diff, int_ty);
+        assert!(matches!(split, Some((_, _, AtomBubblePolicy::AllExcept(v))) if v.is_empty()));
+
+        // Inter of AnyAtom with a single tag universe accepted by expected_ty -> disallowed empty -> None.
+        let ok_all = atom_tag_universe(&mut arena, ok);
+        let only_ok_via_any = arena.inter([any_atom, ok_all]);
+        let arg_inter = arena.union([int_ty, only_ok_via_any]);
+        let exp_ok_all = arena.union([int_ty, ok_all]);
+        assert!(split_arg_atoms(&mut arena, arg_inter, exp_ok_all).is_none());
+    }
+}
