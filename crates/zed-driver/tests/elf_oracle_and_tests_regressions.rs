@@ -211,10 +211,14 @@ fn production_aot_hygiene_oracle_return_parity_and_stepped_range_rejection() -> 
     // Stepped runtime range (`step != 1`) fails closed in `word_to_kernel` and formats step.
     let mut rt = RtContext::default();
     let interner = Interner::new();
-    let stepped = rt.heap.alloc_range(0, 10, 2, false)?;
-    assert!(word_to_kernel(&rt, stepped).is_err());
-    assert_eq!(format_word_surface(&rt, stepped, &interner), "0..<10 by 2");
-    rt.heap.dec_rc(stepped)?;
+    let stepped = rt.heap.alloc_range_owned(0, 10, 2, false)?;
+    let stepped_r = stepped.as_ref(&rt.heap)?;
+    assert!(word_to_kernel(&rt, stepped_r).is_err());
+    assert_eq!(
+        format_word_surface(&rt, stepped_r, &interner),
+        "0..<10 by 2"
+    );
+    rt.heap.release(stepped)?;
     assert_eq!(rt.heap.live_objects(), 0);
 
     // Multi-payload atom `#pair(1, 2)` stays distinct from single-tuple `#pair((1, 2))`.
@@ -236,16 +240,18 @@ fn production_aot_hygiene_oracle_return_parity_and_stepped_range_rejection() -> 
     };
     let w_multi = zed_driver::kernel_to_word(&mut rt, &multi)?;
     let w_tup = zed_driver::kernel_to_word(&mut rt, &single_tup)?;
+    let r_multi = w_multi.as_ref(&rt.heap)?;
+    let r_tup = w_tup.as_ref(&rt.heap)?;
     assert_ne!(
-        zed_driver::format_word_canonical(&rt, w_multi),
-        zed_driver::format_word_canonical(&rt, w_tup)
+        zed_driver::format_word_canonical(&rt, r_multi),
+        zed_driver::format_word_canonical(&rt, r_tup)
     );
-    assert_eq!(format_word_surface(&rt, w_multi, &atom_int), "#pair(1, 2)");
-    assert_eq!(format_word_surface(&rt, w_tup, &atom_int), "#pair((1, 2))");
-    assert_eq!(word_to_kernel(&rt, w_multi)?, multi);
-    assert_eq!(word_to_kernel(&rt, w_tup)?, single_tup);
-    rt.heap.dec_rc(w_multi)?;
-    rt.heap.dec_rc(w_tup)?;
+    assert_eq!(format_word_surface(&rt, r_multi, &atom_int), "#pair(1, 2)");
+    assert_eq!(format_word_surface(&rt, r_tup, &atom_int), "#pair((1, 2))");
+    assert_eq!(word_to_kernel(&rt, r_multi)?, multi);
+    assert_eq!(word_to_kernel(&rt, r_tup)?, single_tup);
+    rt.heap.release(w_multi)?;
+    rt.heap.release(w_tup)?;
     assert_eq!(rt.heap.live_objects(), 0);
 
     // Deterministic port replay parity verifies exact AOT return value (`int:42`).

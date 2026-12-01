@@ -18,238 +18,246 @@ use zed_rt::abi::{
 use zed_rt::{ObjTag, RtError, RtHeap, Word, builtin_atom};
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn bytes_zero_copy_slice_reuse_concat_and_oom() {
-    let mut heap = RtHeap::new();
-    let empty = heap.alloc_bytes(&[]).unwrap();
-    assert_eq!(heap.bytes_len(empty).unwrap(), 0);
-    assert_eq!(heap.bytes_as_slice(empty).unwrap(), b"");
-    assert!(matches!(
-        heap.bytes_get(empty, 0),
-        Err(RtError::OutOfBounds { index: 0, len: 0 })
-    ));
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let empty = heap.alloc_bytes(&[]).unwrap();
+        assert_eq!(heap.bytes_len(empty).unwrap(), 0);
+        assert_eq!(heap.bytes_as_slice(empty).unwrap(), b"");
+        assert!(matches!(
+            heap.bytes_get(empty, 0),
+            Err(RtError::OutOfBounds { index: 0, len: 0 })
+        ));
 
-    let full = heap.alloc_bytes(b"hello, zed bytes!").unwrap();
-    assert_eq!(heap.bytes_len(full).unwrap(), 17);
-    assert_eq!(heap.bytes_get(full, 7).unwrap(), b'z');
+        let full = heap.alloc_bytes(b"hello, zed bytes!").unwrap();
+        assert_eq!(heap.bytes_len(full).unwrap(), 17);
+        assert_eq!(heap.bytes_get(full, 7).unwrap(), b'z');
 
-    // Zero-copy sub-slice shares the EXACT same backing BytesBuf with refcount == 2!
-    let sub = heap.bytes_slice(full, 7, 16).unwrap();
-    assert_eq!(heap.bytes_as_slice(sub).unwrap(), b"zed bytes");
-    let buf_full = heap.bytes_backing_word(full).unwrap();
-    let buf_sub = heap.bytes_backing_word(sub).unwrap();
-    assert_eq!(buf_full, buf_sub);
-    assert_eq!(heap.refcount(buf_full).unwrap(), 2);
+        // Zero-copy sub-slice shares the EXACT same backing BytesBuf with refcount == 2!
+        let sub = heap.bytes_slice(full, 7, 16).unwrap();
+        assert_eq!(heap.bytes_as_slice(sub).unwrap(), b"zed bytes");
+        let buf_full = heap.bytes_backing_word(full).unwrap();
+        let buf_sub = heap.bytes_backing_word(sub).unwrap();
+        assert_eq!(buf_full, buf_sub);
+        assert_eq!(heap.refcount(buf_full).unwrap(), 2);
 
-    // Chained sub-slice with Perceus reuse allocates ZERO bytes!
-    let allocs_before = heap.stats().total_allocs;
-    let sub2 = heap.bytes_slice_or_reuse(sub, 4, 9).unwrap();
-    assert_eq!(heap.stats().total_allocs, allocs_before);
-    assert_eq!(heap.bytes_as_slice(sub2).unwrap(), b"bytes");
+        // Chained sub-slice with Perceus reuse allocates ZERO bytes!
+        let allocs_before = heap.stats().total_allocs;
+        let sub2 = heap.bytes_slice_or_reuse(sub, 4, 9).unwrap();
+        assert_eq!(heap.stats().total_allocs, allocs_before);
+        assert_eq!(heap.bytes_as_slice(sub2).unwrap(), b"bytes");
 
-    // Unique empty sub-slice releases backing buffer reference cleanly.
-    let sub_empty = heap.bytes_slice_or_reuse(sub2, 2, 2).unwrap();
-    assert_eq!(heap.bytes_len(sub_empty).unwrap(), 0);
-    assert_eq!(heap.refcount(buf_full).unwrap(), 1);
+        // Unique empty sub-slice releases backing buffer reference cleanly.
+        let sub_empty = heap.bytes_slice_or_reuse(sub2, 2, 2).unwrap();
+        assert_eq!(heap.bytes_len(sub_empty).unwrap(), 0);
+        assert_eq!(heap.refcount(buf_full).unwrap(), 1);
 
-    // Shared `bytes_slice_or_reuse` keeps original intact.
-    heap.inc_rc(full).unwrap();
-    let shared_slice = heap.bytes_slice_or_reuse(full, 0, 5).unwrap();
-    assert_eq!(heap.bytes_as_slice(shared_slice).unwrap(), b"hello");
-    assert_eq!(heap.bytes_as_slice(full).unwrap(), b"hello, zed bytes!");
+        // Shared `bytes_slice_or_reuse` keeps original intact.
+        heap.inc_rc(full).unwrap();
+        let shared_slice = heap.bytes_slice_or_reuse(full, 0, 5).unwrap();
+        assert_eq!(heap.bytes_as_slice(shared_slice).unwrap(), b"hello");
+        assert_eq!(heap.bytes_as_slice(full).unwrap(), b"hello, zed bytes!");
 
-    // Concat (empty fast-paths + non-empty) and compare.
-    let c_left = heap.bytes_concat(empty, shared_slice).unwrap();
-    let c_right = heap.bytes_concat(shared_slice, empty).unwrap();
-    let tail = heap.alloc_bytes(b" world").unwrap();
-    let joined = heap.bytes_concat(shared_slice, tail).unwrap();
-    assert_eq!(heap.bytes_as_slice(joined).unwrap(), b"hello world");
-    assert!(heap.bytes_eq(c_left, shared_slice).unwrap());
-    assert!(heap.bytes_eq(c_right, shared_slice).unwrap());
-    assert_eq!(
-        heap.bytes_cmp(shared_slice, joined).unwrap(),
-        Ordering::Less
-    );
+        // Concat (empty fast-paths + non-empty) and compare.
+        let c_left = heap.bytes_concat(empty, shared_slice).unwrap();
+        let c_right = heap.bytes_concat(shared_slice, empty).unwrap();
+        let tail = heap.alloc_bytes(b" world").unwrap();
+        let joined = heap.bytes_concat(shared_slice, tail).unwrap();
+        assert_eq!(heap.bytes_as_slice(joined).unwrap(), b"hello world");
+        assert!(heap.bytes_eq(c_left, shared_slice).unwrap());
+        assert!(heap.bytes_eq(c_right, shared_slice).unwrap());
+        assert_eq!(
+            heap.bytes_cmp(shared_slice, joined).unwrap(),
+            Ordering::Less
+        );
 
-    // Out-of-bounds and tag-mismatch checks.
-    assert!(matches!(
-        heap.bytes_slice(full, 10, 5),
-        Err(RtError::OutOfBounds { .. })
-    ));
-    assert!(matches!(
-        heap.bytes_slice_or_reuse(full, 0, 100),
-        Err(RtError::OutOfBounds { .. })
-    ));
-    let r = heap.alloc_range(0, 5, 1, false).unwrap();
-    assert!(matches!(
-        heap.bytes_len(r),
-        Err(RtError::TagMismatch {
-            expected: ObjTag::BytesSlice,
-            actual: ObjTag::Range
-        })
-    ));
+        // Out-of-bounds and tag-mismatch checks.
+        assert!(matches!(
+            heap.bytes_slice(full, 10, 5),
+            Err(RtError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            heap.bytes_slice_or_reuse(full, 0, 100),
+            Err(RtError::OutOfBounds { .. })
+        ));
+        let r = heap.alloc_range(0, 5, 1, false).unwrap();
+        assert!(matches!(
+            heap.bytes_len(r),
+            Err(RtError::TagMismatch {
+                expected: ObjTag::BytesSlice,
+                actual: ObjTag::Range
+            })
+        ));
 
-    for w in [
-        empty,
-        full,
-        sub_empty,
-        shared_slice,
-        c_left,
-        c_right,
-        tail,
-        joined,
-        r,
-    ] {
-        heap.dec_rc(w).unwrap();
-    }
-    assert_eq!(heap.live_objects(), 0);
-
-    // OOM check on Bytes allocation & concat (must observe BOTH OOM and Ok).
-    let (mut a_oom, mut a_ok, mut b_oom, mut b_ok) = (0usize, 0usize, 0usize, 0usize);
-    for limit in [0u64, 32, 64, 96, 128, 160, 256] {
-        let mut h = RtHeap::with_memory_limit(limit);
-        match h.alloc_bytes(b"abcdefgh") {
-            Ok(a) => {
-                a_ok += 1;
-                match h.bytes_concat(a, a) {
-                    Ok(b) => {
-                        b_ok += 1;
-                        h.dec_rc(b).unwrap();
-                    }
-                    Err(err) => {
-                        assert!(matches!(err, RtError::OutOfMemory { .. }));
-                        b_oom += 1;
-                    }
-                }
-                h.dec_rc(a).unwrap();
-            }
-            Err(err) => {
-                assert!(matches!(err, RtError::OutOfMemory { .. }));
-                a_oom += 1;
-            }
+        for w in [
+            empty,
+            full,
+            sub_empty,
+            shared_slice,
+            c_left,
+            c_right,
+            tail,
+            joined,
+            r,
+        ] {
+            heap.dec_rc(w).unwrap();
         }
-        assert_eq!(h.live_objects(), 0);
+        assert_eq!(heap.live_objects(), 0);
+
+        // OOM check on Bytes allocation & concat (must observe BOTH OOM and Ok).
+        let (mut a_oom, mut a_ok, mut b_oom, mut b_ok) = (0usize, 0usize, 0usize, 0usize);
+        for limit in [0u64, 32, 64, 96, 128, 160, 256] {
+            let mut h = RtHeap::with_memory_limit(limit);
+            match h.alloc_bytes(b"abcdefgh") {
+                Ok(a) => {
+                    a_ok += 1;
+                    match h.bytes_concat(a, a) {
+                        Ok(b) => {
+                            b_ok += 1;
+                            h.dec_rc(b).unwrap();
+                        }
+                        Err(err) => {
+                            assert!(matches!(err, RtError::OutOfMemory { .. }));
+                            b_oom += 1;
+                        }
+                    }
+                    h.dec_rc(a).unwrap();
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    a_oom += 1;
+                }
+            }
+            assert_eq!(h.live_objects(), 0);
+        }
+        assert!(a_oom > 0 && a_ok > 0 && b_oom > 0 && b_ok > 0);
     }
-    assert!(a_oom > 0 && a_ok > 0 && b_oom > 0 && b_ok > 0);
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn range_exact_len_get_contains_slice_and_extreme_bounds() {
-    let mut heap = RtHeap::new();
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
 
-    // Zero step rejected.
-    assert!(matches!(
-        heap.alloc_range(0, 10, 0, false),
-        Err(RtError::InvalidRange { .. })
-    ));
-    assert!(matches!(
-        heap.alloc_range_open(0, 0),
-        Err(RtError::InvalidRange { .. })
-    ));
+        // Zero step rejected.
+        assert!(matches!(
+            heap.alloc_range(0, 10, 0, false),
+            Err(RtError::InvalidRange { .. })
+        ));
+        assert!(matches!(
+            heap.alloc_range_open(0, 0),
+            Err(RtError::InvalidRange { .. })
+        ));
 
-    // Exclusive & inclusive with positive and negative steps.
-    let r_exc = heap.alloc_range(0, 10, 3, false).unwrap();
-    assert_eq!(heap.range_len(r_exc).unwrap(), Some(4));
-    assert_eq!(
-        heap.range_iter(r_exc).unwrap().collect::<Vec<_>>(),
-        vec![0, 3, 6, 9]
-    );
-    assert!(heap.range_contains(r_exc, 6).unwrap());
-    assert!(!heap.range_contains(r_exc, 5).unwrap());
-    assert!(!heap.range_contains(r_exc, 12).unwrap());
+        // Exclusive & inclusive with positive and negative steps.
+        let r_exc = heap.alloc_range(0, 10, 3, false).unwrap();
+        assert_eq!(heap.range_len(r_exc).unwrap(), Some(4));
+        assert_eq!(
+            heap.range_iter(r_exc).unwrap().collect::<Vec<_>>(),
+            vec![0, 3, 6, 9]
+        );
+        assert!(heap.range_contains(r_exc, 6).unwrap());
+        assert!(!heap.range_contains(r_exc, 5).unwrap());
+        assert!(!heap.range_contains(r_exc, 12).unwrap());
 
-    let r_inc = heap.alloc_range(0, 9, 3, true).unwrap();
-    assert_eq!(heap.range_len(r_inc).unwrap(), Some(4));
-    assert_eq!(heap.range_get(r_inc, 3).unwrap(), 9);
-    assert!(matches!(
-        heap.range_get(r_inc, 4),
-        Err(RtError::OutOfBounds { index: 4, len: 4 })
-    ));
+        let r_inc = heap.alloc_range(0, 9, 3, true).unwrap();
+        assert_eq!(heap.range_len(r_inc).unwrap(), Some(4));
+        assert_eq!(heap.range_get(r_inc, 3).unwrap(), 9);
+        assert!(matches!(
+            heap.range_get(r_inc, 4),
+            Err(RtError::OutOfBounds { index: 4, len: 4 })
+        ));
 
-    let r_neg = heap.alloc_range(10, 0, -3, false).unwrap();
-    assert_eq!(heap.range_len(r_neg).unwrap(), Some(4));
-    assert_eq!(
-        heap.range_iter(r_neg).unwrap().collect::<Vec<_>>(),
-        vec![10, 7, 4, 1]
-    );
-    assert!(heap.range_contains(r_neg, 4).unwrap());
-    assert!(!heap.range_contains(r_neg, 0).unwrap());
+        let r_neg = heap.alloc_range(10, 0, -3, false).unwrap();
+        assert_eq!(heap.range_len(r_neg).unwrap(), Some(4));
+        assert_eq!(
+            heap.range_iter(r_neg).unwrap().collect::<Vec<_>>(),
+            vec![10, 7, 4, 1]
+        );
+        assert!(heap.range_contains(r_neg, 4).unwrap());
+        assert!(!heap.range_contains(r_neg, 0).unwrap());
 
-    let r_neg_inc = heap.alloc_range(10, 1, -3, true).unwrap();
-    assert_eq!(heap.range_len(r_neg_inc).unwrap(), Some(4));
-    assert!(heap.range_contains(r_neg_inc, 1).unwrap());
+        let r_neg_inc = heap.alloc_range(10, 1, -3, true).unwrap();
+        assert_eq!(heap.range_len(r_neg_inc).unwrap(), Some(4));
+        assert!(heap.range_contains(r_neg_inc, 1).unwrap());
 
-    let r_empty_pos = heap.alloc_range(10, 5, 1, false).unwrap();
-    let r_empty_neg = heap.alloc_range(5, 10, -1, true).unwrap();
-    assert_eq!(heap.range_len(r_empty_pos).unwrap(), Some(0));
-    assert_eq!(heap.range_len(r_empty_neg).unwrap(), Some(0));
+        let r_empty_pos = heap.alloc_range(10, 5, 1, false).unwrap();
+        let r_empty_neg = heap.alloc_range(5, 10, -1, true).unwrap();
+        assert_eq!(heap.range_len(r_empty_pos).unwrap(), Some(0));
+        assert_eq!(heap.range_len(r_empty_neg).unwrap(), Some(0));
 
-    // Extreme i64::MIN..=i64::MAX must have exact length 2^64 with ZERO overflow!
-    let r_all = heap.alloc_range(i64::MIN, i64::MAX, 1, true).unwrap();
-    assert_eq!(heap.range_len(r_all).unwrap(), Some(1u128 << 64));
-    assert_eq!(heap.range_get(r_all, 0).unwrap(), i64::MIN);
-    assert_eq!(heap.range_get(r_all, u64::MAX).unwrap(), i64::MAX);
-    let it_all = heap.range_iter(r_all).unwrap();
-    assert_eq!(it_all.remaining(), Some(1u128 << 64));
+        // Extreme i64::MIN..=i64::MAX must have exact length 2^64 with ZERO overflow!
+        let r_all = heap.alloc_range(i64::MIN, i64::MAX, 1, true).unwrap();
+        assert_eq!(heap.range_len(r_all).unwrap(), Some(1u128 << 64));
+        assert_eq!(heap.range_get(r_all, 0).unwrap(), i64::MIN);
+        assert_eq!(heap.range_get(r_all, u64::MAX).unwrap(), i64::MAX);
+        let it_all = heap.range_iter(r_all).unwrap();
+        assert_eq!(it_all.remaining(), Some(1u128 << 64));
 
-    // Open-ended range (positive & negative step), slicing prefix/suffix/empty.
-    let r_open = heap.alloc_range_open(100, 5).unwrap();
-    assert!(heap.range_is_open(r_open).unwrap());
-    assert_eq!(heap.range_len(r_open).unwrap(), None);
-    assert_eq!(heap.range_get(r_open, 10).unwrap(), 150);
-    assert!(heap.range_contains(r_open, 125).unwrap());
-    assert!(!heap.range_contains(r_open, 95).unwrap());
-    assert_eq!(
-        heap.range_iter(r_open).unwrap().take(4).collect::<Vec<_>>(),
-        vec![100, 105, 110, 115]
-    );
-    assert_eq!(heap.range_iter(r_open).unwrap().remaining(), None);
+        // Open-ended range (positive & negative step), slicing prefix/suffix/empty.
+        let r_open = heap.alloc_range_open(100, 5).unwrap();
+        assert!(heap.range_is_open(r_open).unwrap());
+        assert_eq!(heap.range_len(r_open).unwrap(), None);
+        assert_eq!(heap.range_get(r_open, 10).unwrap(), 150);
+        assert!(heap.range_contains(r_open, 125).unwrap());
+        assert!(!heap.range_contains(r_open, 95).unwrap());
+        assert_eq!(
+            heap.range_iter(r_open).unwrap().take(4).collect::<Vec<_>>(),
+            vec![100, 105, 110, 115]
+        );
+        assert_eq!(heap.range_iter(r_open).unwrap().remaining(), None);
 
-    let open_prefix = heap.range_slice(r_open, 2, Some(6)).unwrap();
-    assert_eq!(
-        heap.range_iter(open_prefix).unwrap().collect::<Vec<_>>(),
-        vec![110, 115, 120, 125]
-    );
-    let open_suffix = heap.range_slice(r_open, 3, None).unwrap();
-    assert!(heap.range_is_open(open_suffix).unwrap());
-    assert_eq!(heap.range_get(open_suffix, 0).unwrap(), 115);
+        let open_prefix = heap.range_slice(r_open, 2, Some(6)).unwrap();
+        assert_eq!(
+            heap.range_iter(open_prefix).unwrap().collect::<Vec<_>>(),
+            vec![110, 115, 120, 125]
+        );
+        let open_suffix = heap.range_slice(r_open, 3, None).unwrap();
+        assert!(heap.range_is_open(open_suffix).unwrap());
+        assert_eq!(heap.range_get(open_suffix, 0).unwrap(), 115);
 
-    let fin_slice = heap.range_slice(r_neg, 1, Some(3)).unwrap();
-    assert_eq!(
-        heap.range_iter(fin_slice).unwrap().collect::<Vec<_>>(),
-        vec![7, 4]
-    );
-    let fin_empty = heap.range_slice(r_neg, 2, Some(2)).unwrap();
-    assert_eq!(heap.range_len(fin_empty).unwrap(), Some(0));
-    let open_empty = heap.range_slice(r_open, 5, Some(5)).unwrap();
-    assert_eq!(heap.range_len(open_empty).unwrap(), Some(0));
+        let fin_slice = heap.range_slice(r_neg, 1, Some(3)).unwrap();
+        assert_eq!(
+            heap.range_iter(fin_slice).unwrap().collect::<Vec<_>>(),
+            vec![7, 4]
+        );
+        let fin_empty = heap.range_slice(r_neg, 2, Some(2)).unwrap();
+        assert_eq!(heap.range_len(fin_empty).unwrap(), Some(0));
+        let open_empty = heap.range_slice(r_open, 5, Some(5)).unwrap();
+        assert_eq!(heap.range_len(open_empty).unwrap(), Some(0));
 
-    assert!(matches!(
-        heap.range_slice(r_neg, 3, Some(1)),
-        Err(RtError::OutOfBounds { .. })
-    ));
-    assert!(matches!(
-        heap.range_slice(r_open, 5, Some(3)),
-        Err(RtError::OutOfBounds { .. })
-    ));
+        assert!(matches!(
+            heap.range_slice(r_neg, 3, Some(1)),
+            Err(RtError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            heap.range_slice(r_open, 5, Some(3)),
+            Err(RtError::OutOfBounds { .. })
+        ));
 
-    for w in [
-        r_exc,
-        r_inc,
-        r_neg,
-        r_neg_inc,
-        r_empty_pos,
-        r_empty_neg,
-        r_all,
-        r_open,
-        open_prefix,
-        open_suffix,
-        fin_slice,
-        fin_empty,
-        open_empty,
-    ] {
-        heap.dec_rc(w).unwrap();
+        for w in [
+            r_exc,
+            r_inc,
+            r_neg,
+            r_neg_inc,
+            r_empty_pos,
+            r_empty_neg,
+            r_all,
+            r_open,
+            open_prefix,
+            open_suffix,
+            fin_slice,
+            fin_empty,
+            open_empty,
+        ] {
+            heap.dec_rc(w).unwrap();
+        }
+        assert_eq!(heap.live_objects(), 0);
     }
-    assert_eq!(heap.live_objects(), 0);
 }
 
 #[test]

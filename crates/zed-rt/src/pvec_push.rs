@@ -16,10 +16,10 @@ impl RtHeap {
     /// When `old` and its tail buffer are uniquely owned (`refcount == 1`) with spare
     /// capacity (`< 32`), appends directly in place with zero heap allocation.
     /// Consumes one ownership reference to `old` on `Ok` and retains `val` on `Ok`.
-    pub fn pvec_push(&mut self, old: Word, val: Word) -> Result<Word, RtError> {
+    pub(crate) fn pvec_push_inner(&mut self, old: Word, val: Word) -> Result<Word, RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
         if !val.is_scalar() {
-            self.header(val)?;
+            self.header_inner(val)?;
         }
         self.retain_live(val);
         let target = PVecTarget {

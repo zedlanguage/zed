@@ -17,7 +17,8 @@ use zed_rt::{RtError, RtHeap, Word};
 static ALLOC: CountingAllocator = CountingAllocator;
 
 fn require_int(w: Word) -> Result<i64, RtError> {
-    w.as_int().ok_or(RtError::NotHeapPtr { tag: w.tag })
+    w.as_int()
+        .ok_or_else(|| RtError::NotHeapPtr { tag: w.tag() })
 }
 
 fn assert_preferred_scaling(
@@ -58,197 +59,241 @@ fn assert_preferred_scaling(
     }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pvec_push_get_pop(n: usize) -> Result<i64, RtError> {
-    let mut heap = RtHeap::new();
-    let mut v = heap.alloc_pvec_empty()?;
-    for i in 0..n as i64 {
-        v = heap.pvec_push(v, Word::int(i))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let mut v = heap.alloc_pvec_empty()?;
+        for i in 0..n as i64 {
+            v = heap.pvec_push(v, Word::int(i))?;
+        }
+        let mut acc = 0i64;
+        for i in 0..n as u64 {
+            let idx = (i.wrapping_mul(37)) % (n as u64);
+            let elem = require_int(heap.pvec_get(v, idx)?)?;
+            acc = acc.wrapping_add(elem);
+        }
+        for _ in 0..n {
+            let (next, popped) = heap.pvec_pop(v)?;
+            acc = acc.wrapping_add(require_int(popped)?);
+            v = next;
+        }
+        heap.dec_rc(v)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(acc)
     }
-    let mut acc = 0i64;
-    for i in 0..n as u64 {
-        let idx = (i.wrapping_mul(37)) % (n as u64);
-        let elem = require_int(heap.pvec_get(v, idx)?)?;
-        acc = acc.wrapping_add(elem);
-    }
-    for _ in 0..n {
-        let (next, popped) = heap.pvec_pop(v)?;
-        acc = acc.wrapping_add(require_int(popped)?);
-        v = next;
-    }
-    heap.dec_rc(v)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(acc)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn setup_pvec_fixture(n: usize) -> Result<(RtHeap, Word, usize), RtError> {
-    let mut heap = RtHeap::new();
-    let items: Vec<Word> = (0..n as i64).map(Word::int).collect();
-    let v = heap.alloc_pvec(&items)?;
-    Ok((heap, v, n))
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let items: Vec<Word> = (0..n as i64).map(Word::int).collect();
+        let v = heap.alloc_pvec(&items)?;
+        Ok((heap, v, n))
+    }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pvec_perceus_unique_set(
     (mut heap, mut v, n): (RtHeap, Word, usize),
 ) -> Result<i64, RtError> {
-    let allocs_before = heap.stats().total_allocs;
-    for i in 0..n {
-        let idx = ((i.wrapping_mul(131)) % n) as u64;
-        v = heap.pvec_set(v, idx, Word::int(i as i64))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let allocs_before = heap.stats().total_allocs;
+        for i in 0..n {
+            let idx = ((i.wrapping_mul(131)) % n) as u64;
+            v = heap.pvec_set(v, idx, Word::int(i as i64))?;
+        }
+        // Proves strictly zero RtHeap object allocations across all `n` updates on size-`n` PVec!
+        assert_eq!(heap.stats().total_allocs, allocs_before);
+        let out = require_int(heap.pvec_get(v, 0)?)?;
+        heap.dec_rc(v)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(out)
     }
-    // Proves strictly zero RtHeap object allocations across all `n` updates on size-`n` PVec!
-    assert_eq!(heap.stats().total_allocs, allocs_before);
-    let out = require_int(heap.pvec_get(v, 0)?)?;
-    heap.dec_rc(v)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(out)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pvec_shared_persistent_set_ops(
     (mut heap, v0, base_len): (RtHeap, Word, usize),
     ops: usize,
 ) -> Result<i64, RtError> {
-    let mut acc = 0i64;
-    for i in 0..ops {
-        heap.inc_rc(v0)?;
-        let idx = ((i.wrapping_mul(97)) % base_len) as u64;
-        let v1 = heap.pvec_set(v0, idx, Word::int(i as i64))?;
-        let readback = require_int(heap.pvec_get(v1, idx)?)?;
-        assert_eq!(readback, i as i64);
-        acc = acc.wrapping_add(readback);
-        heap.dec_rc(v1)?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut acc = 0i64;
+        for i in 0..ops {
+            heap.inc_rc(v0)?;
+            let idx = ((i.wrapping_mul(97)) % base_len) as u64;
+            let v1 = heap.pvec_set(v0, idx, Word::int(i as i64))?;
+            let readback = require_int(heap.pvec_get(v1, idx)?)?;
+            assert_eq!(readback, i as i64);
+            acc = acc.wrapping_add(readback);
+            heap.dec_rc(v1)?;
+        }
+        heap.dec_rc(v0)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(acc)
     }
-    heap.dec_rc(v0)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(acc)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pmap_insert_lookup_remove(n: usize) -> Result<i64, RtError> {
-    let mut heap = RtHeap::new();
-    let mut m = heap.alloc_pmap_empty()?;
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    for i in 0..n as i64 {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let key = (seed >> 16) as i64;
-        m = heap.pmap_insert(m, Word::int(key), Word::int(i))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let mut m = heap.alloc_pmap_empty()?;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..n as i64 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let key = (seed >> 16) as i64;
+            m = heap.pmap_insert(m, Word::int(key), Word::int(i))?;
+        }
+        let mut acc = 0i64;
+        for (k, v) in heap.pmap_entries(m)? {
+            acc = acc
+                .wrapping_add(require_int(k)?)
+                .wrapping_add(require_int(v)?);
+        }
+        seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..(n / 2) {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let key = (seed >> 16) as i64;
+            let v = heap
+                .pmap_get(m, Word::int(key))?
+                .ok_or(RtError::NotHeapPtr { tag: 0 })?;
+            acc = acc.wrapping_add(require_int(v)?);
+            let (next, _) = heap.pmap_remove(m, Word::int(key))?;
+            m = next;
+        }
+        heap.dec_rc(m)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(acc)
     }
-    let mut acc = 0i64;
-    for (k, v) in heap.pmap_entries(m)? {
-        acc = acc
-            .wrapping_add(require_int(k)?)
-            .wrapping_add(require_int(v)?);
-    }
-    seed = 0x9e37_79b9_7f4a_7c15u64;
-    for _ in 0..(n / 2) {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let key = (seed >> 16) as i64;
-        let v = heap
-            .pmap_get(m, Word::int(key))?
-            .ok_or(RtError::NotHeapPtr { tag: 0 })?;
-        acc = acc.wrapping_add(require_int(v)?);
-        let (next, _) = heap.pmap_remove(m, Word::int(key))?;
-        m = next;
-    }
-    heap.dec_rc(m)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(acc)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn setup_pmap_fixture(n: usize) -> Result<(RtHeap, Word, i64), RtError> {
-    let mut heap = RtHeap::new();
-    let mut m = heap.alloc_pmap_empty()?;
-    for k in 0..n as i64 {
-        m = heap.pmap_insert(m, Word::int(k), Word::int(k))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let mut m = heap.alloc_pmap_empty()?;
+        for k in 0..n as i64 {
+            m = heap.pmap_insert(m, Word::int(k), Word::int(k))?;
+        }
+        Ok((heap, m, n as i64))
     }
-    Ok((heap, m, n as i64))
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pmap_perceus_unique_update_ops(
     (mut heap, mut m, map_len): (RtHeap, Word, i64),
     ops: i64,
 ) -> Result<i64, RtError> {
-    let allocs_before = heap.stats().total_allocs;
-    for i in 0..ops {
-        let k = (i.wrapping_mul(37)) % map_len;
-        m = heap.pmap_insert(m, Word::int(k), Word::int(i))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let allocs_before = heap.stats().total_allocs;
+        for i in 0..ops {
+            let k = (i.wrapping_mul(37)) % map_len;
+            m = heap.pmap_insert(m, Word::int(k), Word::int(i))?;
+        }
+        // Proves strictly zero RtHeap object allocations across all `ops` updates on size-`map_len` PMap!
+        assert_eq!(heap.stats().total_allocs, allocs_before);
+        let found = heap
+            .pmap_get(m, Word::int(0))?
+            .ok_or(RtError::NotHeapPtr { tag: 0 })?;
+        let out = require_int(found)?;
+        heap.dec_rc(m)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(out)
     }
-    // Proves strictly zero RtHeap object allocations across all `ops` updates on size-`map_len` PMap!
-    assert_eq!(heap.stats().total_allocs, allocs_before);
-    let found = heap
-        .pmap_get(m, Word::int(0))?
-        .ok_or(RtError::NotHeapPtr { tag: 0 })?;
-    let out = require_int(found)?;
-    heap.dec_rc(m)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(out)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pset_algebra(n: usize) -> Result<u64, RtError> {
-    let mut heap = RtHeap::new();
-    let mut a = heap.alloc_pset_empty()?;
-    let mut b = heap.alloc_pset_empty()?;
-    let half = (n / 2) as i64;
-    for i in 0..n as i64 {
-        a = heap.pset_insert(a, Word::int(i))?;
-        b = heap.pset_insert(b, Word::int(i + half))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let mut a = heap.alloc_pset_empty()?;
+        let mut b = heap.alloc_pset_empty()?;
+        let half = (n / 2) as i64;
+        for i in 0..n as i64 {
+            a = heap.pset_insert(a, Word::int(i))?;
+            b = heap.pset_insert(b, Word::int(i + half))?;
+        }
+        let u = heap.pset_union(a, b)?;
+        let inter = heap.pset_intersect(a, b)?;
+        let diff = heap.pset_diff(a, b)?;
+        let total = heap.pset_len(u)? + heap.pset_len(inter)? + heap.pset_len(diff)?;
+        for w in [a, b, u, inter, diff] {
+            heap.dec_rc(w)?;
+        }
+        assert_eq!(heap.live_objects(), 0);
+        Ok(total)
     }
-    let u = heap.pset_union(a, b)?;
-    let inter = heap.pset_intersect(a, b)?;
-    let diff = heap.pset_diff(a, b)?;
-    let total = heap.pset_len(u)? + heap.pset_len(inter)? + heap.pset_len(diff)?;
-    for w in [a, b, u, inter, diff] {
-        heap.dec_rc(w)?;
-    }
-    assert_eq!(heap.live_objects(), 0);
-    Ok(total)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn setup_bytes_fixture(n: usize) -> Result<(RtHeap, Word, Word, usize), RtError> {
-    let mut heap = RtHeap::new();
-    // Backing buffer size scales 8x WITH `n` (`4 * n` bytes: 16 KiB -> 128 KiB).
-    let buf_data = vec![0x5au8; n * 4];
-    let full = heap.alloc_bytes(&buf_data)?;
-    let sub = heap.bytes_slice(full, 0, buf_data.len())?;
-    Ok((heap, full, sub, n))
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        // Backing buffer size scales 8x WITH `n` (`4 * n` bytes: 16 KiB -> 128 KiB).
+        let buf_data = vec![0x5au8; n * 4];
+        let full = heap.alloc_bytes(&buf_data)?;
+        let sub = heap.bytes_slice(full, 0, buf_data.len())?;
+        Ok((heap, full, sub, n))
+    }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_bytes_zero_copy_reuse_slice(
     (mut heap, full, mut sub, n): (RtHeap, Word, Word, usize),
 ) -> Result<u64, RtError> {
-    let allocs_before = heap.stats().total_allocs;
-    let mut acc = 0u64;
-    for i in 0..n {
-        let len = heap.bytes_len(sub)?;
-        sub = heap.bytes_slice_or_reuse(sub, 1, len - 1)?;
-        let b = heap.bytes_get(sub, i % heap.bytes_len(sub)?)?;
-        assert_eq!(b, 0x5a);
-        acc = acc.wrapping_add(u64::from(b));
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let allocs_before = heap.stats().total_allocs;
+        let mut acc = 0u64;
+        for i in 0..n {
+            let len = heap.bytes_len(sub)?;
+            sub = heap.bytes_slice_or_reuse(sub, 1, len - 1)?;
+            let b = heap.bytes_get(sub, i % heap.bytes_len(sub)?)?;
+            assert_eq!(b, 0x5a);
+            acc = acc.wrapping_add(u64::from(b));
+        }
+        // Proves strictly zero RtHeap object allocations across all `n` zero-copy slices!
+        assert_eq!(heap.stats().total_allocs, allocs_before);
+        heap.dec_rc(sub)?;
+        heap.dec_rc(full)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(acc)
     }
-    // Proves strictly zero RtHeap object allocations across all `n` zero-copy slices!
-    assert_eq!(heap.stats().total_allocs, allocs_before);
-    heap.dec_rc(sub)?;
-    heap.dec_rc(full)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(acc)
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_range_index_and_iter(n: usize) -> Result<i64, RtError> {
-    let mut heap = RtHeap::new();
-    let open = heap.alloc_range_open(10, 3)?;
-    let mut acc = 0i64;
-    for i in 0..n as u64 {
-        let v = heap.range_get(open, i)?;
-        acc = acc.wrapping_add(v);
-        assert!(heap.range_contains(open, v)?);
-        acc = acc.wrapping_add(1);
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let open = heap.alloc_range_open(10, 3)?;
+        let mut acc = 0i64;
+        for i in 0..n as u64 {
+            let v = heap.range_get(open, i)?;
+            acc = acc.wrapping_add(v);
+            assert!(heap.range_contains(open, v)?);
+            acc = acc.wrapping_add(1);
+        }
+        let finite = heap.range_slice(open, 0, Some(n as u64))?;
+        for v in heap.range_iter(finite)? {
+            acc = acc.wrapping_add(v);
+        }
+        heap.dec_rc(finite)?;
+        heap.dec_rc(open)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(acc)
     }
-    let finite = heap.range_slice(open, 0, Some(n as u64))?;
-    for v in heap.range_iter(finite)? {
-        acc = acc.wrapping_add(v);
-    }
-    heap.dec_rc(finite)?;
-    heap.dec_rc(open)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(acc)
 }
 
 #[test]
@@ -404,49 +449,57 @@ fn zed_rt_collections_scaling_suite() {
     );
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn setup_pmap_sublinear_fixture(
     n: usize,
     m: usize,
 ) -> Result<(RtHeap, Word, Word, usize, usize), RtError> {
-    let mut heap = RtHeap::new();
-    let mut big = heap.alloc_pmap_empty()?;
-    for k in 0..n as i64 {
-        big = heap.pmap_insert(big, Word::int(k), Word::int(k + 1))?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let mut big = heap.alloc_pmap_empty()?;
+        for k in 0..n as i64 {
+            big = heap.pmap_insert(big, Word::int(k), Word::int(k + 1))?;
+        }
+        let mut small = heap.alloc_pmap_empty()?;
+        let stride = (n / m.max(1)).max(1) as i64;
+        for i in 0..m {
+            let k = if i % 2 == 0 {
+                i as i64 * stride
+            } else {
+                (n as i64) + i as i64 * 3 + 1
+            };
+            small = heap.pmap_insert(small, Word::int(k), Word::int(i as i64 + 7))?;
+        }
+        Ok((heap, small, big, n, m))
     }
-    let mut small = heap.alloc_pmap_empty()?;
-    let stride = (n / m.max(1)).max(1) as i64;
-    for i in 0..m {
-        let k = if i % 2 == 0 {
-            i as i64 * stride
-        } else {
-            (n as i64) + i as i64 * 3 + 1
-        };
-        small = heap.pmap_insert(small, Word::int(k), Word::int(i as i64 + 7))?;
-    }
-    Ok((heap, small, big, n, m))
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn run_pmap_sublinear_small_left(
     (mut heap, small, big, n, m): (RtHeap, Word, Word, usize, usize),
 ) -> Result<u64, RtError> {
-    let mut acc = 0u64;
-    for _ in 0..80 {
-        let u = heap.pmap_union(small, big)?;
-        let inter = heap.pmap_intersect(small, big)?;
-        let diff = heap.pmap_diff(small, big)?;
-        assert_eq!(heap.pmap_len(u)?, (n + m / 2) as u64);
-        assert_eq!(heap.pmap_len(inter)?, (m / 2) as u64);
-        assert_eq!(heap.pmap_len(diff)?, (m / 2) as u64);
-        acc = acc
-            .wrapping_add(heap.pmap_len(u)?)
-            .wrapping_add(heap.pmap_len(inter)?)
-            .wrapping_add(heap.pmap_len(diff)?);
-        heap.dec_rc(u)?;
-        heap.dec_rc(inter)?;
-        heap.dec_rc(diff)?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut acc = 0u64;
+        for _ in 0..80 {
+            let u = heap.pmap_union(small, big)?;
+            let inter = heap.pmap_intersect(small, big)?;
+            let diff = heap.pmap_diff(small, big)?;
+            assert_eq!(heap.pmap_len(u)?, (n + m / 2) as u64);
+            assert_eq!(heap.pmap_len(inter)?, (m / 2) as u64);
+            assert_eq!(heap.pmap_len(diff)?, (m / 2) as u64);
+            acc = acc
+                .wrapping_add(heap.pmap_len(u)?)
+                .wrapping_add(heap.pmap_len(inter)?)
+                .wrapping_add(heap.pmap_len(diff)?);
+            heap.dec_rc(u)?;
+            heap.dec_rc(inter)?;
+            heap.dec_rc(diff)?;
+        }
+        heap.dec_rc(small)?;
+        heap.dec_rc(big)?;
+        assert_eq!(heap.live_objects(), 0);
+        Ok(acc)
     }
-    heap.dec_rc(small)?;
-    heap.dec_rc(big)?;
-    assert_eq!(heap.live_objects(), 0);
-    Ok(acc)
 }

@@ -1,0 +1,215 @@
+//! Safe, heap-verified [`OwnedWord`] and [`WordRef`] counterparts to `zed-codegen`'s
+//! raw-`Word` arithmetic, atom-payload, comparison, and canonical-formatting helpers.
+//!
+//! Enables 100% safe crates with `unsafe_code = "forbid"` (such as `zed-driver`)
+//! to encode, inspect, compare, and format runtime values without touching raw
+//! heap pointers.
+
+use std::cmp::Ordering;
+
+use num_bigint::{BigInt, Sign};
+use zed_num::{Int, Rat};
+use zed_rt::{OwnedWord, RtContext, RtError, WordRef, builtin_atom};
+
+use crate::abi_map::{INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
+use crate::rt_cmp;
+
+/// Converts a [`zed_num::Int`] into an owned runtime handle (inline `i64` or RC `BigInt`).
+pub fn int_to_owned_word(ctx: &mut RtContext, value: &Int) -> OwnedWord {
+    if let Some(small) = value.as_small() {
+        return OwnedWord::int(small);
+    }
+    let big = value.to_bigint();
+    let (sign, digits) = big.to_u64_digits();
+    let sign_i8 = if sign == Sign::Minus { -1 } else { 1 };
+    ctx.heap
+        .alloc_bigint_owned(sign_i8, &digits)
+        .unwrap_or_else(|_| OwnedWord::atom(builtin_atom::ALLOC_FAILED))
+}
+
+/// Decodes a borrowed inline `Int` or heap `BigInt` handle into a [`zed_num::Int`].
+#[must_use]
+pub fn word_ref_to_int(ctx: &RtContext, word: WordRef<'_>) -> Option<Int> {
+    if let Some(n) = word.as_int() {
+        return Some(Int::from(n));
+    }
+    let (sign, limbs) = ctx.heap.inspect_bigint(word).ok()?;
+    let s = match sign {
+        -1 => Sign::Minus,
+        1 => Sign::Plus,
+        _ => Sign::NoSign,
+    };
+    let mut digits = Vec::with_capacity(limbs.len() * 2);
+    for &limb in limbs {
+        digits.push(limb as u32);
+        digits.push((limb >> 32) as u32);
+    }
+    Some(Int::from_bigint(BigInt::from_slice(s, &digits)))
+}
+
+/// Converts a [`zed_num::Rat`] into an owned RC runtime handle.
+pub fn rat_to_owned_word(ctx: &mut RtContext, value: &Rat) -> OwnedWord {
+    let af = builtin_atom::ALLOC_FAILED;
+    let num_w = int_to_owned_word(ctx, &value.num());
+    if num_w.as_atom() == Some(af) {
+        return num_w;
+    }
+    let den_w = int_to_owned_word(ctx, &value.den());
+    if den_w.as_atom() == Some(af) {
+        let _ = ctx.heap.release(num_w);
+        return den_w;
+    }
+    let tup = ctx.heap.alloc_tuple_owned(&[&num_w, &den_w]);
+    let _ = ctx.heap.release(num_w);
+    let _ = ctx.heap.release(den_w);
+    let Ok(tup_w) = tup else {
+        return OwnedWord::atom(af);
+    };
+    let out = ctx
+        .heap
+        .alloc_atom_payload_owned(INTERNAL_RAT_TAG, &tup_w)
+        .unwrap_or_else(|_| OwnedWord::atom(af));
+    let _ = ctx.heap.release(tup_w);
+    out
+}
+
+/// Decodes an internal `Rat` handle back into a [`zed_num::Rat`].
+#[must_use]
+pub fn word_ref_to_rat(ctx: &RtContext, word: WordRef<'_>) -> Option<Rat> {
+    let (id, tup) = ctx.heap.inspect_atom_payload(word).ok()?;
+    if id != INTERNAL_RAT_TAG {
+        return None;
+    }
+    let items = ctx.heap.inspect_tuple_items(tup).ok()?;
+    let [num_w, den_w] = items.as_slice() else {
+        return None;
+    };
+    Rat::new(word_ref_to_int(ctx, *num_w)?, word_ref_to_int(ctx, *den_w)?).ok()
+}
+
+/// Returns `Some(atom_id)` when `word` is a user/failure atom (excluding internal
+/// `Rat`, `Bytes`, and multi-payload encodings).
+#[must_use]
+pub fn user_atom_id_of_ref(ctx: &RtContext, word: WordRef<'_>) -> Option<u32> {
+    if let Some(id) = word.as_atom() {
+        return Some(id);
+    }
+    if let Ok((id, _)) = ctx.heap.inspect_atom_payload(word)
+        && id != INTERNAL_RAT_TAG
+        && id != INTERNAL_BYTES_TAG
+        && id != INTERNAL_MULTI_PAYLOAD_TAG
+    {
+        return Some(id);
+    }
+    None
+}
+
+/// Safely encodes an atom with `0`, `1`, or `>= 2` payload handles belonging to `ctx.heap`.
+pub fn encode_atom_payload_owned(
+    ctx: &mut RtContext,
+    atom_id: u32,
+    items: &[&OwnedWord],
+) -> Result<OwnedWord, RtError> {
+    match items {
+        [] => Ok(OwnedWord::atom(atom_id)),
+        [single] => ctx.heap.alloc_atom_payload_owned(atom_id, single),
+        many => {
+            let tup = ctx.heap.alloc_tuple_owned(many)?;
+            let marker = match ctx
+                .heap
+                .alloc_atom_payload_owned(INTERNAL_MULTI_PAYLOAD_TAG, &tup)
+            {
+                Ok(m) => {
+                    let _ = ctx.heap.release(tup);
+                    m
+                }
+                Err(err) => {
+                    let _ = ctx.heap.release(tup);
+                    return Err(err);
+                }
+            };
+            let out = ctx.heap.alloc_atom_payload_owned(atom_id, &marker);
+            let _ = ctx.heap.release(marker);
+            out
+        }
+    }
+}
+
+/// Safely decodes a bare, single-payload, or multi-payload user atom handle into
+/// `(atom_id, payload_refs)` bound to `&'a RtContext`.
+#[must_use]
+pub fn decode_atom_payload_ref<'a>(
+    ctx: &'a RtContext,
+    word: WordRef<'a>,
+) -> Option<(u32, Vec<WordRef<'a>>)> {
+    if let Some(id) = word.as_atom() {
+        return Some((id, Vec::new()));
+    }
+    let id = user_atom_id_of_ref(ctx, word)?;
+    let (_, pay) = ctx.heap.inspect_atom_payload(word).ok()?;
+    if let Ok((INTERNAL_MULTI_PAYLOAD_TAG, inner)) = ctx.heap.inspect_atom_payload(pay)
+        && let Ok(items) = ctx.heap.inspect_tuple_items(inner)
+    {
+        return Some((id, items));
+    }
+    Some((id, vec![pay]))
+}
+
+/// Safely computes iterative IEEE-754 structural equality on two borrowed handles
+/// after verifying both belong to `ctx.heap`.
+#[expect(
+    unsafe_code,
+    reason = "heap-verified WordRef bridge to raw word_surface_eq"
+)]
+pub fn word_ref_surface_eq<'a>(
+    ctx: &'a RtContext,
+    lhs: WordRef<'a>,
+    rhs: WordRef<'a>,
+) -> Result<bool, RtError> {
+    if !ctx.heap.owns_word_ref(lhs) || !ctx.heap.owns_word_ref(rhs) {
+        return Err(RtError::RefCount {
+            reason: "WordRef does not belong to this RtHeap",
+        });
+    }
+    // SAFETY: Both `lhs` and `rhs` are lifetime-bound to `ctx.heap` and verified owned by it.
+    Ok(unsafe { rt_cmp::word_surface_eq(ctx, lhs.as_word(), rhs.as_word()) })
+}
+
+/// Safely computes iterative IEEE-754 relational ordering on two borrowed handles
+/// after verifying both belong to `ctx.heap`.
+#[expect(
+    unsafe_code,
+    reason = "heap-verified WordRef bridge to raw word_ieee_order"
+)]
+pub fn word_ref_ieee_order<'a>(
+    ctx: &'a RtContext,
+    lhs: WordRef<'a>,
+    rhs: WordRef<'a>,
+) -> Result<Option<Option<Ordering>>, RtError> {
+    if !ctx.heap.owns_word_ref(lhs) || !ctx.heap.owns_word_ref(rhs) {
+        return Err(RtError::RefCount {
+            reason: "WordRef does not belong to this RtHeap",
+        });
+    }
+    // SAFETY: Both `lhs` and `rhs` are lifetime-bound to `ctx.heap` and verified owned by it.
+    Ok(unsafe { rt_cmp::word_ieee_order(ctx, lhs.as_word(), rhs.as_word()) })
+}
+
+/// Safely formats a borrowed handle into Zed's deterministic canonical wire string
+/// after verifying it belongs to `ctx.heap`.
+#[expect(
+    unsafe_code,
+    reason = "heap-verified WordRef bridge to raw format_word_canonical"
+)]
+pub fn format_word_ref_canonical<'a>(
+    ctx: &'a RtContext,
+    word: WordRef<'a>,
+) -> Result<String, RtError> {
+    if !ctx.heap.owns_word_ref(word) {
+        return Err(RtError::RefCount {
+            reason: "WordRef does not belong to this RtHeap",
+        });
+    }
+    // SAFETY: `word` is lifetime-bound to `ctx.heap` and verified owned by it.
+    Ok(unsafe { rt_cmp::format_word_canonical(ctx, word.as_word()) })
+}

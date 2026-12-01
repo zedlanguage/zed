@@ -18,7 +18,7 @@ use zed_codegen::{JitConfig, JitModule};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, OptLevel, compile_source, emit_aot_object,
 };
-use zed_rt::{RtContext, Word};
+use zed_rt::{OwnedWord, RtContext};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -175,11 +175,13 @@ fn zed_driver_end_to_end_scaling_suite() -> Result<(), Box<dyn Error>> {
         5,
         |n| (n as i64, RtContext::new(64)),
         |(n, mut rt)| {
+            let wn = OwnedWord::int(n);
+            let w0 = OwnedWord::int(0);
             let res = rt_jit
-                .call_by_name(sum_sym, &mut rt, &[Word::int(n), Word::int(0)])
+                .call_by_name_owned(sum_sym, &mut rt, &[&wn, &w0])
                 .expect("sum_down JIT call must succeed");
             let expected = n * (n + 1) / 2;
-            assert_eq!(res, Word::int(expected));
+            assert_eq!(res.as_int(), Some(expected));
             assert_eq!(rt.heap.live_objects(), 0);
             res
         },

@@ -260,203 +260,208 @@ fn stripped_lld_binary_under_1mb_and_unstripped_has_zero_compiler_symbols_and_va
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn aot_config_variants_error_paths_system_linker_and_archive_cache() -> TestRes {
-    let mut interner = Interner::new();
-    let atoms = AtomTable::from_interner(&mut interner);
-    let mut b = ModuleBuilder::new();
-    let sp = Span::synthetic();
-    let (fid, rid, _) = b.begin_function(interner.intern("f"), &[], true, sp)?;
-    let (_, c) = b.emit_const(
-        rid,
-        ConstVal::Int(Int::from(9)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    b.set_region_results(rid, &[c])?;
-    let no_entry_mod = b.finish();
-    let no_entry_rc = plan_module_rc(&no_entry_mod)?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut interner = Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let (fid, rid, _) = b.begin_function(interner.intern("f"), &[], true, sp)?;
+        let (_, c) = b.emit_const(
+            rid,
+            ConstVal::Int(Int::from(9)),
+            EdgeFact::typed(ZirType::Int),
+            sp,
+        )?;
+        b.set_region_results(rid, &[c])?;
+        let no_entry_mod = b.finish();
+        let no_entry_rc = plan_module_rc(&no_entry_mod)?;
 
-    // 1. MissingEntry error when emit_main == true and module.entry == None
-    let err = emit_module_object(
-        &no_entry_mod,
-        &no_entry_rc,
-        None,
-        None,
-        &AotConfig::default(),
-    );
-    assert!(matches!(err, Err(CodegenError::MissingEntry)));
+        // 1. MissingEntry error when emit_main == true and module.entry == None
+        let err = emit_module_object(
+            &no_entry_mod,
+            &no_entry_rc,
+            None,
+            None,
+            &AotConfig::default(),
+        );
+        assert!(matches!(err, Err(CodegenError::MissingEntry)));
 
-    // 2. emit_main == false + emit_dwarf == false succeeds
-    let no_dbg = emit_module_object(
-        &no_entry_mod,
-        &no_entry_rc,
-        None,
-        None,
-        &AotConfig {
-            emit_dwarf: false,
-            emit_main: false,
-            enable_proof_opts: false,
-            opt_level: OptLevel::Fast,
-            atoms,
-            ..AotConfig::default()
-        },
-    )?;
-    assert_eq!(no_dbg.debug_summary.functions, 0);
-    assert!(inspect_dwarf5_lines(&no_dbg.bytes)?.is_empty());
+        // 2. emit_main == false + emit_dwarf == false succeeds
+        let no_dbg = emit_module_object(
+            &no_entry_mod,
+            &no_entry_rc,
+            None,
+            None,
+            &AotConfig {
+                emit_dwarf: false,
+                emit_main: false,
+                enable_proof_opts: false,
+                opt_level: OptLevel::Fast,
+                atoms,
+                ..AotConfig::default()
+            },
+        )?;
+        assert_eq!(no_dbg.debug_summary.functions, 0);
+        assert!(inspect_dwarf5_lines(&no_dbg.bytes)?.is_empty());
 
-    // 3. InvalidRcPlan rejected before lowering
-    let empty_rc = plan_module_rc(&ModuleBuilder::new().finish())?;
-    let bad_rc = emit_module_object(&no_entry_mod, &empty_rc, None, None, &AotConfig::default());
-    assert!(matches!(bad_rc, Err(CodegenError::InvalidRcPlan(_))));
+        // 3. InvalidRcPlan rejected before lowering
+        let empty_rc = plan_module_rc(&ModuleBuilder::new().finish())?;
+        let bad_rc =
+            emit_module_object(&no_entry_mod, &empty_rc, None, None, &AotConfig::default());
+        assert!(matches!(bad_rc, Err(CodegenError::InvalidRcPlan(_))));
 
-    // 4. Synthetic spans + sources: None + NUL/empty comp_dir & module_name exercises fallbacks
-    let mut b2 = ModuleBuilder::new();
-    let (f2, r2, _) = b2.begin_function(interner.intern("entry_only"), &[], true, sp)?;
-    b2.set_entry(f2);
-    let (_, c2) = b2.emit_const(
-        r2,
-        ConstVal::Int(Int::from(7)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    b2.set_region_results(r2, &[c2])?;
-    let syn_mod = b2.finish();
-    let syn_rc = plan_module_rc(&syn_mod)?;
-    let syn_obj = emit_module_object(
-        &syn_mod,
-        &syn_rc,
-        None,
-        None,
-        &AotConfig {
-            atoms,
-            comp_dir: "\0".to_owned(),
-            module_name: String::new(),
-            ..AotConfig::default()
-        },
-    )?;
-    let syn_lines = inspect_dwarf5_lines(&syn_obj.bytes)?;
-    assert!(
-        syn_lines.iter().any(|e| e.file == "<zed>" && e.line == 1),
-        "expected fallback <zed>:1 in {syn_lines:?}"
-    );
+        // 4. Synthetic spans + sources: None + NUL/empty comp_dir & module_name exercises fallbacks
+        let mut b2 = ModuleBuilder::new();
+        let (f2, r2, _) = b2.begin_function(interner.intern("entry_only"), &[], true, sp)?;
+        b2.set_entry(f2);
+        let (_, c2) = b2.emit_const(
+            r2,
+            ConstVal::Int(Int::from(7)),
+            EdgeFact::typed(ZirType::Int),
+            sp,
+        )?;
+        b2.set_region_results(r2, &[c2])?;
+        let syn_mod = b2.finish();
+        let syn_rc = plan_module_rc(&syn_mod)?;
+        let syn_obj = emit_module_object(
+            &syn_mod,
+            &syn_rc,
+            None,
+            None,
+            &AotConfig {
+                atoms,
+                comp_dir: "\0".to_owned(),
+                module_name: String::new(),
+                ..AotConfig::default()
+            },
+        )?;
+        let syn_lines = inspect_dwarf5_lines(&syn_obj.bytes)?;
+        assert!(
+            syn_lines.iter().any(|e| e.file == "<zed>" && e.line == 1),
+            "expected fallback <zed>:1 in {syn_lines:?}"
+        );
 
-    // 5. LinkerKind::SystemDriver succeeds AND bad `.o` bytes yield CodegenError::Link
-    let tmp = TempDirGuard::new("err_paths")?;
-    let sys_exe = tmp.0.join("sys_exe");
-    let mut sys_cfg = LinkConfig::new(&sys_exe);
-    sys_cfg.linker = LinkerKind::SystemDriver;
-    let sys_linked = link_executable(&syn_obj, &sys_cfg)?;
-    assert_eq!(sys_linked.linker_used, LinkerKind::SystemDriver);
-    let sys_out = Command::new(&sys_linked.path).output()?;
-    assert_eq!(sys_out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(sys_out.stdout)?.trim(), "int:7");
+        // 5. LinkerKind::SystemDriver succeeds AND bad `.o` bytes yield CodegenError::Link
+        let tmp = TempDirGuard::new("err_paths")?;
+        let sys_exe = tmp.0.join("sys_exe");
+        let mut sys_cfg = LinkConfig::new(&sys_exe);
+        sys_cfg.linker = LinkerKind::SystemDriver;
+        let sys_linked = link_executable(&syn_obj, &sys_cfg)?;
+        assert_eq!(sys_linked.linker_used, LinkerKind::SystemDriver);
+        let sys_out = Command::new(&sys_linked.path).output()?;
+        assert_eq!(sys_out.status.code(), Some(0));
+        assert_eq!(String::from_utf8(sys_out.stdout)?.trim(), "int:7");
 
-    let bad_obj = AotObject {
-        bytes: b"not-an-elf-object".to_vec(),
-        opt_stats: syn_obj.opt_stats,
-        debug_summary: syn_obj.debug_summary,
-    };
-    let bad_link = link_executable(&bad_obj, &LinkConfig::new(tmp.0.join("bad_exe")));
-    assert!(matches!(bad_link, Err(CodegenError::Link(_))));
+        let bad_obj = AotObject {
+            bytes: b"not-an-elf-object".to_vec(),
+            opt_stats: syn_obj.opt_stats,
+            debug_summary: syn_obj.debug_summary,
+        };
+        let bad_link = link_executable(&bad_obj, &LinkConfig::new(tmp.0.join("bad_exe")));
+        assert!(matches!(bad_link, Err(CodegenError::Link(_))));
 
-    // 6. inspect_dwarf5_lines rejects corrupt ELF AND rejects DWARF version 4
-    assert!(matches!(
-        inspect_dwarf5_lines(b"not-elf"),
-        Err(CodegenError::Dwarf(_))
-    ));
-    let dwarf4_elf = build_minimal_dwarf4_elf()?;
-    let d4_res = inspect_dwarf5_lines(&dwarf4_elf);
-    assert!(
-        matches!(d4_res, Err(CodegenError::Dwarf(ref m)) if m.contains("expected DWARF version 5")),
-        "expected DWARF4 rejection, got {d4_res:?}"
-    );
+        // 6. inspect_dwarf5_lines rejects corrupt ELF AND rejects DWARF version 4
+        assert!(matches!(
+            inspect_dwarf5_lines(b"not-elf"),
+            Err(CodegenError::Dwarf(_))
+        ));
+        let dwarf4_elf = build_minimal_dwarf4_elf()?;
+        let d4_res = inspect_dwarf5_lines(&dwarf4_elf);
+        assert!(
+            matches!(d4_res, Err(CodegenError::Dwarf(ref m)) if m.contains("expected DWARF version 5")),
+            "expected DWARF4 rejection, got {d4_res:?}"
+        );
 
-    // 7. RuntimeArchiveConfig custom cache_dir cold miss -> warm hit + invalid workspace_root error
-    let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or("missing ws root")?
-        .to_path_buf();
-    let custom_cache = tmp.0.join("rt_cache");
-    let rt_cfg = RuntimeArchiveConfig {
-        cache_dir: Some(custom_cache),
-        workspace_root: Some(ws_root),
-    };
-    let cold = ensure_runtime_archive(&rt_cfg)?;
-    assert!(!cold.cached_hit);
-    let warm = ensure_runtime_archive(&rt_cfg)?;
-    assert!(warm.cached_hit);
-    assert_eq!(cold.cache_key, warm.cache_key);
+        // 7. RuntimeArchiveConfig custom cache_dir cold miss -> warm hit + invalid workspace_root error
+        let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .ok_or("missing ws root")?
+            .to_path_buf();
+        let custom_cache = tmp.0.join("rt_cache");
+        let rt_cfg = RuntimeArchiveConfig {
+            cache_dir: Some(custom_cache),
+            workspace_root: Some(ws_root),
+        };
+        let cold = ensure_runtime_archive(&rt_cfg)?;
+        assert!(!cold.cached_hit);
+        let warm = ensure_runtime_archive(&rt_cfg)?;
+        assert!(warm.cached_hit);
+        assert_eq!(cold.cache_key, warm.cache_key);
 
-    let bad_ws = ensure_runtime_archive(&RuntimeArchiveConfig {
-        cache_dir: Some(tmp.0.join("bad_cache")),
-        workspace_root: Some(tmp.0.join("does_not_exist")),
-    });
-    assert!(matches!(bad_ws, Err(CodegenError::Io(_))));
+        let bad_ws = ensure_runtime_archive(&RuntimeArchiveConfig {
+            cache_dir: Some(tmp.0.join("bad_cache")),
+            workspace_root: Some(tmp.0.join("does_not_exist")),
+        });
+        assert!(matches!(bad_ws, Err(CodegenError::Io(_))));
 
-    // 8. encode_port_caps + AtomTable::to_le_bytes + exhaustive format_word_canonical
-    let all_caps = PortCaps {
-        stdin: true,
-        stdout: true,
-        stderr: true,
-        clock: true,
-        ..PortCaps::default()
-    };
-    assert_eq!(encode_port_caps(&PortCaps::default()), 0);
-    assert_eq!(encode_port_caps(&all_caps), 0b1111);
-    let atom_bytes = atoms.to_le_bytes();
-    assert_eq!(
-        u32::from_le_bytes([atom_bytes[0], atom_bytes[1], atom_bytes[2], atom_bytes[3]]),
-        atoms.div_by_zero
-    );
-    assert_eq!(
-        u32::from_le_bytes([
-            atom_bytes[36],
-            atom_bytes[37],
-            atom_bytes[38],
-            atom_bytes[39]
-        ]),
-        atoms.stderr_port
-    );
+        // 8. encode_port_caps + AtomTable::to_le_bytes + exhaustive format_word_canonical
+        let all_caps = PortCaps {
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            clock: true,
+            ..PortCaps::default()
+        };
+        assert_eq!(encode_port_caps(&PortCaps::default()), 0);
+        assert_eq!(encode_port_caps(&all_caps), 0b1111);
+        let atom_bytes = atoms.to_le_bytes();
+        assert_eq!(
+            u32::from_le_bytes([atom_bytes[0], atom_bytes[1], atom_bytes[2], atom_bytes[3]]),
+            atoms.div_by_zero
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                atom_bytes[36],
+                atom_bytes[37],
+                atom_bytes[38],
+                atom_bytes[39]
+            ]),
+            atoms.stderr_port
+        );
 
-    let mut rt = RtContext::default();
-    let big = rt_arith::int_to_word(&mut rt, &Int::from(i128::from(i64::MAX) + 5));
-    let rat = rt_arith::rat_to_word(&mut rt, &Rat::new(Int::from(3), Int::from(4))?);
-    let s = rt.heap.alloc_rope_str("a\"b\\c\n")?;
-    let raw = rt.heap.alloc_array(&[Word::int(65), Word::int(66)])?;
-    let bytes_w = rt
-        .heap
-        .alloc_atom_payload(zed_codegen::abi_map::INTERNAL_BYTES_TAG, raw)?;
-    rt.heap.dec_rc(raw)?;
-    let pay_atom = rt.heap.alloc_atom_payload(99, Word::int(5))?;
-    let tup = rt.heap.alloc_tuple(&[Word::int(1), Word::bool(false)])?;
-    let arr = rt.heap.alloc_array(&[Word::int(2), Word::bool(true)])?;
-    let clo = rt.heap.alloc_closure(0x1234, 1, &[])?;
+        let mut rt = RtContext::default();
+        let big = rt_arith::int_to_word(&mut rt, &Int::from(i128::from(i64::MAX) + 5));
+        let rat = rt_arith::rat_to_word(&mut rt, &Rat::new(Int::from(3), Int::from(4))?);
+        let s = rt.heap.alloc_rope_str("a\"b\\c\n")?;
+        let raw = rt.heap.alloc_array(&[Word::int(65), Word::int(66)])?;
+        let bytes_w = rt
+            .heap
+            .alloc_atom_payload(zed_codegen::abi_map::INTERNAL_BYTES_TAG, raw)?;
+        rt.heap.dec_rc(raw)?;
+        let pay_atom = rt.heap.alloc_atom_payload(99, Word::int(5))?;
+        let tup = rt.heap.alloc_tuple(&[Word::int(1), Word::bool(false)])?;
+        let arr = rt.heap.alloc_array(&[Word::int(2), Word::bool(true)])?;
+        let clo = rt.heap.alloc_closure(0x1234, 1, &[])?;
 
-    for (w, expected) in [
-        (Word::unit(), "unit"),
-        (Word::bool(true), "bool:true"),
-        (Word::int(-4), "int:-4"),
-        (Word::f64(-0.0), "f64:0x8000000000000000"),
-        (Word::atom(7), "atom:7"),
-        (big, "int:9223372036854775812"),
-        (rat, "rat:3/4"),
-        (s, "str:\"a\\\"b\\\\c\\n\""),
-        (bytes_w, "bytes:[65,66]"),
-        (pay_atom, "atom:99(int:5)"),
-        (tup, "tuple:(int:1,bool:false)"),
-        (arr, "array:[int:2,bool:true]"),
-        (clo, "closure"),
-    ] {
-        assert_eq!(rt_cmp::format_word_canonical(&rt, w), expected);
+        for (w, expected) in [
+            (Word::unit(), "unit"),
+            (Word::bool(true), "bool:true"),
+            (Word::int(-4), "int:-4"),
+            (Word::f64(-0.0), "f64:0x8000000000000000"),
+            (Word::atom(7), "atom:7"),
+            (big, "int:9223372036854775812"),
+            (rat, "rat:3/4"),
+            (s, "str:\"a\\\"b\\\\c\\n\""),
+            (bytes_w, "bytes:[65,66]"),
+            (pay_atom, "atom:99(int:5)"),
+            (tup, "tuple:(int:1,bool:false)"),
+            (arr, "array:[int:2,bool:true]"),
+            (clo, "closure"),
+        ] {
+            assert_eq!(rt_cmp::format_word_canonical(&rt, w), expected);
+        }
+
+        for w in [big, rat, s, bytes_w, pay_atom, tup, arr, clo] {
+            rt.heap.dec_rc(w)?;
+        }
+        assert_eq!(rt.heap.live_objects(), 0);
+        let _ = fid;
+        Ok(())
     }
-
-    for w in [big, rat, s, bytes_w, pay_atom, tup, arr, clo] {
-        rt.heap.dec_rc(w)?;
-    }
-    assert_eq!(rt.heap.live_objects(), 0);
-    let _ = fid;
-    Ok(())
 }
 
 type TextSectionSig = (String, Vec<u8>, Vec<(u64, String)>);

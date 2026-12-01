@@ -30,6 +30,7 @@ pub mod rt_coll_seq;
 mod rt_coll_tests;
 #[cfg(test)]
 mod rt_oom_tests;
+pub mod rt_owned;
 #[cfg(test)]
 mod rt_record_tests;
 pub mod rt_restitute;

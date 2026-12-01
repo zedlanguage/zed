@@ -23,7 +23,7 @@ pub unsafe extern "C" fn zed_rt_tuple_new(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_tuple(items) {
+    match c.heap.alloc_tuple_inner(items) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -41,7 +41,7 @@ pub unsafe extern "C" fn zed_rt_tuple_len(ctx: *const RtContext, word: Word) -> 
         return -1;
     };
     c.heap
-        .tuple_items(word)
+        .tuple_items_inner(word)
         .ok()
         .and_then(|s| i64::try_from(s.len()).ok())
         .unwrap_or(-1)
@@ -62,7 +62,7 @@ pub unsafe extern "C" fn zed_rt_tuple_get(ctx: *const RtContext, word: Word, idx
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.tuple_get(word, idx) {
+    match c.heap.tuple_get_inner(word, idx) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -85,7 +85,7 @@ pub unsafe extern "C" fn zed_rt_tuple_set_reuse(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.tuple_set_or_reuse(old, idx, val) {
+    match c.heap.tuple_set_or_reuse_inner(old, idx, val) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -108,7 +108,7 @@ pub unsafe extern "C" fn zed_rt_array_new(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_array(items) {
+    match c.heap.alloc_array_inner(items) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -126,7 +126,7 @@ pub unsafe extern "C" fn zed_rt_array_len(ctx: *const RtContext, word: Word) -> 
         return -1;
     };
     c.heap
-        .array_items(word)
+        .array_items_inner(word)
         .ok()
         .and_then(|s| i64::try_from(s.len()).ok())
         .unwrap_or(-1)
@@ -147,7 +147,7 @@ pub unsafe extern "C" fn zed_rt_array_get(ctx: *const RtContext, word: Word, idx
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.array_get(word, idx) {
+    match c.heap.array_get_inner(word, idx) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn zed_rt_array_set_reuse(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.array_set_or_reuse(old, idx, val) {
+    match c.heap.array_set_or_reuse_inner(old, idx, val) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -191,7 +191,7 @@ pub unsafe extern "C" fn zed_rt_atom_payload_new(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_atom_payload(atom_id, payload) {
+    match c.heap.alloc_atom_payload_inner(atom_id, payload) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -211,7 +211,9 @@ pub unsafe extern "C" fn zed_rt_atom_payload_tag(ctx: *const RtContext, word: Wo
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return 0;
     };
-    c.heap.atom_payload_parts(word).map_or(0, |(id, _)| id)
+    c.heap
+        .atom_payload_parts_inner(word)
+        .map_or(0, |(id, _)| id)
 }
 
 /// Returns the payload [`Word`] of an `AtomPayload`, or `#typeMismatch`.
@@ -229,7 +231,7 @@ pub unsafe extern "C" fn zed_rt_atom_payload_get(ctx: *const RtContext, word: Wo
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.atom_payload_parts(word) {
+    match c.heap.atom_payload_parts_inner(word) {
         Ok((_, payload)) => payload,
         Err(ref err) => error_atom(err),
     }
@@ -255,7 +257,7 @@ pub unsafe extern "C" fn zed_rt_closure_new(
     }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_closure(fn_ptr, arity, caps) {
+    match c.heap.alloc_closure_inner(fn_ptr, arity, caps) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -272,7 +274,7 @@ pub unsafe extern "C" fn zed_rt_closure_fn_ptr(ctx: *const RtContext, word: Word
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return 0;
     };
-    c.heap.closure_info(word).map_or(0, |(ptr, _, _)| ptr)
+    c.heap.closure_info_inner(word).map_or(0, |(ptr, _, _)| ptr)
 }
 
 /// Returns the arity of a closure, or `u16::MAX` on error.
@@ -287,7 +289,7 @@ pub unsafe extern "C" fn zed_rt_closure_arity(ctx: *const RtContext, word: Word)
         return u16::MAX;
     };
     c.heap
-        .closure_info(word)
+        .closure_info_inner(word)
         .map_or(u16::MAX, |(_, arity, _)| arity)
 }
 
@@ -310,7 +312,7 @@ pub unsafe extern "C" fn zed_rt_closure_capture(
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.closure_info(word) {
+    match c.heap.closure_info_inner(word) {
         Ok((_, _, caps)) => caps
             .get(idx)
             .copied()
@@ -344,7 +346,7 @@ pub unsafe extern "C" fn zed_rt_record_new(
         return error_atom(err);
     }
     let pairs: Vec<(u32, Word)> = fields.iter().map(|f| (f.key, f.value)).collect();
-    match c.heap.alloc_record(&pairs) {
+    match c.heap.alloc_record_inner(&pairs) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -369,7 +371,7 @@ pub unsafe extern "C" fn zed_rt_record_get(
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.record_get(word, field_id) {
+    match c.heap.record_get_inner(word, field_id) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -393,7 +395,7 @@ pub unsafe extern "C" fn zed_rt_record_with(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.record_with_or_reuse(old, field_id, val) {
+    match c.heap.record_with_or_reuse_inner(old, field_id, val) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }

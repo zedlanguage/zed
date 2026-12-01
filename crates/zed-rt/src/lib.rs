@@ -27,6 +27,8 @@ pub mod abi_objects;
 pub mod abi_ports;
 pub mod bytes;
 pub mod heap;
+mod heap_api;
+mod heap_api_coll;
 mod heap_coll;
 mod heap_raw;
 pub mod heartbeat;
@@ -38,6 +40,8 @@ mod heartbeat_pool;
 pub mod join;
 pub mod limits;
 pub mod objects;
+pub mod owned;
+mod owned_inspect;
 pub mod pam;
 mod pam_balance;
 mod pam_bulk;
@@ -102,6 +106,7 @@ pub use heartbeat::{
     WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
 };
 pub use limits::{LimitError, LimitTracker, MainLimits};
+pub use owned::{OwnedWord, WordRef};
 pub use pam::{
     Join3Policy, JoinRegion, PamBudget, PamError, PamIter, PamOrder, PamStats, PamTree,
     RegionPolicy, StdOrd, WB_DELTA, WB_GAMMA, WordOrder, is_wb_balanced,

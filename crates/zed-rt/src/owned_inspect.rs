@@ -1,0 +1,280 @@
+//! Safe read-only inspection methods on [`RtHeap`] operating on lifetime-bound
+//! [`WordRef`] handles.
+
+use std::cmp::Ordering;
+use std::marker::PhantomData;
+
+use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
+use crate::heap_coll::RangeBody;
+use crate::owned::WordRef;
+use crate::word::{Word, tag};
+
+impl<'a> WordRef<'a> {
+    /// Creates a [`WordRef`] for an immediate scalar value (valid for any heap borrow).
+    pub fn from_scalar(_heap: &'a RtHeap, word: Word) -> Result<Self, RtError> {
+        if !matches!(
+            word.tag(),
+            tag::UNIT | tag::BOOL | tag::INT | tag::F64 | tag::ATOM
+        ) {
+            return Err(RtError::RefCount {
+                reason: "cannot wrap raw heap pointer or unknown tag as scalar WordRef",
+            });
+        }
+        Ok(Self {
+            word,
+            heap_id: 0,
+            _heap: PhantomData,
+        })
+    }
+
+    /// Constructs an immediate bare atom [`WordRef`].
+    #[must_use]
+    pub const fn atom(_heap: &'a RtHeap, id: u32) -> Self {
+        Self {
+            word: Word::atom(id),
+            heap_id: 0,
+            _heap: PhantomData,
+        }
+    }
+
+    pub(crate) const fn from_heap_child(heap_id: u64, word: Word) -> Self {
+        let id = if word.is_heap_ptr() { heap_id } else { 0 };
+        Self {
+            word,
+            heap_id: id,
+            _heap: PhantomData,
+        }
+    }
+
+    /// Returns the underlying raw [`Word`] value (safe: no pointer dereference).
+    #[must_use]
+    pub const fn as_word(self) -> Word {
+        self.word
+    }
+
+    /// Returns the discriminant tag of this value.
+    #[must_use]
+    pub const fn tag(self) -> u64 {
+        self.word.tag()
+    }
+
+    /// Returns the raw payload bits of this value.
+    #[must_use]
+    pub const fn payload_bits(self) -> u64 {
+        self.word.payload_bits()
+    }
+
+    /// Returns `true` if this value is `()`.
+    #[must_use]
+    pub const fn is_unit(self) -> bool {
+        self.word.is_unit()
+    }
+
+    /// Returns `true` if this value is a boolean.
+    #[must_use]
+    pub const fn is_bool(self) -> bool {
+        self.word.is_bool()
+    }
+
+    /// Returns `true` if this value is an inline `i64`.
+    #[must_use]
+    pub const fn is_int(self) -> bool {
+        self.word.is_int()
+    }
+
+    /// Returns `true` if this value is an inline `f64`.
+    #[must_use]
+    pub const fn is_f64(self) -> bool {
+        self.word.is_f64()
+    }
+
+    /// Returns `true` if this value is a bare atom.
+    #[must_use]
+    pub const fn is_atom(self) -> bool {
+        self.word.is_atom()
+    }
+
+    /// Returns `true` if this value references an RC-managed heap object.
+    #[must_use]
+    pub const fn is_heap_ptr(self) -> bool {
+        self.word.is_heap_ptr()
+    }
+
+    /// Extracts an inline `i64` if tagged [`crate::tag::INT`].
+    #[must_use]
+    pub const fn as_int(self) -> Option<i64> {
+        self.word.as_int()
+    }
+
+    /// Extracts a `bool` if tagged [`crate::tag::BOOL`].
+    #[must_use]
+    pub const fn as_bool(self) -> Option<bool> {
+        self.word.as_bool()
+    }
+
+    /// Extracts an `f64` if tagged [`crate::tag::F64`].
+    #[must_use]
+    pub fn as_f64(self) -> Option<f64> {
+        self.word.as_f64()
+    }
+
+    /// Extracts a bare atom ID if tagged [`crate::tag::ATOM`].
+    #[must_use]
+    pub const fn as_atom(self) -> Option<u32> {
+        self.word.as_atom()
+    }
+}
+
+impl RtHeap {
+    /// Reads the [`RcHeader`] of a live value referenced by `word`.
+    pub fn inspect_header<'a>(&'a self, word: WordRef<'a>) -> Result<&'a RcHeader, RtError> {
+        let w = self.check_ref(word)?;
+        self.header_inner(w)
+    }
+
+    /// Returns the [`ObjTag`] of a live heap object referenced by `word`.
+    pub fn inspect_obj_tag<'a>(&'a self, word: WordRef<'a>) -> Result<ObjTag, RtError> {
+        Ok(self.inspect_header(word)?.tag)
+    }
+
+    /// Materializes a rope string referenced by `word` into a Rust `String`.
+    pub fn inspect_rope_to_string<'a>(&'a self, word: WordRef<'a>) -> Result<String, RtError> {
+        let w = self.check_ref(word)?;
+        self.rope_to_string_inner(w)
+    }
+
+    /// Returns borrowed element references of a `Tuple` referenced by `word`.
+    pub fn inspect_tuple_items<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<WordRef<'a>>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .tuple_items_inner(w)?
+            .iter()
+            .map(|&item| WordRef::from_heap_child(hid, item))
+            .collect())
+    }
+
+    /// Returns borrowed element references of a flat `Array` referenced by `word`.
+    pub fn inspect_array_items<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<WordRef<'a>>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .array_items_inner(w)?
+            .iter()
+            .map(|&item| WordRef::from_heap_child(hid, item))
+            .collect())
+    }
+
+    /// Returns borrowed element references of a persistent `PVec` referenced by `word`.
+    pub fn inspect_pvec_items<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<WordRef<'a>>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .pvec_to_vec_inner(w)?
+            .into_iter()
+            .map(|item| WordRef::from_heap_child(hid, item))
+            .collect())
+    }
+
+    /// Returns the borrowed byte slice view of a `BytesSlice` referenced by `word`.
+    pub fn inspect_bytes<'a>(&'a self, word: WordRef<'a>) -> Result<&'a [u8], RtError> {
+        let w = self.check_ref(word)?;
+        self.bytes_as_slice_inner(w)
+    }
+
+    /// Returns sorted `(field_id, value_ref)` pairs of a `Record` referenced by `word`.
+    pub fn inspect_record_fields<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<(u32, WordRef<'a>)>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .record_fields_inner(w)?
+            .iter()
+            .map(|f| (f.key, WordRef::from_heap_child(hid, f.value)))
+            .collect())
+    }
+
+    /// Returns sorted `(key_ref, val_ref)` entries of a `PMap` referenced by `word`.
+    pub fn inspect_pmap_entries<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<(WordRef<'a>, WordRef<'a>)>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .pmap_entries_inner(w)?
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    WordRef::from_heap_child(hid, k),
+                    WordRef::from_heap_child(hid, v),
+                )
+            })
+            .collect())
+    }
+
+    /// Returns sorted element references of a `PSet` referenced by `word`.
+    pub fn inspect_pset_items<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<WordRef<'a>>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .pset_to_vec_inner(w)?
+            .into_iter()
+            .map(|item| WordRef::from_heap_child(hid, item))
+            .collect())
+    }
+
+    /// Extracts `(atom_id, payload_ref)` from an `AtomPayload` referenced by `word`.
+    pub fn inspect_atom_payload<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<(u32, WordRef<'a>), RtError> {
+        let w = self.check_ref(word)?;
+        let (id, pay) = self.atom_payload_parts_inner(w)?;
+        Ok((id, WordRef::from_heap_child(self.heap_id(), pay)))
+    }
+
+    /// Extracts `(sign, limbs)` from a boxed `BigInt` referenced by `word`.
+    pub fn inspect_bigint<'a>(&'a self, word: WordRef<'a>) -> Result<(i8, &'a [u64]), RtError> {
+        let w = self.check_ref(word)?;
+        self.bigint_parts_inner(w)
+    }
+
+    /// Reads the [`RangeBody`] descriptor of a `Range` referenced by `word`.
+    pub fn inspect_range<'a>(&'a self, word: WordRef<'a>) -> Result<RangeBody, RtError> {
+        let w = self.check_ref(word)?;
+        self.range_body_inner(w)
+    }
+
+    /// Compares two live values under Zed's canonical total key ordering.
+    pub fn inspect_cmp_words<'a>(
+        &'a self,
+        a: WordRef<'a>,
+        b: WordRef<'a>,
+    ) -> Result<Ordering, RtError> {
+        let wa = self.check_ref(a)?;
+        let wb = self.check_ref(b)?;
+        self.cmp_words_inner(wa, wb)
+    }
+
+    /// Returns `true` iff two live values are canonically key-equivalent.
+    pub fn inspect_words_eq<'a>(&'a self, a: WordRef<'a>, b: WordRef<'a>) -> Result<bool, RtError> {
+        let wa = self.check_ref(a)?;
+        let wb = self.check_ref(b)?;
+        self.words_eq_inner(wa, wb)
+    }
+}

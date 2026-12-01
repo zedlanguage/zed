@@ -82,11 +82,11 @@ f(\
         let (w, exact) =
             kernel_to_word_typed(&mut rt, &seq, param_ty(&unit, pname), arena).unwrap();
         assert_eq!(exact, exp_exact, "seq {pname}");
-        rt.heap.dec_rc(w).unwrap();
+        rt.heap.release(w).unwrap();
     }
     let (w, exact) = kernel_to_word_typed(&mut rt, &seq, None, arena).unwrap();
     assert!(!exact);
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
 
     let mut fam = BTreeMap::new();
     fam.insert(Value::Int(Int::from(1)), Value::Int(Int::from(1)));
@@ -102,11 +102,11 @@ f(\
         let (w, exact) =
             kernel_to_word_typed(&mut rt, &fam_v, param_ty(&unit, pname), arena).unwrap();
         assert_eq!(exact, exp_exact, "fam {pname}");
-        rt.heap.dec_rc(w).unwrap();
+        rt.heap.release(w).unwrap();
     }
     let (w, exact) = kernel_to_word_typed(&mut rt, &fam_v, None, arena).unwrap();
     assert!(!exact);
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
 
     let sym_a = unit.interner.get("a").unwrap();
     let mut rec = BTreeMap::new();
@@ -114,7 +114,7 @@ f(\
     let rec_v = Value::Record(rec);
     for pname in ["u_rec_same", "u_rec_diff", "u_atom_other"] {
         let (w, _) = kernel_to_word_typed(&mut rt, &rec_v, param_ty(&unit, pname), arena).unwrap();
-        rt.heap.dec_rc(w).unwrap();
+        rt.heap.release(w).unwrap();
     }
 
     let sym_tag = unit.interner.get("tag").unwrap();
@@ -125,7 +125,7 @@ f(\
     };
     let (w, _) =
         kernel_to_word_typed(&mut rt, &bare, param_ty(&unit, "u_atom_same"), arena).unwrap();
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
     let single_arr = Value::Atom {
         name: sym_tag,
         payload: vec![seq.clone()],
@@ -133,7 +133,7 @@ f(\
     let (w, ex) =
         kernel_to_word_typed(&mut rt, &single_arr, param_ty(&unit, "u_atom_same"), arena).unwrap();
     assert!(ex);
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
     let single_int = Value::Atom {
         name: sym_tag,
         payload: vec![Value::Int(Int::from(3))],
@@ -141,7 +141,7 @@ f(\
     for pname in ["u_atom_diff", "u_atom_other"] {
         let (w, _) =
             kernel_to_word_typed(&mut rt, &single_int, param_ty(&unit, pname), arena).unwrap();
-        rt.heap.dec_rc(w).unwrap();
+        rt.heap.release(w).unwrap();
     }
     let multi = Value::Atom {
         name: sym_pair,
@@ -149,9 +149,9 @@ f(\
     };
     let (w, _) =
         kernel_to_word_typed(&mut rt, &multi, param_ty(&unit, "u_atom_multi"), arena).unwrap();
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
     let (w, _) = kernel_to_word_typed(&mut rt, &multi, None, arena).unwrap();
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
 
     // Error cleanup paths (release_words / release_pairs on unencodable closure value).
     let bad = bad_closure_val();
@@ -213,7 +213,7 @@ f(\
         arena,
     )
     .unwrap();
-    rt.heap.dec_rc(w).unwrap();
+    rt.heap.release(w).unwrap();
     let bad_atom = Value::Atom {
         name: sym_tag,
         payload: vec![Value::Int(Int::from(1)), bad],
@@ -467,4 +467,84 @@ fn link_map_oracle_size_elf_fs_and_pipeline_edges() {
 
     let _ = SymId(0);
     let _ = FuncId(0);
+}
+
+#[test]
+fn value_codec_owned_helpers_cross_heap_surface_and_temp_dir_sanitization() {
+    let mut rt_a = RtContext::default();
+    let mut rt_b = RtContext::default();
+    let sa = rt_a.heap.alloc_rope_str_owned("hello").unwrap();
+    let sb = rt_b.heap.alloc_rope_str_owned("foreign").unwrap();
+
+    // Cross-heap `WordRef` and `OwnedWord` fall back cleanly to `"<invalid-heap-word>"`.
+    let rb = sb.as_ref(&rt_b.heap).unwrap();
+    assert_eq!(
+        crate::value_codec::format_word_canonical(&rt_a, rb),
+        "<invalid-heap-word>"
+    );
+    assert_eq!(
+        crate::value_codec::format_owned_canonical(&rt_a, &sb),
+        "<invalid-heap-word>"
+    );
+    assert_eq!(
+        crate::value_codec::format_owned_canonical(&rt_a, &sa),
+        "str:\"hello\""
+    );
+
+    // `surface_eq_and_format_owned` covers matching, non-matching, and cross-heap lhs/rhs.
+    let interner = zed_intern::Interner::new();
+    let i1 = zed_rt::OwnedWord::int(1);
+    let (ok, a_s, e_s) =
+        crate::value_codec::surface_eq_and_format_owned(&rt_a, &sa, &sa, &interner);
+    assert!(ok && a_s == "\"hello\"" && e_s == "\"hello\"");
+    assert!(!crate::value_codec::surface_eq_and_format_owned(&rt_a, &sb, &sa, &interner).0);
+    assert!(!crate::value_codec::surface_eq_and_format_owned(&rt_a, &sa, &sb, &interner).0);
+
+    // Unresolved record field name falls back to `f<id>` in surface formatting.
+    let rec = rt_a.heap.alloc_record_owned(&[(999_999, &i1)]).unwrap();
+    assert_eq!(
+        crate::value_codec::format_word_surface(&rt_a, rec.as_ref(&rt_a.heap).unwrap(), &interner),
+        "{ f999999: 1 }"
+    );
+
+    // `TempDirGuard` tag sanitization for punctuation and empty tags, plus standalone `run_tests_file`.
+    let g1 = TempDirGuard::new("a/b").unwrap();
+    assert!(g1.safe_tag.contains('_'));
+    let g2 = TempDirGuard::new("").unwrap();
+    assert_eq!(g2.safe_tag, "unit");
+    let solo = g2.dir.join("solo.zed");
+    fs::write(&solo, "inc(x: int) -> int = x + 1\ntest { 1 -> 2 }\n").unwrap();
+    let rep = crate::run_tests_file(&solo, &crate::RunConfig::default()).unwrap();
+    assert_eq!((rep.passed, rep.failed), (1, 0));
+    assert!(
+        crate::run_tests_file(&g2.dir.join("missing.zed"), &crate::RunConfig::default()).is_err()
+    );
+    let no_nl = crate::run_tests_source(
+        "no_nl.zed",
+        "id(x: int) -> int = x\ntest { 1 -> 1 }",
+        &crate::RunConfig::default(),
+    )
+    .unwrap();
+    assert_eq!((no_nl.passed, no_nl.failed), (1, 0));
+    assert!(
+        crate::run_tests_source(
+            "bad_test.zed",
+            "id(x: int) -> int = x\ntest { \"a\" -> 1 }\n",
+            &crate::RunConfig::default(),
+        )
+        .is_err()
+    );
+    let ws_dir = g2.dir.join("ws_empty_tests");
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::write(ws_dir.join("zed.manifest"), "version = \"0.1.0\";\n").unwrap();
+    let ws_main = ws_dir.join("src/main.zed");
+    fs::write(&ws_main, "main() -> int = 1;\n").unwrap();
+    let ws_rep = crate::run_tests_file(&ws_main, &crate::RunConfig::default()).unwrap();
+    assert_eq!((ws_rep.passed, ws_rep.failed), (0, 0));
+
+    rt_a.heap.release(rec).unwrap();
+    rt_a.heap.release(sa).unwrap();
+    rt_b.heap.release(sb).unwrap();
+    assert_eq!(rt_a.heap.live_objects(), 0);
+    assert_eq!(rt_b.heap.live_objects(), 0);
 }

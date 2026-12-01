@@ -172,80 +172,84 @@ fn assert_scaling(rep: &ScalingReport, expected_bytes: BytesExpectation) {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
-    let compile_report = check_scaling_allocating(
-        "zed_codegen_jit_compile",
-        32,
-        3,
-        |n| try_build_multi_func_module(n).expect("build multi-func module"),
-        |(m, rc)| {
-            let compiled = JitModule::compile(
-                m,
-                rc,
-                JitConfig {
-                    opt_level: OptLevel::Fast,
-                    enable_proof_opts: true,
-                    atoms: AtomTable::default(),
-                },
-            )
-            .expect("JIT compile must succeed");
-            compiled.opt_stats().unboxed_scalars
-        },
-    )?;
-    assert_scaling(&compile_report, BytesExpectation::MustAllocate);
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let compile_report = check_scaling_allocating(
+            "zed_codegen_jit_compile",
+            32,
+            3,
+            |n| try_build_multi_func_module(n).expect("build multi-func module"),
+            |(m, rc)| {
+                let compiled = JitModule::compile(
+                    m,
+                    rc,
+                    JitConfig {
+                        opt_level: OptLevel::Fast,
+                        enable_proof_opts: true,
+                        atoms: AtomTable::default(),
+                    },
+                )
+                .expect("JIT compile must succeed");
+                compiled.opt_stats().unboxed_scalars
+            },
+        )?;
+        assert_scaling(&compile_report, BytesExpectation::MustAllocate);
 
-    let (lm, lrc) = try_build_theta_loop_module()?;
-    let loop_jit = JitModule::compile(
-        &lm,
-        &lrc,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: AtomTable::default(),
-        },
-    )?;
-    let fid = lm.entry.ok_or("missing loop entry")?;
-    let exec_report = check_scaling_fresh(
-        "zed_codegen_jit_exec_theta",
-        20_000,
-        5,
-        |n| (n as i64, RtContext::default()),
-        |(n, mut rt)| {
-            let w = loop_jit
-                .call_func(fid, &mut rt, &[Word::int(n)])
-                .expect("theta loop call must succeed");
-            let expected = n * (n + 1) / 2;
-            assert_eq!(w, Word::int(expected));
-            w
-        },
-    )?;
-    assert_scaling(&exec_report, BytesExpectation::ExpectZero);
+        let (lm, lrc) = try_build_theta_loop_module()?;
+        let loop_jit = JitModule::compile(
+            &lm,
+            &lrc,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: AtomTable::default(),
+            },
+        )?;
+        let fid = lm.entry.ok_or("missing loop entry")?;
+        let exec_report = check_scaling_fresh(
+            "zed_codegen_jit_exec_theta",
+            20_000,
+            5,
+            |n| (n as i64, RtContext::default()),
+            |(n, mut rt)| {
+                let w = loop_jit
+                    .call_func(fid, &mut rt, &[Word::int(n)])
+                    .expect("theta loop call must succeed");
+                let expected = n * (n + 1) / 2;
+                assert_eq!(w, Word::int(expected));
+                w
+            },
+        )?;
+        assert_scaling(&exec_report, BytesExpectation::ExpectZero);
 
-    let aot_report = check_scaling_allocating(
-        "zed_codegen_aot_emit_object",
-        32,
-        3,
-        |n| try_build_multi_func_aot_input(n).expect("build AOT input"),
-        |(m, rc, sm, interner)| {
-            let emitted = emit_module_object(
-                m,
-                rc,
-                Some(sm),
-                Some(interner),
-                &AotConfig {
-                    opt_level: OptLevel::Fast,
-                    enable_proof_opts: true,
-                    emit_dwarf: true,
-                    emit_main: true,
-                    ..AotConfig::default()
-                },
-            )
-            .expect("AOT object emission must succeed");
-            (emitted.bytes.len(), emitted.debug_summary.line_rows)
-        },
-    )?;
-    assert_scaling(&aot_report, BytesExpectation::MustAllocate);
-    Ok(())
+        let aot_report = check_scaling_allocating(
+            "zed_codegen_aot_emit_object",
+            32,
+            3,
+            |n| try_build_multi_func_aot_input(n).expect("build AOT input"),
+            |(m, rc, sm, interner)| {
+                let emitted = emit_module_object(
+                    m,
+                    rc,
+                    Some(sm),
+                    Some(interner),
+                    &AotConfig {
+                        opt_level: OptLevel::Fast,
+                        enable_proof_opts: true,
+                        emit_dwarf: true,
+                        emit_main: true,
+                        ..AotConfig::default()
+                    },
+                )
+                .expect("AOT object emission must succeed");
+                (emitted.bytes.len(), emitted.debug_summary.line_rows)
+            },
+        )?;
+        assert_scaling(&aot_report, BytesExpectation::MustAllocate);
+        Ok(())
+    }
 }
 
 fn try_build_multi_func_aot_input(

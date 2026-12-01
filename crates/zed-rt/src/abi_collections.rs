@@ -49,7 +49,7 @@ pub unsafe extern "C" fn zed_rt_pvec_new(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_pvec(items) {
+    match c.heap.alloc_pvec_inner(items) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -67,7 +67,7 @@ pub unsafe extern "C" fn zed_rt_pvec_len(ctx: *const RtContext, vec: Word) -> i6
         return -1;
     };
     c.heap
-        .pvec_len(vec)
+        .pvec_len_inner(vec)
         .ok()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn zed_rt_pvec_get(ctx: *const RtContext, vec: Word, idx: 
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pvec_get(vec, idx) {
+    match c.heap.pvec_get_inner(vec, idx) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn zed_rt_pvec_set(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pvec_set(old, idx, val) {
+    match c.heap.pvec_set_inner(old, idx, val) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn zed_rt_pvec_push(ctx: *mut RtContext, old: Word, val: W
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pvec_push(old, val) {
+    match c.heap.pvec_push_inner(old, val) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -166,7 +166,7 @@ pub unsafe extern "C" fn zed_rt_pvec_slice(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pvec_slice(vec, start, end) {
+    match c.heap.pvec_slice_inner(vec, start, end) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn zed_rt_bytes_len(ctx: *const RtContext, word: Word) -> 
         return -1;
     };
     c.heap
-        .bytes_len(word)
+        .bytes_len_inner(word)
         .ok()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
@@ -220,7 +220,7 @@ pub unsafe extern "C" fn zed_rt_bytes_get(ctx: *const RtContext, word: Word, idx
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return -1;
     };
-    c.heap.bytes_get(word, idx).map_or(-1, i32::from)
+    c.heap.bytes_get_inner(word, idx).map_or(-1, i32::from)
 }
 
 /// Creates an `O(1)` zero-copy sub-slice `word[start..end]` sharing `word`'s buffer.
@@ -239,7 +239,7 @@ pub unsafe extern "C" fn zed_rt_bytes_slice(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.bytes_slice(word, start, end) {
+    match c.heap.bytes_slice_inner(word, start, end) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -256,7 +256,7 @@ pub unsafe extern "C" fn zed_rt_bytes_concat(ctx: *mut RtContext, a: Word, b: Wo
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.bytes_concat(a, b) {
+    match c.heap.bytes_concat_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn zed_rt_bytes_cmp(ctx: *const RtContext, a: Word, b: Wor
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return i32::MIN;
     };
-    c.heap.bytes_cmp(a, b).map_or(i32::MIN, ord_to_i32)
+    c.heap.bytes_cmp_inner(a, b).map_or(i32::MIN, ord_to_i32)
 }
 
 /// Allocates a finite range (`start..<end` when `inclusive == 0`, else `start..=end`).
@@ -331,7 +331,7 @@ pub unsafe extern "C" fn zed_rt_range_len(ctx: *const RtContext, word: Word) -> 
         return -1;
     };
     c.heap
-        .range_len(word)
+        .range_len_inner(word)
         .ok()
         .flatten()
         .and_then(|n| i64::try_from(n).ok())
@@ -353,7 +353,7 @@ pub unsafe extern "C" fn zed_rt_range_len_word(ctx: *mut RtContext, word: Word) 
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.range_len(word) {
+    match c.heap.range_len_inner(word) {
         Ok(Some(n)) => match i64::try_from(n) {
             Ok(i) => Word::int(i),
             Err(_) => {
@@ -381,7 +381,7 @@ pub unsafe extern "C" fn zed_rt_range_get(ctx: *const RtContext, word: Word, idx
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.range_get(word, idx) {
+    match c.heap.range_get_inner(word, idx) {
         Ok(v) => Word::int(v),
         Err(ref err) => error_atom(err),
     }
@@ -402,7 +402,9 @@ pub unsafe extern "C" fn zed_rt_range_contains(
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return -1;
     };
-    c.heap.range_contains(word, value).map_or(-1, i32::from)
+    c.heap
+        .range_contains_inner(word, value)
+        .map_or(-1, i32::from)
 }
 
 /// Slices a `Range` over `[sub_start..sub_end]` when `has_end != 0` (or suffix if `0`).
@@ -423,7 +425,7 @@ pub unsafe extern "C" fn zed_rt_range_slice(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     let end_opt = (has_end != 0).then_some(sub_end);
-    match c.heap.range_slice(word, sub_start, end_opt) {
+    match c.heap.range_slice_inner(word, sub_start, end_opt) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -441,5 +443,5 @@ pub unsafe extern "C" fn zed_rt_word_cmp(ctx: *const RtContext, a: Word, b: Word
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return i32::MIN;
     };
-    c.heap.cmp_words(a, b).map_or(i32::MIN, ord_to_i32)
+    c.heap.cmp_words_inner(a, b).map_or(i32::MIN, ord_to_i32)
 }

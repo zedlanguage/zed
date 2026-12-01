@@ -211,8 +211,8 @@ fn s5_08_budget_enforcement_and_s5_18_stdin_utf8_advance() -> TestRes {
             zed_rt_record_new(&mut ctx, fields.as_ptr(), fields.len()),
             Word::atom(builtin_atom::ALLOC_FAILED)
         );
+        ctx.heap.dec_rc(path_w)?;
     }
-    ctx.heap.dec_rc(path_w)?;
     assert_eq!(ctx.heap.live_objects(), 0);
 
     let mut cur = Cursor::new(b"01234567890123456789\n".as_slice());
@@ -308,9 +308,11 @@ fn s5_08_budget_enforcement_and_s5_18_stdin_utf8_advance() -> TestRes {
         reason = "testing C-ABI budgeted_rope_string OOM rejection on stdout_write"
     )]
     // SAFETY: `&mut ctx3` is exclusively owned and `msg` is a live rope from `ctx3.heap`.
-    let out_res = unsafe { zed_rt_port_stdout_write(&mut ctx3, msg) };
-    assert_eq!(out_res, Word::atom(builtin_atom::ALLOC_FAILED));
-    ctx3.heap.dec_rc(msg)?;
+    unsafe {
+        let out_res = zed_rt_port_stdout_write(&mut ctx3, msg);
+        assert_eq!(out_res, Word::atom(builtin_atom::ALLOC_FAILED));
+        ctx3.heap.dec_rc(msg)?;
+    }
     assert_eq!(ctx3.heap.live_objects(), 0);
     Ok(())
 }

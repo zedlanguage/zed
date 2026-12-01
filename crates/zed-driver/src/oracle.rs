@@ -27,7 +27,7 @@ use crate::pipeline::{
 };
 #[cfg(test)]
 use crate::value_codec::kernel_to_word;
-use crate::value_codec::{format_word_canonical, values_bit_identical};
+use crate::value_codec::{format_owned_canonical, values_bit_identical};
 use crate::value_codec_typed::kernel_to_word_typed;
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
@@ -265,8 +265,8 @@ fn format_kernel_canonical(
 ) -> Result<String, DriverError> {
     let mut k_rt = RtContext::new(stack_limit);
     let k_word = kernel_to_word(&mut k_rt, k_val)?;
-    let k_canon = format_word_canonical(&k_rt, k_word);
-    k_rt.heap.dec_rc(k_word).map_err(rt_err)?;
+    let k_canon = format_owned_canonical(&k_rt, &k_word);
+    k_rt.heap.release(k_word).map_err(rt_err)?;
     let _ = check_zero_leaks(&k_rt)?;
     Ok(k_canon)
 }
@@ -279,8 +279,8 @@ fn format_kernel_canonical_typed(
 ) -> Result<(String, bool), DriverError> {
     let mut k_rt = RtContext::new(stack_limit);
     let (k_word, exact) = kernel_to_word_typed(&mut k_rt, k_val, ret_ty, type_arena)?;
-    let k_canon = format_word_canonical(&k_rt, k_word);
-    k_rt.heap.dec_rc(k_word).map_err(rt_err)?;
+    let k_canon = format_owned_canonical(&k_rt, &k_word);
+    k_rt.heap.release(k_word).map_err(rt_err)?;
     let _ = check_zero_leaks(&k_rt)?;
     Ok((k_canon, exact))
 }

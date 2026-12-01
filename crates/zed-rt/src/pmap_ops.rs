@@ -68,7 +68,7 @@ impl RtHeap {
             let ord = if let (Some(kx), Some(ky)) = (pivot.as_int(), b.key.as_int()) {
                 kx.cmp(&ky)
             } else {
-                self.cmp_words(pivot, b.key)?
+                self.cmp_words_inner(pivot, b.key)?
             };
             match ord {
                 Ordering::Equal => {
@@ -213,17 +213,17 @@ impl RtHeap {
     }
 
     /// Computes canonical union of two maps (`b` wins on duplicate keys) in `O(m log(n/m + 1))`.
-    pub fn pmap_union(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn pmap_union_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PMap, CombineOp::Union, a, b)
     }
 
     /// Computes canonical intersection of two maps (`a`'s value kept) in `O(m log(n/m + 1))`.
-    pub fn pmap_intersect(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn pmap_intersect_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PMap, CombineOp::Intersect, a, b)
     }
 
     /// Computes canonical difference `a \ b` of two maps in `O(m log(n/m + 1))`.
-    pub fn pmap_diff(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn pmap_diff_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PMap, CombineOp::Diff, a, b)
     }
 

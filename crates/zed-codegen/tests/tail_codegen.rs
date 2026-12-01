@@ -121,44 +121,48 @@ fn assert_no_self_clif_call(clif: &str, func_idx: u32, want_tail_calls: usize) {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn self_tail_call_clif_zero_recursive_calls_and_100k_jit_aot_under_limit_32() -> TestRes {
-    let src = r#"
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let src = r#"
 sum_tail(n: int, acc: int) -> int = if n <= 0 { acc } else { sum_tail(n - 1, acc + n) };
 sum_nontail(n: int) -> int = if n <= 0 { 0 } else { n + sum_nontail(n - 1) };
 main() -> int = sum_tail(100000, 0);
 "#;
-    let (mut interner, atoms, module, rc) = compile_zed_src(src)?;
-    let clif = dump_module_clif(&module, &rc, atoms, OptLevel::Speed, true)?;
-    assert_no_self_clif_call(&clif, 0, 1);
+        let (mut interner, atoms, module, rc) = compile_zed_src(src)?;
+        let clif = dump_module_clif(&module, &rc, atoms, OptLevel::Speed, true)?;
+        assert_no_self_clif_call(&clif, 0, 1);
 
-    for (opt_level, enable_proof_opts) in [(OptLevel::Fast, false), (OptLevel::Speed, true)] {
-        let jit = JitModule::compile(
-            &module,
-            &rc,
-            JitConfig {
-                opt_level,
-                enable_proof_opts,
-                atoms,
-            },
-        )?;
-        assert_eq!(jit.opt_stats().tail_calls_lowered, 1);
-        let mut rt = RtContext::new(32);
-        let res = jit.call_entry(&mut rt)?;
-        assert_eq!(res, Word::int(5_000_050_000));
-        rt.heap.dec_rc(res)?;
+        for (opt_level, enable_proof_opts) in [(OptLevel::Fast, false), (OptLevel::Speed, true)] {
+            let jit = JitModule::compile(
+                &module,
+                &rc,
+                JitConfig {
+                    opt_level,
+                    enable_proof_opts,
+                    atoms,
+                },
+            )?;
+            assert_eq!(jit.opt_stats().tail_calls_lowered, 1);
+            let mut rt = RtContext::new(32);
+            let res = jit.call_entry(&mut rt)?;
+            assert_eq!(res, Word::int(5_000_050_000));
+            rt.heap.dec_rc(res)?;
 
-        let nt_sym = interner.intern("sum_nontail");
-        let ovf = jit.call_by_name(nt_sym, &mut rt, &[Word::int(200)])?;
-        assert_eq!(ovf, Word::atom(atoms.stack_overflow));
-        rt.heap.dec_rc(ovf)?;
-        assert_eq!(rt.heap.live_objects(), 0);
+            let nt_sym = interner.intern("sum_nontail");
+            let ovf = jit.call_by_name(nt_sym, &mut rt, &[Word::int(200)])?;
+            assert_eq!(ovf, Word::atom(atoms.stack_overflow));
+            rt.heap.dec_rc(ovf)?;
+            assert_eq!(rt.heap.live_objects(), 0);
+        }
+
+        let (aot_out, size, aot_stats) = run_aot_under_limit("sum_100k", &module, &rc, atoms, 32)?;
+        assert_eq!(aot_out, "int:5000050000");
+        assert!(size < 1_000_000);
+        assert_eq!(aot_stats.tail_calls_lowered, 1);
+        Ok(())
     }
-
-    let (aot_out, size, aot_stats) = run_aot_under_limit("sum_100k", &module, &rc, atoms, 32)?;
-    assert_eq!(aot_out, "int:5000050000");
-    assert!(size < 1_000_000);
-    assert_eq!(aot_stats.tail_calls_lowered, 1);
-    Ok(())
 }
 
 #[test]
@@ -243,16 +247,23 @@ main() -> (int, int, int, int) = {
     assert_eq!(jit.opt_stats().tail_calls_lowered, 9);
     let mut rt = RtContext::new(32);
     let res = jit.call_entry(&mut rt)?;
-    assert_eq!(rt.heap.tuple_get(res, 0)?, Word::int(250_002));
-    assert_eq!(rt.heap.tuple_get(res, 1)?, Word::int(275_000));
-    assert_eq!(rt.heap.tuple_get(res, 2)?, Word::int(42));
-    assert_eq!(rt.heap.tuple_get(res, 3)?, Word::int(1));
-    rt.heap.dec_rc(res)?;
+    #[expect(
+        unsafe_code,
+        reason = "test inspects raw Words returned by JIT on live heap"
+    )]
+    // SAFETY: `res` and `ovf` belong to `rt.heap` and are released once.
+    unsafe {
+        assert_eq!(rt.heap.tuple_get(res, 0)?, Word::int(250_002));
+        assert_eq!(rt.heap.tuple_get(res, 1)?, Word::int(275_000));
+        assert_eq!(rt.heap.tuple_get(res, 2)?, Word::int(42));
+        assert_eq!(rt.heap.tuple_get(res, 3)?, Word::int(1));
+        rt.heap.dec_rc(res)?;
 
-    let eb_sym = interner.intern("else_body_rec");
-    let ovf = jit.call_by_name(eb_sym, &mut rt, &[Word::int(80)])?;
-    assert_eq!(ovf, Word::atom(atoms.stack_overflow));
-    rt.heap.dec_rc(ovf)?;
+        let eb_sym = interner.intern("else_body_rec");
+        let ovf = jit.call_by_name(eb_sym, &mut rt, &[Word::int(80)])?;
+        assert_eq!(ovf, Word::atom(atoms.stack_overflow));
+        rt.heap.dec_rc(ovf)?;
+    }
     assert_eq!(rt.heap.live_objects(), 0);
 
     let (aot_out, size, _) = run_aot_under_limit("match_else_100k", &module, &rc, atoms, 32)?;
@@ -293,7 +304,11 @@ main() -> ((int, Utf8String), (int, Utf8String)) =
     assert!(jit_z.opt_stats().contified_lambdas >= 1);
     let mut rt_z = RtContext::new(32);
     let out_z = jit_z.call_entry(&mut rt_z)?;
-    rt_z.heap.dec_rc(out_z)?;
+    #[expect(unsafe_code, reason = "test releases raw Word returned by call_entry")]
+    // SAFETY: `out_z` was returned owned in `rt_z.heap`.
+    unsafe {
+        rt_z.heap.dec_rc(out_z)?;
+    }
     assert_eq!(rt_z.heap.live_objects(), 0);
     let (aot_z, size_z, aot_z_stats) =
         run_aot_under_limit("contify_join", &mod_z, &rc_z, atoms_z, 32)?;
@@ -439,14 +454,18 @@ main() -> ((int, Utf8String), (int, Utf8String)) =
     assert_eq!(jit_rec.opt_stats().contified_lambdas, 1);
     let mut rt = RtContext::new(32);
     let s = rt.heap.alloc_rope_str("zed!")?;
-    let res = jit_rec.call_func(fid, &mut rt, &[Word::int(100_000), s])?;
-    assert_eq!(res, Word::int(5_000_050_004));
-    assert_eq!(
-        jit_rec.call_func(f_sb, &mut rt, &[Word::int(10), Word::int(3)])?,
-        Word::int(7)
-    );
-    rt.heap.dec_rc(res)?;
-    rt.heap.dec_rc(s)?;
+    #[expect(unsafe_code, reason = "test calls unsafe raw-Word JIT and dec_rc APIs")]
+    // SAFETY: `s` and `res` are live words owned by `rt.heap`.
+    unsafe {
+        let res = jit_rec.call_func(fid, &mut rt, &[Word::int(100_000), s])?;
+        assert_eq!(res, Word::int(5_000_050_004));
+        assert_eq!(
+            jit_rec.call_func(f_sb, &mut rt, &[Word::int(10), Word::int(3)])?,
+            Word::int(7)
+        );
+        rt.heap.dec_rc(res)?;
+        rt.heap.dec_rc(s)?;
+    }
     assert_eq!(rt.heap.live_objects(), 0);
 
     // Invalid RC plan on a contifiable module MUST still fail with InvalidRcPlan.

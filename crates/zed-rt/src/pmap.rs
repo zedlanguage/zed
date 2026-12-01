@@ -29,10 +29,10 @@ impl RtHeap {
 
     /// Allocates a canonical persistent map populated from `(key, val)` pairs
     /// (last value wins on duplicate keys).
-    pub fn alloc_pmap(&mut self, entries: &[(Word, Word)]) -> Result<Word, RtError> {
+    pub(crate) fn alloc_pmap_inner(&mut self, entries: &[(Word, Word)]) -> Result<Word, RtError> {
         let mut map = self.alloc_pmap_empty()?;
         for &(k, v) in entries {
-            match self.pmap_insert(map, k, v) {
+            match self.pmap_insert_inner(map, k, v) {
                 Ok(next) => map = next,
                 Err(err) => {
                     self.release_live(map);
@@ -73,7 +73,7 @@ impl RtHeap {
         expected: ObjTag,
     ) -> Result<(NonNull<RcHeader>, Word), RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != expected {
             return Err(RtError::TagMismatch {
                 expected,
@@ -167,20 +167,20 @@ impl RtHeap {
     }
 
     /// Returns the number of entries in `map` in `O(1)`.
-    pub fn pmap_len(&self, map: Word) -> Result<u64, RtError> {
+    pub(crate) fn pmap_len_inner(&self, map: Word) -> Result<u64, RtError> {
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         Ok(self.pmap_node_meta(root).0)
     }
 
     /// Looks up `key` in `map` in `O(log N)` time under canonical [`Self::cmp_words`].
-    pub fn pmap_get(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
+    pub(crate) fn pmap_get_inner(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         self.tree_find(root, key)
     }
 
     /// Returns `true` iff `map` contains `key` in `O(log N)`.
-    pub fn pmap_contains(&self, map: Word, key: Word) -> Result<bool, RtError> {
-        Ok(self.pmap_get(map, key)?.is_some())
+    pub(crate) fn pmap_contains_inner(&self, map: Word, key: Word) -> Result<bool, RtError> {
+        Ok(self.pmap_get_inner(map, key)?.is_some())
     }
 
     pub(crate) fn tree_find(&self, mut node: Word, key: Word) -> Result<Option<Word>, RtError> {
@@ -190,7 +190,7 @@ impl RtHeap {
             let ord = if let (Some(kx), Some(ky)) = (key.as_int(), b.key.as_int()) {
                 kx.cmp(&ky)
             } else {
-                self.cmp_words(key, b.key)?
+                self.cmp_words_inner(key, b.key)?
             };
             match ord {
                 Ordering::Equal => return Ok(Some(b.val)),
@@ -202,7 +202,7 @@ impl RtHeap {
     }
 
     /// Returns the `rank`-th `(key, val)` pair in canonical ascending key order in `O(log N)`.
-    pub fn pmap_kth(&self, map: Word, rank: u64) -> Result<(Word, Word), RtError> {
+    pub(crate) fn pmap_kth_inner(&self, map: Word, rank: u64) -> Result<(Word, Word), RtError> {
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         self.tree_kth(root, rank)
     }
@@ -234,7 +234,7 @@ impl RtHeap {
     }
 
     /// Collects all `(key, val)` entries of `map` in canonical ascending key order (`O(N)`).
-    pub fn pmap_entries(&self, map: Word) -> Result<Vec<(Word, Word)>, RtError> {
+    pub(crate) fn pmap_entries_inner(&self, map: Word) -> Result<Vec<(Word, Word)>, RtError> {
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         let total = usize::try_from(self.pmap_node_meta(root).0).unwrap_or(0);
         let mut out = Vec::with_capacity(total);
@@ -255,7 +255,12 @@ impl RtHeap {
     /// ancestors in place and allocates only the single new leaf node.
     ///
     /// Consumes one ownership reference to `old` on `Ok` and retains `key` and `val`.
-    pub fn pmap_insert(&mut self, old: Word, key: Word, val: Word) -> Result<Word, RtError> {
+    pub(crate) fn pmap_insert_inner(
+        &mut self,
+        old: Word,
+        key: Word,
+        val: Word,
+    ) -> Result<Word, RtError> {
         self.tree_wrapper_insert(old, ObjTag::PMap, key, val)
     }
 
@@ -269,7 +274,7 @@ impl RtHeap {
         let (wrapper_ptr, root) = self.tree_wrapper_root(old, tag)?;
         self.validate_orderable_key(key)?;
         if !val.is_scalar() {
-            self.header(val)?;
+            self.header_inner(val)?;
         }
         // Retain key & val before checking `is_unique_ptr` so self-insertion triggers copy.
         self.retain_live(key);
@@ -308,7 +313,7 @@ impl RtHeap {
             let ord = if let (Some(kx), Some(ky)) = (key.as_int(), b.key.as_int()) {
                 kx.cmp(&ky)
             } else {
-                self.cmp_words(key, b.key)?
+                self.cmp_words_inner(key, b.key)?
             };
             if ord == Ordering::Equal {
                 return Ok((depth, unique_prefix, Some(ptr)));

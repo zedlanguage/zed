@@ -69,7 +69,7 @@ impl RtHeap {
 
     fn bytes_slice_body(&self, word: Word) -> Result<(NonNull<RcHeader>, BytesSliceBody), RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::BytesSlice {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::BytesSlice,
@@ -99,19 +99,19 @@ impl RtHeap {
     }
 
     /// Returns the byte length of a [`ObjTag::BytesSlice`] in `O(1)`.
-    pub fn bytes_len(&self, word: Word) -> Result<usize, RtError> {
+    pub(crate) fn bytes_len_inner(&self, word: Word) -> Result<usize, RtError> {
         Ok(self.bytes_slice_body(word)?.1.len as usize)
     }
 
     /// Borrows the exact underlying byte slice `[offset..offset + len]` in `O(1)`.
-    pub fn bytes_as_slice(&self, word: Word) -> Result<&[u8], RtError> {
+    pub(crate) fn bytes_as_slice_inner(&self, word: Word) -> Result<&[u8], RtError> {
         let (ptr, _) = self.bytes_slice_body(word)?;
         Ok(self.bytes_slice_from_ptr(ptr))
     }
 
     /// Reads byte `idx` of a [`ObjTag::BytesSlice`] in `O(1)`.
-    pub fn bytes_get(&self, word: Word, idx: usize) -> Result<u8, RtError> {
-        let slice = self.bytes_as_slice(word)?;
+    pub(crate) fn bytes_get_inner(&self, word: Word, idx: usize) -> Result<u8, RtError> {
+        let slice = self.bytes_as_slice_inner(word)?;
         slice.get(idx).copied().ok_or(RtError::OutOfBounds {
             index: idx,
             len: slice.len(),
@@ -120,7 +120,12 @@ impl RtHeap {
 
     /// Creates a zero-copy sub-slice `word[start..end]` sharing `word`'s backing buffer
     /// in `O(1)` time (borrows `word`, returns an owned [`ObjTag::BytesSlice`]).
-    pub fn bytes_slice(&mut self, word: Word, start: usize, end: usize) -> Result<Word, RtError> {
+    pub(crate) fn bytes_slice_inner(
+        &mut self,
+        word: Word,
+        start: usize,
+        end: usize,
+    ) -> Result<Word, RtError> {
         let (_, body) = self.bytes_slice_body(word)?;
         let len = body.len as usize;
         if start > end || end > len {
@@ -151,7 +156,7 @@ impl RtHeap {
     /// descriptor in place with zero allocation when `old` is uniquely owned (`refcount == 1`).
     ///
     /// Consumes one ownership reference to `old` on `Ok`.
-    pub fn bytes_slice_or_reuse(
+    pub(crate) fn bytes_slice_or_reuse_inner(
         &mut self,
         old: Word,
         start: usize,
@@ -184,7 +189,7 @@ impl RtHeap {
             }
             return Ok(old);
         }
-        let sliced = self.bytes_slice(old, start, end)?;
+        let sliced = self.bytes_slice_inner(old, start, end)?;
         self.release_live(old);
         Ok(sliced)
     }
@@ -193,9 +198,9 @@ impl RtHeap {
     ///
     /// Returns a zero-copy retained handle in `O(1)` when either operand is empty,
     /// and allocates directly on [`RtHeap`] without an intermediate host `Vec`.
-    pub fn bytes_concat(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
-        let len_a = self.bytes_as_slice(a)?.len();
-        let len_b = self.bytes_as_slice(b)?.len();
+    pub(crate) fn bytes_concat_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+        let len_a = self.bytes_as_slice_inner(a)?.len();
+        let len_b = self.bytes_as_slice_inner(b)?.len();
         if len_a == 0 {
             self.retain_live(b);
             return Ok(b);
@@ -218,9 +223,9 @@ impl RtHeap {
             reserved: 0,
         })?;
         {
-            let sa = self.bytes_as_slice(a)?;
+            let sa = self.bytes_as_slice_inner(a)?;
             Self::write_bytes_at_offset(dst, 0, sa);
-            let sb = self.bytes_as_slice(b)?;
+            let sb = self.bytes_as_slice_inner(b)?;
             Self::write_bytes_at_offset(dst, len_a, sb);
         }
         let buf = Self::word_from_ptr(dst);
@@ -238,17 +243,19 @@ impl RtHeap {
     }
 
     /// Compares two [`ObjTag::BytesSlice`] values lexicographically by unsigned byte order.
-    pub fn bytes_cmp(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
-        Ok(self.bytes_as_slice(a)?.cmp(self.bytes_as_slice(b)?))
+    pub(crate) fn bytes_cmp_inner(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
+        Ok(self
+            .bytes_as_slice_inner(a)?
+            .cmp(self.bytes_as_slice_inner(b)?))
     }
 
     /// Returns `true` iff two [`ObjTag::BytesSlice`] values hold identical byte sequences.
-    pub fn bytes_eq(&self, a: Word, b: Word) -> Result<bool, RtError> {
-        Ok(self.bytes_as_slice(a)? == self.bytes_as_slice(b)?)
+    pub(crate) fn bytes_eq_inner(&self, a: Word, b: Word) -> Result<bool, RtError> {
+        Ok(self.bytes_as_slice_inner(a)? == self.bytes_as_slice_inner(b)?)
     }
 
     /// Returns the raw backing [`ObjTag::BytesBuf`] handle (for zero-copy sharing checks).
-    pub fn bytes_backing_word(&self, word: Word) -> Result<Word, RtError> {
+    pub(crate) fn bytes_backing_word_inner(&self, word: Word) -> Result<Word, RtError> {
         Ok(self.bytes_slice_body(word)?.1.buf)
     }
 }

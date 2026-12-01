@@ -17,7 +17,7 @@ use zed_codegen::{
 };
 use zed_intern::Interner;
 use zed_num::{CanonF32, Int};
-use zed_rt::{PortCaps, RtContext, StdPortHost, Word, builtin_atom};
+use zed_rt::{OwnedWord, PortCaps, RtContext, StdPortHost, Word, builtin_atom};
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, IntInterval, ModuleBuilder, ParamSpec,
@@ -100,31 +100,30 @@ fn binary_prim_merges_two_failure_atoms_into_errs_set_via_jit() -> TestRes {
     let (jit_on, jit_off) = compile_pair(&m, atoms)?;
     let mut rt = RtContext::default();
 
-    for jit in [&jit_on, &jit_off] {
-        // Two distinct failure atoms merge into `#errs(PSet)`.
-        let merged = jit.call_func(fid, &mut rt, &[Word::atom(e1.0), Word::atom(e2.0)])?;
-        let (mtag, mpay) = rt.heap.atom_payload_parts(merged)?;
-        assert_eq!(mtag, atoms.errs);
-        assert_eq!(rt.heap.pset_len(mpay)?, 2);
-        assert!(rt.heap.pset_contains(mpay, Word::atom(e1.0))?);
-        assert!(rt.heap.pset_contains(mpay, Word::atom(e2.0))?);
-        rt.heap.dec_rc(merged)?;
-
-        // Two identical failure atoms collapse to singleton.
-        let same = jit.call_func(fid, &mut rt, &[Word::atom(e1.0), Word::atom(e1.0)])?;
-        assert_eq!(same, Word::atom(e1.0));
-
-        // Heap payload atom merged with bare atom frees cleanly with zero leaks.
-        let msg = rt.heap.alloc_rope_str("detail")?;
-        let ha = rt.heap.alloc_atom_payload(e1.0, msg)?;
-        rt.heap.dec_rc(msg)?;
-        let mh = jit.call_func(fid, &mut rt, &[ha, Word::atom(e2.0)])?;
-        let (htag, hpay) = rt.heap.atom_payload_parts(mh)?;
-        assert_eq!(htag, atoms.errs);
-        assert_eq!(rt.heap.pset_len(hpay)?, 2);
-        rt.heap.dec_rc(mh)?;
-        rt.heap.dec_rc(ha)?;
-        assert_eq!(rt.heap.live_objects(), 0);
+    #[expect(unsafe_code, reason = "test exercises unsafe raw-Word JIT/RtHeap APIs")]
+    // SAFETY: All Words come from `rt.heap` or are immediate atoms.
+    unsafe {
+        for jit in [&jit_on, &jit_off] {
+            let merged = jit.call_func(fid, &mut rt, &[Word::atom(e1.0), Word::atom(e2.0)])?;
+            let (mtag, mpay) = rt.heap.atom_payload_parts(merged)?;
+            assert_eq!(mtag, atoms.errs);
+            assert_eq!(rt.heap.pset_len(mpay)?, 2);
+            assert!(rt.heap.pset_contains(mpay, Word::atom(e1.0))?);
+            assert!(rt.heap.pset_contains(mpay, Word::atom(e2.0))?);
+            rt.heap.dec_rc(merged)?;
+            let same = jit.call_func(fid, &mut rt, &[Word::atom(e1.0), Word::atom(e1.0)])?;
+            assert_eq!(same, Word::atom(e1.0));
+            let msg = rt.heap.alloc_rope_str("detail")?;
+            let ha = rt.heap.alloc_atom_payload(e1.0, msg)?;
+            rt.heap.dec_rc(msg)?;
+            let mh = jit.call_func(fid, &mut rt, &[ha, Word::atom(e2.0)])?;
+            let (htag, hpay) = rt.heap.atom_payload_parts(mh)?;
+            assert_eq!(htag, atoms.errs);
+            assert_eq!(rt.heap.pset_len(hpay)?, 2);
+            rt.heap.dec_rc(mh)?;
+            rt.heap.dec_rc(ha)?;
+            assert_eq!(rt.heap.live_objects(), 0);
+        }
     }
     Ok(())
 }
@@ -181,13 +180,14 @@ fn port_calls_translate_builtin_atoms_and_reject_unknown_port_symbols() -> TestR
     let (jit_on, jit_off) = compile_pair(&m, atoms)?;
     let mut rt = RtContext::default().with_ports(Box::new(StdPortHost::new(PortCaps::default())));
     for jit in [&jit_on, &jit_off] {
+        let u = OwnedWord::unit();
         assert_eq!(
-            jit.call_func(fid_rd, &mut rt, &[Word::unit()])?,
-            Word::atom(atoms.permission_denied)
+            jit.call_func_owned(fid_rd, &mut rt, &[&u])?.as_atom(),
+            Some(atoms.permission_denied)
         );
         assert_eq!(
-            jit.call_func(fid_sy, &mut rt, &[Word::unit()])?,
-            Word::atom(atoms.permission_denied)
+            jit.call_func_owned(fid_sy, &mut rt, &[&u])?.as_atom(),
+            Some(atoms.permission_denied)
         );
         assert_eq!(rt.heap.live_objects(), 0);
     }
@@ -312,29 +312,23 @@ fn f32_arithmetic_and_folding_round_in_ieee_f32_across_opts_on_and_off() -> Test
 
     let big = f64::from(16_777_216.0_f32);
     let expected_third = f64::from(1.0_f32 / 3.0_f32);
+    let fs = [big, 1.0, 3.0, 7.0, 2.0, 9.0].map(OwnedWord::f64);
+    let checks: &[(_, &[&OwnedWord], f64)] = &[
+        (fid_add, &[&fs[0], &fs[1]], big),
+        (fid_div, &[&fs[1], &fs[2]], expected_third),
+        (fid_un, &[&fs[5]], 9.0),
+        (fid_fold, &[], expected_third),
+    ];
     for jit in [&jit_on, &jit_off] {
-        assert_eq!(
-            jit.call_func(fid_add, &mut rt, &[Word::f64(big), Word::f64(1.0)])?,
-            Word::f64(big)
-        );
-        assert_eq!(
-            jit.call_func(fid_div, &mut rt, &[Word::f64(1.0), Word::f64(3.0)])?,
-            Word::f64(expected_third)
-        );
-        assert_eq!(
-            jit.call_func(fid_un, &mut rt, &[Word::f64(9.0)])?,
-            Word::f64(9.0)
-        );
-        assert_eq!(
-            jit.call_func(fid_fold, &mut rt, &[])?,
-            Word::f64(expected_third)
-        );
-        let pair = jit.call_func(fid_ops, &mut rt, &[Word::f64(7.0), Word::f64(2.0)])?;
-        let items = rt.heap.tuple_items(pair)?;
-        assert_eq!(items[0], Word::f64(3.0));
-        assert_eq!(items[1], Word::f64(f64::NAN));
-        assert_eq!(items[2], Word::bool(true));
-        rt.heap.dec_rc(pair)?;
+        for &(fid, args, exp) in checks {
+            assert_eq!(jit.call_func_owned(fid, &mut rt, args)?.as_f64(), Some(exp));
+        }
+        let pair = jit.call_func_owned(fid_ops, &mut rt, &[&fs[3], &fs[4]])?;
+        let items = rt.heap.inspect_tuple_items(pair.as_ref(&rt.heap)?)?;
+        assert_eq!(items[0].as_f64(), Some(3.0));
+        assert!(items[1].as_f64().is_some_and(f64::is_nan));
+        assert_eq!(items[2].as_bool(), Some(true));
+        rt.heap.release(pair)?;
     }
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())
@@ -376,41 +370,43 @@ fn multi_payload_atom_preserves_arity_distinct_from_single_tuple_payload() -> Te
     let (jit_on, jit_off) = compile_pair(&m, atoms)?;
     let mut rt = RtContext::default();
 
-    for jit in [&jit_on, &jit_off] {
-        let out = jit.call_func(fid, &mut rt, &[])?;
-        let items = rt.heap.tuple_items(out)?;
-        assert_eq!(items[2], Word::bool(false));
-        assert_eq!(items[3], Word::int(2));
-        assert!(!rt_cmp::word_surface_eq(&rt, items[0], items[1]));
+    #[expect(unsafe_code, reason = "test exercises unsafe raw-Word JIT/RtHeap APIs")]
+    // SAFETY: All Words come from `rt.heap` or are immediate values.
+    unsafe {
+        for jit in [&jit_on, &jit_off] {
+            let out = jit.call_func(fid, &mut rt, &[])?;
+            let items = rt.heap.tuple_items(out)?;
+            assert_eq!(items[2], Word::bool(false));
+            assert_eq!(items[3], Word::int(2));
+            assert!(!rt_cmp::word_surface_eq(&rt, items[0], items[1]));
+            assert_eq!(
+                rt_cmp::format_word_canonical(&rt, items[0]),
+                format!("atom:{}(int:1,int:2)", pair_sym.0)
+            );
+            assert_eq!(
+                rt_cmp::format_word_canonical(&rt, items[1]),
+                format!("atom:{}(tuple:(int:1,int:2))", pair_sym.0)
+            );
+            assert_eq!(
+                rt_atoms::decode_atom_payload(&rt, items[0]),
+                Some((pair_sym.0, vec![Word::int(1), Word::int(2)]))
+            );
+            rt.heap.dec_rc(out)?;
+            assert_eq!(rt.heap.live_objects(), 0);
+        }
+        let bare = rt_atoms::encode_atom_payload(&mut rt, pair_sym.0, &[])?;
+        assert_eq!(bare, Word::atom(pair_sym.0));
         assert_eq!(
-            rt_cmp::format_word_canonical(&rt, items[0]),
-            format!("atom:{}(int:1,int:2)", pair_sym.0)
+            rt_atoms::decode_atom_payload(&rt, bare),
+            Some((pair_sym.0, vec![]))
         );
+        let one = rt_atoms::encode_atom_payload(&mut rt, pair_sym.0, &[Word::int(9)])?;
         assert_eq!(
-            rt_cmp::format_word_canonical(&rt, items[1]),
-            format!("atom:{}(tuple:(int:1,int:2))", pair_sym.0)
+            rt_atoms::decode_atom_payload(&rt, one),
+            Some((pair_sym.0, vec![Word::int(9)]))
         );
-        assert_eq!(
-            rt_atoms::decode_atom_payload(&rt, items[0]),
-            Some((pair_sym.0, vec![Word::int(1), Word::int(2)]))
-        );
-        rt.heap.dec_rc(out)?;
-        assert_eq!(rt.heap.live_objects(), 0);
+        rt.heap.dec_rc(one)?;
     }
-
-    // Direct encode_atom_payload / decode_atom_payload round-trip (0, 1, 2 elements).
-    let bare = rt_atoms::encode_atom_payload(&mut rt, pair_sym.0, &[])?;
-    assert_eq!(bare, Word::atom(pair_sym.0));
-    assert_eq!(
-        rt_atoms::decode_atom_payload(&rt, bare),
-        Some((pair_sym.0, vec![]))
-    );
-    let one = rt_atoms::encode_atom_payload(&mut rt, pair_sym.0, &[Word::int(9)])?;
-    assert_eq!(
-        rt_atoms::decode_atom_payload(&rt, one),
-        Some((pair_sym.0, vec![Word::int(9)]))
-    );
-    rt.heap.dec_rc(one)?;
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())
 }
@@ -501,9 +497,10 @@ fn archive_cache_link_dash_path_and_or_dag_diamond_switch() -> TestRes {
     let (jit_or, _) = compile_pair(&m_or, atoms)?;
     let mut rt = RtContext::default();
     for (inp, expect) in [(0, 0), (1, 1), (2, 1), (3, 1), (4, 0)] {
+        let arg = OwnedWord::int(inp);
         assert_eq!(
-            jit_or.call_func(f_or, &mut rt, &[Word::int(inp)])?,
-            Word::int(expect)
+            jit_or.call_func_owned(f_or, &mut rt, &[&arg])?.as_int(),
+            Some(expect)
         );
     }
     Ok(())
@@ -678,17 +675,27 @@ fn taint_propagates_through_gamma_fwd_theta_else_default_and_jit_closure_scan_co
     let m = b.finish();
     let (jit_on, _) = compile_pair(&m, atoms)?;
     let mut rt = RtContext::new(4);
-    assert_eq!(
-        jit_on.call_func(fid_flow, &mut rt, &[Word::int(2), Word::bool(false)])?,
-        Word::f64(2.0)
+    let (i2, i20, bf) = (
+        OwnedWord::int(2),
+        OwnedWord::int(20),
+        OwnedWord::bool(false),
     );
     assert_eq!(
-        jit_on.call_func(fid_flow, &mut rt, &[Word::int(20), Word::bool(false)])?,
-        Word::atom(atoms.stack_overflow)
+        jit_on
+            .call_func_owned(fid_flow, &mut rt, &[&i2, &bf])?
+            .as_f64(),
+        Some(2.0)
+    );
+    assert_eq!(
+        jit_on
+            .call_func_owned(fid_flow, &mut rt, &[&i20, &bf])?
+            .as_atom(),
+        Some(atoms.stack_overflow)
     );
     for mode in 0..4_i64 {
-        let w = jit_on.call_func(fid_scan, &mut rt, &[Word::int(mode)])?;
-        rt.heap.dec_rc(w)?;
+        let m_arg = OwnedWord::int(mode);
+        let w = jit_on.call_func_owned(fid_scan, &mut rt, &[&m_arg])?;
+        rt.heap.release(w)?;
     }
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())

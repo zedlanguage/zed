@@ -206,9 +206,9 @@ fn saturating_len(n: u64) -> usize {
 }
 
 fn budgeted_rope_string(c: &RtContext, word: Word) -> Result<String, crate::heap::RtError> {
-    let len = saturating_len(c.heap.rope_byte_len(word)?);
+    let len = saturating_len(c.heap.rope_byte_len_inner(word)?);
     c.heap.check_budget(len)?;
-    c.heap.rope_to_string(word)
+    c.heap.rope_to_string_inner(word)
 }
 
 fn budgeted_rope_pair(
@@ -216,11 +216,14 @@ fn budgeted_rope_pair(
     a: Word,
     b: Word,
 ) -> Result<(String, String), crate::heap::RtError> {
-    let len_a = saturating_len(c.heap.rope_byte_len(a)?);
-    let len_b = saturating_len(c.heap.rope_byte_len(b)?);
+    let len_a = saturating_len(c.heap.rope_byte_len_inner(a)?);
+    let len_b = saturating_len(c.heap.rope_byte_len_inner(b)?);
     let total = len_a.saturating_add(len_b);
     c.heap.check_budget(total)?;
-    Ok((c.heap.rope_to_string(a)?, c.heap.rope_to_string(b)?))
+    Ok((
+        c.heap.rope_to_string_inner(a)?,
+        c.heap.rope_to_string_inner(b)?,
+    ))
 }
 
 /// Queries the attached `clock` port and returns a 2-tuple `(wall_ns, monotonic_ns)`.
@@ -251,7 +254,10 @@ pub unsafe extern "C" fn zed_rt_port_clock_now(ctx: *mut RtContext) -> Word {
     ) else {
         return Word::atom(builtin_atom::INT_OVERFLOW);
     };
-    match c.heap.alloc_tuple(&[Word::int(wall), Word::int(mono)]) {
+    match c
+        .heap
+        .alloc_tuple_inner(&[Word::int(wall), Word::int(mono)])
+    {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }

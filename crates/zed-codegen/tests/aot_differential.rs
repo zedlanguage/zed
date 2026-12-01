@@ -42,40 +42,45 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, Box<dyn Error>> {
-    Ok(match val {
-        Value::Unit => Word::unit(),
-        Value::Bool(b) => Word::bool(*b),
-        Value::Int(n) => rt_arith::int_to_word(ctx, n),
-        Value::Rat(r) => rt_arith::rat_to_word(ctx, r),
-        Value::F64(f) => Word::f64(f.get()),
-        Value::Str(s) => ctx.heap.alloc_rope_str(s)?,
-        Value::Atom { name, payload } => {
-            let items: Vec<Word> = payload
-                .iter()
-                .map(|v| kernel_to_word(ctx, v))
-                .collect::<Result<_, _>>()?;
-            let out = zed_codegen::rt_atoms::encode_atom_payload(ctx, name.0, &items)?;
-            for w in items {
-                ctx.heap.dec_rc(w)?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        Ok(match val {
+            Value::Unit => Word::unit(),
+            Value::Bool(b) => Word::bool(*b),
+            Value::Int(n) => rt_arith::int_to_word(ctx, n),
+            Value::Rat(r) => rt_arith::rat_to_word(ctx, r),
+            Value::F64(f) => Word::f64(f.get()),
+            Value::Str(s) => ctx.heap.alloc_rope_str(s)?,
+            Value::Atom { name, payload } => {
+                let items: Vec<Word> = payload
+                    .iter()
+                    .map(|v| kernel_to_word(ctx, v))
+                    .collect::<Result<_, _>>()?;
+                let out = zed_codegen::rt_atoms::encode_atom_payload(ctx, name.0, &items)?;
+                for w in items {
+                    ctx.heap.dec_rc(w)?;
+                }
+                out
             }
-            out
-        }
-        Value::Tuple(xs) => {
-            let items: Vec<Word> = xs
-                .iter()
-                .map(|v| kernel_to_word(ctx, v))
-                .collect::<Result<_, _>>()?;
-            let out = ctx.heap.alloc_tuple(&items)?;
-            for w in items {
-                ctx.heap.dec_rc(w)?;
+            Value::Tuple(xs) => {
+                let items: Vec<Word> = xs
+                    .iter()
+                    .map(|v| kernel_to_word(ctx, v))
+                    .collect::<Result<_, _>>()?;
+                let out = ctx.heap.alloc_tuple(&items)?;
+                for w in items {
+                    ctx.heap.dec_rc(w)?;
+                }
+                out
             }
-            out
-        }
-        other => return Err(format!("unsupported kernel value: {other:?}").into()),
-    })
+            other => return Err(format!("unsupported kernel value: {other:?}").into()),
+        })
+    }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn assert_aot_jit_kernel_parity(
     tag: &str,
     src: &str,
@@ -83,88 +88,91 @@ fn assert_aot_jit_kernel_parity(
     opt_level: OptLevel,
     enable_proof_opts: bool,
 ) -> Result<String, Box<dyn Error>> {
-    let mut sources = SourceMap::new();
-    let fid = sources.add_file(format!("{tag}.zed"), src.to_owned())?;
-    let mut interner = Interner::new();
-    let atoms = AtomTable::from_interner(&mut interner);
-    let (p, r, t) = zed_check::check_module_source(fid, src, &mut interner);
-    assert!(
-        p.errors.is_empty() && !r.has_errors() && !t.has_errors(),
-        "{tag}: check failed: parse={:?} resolve={:?} type={:?}",
-        p.errors,
-        r.errors,
-        t.diags
-            .as_slice()
-            .iter()
-            .map(|d| &d.headline)
-            .collect::<Vec<_>>()
-    );
-    let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
-    let main_sym: SymId = interner.intern("main");
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut sources = SourceMap::new();
+        let fid = sources.add_file(format!("{tag}.zed"), src.to_owned())?;
+        let mut interner = Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let (p, r, t) = zed_check::check_module_source(fid, src, &mut interner);
+        assert!(
+            p.errors.is_empty() && !r.has_errors() && !t.has_errors(),
+            "{tag}: check failed: parse={:?} resolve={:?} type={:?}",
+            p.errors,
+            r.errors,
+            t.diags
+                .as_slice()
+                .iter()
+                .map(|d| &d.headline)
+                .collect::<Vec<_>>()
+        );
+        let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
+        let main_sym: SymId = interner.intern("main");
 
-    // 1. zed-kernel oracle
-    let k_val = elab.kernel.eval_call(main_sym, &[], &mut interner)?;
-    let mut k_rt = RtContext::new(stack_limit);
-    let k_word = kernel_to_word(&mut k_rt, &k_val)?;
-    let k_canon = rt_cmp::format_word_canonical(&k_rt, k_word);
-    k_rt.heap.dec_rc(k_word)?;
-    assert_eq!(k_rt.heap.live_objects(), 0, "{tag}: kernel word leak");
+        // 1. zed-kernel oracle
+        let k_val = elab.kernel.eval_call(main_sym, &[], &mut interner)?;
+        let mut k_rt = RtContext::new(stack_limit);
+        let k_word = kernel_to_word(&mut k_rt, &k_val)?;
+        let k_canon = rt_cmp::format_word_canonical(&k_rt, k_word);
+        k_rt.heap.dec_rc(k_word)?;
+        assert_eq!(k_rt.heap.live_objects(), 0, "{tag}: kernel word leak");
 
-    // 2. Cranelift JIT oracle
-    let jit = JitModule::compile(
-        &elab.module,
-        &elab.rc_plan,
-        JitConfig {
+        // 2. Cranelift JIT oracle
+        let jit = JitModule::compile(
+            &elab.module,
+            &elab.rc_plan,
+            JitConfig {
+                opt_level,
+                enable_proof_opts,
+                atoms,
+            },
+        )?;
+        let mut j_rt = RtContext::new(stack_limit);
+        let j_word = jit.call_by_name(main_sym, &mut j_rt, &[])?;
+        let j_canon = rt_cmp::format_word_canonical(&j_rt, j_word);
+        j_rt.heap.dec_rc(j_word)?;
+        assert_eq!(j_rt.heap.live_objects(), 0, "{tag}: JIT heap leak");
+        assert_eq!(j_canon, k_canon, "{tag}: JIT != kernel");
+
+        // 3. AOT native executable via Cranelift ObjectModule + LLD
+        let tmp = TempDirGuard::new(tag)?;
+        let exe_path = tmp.0.join(tag);
+        let aot_cfg = AotConfig {
             opt_level,
             enable_proof_opts,
             atoms,
-        },
-    )?;
-    let mut j_rt = RtContext::new(stack_limit);
-    let j_word = jit.call_by_name(main_sym, &mut j_rt, &[])?;
-    let j_canon = rt_cmp::format_word_canonical(&j_rt, j_word);
-    j_rt.heap.dec_rc(j_word)?;
-    assert_eq!(j_rt.heap.live_objects(), 0, "{tag}: JIT heap leak");
-    assert_eq!(j_canon, k_canon, "{tag}: JIT != kernel");
+            emit_dwarf: true,
+            emit_main: true,
+            stack_limit,
+            port_caps: PortCaps::default(),
+            output_mode: AotOutputMode::PrintResult,
+            comp_dir: "/workspace".to_owned(),
+            module_name: tag.to_owned(),
+        };
+        let obj = emit_module_object(
+            &elab.module,
+            &elab.rc_plan,
+            Some(&sources),
+            Some(&interner),
+            &aot_cfg,
+        )?;
+        let linked = link_executable(&obj, &LinkConfig::new(&exe_path))?;
+        assert!(linked.size_bytes < 1_000_000, "{tag}: binary >= 1 MB");
 
-    // 3. AOT native executable via Cranelift ObjectModule + LLD
-    let tmp = TempDirGuard::new(tag)?;
-    let exe_path = tmp.0.join(tag);
-    let aot_cfg = AotConfig {
-        opt_level,
-        enable_proof_opts,
-        atoms,
-        emit_dwarf: true,
-        emit_main: true,
-        stack_limit,
-        port_caps: PortCaps::default(),
-        output_mode: AotOutputMode::PrintResult,
-        comp_dir: "/workspace".to_owned(),
-        module_name: tag.to_owned(),
-    };
-    let obj = emit_module_object(
-        &elab.module,
-        &elab.rc_plan,
-        Some(&sources),
-        Some(&interner),
-        &aot_cfg,
-    )?;
-    let linked = link_executable(&obj, &LinkConfig::new(&exe_path))?;
-    assert!(linked.size_bytes < 1_000_000, "{tag}: binary >= 1 MB");
-
-    let run = Command::new(&linked.path).output()?;
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "{tag}: AOT binary exited {:?} (2 means RC leak); stderr={}",
-        run.status.code(),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let aot_stdout = String::from_utf8(run.stdout)?;
-    let aot_canon = aot_stdout.trim_end_matches('\n');
-    assert_eq!(aot_canon, k_canon, "{tag}: AOT != kernel");
-    assert_eq!(aot_canon, j_canon, "{tag}: AOT != JIT");
-    Ok(k_canon)
+        let run = Command::new(&linked.path).output()?;
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{tag}: AOT binary exited {:?} (2 means RC leak); stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let aot_stdout = String::from_utf8(run.stdout)?;
+        let aot_canon = aot_stdout.trim_end_matches('\n');
+        assert_eq!(aot_canon, k_canon, "{tag}: AOT != kernel");
+        assert_eq!(aot_canon, j_canon, "{tag}: AOT != JIT");
+        Ok(k_canon)
+    }
 }
 
 #[test]
@@ -264,66 +272,71 @@ main() -> (int, bool, bool, int, Utf8String, int, int, Utf8String, Utf8String) =
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn aot_stack_overflow_caught_and_uncaught_match_jit_with_zero_leaks() -> TestRes {
-    let caught_src = r#"
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let caught_src = r#"
 burn(n: int) -> int | #stackOverflow = if n <= 0 { 0 } else { 1 + burn(n - 1) };
 main() -> int = burn(100) else #stackOverflow -> 777;
 "#;
-    let uncaught_src = r#"
+        let uncaught_src = r#"
 burn(n: int) -> int | #stackOverflow = if n <= 0 { 0 } else { 1 + burn(n - 1) };
 main() -> int | #stackOverflow = burn(100);
 "#;
-    // Compare AOT vs JIT under tiny stack_limit = 8
-    for (tag, src, expected_substr) in [
-        ("so_caught", caught_src, "777"),
-        ("so_uncaught", uncaught_src, "atom:"),
-    ] {
-        let mut sources = SourceMap::new();
-        let fid = sources.add_file(format!("{tag}.zed"), src.to_owned())?;
-        let mut interner = Interner::new();
-        let atoms = AtomTable::from_interner(&mut interner);
-        let (p, r, t) = zed_check::check_module_source(fid, src, &mut interner);
-        assert!(p.errors.is_empty() && !r.has_errors() && !t.has_errors());
-        let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
-        let main_sym = interner.intern("main");
+        // Compare AOT vs JIT under tiny stack_limit = 8
+        for (tag, src, expected_substr) in [
+            ("so_caught", caught_src, "777"),
+            ("so_uncaught", uncaught_src, "atom:"),
+        ] {
+            let mut sources = SourceMap::new();
+            let fid = sources.add_file(format!("{tag}.zed"), src.to_owned())?;
+            let mut interner = Interner::new();
+            let atoms = AtomTable::from_interner(&mut interner);
+            let (p, r, t) = zed_check::check_module_source(fid, src, &mut interner);
+            assert!(p.errors.is_empty() && !r.has_errors() && !t.has_errors());
+            let elab =
+                zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
+            let main_sym = interner.intern("main");
 
-        let jit = JitModule::compile(
-            &elab.module,
-            &elab.rc_plan,
-            JitConfig {
-                opt_level: OptLevel::Speed,
-                enable_proof_opts: true,
-                atoms,
-            },
-        )?;
-        let mut j_rt = RtContext::new(8);
-        let jw = jit.call_by_name(main_sym, &mut j_rt, &[])?;
-        let j_canon = rt_cmp::format_word_canonical(&j_rt, jw);
-        j_rt.heap.dec_rc(jw)?;
-        assert_eq!(j_rt.heap.live_objects(), 0);
+            let jit = JitModule::compile(
+                &elab.module,
+                &elab.rc_plan,
+                JitConfig {
+                    opt_level: OptLevel::Speed,
+                    enable_proof_opts: true,
+                    atoms,
+                },
+            )?;
+            let mut j_rt = RtContext::new(8);
+            let jw = jit.call_by_name(main_sym, &mut j_rt, &[])?;
+            let j_canon = rt_cmp::format_word_canonical(&j_rt, jw);
+            j_rt.heap.dec_rc(jw)?;
+            assert_eq!(j_rt.heap.live_objects(), 0);
 
-        let tmp = TempDirGuard::new(tag)?;
-        let exe_path = tmp.0.join(tag);
-        let obj = emit_module_object(
-            &elab.module,
-            &elab.rc_plan,
-            Some(&sources),
-            Some(&interner),
-            &AotConfig {
-                atoms,
-                stack_limit: 8,
-                output_mode: AotOutputMode::PrintResult,
-                ..AotConfig::default()
-            },
-        )?;
-        let linked = link_executable(&obj, &LinkConfig::new(&exe_path))?;
-        let run = Command::new(&linked.path).output()?;
-        assert_eq!(run.status.code(), Some(0));
-        let aot_out = String::from_utf8(run.stdout)?;
-        assert_eq!(aot_out.trim_end_matches('\n'), j_canon);
-        assert!(j_canon.contains(expected_substr), "{tag}: got {j_canon}");
+            let tmp = TempDirGuard::new(tag)?;
+            let exe_path = tmp.0.join(tag);
+            let obj = emit_module_object(
+                &elab.module,
+                &elab.rc_plan,
+                Some(&sources),
+                Some(&interner),
+                &AotConfig {
+                    atoms,
+                    stack_limit: 8,
+                    output_mode: AotOutputMode::PrintResult,
+                    ..AotConfig::default()
+                },
+            )?;
+            let linked = link_executable(&obj, &LinkConfig::new(&exe_path))?;
+            let run = Command::new(&linked.path).output()?;
+            assert_eq!(run.status.code(), Some(0));
+            let aot_out = String::from_utf8(run.stdout)?;
+            assert_eq!(aot_out.trim_end_matches('\n'), j_canon);
+            assert!(j_canon.contains(expected_substr), "{tag}: got {j_canon}");
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[test]

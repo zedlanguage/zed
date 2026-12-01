@@ -55,10 +55,10 @@ impl RtHeap {
 
     /// Allocates a persistent vector populated with `items` in `O(N)` time via
     /// bottom-up 32-wide leaf chunk packing, retaining every heap element.
-    pub fn alloc_pvec(&mut self, items: &[Word]) -> Result<Word, RtError> {
+    pub(crate) fn alloc_pvec_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
         for &w in items {
             if !w.is_scalar() {
-                self.header(w)?;
+                self.header_inner(w)?;
             }
         }
         if items.is_empty() {
@@ -103,7 +103,7 @@ impl RtHeap {
         word: Word,
     ) -> Result<(NonNull<RcHeader>, PVecRootBody), RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::PVecRoot {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::PVecRoot,
@@ -133,12 +133,12 @@ impl RtHeap {
     }
 
     /// Returns the logical element count of a persistent vector in `O(1)`.
-    pub fn pvec_len(&self, word: Word) -> Result<u64, RtError> {
+    pub(crate) fn pvec_len_inner(&self, word: Word) -> Result<u64, RtError> {
         Ok(self.pvec_root_body(word)?.1.len)
     }
 
     /// Reads element `idx` of a persistent vector in `O(log_32 N)` (<= 6 hops).
-    pub fn pvec_get(&self, word: Word, idx: u64) -> Result<Word, RtError> {
+    pub(crate) fn pvec_get_inner(&self, word: Word, idx: u64) -> Result<Word, RtError> {
         let (_, body) = self.pvec_root_body(word)?;
         if idx >= body.len {
             return Err(RtError::OutOfBounds {
@@ -156,7 +156,12 @@ impl RtHeap {
     /// **zero heap allocations**. When shared, path-copies only shared nodes (`O(log_32 N)`).
     ///
     /// Consumes one ownership reference to `old` on `Ok` and retains `val` on `Ok`.
-    pub fn pvec_set(&mut self, old: Word, idx: u64, val: Word) -> Result<Word, RtError> {
+    pub(crate) fn pvec_set_inner(
+        &mut self,
+        old: Word,
+        idx: u64,
+        val: Word,
+    ) -> Result<Word, RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds {
@@ -171,7 +176,7 @@ impl RtHeap {
             });
         }
         if !val.is_scalar() {
-            self.header(val)?;
+            self.header_inner(val)?;
         }
         // Retain `val` before checking uniqueness so `val == old` automatically triggers copy.
         self.retain_live(val);
@@ -398,14 +403,18 @@ impl RtHeap {
     }
 
     /// Visits every element of a persistent vector left-to-right iteratively in `O(N)`.
-    pub fn pvec_for_each(&self, word: Word, visit: impl FnMut(Word)) -> Result<(), RtError> {
+    pub(crate) fn pvec_for_each_inner(
+        &self,
+        word: Word,
+        visit: impl FnMut(Word),
+    ) -> Result<(), RtError> {
         let (_, body) = self.pvec_root_body(word)?;
         self.pvec_for_each_body(body, visit);
         Ok(())
     }
 
     /// Materializes a persistent vector into a Rust `Vec<Word>` in `O(N)` time.
-    pub fn pvec_to_vec(&self, word: Word) -> Result<Vec<Word>, RtError> {
+    pub(crate) fn pvec_to_vec_inner(&self, word: Word) -> Result<Vec<Word>, RtError> {
         let (_, body) = self.pvec_root_body(word)?;
         let cap = usize::try_from(body.len).unwrap_or(0);
         let mut out = Vec::with_capacity(cap);
@@ -418,7 +427,12 @@ impl RtHeap {
     /// Full-range slices (`0..len`) return a retained handle to `word` in `O(1)`
     /// with zero allocations; partial slices pack 32-wide leaf chunks
     /// bottom-up in `O(k)`.
-    pub fn pvec_slice(&mut self, word: Word, start: u64, end: u64) -> Result<Word, RtError> {
+    pub(crate) fn pvec_slice_inner(
+        &mut self,
+        word: Word,
+        start: u64,
+        end: u64,
+    ) -> Result<Word, RtError> {
         let (_, body) = self.pvec_root_body(word)?;
         if start > end || end > body.len {
             return Err(RtError::OutOfBounds {

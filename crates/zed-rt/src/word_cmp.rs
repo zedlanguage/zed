@@ -83,7 +83,7 @@ impl RtHeap {
     /// Compares two live [`Word`] values under Zed's canonical structural total order.
     ///
     /// Iterative (`O(1)` native stack) and zero-allocation for scalars, strings, and bytes.
-    pub fn cmp_words(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
+    pub(crate) fn cmp_words_inner(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
         if a == b {
             self.validate_orderable_key(a)?;
             return Ok(Ordering::Equal);
@@ -140,8 +140,8 @@ impl RtHeap {
     }
 
     /// Returns `true` iff `a` and `b` are canonically equal under [`Self::cmp_words`].
-    pub fn words_eq(&self, a: Word, b: Word) -> Result<bool, RtError> {
-        Ok(self.cmp_words(a, b)? == Ordering::Equal)
+    pub(crate) fn words_eq_inner(&self, a: Word, b: Word) -> Result<bool, RtError> {
+        Ok(self.cmp_words_inner(a, b)? == Ordering::Equal)
     }
 
     fn inspect_heap_word(
@@ -152,7 +152,7 @@ impl RtHeap {
             return Ok(None);
         }
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         Ok(Some((ptr, hdr.tag)))
     }
 

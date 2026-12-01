@@ -85,8 +85,13 @@ fn rt_shims_and_atoms_cover_inplace_tuple_reuse_and_oom_fallbacks() {
         let items = [Word::int(10), Word::int(20)];
         let repl = [Word::int(30), Word::int(40)];
         let tup = zed_jit_tuple_new_owned(ctx, items.as_ptr(), items.len());
-        let reused =
-            zed_jit_tuple_reuse_owned(ctx, tup.tag, tup.payload, repl.as_ptr(), repl.len());
+        let reused = zed_jit_tuple_reuse_owned(
+            ctx,
+            tup.tag(),
+            tup.payload_bits(),
+            repl.as_ptr(),
+            repl.len(),
+        );
         assert_eq!((*ctx).heap.tuple_get(reused, 0).unwrap(), Word::int(30));
         assert_eq!((*ctx).heap.tuple_get(reused, 1).unwrap(), Word::int(40));
         assert!((*ctx).heap.stats().total_reuses >= 1);
@@ -105,41 +110,66 @@ fn rt_shims_and_atoms_cover_inplace_tuple_reuse_and_oom_fallbacks() {
         // `zed_jit_len` on a heap Closure object hits `_ => None` -> type_mismatch
         let clo = zed_jit_closure_new_owned(ctx, 1, 0, std::ptr::null(), 0);
         assert_eq!(
-            zed_jit_len(ctx, atoms, clo.tag, clo.payload),
+            zed_jit_len(ctx, atoms, clo.tag(), clo.payload_bits()),
             Word::atom(at.type_mismatch)
         );
         (*ctx).heap.dec_rc(clo).unwrap();
 
         // Happy paths in unit instantiation for shims & atoms (tuple/array get/slice/reuse, atom reuse/payload/is/id, bytes, drop_words)
         let arr = zed_jit_array_new_owned(ctx, items.as_ptr(), items.len());
-        let arr_r = zed_jit_array_reuse_owned(ctx, arr.tag, arr.payload, repl.as_ptr(), repl.len());
+        let arr_r = zed_jit_array_reuse_owned(
+            ctx,
+            arr.tag(),
+            arr.payload_bits(),
+            repl.as_ptr(),
+            repl.len(),
+        );
         assert_eq!(
-            zed_jit_array_get_unchecked_owned(std::ptr::null_mut(), arr_r.tag, arr_r.payload, 0),
+            zed_jit_array_get_unchecked_owned(
+                std::ptr::null_mut(),
+                arr_r.tag(),
+                arr_r.payload_bits(),
+                0
+            ),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_array_get_unchecked_owned(ctx, arr_r.tag, arr_r.payload, 99),
+            zed_jit_array_get_unchecked_owned(ctx, arr_r.tag(), arr_r.payload_bits(), 99),
             Word::atom(builtin_atom::OUT_OF_BOUNDS)
         );
         assert_eq!(
-            zed_jit_array_get_unchecked_owned(ctx, arr_r.tag, arr_r.payload, 0),
+            zed_jit_array_get_unchecked_owned(ctx, arr_r.tag(), arr_r.payload_bits(), 0),
             Word::int(30)
         );
         assert_eq!(
-            zed_jit_array_get_owned(ctx, atoms, arr_r.tag, arr_r.payload, Word::int(1).tag, 1),
+            zed_jit_array_get_owned(
+                ctx,
+                atoms,
+                arr_r.tag(),
+                arr_r.payload_bits(),
+                Word::int(1).tag(),
+                1
+            ),
             Word::int(40)
         );
         assert_eq!(
-            zed_jit_array_get_owned(ctx, atoms, arr_r.tag, arr_r.payload, Word::int(9).tag, 9),
+            zed_jit_array_get_owned(
+                ctx,
+                atoms,
+                arr_r.tag(),
+                arr_r.payload_bits(),
+                Word::int(9).tag(),
+                9
+            ),
             Word::atom(at.out_of_bounds)
         );
         assert_eq!(
             zed_jit_array_get_owned(
                 ctx,
                 atoms,
-                arr_r.tag,
-                arr_r.payload,
-                Word::bool(false).tag,
+                arr_r.tag(),
+                arr_r.payload_bits(),
+                Word::bool(false).tag(),
                 0
             ),
             Word::atom(at.out_of_bounds)
@@ -147,41 +177,56 @@ fn rt_shims_and_atoms_cover_inplace_tuple_reuse_and_oom_fallbacks() {
         let sl = zed_jit_array_slice_owned(
             ctx,
             atoms,
-            arr_r.tag,
-            arr_r.payload,
-            Word::int(0).tag,
+            arr_r.tag(),
+            arr_r.payload_bits(),
+            Word::int(0).tag(),
             0,
-            Word::int(1).tag,
+            Word::int(1).tag(),
             1,
         );
-        assert_eq!(zed_jit_len(ctx, atoms, sl.tag, sl.payload), Word::int(1));
+        assert_eq!(
+            zed_jit_len(ctx, atoms, sl.tag(), sl.payload_bits()),
+            Word::int(1)
+        );
         (*ctx).heap.dec_rc(sl).unwrap();
         (*ctx).heap.dec_rc(arr_r).unwrap();
 
         let tup2 = zed_jit_tuple_new_owned(ctx, items.as_ptr(), items.len());
         assert_eq!(
-            zed_jit_tuple_get_owned(ctx, atoms, tup2.tag, tup2.payload, 0),
+            zed_jit_tuple_get_owned(ctx, atoms, tup2.tag(), tup2.payload_bits(), 0),
             Word::int(10)
         );
         let drop_buf = [tup2];
         zed_jit_drop_words(ctx, drop_buf.as_ptr(), 1);
 
         let rop = (*ctx).heap.alloc_rope_str("abc").unwrap();
-        assert_eq!(zed_jit_len(ctx, atoms, rop.tag, rop.payload), Word::int(3));
+        assert_eq!(
+            zed_jit_len(ctx, atoms, rop.tag(), rop.payload_bits()),
+            Word::int(3)
+        );
         (*ctx).heap.dec_rc(rop).unwrap();
 
         let by = zed_jit_const_bytes(ctx, [1u8, 2].as_ptr(), 2);
-        assert_eq!(zed_jit_len(ctx, atoms, by.tag, by.payload), Word::int(2));
-        assert_eq!(zed_jit_user_atom_id(&*ctx, by.tag, by.payload), -1);
+        assert_eq!(
+            zed_jit_len(ctx, atoms, by.tag(), by.payload_bits()),
+            Word::int(2)
+        );
+        assert_eq!(zed_jit_user_atom_id(&*ctx, by.tag(), by.payload_bits()), -1);
         (*ctx).heap.dec_rc(by).unwrap();
 
         let a1 = zed_jit_atom_wrap_owned(ctx, 12, [Word::int(5)].as_ptr(), 1);
-        let a2 =
-            zed_jit_atom_wrap_reuse_owned(ctx, a1.tag, a1.payload, 13, [Word::int(6)].as_ptr(), 1);
-        assert_eq!(zed_jit_atom_is(&*ctx, a2.tag, a2.payload, 13), 1);
-        assert_eq!(zed_jit_user_atom_id(&*ctx, a2.tag, a2.payload), 13);
+        let a2 = zed_jit_atom_wrap_reuse_owned(
+            ctx,
+            a1.tag(),
+            a1.payload_bits(),
+            13,
+            [Word::int(6)].as_ptr(),
+            1,
+        );
+        assert_eq!(zed_jit_atom_is(&*ctx, a2.tag(), a2.payload_bits(), 13), 1);
+        assert_eq!(zed_jit_user_atom_id(&*ctx, a2.tag(), a2.payload_bits()), 13);
         assert_eq!(
-            zed_jit_atom_payload_owned(ctx, atoms, a2.tag, a2.payload),
+            zed_jit_atom_payload_owned(ctx, atoms, a2.tag(), a2.payload_bits()),
             Word::int(6)
         );
         (*ctx).heap.dec_rc(a2).unwrap();
@@ -243,46 +288,49 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
     // Negative BigInt roundtrip covers `Sign::Minus` in `int_to_word` and `word_to_int`
     let neg_big = Int::from(-i128::from(i64::MAX) * 5);
     let w_neg = int_to_word(&mut rt, &neg_big);
-    assert_eq!(word_to_int(&rt, w_neg), Some(neg_big));
-    rt.heap.dec_rc(w_neg).unwrap();
+    // SAFETY: All test words are freshly allocated in `rt.heap` and released once.
+    unsafe {
+        assert_eq!(word_to_int(&rt, w_neg), Some(neg_big));
+        rt.heap.dec_rc(w_neg).unwrap();
 
-    // Malformed `INTERNAL_RAT_TAG` objects cover every `None` bailout in `word_to_rat`
-    let bad_non_tup = rt
-        .heap
-        .alloc_atom_payload(INTERNAL_RAT_TAG, Word::int(1))
-        .unwrap();
-    assert_eq!(word_to_rat(&rt, bad_non_tup), None);
-    rt.heap.dec_rc(bad_non_tup).unwrap();
+        // Malformed `INTERNAL_RAT_TAG` objects cover every `None` bailout in `word_to_rat`
+        let bad_non_tup = rt
+            .heap
+            .alloc_atom_payload(INTERNAL_RAT_TAG, Word::int(1))
+            .unwrap();
+        assert_eq!(word_to_rat(&rt, bad_non_tup), None);
+        rt.heap.dec_rc(bad_non_tup).unwrap();
 
-    let t1 = rt.heap.alloc_tuple(&[Word::int(1)]).unwrap();
-    let bad_len = rt.heap.alloc_atom_payload(INTERNAL_RAT_TAG, t1).unwrap();
-    assert_eq!(word_to_rat(&rt, bad_len), None);
-    rt.heap.dec_rc(t1).unwrap();
-    rt.heap.dec_rc(bad_len).unwrap();
+        let t1 = rt.heap.alloc_tuple(&[Word::int(1)]).unwrap();
+        let bad_len = rt.heap.alloc_atom_payload(INTERNAL_RAT_TAG, t1).unwrap();
+        assert_eq!(word_to_rat(&rt, bad_len), None);
+        rt.heap.dec_rc(t1).unwrap();
+        rt.heap.dec_rc(bad_len).unwrap();
 
-    let t_bad_n = rt
-        .heap
-        .alloc_tuple(&[Word::bool(true), Word::int(1)])
-        .unwrap();
-    let bad_n = rt
-        .heap
-        .alloc_atom_payload(INTERNAL_RAT_TAG, t_bad_n)
-        .unwrap();
-    assert_eq!(word_to_rat(&rt, bad_n), None);
-    rt.heap.dec_rc(t_bad_n).unwrap();
-    rt.heap.dec_rc(bad_n).unwrap();
+        let t_bad_n = rt
+            .heap
+            .alloc_tuple(&[Word::bool(true), Word::int(1)])
+            .unwrap();
+        let bad_n = rt
+            .heap
+            .alloc_atom_payload(INTERNAL_RAT_TAG, t_bad_n)
+            .unwrap();
+        assert_eq!(word_to_rat(&rt, bad_n), None);
+        rt.heap.dec_rc(t_bad_n).unwrap();
+        rt.heap.dec_rc(bad_n).unwrap();
 
-    let t_bad_d = rt
-        .heap
-        .alloc_tuple(&[Word::int(1), Word::bool(false)])
-        .unwrap();
-    let bad_d = rt
-        .heap
-        .alloc_atom_payload(INTERNAL_RAT_TAG, t_bad_d)
-        .unwrap();
-    assert_eq!(word_to_rat(&rt, bad_d), None);
-    rt.heap.dec_rc(t_bad_d).unwrap();
-    rt.heap.dec_rc(bad_d).unwrap();
+        let t_bad_d = rt
+            .heap
+            .alloc_tuple(&[Word::int(1), Word::bool(false)])
+            .unwrap();
+        let bad_d = rt
+            .heap
+            .alloc_atom_payload(INTERNAL_RAT_TAG, t_bad_d)
+            .unwrap();
+        assert_eq!(word_to_rat(&rt, bad_d), None);
+        rt.heap.dec_rc(t_bad_d).unwrap();
+        rt.heap.dec_rc(bad_d).unwrap();
+    }
 
     // SAFETY: `ctx` and `atoms` are live for the duration of these calls.
     unsafe {
@@ -291,10 +339,10 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
                 ctx,
                 prim_opcode(op),
                 atoms,
-                a.tag,
-                a.payload,
-                b.tag,
-                b.payload,
+                a.tag(),
+                a.payload_bits(),
+                b.tag(),
+                b.payload_bits(),
             )
         };
         assert_eq!(
@@ -362,7 +410,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
                 ctx,
                 prim_opcode(PrimOp::Neg),
                 atoms,
-                Word::int(3).tag,
+                Word::int(3).tag(),
                 3
             ),
             Word::int(-3)
@@ -372,7 +420,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
                 ctx,
                 prim_opcode(PrimOp::Abs),
                 atoms,
-                Word::int(-3).tag,
+                Word::int(-3).tag(),
                 (-3i64) as u64
             ),
             Word::int(3)
@@ -382,7 +430,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
                 ctx,
                 prim_opcode(PrimOp::Not),
                 atoms,
-                Word::bool(true).tag,
+                Word::bool(true).tag(),
                 1
             ),
             Word::bool(false)
@@ -392,7 +440,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
                 ctx,
                 prim_opcode(PrimOp::BitNot),
                 atoms,
-                Word::int(0).tag,
+                Word::int(0).tag(),
                 0
             ),
             Word::int(-1)

@@ -297,173 +297,177 @@ fn build_bytes_slice_fn() -> Result<(ZirModule, ModuleRcPlan, AtomTable), Box<dy
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn r3_collections_perceus_reuse_and_zero_copy_scaling_suite() -> TestRes {
-    let fid = FuncId(0);
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let fid = FuncId(0);
 
-    // 1. PVec unique in-place set reuse: scales BOTH PVec length AND update steps
-    //    (1_024 -> 8_192, powers of two) with fresh RtContext/PVec built outside timing.
-    let (m_set, rc_set, atoms_set) = build_pvec_set_loop()?;
-    let jit_set = JitModule::compile(
-        &m_set,
-        &rc_set,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: atoms_set,
-        },
-    )?;
-    assert_eq!(jit_set.opt_stats().tail_calls_lowered, 1);
-    let rep_set = check_scaling_fresh(
-        "zed_codegen_pvec_unique_set_reuse",
-        1_024,
-        3,
-        |n| {
-            assert!(n.is_power_of_two());
-            let mut rt = RtContext::new(32);
-            let init: Vec<Word> = (0..n as i64).map(Word::int).collect();
-            let pv = rt.heap.alloc_pvec(&init).expect("alloc_pvec");
-            (rt, pv, n as i64)
-        },
-        |(mut rt, pv, n)| {
-            let mask = n - 1;
-            let out = jit_set
-                .call_func(fid, &mut rt, &[Word::int(n), Word::int(mask), pv])
-                .expect("pvec_set_loop call must succeed");
-            assert_eq!(rt.heap.pvec_len(out).expect("pvec_len"), n as u64);
-            assert!(rt.heap.stats().total_reuses >= (n - 4) as u64);
-            rt.heap.dec_rc(pv).expect("dec_rc pv");
-            rt.heap.dec_rc(out).expect("dec_rc out");
-            assert_eq!(rt.heap.live_objects(), 0);
-            out
-        },
-    )?;
-    // Initial pass over all `n` slots of the borrowed entry PVec copies each leaf at most once
-    // (O(n) bytes <= 9.0x; an O(N) full-copy bug per set would explode to 64x work & bytes!),
-    // while in-place reuse handles every subsequent slot update (`total_reuses >= n - 4`).
-    assert_scaling(&rep_set, BytesExpectation::MustAllocate, PREFERRED_RATIO);
+        // 1. PVec unique in-place set reuse: scales BOTH PVec length AND update steps
+        //    (1_024 -> 8_192, powers of two) with fresh RtContext/PVec built outside timing.
+        let (m_set, rc_set, atoms_set) = build_pvec_set_loop()?;
+        let jit_set = JitModule::compile(
+            &m_set,
+            &rc_set,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: atoms_set,
+            },
+        )?;
+        assert_eq!(jit_set.opt_stats().tail_calls_lowered, 1);
+        let rep_set = check_scaling_fresh(
+            "zed_codegen_pvec_unique_set_reuse",
+            1_024,
+            3,
+            |n| {
+                assert!(n.is_power_of_two());
+                let mut rt = RtContext::new(32);
+                let init: Vec<Word> = (0..n as i64).map(Word::int).collect();
+                let pv = rt.heap.alloc_pvec(&init).expect("alloc_pvec");
+                (rt, pv, n as i64)
+            },
+            |(mut rt, pv, n)| {
+                let mask = n - 1;
+                let out = jit_set
+                    .call_func(fid, &mut rt, &[Word::int(n), Word::int(mask), pv])
+                    .expect("pvec_set_loop call must succeed");
+                assert_eq!(rt.heap.pvec_len(out).expect("pvec_len"), n as u64);
+                assert!(rt.heap.stats().total_reuses >= (n - 4) as u64);
+                rt.heap.dec_rc(pv).expect("dec_rc pv");
+                rt.heap.dec_rc(out).expect("dec_rc out");
+                assert_eq!(rt.heap.live_objects(), 0);
+                out
+            },
+        )?;
+        // Initial pass over all `n` slots of the borrowed entry PVec copies each leaf at most once
+        // (O(n) bytes <= 9.0x; an O(N) full-copy bug per set would explode to 64x work & bytes!),
+        // while in-place reuse handles every subsequent slot update (`total_reuses >= n - 4`).
+        assert_scaling(&rep_set, BytesExpectation::MustAllocate, PREFERRED_RATIO);
 
-    // 2. PVec push loop: O(N) work and O(N) bytes (<= 9.0x)
-    let (m_push, rc_push, atoms_push) = build_pvec_push_loop()?;
-    let jit_push = JitModule::compile(
-        &m_push,
-        &rc_push,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: atoms_push,
-        },
-    )?;
-    assert_eq!(jit_push.opt_stats().tail_calls_lowered, 1);
-    let rep_push = check_scaling_fresh(
-        "zed_codegen_pvec_push_loop",
-        2_000,
-        3,
-        |n| {
-            let mut rt = RtContext::new(32);
-            let pv = rt.heap.alloc_pvec_empty().expect("alloc_pvec_empty");
-            (rt, pv, n as i64)
-        },
-        |(mut rt, pv, n)| {
-            let out = jit_push
-                .call_func(fid, &mut rt, &[Word::int(n), pv])
-                .expect("pvec_push_loop call must succeed");
-            assert_eq!(rt.heap.pvec_len(out).expect("pvec_len"), n as u64);
-            rt.heap.dec_rc(pv).expect("dec_rc pv");
-            rt.heap.dec_rc(out).expect("dec_rc out");
-            assert_eq!(rt.heap.live_objects(), 0);
-            out
-        },
-    )?;
-    assert_scaling(&rep_push, BytesExpectation::MustAllocate, PREFERRED_RATIO);
+        // 2. PVec push loop: O(N) work and O(N) bytes (<= 9.0x)
+        let (m_push, rc_push, atoms_push) = build_pvec_push_loop()?;
+        let jit_push = JitModule::compile(
+            &m_push,
+            &rc_push,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: atoms_push,
+            },
+        )?;
+        assert_eq!(jit_push.opt_stats().tail_calls_lowered, 1);
+        let rep_push = check_scaling_fresh(
+            "zed_codegen_pvec_push_loop",
+            2_000,
+            3,
+            |n| {
+                let mut rt = RtContext::new(32);
+                let pv = rt.heap.alloc_pvec_empty().expect("alloc_pvec_empty");
+                (rt, pv, n as i64)
+            },
+            |(mut rt, pv, n)| {
+                let out = jit_push
+                    .call_func(fid, &mut rt, &[Word::int(n), pv])
+                    .expect("pvec_push_loop call must succeed");
+                assert_eq!(rt.heap.pvec_len(out).expect("pvec_len"), n as u64);
+                rt.heap.dec_rc(pv).expect("dec_rc pv");
+                rt.heap.dec_rc(out).expect("dec_rc out");
+                assert_eq!(rt.heap.live_objects(), 0);
+                out
+            },
+        )?;
+        assert_scaling(&rep_push, BytesExpectation::MustAllocate, PREFERRED_RATIO);
 
-    // 3. PMap unique existing-key update reuse: scales BOTH map key count AND updates
-    //    (512 -> 4_096, powers of two) with fresh RtContext/PMap built outside timing.
-    let (m_map, rc_map, atoms_map) = build_pmap_update_loop()?;
-    let jit_map = JitModule::compile(
-        &m_map,
-        &rc_map,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: atoms_map,
-        },
-    )?;
-    assert_eq!(jit_map.opt_stats().tail_calls_lowered, 1);
-    let rep_map = check_scaling_fresh(
-        "zed_codegen_pmap_unique_update_reuse",
-        512,
-        3,
-        |n| {
-            assert!(n.is_power_of_two());
-            let mut rt = RtContext::new(32);
-            let pairs: Vec<(Word, Word)> = (0..n as i64)
-                .map(|k| (Word::int(k), Word::int(0)))
-                .collect();
-            let pm = rt.heap.alloc_pmap(&pairs).expect("alloc_pmap");
-            (rt, pm, n as i64)
-        },
-        |(mut rt, pm, n)| {
-            let mask = n - 1;
-            let out = jit_map
-                .call_func(fid, &mut rt, &[Word::int(n), Word::int(mask), pm])
-                .expect("pmap_upd_loop call must succeed");
-            assert_eq!(rt.heap.pmap_len(out).expect("pmap_len"), n as u64);
-            assert!(rt.heap.stats().total_reuses >= (n - 32) as u64);
-            rt.heap.dec_rc(pm).expect("dec_rc pm");
-            rt.heap.dec_rc(out).expect("dec_rc out");
-            assert_eq!(rt.heap.live_objects(), 0);
-            out
-        },
-    )?;
-    assert_scaling(&rep_map, BytesExpectation::MustAllocate, PREFERRED_RATIO);
+        // 3. PMap unique existing-key update reuse: scales BOTH map key count AND updates
+        //    (512 -> 4_096, powers of two) with fresh RtContext/PMap built outside timing.
+        let (m_map, rc_map, atoms_map) = build_pmap_update_loop()?;
+        let jit_map = JitModule::compile(
+            &m_map,
+            &rc_map,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: atoms_map,
+            },
+        )?;
+        assert_eq!(jit_map.opt_stats().tail_calls_lowered, 1);
+        let rep_map = check_scaling_fresh(
+            "zed_codegen_pmap_unique_update_reuse",
+            512,
+            3,
+            |n| {
+                assert!(n.is_power_of_two());
+                let mut rt = RtContext::new(32);
+                let pairs: Vec<(Word, Word)> = (0..n as i64)
+                    .map(|k| (Word::int(k), Word::int(0)))
+                    .collect();
+                let pm = rt.heap.alloc_pmap(&pairs).expect("alloc_pmap");
+                (rt, pm, n as i64)
+            },
+            |(mut rt, pm, n)| {
+                let mask = n - 1;
+                let out = jit_map
+                    .call_func(fid, &mut rt, &[Word::int(n), Word::int(mask), pm])
+                    .expect("pmap_upd_loop call must succeed");
+                assert_eq!(rt.heap.pmap_len(out).expect("pmap_len"), n as u64);
+                assert!(rt.heap.stats().total_reuses >= (n - 32) as u64);
+                rt.heap.dec_rc(pm).expect("dec_rc pm");
+                rt.heap.dec_rc(out).expect("dec_rc out");
+                assert_eq!(rt.heap.live_objects(), 0);
+                out
+            },
+        )?;
+        assert_scaling(&rep_map, BytesExpectation::MustAllocate, PREFERRED_RATIO);
 
-    // 4. Bytes.slice zero-copy across 1x -> 8x backing buffer size (8 KB -> 64 KB):
-    //    1.00x work AND 1.00x bytes on slicing proves zero backing-buffer copy!
-    let (m_bs, rc_bs, atoms_bs) = build_bytes_slice_fn()?;
-    let jit_bs = JitModule::compile(
-        &m_bs,
-        &rc_bs,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: atoms_bs,
-        },
-    )?;
-    let mut rt_s = RtContext::default();
-    let mut rt_l = RtContext::default();
-    let small_buf = rt_s.heap.alloc_bytes(&vec![7u8; 8_192])?;
-    let large_buf = rt_l.heap.alloc_bytes(&vec![7u8; 65_536])?;
-    let rep_bs = check_scaling_allocating(
-        "zed_codegen_bytes_slice_zero_copy",
-        8_192,
-        3,
-        |sz| sz,
-        |&sz| {
-            let (rt, buf) = if sz == 8_192 {
-                (&mut rt_s, small_buf)
-            } else {
-                (&mut rt_l, large_buf)
-            };
-            let end = sz as i64 - 16;
-            let mut acc = 0i64;
-            let mut expected_sum = 0i64;
-            for i in 0..2_000i64 {
-                let word = jit_bs
-                    .call_func(fid, rt, &[buf, Word::int(i), Word::int(end)])
-                    .expect("slice_bytes call must succeed");
-                let expected_len = end - i;
-                assert_eq!(word, Word::int(expected_len));
-                acc += expected_len;
-                expected_sum += expected_len;
-            }
-            assert_eq!(acc, expected_sum);
-            acc
-        },
-    )?;
-    assert_scaling(&rep_bs, BytesExpectation::MustAllocate, 1.15);
-    rt_s.heap.dec_rc(small_buf)?;
-    rt_l.heap.dec_rc(large_buf)?;
-    assert_eq!(rt_s.heap.live_objects(), 0);
-    assert_eq!(rt_l.heap.live_objects(), 0);
-    Ok(())
+        // 4. Bytes.slice zero-copy across 1x -> 8x backing buffer size (8 KB -> 64 KB):
+        //    1.00x work AND 1.00x bytes on slicing proves zero backing-buffer copy!
+        let (m_bs, rc_bs, atoms_bs) = build_bytes_slice_fn()?;
+        let jit_bs = JitModule::compile(
+            &m_bs,
+            &rc_bs,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: atoms_bs,
+            },
+        )?;
+        let mut rt_s = RtContext::default();
+        let mut rt_l = RtContext::default();
+        let small_buf = rt_s.heap.alloc_bytes(&vec![7u8; 8_192])?;
+        let large_buf = rt_l.heap.alloc_bytes(&vec![7u8; 65_536])?;
+        let rep_bs = check_scaling_allocating(
+            "zed_codegen_bytes_slice_zero_copy",
+            8_192,
+            3,
+            |sz| sz,
+            |&sz| {
+                let (rt, buf) = if sz == 8_192 {
+                    (&mut rt_s, small_buf)
+                } else {
+                    (&mut rt_l, large_buf)
+                };
+                let end = sz as i64 - 16;
+                let mut acc = 0i64;
+                let mut expected_sum = 0i64;
+                for i in 0..2_000i64 {
+                    let word = jit_bs
+                        .call_func(fid, rt, &[buf, Word::int(i), Word::int(end)])
+                        .expect("slice_bytes call must succeed");
+                    let expected_len = end - i;
+                    assert_eq!(word, Word::int(expected_len));
+                    acc += expected_len;
+                    expected_sum += expected_len;
+                }
+                assert_eq!(acc, expected_sum);
+                acc
+            },
+        )?;
+        assert_scaling(&rep_bs, BytesExpectation::MustAllocate, 1.15);
+        rt_s.heap.dec_rc(small_buf)?;
+        rt_l.heap.dec_rc(large_buf)?;
+        assert_eq!(rt_s.heap.live_objects(), 0);
+        assert_eq!(rt_l.heap.live_objects(), 0);
+        Ok(())
+    }
 }

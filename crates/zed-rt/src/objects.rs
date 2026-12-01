@@ -12,7 +12,7 @@ impl RtHeap {
     fn validate_words(&self, items: &[Word]) -> Result<(), RtError> {
         for &w in items {
             if !w.is_scalar() {
-                self.header(w)?;
+                self.header_inner(w)?;
             }
         }
         Ok(())
@@ -26,13 +26,13 @@ impl RtHeap {
 
     /// Allocates an immutable [`ObjTag::Tuple`] copying `items` and retaining every
     /// heap child reference.
-    pub fn alloc_tuple(&mut self, items: &[Word]) -> Result<Word, RtError> {
+    pub(crate) fn alloc_tuple_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
         self.alloc_word_seq(ObjTag::Tuple, items)
     }
 
     /// Allocates a flat [`ObjTag::Array`] copying `items` and retaining every
     /// heap child reference.
-    pub fn alloc_array(&mut self, items: &[Word]) -> Result<Word, RtError> {
+    pub(crate) fn alloc_array_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
         self.alloc_word_seq(ObjTag::Array, items)
     }
 
@@ -54,18 +54,18 @@ impl RtHeap {
     }
 
     /// Returns the elements of a live [`ObjTag::Tuple`].
-    pub fn tuple_items(&self, word: Word) -> Result<&[Word], RtError> {
+    pub(crate) fn tuple_items_inner(&self, word: Word) -> Result<&[Word], RtError> {
         self.word_seq_items(word, ObjTag::Tuple)
     }
 
     /// Returns the elements of a live [`ObjTag::Array`].
-    pub fn array_items(&self, word: Word) -> Result<&[Word], RtError> {
+    pub(crate) fn array_items_inner(&self, word: Word) -> Result<&[Word], RtError> {
         self.word_seq_items(word, ObjTag::Array)
     }
 
     fn word_seq_items(&self, word: Word, expected: ObjTag) -> Result<&[Word], RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != expected {
             return Err(RtError::TagMismatch {
                 expected,
@@ -76,8 +76,8 @@ impl RtHeap {
     }
 
     /// Reads element `idx` of a live [`ObjTag::Tuple`] in `O(1)`.
-    pub fn tuple_get(&self, word: Word, idx: usize) -> Result<Word, RtError> {
-        let items = self.tuple_items(word)?;
+    pub(crate) fn tuple_get_inner(&self, word: Word, idx: usize) -> Result<Word, RtError> {
+        let items = self.tuple_items_inner(word)?;
         items.get(idx).copied().ok_or(RtError::OutOfBounds {
             index: idx,
             len: items.len(),
@@ -85,8 +85,8 @@ impl RtHeap {
     }
 
     /// Reads element `idx` of a live [`ObjTag::Array`] in `O(1)`.
-    pub fn array_get(&self, word: Word, idx: usize) -> Result<Word, RtError> {
-        let items = self.array_items(word)?;
+    pub(crate) fn array_get_inner(&self, word: Word, idx: usize) -> Result<Word, RtError> {
+        let items = self.array_items_inner(word)?;
         items.get(idx).copied().ok_or(RtError::OutOfBounds {
             index: idx,
             len: items.len(),
@@ -97,7 +97,7 @@ impl RtHeap {
     /// via Perceus when `old` is uniquely owned (`refcount == 1`).
     ///
     /// Consumes one ownership reference to `old` and retains `new_val`.
-    pub fn tuple_set_or_reuse(
+    pub(crate) fn tuple_set_or_reuse_inner(
         &mut self,
         old: Word,
         idx: usize,
@@ -110,7 +110,7 @@ impl RtHeap {
     /// via Perceus when `old` is uniquely owned (`refcount == 1`).
     ///
     /// Consumes one ownership reference to `old` and retains `new_val`.
-    pub fn array_set_or_reuse(
+    pub(crate) fn array_set_or_reuse_inner(
         &mut self,
         old: Word,
         idx: usize,
@@ -120,8 +120,13 @@ impl RtHeap {
     }
 
     /// Allocates a new array containing `arr[start..end]`, retaining sliced children.
-    pub fn array_slice(&mut self, arr: Word, start: usize, end: usize) -> Result<Word, RtError> {
-        let len = self.array_items(arr)?.len();
+    pub(crate) fn array_slice_inner(
+        &mut self,
+        arr: Word,
+        start: usize,
+        end: usize,
+    ) -> Result<Word, RtError> {
+        let len = self.array_items_inner(arr)?.len();
         if start > end || end > len {
             return Err(RtError::OutOfBounds {
                 index: end.max(start),
@@ -149,7 +154,11 @@ impl RtHeap {
     }
 
     /// Allocates a tagged failure/variant atom carrying one payload [`Word`].
-    pub fn alloc_atom_payload(&mut self, atom_id: u32, payload: Word) -> Result<Word, RtError> {
+    pub(crate) fn alloc_atom_payload_inner(
+        &mut self,
+        atom_id: u32,
+        payload: Word,
+    ) -> Result<Word, RtError> {
         self.validate_words(&[payload])?;
         let ptr = self.alloc_raw(RcHeader {
             refcount: 1,
@@ -166,9 +175,9 @@ impl RtHeap {
     }
 
     /// Returns `(atom_id, payload)` for a live [`ObjTag::AtomPayload`].
-    pub fn atom_payload_parts(&self, word: Word) -> Result<(u32, Word), RtError> {
+    pub(crate) fn atom_payload_parts_inner(&self, word: Word) -> Result<(u32, Word), RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::AtomPayload {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::AtomPayload,
@@ -182,13 +191,13 @@ impl RtHeap {
     /// `AtomPayload` or 1-element `Tuple`/`Array`) in place for a new `AtomPayload`.
     ///
     /// Consumes one ownership reference to `old` and retains `payload`.
-    pub fn atom_payload_or_reuse(
+    pub(crate) fn atom_payload_or_reuse_inner(
         &mut self,
         old: Word,
         atom_id: u32,
         payload: Word,
     ) -> Result<Word, RtError> {
-        self.inc_rc(payload)?;
+        self.inc_rc_inner(payload)?;
         let res = self.try_reuse_or_alloc(
             old,
             RcHeader {
@@ -203,13 +212,13 @@ impl RtHeap {
             |ptr| Self::write_words_at(ptr, &[payload]),
         );
         if res.is_err() {
-            let _ = self.dec_rc(payload);
+            let _ = self.dec_rc_inner(payload);
         }
         res
     }
 
     /// Allocates a [`ObjTag::Closure`] storing `fn_ptr`, `arity`, and captured [`Word`]s.
-    pub fn alloc_closure(
+    pub(crate) fn alloc_closure_inner(
         &mut self,
         fn_ptr: usize,
         arity: u16,
@@ -232,9 +241,9 @@ impl RtHeap {
     }
 
     /// Returns `(fn_ptr, arity, captures)` for a live [`ObjTag::Closure`].
-    pub fn closure_info(&self, word: Word) -> Result<(usize, u16, &[Word]), RtError> {
+    pub(crate) fn closure_info_inner(&self, word: Word) -> Result<(usize, u16, &[Word]), RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::Closure {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::Closure,
@@ -275,9 +284,9 @@ impl RtHeap {
     }
 
     /// Returns `(sign, limbs)` for a live [`ObjTag::BigInt`] (`sign` is `-1`, `0`, or `1`).
-    pub fn bigint_parts(&self, word: Word) -> Result<(i8, &[u64]), RtError> {
+    pub(crate) fn bigint_parts_inner(&self, word: Word) -> Result<(i8, &[u64]), RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::BigInt {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::BigInt,

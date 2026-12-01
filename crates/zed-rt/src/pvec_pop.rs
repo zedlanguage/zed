@@ -13,7 +13,7 @@ impl RtHeap {
     ///
     /// Consumes one ownership reference to `old` on `Ok`; both returned words are owned
     /// by the caller. Uses Perceus in-place reuse when uniquely owned.
-    pub fn pvec_pop(&mut self, old: Word) -> Result<(Word, Word), RtError> {
+    pub(crate) fn pvec_pop_inner(&mut self, old: Word) -> Result<(Word, Word), RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds { index: 0, len: 0 });
@@ -39,7 +39,7 @@ impl RtHeap {
     /// Pre-allocates the 2-tuple before mutating or consuming `old` so that `old` remains
     /// strictly untouched and unconsumed on every `Err` (including `OutOfMemory`).
     pub(crate) fn pvec_pop_tuple(&mut self, old: Word) -> Result<Word, RtError> {
-        let len = self.pvec_len(old)?;
+        let len = self.pvec_len_inner(old)?;
         if len == 0 {
             return Err(RtError::OutOfBounds { index: 0, len: 0 });
         }
@@ -54,7 +54,7 @@ impl RtHeap {
         })?;
         Self::write_words_at(tup_ptr, &[Word::unit(), Word::unit()]);
         let tup = Self::word_from_ptr(tup_ptr);
-        match self.pvec_pop(old) {
+        match self.pvec_pop_inner(old) {
             Ok((new_vec, popped)) => {
                 Self::write_words_at(tup_ptr, &[new_vec, popped]);
                 Ok(tup)

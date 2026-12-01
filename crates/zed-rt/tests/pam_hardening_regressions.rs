@@ -82,405 +82,418 @@ impl AugMonoid<i64, i64> for UnwindOnNegMonoid {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn pam_reentrant_singleton_panic_safety_range_keys_and_checked_ctors() -> TestRes {
-    // Reentrant share()/drop() on the EXACT singleton root inside PamOrder
-    // and traversal callbacks while `&PamBody` is held (zero UB under Stacked/Tree Borrows).
-    let singleton: PamTree<i64, i64, SumI64> = PamTree::singleton(10, 42)?;
-    struct ReentrantOrd<'a>(&'a PamTree<i64, i64, SumI64>);
-    impl PamOrder<i64> for ReentrantOrd<'_> {
-        fn cmp_keys(&self, a: &i64, b: &i64) -> Result<Ordering, PamError> {
-            if let Ok(copy) = self.0.share() {
-                drop(copy);
-            }
-            Ok(a.cmp(b))
-        }
-    }
-    let rord = ReentrantOrd(&singleton);
-    assert_eq!(singleton.lookup_by(&rord, &10)?, Some(&42));
-    assert_eq!(singleton.prefix_summary_by(&rord, &10)?, 42);
-    assert_eq!(singleton.range_summary_by(&rord, &5, &15)?, 42);
-    let kept = singleton.filter(|_, _| {
-        if let Ok(c) = singleton.share() {
-            drop(c);
-        }
-        true
-    })?;
-    assert_eq!(kept.summary(), 42);
-    let mapped: PamTree<i64, i64, SumI64> = singleton.map_values(|_, v| {
-        if let Ok(c) = singleton.share() {
-            drop(c);
-        }
-        *v + 1
-    })?;
-    assert_eq!(mapped.summary(), 43);
-    assert_eq!(
-        singleton.map_reduce(
-            |_, v| {
-                if let Ok(c) = singleton.share() {
-                    drop(c);
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        // Reentrant share()/drop() on the EXACT singleton root inside PamOrder
+        // and traversal callbacks while `&PamBody` is held (zero UB under Stacked/Tree Borrows).
+        let singleton: PamTree<i64, i64, SumI64> = PamTree::singleton(10, 42)?;
+        struct ReentrantOrd<'a>(&'a PamTree<i64, i64, SumI64>);
+        impl PamOrder<i64> for ReentrantOrd<'_> {
+            fn cmp_keys(&self, a: &i64, b: &i64) -> Result<Ordering, PamError> {
+                if let Ok(copy) = self.0.share() {
+                    drop(copy);
                 }
-                *v
-            },
-            0,
-            |a, b| a + b
-        ),
-        42
-    );
-
-    // Comparator Err in from_sorted_checked, short ExactSizeIterator,
-    // unwinding M::from_entry in alloc_node, and unwinding combine/on_* in union/intersect/join3/map.
-    struct FailCmp;
-    impl PamOrder<i64> for FailCmp {
-        fn cmp_keys(&self, _: &i64, _: &i64) -> Result<Ordering, PamError> {
-            Err(PamError::KeyCompare(RtError::NotHeapPtr { tag: 0 }))
+                Ok(a.cmp(b))
+            }
         }
-    }
-    let mut b = PamBudget::new();
-    let err_cmp: Result<PamTree<i64, i64, SumI64>, _> =
-        PamTree::from_sorted_checked_by_budgeted(&FailCmp, [(1, 1), (2, 2)], &mut Some(&mut b));
-    assert!(matches!(err_cmp, Err(PamError::KeyCompare(_))));
-    assert_eq!(b.stats().live_nodes, 0);
+        let rord = ReentrantOrd(&singleton);
+        assert_eq!(singleton.lookup_by(&rord, &10)?, Some(&42));
+        assert_eq!(singleton.prefix_summary_by(&rord, &10)?, 42);
+        assert_eq!(singleton.range_summary_by(&rord, &5, &15)?, 42);
+        let kept = singleton.filter(|_, _| {
+            if let Ok(c) = singleton.share() {
+                drop(c);
+            }
+            true
+        })?;
+        assert_eq!(kept.summary(), 42);
+        let mapped: PamTree<i64, i64, SumI64> = singleton.map_values(|_, v| {
+            if let Ok(c) = singleton.share() {
+                drop(c);
+            }
+            *v + 1
+        })?;
+        assert_eq!(mapped.summary(), 43);
+        assert_eq!(
+            singleton.map_reduce(
+                |_, v| {
+                    if let Ok(c) = singleton.share() {
+                        drop(c);
+                    }
+                    *v
+                },
+                0,
+                |a, b| a + b
+            ),
+            42
+        );
 
-    let short = ShortExactIter {
-        emitted: 0,
-        actual: 2,
-        claimed: 6,
-    };
-    let err_short: Result<PamTree<i64, i64, SumI64>, _> =
-        PamTree::from_sorted_budgeted(short, &mut Some(&mut b));
-    assert_eq!(err_short.err(), Some(PamError::UnsortedInput));
-    assert_eq!(b.stats().live_nodes, 0);
+        // Comparator Err in from_sorted_checked, short ExactSizeIterator,
+        // unwinding M::from_entry in alloc_node, and unwinding combine/on_* in union/intersect/join3/map.
+        struct FailCmp;
+        impl PamOrder<i64> for FailCmp {
+            fn cmp_keys(&self, _: &i64, _: &i64) -> Result<Ordering, PamError> {
+                Err(PamError::KeyCompare(RtError::NotHeapPtr { tag: 0 }))
+            }
+        }
+        let mut b = PamBudget::new();
+        let err_cmp: Result<PamTree<i64, i64, SumI64>, _> =
+            PamTree::from_sorted_checked_by_budgeted(&FailCmp, [(1, 1), (2, 2)], &mut Some(&mut b));
+        assert!(matches!(err_cmp, Err(PamError::KeyCompare(_))));
+        assert_eq!(b.stats().live_nodes, 0);
 
-    // Short ExactSizeIterator hitting `BuildStep::TakeMid` exhaustion (claimed 3, actual 1).
-    let short_mid = ShortExactIter {
-        emitted: 0,
-        actual: 1,
-        claimed: 3,
-    };
-    let err_mid: Result<PamTree<i64, i64, SumI64>, _> =
-        PamTree::from_sorted_budgeted(short_mid, &mut Some(&mut b));
-    assert_eq!(err_mid.err(), Some(PamError::UnsortedInput));
-    assert_eq!(b.stats().live_nodes, 0);
+        let short = ShortExactIter {
+            emitted: 0,
+            actual: 2,
+            claimed: 6,
+        };
+        let err_short: Result<PamTree<i64, i64, SumI64>, _> =
+            PamTree::from_sorted_budgeted(short, &mut Some(&mut b));
+        assert_eq!(err_short.err(), Some(PamError::UnsortedInput));
+        assert_eq!(b.stats().live_nodes, 0);
 
-    let left_ok: PamTree<i64, i64, UnwindOnNegMonoid> =
-        PamTree::singleton_budgeted(1, 5, &mut Some(&mut b))?;
-    let right_ok: PamTree<i64, i64, UnwindOnNegMonoid> =
-        PamTree::singleton_budgeted(3, 7, &mut Some(&mut b))?;
-    let unwound_join = catch_unwind(AssertUnwindSafe(|| {
-        let _ = PamTree::join_budgeted(left_ok, 2, -1, right_ok, &mut Some(&mut b));
-    }));
-    assert!(unwound_join.is_err());
-    assert_eq!(b.stats().live_nodes, 0);
+        // Short ExactSizeIterator hitting `BuildStep::TakeMid` exhaustion (claimed 3, actual 1).
+        let short_mid = ShortExactIter {
+            emitted: 0,
+            actual: 1,
+            claimed: 3,
+        };
+        let err_mid: Result<PamTree<i64, i64, SumI64>, _> =
+            PamTree::from_sorted_budgeted(short_mid, &mut Some(&mut b));
+        assert_eq!(err_mid.err(), Some(PamError::UnsortedInput));
+        assert_eq!(b.stats().live_nodes, 0);
 
-    let ta: PamTree<i64, i64, SumI64> =
-        PamTree::from_sorted_budgeted([(1, 1), (2, 2), (3, 3), (4, 4)], &mut Some(&mut b))?;
-    let tb: PamTree<i64, i64, SumI64> =
-        PamTree::from_sorted_budgeted([(2, 20), (3, 30), (5, 50)], &mut Some(&mut b))?;
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            let _ = PamTree::union_with_by_budgeted(
-                &ta,
-                &tb,
-                &StdOrd,
-                |_, _, _| resume_unwind(Box::new("union unwind")),
-                &mut Some(&mut b),
-            );
-        }))
-        .is_err()
-    );
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            let _: Result<PamTree<i64, i64, SumI64>, _> = PamTree::intersect_with_by_budgeted(
-                &ta,
-                &tb,
-                &StdOrd,
-                |_, _, _| resume_unwind(Box::new("intersect unwind")),
-                &mut Some(&mut b),
-            );
-        }))
-        .is_err()
-    );
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            let _: Result<PamTree<i64, i64, SumI64>, _> = PamTree::join3_by_budgeted(
-                &ta,
-                &tb,
-                &StdOrd,
-                Join3Policy::outer_join(),
-                |_, _| resume_unwind(Box::new("left unwind")),
-                |_, _, _| resume_unwind(Box::new("both unwind")),
-                |_, _| resume_unwind(Box::new("right unwind")),
-                &mut Some(&mut b),
-            );
-        }))
-        .is_err()
-    );
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            let _: Result<PamTree<i64, i64, SumI64>, _> = ta.map_values_budgeted(
-                |_, _| -> i64 { resume_unwind(Box::new("map unwind")) },
-                &mut Some(&mut b),
-            );
-        }))
-        .is_err()
-    );
-    ta.drop_budgeted(&mut b);
-    tb.drop_budgeted(&mut b);
-    assert_eq!(b.stats().live_nodes, 0);
+        let left_ok: PamTree<i64, i64, UnwindOnNegMonoid> =
+            PamTree::singleton_budgeted(1, 5, &mut Some(&mut b))?;
+        let right_ok: PamTree<i64, i64, UnwindOnNegMonoid> =
+            PamTree::singleton_budgeted(3, 7, &mut Some(&mut b))?;
+        let unwound_join = catch_unwind(AssertUnwindSafe(|| {
+            let _ = PamTree::join_budgeted(left_ok, 2, -1, right_ok, &mut Some(&mut b));
+        }));
+        assert!(unwound_join.is_err());
+        assert_eq!(b.stats().live_nodes, 0);
 
-    // range_by preserves exact stored key (coarse PamOrder summary parity + WordOrder live key).
-    let coarse_entries = [
-        (
-            TaggedKey {
-                bucket: 1,
-                tag_id: 100,
-            },
-            1,
-        ),
-        (
-            TaggedKey {
-                bucket: 2,
-                tag_id: 200,
-            },
+        let ta: PamTree<i64, i64, SumI64> =
+            PamTree::from_sorted_budgeted([(1, 1), (2, 2), (3, 3), (4, 4)], &mut Some(&mut b))?;
+        let tb: PamTree<i64, i64, SumI64> =
+            PamTree::from_sorted_budgeted([(2, 20), (3, 30), (5, 50)], &mut Some(&mut b))?;
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = PamTree::union_with_by_budgeted(
+                    &ta,
+                    &tb,
+                    &StdOrd,
+                    |_, _, _| resume_unwind(Box::new("union unwind")),
+                    &mut Some(&mut b),
+                );
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<PamTree<i64, i64, SumI64>, _> = PamTree::intersect_with_by_budgeted(
+                    &ta,
+                    &tb,
+                    &StdOrd,
+                    |_, _, _| resume_unwind(Box::new("intersect unwind")),
+                    &mut Some(&mut b),
+                );
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<PamTree<i64, i64, SumI64>, _> = PamTree::join3_by_budgeted(
+                    &ta,
+                    &tb,
+                    &StdOrd,
+                    Join3Policy::outer_join(),
+                    |_, _| resume_unwind(Box::new("left unwind")),
+                    |_, _, _| resume_unwind(Box::new("both unwind")),
+                    |_, _| resume_unwind(Box::new("right unwind")),
+                    &mut Some(&mut b),
+                );
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<PamTree<i64, i64, SumI64>, _> = ta.map_values_budgeted(
+                    |_, _| -> i64 { resume_unwind(Box::new("map unwind")) },
+                    &mut Some(&mut b),
+                );
+            }))
+            .is_err()
+        );
+        ta.drop_budgeted(&mut b);
+        tb.drop_budgeted(&mut b);
+        assert_eq!(b.stats().live_nodes, 0);
+
+        // range_by preserves exact stored key (coarse PamOrder summary parity + WordOrder live key).
+        let coarse_entries = [
+            (
+                TaggedKey {
+                    bucket: 1,
+                    tag_id: 100,
+                },
+                1,
+            ),
+            (
+                TaggedKey {
+                    bucket: 2,
+                    tag_id: 200,
+                },
+                2,
+            ),
+            (
+                TaggedKey {
+                    bucket: 3,
+                    tag_id: 300,
+                },
+                3,
+            ),
+        ];
+        let coarse_t: PamTree<TaggedKey, i64, SumKeyTags> =
+            PamTree::from_sorted_checked_by(&BucketOrd, coarse_entries)?;
+        let probe_lo = TaggedKey {
+            bucket: 1,
+            tag_id: -999,
+        };
+        let probe_hi = TaggedKey {
+            bucket: 3,
+            tag_id: -999,
+        };
+        let sliced = coarse_t.range_by(&BucketOrd, &probe_lo, &probe_hi)?;
+        assert_eq!(
+            sliced.summary(),
+            coarse_t.range_summary_by(&BucketOrd, &probe_lo, &probe_hi)?
+        );
+        assert_eq!(sliced.summary(), 606);
+
+        let mut heap = RtHeap::new();
+        let k1 = heap.alloc_rope_str("alpha")?;
+        let k2 = heap.alloc_rope_str("beta")?;
+        let k3 = heap.alloc_rope_str("gamma")?;
+        let w_tree: PamTree<Word, i64, SumI64> = {
+            let ord = WordOrder::new(&heap);
+            PamTree::from_sorted_checked_by(&ord, [(k1, 1), (k2, 2), (k3, 3)])?
+        };
+        let probe_a = heap.alloc_rope_str("alpha")?;
+        let probe_g = heap.alloc_rope_str("gamma")?;
+        let w_sub = {
+            let ord = WordOrder::new(&heap);
+            w_tree.range_by(&ord, &probe_a, &probe_g)?
+        };
+        heap.dec_rc(probe_a)?;
+        heap.dec_rc(probe_g)?;
+        // Stored keys must still point to original `k1..k3`, never freed `probe_a`/`probe_g`!
+        let keys: Vec<String> = w_sub
+            .iter()
+            .map(|(w, _)| heap.rope_to_string(*w))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(keys, vec!["alpha", "beta", "gamma"]);
+        drop(w_sub);
+        drop(w_tree);
+        for w in [k1, k2, k3] {
+            heap.dec_rc(w)?;
+        }
+        assert_eq!(heap.live_objects(), 0);
+
+        // Unbudgeted tree dropped via drop_budgeted does not corrupt budget accounting.
+        let mut b2 = PamBudget::new();
+        let budgeted: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(1, 1, &mut Some(&mut b2))?;
+        let unbudgeted: PamTree<i64, i64, SumI64> = PamTree::singleton(2, 2)?;
+        unbudgeted.drop_budgeted(&mut b2);
+        assert_eq!(b2.stats().live_nodes, 1);
+        budgeted.drop_budgeted(&mut b2);
+        assert_eq!(b2.stats().live_nodes, 0);
+
+        // Checked join/join2/join_by/join2_by reject out-of-order & cmp errors with 0 leaks.
+        let mut b3 = PamBudget::new();
+        let lo_t: PamTree<i64, i64, SumI64> =
+            PamTree::from_sorted_budgeted([(10, 10), (20, 20)], &mut Some(&mut b3))?;
+        let hi_t: PamTree<i64, i64, SumI64> =
+            PamTree::from_sorted_budgeted([(5, 5), (15, 15)], &mut Some(&mut b3))?;
+        assert_eq!(
+            PamTree::join2_budgeted(lo_t, hi_t, &mut Some(&mut b3)).err(),
+            Some(PamError::UnsortedInput)
+        );
+        let jl1: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(10, 1, &mut Some(&mut b3))?;
+        let jr1: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
+        assert_eq!(
+            PamTree::join_budgeted(jl1, 5, 0, jr1, &mut Some(&mut b3)).err(),
+            Some(PamError::UnsortedInput)
+        );
+        let jl2: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b3))?;
+        let jr2: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
+        assert_eq!(
+            PamTree::join_budgeted(jl2, 25, 0, jr2, &mut Some(&mut b3)).err(),
+            Some(PamError::UnsortedInput)
+        );
+        let jl3: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b3))?;
+        let jr3: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
+        assert!(matches!(
+            PamTree::join_by_budgeted(jl3, &FailCmp, 10, 0, jr3, &mut Some(&mut b3)),
+            Err(PamError::KeyCompare(_))
+        ));
+        let jl4: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b3))?;
+        let jr4: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
+        assert!(matches!(
+            PamTree::join2_by_budgeted(jl4, &FailCmp, jr4, &mut Some(&mut b3)),
+            Err(PamError::KeyCompare(_))
+        ));
+        let j_ok: PamTree<i64, i64, SumI64> = PamTree::join_by(
+            PamTree::singleton(1, 1)?,
+            &StdOrd,
             2,
-        ),
-        (
-            TaggedKey {
-                bucket: 3,
-                tag_id: 300,
-            },
-            3,
-        ),
-    ];
-    let coarse_t: PamTree<TaggedKey, i64, SumKeyTags> =
-        PamTree::from_sorted_checked_by(&BucketOrd, coarse_entries)?;
-    let probe_lo = TaggedKey {
-        bucket: 1,
-        tag_id: -999,
-    };
-    let probe_hi = TaggedKey {
-        bucket: 3,
-        tag_id: -999,
-    };
-    let sliced = coarse_t.range_by(&BucketOrd, &probe_lo, &probe_hi)?;
-    assert_eq!(
-        sliced.summary(),
-        coarse_t.range_summary_by(&BucketOrd, &probe_lo, &probe_hi)?
-    );
-    assert_eq!(sliced.summary(), 606);
+            2,
+            PamTree::singleton(3, 3)?,
+        )?;
+        let j2_ok = PamTree::join2_by(j_ok, &StdOrd, PamTree::singleton(4, 4)?)?;
+        assert_eq!(j2_ok.len(), 4);
+        assert_eq!(b3.stats().live_nodes, 0);
 
-    let mut heap = RtHeap::new();
-    let k1 = heap.alloc_rope_str("alpha")?;
-    let k2 = heap.alloc_rope_str("beta")?;
-    let k3 = heap.alloc_rope_str("gamma")?;
-    let w_tree: PamTree<Word, i64, SumI64> = {
-        let ord = WordOrder::new(&heap);
-        PamTree::from_sorted_checked_by(&ord, [(k1, 1), (k2, 2), (k3, 3)])?
-    };
-    let probe_a = heap.alloc_rope_str("alpha")?;
-    let probe_g = heap.alloc_rope_str("gamma")?;
-    let w_sub = {
-        let ord = WordOrder::new(&heap);
-        w_tree.range_by(&ord, &probe_a, &probe_g)?
-    };
-    heap.dec_rc(probe_a)?;
-    heap.dec_rc(probe_g)?;
-    // Stored keys must still point to original `k1..k3`, never freed `probe_a`/`probe_g`!
-    let keys: Vec<String> = w_sub
-        .iter()
-        .map(|(w, _)| heap.rope_to_string(*w))
-        .collect::<Result<_, _>>()?;
-    assert_eq!(keys, vec!["alpha", "beta", "gamma"]);
-    drop(w_sub);
-    drop(w_tree);
-    for w in [k1, k2, k3] {
-        heap.dec_rc(w)?;
-    }
-    assert_eq!(heap.live_objects(), 0);
-
-    // Unbudgeted tree dropped via drop_budgeted does not corrupt budget accounting.
-    let mut b2 = PamBudget::new();
-    let budgeted: PamTree<i64, i64, SumI64> =
-        PamTree::singleton_budgeted(1, 1, &mut Some(&mut b2))?;
-    let unbudgeted: PamTree<i64, i64, SumI64> = PamTree::singleton(2, 2)?;
-    unbudgeted.drop_budgeted(&mut b2);
-    assert_eq!(b2.stats().live_nodes, 1);
-    budgeted.drop_budgeted(&mut b2);
-    assert_eq!(b2.stats().live_nodes, 0);
-
-    // Checked join/join2/join_by/join2_by reject out-of-order & cmp errors with 0 leaks.
-    let mut b3 = PamBudget::new();
-    let lo_t: PamTree<i64, i64, SumI64> =
-        PamTree::from_sorted_budgeted([(10, 10), (20, 20)], &mut Some(&mut b3))?;
-    let hi_t: PamTree<i64, i64, SumI64> =
-        PamTree::from_sorted_budgeted([(5, 5), (15, 15)], &mut Some(&mut b3))?;
-    assert_eq!(
-        PamTree::join2_budgeted(lo_t, hi_t, &mut Some(&mut b3)).err(),
-        Some(PamError::UnsortedInput)
-    );
-    let jl1: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(10, 1, &mut Some(&mut b3))?;
-    let jr1: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
-    assert_eq!(
-        PamTree::join_budgeted(jl1, 5, 0, jr1, &mut Some(&mut b3)).err(),
-        Some(PamError::UnsortedInput)
-    );
-    let jl2: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b3))?;
-    let jr2: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
-    assert_eq!(
-        PamTree::join_budgeted(jl2, 25, 0, jr2, &mut Some(&mut b3)).err(),
-        Some(PamError::UnsortedInput)
-    );
-    let jl3: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b3))?;
-    let jr3: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
-    assert!(matches!(
-        PamTree::join_by_budgeted(jl3, &FailCmp, 10, 0, jr3, &mut Some(&mut b3)),
-        Err(PamError::KeyCompare(_))
-    ));
-    let jl4: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b3))?;
-    let jr4: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(20, 2, &mut Some(&mut b3))?;
-    assert!(matches!(
-        PamTree::join2_by_budgeted(jl4, &FailCmp, jr4, &mut Some(&mut b3)),
-        Err(PamError::KeyCompare(_))
-    ));
-    let j_ok: PamTree<i64, i64, SumI64> = PamTree::join_by(
-        PamTree::singleton(1, 1)?,
-        &StdOrd,
-        2,
-        2,
-        PamTree::singleton(3, 3)?,
-    )?;
-    let j2_ok = PamTree::join2_by(j_ok, &StdOrd, PamTree::singleton(4, 4)?)?;
-    assert_eq!(j2_ok.len(), 4);
-    assert_eq!(b3.stats().live_nodes, 0);
-
-    let full: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
-        (0..16usize).map(|k| ((k as i64) * 2, k as i64)),
-        &mut Some(&mut b3),
-    )?;
-    let full_hold = full.share()?;
-    let allocs_before = b3.stats().total_allocs;
-    let (lt_empty, mv_lo, gt_all) =
-        full_hold
-            .share()?
-            .split_by_budgeted(&StdOrd, &-5, &mut Some(&mut b3))?;
-    assert!(lt_empty.is_empty() && mv_lo.is_none() && gt_all.len() == 16);
-    assert_eq!(b3.stats().total_allocs, allocs_before);
-    let (lt_all, mv_hi, gt_empty) =
-        full_hold
-            .share()?
-            .split_by_budgeted(&StdOrd, &999, &mut Some(&mut b3))?;
-    assert!(lt_all.len() == 16 && mv_hi.is_none() && gt_empty.is_empty());
-    assert_eq!(b3.stats().total_allocs, allocs_before);
-    for t in [lt_empty, gt_all, lt_all, gt_empty, full_hold, full] {
-        t.drop_budgeted(&mut b3);
-    }
-    assert_eq!(b3.stats().live_nodes, 0);
-
-    // Unwind zero-leak guards across filter_raw, from_sorted_checked_raw, split_kv_owned,
-    // split_kv_borrowed rejoin, join_by_budgeted, join2_by_budgeted, insert_by, remove_by.
-    struct PanicAtKey(i64);
-    impl PamOrder<i64> for PanicAtKey {
-        fn cmp_keys(&self, a: &i64, b: &i64) -> Result<Ordering, PamError> {
-            if *a == self.0 || *b == self.0 {
-                resume_unwind(Box::new("cmp panic"));
-            }
-            Ok(a.cmp(b))
+        let full: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
+            (0..16usize).map(|k| ((k as i64) * 2, k as i64)),
+            &mut Some(&mut b3),
+        )?;
+        let full_hold = full.share()?;
+        let allocs_before = b3.stats().total_allocs;
+        let (lt_empty, mv_lo, gt_all) =
+            full_hold
+                .share()?
+                .split_by_budgeted(&StdOrd, &-5, &mut Some(&mut b3))?;
+        assert!(lt_empty.is_empty() && mv_lo.is_none() && gt_all.len() == 16);
+        assert_eq!(b3.stats().total_allocs, allocs_before);
+        let (lt_all, mv_hi, gt_empty) =
+            full_hold
+                .share()?
+                .split_by_budgeted(&StdOrd, &999, &mut Some(&mut b3))?;
+        assert!(lt_all.len() == 16 && mv_hi.is_none() && gt_empty.is_empty());
+        assert_eq!(b3.stats().total_allocs, allocs_before);
+        for t in [lt_empty, gt_all, lt_all, gt_empty, full_hold, full] {
+            t.drop_budgeted(&mut b3);
         }
-    }
-    struct PanicCloneVal(i64, bool);
-    impl Clone for PanicCloneVal {
-        fn clone(&self) -> Self {
-            if self.1 {
-                resume_unwind(Box::new("clone panic"));
-            }
-            Self(self.0, self.1)
-        }
-    }
-    fn assert_panics(f: impl FnOnce()) {
-        assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
-    }
-    let mut bu = PamBudget::new();
-    let f_src: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
-        (0..16i32).map(|k| (i64::from(k), i64::from(k))),
-        &mut Some(&mut bu),
-    )?;
-    assert_panics(|| {
-        let _ = f_src.filter_budgeted(
-            |k, _| {
-                if *k == 12 {
-                    resume_unwind(Box::new("pred panic"));
+        assert_eq!(b3.stats().live_nodes, 0);
+
+        // Unwind zero-leak guards across filter_raw, from_sorted_checked_raw, split_kv_owned,
+        // split_kv_borrowed rejoin, join_by_budgeted, join2_by_budgeted, insert_by, remove_by.
+        struct PanicAtKey(i64);
+        impl PamOrder<i64> for PanicAtKey {
+            fn cmp_keys(&self, a: &i64, b: &i64) -> Result<Ordering, PamError> {
+                if *a == self.0 || *b == self.0 {
+                    resume_unwind(Box::new("cmp panic"));
                 }
-                k % 2 == 0
-            },
+                Ok(a.cmp(b))
+            }
+        }
+        struct PanicCloneVal(i64, bool);
+        impl Clone for PanicCloneVal {
+            fn clone(&self) -> Self {
+                if self.1 {
+                    resume_unwind(Box::new("clone panic"));
+                }
+                Self(self.0, self.1)
+            }
+        }
+        fn assert_panics(f: impl FnOnce()) {
+            assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
+        }
+        let mut bu = PamBudget::new();
+        let f_src: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
+            (0..16i32).map(|k| (i64::from(k), i64::from(k))),
             &mut Some(&mut bu),
-        );
-    });
-    f_src.drop_budgeted(&mut bu);
+        )?;
+        assert_panics(|| {
+            let _ = f_src.filter_budgeted(
+                |k, _| {
+                    if *k == 12 {
+                        resume_unwind(Box::new("pred panic"));
+                    }
+                    k % 2 == 0
+                },
+                &mut Some(&mut bu),
+            );
+        });
+        f_src.drop_budgeted(&mut bu);
 
-    let fc_src: PamTree<i64, PanicCloneVal, SizeOnly> = PamTree::from_sorted_budgeted(
-        (0..12i32).map(|k| (i64::from(k), PanicCloneVal(i64::from(k), k == 6))),
-        &mut Some(&mut bu),
-    )?;
-    assert_panics(|| {
-        let _ = fc_src.filter_budgeted(|k, _| *k != 5, &mut Some(&mut bu));
-    });
-    let fc_shared = fc_src.share()?;
-    assert_panics(|| {
-        let _ = fc_shared
-            .share()
-            .ok()
-            .map(|t| t.split_by_budgeted(&StdOrd, &5, &mut Some(&mut bu)));
-    });
-    fc_shared.drop_budgeted(&mut bu);
-    fc_src.drop_budgeted(&mut bu);
-
-    assert_panics(|| {
-        let _ = PamTree::<i64, i64, SumI64>::from_sorted_checked_by_budgeted(
-            &PanicAtKey(7),
-            (0..12i32).map(|k| (i64::from(k), i64::from(k))),
+        let fc_src: PamTree<i64, PanicCloneVal, SizeOnly> = PamTree::from_sorted_budgeted(
+            (0..12i32).map(|k| (i64::from(k), PanicCloneVal(i64::from(k), k == 6))),
             &mut Some(&mut bu),
-        );
-    });
-    let sp_uniq: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
-        (0..16i32).map(|k| (i64::from(k), i64::from(k))),
-        &mut Some(&mut bu),
-    )?;
-    assert_panics(|| {
-        let _ = sp_uniq.split_by_budgeted(&PanicAtKey(11), &11, &mut Some(&mut bu));
-    });
-    let sp_sh: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
-        (0..16i32).map(|k| (i64::from(k), i64::from(k))),
-        &mut Some(&mut bu),
-    )?;
-    let sp_hold = sp_sh.share()?;
-    assert_panics(|| {
-        let _ = sp_sh.split_by_budgeted(&PanicAtKey(11), &11, &mut Some(&mut bu));
-    });
-    sp_hold.drop_budgeted(&mut bu);
-    let jl_p: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut bu))?;
-    let jr_p: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(9, 9, &mut Some(&mut bu))?;
-    assert_panics(|| {
-        let _ = PamTree::join_by_budgeted(jl_p, &PanicAtKey(9), 5, 5, jr_p, &mut Some(&mut bu));
-    });
-    let jl_p2: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(1, 1, &mut Some(&mut bu))?;
-    let jr_p2: PamTree<i64, i64, SumI64> = PamTree::singleton_budgeted(9, 9, &mut Some(&mut bu))?;
-    assert_panics(|| {
-        let _ = PamTree::join2_by_budgeted(jl_p2, &PanicAtKey(9), jr_p2, &mut Some(&mut bu));
-    });
-    let ins_p: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
-        (0..8i32).map(|k| (i64::from(k), i64::from(k))),
-        &mut Some(&mut bu),
-    )?;
-    assert_panics(|| {
-        let _ = ins_p.insert_by_budgeted(&PanicAtKey(3), 3, 99, &mut Some(&mut bu));
-    });
-    let rem_p: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
-        (0..8i32).map(|k| (i64::from(k), i64::from(k))),
-        &mut Some(&mut bu),
-    )?;
-    assert_panics(|| {
-        let _ = rem_p.remove_by_budgeted(&PanicAtKey(3), &3, &mut Some(&mut bu));
-    });
-    assert_eq!(bu.stats().live_nodes, 0);
-    Ok(())
+        )?;
+        assert_panics(|| {
+            let _ = fc_src.filter_budgeted(|k, _| *k != 5, &mut Some(&mut bu));
+        });
+        let fc_shared = fc_src.share()?;
+        assert_panics(|| {
+            let _ = fc_shared
+                .share()
+                .ok()
+                .map(|t| t.split_by_budgeted(&StdOrd, &5, &mut Some(&mut bu)));
+        });
+        fc_shared.drop_budgeted(&mut bu);
+        fc_src.drop_budgeted(&mut bu);
+
+        assert_panics(|| {
+            let _ = PamTree::<i64, i64, SumI64>::from_sorted_checked_by_budgeted(
+                &PanicAtKey(7),
+                (0..12i32).map(|k| (i64::from(k), i64::from(k))),
+                &mut Some(&mut bu),
+            );
+        });
+        let sp_uniq: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
+            (0..16i32).map(|k| (i64::from(k), i64::from(k))),
+            &mut Some(&mut bu),
+        )?;
+        assert_panics(|| {
+            let _ = sp_uniq.split_by_budgeted(&PanicAtKey(11), &11, &mut Some(&mut bu));
+        });
+        let sp_sh: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
+            (0..16i32).map(|k| (i64::from(k), i64::from(k))),
+            &mut Some(&mut bu),
+        )?;
+        let sp_hold = sp_sh.share()?;
+        assert_panics(|| {
+            let _ = sp_sh.split_by_budgeted(&PanicAtKey(11), &11, &mut Some(&mut bu));
+        });
+        sp_hold.drop_budgeted(&mut bu);
+        let jl_p: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(1, 1, &mut Some(&mut bu))?;
+        let jr_p: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(9, 9, &mut Some(&mut bu))?;
+        assert_panics(|| {
+            let _ = PamTree::join_by_budgeted(jl_p, &PanicAtKey(9), 5, 5, jr_p, &mut Some(&mut bu));
+        });
+        let jl_p2: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(1, 1, &mut Some(&mut bu))?;
+        let jr_p2: PamTree<i64, i64, SumI64> =
+            PamTree::singleton_budgeted(9, 9, &mut Some(&mut bu))?;
+        assert_panics(|| {
+            let _ = PamTree::join2_by_budgeted(jl_p2, &PanicAtKey(9), jr_p2, &mut Some(&mut bu));
+        });
+        let ins_p: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
+            (0..8i32).map(|k| (i64::from(k), i64::from(k))),
+            &mut Some(&mut bu),
+        )?;
+        assert_panics(|| {
+            let _ = ins_p.insert_by_budgeted(&PanicAtKey(3), 3, 99, &mut Some(&mut bu));
+        });
+        let rem_p: PamTree<i64, i64, SumI64> = PamTree::from_sorted_budgeted(
+            (0..8i32).map(|k| (i64::from(k), i64::from(k))),
+            &mut Some(&mut bu),
+        )?;
+        assert_panics(|| {
+            let _ = rem_p.remove_by_budgeted(&PanicAtKey(3), &3, &mut Some(&mut bu));
+        });
+        assert_eq!(bu.stats().live_nodes, 0);
+        Ok(())
+    }
 }

@@ -380,10 +380,12 @@ fn port_cap_pinning_stdin_drain_combined_write_budget_stack_and_limits() -> Test
         reason = "testing C-ABI combined path+content write budget check"
     )]
     // SAFETY: `&mut ctx` is exclusively owned and `w_path`/`w_body` are live ropes from `ctx.heap`.
-    let res = unsafe { zed_rt_port_file_write(&mut ctx, w_path, w_body) };
-    assert_eq!(res, Word::atom(builtin_atom::ALLOC_FAILED));
-    ctx.heap.dec_rc(w_path)?;
-    ctx.heap.dec_rc(w_body)?;
+    unsafe {
+        let res = zed_rt_port_file_write(&mut ctx, w_path, w_body);
+        assert_eq!(res, Word::atom(builtin_atom::ALLOC_FAILED));
+        ctx.heap.dec_rc(w_path)?;
+        ctx.heap.dec_rc(w_body)?;
+    }
     assert_eq!(ctx.heap.live_objects(), 0);
 
     // Startup-pinned grant fails closed if symlink grant switches to directory B (Unix).

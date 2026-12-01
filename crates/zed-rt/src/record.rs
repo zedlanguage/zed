@@ -60,7 +60,7 @@ impl RtHeap {
     fn validate_record_fields(&self, fields: &[RecordField]) -> Result<(), RtError> {
         for f in fields {
             if !f.value.is_scalar() {
-                self.header(f.value)?;
+                self.header_inner(f.value)?;
             }
         }
         Ok(())
@@ -74,7 +74,7 @@ impl RtHeap {
 
     /// Allocates an immutable sorted-field [`ObjTag::Record`] retaining all field
     /// values (when duplicate keys appear in `fields`, the last entry wins).
-    pub fn alloc_record(&mut self, fields: &[(u32, Word)]) -> Result<Word, RtError> {
+    pub(crate) fn alloc_record_inner(&mut self, fields: &[(u32, Word)]) -> Result<Word, RtError> {
         let canon = canonicalize_record_fields(fields);
         self.validate_record_fields(&canon)?;
         let len_u32 = len_to_u32(canon.len())?;
@@ -96,7 +96,7 @@ impl RtHeap {
     /// when `old` is unique (`refcount == 1`) and layout-compatible.
     ///
     /// Consumes one ownership reference to `old` on `Ok` and retains all kept field values.
-    pub fn record_alloc_or_reuse(
+    pub(crate) fn record_alloc_or_reuse_inner(
         &mut self,
         old: Word,
         fields: &[(u32, Word)],
@@ -127,9 +127,9 @@ impl RtHeap {
     }
 
     /// Returns the sorted `[RecordField]` slice of a live [`ObjTag::Record`].
-    pub fn record_fields(&self, word: Word) -> Result<&[RecordField], RtError> {
+    pub(crate) fn record_fields_inner(&self, word: Word) -> Result<&[RecordField], RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::Record {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::Record,
@@ -140,8 +140,8 @@ impl RtHeap {
     }
 
     /// Looks up `field_id` in a live [`ObjTag::Record`] in `O(log F)` via binary search.
-    pub fn record_get(&self, word: Word, field_id: u32) -> Result<Word, RtError> {
-        let fields = self.record_fields(word)?;
+    pub(crate) fn record_get_inner(&self, word: Word, field_id: u32) -> Result<Word, RtError> {
+        let fields = self.record_fields_inner(word)?;
         let idx = fields
             .binary_search_by_key(&field_id, |f| f.key)
             .map_err(|_| RtError::OutOfBounds {
@@ -157,7 +157,7 @@ impl RtHeap {
     /// Reuses `old` in place in `O(1)` via Perceus when `field_id` already exists
     /// and `old` is uniquely owned (`refcount == 1`). Consumes one ownership reference
     /// to `old` on `Ok` and retains `new_val` on `Ok`.
-    pub fn record_with_or_reuse(
+    pub(crate) fn record_with_or_reuse_inner(
         &mut self,
         old: Word,
         field_id: u32,
@@ -165,7 +165,7 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let ptr = Self::ptr_of(old)?;
         let (len, unique) = {
-            let hdr = self.header(old)?;
+            let hdr = self.header_inner(old)?;
             if hdr.tag != ObjTag::Record {
                 return Err(RtError::TagMismatch {
                     expected: ObjTag::Record,
@@ -175,7 +175,7 @@ impl RtHeap {
             (hdr.len as usize, hdr.refcount == 1)
         };
         if !new_val.is_scalar() {
-            self.header(new_val)?;
+            self.header_inner(new_val)?;
         }
         let search = self
             .record_slice_raw(ptr, len)

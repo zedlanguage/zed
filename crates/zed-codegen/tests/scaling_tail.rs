@@ -195,72 +195,76 @@ fn build_contify_and_tail_batch(
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn r2_tail_exec_and_contify_compile_scale_cleanly() -> TestRes {
-    // 1. Tail-recursive record update execution: O(N) work and O(1) (1.00x) heap bytes!
-    let (m_exec, rc_exec, atoms_exec, f_val) = build_tail_record_loop()?;
-    let jit = JitModule::compile(
-        &m_exec,
-        &rc_exec,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: atoms_exec,
-        },
-    )?;
-    assert_eq!(jit.opt_stats().tail_calls_lowered, 1);
-    let fid = FuncId(0);
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        // 1. Tail-recursive record update execution: O(N) work and O(1) (1.00x) heap bytes!
+        let (m_exec, rc_exec, atoms_exec, f_val) = build_tail_record_loop()?;
+        let jit = JitModule::compile(
+            &m_exec,
+            &rc_exec,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: atoms_exec,
+            },
+        )?;
+        assert_eq!(jit.opt_stats().tail_calls_lowered, 1);
+        let fid = FuncId(0);
 
-    let rep_exec = check_scaling(
-        "zed_codegen_tail_rec_exec",
-        20_000,
-        5,
-        |n| n as i64,
-        |&steps| {
-            let mut rt = RtContext::new(32);
-            let init = rt
-                .heap
-                .alloc_record(&[(f_val.0, Word::int(0))])
-                .unwrap_or(Word::unit());
-            let out = jit
-                .call_func(fid, &mut rt, &[Word::int(steps), init])
-                .unwrap_or(Word::unit());
-            let got_v = rt.heap.record_get(out, f_val.0).unwrap_or(Word::unit());
-            assert_eq!(got_v, Word::int(steps));
-            let _ = rt.heap.dec_rc(init);
-            let _ = rt.heap.dec_rc(out);
-            assert_eq!(rt.heap.live_objects(), 0);
-            black_box(got_v);
-        },
-    )?;
-    assert_scaling(&rep_exec, 1.5);
+        let rep_exec = check_scaling(
+            "zed_codegen_tail_rec_exec",
+            20_000,
+            5,
+            |n| n as i64,
+            |&steps| {
+                let mut rt = RtContext::new(32);
+                let init = rt
+                    .heap
+                    .alloc_record(&[(f_val.0, Word::int(0))])
+                    .unwrap_or(Word::unit());
+                let out = jit
+                    .call_func(fid, &mut rt, &[Word::int(steps), init])
+                    .unwrap_or(Word::unit());
+                let got_v = rt.heap.record_get(out, f_val.0).unwrap_or(Word::unit());
+                assert_eq!(got_v, Word::int(steps));
+                let _ = rt.heap.dec_rc(init);
+                let _ = rt.heap.dec_rc(out);
+                assert_eq!(rt.heap.live_objects(), 0);
+                black_box(got_v);
+            },
+        )?;
+        assert_scaling(&rep_exec, 1.5);
 
-    // 2. Contification + RC re-plan + tail analysis + Cranelift JIT compilation scaling: <= 9.0x!
-    let rep_comp = check_scaling(
-        "zed_codegen_contify_and_lower",
-        20,
-        3,
-        |n| build_contify_and_tail_batch(n).ok().map(|t| (n, t)),
-        |entry| {
-            assert!(entry.is_some());
-            if let Some((n, (m, rc, atoms))) = entry {
-                let compiled = JitModule::compile(
-                    m,
-                    rc,
-                    JitConfig {
-                        opt_level: OptLevel::Fast,
-                        enable_proof_opts: true,
-                        atoms: *atoms,
-                    },
-                );
-                assert!(compiled.is_ok());
-                if let Ok(j) = compiled {
-                    assert_eq!(j.opt_stats().contified_lambdas, *n);
-                    assert_eq!(j.opt_stats().tail_calls_lowered, *n);
-                    black_box(j.opt_stats().tail_calls_lowered);
+        // 2. Contification + RC re-plan + tail analysis + Cranelift JIT compilation scaling: <= 9.0x!
+        let rep_comp = check_scaling(
+            "zed_codegen_contify_and_lower",
+            20,
+            3,
+            |n| build_contify_and_tail_batch(n).ok().map(|t| (n, t)),
+            |entry| {
+                assert!(entry.is_some());
+                if let Some((n, (m, rc, atoms))) = entry {
+                    let compiled = JitModule::compile(
+                        m,
+                        rc,
+                        JitConfig {
+                            opt_level: OptLevel::Fast,
+                            enable_proof_opts: true,
+                            atoms: *atoms,
+                        },
+                    );
+                    assert!(compiled.is_ok());
+                    if let Ok(j) = compiled {
+                        assert_eq!(j.opt_stats().contified_lambdas, *n);
+                        assert_eq!(j.opt_stats().tail_calls_lowered, *n);
+                        black_box(j.opt_stats().tail_calls_lowered);
+                    }
                 }
-            }
-        },
-    )?;
-    assert_scaling(&rep_comp, PREFERRED_RATIO);
-    Ok(())
+            },
+        )?;
+        assert_scaling(&rep_comp, PREFERRED_RATIO);
+        Ok(())
+    }
 }

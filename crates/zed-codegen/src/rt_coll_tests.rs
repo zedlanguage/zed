@@ -36,7 +36,7 @@ type Shim3 =
 )]
 unsafe fn c1(f: Shim1, c: *mut RtContext, a: *const AtomTable, x: Word) -> Word {
     // SAFETY: Caller passes valid `c` and `a` (or intentional null for null-guard tests).
-    unsafe { f(c, a, x.tag, x.payload) }
+    unsafe { f(c, a, x.tag(), x.payload_bits()) }
 }
 
 #[expect(
@@ -45,7 +45,7 @@ unsafe fn c1(f: Shim1, c: *mut RtContext, a: *const AtomTable, x: Word) -> Word 
 )]
 unsafe fn c2(f: Shim2, c: *mut RtContext, a: *const AtomTable, x: Word, y: Word) -> Word {
     // SAFETY: Caller passes valid `c` and `a` (or intentional null for null-guard tests).
-    unsafe { f(c, a, x.tag, x.payload, y.tag, y.payload) }
+    unsafe { f(c, a, x.tag(), x.payload_bits(), y.tag(), y.payload_bits()) }
 }
 
 #[expect(
@@ -54,11 +54,24 @@ unsafe fn c2(f: Shim2, c: *mut RtContext, a: *const AtomTable, x: Word, y: Word)
 )]
 unsafe fn c3(f: Shim3, c: *mut RtContext, a: *const AtomTable, x: Word, y: Word, z: Word) -> Word {
     // SAFETY: Caller passes valid `c` and `a` (or intentional null for null-guard tests).
-    unsafe { f(c, a, x.tag, x.payload, y.tag, y.payload, z.tag, z.payload) }
+    unsafe {
+        f(
+            c,
+            a,
+            x.tag(),
+            x.payload_bits(),
+            y.tag(),
+            y.payload_bits(),
+            z.tag(),
+            z.payload_bits(),
+        )
+    }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn mk_tup(c: &mut RtContext) -> Word {
-    c.heap.alloc_tuple(&[Word::int(1)]).unwrap_or(Word::unit())
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe { c.heap.alloc_tuple(&[Word::int(1)]).unwrap_or(Word::unit()) }
 }
 
 #[test]
@@ -116,7 +129,7 @@ fn rt_coll_null_and_error_branches_cover_pvec_and_errs_merge() {
         assert_eq!(c1(zed_jit_len, c, a, leg_b), Word::int(2));
         let _ = (*c).heap.dec_rc(leg_b);
         let repl = [i9, Word::int(8)];
-        let a1_r = zed_jit_array_reuse_owned(c, a1.tag, a1.payload, repl.as_ptr(), 2);
+        let a1_r = zed_jit_array_reuse_owned(c, a1.tag(), a1.payload_bits(), repl.as_ptr(), 2);
         let a1_sl = c3(zed_jit_array_slice_owned, c, a, a1_r, Word::int(-5), i1);
         assert_eq!(c1(zed_jit_len, c, a, a1_sl), i1);
         let _ = (*c).heap.dec_rc(a1_sl);
@@ -183,7 +196,8 @@ fn rt_coll_null_and_error_branches_cover_pvec_and_errs_merge() {
         // Reuse fallback, non-int slice bounds, and wrong-tag slice
         let tu = mk_tup(&mut *c);
         assert_eq!(c3(zed_jit_array_slice_owned, c, a, tu, i0, i1), tm);
-        let rf = zed_jit_array_reuse_owned(c, tu.tag, tu.payload, [Word::int(2)].as_ptr(), 1);
+        let rf =
+            zed_jit_array_reuse_owned(c, tu.tag(), tu.payload_bits(), [Word::int(2)].as_ptr(), 1);
         let _ = (*c).heap.dec_rc(rf);
         let b_true = Word::bool(true);
         let ps = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());
@@ -325,10 +339,13 @@ fn rt_coll_map_and_seq_cover_null_oom_bigint_and_edge_branches() {
         assert_eq!(c2(zed_jit_pmap_contains, c, a, tup, i1), tm);
         assert_eq!(c2(zed_jit_pmap_contains, c, a, i1, i1), tm);
         assert_eq!(
-            zed_jit_pmap_extract_owned(c, a, tup.tag, tup.payload, 0),
+            zed_jit_pmap_extract_owned(c, a, tup.tag(), tup.payload_bits(), 0),
             tm
         );
-        assert_eq!(zed_jit_pmap_extract_owned(c, a, a9.tag, a9.payload, 0), a9);
+        assert_eq!(
+            zed_jit_pmap_extract_owned(c, a, a9.tag(), a9.payload_bits(), 0),
+            a9
+        );
         assert_eq!(c2(zed_jit_pmap_contains, c, a, a9, i1), a9);
         assert_eq!(c3(zed_jit_pmap_set_owned, c, a, a9, i1, i1), a9);
         assert_eq!(c2(zed_jit_pmap_remove_owned, c, a, a9, i1), a9);
@@ -340,8 +357,8 @@ fn rt_coll_map_and_seq_cover_null_oom_bigint_and_edge_branches() {
         let _ = (*c).heap.dec_rc(got);
         assert_eq!(c2(zed_jit_pmap_get_owned, c, a, mp, i99), nf);
         assert_eq!(c2(zed_jit_pmap_contains, c, a, mp, i1), bt);
-        let ks = zed_jit_pmap_extract_owned(c, a, mp.tag, mp.payload, 0);
-        let vs = zed_jit_pmap_extract_owned(c, a, mp.tag, mp.payload, 1);
+        let ks = zed_jit_pmap_extract_owned(c, a, mp.tag(), mp.payload_bits(), 0);
+        let vs = zed_jit_pmap_extract_owned(c, a, mp.tag(), mp.payload_bits(), 1);
         let _ = (*c).heap.dec_rc(ks);
         let _ = (*c).heap.dec_rc(vs);
         let mp2 = c3(zed_jit_pmap_set_owned, c, a, mp, i4, i5);
@@ -366,20 +383,51 @@ fn rt_coll_map_and_seq_cover_null_oom_bigint_and_edge_branches() {
         assert_eq!(c2(zed_jit_pmap_get_owned, c, a, ps2, i1), i1);
         assert_eq!(c2(zed_jit_pmap_get_owned, c, a, ps2, i99), nf);
         for op in 0..3 {
-            let sr =
-                zed_jit_pset_binary_owned(c, op, a, ps2.tag, ps2.payload, ps2.tag, ps2.payload);
+            let sr = zed_jit_pset_binary_owned(
+                c,
+                op,
+                a,
+                ps2.tag(),
+                ps2.payload_bits(),
+                ps2.tag(),
+                ps2.payload_bits(),
+            );
             let _ = (*c).heap.dec_rc(sr);
         }
         assert_eq!(
-            zed_jit_pset_binary_owned(c, 0, a, a9.tag, a9.payload, ps2.tag, ps2.payload),
+            zed_jit_pset_binary_owned(
+                c,
+                0,
+                a,
+                a9.tag(),
+                a9.payload_bits(),
+                ps2.tag(),
+                ps2.payload_bits()
+            ),
             a9
         );
         assert_eq!(
-            zed_jit_pset_binary_owned(c, 99, a, ps2.tag, ps2.payload, ps2.tag, ps2.payload),
+            zed_jit_pset_binary_owned(
+                c,
+                99,
+                a,
+                ps2.tag(),
+                ps2.payload_bits(),
+                ps2.tag(),
+                ps2.payload_bits()
+            ),
             tm
         );
         assert_eq!(
-            zed_jit_pset_binary_owned(c, 0, a, ps2.tag, ps2.payload, i1.tag, i1.payload),
+            zed_jit_pset_binary_owned(
+                c,
+                0,
+                a,
+                ps2.tag(),
+                ps2.payload_bits(),
+                i1.tag(),
+                i1.payload_bits()
+            ),
             tm
         );
         let ps3 = c2(zed_jit_pset_remove_owned, c, a, ps2, i4);
@@ -410,16 +458,40 @@ fn rt_coll_map_and_seq_cover_null_oom_bigint_and_edge_branches() {
         // Range happy + error, atom, BigInt, non-unit step, open range, OOB, and clamping
         let big = int_to_word(&mut *c, &Int::from(i128::MAX));
         assert_eq!(
-            zed_jit_range_make_owned(c, a, a9.tag, a9.payload, i1.tag, i1.payload, 0),
+            zed_jit_range_make_owned(
+                c,
+                a,
+                a9.tag(),
+                a9.payload_bits(),
+                i1.tag(),
+                i1.payload_bits(),
+                0
+            ),
             a9
         );
         assert_eq!(
-            zed_jit_range_make_owned(c, a, big.tag, big.payload, i1.tag, i1.payload, 0),
+            zed_jit_range_make_owned(
+                c,
+                a,
+                big.tag(),
+                big.payload_bits(),
+                i1.tag(),
+                i1.payload_bits(),
+                0
+            ),
             ovf
         );
         assert_eq!(c1(zed_jit_range_make_open_owned, c, a, a9), a9);
         assert_eq!(c1(zed_jit_range_make_open_owned, c, a, big), ovf);
-        let r_inc = zed_jit_range_make_owned(c, a, i0.tag, i0.payload, i5.tag, i5.payload, 1);
+        let r_inc = zed_jit_range_make_owned(
+            c,
+            a,
+            i0.tag(),
+            i0.payload_bits(),
+            i5.tag(),
+            i5.payload_bits(),
+            1,
+        );
         assert_eq!(c2(zed_jit_range_get, c, a, r_inc, i1), i1);
         assert_eq!(c2(zed_jit_range_contains, c, a, r_inc, i5), bt);
         let _ = (*c).heap.dec_rc(r_inc);

@@ -198,7 +198,7 @@ pub unsafe extern "C" fn zed_rt_total_reuses(ctx: *const RtContext) -> u64 {
 pub unsafe extern "C" fn zed_rt_inc_rc(ctx: *mut RtContext, word: Word) {
     // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
     if let Some(c) = unsafe { ctx_mut(ctx) } {
-        let _ = c.heap.inc_rc(word);
+        let _ = c.heap.inc_rc_inner(word);
     }
 }
 
@@ -215,7 +215,7 @@ pub unsafe extern "C" fn zed_rt_inc_rc_checked(ctx: *mut RtContext, word: Word) 
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.inc_rc(word) {
+    match c.heap.inc_rc_inner(word) {
         Ok(()) => Word::unit(),
         Err(ref err) => error_atom(err),
     }
@@ -231,7 +231,7 @@ pub unsafe extern "C" fn zed_rt_inc_rc_checked(ctx: *mut RtContext, word: Word) 
 pub unsafe extern "C" fn zed_rt_dec_rc(ctx: *mut RtContext, word: Word) {
     // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
     if let Some(c) = unsafe { ctx_mut(ctx) } {
-        let _ = c.heap.dec_rc(word);
+        let _ = c.heap.dec_rc_inner(word);
     }
 }
 
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn zed_rt_dec_rc(ctx: *mut RtContext, word: Word) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_is_unique(ctx: *const RtContext, word: Word) -> u8 {
     // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
-    u8::from(unsafe { ctx_ref(ctx) }.is_some_and(|c| c.heap.is_unique(word)))
+    u8::from(unsafe { ctx_ref(ctx) }.is_some_and(|c| c.heap.is_unique_inner(word)))
 }
 
 /// Enters one guarded stack frame, returning `Word::unit()` on success or `#stackOverflow`.
@@ -307,7 +307,7 @@ pub unsafe extern "C" fn zed_rt_str_concat(ctx: *mut RtContext, left: Word, righ
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.rope_concat(left, right) {
+    match c.heap.rope_concat_inner(left, right) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn zed_rt_str_byte_len(ctx: *const RtContext, word: Word) 
         return -1;
     };
     c.heap
-        .rope_byte_len(word)
+        .rope_byte_len_inner(word)
         .ok()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
@@ -343,7 +343,7 @@ pub unsafe extern "C" fn zed_rt_str_char_len(ctx: *const RtContext, word: Word) 
         return -1;
     };
     c.heap
-        .rope_char_len(word)
+        .rope_char_len_inner(word)
         .ok()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
@@ -360,7 +360,9 @@ pub unsafe extern "C" fn zed_rt_str_byte_at(ctx: *const RtContext, word: Word, i
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return -1;
     };
-    c.heap.rope_byte_at(word, idx as u64).map_or(-1, i32::from)
+    c.heap
+        .rope_byte_at_inner(word, idx as u64)
+        .map_or(-1, i32::from)
 }
 
 /// Splits a rope at `byte_idx`, returning a 2-tuple `(left, right)` or error atom.
@@ -378,11 +380,11 @@ pub unsafe extern "C" fn zed_rt_str_split(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.rope_split_byte(word, byte_idx as u64) {
+    match c.heap.rope_split_byte_inner(word, byte_idx as u64) {
         Ok((left, right)) => {
-            let tup = c.heap.alloc_tuple(&[left, right]);
-            let _ = c.heap.dec_rc(left);
-            let _ = c.heap.dec_rc(right);
+            let tup = c.heap.alloc_tuple_inner(&[left, right]);
+            let _ = c.heap.dec_rc_inner(left);
+            let _ = c.heap.dec_rc_inner(right);
             match tup {
                 Ok(w) => w,
                 Err(ref err) => error_atom(err),

@@ -177,9 +177,9 @@ impl RtHeap {
     }
 
     /// Reads the [`RangeBody`] of a live [`ObjTag::Range`] allocation.
-    pub fn range_body(&self, word: Word) -> Result<RangeBody, RtError> {
+    pub(crate) fn range_body_inner(&self, word: Word) -> Result<RangeBody, RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_inner(word)?;
         if hdr.tag != ObjTag::Range {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::Range,
@@ -190,20 +190,20 @@ impl RtHeap {
     }
 
     /// Returns `true` iff `word` is an unbounded open-ended range (`a..`).
-    pub fn range_is_open(&self, word: Word) -> Result<bool, RtError> {
-        Ok((self.range_body(word)?.flags & RANGE_FLAG_OPEN) != 0)
+    pub(crate) fn range_is_open_inner(&self, word: Word) -> Result<bool, RtError> {
+        Ok((self.range_body_inner(word)?.flags & RANGE_FLAG_OPEN) != 0)
     }
 
     /// Returns the exact cardinality of a finite range (`Some(len)`), or `None` if open.
     ///
     /// Uses `u128` so even `i64::MIN..=i64::MAX` (`2^64`) is exact with zero overflow.
-    pub fn range_len(&self, word: Word) -> Result<Option<u128>, RtError> {
-        Ok(exact_finite_len(self.range_body(word)?))
+    pub(crate) fn range_len_inner(&self, word: Word) -> Result<Option<u128>, RtError> {
+        Ok(exact_finite_len(self.range_body_inner(word)?))
     }
 
     /// Computes element `idx` of a finite or open range in `O(1)` time.
-    pub fn range_get(&self, word: Word, idx: u64) -> Result<i64, RtError> {
-        let body = self.range_body(word)?;
+    pub(crate) fn range_get_inner(&self, word: Word, idx: u64) -> Result<i64, RtError> {
+        let body = self.range_body_inner(word)?;
         let idx_u128 = u128::from(idx);
         if let Some(len) = exact_finite_len(body)
             && idx_u128 >= len
@@ -214,8 +214,8 @@ impl RtHeap {
     }
 
     /// Tests whether `value` belongs to this range in `O(1)` time (checking bounds and stride).
-    pub fn range_contains(&self, word: Word, value: i64) -> Result<bool, RtError> {
-        let body = self.range_body(word)?;
+    pub(crate) fn range_contains_inner(&self, word: Word, value: i64) -> Result<bool, RtError> {
+        let body = self.range_body_inner(word)?;
         let start = i128::from(body.start);
         let end = i128::from(body.end);
         let step = i128::from(body.step);
@@ -246,13 +246,13 @@ impl RtHeap {
     /// - `sub_end = Some(e)` yields a finite range (including prefix slices of open ranges).
     /// - `sub_end = None` yields the suffix from `sub_start` onward (remaining open if input
     ///   is open, or finite through the original end if input is finite).
-    pub fn range_slice(
+    pub(crate) fn range_slice_inner(
         &mut self,
         word: Word,
         sub_start: u64,
         sub_end: Option<u64>,
     ) -> Result<Word, RtError> {
-        let body = self.range_body(word)?;
+        let body = self.range_body_inner(word)?;
         let s = u128::from(sub_start);
         if let Some(total) = exact_finite_len(body) {
             let e = match sub_end {
@@ -290,8 +290,8 @@ impl RtHeap {
     }
 
     /// Creates a zero-allocation exact [`RangeIter`] over a live [`ObjTag::Range`].
-    pub fn range_iter(&self, word: Word) -> Result<RangeIter, RtError> {
-        let body = self.range_body(word)?;
+    pub(crate) fn range_iter_inner(&self, word: Word) -> Result<RangeIter, RtError> {
+        let body = self.range_body_inner(word)?;
         Ok(RangeIter {
             body,
             next_idx: Some(0),

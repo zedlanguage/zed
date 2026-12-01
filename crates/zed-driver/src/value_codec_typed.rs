@@ -4,16 +4,16 @@
 
 use std::collections::BTreeMap;
 
-use zed_codegen::rt_atoms;
+use zed_codegen::rt_owned;
 use zed_intern::SymId;
 use zed_kernel::Value;
-use zed_rt::{RtContext, Word};
+use zed_rt::{OwnedWord, RtContext};
 use zed_types::{TypeArena, TypeId, TypeNode};
 
 use crate::value_codec::kernel_to_word;
 use crate::{DriverError, rt_err};
 
-/// Converts `val` into an owned runtime [`Word`] guided by its checked semantic
+/// Converts `val` into a linear [`OwnedWord`] handle guided by its checked semantic
 /// type `ty` inside `arena`. Returns `(word, exact_tags)` where `exact_tags` is
 /// `true` iff every container carrier (`Set` vs `Map`, `Array` vs `Tuple`) was
 /// uniquely determined by `ty`.
@@ -22,7 +22,7 @@ pub(crate) fn kernel_to_word_typed(
     val: &Value,
     ty: Option<TypeId>,
     arena: &TypeArena,
-) -> Result<(Word, bool), DriverError> {
+) -> Result<(OwnedWord, bool), DriverError> {
     let mut exact = true;
     let word = convert_val(ctx, val, ty, arena, &mut exact)?;
     Ok((word, exact))
@@ -34,7 +34,7 @@ fn convert_val(
     ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<Word, DriverError> {
+) -> Result<OwnedWord, DriverError> {
     match val {
         Value::Tuple(xs) => convert_seq(ctx, xs, ty, arena, exact),
         Value::Family(entries) => convert_family(ctx, entries, ty, arena, exact),
@@ -101,7 +101,7 @@ fn convert_seq(
     ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<Word, DriverError> {
+) -> Result<OwnedWord, DriverError> {
     let kind = classify_seq_type(ty, xs.len(), arena);
     let (is_array, elem_tys) = match kind {
         SeqKind::Array(elem_ty) => (true, vec![elem_ty; xs.len()]),
@@ -116,17 +116,18 @@ fn convert_seq(
         match convert_val(ctx, v, ety, arena, exact) {
             Ok(w) => items.push(w),
             Err(err) => {
-                release_words(ctx, &items);
+                release_words(ctx, items);
                 return Err(err);
             }
         }
     }
+    let refs: Vec<&OwnedWord> = items.iter().collect();
     let out = if is_array {
-        ctx.heap.alloc_pvec(&items)
+        ctx.heap.alloc_pvec_owned(&refs)
     } else {
-        ctx.heap.alloc_tuple(&items)
+        ctx.heap.alloc_tuple_owned(&refs)
     };
-    release_words(ctx, &items);
+    release_words(ctx, items);
     out.map_err(rt_err)
 }
 
@@ -188,7 +189,7 @@ fn convert_family(
     ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<Word, DriverError> {
+) -> Result<OwnedWord, DriverError> {
     match classify_family_type(ty, arena) {
         FamilyKind::Set(elem_ty) => {
             let mut items = Vec::with_capacity(entries.len());
@@ -196,13 +197,14 @@ fn convert_family(
                 match convert_val(ctx, k, elem_ty, arena, exact) {
                     Ok(w) => items.push(w),
                     Err(err) => {
-                        release_words(ctx, &items);
+                        release_words(ctx, items);
                         return Err(err);
                     }
                 }
             }
-            let out = ctx.heap.alloc_pset(&items);
-            release_words(ctx, &items);
+            let refs: Vec<&OwnedWord> = items.iter().collect();
+            let out = ctx.heap.alloc_pset_owned(&refs);
+            release_words(ctx, items);
             out.map_err(rt_err)
         }
         FamilyKind::Map(k_ty, v_ty) => convert_map_entries(ctx, entries, k_ty, v_ty, arena, exact),
@@ -220,28 +222,29 @@ fn convert_map_entries(
     v_ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<Word, DriverError> {
+) -> Result<OwnedWord, DriverError> {
     let mut pairs = Vec::with_capacity(entries.len());
     for (k, v) in entries {
         let kw = match convert_val(ctx, k, k_ty, arena, exact) {
             Ok(w) => w,
             Err(err) => {
-                release_pairs(ctx, &pairs);
+                release_pairs(ctx, pairs);
                 return Err(err);
             }
         };
         let vw = match convert_val(ctx, v, v_ty, arena, exact) {
             Ok(w) => w,
             Err(err) => {
-                let _ = ctx.heap.dec_rc(kw);
-                release_pairs(ctx, &pairs);
+                let _ = ctx.heap.release(kw);
+                release_pairs(ctx, pairs);
                 return Err(err);
             }
         };
         pairs.push((kw, vw));
     }
-    let out = ctx.heap.alloc_pmap(&pairs);
-    release_pairs(ctx, &pairs);
+    let refs: Vec<(&OwnedWord, &OwnedWord)> = pairs.iter().map(|(k, v)| (k, v)).collect();
+    let out = ctx.heap.alloc_pmap_owned(&refs);
+    release_pairs(ctx, pairs);
     out.map_err(rt_err)
 }
 
@@ -291,7 +294,7 @@ fn convert_record(
     ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<Word, DriverError> {
+) -> Result<OwnedWord, DriverError> {
     let mut pairs = Vec::with_capacity(fields.len());
     for (&k, v) in fields {
         let fty = ty.and_then(|t| lookup_record_field_ty(arena, t, k));
@@ -299,15 +302,16 @@ fn convert_record(
             Ok(w) => pairs.push((k.0, w)),
             Err(err) => {
                 for (_, prev) in pairs {
-                    let _ = ctx.heap.dec_rc(prev);
+                    let _ = ctx.heap.release(prev);
                 }
                 return Err(err);
             }
         }
     }
-    let out = ctx.heap.alloc_record(&pairs);
+    let refs: Vec<(u32, &OwnedWord)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
+    let out = ctx.heap.alloc_record_owned(&refs);
     for (_, w) in pairs {
-        let _ = ctx.heap.dec_rc(w);
+        let _ = ctx.heap.release(w);
     }
     out.map_err(rt_err)
 }
@@ -319,9 +323,9 @@ fn convert_atom(
     ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<Word, DriverError> {
+) -> Result<OwnedWord, DriverError> {
     if payload.is_empty() {
-        return Ok(Word::atom(name.0));
+        return Ok(OwnedWord::atom(name.0));
     }
     let pty = ty.and_then(|t| lookup_atom_payload_ty(arena, t, name));
     let mut items = Vec::with_capacity(payload.len());
@@ -337,25 +341,68 @@ fn convert_atom(
         match convert_val(ctx, v, ety, arena, exact) {
             Ok(w) => items.push(w),
             Err(err) => {
-                release_words(ctx, &items);
+                release_words(ctx, items);
                 return Err(err);
             }
         }
     }
-    let out = rt_atoms::encode_atom_payload(ctx, name.0, &items);
-    release_words(ctx, &items);
+    let refs: Vec<&OwnedWord> = items.iter().collect();
+    let out = rt_owned::encode_atom_payload_owned(ctx, name.0, &refs);
+    release_words(ctx, items);
     out.map_err(rt_err)
 }
 
-fn release_words(ctx: &mut RtContext, words: &[Word]) {
-    for &w in words {
-        let _ = ctx.heap.dec_rc(w);
+fn release_words(ctx: &mut RtContext, words: Vec<OwnedWord>) {
+    for w in words {
+        let _ = ctx.heap.release(w);
     }
 }
 
-fn release_pairs(ctx: &mut RtContext, pairs: &[(Word, Word)]) {
-    for &(k, v) in pairs {
-        let _ = ctx.heap.dec_rc(k);
-        let _ = ctx.heap.dec_rc(v);
+fn release_pairs(ctx: &mut RtContext, pairs: Vec<(OwnedWord, OwnedWord)>) {
+    for (k, v) in pairs {
+        let _ = ctx.heap.release(k);
+        let _ = ctx.heap.release(v);
+    }
+}
+
+fn values_all_identical(xs: &[Value], ys: &[Value]) -> bool {
+    xs.len() == ys.len()
+        && xs
+            .iter()
+            .zip(ys.iter())
+            .all(|(x, y)| values_bit_identical(x, y))
+}
+
+/// Returns `true` iff two [`Value`]s are bit-for-bit identical, checking exact
+/// IEEE-754 `f64::to_bits()` (`-0.0 != +0.0`, canonical `NaN == NaN`).
+#[must_use]
+pub fn values_bit_identical(lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        (Value::F64(a), Value::F64(b)) => a.get().to_bits() == b.get().to_bits(),
+        (Value::Tuple(xs), Value::Tuple(ys)) => values_all_identical(xs, ys),
+        (Value::Record(xs), Value::Record(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|((kx, vx), (ky, vy))| kx == ky && values_bit_identical(vx, vy))
+        }
+        (Value::Family(xs), Value::Family(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|((kx, vx), (ky, vy))| {
+                    values_bit_identical(kx, ky) && values_bit_identical(vx, vy)
+                })
+        }
+        (
+            Value::Atom {
+                name: na,
+                payload: pa,
+            },
+            Value::Atom {
+                name: nb,
+                payload: pb,
+            },
+        ) => na == nb && values_all_identical(pa, pb),
+        _ => lhs == rhs,
     }
 }

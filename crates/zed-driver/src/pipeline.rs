@@ -278,11 +278,12 @@ fn run_zir_jit_inner(
     if let Some(h) = host {
         rt.set_ports(h);
     }
-    let word = jit.call_entry(&mut rt)?;
-    let canonical = format_word_canonical(&rt, word);
-    let surface = format_word_surface(&rt, word, interner);
-    let kernel_res = decode_kernel.then(|| word_to_kernel(&rt, word));
-    rt.heap.dec_rc(word).map_err(rt_err)?;
+    let word = jit.call_entry_owned(&mut rt)?;
+    let wref = word.as_ref(&rt.heap).map_err(rt_err)?;
+    let canonical = format_word_canonical(&rt, wref);
+    let surface = format_word_surface(&rt, wref, interner);
+    let kernel_res = decode_kernel.then(|| word_to_kernel(&rt, wref));
+    rt.heap.release(word).map_err(rt_err)?;
     let live_objects = check_zero_leaks(&rt)?;
     let kernel_val = kernel_res.transpose()?;
     Ok((

@@ -63,17 +63,19 @@ pub mod builtin_atom {
 ///
 /// Immediate scalars (`Unit`, `Bool`, `Int`, `F64`, bare `Atom`) live inline with
 /// zero heap allocation. Heap-allocated objects (`BigInt`, `Rope`, `Tuple`, `Array`,
-/// `AtomPayload`, `Closure`) store an exposed pointer to their [`crate::RcHeader`].
+/// `AtomPayload`, `Closure`, collections, ranges, records) store an exposed pointer
+/// to their [`crate::RcHeader`].
 ///
-/// Public `tag`/`payload` fields remain temporarily accessible for downstream FFI shims;
-/// prefer [`Word::tag`], [`Word::payload`], and [`Word::from_raw_parts`] in new code.
+/// Raw fields are crate-private so safe Rust outside `zed-rt` cannot forge arbitrary
+/// heap pointers or non-canonical scalar bit patterns; use [`Word::tag`],
+/// [`Word::payload_bits`], safe scalar constructors, or [`crate::OwnedWord`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Word {
     /// Value discriminant tag (see [`tag`]).
-    pub tag: u64,
+    pub(crate) tag: u64,
     /// Immediate scalar bits or raw [`crate::RcHeader`] pointer address.
-    pub payload: u64,
+    pub(crate) payload: u64,
 }
 
 const _: () = {
@@ -133,7 +135,7 @@ impl Word {
     }
 
     /// Reconstructs a [`Word`] from raw C-ABI `(tag, payload)` register halves,
-    /// canonicalizing `F64` NaN bit patterns, `Bool` payloads, and `Unit` payloads.
+    /// canonicalizing `F64` NaN bit patterns, `Bool`, `Unit`, and bare `Atom` payloads.
     ///
     /// # Safety
     /// If `tag == tag::HEAP_PTR`, `payload` must be an exposed pointer address to a live
@@ -147,6 +149,7 @@ impl Word {
         let canon = match tag {
             tag::UNIT => 0,
             tag::BOOL => (payload != 0) as u64,
+            tag::ATOM => (payload as u32) as u64,
             tag::F64 => {
                 if f64::from_bits(payload).is_nan() {
                     CANON_NAN_BITS
@@ -171,6 +174,12 @@ impl Word {
     /// Returns the raw payload bits of this word.
     #[must_use]
     pub const fn payload(self) -> u64 {
+        self.payload
+    }
+
+    /// Returns the raw payload bits of this word (alias for [`Word::payload`]).
+    #[must_use]
+    pub const fn payload_bits(self) -> u64 {
         self.payload
     }
 

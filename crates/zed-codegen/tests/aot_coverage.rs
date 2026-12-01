@@ -432,32 +432,36 @@ main() -> (int, Utf8String) = {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn format_word_canonical_handles_deep_nesting_without_stack_overflow() -> TestRes {
-    use zed_codegen::rt_cmp;
-    use zed_rt::{RtContext, Word};
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        use zed_codegen::rt_cmp;
+        use zed_rt::{RtContext, Word};
 
-    let mut rt = RtContext::default();
-    let depth = 10_000usize;
-    let mut cur = Word::int(42);
-    for i in 0..depth {
-        let next = match i % 3 {
-            0 => rt.heap.alloc_tuple(&[cur])?,
-            1 => rt.heap.alloc_array(&[cur])?,
-            _ => rt.heap.alloc_atom_payload(7, cur)?,
-        };
+        let mut rt = RtContext::default();
+        let depth = 10_000usize;
+        let mut cur = Word::int(42);
+        for i in 0..depth {
+            let next = match i % 3 {
+                0 => rt.heap.alloc_tuple(&[cur])?,
+                1 => rt.heap.alloc_array(&[cur])?,
+                _ => rt.heap.alloc_atom_payload(7, cur)?,
+            };
+            rt.heap.dec_rc(cur)?;
+            cur = next;
+        }
+
+        let formatted = rt_cmp::format_word_canonical(&rt, cur);
+        assert!(formatted.starts_with("tuple:(atom:7(array:["));
+        assert!(formatted.contains("int:42"));
+        assert!(formatted.ends_with("]))"));
+        // Every wrapper adds 8 chars ("tuple:()", "array:[]", "atom:7()") + "int:42" (6 chars)
+        let expected_len = depth * 8 + 6;
+        assert_eq!(formatted.len(), expected_len);
+
         rt.heap.dec_rc(cur)?;
-        cur = next;
+        assert_eq!(rt.heap.live_objects(), 0);
+        Ok(())
     }
-
-    let formatted = rt_cmp::format_word_canonical(&rt, cur);
-    assert!(formatted.starts_with("tuple:(atom:7(array:["));
-    assert!(formatted.contains("int:42"));
-    assert!(formatted.ends_with("]))"));
-    // Every wrapper adds 8 chars ("tuple:()", "array:[]", "atom:7()") + "int:42" (6 chars)
-    let expected_len = depth * 8 + 6;
-    assert_eq!(formatted.len(), expected_len);
-
-    rt.heap.dec_rc(cur)?;
-    assert_eq!(rt.heap.live_objects(), 0);
-    Ok(())
 }

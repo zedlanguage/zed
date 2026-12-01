@@ -18,7 +18,7 @@ use crate::rt_atoms::{
     zed_jit_atom_wrap_reuse_owned, zed_jit_closure_new_owned, zed_jit_closure_reuse_owned,
     zed_jit_const_bytes, zed_jit_drop_words, zed_jit_user_atom_id,
 };
-use crate::rt_cmp::{word_ieee_order, word_surface_eq};
+use crate::rt_cmp::{format_word_canonical, word_ieee_order, word_surface_eq};
 use crate::rt_shims::{
     zed_jit_array_get_owned, zed_jit_array_new_owned, zed_jit_array_reuse_owned,
     zed_jit_array_slice_owned, zed_jit_len, zed_jit_tuple_get_owned, zed_jit_tuple_new_owned,
@@ -27,87 +27,91 @@ use crate::rt_shims::{
 use crate::ssa_prim::prim_opcode;
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn rt_cmp_covers_all_equality_and_ordering_cases() {
-    let mut rt = RtContext::default();
-    let big_a = int_to_word(&mut rt, &Int::from(i128::from(i64::MAX) * 2));
-    let big_b = int_to_word(&mut rt, &Int::from(i128::from(i64::MAX) * 3));
-    assert!(word_surface_eq(&rt, big_a, big_a));
-    assert!(!word_surface_eq(&rt, big_a, big_b));
-    assert_eq!(
-        word_ieee_order(&rt, big_a, big_b),
-        Some(Some(Ordering::Less))
-    );
-    assert_eq!(
-        word_ieee_order(&rt, big_b, big_a),
-        Some(Some(Ordering::Greater))
-    );
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut rt = RtContext::default();
+        let big_a = int_to_word(&mut rt, &Int::from(i128::from(i64::MAX) * 2));
+        let big_b = int_to_word(&mut rt, &Int::from(i128::from(i64::MAX) * 3));
+        assert!(word_surface_eq(&rt, big_a, big_a));
+        assert!(!word_surface_eq(&rt, big_a, big_b));
+        assert_eq!(
+            word_ieee_order(&rt, big_a, big_b),
+            Some(Some(Ordering::Less))
+        );
+        assert_eq!(
+            word_ieee_order(&rt, big_b, big_a),
+            Some(Some(Ordering::Greater))
+        );
 
-    let r1 = rat_to_word(&mut rt, &Rat::new(Int::from(1), Int::from(3)).unwrap());
-    let r2 = rat_to_word(&mut rt, &Rat::new(Int::from(2), Int::from(3)).unwrap());
-    assert!(word_surface_eq(&rt, r1, r1));
-    assert!(!word_surface_eq(&rt, r1, r2));
-    assert_eq!(word_ieee_order(&rt, r1, r2), Some(Some(Ordering::Less)));
-    assert_eq!(word_ieee_order(&rt, r1, r1), Some(Some(Ordering::Equal)));
+        let r1 = rat_to_word(&mut rt, &Rat::new(Int::from(1), Int::from(3)).unwrap());
+        let r2 = rat_to_word(&mut rt, &Rat::new(Int::from(2), Int::from(3)).unwrap());
+        assert!(word_surface_eq(&rt, r1, r1));
+        assert!(!word_surface_eq(&rt, r1, r2));
+        assert_eq!(word_ieee_order(&rt, r1, r2), Some(Some(Ordering::Less)));
+        assert_eq!(word_ieee_order(&rt, r1, r1), Some(Some(Ordering::Equal)));
 
-    let s1 = rt.heap.alloc_rope_str("aa").unwrap();
-    let s2 = rt.heap.alloc_rope_str("ab").unwrap();
-    assert!(word_surface_eq(&rt, s1, s1));
-    assert!(!word_surface_eq(&rt, s1, s2));
-    assert_eq!(word_ieee_order(&rt, s1, s2), Some(Some(Ordering::Less)));
-    assert_eq!(word_ieee_order(&rt, s1, s1), Some(Some(Ordering::Equal)));
+        let s1 = rt.heap.alloc_rope_str("aa").unwrap();
+        let s2 = rt.heap.alloc_rope_str("ab").unwrap();
+        assert!(word_surface_eq(&rt, s1, s1));
+        assert!(!word_surface_eq(&rt, s1, s2));
+        assert_eq!(word_ieee_order(&rt, s1, s2), Some(Some(Ordering::Less)));
+        assert_eq!(word_ieee_order(&rt, s1, s1), Some(Some(Ordering::Equal)));
 
-    let a1 = rt.heap.alloc_array(&[Word::int(1), Word::int(2)]).unwrap();
-    let a2 = rt.heap.alloc_array(&[Word::int(1)]).unwrap();
-    assert!(word_surface_eq(&rt, a1, a1));
-    assert!(!word_surface_eq(&rt, a1, a2));
+        let a1 = rt.heap.alloc_array(&[Word::int(1), Word::int(2)]).unwrap();
+        let a2 = rt.heap.alloc_array(&[Word::int(1)]).unwrap();
+        assert!(word_surface_eq(&rt, a1, a1));
+        assert!(!word_surface_eq(&rt, a1, a2));
 
-    let t1 = rt.heap.alloc_tuple(&[Word::int(1), Word::int(2)]).unwrap();
-    let t2 = rt.heap.alloc_tuple(&[Word::int(1), Word::int(3)]).unwrap();
-    let t3 = rt.heap.alloc_tuple(&[Word::int(1)]).unwrap();
-    assert!(word_surface_eq(&rt, t1, t1));
-    assert!(!word_surface_eq(&rt, t1, t2));
-    assert_eq!(word_ieee_order(&rt, t1, t2), Some(Some(Ordering::Less)));
-    assert_eq!(word_ieee_order(&rt, t1, t1), Some(Some(Ordering::Equal)));
-    assert_eq!(word_ieee_order(&rt, t1, t3), None);
+        let t1 = rt.heap.alloc_tuple(&[Word::int(1), Word::int(2)]).unwrap();
+        let t2 = rt.heap.alloc_tuple(&[Word::int(1), Word::int(3)]).unwrap();
+        let t3 = rt.heap.alloc_tuple(&[Word::int(1)]).unwrap();
+        assert!(word_surface_eq(&rt, t1, t1));
+        assert!(!word_surface_eq(&rt, t1, t2));
+        assert_eq!(word_ieee_order(&rt, t1, t2), Some(Some(Ordering::Less)));
+        assert_eq!(word_ieee_order(&rt, t1, t1), Some(Some(Ordering::Equal)));
+        assert_eq!(word_ieee_order(&rt, t1, t3), None);
 
-    let p1 = rt.heap.alloc_atom_payload(10, Word::int(1)).unwrap();
-    let p2 = rt.heap.alloc_atom_payload(11, Word::int(1)).unwrap();
-    assert!(word_surface_eq(&rt, p1, p1));
-    assert!(!word_surface_eq(&rt, p1, p2));
-    assert!(!word_surface_eq(&rt, p1, s1));
+        let p1 = rt.heap.alloc_atom_payload(10, Word::int(1)).unwrap();
+        let p2 = rt.heap.alloc_atom_payload(11, Word::int(1)).unwrap();
+        assert!(word_surface_eq(&rt, p1, p1));
+        assert!(!word_surface_eq(&rt, p1, p2));
+        assert!(!word_surface_eq(&rt, p1, s1));
 
-    assert_eq!(
-        word_ieee_order(&rt, Word::f64(f64::NAN), Word::f64(1.0)),
-        Some(None)
-    );
-    assert_eq!(
-        word_ieee_order(&rt, Word::f64(1.0), Word::f64(2.0)),
-        Some(Some(Ordering::Less))
-    );
-    assert_eq!(
-        word_ieee_order(&rt, Word::f64(1.0), Word::f64(1.0)),
-        Some(Some(Ordering::Equal))
-    );
-    assert_eq!(
-        word_ieee_order(&rt, Word::bool(false), Word::bool(true)),
-        Some(Some(Ordering::Less))
-    );
-    assert_eq!(
-        word_ieee_order(&rt, Word::bool(true), Word::bool(true)),
-        Some(Some(Ordering::Equal))
-    );
-    assert_eq!(word_ieee_order(&rt, Word::int(1), Word::bool(true)), None);
-    assert!(!word_surface_eq(
-        &rt,
-        Word::f64(f64::NAN),
-        Word::f64(f64::NAN)
-    ));
-    assert!(!word_surface_eq(&rt, Word::int(1), Word::int(2)));
+        assert_eq!(
+            word_ieee_order(&rt, Word::f64(f64::NAN), Word::f64(1.0)),
+            Some(None)
+        );
+        assert_eq!(
+            word_ieee_order(&rt, Word::f64(1.0), Word::f64(2.0)),
+            Some(Some(Ordering::Less))
+        );
+        assert_eq!(
+            word_ieee_order(&rt, Word::f64(1.0), Word::f64(1.0)),
+            Some(Some(Ordering::Equal))
+        );
+        assert_eq!(
+            word_ieee_order(&rt, Word::bool(false), Word::bool(true)),
+            Some(Some(Ordering::Less))
+        );
+        assert_eq!(
+            word_ieee_order(&rt, Word::bool(true), Word::bool(true)),
+            Some(Some(Ordering::Equal))
+        );
+        assert_eq!(word_ieee_order(&rt, Word::int(1), Word::bool(true)), None);
+        assert!(!word_surface_eq(
+            &rt,
+            Word::f64(f64::NAN),
+            Word::f64(f64::NAN)
+        ));
+        assert!(!word_surface_eq(&rt, Word::int(1), Word::int(2)));
 
-    for w in [big_a, big_b, r1, r2, s1, s2, a1, a2, t1, t2, t3, p1, p2] {
-        rt.heap.dec_rc(w).unwrap();
+        for w in [big_a, big_b, r1, r2, s1, s2, a1, a2, t1, t2, t3, p1, p2] {
+            rt.heap.dec_rc(w).unwrap();
+        }
+        assert_eq!(rt.heap.live_objects(), 0);
     }
-    assert_eq!(rt.heap.live_objects(), 0);
 }
 
 #[expect(
@@ -219,41 +223,64 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
         // Atom propagation, bad indices, reuse fallbacks on shared objects
         let err_a = Word::atom(99);
         assert_eq!(
-            zed_jit_tuple_get_owned(ctx, atoms, err_a.tag, err_a.payload, 0),
+            zed_jit_tuple_get_owned(ctx, atoms, err_a.tag(), err_a.payload_bits(), 0),
             err_a
         );
         assert_eq!(
-            zed_jit_tuple_get_owned(ctx, atoms, Word::int(1).tag, Word::int(1).payload, 0),
+            zed_jit_tuple_get_owned(
+                ctx,
+                atoms,
+                Word::int(1).tag(),
+                Word::int(1).payload_bits(),
+                0
+            ),
             Word::atom(at.out_of_bounds)
         );
         assert_eq!(
-            zed_jit_array_get_owned(ctx, atoms, err_a.tag, err_a.payload, Word::int(0).tag, 0),
+            zed_jit_array_get_owned(
+                ctx,
+                atoms,
+                err_a.tag(),
+                err_a.payload_bits(),
+                Word::int(0).tag(),
+                0
+            ),
             err_a
         );
         assert_eq!(
-            zed_jit_array_get_owned(ctx, atoms, Word::int(0).tag, 0, err_a.tag, err_a.payload),
+            zed_jit_array_get_owned(
+                ctx,
+                atoms,
+                Word::int(0).tag(),
+                0,
+                err_a.tag(),
+                err_a.payload_bits()
+            ),
             err_a
         );
         assert_eq!(
-            zed_jit_array_slice_owned(ctx, atoms, err_a.tag, err_a.payload, 0, 0, 0, 0),
+            zed_jit_array_slice_owned(ctx, atoms, err_a.tag(), err_a.payload_bits(), 0, 0, 0, 0),
             err_a
         );
         assert_eq!(
             zed_jit_array_slice_owned(
                 ctx,
                 atoms,
-                Word::int(0).tag,
+                Word::int(0).tag(),
                 0,
-                Word::bool(false).tag,
+                Word::bool(false).tag(),
                 0,
                 0,
                 0
             ),
             Word::atom(at.type_mismatch)
         );
-        assert_eq!(zed_jit_len(ctx, atoms, err_a.tag, err_a.payload), err_a);
         assert_eq!(
-            zed_jit_len(ctx, atoms, Word::int(5).tag, 5),
+            zed_jit_len(ctx, atoms, err_a.tag(), err_a.payload_bits()),
+            err_a
+        );
+        assert_eq!(
+            zed_jit_len(ctx, atoms, Word::int(5).tag(), 5),
             Word::atom(at.type_mismatch)
         );
 
@@ -261,27 +288,36 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
         let items = [Word::int(1), Word::int(2)];
         let t = zed_jit_tuple_new_owned(ctx, items.as_ptr(), items.len());
         (*ctx).heap.inc_rc(t).unwrap();
-        let t2 = zed_jit_tuple_reuse_owned(ctx, t.tag, t.payload, items.as_ptr(), items.len());
-        assert_eq!(zed_jit_len(ctx, atoms, t2.tag, t2.payload), Word::int(2));
+        let t2 =
+            zed_jit_tuple_reuse_owned(ctx, t.tag(), t.payload_bits(), items.as_ptr(), items.len());
+        assert_eq!(
+            zed_jit_len(ctx, atoms, t2.tag(), t2.payload_bits()),
+            Word::int(2)
+        );
         (*ctx).heap.dec_rc(t).unwrap();
         (*ctx).heap.dec_rc(t2).unwrap();
 
         let arr = zed_jit_array_new_owned(ctx, items.as_ptr(), items.len());
         (*ctx).heap.inc_rc(arr).unwrap();
-        let arr2 =
-            zed_jit_array_reuse_owned(ctx, arr.tag, arr.payload, items.as_ptr(), items.len());
+        let arr2 = zed_jit_array_reuse_owned(
+            ctx,
+            arr.tag(),
+            arr.payload_bits(),
+            items.as_ptr(),
+            items.len(),
+        );
         let bad_sl = zed_jit_array_slice_owned(
             ctx,
             atoms,
-            arr2.tag,
-            arr2.payload,
-            Word::int(5).tag,
+            arr2.tag(),
+            arr2.payload_bits(),
+            Word::int(5).tag(),
             5,
-            Word::int(1).tag,
+            Word::int(1).tag(),
             1,
         );
         assert_eq!(
-            zed_jit_len(ctx, atoms, bad_sl.tag, bad_sl.payload),
+            zed_jit_len(ctx, atoms, bad_sl.tag(), bad_sl.payload_bits()),
             Word::int(0)
         );
         (*ctx).heap.dec_rc(bad_sl).unwrap();
@@ -294,25 +330,33 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
             Word::atom(42)
         );
         let ap = zed_jit_atom_wrap_owned(ctx, 42, items.as_ptr(), 2);
-        let ap2 = zed_jit_atom_wrap_reuse_owned(ctx, ap.tag, ap.payload, 43, items.as_ptr(), 2);
+        let ap2 =
+            zed_jit_atom_wrap_reuse_owned(ctx, ap.tag(), ap.payload_bits(), 43, items.as_ptr(), 2);
         assert_eq!(
-            zed_jit_atom_tag(cctx, atoms, ap2.tag, ap2.payload),
+            zed_jit_atom_tag(cctx, atoms, ap2.tag(), ap2.payload_bits()),
             Word::atom(43)
         );
         assert_eq!(
-            zed_jit_atom_tag(cctx, atoms, Word::int(1).tag, 1),
+            zed_jit_atom_tag(cctx, atoms, Word::int(1).tag(), 1),
             Word::atom(at.type_mismatch)
         );
         assert_eq!(
-            zed_jit_atom_payload_owned(ctx, atoms, Word::int(1).tag, 1),
+            zed_jit_atom_payload_owned(ctx, atoms, Word::int(1).tag(), 1),
             Word::atom(at.type_mismatch)
         );
         (*ctx).heap.dec_rc(ap2).unwrap();
 
         // Closure reuse + bad rat/bigint blobs
         let clo = zed_jit_closure_new_owned(ctx, 1, 0, std::ptr::null(), 0);
-        let clo2 =
-            zed_jit_closure_reuse_owned(ctx, clo.tag, clo.payload, 2, 0, std::ptr::null(), 0);
+        let clo2 = zed_jit_closure_reuse_owned(
+            ctx,
+            clo.tag(),
+            clo.payload_bits(),
+            2,
+            0,
+            std::ptr::null(),
+            0,
+        );
         (*ctx).heap.dec_rc(clo2).unwrap();
 
         assert_eq!(
@@ -355,17 +399,17 @@ fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
     // SAFETY: `ctx` and `atoms` are valid live pointers for this test.
     unsafe {
         let unary = move |op: PrimOp, w: Word| {
-            zed_jit_prim_unary(ctx, prim_opcode(op), atoms, w.tag, w.payload)
+            zed_jit_prim_unary(ctx, prim_opcode(op), atoms, w.tag(), w.payload_bits())
         };
         let bin = move |op: PrimOp, a: Word, b: Word| {
             zed_jit_prim_binary(
                 ctx,
                 prim_opcode(op),
                 atoms,
-                a.tag,
-                a.payload,
-                b.tag,
-                b.payload,
+                a.tag(),
+                a.payload_bits(),
+                b.tag(),
+                b.payload_bits(),
             )
         };
 
@@ -390,7 +434,7 @@ fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
             Word::atom(at.type_mismatch)
         );
         assert_eq!(
-            zed_jit_prim_unary(ctx, 99, atoms, Word::int(1).tag, 1),
+            zed_jit_prim_unary(ctx, 99, atoms, Word::int(1).tag(), 1),
             Word::atom(at.type_mismatch)
         );
 
@@ -509,9 +553,62 @@ fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
             Word::bool(false)
         );
         assert_eq!(
-            zed_jit_prim_binary(ctx, 99, atoms, Word::int(1).tag, 1, Word::int(2).tag, 2),
+            zed_jit_prim_binary(ctx, 99, atoms, Word::int(1).tag(), 1, Word::int(2).tag(), 2),
             Word::atom(at.type_mismatch)
         );
     }
     assert_eq!(rt.heap.live_objects(), 0);
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test exercises unsafe raw Word helpers on live heap"
+)]
+fn bytes_lexicographical_ordering_and_rat_oom_short_circuit() {
+    let mut rt = RtContext::default();
+    let make = |rt: &mut RtContext, xs: &[i64]| {
+        let ws: Vec<Word> = xs.iter().copied().map(Word::int).collect();
+        // SAFETY: `ws` are scalar `Word::int`s; `arr` was just allocated in `rt.heap`.
+        unsafe {
+            let arr = rt.heap.alloc_array(&ws).unwrap();
+            let out = rt
+                .heap
+                .alloc_atom_payload(crate::abi_map::INTERNAL_BYTES_TAG, arr)
+                .unwrap();
+            rt.heap.dec_rc(arr).unwrap();
+            out
+        }
+    };
+    let b1 = make(&mut rt, &[1, 2]);
+    let b2 = make(&mut rt, &[1, 3]);
+    let b3 = make(&mut rt, &[1, 2, 0]);
+    // SAFETY: `b1`, `b2`, `b3` are live words owned by `rt.heap`.
+    unsafe {
+        assert_eq!(format_word_canonical(&rt, b1), "bytes:[1,2]");
+        assert_eq!(word_ieee_order(&rt, b1, b1), Some(Some(Ordering::Equal)));
+        assert_eq!(word_ieee_order(&rt, b1, b2), Some(Some(Ordering::Less)));
+        assert_eq!(word_ieee_order(&rt, b1, b3), Some(Some(Ordering::Less)));
+        assert_eq!(word_ieee_order(&rt, b2, b3), Some(Some(Ordering::Greater)));
+        for w in [b1, b2, b3] {
+            rt.heap.dec_rc(w).unwrap();
+        }
+    }
+    assert_eq!(rt.heap.live_objects(), 0);
+
+    let big = Int::from(i128::MAX);
+    let big_r = Rat::new(
+        big.mul(&Int::from(3)),
+        big.mul(&Int::from(5)).add(&Int::from(1)),
+    )
+    .unwrap();
+    let probe = int_to_word(&mut rt, &big_r.num());
+    let num_bytes = rt.heap.stats().live_bytes;
+    // SAFETY: `probe` was allocated in `rt.heap`.
+    unsafe { rt.heap.dec_rc(probe).unwrap() };
+    let af = Word::atom(builtin_atom::ALLOC_FAILED);
+    assert_eq!(rat_to_word(&mut RtContext::with_limits(64, 0), &big_r), af);
+    let mut rt_den = RtContext::with_limits(64, num_bytes);
+    assert_eq!(rat_to_word(&mut rt_den, &big_r), af);
+    assert_eq!(rt_den.heap.live_objects(), 0);
 }

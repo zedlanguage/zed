@@ -145,7 +145,7 @@ pub use zed_diag::{
     TargetBlockerStage,
 };
 pub use zed_resolve::{Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind};
-pub use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, StdPortHost};
+pub use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, PortCaps, ReplayLog, StdPortHost, WordRef};
 
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -336,12 +336,12 @@ mod tests {
 
         let mut rt = zed_rt::RtContext::default();
         assert_eq!(check_zero_leaks(&rt), Ok(0));
-        let w = rt.heap.alloc_rope_str("probe").unwrap();
+        let w = rt.heap.alloc_rope_str_owned("probe").unwrap();
         assert_eq!(
             check_zero_leaks(&rt),
             Err(DriverError::HeapLeak { live_objects: 1 })
         );
-        rt.heap.dec_rc(w).unwrap();
+        rt.heap.release(w).unwrap();
         assert!(matches!(rt_err("r"), DriverError::Runtime(_)));
         assert!(matches!(io_err("i"), DriverError::Io(_)));
     }

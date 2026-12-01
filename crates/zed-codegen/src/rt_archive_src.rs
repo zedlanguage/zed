@@ -222,23 +222,26 @@ pub unsafe extern "C" fn zed_aot_run(
         ..PortCaps::default()
     };
     let mut ctx = RtContext::new(stack_limit).with_ports(Box::new(StdPortHost::new(caps)));
-    // SAFETY: `entry` is the Cranelift-emitted `zed_entry_*` C-ABI wrapper in the linked executable.
-    let ret = unsafe { entry(&raw mut ctx, std::ptr::null(), 0) };
-    let mut exit_code: i32 = 0;
-    if output_mode == 1 {
-        let formatted = rt_cmp::format_word_canonical(&ctx, ret);
-        let _ = writeln!(std::io::stdout(), "{formatted}");
-    } else if output_mode == 2 {
-        if let Some(n) = ret.as_int() {
-            exit_code = n as i32;
-        } else if rt_shims::user_atom_id_of(&ctx, ret).is_some() {
-            exit_code = 1;
+    // SAFETY: `entry` is the Cranelift-emitted `zed_entry_*` C-ABI wrapper in the linked executable;
+    // `ret` is an owned live Word returned by `entry` belonging to `ctx.heap`.
+    unsafe {
+        let ret = entry(&raw mut ctx, std::ptr::null(), 0);
+        let mut exit_code: i32 = 0;
+        if output_mode == 1 {
+            let formatted = rt_cmp::format_word_canonical(&ctx, ret);
+            let _ = writeln!(std::io::stdout(), "{formatted}");
+        } else if output_mode == 2 {
+            if let Some(n) = ret.as_int() {
+                exit_code = n as i32;
+            } else if rt_shims::user_atom_id_of(&ctx, ret).is_some() {
+                exit_code = 1;
+            }
         }
+        let _ = ctx.heap.dec_rc(ret);
+        if ctx.heap.live_objects() != 0 {
+            return 2;
+        }
+        exit_code
     }
-    let _ = ctx.heap.dec_rc(ret);
-    if ctx.heap.live_objects() != 0 {
-        return 2;
-    }
-    exit_code
 }
 "#;

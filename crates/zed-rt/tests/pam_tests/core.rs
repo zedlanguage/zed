@@ -347,104 +347,108 @@ fn range_and_noncommutative_summary_parity() {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn word_order_canonical_zed_keys_and_error_propagation() {
-    let mut heap = RtHeap::new();
-    let s_alpha = heap.alloc_rope_str("alpha").unwrap();
-    let s_beta = heap.alloc_rope_str("beta").unwrap();
-    let big_pos = heap.alloc_bigint(1, &[0, 1]).unwrap();
-    let tup = heap.alloc_tuple(&[Word::int(1), Word::int(2)]).unwrap();
-    let ord = WordOrder::new(&heap);
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let s_alpha = heap.alloc_rope_str("alpha").unwrap();
+        let s_beta = heap.alloc_rope_str("beta").unwrap();
+        let big_pos = heap.alloc_bigint(1, &[0, 1]).unwrap();
+        let tup = heap.alloc_tuple(&[Word::int(1), Word::int(2)]).unwrap();
+        let ord = WordOrder::new(&heap);
 
-    let keys = [
-        Word::unit(),
-        Word::bool(false),
-        Word::bool(true),
-        Word::int(-10),
-        Word::int(42),
-        big_pos,
-        Word::f64(-0.0),
-        Word::f64(0.0),
-        Word::f64(1.5),
-        Word::f64(f64::NAN),
-        Word::atom(3),
-        s_alpha,
-        s_beta,
-        tup,
-    ];
+        let keys = [
+            Word::unit(),
+            Word::bool(false),
+            Word::bool(true),
+            Word::int(-10),
+            Word::int(42),
+            big_pos,
+            Word::f64(-0.0),
+            Word::f64(0.0),
+            Word::f64(1.5),
+            Word::f64(f64::NAN),
+            Word::atom(3),
+            s_alpha,
+            s_beta,
+            tup,
+        ];
 
-    let mut tree: PamTree<Word, Word, SumI64> = PamTree::new();
-    for (idx, &k) in keys.iter().enumerate().rev() {
-        tree = tree.insert_by(&ord, k, Word::int(idx as i64 + 1)).unwrap();
-    }
-    assert_eq!(tree.check_invariants_by(&ord), Ok(()));
-    assert_eq!(tree.len(), keys.len() as u64);
-    assert_eq!(tree.summary(), (1..=keys.len() as i128).sum());
-    assert_eq!(
-        tree.lookup_by(&ord, &s_alpha).unwrap(),
-        Some(&Word::int(12))
-    );
-    assert_eq!(tree.rank_by(&ord, &big_pos).unwrap(), 5);
-    assert_eq!(
-        tree.range_summary_by(&ord, &Word::int(-10), &big_pos)
-            .unwrap(),
-        4 + 5 + 6
-    );
-    assert_eq!(
-        tree.prefix_summary_by(&ord, &Word::bool(true)).unwrap(),
-        1 + 2 + 3
-    );
-    let sub = tree.range_by(&ord, &Word::int(-10), &s_alpha).unwrap();
-    assert_eq!(sub.len(), 9);
-    assert_eq!(sub.check_invariants_by(&ord), Ok(()));
-
-    // Also verify AsI64 / AsF64 on Word & i32
-    assert_eq!(7i32.as_i64(), 7);
-    assert_eq!(Word::int(9).as_i64(), 9);
-    assert_eq!(Word::unit().as_i64(), 0);
-    assert_eq!(Word::f64(2.5).as_f64_val().to_bits(), 2.5f64.to_bits());
-    assert_eq!(Word::unit().as_f64_val().to_bits(), (-0.0f64).to_bits());
-
-    // ExactF64Sum over Word values
-    let mut ftree: PamTree<Word, Word, ExactF64Sum> = PamTree::new();
-    ftree = ftree.insert_by(&ord, s_alpha, Word::f64(1.25)).unwrap();
-    ftree = ftree.insert_by(&ord, s_beta, Word::f64(2.75)).unwrap();
-    assert_eq!(ftree.summary().to_f64(), 4.0);
-
-    // Comparator error propagation through `PamOrder` (cleanly without leaks).
-    struct FailOn999;
-    impl zed_rt::PamOrder<i64> for FailOn999 {
-        fn cmp_keys(&self, a: &i64, b: &i64) -> Result<std::cmp::Ordering, PamError> {
-            if *a == 999 || *b == 999 {
-                return Err(PamError::KeyCompare(zed_rt::RtError::NotHeapPtr { tag: 0 }));
-            }
-            Ok(a.cmp(b))
+        let mut tree: PamTree<Word, Word, SumI64> = PamTree::new();
+        for (idx, &k) in keys.iter().enumerate().rev() {
+            tree = tree.insert_by(&ord, k, Word::int(idx as i64 + 1)).unwrap();
         }
+        assert_eq!(tree.check_invariants_by(&ord), Ok(()));
+        assert_eq!(tree.len(), keys.len() as u64);
+        assert_eq!(tree.summary(), (1..=keys.len() as i128).sum());
+        assert_eq!(
+            tree.lookup_by(&ord, &s_alpha).unwrap(),
+            Some(&Word::int(12))
+        );
+        assert_eq!(tree.rank_by(&ord, &big_pos).unwrap(), 5);
+        assert_eq!(
+            tree.range_summary_by(&ord, &Word::int(-10), &big_pos)
+                .unwrap(),
+            4 + 5 + 6
+        );
+        assert_eq!(
+            tree.prefix_summary_by(&ord, &Word::bool(true)).unwrap(),
+            1 + 2 + 3
+        );
+        let sub = tree.range_by(&ord, &Word::int(-10), &s_alpha).unwrap();
+        assert_eq!(sub.len(), 9);
+        assert_eq!(sub.check_invariants_by(&ord), Ok(()));
+
+        // Also verify AsI64 / AsF64 on Word & i32
+        assert_eq!(7i32.as_i64(), 7);
+        assert_eq!(Word::int(9).as_i64(), 9);
+        assert_eq!(Word::unit().as_i64(), 0);
+        assert_eq!(Word::f64(2.5).as_f64_val().to_bits(), 2.5f64.to_bits());
+        assert_eq!(Word::unit().as_f64_val().to_bits(), (-0.0f64).to_bits());
+
+        // ExactF64Sum over Word values
+        let mut ftree: PamTree<Word, Word, ExactF64Sum> = PamTree::new();
+        ftree = ftree.insert_by(&ord, s_alpha, Word::f64(1.25)).unwrap();
+        ftree = ftree.insert_by(&ord, s_beta, Word::f64(2.75)).unwrap();
+        assert_eq!(ftree.summary().to_f64(), 4.0);
+
+        // Comparator error propagation through `PamOrder` (cleanly without leaks).
+        struct FailOn999;
+        impl zed_rt::PamOrder<i64> for FailOn999 {
+            fn cmp_keys(&self, a: &i64, b: &i64) -> Result<std::cmp::Ordering, PamError> {
+                if *a == 999 || *b == 999 {
+                    return Err(PamError::KeyCompare(zed_rt::RtError::NotHeapPtr { tag: 0 }));
+                }
+                Ok(a.cmp(b))
+            }
+        }
+        let small: PamTree<i64, i64, SumI64> = PamTree::from_sorted([(1, 10), (2, 20)]).unwrap();
+        assert!(matches!(
+            small.lookup_by(&FailOn999, &999),
+            Err(PamError::KeyCompare(_))
+        ));
+        assert!(matches!(
+            small.share().unwrap().insert_by(&FailOn999, 999, 1),
+            Err(PamError::KeyCompare(_))
+        ));
+        assert!(matches!(
+            small.share().unwrap().remove_by(&FailOn999, &999),
+            Err(PamError::KeyCompare(_))
+        ));
+        assert!(matches!(
+            small.share().unwrap().split_by(&FailOn999, &999),
+            Err(PamError::KeyCompare(_))
+        ));
+        let (tree_after_rem, removed) = tree.remove_by(&ord, &s_alpha).unwrap();
+        assert_eq!(removed, Some(Word::int(12)));
+        assert_eq!(tree_after_rem.len(), keys.len() as u64 - 1);
+        drop(tree_after_rem);
+        drop(sub);
+        drop(ftree);
+        for w in [s_alpha, s_beta, big_pos, tup] {
+            heap.dec_rc(w).unwrap();
+        }
+        assert_eq!(heap.live_objects(), 0);
     }
-    let small: PamTree<i64, i64, SumI64> = PamTree::from_sorted([(1, 10), (2, 20)]).unwrap();
-    assert!(matches!(
-        small.lookup_by(&FailOn999, &999),
-        Err(PamError::KeyCompare(_))
-    ));
-    assert!(matches!(
-        small.share().unwrap().insert_by(&FailOn999, 999, 1),
-        Err(PamError::KeyCompare(_))
-    ));
-    assert!(matches!(
-        small.share().unwrap().remove_by(&FailOn999, &999),
-        Err(PamError::KeyCompare(_))
-    ));
-    assert!(matches!(
-        small.share().unwrap().split_by(&FailOn999, &999),
-        Err(PamError::KeyCompare(_))
-    ));
-    let (tree_after_rem, removed) = tree.remove_by(&ord, &s_alpha).unwrap();
-    assert_eq!(removed, Some(Word::int(12)));
-    assert_eq!(tree_after_rem.len(), keys.len() as u64 - 1);
-    drop(tree_after_rem);
-    drop(sub);
-    drop(ftree);
-    for w in [s_alpha, s_beta, big_pos, tup] {
-        heap.dec_rc(w).unwrap();
-    }
-    assert_eq!(heap.live_objects(), 0);
 }

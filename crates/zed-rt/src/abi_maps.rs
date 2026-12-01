@@ -34,7 +34,7 @@ pub unsafe extern "C" fn zed_rt_pmap_len(ctx: *const RtContext, map: Word) -> i6
         return -1;
     };
     c.heap
-        .pmap_len(map)
+        .pmap_len_inner(map)
         .ok()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
@@ -55,7 +55,7 @@ pub unsafe extern "C" fn zed_rt_pmap_get(ctx: *const RtContext, map: Word, key: 
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pmap_get(map, key) {
+    match c.heap.pmap_get_inner(map, key) {
         Ok(Some(v)) => v,
         Ok(None) => Word::atom(builtin_atom::NOT_FOUND),
         Err(ref err) => error_atom(err),
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn zed_rt_pmap_contains(ctx: *const RtContext, map: Word, 
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return -1;
     };
-    c.heap.pmap_contains(map, key).map_or(-1, i32::from)
+    c.heap.pmap_contains_inner(map, key).map_or(-1, i32::from)
 }
 
 /// Inserts or updates `(key, val)` in `old` with Perceus in-place reuse.
@@ -92,7 +92,7 @@ pub unsafe extern "C" fn zed_rt_pmap_insert(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pmap_insert(old, key, val) {
+    match c.heap.pmap_insert_inner(old, key, val) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -109,10 +109,10 @@ pub unsafe extern "C" fn zed_rt_pmap_remove(ctx: *mut RtContext, old: Word, key:
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pmap_remove(old, key) {
+    match c.heap.pmap_remove_inner(old, key) {
         Ok((new_map, removed)) => {
             if let Some(v) = removed {
-                let _ = c.heap.dec_rc(v);
+                let _ = c.heap.dec_rc_inner(v);
             }
             new_map
         }
@@ -131,7 +131,7 @@ pub unsafe extern "C" fn zed_rt_pmap_union(ctx: *mut RtContext, a: Word, b: Word
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pmap_union(a, b) {
+    match c.heap.pmap_union_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn zed_rt_pmap_intersect(ctx: *mut RtContext, a: Word, b: 
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pmap_intersect(a, b) {
+    match c.heap.pmap_intersect_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn zed_rt_pmap_diff(ctx: *mut RtContext, a: Word, b: Word)
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pmap_diff(a, b) {
+    match c.heap.pmap_diff_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn zed_rt_pset_len(ctx: *const RtContext, set: Word) -> i6
         return -1;
     };
     c.heap
-        .pset_len(set)
+        .pset_len_inner(set)
         .ok()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
@@ -217,7 +217,7 @@ pub unsafe extern "C" fn zed_rt_pset_contains(ctx: *const RtContext, set: Word, 
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return -1;
     };
-    c.heap.pset_contains(set, item).map_or(-1, i32::from)
+    c.heap.pset_contains_inner(set, item).map_or(-1, i32::from)
 }
 
 /// Inserts `item` into `old` with Perceus in-place reuse.
@@ -231,7 +231,7 @@ pub unsafe extern "C" fn zed_rt_pset_insert(ctx: *mut RtContext, old: Word, item
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pset_insert(old, item) {
+    match c.heap.pset_insert_inner(old, item) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn zed_rt_pset_remove(ctx: *mut RtContext, old: Word, item
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pset_remove(old, item) {
+    match c.heap.pset_remove_inner(old, item) {
         Ok((new_set, _)) => new_set,
         Err(ref err) => error_atom(err),
     }
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn zed_rt_pset_union(ctx: *mut RtContext, a: Word, b: Word
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pset_union(a, b) {
+    match c.heap.pset_union_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn zed_rt_pset_intersect(ctx: *mut RtContext, a: Word, b: 
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pset_intersect(a, b) {
+    match c.heap.pset_intersect_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn zed_rt_pset_diff(ctx: *mut RtContext, a: Word, b: Word)
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pset_diff(a, b) {
+    match c.heap.pset_diff_inner(a, b) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }

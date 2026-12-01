@@ -13,7 +13,7 @@ use zed_driver::{
 use zed_intern::Interner;
 use zed_kernel::{Closure, IntRange, TermId, Value};
 use zed_num::{CanonF64, Int};
-use zed_rt::{RtContext, Word};
+use zed_rt::{OwnedWord, RtContext};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -259,10 +259,11 @@ fn r3_collections_value_codec_surface_and_roundtrip_coverage() -> TestRes {
     // 1. Round-trip Bytes, Range (incl/excl/open), PVec, PMap, PSet through value_codec
     let bytes_v = Value::Bytes(vec![10, 20, 30]);
     let bw = kernel_to_word(&mut rt, &bytes_v)?;
-    assert_eq!(word_to_kernel(&rt, bw)?, bytes_v);
-    assert_eq!(format_word_surface(&rt, bw, &interner), "Bytes(10, 20, 30)");
-    assert_eq!(format_word_canonical(&rt, bw), "bytes:[10,20,30]");
-    rt.heap.dec_rc(bw)?;
+    let br = bw.as_ref(&rt.heap)?;
+    assert_eq!(word_to_kernel(&rt, br)?, bytes_v);
+    assert_eq!(format_word_surface(&rt, br, &interner), "Bytes(10, 20, 30)");
+    assert_eq!(format_word_canonical(&rt, br), "bytes:[10,20,30]");
+    rt.heap.release(bw)?;
 
     for (rng_v, surf, canon) in [
         (
@@ -282,31 +283,38 @@ fn r3_collections_value_codec_surface_and_roundtrip_coverage() -> TestRes {
         ),
     ] {
         let rw = kernel_to_word(&mut rt, &rng_v)?;
-        assert_eq!(word_to_kernel(&rt, rw)?, rng_v);
-        assert_eq!(format_word_surface(&rt, rw, &interner), surf);
-        assert_eq!(format_word_canonical(&rt, rw), canon);
-        rt.heap.dec_rc(rw)?;
+        let rr = rw.as_ref(&rt.heap)?;
+        assert_eq!(word_to_kernel(&rt, rr)?, rng_v);
+        assert_eq!(format_word_surface(&rt, rr, &interner), surf);
+        assert_eq!(format_word_canonical(&rt, rr), canon);
+        rt.heap.release(rw)?;
     }
 
-    let pv = rt.heap.alloc_pvec(&[Word::int(4), Word::int(5)])?;
-    assert_eq!(format_word_surface(&rt, pv, &interner), "[4, 5]");
+    let i4 = OwnedWord::int(4);
+    let i5 = OwnedWord::int(5);
+    let pv = rt.heap.alloc_pvec_owned(&[&i4, &i5])?;
+    let pvr = pv.as_ref(&rt.heap)?;
+    assert_eq!(format_word_surface(&rt, pvr, &interner), "[4, 5]");
     assert_eq!(
-        word_to_kernel(&rt, pv)?,
+        word_to_kernel(&rt, pvr)?,
         Value::Tuple(vec![Value::Int(Int::from(4)), Value::Int(Int::from(5))])
     );
-    rt.heap.dec_rc(pv)?;
+    rt.heap.release(pv)?;
 
-    let ps = rt.heap.alloc_pset(&[Word::int(9), Word::int(3)])?;
-    assert_eq!(format_word_surface(&rt, ps, &interner), "Set(3, 9)");
-    assert_eq!(format_word_canonical(&rt, ps), "set:{int:3,int:9}");
-    let ps_k = word_to_kernel(&rt, ps)?;
+    let i9 = OwnedWord::int(9);
+    let i3 = OwnedWord::int(3);
+    let ps = rt.heap.alloc_pset_owned(&[&i9, &i3])?;
+    let psr = ps.as_ref(&rt.heap)?;
+    assert_eq!(format_word_surface(&rt, psr, &interner), "Set(3, 9)");
+    assert_eq!(format_word_canonical(&rt, psr), "set:{int:3,int:9}");
+    let ps_k = word_to_kernel(&rt, psr)?;
     let ps_w = kernel_to_word(&mut rt, &ps_k)?;
     assert_eq!(
-        format_word_surface(&rt, ps_w, &interner),
+        format_word_surface(&rt, ps_w.as_ref(&rt.heap)?, &interner),
         "Map((3, 3), (9, 9))"
     );
-    rt.heap.dec_rc(ps)?;
-    rt.heap.dec_rc(ps_w)?;
+    rt.heap.release(ps)?;
+    rt.heap.release(ps_w)?;
 
     // 2. values_bit_identical distinguishes -0.0 vs +0.0 inside Value::Family
     let mut m_pos = BTreeMap::new();

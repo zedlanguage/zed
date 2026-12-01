@@ -306,7 +306,12 @@ fn join3_entries_preserves_stored_none_vs_missing_key_and_supports_word_order() 
     );
 
     let heap = RtHeap::new();
-    let ord = WordOrder::new(&heap);
+    #[expect(
+        unsafe_code,
+        reason = "test constructs WordOrder over immediate scalar Words"
+    )]
+    // SAFETY: All Word keys inserted into `wa`/`wb` below are immediate `Word::int(...)` scalars.
+    let ord = unsafe { WordOrder::new(&heap) };
     let wa = PamTree::<Word, i64>::from_sorted_checked_by(
         &ord,
         [(Word::int(1), 10), (Word::int(3), 30)],

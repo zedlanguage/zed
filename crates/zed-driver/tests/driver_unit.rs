@@ -16,7 +16,7 @@ use zed_intern::{Interner, SymId};
 use zed_kernel::Value;
 use zed_num::{CanonF64, Int, Rat};
 use zed_resolve::{DefId, Namespace, ResolveError, TypoSuggestion, UnitId};
-use zed_rt::{MemoryPortHost, RtContext, Word};
+use zed_rt::{MemoryPortHost, OwnedWord, RtContext, WordRef};
 use zed_span::{BytePos, SourceMap, Span};
 use zed_stage::{CompileNodeId, CycleWitness};
 use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, PortOp, ZirType, plan_module_rc};
@@ -154,12 +154,13 @@ fn value_codec_roundtrips_all_r1_types_and_checks_bit_identity() -> TestRes {
     ];
     for v in &vals {
         let w = kernel_to_word(&mut rt, v)?;
-        let back = word_to_kernel(&rt, w)?;
+        let wr = w.as_ref(&rt.heap)?;
+        let back = word_to_kernel(&rt, wr)?;
         assert!(values_bit_identical(v, &back), "mismatch for {v:?}");
-        let canon = format_word_canonical(&rt, w);
-        let surf = format_word_surface(&rt, w, &interner);
+        let canon = format_word_canonical(&rt, wr);
+        let surf = format_word_surface(&rt, wr, &interner);
         assert!(!canon.is_empty() && !surf.is_empty());
-        rt.heap.dec_rc(w)?;
+        rt.heap.release(w)?;
     }
 
     // Multi-payload atom preserves exact arity distinct from a single tuple payload.
@@ -168,20 +169,24 @@ fn value_codec_roundtrips_all_r1_types_and_checks_bit_identity() -> TestRes {
         payload: vec![Value::Int(Int::from(1)), Value::Int(Int::from(2))],
     };
     let mw = kernel_to_word(&mut rt, &multi)?;
-    assert_eq!(format_word_surface(&rt, mw, &interner), "#pair(1, 2)");
-    assert_eq!(word_to_kernel(&rt, mw)?, multi);
-    rt.heap.dec_rc(mw)?;
+    let mr = mw.as_ref(&rt.heap)?;
+    assert_eq!(format_word_surface(&rt, mr, &interner), "#pair(1, 2)");
+    assert_eq!(word_to_kernel(&rt, mr)?, multi);
+    rt.heap.release(mw)?;
 
     // Array surface formatting + decoding + unknown atom ID fallback.
-    let arr = rt.heap.alloc_array(&[Word::int(5), Word::int(6)])?;
-    assert_eq!(format_word_surface(&rt, arr, &interner), "[5, 6]");
+    let i5 = OwnedWord::int(5);
+    let i6 = OwnedWord::int(6);
+    let arr = rt.heap.alloc_array_owned(&[&i5, &i6])?;
+    let arr_r = arr.as_ref(&rt.heap)?;
+    assert_eq!(format_word_surface(&rt, arr_r, &interner), "[5, 6]");
     assert_eq!(
-        word_to_kernel(&rt, arr)?,
+        word_to_kernel(&rt, arr_r)?,
         Value::Tuple(vec![Value::Int(Int::from(5)), Value::Int(Int::from(6))])
     );
-    rt.heap.dec_rc(arr)?;
+    rt.heap.release(arr)?;
     assert_eq!(
-        format_word_surface(&rt, Word::atom(9999), &interner),
+        format_word_surface(&rt, WordRef::atom(&rt.heap, 9999), &interner),
         "#9999"
     );
 
@@ -213,20 +218,24 @@ fn value_codec_roundtrips_all_r1_types_and_checks_bit_identity() -> TestRes {
     rec_map.insert(kb, Value::F64(CanonF64::new(-0.0)));
     let rec_val = Value::Record(rec_map.clone());
     let rec_w = kernel_to_word(&mut rt, &rec_val)?;
+    let rec_r = rec_w.as_ref(&rt.heap)?;
     assert_eq!(
-        format_word_surface(&rt, rec_w, &interner),
+        format_word_surface(&rt, rec_r, &interner),
         "{ a: 42, b: -0 }"
     );
-    let rec_back = word_to_kernel(&rt, rec_w)?;
+    let rec_back = word_to_kernel(&rt, rec_r)?;
     assert!(values_bit_identical(&rec_val, &rec_back));
     let mut rec_pos = rec_map;
     rec_pos.insert(kb, Value::F64(CanonF64::new(0.0)));
     assert!(!values_bit_identical(&rec_val, &Value::Record(rec_pos)));
-    rt.heap.dec_rc(rec_w)?;
+    rt.heap.release(rec_w)?;
 
     let empty_rec_w = kernel_to_word(&mut rt, &Value::Record(Default::default()))?;
-    assert_eq!(format_word_surface(&rt, empty_rec_w, &interner), "{}");
-    rt.heap.dec_rc(empty_rec_w)?;
+    assert_eq!(
+        format_word_surface(&rt, empty_rec_w.as_ref(&rt.heap)?, &interner),
+        "{}"
+    );
+    rt.heap.release(empty_rec_w)?;
 
     // Unsupported kernel value (`KeyPath`) cleanly returns DriverError::Runtime with 0 leaks.
     let bad = Value::Tuple(vec![Value::Int(Int::from(1)), Value::KeyPath(Vec::new())]);
@@ -242,13 +251,14 @@ fn value_codec_roundtrips_all_r1_types_and_checks_bit_identity() -> TestRes {
         Err(DriverError::Runtime(_))
     ));
     // Closure word formats as `<fn>` and rejects `word_to_kernel`.
-    let clo = rt.heap.alloc_closure(7, 1, &[])?;
-    assert_eq!(format_word_surface(&rt, clo, &interner), "<fn>");
+    let clo = rt.heap.alloc_closure_owned(7, 1, &[])?;
+    let clo_r = clo.as_ref(&rt.heap)?;
+    assert_eq!(format_word_surface(&rt, clo_r, &interner), "<fn>");
     assert!(matches!(
-        word_to_kernel(&rt, clo),
+        word_to_kernel(&rt, clo_r),
         Err(DriverError::Runtime(_))
     ));
-    rt.heap.dec_rc(clo)?;
+    rt.heap.release(clo)?;
     // Tuple length mismatch and atom payload length mismatch in `values_bit_identical`.
     assert!(!values_bit_identical(
         &Value::Tuple(vec![Value::Unit]),

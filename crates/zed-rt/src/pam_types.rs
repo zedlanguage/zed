@@ -212,8 +212,16 @@ pub struct WordOrder<'a> {
 
 impl<'a> WordOrder<'a> {
     /// Creates a canonical [`Word`] comparator borrowing `heap`.
+    ///
+    /// # Safety
+    /// Every [`Word`] passed to [`PamOrder::cmp_keys`] on the returned comparator must
+    /// either be an immediate scalar or point to a live [`crate::RcHeader`] allocated by `heap`.
+    #[expect(
+        unsafe_code,
+        reason = "WordOrder delegates PamOrder::cmp_keys to raw-Word RtHeap dereferencing"
+    )]
     #[must_use]
-    pub const fn new(heap: &'a RtHeap) -> Self {
+    pub const unsafe fn new(heap: &'a RtHeap) -> Self {
         Self { heap }
     }
 }
@@ -221,7 +229,9 @@ impl<'a> WordOrder<'a> {
 impl PamOrder<Word> for WordOrder<'_> {
     #[inline]
     fn cmp_keys(&self, a: &Word, b: &Word) -> Result<Ordering, PamError> {
-        self.heap.cmp_words(*a, *b).map_err(PamError::KeyCompare)
+        self.heap
+            .cmp_words_inner(*a, *b)
+            .map_err(PamError::KeyCompare)
     }
 }
 

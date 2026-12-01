@@ -34,7 +34,11 @@ impl RtHeap {
     ///
     /// Consumes one ownership reference to `old` on `Ok`; any `Some(v)` is owned by
     /// the caller. When `key` is absent, returns `(old, None)` with zero allocations.
-    pub fn pmap_remove(&mut self, old: Word, key: Word) -> Result<(Word, Option<Word>), RtError> {
+    pub(crate) fn pmap_remove_inner(
+        &mut self,
+        old: Word,
+        key: Word,
+    ) -> Result<(Word, Option<Word>), RtError> {
         self.tree_wrapper_remove(old, ObjTag::PMap, key)
     }
 

@@ -16,10 +16,10 @@ impl RtHeap {
     }
 
     /// Allocates a canonical persistent set populated from `items`.
-    pub fn alloc_pset(&mut self, items: &[Word]) -> Result<Word, RtError> {
+    pub(crate) fn alloc_pset_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
         let mut set = self.alloc_pset_empty()?;
         for &item in items {
-            match self.pset_insert(set, item) {
+            match self.pset_insert_inner(set, item) {
                 Ok(next) => set = next,
                 Err(err) => {
                     self.release_live(set);
@@ -31,25 +31,25 @@ impl RtHeap {
     }
 
     /// Returns the cardinality of `set` in `O(1)`.
-    pub fn pset_len(&self, set: Word) -> Result<u64, RtError> {
+    pub(crate) fn pset_len_inner(&self, set: Word) -> Result<u64, RtError> {
         let (_, root) = self.tree_wrapper_root(set, ObjTag::PSet)?;
         Ok(self.pmap_node_meta(root).0)
     }
 
     /// Returns `true` iff `set` contains `item` in `O(log N)`.
-    pub fn pset_contains(&self, set: Word, item: Word) -> Result<bool, RtError> {
+    pub(crate) fn pset_contains_inner(&self, set: Word, item: Word) -> Result<bool, RtError> {
         let (_, root) = self.tree_wrapper_root(set, ObjTag::PSet)?;
         Ok(self.tree_find(root, item)?.is_some())
     }
 
     /// Returns the `rank`-th element of `set` in canonical ascending order (`O(log N)`).
-    pub fn pset_kth(&self, set: Word, rank: u64) -> Result<Word, RtError> {
+    pub(crate) fn pset_kth_inner(&self, set: Word, rank: u64) -> Result<Word, RtError> {
         let (_, root) = self.tree_wrapper_root(set, ObjTag::PSet)?;
         Ok(self.tree_kth(root, rank)?.0)
     }
 
     /// Materializes all elements of `set` in canonical ascending order (`O(N)`).
-    pub fn pset_to_vec(&self, set: Word) -> Result<Vec<Word>, RtError> {
+    pub(crate) fn pset_to_vec_inner(&self, set: Word) -> Result<Vec<Word>, RtError> {
         let (_, root) = self.tree_wrapper_root(set, ObjTag::PSet)?;
         let total = usize::try_from(self.pmap_node_meta(root).0).unwrap_or(0);
         let mut out = Vec::with_capacity(total);
@@ -66,30 +66,34 @@ impl RtHeap {
     /// Inserts `item` into `old` in `O(log N)` with Perceus in-place reuse when unique.
     ///
     /// Consumes one ownership reference to `old` on `Ok` and retains `item` on `Ok`.
-    pub fn pset_insert(&mut self, old: Word, item: Word) -> Result<Word, RtError> {
+    pub(crate) fn pset_insert_inner(&mut self, old: Word, item: Word) -> Result<Word, RtError> {
         self.tree_wrapper_insert(old, ObjTag::PSet, item, Word::unit())
     }
 
     /// Removes `item` from `old` in `O(log N)` with Perceus in-place reuse when unique.
     ///
     /// Returns `(new_set, was_present)`. Consumes one ownership reference to `old` on `Ok`.
-    pub fn pset_remove(&mut self, old: Word, item: Word) -> Result<(Word, bool), RtError> {
+    pub(crate) fn pset_remove_inner(
+        &mut self,
+        old: Word,
+        item: Word,
+    ) -> Result<(Word, bool), RtError> {
         let (next, removed) = self.tree_wrapper_remove(old, ObjTag::PSet, item)?;
         Ok((next, removed.is_some()))
     }
 
     /// Computes canonical set union `a ∪ b` in `O(m log(n/m + 1))`.
-    pub fn pset_union(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn pset_union_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PSet, CombineOp::Union, a, b)
     }
 
     /// Computes canonical set intersection `a ∩ b` in `O(m log(n/m + 1))`.
-    pub fn pset_intersect(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn pset_intersect_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PSet, CombineOp::Intersect, a, b)
     }
 
     /// Computes canonical set difference `a \ b` in `O(m log(n/m + 1))`.
-    pub fn pset_diff(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn pset_diff_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PSet, CombineOp::Diff, a, b)
     }
 }

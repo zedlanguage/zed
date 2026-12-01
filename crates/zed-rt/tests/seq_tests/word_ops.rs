@@ -159,146 +159,151 @@ fn push_concat_filter_and_non_commutative_monoid() {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn word_order_and_comparator_error_budget_safety() {
-    let mut heap = RtHeap::new();
-    let words: Vec<Word> = [30, 10, 20, 20, 10, 40]
-        .into_iter()
-        .map(Word::int)
-        .collect();
-    let ord = WordOrder::new(&heap);
-    let mut budget = PamBudget::new();
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let words: Vec<Word> = [30, 10, 20, 20, 10, 40]
+            .into_iter()
+            .map(Word::int)
+            .collect();
+        let ord = WordOrder::new(&heap);
+        let mut budget = PamBudget::new();
 
-    let seq: Seq<Word, SizeOnly> = Seq::from_vec_budgeted(words, &mut Some(&mut budget)).unwrap();
-    let sorted = seq
-        .sort_by_order_budgeted(&ord, OrderTag::Ascending, &mut Some(&mut budget))
-        .unwrap();
-    assert_eq!(sorted.order(), OrderTag::Ascending);
-    assert_eq!(sorted.check_invariants_with_order(&ord), Ok(()));
-    let ints: Vec<i64> = sorted.iter().map(|w| w.as_int().unwrap()).collect();
-    assert_eq!(ints, vec![10, 10, 20, 20, 30, 40]);
+        let seq: Seq<Word, SizeOnly> =
+            Seq::from_vec_budgeted(words, &mut Some(&mut budget)).unwrap();
+        let sorted = seq
+            .sort_by_order_budgeted(&ord, OrderTag::Ascending, &mut Some(&mut budget))
+            .unwrap();
+        assert_eq!(sorted.order(), OrderTag::Ascending);
+        assert_eq!(sorted.check_invariants_with_order(&ord), Ok(()));
+        let ints: Vec<i64> = sorted.iter().map(|w| w.as_int().unwrap()).collect();
+        assert_eq!(ints, vec![10, 10, 20, 20, 30, 40]);
 
-    // Key-bound slice with WordOrder
-    let lo = Word::int(15);
-    let hi = Word::int(30);
-    let sliced = sorted
-        .slice_by_bounds_by_budgeted(
-            &ord,
-            Bound::Included(&lo),
-            Bound::Included(&hi),
+        // Key-bound slice with WordOrder
+        let lo = Word::int(15);
+        let hi = Word::int(30);
+        let sliced = sorted
+            .slice_by_bounds_by_budgeted(
+                &ord,
+                Bound::Included(&lo),
+                Bound::Included(&hi),
+                &mut Some(&mut budget),
+            )
+            .unwrap();
+        let sliced_ints: Vec<i64> = sliced.iter().map(|w| w.as_int().unwrap()).collect();
+        assert_eq!(sliced_ints, vec![20, 20, 30]);
+        sliced.drop_budgeted(&mut budget);
+
+        // chunk_by with fallible WordOrder equality
+        let chunks = sorted
+            .chunk_by_with_eq_budgeted(
+                |w| Ok(*w),
+                |a, b| Ok(heap.cmp_words(*a, *b).map_err(PamError::KeyCompare)? == Ordering::Equal),
+                &mut Some(&mut budget),
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].start_rank, 0);
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[1].start_rank, 2);
+        assert_eq!(chunks[1].len(), 2);
+        assert_eq!(chunks[2].start_rank, 4);
+        assert_eq!(chunks[2].len(), 1);
+        assert_eq!(chunks[3].start_rank, 5);
+        assert_eq!(chunks[3].len(), 1);
+        for c in chunks {
+            c.drop_budgeted(&mut budget);
+        }
+
+        // Comparator error propagation in owned ops leaks zero budget nodes!
+        let bad_ord = FailOnSentinel(-999);
+        let bad_word = Word::int(-999);
+        let err_push_back = sorted.share().unwrap().push_back_by_budgeted(
+            bad_word,
+            &bad_ord,
+            &mut Some(&mut budget),
+        );
+        assert!(matches!(
+            err_push_back,
+            Err(SeqError::Pam(PamError::KeyCompare(
+                RtError::NotHeapPtr { .. }
+            )))
+        ));
+        let err_push_front = sorted.share().unwrap().push_front_by_budgeted(
+            bad_word,
+            &bad_ord,
+            &mut Some(&mut budget),
+        );
+        assert!(matches!(
+            err_push_front,
+            Err(SeqError::Pam(PamError::KeyCompare(
+                RtError::NotHeapPtr { .. }
+            )))
+        ));
+
+        let bad_seq = Seq::<Word>::from_vec_with_trusted_order_budgeted(
+            vec![bad_word],
+            OrderTag::Ascending,
             &mut Some(&mut budget),
         )
         .unwrap();
-    let sliced_ints: Vec<i64> = sliced.iter().map(|w| w.as_int().unwrap()).collect();
-    assert_eq!(sliced_ints, vec![20, 20, 30]);
-    sliced.drop_budgeted(&mut budget);
-
-    // chunk_by with fallible WordOrder equality
-    let chunks = sorted
-        .chunk_by_with_eq_budgeted(
-            |w| Ok(*w),
-            |a, b| Ok(heap.cmp_words(*a, *b).map_err(PamError::KeyCompare)? == Ordering::Equal),
+        let err_concat = Seq::concat_checked_by_budgeted(
+            sorted.share().unwrap(),
+            bad_seq,
+            &bad_ord,
             &mut Some(&mut budget),
-        )
-        .unwrap();
-    assert_eq!(chunks.len(), 4);
-    assert_eq!(chunks[0].start_rank, 0);
-    assert_eq!(chunks[0].len(), 2);
-    assert_eq!(chunks[1].start_rank, 2);
-    assert_eq!(chunks[1].len(), 2);
-    assert_eq!(chunks[2].start_rank, 4);
-    assert_eq!(chunks[2].len(), 1);
-    assert_eq!(chunks[3].start_rank, 5);
-    assert_eq!(chunks[3].len(), 1);
-    for c in chunks {
-        c.drop_budgeted(&mut budget);
-    }
+        );
+        assert!(matches!(
+            err_concat,
+            Err(SeqError::Pam(PamError::KeyCompare(
+                RtError::NotHeapPtr { .. }
+            )))
+        ));
 
-    // Comparator error propagation in owned ops leaks zero budget nodes!
-    let bad_ord = FailOnSentinel(-999);
-    let bad_word = Word::int(-999);
-    let err_push_back =
-        sorted
-            .share()
+        let err_slice = sorted.share().unwrap().into_slice_by_bounds_by_budgeted(
+            &bad_ord,
+            Bound::Included(&bad_word),
+            Bound::Unbounded,
+            &mut Some(&mut budget),
+        );
+        assert!(matches!(
+            err_slice,
+            Err(SeqError::Pam(PamError::KeyCompare(
+                RtError::NotHeapPtr { .. }
+            )))
+        ));
+
+        let err_chunk = sorted.share().unwrap().into_chunk_by_with_eq_budgeted(
+            |_| {
+                Err::<i64, _>(SeqError::Pam(PamError::KeyCompare(RtError::NotHeapPtr {
+                    tag: 0,
+                })))
+            },
+            |a, b| Ok(a == b),
+            &mut Some(&mut budget),
+        );
+        assert!(err_chunk.is_err());
+
+        sorted.drop_budgeted(&mut budget);
+        assert_eq!(budget.stats().live_nodes, 0);
+
+        // Also exercise WordOrder on real heap-allocated UTF-8 ropes
+        let r_c = heap.alloc_rope_str("charlie").unwrap();
+        let r_a = heap.alloc_rope_str("alpha").unwrap();
+        let r_b = heap.alloc_rope_str("bravo").unwrap();
+        let rope_ord = WordOrder::new(&heap);
+        let rope_seq = Seq::<Word>::from_vec(vec![r_c, r_a, r_b])
             .unwrap()
-            .push_back_by_budgeted(bad_word, &bad_ord, &mut Some(&mut budget));
-    assert!(matches!(
-        err_push_back,
-        Err(SeqError::Pam(PamError::KeyCompare(
-            RtError::NotHeapPtr { .. }
-        )))
-    ));
-    let err_push_front =
-        sorted
-            .share()
-            .unwrap()
-            .push_front_by_budgeted(bad_word, &bad_ord, &mut Some(&mut budget));
-    assert!(matches!(
-        err_push_front,
-        Err(SeqError::Pam(PamError::KeyCompare(
-            RtError::NotHeapPtr { .. }
-        )))
-    ));
-
-    let bad_seq = Seq::<Word>::from_vec_with_trusted_order_budgeted(
-        vec![bad_word],
-        OrderTag::Ascending,
-        &mut Some(&mut budget),
-    )
-    .unwrap();
-    let err_concat = Seq::concat_checked_by_budgeted(
-        sorted.share().unwrap(),
-        bad_seq,
-        &bad_ord,
-        &mut Some(&mut budget),
-    );
-    assert!(matches!(
-        err_concat,
-        Err(SeqError::Pam(PamError::KeyCompare(
-            RtError::NotHeapPtr { .. }
-        )))
-    ));
-
-    let err_slice = sorted.share().unwrap().into_slice_by_bounds_by_budgeted(
-        &bad_ord,
-        Bound::Included(&bad_word),
-        Bound::Unbounded,
-        &mut Some(&mut budget),
-    );
-    assert!(matches!(
-        err_slice,
-        Err(SeqError::Pam(PamError::KeyCompare(
-            RtError::NotHeapPtr { .. }
-        )))
-    ));
-
-    let err_chunk = sorted.share().unwrap().into_chunk_by_with_eq_budgeted(
-        |_| {
-            Err::<i64, _>(SeqError::Pam(PamError::KeyCompare(RtError::NotHeapPtr {
-                tag: 0,
-            })))
-        },
-        |a, b| Ok(a == b),
-        &mut Some(&mut budget),
-    );
-    assert!(err_chunk.is_err());
-
-    sorted.drop_budgeted(&mut budget);
-    assert_eq!(budget.stats().live_nodes, 0);
-
-    // Also exercise WordOrder on real heap-allocated UTF-8 ropes
-    let r_c = heap.alloc_rope_str("charlie").unwrap();
-    let r_a = heap.alloc_rope_str("alpha").unwrap();
-    let r_b = heap.alloc_rope_str("bravo").unwrap();
-    let rope_ord = WordOrder::new(&heap);
-    let rope_seq = Seq::<Word>::from_vec(vec![r_c, r_a, r_b])
-        .unwrap()
-        .sort_by_order(&rope_ord, OrderTag::Ascending)
-        .unwrap();
-    assert_eq!(rope_seq.order(), OrderTag::StrictlyAscending);
-    assert_eq!(rope_seq.to_vec(), vec![r_a, r_b, r_c]);
-    drop(rope_seq);
-    for r in [r_a, r_b, r_c] {
-        heap.dec_rc(r).unwrap();
+            .sort_by_order(&rope_ord, OrderTag::Ascending)
+            .unwrap();
+        assert_eq!(rope_seq.order(), OrderTag::StrictlyAscending);
+        assert_eq!(rope_seq.to_vec(), vec![r_a, r_b, r_c]);
+        drop(rope_seq);
+        for r in [r_a, r_b, r_c] {
+            heap.dec_rc(r).unwrap();
+        }
+        assert_eq!(heap.stats().live_objects, 0);
     }
-    assert_eq!(heap.stats().live_objects, 0);
 }

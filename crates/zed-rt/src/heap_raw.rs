@@ -388,7 +388,7 @@ impl RtHeap {
     /// If `word.is_heap_ptr()`, its payload must point to a live [`RcHeader`] allocated by `self`.
     #[expect(unsafe_code, reason = "unsafe-contract FFI raw heap header accessor")]
     pub unsafe fn header_raw(&self, word: Word) -> Result<&RcHeader, RtError> {
-        self.header(word)
+        self.header_inner(word)
     }
 
     /// Increments the reference count of `word` (unsafe-contract counterpart for FFI callers).
@@ -400,7 +400,7 @@ impl RtHeap {
         reason = "unsafe-contract FFI raw heap refcount increment"
     )]
     pub unsafe fn inc_rc_raw(&mut self, word: Word) -> Result<(), RtError> {
-        self.inc_rc(word)
+        self.inc_rc_inner(word)
     }
 
     /// Decrements the reference count of `word` (unsafe-contract counterpart for FFI callers).
@@ -412,6 +412,6 @@ impl RtHeap {
         reason = "unsafe-contract FFI raw heap refcount decrement"
     )]
     pub unsafe fn dec_rc_raw(&mut self, word: Word) -> Result<(), RtError> {
-        self.dec_rc(word)
+        self.dec_rc_inner(word)
     }
 }

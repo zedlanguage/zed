@@ -6,15 +6,15 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use zed_codegen::{JitConfig, JitModule, rt_cmp};
-use zed_intern::Interner;
+use zed_codegen::{JitConfig, JitModule};
+use zed_intern::{Interner, SymId};
 use zed_rt::RtContext;
 use zed_syntax::ast::{AstArena, Decl, Expr, ExprId};
 use zed_syntax::format::format_expr;
 
 use crate::pipeline::{CompileConfig, RunConfig, compile_source};
 use crate::unit_link::{compile_workspace_file, compile_workspace_with_overlays_opts};
-use crate::value_codec::format_word_surface;
+use crate::value_codec::surface_eq_and_format_owned;
 use crate::workspace_fs::{discover_package_root, source_has_imports};
 use crate::workspace_loader::PackageConfig;
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
@@ -327,15 +327,8 @@ fn execute_planned_tests(
             .ok_or(DriverError::MissingEntry)?;
 
         let mut rt = RtContext::new(stack_limit);
-        let actual_w = jit.call_by_name(actual_sym, &mut rt, &[])?;
-        let expect_w = jit.call_by_name(expect_sym, &mut rt, &[])?;
-        let ok = rt_cmp::word_surface_eq(&rt, actual_w, expect_w);
-        let actual_str = format_word_surface(&rt, actual_w, interner);
-        let expect_str = format_word_surface(&rt, expect_w, interner);
-
-        rt.heap.dec_rc(actual_w).map_err(rt_err)?;
-        rt.heap.dec_rc(expect_w).map_err(rt_err)?;
-        let _ = check_zero_leaks(&rt)?;
+        let (ok, actual_str, expect_str) =
+            run_planned_case(jit, actual_sym, expect_sym, interner, &mut rt)?;
 
         if ok {
             passed += 1;
@@ -357,6 +350,28 @@ fn execute_planned_tests(
     })
 }
 
+fn run_planned_case(
+    jit: &JitModule,
+    actual_sym: SymId,
+    expect_sym: SymId,
+    interner: &Interner,
+    rt: &mut RtContext,
+) -> Result<(bool, String, String), DriverError> {
+    let actual_w = jit.call_by_name_owned(actual_sym, rt, &[])?;
+    let expect_w = match jit.call_by_name_owned(expect_sym, rt, &[]) {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = rt.heap.release(actual_w);
+            return Err(err.into());
+        }
+    };
+    let out = surface_eq_and_format_owned(rt, &actual_w, &expect_w, interner);
+    rt.heap.release(actual_w).map_err(rt_err)?;
+    rt.heap.release(expect_w).map_err(rt_err)?;
+    let _ = check_zero_leaks(rt)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +388,7 @@ mod tests {
 
         let unit = compile_source(
             "unit.zed",
-            "id(x: int) -> int = x;\nok() -> int = 1;\n",
+            "id(x: int) -> int = x;\nok() -> int = 1;\nheap_ok() -> (int, int) = (1, 2);\n",
             CompileConfig::default(),
         )
         .unwrap();
@@ -415,5 +430,36 @@ mod tests {
             expect_fn: "id".to_owned(),
         }];
         assert!(execute_planned_tests(&jit, &unit.interner, &bad_expect_arity, 64).is_err());
+
+        // Regression: error evaluating `expect_sym` releases heap-allocated `actual_w` cleanly.
+        let heap_sym = unit.interner.get("heap_ok").unwrap();
+        let id_sym = unit.interner.get("id").unwrap();
+        let mut leak_rt = RtContext::new(64);
+        assert!(run_planned_case(&jit, heap_sym, id_sym, &unit.interner, &mut leak_rt).is_err());
+        assert!(leak_rt.heap.stats().total_frees >= 1);
+        assert_eq!(leak_rt.heap.live_objects(), 0);
+
+        // Exercise defensive `interner.resolve(...) == None` guards in `append_decl_tests`.
+        let parsed = compile_source(
+            "m_cov.zed",
+            "struct Pt { x: int }\nf(x: int) -> int = x\ntest { 1 -> 1 }\nPt.add(k: int) -> int = this.x + k\ntest { (Pt(x: 1), 2) -> 3 }\n",
+            CompileConfig::default(),
+        )
+        .unwrap();
+        let empty = Interner::new();
+        let mut h = String::new();
+        let mut pl = Vec::new();
+        let mut idx = 0;
+        for &d in &parsed.staged.parsed.top_decls {
+            append_decl_tests(
+                &parsed.staged.parsed.arena,
+                d,
+                &empty,
+                &mut h,
+                &mut pl,
+                &mut idx,
+            );
+        }
+        assert!(pl.is_empty());
     }
 }

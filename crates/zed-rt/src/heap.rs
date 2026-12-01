@@ -3,10 +3,13 @@
 
 use std::alloc::{alloc, dealloc};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
 use crate::word::Word;
+
+static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Discriminant identifying the payload layout following an [`RcHeader`].
 #[repr(u8)]
@@ -104,6 +107,7 @@ pub struct RtStats {
 /// Precise reference-counted heap with iterative drop worklist and Perceus reuse.
 #[derive(Debug, Default)]
 pub struct RtHeap {
+    heap_id: u64,
     stats: RtStats,
     max_live_bytes: Option<u64>,
     drop_work: Vec<NonNull<RcHeader>>,
@@ -113,18 +117,31 @@ impl RtHeap {
     /// Creates an unbounded empty RC heap.
     #[must_use]
     pub const fn new() -> Self {
+        let stats = RtStats {
+            live_objects: 0,
+            live_bytes: 0,
+            total_allocs: 0,
+            total_frees: 0,
+            total_reuses: 0,
+            peak_live_bytes: 0,
+        };
         Self {
-            stats: RtStats {
-                live_objects: 0,
-                live_bytes: 0,
-                total_allocs: 0,
-                total_frees: 0,
-                total_reuses: 0,
-                peak_live_bytes: 0,
-            },
+            heap_id: 0,
+            stats,
             max_live_bytes: None,
             drop_work: Vec::new(),
         }
+    }
+
+    pub(crate) const fn heap_id(&self) -> u64 {
+        self.heap_id
+    }
+
+    pub(crate) fn ensure_heap_id(&mut self) -> u64 {
+        if self.heap_id == 0 {
+            self.heap_id = NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        self.heap_id
     }
 
     /// Creates an RC heap enforcing a deterministic ceiling on live heap bytes.
@@ -199,25 +216,20 @@ impl RtHeap {
         Ok((ptr, hdr))
     }
 
-    /// Reads the [`RcHeader`] of a live heap object.
-    ///
-    /// Compatibility wrapper pending downstream FFI migration to [`Self::header_raw`].
-    pub fn header(&self, word: Word) -> Result<&RcHeader, RtError> {
+    pub(crate) fn header_inner(&self, word: Word) -> Result<&RcHeader, RtError> {
         Ok(self.live_ptr_and_header(word)?.1)
     }
 
-    /// Returns `true` iff `word` is a heap object whose exact reference count is 1.
     #[must_use]
-    pub fn is_unique(&self, word: Word) -> bool {
-        self.header(word).is_ok_and(|hdr| hdr.refcount == 1)
+    pub(crate) fn is_unique_inner(&self, word: Word) -> bool {
+        self.header_inner(word).is_ok_and(|hdr| hdr.refcount == 1)
     }
 
-    /// Returns the exact reference count of `word`, or `0` for immediate scalars.
-    pub fn refcount(&self, word: Word) -> Result<u64, RtError> {
+    pub(crate) fn refcount_inner(&self, word: Word) -> Result<u64, RtError> {
         if word.is_scalar() {
             return Ok(0);
         }
-        Ok(self.header(word)?.refcount)
+        Ok(self.header_inner(word)?.refcount)
     }
 
     /// Increments the reference count of an already-validated live heap word or scalar.
@@ -225,12 +237,12 @@ impl RtHeap {
     /// If `refcount` is already saturated at `u64::MAX`, it remains `u64::MAX` (immortal
     /// sentinel) so matching `release_live` calls never prematurely free the object.
     pub(crate) fn retain_live(&mut self, word: Word) {
-        let _ = self.inc_rc(word);
+        let _ = self.inc_rc_inner(word);
     }
 
     /// Decrements the reference count of an already-validated live heap word or scalar.
     pub(crate) fn release_live(&mut self, word: Word) {
-        let _ = self.dec_rc(word);
+        let _ = self.dec_rc_inner(word);
     }
 
     /// Records one Perceus in-place reuse event in heap statistics.
@@ -238,8 +250,7 @@ impl RtHeap {
         self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
     }
 
-    /// Increments the reference count of `word` (no-op for immediate scalars).
-    pub fn inc_rc(&mut self, word: Word) -> Result<(), RtError> {
+    pub(crate) fn inc_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
         if word.is_scalar() {
             return Ok(());
         }
@@ -257,9 +268,7 @@ impl RtHeap {
         Ok(())
     }
 
-    /// Decrements the reference count of `word`, iteratively freeing any
-    /// sub-structures whose refcount reaches zero using `O(1)` native stack space.
-    pub fn dec_rc(&mut self, word: Word) -> Result<(), RtError> {
+    pub(crate) fn dec_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
         if word.is_scalar() {
             return Ok(());
         }
@@ -270,6 +279,7 @@ impl RtHeap {
 
     /// Allocates a raw header + trailing payload buffer with `refcount = 1`.
     pub(crate) fn alloc_raw(&mut self, hdr: RcHeader) -> Result<NonNull<RcHeader>, RtError> {
+        self.ensure_heap_id();
         let layout = object_layout(hdr.tag, hdr.cap)?;
         let size_u64 = layout.size() as u64;
         if let Some(limit) = self.max_live_bytes
@@ -348,7 +358,7 @@ impl RtHeap {
             }
         }
         if !old.is_scalar() {
-            self.header(old)?;
+            self.header_inner(old)?;
         }
         let fresh = self.alloc_raw(new_hdr)?;
         write_payload(fresh);
@@ -381,8 +391,8 @@ impl RtHeap {
         }
         // Increment `new_val` BEFORE inspecting uniqueness so self-set (`new_val == old`)
         // sees `refcount == 2` and clones instead of building an uncollectable RC cycle.
-        self.inc_rc(new_val)?;
-        if self.is_unique(old) {
+        self.inc_rc_inner(new_val)?;
+        if self.is_unique_inner(old) {
             let prev = {
                 let slice = self.words_slice_mut_raw(ptr, len);
                 let prev = slice[idx];
@@ -432,10 +442,7 @@ impl RtHeap {
 
     fn drain_drop_work(&mut self) -> Result<(), RtError> {
         while let Some(mut ptr) = self.drop_work.pop() {
-            #[expect(
-                unsafe_code,
-                reason = "decrementing refcount and reading header before iterative deallocation"
-            )]
+            #[expect(unsafe_code, reason = "decrementing refcount before iterative drop")]
             // SAFETY: `ptr` was extracted from a live heap `Word` owned by `&mut self`.
             let (tag, cap, should_free) = unsafe {
                 let hdr = ptr.as_mut();
@@ -446,7 +453,6 @@ impl RtHeap {
                     return Err(err);
                 }
                 if hdr.refcount == u64::MAX {
-                    // Saturated RC is immortal: never decrement to prevent premature free.
                     (hdr.tag, hdr.cap, false)
                 } else if hdr.refcount > 1 {
                     hdr.refcount -= 1;
@@ -469,10 +475,9 @@ impl RtHeap {
             };
             #[expect(
                 unsafe_code,
-                reason = "deallocating RC block whose refcount reached zero after queueing children"
+                reason = "deallocating RC block whose refcount reached zero"
             )]
-            // SAFETY: `ptr` was allocated via `alloc_raw` with the exact same `layout`
-            // and now has zero remaining references.
+            // SAFETY: `ptr` was allocated via `alloc_raw` with the exact same `layout`.
             unsafe {
                 dealloc(ptr.as_ptr().cast::<u8>(), layout);
             }

@@ -14,100 +14,108 @@ use zed_span::FileId;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, Box<dyn Error>> {
-    Ok(match val {
-        Value::Unit => Word::unit(),
-        Value::Bool(b) => Word::bool(*b),
-        Value::Int(n) => rt_arith::int_to_word(ctx, n),
-        Value::Rat(r) => rt_arith::rat_to_word(ctx, r),
-        Value::F64(f) => Word::f64(f.get()),
-        Value::Str(s) => ctx.heap.alloc_rope_str(s)?,
-        Value::Atom { name, payload } => {
-            let items: Vec<Word> = payload
-                .iter()
-                .map(|v| kernel_to_word(ctx, v))
-                .collect::<Result<_, _>>()?;
-            let out = rt_atoms::encode_atom_payload(ctx, name.0, &items)?;
-            for w in items {
-                ctx.heap.dec_rc(w)?;
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        Ok(match val {
+            Value::Unit => Word::unit(),
+            Value::Bool(b) => Word::bool(*b),
+            Value::Int(n) => rt_arith::int_to_word(ctx, n),
+            Value::Rat(r) => rt_arith::rat_to_word(ctx, r),
+            Value::F64(f) => Word::f64(f.get()),
+            Value::Str(s) => ctx.heap.alloc_rope_str(s)?,
+            Value::Atom { name, payload } => {
+                let items: Vec<Word> = payload
+                    .iter()
+                    .map(|v| kernel_to_word(ctx, v))
+                    .collect::<Result<_, _>>()?;
+                let out = rt_atoms::encode_atom_payload(ctx, name.0, &items)?;
+                for w in items {
+                    ctx.heap.dec_rc(w)?;
+                }
+                out
             }
-            out
-        }
-        Value::Tuple(xs) => {
-            let items: Vec<Word> = xs
-                .iter()
-                .map(|v| kernel_to_word(ctx, v))
-                .collect::<Result<_, _>>()?;
-            let out = ctx.heap.alloc_tuple(&items)?;
-            for w in items {
-                ctx.heap.dec_rc(w)?;
+            Value::Tuple(xs) => {
+                let items: Vec<Word> = xs
+                    .iter()
+                    .map(|v| kernel_to_word(ctx, v))
+                    .collect::<Result<_, _>>()?;
+                let out = ctx.heap.alloc_tuple(&items)?;
+                for w in items {
+                    ctx.heap.dec_rc(w)?;
+                }
+                out
             }
-            out
-        }
-        other => return Err(format!("unsupported kernel arg conversion: {other:?}").into()),
-    })
+            other => return Err(format!("unsupported kernel arg conversion: {other:?}").into()),
+        })
+    }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, Box<dyn Error>> {
-    if word.is_unit() {
-        return Ok(Value::Unit);
-    }
-    if let Some(b) = word.as_bool() {
-        return Ok(Value::Bool(b));
-    }
-    if let Some(n) = rt_arith::word_to_int(ctx, word) {
-        return Ok(Value::Int(n));
-    }
-    if let Some(f) = word.as_f64() {
-        return Ok(Value::F64(CanonF64::new(f)));
-    }
-    if let Some(r) = rt_arith::word_to_rat(ctx, word) {
-        return Ok(Value::Rat(r));
-    }
-    if let Some(id) = word.as_atom() {
-        return Ok(Value::atom(SymId(id)));
-    }
-    if let Some(id) = rt_shims::user_atom_id_of(ctx, word) {
-        let (_, payload_words) =
-            rt_atoms::decode_atom_payload(ctx, word).ok_or("invalid atom payload")?;
-        let payload = payload_words
-            .into_iter()
-            .map(|w| word_to_kernel(ctx, w))
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Value::Atom {
-            name: SymId(id),
-            payload,
-        });
-    }
-    let hdr = ctx.heap.header(word)?;
-    Ok(match hdr.tag {
-        ObjTag::RopeLeaf | ObjTag::RopeConcat => Value::Str(ctx.heap.rope_to_string(word)?),
-        ObjTag::Tuple => {
-            let xs = ctx.heap.tuple_items(word)?;
-            Value::Tuple(
-                xs.iter()
-                    .map(|&w| word_to_kernel(ctx, w))
-                    .collect::<Result<_, _>>()?,
-            )
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        if word.is_unit() {
+            return Ok(Value::Unit);
         }
-        ObjTag::Array => {
-            let xs = ctx.heap.array_items(word)?;
-            Value::Tuple(
-                xs.iter()
-                    .map(|&w| word_to_kernel(ctx, w))
-                    .collect::<Result<_, _>>()?,
-            )
+        if let Some(b) = word.as_bool() {
+            return Ok(Value::Bool(b));
         }
-        ObjTag::PVecRoot => {
-            let xs = ctx.heap.pvec_to_vec(word)?;
-            Value::Tuple(
-                xs.iter()
-                    .map(|&w| word_to_kernel(ctx, w))
-                    .collect::<Result<_, _>>()?,
-            )
+        if let Some(n) = rt_arith::word_to_int(ctx, word) {
+            return Ok(Value::Int(n));
         }
-        other => return Err(format!("unexpected heap tag in word_to_kernel: {other:?}").into()),
-    })
+        if let Some(f) = word.as_f64() {
+            return Ok(Value::F64(CanonF64::new(f)));
+        }
+        if let Some(r) = rt_arith::word_to_rat(ctx, word) {
+            return Ok(Value::Rat(r));
+        }
+        if let Some(id) = word.as_atom() {
+            return Ok(Value::atom(SymId(id)));
+        }
+        if let Some(id) = rt_shims::user_atom_id_of(ctx, word) {
+            let (_, payload_words) =
+                rt_atoms::decode_atom_payload(ctx, word).ok_or("invalid atom payload")?;
+            let payload = payload_words
+                .into_iter()
+                .map(|w| word_to_kernel(ctx, w))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(Value::Atom {
+                name: SymId(id),
+                payload,
+            });
+        }
+        let hdr = ctx.heap.header(word)?;
+        Ok(match hdr.tag {
+            ObjTag::RopeLeaf | ObjTag::RopeConcat => Value::Str(ctx.heap.rope_to_string(word)?),
+            ObjTag::Tuple => {
+                let xs = ctx.heap.tuple_items(word)?;
+                Value::Tuple(
+                    xs.iter()
+                        .map(|&w| word_to_kernel(ctx, w))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            ObjTag::Array => {
+                let xs = ctx.heap.array_items(word)?;
+                Value::Tuple(
+                    xs.iter()
+                        .map(|&w| word_to_kernel(ctx, w))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            ObjTag::PVecRoot => {
+                let xs = ctx.heap.pvec_to_vec(word)?;
+                Value::Tuple(
+                    xs.iter()
+                        .map(|&w| word_to_kernel(ctx, w))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            other => return Err(format!("unexpected heap tag in word_to_kernel: {other:?}").into()),
+        })
+    }
 }
 
 fn assert_bit_identical(jit: &Value, kernel: &Value) {
@@ -149,67 +157,71 @@ fn assert_bit_identical(jit: &Value, kernel: &Value) {
     }
 }
 
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn check_parity(src: &str, calls: &[(&str, Vec<Value>)]) -> TestRes {
-    let mut interner = Interner::new();
-    let atoms = AtomTable::from_interner(&mut interner);
-    let (p, r, t) = zed_check::check_module_source(FileId(0), src, &mut interner);
-    assert!(
-        p.errors.is_empty() && !r.has_errors() && !t.has_errors(),
-        "check failed: parse={:?} resolve={:?} type={:?}",
-        p.errors,
-        r.errors,
-        t.diags
-            .as_slice()
-            .iter()
-            .map(|d| &d.headline)
-            .collect::<Vec<_>>()
-    );
-    let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
-
-    let configs = [
-        JitConfig {
-            opt_level: OptLevel::Fast,
-            enable_proof_opts: true,
-            atoms,
-        },
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms,
-        },
-        JitConfig {
-            opt_level: OptLevel::Fast,
-            enable_proof_opts: false,
-            atoms,
-        },
-    ];
-
-    for cfg in configs {
-        let jit = JitModule::compile(&elab.module, &elab.rc_plan, cfg)?;
-        for (fname, args) in calls {
-            let sym = interner.intern(fname);
-            let k_val = elab.kernel.eval_call(sym, args, &mut interner)?;
-            let mut rt = RtContext::default();
-            let rt_args: Vec<Word> = args
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut interner = Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let (p, r, t) = zed_check::check_module_source(FileId(0), src, &mut interner);
+        assert!(
+            p.errors.is_empty() && !r.has_errors() && !t.has_errors(),
+            "check failed: parse={:?} resolve={:?} type={:?}",
+            p.errors,
+            r.errors,
+            t.diags
+                .as_slice()
                 .iter()
-                .map(|v| kernel_to_word(&mut rt, v))
-                .collect::<Result<_, _>>()?;
-            let ret_word = jit.call_by_name(sym, &mut rt, &rt_args)?;
-            let j_val = word_to_kernel(&rt, ret_word)?;
-            for w in rt_args {
-                rt.heap.dec_rc(w)?;
+                .map(|d| &d.headline)
+                .collect::<Vec<_>>()
+        );
+        let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
+
+        let configs = [
+            JitConfig {
+                opt_level: OptLevel::Fast,
+                enable_proof_opts: true,
+                atoms,
+            },
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms,
+            },
+            JitConfig {
+                opt_level: OptLevel::Fast,
+                enable_proof_opts: false,
+                atoms,
+            },
+        ];
+
+        for cfg in configs {
+            let jit = JitModule::compile(&elab.module, &elab.rc_plan, cfg)?;
+            for (fname, args) in calls {
+                let sym = interner.intern(fname);
+                let k_val = elab.kernel.eval_call(sym, args, &mut interner)?;
+                let mut rt = RtContext::default();
+                let rt_args: Vec<Word> = args
+                    .iter()
+                    .map(|v| kernel_to_word(&mut rt, v))
+                    .collect::<Result<_, _>>()?;
+                let ret_word = jit.call_by_name(sym, &mut rt, &rt_args)?;
+                let j_val = word_to_kernel(&rt, ret_word)?;
+                for w in rt_args {
+                    rt.heap.dec_rc(w)?;
+                }
+                rt.heap.dec_rc(ret_word)?;
+                assert_eq!(
+                    rt.heap.live_objects(),
+                    0,
+                    "RC heap leak after {fname}({args:?}) with cfg={cfg:?}: stats={:?}",
+                    rt.heap.stats()
+                );
+                assert_bit_identical(&j_val, &k_val);
             }
-            rt.heap.dec_rc(ret_word)?;
-            assert_eq!(
-                rt.heap.live_objects(),
-                0,
-                "RC heap leak after {fname}({args:?}) with cfg={cfg:?}: stats={:?}",
-                rt.heap.stats()
-            );
-            assert_bit_identical(&j_val, &k_val);
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[test]
@@ -426,10 +438,14 @@ recurse(n: int, s: Utf8String) -> int =
     let sym = interner.intern("recurse");
     let mut rt = RtContext::new(4);
     let s = rt.heap.alloc_rope_str("abc")?;
-    let res = jit.call_by_name(sym, &mut rt, &[Word::int(50), s])?;
-    assert_eq!(res, Word::atom(atoms.stack_overflow));
-    rt.heap.dec_rc(s)?;
-    rt.heap.dec_rc(res)?;
+    #[expect(unsafe_code, reason = "test calls unsafe raw-Word JIT and dec_rc APIs")]
+    // SAFETY: `s` was just allocated in `rt.heap` and `res` is returned owned in `rt.heap`.
+    unsafe {
+        let res = jit.call_by_name(sym, &mut rt, &[Word::int(50), s])?;
+        assert_eq!(res, Word::atom(atoms.stack_overflow));
+        rt.heap.dec_rc(s)?;
+        rt.heap.dec_rc(res)?;
+    }
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())
 }

@@ -115,275 +115,288 @@ fn build_int_match_module(
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn dense_32_arm_int_and_negative_range_emit_br_table_with_zero_leaks() -> TestRes {
-    let keys: Vec<i64> = (0..32).collect();
-    let (m_unboxed, rc_unboxed) = build_int_match_module(&keys, false, false)?;
-    let clif = dump_module_clif(
-        &m_unboxed,
-        &rc_unboxed,
-        AtomTable::default(),
-        OptLevel::Speed,
-        true,
-    )?;
-    assert!(clif.contains("br_table"), "expected br_table:\n{clif}");
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let keys: Vec<i64> = (0..32).collect();
+        let (m_unboxed, rc_unboxed) = build_int_match_module(&keys, false, false)?;
+        let clif = dump_module_clif(
+            &m_unboxed,
+            &rc_unboxed,
+            AtomTable::default(),
+            OptLevel::Speed,
+            true,
+        )?;
+        assert!(clif.contains("br_table"), "expected br_table:\n{clif}");
 
-    let jit = JitModule::compile(&m_unboxed, &rc_unboxed, JitConfig::default())?;
-    let fid = m_unboxed.entry.ok_or("missing entry")?;
-    let mut rt = RtContext::default();
-    for k in 0..32_i64 {
+        let jit = JitModule::compile(&m_unboxed, &rc_unboxed, JitConfig::default())?;
+        let fid = m_unboxed.entry.ok_or("missing entry")?;
+        let mut rt = RtContext::default();
+        for k in 0..32_i64 {
+            assert_eq!(
+                jit.call_func(fid, &mut rt, &[Word::int(k)])?,
+                Word::int(k * 10 + 1)
+            );
+        }
+        for miss in [-1, 32, i64::MIN, i64::MAX] {
+            assert_eq!(
+                jit.call_func(fid, &mut rt, &[Word::int(miss)])?,
+                Word::int(-999)
+            );
+        }
+        assert_eq!(rt.heap.live_objects(), 0);
+
+        let neg_keys: Vec<i64> = (-16..16).collect();
+        let (m_boxed, rc_boxed) = build_int_match_module(&neg_keys, true, true)?;
+        let clif_box = dump_module_clif(
+            &m_boxed,
+            &rc_boxed,
+            AtomTable::default(),
+            OptLevel::Speed,
+            true,
+        )?;
+        assert!(clif_box.contains("br_table"));
+
+        let jit_box = JitModule::compile(&m_boxed, &rc_boxed, JitConfig::default())?;
+        let fid_box = m_boxed.entry.ok_or("missing entry")?;
+        for (idx, &k) in neg_keys.iter().enumerate() {
+            let got = jit_box.call_func(fid_box, &mut rt, &[Word::int(k)])?;
+            let expect = if idx == 0 { 1 } else { (idx as i64) * 10 + 1 };
+            assert_eq!(got, Word::int(expect), "key={k}");
+        }
+        let non_int = rt.heap.alloc_rope_str("not-an-int")?;
         assert_eq!(
-            jit.call_func(fid, &mut rt, &[Word::int(k)])?,
-            Word::int(k * 10 + 1)
-        );
-    }
-    for miss in [-1, 32, i64::MIN, i64::MAX] {
-        assert_eq!(
-            jit.call_func(fid, &mut rt, &[Word::int(miss)])?,
+            jit_box.call_func(fid_box, &mut rt, &[non_int])?,
             Word::int(-999)
         );
+        rt.heap.dec_rc(non_int)?;
+        assert_eq!(rt.heap.live_objects(), 0);
+        assert_eq!(rt.heap.stats().live_bytes, 0);
+        Ok(())
     }
-    assert_eq!(rt.heap.live_objects(), 0);
-
-    let neg_keys: Vec<i64> = (-16..16).collect();
-    let (m_boxed, rc_boxed) = build_int_match_module(&neg_keys, true, true)?;
-    let clif_box = dump_module_clif(
-        &m_boxed,
-        &rc_boxed,
-        AtomTable::default(),
-        OptLevel::Speed,
-        true,
-    )?;
-    assert!(clif_box.contains("br_table"));
-
-    let jit_box = JitModule::compile(&m_boxed, &rc_boxed, JitConfig::default())?;
-    let fid_box = m_boxed.entry.ok_or("missing entry")?;
-    for (idx, &k) in neg_keys.iter().enumerate() {
-        let got = jit_box.call_func(fid_box, &mut rt, &[Word::int(k)])?;
-        let expect = if idx == 0 { 1 } else { (idx as i64) * 10 + 1 };
-        assert_eq!(got, Word::int(expect), "key={k}");
-    }
-    let non_int = rt.heap.alloc_rope_str("not-an-int")?;
-    assert_eq!(
-        jit_box.call_func(fid_box, &mut rt, &[non_int])?,
-        Word::int(-999)
-    );
-    rt.heap.dec_rc(non_int)?;
-    assert_eq!(rt.heap.live_objects(), 0);
-    assert_eq!(rt.heap.stats().live_bytes, 0);
-    Ok(())
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn sparse_switch_emits_balanced_binary_split_without_br_table() -> TestRes {
-    let sparse = [0, 10_000, 20_000, 30_000, 40_000, 50_000];
-    let (m, rc) = build_int_match_module(&sparse, false, false)?;
-    let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
-    assert!(!clif.contains("br_table"));
-    assert!(clif.contains("icmp slt"));
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let sparse = [0, 10_000, 20_000, 30_000, 40_000, 50_000];
+        let (m, rc) = build_int_match_module(&sparse, false, false)?;
+        let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
+        assert!(!clif.contains("br_table"));
+        assert!(clif.contains("icmp slt"));
 
-    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
-    let fid = m.entry.ok_or("missing entry")?;
-    let mut rt = RtContext::default();
-    for (idx, &k) in sparse.iter().enumerate() {
-        assert_eq!(
-            jit.call_func(fid, &mut rt, &[Word::int(k)])?,
-            Word::int((idx as i64) * 10 + 1)
-        );
+        let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+        let fid = m.entry.ok_or("missing entry")?;
+        let mut rt = RtContext::default();
+        for (idx, &k) in sparse.iter().enumerate() {
+            assert_eq!(
+                jit.call_func(fid, &mut rt, &[Word::int(k)])?,
+                Word::int((idx as i64) * 10 + 1)
+            );
+        }
+        for miss in [-5, 5_000, 25_000, 99_999] {
+            assert_eq!(
+                jit.call_func(fid, &mut rt, &[Word::int(miss)])?,
+                Word::int(-999)
+            );
+        }
+        assert_eq!(rt.heap.live_objects(), 0);
+        Ok(())
     }
-    for miss in [-5, 5_000, 25_000, 99_999] {
-        assert_eq!(
-            jit.call_func(fid, &mut rt, &[Word::int(miss)])?,
-            Word::int(-999)
-        );
-    }
-    assert_eq!(rt.heap.live_objects(), 0);
-    Ok(())
 }
 
 #[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
 fn atom_close_guard_or_pattern_nway_gamma_and_else_handle_emit_br_table() -> TestRes {
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let sp = Span::synthetic();
-    let bf = EdgeFact::typed(ZirType::Bool);
-    let unk = EdgeFact::unknown();
-    let tags: Vec<SymId> = (0..6).map(|i| interner.intern(&format!("t{i}"))).collect();
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let bf = EdgeFact::typed(ZirType::Bool);
+        let unk = EdgeFact::unknown();
+        let tags: Vec<SymId> = (0..6).map(|i| interner.intern(&format!("t{i}"))).collect();
 
-    // 1. Atom switch with Or-pattern, shadowed duplicate key, and CloseGuard payloads.
-    let (fid_a, root_a, pa) = b.begin_function(
-        interner.intern("atom_sw"),
-        &[ParamSpec::new(unk.clone())],
-        true,
-        sp,
-    )?;
-    b.set_entry(fid_a);
-    let scrut = pa[0];
-    let (_, p_t0) = b.emit_prim(root_a, PrimOp::AtomIs(tags[0]), &[scrut], bf.clone(), sp)?;
-    let (_, p_t1) = b.emit_prim(root_a, PrimOp::AtomIs(tags[1]), &[scrut], bf.clone(), sp)?;
-    let (_, p_or) = b.emit_prim(root_a, PrimOp::Or, &[p_t0, p_t1], bf.clone(), sp)?;
-    let (then0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (else0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, v0) = b.emit_const(then0, ConstVal::Int(Int::from(100)), unk.clone(), sp)?;
-    b.set_region_results(then0, &[v0])?;
-
-    let (_, dup_p) = b.emit_prim(else0, PrimOp::AtomIs(tags[0]), &[scrut], bf.clone(), sp)?;
-    let (then_dup, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (else_dup, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, v_dup) = b.emit_const(then_dup, ConstVal::Int(Int::from(999)), unk.clone(), sp)?;
-    b.set_region_results(then_dup, &[v_dup])?;
-
-    let mut cur = else_dup;
-    let mut chain: Vec<(
-        zed_zir::RegionId,
-        ValueId,
-        zed_zir::RegionId,
-        zed_zir::RegionId,
-    )> = vec![
-        (root_a, p_or, else0, then0),
-        (else0, dup_p, else_dup, then_dup),
-    ];
-    for (offset, &tag_sym) in tags[2..5].iter().enumerate() {
-        let (_, tp) = b.emit_prim(cur, PrimOp::AtomIs(tag_sym), &[scrut], bf.clone(), sp)?;
-        let (f_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        let (_, fv) = b.emit_const(f_r, ConstVal::Bool(false), bf.clone(), sp)?;
-        b.set_region_results(f_r, &[fv])?;
-        let (sub_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        let _ = b.emit_prim(sub_r, PrimOp::AtomPayload, &[scrut], unk.clone(), sp)?;
-        let (_, tv) = b.emit_const(sub_r, ConstVal::Bool(true), bf.clone(), sp)?;
-        b.set_region_results(sub_r, &[tv])?;
-        let (_, cg) = b.emit_gamma(cur, tp, &[], &[f_r, sub_r], std::slice::from_ref(&bf), sp)?;
-        let (th, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        let (el, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        let (_, pay) = b.emit_prim(th, PrimOp::AtomPayload, &[scrut], unk.clone(), sp)?;
-        let (_, k) = b.emit_const(
-            th,
-            ConstVal::Int(Int::from((offset as i64) + 1)),
-            unk.clone(),
+        // 1. Atom switch with Or-pattern, shadowed duplicate key, and CloseGuard payloads.
+        let (fid_a, root_a, pa) = b.begin_function(
+            interner.intern("atom_sw"),
+            &[ParamSpec::new(unk.clone())],
+            true,
             sp,
         )?;
-        let (_, sum) = b.emit_prim(th, PrimOp::Add, &[pay, k], unk.clone(), sp)?;
-        b.set_region_results(th, &[sum])?;
-        chain.push((cur, cg[0], el, th));
-        cur = el;
-    }
-    let (_, def_a) = b.emit_const(cur, ConstVal::Int(Int::from(-1)), unk.clone(), sp)?;
-    b.set_region_results(cur, &[def_a])?;
-    let mut cv = def_a;
-    while let Some((ow, pr, el, th)) = chain.pop() {
-        b.set_region_results(el, &[cv])?;
-        cv = b
-            .emit_gamma(ow, pr, &[], &[el, th], std::slice::from_ref(&unk), sp)?
-            .1[0];
-    }
-    b.set_region_results(root_a, &[cv])?;
+        b.set_entry(fid_a);
+        let scrut = pa[0];
+        let (_, p_t0) = b.emit_prim(root_a, PrimOp::AtomIs(tags[0]), &[scrut], bf.clone(), sp)?;
+        let (_, p_t1) = b.emit_prim(root_a, PrimOp::AtomIs(tags[1]), &[scrut], bf.clone(), sp)?;
+        let (_, p_or) = b.emit_prim(root_a, PrimOp::Or, &[p_t0, p_t1], bf.clone(), sp)?;
+        let (then0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (else0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, v0) = b.emit_const(then0, ConstVal::Int(Int::from(100)), unk.clone(), sp)?;
+        b.set_region_results(then0, &[v0])?;
 
-    // 2. Direct 5-way Gamma -> `br_table`.
-    let (fid_n, root_n, pn) = b.begin_function(
-        interner.intern("nway"),
-        &[ParamSpec::new(bounded_int(0, 10))],
-        false,
-        sp,
-    )?;
-    let mut n_brs = Vec::new();
-    for i in 0..5_i64 {
-        let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        let (_, v) = b.emit_const(
-            br,
-            ConstVal::Int(Int::from(i * 11)),
-            bounded_int(0, 100),
+        let (_, dup_p) = b.emit_prim(else0, PrimOp::AtomIs(tags[0]), &[scrut], bf.clone(), sp)?;
+        let (then_dup, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (else_dup, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, v_dup) = b.emit_const(then_dup, ConstVal::Int(Int::from(999)), unk.clone(), sp)?;
+        b.set_region_results(then_dup, &[v_dup])?;
+
+        let mut cur = else_dup;
+        let mut chain: Vec<(
+            zed_zir::RegionId,
+            ValueId,
+            zed_zir::RegionId,
+            zed_zir::RegionId,
+        )> = vec![
+            (root_a, p_or, else0, then0),
+            (else0, dup_p, else_dup, then_dup),
+        ];
+        for (offset, &tag_sym) in tags[2..5].iter().enumerate() {
+            let (_, tp) = b.emit_prim(cur, PrimOp::AtomIs(tag_sym), &[scrut], bf.clone(), sp)?;
+            let (f_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (_, fv) = b.emit_const(f_r, ConstVal::Bool(false), bf.clone(), sp)?;
+            b.set_region_results(f_r, &[fv])?;
+            let (sub_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let _ = b.emit_prim(sub_r, PrimOp::AtomPayload, &[scrut], unk.clone(), sp)?;
+            let (_, tv) = b.emit_const(sub_r, ConstVal::Bool(true), bf.clone(), sp)?;
+            b.set_region_results(sub_r, &[tv])?;
+            let (_, cg) =
+                b.emit_gamma(cur, tp, &[], &[f_r, sub_r], std::slice::from_ref(&bf), sp)?;
+            let (th, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (el, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (_, pay) = b.emit_prim(th, PrimOp::AtomPayload, &[scrut], unk.clone(), sp)?;
+            let (_, k) = b.emit_const(
+                th,
+                ConstVal::Int(Int::from((offset as i64) + 1)),
+                unk.clone(),
+                sp,
+            )?;
+            let (_, sum) = b.emit_prim(th, PrimOp::Add, &[pay, k], unk.clone(), sp)?;
+            b.set_region_results(th, &[sum])?;
+            chain.push((cur, cg[0], el, th));
+            cur = el;
+        }
+        let (_, def_a) = b.emit_const(cur, ConstVal::Int(Int::from(-1)), unk.clone(), sp)?;
+        b.set_region_results(cur, &[def_a])?;
+        let mut cv = def_a;
+        while let Some((ow, pr, el, th)) = chain.pop() {
+            b.set_region_results(el, &[cv])?;
+            cv = b
+                .emit_gamma(ow, pr, &[], &[el, th], std::slice::from_ref(&unk), sp)?
+                .1[0];
+        }
+        b.set_region_results(root_a, &[cv])?;
+
+        // 2. Direct 5-way Gamma -> `br_table`.
+        let (fid_n, root_n, pn) = b.begin_function(
+            interner.intern("nway"),
+            &[ParamSpec::new(bounded_int(0, 10))],
+            false,
             sp,
         )?;
-        b.set_region_results(br, &[v])?;
-        n_brs.push(br);
-    }
-    let (_, n_out) = b.emit_gamma(root_n, pn[0], &[], &n_brs, &[bounded_int(0, 100)], sp)?;
-    b.set_region_results(root_n, &[n_out[0]])?;
+        let mut n_brs = Vec::new();
+        for i in 0..5_i64 {
+            let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (_, v) = b.emit_const(
+                br,
+                ConstVal::Int(Int::from(i * 11)),
+                bounded_int(0, 100),
+                sp,
+            )?;
+            b.set_region_results(br, &[v])?;
+            n_brs.push(br);
+        }
+        let (_, n_out) = b.emit_gamma(root_n, pn[0], &[], &n_brs, &[bounded_int(0, 100)], sp)?;
+        b.set_region_results(root_n, &[n_out[0]])?;
 
-    // 3. Multi-arm ElseHandle (4 atom arms + duplicate shadowed arm + default) -> `br_table`.
-    let (fid_e, root_e, pe) = b.begin_function(
-        interner.intern("else_sw"),
-        &[ParamSpec::new(unk.clone())],
-        false,
-        sp,
-    )?;
-    let (ebody, _) = b.create_region(RegionKind::ElseBody, &[])?;
-    b.set_region_results(ebody, &[pe[0]])?;
-    let mut earms = Vec::new();
-    for (idx, &sym) in tags[0..4].iter().enumerate() {
-        let (hr, _) = b.create_region(
+        // 3. Multi-arm ElseHandle (4 atom arms + duplicate shadowed arm + default) -> `br_table`.
+        let (fid_e, root_e, pe) = b.begin_function(
+            interner.intern("else_sw"),
+            &[ParamSpec::new(unk.clone())],
+            false,
+            sp,
+        )?;
+        let (ebody, _) = b.create_region(RegionKind::ElseBody, &[])?;
+        b.set_region_results(ebody, &[pe[0]])?;
+        let mut earms = Vec::new();
+        for (idx, &sym) in tags[0..4].iter().enumerate() {
+            let (hr, _) = b.create_region(
+                RegionKind::ElseHandler,
+                &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(sym))))],
+            )?;
+            let (_, hv) = b.emit_const(
+                hr,
+                ConstVal::Int(Int::from((idx as i64) + 50)),
+                unk.clone(),
+                sp,
+            )?;
+            b.set_region_results(hr, &[hv])?;
+            earms.push(ElseArm {
+                atom: sym,
+                handler: hr,
+            });
+        }
+
+        let (edef, _) = b.create_region(
             RegionKind::ElseHandler,
-            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(sym))))],
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)))],
         )?;
-        let (_, hv) = b.emit_const(
-            hr,
-            ConstVal::Int(Int::from((idx as i64) + 50)),
-            unk.clone(),
-            sp,
-        )?;
-        b.set_region_results(hr, &[hv])?;
-        earms.push(ElseArm {
-            atom: sym,
-            handler: hr,
-        });
-    }
+        let (_, dv) = b.emit_const(edef, ConstVal::Int(Int::from(99)), unk.clone(), sp)?;
+        b.set_region_results(edef, &[dv])?;
+        let (_, eout) = b.emit_else_handle(root_e, ebody, &earms, Some(edef), &[], &[unk], sp)?;
+        b.set_region_results(root_e, &[eout[0]])?;
 
-    let (edef, _) = b.create_region(
-        RegionKind::ElseHandler,
-        &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)))],
-    )?;
-    let (_, dv) = b.emit_const(edef, ConstVal::Int(Int::from(99)), unk.clone(), sp)?;
-    b.set_region_results(edef, &[dv])?;
-    let (_, eout) = b.emit_else_handle(root_e, ebody, &earms, Some(edef), &[], &[unk], sp)?;
-    b.set_region_results(root_e, &[eout[0]])?;
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
+        assert!(clif.matches("br_table").count() >= 3);
 
-    let m = b.finish();
-    let rc = plan_module_rc(&m)?;
-    let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
-    assert!(clif.matches("br_table").count() >= 3);
-
-    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
-    let mut rt = RtContext::default();
-    assert_eq!(
-        jit.call_func(fid_a, &mut rt, &[Word::atom(tags[0].0)])?,
-        Word::int(100)
-    );
-    assert_eq!(
-        jit.call_func(fid_a, &mut rt, &[Word::atom(tags[1].0)])?,
-        Word::int(100)
-    );
-    let pay_t2 = rt.heap.alloc_atom_payload(tags[2].0, Word::int(41))?;
-    assert_eq!(jit.call_func(fid_a, &mut rt, &[pay_t2])?, Word::int(42));
-    rt.heap.dec_rc(pay_t2)?;
-    assert_eq!(
-        jit.call_func(fid_a, &mut rt, &[Word::int(7)])?,
-        Word::int(-1)
-    );
-    for i in 0..5_i64 {
+        let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+        let mut rt = RtContext::default();
         assert_eq!(
-            jit.call_func(fid_n, &mut rt, &[Word::int(i)])?,
-            Word::int(i * 11)
+            jit.call_func(fid_a, &mut rt, &[Word::atom(tags[0].0)])?,
+            Word::int(100)
         );
+        assert_eq!(
+            jit.call_func(fid_a, &mut rt, &[Word::atom(tags[1].0)])?,
+            Word::int(100)
+        );
+        let pay_t2 = rt.heap.alloc_atom_payload(tags[2].0, Word::int(41))?;
+        assert_eq!(jit.call_func(fid_a, &mut rt, &[pay_t2])?, Word::int(42));
+        rt.heap.dec_rc(pay_t2)?;
+        assert_eq!(
+            jit.call_func(fid_a, &mut rt, &[Word::int(7)])?,
+            Word::int(-1)
+        );
+        for i in 0..5_i64 {
+            assert_eq!(
+                jit.call_func(fid_n, &mut rt, &[Word::int(i)])?,
+                Word::int(i * 11)
+            );
+        }
+        assert_eq!(
+            jit.call_func(fid_n, &mut rt, &[Word::int(9)])?,
+            Word::int(44)
+        );
+        assert_eq!(
+            jit.call_func(fid_e, &mut rt, &[Word::atom(tags[0].0)])?,
+            Word::int(50)
+        );
+        assert_eq!(
+            jit.call_func(fid_e, &mut rt, &[Word::atom(tags[2].0)])?,
+            Word::int(52)
+        );
+        assert_eq!(
+            jit.call_func(fid_e, &mut rt, &[Word::atom(tags[5].0)])?,
+            Word::int(99)
+        );
+        assert_eq!(
+            jit.call_func(fid_e, &mut rt, &[Word::int(12)])?,
+            Word::int(12)
+        );
+        assert_eq!(rt.heap.live_objects(), 0);
+        Ok(())
     }
-    assert_eq!(
-        jit.call_func(fid_n, &mut rt, &[Word::int(9)])?,
-        Word::int(44)
-    );
-    assert_eq!(
-        jit.call_func(fid_e, &mut rt, &[Word::atom(tags[0].0)])?,
-        Word::int(50)
-    );
-    assert_eq!(
-        jit.call_func(fid_e, &mut rt, &[Word::atom(tags[2].0)])?,
-        Word::int(52)
-    );
-    assert_eq!(
-        jit.call_func(fid_e, &mut rt, &[Word::atom(tags[5].0)])?,
-        Word::int(99)
-    );
-    assert_eq!(
-        jit.call_func(fid_e, &mut rt, &[Word::int(12)])?,
-        Word::int(12)
-    );
-    assert_eq!(rt.heap.live_objects(), 0);
-    Ok(())
 }
