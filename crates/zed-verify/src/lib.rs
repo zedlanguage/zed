@@ -1,8 +1,34 @@
 //! Independent certificate checker and proof-grade obligation verifier.
 //!
-//! Intentionally depends ONLY on `zed-hash`, `zed-kernel`, and `zed-zir`—never
-//! on `zed-opt` or `zed-check`—so a bug in the optimizer or type checker cannot
-//! silently mask itself inside the verification check.
+//! Intentionally depends ONLY on Layer 0/1 primitives (`zed-hash`, `zed-num`,
+//! `zed-zir`)—never on `zed-opt`, `zed-check`, or `zed-domains`—so a bug in
+//! the optimizer, type checker, or domain solvers cannot silently mask itself
+//! inside the verification check.
+
+mod cert;
+mod cert_codec;
+mod cert_decode;
+mod cert_error;
+mod cert_validate;
+mod codec;
+mod farkas;
+mod linear;
+
+pub use cert::{
+    AlgebraLawId, BuilderKind, CERT_FORMAT_VERSION, DomainFactKind, FusionCert, LinearWitness,
+    RewriteRule, RewriteStep, StepJustification, VerifyCert,
+};
+pub use cert_codec::{
+    CERT_MAGIC, KIND_LINEAR_WITNESS, KIND_VERIFY_CERT, decode_linear_witness, decode_verify_cert,
+    encode_linear_witness, encode_verify_cert, linear_witness_digest, verify_cert_digest,
+};
+pub use cert_error::CertError;
+pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
+pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
+pub use linear::{
+    Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
+    VarDomain,
+};
 
 use thiserror::Error;
 use zed_hash::ContentAddress;
