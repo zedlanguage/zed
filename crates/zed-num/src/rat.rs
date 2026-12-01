@@ -7,13 +7,10 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use num_bigint::BigInt;
-
 use crate::NumError;
-use crate::float::{CanonF32, CanonF64};
-use crate::float16::{CanonBf16, CanonF16};
 use crate::int::Int;
 
+mod float_conv;
 mod sort;
 
 /// Exact canonical rational number (`rat` in Zed).
@@ -82,69 +79,6 @@ impl Rat {
             num: n,
             den: Int::one(),
         }
-    }
-
-    /// Converts any finite IEEE 754 `f64` to its exact rational value.
-    ///
-    /// Returns [`NumError::InvalidFloat`] for `NaN` or `±Inf`.
-    pub fn from_f64(value: f64) -> Result<Self, NumError> {
-        if !value.is_finite() {
-            return Err(NumError::InvalidFloat);
-        }
-        if value == 0.0 {
-            return Ok(Self::zero());
-        }
-        Ok(Self::from_finite_nonzero_f64(value))
-    }
-
-    fn from_finite_nonzero_f64(value: f64) -> Self {
-        let bits = value.to_bits();
-        let neg = (bits >> 63) != 0;
-        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-        let frac = bits & ((1u64 << 52) - 1);
-        let (mant, raw_exp) = if exp_bits == 0 {
-            (frac, 1 - 1023 - 52)
-        } else {
-            (frac | (1u64 << 52), exp_bits - 1023 - 52)
-        };
-        let tz = mant.trailing_zeros() as i32;
-        let odd_mant = mant >> tz;
-        let exp = raw_exp + tz;
-
-        let signed_mant = if neg {
-            Int::from(odd_mant).neg()
-        } else {
-            Int::from(odd_mant)
-        };
-        if exp >= 0 {
-            let shift = exp as u32;
-            let num = if shift < 11 {
-                signed_mant.mul(&Int::from(1u64 << shift))
-            } else {
-                Int::from_bigint(signed_mant.to_bigint() << (shift as usize))
-            };
-            Self {
-                num,
-                den: Int::one(),
-            }
-        } else {
-            let shift = (-exp) as u32;
-            let den = if shift < 63 {
-                Int::from(1i64 << shift)
-            } else {
-                Int::from_bigint(BigInt::from(1u8) << (shift as usize))
-            };
-            // `signed_mant` is odd and `den` is a power of 2, so gcd == 1.
-            Self {
-                num: signed_mant,
-                den,
-            }
-        }
-    }
-
-    /// Converts any finite IEEE 754 `f32` to its exact rational value.
-    pub fn from_f32(value: f32) -> Result<Self, NumError> {
-        Self::from_f64(f64::from(value))
     }
 
     /// Returns the canonical numerator.
@@ -223,14 +157,19 @@ impl Rat {
             return self.clone();
         }
         let g = self.den.gcd(&rhs.den);
-        let (a_den, b_den) = if g == Int::one() {
-            (self.den.clone(), rhs.den.clone())
-        } else {
-            (
-                self.den.div_floor_nonzero(&g),
-                rhs.den.div_floor_nonzero(&g),
-            )
-        };
+        if g == Int::one() {
+            // Coprime denominators: gcd(a*d + c*b, b*d) == 1 automatically (`A1-31`).
+            let num = self.num.mul(&rhs.den).add(&rhs.num.mul(&self.den));
+            if num.is_zero() {
+                return Self::zero();
+            }
+            return Self {
+                num,
+                den: self.den.mul(&rhs.den),
+            };
+        }
+        let a_den = self.den.div_floor_nonzero(&g);
+        let b_den = rhs.den.div_floor_nonzero(&g);
         let num = self.num.mul(&b_den).add(&rhs.num.mul(&a_den));
         if num.is_zero() {
             return Self::zero();
@@ -259,31 +198,37 @@ impl Rat {
         if self.is_zero() || rhs.is_zero() {
             return Self::zero();
         }
+        if self.num == Int::one() && self.den == Int::one() {
+            return rhs.clone();
+        }
+        if rhs.num == Int::one() && rhs.den == Int::one() {
+            return self.clone();
+        }
         let g1 = self.num.gcd(&rhs.den);
         let g2 = rhs.num.gcd(&self.den);
-        let a = if g1 == Int::one() {
-            self.num.clone()
+        let (a_owned, d_owned) = if g1 == Int::one() {
+            (None, None)
         } else {
-            self.num.div_floor_nonzero(&g1)
+            (
+                Some(self.num.div_floor_nonzero(&g1)),
+                Some(rhs.den.div_floor_nonzero(&g1)),
+            )
         };
-        let d = if g1 == Int::one() {
-            rhs.den.clone()
+        let (c_owned, b_owned) = if g2 == Int::one() {
+            (None, None)
         } else {
-            rhs.den.div_floor_nonzero(&g1)
+            (
+                Some(rhs.num.div_floor_nonzero(&g2)),
+                Some(self.den.div_floor_nonzero(&g2)),
+            )
         };
-        let c = if g2 == Int::one() {
-            rhs.num.clone()
-        } else {
-            rhs.num.div_floor_nonzero(&g2)
-        };
-        let b = if g2 == Int::one() {
-            self.den.clone()
-        } else {
-            self.den.div_floor_nonzero(&g2)
-        };
+        let a = a_owned.as_ref().unwrap_or(&self.num);
+        let d = d_owned.as_ref().unwrap_or(&rhs.den);
+        let c = c_owned.as_ref().unwrap_or(&rhs.num);
+        let b = b_owned.as_ref().unwrap_or(&self.den);
         Self {
-            num: a.mul(&c),
-            den: b.mul(&d),
+            num: a.mul(c),
+            den: b.mul(d),
         }
     }
 
@@ -332,7 +277,11 @@ impl Rat {
     /// `self != 0` (`0^0 == 1`, `0^(-k)` returns `Err(NumError::DivisionByZero)`).
     pub fn pow_checked(&self, exp: &Int, max_bits: u64) -> Result<Self, NumError> {
         if exp.is_zero() {
-            return Ok(Self::one());
+            return if max_bits == 0 {
+                Err(NumError::ExponentOverflow { max_bits })
+            } else {
+                Ok(Self::one())
+            };
         }
         let (base_num, base_den, abs_exp) = if exp.is_negative() {
             let inv = self.recip()?;
@@ -341,7 +290,11 @@ impl Rat {
             (self.num.clone(), self.den.clone(), exp.clone())
         };
         if base_num.is_zero() {
-            return Ok(Self::zero());
+            return if max_bits == 0 {
+                Err(NumError::ExponentOverflow { max_bits })
+            } else {
+                Ok(Self::zero())
+            };
         }
         let num = base_num.pow_checked(&abs_exp, max_bits)?;
         let den = base_den.pow_checked(&abs_exp, max_bits)?;
@@ -379,62 +332,6 @@ impl Rat {
             return i128::from(an).cmp(&(i128::from(b) * i128::from(ad)));
         }
         self.num.cmp(&rhs.mul(&self.den))
-    }
-
-    /// Exact mathematical comparison against an IEEE 754 `f64`.
-    ///
-    /// Returns `None` iff `rhs.is_nan()`. Handles `±Inf`, subnormals, and
-    /// extreme exponents without any precision loss.
-    #[must_use]
-    pub fn cmp_f64(&self, rhs: f64) -> Option<Ordering> {
-        if rhs.is_nan() {
-            return None;
-        }
-        if rhs == f64::INFINITY {
-            return Some(Ordering::Less);
-        }
-        if rhs == f64::NEG_INFINITY {
-            return Some(Ordering::Greater);
-        }
-        if rhs == 0.0 {
-            return Some(self.num.signum().cmp(&0));
-        }
-        let rhs_sign: i8 = if rhs < 0.0 { -1 } else { 1 };
-        let sign_ord = self.num.signum().cmp(&rhs_sign);
-        if sign_ord != Ordering::Equal {
-            return Some(sign_ord);
-        }
-        Some(self.cmp(&Self::from_finite_nonzero_f64(rhs)))
-    }
-
-    /// Exact mathematical comparison against an IEEE 754 `f32`.
-    #[must_use]
-    pub fn cmp_f32(&self, rhs: f32) -> Option<Ordering> {
-        self.cmp_f64(f64::from(rhs))
-    }
-
-    /// Exact mathematical comparison against a [`CanonF64`].
-    #[must_use]
-    pub fn cmp_canon_f64(&self, rhs: CanonF64) -> Option<Ordering> {
-        self.cmp_f64(rhs.get())
-    }
-
-    /// Exact mathematical comparison against a [`CanonF32`].
-    #[must_use]
-    pub fn cmp_canon_f32(&self, rhs: CanonF32) -> Option<Ordering> {
-        self.cmp_f32(rhs.get())
-    }
-
-    /// Exact mathematical comparison against a [`CanonF16`].
-    #[must_use]
-    pub fn cmp_canon_f16(&self, rhs: CanonF16) -> Option<Ordering> {
-        self.cmp_f32(rhs.to_f32())
-    }
-
-    /// Exact mathematical comparison against a [`CanonBf16`].
-    #[must_use]
-    pub fn cmp_canon_bf16(&self, rhs: CanonBf16) -> Option<Ordering> {
-        self.cmp_f32(rhs.to_f32())
     }
 }
 

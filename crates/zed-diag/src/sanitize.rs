@@ -1,7 +1,10 @@
-//! Terminal-safe escaping (`design/04-07 §3.2`), 4-space tab expansion, and
-//! `O(1)` bounded source-line windowing with exact display-column alignment.
+//! Terminal-safe escaping (`design/04-07 §3.2`, `design/02-01 §1.5`), 4-space
+//! tab expansion, terminal display-cell width tracking, and `O(1)` bounded
+//! source-line windowing with exact underline alignment.
 
 use std::fmt::Write as _;
+
+use zed_span::{ceil_char_boundary, floor_char_boundary};
 
 /// Number of spaces emitted for each horizontal tab (`'\t'`) per `design/04-07 §3.2`.
 pub(crate) const TAB_SPACES: usize = 4;
@@ -10,23 +13,29 @@ pub(crate) const TAB_SPACES: usize = 4;
 /// eliding leading/trailing context around the active span (`O(1)` per diagnostic).
 pub(crate) const MAX_LINE_WINDOW_BYTES: usize = 160;
 
-/// Leading byte context kept before the focused label start when windowing long lines.
+/// Leading byte context kept before the focused label offset when windowing long lines.
 const LEAD_CONTEXT_BYTES: usize = 40;
 
 /// Ellipsis marker inserted at elided line boundaries.
 const ELISION_MARKER: &str = "...";
 
 /// Returns `true` when `ch` must be escaped as `\u{X}` in terminal output
-/// per `design/04-07 §3.2`:
+/// per `design/04-07 §3.2` and `design/02-01 §1.5`:
 /// - control characters (`Cc`, excluding `'\t'` which expands to 4 spaces);
 /// - non-ASCII whitespace (`White_Space` other than ASCII `' '`);
-/// - zero-width format characters and all 12 Unicode `Bidi_Control` code points.
+/// - all 66 Unicode noncharacters (`U+FDD0..=U+FDEF` and `U+xxFFFE`/`U+xxFFFF`);
+/// - Unicode Tags (`U+E0000..=U+E007F`), zero-width `Cf` controls, all 12
+///   `Bidi_Control` code points, and variation selectors.
 #[must_use]
 pub(crate) fn is_terminal_unsafe(ch: char) -> bool {
     if ch == ' ' || ch == '\t' {
         return false;
     }
     if ch.is_control() || ch.is_whitespace() {
+        return true;
+    }
+    let cp = u32::from(ch);
+    if (cp & 0xFFFE) == 0xFFFE {
         return true;
     }
     matches!(
@@ -37,14 +46,65 @@ pub(crate) fn is_terminal_unsafe(ch: char) -> bool {
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FDD0}'..='\u{FDEF}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
+/// Returns monospace terminal display-cell width for a printable scalar (`A1-16`).
+///
+/// Header `line:col` coordinates remain UTF-8 scalar columns (`zed-span`);
+/// underline padding tracks visual cell width so East Asian wide / fullwidth
+/// ideographs, combining marks, and emoji align cleanly.
+#[must_use]
+pub(crate) fn display_cell_width(ch: char) -> usize {
+    let cp = u32::from(ch);
+    if cp < 0x0300 {
+        return 1;
+    }
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xA960..=0xA97C
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
 /// Appends one terminal-safe representation of `ch` to `out` and returns the
-/// rendered scalar display width contributed to the line.
+/// rendered display-cell width contributed to the line.
 pub(crate) fn write_escaped_char(out: &mut String, ch: char) -> usize {
     if ch == '\t' {
         out.push_str("    ");
@@ -56,7 +116,7 @@ pub(crate) fn write_escaped_char(out: &mut String, ch: char) -> usize {
         return out.len() - before;
     }
     out.push(ch);
-    1
+    display_cell_width(ch)
 }
 
 /// Appends `text` to `out` with all terminal-unsafe characters escaped and tabs
@@ -81,7 +141,30 @@ pub(crate) struct SanitizedWindow {
 }
 
 impl SanitizedWindow {
-    /// Returns the 0-based rendered column corresponding to a line-relative byte offset.
+    /// Returns `true` when a label's focused locus is visible inside this window
+    /// (not elided into leading/trailing `...`, `C1-01`/`A1-17`).
+    #[must_use]
+    pub(crate) fn contains_label_focus(
+        &self,
+        b_start: usize,
+        b_end: usize,
+        focus: usize,
+        raw_len: usize,
+    ) -> bool {
+        if b_start < b_end {
+            if focus == b_end {
+                b_end > self.win_start && b_end <= self.win_end
+            } else {
+                b_start >= self.win_start && b_start < self.win_end
+            }
+        } else if self.win_end < raw_len {
+            focus >= self.win_start && focus < self.win_end
+        } else {
+            focus >= self.win_start && focus <= self.win_end
+        }
+    }
+
+    /// Returns the 0-based rendered cell column corresponding to a line-relative byte offset.
     #[must_use]
     pub(crate) fn col_for_byte(&self, line_byte: usize) -> usize {
         let clamped = line_byte.clamp(self.win_start, self.win_end);
@@ -104,11 +187,11 @@ pub(crate) fn build_source_window(raw_line: &str, focus_byte: usize) -> Sanitize
     let (win_start, win_end) = if raw_line.len() <= MAX_LINE_WINDOW_BYTES {
         (0, raw_line.len())
     } else {
-        let focus = snap_floor_boundary(raw_line, focus_byte.min(raw_line.len()));
+        let focus = floor_char_boundary(raw_line, focus_byte.min(raw_line.len()));
         let raw_start = focus.saturating_sub(LEAD_CONTEXT_BYTES);
-        let ws = snap_ceil_boundary(raw_line, raw_start).min(focus);
+        let ws = ceil_char_boundary(raw_line, raw_start).min(focus);
         let raw_end = ws.saturating_add(MAX_LINE_WINDOW_BYTES).min(raw_line.len());
-        let we = snap_floor_boundary(raw_line, raw_end).max(ws);
+        let we = floor_char_boundary(raw_line, raw_end).max(ws);
         (ws, we)
     };
 
@@ -153,31 +236,4 @@ pub(crate) fn decimal_digits(mut n: u32) -> usize {
         d += 1;
     }
     d
-}
-
-/// Case-insensitive ASCII substring search (zero allocation).
-#[must_use]
-pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn snap_floor_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn snap_ceil_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }

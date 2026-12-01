@@ -190,7 +190,11 @@ fn diagnostic_fix_plan_filters_by_max_safety_and_renders_plain_and_json() -> Tes
 #[test]
 fn offline_diag_catalog_is_sorted_complete_and_renders_plain_and_json() -> TestRes {
     let rules = all_rules();
-    assert!(rules.len() >= 78);
+    assert!(rules.len() >= 79);
+    assert_eq!(
+        lookup_rule("E_LEX_INVALID_STRING_INDENT").map(|r| r.spec_ref),
+        Some("design/02-lexical-and-syntax/01-lexical-structure.md §6.2")
+    );
     for pair in rules.windows(2) {
         assert!(
             pair[0].code < pair[1].code,

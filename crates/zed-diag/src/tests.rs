@@ -83,8 +83,8 @@ fn utf8_column_aligned_carets_and_empty_eof_spans() {
     // `αβ` is 4 bytes but 2 scalar columns -> exactly `^^`, padded by 4 spaces!
     assert!(plain.contains("1 | let αβ = 😀;"));
     assert!(plain.contains("  |     ^^\n"));
-    // `😀` is 4 bytes at scalar col 10 -> exactly `-` padded by 9 spaces!
-    assert!(plain.contains("  |          - assigned emoji here"));
+    // `😀` is 4 bytes at display col 9 with 2-cell terminal width -> `--` padded by 9 spaces!
+    assert!(plain.contains("  |          -- assigned emoji here"));
 
     // ANSI renderer stripped equals plain renderer byte-for-byte!
     let ansi = render_ansi(&doc, &sources);

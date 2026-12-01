@@ -7,8 +7,8 @@
 use std::fmt::Write as _;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
-    check_scaling_fresh,
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, WorkExpectation,
+    check_scaling_allocating, check_scaling_fresh,
 };
 use zed_diag::{
     DiagBag, DiagDoc, RepairOption, render_ansi_batch, render_json_batch, render_plain_batch,
@@ -53,6 +53,13 @@ fn assert_preferred_alloc(report: &ScalingReport) {
     assert!(
         !report.above_preferred && report.work_ratio <= PREFERRED_RATIO,
         "{} exceeded 9.0x preferred target: {report:?}",
+        report.name
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} fell below linear min work ratio 4.0x: {report:?}",
         report.name
     );
     assert!(
@@ -195,4 +202,39 @@ fn zed_diag_scaling_suite() {
     )
     .expect("diag_render_many_labels_sweep must scale within < 10.5x");
     assert_preferred_alloc(&sweep_report);
+
+    // 7. Overlapping file-spanning + single-line + nested multi-line labels (`A1-05`/`C1-09`):
+    //    previously Θ(m^2) underline rows; bounded per-label events stay O(m log m).
+    let overlap_report = check_scaling_allocating(
+        "diag_render_overlapping_multiline",
+        256,
+        3,
+        |m| {
+            let mut src = String::with_capacity(m * 16);
+            let mut starts = Vec::with_capacity(m);
+            for i in 0..m {
+                starts.push(src.len() as u32);
+                let _ = writeln!(src, "v{i:04} = {i};");
+            }
+            let end_all = (src.len() - 1) as u32;
+            let mut map = SourceMap::new();
+            let file = map.add_file("overlap_scale.zed", src).unwrap();
+            let full = Span::new(file, BytePos(0), BytePos(end_all));
+            let mut doc = DiagDoc::error("E_OV", full, "overlapping multiline labels");
+            for &s in &starts {
+                doc = doc.with_secondary_label(full, "spanning");
+                doc = doc.with_secondary_label(Span::new(file, BytePos(s), BytePos(s + 5)), "line");
+                doc =
+                    doc.with_secondary_label(Span::new(file, BytePos(s), BytePos(end_all)), "nest");
+            }
+            (map, doc, m)
+        },
+        |(sources, doc, m)| {
+            let rendered = zed_diag::render_plain(doc, sources);
+            assert!(rendered.lines().count() < m * 12);
+            rendered.len()
+        },
+    )
+    .expect("diag_render_overlapping_multiline must scale within < 10.5x");
+    assert_preferred_alloc(&overlap_report);
 }

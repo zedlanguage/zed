@@ -69,6 +69,18 @@ fn id_arena_and_dense_map_non_clone_and_determinism() {
     assert_eq!(map.get_or_insert_with(NodeId(9), || NonClone(99)).0, 99);
     assert_eq!(map.remove(NodeId(9)), Some(NonClone(99)));
 
+    // A1-29: caught unwind inside `get_or_insert_with` leaves `len` uncorrupted.
+    let mut unwind_map: DenseMap<NodeId, NonClone> = DenseMap::new();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = unwind_map.get_or_insert_with(NodeId(3), || -> NonClone {
+            std::panic::resume_unwind(Box::new("factory failed"));
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(unwind_map.len(), 0);
+    assert!(unwind_map.is_empty());
+    assert_eq!(unwind_map.iter().count(), 0);
+
     let mut other: DenseMap<NodeId, NonClone> = DenseMap::default();
     other.insert(b, NonClone(21));
     other.insert(a, NonClone(12));
@@ -96,6 +108,47 @@ fn id_arena_and_dense_map_non_clone_and_determinism() {
         .to_string()
         .contains("out of bounds")
     );
+}
+
+#[test]
+fn union_find_equality_is_partition_semantic_and_bitset_clear_is_sparse() {
+    // C1-03(1): `same_set` path halving must never break `a == b`.
+    let mut a = UnionFind::with_len(4);
+    a.union(0, 1);
+    a.union(2, 3);
+    a.union(0, 2);
+    let mut b = a.clone();
+    assert_eq!(a, b);
+    assert!(b.same_set(3, 0));
+    assert_eq!(a, b);
+
+    // C1-03(2): different union orders inducing identical partitions compare equal.
+    let mut uf1 = UnionFind::with_len(4);
+    uf1.union(0, 1);
+    uf1.union(1, 2);
+    let mut uf2 = UnionFind::with_len(4);
+    uf2.union(1, 2);
+    uf2.union(0, 1);
+    assert_eq!(uf1, uf2);
+
+    // Distinct partitions and distinct lengths compare unequal.
+    let mut uf3 = UnionFind::with_len(4);
+    uf3.union(0, 1);
+    uf3.union(2, 3);
+    assert_ne!(uf1, uf3);
+    assert_ne!(uf1, UnionFind::with_len(3));
+
+    // A1-32: `BitSet::clear` drops logical word length so repeated clears stay O(1).
+    let mut bs = BitSet::new();
+    bs.insert(10_000);
+    assert!(!bs.is_empty());
+    bs.clear();
+    assert!(bs.is_empty());
+    assert_eq!(bs.count_ones(), 0);
+    assert_eq!(bs, BitSet::new());
+    bs.insert(3);
+    assert!(bs.contains(3));
+    assert!(!bs.contains(10_000));
 }
 
 #[test]
@@ -166,6 +219,7 @@ fn bitset_word_parallel_ops_and_iteration() {
 fn union_find_deterministic_roots_and_classes() {
     let mut uf = UnionFind::new();
     assert!(uf.is_empty());
+    assert!(!format!("{uf:?}").is_empty());
     let x0 = uf.make_set().unwrap();
     let x1 = uf.make_set().unwrap();
     let x2 = uf.make_set().unwrap();

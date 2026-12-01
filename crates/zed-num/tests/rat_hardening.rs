@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use zed_num::{Int, NumError, Rat};
+use zed_num::{CanonF64, Int, NumError, Rat};
 
 #[test]
 fn rat_cmp_f64_subnormal_boundaries() {
@@ -83,6 +83,39 @@ fn rat_pow_checked_bounds_and_edge_cases() {
         base.pow_checked(&Int::from(-200), 64),
         Err(NumError::ExponentOverflow { max_bits: 64 })
     );
+    // `A1-08`: bit cap 0 rejects results requiring 1 bit (`1`, `-1`, `Rat(0)` with `den = 1`),
+    // while `Int(0).pow_checked(2, 0)` succeeds because `0.bit_len() == 0`.
+    assert_eq!(
+        Int::from(2).pow_checked(&Int::zero(), 0),
+        Err(NumError::ExponentOverflow { max_bits: 0 })
+    );
+    assert_eq!(
+        Int::one().pow_checked(&Int::from(5), 0),
+        Err(NumError::ExponentOverflow { max_bits: 0 })
+    );
+    assert_eq!(
+        Int::from(-1).pow_checked(&Int::from(5), 0),
+        Err(NumError::ExponentOverflow { max_bits: 0 })
+    );
+    assert_eq!(Int::zero().pow_checked(&Int::from(2), 0), Ok(Int::zero()));
+    assert_eq!(
+        Rat::zero().pow_checked(&Int::from(2), 0),
+        Err(NumError::ExponentOverflow { max_bits: 0 })
+    );
+    assert_eq!(
+        Rat::one().pow_checked(&Int::zero(), 0),
+        Err(NumError::ExponentOverflow { max_bits: 0 })
+    );
+    assert_eq!(
+        Int::from(2).pow_checked(&Int::from(1u128 << 32), 1u64 << 32),
+        Err(NumError::ExponentOverflow {
+            max_bits: 1u64 << 32
+        })
+    );
+    assert_eq!(
+        Int::from(2).pow_checked(&Int::from(1u128 << 80), 1024),
+        Err(NumError::ExponentOverflow { max_bits: 1024 })
+    );
 }
 
 #[test]
@@ -96,23 +129,46 @@ fn rat_cmp_bit_length_precheck_and_int_sub_mixed() {
     assert_eq!(big_hi.neg().cmp(&big_lo.neg()), Ordering::Less);
     assert_eq!(big_lo.neg().cmp(&big_hi.neg()), Ordering::Greater);
 
-    // Adjacent bit-length boundary (|L - R| == 1) where cross-multiplication is required:
-    // L = bl(2^120) + bl(2^121) = 121 + 122 = 243; R = bl(3*2^119) + bl(3*2^119) = 121 + 121 = 242,
-    // yet 2^120 * 2^121 = 8 * 2^238 < 9 * 2^238 = (3*2^119)^2!
-    let a = Rat::new(
-        Int::from(2).pow(120),
-        Int::from(3).mul(&Int::from(2).pow(119)),
-    )
-    .unwrap();
-    let b = Rat::new(
-        Int::from(3).mul(&Int::from(2).pow(119)),
-        Int::from(2).pow(121),
-    )
-    .unwrap();
+    // A1-28: genuinely irreducible wide rationals with |L - R| == 1 that MUST take the
+    // wide cross-product path (`t = 2^119`: `(2t+1)/(3t+1)` vs `(3t+1)/(4t+1)`,
+    // `(2t+1)(4t+1) - (3t+1)^2 = -t^2 < 0`).
+    let t = Int::from(2).pow(119);
+    let two_t1 = t.mul(&Int::from(2)).add(&Int::one());
+    let three_t1 = t.mul(&Int::from(3)).add(&Int::one());
+    let four_t1 = t.mul(&Int::from(4)).add(&Int::one());
+    let a = Rat::new(two_t1, three_t1.clone()).unwrap();
+    let b = Rat::new(three_t1, four_t1).unwrap();
+    assert!(a.num_ref().as_small().is_none() && a.den_ref().as_small().is_none());
+    assert!(b.num_ref().as_small().is_none() && b.den_ref().as_small().is_none());
+    let lhs_bits = a.num_ref().bit_len() + b.den_ref().bit_len();
+    let rhs_bits = b.num_ref().bit_len() + a.den_ref().bit_len();
+    assert_eq!(lhs_bits.abs_diff(rhs_bits), 1);
     assert_eq!(a.cmp(&b), Ordering::Less);
     assert_eq!(b.cmp(&a), Ordering::Greater);
     assert_eq!(a.neg().cmp(&b.neg()), Ordering::Greater);
     assert_eq!(b.neg().cmp(&a.neg()), Ordering::Less);
+
+    // A1-31: wide `Rat::mul` identity fast paths & borrow-without-clone coprime ops.
+    assert_eq!(a.mul(&Rat::one()), a);
+    assert_eq!(Rat::one().mul(&a), a);
+    assert_eq!(a.add(&a.neg()), Rat::zero());
+    let coprime_p = Rat::new(Int::from(2).pow(100).add(&Int::one()), Int::from(3)).unwrap();
+    let coprime_q = Rat::new(Int::from(2).pow(100).add(&Int::from(3)), Int::from(5)).unwrap();
+    let sum_pq = coprime_p.add(&coprime_q);
+    assert_eq!(sum_pq.den_ref(), &Int::from(15));
+    let cancel_a = Rat::new(Int::from(5), Int::from(3)).unwrap();
+    let cancel_b = Rat::new(Int::from(-5), Int::from(3)).unwrap();
+    assert_eq!(cancel_a.add(&cancel_b), Rat::zero());
+    let coprime_cancel = Rat::new(Int::from(1), Int::from(2)).unwrap();
+    assert_eq!(
+        coprime_cancel.add(&Rat::new(Int::from(-1), Int::from(2)).unwrap()),
+        Rat::zero()
+    );
+    // Coprime-denominator sum cancelling to 0 (`a/1 + (-a)/1` with `gcd(1, 1) == 1`).
+    assert_eq!(
+        Rat::from_int(Int::from(7)).add(&Rat::from_int(Int::from(-7))),
+        Rat::zero()
+    );
 
     // S1-24: mixed (Small, Big) subtraction without temporary BigInt::from(*a).
     let big_pos = Int::from(2).pow(100);
@@ -158,4 +214,54 @@ fn rat_sort_slice_wide_small_and_big_paths() {
     expected.sort();
     Rat::sort_slice(&mut vals);
     assert_eq!(vals, expected);
+}
+
+#[test]
+fn sort_slice_rule4_crossover_differential_parity_126_to_130() {
+    // `C1-13`: straddle exact `len < 128` crossover (`126..=130`) for both `CanonF64::sort_slice`
+    // and `Rat::sort_slice` (pure <= 2^53 AND mixed > 2^53 slices).
+    for len in 126..=130usize {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (len as u64);
+        let mut floats = Vec::with_capacity(len);
+        let mut small_rats = Vec::with_capacity(len);
+        let mut mixed_rats = Vec::with_capacity(len);
+        for i in 0..len {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let f = match i % 11 {
+                0 => f64::NAN,
+                1 => -0.0,
+                2 => 0.0,
+                3 => f64::INFINITY,
+                4 => f64::NEG_INFINITY,
+                _ => f64::from_bits(seed),
+            };
+            floats.push(CanonF64::new(f));
+
+            let n = ((seed >> 34) as i64) - (1i64 << 29);
+            let d = ((seed & 0xff) as i64) + 1;
+            small_rats.push(Rat::new(Int::from(n), Int::from(d)).unwrap());
+
+            let wide_n = if i == len - 1 {
+                Int::from(1i64 << 55).add(&Int::from(i as i64))
+            } else {
+                Int::from(n)
+            };
+            mixed_rats.push(Rat::new(wide_n, Int::from(d)).unwrap());
+        }
+
+        let mut f_exp = floats.clone();
+        f_exp.sort();
+        CanonF64::sort_slice(&mut floats);
+        assert_eq!(floats, f_exp);
+
+        let mut s_exp = small_rats.clone();
+        s_exp.sort();
+        Rat::sort_slice(&mut small_rats);
+        assert_eq!(small_rats, s_exp);
+
+        let mut m_exp = mixed_rats.clone();
+        m_exp.sort();
+        Rat::sort_slice(&mut mixed_rats);
+        assert_eq!(mixed_rats, m_exp);
+    }
 }

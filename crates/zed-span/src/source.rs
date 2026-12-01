@@ -1,6 +1,6 @@
 //! Immutable source file storage and arena-indexed [`SourceMap`].
 
-use crate::line_index::{LineIndex, ceil_char_boundary, floor_char_boundary};
+use crate::line_index::{LineIndex, ceil_char_boundary, floor_char_boundary, is_valid_source_len};
 use crate::{BytePos, FileId, LineCol, Span, SpanError};
 
 /// Single immutable source file owned by a [`SourceMap`].
@@ -143,7 +143,7 @@ impl SourceMap {
     }
 
     fn push_checked(&mut self, name: String, text: String) -> Result<FileId, SpanError> {
-        if u32::try_from(text.len()).is_err() {
+        if !is_valid_source_len(text.len()) {
             return Err(SpanError::FileTooLarge {
                 name,
                 len: text.len(),

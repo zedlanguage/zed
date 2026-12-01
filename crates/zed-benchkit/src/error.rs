@@ -102,7 +102,7 @@ pub enum BenchError {
         /// Maximum expected ratio.
         max_ratio: f64,
     },
-    /// 3-point `(n, 8n, 64n)` check detected accelerating superlinear growth (`S1-04`).
+    /// 3-point `(n, 8n, 64n)` check detected accelerating superlinear work growth (`S1-04`).
     #[error(
         "benchmark `{name}` accelerated superlinearly: {first_ratio:.2}x -> {second_ratio:.2}x (accel {acceleration:.2}x > {max_acceleration:.2}x)"
     )]
@@ -113,7 +113,23 @@ pub enum BenchError {
         first_ratio: f64,
         /// Second step ratio (`64n / 8n`).
         second_ratio: f64,
-        /// Ratio `second_ratio / first_ratio`.
+        /// Ratio `second_ratio / first_ratio.max(FACTOR)`.
+        acceleration: f64,
+        /// Maximum allowed acceleration `1.0 + tolerance`.
+        max_acceleration: f64,
+    },
+    /// 3-point `(n, 8n, 64n)` check detected accelerating superlinear heap-byte growth (`A1-22`/`C1-10`).
+    #[error(
+        "benchmark `{name}` heap bytes accelerated superlinearly: {first_ratio:.2}x -> {second_ratio:.2}x (accel {acceleration:.2}x > {max_acceleration:.2}x)"
+    )]
+    SuperlinearBytesAcceleration {
+        /// Benchmark name.
+        name: String,
+        /// First step byte ratio (`8n / n`).
+        first_ratio: f64,
+        /// Second step byte ratio (`64n / 8n`).
+        second_ratio: f64,
+        /// Ratio `second_ratio / first_ratio.max(FACTOR)`.
         acceleration: f64,
         /// Maximum allowed acceleration `1.0 + tolerance`.
         max_acceleration: f64,

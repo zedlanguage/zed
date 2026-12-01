@@ -7,11 +7,47 @@
 use std::fmt::Write as _;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, WorkExpectation,
+    check_scaling,
+};
 use zed_span::{BytePos, LineIndex, SourceMap, Span};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
+
+fn assert_span_scaling(report: &ScalingReport, expect_bytes: bool) {
+    println!(
+        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
+        report.name, report.metric, report.work_ratio, report.bytes_ratio
+    );
+    assert!(
+        !report.above_preferred && report.work_ratio <= PREFERRED_RATIO,
+        "{} exceeded 9.0x preferred target: {report:?}",
+        report.name
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work did not scale linearly: {report:?}",
+        report.name
+    );
+    if expect_bytes {
+        assert!(
+            report.assert_bytes(BytesExpectation::MustAllocate).is_ok()
+                && report.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO),
+            "{} bytes exceeded preferred target: {report:?}",
+            report.name
+        );
+    } else {
+        assert!(
+            report.assert_bytes(BytesExpectation::ExpectZero).is_ok(),
+            "{} unexpectedly allocated heap bytes: {report:?}",
+            report.name
+        );
+    }
+}
 
 fn make_ascii_source(lines: usize) -> String {
     let mut out = String::with_capacity(lines * 28);
@@ -43,19 +79,7 @@ fn zed_span_scaling_suite() {
         },
     )
     .expect("line_index_build_ascii must scale within < 10.5x");
-    println!(
-        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
-        build_ascii.name, build_ascii.metric, build_ascii.work_ratio, build_ascii.bytes_ratio
-    );
-    assert!(
-        !build_ascii.above_preferred && build_ascii.work_ratio <= PREFERRED_RATIO,
-        "build_ascii exceeded 9.0x preferred target: {build_ascii:?}"
-    );
-    assert!(
-        build_ascii
-            .bytes_ratio
-            .is_some_and(|r| r <= PREFERRED_RATIO)
-    );
+    assert_span_scaling(&build_ascii, true);
 
     // 2. LineIndex::new build on multi-byte UTF-8 source (O(n) time and bytes).
     let build_utf8 = check_scaling("line_index_build_utf8", 4_096, 3, make_utf8_source, |src| {
@@ -63,15 +87,7 @@ fn zed_span_scaling_suite() {
         black_box(idx.line_count());
     })
     .expect("line_index_build_utf8 must scale within < 10.5x");
-    println!(
-        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
-        build_utf8.name, build_utf8.metric, build_utf8.work_ratio, build_utf8.bytes_ratio
-    );
-    assert!(
-        !build_utf8.above_preferred && build_utf8.work_ratio <= PREFERRED_RATIO,
-        "build_utf8 exceeded 9.0x preferred target: {build_utf8:?}"
-    );
-    assert!(build_utf8.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO));
+    assert_span_scaling(&build_utf8, true);
 
     // 3. Batch O(1) line_col lookups on ASCII source (0 bytes allocated).
     let lookup_ascii = check_scaling(
@@ -99,15 +115,7 @@ fn zed_span_scaling_suite() {
         },
     )
     .expect("line_index_lookup_ascii must scale within < 10.5x");
-    println!(
-        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
-        lookup_ascii.name, lookup_ascii.metric, lookup_ascii.work_ratio, lookup_ascii.bytes_ratio
-    );
-    assert!(
-        !lookup_ascii.above_preferred && lookup_ascii.work_ratio <= PREFERRED_RATIO,
-        "lookup_ascii exceeded 9.0x preferred target: {lookup_ascii:?}"
-    );
-    assert_eq!(lookup_ascii.bytes_ratio, None);
+    assert_span_scaling(&lookup_ascii, false);
 
     // 4. Batch O(1) line_col lookups on UTF-8 source (0 bytes allocated).
     let lookup_utf8 = check_scaling(
@@ -135,15 +143,7 @@ fn zed_span_scaling_suite() {
         },
     )
     .expect("line_index_lookup_utf8 must scale within < 10.5x");
-    println!(
-        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
-        lookup_utf8.name, lookup_utf8.metric, lookup_utf8.work_ratio, lookup_utf8.bytes_ratio
-    );
-    assert!(
-        !lookup_utf8.above_preferred && lookup_utf8.work_ratio <= PREFERRED_RATIO,
-        "lookup_utf8 exceeded 9.0x preferred target: {lookup_utf8:?}"
-    );
-    assert_eq!(lookup_utf8.bytes_ratio, None);
+    assert_span_scaling(&lookup_utf8, false);
 
     // 5. SourceMap batch ingest + O(1) slice/line_text lookup (O(n) time and bytes).
     let sm_report = check_scaling(
@@ -168,13 +168,5 @@ fn zed_span_scaling_suite() {
         },
     )
     .expect("source_map_ingest_and_slice must scale within < 10.5x");
-    println!(
-        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
-        sm_report.name, sm_report.metric, sm_report.work_ratio, sm_report.bytes_ratio
-    );
-    assert!(
-        !sm_report.above_preferred && sm_report.work_ratio <= PREFERRED_RATIO,
-        "source_map_ingest_and_slice exceeded 9.0x preferred target: {sm_report:?}"
-    );
-    assert!(sm_report.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO));
+    assert_span_scaling(&sm_report, true);
 }

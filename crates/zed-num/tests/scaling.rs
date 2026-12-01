@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, WorkExpectation,
+    check_scaling_allocating, check_scaling_fresh,
 };
 use zed_num::{CanonF64, DEFAULT_CRT_MAX_BITS, Int, Rat, crt_many, egcd, gcd};
 
@@ -78,6 +79,14 @@ fn assert_scaling(report: &ScalingReport) {
         report.name,
         report.work_ratio,
         PREFERRED_RATIO
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x fell below linear min 4.0x",
+        report.name,
+        report.work_ratio
     );
     assert!(
         report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
@@ -242,24 +251,38 @@ fn zed_num_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&arith_report);
 
-    // 5. Growing congruence-list length CRT (`k = 64 -> 512`) over bounded-bit-width
-    //    `lcm` divisors (the real `zed-domains` congruence-intersection workload, verifying
-    //    O(k) balanced-tree merge across both work and heap bytes).
+    // 5. Growing congruence-list length CRT (`k = 256 -> 2048`) over `k` distinct
+    //    bounded-bit-width `lcm` divisors (the real `zed-domains` congruence-intersection
+    //    workload, verifying O(k log k) canonicalization + O(k) balanced-tree merge
+    //    across both work and heap bytes).
     let crt_grow_report = check_scaling_allocating(
         "crt_many_growing_moduli",
-        64,
+        256,
         3,
         |k| {
-            // 16 distinct primes whose combined product fits cleanly within ~90 bits
-            // (well under `DEFAULT_CRT_MAX_BITS`), combined into diverse coprime and
-            // overlapping composite moduli across `k` congruences.
-            let base_primes = first_primes_from(3, 16);
+            // 17 distinct primes (`3..=61`) whose combined product is ~76 bits (well under
+            // `DEFAULT_CRT_MAX_BITS`). Their `C(17, 4) = 2380` distinct 4-prime products
+            // each fit in inline `i64` (`<= 8_965_109`), keeping all `k` congruences
+            // distinct after canonical deduplication and exercising the full balanced tree.
+            let base_primes = first_primes_from(3, 17);
+            let mut mods = Vec::with_capacity(2_380);
+            for a in 0..base_primes.len() {
+                for b in (a + 1)..base_primes.len() {
+                    for c in (b + 1)..base_primes.len() {
+                        for d in (c + 1)..base_primes.len() {
+                            mods.push(
+                                base_primes[a] * base_primes[b] * base_primes[c] * base_primes[d],
+                            );
+                        }
+                    }
+                }
+            }
             let target = 42_424_242_123u64;
+            // Coprime stride (`gcd(521, 2380) == 1`) ensures both `k = 256` and `k = 2048`
+            // are strictly distinct and reach the exact same 76-bit combined `lcm`.
             (0..k)
                 .map(|i| {
-                    let p1 = base_primes[i % base_primes.len()];
-                    let p2 = base_primes[(i * 7 + 3) % base_primes.len()];
-                    let m = if p1 == p2 { p1 } else { p1 * p2 };
+                    let m = mods[(i * 521) % mods.len()];
                     (Int::from(target % m), Int::from(m))
                 })
                 .collect::<Vec<_>>()
@@ -276,9 +299,8 @@ fn zed_num_o_n_log_n_scaling_suite() {
     assert_scaling(&crt_grow_report);
 
     // 6. Wide (> 2^53) and 96-bit Rat sorting with deliberate equal-key tie runs
-    //    (exercises `trunc_f32_total_key`, `scaled_ratio_top25`, and exact `Rat::cmp`
-    //    tie-bucket refinement across both `BigInt` and wide `i64` paths, S1-15).
-    let rat_wide_report = check_scaling_allocating(
+    //    using `check_scaling_fresh` (zero in-window `to_vec()` dilution, `A1-23`/`C1-11`).
+    let rat_wide_report = check_scaling_fresh(
         "rat_wide_sort_and_ties",
         1_024,
         3,
@@ -306,8 +328,7 @@ fn zed_num_o_n_log_n_scaling_suite() {
             }
             vals
         },
-        |input| {
-            let mut rats = input.to_vec();
+        |mut rats| {
             Rat::sort_slice(&mut rats);
             rats
         },

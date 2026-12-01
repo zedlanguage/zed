@@ -17,11 +17,11 @@ pub struct FixPlanEntry {
     pub diag_index: usize,
     /// Diagnostic rule code owning this repair.
     pub code: DiagCode,
-    /// Diagnostic headline for human/agent orientation.
-    pub headline: String,
+    /// Index into [`DiagnosticFixPlan`]'s deduplicated per-diagnostic headline table (`A1-20`).
+    pub headline_index: usize,
     /// Zero-based index into the diagnostic's `repairs` list.
     pub repair_index: usize,
-    /// Verified repair option (strictly `repair.safety <= plan.max_safety`).
+    /// Verified repair option (strictly `repair.safety <= plan.max_safety` and non-empty edits).
     pub repair: RepairOption,
 }
 
@@ -33,6 +33,8 @@ pub struct DiagnosticFixPlan {
     pub max_safety: RepairSafety,
     /// Deterministic ordered list of eligible verified repairs.
     pub entries: Vec<FixPlanEntry>,
+    /// Deduplicated per-diagnostic headlines indexed by `FixPlanEntry::headline_index` (`A1-20`).
+    headlines: Vec<String>,
     /// Count of verified repairs excluded because `repair.safety > max_safety`.
     pub skipped_repairs: usize,
     /// Count of input diagnostics that had zero machine-applicable repairs.
@@ -41,24 +43,37 @@ pub struct DiagnosticFixPlan {
 
 impl DiagnosticFixPlan {
     /// Projects a deterministic, non-applying repair plan from `diags`,
-    /// admitting only repairs with `repair.safety <= max_safety`.
+    /// admitting only machine-applicable repairs (`!repair.edits.is_empty()`, `A1-19`)
+    /// with `repair.safety <= max_safety`.
     #[must_use]
     pub fn from_diagnostics(diags: &[DiagDoc], max_safety: RepairSafety) -> Self {
         let mut entries = Vec::new();
+        let mut headlines = Vec::new();
         let mut skipped_repairs = 0usize;
         let mut diagnostics_without_repairs = 0usize;
 
         for (diag_index, diag) in diags.iter().enumerate() {
-            if diag.repairs.is_empty() {
-                diagnostics_without_repairs += 1;
-                continue;
-            }
+            let mut has_applicable = false;
+            let mut diag_headline_idx: Option<usize> = None;
             for (repair_index, repair) in diag.repairs.iter().enumerate() {
+                if !repair.is_machine_applicable() {
+                    continue;
+                }
+                has_applicable = true;
                 if repair.safety <= max_safety {
+                    let headline_index = match diag_headline_idx {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = headlines.len();
+                            headlines.push(diag.headline.clone());
+                            diag_headline_idx = Some(idx);
+                            idx
+                        }
+                    };
                     entries.push(FixPlanEntry {
                         diag_index,
                         code: diag.code,
-                        headline: diag.headline.clone(),
+                        headline_index,
                         repair_index,
                         repair: repair.clone(),
                     });
@@ -66,11 +81,15 @@ impl DiagnosticFixPlan {
                     skipped_repairs += 1;
                 }
             }
+            if !has_applicable {
+                diagnostics_without_repairs += 1;
+            }
         }
 
         Self {
             max_safety,
             entries,
+            headlines,
             skipped_repairs,
             diagnostics_without_repairs,
         }
@@ -80,6 +99,14 @@ impl DiagnosticFixPlan {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns the owning diagnostic's deduplicated headline for `entry` (`A1-20`).
+    #[must_use]
+    pub fn entry_headline(&self, entry: &FixPlanEntry) -> &str {
+        self.headlines
+            .get(entry.headline_index)
+            .map_or("", String::as_str)
     }
 
     /// Renders a concise plain-text fix plan for CLI users and agents.
@@ -138,7 +165,7 @@ impl DiagnosticFixPlan {
             let _ = write!(out, "{{\"diag_index\":{},\"code\":", item.diag_index);
             write_json_str(&mut out, item.code.as_str());
             out.push_str(",\"headline\":");
-            write_json_str(&mut out, &item.headline);
+            write_json_str(&mut out, self.entry_headline(item));
             let _ = write!(out, ",\"repair_index\":{},\"repair\":", item.repair_index);
             write_repair_json(&mut out, &item.repair, sources);
             out.push('}');

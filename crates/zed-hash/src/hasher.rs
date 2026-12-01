@@ -28,6 +28,10 @@ const KIND_DIGEST: u8 = 0x0b;
 const KIND_SLICE: u8 = 0x0c;
 const KIND_OPTION: u8 = 0x0d;
 const KIND_VARIANT: u8 = 0x0e;
+/// Unambiguous closing sentinel for callback-framed payloads (`slice` elements,
+/// `Option::Some`, and enum variants). No primitive write can emit `0x0f` at a
+/// token boundary, making every sequence of structured writes LL(1)-injective.
+const KIND_END: u8 = 0x0f;
 
 /// Domain-separated, length-framed BLAKE3-256 hasher.
 #[derive(Clone, Debug)]
@@ -149,16 +153,20 @@ impl Hasher {
         self.write_digest(*addr);
     }
 
-    /// Writes a length-framed slice, encoding each item in slice order.
+    /// Writes a length-framed slice, encoding each item in slice order with an
+    /// explicit closing frame marker per item so nested multi-write callbacks
+    /// (`[[1], [2, 3]]` vs `[[1, 2], [3]]`) can never collide.
     pub fn write_slice<T>(&mut self, items: &[T], mut encode: impl FnMut(&mut Self, &T)) {
         self.inner.update(&[KIND_SLICE]);
         self.write_len(items.len());
         for item in items {
             encode(self, item);
+            self.inner.update(&[KIND_END]);
         }
     }
 
-    /// Writes a tagged optional value (`0` for `None`, `1` followed by the encoded value for `Some`).
+    /// Writes a tagged optional value (`0` for `None`, `1` followed by the
+    /// encoded payload and closing frame marker for `Some`).
     pub fn write_option<T>(&mut self, item: Option<&T>, encode: impl FnOnce(&mut Self, &T)) {
         match item {
             None => {
@@ -167,17 +175,20 @@ impl Hasher {
             Some(value) => {
                 self.inner.update(&[KIND_OPTION, 1]);
                 encode(self, value);
+                self.inner.update(&[KIND_END]);
             }
         }
     }
 
-    /// Writes an enum variant tag paired with its structured payload encoder.
+    /// Writes an enum variant tag paired with its structured payload encoder
+    /// and a closing frame marker.
     ///
-    /// Pairing the discriminant and payload callback prevents variants from
-    /// collapsing to discriminant-only hashes.
+    /// Pairing the discriminant and framed payload callback prevents both
+    /// discriminant-only collisions and cross-boundary payload shifts.
     pub fn write_variant(&mut self, tag: u8, encode_payload: impl FnOnce(&mut Self)) {
         self.inner.update(&[KIND_VARIANT, tag]);
         encode_payload(self);
+        self.inner.update(&[KIND_END]);
     }
 
     /// Computes the current [`Digest`] without consuming the hasher.
@@ -283,6 +294,42 @@ mod tests {
         assert_ne!(d1, d2);
         assert_ne!(d1, d3);
         assert_ne!(d2, d3);
+
+        // A1-02: moving a write across slice-element, option, or variant callback
+        // boundaries must always yield distinct digests.
+        let mut nested_a = Hasher::new(Domain::Ast);
+        nested_a.write_slice(&[&[1u8][..], &[2, 3][..]], |h, group| {
+            for &b in *group {
+                h.write_u8(b);
+            }
+        });
+        let mut nested_b = Hasher::new(Domain::Ast);
+        nested_b.write_slice(&[&[1u8, 2][..], &[3][..]], |h, group| {
+            for &b in *group {
+                h.write_u8(b);
+            }
+        });
+        assert_ne!(nested_a.finish(), nested_b.finish());
+
+        let mut opt_a = Hasher::new(Domain::Ast);
+        opt_a.write_option(Some(&()), |h, ()| h.write_u8(1));
+        opt_a.write_u8(2);
+        let mut opt_b = Hasher::new(Domain::Ast);
+        opt_b.write_option(Some(&()), |h, ()| {
+            h.write_u8(1);
+            h.write_u8(2);
+        });
+        assert_ne!(opt_a.finish(), opt_b.finish());
+
+        let mut var_a = Hasher::new(Domain::Ast);
+        var_a.write_variant(7, |h| h.write_u8(1));
+        var_a.write_u8(2);
+        let mut var_b = Hasher::new(Domain::Ast);
+        var_b.write_variant(7, |h| {
+            h.write_u8(1);
+            h.write_u8(2);
+        });
+        assert_ne!(var_a.finish(), var_b.finish());
     }
 
     #[test]

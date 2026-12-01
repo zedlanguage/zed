@@ -8,6 +8,7 @@ use crate::diag_catalog_part2::RULES_PART2;
 use crate::model::Severity;
 use crate::render_json::write_json_str;
 use crate::repair::RepairSafety;
+use crate::sanitize::push_sanitized_inline;
 
 const TOTAL_RULES: usize = RULES_PART1.len() + RULES_PART2.len();
 
@@ -58,8 +59,12 @@ impl RuleExplain {
         let _ = writeln!(out, "spec: {}", self.spec_ref);
         let _ = writeln!(out, "typical-repair-safety: {}", self.typical_safety);
         let _ = writeln!(out, "summary: {}", self.summary);
-        let _ = writeln!(out, "bad:  {}", self.bad_example);
-        let _ = writeln!(out, "good: {}", self.good_example);
+        out.push_str("bad:  ");
+        push_sanitized_inline(&mut out, self.bad_example);
+        out.push('\n');
+        out.push_str("good: ");
+        push_sanitized_inline(&mut out, self.good_example);
+        out.push('\n');
         out
     }
 

@@ -286,6 +286,82 @@ fn arith_crt_coprime_non_coprime_and_overflow_refusal() {
         ),
         Err(NumError::NonPositiveModulus)
     );
+
+    // A1-09 / C1-08: empty system respects `max_bits == 0`, and `crt_many` is 100%
+    // permutation-invariant when inconsistency competes with pairwise modulus overflow.
+    assert_eq!(
+        crt_many(&[], 0),
+        Err(NumError::ModulusOverflow { max_bits: 0 })
+    );
+    let competing_3 = [
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(2)),
+        (Int::zero(), Int::from(5)),
+        (Int::zero(), Int::from(7)),
+    ];
+    for i in 0..4 {
+        for j in 0..4 {
+            if j == i {
+                continue;
+            }
+            for k in 0..4 {
+                if k == i || k == j {
+                    continue;
+                }
+                let l = 6 - i - j - k;
+                let perm = [
+                    competing_3[i].clone(),
+                    competing_3[j].clone(),
+                    competing_3[k].clone(),
+                    competing_3[l].clone(),
+                ];
+                assert_eq!(crt_many(&perm, 3), Ok(None));
+            }
+        }
+    }
+    let competing_4 = [
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(2)),
+        (Int::zero(), Int::from(9)),
+    ];
+    for p in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let perm = [
+            competing_4[p[0]].clone(),
+            competing_4[p[1]].clone(),
+            competing_4[p[2]].clone(),
+        ];
+        assert_eq!(crt_many(&perm, 4), Ok(None));
+    }
+    // Non-equal-modulus conflict (`2` vs `4`) competing with `lcm(5, 7) = 35` overflow at max_bits = 3.
+    let diff_mod_a = [
+        (Int::zero(), Int::from(5)),
+        (Int::zero(), Int::from(7)),
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(4)),
+    ];
+    let diff_mod_b = [
+        (Int::zero(), Int::from(2)),
+        (Int::one(), Int::from(4)),
+        (Int::zero(), Int::from(5)),
+        (Int::zero(), Int::from(7)),
+    ];
+    assert_eq!(crt_many(&diff_mod_a, 3), Ok(None));
+    assert_eq!(crt_many(&diff_mod_b, 3), Ok(None));
+    // Duplicate consistent congruences collapse cleanly to single element.
+    assert_eq!(
+        crt_many(
+            &[(Int::from(7), Int::from(5)), (Int::from(2), Int::from(5))],
+            8
+        ),
+        Ok(Some((Int::from(2), Int::from(5))))
+    );
 }
 
 #[test]

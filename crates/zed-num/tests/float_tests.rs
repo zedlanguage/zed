@@ -129,33 +129,30 @@ fn canon_f64_and_f32_total_order_classification_and_stepping() {
 
 #[test]
 fn float_pow_int_large_exponents_and_edge_cases() {
-    // Exponents between 2^53 and 2^63 near base 1.0 must evaluate accurately, not clamp.
+    // Exponents between 2^53 and 2^63 near base 1.0 verified within <= 1 ulp against
+    // independently computed 120-digit nearest IEEE 754 binary64 references (`A1-25`).
     let near_up = 1.0_f64.next_up(); // 1 + 2^-52
     let p53 = float_pow_int(near_up, &Int::from(1i64 << 53));
-    let expected_53 = (2.0_f64).exp();
-    assert!((p53 - expected_53).abs() <= 4.0 * f64::EPSILON * expected_53);
+    assert!(p53.to_bits().abs_diff(0x401d_8e64_b8d4_ddac) <= 1);
 
     let p54 = float_pow_int(near_up, &Int::from(1i64 << 54));
-    let expected_54 = (4.0_f64).exp(); // ~54.598150033144236
-    assert!((p54 - expected_54).abs() <= 4.0 * f64::EPSILON * expected_54);
+    assert!(p54.to_bits().abs_diff(0x404b_4c90_2e27_3a55) <= 1);
 
-    // Still finite at 2^61 (~2.2797e222).
+    // Still finite at 2^61 (~2.2844135865396268e+222).
     let p61 = float_pow_int(near_up, &Int::from(1i64 << 61));
     assert!(p61.is_finite());
-    let expected_61 = (512.0_f64).exp();
-    assert!((p61 - expected_61).abs() / expected_61 < 1e-12);
+    assert!(p61.to_bits().abs_diff(0x6e19_4765_04ba_839a) <= 1);
 
     // Overflows to +inf at 2^63.
     let exp_63 = Int::from(1u128 << 63);
     assert_eq!(float_pow_int(near_up, &exp_63), f64::INFINITY);
     assert_eq!(float_pow_int(near_up, &exp_63.neg()), 0.0);
 
-    // 1 - 2^-53 is finite at 2^62 (~e^-512 ≈ 4.38e-223) and 0.0 at 2^63!
+    // 1 - 2^-53 is finite at 2^62 (~4.377491037052927e-223) and 0.0 at 2^63!
     let near_down = 1.0_f64.next_down(); // 1 - 2^-53
     let d62 = float_pow_int(near_down, &Int::from(1i64 << 62));
     assert!(d62.is_finite() && d62 > 0.0);
-    let expected_d62 = (-512.0_f64).exp();
-    assert!((d62 - expected_d62).abs() / expected_d62 < 1e-12);
+    assert!(d62.to_bits().abs_diff(0x11c4_4109_edb2_088f) <= 1);
     assert_eq!(float_pow_int(near_down, &exp_63), 0.0);
     assert_eq!(float_pow_int(near_down, &exp_63.neg()), f64::INFINITY);
 

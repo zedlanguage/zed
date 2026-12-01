@@ -291,4 +291,11 @@ fn span_error_displays_clear_messages() {
     assert!(big.to_string().contains("huge.zed"));
     assert!(big.to_string().contains("5000000000"));
     assert!(SpanError::TooManyFiles.to_string().contains("files"));
+
+    // A1-12 / C1-12: `u32::MAX` is rejected so 1-based EOF column/line never saturate.
+    assert!(crate::line_index::is_valid_source_len(
+        (u32::MAX - 1) as usize
+    ));
+    assert!(!crate::line_index::is_valid_source_len(u32::MAX as usize));
+    assert_eq!(LineIndex::try_new("a\rb\r\nc").unwrap().line_count(), 3);
 }

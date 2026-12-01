@@ -224,6 +224,13 @@ impl RepairOption {
         self
     }
 
+    /// Returns `true` iff this repair option carries at least one machine-applicable
+    /// source text edit (`A1-19`, `design/04-07 §1`).
+    #[must_use]
+    pub fn is_machine_applicable(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
     /// Validates all edits against `source` (in `file`) and produces the patched
     /// source text in `O(n + e log e)` without mutating `source`.
     pub fn apply(&self, source: &str, file: FileId) -> Result<String, DiagError> {

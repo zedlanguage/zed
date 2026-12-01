@@ -8,7 +8,8 @@
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BenchError, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_hash::{DetHasher, Digest, Domain, FxHashMap, Hasher, SplitMix64};
 
@@ -42,10 +43,17 @@ fn assert_linear_scaling(report: &ScalingReport, expect_heap_allocs: bool) {
         report.name,
         report.work_ratio
     );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work did not scale linearly (possible DCE): {report:?}",
+        report.name
+    );
     if expect_heap_allocs {
         assert!(
-            report.bytes_ratio.is_some(),
-            "{} expected CountingAllocator to observe heap allocations",
+            report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+            "{} expected CountingAllocator to observe positive heap allocations at both sizes",
             report.name
         );
         if let Some(br) = report.bytes_ratio {
@@ -65,10 +73,10 @@ fn assert_linear_scaling(report: &ScalingReport, expect_heap_allocs: bool) {
             );
         }
     } else {
-        assert_eq!(
-            report.bytes_large, 0,
-            "{} unexpectedly allocated {} bytes on heap",
-            report.name, report.bytes_large
+        assert!(
+            report.assert_bytes(BytesExpectation::ExpectZero).is_ok(),
+            "{} unexpectedly allocated bytes on heap: {report:?}",
+            report.name
         );
     }
 }

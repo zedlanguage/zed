@@ -99,6 +99,8 @@ impl<V> SymMap<V> {
     }
 
     /// Returns a mutable reference to `id`'s value, inserting `f()` if absent.
+    ///
+    /// Unwind-safe: `self.len` is incremented only after `f()` returns normally.
     pub fn get_or_insert_with(&mut self, id: SymId, f: impl FnOnce() -> V) -> &mut V {
         let idx = id.index();
         if idx >= self.slots.len() {
@@ -106,8 +108,9 @@ impl<V> SymMap<V> {
         }
         let len = &mut self.len;
         self.slots[idx].get_or_insert_with(|| {
+            let value = f();
             *len += 1;
-            f()
+            value
         })
     }
 
@@ -145,15 +148,12 @@ impl<V: PartialEq> PartialEq for SymMap<V> {
         if self.len != other.len {
             return false;
         }
-        let max_len = self.slots.len().max(other.slots.len());
-        for i in 0..max_len {
-            let a = self.slots.get(i).and_then(Option::as_ref);
-            let b = other.slots.get(i).and_then(Option::as_ref);
-            if a != b {
-                return false;
-            }
-        }
-        true
+        // Proof: all `self.len` entries of the shorter slice lie in `0..min_len`.
+        // If `self.slots[..min_len] == other.slots[..min_len]`, both slices hold
+        // all `self.len` populated entries inside `0..min_len`, so any trailing
+        // `min_len..max_len` slice in the longer vector is guaranteed 100% `None`.
+        let min_len = self.slots.len().min(other.slots.len());
+        self.slots[..min_len] == other.slots[..min_len]
     }
 }
 
@@ -362,5 +362,43 @@ mod tests {
         other.insert(SymId(0), 1);
         other.clear();
         assert!(other.is_empty());
+    }
+
+    #[test]
+    fn get_or_insert_with_panic_preserves_len_and_slot() {
+        let mut map: SymMap<u32> = SymMap::new();
+        map.insert(SymId(1), 10);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = map.get_or_insert_with(SymId(5), || -> u32 {
+                std::panic::resume_unwind(Box::new("factory failure"));
+            });
+        }));
+        assert!(res.is_err());
+        assert_eq!(map.len(), 1);
+        assert!(!map.contains_key(SymId(5)));
+        assert_eq!(map.get(SymId(5)), None);
+        assert_eq!(map.iter().len(), 1);
+        assert_eq!(map.iter().collect::<Vec<_>>(), vec![(SymId(1), &10)]);
+
+        assert_eq!(*map.get_or_insert_with(SymId(5), || 50), 50);
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn eq_short_circuits_long_empty_tails() {
+        let mut sparse = SymMap::new();
+        sparse.insert(SymId(2), 20u32);
+        sparse.insert(SymId(50_000), 99);
+        sparse.remove(SymId(50_000));
+
+        let mut compact = SymMap::new();
+        compact.insert(SymId(2), 20u32);
+        assert_eq!(sparse, compact);
+        assert_eq!(compact, sparse);
+
+        let mut high = SymMap::new();
+        high.insert(SymId(50_000), 20u32);
+        assert_ne!(compact, high);
+        assert_ne!(high, compact);
     }
 }

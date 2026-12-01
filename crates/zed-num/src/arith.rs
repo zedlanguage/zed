@@ -140,11 +140,16 @@ pub fn crt(
 /// inline `i64` arithmetic before promoting to wide `BigInt` and refusing
 /// cleanly if any modulus is non-positive or exceeds `max_bits`.
 ///
-/// Validates all input moduli upfront in `O(k)` so error reporting is
-/// order-independent even when an earlier prefix is inconsistent.
-/// An empty slice represents the unconstrained congruence `x ≡ 0 (mod 1)`.
+/// Validates all input moduli upfront in `O(k)` and canonicalizes by
+/// `(m, r_norm)` in `O(k log k)` so error reporting, inconsistency (`Ok(None)`),
+/// and overflow refusal (`Err(ModulusOverflow)`) are 100% permutation-invariant
+/// (`A1-09`/`C1-08`). An empty slice represents `x ≡ 0 (mod 1)` and checks
+/// `1.bit_len() <= max_bits`.
 pub fn crt_many(congruences: &[(Int, Int)], max_bits: u64) -> Result<Option<(Int, Int)>, NumError> {
     if congruences.is_empty() {
+        if max_bits == 0 {
+            return Err(NumError::ModulusOverflow { max_bits });
+        }
         return Ok(Some((Int::zero(), Int::one())));
     }
     let mut overflow = false;
@@ -159,38 +164,41 @@ pub fn crt_many(congruences: &[(Int, Int)], max_bits: u64) -> Result<Option<(Int
     if overflow {
         return Err(NumError::ModulusOverflow { max_bits });
     }
-    if congruences.len() == 1 {
-        let (r, m) = &congruences[0];
-        return Ok(Some((r.mod_floor_nonzero(m), m.clone())));
-    }
-
-    let mut layer = Vec::with_capacity(congruences.len().div_ceil(2));
-    let (pairs, rem) = congruences.as_chunks::<2>();
-    for [(r1, m1), (r2, m2)] in pairs {
-        let Some(merged) = crt(r1, m1, r2, m2, max_bits)? else {
+    let mut layer: Vec<(Int, Int)> = congruences
+        .iter()
+        .map(|(r, m)| (r.mod_floor_nonzero(m), m.clone()))
+        .collect();
+    layer.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    layer.dedup();
+    for pair in layer.windows(2) {
+        if pair[0].1 == pair[1].1 {
             return Ok(None);
-        };
-        layer.push(merged);
+        }
     }
-    if let [(r, m)] = rem {
-        layer.push((r.mod_floor_nonzero(m), m.clone()));
+    if layer.len() == 1 {
+        return Ok(layer.pop());
     }
 
     let mut next = Vec::with_capacity(layer.len().div_ceil(2));
     while layer.len() > 1 {
         next.clear();
+        let mut saw_overflow = false;
         {
             let mut iter = layer.drain(..);
             while let Some((r1, m1)) = iter.next() {
                 if let Some((r2, m2)) = iter.next() {
-                    let Some(merged) = crt(&r1, &m1, &r2, &m2, max_bits)? else {
-                        return Ok(None);
-                    };
-                    next.push(merged);
+                    match crt(&r1, &m1, &r2, &m2, max_bits) {
+                        Ok(Some(merged)) => next.push(merged),
+                        Ok(None) => return Ok(None),
+                        Err(_) => saw_overflow = true,
+                    }
                 } else {
                     next.push((r1, m1));
                 }
             }
+        }
+        if saw_overflow {
+            return Err(NumError::ModulusOverflow { max_bits });
         }
         std::mem::swap(&mut layer, &mut next);
     }

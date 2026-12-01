@@ -8,9 +8,10 @@
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BenchError, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, check_scaling,
 };
-use zed_intern::{SpellingIndex, StringInterner, SymId, SymMap, SymSet};
+use zed_intern::{SpellingIndex, SpellingScope, StringInterner, SymId, SymMap, SymSet};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -61,10 +62,17 @@ fn assert_linear_scaling(report: &ScalingReport, expect_heap_allocs: bool) {
         report.name,
         report.work_ratio
     );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work did not scale linearly (possible DCE): {report:?}",
+        report.name
+    );
     if expect_heap_allocs {
         assert!(
-            report.bytes_ratio.is_some(),
-            "{} expected CountingAllocator to observe heap allocations",
+            report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+            "{} expected CountingAllocator to observe positive heap allocations: {report:?}",
             report.name
         );
         if let Some(br) = report.bytes_ratio {
@@ -84,10 +92,10 @@ fn assert_linear_scaling(report: &ScalingReport, expect_heap_allocs: bool) {
             );
         }
     } else {
-        assert_eq!(
-            report.bytes_large, 0,
-            "{} unexpectedly allocated {} bytes on heap",
-            report.name, report.bytes_large
+        assert!(
+            report.assert_bytes(BytesExpectation::ExpectZero).is_ok(),
+            "{} unexpectedly allocated bytes on heap: {report:?}",
+            report.name
         );
     }
 }
@@ -180,17 +188,19 @@ fn bench_spelling_query_by_n() -> Result<(), BenchError> {
             (interner, index, queries)
         },
         |(interner, index, queries)| {
-            let mut hits = Vec::with_capacity(queries.len());
+            let mut hits = 0usize;
             for q in queries {
                 if let Some(best) = index.nearest(interner, q) {
-                    hits.push(best.sym);
+                    hits += 1;
+                    black_box(best.sym);
                 }
             }
-            assert_eq!(hits.len(), queries.len());
+            assert_eq!(hits, queries.len());
             black_box(hits);
         },
     )?;
-    assert_linear_scaling(&report, true);
+    // C1-14: `nearest` uses zero-allocation `TopMatches::One` and inline `SeenSyms`.
+    assert_linear_scaling(&report, false);
     Ok(())
 }
 
@@ -237,36 +247,82 @@ fn bench_spelling_build_and_query_by_word_len() -> Result<(), BenchError> {
     Ok(())
 }
 
-fn bench_dense_sym_map_and_set() -> Result<(), BenchError> {
+fn bench_spelling_repeated_letter_lookup() -> Result<(), BenchError> {
+    // A1-04: indexing `a^(L-1)` and querying `a^L` must verify the candidate
+    // once (`O(L)`), never `Theta(L^2)`.
     let report = check_scaling(
-        "zed_intern_dense_map_and_set",
-        2_048,
+        "zed_intern_spelling_repeated_letter_l",
+        128,
         3,
-        |n| (0..n as u32).map(SymId).collect::<Vec<_>>(),
-        |ids| {
-            let mut set = SymSet::new();
-            let mut map = SymMap::new();
-            for &id in ids {
-                let _ = set.insert(id);
-                let _ = map.insert(id, id.raw().wrapping_mul(3));
+        |word_len| {
+            let mut interner = StringInterner::new();
+            let target = "a".repeat(word_len - 1);
+            let query = "a".repeat(word_len);
+            let sym = interner.intern(&target);
+            let mut index = SpellingIndex::new();
+            assert!(index.insert(&interner, sym));
+            (interner, index, query, sym)
+        },
+        |(interner, index, query, sym)| {
+            let mut acc = 0usize;
+            for _ in 0..64 {
+                let hit = index.nearest(interner, query);
+                assert_eq!(hit.map(|s| s.sym), Some(*sym));
+                acc = acc.wrapping_add(1);
             }
-            let mut acc = 0u64;
-            for id in set.iter() {
-                if let Some(&val) = map.get(id) {
-                    acc = acc.wrapping_add(u64::from(val));
-                }
-            }
-            black_box((set, map, acc));
+            black_box(acc);
         },
     )?;
+    // `word_len > 64` allocates linear `PrefixHash` heap vectors (`O(L)`).
     assert_linear_scaling(&report, true);
     Ok(())
 }
 
+fn bench_spelling_adversarial_edit_bucket() -> Result<(), BenchError> {
+    // C1-07: `n` shared-stem Unicode symbols collide in one `DelAt` bucket;
+    // `n` `nearest` queries must stay `O(n log n)` (`<= 9.0x`) with zero heap
+    // allocation instead of `Theta(n^2 log n)`.
+    let report = check_scaling(
+        "zed_intern_spelling_edit_bucket_queries",
+        512,
+        3,
+        |n| {
+            let mut interner = StringInterner::with_capacity(n, n * 8);
+            let mut index = SpellingIndex::with_capacity(n, n * 8);
+            for i in 0..n as u32 {
+                let ch = char::from_u32(0x0100 + i).unwrap_or('a');
+                let s = format!("item_{ch}");
+                let id = interner.intern(&s);
+                let _ = index.insert(&interner, id);
+            }
+            let queries: Vec<String> = (0..n as u32)
+                .map(|i| {
+                    let ch = char::from_u32(0x2000 + i).unwrap_or('z');
+                    format!("item_{ch}")
+                })
+                .collect();
+            (interner, index, queries)
+        },
+        |(interner, index, queries)| {
+            let mut acc = 0usize;
+            for q in queries {
+                let best = index.nearest(interner, q);
+                assert!(best.is_some());
+                if let Some(hit) = best {
+                    acc = acc.wrapping_add(hit.sym.index() + 1);
+                }
+            }
+            black_box(acc);
+        },
+    )?;
+    assert_linear_scaling(&report, false);
+    Ok(())
+}
+
 fn bench_spelling_adversarial_folded_bucket() -> Result<(), BenchError> {
-    // S1-16: `n` distinct case variants of a 16-letter identifier all collide in
-    // one folded bucket; `n` `nearest` queries against underscore-separated
-    // variants must stay `O(n log n)` (`<= 9.0x`), never `Theta(n^2)`.
+    // `n` distinct case variants of a 16-letter identifier all collide in one
+    // folded bucket; `n` `nearest` queries against underscore-separated variants
+    // must stay `O(n log n)` (`<= 9.0x`) with zero heap allocations.
     let report = check_scaling(
         "zed_intern_spelling_folded_bucket_queries",
         512,
@@ -320,6 +376,94 @@ fn bench_spelling_adversarial_folded_bucket() -> Result<(), BenchError> {
             black_box(hits);
         },
     )?;
+    assert_linear_scaling(&report, false);
+    Ok(())
+}
+
+fn bench_spelling_disjoint_scope_sweep() -> Result<(), BenchError> {
+    // A1-14: `k` invisible case variants in an exited scope + `k` unrelated
+    // visible names in an active scope; `k` folded queries must stay `O(k)`
+    // (`<= 9.0x`), never `Theta(k^2)`.
+    let report = check_scaling(
+        "zed_intern_spelling_disjoint_scope_sweep",
+        512,
+        3,
+        |k| {
+            let mut interner = StringInterner::with_capacity(2 * k, k * 32);
+            let mut variants = Vec::with_capacity(k);
+            let mut unrelated = Vec::with_capacity(k);
+            for i in 0..k as u32 {
+                let mut v = String::with_capacity(16);
+                for bit in 0..16 {
+                    let base = b'a' + (bit as u8);
+                    let ch = if ((i >> bit) & 1) != 0 {
+                        base.to_ascii_uppercase()
+                    } else {
+                        base
+                    };
+                    v.push(ch as char);
+                }
+                variants.push(interner.intern(&v));
+                unrelated.push(interner.intern(&format!("visible_item_{i:06}")));
+            }
+            let mut scope = SpellingScope::with_capacity(2 * k, k * 32);
+            scope.enter_scope();
+            for &sym in &variants {
+                let _ = scope.bind(&interner, sym);
+            }
+            assert!(scope.exit_scope(&interner));
+            scope.enter_scope();
+            for &sym in &unrelated {
+                let _ = scope.bind(&interner, sym);
+            }
+            let queries: Vec<String> = (0..k)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        "abcd_efgh_ijkl_mnop".to_owned()
+                    } else {
+                        "ab_cd_efgh_ijkl_mnop".to_owned()
+                    }
+                })
+                .collect();
+            (interner, scope, queries)
+        },
+        |(interner, scope, queries)| {
+            let mut misses = 0usize;
+            for q in queries {
+                if scope.nearest(interner, q).is_none() {
+                    misses += 1;
+                }
+            }
+            assert_eq!(misses, queries.len());
+            black_box(misses);
+        },
+    )?;
+    assert_linear_scaling(&report, false);
+    Ok(())
+}
+
+fn bench_dense_sym_map_and_set() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_intern_dense_map_and_set",
+        2_048,
+        3,
+        |n| (0..n as u32).map(SymId).collect::<Vec<_>>(),
+        |ids| {
+            let mut set = SymSet::new();
+            let mut map = SymMap::new();
+            for &id in ids {
+                let _ = set.insert(id);
+                let _ = map.insert(id, id.raw().wrapping_mul(3));
+            }
+            let mut acc = 0u64;
+            for id in set.iter() {
+                if let Some(&val) = map.get(id) {
+                    acc = acc.wrapping_add(u64::from(val));
+                }
+            }
+            black_box((set, map, acc));
+        },
+    )?;
     assert_linear_scaling(&report, true);
     Ok(())
 }
@@ -331,7 +475,10 @@ fn zed_intern_scaling_suite() -> Result<(), BenchError> {
     bench_spelling_build_by_n()?;
     bench_spelling_query_by_n()?;
     bench_spelling_build_and_query_by_word_len()?;
+    bench_spelling_repeated_letter_lookup()?;
+    bench_spelling_adversarial_edit_bucket()?;
     bench_spelling_adversarial_folded_bucket()?;
+    bench_spelling_disjoint_scope_sweep()?;
     bench_dense_sym_map_and_set()?;
     Ok(())
 }

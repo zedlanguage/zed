@@ -66,9 +66,9 @@ impl BitSet {
             .is_some_and(|&w| (w & (1u64 << (bit & 63))) != 0)
     }
 
-    /// Clears all bits while retaining allocated word storage.
+    /// Clears all bits in `O(1)` while retaining allocated word capacity.
     pub fn clear(&mut self) {
-        self.words.fill(0);
+        self.words.clear();
     }
 
     /// Returns the number of set bits (`O(words)` hardware `popcnt`).

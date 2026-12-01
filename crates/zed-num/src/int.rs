@@ -344,32 +344,7 @@ impl Int {
 
     /// Exact integer power `self ^ exp` with explicit negative-exponent and bit-width checks.
     pub fn pow_checked(&self, exp: &Self, max_bits: u64) -> Result<Self, NumError> {
-        if exp.is_negative() {
-            return Err(NumError::NegativeExponent);
-        }
-        if exp.is_zero() {
-            return Ok(Self::one());
-        }
-        match self.0 {
-            IntRepr::Small(0) => return Ok(Self::zero()),
-            IntRepr::Small(1) => return Ok(Self::one()),
-            IntRepr::Small(-1) => {
-                return Ok(Self(IntRepr::Small(if exp.is_odd() { -1 } else { 1 })));
-            }
-            _ => {}
-        }
-        let Some(e) = exp.to_u32() else {
-            return Err(NumError::ExponentOverflow { max_bits });
-        };
-        let min_bits_per_step = self.bit_len().saturating_sub(1).max(1);
-        if min_bits_per_step.saturating_mul(u64::from(e)) > max_bits {
-            return Err(NumError::ExponentOverflow { max_bits });
-        }
-        let result = self.pow(e);
-        if result.bit_len() > max_bits {
-            return Err(NumError::ExponentOverflow { max_bits });
-        }
-        Ok(result)
+        convert::int_pow_checked(self, exp, max_bits)
     }
 
     /// Non-negative greatest common divisor (`gcd(0, 0) == 0`).

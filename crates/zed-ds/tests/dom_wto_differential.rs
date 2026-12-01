@@ -180,6 +180,84 @@ fn verify_wto_invariants(g: &DiGraph, wto: &[WtoElem], expected_nodes: &[bool]) 
     }
 }
 
+/// Independent textbook recursive Bourdoncle (1993, Figure 4) reference oracle
+/// for exact structural WTO tree parity on small random graphs (`A1-24`).
+fn classical_bourdoncle_wto(g: &DiGraph, entry: NodeId) -> Vec<WtoElem> {
+    let mut dfn = vec![0u32; g.node_count()];
+    let mut num = 0u32;
+    let mut stack = Vec::new();
+    let mut out = Vec::new();
+    let _ = visit_bourdoncle(g, entry.0, &mut dfn, &mut num, &mut stack, &mut out);
+    out.reverse();
+    out
+}
+
+fn classical_bourdoncle_wto_all(g: &DiGraph) -> Vec<WtoElem> {
+    let mut dfn = vec![0u32; g.node_count()];
+    let mut num = 0u32;
+    let mut stack = Vec::new();
+    let mut out = Vec::new();
+    for u in g.nodes() {
+        if dfn[u.index()] == 0 {
+            let _ = visit_bourdoncle(g, u.0, &mut dfn, &mut num, &mut stack, &mut out);
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn visit_bourdoncle(
+    g: &DiGraph,
+    v: u32,
+    dfn: &mut [u32],
+    num: &mut u32,
+    stack: &mut Vec<u32>,
+    part: &mut Vec<WtoElem>,
+) -> u32 {
+    stack.push(v);
+    *num += 1;
+    let d = *num;
+    dfn[v as usize] = d;
+    let mut head = d;
+    let mut is_loop = false;
+    for &succ in g.successors(NodeId(v)) {
+        let w = succ.0;
+        let min = if dfn[w as usize] == 0 {
+            visit_bourdoncle(g, w, dfn, num, stack, part)
+        } else {
+            dfn[w as usize]
+        };
+        if min <= head {
+            head = min;
+            is_loop = true;
+        }
+    }
+    if head == d {
+        dfn[v as usize] = u32::MAX;
+        let mut elem = stack.pop().unwrap_or(v);
+        if is_loop {
+            while elem != v {
+                dfn[elem as usize] = 0;
+                elem = stack.pop().unwrap_or(v);
+            }
+            let mut body = Vec::new();
+            for &succ in g.successors(NodeId(v)) {
+                if dfn[succ.index()] == 0 {
+                    let _ = visit_bourdoncle(g, succ.0, dfn, num, stack, &mut body);
+                }
+            }
+            body.reverse();
+            part.push(WtoElem::Component {
+                head: NodeId(v),
+                body,
+            });
+        } else {
+            part.push(WtoElem::Vertex(NodeId(v)));
+        }
+    }
+    head
+}
+
 #[test]
 fn lengauer_tarjan_and_loop_nesting_wto_match_oracles_across_300_random_graphs() {
     let mut rng = SplitMix(0x51a7_c0de_f00d_beef);
@@ -223,12 +301,22 @@ fn lengauer_tarjan_and_loop_nesting_wto_match_oracles_across_300_random_graphs()
             }
         }
 
-        // 2. Bourdoncle WTO invariants + strong connectivity for single-entry and full-graph.
+        // 2. Bourdoncle WTO invariants + strong connectivity + exact textbook Bourdoncle parity.
         let wto = bourdoncle_wto(&g, entry).unwrap();
         verify_wto_invariants(&g, &wto, &expected_reach);
+        assert_eq!(
+            wto,
+            classical_bourdoncle_wto(&g, entry),
+            "single-entry WTO diverged from textbook Bourdoncle on trial {trial}"
+        );
         let all_wto = bourdoncle_wto_all(&g);
         let all_present = vec![true; n];
         verify_wto_invariants(&g, &all_wto, &all_present);
+        assert_eq!(
+            all_wto,
+            classical_bourdoncle_wto_all(&g),
+            "full-graph WTO diverged from textbook Bourdoncle on trial {trial}"
+        );
     }
 }
 
@@ -254,9 +342,10 @@ fn adversarial_s1_01_chain_with_joins_and_s1_02_deep_dispatcher() {
         assert_eq!(dom.idom(NodeId((m + 1 + k) as u32)), Some(NodeId(0)));
     }
 
-    // S1-02: deeply nested dispatcher 0->1->...->n-1 with back-edges (n-1)->i for all i.
-    // Also exercises iterative Drop on a 4,000-deep nested WtoElem tower without stack overflow!
-    let n = 4_000usize;
+    // S1-02 / A1-07: deeply nested dispatcher 0->1->...->n-1 with back-edges (n-1)->i.
+    // Exercises iterative build, flatten, Clone, PartialEq, Debug, and Drop on a
+    // 10,000-deep nested WtoElem tower without stack overflow.
+    let n = 10_000usize;
     let mut wb = DiGraphBuilder::with_nodes(n).with_edge_capacity(2 * n);
     for i in 0..n - 1 {
         wb.add_edge(NodeId(i as u32), NodeId((i + 1) as u32));
@@ -268,6 +357,34 @@ fn adversarial_s1_01_chain_with_joins_and_s1_02_deep_dispatcher() {
     let wto = bourdoncle_wto(&disp, NodeId(0)).unwrap();
     assert_eq!(wto.len(), 1);
     assert_eq!(wto[0].head(), NodeId(0));
+    let cloned = wto[0].clone();
+    assert_eq!(wto[0], cloned);
+    assert_ne!(wto[0], WtoElem::Vertex(NodeId(0)));
+    assert_ne!(WtoElem::Vertex(NodeId(0)), WtoElem::Vertex(NodeId(1)));
+    assert_ne!(
+        WtoElem::Component {
+            head: NodeId(0),
+            body: vec![WtoElem::Vertex(NodeId(1))]
+        },
+        WtoElem::Component {
+            head: NodeId(0),
+            body: vec![WtoElem::Vertex(NodeId(1)), WtoElem::Vertex(NodeId(2))]
+        }
+    );
+    let dbg_str = format!("{:?}", wto[0]);
+    assert!(dbg_str.starts_with("Component { head: NodeId(0), body: [Component { head: NodeId(1)"));
+    assert!(dbg_str.contains("NodeId(9999)"));
+    let multi_dbg = format!(
+        "{:?}",
+        WtoElem::Component {
+            head: NodeId(0),
+            body: vec![WtoElem::Vertex(NodeId(1)), WtoElem::Vertex(NodeId(2))],
+        }
+    );
+    assert_eq!(
+        multi_dbg,
+        "Component { head: NodeId(0), body: [Vertex(NodeId(1)), Vertex(NodeId(2))] }"
+    );
     let mut flat = Vec::with_capacity(n);
     wto[0].flatten_into(&mut flat);
     assert_eq!(flat.len(), n);

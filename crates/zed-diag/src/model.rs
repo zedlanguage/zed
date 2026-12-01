@@ -36,6 +36,17 @@ impl fmt::Display for Severity {
     }
 }
 
+/// Closed set of diagnostic rule codes exempt from the 5-step derivation
+/// truncation rule (`design/04-07 §3.1` cycle exception, `C1-02`/`A1-18`).
+pub const CYCLE_CODES: [&str; 6] = [
+    "E_RES_CYCLE",
+    "E_STAGE_CYCLE",
+    "E_TYPE_CYCLE",
+    "E_IMPORT_CYCLE",
+    "E_DEF_CYCLE",
+    "E_CONSTRAINT_CYCLE",
+];
+
 /// Stable diagnostic identifier (for suppression, tooling, and tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DiagCode(pub &'static str);
@@ -45,6 +56,13 @@ impl DiagCode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.0
+    }
+
+    /// Returns `true` when this code is in [`CYCLE_CODES`] (exempt from 5-step
+    /// derivation truncation per `design/04-07 §3.1`, without sniffing headline prose).
+    #[must_use]
+    pub fn is_cycle_code(self) -> bool {
+        CYCLE_CODES.contains(&self.0)
     }
 }
 

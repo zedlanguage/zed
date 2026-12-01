@@ -6,7 +6,34 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::{BenchError, REQUIRE_PMU_ENV, WorkMetric, allocated_bytes};
+use crate::{BenchError, FACTOR, REQUIRE_PMU_ENV, WorkMetric, allocated_bytes};
+
+pub(crate) fn validate_scale_size(name: &str, n: usize) -> Result<usize, BenchError> {
+    if n == 0 {
+        return Err(BenchError::ZeroInputSize {
+            name: name.to_owned(),
+        });
+    }
+    n.checked_mul(FACTOR)
+        .ok_or_else(|| BenchError::InputOverflow {
+            name: name.to_owned(),
+            n,
+        })
+}
+
+pub(crate) fn validate_three_point_sizes(
+    name: &str,
+    n: usize,
+) -> Result<(usize, usize), BenchError> {
+    let n2 = validate_scale_size(name, n)?;
+    let n3 = n2
+        .checked_mul(FACTOR)
+        .ok_or_else(|| BenchError::InputOverflow {
+            name: name.to_owned(),
+            n,
+        })?;
+    Ok((n2, n3))
+}
 
 /// Process-global concurrency lock preventing overlapping scaling measurements
 /// from contaminating `ALLOCATED_BYTES` or CPU/PMU counters (`S1-07`).
@@ -76,6 +103,22 @@ pub(crate) struct BestSamples {
     pub(crate) nanos: Option<(u64, u64)>,
 }
 
+/// Validates a raw hardware PMU sample against kernel multiplexing (`A1-06`).
+///
+/// Accepts `count` iff `count > 0`, `time_running > 0`, and
+/// `time_running == time_enabled` (100% scheduled with zero timesharing).
+pub(crate) fn validate_pmu_count_and_time(
+    count: u64,
+    time_enabled: u64,
+    time_running: u64,
+) -> Option<u64> {
+    if count > 0 && time_running > 0 && time_running == time_enabled {
+        Some(count)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn accumulate_sample(best: &mut BestSamples, sample: RawSample) {
     if let Some(ins) = sample.instrs
         && ins > 0
@@ -83,8 +126,15 @@ pub(crate) fn accumulate_sample(best: &mut BestSamples, sample: RawSample) {
     {
         best.instrs = Some((ins, sample.bytes));
     }
-    if best.nanos.is_none_or(|(prev, _)| sample.nanos < prev) {
-        best.nanos = Some((sample.nanos, sample.bytes));
+    if sample.nanos > 0 {
+        if best
+            .nanos
+            .is_none_or(|(prev, _)| prev == 0 || sample.nanos < prev)
+        {
+            best.nanos = Some((sample.nanos, sample.bytes));
+        }
+    } else if best.nanos.is_none() {
+        best.nanos = Some((0, sample.bytes));
     }
 }
 
@@ -169,6 +219,9 @@ fn measure_once_with<I, R>(input: I, run: &mut impl FnMut(I) -> R) -> RawSample 
     #[cfg(target_os = "linux")]
     let mut counter = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS)
         .inherit(true)
+        .read_format(
+            perf_event::ReadFormat::TOTAL_TIME_ENABLED | perf_event::ReadFormat::TOTAL_TIME_RUNNING,
+        )
         .build()
         .ok();
 
@@ -176,21 +229,24 @@ fn measure_once_with<I, R>(input: I, run: &mut impl FnMut(I) -> R) -> RawSample 
     #[cfg(target_os = "linux")]
     let enabled = counter.as_mut().is_some_and(|c| c.enable().is_ok());
     let t0 = Instant::now();
-    let out = run(black_box(input));
-    black_box(out);
+    let out = black_box(run(black_box(input)));
     let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
     #[cfg(target_os = "linux")]
     let instrs = enabled
         .then(|| {
             counter.as_mut().and_then(|c| {
-                let _ = c.disable();
-                c.read().ok().filter(|&v| v > 0)
+                c.disable().ok()?;
+                let ct = c.read_count_and_time().ok()?;
+                validate_pmu_count_and_time(ct.count, ct.time_enabled, ct.time_running)
             })
         })
         .flatten();
     #[cfg(not(target_os = "linux"))]
     let instrs = None;
     let bytes = allocated_bytes().saturating_sub(b0);
+    // Drop `out` AFTER stopping PMU, wall clock, and byte counters so O(n)
+    // return-value destructors never contaminate O(log n) updates (`C1-10`).
+    drop(out);
 
     RawSample {
         instrs,

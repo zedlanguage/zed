@@ -143,6 +143,38 @@ impl SymSet {
             .all(|(&a, &b)| (a & b) == 0)
     }
 
+    /// Returns `true` if `self` contains at least one symbol in `min_sym..=max_sym`.
+    #[must_use]
+    pub(crate) fn has_any_in_range(&self, min_sym: SymId, max_sym: SymId) -> bool {
+        let lo = min_sym.index();
+        let hi = max_sym.index();
+        if self.is_empty() || lo > hi {
+            return false;
+        }
+        let w_lo = lo >> 6;
+        if w_lo >= self.words.len() {
+            return false;
+        }
+        let w_hi = hi >> 6;
+        let last_word = w_hi.min(self.words.len() - 1);
+        let mask_lo = !0u64 << (lo & 63);
+        let mask_hi = if w_hi == last_word {
+            !0u64 >> (63 - (hi & 63))
+        } else {
+            !0u64
+        };
+        if w_lo == last_word {
+            return (self.words[w_lo] & (mask_lo & mask_hi)) != 0;
+        }
+        if (self.words[w_lo] & mask_lo) != 0 {
+            return true;
+        }
+        if self.words[w_lo + 1..last_word].iter().any(|&w| w != 0) {
+            return true;
+        }
+        (self.words[last_word] & mask_hi) != 0
+    }
+
     /// Iterates over all contained [`SymId`] values in ascending order.
     #[must_use]
     pub fn iter(&self) -> SymSetIter<'_> {
@@ -161,15 +193,12 @@ impl PartialEq for SymSet {
         if self.len != other.len {
             return false;
         }
-        let max_words = self.words.len().max(other.words.len());
-        for i in 0..max_words {
-            let a = self.words.get(i).copied().unwrap_or(0);
-            let b = other.words.get(i).copied().unwrap_or(0);
-            if a != b {
-                return false;
-            }
-        }
-        true
+        // Proof: all `self.len` set bits of the shorter bitset lie in `0..min_words`.
+        // If `self.words[..min_words] == other.words[..min_words]`, both bitsets
+        // account for all `self.len` set bits inside `0..min_words`, so any trailing
+        // words in the longer vector are guaranteed all zero.
+        let min_words = self.words.len().min(other.words.len());
+        self.words[..min_words] == other.words[..min_words]
     }
 }
 
@@ -213,6 +242,9 @@ impl Iterator for SymSetIter<'_> {
     type Item = SymId;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
         while self.current == 0 {
             self.word_idx += 1;
             self.current = *self.words.get(self.word_idx)?;
@@ -305,5 +337,39 @@ mod tests {
         let mut diff = a;
         diff.difference_with(&b);
         assert_eq!(diff, c);
+    }
+
+    #[test]
+    fn eq_short_circuits_long_empty_tails_and_range_queries_cover_all_boundaries() {
+        let mut sparse = SymSet::new();
+        sparse.insert(SymId(5));
+        sparse.insert(SymId(50_000));
+        sparse.remove(SymId(50_000));
+
+        let mut compact = SymSet::new();
+        compact.insert(SymId(5));
+        assert_eq!(sparse, compact);
+        assert_eq!(compact, sparse);
+        assert_eq!(sparse.iter().collect::<Vec<_>>(), vec![SymId(5)]);
+
+        let mut high = SymSet::new();
+        high.insert(SymId(50_000));
+        assert_ne!(compact, high);
+        assert_ne!(high, compact);
+
+        let empty = SymSet::new();
+        assert!(!empty.has_any_in_range(SymId(0), SymId(10)));
+        assert!(!compact.has_any_in_range(SymId(10), SymId(5)));
+        assert!(!compact.has_any_in_range(SymId(64), SymId(127)));
+        assert!(!compact.has_any_in_range(SymId(0), SymId(4)));
+        assert!(compact.has_any_in_range(SymId(5), SymId(5)));
+        assert!(compact.has_any_in_range(SymId(5), SymId(200)));
+
+        let multi: SymSet = [SymId(10), SymId(130), SymId(250)].into_iter().collect();
+        assert!(multi.has_any_in_range(SymId(0), SymId(70)));
+        assert!(!multi.has_any_in_range(SymId(11), SymId(129)));
+        assert!(multi.has_any_in_range(SymId(11), SymId(199)));
+        assert!(multi.has_any_in_range(SymId(131), SymId(250)));
+        assert!(!multi.has_any_in_range(SymId(131), SymId(249)));
     }
 }

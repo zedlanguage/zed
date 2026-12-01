@@ -160,6 +160,11 @@ impl PrefixHash {
     }
 
     #[inline]
+    pub(crate) fn char_val_at(&self, index: usize) -> u64 {
+        self.vals.as_slice()[index]
+    }
+
+    #[inline]
     pub(crate) fn full_hash(&self) -> u64 {
         self.pref.as_slice()[self.len]
     }

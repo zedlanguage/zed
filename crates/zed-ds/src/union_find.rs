@@ -11,11 +11,42 @@ use crate::DsError;
 /// Disjoint-set forest over dense element IDs `0..len`.
 ///
 /// Equal-rank merges deterministically select the smaller root ID as canonical.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// [`PartialEq`] compares mathematical equivalence-class partitions without
+/// mutating internal parent pointers, so path halving and union order never
+/// affect equality.
+#[derive(Clone, Debug, Default)]
 pub struct UnionFind {
     parent: Vec<u32>,
     rank: Vec<u8>,
 }
+
+impl PartialEq for UnionFind {
+    fn eq(&self, other: &Self) -> bool {
+        let n = self.parent.len();
+        if n != other.parent.len() {
+            return false;
+        }
+        let mut self_min = vec![u32::MAX; n];
+        let mut other_min = vec![u32::MAX; n];
+        for raw in 0..n {
+            let elem = u32::try_from(raw).unwrap_or(u32::MAX);
+            let ra = self.find_immutable(elem) as usize;
+            let rb = other.find_immutable(elem) as usize;
+            if self_min[ra] == u32::MAX {
+                self_min[ra] = elem;
+            }
+            if other_min[rb] == u32::MAX {
+                other_min[rb] = elem;
+            }
+            if self_min[ra] != other_min[rb] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Eq for UnionFind {}
 
 impl UnionFind {
     /// Creates an empty union-find forest.
@@ -27,12 +58,12 @@ impl UnionFind {
         }
     }
 
-    /// Creates a union-find forest of `n` singleton sets `0..n`.
+    /// Creates a union-find forest of `n` singleton sets `0..n` (clamped to `u32::MAX - 1`).
     #[must_use]
     pub fn with_len(n: usize) -> Self {
-        let len = n.min(u32::MAX as usize);
+        let len = n.min((u32::MAX - 1) as usize);
         let parent = (0..len)
-            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX - 1))
             .collect();
         let rank = vec![0u8; len];
         Self { parent, rank }
@@ -50,10 +81,9 @@ impl UnionFind {
         self.parent.is_empty()
     }
 
-    /// Adds a new singleton element and returns its ID.
+    /// Adds a new singleton element and returns its ID, reserving `u32::MAX` as sentinel.
     pub fn make_set(&mut self) -> Result<u32, DsError> {
-        let id = u32::try_from(self.parent.len())
-            .map_err(|_| DsError::CapacityOverflow { what: "union_find" })?;
+        let id = checked_uf_next_id(self.parent.len())?;
         self.parent.push(id);
         self.rank.push(0);
         Ok(id)
@@ -155,5 +185,35 @@ impl UnionFind {
             groups[slot].push(elem);
         }
         groups
+    }
+}
+
+fn checked_uf_next_id(len: usize) -> Result<u32, DsError> {
+    let raw = u32::try_from(len).map_err(|_| DsError::CapacityOverflow { what: "union_find" })?;
+    if raw == u32::MAX {
+        return Err(DsError::CapacityOverflow { what: "union_find" });
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_set_reserves_u32_max_sentinel() {
+        assert_eq!(checked_uf_next_id(0), Ok(0));
+        assert_eq!(
+            checked_uf_next_id((u32::MAX - 1) as usize),
+            Ok(u32::MAX - 1)
+        );
+        assert_eq!(
+            checked_uf_next_id(u32::MAX as usize),
+            Err(DsError::CapacityOverflow { what: "union_find" })
+        );
+        assert_eq!(
+            checked_uf_next_id(usize::MAX),
+            Err(DsError::CapacityOverflow { what: "union_find" })
+        );
     }
 }

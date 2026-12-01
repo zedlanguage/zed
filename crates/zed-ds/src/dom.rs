@@ -16,6 +16,9 @@ use crate::{DiGraph, DsError, NodeId};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dominators {
     entry: NodeId,
+    /// Structural fingerprint of the graph passed to [`Self::compute`], used to
+    /// guard [`Self::dom_frontiers`] against unrelated graphs.
+    graph_fp: u64,
     /// `idom[u] = Some(p)` for reachable `u != entry`; `None` for `entry` and unreachable nodes.
     idom: Vec<Option<NodeId>>,
     /// `reachable[u]` is `true` iff `u` is reachable from `entry`.
@@ -39,6 +42,7 @@ impl Dominators {
                 node_count: n,
             });
         }
+        let graph_fp = graph_fingerprint(g);
 
         // Step 1: iterative DFS preorder (`vertex[1] == entry`, 1-indexed DFS numbers).
         let (dfn, vertex, parent, reachable) = compute_dfs_preorder(g, entry);
@@ -56,6 +60,7 @@ impl Dominators {
 
         Ok(Self {
             entry,
+            graph_fp,
             idom,
             reachable,
             tin,
@@ -126,13 +131,26 @@ impl Dominators {
     }
 
     /// Computes dominance frontiers `DF[u]` for every vertex `u` of `g` using
-    /// Cooper-Harvey-Kennedy Figure 5, returning sorted deduplicated frontier lists.
+    /// Cooper-Harvey-Kennedy Figure 5 with duplicate-walk pruning, returning
+    /// sorted deduplicated frontier lists in output-sensitive `O(V + E + sum |DF[u]|)`
+    /// time and memory.
+    ///
+    /// Returns empty frontiers without panicking if `g` does not match the graph
+    /// from which `self` was computed.
     #[must_use]
     pub fn dom_frontiers(&self, g: &DiGraph) -> Vec<Vec<NodeId>> {
         let n = g.node_count();
-        let preds = g.reverse();
         let mut frontiers = vec![Vec::new(); n];
+        if n != self.idom.len() || graph_fingerprint(g) != self.graph_fp {
+            return frontiers;
+        }
+        let preds = g.reverse();
 
+        // Because `b` iterates in strictly ascending `NodeId` order and any
+        // runner `r` already holding `b` at the back of `frontiers[r]` has
+        // already walked its entire `idom` ancestor suffix up to `stop`,
+        // stopping on `frontiers[r].last() == Some(&b)` yields exact sorted
+        // unique frontier lists with zero duplicate pushes and zero post-sort.
         for b in g.nodes() {
             if !self.is_reachable(b) {
                 continue;
@@ -151,21 +169,35 @@ impl Dominators {
                 }
                 let mut runner = Some(p);
                 while let Some(r) = runner {
-                    if Some(r) == stop {
+                    if Some(r) == stop || r.index() >= n {
                         break;
                     }
-                    frontiers[r.index()].push(b);
+                    let df = &mut frontiers[r.index()];
+                    if df.last() == Some(&b) {
+                        break;
+                    }
+                    df.push(b);
                     runner = self.idom(r);
                 }
             }
         }
-
-        for df in &mut frontiers {
-            df.sort_unstable();
-            df.dedup();
-        }
         frontiers
     }
+}
+
+fn graph_fingerprint(g: &DiGraph) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = (g.node_count() as u64).wrapping_mul(K).rotate_left(17) ^ (g.edge_count() as u64);
+    for u in g.nodes() {
+        let succs = g.successors(u);
+        h = (h ^ (u64::from(u.0) | ((succs.len() as u64) << 32)))
+            .wrapping_mul(K)
+            .rotate_left(27);
+        for &v in succs {
+            h = (h ^ u64::from(v.0)).wrapping_mul(K).rotate_left(23);
+        }
+    }
+    h
 }
 
 /// Iterative DFS preorder numbering (`1..=k`) with 0-sentinel at index 0.
@@ -277,7 +309,11 @@ impl LtForest {
         while w_semi < self.semi[self.label[self.child[s as usize] as usize] as usize] {
             let cs = self.child[s as usize];
             let ccs = self.child[cs as usize];
-            if self.size[s as usize] + self.size[ccs as usize] >= 2 * self.size[cs as usize] {
+            if lt_should_flatten(
+                self.size[s as usize],
+                self.size[cs as usize],
+                self.size[ccs as usize],
+            ) {
                 self.ancestor[cs as usize] = s;
                 self.child[s as usize] = ccs;
             } else {
@@ -288,7 +324,7 @@ impl LtForest {
         }
         self.label[s as usize] = self.label[w as usize];
         self.size[v as usize] = self.size[v as usize].saturating_add(self.size[w as usize]);
-        if self.size[v as usize] < 2 * self.size[w as usize] {
+        if lt_should_swap_child(self.size[v as usize], self.size[w as usize]) {
             std::mem::swap(&mut s, &mut self.child[v as usize]);
         }
         while s != 0 {
@@ -296,6 +332,16 @@ impl LtForest {
             s = self.child[s as usize];
         }
     }
+}
+
+#[inline]
+fn lt_should_flatten(size_s: u32, size_cs: u32, size_ccs: u32) -> bool {
+    u64::from(size_s) + u64::from(size_ccs) >= 2 * u64::from(size_cs)
+}
+
+#[inline]
+fn lt_should_swap_child(size_v: u32, size_w: u32) -> bool {
+    u64::from(size_v) < 2 * u64::from(size_w)
 }
 
 fn solve_lengauer_tarjan(
@@ -412,4 +458,18 @@ fn compute_euler_tour(
     }
 
     (tin, tout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lt_balance_helpers_handle_u32_high_bit_without_overflow() {
+        let half = 1u32 << 31;
+        assert!(lt_should_swap_child(half, half));
+        assert!(!lt_should_swap_child(u32::MAX, 1u32 << 30));
+        assert!(lt_should_flatten(half, half, half));
+        assert!(!lt_should_flatten(half - 1, half, half));
+    }
 }

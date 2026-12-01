@@ -22,6 +22,6 @@ mod sym_set;
 pub use error::InternError;
 pub use interner::{Interner, Iter, StringInterner, SymId};
 pub use rolling::{matches_folded, osa_distance_le_one};
-pub use spelling::{MatchKind, SpellingIndex, Suggestion};
+pub use spelling::{MatchKind, SpellingIndex, SpellingScope, Suggestion};
 pub use sym_map::{SymMap, SymMapIntoIter, SymMapIter, SymMapIterMut};
 pub use sym_set::{SymSet, SymSetIter};

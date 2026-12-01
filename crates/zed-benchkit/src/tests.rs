@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 
 use super::measure::{
     BestSamples, MeasurementGuard, RawSample, accumulate_sample, parse_pmu_env_value,
-    select_coupled_metric, select_coupled_metric_3,
+    select_coupled_metric, select_coupled_metric_3, validate_pmu_count_and_time,
 };
 use super::*;
 
@@ -182,31 +182,15 @@ fn live_scaling_checks_fresh_three_point_and_concurrency_guard() {
 
 #[test]
 fn metric_coupling_never_mixes_instructions_and_nanos() {
+    let raw = |instrs, nanos, bytes| RawSample {
+        instrs,
+        nanos,
+        bytes,
+    };
     let mut small = BestSamples::default();
-    accumulate_sample(
-        &mut small,
-        RawSample {
-            instrs: Some(100_000),
-            nanos: 8_000,
-            bytes: 512,
-        },
-    );
-    accumulate_sample(
-        &mut small,
-        RawSample {
-            instrs: None,
-            nanos: 7_500,
-            bytes: 512,
-        },
-    );
-    accumulate_sample(
-        &mut small,
-        RawSample {
-            instrs: Some(95_000),
-            nanos: 7_800,
-            bytes: 512,
-        },
-    );
+    accumulate_sample(&mut small, raw(Some(100_000), 8_000, 512));
+    accumulate_sample(&mut small, raw(None, 7_500, 512));
+    accumulate_sample(&mut small, raw(Some(95_000), 7_800, 512));
     assert_eq!(small.instrs, Some((95_000, 512)));
     assert_eq!(small.nanos, Some((7_500, 512)));
 
@@ -262,6 +246,23 @@ fn metric_coupling_never_mixes_instructions_and_nanos() {
         select_coupled_metric(small_wall_only, large_wall_only),
         (WorkMetric::WallNanos, (7_500, 512), (60_000, 4_096))
     );
+
+    // `A1-06`: partially scheduled / multiplexed PMU counters are rejected.
+    assert_eq!(validate_pmu_count_and_time(1_000, 500, 500), Some(1_000));
+    assert_eq!(validate_pmu_count_and_time(1_000, 500, 250), None);
+    assert_eq!(validate_pmu_count_and_time(1_000, 500, 0), None);
+    assert_eq!(validate_pmu_count_and_time(0, 500, 500), None);
+
+    // `C1-10(3)`: `nanos == 0` never overwrites a valid positive `best.nanos`.
+    let mut clock = BestSamples::default();
+    accumulate_sample(&mut clock, raw(None, 0, 8));
+    assert_eq!(clock.nanos, Some((0, 8)));
+    accumulate_sample(&mut clock, raw(None, 500, 16));
+    assert_eq!(clock.nanos, Some((500, 16)));
+    accumulate_sample(&mut clock, raw(None, 0, 32));
+    assert_eq!(clock.nanos, Some((500, 16)));
+    accumulate_sample(&mut clock, raw(None, 400, 24));
+    assert_eq!(clock.nanos, Some((400, 24)));
 }
 
 #[test]
@@ -439,6 +440,27 @@ fn evaluation_work_expectations_three_point_and_pmu_policy() {
         eval3("superlinear_from_c0", 100, 1_000, 7_500, 71_250),
         Err(BenchError::SuperlinearAcceleration { .. })
     ));
+    // `A1-22` / `C1-10(2)`: 3-point byte acceleration & disappearing bytes (`64 -> 0`).
+    let m = WorkMetric::RetiredInstructions;
+    assert!(matches!(
+        evaluate_three_point(
+            "qb",
+            100,
+            m,
+            (100, 1_000),
+            (800, 8_400),
+            (6_400, 85_680),
+            0.10
+        ),
+        Err(BenchError::SuperlinearBytesAcceleration { .. })
+    ));
+    let gone = evaluate_measurements("gone", 10, 80, m, (100, 64), (800, 0)).unwrap();
+    assert_eq!(
+        gone.assert_bytes(BytesExpectation::MustAllocate),
+        Err(BenchError::UnexpectedZeroBytes {
+            name: "gone".to_owned()
+        })
+    );
 
     // PMU policy enforcement & env parser (`S1-06`).
     assert!(enforce_pmu_policy("p", WorkMetric::RetiredInstructions, true).is_ok());

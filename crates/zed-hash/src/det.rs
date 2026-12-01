@@ -156,6 +156,11 @@ impl StdHasher for DetHasher {
     fn write_usize(&mut self, i: usize) {
         self.absorb(u64::try_from(i).unwrap_or(u64::MAX));
     }
+
+    fn write_isize(&mut self, i: isize) {
+        let signed = i64::try_from(i).unwrap_or(if i < 0 { i64::MIN } else { i64::MAX });
+        self.absorb(signed as u64);
+    }
 }
 
 /// Fixed-seed [`BuildHasher`] constructing [`DetHasher`] instances.
@@ -247,7 +252,23 @@ mod tests {
         h.write_u64(4);
         h.write_u128(5);
         h.write_usize(6);
+        h.write_isize(-1);
         let out = h.finish();
+        assert_ne!(out, 0);
+
+        // A1-26 / C1-06: `write_isize` sign-extends canonically to 64 bits so
+        // negative `isize` matches `write_i64` identically on 32-bit and 64-bit targets.
+        let mut h_isize = DetHasher::new();
+        h_isize.write_isize(-1);
+        let mut h_i64 = DetHasher::new();
+        h_i64.write_i64(-1);
+        assert_eq!(h_isize.finish(), h_i64.finish());
+
+        let mut h_pos_isize = DetHasher::new();
+        h_pos_isize.write_isize(42);
+        let mut h_pos_i64 = DetHasher::new();
+        h_pos_i64.write_i64(42);
+        assert_eq!(h_pos_isize.finish(), h_pos_i64.finish());
 
         let mut h_same = DetHasher::new();
         h_same.write(b"0123456789abcdef_tail");
@@ -258,6 +279,7 @@ mod tests {
         h_same.write_u64(4);
         h_same.write_u128(5);
         h_same.write_usize(6);
+        h_same.write_isize(-1);
         assert_eq!(out, h_same.finish());
 
         // Single-bit input flip changes output.

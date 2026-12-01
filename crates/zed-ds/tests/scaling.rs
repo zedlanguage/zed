@@ -7,8 +7,8 @@
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling,
-    check_scaling_allocating,
+    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling_allocating, check_scaling_fresh, nlogn_ratio_limit,
 };
 use zed_ds::{
     Arena, BitSet, DenseMap, DiGraph, DiGraphBuilder, Dominators, NodeId, UnionFind,
@@ -28,11 +28,24 @@ fn assert_preferred(report: &ScalingReport, expect_bytes: bool) {
         "{} exceeded 9.0x preferred work ratio: {report:?}",
         report.name
     );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work did not scale linearly: {report:?}",
+        report.name
+    );
     if expect_bytes {
         assert!(
             report.assert_bytes(BytesExpectation::MustAllocate).is_ok()
                 && report.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO),
             "{} exceeded 9.0x preferred bytes ratio: {report:?}",
+            report.name
+        );
+    } else {
+        assert!(
+            report.assert_bytes(BytesExpectation::ExpectZero).is_ok(),
+            "{} unexpectedly allocated heap bytes: {report:?}",
             report.name
         );
     }
@@ -116,13 +129,41 @@ fn build_deep_dispatcher(n: usize) -> DiGraph {
     b.build()
 }
 
-/// Builds a layered DAG of `n` nodes with `~2n` edges for Kahn `topo_sort` scaling.
-fn build_layered_dag(n: usize) -> DiGraph {
-    let mut b = DiGraphBuilder::with_nodes(n).with_edge_capacity(n * 2);
-    for i in 0..n.saturating_sub(1) {
+/// Builds the `A1-03` / `C1-04` single-shared-join frontier graph (`V = 2m + 2, E = 3m + 1`):
+/// chain `0 -> 1 -> ... -> m`, arms `m -> L_i -> J`, plus `0 -> J` (`idom(J) = 0`).
+/// True frontier size is `2m = O(V)`; unpruned walks take `Theta(m^2)` time & memory.
+fn build_single_shared_join(m: usize) -> DiGraph {
+    let join = NodeId((2 * m + 1) as u32);
+    let mut b = DiGraphBuilder::with_nodes(2 * m + 2).with_edge_capacity(3 * m + 1);
+    for i in 0..m {
         b.add_edge(NodeId(i as u32), NodeId((i + 1) as u32));
-        if i + 3 < n {
-            b.add_edge(NodeId(i as u32), NodeId((i + 3) as u32));
+    }
+    b.add_edge(NodeId(0), join);
+    for i in 0..m {
+        let arm = NodeId((m + 1 + i) as u32);
+        b.add_edge(NodeId(m as u32), arm);
+        b.add_edge(arm, join);
+    }
+    b.build()
+}
+
+/// Builds a wide 4-layer DAG of `n` nodes (width `n / 4` per layer) so Kahn's
+/// `topo_sort` ready min-heap genuinely holds `O(n)` vertices simultaneously (`A1-23`).
+fn build_wide_layered_dag(n: usize) -> DiGraph {
+    let width = (n / 4).max(1);
+    let total = width * 4;
+    let mut b = DiGraphBuilder::with_nodes(total).with_edge_capacity(total * 2);
+    for layer in 0..3 {
+        let src_base = layer * width;
+        let dst_base = (layer + 1) * width;
+        for i in 0..width {
+            let u = NodeId((src_base + i) as u32);
+            let v1 = NodeId((dst_base + ((i * 3 + 1) % width)) as u32);
+            let v2 = NodeId((dst_base + ((i * 5 + 2) % width)) as u32);
+            b.add_edge(u, v1);
+            if v2 != v1 {
+                b.add_edge(u, v2);
+            }
         }
     }
     b.build()
@@ -275,6 +316,26 @@ fn zed_ds_scaling_suite() {
     .expect("dominators_chain_with_joins scaling");
     assert_preferred(&dom_join_rep, true);
 
+    // 7b. A1-03 / C1-04 single-shared-join dominance frontiers (O(m) time & heap bytes).
+    let df_join_rep = check_scaling_allocating(
+        "dom_frontiers_single_shared_join",
+        1_024,
+        3,
+        |m| {
+            let g = build_single_shared_join(m);
+            let dom = Dominators::compute(&g, NodeId(0)).expect("valid entry");
+            (g, dom)
+        },
+        |(g, dom)| {
+            let df = dom.dom_frontiers(g);
+            let total: usize = df.iter().map(Vec::len).sum();
+            assert_eq!(total, g.node_count() - 2);
+            black_box(total)
+        },
+    )
+    .expect("dom_frontiers_single_shared_join scaling");
+    assert_preferred(&df_join_rep, true);
+
     // 8. S1-02 adversarial deeply-nested dispatcher WTO (O(n alpha(n)), beats Theta(n^2) Bourdoncle).
     let wto_deep_rep = check_scaling_allocating(
         "wto_deep_nested_dispatcher",
@@ -294,17 +355,44 @@ fn zed_ds_scaling_suite() {
     .expect("wto_deep_nested_dispatcher scaling");
     assert_preferred(&wto_deep_rep, true);
 
-    // 9. S1-22 Kahn topological sort with min-heap tie-breaking (O((V + E) log V)).
-    let topo_rep = check_scaling_allocating("topo_sort_dag", 4_096, 3, build_layered_dag, |g| {
-        let order = topo_sort(g).expect("acyclic DAG");
-        assert_eq!(order.len(), g.node_count());
-        black_box(order.last().map_or(0, |n| n.index()))
-    })
-    .expect("topo_sort_dag scaling");
-    assert_preferred(&topo_rep, true);
+    // 9. S1-22 / A1-23 Kahn topological sort with genuine O(n)-wide ready min-heap (`O((V + E) log V)`).
+    let topo_rep = check_scaling_allocating(
+        "topo_sort_wide_dag",
+        4_096,
+        3,
+        build_wide_layered_dag,
+        |g| {
+            let order = topo_sort(g).expect("acyclic DAG");
+            assert_eq!(order.len(), g.node_count());
+            black_box(order.last().map_or(0, |n| n.index()))
+        },
+    )
+    .expect("topo_sort_wide_dag scaling");
+    println!(
+        "SCALE {} ({:?}): work={:.2}x bytes={:?}",
+        topo_rep.name, topo_rep.metric, topo_rep.work_ratio, topo_rep.bytes_ratio
+    );
+    let nlogn_cap = nlogn_ratio_limit(topo_rep.small_n, 0.05).min(HARD_LIMIT_RATIO);
+    assert!(
+        topo_rep.work_ratio <= nlogn_cap,
+        "topo_sort_wide_dag exceeded O(n log n) limit {nlogn_cap:.2}x: {topo_rep:?}"
+    );
+    assert!(
+        topo_rep
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "topo_sort_wide_dag work did not scale: {topo_rep:?}"
+    );
+    assert!(
+        topo_rep
+            .assert_bytes(BytesExpectation::MustAllocate)
+            .is_ok()
+            && topo_rep.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO),
+        "topo_sort_wide_dag exceeded 9.0x preferred bytes ratio: {topo_rep:?}"
+    );
 
-    // 10. Stable O(n) LSD radix sort on full 64-bit keys.
-    let radix_rep = check_scaling(
+    // 10. Stable O(n) LSD radix sort on full 64-bit keys (`check_scaling_fresh`, zero in-window clone).
+    let radix_rep = check_scaling_fresh(
         "radix_sort_by_u64",
         4_096,
         3,
@@ -319,10 +407,10 @@ fn zed_ds_scaling_suite() {
                 })
                 .collect::<Vec<_>>()
         },
-        |input| {
-            let mut work = input.clone();
+        |mut work| {
             radix_sort_by_u64(&mut work, |&(k, _)| k);
-            black_box(work[0].0 ^ work[work.len() - 1].0)
+            let out = work[0].0 ^ work[work.len() - 1].0;
+            (work, out)
         },
     )
     .expect("radix_sort_by_u64 scaling");

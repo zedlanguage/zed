@@ -1,4 +1,4 @@
-//! First half (rules 1–39, sorted by code) of the offline diagnostic catalog.
+//! First half (rules 1–40, sorted by code) of the offline diagnostic catalog.
 
 use crate::diag_catalog::RuleExplain;
 use crate::model::Severity;
@@ -11,7 +11,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART1: [RuleExplain; 39] = [
+pub(crate) const RULES_PART1: [RuleExplain; 40] = [
     RuleExplain {
         code: "E_AMBIGUOUS_CALL",
         title: "Ambiguous overload call",
@@ -183,13 +183,23 @@ pub(crate) const RULES_PART1: [RuleExplain; 39] = [
         typical_safety: PRES,
     },
     RuleExplain {
+        code: "E_LEX_INVALID_STRING_INDENT",
+        title: "Invalid triple-quoted string indentation",
+        severity: ERR,
+        summary: "Every non-blank content line outside interpolation holes in a dedented `\"\"\"...\"\"\"` literal must start with the closing delimiter's exact whitespace prefix.",
+        spec_ref: "design/02-lexical-and-syntax/01-lexical-structure.md §6.2",
+        bad_example: "s = \"\"\"\\n  line1\\n    \"\"\";",
+        good_example: "s = \"\"\"\\n    line1\\n    \"\"\";",
+        typical_safety: FMT,
+    },
+    RuleExplain {
         code: "E_LEX_NON_NFC",
         title: "Non-NFC Unicode source text",
         severity: ERR,
-        summary: "Zed source files must be normalized to Unicode NFC so identifiers compare canonically.",
+        summary: "Zed source files must be normalized to Unicode NFC so text literals and comments compare canonically.",
         spec_ref: "design/02-lexical-and-syntax/01-lexical-structure.md §1",
-        bad_example: "cafe\\u0301 = 1;",
-        good_example: "café = 1;",
+        bad_example: "label = \"cafe\u{0301}\";",
+        good_example: "label = \"caf\u{00e9}\";",
         typical_safety: FMT,
     },
     RuleExplain {

@@ -15,7 +15,8 @@ pub use error::BenchError;
 pub use measure::enforce_pmu_policy;
 use measure::{
     MeasurementGuard, best_sample_fresh, best_sample_shared, require_pmu_env,
-    select_coupled_metric, select_coupled_metric_3,
+    select_coupled_metric, select_coupled_metric_3, validate_scale_size,
+    validate_three_point_sizes,
 };
 
 /// Input scale factor (`n` vs `8 * n`).
@@ -44,6 +45,10 @@ pub fn allocated_bytes() -> u64 {
 ///
 /// Install with `#[global_allocator] static ALLOC: CountingAllocator = CountingAllocator;`
 /// in benchmark binaries to meter allocation scaling alongside work scaling.
+/// Allocation counters are process-global: run scaling binaries single-threaded
+/// (`--test-threads=1`) without background worker threads allocating during
+/// measured regions (inherited PMU events also attach only to threads spawned
+/// inside the measured window).
 ///
 /// Explicitly implements `alloc_zeroed` delegating directly to
 /// [`GlobalAlloc::alloc_zeroed`] on [`System`] so OS zero-page (`calloc`)
@@ -199,7 +204,7 @@ pub fn assert_bytes_ratio(
 ) -> Result<(), BenchError> {
     match expected {
         BytesExpectation::MustAllocate => {
-            if report.bytes_ratio.is_some() {
+            if report.bytes_small > 0 && report.bytes_large > 0 && report.bytes_ratio.is_some() {
                 Ok(())
             } else {
                 Err(BenchError::UnexpectedZeroBytes {
@@ -352,6 +357,18 @@ pub fn evaluate_three_point(
             max_acceleration,
         });
     }
+    if let (Some(b1), Some(b2)) = (first.bytes_ratio, second.bytes_ratio) {
+        let bytes_accel = b2 / b1.max(FACTOR as f64);
+        if bytes_accel > max_acceleration {
+            return Err(BenchError::SuperlinearBytesAcceleration {
+                name: name.to_owned(),
+                first_ratio: b1,
+                second_ratio: b2,
+                acceleration: bytes_accel,
+                max_acceleration,
+            });
+        }
+    }
     Ok(ThreePointReport {
         name: name.to_owned(),
         first,
@@ -359,30 +376,6 @@ pub fn evaluate_three_point(
         acceleration,
         max_acceleration,
     })
-}
-
-fn validate_scale_size(name: &str, n: usize) -> Result<usize, BenchError> {
-    if n == 0 {
-        return Err(BenchError::ZeroInputSize {
-            name: name.to_owned(),
-        });
-    }
-    n.checked_mul(FACTOR)
-        .ok_or_else(|| BenchError::InputOverflow {
-            name: name.to_owned(),
-            n,
-        })
-}
-
-fn validate_three_point_sizes(name: &str, n: usize) -> Result<(usize, usize), BenchError> {
-    let n2 = validate_scale_size(name, n)?;
-    let n3 = n2
-        .checked_mul(FACTOR)
-        .ok_or_else(|| BenchError::InputOverflow {
-            name: name.to_owned(),
-            n,
-        })?;
-    Ok((n2, n3))
 }
 
 /// Measures `run` on pre-built inputs at `n` and `8 * n`, taking the coupled

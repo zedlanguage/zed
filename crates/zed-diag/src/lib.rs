@@ -9,6 +9,7 @@ mod diag_catalog_part1;
 mod diag_catalog_part2;
 mod fix_plan;
 mod model;
+mod render_events;
 mod render_json;
 mod render_sections;
 mod render_text;
@@ -21,11 +22,12 @@ mod tests;
 
 pub use diag_catalog::{RuleExplain, all_rules, lookup_rule, render_all_rules_json};
 pub use fix_plan::{DiagnosticFixPlan, FixPlanEntry};
-pub use model::{DerivationStep, DiagBag, DiagCode, DiagDoc, Label, LabelStyle, Severity};
-pub use render_json::{render_json, render_json_batch};
-pub use render_text::{
-    RenderStyle, render, render_ansi, render_ansi_batch, render_plain, render_plain_batch,
+pub use model::{
+    CYCLE_CODES, DerivationStep, DiagBag, DiagCode, DiagDoc, Label, LabelStyle, Severity,
 };
+pub use render_json::{render_json, render_json_batch};
+pub use render_sections::RenderStyle;
+pub use render_text::{render, render_ansi, render_ansi_batch, render_plain, render_plain_batch};
 pub use repair::{DiagError, Repair, RepairOption, RepairSafety, TextEdit};
 pub use target_blocker::{E_TARGET_BLOCKED, TargetBlocker, TargetBlockerStage};
 

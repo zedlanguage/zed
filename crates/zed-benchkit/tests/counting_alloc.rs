@@ -142,4 +142,41 @@ fn counting_allocator_tracks_bytes_expectations_and_separate_failure_modes() {
     .unwrap();
     assert!(tp.first.bytes_ratio.is_some());
     assert!(tp.second.bytes_ratio.is_some());
+
+    // 7. `C1-10(1)`: return-value `Drop` runs strictly AFTER stopping PMU, wall,
+    //    and byte counters so O(n) destructors cannot contaminate O(1)/O(log n) updates.
+    struct HeavyDrop(usize);
+    impl Drop for HeavyDrop {
+        fn drop(&mut self) {
+            let mut v = Vec::with_capacity(self.0);
+            for i in 0..self.0 {
+                v.push(i as u64);
+            }
+            std::hint::black_box(v);
+        }
+    }
+    let drop_rep = check_scaling_fresh(
+        "drop_outside_measured_window",
+        1_024,
+        3,
+        |n| n,
+        |n| {
+            // Constant O(1) work + 0 heap bytes inside `run`; Drop allocates O(n) bytes + O(n) work!
+            let mut acc = 0u64;
+            for i in 0..512u64 {
+                acc = acc.wrapping_add(i ^ (n as u64));
+            }
+            std::hint::black_box(acc);
+            HeavyDrop(n)
+        },
+    )
+    .unwrap();
+    assert!(drop_rep.assert_bytes(BytesExpectation::ExpectZero).is_ok());
+    assert!(
+        drop_rep
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })
+            .is_ok(),
+        "Drop leaked into measured window: work_ratio={:.2}x",
+        drop_rep.work_ratio
+    );
 }

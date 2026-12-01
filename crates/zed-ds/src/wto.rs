@@ -16,10 +16,15 @@
 //! non-recursive [`Drop`] so arbitrarily deep loop towers never overflow the
 //! native call stack.
 
+use std::fmt;
+
 use crate::{DiGraph, DsError, NodeId, UnionFind};
 
 /// Element of a hierarchical Weak Topological Ordering.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Implements [`Clone`], [`PartialEq`], [`Eq`], [`fmt::Debug`], and [`Drop`]
+/// iteratively with explicit heap worklists so arbitrarily deep loop nesting
+/// towers never overflow the native call stack.
 pub enum WtoElem {
     /// Acyclic vertex that is not the head of a strongly connected component.
     Vertex(NodeId),
@@ -30,6 +35,94 @@ pub enum WtoElem {
         /// Ordered WTO elements inside the component (excluding `head`).
         body: Vec<WtoElem>,
     },
+}
+
+impl Clone for WtoElem {
+    fn clone(&self) -> Self {
+        enum Task<'a> {
+            Visit(&'a WtoElem),
+            Finish { head: NodeId, count: usize },
+        }
+        let mut tasks = vec![Task::Visit(self)];
+        let mut out: Vec<WtoElem> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(Self::Vertex(v)) => out.push(Self::Vertex(*v)),
+                Task::Visit(Self::Component { head, body }) => {
+                    tasks.push(Task::Finish {
+                        head: *head,
+                        count: body.len(),
+                    });
+                    for child in body.iter().rev() {
+                        tasks.push(Task::Visit(child));
+                    }
+                }
+                Task::Finish { head, count } => {
+                    let start = out.len().saturating_sub(count);
+                    let body = out.split_off(start);
+                    out.push(Self::Component { head, body });
+                }
+            }
+        }
+        out.pop().unwrap_or(Self::Vertex(NodeId(0)))
+    }
+}
+
+impl PartialEq for WtoElem {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Vertex(va), Self::Vertex(vb)) => {
+                    if va != vb {
+                        return false;
+                    }
+                }
+                (
+                    Self::Component { head: ha, body: ba },
+                    Self::Component { head: hb, body: bb },
+                ) => {
+                    if ha != hb || ba.len() != bb.len() {
+                        return false;
+                    }
+                    for (ca, cb) in ba.iter().zip(bb.iter()) {
+                        stack.push((ca, cb));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for WtoElem {}
+
+impl fmt::Debug for WtoElem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            Elem(&'a WtoElem),
+            Str(&'static str),
+        }
+        let mut stack = vec![Step::Elem(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::Elem(Self::Vertex(v)) => write!(f, "Vertex({v:?})")?,
+                Step::Elem(Self::Component { head, body }) => {
+                    write!(f, "Component {{ head: {head:?}, body: [")?;
+                    stack.push(Step::Str("] }"));
+                    for (i, child) in body.iter().enumerate().rev() {
+                        stack.push(Step::Elem(child));
+                        if i > 0 {
+                            stack.push(Step::Str(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for WtoElem {

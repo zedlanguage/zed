@@ -1,35 +1,36 @@
-//! `O(L)` prefix-hash deletion-neighborhood [`SpellingIndex`] for typo suggestions.
+//! `O(L)` prefix-hash deletion-neighborhood [`SpellingIndex`] and reversible
+//! [`SpellingScope`] for deterministic typo suggestions.
 //!
-//! Each indexed symbol of scalar length `L` inserts `2L + 2` integer hash keys
-//! derived in `O(L)` from rolling Mersenne-prime prefix hashes:
+//! Each indexed symbol of scalar length `L` inserts up to `2L + 2` integer keys
+//! derived in `O(L)` from rolling Mersenne-prime prefix hashes into a unified
+//! flat-arena iterative AVL forest ([`buckets::OrderedBuckets`]):
 //! - exact full-word hash,
-//! - all `L` single-character deletion hashes (without position, for insert/delete),
-//! - all `L` positioned single-character deletion hashes (for substitution), and
-//! - case-and-underscore folded hash (`myVar` <-> `my_var`) stored in an
-//!   AVL-ordered bucket ([`folded::FoldedIndex`]) so even adversarial buckets
-//!   containing `k` case variants of one word answer top-`m` queries in
-//!   `O(log k + m * L)` without scanning or sorting all `k` postings.
+//! - coalesced single-character deletion hashes (for insert/delete),
+//! - positioned single-character deletion hashes (for substitution), and
+//! - case-and-underscore folded hash (`myVar` <-> `my_var`, `__` <-> `____`).
 //!
-//! Queries probe `O(L)` keys (exact, deletions, positioned deletions, adjacent
-//! swaps, and folded spelling), verify every candidate against the interned
-//! string, and rank results deterministically by `(distance, text, sym)`.
+//! Because every bucket is maintained in strictly ascending `(text, sym)` order,
+//! top-`m` queries early-stop each bucket walk once the next lexicographic key
+//! cannot improve the retained set (`O(log k + m * L)` even under adversarial
+//! shared-stem or case-variant collisions), verify each candidate at most once
+//! per query, and execute `nearest` / `nearest_in_scope` with zero heap
+//! allocations for identifiers up to 64 Unicode scalars.
 
-mod folded;
+mod buckets;
+mod query;
+mod rank;
+mod scope;
 
 #[cfg(test)]
 mod tests;
 
-use std::hash::BuildHasher;
-
-use hashbrown::HashTable;
-use rustc_hash::FxBuildHasher;
+pub use scope::SpellingScope;
 
 use crate::interner::{StringInterner, SymId};
-use crate::rolling::{PrefixHash, hash_folded, osa_distance_le_one};
-use crate::spelling::folded::{FoldedIndex, dedup_and_rank, merge_folded_bucket};
+use crate::rolling::{PrefixHash, hash_folded};
+use crate::spelling::buckets::{OrderedBuckets, SpellingKey};
+use crate::spelling::query::QueryCtx;
 use crate::sym_set::SymSet;
-
-const NO_NEXT: u32 = u32::MAX;
 
 /// Classification of how a dictionary symbol matched a query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,69 +54,10 @@ pub struct Suggestion {
     pub kind: MatchKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-enum KeyKind {
-    Exact = 0,
-    Del = 1,
-    DelAt = 2,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct SpellingKey {
-    kind: KeyKind,
-    len: u32,
-    pos: u32,
-    hash: u64,
-}
-
-impl SpellingKey {
-    const fn exact(len: u32, hash: u64) -> Self {
-        Self {
-            kind: KeyKind::Exact,
-            len,
-            pos: 0,
-            hash,
-        }
-    }
-
-    const fn del(len: u32, hash: u64) -> Self {
-        Self {
-            kind: KeyKind::Del,
-            len,
-            pos: 0,
-            hash,
-        }
-    }
-
-    const fn del_at(len: u32, pos: u32, hash: u64) -> Self {
-        Self {
-            kind: KeyKind::DelAt,
-            len,
-            pos,
-            hash,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Posting {
-    sym: SymId,
-    next: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BucketHead {
-    key: SpellingKey,
-    head: u32,
-}
-
 /// `O(L)` prefix-hash spelling index supporting deterministic typo suggestions.
 #[derive(Clone, Debug, Default)]
 pub struct SpellingIndex {
-    buckets: HashTable<BucketHead>,
-    postings: Vec<Posting>,
-    folded: FoldedIndex,
+    buckets: OrderedBuckets,
     indexed: SymSet,
 }
 
@@ -130,11 +72,11 @@ impl SpellingIndex {
     /// `approx_total_chars` Unicode scalars.
     #[must_use]
     pub fn with_capacity(symbols: usize, approx_total_chars: usize) -> Self {
-        let est_postings = approx_total_chars.saturating_mul(2).saturating_add(symbols);
+        let est_postings = approx_total_chars
+            .saturating_mul(2)
+            .saturating_add(symbols.saturating_mul(2));
         Self {
-            buckets: HashTable::with_capacity(est_postings),
-            postings: Vec::with_capacity(est_postings),
-            folded: FoldedIndex::with_capacity(symbols),
+            buckets: OrderedBuckets::with_capacity(est_postings),
             indexed: SymSet::with_capacity(symbols),
         }
     }
@@ -144,6 +86,18 @@ impl SpellingIndex {
     pub fn from_interner(interner: &StringInterner) -> Self {
         let mut index = Self::with_capacity(interner.len(), interner.byte_len());
         for (sym, _) in interner.iter() {
+            let _ = index.insert(interner, sym);
+        }
+        index
+    }
+
+    /// Builds a [`SpellingIndex`] containing only the symbols present in `visible`.
+    ///
+    /// Useful when issuing many typo queries against the same static scope.
+    #[must_use]
+    pub fn from_subset(interner: &StringInterner, visible: &SymSet) -> Self {
+        let mut index = Self::with_capacity(visible.len(), visible.len().saturating_mul(8));
+        for sym in visible.iter() {
             let _ = index.insert(interner, sym);
         }
         index
@@ -170,38 +124,43 @@ impl SpellingIndex {
     /// Removes all indexed entries while retaining allocated storage.
     pub fn clear(&mut self) {
         self.buckets.clear();
-        self.postings.clear();
-        self.folded.clear();
         self.indexed.clear();
     }
 
-    /// Indexes `sym` using its text from `interner`.
+    /// Atomically indexes `sym` using its text from `interner`.
     ///
-    /// Returns `true` if newly added, or `false` if already indexed or unknown.
+    /// Returns `true` if newly added, or `false` without mutating the index if
+    /// `sym` is unknown, already indexed, or would exceed the 32-bit posting
+    /// arena capacity.
     pub fn insert(&mut self, interner: &StringInterner, sym: SymId) -> bool {
         let Some(text) = interner.resolve(sym) else {
             return false;
         };
-        if !self.indexed.insert(sym) {
+        if self.indexed.contains(sym) {
             return false;
         }
-
         let ph = PrefixHash::new(text);
-        let len = u32::try_from(ph.char_len()).unwrap_or(u32::MAX);
-        self.push_posting(SpellingKey::exact(len, ph.full_hash()), sym);
-
-        let del_len = len.saturating_sub(1);
-        for i in 0..ph.char_len() {
-            let h_del = ph.delete_at(i);
-            let pos = u32::try_from(i).unwrap_or(u32::MAX);
-            self.push_posting(SpellingKey::del(del_len, h_del), sym);
-            self.push_posting(SpellingKey::del_at(len, pos, h_del), sym);
+        let has_folded = !text.is_empty();
+        if !self.buckets.has_capacity_for(ph.char_len(), has_folded) {
+            return false;
         }
+        let _ = self.indexed.insert(sym);
+        self.apply_symbol_keys(interner, text, &ph, sym, true);
+        true
+    }
 
-        let (folded_len, folded_hash) = hash_folded(text);
-        if folded_len > 0 {
-            self.folded.insert(interner, folded_len, folded_hash, sym);
+    /// Removes `sym` from this index, reclaiming its posting nodes for reuse.
+    ///
+    /// Returns `true` if `sym` was indexed and removed, or `false` otherwise.
+    pub fn remove(&mut self, interner: &StringInterner, sym: SymId) -> bool {
+        let Some(text) = interner.resolve(sym) else {
+            return false;
+        };
+        if !self.indexed.remove(sym) {
+            return false;
         }
+        let ph = PrefixHash::new(text);
+        self.apply_symbol_keys(interner, text, &ph, sym, false);
         true
     }
 
@@ -217,7 +176,13 @@ impl SpellingIndex {
         if max_results == 0 || self.is_empty() {
             return Vec::new();
         }
-        self.collect_matches(interner, query, None, true, max_results)
+        let ctx = QueryCtx {
+            interner,
+            query,
+            visible: None,
+            include_exact: true,
+        };
+        self.collect_matches(&ctx, max_results).into_vec(interner)
     }
 
     /// Returns up to `max_results` non-exact typo suggestions (`distance > 0`),
@@ -232,13 +197,28 @@ impl SpellingIndex {
         if max_results == 0 || self.is_empty() {
             return Vec::new();
         }
-        self.collect_matches(interner, query, None, false, max_results)
+        let ctx = QueryCtx {
+            interner,
+            query,
+            visible: None,
+            include_exact: false,
+        };
+        self.collect_matches(&ctx, max_results).into_vec(interner)
     }
 
     /// Returns the single highest-ranked suggestion for `query`, if any.
     #[must_use]
     pub fn nearest(&self, interner: &StringInterner, query: &str) -> Option<Suggestion> {
-        self.suggest(interner, query, 1).into_iter().next()
+        if self.is_empty() {
+            return None;
+        }
+        let ctx = QueryCtx {
+            interner,
+            query,
+            visible: None,
+            include_exact: true,
+        };
+        self.collect_matches(&ctx, 1).into_one()
     }
 
     /// Returns the single highest-ranked suggestion for `query` restricted to
@@ -253,166 +233,69 @@ impl SpellingIndex {
         if self.is_empty() || visible.is_empty() {
             return None;
         }
-        self.collect_matches(interner, query, Some(visible), true, 1)
-            .into_iter()
-            .next()
+        let ctx = QueryCtx {
+            interner,
+            query,
+            visible: Some(visible),
+            include_exact: true,
+        };
+        self.collect_matches(&ctx, 1).into_one()
     }
 
-    fn collect_matches(
-        &self,
+    fn apply_symbol_keys(
+        &mut self,
         interner: &StringInterner,
-        query: &str,
-        visible: Option<&SymSet>,
-        include_exact: bool,
-        max_results: usize,
-    ) -> Vec<Suggestion> {
-        let ph = PrefixHash::new(query);
+        text: &str,
+        ph: &PrefixHash,
+        sym: SymId,
+        is_insert: bool,
+    ) {
         let len = u32::try_from(ph.char_len()).unwrap_or(u32::MAX);
-        let mut out = Vec::new();
-
-        if include_exact {
-            let key = SpellingKey::exact(len, ph.full_hash());
-            self.probe_edit_bucket(key, interner, query, visible, true, &mut out);
-            // Fast path: if exact matches alone saturate `max_results`, no distance-1
-            // edit or folded candidate can displace them.
-            if out.len() >= max_results {
-                dedup_and_rank(interner, &mut out);
-                if out.len() >= max_results {
-                    out.truncate(max_results);
-                    return out;
-                }
-            }
-        }
-
-        let del_key = SpellingKey::del(len, ph.full_hash());
-        self.probe_edit_bucket(del_key, interner, query, visible, include_exact, &mut out);
+        self.mutate_key(
+            interner,
+            SpellingKey::exact(len, ph.full_hash()),
+            sym,
+            is_insert,
+        );
 
         let del_len = len.saturating_sub(1);
         for i in 0..ph.char_len() {
             let h_del = ph.delete_at(i);
             let pos = u32::try_from(i).unwrap_or(u32::MAX);
-            self.probe_edit_bucket(
-                SpellingKey::exact(del_len, h_del),
+            if i == 0 || ph.char_val_at(i) != ph.char_val_at(i - 1) {
+                self.mutate_key(interner, SpellingKey::del(del_len, h_del), sym, is_insert);
+            }
+            self.mutate_key(
                 interner,
-                query,
-                visible,
-                include_exact,
-                &mut out,
-            );
-            self.probe_edit_bucket(
                 SpellingKey::del_at(len, pos, h_del),
-                interner,
-                query,
-                visible,
-                include_exact,
-                &mut out,
-            );
-        }
-
-        for i in 0..ph.char_len().saturating_sub(1) {
-            let swap_key = SpellingKey::exact(len, ph.swap_adjacent(i));
-            self.probe_edit_bucket(swap_key, interner, query, visible, include_exact, &mut out);
-        }
-
-        dedup_and_rank(interner, &mut out);
-        out.truncate(max_results);
-
-        let (folded_len, folded_hash) = hash_folded(query);
-        if folded_len > 0 {
-            merge_folded_bucket(
-                &self.folded,
-                &self.indexed,
-                folded_len,
-                folded_hash,
-                interner,
-                query,
-                visible,
-                max_results,
-                &mut out,
-            );
-        }
-        out
-    }
-
-    fn probe_edit_bucket(
-        &self,
-        key: SpellingKey,
-        interner: &StringInterner,
-        query: &str,
-        visible: Option<&SymSet>,
-        include_exact: bool,
-        out: &mut Vec<Suggestion>,
-    ) {
-        let Some(mut cursor) = self.bucket_head(key) else {
-            return;
-        };
-        while cursor != NO_NEXT {
-            let Some(&posting) = self.postings.get(cursor as usize) else {
-                break;
-            };
-            cursor = posting.next;
-            if visible.is_some_and(|set| !set.contains(posting.sym)) {
-                continue;
-            }
-            let Some(cand) = interner.resolve(posting.sym) else {
-                continue;
-            };
-            if let Some(dist) = osa_distance_le_one(query, cand) {
-                if dist == 0 && !include_exact {
-                    continue;
-                }
-                let kind = if dist == 0 {
-                    MatchKind::Exact
-                } else {
-                    MatchKind::OneEdit
-                };
-                out.push(Suggestion {
-                    sym: posting.sym,
-                    distance: dist,
-                    kind,
-                });
-            }
-        }
-    }
-
-    fn bucket_head(&self, key: SpellingKey) -> Option<u32> {
-        let h = hash_key(key);
-        self.buckets
-            .find(h, |entry| entry.key == key)
-            .map(|entry| entry.head)
-    }
-
-    fn push_posting(&mut self, key: SpellingKey, sym: SymId) {
-        let Ok(new_idx) = u32::try_from(self.postings.len()) else {
-            return;
-        };
-        if new_idx == NO_NEXT {
-            return;
-        }
-
-        let h = hash_key(key);
-        if let Some(entry) = self.buckets.find_mut(h, |e| e.key == key) {
-            if self
-                .postings
-                .get(entry.head as usize)
-                .is_some_and(|p| p.sym == sym)
-            {
-                return;
-            }
-            let prev_head = entry.head;
-            entry.head = new_idx;
-            self.postings.push(Posting {
                 sym,
-                next: prev_head,
-            });
-        } else {
-            self.postings.push(Posting { sym, next: NO_NEXT });
-            self.buckets
-                .insert_unique(h, BucketHead { key, head: new_idx }, |e| hash_key(e.key));
+                is_insert,
+            );
+        }
+
+        if !text.is_empty() {
+            let (folded_len, folded_hash) = hash_folded(text);
+            self.mutate_key(
+                interner,
+                SpellingKey::folded(folded_len, folded_hash),
+                sym,
+                is_insert,
+            );
         }
     }
-}
 
-fn hash_key(key: SpellingKey) -> u64 {
-    FxBuildHasher.hash_one(key)
+    #[inline]
+    fn mutate_key(
+        &mut self,
+        interner: &StringInterner,
+        key: SpellingKey,
+        sym: SymId,
+        is_insert: bool,
+    ) {
+        if is_insert {
+            self.buckets.insert(interner, key, sym);
+        } else {
+            self.buckets.remove(interner, key, sym);
+        }
+    }
 }

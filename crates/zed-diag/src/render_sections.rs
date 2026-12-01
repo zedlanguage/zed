@@ -8,20 +8,73 @@ use std::fmt::Write as _;
 
 use zed_span::{LineCol, SourceMap, Span};
 
-use crate::model::DiagDoc;
-use crate::render_text::Palette;
+use crate::model::{DiagDoc, Severity};
 use crate::repair::RepairOption;
-use crate::sanitize::{contains_ascii_ci, push_sanitized_inline};
+use crate::sanitize::push_sanitized_inline;
 use crate::target_blocker::TargetBlocker;
+
+/// Output styling mode for text renderers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenderStyle {
+    /// Pure UTF-8 plain text with no terminal escape sequences.
+    Plain,
+    /// ANSI SGR color sequences for interactive terminals.
+    Ansi,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Palette {
+    pub(crate) reset: &'static str,
+    pub(crate) bold: &'static str,
+    pub(crate) error: &'static str,
+    pub(crate) warning: &'static str,
+    pub(crate) note: &'static str,
+    pub(crate) gutter: &'static str,
+    pub(crate) secondary: &'static str,
+    pub(crate) repair: &'static str,
+}
+
+impl Palette {
+    pub(crate) const fn for_style(style: RenderStyle) -> Self {
+        match style {
+            RenderStyle::Plain => Self {
+                reset: "",
+                bold: "",
+                error: "",
+                warning: "",
+                note: "",
+                gutter: "",
+                secondary: "",
+                repair: "",
+            },
+            RenderStyle::Ansi => Self {
+                reset: "\x1b[0m",
+                bold: "\x1b[1m",
+                error: "\x1b[1;31m",
+                warning: "\x1b[1;33m",
+                note: "\x1b[1;36m",
+                gutter: "\x1b[1;34m",
+                secondary: "\x1b[36m",
+                repair: "\x1b[1;32m",
+            },
+        }
+    }
+
+    pub(crate) const fn severity_color(self, severity: Severity) -> &'static str {
+        match severity {
+            Severity::Error => self.error,
+            Severity::Warning => self.warning,
+            Severity::Note => self.note,
+        }
+    }
+}
 
 /// Maximum derivation steps printed verbatim for non-cycle diagnostics
 /// (`design/04-07 §3.1`).
 const MAX_VERBATIM_DERIVATION: usize = 5;
 
 fn is_cycle_diagnostic(diag: &DiagDoc) -> bool {
-    contains_ascii_ci(diag.code.as_str(), "cycle")
-        || contains_ascii_ci(&diag.headline, "cycle")
-        || contains_ascii_ci(&diag.headline, "cyclic")
+    diag.code.is_cycle_code()
 }
 
 pub(crate) fn write_derivation(out: &mut String, diag: &DiagDoc, sources: &SourceMap, p: Palette) {

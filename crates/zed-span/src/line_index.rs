@@ -14,7 +14,18 @@
 
 use std::borrow::Cow;
 
-use crate::{BytePos, LineCol};
+use crate::{BytePos, LineCol, SpanError};
+
+/// Maximum source byte length accepted by [`SourceMap`] and [`LineIndex::try_new`]
+/// (`u32::MAX - 1`), ensuring all 1-based EOF columns (`len + 1`) and 1-based line
+/// numbers (`<= len + 1`) fit in `u32` without saturating or aliasing.
+pub(crate) const MAX_SOURCE_LEN: usize = (u32::MAX - 1) as usize;
+
+/// Returns `true` when `len` fits within the non-aliasing `u32` source length contract.
+#[inline]
+pub(crate) const fn is_valid_source_len(len: usize) -> bool {
+    len <= MAX_SOURCE_LEN
+}
 
 /// Log2 of the coarse block stride in bytes (`1 << 7 = 128` bytes per block).
 const BLOCK_SHIFT: u32 = 7;
@@ -102,18 +113,33 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
+    /// Builds a line index for `source` in a single `O(n)` byte scan,
+    /// rejecting sources whose byte length exceeds `u32::MAX - 1` so 1-based
+    /// line and column coordinates can never saturate or alias.
+    pub fn try_new(source: &str) -> Result<Self, SpanError> {
+        if !is_valid_source_len(source.len()) {
+            return Err(SpanError::FileTooLarge {
+                name: "<anonymous>".to_owned(),
+                len: source.len(),
+            });
+        }
+        Ok(Self::new(source))
+    }
+
     /// Builds a line index for `source` in a single `O(n)` byte scan.
     ///
     /// Recognizes `\r\n`, bare `\r`, and `\n` each as a single line break while
-    /// preserving original byte offsets verbatim.
+    /// preserving original byte offsets verbatim. Prefer [`Self::try_new`] for
+    /// untrusted input sizes exceeding `u32::MAX - 1` bytes.
     #[must_use]
     pub fn new(source: &str) -> Self {
-        let text_len = u32::try_from(source.len()).unwrap_or(u32::MAX);
+        let clamped_len = source.len().min(MAX_SOURCE_LEN);
+        let text_len = u32::try_from(clamped_len).unwrap_or(u32::MAX - 1);
         let num_blocks = ((text_len >> BLOCK_SHIFT) as usize) + 1;
         let mut line_starts = vec![0u32];
         let mut line_blocks = Vec::with_capacity(num_blocks);
         let mut cont_bytes = Vec::new();
-        let bytes = source.as_bytes();
+        let bytes = &source.as_bytes()[..clamped_len];
 
         for (idx, &byte) in bytes.iter().enumerate() {
             // Invariant: before inspecting `bytes[idx]`, `line_starts` contains

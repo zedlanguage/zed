@@ -4,6 +4,80 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use super::{Int, IntRepr};
+use crate::NumError;
+
+/// Exact lower bound `1 + (base_bits - 1) * exp` on `bit_len(|base|^exp)` for
+/// `|base| >= 2` (`base_bits >= 2`) and `exp >= 1` (`A1-08`).
+///
+/// Returns `None` if the lower bound overflows `u64`.
+pub(crate) fn pow_min_result_bits(base_bits: u64, exp: u64) -> Option<u64> {
+    let step = base_bits.saturating_sub(1).max(1);
+    step.checked_mul(exp)?.checked_add(1)
+}
+
+/// Bounded binary exponentiation by squaring for any `u64` exponent (`A1-08`).
+pub(crate) fn pow_squaring_checked(
+    base: &Int,
+    mut exp: u64,
+    max_bits: u64,
+) -> Result<Int, NumError> {
+    let mut acc = Int::one();
+    let mut cur = base.clone();
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = acc.mul(&cur);
+            if acc.bit_len() > max_bits {
+                return Err(NumError::ExponentOverflow { max_bits });
+            }
+        }
+        exp >>= 1;
+        if exp > 0 {
+            cur = cur.mul(&cur);
+            if cur.bit_len() > max_bits {
+                return Err(NumError::ExponentOverflow { max_bits });
+            }
+        }
+    }
+    Ok(acc)
+}
+
+pub(crate) fn int_pow_checked(base: &Int, exp: &Int, max_bits: u64) -> Result<Int, NumError> {
+    if exp.is_negative() {
+        return Err(NumError::NegativeExponent);
+    }
+    if exp.is_zero() {
+        return if max_bits == 0 {
+            Err(NumError::ExponentOverflow { max_bits })
+        } else {
+            Ok(Int::one())
+        };
+    }
+    match base.0 {
+        IntRepr::Small(0) => return Ok(Int::zero()),
+        IntRepr::Small(1) => {
+            return if max_bits == 0 {
+                Err(NumError::ExponentOverflow { max_bits })
+            } else {
+                Ok(Int::one())
+            };
+        }
+        IntRepr::Small(-1) => {
+            return if max_bits == 0 {
+                Err(NumError::ExponentOverflow { max_bits })
+            } else {
+                Ok(Int(IntRepr::Small(if exp.is_odd() { -1 } else { 1 })))
+            };
+        }
+        _ => {}
+    }
+    let Some(e) = exp.to_u64() else {
+        return Err(NumError::ExponentOverflow { max_bits });
+    };
+    if pow_min_result_bits(base.bit_len(), e).is_none_or(|min_b| min_b > max_bits) {
+        return Err(NumError::ExponentOverflow { max_bits });
+    }
+    pow_squaring_checked(base, e, max_bits)
+}
 
 impl Int {
     /// Exact conversion to `i8` if in range.
@@ -169,5 +243,16 @@ mod tests {
             hash_bigint_canonical(&BigInt::from(v), &mut h_big);
             assert_eq!(hash_of(&small), h_big.finish());
         }
+        // `A1-08`: large-exponent admission arithmetic without allocating 512 MB.
+        assert_eq!(
+            super::pow_min_result_bits(2, 1u64 << 32),
+            Some((1u64 << 32) + 1)
+        );
+        assert_eq!(super::pow_min_result_bits(64, u64::MAX), None);
+        // Exercise intermediate squaring overflow inside `pow_squaring_checked`.
+        assert_eq!(
+            super::pow_squaring_checked(&Int::from(3), 4, 4),
+            Err(crate::NumError::ExponentOverflow { max_bits: 4 })
+        );
     }
 }

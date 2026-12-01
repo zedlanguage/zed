@@ -21,6 +21,13 @@ impl Rat {
     /// linear `O(n)` scaling on typical inputs while preserving `O(n log n)`
     /// worst-case exactness on adversarial ties.
     pub fn sort_slice(slice: &mut [Self]) {
+        // Rule 4 equal-output crossovers (`C1-13`):
+        // 1. Every `Rat` is canonical (`den > 0`, `gcd(|num|, den) == 1`, canonical `Int`),
+        //    so `Eq` is structural identity and unstable tie order is unobservable:
+        //    `sort_unstable(x) == radix_plus_tie_refine(x)` for all slices `x`.
+        // 2. Both `exact_f64_top32_key` (when `|num|, den <= 2^53`) and `trunc_f32_total_key`
+        //    are provably weakly monotone in mathematical `Rat::cmp`, and equal-key tie runs
+        //    are refined by exact `Rat::cmp`, yielding the identical sorted sequence.
         if slice.len() < 128 {
             slice.sort_unstable();
             return;

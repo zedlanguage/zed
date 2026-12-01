@@ -309,6 +309,22 @@ fn dominators_and_frontiers_diamond_loops_unreachable_and_50k_chain() {
         Err(DsError::NodeOutOfBounds { .. })
     ));
 
+    // A1-10: querying `dom_frontiers` with a smaller or equal-sized unrelated graph
+    // never panics and returns empty frontiers.
+    let g_four = DiGraph::from_edges(
+        4,
+        &[
+            (NodeId(0), NodeId(3)),
+            (NodeId(3), NodeId(1)),
+            (NodeId(1), NodeId(2)),
+        ],
+    );
+    let dom_four = Dominators::compute(&g_four, NodeId(0)).unwrap();
+    let g_two = DiGraph::from_edges(2, &[(NodeId(0), NodeId(1)), (NodeId(1), NodeId(0))]);
+    assert_eq!(dom_four.dom_frontiers(&g_two), vec![vec![], vec![]]);
+    let g_four_other = DiGraph::from_edges(4, &[(NodeId(0), NodeId(1)), (NodeId(1), NodeId(0))]);
+    assert_eq!(dom_four.dom_frontiers(&g_four_other), vec![vec![]; 4]);
+
     // Entry with two loop back-edges: DF[entry] contains entry itself.
     let entry_loop = DiGraph::from_edges(
         3,

@@ -75,10 +75,10 @@ impl<I: Id, T> Arena<I, T> {
     }
 
     /// Allocates `value` in the arena, returning its typed [`Id`] or
-    /// [`DsError::CapacityOverflow`] if `u32::MAX` handles are exhausted.
+    /// [`DsError::CapacityOverflow`] if `u32::MAX - 1` handles are exhausted
+    /// (reserving `u32::MAX` as sentinel for [`Self::push`]).
     pub fn try_push(&mut self, value: T) -> Result<I, DsError> {
-        let raw = u32::try_from(self.items.len())
-            .map_err(|_| DsError::CapacityOverflow { what: "arena" })?;
+        let raw = checked_arena_next_id(self.items.len())?;
         self.items.push(value);
         Ok(I::from_u32(raw))
     }
@@ -261,16 +261,19 @@ impl<I: Id, V> DenseMap<I, V> {
     }
 
     /// Returns a mutable reference to the value at `id`, inserting `f()` if absent.
+    ///
+    /// Unwind-safe: `self.len` is incremented only after `f()` returns normally.
     pub fn get_or_insert_with(&mut self, id: I, f: impl FnOnce() -> V) -> &mut V {
         let idx = id.index();
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, || None);
         }
-        let slot = &mut self.slots[idx];
-        if slot.is_none() {
-            self.len += 1;
-        }
-        slot.get_or_insert_with(f)
+        let len = &mut self.len;
+        self.slots[idx].get_or_insert_with(|| {
+            let value = f();
+            *len += 1;
+            value
+        })
     }
 
     /// Iterates over `(id, &value)` pairs in deterministic ascending [`Id`] order.
@@ -297,5 +300,31 @@ impl<I: Id, V> DenseMap<I, V> {
     /// Iterates over present values in deterministic ascending [`Id`] order.
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
         self.iter().map(|(_, v)| v)
+    }
+}
+
+fn checked_arena_next_id(len: usize) -> Result<u32, DsError> {
+    let raw = u32::try_from(len).map_err(|_| DsError::CapacityOverflow { what: "arena" })?;
+    if raw == u32::MAX {
+        return Err(DsError::CapacityOverflow { what: "arena" });
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_try_push_reserves_u32_max_sentinel() {
+        assert_eq!(checked_arena_next_id(0), Ok(0));
+        assert_eq!(
+            checked_arena_next_id((u32::MAX - 1) as usize),
+            Ok(u32::MAX - 1)
+        );
+        assert_eq!(
+            checked_arena_next_id(u32::MAX as usize),
+            Err(DsError::CapacityOverflow { what: "arena" })
+        );
     }
 }

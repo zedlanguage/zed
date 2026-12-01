@@ -160,6 +160,9 @@ impl CanonF64 {
     /// using an 8-pass LSD radix sort for slices of length `>= 128` (and
     /// `sort_unstable` for small slices).
     pub fn sort_slice(slice: &mut [Self]) {
+        // Rule 4 equal-output crossover (`C1-13`): `CanonF64` canonicalizes every NaN to
+        // `CANON_F64_NAN_BITS` so `Eq` is bitwise identity (`total_order_key` is a bijection
+        // onto `u64`), making unstable tie order unobservable: `sort_unstable(x) == radix(x)`.
         if slice.len() < 128 {
             slice.sort_unstable();
             return;
