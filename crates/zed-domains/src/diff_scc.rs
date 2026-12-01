@@ -10,6 +10,7 @@ use zed_num::Int;
 
 use crate::constraint::VarId;
 use crate::diff_graph::{DiffUnsatWitness, WeightedCsr, relax_edge};
+use crate::diff_scc_bfct::solve_mixed_scc;
 
 /// Structural solver dispatch class for a single Tarjan SCC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub(crate) fn prepare_sccs(
         } else {
             let slot_map = local_idx.get_or_insert_with(|| build_local_indices(scc, var_count));
             let pot_buf = potentials.get_or_insert_with(|| vec![Int::zero(); var_count]);
-            bellman_ford_scc(csr, scc, cid, comp, slot_map, pot_buf)?;
+            solve_mixed_scc(csr, &scc.component_of, cid, comp, slot_map, pot_buf)?;
             kinds.push(SccKind::Reweighted);
         }
     }
@@ -132,88 +133,6 @@ fn trace_simple_cycle_vars(
         cur = nv;
     }
     cycle
-}
-
-/// Exact per-SCC Bellman–Ford negative-cycle detector and Johnson potential solver.
-///
-/// Rule 4 complexity bound: runs at most `|C|` edge-relaxation rounds over the
-/// internal edges `E_C` of a single multi-cycle negative-edge SCC `C`, taking
-/// `O(|C| * |E_C|)` worst-case time (with immediate early exit upon convergence).
-/// Because program difference graphs are partitioned by Tarjan SCCs into
-/// decoupled components and acyclic/simple-cycle/non-negative SCCs dispatch to
-/// `O(|C|)` / `O((|C| + |E_C|) log |C|)` fast paths, sparse program graphs with
-/// bounded coupled SCC size `|C| = O(1)` remain strictly `O((V + E) log V)` overall.
-fn bellman_ford_scc(
-    csr: &WeightedCsr,
-    scc: &SccResult,
-    cid: u32,
-    comp: &[NodeId],
-    local_idx: &[usize],
-    potentials: &mut [Int],
-) -> Result<(), DiffUnsatWitness> {
-    let k = comp.len();
-    let mut edges: Vec<(usize, usize, &Int)> = Vec::new();
-    for (lu, &u) in comp.iter().enumerate() {
-        for (v, w) in csr.outgoing(u) {
-            if scc.component_of[v.index()] == cid {
-                edges.push((lu, local_idx[v.index()], w));
-            }
-        }
-    }
-
-    let mut dist = vec![Int::zero(); k];
-    let mut pred: Vec<Option<(usize, usize)>> = vec![None; k];
-    for round in 0..k {
-        let mut updated: Option<usize> = None;
-        for (ei, &(lu, lv, w)) in edges.iter().enumerate() {
-            let cand = dist[lu].add(w);
-            if cand < dist[lv] {
-                dist[lv] = cand;
-                pred[lv] = Some((lu, ei));
-                updated = Some(lv);
-            }
-        }
-        let Some(last) = updated else {
-            for (li, &u) in comp.iter().enumerate() {
-                potentials[u.index()] = dist[li].clone();
-            }
-            return Ok(());
-        };
-        if round + 1 == k {
-            return Err(extract_negative_cycle(comp, &edges, &pred, last));
-        }
-    }
-    Ok(())
-}
-
-fn extract_negative_cycle(
-    comp: &[NodeId],
-    edges: &[(usize, usize, &Int)],
-    pred: &[Option<(usize, usize)>],
-    start: usize,
-) -> DiffUnsatWitness {
-    let mut cur = start;
-    for _ in 0..comp.len() {
-        if let Some((prev, _)) = pred[cur] {
-            cur = prev;
-        }
-    }
-    let anchor = cur;
-    let mut rev_nodes: Vec<VarId> = Vec::new();
-    let mut total_weight = Int::zero();
-    while let Some((prev, ei)) = pred[cur] {
-        rev_nodes.push(VarId(comp[prev].0));
-        total_weight = total_weight.add(edges[ei].2);
-        cur = prev;
-        if cur == anchor {
-            break;
-        }
-    }
-    rev_nodes.reverse();
-    DiffUnsatWitness::NegativeCycle {
-        cycle: rev_nodes,
-        total_weight,
-    }
 }
 
 /// Propagates shortest-path potentials across all SCCs in topological order

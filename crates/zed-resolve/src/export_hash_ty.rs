@@ -8,11 +8,12 @@
 use zed_hash::{FastHashMap, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{
-    Annot, AstArena, CallArg, Pat, PatField, PatId, Type, TypeArg, TypeId, TypeParamDecl,
+    Annot, AstArena, CallArg, Pat, PatField, PatId, StructField, Type, TypeArg, TypeId,
+    TypeParamDecl,
 };
 
 use crate::export_hash::{HashWork, LocalHashEnv};
-use crate::export_hash_expr::hash_type_path;
+use crate::export_hash_expr::hash_local_ref;
 
 /// `O(1)`-lookup alpha-renaming environment backed by per-symbol slot stacks
 /// and a scope undo trail (lookup-only hash map; never iterated).
@@ -83,12 +84,16 @@ pub(crate) fn hash_annots(
 pub(crate) fn hash_type_params(
     params: &[TypeParamDecl],
     interner: &StringInterner,
+    ty_alpha: &mut AlphaScope,
     h: &mut Hasher,
 ) {
     h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
     for p in params {
+        let slot = ty_alpha.bind(p.name);
         h.write_bool(p.positional);
-        if !p.positional {
+        if p.positional {
+            h.write_u32(slot);
+        } else {
             h.write_str(interner.resolve_or_empty(p.name));
         }
     }
@@ -128,6 +133,7 @@ pub(crate) fn hash_step_type(
     id: TypeId,
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
+    ty_alpha: &AlphaScope,
     h: &mut Hasher,
     work: &mut Vec<HashWork>,
 ) {
@@ -137,11 +143,11 @@ pub(crate) fn hash_step_type(
     match ty {
         Type::Name(path) => {
             h.write_tag(0x70);
-            hash_type_path(path, interner, local_env, h);
+            hash_type_path(path, interner, local_env, ty_alpha, h);
         }
         Type::Apply { path, args } => {
             h.write_tag(0x71);
-            hash_type_path(path, interner, local_env, h);
+            hash_type_path(path, interner, local_env, ty_alpha, h);
             hash_type_args(args, interner, h, work);
         }
         Type::Atom(sym) => hash_lit(0x72, *sym, interner, h),
@@ -244,11 +250,16 @@ fn hash_type_list(tag: u8, items: &[TypeId], h: &mut Hasher, work: &mut Vec<Hash
     work.extend(items.iter().rev().copied().map(HashWork::Type));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pattern alpha-hasher updates shared hasher, value/type alpha scopes, and worklist"
+)]
 pub(crate) fn hash_step_pat(
     arena: &AstArena,
     id: PatId,
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
+    ty_alpha: &AlphaScope,
     h: &mut Hasher,
     alpha: &mut AlphaScope,
     work: &mut Vec<HashWork>,
@@ -270,7 +281,7 @@ pub(crate) fn hash_step_pat(
         Pat::Rat { neg, text } => hash_signed_lit(0x94, *neg, *text, interner, h),
         Pat::Float { neg, text } => hash_signed_lit(0x95, *neg, *text, interner, h),
         Pat::String(s) => hash_lit(0x96, *s, interner, h),
-        other => hash_step_pat_compound(other, interner, local_env, h, work),
+        other => hash_step_pat_compound(other, interner, local_env, ty_alpha, h, work),
     }
 }
 
@@ -278,6 +289,7 @@ fn hash_step_pat_compound(
     pat: &Pat,
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
+    ty_alpha: &AlphaScope,
     h: &mut Hasher,
     work: &mut Vec<HashWork>,
 ) {
@@ -297,7 +309,7 @@ fn hash_step_pat_compound(
         }
         Pat::Ctor { path, fields } => {
             h.write_tag(0x98);
-            hash_type_path(path, interner, local_env, h);
+            hash_type_path(path, interner, local_env, ty_alpha, h);
             hash_pat_fields(fields, interner, h, work);
         }
         Pat::Tuple(items) => hash_pat_list(0x99, items, h, work),
@@ -392,5 +404,83 @@ pub(crate) fn hash_sym_slice(syms: &[SymId], interner: &StringInterner, h: &mut 
     h.write_u64(u64::try_from(syms.len()).unwrap_or(u64::MAX));
     for &s in syms {
         h.write_str(interner.resolve_or_empty(s));
+    }
+}
+
+pub(crate) fn hash_type_path(
+    path: &[SymId],
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    ty_alpha: &AlphaScope,
+    h: &mut Hasher,
+) {
+    if let [sym] = path {
+        if let Some(slot) = ty_alpha.lookup(*sym) {
+            h.write_tag(0x69);
+            h.write_u32(slot);
+        } else {
+            h.write_tag(0x6A);
+            hash_local_ref(*sym, interner, local_env, h);
+        }
+    } else {
+        h.write_tag(0x6B);
+        hash_sym_slice(path, interner, h);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "struct alpha-hasher hashes header, fields, and local type imports into shared hasher"
+)]
+pub(crate) fn hash_struct_decl(
+    name: SymId,
+    include_name: bool,
+    type_params: &[TypeParamDecl],
+    fields: &[StructField],
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    ty_alpha: &mut AlphaScope,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_tag(0x04);
+    if include_name {
+        h.write_str(interner.resolve_or_empty(name));
+    }
+    ty_alpha.push_scope();
+    work.push(HashWork::PopTypeScope);
+    hash_type_params(type_params, interner, ty_alpha, h);
+    h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
+    for field in fields.iter().rev() {
+        match field {
+            StructField::Typed {
+                local,
+                name: fname,
+                ty,
+                default,
+                ..
+            } => {
+                h.write_tag(0x10);
+                h.write_bool(*local);
+                h.write_bool(default.is_some());
+                h.write_str(interner.resolve_or_empty(*fname));
+                if let Some(d) = default {
+                    work.push(HashWork::Expr(*d));
+                }
+                work.push(HashWork::Type(*ty));
+            }
+            StructField::Import { path, args, .. } => {
+                h.write_tag(0x11);
+                hash_type_path(path, interner, local_env, ty_alpha, h);
+                h.write_u64(u64::try_from(args.len()).unwrap_or(u64::MAX));
+                for arg in args.iter().rev() {
+                    h.write_bool(arg.name.is_some());
+                    if let Some(n) = arg.name {
+                        h.write_str(interner.resolve_or_empty(n));
+                    }
+                    work.push(HashWork::Type(arg.ty));
+                }
+            }
+        }
     }
 }

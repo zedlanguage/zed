@@ -114,10 +114,14 @@ fn function_subtyping_overloaded_arrows_and_refusals() {
 
     let empty_fn = arena.func([arena.int_ty], arena.never);
     let vacuous_fn = arena.func([arena.never], arena.never);
+    let never_to_int = arena.func([arena.never], arena.int_ty);
     assert_eq!(is_empty(&arena, empty_fn), Ok(true));
     assert_eq!(is_subtype(&arena, empty_fn, f_sub), Ok(true));
     assert_eq!(is_empty(&arena, vacuous_fn), Ok(false));
-    assert_eq!(is_subtype(&arena, f_sub, vacuous_fn), Ok(true));
+    // `f_sub = int .. _ -> int[0..=5]` does NOT subtype `never .. _ -> never` (`R1 <: R2` required).
+    assert_eq!(is_subtype(&arena, f_sub, vacuous_fn), Ok(false));
+    assert_eq!(is_subtype(&arena, f_sub, never_to_int), Ok(true));
+    assert_eq!(is_subtype(&arena, vacuous_fn, never_to_int), Ok(true));
     assert_eq!(is_subtype(&arena, vacuous_fn, f_sub), Ok(false));
 
     let f2 = arena.func([arena.int_ty, arena.bool_ty], arena.int_ty);

@@ -194,7 +194,7 @@ import m;
 import m.{swap, DupTy};
 import m2.{DupTy};
 
-use_all(p: m.Pair(int, int), bad: nope.Missing) -> int {
+use_all(p: m.Pair(int, int), bad: nope.Missing, amb: DupTy) -> int {
     m.port_out <- 1;
     a = m.over(1);
     b = p.swap();
@@ -264,13 +264,11 @@ use_all(p: m.Pair(int, int), bad: nope.Missing) -> int {
     assert!(saw_ty_err);
     assert!(c_res.pat_resolution(zed_syntax::ast::PatId(0)).is_none());
 
-    // Duplicate selective type import `DupTy` + unknown qualified type `nope.Missing`.
+    // Conflicting selective type imports `DupTy` defer AmbiguousName to use site (A3-16)
+    // + unknown qualified type `nope.Missing`.
     assert!(ws.errors.iter().any(|e| matches!(
         e,
-        ResolveError::DuplicateDef {
-            namespace: Namespace::Type,
-            ..
-        }
+        ResolveError::AmbiguousName { candidates, .. } if candidates.len() == 2
     )));
     assert!(
         ws.errors

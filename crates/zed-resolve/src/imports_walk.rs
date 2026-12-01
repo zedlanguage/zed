@@ -1,12 +1,15 @@
 //! Exhaustive iterative AST import extractor backing [`crate::imports`].
 
+use zed_ds::DenseMap;
 use zed_span::Span;
 use zed_syntax::ast::{
     Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId, StructField,
 };
 
-use crate::imports::import_decl_to_spec;
-use crate::units::ImportSpec;
+use crate::imports::{extract_imports_from_ast, import_decl_to_spec};
+use crate::lookup::WorkspaceUnitInput;
+use crate::model::UnitId;
+use crate::units::{ImportSpec, UnitGraph};
 
 enum ImpWork {
     Decl(DeclId),
@@ -232,4 +235,53 @@ fn push_call_args(args: &[CallArg], work: &mut Vec<ImpWork>) {
             work.push(ImpWork::Expr(v));
         }
     }
+}
+
+pub(crate) fn register_workspace_inputs<'a>(
+    graph: &mut UnitGraph,
+    inputs: &[WorkspaceUnitInput<'a>],
+) -> DenseMap<UnitId, WorkspaceUnitInput<'a>> {
+    let mut input_map: DenseMap<UnitId, WorkspaceUnitInput<'a>> =
+        DenseMap::with_capacity(inputs.len());
+    for &inp in inputs {
+        let _ = input_map.insert(inp.unit, inp);
+        if graph
+            .unit(inp.unit)
+            .is_some_and(|info| info.imports.is_empty())
+        {
+            for spec in extract_imports_from_ast(inp.arena, inp.top_decls) {
+                graph.add_import(inp.unit, spec);
+            }
+        }
+    }
+    input_map
+}
+
+pub(crate) fn build_workspace_topo_graph(
+    graph: &UnitGraph,
+    input_map: &DenseMap<UnitId, WorkspaceUnitInput<'_>>,
+) -> UnitGraph {
+    let mut topo = UnitGraph::new();
+    for (uid, info) in graph.iter() {
+        let tid = topo.add_unit(info.path.clone());
+        for cap in info.granted_capabilities.iter() {
+            topo.grant_capability(tid, cap);
+        }
+        for cap in info.required_capabilities.iter() {
+            topo.require_capability(tid, cap);
+        }
+        let mut seen_spans = zed_hash::FastHashSet::default();
+        for spec in &info.imports {
+            seen_spans.insert(spec.span);
+            topo.add_import(tid, spec.clone());
+        }
+        if let Some(&inp) = input_map.get(uid) {
+            for spec in extract_all_imports_from_ast(inp.arena, inp.top_decls) {
+                if seen_spans.insert(spec.span) {
+                    topo.add_import(tid, spec);
+                }
+            }
+        }
+    }
+    topo
 }

@@ -26,7 +26,6 @@ pub(crate) struct FnDisjState {
 enum FnDisjPhase {
     StartPos,
     AwaitFastRet { fast_idx: usize },
-    AwaitFastParamsEmpty,
     AwaitSelfEmpty,
     AwaitFallbackNeg { neg_idx: usize },
 }
@@ -89,13 +88,6 @@ pub(crate) fn step_fn_disj(
             }
             step_disj_try_fast(arena, state, fast_idx + 1, stack, vals)
         }
-        FnDisjPhase::AwaitFastParamsEmpty => {
-            if vals.pop().unwrap_or(false) {
-                state.pos_idx += 1;
-                return step_disj_start(arena, state, stack, vals);
-            }
-            step_disj_self_empty(arena, state, stack, vals)
-        }
         FnDisjPhase::AwaitSelfEmpty => {
             if vals.pop().unwrap_or(false) {
                 state.pos_idx += 1;
@@ -138,19 +130,13 @@ fn step_disj_try_fast(
         vals.push(true);
         return Ok(());
     };
-    if let Some(rets) = state.neg_by_params.get(params.as_ref()) {
-        if let Some(&r2) = rets.get(fast_idx) {
-            state.phase = FnDisjPhase::AwaitFastRet { fast_idx };
-            stack.push(EmptyGoal::FnDisj(Box::new(state)));
-            stack.push(EmptyGoal::Subtype(*ret, r2));
-            return Ok(());
-        }
-        if fast_idx == rets.len() && !rets.is_empty() {
-            state.phase = FnDisjPhase::AwaitFastParamsEmpty;
-            stack.push(EmptyGoal::FnDisj(Box::new(state)));
-            stack.push(params_empty_goal(params));
-            return Ok(());
-        }
+    if let Some(rets) = state.neg_by_params.get(params.as_ref())
+        && let Some(&r2) = rets.get(fast_idx)
+    {
+        state.phase = FnDisjPhase::AwaitFastRet { fast_idx };
+        stack.push(EmptyGoal::FnDisj(Box::new(state)));
+        stack.push(EmptyGoal::Subtype(*ret, r2));
+        return Ok(());
     }
     step_disj_self_empty(arena, state, stack, vals)
 }
@@ -307,21 +293,55 @@ fn arrow_self_empty_goal(params: &[TypeId], ret: TypeId) -> EmptyGoal {
 }
 
 fn arrow_sub_goal(p1: &[TypeId], r1: TypeId, p2: &[TypeId], r2: TypeId) -> EmptyGoal {
-    let mut and_parts = Vec::with_capacity(p1.len() + 1);
-    and_parts.push(EmptyGoal::Subtype(r1, r2));
-    for (&a, &b) in p1.iter().zip(p2.iter()).rev() {
-        and_parts.push(EmptyGoal::Subtype(b, a));
+    if p1.len() <= 1 {
+        let mut and_parts = Vec::with_capacity(p1.len() + 1);
+        for (&a, &b) in p1.iter().zip(p2.iter()).rev() {
+            and_parts.push(EmptyGoal::Subtype(b, a));
+        }
+        and_parts.push(EmptyGoal::Subtype(r1, r2));
+        return EmptyGoal::All {
+            pending: and_parts,
+            memo: None,
+        };
     }
-    EmptyGoal::Any {
-        pending: vec![
-            EmptyGoal::All {
-                pending: and_parts,
-                memo: None,
-            },
-            params_empty_goal(p2),
-        ],
+    let dom_ok = EmptyGoal::Any {
+        pending: vec![params_sub_goal(p2, p1), params_empty_goal(p2)],
+        memo: None,
+    };
+    EmptyGoal::All {
+        pending: vec![dom_ok, EmptyGoal::Subtype(r1, r2)],
         memo: None,
     }
+}
+
+/// Checks codomain coverage when a negative arrow's parameter domain is empty
+/// (`design/04-01 §2.4`: open permission `U = _` always enforces `R1 <: R2`).
+pub(crate) fn empty_domain_ret_goal(
+    pos_arrows: &[(Vec<TypeId>, TypeId)],
+    has_overlap: bool,
+    neg_ret: TypeId,
+) -> EmptyGoal {
+    let mut or_goals: Vec<EmptyGoal> = pos_arrows
+        .iter()
+        .map(|&(_, r)| EmptyGoal::Subtype(r, neg_ret))
+        .collect();
+    if has_overlap && pos_arrows.len() == 2 {
+        or_goals.push(EmptyGoal::ConjDiff {
+            pos: vec![pos_arrows[0].1, pos_arrows[1].1],
+            neg: vec![neg_ret],
+        });
+    }
+    or_goals.reverse();
+    EmptyGoal::Any {
+        pending: or_goals,
+        memo: None,
+    }
+}
+
+pub(crate) fn fast_params_carrier_disjoint(arena: &TypeArena, a: &[TypeId], b: &[TypeId]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .any(|(&x, &y)| !arena.carriers(x).intersects(arena.carriers(y)))
 }
 
 pub(crate) fn params_disjoint_goal(a: &[TypeId], b: &[TypeId]) -> EmptyGoal {

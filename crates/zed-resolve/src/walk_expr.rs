@@ -1,13 +1,14 @@
 //! Iterative statement and expression resolution steps for [`WalkCtx`].
 
+use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
     Annot, BindTarget, CallArg, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
     RecordField, Stmt, StmtId, TypeId,
 };
 
-use crate::model::{Resolution, ResolveError, ScopeKind};
-use crate::walk::{WalkCtx, Work};
+use crate::model::{Resolution, ResolveError, ScopeKind, UnitId};
+use crate::walk::{PunSite, WalkCtx, Work};
 
 impl WalkCtx<'_> {
     pub(crate) fn step_stmt(&mut self, id: StmtId, work: &mut Vec<Work>) {
@@ -92,7 +93,7 @@ impl WalkCtx<'_> {
                 self.step_field_access(id, *receiver, *field, span, work);
             }
             Expr::Tuple(items) | Expr::Array(items) => push_exprs_rev(items, work),
-            Expr::Record(fields) => push_record_fields(fields, work),
+            Expr::Record(fields) => push_record_fields(id, fields, work),
             Expr::Block { stmts, tail } => push_block(stmts, *tail, span, work),
             Expr::Lambda { params, body } => push_lambda(params, *body, span, work),
             Expr::If {
@@ -129,16 +130,24 @@ fn push_opt_pair(first: ExprId, second: Option<ExprId>, work: &mut Vec<Work>) {
 
 fn push_call(call_id: ExprId, callee: ExprId, args: &[CallArg], work: &mut Vec<Work>) {
     work.push(Work::PropagateCall { call_id, callee });
-    push_call_args(args, work);
+    push_call_args(Some(call_id), args, work);
     work.push(Work::Expr(callee));
 }
 
-pub(crate) fn push_call_args(args: &[CallArg], work: &mut Vec<Work>) {
-    for arg in args.iter().rev() {
+pub(crate) fn push_call_args(call_id: Option<ExprId>, args: &[CallArg], work: &mut Vec<Work>) {
+    for (idx, arg) in args.iter().enumerate().rev() {
         if let Some(val) = arg.value {
             work.push(Work::Expr(val));
         } else if let Some(label) = arg.label {
+            let site = match call_id {
+                Some(expr) => PunSite::CallArg {
+                    expr,
+                    idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                },
+                None => PunSite::Annot,
+            };
             work.push(Work::ResolvePun {
+                site,
                 name: label,
                 span: arg.span,
             });
@@ -169,7 +178,7 @@ pub(crate) fn push_bind_decl(
 }
 
 pub(crate) fn push_annot_args(annot: &Annot, work: &mut Vec<Work>) {
-    push_call_args(&annot.args, work);
+    push_call_args(None, &annot.args, work);
 }
 
 fn push_exprs_rev(items: &[ExprId], work: &mut Vec<Work>) {
@@ -178,12 +187,16 @@ fn push_exprs_rev(items: &[ExprId], work: &mut Vec<Work>) {
     }
 }
 
-fn push_record_fields(fields: &[RecordField], work: &mut Vec<Work>) {
-    for field in fields.iter().rev() {
+fn push_record_fields(expr_id: ExprId, fields: &[RecordField], work: &mut Vec<Work>) {
+    for (idx, field) in fields.iter().enumerate().rev() {
         if let Some(val) = field.value {
             work.push(Work::Expr(val));
         } else {
             work.push(Work::ResolvePun {
+                site: PunSite::RecordField {
+                    expr: expr_id,
+                    idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                },
                 name: field.name,
                 span: field.span,
             });
@@ -327,5 +340,120 @@ impl crate::walk::WalkCtx<'_> {
             span,
             work,
         );
+    }
+
+    pub(crate) fn bind_nested_value(
+        &mut self,
+        name: zed_intern::SymId,
+        kind: crate::model::DefKind,
+        local: bool,
+        span: Span,
+        overloadable: bool,
+        decl_id: zed_syntax::ast::DeclId,
+    ) {
+        let vis = if local {
+            crate::model::Visibility::Local
+        } else {
+            crate::model::Visibility::Public
+        };
+        match self
+            .env
+            .define_value(name, kind, vis, span, false, overloadable)
+        {
+            Ok(def_id) => self.record_decl_def(decl_id, def_id),
+            Err(err) => self.errors.push(err),
+        }
+    }
+
+    pub(crate) fn step_method_call(
+        &mut self,
+        call_id: ExprId,
+        receiver: ExprId,
+        method: SymId,
+        args: &[CallArg],
+        span: Span,
+        work: &mut Vec<Work>,
+    ) {
+        if let Some(target_unit) = self.unit_qualifier_receiver(receiver) {
+            let _ = self
+                .expr_res
+                .insert(receiver.0, Resolution::UnitQual(target_unit));
+            let res = self.resolve_unit_value_member(target_unit, method, span);
+            let _ = self.expr_res.insert(call_id.0, res);
+            push_call_args(Some(call_id), args, work);
+            return;
+        }
+        // C3-10: Do not emit UnresolvedName when UFCS candidates are empty so
+        // callable record/struct fields (`h.on_click(42)`) reach typechecking.
+        self.record_ufcs_resolution(call_id, method);
+        push_call_args(Some(call_id), args, work);
+        work.push(Work::Expr(receiver));
+    }
+
+    pub(crate) fn step_field_access(
+        &mut self,
+        expr_id: ExprId,
+        receiver: ExprId,
+        field: SymId,
+        span: Span,
+        work: &mut Vec<Work>,
+    ) {
+        if let Some(target_unit) = self.unit_qualifier_receiver(receiver) {
+            let _ = self
+                .expr_res
+                .insert(receiver.0, Resolution::UnitQual(target_unit));
+            let res = self.resolve_unit_value_member(target_unit, field, span);
+            let _ = self.expr_res.insert(expr_id.0, res);
+            return;
+        }
+        self.record_ufcs_resolution(expr_id, field);
+        work.push(Work::Expr(receiver));
+    }
+
+    fn record_ufcs_resolution(&mut self, expr_id: ExprId, method_name: SymId) {
+        if let Some(set_id) = self.env.lookup_ufcs_set(method_name) {
+            let _ = self.ufcs_sets.insert(expr_id.0, set_id);
+            let candidates = self
+                .env
+                .overloads
+                .get(set_id)
+                .map_or_else(Vec::new, |s| s.candidates.clone());
+            let _ = self.expr_res.insert(
+                expr_id.0,
+                Resolution::Ufcs {
+                    method_name,
+                    candidates,
+                },
+            );
+        }
+    }
+
+    fn unit_qualifier_receiver(&self, receiver: ExprId) -> Option<UnitId> {
+        let Some(Expr::Name(sym)) = self.arena.expr(receiver) else {
+            return None;
+        };
+        if self.env.has_non_prelude_value(*sym) {
+            return None;
+        }
+        self.env.lookup_unit_alias(*sym)
+    }
+
+    pub(crate) fn bind_nested_type(
+        &mut self,
+        name: zed_intern::SymId,
+        kind: crate::model::DefKind,
+        local: bool,
+        span: Span,
+        decl_id: zed_syntax::ast::DeclId,
+    ) {
+        let vis = if local {
+            crate::model::Visibility::Local
+        } else {
+            crate::model::Visibility::Public
+        };
+        match self.env.define_type(name, kind, vis, span, false) {
+            Ok(def_id) => self.record_decl_def(decl_id, def_id),
+            Err(err) => self.errors.push(err),
+        }
     }
 }

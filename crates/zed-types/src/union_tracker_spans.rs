@@ -12,6 +12,8 @@ use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::dnf::{Dnf, FloatSet};
 use crate::float_domain::{FloatDomain, FloatKind};
 use crate::int_set::IntSpan;
+use crate::union::{PatArena, PatIdx, PatNode};
+use zed_num::Rat;
 
 pub(crate) fn try_index_discriminated_records(
     arena: &TypeArena,
@@ -260,6 +262,18 @@ pub(crate) fn flush_int_holes(spans: &mut BTreeMap<Bound, Bound>, holes: &mut Fa
     }
 }
 
+fn bound_lt_int(b: &Bound, x: &Int) -> bool {
+    matches!(b, Bound::NegInf) || matches!(b, Bound::Finite(a) if a < x)
+}
+
+fn bound_gt_int(b: &Bound, x: &Int) -> bool {
+    matches!(b, Bound::Finite(a) if a > x)
+}
+
+fn bound_ge_int(b: &Bound, x: &Int) -> bool {
+    matches!(b, Bound::PosInf) || matches!(b, Bound::Finite(a) if a >= x)
+}
+
 pub(crate) fn materialize_int_with_holes(
     arena: &mut TypeArena,
     spans: &BTreeMap<Bound, Bound>,
@@ -272,18 +286,29 @@ pub(crate) fn materialize_int_with_holes(
             .collect();
         return arena.union(items);
     }
-    let mut work = spans.clone();
-    for h in holes {
-        let sp = IntSpan {
-            lo: Bound::Finite(h.clone()),
-            hi: Bound::Finite(h.clone()),
-        };
-        subtract_btree_int_span(&mut work, &sp);
+    let mut sorted_holes: Vec<&Int> = holes.iter().collect();
+    sorted_holes.sort_unstable();
+    let mut items: Vec<TypeId> = Vec::with_capacity(spans.len() + 1);
+    let mut h_idx = 0usize;
+    for (lo, hi) in spans {
+        while h_idx < sorted_holes.len() && bound_gt_int(lo, sorted_holes[h_idx]) {
+            h_idx += 1;
+        }
+        let mut cur_lo = lo.clone();
+        while h_idx < sorted_holes.len() && bound_ge_int(hi, sorted_holes[h_idx]) {
+            let h = sorted_holes[h_idx];
+            if bound_lt_int(&cur_lo, h) {
+                items.push(
+                    arena.int_interval(Interval::closed(cur_lo, Bound::Finite(h.sub(&Int::one())))),
+                );
+            }
+            cur_lo = Bound::Finite(h.add(&Int::one()));
+            h_idx += 1;
+        }
+        if cur_lo <= *hi {
+            items.push(arena.int_interval(Interval::closed(cur_lo, hi.clone())));
+        }
     }
-    let items: Vec<TypeId> = work
-        .iter()
-        .map(|(lo, hi)| arena.int_interval(Interval::closed(lo.clone(), hi.clone())))
-        .collect();
     arena.union(items)
 }
 
@@ -349,4 +374,64 @@ pub(crate) fn check_fast_int_direct(
         return Some(arena.union(tys));
     }
     None
+}
+
+pub(crate) enum PureLitOr {
+    Strs(Vec<SymId>),
+    Rats(Vec<Rat>),
+}
+
+pub(crate) fn collect_pure_lit_or(pats: &PatArena, root: PatIdx) -> Option<PureLitOr> {
+    let mut stack = vec![root];
+    let mut strs = Vec::new();
+    let mut rats = Vec::new();
+    while let Some(cur) = stack.pop() {
+        match pats.get(cur)? {
+            PatNode::StrLit(s) => strs.push(*s),
+            PatNode::RatLit(r) => rats.push(r.clone()),
+            PatNode::Or(alts) if !alts.is_empty() => stack.extend(alts.iter().rev().copied()),
+            _ => return None,
+        }
+    }
+    match (strs.is_empty(), rats.is_empty()) {
+        (false, true) => Some(PureLitOr::Strs(strs)),
+        (true, false) => Some(PureLitOr::Rats(rats)),
+        _ => None,
+    }
+}
+
+pub(crate) fn collect_top_or_lits(pats: &PatArena, root: PatIdx) -> (Vec<SymId>, Vec<Rat>) {
+    let mut stack = vec![root];
+    let mut strs = Vec::new();
+    let mut rats = Vec::new();
+    while let Some(cur) = stack.pop() {
+        match pats.get(cur) {
+            Some(PatNode::StrLit(s)) => strs.push(*s),
+            Some(PatNode::RatLit(r)) => rats.push(r.clone()),
+            Some(PatNode::Or(alts)) => stack.extend(alts.iter().rev().copied()),
+            _ => {}
+        }
+    }
+    (strs, rats)
+}
+
+pub(crate) fn or_alt_shadowed_by_prev_lits(
+    pats: &PatArena,
+    prev_alts: &[PatIdx],
+    alt: PatIdx,
+) -> bool {
+    let Some(target) = collect_pure_lit_or(pats, alt) else {
+        return false;
+    };
+    let mut prev_strs = FastHashSet::default();
+    let mut prev_rats = FastHashSet::default();
+    for &p in prev_alts {
+        let (s, r) = collect_top_or_lits(pats, p);
+        prev_strs.extend(s);
+        prev_rats.extend(r);
+    }
+    match target {
+        PureLitOr::Strs(syms) => syms.iter().all(|s| prev_strs.contains(s)),
+        PureLitOr::Rats(rats) => rats.iter().all(|r| prev_rats.contains(r)),
+    }
 }

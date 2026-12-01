@@ -3,21 +3,25 @@
 //! zero global caches).
 
 use zed_hash::FastHashMap;
+use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::CarrierMask;
 use crate::dnf::{
-    Dnf, IntSet, normalize_conj_diff_dnf, normalize_diff_dnf, normalize_dnf, normalize_payload_dnf,
+    Dnf, normalize_conj_diff_dnf, normalize_diff_dnf, normalize_dnf, normalize_payload_dnf,
 };
 use crate::dnf_atom::PayloadExpr;
 use crate::dnf_compound::CompoundDnf;
-use crate::empty_coll::{schedule_array_clause, schedule_range_clause, schedule_set_clause};
+use crate::empty_coll::{ArrayPartitionState, schedule_array_clause, step_array_partition};
+use crate::empty_fast::{
+    int_set_is_empty, int_sub_bound_dnf, quick_empty_check, quick_subtype_pair,
+};
 use crate::empty_fn::{FnDisjState, FnWorkState, schedule_fn_clause, step_fn_disj, step_fn_work};
 use crate::empty_map::schedule_map_clause;
 use crate::empty_record::schedule_record_clause;
+use crate::empty_set::{schedule_range_clause, schedule_set_clause};
 use crate::empty_tuple::{TupleWorkState, schedule_tuple_clause, step_tuple_work};
 use crate::error::TypeRefusal;
-use crate::int_set::int_diff_is_empty;
 
 /// Memoization key for completed emptiness and subtyping queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +39,9 @@ pub(crate) enum EmptyGoal {
     Subtype(TypeId, TypeId),
     /// Decide `is_empty((⋂ pos) \ (⋃ neg))`.
     ConjDiff { pos: Vec<TypeId>, neg: Vec<TypeId> },
+    /// Decide `ty <: int[0..=hi]` (when `hi = Some(max)`) or `ty <: int[0..<k]`
+    /// for some finite `k` (when `hi = None`).
+    IntSubBound { ty: TypeId, hi: Option<Int> },
     /// Decide `is_empty(dnf)`.
     Dnf(Box<Dnf>),
     /// Decide `is_empty(payload_expr)`.
@@ -45,6 +52,8 @@ pub(crate) enum EmptyGoal {
     FnWork(Box<FnWorkState>),
     /// Evaluate `FnDisjState` step (`O(N + M)` shared-negative arrow union check).
     FnDisj(Box<FnDisjState>),
+    /// Evaluate filtered array length-partition cover across `neg_arrs` + `neg_fns`.
+    ArrayPartition(Box<ArrayPartitionState>),
     /// Evaluate ALL goals in `pending` (short-circuiting on `false`).
     All {
         pending: Vec<Self>,
@@ -69,6 +78,11 @@ pub(crate) enum EmptyGoal {
     Negate(Box<Self>),
     /// Post-step flipping the top result on the value stack.
     FlipTop,
+    /// Conservative unproven-cover fallback: returns `Ok(false)` at top-level
+    /// positive polarity (`neg_depth == 0`) without memoizing `false`, and
+    /// refuses with [`TypeRefusal`] under `Negate` (`neg_depth > 0`) so an
+    /// unproven disjunction cover is never flipped into unsound emptiness.
+    ConservativeFalse(&'static str),
     /// Record top result under `MemoKey` without consuming it.
     RecordMemo(MemoKey),
 }
@@ -81,6 +95,8 @@ pub struct EmptyEngine<'a> {
     arena: &'a TypeArena,
     empty_memo: FastHashMap<TypeId, bool>,
     sub_memo: FastHashMap<(TypeId, TypeId), bool>,
+    neg_depth: usize,
+    saw_conservative: bool,
 }
 
 impl<'a> EmptyEngine<'a> {
@@ -91,6 +107,8 @@ impl<'a> EmptyEngine<'a> {
             arena,
             empty_memo: FastHashMap::default(),
             sub_memo: FastHashMap::default(),
+            neg_depth: 0,
+            saw_conservative: false,
         }
     }
 
@@ -126,6 +144,8 @@ impl<'a> EmptyEngine<'a> {
 
     pub(crate) fn run_goal(&mut self, root: EmptyGoal) -> Result<bool, TypeRefusal> {
         self.arena.check_capacity()?;
+        self.neg_depth = 0;
+        self.saw_conservative = false;
         let mut stack = vec![root];
         let mut vals: Vec<bool> = Vec::new();
         while let Some(goal) = stack.pop() {
@@ -148,6 +168,14 @@ impl<'a> EmptyEngine<'a> {
                 stack.push(EmptyGoal::Dnf(Box::new(dnf)));
                 Ok(())
             }
+            EmptyGoal::IntSubBound { ty, hi } => {
+                if let Some(dnf) = int_sub_bound_dnf(self.arena, ty, hi.as_ref())? {
+                    stack.push(EmptyGoal::Dnf(Box::new(dnf)));
+                } else {
+                    vals.push(false);
+                }
+                Ok(())
+            }
             EmptyGoal::Dnf(dnf) => self.step_dnf(*dnf, stack, vals),
             EmptyGoal::Payload(expr) => {
                 let dnf = normalize_payload_dnf(self.arena, &expr)?;
@@ -157,6 +185,7 @@ impl<'a> EmptyEngine<'a> {
             EmptyGoal::TupleWork(state) => step_tuple_work(self.arena, *state, stack, vals),
             EmptyGoal::FnWork(state) => step_fn_work(self.arena, *state, stack, vals),
             EmptyGoal::FnDisj(state) => step_fn_disj(self.arena, *state, stack, vals),
+            EmptyGoal::ArrayPartition(state) => step_array_partition(*state, stack, vals),
             EmptyGoal::All { pending, memo } => {
                 self.step_combinator(true, pending, memo, stack, vals)
             }
@@ -170,13 +199,25 @@ impl<'a> EmptyEngine<'a> {
                 self.step_combinator_cont(false, pending, memo, stack, vals)
             }
             EmptyGoal::Negate(inner) => {
+                self.neg_depth += 1;
                 stack.push(EmptyGoal::FlipTop);
                 stack.push(*inner);
                 Ok(())
             }
             EmptyGoal::FlipTop => {
+                self.neg_depth = self.neg_depth.saturating_sub(1);
                 let v = vals.pop().unwrap_or(false);
                 vals.push(!v);
+                Ok(())
+            }
+            EmptyGoal::ConservativeFalse(reason) => {
+                if self.neg_depth > 0 {
+                    return Err(TypeRefusal::compound_dnf_cross_product(format!(
+                        "{reason} cannot be negated without complete disjunction splitting"
+                    )));
+                }
+                self.saw_conservative = true;
+                vals.push(false);
                 Ok(())
             }
             EmptyGoal::RecordMemo(key) => {
@@ -385,6 +426,9 @@ impl<'a> EmptyEngine<'a> {
     }
 
     fn record_memo(&mut self, key: MemoKey, val: bool) {
+        if !val && self.saw_conservative {
+            return;
+        }
         match key {
             MemoKey::Empty(ty) => {
                 self.empty_memo.insert(ty, val);
@@ -444,56 +488,5 @@ fn collect_compound_checks(
             }
             Ok(true)
         }
-    }
-}
-
-fn int_set_is_empty(set: &IntSet) -> Result<bool, TypeRefusal> {
-    match set {
-        IntSet::Pure(spans) => Ok(spans.is_empty()),
-        IntSet::General(clauses) => {
-            for c in clauses {
-                if !int_diff_is_empty(&c.pos, &c.neg)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-    }
-}
-
-fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
-    match arena.get(ty)? {
-        TypeNode::Never => Some(true),
-        TypeNode::Any
-        | TypeNode::Unit
-        | TypeNode::Bool
-        | TypeNode::BoolLit(_)
-        | TypeNode::Int(_)
-        | TypeNode::Rat
-        | TypeNode::Float(_)
-        | TypeNode::Utf8String
-        | TypeNode::Bytes
-        | TypeNode::AnyAtom
-        | TypeNode::Atom(_)
-        | TypeNode::Array { len: None, .. }
-        | TypeNode::Set(_)
-        | TypeNode::Range { .. } => Some(false),
-        TypeNode::Morphism { guarantee, .. } if *guarantee == arena.never => Some(false),
-        TypeNode::Record(rec) if rec.fields.is_empty() => Some(false),
-        _ => None,
-    }
-}
-
-fn quick_subtype_pair(arena: &TypeArena, sub: TypeId, sup: TypeId) -> Option<bool> {
-    match (arena.get(sub)?, arena.get(sup)?) {
-        (TypeNode::Int(a), TypeNode::Int(b)) => Some(a.is_subset_of(b)),
-        (TypeNode::Float(a), TypeNode::Float(b)) => Some(a.is_subset_of(*b)),
-        (TypeNode::BoolLit(a), TypeNode::BoolLit(b)) => Some(a == b),
-        (TypeNode::Bool, TypeNode::BoolLit(_)) => Some(false),
-        (TypeNode::Atom(a), TypeNode::Atom(b)) => Some(a == b),
-        (TypeNode::Atom(_), TypeNode::AtomPayload { .. })
-        | (TypeNode::AtomPayload { .. }, TypeNode::Atom(_)) => Some(false),
-        (TypeNode::AnyAtom, TypeNode::Atom(_) | TypeNode::AtomPayload { .. }) => Some(false),
-        _ => None,
     }
 }

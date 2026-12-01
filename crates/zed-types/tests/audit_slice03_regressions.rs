@@ -301,10 +301,16 @@ fn s3_20_same_param_arrow_union_handles_empty_params() {
     let a = arena.func([arena.never], arena.int_ty);
     let b = arena.func([arena.never], arena.str_ty);
     let c = arena.func([arena.never], arena.bool_ty);
+    let int_or_str = arena.union([arena.int_ty, arena.str_ty]);
+    let d = arena.func([arena.never], int_or_str);
     let ab = arena.union([a, b]);
-    assert_eq!(is_subtype(&arena, a, c), Ok(true));
-    assert_eq!(is_subtype(&arena, b, c), Ok(true));
-    assert_eq!(is_subtype(&arena, ab, c), Ok(true));
+    // Per `design/04-01 §2.4` (`Fn([P], R) = P .. _ -> R`), open permission
+    // `U = _` always enforces covariant codomain `R1 <: R2` even when `P2 = never`.
+    assert_eq!(is_subtype(&arena, a, c), Ok(false));
+    assert_eq!(is_subtype(&arena, b, c), Ok(false));
+    assert_eq!(is_subtype(&arena, ab, c), Ok(false));
+    assert_eq!(is_subtype(&arena, a, d), Ok(true));
+    assert_eq!(is_subtype(&arena, ab, d), Ok(true));
     // Vacuous functions still inhabit `(never) -> T`.
     assert_eq!(is_empty(&arena, ab), Ok(false));
 

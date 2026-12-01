@@ -3,17 +3,17 @@
 
 use zed_intern::{Interner, SymId};
 
-use crate::arena::{TypeArena, TypeId, TypeNode};
+use crate::arena::{TypeArena, TypeId};
 use crate::dnf::{Dnf, normalize_dnf};
-use crate::dnf_compound::CompoundDnf;
 use crate::empty::EmptyEngine;
 use crate::error::TypeRefusal;
 use crate::union::payload_expr_to_ty;
 use crate::union_witness::{TypeWitness, WitnessHints};
 use crate::union_witness_compound::{
-    CompoundCandidate, NextBoxMode, collect_record_candidates, collect_tuple_candidates,
-    expand_coord_at, synth_scalar_witness, witness_to_exact_type,
+    CompoundCandidate, NextBoxMode, collect_compound_candidates, expand_coord_at,
+    witness_to_exact_type,
 };
+use crate::union_witness_scalar::synth_scalar_witness;
 
 #[derive(Clone)]
 struct CoordState {
@@ -23,7 +23,6 @@ struct CoordState {
     coord_idx: usize,
     chosen: Vec<TypeWitness>,
     active_boxes: Vec<usize>,
-    branches_left: usize,
     depth: usize,
 }
 
@@ -71,6 +70,7 @@ enum SynthFrame {
 }
 
 const MAX_WITNESS_DEPTH: usize = 32;
+const MAX_COORD_BRANCHES: usize = 256;
 
 pub(crate) fn synth_witness_iter(
     arena: &mut TypeArena,
@@ -83,8 +83,17 @@ pub(crate) fn synth_witness_iter(
         depth: 0,
     }];
     let mut results: Vec<Option<TypeWitness>> = Vec::new();
+    let mut branch_budget = MAX_COORD_BRANCHES;
     while let Some(frame) = work.pop() {
-        step_frame(arena, interner, hints, frame, &mut work, &mut results)?;
+        step_frame(
+            arena,
+            interner,
+            hints,
+            frame,
+            &mut branch_budget,
+            &mut work,
+            &mut results,
+        )?;
     }
     Ok(results.pop().flatten())
 }
@@ -94,6 +103,7 @@ fn step_frame(
     interner: &Interner,
     hints: &WitnessHints<'_>,
     frame: SynthFrame,
+    branch_budget: &mut usize,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
@@ -150,13 +160,14 @@ fn step_frame(
             }
             Ok(())
         }
-        other => step_compound_frame(arena, other, work, results),
+        other => step_compound_frame(arena, other, branch_budget, work, results),
     }
 }
 
 fn step_compound_frame(
     arena: &mut TypeArena,
     frame: SynthFrame,
+    branch_budget: &mut usize,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
@@ -197,7 +208,7 @@ fn step_compound_frame(
             Ok(())
         }
         SynthFrame::StepCoords(st) => {
-            step_coords(arena, *st, work, results);
+            step_coords(arena, *st, branch_budget, work, results);
             Ok(())
         }
         SynthFrame::TryCoordAlts { state, mut rest } => {
@@ -297,34 +308,6 @@ fn collect_atom_payloads(
         .collect()
 }
 
-fn collect_compound_candidates(
-    arena: &mut TypeArena,
-    interner: &Interner,
-    dnf: &Dnf,
-) -> Vec<CompoundCandidate> {
-    let mut out = Vec::new();
-    match &dnf.tuples {
-        CompoundDnf::UniverseMinus(_) => {
-            out.push(CompoundCandidate::Immediate(TypeWitness::Tuple(Vec::new())))
-        }
-        CompoundDnf::Clauses(cs) => collect_tuple_candidates(arena, cs, &mut out),
-        CompoundDnf::Empty => {}
-    }
-    match &dnf.structs {
-        CompoundDnf::UniverseMinus(neg) => {
-            let covered = neg
-                .iter()
-                .any(|&n| matches!(arena.get(n), Some(TypeNode::Record(r)) if r.is_any_struct()));
-            if !covered {
-                out.push(CompoundCandidate::Immediate(TypeWitness::AnyRecord));
-            }
-        }
-        CompoundDnf::Clauses(cs) => collect_record_candidates(arena, interner, cs, &mut out),
-        CompoundDnf::Empty => {}
-    }
-    out
-}
-
 fn push_compound_candidate(
     arena: &mut TypeArena,
     cand: CompoundCandidate,
@@ -340,10 +323,8 @@ fn push_compound_candidate(
             boxes,
         } => {
             if coords.is_empty() {
-                let res = boxes.is_empty().then(|| match field_names {
-                    Some(_) => TypeWitness::Record(Vec::new()),
-                    None => TypeWitness::Tuple(Vec::new()),
-                });
+                let res = (boxes.is_empty() && field_names.is_some())
+                    .then(|| TypeWitness::Record(Vec::new()));
                 results.push(res);
                 return Ok(());
             }
@@ -358,7 +339,6 @@ fn push_compound_candidate(
                     coord_idx: 0,
                     chosen: Vec::new(),
                     active_boxes: Vec::new(),
-                    branches_left: 0,
                     depth,
                 })));
                 return Ok(());
@@ -371,7 +351,6 @@ fn push_compound_candidate(
                 coord_idx: 0,
                 chosen: Vec::new(),
                 active_boxes: active,
-                branches_left: 64,
                 depth,
             })));
         }
@@ -403,7 +382,8 @@ fn find_single_falsifying_axis(
 
 fn step_coords(
     arena: &mut TypeArena,
-    mut st: CoordState,
+    st: CoordState,
+    branch_budget: &mut usize,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) {
@@ -425,10 +405,11 @@ fn step_coords(
         work.push(SynthFrame::EvalType { ty, depth });
         return;
     }
-    if st.branches_left == 0 {
+    if *branch_budget == 0 {
         results.push(None);
         return;
     }
+    *branch_budget -= 1;
     let mut attempts = expand_coord_at(
         arena,
         st.coords[st.coord_idx],
@@ -440,7 +421,6 @@ fn step_coords(
         results.push(None);
         return;
     }
-    st.branches_left = (st.branches_left / attempts.len().max(1)).max(1);
     attempts.reverse();
     work.push(SynthFrame::TryCoordAlts {
         state: Box::new(st),

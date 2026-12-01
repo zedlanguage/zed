@@ -2,10 +2,10 @@
 //! for [`TypeArena`].
 
 use zed_domains::{
-    Bound, Congruence, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
-    IntDomain, Interval,
+    Bound, Congruence, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64,
+    FloatIntervalBf16, IntDomain, Interval,
 };
-use zed_num::{DEFAULT_CRT_MAX_BITS, Int};
+use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::{Carrier, CarrierMask, ValueRepr};
@@ -28,10 +28,20 @@ pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMas
         }
         TypeNode::Tuple(_) => Carrier::Tuple.mask(),
         TypeNode::Record(_) => Carrier::Struct.mask(),
-        TypeNode::Fn { .. } => Carrier::Fn.mask(),
+        TypeNode::Fn { params, .. } => {
+            if params.len() == 1 {
+                Carrier::Fn
+                    .mask()
+                    .union(Carrier::Map.mask())
+                    .union(Carrier::Array.mask())
+                    .union(Carrier::Set.mask())
+            } else {
+                Carrier::Fn.mask()
+            }
+        }
         TypeNode::Array { .. } => Carrier::Array.mask(),
         TypeNode::Set(_) => Carrier::Set.mask(),
-        TypeNode::Morphism { .. } => Carrier::Map.mask(),
+        TypeNode::Morphism { .. } => Carrier::Map.mask().union(Carrier::Set.mask()),
         TypeNode::Range { .. } => Carrier::Range.mask(),
         TypeNode::Union(items) => items
             .iter()
@@ -145,8 +155,7 @@ impl TypeArena {
     /// Intersects `len` with `int[0..]`, collapsing empty length domains to `never`
     /// and unconstrained `int[0..]` to `len: None`.
     pub fn array_len(&mut self, elem: TypeId, len: IntDomain) -> TypeId {
-        let nonneg = nonneg_int_domain();
-        let Ok(Some(reduced)) = len.meet(&nonneg, DEFAULT_CRT_MAX_BITS) else {
+        let Some(reduced) = clip_int_domain_ge(&len, Int::zero()) else {
             return self.never;
         };
         let stored = if is_unconstrained_nonneg(&reduced) {
@@ -261,6 +270,24 @@ impl TypeArena {
 
 pub(crate) fn is_int_top(dom: &IntDomain) -> bool {
     dom.interval().is_top() && dom.congruence().is_top() && dom.finite_set().is_none()
+}
+
+/// Clips `dom` to `[min_val, +∞)` directly without invoking CRT modular
+/// combination, avoiding spurious `ModulusOverflow` on wide congruences.
+#[must_use]
+pub(crate) fn clip_int_domain_ge(dom: &IntDomain, min_val: Int) -> Option<IntDomain> {
+    let clipped_iv = dom.interval().meet(&Interval::at_least(min_val.clone()));
+    if clipped_iv.is_empty() {
+        return None;
+    }
+    let filtered_set = dom.finite_set().map(|set| {
+        let kept: Vec<Int> = set.iter().filter(|x| **x >= min_val).cloned().collect();
+        FiniteSet::from_vec(kept)
+    });
+    if filtered_set.as_ref().is_some_and(FiniteSet::is_empty) {
+        return None;
+    }
+    IntDomain::reduce(clipped_iv, dom.congruence().clone(), filtered_set)
 }
 
 /// Returns the canonical non-negative integer domain `int[0..]`.

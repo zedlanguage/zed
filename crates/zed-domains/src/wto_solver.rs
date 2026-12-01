@@ -69,6 +69,10 @@ impl<F: CanonFloat> WtoLattice for FloatInterval<F> {
     fn widen(&self, next: &Self) -> Self {
         Self::widen(*self, *next)
     }
+
+    fn narrow(&self, next: &Self) -> Self {
+        Self::narrow(*self, *next)
+    }
 }
 
 impl WtoLattice for ScalarDomain {

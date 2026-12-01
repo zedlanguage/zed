@@ -2,13 +2,14 @@
 //!
 //! All endpoints use arbitrary-precision [`Int`] via [`Bound`] with sound
 //! forward transfer functions (`+`, `-`, `*`, `div_floor`, `div_euclid`,
-//! `rem_euclid`, `min`, `max`, `abs`, `neg`) and Cousot–Cousot widening/narrowing.
+//! `rem_euclid`, `pow`, `min`, `max`, `abs`, `neg`) and Cousot–Cousot widening/narrowing.
 
 use std::fmt;
 
 use zed_num::Int;
 
 use crate::bound::Bound;
+use crate::interval_ops::{div_same_sign, pow_interval};
 
 /// Alias for [`Interval`] emphasizing exact unbounded integer semantics.
 pub type IntInterval = Interval;
@@ -397,6 +398,15 @@ impl Interval {
         Self::closed(Bound::Finite(Int::zero()), hi)
     }
 
+    /// Sound forward integer exponentiation `self ^ exp` (`0^0 == 1`).
+    ///
+    /// Exact whenever endpoint powers fit within [`zed_num::DEFAULT_POW_MAX_BITS`],
+    /// and conservatively sound (widening overflowing outer endpoints to `±∞`) otherwise.
+    #[must_use]
+    pub fn pow(&self, exp: u32) -> Self {
+        pow_interval(self, exp)
+    }
+
     /// Exact forward `min(self, other)`.
     #[must_use]
     pub fn min(&self, other: &Self) -> Self {
@@ -418,60 +428,6 @@ impl Interval {
                 lo: l1.max(l2).clone(),
                 hi: h1.max(h2).clone(),
             },
-        }
-    }
-}
-
-fn div_same_sign(l1: &Bound, h1: &Bound, c: &Bound, d: &Bound, positive_div: bool) -> Interval {
-    let corners = [
-        div_corner(l1, c, positive_div),
-        div_corner(l1, d, positive_div),
-        div_corner(h1, c, positive_div),
-        div_corner(h1, d, positive_div),
-    ];
-    let lo = corners[0]
-        .clone()
-        .min(corners[1].clone())
-        .min(corners[2].clone())
-        .min(corners[3].clone());
-    let hi = corners[0]
-        .clone()
-        .max(corners[1].clone())
-        .max(corners[2].clone())
-        .max(corners[3].clone());
-    Interval::closed(lo, hi)
-}
-
-fn div_corner(num: &Bound, den: &Bound, positive_div: bool) -> Bound {
-    match (num, den) {
-        (Bound::Finite(a), Bound::Finite(b)) => Bound::Finite(a.div_floor(b).unwrap_or_default()),
-        (Bound::Finite(a), Bound::PosInf) => {
-            if a.is_negative() {
-                Bound::Finite(Int::from(-1))
-            } else {
-                Bound::Finite(Int::zero())
-            }
-        }
-        (Bound::Finite(a), Bound::NegInf) => {
-            if a.is_positive() {
-                Bound::Finite(Int::from(-1))
-            } else {
-                Bound::Finite(Int::zero())
-            }
-        }
-        (Bound::NegInf, _) => {
-            if positive_div {
-                Bound::NegInf
-            } else {
-                Bound::PosInf
-            }
-        }
-        (Bound::PosInf, _) => {
-            if positive_div {
-                Bound::PosInf
-            } else {
-                Bound::NegInf
-            }
         }
     }
 }

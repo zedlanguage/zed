@@ -3,14 +3,10 @@
 
 use zed_hash::Hasher;
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{
-    AstArena, BindTarget, Expr, ExprId, Stmt, StmtId, StructField, TypeParamDecl,
-};
+use zed_syntax::ast::{AstArena, BindTarget, CallArg, Expr, ExprId, Stmt, StmtId};
 
 use crate::export_hash::{HashWork, LocalHashEnv};
-use crate::export_hash_ty::{
-    AlphaScope, hash_call_args, hash_lit, hash_sym_slice, hash_type_params,
-};
+use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_lit, hash_sym_slice};
 
 pub(crate) fn hash_ident_ref(
     sym: SymId,
@@ -47,73 +43,28 @@ pub(crate) fn hash_local_ref(
     }
 }
 
-pub(crate) fn hash_type_path(
-    path: &[SymId],
-    interner: &StringInterner,
-    local_env: &LocalHashEnv<'_>,
-    h: &mut Hasher,
-) {
-    if let [sym] = path {
-        h.write_tag(0x6A);
-        hash_local_ref(*sym, interner, local_env, h);
-    } else {
-        h.write_tag(0x6B);
-        hash_sym_slice(path, interner, h);
-    }
+pub(crate) fn has_local_binding(sym: SymId, local_env: &LocalHashEnv<'_>) -> bool {
+    local_env.self_sym == Some(sym)
+        || local_env.scc_slots.contains_key(&sym)
+        || local_env.resolved.contains_key(&sym)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "struct alpha-hasher hashes header, fields, and local type imports into shared hasher"
-)]
-pub(crate) fn hash_struct_decl(
-    name: SymId,
-    include_name: bool,
-    type_params: &[TypeParamDecl],
-    fields: &[StructField],
-    interner: &StringInterner,
-    local_env: &LocalHashEnv<'_>,
-    h: &mut Hasher,
-    work: &mut Vec<HashWork>,
-) {
-    h.write_tag(0x04);
-    if include_name {
-        h.write_str(interner.resolve_or_empty(name));
+fn receiver_unit_path<'a>(
+    arena: &AstArena,
+    receiver: ExprId,
+    alpha: &AlphaScope,
+    local_env: &'a LocalHashEnv<'a>,
+) -> Option<&'a [SymId]> {
+    let Expr::Name(sym) = arena.expr(receiver)? else {
+        return None;
+    };
+    if alpha.lookup(*sym).is_some()
+        || has_local_binding(*sym, local_env)
+        || local_env.top_non_local.contains(sym)
+    {
+        return None;
     }
-    hash_type_params(type_params, interner, h);
-    h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
-    for field in fields.iter().rev() {
-        match field {
-            StructField::Typed {
-                local,
-                name: fname,
-                ty,
-                default,
-                ..
-            } => {
-                h.write_tag(0x10);
-                h.write_bool(*local);
-                h.write_bool(default.is_some());
-                h.write_str(interner.resolve_or_empty(*fname));
-                if let Some(d) = default {
-                    work.push(HashWork::Expr(*d));
-                }
-                work.push(HashWork::Type(*ty));
-            }
-            StructField::Import { path, args, .. } => {
-                h.write_tag(0x11);
-                hash_type_path(path, interner, local_env, h);
-                h.write_u64(u64::try_from(args.len()).unwrap_or(u64::MAX));
-                for arg in args.iter().rev() {
-                    h.write_bool(arg.name.is_some());
-                    if let Some(n) = arg.name {
-                        h.write_str(interner.resolve_or_empty(n));
-                    }
-                    work.push(HashWork::Type(arg.ty));
-                }
-            }
-        }
-    }
+    local_env.unit_aliases.get(sym).map(Vec::as_slice)
 }
 
 pub(crate) fn hash_step_stmt(
@@ -202,11 +153,61 @@ pub(crate) fn hash_step_expr(
         Expr::Atom(s) => hash_lit(0x45, *s, interner, h),
         Expr::Name(sym) => hash_ident_ref(*sym, interner, local_env, alpha, h),
         Expr::This => h.write_tag(0x4A),
-        other => hash_step_expr_ops(other, interner, local_env, alpha, h, work),
+        other => hash_step_expr_ops(arena, other, interner, local_env, alpha, h, work),
+    }
+}
+
+fn hash_member_with_optional_local(
+    tag: u8,
+    member: SymId,
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    h: &mut Hasher,
+) {
+    h.write_tag(tag);
+    h.write_str(interner.resolve_or_empty(member));
+    let has_local = has_local_binding(member, local_env);
+    h.write_bool(has_local);
+    if has_local {
+        hash_local_ref(member, interner, local_env, h);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "member access alpha-hasher disambiguates unit qualifiers and optional local UFCS"
+)]
+fn hash_member_access(
+    arena: &AstArena,
+    unit_tag: u8,
+    member_tag: u8,
+    receiver: ExprId,
+    member: SymId,
+    args: Option<&[CallArg]>,
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    alpha: &AlphaScope,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    if let Some(unit_path) = receiver_unit_path(arena, receiver, alpha, local_env) {
+        h.write_tag(unit_tag);
+        hash_sym_slice(unit_path, interner, h);
+        h.write_str(interner.resolve_or_empty(member));
+        if let Some(call_args) = args {
+            hash_call_args(call_args, interner, h, work);
+        }
+    } else {
+        hash_member_with_optional_local(member_tag, member, interner, local_env, h);
+        if let Some(call_args) = args {
+            hash_call_args(call_args, interner, h, work);
+        }
+        work.push(HashWork::Expr(receiver));
     }
 }
 
 fn hash_step_expr_ops(
+    arena: &AstArena,
     expr: &Expr,
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
@@ -235,22 +236,25 @@ fn hash_step_expr_ops(
             receiver,
             method,
             args,
-        } => {
-            h.write_tag(0x4E);
-            hash_local_ref(*method, interner, local_env, h);
-            hash_call_args(args, interner, h, work);
-            work.push(HashWork::Expr(*receiver));
-        }
-        Expr::Field { receiver, field } => {
-            h.write_tag(0x4F);
-            h.write_str(interner.resolve_or_empty(*field));
-            work.push(HashWork::Expr(*receiver));
-        }
-        Expr::SafeField { receiver, field } => {
-            h.write_tag(0x50);
-            h.write_str(interner.resolve_or_empty(*field));
-            work.push(HashWork::Expr(*receiver));
-        }
+        } => hash_member_access(
+            arena,
+            0x6C,
+            0x4E,
+            *receiver,
+            *method,
+            Some(args),
+            interner,
+            local_env,
+            alpha,
+            h,
+            work,
+        ),
+        Expr::Field { receiver, field } => hash_member_access(
+            arena, 0x6D, 0x4F, *receiver, *field, None, interner, local_env, alpha, h, work,
+        ),
+        Expr::SafeField { receiver, field } => hash_member_access(
+            arena, 0x6E, 0x50, *receiver, *field, None, interner, local_env, alpha, h, work,
+        ),
         Expr::Index { receiver, index } => {
             h.write_tag(0x51);
             work.push(HashWork::Expr(*index));
@@ -373,13 +377,13 @@ fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
                 h.write_bool(p.positional);
                 h.write_bool(p.ty.is_some());
                 h.write_bool(p.default.is_some());
+                work.push(HashWork::BindLocal(p.name));
                 if let Some(d) = p.default {
                     work.push(HashWork::Expr(d));
                 }
                 if let Some(t) = p.ty {
                     work.push(HashWork::Type(t));
                 }
-                work.push(HashWork::BindLocal(p.name));
             }
             work.push(HashWork::PushScope);
         }

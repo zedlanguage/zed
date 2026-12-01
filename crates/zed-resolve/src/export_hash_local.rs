@@ -1,26 +1,45 @@
 //! SCC-ordered alpha-normalized hashing for top-level `local` declarations
 //! backing [`crate::export_hash`].
+//!
+//! Mutually recursive `local` SCCs are canonicalized without any dependence on
+//! source declaration order or raw `DeclId`s:
+//! 1. Iterated 1-WL color refinement runs until partition stabilization (with
+//!    ties retaining equal color rather than breaking by `DeclId`).
+//! 2. When 1-WL uniquely partitions the SCC (all asymmetric call graphs,
+//!    including multi-hop rings and bipartite pairs), every member gets its
+//!    canonical unique slot directly.
+//! 3. When symmetric ties remain after 1-WL stabilizes, rooted first-visit AST
+//!    traversal from each entry node assigns canonical slots `0..|SCC|` and
+//!    hashes all SCC members in rooted slot order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use zed_ds::{DiGraphBuilder, NodeId, tarjan_scc};
-use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{AstArena, Decl, DeclId};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId};
 
-use crate::export_hash::{
-    LocalHashEnv, decl_bound_syms, hash_decl_alpha, is_local_decl, strip_annots,
-};
-use crate::export_hash_refs::collect_decl_referenced_syms;
+use crate::export_hash::{LocalHashEnv, hash_decl_alpha};
+use crate::export_hash_refs::{RefCollectEnv, collect_decl_referenced_syms};
+
+struct SccHashCtx<'a> {
+    local_syms: &'a [SymId],
+    local_decls: &'a [Vec<(DeclId, usize)>],
+    sym_to_idx: &'a FastHashMap<SymId, usize>,
+    arena: &'a AstArena,
+    interner: &'a StringInterner,
+    unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
+    top_non_local: &'a FastHashSet<SymId>,
+}
 
 /// Computes alpha-normalized digests for all top-level `local` declarations in
-/// callee-first SCC topological order (`O(V + E)`), keeping arbitrary multi-hop
-/// and mutually recursive local helper chains invariant to renaming while
-/// binding every peer body into every SCC member's digest.
+/// callee-first SCC topological order (`O(V + E)`).
 pub(crate) fn compute_local_helper_hashes(
     arena: &AstArena,
     top_decls: &[DeclId],
     interner: &StringInterner,
+    unit_aliases: &BTreeMap<SymId, Vec<SymId>>,
+    top_non_local: &FastHashSet<SymId>,
 ) -> BTreeMap<SymId, Digest> {
     let mut sym_to_idx: FastHashMap<SymId, usize> = FastHashMap::default();
     let mut local_syms: Vec<SymId> = Vec::new();
@@ -48,12 +67,17 @@ pub(crate) fn compute_local_helper_hashes(
         return BTreeMap::new();
     }
 
+    let ref_env = RefCollectEnv {
+        unit_aliases,
+        top_non_local,
+        local_syms: &sym_to_idx,
+    };
     let mut builder = DiGraphBuilder::with_nodes(local_syms.len());
     let mut refs = Vec::new();
     for (u, decls) in local_decls.iter().enumerate() {
         refs.clear();
         for &(d, _) in decls {
-            collect_decl_referenced_syms(arena, d, &mut refs);
+            collect_decl_referenced_syms(arena, d, &ref_env, &mut refs);
         }
         for &sym in &refs {
             if let Some(&v) = sym_to_idx.get(&sym)
@@ -68,109 +92,117 @@ pub(crate) fn compute_local_helper_hashes(
     }
 
     let scc = tarjan_scc(&builder.build());
+    let ctx = SccHashCtx {
+        local_syms: &local_syms,
+        local_decls: &local_decls,
+        sym_to_idx: &sym_to_idx,
+        arena,
+        interner,
+        unit_aliases,
+        top_non_local,
+    };
     let mut resolved: BTreeMap<SymId, Digest> = BTreeMap::new();
     for comp in &scc.components {
-        hash_local_scc(
-            comp,
-            &local_syms,
-            &local_decls,
-            arena,
-            interner,
-            &mut resolved,
-        );
+        hash_local_scc(comp, &ctx, &mut resolved);
     }
     resolved
 }
 
-fn hash_local_scc(
-    comp: &[NodeId],
-    local_syms: &[SymId],
-    local_decls: &[Vec<(DeclId, usize)>],
-    arena: &AstArena,
-    interner: &StringInterner,
-    resolved: &mut BTreeMap<SymId, Digest>,
-) {
+fn hash_local_scc(comp: &[NodeId], ctx: &SccHashCtx<'_>, resolved: &mut BTreeMap<SymId, Digest>) {
     if comp.len() == 1 {
         let u = comp[0].index();
-        let sym = local_syms[u];
+        let sym = ctx.local_syms[u];
         let empty = BTreeMap::new();
         let env = LocalHashEnv {
             resolved,
             self_sym: Some(sym),
             scc_slots: &empty,
+            unit_aliases: ctx.unit_aliases,
+            top_non_local: ctx.top_non_local,
         };
-        let digest = hash_local_decl_group(arena, &local_decls[u], interner, &env);
+        let digest = hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
         resolved.insert(sym, digest);
         return;
     }
 
-    // Mutually recursive local SCC:
-    // Pass 1 marks self distinctly and anonymizes peer SCC refs to slot 0,
-    // sorting by pass-1 digest to assign tie-preserving canonical ranks.
-    // Pass 2 hashes each member with canonical peer slots, commits all sorted
-    // pass-2 member digests into a shared `component_digest`, and stores
-    // `hash(component_digest, member_digest)` per member so editing ANY peer
-    // body always updates every member's digest and callers' `@hash`.
-    let mut anon_slots = BTreeMap::new();
-    for &node in comp {
-        anon_slots.insert(local_syms[node.index()], 0u32);
+    // Stage 1: Iterated 1-WL color refinement until partition stabilization.
+    let (slots, num_classes) = refine_scc_colors(comp, ctx, resolved);
+    if num_classes == comp.len() {
+        finalize_unique_scc(comp, &slots, ctx, resolved);
+    } else {
+        finalize_rooted_scc(comp, &slots, ctx, resolved);
     }
-    let mut ranked: Vec<(Digest, usize)> = comp
-        .iter()
-        .map(|&n| {
-            let u = n.index();
-            let env1 = LocalHashEnv {
-                resolved,
-                self_sym: Some(local_syms[u]),
-                scc_slots: &anon_slots,
-            };
-            (
-                hash_local_decl_group(arena, &local_decls[u], interner, &env1),
-                u,
-            )
-        })
-        .collect();
-    ranked.sort_by_key(|&(d, _)| d);
-
-    let mut canonical_slots = BTreeMap::new();
-    let mut rank_slot = 0u32;
-    for (pos, &(digest, u)) in ranked.iter().enumerate() {
-        if pos > 0 && ranked[pos - 1].0 != digest {
-            rank_slot = u32::try_from(pos).unwrap_or(u32::MAX);
-        }
-        canonical_slots.insert(local_syms[u], rank_slot);
-    }
-    finalize_scc_digests(
-        &ranked,
-        &canonical_slots,
-        local_syms,
-        local_decls,
-        arena,
-        interner,
-        resolved,
-    );
 }
 
-fn finalize_scc_digests(
-    ranked: &[(Digest, usize)],
+fn refine_scc_colors(
+    comp: &[NodeId],
+    ctx: &SccHashCtx<'_>,
+    resolved: &BTreeMap<SymId, Digest>,
+) -> (BTreeMap<SymId, u32>, usize) {
+    let mut slots = BTreeMap::new();
+    for &node in comp {
+        slots.insert(ctx.local_syms[node.index()], 0u32);
+    }
+    let mut prev_classes = 0usize;
+    loop {
+        let mut ranked: Vec<(Digest, usize)> = comp
+            .iter()
+            .map(|&n| {
+                let u = n.index();
+                let env = LocalHashEnv {
+                    resolved,
+                    self_sym: Some(ctx.local_syms[u]),
+                    scc_slots: &slots,
+                    unit_aliases: ctx.unit_aliases,
+                    top_non_local: ctx.top_non_local,
+                };
+                (
+                    hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env),
+                    u,
+                )
+            })
+            .collect();
+        ranked.sort_by_key(|&(d, _)| d);
+
+        let mut next_slots = BTreeMap::new();
+        let mut rank_slot = 0u32;
+        let mut num_classes = 0usize;
+        for (pos, &(digest, u)) in ranked.iter().enumerate() {
+            if pos == 0 || ranked[pos - 1].0 != digest {
+                rank_slot = u32::try_from(pos).unwrap_or(u32::MAX);
+                num_classes += 1;
+            }
+            next_slots.insert(ctx.local_syms[u], rank_slot);
+        }
+        slots = next_slots;
+        if num_classes == comp.len() || num_classes <= prev_classes {
+            return (slots, num_classes);
+        }
+        prev_classes = num_classes;
+    }
+}
+
+fn finalize_unique_scc(
+    comp: &[NodeId],
     canonical_slots: &BTreeMap<SymId, u32>,
-    local_syms: &[SymId],
-    local_decls: &[Vec<(DeclId, usize)>],
-    arena: &AstArena,
-    interner: &StringInterner,
+    ctx: &SccHashCtx<'_>,
     resolved: &mut BTreeMap<SymId, Digest>,
 ) {
-    let mut pass2 = Vec::with_capacity(ranked.len());
-    let mut sorted_members = Vec::with_capacity(ranked.len());
-    for &(_, u) in ranked {
-        let sym = local_syms[u];
-        let env2 = LocalHashEnv {
+    let mut pass_final = Vec::with_capacity(comp.len());
+    let mut sorted_members = Vec::with_capacity(comp.len());
+    for &node in comp {
+        let u = node.index();
+        let sym = ctx.local_syms[u];
+        let env = LocalHashEnv {
             resolved,
             self_sym: Some(sym),
             scc_slots: canonical_slots,
+            unit_aliases: ctx.unit_aliases,
+            top_non_local: ctx.top_non_local,
         };
-        let member_digest = hash_local_decl_group(arena, &local_decls[u], interner, &env2);
-        pass2.push((sym, member_digest));
+        let member_digest =
+            hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
+        pass_final.push((sym, member_digest));
         sorted_members.push(member_digest);
     }
     sorted_members.sort();
@@ -183,13 +215,109 @@ fn finalize_scc_digests(
     }
     let component_digest = comp_h.finish();
 
-    for (sym, member_digest) in pass2 {
+    for (sym, member_digest) in pass_final {
         let mut mem_h = Hasher::new(Domain::Ast);
         mem_h.write_tag(0xE4);
         mem_h.write_digest(component_digest);
         mem_h.write_digest(member_digest);
         resolved.insert(sym, mem_h.finish());
     }
+}
+
+fn finalize_rooted_scc(
+    comp: &[NodeId],
+    wl_slots: &BTreeMap<SymId, u32>,
+    ctx: &SccHashCtx<'_>,
+    resolved: &mut BTreeMap<SymId, Digest>,
+) {
+    let in_comp: FastHashSet<usize> = comp.iter().map(|n| n.index()).collect();
+    let mut per_member = Vec::with_capacity(comp.len());
+    for &root_node in comp {
+        let root_u = root_node.index();
+        let (order, rooted_slots) = rooted_scc_order(root_u, &in_comp, wl_slots, ctx, resolved);
+        let mut h = Hasher::new(Domain::Ast);
+        h.write_tag(0xE6);
+        h.write_u64(u64::try_from(order.len()).unwrap_or(u64::MAX));
+        for &u in &order {
+            let env = LocalHashEnv {
+                resolved,
+                self_sym: Some(ctx.local_syms[u]),
+                scc_slots: &rooted_slots,
+                unit_aliases: ctx.unit_aliases,
+                top_non_local: ctx.top_non_local,
+            };
+            let d = hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
+            h.write_digest(d);
+        }
+        per_member.push((ctx.local_syms[root_u], h.finish()));
+    }
+    for (sym, digest) in per_member {
+        resolved.insert(sym, digest);
+    }
+}
+
+fn rooted_scc_order(
+    root_u: usize,
+    in_comp: &FastHashSet<usize>,
+    wl_slots: &BTreeMap<SymId, u32>,
+    ctx: &SccHashCtx<'_>,
+    resolved: &BTreeMap<SymId, Digest>,
+) -> (Vec<usize>, BTreeMap<SymId, u32>) {
+    let mut rooted_slots = BTreeMap::new();
+    let mut order = Vec::with_capacity(in_comp.len());
+    let mut queue = VecDeque::new();
+    rooted_slots.insert(ctx.local_syms[root_u], 0u32);
+    order.push(root_u);
+    queue.push_back(root_u);
+
+    let ref_env = RefCollectEnv {
+        unit_aliases: ctx.unit_aliases,
+        top_non_local: ctx.top_non_local,
+        local_syms: ctx.sym_to_idx,
+    };
+    let mut refs = Vec::new();
+    while let Some(u) = queue.pop_front() {
+        refs.clear();
+        let decls = &ctx.local_decls[u];
+        if decls.len() <= 1 {
+            for &(d, _) in decls {
+                collect_decl_referenced_syms(ctx.arena, d, &ref_env, &mut refs);
+            }
+        } else {
+            let env = LocalHashEnv {
+                resolved,
+                self_sym: Some(ctx.local_syms[u]),
+                scc_slots: wl_slots,
+                unit_aliases: ctx.unit_aliases,
+                top_non_local: ctx.top_non_local,
+            };
+            let mut ordered: Vec<(Digest, DeclId)> = decls
+                .iter()
+                .map(|&(d, idx)| {
+                    (
+                        hash_local_decl_entry(ctx.arena, d, idx, ctx.interner, &env),
+                        d,
+                    )
+                })
+                .collect();
+            ordered.sort_by_key(|&(d, _)| d);
+            for (_, d) in ordered {
+                collect_decl_referenced_syms(ctx.arena, d, &ref_env, &mut refs);
+            }
+        }
+        for &sym in &refs {
+            if let Some(&v) = ctx.sym_to_idx.get(&sym)
+                && in_comp.contains(&v)
+                && !rooted_slots.contains_key(&sym)
+            {
+                let slot = u32::try_from(order.len()).unwrap_or(u32::MAX);
+                rooted_slots.insert(sym, slot);
+                order.push(v);
+                queue.push_back(v);
+            }
+        }
+    }
+    (order, rooted_slots)
 }
 
 fn hash_local_decl_group(
@@ -233,5 +361,72 @@ fn hash_local_decl_entry(
         h.finish()
     } else {
         base
+    }
+}
+
+pub(crate) fn strip_annots(arena: &AstArena, mut id: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = arena.decl(id) {
+        id = *decl;
+    }
+    id
+}
+
+pub(crate) fn is_local_decl(arena: &AstArena, id: DeclId) -> bool {
+    matches!(
+        arena.decl(id),
+        Some(
+            Decl::Function { local: true, .. }
+                | Decl::Method { local: true, .. }
+                | Decl::Struct { local: true, .. }
+                | Decl::TypeAlias { local: true, .. }
+                | Decl::Bind { local: true, .. }
+                | Decl::Signature { local: true, .. }
+        )
+    )
+}
+
+pub(crate) fn is_non_export_decl(arena: &AstArena, id: DeclId) -> bool {
+    matches!(
+        arena.decl(id),
+        Some(
+            Decl::Import { .. }
+                | Decl::Push { .. }
+                | Decl::UnitAnnot(_)
+                | Decl::Expr(_)
+                | Decl::Error
+        )
+    )
+}
+
+pub(crate) fn decl_bound_syms(arena: &AstArena, id: DeclId) -> Vec<(SymId, usize)> {
+    match arena.decl(id) {
+        Some(
+            Decl::Function { name, .. }
+            | Decl::Method { name, .. }
+            | Decl::Struct { name, .. }
+            | Decl::TypeAlias { name, .. }
+            | Decl::Signature { name, .. },
+        ) => vec![(*name, 0)],
+        Some(Decl::Bind { targets, .. }) => targets
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| match t {
+                BindTarget::Name(s) => Some((*s, idx)),
+                BindTarget::Wild => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn export_decl_kind(arena: &AstArena, id: DeclId) -> Option<&'static str> {
+    match arena.decl(id) {
+        Some(Decl::Function { .. }) => Some("func"),
+        Some(Decl::Method { .. }) => Some("method"),
+        Some(Decl::Struct { .. }) => Some("struct"),
+        Some(Decl::TypeAlias { .. }) => Some("type"),
+        Some(Decl::Bind { .. }) => Some("value"),
+        Some(Decl::Signature { .. }) => Some("sig"),
+        _ => None,
     }
 }

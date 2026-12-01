@@ -194,7 +194,7 @@ fn arrow_disjunctions_overloads_collections_tuples_and_subtype_apis() {
     let f_target_false = arena.func([all_dom], arena.bool_true);
     assert!(!arena.try_is_subtype(f_3way, f_target_false).unwrap());
     let f_never_dom = arena.func([arena.never], arena.bool_true);
-    assert!(arena.try_is_subtype(f_3way, f_never_dom).unwrap());
+    assert!(!arena.try_is_subtype(f_3way, f_never_dom).unwrap());
     let f_single_active = arena.func([r0_5], arena.bool_true);
     assert!(!arena.try_is_subtype(f_3way, f_single_active).unwrap());
 

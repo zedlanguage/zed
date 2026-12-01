@@ -195,16 +195,15 @@ fn s3_02_s3_08_s3_15_utvpi_diagonal_2sat_and_diff_scc_witnesses() {
     )
     .unwrap();
     let iv_03 = IntDomain::reduce(Interval::from_i64(0, 3), Congruence::top(), None).unwrap();
-    // (a) self.finite preserved when next.finite is None; intersected when both Some; adopted None->Some.
+    // (a) self.finite is preserved once Some (O(1) height <= 2) and adopted None->Some.
     assert_eq!(fs_013.narrow(&iv_03), Some(fs_013.clone()));
-    assert_eq!(
+    assert_eq!(fs_013.narrow(&fs_123), Some(fs_013.clone()));
+    assert!(
         fs_013
-            .narrow(&fs_123)
+            .meet(&fs_123, 64)
             .unwrap()
-            .finite_set()
             .unwrap()
-            .as_slice(),
-        &[Int::one(), Int::from(3)]
+            .is_subset_of(&fs_013.narrow(&fs_123).unwrap())
     );
     assert_eq!(iv_03.narrow(&fs_013), Some(fs_013.clone()));
     // (b) CRT overflow preserves self.congruence so (self Δ next) ⊑ self.

@@ -1,7 +1,9 @@
 //! Tuple orchestration (Catalog Entries 2, 3, 4, 7-unpack, and 8-linear) with
 //! `O(1)` coordinate-index lookup and `O(d)` single-coordinate component product.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 use zed_num::Int;
 
@@ -130,18 +132,20 @@ fn try_euclidean_unpack(
     {
         return None;
     }
-    let mut mods_by_divisor: BTreeMap<&Int, Vec<usize>> = BTreeMap::new();
+    type DetHasher = BuildHasherDefault<DefaultHasher>;
+    let mut mods_by_key: HashMap<(&Int, &KeyExpr), usize, DetHasher> = HashMap::default();
     for (j, ej) in flat.iter().enumerate() {
-        if let KeyExpr::Mod { modulus, .. } = ej
+        if let KeyExpr::Mod { inner, modulus } = ej
             && modulus.is_positive()
         {
-            mods_by_divisor.entry(modulus).or_default().push(j);
+            mods_by_key.entry((modulus, inner.as_ref())).or_insert(j);
         }
     }
-    if mods_by_divisor.is_empty() {
+    if mods_by_key.is_empty() {
         return None;
     }
-    for (i, ei) in flat.iter().enumerate() {
+    let mut checked_inners: HashSet<&KeyExpr, DetHasher> = HashSet::default();
+    for ei in flat {
         let KeyExpr::Div {
             inner: d_in,
             divisor,
@@ -149,34 +153,30 @@ fn try_euclidean_unpack(
         else {
             continue;
         };
-        let Some(cands) = mods_by_divisor.get(divisor) else {
+        if !mods_by_key.contains_key(&(divisor, d_in.as_ref())) {
             continue;
-        };
-        for &j in cands {
-            if i == j {
-                continue;
-            }
-            if let KeyExpr::Mod { inner: m_in, .. } = flat[j]
-                && m_in == d_in
-                && let InjectivityOutcome::Proven(sub) =
-                    check_expr_for_active(d_in, domains, active, CheckMode::ProveOnly)
-            {
-                let unpack = InjectivityWitness {
-                    catalog_version: INJECTIVITY_CATALOG_VERSION,
-                    entry: CatalogEntry::EuclideanPackUnpack,
-                    invertibility: sub.invertibility,
-                    requires_collision_atom: sub.requires_collision_atom,
-                    sub_witnesses: vec![sub],
-                    detail: WitnessDetail::EuclideanUnpack {
-                        divisor: divisor.clone(),
-                    },
-                };
-                return Some(InjectivityOutcome::Proven(if flat.len() == 2 {
-                    unpack
-                } else {
-                    wrap_residue(unpack, flat)
-                }));
-            }
+        }
+        if !checked_inners.insert(d_in.as_ref()) {
+            continue;
+        }
+        if let InjectivityOutcome::Proven(sub) =
+            check_expr_for_active(d_in, domains, active, CheckMode::ProveOnly)
+        {
+            let unpack = InjectivityWitness {
+                catalog_version: INJECTIVITY_CATALOG_VERSION,
+                entry: CatalogEntry::EuclideanPackUnpack,
+                invertibility: sub.invertibility,
+                requires_collision_atom: sub.requires_collision_atom,
+                sub_witnesses: vec![sub],
+                detail: WitnessDetail::EuclideanUnpack {
+                    divisor: divisor.clone(),
+                },
+            };
+            return Some(InjectivityOutcome::Proven(if flat.len() == 2 {
+                unpack
+            } else {
+                wrap_residue(unpack, flat)
+            }));
         }
     }
     None
@@ -447,13 +447,14 @@ fn try_tuple_affine_rank(
 fn to_affine_row(elem: &KeyExpr, coord_to_active: &[usize]) -> Option<AffineRow> {
     match elem {
         KeyExpr::Coord(c) => {
-            let pos = coord_to_active
-                .get(*c as usize)
-                .copied()
-                .unwrap_or(usize::MAX);
-            (pos != usize::MAX).then(|| AffineRow {
-                terms: vec![(pos, Int::one())],
-            })
+            let &pos = coord_to_active.get(*c as usize)?;
+            if pos == usize::MAX {
+                Some(AffineRow { terms: Vec::new() })
+            } else {
+                Some(AffineRow {
+                    terms: vec![(pos, Int::one())],
+                })
+            }
         }
         KeyExpr::ConstInt(_) => Some(AffineRow { terms: Vec::new() }),
         KeyExpr::IntLinear { terms, .. } => {

@@ -1,0 +1,326 @@
+//! Indexing lookup classification (`receiver[key]`) under Zed's lookup
+//! miss-atom law (`design/04-01 §3.1`), supporting direct collections as well
+//! as narrowed `Union`, `Inter`, and `Diff` collection receivers.
+
+use zed_domains::{Bound, IntDomain, Interval};
+use zed_num::Int;
+
+use crate::arena::{TypeArena, TypeId, TypeNode};
+use crate::arena_repr::{clip_int_domain_ge, nonneg_int_domain};
+use crate::coll_rules::{LookupOutcome, MissAtomKind};
+use crate::dnf::{IntSet, normalize_dnf};
+use crate::subtype::{is_disjoint, is_equiv, is_subtype};
+
+/// Classifies an indexing operation `recv_ty[key_ty]` according to Zed's
+/// lookup miss-atom law (total on `L`, compile error disjoint from `U`,
+/// `#outOfBounds` on contiguous integer intervals/arrays/bytes/ranges,
+/// `#notFound` on general maps and sets).
+pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -> LookupOutcome {
+    let Some(node) = arena.get(recv_ty).cloned() else {
+        return LookupOutcome::InvalidReceiver;
+    };
+    match node {
+        TypeNode::Array { elem, len } => classify_array_lookup(arena, elem, len.as_ref(), key_ty),
+        TypeNode::Bytes => classify_bytes_lookup(arena, key_ty),
+        TypeNode::Range { elem, .. } => {
+            let nonneg = arena.int_interval(Interval::at_least(Int::zero()));
+            if is_disjoint(arena, key_ty, nonneg).unwrap_or(false) {
+                LookupOutcome::AlwaysMiss
+            } else {
+                LookupOutcome::Fallible {
+                    val: elem,
+                    miss: MissAtomKind::OutOfBounds,
+                }
+            }
+        }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            ..
+        } => classify_morphism_lookup(arena, guarantee, permission, val, key_ty),
+        TypeNode::Set(elem) => {
+            if is_disjoint(arena, key_ty, elem).unwrap_or(false) {
+                LookupOutcome::AlwaysMiss
+            } else {
+                LookupOutcome::Fallible {
+                    val: elem,
+                    miss: MissAtomKind::NotFound,
+                }
+            }
+        }
+        TypeNode::Fn { params, ret } if params.len() == 1 => {
+            if is_subtype(arena, key_ty, params[0]).unwrap_or(false) {
+                LookupOutcome::Total(ret)
+            } else {
+                LookupOutcome::InvalidReceiver
+            }
+        }
+        TypeNode::Union(arms) => classify_union_lookup(arena, &arms, key_ty),
+        TypeNode::Inter(arms) => classify_inter_lookup(arena, &arms, key_ty),
+        TypeNode::Diff(lhs, rhs) => classify_diff_lookup(arena, lhs, rhs, key_ty),
+        TypeNode::Any => LookupOutcome::Fallible {
+            val: arena.any,
+            miss: MissAtomKind::OutOfBounds,
+        },
+        _ => LookupOutcome::InvalidReceiver,
+    }
+}
+
+fn classify_union_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId) -> LookupOutcome {
+    if arms.is_empty() {
+        return LookupOutcome::InvalidReceiver;
+    }
+    let mut vals = Vec::new();
+    let mut all_total = true;
+    let mut all_miss = true;
+    let mut miss_kind: Option<MissAtomKind> = None;
+    for &arm in arms {
+        match classify_lookup(arena, arm, key_ty) {
+            LookupOutcome::InvalidReceiver => return LookupOutcome::InvalidReceiver,
+            LookupOutcome::Total(v) => {
+                vals.push(v);
+                all_miss = false;
+            }
+            LookupOutcome::Fallible { val, miss } => {
+                vals.push(val);
+                all_total = false;
+                all_miss = false;
+                miss_kind = merge_miss_kind(miss_kind, miss);
+            }
+            LookupOutcome::AlwaysMiss => {
+                all_total = false;
+                if let Some(m) = default_miss_kind(arena, arm) {
+                    miss_kind = merge_miss_kind(miss_kind, m);
+                }
+            }
+        }
+    }
+    if all_miss {
+        LookupOutcome::AlwaysMiss
+    } else if all_total {
+        LookupOutcome::Total(arena.union(vals))
+    } else {
+        LookupOutcome::Fallible {
+            val: arena.union(vals),
+            miss: miss_kind.unwrap_or(MissAtomKind::NotFound),
+        }
+    }
+}
+
+fn classify_inter_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId) -> LookupOutcome {
+    let mut neg_inners = Vec::new();
+    let mut pos_arms = Vec::new();
+    for &arm in arms {
+        if let Some(TypeNode::Neg(inner)) = arena.get(arm) {
+            neg_inners.push(*inner);
+        } else {
+            pos_arms.push(arm);
+        }
+    }
+    let mut vals = Vec::new();
+    let mut any_valid = false;
+    let mut any_total = false;
+    let mut miss_kind: Option<MissAtomKind> = None;
+    for arm in pos_arms {
+        let outcome = if !neg_inners.is_empty()
+            && let Some(narrowed) = narrow_array_with_negations(arena, arm, &neg_inners)
+        {
+            classify_array_lookup(arena, narrowed.0, narrowed.1.as_ref(), key_ty)
+        } else {
+            classify_lookup(arena, arm, key_ty)
+        };
+        match outcome {
+            LookupOutcome::InvalidReceiver => {}
+            LookupOutcome::AlwaysMiss => return LookupOutcome::AlwaysMiss,
+            LookupOutcome::Total(v) => {
+                any_valid = true;
+                any_total = true;
+                vals.push(v);
+            }
+            LookupOutcome::Fallible { val, miss } => {
+                any_valid = true;
+                vals.push(val);
+                miss_kind = merge_miss_kind(miss_kind, miss);
+            }
+        }
+    }
+    if !any_valid {
+        return LookupOutcome::InvalidReceiver;
+    }
+    let val = arena.inter(vals);
+    if any_total {
+        LookupOutcome::Total(val)
+    } else {
+        LookupOutcome::Fallible {
+            val,
+            miss: miss_kind.unwrap_or(MissAtomKind::NotFound),
+        }
+    }
+}
+
+fn classify_diff_lookup(
+    arena: &mut TypeArena,
+    lhs: TypeId,
+    rhs: TypeId,
+    key_ty: TypeId,
+) -> LookupOutcome {
+    if let Some((elem, len)) = narrow_array_with_negations(arena, lhs, &[rhs]) {
+        return classify_array_lookup(arena, elem, len.as_ref(), key_ty);
+    }
+    classify_lookup(arena, lhs, key_ty)
+}
+
+fn narrow_array_with_negations(
+    arena: &TypeArena,
+    lhs: TypeId,
+    negs: &[TypeId],
+) -> Option<(TypeId, Option<IntDomain>)> {
+    let Some(TypeNode::Array { elem, len }) = arena.get(lhs) else {
+        return None;
+    };
+    let mut cur_len = len.clone().unwrap_or_else(nonneg_int_domain);
+    let mut changed = false;
+    for &neg in negs {
+        if let Some(TypeNode::Array {
+            elem: neg_elem,
+            len: Some(neg_len),
+        }) = arena.get(neg)
+            && is_subtype(arena, *elem, *neg_elem).unwrap_or(false)
+            && let Some(Bound::Finite(lo)) = cur_len.interval().lo()
+            && neg_len.contains(lo)
+            && let Some(next) = clip_int_domain_ge(&cur_len, lo.add(&Int::one()))
+        {
+            cur_len = next;
+            changed = true;
+        }
+    }
+    changed.then_some((*elem, Some(cur_len)))
+}
+
+fn merge_miss_kind(acc: Option<MissAtomKind>, next: MissAtomKind) -> Option<MissAtomKind> {
+    match acc {
+        None => Some(next),
+        Some(prev) if prev == next => Some(prev),
+        Some(_) => Some(MissAtomKind::NotFound),
+    }
+}
+
+fn default_miss_kind(arena: &TypeArena, recv: TypeId) -> Option<MissAtomKind> {
+    match arena.get(recv)? {
+        TypeNode::Array { .. } | TypeNode::Bytes | TypeNode::Range { .. } => {
+            Some(MissAtomKind::OutOfBounds)
+        }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            ..
+        } => {
+            let exact_iv = is_equiv(arena, *guarantee, *permission).unwrap_or(false)
+                && is_contiguous_int_interval_type(arena, *guarantee);
+            Some(if exact_iv {
+                MissAtomKind::OutOfBounds
+            } else {
+                MissAtomKind::NotFound
+            })
+        }
+        TypeNode::Set(_) => Some(MissAtomKind::NotFound),
+        _ => None,
+    }
+}
+
+fn classify_array_lookup(
+    arena: &mut TypeArena,
+    elem: TypeId,
+    len: Option<&IntDomain>,
+    key_ty: TypeId,
+) -> LookupOutcome {
+    let max_idx = len.and_then(|d| match d.interval().hi() {
+        Some(Bound::Finite(hi)) => Some(hi.sub(&Int::one())),
+        _ => None,
+    });
+    let valid_iv = match max_idx {
+        Some(hi) => Interval::closed(Bound::Finite(Int::zero()), Bound::Finite(hi)),
+        None => Interval::at_least(Int::zero()),
+    };
+    let valid_ty = arena.int_interval(valid_iv);
+    if valid_ty == arena.never || is_disjoint(arena, key_ty, valid_ty).unwrap_or(false) {
+        return LookupOutcome::AlwaysMiss;
+    }
+    if let Some(d) = len
+        && let Some(Bound::Finite(lo)) = d.interval().lo()
+        && lo > &Int::zero()
+    {
+        let guar_iv = Interval::closed(
+            Bound::Finite(Int::zero()),
+            Bound::Finite(lo.sub(&Int::one())),
+        );
+        let guar_ty = arena.int_interval(guar_iv);
+        if is_subtype(arena, key_ty, guar_ty).unwrap_or(false) {
+            return LookupOutcome::Total(elem);
+        }
+    }
+    LookupOutcome::Fallible {
+        val: elem,
+        miss: MissAtomKind::OutOfBounds,
+    }
+}
+
+fn classify_bytes_lookup(arena: &mut TypeArena, key_ty: TypeId) -> LookupOutcome {
+    let nonneg = arena.int_interval(Interval::at_least(Int::zero()));
+    if is_disjoint(arena, key_ty, nonneg).unwrap_or(false) {
+        return LookupOutcome::AlwaysMiss;
+    }
+    let u8_ty = arena.int_interval(Interval::from_i64(0, 255));
+    LookupOutcome::Fallible {
+        val: u8_ty,
+        miss: MissAtomKind::OutOfBounds,
+    }
+}
+
+fn classify_morphism_lookup(
+    arena: &TypeArena,
+    guarantee: TypeId,
+    permission: TypeId,
+    val: TypeId,
+    key_ty: TypeId,
+) -> LookupOutcome {
+    if is_subtype(arena, key_ty, guarantee).unwrap_or(false) {
+        return LookupOutcome::Total(val);
+    }
+    if is_disjoint(arena, key_ty, permission).unwrap_or(false) {
+        return LookupOutcome::AlwaysMiss;
+    }
+    let miss = if is_equiv(arena, guarantee, permission).unwrap_or(false)
+        && is_contiguous_int_interval_type(arena, guarantee)
+    {
+        MissAtomKind::OutOfBounds
+    } else {
+        MissAtomKind::NotFound
+    };
+    LookupOutcome::Fallible { val, miss }
+}
+
+fn is_contiguous_int_interval_type(arena: &TypeArena, ty: TypeId) -> bool {
+    match arena.get(ty) {
+        Some(TypeNode::Int(dom)) => {
+            if let Some(set) = dom.finite_set() {
+                dom.interval()
+                    .width()
+                    .is_some_and(|w| w == Int::from(set.len() as u64))
+            } else {
+                dom.congruence().is_top()
+            }
+        }
+        Some(TypeNode::Union(_) | TypeNode::Inter(_) | TypeNode::Diff(_, _)) => {
+            let Ok(dnf) = normalize_dnf(arena, ty) else {
+                return false;
+            };
+            if dnf.active_carriers() != crate::carrier::Carrier::Int.mask() {
+                return false;
+            }
+            matches!(dnf.int, IntSet::Pure(ref spans) if spans.len() == 1)
+        }
+        _ => false,
+    }
+}

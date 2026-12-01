@@ -6,7 +6,7 @@
 //! - Each strongly connected component with two or more units is reported once,
 //!   starting from the lexicographically smallest dotted unit path in the
 //!   component, tracing the shortest elementary directed cycle (ties broken by
-//!   source import order).
+//!   canonical dotted target unit name, then span).
 
 use std::collections::VecDeque;
 
@@ -122,13 +122,20 @@ fn build_cycle_adjacency(graph: &UnitGraph, interner: &StringInterner) -> CycleA
     let mut dotted_names: Vec<String> = vec![String::new(); n];
     let mut builder = DiGraphBuilder::with_nodes(n);
     for (uid, info) in graph.iter() {
+        dotted_names[uid.index()] = format_dotted_path(&info.path, interner);
+    }
+    for (uid, info) in graph.iter() {
         let u = uid.index();
-        dotted_names[u] = format_dotted_path(&info.path, interner);
         for spec in &info.imports {
             if let Some(dep_id) = graph.lookup_path(&spec.path) {
                 adj[u].push((dep_id, spec.span));
-                builder.add_edge(NodeId(uid.0), NodeId(dep_id.0));
             }
+        }
+        adj[u].sort_by(|&(d1, s1), &(d2, s2)| {
+            (dotted_names[d1.index()].as_str(), s1).cmp(&(dotted_names[d2.index()].as_str(), s2))
+        });
+        for &(dep_id, _) in &adj[u] {
+            builder.add_edge(NodeId(uid.0), NodeId(dep_id.0));
         }
     }
     (adj, dotted_names, builder.build())

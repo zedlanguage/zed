@@ -2,16 +2,15 @@
 //! two-bound `Morphism`, `Set`, `Range`), key validity (IEEE NaN exclusion),
 //! `finite()` classification, and lookup miss-atom rules (`#outOfBounds` vs `#notFound`).
 
-use zed_domains::{Bound, IntDomain, Interval};
+use zed_domains::{Bound, Interval};
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
+pub use crate::coll_lookup::classify_lookup;
 use crate::dnf::{Dnf, normalize_dnf};
 use crate::dnf_atom::PayloadExpr;
 use crate::dnf_compound::CompoundDnf;
 use crate::float_domain::FloatKind;
-use crate::subtype::{is_disjoint, is_subtype};
 
 /// Outcome of validating a candidate key type for `Map(K, V)` or `Set(T)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +51,11 @@ pub enum LookupOutcome {
 }
 
 /// Validates whether `key_ty` is legal as a `Map(K, V)` key or `Set(T)` element
-/// (rejecting NaN-bearing float domains and first-class functions iteratively).
+/// (rejecting NaN-bearing float domains, the field-less universal record `{..}`,
+/// and first-class functions iteratively).
+///
+/// Open records with declared fields (including `struct` aliases, which lower to
+/// structural open records) are validated through their declared field types.
 #[must_use]
 pub fn is_valid_key_type(arena: &TypeArena, key_ty: TypeId) -> KeyValidity {
     let mut stack = vec![key_ty];
@@ -68,10 +71,13 @@ pub fn is_valid_key_type(arena: &TypeArena, key_ty: TypeId) -> KeyValidity {
             TypeNode::Fn { .. } | TypeNode::Any | TypeNode::AnyAtom => {
                 return KeyValidity::ContainsFunction;
             }
+            TypeNode::Record(rec) if rec.is_any_struct() => {
+                return KeyValidity::ContainsFunction;
+            }
             TypeNode::Float(dom) if dom.may_nan() => return KeyValidity::MayContainNan(dom.kind()),
             TypeNode::Inter(_) | TypeNode::Diff(_, _) | TypeNode::Neg(_) => {
                 let Ok(dnf) = normalize_dnf(arena, cur) else {
-                    return KeyValidity::MayContainNan(FloatKind::F64);
+                    return fallback_refusal_key_validity(arena, cur);
                 };
                 if !dnf.fns.is_empty() {
                     return KeyValidity::ContainsFunction;
@@ -79,7 +85,7 @@ pub fn is_valid_key_type(arena: &TypeArena, key_ty: TypeId) -> KeyValidity {
                 if let Some(kind) = first_nan_kind(&dnf) {
                     return KeyValidity::MayContainNan(kind);
                 }
-                if let Some(bad) = push_dnf_compound_children(&dnf, &mut stack) {
+                if let Some(bad) = push_dnf_compound_children(arena, &dnf, &mut stack) {
                     return bad;
                 }
             }
@@ -87,6 +93,27 @@ pub fn is_valid_key_type(arena: &TypeArena, key_ty: TypeId) -> KeyValidity {
         }
     }
     KeyValidity::Valid
+}
+
+fn fallback_refusal_key_validity(arena: &TypeArena, ty: TypeId) -> KeyValidity {
+    let mut stack = vec![ty];
+    let mut visited = FastHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let Some(node) = arena.get(cur) else {
+            continue;
+        };
+        match node {
+            TypeNode::Float(dom) if dom.may_nan() => return KeyValidity::MayContainNan(dom.kind()),
+            TypeNode::Inter(items) => stack.extend(items.iter().copied()),
+            TypeNode::Diff(lhs, _) => stack.push(*lhs),
+            TypeNode::Neg(inner) => stack.push(*inner),
+            _ => push_key_children(node, &mut stack),
+        }
+    }
+    KeyValidity::ContainsFunction
 }
 
 fn first_nan_kind(dnf: &Dnf) -> Option<FloatKind> {
@@ -100,16 +127,20 @@ fn first_nan_kind(dnf: &Dnf) -> Option<FloatKind> {
     .find_map(|(may_nan, kind)| may_nan.then_some(kind))
 }
 
-fn push_dnf_compound_children(dnf: &Dnf, stack: &mut Vec<TypeId>) -> Option<KeyValidity> {
+fn push_dnf_compound_children(
+    arena: &TypeArena,
+    dnf: &Dnf,
+    stack: &mut Vec<TypeId>,
+) -> Option<KeyValidity> {
     let carriers = [
-        &dnf.tuples,
-        &dnf.structs,
-        &dnf.arrays,
-        &dnf.sets,
-        &dnf.maps,
-        &dnf.ranges,
+        (&dnf.tuples, false),
+        (&dnf.structs, false),
+        (&dnf.arrays, true),
+        (&dnf.sets, true),
+        (&dnf.maps, true),
+        (&dnf.ranges, false),
     ];
-    for c in carriers {
+    for (c, allow_fn_bridge) in carriers {
         match c {
             CompoundDnf::Empty => {}
             CompoundDnf::UniverseMinus(_) => return Some(KeyValidity::ContainsFunction),
@@ -118,7 +149,17 @@ fn push_dnf_compound_children(dnf: &Dnf, stack: &mut Vec<TypeId>) -> Option<KeyV
                     if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
                         return Some(KeyValidity::ContainsFunction);
                     }
-                    stack.extend(cl.pos_conj.iter().copied());
+                    let has_non_fn = allow_fn_bridge
+                        && cl
+                            .pos_conj
+                            .iter()
+                            .any(|&p| !matches!(arena.get(p), Some(TypeNode::Fn { .. })));
+                    for &p in &cl.pos_conj {
+                        if has_non_fn && matches!(arena.get(p), Some(TypeNode::Fn { .. })) {
+                            continue;
+                        }
+                        stack.push(p);
+                    }
                     stack.extend(cl.pos_disj.iter().copied());
                 }
             }
@@ -309,15 +350,38 @@ pub fn is_provably_infinite_domain(arena: &TypeArena, ty: TypeId) -> bool {
 /// Checks Zed's `finite()` requirement for structural `==`, `!=`, `len`, and folds.
 ///
 /// Rejects unbounded open ranges (`Range { finite: false }`), non-finite
-/// morphisms (`int -> int`, `int ->? int`), and opaque functions (`Fn`).
+/// morphisms (`int -> int`, `int ->? int`), opaque functions (`Fn`), the
+/// field-less universal record `{..}`, `any`, `#_`, and unnarrowed negations.
+/// Records with declared fields (open or closed) are finite labelled products
+/// and are checked through their declared field types.
 #[must_use]
 pub fn is_finite_collection(arena: &TypeArena, ty: TypeId) -> bool {
     let mut fin_memo = FastHashMap::default();
     let mut coll_memo = FastHashMap::default();
-    eval_dag_bool(ty, &mut coll_memo, |cur| match arena.get(cur) {
-        None | Some(TypeNode::Fn { .. }) => DagStep::Leaf(false),
+    is_finite_coll_memo(arena, ty, &mut fin_memo, &mut coll_memo)
+}
+
+fn is_finite_coll_memo(
+    arena: &TypeArena,
+    ty: TypeId,
+    fin_memo: &mut FastHashMap<TypeId, bool>,
+    coll_memo: &mut FastHashMap<TypeId, bool>,
+) -> bool {
+    let direct = eval_dag_bool(ty, coll_memo, |cur| match arena.get(cur) {
+        Some(
+            TypeNode::Never
+            | TypeNode::Unit
+            | TypeNode::Bool
+            | TypeNode::BoolLit(_)
+            | TypeNode::Int(_)
+            | TypeNode::Rat
+            | TypeNode::Float(_)
+            | TypeNode::Utf8String
+            | TypeNode::Bytes
+            | TypeNode::Atom(_),
+        ) => DagStep::Leaf(true),
         Some(TypeNode::Range { elem, finite }) => {
-            DagStep::Leaf(*finite || is_finite_type_memo(arena, *elem, &mut fin_memo))
+            DagStep::Leaf(*finite || is_finite_type_memo(arena, *elem, fin_memo))
         }
         Some(TypeNode::Morphism {
             permission,
@@ -325,7 +389,7 @@ pub fn is_finite_collection(arena: &TypeArena, ty: TypeId) -> bool {
             finite,
             ..
         }) => {
-            if !*finite && !is_finite_type_memo(arena, *permission, &mut fin_memo) {
+            if !*finite && !is_finite_type_memo(arena, *permission, fin_memo) {
                 DagStep::Leaf(false)
             } else {
                 DagStep::All(vec![*val])
@@ -337,140 +401,95 @@ pub fn is_finite_collection(arena: &TypeArena, ty: TypeId) -> bool {
             | TypeNode::AtomPayload { payload: elem, .. },
         ) => DagStep::All(vec![*elem]),
         Some(TypeNode::Tuple(items) | TypeNode::Union(items)) => DagStep::All(items.to_vec()),
-        Some(TypeNode::Record(rec)) => DagStep::All(rec.fields.iter().map(|f| f.ty).collect()),
+        Some(TypeNode::Record(rec)) if !rec.is_any_struct() => {
+            DagStep::All(rec.fields.iter().map(|f| f.ty).collect())
+        }
         Some(TypeNode::Diff(lhs, _)) => DagStep::All(vec![*lhs]),
         Some(TypeNode::Inter(items)) => DagStep::Any(items.to_vec()),
-        _ => DagStep::Leaf(true),
-    })
-}
-
-/// Classifies an indexing operation `recv_ty[key_ty]` according to Zed's
-/// lookup miss-atom law (total on `L`, compile error disjoint from `U`,
-/// `#outOfBounds` on contiguous integer intervals/arrays/bytes/ranges,
-/// `#notFound` on general maps and sets).
-pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -> LookupOutcome {
-    let Some(node) = arena.get(recv_ty).cloned() else {
-        return LookupOutcome::InvalidReceiver;
-    };
-    match node {
-        TypeNode::Array { elem, len } => classify_array_lookup(arena, elem, len.as_ref(), key_ty),
-        TypeNode::Bytes => classify_bytes_lookup(arena, key_ty),
-        TypeNode::Range { elem, .. } => {
-            let nonneg = arena.int_interval(Interval::at_least(Int::zero()));
-            if is_disjoint(arena, key_ty, nonneg).unwrap_or(false) {
-                LookupOutcome::AlwaysMiss
-            } else {
-                LookupOutcome::Fallible {
-                    val: elem,
-                    miss: MissAtomKind::OutOfBounds,
-                }
-            }
-        }
-        TypeNode::Morphism {
-            guarantee,
-            permission,
-            val,
-            ..
-        } => classify_morphism_lookup(arena, guarantee, permission, val, key_ty),
-        TypeNode::Set(elem) => {
-            if is_disjoint(arena, key_ty, elem).unwrap_or(false) {
-                LookupOutcome::AlwaysMiss
-            } else {
-                LookupOutcome::Fallible {
-                    val: elem,
-                    miss: MissAtomKind::NotFound,
-                }
-            }
-        }
-        TypeNode::Any => LookupOutcome::Fallible {
-            val: arena.any,
-            miss: MissAtomKind::OutOfBounds,
-        },
-        _ => LookupOutcome::InvalidReceiver,
-    }
-}
-
-fn classify_array_lookup(
-    arena: &mut TypeArena,
-    elem: TypeId,
-    len: Option<&IntDomain>,
-    key_ty: TypeId,
-) -> LookupOutcome {
-    let max_idx = len.and_then(|d| match d.interval().hi() {
-        Some(Bound::Finite(hi)) => Some(hi.sub(&Int::one())),
-        _ => None,
+        None
+        | Some(
+            TypeNode::Fn { .. }
+            | TypeNode::Any
+            | TypeNode::AnyAtom
+            | TypeNode::Record(_)
+            | TypeNode::Neg(_),
+        ) => DagStep::Leaf(false),
     });
-    let valid_iv = match max_idx {
-        Some(hi) => Interval::closed(Bound::Finite(Int::zero()), Bound::Finite(hi)),
-        None => Interval::at_least(Int::zero()),
-    };
-    let valid_ty = arena.int_interval(valid_iv);
-    if valid_ty == arena.never || is_disjoint(arena, key_ty, valid_ty).unwrap_or(false) {
-        return LookupOutcome::AlwaysMiss;
+    if direct {
+        return true;
     }
-    if let Some(d) = len
-        && let Some(Bound::Finite(lo)) = d.interval().lo()
-        && lo > &Int::zero()
-    {
-        let guar_iv = Interval::closed(
-            Bound::Finite(Int::zero()),
-            Bound::Finite(lo.sub(&Int::one())),
-        );
-        let guar_ty = arena.int_interval(guar_iv);
-        if is_subtype(arena, key_ty, guar_ty).unwrap_or(false) {
-            return LookupOutcome::Total(elem);
+    if matches!(
+        arena.get(ty),
+        Some(TypeNode::Inter(_) | TypeNode::Diff(_, _) | TypeNode::Neg(_))
+    ) {
+        let Ok(dnf) = normalize_dnf(arena, ty) else {
+            return false;
+        };
+        return is_dnf_finite_collection(arena, &dnf, fin_memo, coll_memo);
+    }
+    false
+}
+
+fn is_dnf_finite_collection(
+    arena: &TypeArena,
+    dnf: &Dnf,
+    fin_memo: &mut FastHashMap<TypeId, bool>,
+    coll_memo: &mut FastHashMap<TypeId, bool>,
+) -> bool {
+    if !dnf.fns.is_empty() || dnf.atoms.cofinite {
+        return false;
+    }
+    let mut pstack: Vec<&PayloadExpr> = dnf.atoms.payloads.values().collect();
+    while let Some(expr) = pstack.pop() {
+        match expr {
+            PayloadExpr::Empty => {}
+            PayloadExpr::Any | PayloadExpr::Not(_) => return false,
+            PayloadExpr::Pos(ty) => {
+                if !is_finite_coll_memo(arena, *ty, fin_memo, coll_memo) {
+                    return false;
+                }
+            }
+            PayloadExpr::Or(es) | PayloadExpr::And(es) => pstack.extend(es.iter()),
         }
     }
-    LookupOutcome::Fallible {
-        val: elem,
-        miss: MissAtomKind::OutOfBounds,
+    for (cdnf, allow_fn_bridge) in [
+        (&dnf.tuples, false),
+        (&dnf.structs, false),
+        (&dnf.arrays, true),
+        (&dnf.sets, true),
+        (&dnf.maps, true),
+        (&dnf.ranges, false),
+    ] {
+        match cdnf {
+            CompoundDnf::Empty => {}
+            CompoundDnf::UniverseMinus(_) => return false,
+            CompoundDnf::Clauses(clauses) => {
+                for cl in clauses {
+                    if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
+                        return false;
+                    }
+                    if cl.pos_conj.iter().any(|p| cl.neg.contains(p)) {
+                        continue;
+                    }
+                    if !cl.pos_conj.is_empty() {
+                        let ok = cl.pos_conj.iter().any(|&p| {
+                            !(allow_fn_bridge && matches!(arena.get(p), Some(TypeNode::Fn { .. })))
+                                && is_finite_coll_memo(arena, p, fin_memo, coll_memo)
+                        });
+                        if !ok {
+                            return false;
+                        }
+                    } else if !cl
+                        .pos_disj
+                        .iter()
+                        .filter(|p| !cl.neg.contains(p))
+                        .all(|&p| is_finite_coll_memo(arena, p, fin_memo, coll_memo))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
     }
-}
-
-fn classify_bytes_lookup(arena: &mut TypeArena, key_ty: TypeId) -> LookupOutcome {
-    let nonneg = arena.int_interval(Interval::at_least(Int::zero()));
-    if is_disjoint(arena, key_ty, nonneg).unwrap_or(false) {
-        return LookupOutcome::AlwaysMiss;
-    }
-    let u8_ty = arena.int_interval(Interval::from_i64(0, 255));
-    LookupOutcome::Fallible {
-        val: u8_ty,
-        miss: MissAtomKind::OutOfBounds,
-    }
-}
-
-fn classify_morphism_lookup(
-    arena: &TypeArena,
-    guarantee: TypeId,
-    permission: TypeId,
-    val: TypeId,
-    key_ty: TypeId,
-) -> LookupOutcome {
-    if is_subtype(arena, key_ty, guarantee).unwrap_or(false) {
-        return LookupOutcome::Total(val);
-    }
-    if is_disjoint(arena, key_ty, permission).unwrap_or(false) {
-        return LookupOutcome::AlwaysMiss;
-    }
-    let miss = if guarantee == permission && is_contiguous_int_interval_type(arena, guarantee) {
-        MissAtomKind::OutOfBounds
-    } else {
-        MissAtomKind::NotFound
-    };
-    LookupOutcome::Fallible { val, miss }
-}
-
-fn is_contiguous_int_interval_type(arena: &TypeArena, ty: TypeId) -> bool {
-    let Some(TypeNode::Int(dom)) = arena.get(ty) else {
-        return false;
-    };
-    if let Some(set) = dom.finite_set() {
-        // Semantically contiguous iff cardinality equals bounding-interval width
-        // `hi - lo + 1` (covers both singletons like `0..<1` and contiguous `{0, 1, 2}`).
-        dom.interval()
-            .width()
-            .is_some_and(|w| w == Int::from(set.len() as u64))
-    } else {
-        dom.congruence().is_top()
-    }
+    true
 }

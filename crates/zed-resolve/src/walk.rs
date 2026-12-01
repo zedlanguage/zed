@@ -1,5 +1,7 @@
 //! Explicit iterative worklist resolver for declarations and statements.
 
+use std::collections::BTreeMap;
+
 use zed_ds::DenseMap;
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
@@ -10,13 +12,20 @@ use zed_syntax::ast::{
 
 use crate::imports::{bind_single_import, import_decl_to_spec};
 use crate::model::{
-    DefId, DefKind, Namespace, Resolution, ResolveError, ScopeKind, UnitId, Visibility,
+    DefId, DefKind, Namespace, OverloadSetId, Resolution, ResolveError, ScopeKind, UnitId,
 };
 use crate::scopes::LexicalEnv;
 use crate::units::UnitGraph;
 use crate::walk_expr::{push_annot_args, push_bind_decl};
 
 pub(crate) const MAX_TYPO_SUGGESTIONS: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PunSite {
+    CallArg { expr: ExprId, idx: u32 },
+    RecordField { expr: ExprId, idx: u32 },
+    Annot,
+}
 
 /// Mutable resolution pass state shared across the iterative worklist.
 pub(crate) struct WalkCtx<'a> {
@@ -26,9 +35,14 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) unit: UnitId,
     pub(crate) env: &'a mut LexicalEnv,
     pub(crate) expr_res: DenseMap<u32, Resolution>,
+    pub(crate) ufcs_sets: DenseMap<u32, OverloadSetId>,
     pub(crate) type_res: DenseMap<u32, Resolution>,
     pub(crate) pat_res: DenseMap<u32, Resolution>,
     pub(crate) decl_defs: DenseMap<u32, DefId>,
+    pub(crate) decl_all_defs: DenseMap<u32, Vec<DefId>>,
+    pub(crate) call_arg_pun_res: BTreeMap<(u32, u32), Resolution>,
+    pub(crate) record_field_pun_res: BTreeMap<(u32, u32), Resolution>,
+    pub(crate) struct_import_res: BTreeMap<(u32, u32), Resolution>,
     pub(crate) prelude_struct_defs: zed_hash::FastHashSet<DefId>,
     pub(crate) errors: Vec<ResolveError>,
 }
@@ -63,6 +77,7 @@ pub(crate) enum Work {
     BindTypeParam(TypeParamDecl),
     ResolveAnnots(DeclId),
     ResolvePun {
+        site: PunSite,
         name: SymId,
         span: Span,
     },
@@ -78,6 +93,14 @@ pub(crate) enum Work {
 }
 
 impl WalkCtx<'_> {
+    pub(crate) fn record_decl_def(&mut self, decl_id: DeclId, def_id: DefId) {
+        let _ = self.decl_defs.insert(decl_id.0, def_id);
+        let list = self.decl_all_defs.get_or_insert_with(decl_id.0, Vec::new);
+        if !list.contains(&def_id) {
+            list.push(def_id);
+        }
+    }
+
     /// Resolves top-level declarations iteratively without native recursion.
     pub(crate) fn resolve_top_decls(&mut self, top_decls: &[DeclId]) {
         let mut work = Vec::with_capacity(top_decls.len().saturating_mul(2));
@@ -109,8 +132,17 @@ impl WalkCtx<'_> {
                 Work::DefineParam { name, span } => self.step_define_param(name, span),
                 Work::BindTypeParam(tp) => self.step_bind_type_param(tp),
                 Work::ResolveAnnots(decl_id) => self.step_resolve_annots(decl_id, work),
-                Work::ResolvePun { name, span } => {
-                    let _ = self.resolve_value_ref(name, span);
+                Work::ResolvePun { site, name, span } => {
+                    let res = self.resolve_value_ref(name, span);
+                    match site {
+                        PunSite::CallArg { expr, idx } => {
+                            let _ = self.call_arg_pun_res.insert((expr.0, idx), res);
+                        }
+                        PunSite::RecordField { expr, idx } => {
+                            let _ = self.record_field_pun_res.insert((expr.0, idx), res);
+                        }
+                        PunSite::Annot => {}
+                    }
                 }
                 Work::PropagateCall { call_id, callee } => {
                     if let Some(res) = self.expr_res.get(callee.0).cloned()
@@ -287,16 +319,24 @@ impl WalkCtx<'_> {
             let kind = DefKind::Method { receiver };
             self.bind_nested_value(name, kind, local, span, true, id);
         }
-        if self.env.lookup_type(receiver).is_none() {
-            let suggestions =
-                self.env
-                    .suggest_type_typos(self.interner, receiver, MAX_TYPO_SUGGESTIONS);
-            self.errors.push(ResolveError::UnresolvedName {
+        match self.env.lookup_type_checked(receiver) {
+            Ok(Some(_)) => {}
+            Err(candidates) => self.errors.push(ResolveError::AmbiguousName {
                 name: receiver,
-                namespace: Namespace::Type,
                 span,
-                suggestions,
-            });
+                candidates,
+            }),
+            Ok(None) => {
+                let suggestions =
+                    self.env
+                        .suggest_type_typos(self.interner, receiver, MAX_TYPO_SUGGESTIONS);
+                self.errors.push(ResolveError::UnresolvedName {
+                    name: receiver,
+                    namespace: Namespace::Type,
+                    span,
+                    suggestions,
+                });
+            }
         }
         self.schedule_callable(
             ScopeKind::Method,
@@ -329,7 +369,7 @@ impl WalkCtx<'_> {
             self.bind_nested_type(name, DefKind::Struct, local, span, id);
         }
         work.push(Work::ExitScope);
-        for field in fields.iter().rev() {
+        for (f_idx, field) in fields.iter().enumerate().rev() {
             match field {
                 StructField::Typed {
                     name: fname,
@@ -355,7 +395,9 @@ impl WalkCtx<'_> {
                     for arg in args.iter().rev() {
                         work.push(Work::Type(arg.ty));
                     }
-                    let _ = self.resolve_type_path(path, *fspan);
+                    let res = self.resolve_type_path(path, *fspan);
+                    let idx = u32::try_from(f_idx).unwrap_or(u32::MAX);
+                    let _ = self.struct_import_res.insert((id.0, idx), res);
                 }
             }
         }
@@ -428,51 +470,5 @@ impl WalkCtx<'_> {
             work.push(Work::BindParam(*p));
         }
         work.push(Work::EnterScope { kind, span });
-    }
-
-    pub(crate) fn bind_nested_value(
-        &mut self,
-        name: SymId,
-        kind: DefKind,
-        local: bool,
-        span: Span,
-        overloadable: bool,
-        decl_id: DeclId,
-    ) {
-        let vis = if local {
-            Visibility::Local
-        } else {
-            Visibility::Public
-        };
-        match self
-            .env
-            .define_value(name, kind, vis, span, false, overloadable)
-        {
-            Ok(def_id) => {
-                let _ = self.decl_defs.insert(decl_id.0, def_id);
-            }
-            Err(err) => self.errors.push(err),
-        }
-    }
-
-    fn bind_nested_type(
-        &mut self,
-        name: SymId,
-        kind: DefKind,
-        local: bool,
-        span: Span,
-        decl_id: DeclId,
-    ) {
-        let vis = if local {
-            Visibility::Local
-        } else {
-            Visibility::Public
-        };
-        match self.env.define_type(name, kind, vis, span, false) {
-            Ok(def_id) => {
-                let _ = self.decl_defs.insert(decl_id.0, def_id);
-            }
-            Err(err) => self.errors.push(err),
-        }
     }
 }

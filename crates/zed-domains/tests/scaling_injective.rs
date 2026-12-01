@@ -6,8 +6,8 @@ use std::hint::black_box;
 
 use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
 use zed_domains::{
-    CatalogEntry, InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr, PieceBranch,
-    check_injective,
+    CatalogEntry, Congruence, InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr,
+    PieceBranch, check_injective,
 };
 use zed_num::Int;
 
@@ -118,7 +118,13 @@ fn injective_catalog_o_n_log_n_scaling_suite() {
                 });
             }
             let expr = KeyExpr::Piecewise { coord: 0, branches };
-            let doms = vec![KeyDomain::Int(IntDomain::top())];
+            let covered = IntDomain::reduce(
+                Interval::from_i64(0, (m as i64) * 10 - 1),
+                Congruence::top(),
+                None,
+            )
+            .unwrap();
+            let doms = vec![KeyDomain::Int(covered)];
             (expr, doms)
         },
         |(expr, doms)| {
@@ -167,4 +173,51 @@ fn injective_catalog_o_n_log_n_scaling_suite() {
     )
     .unwrap();
     assert_scaling(&tuple_rep);
+
+    // 4. A3-30: Entry 7 Euclidean unpack indexing with n disjoint Div/Mod operands sharing divisor 2.
+    let unpack_rep = check_scaling(
+        "injective_entry7_unpack_shared_divisor_index",
+        256,
+        3,
+        |n| {
+            let mut elems = Vec::with_capacity(2 * n + 2);
+            for i in 0..n {
+                elems.push(KeyExpr::Div {
+                    inner: Box::new(KeyExpr::IntLinear {
+                        terms: vec![(0, Int::from(2))],
+                        offset: Int::from(i as i64 * 2),
+                    }),
+                    divisor: Int::from(2),
+                });
+                elems.push(KeyExpr::Mod {
+                    inner: Box::new(KeyExpr::IntLinear {
+                        terms: vec![(0, Int::from(2))],
+                        offset: Int::from(i as i64 * 2 + 1),
+                    }),
+                    modulus: Int::from(2),
+                });
+            }
+            elems.push(KeyExpr::Div {
+                inner: Box::new(KeyExpr::Coord(0)),
+                divisor: Int::from(2),
+            });
+            elems.push(KeyExpr::Mod {
+                inner: Box::new(KeyExpr::Coord(0)),
+                modulus: Int::from(2),
+            });
+            let expr = KeyExpr::Tuple(elems);
+            let doms = vec![KeyDomain::Int(IntDomain::top())];
+            (expr, doms)
+        },
+        |(expr, doms)| {
+            let out = check_injective(expr, doms);
+            assert!(matches!(
+                out,
+                InjectivityOutcome::Proven(ref w) if w.entry == CatalogEntry::WideningResidue
+            ));
+            black_box(out);
+        },
+    )
+    .unwrap();
+    assert_scaling(&unpack_rep);
 }

@@ -339,5 +339,5 @@ fn match_tracker_fast_mode_transitions_and_or_reachability_edges() {
         assert!(arm_ok(&mut tr5, &mut arena, &pats, i, p, false));
     }
     let o5 = tr5.check_arm(&mut arena, &pats, 5, p_wild, false).unwrap();
-    assert!(!o5.reachable && o5.covering_arms.len() == 4);
+    assert!(!o5.reachable && o5.covering_arms == vec![0, 1, 2, 3, 4]);
 }

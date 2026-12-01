@@ -90,12 +90,17 @@ fn s3_04_mutually_recursive_local_scc_peer_edit_always_updates_hash() {
 #[test]
 fn s3_05_local_ufcs_helpers_and_local_type_aliases_update_hash() {
     // 1. `local` helper invoked via UFCS (`v.helper()`): editing body updates `@hash`,
-    //    while renaming `helper -> bump` keeps `@hash` invariant!
+    //    dot-selector rename (`x.helper()` vs `x.bump()`) stays distinct to prevent
+    //    external/prelude method collisions (`C3-03`), while direct local calls stay
+    //    alpha-invariant (`helper(x)` == `bump(x)`).
     let ufcs_v1 = "local helper(v: int) -> int = v + 1;\napi(x: int) -> int = x.helper();\n";
     let ufcs_v2 = "local helper(v: int) -> int = v + 2;\napi(x: int) -> int = x.helper();\n";
     let ufcs_ren = "local bump(q: int) -> int = q + 1;\napi(x: int) -> int = x.bump();\n";
+    let dir_v1 = "local helper(v: int) -> int = v + 1;\napi(x: int) -> int = helper(x);\n";
+    let dir_ren = "local bump(q: int) -> int = q + 1;\napi(x: int) -> int = bump(x);\n";
     assert_ne!(hash_src(ufcs_v1), hash_src(ufcs_v2));
-    assert_eq!(hash_src(ufcs_v1), hash_src(ufcs_ren));
+    assert_ne!(hash_src(ufcs_v1), hash_src(ufcs_ren));
+    assert_eq!(hash_src(dir_v1), hash_src(dir_ren));
 
     // 2. `local type` alias + multi-hop `local type` chain + parameterized `local type`:
     let ty_v1 = "local type Inner = int;\nlocal type Id = [Inner];\napi(x: Id) -> Id = x;\n";

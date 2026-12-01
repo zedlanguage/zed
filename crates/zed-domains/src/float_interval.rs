@@ -2,14 +2,18 @@
 //! [`CanonF64`], [`CanonF32`], [`CanonF16`], and [`CanonBf16`].
 //!
 //! Explicitly tracks `-0.0`, `+0.0`, `-Inf`, `+Inf`, and `NaN` with sound
-//! outward-rounded forward arithmetic (`+`, `-`, `*`, `neg`, `abs`, `min`, `max`).
+//! outward-rounded forward arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs`, `min`, `max`).
 
 use std::fmt;
 
 use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64};
 
 mod carrier;
+mod ops;
 pub use carrier::CanonFloat;
+use ops::{
+    add_endpoint_down, add_endpoint_up, div_interval, include_zero_products, mul_endpoint_bounds,
+};
 
 /// Exact canonical float interval over IEEE 754 binary64 (`f64`).
 pub type FloatInterval64 = FloatInterval<CanonF64>;
@@ -212,6 +216,31 @@ impl<F: CanonFloat> FloatInterval<F> {
         }
     }
 
+    pub(super) const fn from_parts(bounds: Option<(F, F)>, may_nan: bool) -> Self {
+        Self { bounds, may_nan }
+    }
+
+    /// Narrowing `self Δ next` refining only `±Inf` endpoints and `may_nan`
+    /// with strictly finite descending chains (height `<= 4`).
+    #[must_use]
+    pub fn narrow(self, next: Self) -> Self {
+        if self.is_empty() || next.is_empty() {
+            return Self::empty();
+        }
+        let bounds = match (self.bounds, next.bounds) {
+            (Some((l1, h1)), Some((l2, h2))) => {
+                let lo = if l1 == F::neg_inf() { l2 } else { l1 };
+                let hi = if h1 == F::pos_inf() { h2 } else { h1 };
+                (lo <= hi).then_some((lo, hi))
+            }
+            _ => None,
+        };
+        Self {
+            bounds,
+            may_nan: self.may_nan && next.may_nan,
+        }
+    }
+
     /// Exact forward negation `-self`.
     #[must_use]
     pub fn neg(&self) -> Self {
@@ -306,12 +335,21 @@ impl<F: CanonFloat> FloatInterval<F> {
                 hi = hi.max(u);
             }
         }
-        include_zero_products(*self, *other, &mut lo, &mut hi);
-        include_zero_products(*other, *self, &mut lo, &mut hi);
+        include_zero_products(*self, (l2, h2), &mut lo, &mut hi);
+        include_zero_products(*other, (l1, h1), &mut lo, &mut hi);
         Self {
             bounds: (lo <= hi).then_some((lo, hi)),
             may_nan: may_nan || lo > hi,
         }
+    }
+
+    /// Sound outward-rounded forward division `self / other`.
+    ///
+    /// Explicitly tracks `0 / 0`, `Inf / Inf`, signed zeros, and divisors
+    /// touching or straddling `±0.0`.
+    #[must_use]
+    pub fn div(&self, other: &Self) -> Self {
+        div_interval(*self, *other)
     }
 
     /// Exact forward IEEE 754-2019 NaN-propagating `minimum` (ordering `-0.0 < +0.0`),
@@ -347,98 +385,6 @@ impl<F: CanonFloat> FloatInterval<F> {
             may_nan: self.may_nan || other.may_nan,
         }
     }
-}
-
-fn include_zero_products<F: CanonFloat>(
-    zero_side: FloatInterval<F>,
-    other: FloatInterval<F>,
-    lo: &mut F,
-    hi: &mut F,
-) {
-    let Some((ol, oh)) = other.bounds else {
-        return;
-    };
-    let has_fin_neg = ol <= F::neg_zero() && oh > F::neg_inf();
-    let has_fin_pos = oh >= F::pos_zero() && ol < F::pos_inf();
-    let prod_neg_zero =
-        (zero_side.may_pos_zero() && has_fin_neg) || (zero_side.may_neg_zero() && has_fin_pos);
-    let prod_pos_zero =
-        (zero_side.may_pos_zero() && has_fin_pos) || (zero_side.may_neg_zero() && has_fin_neg);
-    if prod_neg_zero {
-        *lo = (*lo).min(F::neg_zero());
-        *hi = (*hi).max(F::neg_zero());
-    }
-    if prod_pos_zero {
-        *lo = (*lo).min(F::pos_zero());
-        *hi = (*hi).max(F::pos_zero());
-    }
-}
-
-fn add_endpoint_down<F: CanonFloat>(a: F, b: F) -> F {
-    let af = a.to_f64();
-    let bf = b.to_f64();
-    if af == f64::NEG_INFINITY || bf == f64::NEG_INFINITY {
-        return F::neg_inf();
-    }
-    if af == f64::INFINITY || bf == f64::INFINITY {
-        return F::pos_inf();
-    }
-    let s = af + bf;
-    if !s.is_finite() {
-        return F::from_f64_down(s);
-    }
-    let v = s - af;
-    let err = (af - (s - v)) + (bf - v);
-    let exact_down = if err < 0.0 { s.next_down() } else { s };
-    F::from_f64_down(exact_down)
-}
-
-fn add_endpoint_up<F: CanonFloat>(a: F, b: F) -> F {
-    let af = a.to_f64();
-    let bf = b.to_f64();
-    if af == f64::INFINITY || bf == f64::INFINITY {
-        return F::pos_inf();
-    }
-    if af == f64::NEG_INFINITY || bf == f64::NEG_INFINITY {
-        return F::neg_inf();
-    }
-    let s = af + bf;
-    if !s.is_finite() {
-        return F::from_f64_up(s);
-    }
-    let v = s - af;
-    let err = (af - (s - v)) + (bf - v);
-    let exact_up = if err > 0.0 { s.next_up() } else { s };
-    F::from_f64_up(exact_up)
-}
-
-fn mul_endpoint_bounds<F: CanonFloat>(a: F, b: F) -> Option<(F, F)> {
-    let af = a.to_f64();
-    let bf = b.to_f64();
-    let p = af * bf;
-    if p.is_nan() {
-        return None;
-    }
-    if !p.is_finite() {
-        let inf = if p.is_sign_negative() {
-            F::neg_inf()
-        } else {
-            F::pos_inf()
-        };
-        return Some((inf, inf));
-    }
-    if p == 0.0 && af != 0.0 && bf != 0.0 {
-        let (down, up) = if (af < 0.0) ^ (bf < 0.0) {
-            ((-0.0_f64).next_down(), -0.0_f64)
-        } else {
-            (0.0_f64, 0.0_f64.next_up())
-        };
-        return Some((F::from_f64_down(down), F::from_f64_up(up)));
-    }
-    let err = af.mul_add(bf, -p);
-    let down = if err < 0.0 { p.next_down() } else { p };
-    let up = if err > 0.0 { p.next_up() } else { p };
-    Some((F::from_f64_down(down), F::from_f64_up(up)))
 }
 
 impl<F: CanonFloat> fmt::Display for FloatInterval<F> {

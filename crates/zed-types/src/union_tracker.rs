@@ -14,6 +14,9 @@ use crate::union_tracker_fast::{
     TrackerMode, check_fast_atoms, check_fast_float, check_fast_int, check_fast_records,
     classify_scrutinee_mode, materialize_mode, mode_is_empty, subtract_flat_union,
 };
+use crate::union_tracker_spans::{
+    PureLitOr, collect_pure_lit_or, collect_top_or_lits, or_alt_shadowed_by_prev_lits,
+};
 use crate::union_witness::{TypeWitness, WitnessHints, find_witnesses_with_hints};
 
 /// Outcome returned by [`MatchTracker::check_arm`] for one `match` arm.
@@ -124,6 +127,9 @@ impl MatchTracker {
         let (accept_ty, cover_ty) = pats.pat_types(arena, pat);
         let matched_ty = self.apply_arm_mode(arena, accept_ty, cover_ty, guarded)?;
         let reachable = matched_ty != arena.never;
+        if reachable && !guarded {
+            self.record_or_lits(arena, pats, arm_idx, pat, matched_ty);
+        }
         let covering_arms = if reachable {
             Vec::new()
         } else {
@@ -157,6 +163,9 @@ impl MatchTracker {
         let Some(&alt_id) = alts.get(alt_idx) else {
             return Ok(false);
         };
+        if or_alt_shadowed_by_prev_lits(pats, &alts[..alt_idx], alt_id) {
+            return Ok(false);
+        }
         let (alt_accept, _) = pats.pat_types(arena, alt_id);
         let mut prev_covers = Vec::with_capacity(alt_idx);
         for &prev in &alts[..alt_idx] {
@@ -300,62 +309,134 @@ impl MatchTracker {
         pat: PatIdx,
         guarded: bool,
     ) -> Result<Option<ArmCheckOutcome>, TypeRefusal> {
-        match pats.get(pat) {
-            Some(PatNode::StrLit(sym)) => {
-                let sym = *sym;
-                if let Some(&prev_arm) = self.unguarded_str_arms.get(&sym) {
-                    return Ok(Some(ArmCheckOutcome {
-                        matched_ty: arena.never,
-                        reachable: false,
-                        covering_arms: vec![prev_arm],
-                    }));
-                }
-                let rem = self.remaining_type(arena);
-                let matched = narrow_union_type(arena, rem, arena.str_ty)?;
-                let reachable = matched != arena.never;
-                if reachable && !guarded {
-                    self.covered_strs.insert(sym);
-                    self.unguarded_str_arms.insert(sym, arm_idx);
-                }
-                let covering_arms = if reachable {
-                    Vec::new()
-                } else {
-                    self.find_covering_arms(arena, arena.str_ty)
-                };
-                Ok(Some(ArmCheckOutcome {
-                    matched_ty: matched,
-                    reachable,
-                    covering_arms,
-                }))
+        match collect_pure_lit_or(pats, pat) {
+            Some(PureLitOr::Strs(syms)) => {
+                Ok(Some(self.check_str_lit_or(arena, arm_idx, syms, guarded)?))
             }
-            Some(PatNode::RatLit(r)) => {
-                let r = r.clone();
-                if let Some(&prev_arm) = self.unguarded_rat_arms.get(&r) {
-                    return Ok(Some(ArmCheckOutcome {
-                        matched_ty: arena.never,
-                        reachable: false,
-                        covering_arms: vec![prev_arm],
-                    }));
-                }
-                let rem = self.remaining_type(arena);
-                let matched = narrow_union_type(arena, rem, arena.rat_ty)?;
-                let reachable = matched != arena.never;
-                if reachable && !guarded {
+            Some(PureLitOr::Rats(rats)) => {
+                Ok(Some(self.check_rat_lit_or(arena, arm_idx, rats, guarded)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn check_str_lit_or(
+        &mut self,
+        arena: &mut TypeArena,
+        arm_idx: usize,
+        syms: Vec<SymId>,
+        guarded: bool,
+    ) -> Result<ArmCheckOutcome, TypeRefusal> {
+        let mut prev_arms: Vec<usize> = Vec::new();
+        let mut any_fresh = false;
+        for &sym in &syms {
+            if let Some(&prev) = self.unguarded_str_arms.get(&sym) {
+                prev_arms.push(prev);
+            } else {
+                any_fresh = true;
+            }
+        }
+        if !any_fresh {
+            prev_arms.sort_unstable();
+            prev_arms.dedup();
+            return Ok(ArmCheckOutcome {
+                matched_ty: arena.never,
+                reachable: false,
+                covering_arms: prev_arms,
+            });
+        }
+        let rem = self.remaining_type(arena);
+        let matched = narrow_union_type(arena, rem, arena.str_ty)?;
+        let reachable = matched != arena.never;
+        if reachable && !guarded {
+            for sym in syms {
+                self.covered_strs.insert(sym);
+                self.unguarded_str_arms.entry(sym).or_insert(arm_idx);
+            }
+        }
+        let covering_arms = if reachable {
+            Vec::new()
+        } else {
+            self.find_covering_arms(arena, arena.str_ty)
+        };
+        Ok(ArmCheckOutcome {
+            matched_ty: matched,
+            reachable,
+            covering_arms,
+        })
+    }
+
+    fn check_rat_lit_or(
+        &mut self,
+        arena: &mut TypeArena,
+        arm_idx: usize,
+        rats: Vec<Rat>,
+        guarded: bool,
+    ) -> Result<ArmCheckOutcome, TypeRefusal> {
+        let mut prev_arms: Vec<usize> = Vec::new();
+        let mut any_fresh = false;
+        for r in &rats {
+            if let Some(&prev) = self.unguarded_rat_arms.get(r) {
+                prev_arms.push(prev);
+            } else {
+                any_fresh = true;
+            }
+        }
+        if !any_fresh {
+            prev_arms.sort_unstable();
+            prev_arms.dedup();
+            return Ok(ArmCheckOutcome {
+                matched_ty: arena.never,
+                reachable: false,
+                covering_arms: prev_arms,
+            });
+        }
+        let rem = self.remaining_type(arena);
+        let matched = narrow_union_type(arena, rem, arena.rat_ty)?;
+        let reachable = matched != arena.never;
+        if reachable && !guarded {
+            for r in rats {
+                if !self.unguarded_rat_arms.contains_key(&r) {
                     self.covered_rats.push(r.clone());
                     self.unguarded_rat_arms.insert(r, arm_idx);
                 }
-                let covering_arms = if reachable {
-                    Vec::new()
-                } else {
-                    self.find_covering_arms(arena, arena.rat_ty)
-                };
-                Ok(Some(ArmCheckOutcome {
-                    matched_ty: matched,
-                    reachable,
-                    covering_arms,
-                }))
             }
-            _ => Ok(None),
+        }
+        let covering_arms = if reachable {
+            Vec::new()
+        } else {
+            self.find_covering_arms(arena, arena.rat_ty)
+        };
+        Ok(ArmCheckOutcome {
+            matched_ty: matched,
+            reachable,
+            covering_arms,
+        })
+    }
+
+    fn record_or_lits(
+        &mut self,
+        arena: &TypeArena,
+        pats: &PatArena,
+        arm_idx: usize,
+        pat: PatIdx,
+        matched_ty: TypeId,
+    ) {
+        let carriers = arena.carriers(matched_ty);
+        let (strs, rats) = collect_top_or_lits(pats, pat);
+        if carriers.contains(Carrier::Utf8String) {
+            for sym in strs {
+                self.covered_strs.insert(sym);
+                self.unguarded_str_arms.entry(sym).or_insert(arm_idx);
+            }
+        }
+        if carriers.contains(Carrier::Rat) {
+            for r in rats {
+                if !self.unguarded_rat_arms.contains_key(&r) {
+                    self.covered_rats.push(r.clone());
+                    self.unguarded_rat_arms.insert(r, arm_idx);
+                }
+            }
         }
     }
 
@@ -365,15 +446,10 @@ impl MatchTracker {
         if base_hit == arena.never {
             return out;
         }
-        // Stop immediately after finding 4 covering arms rather than intersecting
-        // every earlier unguarded cover up front.
         for &(idx, cov) in &self.unguarded_covers {
             let hit = intersect_branch_structural(arena, base_hit, cov);
             if hit != arena.never && !EmptyEngine::new(arena).is_empty(hit).unwrap_or(true) {
                 out.push(idx);
-                if out.len() >= 4 {
-                    break;
-                }
             }
         }
         out

@@ -213,7 +213,7 @@ pub_go(k: int) -> int = q1(k) + mv(k);
 "#;
     assert_eq!(hash_src(iso_a), hash_src(iso_b));
 
-    // Comprehensive local-helper expression/stmt/struct coverage for SCC ref collection:
+    // Comprehensive local-helper expression/stmt/struct coverage for SCC ref collection (A3-26):
     let rich_a = r#"
 local base_v = 10;
 local struct LBox { x: int = base_v }
@@ -226,7 +226,7 @@ local helper_rich(a: int = base_v, b: int = 1) -> int {
     f = (k: int = base_v) -> k + m;
     e = (match a { n where n > base_v -> f(n), _ -> 0 }) else #err -> base_v;
     lp = for i in 0..=base_v where i > 0 { f(k:) };
-    return e + lp + b.sub(a:);
+    return e + lp + b.show(a:);
 }
 pub_entry(x: int) -> int = helper_rich(x);
 "#;
@@ -235,19 +235,21 @@ local renamed_v = 10;
 local struct RBox { x: int = renamed_v }
 @pure
 local renamed_rich(a: int = renamed_v, b: int = 1) -> int {
-    local inner(z: int) -> int = z + renamed_v;
+    local inner(w: int) -> int = w + renamed_v;
     renamed_v.out <- a;
-    r = { a:, y: inner(b) } with { y = -a };
-    m = (a ~inner~ b) + r.y + r?.y + r::size + ([a, b])[0] + (a, b)[0];
-    f = (k: int = renamed_v) -> k + m;
-    e = (match a { n where n > renamed_v -> f(n), _ -> 0 }) else #err -> renamed_v;
-    lp = for i in 0..=renamed_v where i > 0 { f(k:) };
-    return e + lp + b.inner(a:);
+    rec = { a:, y: inner(b) } with { y = -a };
+    mid = (a ~inner~ b) + rec.y + rec?.y + rec::size + ([a, b])[0] + (a, b)[0];
+    lam = (k: int = renamed_v) -> k + mid;
+    res = (match a { n where n > renamed_v -> lam(n), _ -> 0 }) else #err -> renamed_v;
+    acc = for idx in 0..=renamed_v where idx > 0 { lam(k:) };
+    return res + acc + b.show(a:);
 }
 pub_entry(x: int) -> int = renamed_rich(x);
 "#;
+    let rich_changed = rich_b.replace("local renamed_v = 10;", "local renamed_v = 11;");
     assert_ne!(hash_src(rich_a), zed_hash::Digest::ZERO);
-    let _ = hash_src(rich_b);
+    assert_eq!(hash_src(rich_a), hash_src(rich_b));
+    assert_ne!(hash_src(rich_a), hash_src(&rich_changed));
 
     // Malformed pattern exercises `Pat::Error` in export hashing without panicking.
     let mut bad_i = StringInterner::new();

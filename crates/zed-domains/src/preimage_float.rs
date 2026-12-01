@@ -165,7 +165,12 @@ fn narrow_float_vs_top<F: CanonFloat>(
         return true;
     }
     let clean = strip_nan(iv);
-    if clean.is_empty() {
+    let Some((lo, hi)) = clean.bounds() else {
+        env[fi] = ScalarDomain::Bottom;
+        env[ti] = ScalarDomain::Bottom;
+        return false;
+    };
+    if (op == CmpOp::Gt && hi == F::neg_inf()) || (op == CmpOp::Lt && lo == F::pos_inf()) {
         env[fi] = ScalarDomain::Bottom;
         env[ti] = ScalarDomain::Bottom;
         return false;

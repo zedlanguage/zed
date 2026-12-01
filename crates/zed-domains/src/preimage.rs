@@ -381,20 +381,42 @@ fn narrow_add_sub(
     } else {
         (rhs_iv.add(dy.interval()), dx.interval().sub(&rhs_iv))
     };
-    let nx = IntDomain::reduce(
-        dx.interval().meet(&target_x),
-        dx.congruence().clone(),
-        dx.finite_set().cloned(),
-    );
+    let Some((cx, cy)) = meet_add_sub_congruences(&dx, &dy, op, rhs, is_add)? else {
+        env[ix] = ScalarDomain::Bottom;
+        env[iy] = ScalarDomain::Bottom;
+        return Ok(false);
+    };
+    let nx = IntDomain::reduce(dx.interval().meet(&target_x), cx, dx.finite_set().cloned());
     if !store_int_opt(env, ix, nx) {
         return Ok(false);
     }
-    let ny = IntDomain::reduce(
-        dy.interval().meet(&target_y),
-        dy.congruence().clone(),
-        dy.finite_set().cloned(),
-    );
+    let ny = IntDomain::reduce(dy.interval().meet(&target_y), cy, dy.finite_set().cloned());
     Ok(store_int_opt(env, iy, ny))
+}
+
+fn meet_add_sub_congruences(
+    dx: &IntDomain,
+    dy: &IntDomain,
+    op: CmpOp,
+    rhs: &Int,
+    is_add: bool,
+) -> Result<Option<(Congruence, Congruence)>, DomainRefusal> {
+    if op != CmpOp::Eq {
+        return Ok(Some((dx.congruence().clone(), dy.congruence().clone())));
+    }
+    let rc = Congruence::singleton(rhs.clone());
+    let (target_cx, target_cy) = if is_add {
+        (rc.sub(dy.congruence()), rc.sub(dx.congruence()))
+    } else {
+        (rc.add(dy.congruence()), dx.congruence().sub(&rc))
+    };
+    let Some(mx) = dx.congruence().meet(&target_cx, DEFAULT_CRT_MAX_BITS)? else {
+        return Ok(None);
+    };
+    let Some(my) = dy.congruence().meet(&target_cy, DEFAULT_CRT_MAX_BITS)? else {
+        return Ok(None);
+    };
+    Ok(Some((mx, my)))
 }
 
 fn narrow_var_cmp_var(
@@ -430,6 +452,9 @@ fn narrow_var_cmp_var(
         }
         env[ix] = met.clone();
         env[iy] = met;
+        return Ok(true);
+    }
+    if !matches!(env[ix], ScalarDomain::Int(_)) && !matches!(env[iy], ScalarDomain::Int(_)) {
         return Ok(true);
     }
     let (Some(dx), Some(dy)) = (extract_int_domain(env, ix), extract_int_domain(env, iy)) else {

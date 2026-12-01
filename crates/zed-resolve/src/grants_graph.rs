@@ -8,9 +8,10 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::StringInterner;
 
 use crate::grants::{DeclNode, DirectCapabilityUse, UnitGrantInput};
-use crate::grants_scan::{
-    collect_annot_caps, collect_decl_subtree, decl_display_name, decl_is_local, unwrap_decl_annots,
+use crate::grants_caps::{
+    collect_annot_caps, decl_display_name, decl_is_local, unwrap_decl_annots,
 };
+use crate::grants_scan::collect_decl_subtree;
 use crate::lookup::ResolvedWorkspace;
 use crate::manifest::{Capability, PackageManifest};
 use crate::model::{DefId, UnitId};
@@ -81,37 +82,95 @@ pub(crate) fn build_decl_graph(
                 &mut caps,
                 &mut callees,
             );
-            let name = decl_display_name(inp.arena, inner, interner);
+            let fallback_name = decl_display_name(inp.arena, inner, interner);
             let is_public = !decl_is_local(inp.arena, inner);
-            if let Some(def_id) = unit_res
-                .decl_def(inner)
-                .or_else(|| unit_res.decl_def(raw_id))
-            {
-                let qualified_name = if inp.unit == entry_unit {
-                    name.clone()
-                } else {
-                    format!("{unit_dotted}.{name}")
-                };
-                let _ = decl_nodes.insert(
-                    def_id,
-                    DeclNode {
-                        unit: inp.unit,
-                        unit_idx: u_idx,
-                        name,
-                        qualified_name,
-                        is_public,
-                        direct_caps: caps,
-                        callees,
-                    },
+            let bound_defs = collect_bound_decl_defs(unit_res, inner, raw_id);
+            if !bound_defs.is_empty() {
+                insert_decl_nodes(
+                    &bound_defs,
+                    entry_unit,
+                    inp.unit,
+                    u_idx,
+                    &unit_dotted,
+                    &fallback_name,
+                    is_public,
+                    &caps,
+                    &callees,
+                    resolved,
+                    interner,
+                    &mut decl_nodes,
                 );
             } else {
                 for cap in caps {
-                    fallback[u_idx].push((name.clone(), cap));
+                    fallback[u_idx].push((fallback_name.clone(), cap));
                 }
             }
         }
     }
     (decl_nodes, fallback)
+}
+
+fn collect_bound_decl_defs(
+    unit_res: &crate::lookup::UnitResolution,
+    inner: zed_syntax::ast::DeclId,
+    raw_id: zed_syntax::ast::DeclId,
+) -> Vec<DefId> {
+    let all_inner = unit_res.decl_all_defs(inner);
+    if !all_inner.is_empty() {
+        return all_inner.to_vec();
+    }
+    let all_raw = unit_res.decl_all_defs(raw_id);
+    if !all_raw.is_empty() {
+        return all_raw.to_vec();
+    }
+    unit_res
+        .decl_def(inner)
+        .or_else(|| unit_res.decl_def(raw_id))
+        .into_iter()
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "registers one DeclNode per named target bound by a top-level declaration"
+)]
+fn insert_decl_nodes(
+    bound_defs: &[DefId],
+    entry_unit: UnitId,
+    unit: UnitId,
+    unit_idx: usize,
+    unit_dotted: &str,
+    fallback_name: &str,
+    is_public: bool,
+    caps: &[DirectCapabilityUse],
+    callees: &[DefId],
+    resolved: &ResolvedWorkspace,
+    interner: &StringInterner,
+    decl_nodes: &mut DenseMap<DefId, DeclNode>,
+) {
+    for &def_id in bound_defs {
+        let def_name = match resolved.defs.get(def_id) {
+            Some(info) => interner.resolve_or_empty(info.name).to_owned(),
+            None => fallback_name.to_owned(),
+        };
+        let qualified_name = if unit == entry_unit {
+            def_name.clone()
+        } else {
+            format!("{unit_dotted}.{def_name}")
+        };
+        let _ = decl_nodes.insert(
+            def_id,
+            DeclNode {
+                unit,
+                unit_idx,
+                name: def_name,
+                qualified_name,
+                is_public,
+                direct_caps: caps.to_vec(),
+                callees: callees.to_vec(),
+            },
+        );
+    }
 }
 
 /// Condensed forward reachability graph built once in `O(V + E)` over reached defs/units.

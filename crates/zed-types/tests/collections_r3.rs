@@ -226,11 +226,13 @@ fn key_validity_finiteness_lookup_and_canonical_printing() {
     assert_eq!(is_valid_key_type(&a, f64_no_nan), KeyValidity::Valid);
     assert_eq!(is_valid_key_type(&a, f32_no_nan), KeyValidity::Valid);
     let tup_ok = a.tuple([a.int_ty, f64_unit]);
-    let rec_ok = a.record([(x, f64_no_nan)]);
+    let rec_ok = a.closed_record([(x, f64_no_nan)]);
+    let open_rec = a.record([(x, f64_no_nan)]);
     let int_or_f64 = a.union([a.int_ty, a.f64_ty]);
     let narrowed_int = a.inter([int_or_f64, a.int_ty]);
     assert_eq!(is_valid_key_type(&a, tup_ok), KeyValidity::Valid);
     assert_eq!(is_valid_key_type(&a, rec_ok), KeyValidity::Valid);
+    assert_eq!(is_valid_key_type(&a, open_rec), KeyValidity::Valid);
     assert_eq!(is_valid_key_type(&a, narrowed_int), KeyValidity::Valid);
 
     let not_int = a.neg(a.int_ty);
@@ -387,7 +389,10 @@ fn key_validity_finiteness_lookup_and_canonical_printing() {
     assert_eq!(format_type(&a, &interner, r_fin), "Range(int)[finite]");
     assert_eq!(format_type(&a, &interner, set_i), "Set(int)");
     let tot_m = a.morphism(a.int_ty, a.str_ty, false);
-    assert_eq!(format_type(&a, &interner, tot_m), "int -> Utf8String");
+    assert_eq!(
+        format_type(&a, &interner, tot_m),
+        "int .. int -> Utf8String"
+    );
     assert_eq!(
         format_type(&a, &interner, bm),
         "int[0..=2] .. int[0..=5] -> Utf8String"

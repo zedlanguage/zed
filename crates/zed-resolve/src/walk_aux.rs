@@ -3,88 +3,15 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Param, Pat, PatField, PatId, Type, TypeId,
-    TypeParamDecl,
+    BindTarget, Decl, DeclId, Param, Pat, PatField, PatId, Type, TypeId, TypeParamDecl,
 };
 
 use crate::model::{DefKind, Namespace, Resolution, ResolveError, UnitId, Visibility};
 use crate::units::PublicLookup;
 use crate::walk::{MAX_TYPO_SUGGESTIONS, WalkCtx, Work};
-use crate::walk_expr::{push_annot_args, push_call_args};
+use crate::walk_expr::push_annot_args;
 
 impl WalkCtx<'_> {
-    pub(crate) fn step_method_call(
-        &mut self,
-        call_id: ExprId,
-        receiver: ExprId,
-        method: SymId,
-        args: &[CallArg],
-        span: Span,
-        work: &mut Vec<Work>,
-    ) {
-        if let Some(target_unit) = self.unit_qualifier_receiver(receiver) {
-            let _ = self
-                .expr_res
-                .insert(receiver.0, Resolution::UnitQual(target_unit));
-            let res = self.resolve_unit_value_member(target_unit, method, span);
-            let _ = self.expr_res.insert(call_id.0, res);
-            push_call_args(args, work);
-            return;
-        }
-        let candidates = self.env.lookup_ufcs(method);
-        if candidates.is_empty() {
-            let suggestions =
-                self.env
-                    .suggest_value_typos(self.interner, method, MAX_TYPO_SUGGESTIONS);
-            self.errors.push(ResolveError::UnresolvedName {
-                name: method,
-                namespace: Namespace::Value,
-                span,
-                suggestions,
-            });
-            let _ = self.expr_res.insert(call_id.0, Resolution::Error);
-        } else {
-            let _ = self.expr_res.insert(
-                call_id.0,
-                Resolution::Ufcs {
-                    method_name: method,
-                    candidates,
-                },
-            );
-        }
-        push_call_args(args, work);
-        work.push(Work::Expr(receiver));
-    }
-
-    pub(crate) fn step_field_access(
-        &mut self,
-        expr_id: ExprId,
-        receiver: ExprId,
-        field: SymId,
-        span: Span,
-        work: &mut Vec<Work>,
-    ) {
-        if let Some(target_unit) = self.unit_qualifier_receiver(receiver) {
-            let _ = self
-                .expr_res
-                .insert(receiver.0, Resolution::UnitQual(target_unit));
-            let res = self.resolve_unit_value_member(target_unit, field, span);
-            let _ = self.expr_res.insert(expr_id.0, res);
-            return;
-        }
-        let candidates = self.env.lookup_ufcs(field);
-        if !candidates.is_empty() {
-            let _ = self.expr_res.insert(
-                expr_id.0,
-                Resolution::Ufcs {
-                    method_name: field,
-                    candidates,
-                },
-            );
-        }
-        work.push(Work::Expr(receiver));
-    }
-
     pub(crate) fn step_type(&mut self, id: TypeId, work: &mut Vec<Work>) {
         let Some(ty) = self.arena.ty(id) else {
             return;
@@ -308,29 +235,40 @@ impl WalkCtx<'_> {
         }
     }
 
-    fn unit_qualifier_receiver(&self, receiver: ExprId) -> Option<UnitId> {
-        let Some(Expr::Name(sym)) = self.arena.expr(receiver) else {
-            return None;
-        };
-        if self.env.has_non_prelude_value(*sym) {
-            return None;
-        }
-        self.env.lookup_unit_alias(*sym)
-    }
-
     pub(crate) fn resolve_value_ref(&mut self, name: SymId, span: Span) -> Resolution {
-        if let Some(res) = self.env.lookup_value(name) {
-            return res;
+        match self.env.lookup_value_checked(name) {
+            Ok(Some(res)) => return res,
+            Err(candidates) => {
+                self.errors.push(ResolveError::AmbiguousName {
+                    name,
+                    span,
+                    candidates,
+                });
+                return Resolution::Error;
+            }
+            Ok(None) => {}
         }
         if let Some(unit_id) = self.env.lookup_unit_alias(name) {
             return Resolution::UnitQual(unit_id);
         }
-        if let Some(ty_def) = self.env.lookup_type(name)
-            && self.env.defs.get(ty_def).is_some_and(|info| {
-                matches!(info.kind, DefKind::Struct) || self.prelude_struct_defs.contains(&ty_def)
-            })
-        {
-            return Resolution::Single(ty_def);
+        match self.env.lookup_type_checked(name) {
+            Ok(Some(ty_def))
+                if self.env.defs.get(ty_def).is_some_and(|info| {
+                    matches!(info.kind, DefKind::Struct)
+                        || self.prelude_struct_defs.contains(&ty_def)
+                }) =>
+            {
+                return Resolution::Single(ty_def);
+            }
+            Err(candidates) => {
+                self.errors.push(ResolveError::AmbiguousName {
+                    name,
+                    span,
+                    candidates,
+                });
+                return Resolution::Error;
+            }
+            _ => {}
         }
         let suggestions = self
             .env
@@ -399,8 +337,17 @@ impl WalkCtx<'_> {
 
     pub(crate) fn resolve_type_path(&mut self, path: &[SymId], span: Span) -> Resolution {
         if let [single] = path {
-            if let Some(def) = self.env.lookup_type(*single) {
-                return Resolution::Single(def);
+            match self.env.lookup_type_checked(*single) {
+                Ok(Some(def)) => return Resolution::Single(def),
+                Err(candidates) => {
+                    self.errors.push(ResolveError::AmbiguousName {
+                        name: *single,
+                        span,
+                        candidates,
+                    });
+                    return Resolution::Error;
+                }
+                Ok(None) => {}
             }
             let suggestions =
                 self.env

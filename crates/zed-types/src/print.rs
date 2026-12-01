@@ -355,10 +355,6 @@ fn enter_container_or_bool_node(
                 work.push(BuildStep::FinishMorphism(kind));
                 work.push(BuildStep::Enter(*val));
                 work.push(BuildStep::Enter(*permission));
-            } else if *guarantee == *permission && !*finite {
-                work.push(BuildStep::FinishMorphism(MorphPrintKind::Exact));
-                work.push(BuildStep::Enter(*val));
-                work.push(BuildStep::Enter(*guarantee));
             } else {
                 work.push(BuildStep::FinishMorphism(MorphPrintKind::TwoBound {
                     finite: *finite,

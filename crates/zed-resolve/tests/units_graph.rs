@@ -422,10 +422,33 @@ run(v: int) -> int {
     assert!(saw_abs_overload);
     assert!(saw_norm_ufcs);
 
-    // Non-overloadable exported value `val_k` must still trigger DuplicateDef on
-    // collision even when its numeric DefId(4) matches a local/prelude def.
-    let dup_src = "import dep.{val_k};\nval_k = 99;\n";
-    let dup_parsed = parse_module(FileId(1), dup_src, &mut interner);
+    // Normative 4-tier resolution (A3-16): Tier-2 unit top-level `val_k = 99`
+    // cleanly shadows Tier-3 selective import `import dep.{val_k}` without error.
+    let shadow_src = "import dep.{val_k};\nval_k = 99;\nread_k() -> int = val_k;\n";
+    let shadow_parsed = parse_module(FileId(1), shadow_src, &mut interner);
+    let shadow_res = resolve_unit_with_graph(
+        app_id,
+        &shadow_parsed.arena,
+        &shadow_parsed.top_decls,
+        &interner,
+        &prelude,
+        &graph,
+    );
+    assert!(
+        shadow_res.errors.is_empty(),
+        "Tier-2 unit val_k must shadow Tier-3 selective import, got {:?}",
+        shadow_res.errors
+    );
+    let unit_val_k = shadow_res.decl_def(shadow_parsed.top_decls[1]);
+    assert!(unit_val_k.is_some());
+    assert!(shadow_res.expr_resolutions().any(|(_, r)| matches!(
+        r,
+        Resolution::Single(d) if Some(*d) == unit_val_k
+    )));
+
+    // Same-tier duplicate non-overloadable value still emits DuplicateDef.
+    let dup_src = "val_k = 1;\nval_k = 2;\n";
+    let dup_parsed = parse_module(FileId(2), dup_src, &mut interner);
     let dup_res = resolve_unit_with_graph(
         app_id,
         &dup_parsed.arena,
@@ -439,7 +462,7 @@ run(v: int) -> int {
             .errors
             .iter()
             .any(|e| matches!(e, ResolveError::DuplicateDef { name, .. } if *name == val_k_sym)),
-        "expected DuplicateDef for val_k, got {:?}",
+        "expected DuplicateDef for same-tier val_k, got {:?}",
         dup_res.errors
     );
 }

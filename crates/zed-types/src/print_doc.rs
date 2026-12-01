@@ -419,7 +419,6 @@ pub(crate) fn finish_range_doc(explicit_finite: bool, out: &mut Vec<(TyDoc, u8)>
 pub(crate) enum MorphPrintKind {
     Map,
     Partial,
-    Exact,
     TwoBound { finite: bool },
 }
 
@@ -438,16 +437,11 @@ pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8
                 PREC_ATOM,
             ));
         }
-        MorphPrintKind::Partial | MorphPrintKind::Exact => {
+        MorphPrintKind::Partial => {
             let (key_doc, key_prec) = pop_doc(out);
-            let key_wrapped = wrap_if(key_doc, key_prec <= PREC_ARROW);
-            let arrow = if matches!(kind, MorphPrintKind::Partial) {
-                " ->? "
-            } else {
-                " -> "
-            };
+            let key_wrapped = wrap_if(key_doc, key_prec < PREC_NOT);
             out.push((
-                TyDoc::Seq(vec![key_wrapped, TyDoc::Text(arrow.to_owned()), val_doc]),
+                TyDoc::Seq(vec![key_wrapped, TyDoc::Text(" ->? ".to_owned()), val_doc]),
                 PREC_ARROW,
             ));
         }
@@ -456,9 +450,9 @@ pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8
             let (guar_doc, guar_prec) = pop_doc(out);
             if finite {
                 let bounds = TyDoc::Seq(vec![
-                    wrap_if(guar_doc, guar_prec <= PREC_ARROW),
+                    wrap_if(guar_doc, guar_prec < PREC_NOT),
                     TyDoc::Text(" .. ".to_owned()),
-                    wrap_if(perm_doc, perm_prec <= PREC_ARROW),
+                    wrap_if(perm_doc, perm_prec < PREC_NOT),
                 ]);
                 out.push((
                     TyDoc::Group {
@@ -472,9 +466,9 @@ pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8
             } else {
                 out.push((
                     TyDoc::Seq(vec![
-                        wrap_if(guar_doc, guar_prec <= PREC_ARROW),
+                        wrap_if(guar_doc, guar_prec < PREC_NOT),
                         TyDoc::Text(" .. ".to_owned()),
-                        wrap_if(perm_doc, perm_prec <= PREC_ARROW),
+                        wrap_if(perm_doc, perm_prec < PREC_NOT),
                         TyDoc::Text(" -> ".to_owned()),
                         val_doc,
                     ]),

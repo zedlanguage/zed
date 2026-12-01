@@ -8,14 +8,15 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BenchError, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_intern::StringInterner;
 use zed_resolve::{
-    ByteEntryKind, GrantPolicy, ImportSpec, ImportTarget, PackageByteEntry, PinFile, PinKind,
-    PreludeConfig, UnitGrantInput, UnitGraph, WorkspaceUnitInput, canonical_import_cycles,
-    check_package_grants, compute_unit_export_address, hash_package_byte_entries, parse_manifest,
-    resolve_unit, resolve_workspace,
+    ByteEntryKind, DefKind, GrantPolicy, ImportSpec, ImportTarget, LexicalEnv, PackageByteEntry,
+    PinFile, PinKind, PreludeConfig, ScopeKind, UnitGrantInput, UnitGraph, UnitId, Visibility,
+    WorkspaceUnitInput, canonical_import_cycles, check_package_grants, compute_unit_export_address,
+    hash_package_byte_entries, parse_manifest, resolve_unit, resolve_workspace,
 };
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{AstArena, BinOp, BindTarget, Decl, Expr, Param, Stmt};
@@ -24,9 +25,9 @@ use zed_syntax::parse_module;
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
-fn assert_scaling(report: &ScalingReport) {
+fn assert_scaling(report: &ScalingReport) -> Result<(), BenchError> {
     println!(
-        "{}: metric={:?} work={}->{} ({:.2}x) bytes={}->{} ({:?})",
+        "{}: {:?} work={}->{} ({:.2}x) bytes={}->{} ({:?})",
         report.name,
         report.metric,
         report.work_small,
@@ -36,32 +37,34 @@ fn assert_scaling(report: &ScalingReport) {
         report.bytes_large,
         report.bytes_ratio
     );
+    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    report.assert_bytes(BytesExpectation::MustAllocate)?;
     assert!(
         report.work_ratio < HARD_LIMIT_RATIO && !report.above_preferred,
-        "{} work scaling exceeded preferred {:.1}x: {:.2}x ({:?}: {} -> {})",
+        "{} work {:.2}x > {:.1}x ({:?})",
         report.name,
-        PREFERRED_RATIO,
         report.work_ratio,
-        report.metric,
-        report.work_small,
-        report.work_large
-    );
-    assert!(
-        report.bytes_ratio.is_some(),
-        "{} expected CountingAllocator to observe heap allocations",
-        report.name
+        PREFERRED_RATIO,
+        report.metric
     );
     if let Some(br) = report.bytes_ratio {
         assert!(
             br <= PREFERRED_RATIO,
-            "{} byte scaling exceeded preferred {:.1}x: {:.2}x ({} -> {})",
+            "{} bytes {:.2}x > {:.1}x",
             report.name,
-            PREFERRED_RATIO,
             br,
-            report.bytes_small,
-            report.bytes_large
+            PREFERRED_RATIO
         );
     }
+    Ok(())
+}
+
+fn parse_with_prelude(src: &str) -> (StringInterner, zed_syntax::ParseOutput, PreludeConfig) {
+    let mut interner = StringInterner::new();
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let prelude = PreludeConfig::standard(&mut interner);
+    (interner, parsed, prelude)
 }
 
 fn bench_large_single_unit_resolution() -> Result<(), BenchError> {
@@ -77,11 +80,7 @@ fn bench_large_single_unit_resolution() -> Result<(), BenchError> {
                 let _ = writeln!(src, "f{i:04}(x: int) -> int = x + 1;");
                 let _ = writeln!(src, "g{i:04}(a: S{i:04}) -> int = f{prev:04}(a.v);");
             }
-            let mut interner = StringInterner::new();
-            let parsed = parse_module(FileId(0), &src, &mut interner);
-            assert!(parsed.errors.is_empty());
-            let prelude = PreludeConfig::standard(&mut interner);
-            (interner, parsed, prelude)
+            parse_with_prelude(&src)
         },
         |(interner, parsed, prelude)| {
             let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
@@ -89,8 +88,7 @@ fn bench_large_single_unit_resolution() -> Result<(), BenchError> {
             black_box(resolved);
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
 fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
@@ -119,7 +117,6 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
                     span,
                 )
             };
-            // Build depth nested blocks referencing both `outer_x` (at depth 0!) and `shadow`.
             let mut inner = mk_sum(&mut arena);
             for _ in 0..depth {
                 let value = mk_sum(&mut arena);
@@ -165,8 +162,7 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
             black_box(resolved);
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
 fn bench_overload_and_ufcs_resolution() -> Result<(), BenchError> {
@@ -186,11 +182,7 @@ fn bench_overload_and_ufcs_resolution() -> Result<(), BenchError> {
                     "call{i:04}(it: Item, x: int) -> int = op{i:04}(x) + it.op{i:04}();"
                 );
             }
-            let mut interner = StringInterner::new();
-            let parsed = parse_module(FileId(0), &src, &mut interner);
-            assert!(parsed.errors.is_empty());
-            let prelude = PreludeConfig::standard(&mut interner);
-            (interner, parsed, prelude)
+            parse_with_prelude(&src)
         },
         |(interner, parsed, prelude)| {
             let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
@@ -198,8 +190,7 @@ fn bench_overload_and_ufcs_resolution() -> Result<(), BenchError> {
             black_box(resolved);
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
 fn bench_multi_unit_import_graph_topo_and_cycle() -> Result<(), BenchError> {
@@ -248,8 +239,7 @@ fn bench_multi_unit_import_graph_topo_and_cycle() -> Result<(), BenchError> {
             let _ = black_box((order.ok(), cyc.err(), sccs));
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
 fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
@@ -260,57 +250,47 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
         |n| {
             let (mut interner, mut graph) = (StringInterner::new(), UnitGraph::new());
             let prelude = PreludeConfig::standard(&mut interner);
-            let (mut parsed_units, mut paths, mut ids) = (
-                Vec::with_capacity(n + 1),
-                Vec::with_capacity(n + 1),
-                Vec::with_capacity(n + 1),
-            );
+            let mut units = Vec::with_capacity(n + 1);
             let dep_sym = interner.intern("dep");
 
-            // Auxiliary sibling dep with empty manifest forces the full O(V+E)
-            // forward denier-propagation DP to run across all `n` chain nodes.
-            ids.push(graph.add_unit(vec![interner.intern("aux")]));
-            paths.push(vec!["aux".to_owned()]);
             let aux_p = parse_module(FileId(0), "noop() -> int = 1;\n", &mut interner);
             assert!(aux_p.errors.is_empty());
-            parsed_units.push(aux_p);
+            units.push((
+                graph.add_unit(vec![interner.intern("aux")]),
+                vec!["aux".to_owned()],
+                aux_p,
+            ));
 
             for i in 0..n {
                 let name = format!("u{i:04}");
                 let sym = interner.intern(&name);
                 let is_root = i + 1 == n;
-                let uid = if is_root {
-                    paths.push(vec![name.clone()]);
-                    graph.add_unit(vec![sym])
+                let (uid, path) = if is_root {
+                    (graph.add_unit(vec![sym]), vec![name])
                 } else {
-                    paths.push(vec!["dep".to_owned(), name.clone()]);
-                    graph.add_unit(vec![dep_sym, sym])
+                    (
+                        graph.add_unit(vec![dep_sym, sym]),
+                        vec!["dep".to_owned(), name],
+                    )
                 };
+                let prev = i.saturating_sub(1);
                 let src = if i == 0 {
                     "step() -> int = now();\n".to_owned()
                 } else if is_root {
                     format!(
-                        "import aux;\nimport dep.u{:04};\nmain() -> int = aux.noop() + u{:04}.step();\n",
-                        i - 1,
-                        i - 1
+                        "import aux;\nimport dep.u{prev:04};\nmain() -> int = aux.noop() + u{prev:04}.step();\n"
                     )
                 } else {
-                    format!(
-                        "import dep.u{:04};\nstep() -> int = now() + u{:04}.step();\n",
-                        i - 1,
-                        i - 1
-                    )
+                    format!("import dep.u{prev:04};\nstep() -> int = now() + u{prev:04}.step();\n")
                 };
                 let parsed = parse_module(FileId((i + 1) as u32), &src, &mut interner);
                 assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-                ids.push(uid);
-                parsed_units.push(parsed);
+                units.push((uid, path, parsed));
             }
-            let inputs: Vec<WorkspaceUnitInput<'_>> = ids
+            let inputs: Vec<_> = units
                 .iter()
-                .zip(parsed_units.iter())
-                .map(|(&unit, p)| WorkspaceUnitInput {
-                    unit,
+                .map(|(unit, _, p)| WorkspaceUnitInput {
+                    unit: *unit,
                     arena: &p.arena,
                     top_decls: &p.top_decls,
                 })
@@ -319,36 +299,27 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
             let dep_m =
                 parse_manifest(FileId(0), "grants = \"dep: clock;\";\n").unwrap_or_default();
             let empty_m = parse_manifest(FileId(1), "version = \"0.1.0\";\n").unwrap_or_default();
-            (
-                interner,
-                graph,
-                ids,
-                paths,
-                parsed_units,
-                resolved,
-                dep_m,
-                empty_m,
-            )
+            (interner, graph, units, resolved, dep_m, empty_m)
         },
-        |(interner, graph, ids, paths, parsed_units, resolved, dep_m, empty_m)| {
+        |(interner, graph, units, resolved, dep_m, empty_m)| {
             let cyc = canonical_import_cycles(graph, interner);
             assert!(cyc.is_empty());
-            let last = ids.len().saturating_sub(1);
-            let grant_inputs: Vec<UnitGrantInput<'_>> = ids
+            let last = units.len().saturating_sub(1);
+            let grant_inputs: Vec<_> = units
                 .iter()
                 .enumerate()
-                .map(|(i, &unit)| UnitGrantInput {
-                    unit,
-                    path: &paths[i],
-                    arena: &parsed_units[i].arena,
-                    top_decls: &parsed_units[i].top_decls,
+                .map(|(i, (unit, path, p))| UnitGrantInput {
+                    unit: *unit,
+                    path,
+                    arena: &p.arena,
+                    top_decls: &p.top_decls,
                     package_id: if i == last { 0 } else { (i + 1) as u32 },
                     own_manifest: (i != last).then_some(if i == 0 { empty_m } else { dep_m }),
                     is_dependency: i != last,
                     is_prelude: false,
                 })
                 .collect();
-            let entry = ids.last().copied().unwrap_or(zed_resolve::UnitId(0));
+            let entry = units.last().map_or(UnitId(0), |(u, _, _)| *u);
             let violations = check_package_grants(
                 entry,
                 Some(dep_m),
@@ -362,8 +333,7 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
             black_box((cyc, violations));
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
 fn bench_r2_pin_file_parse_and_serialize() -> Result<(), BenchError> {
@@ -386,8 +356,7 @@ fn bench_r2_pin_file_parse_and_serialize() -> Result<(), BenchError> {
             black_box((parsed.entries.len(), parsed.format_canonical()));
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
 fn bench_r2_pin_batch_upsert_and_index() -> Result<(), BenchError> {
@@ -420,18 +389,16 @@ fn bench_r2_pin_batch_upsert_and_index() -> Result<(), BenchError> {
             black_box((pf.entries.len(), hits));
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
 }
 
-fn bench_r2_export_and_byte_tree_hash() -> Result<(), BenchError> {
+fn bench_r2_export_address_hash() -> Result<(), BenchError> {
     let report = check_scaling(
-        "zed_resolve_r2_export_and_byte_hash",
+        "zed_resolve_r2_export_address_hash",
         256,
         3,
         |n| {
             let mut src = String::with_capacity(n * 112);
-            let mut entries = Vec::with_capacity(n);
             for i in 0..n {
                 let _ = writeln!(src, "local type T{i:04} = int;");
                 if i == 0 {
@@ -443,32 +410,72 @@ fn bench_r2_export_and_byte_tree_hash() -> Result<(), BenchError> {
                         i - 1
                     );
                 }
-                entries.push(PackageByteEntry {
-                    rel_path: format!("dir/file_{i:04}.zed"),
-                    kind: ByteEntryKind::File,
-                    content: format!("v = {i};\n").into_bytes(),
-                });
             }
-            // Also exercise `AlphaScope::lookup` across `n` sequential bindings inside one block.
             let _ = writeln!(src, "pub_api(b0: T{:04}) -> int {{", n - 1);
             for i in 0..n {
                 let _ = writeln!(src, "    b{} = b{i} + 1;", i + 1);
             }
             let _ = writeln!(src, "    return h{:04}(b{n});\n}}", n - 1);
-            let mut interner = StringInterner::new();
-            let parsed = parse_module(FileId(0), &src, &mut interner);
-            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-            (interner, parsed, entries)
+            let (interner, parsed, _) = parse_with_prelude(&src);
+            (interner, parsed)
         },
-        |(interner, parsed, entries)| {
-            let exp_digest =
-                compute_unit_export_address(&parsed.arena, &parsed.top_decls, interner);
-            let byte_digest = hash_package_byte_entries(entries);
-            black_box((exp_digest, byte_digest));
+        |(interner, parsed)| {
+            let d = compute_unit_export_address(&parsed.arena, &parsed.top_decls, interner);
+            black_box(d);
         },
     )?;
-    assert_scaling(&report);
-    Ok(())
+    assert_scaling(&report)
+}
+
+fn bench_r2_package_byte_tree_hash() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_r2_package_byte_tree_hash",
+        512,
+        3,
+        |n| {
+            (0..n)
+                .map(|i| PackageByteEntry {
+                    rel_path: format!("dir/file_{:05}.zed", n - 1 - i),
+                    kind: ByteEntryKind::File,
+                    content: format!("v = {i};\n").into_bytes(),
+                })
+                .collect::<Vec<_>>()
+        },
+        |entries| {
+            black_box(hash_package_byte_entries(entries));
+        },
+    )?;
+    assert_scaling(&report)
+}
+
+fn bench_shared_name_ufcs_set_lookup() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_shared_name_ufcs_set",
+        256,
+        3,
+        |n| {
+            let mut interner = StringInterner::new();
+            let prelude = PreludeConfig::standard(&mut interner);
+            let show = interner.intern("show");
+            (prelude, show, n)
+        },
+        |(prelude, show, n)| {
+            let mut env = LexicalEnv::with_prelude(prelude);
+            let sp = Span::new(FileId(0), BytePos(0), BytePos(1));
+            let _ = env.enter_scope(ScopeKind::Unit, UnitId(0), sp);
+            for _ in 0..*n {
+                let _ = env.define_value(*show, DefKind::Func, Visibility::Public, sp, true, true);
+            }
+            let mut acc = 0usize;
+            for _ in 0..*n {
+                if let Some(id) = env.lookup_ufcs_set(*show) {
+                    acc = acc.wrapping_add(id.0 as usize);
+                }
+            }
+            black_box(acc);
+        },
+    )?;
+    assert_scaling(&report)
 }
 
 #[test]
@@ -480,6 +487,8 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_r2_canonical_cycles_and_grants()?;
     bench_r2_pin_file_parse_and_serialize()?;
     bench_r2_pin_batch_upsert_and_index()?;
-    bench_r2_export_and_byte_tree_hash()?;
+    bench_r2_export_address_hash()?;
+    bench_r2_package_byte_tree_hash()?;
+    bench_shared_name_ufcs_set_lookup()?;
     Ok(())
 }

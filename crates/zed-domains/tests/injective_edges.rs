@@ -122,23 +122,26 @@ fn piecewise_three_branch_congruence_collision_and_expiry_regression() {
                 },
             },
             PieceBranch {
-                domain: Interval::from_i64(10, 60),
+                domain: Interval::from_i64(6, 56),
                 expr: KeyExpr::IntLinear {
                     terms: vec![(0, Int::from(2))],
-                    offset: Int::from(-19),
+                    offset: Int::from(-11),
                 },
             },
             PieceBranch {
-                domain: Interval::from_i64(100, 145),
+                domain: Interval::from_i64(57, 102),
                 expr: KeyExpr::IntLinear {
                     terms: vec![(0, Int::from(2))],
-                    offset: Int::from(-188),
+                    offset: Int::from(-102),
                 },
             },
         ],
     };
+    let cov_dom = KeyDomain::Int(
+        IntDomain::reduce(Interval::from_i64(0, 102), Congruence::top(), None).unwrap(),
+    );
     assert!(matches!(
-        check_injective(&disjoint_after_expiry, &[int_top()]),
+        check_injective(&disjoint_after_expiry, &[cov_dom]),
         InjectivityOutcome::Proven(w) if w.detail == WitnessDetail::PiecewiseMonotone { branch_count: 3 }
     ));
 

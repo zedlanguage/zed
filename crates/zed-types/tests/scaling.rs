@@ -5,7 +5,9 @@
 
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+};
 use zed_domains::{FloatInterval64, Interval};
 use zed_intern::Interner;
 use zed_num::CanonF64;
@@ -282,8 +284,9 @@ fn zed_types_o_n_log_n_scaling_suite() {
     assert_scaling(&record_rep);
 
     // 7. R3-01 collections: single growing size-`n` union of Maps, Sets, Ranges,
-    //    and length-refined Arrays checked under one SubtypeChecker + key check + print.
-    let coll_rep = check_scaling(
+    //    and length-refined Arrays checked under one SubtypeChecker + key check + print
+    //    using `check_scaling_fresh` (zero `arena.clone()` in the timed closure).
+    let coll_rep = check_scaling_fresh(
         "collections_subtyping_and_key_check",
         256,
         3,
@@ -319,13 +322,14 @@ fn zed_types_o_n_log_n_scaling_suite() {
             let r_sub = arena.finite_range(big_key);
             let r_sup = arena.range(arena.int_ty);
             let arr_big = arena.array_exact_len(arena.int_ty, n + 2);
+            let idx0 = arena.int_interval(Interval::from_i64(0, 0));
             (
                 arena, interner, m_sub, m_sup, s_sub, s_sup, a_sub, a_sup, r_sub, r_sup, big_key,
-                arr_big,
+                arr_big, idx0,
             )
         },
         |(
-            arena,
+            mut arena,
             interner,
             m_sub,
             m_sup,
@@ -337,22 +341,21 @@ fn zed_types_o_n_log_n_scaling_suite() {
             r_sup,
             big_key,
             arr_big,
+            idx0,
         )| {
-            let mut checker = SubtypeChecker::new(arena);
-            assert!(checker.is_subtype(*m_sub, *m_sup).unwrap());
-            assert!(checker.is_subtype(*s_sub, *s_sup).unwrap());
-            assert!(checker.is_subtype(*a_sub, *a_sup).unwrap());
-            assert!(checker.is_subtype(*r_sub, *r_sup).unwrap());
-            assert_eq!(is_valid_key_type(arena, *big_key), KeyValidity::Valid);
-            assert!(is_finite_collection(arena, *m_sub));
-            assert!(!is_finite_collection(arena, *r_sup));
-            let mut arena_mut = arena.clone();
-            let idx0 = arena_mut.int_interval(Interval::from_i64(0, 0));
+            let mut checker = SubtypeChecker::new(&arena);
+            assert!(checker.is_subtype(m_sub, m_sup).unwrap());
+            assert!(checker.is_subtype(s_sub, s_sup).unwrap());
+            assert!(checker.is_subtype(a_sub, a_sup).unwrap());
+            assert!(checker.is_subtype(r_sub, r_sup).unwrap());
+            assert_eq!(is_valid_key_type(&arena, big_key), KeyValidity::Valid);
+            assert!(is_finite_collection(&arena, m_sub));
+            assert!(!is_finite_collection(&arena, r_sup));
+            let printed = format_type(&arena, &interner, a_sub);
             assert!(matches!(
-                classify_lookup(&mut arena_mut, *arr_big, idx0),
+                classify_lookup(&mut arena, arr_big, idx0),
                 LookupOutcome::Total(_)
             ));
-            let printed = format_type(arena, interner, *a_sub);
             black_box(printed.len());
         },
     )

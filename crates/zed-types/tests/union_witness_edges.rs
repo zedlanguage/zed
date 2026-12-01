@@ -101,11 +101,11 @@ fn witness_synthesis_and_formatting_cover_all_carriers_and_edge_shapes() {
     ]);
     let non_scalar = arena.diff(arena.any, all_scalars);
     let tuples_minus = arena.diff(non_scalar, t_ii);
-    assert!(
-        find_witness(&mut arena, &interner, tuples_minus)
-            .unwrap()
-            .is_some()
-    );
+    let tw = find_witness(&mut arena, &interner, tuples_minus)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(tw, TypeWitness::Tuple(ref es) if es.len() >= 2));
+    assert_ne!(format_witness(&arena, &interner, &tw), "()");
     let rec_x = arena.record([(x, int_ty)]);
     let any_rec_minus = arena.diff(arena.any_struct, rec_x);
     assert!(

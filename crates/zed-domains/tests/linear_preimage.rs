@@ -427,44 +427,72 @@ fn preimage_narrowing_for_all_guard_forms_and_utvpi_bridge() {
         Ok(PreimageOutcome::Narrowed(_))
     ));
 
-    // guard_to_utvpi bridge across all relational operators.
-    for op in [
-        CmpOp::Lt,
-        CmpOp::Le,
-        CmpOp::Eq,
-        CmpOp::Ne,
-        CmpOp::Ge,
-        CmpOp::Gt,
+    // Assert exact boundary equivalence of guard_to_utvpi across all operators.
+    let (x, y, rhs) = (VarId(0), VarId(1), Int::from(5));
+    for (op, wants) in [
+        (CmpOp::Lt, Some([true, false, false])),
+        (CmpOp::Le, Some([true, true, false])),
+        (CmpOp::Eq, Some([false, true, false])),
+        (CmpOp::Ge, Some([false, true, true])),
+        (CmpOp::Gt, Some([false, false, true])),
+        (CmpOp::Ne, None),
     ] {
-        let _ = guard_to_utvpi(&Guard::VarCmpConst {
-            var: VarId(0),
-            op,
-            rhs: Int::from(5),
-        });
-        let _ = guard_to_utvpi(&Guard::AddCmpConst {
-            x: VarId(0),
-            y: VarId(1),
-            op,
-            rhs: Int::from(5),
-        });
-        let _ = guard_to_utvpi(&Guard::SubCmpConst {
-            x: VarId(0),
-            y: VarId(1),
-            op,
-            rhs: Int::from(5),
-        });
-        let _ = guard_to_utvpi(&Guard::VarCmpVar {
-            x: VarId(0),
-            op,
-            y: VarId(1),
-        });
+        for (g, pts) in [
+            (
+                Guard::VarCmpConst {
+                    var: x,
+                    op,
+                    rhs: rhs.clone(),
+                },
+                [(4, 0), (5, 0), (6, 0)],
+            ),
+            (
+                Guard::AddCmpConst {
+                    x,
+                    y,
+                    op,
+                    rhs: rhs.clone(),
+                },
+                [(2, 2), (2, 3), (3, 3)],
+            ),
+            (
+                Guard::SubCmpConst {
+                    x,
+                    y,
+                    op,
+                    rhs: rhs.clone(),
+                },
+                [(7, 3), (8, 3), (9, 3)],
+            ),
+            (Guard::VarCmpVar { x, op, y }, [(4, 5), (5, 5), (6, 5)]),
+        ] {
+            let cs = guard_to_utvpi(&g);
+            if let Some(ws) = wants {
+                assert!(!cs.is_empty());
+                for (pt, w) in pts.into_iter().zip(ws) {
+                    assert_eq!(cs.iter().all(|c| eval_utvpi_pt(c, pt)), w, "{g:?} {pt:?}");
+                }
+            } else {
+                assert!(cs.is_empty(), "Ne must be empty: {g:?}");
+            }
+        }
     }
-    assert!(
-        guard_to_utvpi(&Guard::ModEq {
-            x: VarId(0),
-            modulus: Int::from(2),
-            rem: Int::zero()
-        })
-        .is_empty()
-    );
+    let m = Guard::ModEq {
+        x,
+        modulus: Int::from(2),
+        rem: Int::zero(),
+    };
+    assert!(guard_to_utvpi(&m).is_empty());
+}
+
+fn eval_utvpi_pt(c: &zed_domains::UtvpiConstraint, (x, y): (i64, i64)) -> bool {
+    let v = |id: VarId| Int::from(if id.0 == 0 { x } else { y });
+    use zed_domains::UtvpiConstraint as U;
+    match c {
+        U::Upper { var, bound } => v(*var) <= *bound,
+        U::Lower { var, bound } => v(*var) >= *bound,
+        U::Diff { x: a, y: d, bound } => v(*a).sub(&v(*d)) <= *bound,
+        U::Sum { x: a, y: d, bound } => v(*a).add(&v(*d)) <= *bound,
+        U::NegSum { x: a, y: d, bound } => v(*a).neg().sub(&v(*d)) <= *bound,
+    }
 }

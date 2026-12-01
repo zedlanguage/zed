@@ -161,7 +161,7 @@ pub enum WitnessVal {
 }
 
 /// One guarded branch of a piecewise integer key map (Catalog Entry 5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PieceBranch {
     /// Guarded integer interval on which `expr` applies.
     pub domain: Interval,
@@ -170,7 +170,7 @@ pub struct PieceBranch {
 }
 
 /// Pure algebraic key-mapping IR over source key coordinates `0..d`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KeyExpr {
     /// Source key coordinate `k_j`.
     Coord(u32),

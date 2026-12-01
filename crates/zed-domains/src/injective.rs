@@ -9,6 +9,7 @@ mod eval;
 mod facet;
 mod packing;
 mod piecewise;
+mod piecewise_cover;
 mod power;
 mod tuple;
 mod types;

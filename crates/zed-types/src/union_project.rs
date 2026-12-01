@@ -4,6 +4,7 @@
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
+use crate::carrier::Carrier;
 
 #[derive(Clone, Copy)]
 enum ProjKind {
@@ -90,7 +91,11 @@ fn enter_proj(
                 .filter(|&a| !matches!(arena.get(a), Some(TypeNode::Neg(_))))
                 .collect();
             if pos.is_empty() {
-                vals.push(arena.any);
+                vals.push(if arena.carriers(id).contains(kind_carrier(kind)) {
+                    arena.any
+                } else {
+                    arena.never
+                });
             } else {
                 work.push(ProjStep::FinishInter(pos.len()));
                 for a in pos.into_iter().rev() {
@@ -99,8 +104,23 @@ fn enter_proj(
             }
         }
         TypeNode::Diff(lhs, _) => work.push(ProjStep::Enter(*lhs)),
+        TypeNode::Neg(_) => {
+            vals.push(if arena.carriers(id).contains(kind_carrier(kind)) {
+                arena.any
+            } else {
+                arena.never
+            });
+        }
         TypeNode::Any => vals.push(arena.any),
         other => vals.push(project_leaf(arena, other, kind)),
+    }
+}
+
+const fn kind_carrier(kind: ProjKind) -> Carrier {
+    match kind {
+        ProjKind::Tuple { .. } => Carrier::Tuple,
+        ProjKind::AtomPayload(_) => Carrier::Atom,
+        ProjKind::RecordField(_) => Carrier::Struct,
     }
 }
 

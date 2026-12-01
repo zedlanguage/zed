@@ -1,24 +1,16 @@
-//! Scalar witness pickers, tuple/record clause collection, coordinate candidate
-//! expansion, and iterative witness-to-type conversion for [`crate::union_witness`].
+//! Tuple/record witness candidate collection, coordinate expansion, and
+//! iterative witness-to-type conversion for [`crate::union_witness`].
 
 use std::cmp::Ordering;
 
-use zed_domains::{Bound, IntDomain};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int, Rat};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
-use crate::dnf::{Dnf, FloatSet, IntSet};
-use crate::dnf_compound::CompoundClause;
-use crate::error::TypeRefusal;
-use crate::float_domain::{
-    FloatKind, bf16_to_key, f16_to_key, f32_to_key, f64_to_key, format_float_endpoint, key_to_bf16,
-    key_to_f16, key_to_f32, key_to_f64,
-};
-use crate::int_set::int_diff_is_empty;
+use crate::dnf::Dnf;
+use crate::dnf_compound::{CompoundClause, CompoundDnf};
 use crate::record::{RecordField, RecordType, intersect_records};
-use crate::union_witness::{TypeWitness, WitnessHints};
+use crate::union_witness::TypeWitness;
 
 #[derive(Clone)]
 pub(crate) enum NextBoxMode {
@@ -36,171 +28,48 @@ pub(crate) enum CompoundCandidate {
     },
 }
 
-pub(crate) fn synth_scalar_witness(
-    dnf: &Dnf,
+pub(crate) fn collect_compound_candidates(
+    arena: &mut TypeArena,
     interner: &Interner,
-    hints: &WitnessHints<'_>,
-) -> Result<Option<TypeWitness>, TypeRefusal> {
-    if dnf.unit {
-        return Ok(Some(TypeWitness::Unit));
-    }
-    if (dnf.bool_bits & 0b01) != 0 {
-        return Ok(Some(TypeWitness::Bool(false)));
-    }
-    if (dnf.bool_bits & 0b10) != 0 {
-        return Ok(Some(TypeWitness::Bool(true)));
-    }
-    if let Some(n) = synth_int_witness(&dnf.int)? {
-        return Ok(Some(TypeWitness::Int(n)));
-    }
-    for (kind, fset) in [
-        (FloatKind::F64, &dnf.f64),
-        (FloatKind::F32, &dnf.f32),
-        (FloatKind::F16, &dnf.f16),
-        (FloatKind::Bf16, &dnf.bf16),
-    ] {
-        if let Some(w) = synth_float_witness(kind, fset) {
-            return Ok(Some(w));
-        }
-    }
-    if dnf.rat {
-        return Ok(Some(TypeWitness::Rat(pick_fresh_rat(hints.excluded_rats))));
-    }
-    if dnf.str_ty {
-        return Ok(Some(TypeWitness::Str(pick_fresh_str(
-            interner,
-            hints.excluded_strs,
-        ))));
-    }
-    if dnf.bytes_ty {
-        return Ok(Some(TypeWitness::Bytes));
-    }
-    Ok(None)
-}
-
-fn synth_int_witness(set: &IntSet) -> Result<Option<Int>, TypeRefusal> {
-    match set {
-        IntSet::Pure(spans) => {
-            for sp in spans {
-                if sp.contains(&Int::zero()) {
-                    return Ok(Some(Int::zero()));
+    dnf: &Dnf,
+) -> Vec<CompoundCandidate> {
+    let mut out = Vec::new();
+    match &dnf.tuples {
+        CompoundDnf::UniverseMinus(neg) => {
+            let mut neg_arities = FastHashSet::default();
+            for &n in neg {
+                if let Some(TypeNode::Tuple(elems)) = arena.get(n) {
+                    neg_arities.insert(elems.len());
                 }
             }
-            let Some(first) = spans.first() else {
-                return Ok(None);
-            };
-            let pick = if let Bound::Finite(a) = &first.lo {
-                a.clone()
-            } else if let Bound::Finite(b) = &first.hi {
-                b.clone()
-            } else {
-                Int::zero()
-            };
-            Ok(Some(pick))
-        }
-        IntSet::General(clauses) => {
-            for clause in clauses {
-                if int_diff_is_empty(&clause.pos, &clause.neg)? {
-                    continue;
-                }
-                if let Some(n) = search_int_clause_witness(&clause.pos, &clause.neg) {
-                    return Ok(Some(n));
-                }
+            let mut arity = 2usize;
+            while neg_arities.contains(&arity) {
+                arity += 1;
             }
-            Ok(None)
+            out.push(CompoundCandidate::Immediate(TypeWitness::Tuple(vec![
+                TypeWitness::Unit;
+                arity
+            ])));
         }
+        CompoundDnf::Clauses(cs) => collect_tuple_candidates(arena, cs, &mut out),
+        CompoundDnf::Empty => {}
     }
-}
-
-fn search_int_clause_witness(pos: &[IntDomain], neg: &[IntDomain]) -> Option<Int> {
-    for p in pos {
-        let cong = p.congruence();
-        let step = &cong.modulus;
-        let seed = match p.interval().lo() {
-            Some(Bound::Finite(lo)) => {
-                let rem = lo.rem_euclid(step).unwrap_or_default();
-                let delta = cong.residue.sub(&rem).rem_euclid(step).unwrap_or_default();
-                lo.add(&delta)
-            }
-            _ => cong.residue.clone(),
-        };
-        for k in 0i64..4096 {
-            let offset = step.mul(&Int::from(k));
-            let up = seed.add(&offset);
-            if p.contains(&up) && !neg.iter().any(|n| n.contains(&up)) {
-                return Some(up);
-            }
-            if k > 0 {
-                let down = seed.sub(&offset);
-                if p.contains(&down) && !neg.iter().any(|n| n.contains(&down)) {
-                    return Some(down);
-                }
+    match &dnf.structs {
+        CompoundDnf::UniverseMinus(neg) => {
+            let covered = neg
+                .iter()
+                .any(|&n| matches!(arena.get(n), Some(TypeNode::Record(r)) if r.is_any_struct()));
+            if !covered {
+                out.push(CompoundCandidate::Immediate(TypeWitness::AnyRecord));
             }
         }
+        CompoundDnf::Clauses(cs) => collect_record_candidates(arena, interner, cs, &mut out),
+        CompoundDnf::Empty => {}
     }
-    None
+    out
 }
 
-fn synth_float_witness(kind: FloatKind, fset: &FloatSet) -> Option<TypeWitness> {
-    if !fset.ranges.is_empty() {
-        for key in preferred_float_keys(kind) {
-            if fset.ranges.iter().any(|&(lo, hi)| key >= lo && key <= hi) {
-                return Some(TypeWitness::Float {
-                    kind,
-                    text: format_key_float(kind, key),
-                });
-            }
-        }
-        let (lo, _) = fset.ranges[0];
-        return Some(TypeWitness::Float {
-            kind,
-            text: format_key_float(kind, lo),
-        });
-    }
-    if fset.may_nan {
-        return Some(TypeWitness::Float {
-            kind,
-            text: "NaN".to_owned(),
-        });
-    }
-    None
-}
-
-fn preferred_float_keys(kind: FloatKind) -> [u64; 3] {
-    match kind {
-        FloatKind::F64 => [
-            f64_to_key(CanonF64::new(0.0)),
-            f64_to_key(CanonF64::new(1.0)),
-            f64_to_key(CanonF64::new(-1.0)),
-        ],
-        FloatKind::F32 => [
-            f32_to_key(CanonF32::new(0.0)),
-            f32_to_key(CanonF32::new(1.0)),
-            f32_to_key(CanonF32::new(-1.0)),
-        ],
-        FloatKind::F16 => [
-            f16_to_key(CanonF16::from_f32(0.0)),
-            f16_to_key(CanonF16::from_f32(1.0)),
-            f16_to_key(CanonF16::from_f32(-1.0)),
-        ],
-        FloatKind::Bf16 => [
-            bf16_to_key(CanonBf16::from_f32(0.0)),
-            bf16_to_key(CanonBf16::from_f32(1.0)),
-            bf16_to_key(CanonBf16::from_f32(-1.0)),
-        ],
-    }
-}
-
-fn format_key_float(kind: FloatKind, key: u64) -> String {
-    match kind {
-        FloatKind::F64 => format_float_endpoint(key_to_f64(key)),
-        FloatKind::F32 => format_float_endpoint(key_to_f32(key)),
-        FloatKind::F16 => format_float_endpoint(key_to_f16(key)),
-        FloatKind::Bf16 => format_float_endpoint(key_to_bf16(key)),
-    }
-}
-
-pub(crate) fn collect_tuple_candidates(
+fn collect_tuple_candidates(
     arena: &mut TypeArena,
     clauses: &[CompoundClause],
     out: &mut Vec<CompoundCandidate>,
@@ -261,7 +130,7 @@ fn collect_pos_tuples(
         .collect()
 }
 
-pub(crate) fn collect_record_candidates(
+fn collect_record_candidates(
     arena: &mut TypeArena,
     interner: &Interner,
     clauses: &[CompoundClause],
@@ -281,7 +150,7 @@ pub(crate) fn collect_record_candidates(
             let pos_names_raw: Vec<SymId> = rec.fields.iter().map(|f| f.name).collect();
             let surviving: Vec<&RecordType> = neg_recs
                 .iter()
-                .filter(|n| neg_rec_can_cover(n, &pos_names_raw, rec.open))
+                .filter(|n| neg_rec_can_cover(n, &pos_names_raw))
                 .collect();
             let mut order: Vec<usize> = (0..rec.fields.len()).collect();
             order.sort_by(|&a, &b| {
@@ -334,10 +203,8 @@ fn arena_record(arena: &TypeArena, id: TypeId) -> Option<RecordType> {
     }
 }
 
-fn neg_rec_can_cover(neg: &RecordType, pos_names: &[SymId], pos_open: bool) -> bool {
-    if pos_open {
-        neg.open && field_subset(&neg.fields, pos_names)
-    } else if neg.open {
+fn neg_rec_can_cover(neg: &RecordType, pos_names: &[SymId]) -> bool {
+    if neg.open {
         field_subset(&neg.fields, pos_names)
     } else {
         neg.fields.len() == pos_names.len() && field_subset(&neg.fields, pos_names)
@@ -441,41 +308,9 @@ pub(crate) fn witness_to_exact_type(arena: &mut TypeArena, root: &TypeWitness) -
             Step::FinishRecord(names) => {
                 let start = vals.len().saturating_sub(names.len());
                 let tys: Vec<TypeId> = vals.drain(start..).collect();
-                vals.push(arena.record(names.into_iter().zip(tys)));
+                vals.push(arena.closed_record(names.into_iter().zip(tys)));
             }
         }
     }
     vals.pop()
-}
-
-fn pick_fresh_str(interner: &Interner, excluded: &FastHashSet<SymId>) -> String {
-    let excluded_text: FastHashSet<&str> = excluded
-        .iter()
-        .filter_map(|&s| interner.resolve(s))
-        .collect();
-    for cand in ["", "a", "b", "c", "x", "other"] {
-        if !excluded_text.contains(cand) && !excluded_text.contains(format!("\"{cand}\"").as_str())
-        {
-            return cand.to_owned();
-        }
-    }
-    for i in 0usize..1024 {
-        let cand = format!("s{i}");
-        if !excluded_text.contains(cand.as_str())
-            && !excluded_text.contains(format!("\"{cand}\"").as_str())
-        {
-            return cand;
-        }
-    }
-    "other".to_owned()
-}
-
-fn pick_fresh_rat(excluded: &[Rat]) -> Rat {
-    for k in 0i64..1024 {
-        let cand = Rat::from_int(Int::from(k));
-        if !excluded.contains(&cand) {
-            return cand;
-        }
-    }
-    Rat::from_int(Int::zero())
 }

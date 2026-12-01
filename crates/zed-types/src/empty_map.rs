@@ -4,9 +4,11 @@
 use zed_hash::FastHashSet;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
-use crate::coll_rules::{is_finite_type, is_provably_infinite_domain};
+use crate::coll_rules::is_provably_infinite_domain;
 use crate::empty::EmptyGoal;
-use crate::empty_coll::{PureIntCoverIndex, pure_int_bounds};
+use crate::empty_fast::{
+    ConjFiniteness, PureIntCoverIndex, classify_conj_finiteness, pure_int_bounds,
+};
 
 #[derive(Clone, Copy)]
 struct MorphParts {
@@ -16,7 +18,8 @@ struct MorphParts {
     finite: bool,
 }
 
-/// Schedules emptiness checks for a `Morphism` / `Map` DNF clause.
+/// Schedules emptiness checks for a `Morphism` / `Map` DNF clause (including
+/// the collection-to-callable bridge `Morphism(L, U, V) <: Fn([P], R)`).
 pub(crate) fn schedule_map_clause(
     arena: &TypeArena,
     pos_conj: &[TypeId],
@@ -24,11 +27,20 @@ pub(crate) fn schedule_map_clause(
     neg: &[TypeId],
     out: &mut Vec<EmptyGoal>,
 ) -> bool {
+    let is_universe = pos_conj.is_empty() && pos_disj.is_empty();
+    if !is_universe
+        && !pos_conj
+            .iter()
+            .chain(pos_disj.iter())
+            .any(|&p| matches!(arena.get(p), Some(TypeNode::Morphism { .. })))
+    {
+        return true;
+    }
     let neg_maps: Vec<MorphParts> = neg
         .iter()
         .filter_map(|&n| extract_morphism(arena, n))
         .collect();
-    if pos_conj.is_empty() && pos_disj.is_empty() {
+    if is_universe {
         return schedule_universe_minus_maps(arena, &neg_maps, out);
     }
     let neg_set: FastHashSet<TypeId> = neg.iter().copied().collect();
@@ -56,15 +68,17 @@ pub(crate) fn schedule_map_clause(
         other_negs.push(nm);
     }
     let has_other_guar_never = other_negs.iter().any(|nm| nm.guarantee == arena.never);
+    let has_nonempty_guar = other_negs.iter().any(|nm| nm.guarantee != arena.never);
     let int_index = PureIntCoverIndex::new(int_entries);
     let mut hits = Vec::new();
     let mut filtered_negs = Vec::new();
     for &p in pos_disj {
-        if neg_set.contains(&p) {
+        if neg_set.contains(&p) || !matches!(arena.get(p), Some(TypeNode::Morphism { .. })) {
             continue;
         }
         if let Some(mp) = extract_morphism(arena, p) {
-            let neg_slice: &[MorphParts] = if mp.guarantee == arena.never
+            let neg_slice: &[MorphParts] = if !has_nonempty_guar
+                && mp.guarantee == arena.never
                 && let Some((lo, hi)) = pure_int_bounds(arena, mp.permission)
             {
                 int_index.collect_covering(&lo, &hi, &mut hits);
@@ -128,6 +142,12 @@ fn extract_morphism(arena: &TypeArena, id: TypeId) -> Option<MorphParts> {
             val: *val,
             finite: *finite,
         }),
+        TypeNode::Fn { params, ret } if params.len() == 1 => Some(MorphParts {
+            guarantee: params[0],
+            permission: arena.any,
+            val: *ret,
+            finite: false,
+        }),
         _ => None,
     }
 }
@@ -159,6 +179,11 @@ fn map_single_goal(arena: &TypeArena, p: MorphParts, neg_maps: &[MorphParts]) ->
     for &n in neg_maps {
         or_goals.push(map_sub_goal(arena, p, n));
     }
+    if neg_maps.len() > 1 {
+        or_goals.push(EmptyGoal::ConservativeFalse(
+            "multi-negative morphism disjunction cover",
+        ));
+    }
     or_goals.reverse();
     EmptyGoal::Any {
         pending: or_goals,
@@ -184,17 +209,22 @@ fn map_sub_goal(arena: &TypeArena, p: MorphParts, n: MorphParts) -> EmptyGoal {
         memo: None,
     };
 
-    let finite_ok = !n.finite || p.finite || is_finite_type(arena, p.permission);
-    if !finite_ok {
+    let pos_fin = classify_conj_finiteness(arena, p.finite, &[p.permission]);
+    if n.finite && pos_fin == ConjFiniteness::ProvablyInfinite {
         return empty_map_only;
     }
 
+    let mut general_parts = Vec::with_capacity(4);
+    if n.finite && pos_fin == ConjFiniteness::Unknown {
+        general_parts.push(EmptyGoal::ConservativeFalse(
+            "unproven finite-domain morphism cover",
+        ));
+    }
+    general_parts.push(EmptyGoal::Subtype(p.val, n.val));
+    general_parts.push(EmptyGoal::Subtype(p.permission, n.permission));
+    general_parts.push(EmptyGoal::Subtype(n.guarantee, p.guarantee));
     let general = EmptyGoal::All {
-        pending: vec![
-            EmptyGoal::Subtype(p.val, n.val),
-            EmptyGoal::Subtype(p.permission, n.permission),
-            EmptyGoal::Subtype(n.guarantee, p.guarantee),
-        ],
+        pending: general_parts,
         memo: None,
     };
     EmptyGoal::Any {
@@ -261,14 +291,13 @@ fn map_conj_goal(arena: &TypeArena, pos_maps: &[MorphParts], neg_maps: &[MorphPa
         memo: None,
     });
 
-    let u_conj_finite = us.iter().any(|&u| is_finite_type(arena, u));
+    let pos_fin = classify_conj_finiteness(arena, pos_finite, &us);
     for &n in neg_maps {
-        or_goals.push(map_conj_sub_goal(
-            &ls,
-            &us,
-            &vs,
-            pos_finite || u_conj_finite,
-            n,
+        or_goals.push(map_conj_sub_goal(&ls, &us, &vs, pos_fin, n));
+    }
+    if neg_maps.len() > 1 {
+        or_goals.push(EmptyGoal::ConservativeFalse(
+            "multi-negative morphism disjunction cover",
         ));
     }
     or_goals.reverse();
@@ -282,7 +311,7 @@ fn map_conj_sub_goal(
     ls: &[TypeId],
     us: &[TypeId],
     vs: &[TypeId],
-    pos_is_finite: bool,
+    pos_fin: ConjFiniteness,
     n: MorphParts,
 ) -> EmptyGoal {
     let all_l_empty: Vec<EmptyGoal> = ls.iter().rev().map(|&l| EmptyGoal::EmptyType(l)).collect();
@@ -309,24 +338,29 @@ fn map_conj_sub_goal(
         ],
         memo: None,
     };
-    if n.finite && !pos_is_finite {
+    if n.finite && pos_fin == ConjFiniteness::ProvablyInfinite {
         return empty_map_only;
     }
+    let mut general_parts = Vec::with_capacity(4);
+    if n.finite && pos_fin == ConjFiniteness::Unknown {
+        general_parts.push(EmptyGoal::ConservativeFalse(
+            "unproven finite-domain morphism conjunction cover",
+        ));
+    }
+    general_parts.push(EmptyGoal::ConjDiff {
+        pos: vs.to_vec(),
+        neg: vec![n.val],
+    });
+    general_parts.push(EmptyGoal::ConjDiff {
+        pos: us.to_vec(),
+        neg: vec![n.permission],
+    });
+    general_parts.push(EmptyGoal::ConjDiff {
+        pos: vec![n.guarantee],
+        neg: ls.to_vec(),
+    });
     let general = EmptyGoal::All {
-        pending: vec![
-            EmptyGoal::ConjDiff {
-                pos: vs.to_vec(),
-                neg: vec![n.val],
-            },
-            EmptyGoal::ConjDiff {
-                pos: us.to_vec(),
-                neg: vec![n.permission],
-            },
-            EmptyGoal::ConjDiff {
-                pos: vec![n.guarantee],
-                neg: ls.to_vec(),
-            },
-        ],
+        pending: general_parts,
         memo: None,
     };
     EmptyGoal::Any {

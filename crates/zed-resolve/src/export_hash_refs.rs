@@ -1,11 +1,28 @@
-//! Iterative AST symbol reference collector for local-helper SCC construction
-//! backing [`crate::export_hash_local`].
+//! Scope-aware iterative AST symbol reference collector for local-helper SCC
+//! construction backing [`crate::export_hash_local`].
+//!
+//! Tracks lexical value binders via [`AlphaScope`] alongside `local` and
+//! non-local top-level declarations so unit-qualifier receiver disambiguation
+//! matches [`crate::export_hash_expr`] exactly.
 
+use std::collections::BTreeMap;
+
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{
-    AstArena, CallArg, Decl, DeclId, Expr, ExprId, Pat, PatField, PatId, Stmt, StmtId, StructField,
-    Type, TypeArg, TypeId,
+    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Param, Pat, PatField, PatId, Stmt,
+    StmtId, StructField, Type, TypeId,
 };
+
+use crate::export_hash_ty::AlphaScope;
+
+/// Read-only unit context used to distinguish unshadowed unit qualifiers from
+/// shadowed local/parameter/top-level receivers during reference collection.
+pub(crate) struct RefCollectEnv<'a> {
+    pub(crate) unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) top_non_local: &'a FastHashSet<SymId>,
+    pub(crate) local_syms: &'a FastHashMap<SymId, usize>,
+}
 
 enum RefWork {
     Decl(DeclId),
@@ -13,19 +30,42 @@ enum RefWork {
     Expr(ExprId),
     Type(TypeId),
     Pat(PatId),
+    Bind(SymId),
+    PushScope,
+    PopScope,
 }
 
-/// Iteratively collects all value, method, and single-segment type symbols
-/// referenced inside `root` for local-helper dependency SCC construction.
-pub(crate) fn collect_decl_referenced_syms(arena: &AstArena, root: DeclId, out: &mut Vec<SymId>) {
+/// Iteratively collects all unshadowed value, method, field-UFCS, and
+/// single-segment type symbols referenced inside `root` in source order.
+pub(crate) fn collect_decl_referenced_syms(
+    arena: &AstArena,
+    root: DeclId,
+    env: &RefCollectEnv<'_>,
+    out: &mut Vec<SymId>,
+) {
+    let mut alpha = AlphaScope::new();
     let mut work = vec![RefWork::Decl(root)];
+    let mut is_root = true;
+
     while let Some(item) = work.pop() {
         match item {
-            RefWork::Decl(id) => step_ref_decl(arena, id, out, &mut work),
-            RefWork::Stmt(id) => step_ref_stmt(arena, id, out, &mut work),
+            RefWork::PushScope => alpha.push_scope(),
+            RefWork::PopScope => alpha.pop_scope(),
+            RefWork::Bind(sym) => {
+                let _ = alpha.bind(sym);
+            }
+            RefWork::Decl(id) => {
+                let is_annot = matches!(arena.decl(id), Some(Decl::Annotated { .. }));
+                let bind_nested = !is_root;
+                if !is_annot {
+                    is_root = false;
+                }
+                step_ref_decl(arena, id, bind_nested, &mut alpha, out, &mut work);
+            }
+            RefWork::Stmt(id) => step_ref_stmt(arena, id, &alpha, out, &mut work),
             RefWork::Expr(id) => {
                 if let Some(e) = arena.expr(id) {
-                    push_ref_expr(e, out, &mut work);
+                    push_ref_expr(arena, e, &alpha, env, out, &mut work);
                 }
             }
             RefWork::Type(id) => {
@@ -35,22 +75,62 @@ pub(crate) fn collect_decl_referenced_syms(arena: &AstArena, root: DeclId, out: 
             }
             RefWork::Pat(id) => {
                 if let Some(p) = arena.pat(id) {
-                    push_ref_pat(p, out, &mut work);
+                    push_ref_pat(p, &mut alpha, out, &mut work);
                 }
             }
         }
     }
 }
 
-fn step_ref_decl(arena: &AstArena, id: DeclId, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
+fn is_unit_alias_receiver(
+    arena: &AstArena,
+    receiver: ExprId,
+    alpha: &AlphaScope,
+    env: &RefCollectEnv<'_>,
+) -> bool {
+    let Some(Expr::Name(sym)) = arena.expr(receiver) else {
+        return false;
+    };
+    if alpha.lookup(*sym).is_some()
+        || env.local_syms.contains_key(sym)
+        || env.top_non_local.contains(sym)
+    {
+        return false;
+    }
+    env.unit_aliases.contains_key(sym)
+}
+
+fn push_unshadowed(sym: SymId, alpha: &AlphaScope, out: &mut Vec<SymId>) {
+    if alpha.lookup(sym).is_none() {
+        out.push(sym);
+    }
+}
+
+fn step_ref_decl(
+    arena: &AstArena,
+    id: DeclId,
+    bind_nested: bool,
+    alpha: &mut AlphaScope,
+    out: &mut Vec<SymId>,
+    work: &mut Vec<RefWork>,
+) {
     match arena.decl(id) {
-        Some(Decl::Annotated { decl, .. }) => work.push(RefWork::Decl(*decl)),
+        Some(Decl::Annotated { annots, decl }) => {
+            work.push(RefWork::Decl(*decl));
+            for annot in annots.iter().rev() {
+                push_call_arg_refs(&annot.args, alpha, out, work);
+            }
+        }
         Some(Decl::Function {
+            name,
             params,
             ret_ty,
             body,
             ..
         }) => {
+            if bind_nested {
+                let _ = alpha.bind(*name);
+            }
             push_callable_refs(params, *ret_ty, *body, work);
         }
         Some(Decl::Method {
@@ -63,32 +143,31 @@ fn step_ref_decl(arena: &AstArena, id: DeclId, out: &mut Vec<SymId>, work: &mut 
             out.push(*receiver);
             push_callable_refs(params, *ret_ty, *body, work);
         }
-        Some(Decl::Bind { ty, value, .. }) => {
-            if let Some(t) = ty {
-                work.push(RefWork::Type(*t));
+        Some(Decl::Bind {
+            targets, ty, value, ..
+        }) => {
+            if bind_nested {
+                push_bind_targets(targets, work);
             }
             work.push(RefWork::Expr(*value));
+            work.extend(ty.map(RefWork::Type));
         }
-        Some(Decl::Push { value, .. } | Decl::Expr(value)) => {
-            work.push(RefWork::Expr(*value));
-        }
+        Some(Decl::Push { value, .. } | Decl::Expr(value)) => work.push(RefWork::Expr(*value)),
         Some(Decl::TypeAlias { ty, .. } | Decl::Signature { ty, .. }) => {
             work.push(RefWork::Type(*ty));
         }
         Some(Decl::Struct { fields, .. }) => {
-            for f in fields {
+            for f in fields.iter().rev() {
                 match f {
                     StructField::Typed { ty, default, .. } => {
+                        work.extend(default.map(RefWork::Expr));
                         work.push(RefWork::Type(*ty));
-                        if let Some(d) = default {
-                            work.push(RefWork::Expr(*d));
-                        }
                     }
                     StructField::Import { path, args, .. } => {
                         if let [sym] = path.as_slice() {
                             out.push(*sym);
                         }
-                        push_type_arg_refs(args, work);
+                        work.extend(args.iter().rev().map(|a| RefWork::Type(a.ty)));
                     }
                 }
             }
@@ -97,102 +176,119 @@ fn step_ref_decl(arena: &AstArena, id: DeclId, out: &mut Vec<SymId>, work: &mut 
     }
 }
 
+fn push_bind_targets(targets: &[BindTarget], work: &mut Vec<RefWork>) {
+    for target in targets.iter().rev() {
+        if let BindTarget::Name(sym) = target {
+            work.push(RefWork::Bind(*sym));
+        }
+    }
+}
+
 fn push_callable_refs(
-    params: &[zed_syntax::ast::Param],
+    params: &[Param],
     ret_ty: Option<TypeId>,
     body: ExprId,
     work: &mut Vec<RefWork>,
 ) {
+    work.push(RefWork::PopScope);
     work.push(RefWork::Expr(body));
-    if let Some(rt) = ret_ty {
-        work.push(RefWork::Type(rt));
+    work.extend(ret_ty.map(RefWork::Type));
+    for p in params.iter().rev() {
+        work.push(RefWork::Bind(p.name));
+        work.extend(p.default.map(RefWork::Expr));
+        work.extend(p.ty.map(RefWork::Type));
     }
-    for p in params {
-        if let Some(t) = p.ty {
-            work.push(RefWork::Type(t));
-        }
-        if let Some(d) = p.default {
-            work.push(RefWork::Expr(d));
-        }
-    }
+    work.push(RefWork::PushScope);
 }
 
-fn step_ref_stmt(arena: &AstArena, id: StmtId, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
+fn step_ref_stmt(
+    arena: &AstArena,
+    id: StmtId,
+    alpha: &AlphaScope,
+    out: &mut Vec<SymId>,
+    work: &mut Vec<RefWork>,
+) {
     match arena.stmt(id) {
         Some(Stmt::Decl(d)) => work.push(RefWork::Decl(*d)),
-        Some(Stmt::Bind { ty, value, .. }) => {
-            if let Some(t) = ty {
-                work.push(RefWork::Type(*t));
-            }
+        Some(Stmt::Bind { targets, ty, value }) => {
+            push_bind_targets(targets, work);
             work.push(RefWork::Expr(*value));
+            work.extend(ty.map(RefWork::Type));
         }
         Some(Stmt::Expr(value)) => work.push(RefWork::Expr(*value)),
         Some(Stmt::Push { target, value }) => {
             if let Some(&first) = target.path.first() {
-                out.push(first);
+                push_unshadowed(first, alpha, out);
             }
             work.push(RefWork::Expr(*value));
         }
-        Some(Stmt::Return(es)) => {
-            for &e in es {
-                work.push(RefWork::Expr(e));
-            }
-        }
+        Some(Stmt::Return(es)) => work.extend(es.iter().rev().copied().map(RefWork::Expr)),
         _ => {}
     }
 }
 
-fn push_ref_expr(expr: &Expr, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
+fn push_ref_expr(
+    arena: &AstArena,
+    expr: &Expr,
+    alpha: &AlphaScope,
+    env: &RefCollectEnv<'_>,
+    out: &mut Vec<SymId>,
+    work: &mut Vec<RefWork>,
+) {
     match expr {
-        Expr::Name(s) => out.push(*s),
+        Expr::Name(s) => push_unshadowed(*s, alpha, out),
         Expr::InfixCall { op, lhs, rhs } => {
-            out.push(*op);
-            work.push(RefWork::Expr(*lhs));
+            push_unshadowed(*op, alpha, out);
             work.push(RefWork::Expr(*rhs));
+            work.push(RefWork::Expr(*lhs));
         }
         Expr::Call { callee, args } => {
+            push_call_arg_refs(args, alpha, out, work);
             work.push(RefWork::Expr(*callee));
-            push_call_arg_refs(args, out, work);
         }
         Expr::MethodCall {
             receiver,
             method,
             args,
         } => {
-            out.push(*method);
+            if !is_unit_alias_receiver(arena, *receiver, alpha, env) {
+                out.push(*method);
+            }
+            push_call_arg_refs(args, alpha, out, work);
             work.push(RefWork::Expr(*receiver));
-            push_call_arg_refs(args, out, work);
+        }
+        Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+            if !is_unit_alias_receiver(arena, *receiver, alpha, env) {
+                out.push(*field);
+            }
+            work.push(RefWork::Expr(*receiver));
         }
         Expr::Record(fields) => {
-            for f in fields {
+            for f in fields.iter().rev() {
                 if let Some(v) = f.value {
                     work.push(RefWork::Expr(v));
                 } else {
-                    out.push(f.name);
+                    push_unshadowed(f.name, alpha, out);
                 }
             }
         }
         Expr::Block { stmts, tail } => {
-            for &s in stmts {
-                work.push(RefWork::Stmt(s));
-            }
+            work.push(RefWork::PopScope);
             if let Some(t) = tail {
                 work.push(RefWork::Expr(*t));
             }
+            for &s in stmts.iter().rev() {
+                work.push(RefWork::Stmt(s));
+            }
+            work.push(RefWork::PushScope);
         }
         Expr::Is {
             expr: operand, ty, ..
         } => {
-            work.push(RefWork::Expr(*operand));
             work.push(RefWork::Type(*ty));
+            work.push(RefWork::Expr(*operand));
         }
         Expr::Unary { operand, .. }
-        | Expr::Field {
-            receiver: operand, ..
-        }
-        | Expr::SafeField {
-            receiver: operand, ..
-        }
         | Expr::ReadFacet {
             receiver: operand, ..
         } => work.push(RefWork::Expr(*operand)),
@@ -201,19 +297,24 @@ fn push_ref_expr(expr: &Expr, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
             receiver: lhs,
             index: rhs,
         } => {
-            work.push(RefWork::Expr(*lhs));
             work.push(RefWork::Expr(*rhs));
+            work.push(RefWork::Expr(*lhs));
         }
         other => push_ref_expr_ctrl(other, work),
     }
 }
 
-fn push_call_arg_refs(args: &[CallArg], out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
-    for a in args {
+fn push_call_arg_refs(
+    args: &[CallArg],
+    alpha: &AlphaScope,
+    out: &mut Vec<SymId>,
+    work: &mut Vec<RefWork>,
+) {
+    for a in args.iter().rev() {
         if let Some(v) = a.value {
             work.push(RefWork::Expr(v));
         } else if let Some(lbl) = a.label {
-            out.push(lbl);
+            push_unshadowed(lbl, alpha, out);
         }
     }
 }
@@ -221,64 +322,57 @@ fn push_call_arg_refs(args: &[CallArg], out: &mut Vec<SymId>, work: &mut Vec<Ref
 fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
     match expr {
         Expr::Range { start, end, .. } => {
+            work.extend(end.map(RefWork::Expr));
             work.push(RefWork::Expr(*start));
-            if let Some(e) = end {
-                work.push(RefWork::Expr(*e));
-            }
         }
         Expr::Tuple(items) | Expr::Array(items) => {
-            work.extend(items.iter().copied().map(RefWork::Expr));
+            work.extend(items.iter().rev().copied().map(RefWork::Expr));
         }
-        Expr::Lambda { params, body } => {
-            push_callable_refs(params, None, *body, work);
-        }
+        Expr::Lambda { params, body } => push_callable_refs(params, None, *body, work),
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            work.push(RefWork::Expr(*cond));
+            work.extend(else_branch.map(RefWork::Expr));
             work.push(RefWork::Expr(*then_branch));
-            if let Some(eb) = else_branch {
-                work.push(RefWork::Expr(*eb));
-            }
+            work.push(RefWork::Expr(*cond));
         }
         Expr::Else { expr, arms } => {
-            work.push(RefWork::Expr(*expr));
-            for a in arms {
-                if let Some(p) = a.pat {
-                    work.push(RefWork::Pat(p));
-                }
+            for a in arms.iter().rev() {
+                work.push(RefWork::PopScope);
                 work.push(RefWork::Expr(a.body));
+                work.extend(a.pat.map(RefWork::Pat));
+                work.push(RefWork::PushScope);
             }
+            work.push(RefWork::Expr(*expr));
         }
         Expr::Match { scrutinee, arms } => {
-            work.push(RefWork::Expr(*scrutinee));
-            for a in arms {
-                work.push(RefWork::Pat(a.pat));
-                if let Some(g) = a.guard {
-                    work.push(RefWork::Expr(g));
-                }
+            for a in arms.iter().rev() {
+                work.push(RefWork::PopScope);
                 work.push(RefWork::Expr(a.body));
+                work.extend(a.guard.map(RefWork::Expr));
+                work.push(RefWork::Pat(a.pat));
+                work.push(RefWork::PushScope);
             }
+            work.push(RefWork::Expr(*scrutinee));
         }
         Expr::With { base, updates } => {
+            work.extend(updates.iter().rev().map(|u| RefWork::Expr(u.value)));
             work.push(RefWork::Expr(*base));
-            work.extend(updates.iter().map(|u| RefWork::Expr(u.value)));
         }
         Expr::For { gens, guard, body } => {
+            work.push(RefWork::PopScope);
             work.push(RefWork::Expr(*body));
-            if let Some(g) = guard {
-                work.push(RefWork::Expr(*g));
+            work.extend(guard.map(RefWork::Expr));
+            for g in gens.iter().rev() {
+                push_bind_targets(&g.binders, work);
+                work.push(RefWork::Expr(g.iter));
             }
-            work.extend(gens.iter().map(|g| RefWork::Expr(g.iter)));
+            work.push(RefWork::PushScope);
         }
         _ => {}
     }
-}
-
-fn push_type_arg_refs(args: &[TypeArg], work: &mut Vec<RefWork>) {
-    work.extend(args.iter().map(|a| RefWork::Type(a.ty)));
 }
 
 fn push_ref_type(ty: &Type, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
@@ -292,49 +386,48 @@ fn push_ref_type(ty: &Type, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
             if let [sym] = path.as_slice() {
                 out.push(*sym);
             }
-            push_type_arg_refs(args, work);
+            work.extend(args.iter().rev().map(|a| RefWork::Type(a.ty)));
         }
-        Type::AtomApply { args, .. } => push_type_arg_refs(args, work),
+        Type::AtomApply { args, .. } => work.extend(args.iter().rev().map(|a| RefWork::Type(a.ty))),
         Type::Range {
             base, low, high, ..
         } => {
+            work.extend(high.map(RefWork::Expr));
+            work.extend(low.map(RefWork::Expr));
             work.push(RefWork::Type(*base));
-            if let Some(lo) = low {
-                work.push(RefWork::Expr(*lo));
-            }
-            if let Some(hi) = high {
-                work.push(RefWork::Expr(*hi));
-            }
         }
         Type::Array(inner) | Type::Not(inner) => work.push(RefWork::Type(*inner)),
         Type::Tuple(items) | Type::And(items) | Type::Or(items) => {
-            work.extend(items.iter().copied().map(RefWork::Type));
+            work.extend(items.iter().rev().copied().map(RefWork::Type));
         }
-        Type::Record(fields) => {
-            work.extend(fields.iter().map(|f| RefWork::Type(f.ty)));
-        }
+        Type::Record(fields) => work.extend(fields.iter().rev().map(|f| RefWork::Type(f.ty))),
         Type::Diff { base, without } => {
-            work.push(RefWork::Type(*base));
             work.push(RefWork::Type(*without));
+            work.push(RefWork::Type(*base));
         }
         Type::Arrow { params, ret, .. } => {
             work.push(RefWork::Type(*ret));
-            work.extend(params.iter().map(|p| RefWork::Type(p.ty)));
+            work.extend(params.iter().rev().map(|p| RefWork::Type(p.ty)));
         }
         _ => {}
     }
 }
 
 fn push_pat_field_refs(fields: &[PatField], work: &mut Vec<RefWork>) {
-    for f in fields {
+    for f in fields.iter().rev() {
         if let Some(sub) = f.pat {
             work.push(RefWork::Pat(sub));
+        } else {
+            work.push(RefWork::Bind(f.name));
         }
     }
 }
 
-fn push_ref_pat(pat: &Pat, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
+fn push_ref_pat(pat: &Pat, alpha: &mut AlphaScope, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
     match pat {
+        Pat::Name(sym) => {
+            let _ = alpha.bind(*sym);
+        }
         Pat::Ctor { path, fields } => {
             if let [sym] = path.as_slice() {
                 out.push(*sym);
@@ -345,18 +438,29 @@ fn push_ref_pat(pat: &Pat, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
             fields, positional, ..
         } => {
             push_pat_field_refs(fields, work);
-            work.extend(positional.iter().copied().map(RefWork::Pat));
+            work.extend(positional.iter().rev().copied().map(RefWork::Pat));
         }
         Pat::Record(fields) => push_pat_field_refs(fields, work),
-        Pat::Tuple(items) | Pat::Or(items) | Pat::List { items, .. } => {
-            work.extend(items.iter().copied().map(RefWork::Pat));
+        Pat::Tuple(items) | Pat::Or(items) => {
+            work.extend(items.iter().rev().copied().map(RefWork::Pat));
         }
-        Pat::Is { ty, .. } => work.push(RefWork::Type(*ty)),
+        Pat::List { items, rest } => {
+            if let Some(sym) = rest {
+                work.push(RefWork::Bind(*sym));
+            }
+            work.extend(items.iter().rev().copied().map(RefWork::Pat));
+        }
+        Pat::Is { binder, ty } => {
+            if let Some(sym) = binder {
+                work.push(RefWork::Bind(*sym));
+            }
+            work.push(RefWork::Type(*ty));
+        }
         Pat::Range { low, high, .. } => {
-            work.push(RefWork::Pat(*low));
             if let Some(hi) = high {
                 work.push(RefWork::Pat(*hi));
             }
+            work.push(RefWork::Pat(*low));
         }
         _ => {}
     }

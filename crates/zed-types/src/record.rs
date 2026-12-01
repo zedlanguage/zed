@@ -125,6 +125,9 @@ pub(crate) fn normalize_record_fields(
 
 /// Exact set-theoretic intersection of a non-empty list of positive records.
 ///
+/// Flattens all fields into a single buffer and normalizes in one pass
+/// (`O(F log F)` time and `O(F)` heap bytes on `F` total fields instead of
+/// `O(k * F)` left-fold copying).
 /// Returns `None` when the intersection is provably empty (mismatched closed
 /// field sets, open record requiring a field absent from a closed record, or a
 /// field intersection collapsing to `never`).
@@ -132,11 +135,42 @@ pub(crate) fn intersect_records(
     arena: &mut TypeArena,
     records: &[RecordType],
 ) -> Option<RecordType> {
-    let mut acc = records.first()?.clone();
-    for rhs in &records[1..] {
-        acc = intersect_two_records(arena, &acc, rhs)?;
+    if records.is_empty() {
+        return None;
     }
-    Some(acc)
+    if records.len() == 1 {
+        return Some(records[0].clone());
+    }
+    if records.len() == 2 {
+        return intersect_two_records(arena, &records[0], &records[1]);
+    }
+    let closed_ref = records.iter().find(|r| !r.open);
+    let total_fields: usize = records.iter().map(|r| r.fields.len()).sum();
+    let mut raw: Vec<(SymId, TypeId)> = Vec::with_capacity(total_fields);
+    if let Some(cref) = closed_ref {
+        for r in records {
+            if !r.open && r.fields.len() != cref.fields.len() {
+                return None;
+            }
+            for f in &r.fields {
+                cref.field(f.name)?;
+                raw.push((f.name, f.ty));
+            }
+        }
+    } else {
+        for r in records {
+            raw.extend(r.fields.iter().map(|f| (f.name, f.ty)));
+        }
+    }
+    let fields = if raw.is_empty() {
+        Box::new([])
+    } else {
+        normalize_record_fields(arena, &mut raw)?
+    };
+    Some(RecordType {
+        fields,
+        open: closed_ref.is_none(),
+    })
 }
 
 fn intersect_two_records(

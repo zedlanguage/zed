@@ -12,6 +12,7 @@
 
 /// Acyclic / triangular linear equality and inequality propagation over `Rat`.
 pub mod acyclic_lin;
+mod acyclic_lin_tree;
 /// Exact unbounded integer interval endpoints (`-∞`, `Finite(Int)`, `+∞`).
 pub mod bound;
 /// Exact modular congruence lattice `x ≡ rem (mod modulus)`.
@@ -21,6 +22,7 @@ pub mod constraint;
 /// Tractable `O((V + E) log V)` sparse difference-constraint solver.
 pub mod diff_graph;
 mod diff_scc;
+mod diff_scc_bfct;
 /// Exact canonical sorted finite-set domain (`FiniteSet<T>`).
 pub mod finite_set;
 /// Exact IEEE 754 `totalOrder` floating-point interval domain (`f64`/`f32`/`f16`/`bf16`).
@@ -29,17 +31,20 @@ pub mod float_interval;
 pub mod injective;
 /// Exact unbounded integer interval lattice and transfer operations.
 pub mod interval;
+mod interval_ops;
 /// Exact backward preimage narrowing for arithmetic and comparison guards.
 pub mod preimage;
 mod preimage_float;
 /// Granger reduced product (`DomainProduct`, `IntDomain`, `ScalarDomain`).
 pub mod product;
+mod product_ops;
 /// Structured deterministic refusal diagnostics (`DomainRefusal`, `RefusalKind`).
 pub mod refusal;
 /// Doubled-variable `O((V + E) log V)` UTVPI (`±x ± y <= c`) solver.
 pub mod utvpi;
 mod utvpi_model;
 mod utvpi_tight;
+mod utvpi_tight_search;
 /// Generic iterative Bourdoncle WTO fixpoint solver built on `zed-ds`.
 pub mod wto_solver;
 

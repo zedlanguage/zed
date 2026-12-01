@@ -467,11 +467,13 @@ pub struct PackageByteEntry {
 #[must_use]
 pub fn hash_package_byte_entries(entries: &[PackageByteEntry]) -> Digest {
     let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         entries[a]
             .rel_path
             .as_bytes()
             .cmp(entries[b].rel_path.as_bytes())
+            .then_with(|| entries[a].kind.cmp(&entries[b].kind))
+            .then_with(|| entries[a].content.cmp(&entries[b].content))
     });
 
     let mut hasher = Hasher::new(Domain::Source);

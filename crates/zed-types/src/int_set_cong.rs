@@ -94,6 +94,7 @@ fn finite_elems_covered(
     let nf = neg_finite.as_slice();
     let mut s_idx = 0usize;
     let mut f_idx = 0usize;
+    let mut uncovered: Vec<&Int> = Vec::new();
     for x in elems.iter() {
         let target = Bound::Finite(x.clone());
         while s_idx < neg_spans.len() && neg_spans[s_idx].hi < target {
@@ -105,12 +106,12 @@ fn finite_elems_covered(
         while f_idx < nf.len() && nf[f_idx] < *x {
             f_idx += 1;
         }
-        if nf.get(f_idx) == Some(x) || neg_index.contains_elem(x) {
+        if nf.get(f_idx) == Some(x) {
             continue;
         }
-        return false;
+        uncovered.push(x);
     }
-    true
+    neg_index.covers_all_sorted(&uncovered)
 }
 
 fn check_reduced_span(

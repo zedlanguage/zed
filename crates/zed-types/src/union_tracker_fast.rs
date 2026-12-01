@@ -173,8 +173,12 @@ pub(crate) fn check_fast_atoms(
     if accept_ty == arena.any || accept_ty == arena.any_atom {
         let matched = materialize_atoms(arena, live_bare, live_payloads);
         if matched != arena.never && !guarded {
-            live_bare.clear();
-            live_payloads.clear();
+            if cover_ty == arena.any || cover_ty == arena.any_atom {
+                live_bare.clear();
+                live_payloads.clear();
+            } else if cover_ty != arena.never {
+                return Ok(None);
+            }
         }
         return Ok(Some(matched));
     }
@@ -217,25 +221,37 @@ pub(crate) fn check_fast_atoms(
         if narrowed != arena.never {
             matched_parts.push(arena.atom_payload(tag, narrowed));
             if !guarded {
-                let cov_pay = match &cover_dnf {
-                    None => pat_pay,
-                    Some(cd) => cd
-                        .atoms
-                        .payloads
-                        .get(&tag)
-                        .map_or(arena.never, |pe| payload_expr_to_ty(arena, pe)),
-                };
-                let rem_pay = arena.diff(cur_pay, cov_pay);
-                let mut engine = EmptyEngine::new(arena);
-                if engine.is_empty(rem_pay)? {
-                    live_payloads.remove(&tag);
-                } else {
-                    live_payloads.insert(tag, rem_pay);
-                }
+                subtract_atom_payload(arena, live_payloads, &cover_dnf, tag, cur_pay, pat_pay)?;
             }
         }
     }
     Ok(Some(arena.union(matched_parts)))
+}
+
+fn subtract_atom_payload(
+    arena: &mut TypeArena,
+    live_payloads: &mut FastHashMap<SymId, TypeId>,
+    cover_dnf: &Option<crate::dnf::Dnf>,
+    tag: SymId,
+    cur_pay: TypeId,
+    pat_pay: TypeId,
+) -> Result<(), TypeRefusal> {
+    let cov_pay = match cover_dnf {
+        None => pat_pay,
+        Some(cd) => cd
+            .atoms
+            .payloads
+            .get(&tag)
+            .map_or(arena.never, |pe| payload_expr_to_ty(arena, pe)),
+    };
+    let rem_pay = arena.diff(cur_pay, cov_pay);
+    let mut engine = EmptyEngine::new(arena);
+    if engine.is_empty(rem_pay)? {
+        live_payloads.remove(&tag);
+    } else {
+        live_payloads.insert(tag, rem_pay);
+    }
+    Ok(())
 }
 
 pub(crate) fn check_fast_int(
@@ -253,11 +269,11 @@ pub(crate) fn check_fast_int(
         if fast_int_is_empty(spans, holes) {
             return Ok(Some(arena.never));
         }
-        let matched = if spans.len() <= 16 && holes.len() <= 16 {
-            materialize_int_with_holes(arena, spans, holes)
-        } else {
-            arena.int_ty
-        };
+        if !guarded && cover_ty != arena.never && cover_ty != arena.any && cover_ty != arena.int_ty
+        {
+            return Ok(None);
+        }
+        let matched = materialize_int_with_holes(arena, spans, holes);
         if !guarded && (cover_ty == arena.any || cover_ty == arena.int_ty) {
             spans.clear();
             holes.clear();
@@ -395,7 +411,11 @@ pub(crate) fn check_fast_records(
         items.sort_unstable_by_key(|(k, _)| *k);
         let matched = arena.union(items.into_iter().map(|(_, v)| v));
         if matched != arena.never && !guarded {
-            by_tag.clear();
+            if cover_ty == arena.any || cover_ty == arena.any_struct {
+                by_tag.clear();
+            } else if cover_ty != arena.never {
+                return Ok(None);
+            }
         }
         return Ok(Some(matched));
     }

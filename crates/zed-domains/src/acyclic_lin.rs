@@ -12,6 +12,9 @@ use std::collections::BinaryHeap;
 use zed_ds::UnionFind;
 use zed_num::{Int, Rat};
 
+use crate::acyclic_lin_tree::{
+    ActiveRow, propagate_forest_ordered, substitute_singletons_fixpoint,
+};
 use crate::bound::Bound;
 use crate::constraint::{CmpOp, LinearConstraint, LinearTerm};
 use crate::interval::Interval;
@@ -76,17 +79,16 @@ impl AcyclicLinearSolver {
         Ok(())
     }
 
-    /// Runs unary tightening and unified `O((V + E) log V)` acyclic / triangular
-    /// multi-variable propagation, refusing coupled cyclic cores deterministically.
+    /// Runs unary tightening, fixpoint singleton substitution, and unified
+    /// `O((V + E) log V)` acyclic forest interval + congruence propagation,
+    /// refusing coupled cyclic cores deterministically.
     pub fn solve(&self) -> Result<LinearSolution, DomainRefusal> {
         let mut bounds = self.bounds.clone();
         if bounds.iter().any(Interval::is_empty) {
             return Ok(LinearSolution::Unsat);
         }
 
-        let mut multi: Vec<&LinearConstraint> = Vec::new();
-        let mut has_ineq = false;
-
+        let mut raw_multi: Vec<&LinearConstraint> = Vec::new();
         for c in &self.constraints {
             match c.terms.as_slice() {
                 [] => {
@@ -100,10 +102,8 @@ impl AcyclicLinearSolver {
                     }
                 }
                 _ => match c.op {
-                    CmpOp::Eq => multi.push(c),
-                    CmpOp::Lt | CmpOp::Le | CmpOp::Ge | CmpOp::Gt => {
-                        has_ineq = true;
-                        multi.push(c);
+                    CmpOp::Eq | CmpOp::Lt | CmpOp::Le | CmpOp::Ge | CmpOp::Gt => {
+                        raw_multi.push(c);
                     }
                     CmpOp::Ne => {
                         if !check_diseq_if_all_singletons(&bounds, c) {
@@ -114,23 +114,29 @@ impl AcyclicLinearSolver {
             }
         }
 
-        // Unified constraint-variable graph: verify bipartite forest across `eq ∪ ineq`
-        // whenever any inequality is present, then peel leaves and run 3 linear sweeps
-        // (`order` -> `order.rev()` -> `order`) covering arbitrary trees & triangular cores.
-        if !multi.is_empty() {
-            if has_ineq {
-                verify_bipartite_forest(bounds.len(), &multi)?;
-            }
-            let order = peel_acyclic_constraints(bounds.len(), &multi)?;
-            if !propagate_ordered(&mut bounds, &multi, &order) {
+        if !raw_multi.is_empty() {
+            let Some(active) = substitute_singletons_fixpoint(&mut bounds, &raw_multi)? else {
                 return Ok(LinearSolution::Unsat);
+            };
+            if !active.is_empty() {
+                verify_bipartite_forest(bounds.len(), &active)?;
+                let order = peel_acyclic_rows(bounds.len(), &active);
+                if !propagate_forest_ordered(&mut bounds, &active, &order)? {
+                    return Ok(LinearSolution::Unsat);
+                }
             }
         }
 
-        // Re-check any multi-variable disequalities after tightening.
+        // Re-check ALL disequalities (including unary `x != c`) after narrowing.
         for c in &self.constraints {
-            if c.op == CmpOp::Ne && c.terms.len() >= 2 && !check_diseq_if_all_singletons(&bounds, c)
-            {
+            if c.op != CmpOp::Ne || c.terms.is_empty() {
+                continue;
+            }
+            if let [t] = c.terms.as_slice() {
+                if !tighten_unary(&mut bounds, t, CmpOp::Ne, &c.rhs) {
+                    return Ok(LinearSolution::Unsat);
+                }
+            } else if !check_diseq_if_all_singletons(&bounds, c) {
                 return Ok(LinearSolution::Unsat);
             }
         }
@@ -139,7 +145,7 @@ impl AcyclicLinearSolver {
     }
 }
 
-fn eval_const_cmp(lhs: &Rat, op: CmpOp, rhs: &Rat) -> bool {
+pub(crate) fn eval_const_cmp(lhs: &Rat, op: CmpOp, rhs: &Rat) -> bool {
     match op {
         CmpOp::Lt => lhs < rhs,
         CmpOp::Le => lhs <= rhs,
@@ -151,7 +157,12 @@ fn eval_const_cmp(lhs: &Rat, op: CmpOp, rhs: &Rat) -> bool {
 }
 
 /// Tightens `bounds[term.var]` for `term.coeff * x op rhs`, returning `false` on empty.
-fn tighten_unary(bounds: &mut [Interval], term: &LinearTerm, op: CmpOp, rhs: &Rat) -> bool {
+pub(crate) fn tighten_unary(
+    bounds: &mut [Interval],
+    term: &LinearTerm,
+    op: CmpOp,
+    rhs: &Rat,
+) -> bool {
     let Ok(ratio) = rhs.div(&term.coeff) else {
         return eval_const_cmp(&Rat::zero(), op, rhs);
     };
@@ -224,23 +235,20 @@ fn check_diseq_if_all_singletons(bounds: &[Interval], c: &LinearConstraint) -> b
     sum != c.rhs
 }
 
-/// Peels an acyclic / triangular constraint system by eliminating leaf variables
-/// (`var_deg == 1`) in deterministic ascending order (`O((V + E) log V)`).
-fn peel_acyclic_constraints(
-    var_count: usize,
-    constraints: &[&LinearConstraint],
-) -> Result<Vec<usize>, DomainRefusal> {
+/// Peels an acyclic forest by eliminating leaf variables (`var_deg == 1`) in
+/// deterministic ascending order (`O((V + E) log V)`).
+fn peel_acyclic_rows(var_count: usize, rows: &[ActiveRow]) -> Vec<usize> {
     let mut var_cs: Vec<Vec<usize>> = vec![Vec::new(); var_count];
     let mut var_deg = vec![0usize; var_count];
-    for (ci, c) in constraints.iter().enumerate() {
-        for t in &c.terms {
+    for (ci, row) in rows.iter().enumerate() {
+        for t in &row.terms {
             let v = t.var.0 as usize;
             var_cs[v].push(ci);
             var_deg[v] += 1;
         }
     }
 
-    let mut done = vec![false; constraints.len()];
+    let mut done = vec![false; rows.len()];
     let mut leaf_vars: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
     for (v, &deg) in var_deg.iter().enumerate() {
         if deg == 1 {
@@ -248,7 +256,7 @@ fn peel_acyclic_constraints(
         }
     }
 
-    let mut order: Vec<usize> = Vec::with_capacity(constraints.len());
+    let mut order: Vec<usize> = Vec::with_capacity(rows.len());
     while let Some(Reverse(v_raw)) = leaf_vars.pop() {
         let v = v_raw as usize;
         if var_deg[v] != 1 {
@@ -259,7 +267,7 @@ fn peel_acyclic_constraints(
         };
         done[ci] = true;
         order.push(ci);
-        for t in &constraints[ci].terms {
+        for t in &rows[ci].terms {
             let u = t.var.0 as usize;
             var_deg[u] = var_deg[u].saturating_sub(1);
             if var_deg[u] == 1 {
@@ -267,30 +275,20 @@ fn peel_acyclic_constraints(
             }
         }
     }
-
-    if order.len() < constraints.len() {
-        let remaining = constraints.len() - order.len();
-        return Err(DomainRefusal::coupled_dense_system(format!(
-            "linear constraint core has {remaining} coupled cyclic constraints outside the acyclic/triangular fragment"
-        )));
-    }
-    Ok(order)
+    order
 }
 
-fn verify_bipartite_forest(
-    var_count: usize,
-    constraints: &[&LinearConstraint],
-) -> Result<(), DomainRefusal> {
-    let total_nodes = var_count + constraints.len();
+fn verify_bipartite_forest(var_count: usize, rows: &[ActiveRow]) -> Result<(), DomainRefusal> {
+    let total_nodes = var_count + rows.len();
     if u32::try_from(total_nodes).is_err() {
         return Err(DomainRefusal::coupled_dense_system(
             "constraint graph exceeded u32 capacity",
         ));
     }
     let mut uf = UnionFind::with_len(total_nodes);
-    for (ci, c) in constraints.iter().enumerate() {
+    for (ci, row) in rows.iter().enumerate() {
         let c_node = u32::try_from(var_count + ci).unwrap_or(u32::MAX);
-        for t in &c.terms {
+        for t in &row.terms {
             if uf.find(t.var.0) == uf.find(c_node) {
                 return Err(DomainRefusal::coupled_dense_system(
                     "multi-variable linear constraints form a coupled cycle outside the acyclic fragment",
@@ -300,94 +298,4 @@ fn verify_bipartite_forest(
         }
     }
     Ok(())
-}
-
-fn propagate_ordered(
-    bounds: &mut [Interval],
-    constraints: &[&LinearConstraint],
-    order: &[usize],
-) -> bool {
-    for &ci in order {
-        if !tighten_all_terms_from_constraint(bounds, constraints[ci]) {
-            return false;
-        }
-    }
-    for &ci in order.iter().rev() {
-        if !tighten_all_terms_from_constraint(bounds, constraints[ci]) {
-            return false;
-        }
-    }
-    for &ci in order {
-        if !tighten_all_terms_from_constraint(bounds, constraints[ci]) {
-            return false;
-        }
-    }
-    true
-}
-
-fn tighten_all_terms_from_constraint(bounds: &mut [Interval], c: &LinearConstraint) -> bool {
-    for term in &c.terms {
-        if !tighten_single_term(bounds, c, term) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Solves `term.coeff * x op rhs - sum_{other} other.coeff * other.var` for `x`.
-fn tighten_single_term(bounds: &mut [Interval], c: &LinearConstraint, target: &LinearTerm) -> bool {
-    let mut sum_lo: Option<Rat> = Some(Rat::zero());
-    let mut sum_hi: Option<Rat> = Some(Rat::zero());
-    for other in &c.terms {
-        if other.var == target.var {
-            continue;
-        }
-        let (lo, hi) = scale_interval_rat(&bounds[other.var.0 as usize], &other.coeff);
-        sum_lo = match (sum_lo, lo) {
-            (Some(a), Some(b)) => Some(a.add(&b)),
-            _ => None,
-        };
-        sum_hi = match (sum_hi, hi) {
-            (Some(a), Some(b)) => Some(a.add(&b)),
-            _ => None,
-        };
-    }
-
-    match c.op {
-        CmpOp::Eq => {
-            if let Some(lo) = &sum_lo
-                && !tighten_unary(bounds, target, CmpOp::Le, &c.rhs.sub(lo))
-            {
-                return false;
-            }
-            if let Some(hi) = &sum_hi
-                && !tighten_unary(bounds, target, CmpOp::Ge, &c.rhs.sub(hi))
-            {
-                return false;
-            }
-            true
-        }
-        CmpOp::Le | CmpOp::Lt => match &sum_lo {
-            Some(lo) => tighten_unary(bounds, target, c.op, &c.rhs.sub(lo)),
-            None => true,
-        },
-        CmpOp::Ge | CmpOp::Gt => match &sum_hi {
-            Some(hi) => tighten_unary(bounds, target, c.op, &c.rhs.sub(hi)),
-            None => true,
-        },
-        CmpOp::Ne => true,
-    }
-}
-
-fn scale_interval_rat(iv: &Interval, coeff: &Rat) -> (Option<Rat>, Option<Rat>) {
-    let Interval::Range { lo, hi } = iv else {
-        return (None, None);
-    };
-    let r_lo = lo.as_finite().map(|n| Rat::from_int(n.clone()).mul(coeff));
-    let r_hi = hi.as_finite().map(|n| Rat::from_int(n.clone()).mul(coeff));
-    if coeff.is_negative() {
-        (r_hi, r_lo)
-    } else {
-        (r_lo, r_hi)
-    }
 }

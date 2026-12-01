@@ -140,11 +140,14 @@ fn formats_every_type_node_and_precedence_combination() {
         format_type(&arena, &interner, fn_tup),
         "((int, bool)) -> int"
     );
-    assert_eq!(format_type(&arena, &interner, m_tot), "Utf8String -> int");
+    assert_eq!(
+        format_type(&arena, &interner, m_tot),
+        "Utf8String .. Utf8String -> int"
+    );
     assert_eq!(format_type(&arena, &interner, m_part), "Utf8String ->? int");
     assert_eq!(
         format_type(&arena, &interner, m_nested),
-        "((int, bool) -> int) -> int"
+        "((int, bool) -> int) .. ((int, bool) -> int) -> int"
     );
 
     // Precedence: `!`, `&`, `|`, `\`, chaining `A \ B \ C`, parenthesizing `(A | B) \ C`.

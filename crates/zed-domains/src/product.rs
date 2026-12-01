@@ -1,13 +1,14 @@
 //! Granger reduced product domains: legacy [`DomainProduct`] (`Interval × Congruence`)
 //! and full [`ScalarDomain`] (`IntInterval × Congruence × FiniteSet` + `FloatInterval`).
 
-use zed_num::{DEFAULT_CRT_MAX_BITS, Int};
+use zed_num::Int;
 
 use crate::bound::Bound;
 use crate::congruence::Congruence;
 use crate::finite_set::FiniteSet;
 use crate::float_interval::{FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16};
 use crate::interval::Interval;
+use crate::product_ops::{congruences_disjoint, lattice_subset_of_finite, rem_euclid_congruence};
 use crate::refusal::DomainRefusal;
 
 /// Reduced product of an exact [`Interval`] and [`Congruence`].
@@ -239,22 +240,45 @@ impl IntDomain {
     }
 
     /// Narrowing `self Δ next` satisfying `(self ⊓ next) ⊑ (self Δ next) ⊑ self`
-    /// with finite descending chains for zero-budget WTO narrowing.
+    /// with strictly finite descending chains (height `<= 5`) for zero-budget WTO narrowing.
     #[must_use]
     pub fn narrow(&self, next: &Self) -> Option<Self> {
         let interval = self.interval.narrow(&next.interval);
-        let congruence = match self.congruence.meet(&next.congruence, DEFAULT_CRT_MAX_BITS) {
-            Ok(Some(c)) => c,
-            Ok(None) => return None,
-            Err(_) => self.congruence.clone(),
+        if interval.is_empty() {
+            return None;
+        }
+        let congruence = if self.congruence.is_top() {
+            next.congruence.clone()
+        } else if congruences_disjoint(&self.congruence, &next.congruence) {
+            return None;
+        } else {
+            self.congruence.clone()
         };
-        let finite = match (&self.finite, &next.finite) {
-            (Some(a), Some(b)) => Some(a.intersect(b)),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
-            (None, None) => None,
+        let finite = if self.finite.is_none() {
+            next.finite.clone()
+        } else {
+            self.finite.clone()
         };
         Self::reduce(interval, congruence, finite)
+    }
+
+    /// Exact forward negation `-self`.
+    #[must_use]
+    pub fn neg(&self) -> Self {
+        let interval = self.interval.neg();
+        let congruence = Congruence::new(
+            self.congruence.modulus.clone(),
+            self.congruence.residue.neg(),
+        );
+        let finite = self
+            .finite
+            .as_ref()
+            .map(|s| FiniteSet::from_elements(s.iter().map(Int::neg)));
+        Self {
+            interval,
+            congruence,
+            finite,
+        }
     }
 
     /// Exact forward addition `self + other`.
@@ -291,6 +315,20 @@ impl IntDomain {
             return None;
         }
         Self::reduce(interval, Congruence::top(), None)
+    }
+
+    /// Sound forward Euclidean remainder `self rem_euclid other` (`0 <= r < |d|`),
+    /// preserving modular congruence when divisor residues share a common step.
+    ///
+    /// Returns `None` when `other` contains only `0`.
+    #[must_use]
+    pub fn rem_euclid(&self, other: &Self) -> Option<Self> {
+        let interval = self.interval.rem_euclid(&other.interval);
+        if interval.is_empty() {
+            return None;
+        }
+        let congruence = rem_euclid_congruence(&self.congruence, &other.congruence);
+        Self::reduce(interval, congruence, None)
     }
 }
 
@@ -452,40 +490,11 @@ impl ScalarDomain {
             (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
             (Self::Top, x) => x.clone(),
             (Self::Int(a), Self::Int(b)) => a.narrow(b).map_or(Self::Bottom, Self::Int),
+            (Self::Float64(a), Self::Float64(b)) => Self::float64(a.narrow(*b)),
+            (Self::Float32(a), Self::Float32(b)) => Self::float32(a.narrow(*b)),
+            (Self::Float16(a), Self::Float16(b)) => Self::float16(a.narrow(*b)),
+            (Self::Bf16(a), Self::Bf16(b)) => Self::bf16(a.narrow(*b)),
             (x, _) => x.clone(),
         }
     }
-}
-
-/// Exact `O(|s2|)` subset check for a reduced `(interval, congruence)` pair
-/// (whose `finite` is `None`, so `modulus >= 1`) against a finite set `s2`.
-fn lattice_subset_of_finite(
-    interval: &Interval,
-    congruence: &Congruence,
-    s2: &FiniteSet<Int>,
-) -> bool {
-    let (Some(Bound::Finite(lo)), Some(Bound::Finite(hi))) = (interval.lo(), interval.hi()) else {
-        return false;
-    };
-    let m = &congruence.modulus;
-    let Ok(steps) = zed_num::floor_div(&hi.sub(lo), m) else {
-        return s2.contains(lo);
-    };
-    if steps >= Int::from(s2.len() as u64) {
-        return false;
-    }
-    let slice = s2.as_slice();
-    let mut pos = 0usize;
-    let mut cur = lo.clone();
-    while cur <= *hi {
-        while pos < slice.len() && slice[pos] < cur {
-            pos += 1;
-        }
-        if pos >= slice.len() || slice[pos] != cur {
-            return false;
-        }
-        pos += 1;
-        cur = cur.add(m);
-    }
-    true
 }

@@ -156,7 +156,7 @@ pub(crate) fn eval_key_expr(expr: &KeyExpr, coords: &[WitnessVal]) -> Option<Wit
         }
         KeyExpr::Div { inner, divisor } => {
             let v = eval_int(inner, coords)?;
-            Some(WitnessVal::Int(v.div_floor(divisor).ok()?))
+            Some(WitnessVal::Int(v.div_euclid(divisor).ok()?))
         }
         KeyExpr::Piecewise { coord, branches } => {
             let v = coord_int(coords, *coord)?;

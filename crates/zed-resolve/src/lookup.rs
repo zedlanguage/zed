@@ -1,14 +1,15 @@
 //! Top-level unit and workspace name resolution producing immutable
 //! [`ResolvedUnit`] and [`ResolvedWorkspace`] lookup tables.
 
+use std::collections::BTreeMap;
+
 use zed_ds::{Arena, DenseMap};
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId, ExprId, PatId, TypeId};
 
-use crate::imports::{
-    bind_unit_imports, collect_top_decls, extract_all_imports_from_ast, extract_imports_from_ast,
-};
+use crate::imports::{bind_unit_imports, collect_top_decls, extract_imports_from_ast};
+use crate::imports_walk::{build_workspace_topo_graph, register_workspace_inputs};
 use crate::model::{
     DefId, DefInfo, OverloadSet, OverloadSetId, Resolution, ResolveError, Scope, ScopeId,
     ScopeKind, UnitId,
@@ -20,6 +21,19 @@ use crate::prelude_load::{
 use crate::scopes::LexicalEnv;
 use crate::units::{ImportSpec, UnitExports, UnitGraph};
 use crate::walk::WalkCtx;
+
+#[derive(Clone, Debug)]
+struct ResolutionTables {
+    expr_res: DenseMap<u32, Resolution>,
+    ufcs_sets: DenseMap<u32, OverloadSetId>,
+    type_res: DenseMap<u32, Resolution>,
+    pat_res: DenseMap<u32, Resolution>,
+    decl_defs: DenseMap<u32, DefId>,
+    decl_all_defs: DenseMap<u32, Vec<DefId>>,
+    call_arg_pun_res: BTreeMap<(u32, u32), Resolution>,
+    record_field_pun_res: BTreeMap<(u32, u32), Resolution>,
+    struct_import_res: BTreeMap<(u32, u32), Resolution>,
+}
 
 /// Immutable resolution tables produced for a single compilation unit.
 #[derive(Clone, Debug)]
@@ -36,10 +50,7 @@ pub struct ResolvedUnit {
     pub overloads: Arena<OverloadSetId, OverloadSet>,
     /// Public export surface and private-name guard of this unit.
     pub exports: UnitExports,
-    expr_res: DenseMap<u32, Resolution>,
-    type_res: DenseMap<u32, Resolution>,
-    pat_res: DenseMap<u32, Resolution>,
-    decl_defs: DenseMap<u32, DefId>,
+    tables: ResolutionTables,
     /// Deterministically sorted resolution errors.
     pub errors: Vec<ResolveError>,
 }
@@ -48,25 +59,66 @@ impl ResolvedUnit {
     /// Returns the resolution recorded for `expr`, if any.
     #[must_use]
     pub fn expr_resolution(&self, expr: ExprId) -> Option<&Resolution> {
-        self.expr_res.get(expr.0)
+        self.tables.expr_res.get(expr.0)
+    }
+
+    /// Returns the interned [`OverloadSetId`] recorded for a UFCS call/field `expr`, if any.
+    #[must_use]
+    pub fn expr_ufcs_set(&self, expr: ExprId) -> Option<OverloadSetId> {
+        self.tables.ufcs_sets.get(expr.0).copied()
     }
 
     /// Returns the resolution recorded for `ty`, if any.
     #[must_use]
     pub fn type_resolution(&self, ty: TypeId) -> Option<&Resolution> {
-        self.type_res.get(ty.0)
+        self.tables.type_res.get(ty.0)
     }
 
     /// Returns the resolution recorded for `pat`, if any.
     #[must_use]
     pub fn pat_resolution(&self, pat: PatId) -> Option<&Resolution> {
-        self.pat_res.get(pat.0)
+        self.tables.pat_res.get(pat.0)
     }
 
     /// Returns the primary [`DefId`] allocated for declaration `decl`, if any.
     #[must_use]
     pub fn decl_def(&self, decl: DeclId) -> Option<DefId> {
-        self.decl_defs.get(decl.0).copied()
+        self.tables.decl_defs.get(decl.0).copied()
+    }
+
+    /// Returns all [`DefId`]s allocated for declaration `decl` (including every
+    /// named target of a multi-target `Decl::Bind`).
+    #[must_use]
+    pub fn decl_all_defs(&self, decl: DeclId) -> &[DefId] {
+        self.tables
+            .decl_all_defs
+            .get(decl.0)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the resolution recorded for punned call argument `arg_idx` of `expr`.
+    #[must_use]
+    pub fn call_arg_pun_resolution(&self, expr: ExprId, arg_idx: usize) -> Option<&Resolution> {
+        let idx = u32::try_from(arg_idx).ok()?;
+        self.tables.call_arg_pun_res.get(&(expr.0, idx))
+    }
+
+    /// Returns the resolution recorded for punned record field `field_idx` of `expr`.
+    #[must_use]
+    pub fn record_field_pun_resolution(
+        &self,
+        expr: ExprId,
+        field_idx: usize,
+    ) -> Option<&Resolution> {
+        let idx = u32::try_from(field_idx).ok()?;
+        self.tables.record_field_pun_res.get(&(expr.0, idx))
+    }
+
+    /// Returns the resolution recorded for `StructField::Import` at `field_idx` of `decl`.
+    #[must_use]
+    pub fn struct_import_resolution(&self, decl: DeclId, field_idx: usize) -> Option<&Resolution> {
+        let idx = u32::try_from(field_idx).ok()?;
+        self.tables.struct_import_res.get(&(decl.0, idx))
     }
 
     /// Borrows definition metadata by handle.
@@ -89,17 +141,26 @@ impl ResolvedUnit {
 
     /// Iterates over all expression resolutions in deterministic ascending [`ExprId`] order.
     pub fn expr_resolutions(&self) -> impl DoubleEndedIterator<Item = (ExprId, &Resolution)> {
-        self.expr_res.iter().map(|(raw, res)| (ExprId(raw), res))
+        self.tables
+            .expr_res
+            .iter()
+            .map(|(raw, res)| (ExprId(raw), res))
     }
 
     /// Iterates over all type resolutions in deterministic ascending [`TypeId`] order.
     pub fn type_resolutions(&self) -> impl DoubleEndedIterator<Item = (TypeId, &Resolution)> {
-        self.type_res.iter().map(|(raw, res)| (TypeId(raw), res))
+        self.tables
+            .type_res
+            .iter()
+            .map(|(raw, res)| (TypeId(raw), res))
     }
 
     /// Iterates over all pattern resolutions in deterministic ascending [`PatId`] order.
     pub fn pat_resolutions(&self) -> impl DoubleEndedIterator<Item = (PatId, &Resolution)> {
-        self.pat_res.iter().map(|(raw, res)| (PatId(raw), res))
+        self.tables
+            .pat_res
+            .iter()
+            .map(|(raw, res)| (PatId(raw), res))
     }
 
     /// Resolves a documentation/external reference strictly against public exports.
@@ -133,10 +194,7 @@ pub struct UnitResolution {
     pub root_scope: ScopeId,
     /// Public export surface of this unit.
     pub exports: UnitExports,
-    expr_res: DenseMap<u32, Resolution>,
-    type_res: DenseMap<u32, Resolution>,
-    pat_res: DenseMap<u32, Resolution>,
-    decl_defs: DenseMap<u32, DefId>,
+    tables: ResolutionTables,
     /// Errors emitted specifically while resolving this unit.
     pub errors: Vec<ResolveError>,
 }
@@ -145,25 +203,65 @@ impl UnitResolution {
     /// Returns the resolution recorded for `expr`, if any.
     #[must_use]
     pub fn expr_resolution(&self, expr: ExprId) -> Option<&Resolution> {
-        self.expr_res.get(expr.0)
+        self.tables.expr_res.get(expr.0)
+    }
+
+    /// Returns the interned [`OverloadSetId`] recorded for a UFCS call/field `expr`, if any.
+    #[must_use]
+    pub fn expr_ufcs_set(&self, expr: ExprId) -> Option<OverloadSetId> {
+        self.tables.ufcs_sets.get(expr.0).copied()
     }
 
     /// Returns the resolution recorded for `ty`, if any.
     #[must_use]
     pub fn type_resolution(&self, ty: TypeId) -> Option<&Resolution> {
-        self.type_res.get(ty.0)
+        self.tables.type_res.get(ty.0)
     }
 
     /// Returns the resolution recorded for `pat`, if any.
     #[must_use]
     pub fn pat_resolution(&self, pat: PatId) -> Option<&Resolution> {
-        self.pat_res.get(pat.0)
+        self.tables.pat_res.get(pat.0)
     }
 
     /// Returns the primary [`DefId`] allocated for declaration `decl`, if any.
     #[must_use]
     pub fn decl_def(&self, decl: DeclId) -> Option<DefId> {
-        self.decl_defs.get(decl.0).copied()
+        self.tables.decl_defs.get(decl.0).copied()
+    }
+
+    /// Returns all [`DefId`]s allocated for declaration `decl`.
+    #[must_use]
+    pub fn decl_all_defs(&self, decl: DeclId) -> &[DefId] {
+        self.tables
+            .decl_all_defs
+            .get(decl.0)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the resolution recorded for punned call argument `arg_idx` of `expr`.
+    #[must_use]
+    pub fn call_arg_pun_resolution(&self, expr: ExprId, arg_idx: usize) -> Option<&Resolution> {
+        let idx = u32::try_from(arg_idx).ok()?;
+        self.tables.call_arg_pun_res.get(&(expr.0, idx))
+    }
+
+    /// Returns the resolution recorded for punned record field `field_idx` of `expr`.
+    #[must_use]
+    pub fn record_field_pun_resolution(
+        &self,
+        expr: ExprId,
+        field_idx: usize,
+    ) -> Option<&Resolution> {
+        let idx = u32::try_from(field_idx).ok()?;
+        self.tables.record_field_pun_res.get(&(expr.0, idx))
+    }
+
+    /// Returns the resolution recorded for `StructField::Import` at `field_idx` of `decl`.
+    #[must_use]
+    pub fn struct_import_resolution(&self, decl: DeclId, field_idx: usize) -> Option<&Resolution> {
+        let idx = u32::try_from(field_idx).ok()?;
+        self.tables.struct_import_res.get(&(decl.0, idx))
     }
 }
 
@@ -242,10 +340,7 @@ pub fn resolve_unit_with_graph(
         scopes: env.scopes,
         overloads: env.overloads.into_arena(),
         exports: unit_res.exports,
-        expr_res: unit_res.expr_res,
-        type_res: unit_res.type_res,
-        pat_res: unit_res.pat_res,
-        decl_defs: unit_res.decl_defs,
+        tables: unit_res.tables,
         errors: unit_res.errors,
     }
 }
@@ -264,10 +359,6 @@ pub fn resolve_workspace(
 /// Resolves an entire multi-unit workspace in topological dependency order,
 /// injecting public exports from `prelude_units` (or `prelude.unit_*` when
 /// `prelude_units` is empty) at Tier 4 for every non-prelude unit.
-///
-/// Prelude units and any units they transitively import see only compiler
-/// built-ins (`prelude.types` / `prelude.funcs`) so preludes can never close
-/// an import cycle.
 #[must_use]
 pub fn resolve_workspace_with_prelude(
     graph: &mut UnitGraph,
@@ -333,55 +424,6 @@ pub fn resolve_workspace_with_prelude(
     }
 }
 
-fn register_workspace_inputs<'a>(
-    graph: &mut UnitGraph,
-    inputs: &[WorkspaceUnitInput<'a>],
-) -> DenseMap<UnitId, WorkspaceUnitInput<'a>> {
-    let mut input_map: DenseMap<UnitId, WorkspaceUnitInput<'a>> =
-        DenseMap::with_capacity(inputs.len());
-    for &inp in inputs {
-        let _ = input_map.insert(inp.unit, inp);
-        if graph
-            .unit(inp.unit)
-            .is_some_and(|info| info.imports.is_empty())
-        {
-            for spec in extract_imports_from_ast(inp.arena, inp.top_decls) {
-                graph.add_import(inp.unit, spec);
-            }
-        }
-    }
-    input_map
-}
-
-fn build_workspace_topo_graph(
-    graph: &UnitGraph,
-    input_map: &DenseMap<UnitId, WorkspaceUnitInput<'_>>,
-) -> UnitGraph {
-    let mut topo = UnitGraph::new();
-    for (uid, info) in graph.iter() {
-        let tid = topo.add_unit(info.path.clone());
-        for cap in info.granted_capabilities.iter() {
-            topo.grant_capability(tid, cap);
-        }
-        for cap in info.required_capabilities.iter() {
-            topo.require_capability(tid, cap);
-        }
-        let mut seen_spans = zed_hash::FastHashSet::default();
-        for spec in &info.imports {
-            seen_spans.insert(spec.span);
-            topo.add_import(tid, spec.clone());
-        }
-        if let Some(&inp) = input_map.get(uid) {
-            for spec in extract_all_imports_from_ast(inp.arena, inp.top_decls) {
-                if seen_spans.insert(spec.span) {
-                    topo.add_import(tid, spec);
-                }
-            }
-        }
-    }
-    topo
-}
-
 fn resolve_single_in_env(
     input: WorkspaceUnitInput<'_>,
     imports: &[ImportSpec],
@@ -390,7 +432,9 @@ fn resolve_single_in_env(
     prelude_src: UnitPreludeSource<'_>,
     env: &mut LexicalEnv,
 ) -> UnitResolution {
-    let root_scope = env.enter_scope(ScopeKind::Unit, input.unit, Span::synthetic());
+    // Normative 4-tier scope nesting (`design/04-03 §5.2`):
+    // Tier 4 (prelude) < Tier 3 (top-level imports) < Tier 2 (unit top level) < Tier 1 (blocks).
+    let _prelude_tier = env.enter_scope(ScopeKind::Prelude, input.unit, Span::synthetic());
     let mut exports = UnitExports::new();
     let mut ctx = WalkCtx {
         arena: input.arena,
@@ -399,27 +443,47 @@ fn resolve_single_in_env(
         unit: input.unit,
         env,
         expr_res: DenseMap::with_capacity(input.arena.expr_count()),
+        ufcs_sets: DenseMap::with_capacity(input.arena.expr_count()),
         type_res: DenseMap::with_capacity(input.arena.type_count()),
         pat_res: DenseMap::with_capacity(input.arena.pat_count()),
         decl_defs: DenseMap::with_capacity(input.arena.decl_count()),
+        decl_all_defs: DenseMap::with_capacity(input.arena.decl_count()),
+        call_arg_pun_res: BTreeMap::new(),
+        record_field_pun_res: BTreeMap::new(),
+        struct_import_res: BTreeMap::new(),
         prelude_struct_defs: zed_hash::FastHashSet::default(),
         errors: Vec::new(),
     };
 
-    collect_top_decls(&mut ctx, input.top_decls, &mut exports);
-    bind_unit_imports(&mut ctx, imports);
     bind_unit_prelude_tier(&mut ctx, prelude_src);
+    let _import_tier = ctx
+        .env
+        .enter_scope(ScopeKind::Unit, input.unit, Span::synthetic());
+    bind_unit_imports(&mut ctx, imports);
+    let root_scope = ctx
+        .env
+        .enter_scope(ScopeKind::Unit, input.unit, Span::synthetic());
+    collect_top_decls(&mut ctx, input.top_decls, &mut exports);
     ctx.resolve_top_decls(input.top_decls);
+    ctx.env.exit_scope();
+    ctx.env.exit_scope();
     ctx.env.exit_scope();
     ctx.errors.sort_by_key(ResolveError::sort_key);
 
     UnitResolution {
         root_scope,
         exports,
-        expr_res: ctx.expr_res,
-        type_res: ctx.type_res,
-        pat_res: ctx.pat_res,
-        decl_defs: ctx.decl_defs,
+        tables: ResolutionTables {
+            expr_res: ctx.expr_res,
+            ufcs_sets: ctx.ufcs_sets,
+            type_res: ctx.type_res,
+            pat_res: ctx.pat_res,
+            decl_defs: ctx.decl_defs,
+            decl_all_defs: ctx.decl_all_defs,
+            call_arg_pun_res: ctx.call_arg_pun_res,
+            record_field_pun_res: ctx.record_field_pun_res,
+            struct_import_res: ctx.struct_import_res,
+        },
         errors: ctx.errors,
     }
 }

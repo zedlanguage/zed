@@ -53,6 +53,37 @@ fn canonical_import_cycles_reports_shortest_cycle_order_independently() {
 
     let empty_i = StringInterner::new();
     assert!(canonical_import_cycles(&UnitGraph::new(), &empty_i).is_empty());
+
+    // A3-27: Equal-length cycles `a -> b -> a` and `a -> c -> a` must always
+    // report canonical `a -> b -> a` even when `a`'s import order is reversed.
+    for c_first in [false, true] {
+        let mut ti = StringInterner::new();
+        let mut tg = UnitGraph::new();
+        let sa = ti.intern("a");
+        let sb = ti.intern("b");
+        let sc = ti.intern("c");
+        let ua = tg.add_unit(vec![sa]);
+        let ub = tg.add_unit(vec![sb]);
+        let uc = tg.add_unit(vec![sc]);
+        let mk_t = |sym, off| ImportSpec {
+            path: vec![sym],
+            target: ImportTarget::Unit { alias: None },
+            pin: None,
+            span: sp(off),
+        };
+        if c_first {
+            tg.add_import(ua, mk_t(sc, 10));
+            tg.add_import(ua, mk_t(sb, 20));
+        } else {
+            tg.add_import(ua, mk_t(sb, 10));
+            tg.add_import(ua, mk_t(sc, 20));
+        }
+        tg.add_import(ub, mk_t(sa, 30));
+        tg.add_import(uc, mk_t(sa, 40));
+        let cyc = canonical_import_cycles(&tg, &ti);
+        assert_eq!(cyc.len(), 1);
+        assert_eq!(cyc[0].format_chain(&ti), "a -> b -> a");
+    }
 }
 
 #[test]

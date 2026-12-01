@@ -97,7 +97,7 @@ fn register_top_struct(
     let vis = vis_of(local);
     match ctx.env.define_type(name, DefKind::Struct, vis, span, true) {
         Ok(struct_def) => {
-            let _ = ctx.decl_defs.insert(id.0, struct_def);
+            ctx.record_decl_def(id, struct_def);
             if local {
                 exports.add_local_type(name);
             } else {
@@ -120,7 +120,7 @@ fn register_top_type_alias(
     let vis = vis_of(local);
     match ctx.env.define_type(name, DefKind::Type, vis, span, true) {
         Ok(def_id) => {
-            let _ = ctx.decl_defs.insert(id.0, def_id);
+            ctx.record_decl_def(id, def_id);
             if local {
                 exports.add_local_type(name);
             } else {
@@ -151,7 +151,7 @@ fn register_top_value(
         .define_value(name, kind, vis, span, true, overloadable)
     {
         Ok(def_id) => {
-            let _ = ctx.decl_defs.insert(decl_id.0, def_id);
+            ctx.record_decl_def(decl_id, def_id);
             if local {
                 exports.add_local_value(name);
             } else if matches!(kind, DefKind::Method { .. }) {
@@ -187,7 +187,8 @@ fn register_struct_fields(ctx: &mut WalkCtx<'_>, owner: DefId, fields: &[StructF
     }
 }
 
-/// Pass 1b: binds whole-unit qualifiers and selective imports into the unit scope.
+/// Pass 1b (Tier 3): binds top-level unit qualifiers and selective imports into
+/// the unit's import tier (below Tier-2 unit declarations and above Tier-4 prelude).
 pub(crate) fn bind_unit_imports(ctx: &mut WalkCtx<'_>, imports: &[ImportSpec]) {
     for spec in imports {
         bind_single_import(ctx, spec);
@@ -241,7 +242,7 @@ fn bind_selective_item(ctx: &mut WalkCtx<'_>, target_id: UnitId, item: ImportIte
             let is_method = target.exports.is_exported_method(orig_def);
             if let Err(err) =
                 ctx.env
-                    .bind_existing_value(item.local_name, orig_def, item.span, overloadable)
+                    .bind_selective_value(item.local_name, orig_def, item.span, overloadable)
             {
                 ctx.errors.push(err);
             } else if is_method {
@@ -251,12 +252,7 @@ fn bind_selective_item(ctx: &mut WalkCtx<'_>, target_id: UnitId, item: ImportIte
     }
     if let PublicLookup::Found(ty_def) = ty_lookup {
         bound_any = true;
-        if let Err(err) = ctx
-            .env
-            .bind_existing_type(item.local_name, ty_def, item.span)
-        {
-            ctx.errors.push(err);
-        }
+        ctx.env.bind_selective_type(item.local_name, ty_def);
     }
 
     if bound_any {

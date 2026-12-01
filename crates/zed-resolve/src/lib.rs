@@ -28,6 +28,7 @@ mod export_hash_local;
 mod export_hash_refs;
 mod export_hash_ty;
 pub mod grants;
+mod grants_caps;
 mod grants_dp;
 mod grants_graph;
 mod grants_scan;

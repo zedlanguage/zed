@@ -4,8 +4,8 @@
 use crate::arena::{TypeArena, TypeId};
 use crate::empty::EmptyGoal;
 use crate::empty_fn::{
-    params_all_disjoint_goal, params_covered_by_union, params_disjoint_goal, params_empty_goal,
-    params_sub_goal,
+    empty_domain_ret_goal, fast_params_carrier_disjoint, params_all_disjoint_goal,
+    params_covered_by_union, params_disjoint_goal, params_empty_goal, params_sub_goal,
 };
 use crate::error::TypeRefusal;
 
@@ -104,12 +104,6 @@ pub(crate) fn step_fn_work(
             step_neg_arrow(arena, state, neg_idx, step, stack, vals)
         }
     }
-}
-
-fn fast_params_carrier_disjoint(arena: &TypeArena, a: &[TypeId], b: &[TypeId]) -> bool {
-    a.iter()
-        .zip(b.iter())
-        .any(|(&x, &y)| !arena.carriers(x).intersects(arena.carriers(y)))
 }
 
 /// Pairwise domain-conflict check across overloaded positive arrow intersections.
@@ -269,8 +263,12 @@ fn step_neg_arrow(
         }
         NegArrowStep::AwaitDomainEmpty => {
             if vals.pop().unwrap_or(false) {
-                vals.push(true);
-                return Ok(());
+                let g = empty_domain_ret_goal(
+                    &state.pos_arrows,
+                    state.has_overlap,
+                    state.neg_arrows[neg_idx].1,
+                );
+                return push_neg_step(state, neg_idx, NegArrowStep::AwaitInterRet, g, stack);
             }
             let cover = params_covered_by_union(&state.neg_arrows[neg_idx].0, &state.pos_arrows);
             push_neg_step(state, neg_idx, NegArrowStep::AwaitDomainCover, cover, stack)
@@ -351,8 +349,12 @@ fn step_find_active(
         );
     }
     if active.is_empty() {
-        vals.push(true);
-        return Ok(());
+        let g = empty_domain_ret_goal(
+            &state.pos_arrows,
+            state.has_overlap,
+            state.neg_arrows[neg_idx].1,
+        );
+        return push_neg_step(state, neg_idx, NegArrowStep::AwaitInterRet, g, stack);
     }
     let sub_ret = EmptyGoal::Subtype(state.pos_arrows[active[0]].1, state.neg_arrows[neg_idx].1);
     push_neg_step(

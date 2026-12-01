@@ -109,7 +109,7 @@ impl SpanCongTree {
 
 pub(crate) struct NegCongIndex {
     pub(crate) by_cong: FastHashMap<Congruence, Vec<IntSpan>>,
-    unbounded_by_mod: FastHashMap<Int, FastHashSet<Int>>,
+    unbounded_by_mod: Vec<(Int, FastHashSet<Int>)>,
     pub(crate) unbounded_congs: Vec<Congruence>,
     pub(crate) bounded_tree: SpanCongTree,
 }
@@ -128,7 +128,7 @@ impl NegCongIndex {
                 entry.push(sp);
             }
         }
-        let mut unbounded_by_mod: FastHashMap<Int, FastHashSet<Int>> = FastHashMap::default();
+        let mut unbounded_map: FastHashMap<Int, FastHashSet<Int>> = FastHashMap::default();
         let mut unbounded_congs = Vec::new();
         let mut bounded_entries = Vec::new();
         for c in order {
@@ -136,7 +136,7 @@ impl NegCongIndex {
                 merge_int_spans(spans);
                 if spans.len() == 1 && spans[0].lo == Bound::NegInf && spans[0].hi == Bound::PosInf
                 {
-                    unbounded_by_mod
+                    unbounded_map
                         .entry(c.modulus.clone())
                         .or_default()
                         .insert(c.residue.clone());
@@ -151,6 +151,16 @@ impl NegCongIndex {
                 }
             }
         }
+        let mut unbounded_by_mod: Vec<(Int, FastHashSet<Int>)> =
+            unbounded_map.into_iter().collect();
+        unbounded_by_mod.sort_by(|a, b| {
+            let lhs = b.1.len() as u128;
+            let rhs = a.1.len() as u128;
+            Int::from(lhs)
+                .mul(&a.0)
+                .cmp(&Int::from(rhs).mul(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         Self {
             by_cong,
             unbounded_by_mod,
@@ -169,6 +179,48 @@ impl NegCongIndex {
             }
         }
         self.bounded_tree.any_contains(x)
+    }
+
+    /// Checks whether every sorted, deduplicated integer in `uncovered` is
+    /// covered by `self`, switching to residue-driven `O(1)` lookup per
+    /// congruence whenever `residues.len() * (1 + span_width / m) <= |rem|`.
+    pub(crate) fn covers_all_sorted(&self, uncovered: &[&Int]) -> bool {
+        if uncovered.is_empty() {
+            return true;
+        }
+        if self.unbounded_by_mod.is_empty() {
+            return uncovered.iter().all(|x| self.bounded_tree.any_contains(x));
+        }
+        let x_min = uncovered[0];
+        let x_max = uncovered[uncovered.len() - 1];
+        let span_width = x_max.sub(x_min);
+        let mut rem: FastHashSet<&Int> = uncovered.iter().copied().collect();
+        for (m, residues) in &self.unbounded_by_mod {
+            if rem.is_empty() {
+                return true;
+            }
+            let steps_per_res = floor_div(&span_width, m)
+                .unwrap_or_default()
+                .add(&Int::one());
+            let res_work = steps_per_res.mul(&Int::from(residues.len() as u64));
+            if res_work <= Int::from(rem.len() as u64) {
+                for r in residues {
+                    let offset = r.sub(x_min).rem_positive(m).unwrap_or_default();
+                    let mut cand = x_min.add(&offset);
+                    while cand <= *x_max {
+                        rem.remove(&cand);
+                        cand = cand.add(m);
+                    }
+                }
+            } else {
+                rem.retain(|x| {
+                    !x.rem_positive(m)
+                        .ok()
+                        .is_some_and(|r| residues.contains(&r))
+                });
+            }
+        }
+        rem.into_iter().all(|x| self.bounded_tree.any_contains(x))
     }
 }
 
