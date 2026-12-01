@@ -88,6 +88,16 @@ mod remap_codec;
 mod remap_emit;
 mod remap_hash;
 mod remap_text;
+/// Static thread-escape and share-point analysis for RC specialization (§2.5, `R3-04`).
+pub mod share;
+mod share_analyze;
+mod share_error;
+mod share_graph;
+mod share_lift;
+mod share_prim;
+mod share_promote;
+mod share_verify;
+mod share_verify_nodes;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
@@ -140,5 +150,9 @@ pub use remap::{
     EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, RemapMoveKind,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirClassesMode, ZirEdgeInvertibility,
     ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
+};
+pub use share::{
+    FuncShareSummary, PromoteKind, PromoteSite, RcKind, ShareError, ShareMode, SharePlan,
+    ShareRoots, ShareStats, analyze_share, verify_share_plan,
 };
 pub use validate::validate_module;

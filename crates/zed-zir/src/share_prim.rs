@@ -1,0 +1,168 @@
+//! Exhaustive type-aware [`PrimOp`] aliasing and failure-atom forwarding predicates
+//! shared by [`crate::share_analyze`] and [`crate::share_verify_nodes`].
+
+use crate::facts::ZirType;
+use crate::ir::{PrimOp, ValueId, ZirModule};
+
+/// Exhaustive classification of whether operand `slot` of `op` statically aliases
+/// with or stores values into/out of `op`'s output (zero wildcard fallback so new
+/// [`PrimOp`] variants force explicit share classification).
+#[inline]
+#[must_use]
+pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
+    match op {
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mul
+        | PrimOp::Div
+        | PrimOp::Mod
+        | PrimOp::Neg
+        | PrimOp::Abs
+        | PrimOp::Pow
+        | PrimOp::Eq
+        | PrimOp::Ne
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::And
+        | PrimOp::Or
+        | PrimOp::Not
+        | PrimOp::Xor
+        | PrimOp::BitAnd
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::BitNot
+        | PrimOp::Shl
+        | PrimOp::Shr
+        | PrimOp::ArrayLen
+        | PrimOp::MapLen
+        | PrimOp::MapContains
+        | PrimOp::SetLen
+        | PrimOp::SetContains
+        | PrimOp::BytesMake
+        | PrimOp::BytesLen
+        | PrimOp::BytesGet
+        | PrimOp::RangeMake { .. }
+        | PrimOp::RangeMakeOpen
+        | PrimOp::RangeLen
+        | PrimOp::RangeGet
+        | PrimOp::RangeContains
+        | PrimOp::RangeSlice
+        | PrimOp::AtomTag
+        | PrimOp::AtomIs(_)
+        | PrimOp::IsAnyAtom => false,
+        PrimOp::TupleMake
+        | PrimOp::TupleGet(_)
+        | PrimOp::ArrayMake
+        | PrimOp::ArrayPush
+        | PrimOp::ArrayPop
+        | PrimOp::ArrayConcat
+        | PrimOp::RecordMake
+        | PrimOp::RecordGet(_)
+        | PrimOp::RecordWith(_)
+        | PrimOp::MapMake
+        | PrimOp::MapSet
+        | PrimOp::MapKeys
+        | PrimOp::MapValues
+        | PrimOp::MapInverse
+        | PrimOp::MapImage
+        | PrimOp::SetMake
+        | PrimOp::SetInsert
+        | PrimOp::SetUnion
+        | PrimOp::SetInter
+        | PrimOp::AtomWrap(_)
+        | PrimOp::AtomPayload
+        | PrimOp::BytesConcat
+        | PrimOp::Reindex
+        | PrimOp::Group
+        | PrimOp::Discard
+        | PrimOp::Classes => true,
+        PrimOp::ArraySet => slot == 0 || slot == 2,
+        PrimOp::ArrayGet
+        | PrimOp::ArraySlice
+        | PrimOp::MapGet
+        | PrimOp::MapRemove
+        | PrimOp::SetRemove
+        | PrimOp::SetDiff
+        | PrimOp::BytesSlice => slot == 0,
+    }
+}
+
+/// Iteratively checks whether `val`'s static [`ZirType`] (flattening any nested
+/// [`ZirType::Union`] arms without native recursion) matches `pred`.
+fn value_type_any(module: &ZirModule, val: ValueId, pred: fn(&ZirType) -> bool) -> bool {
+    let mut stack: Vec<&ZirType> = module.edge_fact(val).map(|f| &f.ty).into_iter().collect();
+    while let Some(cur) = stack.pop() {
+        if let ZirType::Union(arms) = cur {
+            stack.extend(arms.iter());
+        } else if pred(cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `val` may hold a heap-allocated `Str` (`Str`, `Unknown`, or union).
+#[inline]
+pub(crate) fn value_may_be_str(module: &ZirModule, val: ValueId) -> bool {
+    value_type_any(module, val, |ty| {
+        matches!(ty, ZirType::Str | ZirType::Unknown)
+    })
+}
+
+/// Returns `true` when `val` may hold a persistent `Set` (`Set(_)`, `Unknown`, or union).
+#[inline]
+pub(crate) fn value_may_be_set(module: &ZirModule, val: ValueId) -> bool {
+    value_type_any(module, val, |ty| {
+        matches!(ty, ZirType::Set(_) | ZirType::Unknown)
+    })
+}
+
+/// Returns `true` when `val` may hold a payload-bearing failure atom (`Atom(None)`,
+/// `Unknown`, or a union containing either).
+#[inline]
+pub(crate) fn value_may_hold_payload_atom(module: &ZirModule, val: ValueId) -> bool {
+    value_type_any(module, val, |ty| {
+        matches!(ty, ZirType::Atom(None) | ZirType::Unknown)
+    })
+}
+
+/// Type-aware aliasing check for operand `slot` of `op` with output `out`.
+///
+/// Accounts for:
+/// 1. Static container/projection/wrap aliasing (`prim_aliases_slot`),
+/// 2. `PrimOp::Add` rope concatenation (`RopeConcat(a, b)`) on `Str`/`Unknown`,
+/// 3. `PrimOp::MapGet` on `Set` returning the `key` (slot 1) directly,
+/// 4. Failure-atom forwarding on every fallible `PrimOp` except the 5 predicates
+///    (`Eq`, `Ne`, `AtomTag`, `AtomIs`, `IsAnyAtom`).
+pub(crate) fn prim_slot_aliases(
+    module: &ZirModule,
+    op: PrimOp,
+    inputs: &[ValueId],
+    out: ValueId,
+    slot: usize,
+) -> bool {
+    if prim_aliases_slot(op, slot) {
+        return true;
+    }
+    let Some(&inp) = inputs.get(slot) else {
+        return false;
+    };
+    if matches!(op, PrimOp::Add) && (value_may_be_str(module, inp) || value_may_be_str(module, out))
+    {
+        return true;
+    }
+    if matches!(op, PrimOp::MapGet)
+        && slot == 1
+        && inputs
+            .first()
+            .is_some_and(|&base| value_may_be_set(module, base))
+    {
+        return true;
+    }
+    !matches!(
+        op,
+        PrimOp::Eq | PrimOp::Ne | PrimOp::AtomTag | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom
+    ) && value_may_hold_payload_atom(module, inp)
+}
