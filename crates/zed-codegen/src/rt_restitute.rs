@@ -1,0 +1,313 @@
+//! C-ABI runtime shims for §2.4.1 outcome-conditioned restitution (`ArraySet`,
+//! `ArrayPop`) and §2.4.2 residual-shell field takes/refills (`Record` and `Tuple`).
+//!
+//! Zero compiler or kernel dependencies so this module compiles directly into
+//! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
+
+use zed_rt::{ObjTag, RtContext, Word, builtin_atom};
+
+use crate::abi_map::AtomTable;
+use crate::rt_arith::word_to_int;
+use crate::rt_coll::{ensure_pvec_owned, or_rt_err, propagate_borrowed_atoms, rt_err_atom};
+use crate::rt_shims::{atoms_ref, ctx_mut, user_atom_id_of};
+
+fn seq_len_checked(c: &RtContext, arr: Word) -> Option<u64> {
+    let hdr = c.heap.header(arr).ok()?;
+    match hdr.tag {
+        ObjTag::PVecRoot => c.heap.pvec_len(arr).ok(),
+        ObjTag::Array => c
+            .heap
+            .array_items(arr)
+            .ok()
+            .and_then(|s| u64::try_from(s.len()).ok()),
+        _ => None,
+    }
+}
+
+/// Restituting persistent vector update `(restitute_mask, arr, idx, val) -> arr | #outOfBounds`.
+///
+/// When returning `#outOfBounds`, leaves `arr` (bit 0) and/or `val` (bit 2)
+/// untouched without `dec_rc` when the corresponding bit of `restitute_mask` is set.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for §2.4.1 restituting PVec set"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_pvec_set_restitute(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    restitute_mask: u64,
+    at: u64,
+    ap: u64,
+    it: u64,
+    ip: u64,
+    vt: u64,
+    vp: u64,
+) -> Word {
+    let arr = Word {
+        tag: at,
+        payload: ap,
+    };
+    let idx_w = Word {
+        tag: it,
+        payload: ip,
+    };
+    let val = Word {
+        tag: vt,
+        payload: vp,
+    };
+    // SAFETY: Caller passes valid `ctx` and `atoms`.
+    let (Some(c), tbl) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[arr, idx_w]) {
+        let _ = c.heap.dec_rc(arr);
+        let _ = c.heap.dec_rc(val);
+        return merged;
+    }
+    let Some(len) = seq_len_checked(c, arr) else {
+        let _ = c.heap.dec_rc(arr);
+        let _ = c.heap.dec_rc(val);
+        return Word::atom(tbl.type_mismatch);
+    };
+    let Some(idx_int) = word_to_int(c, idx_w) else {
+        let _ = c.heap.dec_rc(arr);
+        let _ = c.heap.dec_rc(val);
+        return Word::atom(tbl.type_mismatch);
+    };
+    let valid_idx = match idx_int.to_i64().and_then(|n| u64::try_from(n).ok()) {
+        Some(i) if i < len => i,
+        _ => {
+            if (restitute_mask & 1) == 0 {
+                let _ = c.heap.dec_rc(arr);
+            }
+            if (restitute_mask & 4) == 0 {
+                let _ = c.heap.dec_rc(val);
+            }
+            return Word::atom(tbl.out_of_bounds);
+        }
+    };
+    let pv = match ensure_pvec_owned(c, arr) {
+        Ok(w) => w,
+        Err(ref err) => {
+            let _ = c.heap.dec_rc(arr);
+            let _ = c.heap.dec_rc(val);
+            return rt_err_atom(tbl, err);
+        }
+    };
+    match c.heap.pvec_set(pv, valid_idx, val) {
+        Ok(out) => {
+            let _ = c.heap.dec_rc(val);
+            out
+        }
+        Err(ref err) => {
+            let _ = c.heap.dec_rc(pv);
+            let _ = c.heap.dec_rc(val);
+            rt_err_atom(tbl, err)
+        }
+    }
+}
+
+/// Restituting persistent vector pop `(restitute_mask, arr) -> (new_arr, last) | #empty`.
+///
+/// When returning `#empty`, leaves `arr` untouched without `dec_rc` if bit 0
+/// of `restitute_mask` is set.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for §2.4.1 restituting PVec pop"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_restitute(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    restitute_mask: u64,
+    at: u64,
+    ap: u64,
+) -> Word {
+    let arr = Word {
+        tag: at,
+        payload: ap,
+    };
+    // SAFETY: Caller passes valid `ctx` and `atoms`.
+    let (Some(c), tbl) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, arr).is_some() {
+        return arr;
+    }
+    let Some(len) = seq_len_checked(c, arr) else {
+        let _ = c.heap.dec_rc(arr);
+        return Word::atom(tbl.type_mismatch);
+    };
+    if len == 0 {
+        if (restitute_mask & 1) == 0 {
+            let _ = c.heap.dec_rc(arr);
+        }
+        return Word::atom(tbl.empty);
+    }
+    let pv = match ensure_pvec_owned(c, arr) {
+        Ok(w) => w,
+        Err(ref err) => {
+            let _ = c.heap.dec_rc(arr);
+            return rt_err_atom(tbl, err);
+        }
+    };
+    match c.heap.pvec_pop(pv) {
+        Ok((new_vec, popped)) => {
+            let res = c.heap.alloc_tuple(&[new_vec, popped]);
+            let _ = c.heap.dec_rc(new_vec);
+            let _ = c.heap.dec_rc(popped);
+            or_rt_err(tbl, res)
+        }
+        Err(ref err) => {
+            let _ = c.heap.dec_rc(pv);
+            rt_err_atom(tbl, err)
+        }
+    }
+}
+
+/// Moves record field `field_id` out of dying record `rec` at `rc == 1` (writing
+/// `Word::unit()` into the taken slot with zero allocations), falling back to
+/// `inc_rc` when dynamically shared (`rc >= 2`) (§2.4.2 `DismantleTake`).
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for §2.4.2 record field DismantleTake"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_record_take_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    r_tag: u64,
+    r_payload: u64,
+    field_id: u32,
+) -> Word {
+    let rec = Word {
+        tag: r_tag,
+        payload: r_payload,
+    };
+    // SAFETY: Caller passes valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, rec).is_some() {
+        let _ = c.heap.inc_rc(rec);
+        return rec;
+    }
+    let Ok(val) = c.heap.record_get(rec, field_id) else {
+        return Word::atom(at.type_mismatch);
+    };
+    if c.heap.is_unique(rec) {
+        if !val.is_scalar() {
+            let _ = c.heap.inc_rc(val);
+            let _ = c.heap.record_with_or_reuse(rec, field_id, Word::unit());
+        }
+        val
+    } else {
+        let _ = c.heap.inc_rc(val);
+        val
+    }
+}
+
+/// Moves tuple element `idx` out of dying tuple `tup` at `rc == 1` (writing
+/// `Word::unit()` into the taken slot with zero allocations), falling back to
+/// `inc_rc` when dynamically shared (`rc >= 2`) (§2.4.2 `DismantleTake`).
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for §2.4.2 tuple field DismantleTake"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_tuple_take_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    t_tag: u64,
+    t_payload: u64,
+    idx: usize,
+) -> Word {
+    let tup = Word {
+        tag: t_tag,
+        payload: t_payload,
+    };
+    // SAFETY: Caller passes valid `ctx` and `atoms`.
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if user_atom_id_of(c, tup).is_some() {
+        let _ = c.heap.inc_rc(tup);
+        return tup;
+    }
+    let Ok(val) = c.heap.tuple_get(tup, idx) else {
+        return Word::atom(at.out_of_bounds);
+    };
+    if c.heap.is_unique(tup) {
+        if !val.is_scalar() {
+            let _ = c.heap.inc_rc(val);
+            let _ = c.heap.tuple_set_or_reuse(tup, idx, Word::unit());
+        }
+        val
+    } else {
+        let _ = c.heap.inc_rc(val);
+        val
+    }
+}
+
+/// Restores restituted field `val` into vacant slot `field_id` of residual record
+/// shell `rec` in-place when `rc == 1`, or drops the extra reference when shared
+/// (`rc >= 2`) (§2.4.2 + §2.4.1 `ShellRefill`).
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for §2.4.2+§2.4.1 record ShellRefill"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_record_refill_owned(
+    ctx: *mut RtContext,
+    r_tag: u64,
+    r_payload: u64,
+    field_id: u32,
+    v_tag: u64,
+    v_payload: u64,
+) {
+    let rec = Word {
+        tag: r_tag,
+        payload: r_payload,
+    };
+    let val = Word {
+        tag: v_tag,
+        payload: v_payload,
+    };
+    // SAFETY: Caller passes valid `ctx`.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return;
+    };
+    if c.heap.is_unique(rec) {
+        let _ = c.heap.record_with_or_reuse(rec, field_id, val);
+    }
+    let _ = c.heap.dec_rc(val);
+}
+
+/// Restores restituted element `val` into vacant slot `idx` of residual tuple
+/// shell `tup` in-place when `rc == 1`, or drops the extra reference when shared
+/// (`rc >= 2`) (§2.4.2 + §2.4.1 `ShellRefill`).
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for §2.4.2+§2.4.1 tuple ShellRefill"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_tuple_refill_owned(
+    ctx: *mut RtContext,
+    t_tag: u64,
+    t_payload: u64,
+    idx: usize,
+    v_tag: u64,
+    v_payload: u64,
+) {
+    let tup = Word {
+        tag: t_tag,
+        payload: t_payload,
+    };
+    let val = Word {
+        tag: v_tag,
+        payload: v_payload,
+    };
+    // SAFETY: Caller passes valid `ctx`.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return;
+    };
+    if c.heap.is_unique(tup) {
+        let _ = c.heap.tuple_set_or_reuse(tup, idx, val);
+    }
+    let _ = c.heap.dec_rc(val);
+}

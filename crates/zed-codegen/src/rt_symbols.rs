@@ -9,7 +9,7 @@ use zed_rt::abi;
 use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
-use crate::{rt_arith, rt_atoms, rt_shims};
+use crate::{rt_arith, rt_atoms, rt_restitute, rt_shims};
 
 /// Declared Cranelift `FuncId` handles for `zed_rt_*` and `zed_jit_*` runtime calls.
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +96,18 @@ pub struct RtSymbols {
     pub record_get: ClifFuncId,
     /// `zed_jit_record_with_owned(ctx, atoms, base, field_id, val) -> Word`
     pub record_with: ClifFuncId,
+    /// `zed_jit_record_take_owned(ctx, atoms, rec, field_id) -> Word` (§2.4.2)
+    pub record_take: ClifFuncId,
+    /// `zed_jit_tuple_take_owned(ctx, atoms, tup, idx) -> Word` (§2.4.2)
+    pub tuple_take: ClifFuncId,
+    /// `zed_jit_record_refill_owned(ctx, rec, field_id, val)` (§2.4.2 + §2.4.1)
+    pub record_refill: ClifFuncId,
+    /// `zed_jit_tuple_refill_owned(ctx, tup, idx, val)` (§2.4.2 + §2.4.1)
+    pub tuple_refill: ClifFuncId,
+    /// `zed_jit_pvec_set_restitute(ctx, atoms, mask, arr, idx, val) -> Word` (§2.4.1)
+    pub pvec_set_restitute: ClifFuncId,
+    /// `zed_jit_pvec_pop_restitute(ctx, atoms, mask, arr) -> Word` (§2.4.1)
+    pub pvec_pop_restitute: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
 }
@@ -192,12 +204,39 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[I64, I64, I64, I64, I32, I64, I64],
         WORD,
     ),
+    (
+        "zed_jit_record_take_owned",
+        &[I64, I64, I64, I64, I32],
+        WORD,
+    ),
+    ("zed_jit_tuple_take_owned", &[I64, I64, I64, I64, I64], WORD),
+    (
+        "zed_jit_record_refill_owned",
+        &[I64, I64, I64, I32, I64, I64],
+        &[],
+    ),
+    (
+        "zed_jit_tuple_refill_owned",
+        &[I64, I64, I64, I64, I64, I64],
+        &[],
+    ),
+    (
+        "zed_jit_pvec_set_restitute",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        WORD,
+    ),
+    (
+        "zed_jit_pvec_pop_restitute",
+        &[I64, I64, I64, I64, I64],
+        WORD,
+    ),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
 pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_core_rt_symbols(builder);
     register_jit_coll_symbols(builder);
+    register_jit_restitute_symbols(builder);
     register_jit_atom_arith_symbols(builder);
     register_coll_rt_symbols(builder);
 }
@@ -310,6 +349,38 @@ fn register_jit_coll_symbols(builder: &mut JITBuilder) {
     }
 }
 
+fn register_jit_restitute_symbols(builder: &mut JITBuilder) {
+    let entries: &[(&str, *const u8)] = &[
+        (
+            "zed_jit_record_take_owned",
+            rt_restitute::zed_jit_record_take_owned as *const u8,
+        ),
+        (
+            "zed_jit_tuple_take_owned",
+            rt_restitute::zed_jit_tuple_take_owned as *const u8,
+        ),
+        (
+            "zed_jit_record_refill_owned",
+            rt_restitute::zed_jit_record_refill_owned as *const u8,
+        ),
+        (
+            "zed_jit_tuple_refill_owned",
+            rt_restitute::zed_jit_tuple_refill_owned as *const u8,
+        ),
+        (
+            "zed_jit_pvec_set_restitute",
+            rt_restitute::zed_jit_pvec_set_restitute as *const u8,
+        ),
+        (
+            "zed_jit_pvec_pop_restitute",
+            rt_restitute::zed_jit_pvec_pop_restitute as *const u8,
+        ),
+    ];
+    for &(name, ptr) in entries {
+        builder.symbol(name, ptr);
+    }
+}
+
 fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
     let entries: &[(&str, *const u8)] = &[
         ("zed_jit_atom_is", rt_atoms::zed_jit_atom_is as *const u8),
@@ -412,6 +483,12 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         record_make_reuse: ids[38],
         record_get: ids[39],
         record_with: ids[40],
+        record_take: ids[41],
+        tuple_take: ids[42],
+        record_refill: ids[43],
+        tuple_refill: ids[44],
+        pvec_set_restitute: ids[45],
+        pvec_pop_restitute: ids[46],
         coll: declare_coll_rt_symbols(module)?,
     })
 }

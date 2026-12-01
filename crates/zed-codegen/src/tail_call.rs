@@ -322,8 +322,10 @@ fn find_last_live_node(rplan: &RegionRcPlan, opt: &ModuleOptPlan) -> Option<Node
 }
 
 fn ops_are_pure_non_output_drops(ops: &[RcOp], outputs: &[ValueId]) -> bool {
-    ops.iter()
-        .all(|&op| matches!(op, RcOp::Drop(v) if !outputs.contains(&v)))
+    ops.iter().all(|&op| match op {
+        RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } => !outputs.contains(&v),
+        _ => false,
+    })
 }
 
 pub(crate) fn value_needs_rc(zir: &ZirModule, vid: ValueId) -> bool {

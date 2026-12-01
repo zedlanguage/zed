@@ -404,15 +404,16 @@ fn handles_out_of_order_region_nodes_and_direct_outer_capture() -> TestRes {
         plan.region(r_topo).map(|r| &r.node_order[..]),
         Some(&[n_s, n_t][..])
     );
+    // Wave 7c moves dying outer-captured `s_local` owned into the Gamma node,
+    // eliminating the `Dup(s_local)` on `br0`'s hot path and keeping `s_local` Unique.
+    assert_eq!(plan.moved_outer_values(n_gam), &[s_local]);
+    assert_eq!(plan.region(br0).map(|r| &r.exit_ops[..]), Some(&[][..]));
     assert_eq!(
-        plan.region(br0).map(|r| &r.exit_ops[..]),
-        Some(&[RcOp::Dup(s_local)][..])
-    );
-    assert_eq!(
-        plan.node(n_gam).map(|n| &n.post[..]),
+        plan.region(br1).map(|r| &r.entry_ops[..]),
         Some(&[RcOp::Drop(s_local)][..])
     );
-    assert_eq!(plan.alias(s_local), AliasClass::Shared);
+    assert_eq!(plan.node(n_gam).map(|n| &n.post[..]), Some(&[][..]));
+    assert_eq!(plan.alias(s_local), AliasClass::Unique);
     Ok(())
 }
 

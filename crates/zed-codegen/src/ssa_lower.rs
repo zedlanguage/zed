@@ -2,7 +2,7 @@
 
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataId, Linkage, Module};
+use cranelift_module::{DataId, FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
@@ -25,6 +25,7 @@ use crate::ssa_entry::{
     define_entry_wrapper, emit_rc_ops, func_specialized_sig, intern_blob_in_func,
 };
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
+use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 
 /// Output handles returned by [`lower_module`] and [`lower_module_aot`].
@@ -60,6 +61,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub atoms_data: Option<DataId>,
     /// Declared top-level ZIR functions.
     pub funcs: DenseMap<FuncId, FuncMeta>,
+    /// Optional companion `zed_fn_{fid}_rest` handles for §2.4.1 restituting callees.
+    pub rest_funcs: FastHashMap<FuncId, ClifFuncId>,
     /// Declared closure trampolines indexed by `NodeKind::Lambda` [`NodeId`].
     pub lambdas: FastHashMap<NodeId, LambdaMeta>,
     /// Pinned constant byte buffers (JIT mode).
@@ -92,6 +95,8 @@ pub struct FuncLowerCtx<'a, 'b, M: Module> {
     pub val_map: DenseMap<ValueId, SsaVal>,
     /// Active zero-frame self-tail-call loop state for top-level functions.
     pub(crate) tail_loop: Option<TailLoopState>,
+    /// Optional runtime `restitute_mask: I64` parameter inside `zed_fn_*_rest` companions.
+    pub(crate) restitute_mask: Option<Value>,
 }
 
 impl<M: Module> FuncLowerCtx<'_, '_, M> {
@@ -153,7 +158,7 @@ pub fn lower_module<M: Module>(
         atoms_ptr,
         ..LowerOpts::default()
     };
-    Ok(lower_module_inner(zir, rc, opt, clif, rt, atoms, opts)?.0)
+    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|(m, _)| m)
 }
 
 pub(crate) fn lower_module_with_clif_dump<M: Module>(
@@ -195,7 +200,7 @@ pub fn lower_module_aot<M: Module>(
         record_debug,
         ..LowerOpts::default()
     };
-    Ok(lower_module_inner(zir, rc, opt, clif, rt, atoms, opts)?.0)
+    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|(m, _)| m)
 }
 
 fn lower_module_inner<M: Module>(
@@ -227,6 +232,7 @@ fn lower_module_inner<M: Module>(
         );
     }
 
+    let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let mut mctx = LowerModuleCtx {
         zir,
@@ -238,6 +244,7 @@ fn lower_module_inner<M: Module>(
         atoms_ptr: opts.atoms_ptr,
         atoms_data: opts.atoms_data,
         funcs,
+        rest_funcs,
         lambdas,
         blobs: ConstBlobPool::default(),
         names: opts.names,
@@ -255,6 +262,7 @@ fn lower_module_inner<M: Module>(
         define_top_function(&mut mctx, *meta, &mut fb_ctx)?;
         define_entry_wrapper(&mut mctx, *meta, &mut fb_ctx)?;
     }
+    define_restitute_funcs(&mut mctx, &func_metas, &mut fb_ctx)?;
     for lmeta in lambda_list {
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
@@ -316,7 +324,8 @@ pub(crate) fn lower_region_outcome<M: Module>(
         None
     };
 
-    emit_rc_ops(fl, &entry_ops, None);
+    emit_rc_ops(fl, rid, &entry_ops, None);
+    emit_region_refills(fl, rid);
     for &nid in &node_order {
         if tail_nid == Some(nid) {
             if matches!(
@@ -329,7 +338,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
             lower_node(fl, rid, nid)?;
         }
     }
-    emit_rc_ops(fl, &exit_ops, None);
+    emit_rc_ops(fl, rid, &exit_ops, None);
     Ok(RegionOutcome::Value(fl.vals(&region_results)))
 }
 
@@ -359,18 +368,14 @@ fn lower_node<M: Module>(
     let outputs = fl.mctx.zir.node_outputs(nid).unwrap_or(&[]).to_vec();
     let nops = fl.mctx.rc.node(nid).cloned().unwrap_or_default();
 
-    emit_rc_ops(fl, &nops.pre, opt.reuse_from);
+    emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
 
     let out_vals: Vec<SsaVal> = if let Some(alias) = opt.cse_alias {
         let src = fl.val(alias);
-        let want = outputs
-            .first()
-            .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
+        let want = first_out_repr(fl, &outputs);
         vec![convert_repr(&mut fl.builder, src, want)]
     } else if let Some(scalar) = opt.const_fold {
-        let want = outputs
-            .first()
-            .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
+        let want = first_out_repr(fl, &outputs);
         vec![emit_const_scalar(fl, scalar, want)]
     } else {
         lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
@@ -382,8 +387,14 @@ fn lower_node<M: Module>(
         fl.set_val(ovid, conv);
     }
 
-    emit_rc_ops(fl, &nops.post, None);
+    emit_rc_ops(fl, rid, &nops.post, None);
     Ok(())
+}
+
+fn first_out_repr<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, outputs: &[ValueId]) -> ValRepr {
+    outputs
+        .first()
+        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v))
 }
 
 fn lower_node_kind<M: Module>(
@@ -395,26 +406,26 @@ fn lower_node_kind<M: Module>(
     outputs: &[ValueId],
     opt: NodeOptInfo,
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    let first_repr = outputs
-        .first()
-        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
+    let first_repr = first_out_repr(fl, outputs);
     match kind {
-        NodeKind::Const(cid) => Ok(vec![emit_const(fl, cid, first_repr)?]),
-        NodeKind::Prim(op) => Ok(vec![emit_prim(fl, op, inputs, first_repr, opt)]),
-        NodeKind::Lambda { .. } => Ok(vec![emit_lambda_alloc(fl, nid, inputs, opt.reuse_from)?]),
+        NodeKind::Const(cid) => emit_const(fl, cid, first_repr).map(|v| vec![v]),
+        NodeKind::Prim(op) => Ok(vec![emit_prim(fl, nid, op, inputs, first_repr, opt)]),
+        NodeKind::Lambda { .. } => {
+            emit_lambda_alloc(fl, nid, inputs, opt.reuse_from).map(|v| vec![v])
+        }
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
-        } => emit_direct_apply(fl, fid, inputs, outputs),
+        } => emit_direct_apply(fl, nid, fid, inputs, outputs),
         NodeKind::Apply {
             target: ApplyTarget::Indirect,
-        } => Ok(vec![emit_indirect_apply(fl, inputs, first_repr)?]),
+        } => emit_indirect_apply(fl, inputs, first_repr).map(|v| vec![v]),
         NodeKind::Gamma { branches } => emit_gamma(fl, branches, inputs, outputs, opt),
         NodeKind::Theta { body } => emit_theta(fl, body, inputs, outputs),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
-        } => emit_else_handle(fl, body, arms, default_arm, inputs, outputs),
+        } => emit_else_handle(fl, rid, body, arms, default_arm, inputs, outputs),
         NodeKind::PortCall { port, op } => Ok(emit_port_call(fl, port, op, inputs, outputs)),
         NodeKind::LoadParam { index } => {
             let pvid = fl

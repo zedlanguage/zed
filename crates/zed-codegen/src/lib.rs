@@ -27,6 +27,9 @@ mod rt_coll_tests;
 mod rt_oom_tests;
 #[cfg(test)]
 mod rt_record_tests;
+pub mod rt_restitute;
+#[cfg(test)]
+mod rt_restitute_tests;
 pub mod rt_shims;
 pub mod rt_symbols;
 #[cfg(test)]
@@ -36,6 +39,8 @@ pub mod ssa_ctrl;
 mod ssa_entry;
 pub mod ssa_lower;
 pub mod ssa_prim;
+mod ssa_restitute;
+mod ssa_restitute_ops;
 pub mod tail_call;
 mod tail_lower;
 

@@ -264,6 +264,7 @@ pub fn define_lambda_function<M: Module>(
             ctx_val,
             val_map,
             tail_loop: None,
+            restitute_mask: None,
         };
         finish_lambda_body(fl, meta.body, needs_stack_guard, target_cfg)?;
     }

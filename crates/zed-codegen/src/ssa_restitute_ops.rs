@@ -1,0 +1,237 @@
+//! Runtime-shim calls, residual-shell refills, unhandled `ElseHandle` cleanup,
+//! and partial-tag extra callee cleanup drops for §2.4.1 & §2.4.2 lowering.
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_module::{FuncId as ClifFuncId, Module};
+use zed_intern::SymId;
+use zed_zir::{NodeId, RcOp, RegionId, ValueId, ValueOrigin};
+
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
+use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_restitute::{
+    compute_call_restitute_mask, emit_guarded_unhandled_drop, emit_unconditional_dec_rc,
+};
+
+/// Emits §2.4.2 + §2.4.1 residual-shell refills scheduled at `rid`'s entry.
+pub(crate) fn emit_region_refills<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, rid: RegionId) {
+    let refills = fl.mctx.rc.region_refills(rid).to_vec();
+    for rf in refills {
+        let agg_val = fl.val(rf.agg);
+        let field_val = fl.val(rf.value);
+        let (at, ap) = box_to_word(&mut fl.builder, agg_val);
+        let (vt, vp) = box_to_word(&mut fl.builder, field_val);
+        if let Some(sym) = rf.field_name {
+            let fid = fl.builder.ins().iconst(types::I32, i64::from(sym.0));
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.record_refill, fl.builder.func);
+            fl.builder
+                .ins()
+                .call(callee, &[fl.ctx_val, at, ap, fid, vt, vp]);
+        } else {
+            let idx = fl
+                .builder
+                .ins()
+                .iconst(types::I64, i64::from(rf.field_index));
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.tuple_refill, fl.builder.func);
+            fl.builder
+                .ins()
+                .call(callee, &[fl.ctx_val, at, ap, idx, vt, vp]);
+        }
+    }
+}
+
+/// Drops any restituted caller argument whose failure tag was NOT handled by an
+/// explicit `ElseHandle` arm (when `default_arm` is `None`), guarded by the
+/// tag-specific `guarded_unhandled_drops` table inside `zed_fn_*_rest` companions.
+pub(crate) fn emit_else_unhandled_drops<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    parent_rid: RegionId,
+    body: RegionId,
+    atom_id_val: Value,
+) {
+    let call_nid = fl
+        .mctx
+        .zir
+        .regions
+        .get(body)
+        .filter(|r| r.results.len() == 1)
+        .and_then(|r| fl.mctx.zir.values.get(r.results[0]))
+        .filter(|d| d.region == body)
+        .and_then(|d| match d.origin {
+            ValueOrigin::NodeOutput { node, index: 0 } => Some(node),
+            _ => None,
+        });
+    let Some(unhandled) = call_nid
+        .and_then(|cn| fl.mctx.rc.restituted_call(cn))
+        .map(|s| s.unhandled_drops.clone())
+        .filter(|u| !u.is_empty())
+    else {
+        return;
+    };
+    for (vid, tag) in unhandled {
+        let tid = fl.builder.ins().iconst(types::I64, i64::from(tag.0));
+        let hit = fl.builder.ins().icmp(IntCC::Equal, atom_id_val, tid);
+        let drop_blk = fl.builder.create_block();
+        let cont_blk = fl.builder.create_block();
+        fl.builder.ins().brif(hit, drop_blk, &[], cont_blk, &[]);
+        fl.builder.switch_to_block(drop_blk);
+        fl.builder.seal_block(drop_blk);
+        emit_guarded_unhandled_drop(fl, parent_rid, vid, tag);
+        fl.builder.ins().jump(cont_blk, &[]);
+        fl.builder.switch_to_block(cont_blk);
+        fl.builder.seal_block(cont_blk);
+    }
+}
+
+/// Emits post-call guarded cleanup drops inside `zed_fn_*_rest` when a direct
+/// callee leaves an argument untouched on an extra failure atom NOT included in
+/// the caller's own untouched-tag set (`O(log M + k)` lookup).
+pub(crate) fn emit_extra_callee_tag_drops<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    inputs: &[ValueId],
+    out: &[SsaVal],
+) {
+    let Some(mask_val) = fl.restitute_mask else {
+        return;
+    };
+    let Some(&ret_val) = out.first() else {
+        return;
+    };
+    let extras: Vec<(u32, SymId, u32)> = fl
+        .mctx
+        .rc
+        .callee_restitute()
+        .extra_callee_tag_drops
+        .range((nid, 0, SymId(0))..=(nid, u32::MAX, SymId(u32::MAX)))
+        .filter(|&(_, &p_idx)| p_idx < 64)
+        .map(|(&(_, slot, tag), &p_idx)| (slot, tag, p_idx))
+        .collect();
+    if extras.is_empty() {
+        return;
+    }
+
+    let (rt, rp) = box_to_word(&mut fl.builder, ret_val);
+    let check_fn = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
+    let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, rt, rp]);
+    let atom_id_val = fl.builder.inst_results(id_call)[0];
+    let neg1 = fl.builder.ins().iconst(types::I64, -1);
+    let is_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id_val, neg1);
+    let check_blk = fl.builder.create_block();
+    let done_blk = fl.builder.create_block();
+    fl.builder
+        .ins()
+        .brif(is_atom, check_blk, &[], done_blk, &[]);
+    fl.builder.switch_to_block(check_blk);
+    fl.builder.seal_block(check_blk);
+
+    let zero = fl.builder.ins().iconst(types::I64, 0);
+    for (slot, extra_tag, p_idx) in extras {
+        let Some(&vid) = inputs.get(slot as usize) else {
+            continue;
+        };
+        let tid = fl.builder.ins().iconst(types::I64, i64::from(extra_tag.0));
+        let tag_eq = fl.builder.ins().icmp(IntCC::Equal, atom_id_val, tid);
+        let bit = fl.builder.ins().iconst(types::I64, 1i64 << p_idx);
+        let masked = fl.builder.ins().band(mask_val, bit);
+        let bit_set = fl.builder.ins().icmp(IntCC::NotEqual, masked, zero);
+        let should_drop = fl.builder.ins().band(tag_eq, bit_set);
+        let drop_blk = fl.builder.create_block();
+        let next_blk = fl.builder.create_block();
+        fl.builder
+            .ins()
+            .brif(should_drop, drop_blk, &[], next_blk, &[]);
+        fl.builder.switch_to_block(drop_blk);
+        fl.builder.seal_block(drop_blk);
+        emit_unconditional_dec_rc(fl, vid);
+        fl.builder.ins().jump(next_blk, &[]);
+        fl.builder.switch_to_block(next_blk);
+        fl.builder.seal_block(next_blk);
+    }
+    fl.builder.ins().jump(done_blk, &[]);
+    fl.builder.switch_to_block(done_blk);
+    fl.builder.seal_block(done_blk);
+}
+
+/// Returns `true` when projection node `nid` executes an [`RcOp::DismantleTake`].
+#[must_use]
+pub(crate) fn has_dismantle_take<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, nid: NodeId) -> bool {
+    fl.mctx.rc.node(nid).is_some_and(|n| {
+        n.pre
+            .iter()
+            .any(|op| matches!(op, RcOp::DismantleTake { .. }))
+    })
+}
+
+/// Emits `zed_jit_pvec_pop_restitute` when `nid` carries a restitution plan.
+pub(crate) fn try_emit_pvec_pop_restitute<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> Option<SsaVal> {
+    let mask = compute_call_restitute_mask(fl, nid)?;
+    let (at, ap) = box_rest_arg(fl, inputs, 0);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let sym = fl.mctx.rt.pvec_pop_restitute;
+    Some(call_rest_unbox(
+        fl,
+        sym,
+        &[fl.ctx_val, atoms_ptr, mask, at, ap],
+        out_repr,
+    ))
+}
+
+/// Emits `zed_jit_pvec_set_restitute` when `nid` carries a restitution plan.
+pub(crate) fn try_emit_pvec_set_restitute<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> Option<SsaVal> {
+    let mask = compute_call_restitute_mask(fl, nid)?;
+    let (at, ap) = box_rest_arg(fl, inputs, 0);
+    let (bt, bp) = box_rest_arg(fl, inputs, 1);
+    let (ct, cp) = box_rest_arg(fl, inputs, 2);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let sym = fl.mctx.rt.pvec_set_restitute;
+    Some(call_rest_unbox(
+        fl,
+        sym,
+        &[fl.ctx_val, atoms_ptr, mask, at, ap, bt, bp, ct, cp],
+        out_repr,
+    ))
+}
+
+fn box_rest_arg<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    idx: usize,
+) -> (Value, Value) {
+    let v = inputs.get(idx).map_or(SsaVal::Unit, |&vid| fl.val(vid));
+    box_to_word(&mut fl.builder, v)
+}
+
+fn call_rest_unbox<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    args: &[Value],
+    out_repr: ValRepr,
+) -> SsaVal {
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    let call = fl.builder.ins().call(callee, args);
+    let (rt, rp) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+}

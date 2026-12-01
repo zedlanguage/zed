@@ -5,12 +5,13 @@
 use cranelift_codegen::ir::{InstBuilder, Type, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
-use zed_zir::{PrimOp, ValueId};
+use zed_zir::{NodeId, PrimOp, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_restitute::{try_emit_pvec_pop_restitute, try_emit_pvec_set_restitute};
 use crate::{rt_coll, rt_coll_map, rt_coll_seq};
 
 /// Declared Cranelift `FuncId` handles for `R3-01` collection runtime shims.
@@ -265,6 +266,7 @@ pub(crate) fn declare_coll_rt_symbols<M: Module>(
 /// returning `None` for non-R3-01 primitives.
 pub(crate) fn try_emit_r3_coll_prim<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
     op: PrimOp,
     inputs: &[ValueId],
     out_repr: ValRepr,
@@ -273,8 +275,10 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
     let c = fl.mctx.rt.coll;
     let out = match op {
         PrimOp::ArrayPush => emit_w2(fl, c.pvec_push, inputs, out_repr),
-        PrimOp::ArrayPop => emit_w1(fl, c.pvec_pop, inputs, out_repr),
-        PrimOp::ArraySet => emit_w3(fl, c.pvec_set, inputs, out_repr),
+        PrimOp::ArrayPop => try_emit_pvec_pop_restitute(fl, nid, inputs, out_repr)
+            .unwrap_or_else(|| emit_w1(fl, c.pvec_pop, inputs, out_repr)),
+        PrimOp::ArraySet => try_emit_pvec_set_restitute(fl, nid, inputs, out_repr)
+            .unwrap_or_else(|| emit_w3(fl, c.pvec_set, inputs, out_repr)),
         PrimOp::ArrayConcat => emit_w2(fl, c.pvec_concat, inputs, out_repr),
         PrimOp::MapMake => emit_pack(fl, c.pmap_make, inputs),
         PrimOp::MapGet => emit_w2(fl, c.pmap_get, inputs, out_repr),

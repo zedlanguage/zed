@@ -1,6 +1,6 @@
 //! Cross-region ABI, function-table, and operand ownership-mode verification.
 
-use zed_ds::{DenseMap, Id};
+use zed_ds::Id;
 
 use crate::error::ZirError;
 use crate::ir::{
@@ -10,84 +10,7 @@ use crate::prim_meta::prim_consumes_slot;
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_model::{ModuleRcPlan, RcPlanError, RegionRcPlan};
 use crate::rc_plan::OwnershipMode;
-use crate::rc_reuse::{RcOp, ReuseLayout, alloc_layout};
-
-/// Validates target-node match, uniqueness, non-aliasing, output RC tracking,
-/// and layout compatibility for [`RcOp::TryReuse`] (caller decrements `owned[from]`).
-pub(crate) fn validate_reuse_op(
-    module: &ZirModule,
-    rid: RegionId,
-    current_node: Option<NodeId>,
-    from: ValueId,
-    target_node: NodeId,
-    saw_reuse: bool,
-    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
-) -> Result<(), RcPlanError> {
-    if current_node != Some(target_node) {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "TryReuse must appear in pre_ops of its target_node",
-        });
-    }
-    if saw_reuse {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "multiple TryReuse ops targeting the same allocation node",
-        });
-    }
-    if module
-        .node_inputs(target_node)
-        .is_some_and(|ins| ins.contains(&from))
-    {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "cannot reuse a value that is also an input of target_node",
-        });
-    }
-    let Some(target_layout) = alloc_layout(module, target_node) else {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "target_node is not a reuse-eligible allocation",
-        });
-    };
-    let target_out_rc = module
-        .node_outputs(target_node)
-        .and_then(|outs| outs.first())
-        .is_some_and(|&out| value_needs_rc(module, out));
-    if !target_out_rc {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "target_node output is not RC-tracked",
-        });
-    }
-    let Some(from_layout) = layouts.get(from).copied().flatten() else {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "source value has no statically known reuse layout",
-        });
-    };
-    if !from_layout.is_compatible(target_layout) {
-        return Err(RcPlanError::InvalidReuse {
-            region: rid,
-            node: target_node,
-            from,
-            reason: "source and target allocation layouts are incompatible",
-        });
-    }
-    Ok(())
-}
+use crate::rc_reuse::RcOp;
 
 /// Validates that an [`RcOp`] targets an in-bounds, RC-tracked [`ValueId`].
 pub(crate) fn check_rc_target(
@@ -243,7 +166,7 @@ fn verify_node_modes(
             body,
             arms,
             default_arm,
-        } => verify_else_modes(module, plan, rid, nid, body, arms, default_arm, in_modes),
+        } => verify_else_modes(module, plan, nid, body, arms, default_arm),
         NodeKind::Lambda {
             body, param_count, ..
         } => verify_lambda_modes(module, plan, rid, nid, body, param_count, inputs, in_modes),
@@ -351,23 +274,18 @@ fn verify_theta_modes(
     check_forwarded_modes(module, plan, rid, nid, body, inputs, in_modes, 0, 0)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "ElseHandle mode check enforces Borrowed forwarded inputs/body/handlers and Owned caught atoms"
-)]
+/// Validates `ElseHandle` child region plans and handler parameter modes
+/// (forwarded `in_modes` and `body.param_modes` are already verified against
+/// `VerifyExt::else_owned_fwd` in `rc_verify_ext::record_else_owned_fwd`).
 fn verify_else_modes(
     module: &ZirModule,
     plan: &ModuleRcPlan,
-    rid: RegionId,
     nid: NodeId,
     body: RegionId,
     arms: crate::ir::IdSpan,
     default_arm: Option<RegionId>,
-    in_modes: &[OwnershipMode],
 ) -> Result<(), RcPlanError> {
-    expect_borrowed_range(rid, nid, in_modes, 0..in_modes.len())?;
-    let (_, bplan) = region_and_plan(module, plan, body)?;
-    expect_borrowed_range(body, nid, &bplan.param_modes, 0..bplan.param_modes.len())?;
+    let _ = region_and_plan(module, plan, body)?;
     for arm in module.else_arms(arms).unwrap_or(&[]) {
         verify_handler_modes(module, plan, nid, arm.handler)?;
     }

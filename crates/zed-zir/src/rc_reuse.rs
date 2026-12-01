@@ -17,23 +17,9 @@ use crate::facts::{AliasClass, ZirType};
 use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_liveness::ModuleLiveness;
-
-/// Explicit reference-count or Perceus reuse operation emitted by the planner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RcOp {
-    /// Increments the reference count of a live heap or mixed value.
-    Dup(ValueId),
-    /// Decrements the reference count of an owned heap or mixed value.
-    Drop(ValueId),
-    /// Offers the dying allocation of `from` for in-place reuse by `target_node`
-    /// (`zed-rt::try_reuse_or_alloc` when `refcount == 1`, else drop + fresh alloc).
-    TryReuse {
-        /// Dying owned value whose heap block is offered for reuse.
-        from: ValueId,
-        /// Subsequent layout-compatible allocation node in the same region.
-        target_node: NodeId,
-    },
-}
+pub use crate::rc_model::RcOp;
+use crate::rc_model::RegionRcPlan;
+use crate::rc_outcomes::CalleeRestituteMap;
 
 /// Runtime byte-layout equivalence class matching `zed-rt`'s `object_layout`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -362,10 +348,11 @@ fn pop_non_input(
 )]
 pub(crate) fn pair_region_reuse(
     module: &ZirModule,
-    _rid: RegionId,
+    rid: RegionId,
     node_order: &[NodeId],
     layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     aliases: &DenseMap<ValueId, AliasClass>,
+    callee_restitute: &CalleeRestituteMap,
     pool: &mut ReusePool,
     entry_ops: &mut Vec<RcOp>,
     pre_ops: &mut DenseMap<NodeId, Vec<RcOp>>,
@@ -376,7 +363,9 @@ pub(crate) fn pair_region_reuse(
     let mut removed_post: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
 
     for (idx, &op) in entry_ops.iter().enumerate() {
-        if let RcOp::Drop(v) = op {
+        if let RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } = op
+            && !callee_restitute.is_restitutable_value(rid, v)
+        {
             push_candidate(v, DropSource::Entry(idx), layouts, aliases, pool);
         }
     }
@@ -416,7 +405,9 @@ pub(crate) fn pair_region_reuse(
             .iter()
             .enumerate()
         {
-            if let RcOp::Drop(v) = op {
+            if let RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } = op
+                && !callee_restitute.is_restitutable_value(rid, v)
+            {
                 push_candidate(v, DropSource::Post(nid, idx), layouts, aliases, pool);
             }
         }
@@ -466,6 +457,40 @@ fn remove_indices(ops: &mut Vec<RcOp>, indices: &mut [usize]) {
         cur += 1;
         !drop_this
     });
+}
+
+/// Runs Perceus in-place reuse pairing across all regions in postorder.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-wide reuse pairing coordinates layouts, aliases, callee restitution exclusions, and op maps"
+)]
+pub(crate) fn run_module_reuse_pairing(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+    inferred_alias: &DenseMap<ValueId, AliasClass>,
+    callee_restitute: &CalleeRestituteMap,
+    regions: &mut DenseMap<RegionId, RegionRcPlan>,
+    pre_map: &mut DenseMap<NodeId, Vec<RcOp>>,
+    post_map: &mut DenseMap<NodeId, Vec<RcOp>>,
+) {
+    let mut reuse_pool = ReusePool::new(module.values.len());
+    for &rid in &liveness.region_postorder {
+        if let Some(reg_plan) = regions.get_mut(rid) {
+            pair_region_reuse(
+                module,
+                rid,
+                &reg_plan.node_order,
+                layouts,
+                inferred_alias,
+                callee_restitute,
+                &mut reuse_pool,
+                &mut reg_plan.entry_ops,
+                pre_map,
+                post_map,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

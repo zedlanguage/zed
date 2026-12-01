@@ -100,7 +100,7 @@ pub(crate) fn clamp_slice_words(
     Some((lo, hi))
 }
 
-fn ensure_pvec_owned(ctx: &mut RtContext, w: Word) -> Result<Word, RtError> {
+pub(crate) fn ensure_pvec_owned(ctx: &mut RtContext, w: Word) -> Result<Word, RtError> {
     let hdr = ctx.heap.header(w)?;
     if hdr.tag == ObjTag::PVecRoot {
         return Ok(w);

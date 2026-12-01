@@ -4,13 +4,16 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
-use zed_zir::{FuncId, IdSpan, RegionId, ValueId};
+use zed_zir::{FuncId, IdSpan, NodeId, RegionId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
 pub use crate::ssa_entry::emit_port_call;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
+use crate::ssa_restitute::{
+    compute_call_restitute_mask, emit_else_unhandled_drops, emit_extra_callee_tag_drops,
+};
 use crate::tail_lower::{
     RegionOutcome, append_merge_params, finish_lazy_merge, jump_to_lazy_merge, jump_with_results,
     unpack_block_results,
@@ -194,18 +197,33 @@ pub fn emit_theta<M: Module>(
 /// `default_arm` (passing the caught failure atom owned as `params[0]`).
 pub fn emit_else_handle<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    parent_rid: RegionId,
     body: RegionId,
     arms: IdSpan,
     default_arm: Option<RegionId>,
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    emit_else_handle_outcome(fl, body, arms, default_arm, inputs, outputs, false)
-        .map(RegionOutcome::into_values)
+    emit_else_handle_outcome(
+        fl,
+        parent_rid,
+        body,
+        arms,
+        default_arm,
+        inputs,
+        outputs,
+        false,
+    )
+    .map(RegionOutcome::into_values)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ElseHandle outcome lowering threads enclosing region, body, arms, default, inputs, outputs, and tail flag"
+)]
 pub(crate) fn emit_else_handle_outcome<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    parent_rid: RegionId,
     body: RegionId,
     arms: IdSpan,
     default_arm: Option<RegionId>,
@@ -260,6 +278,8 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
     fl.builder.switch_to_block(dispatch_blk);
     fl.builder.seal_block(dispatch_blk);
     let ectx = ElseCtx {
+        parent_rid,
+        body,
         atom_id_val,
         caught: (bt, bp),
         fwd_vals: &fwd_vals,
@@ -280,6 +300,8 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
 }
 
 struct ElseCtx<'a> {
+    parent_rid: RegionId,
+    body: RegionId,
     atom_id_val: Value,
     caught: (Value, Value),
     fwd_vals: &'a [SsaVal],
@@ -320,6 +342,7 @@ fn emit_else_dispatch<M: Module>(
     if let Some(def_rid) = default_arm {
         emit_else_arm(fl, def_rid, ectx)?;
     } else {
+        emit_else_unhandled_drops(fl, ectx.parent_rid, ectx.body, ectx.atom_id_val);
         jump_with_results(
             &mut fl.builder,
             ectx.merge_blk,
@@ -404,9 +427,11 @@ fn release_untracked_handler_atom<M: Module>(
     untracked
 }
 
-/// Lowers `ApplyTarget::Direct(fid)` using the callee's specialized SSA signature.
+/// Lowers `ApplyTarget::Direct(fid)` using the callee's specialized SSA signature
+/// (or companion `zed_fn_{fid}_rest` when §2.4.1 restitution is active at `nid`).
 pub fn emit_direct_apply<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
     fid: FuncId,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -430,10 +455,18 @@ pub fn emit_direct_apply<M: Module>(
         convert_repr(&mut fl.builder, v, prepr).push_values(&mut call_args);
     }
 
+    let target_clif_id = if let Some(mask_val) = compute_call_restitute_mask(fl, nid)
+        && let Some(&rest_id) = fl.mctx.rest_funcs.get(&fid)
+    {
+        call_args.push(mask_val);
+        rest_id
+    } else {
+        fmeta.clif_id
+    };
     let callee_ref = fl
         .mctx
         .clif
-        .declare_func_in_func(fmeta.clif_id, fl.builder.func);
+        .declare_func_in_func(target_clif_id, fl.builder.func);
     let call = fl.builder.ins().call(callee_ref, &call_args);
     let raw_res = fl.builder.inst_results(call).to_vec();
 
@@ -445,5 +478,6 @@ pub fn emit_direct_apply<M: Module>(
         let want = fl.mctx.opt.repr(out_vid);
         out.push(convert_repr(&mut fl.builder, raw_val, want));
     }
+    emit_extra_callee_tag_drops(fl, nid, inputs, &out);
     Ok(out)
 }

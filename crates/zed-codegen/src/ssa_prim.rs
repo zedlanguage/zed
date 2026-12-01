@@ -5,7 +5,7 @@ use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use num_bigint::Sign;
 use zed_rt::CANON_NAN_BITS;
-use zed_zir::{ConstId, ConstVal, PrimOp, ValueId};
+use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{
@@ -20,6 +20,7 @@ use crate::ssa_coll::{
     emit_word_seq_alloc,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_restitute::has_dismantle_take;
 
 /// Encodes a [`PrimOp`] into a compact C-ABI `u32` opcode for runtime dispatch.
 #[must_use]
@@ -151,6 +152,7 @@ fn emit_blob_call<M: Module>(
 /// proved safe, falling back to `zed-rt`/`rt_shims`/`rt_arith` on boxed values.
 pub fn emit_prim<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
     op: PrimOp,
     inputs: &[ValueId],
     out_repr: ValRepr,
@@ -159,7 +161,9 @@ pub fn emit_prim<M: Module>(
     match op {
         PrimOp::TupleMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, true),
         PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
-        PrimOp::TupleGet(idx) => emit_tuple_get(fl, inputs, idx, out_repr),
+        PrimOp::TupleGet(idx) => {
+            emit_tuple_get(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
+        }
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
         PrimOp::ArrayLen => emit_unary_rt_word(fl, inputs, fl.mctx.rt.len, out_repr),
         PrimOp::ArraySlice => emit_array_slice(fl, inputs, out_repr),
@@ -169,10 +173,13 @@ pub fn emit_prim<M: Module>(
         PrimOp::AtomIs(sym) => emit_atom_is(fl, sym.0, inputs, out_repr),
         PrimOp::IsAnyAtom => emit_is_any_atom(fl, inputs, out_repr),
         PrimOp::RecordMake => emit_record_make(fl, inputs, opt.reuse_from),
-        PrimOp::RecordGet(sym) => emit_record_get(fl, inputs, sym.0, out_repr),
+        PrimOp::RecordGet(sym) => {
+            emit_record_get(fl, inputs, sym.0, out_repr, has_dismantle_take(fl, nid))
+        }
         PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
         _ => {
-            if let Some(res) = try_emit_r3_coll_prim(fl, op, inputs, out_repr, opt.reuse_from) {
+            if let Some(res) = try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)
+            {
                 res
             } else {
                 emit_scalar_or_boxed_prim(fl, op, inputs, out_repr, opt)

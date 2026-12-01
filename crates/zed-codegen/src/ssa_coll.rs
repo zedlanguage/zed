@@ -47,15 +47,18 @@ pub(crate) fn emit_tuple_get<M: Module>(
     inputs: &[ValueId],
     idx: u32,
     out_repr: ValRepr,
+    dismantle_take: bool,
 ) -> SsaVal {
     let tup_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (tt, tp) = box_to_word(&mut fl.builder, tup_val);
     let idx_v = fl.builder.ins().iconst(types::I64, i64::from(idx));
     let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.tuple_get, fl.builder.func);
+    let sym = if dismantle_take {
+        fl.mctx.rt.tuple_take
+    } else {
+        fl.mctx.rt.tuple_get
+    };
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     let call = fl
         .builder
         .ins()
@@ -258,15 +261,18 @@ pub(crate) fn emit_record_get<M: Module>(
     inputs: &[ValueId],
     field_id: u32,
     out_repr: ValRepr,
+    dismantle_take: bool,
 ) -> SsaVal {
     let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
     let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
     let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.record_get, fl.builder.func);
+    let sym = if dismantle_take {
+        fl.mctx.rt.record_take
+    } else {
+        fl.mctx.rt.record_get
+    };
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     let call = fl
         .builder
         .ins()

@@ -121,6 +121,7 @@ fn compute_archive_key(
         "crates/zed-codegen/src/rt_coll.rs",
         "crates/zed-codegen/src/rt_coll_seq.rs",
         "crates/zed-codegen/src/rt_coll_map.rs",
+        "crates/zed-codegen/src/rt_restitute.rs",
     ] {
         let p = ws_root.join(rel);
         let bytes = fs::read(&p).map_err(io_err)?;
@@ -341,6 +342,12 @@ export_shim!(zed_jit_range_make_open_owned => rt_coll_seq::zed_jit_range_make_op
 export_shim!(zed_jit_range_get => rt_coll_seq::zed_jit_range_get : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, it: u64, ip: u64) -> Word);
 export_shim!(zed_jit_range_contains => rt_coll_seq::zed_jit_range_contains : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_range_slice_owned => rt_coll_seq::zed_jit_range_slice_owned : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_record_take_owned => rt_restitute::zed_jit_record_take_owned : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, f: u32) -> Word);
+export_shim!(zed_jit_tuple_take_owned => rt_restitute::zed_jit_tuple_take_owned : (c: *mut RtContext, a: *const AtomTable, tt: u64, tp: u64, i: usize) -> Word);
+export_shim!(zed_jit_record_refill_owned => rt_restitute::zed_jit_record_refill_owned : (c: *mut RtContext, rt: u64, rp: u64, f: u32, vt: u64, vp: u64) -> ());
+export_shim!(zed_jit_tuple_refill_owned => rt_restitute::zed_jit_tuple_refill_owned : (c: *mut RtContext, tt: u64, tp: u64, i: usize, vt: u64, vp: u64) -> ());
+export_shim!(zed_jit_pvec_set_restitute => rt_restitute::zed_jit_pvec_set_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pvec_pop_restitute => rt_restitute::zed_jit_pvec_pop_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]
@@ -400,8 +407,9 @@ fn render_archive_lib_rs(ws_root: &Path) -> String {
     let coll = cg_src.join("rt_coll.rs");
     let coll_seq = cg_src.join("rt_coll_seq.rs");
     let coll_map = cg_src.join("rt_coll_map.rs");
+    let restitute = cg_src.join("rt_restitute.rs");
     format!(
-        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n{ARCHIVE_SHIMS_SUFFIX}",
+        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n#[path = {:?}]\nmod rt_restitute;\n{ARCHIVE_SHIMS_SUFFIX}",
         shims.display().to_string(),
         atoms.display().to_string(),
         arith.display().to_string(),
@@ -409,5 +417,6 @@ fn render_archive_lib_rs(ws_root: &Path) -> String {
         coll.display().to_string(),
         coll_seq.display().to_string(),
         coll_map.display().to_string(),
+        restitute.display().to_string(),
     )
 }

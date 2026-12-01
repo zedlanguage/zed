@@ -39,7 +39,14 @@ pub(crate) fn refine_all_aliases(
 ) {
     for &rid in liveness.region_postorder.iter().rev() {
         if let Some(rplan) = regions.get(rid) {
-            refine_region_local_aliases(module, rid, &rplan.param_modes, was_duped, aliases);
+            refine_region_local_aliases(
+                module,
+                rid,
+                &rplan.param_modes,
+                &rplan.entry_ops,
+                was_duped,
+                aliases,
+            );
             propagate_unique_to_children(module, rid, borrows, was_duped, aliases);
         }
     }
@@ -67,16 +74,23 @@ fn refine_region_local_aliases(
     module: &ZirModule,
     rid: RegionId,
     param_modes: &[OwnershipMode],
+    regions_entry_ops: &[crate::rc_reuse::RcOp],
     was_duped: &BitSet,
     aliases: &mut DenseMap<ValueId, AliasClass>,
 ) {
     if let Some(region) = module.regions.get(rid) {
+        let restituted_set = &regions_entry_ops;
         for (idx, &p) in region.params.iter().enumerate() {
             if !value_needs_rc(module, p) {
                 continue;
             }
             let cur = aliases.get(p).copied().unwrap_or(AliasClass::Unknown);
-            let refined = if param_modes.get(idx).copied() == Some(OwnershipMode::Borrowed) {
+            let is_restituted = restituted_set.iter().any(
+                |op| matches!(op, crate::rc_reuse::RcOp::Restitute { value, .. } if *value == p),
+            );
+            let refined = if param_modes.get(idx).copied() == Some(OwnershipMode::Borrowed)
+                && !is_restituted
+            {
                 AliasClass::Borrowed
             } else if was_duped.contains(p.index()) {
                 AliasClass::Shared

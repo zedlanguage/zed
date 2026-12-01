@@ -226,7 +226,7 @@ fn emit_switch_arm_block<M: Module>(
 ) -> Result<(), CodegenError> {
     fl.builder.switch_to_block(blk);
     fl.builder.seal_block(blk);
-    emit_rc_ops(fl, prefix_rc, None);
+    emit_rc_ops(fl, rid, prefix_rc, None);
     bind_region_params(fl, rid, &[]);
     if in_tail {
         push_tail_cleanup(fl, suffix_rc, &[]);
@@ -236,7 +236,7 @@ fn emit_switch_arm_block<M: Module>(
         pop_tail_cleanup(fl);
     }
     if let RegionOutcome::Value(res) = outcome {
-        emit_rc_ops(fl, suffix_rc, None);
+        emit_rc_ops(fl, rid, suffix_rc, None);
         jump_to_lazy_merge(&mut fl.builder, merge_blk, &res, out_reprs);
     }
     Ok(())
@@ -251,12 +251,13 @@ fn extract_switch_key<M: Module>(
     let (val, release_temp) = match scrut {
         ScrutineeSource::Value(vid) => (fl.val(vid), false),
         ScrutineeSource::RecordField(base, field) => (
-            emit_record_get(fl, &[base], field.0, ValRepr::BoxedWord),
+            emit_record_get(fl, &[base], field.0, ValRepr::BoxedWord, false),
             true,
         ),
-        ScrutineeSource::TupleElem(base, idx) => {
-            (emit_tuple_get(fl, &[base], idx, ValRepr::BoxedWord), true)
-        }
+        ScrutineeSource::TupleElem(base, idx) => (
+            emit_tuple_get(fl, &[base], idx, ValRepr::BoxedWord, false),
+            true,
+        ),
     };
     match (kind, val) {
         (SwitchKind::Int, SsaVal::I64(v)) | (SwitchKind::Atom, SsaVal::Atom(v)) => v,

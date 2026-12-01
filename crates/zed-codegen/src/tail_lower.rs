@@ -194,7 +194,7 @@ pub(crate) fn emit_tail_borrowed_exit_drops<M: Module>(fl: &mut FuncLowerCtx<'_,
 /// while threading pending cleanup drops across nested tail control flow.
 pub(crate) fn lower_tail_node<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    _rid: RegionId,
+    rid: RegionId,
     nid: NodeId,
     exit_ops: &[RcOp],
 ) -> Result<RegionOutcome, CodegenError> {
@@ -222,9 +222,9 @@ pub(crate) fn lower_tail_node<M: Module>(
         .as_ref()
         .is_some_and(|tl| tl.plan.is_self_tail_apply(nid));
     let outcome = if is_self_apply {
-        emit_self_tail_jump(fl, &nops.pre, &inputs)?
+        emit_self_tail_jump(fl, rid, &nops.pre, &inputs)?
     } else {
-        emit_rc_ops(fl, &nops.pre, opt.reuse_from);
+        emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
         if let NodeKind::Gamma { branches } = kind {
             emit_gamma_outcome(fl, branches, &inputs, &outputs, opt, true)?
         } else if let NodeKind::ElseHandle {
@@ -233,7 +233,7 @@ pub(crate) fn lower_tail_node<M: Module>(
             default_arm,
         } = kind
         {
-            emit_else_handle_outcome(fl, body, arms, default_arm, &inputs, &outputs, true)?
+            emit_else_handle_outcome(fl, rid, body, arms, default_arm, &inputs, &outputs, true)?
         } else {
             RegionOutcome::TailJumped
         }
@@ -248,7 +248,7 @@ pub(crate) fn lower_tail_node<M: Module>(
                 let conv = convert_repr(&mut fl.builder, val, want);
                 fl.set_val(ovid, conv);
             }
-            emit_rc_ops(fl, &nops.post, None);
+            emit_rc_ops(fl, rid, &nops.post, None);
             Ok(RegionOutcome::Value(Vec::new()))
         }
     }
@@ -256,10 +256,11 @@ pub(crate) fn lower_tail_node<M: Module>(
 
 fn emit_self_tail_jump<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
     pre_ops: &[RcOp],
     inputs: &[ValueId],
 ) -> Result<RegionOutcome, CodegenError> {
-    emit_rc_ops(fl, pre_ops, None);
+    emit_rc_ops(fl, rid, pre_ops, None);
     let next_args = fl.vals(inputs);
     let (header_blk, mut jump_reprs, borrowed_slots, mut cleanups) = {
         let tl = crate::need(fl.tail_loop.as_ref(), "missing tail loop state")?;
@@ -302,7 +303,7 @@ fn emit_self_tail_jump<M: Module>(
         jump_reprs.push(ValRepr::UnboxedBool);
     }
 
-    emit_rc_ops(fl, &cleanups, None);
+    emit_rc_ops(fl, rid, &cleanups, None);
     for (slot_i, slot) in borrowed_slots.iter().enumerate() {
         if !forwarded[slot_i] {
             emit_conditional_drop(fl, slot.owned_flag, slot.param_vid);
@@ -313,8 +314,9 @@ fn emit_self_tail_jump<M: Module>(
 }
 
 fn find_drop_pos(ops: &[RcOp], target: ValueId) -> Option<usize> {
-    ops.iter()
-        .position(|&op| matches!(op, RcOp::Drop(v) if v == target))
+    ops.iter().position(
+        |&op| matches!(op, RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } if v == target),
+    )
 }
 
 fn emit_conditional_drop<M: Module>(
@@ -440,6 +442,7 @@ pub(crate) fn define_top_function<M: Module>(
                 meta.body,
                 &param_vids,
                 &val_map,
+                None,
             );
         }
         let tail_loop =
@@ -450,6 +453,7 @@ pub(crate) fn define_top_function<M: Module>(
             ctx_val,
             val_map,
             tail_loop,
+            restitute_mask: None,
         };
         finish_top_func_body(fl, meta.body, &result_reprs, needs_stack_guard, target_cfg)?;
     }

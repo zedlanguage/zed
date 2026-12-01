@@ -19,6 +19,7 @@ use crate::abi_map::{
 };
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region_outcome};
+use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
 use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
 
 /// Declared Cranelift handles for one top-level ZIR function.
@@ -136,20 +137,28 @@ pub(crate) fn func_specialized_sig<M: Module>(
 
 pub(crate) fn emit_rc_ops<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
     ops: &[RcOp],
     active_reuse: Option<ValueId>,
 ) {
     for &op in ops {
-        let (vid, sym) = match op {
-            RcOp::Dup(vid) => (vid, fl.mctx.rt.inc_rc),
-            RcOp::Drop(vid) => (vid, fl.mctx.rt.dec_rc),
-            RcOp::TryReuse { from, .. } if active_reuse != Some(from) => (from, fl.mctx.rt.dec_rc),
-            RcOp::TryReuse { .. } => continue,
-        };
-        let val = fl.val(vid);
-        let (wt, wp) = box_to_word(&mut fl.builder, val);
-        let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-        fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+        match op {
+            RcOp::Dup(vid) => {
+                let val = fl.val(vid);
+                let (wt, wp) = box_to_word(&mut fl.builder, val);
+                let callee = fl
+                    .mctx
+                    .clif
+                    .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
+                fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+            }
+            RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
+            RcOp::DropResidual { agg, .. } => emit_unconditional_dec_rc(fl, agg),
+            RcOp::TryReuse { from, .. } if active_reuse != Some(from) => {
+                emit_unconditional_dec_rc(fl, from);
+            }
+            RcOp::TryReuse { .. } | RcOp::Restitute { .. } | RcOp::DismantleTake { .. } => {}
+        }
     }
 }
 
@@ -194,6 +203,7 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
     body: RegionId,
     param_vids: &[ValueId],
     val_map: &DenseMap<ValueId, SsaVal>,
+    rest_guard: Option<(Value, u64)>,
 ) {
     let enter_fn = mctx
         .clif
@@ -209,13 +219,34 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
     builder.switch_to_block(ovf_blk);
     builder.seal_block(ovf_blk);
     if let Some(rp) = mctx.rc.region(body) {
-        for (&pvid, &mode) in param_vids.iter().zip(rp.param_modes.iter()) {
+        for (idx, (&pvid, &mode)) in param_vids.iter().zip(rp.param_modes.iter()).enumerate() {
             if mode == OwnershipMode::Owned
                 && let Some(&v) = val_map.get(pvid)
             {
-                let (wt, wp) = box_to_word(builder, v);
-                let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
-                builder.ins().call(dec, &[ctx_val, wt, wp]);
+                let skip_on_rest = rest_guard
+                    .filter(|&(_, ovf_mask)| idx < 64 && (ovf_mask & (1u64 << idx)) != 0)
+                    .map(|(mask_val, _)| mask_val);
+                if let Some(mask_val) = skip_on_rest {
+                    let bit = builder.ins().iconst(types::I64, 1i64 << idx);
+                    let masked = builder.ins().band(mask_val, bit);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let should_drop = builder.ins().icmp(IntCC::Equal, masked, zero);
+                    let d_blk = builder.create_block();
+                    let n_blk = builder.create_block();
+                    builder.ins().brif(should_drop, d_blk, &[], n_blk, &[]);
+                    builder.switch_to_block(d_blk);
+                    builder.seal_block(d_blk);
+                    let (wt, wp) = box_to_word(builder, v);
+                    let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
+                    builder.ins().call(dec, &[ctx_val, wt, wp]);
+                    builder.ins().jump(n_blk, &[]);
+                    builder.switch_to_block(n_blk);
+                    builder.seal_block(n_blk);
+                } else {
+                    let (wt, wp) = box_to_word(builder, v);
+                    let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
+                    builder.ins().call(dec, &[ctx_val, wt, wp]);
+                }
             }
         }
     }

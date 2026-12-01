@@ -321,12 +321,7 @@ fn unboxed_scalar_fast_paths_cover_all_i64_f64_bool_and_atom_is_ops() -> TestRes
         j2.call_func(f, &mut rt, &[bad_word]),
         Err(CodegenError::Runtime(_))
     ));
-    let empty_rc = ModuleRcPlan {
-        regions: Default::default(),
-        node_ops: Default::default(),
-        func_param_modes: Default::default(),
-        inferred_alias: Default::default(),
-    };
+    let empty_rc = ModuleRcPlan::default();
     assert!(matches!(
         JitModule::compile(&m2, &empty_rc, JitConfig::default()),
         Err(CodegenError::InvalidRcPlan(_))

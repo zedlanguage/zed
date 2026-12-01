@@ -85,6 +85,17 @@ pub(crate) fn collect_switch_chain(
     out_len: usize,
 ) -> Option<SwitchPlan> {
     let root_rid = ctx.zir.values.get(sel0).map_or(else0, |v| v.region);
+    let has_restitute = |rid: RegionId| {
+        !ctx.rc.region_refills(rid).is_empty()
+            || ctx.rc.region(rid).is_some_and(|r| {
+                r.entry_ops
+                    .iter()
+                    .any(|op| matches!(op, RcOp::Restitute { .. }))
+            })
+    };
+    if has_restitute(else0) || has_restitute(then0) {
+        return None;
+    }
     let first = analyze_switch_pred(ctx, root_rid, sel0, true)?;
     if !scrut_compatible_for_switch(ctx, first.scrut, first.kind) {
         return None;
@@ -156,7 +167,9 @@ fn try_peel_else_region(
         && gopt.static_gamma_branch.is_none()
         && brs.len() == 2
         && g_in.len() == 1
-        && g_out == reg.results.as_slice();
+        && g_out == reg.results.as_slice()
+        && ctx.rc.moved_outer_values(gamma_nid).is_empty()
+        && ctx.rc.region_refills(rid).is_empty();
     if !valid_shape {
         return None;
     }

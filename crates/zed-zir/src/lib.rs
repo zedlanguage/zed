@@ -52,18 +52,35 @@ mod prim_meta;
 mod rc_alias;
 /// Interprocedural and intra-region Perceus borrow inference (`O(V + E)`).
 pub mod rc_borrow;
-/// Exact Perceus `Dup`/`Drop`/`TryReuse` insertion and alias refinement planner.
+/// Dying-aggregate field-take (`DismantleTake` / `DropResidual`) planning (§2.4.2).
+pub mod rc_dismantle;
+mod rc_dismantle_else;
+mod rc_dismantle_layout;
+/// Exact Perceus `Dup`/`Drop`/`TryReuse`/`Restitute`/`DismantleTake`/`DropResidual` planner.
 pub mod rc_insert;
 /// Iterative `O(V + E)` backward demand and last-use analysis over ZIR regions.
 pub mod rc_liveness;
 mod rc_model;
-/// Static last-use memory planning stub and backwards-compatible [`ZirGraph`] surface.
+/// Polynomial `O(P · (V + E))` outcome-conditioned argument restitution analysis (§2.4.1).
+pub mod rc_outcomes;
+mod rc_outcomes_atoms;
+mod rc_outcomes_join;
+mod rc_outcomes_map;
+mod rc_outcomes_row;
+/// Static last-use memory planning baseline and backwards-compatible [`ZirGraph`] surface.
 pub mod rc_plan;
+mod rc_restitute_else;
+mod rc_restitute_gamma;
+mod rc_restitute_plan;
 /// Perceus in-place reuse layout matching and drop-to-reuse pairing.
 pub mod rc_reuse;
 /// Static Perceus RC balance and ownership-conservation verifier.
 pub mod rc_verify;
+mod rc_verify_dismantle;
+mod rc_verify_ext;
 mod rc_verify_modes;
+mod rc_verify_ops;
+mod rc_verify_restitute;
 /// Canonical RVSDG remap metadata, injectivity certificates, and builder emitters (`R3-02a`).
 pub mod remap;
 mod remap_codec;
@@ -102,10 +119,18 @@ pub use keypath_lineage::{
 };
 pub use pretty::{format_module, format_summary, parse_module};
 pub use rc_borrow::{BorrowPlan, infer_borrows};
+pub use rc_dismantle::{
+    AggregateOwnershipLayout, FieldSlotInfo, SlotMask, compute_ownership_layout,
+};
 pub use rc_insert::{
-    ModuleRcPlan, NodeRcOps, RcPlanError, RegionRcPlan, apply_alias_facts, plan_module_rc,
+    ModuleRcPlan, NodeRcOps, RcOpStats, RcPlanError, RegionRcPlan, apply_alias_facts,
+    plan_module_rc,
 };
 pub use rc_liveness::{LastUseSite, ModuleLiveness, RegionLiveness, analyze_liveness};
+pub use rc_outcomes::{
+    CalleeRestituteMap, FuncOutcomeSummary, ModuleOutcomes, RestitutedCallSite, ShellRefill,
+    analyze_outcomes, compute_callee_restitute_map,
+};
 pub use rc_plan::{MemoryPlan, OwnershipMode, ZirGraph, ZirNode, ZirOp, ZirRegion};
 pub use rc_reuse::{RcOp, ReuseLayout, ReuseSizeClass, alloc_layout, infer_value_layouts};
 pub use rc_verify::verify_rc_balance;

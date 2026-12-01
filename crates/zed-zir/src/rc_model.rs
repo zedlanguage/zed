@@ -1,13 +1,83 @@
 //! Data model and error definitions for Perceus RC and in-place reuse plans.
 
+use std::collections::BTreeMap;
+
 use thiserror::Error;
 use zed_ds::DenseMap;
+use zed_intern::SymId;
 
 use crate::error::ZirError;
 use crate::facts::AliasClass;
 use crate::ir::{FuncId, NodeId, RegionId, ValueId};
+use crate::rc_outcomes::{CalleeRestituteMap, ModuleOutcomes, RestitutedCallSite, ShellRefill};
 use crate::rc_plan::OwnershipMode;
-use crate::rc_reuse::RcOp;
+
+/// Explicit reference-count, Perceus reuse, restitution (§2.4.1), or residual-shell
+/// dismantle (§2.4.2) operation emitted by the planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RcOp {
+    /// Increments the reference count of a live heap or mixed value.
+    Dup(ValueId),
+    /// Decrements the reference count of an owned heap or mixed value.
+    Drop(ValueId),
+    /// Offers the dying allocation of `from` for in-place reuse by `target_node`
+    /// (`zed-rt::try_reuse_or_alloc` when `refcount == 1`, else drop + fresh alloc).
+    TryReuse {
+        /// Dying owned value whose heap block is offered for reuse.
+        from: ValueId,
+        /// Subsequent layout-compatible allocation node in the same region.
+        target_node: NodeId,
+    },
+    /// Transfers ownership of `value` back to the caller along untouched failure arm
+    /// `tag` after `source_node` left `value` untouched (§2.4.1, zero runtime RC ops).
+    Restitute {
+        /// Value whose ownership is restored on the untouched failure arm.
+        value: ValueId,
+        /// Fallible call or primitive node that left `value` untouched on `tag`.
+        source_node: NodeId,
+        /// Failure atom discriminant proving `value` remained untouched.
+        tag: SymId,
+    },
+    /// Moves a projected refcounted field out of dying aggregate `agg` at `rc == 1`
+    /// (falling back to `Dup` if dynamically shared), transferring `slot_mask` out
+    /// of `agg`'s residual shell (§2.4.2).
+    DismantleTake {
+        /// Dying owned aggregate (`Record` or `Tuple`) being dismantled.
+        agg: ValueId,
+        /// Canonical field index (`Tuple` position or sorted `Record` field slot).
+        field_index: u32,
+        /// Flattened ownership-slot bitmask taken from `agg`.
+        slot_mask: u64,
+        /// Projected output value receiving ownership of the taken field.
+        dst: ValueId,
+    },
+    /// Drops strictly the remaining un-taken ownership slots `remaining_mask` of
+    /// dismantled aggregate `agg` and frees its shell when `rc == 1` (or decrements
+    /// `agg`'s refcount normally when dynamically shared) (§2.4.2).
+    DropResidual {
+        /// Dismantled aggregate shell being released.
+        agg: ValueId,
+        /// Bitmask of un-taken ownership slots still held by `agg`.
+        remaining_mask: u64,
+    },
+}
+
+/// Summary breakdown of every [`RcOp`] variant emitted across a [`ModuleRcPlan`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RcOpStats {
+    /// Total `RcOp::Dup` operations.
+    pub dups: usize,
+    /// Total `RcOp::Drop` operations.
+    pub drops: usize,
+    /// Total `RcOp::TryReuse` operations.
+    pub reuses: usize,
+    /// Total `RcOp::Restitute` ownership-restitution edges (§2.4.1).
+    pub restitutes: usize,
+    /// Total `RcOp::DismantleTake` dying-aggregate field takes (§2.4.2).
+    pub dismantle_takes: usize,
+    /// Total `RcOp::DropResidual` residual-shell drops (§2.4.2).
+    pub drop_residuals: usize,
+}
 
 /// Typed error returned by Perceus RC planning and static balance verification.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -147,6 +217,32 @@ pub enum RcPlanError {
         /// Body region of `func`.
         region: RegionId,
     },
+    /// An [`RcOp::Restitute`] or restituted-transfer edge violated §2.4.1 soundness invariants.
+    #[error("invalid Restitute of {value} in region {region} (node {node:?}): {reason}")]
+    InvalidRestitution {
+        /// Region containing the invalid restitution op.
+        region: RegionId,
+        /// Optional enclosing or offending node.
+        node: Option<NodeId>,
+        /// Target value of the invalid restitution.
+        value: ValueId,
+        /// Violated invariant description.
+        reason: &'static str,
+    },
+    /// A [`RcOp::DismantleTake`], [`RcOp::DropResidual`], or shell use violated §2.4.2 slot invariants.
+    #[error(
+        "invalid residual-shell dismantle of {agg} in region {region} (node {node:?}): {reason}"
+    )]
+    InvalidDismantle {
+        /// Region containing the invalid dismantle operation or shell use.
+        region: RegionId,
+        /// Optional offending node.
+        node: Option<NodeId>,
+        /// Aggregate value whose residual-shell invariants were violated.
+        agg: ValueId,
+        /// Violated invariant description.
+        reason: &'static str,
+    },
 }
 
 /// Planned RC operations and operand ownership modes for a single RVSDG [`NodeId`].
@@ -176,7 +272,7 @@ pub struct RegionRcPlan {
 }
 
 /// Complete module-wide Perceus RC and reuse plan produced by [`crate::plan_module_rc`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleRcPlan {
     /// Per-region RC schedules and entry/exit ops.
     pub regions: DenseMap<RegionId, RegionRcPlan>,
@@ -186,6 +282,16 @@ pub struct ModuleRcPlan {
     pub func_param_modes: DenseMap<FuncId, Vec<OwnershipMode>>,
     /// Refined static [`AliasClass`] inferred for each [`ValueId`].
     pub inferred_alias: DenseMap<ValueId, AliasClass>,
+    /// Published per-function outcome-conditioned untouched-parameter summaries (§2.4.1).
+    pub outcomes: ModuleOutcomes,
+    /// Outer-captured values moved `Owned` into a `Gamma` or `ElseHandle` node.
+    pub moved_outer: BTreeMap<NodeId, Vec<ValueId>>,
+    /// Active restituting call/primitive sites (`source_node -> RestitutedCallSite`).
+    pub restituted_calls: BTreeMap<NodeId, RestitutedCallSite>,
+    /// Residual-shell refills executed on `ElseHandler` entry (§2.4.2 + §2.4.1).
+    pub refill_sites: BTreeMap<RegionId, Vec<ShellRefill>>,
+    /// Callee restitutable parameter-drop and transitive call propagation metadata.
+    pub callee_restitute: CalleeRestituteMap,
 }
 
 impl ModuleRcPlan {
@@ -216,28 +322,86 @@ impl ModuleRcPlan {
             .unwrap_or(AliasClass::Unknown)
     }
 
+    /// Returns the published module-wide §2.4.1 outcome summaries.
+    #[must_use]
+    pub const fn outcomes(&self) -> &ModuleOutcomes {
+        &self.outcomes
+    }
+
+    /// Returns outer-captured values moved `Owned` into `node` (`Gamma` or `ElseHandle`).
+    #[must_use]
+    pub fn moved_outer_values(&self, node: NodeId) -> &[ValueId] {
+        self.moved_outer.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns active restitution call metadata for call/primitive node `node`, if any.
+    #[must_use]
+    pub fn restituted_call(&self, node: NodeId) -> Option<&RestitutedCallSite> {
+        self.restituted_calls.get(&node)
+    }
+
+    /// Returns residual-shell refills executed at entry of handler `region`.
+    #[must_use]
+    pub fn region_refills(&self, region: RegionId) -> &[ShellRefill] {
+        self.refill_sites.get(&region).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns callee guarded-drop and transitive call propagation metadata.
+    #[must_use]
+    pub const fn callee_restitute(&self) -> &CalleeRestituteMap {
+        &self.callee_restitute
+    }
+
     /// Counts `(dups, drops, reuses)` emitted across the entire module plan.
     #[must_use]
     pub fn op_counts(&self) -> (usize, usize, usize) {
-        let mut counts = (0usize, 0usize, 0usize);
+        let s = self.rc_stats();
+        (s.dups, s.drops, s.reuses)
+    }
+
+    /// Returns full telemetry counters for all six [`RcOp`] variants across the module.
+    #[must_use]
+    pub fn rc_stats(&self) -> RcOpStats {
+        let mut stats = RcOpStats::default();
         for (_, reg) in self.regions.iter() {
-            tally_ops(&reg.entry_ops, &mut counts);
-            tally_ops(&reg.exit_ops, &mut counts);
+            tally_ops(&reg.entry_ops, &mut stats);
+            tally_ops(&reg.exit_ops, &mut stats);
         }
         for (_, nops) in self.node_ops.iter() {
-            tally_ops(&nops.pre, &mut counts);
-            tally_ops(&nops.post, &mut counts);
+            tally_ops(&nops.pre, &mut stats);
+            tally_ops(&nops.post, &mut stats);
         }
-        counts
+        stats
+    }
+
+    /// Returns the total count of §2.4.1 [`RcOp::Restitute`] edges emitted.
+    #[must_use]
+    pub fn restitute_count(&self) -> usize {
+        self.rc_stats().restitutes
+    }
+
+    /// Returns the total count of §2.4.2 [`RcOp::DismantleTake`] ops emitted.
+    #[must_use]
+    pub fn dismantle_take_count(&self) -> usize {
+        self.rc_stats().dismantle_takes
+    }
+
+    /// Returns the total count of §2.4.2 [`RcOp::DropResidual`] ops emitted.
+    #[must_use]
+    pub fn drop_residual_count(&self) -> usize {
+        self.rc_stats().drop_residuals
     }
 }
 
-fn tally_ops(ops: &[RcOp], counts: &mut (usize, usize, usize)) {
+fn tally_ops(ops: &[RcOp], stats: &mut RcOpStats) {
     for op in ops {
         match op {
-            RcOp::Dup(_) => counts.0 += 1,
-            RcOp::Drop(_) => counts.1 += 1,
-            RcOp::TryReuse { .. } => counts.2 += 1,
+            RcOp::Dup(_) => stats.dups += 1,
+            RcOp::Drop(_) => stats.drops += 1,
+            RcOp::TryReuse { .. } => stats.reuses += 1,
+            RcOp::Restitute { .. } => stats.restitutes += 1,
+            RcOp::DismantleTake { .. } => stats.dismantle_takes += 1,
+            RcOp::DropResidual { .. } => stats.drop_residuals += 1,
         }
     }
 }
