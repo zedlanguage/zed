@@ -187,12 +187,8 @@ pub unsafe extern "C" fn zed_rt_port_file_write(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    let path_str = match budgeted_rope_string(c, path) {
-        Ok(s) => s,
-        Err(ref err) => return error_atom(err),
-    };
-    let body_str = match budgeted_rope_string(c, content) {
-        Ok(s) => s,
+    let (path_str, body_str) = match budgeted_rope_pair(c, path, content) {
+        Ok(pair) => pair,
         Err(ref err) => return error_atom(err),
     };
     let Some(host) = c.ports_mut() else {
@@ -204,11 +200,27 @@ pub unsafe extern "C" fn zed_rt_port_file_write(
     }
 }
 
+#[inline]
+fn saturating_len(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
 fn budgeted_rope_string(c: &RtContext, word: Word) -> Result<String, crate::heap::RtError> {
-    let byte_len = c.heap.rope_byte_len(word)?;
-    let len = usize::try_from(byte_len).unwrap_or(usize::MAX);
+    let len = saturating_len(c.heap.rope_byte_len(word)?);
     c.heap.check_budget(len)?;
     c.heap.rope_to_string(word)
+}
+
+fn budgeted_rope_pair(
+    c: &RtContext,
+    a: Word,
+    b: Word,
+) -> Result<(String, String), crate::heap::RtError> {
+    let len_a = saturating_len(c.heap.rope_byte_len(a)?);
+    let len_b = saturating_len(c.heap.rope_byte_len(b)?);
+    let total = len_a.saturating_add(len_b);
+    c.heap.check_budget(total)?;
+    Ok((c.heap.rope_to_string(a)?, c.heap.rope_to_string(b)?))
 }
 
 /// Queries the attached `clock` port and returns a 2-tuple `(wall_ns, monotonic_ns)`.

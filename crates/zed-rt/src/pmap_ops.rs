@@ -27,24 +27,40 @@ enum CombineTask {
     Join2,
 }
 
+type AvlSplitKv = (Word, Option<(Word, Word)>, Word);
+
 impl RtHeap {
-    /// Splits borrowed `root` around `pivot`, returning owned `(less, Option<val>, greater)`.
-    pub(crate) fn avl_split(
-        &mut self,
-        root: Word,
-        pivot: Word,
-    ) -> Result<(Word, Option<Word>, Word), RtError> {
-        let mut left_frames = [SplitFrame {
+    fn record_split_step(
+        dir: u8,
+        cur: Word,
+        last_dir: &mut u8,
+        run_len: &mut usize,
+        run_root: &mut Word,
+    ) {
+        if *last_dir == dir {
+            *run_len += 1;
+        } else {
+            *last_dir = dir;
+            *run_len = 1;
+            *run_root = cur;
+        }
+    }
+
+    /// Splits borrowed `root` around `pivot`, returning owned `(less, Option<(key, val)>, greater)`.
+    ///
+    /// Short-circuits intact unchanged subtrees on missed lookups without rebuilding
+    /// their trailing monotonic spine.
+    pub(crate) fn avl_split_kv(&mut self, root: Word, pivot: Word) -> Result<AvlSplitKv, RtError> {
+        let empty = SplitFrame {
             key: Word::unit(),
             val: Word::unit(),
             sibling: Word::unit(),
-        }; MAX_AVL_DEPTH];
-        let mut left_len = 0usize;
-        let mut right_frames = left_frames;
-        let mut right_len = 0usize;
-        let mut cur = root;
-        let mut found: Option<Word> = None;
-        let (l_acc, r_acc) = loop {
+        };
+        let (mut left_frames, mut right_frames) = ([empty; MAX_AVL_DEPTH], [empty; MAX_AVL_DEPTH]);
+        let (mut left_len, mut right_len) = (0usize, 0usize);
+        let (mut cur, mut found) = (root, None);
+        let (mut last_dir, mut run_len, mut run_root) = (0u8, 0usize, Word::unit());
+        let (mut l_acc, mut r_acc) = loop {
             let Some(ptr) = Self::opt_ptr(cur) else {
                 break (Word::unit(), Word::unit());
             };
@@ -56,14 +72,16 @@ impl RtHeap {
             };
             match ord {
                 Ordering::Equal => {
-                    let (val, left, right) = (b.val, b.left, b.right);
+                    let (key, val, left, right) = (b.key, b.val, b.left, b.right);
+                    self.retain_live(key);
                     self.retain_live(val);
                     self.retain_live(left);
                     self.retain_live(right);
-                    found = Some(val);
+                    found = Some((key, val));
                     break (left, right);
                 }
                 Ordering::Less => {
+                    Self::record_split_step(2, cur, &mut last_dir, &mut run_len, &mut run_root);
                     right_frames[right_len] = SplitFrame {
                         key: b.key,
                         val: b.val,
@@ -73,6 +91,7 @@ impl RtHeap {
                     cur = b.left;
                 }
                 Ordering::Greater => {
+                    Self::record_split_step(1, cur, &mut last_dir, &mut run_len, &mut run_root);
                     left_frames[left_len] = SplitFrame {
                         key: b.key,
                         val: b.val,
@@ -83,21 +102,89 @@ impl RtHeap {
                 }
             }
         };
-        let l_acc = match self.rejoin_split_side(&left_frames[..left_len], l_acc, true) {
+        if found.is_none()
+            && let Some(whole) = self.trim_missed_avl_split(
+                root,
+                &mut left_len,
+                &mut right_len,
+                last_dir,
+                run_len,
+                run_root,
+                &mut l_acc,
+                &mut r_acc,
+            )
+        {
+            return Ok(whole);
+        }
+        self.finish_avl_split(
+            &left_frames[..left_len],
+            &right_frames[..right_len],
+            l_acc,
+            found,
+            r_acc,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "short-circuit helper trims missed AVL split frames and seeds unchanged subtree"
+    )]
+    fn trim_missed_avl_split(
+        &mut self,
+        root: Word,
+        left_len: &mut usize,
+        right_len: &mut usize,
+        last_dir: u8,
+        run_len: usize,
+        run_root: Word,
+        l_acc: &mut Word,
+        r_acc: &mut Word,
+    ) -> Option<AvlSplitKv> {
+        if *left_len == 0 || *right_len == 0 {
+            self.retain_live(root);
+            return Some(if *left_len == 0 {
+                (Word::unit(), None, root)
+            } else {
+                (root, None, Word::unit())
+            });
+        }
+        if last_dir == 1 {
+            *left_len -= run_len;
+            *l_acc = run_root;
+            self.retain_live(*l_acc);
+        } else {
+            *right_len -= run_len;
+            *r_acc = run_root;
+            self.retain_live(*r_acc);
+        }
+        None
+    }
+
+    fn finish_avl_split(
+        &mut self,
+        left_frames: &[SplitFrame],
+        right_frames: &[SplitFrame],
+        l_acc: Word,
+        found: Option<(Word, Word)>,
+        r_acc: Word,
+    ) -> Result<AvlSplitKv, RtError> {
+        let l_acc = match self.rejoin_split_side(left_frames, l_acc, true) {
             Ok(w) => w,
             Err(err) => {
                 self.release_live(r_acc);
-                if let Some(v) = found {
+                if let Some((k, v)) = found {
+                    self.release_live(k);
                     self.release_live(v);
                 }
                 return Err(err);
             }
         };
-        let r_acc = match self.rejoin_split_side(&right_frames[..right_len], r_acc, false) {
+        let r_acc = match self.rejoin_split_side(right_frames, r_acc, false) {
             Ok(w) => w,
             Err(err) => {
                 self.release_live(l_acc);
-                if let Some(v) = found {
+                if let Some((k, v)) = found {
+                    self.release_live(k);
                     self.release_live(v);
                 }
                 return Err(err);
@@ -230,11 +317,27 @@ impl RtHeap {
             results.push(base);
             return Ok(());
         }
+        let (size_a, _) = self.pmap_node_meta(a);
+        let (size_b, _) = self.pmap_node_meta(b);
+        if size_a >= size_b {
+            self.step_combine_split_a(op, a, b, tasks)
+        } else {
+            self.step_combine_split_b(op, a, b, tasks)
+        }
+    }
+
+    fn step_combine_split_a(
+        &mut self,
+        op: CombineOp,
+        a: Word,
+        b: Word,
+        tasks: &mut Vec<CombineTask>,
+    ) -> Result<(), RtError> {
         let Some(b_ptr) = Self::opt_ptr(b) else {
             return Ok(());
         };
         let bb = *self.pmap_node_ref(b_ptr);
-        let (al, opt_av, ar) = match self.avl_split(a, bb.key) {
+        let (al, opt_a_kv, ar) = match self.avl_split_kv(a, bb.key) {
             Ok(parts) => parts,
             Err(err) => {
                 self.release_live(a);
@@ -246,7 +349,8 @@ impl RtHeap {
         self.retain_live(bb.right);
         match op {
             CombineOp::Union => {
-                if let Some(av) = opt_av {
+                if let Some((ak, av)) = opt_a_kv {
+                    self.release_live(ak);
                     self.release_live(av);
                 }
                 self.retain_live(bb.key);
@@ -257,18 +361,15 @@ impl RtHeap {
                 });
             }
             CombineOp::Intersect => {
-                if let Some(av) = opt_av {
-                    self.retain_live(bb.key);
-                    tasks.push(CombineTask::JoinWith {
-                        key: bb.key,
-                        val: av,
-                    });
+                if let Some((ak, av)) = opt_a_kv {
+                    tasks.push(CombineTask::JoinWith { key: ak, val: av });
                 } else {
                     tasks.push(CombineTask::Join2);
                 }
             }
             CombineOp::Diff => {
-                if let Some(av) = opt_av {
+                if let Some((ak, av)) = opt_a_kv {
+                    self.release_live(ak);
                     self.release_live(av);
                 }
                 tasks.push(CombineTask::Join2);
@@ -278,6 +379,76 @@ impl RtHeap {
         self.release_live(b);
         tasks.push(CombineTask::Run { a: ar, b: bb.right });
         tasks.push(CombineTask::Run { a: al, b: bb.left });
+        Ok(())
+    }
+
+    fn step_combine_split_b(
+        &mut self,
+        op: CombineOp,
+        a: Word,
+        b: Word,
+        tasks: &mut Vec<CombineTask>,
+    ) -> Result<(), RtError> {
+        let Some(a_ptr) = Self::opt_ptr(a) else {
+            return Ok(());
+        };
+        let ba = *self.pmap_node_ref(a_ptr);
+        let (bl, opt_b_kv, br) = match self.avl_split_kv(b, ba.key) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.release_live(a);
+                self.release_live(b);
+                return Err(err);
+            }
+        };
+        self.retain_live(ba.left);
+        self.retain_live(ba.right);
+        match op {
+            CombineOp::Union => {
+                if let Some((bk, bv)) = opt_b_kv {
+                    tasks.push(CombineTask::JoinWith { key: bk, val: bv });
+                } else {
+                    self.retain_live(ba.key);
+                    self.retain_live(ba.val);
+                    tasks.push(CombineTask::JoinWith {
+                        key: ba.key,
+                        val: ba.val,
+                    });
+                }
+            }
+            CombineOp::Intersect => {
+                if let Some((bk, bv)) = opt_b_kv {
+                    self.release_live(bk);
+                    self.release_live(bv);
+                    self.retain_live(ba.key);
+                    self.retain_live(ba.val);
+                    tasks.push(CombineTask::JoinWith {
+                        key: ba.key,
+                        val: ba.val,
+                    });
+                } else {
+                    tasks.push(CombineTask::Join2);
+                }
+            }
+            CombineOp::Diff => {
+                if let Some((bk, bv)) = opt_b_kv {
+                    self.release_live(bk);
+                    self.release_live(bv);
+                    tasks.push(CombineTask::Join2);
+                } else {
+                    self.retain_live(ba.key);
+                    self.retain_live(ba.val);
+                    tasks.push(CombineTask::JoinWith {
+                        key: ba.key,
+                        val: ba.val,
+                    });
+                }
+            }
+        }
+        self.release_live(a);
+        self.release_live(b);
+        tasks.push(CombineTask::Run { a: ba.right, b: br });
+        tasks.push(CombineTask::Run { a: ba.left, b: bl });
         Ok(())
     }
 

@@ -42,8 +42,12 @@ pub unsafe extern "C" fn zed_rt_pmap_len(ctx: *const RtContext, map: Word) -> i6
 
 /// Looks up `key` in `map`, returning the mapped value or `#notFound` / error atom.
 ///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `map` remains live;
+/// callers keeping a mapped heap value past `map`'s release must retain it via `zed_rt_inc_rc`.
+///
 /// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `map` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI PMap lookup")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_pmap_get(ctx: *const RtContext, map: Word, key: Word) -> Word {

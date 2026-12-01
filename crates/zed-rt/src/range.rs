@@ -18,13 +18,14 @@ pub struct RangeIter {
 }
 
 impl RangeIter {
-    /// Returns the number of remaining elements for finite ranges, or `None` for open ranges.
+    /// Returns the number of remaining elements for finite ranges, `Some(0)` if
+    /// exhausted (including open ranges that overflowed `i64`), or `None` for live open ranges.
     #[must_use]
     pub const fn remaining(&self) -> Option<u128> {
         match (self.finite_len, self.next_idx) {
+            (_, None) => Some(0),
             (Some(total), Some(idx)) => Some(total.saturating_sub(idx as u128)),
-            (Some(_), None) => Some(0),
-            (None, _) => None,
+            (None, Some(_)) => None,
         }
     }
 }
@@ -44,7 +45,9 @@ impl Iterator for RangeIter {
             self.next_idx = None;
             return None;
         };
-        self.next_idx = idx.checked_add(1);
+        self.next_idx = idx
+            .checked_add(1)
+            .filter(|&n| self.finite_len.is_some() || range_value_at(self.body, n).is_some());
         Some(out)
     }
 }
@@ -84,6 +87,23 @@ pub(crate) fn exact_finite_len(body: RangeBody) -> Option<u128> {
         }
     };
     Some(count)
+}
+
+/// Extensional lexicographic ordering key for `ObjTag::Range`:
+/// `None` for empty ranges (`< Some(...)`), otherwise `(start, is_multi, step_if_multi, len_rank)`
+/// where finite lengths `(0, len)` sort strictly before open `(1, 0)`.
+pub(crate) fn range_extensional_key(body: RangeBody) -> Option<(i64, bool, i64, (u8, u128))> {
+    let len = exact_finite_len(body);
+    if len == Some(0) {
+        return None;
+    }
+    let is_multi = len != Some(1);
+    let step_key = if is_multi { body.step } else { 0 };
+    let len_rank = match len {
+        Some(n) => (0, n),
+        None => (1, 0),
+    };
+    Some((body.start, is_multi, step_key, len_rank))
 }
 
 fn range_oob(idx: u128, len: u128) -> RtError {

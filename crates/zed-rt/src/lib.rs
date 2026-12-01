@@ -59,11 +59,14 @@ pub mod range;
 pub mod record;
 pub mod replay;
 mod replay_codec;
+mod replay_err;
+mod replay_record;
 pub mod rope;
 mod rope_balance;
 pub mod stack;
 pub mod word;
 pub mod word_cmp;
+mod word_cmp_key;
 
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
 pub use heap_coll::{

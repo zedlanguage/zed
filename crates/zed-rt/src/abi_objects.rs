@@ -49,8 +49,12 @@ pub unsafe extern "C" fn zed_rt_tuple_len(ctx: *const RtContext, word: Word) -> 
 
 /// Reads element `idx` of a tuple (returns error atom if out of bounds or wrong tag).
 ///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `word` remains live;
+/// callers keeping a heap element past `word`'s release must retain it via `zed_rt_inc_rc`.
+///
 /// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `word` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI tuple element lookup")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_tuple_get(ctx: *const RtContext, word: Word, idx: usize) -> Word {
@@ -110,10 +114,32 @@ pub unsafe extern "C" fn zed_rt_array_new(
     }
 }
 
-/// Reads element `idx` of an array (returns error atom if out of bounds or wrong tag).
+/// Returns the element count of a flat array, or `-1` on error.
 ///
 /// # Safety
 /// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI array length query")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_array_len(ctx: *const RtContext, word: Word) -> i64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap
+        .array_items(word)
+        .ok()
+        .and_then(|s| i64::try_from(s.len()).ok())
+        .unwrap_or(-1)
+}
+
+/// Reads element `idx` of an array (returns error atom if out of bounds or wrong tag).
+///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `word` remains live;
+/// callers keeping a heap element past `word`'s release must retain it via `zed_rt_inc_rc`.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `word` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI array element lookup")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_array_get(ctx: *const RtContext, word: Word, idx: usize) -> Word {
@@ -190,8 +216,12 @@ pub unsafe extern "C" fn zed_rt_atom_payload_tag(ctx: *const RtContext, word: Wo
 
 /// Returns the payload [`Word`] of an `AtomPayload`, or `#typeMismatch`.
 ///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `word` remains live;
+/// callers keeping a heap payload past `word`'s release must retain it via `zed_rt_inc_rc`.
+///
 /// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `word` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI atom payload getter")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_atom_payload_get(ctx: *const RtContext, word: Word) -> Word {
@@ -263,8 +293,12 @@ pub unsafe extern "C" fn zed_rt_closure_arity(ctx: *const RtContext, word: Word)
 
 /// Reads captured slot `idx` of a closure, or returns an error atom.
 ///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `word` remains live;
+/// callers keeping a captured heap value past `word`'s release must retain it via `zed_rt_inc_rc`.
+///
 /// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `word` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI closure capture lookup")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_closure_capture(
@@ -318,8 +352,12 @@ pub unsafe extern "C" fn zed_rt_record_new(
 
 /// Reads field `field_id` of a record in `O(log F)`, or returns an error atom.
 ///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `word` remains live;
+/// callers keeping a heap field value past `word`'s release must retain it via `zed_rt_inc_rc`.
+///
 /// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `word` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI record field lookup")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_record_get(

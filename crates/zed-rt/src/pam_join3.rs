@@ -5,11 +5,10 @@
 //! monomorphization bloat across distinct call sites.
 
 use crate::pam_bulk::{
-    SetTask, drain_set_tasks, finish_join_task, map_entries_raw, retain_root_pair,
-    split_around_pivot,
+    SetTask, SetWorkGuard, finish_join_task, map_entries_raw, retain_root_pair, split_around_pivot,
 };
 use crate::pam_monoid::AugMonoid;
-use crate::pam_node::{NodePtr, OptNode, node_size, release_opt};
+use crate::pam_node::{NodePtr, OptNode, OwnedNodePairGuard, node_size, release_opt};
 use crate::pam_types::{Join3Policy, JoinRegion, PamBudget, PamError, PamOrder, RegionPolicy};
 
 /// Iterative `O(m log(n/m + 1))` heterogeneous intersection.
@@ -31,24 +30,23 @@ where
     O: PamOrder<K>,
 {
     let (ra, rb) = retain_root_pair(a_root, b_root);
-    let mut tasks: Vec<SetTask<K, V1, M1, V2, M2, V3>> = vec![SetTask::Run { a: ra, b: rb }];
-    let mut results: Vec<OptNode<K, V3, M3>> = Vec::new();
-    while let Some(task) = tasks.pop() {
-        let step = match task {
+    let mut g = SetWorkGuard {
+        tasks: vec![SetTask::Run { a: ra, b: rb }],
+        results: Vec::new(),
+        budget,
+    };
+    while let Some(task) = g.tasks.pop() {
+        match task {
             SetTask::Run { a, b } => {
-                step_intersect_run(a, b, ord, combine, &mut tasks, &mut results, budget)
+                step_intersect_run(a, b, ord, combine, &mut g.tasks, &mut g.results, g.budget)?;
             }
             SetTask::JoinWith { key, val } => {
-                finish_join_task(Some((key, val)), &mut results, budget)
+                finish_join_task(Some((key, val)), &mut g.results, g.budget)?;
             }
-            SetTask::Join2 => finish_join_task(None, &mut results, budget),
-        };
-        if let Err(err) = step {
-            drain_set_tasks(tasks, results, budget);
-            return Err(err);
+            SetTask::Join2 => finish_join_task(None, &mut g.results, g.budget)?,
         }
     }
-    Ok(results.pop().flatten())
+    Ok(g.finish())
 }
 
 fn step_intersect_run<K, V1, M1, V2, M2, V3, M3, O>(
@@ -78,16 +76,8 @@ where
     };
     if node_size(Some(a_ptr)) >= node_size(Some(b_ptr)) {
         let sp = split_around_pivot(a_ptr, b_ptr, ord, budget)?;
-        match sp.other_val {
-            Some(av) => {
-                let val = combine(&sp.pivot_key, &av, &sp.pivot_val);
-                tasks.push(SetTask::JoinWith {
-                    key: sp.pivot_key,
-                    val,
-                });
-            }
-            None => tasks.push(SetTask::Join2),
-        }
+        let join_idx = tasks.len();
+        tasks.push(SetTask::Join2);
         tasks.push(SetTask::Run {
             a: sp.other_right,
             b: sp.pivot_right,
@@ -96,18 +86,17 @@ where
             a: sp.other_left,
             b: sp.pivot_left,
         });
+        if let Some(av) = sp.other_val {
+            let val = combine(&sp.pivot_key, &av, &sp.pivot_val);
+            tasks[join_idx] = SetTask::JoinWith {
+                key: sp.pivot_key,
+                val,
+            };
+        }
     } else {
         let sp = split_around_pivot(b_ptr, a_ptr, ord, budget)?;
-        match sp.other_val {
-            Some(bv) => {
-                let val = combine(&sp.pivot_key, &sp.pivot_val, &bv);
-                tasks.push(SetTask::JoinWith {
-                    key: sp.pivot_key,
-                    val,
-                });
-            }
-            None => tasks.push(SetTask::Join2),
-        }
+        let join_idx = tasks.len();
+        tasks.push(SetTask::Join2);
         tasks.push(SetTask::Run {
             a: sp.pivot_right,
             b: sp.other_right,
@@ -116,6 +105,13 @@ where
             a: sp.pivot_left,
             b: sp.other_left,
         });
+        if let Some(bv) = sp.other_val {
+            let val = combine(&sp.pivot_key, &sp.pivot_val, &bv);
+            tasks[join_idx] = SetTask::JoinWith {
+                key: sp.pivot_key,
+                val,
+            };
+        }
     }
     Ok(())
 }
@@ -146,9 +142,12 @@ where
     O: PamOrder<K>,
 {
     let (ra, rb) = retain_root_pair(a_root, b_root);
-    let mut tasks: Vec<SetTask<K, V1, M1, V2, M2, V3>> = vec![SetTask::Run { a: ra, b: rb }];
-    let mut results: Vec<OptNode<K, V3, M3>> = Vec::new();
-    while let Some(task) = tasks.pop() {
+    let mut g = SetWorkGuard {
+        tasks: vec![SetTask::Run { a: ra, b: rb }],
+        results: Vec::new(),
+        budget,
+    };
+    while let Some(task) = g.tasks.pop() {
         let step = match task {
             SetTask::Run { a, b } => step_join3_run(
                 a,
@@ -158,17 +157,17 @@ where
                 on_left,
                 on_both,
                 on_right,
-                &mut tasks,
-                &mut results,
-                budget,
+                &mut g.tasks,
+                &mut g.results,
+                g.budget,
             ),
             SetTask::JoinWith { key, val } => {
-                finish_join_task(Some((key, val)), &mut results, budget)
+                finish_join_task(Some((key, val)), &mut g.results, g.budget)
             }
-            SetTask::Join2 => finish_join_task(None, &mut results, budget),
+            SetTask::Join2 => finish_join_task(None, &mut g.results, g.budget),
         };
         if let Err(err) = step {
-            drain_set_tasks(tasks, results, budget);
+            drop(g);
             if let PamError::RegionNotEmpty { region } = err {
                 let canon = canonicalize_empty_region_err(a_root, b_root, ord, policy, region)?;
                 return Err(PamError::RegionNotEmpty { region: canon });
@@ -176,7 +175,7 @@ where
             return Err(err);
         }
     }
-    Ok(results.pop().flatten())
+    Ok(g.finish())
 }
 
 /// Ensures `AssertEmpty` failures report the earliest forbidden region in
@@ -314,29 +313,8 @@ where
     O: PamOrder<K>,
 {
     let sp = split_around_pivot(a_ptr, b_ptr, ord, budget)?;
-    let push_res = match sp.other_val {
-        Some(av) => push_region_task(
-            policy.both,
-            JoinRegion::Both,
-            sp.pivot_key,
-            &mut |k| on_both(k, &av, &sp.pivot_val),
-            tasks,
-        ),
-        None => push_region_task(
-            policy.right_only,
-            JoinRegion::RightOnly,
-            sp.pivot_key,
-            &mut |k| on_right(k, &sp.pivot_val),
-            tasks,
-        ),
-    };
-    if let Err(err) = push_res {
-        release_opt(sp.other_left, budget);
-        release_opt(sp.other_right, budget);
-        release_opt(sp.pivot_left, budget);
-        release_opt(sp.pivot_right, budget);
-        return Err(err);
-    }
+    let join_idx = tasks.len();
+    tasks.push(SetTask::Join2);
     tasks.push(SetTask::Run {
         a: sp.other_right,
         b: sp.pivot_right,
@@ -345,7 +323,24 @@ where
         a: sp.other_left,
         b: sp.pivot_left,
     });
-    Ok(())
+    match sp.other_val {
+        Some(av) => fill_region_task(
+            policy.both,
+            JoinRegion::Both,
+            sp.pivot_key,
+            &mut |k| on_both(k, &av, &sp.pivot_val),
+            tasks,
+            join_idx,
+        ),
+        None => fill_region_task(
+            policy.right_only,
+            JoinRegion::RightOnly,
+            sp.pivot_key,
+            &mut |k| on_right(k, &sp.pivot_val),
+            tasks,
+            join_idx,
+        ),
+    }
 }
 
 #[expect(
@@ -371,29 +366,8 @@ where
     O: PamOrder<K>,
 {
     let sp = split_around_pivot(b_ptr, a_ptr, ord, budget)?;
-    let push_res = match sp.other_val {
-        Some(bv) => push_region_task(
-            policy.both,
-            JoinRegion::Both,
-            sp.pivot_key,
-            &mut |k| on_both(k, &sp.pivot_val, &bv),
-            tasks,
-        ),
-        None => push_region_task(
-            policy.left_only,
-            JoinRegion::LeftOnly,
-            sp.pivot_key,
-            &mut |k| on_left(k, &sp.pivot_val),
-            tasks,
-        ),
-    };
-    if let Err(err) = push_res {
-        release_opt(sp.pivot_left, budget);
-        release_opt(sp.pivot_right, budget);
-        release_opt(sp.other_left, budget);
-        release_opt(sp.other_right, budget);
-        return Err(err);
-    }
+    let join_idx = tasks.len();
+    tasks.push(SetTask::Join2);
     tasks.push(SetTask::Run {
         a: sp.pivot_right,
         b: sp.other_right,
@@ -402,7 +376,24 @@ where
         a: sp.pivot_left,
         b: sp.other_left,
     });
-    Ok(())
+    match sp.other_val {
+        Some(bv) => fill_region_task(
+            policy.both,
+            JoinRegion::Both,
+            sp.pivot_key,
+            &mut |k| on_both(k, &sp.pivot_val, &bv),
+            tasks,
+            join_idx,
+        ),
+        None => fill_region_task(
+            policy.left_only,
+            JoinRegion::LeftOnly,
+            sp.pivot_key,
+            &mut |k| on_left(k, &sp.pivot_val),
+            tasks,
+            join_idx,
+        ),
+    }
 }
 
 fn handle_one_sided<K, VIn, MIn, VOut, MOut>(
@@ -417,29 +408,25 @@ where
     MIn: AugMonoid<K, VIn>,
     MOut: AugMonoid<K, VOut>,
 {
+    let guard = OwnedNodePairGuard::<K, VIn, MIn, VIn, MIn> {
+        a: node,
+        b: None,
+        budget,
+    };
     match policy {
-        RegionPolicy::Drop => {
-            release_opt(node, budget);
-            Ok(None)
-        }
-        RegionPolicy::AssertEmpty => {
-            release_opt(node, budget);
-            Err(PamError::RegionNotEmpty { region })
-        }
-        RegionPolicy::Keep => {
-            let res = map_entries_raw(node, |k, v| f(k, v), budget);
-            release_opt(node, budget);
-            res
-        }
+        RegionPolicy::Drop => Ok(None),
+        RegionPolicy::AssertEmpty => Err(PamError::RegionNotEmpty { region }),
+        RegionPolicy::Keep => map_entries_raw(node, |k, v| f(k, v), guard.budget),
     }
 }
 
-fn push_region_task<K, V1, M1, V2, M2, V3>(
+fn fill_region_task<K, V1, M1, V2, M2, V3>(
     policy: RegionPolicy,
     region: JoinRegion,
     key: K,
     make_val: &mut dyn FnMut(&K) -> V3,
-    tasks: &mut Vec<SetTask<K, V1, M1, V2, M2, V3>>,
+    tasks: &mut [SetTask<K, V1, M1, V2, M2, V3>],
+    join_idx: usize,
 ) -> Result<(), PamError>
 where
     M1: AugMonoid<K, V1>,
@@ -448,13 +435,10 @@ where
     match policy {
         RegionPolicy::Keep => {
             let val = make_val(&key);
-            tasks.push(SetTask::JoinWith { key, val });
+            tasks[join_idx] = SetTask::JoinWith { key, val };
             Ok(())
         }
-        RegionPolicy::Drop => {
-            tasks.push(SetTask::Join2);
-            Ok(())
-        }
+        RegionPolicy::Drop => Ok(()),
         RegionPolicy::AssertEmpty => Err(PamError::RegionNotEmpty { region }),
     }
 }

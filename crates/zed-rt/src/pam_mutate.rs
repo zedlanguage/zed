@@ -7,8 +7,9 @@ use crate::pam_balance::wb_balance_owned;
 use crate::pam_join::pop_min_owned;
 use crate::pam_monoid::AugMonoid;
 use crate::pam_node::{
-    NodePtr, OptNode, alloc_node, is_unique_ptr, node_mut, node_ref, record_reuse_opt,
-    refresh_node, release_opt, retain_live_opt, retain_live_ptr, unpack_unique_node,
+    NodePtr, OptNode, OwnedNodePairGuard, alloc_node, is_unique_ptr, node_mut, node_ref,
+    record_reuse_opt, refresh_node, release_opt, retain_live_opt, retain_live_ptr,
+    unpack_unique_node,
 };
 use crate::pam_types::{MAX_WB_DEPTH, PamBudget, PamError, PamOrder};
 
@@ -97,12 +98,15 @@ where
         return alloc_node(key, val, None, None, budget);
     };
     let mut path = [(first, false); MAX_WB_DEPTH];
-    let (depth, unique_prefix, found_ptr) = match find_path(first, ord, &key, &mut path) {
-        Ok(res) => res,
-        Err(err) => {
-            release_opt(Some(first), budget);
-            return Err(err);
-        }
+    let (depth, unique_prefix, found_ptr) = {
+        let mut guard = OwnedNodePairGuard {
+            a: Some(first),
+            b: OptNode::<K, V, M>::None,
+            budget,
+        };
+        let res = find_path(first, ord, &key, &mut path)?;
+        let _ = guard.a.take();
+        res
     };
     let (child, rebalance) = match found_ptr {
         Some(ptr) if unique_prefix == depth && is_unique_ptr(ptr) => {
@@ -190,12 +194,15 @@ where
         return Ok((None, None));
     };
     let mut path = [(first, false); MAX_WB_DEPTH];
-    let (depth, unique_prefix, found_ptr) = match find_path(first, ord, key, &mut path) {
-        Ok(res) => res,
-        Err(err) => {
-            release_opt(Some(first), budget);
-            return Err(err);
-        }
+    let (depth, unique_prefix, found_ptr) = {
+        let mut guard = OwnedNodePairGuard {
+            a: Some(first),
+            b: OptNode::<K, V, M>::None,
+            budget,
+        };
+        let res = find_path(first, ord, key, &mut path)?;
+        let _ = guard.a.take();
+        res
     };
     let Some(target_ptr) = found_ptr else {
         return Ok((Some(first), None));

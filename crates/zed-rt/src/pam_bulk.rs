@@ -4,7 +4,8 @@
 use crate::pam_join::{join_owned, join2_owned};
 use crate::pam_monoid::AugMonoid;
 use crate::pam_node::{
-    NodePtr, OptNode, alloc_node, node_ref, node_size, release_opt, retain_live_opt,
+    NodePtr, NodeVecGuard, OptNode, OwnedNodePairGuard, alloc_node, node_ref, node_size,
+    release_opt, retain_live_opt,
 };
 use crate::pam_split::split_borrowed;
 use crate::pam_types::{PamBudget, PamError, PamOrder};
@@ -87,22 +88,19 @@ where
     MB: AugMonoid<K, VB>,
     O: PamOrder<K>,
 {
+    let guard = OwnedNodePairGuard {
+        a: Some(other),
+        b: Some(pivot),
+        budget,
+    };
     let (pk, pv, pl, pr) = {
         let n = node_ref(pivot);
         (n.key.clone(), n.val.clone(), n.left, n.right)
     };
-    let (ol, opt_ov, or) = match split_borrowed(Some(other), ord, &pk, budget) {
-        Ok(parts) => parts,
-        Err(err) => {
-            release_opt(Some(other), budget);
-            release_opt(Some(pivot), budget);
-            return Err(err);
-        }
-    };
+    let (ol, opt_ov, or) = split_borrowed(Some(other), ord, &pk, guard.budget)?;
     let pl_o = retain_live_opt(pl);
     let pr_o = retain_live_opt(pr);
-    release_opt(Some(other), budget);
-    release_opt(Some(pivot), budget);
+    drop(guard);
     Ok(SplitPivotResult {
         pivot_key: pk,
         pivot_val: pv,
@@ -143,35 +141,69 @@ where
         Build { key: K, val: VOut },
     }
     let mut tasks = vec![MapTask::Visit(src)];
-    let mut built: Vec<OptNode<K, VOut, MOut>> = Vec::new();
+    let mut built = NodeVecGuard {
+        nodes: Vec::new(),
+        budget,
+    };
     while let Some(task) = tasks.pop() {
         match task {
-            MapTask::Visit(None) => built.push(None),
+            MapTask::Visit(None) => built.nodes.push(None),
             MapTask::Visit(Some(ptr)) => {
                 let n = node_ref(ptr);
+                let (l, r) = (n.left, n.right);
                 let key = n.key.clone();
                 let val = f(&n.key, &n.val);
-                let (l, r) = (n.left, n.right);
                 tasks.push(MapTask::Build { key, val });
                 tasks.push(MapTask::Visit(r));
                 tasks.push(MapTask::Visit(l));
             }
             MapTask::Build { key, val } => {
-                let right = built.pop().flatten();
-                let left = built.pop().flatten();
-                match alloc_node(key, val, left, right, budget) {
-                    Ok(p) => built.push(Some(p)),
-                    Err(err) => {
-                        for node in built {
-                            release_opt(node, budget);
-                        }
-                        return Err(err);
-                    }
-                }
+                let right = built.nodes.pop().flatten();
+                let left = built.nodes.pop().flatten();
+                let p = alloc_node(key, val, left, right, built.budget)?;
+                built.nodes.push(Some(p));
             }
         }
     }
-    Ok(built.pop().flatten())
+    Ok(built.finish())
+}
+
+pub(crate) struct SetWorkGuard<'a, 'b, K, V1, M1, V2, M2, VOut, MOut>
+where
+    M1: AugMonoid<K, V1>,
+    M2: AugMonoid<K, V2>,
+    MOut: AugMonoid<K, VOut>,
+{
+    pub(crate) tasks: Vec<SetTask<K, V1, M1, V2, M2, VOut>>,
+    pub(crate) results: Vec<OptNode<K, VOut, MOut>>,
+    pub(crate) budget: &'a mut Option<&'b mut PamBudget>,
+}
+
+impl<K, V1, M1, V2, M2, VOut, MOut> SetWorkGuard<'_, '_, K, V1, M1, V2, M2, VOut, MOut>
+where
+    M1: AugMonoid<K, V1>,
+    M2: AugMonoid<K, V2>,
+    MOut: AugMonoid<K, VOut>,
+{
+    pub(crate) fn finish(mut self) -> OptNode<K, VOut, MOut> {
+        let out = self.results.pop().flatten();
+        let _ = std::mem::take(&mut self.tasks);
+        let _ = std::mem::take(&mut self.results);
+        out
+    }
+}
+
+impl<K, V1, M1, V2, M2, VOut, MOut> Drop for SetWorkGuard<'_, '_, K, V1, M1, V2, M2, VOut, MOut>
+where
+    M1: AugMonoid<K, V1>,
+    M2: AugMonoid<K, V2>,
+    MOut: AugMonoid<K, VOut>,
+{
+    fn drop(&mut self) {
+        let tasks = std::mem::take(&mut self.tasks);
+        let results = std::mem::take(&mut self.results);
+        drain_set_tasks(tasks, results, self.budget);
+    }
 }
 
 /// Iterative `O(m log(n/m + 1))` union with custom collision combiner `combine(k, v_a, v_b)`.
@@ -189,24 +221,48 @@ where
     O: PamOrder<K>,
 {
     let (ra, rb) = retain_root_pair(a_root, b_root);
-    let mut tasks: Vec<SetTask<K, V, M, V, M, V>> = vec![SetTask::Run { a: ra, b: rb }];
-    let mut results: Vec<OptNode<K, V, M>> = Vec::new();
-    while let Some(task) = tasks.pop() {
-        let step = match task {
+    let mut g = SetWorkGuard {
+        tasks: vec![SetTask::Run { a: ra, b: rb }],
+        results: Vec::new(),
+        budget,
+    };
+    while let Some(task) = g.tasks.pop() {
+        match task {
             SetTask::Run { a, b } => {
-                step_union_run(a, b, ord, &mut combine, &mut tasks, &mut results, budget)
+                step_union_run(
+                    a,
+                    b,
+                    ord,
+                    &mut combine,
+                    &mut g.tasks,
+                    &mut g.results,
+                    g.budget,
+                )?;
             }
             SetTask::JoinWith { key, val } => {
-                finish_join_task(Some((key, val)), &mut results, budget)
+                finish_join_task(Some((key, val)), &mut g.results, g.budget)?;
             }
-            SetTask::Join2 => Ok(()),
-        };
-        if let Err(err) = step {
-            drain_set_tasks(tasks, results, budget);
-            return Err(err);
+            SetTask::Join2 => {}
         }
     }
-    Ok(results.pop().flatten())
+    Ok(g.finish())
+}
+
+fn push_same_split_runs<K, V, M: AugMonoid<K, V>>(
+    split_a: bool,
+    other_left: OptNode<K, V, M>,
+    other_right: OptNode<K, V, M>,
+    pivot_left: OptNode<K, V, M>,
+    pivot_right: OptNode<K, V, M>,
+    tasks: &mut Vec<SetTask<K, V, M, V, M, V>>,
+) {
+    let ((ar, br), (al, bl)) = if split_a {
+        ((other_right, pivot_right), (other_left, pivot_left))
+    } else {
+        ((pivot_right, other_right), (pivot_left, other_left))
+    };
+    tasks.push(SetTask::Run { a: ar, b: br });
+    tasks.push(SetTask::Run { a: al, b: bl });
 }
 
 fn step_union_run<K, V, M, O>(
@@ -239,34 +295,25 @@ where
         (b_ptr, a_ptr)
     };
     let sp = split_around_pivot(other, pivot, ord, budget)?;
+    let join_idx = tasks.len();
+    tasks.push(SetTask::Join2);
+    push_same_split_runs(
+        split_a,
+        sp.other_left,
+        sp.other_right,
+        sp.pivot_left,
+        sp.pivot_right,
+        tasks,
+    );
     let merged_val = match sp.other_val {
         Some(ov) if split_a => combine(&sp.pivot_key, &ov, &sp.pivot_val),
         Some(ov) => combine(&sp.pivot_key, &sp.pivot_val, &ov),
         None => sp.pivot_val,
     };
-    tasks.push(SetTask::JoinWith {
+    tasks[join_idx] = SetTask::JoinWith {
         key: sp.pivot_key,
         val: merged_val,
-    });
-    if split_a {
-        tasks.push(SetTask::Run {
-            a: sp.other_right,
-            b: sp.pivot_right,
-        });
-        tasks.push(SetTask::Run {
-            a: sp.other_left,
-            b: sp.pivot_left,
-        });
-    } else {
-        tasks.push(SetTask::Run {
-            a: sp.pivot_right,
-            b: sp.other_right,
-        });
-        tasks.push(SetTask::Run {
-            a: sp.pivot_left,
-            b: sp.other_left,
-        });
-    }
+    };
     Ok(())
 }
 
@@ -284,22 +331,23 @@ where
     O: PamOrder<K>,
 {
     let (ra, rb) = retain_root_pair(a_root, b_root);
-    let mut tasks: Vec<SetTask<K, V, M, V, M, V>> = vec![SetTask::Run { a: ra, b: rb }];
-    let mut results: Vec<OptNode<K, V, M>> = Vec::new();
-    while let Some(task) = tasks.pop() {
-        let step = match task {
-            SetTask::Run { a, b } => step_sym_diff_run(a, b, ord, &mut tasks, &mut results, budget),
-            SetTask::JoinWith { key, val } => {
-                finish_join_task(Some((key, val)), &mut results, budget)
+    let mut g = SetWorkGuard {
+        tasks: vec![SetTask::Run { a: ra, b: rb }],
+        results: Vec::new(),
+        budget,
+    };
+    while let Some(task) = g.tasks.pop() {
+        match task {
+            SetTask::Run { a, b } => {
+                step_sym_diff_run(a, b, ord, &mut g.tasks, &mut g.results, g.budget)?;
             }
-            SetTask::Join2 => finish_join_task(None, &mut results, budget),
-        };
-        if let Err(err) = step {
-            drain_set_tasks(tasks, results, budget);
-            return Err(err);
+            SetTask::JoinWith { key, val } => {
+                finish_join_task(Some((key, val)), &mut g.results, g.budget)?;
+            }
+            SetTask::Join2 => finish_join_task(None, &mut g.results, g.budget)?,
         }
     }
-    Ok(results.pop().flatten())
+    Ok(g.finish())
 }
 
 fn step_sym_diff_run<K, V, M, O>(
@@ -345,25 +393,14 @@ where
             val: sp.pivot_val,
         });
     }
-    if split_a {
-        tasks.push(SetTask::Run {
-            a: sp.other_right,
-            b: sp.pivot_right,
-        });
-        tasks.push(SetTask::Run {
-            a: sp.other_left,
-            b: sp.pivot_left,
-        });
-    } else {
-        tasks.push(SetTask::Run {
-            a: sp.pivot_right,
-            b: sp.other_right,
-        });
-        tasks.push(SetTask::Run {
-            a: sp.pivot_left,
-            b: sp.other_left,
-        });
-    }
+    push_same_split_runs(
+        split_a,
+        sp.other_left,
+        sp.other_right,
+        sp.pivot_left,
+        sp.pivot_right,
+        tasks,
+    );
     Ok(())
 }
 
@@ -383,22 +420,23 @@ where
     O: PamOrder<K>,
 {
     let (ra, rb) = retain_root_pair(a_root, b_root);
-    let mut tasks: Vec<SetTask<K, V1, M1, V2, M2, V1>> = vec![SetTask::Run { a: ra, b: rb }];
-    let mut results: Vec<OptNode<K, V1, M1>> = Vec::new();
-    while let Some(task) = tasks.pop() {
-        let step = match task {
-            SetTask::Run { a, b } => step_diff_run(a, b, ord, &mut tasks, &mut results, budget),
-            SetTask::JoinWith { key, val } => {
-                finish_join_task(Some((key, val)), &mut results, budget)
+    let mut g = SetWorkGuard {
+        tasks: vec![SetTask::Run { a: ra, b: rb }],
+        results: Vec::new(),
+        budget,
+    };
+    while let Some(task) = g.tasks.pop() {
+        match task {
+            SetTask::Run { a, b } => {
+                step_diff_run(a, b, ord, &mut g.tasks, &mut g.results, g.budget)?;
             }
-            SetTask::Join2 => finish_join_task(None, &mut results, budget),
-        };
-        if let Err(err) = step {
-            drain_set_tasks(tasks, results, budget);
-            return Err(err);
+            SetTask::JoinWith { key, val } => {
+                finish_join_task(Some((key, val)), &mut g.results, g.budget)?;
+            }
+            SetTask::Join2 => finish_join_task(None, &mut g.results, g.budget)?,
         }
     }
-    Ok(results.pop().flatten())
+    Ok(g.finish())
 }
 
 fn step_diff_run<K, V1, M1, V2, M2, O>(

@@ -10,15 +10,25 @@ use crate::pam_types::{PamBudget, PamError};
 /// Proven upper bound on heavy-first iterative drop stack depth (`S(63) = 2^64 - 1`).
 const MAX_DROP_STACK: usize = 64;
 
-/// Internal reference-counted node of a persistent weight-balanced augmented tree.
-pub(crate) struct PamNode<K, V, M: AugMonoid<K, V>> {
-    pub(crate) rc: u64,
+/// Immutable/payload body of a [`PamNode`], physically byte-disjoint from `rc: u64`.
+pub(crate) struct PamBody<K, V, M: AugMonoid<K, V>> {
     pub(crate) size: u64,
-    pub(crate) left: Option<NonNull<Self>>,
-    pub(crate) right: Option<NonNull<Self>>,
+    pub(crate) budgeted: bool,
+    pub(crate) left: Option<NonNull<PamNode<K, V, M>>>,
+    pub(crate) right: Option<NonNull<PamNode<K, V, M>>>,
     pub(crate) key: K,
     pub(crate) val: V,
     pub(crate) summary: M::Summary,
+}
+
+/// Internal reference-counted node of a persistent weight-balanced augmented tree.
+///
+/// `#[repr(C)]` keeps `rc: u64` strictly byte-disjoint from `body`, so `&PamBody`
+/// references never alias raw `rc` updates under Stacked/Tree Borrows.
+#[repr(C)]
+pub(crate) struct PamNode<K, V, M: AugMonoid<K, V>> {
+    pub(crate) rc: u64,
+    pub(crate) body: PamBody<K, V, M>,
 }
 
 pub(crate) type NodePtr<K, V, M> = NonNull<PamNode<K, V, M>>;
@@ -27,28 +37,30 @@ pub(crate) type OptNode<K, V, M> = Option<NodePtr<K, V, M>>;
 #[inline]
 pub(crate) fn node_ref<'a, K, V, M: AugMonoid<K, V>>(
     ptr: NodePtr<K, V, M>,
-) -> &'a PamNode<K, V, M> {
+) -> &'a PamBody<K, V, M> {
     #[expect(
         unsafe_code,
-        reason = "borrowing immutable live PamNode metadata/payload via valid NonNull pointer"
+        reason = "borrowing PamNode.body via raw field projection disjoint from rc mutations"
     )]
-    // SAFETY: `ptr` was allocated by `alloc_node` and remains live with `rc >= 1`.
+    // SAFETY: `ptr` was allocated by `alloc_node` and remains live with `rc >= 1`;
+    // `#[repr(C)]` guarantees `body` never overlaps `rc`.
     unsafe {
-        ptr.as_ref()
+        &(*ptr.as_ptr()).body
     }
 }
 
 #[inline]
 pub(crate) fn node_mut<'a, K, V, M: AugMonoid<K, V>>(
-    mut ptr: NodePtr<K, V, M>,
-) -> &'a mut PamNode<K, V, M> {
+    ptr: NodePtr<K, V, M>,
+) -> &'a mut PamBody<K, V, M> {
     #[expect(
         unsafe_code,
-        reason = "mutably borrowing uniquely owned (rc == 1) PamNode during Perceus in-place reuse"
+        reason = "mutably borrowing uniquely owned (rc == 1) PamNode.body during Perceus reuse"
     )]
-    // SAFETY: Caller verified `rc == 1` and holds exclusive ownership of the handle.
+    // SAFETY: Caller verified `rc == 1` and holds exclusive ownership of the handle;
+    // `#[repr(C)]` guarantees `body` never overlaps `rc`.
     unsafe {
-        ptr.as_mut()
+        &mut (*ptr.as_ptr()).body
     }
 }
 
@@ -56,7 +68,7 @@ pub(crate) fn node_mut<'a, K, V, M: AugMonoid<K, V>>(
 pub(crate) fn node_rc<K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> u64 {
     #[expect(
         unsafe_code,
-        reason = "reading PamNode.rc via raw pointer without aliasing &PamNode across RC updates"
+        reason = "reading PamNode.rc via raw pointer without aliasing &PamBody across RC updates"
     )]
     // SAFETY: `ptr` is a live `PamNode` with `rc >= 1`.
     unsafe {
@@ -68,11 +80,11 @@ pub(crate) fn node_rc<K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> u64 {
 pub(crate) fn node_key_ref<'a, K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> &'a K {
     #[expect(
         unsafe_code,
-        reason = "borrowing immutable key field via raw pointer disjoint from rc mutations"
+        reason = "projecting shared &K from immutable PamNode.body.key disjoint from rc"
     )]
-    // SAFETY: `ptr` is a live `PamNode` whose immutable `key` outlives `'a`.
+    // SAFETY: `ptr` is live for `'a`; `body.key` is immutable while live and disjoint from `rc`.
     unsafe {
-        &(*ptr.as_ptr()).key
+        &(*ptr.as_ptr()).body.key
     }
 }
 
@@ -80,11 +92,55 @@ pub(crate) fn node_key_ref<'a, K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) 
 pub(crate) fn node_val_ref<'a, K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> &'a V {
     #[expect(
         unsafe_code,
-        reason = "borrowing immutable val field via raw pointer disjoint from rc mutations"
+        reason = "projecting shared &V from immutable PamNode.body.val disjoint from rc"
     )]
-    // SAFETY: `ptr` is a live `PamNode` whose immutable `val` outlives `'a`.
+    // SAFETY: `ptr` is live for `'a`; `body.val` is immutable while live and disjoint from `rc`.
     unsafe {
-        &(*ptr.as_ptr()).val
+        &(*ptr.as_ptr()).body.val
+    }
+}
+
+/// Returns the leftmost (minimum) key reference in `root` in `O(log n)` time.
+pub(crate) fn min_key_ref<'a, K, V, M: AugMonoid<K, V>>(
+    mut root: OptNode<K, V, M>,
+) -> Option<&'a K> {
+    let mut cur = root.take()?;
+    while let Some(left) = node_ref(cur).left {
+        cur = left;
+    }
+    Some(node_key_ref(cur))
+}
+
+/// Returns the rightmost (maximum) key reference in `root` in `O(log n)` time.
+pub(crate) fn max_key_ref<'a, K, V, M: AugMonoid<K, V>>(
+    mut root: OptNode<K, V, M>,
+) -> Option<&'a K> {
+    let mut cur = root.take()?;
+    while let Some(right) = node_ref(cur).right {
+        cur = right;
+    }
+    Some(node_key_ref(cur))
+}
+
+/// RAII unwind guard releasing two owned child subtrees if a user monoid callback panics.
+struct ChildPairGuard<'a, 'b, K, V, M: AugMonoid<K, V>> {
+    left: OptNode<K, V, M>,
+    right: OptNode<K, V, M>,
+    budget: &'a mut Option<&'b mut PamBudget>,
+}
+
+impl<K, V, M: AugMonoid<K, V>> ChildPairGuard<'_, '_, K, V, M> {
+    fn disarm(mut self) -> (OptNode<K, V, M>, OptNode<K, V, M>) {
+        let out = (self.left.take(), self.right.take());
+        std::mem::forget(self);
+        out
+    }
+}
+
+impl<K, V, M: AugMonoid<K, V>> Drop for ChildPairGuard<'_, '_, K, V, M> {
+    fn drop(&mut self) {
+        release_opt(self.left.take(), self.budget);
+        release_opt(self.right.take(), self.budget);
     }
 }
 
@@ -134,6 +190,24 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
         release_opt(right, budget);
         return Err(err);
     }
+    // Compute user monoid summary BEFORE allocating or charging budget while guarding
+    // owned children against callback unwinds.
+    let (size, summary, left, right) = {
+        let guard = ChildPairGuard {
+            left,
+            right,
+            budget,
+        };
+        let sz = 1 + node_size(guard.left) + node_size(guard.right);
+        let sum = combine_node_summary::<K, V, M>(
+            node_summary_ref(guard.left),
+            &key,
+            &val,
+            node_summary_ref(guard.right),
+        );
+        let (l, r) = guard.disarm();
+        (sz, sum, l, r)
+    };
     #[expect(
         unsafe_code,
         reason = "allocating a single PamNode via global allocator with non-zero Layout"
@@ -147,16 +221,10 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
             bytes: layout.size(),
         });
     };
+    let budgeted = budget.is_some();
     if let Some(b) = budget.as_deref_mut() {
         b.record_alloc(layout.size());
     }
-    let size = 1 + node_size(left) + node_size(right);
-    let summary = combine_node_summary::<K, V, M>(
-        node_summary_ref(left),
-        &key,
-        &val,
-        node_summary_ref(right),
-    );
     let ptr = nn_u8.cast::<PamNode<K, V, M>>();
     #[expect(
         unsafe_code,
@@ -166,12 +234,15 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
     unsafe {
         ptr.as_ptr().write(PamNode {
             rc: 1,
-            size,
-            left,
-            right,
-            key,
-            val,
-            summary,
+            body: PamBody {
+                size,
+                budgeted,
+                left,
+                right,
+                key,
+                val,
+                summary,
+            },
         });
     }
     Ok(ptr)
@@ -282,14 +353,16 @@ pub(crate) fn unpack_unique_node<K, V, M: AugMonoid<K, V>>(
         dealloc(ptr.as_ptr().cast::<u8>(), layout);
         val
     };
-    if let Some(b) = budget.as_deref_mut() {
+    if node.body.budgeted
+        && let Some(b) = budget.as_deref_mut()
+    {
         b.record_free(layout.size());
     }
     UnpackedNode {
-        key: node.key,
-        val: node.val,
-        left: node.left,
-        right: node.right,
+        key: node.body.key,
+        val: node.body.val,
+        left: node.body.left,
+        right: node.body.right,
     }
 }
 
@@ -313,13 +386,16 @@ pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
     while let Some(ptr) = cur {
         #[expect(
             unsafe_code,
-            reason = "decrementing PamNode.rc via raw field pointer without forming &mut PamNode"
+            reason = "decrementing PamNode.rc via raw field pointer without forming &mut PamBody"
         )]
         // SAFETY: `ptr` is an owned live `PamNode` reference with `rc >= 1`; raw field
-        // access to `rc` never invalidates outstanding `&K`/`&V` references on shared nodes.
+        // access to `rc` never invalidates outstanding `&PamBody` references on shared nodes.
         let should_free = unsafe {
             let rc_ptr = &raw mut (*ptr.as_ptr()).rc;
-            if *rc_ptr > 1 {
+            if *rc_ptr == u64::MAX {
+                // Saturated RC is immortal: never decrement to avoid premature free.
+                false
+            } else if *rc_ptr > 1 {
                 *rc_ptr -= 1;
                 false
             } else {
@@ -337,12 +413,12 @@ pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
         )]
         // SAFETY: `rc` just reached 0 so no other reference exists; `ptr::read` takes
         // ownership of `(key, val, summary, left, right)` before `dealloc`.
-        let (left, right) = unsafe {
+        let (budgeted, left, right) = unsafe {
             let owned = ptr.as_ptr().read();
             dealloc(ptr.as_ptr().cast::<u8>(), layout);
-            (owned.left, owned.right)
+            (owned.body.budgeted, owned.body.left, owned.body.right)
         };
-        if let Some(b) = budget.as_deref_mut() {
+        if budgeted && let Some(b) = budget.as_deref_mut() {
             b.record_free(layout.size());
         }
         cur = match (left, right) {
@@ -372,5 +448,49 @@ fn pop_stack<K, V, M: AugMonoid<K, V>>(
     } else {
         *sp -= 1;
         Some(stack[*sp])
+    }
+}
+
+/// RAII guard that releases up to two owned `OptNode` handles on drop unless disarmed.
+pub(crate) struct OwnedNodePairGuard<'a, 'b, K, VA, MA, VB, MB>
+where
+    MA: AugMonoid<K, VA>,
+    MB: AugMonoid<K, VB>,
+{
+    pub(crate) a: OptNode<K, VA, MA>,
+    pub(crate) b: OptNode<K, VB, MB>,
+    pub(crate) budget: &'a mut Option<&'b mut PamBudget>,
+}
+
+impl<K, VA, MA, VB, MB> Drop for OwnedNodePairGuard<'_, '_, K, VA, MA, VB, MB>
+where
+    MA: AugMonoid<K, VA>,
+    MB: AugMonoid<K, VB>,
+{
+    fn drop(&mut self) {
+        release_opt(self.a.take(), self.budget);
+        release_opt(self.b.take(), self.budget);
+    }
+}
+
+/// RAII guard that releases a vector of owned `OptNode` handles on error or unwind.
+pub(crate) struct NodeVecGuard<'a, 'b, K, V, M: AugMonoid<K, V>> {
+    pub(crate) nodes: Vec<OptNode<K, V, M>>,
+    pub(crate) budget: &'a mut Option<&'b mut PamBudget>,
+}
+
+impl<K, V, M: AugMonoid<K, V>> NodeVecGuard<'_, '_, K, V, M> {
+    pub(crate) fn finish(mut self) -> OptNode<K, V, M> {
+        let out = self.nodes.pop().flatten();
+        let _ = std::mem::take(&mut self.nodes);
+        out
+    }
+}
+
+impl<K, V, M: AugMonoid<K, V>> Drop for NodeVecGuard<'_, '_, K, V, M> {
+    fn drop(&mut self) {
+        for node in std::mem::take(&mut self.nodes) {
+            release_opt(node, self.budget);
+        }
     }
 }

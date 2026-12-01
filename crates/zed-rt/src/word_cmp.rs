@@ -13,10 +13,12 @@ use std::cmp::Ordering;
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
-use crate::word::{Word, tag};
+use crate::word::Word;
+use crate::word_cmp_key::{PtrSet, tag_rank};
 
 enum CmpTask {
     Words(Word, Word),
+    MarkEqual(usize, usize),
     Seq {
         a: NonNull<RcHeader>,
         b: NonNull<RcHeader>,
@@ -36,6 +38,13 @@ enum CmpTask {
         stack_b: Vec<NonNull<RcHeader>>,
         compare_vals: bool,
     },
+}
+
+#[inline]
+fn norm_ptr_pair(a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> (usize, usize) {
+    let x = a.as_ptr() as usize;
+    let y = b.as_ptr() as usize;
+    if x <= y { (x, y) } else { (y, x) }
 }
 
 fn compare_limbs(a: &[u64], b: &[u64]) -> Ordering {
@@ -70,46 +79,13 @@ fn i64_parts(n: i64) -> (i8, [u64; 1], usize) {
     }
 }
 
-fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
-    match word.tag {
-        tag::UNIT => 0,
-        tag::BOOL => 1,
-        tag::INT => 2,
-        tag::F64 => 3,
-        tag::ATOM => 4,
-        tag::HEAP_PTR => match heap_tag {
-            Some(ObjTag::BigInt) => 2,
-            Some(ObjTag::AtomPayload) => 4,
-            Some(ObjTag::RopeLeaf | ObjTag::RopeConcat) => 5,
-            Some(ObjTag::BytesBuf | ObjTag::BytesSlice) => 6,
-            Some(ObjTag::Tuple) => 7,
-            Some(ObjTag::Array | ObjTag::PVecRoot) => 8,
-            Some(ObjTag::Record) => 9,
-            Some(ObjTag::PMap) => 10,
-            Some(ObjTag::PSet) => 11,
-            Some(ObjTag::Range) => 12,
-            Some(ObjTag::Closure) => 13,
-            _ => 14,
-        },
-        _ => 15,
-    }
-}
-
 impl RtHeap {
     /// Compares two live [`Word`] values under Zed's canonical structural total order.
     ///
     /// Iterative (`O(1)` native stack) and zero-allocation for scalars, strings, and bytes.
     pub fn cmp_words(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
         if a == b {
-            if a.is_scalar() {
-                return Ok(Ordering::Equal);
-            }
-            if self.header(a)?.tag == ObjTag::Closure {
-                return Err(RtError::TagMismatch {
-                    expected: ObjTag::Tuple,
-                    actual: ObjTag::Closure,
-                });
-            }
+            self.validate_orderable_key(a)?;
             return Ok(Ordering::Equal);
         }
         if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
@@ -118,10 +94,24 @@ impl RtHeap {
         if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
             return Ok(x.total_cmp(&y));
         }
+        let mut equal_memo: PtrSet<(usize, usize)> = PtrSet::default();
+        let mut validated: PtrSet<usize> = PtrSet::default();
+        let mut val_stack: Vec<Word> = Vec::new();
         let mut work = vec![CmpTask::Words(a, b)];
         while let Some(task) = work.pop() {
             let ord = match task {
-                CmpTask::Words(x, y) => self.step_cmp_words(x, y, &mut work)?,
+                CmpTask::Words(x, y) => self.step_cmp_words(
+                    x,
+                    y,
+                    &equal_memo,
+                    &mut validated,
+                    &mut val_stack,
+                    &mut work,
+                )?,
+                CmpTask::MarkEqual(x, y) => {
+                    equal_memo.insert((x, y));
+                    Ordering::Equal
+                }
                 CmpTask::Seq {
                     a: sa,
                     b: sb,
@@ -170,9 +160,13 @@ impl RtHeap {
         &self,
         a: Word,
         b: Word,
+        equal_memo: &PtrSet<(usize, usize)>,
+        validated: &mut PtrSet<usize>,
+        val_stack: &mut Vec<Word>,
         work: &mut Vec<CmpTask>,
     ) -> Result<Ordering, RtError> {
-        if a == b && a.is_scalar() {
+        if a == b {
+            self.validate_orderable_key_into(a, validated, val_stack)?;
             return Ok(Ordering::Equal);
         }
         let ha = self.inspect_heap_word(a)?;
@@ -183,15 +177,16 @@ impl RtHeap {
                 actual: ObjTag::Closure,
             });
         }
-        if a == b {
-            return Ok(Ordering::Equal);
-        }
         let (ra, rb) = (tag_rank(a, ha.map(|x| x.1)), tag_rank(b, hb.map(|x| x.1)));
         if ra != rb {
             return Ok(ra.cmp(&rb));
         }
-        let pa = ha.map(|x| x.0);
-        let pb = hb.map(|x| x.0);
+        let (pa, pb) = (ha.map(|x| x.0), hb.map(|x| x.0));
+        if let (Some(xa), Some(xb)) = (pa, pb)
+            && equal_memo.contains(&norm_ptr_pair(xa, xb))
+        {
+            return Ok(Ordering::Equal);
+        }
         match (ra, pa, pb) {
             (1, _, _) => Ok(a.payload.cmp(&b.payload)),
             (2, _, _) => Ok(self.cmp_exact_ints(a, pa, b, pb)),
@@ -202,6 +197,8 @@ impl RtHeap {
                 .bytes_slice_from_ptr(xa)
                 .cmp(self.bytes_slice_from_ptr(xb))),
             (7 | 8, Some(xa), Some(xb)) => {
+                let (px, py) = norm_ptr_pair(xa, xb);
+                work.push(CmpTask::MarkEqual(px, py));
                 work.push(CmpTask::Seq {
                     a: xa,
                     b: xb,
@@ -212,6 +209,8 @@ impl RtHeap {
                 Ok(Ordering::Equal)
             }
             (9, Some(xa), Some(xb)) => {
+                let (px, py) = norm_ptr_pair(xa, xb);
+                work.push(CmpTask::MarkEqual(px, py));
                 work.push(CmpTask::Rec {
                     a: xa,
                     b: xb,
@@ -221,8 +220,16 @@ impl RtHeap {
                 });
                 Ok(Ordering::Equal)
             }
-            (10, Some(xa), Some(xb)) => Ok(self.enqueue_tree(xa, xb, true, work)),
-            (11, Some(xa), Some(xb)) => Ok(self.enqueue_tree(xa, xb, false, work)),
+            (10, Some(xa), Some(xb)) => {
+                let (px, py) = norm_ptr_pair(xa, xb);
+                work.push(CmpTask::MarkEqual(px, py));
+                Ok(self.enqueue_tree(xa, xb, true, work))
+            }
+            (11, Some(xa), Some(xb)) => {
+                let (px, py) = norm_ptr_pair(xa, xb);
+                work.push(CmpTask::MarkEqual(px, py));
+                Ok(self.enqueue_tree(xa, xb, false, work))
+            }
             (12, Some(xa), Some(xb)) => Ok(self.cmp_ranges(xa, xb)),
             _ => Ok(a.payload.cmp(&b.payload)),
         }
@@ -289,6 +296,10 @@ impl RtHeap {
         }
         match (pay_a, pay_b) {
             (Some(xa), Some(xb)) => {
+                if let (Some(p1), Some(p2)) = (pa, pb) {
+                    let (px, py) = norm_ptr_pair(p1, p2);
+                    work.push(CmpTask::MarkEqual(px, py));
+                }
                 work.push(CmpTask::Words(xa, xb));
                 Ordering::Equal
             }
@@ -474,17 +485,8 @@ impl RtHeap {
     }
 
     fn cmp_ranges(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {
-        let ra = *self.range_body_ref(a);
-        let rb = *self.range_body_ref(b);
-        let ea = crate::range::exact_finite_len(ra) == Some(0);
-        let eb = crate::range::exact_finite_len(rb) == Some(0);
-        match (ea, eb) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => {
-                (ra.flags, ra.start, ra.end, ra.step).cmp(&(rb.flags, rb.start, rb.end, rb.step))
-            }
-        }
+        let ka = crate::range::range_extensional_key(*self.range_body_ref(a));
+        let kb = crate::range::range_extensional_key(*self.range_body_ref(b));
+        ka.cmp(&kb)
     }
 }

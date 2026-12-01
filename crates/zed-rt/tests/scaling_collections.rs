@@ -385,4 +385,68 @@ fn zed_rt_collections_scaling_suite() {
     .unwrap();
     assert_preferred_scaling(&r_range, BytesExpectation::MustAllocate, 1.15);
     assert_eq!(r_range.bytes_ratio, Some(1.0));
+
+    // Symmetric O(m log(n/m + 1)) pmap algebra in `(small, big)` order
+    // (fixed m = 16, n = 2_048 -> 16_384, <= 2.0x work & bytes!).
+    let r_pmap_sub = check_scaling_fresh(
+        "rt_pmap_sublinear_small_left",
+        2_048,
+        3,
+        |n| setup_pmap_sublinear_fixture(n, 16).unwrap(),
+        |fixture| run_pmap_sublinear_small_left(fixture).unwrap(),
+    )
+    .unwrap();
+    assert_preferred_scaling(&r_pmap_sub, BytesExpectation::MustAllocate, 2.0);
+    assert!(
+        r_pmap_sub.work_ratio <= 2.0,
+        "small-left pmap algebra must be sublinear O(m log(n/m + 1)): {:.2}x",
+        r_pmap_sub.work_ratio
+    );
+}
+
+fn setup_pmap_sublinear_fixture(
+    n: usize,
+    m: usize,
+) -> Result<(RtHeap, Word, Word, usize, usize), RtError> {
+    let mut heap = RtHeap::new();
+    let mut big = heap.alloc_pmap_empty()?;
+    for k in 0..n as i64 {
+        big = heap.pmap_insert(big, Word::int(k), Word::int(k + 1))?;
+    }
+    let mut small = heap.alloc_pmap_empty()?;
+    let stride = (n / m.max(1)).max(1) as i64;
+    for i in 0..m {
+        let k = if i % 2 == 0 {
+            i as i64 * stride
+        } else {
+            (n as i64) + i as i64 * 3 + 1
+        };
+        small = heap.pmap_insert(small, Word::int(k), Word::int(i as i64 + 7))?;
+    }
+    Ok((heap, small, big, n, m))
+}
+
+fn run_pmap_sublinear_small_left(
+    (mut heap, small, big, n, m): (RtHeap, Word, Word, usize, usize),
+) -> Result<u64, RtError> {
+    let mut acc = 0u64;
+    for _ in 0..80 {
+        let u = heap.pmap_union(small, big)?;
+        let inter = heap.pmap_intersect(small, big)?;
+        let diff = heap.pmap_diff(small, big)?;
+        assert_eq!(heap.pmap_len(u)?, (n + m / 2) as u64);
+        assert_eq!(heap.pmap_len(inter)?, (m / 2) as u64);
+        assert_eq!(heap.pmap_len(diff)?, (m / 2) as u64);
+        acc = acc
+            .wrapping_add(heap.pmap_len(u)?)
+            .wrapping_add(heap.pmap_len(inter)?)
+            .wrapping_add(heap.pmap_len(diff)?);
+        heap.dec_rc(u)?;
+        heap.dec_rc(inter)?;
+        heap.dec_rc(diff)?;
+    }
+    heap.dec_rc(small)?;
+    heap.dec_rc(big)?;
+    assert_eq!(heap.live_objects(), 0);
+    Ok(acc)
 }

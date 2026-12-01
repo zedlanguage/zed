@@ -2,7 +2,8 @@
 
 use crate::port_cap::{ClockReading, PortError};
 
-const REPLAY_MAGIC: [u8; 8] = *b"ZEDRLOG1";
+const REPLAY_MAGIC_V1: [u8; 8] = *b"ZEDRLOG1";
+const REPLAY_MAGIC_V2: [u8; 8] = *b"ZEDRLOG2";
 
 const TAG_STDIN_READ: u8 = 1;
 const TAG_FILE_READ: u8 = 2;
@@ -11,13 +12,22 @@ const TAG_STDOUT_WRITE: u8 = 4;
 const TAG_STDERR_WRITE: u8 = 5;
 const TAG_FILE_WRITE: u8 = 6;
 const TAG_PORT_ERROR: u8 = 7;
+const TAG_BUDGET_EXCEEDED: u8 = 8;
+const TAG_WRITE_ERROR: u8 = 9;
+const TAG_PERMISSION_ERROR: u8 = 10;
 
-/// Recorded non-capability inner-host error kind discriminant.
+/// Recorded non-capability inner-host I/O error kind discriminant.
 pub const PORT_ERR_IO: u8 = 1;
 /// Recorded OS-level permission error discriminant.
 pub const PORT_ERR_PERMISSION_DENIED: u8 = 2;
 /// Recorded missing-path error discriminant.
 pub const PORT_ERR_NOT_FOUND: u8 = 3;
+/// Recorded heap-budget exhaustion error discriminant.
+pub const PORT_ERR_BUDGET_EXCEEDED: u8 = 4;
+/// Recorded invalid-path error discriminant.
+pub const PORT_ERR_INVALID_PATH: u8 = 5;
+/// Recorded nested replay-mismatch error discriminant.
+pub const PORT_ERR_REPLAY_MISMATCH: u8 = 6;
 
 /// One recorded R1 port interaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,16 +69,52 @@ pub enum ReplayEvent {
         op: String,
         /// Normalized path or empty string for stream/clock ops.
         target: String,
-        /// Error kind (`PORT_ERR_IO`, `PORT_ERR_PERMISSION_DENIED`, `PORT_ERR_NOT_FOUND`).
+        /// Error kind (`PORT_ERR_IO`..=`PORT_ERR_REPLAY_MISMATCH`).
         kind: u8,
         /// Diagnostic error detail string.
         detail: String,
+    },
+    /// Recorded bounded-read heap budget rejection preserving exact `(bytes, limit)`.
+    BudgetExceeded {
+        /// Operation tag (`stdin.read_line`, `fs.read`, `clock.now`).
+        op: String,
+        /// Normalized path or empty string for stream ops.
+        target: String,
+        /// Observed payload size in bytes.
+        bytes: u64,
+        /// Configured remaining heap byte limit.
+        limit: u64,
+    },
+    /// Recorded write failure capturing the exact attempted payload bytes.
+    WriteError {
+        /// Write operation tag (`stdout.write`, `stderr.write`, `fs.write`).
+        op: String,
+        /// Normalized file path or empty string for `stdout`/`stderr`.
+        target: String,
+        /// Exact bytes the program attempted to write.
+        bytes: Vec<u8>,
+        /// Error kind (`PORT_ERR_IO`..=`PORT_ERR_REPLAY_MISMATCH`).
+        kind: u8,
+        /// Original capability category when `kind == PORT_ERR_PERMISSION_DENIED`.
+        capability: String,
+        /// Diagnostic error detail string.
+        detail: String,
+    },
+    /// Recorded non-write permission failure preserving original `capability` and `target`.
+    PermissionError {
+        /// Operation tag (`stdin.read_line`, `fs.read`, `clock.now`).
+        op: String,
+        /// Original [`PortError::PermissionDenied`] capability string.
+        capability: String,
+        /// Denied target path or port name.
+        target: String,
     },
 }
 
 /// Ordered sequence of [`ReplayEvent`]s with lossless versioned binary encoding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayLog {
+    pub(crate) initial_monotonic_ns: Option<u64>,
     pub(crate) events: Vec<ReplayEvent>,
 }
 
@@ -76,13 +122,32 @@ impl ReplayLog {
     /// Creates an empty replay log.
     #[must_use]
     pub const fn new() -> Self {
-        Self { events: Vec::new() }
+        Self {
+            initial_monotonic_ns: None,
+            events: Vec::new(),
+        }
     }
 
     /// Creates a replay log from pre-built events.
     #[must_use]
     pub const fn from_events(events: Vec<ReplayEvent>) -> Self {
-        Self { events }
+        Self {
+            initial_monotonic_ns: None,
+            events,
+        }
+    }
+
+    /// Sets the session-start monotonic clock anchor.
+    #[must_use]
+    pub const fn with_initial_monotonic_ns(mut self, monotonic_ns: u64) -> Self {
+        self.initial_monotonic_ns = Some(monotonic_ns);
+        self
+    }
+
+    /// Returns the recorded session-start monotonic clock anchor, if present.
+    #[must_use]
+    pub const fn initial_monotonic_ns(&self) -> Option<u64> {
+        self.initial_monotonic_ns
     }
 
     /// Appends one event to the log.
@@ -108,11 +173,18 @@ impl ReplayLog {
         self.events.is_empty()
     }
 
-    /// Serializes the replay log into a self-describing lossless binary frame.
+    /// Serializes the replay log into a self-describing lossless `ZEDRLOG2` binary frame.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + self.events.len().saturating_mul(20));
-        out.extend_from_slice(&REPLAY_MAGIC);
+        let mut out = Vec::with_capacity(25 + self.events.len().saturating_mul(20));
+        out.extend_from_slice(&REPLAY_MAGIC_V2);
+        match self.initial_monotonic_ns {
+            Some(ns) => {
+                out.push(1);
+                out.extend_from_slice(&ns.to_le_bytes());
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&(self.events.len() as u64).to_le_bytes());
         for ev in &self.events {
             encode_event(&mut out, ev);
@@ -120,16 +192,25 @@ impl ReplayLog {
         out
     }
 
-    /// Deserializes a binary replay log with full bounds, tag, and UTF-8 validation.
+    /// Deserializes a `ZEDRLOG1` or `ZEDRLOG2` binary replay log with full bounds,
+    /// discriminant, and UTF-8 validation.
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
         let mut dec = Decoder::new(bytes);
         let magic = dec.read_fixed::<8>("missing replay magic header")?;
-        if magic != REPLAY_MAGIC {
+        let initial_monotonic_ns = if magic == REPLAY_MAGIC_V2 {
+            if dec.read_flag("missing initial_monotonic_ns presence flag")? {
+                Some(dec.read_u64("truncated initial_monotonic_ns")?)
+            } else {
+                None
+            }
+        } else if magic == REPLAY_MAGIC_V1 {
+            None
+        } else {
             return Err(PortError::CorruptReplayLog {
                 offset: 0,
                 detail: "invalid replay magic header",
             });
-        }
+        };
         let count_u64 = dec.read_u64("missing event count")?;
         let count = usize::try_from(count_u64)
             .ok()
@@ -148,7 +229,10 @@ impl ReplayLog {
                 detail: "unexpected trailing bytes in replay log",
             });
         }
-        Ok(Self { events })
+        Ok(Self {
+            initial_monotonic_ns,
+            events,
+        })
     }
 }
 
@@ -157,33 +241,37 @@ fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+fn push_opt_bytes(out: &mut Vec<u8>, opt: Option<&[u8]>) {
+    match opt {
+        Some(data) => {
+            out.push(1);
+            push_bytes(out, data);
+        }
+        None => out.push(0),
+    }
+}
+
+fn push_tag_pair(out: &mut Vec<u8>, tag: u8, a: &[u8], b: &[u8]) {
+    out.push(tag);
+    push_bytes(out, a);
+    push_bytes(out, b);
+}
+
 fn encode_event(out: &mut Vec<u8>, ev: &ReplayEvent) {
     match ev {
         ReplayEvent::StdinRead { line } => {
             out.push(TAG_STDIN_READ);
-            match line {
-                Some(s) => {
-                    out.push(1);
-                    push_bytes(out, s.as_bytes());
-                }
-                None => out.push(0),
-            }
+            push_opt_bytes(out, line.as_deref().map(str::as_bytes));
         }
         ReplayEvent::FileRead { path, content } => {
             out.push(TAG_FILE_READ);
             push_bytes(out, path.as_bytes());
-            match content {
-                Some(data) => {
-                    out.push(1);
-                    push_bytes(out, data);
-                }
-                None => out.push(0),
-            }
+            push_opt_bytes(out, content.as_deref());
         }
-        ReplayEvent::ClockNow(reading) => {
+        ReplayEvent::ClockNow(r) => {
             out.push(TAG_CLOCK_NOW);
-            out.extend_from_slice(&reading.wall_ns.to_le_bytes());
-            out.extend_from_slice(&reading.monotonic_ns.to_le_bytes());
+            out.extend_from_slice(&r.wall_ns.to_le_bytes());
+            out.extend_from_slice(&r.monotonic_ns.to_le_bytes());
         }
         ReplayEvent::StdoutWrite { bytes } => {
             out.push(TAG_STDOUT_WRITE);
@@ -194,9 +282,7 @@ fn encode_event(out: &mut Vec<u8>, ev: &ReplayEvent) {
             push_bytes(out, bytes);
         }
         ReplayEvent::FileWrite { path, bytes } => {
-            out.push(TAG_FILE_WRITE);
-            push_bytes(out, path.as_bytes());
-            push_bytes(out, bytes);
+            push_tag_pair(out, TAG_FILE_WRITE, path.as_bytes(), bytes);
         }
         ReplayEvent::PortError {
             op,
@@ -204,11 +290,46 @@ fn encode_event(out: &mut Vec<u8>, ev: &ReplayEvent) {
             kind,
             detail,
         } => {
-            out.push(TAG_PORT_ERROR);
-            push_bytes(out, op.as_bytes());
-            push_bytes(out, target.as_bytes());
+            push_tag_pair(out, TAG_PORT_ERROR, op.as_bytes(), target.as_bytes());
             out.push(*kind);
             push_bytes(out, detail.as_bytes());
+        }
+        ReplayEvent::BudgetExceeded {
+            op,
+            target,
+            bytes,
+            limit,
+        } => {
+            push_tag_pair(out, TAG_BUDGET_EXCEEDED, op.as_bytes(), target.as_bytes());
+            out.extend_from_slice(&bytes.to_le_bytes());
+            out.extend_from_slice(&limit.to_le_bytes());
+        }
+        ReplayEvent::WriteError {
+            op,
+            target,
+            bytes,
+            kind,
+            capability,
+            detail,
+        } => {
+            push_tag_pair(out, TAG_WRITE_ERROR, op.as_bytes(), target.as_bytes());
+            push_bytes(out, bytes);
+            out.push(*kind);
+            push_bytes(out, capability.as_bytes());
+            push_bytes(out, detail.as_bytes());
+        }
+        ReplayEvent::PermissionError {
+            op,
+            capability,
+            target,
+        } => {
+            push_tag_pair(
+                out,
+                TAG_PERMISSION_ERROR,
+                op.as_bytes(),
+                capability.as_bytes(),
+            );
+            push_bytes(out, target.as_bytes());
         }
     }
 }
@@ -258,10 +379,7 @@ impl<'a> Decoder<'a> {
 
     fn read_vec(&mut self, detail: &'static str) -> Result<Vec<u8>, PortError> {
         let len_u64 = self.read_u64(detail)?;
-        let len = usize::try_from(len_u64).map_err(|_| PortError::CorruptReplayLog {
-            offset: self.pos,
-            detail,
-        })?;
+        let len = usize::try_from(len_u64).unwrap_or(usize::MAX);
         Ok(self.read_slice(len, detail)?.to_vec())
     }
 
@@ -283,6 +401,19 @@ impl<'a> Decoder<'a> {
                 offset: start,
                 detail: "invalid boolean flag in replay log",
             }),
+        }
+    }
+
+    fn read_err_kind(&mut self) -> Result<u8, PortError> {
+        let start = self.pos;
+        let kind = self.read_u8("missing port_error kind")?;
+        if (PORT_ERR_IO..=PORT_ERR_REPLAY_MISMATCH).contains(&kind) {
+            Ok(kind)
+        } else {
+            Err(PortError::CorruptReplayLog {
+                offset: start,
+                detail: "unknown port_error kind",
+            })
         }
     }
 }
@@ -307,88 +438,48 @@ fn decode_event(dec: &mut Decoder<'_>) -> Result<ReplayEvent, PortError> {
             };
             Ok(ReplayEvent::FileRead { path, content })
         }
-        TAG_CLOCK_NOW => {
-            let wall_ns = dec.read_u64("truncated clock wall_ns")?;
-            let monotonic_ns = dec.read_u64("truncated clock monotonic_ns")?;
-            Ok(ReplayEvent::ClockNow(ClockReading {
-                wall_ns,
-                monotonic_ns,
-            }))
-        }
+        TAG_CLOCK_NOW => Ok(ReplayEvent::ClockNow(ClockReading {
+            wall_ns: dec.read_u64("truncated clock wall_ns")?,
+            monotonic_ns: dec.read_u64("truncated clock monotonic_ns")?,
+        })),
         TAG_STDOUT_WRITE => Ok(ReplayEvent::StdoutWrite {
             bytes: dec.read_vec("truncated stdout bytes")?,
         }),
         TAG_STDERR_WRITE => Ok(ReplayEvent::StderrWrite {
             bytes: dec.read_vec("truncated stderr bytes")?,
         }),
-        TAG_FILE_WRITE => {
-            let path = dec.read_string("truncated file_write path")?;
-            let bytes = dec.read_vec("truncated file_write bytes")?;
-            Ok(ReplayEvent::FileWrite { path, bytes })
-        }
-        TAG_PORT_ERROR => {
-            let op = dec.read_string("truncated port_error op")?;
-            let target = dec.read_string("truncated port_error target")?;
-            let kind = dec.read_u8("missing port_error kind")?;
-            let detail = dec.read_string("truncated port_error detail")?;
-            Ok(ReplayEvent::PortError {
-                op,
-                target,
-                kind,
-                detail,
-            })
-        }
+        TAG_FILE_WRITE => Ok(ReplayEvent::FileWrite {
+            path: dec.read_string("truncated file_write path")?,
+            bytes: dec.read_vec("truncated file_write bytes")?,
+        }),
+        TAG_PORT_ERROR => Ok(ReplayEvent::PortError {
+            op: dec.read_string("truncated port_error op")?,
+            target: dec.read_string("truncated port_error target")?,
+            kind: dec.read_err_kind()?,
+            detail: dec.read_string("truncated port_error detail")?,
+        }),
+        TAG_BUDGET_EXCEEDED => Ok(ReplayEvent::BudgetExceeded {
+            op: dec.read_string("truncated budget_exceeded op")?,
+            target: dec.read_string("truncated budget_exceeded target")?,
+            bytes: dec.read_u64("truncated budget_exceeded bytes")?,
+            limit: dec.read_u64("truncated budget_exceeded limit")?,
+        }),
+        TAG_WRITE_ERROR => Ok(ReplayEvent::WriteError {
+            op: dec.read_string("truncated write_error op")?,
+            target: dec.read_string("truncated write_error target")?,
+            bytes: dec.read_vec("truncated write_error bytes")?,
+            kind: dec.read_err_kind()?,
+            capability: dec.read_string("truncated write_error capability")?,
+            detail: dec.read_string("truncated write_error detail")?,
+        }),
+        TAG_PERMISSION_ERROR => Ok(ReplayEvent::PermissionError {
+            op: dec.read_string("truncated permission_error op")?,
+            capability: dec.read_string("truncated permission_error capability")?,
+            target: dec.read_string("truncated permission_error target")?,
+        }),
         _ => Err(PortError::CorruptReplayLog {
             offset: tag_pos,
             detail: "unknown replay event tag",
         }),
-    }
-}
-
-pub(crate) fn encode_port_error_event(
-    op: &'static str,
-    target: &str,
-    err: &PortError,
-) -> ReplayEvent {
-    let (kind, detail) = match err {
-        PortError::PermissionDenied { target: t, .. } => (PORT_ERR_PERMISSION_DENIED, t.clone()),
-        PortError::NotFound { path } => (PORT_ERR_NOT_FOUND, path.clone()),
-        PortError::Io { detail, .. } => (PORT_ERR_IO, detail.clone()),
-        other => (PORT_ERR_IO, other.to_string()),
-    };
-    ReplayEvent::PortError {
-        op: op.to_owned(),
-        target: target.to_owned(),
-        kind,
-        detail,
-    }
-}
-
-pub(crate) fn decode_port_error_event(
-    op: &'static str,
-    target: &str,
-    kind: u8,
-    detail: &str,
-) -> PortError {
-    match kind {
-        PORT_ERR_PERMISSION_DENIED => PortError::PermissionDenied {
-            capability: op,
-            target: if detail.is_empty() {
-                target.to_owned()
-            } else {
-                detail.to_owned()
-            },
-        },
-        PORT_ERR_NOT_FOUND => PortError::NotFound {
-            path: if detail.is_empty() {
-                target.to_owned()
-            } else {
-                detail.to_owned()
-            },
-        },
-        _ => PortError::Io {
-            op,
-            detail: detail.to_owned(),
-        },
     }
 }

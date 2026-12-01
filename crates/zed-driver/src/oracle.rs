@@ -354,10 +354,11 @@ fn assert_bytes_parity(
     Ok(())
 }
 
-/// Verified parity report for port execution, `ZEDRLOG1` replay, and AOT output.
+/// Verified parity report for port execution, `ZEDRLOG2` replay (decodes legacy
+/// `ZEDRLOG1`), and AOT output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortReplayReport {
-    /// Recorded `ZEDRLOG1` binary byte length.
+    /// Recorded `ZEDRLOG2` binary byte length (decodes legacy `ZEDRLOG1`).
     pub encoded_log_bytes: usize,
     /// Number of recorded and verified port events.
     pub events_verified: usize,
@@ -369,7 +370,7 @@ pub struct PortReplayReport {
     pub aot_size_bytes: u64,
 }
 
-/// Proves port-execution parity across `JIT + RecordingHost -> ZEDRLOG1 ->
+/// Proves port-execution parity across `JIT + RecordingHost -> ZEDRLOG2 ->
 /// JIT + ReplayHost == standalone AOT ELF` on a verified [`ZirModule`].
 pub fn verify_port_replay_parity(
     tag: &str,

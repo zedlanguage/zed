@@ -75,8 +75,12 @@ pub unsafe extern "C" fn zed_rt_pvec_len(ctx: *const RtContext, vec: Word) -> i6
 
 /// Reads element `idx` of a persistent vector, returning an error atom on failure.
 ///
+/// Returns a **borrowed (unretained)** [`Word`] valid only while `vec` remains live;
+/// callers keeping a heap element past `vec`'s release must retain it via `zed_rt_inc_rc`.
+///
 /// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and the returned borrowed
+/// [`Word`] must not be dereferenced after `vec` is freed unless retained first.
 #[expect(unsafe_code, reason = "C-ABI persistent vector lookup")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_pvec_get(ctx: *const RtContext, vec: Word, idx: u64) -> Word {

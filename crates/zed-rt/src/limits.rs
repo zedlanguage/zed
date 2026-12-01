@@ -223,6 +223,7 @@ pub struct LimitTracker {
     limits: MainLimits,
     steps: u64,
     start_ns: Option<u64>,
+    carried_elapsed_ns: u64,
     elapsed_ns: u64,
 }
 
@@ -234,6 +235,7 @@ impl LimitTracker {
             limits,
             steps: 0,
             start_ns: None,
+            carried_elapsed_ns: 0,
             elapsed_ns: 0,
         }
     }
@@ -259,7 +261,19 @@ impl LimitTracker {
     /// Explicitly anchors the start timestamp in monotonic nanoseconds.
     pub fn set_start_ns(&mut self, start_ns: u64) {
         self.start_ns = Some(start_ns);
+        self.carried_elapsed_ns = 0;
         self.elapsed_ns = 0;
+    }
+
+    /// Carries elapsed time through `prior_now_ns` and switches to a new clock domain
+    /// anchored at `new_start_ns`.
+    pub(crate) fn reanchor_clock(&mut self, new_start_ns: u64, prior_now_ns: u64) {
+        let segment = self
+            .start_ns
+            .map_or(0, |start| prior_now_ns.saturating_sub(start));
+        self.carried_elapsed_ns = self.carried_elapsed_ns.saturating_add(segment);
+        self.elapsed_ns = self.carried_elapsed_ns;
+        self.start_ns = Some(new_start_ns);
     }
 
     /// Advances step count by `delta_steps` and validates step, time, heap, and
@@ -271,15 +285,18 @@ impl LimitTracker {
         live_heap_bytes: u64,
         stack_depth: u32,
     ) -> Result<(), Word> {
-        self.steps = self.steps.saturating_add(delta_steps);
+        let next_steps = self.steps.checked_add(delta_steps);
+        self.steps = next_steps.unwrap_or(u64::MAX);
         if let Some(max_steps) = self.limits.max_steps
-            && self.steps > max_steps
+            && next_steps.is_none_or(|n| n > max_steps)
         {
             return Err(Word::atom(builtin_atom::TIMEOUT));
         }
         if let Some(now) = now_monotonic_ns {
             let start = *self.start_ns.get_or_insert(now);
-            self.elapsed_ns = now.saturating_sub(start);
+            self.elapsed_ns = self
+                .carried_elapsed_ns
+                .saturating_add(now.saturating_sub(start));
             if let Some(max_wall_ns) = self.limits.max_wall_ns
                 && self.elapsed_ns > max_wall_ns
             {

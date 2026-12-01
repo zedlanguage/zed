@@ -313,4 +313,73 @@ impl RtHeap {
         }
         Ok(Self::word_from_ptr(fresh))
     }
+
+    pub(crate) fn pvec_unique_prefix(
+        &self,
+        root_unique: bool,
+        path: &[NonNull<RcHeader>],
+    ) -> usize {
+        if !root_unique {
+            return 0;
+        }
+        let mut count = 0usize;
+        for &ptr in path {
+            if self.is_unique_ptr(ptr) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
+    pub(crate) fn pack_pvec_levels(
+        &mut self,
+        mut level: Vec<Word>,
+        tail: Word,
+        total: u64,
+    ) -> Result<Word, RtError> {
+        let mut shift = 0u32;
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(PVEC_BRANCH));
+            let mut consumed = 0usize;
+            for chunk in level.chunks(PVEC_BRANCH) {
+                match self.alloc_pvec_node(chunk) {
+                    Ok(parent) => {
+                        next.push(parent);
+                        consumed += chunk.len();
+                    }
+                    Err(err) => {
+                        self.release_pvec_words(&next);
+                        self.release_pvec_words(&level[consumed..]);
+                        self.release_live(tail);
+                        return Err(err);
+                    }
+                }
+            }
+            level = next;
+            shift += PVEC_BITS;
+        }
+        let root = level.pop().unwrap_or_else(Word::unit);
+        match self.alloc_pvec_root_raw(PVecRootBody {
+            len: total,
+            root,
+            tail,
+            shift,
+            pad: 0,
+        }) {
+            Ok(w) => Ok(w),
+            Err(err) => {
+                self.release_live(root);
+                self.release_live(tail);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn release_pvec_words(&mut self, words: &[Word]) {
+        for &w in words {
+            self.release_live(w);
+        }
+    }
 }

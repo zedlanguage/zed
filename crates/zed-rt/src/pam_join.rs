@@ -1,13 +1,15 @@
 //! Iterative `WB(3, 2)` `join`, `join2`, and `pop_min` primitives with Perceus
 //! unique-prefix spine reuse and zero native recursion.
 
+use std::cmp::Ordering;
+
 use crate::pam_balance::wb_balance_owned;
 use crate::pam_monoid::AugMonoid;
 use crate::pam_node::{
-    NodePtr, OptNode, alloc_node, is_unique_ptr, node_mut, node_ref, node_size, record_reuse_opt,
-    refresh_node, release_opt, retain_live_opt, unpack_unique_node,
+    NodePtr, OptNode, alloc_node, is_unique_ptr, max_key_ref, min_key_ref, node_mut, node_ref,
+    node_size, record_reuse_opt, refresh_node, release_opt, retain_live_opt, unpack_unique_node,
 };
-use crate::pam_types::{MAX_WB_DEPTH, PamBudget, PamError, WB_DELTA};
+use crate::pam_types::{MAX_WB_DEPTH, PamBudget, PamError, PamOrder, WB_DELTA};
 
 /// Joins two owned `WB(3, 2)` trees `left` and `right` around `(key, val)` in
 /// `O(|log(w(L)/w(R))| + 1)` time iteratively with Perceus spine reuse.
@@ -367,4 +369,32 @@ where
         }
     };
     join_owned(left, k, v, rest_right, budget).map(Some)
+}
+
+/// Verifies `keys(left) < pivot < keys(right)` (or `keys(left) < keys(right)` when
+/// `pivot` is `None`) in `O(log n)` time before a public safe `join`/`join2`.
+pub(crate) fn check_join_order<K, V, M: AugMonoid<K, V>, O: PamOrder<K>>(
+    left: OptNode<K, V, M>,
+    pivot: Option<&K>,
+    right: OptNode<K, V, M>,
+    ord: &O,
+) -> Result<(), PamError> {
+    let (l_max, r_min) = (max_key_ref(left), min_key_ref(right));
+    if let Some(k) = pivot {
+        if let Some(l) = l_max
+            && ord.cmp_keys(l, k)? != Ordering::Less
+        {
+            return Err(PamError::UnsortedInput);
+        }
+        if let Some(r) = r_min
+            && ord.cmp_keys(k, r)? != Ordering::Less
+        {
+            return Err(PamError::UnsortedInput);
+        }
+    } else if let (Some(l), Some(r)) = (l_max, r_min)
+        && ord.cmp_keys(l, r)? != Ordering::Less
+    {
+        return Err(PamError::UnsortedInput);
+    }
+    Ok(())
 }

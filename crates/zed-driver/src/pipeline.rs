@@ -4,7 +4,7 @@
 //! zed-stage::compile_unit_interleaved (Check <-> PE with zero duplicated checks)
 //! -> ResidualZir + ModuleRcPlan -> zed-codegen (Cranelift JIT or AOT ELF + LLD)`,
 //! canonical formatting, structured `DiagDoc` rendering, and deterministic
-//! `ZEDRLOG1` recording/replay.
+//! `ZEDRLOG2` recording/replay (decodes legacy `ZEDRLOG1`).
 
 use std::path::PathBuf;
 

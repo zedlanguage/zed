@@ -73,6 +73,7 @@ pub struct MemoryPortHost {
     wall_ns: u64,
     monotonic_ns: u64,
     clock_step_ns: u64,
+    clock_ticked: bool,
 }
 
 impl MemoryPortHost {
@@ -89,6 +90,7 @@ impl MemoryPortHost {
             wall_ns: 0,
             monotonic_ns: 0,
             clock_step_ns: 0,
+            clock_ticked: false,
         }
     }
 
@@ -118,6 +120,7 @@ impl MemoryPortHost {
         self.wall_ns = wall_ns;
         self.monotonic_ns = monotonic_ns;
         self.clock_step_ns = clock_step_ns;
+        self.clock_ticked = false;
         self
     }
 
@@ -179,6 +182,9 @@ impl RtPortHost for MemoryPortHost {
             Some(idx) => (&rest[..=idx], idx + 1),
             None => (rest, rest.len()),
         };
+        // Consume the entire line through `\n`/EOF before budget or UTF-8 validation
+        // so subsequent reads always start cleanly on the next line.
+        self.stdin_pos += advance;
         if let Some(limit) = max_bytes
             && line_bytes.len() > limit
         {
@@ -187,9 +193,6 @@ impl RtPortHost for MemoryPortHost {
                 limit,
             });
         }
-        // Advance cursor before UTF-8 validation (matching `BufRead::read_line`)
-        // so malformed lines do not loop identically forever.
-        self.stdin_pos += advance;
         let text = std::str::from_utf8(line_bytes).map_err(|err| PortError::Io {
             op: "stdin.read_line",
             detail: err.to_string(),
@@ -241,12 +244,15 @@ impl RtPortHost for MemoryPortHost {
 
     fn clock_now(&mut self) -> Result<ClockReading, PortError> {
         self.caps.check_clock()?;
-        let reading = ClockReading {
+        if self.clock_ticked {
+            self.advance_clock(self.clock_step_ns);
+        } else {
+            self.clock_ticked = true;
+        }
+        Ok(ClockReading {
             wall_ns: self.wall_ns,
             monotonic_ns: self.monotonic_ns,
-        };
-        self.advance_clock(self.clock_step_ns);
-        Ok(reading)
+        })
     }
 
     fn monotonic_ns_unchecked(&self) -> u64 {
@@ -289,24 +295,15 @@ impl StdPortHost {
     }
 
     /// Reads one line from any [`BufRead`] stream bounded to `max_bytes` before allocation.
+    ///
+    /// When a line exceeds `max_bytes`, drains the remainder through `\n` (or EOF)
+    /// using zero-allocation buffer consumption so subsequent reads start cleanly on
+    /// the next line, matching [`MemoryPortHost`].
     pub fn read_line_from_bounded(
         reader: &mut impl BufRead,
         max_bytes: Option<usize>,
     ) -> Result<Option<String>, PortError> {
-        let mut line = String::new();
-        let read_res = match max_bytes {
-            Some(limit) => reader
-                .take(limit.saturating_add(1) as u64)
-                .read_line(&mut line),
-            None => reader.read_line(&mut line),
-        };
-        let n = read_res.map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
-        if let Some(limit) = max_bytes
-            && n > limit
-        {
-            return Err(PortError::BudgetExceeded { bytes: n, limit });
-        }
-        Ok((n > 0).then(|| strip_crlf(&line).to_owned()))
+        read_line_from_bounded_dyn(reader, max_bytes)
     }
 
     /// Writes `bytes` to any [`Write`] sink, mapping OS errors into [`PortError`].
@@ -316,9 +313,7 @@ impl StdPortHost {
         target: &str,
         bytes: &[u8],
     ) -> Result<(), PortError> {
-        writer
-            .write_all(bytes)
-            .map_err(|err| map_os_io(op, target, &err))
+        write_all_to_dyn(writer, op, target, bytes)
     }
 
     /// Reads all bytes from any [`Read`] source, rejecting streams exceeding `max_bytes`.
@@ -327,23 +322,7 @@ impl StdPortHost {
         path: &str,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>, PortError> {
-        let mut buf = Vec::new();
-        let read_res = match max_bytes {
-            Some(limit) => reader
-                .take((limit as u64).saturating_add(1))
-                .read_to_end(&mut buf),
-            None => reader.read_to_end(&mut buf),
-        };
-        read_res.map_err(|err| map_os_io("fs.read", path, &err))?;
-        if let Some(limit) = max_bytes
-            && buf.len() > limit
-        {
-            return Err(PortError::BudgetExceeded {
-                bytes: buf.len(),
-                limit,
-            });
-        }
-        Ok(buf)
+        read_bounded_from_dyn(reader, path, max_bytes)
     }
 }
 
@@ -361,17 +340,17 @@ impl RtPortHost for StdPortHost {
         max_bytes: Option<usize>,
     ) -> Result<Option<String>, PortError> {
         self.caps.check_stdin()?;
-        Self::read_line_from_bounded(&mut std::io::stdin().lock(), max_bytes)
+        read_line_from_bounded_dyn(&mut std::io::stdin().lock(), max_bytes)
     }
 
     fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
         self.caps.check_stdout()?;
-        Self::write_all_to(&mut std::io::stdout(), "stdout.write", "stdout", bytes)
+        write_all_to_dyn(&mut std::io::stdout(), "stdout.write", "stdout", bytes)
     }
 
     fn stderr_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
         self.caps.check_stderr()?;
-        Self::write_all_to(&mut std::io::stderr(), "stderr.write", "stderr", bytes)
+        write_all_to_dyn(&mut std::io::stderr(), "stderr.write", "stderr", bytes)
     }
 
     fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
@@ -386,7 +365,7 @@ impl RtPortHost for StdPortHost {
         let norm = self.caps.check_read_path(path)?;
         let canon =
             std::fs::canonicalize(&norm).map_err(|err| map_os_io("fs.read", &norm, &err))?;
-        if !grants_contain_canonical(&self.canon_read_grants, &self.caps.read_paths, &canon) {
+        if !grants_contain_canonical(&self.canon_read_grants, &canon) {
             return Err(PortError::PermissionDenied {
                 capability: "fs.read",
                 target: norm,
@@ -408,8 +387,13 @@ impl RtPortHost for StdPortHost {
 
     fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
         let norm = self.caps.check_write_path(path)?;
-        let target = resolve_write_target(&norm, &self.canon_write_grants, &self.caps.write_paths)?;
-        std::fs::write(&target, bytes).map_err(|err| map_os_io("fs.write", &norm, &err))
+        let target = resolve_write_target(&norm, &self.canon_write_grants)?;
+        let mut file =
+            std::fs::File::create(&target).map_err(|err| map_os_io("fs.write", &norm, &err))?;
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_data())
+            .map_err(|err| map_os_io("fs.write", &norm, &err))
     }
 
     fn clock_now(&mut self) -> Result<ClockReading, PortError> {
@@ -425,5 +409,85 @@ impl RtPortHost for StdPortHost {
 
     fn monotonic_ns_unchecked(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+fn write_all_to_dyn(
+    writer: &mut dyn Write,
+    op: &'static str,
+    target: &str,
+    bytes: &[u8],
+) -> Result<(), PortError> {
+    writer
+        .write_all(bytes)
+        .map_err(|err| map_os_io(op, target, &err))
+}
+
+fn read_line_from_bounded_dyn(
+    reader: &mut dyn BufRead,
+    max_bytes: Option<usize>,
+) -> Result<Option<String>, PortError> {
+    let mut raw = Vec::new();
+    let read_res = match max_bytes {
+        Some(limit) => reader
+            .take(limit.saturating_add(1) as u64)
+            .read_until(b'\n', &mut raw),
+        None => reader.read_until(b'\n', &mut raw),
+    };
+    let n = read_res.map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
+    if let Some(limit) = max_bytes
+        && n > limit
+    {
+        if !raw.ends_with(b"\n") {
+            drain_to_newline(reader).map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
+        }
+        return Err(PortError::BudgetExceeded { bytes: n, limit });
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    let text = String::from_utf8(raw).map_err(|err| PortError::Io {
+        op: "stdin.read_line",
+        detail: err.to_string(),
+    })?;
+    Ok(Some(strip_crlf(&text).to_owned()))
+}
+
+fn read_bounded_from_dyn(
+    reader: &mut dyn Read,
+    path: &str,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, PortError> {
+    let mut buf = Vec::new();
+    let read_res = match max_bytes {
+        Some(limit) => reader
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut buf),
+        None => reader.read_to_end(&mut buf),
+    };
+    read_res.map_err(|err| map_os_io("fs.read", path, &err))?;
+    if let Some(limit) = max_bytes
+        && buf.len() > limit
+    {
+        return Err(PortError::BudgetExceeded {
+            bytes: buf.len(),
+            limit,
+        });
+    }
+    Ok(buf)
+}
+
+fn drain_to_newline(reader: &mut dyn BufRead) -> std::io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        reader.consume(len);
     }
 }

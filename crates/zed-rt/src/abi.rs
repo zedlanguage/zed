@@ -19,11 +19,11 @@ pub use crate::abi_maps::{
     zed_rt_pset_intersect, zed_rt_pset_len, zed_rt_pset_remove, zed_rt_pset_union,
 };
 pub use crate::abi_objects::{
-    zed_rt_array_get, zed_rt_array_new, zed_rt_array_set_reuse, zed_rt_atom_payload_get,
-    zed_rt_atom_payload_new, zed_rt_atom_payload_tag, zed_rt_closure_arity, zed_rt_closure_capture,
-    zed_rt_closure_fn_ptr, zed_rt_closure_new, zed_rt_record_get, zed_rt_record_new,
-    zed_rt_record_with, zed_rt_tuple_get, zed_rt_tuple_len, zed_rt_tuple_new,
-    zed_rt_tuple_set_reuse,
+    zed_rt_array_get, zed_rt_array_len, zed_rt_array_new, zed_rt_array_set_reuse,
+    zed_rt_atom_payload_get, zed_rt_atom_payload_new, zed_rt_atom_payload_tag,
+    zed_rt_closure_arity, zed_rt_closure_capture, zed_rt_closure_fn_ptr, zed_rt_closure_new,
+    zed_rt_record_get, zed_rt_record_new, zed_rt_record_with, zed_rt_tuple_get, zed_rt_tuple_len,
+    zed_rt_tuple_new, zed_rt_tuple_set_reuse,
 };
 pub use crate::abi_ports::{
     zed_rt_check_limits, zed_rt_ctx_new_with_limits, zed_rt_port_clock_monotonic_ns,
@@ -115,6 +115,10 @@ pub unsafe extern "C" fn zed_rt_ctx_free(ctx: *mut RtContext) {
 /// Frees an [`RtContext`] and returns the count of still-live leaked heap objects
 /// (`0` on null or clean leak-free teardown).
 ///
+/// Always frees `ctx` itself; any still-live RC blocks remain leaked unless released
+/// first. Prefer [`zed_rt_ctx_try_free`] when callers want to inspect leaks and retry
+/// cleanup before reclaiming `ctx`.
+///
 /// # Safety
 /// `ctx` must be either null or a live pointer returned by [`zed_rt_ctx_new`]
 /// that is freed at most once and not concurrently accessed.
@@ -130,6 +134,32 @@ pub unsafe extern "C" fn zed_rt_ctx_free_checked(ctx: *mut RtContext) -> u64 {
     // SAFETY: `ctx` was returned by `zed_rt_ctx_new` and is freed at most once.
     let boxed = unsafe { Box::from_raw(ctx) };
     boxed.heap.live_objects()
+}
+
+/// Frees an [`RtContext`] only when `live_objects == 0`, returning `0` on null or
+/// clean teardown, or the positive count of still-live objects while keeping `ctx`
+/// alive so the caller can release remaining handles and retry.
+///
+/// # Safety
+/// `ctx` must be either null or a live pointer returned by [`zed_rt_ctx_new`]
+/// that is not concurrently accessed; once this returns `0`, `ctx` must not be used again.
+#[expect(
+    unsafe_code,
+    reason = "conditionally reclaiming RtContext only when zero RC objects remain live"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_ctx_try_free(ctx: *mut RtContext) -> u64 {
+    // SAFETY: Caller guarantees `ctx` is null or exclusively owned and live.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return 0;
+    };
+    let live = c.heap.live_objects();
+    if live > 0 {
+        return live;
+    }
+    // SAFETY: `live == 0`, `ctx` is non-null, and caller transferred exclusive ownership.
+    drop(unsafe { Box::from_raw(ctx) });
+    0
 }
 
 /// Returns the number of live RC heap objects in `ctx` (`0` if `ctx` is null).
@@ -156,6 +186,10 @@ pub unsafe extern "C" fn zed_rt_total_reuses(ctx: *const RtContext) -> u64 {
 
 /// Increments the reference count of `word` (no-op for scalars or null `ctx`).
 ///
+/// If `word`'s reference count is already saturated at `u64::MAX`, it stays immortal
+/// so subsequent decrements never prematurely free it; use [`zed_rt_inc_rc_checked`]
+/// to observe overflow or invalid handles explicitly.
+///
 /// # Safety
 /// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer, and
 /// `word` must be either a scalar or a live heap word from `ctx`.
@@ -165,6 +199,25 @@ pub unsafe extern "C" fn zed_rt_inc_rc(ctx: *mut RtContext, word: Word) {
     // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
     if let Some(c) = unsafe { ctx_mut(ctx) } {
         let _ = c.heap.inc_rc(word);
+    }
+}
+
+/// Checked RC retain returning `Word::unit()` on success or an error atom on null
+/// `ctx`, zero-RC handle, or `u64::MAX` reference-count overflow.
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer, and
+/// `word` must be either a scalar or a live heap word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI checked RC retain entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_inc_rc_checked(ctx: *mut RtContext, word: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.inc_rc(word) {
+        Ok(()) => Word::unit(),
+        Err(ref err) => error_atom(err),
     }
 }
 

@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zed_rt::abi::{
     zed_rt_check_limits, zed_rt_ctx_free_checked, zed_rt_ctx_new, zed_rt_ctx_new_with_limits,
-    zed_rt_port_file_read, zed_rt_port_stdin_read_line, zed_rt_port_stdout_write,
-    zed_rt_range_len_word, zed_rt_record_new,
+    zed_rt_ctx_try_free, zed_rt_port_file_read, zed_rt_port_stdin_read_line,
+    zed_rt_port_stdout_write, zed_rt_range_len_word, zed_rt_record_new,
 };
 use zed_rt::replay::{PORT_ERR_NOT_FOUND, PORT_ERR_PERMISSION_DENIED};
 use zed_rt::{
@@ -111,14 +111,28 @@ fn s5_05_replay_port_errors_and_s5_19_forged_count() -> TestRes {
     );
     rep.finish()?;
 
-    // ReplayHost default bounded forwarding + empty-detail PortError fallback + BudgetExceeded record.
+    // ReplayHost bounded error round-trip + empty-detail PortError fallback.
     let mut mem_over = MemoryPortHost::new(PortCaps::stdio().allow_read("f.txt")?)
         .with_file("f.txt", vec![b'a'; 32])?;
     let mut rec_over = RecordingHost::new(mem_over.clone());
     assert!(matches!(
         rec_over.file_read_bounded("f.txt", Some(4)),
-        Err(PortError::BudgetExceeded { .. })
+        Err(PortError::BudgetExceeded {
+            bytes: 32,
+            limit: 4
+        })
     ));
+    let (_, budget_log) = rec_over.into_parts();
+    let budget_dec = ReplayLog::decode(&budget_log.encode())?;
+    let mut rep_budget = ReplayHost::new(PortCaps::stdio().allow_read("f.txt")?, budget_dec);
+    assert!(matches!(
+        rep_budget.file_read_bounded("f.txt", Some(4)),
+        Err(PortError::BudgetExceeded {
+            bytes: 32,
+            limit: 4
+        })
+    ));
+    rep_budget.finish()?;
     let _ = mem_over.file_read("f.txt")?;
     let mut synth = ReplayLog::new();
     synth.push(ReplayEvent::PortError {
@@ -144,12 +158,15 @@ fn s5_05_replay_port_errors_and_s5_19_forged_count() -> TestRes {
     ));
     rep_synth.finish()?;
 
-    // S5-19: Forged u32::MAX event count fails cleanly without OOM/panic.
-    let mut forged = b"ZEDREPL1".to_vec();
-    forged.extend_from_slice(&u32::MAX.to_le_bytes());
+    // Forged u64::MAX event count with real `ZEDRLOG1` magic reaches count check at offset 16.
+    let mut forged = b"ZEDRLOG1".to_vec();
+    forged.extend_from_slice(&u64::MAX.to_le_bytes());
     assert!(matches!(
         ReplayLog::decode(&forged),
-        Err(PortError::CorruptReplayLog { .. })
+        Err(PortError::CorruptReplayLog {
+            offset: 16,
+            detail
+        }) if detail.contains("count")
     ));
     Ok(())
 }
@@ -341,8 +358,12 @@ fn s5_09_wall_clock_s5_12_range_len_s5_21_s5_22_and_s5_24_std_grants() -> TestRe
         for w in [len_big, r_small, r_huge, r_open] {
             (*def_ctx).heap.dec_rc(w)?;
         }
-        let _leaked = (*def_ctx).heap.alloc_tuple(&[Word::int(1)])?;
-        assert_eq!(zed_rt_ctx_free_checked(def_ctx), 1);
+        // `zed_rt_ctx_try_free` refuses teardown while live objects exist so caller can clean up.
+        let held = (*def_ctx).heap.alloc_tuple(&[Word::int(1)])?;
+        assert_eq!(zed_rt_ctx_try_free(def_ctx), 1);
+        (*def_ctx).heap.dec_rc(held)?;
+        assert_eq!(zed_rt_ctx_try_free(def_ctx), 0);
+        assert_eq!(zed_rt_ctx_try_free(std::ptr::null_mut()), 0);
         assert_eq!(zed_rt_ctx_free_checked(std::ptr::null_mut()), 0);
     }
 

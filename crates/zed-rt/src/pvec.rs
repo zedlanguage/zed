@@ -53,25 +53,18 @@ impl RtHeap {
         })
     }
 
-    /// Allocates a persistent vector populated with `items` in `O(N)` time,
-    /// retaining every heap element.
+    /// Allocates a persistent vector populated with `items` in `O(N)` time via
+    /// bottom-up 32-wide leaf chunk packing, retaining every heap element.
     pub fn alloc_pvec(&mut self, items: &[Word]) -> Result<Word, RtError> {
         for &w in items {
             if !w.is_scalar() {
                 self.header(w)?;
             }
         }
-        let mut vec = self.alloc_pvec_empty()?;
-        for &item in items {
-            match self.pvec_push(vec, item) {
-                Ok(next) => vec = next,
-                Err(err) => {
-                    self.release_live(vec);
-                    return Err(err);
-                }
-            }
+        if items.is_empty() {
+            return self.alloc_pvec_empty();
         }
-        Ok(vec)
+        self.build_pvec_from_slice(items)
     }
 
     pub(crate) fn alloc_pvec_root_raw(&mut self, body: PVecRootBody) -> Result<Word, RtError> {
@@ -420,7 +413,11 @@ impl RtHeap {
         Ok(out)
     }
 
-    /// Slices `vec[start..end]` into a new persistent vector retaining sliced items.
+    /// Slices `vec[start..end]` into a persistent vector retaining sliced items.
+    ///
+    /// Full-range slices (`0..len`) return a retained handle to `word` in `O(1)`
+    /// with zero allocations; partial slices pack 32-wide leaf chunks
+    /// bottom-up in `O(k)`.
     pub fn pvec_slice(&mut self, word: Word, start: u64, end: u64) -> Result<Word, RtError> {
         let (_, body) = self.pvec_root_body(word)?;
         if start > end || end > body.len {
@@ -429,17 +426,13 @@ impl RtHeap {
                 len: usize::try_from(body.len).unwrap_or(usize::MAX),
             });
         }
-        let mut out = self.alloc_pvec_empty()?;
-        for idx in start..end {
-            let item = self.pvec_get_from_body(body, idx);
-            match self.pvec_push(out, item) {
-                Ok(next) => out = next,
-                Err(err) => {
-                    self.release_live(out);
-                    return Err(err);
-                }
-            }
+        if start == 0 && end == body.len {
+            self.retain_live(word);
+            return Ok(word);
         }
-        Ok(out)
+        if start == end {
+            return self.alloc_pvec_empty();
+        }
+        self.build_pvec_from_range(body, start, end)
     }
 }

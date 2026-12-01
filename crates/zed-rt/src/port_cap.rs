@@ -296,24 +296,17 @@ fn canonicalize_grant(grant: &str) -> Option<PathBuf> {
     Some(std::fs::canonicalize(parent_or_dot(p)).ok()?.join(name))
 }
 
-pub(crate) fn grants_contain_canonical(
-    cached: &[PathBuf],
-    raw_grants: &BTreeSet<String>,
-    resolved: &Path,
-) -> bool {
-    if cached.iter().any(|g| resolved.starts_with(g)) {
-        return true;
-    }
-    raw_grants
-        .iter()
-        .filter_map(|g| canonicalize_grant(g))
-        .any(|canon_grant| resolved.starts_with(&canon_grant))
+/// Checks `resolved` exclusively against startup-pinned canonical grant roots.
+///
+/// Never re-canonicalizes original grant strings at call time, so replacing a grant
+/// symlink with a different directory after `StdPortHost::new` fails closed.
+pub(crate) fn grants_contain_canonical(cached: &[PathBuf], resolved: &Path) -> bool {
+    cached.iter().any(|g| resolved.starts_with(g))
 }
 
 pub(crate) fn resolve_write_target(
     norm: &str,
     cached_grants: &[PathBuf],
-    write_grants: &BTreeSet<String>,
 ) -> Result<PathBuf, PortError> {
     let denied = || PortError::PermissionDenied {
         capability: "fs.write",
@@ -328,7 +321,7 @@ pub(crate) fn resolve_write_target(
                     map_os_io("fs.write", norm, &err)
                 }
             })?;
-            if !grants_contain_canonical(cached_grants, write_grants, &canon) {
+            if !grants_contain_canonical(cached_grants, &canon) {
                 return Err(denied());
             }
             Ok(canon)
@@ -339,7 +332,7 @@ pub(crate) fn resolve_write_target(
             let canon_parent = std::fs::canonicalize(parent_or_dot(path))
                 .map_err(|e| map_os_io("fs.write", norm, &e))?;
             let candidate = canon_parent.join(name);
-            if !grants_contain_canonical(cached_grants, write_grants, &candidate) {
+            if !grants_contain_canonical(cached_grants, &candidate) {
                 return Err(denied());
             }
             Ok(candidate)

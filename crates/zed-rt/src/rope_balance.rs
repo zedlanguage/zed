@@ -36,14 +36,14 @@ pub(crate) const LEAF_COALESCE_BYTES: usize = 512;
 /// `rope_char_at` and `rope_split_byte` remain `O(log N)` worst-case.
 pub(crate) const MAX_ROPE_LEAF_BYTES: usize = 1024;
 
-/// Maximum stack-resident spine depth for iterative AVL joins (`height <= 96`
-/// holds for ropes well beyond `2^64` bytes because `F_98 > 2^64`).
-pub(crate) const MAX_ROPE_DEPTH: usize = 96;
+/// Maximum stack-resident spine depth for iterative AVL joins and binary-carry
+/// flushes (`height <= 128` holds for ropes well beyond `2^64` bytes).
+pub(crate) const MAX_ROPE_DEPTH: usize = 128;
 
 impl RtHeap {
     pub(crate) fn rope_meta(&self, word: Word) -> Result<RopeMeta, RtError> {
         let ptr = Self::ptr_of(word)?;
-        let hdr = self.header(word)?;
+        let hdr = self.header_ref(ptr);
         match hdr.tag {
             ObjTag::RopeLeaf => Ok(RopeMeta {
                 height: 0,
@@ -95,8 +95,8 @@ impl RtHeap {
         let (len_l, len_r, chars_total) = {
             let pl = Self::ptr_of(left)?;
             let pr = Self::ptr_of(right)?;
-            let hl = self.header(left)?;
-            let hr = self.header(right)?;
+            let hl = self.header_ref(pl);
+            let hr = self.header_ref(pr);
             let bl = self.bytes_slice_raw(pl, hl.len as usize);
             let br = self.bytes_slice_raw(pr, hr.len as usize);
             buf[..bl.len()].copy_from_slice(bl);
@@ -181,10 +181,10 @@ impl RtHeap {
         right: Word,
         right_bytes: u64,
     ) -> Result<Option<Word>, RtError> {
-        let (Ok(ptr), Ok(hdr)) = (Self::ptr_of(left), self.header(left)) else {
+        let Ok(ptr) = Self::ptr_of(left) else {
             return Ok(None);
         };
-        if hdr.tag != ObjTag::RopeConcat {
+        if self.header_ref(ptr).tag != ObjTag::RopeConcat {
             return Ok(None);
         }
         let body = self.concat_body_raw(ptr);
@@ -195,34 +195,107 @@ impl RtHeap {
         {
             let merged_tail = self.coalesce_leaves(body.right, right)?;
             self.retain_live(body.left);
-            return Ok(Some(self.alloc_concat_owned(body.left, merged_tail)?));
+            return self.alloc_concat_owned(body.left, merged_tail).map(Some);
         }
         Ok(None)
     }
 
-    /// Flushes a root tail leaf into a strictly AVL-balanced owned rope when needed.
-    /// Always consumes `word` (including on `Err`).
-    pub(crate) fn ensure_balanced_owned(&mut self, word: Word) -> Result<Word, RtError> {
-        let (Ok(ptr), Ok(hdr)) = (Self::ptr_of(word), self.header(word)) else {
-            return Ok(word);
-        };
-        if hdr.tag != ObjTag::RopeConcat {
-            return Ok(word);
+    /// Amortized `O(1)` left-leaning binary-carry leaf append for any leaf chunk
+    /// size.
+    ///
+    /// Maintains a strictly decreasing chain of balanced right subtrees along the
+    /// left spine (`h(L) > h(R)` for spine links; `h(L) == h(R)` for complete power-of-2
+    /// balanced subtrees). Returns `Ok(None)` when `left` is right-heavy (`h(L) < h(R)`),
+    /// falling back to [`Self::join_owned`] so AVL double rotations preserve exact balance.
+    pub(crate) fn try_append_carry_leaf(
+        &mut self,
+        left: Word,
+        right: Word,
+    ) -> Result<Option<Word>, RtError> {
+        let ptr = Self::ptr_of(left)?;
+        if self.header_ref(ptr).tag == ObjTag::RopeConcat {
+            let body = self.concat_body_raw(ptr);
+            let hl = self.rope_meta_valid(body.left).height;
+            let hr = self.rope_meta_valid(body.right).height;
+            if hl < hr {
+                return Ok(None);
+            }
         }
-        let body = self.concat_body_raw(ptr);
-        let hl = self.rope_meta_valid(body.left).height;
-        let hr = self.rope_meta_valid(body.right).height;
-        if hl <= hr.saturating_add(1) && hr <= hl.saturating_add(1) {
-            return Ok(word);
+        self.retain_live(right);
+        let mut carry = right;
+        let mut carry_h = 0u8;
+        let mut cur = left;
+        loop {
+            let cptr = Self::ptr_of(cur)?;
+            let (ctag, caux) = {
+                let chdr = self.header_ref(cptr);
+                (chdr.tag, chdr.aux)
+            };
+            let should_attach = if ctag == ObjTag::RopeConcat {
+                let body = self.concat_body_raw(cptr);
+                let hl = self.rope_meta_valid(body.left).height;
+                let hr = self.rope_meta_valid(body.right).height;
+                if hl > hr && hr == carry_h {
+                    self.retain_live(body.right);
+                    carry = self.alloc_concat_owned(body.right, carry)?;
+                    carry_h = carry_h.saturating_add(1);
+                    cur = body.left;
+                    continue;
+                }
+                (hl > hr && hr > carry_h) || (hl == hr && caux >= carry_h)
+            } else {
+                carry_h == 0
+            };
+            self.retain_live(cur);
+            return if should_attach {
+                self.alloc_concat_owned(cur, carry).map(Some)
+            } else {
+                self.join_owned(cur, carry).map(Some)
+            };
         }
-        let (l, r) = self.unpack_concat_owned(word);
-        self.join_balanced_owned(l, r)
     }
 
-    /// Joins two non-empty owned ropes (possibly carrying root tail buffers) iteratively.
+    /// Flushes a left-leaning binary-carry spine into a strictly AVL-balanced owned
+    /// rope in telescoping `O(log N)` time with `O(1)` stack. Always consumes `word`.
+    pub(crate) fn ensure_balanced_owned(&mut self, word: Word) -> Result<Word, RtError> {
+        let mut carries = [Word::unit(); MAX_ROPE_DEPTH];
+        let mut sp = 0usize;
+        let mut cur = word;
+        while let Ok(ptr) = Self::ptr_of(cur) {
+            if self.header_ref(ptr).tag != ObjTag::RopeConcat {
+                break;
+            }
+            let body = self.concat_body_raw(ptr);
+            let hl = self.rope_meta_valid(body.left).height;
+            let hr = self.rope_meta_valid(body.right).height;
+            if hl <= hr.saturating_add(1) {
+                break;
+            }
+            let (l, r) = self.unpack_concat_owned(cur);
+            carries[sp] = r;
+            sp += 1;
+            cur = l;
+        }
+        if sp == 0 {
+            return Ok(cur);
+        }
+        let mut acc = carries[0];
+        for i in 1..sp {
+            acc = match self.join_balanced_owned(carries[i], acc) {
+                Ok(w) => w,
+                Err(err) => {
+                    self.release_live(cur);
+                    self.release_all(&carries[i + 1..sp]);
+                    return Err(err);
+                }
+            };
+        }
+        self.join_balanced_owned(cur, acc)
+    }
+
+    /// Joins two non-empty owned ropes (possibly carrying binary-carry spines) iteratively.
     /// Always consumes both `left` and `right` (including on `Err`).
     pub(crate) fn join_owned(&mut self, left: Word, right: Word) -> Result<Word, RtError> {
-        let mr = self.rope_meta_valid(right);
         let left_bal = match self.ensure_balanced_owned(left) {
             Ok(w) => w,
             Err(err) => {
@@ -230,9 +303,6 @@ impl RtHeap {
                 return Err(err);
             }
         };
-        if mr.height == 0 && (mr.bytes as usize) <= LEAF_COALESCE_BYTES {
-            return self.alloc_concat_owned(left_bal, right);
-        }
         let right_bal = match self.ensure_balanced_owned(right) {
             Ok(w) => w,
             Err(err) => {

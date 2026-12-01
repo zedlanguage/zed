@@ -101,7 +101,7 @@ pub(crate) enum Command {
         /// Maximum recursion call depth before `#stackOverflow`.
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
         stack_limit: u32,
-        /// Optional path to write a deterministic `ZEDRLOG1` port replay log.
+        /// Optional path to write a deterministic `ZEDRLOG2` port replay log (decodes legacy `ZEDRLOG1`).
         #[arg(long)]
         replay_record: Option<PathBuf>,
         /// Cranelift optimization level (`fast` or `speed`).
@@ -196,7 +196,7 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
         stack_limit: u32,
     },
-    /// Deterministically replay a Zed file against a recorded `ZEDRLOG1` log.
+    /// Deterministically replay a Zed file against a recorded `ZEDRLOG2` log (decodes legacy `ZEDRLOG1`).
     Replay {
         /// Path to the `.zed` source file.
         file: PathBuf,

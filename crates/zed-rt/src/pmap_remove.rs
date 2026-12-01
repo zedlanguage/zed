@@ -66,9 +66,7 @@ impl RtHeap {
         key: Word,
     ) -> Result<(Word, Option<Word>), RtError> {
         let (wrapper_ptr, root) = self.tree_wrapper_root(old, tag)?;
-        if !key.is_scalar() {
-            self.header(key)?;
-        }
+        self.validate_orderable_key(key)?;
         let wrapper_unique = self.is_unique_ptr(wrapper_ptr);
         let mut path = [PathStep {
             ptr: wrapper_ptr,

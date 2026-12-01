@@ -3,9 +3,11 @@
 //!
 //! All bulk algorithms run iteratively using explicit work-stacks (zero native
 //! recursion) and maintain exact `WB(3, 2)` balance and monoid summaries:
-//! - [`PamTree::from_sorted`]: `O(n)` bottom-up exact-balanced construction
+//! - [`PamTree::from_sorted`]: `O(n)` bottom-up exact-balanced checked construction
 //! - [`PamTree::union_with`], [`PamTree::intersect_with`], [`PamTree::difference`],
-//!   [`PamTree::sym_diff`], [`PamTree::join3`]: `O(m log(n/m + 1))` set/relational algebra
+//!   [`PamTree::sym_diff`]: `O(m log(n/m + 1))` set/relational algebra
+//! - [`PamTree::join3`]: `O(m log(n/m + 1))` structural work when unused regions are `Drop`,
+//!   plus `O(k_emit)` callback/materialization work for `Keep` entries on heterogeneous outputs
 //! - [`PamTree::filter`], [`PamTree::map_values`], [`PamTree::map_reduce`]: `O(n)` passes
 //! - [`PamTree::prefix_scan_inclusive`], [`PamTree::prefix_scan_exclusive`]: `O(n)` scans
 //! - [`PamTree::canonical_f64_sum`], [`PamTree::range_canonical_f64_sum`],
@@ -24,12 +26,10 @@ use crate::pam_types::{Join3Policy, PamBudget, PamError, PamOrder, StdOrd};
 
 impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
     /// Builds an exact minimum-height `WB(3, 2)` PAM tree bottom-up in `O(n)` time
-    /// from an iterator of entries in strictly ascending key order.
-    ///
-    /// Callers requiring runtime sort-order validation should use
-    /// [`Self::from_sorted_checked`] or [`Self::from_sorted_checked_by`].
+    /// after verifying strictly ascending key order under [`Ord`].
     pub fn from_sorted<I>(entries: I) -> Result<Self, PamError>
     where
+        K: Ord,
         I: IntoIterator<Item = (K, V)>,
         I::IntoIter: ExactSizeIterator,
     {
@@ -42,11 +42,11 @@ impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
         budget: &mut Option<&mut PamBudget>,
     ) -> Result<Self, PamError>
     where
+        K: Ord,
         I: IntoIterator<Item = (K, V)>,
         I::IntoIter: ExactSizeIterator,
     {
-        let mut iter = entries.into_iter();
-        from_sorted_raw(&mut iter, budget).map(Self::from_raw)
+        Self::from_sorted_checked_by_budgeted(&StdOrd, entries, budget)
     }
 
     /// Builds an exact minimum-height `WB(3, 2)` PAM tree in `O(n)` time after
@@ -186,7 +186,8 @@ impl<K: Clone, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
             acc.push(extract(k, v));
             entries.push((k.clone(), acc.finish()));
         }
-        PamTree::from_sorted(entries)
+        let mut iter = entries.into_iter();
+        from_sorted_raw(&mut iter, &mut None).map(PamTree::from_raw)
     }
 
     /// Computes an exclusive canonical `design/03-03 §3.4` `f64` prefix scan
@@ -201,7 +202,8 @@ impl<K: Clone, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
             entries.push((k.clone(), acc.finish()));
             acc.push(extract(k, v));
         }
-        PamTree::from_sorted(entries)
+        let mut iter = entries.into_iter();
+        from_sorted_raw(&mut iter, &mut None).map(PamTree::from_raw)
     }
 }
 

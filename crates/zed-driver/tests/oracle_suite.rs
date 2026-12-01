@@ -6,7 +6,7 @@
 //! `Rat`, strings, tuples, arrays, closures, direct & mutual recursion,
 //! `#stackOverflow`, failure atoms & `else` recovery, interleaved staging
 //! dead-branch pruning (`max_check_executions <= 1`), stripped AOT `< 1 MB`
-//! + zero compiler symbols, and deterministic `ZEDRLOG1` port replay parity.
+//! + zero compiler symbols, and deterministic `ZEDRLOG2` port replay parity.
 
 use std::error::Error;
 

@@ -285,25 +285,6 @@ impl RtHeap {
         Ok(root)
     }
 
-    pub(crate) fn pvec_unique_prefix(
-        &self,
-        root_unique: bool,
-        path: &[NonNull<RcHeader>],
-    ) -> usize {
-        if !root_unique {
-            return 0;
-        }
-        let mut count = 0usize;
-        for &ptr in path {
-            if self.is_unique_ptr(ptr) {
-                count += 1;
-            } else {
-                break;
-            }
-        }
-        count
-    }
-
     fn clone_node_append(
         &mut self,
         src_ptr: NonNull<RcHeader>,
@@ -326,5 +307,129 @@ impl RtHeap {
         }
         Self::write_word_at(fresh, len, owned_val);
         Ok(Self::word_from_ptr(fresh))
+    }
+
+    pub(crate) fn build_pvec_from_slice(&mut self, items: &[Word]) -> Result<Word, RtError> {
+        let total = items.len() as u64;
+        let tail_off = pvec_tail_offset(total) as usize;
+        let mut leaves = Vec::with_capacity(tail_off >> PVEC_BITS);
+        for chunk in items[..tail_off].chunks(PVEC_BRANCH) {
+            match self.alloc_pvec_node(chunk) {
+                Ok(leaf) => {
+                    for &w in chunk {
+                        self.retain_live(w);
+                    }
+                    leaves.push(leaf);
+                }
+                Err(err) => {
+                    self.release_pvec_words(&leaves);
+                    return Err(err);
+                }
+            }
+        }
+        let tail_slice = &items[tail_off..];
+        let tail = match self.alloc_pvec_node(tail_slice) {
+            Ok(t) => {
+                for &w in tail_slice {
+                    self.retain_live(w);
+                }
+                t
+            }
+            Err(err) => {
+                self.release_pvec_words(&leaves);
+                return Err(err);
+            }
+        };
+        self.pack_pvec_levels(leaves, tail, total)
+    }
+
+    pub(crate) fn build_pvec_from_range(
+        &mut self,
+        body: PVecRootBody,
+        start: u64,
+        end: u64,
+    ) -> Result<Word, RtError> {
+        let total = end - start;
+        let out_tail_off = pvec_tail_offset(total);
+        let src_tail_off = pvec_tail_offset(body.len);
+        let mut leaves = Vec::with_capacity((out_tail_off >> PVEC_BITS) as usize);
+        let mut buf = [Word::unit(); PVEC_BRANCH];
+        let mut buf_len = 0usize;
+        let (mut cur, mut produced) = (start, 0u64);
+        while cur < end {
+            let aligned = (cur >> PVEC_BITS) << PVEC_BITS;
+            let in_off = (cur - aligned) as usize;
+            let avail = (end - cur).min((PVEC_BRANCH - in_off) as u64) as usize;
+            if buf_len == 0
+                && in_off == 0
+                && avail == PVEC_BRANCH
+                && aligned < src_tail_off
+                && produced < out_tail_off
+            {
+                let (leaf_word, _) = self.pvec_leaf_slice_at(body, aligned);
+                self.retain_live(leaf_word);
+                leaves.push(leaf_word);
+                cur += PVEC_BRANCH as u64;
+                produced += PVEC_BRANCH as u64;
+                continue;
+            }
+            let (mut remaining, mut src_pos) = (avail, in_off);
+            while remaining > 0 {
+                let take = remaining.min(PVEC_BRANCH - buf_len);
+                self.copy_leaf_range(body, aligned, src_pos, &mut buf[buf_len..buf_len + take]);
+                for &w in &buf[buf_len..buf_len + take] {
+                    self.retain_live(w);
+                }
+                buf_len += take;
+                src_pos += take;
+                remaining -= take;
+                cur += take as u64;
+                produced += take as u64;
+                if buf_len == PVEC_BRANCH && produced <= out_tail_off {
+                    match self.alloc_pvec_node(&buf[..PVEC_BRANCH]) {
+                        Ok(leaf) => {
+                            leaves.push(leaf);
+                            buf_len = 0;
+                        }
+                        Err(err) => {
+                            self.release_pvec_words(&buf[..buf_len]);
+                            self.release_pvec_words(&leaves);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        let tail = match self.alloc_pvec_node(&buf[..buf_len]) {
+            Ok(t) => t,
+            Err(err) => {
+                self.release_pvec_words(&buf[..buf_len]);
+                self.release_pvec_words(&leaves);
+                return Err(err);
+            }
+        };
+        self.pack_pvec_levels(leaves, tail, total)
+    }
+
+    fn copy_leaf_range(&self, body: PVecRootBody, aligned: u64, src_pos: usize, dst: &mut [Word]) {
+        let (_, slice) = self.pvec_leaf_slice_at(body, aligned);
+        dst.copy_from_slice(&slice[src_pos..src_pos + dst.len()]);
+    }
+
+    fn pvec_leaf_slice_at(&self, body: PVecRootBody, aligned_idx: u64) -> (Word, &[Word]) {
+        if aligned_idx >= pvec_tail_offset(body.len) {
+            return (body.tail, self.pvec_node_words_opt(body.tail));
+        }
+        let mut node = body.root;
+        let mut level = body.shift;
+        loop {
+            let items = self.pvec_node_words_opt(node);
+            if level == 0 {
+                return (node, items);
+            }
+            let slot = ((aligned_idx >> level) & PVEC_MASK) as usize;
+            node = items[slot];
+            level -= PVEC_BITS;
+        }
     }
 }

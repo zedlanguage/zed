@@ -221,6 +221,9 @@ impl RtHeap {
     }
 
     /// Increments the reference count of an already-validated live heap word or scalar.
+    ///
+    /// If `refcount` is already saturated at `u64::MAX`, it remains `u64::MAX` (immortal
+    /// sentinel) so matching `release_live` calls never prematurely free the object.
     pub(crate) fn retain_live(&mut self, word: Word) {
         let _ = self.inc_rc(word);
     }
@@ -442,7 +445,10 @@ impl RtHeap {
                     self.drop_work.clear();
                     return Err(err);
                 }
-                if hdr.refcount > 1 {
+                if hdr.refcount == u64::MAX {
+                    // Saturated RC is immortal: never decrement to prevent premature free.
+                    (hdr.tag, hdr.cap, false)
+                } else if hdr.refcount > 1 {
                     hdr.refcount -= 1;
                     (hdr.tag, hdr.cap, false)
                 } else {

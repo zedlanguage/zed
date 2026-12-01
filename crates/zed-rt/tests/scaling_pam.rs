@@ -86,14 +86,21 @@ fn setup_budgeted_tree(n: usize) -> Result<(PamBudget, SumTree, i64), PamError> 
 fn setup_sublinear_pair(n: usize, m: usize) -> Result<(SumTree, SumTree), PamError> {
     let big = build_sum_tree(0, n)?;
     let stride = (n / m.max(1)).max(1) as i64;
-    let small = PamTree::from_sorted((0..m).map(|i| {
-        let k = if i % 2 == 0 {
-            i as i64 * stride
-        } else {
-            (n as i64) + i as i64 * 3 + 1
-        };
-        (k, i as i64 + 7)
-    }))?;
+    let mut entries: Vec<(i64, i64)> = (0..m)
+        .map(|i| {
+            let k = if i % 2 == 0 {
+                i as i64 * stride
+            } else {
+                (n as i64) + i as i64 * 3 + 1
+            };
+            (k, i as i64 + 7)
+        })
+        .collect();
+    entries.sort_unstable_by_key(|&(k, _)| k);
+    entries.dedup_by_key(|(k, _)| *k);
+    let small = PamTree::from_sorted_checked(entries)?;
+    assert_eq!(big.check_invariants(), Ok(()));
+    assert_eq!(small.check_invariants(), Ok(()));
     Ok((big, small))
 }
 
@@ -321,129 +328,140 @@ fn pam_tree_scaling_suite() {
         1.0,
     );
 
-    // 12–15. Sublinear O(m log(n/m + 1)) fixed-m=16, n = 2_048 -> 16_384 (<= 2.0x work & bytes!)
-    let r_union_sub = check_scaling_allocating(
-        "pam_union_sublinear_fixed_m",
-        2_048,
-        3,
-        |n| setup_sublinear_pair(n, 16).unwrap_or_default(),
-        |(big, small)| {
-            let mut acc = 0i128;
-            for _ in 0..200 {
-                if let Ok(u) = PamTree::union_with(big, small, |_, x, y| x + y) {
-                    acc = acc.wrapping_add(u.summary());
-                }
-            }
-            acc
-        },
-    )
-    .ok();
-    assert!(r_union_sub.is_some());
-    if let Some(r) = &r_union_sub {
-        assert_scaling(r, BytesExpectation::MustAllocate, 2.0, 2.0);
-    }
+    // 12–16. Sublinear O(m log(n/m + 1)) fixed-m=16, n = 2_048 -> 16_384 in BOTH
+    // `(big, small)` and flipped `(small, big)` orientations (<= 2.0x work & bytes).
+    assert_eq!(assert_sublinear_suite().err().map(|e| e.to_string()), None);
+}
 
-    let r_inter_sub =
-        check_scaling_allocating(
-            "pam_intersect_sublinear_fixed_m",
+fn assert_sublinear_suite() -> Result<(), Box<dyn std::error::Error>> {
+    let cases: [(&str, bool, u8); 7] = [
+        ("pam_union_sublinear_big_left", false, 0),
+        ("pam_union_sublinear_small_left", true, 0),
+        ("pam_intersect_sublinear_big_left", false, 1),
+        ("pam_intersect_sublinear_small_left", true, 1),
+        ("pam_difference_sublinear_big_left", false, 2),
+        ("pam_difference_sublinear_small_left", true, 2),
+        ("pam_join3_inner_sublinear_fixed_m", false, 3),
+    ];
+    for (name, flip, kind) in cases {
+        let rep = check_scaling_allocating(
+            name,
             2_048,
             3,
-            |n| setup_sublinear_pair(n, 16).unwrap_or_default(),
-            |(big, small)| {
+            |n| setup_sublinear_pair(n, 16),
+            |pair_res| {
+                assert_eq!(pair_res.as_ref().err(), None, "{name} setup failed");
+                let Ok((big, small)) = pair_res else {
+                    return 0i128;
+                };
+                let (a, b) = if flip { (small, big) } else { (big, small) };
                 let mut acc = 0i128;
                 for _ in 0..200 {
-                    if let Ok(t) = PamTree::<i64, i64, SumI64>::intersect_with::<
-                        i64,
-                        SumI64,
-                        i64,
-                        SumI64,
-                    >(big, small, |_, x, y| x + y)
-                    {
-                        acc = acc.wrapping_add(t.summary());
+                    let res = match kind {
+                        0 => PamTree::union_with(a, b, |_, x, y| x + y),
+                        1 => {
+                            PamTree::<i64, i64, SumI64>::intersect_with::<i64, SumI64, i64, SumI64>(
+                                a,
+                                b,
+                                |_, x, y| x + y,
+                            )
+                        }
+                        2 => PamTree::difference(a, b),
+                        _ => PamTree::<i64, i64, SumI64>::join3::<i64, SumI64, i64, SumI64>(
+                            a,
+                            b,
+                            Join3Policy::inner_join(),
+                            |_, x| *x,
+                            |_, x, y| x + y,
+                            |_, y| *y,
+                        ),
+                    };
+                    assert_eq!(res.as_ref().err(), None, "{name} failed");
+                    if let Ok(out) = res {
+                        let expected_len = match kind {
+                            0 => big.len() + small.len() / 2,
+                            1 | 3 => small.len() / 2,
+                            _ if flip => small.len() / 2,
+                            _ => big.len() - small.len() / 2,
+                        };
+                        assert_eq!(out.len(), expected_len, "{name} cardinality mismatch");
+                        acc = acc.wrapping_add(out.summary());
                     }
                 }
                 acc
             },
-        )
-        .ok();
-    assert!(r_inter_sub.is_some());
-    if let Some(r) = &r_inter_sub {
-        assert_scaling(r, BytesExpectation::MustAllocate, 2.0, 2.0);
+        )?;
+        assert_scaling(&rep, BytesExpectation::MustAllocate, 2.0, 2.0);
     }
 
-    let r_diff_sub = check_scaling_allocating(
-        "pam_difference_sublinear_fixed_m",
-        2_048,
-        3,
-        |n| setup_sublinear_pair(n, 16).unwrap_or_default(),
-        |(big, small)| {
-            let mut acc = 0i128;
-            for _ in 0..200 {
-                if let Ok(d) = PamTree::difference(big, small) {
-                    acc = acc.wrapping_add(d.summary());
-                }
-            }
-            acc
-        },
-    )
-    .ok();
-    assert!(r_diff_sub.is_some());
-    if let Some(r) = &r_diff_sub {
-        assert_scaling(r, BytesExpectation::MustAllocate, 2.0, 2.0);
-    }
-
-    let r_join3_sub = check_scaling_allocating(
-        "pam_join3_inner_sublinear_fixed_m",
-        2_048,
-        3,
-        |n| setup_sublinear_pair(n, 16).unwrap_or_default(),
-        |(big, small)| {
-            let mut acc = 0i128;
-            for _ in 0..200 {
-                if let Ok(j) = PamTree::<i64, i64, SumI64>::join3::<i64, SumI64, i64, SumI64>(
-                    big,
-                    small,
-                    Join3Policy::inner_join(),
-                    |_, x| *x,
-                    |_, x, y| x + y,
-                    |_, y| *y,
-                ) {
-                    acc = acc.wrapping_add(j.summary());
-                }
-            }
-            acc
-        },
-    )
-    .ok();
-    assert!(r_join3_sub.is_some());
-    if let Some(r) = &r_join3_sub {
-        assert_scaling(r, BytesExpectation::MustAllocate, 2.0, 2.0);
-    }
-
-    // 16. Fixed n = 16_384, m = 16 -> 128 union (<= 9.0x work & bytes).
+    // Fixed n = 16_384, m = 16 -> 128 union (<= 9.0x work & bytes).
     let r_union_m = check_scaling_allocating(
         "pam_union_fixed_n_grow_m",
         16,
         3,
-        |m| setup_sublinear_pair(16_384, m).unwrap_or_default(),
-        |(big, small)| {
+        |m| setup_sublinear_pair(16_384, m),
+        |pair_res| {
+            assert_eq!(pair_res.as_ref().err(), None, "setup_union_m failed");
+            let Ok((big, small)) = pair_res else {
+                return 0i128;
+            };
             let mut acc = 0i128;
             for _ in 0..100 {
-                if let Ok(u) = PamTree::union_with(big, small, |_, x, y| x + y) {
+                let res = PamTree::union_with(big, small, |_, x, y| x + y);
+                assert_eq!(res.as_ref().err(), None, "pam_union_fixed_n_grow_m failed");
+                if let Ok(u) = res {
+                    assert_eq!(u.len(), big.len() + small.len() / 2);
                     acc = acc.wrapping_add(u.summary());
                 }
             }
             acc
         },
-    )
-    .ok();
-    assert!(r_union_m.is_some());
-    if let Some(r) = &r_union_m {
-        assert_scaling(
-            r,
-            BytesExpectation::MustAllocate,
-            PREFERRED_RATIO,
-            PREFERRED_RATIO,
-        );
-    }
+    )?;
+    assert_scaling(
+        &r_union_m,
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    );
+
+    // Heterogeneous `Keep` full outer join scales linearly O(n + m) (<= 9.0x).
+    let r_outer = check_scaling_allocating(
+        "pam_join3_full_outer_linear",
+        1_024,
+        3,
+        setup_overlap_pair,
+        |pair_res| {
+            assert_eq!(pair_res.as_ref().err(), None, "setup_outer failed");
+            let Ok((a, b)) = pair_res else {
+                return 0i128;
+            };
+            let res: Result<PamTree<i64, i64, SumI64>, _> = PamTree::join3(
+                a,
+                b,
+                Join3Policy::outer_join(),
+                |_, x| *x,
+                |_, x, y| x + y,
+                |_, y| *y,
+            );
+            assert_eq!(
+                res.as_ref().err(),
+                None,
+                "pam_join3_full_outer_linear failed"
+            );
+            match res {
+                Ok(out) => {
+                    assert_eq!(out.len(), a.len() + b.len() / 2);
+                    out.summary()
+                }
+                Err(_) => 0,
+            }
+        },
+    )?;
+    assert_scaling(
+        &r_outer,
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    );
+    Ok(())
 }

@@ -184,9 +184,7 @@ impl RtHeap {
     }
 
     pub(crate) fn tree_find(&self, mut node: Word, key: Word) -> Result<Option<Word>, RtError> {
-        if !key.is_scalar() {
-            self.header(key)?;
-        }
+        self.validate_orderable_key(key)?;
         while let Some(ptr) = Self::opt_ptr(node) {
             let b = self.pmap_node_ref(ptr);
             let ord = if let (Some(kx), Some(ky)) = (key.as_int(), b.key.as_int()) {
@@ -269,9 +267,7 @@ impl RtHeap {
         val: Word,
     ) -> Result<Word, RtError> {
         let (wrapper_ptr, root) = self.tree_wrapper_root(old, tag)?;
-        if !key.is_scalar() {
-            self.header(key)?;
-        }
+        self.validate_orderable_key(key)?;
         if !val.is_scalar() {
             self.header(val)?;
         }

@@ -168,7 +168,7 @@ fn zedc_binary_fmt_run_replay_build_and_test() -> TestRes {
         .output()?;
     assert!(run_rec.status.success());
     assert_eq!(String::from_utf8_lossy(&run_rec.stdout).trim(), "42");
-    assert!(fs::read(&log_path)?.starts_with(b"ZEDRLOG1"));
+    assert!(fs::read(&log_path)?.starts_with(b"ZEDRLOG2"));
 
     let replay_ok = Command::new(bin)
         .args(["replay"])

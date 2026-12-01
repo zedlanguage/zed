@@ -224,15 +224,22 @@ impl RtHeap {
     }
 
     /// Materializes a rope into a contiguous Rust [`String`] iteratively in `O(N)`.
+    ///
+    /// Returns [`RtError::OutOfMemory`] without panicking when the logical rope length
+    /// exceeds host address-space or allocator capacity.
     pub fn rope_to_string(&self, word: Word) -> Result<String, RtError> {
-        let cap = usize::try_from(self.rope_byte_len(word)?).unwrap_or(0);
-        let mut out = String::with_capacity(cap);
-        let _ = self.rope_for_each_chunk(word, |chunk| out.push_str(chunk));
+        let total = self.rope_byte_len(word)?;
+        let cap = usize::try_from(total).map_err(|_| RtError::OutOfMemory { bytes: usize::MAX })?;
+        let mut out = String::new();
+        out.try_reserve_exact(cap)
+            .map_err(|_| RtError::OutOfMemory { bytes: cap })?;
+        self.rope_for_each_chunk(word, |chunk| out.push_str(chunk))?;
         Ok(out)
     }
 
-    /// Concatenates two borrowed ropes into a new AVL-balanced rope in `O(1)`
-    /// amortized / `O(|h_l - h_r|)` worst-case time, retaining shared subtrees.
+    /// Concatenates two borrowed ropes into a balanced immutable rope in `O(1)`
+    /// amortized time for leaf appends of any chunk size and `O(log N)`
+    /// worst-case for arbitrary tree joins, retaining shared subtrees.
     pub fn rope_concat(&mut self, left: Word, right: Word) -> Result<Word, RtError> {
         let ml = self.rope_meta(left)?;
         let mr = self.rope_meta(right)?;
@@ -250,10 +257,13 @@ impl RtHeap {
         {
             return self.coalesce_leaves(left, right);
         }
-        if mr.height == 0
-            && let Some(merged) = self.try_append_tail_leaf(left, right, mr.bytes)?
-        {
-            return Ok(merged);
+        if mr.height == 0 {
+            if let Some(merged) = self.try_append_tail_leaf(left, right, mr.bytes)? {
+                return Ok(merged);
+            }
+            if let Some(carried) = self.try_append_carry_leaf(left, right)? {
+                return Ok(carried);
+            }
         }
         self.retain_live(left);
         self.retain_live(right);

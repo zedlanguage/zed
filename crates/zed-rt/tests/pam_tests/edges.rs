@@ -74,9 +74,19 @@ fn monoid_identities_public_join_split_and_invariant_error() {
     assert_eq!(joined2.len(), 4);
     assert_eq!(joined2.summary(), 120);
 
-    // Out-of-order from_sorted triggers check_invariants key-order error cleanly.
-    let bad: PamTree<i64, i64, SumI64> = PamTree::from_sorted([(5, 1), (2, 2)]).unwrap();
-    assert!(bad.check_invariants().is_err());
+    // Out-of-order from_sorted is rejected; check_invariants_by catches wrong comparator.
+    assert_eq!(
+        PamTree::<i64, i64, SumI64>::from_sorted([(5, 1), (2, 2)]).err(),
+        Some(PamError::UnsortedInput)
+    );
+    struct RevOrd;
+    impl PamOrder<i64> for RevOrd {
+        fn cmp_keys(&self, a: &i64, b: &i64) -> Result<Ordering, PamError> {
+            Ok(b.cmp(a))
+        }
+    }
+    let asc: PamTree<i64, i64, SumI64> = PamTree::from_sorted([(1, 1), (2, 2)]).unwrap();
+    assert!(asc.check_invariants_by(&RevOrd).is_err());
 
     // 2-node tree with empty left child exercises map_reduce `(None, Some(r))` branch.
     let right_only: PamTree<i64, i64, SumI64> =
@@ -456,32 +466,27 @@ fn join3_assert_empty_in_both_split_orientations() {
             .is_err()
     );
 
-    // Unique-prefix split failing inside a shared child AFTER pushing to BOTH left_owned & right_owned!
+    struct FailOn15;
+    impl PamOrder<i64> for FailOn15 {
+        fn cmp_keys(&self, a: &i64, b: &i64) -> Result<Ordering, PamError> {
+            if *a == 15 || *b == 15 {
+                return Err(PamError::KeyCompare(RtError::NotHeapPtr { tag: 0 }));
+            }
+            Ok(a.cmp(b))
+        }
+    }
     let mut b_err = PamBudget::new();
     let s_inner: PamTree<i64, i64, SumI64> =
-        PamTree::from_sorted_budgeted([(14, 14), (777, 777), (16, 16)], &mut Some(&mut b_err))
+        PamTree::from_sorted_budgeted([(14, 14), (15, 15), (16, 16)], &mut Some(&mut b_err))
             .unwrap();
     let s_inner_hold = s_inner.share().unwrap();
-    let left_b = PamTree::join_budgeted(
-        PamTree::singleton_budgeted(1, 1, &mut Some(&mut b_err)).unwrap(),
-        5,
-        5,
-        s_inner,
-        &mut Some(&mut b_err),
-    )
-    .unwrap();
-    let top_b = PamTree::join_budgeted(
-        left_b,
-        20,
-        20,
-        PamTree::singleton_budgeted(30, 30, &mut Some(&mut b_err)).unwrap(),
-        &mut Some(&mut b_err),
-    )
-    .unwrap();
-    // Search for 15: 20 -> right_owned, 5 -> left_owned, then shared s_inner fails on 777!
+    let l1 = PamTree::singleton_budgeted(1, 1, &mut Some(&mut b_err)).unwrap();
+    let left_b = PamTree::join_budgeted(l1, 5, 5, s_inner, &mut Some(&mut b_err)).unwrap();
+    let r30 = PamTree::singleton_budgeted(30, 30, &mut Some(&mut b_err)).unwrap();
+    let top_b = PamTree::join_budgeted(left_b, 20, 20, r30, &mut Some(&mut b_err)).unwrap();
     assert!(
         top_b
-            .split_by_budgeted(&FailOn777, &15, &mut Some(&mut b_err))
+            .split_by_budgeted(&FailOn15, &15, &mut Some(&mut b_err))
             .is_err()
     );
     s_inner_hold.drop_budgeted(&mut b_err);

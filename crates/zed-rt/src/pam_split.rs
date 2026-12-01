@@ -6,12 +6,13 @@ use std::cmp::Ordering;
 use crate::pam_join::join_owned;
 use crate::pam_monoid::AugMonoid;
 use crate::pam_node::{
-    NodePtr, OptNode, is_unique_ptr, node_ref, node_summary_ref, release_opt, retain_live_opt,
-    unpack_unique_node,
+    NodePtr, OptNode, PamBody, is_unique_ptr, node_ref, node_summary_ref, release_opt,
+    retain_live_opt, retain_live_ptr, unpack_unique_node,
 };
 use crate::pam_types::{MAX_WB_DEPTH, PamBudget, PamError, PamOrder};
 
 pub(crate) type SplitResult<K, V, M> = (OptNode<K, V, M>, Option<V>, OptNode<K, V, M>);
+pub(crate) type SplitKvResult<K, V, M> = (OptNode<K, V, M>, Option<(K, V)>, OptNode<K, V, M>);
 type OwnedSplitFrame<K, V, M> = (K, V, OptNode<K, V, M>);
 type NodePair<K, V, M> = (OptNode<K, V, M>, OptNode<K, V, M>);
 
@@ -27,26 +28,41 @@ where
     V: Clone,
     M: AugMonoid<K, V>,
 {
+    let (l, kv, r) = split_kv_borrowed(root, ord, pivot, budget)?;
+    Ok((l, kv.map(|(_, v)| v), r))
+}
+
+/// Splits a borrowed tree around `pivot`, preserving the stored `(K, V)` pair on a hit
+/// and short-circuiting unchanged subtrees below the deepest cut without reallocating.
+pub(crate) fn split_kv_borrowed<K, V, M>(
+    root: OptNode<K, V, M>,
+    ord: &dyn PamOrder<K>,
+    pivot: &K,
+    budget: &mut Option<&mut PamBudget>,
+) -> Result<SplitKvResult<K, V, M>, PamError>
+where
+    K: Clone,
+    V: Clone,
+    M: AugMonoid<K, V>,
+{
     let Some(first) = root else {
         return Ok((None, None, None));
     };
-    let mut left_frames = [first; MAX_WB_DEPTH];
-    let mut left_len = 0usize;
-    let mut right_frames = [first; MAX_WB_DEPTH];
-    let mut right_len = 0usize;
-    let mut cur = Some(first);
-    let mut found: Option<V> = None;
-    let (l_seed, r_seed) = loop {
+    let (mut left_frames, mut right_frames) = ([first; MAX_WB_DEPTH], [first; MAX_WB_DEPTH]);
+    let (mut left_len, mut right_len) = (0usize, 0usize);
+    let (mut cur, mut found) = (Some(first), None);
+    let (mut last_dir, mut run_len) = (None, 0usize);
+    let (mut l_seed, mut r_seed) = loop {
         let Some(ptr) = cur else {
             break (None, None);
         };
         let n = node_ref(ptr);
-        match ord.cmp_keys(pivot, &n.key)? {
+        let dir = ord.cmp_keys(pivot, &n.key)?;
+        match dir {
             Ordering::Equal => {
-                let l = retain_live_opt(n.left);
-                let r = retain_live_opt(n.right);
-                found = Some(n.val.clone());
-                break (l, r);
+                let (left, right) = (n.left, n.right);
+                found = Some((n.key.clone(), n.val.clone()));
+                break (retain_live_opt(left), retain_live_opt(right));
             }
             Ordering::Less => {
                 right_frames[right_len] = ptr;
@@ -59,54 +75,135 @@ where
                 cur = n.right;
             }
         }
+        run_len = if last_dir == Some(dir) {
+            run_len + 1
+        } else {
+            1
+        };
+        last_dir = Some(dir);
     };
-    let l_out = match rejoin_borrowed_side(&left_frames[..left_len], l_seed, true, budget) {
-        Ok(t) => t,
-        Err(err) => {
-            release_opt(r_seed, budget);
-            return Err(err);
-        }
-    };
-    let r_out = match rejoin_borrowed_side(&right_frames[..right_len], r_seed, false, budget) {
-        Ok(t) => t,
-        Err(err) => {
-            release_opt(l_out, budget);
-            return Err(err);
-        }
-    };
+    if found.is_none()
+        && let Some(whole) = short_circuit_missed_split(
+            first,
+            &left_frames,
+            &mut left_len,
+            &right_frames,
+            &mut right_len,
+            last_dir,
+            run_len,
+            &mut l_seed,
+            &mut r_seed,
+        )
+    {
+        return Ok(whole);
+    }
+    let (l_out, r_out) = rejoin_borrowed_pair(
+        &left_frames[..left_len],
+        &right_frames[..right_len],
+        l_seed,
+        r_seed,
+        budget,
+    )?;
     Ok((l_out, found, r_out))
 }
 
-fn rejoin_borrowed_side<K, V, M>(
-    frames: &[NodePtr<K, V, M>],
-    mut acc: OptNode<K, V, M>,
-    sibling_on_left: bool,
+struct OwnedSplitGuard<'a, 'b, K, V, M: AugMonoid<K, V>> {
+    cur: OptNode<K, V, M>,
+    l_acc: OptNode<K, V, M>,
+    r_acc: OptNode<K, V, M>,
+    left: Vec<OwnedSplitFrame<K, V, M>>,
+    right: Vec<OwnedSplitFrame<K, V, M>>,
+    budget: &'a mut Option<&'b mut PamBudget>,
+}
+
+impl<K, V, M: AugMonoid<K, V>> Drop for OwnedSplitGuard<'_, '_, K, V, M> {
+    fn drop(&mut self) {
+        release_opt(self.cur.take(), self.budget);
+        release_opt(self.l_acc.take(), self.budget);
+        release_opt(self.r_acc.take(), self.budget);
+        for (_, _, node) in std::mem::take(&mut self.left) {
+            release_opt(node, self.budget);
+        }
+        for (_, _, node) in std::mem::take(&mut self.right) {
+            release_opt(node, self.budget);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal split suffix short-circuit trims unchanged frames without reallocating"
+)]
+fn short_circuit_missed_split<K, V, M: AugMonoid<K, V>>(
+    first: NodePtr<K, V, M>,
+    left_frames: &[NodePtr<K, V, M>; MAX_WB_DEPTH],
+    left_len: &mut usize,
+    right_frames: &[NodePtr<K, V, M>; MAX_WB_DEPTH],
+    right_len: &mut usize,
+    last_dir: Option<Ordering>,
+    run_len: usize,
+    l_seed: &mut OptNode<K, V, M>,
+    r_seed: &mut OptNode<K, V, M>,
+) -> Option<SplitKvResult<K, V, M>> {
+    if *left_len == 0 {
+        return Some((None, None, Some(retain_live_ptr(first))));
+    }
+    if *right_len == 0 {
+        return Some((Some(retain_live_ptr(first)), None, None));
+    }
+    if last_dir == Some(Ordering::Greater) && run_len > 0 {
+        let intact = left_frames[*left_len - run_len];
+        *left_len -= run_len;
+        *l_seed = Some(retain_live_ptr(intact));
+    } else if last_dir == Some(Ordering::Less) && run_len > 0 {
+        let intact = right_frames[*right_len - run_len];
+        *right_len -= run_len;
+        *r_seed = Some(retain_live_ptr(intact));
+    }
+    None
+}
+
+fn rejoin_borrowed_pair<K, V, M>(
+    left_frames: &[NodePtr<K, V, M>],
+    right_frames: &[NodePtr<K, V, M>],
+    l_seed: OptNode<K, V, M>,
+    r_seed: OptNode<K, V, M>,
     budget: &mut Option<&mut PamBudget>,
-) -> Result<OptNode<K, V, M>, PamError>
+) -> Result<NodePair<K, V, M>, PamError>
 where
     K: Clone,
     V: Clone,
     M: AugMonoid<K, V>,
 {
-    for &ptr in frames.iter().rev() {
+    let mut guard = OwnedSplitGuard {
+        cur: None,
+        l_acc: l_seed,
+        r_acc: r_seed,
+        left: Vec::new(),
+        right: Vec::new(),
+        budget,
+    };
+    for &ptr in left_frames.iter().rev() {
         let (k, v, sib) = {
             let n = node_ref(ptr);
-            let s = if sibling_on_left { n.left } else { n.right };
-            (n.key.clone(), n.val.clone(), s)
+            (n.key.clone(), n.val.clone(), n.left)
         };
-        let sib = retain_live_opt(sib);
-        let (l, r) = if sibling_on_left {
-            (sib, acc)
-        } else {
-            (acc, sib)
-        };
-        acc = Some(join_owned(l, k, v, r, budget)?);
+        let acc = guard.l_acc.take();
+        guard.l_acc = Some(join_owned(retain_live_opt(sib), k, v, acc, guard.budget)?);
     }
-    Ok(acc)
+    for &ptr in right_frames.iter().rev() {
+        let (k, v, sib) = {
+            let n = node_ref(ptr);
+            (n.key.clone(), n.val.clone(), n.right)
+        };
+        let acc = guard.r_acc.take();
+        guard.r_acc = Some(join_owned(acc, k, v, retain_live_opt(sib), guard.budget)?);
+    }
+    Ok((guard.l_acc.take(), guard.r_acc.take()))
 }
 
 /// Splits an owned tree around `pivot`, moving unique-prefix entries out without
-/// cloning `K` or `V` and delegating any shared suffix to [`split_borrowed`].
+/// cloning `K` or `V` and delegating any shared suffix to [`split_kv_borrowed`].
 pub(crate) fn split_owned<K, V, M>(
     root: OptNode<K, V, M>,
     ord: &dyn PamOrder<K>,
@@ -118,104 +215,72 @@ where
     V: Clone,
     M: AugMonoid<K, V>,
 {
-    let Some(first) = root else {
-        return Ok((None, None, None));
-    };
-    if !is_unique_ptr(first) {
-        let res = split_borrowed(Some(first), ord, pivot, budget);
-        release_opt(Some(first), budget);
-        return res;
-    }
-    let mut left_owned: Vec<OwnedSplitFrame<K, V, M>> = Vec::new();
-    let mut right_owned: Vec<OwnedSplitFrame<K, V, M>> = Vec::new();
-    let mut cur = Some(first);
-    let (l_seed, found, r_seed) = loop {
-        let Some(ptr) = cur else {
-            break (None, None, None);
-        };
-        if !is_unique_ptr(ptr) {
-            let sub = split_borrowed(Some(ptr), ord, pivot, budget);
-            release_opt(Some(ptr), budget);
-            match sub {
-                Ok(parts) => break parts,
-                Err(err) => {
-                    drain_owned_split_frames(left_owned, right_owned, budget);
-                    return Err(err);
-                }
-            }
-        }
-        let cmp = match ord.cmp_keys(pivot, &node_ref(ptr).key) {
-            Ok(c) => c,
-            Err(err) => {
-                release_opt(Some(ptr), budget);
-                drain_owned_split_frames(left_owned, right_owned, budget);
-                return Err(err);
-            }
-        };
-        let u = unpack_unique_node(ptr, budget);
-        match cmp {
-            Ordering::Equal => break (u.left, Some(u.val), u.right),
-            Ordering::Less => {
-                right_owned.push((u.key, u.val, u.right));
-                cur = u.left;
-            }
-            Ordering::Greater => {
-                left_owned.push((u.key, u.val, u.left));
-                cur = u.right;
-            }
-        }
-    };
-    let (l_out, r_out) =
-        rejoin_owned_split_frames(left_owned, right_owned, l_seed, r_seed, budget)?;
-    Ok((l_out, found, r_out))
+    let (l, kv, r) = split_kv_owned(root, ord, pivot, budget)?;
+    Ok((l, kv.map(|(_, v)| v), r))
 }
 
-fn rejoin_owned_split_frames<K, V, M>(
-    mut left_owned: Vec<OwnedSplitFrame<K, V, M>>,
-    mut right_owned: Vec<OwnedSplitFrame<K, V, M>>,
-    mut l_acc: OptNode<K, V, M>,
-    mut r_acc: OptNode<K, V, M>,
+/// Splits an owned tree around `pivot`, preserving the stored `(K, V)` pair on a hit.
+pub(crate) fn split_kv_owned<K, V, M>(
+    root: OptNode<K, V, M>,
+    ord: &dyn PamOrder<K>,
+    pivot: &K,
     budget: &mut Option<&mut PamBudget>,
-) -> Result<NodePair<K, V, M>, PamError>
+) -> Result<SplitKvResult<K, V, M>, PamError>
 where
     K: Clone,
     V: Clone,
     M: AugMonoid<K, V>,
 {
-    while let Some((k, v, sib)) = left_owned.pop() {
-        match join_owned(sib, k, v, l_acc, budget) {
-            Ok(p) => l_acc = Some(p),
-            Err(err) => {
-                release_opt(r_acc, budget);
-                drain_owned_split_frames(left_owned, right_owned, budget);
-                return Err(err);
+    let Some(first) = root else {
+        return Ok((None, None, None));
+    };
+    let mut guard = OwnedSplitGuard {
+        cur: Some(first),
+        l_acc: None,
+        r_acc: None,
+        left: Vec::new(),
+        right: Vec::new(),
+        budget,
+    };
+    let found = loop {
+        let Some(ptr) = guard.cur else {
+            break None;
+        };
+        if !is_unique_ptr(ptr) {
+            let (l_sub, kv, r_sub) = split_kv_borrowed(Some(ptr), ord, pivot, guard.budget)?;
+            release_opt(guard.cur.take(), guard.budget);
+            guard.l_acc = l_sub;
+            guard.r_acc = r_sub;
+            break kv;
+        }
+        let cmp = ord.cmp_keys(pivot, &node_ref(ptr).key)?;
+        let _ = guard.cur.take();
+        let u = unpack_unique_node(ptr, guard.budget);
+        match cmp {
+            Ordering::Equal => {
+                guard.l_acc = u.left;
+                guard.r_acc = u.right;
+                break Some((u.key, u.val));
+            }
+            Ordering::Less => {
+                guard.right.push((u.key, u.val, u.right));
+                guard.cur = u.left;
+            }
+            Ordering::Greater => {
+                guard.left.push((u.key, u.val, u.left));
+                guard.cur = u.right;
             }
         }
+    };
+    while let Some((k, v, sib)) = guard.left.pop() {
+        let acc = guard.l_acc.take();
+        guard.l_acc = Some(join_owned(sib, k, v, acc, guard.budget)?);
     }
-    while let Some((k, v, sib)) = right_owned.pop() {
-        match join_owned(r_acc, k, v, sib, budget) {
-            Ok(p) => r_acc = Some(p),
-            Err(err) => {
-                release_opt(l_acc, budget);
-                drain_owned_split_frames(left_owned, right_owned, budget);
-                return Err(err);
-            }
-        }
+    while let Some((k, v, sib)) = guard.right.pop() {
+        let acc = guard.r_acc.take();
+        guard.r_acc = Some(join_owned(acc, k, v, sib, guard.budget)?);
     }
-    Ok((l_acc, r_acc))
-}
-
-fn drain_owned_split_frames<K, V, M: AugMonoid<K, V>>(
-    left: Vec<(K, V, OptNode<K, V, M>)>,
-    right: Vec<(K, V, OptNode<K, V, M>)>,
-    budget: &mut Option<&mut PamBudget>,
-) {
-    for (_, _, node) in left {
-        release_opt(node, budget);
-    }
-    for (_, _, node) in right {
-        release_opt(node, budget);
-    }
+    Ok((guard.l_acc.take(), found, guard.r_acc.take()))
 }
 
 #[inline]
@@ -271,9 +336,10 @@ where
         }
     };
     let lca_n = node_ref(lca);
-    let left_acc = suffix_from_lo(lca_n.left, ord, lo)?;
+    let (lca_left, lca_right) = (lca_n.left, lca_n.right);
+    let left_acc = suffix_from_lo(lca_left, ord, lo)?;
     let mid = M::from_entry(&lca_n.key, &lca_n.val);
-    let right_acc = prefix_to_hi(lca_n.right, ord, hi)?;
+    let right_acc = prefix_to_hi(lca_right, ord, hi)?;
     let with_left = match left_acc {
         Some(l) => M::combine(&l, &mid),
         None => mid,
@@ -308,8 +374,9 @@ where
     let mut acc: Option<M::Summary> = None;
     while let Some(ptr) = cur {
         let n = node_ref(ptr);
+        let (left, right) = (n.left, n.right);
         match ord.cmp_keys(&n.key, lo)? {
-            Ordering::Less => cur = n.right,
+            Ordering::Less => cur = right,
             Ordering::Equal => {
                 let piece = entry_with_right::<K, V, M>(n);
                 acc = combine_opt_left::<K, V, M>(piece, acc);
@@ -318,7 +385,7 @@ where
             Ordering::Greater => {
                 let piece = entry_with_right::<K, V, M>(n);
                 acc = combine_opt_left::<K, V, M>(piece, acc);
-                cur = n.left;
+                cur = left;
             }
         }
     }
@@ -336,8 +403,9 @@ where
     let mut acc: Option<M::Summary> = None;
     while let Some(ptr) = cur {
         let n = node_ref(ptr);
+        let (left, right) = (n.left, n.right);
         match ord.cmp_keys(&n.key, hi)? {
-            Ordering::Greater => cur = n.left,
+            Ordering::Greater => cur = left,
             Ordering::Equal => {
                 let piece = left_with_entry::<K, V, M>(n);
                 acc = combine_opt_right::<K, V, M>(acc, piece);
@@ -346,7 +414,7 @@ where
             Ordering::Less => {
                 let piece = left_with_entry::<K, V, M>(n);
                 acc = combine_opt_right::<K, V, M>(acc, piece);
-                cur = n.right;
+                cur = right;
             }
         }
     }
@@ -354,18 +422,20 @@ where
 }
 
 #[inline]
-fn entry_with_right<K, V, M: AugMonoid<K, V>>(n: &crate::pam_node::PamNode<K, V, M>) -> M::Summary {
+fn entry_with_right<K, V, M: AugMonoid<K, V>>(n: &PamBody<K, V, M>) -> M::Summary {
+    let right = n.right;
     let mid = M::from_entry(&n.key, &n.val);
-    match node_summary_ref(n.right) {
+    match node_summary_ref(right) {
         Some(r) => M::combine(&mid, r),
         None => mid,
     }
 }
 
 #[inline]
-fn left_with_entry<K, V, M: AugMonoid<K, V>>(n: &crate::pam_node::PamNode<K, V, M>) -> M::Summary {
+fn left_with_entry<K, V, M: AugMonoid<K, V>>(n: &PamBody<K, V, M>) -> M::Summary {
+    let left = n.left;
     let mid = M::from_entry(&n.key, &n.val);
-    match node_summary_ref(n.left) {
+    match node_summary_ref(left) {
         Some(l) => M::combine(l, &mid),
         None => mid,
     }

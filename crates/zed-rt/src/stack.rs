@@ -83,11 +83,19 @@ impl StackGuard {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    /// Executes `f` inside a guarded frame, ensuring [`Self::leave`] runs on exit.
+    /// Executes `f` inside a guarded frame, ensuring [`Self::leave`] runs even if `f`
+    /// panics.
     pub fn with_frame<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Result<T, Word> {
+        struct FrameLeaveGuard<'a>(&'a mut StackGuard);
+        impl Drop for FrameLeaveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.leave();
+            }
+        }
         self.enter()?;
-        let out = f(self);
-        self.leave();
+        let guard = FrameLeaveGuard(self);
+        let out = f(guard.0);
+        drop(guard);
         Ok(out)
     }
 }
@@ -184,9 +192,18 @@ impl RtContext {
         self
     }
 
-    /// Replaces the attached port host and anchors wall-clock tracking at its current clock.
+    /// Replaces the attached port host and anchors wall-clock tracking cleanly.
+    ///
+    /// Preserves already-accumulated elapsed time when swapping away from an active
+    /// port host.
     pub fn set_ports(&mut self, host: Box<dyn RtPortHost>) {
-        self.limits.set_start_ns(host.monotonic_ns_unchecked());
+        let next_start = host.monotonic_ns_unchecked();
+        if let Some(prev) = &self.ports {
+            self.limits
+                .reanchor_clock(next_start, prev.monotonic_ns_unchecked());
+        } else {
+            self.limits.set_start_ns(next_start);
+        }
         self.ports = Some(host);
     }
 
@@ -202,11 +219,16 @@ impl RtContext {
         self.ports.as_deref_mut()
     }
 
-    /// Detaches and returns the attached port host, if any, re-anchoring fallback wall clock.
+    /// Detaches and returns the attached port host, if any, carrying over its elapsed
+    /// wall-clock budget into the fallback monotonic clock.
+    ///
+    /// No-op when no port host is attached (never resets fallback elapsed time).
     pub fn take_ports(&mut self) -> Option<Box<dyn RtPortHost>> {
+        let old = self.ports.take()?;
+        let prior_now = old.monotonic_ns_unchecked();
         self.started = Instant::now();
-        self.limits.set_start_ns(0);
-        self.ports.take()
+        self.limits.reanchor_clock(0, prior_now);
+        Some(old)
     }
 
     /// Advances step tracking by `delta_steps` and checks all configured [`MainLimits`].

@@ -132,7 +132,8 @@ impl Word {
         }
     }
 
-    /// Reconstructs a [`Word`] from raw C-ABI `(tag, payload)` register halves.
+    /// Reconstructs a [`Word`] from raw C-ABI `(tag, payload)` register halves,
+    /// canonicalizing `F64` NaN bit patterns, `Bool` payloads, and `Unit` payloads.
     ///
     /// # Safety
     /// If `tag == tag::HEAP_PTR`, `payload` must be an exposed pointer address to a live
@@ -143,7 +144,22 @@ impl Word {
     )]
     #[must_use]
     pub const unsafe fn from_raw_parts(tag: u64, payload: u64) -> Self {
-        Self { tag, payload }
+        let canon = match tag {
+            tag::UNIT => 0,
+            tag::BOOL => (payload != 0) as u64,
+            tag::F64 => {
+                if f64::from_bits(payload).is_nan() {
+                    CANON_NAN_BITS
+                } else {
+                    payload
+                }
+            }
+            _ => payload,
+        };
+        Self {
+            tag,
+            payload: canon,
+        }
     }
 
     /// Returns the raw discriminant tag of this word.
