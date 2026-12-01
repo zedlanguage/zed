@@ -1,0 +1,230 @@
+//! Heartbeat work-stealing scheduler (`design/05-05 §2`, Acar et al. PLDI 2018).
+//!
+//! Provides:
+//! - Lock-free growable Chase–Lev work-stealing deques ([`WorkWorker`],
+//!   [`WorkStealer`], [`work_deque`]) backed by atomic pointer slots,
+//! - Amortized heartbeat task promotion ([`HeartbeatMode::Timed`],
+//!   [`HeartbeatMode::DeterministicTicks`], and [`HeartbeatMode::Manual`] with
+//!   explicit [`HeartbeatClockHandle`]) keeping fine-grained sequential work
+//!   zero-overhead while promoting stealable continuations at heartbeat pulses,
+//! - Explicitly owned scoped fork-join & parallel divide-and-conquer execution
+//!   ([`HeartbeatScheduler`], [`WorkerCtx`], [`crate::Scheduler`]) with strict
+//!   panic propagation, bounded thread count, and zero process globals,
+//! - Canonical binary-decomposition parallel tree reduction
+//!   ([`WorkerCtx::par_reduce_canonical_tree`]) matching `design/03-03 §3.4`
+//!   bit-identically across `1..=256` worker threads.
+
+use crate::Scheduler;
+pub use crate::heartbeat_clock::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,
+    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_TIMED_CHECK_STRIDE, HeartbeatClockHandle, HeartbeatConfig,
+    HeartbeatError, HeartbeatMode, HeartbeatStats, MAX_HEARTBEAT_WORKERS,
+};
+pub use crate::heartbeat_ctx::WorkerCtx;
+pub use crate::heartbeat_deque::{
+    DequeError, MIN_DEQUE_CAPACITY, Steal, WorkStealer, WorkWorker, work_deque,
+};
+pub use crate::heartbeat_pool::{HeartbeatScheduler, is_deterministic_mode};
+
+/// Outcome of one split step in [`WorkerCtx::divide_and_conquer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitResult<I> {
+    /// Base-case input evaluated directly without further splitting.
+    Leaf(I),
+    /// Subproblem partitioned into two independent subproblems `(left, right)`.
+    Split(I, I),
+}
+
+impl HeartbeatScheduler {
+    /// Executes `f` inside a scoped parallel context bound to this scheduler.
+    ///
+    /// All promoted tasks created inside `f` are guaranteed to finish (and any
+    /// panics propagated strictly) before `scope` returns or unwinds.
+    pub fn scope<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&WorkerCtx<'_>) -> R,
+    {
+        let ctx = WorkerCtx::external(self.state(), false);
+        f(&ctx)
+    }
+}
+
+impl Scheduler for HeartbeatScheduler {
+    fn join<A, B, FA, FB>(&self, fa: FA, fb: FB) -> (A, B)
+    where
+        FA: FnOnce() -> A + Send,
+        FB: FnOnce() -> B + Send,
+        A: Send,
+        B: Send,
+    {
+        let ctx = WorkerCtx::external(self.state(), true);
+        ctx.join_scoped(|_| fa(), |_| fb())
+    }
+}
+
+/// Largest power of two strictly less than `n` (`n >= 2`), defining Zed's
+/// canonical binary-decomposition reduction tree (`design/03-03 §3.4`).
+#[inline]
+#[must_use]
+pub const fn canonical_tree_split(n: usize) -> usize {
+    if n <= 1 {
+        0
+    } else {
+        1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
+    }
+}
+
+impl WorkerCtx<'_> {
+    /// Runs `fa` and `fb` with heartbeat-throttled work-stealing parallelism.
+    ///
+    /// Executes sequentially inline with zero deque traffic unless a heartbeat
+    /// pulse fires and `self.unfolding_depth() < max_unfolding_depth`. Closures
+    /// may freely borrow non-`'static` stack data. Panics from either branch
+    /// propagate deterministically after awaiting any stolen sibling.
+    pub fn join<A, B, FA, FB>(&self, fa: FA, fb: FB) -> (A, B)
+    where
+        FA: FnOnce(&WorkerCtx<'_>) -> A,
+        FB: FnOnce(&WorkerCtx<'_>) -> B + Send,
+        A: Send,
+        B: Send,
+    {
+        self.join_scoped(fa, fb)
+    }
+
+    /// Executes a generic divide-and-conquer computation with heartbeat promotion.
+    ///
+    /// Sequential subtrees run via an explicit iterative worklist (zero native
+    /// stack overflow even on deeply skewed inputs), promoting independent
+    /// splits across worker threads strictly when heartbeat pulses fire.
+    pub fn divide_and_conquer<I, O, S, B, C>(&self, root: I, split: &S, base: &B, combine: &C) -> O
+    where
+        I: Send,
+        O: Send,
+        S: Fn(I) -> SplitResult<I> + Sync,
+        B: Fn(I) -> O + Sync,
+        C: Fn(O, O) -> O + Sync,
+    {
+        enum DcFrame<I, O> {
+            RightPending(I),
+            LeftReady(O),
+        }
+        let mut frames: Vec<DcFrame<I, O>> = Vec::new();
+        let mut cur_input = root;
+        loop {
+            let mut cur_val = loop {
+                match split(cur_input) {
+                    SplitResult::Leaf(leaf) => break base(leaf),
+                    SplitResult::Split(left, right) => {
+                        if self.should_promote() {
+                            let (lo, ro) = self.join_promoted_dc(left, right, split, base, combine);
+                            break combine(lo, ro);
+                        }
+                        self.pool().record_inline_join();
+                        frames.push(DcFrame::RightPending(right));
+                        cur_input = left;
+                    }
+                }
+            };
+            loop {
+                match frames.pop() {
+                    None => return cur_val,
+                    Some(DcFrame::LeftReady(left_val)) => {
+                        cur_val = combine(left_val, cur_val);
+                    }
+                    Some(DcFrame::RightPending(right_input)) => {
+                        frames.push(DcFrame::LeftReady(cur_val));
+                        cur_input = right_input;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn join_promoted_dc<I, O, S, B, C>(
+        &self,
+        left: I,
+        right: I,
+        split: &S,
+        base: &B,
+        combine: &C,
+    ) -> (O, O)
+    where
+        I: Send,
+        O: Send,
+        S: Fn(I) -> SplitResult<I> + Sync,
+        B: Fn(I) -> O + Sync,
+        C: Fn(O, O) -> O + Sync,
+    {
+        self.join_forced_promote(
+            |ctx| ctx.divide_and_conquer(left, split, base, combine),
+            |ctx| ctx.divide_and_conquer(right, split, base, combine),
+        )
+    }
+
+    /// Executes `f` over every element of `slice` in parallel using heartbeat
+    /// work-stealing bisection (`split_at_mut`, zero clones, zero `'static`).
+    pub fn par_for_each_mut<T, F>(&self, slice: &mut [T], f: &F)
+    where
+        T: Send,
+        F: Fn(&mut T) + Sync,
+    {
+        if slice.is_empty() {
+            return;
+        }
+        self.divide_and_conquer(
+            slice,
+            &|s: &mut [T]| {
+                if s.len() <= 1 {
+                    SplitResult::Leaf(s)
+                } else {
+                    let mid = s.len() / 2;
+                    let (l, r) = s.split_at_mut(mid);
+                    SplitResult::Split(l, r)
+                }
+            },
+            &|leaf: &mut [T]| {
+                for item in leaf {
+                    f(item);
+                }
+            },
+            &|(), ()| (),
+        );
+    }
+
+    /// Computes a parallel reduction over `slice` using Zed's exact canonical
+    /// binary-decomposition split (`p = max 2^k < n`, `design/03-03 §3.4`),
+    /// guaranteeing **bit-identical** outputs (including non-associative `f64`)
+    /// across any worker count and heartbeat schedule.
+    pub fn par_reduce_canonical_tree<T, R, M, C>(
+        &self,
+        slice: &[T],
+        identity: R,
+        map: &M,
+        combine: &C,
+    ) -> R
+    where
+        T: Sync,
+        R: Send,
+        M: Fn(&T) -> R + Sync,
+        C: Fn(R, R) -> R + Sync,
+    {
+        if slice.is_empty() {
+            return identity;
+        }
+        self.divide_and_conquer(
+            slice,
+            &|s: &[T]| {
+                if s.len() <= 1 {
+                    SplitResult::Leaf(s)
+                } else {
+                    let p = canonical_tree_split(s.len());
+                    let (l, r) = s.split_at(p);
+                    SplitResult::Split(l, r)
+                }
+            },
+            &|leaf: &[T]| map(&leaf[0]),
+            combine,
+        )
+    }
+}

@@ -1,0 +1,314 @@
+//! Multi-threaded heartbeat work-stealing thread pool, Dekker sleep/wake
+//! coordination, and explicitly owned [`HeartbeatScheduler`] lifecycle.
+//!
+//! Zero process globals: all pool state lives inside an explicitly owned
+//! [`HeartbeatScheduler`] handle whose `Drop` guarantees every worker thread is
+//! woken and joined cleanly (zero orphaned threads).
+
+use std::collections::VecDeque;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use crate::heartbeat_clock::{
+    AtomicHeartbeatStats, HeartbeatClockHandle, HeartbeatConfig, HeartbeatError, HeartbeatMode,
+    HeartbeatStats, SharedClock,
+};
+use crate::heartbeat_ctx::WorkerCtx;
+use crate::heartbeat_deque::{RawWorkStealer, RawWorkWorker, Steal, raw_work_deque};
+use crate::heartbeat_job::JobHeader;
+
+#[inline]
+pub(crate) fn lock_unpoison<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
+    mu.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Send wrapper for raw stack-pinned job pointers placed in the external injector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QueuedJob(NonNull<JobHeader>);
+
+#[expect(
+    unsafe_code,
+    reason = "QueuedJob carries a stack-pinned JobHeader pointer whose JobSlot<FB, B> requires FB: Send and B: Send"
+)]
+// SAFETY: Every `QueuedJob` points to a `JobSlot<FB, B>` with `FB: Send, B: Send`,
+// kept pinned on the caller's stack until reclaimed or marked `JOB_COMPLETED`.
+unsafe impl Send for QueuedJob {}
+
+/// Shared runtime state owned by one [`HeartbeatScheduler`] and its worker threads.
+pub(crate) struct PoolState {
+    pub(crate) config: HeartbeatConfig,
+    pub(crate) clock: Arc<SharedClock>,
+    pub(crate) stats: AtomicHeartbeatStats,
+    stealers: Vec<RawWorkStealer>,
+    injector: Mutex<VecDeque<QueuedJob>>,
+    pending_tasks: AtomicIsize,
+    sleeping_workers: AtomicUsize,
+    sleep_mu: Mutex<()>,
+    wake_cv: Condvar,
+    pub(crate) completion_mu: Mutex<()>,
+    pub(crate) completion_cv: Condvar,
+    shutdown: AtomicBool,
+}
+
+impl PoolState {
+    fn new(config: HeartbeatConfig, stealers: Vec<RawWorkStealer>) -> Arc<Self> {
+        Arc::new(Self {
+            clock: Arc::new(SharedClock::new(config.mode)),
+            config,
+            stats: AtomicHeartbeatStats::new(),
+            stealers,
+            injector: Mutex::new(VecDeque::new()),
+            pending_tasks: AtomicIsize::new(0),
+            sleeping_workers: AtomicUsize::new(0),
+            sleep_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            completion_mu: Mutex::new(()),
+            completion_cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn record_inline_join(&self) {
+        self.stats.total_joins.fetch_add(1, Ordering::Relaxed);
+        self.stats.inline_joins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reserves one pending-task token before publishing onto a deque or injector.
+    #[inline]
+    pub(crate) fn reserve_pending_work(&self) {
+        self.pending_tasks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Wakes one sleeping worker (if any) after publishing work (Dekker protocol).
+    #[inline]
+    pub(crate) fn wake_one_if_sleeping(&self) {
+        if self.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = lock_unpoison(&self.sleep_mu);
+            self.wake_cv.notify_one();
+        }
+    }
+
+    /// Releases one pending-task token after popping, stealing, or failing push.
+    #[inline]
+    pub(crate) fn record_work_taken(&self) {
+        self.pending_tasks.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(crate) fn notify_completion(&self) {
+        let _guard = lock_unpoison(&self.completion_mu);
+        self.completion_cv.notify_all();
+    }
+
+    pub(crate) fn push_injector(&self, ptr: NonNull<JobHeader>) {
+        self.reserve_pending_work();
+        let mut q = lock_unpoison(&self.injector);
+        q.push_back(QueuedJob(ptr));
+        drop(q);
+        self.wake_one_if_sleeping();
+    }
+
+    /// Removes `ptr` from the external injector if no worker has popped it yet.
+    pub(crate) fn try_reclaim_injector(&self, ptr: NonNull<JobHeader>) -> bool {
+        let mut q = lock_unpoison(&self.injector);
+        let target = QueuedJob(ptr);
+        if let Some(pos) = q.iter().rposition(|&item| item == target) {
+            let _ = q.remove(pos);
+            drop(q);
+            self.record_work_taken();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_injector(&self) -> Option<NonNull<JobHeader>> {
+        let mut q = lock_unpoison(&self.injector);
+        let job = q.pop_front()?;
+        drop(q);
+        self.record_work_taken();
+        Some(job.0)
+    }
+
+    /// Attempts to steal one task from the injector or any worker Chase–Lev deque
+    /// (excluding `skip_worker`), starting from rotating `start_idx`.
+    pub(crate) fn steal_any(
+        &self,
+        skip_worker: Option<usize>,
+        start_idx: usize,
+    ) -> Option<NonNull<JobHeader>> {
+        if let Some(job) = self.pop_injector() {
+            return Some(job);
+        }
+        let n = self.stealers.len();
+        for offset in 0..n {
+            let idx = (start_idx + offset) % n;
+            if skip_worker == Some(idx) {
+                continue;
+            }
+            loop {
+                match self.stealers[idx].steal() {
+                    Steal::Success(raw) => {
+                        self.record_work_taken();
+                        return Some(raw.cast::<JobHeader>());
+                    }
+                    Steal::Empty => break,
+                    Steal::Retry => std::hint::spin_loop(),
+                }
+            }
+        }
+        None
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _guard = lock_unpoison(&self.sleep_mu);
+        self.wake_cv.notify_all();
+    }
+}
+
+fn worker_main(worker_id: usize, deque: RawWorkWorker, pool: Arc<PoolState>) {
+    let ctx = WorkerCtx::for_worker(&pool, worker_id, &deque);
+    let mut cursor = worker_id.wrapping_add(1);
+    while !pool.shutdown.load(Ordering::Acquire) {
+        if let Some(stolen) = pool.steal_any(Some(worker_id), cursor) {
+            pool.stats.stolen_tasks.fetch_add(1, Ordering::Relaxed);
+            JobHeader::execute(stolen, &ctx);
+            cursor = cursor.wrapping_add(1);
+            continue;
+        }
+        // Dekker sleep protocol: zero missed wakeups.
+        let guard = lock_unpoison(&pool.sleep_mu);
+        pool.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+        if pool.shutdown.load(Ordering::Acquire) || pool.pending_tasks.load(Ordering::SeqCst) > 0 {
+            pool.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+            continue;
+        }
+        let _guard = pool
+            .wake_cv
+            .wait(guard)
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Explicitly owned heartbeat work-stealing scheduler and worker pool.
+///
+/// Zero process globals: dropping this handle wakes and joins every spawned
+/// background worker cleanly before returning.
+pub struct HeartbeatScheduler {
+    state: Arc<PoolState>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl HeartbeatScheduler {
+    /// Creates a new heartbeat work-stealing scheduler from a validated [`HeartbeatConfig`].
+    pub fn new(config: HeartbeatConfig) -> Result<Self, HeartbeatError> {
+        let (sched, _) = Self::new_with_clock(config)?;
+        Ok(sched)
+    }
+
+    /// Creates a scheduler together with its explicit [`HeartbeatClockHandle`]
+    /// (for [`HeartbeatMode::Manual`] deterministic driving or inspection).
+    pub fn new_with_clock(
+        config: HeartbeatConfig,
+    ) -> Result<(Self, HeartbeatClockHandle), HeartbeatError> {
+        config.validate()?;
+        let bg_count = config.worker_count.saturating_sub(1);
+        let mut workers = Vec::with_capacity(bg_count);
+        let mut stealers = Vec::with_capacity(bg_count);
+        for _ in 0..bg_count {
+            let (w, s) = raw_work_deque(config.initial_deque_capacity, config.max_deque_capacity)?;
+            workers.push(w);
+            stealers.push(s);
+        }
+        let state = PoolState::new(config, stealers);
+        let clock_handle = HeartbeatClockHandle::new(Arc::clone(&state.clock));
+        let mut handles = Vec::with_capacity(bg_count);
+        for (idx, deque) in workers.into_iter().enumerate() {
+            let pool_ref = Arc::clone(&state);
+            let builder = thread::Builder::new().name(format!("zed-hb-{idx}"));
+            match builder.spawn(move || worker_main(idx, deque, pool_ref)) {
+                Ok(h) => handles.push(h),
+                Err(io_err) => {
+                    // Join all already-spawned threads cleanly: zero orphaned threads.
+                    state.signal_shutdown();
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(HeartbeatError::ThreadSpawn {
+                        message: io_err.to_string(),
+                    });
+                }
+            }
+        }
+        Ok((Self { state, handles }, clock_handle))
+    }
+
+    /// Returns the scheduler's immutable configuration.
+    #[inline]
+    #[must_use]
+    pub fn config(&self) -> HeartbeatConfig {
+        self.state.config
+    }
+
+    /// Returns total configured concurrency (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        self.state.config.worker_count
+    }
+
+    /// Returns the number of spawned background worker threads (`worker_count - 1`).
+    #[inline]
+    #[must_use]
+    pub fn background_thread_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Returns a point-in-time snapshot of scheduler and heartbeat counters.
+    #[must_use]
+    pub fn stats(&self) -> HeartbeatStats {
+        self.state.stats.snapshot()
+    }
+
+    /// Returns an explicit [`HeartbeatClockHandle`] bound to this scheduler.
+    #[must_use]
+    pub fn clock_handle(&self) -> HeartbeatClockHandle {
+        HeartbeatClockHandle::new(Arc::clone(&self.state.clock))
+    }
+
+    #[inline]
+    pub(crate) fn state(&self) -> &PoolState {
+        &self.state
+    }
+
+    /// Shuts down all background worker threads explicitly and joins them.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.state.signal_shutdown();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HeartbeatScheduler {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+/// Returns `true` when `mode` is fully deterministic (zero wall-clock syscalls).
+#[inline]
+#[must_use]
+pub const fn is_deterministic_mode(mode: HeartbeatMode) -> bool {
+    !matches!(mode, HeartbeatMode::Timed { .. })
+}

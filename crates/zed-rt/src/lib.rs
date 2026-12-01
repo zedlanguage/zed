@@ -29,6 +29,12 @@ pub mod bytes;
 pub mod heap;
 mod heap_coll;
 mod heap_raw;
+pub mod heartbeat;
+mod heartbeat_clock;
+mod heartbeat_ctx;
+mod heartbeat_deque;
+mod heartbeat_job;
+mod heartbeat_pool;
 pub mod limits;
 pub mod objects;
 pub mod pam;
@@ -83,6 +89,13 @@ pub use heap_coll::{
     BytesSliceBody, PMapNodeBody, PVecRootBody, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RangeBody,
 };
 pub use heap_raw::object_layout;
+pub use heartbeat::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,
+    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_TIMED_CHECK_STRIDE, DequeError, HeartbeatClockHandle,
+    HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler, HeartbeatStats,
+    MAX_HEARTBEAT_WORKERS, MIN_DEQUE_CAPACITY, SplitResult, Steal, WorkStealer, WorkWorker,
+    WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
+};
 pub use limits::{LimitError, LimitTracker, MainLimits};
 pub use pam::{
     Join3Policy, JoinRegion, PamBudget, PamError, PamIter, PamOrder, PamStats, PamTree,
