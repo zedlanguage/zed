@@ -234,17 +234,17 @@ impl EvalSession<'_, '_> {
         &mut self,
         self_var: SymId,
         key_var: SymId,
-        init_val: Value,
+        mut init_val: Value,
         domain: Option<FamilyId>,
         step: TermId,
     ) -> Result<FamilyId, EvalBreak> {
         let seed_map = match init_val {
-            Value::Family(m) => m,
+            Value::Family(ref mut m) => std::mem::take(m),
             Value::Lazy(id) if self.families.is_family_value(&Value::Lazy(id)) => {
                 self.materialize_family_id(id)?
             }
-            Value::Range(r) => {
-                let rid = self.families.alloc(LazyFamilyNode::Range(r));
+            Value::Range(ref r) => {
+                let rid = self.families.alloc(LazyFamilyNode::Range(r.clone()));
                 self.materialize_family_id(rid)?
             }
             _ => return Err(KernelError::TypeMismatch { prim: Prim::At }.into()),

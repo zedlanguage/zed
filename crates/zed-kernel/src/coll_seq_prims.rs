@@ -27,28 +27,28 @@ fn is_bytes_val(families: &FamilyArena, val: &Value) -> bool {
 
 fn ensure_pvec_root(
     families: &mut FamilyArena,
-    val: Value,
+    mut val: Value,
     prim: Prim,
 ) -> Result<u32, KernelError> {
     match val {
         Value::Lazy(fid) => families
             .pvec_root(fid)
             .ok_or(KernelError::TypeMismatch { prim }),
-        Value::Tuple(xs) => Ok(families.pvecs.build_from_vec(xs)),
+        Value::Tuple(ref mut xs) => Ok(families.pvecs.build_from_vec(std::mem::take(xs))),
         _ => Err(KernelError::TypeMismatch { prim }),
     }
 }
 
 fn ensure_pbytes_root(
     families: &mut FamilyArena,
-    val: Value,
+    mut val: Value,
     prim: Prim,
 ) -> Result<u32, KernelError> {
     match val {
         Value::Lazy(fid) => families
             .pbytes_root(fid)
             .ok_or(KernelError::TypeMismatch { prim }),
-        Value::Bytes(raw) => Ok(families.pbytes.build_from_vec(raw)),
+        Value::Bytes(ref mut raw) => Ok(families.pbytes.build_from_vec(std::mem::take(raw))),
         _ => Err(KernelError::TypeMismatch { prim }),
     }
 }
@@ -66,7 +66,7 @@ pub(crate) fn eval_array_prim(
                 return Ok(arr);
             }
             let len = match arr {
-                Value::Tuple(xs) => xs.len(),
+                Value::Tuple(ref xs) => xs.len(),
                 Value::Lazy(fid) => {
                     let root = families
                         .pvec_root(fid)
@@ -141,11 +141,11 @@ fn eval_array_set(
             atoms,
         );
     }
-    let Value::Int(i) = idx else {
+    let Value::Int(ref i) = idx else {
         return Err(KernelError::TypeMismatch { prim });
     };
     let root = ensure_pvec_root(families, arr, prim)?;
-    let Some(pos) = int_index(&i) else {
+    let Some(pos) = int_index(i) else {
         return Ok(Value::atom(atoms.out_of_bounds));
     };
     match families.pvecs.set(root, pos, val) {
@@ -171,12 +171,12 @@ fn eval_array_slice(
             atoms,
         );
     }
-    let (Value::Int(s), Value::Int(e)) = (start, end) else {
+    let (Value::Int(s), Value::Int(e)) = (&start, &end) else {
         return Err(KernelError::TypeMismatch { prim });
     };
     let root = ensure_pvec_root(families, arr, prim)?;
     let len = families.pvecs.len(root);
-    let (lo, hi) = clamp_slice_bounds(&s, &e, len);
+    let (lo, hi) = clamp_slice_bounds(s, e, len);
     let sliced = families.pvecs.slice(root, lo, hi);
     Ok(Value::Lazy(families.alloc_pvec(sliced)))
 }
@@ -195,7 +195,7 @@ pub(crate) fn eval_bytes_prim(
                 return Ok(bs);
             }
             let len = match bs {
-                Value::Bytes(raw) => raw.len(),
+                Value::Bytes(ref raw) => raw.len(),
                 Value::Lazy(fid) => {
                     let root = families
                         .pbytes_root(fid)
@@ -220,16 +220,16 @@ pub(crate) fn eval_bytes_prim(
                     atoms,
                 );
             }
-            let Value::Int(i) = idx else {
+            let Value::Int(ref i) = idx else {
                 return Err(KernelError::TypeMismatch { prim });
             };
             let byte = match bs {
-                Value::Bytes(raw) => int_index(&i).and_then(|pos| raw.get(pos).copied()),
+                Value::Bytes(ref raw) => int_index(i).and_then(|pos| raw.get(pos).copied()),
                 Value::Lazy(fid) => {
                     let root = families
                         .pbytes_root(fid)
                         .ok_or(KernelError::TypeMismatch { prim })?;
-                    int_index(&i).and_then(|pos| families.pbytes.get(root, pos).copied())
+                    int_index(i).and_then(|pos| families.pbytes.get(root, pos).copied())
                 }
                 _ => return Err(KernelError::TypeMismatch { prim }),
             };
@@ -274,7 +274,7 @@ fn eval_bytes_make(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, Kerne
     }
     let mut out = Vec::with_capacity(args.len());
     for v in args {
-        let Value::Int(n) = v else {
+        let Value::Int(ref n) = v else {
             return Err(KernelError::TypeMismatch { prim });
         };
         let Some(byte) = n.to_i64().and_then(|k| u8::try_from(k).ok()) else {
@@ -295,12 +295,12 @@ fn eval_bytes_slice(
     if bs.is_atom() || start.is_atom() || end.is_atom() {
         return propagate_slice_atoms(prim, &bs, is_bytes_val(families, &bs), &start, &end, atoms);
     }
-    let (Value::Int(s), Value::Int(e)) = (start, end) else {
+    let (Value::Int(s), Value::Int(e)) = (&start, &end) else {
         return Err(KernelError::TypeMismatch { prim });
     };
     let root = ensure_pbytes_root(families, bs, prim)?;
     let len = families.pbytes.len(root);
-    let (lo, hi) = clamp_slice_bounds(&s, &e, len);
+    let (lo, hi) = clamp_slice_bounds(s, e, len);
     let sliced = families.pbytes.slice(root, lo, hi);
     Ok(Value::Lazy(families.alloc_pbytes(sliced)))
 }
@@ -318,18 +318,18 @@ pub(crate) fn eval_range_get(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Va
             atoms,
         );
     }
-    let (Value::Range(r), Value::Int(i)) = (rng, idx) else {
+    let (Value::Range(r), Value::Int(i)) = (&rng, &idx) else {
         return Err(KernelError::TypeMismatch { prim });
     };
     if i.is_negative() {
         return Ok(Value::atom(atoms.out_of_bounds));
     }
     if let Some(len) = r.len()
-        && i >= len
+        && *i >= len
     {
         return Ok(Value::atom(atoms.out_of_bounds));
     }
-    Ok(Value::Int(r.start.add(&i)))
+    Ok(Value::Int(r.start.add(i)))
 }
 
 pub(crate) fn eval_range_slice(
@@ -348,12 +348,12 @@ pub(crate) fn eval_range_slice(
             atoms,
         );
     }
-    let (Value::Range(r), Value::Int(s), Value::Int(e)) = (rng, start, end) else {
+    let (Value::Range(r), Value::Int(s), Value::Int(e)) = (&rng, &start, &end) else {
         return Err(KernelError::TypeMismatch { prim });
     };
     let zero = Int::zero();
-    let mut lo = if s < zero { zero.clone() } else { s };
-    let mut hi = if e < lo { lo.clone() } else { e };
+    let mut lo = if *s < zero { zero.clone() } else { s.clone() };
+    let mut hi = if *e < lo { lo.clone() } else { e.clone() };
     if let Some(len) = r.len() {
         if lo > len {
             lo = len.clone();

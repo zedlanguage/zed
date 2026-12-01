@@ -18,9 +18,9 @@ fn int_lit(arena: &mut TermArena, n: i64) -> TermId {
 }
 
 fn unwrap_family(val: Value) -> BTreeMap<Value, Value> {
-    match val {
-        Value::Family(m) => m,
-        other => {
+    match val.into_family() {
+        Ok(m) => m,
+        Err(other) => {
             assert!(
                 matches!(other, Value::Family(_)),
                 "expected family, got {other:?}"

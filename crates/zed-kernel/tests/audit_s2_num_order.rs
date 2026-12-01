@@ -333,7 +333,7 @@ fn s2_10_interning_order_independent_ordering() {
     // First is 1e16 (`apple`), last is 1.0 (`zebra`), orderedValues & MapValues match identically!
     assert!(matches!(res_a, Value::Tuple(_)));
     assert!(matches!(res_b, Value::Tuple(_)));
-    if let (Value::Tuple(ta), Value::Tuple(tb)) = (res_a, res_b) {
+    if let (Value::Tuple(ta), Value::Tuple(tb)) = (&res_a, &res_b) {
         assert_eq!(ta[0], Value::F64(CanonF64::new(1e16)));
         assert_eq!(tb[0], Value::F64(CanonF64::new(1e16)));
         assert_eq!(ta[1], Value::F64(CanonF64::new(1.0)));

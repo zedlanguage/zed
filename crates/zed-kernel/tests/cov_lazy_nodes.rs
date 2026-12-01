@@ -410,7 +410,7 @@ fn family_contains_key_and_demand_lookup_across_all_lazy_nodes() {
     );
     let fix_val = eval(&arena, fin_fix, &mut env, atoms).unwrap();
     assert!(matches!(fix_val, Value::Family(_)));
-    if let Value::Family(fix_map) = fix_val {
+    if let Value::Family(fix_map) = &fix_val {
         assert_eq!(
             fix_map.get(&Value::Int(Int::from(4))),
             Some(&Value::Int(Int::from(5)))

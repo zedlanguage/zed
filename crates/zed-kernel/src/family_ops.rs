@@ -61,10 +61,11 @@ pub fn flatten_keypaths(map: &BTreeMap<Value, Value>) -> Vec<(Vec<Value>, Value)
 /// Returns `None` when the first component itself is `UnboundKey` (signaling
 /// that the early-ending entry should be dropped, as in a transpose).
 #[must_use]
-pub fn cut_unbound_keypath(raw_key: Value) -> Option<(Vec<Value>, bool)> {
+pub fn cut_unbound_keypath(mut raw_key: Value) -> Option<(Vec<Value>, bool)> {
     match raw_key {
         Value::UnboundKey => None,
-        Value::KeyPath(parts) => {
+        Value::KeyPath(ref mut parts) => {
+            let parts = std::mem::take(parts);
             let mut kept = Vec::with_capacity(parts.len());
             let mut hit_unbound = false;
             for part in parts {
@@ -154,8 +155,8 @@ pub fn disjoint_union_maps(
                 None => {
                     frame.lhs.insert(k, rv);
                 }
-                Some(Value::Family(lm)) => match rv {
-                    Value::Family(rm) => {
+                Some(lv) => match (lv.into_family(), rv.into_family()) {
+                    (Ok(lm), Ok(rm)) => {
                         stack.push(MergeFrame {
                             parent_key: Some(k),
                             lhs: lm,
@@ -164,7 +165,6 @@ pub fn disjoint_union_maps(
                     }
                     _ => return Err(KernelError::KeyCollision { key: k }),
                 },
-                Some(_) => return Err(KernelError::KeyCollision { key: k }),
             }
         } else if let Some(done) = stack.pop() {
             match (done.parent_key, stack.last_mut()) {

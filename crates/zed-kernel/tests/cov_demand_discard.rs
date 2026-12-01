@@ -115,7 +115,7 @@ fn discard_top_down_demand_cache_captures_and_gen_lookups() {
     });
     let res_disc = eval(&arena, let_disc, &mut env, atoms).unwrap();
     assert!(matches!(res_disc, Value::Tuple(_)));
-    if let Value::Tuple(parts) = res_disc {
+    if let Value::Tuple(parts) = &res_disc {
         assert_eq!(parts[0], Value::Int(Int::from(0)));
         assert_eq!(parts[1], Value::Int(Int::from(0)));
         assert_eq!(parts[2], Value::atom(atoms.invalid));
@@ -322,7 +322,7 @@ fn discard_top_down_demand_cache_captures_and_gen_lookups() {
     });
     let res_q = eval(&arena, l3, &mut env, atoms).unwrap();
     assert!(matches!(res_q, Value::Tuple(_)));
-    if let Value::Tuple(out) = res_q {
+    if let Value::Tuple(out) = &res_q {
         assert_eq!(out[0], Value::Int(Int::from(10)));
         assert_eq!(out[2], Value::Int(Int::from(0)));
         assert_eq!(out[3], Value::Int(Int::from(0)));

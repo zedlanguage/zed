@@ -298,15 +298,16 @@ impl FamilyArena {
     }
 
     /// Wraps a `Value` that is already a `Family`, `Range`, or lazy family into a [`FamilyId`].
-    pub fn ensure_family_id(&mut self, val: Value) -> Option<FamilyId> {
+    pub fn ensure_family_id(&mut self, mut val: Value) -> Option<FamilyId> {
         match val {
             Value::Lazy(id) => (!matches!(
                 self.get(id),
                 Some(LazyFamilyNode::PVec { .. } | LazyFamilyNode::PBytes { .. })
             ))
             .then_some(id),
-            Value::Range(range) => Some(self.alloc(LazyFamilyNode::Range(range))),
-            Value::Family(entries) => {
+            Value::Range(ref range) => Some(self.alloc(LazyFamilyNode::Range(range.clone()))),
+            Value::Family(ref mut entries) => {
+                let entries = std::mem::take(entries);
                 let is_interval = is_contiguous_int_interval(&entries);
                 Some(self.alloc(LazyFamilyNode::Concrete {
                     entries,

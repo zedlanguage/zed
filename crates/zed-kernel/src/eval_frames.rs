@@ -236,7 +236,7 @@ pub(crate) fn apply_range_start(
     if val.is_atom() {
         return Ok(FrameResult::Next(StepTarget::Apply(val)));
     }
-    let Value::Int(start) = val else {
+    let Ok(start) = val.into_int() else {
         return Err(KernelError::TypeMismatch { prim: Prim::Lt });
     };
     match end {
@@ -261,7 +261,7 @@ pub(crate) fn apply_range_end(
     if val.is_atom() {
         return Ok(FrameResult::Next(StepTarget::Apply(val)));
     }
-    let (Value::Int(lo), Value::Int(hi)) = (start, val) else {
+    let (Ok(lo), Ok(hi)) = (start.into_int(), val.into_int()) else {
         return Err(KernelError::TypeMismatch { prim: Prim::Lt });
     };
     let range = if inclusive {
@@ -380,7 +380,7 @@ impl EvalSession<'_, '_> {
         if callee.is_atom() {
             return Ok(FrameResult::Next(StepTarget::Apply(callee)));
         }
-        let Value::Closure(closure) = callee else {
+        let Ok(closure) = callee.into_closure() else {
             return Err(KernelError::NotCallable);
         };
         if closure.params.len() != args.len() {
@@ -415,7 +415,7 @@ impl EvalSession<'_, '_> {
         if callee.is_atom() {
             return Ok(EvalOutcome::Value(callee));
         }
-        let Value::Closure(closure) = callee else {
+        let Ok(closure) = callee.into_closure() else {
             return Err(KernelError::NotCallable);
         };
         if closure.params.len() != args.len() {
@@ -447,13 +447,14 @@ pub(crate) fn apply_record_with(
             names.first().copied().unwrap_or(SymId(0)),
         ));
     };
+    let mut base = base;
     match base {
         Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
-        Value::Record(mut map) => {
+        Value::Record(ref mut map) => {
             for (name, val) in names.into_iter().zip(iter) {
                 map.insert(name, val);
             }
-            Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
+            Ok(FrameResult::Next(StepTarget::Apply(base)))
         }
         _ => Err(KernelError::MissingField(
             names.first().copied().unwrap_or(SymId(0)),

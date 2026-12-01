@@ -274,36 +274,89 @@ impl Clone for Value {
     }
 }
 
-/// Iteratively dismantles arbitrarily nested [`Value`] containers on the heap
-/// so dropping deep compound structures never overflows the OS thread stack.
+/// True if `v` is a container that still owns at least one child value.
+fn is_nonempty_container(v: &Value) -> bool {
+    match v {
+        Value::Atom { payload: xs, .. } | Value::Tuple(xs) | Value::KeyPath(xs) => !xs.is_empty(),
+        Value::Record(fields) => !fields.is_empty(),
+        Value::Family(entries) => !entries.is_empty(),
+        Value::Closure(cl) => !cl.captures.is_empty(),
+        _ => false,
+    }
+}
+
+/// True if dropping `v` with ordinary drop glue could recurse more than one
+/// level (i.e. some direct child is itself a non-empty container).
+fn has_nested_container(v: &Value) -> bool {
+    match v {
+        Value::Atom { payload: xs, .. } | Value::Tuple(xs) | Value::KeyPath(xs) => {
+            xs.iter().any(is_nonempty_container)
+        }
+        Value::Record(fields) => fields.values().any(is_nonempty_container),
+        Value::Family(entries) => entries
+            .iter()
+            .any(|(k, v)| is_nonempty_container(k) || is_nonempty_container(v)),
+        Value::Closure(cl) => cl.captures.values().any(is_nonempty_container),
+        _ => false,
+    }
+}
+
+fn push_if_container(stack: &mut Vec<Value>, child: Value) {
+    if is_nonempty_container(&child) {
+        stack.push(child);
+    }
+}
+
+/// Moves every non-empty container child of `val` onto `stack`, dropping leaf
+/// children in place, so deep structures are dismantled on the heap.
 pub(crate) fn drain_value_children(val: &mut Value, stack: &mut Vec<Value>) {
     match val {
         Value::Atom { payload, .. } | Value::Tuple(payload) | Value::KeyPath(payload) => {
-            stack.extend(std::mem::take(payload));
+            for child in std::mem::take(payload) {
+                push_if_container(stack, child);
+            }
         }
         Value::Record(fields) => {
-            stack.extend(std::mem::take(fields).into_values());
+            for child in std::mem::take(fields).into_values() {
+                push_if_container(stack, child);
+            }
         }
         Value::Family(entries) => {
             for (k, v) in std::mem::take(entries) {
-                stack.push(k);
-                stack.push(v);
+                push_if_container(stack, k);
+                push_if_container(stack, v);
             }
         }
         Value::Closure(cl) => {
-            stack.extend(std::mem::take(&mut cl.captures).into_values());
+            for child in std::mem::take(&mut cl.captures).into_values() {
+                push_if_container(stack, child);
+            }
         }
         _ => {}
     }
 }
 
-impl Value {
-    /// Iteratively drops `self` on the heap without OS call-stack recursion.
-    pub fn drop_iterative(mut self) {
+impl Drop for Value {
+    /// Iterative heap-worklist destruction: values whose children are all
+    /// leaves (or empty containers) use ordinary drop glue in `O(1)` extra
+    /// work, while deeper trees are dismantled with an explicit stack so
+    /// arbitrarily deep values never overflow the OS thread stack.
+    fn drop(&mut self) {
+        if !has_nested_container(self) {
+            return;
+        }
         let mut stack = Vec::new();
-        drain_value_children(&mut self, &mut stack);
+        drain_value_children(self, &mut stack);
         while let Some(mut v) = stack.pop() {
             drain_value_children(&mut v, &mut stack);
         }
+    }
+}
+
+impl Value {
+    /// Drops `self`; equivalent to [`drop`] since [`Value`] destruction is
+    /// always iterative.
+    pub fn drop_iterative(self) {
+        drop(self);
     }
 }

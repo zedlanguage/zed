@@ -96,10 +96,10 @@ impl EvalSession<'_, '_> {
         &mut self,
         prim: Prim,
         op_name: &'static str,
-        val: Value,
+        mut val: Value,
     ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
         match val {
-            Value::Tuple(elems) => Ok(tuple_to_family_map(elems)),
+            Value::Tuple(ref mut elems) => Ok(tuple_to_family_map(std::mem::take(elems))),
             Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
                 let root = self
                     .families
@@ -107,7 +107,7 @@ impl EvalSession<'_, '_> {
                     .unwrap_or(crate::pseq::EMPTY_SEQ);
                 Ok(tuple_to_family_map(self.families.pvecs.to_vec(root)))
             }
-            Value::Family(map) => Ok(map),
+            Value::Family(ref mut map) => Ok(std::mem::take(map)),
             other => {
                 let Some(fid) = self.families.ensure_family_id(other) else {
                     return Err(KernelError::TypeMismatch { prim }.into());
@@ -177,8 +177,9 @@ impl EvalSession<'_, '_> {
         let prim = Prim::Classes(mode);
         match mode {
             ClassesMode::PairSeq => {
+                let mut links = links;
                 let items = match links {
-                    Value::Tuple(xs) => xs,
+                    Value::Tuple(ref mut xs) => std::mem::take(xs),
                     Value::Lazy(fid) => {
                         let Some(root) = self.families.pvec_root(fid) else {
                             return Err(KernelError::TypeMismatch { prim }.into());
@@ -187,9 +188,9 @@ impl EvalSession<'_, '_> {
                     }
                     _ => return Err(KernelError::TypeMismatch { prim }.into()),
                 };
-                for item in items {
+                for mut item in items {
                     let pair = match item {
-                        Value::Tuple(p) => p,
+                        Value::Tuple(ref mut p) => std::mem::take(p),
                         Value::Lazy(fid) => {
                             let Some(root) = self.families.pvec_root(fid) else {
                                 return Err(KernelError::TypeMismatch { prim }.into());
@@ -208,7 +209,7 @@ impl EvalSession<'_, '_> {
             ClassesMode::PairSet => {
                 let entries = self.materialize_coll_entries(prim, "classes", links)?;
                 for (k, _) in entries {
-                    let Value::Tuple(pair) = k else {
+                    let Ok(pair) = k.into_tuple() else {
                         return Err(KernelError::TypeMismatch { prim }.into());
                     };
                     let [a, b] = take_n::<2>(pair, prim)?;
@@ -243,9 +244,11 @@ impl EvalSession<'_, '_> {
     }
 
     fn eval_array_to_family(&mut self, args: Vec<Value>) -> Result<Value, EvalBreak> {
-        let [val] = take_n::<1>(args, Prim::ArrayToFamily)?;
+        let [mut val] = take_n::<1>(args, Prim::ArrayToFamily)?;
         match val {
-            Value::Tuple(elems) => Ok(Value::Family(tuple_to_family_map(elems))),
+            Value::Tuple(ref mut elems) => {
+                Ok(Value::Family(tuple_to_family_map(std::mem::take(elems))))
+            }
             Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
                 let root = self
                     .families

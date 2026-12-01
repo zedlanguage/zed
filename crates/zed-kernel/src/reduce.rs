@@ -222,10 +222,7 @@ fn fold_canonical_tree(
 fn fold_concat_strings(first: Value, rest: std::vec::IntoIter<Value>) -> Value {
     let items: Vec<String> = std::iter::once(first)
         .chain(rest)
-        .filter_map(|v| match v {
-            Value::Str(s) => Some(s),
-            _ => None,
-        })
+        .filter_map(|v| v.into_str().ok())
         .collect();
     let total_len: usize = items.iter().map(String::len).sum();
     let mut out = String::with_capacity(total_len);

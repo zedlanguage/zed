@@ -76,10 +76,10 @@ impl EvalSession<'_, '_> {
             out: BTreeMap::new(),
             wrap_value: false,
         }];
-        match self.drive_materialize(stack, false)? {
-            Value::Family(m) => Ok(m),
-            _ => Ok(BTreeMap::new()),
-        }
+        Ok(self
+            .drive_materialize(stack, false)?
+            .into_family()
+            .unwrap_or_default())
     }
 
     fn materialize_pmap_root(&mut self, root: u32) -> Result<BTreeMap<Value, Value>, EvalBreak> {
@@ -93,10 +93,10 @@ impl EvalSession<'_, '_> {
             cur_key: None,
             out: BTreeMap::new(),
         }];
-        match self.drive_materialize(stack, false)? {
-            Value::Family(m) => Ok(m),
-            _ => Ok(BTreeMap::new()),
-        }
+        Ok(self
+            .drive_materialize(stack, false)?
+            .into_family()
+            .unwrap_or_default())
     }
 
     /// Iteratively materializes all finite lazy families and persistent sequences
@@ -150,20 +150,25 @@ impl EvalSession<'_, '_> {
 
     fn enter_mat(
         &mut self,
-        val: Value,
+        mut val: Value,
         keep_unbounded: bool,
         stack: &mut Vec<MatFrame>,
     ) -> Result<Option<Value>, EvalBreak> {
         match val {
             Value::Lazy(fid) => self.enter_mat_lazy(fid, keep_unbounded, stack),
-            Value::Tuple(items) => {
+            Value::Tuple(ref mut items) => {
+                let items = std::mem::take(items);
                 stack.push(MatFrame::Tuple {
                     out: Vec::with_capacity(items.len()),
                     iter: items.into_iter(),
                 });
                 Ok(None)
             }
-            Value::Atom { name, payload } => {
+            Value::Atom {
+                name,
+                ref mut payload,
+            } => {
+                let payload = std::mem::take(payload);
                 stack.push(MatFrame::Atom {
                     name,
                     out: Vec::with_capacity(payload.len()),
@@ -171,24 +176,25 @@ impl EvalSession<'_, '_> {
                 });
                 Ok(None)
             }
-            Value::KeyPath(items) => {
+            Value::KeyPath(ref mut items) => {
+                let items = std::mem::take(items);
                 stack.push(MatFrame::KeyPath {
                     out: Vec::with_capacity(items.len()),
                     iter: items.into_iter(),
                 });
                 Ok(None)
             }
-            Value::Record(fields) => {
+            Value::Record(ref mut fields) => {
                 stack.push(MatFrame::Record {
-                    iter: fields.into_iter(),
+                    iter: std::mem::take(fields).into_iter(),
                     cur_key: None,
                     out: BTreeMap::new(),
                 });
                 Ok(None)
             }
-            Value::Family(map) => {
+            Value::Family(ref mut map) => {
                 stack.push(MatFrame::FamilyMap {
-                    iter: map.into_iter(),
+                    iter: std::mem::take(map).into_iter(),
                     pending_val: None,
                     cur_key: None,
                     out: BTreeMap::new(),

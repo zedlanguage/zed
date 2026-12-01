@@ -285,7 +285,7 @@ main() = bump({ x: 1, y: 42 });
         .ok_or("missing main")?;
     let x_sym = interner.intern("x");
     let y_sym = interner.intern("y");
-    let Value::Record(fields) = val else {
+    let Value::Record(fields) = &val else {
         return Err("expected Value::Record".into());
     };
     assert_eq!(fields.get(&x_sym), Some(&Value::Int(Int::from(2))));
@@ -379,7 +379,7 @@ mk_any(a: int | #_) = S(x: a);
                 "expected bubbled #e({p}) for `{call_name}({arg_expr})`"
             );
         } else {
-            let Value::Record(fields) = val else {
+            let Value::Record(fields) = &val else {
                 return Err(format!("expected Record for `{call_name}({arg_expr})`").into());
             };
             assert_eq!(fields.get(&x_s), Some(&Value::Int(Int::from(42))));

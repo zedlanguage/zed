@@ -280,9 +280,9 @@ fn historical_kernel_bug_regressions() {
     let mut env2 = BTreeMap::new();
     env2.insert(x, Value::Int(Int::from(999)));
     env2.insert(y, Value::Int(Int::from(10)));
-    let cl = match eval(&arena, lam, &mut env2, atoms).unwrap() {
-        Value::Closure(c) => c,
-        other => {
+    let cl = match eval(&arena, lam, &mut env2, atoms).unwrap().into_closure() {
+        Ok(c) => c,
+        Err(other) => {
             assert!(
                 matches!(other, Value::Closure(_)),
                 "expected closure, got {other:?}"

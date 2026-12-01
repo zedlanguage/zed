@@ -56,9 +56,9 @@ impl EvalSession<'_, '_> {
         op_name: &'static str,
         val: Value,
     ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
-        match val {
-            Value::Family(map) => Ok(map),
-            other => {
+        match val.into_family() {
+            Ok(map) => Ok(map),
+            Err(other) => {
                 let Some(fid) = self.families.ensure_family_id(other) else {
                     return Err(KernelError::TypeMismatch { prim }.into());
                 };
@@ -89,7 +89,7 @@ impl EvalSession<'_, '_> {
                 let map = self.materialize_checked(prim, op_name, Value::Lazy(fid))?;
                 Ok(self.families.pmaps.build_from_btree(&map))
             }
-            Value::Family(map) => Ok(self.families.pmaps.build_from_btree(&map)),
+            Value::Family(ref map) => Ok(self.families.pmaps.build_from_btree(map)),
             other => {
                 let map = self.materialize_checked(prim, op_name, other)?;
                 Ok(self.families.pmaps.build_from_btree(&map))
@@ -164,16 +164,16 @@ impl EvalSession<'_, '_> {
             return Ok(base);
         }
         match base {
-            Value::Family(map) => Ok(map
+            Value::Family(ref map) => Ok(map
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| Value::atom(self.atoms.not_found))),
-            Value::Range(r) => {
+            Value::Range(ref r) => {
                 if r.is_unbounded() {
                     return Err(KernelError::UnboundedFamily("map.get").into());
                 }
-                Ok(match key {
-                    Value::Int(k) if r.contains_int(&k) => Value::Int(k),
+                Ok(match &key {
+                    Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                     _ => Value::atom(self.atoms.not_found),
                 })
             }

@@ -329,7 +329,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
     fn step_apply_frame(
         &mut self,
         frame: Frame,
-        val: Value,
+        mut val: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
         match frame {
@@ -372,7 +372,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             Frame::MatchScrutinee { arms } => self.apply_match_frame(arms, &val, frames),
             Frame::FieldAccess { field } => match val {
                 Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
-                Value::Record(mut fields) => fields
+                Value::Record(ref mut fields) => fields
                     .remove(&field)
                     .map(|v| FrameResult::Next(StepTarget::Apply(v)))
                     .ok_or(KernelError::MissingField(field)),
