@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use zed_span::{LineCol, SourceFile, SourceMap};
 
 use crate::model::{DiagDoc, Label, LabelStyle, Severity};
-use crate::render_sections::{write_derivation, write_repairs};
+use crate::render_sections::{
+    write_active_constraints, write_derivation, write_repairs, write_target_blocker,
+};
 use crate::sanitize::{build_source_window, decimal_digits, push_sanitized_inline};
 
 /// Maximum number of consecutive lines printed verbatim for a single multi-line
@@ -197,11 +199,13 @@ fn write_doc(out: &mut String, diag: &DiagDoc, sources: &SourceMap, p: Palette) 
 
     write_labels(out, diag, sources, p);
     write_derivation(out, diag, sources, p);
+    write_active_constraints(out, &diag.active_constraints, p);
     for note in &diag.notes {
         let _ = write!(out, "  {}note:{} ", p.note, p.reset);
         push_sanitized_inline(out, note);
         out.push('\n');
     }
+    write_target_blocker(out, diag.target_blocker.as_ref(), p);
     write_repairs(out, &diag.repairs, sources, p);
 }
 

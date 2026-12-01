@@ -269,6 +269,21 @@ fn format_key_params_label(ctx: &WitnessContext<'_>) -> Option<String> {
     }
 }
 
+fn key_param_constraints(ctx: &WitnessContext<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for &(sym, _, ty) in &ctx.key_params {
+        if crate::diag_constraints::is_refined_domain_type(ctx.arena, ty)
+            && let Some(name) = ctx.interner.resolve(sym)
+        {
+            out.push(format!(
+                "{name}: {}",
+                zed_types::format_type(ctx.arena, ctx.interner, ty)
+            ));
+        }
+    }
+    out
+}
+
 fn evaluate_extracted(
     ctx: &WitnessContext<'_>,
     expr: &KeyExpr,
@@ -293,7 +308,8 @@ fn evaluate_extracted(
                     ctx.interner,
                     source,
                     key_label.as_deref(),
-                );
+                )
+                .with_active_constraints(key_param_constraints(ctx));
                 KeyMapCheckResult::Collision {
                     counterexample,
                     diag,
@@ -306,13 +322,15 @@ fn evaluate_extracted(
                     repair_hint: "narrow the key type, widen with `.group(...)`, or reduce with `><`",
                 };
                 let diag =
-                    build_refusal_diag_for_key(site_span, &refusal, source, key_label.as_deref());
+                    build_refusal_diag_for_key(site_span, &refusal, source, key_label.as_deref())
+                        .with_active_constraints(key_param_constraints(ctx));
                 KeyMapCheckResult::Refused { refusal, diag }
             }
         }
         InjectivityOutcome::Refused(refusal) => {
             let diag =
-                build_refusal_diag_for_key(site_span, &refusal, source, key_label.as_deref());
+                build_refusal_diag_for_key(site_span, &refusal, source, key_label.as_deref())
+                    .with_active_constraints(key_param_constraints(ctx));
             KeyMapCheckResult::Refused { refusal, diag }
         }
     }

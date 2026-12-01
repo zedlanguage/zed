@@ -14,6 +14,7 @@ use zed_types::{
 
 use crate::coll_ops::{CollectionOp, check_eq_finiteness, check_in_op};
 use crate::diag::invalid_op_diag;
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 use crate::ops_num::{synth_float_arith, synth_int_pow};
 use crate::repairs::DivZeroOrigin;
@@ -52,7 +53,7 @@ pub fn synth_unary(
                     &[pure],
                     "logical `!` requires `bool`",
                 );
-                env.push_diag(d);
+                push_constrained_diag(env, interner, d);
                 env.arena.bool_ty
             }
         }
@@ -94,7 +95,7 @@ fn synth_neg(env: &mut TypeEnv, interner: &Interner, pure: TypeId, span: Span) -
         &[pure],
         "unary `-` requires a numeric operand (`int`, `rat`, or float)",
     );
-    env.push_diag(d);
+    push_constrained_diag(env, interner, d);
     env.arena.never
 }
 
@@ -185,7 +186,7 @@ pub(crate) fn synth_logical(
             &[lhs, rhs],
             "logical operators require `bool` operands",
         );
-        env.push_diag(d);
+        push_constrained_diag(env, interner, d);
     }
     env.arena.bool_ty
 }
@@ -240,7 +241,7 @@ pub fn synth_range(
                 &[pure_s, pure_e],
                 "range endpoints must be integers",
             );
-            env.push_diag(d);
+            push_constrained_diag(env, interner, d);
             env.arena.int_ty
         }
     };
@@ -273,7 +274,7 @@ fn synth_ordering(
             &[lhs, rhs],
             "comparison operands must share a compatible ordered carrier",
         );
-        env.push_diag(d);
+        push_constrained_diag(env, interner, d);
     }
     env.arena.bool_ty
 }
@@ -335,7 +336,7 @@ fn synth_concat(
         &[lhs, rhs],
         "`++` requires two `Utf8String`, `Bytes`, or array operands",
     );
-    env.push_diag(d);
+    push_constrained_diag(env, interner, d);
     env.arena.never
 }
 
@@ -384,7 +385,7 @@ fn synth_arith(
         &[lhs, rhs],
         "arithmetic operands must share a compatible numeric carrier",
     );
-    env.push_diag(d);
+    push_constrained_diag(env, interner, d);
     env.arena.never
 }
 

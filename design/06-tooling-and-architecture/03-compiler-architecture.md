@@ -293,3 +293,11 @@ Before any milestone is sealed and committed to the main branch, all of the foll
 1. Be scheduled as an explicit new task in [`docs/plan_dag.md`](../../docs/plan_dag.md) (never folded silently into an unrelated wavefront task).
 2. Pass independent adversarial verification and `llvm-cov` coverage on the modified crate(s) and every directly affected contract.
 3. Pass **all downstream workspace unit tests, integration tests, differential-oracle checks, and `1x`-vs-`8x` scaling benchmarks across all 22 crates** before resuming the main implementation wavefront.
+
+### Ring-Completion External Audit Rule
+
+**Normative:** Before sealing any completed architectural ring (`R3`–`R9`), the closing milestone of that ring **MUST** complete an explicit terminal `ring-audit` task recorded in [`docs/plan_dag.md`](../../docs/plan_dag.md) enforcing a **multi-vendor cross-review convergence requirement**:
+
+1. **Multi-vendor independent review scope:** At least **three independent external reviewers** — paired with a parallel independent orchestrator review completed before inspecting any peer report — audit every crate, module, unit/integration test, and hardware-PMU scaling benchmark introduced or modified across that ring for **correctness, completeness, algorithmic optimality, test rigor, and scaling discipline**.
+2. **Independent merit evaluation:** Audit recommendations **MUST NEVER** be accepted at face value. Every reported finding MUST be independently verified and judged on its own merits against actual source code, the formal specification in [`design/`](../README.md), and [`RUST_STANDARDS.md`](../../RUST_STANDARDS.md) — rejecting false positives or specification-inconsistent suggestions with concrete justification.
+3. **Monotone convergence and full re-verification:** Every confirmed finding MUST be remediated, covered by regression tests, and re-audited across monotone review rounds until converged with zero open confirmed findings. Once converged, all downstream workspace tests, `llvm-cov` coverage checks, permanent 4-way differential-oracle suites, and `1x`-vs-`8x` hardware-PMU scaling benchmarks MUST pass cleanly before the ring is sealed.

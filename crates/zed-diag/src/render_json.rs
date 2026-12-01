@@ -6,6 +6,7 @@ use zed_span::{SourceMap, Span};
 
 use crate::model::{DerivationStep, DiagDoc, Label};
 use crate::repair::{RepairOption, TextEdit};
+use crate::target_blocker::write_target_blocker_json;
 
 /// Renders a single [`DiagDoc`] as a deterministic JSON object.
 #[must_use]
@@ -66,7 +67,22 @@ fn write_diag_json(out: &mut String, diag: &DiagDoc, sources: &SourceMap) {
         }
         write_repair_json(out, repair, sources);
     }
-    out.push_str("]}");
+    out.push(']');
+    if !diag.active_constraints.is_empty() {
+        out.push_str(",\"active_constraints\":[");
+        for (idx, constraint) in diag.active_constraints.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_str(out, constraint);
+        }
+        out.push(']');
+    }
+    if let Some(blocker) = &diag.target_blocker {
+        out.push_str(",\"target_blocker\":");
+        write_target_blocker_json(out, blocker);
+    }
+    out.push('}');
 }
 
 fn write_label_json(out: &mut String, label: &Label, sources: &SourceMap) {
@@ -94,9 +110,11 @@ fn write_derivation_json(out: &mut String, step: &DerivationStep, sources: &Sour
     out.push('}');
 }
 
-fn write_repair_json(out: &mut String, repair: &RepairOption, sources: &SourceMap) {
+pub(crate) fn write_repair_json(out: &mut String, repair: &RepairOption, sources: &SourceMap) {
     out.push_str("{\"description\":");
     write_json_str(out, &repair.description);
+    out.push_str(",\"safety\":");
+    write_json_str(out, repair.safety.as_str());
     out.push_str(",\"edits\":[");
     for (idx, edit) in repair.edits.iter().enumerate() {
         if idx > 0 {
@@ -137,7 +155,7 @@ fn write_span_fields(out: &mut String, span: Span, sources: &SourceMap) {
 }
 
 /// Escapes and quotes `text` as a valid RFC 8259 JSON string literal.
-fn write_json_str(out: &mut String, text: &str) {
+pub(crate) fn write_json_str(out: &mut String, text: &str) {
     out.push('"');
     for ch in text.chars() {
         match ch {

@@ -5,7 +5,7 @@
 //! guaranteeing valid UTF-8 boundaries, non-overlapping spans, and sound text
 //! patching.
 
-use zed_diag::{RepairOption, TextEdit};
+use zed_diag::{RepairOption, RepairSafety, TextEdit};
 use zed_intern::{Interner, SpellingIndex, SymId};
 use zed_span::{BytePos, Span};
 use zed_types::{TypeArena, TypeId, format_type};
@@ -61,7 +61,8 @@ pub fn synthesize_failure_repairs(
         insert_at_end,
         else_text,
         format!("handle `#{tag_name}` with `else #{tag_name} -> {default_val}`"),
-    );
+    )
+    .with_safety(RepairSafety::LocalControlOrFallback);
     push_verified(&mut out, else_opt, req.source, req.expr_span);
 
     // Option 2: guard divisor with `if <rhs> != 0 { <expr> } else { <default> }`.
@@ -78,7 +79,8 @@ pub fn synthesize_failure_repairs(
             origin.expr_span,
             guarded,
             format!("guard divisor `{div_txt}` with `if {div_txt} != 0`"),
-        );
+        )
+        .with_safety(RepairSafety::LocalControlOrFallback);
         push_verified(&mut out, guard_opt, req.source, origin.expr_span);
     }
 
@@ -95,7 +97,8 @@ pub fn synthesize_failure_repairs(
             end_sp,
             union_suffix.clone(),
             format!("widen return type annotation with `{union_suffix}`"),
-        );
+        )
+        .with_safety(RepairSafety::ApiChanging);
         push_verified(&mut out, widen_opt, req.source, ret_sp);
     }
 
@@ -114,6 +117,27 @@ pub fn synthesize_mismatch_repairs(
     expected: TypeId,
     found: TypeId,
 ) -> Vec<RepairOption> {
+    synthesize_mismatch_repairs_with_safety(
+        arena,
+        interner,
+        source,
+        annot_span,
+        expected,
+        found,
+        RepairSafety::ApiChanging,
+    )
+}
+
+#[must_use]
+pub(crate) fn synthesize_mismatch_repairs_with_safety(
+    arena: &mut TypeArena,
+    interner: &Interner,
+    source: Option<&str>,
+    annot_span: Option<Span>,
+    expected: TypeId,
+    found: TypeId,
+    safety: RepairSafety,
+) -> Vec<RepairOption> {
     let mut out = Vec::new();
     let Some(sp) = annot_span else {
         return out;
@@ -126,7 +150,8 @@ pub fn synthesize_mismatch_repairs(
         sp,
         found_str.clone(),
         format!("change type annotation to `{found_str}`"),
-    );
+    )
+    .with_safety(safety);
     push_verified(&mut out, replace_found, source, sp);
 
     if widened_str != found_str {
@@ -134,7 +159,8 @@ pub fn synthesize_mismatch_repairs(
             sp,
             widened_str.clone(),
             format!("widen type annotation to `{widened_str}`"),
-        );
+        )
+        .with_safety(safety);
         push_verified(&mut out, replace_wide, source, sp);
     }
     out
@@ -157,7 +183,8 @@ pub fn wrap_span_repair(
         span: Span::new(span.file, span.end, span.end),
         replacement: suffix.to_owned(),
     };
-    let opt = RepairOption::multi(description, vec![start_edit, end_edit]);
+    let opt = RepairOption::multi(description, vec![start_edit, end_edit])
+        .with_safety(RepairSafety::FormatOnly);
     if verify_repair(&opt, source, span) {
         Some(opt)
     } else {
@@ -272,7 +299,8 @@ pub(crate) fn suggest_field_typo_repairs(
                 replace_span,
                 sug_text,
                 format!("replace `{query_text}` with `{sug_text}`"),
-            );
+            )
+            .with_safety(RepairSafety::BehaviorPreserving);
             push_verified(&mut out, opt, source, replace_span);
         }
     }
@@ -363,7 +391,8 @@ pub(crate) fn synthesize_positional_ctor_repairs(
             let opt = RepairOption::multi(
                 format!("label arguments by field name in `{sname}(...)`"),
                 edits,
-            );
+            )
+            .with_safety(RepairSafety::BehaviorPreserving);
             push_verified(&mut repairs, opt, source, span);
         }
     }

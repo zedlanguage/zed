@@ -1,9 +1,45 @@
 //! Unit tests exercising all `zedc` subcommand happy and error paths.
 
 use std::fs;
+use std::path::PathBuf;
 
 use crate::commands::write_bytes;
 use crate::{CliDiagFormat, CliOptLevel, CliOutputMode, Command, execute};
+
+fn check_cmd(file: PathBuf, format: CliDiagFormat, verify_pins: bool) -> Command {
+    Command::Check {
+        file,
+        format,
+        json: false,
+        fix_plan: false,
+        max_safety: None,
+        verify_pins,
+    }
+}
+
+fn build_cmd(
+    file: PathBuf,
+    output: PathBuf,
+    strip: bool,
+    no_dwarf: bool,
+    opt: CliOptLevel,
+    output_mode: CliOutputMode,
+    verify_pins: bool,
+) -> Command {
+    Command::Build {
+        file,
+        output,
+        strip,
+        no_dwarf,
+        opt,
+        stack_limit: 64,
+        output_mode,
+        target: None,
+        backend: None,
+        json: false,
+        verify_pins,
+    }
+}
 
 #[test]
 fn all_commands_execute_happy_and_error_paths() {
@@ -44,37 +80,14 @@ fn all_commands_execute_happy_and_error_paths() {
         })
         .is_ok()
     );
-    assert!(
-        execute(Command::Check {
-            file: src.clone(),
-            format: CliDiagFormat::Plain,
-            verify_pins: false,
-        })
-        .is_ok()
-    );
-    assert!(
-        execute(Command::Check {
-            file: src.clone(),
-            format: CliDiagFormat::Json,
-            verify_pins: false,
-        })
-        .is_ok()
-    );
+    assert!(execute(check_cmd(src.clone(), CliDiagFormat::Plain, false)).is_ok());
+    assert!(execute(check_cmd(src.clone(), CliDiagFormat::Json, false)).is_ok());
+
     let warn_f = dir.join("warn.zed");
     fs::write(&warn_f, "main() -> int = (1 + 2) else #divByZero -> 0;\n").unwrap();
-    let wp = execute(Command::Check {
-        file: warn_f.clone(),
-        format: CliDiagFormat::Plain,
-        verify_pins: false,
-    })
-    .unwrap();
+    let wp = execute(check_cmd(warn_f.clone(), CliDiagFormat::Plain, false)).unwrap();
     assert!(wp.contains("warning[") && wp.contains("0 errors"));
-    let wa = execute(Command::Check {
-        file: warn_f,
-        format: CliDiagFormat::Ansi,
-        verify_pins: false,
-    })
-    .unwrap();
+    let wa = execute(check_cmd(warn_f, CliDiagFormat::Ansi, false)).unwrap();
     assert!(wa.contains("\x1b[") && wa.contains("0 errors"));
     assert!(
         execute(Command::Test {
@@ -118,16 +131,15 @@ fn all_commands_execute_happy_and_error_paths() {
     assert!(rep.contains("0 events verified"));
 
     let out_bin = dir.join("u_bin");
-    let built = execute(Command::Build {
-        file: src.clone(),
-        output: out_bin,
-        strip: true,
-        no_dwarf: false,
-        opt: CliOptLevel::Speed,
-        stack_limit: 64,
-        output_mode: CliOutputMode::Print,
-        verify_pins: false,
-    })
+    let built = execute(build_cmd(
+        src.clone(),
+        out_bin,
+        true,
+        false,
+        CliOptLevel::Speed,
+        CliOutputMode::Print,
+        false,
+    ))
     .unwrap();
     assert!(built.contains("stripped=true"));
 
@@ -141,22 +153,8 @@ fn all_commands_execute_happy_and_error_paths() {
         .is_err()
     );
     fs::write(&bad, "main() -> bool = 1;\n").unwrap();
-    assert!(
-        execute(Command::Check {
-            file: bad.clone(),
-            format: CliDiagFormat::Plain,
-            verify_pins: false,
-        })
-        .is_err()
-    );
-    assert!(
-        execute(Command::Check {
-            file: bad.clone(),
-            format: CliDiagFormat::Ansi,
-            verify_pins: false,
-        })
-        .is_err()
-    );
+    assert!(execute(check_cmd(bad.clone(), CliDiagFormat::Plain, false)).is_err());
+    assert!(execute(check_cmd(bad.clone(), CliDiagFormat::Ansi, false)).is_err());
     assert!(
         execute(Command::Run {
             file: bad.clone(),
@@ -169,28 +167,20 @@ fn all_commands_execute_happy_and_error_paths() {
         .is_err()
     );
     assert!(
-        execute(Command::Build {
-            file: bad,
-            output: dir.join("never_bin"),
-            strip: false,
-            no_dwarf: true,
-            opt: CliOptLevel::Fast,
-            stack_limit: 64,
-            output_mode: CliOutputMode::Silent,
-            verify_pins: false,
-        })
+        execute(build_cmd(
+            bad,
+            dir.join("never_bin"),
+            false,
+            true,
+            CliOptLevel::Fast,
+            CliOutputMode::Silent,
+            false,
+        ))
         .is_err()
     );
 
     let missing = dir.join("missing.zed");
-    assert!(
-        execute(Command::Check {
-            file: missing.clone(),
-            format: CliDiagFormat::Plain,
-            verify_pins: false,
-        })
-        .is_err()
-    );
+    assert!(execute(check_cmd(missing.clone(), CliDiagFormat::Plain, false)).is_err());
     assert!(
         execute(Command::Run {
             file: missing.clone(),
@@ -203,16 +193,15 @@ fn all_commands_execute_happy_and_error_paths() {
         .is_err()
     );
     assert!(
-        execute(Command::Build {
-            file: missing.clone(),
-            output: dir.join("m_bin"),
-            strip: true,
-            no_dwarf: false,
-            opt: CliOptLevel::Fast,
-            stack_limit: 64,
-            output_mode: CliOutputMode::Print,
-            verify_pins: false,
-        })
+        execute(build_cmd(
+            missing.clone(),
+            dir.join("m_bin"),
+            true,
+            false,
+            CliOptLevel::Fast,
+            CliOutputMode::Print,
+            false,
+        ))
         .is_err()
     );
     assert!(
@@ -325,25 +314,16 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
     )
     .unwrap();
 
-    // Unpinned strict verify fails cleanly.
     assert!(
         execute(Command::Pin {
             path: dir.clone(),
             check: true,
-            repin: false,
+            repin: false
         })
         .is_err()
     );
-    assert!(
-        execute(Command::Check {
-            file: main_file.clone(),
-            format: CliDiagFormat::Plain,
-            verify_pins: true,
-        })
-        .is_err()
-    );
+    assert!(execute(check_cmd(main_file.clone(), CliDiagFormat::Plain, true)).is_err());
 
-    // Pin the package, then verify `--check` and `--verify-pins` pass!
     let pinned = execute(Command::Pin {
         path: dir.clone(),
         check: false,
@@ -359,12 +339,7 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
     .unwrap();
     assert!(checked_pins.contains("verified"));
 
-    let checked = execute(Command::Check {
-        file: main_file.clone(),
-        format: CliDiagFormat::Plain,
-        verify_pins: true,
-    })
-    .unwrap();
+    let checked = execute(check_cmd(main_file.clone(), CliDiagFormat::Plain, true)).unwrap();
     assert!(checked.contains("2 units, 0 errors"));
 
     let run_out = execute(Command::Run {
@@ -379,20 +354,18 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
     assert_eq!(run_out, "42");
 
     let bin = dir.join("app_bin");
-    let built = execute(Command::Build {
-        file: main_file.clone(),
-        output: bin,
-        strip: true,
-        no_dwarf: false,
-        opt: CliOptLevel::Speed,
-        stack_limit: 64,
-        output_mode: CliOutputMode::Print,
-        verify_pins: true,
-    })
+    let built = execute(build_cmd(
+        main_file.clone(),
+        bin,
+        true,
+        false,
+        CliOptLevel::Speed,
+        CliOutputMode::Print,
+        true,
+    ))
     .unwrap();
     assert!(built.contains("stripped=true"));
 
-    // Tamper `math.zed` -> pin check fails with exact expected vs actual hash, `--repin` updates!
     fs::write(
         dir.join("math.zed"),
         "local bias = 3;\nadd(a: int, b: int) -> int = a + b + bias;\n",
@@ -428,4 +401,48 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_enum_conversions_and_info_parse() -> anyhow::Result<()> {
+    use crate::{AotOutputMode, Cli, DiagFormat, OptLevel};
+    use clap::Parser;
+
+    let info = execute(Command::Info)?;
+    assert!(info.starts_with("zedc "));
+    let parsed = Cli::try_parse_from(["zedc", "info"])?;
+    assert!(matches!(parsed.command, Command::Info));
+    let pin_parsed = Cli::try_parse_from(["zedc", "pin", "--check", "--repin", "pkg"])?;
+    assert!(matches!(
+        pin_parsed.command,
+        Command::Pin {
+            check: true,
+            repin: true,
+            ..
+        }
+    ));
+    let skills_parsed = Cli::try_parse_from(["zedc", "skills", "get", "core", "--json"])?;
+    assert!(matches!(skills_parsed.command, Command::Skills(_)));
+    let targets_parsed = Cli::try_parse_from(["zedc", "targets", "--json"])?;
+    assert!(matches!(targets_parsed.command, Command::Targets(_)));
+    let explain_parsed = Cli::try_parse_from(["zedc", "explain", "E_TYPE_MISMATCH"])?;
+    assert!(matches!(explain_parsed.command, Command::Explain(_)));
+    assert_eq!(DiagFormat::from(CliDiagFormat::Plain), DiagFormat::Plain);
+    assert_eq!(DiagFormat::from(CliDiagFormat::Ansi), DiagFormat::Ansi);
+    assert_eq!(DiagFormat::from(CliDiagFormat::Json), DiagFormat::Json);
+    assert_eq!(OptLevel::from(CliOptLevel::Fast), OptLevel::Fast);
+    assert_eq!(OptLevel::from(CliOptLevel::Speed), OptLevel::Speed);
+    assert_eq!(
+        AotOutputMode::from(CliOutputMode::Print),
+        AotOutputMode::PrintResult
+    );
+    assert_eq!(
+        AotOutputMode::from(CliOutputMode::Silent),
+        AotOutputMode::Silent
+    );
+    assert_eq!(
+        AotOutputMode::from(CliOutputMode::ExitCode),
+        AotOutputMode::ExitCode
+    );
+    Ok(())
 }

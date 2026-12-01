@@ -1,7 +1,7 @@
 //! Structured 4-part collision and refusal diagnostics with verified closed
 //! repair menus for remap injectivity witnesses (`R3-02a`).
 
-use zed_diag::{DerivationStep, DiagDoc, Label, RepairOption, Severity};
+use zed_diag::{DerivationStep, DiagDoc, Label, RepairOption, RepairSafety, Severity};
 use zed_domains::{CatalogEntry, CollisionCounterexample, InjectivityRefusal, WitnessVal};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
@@ -109,6 +109,8 @@ pub(crate) fn build_collision_diag_for_key(
                 .to_string(),
             "repairs: (1) widen via `.group(...)` to retain source keys, (2) aggregate colliding entries via `><` or `with reducer(op)`, or (3) use an injective key map".to_string(),
         ],
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs: closed_repair_menu(span, source, key_label),
     };
     if doc.repairs.is_empty() {
@@ -169,6 +171,8 @@ pub(crate) fn build_refusal_diag_for_key(
             format!("hint: {}", refusal.repair_hint),
             "repairs: (1) widen via `.group(...)`, (2) aggregate via `><` or `with reducer(op)`, or (3) attach a proof-grade `@injective` witness".to_string(),
         ],
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs: closed_repair_menu(span, source, key_label),
     }
 }
@@ -199,11 +203,13 @@ fn closed_repair_menu(
             format!(
                 "widen output key to retain source key `{key_name}` as an inner residue (or use `.group(...)`)"
             ),
-        ),
+        )
+        .with_safety(RepairSafety::LocalControlOrFallback),
         RepairOption::single(
             span,
             format!("({expr_text}) >< (+)"),
             "explicitly aggregate colliding entries with a verified reducer `><`",
-        ),
+        )
+        .with_safety(RepairSafety::LocalControlOrFallback),
     ]
 }

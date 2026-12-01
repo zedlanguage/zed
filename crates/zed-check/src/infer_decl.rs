@@ -442,15 +442,19 @@ fn check_contract_annot(
                 repairs: Vec::new(),
             };
             let d = type_mismatch_diag(&env.arena, inputs.interner, info);
-            env.push_diag(d);
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
         }
     }
     if matches!(name, "ensure" | "invariant") && annot.args.is_empty() {
-        env.push_diag(DiagDoc::error(
-            E_TYPE_MISMATCH,
-            annot.span,
-            format!("`@{name}` requires a boolean predicate argument"),
-        ));
+        crate::diag_constraints::push_constrained_diag(
+            env,
+            inputs.interner,
+            DiagDoc::error(
+                E_TYPE_MISMATCH,
+                annot.span,
+                format!("`@{name}` requires a boolean predicate argument"),
+            ),
+        );
     }
 }
 

@@ -329,7 +329,8 @@ fn build_infix_prec_repairs(
                     replacement: ")".into(),
                 },
             ],
-        );
+        )
+        .with_safety(zed_diag::RepairSafety::FormatOnly);
         push_verified(&mut repairs, opt, inputs.source, outer_span);
     }
     repairs

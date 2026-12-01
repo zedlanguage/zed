@@ -19,7 +19,7 @@ partial-evaluation staging, and reactive incrementality over a 7-generator core
 > backed by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE
 > JIT == standalone stripped AOT ELF) and `O(n log n)` scaling verification.
 > Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md)
-> (viewable interactively via [`zed-dev-dag`](https://github.com/zedlanguage/zed-dev-dag)).
+> (viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
 > The complete, self-contained language specification and compiler architecture
 > lives in [`design/README.md`](design/README.md).
 
@@ -63,8 +63,8 @@ cargo test --workspace --profile bench-test -- --test-threads=1
 # Run the zedc CLI
 cargo run -p zedc -- info
 
-# Launch the live plan DAG viewer on http://127.0.0.1:4317 (from a zed-dev-dag checkout)
-node ../zed-dev-dag/src/server.ts --repo . --plan docs/plan_dag.md --port 4317
+# Launch the live plan DAG viewer on http://127.0.0.1:4317 (from a make-no-mistakes checkout)
+node ../make-no-mistakes/src/server.ts --repo . --plan docs/plan_dag.md --port 4317
 ```
 
 ---

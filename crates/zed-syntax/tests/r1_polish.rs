@@ -206,6 +206,7 @@ fn verified_repairs_apply_cleanly_to_source_and_produce_valid_zed() {
                 replacement: "b".to_owned(),
             },
         ],
+        safety: zed_syntax::diag::SyntaxRepairSafety::FormatOnly,
     };
     assert!(matches!(
         overlap.apply("hello"),

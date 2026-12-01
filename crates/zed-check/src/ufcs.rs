@@ -407,7 +407,8 @@ pub(crate) fn build_disambiguation_repairs(
             "add disambiguating overload `{name}({})`",
             param_parts.join(", ")
         ),
-    );
+    )
+    .with_safety(zed_diag::RepairSafety::ApiChanging);
     push_verified(&mut repairs, opt, source, last_span);
     repairs
 }

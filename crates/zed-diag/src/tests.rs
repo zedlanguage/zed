@@ -342,6 +342,8 @@ fn bag_sorts_deterministically_and_deduplicates() {
             derivation: Vec::new(),
             notes: Vec::new(),
             repairs: Vec::new(),
+            active_constraints: Vec::new(),
+            target_blocker: None,
         }
         .primary_span(),
         None

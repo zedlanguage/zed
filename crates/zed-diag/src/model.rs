@@ -5,6 +5,7 @@ use std::fmt;
 use zed_span::Span;
 
 use crate::repair::RepairOption;
+use crate::target_blocker::TargetBlocker;
 
 /// Severity of a compiler diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,6 +161,10 @@ pub struct DiagDoc {
     pub notes: Vec<String>,
     /// Machine-applicable verified repair options.
     pub repairs: Vec<RepairOption>,
+    /// Active surface-syntax domain/refinement constraints at the failure site (`design/04-07 §7`).
+    pub active_constraints: Vec<String>,
+    /// Structured target/backend refusal payload when compilation is blocked (`design/05-04 §5`).
+    pub target_blocker: Option<TargetBlocker>,
 }
 
 impl DiagDoc {
@@ -179,6 +184,8 @@ impl DiagDoc {
             derivation: Vec::new(),
             notes: Vec::new(),
             repairs: Vec::new(),
+            active_constraints: Vec::new(),
+            target_blocker: None,
         }
     }
 
@@ -243,6 +250,31 @@ impl DiagDoc {
     #[must_use]
     pub fn with_repair(mut self, repair: impl Into<RepairOption>) -> Self {
         self.repairs.push(repair.into());
+        self
+    }
+
+    /// Appends a single active surface-syntax domain/relational constraint premise.
+    #[must_use]
+    pub fn with_active_constraint(mut self, constraint: impl Into<String>) -> Self {
+        self.active_constraints.push(constraint.into());
+        self
+    }
+
+    /// Appends multiple active surface-syntax domain/relational constraint premises.
+    #[must_use]
+    pub fn with_active_constraints(
+        mut self,
+        constraints: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.active_constraints
+            .extend(constraints.into_iter().map(Into::into));
+        self
+    }
+
+    /// Attaches a structured [`TargetBlocker`] refusal payload.
+    #[must_use]
+    pub fn with_target_blocker(mut self, blocker: TargetBlocker) -> Self {
+        self.target_blocker = Some(blocker);
         self
     }
 

@@ -7,6 +7,21 @@
 
 #![forbid(unsafe_code)]
 
+mod agent_ast_walk;
+pub mod agent_dev;
+pub mod agent_edit;
+mod agent_edit_ops;
+pub mod agent_elf;
+pub mod agent_explain;
+pub mod agent_handles;
+pub mod agent_json;
+pub mod agent_mem;
+pub mod agent_query;
+mod agent_query_render;
+pub mod agent_size;
+mod agent_size_chains;
+pub mod agent_targets;
+pub mod agent_view;
 pub mod diag_bridge;
 pub mod oracle;
 pub mod pin_ops;
@@ -15,6 +30,7 @@ pub mod pipeline;
 pub mod prelude;
 mod prelude_scan;
 mod replay_host;
+pub mod skills;
 pub mod test_runner;
 pub mod unit_link;
 mod unit_link_ufcs;
@@ -37,6 +53,38 @@ use zed_syntax::{SyntaxError, lex};
 use zed_verify::{Grade, VerifyError, verify_hash_chain};
 use zed_zir::ZirGraph;
 
+pub use agent_dev::{
+    DevDeclSummary, DevSnapshot, DevSymbol, dev_snapshot_source, render_dev_snapshot,
+};
+pub use agent_edit::{
+    EditOp, EditOptions, EditOutput, edit_file, edit_source, parse_param_spec, render_edit,
+};
+pub use agent_elf::{ElfInspect, ElfSymEntry, inspect_elf64, is_elf_magic};
+pub use agent_explain::{
+    FixPlanReport, explain_rule, fix_plan_source, fix_plan_workspace, parse_max_safety,
+    render_rule_catalog,
+};
+pub use agent_handles::{
+    DeclEntry, MIN_HANDLE_HEX_LEN, assign_shortest_unique_handles, extract_decl_entries,
+    module_interface_fingerprint, resolve_handle,
+};
+pub use agent_json::{JsonWriter, hash_source, hash_source_hex};
+pub use agent_mem::{
+    AliasCounts, FuncMemSummary, MemReport, RcOpCounts, ReprCounts, mem_report_source,
+    project_module_rc_plan, render_mem_report,
+};
+pub use agent_query::{QueryHit, QueryMode, QueryOutput, query_source, render_query};
+pub use agent_size::{
+    SizeItem, SizeReport, render_size_report, size_elf_bytes, size_path, size_source,
+};
+pub use agent_targets::{
+    BACKEND_SPECS, BackendSpec, SEVEN_TARGETS, TargetPortMatrix, TargetSpec, ToolchainReadiness,
+    detect_toolchain_readiness, find_target_spec, render_target_blocker, render_targets_report,
+    validate_target_request, validate_target_with_toolchain,
+};
+pub use agent_view::{
+    DEFAULT_AROUND_RADIUS, ViewLine, ViewMode, ViewOptions, ViewOutput, render_view, view_source,
+};
 pub use diag_bridge::{
     DiagFormat, collect_unit_diagnostics, cycle_witnesses_to_docs, render_diagnostics,
     resolve_errors_to_docs, syntax_errors_to_docs,
@@ -58,6 +106,10 @@ pub use prelude::{
     PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, embedded_prelude_exports, embedded_prelude_hash,
     might_reference_embedded_prelude, prepare_source_with_prelude,
 };
+pub use skills::{
+    ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
+    extract_doc_fences, find_skill_topic, get_skill_topic, render_skill_slice, render_skills_list,
+};
 pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_source};
 pub use unit_link::{
     CompiledWorkspace, build_workspace_aot, compile_workspace_file, link_workspace_to_source,
@@ -76,6 +128,10 @@ pub use workspace_loader::{
     resolve_unit_file, unit_path_from_file,
 };
 pub use zed_codegen::{AotOutputMode, OptLevel};
+pub use zed_diag::{
+    DiagnosticFixPlan, E_TARGET_BLOCKED, RepairSafety, RuleExplain, TargetBlocker,
+    TargetBlockerStage,
+};
 pub use zed_resolve::{Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind};
 pub use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, StdPortHost};
 

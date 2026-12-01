@@ -2,7 +2,7 @@
 //! diagnostics into canonical [`DiagDoc`] / [`DiagBag`] values and renderers.
 
 use zed_diag::{
-    DiagBag, DiagDoc, Label, RepairOption, Severity, TextEdit, render_ansi_batch,
+    DiagBag, DiagDoc, Label, RepairOption, RepairSafety, Severity, TextEdit, render_ansi_batch,
     render_json_batch, render_plain_batch,
 };
 use zed_intern::{Interner, SymId};
@@ -10,7 +10,7 @@ use zed_resolve::{ResolveError, TypoSuggestion};
 use zed_span::{SourceMap, Span};
 use zed_stage::{CycleWitness, StagedUnit};
 use zed_syntax::SyntaxError;
-use zed_syntax::diag::{SyntaxDiag, SyntaxSeverity, syntax_errors_to_diags};
+use zed_syntax::diag::{SyntaxDiag, SyntaxRepairSafety, SyntaxSeverity, syntax_errors_to_diags};
 
 /// Diagnostic rendering output format for `zedc check` and IDE/agent tooling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -91,7 +91,7 @@ fn syntax_diag_to_doc(d: SyntaxDiag) -> DiagDoc {
                     replacement: e.replacement,
                 })
                 .collect();
-            RepairOption::multi(rep.title, edits)
+            RepairOption::multi(rep.title, edits).with_safety(map_syntax_safety(rep.safety))
         })
         .collect();
     DiagDoc {
@@ -102,6 +102,20 @@ fn syntax_diag_to_doc(d: SyntaxDiag) -> DiagDoc {
         derivation: Vec::new(),
         notes: d.notes,
         repairs,
+        active_constraints: Vec::new(),
+        target_blocker: None,
+    }
+}
+
+const fn map_syntax_safety(safety: SyntaxRepairSafety) -> RepairSafety {
+    match safety {
+        SyntaxRepairSafety::FormatOnly => RepairSafety::FormatOnly,
+        SyntaxRepairSafety::BehaviorPreserving => RepairSafety::BehaviorPreserving,
+        SyntaxRepairSafety::LocalControlOrFallback => RepairSafety::LocalControlOrFallback,
+        SyntaxRepairSafety::ApiChanging => RepairSafety::ApiChanging,
+        SyntaxRepairSafety::CapabilityOrTargetChanging => RepairSafety::CapabilityOrTargetChanging,
+        SyntaxRepairSafety::PrecisionOrOrderRelaxing => RepairSafety::PrecisionOrOrderRelaxing,
+        SyntaxRepairSafety::ProofWaiver => RepairSafety::ProofWaiver,
     }
 }
 
@@ -287,4 +301,37 @@ pub fn cycle_witnesses_to_docs(cycles: &[CycleWitness]) -> Vec<DiagDoc> {
             doc
         })
         .collect()
+}
+
+#[cfg(test)]
+mod safety_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn syntax_repair_safety_maps_all_seven_variants() {
+        let pairs = [
+            (SyntaxRepairSafety::FormatOnly, RepairSafety::FormatOnly),
+            (
+                SyntaxRepairSafety::BehaviorPreserving,
+                RepairSafety::BehaviorPreserving,
+            ),
+            (
+                SyntaxRepairSafety::LocalControlOrFallback,
+                RepairSafety::LocalControlOrFallback,
+            ),
+            (SyntaxRepairSafety::ApiChanging, RepairSafety::ApiChanging),
+            (
+                SyntaxRepairSafety::CapabilityOrTargetChanging,
+                RepairSafety::CapabilityOrTargetChanging,
+            ),
+            (
+                SyntaxRepairSafety::PrecisionOrOrderRelaxing,
+                RepairSafety::PrecisionOrOrderRelaxing,
+            ),
+            (SyntaxRepairSafety::ProofWaiver, RepairSafety::ProofWaiver),
+        ];
+        for (syn, diag) in pairs {
+            assert_eq!(map_syntax_safety(syn), diag);
+        }
+    }
 }

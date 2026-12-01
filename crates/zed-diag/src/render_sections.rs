@@ -12,6 +12,7 @@ use crate::model::DiagDoc;
 use crate::render_text::Palette;
 use crate::repair::RepairOption;
 use crate::sanitize::{contains_ascii_ci, push_sanitized_inline};
+use crate::target_blocker::TargetBlocker;
 
 /// Maximum derivation steps printed verbatim for non-cycle diagnostics
 /// (`design/04-07 §3.1`).
@@ -51,6 +52,37 @@ pub(crate) fn write_derivation(out: &mut String, diag: &DiagDoc, sources: &Sourc
     }
 }
 
+pub(crate) fn write_active_constraints(out: &mut String, constraints: &[String], p: Palette) {
+    if constraints.is_empty() {
+        return;
+    }
+    let _ = write!(out, "  {}constraints:{} ", p.note, p.reset);
+    for (idx, c) in constraints.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("; ");
+        }
+        push_sanitized_inline(out, c);
+    }
+    out.push('\n');
+}
+
+pub(crate) fn write_target_blocker(out: &mut String, blocker: Option<&TargetBlocker>, p: Palette) {
+    let Some(tb) = blocker else {
+        return;
+    };
+    let _ = write!(out, "  {}target-blocker:{} target=", p.note, p.reset);
+    push_sanitized_inline(out, &tb.target);
+    out.push_str(" backend=");
+    push_sanitized_inline(out, &tb.backend);
+    let _ = write!(out, " stage={} feature=", tb.stage.as_str());
+    push_sanitized_inline(out, &tb.unsupported_feature);
+    if let Some(req) = &tb.required_mode {
+        out.push_str(" required=");
+        push_sanitized_inline(out, req);
+    }
+    out.push('\n');
+}
+
 pub(crate) fn write_repairs(
     out: &mut String,
     repairs: &[RepairOption],
@@ -64,15 +96,18 @@ pub(crate) fn write_repairs(
             let _ = write!(out, "  {}try:{} ", p.repair, p.reset);
         }
         push_sanitized_inline(out, &repair.description);
+        let safety = repair.safety.as_str();
         match repair.edits.as_slice() {
-            [] => out.push('\n'),
+            [] => {
+                let _ = writeln!(out, " [{safety}]");
+            }
             [only] => {
                 out.push_str(" (`");
                 push_sanitized_inline(out, &only.replacement);
-                out.push_str("`)\n");
+                let _ = writeln!(out, "`) [{safety}]");
             }
             many => {
-                let _ = writeln!(out, " ({} edits)", many.len());
+                let _ = writeln!(out, " ({} edits) [{safety}]", many.len());
                 for edit in many {
                     if let Some((name, lc)) = resolve_span_loc(edit.span, sources) {
                         out.push_str("    at ");

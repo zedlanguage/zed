@@ -25,6 +25,8 @@ pub struct TxMark {
     narrow_len: usize,
     spec_len: usize,
     diag_len: usize,
+    narrowed_stack_len: usize,
+    refined_stack_len: usize,
     depth_before: u32,
 }
 
@@ -39,6 +41,24 @@ impl TxMark {
     #[must_use]
     pub const fn depth_before(self) -> u32 {
         self.depth_before
+    }
+
+    pub(crate) const fn with_stack_lens(
+        mut self,
+        narrowed_stack_len: usize,
+        refined_stack_len: usize,
+    ) -> Self {
+        self.narrowed_stack_len = narrowed_stack_len;
+        self.refined_stack_len = refined_stack_len;
+        self
+    }
+
+    pub(crate) const fn narrowed_stack_len(self) -> usize {
+        self.narrowed_stack_len
+    }
+
+    pub(crate) const fn refined_stack_len(self) -> usize {
+        self.refined_stack_len
     }
 }
 
@@ -156,6 +176,8 @@ impl TrialTx {
             narrow_len: self.narrow_entries.len(),
             spec_len: self.spec_entries.len(),
             diag_len,
+            narrowed_stack_len: 0,
+            refined_stack_len: 0,
             depth_before: self.depth,
         };
         self.depth = self.depth.saturating_add(1);

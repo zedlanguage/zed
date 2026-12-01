@@ -196,6 +196,12 @@ pub struct TypeEnv {
     pub binder_defs: FastHashMap<(SymId, Span), DefId>,
     /// Active lexical `SymId -> DefId` table (undo-tracked for punned args).
     pub scope_syms: FastHashMap<SymId, DefId>,
+    /// `O(1)` lookup from [`DefId`] to its resolved [`SymId`] name.
+    pub(crate) def_names: DenseMap<DefId, SymId>,
+    /// Undo-tracked stack of unique actively branch-narrowed [`DefId`]s (`O(1)` rollback).
+    pub(crate) narrowed_stack: Vec<DefId>,
+    /// Undo-tracked stack of function-local refined `(SymId, DefId)` bindings (`O(1)` rollback).
+    pub(crate) refined_local_stack: Vec<(SymId, DefId)>,
     /// `O(1)` lookup for division-by-zero origin spans (feeds verified repairs).
     pub div_origins: FastHashMap<u32, DivZeroOrigin>,
     /// Pre-interned `#divByZero` symbol.
@@ -263,6 +269,9 @@ impl TypeEnv {
             lowered_aliases: FastHashMap::default(),
             binder_defs: FastHashMap::default(),
             scope_syms: FastHashMap::default(),
+            def_names: DenseMap::new(),
+            narrowed_stack: Vec::new(),
+            refined_local_stack: Vec::new(),
             div_origins: FastHashMap::default(),
             div_by_zero_sym,
             div_by_zero_ty,
@@ -282,6 +291,7 @@ impl TypeEnv {
 
     fn index_resolved_defs(&mut self, resolved: &ResolvedUnit, interner: &Interner) {
         for (def_id, info) in resolved.defs.iter_enumerated() {
+            let _ = self.def_names.insert(def_id, info.name);
             match info.kind {
                 DefKind::Param | DefKind::Local | DefKind::Value => {
                     self.binder_defs.insert((info.name, info.span), def_id);
@@ -306,6 +316,14 @@ impl TypeEnv {
     pub fn bind_scope_sym(&mut self, sym: SymId, def: DefId) {
         let prev = self.scope_syms.insert(sym, def);
         self.tx.record(UndoEntry::ScopeSym { sym, prev });
+        if self.tx.is_active()
+            && self
+                .def_types
+                .get(def)
+                .is_some_and(|&ty| crate::diag_constraints::is_refined_domain_type(&self.arena, ty))
+        {
+            self.refined_local_stack.push((sym, def));
+        }
     }
 
     /// Resolves the innermost lexically visible [`DefId`] for `sym`, if any.
@@ -340,7 +358,9 @@ impl TypeEnv {
     /// Begins a nested undo-log transaction covering all mutable tables and diagnostics.
     #[must_use]
     pub fn begin_tx(&mut self) -> TxMark {
-        self.tx.begin(self.diags.len())
+        self.tx
+            .begin(self.diags.len())
+            .with_stack_lens(self.narrowed_stack.len(), self.refined_local_stack.len())
     }
 
     /// Commits changes made since `mark`.
@@ -375,6 +395,8 @@ impl TypeEnv {
         } else {
             self.tx.rollback_narrowings(mark, &mut tables);
         }
+        self.narrowed_stack.truncate(mark.narrowed_stack_len());
+        self.refined_local_stack.truncate(mark.refined_stack_len());
     }
 
     /// Returns `true` when inside a speculative transaction.
@@ -393,6 +415,9 @@ impl TypeEnv {
     pub fn set_narrowed(&mut self, def: DefId, ty: TypeId) {
         let prev = self.narrowed.insert(def, ty);
         self.tx.record(UndoEntry::NarrowedType { def, prev });
+        if prev.is_none() {
+            self.narrowed_stack.push(def);
+        }
         let dom = type_to_scalar_domain(&self.arena, ty);
         let prev_dom = self.domains.insert(def, dom);
         self.tx.record(UndoEntry::ScalarDom {

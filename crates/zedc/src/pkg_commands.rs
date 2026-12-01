@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use zed_driver::{
-    BuildConfig, DiagFormat, PackageConfig, RunConfig, StdPortHost, build_aot,
-    compile_workspace_file, pin_workspace, run_jit, run_jit_recorded,
+    BuildConfig, DiagFormat, PackageConfig, RepairSafety, RunConfig, StdPortHost, build_aot,
+    compile_workspace_file, fix_plan_workspace, parse_max_safety, pin_workspace,
+    render_target_blocker, run_jit, run_jit_recorded, validate_target_request,
 };
 
 use crate::commands::{BuildArgs, RunArgs, default_cli_caps, write_bytes};
@@ -55,19 +56,42 @@ pub(crate) fn cmd_pin(path: &Path, check: bool, repin: bool) -> Result<String> {
     ))
 }
 
-/// Runs `zedc check <file> [--format ...] [--verify-pins]` with automatic
-/// multi-unit discovery, capability grant checking, and `@hash` pin verification.
-pub(crate) fn cmd_check_pkg(file: &Path, format: DiagFormat, verify_pins: bool) -> Result<String> {
+/// Options for `zedc check`.
+pub(crate) struct CheckOpts<'a> {
+    pub(crate) file: &'a Path,
+    pub(crate) format: DiagFormat,
+    pub(crate) verify_pins: bool,
+    pub(crate) fix_plan: bool,
+    pub(crate) max_safety: Option<&'a str>,
+    pub(crate) json: bool,
+}
+
+/// Runs `zedc check <file> [--format ...] [--json] [--fix-plan [--max-safety <tier>]] [--verify-pins]`
+/// with automatic multi-unit discovery, capability grant checking, and `@hash` pin verification.
+pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
     let cfg = PackageConfig {
-        verify_pins,
+        verify_pins: opts.verify_pins,
         ..PackageConfig::default()
     };
-    let ws = compile_workspace_file(file, cfg)?;
-    let rendered = ws.render_diagnostics(format);
+    let ws = compile_workspace_file(opts.file, cfg)?;
+    let effective_fmt = if opts.json {
+        DiagFormat::Json
+    } else {
+        opts.format
+    };
+    if opts.fix_plan {
+        let ceiling = match opts.max_safety {
+            Some(raw) => parse_max_safety(raw)?,
+            None => RepairSafety::ProofWaiver,
+        };
+        let report = fix_plan_workspace(&ws, ceiling, effective_fmt == DiagFormat::Json);
+        return Ok(report.rendered);
+    }
+    let rendered = ws.render_diagnostics(effective_fmt);
     if ws.has_errors() {
         bail!("{rendered}");
     }
-    if format == DiagFormat::Json {
+    if effective_fmt == DiagFormat::Json {
         return Ok(rendered);
     }
     let max_exec = ws
@@ -77,13 +101,13 @@ pub(crate) fn cmd_check_pkg(file: &Path, format: DiagFormat, verify_pins: bool) 
     let summary = if ws.unit_count() > 1 {
         format!(
             "checked {} ({} units, 0 errors, max_check_executions={max_exec})",
-            file.display(),
+            opts.file.display(),
             ws.unit_count()
         )
     } else {
         format!(
             "checked {} (0 errors, max_check_executions={max_exec})",
-            file.display()
+            opts.file.display()
         )
     };
     if rendered.is_empty() {
@@ -119,8 +143,20 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
     Ok(out.surface)
 }
 
-/// Runs `zedc build <file> -o <out> ... [--verify-pins]` with multi-unit linking support.
-pub(crate) fn cmd_build_pkg(args: &BuildArgs<'_>, verify_pins: bool) -> Result<String> {
+/// Runs `zedc build <file> -o <out> ... [--target ...] [--backend ...] [--verify-pins]`.
+pub(crate) fn cmd_build_pkg(
+    args: &BuildArgs<'_>,
+    verify_pins: bool,
+    target: Option<&str>,
+    backend: Option<&str>,
+    json: bool,
+) -> Result<String> {
+    if target.is_some() || backend.is_some() {
+        let req_target = target.unwrap_or("cpu");
+        if let Err(blocker) = validate_target_request(req_target, backend) {
+            bail!("{}", render_target_blocker(&blocker, json));
+        }
+    }
     let cfg = PackageConfig {
         verify_pins,
         ..PackageConfig::default()

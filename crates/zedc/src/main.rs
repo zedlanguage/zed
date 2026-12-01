@@ -1,15 +1,19 @@
-//! Thin command-line driver binary (`zedc`) for the Zed compiler (`R1-09` + `R2-03`).
+//! Thin command-line driver binary (`zedc`) for the Zed compiler (`R1-09`, `R2-03`, `R3-02h`).
 //!
-//! Supports `run`, `build`, `check`, `fmt`, `test`, `replay`, `pin`, and `info`
-//! with multi-unit package discovery, explicit capability grant enforcement,
-//! framed BLAKE3 `@hash` / `zed.pins` verification, zero hidden global state,
+//! Supports `run`, `build`, `check`, `fmt`, `test`, `replay`, `pin`, `info`,
+//! and canonical-source agent commands `skills`, `view`, `query`, `edit`,
+//! `dev`, `mem`, `size`, `targets`, and `explain` with zero hidden global state
 //! and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
+mod agent_commands;
+#[cfg(test)]
+mod agent_commands_tests;
 mod commands;
 #[cfg(test)]
 mod commands_tests;
+mod inspect_commands;
 mod pkg_commands;
 
 use std::path::PathBuf;
@@ -18,8 +22,15 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use zed_driver::{AotOutputMode, DEFAULT_STACK_LIMIT, DiagFormat, OptLevel};
 
+use crate::agent_commands::{
+    DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs, cmd_dev, cmd_edit, cmd_query, cmd_skills,
+    cmd_view,
+};
 use crate::commands::{BuildArgs, RunArgs, cmd_fmt, cmd_replay, cmd_test};
-use crate::pkg_commands::{cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
+use crate::inspect_commands::{
+    ExplainArgs, MemArgs, SizeArgs, TargetsArgs, cmd_explain, cmd_mem, cmd_size, cmd_targets,
+};
+use crate::pkg_commands::{CheckOpts, cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliDiagFormat {
@@ -125,6 +136,15 @@ pub(crate) enum Command {
         /// Executable output protocol (`print`, `silent`, or `exit-code`).
         #[arg(long, value_enum, default_value_t = CliOutputMode::Print)]
         output_mode: CliOutputMode,
+        /// Explicit target selection (`cpu`, `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`).
+        #[arg(long)]
+        target: Option<String>,
+        /// Explicit backend selection (`cranelift`, `pure-zed`, `mlir-llvm`, `wami`).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Emit structured JSON when reporting a `TargetBlocker` refusal.
+        #[arg(long)]
+        json: bool,
         /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
         #[arg(long)]
         verify_pins: bool,
@@ -136,6 +156,15 @@ pub(crate) enum Command {
         /// Diagnostic rendering format (`plain`, `ansi`, or `json`).
         #[arg(long, value_enum, default_value_t = CliDiagFormat::Plain)]
         format: CliDiagFormat,
+        /// Shorthand for `--format json` (and JSON output for `--fix-plan`).
+        #[arg(long)]
+        json: bool,
+        /// Emit a non-mutating verified repair plan filtered by `--max-safety`.
+        #[arg(long)]
+        fix_plan: bool,
+        /// Maximum `RepairSafety` tier admitted into `--fix-plan`.
+        #[arg(long)]
+        max_safety: Option<String>,
         /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
         #[arg(long)]
         verify_pins: bool,
@@ -177,11 +206,55 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
         stack_limit: u32,
     },
+    /// Serve version-locked, ring-accurate embedded agent documentation.
+    Skills(SkillsArgs),
+    /// Scoped, token-efficient source inspection with deterministic `#handle` tags.
+    View(ViewArgs),
+    /// Exact resolved structural queries (`--refs`, `--calls`, `--uses-port`, `--handle`).
+    Query(QueryArgs),
+    /// Hash-guarded checked atomic semantic edits over canonical `.zed` source.
+    Edit(EditArgs),
+    /// Stateless single-shot agent check returning diagnostics, outline, symbols, and fingerprints.
+    Dev(DevArgs),
+    /// Project `zed-zir::ModuleRcPlan` value representations and Perceus RC/reuse counts.
+    Mem(MemArgs),
+    /// Report per-function / runtime-helper byte sizes and shortest reachability retention chains.
+    Size(SizeArgs),
+    /// Display the 7-target capability matrix, backend lifecycles, and toolchain readiness.
+    Targets(TargetsArgs),
+    /// Offline lookup of any permanent diagnostic rule contract and repair safety tier.
+    Explain(ExplainArgs),
     /// Print compiler version metadata.
     Info,
 }
 
 pub(crate) fn execute(command: Command) -> Result<String> {
+    match command {
+        Command::Run { .. } | Command::Build { .. } | Command::Check { .. } => {
+            execute_pkg_command(command)
+        }
+        Command::Pin { path, check, repin } => cmd_pin(&path, check, repin),
+        Command::Fmt { file, check } => cmd_fmt(&file, check),
+        Command::Test { file, stack_limit } => cmd_test(&file, stack_limit),
+        Command::Replay {
+            file,
+            log,
+            stack_limit,
+        } => cmd_replay(&file, &log, stack_limit),
+        Command::Skills(args) => cmd_skills(args),
+        Command::View(args) => cmd_view(args),
+        Command::Query(args) => cmd_query(args),
+        Command::Edit(args) => cmd_edit(args),
+        Command::Dev(args) => cmd_dev(args),
+        Command::Mem(args) => cmd_mem(args),
+        Command::Size(args) => cmd_size(args),
+        Command::Targets(args) => cmd_targets(args),
+        Command::Explain(args) => cmd_explain(args),
+        Command::Info => Ok(format!("zedc {}", env!("CARGO_PKG_VERSION"))),
+    }
+}
+
+fn execute_pkg_command(command: Command) -> Result<String> {
     match command {
         Command::Run {
             file,
@@ -208,6 +281,9 @@ pub(crate) fn execute(command: Command) -> Result<String> {
             opt,
             stack_limit,
             output_mode,
+            target,
+            backend,
+            json,
             verify_pins,
         } => cmd_build_pkg(
             &BuildArgs {
@@ -220,21 +296,26 @@ pub(crate) fn execute(command: Command) -> Result<String> {
                 output_mode: output_mode.into(),
             },
             verify_pins,
+            target.as_deref(),
+            backend.as_deref(),
+            json,
         ),
         Command::Check {
             file,
             format,
+            json,
+            fix_plan,
+            max_safety,
             verify_pins,
-        } => cmd_check_pkg(&file, format.into(), verify_pins),
-        Command::Pin { path, check, repin } => cmd_pin(&path, check, repin),
-        Command::Fmt { file, check } => cmd_fmt(&file, check),
-        Command::Test { file, stack_limit } => cmd_test(&file, stack_limit),
-        Command::Replay {
-            file,
-            log,
-            stack_limit,
-        } => cmd_replay(&file, &log, stack_limit),
-        Command::Info => Ok(format!("zedc {}", env!("CARGO_PKG_VERSION"))),
+        } => cmd_check_pkg(&CheckOpts {
+            file: &file,
+            format: format.into(),
+            verify_pins,
+            fix_plan,
+            max_safety: max_safety.as_deref(),
+            json,
+        }),
+        _ => Ok(String::new()),
     }
 }
 
@@ -245,43 +326,4 @@ fn main() -> Result<()> {
         println!("{out}");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_enum_conversions_and_info_parse() {
-        let info = execute(Command::Info).unwrap();
-        assert!(info.starts_with("zedc "));
-        let parsed = Cli::try_parse_from(["zedc", "info"]).unwrap();
-        assert!(matches!(parsed.command, Command::Info));
-        let pin_parsed = Cli::try_parse_from(["zedc", "pin", "--check", "--repin", "pkg"]).unwrap();
-        assert!(matches!(
-            pin_parsed.command,
-            Command::Pin {
-                check: true,
-                repin: true,
-                ..
-            }
-        ));
-        assert_eq!(DiagFormat::from(CliDiagFormat::Plain), DiagFormat::Plain);
-        assert_eq!(DiagFormat::from(CliDiagFormat::Ansi), DiagFormat::Ansi);
-        assert_eq!(DiagFormat::from(CliDiagFormat::Json), DiagFormat::Json);
-        assert_eq!(OptLevel::from(CliOptLevel::Fast), OptLevel::Fast);
-        assert_eq!(OptLevel::from(CliOptLevel::Speed), OptLevel::Speed);
-        assert_eq!(
-            AotOutputMode::from(CliOutputMode::Print),
-            AotOutputMode::PrintResult
-        );
-        assert_eq!(
-            AotOutputMode::from(CliOutputMode::Silent),
-            AotOutputMode::Silent
-        );
-        assert_eq!(
-            AotOutputMode::from(CliOutputMode::ExitCode),
-            AotOutputMode::ExitCode
-        );
-    }
 }

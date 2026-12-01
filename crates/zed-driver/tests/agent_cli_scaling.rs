@@ -1,0 +1,198 @@
+//! Hardware-PMU (`ZED_BENCH_REQUIRE_PMU=1`) 1x-vs-8x scaling suite for
+//! `R3-02h/diag-cli-agent` Part B (`zedc view --handles`, `zedc query`,
+//! `zedc dev`, and `zedc mem`), enforcing `<= 9.0x` work & heap bytes.
+
+use std::error::Error;
+use std::fmt::Write as _;
+
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+};
+use zed_driver::{
+    QueryMode, ViewMode, ViewOptions, dev_snapshot_source, mem_report_source, query_source,
+    render_dev_snapshot, render_mem_report, render_query, render_size_report, render_view,
+    size_source, view_source,
+};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+fn gen_agent_program(n: usize) -> String {
+    let mut s = String::with_capacity(n * 96 + 64);
+    s.push_str("base(x: int) -> int = x + 1;\n");
+    for i in 0..n {
+        let _ = writeln!(s, "/// Helper {i}.");
+        let _ = writeln!(s, "f{i}(x: int) -> int = base(x) + {i};");
+    }
+    let last = n.saturating_sub(1);
+    let _ = writeln!(s, "main() -> int = f{last}(10);");
+    s
+}
+
+fn gen_deep_chain_program(n: usize) -> String {
+    let mut s = String::with_capacity(n * 96 + 64);
+    let _ = writeln!(s, "local c{n}(x: int) -> int = x + 1;");
+    for i in (0..n).rev() {
+        let next = i + 1;
+        let _ = writeln!(
+            s,
+            "local c{i}(x: int) -> int = if x > 0 {{ c{next}(x - 1) + 1 }} else {{ c{next}(0) }};"
+        );
+    }
+    let _ = writeln!(s, "entry_chain(x: int) -> int = c0(x);");
+    s
+}
+
+fn assert_scaling(rep: &ScalingReport) {
+    eprintln!(
+        "[agent_cli_scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({:?}->{:?})",
+        rep.name,
+        rep.metric,
+        rep.work_ratio,
+        rep.work_small,
+        rep.work_large,
+        rep.bytes_ratio,
+        rep.bytes_small,
+        rep.bytes_large,
+    );
+    assert!(
+        rep.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+        "{} bytes check failed: {rep:?}",
+        rep.name
+    );
+    assert!(
+        !rep.above_preferred && rep.work_ratio <= PREFERRED_RATIO,
+        "{} work ratio {:.2}x > {:.1}x",
+        rep.name,
+        rep.work_ratio,
+        PREFERRED_RATIO,
+    );
+    if let Some(br) = rep.bytes_ratio {
+        assert!(
+            br <= PREFERRED_RATIO,
+            "{} bytes ratio {:.2}x > {:.1}x",
+            rep.name,
+            br,
+            PREFERRED_RATIO,
+        );
+    }
+}
+
+#[test]
+fn agent_cli_pmu_scaling_suite() -> Result<(), Box<dyn Error>> {
+    // 1. `zedc view --outline --handles` (includes O(n log n) shortest-unique-prefix handles)
+    let view_rep = check_scaling_allocating(
+        "zedc_view_handles",
+        64,
+        3,
+        |n| (n, gen_agent_program(n)),
+        |(n, src)| {
+            let res = view_source(
+                "scale_view.zed",
+                src,
+                &ViewOptions {
+                    mode: ViewMode::Outline,
+                    handles: true,
+                },
+            );
+            assert!(res.is_ok(), "view_source failed: {res:?}");
+            let Ok(out) = res else {
+                return 0;
+            };
+            assert_eq!(out.decls.len(), *n + 2);
+            let rendered = render_view(&out, true);
+            assert!(rendered.contains("zedc.view.v1"));
+            rendered.len()
+        },
+    )?;
+    assert_scaling(&view_rep);
+
+    // 2. `zedc query --refs` & `--calls`
+    let query_rep = check_scaling_allocating(
+        "zedc_query_refs_calls",
+        48,
+        3,
+        |n| (n, gen_agent_program(n)),
+        |(n, src)| {
+            let refs_res =
+                query_source("scale_query.zed", src, &QueryMode::Refs("base".to_owned()));
+            let calls_res =
+                query_source("scale_query.zed", src, &QueryMode::Calls("base".to_owned()));
+            assert!(refs_res.is_ok() && calls_res.is_ok());
+            let (Ok(refs), Ok(calls)) = (refs_res, calls_res) else {
+                return 0;
+            };
+            assert!(refs.hits.len() >= *n && calls.hits.len() >= *n);
+            render_query(&refs, true).len() + render_query(&calls, true).len()
+        },
+    )?;
+    assert_scaling(&query_rep);
+
+    // 3. `zedc dev --json` stateless snapshot
+    let dev_rep = check_scaling_allocating(
+        "zedc_dev_snapshot",
+        48,
+        3,
+        |n| (n, gen_agent_program(n)),
+        |(n, src)| {
+            let res = dev_snapshot_source("scale_dev.zed", src);
+            assert!(res.is_ok(), "dev_snapshot_source failed: {res:?}");
+            let Ok(snap) = res else {
+                return 0;
+            };
+            assert_eq!(snap.error_count, 0);
+            assert_eq!(snap.outline.len(), *n + 2);
+            let json = render_dev_snapshot(&snap, true);
+            assert!(json.contains("zedc.dev.v1"));
+            json.len()
+        },
+    )?;
+    assert_scaling(&dev_rep);
+
+    // 4. `zedc mem --json` `ModuleRcPlan` projection
+    let mem_rep = check_scaling_allocating(
+        "zedc_mem_projection",
+        48,
+        3,
+        |n| (n, gen_agent_program(n)),
+        |(n, src)| {
+            let res = mem_report_source("scale_mem.zed", src);
+            assert!(res.is_ok(), "mem_report_source failed: {res:?}");
+            let Ok(report) = res else {
+                return 0;
+            };
+            assert_eq!(report.func_count, *n + 2);
+            let json = render_mem_report(&report, true);
+            assert!(json.contains("zedc.mem.v1"));
+            json.len()
+        },
+    )?;
+    assert_scaling(&mem_rep);
+
+    // 5. `zedc size --json` over an `N`-deep call chain (verifies O(V + E) BFS + bounded elision)
+    let size_rep = check_scaling_allocating(
+        "zedc_size_deep_chain",
+        16,
+        3,
+        gen_deep_chain_program,
+        |src| {
+            let res = size_source("scale_size.zed", src);
+            assert!(res.is_ok(), "size_source failed: {res:?}");
+            let Ok(report) = res else {
+                return 0;
+            };
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .any(|i| i.retention_reason.contains("... (+"))
+            );
+            let json = render_size_report(&report, true);
+            assert!(json.contains("zedc.size.v1"));
+            json.len()
+        },
+    )?;
+    assert_scaling(&size_rep);
+
+    Ok(())
+}

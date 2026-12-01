@@ -81,7 +81,7 @@ pub(crate) fn check_key_type(env: &mut TypeEnv, interner: &Interner, key_ty: Typ
         }
     };
     let diag = invalid_key_type_diag(&env.arena, interner, span, key_ty, &reason);
-    env.push_diag(diag);
+    crate::diag_constraints::push_constrained_diag(env, interner, diag);
 }
 
 /// Enforces Zed's `finite()` requirement on `==` and `!=` operands.
@@ -95,11 +95,11 @@ pub(crate) fn check_eq_finiteness(
 ) {
     if !is_finite_collection(&env.arena, lhs) {
         let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), lhs);
-        env.push_diag(diag);
+        crate::diag_constraints::push_constrained_diag(env, interner, diag);
     }
     if !is_finite_collection(&env.arena, rhs) {
         let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), rhs);
-        env.push_diag(diag);
+        crate::diag_constraints::push_constrained_diag(env, interner, diag);
     }
 }
 

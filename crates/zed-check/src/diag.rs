@@ -107,6 +107,8 @@ pub fn type_mismatch_diag(
         )],
         derivation: vec![DerivationStep::new(Some(info.span), diff.summary())],
         notes: Vec::new(),
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs: info.repairs,
     };
     if let Some(exp_sp) = info.expected_span {
@@ -173,6 +175,8 @@ pub fn unhandled_failure_diag(
             "handle {tag_list} with `else {} -> <fallback>`, prove the failure impossible, or widen the return type",
             tag_names.first().map_or("#atom", String::as_str)
         )],
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs: info.repairs,
     };
     if let Some(exp_sp) = info.expected_span {
@@ -302,6 +306,8 @@ pub fn non_exhaustive_match_diag(
         notes: vec![format!(
             "add an arm covering {witness_summary} or a trailing `_ -> ...` catch-all"
         )],
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs,
     }
 }
@@ -334,6 +340,8 @@ pub fn unreachable_match_arm_diag(
         )],
         derivation: Vec::new(),
         notes: Vec::new(),
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs,
     };
     for (cov_span, desc) in covering {
@@ -396,6 +404,8 @@ pub fn guarded_or_pat_overlap_diag(
             "split the alternatives into separate guarded arms so binding order is unambiguous"
                 .to_owned(),
         ],
+        active_constraints: Vec::new(),
+        target_blocker: None,
         repairs,
     }
 }

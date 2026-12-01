@@ -1,7 +1,7 @@
 //! Verified closed `RepairOption` synthesizers for `match` exhaustiveness,
 //! unreachable arms, and overlapping guarded or-patterns (`R2-02` `exhaust`).
 
-use zed_diag::RepairOption;
+use zed_diag::{RepairOption, RepairSafety};
 use zed_span::{BytePos, Span};
 use zed_syntax::ast::{AstArena, MatchArm};
 use zed_types::{TypeArena, TypeId};
@@ -38,7 +38,8 @@ pub(crate) fn synthesize_non_exhaustive_repairs(
         } else {
             format!("add missing arms `{}`", joined.join(", "))
         };
-        let opt = RepairOption::single(insert_span, replacement, desc);
+        let opt = RepairOption::single(insert_span, replacement, desc)
+            .with_safety(RepairSafety::LocalControlOrFallback);
         push_verified(&mut out, opt, source, match_span);
     }
 
@@ -46,7 +47,8 @@ pub(crate) fn synthesize_non_exhaustive_repairs(
         insert_span,
         format!("{prefix}_ -> {default_val}"),
         format!("add catch-all arm `_ -> {default_val}`"),
-    );
+    )
+    .with_safety(RepairSafety::LocalControlOrFallback);
     push_verified(&mut out, wild_opt, source, match_span);
     out
 }
@@ -59,7 +61,8 @@ pub(crate) fn synthesize_unreachable_arm_repairs(
 ) -> Vec<RepairOption> {
     let mut out = Vec::new();
     let delete_span = expand_arm_delete_span(source, arm_span);
-    let opt = RepairOption::single(delete_span, "", "remove unreachable match arm");
+    let opt = RepairOption::single(delete_span, "", "remove unreachable match arm")
+        .with_safety(RepairSafety::BehaviorPreserving);
     push_verified(&mut out, opt, source, arm_span);
     out
 }
@@ -81,7 +84,8 @@ pub(crate) fn synthesize_guarded_or_split_repair(
         arm.span,
         replacement,
         "split guarded or-pattern into separate arms",
-    );
+    )
+    .with_safety(RepairSafety::BehaviorPreserving);
     push_verified(&mut out, opt, source, arm.span);
     out
 }

@@ -270,16 +270,21 @@ fn finish_match(
                 &wit_strs,
                 expected_ty,
             );
-            env.push_diag(non_exhaustive_match_diag(
+            let diag = non_exhaustive_match_diag(
                 &env.arena,
                 inputs.interner,
                 span,
                 rem_ty,
                 &wit_strs,
                 repairs,
-            ));
+            );
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
         }
-        Err(refusal) => env.push_diag(refusal_diag(span, &refusal)),
+        Err(refusal) => crate::diag_constraints::push_constrained_diag(
+            env,
+            inputs.interner,
+            refusal_diag(span, &refusal),
+        ),
     }
     let res = env.arena.union(st.arm_tys);
     env.set_expr_type(st.id, res);

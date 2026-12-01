@@ -129,7 +129,8 @@ fn check_rekey_arg_witness(
             reason: "missing key-mapping expression".to_string(),
             repair_hint: "pass a key-mapping lambda `k -> ...`",
         };
-        env.push_diag(build_refusal_diag(span, &refusal, inputs.source));
+        let diag = build_refusal_diag(span, &refusal, inputs.source);
+        crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
         ConservationOutcome::Rejected
     }
 }
@@ -215,7 +216,7 @@ fn verify_rekey_witness(
     match check_key_lambda_indexed(check_inputs, key_expr, key_ty, &env.binder_defs) {
         KeyMapCheckResult::Certified(cert) => classify_cert_outcome(cert),
         KeyMapCheckResult::Collision { diag, .. } | KeyMapCheckResult::Refused { diag, .. } => {
-            env.push_diag(diag);
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
             ConservationOutcome::Rejected
         }
     }
@@ -236,7 +237,8 @@ fn verify_named_fn_witness(
                 .to_string(),
             repair_hint: "annotate the function with `@injective` or pass an inline catalog lambda",
         };
-        env.push_diag(build_refusal_diag(span, &refusal, inputs.source));
+        let diag = build_refusal_diag(span, &refusal, inputs.source);
+        crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
         return ConservationOutcome::Rejected;
     };
     let dom = type_to_key_domain(&env.arena, key_ty);
@@ -251,16 +253,13 @@ fn verify_named_fn_witness(
             classify_cert_outcome(InjectivityCertificate::from_witness(w))
         }
         InjectivityOutcome::Collision(col) => {
-            env.push_diag(build_collision_diag(
-                span,
-                &col,
-                inputs.interner,
-                inputs.source,
-            ));
+            let diag = build_collision_diag(span, &col, inputs.interner, inputs.source);
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
             ConservationOutcome::Rejected
         }
         InjectivityOutcome::Refused(r) => {
-            env.push_diag(build_refusal_diag(span, &r, inputs.source));
+            let diag = build_refusal_diag(span, &r, inputs.source);
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
             ConservationOutcome::Rejected
         }
     }
@@ -349,7 +348,7 @@ pub(crate) fn check_inverse_op(
         }
         LiteralInverseCheck::LiteralCollision(col) => {
             let diag = build_collision_diag(span, &col, inputs.interner, inputs.source);
-            env.push_diag(diag);
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
             (None, true, env.arena.never)
         }
         LiteralInverseCheck::Dynamic => (None, true, env.arena.never),

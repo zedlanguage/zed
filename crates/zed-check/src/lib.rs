@@ -15,6 +15,7 @@ mod coll_seq;
 pub mod compat;
 pub mod cone;
 pub mod diag;
+pub mod diag_constraints;
 pub mod elab;
 pub mod env;
 pub mod failure;

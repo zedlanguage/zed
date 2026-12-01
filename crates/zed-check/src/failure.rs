@@ -2,7 +2,7 @@
 //! exhaustiveness checking, and subtype expectation verification with verified
 //! surface repairs.
 
-use zed_diag::DiagDoc;
+use zed_diag::{DiagDoc, RepairSafety};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
@@ -17,9 +17,11 @@ use crate::diag::{
     UnhandledFailureDiag, W_UNREACHABLE_HANDLER, refusal_diag, type_mismatch_diag,
     unhandled_failure_diag,
 };
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 use crate::repairs::{
-    DivZeroOrigin, FailureRepairRequest, synthesize_failure_repairs, synthesize_mismatch_repairs,
+    DivZeroOrigin, FailureRepairRequest, synthesize_failure_repairs,
+    synthesize_mismatch_repairs_with_safety,
 };
 
 /// Classification of what failure atoms an `else` arm pattern catches.
@@ -403,7 +405,7 @@ pub fn check_subtype_with_repairs(
     match is_subtype(&env.arena, found, exp.expected) {
         Ok(true) => true,
         Err(refusal) => {
-            env.push_diag(refusal_diag(exp.span, &refusal));
+            push_constrained_diag(env, interner, refusal_diag(exp.span, &refusal));
             false
         }
         Ok(false) => {
@@ -455,17 +457,23 @@ fn emit_subtype_failure(
                 repairs,
             },
         );
-        env.push_diag(diag);
+        push_constrained_diag(env, interner, diag);
         return;
     }
 
-    let repairs = synthesize_mismatch_repairs(
+    let safety = if exp.is_return {
+        RepairSafety::ApiChanging
+    } else {
+        RepairSafety::LocalControlOrFallback
+    };
+    let repairs = synthesize_mismatch_repairs_with_safety(
         &mut env.arena,
         interner,
         source,
         exp.annot_span,
         exp.expected,
         found,
+        safety,
     );
     let code = if exp.is_return {
         E_RETURN_TYPE_MISMATCH
@@ -485,5 +493,5 @@ fn emit_subtype_failure(
             repairs,
         },
     );
-    env.push_diag(diag);
+    push_constrained_diag(env, interner, diag);
 }

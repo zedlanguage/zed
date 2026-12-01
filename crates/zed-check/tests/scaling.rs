@@ -280,4 +280,61 @@ fn zed_check_o_n_log_n_scaling_suite() {
     )
     .unwrap();
     assert_scaling(&wide_rep);
+
+    // 7. Multi-function diagnostic emission with `active_constraints`: proves
+    //    `N` functions x `N` diagnostics scales `O(n log n)` (no `scope_syms` scan).
+    let run_with_errors = |prep: &PreparedUnit| {
+        let mut interner = prep.interner.clone();
+        let typed = check_unit(
+            &prep.parsed.arena,
+            &prep.parsed.top_decls,
+            &prep.resolved,
+            &mut interner,
+            Some(&prep.source),
+        );
+        assert!(
+            typed.has_errors(),
+            "error-scaling workload must emit diagnostics"
+        );
+        black_box((typed.diags.len(), typed.arena.len()));
+    };
+
+    match check_scaling(
+        "multi_fn_active_constraints_diagnostics",
+        64,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 80);
+            for i in 0..n {
+                let _ = writeln!(src, "err_fn_{i}(x: int[0..=10], d: int) -> int = 10 / d;");
+            }
+            prepare(src)
+        },
+        run_with_errors,
+    ) {
+        Ok(rep) => assert_scaling(&rep),
+        Err(err) => assert!(err.to_string().is_empty(), "scaling failed: {err}"),
+    }
+
+    // 8. Single function with `N` refined locals + `N` diagnostics: proves
+    //    bounded `O(1)` stack window prevents `O(N^2)` constraint extraction.
+    match check_scaling(
+        "single_fn_many_refined_locals_diagnostics",
+        64,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 96 + 128);
+            src.push_str("many_errs(x: int[0..=10], d: int) -> int = {\n");
+            for i in 0..n {
+                let _ = writeln!(src, "    r_{i}: int[0..=10] = x;");
+                let _ = writeln!(src, "    e_{i}: int = 10 / d;");
+            }
+            src.push_str("    0\n};\n");
+            prepare(src)
+        },
+        run_with_errors,
+    ) {
+        Ok(rep) => assert_scaling(&rep),
+        Err(err) => assert!(err.to_string().is_empty(), "scaling failed: {err}"),
+    }
 }
