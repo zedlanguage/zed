@@ -369,9 +369,11 @@ impl RtHeap {
                     return Ok(root);
                 }
                 let b = *self.pmap_node_ref(ptr);
+                self.release_live(key);
+                self.retain_live(b.key);
                 self.retain_live(b.left);
                 self.retain_live(b.right);
-                let node = self.alloc_pmap_node_owned(key, val, b.left, b.right)?;
+                let node = self.alloc_pmap_node_owned(b.key, val, b.left, b.right)?;
                 (node, 0i64)
             }
             None => {

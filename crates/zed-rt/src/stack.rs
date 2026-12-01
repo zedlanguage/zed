@@ -4,6 +4,7 @@
 //! rather than touching hidden global or thread-local mutable state.
 
 use std::fmt;
+use std::time::Instant;
 
 use crate::heap::RtHeap;
 use crate::limits::{LimitTracker, MainLimits};
@@ -104,6 +105,7 @@ pub struct RtContext {
     /// Deterministic resource limit tracker (`MainLimits`).
     pub limits: LimitTracker,
     ports: Option<Box<dyn RtPortHost>>,
+    started: Instant,
 }
 
 impl Default for RtContext {
@@ -127,42 +129,51 @@ impl RtContext {
     /// Creates a fresh runtime context with the given recursion depth limit.
     #[must_use]
     pub fn new(stack_limit: u32) -> Self {
+        let mut limits = LimitTracker::new(MainLimits::unbounded().with_stack_depth(stack_limit));
+        limits.set_start_ns(0);
         Self {
             heap: RtHeap::new(),
             stack: StackGuard::new(stack_limit),
-            limits: LimitTracker::new(MainLimits::unbounded().with_stack_depth(stack_limit)),
+            limits,
             ports: None,
+            started: Instant::now(),
         }
     }
 
     /// Creates a fresh runtime context with both a stack limit and heap byte cap.
     #[must_use]
     pub fn with_limits(stack_limit: u32, max_live_bytes: u64) -> Self {
-        let mut limits = MainLimits::unbounded().with_stack_depth(stack_limit);
+        let mut main_limits = MainLimits::unbounded().with_stack_depth(stack_limit);
         if let Ok(bytes) = usize::try_from(max_live_bytes) {
-            limits = limits.with_heap_bytes(bytes);
+            main_limits = main_limits.with_heap_bytes(bytes);
         }
+        let mut limits = LimitTracker::new(main_limits);
+        limits.set_start_ns(0);
         Self {
             heap: RtHeap::with_memory_limit(max_live_bytes),
             stack: StackGuard::new(stack_limit),
-            limits: LimitTracker::new(limits),
+            limits,
             ports: None,
+            started: Instant::now(),
         }
     }
 
     /// Creates a fresh runtime context configured from [`MainLimits`].
     #[must_use]
-    pub fn with_main_limits(limits: MainLimits) -> Self {
-        let heap = match limits.max_heap_bytes {
+    pub fn with_main_limits(main_limits: MainLimits) -> Self {
+        let heap = match main_limits.max_heap_bytes {
             Some(bytes) => RtHeap::with_memory_limit(bytes as u64),
             None => RtHeap::new(),
         };
-        let stack_limit = limits.max_stack_depth.unwrap_or(DEFAULT_STACK_LIMIT);
+        let stack_limit = main_limits.max_stack_depth.unwrap_or(DEFAULT_STACK_LIMIT);
+        let mut limits = LimitTracker::new(main_limits);
+        limits.set_start_ns(0);
         Self {
             heap,
             stack: StackGuard::new(stack_limit),
-            limits: LimitTracker::new(limits),
+            limits,
             ports: None,
+            started: Instant::now(),
         }
     }
 
@@ -191,14 +202,19 @@ impl RtContext {
         self.ports.as_deref_mut()
     }
 
-    /// Detaches and returns the attached port host, if any.
+    /// Detaches and returns the attached port host, if any, re-anchoring fallback wall clock.
     pub fn take_ports(&mut self) -> Option<Box<dyn RtPortHost>> {
+        self.started = Instant::now();
+        self.limits.set_start_ns(0);
         self.ports.take()
     }
 
     /// Advances step tracking by `delta_steps` and checks all configured [`MainLimits`].
     pub fn check_limits(&mut self, delta_steps: u64) -> Result<(), Word> {
-        let now_ns = self.ports.as_ref().map(|h| h.monotonic_ns_unchecked());
+        let now_ns = Some(match &self.ports {
+            Some(h) => h.monotonic_ns_unchecked(),
+            None => u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        });
         self.limits.tick(
             delta_steps,
             now_ns,

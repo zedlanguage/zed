@@ -176,17 +176,22 @@ impl RtHeap {
         }
     }
 
-    /// Writes trailing UTF-8 bytes into a fresh `RopeLeaf` allocation.
-    pub(crate) fn write_bytes_at(ptr: NonNull<RcHeader>, bytes: &[u8]) {
+    /// Writes trailing bytes at byte `offset` inside a fresh `RopeLeaf` or `BytesBuf` allocation.
+    pub(crate) fn write_bytes_at_offset(ptr: NonNull<RcHeader>, offset: usize, bytes: &[u8]) {
         #[expect(
             unsafe_code,
-            reason = "initializing trailing UTF-8 bytes in fresh RopeLeaf allocation"
+            reason = "initializing trailing byte slice at caller-validated offset in fresh allocation"
         )]
-        // SAFETY: Caller allocated capacity >= `bytes.len()` starting at offset 24.
+        // SAFETY: Caller allocated capacity >= `offset + bytes.len()` starting at offset 24.
         unsafe {
-            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE + offset);
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len());
         }
+    }
+
+    /// Writes trailing UTF-8 bytes into a fresh `RopeLeaf` allocation.
+    pub(crate) fn write_bytes_at(ptr: NonNull<RcHeader>, bytes: &[u8]) {
+        Self::write_bytes_at_offset(ptr, 0, bytes);
     }
 
     /// Reads trailing UTF-8 bytes of a live `RopeLeaf` object.
@@ -375,5 +380,38 @@ impl RtHeap {
                 .cast::<RecordField>();
             base.add(idx).write(field);
         }
+    }
+
+    /// Reads the [`RcHeader`] of a live heap object (unsafe-contract counterpart for FFI callers).
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, its payload must point to a live [`RcHeader`] allocated by `self`.
+    #[expect(unsafe_code, reason = "unsafe-contract FFI raw heap header accessor")]
+    pub unsafe fn header_raw(&self, word: Word) -> Result<&RcHeader, RtError> {
+        self.header(word)
+    }
+
+    /// Increments the reference count of `word` (unsafe-contract counterpart for FFI callers).
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, its payload must point to a live [`RcHeader`] allocated by `self`.
+    #[expect(
+        unsafe_code,
+        reason = "unsafe-contract FFI raw heap refcount increment"
+    )]
+    pub unsafe fn inc_rc_raw(&mut self, word: Word) -> Result<(), RtError> {
+        self.inc_rc(word)
+    }
+
+    /// Decrements the reference count of `word` (unsafe-contract counterpart for FFI callers).
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, its payload must point to a live [`RcHeader`] owned by the caller.
+    #[expect(
+        unsafe_code,
+        reason = "unsafe-contract FFI raw heap refcount decrement"
+    )]
+    pub unsafe fn dec_rc_raw(&mut self, word: Word) -> Result<(), RtError> {
+        self.dec_rc(word)
     }
 }

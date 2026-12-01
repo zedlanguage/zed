@@ -159,7 +159,14 @@ fn word_cmp_covers_ieee_total_order_bigint_and_all_structural_carriers() {
 
     let cl1 = heap.alloc_closure(0x100, 1, &[Word::int(1)]).unwrap();
     let cl2 = heap.alloc_closure(0x100, 1, &[Word::int(2)]).unwrap();
-    assert_eq!(heap.cmp_words(cl1, cl2).unwrap(), Ordering::Less);
+    // Closures are forbidden from canonical ordering (S5-14 / design/03-02 §2.3).
+    assert!(matches!(
+        heap.cmp_words(cl1, cl2),
+        Err(RtError::TagMismatch {
+            actual: ObjTag::Closure,
+            ..
+        })
+    ));
 
     // Cross-type rank ordering is transitive and total.
     assert_eq!(
@@ -382,6 +389,8 @@ fn pmap_errors_and_oom_cleanup_zero_leaks() {
     heap.dec_rc(s).unwrap();
     assert_eq!(heap.live_objects(), 0);
 
+    let (mut ins_oom, mut ins_ok, mut bulk_oom, mut bulk_ok, mut rem_oom, mut rem_ok) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for limit in (0..=24_000u64).step_by(384) {
         let mut h = RtHeap::with_memory_limit(limit);
         let Ok(mut m) = h.alloc_pmap_empty() else {
@@ -399,25 +408,34 @@ fn pmap_errors_and_oom_cleanup_zero_leaks() {
             };
             match h.pmap_insert(m, k, Word::int(i)) {
                 Ok(next) => {
+                    ins_ok += 1;
                     h.dec_rc(k).unwrap();
                     m = next;
                 }
                 Err(err) => {
                     assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    ins_oom += 1;
                     h.dec_rc(k).unwrap();
                     break;
                 }
             }
         }
         if let Some(&first_snap) = snaps.first() {
-            if let Ok(u) = h.pmap_union(m, first_snap) {
-                h.dec_rc(u).unwrap();
-            }
-            if let Ok(inter) = h.pmap_intersect(m, first_snap) {
-                h.dec_rc(inter).unwrap();
-            }
-            if let Ok(d) = h.pmap_diff(m, first_snap) {
-                h.dec_rc(d).unwrap();
+            for res in [
+                h.pmap_union(m, first_snap),
+                h.pmap_intersect(m, first_snap),
+                h.pmap_diff(m, first_snap),
+            ] {
+                match res {
+                    Ok(w) => {
+                        bulk_ok += 1;
+                        h.dec_rc(w).unwrap();
+                    }
+                    Err(err) => {
+                        assert!(matches!(err, RtError::OutOfMemory { .. }));
+                        bulk_oom += 1;
+                    }
+                }
             }
         }
         for i in (0..60i64).step_by(3) {
@@ -426,6 +444,7 @@ fn pmap_errors_and_oom_cleanup_zero_leaks() {
             };
             match h.pmap_remove(m, k) {
                 Ok((next, rem)) => {
+                    rem_ok += 1;
                     if let Some(v) = rem {
                         h.dec_rc(v).unwrap();
                     }
@@ -434,6 +453,7 @@ fn pmap_errors_and_oom_cleanup_zero_leaks() {
                 }
                 Err(err) => {
                     assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    rem_oom += 1;
                     h.dec_rc(k).unwrap();
                     break;
                 }
@@ -449,4 +469,7 @@ fn pmap_errors_and_oom_cleanup_zero_leaks() {
             "leaked objects under OOM limit {limit}"
         );
     }
+    assert!(ins_oom > 0 && ins_ok > 0);
+    assert!(bulk_oom > 0 && bulk_ok > 0);
+    assert!(rem_oom > 0 && rem_ok > 0);
 }

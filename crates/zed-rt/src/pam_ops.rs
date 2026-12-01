@@ -17,13 +17,17 @@ use crate::pam_bulk::{difference_raw, map_entries_raw, sym_diff_raw, union_with_
 use crate::pam_join3::{intersect_with_raw, join3_raw};
 use crate::pam_monoid::{AugMonoid, CanonicalF64Sum, SizeOnly};
 use crate::pam_scan::{
-    filter_raw, from_sorted_raw, map_reduce_raw, prefix_scan_raw, range_canonical_f64_raw,
+    filter_raw, from_sorted_checked_raw, from_sorted_raw, map_reduce_raw, prefix_scan_raw,
+    range_canonical_f64_raw,
 };
 use crate::pam_types::{Join3Policy, PamBudget, PamError, PamOrder, StdOrd};
 
 impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
     /// Builds an exact minimum-height `WB(3, 2)` PAM tree bottom-up in `O(n)` time
     /// from an iterator of entries in strictly ascending key order.
+    ///
+    /// Callers requiring runtime sort-order validation should use
+    /// [`Self::from_sorted_checked`] or [`Self::from_sorted_checked_by`].
     pub fn from_sorted<I>(entries: I) -> Result<Self, PamError>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -43,6 +47,42 @@ impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
     {
         let mut iter = entries.into_iter();
         from_sorted_raw(&mut iter, budget).map(Self::from_raw)
+    }
+
+    /// Builds an exact minimum-height `WB(3, 2)` PAM tree in `O(n)` time after
+    /// verifying that all adjacent keys are strictly ascending under `ord`.
+    pub fn from_sorted_checked_by<O, I>(ord: &O, entries: I) -> Result<Self, PamError>
+    where
+        O: PamOrder<K>,
+        I: IntoIterator<Item = (K, V)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        Self::from_sorted_checked_by_budgeted(ord, entries, &mut None)
+    }
+
+    /// Budget-tracked [`Self::from_sorted_checked_by`].
+    pub fn from_sorted_checked_by_budgeted<O, I>(
+        ord: &O,
+        entries: I,
+        budget: &mut Option<&mut PamBudget>,
+    ) -> Result<Self, PamError>
+    where
+        O: PamOrder<K>,
+        I: IntoIterator<Item = (K, V)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let mut iter = entries.into_iter();
+        from_sorted_checked_raw(ord, &mut iter, budget).map(Self::from_raw)
+    }
+
+    /// Builds a validated `WB(3, 2)` PAM tree in `O(n)` time under `K: Ord`.
+    pub fn from_sorted_checked<I>(entries: I) -> Result<Self, PamError>
+    where
+        K: Ord,
+        I: IntoIterator<Item = (K, V)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        Self::from_sorted_checked_by(&StdOrd, entries)
     }
 
     /// Iterative post-order tree reduction in `O(n)` time and `O(log n)` stack

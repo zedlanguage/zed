@@ -3,12 +3,15 @@
 //! All port operations require explicit grants in [`PortCaps`]. Ungranted calls fail
 //! deterministically with [`PortError::PermissionDenied`] (`#permissionDenied`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::port_cap::{ClockReading, PortCaps, PortError, normalize_port_path};
+use crate::port_cap::{
+    grants_contain_canonical, map_os_io, pre_canonicalize_grants, resolve_write_target, strip_crlf,
+};
 
 /// Capability-checked R1 runtime port host interface (`stdio`, `fs`, `clock`).
 pub trait RtPortHost {
@@ -18,6 +21,15 @@ pub trait RtPortHost {
     /// Reads one line from `stdin` (without trailing `\n` or `\r\n`), or `None` at EOF.
     fn stdin_read_line(&mut self) -> Result<Option<String>, PortError>;
 
+    /// Reads one line from `stdin` rejecting inputs larger than `max_bytes` before
+    /// allocating an unbounded host buffer.
+    fn stdin_read_line_bounded(
+        &mut self,
+        _max_bytes: Option<usize>,
+    ) -> Result<Option<String>, PortError> {
+        self.stdin_read_line()
+    }
+
     /// Appends raw bytes to `stdout`.
     fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError>;
 
@@ -26,6 +38,15 @@ pub trait RtPortHost {
 
     /// Reads the entire contents of `path`.
     fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError>;
+
+    /// Reads `path` rejecting files larger than `max_bytes` before allocating a host buffer.
+    fn file_read_bounded(
+        &mut self,
+        path: &str,
+        _max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, PortError> {
+        self.file_read(path)
+    }
 
     /// Writes `bytes` to `path` (creating or replacing it).
     fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError>;
@@ -142,6 +163,13 @@ impl RtPortHost for MemoryPortHost {
     }
 
     fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
+        self.stdin_read_line_bounded(None)
+    }
+
+    fn stdin_read_line_bounded(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<String>, PortError> {
         self.caps.check_stdin()?;
         if self.stdin_pos >= self.stdin.len() {
             return Ok(None);
@@ -151,11 +179,21 @@ impl RtPortHost for MemoryPortHost {
             Some(idx) => (&rest[..=idx], idx + 1),
             None => (rest, rest.len()),
         };
+        if let Some(limit) = max_bytes
+            && line_bytes.len() > limit
+        {
+            return Err(PortError::BudgetExceeded {
+                bytes: line_bytes.len(),
+                limit,
+            });
+        }
+        // Advance cursor before UTF-8 validation (matching `BufRead::read_line`)
+        // so malformed lines do not loop identically forever.
+        self.stdin_pos += advance;
         let text = std::str::from_utf8(line_bytes).map_err(|err| PortError::Io {
             op: "stdin.read_line",
             detail: err.to_string(),
         })?;
-        self.stdin_pos += advance;
         Ok(Some(strip_crlf(text).to_owned()))
     }
 
@@ -172,11 +210,27 @@ impl RtPortHost for MemoryPortHost {
     }
 
     fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
+        self.file_read_bounded(path, None)
+    }
+
+    fn file_read_bounded(
+        &mut self,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, PortError> {
         let norm = self.caps.check_read_path(path)?;
-        self.files
-            .get(&norm)
-            .cloned()
-            .ok_or(PortError::NotFound { path: norm })
+        let Some(data) = self.files.get(&norm) else {
+            return Err(PortError::NotFound { path: norm });
+        };
+        if let Some(limit) = max_bytes
+            && data.len() > limit
+        {
+            return Err(PortError::BudgetExceeded {
+                bytes: data.len(),
+                limit,
+            });
+        }
+        Ok(data.clone())
     }
 
     fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
@@ -201,106 +255,95 @@ impl RtPortHost for MemoryPortHost {
 }
 
 /// Real operating-system port host enforcing [`PortCaps`] over `std::io`, `std::fs`, and clocks.
+///
+/// # Threat Model (`S5-15`)
+/// Path grants are validated by canonicalizing target paths against pre-canonicalized
+/// grant roots before opening files. This defends against lexical traversal (`..`) and
+/// static symlink escapes, but assumes local directories are not raced concurrently by
+/// an adversarial filesystem mutator between canonicalization and `open` (TOCTOU).
 #[derive(Clone, Debug)]
 pub struct StdPortHost {
     caps: PortCaps,
+    canon_read_grants: Vec<PathBuf>,
+    canon_write_grants: Vec<PathBuf>,
     started: Instant,
 }
 
 impl StdPortHost {
-    /// Creates an OS-backed host enforcing `caps`.
+    /// Creates an OS-backed host enforcing `caps` (pre-canonicalizing granted path roots).
     #[must_use]
     pub fn new(caps: PortCaps) -> Self {
+        let canon_read_grants = pre_canonicalize_grants(&caps.read_paths);
+        let canon_write_grants = pre_canonicalize_grants(&caps.write_paths);
         Self {
             caps,
+            canon_read_grants,
+            canon_write_grants,
             started: Instant::now(),
         }
     }
 
     /// Reads one line from any [`BufRead`] stream, stripping trailing `\n` or `\r\n`.
     pub fn read_line_from(reader: &mut impl BufRead) -> Result<Option<String>, PortError> {
+        Self::read_line_from_bounded(reader, None)
+    }
+
+    /// Reads one line from any [`BufRead`] stream bounded to `max_bytes` before allocation.
+    pub fn read_line_from_bounded(
+        reader: &mut impl BufRead,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<String>, PortError> {
         let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
+        let read_res = match max_bytes {
+            Some(limit) => reader
+                .take(limit.saturating_add(1) as u64)
+                .read_line(&mut line),
+            None => reader.read_line(&mut line),
+        };
+        let n = read_res.map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
+        if let Some(limit) = max_bytes
+            && n > limit
+        {
+            return Err(PortError::BudgetExceeded { bytes: n, limit });
+        }
         Ok((n > 0).then(|| strip_crlf(&line).to_owned()))
     }
-}
 
-fn parent_or_dot(p: &Path) -> &Path {
-    p.parent()
-        .filter(|par| !par.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn canonicalize_grant(grant: &str) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(grant) {
-        return Some(canon);
+    /// Writes `bytes` to any [`Write`] sink, mapping OS errors into [`PortError`].
+    pub fn write_all_to(
+        writer: &mut impl Write,
+        op: &'static str,
+        target: &str,
+        bytes: &[u8],
+    ) -> Result<(), PortError> {
+        writer
+            .write_all(bytes)
+            .map_err(|err| map_os_io(op, target, &err))
     }
-    let p = Path::new(grant);
-    let name = p.file_name()?;
-    Some(std::fs::canonicalize(parent_or_dot(p)).ok()?.join(name))
-}
 
-fn grants_contain_canonical(grants: &BTreeSet<String>, resolved: &Path) -> bool {
-    grants
-        .iter()
-        .filter_map(|g| canonicalize_grant(g))
-        .any(|canon_grant| resolved.starts_with(&canon_grant))
-}
-
-fn resolve_write_target(norm: &str, write_grants: &BTreeSet<String>) -> Result<PathBuf, PortError> {
-    let denied = || PortError::PermissionDenied {
-        capability: "fs.write",
-        target: norm.to_owned(),
-    };
-    match std::fs::symlink_metadata(norm) {
-        Ok(meta) => {
-            let canon = std::fs::canonicalize(norm).map_err(|err| {
-                if meta.file_type().is_symlink() {
-                    denied()
-                } else {
-                    map_os_io("fs.write", norm, &err)
-                }
-            })?;
-            if !grants_contain_canonical(write_grants, &canon) {
-                return Err(denied());
-            }
-            Ok(canon)
+    /// Reads all bytes from any [`Read`] source, rejecting streams exceeding `max_bytes`.
+    pub fn read_bounded_from(
+        reader: &mut impl Read,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, PortError> {
+        let mut buf = Vec::new();
+        let read_res = match max_bytes {
+            Some(limit) => reader
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(&mut buf),
+            None => reader.read_to_end(&mut buf),
+        };
+        read_res.map_err(|err| map_os_io("fs.read", path, &err))?;
+        if let Some(limit) = max_bytes
+            && buf.len() > limit
+        {
+            return Err(PortError::BudgetExceeded {
+                bytes: buf.len(),
+                limit,
+            });
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let path = Path::new(norm);
-            let name = path.file_name().ok_or_else(denied)?;
-            let canon_parent = std::fs::canonicalize(parent_or_dot(path))
-                .map_err(|e| map_os_io("fs.write", norm, &e))?;
-            let candidate = canon_parent.join(name);
-            if !grants_contain_canonical(write_grants, &candidate) {
-                return Err(denied());
-            }
-            Ok(candidate)
-        }
-        Err(err) => Err(map_os_io("fs.write", norm, &err)),
-    }
-}
-
-fn strip_crlf(s: &str) -> &str {
-    s.strip_suffix('\n')
-        .map_or(s, |t| t.strip_suffix('\r').unwrap_or(t))
-}
-
-fn map_os_io(op: &'static str, path: &str, err: &std::io::Error) -> PortError {
-    match err.kind() {
-        std::io::ErrorKind::NotFound => PortError::NotFound {
-            path: path.to_owned(),
-        },
-        std::io::ErrorKind::PermissionDenied => PortError::PermissionDenied {
-            capability: op,
-            target: path.to_owned(),
-        },
-        _ => PortError::Io {
-            op,
-            detail: err.to_string(),
-        },
+        Ok(buf)
     }
 }
 
@@ -310,40 +353,62 @@ impl RtPortHost for StdPortHost {
     }
 
     fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
+        self.stdin_read_line_bounded(None)
+    }
+
+    fn stdin_read_line_bounded(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<String>, PortError> {
         self.caps.check_stdin()?;
-        Self::read_line_from(&mut std::io::stdin().lock())
+        Self::read_line_from_bounded(&mut std::io::stdin().lock(), max_bytes)
     }
 
     fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
         self.caps.check_stdout()?;
-        std::io::stdout()
-            .write_all(bytes)
-            .map_err(|err| map_os_io("stdout.write", "stdout", &err))
+        Self::write_all_to(&mut std::io::stdout(), "stdout.write", "stdout", bytes)
     }
 
     fn stderr_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
         self.caps.check_stderr()?;
-        std::io::stderr()
-            .write_all(bytes)
-            .map_err(|err| map_os_io("stderr.write", "stderr", &err))
+        Self::write_all_to(&mut std::io::stderr(), "stderr.write", "stderr", bytes)
     }
 
     fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
+        self.file_read_bounded(path, None)
+    }
+
+    fn file_read_bounded(
+        &mut self,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, PortError> {
         let norm = self.caps.check_read_path(path)?;
         let canon =
             std::fs::canonicalize(&norm).map_err(|err| map_os_io("fs.read", &norm, &err))?;
-        if !grants_contain_canonical(&self.caps.read_paths, &canon) {
+        if !grants_contain_canonical(&self.canon_read_grants, &self.caps.read_paths, &canon) {
             return Err(PortError::PermissionDenied {
                 capability: "fs.read",
                 target: norm,
             });
         }
-        std::fs::read(&canon).map_err(|err| map_os_io("fs.read", &norm, &err))
+        let mut file =
+            std::fs::File::open(&canon).map_err(|err| map_os_io("fs.read", &norm, &err))?;
+        if let Some(limit) = max_bytes
+            && let Ok(meta) = file.metadata()
+            && meta.len() > limit as u64
+        {
+            return Err(PortError::BudgetExceeded {
+                bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                limit,
+            });
+        }
+        Self::read_bounded_from(&mut file, &norm, max_bytes)
     }
 
     fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
         let norm = self.caps.check_write_path(path)?;
-        let target = resolve_write_target(&norm, &self.caps.write_paths)?;
+        let target = resolve_write_target(&norm, &self.canon_write_grants, &self.caps.write_paths)?;
         std::fs::write(&target, bytes).map_err(|err| map_os_io("fs.write", &norm, &err))
     }
 

@@ -5,7 +5,7 @@ use std::alloc::{alloc, dealloc};
 use std::ptr::NonNull;
 
 pub use crate::heap_raw::RtError;
-use crate::heap_raw::{len_to_u32, object_layout};
+use crate::heap_raw::object_layout;
 use crate::word::Word;
 
 /// Discriminant identifying the payload layout following an [`RcHeader`].
@@ -168,8 +168,25 @@ impl RtHeap {
         Word::from_addr(ptr.as_ptr().expose_provenance())
     }
 
-    /// Reads the [`RcHeader`] of a live heap object.
-    pub fn header(&self, word: Word) -> Result<&RcHeader, RtError> {
+    /// Returns remaining byte headroom under `max_live_bytes`, or `None` when unbounded.
+    #[must_use]
+    pub fn remaining_budget(&self) -> Option<usize> {
+        self.max_live_bytes.map(|limit| {
+            usize::try_from(limit.saturating_sub(self.stats.live_bytes)).unwrap_or(usize::MAX)
+        })
+    }
+
+    /// Checks whether a host-side temporary allocation of `bytes` fits within `max_live_bytes`.
+    pub fn check_budget(&self, bytes: usize) -> Result<(), RtError> {
+        if let Some(rem) = self.remaining_budget()
+            && bytes > rem
+        {
+            return Err(RtError::OutOfMemory { bytes });
+        }
+        Ok(())
+    }
+
+    fn live_ptr_and_header(&self, word: Word) -> Result<(NonNull<RcHeader>, &RcHeader), RtError> {
         let ptr = Self::ptr_of(word)?;
         #[expect(
             unsafe_code,
@@ -178,12 +195,15 @@ impl RtHeap {
         // SAFETY: `ptr` was produced by `RtHeap::alloc_raw` and remains live while
         // the caller holds a valid `Word` reference against `&self`.
         let hdr = unsafe { ptr.as_ref() };
-        if hdr.refcount == 0 {
-            return Err(RtError::RefCount {
-                reason: "header accessed after refcount reached zero",
-            });
-        }
-        Ok(hdr)
+        check_rc_live(hdr.refcount, "header accessed after refcount reached zero")?;
+        Ok((ptr, hdr))
+    }
+
+    /// Reads the [`RcHeader`] of a live heap object.
+    ///
+    /// Compatibility wrapper pending downstream FFI migration to [`Self::header_raw`].
+    pub fn header(&self, word: Word) -> Result<&RcHeader, RtError> {
+        Ok(self.live_ptr_and_header(word)?.1)
     }
 
     /// Returns `true` iff `word` is a heap object whose exact reference count is 1.
@@ -227,11 +247,7 @@ impl RtHeap {
         )]
         // SAFETY: `&mut self` grants exclusive access to heap metadata for this context.
         let hdr = unsafe { ptr.as_mut() };
-        if hdr.refcount == 0 {
-            return Err(RtError::RefCount {
-                reason: "incremented object with zero refcount",
-            });
-        }
+        check_rc_live(hdr.refcount, "incremented object with zero refcount")?;
         hdr.refcount = hdr.refcount.checked_add(1).ok_or(RtError::RefCount {
             reason: "reference count overflowed u64::MAX",
         })?;
@@ -346,22 +362,24 @@ impl RtHeap {
         idx: usize,
         new_val: Word,
     ) -> Result<Word, RtError> {
-        let ptr = Self::ptr_of(old)?;
-        let (len, unique) = {
-            let hdr = self.header(old)?;
+        let (ptr, len_u32) = {
+            let (ptr, hdr) = self.live_ptr_and_header(old)?;
             if hdr.tag != expected {
                 return Err(RtError::TagMismatch {
                     expected,
                     actual: hdr.tag,
                 });
             }
-            (hdr.len as usize, hdr.refcount == 1)
+            (ptr, hdr.len)
         };
+        let len = len_u32 as usize;
         if idx >= len {
             return Err(RtError::OutOfBounds { index: idx, len });
         }
-        if unique {
-            self.inc_rc(new_val)?;
+        // Increment `new_val` BEFORE inspecting uniqueness so self-set (`new_val == old`)
+        // sees `refcount == 2` and clones instead of building an uncollectable RC cycle.
+        self.inc_rc(new_val)?;
+        if self.is_unique(old) {
             let prev = {
                 let slice = self.words_slice_mut_raw(ptr, len);
                 let prev = slice[idx];
@@ -372,11 +390,7 @@ impl RtHeap {
             self.release_live(prev);
             return Ok(old);
         }
-        if !new_val.is_scalar() {
-            self.header(new_val)?;
-        }
-        let len_u32 = len_to_u32(len)?;
-        let fresh = self.alloc_raw(RcHeader {
+        let fresh = match self.alloc_raw(RcHeader {
             refcount: 1,
             tag: expected,
             aux: 0,
@@ -384,8 +398,13 @@ impl RtHeap {
             len: len_u32,
             cap: len_u32,
             reserved: 0,
-        })?;
-        self.retain_live(new_val);
+        }) {
+            Ok(f) => f,
+            Err(err) => {
+                self.release_live(new_val);
+                return Err(err);
+            }
+        };
         for i in 0..len {
             let item = if i == idx {
                 new_val
@@ -417,11 +436,11 @@ impl RtHeap {
             // SAFETY: `ptr` was extracted from a live heap `Word` owned by `&mut self`.
             let (tag, cap, should_free) = unsafe {
                 let hdr = ptr.as_mut();
-                if hdr.refcount == 0 {
+                if let Err(err) =
+                    check_rc_live(hdr.refcount, "double free detected (refcount already zero)")
+                {
                     self.drop_work.clear();
-                    return Err(RtError::RefCount {
-                        reason: "double free detected (refcount already zero)",
-                    });
+                    return Err(err);
                 }
                 if hdr.refcount > 1 {
                     hdr.refcount -= 1;
@@ -457,4 +476,12 @@ impl RtHeap {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn check_rc_live(refcount: u64, reason: &'static str) -> Result<(), RtError> {
+    if refcount == 0 {
+        return Err(RtError::RefCount { reason });
+    }
+    Ok(())
 }

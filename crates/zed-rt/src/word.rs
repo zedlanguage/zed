@@ -64,6 +64,9 @@ pub mod builtin_atom {
 /// Immediate scalars (`Unit`, `Bool`, `Int`, `F64`, bare `Atom`) live inline with
 /// zero heap allocation. Heap-allocated objects (`BigInt`, `Rope`, `Tuple`, `Array`,
 /// `AtomPayload`, `Closure`) store an exposed pointer to their [`crate::RcHeader`].
+///
+/// Public `tag`/`payload` fields remain temporarily accessible for downstream FFI shims;
+/// prefer [`Word::tag`], [`Word::payload`], and [`Word::from_raw_parts`] in new code.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Word {
@@ -127,6 +130,32 @@ impl Word {
             tag: tag::ATOM,
             payload: id as u64,
         }
+    }
+
+    /// Reconstructs a [`Word`] from raw C-ABI `(tag, payload)` register halves.
+    ///
+    /// # Safety
+    /// If `tag == tag::HEAP_PTR`, `payload` must be an exposed pointer address to a live
+    /// [`crate::RcHeader`] owned by the calling [`crate::RtHeap`].
+    #[expect(
+        unsafe_code,
+        reason = "unsafe-contract FFI Word constructor from raw register halves"
+    )]
+    #[must_use]
+    pub const unsafe fn from_raw_parts(tag: u64, payload: u64) -> Self {
+        Self { tag, payload }
+    }
+
+    /// Returns the raw discriminant tag of this word.
+    #[must_use]
+    pub const fn tag(self) -> u64 {
+        self.tag
+    }
+
+    /// Returns the raw payload bits of this word.
+    #[must_use]
+    pub const fn payload(self) -> u64 {
+        self.payload
     }
 
     /// Constructs a heap-pointer word from an exposed non-zero header address.
@@ -266,12 +295,12 @@ impl Word {
         }
     }
 
-    /// Checked inline `i64` truncating division, returning `#divByZero`/`#intOverflow`/`#typeMismatch`.
+    /// Checked inline `i64` Euclidean division (`div`), returning `#divByZero`/`#intOverflow`/`#typeMismatch`.
     #[must_use]
     pub const fn div_i64(self, rhs: Self) -> Self {
         match (self.as_int(), rhs.as_int()) {
             (Some(_), Some(0)) => Self::atom(builtin_atom::DIV_BY_ZERO),
-            (Some(a), Some(b)) => match a.checked_div(b) {
+            (Some(a), Some(b)) => match a.checked_div_euclid(b) {
                 Some(q) => Self::int(q),
                 None => Self::atom(builtin_atom::INT_OVERFLOW),
             },

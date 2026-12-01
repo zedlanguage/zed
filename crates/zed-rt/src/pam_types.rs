@@ -182,6 +182,9 @@ pub enum PamError {
     /// Comparator failed while ordering runtime [`Word`] keys.
     #[error("PAM key comparison failed: {0}")]
     KeyCompare(#[from] RtError),
+    /// Input supplied to `from_sorted_checked` was not strictly ascending.
+    #[error("PAM sorted constructor received unsorted or duplicate adjacent keys")]
+    UnsortedInput,
 }
 
 /// Deterministic total key ordering strategy for PAM operations.
@@ -284,20 +287,25 @@ impl PamBudget {
     }
 
     #[inline]
-    pub(crate) fn check_and_record_alloc(&mut self, bytes: usize) -> Result<(), PamError> {
+    pub(crate) fn check_alloc(&self, bytes: usize) -> Result<(), PamError> {
         let b_u64 = bytes as u64;
         if let Some(limit) = self.max_live_bytes
             && self.stats.live_bytes.saturating_add(b_u64) > limit
         {
             return Err(PamError::OutOfMemory { bytes });
         }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn record_alloc(&mut self, bytes: usize) {
+        let b_u64 = bytes as u64;
         self.stats.live_nodes = self.stats.live_nodes.saturating_add(1);
         self.stats.live_bytes = self.stats.live_bytes.saturating_add(b_u64);
         self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
         if self.stats.live_bytes > self.stats.peak_live_bytes {
             self.stats.peak_live_bytes = self.stats.live_bytes;
         }
-        Ok(())
     }
 
     #[inline]

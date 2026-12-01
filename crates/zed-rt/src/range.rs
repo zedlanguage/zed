@@ -49,7 +49,7 @@ impl Iterator for RangeIter {
     }
 }
 
-fn exact_finite_len(body: RangeBody) -> Option<u128> {
+pub(crate) fn exact_finite_len(body: RangeBody) -> Option<u128> {
     if (body.flags & RANGE_FLAG_OPEN) != 0 {
         return None;
     }

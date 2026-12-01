@@ -373,7 +373,9 @@ fn rope_coalesce_boundary_511_512_513_dag_overflow_and_rotation_split_oom() {
     let chunk_b = "B".repeat(600);
     let chunk_c = "C".repeat(600);
     let chunk_d = "D".repeat(600);
-    for extra in [0u64, 88, 176, 264, 352] {
+    let (mut rot_oom, mut rot_ok, mut tail_oom, mut tail_ok, mut spl_oom, mut spl_ok) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for extra in [0u64, 88, 176, 264, 352, 704] {
         // LR double rotation & RL double rotation under tight budgets.
         for is_rl in [false, true] {
             let mut h = RtHeap::new();
@@ -408,10 +410,15 @@ fn rope_coalesce_boundary_511_512_513_dag_overflow_and_rotation_split_oom() {
             } else {
                 cap_h.rope_concat(a, mid)
             };
-            if let Ok(w) = res {
-                cap_h.dec_rc(w).unwrap();
-            } else {
-                assert!(matches!(res, Err(RtError::OutOfMemory { .. })));
+            match res {
+                Ok(w) => {
+                    rot_ok += 1;
+                    cap_h.dec_rc(w).unwrap();
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    rot_oom += 1;
+                }
             }
             for w in [mid, bc, d, c, b, a] {
                 cap_h.dec_rc(w).unwrap();
@@ -447,8 +454,14 @@ fn rope_coalesce_boundary_511_512_513_dag_overflow_and_rotation_split_oom() {
             cap_t.rope_concat(tall, tall_tail),
         ] {
             match res {
-                Ok(w) => cap_t.dec_rc(w).unwrap(),
-                Err(err) => assert!(matches!(err, RtError::OutOfMemory { .. })),
+                Ok(w) => {
+                    tail_ok += 1;
+                    cap_t.dec_rc(w).unwrap();
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    tail_oom += 1;
+                }
             }
         }
         for w in [tall_tail, tiny, tall] {
@@ -469,13 +482,18 @@ fn rope_coalesce_boundary_511_512_513_dag_overflow_and_rotation_split_oom() {
         for split_pos in [300, total_len - 300] {
             match cap_s.rope_split_byte(tall, split_pos) {
                 Ok((l, r)) => {
+                    spl_ok += 1;
                     cap_s.dec_rc(l).unwrap();
                     cap_s.dec_rc(r).unwrap();
                 }
-                Err(err) => assert!(matches!(err, RtError::OutOfMemory { .. })),
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    spl_oom += 1;
+                }
             }
         }
         cap_s.dec_rc(tall).unwrap();
         assert_eq!(cap_s.live_objects(), 0);
     }
+    assert!(rot_oom > 0 && rot_ok > 0 && tail_oom > 0 && tail_ok > 0 && spl_oom > 0 && spl_ok > 0);
 }

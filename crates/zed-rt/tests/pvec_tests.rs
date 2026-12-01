@@ -262,11 +262,23 @@ fn pvec_errors_and_oom_cleanup_zero_leaks() {
 
     // Fine-grained OOM sweep across exact allocation boundaries (step 48 B) covering
     // alloc_pvec, shared/unique push, trie growth, shared/unique set, and shared/unique pop.
+    let (mut bulk_oom, mut bulk_ok) = (0usize, 0usize);
+    let (mut push_oom, mut push_ok) = (0usize, 0usize);
+    let (mut set_oom, mut set_ok) = (0usize, 0usize);
+    let (mut pop_oom, mut pop_ok) = (0usize, 0usize);
+    let (mut slice_oom, mut slice_ok) = (0usize, 0usize);
     for limit in (0..=8_000u64).step_by(48) {
         let mut h = RtHeap::with_memory_limit(limit);
         let bulk_items: Vec<Word> = (0..40).map(Word::int).collect();
-        if let Ok(b) = h.alloc_pvec(&bulk_items) {
-            h.dec_rc(b).unwrap();
+        match h.alloc_pvec(&bulk_items) {
+            Ok(b) => {
+                bulk_ok += 1;
+                h.dec_rc(b).unwrap();
+            }
+            Err(err) => {
+                assert!(matches!(err, RtError::OutOfMemory { .. }));
+                bulk_oom += 1;
+            }
         }
         let Ok(mut v) = h.alloc_pvec_empty() else {
             assert_eq!(h.live_objects(), 0);
@@ -283,11 +295,13 @@ fn pvec_errors_and_oom_cleanup_zero_leaks() {
             };
             match h.pvec_push(v, s) {
                 Ok(next) => {
+                    push_ok += 1;
                     h.dec_rc(s).unwrap();
                     v = next;
                 }
                 Err(err) => {
                     assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    push_oom += 1;
                     h.dec_rc(s).unwrap();
                     break;
                 }
@@ -296,18 +310,46 @@ fn pvec_errors_and_oom_cleanup_zero_leaks() {
         if h.pvec_len(v).unwrap() > 35 {
             h.inc_rc(v).unwrap();
             snapshots.push(v);
-            if let Ok(v2) = h.pvec_set(v, 5, Word::int(77)) {
-                v = v2;
+            match h.pvec_set(v, 5, Word::int(77)) {
+                Ok(v2) => {
+                    set_ok += 1;
+                    v = v2;
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    set_oom += 1;
+                }
             }
-            if let Ok(v3) = h.pvec_set(v, h.pvec_len(v).unwrap() - 1, Word::int(88)) {
-                v = v3;
+            match h.pvec_set(v, h.pvec_len(v).unwrap() - 1, Word::int(88)) {
+                Ok(v3) => {
+                    set_ok += 1;
+                    v = v3;
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    set_oom += 1;
+                }
             }
-            if let Ok((v4, popped)) = h.pvec_pop(v) {
-                h.dec_rc(popped).unwrap();
-                v = v4;
+            match h.pvec_pop(v) {
+                Ok((v4, popped)) => {
+                    pop_ok += 1;
+                    h.dec_rc(popped).unwrap();
+                    v = v4;
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    pop_oom += 1;
+                }
             }
-            if let Ok(sl) = h.pvec_slice(v, 0, 20) {
-                h.dec_rc(sl).unwrap();
+            match h.pvec_slice(v, 0, 20) {
+                Ok(sl) => {
+                    slice_ok += 1;
+                    h.dec_rc(sl).unwrap();
+                }
+                Err(err) => {
+                    assert!(matches!(err, RtError::OutOfMemory { .. }));
+                    slice_oom += 1;
+                }
             }
         }
         h.dec_rc(v).unwrap();
@@ -320,4 +362,9 @@ fn pvec_errors_and_oom_cleanup_zero_leaks() {
             "leaked objects under OOM limit {limit}"
         );
     }
+    assert!(bulk_oom > 0 && bulk_ok > 0);
+    assert!(push_oom > 0 && push_ok > 0);
+    assert!(set_oom > 0 && set_ok > 0);
+    assert!(pop_oom > 0 && pop_ok > 0);
+    assert!(slice_oom > 0 && slice_ok > 0);
 }

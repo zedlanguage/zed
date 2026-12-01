@@ -303,6 +303,12 @@ pub unsafe extern "C" fn zed_rt_record_new(
     }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
+    let tmp_bytes = fields
+        .len()
+        .saturating_mul(std::mem::size_of::<(u32, Word)>());
+    if let Err(ref err) = c.heap.check_budget(tmp_bytes) {
+        return error_atom(err);
+    }
     let pairs: Vec<(u32, Word)> = fields.iter().map(|f| (f.key, f.value)).collect();
     match c.heap.alloc_record(&pairs) {
         Ok(w) => w,

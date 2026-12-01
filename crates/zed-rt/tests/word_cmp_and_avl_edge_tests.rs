@@ -88,10 +88,23 @@ fn word_cmp_complete_branch_matrix() {
     assert_eq!(heap.cmp_words(ps1, ps3).unwrap(), Ordering::Less);
     assert_eq!(heap.cmp_words(ps3, ps1).unwrap(), Ordering::Greater);
 
-    // Closure differing fn_ptr / arity / captures.
+    // Closures are rejected deterministically by `cmp_words` (S5-14).
     let cl_a = heap.alloc_closure(0x100, 1, &[]).unwrap();
     let cl_b = heap.alloc_closure(0x200, 1, &[]).unwrap();
-    assert_eq!(heap.cmp_words(cl_a, cl_b).unwrap(), Ordering::Less);
+    assert!(matches!(
+        heap.cmp_words(cl_a, cl_b),
+        Err(RtError::TagMismatch {
+            actual: ObjTag::Closure,
+            ..
+        })
+    ));
+    assert!(matches!(
+        heap.cmp_words(cl_a, cl_a),
+        Err(RtError::TagMismatch {
+            actual: ObjTag::Closure,
+            ..
+        })
+    ));
 
     for w in [
         b_pos1, b_pos2, b_pos3, b_neg1, b_neg2, ap_hi, tup_a, tup_b, tup_c, tup_short, c1, c2, rc1,
@@ -191,19 +204,35 @@ fn avl_shared_rotations_join2_and_non_int_keys_and_oom() {
     }
     assert_eq!(heap.live_objects(), 0);
 
-    // Fine-grained OOM sweep on alloc_pmap, alloc_pset, shared rotations, split/join2.
+    // Fine-grained OOM sweep on alloc_pmap and alloc_pset (must observe BOTH OOM and Ok).
+    let (mut m_oom, mut m_ok, mut s_oom, mut s_ok) = (0usize, 0usize, 0usize, 0usize);
     for limit in (0..=4_500u64).step_by(56) {
         let mut h = RtHeap::with_memory_limit(limit);
         let pairs = [(Word::int(1), Word::int(10)), (Word::int(2), Word::int(20))];
-        if let Ok(m) = h.alloc_pmap(&pairs) {
-            h.dec_rc(m).unwrap();
+        match h.alloc_pmap(&pairs) {
+            Ok(m) => {
+                m_ok += 1;
+                h.dec_rc(m).unwrap();
+            }
+            Err(err) => {
+                assert!(matches!(err, RtError::OutOfMemory { .. }));
+                m_oom += 1;
+            }
         }
         let items = [Word::int(1), Word::int(2), Word::int(3)];
-        if let Ok(s) = h.alloc_pset(&items) {
-            h.dec_rc(s).unwrap();
+        match h.alloc_pset(&items) {
+            Ok(s) => {
+                s_ok += 1;
+                h.dec_rc(s).unwrap();
+            }
+            Err(err) => {
+                assert!(matches!(err, RtError::OutOfMemory { .. }));
+                s_oom += 1;
+            }
         }
         assert_eq!(h.live_objects(), 0, "leaked at limit {limit}");
     }
+    assert!(m_oom > 0 && m_ok > 0 && s_oom > 0 && s_ok > 0);
 }
 
 #[test]

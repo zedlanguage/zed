@@ -6,7 +6,9 @@ use std::marker::PhantomData;
 
 use crate::pam::PamTree;
 use crate::pam_monoid::{AugMonoid, combine_node_summary};
-use crate::pam_node::{NodePtr, OptNode, node_ref, node_size, node_summary_ref};
+use crate::pam_node::{
+    NodePtr, OptNode, node_key_ref, node_rc, node_ref, node_size, node_summary_ref, node_val_ref,
+};
 use crate::pam_types::{MAX_WB_DEPTH, PamOrder, is_wb_balanced};
 
 /// Zero-allocation iterative in-order iterator over a [`PamTree`].
@@ -46,9 +48,9 @@ impl<'a, K, V, M: AugMonoid<K, V>> Iterator for PamIter<'a, K, V, M> {
         }
         self.sp -= 1;
         let ptr: NodePtr<K, V, M> = self.stack[self.sp]?;
-        let n = node_ref(ptr);
-        self.push_left_spine(n.right);
-        Some((&n.key, &n.val))
+        let right = node_ref(ptr).right;
+        self.push_left_spine(right);
+        Some((node_key_ref(ptr), node_val_ref(ptr)))
     }
 }
 
@@ -77,7 +79,11 @@ where
             &n.val,
             node_summary_ref(n.right),
         );
-        if n.rc == 0 || n.size != 1 + ls + rs || !is_wb_balanced(ls, rs) || n.summary != expected {
+        if node_rc(ptr) == 0
+            || n.size != 1 + ls + rs
+            || !is_wb_balanced(ls, rs)
+            || n.summary != expected
+        {
             return Err("PAM node structural or monoid invariant violated");
         }
         if let Some(r) = n.right {

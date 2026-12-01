@@ -103,17 +103,33 @@ fn bytes_zero_copy_slice_reuse_concat_and_oom() {
     }
     assert_eq!(heap.live_objects(), 0);
 
-    // OOM check on Bytes allocation & concat.
-    for limit in [0u64, 32, 64, 96, 128] {
+    // OOM check on Bytes allocation & concat (must observe BOTH OOM and Ok).
+    let (mut a_oom, mut a_ok, mut b_oom, mut b_ok) = (0usize, 0usize, 0usize, 0usize);
+    for limit in [0u64, 32, 64, 96, 128, 160, 256] {
         let mut h = RtHeap::with_memory_limit(limit);
-        if let Ok(a) = h.alloc_bytes(b"abcdefgh") {
-            if let Ok(b) = h.bytes_concat(a, a) {
-                h.dec_rc(b).unwrap();
+        match h.alloc_bytes(b"abcdefgh") {
+            Ok(a) => {
+                a_ok += 1;
+                match h.bytes_concat(a, a) {
+                    Ok(b) => {
+                        b_ok += 1;
+                        h.dec_rc(b).unwrap();
+                    }
+                    Err(err) => {
+                        assert!(matches!(err, RtError::OutOfMemory { .. }));
+                        b_oom += 1;
+                    }
+                }
+                h.dec_rc(a).unwrap();
             }
-            h.dec_rc(a).unwrap();
+            Err(err) => {
+                assert!(matches!(err, RtError::OutOfMemory { .. }));
+                a_oom += 1;
+            }
         }
         assert_eq!(h.live_objects(), 0);
     }
+    assert!(a_oom > 0 && a_ok > 0 && b_oom > 0 && b_ok > 0);
 }
 
 #[test]

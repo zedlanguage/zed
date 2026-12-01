@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 
 use crate::pam_join::{join_owned, join2_owned};
 use crate::pam_monoid::{AugMonoid, CanonicalF64Sum};
-use crate::pam_node::{OptNode, alloc_node, node_ref, node_summary_ref, release_opt};
+use crate::pam_node::{
+    NodePtr, OptNode, alloc_node, node_ref, node_summary_ref, release_opt, retain_live_ptr,
+};
 use crate::pam_types::{PamBudget, PamError, PamOrder};
 
 pub(crate) fn drain_nodes<K, V, M: AugMonoid<K, V>>(
@@ -15,6 +17,31 @@ pub(crate) fn drain_nodes<K, V, M: AugMonoid<K, V>>(
     for node in nodes {
         release_opt(node, budget);
     }
+}
+
+/// Iterative `O(n)` bottom-up exact-balanced `WB(3, 2)` tree builder that
+/// verifies strictly ascending adjacent key order under `ord`.
+pub(crate) fn from_sorted_checked_raw<K, V, M, O>(
+    ord: &O,
+    iter: &mut dyn ExactSizeIterator<Item = (K, V)>,
+    budget: &mut Option<&mut PamBudget>,
+) -> Result<OptNode<K, V, M>, PamError>
+where
+    M: AugMonoid<K, V>,
+    O: PamOrder<K>,
+{
+    let root = from_sorted_raw(iter, budget)?;
+    let mut prev: Option<&K> = None;
+    for (k, _) in crate::pam_iter::PamIter::new(root) {
+        if let Some(p) = prev
+            && ord.cmp_keys(p, k)? != Ordering::Less
+        {
+            release_opt(root, budget);
+            return Err(PamError::UnsortedInput);
+        }
+        prev = Some(k);
+    }
+    Ok(root)
 }
 
 /// Iterative `O(n)` bottom-up exact-balanced `WB(3, 2)` tree builder.
@@ -203,7 +230,8 @@ where
     Ok(built.pop().flatten())
 }
 
-/// Iterative join-based `O(n)` filter with `O(log n)` stack space.
+/// Iterative join-based `O(n)` filter with `O(log n)` stack space and
+/// zero-allocation structural sharing for unchanged subtrees.
 pub(crate) fn filter_raw<K, V, M>(
     root: OptNode<K, V, M>,
     pred: &mut dyn FnMut(&K, &V) -> bool,
@@ -216,27 +244,24 @@ where
 {
     enum FilterTask<K, V, M: AugMonoid<K, V>> {
         Visit(OptNode<K, V, M>),
-        Keep { key: K, val: V },
+        Keep(NodePtr<K, V, M>),
         Drop,
     }
     let Some(first) = root else {
         return Ok(None);
     };
     let mut tasks = vec![FilterTask::Visit(Some(first))];
-    let mut built: Vec<OptNode<K, V, M>> = Vec::new();
+    let mut built: Vec<(OptNode<K, V, M>, bool)> = Vec::new();
     while let Some(task) = tasks.pop() {
         let step = match task {
             FilterTask::Visit(None) => {
-                built.push(None);
+                built.push((None, true));
                 Ok(())
             }
             FilterTask::Visit(Some(ptr)) => {
                 let n = node_ref(ptr);
                 if pred(&n.key, &n.val) {
-                    tasks.push(FilterTask::Keep {
-                        key: n.key.clone(),
-                        val: n.val.clone(),
-                    });
+                    tasks.push(FilterTask::Keep(ptr));
                 } else {
                     tasks.push(FilterTask::Drop);
                 }
@@ -244,23 +269,34 @@ where
                 tasks.push(FilterTask::Visit(n.left));
                 Ok(())
             }
-            FilterTask::Keep { key, val } => {
-                let right = built.pop().flatten();
-                let left = built.pop().flatten();
-                join_owned(left, key, val, right, budget).map(|p| built.push(Some(p)))
+            FilterTask::Keep(orig) => {
+                let (right, r_same) = built.pop().unwrap_or((None, true));
+                let (left, l_same) = built.pop().unwrap_or((None, true));
+                if l_same && r_same {
+                    release_opt(left, budget);
+                    release_opt(right, budget);
+                    built.push((Some(retain_live_ptr(orig)), true));
+                    Ok(())
+                } else {
+                    let n = node_ref(orig);
+                    join_owned(left, n.key.clone(), n.val.clone(), right, budget)
+                        .map(|p| built.push((Some(p), false)))
+                }
             }
             FilterTask::Drop => {
-                let right = built.pop().flatten();
-                let left = built.pop().flatten();
-                join2_owned(left, right, budget).map(|opt| built.push(opt))
+                let (right, _) = built.pop().unwrap_or((None, false));
+                let (left, _) = built.pop().unwrap_or((None, false));
+                join2_owned(left, right, budget).map(|opt| built.push((opt, false)))
             }
         };
         if let Err(err) = step {
-            drain_nodes(built, budget);
+            for (node, _) in built {
+                release_opt(node, budget);
+            }
             return Err(err);
         }
     }
-    Ok(built.pop().flatten())
+    Ok(built.pop().and_then(|(node, _)| node))
 }
 
 /// Exact `design/03-03 §3.4` right-to-left binary-decomposition range sum over `[lo, hi]`.

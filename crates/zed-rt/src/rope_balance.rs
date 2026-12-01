@@ -30,6 +30,12 @@ use crate::word::Word;
 /// amortized instead of `O(log N)` per append.
 pub(crate) const LEAF_COALESCE_BYTES: usize = 512;
 
+/// Maximum byte length of any newly allocated `RopeLeaf` chunk (`2 * LEAF_COALESCE_BYTES`).
+///
+/// Larger strings are chunked on UTF-8 boundaries into a balanced AVL rope so
+/// `rope_char_at` and `rope_split_byte` remain `O(log N)` worst-case.
+pub(crate) const MAX_ROPE_LEAF_BYTES: usize = 1024;
+
 /// Maximum stack-resident spine depth for iterative AVL joins (`height <= 96`
 /// holds for ropes well beyond `2^64` bytes because `F_98 > 2^64`).
 pub(crate) const MAX_ROPE_DEPTH: usize = 96;

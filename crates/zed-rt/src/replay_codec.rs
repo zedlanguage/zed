@@ -10,6 +10,14 @@ const TAG_CLOCK_NOW: u8 = 3;
 const TAG_STDOUT_WRITE: u8 = 4;
 const TAG_STDERR_WRITE: u8 = 5;
 const TAG_FILE_WRITE: u8 = 6;
+const TAG_PORT_ERROR: u8 = 7;
+
+/// Recorded non-capability inner-host error kind discriminant.
+pub const PORT_ERR_IO: u8 = 1;
+/// Recorded OS-level permission error discriminant.
+pub const PORT_ERR_PERMISSION_DENIED: u8 = 2;
+/// Recorded missing-path error discriminant.
+pub const PORT_ERR_NOT_FOUND: u8 = 3;
 
 /// One recorded R1 port interaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +52,17 @@ pub enum ReplayEvent {
         path: String,
         /// Written payload bytes.
         bytes: Vec<u8>,
+    },
+    /// Non-capability inner-host port failure recorded for faithful replay.
+    PortError {
+        /// Operation tag (`stdin.read_line`, `stdout.write`, `stderr.write`, `fs.read`, `fs.write`, `clock.now`).
+        op: String,
+        /// Normalized path or empty string for stream/clock ops.
+        target: String,
+        /// Error kind (`PORT_ERR_IO`, `PORT_ERR_PERMISSION_DENIED`, `PORT_ERR_NOT_FOUND`).
+        kind: u8,
+        /// Diagnostic error detail string.
+        detail: String,
     },
 }
 
@@ -119,7 +138,7 @@ impl ReplayLog {
                 offset: dec.pos,
                 detail: "declared event count exceeds remaining input",
             })?;
-        let mut events = Vec::with_capacity(count);
+        let mut events = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
             events.push(decode_event(&mut dec)?);
         }
@@ -178,6 +197,18 @@ fn encode_event(out: &mut Vec<u8>, ev: &ReplayEvent) {
             out.push(TAG_FILE_WRITE);
             push_bytes(out, path.as_bytes());
             push_bytes(out, bytes);
+        }
+        ReplayEvent::PortError {
+            op,
+            target,
+            kind,
+            detail,
+        } => {
+            out.push(TAG_PORT_ERROR);
+            push_bytes(out, op.as_bytes());
+            push_bytes(out, target.as_bytes());
+            out.push(*kind);
+            push_bytes(out, detail.as_bytes());
         }
     }
 }
@@ -295,9 +326,69 @@ fn decode_event(dec: &mut Decoder<'_>) -> Result<ReplayEvent, PortError> {
             let bytes = dec.read_vec("truncated file_write bytes")?;
             Ok(ReplayEvent::FileWrite { path, bytes })
         }
+        TAG_PORT_ERROR => {
+            let op = dec.read_string("truncated port_error op")?;
+            let target = dec.read_string("truncated port_error target")?;
+            let kind = dec.read_u8("missing port_error kind")?;
+            let detail = dec.read_string("truncated port_error detail")?;
+            Ok(ReplayEvent::PortError {
+                op,
+                target,
+                kind,
+                detail,
+            })
+        }
         _ => Err(PortError::CorruptReplayLog {
             offset: tag_pos,
             detail: "unknown replay event tag",
         }),
+    }
+}
+
+pub(crate) fn encode_port_error_event(
+    op: &'static str,
+    target: &str,
+    err: &PortError,
+) -> ReplayEvent {
+    let (kind, detail) = match err {
+        PortError::PermissionDenied { target: t, .. } => (PORT_ERR_PERMISSION_DENIED, t.clone()),
+        PortError::NotFound { path } => (PORT_ERR_NOT_FOUND, path.clone()),
+        PortError::Io { detail, .. } => (PORT_ERR_IO, detail.clone()),
+        other => (PORT_ERR_IO, other.to_string()),
+    };
+    ReplayEvent::PortError {
+        op: op.to_owned(),
+        target: target.to_owned(),
+        kind,
+        detail,
+    }
+}
+
+pub(crate) fn decode_port_error_event(
+    op: &'static str,
+    target: &str,
+    kind: u8,
+    detail: &str,
+) -> PortError {
+    match kind {
+        PORT_ERR_PERMISSION_DENIED => PortError::PermissionDenied {
+            capability: op,
+            target: if detail.is_empty() {
+                target.to_owned()
+            } else {
+                detail.to_owned()
+            },
+        },
+        PORT_ERR_NOT_FOUND => PortError::NotFound {
+            path: if detail.is_empty() {
+                target.to_owned()
+            } else {
+                detail.to_owned()
+            },
+        },
+        _ => PortError::Io {
+            op,
+            detail: detail.to_owned(),
+        },
     }
 }

@@ -314,6 +314,9 @@ pub unsafe extern "C" fn zed_rt_range_open(ctx: *mut RtContext, start: i64, step
 
 /// Returns the finite length of a `Range` as non-negative `i64`, or `-1` if open/overflow/error.
 ///
+/// For lossless `BigInt` lengths (`> i64::MAX`) and distinct error atoms, see
+/// [`zed_rt_range_len_word`].
+///
 /// # Safety
 /// `ctx` must be null or a valid live [`RtContext`] pointer.
 #[expect(unsafe_code, reason = "C-ABI Range length query")]
@@ -329,6 +332,38 @@ pub unsafe extern "C" fn zed_rt_range_len(ctx: *const RtContext, word: Word) -> 
         .flatten()
         .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
+}
+
+/// Returns the exact finite length of a `Range` as `Word::int` or boxed `BigInt`,
+/// `#outOfBounds` for an unbounded open range, or `#typeMismatch`/`#allocFailed` on error.
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI exact Range length query returning tagged Word"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_range_len_word(ctx: *mut RtContext, word: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.range_len(word) {
+        Ok(Some(n)) => match i64::try_from(n) {
+            Ok(i) => Word::int(i),
+            Err(_) => {
+                let lo = n as u64;
+                let hi = (n >> 64) as u64;
+                match c.heap.alloc_bigint(1, &[lo, hi]) {
+                    Ok(w) => w,
+                    Err(ref err) => error_atom(err),
+                }
+            }
+        },
+        Ok(None) => Word::atom(builtin_atom::OUT_OF_BOUNDS),
+        Err(ref err) => error_atom(err),
+    }
 }
 
 /// Reads ordinal element `idx` of a `Range` as `Word::int(val)` or error atom.

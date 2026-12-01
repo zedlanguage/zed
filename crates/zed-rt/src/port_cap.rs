@@ -2,6 +2,7 @@
 //! and [`PortError`] for R1 runtime ports.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -54,6 +55,14 @@ pub enum PortError {
         /// Static validation failure message.
         detail: &'static str,
     },
+    /// Port input payload exceeded the configured heap byte budget before host allocation.
+    #[error("port read of {bytes} bytes exceeds remaining heap budget ({limit} bytes)")]
+    BudgetExceeded {
+        /// Observed or required payload size in bytes.
+        bytes: usize,
+        /// Remaining heap byte budget.
+        limit: usize,
+    },
 }
 
 impl PortError {
@@ -69,6 +78,7 @@ impl PortError {
             Self::ReplayMismatch { .. } | Self::CorruptReplayLog { .. } => {
                 builtin_atom::REPLAY_MISMATCH
             }
+            Self::BudgetExceeded { .. } => builtin_atom::ALLOC_FAILED,
         };
         Word::atom(id)
     }
@@ -261,5 +271,100 @@ fn check_path_set(
             capability,
             target: norm,
         })
+    }
+}
+
+pub(crate) fn pre_canonicalize_grants(grants: &BTreeSet<String>) -> Vec<PathBuf> {
+    grants
+        .iter()
+        .filter_map(|g| canonicalize_grant(g))
+        .collect()
+}
+
+fn parent_or_dot(p: &Path) -> &Path {
+    p.parent()
+        .filter(|par| !par.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn canonicalize_grant(grant: &str) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(grant) {
+        return Some(canon);
+    }
+    let p = Path::new(grant);
+    let name = p.file_name()?;
+    Some(std::fs::canonicalize(parent_or_dot(p)).ok()?.join(name))
+}
+
+pub(crate) fn grants_contain_canonical(
+    cached: &[PathBuf],
+    raw_grants: &BTreeSet<String>,
+    resolved: &Path,
+) -> bool {
+    if cached.iter().any(|g| resolved.starts_with(g)) {
+        return true;
+    }
+    raw_grants
+        .iter()
+        .filter_map(|g| canonicalize_grant(g))
+        .any(|canon_grant| resolved.starts_with(&canon_grant))
+}
+
+pub(crate) fn resolve_write_target(
+    norm: &str,
+    cached_grants: &[PathBuf],
+    write_grants: &BTreeSet<String>,
+) -> Result<PathBuf, PortError> {
+    let denied = || PortError::PermissionDenied {
+        capability: "fs.write",
+        target: norm.to_owned(),
+    };
+    match std::fs::symlink_metadata(norm) {
+        Ok(meta) => {
+            let canon = std::fs::canonicalize(norm).map_err(|err| {
+                if meta.file_type().is_symlink() {
+                    denied()
+                } else {
+                    map_os_io("fs.write", norm, &err)
+                }
+            })?;
+            if !grants_contain_canonical(cached_grants, write_grants, &canon) {
+                return Err(denied());
+            }
+            Ok(canon)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let path = Path::new(norm);
+            let name = path.file_name().ok_or_else(denied)?;
+            let canon_parent = std::fs::canonicalize(parent_or_dot(path))
+                .map_err(|e| map_os_io("fs.write", norm, &e))?;
+            let candidate = canon_parent.join(name);
+            if !grants_contain_canonical(cached_grants, write_grants, &candidate) {
+                return Err(denied());
+            }
+            Ok(candidate)
+        }
+        Err(err) => Err(map_os_io("fs.write", norm, &err)),
+    }
+}
+
+pub(crate) fn strip_crlf(s: &str) -> &str {
+    s.strip_suffix('\n')
+        .map_or(s, |t| t.strip_suffix('\r').unwrap_or(t))
+}
+
+pub(crate) fn map_os_io(op: &'static str, path: &str, err: &std::io::Error) -> PortError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => PortError::NotFound {
+            path: path.to_owned(),
+        },
+        std::io::ErrorKind::PermissionDenied => PortError::PermissionDenied {
+            capability: op,
+            target: path.to_owned(),
+        },
+        _ => PortError::Io {
+            op,
+            detail: err.to_string(),
+        },
     }
 }

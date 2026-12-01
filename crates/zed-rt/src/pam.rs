@@ -20,7 +20,8 @@ use crate::pam_join::{join_owned, join2_owned};
 use crate::pam_monoid::{AugMonoid, SizeOnly};
 use crate::pam_mutate::{insert_owned, remove_owned};
 use crate::pam_node::{
-    OptNode, alloc_node, is_unique_ptr, node_ref, node_size, release_opt, retain_opt,
+    OptNode, alloc_node, is_unique_ptr, node_key_ref, node_rc, node_ref, node_size, node_val_ref,
+    release_opt, retain_opt,
 };
 use crate::pam_split::{prefix_summary_raw, range_summary_raw, split_borrowed, split_owned};
 pub use crate::pam_types::{
@@ -113,7 +114,7 @@ impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
     #[must_use]
     pub fn root_refcount(&self) -> u64 {
         match self.root {
-            Some(ptr) => node_ref(ptr).rc,
+            Some(ptr) => node_rc(ptr),
             None => 0,
         }
     }
@@ -150,7 +151,7 @@ impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
             if rank < left_sz {
                 cur = n.left;
             } else if rank == left_sz {
-                return Ok((&n.key, &n.val));
+                return Ok((node_key_ref(ptr), node_val_ref(ptr)));
             } else {
                 rank -= left_sz + 1;
                 cur = n.right;
@@ -165,7 +166,7 @@ impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
         while let Some(ptr) = cur {
             let n = node_ref(ptr);
             match ord.cmp_keys(key, &n.key)? {
-                Ordering::Equal => return Ok(Some(&n.val)),
+                Ordering::Equal => return Ok(Some(node_val_ref(ptr))),
                 Ordering::Less => cur = n.left,
                 Ordering::Greater => cur = n.right,
             }

@@ -6,7 +6,7 @@
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
 use crate::heap_raw::len_to_u32;
-use crate::rope_balance::{LEAF_COALESCE_BYTES, MAX_ROPE_DEPTH};
+use crate::rope_balance::{LEAF_COALESCE_BYTES, MAX_ROPE_DEPTH, MAX_ROPE_LEAF_BYTES};
 use crate::word::Word;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,11 +22,38 @@ enum RopeNode<'a> {
 }
 
 impl RtHeap {
-    /// Allocates an immutable UTF-8 rope leaf from a string slice.
+    /// Allocates an immutable UTF-8 rope from a string slice, chunking strings
+    /// larger than `MAX_ROPE_LEAF_BYTES` into an AVL-balanced tree so `rope_char_at`
+    /// and `rope_split_byte` stay `O(log N)` worst-case.
     pub fn alloc_rope_str(&mut self, text: &str) -> Result<Word, RtError> {
+        if text.len() <= MAX_ROPE_LEAF_BYTES {
+            return self.alloc_rope_leaf_str(text);
+        }
+        let mut level = Vec::with_capacity(text.len().div_ceil(MAX_ROPE_LEAF_BYTES));
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let mut end = (pos + MAX_ROPE_LEAF_BYTES).min(text.len());
+            while end > pos && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            match self.alloc_rope_leaf_str(&text[pos..end]) {
+                Ok(leaf) => level.push(leaf),
+                Err(err) => {
+                    for w in level {
+                        self.release_live(w);
+                    }
+                    return Err(err);
+                }
+            }
+            pos = end;
+        }
+        self.fold_rope_chunks_balanced(level)
+    }
+
+    fn alloc_rope_leaf_str(&mut self, text: &str) -> Result<Word, RtError> {
         let bytes = text.as_bytes();
         let len_u32 = len_to_u32(bytes.len())?;
-        let chars_u32 = len_to_u32(text.chars().count())?;
+        let chars_u32 = len_to_u32(count_utf8_chars(bytes))?;
         let ptr = self.alloc_raw(RcHeader {
             refcount: 1,
             tag: ObjTag::RopeLeaf,
@@ -38,6 +65,30 @@ impl RtHeap {
         })?;
         Self::write_bytes_at(ptr, bytes);
         Ok(Self::word_from_ptr(ptr))
+    }
+
+    fn fold_rope_chunks_balanced(&mut self, mut level: Vec<Word>) -> Result<Word, RtError> {
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut iter = level.into_iter();
+            while let Some(left) = iter.next() {
+                if let Some(right) = iter.next() {
+                    match self.join_owned(left, right) {
+                        Ok(joined) => next.push(joined),
+                        Err(err) => {
+                            for w in next.into_iter().chain(iter) {
+                                self.release_live(w);
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    next.push(left);
+                }
+            }
+            level = next;
+        }
+        Ok(level.pop().unwrap_or_else(Word::unit))
     }
 
     /// Allocates an immutable UTF-8 rope leaf after validating `bytes` as UTF-8.
@@ -120,9 +171,8 @@ impl RtHeap {
         loop {
             match self.rope_node(word) {
                 RopeNode::Leaf { bytes, chars } => {
-                    let text = std::str::from_utf8(bytes).unwrap_or("");
                     let target = char_idx as usize;
-                    return text.chars().nth(target).ok_or(RtError::OutOfBounds {
+                    return nth_utf8_char(bytes, target).ok_or(RtError::OutOfBounds {
                         index: target,
                         len: chars,
                     });
@@ -238,26 +288,25 @@ impl RtHeap {
         let mut local = byte_idx;
         let (left_acc, right_acc) = loop {
             match self.rope_node(cur) {
-                RopeNode::Leaf { bytes, .. } => {
-                    let text = std::str::from_utf8(bytes).unwrap_or("");
+                RopeNode::Leaf { bytes, chars } => {
                     let split_at = local as usize;
-                    if !text.is_char_boundary(split_at) {
+                    if split_at > bytes.len()
+                        || (split_at < bytes.len() && (bytes[split_at] & 0xC0) == 0x80)
+                    {
                         return Err(RtError::InvalidUtf8 {
                             offset: byte_idx as usize,
                         });
                     }
-                    let (a, b) = text.split_at(split_at);
-                    let a_owned = a.to_owned();
-                    let b_owned = b.to_owned();
-                    let lw = self.alloc_rope_str(&a_owned)?;
-                    let rw = match self.alloc_rope_str(&b_owned) {
-                        Ok(w) => w,
-                        Err(err) => {
-                            self.release_live(lw);
-                            return Err(err);
-                        }
-                    };
-                    break (lw, rw);
+                    let total_leaf = bytes.len();
+                    let left_chars = count_utf8_chars(&bytes[..split_at]);
+                    let right_chars = chars.saturating_sub(left_chars);
+                    break self.split_rope_leaf(
+                        cur,
+                        total_leaf,
+                        split_at,
+                        left_chars,
+                        right_chars,
+                    )?;
                 }
                 RopeNode::Concat(body) => {
                     if local < body.left_bytes {
@@ -284,6 +333,32 @@ impl RtHeap {
             &left_siblings[..left_len],
             &right_siblings[..right_len],
         )
+    }
+
+    fn split_rope_leaf(
+        &mut self,
+        leaf: Word,
+        total_leaf: usize,
+        split_at: usize,
+        left_chars: usize,
+        right_chars: usize,
+    ) -> Result<(Word, Word), RtError> {
+        let src_ptr = Self::ptr_of(leaf)?;
+        let lw = self.copy_rope_leaf_range(src_ptr, total_leaf, 0, split_at, left_chars)?;
+        let rw = match self.copy_rope_leaf_range(
+            src_ptr,
+            total_leaf,
+            split_at,
+            total_leaf - split_at,
+            right_chars,
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                self.release_live(lw);
+                return Err(err);
+            }
+        };
+        Ok((lw, rw))
     }
 
     fn rejoin_split_siblings(
@@ -333,4 +408,61 @@ impl RtHeap {
         self.release_live(suffix);
         Ok(mid)
     }
+
+    fn copy_rope_leaf_range(
+        &mut self,
+        src_ptr: std::ptr::NonNull<RcHeader>,
+        src_len: usize,
+        offset: usize,
+        len: usize,
+        chars: usize,
+    ) -> Result<Word, RtError> {
+        let len_u32 = len_to_u32(len)?;
+        let chars_u32 = len_to_u32(chars)?;
+        let dst = self.alloc_raw(RcHeader {
+            refcount: 1,
+            tag: ObjTag::RopeLeaf,
+            aux: 0,
+            flags: 0,
+            len: len_u32,
+            cap: len_u32,
+            reserved: chars_u32,
+        })?;
+        let src_bytes = self.bytes_slice_raw(src_ptr, src_len);
+        Self::write_bytes_at(dst, &src_bytes[offset..offset + len]);
+        Ok(Self::word_from_ptr(dst))
+    }
+}
+
+#[inline]
+fn count_utf8_chars(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+}
+
+#[inline]
+const fn utf8_char_width(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn nth_utf8_char(bytes: &[u8], target: usize) -> Option<char> {
+    let mut seen = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let width = utf8_char_width(bytes[pos]);
+        if seen == target {
+            let end = (pos + width).min(bytes.len());
+            return std::str::from_utf8(&bytes[pos..end]).ok()?.chars().next();
+        }
+        seen += 1;
+        pos += width;
+    }
+    None
 }

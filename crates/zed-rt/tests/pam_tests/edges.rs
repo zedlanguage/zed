@@ -338,7 +338,8 @@ fn join3_assert_empty_in_both_split_orientations() {
         PamTree::from_sorted([(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]).unwrap();
     let small_extra: PamTree<i64, i64, SumI64> = PamTree::from_sorted([(2, 20), (99, 99)]).unwrap();
 
-    // `|a| > |b|`: pivot 99 from b is not in a -> RightOnly AssertEmpty inside step_join3_split_a!
+    // `|a| > |b|` AND `|a| < |b|` both have keys in LeftOnly AND RightOnly:
+    // canonical priority (`LeftOnly < Both < RightOnly`, S5-17) reports LeftOnly deterministically!
     let err_r: Result<PamTree<i64, i64, SizeOnly>, _> = PamTree::join3(
         &big,
         &small_extra,
@@ -349,6 +350,23 @@ fn join3_assert_empty_in_both_split_orientations() {
     );
     assert_eq!(
         err_r.err(),
+        Some(PamError::RegionNotEmpty {
+            region: JoinRegion::LeftOnly
+        })
+    );
+
+    // When ONLY RightOnly is non-empty, `zip` reports RightOnly cleanly.
+    let subset: PamTree<i64, i64, SumI64> = PamTree::from_sorted([(2, 20)]).unwrap();
+    let err_only_r: Result<PamTree<i64, i64, SizeOnly>, _> = PamTree::join3(
+        &subset,
+        &small_extra,
+        Join3Policy::zip(),
+        |_, x| *x,
+        |_, x, y| x + y,
+        |_, y| *y,
+    );
+    assert_eq!(
+        err_only_r.err(),
         Some(PamError::RegionNotEmpty {
             region: JoinRegion::RightOnly
         })

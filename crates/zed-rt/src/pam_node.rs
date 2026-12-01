@@ -53,8 +53,44 @@ pub(crate) fn node_mut<'a, K, V, M: AugMonoid<K, V>>(
 }
 
 #[inline]
+pub(crate) fn node_rc<K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> u64 {
+    #[expect(
+        unsafe_code,
+        reason = "reading PamNode.rc via raw pointer without aliasing &PamNode across RC updates"
+    )]
+    // SAFETY: `ptr` is a live `PamNode` with `rc >= 1`.
+    unsafe {
+        (*ptr.as_ptr()).rc
+    }
+}
+
+#[inline]
+pub(crate) fn node_key_ref<'a, K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> &'a K {
+    #[expect(
+        unsafe_code,
+        reason = "borrowing immutable key field via raw pointer disjoint from rc mutations"
+    )]
+    // SAFETY: `ptr` is a live `PamNode` whose immutable `key` outlives `'a`.
+    unsafe {
+        &(*ptr.as_ptr()).key
+    }
+}
+
+#[inline]
+pub(crate) fn node_val_ref<'a, K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> &'a V {
+    #[expect(
+        unsafe_code,
+        reason = "borrowing immutable val field via raw pointer disjoint from rc mutations"
+    )]
+    // SAFETY: `ptr` is a live `PamNode` whose immutable `val` outlives `'a`.
+    unsafe {
+        &(*ptr.as_ptr()).val
+    }
+}
+
+#[inline]
 pub(crate) fn is_unique_ptr<K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> bool {
-    node_ref(ptr).rc == 1
+    node_rc(ptr) == 1
 }
 
 #[inline]
@@ -91,8 +127,8 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
     budget: &mut Option<&mut PamBudget>,
 ) -> Result<NodePtr<K, V, M>, PamError> {
     let layout = Layout::new::<PamNode<K, V, M>>();
-    if let Some(b) = budget.as_deref_mut()
-        && let Err(err) = b.check_and_record_alloc(layout.size())
+    if let Some(b) = budget.as_deref()
+        && let Err(err) = b.check_alloc(layout.size())
     {
         release_opt(left, budget);
         release_opt(right, budget);
@@ -111,6 +147,9 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
             bytes: layout.size(),
         });
     };
+    if let Some(b) = budget.as_deref_mut() {
+        b.record_alloc(layout.size());
+    }
     let size = 1 + node_size(left) + node_size(right);
     let summary = combine_node_summary::<K, V, M>(
         node_summary_ref(left),
@@ -163,15 +202,19 @@ pub(crate) fn refresh_node<K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) {
 /// Increments the reference count of `ptr`, returning `Err(RefCountOverflow)` on `u64::MAX`.
 #[inline]
 pub(crate) fn retain_ptr<K, V, M: AugMonoid<K, V>>(
-    mut ptr: NodePtr<K, V, M>,
+    ptr: NodePtr<K, V, M>,
 ) -> Result<NodePtr<K, V, M>, PamError> {
     #[expect(
         unsafe_code,
-        reason = "incrementing reference count on a live PamNode handle"
+        reason = "incrementing PamNode.rc via raw field pointer without forming &mut PamNode"
     )]
-    // SAFETY: `ptr` is a live `PamNode` with `rc >= 1`.
-    let rc_ref = unsafe { &mut ptr.as_mut().rc };
-    *rc_ref = rc_ref.checked_add(1).ok_or(PamError::RefCountOverflow)?;
+    // SAFETY: `ptr` is a live `PamNode` with `rc >= 1`; raw field access to `rc` never
+    // aliases outstanding immutable `&K`/`&V` references into disjoint fields.
+    unsafe {
+        let rc_ptr = &raw mut (*ptr.as_ptr()).rc;
+        let next = (*rc_ptr).checked_add(1).ok_or(PamError::RefCountOverflow)?;
+        *rc_ptr = next;
+    }
     Ok(ptr)
 }
 
@@ -188,17 +231,16 @@ pub(crate) fn retain_opt<K, V, M: AugMonoid<K, V>>(
 
 /// Increments the reference count of an already-validated live node pointer.
 #[inline]
-pub(crate) fn retain_live_ptr<K, V, M: AugMonoid<K, V>>(
-    mut ptr: NodePtr<K, V, M>,
-) -> NodePtr<K, V, M> {
+pub(crate) fn retain_live_ptr<K, V, M: AugMonoid<K, V>>(ptr: NodePtr<K, V, M>) -> NodePtr<K, V, M> {
     #[expect(
         unsafe_code,
-        reason = "incrementing reference count on a validated live PamNode during internal sharing"
+        reason = "incrementing PamNode.rc via raw field pointer during internal sharing"
     )]
-    // SAFETY: `ptr` is a live `PamNode` with `rc >= 1`.
+    // SAFETY: `ptr` is a live `PamNode` with `rc >= 1`; raw field access to `rc` never
+    // forms `&mut PamNode` over shared payload fields.
     unsafe {
-        let n = ptr.as_mut();
-        n.rc = n.rc.saturating_add(1);
+        let rc_ptr = &raw mut (*ptr.as_ptr()).rc;
+        *rc_ptr = (*rc_ptr).saturating_add(1);
     }
     ptr
 }
@@ -268,19 +310,20 @@ pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
     let mut stack = [first; MAX_DROP_STACK];
     let mut sp = 0usize;
     let mut cur = Some(first);
-    while let Some(mut ptr) = cur {
+    while let Some(ptr) = cur {
         #[expect(
             unsafe_code,
-            reason = "decrementing refcount on live PamNode during iterative release"
+            reason = "decrementing PamNode.rc via raw field pointer without forming &mut PamNode"
         )]
-        // SAFETY: `ptr` is an owned live `PamNode` reference with `rc >= 1`.
+        // SAFETY: `ptr` is an owned live `PamNode` reference with `rc >= 1`; raw field
+        // access to `rc` never invalidates outstanding `&K`/`&V` references on shared nodes.
         let should_free = unsafe {
-            let n = ptr.as_mut();
-            if n.rc > 1 {
-                n.rc -= 1;
+            let rc_ptr = &raw mut (*ptr.as_ptr()).rc;
+            if *rc_ptr > 1 {
+                *rc_ptr -= 1;
                 false
             } else {
-                n.rc = 0;
+                *rc_ptr = 0;
                 true
             }
         };

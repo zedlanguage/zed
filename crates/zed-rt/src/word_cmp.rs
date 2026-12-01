@@ -101,6 +101,15 @@ impl RtHeap {
     /// Iterative (`O(1)` native stack) and zero-allocation for scalars, strings, and bytes.
     pub fn cmp_words(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
         if a == b {
+            if a.is_scalar() {
+                return Ok(Ordering::Equal);
+            }
+            if self.header(a)?.tag == ObjTag::Closure {
+                return Err(RtError::TagMismatch {
+                    expected: ObjTag::Tuple,
+                    actual: ObjTag::Closure,
+                });
+            }
             return Ok(Ordering::Equal);
         }
         if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
@@ -163,11 +172,20 @@ impl RtHeap {
         b: Word,
         work: &mut Vec<CmpTask>,
     ) -> Result<Ordering, RtError> {
-        if a == b {
+        if a == b && a.is_scalar() {
             return Ok(Ordering::Equal);
         }
         let ha = self.inspect_heap_word(a)?;
         let hb = self.inspect_heap_word(b)?;
+        if matches!(ha, Some((_, ObjTag::Closure))) || matches!(hb, Some((_, ObjTag::Closure))) {
+            return Err(RtError::TagMismatch {
+                expected: ObjTag::Tuple,
+                actual: ObjTag::Closure,
+            });
+        }
+        if a == b {
+            return Ok(Ordering::Equal);
+        }
         let (ra, rb) = (tag_rank(a, ha.map(|x| x.1)), tag_rank(b, hb.map(|x| x.1)));
         if ra != rb {
             return Ok(ra.cmp(&rb));
@@ -206,7 +224,6 @@ impl RtHeap {
             (10, Some(xa), Some(xb)) => Ok(self.enqueue_tree(xa, xb, true, work)),
             (11, Some(xa), Some(xb)) => Ok(self.enqueue_tree(xa, xb, false, work)),
             (12, Some(xa), Some(xb)) => Ok(self.cmp_ranges(xa, xb)),
-            (13, Some(xa), Some(xb)) => Ok(self.cmp_closures(xa, xb, work)),
             _ => Ok(a.payload.cmp(&b.payload)),
         }
     }
@@ -459,26 +476,15 @@ impl RtHeap {
     fn cmp_ranges(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {
         let ra = *self.range_body_ref(a);
         let rb = *self.range_body_ref(b);
-        (ra.flags, ra.start, ra.end, ra.step).cmp(&(rb.flags, rb.start, rb.end, rb.step))
-    }
-
-    fn cmp_closures(
-        &self,
-        a: NonNull<RcHeader>,
-        b: NonNull<RcHeader>,
-        work: &mut Vec<CmpTask>,
-    ) -> Ordering {
-        let ha = self.header_ref(a);
-        let hb = self.header_ref(b);
-        let (fa, ca) = self.closure_raw(a, ha.len as usize);
-        let (fb, cb) = self.closure_raw(b, hb.len as usize);
-        let ord = (fa, ha.flags, ca.len()).cmp(&(fb, hb.flags, cb.len()));
-        if ord != Ordering::Equal {
-            return ord;
+        let ea = crate::range::exact_finite_len(ra) == Some(0);
+        let eb = crate::range::exact_finite_len(rb) == Some(0);
+        match (ea, eb) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => {
+                (ra.flags, ra.start, ra.end, ra.step).cmp(&(rb.flags, rb.start, rb.end, rb.step))
+            }
         }
-        for i in (0..ca.len()).rev() {
-            work.push(CmpTask::Words(ca[i], cb[i]));
-        }
-        Ordering::Equal
     }
 }

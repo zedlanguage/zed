@@ -169,10 +169,67 @@ where
         };
         if let Err(err) = step {
             drain_set_tasks(tasks, results, budget);
+            if let PamError::RegionNotEmpty { region } = err {
+                let canon = canonicalize_empty_region_err(a_root, b_root, ord, policy, region)?;
+                return Err(PamError::RegionNotEmpty { region: canon });
+            }
             return Err(err);
         }
     }
     Ok(results.pop().flatten())
+}
+
+/// Ensures `AssertEmpty` failures report the earliest forbidden region in
+/// canonical priority order (`LeftOnly < Both < RightOnly`), independent of
+/// tree pivot shapes (runs only on the error path in `O(m + n)` with zero allocs).
+fn canonicalize_empty_region_err<K, V1, M1, V2, M2, O>(
+    a_root: OptNode<K, V1, M1>,
+    b_root: OptNode<K, V2, M2>,
+    ord: &O,
+    policy: Join3Policy,
+    hit: JoinRegion,
+) -> Result<JoinRegion, PamError>
+where
+    M1: AugMonoid<K, V1>,
+    M2: AugMonoid<K, V2>,
+    O: PamOrder<K>,
+{
+    if hit == JoinRegion::LeftOnly
+        || (policy.left_only != RegionPolicy::AssertEmpty
+            && (hit == JoinRegion::Both || policy.both != RegionPolicy::AssertEmpty))
+    {
+        return Ok(hit);
+    }
+    let mut ia = crate::pam_iter::PamIter::new(a_root);
+    let mut ib = crate::pam_iter::PamIter::new(b_root);
+    let mut ka = ia.next().map(|(k, _)| k);
+    let mut kb = ib.next().map(|(k, _)| k);
+    let mut has_both = false;
+    while let (Some(a_key), Some(b_key)) = (ka, kb) {
+        match ord.cmp_keys(a_key, b_key)? {
+            std::cmp::Ordering::Less => {
+                if policy.left_only == RegionPolicy::AssertEmpty {
+                    return Ok(JoinRegion::LeftOnly);
+                }
+                ka = ia.next().map(|(k, _)| k);
+            }
+            std::cmp::Ordering::Equal => {
+                has_both = true;
+                ka = ia.next().map(|(k, _)| k);
+                kb = ib.next().map(|(k, _)| k);
+            }
+            std::cmp::Ordering::Greater => {
+                kb = ib.next().map(|(k, _)| k);
+            }
+        }
+    }
+    if ka.is_some() && policy.left_only == RegionPolicy::AssertEmpty {
+        return Ok(JoinRegion::LeftOnly);
+    }
+    if has_both && policy.both == RegionPolicy::AssertEmpty {
+        return Ok(JoinRegion::Both);
+    }
+    Ok(hit)
 }
 
 #[expect(

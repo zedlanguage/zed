@@ -191,22 +191,50 @@ impl RtHeap {
 
     /// Concatenates two borrowed [`ObjTag::BytesSlice`] values into a new slice.
     ///
-    /// Returns a zero-copy retained handle in `O(1)` when either operand is empty.
+    /// Returns a zero-copy retained handle in `O(1)` when either operand is empty,
+    /// and allocates directly on [`RtHeap`] without an intermediate host `Vec`.
     pub fn bytes_concat(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
-        let sa = self.bytes_as_slice(a)?;
-        let sb = self.bytes_as_slice(b)?;
-        if sa.is_empty() {
+        let len_a = self.bytes_as_slice(a)?.len();
+        let len_b = self.bytes_as_slice(b)?.len();
+        if len_a == 0 {
             self.retain_live(b);
             return Ok(b);
         }
-        if sb.is_empty() {
+        if len_b == 0 {
             self.retain_live(a);
             return Ok(a);
         }
-        let mut combined = Vec::with_capacity(sa.len().saturating_add(sb.len()));
-        combined.extend_from_slice(sa);
-        combined.extend_from_slice(sb);
-        self.alloc_bytes(&combined)
+        let total = len_a
+            .checked_add(len_b)
+            .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
+        let len_u32 = len_to_u32(total)?;
+        let dst = self.alloc_raw(RcHeader {
+            refcount: 1,
+            tag: ObjTag::BytesBuf,
+            aux: 0,
+            flags: 0,
+            len: len_u32,
+            cap: len_u32,
+            reserved: 0,
+        })?;
+        {
+            let sa = self.bytes_as_slice(a)?;
+            Self::write_bytes_at_offset(dst, 0, sa);
+            let sb = self.bytes_as_slice(b)?;
+            Self::write_bytes_at_offset(dst, len_a, sb);
+        }
+        let buf = Self::word_from_ptr(dst);
+        match self.alloc_bytes_slice_raw(BytesSliceBody {
+            buf,
+            offset: 0,
+            len: total as u64,
+        }) {
+            Ok(w) => Ok(w),
+            Err(err) => {
+                self.release_live(buf);
+                Err(err)
+            }
+        }
     }
 
     /// Compares two [`ObjTag::BytesSlice`] values lexicographically by unsigned byte order.

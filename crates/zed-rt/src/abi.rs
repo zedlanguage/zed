@@ -2,15 +2,15 @@
 //! and UTF-8 rope strings (see [`crate::abi_objects`] for tuples, arrays, atoms, and closures).
 
 use crate::heap::RtError;
-use crate::stack::RtContext;
+use crate::stack::{DEFAULT_STACK_LIMIT, RtContext};
 use crate::word::{Word, builtin_atom};
 
 pub use crate::abi_collections::{
     zed_rt_bytes_cmp, zed_rt_bytes_concat, zed_rt_bytes_get, zed_rt_bytes_len, zed_rt_bytes_new,
     zed_rt_bytes_slice, zed_rt_pvec_empty, zed_rt_pvec_get, zed_rt_pvec_len, zed_rt_pvec_new,
     zed_rt_pvec_pop, zed_rt_pvec_push, zed_rt_pvec_set, zed_rt_pvec_slice, zed_rt_range_contains,
-    zed_rt_range_get, zed_rt_range_len, zed_rt_range_new, zed_rt_range_open, zed_rt_range_slice,
-    zed_rt_word_cmp,
+    zed_rt_range_get, zed_rt_range_len, zed_rt_range_len_word, zed_rt_range_new, zed_rt_range_open,
+    zed_rt_range_slice, zed_rt_word_cmp,
 };
 pub use crate::abi_maps::{
     zed_rt_pmap_contains, zed_rt_pmap_diff, zed_rt_pmap_empty, zed_rt_pmap_get, zed_rt_pmap_insert,
@@ -81,14 +81,20 @@ pub(crate) unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<
     Some(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-/// Allocates a new [`RtContext`] with the given recursion depth limit.
+/// Allocates a new [`RtContext`] with the given recursion depth limit
+/// (`0` selects [`DEFAULT_STACK_LIMIT`], matching [`zed_rt_ctx_new_with_limits`]).
 #[expect(
     unsafe_code,
     reason = "exporting unmangled C-ABI symbol for Cranelift JIT/AOT linkage"
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn zed_rt_ctx_new(stack_limit: u32) -> *mut RtContext {
-    Box::into_raw(Box::new(RtContext::new(stack_limit)))
+    let limit = if stack_limit == 0 {
+        DEFAULT_STACK_LIMIT
+    } else {
+        stack_limit
+    };
+    Box::into_raw(Box::new(RtContext::new(limit)))
 }
 
 /// Frees an [`RtContext`] created by [`zed_rt_ctx_new`] (no-op if null).
@@ -102,10 +108,28 @@ pub extern "C" fn zed_rt_ctx_new(stack_limit: u32) -> *mut RtContext {
 )]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_ctx_free(ctx: *mut RtContext) {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` was returned by `zed_rt_ctx_new` and is freed at most once.
-        let _ = unsafe { Box::from_raw(ctx) };
+    // SAFETY: Forwarded to `zed_rt_ctx_free_checked` with identical pointer contract.
+    let _ = unsafe { zed_rt_ctx_free_checked(ctx) };
+}
+
+/// Frees an [`RtContext`] and returns the count of still-live leaked heap objects
+/// (`0` on null or clean leak-free teardown).
+///
+/// # Safety
+/// `ctx` must be either null or a live pointer returned by [`zed_rt_ctx_new`]
+/// that is freed at most once and not concurrently accessed.
+#[expect(
+    unsafe_code,
+    reason = "inspecting live object count and reclaiming heap-allocated RtContext"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_ctx_free_checked(ctx: *mut RtContext) -> u64 {
+    if ctx.is_null() {
+        return 0;
     }
+    // SAFETY: `ctx` was returned by `zed_rt_ctx_new` and is freed at most once.
+    let boxed = unsafe { Box::from_raw(ctx) };
+    boxed.heap.live_objects()
 }
 
 /// Returns the number of live RC heap objects in `ctx` (`0` if `ctx` is null).

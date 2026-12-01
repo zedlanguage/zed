@@ -109,7 +109,7 @@ where
             update_unique_in_place(ptr, &path[..depth], val, budget);
             return Ok(first);
         }
-        Some(ptr) => (replace_shared_found(first, ptr, key, val, budget)?, false),
+        Some(ptr) => (replace_shared_found(first, ptr, val, budget)?, false),
         None => match alloc_node(key, val, None, None, budget) {
             Ok(p) => (p, true),
             Err(err) => {
@@ -147,18 +147,21 @@ fn update_unique_in_place<K, V, M: AugMonoid<K, V>>(
     }
 }
 
-fn replace_shared_found<K, V, M: AugMonoid<K, V>>(
+fn replace_shared_found<K: Clone, V, M: AugMonoid<K, V>>(
     first: NodePtr<K, V, M>,
     found: NodePtr<K, V, M>,
-    key: K,
     val: V,
     budget: &mut Option<&mut PamBudget>,
 ) -> Result<NodePtr<K, V, M>, PamError> {
-    let (fl, fr) = {
+    let (existing_key, fl, fr) = {
         let n = node_ref(found);
-        (retain_live_opt(n.left), retain_live_opt(n.right))
+        (
+            n.key.clone(),
+            retain_live_opt(n.left),
+            retain_live_opt(n.right),
+        )
     };
-    match alloc_node(key, val, fl, fr, budget) {
+    match alloc_node(existing_key, val, fl, fr, budget) {
         Ok(p) => Ok(p),
         Err(err) => {
             release_opt(Some(first), budget);
