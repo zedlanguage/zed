@@ -4,7 +4,7 @@
 //! arbitrarily deep expressions and calls (50,000+ depth) never overflow the
 //! call stack and require zero fake-`async` trampolines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
@@ -20,8 +20,8 @@ use crate::fix_tx::{
     CacheUndo, FixDiscovery, fix_pending_atom, restore_env_binding, value_contains_fix_pending,
 };
 use crate::keypath::{KeyPath, OriginKind};
-use crate::lineage::ProvenanceTracker;
-use crate::port::{PortHost, PureRegionCtx};
+use crate::lineage_hooks::ProvenanceTracker;
+use crate::port::{PortHost, PureRegionCtx, PureRegionKind};
 use crate::term::{Prim, Term, TermArena, TermId};
 use crate::value::{Closure, FamilyId, Value};
 
@@ -63,13 +63,15 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) config: EvalConfig,
     pub(crate) fuel_left: Option<u64>,
     pub(crate) pure_stack: Vec<PureRegionCtx>,
+    pub(crate) pure_stack_is_abs: Vec<bool>,
     pub(crate) active_fixes: Vec<(FamilyId, Value)>,
     pub(crate) active_cap_fids: Vec<Option<FamilyId>>,
     pub(crate) fix_discovery: Option<FixDiscovery>,
+    pub(crate) outer_pending_count: u32,
     pub(crate) fix_trace: Option<Vec<Value>>,
     pub(crate) tx_journal_depth: usize,
     pub(crate) cache_journal: Vec<CacheUndo>,
-    pub(crate) fv_cache: FastHashMap<(TermId, Vec<SymId>), Vec<SymId>>,
+    pub(crate) intrinsic_fv_cache: FastHashMap<TermId, BTreeSet<SymId>>,
     pub(crate) provenance: Option<Box<ProvenanceTracker>>,
 }
 
@@ -108,13 +110,15 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             config,
             fuel_left: config.fuel,
             pure_stack: Vec::new(),
+            pure_stack_is_abs: Vec::new(),
             active_fixes: Vec::new(),
             active_cap_fids: Vec::new(),
             fix_discovery: None,
+            outer_pending_count: 0,
             fix_trace: None,
             tx_journal_depth: 0,
             cache_journal: Vec::new(),
-            fv_cache: FastHashMap::default(),
+            intrinsic_fv_cache: FastHashMap::default(),
             provenance: None,
         }
     }
@@ -173,9 +177,29 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         Ok(())
     }
 
+    pub(crate) fn push_pure_ctx(
+        &mut self,
+        kind: PureRegionKind,
+        keypath: Vec<Value>,
+        is_abs: bool,
+    ) {
+        self.pure_stack.push(PureRegionCtx { kind, keypath });
+        self.pure_stack_is_abs.push(is_abs);
+    }
+
+    pub(crate) fn pop_pure_ctx(&mut self) {
+        self.pure_stack.pop();
+        self.pure_stack_is_abs.pop();
+    }
+
     pub(crate) fn current_keypath(&self) -> Vec<Value> {
+        let start = self
+            .pure_stack_is_abs
+            .iter()
+            .rposition(|&is_abs| is_abs)
+            .unwrap_or(0);
         let mut out = Vec::new();
-        for ctx in &self.pure_stack {
+        for ctx in &self.pure_stack[start..] {
             out.extend(ctx.keypath.iter().cloned());
         }
         out
@@ -189,11 +213,13 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         let outcome = loop {
             match target {
                 StepTarget::Eval(term_id) => {
-                    self.consume_fuel()?;
+                    if let Err(err) = self.consume_fuel() {
+                        break Err(err);
+                    }
                     let Some(term) = self.arena.get(term_id) else {
                         break Err(KernelError::InvalidTerm(term_id));
                     };
-                    match self.step_eval_term(term, &mut frames) {
+                    match self.step_eval_term(term_id, term, &mut frames) {
                         Ok(next) => target = next,
                         Err(err) => break Err(err),
                     }
@@ -228,6 +254,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
 
     fn step_eval_term(
         &mut self,
+        tid: TermId,
         term: &Term,
         frames: &mut Vec<Frame>,
     ) -> Result<StepTarget, KernelError> {
@@ -295,56 +322,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 }
                 start_seq(SeqKind::Prim(*prim), args, frames)
             }
-            _ => self.step_eval_control(term, frames),
-        }
-    }
-
-    fn step_eval_control(
-        &mut self,
-        term: &Term,
-        frames: &mut Vec<Frame>,
-    ) -> Result<StepTarget, KernelError> {
-        match term {
-            Term::Range {
-                start,
-                end,
-                inclusive,
-            } => {
-                frames.push(Frame::RangeStart {
-                    end: *end,
-                    inclusive: *inclusive,
-                });
-                Ok(StepTarget::Eval(*start))
-            }
-            Term::If {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                frames.push(Frame::IfCond {
-                    then_br: *then_br,
-                    else_br: *else_br,
-                });
-                Ok(StepTarget::Eval(*cond))
-            }
-            Term::Else {
-                expr,
-                atoms,
-                bind,
-                fallback,
-            } => {
-                frames.push(Frame::ElseExpr {
-                    atoms: atoms.clone(),
-                    bind: *bind,
-                    fallback: *fallback,
-                });
-                Ok(StepTarget::Eval(*expr))
-            }
-            Term::Match { scrutinee, arms } => {
-                frames.push(Frame::MatchScrutinee { arms: arms.clone() });
-                Ok(StepTarget::Eval(*scrutinee))
-            }
-            _ => self.step_eval_generator(term, frames),
+            _ => self.step_eval_control(tid, term, frames),
         }
     }
 
@@ -436,7 +414,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         if self.in_fix_discovery() && value_contains_fix_pending(val) {
             return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
         }
-        apply_match_arms(&mut self.env, arms, val, frames)
+        apply_match_arms(&mut self.env, &self.families, arms, val, frames)
     }
 
     fn apply_app_callee(

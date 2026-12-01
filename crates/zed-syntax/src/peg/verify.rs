@@ -4,10 +4,11 @@ use std::collections::{BTreeSet, VecDeque};
 
 use zed_intern::{Interner, SymId};
 
-use super::{PegError, PegExpr, PegGrammar, PegReport, RuleSummary};
+use super::verify_expr::{collect_first_refs, collect_refs, expr_has_non_lr_path, expr_nullable};
+use super::{PegError, PegGrammar, PegReport, RuleSummary};
 
 /// Compact `O(1)`-indexed symbol table mapping PEG rule names to dense rule indices.
-struct RuleIndex {
+pub(super) struct RuleIndex {
     interner: Interner,
     sym_to_rule: Vec<u32>,
     is_external: Vec<bool>,
@@ -49,7 +50,7 @@ impl RuleIndex {
         self.is_external[slot] = true;
     }
 
-    fn lookup_rule(&self, name: &str) -> Option<usize> {
+    pub(super) fn lookup_rule(&self, name: &str) -> Option<usize> {
         let sym = self.interner.get(name)?;
         let idx = *self.sym_to_rule.get(sym.0 as usize)?;
         (idx != u32::MAX).then_some(idx as usize)
@@ -244,70 +245,6 @@ impl SccCtx<'_> {
     }
 }
 
-/// True iff `expr` admits at least one productive derivation path that does not
-/// enter an SCC member at position 0 (properly handling nested choices and
-/// input-dependent nullable prefixes such as `'x'? (A 'y' | A | 'y')`).
-fn expr_has_non_lr_path(
-    expr: &PegExpr,
-    index: &RuleIndex,
-    nullable: &[bool],
-    scc_stamp: &[u32],
-    cur_scc: u32,
-) -> bool {
-    match expr {
-        PegExpr::Literal(_) | PegExpr::CharClass(_) => true,
-        PegExpr::ZeroOrMore(_) | PegExpr::Optional(_) => true,
-        PegExpr::Ref(name) | PegExpr::Transparent(name) => index
-            .lookup_rule(name)
-            .is_none_or(|t| scc_stamp[t] != cur_scc),
-        PegExpr::Choice(xs) => xs
-            .iter()
-            .any(|x| expr_has_non_lr_path(x, index, nullable, scc_stamp, cur_scc)),
-        PegExpr::Seq(xs) => {
-            for x in xs {
-                if !expr_has_non_lr_path(x, index, nullable, scc_stamp, cur_scc) {
-                    return false;
-                }
-                if !expr_nullable(x, index, nullable) {
-                    return true;
-                }
-            }
-            true
-        }
-        PegExpr::SepList { item, .. } => {
-            expr_has_non_lr_path(item, index, nullable, scc_stamp, cur_scc)
-        }
-        PegExpr::OneOrMore(e)
-        | PegExpr::AndPred(e)
-        | PegExpr::NotPred(e)
-        | PegExpr::Wrapper { inner: e, .. } => {
-            expr_has_non_lr_path(e, index, nullable, scc_stamp, cur_scc)
-        }
-    }
-}
-
-fn collect_refs<'a>(expr: &'a PegExpr, out: &mut Vec<&'a str>) {
-    match expr {
-        PegExpr::Choice(xs) | PegExpr::Seq(xs) => {
-            for x in xs {
-                collect_refs(x, out);
-            }
-        }
-        PegExpr::SepList { item, sep } => {
-            collect_refs(item, out);
-            collect_refs(sep, out);
-        }
-        PegExpr::ZeroOrMore(e)
-        | PegExpr::OneOrMore(e)
-        | PegExpr::Optional(e)
-        | PegExpr::AndPred(e)
-        | PegExpr::NotPred(e)
-        | PegExpr::Wrapper { inner: e, .. } => collect_refs(e, out),
-        PegExpr::Transparent(name) | PegExpr::Ref(name) => out.push(name.as_str()),
-        PegExpr::Literal(_) | PegExpr::CharClass(_) => {}
-    }
-}
-
 fn compute_nullable(grammar: &PegGrammar, index: &RuleIndex, rev_deps: &[Vec<usize>]) -> Vec<bool> {
     let n = grammar.rules.len();
     let mut nullable = vec![false; n];
@@ -333,74 +270,6 @@ fn compute_nullable(grammar: &PegGrammar, index: &RuleIndex, rev_deps: &[Vec<usi
         }
     }
     nullable
-}
-
-fn expr_nullable(expr: &PegExpr, index: &RuleIndex, nullable: &[bool]) -> bool {
-    match expr {
-        PegExpr::ZeroOrMore(_)
-        | PegExpr::Optional(_)
-        | PegExpr::AndPred(_)
-        | PegExpr::NotPred(_) => true,
-        PegExpr::Literal(s) => s.is_empty(),
-        PegExpr::CharClass(_) => false,
-        PegExpr::OneOrMore(e) | PegExpr::Wrapper { inner: e, .. } => {
-            expr_nullable(e, index, nullable)
-        }
-        PegExpr::SepList { item, .. } => expr_nullable(item, index, nullable),
-        PegExpr::Choice(xs) => xs.iter().any(|x| expr_nullable(x, index, nullable)),
-        PegExpr::Seq(xs) => xs.iter().all(|x| expr_nullable(x, index, nullable)),
-        PegExpr::Ref(name) | PegExpr::Transparent(name) => {
-            index.lookup_rule(name).is_some_and(|i| nullable[i])
-        }
-    }
-}
-
-fn collect_first_refs(
-    expr: &PegExpr,
-    index: &RuleIndex,
-    nullable: &[bool],
-    seen_stamp: &mut [u32],
-    stamp: u32,
-    out: &mut Vec<usize>,
-) {
-    match expr {
-        PegExpr::Choice(xs) => {
-            for x in xs {
-                collect_first_refs(x, index, nullable, seen_stamp, stamp, out);
-            }
-        }
-        PegExpr::Seq(xs) => {
-            for x in xs {
-                collect_first_refs(x, index, nullable, seen_stamp, stamp, out);
-                if !expr_nullable(x, index, nullable) {
-                    break;
-                }
-            }
-        }
-        PegExpr::SepList { item, sep } => {
-            collect_first_refs(item, index, nullable, seen_stamp, stamp, out);
-            if expr_nullable(item, index, nullable) {
-                collect_first_refs(sep, index, nullable, seen_stamp, stamp, out);
-            }
-        }
-        PegExpr::ZeroOrMore(e)
-        | PegExpr::OneOrMore(e)
-        | PegExpr::Optional(e)
-        | PegExpr::AndPred(e)
-        | PegExpr::NotPred(e)
-        | PegExpr::Wrapper { inner: e, .. } => {
-            collect_first_refs(e, index, nullable, seen_stamp, stamp, out);
-        }
-        PegExpr::Ref(name) | PegExpr::Transparent(name) => {
-            if let Some(target) = index.lookup_rule(name)
-                && seen_stamp[target] != stamp
-            {
-                seen_stamp[target] = stamp;
-                out.push(target);
-            }
-        }
-        PegExpr::Literal(_) | PegExpr::CharClass(_) => {}
-    }
 }
 
 /// Iterative `O(V + E)` Tarjan strongly connected components algorithm.

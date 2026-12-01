@@ -12,7 +12,7 @@ use zed_syntax::corpus::{CorpusError, EXPECTED_CORPUS_COUNT, load_corpus};
 use zed_syntax::format::{format_expr, format_module, format_pat, format_stmt, format_type};
 use zed_syntax::lexer::lex;
 use zed_syntax::parser::{parse_expr, parse_module, parse_pat, parse_type};
-use zed_syntax::peg::{parse_peg, verify_peg};
+use zed_syntax::peg::{CompiledPeg, PegAlt, PegExpr, PegGrammar, PegRule, parse_peg, verify_peg};
 use zed_syntax::token::SyntaxError;
 
 #[test]
@@ -216,4 +216,71 @@ fn peg_utf8_escapes_and_leading_zero_bad_underscore_repairs() {
             );
         }
     }
+}
+
+#[test]
+fn transparent_left_recursion_and_iterative_peg_verifier_edge_cases() {
+    // Transparent left recursion `E = ~E T | T` preserves exact child order `0..n`.
+    let grammar = parse_peg("E = ~E T | T L1\nT = 'x' L1").unwrap();
+    verify_peg(&grammar, &[]).unwrap();
+    let compiled = CompiledPeg::compile(&grammar).unwrap();
+    for n in [1usize, 2, 5, 50, 200] {
+        let input = "x".repeat(n);
+        let res = compiled.parse("E", &input).unwrap();
+        assert!(res.full_match);
+        let root = res.root.unwrap();
+        let kids = res.tree.children(root);
+        assert_eq!(kids.len(), n);
+        for (idx, &kid) in kids.iter().enumerate() {
+            let node = res.tree.node(kid).unwrap();
+            assert_eq!(compiled.rule_name(node.rule), Some("T"));
+            assert_eq!(node.start as usize, idx);
+            assert_eq!(node.len, 1);
+        }
+    }
+
+    // Exercise empty Choice/Seq, nullable short-circuiting, and LR base-path checking.
+    let mk_rule = |alts: Vec<PegExpr>| PegGrammar {
+        rules: vec![PegRule {
+            name: "E".to_owned(),
+            line: 1,
+            alternatives: alts
+                .into_iter()
+                .map(|expr| PegAlt {
+                    expr,
+                    layer: Some(1),
+                    line: 1,
+                })
+                .collect(),
+        }],
+    };
+    let g1 = mk_rule(vec![
+        PegExpr::Seq(vec![
+            PegExpr::Ref("E".to_owned()),
+            PegExpr::Literal("x".to_owned()),
+        ]),
+        PegExpr::Choice(Vec::new()),
+        PegExpr::Seq(Vec::new()),
+    ]);
+    assert!(verify_peg(&g1, &[]).unwrap().rules[0].nullable);
+
+    let g2 = mk_rule(vec![
+        PegExpr::Seq(vec![
+            PegExpr::Ref("E".to_owned()),
+            PegExpr::Literal("x".to_owned()),
+        ]),
+        PegExpr::Choice(vec![
+            PegExpr::Seq(vec![
+                PegExpr::Choice(vec![
+                    PegExpr::Optional(Box::new(PegExpr::Literal("a".to_owned()))),
+                    PegExpr::Literal("b".to_owned()),
+                ]),
+                PegExpr::Optional(Box::new(PegExpr::Literal("c".to_owned()))),
+            ]),
+            PegExpr::Literal("z".to_owned()),
+        ]),
+    ]);
+    let rep2 = verify_peg(&g2, &[]).unwrap();
+    assert!(rep2.rules[0].nullable);
+    assert!(rep2.rules[0].left_recursive);
 }

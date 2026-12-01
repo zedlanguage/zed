@@ -152,6 +152,7 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "() -> int",
         "((A, B)) -> C",
         "(()) -> C",
+        "(A,) -> C",
         "((A,)) -> C",
         "(A, B) -> C",
         "(A -> B) -> C",
@@ -190,6 +191,17 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "a >< b",
         "xs >< (f + 1)",
         "2^3^4",
+        "p ~scale~ (k * 2)",
+        "(-p) ~plus~ v",
+        "p ~plus~ -1",
+        "p ~plus~ (-v)",
+        "(!a) ~xor~ (!b)",
+        "x -> ({ a: 1 }.a)",
+        "x -> ({ y = 1; y } + 1)",
+        "(x -> ({ y = 1; y } + 1)) + 2",
+        "match v { _ -> ({ a: 1 }.a) }",
+        "y else #err -> ({ a: 1 }.a)",
+        "y else ({ a: 1 }.a)",
     ] {
         let (a1, x1, e1) = parse_expr(FileId(0), expr_src, &mut interner);
         assert!(e1.is_empty(), "errors parsing `{expr_src}`: {e1:?}");

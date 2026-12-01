@@ -405,7 +405,28 @@ fn cov_pmap_coll_lazy_count_last_and_interner_streams() {
     )
     .with_interner(&interner);
     let sym_res = sess.eval(sym_bundle).unwrap();
-    assert!(matches!(sym_res, Value::Tuple(_)));
+    assert_eq!(
+        sym_res,
+        Value::Tuple(vec![
+            Value::Family(BTreeMap::from([
+                (Value::Int(Int::from(0)), Value::Int(Int::from(1))),
+                (Value::Int(Int::from(1)), Value::Int(Int::from(3))),
+            ])),
+            Value::Int(Int::from(3)),
+            Value::atom(atoms.not_found),
+            Value::Int(Int::from(1)),
+            Value::atom(a),
+            Value::Int(Int::from(2)),
+            Value::Int(Int::from(20)),
+            Value::Int(Int::from(10)),
+            Value::Int(Int::from(20)),
+            Value::atom(atoms.none),
+            Value::atom(atoms.none),
+            Value::Int(Int::from(10)),
+            Value::Int(Int::from(10)),
+            Value::Int(Int::from(1)),
+        ])
+    );
 
     // Deep materialize_finite_lazy_deep & materialize_value over Record, Atom, Family, KeyPath, unbounded Lazy.
     let rec_lazy = arena.alloc(Term::Record(vec![(a, fam_02)]));

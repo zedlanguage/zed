@@ -1,26 +1,13 @@
-//! On-demand lineage maps and opt-in provenance tracking hooks for [`EvalSession`].
-//!
-//! When provenance is **not** requested (the default `EvalSession::new` path),
-//! `EvalSession.provenance` stays `None` and zero allocations, map updates, or
-//! provenance digests occur. Opt-in callers construct sessions via
-//! [`EvalSession::with_provenance`] or [`crate::eval_with_provenance`] to obtain
-//! a complete [`LineageMap`] recording forward/reverse derivation chains,
-//! opaque `::origin` records, and `#atom` failure forensics.
+//! On-demand lineage maps recording forward/reverse derivation chains,
+//! exact [`FactAddr`] causal edges, opaque `::origin` metadata,
+//! and `#atom` failure forensics.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_span::Span;
 
-use crate::error::BuiltinAtoms;
-use crate::eval::{EvalConfig, EvalSession};
-use crate::family::DiscardDecision;
-use crate::keypath::{FactAddr, KeyPath, KeyStep, Origin, OriginKind};
-use crate::keypath_hash::term_node_digest;
-use crate::port::PortHost;
-use crate::term::{TermArena, TermId};
-use crate::value::Value;
+use crate::keypath::{FactAddr, KeyPath, Origin};
 
 /// Single recorded provenance entry inside a [`LineageMap`].
 #[derive(Clone, Debug)]
@@ -38,15 +25,18 @@ pub struct LineageEntry {
 
 /// Deterministic on-demand lineage map over evaluated [`FactAddr`] entries.
 ///
-/// Entries and failures are keyed by full [`FactAddr`] (`(KeyPath, Digest)`) so
-/// unrelated families sharing a keypath never overwrite each other or erase
-/// failure records, and [`Self::iter`] streams in canonical order without sorting.
+/// Entries, exact causal edges (`source_addrs`), and failures are keyed by full
+/// [`FactAddr`] (`(KeyPath, Digest)`) so independent producers sharing a keypath
+/// never collide, overwrite failure evidence, or leak causal dependencies
+/// across [`Self::trace_back_addr`].
 #[derive(Clone, Debug, Default)]
 pub struct LineageMap {
     entries: BTreeMap<(KeyPath, Digest), LineageEntry>,
+    source_addrs: FastHashMap<(KeyPath, Digest), Vec<FactAddr>>,
     by_keypath: FastHashMap<KeyPath, BTreeSet<Digest>>,
     latest_by_keypath: FastHashMap<KeyPath, Digest>,
     reverse: FastHashMap<KeyPath, FastHashSet<FactAddr>>,
+    reverse_addr: FastHashMap<FactAddr, FastHashSet<FactAddr>>,
     failures: BTreeMap<(KeyPath, Digest), SymId>,
 }
 
@@ -69,30 +59,30 @@ impl LineageMap {
         self.entries.is_empty()
     }
 
-    /// Inserts or updates a provenance entry keyed by its [`FactAddr`],
-    /// maintaining reverse and failure indices without cross-family collisions.
-    pub fn record(&mut self, mut entry: LineageEntry) {
+    /// Inserts or updates a provenance entry keyed by its [`FactAddr`] using
+    /// bare source keypaths (for callers without explicit upstream [`FactAddr`]s).
+    pub fn record(&mut self, entry: LineageEntry) {
+        self.record_impl(entry, Vec::new());
+    }
+
+    /// Inserts or updates a provenance entry with exact upstream [`FactAddr`]
+    /// causal edges so [`Self::trace_back_addr`] never leaks across independent
+    /// producers sharing a keypath.
+    pub fn record_with_addrs(&mut self, mut entry: LineageEntry, source_addrs: Vec<FactAddr>) {
+        if entry.sources.is_empty() && !source_addrs.is_empty() {
+            entry.sources = source_addrs
+                .iter()
+                .map(|a| a.dynamic_keypath.clone())
+                .collect();
+        }
+        self.record_impl(entry, source_addrs);
+    }
+
+    fn record_impl(&mut self, mut entry: LineageEntry, mut exact_sources: Vec<FactAddr>) {
         let addr = entry.origin.fact_addr().clone();
         let map_key = (addr.dynamic_keypath.clone(), addr.static_node_addr);
-        if entry.sources.contains(&entry.target)
-            && let Some(prev) = self.entries.get(&map_key)
-        {
-            let inherited = prev.sources.clone();
-            entry.sources.retain(|s| s != &entry.target);
-            let mut seen: FastHashSet<KeyPath> = entry.sources.iter().cloned().collect();
-            for prev_src in inherited {
-                if prev_src != entry.target && seen.insert(prev_src.clone()) {
-                    entry.sources.push(prev_src);
-                }
-            }
-        }
-        if let Some(old) = self.entries.get(&map_key) {
-            for old_src in &old.sources {
-                if let Some(set) = self.reverse.get_mut(old_src) {
-                    set.remove(&addr);
-                }
-            }
-        }
+        self.inherit_self_edges(&map_key, &addr, &mut entry, &mut exact_sources);
+        self.remove_old_reverse_edges(&map_key, &addr);
         if let Some(atom) = entry.failure_atom {
             self.failures.insert(map_key.clone(), atom);
         } else {
@@ -104,6 +94,17 @@ impl LineageMap {
                 .or_default()
                 .insert(addr.clone());
         }
+        if !exact_sources.is_empty() {
+            for src_addr in &exact_sources {
+                self.reverse_addr
+                    .entry(src_addr.clone())
+                    .or_default()
+                    .insert(addr.clone());
+            }
+            self.source_addrs.insert(map_key.clone(), exact_sources);
+        } else {
+            self.source_addrs.remove(&map_key);
+        }
         self.by_keypath
             .entry(entry.target.clone())
             .or_default()
@@ -113,11 +114,69 @@ impl LineageMap {
         self.entries.insert(map_key, entry);
     }
 
+    fn inherit_self_edges(
+        &self,
+        map_key: &(KeyPath, Digest),
+        addr: &FactAddr,
+        entry: &mut LineageEntry,
+        exact_sources: &mut Vec<FactAddr>,
+    ) {
+        if entry.sources.contains(&entry.target)
+            && let Some(prev) = self.entries.get(map_key)
+        {
+            let inherited = prev.sources.clone();
+            entry.sources.retain(|s| s != &entry.target);
+            let mut seen: FastHashSet<KeyPath> = entry.sources.iter().cloned().collect();
+            for prev_src in inherited {
+                if prev_src != entry.target && seen.insert(prev_src.clone()) {
+                    entry.sources.push(prev_src);
+                }
+            }
+        }
+        if exact_sources.contains(addr)
+            && let Some(prev_addrs) = self.source_addrs.get(map_key)
+        {
+            let inherited = prev_addrs.clone();
+            exact_sources.retain(|s| s != addr);
+            let mut seen: FastHashSet<FactAddr> = exact_sources.iter().cloned().collect();
+            for prev_src in inherited {
+                if &prev_src != addr && seen.insert(prev_src.clone()) {
+                    exact_sources.push(prev_src);
+                }
+            }
+        }
+    }
+
+    fn remove_old_reverse_edges(&mut self, map_key: &(KeyPath, Digest), addr: &FactAddr) {
+        if let Some(old) = self.entries.get(map_key) {
+            for old_src in &old.sources {
+                if let Some(set) = self.reverse.get_mut(old_src) {
+                    set.remove(addr);
+                }
+            }
+        }
+        if let Some(old_addrs) = self.source_addrs.get(map_key) {
+            for old_addr in old_addrs {
+                if let Some(set) = self.reverse_addr.get_mut(old_addr) {
+                    set.remove(addr);
+                }
+            }
+        }
+    }
+
     /// Looks up the [`LineageEntry`] recorded at exact [`FactAddr`] `addr`.
     #[must_use]
     pub fn get_addr(&self, addr: &FactAddr) -> Option<&LineageEntry> {
         self.entries
             .get(&(addr.dynamic_keypath.clone(), addr.static_node_addr))
+    }
+
+    /// Returns the exact upstream [`FactAddr`]s recorded for `addr`, if any.
+    #[must_use]
+    pub fn source_addrs_of(&self, addr: &FactAddr) -> &[FactAddr] {
+        self.source_addrs
+            .get(&(addr.dynamic_keypath.clone(), addr.static_node_addr))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns all [`LineageEntry`] records recorded at `target` in canonical digest order.
@@ -149,6 +208,18 @@ impl LineageMap {
     #[must_use]
     pub fn fact_addr_of(&self, target: &KeyPath) -> Option<&FactAddr> {
         self.get(target).map(|e| e.origin.fact_addr())
+    }
+
+    /// Returns all downstream target [`FactAddr`]s derived from exact `source`
+    /// [`FactAddr`] in canonical order.
+    #[must_use]
+    pub fn downstream_of_addr(&self, source: &FactAddr) -> Vec<FactAddr> {
+        let Some(set) = self.reverse_addr.get(source) else {
+            return Vec::new();
+        };
+        let mut ordered: Vec<FactAddr> = set.iter().cloned().collect();
+        ordered.sort_unstable();
+        ordered
     }
 
     /// Returns all downstream target [`FactAddr`]s derived from `source` in canonical order.
@@ -207,6 +278,24 @@ impl LineageMap {
             }
         }
         while let Some((cur, idx)) = stack.pop() {
+            let exact = self.source_addrs_of(&cur);
+            if !exact.is_empty() {
+                if idx >= exact.len() {
+                    color.insert(cur, 2);
+                    continue;
+                }
+                let next = exact[idx].clone();
+                stack.push((cur.clone(), idx + 1));
+                self.step_trace_exact(
+                    &cur,
+                    next,
+                    &mut color,
+                    &mut stack,
+                    &mut roots,
+                    &mut cycle_boundaries,
+                );
+                continue;
+            }
             let sources = self
                 .get_addr(&cur)
                 .map_or(&[][..], |e| e.sources.as_slice());
@@ -234,6 +323,31 @@ impl LineageMap {
             roots.into_iter().collect()
         } else {
             cycle_boundaries.into_iter().collect()
+        }
+    }
+
+    fn step_trace_exact(
+        &self,
+        cur: &FactAddr,
+        next: FactAddr,
+        color: &mut FastHashMap<FactAddr, u8>,
+        stack: &mut Vec<(FactAddr, usize)>,
+        roots: &mut BTreeSet<KeyPath>,
+        cycle_boundaries: &mut BTreeSet<KeyPath>,
+    ) {
+        if self.get_addr(&next).is_none() {
+            roots.insert(next.dynamic_keypath);
+            return;
+        }
+        match color.get(&next).copied().unwrap_or(0) {
+            0 => {
+                color.insert(next.clone(), 1);
+                stack.push((next, 0));
+            }
+            1 => {
+                cycle_boundaries.insert(cur.dynamic_keypath.clone());
+            }
+            _ => {}
         }
     }
 
@@ -287,211 +401,21 @@ impl LineageMap {
             .collect()
     }
 
-    /// Returns all recorded `(keypath, atom_name)` failure forensic entries in
-    /// canonical ascending keypath order (preserving distinct families at the same keypath).
+    /// Returns deduplicated `(keypath, atom_name)` failure forensic entries in
+    /// canonical ascending order (use [`Self::failures_by_addr`] to inspect
+    /// per-stage/per-family [`FactAddr`] records).
     #[must_use]
     pub fn failures(&self) -> Vec<(KeyPath, SymId)> {
-        self.failures
-            .iter()
-            .map(|((kp, _), &atom)| (kp.clone(), atom))
-            .collect()
+        let mut seen: BTreeSet<(KeyPath, SymId)> = BTreeSet::new();
+        for ((kp, _), &atom) in &self.failures {
+            seen.insert((kp.clone(), atom));
+        }
+        seen.into_iter().collect()
     }
 
     /// Iterates over all `(keypath, entry)` pairs in canonical ascending
     /// `(keypath, node_addr)` order without sorting.
     pub fn iter(&self) -> impl Iterator<Item = (&KeyPath, &LineageEntry)> {
         self.entries.iter().map(|((kp, _), entry)| (kp, entry))
-    }
-}
-
-/// Active opt-in provenance tracker owned by [`EvalSession`] when requested.
-pub(crate) struct ProvenanceTracker {
-    root_addr: Digest,
-    active_prefix: Vec<KeyStep>,
-    term_digests: FastHashMap<TermId, Digest>,
-    lineage: LineageMap,
-}
-
-impl ProvenanceTracker {
-    pub(crate) fn new(root_addr: Digest) -> Self {
-        Self {
-            root_addr,
-            active_prefix: Vec::new(),
-            term_digests: FastHashMap::default(),
-            lineage: LineageMap::new(),
-        }
-    }
-
-    pub(crate) fn digest_for(&mut self, arena: &TermArena, tid: TermId) -> Digest {
-        let root_addr = self.root_addr;
-        *self
-            .term_digests
-            .entry(tid)
-            .or_insert_with(|| term_node_digest(arena, tid, root_addr))
-    }
-
-    pub(crate) fn current_path(&self) -> KeyPath {
-        KeyPath::from_steps(self.active_prefix.clone())
-    }
-
-    pub(crate) fn scoped_path(&self, suffix: &KeyPath) -> KeyPath {
-        if self.active_prefix.is_empty() {
-            suffix.clone()
-        } else {
-            self.current_path().concat(suffix)
-        }
-    }
-
-    pub(crate) fn push_step(&mut self, step: KeyStep) {
-        self.active_prefix.push(step);
-    }
-
-    pub(crate) fn pop_step(&mut self) {
-        self.active_prefix.pop();
-    }
-
-    pub(crate) fn into_lineage(self) -> LineageMap {
-        self.lineage
-    }
-}
-
-impl<'a, 'p> EvalSession<'a, 'p> {
-    /// Creates an evaluation session with opt-in keypath provenance and lineage
-    /// tracking anchored at static root digest `root_node_addr`.
-    pub fn with_provenance(
-        arena: &'a TermArena,
-        env: BTreeMap<SymId, Value>,
-        ports: &'p mut dyn PortHost,
-        atoms: BuiltinAtoms,
-        config: EvalConfig,
-        root_node_addr: Digest,
-    ) -> Self {
-        let mut session = Self::new(arena, env, ports, atoms, config);
-        session.provenance = Some(Box::new(ProvenanceTracker::new(root_node_addr)));
-        session
-    }
-
-    /// Extracts the recorded [`LineageMap`], if provenance tracking was enabled.
-    #[must_use]
-    pub fn take_lineage(&mut self) -> Option<LineageMap> {
-        self.provenance.take().map(|t| t.into_lineage())
-    }
-
-    pub(crate) fn has_recorded_provenance(&self, target: &KeyPath) -> bool {
-        self.provenance
-            .as_ref()
-            .is_some_and(|t| t.lineage.get(target).is_some())
-    }
-
-    pub(crate) fn push_provenance_step(&mut self, step: KeyStep) {
-        if let Some(tracker) = &mut self.provenance {
-            tracker.push_step(step);
-        }
-    }
-
-    pub(crate) fn pop_provenance_step(&mut self) {
-        if let Some(tracker) = &mut self.provenance {
-            tracker.pop_step();
-        }
-    }
-
-    pub(crate) fn record_entry_provenance(
-        &mut self,
-        tid: TermId,
-        target: KeyPath,
-        sources: Vec<KeyPath>,
-        kind: OriginKind,
-        value: &Value,
-    ) {
-        let Some(tracker) = &mut self.provenance else {
-            return;
-        };
-        let node_addr = tracker.digest_for(self.arena, tid);
-        let span = self.arena.span(tid).unwrap_or_else(Span::synthetic);
-        let scoped_target = tracker.scoped_path(&target);
-        let scoped_sources: Vec<KeyPath> =
-            sources.iter().map(|src| tracker.scoped_path(src)).collect();
-        let primary_src = scoped_sources.first().cloned();
-        let failure_atom = match value {
-            Value::Atom { name, .. } => Some(*name),
-            _ => None,
-        };
-        let eff_kind = if failure_atom.is_some() && !matches!(kind, OriginKind::Root) {
-            OriginKind::FailureAtom
-        } else {
-            kind
-        };
-        let origin = Origin::new(
-            FactAddr::new(node_addr, scoped_target.clone()),
-            span,
-            primary_src,
-            eff_kind,
-        );
-        tracker.lineage.record(LineageEntry {
-            target: scoped_target,
-            sources: scoped_sources,
-            origin,
-            failure_atom,
-        });
-    }
-
-    pub(crate) fn record_discard_provenance(
-        &mut self,
-        pred: TermId,
-        key: &Value,
-        out: &Value,
-        dec: &DiscardDecision,
-    ) {
-        if matches!(dec, DiscardDecision::Drop) {
-            return;
-        }
-        let kp = KeyPath::from_value(key);
-        self.record_entry_provenance(pred, kp.clone(), vec![kp], OriginKind::DiscardEntry, out);
-    }
-
-    pub(crate) fn record_reindex_provenance(
-        &mut self,
-        new_key_tid: TermId,
-        src_path: &[Value],
-        dst_path: &[Value],
-        leaf: &Value,
-    ) {
-        let src_kp = KeyPath::from_steps(src_path.iter().cloned().map(KeyStep::Key).collect());
-        let dst_kp = KeyPath::from_steps(dst_path.iter().cloned().map(KeyStep::Key).collect());
-        self.record_entry_provenance(
-            new_key_tid,
-            dst_kp,
-            vec![src_kp],
-            OriginKind::ReindexEntry,
-            leaf,
-        );
-    }
-
-    pub(crate) fn record_fold_provenance(&mut self, keys: &[Value], result: &Value) {
-        let Some(tracker) = &mut self.provenance else {
-            return;
-        };
-        let target = tracker.current_path();
-        let sources: Vec<KeyPath> = keys
-            .iter()
-            .map(|k| tracker.scoped_path(&KeyPath::from_value(k)))
-            .collect();
-        let primary_src = sources.first().cloned();
-        let failure_atom = match result {
-            Value::Atom { name, .. } => Some(*name),
-            _ => None,
-        };
-        let origin = Origin::new(
-            FactAddr::new(tracker.root_addr, target.clone()),
-            Span::synthetic(),
-            primary_src,
-            OriginKind::FoldResult,
-        );
-        tracker.lineage.record(LineageEntry {
-            target,
-            sources,
-            origin,
-            failure_atom,
-        });
     }
 }

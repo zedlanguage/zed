@@ -1,13 +1,13 @@
-//! Speculative `fix` transaction journaling (`S2-02`), multi-dependency
-//! discovery (`S2-24`/`S2-38`), active-fix tracking (`S2-01`), and zero-clone
-//! borrowed variable indexing (`S2-37`).
+//! Speculative `fix` transaction journaling, multi-dependency
+//! discovery, active-fix tracking, and zero-clone
+//! borrowed variable indexing.
 
 use std::collections::BTreeMap;
 
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 
-use crate::analysis::free_vars;
+use crate::analysis::free_vars_memoized;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::{GenEnd, LazyFamilyNode};
@@ -98,7 +98,7 @@ impl FixDiscovery {
     }
 
     pub(crate) fn record(&mut self, key: Value) {
-        if !is_fix_pending(&key) && self.seen.insert(key.clone()) {
+        if !value_contains_fix_pending(&key) && self.seen.insert(key.clone()) {
             self.deps.push(key);
         }
     }
@@ -106,7 +106,7 @@ impl FixDiscovery {
 
 /// Undo record for memoized lazy caches and inner `fix` entries written during
 /// a speculative `fix` attempt so rolling back on `UndefinedDep` never strands
-/// cached values whose port pushes were discarded (`S2-02`).
+/// cached values whose port pushes were discarded.
 #[derive(Clone, Debug)]
 pub(crate) enum CacheUndo {
     FamInsert(FamilyId, Value),
@@ -125,7 +125,7 @@ pub(crate) enum CacheUndo {
 impl<'a> EvalSession<'a, '_> {
     /// Attaches an [`Interner`] so observable family traversal, `first`/`last`,
     /// float folds, `MapKeys`/`MapValues`, and `fix` port flushes order `Atom`
-    /// and `Record` symbols by canonical UTF-8 name rather than numeric `SymId` (`S2-10`).
+    /// and `Record` symbols by canonical UTF-8 name rather than numeric `SymId`.
     #[must_use]
     pub const fn with_interner(mut self, interner: &'a Interner) -> Self {
         self.interner = Some(interner);
@@ -133,7 +133,7 @@ impl<'a> EvalSession<'a, '_> {
     }
 
     /// Enables recording of definedness-`fix` key attempt order for schedule-diversity
-    /// testing (`S2-24`).
+    /// testing.
     #[must_use]
     pub fn with_fix_trace(mut self) -> Self {
         self.fix_trace = Some(Vec::new());
@@ -147,25 +147,24 @@ impl<'a> EvalSession<'a, '_> {
         self.fix_trace.as_deref().unwrap_or(&[])
     }
 
-    /// Computes and caches the free-variable set for `(root, bound)` and builds
-    /// the captured environment from `self.env` + active family captures (`S2-37`).
+    /// Computes and caches the intrinsic free-variable set for `root`
+    /// and builds the captured environment excluding `bound`.
     pub(crate) fn capture_free_vars(
         &mut self,
         root: TermId,
         bound: &[SymId],
     ) -> BTreeMap<SymId, Value> {
-        let key = (root, bound.to_vec());
-        let fvs = if let Some(cached) = self.fv_cache.get(&key) {
-            cached.clone()
-        } else {
-            let computed: Vec<SymId> = free_vars(self.arena, root, bound).into_iter().collect();
-            self.fv_cache.insert(key, computed.clone());
-            computed
-        };
+        let fvs = free_vars_memoized(self.arena, root, &mut self.intrinsic_fv_cache);
+        let active_cap = self.active_cap_fids.last().copied().flatten();
         let mut captures = BTreeMap::new();
-        for sym in fvs {
-            if let Some(val) = self.lookup_var_ref(sym) {
-                captures.insert(sym, val.clone());
+        for &sym in fvs {
+            if !bound.contains(&sym) {
+                let val_ref = self.env.get(&sym).or_else(|| {
+                    active_cap.and_then(|fid| self.families.captures_of(fid)?.get(&sym))
+                });
+                if let Some(val) = val_ref {
+                    captures.insert(sym, val.clone());
+                }
             }
         }
         captures
@@ -177,13 +176,15 @@ impl<'a> EvalSession<'a, '_> {
         self.active_fixes.iter().any(|(id, _)| *id == fid)
     }
 
-    /// Returns `true` once the current `fix` attempt has hit at least one
-    /// undefined dependency and is continuing solely to discover sibling deps.
+    /// Returns `true` once the current (or any enclosing) `fix` attempt has hit
+    /// at least one undefined dependency and is continuing speculatively.
     #[must_use]
     pub(crate) fn in_fix_discovery(&self) -> bool {
-        self.fix_discovery
-            .as_ref()
-            .is_some_and(|d| !d.deps.is_empty())
+        self.outer_pending_count > 0
+            || self
+                .fix_discovery
+                .as_ref()
+                .is_some_and(|d| !d.deps.is_empty())
     }
 
     /// Records `key` as an undefined dependency of `fix_id` if multi-dep discovery
@@ -192,14 +193,18 @@ impl<'a> EvalSession<'a, '_> {
         if let Some(disc) = &mut self.fix_discovery
             && disc.fix_id == fix_id
         {
+            let was_empty = disc.deps.is_empty();
             disc.record(key.clone());
+            if was_empty && !disc.deps.is_empty() {
+                self.outer_pending_count = self.outer_pending_count.saturating_add(1);
+            }
             return true;
         }
         false
     }
 
     /// Borrows `sym` from local `self.env` first, then from the active family's
-    /// arena-owned `captures` map without cloning the map (`S2-37`).
+    /// arena-owned `captures` map without cloning the map.
     #[must_use]
     pub(crate) fn lookup_var_ref(&self, sym: SymId) -> Option<&Value> {
         if let Some(v) = self.env.get(&sym) {
@@ -296,10 +301,9 @@ impl<'a> EvalSession<'a, '_> {
 
     /// Undoes all cache and inner-`fix` mutations recorded since `mark`.
     pub(crate) fn rollback_cache_journal(&mut self, mark: usize) {
-        while self.cache_journal.len() > mark {
-            let Some(entry) = self.cache_journal.pop() else {
-                break;
-            };
+        while self.cache_journal.len() > mark
+            && let Some(entry) = self.cache_journal.pop()
+        {
             match entry {
                 CacheUndo::FamInsert(fid, k) => {
                     if let Some(LazyFamilyNode::Fam { cache, .. }) = self.families.get_mut(fid) {
@@ -363,35 +367,29 @@ impl<'a> EvalSession<'a, '_> {
         mut deps: Vec<Value>,
         result: Result<EvalOutcome, KernelError>,
     ) -> Result<AttemptResult, EvalBreak> {
-        if let Err(KernelError::OutOfFuel) = result {
-            self.ports.rollback_tx(tx_mark);
-            self.rollback_cache_journal(journal_mark);
-            return Err(EvalBreak::Err(KernelError::OutOfFuel));
-        }
-        if let Ok(EvalOutcome::UndefinedDep {
-            fix_id: dep_fix,
-            key: dep_key,
-        }) = result
-        {
-            self.ports.rollback_tx(tx_mark);
-            self.rollback_cache_journal(journal_mark);
-            if dep_fix == fix_id {
-                if !is_fix_pending(&dep_key) && !deps.contains(&dep_key) {
-                    deps.push(dep_key);
-                }
-                return Ok(AttemptResult::Deferred(deps));
-            }
-            return Err(EvalBreak::UndefinedDep {
+        match result {
+            Ok(EvalOutcome::UndefinedDep {
                 fix_id: dep_fix,
                 key: dep_key,
-            });
-        }
-        if !deps.is_empty() {
-            self.ports.rollback_tx(tx_mark);
-            self.rollback_cache_journal(journal_mark);
-            return Ok(AttemptResult::Deferred(deps));
-        }
-        match result {
+            }) => {
+                self.ports.rollback_tx(tx_mark);
+                self.rollback_cache_journal(journal_mark);
+                if dep_fix == fix_id {
+                    if !value_contains_fix_pending(&dep_key) && !deps.contains(&dep_key) {
+                        deps.push(dep_key);
+                    }
+                    return Ok(AttemptResult::Deferred(deps));
+                }
+                Err(EvalBreak::UndefinedDep {
+                    fix_id: dep_fix,
+                    key: dep_key,
+                })
+            }
+            _ if !deps.is_empty() => {
+                self.ports.rollback_tx(tx_mark);
+                self.rollback_cache_journal(journal_mark);
+                Ok(AttemptResult::Deferred(deps))
+            }
             Ok(EvalOutcome::Value(val)) => {
                 let pushes = self.ports.take_tx(tx_mark);
                 if self.tx_journal_depth == 0 {
@@ -404,19 +402,18 @@ impl<'a> EvalSession<'a, '_> {
                 self.rollback_cache_journal(journal_mark);
                 Err(EvalBreak::Err(err))
             }
-            Ok(EvalOutcome::UndefinedDep { .. }) => Err(EvalBreak::Err(KernelError::OutOfFuel)),
         }
     }
 
     /// Evaluates a read `fix_id[key]` when `fix_id` is currently active on
     /// `self.active_fixes`, returning either the defined value, the domain miss
-    /// atom, the discovery placeholder atom (`S2-38`), or `EvalBreak::UndefinedDep`.
+    /// atom, the discovery placeholder atom, or `EvalBreak::UndefinedDep`.
     pub(crate) fn lookup_active_fix_value(
         &mut self,
         fix_id: FamilyId,
         key: &Value,
     ) -> Result<Value, EvalBreak> {
-        if is_fix_pending(key) {
+        if self.in_fix_discovery() && value_contains_fix_pending(key) {
             return Ok(fix_pending_atom());
         }
         if let Some(val) = self.lookup_defined_entry(fix_id, key) {

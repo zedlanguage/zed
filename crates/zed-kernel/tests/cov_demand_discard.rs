@@ -170,10 +170,20 @@ fn discard_top_down_demand_cache_captures_and_gen_lookups() {
         pred: td_pred,
         mode: DiscardMode::TopDown,
     });
-    assert!(matches!(
+    let expected_lvl3 = BTreeMap::from([
+        (Value::Str("keep".into()), Value::Int(Int::from(7))),
+        (Value::Str("bound".into()), Value::Str("bound".into())),
+        (Value::Str("atom".into()), Value::atom(atoms.invalid)),
+    ]);
+    let expected_lvl2 = BTreeMap::from([
+        (Value::Str("sub".into()), Value::Family(expected_lvl3)),
+        (Value::Str("leaf".into()), Value::Int(Int::from(1))),
+    ]);
+    let expected_lvl1 = BTreeMap::from([(Value::Str("root".into()), Value::Family(expected_lvl2))]);
+    assert_eq!(
         eval(&arena, td_disc, &mut env, atoms).unwrap(),
-        Value::Family(_)
-    ));
+        Value::Family(expected_lvl1)
+    );
 
     let is_v1 = arena.alloc(Term::Prim {
         prim: Prim::Eq,

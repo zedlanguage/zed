@@ -3,7 +3,7 @@
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
-use crate::analysis::has_eager_port_push;
+use crate::analysis::has_eager_port_push_with_captures;
 use crate::error::KernelError;
 use crate::eval::{
     EvalBreak, EvalSession, FoldOpEval, FrameResult, StepTarget, break_to_frame_result,
@@ -16,6 +16,7 @@ use crate::value::Value;
 impl EvalSession<'_, '_> {
     pub(crate) fn step_eval_generator(
         &mut self,
+        tid: TermId,
         term: &Term,
         frames: &mut Vec<Frame>,
     ) -> Result<StepTarget, KernelError> {
@@ -71,6 +72,7 @@ impl EvalSession<'_, '_> {
                 policy,
             } => {
                 frames.push(Frame::FoldSource {
+                    fold_tid: tid,
                     op: *op,
                     identity: *identity,
                     depth: *depth,
@@ -110,14 +112,16 @@ impl EvalSession<'_, '_> {
                 break_to_frame_result(self.apply_discard_source(val, key_var, val_var, pred, mode))
             }
             Frame::FoldSource {
+                fold_tid,
                 op,
                 identity,
                 depth,
                 policy,
             } => break_to_frame_result(
-                self.apply_fold_source(val, op, identity, depth, policy, frames),
+                self.apply_fold_source(fold_tid, val, op, identity, depth, policy, frames),
             ),
             Frame::FoldOpVal {
+                fold_tid,
                 source,
                 consumes_atoms,
                 identity,
@@ -129,16 +133,19 @@ impl EvalSession<'_, '_> {
                     consumes_atoms,
                 };
                 break_to_frame_result(
-                    self.apply_fold_with_op(source, op_kind, identity, depth, policy, frames),
+                    self.apply_fold_with_op(
+                        fold_tid, source, op_kind, identity, depth, policy, frames,
+                    ),
                 )
             }
             Frame::FoldIdentity {
+                fold_tid,
                 source,
                 op_kind,
                 depth,
                 policy,
             } => break_to_frame_result(
-                self.eval_fold_value(source, op_kind, Some(val), depth, policy)
+                self.eval_fold_value(Some(fold_tid), source, op_kind, Some(val), depth, policy)
                     .map(|res| FrameResult::Next(StepTarget::Apply(res))),
             ),
             other => self.step_apply_fix_gen_frame(other, val, frames),
@@ -158,6 +165,8 @@ impl EvalSession<'_, '_> {
             return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
         };
         let captures = self.capture_free_vars(body, &[key_var]);
+        let eager = !self.families.is_unbounded(dom_id)
+            && has_eager_port_push_with_captures(self.arena, body, self.ports, &captures);
         let fam_id = self.families.alloc(LazyFamilyNode::Fam {
             domain: dom_id,
             key_var,
@@ -165,8 +174,11 @@ impl EvalSession<'_, '_> {
             captures,
             cache: FastHashMap::default(),
         });
-        if !self.families.is_unbounded(dom_id) && has_eager_port_push(self.arena, body, self.ports)
-        {
+        if !self.pure_stack.is_empty() {
+            let kp = self.current_keypath();
+            self.families.record_origin_keypath(fam_id, kp);
+        }
+        if eager {
             let forced = self.materialize_family_id(fam_id)?;
             return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(forced))));
         }
@@ -194,39 +206,53 @@ impl EvalSession<'_, '_> {
         if let Some(vv) = val_var {
             bound.push(vv);
         }
-        let node = if is_id_key {
+        let (node, eager) = if is_id_key {
             let Some(nv) = new_val else {
                 return Ok(FrameResult::Next(StepTarget::Apply(Value::Lazy(src_id))));
             };
             let captures = self.capture_free_vars(nv, &bound);
-            LazyFamilyNode::Map {
-                source: src_id,
-                key_var,
-                val_var,
-                new_val: nv,
-                captures,
-                cache: FastHashMap::default(),
-            }
+            let eager = !self.families.is_unbounded(src_id)
+                && has_eager_port_push_with_captures(self.arena, nv, self.ports, &captures);
+            (
+                LazyFamilyNode::Map {
+                    source: src_id,
+                    key_var,
+                    val_var,
+                    new_val: nv,
+                    captures,
+                    cache: FastHashMap::default(),
+                },
+                eager,
+            )
         } else {
             let mut captures = self.capture_free_vars(new_key, &bound);
             if let Some(nv) = new_val {
                 captures.extend(self.capture_free_vars(nv, &bound));
             }
-            LazyFamilyNode::Reindex {
-                source: src_id,
-                key_var,
-                val_var,
-                new_key,
-                new_val,
-                witness,
-                captures,
-                materialized: None,
-            }
+            let eager = !self.families.is_unbounded(src_id)
+                && (has_eager_port_push_with_captures(self.arena, new_key, self.ports, &captures)
+                    || new_val.is_some_and(|nv| {
+                        has_eager_port_push_with_captures(self.arena, nv, self.ports, &captures)
+                    }));
+            (
+                LazyFamilyNode::Reindex {
+                    source: src_id,
+                    key_var,
+                    val_var,
+                    new_key,
+                    new_val,
+                    witness,
+                    captures,
+                    materialized: None,
+                },
+                eager,
+            )
         };
         let fam_id = self.families.alloc(node);
-        let eager = !self.families.is_unbounded(src_id)
-            && (has_eager_port_push(self.arena, new_key, self.ports)
-                || new_val.is_some_and(|nv| has_eager_port_push(self.arena, nv, self.ports)));
+        if !self.pure_stack.is_empty() {
+            let kp = self.current_keypath();
+            self.families.record_origin_keypath(fam_id, kp);
+        }
         if eager {
             let forced = self.materialize_family_id(fam_id)?;
             return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(forced))));
@@ -249,6 +275,8 @@ impl EvalSession<'_, '_> {
             return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
         };
         let captures = self.capture_free_vars(pred, &[key_var, val_var]);
+        let eager = !self.families.is_unbounded(src_id)
+            && has_eager_port_push_with_captures(self.arena, pred, self.ports, &captures);
         let fam_id = self.families.alloc(LazyFamilyNode::Discard {
             source: src_id,
             key_var,
@@ -258,16 +286,24 @@ impl EvalSession<'_, '_> {
             captures,
             decided: FastHashMap::default(),
         });
-        if !self.families.is_unbounded(src_id) && has_eager_port_push(self.arena, pred, self.ports)
-        {
+        if !self.pure_stack.is_empty() {
+            let kp = self.current_keypath();
+            self.families.record_origin_keypath(fam_id, kp);
+        }
+        if eager {
             let forced = self.materialize_family_id(fam_id)?;
             return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(forced))));
         }
         Ok(FrameResult::Next(StepTarget::Apply(Value::Lazy(fam_id))))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unpacks Term::Fold metadata alongside fold_tid for per-node provenance"
+    )]
     fn apply_fold_source(
         &mut self,
+        fold_tid: TermId,
         val: Value,
         op: FoldOp,
         identity: Option<TermId>,
@@ -280,6 +316,7 @@ impl EvalSession<'_, '_> {
         }
         match op {
             FoldOp::Prim(prim) => self.apply_fold_with_op(
+                fold_tid,
                 val,
                 FoldOpEval::Prim(prim),
                 identity,
@@ -292,6 +329,7 @@ impl EvalSession<'_, '_> {
                 consumes_atoms,
             } => {
                 frames.push(Frame::FoldOpVal {
+                    fold_tid,
                     source: val,
                     consumes_atoms,
                     identity,
@@ -303,8 +341,13 @@ impl EvalSession<'_, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unpacks Term::Fold metadata alongside fold_tid for per-node provenance"
+    )]
     fn apply_fold_with_op(
         &mut self,
+        fold_tid: TermId,
         source: Value,
         op_kind: FoldOpEval,
         identity: Option<TermId>,
@@ -314,6 +357,7 @@ impl EvalSession<'_, '_> {
     ) -> Result<FrameResult, EvalBreak> {
         if let Some(id_term) = identity {
             frames.push(Frame::FoldIdentity {
+                fold_tid,
                 source,
                 op_kind,
                 depth,
@@ -321,7 +365,7 @@ impl EvalSession<'_, '_> {
             });
             Ok(FrameResult::Next(StepTarget::Eval(id_term)))
         } else {
-            let res = self.eval_fold_value(source, op_kind, None, depth, policy)?;
+            let res = self.eval_fold_value(Some(fold_tid), source, op_kind, None, depth, policy)?;
             Ok(FrameResult::Next(StepTarget::Apply(res)))
         }
     }

@@ -27,6 +27,7 @@ impl Parser<'_> {
             }
             TokenKind::StringLit => {
                 self.bump();
+                self.validate_string_interpolations(tok.span);
                 let sym = self.intern_span(tok.span);
                 self.arena.alloc_expr(Expr::String(sym), tok.span)
             }
@@ -284,7 +285,13 @@ impl Parser<'_> {
             let arm_start = self.current().span;
             let pat = self.parse_pat();
             let guard = if self.eat_ident_word("where") {
-                Some(self.parse_expr12(false))
+                if !self.enter_depth() {
+                    Some(self.arena.alloc_expr(Expr::Error, self.current().span))
+                } else {
+                    let g = self.parse_expr12(false);
+                    self.leave_depth();
+                    Some(g)
+                }
             } else {
                 None
             };
@@ -411,6 +418,61 @@ impl Parser<'_> {
             return true;
         }
         false
+    }
+
+    /// Lexes and parses every direct `${...}` interpolation hole inside a string
+    /// literal with original source offsets and shared nesting-depth protection.
+    pub(crate) fn validate_string_interpolations(&mut self, tok_span: zed_span::Span) {
+        let holes = crate::lexer::extract_direct_string_holes(
+            self.source,
+            tok_span.start.as_usize(),
+            tok_span.end.as_usize(),
+        );
+        if holes.is_empty() {
+            return;
+        }
+        for (hole_start, hole_end) in holes {
+            if !self.enter_depth() {
+                return;
+            }
+            let lexed = crate::lexer::lex_hole_slice(
+                tok_span.file,
+                self.source,
+                hole_start,
+                hole_end,
+                self.interner,
+            );
+            let mut sub = Parser::new_at_depth(
+                self.source,
+                &lexed.tokens,
+                self.interner,
+                lexed.errors,
+                self.depth(),
+            );
+            if sub.at_eof() {
+                if sub.errors.is_empty() {
+                    let close_end = (hole_end + 1).min(self.source.len());
+                    let span = zed_span::Span::new(
+                        tok_span.file,
+                        zed_span::BytePos(u32::try_from(hole_end).unwrap_or(u32::MAX)),
+                        zed_span::BytePos(u32::try_from(close_end).unwrap_or(u32::MAX)),
+                    );
+                    sub.push_error(crate::token::SyntaxError::UnexpectedToken {
+                        expected: "expression",
+                        found: "}".to_owned(),
+                        span,
+                    });
+                }
+            } else {
+                let _ = sub.parse_expr();
+                if !sub.at_eof() {
+                    let tok = sub.current();
+                    sub.error_unexpected("`}`", tok);
+                }
+            }
+            self.errors.extend(sub.errors);
+            self.leave_depth();
+        }
     }
 }
 

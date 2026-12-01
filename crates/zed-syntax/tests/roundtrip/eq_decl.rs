@@ -1,21 +1,30 @@
-//! Span-insensitive structural equality for declarations and statements.
+//! Iterative span-insensitive structural equality for declarations and statements.
 
 use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, Param, Stmt, StmtId, StructField};
 
-use super::eq_expr::{expr_eq, opt_expr_eq};
-use super::eq_ty_pat::{opt_ty_eq, ty_eq};
+use super::eq_expr::{EqTask, push_opt_expr, push_opt_ty, run_eq};
 
-fn annot_eq(a: &AstArena, x: &Annot, b: &AstArena, y: &Annot) -> bool {
+pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> bool {
+    run_eq(a, b, EqTask::Decl(d1, d2))
+}
+
+fn push_annot_eq(x: &Annot, y: &Annot, work: &mut Vec<EqTask>) -> bool {
     x.name == y.name
         && x.has_parens == y.has_parens
         && x.args.len() == y.args.len()
         && x.args
             .iter()
             .zip(&y.args)
-            .all(|(u, v)| u.label == v.label && opt_expr_eq(a, u.value, b, v.value))
+            .all(|(u, v)| u.label == v.label && push_opt_expr(u.value, v.value, work))
 }
 
-pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> bool {
+pub(crate) fn push_decl_eq(
+    a: &AstArena,
+    d1: DeclId,
+    b: &AstArena,
+    d2: DeclId,
+    work: &mut Vec<EqTask>,
+) -> bool {
     match (a.decl(d1), b.decl(d2)) {
         (
             Some(Decl::Import {
@@ -51,7 +60,10 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                     .zip(tp2)
                     .all(|(x, y)| x.positional == y.positional && x.name == y.name)
                 && f1.len() == f2.len()
-                && f1.iter().zip(f2).all(|(x, y)| struct_field_eq(a, x, b, y))
+                && f1
+                    .iter()
+                    .zip(f2)
+                    .all(|(x, y)| push_struct_field_eq(x, y, work))
         }
         (
             Some(Decl::TypeAlias {
@@ -67,14 +79,18 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 ty: t2,
             }),
         ) => {
-            l1 == l2
-                && n1 == n2
-                && tp1.len() == tp2.len()
-                && tp1
+            if l1 != l2
+                || n1 != n2
+                || tp1.len() != tp2.len()
+                || !tp1
                     .iter()
                     .zip(tp2)
                     .all(|(x, y)| x.positional == y.positional && x.name == y.name)
-                && ty_eq(a, *t1, b, *t2)
+            {
+                return false;
+            }
+            work.push(EqTask::Type(*t1, *t2));
+            true
         }
         (
             Some(Decl::Function {
@@ -94,15 +110,20 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 tests: ts2,
             }),
         ) => {
-            l1 == l2
-                && n1 == n2
-                && params_eq(a, p1, b, p2)
-                && opt_ty_eq(a, *r1, b, *r2)
-                && expr_eq(a, *b1, b, *b2)
-                && ts1.len() == ts2.len()
-                && ts1.iter().zip(ts2).all(|(x, y)| {
-                    expr_eq(a, x.input, b, y.input) && expr_eq(a, x.expected, b, y.expected)
-                })
+            if l1 != l2
+                || n1 != n2
+                || ts1.len() != ts2.len()
+                || !push_params_eq(p1, p2, work)
+                || !push_opt_ty(*r1, *r2, work)
+            {
+                return false;
+            }
+            work.push(EqTask::Expr(*b1, *b2));
+            for (x, y) in ts1.iter().zip(ts2) {
+                work.push(EqTask::Expr(x.input, y.input));
+                work.push(EqTask::Expr(x.expected, y.expected));
+            }
+            true
         }
         (
             Some(Decl::Method {
@@ -124,16 +145,21 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 tests: ts2,
             }),
         ) => {
-            l1 == l2
-                && rc1 == rc2
-                && n1 == n2
-                && params_eq(a, p1, b, p2)
-                && opt_ty_eq(a, *r1, b, *r2)
-                && expr_eq(a, *b1, b, *b2)
-                && ts1.len() == ts2.len()
-                && ts1.iter().zip(ts2).all(|(x, y)| {
-                    expr_eq(a, x.input, b, y.input) && expr_eq(a, x.expected, b, y.expected)
-                })
+            if l1 != l2
+                || rc1 != rc2
+                || n1 != n2
+                || ts1.len() != ts2.len()
+                || !push_params_eq(p1, p2, work)
+                || !push_opt_ty(*r1, *r2, work)
+            {
+                return false;
+            }
+            work.push(EqTask::Expr(*b1, *b2));
+            for (x, y) in ts1.iter().zip(ts2) {
+                work.push(EqTask::Expr(x.input, y.input));
+                work.push(EqTask::Expr(x.expected, y.expected));
+            }
+            true
         }
         (
             Some(Decl::Bind {
@@ -148,7 +174,13 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 ty: t2,
                 value: v2,
             }),
-        ) => l1 == l2 && tg1 == tg2 && opt_ty_eq(a, *t1, b, *t2) && expr_eq(a, *v1, b, *v2),
+        ) => {
+            if l1 != l2 || tg1 != tg2 || !push_opt_ty(*t1, *t2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
         (
             Some(Decl::Push {
                 target: t1,
@@ -158,7 +190,13 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 target: t2,
                 value: v2,
             }),
-        ) => t1 == t2 && expr_eq(a, *v1, b, *v2),
+        ) => {
+            if t1 != t2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
         (
             Some(Decl::Annotated {
                 annots: a1,
@@ -169,11 +207,13 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 decl: x2,
             }),
         ) => {
-            a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(u, v)| annot_eq(a, u, b, v))
-                && decl_eq(a, *x1, b, *x2)
+            if a1.len() != a2.len() || !a1.iter().zip(a2).all(|(u, v)| push_annot_eq(u, v, work)) {
+                return false;
+            }
+            work.push(EqTask::Decl(*x1, *x2));
+            true
         }
-        (Some(Decl::UnitAnnot(x)), Some(Decl::UnitAnnot(y))) => annot_eq(a, x, b, y),
+        (Some(Decl::UnitAnnot(x)), Some(Decl::UnitAnnot(y))) => push_annot_eq(x, y, work),
         (
             Some(Decl::Signature {
                 local: l1,
@@ -185,14 +225,23 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
                 name: n2,
                 ty: t2,
             }),
-        ) => l1 == l2 && n1 == n2 && ty_eq(a, *t1, b, *t2),
-        (Some(Decl::Expr(e1)), Some(Decl::Expr(e2))) => expr_eq(a, *e1, b, *e2),
+        ) => {
+            if l1 != l2 || n1 != n2 {
+                return false;
+            }
+            work.push(EqTask::Type(*t1, *t2));
+            true
+        }
+        (Some(Decl::Expr(e1)), Some(Decl::Expr(e2))) => {
+            work.push(EqTask::Expr(*e1, *e2));
+            true
+        }
         (Some(Decl::Error), Some(Decl::Error)) => true,
         _ => false,
     }
 }
 
-fn struct_field_eq(a: &AstArena, f1: &StructField, b: &AstArena, f2: &StructField) -> bool {
+fn push_struct_field_eq(f1: &StructField, f2: &StructField, work: &mut Vec<EqTask>) -> bool {
     match (f1, f2) {
         (
             StructField::Typed {
@@ -209,7 +258,13 @@ fn struct_field_eq(a: &AstArena, f1: &StructField, b: &AstArena, f2: &StructFiel
                 default: d2,
                 ..
             },
-        ) => l1 == l2 && n1 == n2 && ty_eq(a, *t1, b, *t2) && opt_expr_eq(a, *d1, b, *d2),
+        ) => {
+            if l1 != l2 || n1 != n2 || !push_opt_expr(*d1, *d2, work) {
+                return false;
+            }
+            work.push(EqTask::Type(*t1, *t2));
+            true
+        }
         (
             StructField::Import {
                 path: p1, args: a1, ..
@@ -220,26 +275,32 @@ fn struct_field_eq(a: &AstArena, f1: &StructField, b: &AstArena, f2: &StructFiel
         ) => {
             p1 == p2
                 && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| x.name == y.name && ty_eq(a, x.ty, b, y.ty))
+                && a1.iter().zip(a2).all(|(x, y)| {
+                    work.push(EqTask::Type(x.ty, y.ty));
+                    x.name == y.name
+                })
         }
         _ => false,
     }
 }
 
-pub(crate) fn params_eq(a: &AstArena, p1: &[Param], b: &AstArena, p2: &[Param]) -> bool {
+pub(crate) fn push_params_eq(p1: &[Param], p2: &[Param], work: &mut Vec<EqTask>) -> bool {
     p1.len() == p2.len()
         && p1.iter().zip(p2).all(|(x, y)| {
             x.positional == y.positional
                 && x.name == y.name
-                && opt_ty_eq(a, x.ty, b, y.ty)
-                && opt_expr_eq(a, x.default, b, y.default)
+                && push_opt_ty(x.ty, y.ty, work)
+                && push_opt_expr(x.default, y.default, work)
         })
 }
 
-pub(crate) fn stmt_eq(a: &AstArena, s1: StmtId, b: &AstArena, s2: StmtId) -> bool {
+pub(crate) fn push_stmt_eq(
+    a: &AstArena,
+    s1: StmtId,
+    b: &AstArena,
+    s2: StmtId,
+    work: &mut Vec<EqTask>,
+) -> bool {
     match (a.stmt(s1), b.stmt(s2)) {
         (
             Some(Stmt::Bind {
@@ -252,9 +313,21 @@ pub(crate) fn stmt_eq(a: &AstArena, s1: StmtId, b: &AstArena, s2: StmtId) -> boo
                 ty: t2,
                 value: v2,
             }),
-        ) => tg1 == tg2 && opt_ty_eq(a, *t1, b, *t2) && expr_eq(a, *v1, b, *v2),
+        ) => {
+            if tg1 != tg2 || !push_opt_ty(*t1, *t2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
         (Some(Stmt::Return(xs)), Some(Stmt::Return(ys))) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| expr_eq(a, x, b, y))
+            if xs.len() != ys.len() {
+                return false;
+            }
+            for (&x, &y) in xs.iter().zip(ys) {
+                work.push(EqTask::Expr(x, y));
+            }
+            true
         }
         (
             Some(Stmt::Push {
@@ -265,9 +338,21 @@ pub(crate) fn stmt_eq(a: &AstArena, s1: StmtId, b: &AstArena, s2: StmtId) -> boo
                 target: t2,
                 value: v2,
             }),
-        ) => t1 == t2 && expr_eq(a, *v1, b, *v2),
-        (Some(Stmt::Expr(e1)), Some(Stmt::Expr(e2))) => expr_eq(a, *e1, b, *e2),
-        (Some(Stmt::Decl(d1)), Some(Stmt::Decl(d2))) => decl_eq(a, *d1, b, *d2),
+        ) => {
+            if t1 != t2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
+        (Some(Stmt::Expr(e1)), Some(Stmt::Expr(e2))) => {
+            work.push(EqTask::Expr(*e1, *e2));
+            true
+        }
+        (Some(Stmt::Decl(d1)), Some(Stmt::Decl(d2))) => {
+            work.push(EqTask::Decl(*d1, *d2));
+            true
+        }
         (Some(Stmt::Error), Some(Stmt::Error)) => true,
         _ => false,
     }

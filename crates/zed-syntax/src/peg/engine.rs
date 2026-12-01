@@ -9,76 +9,11 @@
 
 use super::compile::{ClauseId, CompiledClause, CompiledPeg, PegExecError, RuleId};
 use super::memo::SparseMemo;
+use super::tree::{MatchId, PegTree, RawChild, RawTreeBuilder};
 
-/// Maximum rule recursion depth before returning [`PegExecError::NestingTooDeep`].
-const MAX_PEG_DEPTH: u32 = 512;
-
-/// Compact `Copy` handle for a matched rule node in [`PegTree`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MatchId(pub u32);
-
-/// Single matched rule node stored inside [`PegTree`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MatchNode {
-    /// Rule that matched.
-    pub rule: RuleId,
-    /// Starting byte offset in the input string.
-    pub start: u32,
-    /// Matched byte length.
-    pub len: u32,
-    children_start: u32,
-    children_len: u32,
-}
-
-/// Flat arena parse DAG produced by [`PegParseResult`].
-///
-/// Taller left-recursive matches share shorter matches by [`MatchId`] without
-/// subtree cloning or recursive `Drop` stack frames.
-#[derive(Clone, Debug, Default)]
-pub struct PegTree {
-    nodes: Vec<MatchNode>,
-    child_pool: Vec<MatchId>,
-}
-
-impl PegTree {
-    /// Borrows a [`MatchNode`] by handle.
-    #[must_use]
-    pub fn node(&self, id: MatchId) -> Option<MatchNode> {
-        self.nodes.get(id.0 as usize).copied()
-    }
-
-    /// Returns the direct child rule matches of `id` in source order.
-    #[must_use]
-    pub fn children(&self, id: MatchId) -> &[MatchId] {
-        let Some(node) = self.node(id) else {
-            return &[];
-        };
-        let start = node.children_start as usize;
-        let end = start + node.children_len as usize;
-        self.child_pool.get(start..end).unwrap_or(&[])
-    }
-
-    /// Returns the total number of allocated match nodes.
-    #[must_use]
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    fn alloc(&mut self, rule: RuleId, start: usize, len: usize, children: &[MatchId]) -> MatchId {
-        let c_start = u32::try_from(self.child_pool.len()).unwrap_or(u32::MAX);
-        let c_len = u32::try_from(children.len()).unwrap_or(u32::MAX);
-        self.child_pool.extend_from_slice(children);
-        let id = MatchId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
-        self.nodes.push(MatchNode {
-            rule,
-            start: u32::try_from(start).unwrap_or(u32::MAX),
-            len: u32::try_from(len).unwrap_or(u32::MAX),
-            children_start: c_start,
-            children_len: c_len,
-        });
-        id
-    }
-}
+/// Maximum combined rule and clause recursion depth before returning
+/// [`PegExecError::NestingTooDeep`].
+const MAX_PEG_DEPTH: u32 = 1024;
 
 /// Execution telemetry recorded during a [`CompiledPeg::parse`] run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,7 +142,7 @@ impl CompiledPeg {
             input,
             bytes: input.as_bytes(),
             memo: SparseMemo::new(),
-            tree: PegTree::default(),
+            builder: RawTreeBuilder::default(),
             child_stack: Vec::new(),
             stats: PegParseStats::default(),
             depth: 0,
@@ -224,11 +159,12 @@ impl CompiledPeg {
             RuleOutcome::Mismatch => (None, 0),
             RuleOutcome::Matched { len, node } => (Some(node), len),
         };
+        let tree = engine.builder.finish(root);
         Ok(PegParseResult {
             root,
             matched_len,
             full_match: root.is_some() && matched_len == input.len(),
-            tree: engine.tree,
+            tree,
             stats: engine.stats,
         })
     }
@@ -239,8 +175,8 @@ struct PegEngine<'a> {
     input: &'a str,
     bytes: &'a [u8],
     memo: SparseMemo,
-    tree: PegTree,
-    child_stack: Vec<MatchId>,
+    builder: RawTreeBuilder,
+    child_stack: Vec<RawChild>,
     stats: PegParseStats,
     depth: u32,
     depth_exceeded: bool,
@@ -294,7 +230,7 @@ impl PegEngine<'_> {
                 Some(end_pos) if !self.depth_exceeded => {
                     let len = end_pos - pos;
                     let node = self
-                        .tree
+                        .builder
                         .alloc(rule, pos, len, &self.child_stack[stack_base..]);
                     RuleOutcome::Matched { len, node }
                 }
@@ -338,6 +274,17 @@ impl PegEngine<'_> {
         if self.depth_exceeded {
             return None;
         }
+        if self.depth >= MAX_PEG_DEPTH {
+            self.depth_exceeded = true;
+            return None;
+        }
+        self.depth += 1;
+        let out = self.eval_clause_inner(clause, pos);
+        self.depth -= 1;
+        out
+    }
+
+    fn eval_clause_inner(&mut self, clause: ClauseId, pos: usize) -> Option<usize> {
         match self.grammar.clauses[clause.0 as usize] {
             CompiledClause::Choice { start, len } => self.eval_choice(start, len, pos),
             CompiledClause::Seq { start, len } => self.eval_seq(start, len, pos),
@@ -375,12 +322,9 @@ impl PegEngine<'_> {
                 RuleOutcome::Mismatch => None,
                 RuleOutcome::Matched { len, node } => {
                     if transparent {
-                        let start = self.tree.nodes[node.0 as usize].children_start as usize;
-                        let count = self.tree.nodes[node.0 as usize].children_len as usize;
-                        self.child_stack
-                            .extend_from_slice(&self.tree.child_pool[start..start + count]);
+                        self.child_stack.push(RawChild::Splice(node));
                     } else {
-                        self.child_stack.push(node);
+                        self.child_stack.push(RawChild::Node(node));
                     }
                     Some(pos + len)
                 }

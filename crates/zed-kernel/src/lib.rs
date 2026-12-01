@@ -14,39 +14,54 @@
 //! 7. `Port` — sole boundary to the outside world
 
 pub mod analysis;
+mod analysis_ports;
 mod coll_prims;
 mod coll_seq_prims;
 pub mod error;
 pub mod eval;
+mod eval_dispatch;
 mod eval_fix_gen;
 mod eval_frames;
 mod eval_gen;
 pub mod family;
 mod family_demand;
+mod family_demand_ops;
 mod family_discard;
 mod family_fold;
+mod family_mat;
+mod family_ops;
 mod family_prims;
+mod family_queries;
 mod family_stream;
+mod family_stream_step;
 pub mod fix;
+mod fix_bounded;
 mod fix_tx;
 mod gen_eval;
 pub mod keypath;
 mod keypath_hash;
 pub mod lineage;
+mod lineage_hooks;
 mod pmap;
 pub mod port;
+mod port_policy;
 pub mod prim;
+mod pseq;
 pub mod reduce;
 mod remap_prims;
 pub mod term;
+mod term_hash;
+mod term_hash_nodes;
 mod term_prim;
 pub mod value;
 mod value_ord;
+mod value_ord_traits;
+mod value_traits;
 
 use std::collections::BTreeMap;
 
 use zed_hash::Digest;
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 
 pub use crate::analysis::{collect_pattern_bindings, free_vars};
 pub use crate::error::{BuiltinAtoms, KernelError};
@@ -54,7 +69,7 @@ pub use crate::eval::{EvalConfig, EvalSession};
 pub use crate::family::{FamilyArena, LazyFamilyNode};
 pub use crate::fix::FixSchedule;
 pub use crate::keypath::{FactAddr, KeyPath, KeyStep, Origin, OriginKind};
-pub use crate::keypath_hash::term_node_digest;
+pub use crate::keypath_hash::{term_node_digest, term_node_digest_with_interner};
 pub use crate::lineage::{LineageEntry, LineageMap};
 pub use crate::port::{
     BufferedPush, Commutes, MemoryPorts, PortEntry, PortHost, PortTxMark, PureRegionCtx,
@@ -96,6 +111,46 @@ pub fn eval_with_ports(
 ) -> Result<Value, KernelError> {
     let taken_env = std::mem::take(env);
     let mut session = EvalSession::new(arena, taken_env, ports, atoms, config);
+    let res = session.eval(root);
+    *env = session.into_env();
+    res
+}
+
+/// Deterministic reference evaluator over [`TermArena`] with canonical UTF-8
+/// symbol ordering and interner-independent `#interchangeable` draws.
+pub fn eval_with_interner(
+    arena: &TermArena,
+    root: TermId,
+    env: &mut BTreeMap<SymId, Value>,
+    atoms: BuiltinAtoms,
+    interner: &Interner,
+) -> Result<Value, KernelError> {
+    let mut ports = MemoryPorts::new();
+    eval_with_ports_and_interner(
+        arena,
+        root,
+        env,
+        &mut ports,
+        atoms,
+        EvalConfig::default(),
+        interner,
+    )
+}
+
+/// Deterministic reference evaluator over [`TermArena`] with explicit port
+/// host, [`EvalConfig`], and canonical [`Interner`] resolution.
+pub fn eval_with_ports_and_interner(
+    arena: &TermArena,
+    root: TermId,
+    env: &mut BTreeMap<SymId, Value>,
+    ports: &mut dyn PortHost,
+    atoms: BuiltinAtoms,
+    config: EvalConfig,
+    interner: &Interner,
+) -> Result<Value, KernelError> {
+    let taken_env = std::mem::take(env);
+    let mut session =
+        EvalSession::new(arena, taken_env, ports, atoms, config).with_interner(interner);
     let res = session.eval(root);
     *env = session.into_env();
     res

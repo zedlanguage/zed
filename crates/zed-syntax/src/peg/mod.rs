@@ -9,13 +9,16 @@ mod compile;
 mod engine;
 mod memo;
 mod parse;
+mod tree;
 mod verify;
+mod verify_expr;
 
 use thiserror::Error;
 
 pub use compile::{ClauseId, CompiledPeg, PegExecError, RuleId};
-pub use engine::{MatchId, MatchNode, PegParseResult, PegParseStats, PegTree};
+pub use engine::{PegParseResult, PegParseStats};
 pub use parse::parse_peg;
+pub use tree::{MatchId, MatchNode, PegTree};
 pub use verify::verify_peg;
 
 /// Built-in terminal / lexical token names referenced by `syntax.peg` and
@@ -95,6 +98,45 @@ pub enum PegExpr {
     Literal(String),
     /// Character class `[...]`.
     CharClass(String),
+}
+
+impl Drop for PegExpr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_peg_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_peg_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn drain_peg_children(expr: &mut PegExpr, stack: &mut Vec<PegExpr>) {
+    match expr {
+        PegExpr::Choice(xs) | PegExpr::Seq(xs) => stack.append(xs),
+        PegExpr::SepList { item, sep } => {
+            stack.push(std::mem::replace(
+                item.as_mut(),
+                PegExpr::Literal(String::new()),
+            ));
+            stack.push(std::mem::replace(
+                sep.as_mut(),
+                PegExpr::Literal(String::new()),
+            ));
+        }
+        PegExpr::ZeroOrMore(e)
+        | PegExpr::OneOrMore(e)
+        | PegExpr::Optional(e)
+        | PegExpr::AndPred(e)
+        | PegExpr::NotPred(e)
+        | PegExpr::Wrapper { inner: e, .. } => {
+            stack.push(std::mem::replace(
+                e.as_mut(),
+                PegExpr::Literal(String::new()),
+            ));
+        }
+        PegExpr::Transparent(_) | PegExpr::Ref(_) | PegExpr::Literal(_) | PegExpr::CharClass(_) => {
+        }
+    }
 }
 
 /// Summary of one verified rule.

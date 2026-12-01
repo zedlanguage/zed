@@ -24,7 +24,9 @@ pub struct FamilyId(pub u32);
 ///
 /// Represents both finite intervals and unbounded open ranges `a ..` in O(1)
 /// space so demand-driven pipelines never materialize infinite domains.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Equality, ordering, and hashing compare normalized extensional domains so
+/// `(0..<2) == (0..=1)` and all empty ranges compare equal.
+#[derive(Clone, Debug)]
 pub struct IntRange {
     /// Inclusive lower bound.
     pub start: Int,
@@ -32,6 +34,18 @@ pub struct IntRange {
     pub end: Option<Int>,
     /// Whether `end` is inclusive (`..=`) or exclusive (`..<`).
     pub inclusive: bool,
+}
+
+impl IntRange {
+    /// Canonical extensional key: `None` for any empty range, `Some((start, last))`
+    /// where `last == None` denotes an open range `start..` and `Some(hi)` denotes `[start..=hi]`.
+    pub(crate) fn extensional_key(&self) -> Option<(&Int, Option<Int>)> {
+        if self.end.is_none() {
+            return Some((&self.start, None));
+        }
+        let last = self.last()?;
+        Some((&self.start, Some(last)))
+    }
 }
 
 impl IntRange {
@@ -156,7 +170,7 @@ pub struct Closure {
 ///
 /// Maps (`Family`) and `Record`s use `BTreeMap` so value ordering and equality
 /// are 100% deterministic across runs and platforms.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug)]
 pub enum Value {
     /// Unit value `()`.
     Unit,

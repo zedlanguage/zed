@@ -245,7 +245,12 @@ fn value_prim_reduce_family_patterns_app_and_analysis_edges() {
     assert!(!fa.is_interval_domain(conc_id));
     assert!(fa.is_interval_domain(fix_some));
     assert!(!fa.is_interval_domain(fix_none));
-    assert!(!fa.is_interval_domain(tk_id));
+    assert!(fa.is_interval_domain(tk_id));
+    let tk_zero = fa.alloc(LazyFamilyNode::Take {
+        source: rng_id,
+        limit: 0,
+    });
+    assert!(!fa.is_interval_domain(tk_zero));
     assert_eq!(cut_unbound_keypath(Value::UnboundKey), None);
     let mut km = BTreeMap::new();
     assert!(insert_keypath(&mut km, &[], i_one.clone()).is_ok());

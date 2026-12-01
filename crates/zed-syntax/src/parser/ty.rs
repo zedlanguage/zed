@@ -45,6 +45,18 @@ impl Parser<'_> {
         }
         let lhs = self.parse_type_or_or_diff();
         if let Some(partial) = self.eat_arrow_op() {
+            if matches!(
+                self.arena.ty(lhs),
+                Some(Type::Or(_) | Type::And(_) | Type::Diff { .. })
+            ) {
+                let op_span = self.prev_span();
+                let op_text = self.slice(op_span).to_owned();
+                self.push_error(crate::token::SyntaxError::UnexpectedToken {
+                    expected: "parenthesized union, intersection, or difference before `->` (write `(A | B) -> C` or `A | (B -> C)`)",
+                    found: op_text,
+                    span: op_span,
+                });
+            }
             let ret = self.parse_arrow_type();
             let span = start.merge(self.prev_span());
             let param = ArrowParam {
@@ -75,7 +87,7 @@ impl Parser<'_> {
     }
 
     /// Checks whether `(...)` at the current position is followed by `->` or `->?`
-    /// and holds arrow parameters (including `()`, `(x: T)`, `(A, B)`).
+    /// and holds arrow parameters (including `()`, `(x: T)`, `(A, B)`, and `(T,)`).
     fn try_parse_arrow_params(&mut self) -> Option<Vec<ArrowParam>> {
         if !self.at(TokenKind::LParen) {
             return None;
@@ -87,10 +99,25 @@ impl Parser<'_> {
         }
         let open_span = self.bump().span; // `(`
         let mut params = Vec::new();
+        let mut first_had_comma = false;
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
             let positional = self.eat_kw(Keyword::Positional).is_some();
-            let name = if matches!(self.peek(), TokenKind::Ident(_))
+            let name = if positional {
+                let Some((sym, _)) = self.expect_ident("parameter name after `positional`") else {
+                    if !self.sync_to_delim_item(TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                };
+                if self.expect(TokenKind::Colon).is_none() {
+                    if !self.sync_to_delim_item(TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                Some(sym)
+            } else if matches!(self.peek(), TokenKind::Ident(_))
                 && self.peek_at(1) == TokenKind::Colon
             {
                 let Some((sym, _)) = self.expect_ident("parameter name") else {
@@ -110,8 +137,17 @@ impl Parser<'_> {
             if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                 break;
             }
+            if params.len() == 1 {
+                first_had_comma = true;
+            }
         }
         self.expect_close("(", open_span, TokenKind::RParen);
+        if params.len() == 1 && first_had_comma && !params[0].positional && params[0].name.is_none()
+        {
+            let tuple_span = open_span.merge(self.prev_span());
+            let inner = params[0].ty;
+            params[0].ty = self.arena.alloc_type(Type::Tuple(vec![inner]), tuple_span);
+        }
         Some(params)
     }
 
@@ -263,6 +299,7 @@ impl Parser<'_> {
             }
             TokenKind::StringLit => {
                 self.bump();
+                self.validate_string_interpolations(tok.span);
                 let sym = self.intern_span(tok.span);
                 self.arena.alloc_type(Type::LitString(sym), tok.span)
             }

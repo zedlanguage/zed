@@ -1,40 +1,40 @@
 Source        = (Space | Comment | Token)* !ANY                                   L1
 Space         = [ \t\r\n]+                                                         L1
-Comment       = '//' (!'\n' TextChar)* | BlockComment                              L1
+Comment       = '//' (![\r\n] TextChar)* | BlockComment                            L1
 BlockComment  = '/*' (BlockComment | !'*/' TextChar)* '*/'                         L1
 TextChar      = !BidiControl ANY                                                   L1
 BidiControl   = [\u{61C}\u{200E}\u{200F}\u{202A}-\u{202E}\u{2066}-\u{2069}]        L1
 Token         = Number | String | AtomLit | AnnotLit | InfixName | Keyword | Wildcard | Ident | Operator   L1
 
-Number        = (Rational | Float | Integer) !NameChar                             L1
+Number        = (Rational | Float | Integer) !NameChar !('.' '_'+ [0-9])           L1
 Rational      = (Real | Whole) 'r'                                                 L1
 Float         = Real FloatSuffix?                                                  L1
 Real          = Whole '.' Decimal Exponent? | Whole Exponent                       L1
 FloatSuffix   = 'f16' | 'f32' | 'f64' | 'bf16'                                     L1
 Exponent      = [eE] [+\-]? Decimal                                                L1
-Integer       = '0x' Hex ('_'? Hex)* | '0o' [0-7] ('_'? [0-7])* | '0b' [01] ('_'? [01])* | Whole   L1
+Integer       = '0' [xX] Hex ('_'? Hex)* | '0' [oO] [0-7] ('_'? [0-7])* | '0' [bB] [01] ('_'? [01])* | Whole   L1
 Hex           = [0-9a-fA-F]                                                        L1
 Whole         = '0' | [1-9] ('_'? [0-9])*                                          L1
 Decimal       = [0-9] ('_'? [0-9])*                                                L1
 
-String        = '"""' (!'"""' Char)* '"""' | '"' (!'"' !'\n' Char1)* '"'           L1
-String1       = '"""' (!'"""' !'\n' Char1)* '"""' | '"' (!'"' !'\n' Char1)* '"'    L1
+String        = '"""' (!'"""' Char)* '"""' | '"' (!'"' ![\r\n] Char1)* '"'         L1
+String1       = '"""' (!'"""' ![\r\n] Char1)* '"""' | '"' (!'"' ![\r\n] Char1)* '"'   L1
 Char          = Escape | Hole | !('\\' | '${') TextChar                            L1
 Char1         = Escape | &('${' HoleText1 '}') Hole | !('\\' | '${') TextChar      L1
 Escape        = '\\' ([ntr0\\"$] | 'u{' Hex+ '}')                                  L1
 Hole          = '${' HoleText '}'                                                  L1
 HoleText      = (String | Comment | '{' HoleText '}' | !'}' ANY)*                  L1
-HoleText1     = (String1 | '//' (!'\n' TextChar)* | BlockComment1 | '{' HoleText1 '}' | !'}' !'\n' ANY)*   L1
-BlockComment1 = '/*' (BlockComment1 | !'*/' !'\n' TextChar)* '*/'                  L1
+HoleText1     = (String1 | '//' (![\r\n] TextChar)* | BlockComment1 | '{' HoleText1 '}' | !'}' ![\r\n] ANY)*   L1
+BlockComment1 = '/*' (BlockComment1 | !'*/' ![\r\n] TextChar)* '*/'                L1
 
 AtomLit       = '#' Name                                                           L1
 AnnotLit      = '@' Name                                                           L1
-InfixName     = '~' Name '~'                                                       L1
-Keyword       = KeywordWord !NameChar                                              L1
+InfixName     = '~' !Keyword Name '~'                                              L1
+Keyword       = KeywordWord !NameChar !"'"                                         L1
 KeywordWord   = 'struct' | 'type' | 'interface' | 'grammar' | 'matching' | 'import' | 'asc' | 'as' | 'into' | 'local' | 'for' | 'initial' | 'in' | 'not' | 'loop' | 'until' | 'while' | 'break' | 'match' | 'if' | 'else' | 'is' | 'positional' | 'without' | 'with' | 'return' | 'test' | 'law' | 'proof' | 'emit' | 'this' | 'desc' | 'div' | 'mod' | 'true' | 'false' | 'unordered'   L1
 Wildcard      = '_' !NameChar                                                      L1
 Ident         = Name                                                               L1
 Name          = ([A-Za-z] | '_' &NameChar) NameChar* "'"?                          L1
 TypeVarName   = [A-Z] [0-9]* !NameChar !"'"                                        L1
 NameChar      = [A-Za-z0-9_]                                                       L1
-Operator      = '->?' | '->' | '...' | '..<' | '..=' | '..' | '?.' | '*.' | '^' | '++' | '<-' | '<=' | '>=' | '><' | '==' | '!=' | '&&' | '||' | '::' | '#_' | [+\-*/<>=!&|\\:,;.?()\[\]{}]   L1
+Operator      = '->?' | '->' | '...' | '..<' | '..=' | '..' | '?.' | '*.' | '^' | '++' | '<-' | '<=' | '>=' | '><' | '==' | '!=' | '&&' | '||' | '::' | '#_' | !'/*' '/' | [+\-*<>=!&|\\:,;.?()\[\]{}]   L1

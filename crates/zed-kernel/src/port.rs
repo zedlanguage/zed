@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zed_hash::FramedHasher;
 use zed_intern::{Interner, SymId};
-use zed_num::Int;
 
 use crate::error::{BuiltinAtoms, KernelError};
+pub use crate::port_policy::check_port_in_pure_regions;
+use crate::port_policy::derive_interchangeable_int;
 use crate::value::Value;
 use crate::value_ord::cmp_port_entry;
 
@@ -124,64 +124,35 @@ pub trait PortHost {
         pushes: Vec<BufferedPush>,
         atoms: BuiltinAtoms,
     ) -> Result<(), KernelError>;
-}
 
-/// Validates whether a port operation is permitted inside all enclosing pure
-/// regions in `pure_stack`.
-pub fn check_port_in_pure_regions(
-    pure_stack: &[PureRegionCtx],
-    port: SymId,
-    is_push: bool,
-    ports: &dyn PortHost,
-) -> Result<(), KernelError> {
-    if pure_stack.is_empty() {
-        return Ok(());
+    /// Returns the remaining write capacity of a bounded output port, if known.
+    fn remaining_capacity(&self, _port: SymId) -> Option<usize> {
+        None
     }
-    let commutes = ports.commutes(port).ok_or(KernelError::UnknownPort(port))?;
-    let is_log = ports.is_log(port);
 
-    for ctx in pure_stack {
-        let allowed = match ctx.kind {
-            PureRegionKind::Fam | PureRegionKind::Reindex | PureRegionKind::Discard => {
-                if is_push {
-                    is_log
-                        || matches!(
-                            commutes,
-                            Commutes::All
-                                | Commutes::Keypath
-                                | Commutes::Interchangeable
-                                | Commutes::DistinctKeys
-                        )
-                } else {
-                    matches!(
-                        commutes,
-                        Commutes::All
-                            | Commutes::Keypath
-                            | Commutes::Interchangeable
-                            | Commutes::DistinctKeys
-                    )
-                }
-            }
-            PureRegionKind::Fold | PureRegionKind::Fix => {
-                if is_push {
-                    is_log || matches!(commutes, Commutes::All)
-                } else {
-                    matches!(
-                        commutes,
-                        Commutes::All | Commutes::DistinctKeys | Commutes::Keypath
-                    )
-                }
-            }
-        };
-        if !allowed {
-            return Err(KernelError::DisallowedPortInPureRegion {
-                port,
-                commutes,
-                region: ctx.kind,
-            });
-        }
+    /// Reads an input port with optional interner for interner-independent
+    /// `#interchangeable` keypath hashing.
+    fn read_with_interner(
+        &mut self,
+        port: SymId,
+        keypath: &[Value],
+        _interner: Option<&Interner>,
+    ) -> Result<Value, KernelError> {
+        self.read(port, keypath)
     }
-    Ok(())
+
+    /// Looks up `key` in a lookup port with optional interner for
+    /// interner-independent `#interchangeable` keypath hashing.
+    fn lookup_with_interner(
+        &mut self,
+        port: SymId,
+        key: &Value,
+        keypath: &[Value],
+        atoms: BuiltinAtoms,
+        _interner: Option<&Interner>,
+    ) -> Result<Value, KernelError> {
+        self.lookup(port, key, keypath, atoms)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -361,8 +332,19 @@ impl PortHost for MemoryPorts {
     }
 
     fn read(&mut self, port: SymId, keypath: &[Value]) -> Result<Value, KernelError> {
+        self.read_with_interner(port, keypath, None)
+    }
+
+    fn read_with_interner(
+        &mut self,
+        port: SymId,
+        keypath: &[Value],
+        interner: Option<&Interner>,
+    ) -> Result<Value, KernelError> {
         if let Some(&seed) = self.interchangeable_seeds.get(&port) {
-            return Ok(Value::Int(derive_interchangeable_int(seed, keypath)));
+            return Ok(Value::Int(derive_interchangeable_int(
+                seed, keypath, interner,
+            )));
         }
         self.inputs
             .get(&port)
@@ -377,11 +359,24 @@ impl PortHost for MemoryPorts {
         keypath: &[Value],
         atoms: BuiltinAtoms,
     ) -> Result<Value, KernelError> {
+        self.lookup_with_interner(port, key, keypath, atoms, None)
+    }
+
+    fn lookup_with_interner(
+        &mut self,
+        port: SymId,
+        key: &Value,
+        keypath: &[Value],
+        atoms: BuiltinAtoms,
+        interner: Option<&Interner>,
+    ) -> Result<Value, KernelError> {
         if let Some(&seed) = self.interchangeable_seeds.get(&port) {
             let mut full = Vec::with_capacity(keypath.len() + 1);
             full.extend_from_slice(keypath);
             full.push(key.clone());
-            return Ok(Value::Int(derive_interchangeable_int(seed, &full)));
+            return Ok(Value::Int(derive_interchangeable_int(
+                seed, &full, interner,
+            )));
         }
         let table = self
             .lookups
@@ -471,20 +466,11 @@ impl PortHost for MemoryPorts {
         }
         Ok(())
     }
-}
 
-fn derive_interchangeable_int(seed: u64, keypath: &[Value]) -> Int {
-    let mut hasher = FramedHasher::with_domain("zed.kernel.interchangeable");
-    hasher.write_u64(seed);
-    hasher.write_u64(keypath.len() as u64);
-    for component in keypath {
-        let rendered = format!("{component:?}");
-        hasher.write_str(&rendered);
+    fn remaining_capacity(&self, port: SymId) -> Option<usize> {
+        let state = self.outputs.get(&port)?;
+        let cap = state.capacity?;
+        let used = state.entries.len() + self.pending_count_for(port);
+        Some(cap.saturating_sub(used))
     }
-    let bytes = hasher.finish();
-    let raw = bytes.as_bytes();
-    let low = u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]);
-    Int::from(i128::from(low))
 }

@@ -1,19 +1,53 @@
-//! Multi-depth `fold` and `reindex` keypath materialization helpers.
+//! Iterative multi-depth `fold`, float-carrier closure reduction policies
+//!, `reindex` materialization, and `count`/`last`
+//! helpers.
 
 use std::collections::BTreeMap;
 
-use zed_num::Int;
+use zed_num::CanonF64;
 
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, FoldOpEval};
 use crate::family::{LazyFamilyNode, cut_unbound_keypath, flatten_keypaths, insert_keypath};
-use crate::fix_tx::{fix_pending_atom, is_fix_pending};
+use crate::fix_tx::{fix_pending_atom, value_contains_fix_pending};
 use crate::keypath::KeyStep;
-use crate::port::{PureRegionCtx, PureRegionKind};
-use crate::reduce::{CanonicalTreeFold, fold_values_prim};
-use crate::term::{FoldPolicy, Prim};
-use crate::value::{FamilyId, Value, merge_failure_atoms};
-use crate::value_ord::{canonical_last_entry, map_has_lazy, value_has_lazy, value_variant_rank};
+use crate::port::PureRegionKind;
+use crate::reduce::{CanonicalTreeFold, CompensatedSum, fold_values_prim};
+use crate::term::{FoldPolicy, Prim, Term, TermArena, TermId};
+use crate::value::{Closure, FamilyId, Value, merge_failure_atoms};
+use crate::value_ord::{canonical_sorted_entries, map_has_symbol_key};
+
+struct FoldNestedFrame {
+    entries: std::vec::IntoIter<(Value, Value)>,
+    depth: u32,
+    out: BTreeMap<Value, Value>,
+    cur_key: Option<Value>,
+}
+
+/// Recognizes a pure binary addition closure `(a, b) -> a + b` or `(a, b) -> b + a`
+/// so `FoldPolicy::Compensated` routes it through [`CompensatedSum`].
+fn is_float_add_closure(arena: &TermArena, cl: &Closure) -> bool {
+    let p0 = cl.params[0];
+    let p1 = cl.params[1];
+    if p0 == p1 {
+        return false;
+    }
+    let Some(Term::Prim {
+        prim: Prim::Add,
+        args,
+    }) = arena.get(cl.body)
+    else {
+        return false;
+    };
+    let [a0, a1] = args.as_slice() else {
+        return false;
+    };
+    matches!(
+        (arena.get(*a0), arena.get(*a1)),
+        (Some(Term::Var(x)), Some(Term::Var(y)))
+            if (*x == p0 && *y == p1) || (*x == p1 && *y == p0)
+    )
+}
 
 impl EvalSession<'_, '_> {
     /// Materializes a key-transforming `Reindex` node in place once.
@@ -80,7 +114,13 @@ impl EvalSession<'_, '_> {
             };
             insert_keypath(&mut out, &target_path, out_leaf)?;
             if let Some(leaf_val) = leaf_for_prov {
-                self.record_reindex_provenance(new_key, &path, &target_path, &leaf_val);
+                self.record_reindex_provenance(
+                    Some(source),
+                    new_key,
+                    &path,
+                    &target_path,
+                    &leaf_val,
+                );
             }
         }
 
@@ -91,6 +131,7 @@ impl EvalSession<'_, '_> {
     /// Evaluates a `Fold` at nesting depth `depth` (`1` = direct level).
     pub(crate) fn eval_fold_value(
         &mut self,
+        fold_tid: Option<TermId>,
         source: Value,
         op: FoldOpEval,
         identity: Option<Value>,
@@ -108,23 +149,86 @@ impl EvalSession<'_, '_> {
             return Err(KernelError::TypeMismatch { prim: Prim::Add }.into());
         };
         if depth == 1 {
-            return self.fold_flat_family(fid, &op, identity, policy);
+            return self.fold_flat_family(fold_tid, fid, &op, identity, policy);
         }
         let outer = self.materialize_family_id(fid)?;
-        self.fold_nested_map(outer, &op, &identity, depth, 1, policy)
+        self.fold_nested_map(fold_tid, outer, &op, &identity, depth, policy)
+    }
+
+    fn ordered_map_entries(&self, map: BTreeMap<Value, Value>) -> Vec<(Value, Value)> {
+        if let Some(interner) = self.interner
+            && map_has_symbol_key(&map)
+        {
+            canonical_sorted_entries(&map, interner)
+        } else {
+            map.into_iter().collect()
+        }
     }
 
     fn fold_nested_map(
         &mut self,
-        map: BTreeMap<Value, Value>,
+        fold_tid: Option<TermId>,
+        root_map: BTreeMap<Value, Value>,
         op: &FoldOpEval,
         identity: &Option<Value>,
         target_depth: u32,
-        current_depth: u32,
         policy: FoldPolicy,
     ) -> Result<Value, EvalBreak> {
-        let mut out = BTreeMap::new();
-        for (k, v) in map {
+        let mut stack = vec![FoldNestedFrame {
+            entries: self.ordered_map_entries(root_map).into_iter(),
+            depth: 1,
+            out: BTreeMap::new(),
+            cur_key: None,
+        }];
+        let mut pushed_steps: usize = 0;
+        let res = self.drive_fold_nested(
+            fold_tid,
+            &mut stack,
+            &mut pushed_steps,
+            op,
+            identity,
+            target_depth,
+            policy,
+        );
+        for _ in 0..pushed_steps {
+            self.pop_provenance_step();
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "iterative nested-fold state driver sharing unwindable provenance depth counter"
+    )]
+    fn drive_fold_nested(
+        &mut self,
+        fold_tid: Option<TermId>,
+        stack: &mut Vec<FoldNestedFrame>,
+        pushed_steps: &mut usize,
+        op: &FoldOpEval,
+        identity: &Option<Value>,
+        target_depth: u32,
+        policy: FoldPolicy,
+    ) -> Result<Value, EvalBreak> {
+        loop {
+            let next_pair = stack.last_mut().and_then(|f| f.entries.next());
+            let Some((k, v)) = next_pair else {
+                let Some(done) = stack.pop() else {
+                    return Ok(Value::Family(BTreeMap::new()));
+                };
+                if let Some(parent) = stack.last_mut() {
+                    if *pushed_steps > 0 {
+                        self.pop_provenance_step();
+                        *pushed_steps -= 1;
+                    }
+                    if let Some(pk) = parent.cur_key.take() {
+                        parent.out.insert(pk, Value::Family(done.out));
+                    }
+                    continue;
+                }
+                return Ok(Value::Family(done.out));
+            };
+            let current_depth = stack.last().map_or(1, |f| f.depth);
             let Some(child_id) = self.families.ensure_family_id(v) else {
                 return Err(KernelError::InvalidDepth {
                     expected: target_depth,
@@ -134,34 +238,37 @@ impl EvalSession<'_, '_> {
             };
             if self.provenance.is_some() {
                 self.push_provenance_step(KeyStep::Key(k.clone()));
+                *pushed_steps += 1;
             }
-            let folded = if current_depth + 1 == target_depth {
-                self.fold_flat_family(child_id, op, identity.clone(), policy)
+            if current_depth + 1 == target_depth {
+                let folded =
+                    self.fold_flat_family(fold_tid, child_id, op, identity.clone(), policy)?;
+                if *pushed_steps > 0 {
+                    self.pop_provenance_step();
+                    *pushed_steps -= 1;
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.out.insert(k, folded);
+                }
             } else {
-                let child_map = match self.materialize_family_id(child_id) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.pop_provenance_step();
-                        return Err(e);
-                    }
-                };
-                self.fold_nested_map(
-                    child_map,
-                    op,
-                    identity,
-                    target_depth,
-                    current_depth + 1,
-                    policy,
-                )
-            };
-            self.pop_provenance_step();
-            out.insert(k, folded?);
+                let child_map = self.materialize_family_id(child_id)?;
+                let ordered = self.ordered_map_entries(child_map);
+                if let Some(top) = stack.last_mut() {
+                    top.cur_key = Some(k);
+                }
+                stack.push(FoldNestedFrame {
+                    entries: ordered.into_iter(),
+                    depth: current_depth + 1,
+                    out: BTreeMap::new(),
+                    cur_key: None,
+                });
+            }
         }
-        Ok(Value::Family(out))
     }
 
     fn fold_flat_family(
         &mut self,
+        fold_tid: Option<TermId>,
         fid: FamilyId,
         op: &FoldOpEval,
         identity: Option<Value>,
@@ -179,7 +286,10 @@ impl EvalSession<'_, '_> {
             }
             values.push(v);
         }
-        if self.in_fix_discovery() && values.iter().any(is_fix_pending) {
+        if self.in_fix_discovery()
+            && (values.iter().any(value_contains_fix_pending)
+                || identity.as_ref().is_some_and(value_contains_fix_pending))
+        {
             return Ok(fix_pending_atom());
         }
         let result = match op {
@@ -192,10 +302,56 @@ impl EvalSession<'_, '_> {
                 self.fold_values_closure(func.clone(), *consumes_atoms, values, identity, policy)?
             }
         };
-        if self.provenance.is_some() {
-            self.record_fold_provenance(&folded_keys, &result);
+        if self.provenance.is_some() && !self.in_fix_discovery() {
+            self.record_fold_provenance(fold_tid, fid, &folded_keys, &result);
         }
         Ok(result)
+    }
+
+    fn validate_closure_fold(
+        &self,
+        func: &Value,
+        consumes_atoms: bool,
+        values: &[Value],
+        identity: Option<&Value>,
+        policy: FoldPolicy,
+    ) -> Result<Option<Value>, EvalBreak> {
+        if func.is_atom() {
+            let mut found = vec![func.clone()];
+            if !consumes_atoms {
+                for v in values.iter().chain(identity) {
+                    if v.is_atom() {
+                        found.push(v.clone());
+                    }
+                }
+            }
+            return Ok(Some(merge_failure_atoms(found, self.atoms)));
+        }
+        let Value::Closure(cl) = func else {
+            return Err(KernelError::NotCallable.into());
+        };
+        if cl.params.len() != 2 {
+            return Err(KernelError::ArityMismatch {
+                expected: 2,
+                got: cl.params.len(),
+            }
+            .into());
+        }
+        if matches!(policy, FoldPolicy::Compensated) && !is_float_add_closure(self.arena, cl) {
+            return Err(KernelError::TypeMismatch { prim: Prim::Add }.into());
+        }
+        if !consumes_atoms {
+            let found_atoms: Vec<Value> = values
+                .iter()
+                .chain(identity)
+                .filter(|v| v.is_atom())
+                .cloned()
+                .collect();
+            if !found_atoms.is_empty() {
+                return Ok(Some(merge_failure_atoms(found_atoms, self.atoms)));
+            }
+        }
+        Ok(None)
     }
 
     fn fold_values_closure(
@@ -206,6 +362,34 @@ impl EvalSession<'_, '_> {
         identity: Option<Value>,
         policy: FoldPolicy,
     ) -> Result<Value, EvalBreak> {
+        if let Some(atom_res) =
+            self.validate_closure_fold(&func, consumes_atoms, &values, identity.as_ref(), policy)?
+        {
+            return Ok(atom_res);
+        }
+        let all_f64 = !values.is_empty() && values.iter().all(|v| matches!(v, Value::F64(_)));
+        if matches!(policy, FoldPolicy::Compensated) {
+            if identity
+                .as_ref()
+                .is_some_and(|v| !matches!(v, Value::F64(_)))
+                || (!values.is_empty() && !all_f64)
+            {
+                return Err(KernelError::TypeMismatch { prim: Prim::Add }.into());
+            }
+            if values.is_empty() {
+                return Ok(identity.unwrap_or_else(|| Value::F64(CanonF64::new(-0.0))));
+            }
+            let mut comp = CompensatedSum::new();
+            for v in values {
+                if let Value::F64(f) = v {
+                    comp.push(f.get());
+                }
+            }
+            return match comp.finish() {
+                Some(f) => Ok(Value::F64(f)),
+                None => Err(KernelError::TypeMismatch { prim: Prim::Add }.into()),
+            };
+        }
         let mut iter = values.into_iter();
         let Some(first) = iter.next() else {
             return Ok(identity.unwrap_or_else(|| Value::atom(self.atoms.empty)));
@@ -213,26 +397,15 @@ impl EvalSession<'_, '_> {
         if iter.as_slice().is_empty() {
             return Ok(first);
         }
-        if !consumes_atoms {
-            let found_atoms: Vec<Value> = std::iter::once(&first)
-                .chain(iter.as_slice())
-                .filter(|v| v.is_atom())
-                .cloned()
-                .collect();
-            if !found_atoms.is_empty() {
-                return Ok(merge_failure_atoms(found_atoms, self.atoms));
-            }
-        }
-        self.pure_stack.push(PureRegionCtx {
-            kind: PureRegionKind::Fold,
-            keypath: Vec::new(),
-        });
-        let result = if matches!(policy, FoldPolicy::CanonicalTree) {
+        self.push_pure_ctx(PureRegionKind::Fold, Vec::new(), false);
+        let use_tree = matches!(policy, FoldPolicy::CanonicalTree)
+            || (matches!(policy, FoldPolicy::Default) && all_f64);
+        let result = if use_tree {
             self.fold_closure_canonical_tree(&func, std::iter::once(first).chain(iter))
         } else {
             iter.try_fold(first, |acc, next| self.call_fold_op(&func, acc, next))
         };
-        self.pure_stack.pop();
+        self.pop_pure_ctx();
         result
     }
 
@@ -243,7 +416,7 @@ impl EvalSession<'_, '_> {
     ) -> Result<Value, EvalBreak> {
         let mut tree = CanonicalTreeFold::new();
         let mut pending_break: Option<EvalBreak> = None;
-        for val in values {
+        let finished = {
             let mut combine = |a: Value, b: Value| match self.call_fold_op(func, a, b) {
                 Ok(v) => Ok(v),
                 Err(brk) => {
@@ -251,18 +424,19 @@ impl EvalSession<'_, '_> {
                     Err(KernelError::OutOfFuel)
                 }
             };
-            if let Err(err) = tree.push(val, &mut combine) {
-                return Err(pending_break.unwrap_or(EvalBreak::Err(err)));
+            let mut push_err = None;
+            for val in values {
+                if let Err(err) = tree.push(val, &mut combine) {
+                    push_err = Some(err);
+                    break;
+                }
             }
-        }
-        let mut combine = |a: Value, b: Value| match self.call_fold_op(func, a, b) {
-            Ok(v) => Ok(v),
-            Err(brk) => {
-                pending_break = Some(brk);
-                Err(KernelError::OutOfFuel)
+            match push_err {
+                Some(err) => Err(err),
+                None => tree.finish(&mut combine),
             }
         };
-        match tree.finish(&mut combine) {
+        match finished {
             Ok(Some(v)) => Ok(v),
             Ok(None) => Err(KernelError::TypeMismatch { prim: Prim::Add }.into()),
             Err(err) => Err(pending_break.unwrap_or(EvalBreak::Err(err))),
@@ -275,187 +449,6 @@ impl EvalSession<'_, '_> {
             EvalOutcome::UndefinedDep { fix_id, key } => {
                 Err(EvalBreak::UndefinedDep { fix_id, key })
             }
-        }
-    }
-
-    /// Computes the cardinality of a finite family without forcing `Fam`/`Map`
-    /// entry bodies (`S2-14`).
-    pub(crate) fn count_family_domain(&mut self, fid: FamilyId) -> Result<Int, EvalBreak> {
-        if self.families.is_unbounded(fid) {
-            return Err(KernelError::UnboundedFamily("count").into());
-        }
-        if let Some(len) = self.known_domain_len(fid) {
-            return Ok(len);
-        }
-        let mut cursor = self.open_cursor(fid)?;
-        let mut count: i64 = 0;
-        while self.next_cursor_item(&mut cursor)?.is_some() {
-            count = count.saturating_add(1);
-        }
-        Ok(Int::from(count))
-    }
-
-    fn known_domain_len(&self, mut fid: FamilyId) -> Option<Int> {
-        loop {
-            match self.families.get(fid)? {
-                LazyFamilyNode::Concrete { entries, .. } => {
-                    return Some(Int::from(i64::try_from(entries.len()).unwrap_or(i64::MAX)));
-                }
-                LazyFamilyNode::PMap { root } => {
-                    let n = self.families.pmaps.len(*root);
-                    return Some(Int::from(i64::try_from(n).unwrap_or(i64::MAX)));
-                }
-                LazyFamilyNode::Range(r) => return r.len(),
-                LazyFamilyNode::Fam { domain, .. } => fid = *domain,
-                LazyFamilyNode::Map { source, .. } => fid = *source,
-                LazyFamilyNode::Take { source, limit } => {
-                    let lim = Int::from(i64::try_from(*limit).unwrap_or(i64::MAX));
-                    if let Some(n) = self.known_domain_len(*source) {
-                        return Some(if n < lim { n } else { lim });
-                    }
-                    return self.is_infinite_interval_like(*source).then_some(lim);
-                }
-                LazyFamilyNode::Drop { source, skip } => {
-                    let n = self.known_domain_len(*source)?;
-                    let sk = Int::from(i64::try_from(*skip).unwrap_or(i64::MAX));
-                    let zero = Int::from(0_i64);
-                    let diff = n.sub(&sk);
-                    return Some(if diff < zero { zero } else { diff });
-                }
-                LazyFamilyNode::Slice { source, start, end } => {
-                    if *end <= *start {
-                        return Some(Int::from(0_i64));
-                    }
-                    let lo = Int::from(i64::try_from(*start).unwrap_or(i64::MAX));
-                    let hi = Int::from(i64::try_from(*end).unwrap_or(i64::MAX));
-                    if let Some(n) = self.known_domain_len(*source) {
-                        let clamped = if n < hi { n } else { hi };
-                        let diff = clamped.sub(&lo);
-                        let zero = Int::from(0_i64);
-                        return Some(if diff < zero { zero } else { diff });
-                    }
-                    return self.is_infinite_interval_like(*source).then(|| hi.sub(&lo));
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn is_infinite_interval_like(&self, mut fid: FamilyId) -> bool {
-        loop {
-            match self.families.get(fid) {
-                Some(LazyFamilyNode::Range(r)) => return r.is_unbounded(),
-                Some(
-                    LazyFamilyNode::Fam { domain: next, .. }
-                    | LazyFamilyNode::Map { source: next, .. }
-                    | LazyFamilyNode::Drop { source: next, .. },
-                ) => fid = *next,
-                _ => return false,
-            }
-        }
-    }
-
-    /// Evaluates `last(fid)` by demanding ONLY the canonical last key for
-    /// `Fam`/`Map`/`Concrete`/`PMap`/`Range` without forcing earlier entries (`S2-14`, `S2-10`).
-    pub(crate) fn last_family_value(&mut self, fid: FamilyId) -> Result<Value, EvalBreak> {
-        if self.families.is_unbounded(fid) {
-            return Err(KernelError::UnboundedFamily("last").into());
-        }
-        if let Some(last_key_opt) = self.known_last_key(fid) {
-            return match last_key_opt {
-                Some(k) => self.demand_lookup(fid, &k),
-                None => Ok(Value::atom(self.atoms.none)),
-            };
-        }
-        let mut cursor = self.open_cursor(fid)?;
-        let mut last = None;
-        while let Some((_, v)) = self.next_cursor_item(&mut cursor)? {
-            last = Some(v);
-        }
-        Ok(last.unwrap_or_else(|| Value::atom(self.atoms.none)))
-    }
-
-    fn known_last_key(&self, mut fid: FamilyId) -> Option<Option<Value>> {
-        loop {
-            match self.families.get(fid)? {
-                LazyFamilyNode::Concrete { entries, .. } => {
-                    return Some(
-                        canonical_last_entry(entries, self.interner).map(|(k, _)| k.clone()),
-                    );
-                }
-                LazyFamilyNode::PMap { root } => {
-                    let Some((k, _)) = self.families.pmaps.last(*root) else {
-                        return Some(None);
-                    };
-                    if self.interner.is_none() || value_variant_rank(k) < 7 {
-                        return Some(Some(k.clone()));
-                    }
-                    return None;
-                }
-                LazyFamilyNode::Range(r) => return Some(r.last().map(Value::Int)),
-                LazyFamilyNode::Fam { domain, .. } => fid = *domain,
-                LazyFamilyNode::Map { source, .. } => fid = *source,
-                _ => return None,
-            }
-        }
-    }
-
-    /// Recursively materializes every finite `Value::Lazy` nested inside `val`
-    /// while preserving unbounded `Value::Lazy` handles (`S2-13` for `==`/`!=`).
-    pub(crate) fn materialize_finite_lazy_deep(&mut self, val: Value) -> Result<Value, EvalBreak> {
-        if !value_has_lazy(&val) {
-            return Ok(val);
-        }
-        match val {
-            Value::Lazy(fid) => {
-                if self.families.is_unbounded(fid) {
-                    Ok(Value::Lazy(fid))
-                } else {
-                    self.materialize_value(Value::Lazy(fid))
-                }
-            }
-            Value::Tuple(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.materialize_finite_lazy_deep(item)?);
-                }
-                Ok(Value::Tuple(out))
-            }
-            Value::Record(fields) => {
-                let mut out = BTreeMap::new();
-                for (k, v) in fields {
-                    out.insert(k, self.materialize_finite_lazy_deep(v)?);
-                }
-                Ok(Value::Record(out))
-            }
-            Value::Atom { name, payload } => {
-                let mut out = Vec::with_capacity(payload.len());
-                for item in payload {
-                    out.push(self.materialize_finite_lazy_deep(item)?);
-                }
-                Ok(Value::Atom { name, payload: out })
-            }
-            Value::Family(map) => {
-                if !map_has_lazy(&map) {
-                    return Ok(Value::Family(map));
-                }
-                let mut out = BTreeMap::new();
-                for (k, v) in map {
-                    out.insert(
-                        self.materialize_finite_lazy_deep(k)?,
-                        self.materialize_finite_lazy_deep(v)?,
-                    );
-                }
-                Ok(Value::Family(out))
-            }
-            Value::KeyPath(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.materialize_finite_lazy_deep(item)?);
-                }
-                Ok(Value::KeyPath(out))
-            }
-            other => Ok(other),
         }
     }
 }

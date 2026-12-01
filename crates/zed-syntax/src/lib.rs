@@ -9,6 +9,7 @@ pub mod ast;
 pub mod compat;
 pub mod corpus;
 pub mod diag;
+mod diag_convert;
 pub mod error;
 pub mod format;
 pub mod lexer;

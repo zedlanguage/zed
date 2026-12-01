@@ -29,6 +29,7 @@ impl Parser<'_> {
             }
             TokenKind::StringLit => {
                 self.bump();
+                self.validate_string_interpolations(tok.span);
                 let sym = self.intern_span(tok.span);
                 self.arena.alloc_pat(Pat::String(sym), tok.span)
             }

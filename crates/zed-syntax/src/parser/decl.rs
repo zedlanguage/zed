@@ -14,6 +14,9 @@ impl Parser<'_> {
     pub(crate) fn parse_decl(&mut self) -> DeclId {
         let start = self.current().span;
         if !self.enter_depth() {
+            if !self.at_eof() && !self.at(TokenKind::RBrace) {
+                self.bump();
+            }
             self.sync_to_decl();
             return self.arena.alloc_decl(Decl::Error, start);
         }
@@ -81,8 +84,12 @@ impl Parser<'_> {
             _ if self.looks_like_binding() => self.parse_binding_decl(start, local),
             _ if self.looks_like_signature() => self.parse_signature_decl(start, local),
             _ => {
+                let decl_pos = self.pos;
                 let expr = self.parse_expr();
                 if matches!(self.arena.expr(expr), Some(Expr::Error)) {
+                    if self.pos == decl_pos && !self.at_eof() && !self.at(TokenKind::RBrace) {
+                        self.bump();
+                    }
                     self.sync_to_decl();
                     let span = start.merge(self.prev_span());
                     return self.arena.alloc_decl(Decl::Error, span);
@@ -155,6 +162,7 @@ impl Parser<'_> {
             self.expect(TokenKind::LParen);
             let lit = if self.at(TokenKind::StringLit) {
                 let tok = self.bump();
+                self.validate_string_interpolations(tok.span);
                 Some(self.intern_span(tok.span))
             } else {
                 let found = self.current();
@@ -206,44 +214,12 @@ impl Parser<'_> {
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let err_before = self.errors.len();
-            let f_start = self.current().span;
-            if self.eat_kw(Keyword::Import).is_some() {
-                let path = self.parse_path();
-                let args = if self.at(TokenKind::LParen) {
-                    self.parse_type_arg_list()
-                } else {
-                    Vec::new()
-                };
-                let span = f_start.merge(self.prev_span());
-                fields.push(StructField::Import { path, args, span });
+            if let Some(field) = self.parse_struct_field() {
+                fields.push(field);
+            } else if !self.sync_to_delim_item(TokenKind::RBrace) {
+                break;
             } else {
-                let field_local = self.eat_kw(Keyword::Local).is_some();
-                let Some((fname, _)) = self.expect_ident("field name") else {
-                    if !self.sync_to_delim_item(TokenKind::RBrace) {
-                        break;
-                    }
-                    continue;
-                };
-                if self.expect(TokenKind::Colon).is_none() {
-                    if !self.sync_to_delim_item(TokenKind::RBrace) {
-                        break;
-                    }
-                    continue;
-                }
-                let ty = self.parse_type();
-                let default = if self.eat(TokenKind::Eq).is_some() {
-                    Some(self.parse_expr())
-                } else {
-                    None
-                };
-                let span = f_start.merge(self.prev_span());
-                fields.push(StructField::Typed {
-                    local: field_local,
-                    name: fname,
-                    ty,
-                    default,
-                    span,
-                });
+                continue;
             }
             if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
                 break;
@@ -260,6 +236,37 @@ impl Parser<'_> {
             },
             span,
         )
+    }
+
+    fn parse_struct_field(&mut self) -> Option<StructField> {
+        let f_start = self.current().span;
+        if self.eat_kw(Keyword::Import).is_some() {
+            let path = self.parse_path();
+            let args = if self.at(TokenKind::LParen) {
+                self.parse_type_arg_list()
+            } else {
+                Vec::new()
+            };
+            let span = f_start.merge(self.prev_span());
+            return Some(StructField::Import { path, args, span });
+        }
+        let field_local = self.eat_kw(Keyword::Local).is_some();
+        let (fname, _) = self.expect_ident("field name")?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_type();
+        let default = if self.eat(TokenKind::Eq).is_some() {
+            Some(self.parse_expr())
+        } else {
+            None
+        };
+        let span = f_start.merge(self.prev_span());
+        Some(StructField::Typed {
+            local: field_local,
+            name: fname,
+            ty,
+            default,
+            span,
+        })
     }
 
     fn parse_type_alias(&mut self, start: Span, local: bool) -> DeclId {
@@ -440,13 +447,13 @@ impl Parser<'_> {
     }
 
     fn parse_push_decl(&mut self, start: Span) -> DeclId {
-        let (target, value) = self.parse_push_parts();
+        let (target, value) = self.parse_push_parts(true);
         let span = start.merge(self.prev_span());
         self.arena.alloc_decl(Decl::Push { target, value }, span)
     }
 
     fn parse_binding_decl(&mut self, start: Span, local: bool) -> DeclId {
-        let (targets, ty, value) = self.parse_binding_parts();
+        let (targets, ty, value) = self.parse_binding_parts(true);
         let span = start.merge(self.prev_span());
         self.arena.alloc_decl(
             Decl::Bind {

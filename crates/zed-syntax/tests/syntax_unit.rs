@@ -141,8 +141,14 @@ fn all_37_keywords_token_descriptions_and_error_spans() {
             ch: '\u{202E}',
             span: sp,
         },
-        SyntaxError::UnterminatedString { span: sp },
-        SyntaxError::UnterminatedBlockComment { span: sp },
+        SyntaxError::UnterminatedString {
+            repair: None,
+            span: sp,
+        },
+        SyntaxError::UnterminatedBlockComment {
+            unclosed_depth: 1,
+            span: sp,
+        },
         SyntaxError::InvalidEscape {
             reason: "bad",
             span: sp,
@@ -226,7 +232,7 @@ fn lexer_numbers_strings_comments_operators_and_edge_cases() {
     }
 
     // Invalid infix operator and escape sequence checks.
-    for bad in ["~if~", "~if'~", "~a.if~", "~ f ~", "~unclosed", "~~", "~_~"] {
+    for bad in ["~if~", "~in~", "~a.if~", "~ f ~", "~unclosed", "~~", "~_~"] {
         assert!(matches!(
             lex(FileId(0), bad, &mut interner),
             Err(SyntaxError::InvalidInfix { .. })
@@ -476,21 +482,18 @@ fn parser_error_recovery_preserves_subsequent_declarations_and_statements() {
     ";
     let out = parse_module(FileId(0), src, &mut interner);
     assert!(!out.errors.is_empty());
-    assert!(
+    let has = |f: fn(&Decl) -> bool| {
         out.top_decls
             .iter()
-            .any(|&d| matches!(out.arena.decl(d), Some(Decl::Function { .. })))
-    );
-    assert!(
-        out.top_decls
-            .iter()
-            .any(|&d| matches!(out.arena.decl(d), Some(Decl::Bind { .. })))
-    );
+            .any(|&d| out.arena.decl(d).is_some_and(f))
+    };
+    assert!(has(|d| matches!(d, Decl::Function { .. })));
+    assert!(has(|d| matches!(d, Decl::Bind { .. })));
 
-    let (_, _, expr_errs) = parse_expr(FileId(0), "1 + 2 extra", &mut interner);
-    assert_eq!(expr_errs.len(), 1);
-    let (_, _, ty_errs) = parse_type(FileId(0), "int extra", &mut interner);
-    assert_eq!(ty_errs.len(), 1);
-    let (_, _, pat_errs) = parse_pat(FileId(0), "_ extra", &mut interner);
-    assert_eq!(pat_errs.len(), 1);
+    assert_eq!(
+        parse_expr(FileId(0), "1 + 2 extra", &mut interner).2.len(),
+        1
+    );
+    assert_eq!(parse_type(FileId(0), "int extra", &mut interner).2.len(), 1);
+    assert_eq!(parse_pat(FileId(0), "_ extra", &mut interner).2.len(), 1);
 }

@@ -5,7 +5,7 @@ use crate::ast::{
     StmtId, UnaryOp,
 };
 
-use super::prec::bin_prec_bounds;
+use super::prec::{bin_prec_bounds, infix_operand_needs_parens};
 use super::{
     Fmt, PREC_ELSE, PREC_INFIX, PREC_LAMBDA, PREC_OR, PREC_POSTFIX, PREC_PREFIX, PREC_RANGE,
     PREC_REDUCE, PREC_REL, TPREC_UNION,
@@ -97,13 +97,43 @@ impl Fmt<'_> {
                 }
             }
             Expr::InfixCall { op, lhs, rhs } => {
-                self.push_expr(*lhs, PREC_INFIX, ind, false);
+                self.push_infix_operand(*lhs, PREC_INFIX, true, ind);
                 self.push_str(" ~");
                 self.push_sym(*op);
                 self.push_str("~ ");
-                self.push_expr(*rhs, PREC_INFIX + 1, ind, false);
+                self.push_infix_operand(*rhs, PREC_INFIX + 1, false, ind);
             }
             _ => {}
+        }
+    }
+
+    fn push_infix_operand(&mut self, id: ExprId, min_prec: u8, is_lhs: bool, ind: usize) {
+        let needs_guard =
+            self.expr_prec(id) >= min_prec && infix_operand_needs_parens(self.arena, id, is_lhs);
+        if needs_guard {
+            self.push_char('(');
+            self.push_expr(id, PREC_LAMBDA, ind, false);
+            self.push_char(')');
+        } else {
+            self.push_expr(id, min_prec, ind, false);
+        }
+    }
+
+    fn needs_brace_body_parens(&self, body: ExprId) -> bool {
+        !matches!(
+            self.arena.expr(body),
+            Some(Expr::Block { .. } | Expr::Record(_))
+        ) && self.starts_with_block(body)
+    }
+
+    fn push_arrow_body(&mut self, body: ExprId, min_prec: u8, ind: usize) {
+        let wrap = self.expr_prec(body) >= min_prec && self.needs_brace_body_parens(body);
+        if wrap {
+            self.push_char('(');
+            self.push_expr(body, PREC_LAMBDA, ind, false);
+            self.push_char(')');
+        } else {
+            self.push_expr(body, min_prec, ind, false);
         }
     }
 
@@ -243,7 +273,7 @@ impl Fmt<'_> {
             self.push_params(params, ind);
         }
         self.push_str(" -> ");
-        self.push_expr(body, PREC_LAMBDA, ind, false);
+        self.push_arrow_body(body, PREC_LAMBDA, ind);
     }
 
     fn expand_if(
@@ -278,15 +308,16 @@ impl Fmt<'_> {
                 self.push_pat(pat);
                 self.push_str(" -> ");
             }
-            let wrap_arm = i + 1 < arms.len()
-                && self.expr_prec(arm.body) >= PREC_OR
-                && self.ends_with_open_if(arm.body);
+            let prec_ok = self.expr_prec(arm.body) >= PREC_OR;
+            let wrap_arm = prec_ok
+                && ((i + 1 < arms.len() && self.ends_with_open_if(arm.body))
+                    || self.needs_brace_body_parens(arm.body));
             if wrap_arm {
                 self.push_char('(');
-            }
-            self.push_expr(arm.body, PREC_OR, ind, false);
-            if wrap_arm {
+                self.push_expr(arm.body, PREC_LAMBDA, ind, false);
                 self.push_char(')');
+            } else {
+                self.push_expr(arm.body, PREC_OR, ind, false);
             }
         }
     }
@@ -306,7 +337,7 @@ impl Fmt<'_> {
                 self.push_expr(g, PREC_OR, ind, false);
             }
             self.push_str(" -> ");
-            self.push_expr(arm.body, PREC_LAMBDA, ind, false);
+            self.push_arrow_body(arm.body, PREC_LAMBDA, ind);
         }
         self.push_str(" }");
     }

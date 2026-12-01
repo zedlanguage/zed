@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 
 use crate::coll_prims::take_n;
@@ -32,18 +33,21 @@ impl EvalSession<'_, '_> {
             return Err(KernelError::TypeMismatch { prim: Prim::Group }.into());
         };
         if fam_val.is_atom() || key_fn.is_atom() {
+            let fam_ok = self.families.is_family_value(fam_val)
+                || matches!(fam_val, Value::Tuple(_))
+                || matches!(fam_val, Value::Lazy(fid) if self.families.pvec_root(*fid).is_some());
             return propagate_two_atoms(
                 Prim::Group,
                 fam_val,
                 key_fn,
-                fam_val.is_family_like() || matches!(fam_val, Value::Tuple(_)),
+                fam_ok,
                 matches!(key_fn, Value::Closure(_)),
                 self.atoms,
             );
         }
         let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
         let two_arg = matches!(key_fn, Value::Closure(cl) if cl.params.len() == 2);
-        let mut groups: BTreeMap<Value, BTreeMap<Value, Value>> = BTreeMap::new();
+        let mut groups: BTreeMap<Value, Vec<(Value, Value)>> = BTreeMap::new();
         for (k, v) in map {
             let call_args = if two_arg {
                 vec![k.clone(), v.clone()]
@@ -54,11 +58,14 @@ impl EvalSession<'_, '_> {
                 EvalOutcome::Value(gv) => gv,
                 dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
             };
-            groups.entry(gk).or_default().insert(k, v);
+            groups.entry(gk).or_default().push((k, v));
         }
         let out = groups
             .into_iter()
-            .map(|(gk, inner)| (gk, Value::Family(inner)))
+            .map(|(gk, inner)| {
+                let inner_map: BTreeMap<Value, Value> = inner.into_iter().collect();
+                (gk, Value::Family(inner_map))
+            })
             .collect();
         Ok(EvalOutcome::Value(Value::Family(out)))
     }
@@ -93,6 +100,13 @@ impl EvalSession<'_, '_> {
     ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
         match val {
             Value::Tuple(elems) => Ok(tuple_to_family_map(elems)),
+            Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
+                let root = self
+                    .families
+                    .pvec_root(fid)
+                    .unwrap_or(crate::pseq::EMPTY_SEQ);
+                Ok(tuple_to_family_map(self.families.pvecs.to_vec(root)))
+            }
             Value::Family(map) => Ok(map),
             other => {
                 let Some(fid) = self.families.ensure_family_id(other) else {
@@ -114,10 +128,9 @@ impl EvalSession<'_, '_> {
         let entries = self.materialize_coll_entries(Prim::MapInverse, "inverse", base)?;
         let mut inv = BTreeMap::new();
         for (k, v) in entries {
-            if inv.contains_key(&v) {
+            if inv.insert(v, k).is_some() {
                 return Ok(Value::atom(self.atoms.collision));
             }
-            inv.insert(v, k);
         }
         Ok(Value::Family(inv))
     }
@@ -147,8 +160,10 @@ impl EvalSession<'_, '_> {
         if nodes.is_empty() {
             return Ok(Value::Family(BTreeMap::new()));
         }
-        nodes.sort();
-        nodes.dedup();
+        let mut seen: FastHashSet<Value> =
+            FastHashSet::with_capacity_and_hasher(nodes.len(), Default::default());
+        nodes.retain(|n| seen.insert(n.clone()));
+        nodes.sort_by(|a, b| self.cmp_keys(a, b));
         Ok(build_min_key_classes(&nodes, &edges))
     }
 
@@ -162,12 +177,26 @@ impl EvalSession<'_, '_> {
         let prim = Prim::Classes(mode);
         match mode {
             ClassesMode::PairSeq => {
-                let Value::Tuple(items) = links else {
-                    return Err(KernelError::TypeMismatch { prim }.into());
+                let items = match links {
+                    Value::Tuple(xs) => xs,
+                    Value::Lazy(fid) => {
+                        let Some(root) = self.families.pvec_root(fid) else {
+                            return Err(KernelError::TypeMismatch { prim }.into());
+                        };
+                        self.families.pvecs.to_vec(root)
+                    }
+                    _ => return Err(KernelError::TypeMismatch { prim }.into()),
                 };
                 for item in items {
-                    let Value::Tuple(pair) = item else {
-                        return Err(KernelError::TypeMismatch { prim }.into());
+                    let pair = match item {
+                        Value::Tuple(p) => p,
+                        Value::Lazy(fid) => {
+                            let Some(root) = self.families.pvec_root(fid) else {
+                                return Err(KernelError::TypeMismatch { prim }.into());
+                            };
+                            self.families.pvecs.to_vec(root)
+                        }
+                        _ => return Err(KernelError::TypeMismatch { prim }.into()),
                     };
                     let [a, b] = take_n::<2>(pair, prim)?;
                     nodes.push(a.clone());
@@ -217,6 +246,21 @@ impl EvalSession<'_, '_> {
         let [val] = take_n::<1>(args, Prim::ArrayToFamily)?;
         match val {
             Value::Tuple(elems) => Ok(Value::Family(tuple_to_family_map(elems))),
+            Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
+                let root = self
+                    .families
+                    .pvec_root(fid)
+                    .unwrap_or(crate::pseq::EMPTY_SEQ);
+                Ok(Value::Family(tuple_to_family_map(
+                    self.families.pvecs.to_vec(root),
+                )))
+            }
+            Value::Lazy(fid) if self.families.pbytes_root(fid).is_some() => {
+                Err(KernelError::TypeMismatch {
+                    prim: Prim::ArrayToFamily,
+                }
+                .into())
+            }
             Value::Family(_) | Value::Lazy(_) | Value::Range(_) | Value::Atom { .. } => Ok(val),
             _ => Err(KernelError::TypeMismatch {
                 prim: Prim::ArrayToFamily,
@@ -247,13 +291,18 @@ fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
 
 fn build_min_key_classes(nodes: &[Value], edges: &[(Value, Value)]) -> Value {
     let n = nodes.len();
+    let mut node_idx: FastHashMap<&Value, usize> =
+        FastHashMap::with_capacity_and_hasher(n, Default::default());
+    for (idx, node) in nodes.iter().enumerate() {
+        node_idx.insert(node, idx);
+    }
     let mut parent: Vec<usize> = (0..n).collect();
     for (a, b) in edges {
-        if let (Ok(ia), Ok(ib)) = (nodes.binary_search(a), nodes.binary_search(b)) {
+        if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
             let ra = uf_find(&mut parent, ia);
             let rb = uf_find(&mut parent, ib);
-            // `nodes` is sorted ascending, so attaching the larger root to the smaller
-            // guarantees every connected component's root is its canonical minimum key.
+            // `nodes` is sorted ascending in canonical key order, so attaching the
+            // larger root to the smaller guarantees each component's root is its minimum key.
             if ra < rb {
                 parent[rb] = ra;
             } else if rb < ra {
@@ -261,17 +310,19 @@ fn build_min_key_classes(nodes: &[Value], edges: &[(Value, Value)]) -> Value {
             }
         }
     }
-    let mut groups: BTreeMap<usize, BTreeMap<Value, Value>> = BTreeMap::new();
+    let mut buckets: Vec<Vec<(Value, Value)>> = vec![Vec::new(); n];
     for (idx, node) in nodes.iter().enumerate() {
         let root = uf_find(&mut parent, idx);
-        groups
-            .entry(root)
-            .or_default()
-            .insert(node.clone(), Value::Unit);
+        buckets[root].push((node.clone(), Value::Unit));
     }
-    let out = groups
+    let out = buckets
         .into_iter()
-        .map(|(root, members)| (nodes[root].clone(), Value::Family(members)))
+        .enumerate()
+        .filter(|(_, members)| !members.is_empty())
+        .map(|(root, members)| {
+            let set: BTreeMap<Value, Value> = members.into_iter().collect();
+            (nodes[root].clone(), Value::Family(set))
+        })
         .collect();
     Value::Family(out)
 }

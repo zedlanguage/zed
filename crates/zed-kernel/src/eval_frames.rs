@@ -123,12 +123,14 @@ pub(crate) enum Frame {
         mode: DiscardMode,
     },
     FoldSource {
+        fold_tid: TermId,
         op: FoldOp,
         identity: Option<TermId>,
         depth: u32,
         policy: FoldPolicy,
     },
     FoldOpVal {
+        fold_tid: TermId,
         source: Value,
         consumes_atoms: bool,
         identity: Option<TermId>,
@@ -136,6 +138,7 @@ pub(crate) enum Frame {
         policy: FoldPolicy,
     },
     FoldIdentity {
+        fold_tid: TermId,
         source: Value,
         op_kind: FoldOpEval,
         depth: u32,
@@ -233,21 +236,16 @@ pub(crate) fn apply_range_start(
     if val.is_atom() {
         return Ok(FrameResult::Next(StepTarget::Apply(val)));
     }
-    if !matches!(val, Value::Int(_)) {
+    let Value::Int(start) = val else {
         return Err(KernelError::TypeMismatch { prim: Prim::Lt });
-    }
+    };
     match end {
-        None => {
-            let Value::Int(start) = val else {
-                return Err(KernelError::TypeMismatch { prim: Prim::Lt });
-            };
-            Ok(FrameResult::Next(StepTarget::Apply(Value::Range(
-                IntRange::open(start),
-            ))))
-        }
+        None => Ok(FrameResult::Next(StepTarget::Apply(Value::Range(
+            IntRange::open(start),
+        )))),
         Some(end_term) => {
             frames.push(Frame::RangeEnd {
-                start: val,
+                start: Value::Int(start),
                 inclusive,
             });
             Ok(FrameResult::Next(StepTarget::Eval(end_term)))
@@ -276,13 +274,14 @@ pub(crate) fn apply_range_end(
 
 pub(crate) fn apply_match_arms(
     env: &mut BTreeMap<SymId, Value>,
+    families: &crate::family::FamilyArena,
     arms: Vec<MatchArm>,
     val: &Value,
     frames: &mut Vec<Frame>,
 ) -> Result<FrameResult, KernelError> {
     for arm in arms {
         let mut bindings = Vec::new();
-        if match_pattern(&arm.pattern, val, &mut bindings) {
+        if match_pattern(&arm.pattern, val, families, &mut bindings) {
             for (sym, bval) in bindings {
                 let prev = env.insert(sym, bval);
                 frames.push(Frame::RestoreBind { name: sym, prev });
@@ -293,14 +292,28 @@ pub(crate) fn apply_match_arms(
     Err(KernelError::NonExhaustiveMatch)
 }
 
-fn match_pattern(pattern: &Pattern, value: &Value, bindings: &mut Vec<(SymId, Value)>) -> bool {
+fn match_pattern(
+    pattern: &Pattern,
+    value: &Value,
+    families: &crate::family::FamilyArena,
+    bindings: &mut Vec<(SymId, Value)>,
+) -> bool {
     let mut work: Vec<(&Pattern, &Value)> = vec![(pattern, value)];
     while let Some((pat, val)) = work.pop() {
         match pat {
             Pattern::Wildcard => {}
             Pattern::Bind(sym) => bindings.push((*sym, val.clone())),
             Pattern::Lit(lit) => {
-                if !surface_eq(lit, val) {
+                let eq = match (lit, val) {
+                    (Value::Tuple(_), Value::Lazy(fid)) => families
+                        .pvec_root(*fid)
+                        .is_some_and(|r| surface_eq(lit, &Value::Tuple(families.pvecs.to_vec(r)))),
+                    (Value::Bytes(_), Value::Lazy(fid)) => families
+                        .pbytes_root(*fid)
+                        .is_some_and(|r| surface_eq(lit, &Value::Bytes(families.pbytes.to_vec(r)))),
+                    _ => surface_eq(lit, val),
+                };
+                if !eq {
                     return false;
                 }
             }
@@ -327,17 +340,31 @@ fn match_pattern(pattern: &Pattern, value: &Value, bindings: &mut Vec<(SymId, Va
                     work.push((sp, sv));
                 }
             }
-            Pattern::Tuple(pats) => {
-                let Value::Tuple(vals) = val else {
-                    return false;
-                };
-                if pats.len() != vals.len() {
-                    return false;
+            Pattern::Tuple(pats) => match val {
+                Value::Tuple(vals) => {
+                    if pats.len() != vals.len() {
+                        return false;
+                    }
+                    for (sp, sv) in pats.iter().zip(vals.iter()).rev() {
+                        work.push((sp, sv));
+                    }
                 }
-                for (sp, sv) in pats.iter().zip(vals.iter()).rev() {
-                    work.push((sp, sv));
+                Value::Lazy(fid) => {
+                    let Some(root) = families.pvec_root(*fid) else {
+                        return false;
+                    };
+                    if pats.len() != families.pvecs.len(root) {
+                        return false;
+                    }
+                    for (idx, sp) in pats.iter().enumerate().rev() {
+                        let Some(sv) = families.pvecs.get(root, idx) else {
+                            return false;
+                        };
+                        work.push((sp, sv));
+                    }
                 }
-            }
+                _ => return false,
+            },
         }
     }
     true
@@ -415,9 +442,11 @@ pub(crate) fn apply_record_with(
     vals: Vec<Value>,
 ) -> Result<FrameResult, KernelError> {
     let mut iter = vals.into_iter();
-    let base = iter
-        .next()
-        .ok_or_else(|| KernelError::MissingField(names.first().copied().unwrap_or(SymId(0))))?;
+    let Some(base) = iter.next() else {
+        return Err(KernelError::MissingField(
+            names.first().copied().unwrap_or(SymId(0)),
+        ));
+    };
     match base {
         Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
         Value::Record(mut map) => {

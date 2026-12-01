@@ -168,71 +168,116 @@ impl CompiledPeg {
         id
     }
 
-    fn lower_expr(&mut self, owner: &str, expr: &PegExpr) -> Result<ClauseId, PegExecError> {
-        match expr {
-            PegExpr::Choice(xs) => {
-                let mut ids = Vec::with_capacity(xs.len());
-                for x in xs {
-                    ids.push(self.lower_expr(owner, x)?);
+    fn lower_expr(&mut self, owner: &str, root: &PegExpr) -> Result<ClauseId, PegExecError> {
+        let mut work = vec![LowerStep::Enter(root)];
+        let mut results: Vec<ClauseId> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                LowerStep::Enter(expr) => self.lower_enter(owner, expr, &mut work, &mut results)?,
+                LowerStep::Choice(count) => self.finish_clause_list(count, true, &mut results),
+                LowerStep::Seq(count) => self.finish_clause_list(count, false, &mut results),
+                LowerStep::SepList => {
+                    let sep = results.pop().unwrap_or(ClauseId(0));
+                    let item = results.pop().unwrap_or(ClauseId(0));
+                    results.push(self.push_clause(CompiledClause::SepList { item, sep }));
                 }
-                let start = u32::try_from(self.children.len()).unwrap_or(u32::MAX);
-                let len = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-                self.children.extend(ids);
-                Ok(self.push_clause(CompiledClause::Choice { start, len }))
-            }
-            PegExpr::Seq(xs) => {
-                let mut ids = Vec::with_capacity(xs.len());
-                for x in xs {
-                    ids.push(self.lower_expr(owner, x)?);
+                LowerStep::Unary(op) => {
+                    let c = results.pop().unwrap_or(ClauseId(0));
+                    let clause = match op {
+                        LowerUnary::ZeroOrMore => CompiledClause::ZeroOrMore(c),
+                        LowerUnary::OneOrMore => CompiledClause::OneOrMore(c),
+                        LowerUnary::Optional => CompiledClause::Optional(c),
+                        LowerUnary::AndPred => CompiledClause::AndPred(c),
+                        LowerUnary::NotPred => CompiledClause::NotPred(c),
+                    };
+                    results.push(self.push_clause(clause));
                 }
-                let start = u32::try_from(self.children.len()).unwrap_or(u32::MAX);
-                let len = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-                self.children.extend(ids);
-                Ok(self.push_clause(CompiledClause::Seq { start, len }))
-            }
-            PegExpr::SepList { item, sep } => {
-                let item = self.lower_expr(owner, item)?;
-                let sep = self.lower_expr(owner, sep)?;
-                Ok(self.push_clause(CompiledClause::SepList { item, sep }))
-            }
-            PegExpr::ZeroOrMore(e) => {
-                let c = self.lower_expr(owner, e)?;
-                Ok(self.push_clause(CompiledClause::ZeroOrMore(c)))
-            }
-            PegExpr::OneOrMore(e) => {
-                let c = self.lower_expr(owner, e)?;
-                Ok(self.push_clause(CompiledClause::OneOrMore(c)))
-            }
-            PegExpr::Optional(e) => {
-                let c = self.lower_expr(owner, e)?;
-                Ok(self.push_clause(CompiledClause::Optional(c)))
-            }
-            PegExpr::AndPred(e) => {
-                let c = self.lower_expr(owner, e)?;
-                Ok(self.push_clause(CompiledClause::AndPred(c)))
-            }
-            PegExpr::NotPred(e) => {
-                let c = self.lower_expr(owner, e)?;
-                Ok(self.push_clause(CompiledClause::NotPred(c)))
-            }
-            PegExpr::Wrapper { inner, .. } => self.lower_expr(owner, inner),
-            PegExpr::Ref(name) => self.lower_ref(owner, name, false),
-            PegExpr::Transparent(name) => self.lower_ref(owner, name, true),
-            PegExpr::Literal(raw) => {
-                let unescaped = unescape_peg_literal(raw);
-                let start = u32::try_from(self.lit_bytes.len()).unwrap_or(u32::MAX);
-                let len = u32::try_from(unescaped.len()).unwrap_or(u32::MAX);
-                self.lit_bytes.extend_from_slice(unescaped.as_bytes());
-                Ok(self.push_clause(CompiledClause::Literal { start, len }))
-            }
-            PegExpr::CharClass(raw) => {
-                let ranges = parse_char_class_ranges(raw)?;
-                let start = u32::try_from(self.char_ranges.len()).unwrap_or(u32::MAX);
-                let len = u32::try_from(ranges.len()).unwrap_or(u32::MAX);
-                self.char_ranges.extend(ranges);
-                Ok(self.push_clause(CompiledClause::CharClass { start, len }))
             }
         }
+        Ok(results.pop().unwrap_or(ClauseId(0)))
+    }
+
+    fn lower_enter<'a>(
+        &mut self,
+        owner: &str,
+        expr: &'a PegExpr,
+        work: &mut Vec<LowerStep<'a>>,
+        results: &mut Vec<ClauseId>,
+    ) -> Result<(), PegExecError> {
+        match expr {
+            PegExpr::Choice(xs) => {
+                work.push(LowerStep::Choice(xs.len()));
+                for x in xs.iter().rev() {
+                    work.push(LowerStep::Enter(x));
+                }
+            }
+            PegExpr::Seq(xs) => {
+                work.push(LowerStep::Seq(xs.len()));
+                for x in xs.iter().rev() {
+                    work.push(LowerStep::Enter(x));
+                }
+            }
+            PegExpr::SepList { item, sep } => {
+                work.push(LowerStep::SepList);
+                work.push(LowerStep::Enter(sep));
+                work.push(LowerStep::Enter(item));
+            }
+            PegExpr::ZeroOrMore(e) => {
+                work.push(LowerStep::Unary(LowerUnary::ZeroOrMore));
+                work.push(LowerStep::Enter(e));
+            }
+            PegExpr::OneOrMore(e) => {
+                work.push(LowerStep::Unary(LowerUnary::OneOrMore));
+                work.push(LowerStep::Enter(e));
+            }
+            PegExpr::Optional(e) => {
+                work.push(LowerStep::Unary(LowerUnary::Optional));
+                work.push(LowerStep::Enter(e));
+            }
+            PegExpr::AndPred(e) => {
+                work.push(LowerStep::Unary(LowerUnary::AndPred));
+                work.push(LowerStep::Enter(e));
+            }
+            PegExpr::NotPred(e) => {
+                work.push(LowerStep::Unary(LowerUnary::NotPred));
+                work.push(LowerStep::Enter(e));
+            }
+            PegExpr::Wrapper { inner, .. } => work.push(LowerStep::Enter(inner)),
+            PegExpr::Ref(name) => results.push(self.lower_ref(owner, name, false)?),
+            PegExpr::Transparent(name) => results.push(self.lower_ref(owner, name, true)?),
+            PegExpr::Literal(raw) => results.push(self.lower_literal(raw)),
+            PegExpr::CharClass(raw) => results.push(self.lower_char_class(raw)?),
+        }
+        Ok(())
+    }
+
+    fn finish_clause_list(&mut self, count: usize, is_choice: bool, results: &mut Vec<ClauseId>) {
+        let base = results.len().saturating_sub(count);
+        let start = u32::try_from(self.children.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(count).unwrap_or(u32::MAX);
+        self.children.extend(results.drain(base..));
+        let clause = if is_choice {
+            CompiledClause::Choice { start, len }
+        } else {
+            CompiledClause::Seq { start, len }
+        };
+        results.push(self.push_clause(clause));
+    }
+
+    fn lower_literal(&mut self, raw: &str) -> ClauseId {
+        let unescaped = unescape_peg_literal(raw);
+        let start = u32::try_from(self.lit_bytes.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(unescaped.len()).unwrap_or(u32::MAX);
+        self.lit_bytes.extend_from_slice(unescaped.as_bytes());
+        self.push_clause(CompiledClause::Literal { start, len })
+    }
+
+    fn lower_char_class(&mut self, raw: &str) -> Result<ClauseId, PegExecError> {
+        let ranges = parse_char_class_ranges(raw)?;
+        let start = u32::try_from(self.char_ranges.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(ranges.len()).unwrap_or(u32::MAX);
+        self.char_ranges.extend(ranges);
+        Ok(self.push_clause(CompiledClause::CharClass { start, len }))
     }
 
     fn lower_ref(
@@ -252,6 +297,22 @@ impl CompiledPeg {
         };
         Ok(self.push_clause(CompiledClause::RuleRef { rule, transparent }))
     }
+}
+
+enum LowerUnary {
+    ZeroOrMore,
+    OneOrMore,
+    Optional,
+    AndPred,
+    NotPred,
+}
+
+enum LowerStep<'a> {
+    Enter(&'a PegExpr),
+    Choice(usize),
+    Seq(usize),
+    SepList,
+    Unary(LowerUnary),
 }
 
 fn unescape_peg_literal(raw: &str) -> String {

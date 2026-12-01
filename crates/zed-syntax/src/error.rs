@@ -7,7 +7,7 @@ use zed_span::Span;
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum SyntaxError {
     /// Unexpected character in source input.
-    #[error("unexpected character `{ch}`")]
+    #[error("unexpected character `{}`", format_diag_char(*ch))]
     UnexpectedChar {
         /// Offending character.
         ch: char,
@@ -64,13 +64,25 @@ pub enum SyntaxError {
     /// Unterminated string literal.
     #[error("unterminated string literal")]
     UnterminatedString {
+        /// Valid closing delimiter repair, if unambiguously repairable (`"` or `"""`).
+        repair: Option<String>,
         /// Span from opening quote to newline or EOF.
         span: Span,
     },
     /// Unterminated nested block comment `/* ...`.
     #[error("unterminated block comment")]
     UnterminatedBlockComment {
+        /// Number of unclosed `/*` nesting levels remaining at EOF.
+        unclosed_depth: u32,
         /// Span from opening `/*` to EOF.
+        span: Span,
+    },
+    /// Invalid dedentation prefix on a content line inside `"""..."""`.
+    #[error("invalid triple-quoted string indentation: {reason}")]
+    InvalidStringIndent {
+        /// Plain-English explanation.
+        reason: &'static str,
+        /// Span covering the offending leading whitespace or character.
         span: Span,
     },
     /// Invalid escape sequence inside a string literal.
@@ -141,8 +153,9 @@ impl SyntaxError {
             | Self::SourceTooLarge { span, .. }
             | Self::NestingTooDeep { span, .. }
             | Self::NonAssociativeOp { span, .. }
-            | Self::UnterminatedString { span }
-            | Self::UnterminatedBlockComment { span }
+            | Self::UnterminatedString { span, .. }
+            | Self::UnterminatedBlockComment { span, .. }
+            | Self::InvalidStringIndent { span, .. }
             | Self::InvalidEscape { span, .. }
             | Self::InvalidNumber { span, .. }
             | Self::InvalidInfix { span, .. }
@@ -150,5 +163,37 @@ impl SyntaxError {
             | Self::UnclosedDelimiter { span, .. }
             | Self::UnexpectedToken { span, .. } => *span,
         }
+    }
+}
+
+/// Formats a scalar for diagnostics, escaping control, invisible/format, and
+/// Unicode noncharacter code points as `U+XXXX` (`design/02-01 §1.5`).
+#[must_use]
+pub(crate) fn format_diag_char(ch: char) -> String {
+    let cp = ch as u32;
+    let must_escape = ch.is_control()
+        || matches!(
+            cp,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x2028..=0x202F
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFFF
+                | 0xFDD0..=0xFDEF
+        )
+        || (cp & 0xFFFF) >= 0xFFFE;
+    if must_escape {
+        format!("U+{cp:04X}")
+    } else {
+        ch.to_string()
     }
 }

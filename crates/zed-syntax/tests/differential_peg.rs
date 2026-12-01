@@ -10,7 +10,7 @@ use std::path::Path;
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::lexer::lex;
-use zed_syntax::parser::{parse_expr, parse_module, parse_pat};
+use zed_syntax::parser::{parse_expr, parse_module, parse_pat, parse_type};
 use zed_syntax::peg::{PegExpr, PegGrammar, parse_peg};
 use zed_syntax::token::{Token, TokenKind};
 
@@ -245,7 +245,8 @@ impl TokenRun<'_> {
         let s = self
             .source
             .get(tok.span.start.as_usize()..tok.span.end.as_usize())?;
-        (s == lit).then_some(pos + 1)
+        let expected = if lit == "\\\\" { "\\" } else { lit };
+        (s == expected).then_some(pos + 1)
     }
 }
 
@@ -391,6 +392,60 @@ g(p: Pt(int)) -> int {
             out.errors.is_empty(),
             "parse_module rejected corpus file {rel}: {:?}",
             out.errors
+        );
+    }
+}
+
+#[test]
+fn differential_syntax_peg_vs_parser_on_types() {
+    let peg = load_syntax_peg(10).expect("load syntax.peg");
+    let mut interner = Interner::new();
+    let type_cases = [
+        // Positive cases — both syntax.peg (`Type`) and `parse_type` MUST accept.
+        ("int", true),
+        ("int | f64", true),
+        ("int & !0", true),
+        ("(int | #a) -> int", true),
+        ("int | (#a -> int)", true),
+        ("(int,) -> bool", true),
+        ("((int,)) -> bool", true),
+        ("(A, B) -> C", true),
+        ("((A, B)) -> C", true),
+        ("() -> int", true),
+        ("(()) -> int", true),
+        ("(x: int) -> bool", true),
+        ("(positional x: int, y: f64) ->? bool", true),
+        ("!#none -> int", true),
+        ("int[0..=255]", true),
+        ("int[0..=255] -> int", true),
+        ("!(A | B)", true),
+        ("A \\ B \\ C", true),
+        ("(A | B) \\ C", true),
+        ("(A & B) \\ C", true),
+        ("(A \\ B) | C", true),
+        ("(A \\ B) & C", true),
+        // Negative cases — both syntax.peg (`Type`) and `parse_type` MUST reject.
+        ("int | #a -> int", false),
+        ("int & bool -> int", false),
+        ("int \\ 0 -> int", false),
+        ("(int | #a) | bool -> int", false),
+        ("(positional int) -> bool", false),
+        ("A | B \\ C", false),
+        ("A \\ B | C", false),
+        ("A & B \\ C", false),
+    ];
+    for (src, expect_ok) in type_cases {
+        let toks = lex(FileId(0), src, &mut interner).expect("lex type case");
+        let peg_ok = peg.matches_full("Type", src, &toks);
+        let (_, _, errs) = parse_type(FileId(0), src, &mut interner);
+        let parser_ok = errs.is_empty();
+        assert_eq!(
+            peg_ok, expect_ok,
+            "syntax.peg unexpected Type verdict for `{src}`"
+        );
+        assert_eq!(
+            parser_ok, peg_ok,
+            "differential mismatch on Type `{src}`: syntax.peg={peg_ok}, parse_type={parser_ok} ({errs:?})"
         );
     }
 }

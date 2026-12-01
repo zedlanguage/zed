@@ -103,9 +103,13 @@ fn s2_06_07_08_09_float_tree_fold_compensated_sum_and_euclidean_div() {
             .collect();
         let out = fold_values_prim(Prim::Add, v_in, None, FoldPolicy::Compensated, atoms).unwrap();
         assert_eq!(out, Value::F64(CanonF64::new(-0.0)));
-        if let Value::F64(cf) = out {
-            assert!(cf.get().is_sign_negative());
-        }
+        assert_eq!(
+            match out {
+                Value::F64(cf) => Some(cf.to_bits()),
+                _ => None,
+            },
+            Some((-0.0_f64).to_bits())
+        );
     }
     // [-0.0, +0.0] -> +0.0 per IEEE 754.
     let pos_zero = fold_values_prim(
@@ -119,9 +123,13 @@ fn s2_06_07_08_09_float_tree_fold_compensated_sum_and_euclidean_div() {
         atoms,
     )
     .unwrap();
-    if let Value::F64(cf) = pos_zero {
-        assert!(cf.get().is_sign_positive());
-    }
+    assert_eq!(
+        match pos_zero {
+            Value::F64(cf) => Some(cf.to_bits()),
+            _ => None,
+        },
+        Some(0.0_f64.to_bits())
+    );
 
     // S2-08: `Prim::Sum` supports optional 2nd typed-identity argument.
     let mut arena = TermArena::new();

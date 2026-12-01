@@ -9,6 +9,8 @@ mod expr;
 mod prec;
 mod ty_pat;
 
+pub use prec::infix_operand_needs_parens;
+
 use zed_intern::{Interner, SymId};
 
 use crate::ast::{AstArena, CallArg, DeclId, ExprId, Param, PatId, StmtId, TypeArg, TypeId};

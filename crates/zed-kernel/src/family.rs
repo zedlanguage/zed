@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
-use crate::error::KernelError;
 use crate::fix::FixSchedule;
 use crate::pmap::PMapArena;
+use crate::pseq::PSeqArena;
 use crate::term::{DiscardMode, GuardPos, ReindexWitness, TermId};
 use crate::value::{FamilyId, IntRange, Value};
 
@@ -174,6 +174,16 @@ pub enum LazyFamilyNode {
         /// Root node handle inside [`FamilyArena`]'s internal persistent tree pool.
         root: u32,
     },
+    /// Arena-backed persistent balanced array sequence (`O(log n)` push/pop/set/concat).
+    PVec {
+        /// Root node handle inside [`FamilyArena`]'s persistent sequence pool.
+        root: u32,
+    },
+    /// Arena-backed persistent balanced byte sequence (`O(log n)` concat/slice/get).
+    PBytes {
+        /// Root node handle inside [`FamilyArena`]'s persistent byte pool.
+        root: u32,
+    },
 }
 
 /// Flat owning arena of lazy family nodes indexed by [`FamilyId`].
@@ -181,7 +191,10 @@ pub enum LazyFamilyNode {
 pub struct FamilyArena {
     nodes: Vec<LazyFamilyNode>,
     pub(crate) pmaps: PMapArena,
+    pub(crate) pvecs: PSeqArena<Value, 32>,
+    pub(crate) pbytes: PSeqArena<u8, 256>,
     pub(crate) drop_first_kept: BTreeMap<FamilyId, Option<Value>>,
+    pub(crate) origin_keypaths: BTreeMap<FamilyId, Vec<Value>>,
 }
 
 impl FamilyArena {
@@ -191,7 +204,58 @@ impl FamilyArena {
         Self {
             nodes: Vec::new(),
             pmaps: PMapArena::new(),
+            pvecs: PSeqArena::new(),
+            pbytes: PSeqArena::new(),
             drop_first_kept: BTreeMap::new(),
+            origin_keypaths: BTreeMap::new(),
+        }
+    }
+
+    /// Allocates a persistent vector sequence node wrapping `root`.
+    pub(crate) fn alloc_pvec(&mut self, root: u32) -> FamilyId {
+        self.alloc(LazyFamilyNode::PVec { root })
+    }
+
+    /// Allocates a persistent byte sequence node wrapping `root`.
+    pub(crate) fn alloc_pbytes(&mut self, root: u32) -> FamilyId {
+        self.alloc(LazyFamilyNode::PBytes { root })
+    }
+
+    /// Returns `Some(root)` when `id` refers to a persistent array sequence.
+    #[must_use]
+    pub(crate) fn pvec_root(&self, id: FamilyId) -> Option<u32> {
+        match self.get(id) {
+            Some(LazyFamilyNode::PVec { root }) => Some(*root),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(root)` when `id` refers to a persistent byte sequence.
+    #[must_use]
+    pub(crate) fn pbytes_root(&self, id: FamilyId) -> Option<u32> {
+        match self.get(id) {
+            Some(LazyFamilyNode::PBytes { root }) => Some(*root),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `val` is a genuine family/range/lazy-family (excluding `PVec`/`PBytes`).
+    #[must_use]
+    pub(crate) fn is_family_value(&self, val: &Value) -> bool {
+        match val {
+            Value::Family(_) | Value::Range(_) => true,
+            Value::Lazy(fid) => !matches!(
+                self.get(*fid),
+                Some(LazyFamilyNode::PVec { .. } | LazyFamilyNode::PBytes { .. })
+            ),
+            _ => false,
+        }
+    }
+
+    /// Records the producer's enclosing keypath captured at lazy family creation.
+    pub(crate) fn record_origin_keypath(&mut self, id: FamilyId, kp: Vec<Value>) {
+        if !kp.is_empty() {
+            self.origin_keypaths.insert(id, kp);
         }
     }
 
@@ -233,10 +297,14 @@ impl FamilyArena {
         self.nodes.get_mut(id.0 as usize)
     }
 
-    /// Wraps a `Value` that is already a `Family`, `Range`, or `Lazy` into a [`FamilyId`].
+    /// Wraps a `Value` that is already a `Family`, `Range`, or lazy family into a [`FamilyId`].
     pub fn ensure_family_id(&mut self, val: Value) -> Option<FamilyId> {
         match val {
-            Value::Lazy(id) => Some(id),
+            Value::Lazy(id) => (!matches!(
+                self.get(id),
+                Some(LazyFamilyNode::PVec { .. } | LazyFamilyNode::PBytes { .. })
+            ))
+            .then_some(id),
             Value::Range(range) => Some(self.alloc(LazyFamilyNode::Range(range))),
             Value::Family(entries) => {
                 let is_interval = is_contiguous_int_interval(&entries);
@@ -262,6 +330,8 @@ impl FamilyArena {
             match node {
                 LazyFamilyNode::Concrete { .. }
                 | LazyFamilyNode::PMap { .. }
+                | LazyFamilyNode::PVec { .. }
+                | LazyFamilyNode::PBytes { .. }
                 | LazyFamilyNode::Take { .. }
                 | LazyFamilyNode::Slice { .. }
                 | LazyFamilyNode::Gen { .. } => return false,
@@ -303,190 +373,30 @@ impl FamilyArena {
                     Some(d) => id = *d,
                     None => return false,
                 },
+                LazyFamilyNode::Take { source, limit } => {
+                    if *limit == 0 {
+                        return false;
+                    }
+                    id = *source;
+                }
+                LazyFamilyNode::Slice { source, start, end } => {
+                    if *end <= *start {
+                        return false;
+                    }
+                    id = *source;
+                }
                 LazyFamilyNode::Reindex { .. }
                 | LazyFamilyNode::Discard { .. }
-                | LazyFamilyNode::Take { .. }
                 | LazyFamilyNode::Drop { .. }
-                | LazyFamilyNode::Slice { .. } => return false,
+                | LazyFamilyNode::PVec { .. }
+                | LazyFamilyNode::PBytes { .. } => return false,
             }
         }
         false
     }
 }
 
-/// Returns `true` when `entries` is non-empty and its keys are a contiguous
-/// integer interval `[a ..= b]`.
-#[must_use]
-pub fn is_contiguous_int_interval(entries: &BTreeMap<Value, Value>) -> bool {
-    let mut prev: Option<&zed_num::Int> = None;
-    for key in entries.keys() {
-        let Value::Int(cur) = key else {
-            return false;
-        };
-        if let Some(p) = prev
-            && cur.sub(p) != zed_num::Int::one()
-        {
-            return false;
-        }
-        prev = Some(cur);
-    }
-    prev.is_some()
-}
-
-/// Flattens a nested extensional `BTreeMap` into `(keypath, leaf_value)` pairs.
-///
-/// An outer key pointing to an empty inner `Family({})` emits an early-ending
-/// keypath with `Value::UnboundKey` as its leaf value so `reindex` can decide
-/// whether to preserve or drop the empty level.
-#[must_use]
-pub fn flatten_keypaths(map: &BTreeMap<Value, Value>) -> Vec<(Vec<Value>, Value)> {
-    let mut out = Vec::new();
-    let mut stack: Vec<(Vec<Value>, &BTreeMap<Value, Value>)> = vec![(Vec::new(), map)];
-    while let Some((prefix, cur)) = stack.pop() {
-        let mut children = Vec::new();
-        for (k, v) in cur {
-            let mut next_path = prefix.clone();
-            next_path.push(k.clone());
-            match v {
-                Value::Family(inner) if inner.is_empty() => {
-                    children.push((next_path, None));
-                }
-                Value::Family(inner) => {
-                    children.push((next_path, Some(inner)));
-                }
-                leaf => {
-                    out.push((next_path, leaf.clone()));
-                }
-            }
-        }
-        for (path, maybe_inner) in children.into_iter().rev() {
-            match maybe_inner {
-                None => out.push((path, Value::UnboundKey)),
-                Some(inner) => stack.push((path, inner)),
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-/// Cuts a keypath at its first `Value::UnboundKey` component.
-///
-/// Returns `None` when the first component itself is `UnboundKey` (signaling
-/// that the early-ending entry should be dropped, as in a transpose).
-#[must_use]
-pub fn cut_unbound_keypath(raw_key: Value) -> Option<(Vec<Value>, bool)> {
-    match raw_key {
-        Value::UnboundKey => None,
-        Value::KeyPath(parts) => {
-            let mut kept = Vec::with_capacity(parts.len());
-            let mut hit_unbound = false;
-            for part in parts {
-                if matches!(part, Value::UnboundKey) {
-                    hit_unbound = true;
-                    break;
-                }
-                kept.push(part);
-            }
-            if kept.is_empty() {
-                None
-            } else {
-                Some((kept, hit_unbound))
-            }
-        }
-        single => Some((vec![single], false)),
-    }
-}
-
-/// Inserts a keypath-value pair into a nested extensional `BTreeMap`,
-/// returning [`KernelError::KeyCollision`] if a leaf already occupies that
-/// keypath or a proper prefix/extension of it.
-pub fn insert_keypath(
-    root: &mut BTreeMap<Value, Value>,
-    path: &[Value],
-    leaf: Value,
-) -> Result<(), KernelError> {
-    let Some((last, parents)) = path.split_last() else {
-        return Ok(());
-    };
-    let mut cur = root;
-    for key in parents {
-        let entry = cur
-            .entry(key.clone())
-            .or_insert_with(|| Value::Family(BTreeMap::new()));
-        match entry {
-            Value::Family(child) => {
-                cur = child;
-            }
-            _ => {
-                return Err(KernelError::KeyCollision {
-                    key: Value::KeyPath(path.to_vec()),
-                });
-            }
-        }
-    }
-    if cur.contains_key(last) {
-        return Err(KernelError::KeyCollision {
-            key: if path.len() == 1 {
-                last.clone()
-            } else {
-                Value::KeyPath(path.to_vec())
-            },
-        });
-    }
-    cur.insert(last.clone(), leaf);
-    Ok(())
-}
-
-/// Computes the disjoint keypath union `a ⊎ b` of two extensional families.
-///
-/// When both operands hold a key `k` whose values are both `Family`, unions
-/// their subtrees iteratively using an explicit work stack; otherwise reports
-/// a collision.
-pub fn disjoint_union_maps(
-    lhs: BTreeMap<Value, Value>,
-    rhs: BTreeMap<Value, Value>,
-) -> Result<BTreeMap<Value, Value>, KernelError> {
-    struct MergeFrame {
-        parent_key: Option<Value>,
-        lhs: BTreeMap<Value, Value>,
-        rhs_iter: std::collections::btree_map::IntoIter<Value, Value>,
-    }
-
-    let mut stack = vec![MergeFrame {
-        parent_key: None,
-        lhs,
-        rhs_iter: rhs.into_iter(),
-    }];
-
-    loop {
-        let Some(frame) = stack.last_mut() else {
-            return Ok(BTreeMap::new());
-        };
-        if let Some((k, rv)) = frame.rhs_iter.next() {
-            match frame.lhs.remove(&k) {
-                None => {
-                    frame.lhs.insert(k, rv);
-                }
-                Some(Value::Family(lm)) => match rv {
-                    Value::Family(rm) => {
-                        stack.push(MergeFrame {
-                            parent_key: Some(k),
-                            lhs: lm,
-                            rhs_iter: rm.into_iter(),
-                        });
-                    }
-                    _ => return Err(KernelError::KeyCollision { key: k }),
-                },
-                Some(_) => return Err(KernelError::KeyCollision { key: k }),
-            }
-        } else if let Some(done) = stack.pop() {
-            match (done.parent_key, stack.last_mut()) {
-                (Some(pk), Some(parent)) => {
-                    parent.lhs.insert(pk, Value::Family(done.lhs));
-                }
-                _ => return Ok(done.lhs),
-            }
-        }
-    }
-}
+pub use crate::family_ops::{
+    cut_unbound_keypath, disjoint_union_maps, flatten_keypaths, insert_keypath,
+    is_contiguous_int_interval,
+};

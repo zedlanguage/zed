@@ -1,32 +1,34 @@
-//! Span-insensitive structural equality for types and patterns.
+//! Iterative span-insensitive structural equality for types and patterns.
 
 use zed_syntax::ast::{AstArena, Pat, PatField, PatId, Type, TypeId};
 
-use super::eq_expr::opt_expr_eq;
-
-pub(crate) fn opt_ty_eq(
-    a: &AstArena,
-    t1: Option<TypeId>,
-    b: &AstArena,
-    t2: Option<TypeId>,
-) -> bool {
-    match (t1, t2) {
-        (None, None) => true,
-        (Some(x), Some(y)) => ty_eq(a, x, b, y),
-        _ => false,
-    }
-}
+use super::eq_expr::{EqTask, push_opt_expr, run_eq};
 
 pub(crate) fn ty_eq(a: &AstArena, t1: TypeId, b: &AstArena, t2: TypeId) -> bool {
+    run_eq(a, b, EqTask::Type(t1, t2))
+}
+
+pub(crate) fn pat_eq(a: &AstArena, p1: PatId, b: &AstArena, p2: PatId) -> bool {
+    run_eq(a, b, EqTask::Pat(p1, p2))
+}
+
+pub(crate) fn push_ty_eq(
+    a: &AstArena,
+    t1: TypeId,
+    b: &AstArena,
+    t2: TypeId,
+    work: &mut Vec<EqTask>,
+) -> bool {
     match (a.ty(t1), b.ty(t2)) {
         (Some(Type::Name(x)), Some(Type::Name(y))) => x == y,
         (Some(Type::Apply { path: p1, args: a1 }), Some(Type::Apply { path: p2, args: a2 })) => {
-            p1 == p2
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| x.name == y.name && ty_eq(a, x.ty, b, y.ty))
+            if p1 != p2 || a1.len() != a2.len() {
+                return false;
+            }
+            a1.iter().zip(a2).all(|(x, y)| {
+                work.push(EqTask::Type(x.ty, y.ty));
+                x.name == y.name
+            })
         }
         (Some(Type::Atom(x)), Some(Type::Atom(y)))
         | (Some(Type::LitString(x)), Some(Type::LitString(y))) => x == y,
@@ -34,12 +36,13 @@ pub(crate) fn ty_eq(a: &AstArena, t1: TypeId, b: &AstArena, t2: TypeId) -> bool 
             Some(Type::AtomApply { name: n1, args: a1 }),
             Some(Type::AtomApply { name: n2, args: a2 }),
         ) => {
-            n1 == n2
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| x.name == y.name && ty_eq(a, x.ty, b, y.ty))
+            if n1 != n2 || a1.len() != a2.len() {
+                return false;
+            }
+            a1.iter().zip(a2).all(|(x, y)| {
+                work.push(EqTask::Type(x.ty, y.ty));
+                x.name == y.name
+            })
         }
         (Some(Type::AnyAtom), Some(Type::AnyAtom))
         | (Some(Type::Infer), Some(Type::Infer))
@@ -65,25 +68,35 @@ pub(crate) fn ty_eq(a: &AstArena, t1: TypeId, b: &AstArena, t2: TypeId) -> bool 
                 high: h2,
             }),
         ) => {
-            k1 == k2
-                && ty_eq(a, *b1, b, *b2)
-                && opt_expr_eq(a, *l1, b, *l2)
-                && opt_expr_eq(a, *h1, b, *h2)
+            if k1 != k2 || !push_opt_expr(*l1, *l2, work) || !push_opt_expr(*h1, *h2, work) {
+                return false;
+            }
+            work.push(EqTask::Type(*b1, *b2));
+            true
         }
         (Some(Type::Array(x)), Some(Type::Array(y))) | (Some(Type::Not(x)), Some(Type::Not(y))) => {
-            ty_eq(a, *x, b, *y)
+            work.push(EqTask::Type(*x, *y));
+            true
         }
         (Some(Type::Tuple(xs)), Some(Type::Tuple(ys)))
         | (Some(Type::And(xs)), Some(Type::And(ys)))
         | (Some(Type::Or(xs)), Some(Type::Or(ys))) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| ty_eq(a, x, b, y))
+            if xs.len() != ys.len() {
+                return false;
+            }
+            for (&x, &y) in xs.iter().zip(ys) {
+                work.push(EqTask::Type(x, y));
+            }
+            true
         }
         (Some(Type::Record(xs)), Some(Type::Record(ys))) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| x.name == y.name && ty_eq(a, x.ty, b, y.ty))
+            if xs.len() != ys.len() {
+                return false;
+            }
+            xs.iter().zip(ys).all(|(x, y)| {
+                work.push(EqTask::Type(x.ty, y.ty));
+                x.name == y.name
+            })
         }
         (
             Some(Type::Diff {
@@ -94,7 +107,11 @@ pub(crate) fn ty_eq(a: &AstArena, t1: TypeId, b: &AstArena, t2: TypeId) -> bool 
                 base: b2,
                 without: w2,
             }),
-        ) => ty_eq(a, *b1, b, *b2) && ty_eq(a, *w1, b, *w2),
+        ) => {
+            work.push(EqTask::Type(*b1, *b2));
+            work.push(EqTask::Type(*w1, *w2));
+            true
+        }
         (
             Some(Type::Arrow {
                 params: p1,
@@ -107,30 +124,41 @@ pub(crate) fn ty_eq(a: &AstArena, t1: TypeId, b: &AstArena, t2: TypeId) -> bool 
                 ret: t2,
             }),
         ) => {
-            r1 == r2
-                && ty_eq(a, *t1, b, *t2)
-                && p1.len() == p2.len()
-                && p1.iter().zip(p2).all(|(x, y)| {
-                    x.positional == y.positional && x.name == y.name && ty_eq(a, x.ty, b, y.ty)
-                })
+            if r1 != r2 || p1.len() != p2.len() {
+                return false;
+            }
+            work.push(EqTask::Type(*t1, *t2));
+            p1.iter().zip(p2).all(|(x, y)| {
+                work.push(EqTask::Type(x.ty, y.ty));
+                x.positional == y.positional && x.name == y.name
+            })
         }
         _ => false,
     }
 }
 
-fn pat_fields_eq(a: &AstArena, f1: &[PatField], b: &AstArena, f2: &[PatField]) -> bool {
+fn push_pat_fields_eq(f1: &[PatField], f2: &[PatField], work: &mut Vec<EqTask>) -> bool {
     f1.len() == f2.len()
         && f1.iter().zip(f2).all(|(x, y)| {
             x.name == y.name
                 && match (x.pat, y.pat) {
                     (None, None) => true,
-                    (Some(p1), Some(p2)) => pat_eq(a, p1, b, p2),
+                    (Some(p1), Some(p2)) => {
+                        work.push(EqTask::Pat(p1, p2));
+                        true
+                    }
                     _ => false,
                 }
         })
 }
 
-pub(crate) fn pat_eq(a: &AstArena, p1: PatId, b: &AstArena, p2: PatId) -> bool {
+pub(crate) fn push_pat_eq(
+    a: &AstArena,
+    p1: PatId,
+    b: &AstArena,
+    p2: PatId,
+    work: &mut Vec<EqTask>,
+) -> bool {
     match (a.pat(p1), b.pat(p2)) {
         (Some(Pat::Wild), Some(Pat::Wild)) | (Some(Pat::Error), Some(Pat::Error)) => true,
         (Some(Pat::Name(x)), Some(Pat::Name(y))) | (Some(Pat::String(x)), Some(Pat::String(y))) => {
@@ -154,10 +182,13 @@ pub(crate) fn pat_eq(a: &AstArena, p1: PatId, b: &AstArena, p2: PatId) -> bool {
                 positional: q2,
             }),
         ) => {
-            n1 == n2
-                && pat_fields_eq(a, f1, b, f2)
-                && q1.len() == q2.len()
-                && q1.iter().zip(q2).all(|(&x, &y)| pat_eq(a, x, b, y))
+            if n1 != n2 || q1.len() != q2.len() || !push_pat_fields_eq(f1, f2, work) {
+                return false;
+            }
+            for (&x, &y) in q1.iter().zip(q2) {
+                work.push(EqTask::Pat(x, y));
+            }
+            true
         }
         (
             Some(Pat::Ctor {
@@ -168,16 +199,32 @@ pub(crate) fn pat_eq(a: &AstArena, p1: PatId, b: &AstArena, p2: PatId) -> bool {
                 path: p2,
                 fields: f2,
             }),
-        ) => p1 == p2 && pat_fields_eq(a, f1, b, f2),
+        ) => p1 == p2 && push_pat_fields_eq(f1, f2, work),
         (Some(Pat::Tuple(xs)), Some(Pat::Tuple(ys))) | (Some(Pat::Or(xs)), Some(Pat::Or(ys))) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| pat_eq(a, x, b, y))
+            if xs.len() != ys.len() {
+                return false;
+            }
+            for (&x, &y) in xs.iter().zip(ys) {
+                work.push(EqTask::Pat(x, y));
+            }
+            true
         }
         (Some(Pat::List { items: x, rest: r1 }), Some(Pat::List { items: y, rest: r2 })) => {
-            r1 == r2 && x.len() == y.len() && x.iter().zip(y).all(|(&u, &v)| pat_eq(a, u, b, v))
+            if r1 != r2 || x.len() != y.len() {
+                return false;
+            }
+            for (&u, &v) in x.iter().zip(y) {
+                work.push(EqTask::Pat(u, v));
+            }
+            true
         }
-        (Some(Pat::Record(f1)), Some(Pat::Record(f2))) => pat_fields_eq(a, f1, b, f2),
+        (Some(Pat::Record(f1)), Some(Pat::Record(f2))) => push_pat_fields_eq(f1, f2, work),
         (Some(Pat::Is { binder: b1, ty: t1 }), Some(Pat::Is { binder: b2, ty: t2 })) => {
-            b1 == b2 && ty_eq(a, *t1, b, *t2)
+            if b1 != b2 {
+                return false;
+            }
+            work.push(EqTask::Type(*t1, *t2));
+            true
         }
         (
             Some(Pat::Range {
@@ -191,13 +238,18 @@ pub(crate) fn pat_eq(a: &AstArena, p1: PatId, b: &AstArena, p2: PatId) -> bool {
                 high: h2,
             }),
         ) => {
-            k1 == k2
-                && pat_eq(a, *l1, b, *l2)
-                && match (h1, h2) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => pat_eq(a, *x, b, *y),
-                    _ => false,
+            if k1 != k2 {
+                return false;
+            }
+            work.push(EqTask::Pat(*l1, *l2));
+            match (h1, h2) {
+                (None, None) => true,
+                (Some(x), Some(y)) => {
+                    work.push(EqTask::Pat(*x, *y));
+                    true
                 }
+                _ => false,
+            }
         }
         _ => false,
     }

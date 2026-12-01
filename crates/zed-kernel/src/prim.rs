@@ -345,7 +345,7 @@ fn validate_binary_arg_for_atom_propagation(
             _ => Err(KernelError::TypeMismatch { prim }),
         },
         Prim::PathGet => match (arg_idx, val) {
-            (0, Value::KeyPath(_)) | (1, Value::Int(_)) => Ok(()),
+            (0, _) | (1, Value::Int(_)) => Ok(()),
             _ => Err(KernelError::TypeMismatch { prim }),
         },
         _ => Err(KernelError::TypeMismatch { prim }),

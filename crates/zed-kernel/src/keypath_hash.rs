@@ -1,5 +1,5 @@
 //! Iterative canonical BLAKE3 hashing and diagnostic formatting for kernel
-//! [`KeyStep`], [`Value`], and [`TermId`] provenance addresses (zero native recursion).
+//! [`KeyStep`] and [`Value`] provenance addresses (zero native recursion).
 
 use std::fmt::Write as _;
 
@@ -8,8 +8,10 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 
 use crate::keypath::KeyStep;
-use crate::term::{Term, TermArena, TermId};
+use crate::term::TermId;
 use crate::value::Value;
+
+pub use crate::term_hash::{term_node_digest, term_node_digest_with_interner};
 
 /// Hashes an exact [`Int`] identically across small and arbitrary-precision forms.
 pub(crate) fn hash_int_canon(h: &mut Hasher, value: &Int) {
@@ -32,6 +34,14 @@ pub(crate) fn hash_int_canon(h: &mut Hasher, value: &Int) {
         h.write_bytes(&buf[..len]);
     } else {
         h.write_bytes(&value.to_bigint().to_signed_bytes_le());
+    }
+}
+
+fn write_sym_opt(h: &mut Hasher, sym: SymId, interner: Option<&Interner>) {
+    if let Some(i) = interner {
+        h.write_str(i.resolve_or_empty(sym));
+    } else {
+        h.write_u32(sym.0);
     }
 }
 
@@ -58,87 +68,151 @@ pub(crate) fn hash_key_step(h: &mut Hasher, step: &KeyStep, interner: &Interner)
 
 enum HashWork<'a> {
     Enter(&'a Value),
-    FinishAtom { name: SymId, count: usize },
-    FinishSeq { tag: u8, count: usize },
-    FinishRecord { names: Vec<&'a str> },
-    FinishFamily { count: usize },
+    FinishAtom {
+        name: SymId,
+        count: usize,
+    },
+    FinishSeq {
+        tag: u8,
+        count: usize,
+    },
+    FinishRecord {
+        keys: Vec<(Option<&'a str>, SymId)>,
+    },
+    FinishFamily {
+        count: usize,
+    },
+    FinishClosure {
+        body: TermId,
+        params: &'a [SymId],
+        cap_keys: Vec<(Option<&'a str>, SymId)>,
+    },
 }
 
 /// Hashes a kernel [`Value`] iteratively and interner-independently (zero native recursion).
-///
-/// Both `Value::Record` fields (sorted by UTF-8 name) and `Value::Family` entries
-/// (sorted by interner-independent `(key_digest, val_digest)`) produce identical
-/// digests regardless of `Interner` `SymId` assignment order.
 pub(crate) fn hash_value_iter(h: &mut Hasher, root: &Value, interner: &Interner) {
+    hash_value_iter_opt(h, root, Some(interner));
+}
+
+/// Hashes a kernel [`Value`] iteratively with optional UTF-8 symbol resolution
+///, hashing full `Value::Closure` captures and extensional `IntRange`s.
+pub(crate) fn hash_value_iter_opt(h: &mut Hasher, root: &Value, interner: Option<&Interner>) {
     h.write_digest(value_digest_iter(root, interner));
 }
 
-fn value_digest_iter(root: &Value, interner: &Interner) -> Digest {
+fn value_digest_iter(root: &Value, interner: Option<&Interner>) -> Digest {
     let mut work: Vec<HashWork<'_>> = vec![HashWork::Enter(root)];
     let mut results: Vec<Digest> = Vec::new();
     while let Some(task) = work.pop() {
         match task {
             HashWork::Enter(val) => enter_value_digest(val, interner, &mut work, &mut results),
-            HashWork::FinishAtom { name, count } => {
-                let start = results.len().saturating_sub(count);
-                let mut h = Hasher::new(Domain::Value);
-                h.write_tag(7);
-                h.write_str(interner.resolve_or_empty(name));
-                h.write_u64(count as u64);
-                for d in results.drain(start..) {
-                    h.write_digest(d);
-                }
-                results.push(h.finish());
-            }
-            HashWork::FinishSeq { tag, count } => {
-                let start = results.len().saturating_sub(count);
-                let mut h = Hasher::new(Domain::Value);
-                h.write_tag(tag);
-                h.write_u64(count as u64);
-                for d in results.drain(start..) {
-                    h.write_digest(d);
-                }
-                results.push(h.finish());
-            }
-            HashWork::FinishRecord { names } => {
-                let start = results.len().saturating_sub(names.len());
-                let mut h = Hasher::new(Domain::Value);
-                h.write_tag(9);
-                h.write_u64(names.len() as u64);
-                for (name, d) in names.into_iter().zip(results.drain(start..)) {
-                    h.write_str(name);
-                    h.write_digest(d);
-                }
-                results.push(h.finish());
-            }
-            HashWork::FinishFamily { count } => {
-                let start = results.len().saturating_sub(count * 2);
-                let mut pairs: Vec<(Digest, Digest)> = Vec::with_capacity(count);
-                let mut it = results.drain(start..);
-                while let (Some(kd), Some(vd)) = (it.next(), it.next()) {
-                    pairs.push((kd, vd));
-                }
-                drop(it);
-                pairs.sort_unstable();
-                let mut h = Hasher::new(Domain::Value);
-                h.write_tag(12);
-                h.write_u64(pairs.len() as u64);
-                for (kd, vd) in pairs {
-                    h.write_digest(kd);
-                    h.write_digest(vd);
-                }
-                results.push(h.finish());
+            finish => {
+                let d = finish_value_digest(finish, interner, &mut results);
+                results.push(d);
             }
         }
     }
-    results
-        .pop()
-        .unwrap_or_else(|| Hasher::new(Domain::Value).finish())
+    match results.pop() {
+        Some(d) => d,
+        None => Hasher::new(Domain::Value).finish(),
+    }
+}
+
+fn finish_value_digest(
+    task: HashWork<'_>,
+    interner: Option<&Interner>,
+    results: &mut Vec<Digest>,
+) -> Digest {
+    let mut h = Hasher::new(Domain::Value);
+    match task {
+        HashWork::FinishAtom { name, count } => {
+            let start = results.len().saturating_sub(count);
+            h.write_tag(7);
+            write_sym_opt(&mut h, name, interner);
+            h.write_u64(count as u64);
+            for d in results.drain(start..) {
+                h.write_digest(d);
+            }
+        }
+        HashWork::FinishSeq { tag, count } => {
+            let start = results.len().saturating_sub(count);
+            h.write_tag(tag);
+            h.write_u64(count as u64);
+            for d in results.drain(start..) {
+                h.write_digest(d);
+            }
+        }
+        HashWork::FinishRecord { keys } => {
+            let start = results.len().saturating_sub(keys.len());
+            h.write_tag(9);
+            h.write_u64(keys.len() as u64);
+            for ((name, sym), d) in keys.into_iter().zip(results.drain(start..)) {
+                write_opt_named_sym(&mut h, name, sym);
+                h.write_digest(d);
+            }
+        }
+        HashWork::FinishFamily { count } => {
+            let start = results.len().saturating_sub(count * 2);
+            let mut pairs: Vec<(Digest, Digest)> = Vec::with_capacity(count);
+            let mut it = results.drain(start..);
+            while let (Some(kd), Some(vd)) = (it.next(), it.next()) {
+                pairs.push((kd, vd));
+            }
+            drop(it);
+            pairs.sort_unstable();
+            h.write_tag(12);
+            h.write_u64(pairs.len() as u64);
+            for (kd, vd) in pairs {
+                h.write_digest(kd);
+                h.write_digest(vd);
+            }
+        }
+        HashWork::FinishClosure {
+            body,
+            params,
+            cap_keys,
+        } => {
+            let start = results.len().saturating_sub(cap_keys.len());
+            h.write_tag(13);
+            h.write_u32(body.0);
+            h.write_u64(params.len() as u64);
+            for &p in params {
+                write_sym_opt(&mut h, p, interner);
+            }
+            h.write_u64(cap_keys.len() as u64);
+            for ((name, sym), d) in cap_keys.into_iter().zip(results.drain(start..)) {
+                write_opt_named_sym(&mut h, name, sym);
+                h.write_digest(d);
+            }
+        }
+        HashWork::Enter(_) => {}
+    }
+    h.finish()
+}
+
+fn write_opt_named_sym(h: &mut Hasher, name: Option<&str>, sym: SymId) {
+    if let Some(s) = name {
+        h.write_str(s);
+    } else {
+        h.write_u32(sym.0);
+    }
+}
+
+fn sort_sym_map_entries<'a>(
+    fields: &'a std::collections::BTreeMap<SymId, Value>,
+    interner: Option<&'a Interner>,
+) -> Vec<(Option<&'a str>, SymId, &'a Value)> {
+    let mut ordered: Vec<(Option<&str>, SymId, &Value)> = fields
+        .iter()
+        .map(|(k, v)| (interner.map(|i| i.resolve_or_empty(*k)), *k, v))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    ordered
 }
 
 fn enter_value_digest<'a>(
     val: &'a Value,
-    interner: &'a Interner,
+    interner: Option<&'a Interner>,
     work: &mut Vec<HashWork<'a>>,
     results: &mut Vec<Digest>,
 ) {
@@ -171,14 +245,10 @@ fn enter_value_digest<'a>(
             }
         }
         Value::Record(fields) => {
-            let mut ordered: Vec<(&str, &Value)> = fields
-                .iter()
-                .map(|(k, v)| (interner.resolve_or_empty(*k), v))
-                .collect();
-            ordered.sort_by(|a, b| a.0.cmp(b.0));
-            let names: Vec<&str> = ordered.iter().map(|(n, _)| *n).collect();
-            work.push(HashWork::FinishRecord { names });
-            for (_, v) in ordered.into_iter().rev() {
+            let ordered = sort_sym_map_entries(fields, interner);
+            let keys = ordered.iter().map(|(n, s, _)| (*n, *s)).collect();
+            work.push(HashWork::FinishRecord { keys });
+            for (_, _, v) in ordered.into_iter().rev() {
                 work.push(HashWork::Enter(v));
             }
         }
@@ -189,6 +259,18 @@ fn enter_value_digest<'a>(
             for (k, v) in entries.iter().rev() {
                 work.push(HashWork::Enter(v));
                 work.push(HashWork::Enter(k));
+            }
+        }
+        Value::Closure(cl) => {
+            let ordered = sort_sym_map_entries(&cl.captures, interner);
+            let cap_keys = ordered.iter().map(|(n, s, _)| (*n, *s)).collect();
+            work.push(HashWork::FinishClosure {
+                body: cl.body,
+                params: &cl.params,
+                cap_keys,
+            });
+            for (_, _, v) in ordered.into_iter().rev() {
+                work.push(HashWork::Enter(v));
             }
         }
         leaf => results.push(hash_leaf_value(leaf)),
@@ -208,56 +290,22 @@ fn hash_leaf_value(val: &Value) -> Digest {
         Value::F64(f) => h.write_variant(4, |h| h.write_u64(f.to_bits())),
         Value::Str(s) => h.write_variant(5, |h| h.write_str(s)),
         Value::Bytes(b) => h.write_variant(6, |h| h.write_bytes(b)),
-        Value::Range(r) => h.write_variant(11, |h| {
-            hash_int_canon(h, &r.start);
-            h.write_option(r.end.as_ref(), hash_int_canon);
-            h.write_bool(r.inclusive);
-        }),
-        Value::Closure(cl) => h.write_variant(13, |h| {
-            h.write_u32(cl.body.0);
-            h.write_u64(cl.params.len() as u64);
+        Value::Range(r) => h.write_variant(11, |h| match r.extensional_key() {
+            None => h.write_tag(0),
+            Some((start, None)) => {
+                h.write_tag(1);
+                hash_int_canon(h, start);
+            }
+            Some((start, Some(last))) => {
+                h.write_tag(2);
+                hash_int_canon(h, start);
+                hash_int_canon(h, &last);
+            }
         }),
         Value::Lazy(fid) => h.write_variant(14, |h| h.write_u32(fid.0)),
         Value::UnboundKey => h.write_tag(15),
         _ => {}
     }
-    h.finish()
-}
-
-/// Derives a deterministic static node digest for a kernel [`TermId`] beneath `root_addr`.
-#[must_use]
-pub fn term_node_digest(arena: &TermArena, tid: TermId, root_addr: Digest) -> Digest {
-    let mut h = Hasher::new(Domain::Value);
-    h.write_tag(0xA4);
-    h.write_digest(root_addr);
-    h.write_u32(tid.0);
-    let kind_tag: u8 = match arena.get(tid) {
-        Some(Term::Lit(_)) => 1,
-        Some(Term::Var(_)) => 2,
-        Some(Term::Let { .. }) => 3,
-        Some(Term::Lambda { .. }) => 4,
-        Some(Term::App { .. }) => 5,
-        Some(Term::Prim { .. }) => 6,
-        Some(Term::If { .. }) => 7,
-        Some(Term::Else { .. }) => 8,
-        Some(Term::Match { .. }) => 9,
-        Some(Term::Tuple(_)) => 10,
-        Some(Term::Record(_)) => 11,
-        Some(Term::RecordWith { .. }) => 12,
-        Some(Term::Field { .. }) => 13,
-        Some(Term::Range { .. }) => 14,
-        Some(Term::Fam { .. }) => 15,
-        Some(Term::Reindex { .. }) => 16,
-        Some(Term::Discard { .. }) => 17,
-        Some(Term::Fold { .. }) => 18,
-        Some(Term::Fix { .. }) => 19,
-        Some(Term::Gen { .. }) => 20,
-        Some(Term::Port(_)) => 21,
-        Some(Term::Atom { .. }) => 22,
-        Some(Term::KeyPath(_)) => 23,
-        None => 0,
-    };
-    h.write_tag(kind_tag);
     h.finish()
 }
 

@@ -1,24 +1,73 @@
-//! Span-insensitive structural equality for expressions.
+//! Iterative span-insensitive structural equality for expressions (and worklist driver).
 
-use zed_syntax::ast::{AstArena, Expr, ExprId};
+use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, PatId, StmtId, TypeId};
 
-use super::eq_decl::{params_eq, stmt_eq};
-use super::eq_ty_pat::{pat_eq, ty_eq};
+use super::eq_decl::{push_decl_eq, push_params_eq, push_stmt_eq};
+use super::eq_ty_pat::{push_pat_eq, push_ty_eq};
 
-pub(crate) fn opt_expr_eq(
-    a: &AstArena,
+#[derive(Clone, Copy)]
+pub(crate) enum EqTask {
+    Expr(ExprId, ExprId),
+    Type(TypeId, TypeId),
+    Pat(PatId, PatId),
+    Decl(DeclId, DeclId),
+    Stmt(StmtId, StmtId),
+}
+
+pub(crate) fn push_opt_expr(
     e1: Option<ExprId>,
-    b: &AstArena,
     e2: Option<ExprId>,
+    work: &mut Vec<EqTask>,
 ) -> bool {
     match (e1, e2) {
         (None, None) => true,
-        (Some(x), Some(y)) => expr_eq(a, x, b, y),
+        (Some(x), Some(y)) => {
+            work.push(EqTask::Expr(x, y));
+            true
+        }
         _ => false,
     }
 }
 
+pub(crate) fn push_opt_ty(t1: Option<TypeId>, t2: Option<TypeId>, work: &mut Vec<EqTask>) -> bool {
+    match (t1, t2) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            work.push(EqTask::Type(x, y));
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn run_eq(a: &AstArena, b: &AstArena, start: EqTask) -> bool {
+    let mut work = vec![start];
+    while let Some(task) = work.pop() {
+        let ok = match task {
+            EqTask::Expr(x, y) => push_expr_eq(a, x, b, y, &mut work),
+            EqTask::Type(x, y) => push_ty_eq(a, x, b, y, &mut work),
+            EqTask::Pat(x, y) => push_pat_eq(a, x, b, y, &mut work),
+            EqTask::Decl(x, y) => push_decl_eq(a, x, b, y, &mut work),
+            EqTask::Stmt(x, y) => push_stmt_eq(a, x, b, y, &mut work),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> bool {
+    run_eq(a, b, EqTask::Expr(e1, e2))
+}
+
+fn push_expr_eq(
+    a: &AstArena,
+    e1: ExprId,
+    b: &AstArena,
+    e2: ExprId,
+    work: &mut Vec<EqTask>,
+) -> bool {
     match (a.expr(e1), b.expr(e2)) {
         (Some(Expr::Int(x)), Some(Expr::Int(y)))
         | (Some(Expr::Rat(x)), Some(Expr::Rat(y)))
@@ -30,7 +79,11 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
         (Some(Expr::OpFunc(x)), Some(Expr::OpFunc(y))) => x == y,
         (Some(Expr::This), Some(Expr::This)) | (Some(Expr::Error), Some(Expr::Error)) => true,
         (Some(Expr::Unary { op: o1, operand: x }), Some(Expr::Unary { op: o2, operand: y })) => {
-            o1 == o2 && expr_eq(a, *x, b, *y)
+            if o1 != o2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*x, *y));
+            true
         }
         (
             Some(Expr::Binary {
@@ -43,7 +96,14 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 lhs: l2,
                 rhs: r2,
             }),
-        ) => o1 == o2 && expr_eq(a, *l1, b, *l2) && expr_eq(a, *r1, b, *r2),
+        ) => {
+            if o1 != o2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*l1, *l2));
+            work.push(EqTask::Expr(*r1, *r2));
+            true
+        }
         (
             Some(Expr::Is {
                 expr: x,
@@ -55,7 +115,14 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 negated: n2,
                 ty: t2,
             }),
-        ) => n1 == n2 && expr_eq(a, *x, b, *y) && ty_eq(a, *t1, b, *t2),
+        ) => {
+            if n1 != n2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*x, *y));
+            work.push(EqTask::Type(*t1, *t2));
+            true
+        }
         (
             Some(Expr::Range {
                 start: s1,
@@ -67,7 +134,13 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 kind: k2,
                 end: n2,
             }),
-        ) => k1 == k2 && expr_eq(a, *s1, b, *s2) && opt_expr_eq(a, *n1, b, *n2),
+        ) => {
+            if k1 != k2 || !push_opt_expr(*n1, *n2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*s1, *s2));
+            true
+        }
         (
             Some(Expr::InfixCall {
                 op: o1,
@@ -79,7 +152,14 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 lhs: l2,
                 rhs: r2,
             }),
-        ) => o1 == o2 && expr_eq(a, *l1, b, *l2) && expr_eq(a, *r1, b, *r2),
+        ) => {
+            if o1 != o2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*l1, *l2));
+            work.push(EqTask::Expr(*r1, *r2));
+            true
+        }
         (
             Some(Expr::Call {
                 callee: c1,
@@ -90,12 +170,13 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 args: a2,
             }),
         ) => {
-            expr_eq(a, *c1, b, *c2)
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| x.label == y.label && opt_expr_eq(a, x.value, b, y.value))
+            if a1.len() != a2.len() {
+                return false;
+            }
+            work.push(EqTask::Expr(*c1, *c2));
+            a1.iter()
+                .zip(a2)
+                .all(|(x, y)| x.label == y.label && push_opt_expr(x.value, y.value, work))
         }
         (
             Some(Expr::MethodCall {
@@ -109,13 +190,13 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 args: a2,
             }),
         ) => {
-            m1 == m2
-                && expr_eq(a, *r1, b, *r2)
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| x.label == y.label && opt_expr_eq(a, x.value, b, y.value))
+            if m1 != m2 || a1.len() != a2.len() {
+                return false;
+            }
+            work.push(EqTask::Expr(*r1, *r2));
+            a1.iter()
+                .zip(a2)
+                .all(|(x, y)| x.label == y.label && push_opt_expr(x.value, y.value, work))
         }
         (
             Some(Expr::Field {
@@ -136,7 +217,13 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 receiver: r2,
                 field: f2,
             }),
-        ) => f1 == f2 && expr_eq(a, *r1, b, *r2),
+        ) => {
+            if f1 != f2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*r1, *r2));
+            true
+        }
         (
             Some(Expr::ReadFacet {
                 receiver: r1,
@@ -146,7 +233,13 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 receiver: r2,
                 facet: f2,
             }),
-        ) => f1 == f2 && expr_eq(a, *r1, b, *r2),
+        ) => {
+            if f1 != f2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*r1, *r2));
+            true
+        }
         (
             Some(Expr::Index {
                 receiver: r1,
@@ -156,17 +249,27 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 receiver: r2,
                 index: i2,
             }),
-        ) => expr_eq(a, *r1, b, *r2) && expr_eq(a, *i1, b, *i2),
+        ) => {
+            work.push(EqTask::Expr(*r1, *r2));
+            work.push(EqTask::Expr(*i1, *i2));
+            true
+        }
         (Some(Expr::Tuple(xs)), Some(Expr::Tuple(ys)))
         | (Some(Expr::Array(xs)), Some(Expr::Array(ys))) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| expr_eq(a, x, b, y))
+            if xs.len() != ys.len() {
+                return false;
+            }
+            for (&x, &y) in xs.iter().zip(ys) {
+                work.push(EqTask::Expr(x, y));
+            }
+            true
         }
         (Some(Expr::Record(xs)), Some(Expr::Record(ys))) => {
             xs.len() == ys.len()
                 && xs
                     .iter()
                     .zip(ys)
-                    .all(|(x, y)| x.name == y.name && opt_expr_eq(a, x.value, b, y.value))
+                    .all(|(x, y)| x.name == y.name && push_opt_expr(x.value, y.value, work))
         }
         (
             Some(Expr::Block {
@@ -178,9 +281,13 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 tail: t2,
             }),
         ) => {
-            s1.len() == s2.len()
-                && s1.iter().zip(s2).all(|(&x, &y)| stmt_eq(a, x, b, y))
-                && opt_expr_eq(a, *t1, b, *t2)
+            if s1.len() != s2.len() || !push_opt_expr(*t1, *t2, work) {
+                return false;
+            }
+            for (&x, &y) in s1.iter().zip(s2) {
+                work.push(EqTask::Stmt(x, y));
+            }
+            true
         }
         (
             Some(Expr::Lambda {
@@ -191,7 +298,10 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 params: p2,
                 body: b2,
             }),
-        ) => params_eq(a, p1, b, p2) && expr_eq(a, *b1, b, *b2),
+        ) => {
+            work.push(EqTask::Expr(*b1, *b2));
+            push_params_eq(p1, p2, work)
+        }
         (
             Some(Expr::If {
                 cond: c1,
@@ -203,18 +313,31 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 then_branch: t2,
                 else_branch: e2,
             }),
-        ) => expr_eq(a, *c1, b, *c2) && expr_eq(a, *t1, b, *t2) && opt_expr_eq(a, *e1, b, *e2),
+        ) => {
+            if !push_opt_expr(*e1, *e2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*c1, *c2));
+            work.push(EqTask::Expr(*t1, *t2));
+            true
+        }
         (Some(Expr::Else { expr: x, arms: a1 }), Some(Expr::Else { expr: y, arms: a2 })) => {
-            expr_eq(a, *x, b, *y)
-                && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(u, v)| {
-                    let pat_ok = match (u.pat, v.pat) {
-                        (None, None) => true,
-                        (Some(p1), Some(p2)) => pat_eq(a, p1, b, p2),
-                        _ => false,
-                    };
-                    pat_ok && expr_eq(a, u.body, b, v.body)
-                })
+            if a1.len() != a2.len() {
+                return false;
+            }
+            work.push(EqTask::Expr(*x, *y));
+            a1.iter().zip(a2).all(|(u, v)| {
+                let pat_ok = match (u.pat, v.pat) {
+                    (None, None) => true,
+                    (Some(p1), Some(p2)) => {
+                        work.push(EqTask::Pat(p1, p2));
+                        true
+                    }
+                    _ => false,
+                };
+                work.push(EqTask::Expr(u.body, v.body));
+                pat_ok
+            })
         }
         (
             Some(Expr::Match {
@@ -226,13 +349,15 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 arms: a2,
             }),
         ) => {
-            expr_eq(a, *s1, b, *s2)
-                && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(u, v)| {
-                    pat_eq(a, u.pat, b, v.pat)
-                        && opt_expr_eq(a, u.guard, b, v.guard)
-                        && expr_eq(a, u.body, b, v.body)
-                })
+            if a1.len() != a2.len() {
+                return false;
+            }
+            work.push(EqTask::Expr(*s1, *s2));
+            a1.iter().zip(a2).all(|(u, v)| {
+                work.push(EqTask::Pat(u.pat, v.pat));
+                work.push(EqTask::Expr(u.body, v.body));
+                push_opt_expr(u.guard, v.guard, work)
+            })
         }
         (
             Some(Expr::With {
@@ -244,12 +369,14 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 updates: u2,
             }),
         ) => {
-            expr_eq(a, *b1, b, *b2)
-                && u1.len() == u2.len()
-                && u1
-                    .iter()
-                    .zip(u2)
-                    .all(|(x, y)| x.path == y.path && expr_eq(a, x.value, b, y.value))
+            if u1.len() != u2.len() {
+                return false;
+            }
+            work.push(EqTask::Expr(*b1, *b2));
+            u1.iter().zip(u2).all(|(x, y)| {
+                work.push(EqTask::Expr(x.value, y.value));
+                x.path == y.path
+            })
         }
         (
             Some(Expr::For {
@@ -263,13 +390,14 @@ pub(crate) fn expr_eq(a: &AstArena, e1: ExprId, b: &AstArena, e2: ExprId) -> boo
                 body: b2,
             }),
         ) => {
-            g1.len() == g2.len()
-                && g1
-                    .iter()
-                    .zip(g2)
-                    .all(|(x, y)| x.binders == y.binders && expr_eq(a, x.iter, b, y.iter))
-                && opt_expr_eq(a, *w1, b, *w2)
-                && expr_eq(a, *b1, b, *b2)
+            if g1.len() != g2.len() || !push_opt_expr(*w1, *w2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*b1, *b2));
+            g1.iter().zip(g2).all(|(x, y)| {
+                work.push(EqTask::Expr(x.iter, y.iter));
+                x.binders == y.binders
+            })
         }
         _ => false,
     }

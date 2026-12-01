@@ -32,12 +32,12 @@ impl EvalSession<'_, '_> {
             | Prim::ArrayPop
             | Prim::ArraySet
             | Prim::ArraySlice
-            | Prim::ArrayConcat => eval_array_prim(prim, args, self.atoms)?,
+            | Prim::ArrayConcat => eval_array_prim(&mut self.families, prim, args, self.atoms)?,
             Prim::BytesMake
             | Prim::BytesLen
             | Prim::BytesGet
             | Prim::BytesSlice
-            | Prim::BytesConcat => eval_bytes_prim(prim, args, self.atoms)?,
+            | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms)?,
             Prim::RangeGet => eval_range_get(args, self.atoms)?,
             Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
             Prim::MapMake => eval_coll_make(true, prim, args)?,
@@ -78,6 +78,11 @@ impl EvalSession<'_, '_> {
     ) -> Result<u32, EvalBreak> {
         match val {
             Value::Lazy(fid) => {
+                if self.families.pvec_root(fid).is_some()
+                    || self.families.pbytes_root(fid).is_some()
+                {
+                    return Err(KernelError::TypeMismatch { prim }.into());
+                }
                 if let Some(LazyFamilyNode::PMap { root }) = self.families.get(fid) {
                     return Ok(*root);
                 }
@@ -173,6 +178,11 @@ impl EvalSession<'_, '_> {
                 })
             }
             Value::Lazy(fid) => {
+                if self.families.pvec_root(fid).is_some()
+                    || self.families.pbytes_root(fid).is_some()
+                {
+                    return Err(KernelError::TypeMismatch { prim: Prim::MapGet }.into());
+                }
                 if let Some(LazyFamilyNode::PMap { root }) = self.families.get(fid) {
                     return Ok(self
                         .families
@@ -198,7 +208,10 @@ impl EvalSession<'_, '_> {
         if lhs.is_atom() || rhs.is_atom() {
             return propagate_args(
                 prim,
-                &[(&lhs, lhs.is_family_like()), (&rhs, rhs.is_family_like())],
+                &[
+                    (&lhs, self.families.is_family_value(&lhs)),
+                    (&rhs, self.families.is_family_value(&rhs)),
+                ],
                 self.atoms,
             )
             .map_err(EvalBreak::Err);

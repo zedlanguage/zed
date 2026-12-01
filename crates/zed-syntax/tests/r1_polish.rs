@@ -35,8 +35,18 @@ fn converts_every_syntax_error_to_structured_diag_with_verified_repairs() {
             span: sp,
         },
         SyntaxError::NonAssociativeOp { op: "==", span: sp },
-        SyntaxError::UnterminatedString { span: sp },
-        SyntaxError::UnterminatedBlockComment { span: sp },
+        SyntaxError::UnterminatedString {
+            repair: Some("\"".to_owned()),
+            span: sp,
+        },
+        SyntaxError::UnterminatedBlockComment {
+            unclosed_depth: 1,
+            span: sp,
+        },
+        SyntaxError::InvalidStringIndent {
+            reason: "bad indent",
+            span: sp,
+        },
         SyntaxError::InvalidEscape {
             reason: "unknown escape sequence",
             span: sp,
@@ -88,7 +98,7 @@ fn converts_every_syntax_error_to_structured_diag_with_verified_repairs() {
     }
 
     // UnclosedDelimiter carries BOTH primary (missing closer) and secondary (opening delimiter) spans.
-    let unclosed_diag = syntax_error_to_diag(&all_errors[14]);
+    let unclosed_diag = syntax_error_to_diag(&all_errors[15]);
     assert_eq!(unclosed_diag.code, "E_SYN_UNCLOSED_DELIMITER");
     assert_eq!(unclosed_diag.labels.len(), 2);
     assert!(unclosed_diag.labels[0].primary);

@@ -107,6 +107,22 @@ fn generate_long_block(n: usize) -> String {
     out
 }
 
+fn generate_unicode_nfc_program(n: usize) -> String {
+    let mut out = String::with_capacity(n * 128);
+    for i in 0..n {
+        let _ = writeln!(
+            out,
+            "// naïve résumé αβγδ 日本語 {i}\n\
+             msg_{i} = \"café résumé naïve αβγδ — item {i}\";"
+        );
+    }
+    out
+}
+
+fn generate_transparent_lr_input(n: usize) -> String {
+    "x".repeat(n)
+}
+
 fn report_and_assert(rep: &ScalingReport) {
     eprintln!(
         "[scaling] {}: work={:.2}x ({} -> {}, {:?}), bytes={:?} ({} -> {} B)",
@@ -187,10 +203,9 @@ fn zed_syntax_scaling_suite() {
         "zed_syntax_peg_verify",
         250,
         3,
-        generate_peg_grammar,
-        |src| {
-            let grammar = parse_peg(src).unwrap();
-            let report = verify_peg(&grammar, &[]).unwrap();
+        |n| parse_peg(&generate_peg_grammar(n)).unwrap(),
+        |grammar| {
+            let report = verify_peg(grammar, &[]).unwrap();
             black_box(report.rules.len());
         },
     )
@@ -292,13 +307,13 @@ fn zed_syntax_scaling_suite() {
     .unwrap();
     report_and_assert(&long_block_rep);
 
-    // S2-40: sparse PEG memo scaling on real `lexical.peg`.
+    // Sparse PEG memo scaling on real `lexical.peg`.
     let lex_peg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/grammar/lexical.peg");
     let lex_peg_src = fs::read_to_string(&lex_peg_path).expect("read lexical.peg");
     let lex_peg_compiled = CompiledPeg::compile(&parse_peg(&lex_peg_src).unwrap()).unwrap();
     let sparse_peg_rep = check_scaling(
         "zed_syntax_peg_lexical_sparse",
-        10,
+        100,
         3,
         generate_valid_program,
         |src| {
@@ -309,4 +324,39 @@ fn zed_syntax_scaling_suite() {
     )
     .unwrap();
     report_and_assert(&sparse_peg_rep);
+
+    // Non-ASCII NFC lexing scaling (exercises `lexer/nfc.rs` without ASCII fast-exit).
+    let nfc_lex_rep = check_scaling(
+        "zed_syntax_lex_unicode_nfc",
+        300,
+        3,
+        generate_unicode_nfc_program,
+        |src| {
+            let mut interner = Interner::new();
+            let toks = lex(FileId(0), src, &mut interner).unwrap();
+            black_box(toks.len());
+        },
+    )
+    .unwrap();
+    report_and_assert(&nfc_lex_rep);
+
+    // Transparent left recursion `E = ~E T | T` scaling in both work and heap bytes.
+    let trans_grammar = parse_peg("E = ~E T | T L1\nT = 'x' L1").unwrap();
+    verify_peg(&trans_grammar, &[]).unwrap();
+    let compiled_trans = CompiledPeg::compile(&trans_grammar).unwrap();
+    let trans_lr_rep = check_scaling(
+        "zed_syntax_peg_transparent_lr",
+        500,
+        3,
+        generate_transparent_lr_input,
+        |input| {
+            let res = compiled_trans.parse("E", input).unwrap();
+            assert!(res.full_match);
+            let root = res.root.unwrap();
+            assert_eq!(res.tree.children(root).len(), input.len());
+            black_box(res.tree.node_count());
+        },
+    )
+    .unwrap();
+    report_and_assert(&trans_lr_rep);
 }

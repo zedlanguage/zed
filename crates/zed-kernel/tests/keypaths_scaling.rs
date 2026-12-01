@@ -21,10 +21,13 @@ static ALLOC: CountingAllocator = CountingAllocator;
 type TestRes = Result<(), Box<dyn Error>>;
 
 struct ProvFixture {
+    n: usize,
     arena: TermArena,
     root: TermId,
     atoms: BuiltinAtoms,
     interner: Interner,
+    root_addr: zed_hash::Digest,
+    expected: Value,
 }
 
 fn build_provenance_pipeline(n: usize) -> ProvFixture {
@@ -90,11 +93,18 @@ fn build_provenance_pipeline(n: usize) -> ProvFixture {
         policy: FoldPolicy::Default,
     });
 
+    let root_seed = KeyPath::root().digest(&interner);
+    let root_addr = term_node_digest(&arena, root, root_seed);
+    let n_i64 = n as i64;
+    let expected = Value::Int(Int::from(n_i64 * (n_i64 - 1)));
     ProvFixture {
+        n,
         arena,
         root,
         atoms,
         interner,
+        root_addr,
+        expected,
     }
 }
 
@@ -128,24 +138,30 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
         3,
         build_provenance_pipeline,
         |fx| {
-            let mut env = BTreeMap::new();
             let mut ports = MemoryPorts::new();
-            let root_seed = KeyPath::root().digest(&fx.interner);
-            let root_addr = term_node_digest(&fx.arena, fx.root, root_seed);
-            let res = eval_with_provenance(
+            let mut sess = EvalSession::with_provenance(
                 &fx.arena,
-                fx.root,
-                &mut env,
+                BTreeMap::new(),
                 &mut ports,
                 fx.atoms,
                 EvalConfig::default(),
-                root_addr,
+                fx.root_addr,
             );
-            assert!(res.is_ok());
-            if let Ok((val, lineage)) = res {
-                assert!(!lineage.is_empty());
-                black_box((val, lineage.len()));
-            }
+            assert!(sess.is_provenance_enabled());
+            let val = sess.eval(fx.root).expect("provenance eval must succeed");
+            assert_eq!(val, fx.expected);
+            let recorded = sess.provenance_events_recorded();
+            assert!(
+                recorded > fx.n * 3,
+                "expected Fam + Reindex + Discard + Fold provenance entries, got {recorded}"
+            );
+            let lineage = sess.take_lineage().expect("lineage must be present");
+            let fold_entry = lineage
+                .get(&KeyPath::root())
+                .expect("fold result entry at root");
+            assert_eq!(fold_entry.origin.kind(), OriginKind::FoldResult);
+            assert_eq!(fold_entry.sources.len(), fx.n);
+            black_box((val, lineage.len()));
         },
     )?;
     assert_scaling(&rep_eval);
@@ -218,10 +234,12 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
                 fx.atoms,
                 EvalConfig::default(),
             );
-            let res = sess.eval(fx.root);
-            assert!(res.is_ok());
+            assert!(!sess.is_provenance_enabled());
+            let val = sess.eval(fx.root).expect("plain eval must succeed");
+            assert_eq!(val, fx.expected);
+            assert_eq!(sess.provenance_events_recorded(), 0);
             assert!(sess.take_lineage().is_none());
-            black_box(res.ok());
+            black_box(val);
         },
     )?;
     assert_scaling(&rep_plain);

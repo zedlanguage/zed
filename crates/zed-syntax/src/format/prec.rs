@@ -1,11 +1,50 @@
 //! Iterative precedence, head-safety, and open-`if` analysis helpers for [`super::Fmt`].
 
-use crate::ast::{BinOp, Expr, ExprId};
+use crate::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
 
 use super::{
     Fmt, PREC_ADD, PREC_AND, PREC_ATOM, PREC_ELSE, PREC_EQ, PREC_INFIX, PREC_LAMBDA, PREC_MUL,
     PREC_OR, PREC_POSTFIX, PREC_POW, PREC_PREFIX, PREC_RANGE, PREC_REDUCE, PREC_REL,
 };
+
+const fn is_infix_guarded_binop(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Concat
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::IntDiv
+            | BinOp::Mod
+            | BinOp::Pow
+    )
+}
+
+/// Returns `true` when `id` as an immediate operand of `~infix~` must be
+/// parenthesized under Zed's non-transitive infix precedence rule
+/// (`design/02-02 §3`: arithmetic/power on either side, unary `-` on the left
+/// or on a non-numeric-literal right operand, and unary `!` on either side).
+#[must_use]
+pub fn infix_operand_needs_parens(arena: &AstArena, id: ExprId, is_lhs: bool) -> bool {
+    match arena.expr(id) {
+        Some(Expr::Binary { op, .. }) => is_infix_guarded_binop(*op),
+        Some(Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        }) => {
+            is_lhs
+                || !matches!(
+                    arena.expr(*operand),
+                    Some(Expr::Int(_) | Expr::Float(_) | Expr::Rat(_))
+                )
+        }
+        Some(Expr::Unary {
+            op: UnaryOp::Not, ..
+        }) => true,
+        _ => false,
+    }
+}
 
 impl Fmt<'_> {
     /// True if `id` begins with `{ ... }` at expression-start (iterative `O(depth)`).

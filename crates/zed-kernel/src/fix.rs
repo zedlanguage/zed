@@ -1,7 +1,7 @@
 //! Deterministic fixpoint evaluation (`fix`): monotone lattice ascent and
 //! definedness partial-map fixpoints under `Pull`, `Rounds`, and `Chaotic`
-//! schedules with transactional port & cache rollback (`S2-02`) and single-pass
-//! multi-dependency discovery (`S2-24`/`S2-38`).
+//! schedules with transactional port & cache rollback and single-pass
+//! multi-dependency discovery.
 //!
 //! All three definedness schedules use multi-dependency discovery, waiter-count
 //! wakeups (`O((V + E) log V)`), transactional rollback of port pushes and
@@ -17,9 +17,11 @@ use zed_intern::SymId;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::LazyFamilyNode;
-use crate::fix_tx::{AttemptResult, CacheUndo, FixDiscovery, restore_env_binding};
-use crate::keypath::{KeyPath, OriginKind};
-use crate::port::{BufferedPush, PureRegionCtx, PureRegionKind};
+use crate::fix_tx::{
+    AttemptResult, CacheUndo, FixDiscovery, fix_pending_atom, restore_env_binding,
+    value_contains_fix_pending,
+};
+use crate::port::{BufferedPush, PureRegionKind};
 use crate::term::TermId;
 use crate::value::{FamilyId, Value};
 use crate::value_ord::canonical_value_cmp;
@@ -39,12 +41,12 @@ pub enum FixSchedule {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct DefinednessSpec {
-    self_var: SymId,
-    key_var: SymId,
-    domain: Option<FamilyId>,
-    step: TermId,
-    schedule: FixSchedule,
+pub(crate) struct DefinednessSpec {
+    pub(crate) self_var: SymId,
+    pub(crate) key_var: SymId,
+    pub(crate) domain: Option<FamilyId>,
+    pub(crate) step: TermId,
+    pub(crate) schedule: FixSchedule,
 }
 
 enum PullStep {
@@ -128,25 +130,30 @@ impl EvalSession<'_, '_> {
         let mut current = init_val;
         loop {
             self.consume_fuel()?;
-            self.pure_stack.push(PureRegionCtx {
-                kind: PureRegionKind::Fix,
-                keypath: Vec::new(),
-            });
+            self.push_pure_ctx(PureRegionKind::Fix, Vec::new(), false);
             let prev = self.env.insert(self_var, current.clone());
             let stepped = self.eval_term_internal(step_term);
             restore_env_binding(&mut self.env, self_var, prev);
-            self.pure_stack.pop();
 
-            let next_raw = match stepped? {
+            let next_raw = match stepped {
+                Ok(EvalOutcome::Value(v)) => v,
+                Ok(other @ EvalOutcome::UndefinedDep { .. }) => {
+                    self.pop_pure_ctx();
+                    return Ok(other);
+                }
+                Err(err) => {
+                    self.pop_pure_ctx();
+                    return Err(err);
+                }
+            };
+
+            let joined_res =
+                self.apply_value_call(join_val.clone(), vec![current.clone(), next_raw]);
+            self.pop_pure_ctx();
+            let joined = match joined_res? {
                 EvalOutcome::Value(v) => v,
                 other @ EvalOutcome::UndefinedDep { .. } => return Ok(other),
             };
-
-            let joined =
-                match self.apply_value_call(join_val.clone(), vec![current.clone(), next_raw])? {
-                    EvalOutcome::Value(v) => v,
-                    other @ EvalOutcome::UndefinedDep { .. } => return Ok(other),
-                };
 
             if joined == current {
                 return Ok(EvalOutcome::Value(current));
@@ -162,7 +169,7 @@ impl EvalSession<'_, '_> {
         }
     }
 
-    fn sort_keys(&self, keys: &mut [Value]) {
+    pub(crate) fn sort_keys(&self, keys: &mut [Value]) {
         keys.sort_by(|a, b| self.cmp_keys(a, b));
     }
 
@@ -175,11 +182,14 @@ impl EvalSession<'_, '_> {
         fix_id: FamilyId,
         target_key: &Value,
     ) -> Result<Value, EvalBreak> {
-        // Fast path BEFORE reading spec or cloning anything (`S2-37`).
+        if self.in_fix_discovery() && value_contains_fix_pending(target_key) {
+            return Ok(fix_pending_atom());
+        }
+        // Fast path BEFORE reading spec or cloning anything.
         if let Some(val) = self.lookup_defined_entry(fix_id, target_key) {
             return Ok(val);
         }
-        // Defense-in-depth active-fix guard (`S2-01`).
+        // Defense-in-depth active-fix guard.
         if self.is_fix_active(fix_id) {
             return self.lookup_active_fix_value(fix_id, target_key);
         }
@@ -192,40 +202,30 @@ impl EvalSession<'_, '_> {
             return Ok(self.miss_atom_for(dom_id));
         }
 
-        let mut committed_ports = match spec.schedule {
-            FixSchedule::Pull => self.run_definedness_pull(fix_id, spec, target_key.clone())?,
-            FixSchedule::Rounds => self.run_definedness_rounds(fix_id, spec, target_key.clone())?,
+        let cone_journal_mark = self.cache_journal.len();
+        self.tx_journal_depth += 1;
+        let run_res = match spec.schedule {
+            FixSchedule::Pull => self.run_definedness_pull(fix_id, spec, target_key.clone()),
+            FixSchedule::Rounds => self.run_definedness_rounds(fix_id, spec, target_key.clone()),
             FixSchedule::Chaotic { seed } => {
-                self.run_definedness_chaotic(fix_id, spec, target_key.clone(), seed)?
+                self.run_definedness_chaotic(fix_id, spec, target_key.clone(), seed)
+            }
+        };
+        let committed_ports = match run_res {
+            Ok(cp) => cp,
+            Err(err) => {
+                self.tx_journal_depth = self.tx_journal_depth.saturating_sub(1);
+                return Err(err);
             }
         };
 
-        // Flush committed port pushes in canonical key order (interning-order-independent!).
-        committed_ports.sort_by(|(ka, _), (kb, _)| self.cmp_keys(ka, kb));
-        let mut ordered_pushes = Vec::new();
-        let record_prov = self.provenance.is_some();
-        let mut prov_keys: Vec<Value> = Vec::new();
-        for (key, mut pushes) in committed_ports {
-            if record_prov {
-                prov_keys.push(key);
-            }
-            ordered_pushes.append(&mut pushes);
-        }
-        self.ports.apply_committed(ordered_pushes, self.atoms)?;
-        if record_prov {
-            for key in prov_keys {
-                if let Some(val) = self.lookup_defined_entry(fix_id, &key) {
-                    self.record_entry_provenance(
-                        spec.step,
-                        KeyPath::from_value(&key),
-                        Vec::new(),
-                        OriginKind::FixEntry,
-                        &val,
-                    );
-                }
-            }
-        }
-
+        self.finalize_definedness_cone(
+            fix_id,
+            spec,
+            target_key,
+            cone_journal_mark,
+            committed_ports,
+        )?;
         match self.lookup_defined_entry(fix_id, target_key) {
             Some(val) => Ok(val),
             None => Err(KernelError::UndefinedCycle {
@@ -263,7 +263,7 @@ impl EvalSession<'_, '_> {
         defined.get(key).cloned()
     }
 
-    fn insert_defined_entry(&mut self, fix_id: FamilyId, key: Value, val: Value) {
+    pub(crate) fn insert_defined_entry(&mut self, fix_id: FamilyId, key: Value, val: Value) {
         if let Some(LazyFamilyNode::DefinednessFix { defined, .. }) = self.families.get_mut(fix_id)
             && defined.insert(key.clone(), val).is_none()
             && self.tx_journal_depth > 0
@@ -275,7 +275,7 @@ impl EvalSession<'_, '_> {
 
     /// Evaluates one candidate key `key` of `fix_id` inside a rollback-capable
     /// port + cache transaction with single-pass multi-dependency discovery.
-    fn attempt_definedness_key(
+    pub(crate) fn attempt_definedness_key(
         &mut self,
         fix_id: FamilyId,
         spec: DefinednessSpec,
@@ -288,26 +288,32 @@ impl EvalSession<'_, '_> {
         let tx_mark = self.ports.begin_tx();
         let journal_mark = self.cache_journal.len();
         self.tx_journal_depth += 1;
+        let saved_outer_pending = self.outer_pending_count;
         let prev_disc = self.fix_discovery.replace(FixDiscovery::new(fix_id));
         let mut local_env = BTreeMap::new();
         local_env.insert(spec.self_var, Value::Lazy(fix_id));
         local_env.insert(spec.key_var, key.clone());
         let saved_env = std::mem::replace(&mut self.env, local_env);
+        let mut kp = self
+            .families
+            .origin_keypaths
+            .get(&fix_id)
+            .cloned()
+            .unwrap_or_default();
+        kp.push(key.clone());
         self.active_cap_fids.push(Some(fix_id));
-        self.pure_stack.push(PureRegionCtx {
-            kind: PureRegionKind::Fix,
-            keypath: vec![key.clone()],
-        });
+        self.push_pure_ctx(PureRegionKind::Fix, kp, true);
         self.active_fixes.push((fix_id, key.clone()));
 
         let result = self.eval_term_internal(spec.step);
 
         self.active_fixes.pop();
-        self.pure_stack.pop();
+        self.pop_pure_ctx();
         self.active_cap_fids.pop();
         self.env = saved_env;
         let deps = self.fix_discovery.take().map_or_else(Vec::new, |d| d.deps);
         self.fix_discovery = prev_disc;
+        self.outer_pending_count = saved_outer_pending;
         self.tx_journal_depth = self.tx_journal_depth.saturating_sub(1);
         self.finish_attempt_result(fix_id, tx_mark, journal_mark, deps, result)
     }

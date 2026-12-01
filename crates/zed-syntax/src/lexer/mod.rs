@@ -7,6 +7,9 @@
 mod literal;
 mod nfc;
 mod nfc_tables;
+mod string_rules;
+
+pub(crate) use string_rules::{extract_direct_string_holes, lex_hole_slice};
 
 use zed_intern::Interner;
 use zed_span::{BytePos, FileId, Span};
@@ -76,6 +79,7 @@ fn lex_recovering_bounded(
         pos,
         tokens: Vec::with_capacity(source.len() / 4 + 1),
         errors,
+        suppress_outer_string_errors: false,
     };
     scanner.run(interner);
     scanner.tokens.push(make_tok(
@@ -97,10 +101,11 @@ pub(super) struct Scanner<'a> {
     pub(super) pos: usize,
     pub(super) tokens: Vec<Token>,
     pub(super) errors: Vec<SyntaxError>,
+    pub(super) suppress_outer_string_errors: bool,
 }
 
 impl<'a> Scanner<'a> {
-    fn run(&mut self, interner: &mut Interner) {
+    pub(super) fn run(&mut self, interner: &mut Interner) {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -188,6 +193,7 @@ impl<'a> Scanner<'a> {
         if depth > 0 {
             if allow_newline {
                 self.errors.push(SyntaxError::UnterminatedBlockComment {
+                    unclosed_depth: u32::try_from(depth).unwrap_or(u32::MAX),
                     span: self.span(start, self.bytes.len()),
                 });
             }
@@ -205,7 +211,7 @@ impl<'a> Scanner<'a> {
         if let Some(ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) {
             let start = self.pos;
             self.pos += ch.len_utf8();
-            if is_bidi_control(ch) {
+            if is_bidi_control(ch) && !self.suppress_outer_string_errors {
                 self.errors.push(SyntaxError::ForbiddenBidiChar {
                     ch,
                     span: self.span(start, self.pos),
@@ -298,7 +304,7 @@ impl<'a> Scanner<'a> {
         self.pos += 1;
         let body_start = self.pos;
         while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'~' | b'\n' | b'\r') {
-            self.pos += 1;
+            self.advance_text_char();
         }
         if self.peek(0) != Some(b'~') {
             self.errors.push(SyntaxError::InvalidInfix {
@@ -360,32 +366,7 @@ impl<'a> Scanner<'a> {
             self.push_tok(start, self.pos, kind);
             return;
         }
-        let one = match b0 {
-            b'=' => Some(TokenKind::Eq),
-            b'+' => Some(TokenKind::Plus),
-            b'-' => Some(TokenKind::Minus),
-            b'*' => Some(TokenKind::Star),
-            b'/' => Some(TokenKind::Slash),
-            b'^' => Some(TokenKind::Caret),
-            b'<' => Some(TokenKind::Lt),
-            b'>' => Some(TokenKind::Gt),
-            b'&' => Some(TokenKind::Amp),
-            b'|' => Some(TokenKind::Pipe),
-            b'!' => Some(TokenKind::Bang),
-            b'\\' => Some(TokenKind::Backslash),
-            b'?' => Some(TokenKind::Question),
-            b'(' => Some(TokenKind::LParen),
-            b')' => Some(TokenKind::RParen),
-            b'{' => Some(TokenKind::LBrace),
-            b'}' => Some(TokenKind::RBrace),
-            b'[' => Some(TokenKind::LBracket),
-            b']' => Some(TokenKind::RBracket),
-            b',' => Some(TokenKind::Comma),
-            b':' => Some(TokenKind::Colon),
-            b';' => Some(TokenKind::Semi),
-            b'.' => Some(TokenKind::Dot),
-            _ => None,
-        };
+        let one = single_punct_kind(b0);
         if let Some(kind) = one {
             self.pos += 1;
             self.push_tok(start, self.pos, kind);
@@ -395,8 +376,10 @@ impl<'a> Scanner<'a> {
         self.pos += ch.len_utf8();
         let span = self.span(start, self.pos);
         if is_bidi_control(ch) {
-            self.errors
-                .push(SyntaxError::ForbiddenBidiChar { ch, span });
+            if !self.suppress_outer_string_errors {
+                self.errors
+                    .push(SyntaxError::ForbiddenBidiChar { ch, span });
+            }
         } else {
             self.errors.push(SyntaxError::UnexpectedChar { ch, span });
         }
@@ -405,6 +388,35 @@ impl<'a> Scanner<'a> {
 
 pub(super) fn is_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+const fn single_punct_kind(b: u8) -> Option<TokenKind> {
+    match b {
+        b'=' => Some(TokenKind::Eq),
+        b'+' => Some(TokenKind::Plus),
+        b'-' => Some(TokenKind::Minus),
+        b'*' => Some(TokenKind::Star),
+        b'/' => Some(TokenKind::Slash),
+        b'^' => Some(TokenKind::Caret),
+        b'<' => Some(TokenKind::Lt),
+        b'>' => Some(TokenKind::Gt),
+        b'&' => Some(TokenKind::Amp),
+        b'|' => Some(TokenKind::Pipe),
+        b'!' => Some(TokenKind::Bang),
+        b'\\' => Some(TokenKind::Backslash),
+        b'?' => Some(TokenKind::Question),
+        b'(' => Some(TokenKind::LParen),
+        b')' => Some(TokenKind::RParen),
+        b'{' => Some(TokenKind::LBrace),
+        b'}' => Some(TokenKind::RBrace),
+        b'[' => Some(TokenKind::LBracket),
+        b']' => Some(TokenKind::RBracket),
+        b',' => Some(TokenKind::Comma),
+        b':' => Some(TokenKind::Colon),
+        b';' => Some(TokenKind::Semi),
+        b'.' => Some(TokenKind::Dot),
+        _ => None,
+    }
 }
 
 fn is_bidi_control(ch: char) -> bool {
@@ -425,10 +437,10 @@ fn is_valid_infix_name(body: &str) -> bool {
     if !valid_start || !cbytes.iter().all(|&b| is_name_char(b)) {
         return false;
     }
-    Keyword::lookup(core).is_none()
+    Keyword::lookup(body).is_none()
 }
 
-fn make_span(file: FileId, start: usize, end: usize) -> Span {
+pub(super) fn make_span(file: FileId, start: usize, end: usize) -> Span {
     Span::new(
         file,
         BytePos(u32::try_from(start).unwrap_or(u32::MAX)),
@@ -436,7 +448,7 @@ fn make_span(file: FileId, start: usize, end: usize) -> Span {
     )
 }
 
-fn make_tok(file: FileId, start: usize, end: usize, kind: TokenKind) -> Token {
+pub(super) fn make_tok(file: FileId, start: usize, end: usize, kind: TokenKind) -> Token {
     Token {
         kind,
         span: make_span(file, start, end),

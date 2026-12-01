@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+};
 use zed_intern::Interner;
 use zed_num::{CanonF64, Int};
 
@@ -211,10 +213,10 @@ fn scaling_1x_vs_8x_suite() {
     .unwrap();
     assert_scaling(&fam);
 
-    // 3. Canonical-tree float reduction (4k vs 32k).
+    // 3. Canonical-tree float reduction (4k vs 32k, fresh owned input outside timing).
     let mut interner = Interner::new();
     let atoms = BuiltinAtoms::from_interner(&mut interner);
-    let tree = check_scaling(
+    let tree = check_scaling_fresh(
         "kernel_canonical_tree_f64",
         4_000,
         3,
@@ -224,14 +226,8 @@ fn scaling_1x_vs_8x_suite() {
                 .collect::<Vec<_>>()
         },
         |vals| {
-            let res = fold_values_prim(
-                Prim::Add,
-                vals.clone(),
-                None,
-                FoldPolicy::CanonicalTree,
-                atoms,
-            )
-            .unwrap();
+            let res =
+                fold_values_prim(Prim::Add, vals, None, FoldPolicy::CanonicalTree, atoms).unwrap();
             black_box(res);
         },
     )
@@ -265,14 +261,14 @@ fn scaling_1x_vs_8x_suite() {
         assert_scaling(&rep);
     }
 
-    // 5. R3-01 collections: MapKeys/Values, SetUnion/Inter/Diff, Array/Bytes/Range ops.
-    let coll = check_scaling(
+    // 5. R3-01 collections: MapKeys/Values, SetUnion/Inter/Diff, Array/Bytes/Range ops
+    //    (fresh owned env per sample so setup cloning never contaminates measurements).
+    let coll = check_scaling_fresh(
         "kernel_collections_map_set_bytes_range",
         1_000,
         3,
         build_collections_fixture,
-        |(fx, base_env)| {
-            let mut env = base_env.clone();
+        |(fx, mut env)| {
             let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
             black_box(v);
         },

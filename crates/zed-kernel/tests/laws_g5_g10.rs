@@ -79,10 +79,14 @@ fn g5_g6_g7_linearity_joins_and_bijective_affine_inverse() {
         args: vec![ga, gb],
     });
     let mut env = BTreeMap::new();
-    assert_eq!(
-        eval(&arena, lhs, &mut env, atoms),
-        eval(&arena, rhs, &mut env, atoms)
-    );
+    let expected_g5 = Value::Family(BTreeMap::from([
+        (Value::Int(Int::from(0)), int_family(&[(0, 2), (2, 4)])),
+        (Value::Int(Int::from(1)), int_family(&[(1, 3), (3, 5)])),
+    ]));
+    let lhs_val = eval(&arena, lhs, &mut env, atoms).expect("G5 lhs must succeed");
+    let rhs_val = eval(&arena, rhs, &mut env, atoms).expect("G5 rhs must succeed");
+    assert_eq!(lhs_val, expected_g5);
+    assert_eq!(rhs_val, expected_g5);
 
     // Negative control: overlapping keys in `Union` raise `KeyCollision`.
     let dup = arena.alloc(Term::Prim {

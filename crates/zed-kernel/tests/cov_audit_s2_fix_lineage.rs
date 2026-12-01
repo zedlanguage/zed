@@ -112,7 +112,21 @@ fn cov_var_index_fix_rollback_all_caches_lineage_and_concat() {
         }),
     ];
     let vi_ok = arena.alloc(Term::Tuple(vi_items));
-    assert!(eval(&arena, vi_ok, &mut env, atoms).is_ok());
+    assert_eq!(
+        eval(&arena, vi_ok, &mut env, atoms).unwrap(),
+        Value::Tuple(vec![
+            Value::Int(Int::from(7)),
+            Value::atom(atoms.out_of_bounds),
+            Value::Int(Int::from(42)),
+            Value::atom(atoms.out_of_bounds),
+            Value::atom(atoms.out_of_bounds),
+            Value::atom(atoms.not_found),
+            Value::Int(Int::from(10)),
+            Value::atom(atoms.not_found),
+            Value::Int(Int::from(1)),
+            Value::atom(atoms.out_of_bounds),
+        ])
+    );
     let vi_t_err = arena.alloc(Term::Prim {
         prim: Prim::TupleGet,
         args: vec![tv, s_lit],

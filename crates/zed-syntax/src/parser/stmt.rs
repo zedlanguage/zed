@@ -37,12 +37,12 @@ impl Parser<'_> {
             return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(decl), span));
         }
         if self.looks_like_push() {
-            let (target, value) = self.parse_push_parts();
+            let (target, value) = self.parse_push_parts(false);
             let span = start.merge(self.prev_span());
             return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Push { target, value }, span));
         }
         if self.looks_like_binding() {
-            let (targets, ty, value) = self.parse_binding_parts();
+            let (targets, ty, value) = self.parse_binding_parts(false);
             let span = start.merge(self.prev_span());
             return BlockItem::Stmt(
                 self.arena
@@ -69,7 +69,7 @@ impl Parser<'_> {
         }
     }
 
-    pub(crate) fn parse_push_parts(&mut self) -> (PushTarget, ExprId) {
+    pub(crate) fn parse_push_parts(&mut self, top_level: bool) -> (PushTarget, ExprId) {
         let path = self.parse_path();
         let port = if self.eat(TokenKind::ColonColon).is_some() {
             self.expect_ident("port name").map(|(s, _)| s)
@@ -79,12 +79,19 @@ impl Parser<'_> {
         self.expect(TokenKind::LeftArrow);
         let value = self.parse_expr();
         if self.expect(TokenKind::Semi).is_none() {
-            self.sync_to_stmt();
+            if top_level {
+                self.sync_to_decl();
+            } else {
+                self.sync_to_stmt();
+            }
         }
         (PushTarget { path, port }, value)
     }
 
-    pub(crate) fn parse_binding_parts(&mut self) -> (Vec<BindTarget>, Option<TypeId>, ExprId) {
+    pub(crate) fn parse_binding_parts(
+        &mut self,
+        top_level: bool,
+    ) -> (Vec<BindTarget>, Option<TypeId>, ExprId) {
         // Optional contextual `let` prefix when followed by a binder (`let x = ...;`).
         if let TokenKind::Ident(sym) = self.peek()
             && self.interner.resolve(sym) == Some("let")
@@ -117,7 +124,11 @@ impl Parser<'_> {
         self.expect(TokenKind::Eq);
         let value = self.parse_expr();
         if self.expect(TokenKind::Semi).is_none() {
-            self.sync_to_stmt();
+            if top_level {
+                self.sync_to_decl();
+            } else {
+                self.sync_to_stmt();
+            }
         }
         (targets, ty, value)
     }
@@ -265,6 +276,9 @@ impl Parser<'_> {
         let Some(open_tok) = self.expect(TokenKind::LBrace) else {
             return Vec::new();
         };
+        if !self.enter_depth() {
+            return Vec::new();
+        }
         let open_brace = open_tok.span;
         let mut cases = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
@@ -293,6 +307,7 @@ impl Parser<'_> {
             }
         }
         self.expect_close("{", open_brace, TokenKind::RBrace);
+        self.leave_depth();
         cases
     }
 }

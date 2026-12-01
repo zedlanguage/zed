@@ -1,5 +1,6 @@
 //! Numeric and string literal scanning helpers for the Zed lexer.
 
+use super::string_rules::validate_triple_string_dedent;
 use super::{Scanner, is_name_char};
 use crate::token::{SyntaxError, TokenKind};
 
@@ -62,7 +63,7 @@ impl Scanner<'_> {
         self.skip_digits_and_underscores();
         let mut has_dot = false;
         let mut has_exp = false;
-        if self.peek(0) == Some(b'.') && self.peek(1).is_some_and(|b| b.is_ascii_digit()) {
+        if self.starts_decimal_fraction() {
             has_dot = true;
             self.pos += 1;
             self.skip_digits_and_underscores();
@@ -107,6 +108,17 @@ impl Scanner<'_> {
             return;
         }
         let is_real = has_dot || has_exp;
+        self.finish_decimal_token(start, body, suffix, is_real, span);
+    }
+
+    fn finish_decimal_token(
+        &mut self,
+        start: usize,
+        body: &str,
+        suffix: &str,
+        is_real: bool,
+        span: zed_span::Span,
+    ) {
         match suffix {
             "" => self.push_tok(
                 start,
@@ -139,6 +151,17 @@ impl Scanner<'_> {
         }
     }
 
+    fn starts_decimal_fraction(&self) -> bool {
+        if self.peek(0) != Some(b'.') {
+            return false;
+        }
+        let mut look = 1usize;
+        while self.peek(look) == Some(b'_') {
+            look += 1;
+        }
+        self.peek(look).is_some_and(|b| b.is_ascii_digit())
+    }
+
     fn skip_digits_and_underscores(&mut self) {
         while self.pos < self.bytes.len()
             && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
@@ -159,10 +182,7 @@ impl Scanner<'_> {
         let start = self.pos;
         let triple = self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"');
         self.pos += if triple { 3 } else { 1 };
-        let mut stack = vec![StringFrame {
-            triple,
-            brace_depth: 0,
-        }];
+        let mut stack = vec![StringFrame::new(triple, self.pos)];
         let mut single_line_depth = usize::from(!triple);
 
         while self.pos < self.bytes.len() {
@@ -182,7 +202,18 @@ impl Scanner<'_> {
                 StringStep::Unterminated => break,
             }
         }
+        let repair = match stack.as_slice() {
+            [only]
+                if only.brace_depth == 0
+                    && !only.trailing_backslash
+                    && !(only.triple && only.trailing_unescaped_quote) =>
+            {
+                Some(if only.triple { "\"\"\"" } else { "\"" }.to_owned())
+            }
+            _ => None,
+        };
         self.errors.push(SyntaxError::UnterminatedString {
+            repair,
             span: self.span(start, self.pos),
         });
     }
@@ -197,8 +228,20 @@ impl Scanner<'_> {
         let triple = stack.last().is_some_and(|f| f.triple);
         if triple {
             if b == b'"' && self.peek(1) == Some(b'"') && self.peek(2) == Some(b'"') {
+                let close_start = self.pos;
                 self.pos += 3;
-                stack.pop();
+                if let Some(frame) = stack.pop()
+                    && !self.suppress_outer_string_errors
+                {
+                    validate_triple_string_dedent(
+                        self.file,
+                        self.src,
+                        frame.open_end,
+                        close_start,
+                        &frame.outside_line_starts,
+                        &mut self.errors,
+                    );
+                }
                 return if stack.is_empty() {
                     StringStep::Complete
                 } else {
@@ -218,14 +261,37 @@ impl Scanner<'_> {
         if !allow_newline && matches!(b, b'\n' | b'\r') {
             return StringStep::Unterminated;
         }
+        if triple && matches!(b, b'\n' | b'\r') {
+            self.pos += if b == b'\r' && self.peek(1) == Some(b'\n') {
+                2
+            } else {
+                1
+            };
+            if let Some(frame) = stack.last_mut() {
+                frame.trailing_backslash = false;
+                frame.trailing_unescaped_quote = false;
+                frame.outside_line_starts.push(self.pos);
+            }
+            return StringStep::Continue;
+        }
         if b == b'\\' {
-            self.scan_escape();
+            let trailing = self.scan_escape();
+            if let Some(frame) = stack.last_mut() {
+                frame.trailing_backslash = trailing;
+                frame.trailing_unescaped_quote = false;
+            }
         } else if b == b'$' && self.peek(1) == Some(b'{') {
             self.pos += 2;
             if let Some(frame) = stack.last_mut() {
+                frame.trailing_backslash = false;
+                frame.trailing_unescaped_quote = false;
                 frame.brace_depth = 1;
             }
         } else {
+            if let Some(frame) = stack.last_mut() {
+                frame.trailing_backslash = false;
+                frame.trailing_unescaped_quote = triple && b == b'"';
+            }
             self.advance_text_char();
         }
         StringStep::Continue
@@ -260,10 +326,7 @@ impl Scanner<'_> {
                 if !inner_triple {
                     *single_line_depth += 1;
                 }
-                stack.push(StringFrame {
-                    triple: inner_triple,
-                    brace_depth: 0,
-                });
+                stack.push(StringFrame::new(inner_triple, self.pos));
             }
             b'/' if self.peek(1) == Some(b'/') => self.scan_line_comment(),
             b'/' if self.peek(1) == Some(b'*') => {
@@ -276,15 +339,15 @@ impl Scanner<'_> {
         StringStep::Continue
     }
 
-    fn scan_escape(&mut self) {
+    fn scan_escape(&mut self) -> bool {
         let esc_start = self.pos;
         self.pos += 1;
         let Some(next) = self.peek(0) else {
-            return;
+            return true;
         };
         if matches!(next, b'n' | b't' | b'r' | b'0' | b'\\' | b'"' | b'$') {
             self.pos += 1;
-            return;
+            return false;
         }
         if next == b'u' && self.peek(1) == Some(b'{') {
             self.pos += 2;
@@ -294,11 +357,13 @@ impl Scanner<'_> {
             }
             let hex = &self.src[hex_start..self.pos];
             if self.peek(0) != Some(b'}') {
-                self.errors.push(SyntaxError::InvalidEscape {
-                    reason: "unterminated `\\u{...}` unicode escape",
-                    span: self.span(esc_start, self.pos),
-                });
-                return;
+                if !self.suppress_outer_string_errors {
+                    self.errors.push(SyntaxError::InvalidEscape {
+                        reason: "unterminated `\\u{...}` unicode escape",
+                        span: self.span(esc_start, self.pos),
+                    });
+                }
+                return false;
             }
             self.pos += 1;
             let valid = !hex.is_empty()
@@ -307,27 +372,48 @@ impl Scanner<'_> {
                     .ok()
                     .and_then(char::from_u32)
                     .is_some();
-            if !valid {
+            if !valid && !self.suppress_outer_string_errors {
                 self.errors.push(SyntaxError::InvalidEscape {
                     reason: "unicode escape must name a valid scalar value",
                     span: self.span(esc_start, self.pos),
                 });
             }
-            return;
+            return false;
         }
-        if !matches!(next, b'\n' | b'\r') {
+        let trailing = matches!(next, b'\n' | b'\r');
+        if !trailing {
             self.advance_text_char();
         }
-        self.errors.push(SyntaxError::InvalidEscape {
-            reason: "unknown escape sequence",
-            span: self.span(esc_start, self.pos),
-        });
+        if !self.suppress_outer_string_errors {
+            self.errors.push(SyntaxError::InvalidEscape {
+                reason: "unknown escape sequence",
+                span: self.span(esc_start, self.pos),
+            });
+        }
+        trailing
     }
 }
 
 struct StringFrame {
     triple: bool,
     brace_depth: usize,
+    open_end: usize,
+    trailing_backslash: bool,
+    trailing_unescaped_quote: bool,
+    outside_line_starts: Vec<usize>,
+}
+
+impl StringFrame {
+    const fn new(triple: bool, open_end: usize) -> Self {
+        Self {
+            triple,
+            brace_depth: 0,
+            open_end,
+            trailing_backslash: false,
+            trailing_unescaped_quote: false,
+            outside_line_starts: Vec::new(),
+        }
+    }
 }
 
 enum StringStep {

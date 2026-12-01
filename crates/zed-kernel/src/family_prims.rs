@@ -83,7 +83,9 @@ impl EvalSession<'_, '_> {
                 Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                 _ => Value::atom(self.atoms.out_of_bounds),
             })),
-            Value::Lazy(fid) => self.demand_lookup(*fid, key).map(EvalOutcome::Value),
+            Value::Lazy(fid) if self.families.is_family_value(fam_val) => {
+                self.demand_lookup(*fid, key).map(EvalOutcome::Value)
+            }
             _ => Err(KernelError::TypeMismatch { prim: Prim::At }.into()),
         }
     }
@@ -105,7 +107,7 @@ impl EvalSession<'_, '_> {
             Value::Range(r) => Ok(EvalOutcome::Value(Value::Bool(
                 matches!(key, Value::Int(k) if r.contains_int(k)),
             ))),
-            Value::Lazy(fid) => self
+            Value::Lazy(fid) if self.families.is_family_value(fam_val) => self
                 .family_contains_key(*fid, key)
                 .map(|b| EvalOutcome::Value(Value::Bool(b))),
             _ => Err(KernelError::TypeMismatch {
@@ -131,7 +133,7 @@ impl EvalSession<'_, '_> {
                 let len = r.len().ok_or(KernelError::UnboundedFamily("count"))?;
                 Ok(EvalOutcome::Value(Value::Int(len)))
             }
-            Value::Lazy(fid) => self
+            Value::Lazy(fid) if self.families.is_family_value(fam_val) => self
                 .count_family_domain(*fid)
                 .map(|n| EvalOutcome::Value(Value::Int(n))),
             _ => Err(KernelError::TypeMismatch { prim: Prim::Count }.into()),
@@ -147,8 +149,8 @@ impl EvalSession<'_, '_> {
                 Prim::Union,
                 lhs,
                 rhs,
-                lhs.is_family_like(),
-                rhs.is_family_like(),
+                self.families.is_family_value(lhs),
+                self.families.is_family_value(rhs),
                 self.atoms,
             );
         }
@@ -181,7 +183,7 @@ impl EvalSession<'_, '_> {
                 r.nth(0)
                     .map_or_else(|| Value::atom(self.atoms.none), Value::Int),
             )),
-            Value::Lazy(fid) => {
+            Value::Lazy(fid) if self.families.is_family_value(fam_val) => {
                 if let Some(LazyFamilyNode::PMap { root }) = self.families.get(*fid) {
                     let Some((k, v)) = self.families.pmaps.first(*root) else {
                         return Ok(EvalOutcome::Value(Value::atom(self.atoms.none)));
@@ -221,7 +223,9 @@ impl EvalSession<'_, '_> {
                         .map_or_else(|| Value::atom(self.atoms.none), Value::Int),
                 ))
             }
-            Value::Lazy(fid) => self.last_family_value(*fid).map(EvalOutcome::Value),
+            Value::Lazy(fid) if self.families.is_family_value(fam_val) => {
+                self.last_family_value(*fid).map(EvalOutcome::Value)
+            }
             _ => Err(KernelError::TypeMismatch { prim: Prim::Last }.into()),
         }
     }
@@ -235,7 +239,7 @@ impl EvalSession<'_, '_> {
                 Prim::Take,
                 fam_val,
                 count_val,
-                fam_val.is_family_like(),
+                self.families.is_family_value(fam_val),
                 matches!(count_val, Value::Int(_)),
                 self.atoms,
             );
@@ -261,7 +265,7 @@ impl EvalSession<'_, '_> {
                 Prim::Drop,
                 fam_val,
                 count_val,
-                fam_val.is_family_like(),
+                self.families.is_family_value(fam_val),
                 matches!(count_val, Value::Int(_)),
                 self.atoms,
             );
@@ -296,7 +300,7 @@ impl EvalSession<'_, '_> {
         if fam_val.is_atom() || start_val.is_atom() || end_val.is_atom() {
             let mut found = Vec::new();
             for (ok_kind, v) in [
-                (fam_val.is_family_like(), fam_val),
+                (self.families.is_family_value(fam_val), fam_val),
                 (matches!(start_val, Value::Int(_)), start_val),
                 (matches!(end_val, Value::Int(_)), end_val),
             ] {
@@ -334,7 +338,7 @@ impl EvalSession<'_, '_> {
                 Prim::Find,
                 fam_val,
                 pred_val,
-                fam_val.is_family_like(),
+                self.families.is_family_value(fam_val),
                 matches!(pred_val, Value::Closure(_)),
                 self.atoms,
             );
@@ -371,7 +375,7 @@ impl EvalSession<'_, '_> {
                 prim,
                 fam_val,
                 pred_val,
-                fam_val.is_family_like(),
+                self.families.is_family_value(fam_val),
                 matches!(pred_val, Value::Closure(_)),
                 self.atoms,
             );
@@ -434,6 +438,7 @@ impl EvalSession<'_, '_> {
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
         let res = self.eval_fold_value(
+            None,
             fam_val.clone(),
             FoldOpEval::Prim(Prim::Add),
             identity,

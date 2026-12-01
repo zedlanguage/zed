@@ -37,22 +37,17 @@ pub fn parse_peg(source: &str) -> Result<PegGrammar, PegError> {
     Ok(PegGrammar { rules })
 }
 
-fn push_choice_alts(out: &mut Vec<PegAlt>, expr: PegExpr, layer: Option<u8>, line: usize) {
-    match expr {
-        PegExpr::Choice(items) => {
-            for item in items {
-                out.push(PegAlt {
-                    expr: item,
-                    layer,
-                    line,
-                });
-            }
+fn push_choice_alts(out: &mut Vec<PegAlt>, mut expr: PegExpr, layer: Option<u8>, line: usize) {
+    if let PegExpr::Choice(items) = &mut expr {
+        for item in std::mem::take(items) {
+            out.push(PegAlt {
+                expr: item,
+                layer,
+                line,
+            });
         }
-        other => out.push(PegAlt {
-            expr: other,
-            layer,
-            line,
-        }),
+    } else {
+        out.push(PegAlt { expr, layer, line });
     }
 }
 
@@ -107,11 +102,15 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Maximum nesting depth permitted in a single PEG grammar expression.
+const MAX_PEG_PARSE_DEPTH: u32 = 256;
+
 struct ExprParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     line: usize,
+    depth: u32,
 }
 
 fn parse_expr_str(src: &str, line: usize) -> Result<PegExpr, PegError> {
@@ -120,6 +119,7 @@ fn parse_expr_str(src: &str, line: usize) -> Result<PegExpr, PegError> {
         bytes: src.as_bytes(),
         pos: 0,
         line,
+        depth: 0,
     };
     let expr = p.parse_choice()?;
     p.skip_ws();
@@ -133,6 +133,20 @@ fn parse_expr_str(src: &str, line: usize) -> Result<PegExpr, PegError> {
 }
 
 impl<'a> ExprParser<'a> {
+    fn enter_depth(&mut self) -> Result<(), PegError> {
+        if self.depth >= MAX_PEG_PARSE_DEPTH {
+            return Err(self.err(format!(
+                "PEG expression nesting exceeds maximum depth of {MAX_PEG_PARSE_DEPTH}"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn err(&self, message: impl Into<String>) -> PegError {
         PegError::Syntax {
             line: self.line,
@@ -191,9 +205,12 @@ impl<'a> ExprParser<'a> {
 
     fn parse_sep_list(&mut self) -> Result<PegExpr, PegError> {
         let mut expr = self.parse_prefix()?;
+        let mut chain = 0u32;
         loop {
             self.skip_ws();
             if self.peek() == Some(b'%') {
+                self.enter_depth()?;
+                chain += 1;
                 self.pos += 1;
                 let sep = self.parse_prefix()?;
                 expr = PegExpr::SepList {
@@ -204,6 +221,7 @@ impl<'a> ExprParser<'a> {
                 break;
             }
         }
+        self.depth = self.depth.saturating_sub(chain);
         Ok(expr)
     }
 
@@ -211,12 +229,18 @@ impl<'a> ExprParser<'a> {
         self.skip_ws();
         match self.peek() {
             Some(b'&') => {
+                self.enter_depth()?;
                 self.pos += 1;
-                Ok(PegExpr::AndPred(Box::new(self.parse_prefix()?)))
+                let inner = self.parse_prefix()?;
+                self.leave_depth();
+                Ok(PegExpr::AndPred(Box::new(inner)))
             }
             Some(b'!') => {
+                self.enter_depth()?;
                 self.pos += 1;
-                Ok(PegExpr::NotPred(Box::new(self.parse_prefix()?)))
+                let inner = self.parse_prefix()?;
+                self.leave_depth();
+                Ok(PegExpr::NotPred(Box::new(inner)))
             }
             _ => self.parse_postfix(),
         }
@@ -224,23 +248,31 @@ impl<'a> ExprParser<'a> {
 
     fn parse_postfix(&mut self) -> Result<PegExpr, PegError> {
         let mut expr = self.parse_atom()?;
+        let mut chain = 0u32;
         loop {
             match self.peek() {
                 Some(b'*') => {
+                    self.enter_depth()?;
+                    chain += 1;
                     self.pos += 1;
                     expr = PegExpr::ZeroOrMore(Box::new(expr));
                 }
                 Some(b'+') => {
+                    self.enter_depth()?;
+                    chain += 1;
                     self.pos += 1;
                     expr = PegExpr::OneOrMore(Box::new(expr));
                 }
                 Some(b'?') => {
+                    self.enter_depth()?;
+                    chain += 1;
                     self.pos += 1;
                     expr = PegExpr::Optional(Box::new(expr));
                 }
                 _ => break,
             }
         }
+        self.depth = self.depth.saturating_sub(chain);
         Ok(expr)
     }
 
@@ -248,6 +280,7 @@ impl<'a> ExprParser<'a> {
         self.skip_ws();
         match self.peek() {
             Some(b'(') => {
+                self.enter_depth()?;
                 self.pos += 1;
                 let inner = self.parse_choice()?;
                 self.skip_ws();
@@ -255,6 +288,7 @@ impl<'a> ExprParser<'a> {
                     return Err(self.err("expected closing `)`"));
                 }
                 self.pos += 1;
+                self.leave_depth();
                 Ok(inner)
             }
             Some(b'\'' | b'"') => self.parse_literal(),
@@ -267,6 +301,7 @@ impl<'a> ExprParser<'a> {
             Some(b) if is_ident_start(b) => {
                 let name = self.read_ident()?;
                 if self.peek() == Some(b'(') {
+                    self.enter_depth()?;
                     self.pos += 1;
                     let inner = self.parse_choice()?;
                     self.skip_ws();
@@ -274,6 +309,7 @@ impl<'a> ExprParser<'a> {
                         return Err(self.err(format!("expected `)` closing `{name}(...)`")));
                     }
                     self.pos += 1;
+                    self.leave_depth();
                     Ok(PegExpr::Wrapper {
                         name,
                         inner: Box::new(inner),

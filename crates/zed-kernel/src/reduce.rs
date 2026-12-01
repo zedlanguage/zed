@@ -140,23 +140,23 @@ pub fn fold_values_prim(
     policy: FoldPolicy,
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
-    let mut iter = values.into_iter();
-    let Some(first) = iter.next() else {
-        if matches!(policy, FoldPolicy::Compensated) && prim != Prim::Add {
-            return Err(KernelError::TypeMismatch { prim });
-        }
-        return Ok(identity.unwrap_or_else(|| {
-            if matches!(policy, FoldPolicy::Compensated) {
-                Value::F64(CanonF64::new(-0.0))
-            } else {
-                default_empty_identity(prim, atoms)
-            }
-        }));
-    };
-
+    if matches!(policy, FoldPolicy::Compensated) && prim != Prim::Add {
+        return Err(KernelError::TypeMismatch { prim });
+    }
     let mut found_atoms = Vec::new();
     let mut expected_kind: Option<CarrierKind> = None;
-    for val in std::iter::once(&first).chain(iter.as_slice()) {
+    if let Some(ref id_val) = identity {
+        if id_val.is_atom() {
+            found_atoms.push(id_val.clone());
+        } else {
+            let id_kind = validate_prim_carrier(prim, id_val)?;
+            if matches!(policy, FoldPolicy::Compensated) && id_kind != CarrierKind::F64 {
+                return Err(KernelError::TypeMismatch { prim });
+            }
+            expected_kind = Some(id_kind);
+        }
+    }
+    for val in &values {
         if val.is_atom() {
             found_atoms.push(val.clone());
             continue;
@@ -170,10 +170,20 @@ pub fn fold_values_prim(
             expected_kind = Some(kind);
         }
     }
-
     if !found_atoms.is_empty() {
         return Ok(merge_failure_atoms(found_atoms, atoms));
     }
+
+    let mut iter = values.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(identity.unwrap_or_else(|| {
+            if matches!(policy, FoldPolicy::Compensated) {
+                Value::F64(CanonF64::new(-0.0))
+            } else {
+                default_empty_identity(prim, atoms)
+            }
+        }));
+    };
 
     if matches!(expected_kind, Some(CarrierKind::F64)) {
         return fold_f64_values(prim, std::iter::once(first).chain(iter), policy, atoms);
@@ -185,15 +195,7 @@ pub fn fold_values_prim(
         return Ok(fold_concat_strings(first, iter));
     }
     if matches!(policy, FoldPolicy::CanonicalTree) {
-        let mut tree = CanonicalTreeFold::new();
-        let mut combine = |a: Value, b: Value| eval_prim_scalar(prim, &[a, b], atoms);
-        tree.push(first, &mut combine)?;
-        for val in iter {
-            tree.push(val, &mut combine)?;
-        }
-        return tree
-            .finish(&mut combine)?
-            .ok_or(KernelError::TypeMismatch { prim });
+        return fold_canonical_tree(prim, std::iter::once(first).chain(iter), atoms);
     }
 
     let mut acc = first;
@@ -203,24 +205,32 @@ pub fn fold_values_prim(
     Ok(acc)
 }
 
+fn fold_canonical_tree(
+    prim: Prim,
+    values: impl Iterator<Item = Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
+    let mut tree = CanonicalTreeFold::new();
+    let mut combine = |a: Value, b: Value| eval_prim_scalar(prim, &[a, b], atoms);
+    for val in values {
+        tree.push(val, &mut combine)?;
+    }
+    tree.finish(&mut combine)?
+        .ok_or(KernelError::TypeMismatch { prim })
+}
+
 fn fold_concat_strings(first: Value, rest: std::vec::IntoIter<Value>) -> Value {
-    let mut total_len = match &first {
-        Value::Str(s) => s.len(),
-        _ => 0,
-    };
-    for v in rest.as_slice() {
-        if let Value::Str(s) = v {
-            total_len = total_len.saturating_add(s.len());
-        }
-    }
+    let items: Vec<String> = std::iter::once(first)
+        .chain(rest)
+        .filter_map(|v| match v {
+            Value::Str(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let total_len: usize = items.iter().map(String::len).sum();
     let mut out = String::with_capacity(total_len);
-    if let Value::Str(s) = first {
+    for s in items {
         out.push_str(&s);
-    }
-    for v in rest {
-        if let Value::Str(s) = v {
-            out.push_str(&s);
-        }
     }
     Value::Str(out)
 }
@@ -232,9 +242,6 @@ fn fold_f64_values(
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
     if matches!(policy, FoldPolicy::Compensated) {
-        if prim != Prim::Add {
-            return Err(KernelError::TypeMismatch { prim });
-        }
         let mut comp = CompensatedSum::new();
         for val in values {
             if let Value::F64(x) = val {
@@ -246,14 +253,7 @@ fn fold_f64_values(
             .map(Value::F64)
             .ok_or(KernelError::TypeMismatch { prim });
     }
-
-    let mut tree = CanonicalTreeFold::new();
-    let mut combine = |a: Value, b: Value| eval_prim_scalar(prim, &[a, b], atoms);
-    for val in values {
-        tree.push(val, &mut combine)?;
-    }
-    tree.finish(&mut combine)?
-        .ok_or(KernelError::TypeMismatch { prim })
+    fold_canonical_tree(prim, values, atoms)
 }
 
 fn default_empty_identity(prim: Prim, atoms: BuiltinAtoms) -> Value {

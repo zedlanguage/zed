@@ -1,14 +1,60 @@
 //! Sequence collection primitive evaluation (`Array*`, `Bytes*`, `RangeSlice`)
-//! for the reference kernel.
+//! for the reference kernel using arena-backed persistent sequences.
 
 use zed_num::Int;
 
 use crate::coll_prims::{propagate_args, take_n};
 use crate::error::{BuiltinAtoms, KernelError};
+use crate::family::FamilyArena;
 use crate::term::Prim;
 use crate::value::{IntRange, Value, merge_failure_atoms};
 
+fn is_array_val(families: &FamilyArena, val: &Value) -> bool {
+    match val {
+        Value::Tuple(_) => true,
+        Value::Lazy(fid) => families.pvec_root(*fid).is_some(),
+        _ => false,
+    }
+}
+
+fn is_bytes_val(families: &FamilyArena, val: &Value) -> bool {
+    match val {
+        Value::Bytes(_) => true,
+        Value::Lazy(fid) => families.pbytes_root(*fid).is_some(),
+        _ => false,
+    }
+}
+
+fn ensure_pvec_root(
+    families: &mut FamilyArena,
+    val: Value,
+    prim: Prim,
+) -> Result<u32, KernelError> {
+    match val {
+        Value::Lazy(fid) => families
+            .pvec_root(fid)
+            .ok_or(KernelError::TypeMismatch { prim }),
+        Value::Tuple(xs) => Ok(families.pvecs.build_from_vec(xs)),
+        _ => Err(KernelError::TypeMismatch { prim }),
+    }
+}
+
+fn ensure_pbytes_root(
+    families: &mut FamilyArena,
+    val: Value,
+    prim: Prim,
+) -> Result<u32, KernelError> {
+    match val {
+        Value::Lazy(fid) => families
+            .pbytes_root(fid)
+            .ok_or(KernelError::TypeMismatch { prim }),
+        Value::Bytes(raw) => Ok(families.pbytes.build_from_vec(raw)),
+        _ => Err(KernelError::TypeMismatch { prim }),
+    }
+}
+
 pub(crate) fn eval_array_prim(
+    families: &mut FamilyArena,
     prim: Prim,
     args: Vec<Value>,
     atoms: BuiltinAtoms,
@@ -19,11 +65,18 @@ pub(crate) fn eval_array_prim(
             if arr.is_atom() {
                 return Ok(arr);
             }
-            let Value::Tuple(xs) = arr else {
-                return Err(KernelError::TypeMismatch { prim });
+            let len = match arr {
+                Value::Tuple(xs) => xs.len(),
+                Value::Lazy(fid) => {
+                    let root = families
+                        .pvec_root(fid)
+                        .ok_or(KernelError::TypeMismatch { prim })?;
+                    families.pvecs.len(root)
+                }
+                _ => return Err(KernelError::TypeMismatch { prim }),
             };
             Ok(Value::Int(Int::from(
-                i64::try_from(xs.len()).unwrap_or(i64::MAX),
+                i64::try_from(len).unwrap_or(i64::MAX),
             )))
         }
         Prim::ArrayPush => {
@@ -31,92 +84,105 @@ pub(crate) fn eval_array_prim(
             if arr.is_atom() {
                 return Ok(arr);
             }
-            let Value::Tuple(mut xs) = arr else {
-                return Err(KernelError::TypeMismatch { prim });
-            };
-            xs.push(elem);
-            Ok(Value::Tuple(xs))
+            let root = ensure_pvec_root(families, arr, prim)?;
+            let next = families.pvecs.push(root, elem);
+            Ok(Value::Lazy(families.alloc_pvec(next)))
         }
         Prim::ArrayPop => {
             let [arr] = take_n::<1>(args, prim)?;
             if arr.is_atom() {
                 return Ok(arr);
             }
-            let Value::Tuple(mut xs) = arr else {
-                return Err(KernelError::TypeMismatch { prim });
-            };
-            match xs.pop() {
-                Some(last) => Ok(Value::Tuple(vec![Value::Tuple(xs), last])),
+            let root = ensure_pvec_root(families, arr, prim)?;
+            match families.pvecs.pop(root) {
+                Some((rest, last)) => Ok(Value::Tuple(vec![
+                    Value::Lazy(families.alloc_pvec(rest)),
+                    last,
+                ])),
                 None => Ok(Value::atom(atoms.empty)),
             }
         }
-        Prim::ArraySet => eval_array_set(args, atoms),
-        Prim::ArraySlice => eval_array_slice(args, atoms),
+        Prim::ArraySet => eval_array_set(families, args, atoms),
+        Prim::ArraySlice => eval_array_slice(families, args, atoms),
         _ => {
             let [lhs, rhs] = take_n::<2>(args, prim)?;
             if lhs.is_atom() || rhs.is_atom() {
                 return propagate_args(
                     prim,
                     &[
-                        (&lhs, matches!(lhs, Value::Tuple(_))),
-                        (&rhs, matches!(rhs, Value::Tuple(_))),
+                        (&lhs, is_array_val(families, &lhs)),
+                        (&rhs, is_array_val(families, &rhs)),
                     ],
                     atoms,
                 );
             }
-            let (Value::Tuple(mut a), Value::Tuple(b)) = (lhs, rhs) else {
-                return Err(KernelError::TypeMismatch { prim });
-            };
-            a.extend(b);
-            Ok(Value::Tuple(a))
+            let lr = ensure_pvec_root(families, lhs, prim)?;
+            let rr = ensure_pvec_root(families, rhs, prim)?;
+            let joined = families.pvecs.concat(lr, rr);
+            Ok(Value::Lazy(families.alloc_pvec(joined)))
         }
     }
 }
 
-fn eval_array_set(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
+fn eval_array_set(
+    families: &mut FamilyArena,
+    args: Vec<Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
     let prim = Prim::ArraySet;
     let [arr, idx, val] = take_n::<3>(args, prim)?;
     if arr.is_atom() || idx.is_atom() {
         return propagate_args(
             prim,
             &[
-                (&arr, matches!(arr, Value::Tuple(_))),
+                (&arr, is_array_val(families, &arr)),
                 (&idx, matches!(idx, Value::Int(_))),
             ],
             atoms,
         );
     }
-    let (Value::Tuple(mut xs), Value::Int(i)) = (arr, idx) else {
+    let Value::Int(i) = idx else {
         return Err(KernelError::TypeMismatch { prim });
     };
-    let Some(slot) = int_index(&i).and_then(|pos| xs.get_mut(pos)) else {
+    let root = ensure_pvec_root(families, arr, prim)?;
+    let Some(pos) = int_index(&i) else {
         return Ok(Value::atom(atoms.out_of_bounds));
     };
-    *slot = val;
-    Ok(Value::Tuple(xs))
+    match families.pvecs.set(root, pos, val) {
+        Some(next) => Ok(Value::Lazy(families.alloc_pvec(next))),
+        None => Ok(Value::atom(atoms.out_of_bounds)),
+    }
 }
 
-fn eval_array_slice(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
+fn eval_array_slice(
+    families: &mut FamilyArena,
+    args: Vec<Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
     let prim = Prim::ArraySlice;
     let [arr, start, end] = take_n::<3>(args, prim)?;
     if arr.is_atom() || start.is_atom() || end.is_atom() {
         return propagate_slice_atoms(
             prim,
             &arr,
-            matches!(arr, Value::Tuple(_)),
+            is_array_val(families, &arr),
             &start,
             &end,
             atoms,
         );
     }
-    let (Value::Tuple(xs), Value::Int(s), Value::Int(e)) = (arr, start, end) else {
+    let (Value::Int(s), Value::Int(e)) = (start, end) else {
         return Err(KernelError::TypeMismatch { prim });
     };
-    let (lo, hi) = clamp_slice_bounds(&s, &e, xs.len());
-    Ok(Value::Tuple(xs[lo..hi].to_vec()))
+    let root = ensure_pvec_root(families, arr, prim)?;
+    let len = families.pvecs.len(root);
+    let (lo, hi) = clamp_slice_bounds(&s, &e, len);
+    let sliced = families.pvecs.slice(root, lo, hi);
+    Ok(Value::Lazy(families.alloc_pvec(sliced)))
 }
 
 pub(crate) fn eval_bytes_prim(
+    families: &mut FamilyArena,
     prim: Prim,
     args: Vec<Value>,
     atoms: BuiltinAtoms,
@@ -128,11 +194,18 @@ pub(crate) fn eval_bytes_prim(
             if bs.is_atom() {
                 return Ok(bs);
             }
-            let Value::Bytes(raw) = bs else {
-                return Err(KernelError::TypeMismatch { prim });
+            let len = match bs {
+                Value::Bytes(raw) => raw.len(),
+                Value::Lazy(fid) => {
+                    let root = families
+                        .pbytes_root(fid)
+                        .ok_or(KernelError::TypeMismatch { prim })?;
+                    families.pbytes.len(root)
+                }
+                _ => return Err(KernelError::TypeMismatch { prim }),
             };
             Ok(Value::Int(Int::from(
-                i64::try_from(raw.len()).unwrap_or(i64::MAX),
+                i64::try_from(len).unwrap_or(i64::MAX),
             )))
         }
         Prim::BytesGet => {
@@ -141,38 +214,47 @@ pub(crate) fn eval_bytes_prim(
                 return propagate_args(
                     prim,
                     &[
-                        (&bs, matches!(bs, Value::Bytes(_))),
+                        (&bs, is_bytes_val(families, &bs)),
                         (&idx, matches!(idx, Value::Int(_))),
                     ],
                     atoms,
                 );
             }
-            let (Value::Bytes(raw), Value::Int(i)) = (bs, idx) else {
+            let Value::Int(i) = idx else {
                 return Err(KernelError::TypeMismatch { prim });
             };
-            Ok(int_index(&i).and_then(|pos| raw.get(pos)).map_or_else(
+            let byte = match bs {
+                Value::Bytes(raw) => int_index(&i).and_then(|pos| raw.get(pos).copied()),
+                Value::Lazy(fid) => {
+                    let root = families
+                        .pbytes_root(fid)
+                        .ok_or(KernelError::TypeMismatch { prim })?;
+                    int_index(&i).and_then(|pos| families.pbytes.get(root, pos).copied())
+                }
+                _ => return Err(KernelError::TypeMismatch { prim }),
+            };
+            Ok(byte.map_or_else(
                 || Value::atom(atoms.out_of_bounds),
-                |&b| Value::Int(Int::from(i64::from(b))),
+                |b| Value::Int(Int::from(i64::from(b))),
             ))
         }
-        Prim::BytesSlice => eval_bytes_slice(args, atoms),
+        Prim::BytesSlice => eval_bytes_slice(families, args, atoms),
         _ => {
             let [lhs, rhs] = take_n::<2>(args, prim)?;
             if lhs.is_atom() || rhs.is_atom() {
                 return propagate_args(
                     prim,
                     &[
-                        (&lhs, matches!(lhs, Value::Bytes(_))),
-                        (&rhs, matches!(rhs, Value::Bytes(_))),
+                        (&lhs, is_bytes_val(families, &lhs)),
+                        (&rhs, is_bytes_val(families, &rhs)),
                     ],
                     atoms,
                 );
             }
-            let (Value::Bytes(mut a), Value::Bytes(b)) = (lhs, rhs) else {
-                return Err(KernelError::TypeMismatch { prim });
-            };
-            a.extend_from_slice(&b);
-            Ok(Value::Bytes(a))
+            let lr = ensure_pbytes_root(families, lhs, prim)?;
+            let rr = ensure_pbytes_root(families, rhs, prim)?;
+            let joined = families.pbytes.concat(lr, rr);
+            Ok(Value::Lazy(families.alloc_pbytes(joined)))
         }
     }
 }
@@ -203,24 +285,24 @@ fn eval_bytes_make(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, Kerne
     Ok(Value::Bytes(out))
 }
 
-fn eval_bytes_slice(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
+fn eval_bytes_slice(
+    families: &mut FamilyArena,
+    args: Vec<Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
     let prim = Prim::BytesSlice;
     let [bs, start, end] = take_n::<3>(args, prim)?;
     if bs.is_atom() || start.is_atom() || end.is_atom() {
-        return propagate_slice_atoms(
-            prim,
-            &bs,
-            matches!(bs, Value::Bytes(_)),
-            &start,
-            &end,
-            atoms,
-        );
+        return propagate_slice_atoms(prim, &bs, is_bytes_val(families, &bs), &start, &end, atoms);
     }
-    let (Value::Bytes(raw), Value::Int(s), Value::Int(e)) = (bs, start, end) else {
+    let (Value::Int(s), Value::Int(e)) = (start, end) else {
         return Err(KernelError::TypeMismatch { prim });
     };
-    let (lo, hi) = clamp_slice_bounds(&s, &e, raw.len());
-    Ok(Value::Bytes(raw[lo..hi].to_vec()))
+    let root = ensure_pbytes_root(families, bs, prim)?;
+    let len = families.pbytes.len(root);
+    let (lo, hi) = clamp_slice_bounds(&s, &e, len);
+    let sliced = families.pbytes.slice(root, lo, hi);
+    Ok(Value::Lazy(families.alloc_pbytes(sliced)))
 }
 
 pub(crate) fn eval_range_get(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {

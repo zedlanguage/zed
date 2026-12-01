@@ -223,7 +223,6 @@ fn scalar_primitives_and_reduce_exhaustive_branches() {
         (Prim::Pow, i1.clone(), sa.clone()),
         (Prim::Lt, sa.clone(), Value::Unit),
         (Prim::TupleGet, Value::Tuple(vec![]), sa.clone()),
-        (Prim::PathGet, Value::KeyPath(vec![]), sa.clone()),
     ] {
         assert_eq!(
             eval_prim_scalar(p, &[valid_sib, err.clone()], atoms),
@@ -234,6 +233,22 @@ fn scalar_primitives_and_reduce_exhaustive_branches() {
             Err(KernelError::TypeMismatch { prim: p })
         );
     }
+    // `C2-14`: `PathGet` accepts both `KeyPath` and scalar 1-step keypaths at arg 0,
+    // and rejects non-`Int` index operands at arg 1 even when arg 0 is an atom.
+    assert_eq!(
+        eval_prim_scalar(Prim::PathGet, &[Value::KeyPath(vec![]), err.clone()], atoms),
+        Ok(err.clone())
+    );
+    assert_eq!(
+        eval_prim_scalar(Prim::PathGet, &[sa.clone(), err.clone()], atoms),
+        Ok(err.clone())
+    );
+    assert_eq!(
+        eval_prim_scalar(Prim::PathGet, &[err.clone(), sa.clone()], atoms),
+        Err(KernelError::TypeMismatch {
+            prim: Prim::PathGet
+        })
+    );
     assert_eq!(
         eval_prim_scalar(Prim::Pow, &[err.clone(), i1.clone()], atoms),
         Ok(err.clone())
