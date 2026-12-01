@@ -63,6 +63,16 @@ mod replay_err;
 mod replay_record;
 pub mod rope;
 mod rope_balance;
+pub mod seq;
+mod seq_bounds;
+mod seq_chunk;
+mod seq_iter;
+mod seq_ops;
+mod seq_order;
+mod seq_range;
+mod seq_rev;
+mod seq_slice;
+mod seq_sort;
 pub mod stack;
 pub mod word;
 pub mod word_cmp;
@@ -88,6 +98,9 @@ pub use ports::{
 pub use range::RangeIter;
 pub use record::RecordField;
 pub use replay::{RecordingHost, ReplayEvent, ReplayHost, ReplayLog};
+pub use seq::{
+    OrderTag, Seq, SeqChunk, SeqError, SeqIter, SeqRevIter, SortStrategy, decide_sort_strategy,
+};
 pub use stack::{DEFAULT_STACK_LIMIT, RtContext, StackGuard};
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
 
