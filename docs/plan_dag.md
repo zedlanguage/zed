@@ -5,19 +5,20 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 8b (R3-04/share-ana, R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish)
+Current wave: Wave 8b (R3-04/heartbeat, R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish)
 
 ## Status
 
-### Wave 8b Active — `3/10` Rings, `33/71` Macro Goals, `158/312` Tasks Done Across All `71/71` Sub-DAGs
+### Wave 8b Active — `3/10` Rings, `33/71` Macro Goals, `159/312` Tasks Done Across All `71/71` Sub-DAGs
 
-- **Massive Wave 8a seal pushed (`f8564edf3`..`75679f2a8` — `798` suites / `2,368` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
+- **Wave 8a + `R3-04/share-ana` sealed and pushed (`f8564edf3`..`cd087ec1e` — `812` suites / `2,400` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt` (unlocking `R3-04`).
   - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
   - **`R3-02b2/seq-order` (`55c49c181`, `75679f2a8`) Done:** persistent `Seq` runtime + static order-relation lattice, `chunkBy` certs, sort pruning, and `O(log n)` range slices (unlocking `scan-comb` and `join-3reg`).
+  - **`R3-04/share-ana` (`cd087ec1e`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting and independent soundness verifier in `crates/zed-zir` (unlocking `heartbeat`).
   - **Wave 7d Part 1 & Part 2 + Part 3 Track 1 (`0a00c753c`) sealed:** all Tracks A–F cross-review remediations plus iterative explicit-worklist `Drop` and `O(1)` consuming accessors for `zed-kernel::Value` landed cleanly.
-- **Active now across 3 concurrent goals:**
-  - **`R3-04` (`share-ana` active, `@w-intern-hash`):** static thread-escape share analysis for RC specialization in `crates/zed-zir/src/share*.rs` (leading into `heartbeat` and `par-fold`).
+- **Ready / active next across 3 concurrent goals:**
+  - **`R3-04` (`heartbeat` ready):** heartbeat work-stealing deque and task promotion scheduler in `crates/zed-rt/src/heartbeat.rs` (leading into `par-fold`).
   - **`R3-02b2` (`scan-comb` & `join-3reg` ready):** prefix scan lowering/associative combiner synthesis and 3-region relational joins (`join-codegen` next).
   - **`R3-02h-audit` (`audit-r1` active):** finishing the last 3 cross-crate polish items ahead of pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`).
 
@@ -304,7 +305,7 @@ Current wave: Wave 8b (R3-04/share-ana, R3-02b2/{scan-comb, join-3reg} & R3-02h-
 | R3-03b2 | law-replay | Independent structural replay verifier for all 28 algebraic rewrite laws | none | `crates/zed-verify/src/law_replay.rs` |
 | R3-03b2 | fuse-check | Independent Weld builder fusion equivalence and memory-plan audit pass | none | `crates/zed-verify/src/fuse_check.rs` |
 | R3-03b2 | mutation-audit | Adversarial negative-control certificate mutation suite ensuring zero false accepts | law-replay, fuse-check | `crates/zed-verify/tests/mutation_audit.rs` |
-| R3-04 | share-ana | Active [w-intern-hash]: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
+| R3-04 | share-ana | Done: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
 | R3-04 | heartbeat | Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
 | R3-04 | par-fold | Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
 | R3-audit | review-pass | Independent orchestrator plus >= 3 external reviewers audit all Ring R3 crates, unit tests, and hardware-PMU scaling benchmarks concurrently with R4 | none | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
