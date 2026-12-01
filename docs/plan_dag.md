@@ -5,22 +5,21 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 8b (R3-04/par-fold, R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish)
+Current wave: Wave 8b (R3-02b2/{scan-comb, join-3reg} & R3-02h-audit Cross-Crate Polish; R3-04 Done)
 
 ## Status
 
-### Wave 8b Active — `3/10` Rings, `33/71` Macro Goals, `160/312` Tasks Done Across All `71/71` Sub-DAGs
+### Wave 8b Active — `3/10` Rings, `34/71` Macro Goals, `161/312` Tasks Done Across All `71/71` Sub-DAGs
 
-- **Wave 8a + `R3-04/{share-ana, heartbeat}` sealed and pushed (`f8564edf3`..`3f3a3ce1b` — `816` suites / `2,444` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
+- **Wave 8a + `R3-04` (`share-ana`, `heartbeat`, `par-fold`) sealed and pushed (`f8564edf3`..`3f3a3ce1b` + `R3-04/par-fold` — `824` suites / `2,468` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt` (unlocking `R3-04`).
   - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
   - **`R3-02b2/seq-order` (`55c49c181`, `75679f2a8`) Done:** persistent `Seq` runtime + static order-relation lattice, `chunkBy` certs, sort pruning, and `O(log n)` range slices (unlocking `scan-comb` and `join-3reg`).
-  - **`R3-04/share-ana` (`cd087ec1e`) & `R3-04/heartbeat` (`3f3a3ce1b`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting and lock-free Chase–Lev + heartbeat promotion scheduler in `crates/zed-rt` (unlocking `par-fold`).
+  - **`R3-04` (`share-ana` `cd087ec1e`, `heartbeat` `3f3a3ce1b`, `par-fold`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting, lock-free Chase–Lev + heartbeat promotion scheduler, and bit-identical canonical-tree parallel reductions (`par_fold*`) in `crates/zed-rt`.
   - **Wave 7d Part 1 & Part 2 + Part 3 Track 1 (`0a00c753c`) sealed:** all Tracks A–F cross-review remediations plus iterative explicit-worklist `Drop` and `O(1)` consuming accessors for `zed-kernel::Value` landed cleanly.
-- **Active now across 5 disjoint Wave 8b tracks (3 concurrent macro goals):**
-  - **`R3-04` (`par-fold` active, `@w-intern-hash`):** bit-identical parallel tree reduction runtime atop `heartbeat` and `pam`/`seq` in `crates/zed-rt/src/par_fold*.rs` (final sub-task of `R3-04`).
-  - **`R3-02b2` (`scan-comb` active, `@audit-types`; `join-3reg` active, `@audit-solvers`):** prefix scan lowering, linear-recurrence tupling, and associative combiner synthesis (`crates/zed-{check,zir}/src/scan*.rs`), plus 3-region binary/n-way PAM joins, `diff`, and range-algebra join domains (`crates/zed-{rt,check}/src/join*.rs`).
-  - **`R3-02h-audit` (`audit-r1` active, `@audit-backend-build` & `@audit-frontend`):** Part 3 Track 2 (`zed_rt::Word` `pub(crate)` fields & `unsafe fn` raw-`Word` `RtHeap` sealing) and Part 3 Track 3 (unused block/`local` bindings, `OverloadSetId` interning, AST cleanup) ahead of pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`).
+- **Active now across 4 disjoint Wave 8b tracks (2 concurrent macro goals):**
+  - **`R3-02b2` (`scan-comb` verifying `@verifier-2`; `join-3reg` Round-2 verifying `@verifier`):** prefix scan lowering, linear-recurrence tupling, and associative combiner synthesis (`crates/zed-{check,zir}/src/scan*.rs`), plus 3-region binary/n-way PAM joins, `diff`, and range-algebra join domains (`crates/zed-{rt,check}/src/join*.rs`).
+  - **`R3-02h-audit` (`audit-r1` active, `@audit-backend-build` & `@audit-frontend`):** Part 3 Track 2 (`zed_rt::Word` `pub(crate)` fields & `unsafe fn` raw-`Word` `RtHeap` sealing) and Part 3 Track 3 (unused block/`local` bindings, `OverloadSetId` interning, AST display/brace cleanup) ahead of pipelined Round-2 convergence (`r2-review -> r2-remediate -> r2-seal`).
 
 ## How to read it
 
@@ -95,7 +94,7 @@ Current wave: Wave 8b (R3-04/par-fold, R3-02b2/{scan-comb, join-3reg} & R3-02h-a
 | 18 | R3-03a1 | Done: R3 canonical balanced-tree reductions and compensated float fold planner/runtime in zed-opt | M | yes | R3-02h | `crates/zed-opt` |
 | 18 | R3-03b1 | Done: zed-verify self-contained certificate schema, 3-opcode Farkas/Gomory-Chvatal verifier (zero zed-domains/zed-opt dep), and Lean 4 --trust=0 scaffold | M | yes | R3-02h | `crates/zed-verify`, `verify/lean/` |
 | 19 | R3-03a2 | R3 28 algebraic rewrite laws over RVSDG with certificates and Weld builder loop/map-filter-fold fusion | L | yes | R3-02b2, R3-03a1, R3-02h-audit | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
-| 19 | R3-04 | Active: zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03a1 | `crates/zed-rt`, `crates/zed-zir`, `crates/zed-codegen` |
+| 19 | R3-04 | Done: zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03a1 | `crates/zed-rt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 20 | R3-03b2 | zed-verify independent 28-law replay, Weld fusion equivalence checker, and adversarial certificate mutation audit | L | yes | R3-03a2, R3-03b1 | `crates/zed-verify` |
 | 21 | R3-audit | Pipelined N-1 multi-reviewer cross-review convergence for Ring R3 (concurrent with R4; funnels into R4-02b ahead of R5) | M | yes | R3-03b2, R3-04 | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
 | 21 | R4-01a | R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-03b2, R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
@@ -307,7 +306,7 @@ Current wave: Wave 8b (R3-04/par-fold, R3-02b2/{scan-comb, join-3reg} & R3-02h-a
 | R3-03b2 | mutation-audit | Adversarial negative-control certificate mutation suite ensuring zero false accepts | law-replay, fuse-check | `crates/zed-verify/tests/mutation_audit.rs` |
 | R3-04 | share-ana | Done: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
 | R3-04 | heartbeat | Done: Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
-| R3-04 | par-fold | Active [w-intern-hash]: Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
+| R3-04 | par-fold | Done: Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
 | R3-audit | review-pass | Independent orchestrator plus >= 3 external reviewers audit all Ring R3 crates, unit tests, and hardware-PMU scaling benchmarks concurrently with R4 | none | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
 | R3-audit | merit-patch | Independently verify every R3 finding against source, design/, and RUST_STANDARDS.md and back-patch confirmed findings into R3 | review-pass | `crates/zed-rt`, `crates/zed-opt`, `crates/zed-verify`, `crates/zed-codegen`, `crates/zed-driver` |
 | R3-audit | conv-seal | Iterate monotone rounds until R3 cross-review converges and verify all downstream workspace tests and hardware-PMU scaling benchmarks pass before R5 | merit-patch | `crates/zed-driver`, `crates/zed-verify` |
@@ -581,3 +580,7 @@ Implemented the canonical balanced-tree and compensated float fold planner and r
 ### R3-03b1 — 2026-12-01T13:52:45Z
 
 Implemented the self-contained `zed-verify` certificate IR (`cert-schema`) and 3-opcode Farkas / Gomory-Chvatal linear contradiction verifier (`farkas-cert`, strictly zero `zed-domains` and zero `zed-opt` dependency) alongside a machine-checked Lean 4 soundness proof (`lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS) in `3f48e2f36`, verified in the Wave 8a workspace seal (`798` suites / `2,368` passed / `0` failed / `0` ignored with hardware PMU).
+
+### R3-04 — 2026-12-01T21:06:00Z
+
+Completed full multicore parallel foundation (`34/71` macro goals, `161/312` tasks; `824` workspace suites / `2,468` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0` PASS) across three sealed slices: static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting and independent `verify_share_plan` (`share-ana`, `cd087ec1e`, `96.67% R / 100.00% F / 97.22% L`, 4/4 PMU); P0982R1-safe Chase–Lev work-stealing deque and `HeartbeatMode::{Timed, DeterministicTicks, Manual}` promotion scheduler (`heartbeat`, `3f3a3ce1b`, `98.89% R / 100.00% F / 98.87% L`, 5/5 PMU); and bit-identical canonical-tree parallel reduction & Blelloch scan runtime (`par-fold`, `97.85% R / 100.00% F / 98.76% L`, 6/6 PMU including `0 -> 0` `ExpectZero` allocations on canonical/compensated/exact `f64` and map reductions, strict left-most error/panic determinism across `1..=16` workers).

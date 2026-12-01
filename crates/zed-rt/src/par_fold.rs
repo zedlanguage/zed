@@ -1,0 +1,304 @@
+//! Bit-identical parallel tree reduction and prefix-scan runtime over
+//! [`HeartbeatScheduler`] (`design/03-03 §3.4`, `design/05-05 §2`).
+//!
+//! Guarantees:
+//! - **Exact canonical binary-decomposition tree** (`p = max 2^k < n`): outputs
+//!   are **bit-for-bit identical** across `1..=256` worker threads, `Timed` vs
+//!   `DeterministicTicks` vs `Manual` heartbeat modes, and sequential reducers
+//!   even for non-associative IEEE-754 `f64` operations (`-0.0`, `+0.0`,
+//!   signaling/payload NaNs canonicalized to `CANON_NAN_BITS`, `±Inf`,
+//!   subnormals, and catastrophic cancellation).
+//! - **Zero `unsafe`**, **zero process globals**, and **zero heap allocations**
+//!   on inline sequential canonical-tree reductions (fixed 65-slot stack bound
+//!   covering any slice length `< 2^64`).
+//! - **Strict left-most error and panic determinism** across all worker counts.
+
+#![forbid(unsafe_code)]
+
+use crate::heartbeat::{HeartbeatScheduler, WorkerCtx, canonical_tree_split};
+pub use crate::par_fold_f64::{
+    F64ReduceOp, NeumaierPair, f64_max_ieee, f64_min_ieee, par_fold_f64_canonical,
+    par_fold_f64_canonical_with_init, par_fold_f64_compensated, par_fold_f64_compensated_with_init,
+    par_fold_f64_exact, par_fold_f64_exact_acc,
+};
+pub use crate::par_fold_scan::{
+    ScanKind, par_scan_canonical, par_scan_canonical_with_total, try_par_scan_canonical,
+};
+pub use crate::par_fold_seq::{
+    par_fold_pam, par_fold_pam_cached, par_fold_pam_map, par_fold_seq, par_fold_seq_cached,
+    par_fold_seq_canonical, par_fold_seq_exact_cached, par_fold_seq_f64_canonical,
+    par_fold_seq_f64_compensated, par_fold_seq_f64_exact, par_fold_seq_map,
+    par_fold_seq_range_summary, try_par_fold_seq_canonical,
+};
+
+/// Upper bound on canonical binary-decomposition tree height for any 64-bit slice.
+///
+/// Any slice length `n <= usize::MAX < 2^64` has canonical tree height `<= 64`,
+/// so 65 stack slots suffice with zero heap allocations.
+pub(crate) const MAX_CANON_DEPTH: usize = 65;
+
+/// Reduces `slice` on Zed's exact canonical balanced binary-decomposition tree
+/// (`p = max 2^k < n`) over `sched`.
+///
+/// Returns `identity` when `slice` is empty. Outputs are bit-identical across
+/// any worker count and heartbeat schedule.
+pub fn par_fold_canonical_tree<T, C>(
+    sched: &HeartbeatScheduler,
+    slice: &[T],
+    identity: T,
+    combine: &C,
+) -> T
+where
+    T: Clone + Send + Sync,
+    C: Fn(T, T) -> T + Sync,
+{
+    sched.scope(|ctx| par_fold_map_ctx(ctx, slice, identity, &Clone::clone, combine))
+}
+
+/// Fused parallel map-reduce on Zed's canonical binary-decomposition tree with
+/// zero intermediate collection materialization.
+///
+/// Applies `map` to each element at its leaf and combines partial results at
+/// exact canonical split points `p = max 2^k < n`. Returns `identity` on empty
+/// input.
+pub fn par_fold_map<T, R, M, C>(
+    sched: &HeartbeatScheduler,
+    slice: &[T],
+    identity: R,
+    map: &M,
+    combine: &C,
+) -> R
+where
+    T: Sync,
+    R: Send,
+    M: Fn(&T) -> R + Sync,
+    C: Fn(R, R) -> R + Sync,
+{
+    sched.scope(|ctx| par_fold_map_ctx(ctx, slice, identity, map, combine))
+}
+
+/// Fallible canonical-tree reduction over `slice` with **strictly left-most
+/// error and panic determinism** across all worker counts and schedules.
+///
+/// Returns `Ok(identity)` when `slice` is empty.
+pub fn try_par_fold_canonical_tree<T, E, C>(
+    sched: &HeartbeatScheduler,
+    slice: &[T],
+    identity: T,
+    combine: &C,
+) -> Result<T, E>
+where
+    T: Clone + Send + Sync,
+    E: Send,
+    C: Fn(T, T) -> Result<T, E> + Sync,
+{
+    sched.scope(|ctx| try_par_fold_map_ctx(ctx, slice, identity, &|x: &T| Ok(x.clone()), combine))
+}
+
+/// Fallible fused parallel map-reduce on Zed's canonical tree with **strictly
+/// left-most error and panic determinism** across all worker counts and
+/// schedules.
+///
+/// Returns `Ok(identity)` when `slice` is empty.
+pub fn try_par_fold_map<T, R, E, M, C>(
+    sched: &HeartbeatScheduler,
+    slice: &[T],
+    identity: R,
+    map: &M,
+    combine: &C,
+) -> Result<R, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    M: Fn(&T) -> Result<R, E> + Sync,
+    C: Fn(R, R) -> Result<R, E> + Sync,
+{
+    sched.scope(|ctx| try_par_fold_map_ctx(ctx, slice, identity, map, combine))
+}
+
+/// Scoped fused parallel map-reduce executing inside an existing [`WorkerCtx`].
+///
+/// Uses a fixed 65-slot stack array on inline paths (**zero heap allocation**)
+/// and promotes siblings via [`WorkerCtx`] strictly when heartbeat pulses fire.
+pub fn par_fold_map_ctx<T, R, M, C>(
+    ctx: &WorkerCtx<'_>,
+    slice: &[T],
+    identity: R,
+    map: &M,
+    combine: &C,
+) -> R
+where
+    T: Sync,
+    R: Send,
+    M: Fn(&T) -> R + Sync,
+    C: Fn(R, R) -> R + Sync,
+{
+    if slice.is_empty() {
+        return identity;
+    }
+    par_fold_map_nonempty(ctx, slice, map, combine)
+}
+
+enum CanonFrame<'a, T, R> {
+    RightPending(&'a [T]),
+    LeftReady(R),
+}
+
+pub(crate) fn par_fold_map_nonempty<T, R, M, C>(
+    ctx: &WorkerCtx<'_>,
+    slice: &[T],
+    map: &M,
+    combine: &C,
+) -> R
+where
+    T: Sync,
+    R: Send,
+    M: Fn(&T) -> R + Sync,
+    C: Fn(R, R) -> R + Sync,
+{
+    let mut frames: [Option<CanonFrame<'_, T, R>>; MAX_CANON_DEPTH] =
+        [const { None }; MAX_CANON_DEPTH];
+    let mut sp = 0usize;
+    let mut cur_slice = slice;
+    loop {
+        let mut cur_val = loop {
+            if cur_slice.len() <= 1 {
+                break map(&cur_slice[0]);
+            }
+            let p = canonical_tree_split(cur_slice.len());
+            let (left, right) = cur_slice.split_at(p);
+            if ctx.should_promote() {
+                let (lo, ro) = ctx.join_forced_promote(
+                    |c| par_fold_map_nonempty(c, left, map, combine),
+                    |c| par_fold_map_nonempty(c, right, map, combine),
+                );
+                break combine(lo, ro);
+            }
+            ctx.pool().record_inline_join();
+            frames[sp] = Some(CanonFrame::RightPending(right));
+            sp += 1;
+            cur_slice = left;
+        };
+        loop {
+            if sp == 0 {
+                return cur_val;
+            }
+            sp -= 1;
+            if let Some(frame) = frames[sp].take() {
+                match frame {
+                    CanonFrame::LeftReady(left_val) => {
+                        cur_val = combine(left_val, cur_val);
+                    }
+                    CanonFrame::RightPending(right_slice) => {
+                        frames[sp] = Some(CanonFrame::LeftReady(cur_val));
+                        sp += 1;
+                        cur_slice = right_slice;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scoped fallible fused parallel map-reduce executing inside an existing
+/// [`WorkerCtx`] with strictly left-most error propagation.
+pub fn try_par_fold_map_ctx<T, R, E, M, C>(
+    ctx: &WorkerCtx<'_>,
+    slice: &[T],
+    identity: R,
+    map: &M,
+    combine: &C,
+) -> Result<R, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    M: Fn(&T) -> Result<R, E> + Sync,
+    C: Fn(R, R) -> Result<R, E> + Sync,
+{
+    if slice.is_empty() {
+        return Ok(identity);
+    }
+    try_par_fold_map_nonempty(ctx, slice, map, combine)
+}
+
+#[inline]
+pub(crate) fn combine_left_most_err<R, E, C>(
+    left: Result<R, E>,
+    right: Result<R, E>,
+    combine: &C,
+) -> Result<R, E>
+where
+    C: Fn(R, R) -> Result<R, E>,
+{
+    match (left, right) {
+        (Err(left_err), _) => Err(left_err),
+        (Ok(_), Err(right_err)) => Err(right_err),
+        (Ok(l), Ok(r)) => combine(l, r),
+    }
+}
+
+fn try_par_fold_map_nonempty<T, R, E, M, C>(
+    ctx: &WorkerCtx<'_>,
+    slice: &[T],
+    map: &M,
+    combine: &C,
+) -> Result<R, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    M: Fn(&T) -> Result<R, E> + Sync,
+    C: Fn(R, R) -> Result<R, E> + Sync,
+{
+    let mut frames: [Option<CanonFrame<'_, T, R>>; MAX_CANON_DEPTH] =
+        [const { None }; MAX_CANON_DEPTH];
+    let mut sp = 0usize;
+    let mut cur_slice = slice;
+    loop {
+        let mut cur_res: Result<R, E> = loop {
+            if cur_slice.len() <= 1 {
+                break map(&cur_slice[0]);
+            }
+            let p = canonical_tree_split(cur_slice.len());
+            let (left, right) = cur_slice.split_at(p);
+            if ctx.should_promote() {
+                let (lr, rr) = ctx.join_forced_promote(
+                    |c| try_par_fold_map_nonempty(c, left, map, combine),
+                    |c| try_par_fold_map_nonempty(c, right, map, combine),
+                );
+                break combine_left_most_err(lr, rr, combine);
+            }
+            ctx.pool().record_inline_join();
+            frames[sp] = Some(CanonFrame::RightPending(right));
+            sp += 1;
+            cur_slice = left;
+        };
+        loop {
+            if sp == 0 {
+                return cur_res;
+            }
+            sp -= 1;
+            if let Some(frame) = frames[sp].take() {
+                match frame {
+                    CanonFrame::LeftReady(left_val) => {
+                        cur_res = match cur_res {
+                            Ok(right_val) => combine(left_val, right_val),
+                            Err(right_err) => Err(right_err),
+                        };
+                    }
+                    CanonFrame::RightPending(right_slice) => {
+                        if let Ok(left_val) = cur_res {
+                            frames[sp] = Some(CanonFrame::LeftReady(left_val));
+                            sp += 1;
+                            cur_slice = right_slice;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -51,6 +51,10 @@ pub mod pam_ops;
 mod pam_scan;
 mod pam_split;
 mod pam_types;
+pub mod par_fold;
+mod par_fold_f64;
+mod par_fold_scan;
+mod par_fold_seq;
 pub mod pmap;
 mod pmap_balance;
 mod pmap_ops;
@@ -104,6 +108,17 @@ pub use pam::{
 pub use pam_monoid::{
     AsF64, AsI64, AugMonoid, CanonicalF64Sum, ExactF64Acc, ExactF64Sum, MinMax, PairMonoid,
     SizeOnly, SumI64,
+};
+pub use par_fold::{
+    F64ReduceOp, NeumaierPair, ScanKind, f64_max_ieee, f64_min_ieee, par_fold_canonical_tree,
+    par_fold_f64_canonical, par_fold_f64_canonical_with_init, par_fold_f64_compensated,
+    par_fold_f64_compensated_with_init, par_fold_f64_exact, par_fold_f64_exact_acc, par_fold_map,
+    par_fold_map_ctx, par_fold_pam, par_fold_pam_cached, par_fold_pam_map, par_fold_seq,
+    par_fold_seq_cached, par_fold_seq_canonical, par_fold_seq_exact_cached,
+    par_fold_seq_f64_canonical, par_fold_seq_f64_compensated, par_fold_seq_f64_exact,
+    par_fold_seq_map, par_fold_seq_range_summary, par_scan_canonical,
+    par_scan_canonical_with_total, try_par_fold_canonical_tree, try_par_fold_map,
+    try_par_fold_map_ctx, try_par_fold_seq_canonical, try_par_scan_canonical,
 };
 pub use ports::{
     ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
