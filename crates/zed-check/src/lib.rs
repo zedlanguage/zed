@@ -45,6 +45,7 @@ mod narrow_arith;
 mod narrow_float;
 pub mod ops;
 mod ops_num;
+pub mod order;
 pub mod record;
 mod record_ctor;
 mod record_expr;
@@ -88,6 +89,14 @@ pub use group::{
 };
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_decl::check_unit;
+pub use order::{
+    ChunkByCertificate, ChunkByGrouping, E_UNPROVED_KEY_ORDER, Monotonicity, OrderDir, OrderKeyId,
+    OrderRelation, RangeSliceKind, RangeSlicePlan, SeqOrderFact, SeqOrderPlan, SliceByKeyCheck,
+    SliceByKeyDiagCtx, SortPruningDecision, SortPruningPlan, SortRequest, canonicalize_key_expr,
+    check_slice_by_key_requirement, classify_key_expr_monotonicity,
+    classify_piecewise_monotonicity, classify_witness_monotonicity, discharge_sort_pruning,
+    propagate_monotone_order, synthesize_chunk_by_cert,
+};
 pub use record::{
     StructFieldInfo, StructInfo, check_struct_defaults, lower_all_structs, register_struct_decl,
     resolve_named_receiver_ty,

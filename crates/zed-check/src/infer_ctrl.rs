@@ -461,6 +461,9 @@ pub(crate) fn bind_targets_to_type(
         {
             env.set_def_type(def_id, ty);
             env.bind_scope_sym(sym, def_id);
+            if let Some(ve) = val_expr {
+                env.orders.bind_def_from_expr(def_id, ve);
+            }
         }
         return;
     }

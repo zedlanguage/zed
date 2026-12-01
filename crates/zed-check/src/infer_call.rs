@@ -458,7 +458,7 @@ fn after_method_recv(
     let (id, method, recv_span, span) = call;
     let expected_params = expected_call_param_types(env, inputs.resolved, id, None, args.len())
         .or_else(|| {
-            crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
+            crate::order::expected_builtin_method_param_types(env, inputs, method, recv_ty, args)
         });
     let mut arg_meta = Vec::with_capacity(args.len() + 1);
     arg_meta.push((None, recv_span));

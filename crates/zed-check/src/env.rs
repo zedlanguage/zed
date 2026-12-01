@@ -15,6 +15,7 @@ use crate::atom_bubble::AtomBubblePolicy;
 use crate::coll_ops::CollectionOp;
 use crate::match_sound::PatGuardPlan;
 pub use crate::ops_num::type_to_scalar_domain;
+use crate::order::OrderTable;
 use crate::record::StructInfo;
 use crate::remap::{RemapPlan, RemapTable};
 use crate::repairs::DivZeroOrigin;
@@ -79,9 +80,8 @@ pub struct TypedUnit {
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Resolved built-in collection operations keyed by expression id.
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
-    /// Checked remap, grouping, and filter plans keyed by expression id.
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
-    /// Source spans of built-in collection types/constructors/methods accepted by `zed-check`.
+    pub(crate) orders: OrderTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
@@ -189,9 +189,8 @@ pub struct TypeEnv {
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     /// Resolved built-in collection operations keyed by expression id.
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
-    /// Checked remap plans, `@injective`/`unique` annotations, and pre-interned remap atoms.
     pub(crate) remaps: RemapTable,
-    /// Source spans of built-in collection types/constructors/methods accepted by `zed-check`.
+    pub(crate) orders: OrderTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
@@ -269,6 +268,7 @@ impl TypeEnv {
             pat_guard_plans: FastHashMap::default(),
             coll_ops: FastHashMap::default(),
             remaps,
+            orders: OrderTable::new(),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -489,6 +489,7 @@ impl TypeEnv {
             pat_guard_plans: self.pat_guard_plans,
             coll_ops: self.coll_ops,
             remaps: self.remaps.plans,
+            orders: self.orders,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags: bag,
         }

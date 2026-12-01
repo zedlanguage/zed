@@ -339,6 +339,7 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
         }
     }
 
+    crate::order::record_callable_return_order(env, inputs, def_id, decl.body);
     check_callable_contracts(env, inputs, &decl, fn_ctx, body_ty, declared_ret.is_some());
     env.rollback_branch_narrowings(fn_mark);
     for tc in decl.tests {
@@ -421,6 +422,7 @@ fn check_top_bind(
         && let Some(def_id) = inputs.resolved.decl_def(decl_id)
     {
         env.set_def_type(def_id, val_ty);
+        env.orders.bind_def_from_expr(def_id, value);
     }
 }
 

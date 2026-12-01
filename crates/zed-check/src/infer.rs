@@ -87,6 +87,7 @@ fn step_engine(
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
 ) {
+    let post_id = step.order_expr_id();
     match step {
         Step::EnterExpr { id, mode } => {
             let fn_ctx = callables
@@ -135,6 +136,11 @@ fn step_engine(
             step_lambda_and_calls(env, inputs, callables, step, work, vals)
         }
         other => step_else_and_match(env, inputs, other, work, vals),
+    }
+    if let Some(eid) = post_id
+        && let Some(ty) = env.expr_types.get(eid.0).copied()
+    {
+        crate::order::propagate_expr_order(env, inputs, eid, ty);
     }
 }
 

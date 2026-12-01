@@ -93,27 +93,7 @@ pub(crate) fn resolve_call_with_source(
     }
 
     if site.callee_expr.is_none()
-        && let Some(ty) = crate::remap::try_check_remap_method(
-            env,
-            inputs,
-            site.call_id,
-            site.callee_name,
-            args,
-            site.span,
-        )
-    {
-        return ty;
-    }
-
-    if site.callee_expr.is_none()
-        && let Some(ty) = crate::coll_methods::try_check_coll_method(
-            env,
-            inputs.interner,
-            site.call_id,
-            site.callee_name,
-            args,
-            site.span,
-        )
+        && let Some(ty) = try_check_builtin_method(env, inputs, site, args)
     {
         return ty;
     }
@@ -141,6 +121,42 @@ pub(crate) fn resolve_call_with_source(
         ),
     );
     env.arena.never
+}
+
+fn try_check_builtin_method(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    if let Some(ty) = crate::remap::try_check_remap_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
+    if let Some(ty) = crate::order::try_check_order_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
+    crate::coll_methods::try_check_coll_method(
+        env,
+        inputs.interner,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    )
 }
 
 fn try_check_builtin_callee(

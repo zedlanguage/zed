@@ -1,0 +1,347 @@
+//! Exhaustive iterative AST traversal helpers for static sequence order
+//! soundness: lambda control-flow rejection, callable early-return collection,
+//! callback-atom scanning, and closed order-key export validation (`R3-02b2`).
+
+use std::cmp::Ordering;
+
+use zed_num::Int;
+use zed_resolve::{DefId, DefKind, ResolvedUnit};
+use zed_syntax::ast::{AstArena, Expr, ExprId, Stmt};
+use zed_types::extract_atoms;
+
+use crate::env::TypeEnv;
+use crate::infer::CheckInputs;
+use crate::lit::parse_int_lexeme;
+use crate::order::lattice::{OrderDir, OrderKeyId, OrderRelation, SeqOrderFact};
+
+/// Pushes every direct child expression of `expr` within the same callable
+/// return scope onto `stack` (100% exhaustive on [`Expr`], skipping nested
+/// [`Expr::Lambda`] bodies because `return` inside a lambda targets the lambda).
+pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
+    match expr {
+        Expr::Int(_)
+        | Expr::Rat(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Name(_)
+        | Expr::This
+        | Expr::Atom(_)
+        | Expr::OpFunc(_)
+        | Expr::Error
+        | Expr::Lambda { .. }
+        | Expr::Block { .. } => {}
+        Expr::Unary { operand, .. }
+        | Expr::Is { expr: operand, .. }
+        | Expr::Field {
+            receiver: operand, ..
+        }
+        | Expr::SafeField {
+            receiver: operand, ..
+        }
+        | Expr::ReadFacet {
+            receiver: operand, ..
+        } => stack.push(*operand),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::InfixCall { lhs, rhs, .. }
+        | Expr::Index {
+            receiver: lhs,
+            index: rhs,
+        } => stack.extend([*lhs, *rhs]),
+        Expr::Range { start, end, .. } => {
+            stack.push(*start);
+            stack.extend(end.iter().copied());
+        }
+        Expr::Tuple(elems) | Expr::Array(elems) => stack.extend(elems.iter().copied()),
+        Expr::Call { callee, args } => {
+            stack.push(*callee);
+            stack.extend(args.iter().filter_map(|a| a.value));
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            stack.push(*receiver);
+            stack.extend(args.iter().filter_map(|a| a.value));
+        }
+        Expr::Record(fields) => stack.extend(fields.iter().filter_map(|f| f.value)),
+        Expr::With { base, updates } => {
+            stack.push(*base);
+            stack.extend(updates.iter().map(|u| u.value));
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            stack.extend([*cond, *then_branch]);
+            stack.extend(else_branch.iter().copied());
+        }
+        Expr::Else { expr: base, arms } => {
+            stack.push(*base);
+            stack.extend(arms.iter().map(|a| a.body));
+        }
+        Expr::Match { scrutinee, arms } => {
+            stack.push(*scrutinee);
+            for arm in arms {
+                stack.extend(arm.guard.iter().copied());
+                stack.push(arm.body);
+            }
+        }
+        Expr::For { gens, guard, body } => {
+            stack.extend(gens.iter().map(|g| g.iter));
+            stack.extend(guard.iter().copied());
+            stack.push(*body);
+        }
+    }
+}
+
+/// Returns `true` iff `root` contains any block statement (`Stmt::Return`,
+/// `Stmt::Push`, `Stmt::Decl`, discarded `Stmt::Expr`, or `Stmt::Error`) that
+/// `witness::extract_key_expr` would ignore or drop.
+pub(crate) fn contains_control_or_discarded_stmt(ast: &AstArena, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        if let Expr::Block { stmts, tail } = expr {
+            for &sid in stmts {
+                match ast.stmt(sid) {
+                    Some(Stmt::Bind { value, .. }) => stack.push(*value),
+                    Some(
+                        Stmt::Return(_)
+                        | Stmt::Push { .. }
+                        | Stmt::Decl(_)
+                        | Stmt::Expr(_)
+                        | Stmt::Error,
+                    )
+                    | None => return true,
+                }
+            }
+            stack.extend(tail.iter().copied());
+        } else {
+            push_expr_children(expr, &mut stack);
+        }
+    }
+    false
+}
+
+/// Iteratively walks every reachable expression in callable `body` (excluding
+/// nested lambdas and local declarations) to collect all single-value `return`
+/// expressions plus whether any non-single-value `return` was encountered.
+pub(crate) fn collect_callable_returns(ast: &AstArena, body: ExprId) -> (Vec<ExprId>, bool) {
+    let mut returns = Vec::new();
+    let mut has_non_single = false;
+    let mut stack = vec![body];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        if let Expr::Block { stmts, tail } = expr {
+            stack.extend(tail.iter().copied());
+            for &sid in stmts {
+                match ast.stmt(sid) {
+                    Some(Stmt::Return(exprs)) => {
+                        if exprs.len() == 1 {
+                            returns.push(exprs[0]);
+                        } else {
+                            has_non_single = true;
+                        }
+                        stack.extend(exprs.iter().copied());
+                    }
+                    Some(
+                        Stmt::Bind { value: e, .. } | Stmt::Expr(e) | Stmt::Push { value: e, .. },
+                    ) => stack.push(*e),
+                    Some(Stmt::Decl(_) | Stmt::Error) | None => {}
+                }
+            }
+        } else {
+            push_expr_children(expr, &mut stack);
+        }
+    }
+    (returns, has_non_single)
+}
+
+/// Returns `true` iff `key_expr` is a lambda whose body contains any
+/// sub-expression whose checked type carries a failure/result atom (e.g.
+/// `x -> { _ = 1 div x; x }`).
+pub(crate) fn callback_body_has_atoms(env: &mut TypeEnv, ast: &AstArena, key_expr: ExprId) -> bool {
+    let Some(Expr::Lambda { body, .. }) = ast.expr(key_expr) else {
+        return false;
+    };
+    let mut stack = vec![*body];
+    while let Some(eid) = stack.pop() {
+        if let Some(ty) = env.expr_types.get(eid.0).copied()
+            && extract_atoms(&mut env.arena, ty) != env.arena.never
+        {
+            return true;
+        }
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        if let Expr::Block { stmts, tail } = expr {
+            stack.extend(tail.iter().copied());
+            for &sid in stmts {
+                match ast.stmt(sid) {
+                    Some(
+                        Stmt::Bind { value: e, .. } | Stmt::Expr(e) | Stmt::Push { value: e, .. },
+                    ) => stack.push(*e),
+                    Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
+                    Some(Stmt::Decl(_) | Stmt::Error) | None => {}
+                }
+            }
+        } else {
+            push_expr_children(expr, &mut stack);
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `fact` may be soundly exported as a callable return order
+/// summary across arbitrary call sites (i.e., contains no opaque `lambda:`/`expr:`
+/// key and no `fn:*#<def>` referencing a callee parameter or non-top-level local).
+pub(crate) fn is_exportable_order_fact(resolved: &ResolvedUnit, fact: &SeqOrderFact) -> bool {
+    match fact {
+        SeqOrderFact::Trivial => true,
+        SeqOrderFact::Unknown => false,
+        SeqOrderFact::Ordered(rel) => is_closed_canonical_key(resolved, &rel.key_id.canonical),
+    }
+}
+
+fn is_closed_canonical_key(resolved: &ResolvedUnit, root: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(key) = stack.pop() {
+        if key.starts_with("lambda:") || key.starts_with("expr:") {
+            return false;
+        }
+        if let Some(rest) = key.strip_prefix("fn:") {
+            if !is_closed_fn_key(resolved, rest) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(inner) = key.strip_prefix("chunk(").and_then(|s| s.strip_suffix(')')) {
+            stack.push(inner);
+            continue;
+        }
+        if let Some(inner) = key
+            .strip_prefix("tuple:(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            push_top_level_tuple_parts(inner, &mut stack);
+        }
+    }
+    true
+}
+
+fn is_closed_fn_key(resolved: &ResolvedUnit, rest: &str) -> bool {
+    rest.rsplit_once('#')
+        .and_then(|(_, s)| s.parse::<u32>().ok())
+        .and_then(|raw| resolved.defs.get(DefId(raw)))
+        .is_some_and(|info| {
+            matches!(info.kind, DefKind::Prelude { is_func: true })
+                || (info.is_top
+                    && matches!(
+                        info.kind,
+                        DefKind::Func | DefKind::Method { .. } | DefKind::Import { .. }
+                    ))
+        })
+}
+
+fn push_top_level_tuple_parts<'a>(inner: &'a str, stack: &mut Vec<&'a str>) {
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                stack.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        stack.push(&inner[start..]);
+    }
+}
+
+/// Classifies the static order of a constant integer array literal (`[1, 2, 3]`,
+/// `[10, 5, 1]`, or trivial `len <= 1`).
+pub(crate) fn propagate_array_lit_order(
+    inputs: &CheckInputs<'_>,
+    elems: &[ExprId],
+) -> SeqOrderFact {
+    if elems.len() <= 1 {
+        return SeqOrderFact::Trivial;
+    }
+    let mut vals = Vec::with_capacity(elems.len());
+    for &eid in elems {
+        let Some(n) = extract_const_int(inputs, eid) else {
+            return SeqOrderFact::Unknown;
+        };
+        vals.push(n);
+    }
+    classify_int_slice_order(&vals)
+}
+
+fn extract_const_int(inputs: &CheckInputs<'_>, eid: ExprId) -> Option<Int> {
+    match inputs.ast.expr(eid)? {
+        Expr::Int(sym) => inputs
+            .interner
+            .resolve(*sym)
+            .and_then(|s| parse_int_lexeme(s, false)),
+        Expr::Unary {
+            op: zed_syntax::ast::UnaryOp::Neg,
+            operand,
+        } => {
+            let Expr::Int(sym) = inputs.ast.expr(*operand)? else {
+                return None;
+            };
+            inputs
+                .interner
+                .resolve(*sym)
+                .and_then(|s| parse_int_lexeme(s, true))
+        }
+        _ => None,
+    }
+}
+
+fn classify_int_slice_order(vals: &[Int]) -> SeqOrderFact {
+    let mut asc_ok = true;
+    let mut strict_asc = true;
+    let mut desc_ok = true;
+    let mut strict_desc = true;
+    for win in vals.windows(2) {
+        match win[0].cmp(&win[1]) {
+            Ordering::Less => {
+                desc_ok = false;
+                strict_desc = false;
+            }
+            Ordering::Greater => {
+                asc_ok = false;
+                strict_asc = false;
+            }
+            Ordering::Equal => {
+                strict_asc = false;
+                strict_desc = false;
+            }
+        }
+    }
+    if asc_ok {
+        SeqOrderFact::Ordered(OrderRelation::new(
+            OrderKeyId::identity(),
+            OrderDir::Asc,
+            strict_asc,
+            true,
+        ))
+    } else if desc_ok {
+        SeqOrderFact::Ordered(OrderRelation::new(
+            OrderKeyId::identity(),
+            OrderDir::Desc,
+            strict_desc,
+            true,
+        ))
+    } else {
+        SeqOrderFact::Unknown
+    }
+}

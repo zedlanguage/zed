@@ -267,6 +267,12 @@ fn try_field_coll_or_ufcs(
         return Some(ret_ty);
     }
     if !has_user_ufcs
+        && let Some(ret_ty) =
+            crate::order::try_check_order_field(env, inputs, id, field, recv_ty, span)
+    {
+        return Some(ret_ty);
+    }
+    if !has_user_ufcs
         && let Some(ret_ty) = crate::coll_methods::try_check_coll_field(
             env,
             inputs.interner,

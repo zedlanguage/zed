@@ -36,7 +36,7 @@ pub use domain::type_to_key_domain;
 
 use diag::{build_collision_diag_for_key, build_refusal_diag_for_key};
 use domain::{build_coord_domains, collision_key_inhabits_params};
-use extract::extract_key_expr;
+pub(crate) use extract::extract_key_expr;
 
 /// Declared `@injective` metadata for a callable definition (Catalog Entry 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

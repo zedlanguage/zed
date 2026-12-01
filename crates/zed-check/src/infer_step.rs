@@ -299,3 +299,22 @@ pub(crate) enum Step {
     },
     PopDiscard,
 }
+
+impl Step {
+    /// Returns the expression handle whose typing finishes on this worklist step
+    /// (for automatic `SeqOrderFact` propagation in `check_expr_iter`).
+    pub(crate) fn order_expr_id(&self) -> Option<ExprId> {
+        match self {
+            Self::EnterExpr { id, .. }
+            | Self::FinishRange { id, .. }
+            | Self::FinishArray { id, .. }
+            | Self::FinishBlock { id, .. }
+            | Self::AfterIfElse { id, .. }
+            | Self::FinishField { id, .. }
+            | Self::FinishCall { id, .. }
+            | Self::NextElseArm { id, .. } => Some(*id),
+            Self::NextMatchArm(st) => Some(st.id),
+            _ => None,
+        }
+    }
+}
