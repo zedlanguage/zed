@@ -1,8 +1,8 @@
 //! Pattern-match `Gamma` decision-chain analysis and RC-preserving switch
 //! planning over [`ZirModule`] and [`ModuleRcPlan`] (`R2-02` `switch-gen`).
 
-use zed_ds::{DenseMap, Id};
-use zed_hash::FastHashMap;
+use zed_ds::Id;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{
     ConstVal, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, RegionRcPlan,
@@ -11,6 +11,7 @@ use zed_zir::{
 
 use crate::abi_map::SsaVal;
 use crate::proof_opts::ModuleOptPlan;
+use crate::ssa_lower::FuncValMap;
 
 const MAX_ACCUM_RC_OPS: usize = 16;
 
@@ -20,7 +21,7 @@ pub(crate) struct SwitchAnalysisCtx<'a> {
     pub rc: &'a ModuleRcPlan,
     pub opt: &'a ModuleOptPlan,
     pub val_uses: &'a [u32],
-    pub val_map: &'a DenseMap<ValueId, SsaVal>,
+    pub val_map: &'a FuncValMap,
 }
 
 fn def_node_of(val: &ValueDef) -> Option<NodeId> {
@@ -63,7 +64,7 @@ struct PredMatch {
     scrut: ScrutineeSource,
     kind: SwitchKind,
     keys: Vec<i64>,
-    pred_nodes: Vec<NodeId>,
+    pred_nodes: FastHashSet<NodeId>,
 }
 
 struct PeeledElse {
@@ -72,6 +73,15 @@ struct PeeledElse {
     next_else: RegionId,
     pre_rc: Vec<RcOp>,
     suf_rc: Vec<RcOp>,
+}
+
+fn region_has_restitute(rc: &ModuleRcPlan, rid: RegionId) -> bool {
+    !rc.region_refills(rid).is_empty()
+        || rc.region(rid).is_some_and(|r| {
+            r.entry_ops
+                .iter()
+                .any(|op| matches!(op, RcOp::Restitute { .. }))
+        })
 }
 
 /// Attempts to recognize a right-nested 2-way `Gamma` decision chain testing
@@ -85,15 +95,7 @@ pub(crate) fn collect_switch_chain(
     out_len: usize,
 ) -> Option<SwitchPlan> {
     let root_rid = ctx.zir.values.get(sel0).map_or(else0, |v| v.region);
-    let has_restitute = |rid: RegionId| {
-        !ctx.rc.region_refills(rid).is_empty()
-            || ctx.rc.region(rid).is_some_and(|r| {
-                r.entry_ops
-                    .iter()
-                    .any(|op| matches!(op, RcOp::Restitute { .. }))
-            })
-    };
-    if has_restitute(else0) || has_restitute(then0) {
+    if region_has_restitute(ctx.rc, else0) || region_has_restitute(ctx.rc, then0) {
         return None;
     }
     let first = analyze_switch_pred(ctx, root_rid, sel0, true)?;
@@ -166,6 +168,8 @@ fn try_peel_else_region(
         && !gopt.is_dead
         && gopt.static_gamma_branch.is_none()
         && brs.len() == 2
+        && !region_has_restitute(ctx.rc, brs[0])
+        && !region_has_restitute(ctx.rc, brs[1])
         && g_in.len() == 1
         && g_out == reg.results.as_slice()
         && ctx.rc.moved_outer_values(gamma_nid).is_empty()
@@ -266,11 +270,16 @@ fn analyze_switch_pred(
 ) -> Option<PredMatch> {
     let zir = ctx.zir;
     let mut work = vec![root_pred];
-    let mut pred_nodes: Vec<NodeId> = Vec::new();
+    let mut visited_vals: FastHashSet<ValueId> = FastHashSet::default();
+    let mut pred_nodes: FastHashSet<NodeId> = FastHashSet::default();
+    let mut seen_keys: FastHashSet<i64> = FastHashSet::default();
     let mut keys: Vec<i64> = Vec::new();
     let mut expected: Option<(ScrutineeSource, SwitchKind)> = None;
 
     while let Some(v) = work.pop() {
+        if !visited_vals.insert(v) {
+            continue;
+        }
         let nid = zir
             .values
             .get(v)
@@ -281,7 +290,7 @@ fn analyze_switch_pred(
         if let NodeKind::Prim(PrimOp::Or) = kind
             && inputs.len() == 2
         {
-            push_unique(&mut pred_nodes, nid);
+            pred_nodes.insert(nid);
             work.push(inputs[1]);
             work.push(inputs[0]);
             continue;
@@ -293,10 +302,10 @@ fn analyze_switch_pred(
             None => expected = Some((scrut, sk)),
             _ => {}
         }
-        keys.push(key);
-        for ln in leaf_nodes {
-            push_unique(&mut pred_nodes, ln);
+        if seen_keys.insert(key) {
+            keys.push(key);
         }
+        pred_nodes.extend(leaf_nodes);
     }
 
     expected.map(|(scrut, kind)| PredMatch {
@@ -477,11 +486,5 @@ fn scrut_compatible_for_switch(
         ScrutineeSource::RecordField(base, _) | ScrutineeSource::TupleElem(base, _) => {
             ctx.val_map.get(base).is_some()
         }
-    }
-}
-
-fn push_unique(vec: &mut Vec<NodeId>, nid: NodeId) {
-    if !vec.contains(&nid) {
-        vec.push(nid);
     }
 }

@@ -5,7 +5,7 @@
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, SourceLoc, Type, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
-use zed_ds::{DenseMap, Id};
+use zed_ds::Id;
 use zed_zir::{NodeId, NodeKind, RcOp, RegionId, ValueId};
 
 use crate::CodegenError;
@@ -15,7 +15,7 @@ use crate::ssa_ctrl::{emit_else_handle_outcome, emit_gamma_outcome};
 use crate::ssa_entry::{
     FuncMeta, emit_rc_ops, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
 };
-use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
+use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
 use crate::tail_call::{
     FuncTailPlan, analyze_func_tail_calls, region_has_non_tail_calls, value_needs_rc,
 };
@@ -110,7 +110,7 @@ pub(crate) fn enter_tail_loop_header(
     builder: &mut FunctionBuilder<'_>,
     opt: &ModuleOptPlan,
     param_vids: &[ValueId],
-    val_map: &mut DenseMap<ValueId, SsaVal>,
+    val_map: &mut FuncValMap,
     tail_plan: FuncTailPlan,
 ) -> Result<Option<TailLoopState>, CodegenError> {
     if tail_plan.is_empty() {
@@ -226,7 +226,7 @@ pub(crate) fn lower_tail_node<M: Module>(
     } else {
         emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
         if let NodeKind::Gamma { branches } = kind {
-            emit_gamma_outcome(fl, branches, &inputs, &outputs, opt, true)?
+            emit_gamma_outcome(fl, Some(nid), branches, &inputs, &outputs, opt, true)?
         } else if let NodeKind::ElseHandle {
             body,
             arms,
@@ -406,9 +406,12 @@ pub(crate) fn define_top_function<M: Module>(
     let tail_plan = analyze_func_tail_calls(mctx.zir, mctx.rc, mctx.opt, meta.zir_id, meta.body);
     let tail_count = tail_plan.tail_call_count();
     mctx.tail_calls_lowered += tail_count;
-    let needs_stack_guard = region_has_non_tail_calls(mctx.zir, mctx.opt, meta.body, &tail_plan)
-        && result_reprs.len() == 1
-        && result_reprs[0] == ValRepr::BoxedWord;
+    let needs_stack_guard = region_has_non_tail_calls(mctx.zir, mctx.opt, meta.body, &tail_plan);
+    if needs_stack_guard && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord) {
+        return Err(CodegenError::Backend(
+            "stack-guarded function must return a single boxed word".to_owned(),
+        ));
+    }
     let target_cfg = mctx.clif.target_config();
     let init_loc = if mctx.record_debug {
         mctx.alloc_srcloc(meta.span)
@@ -426,7 +429,7 @@ pub(crate) fn define_top_function<M: Module>(
         builder.seal_block(entry);
         let raw_params = builder.block_params(entry).to_vec();
         let ctx_val = raw_params[0];
-        let mut val_map: DenseMap<ValueId, SsaVal> = DenseMap::with_capacity(mctx.zir.values.len());
+        let mut val_map = mctx.take_val_map();
         let mut pos = 1usize;
         for &pvid in &param_vids {
             val_map.insert(

@@ -2,15 +2,16 @@
 //! call (`ApplyTarget::Direct`), and port-call SSA CFG lowering (`R1-08a`).
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
+use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_zir::{FuncId, IdSpan, NodeId, RegionId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
-pub use crate::ssa_entry::emit_port_call;
+use crate::ssa_ctrl_branch::{emit_theta_cond_branch, find_gamma_node, lower_gamma_selector};
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
+pub use crate::ssa_ports::emit_port_call;
 use crate::ssa_restitute::{
     compute_call_restitute_mask, emit_else_unhandled_drops, emit_extra_callee_tag_drops,
 };
@@ -47,11 +48,14 @@ pub fn emit_gamma<M: Module>(
     outputs: &[ValueId],
     opt: NodeOptInfo,
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    emit_gamma_outcome(fl, branches, inputs, outputs, opt, false).map(RegionOutcome::into_values)
+    let gamma_nid = find_gamma_node(fl, outputs);
+    emit_gamma_outcome(fl, gamma_nid, branches, inputs, outputs, opt, false)
+        .map(RegionOutcome::into_values)
 }
 
 pub(crate) fn emit_gamma_outcome<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    gamma_nid: Option<NodeId>,
     branches: IdSpan,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -87,8 +91,17 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
         return Ok(res);
     }
 
-    let sel_i64 = selector_as_i64(fl, sel_vid);
     let mut merge_blk: Option<Block> = None;
+    let Some(sel_i64) = lower_gamma_selector(
+        fl,
+        gamma_nid,
+        sel_vid,
+        &fwd_vals,
+        &out_reprs,
+        &mut merge_blk,
+    ) else {
+        return finish_lazy_merge(&mut fl.builder, merge_blk, &out_reprs);
+    };
 
     let br_blocks: Vec<Block> = br_ids.iter().map(|_| fl.builder.create_block()).collect();
     if br_blocks.len() == 2 {
@@ -117,14 +130,6 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
     }
 
     finish_lazy_merge(&mut fl.builder, merge_blk, &out_reprs)
-}
-
-fn selector_as_i64<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, sel_vid: ValueId) -> Value {
-    match fl.val(sel_vid) {
-        SsaVal::Bool(b) => fl.builder.ins().uextend(types::I64, b),
-        SsaVal::I64(v) | SsaVal::Atom(v) | SsaVal::Word(_, v) => v,
-        SsaVal::Unit | SsaVal::F64(_) => fl.builder.ins().iconst(types::I64, 0),
-    }
 }
 
 /// Lowers structured tail-controlled loop `NodeKind::Theta` using SSA loop-header
@@ -158,33 +163,18 @@ pub fn emit_theta<M: Module>(
     let body_res = lower_region(fl, body)?;
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
-    let cond_i8 = match cond_val {
-        SsaVal::Bool(b) => b,
-        other => {
-            let (_, wp) = box_to_word(&mut fl.builder, other);
-            let zero = fl.builder.ins().iconst(types::I64, 0);
-            fl.builder.ins().icmp(IntCC::NotEqual, wp, zero)
-        }
-    };
 
     let exit_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
-
-    let mut back_raw = Vec::new();
-    for (idx, &r) in param_reprs.iter().enumerate() {
-        let v = next_carried.get(idx).copied().unwrap_or(SsaVal::Unit);
-        convert_repr(&mut fl.builder, v, r).push_values(&mut back_raw);
-    }
-    let mut exit_raw = Vec::new();
-    for (idx, &r) in out_reprs.iter().enumerate() {
-        let v = next_carried.get(idx).copied().unwrap_or(SsaVal::Unit);
-        convert_repr(&mut fl.builder, v, r).push_values(&mut exit_raw);
-    }
-    let back_args: Vec<BlockArg> = back_raw.into_iter().map(BlockArg::Value).collect();
-    let exit_args: Vec<BlockArg> = exit_raw.into_iter().map(BlockArg::Value).collect();
-    fl.builder
-        .ins()
-        .brif(cond_i8, header_blk, &back_args, exit_blk, &exit_args);
+    emit_theta_cond_branch(
+        fl,
+        cond_val,
+        next_carried,
+        &param_reprs,
+        &out_reprs,
+        header_blk,
+        exit_blk,
+    );
     fl.builder.seal_block(header_blk);
 
     fl.builder.switch_to_block(exit_blk);
@@ -217,6 +207,17 @@ pub fn emit_else_handle<M: Module>(
     .map(RegionOutcome::into_values)
 }
 
+const fn is_non_atom_unboxed(repr: ValRepr) -> bool {
+    matches!(
+        repr,
+        ValRepr::UnboxedUnit
+            | ValRepr::UnboxedBool
+            | ValRepr::UnboxedI64
+            | ValRepr::UnboxedF32
+            | ValRepr::UnboxedF64
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "ElseHandle outcome lowering threads enclosing region, body, arms, default, inputs, outputs, and tail flag"
@@ -238,10 +239,7 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
     let body_res = lower_region(fl, body)?;
     let first_val = body_res.first().copied().unwrap_or(SsaVal::Unit);
 
-    if matches!(
-        first_val.repr(),
-        ValRepr::UnboxedUnit | ValRepr::UnboxedBool | ValRepr::UnboxedI64 | ValRepr::UnboxedF64
-    ) {
+    if is_non_atom_unboxed(first_val.repr()) {
         return Ok(RegionOutcome::Value(
             body_res
                 .into_iter()

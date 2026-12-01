@@ -4,8 +4,8 @@
 use zed_num::Int;
 use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
 
-use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_RAT_TAG};
-use crate::rt_arith::int_to_word;
+use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
+use crate::rt_arith::int_to_word_with_atom;
 use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
 
 pub(crate) fn or_alloc_failed(res: Result<Word, RtError>) -> Word {
@@ -63,6 +63,16 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     stderr_port: u32::MAX,
     not_found: builtin_atom::NOT_FOUND,
     empty: 16,
+    invalid_utf8: builtin_atom::INVALID_UTF8,
+    timeout: builtin_atom::TIMEOUT,
+    permission_denied: builtin_atom::PERMISSION_DENIED,
+    io_error: builtin_atom::IO_ERROR,
+    replay_mismatch: builtin_atom::REPLAY_MISMATCH,
+    invalid_limit: builtin_atom::INVALID_LIMIT,
+    stdout_port: u32::MAX,
+    stdin_port: u32::MAX,
+    stdio_port: u32::MAX,
+    clock_port: u32::MAX,
 };
 
 #[expect(
@@ -91,6 +101,7 @@ pub fn user_atom_id_of(ctx: &RtContext, word: Word) -> Option<u32> {
     if let Ok((id, _)) = ctx.heap.atom_payload_parts(word)
         && id != INTERNAL_RAT_TAG
         && id != INTERNAL_BYTES_TAG
+        && id != INTERNAL_MULTI_PAYLOAD_TAG
     {
         return Some(id);
     }
@@ -435,7 +446,7 @@ pub(crate) unsafe extern "C" fn zed_jit_len(
         return Word::atom(at.type_mismatch);
     };
     match word_len_u128(c, hdr.tag, hdr.len, word) {
-        Some(n) => int_to_word(c, &Int::from(n)),
+        Some(n) => int_to_word_with_atom(c, &Int::from(n), at.alloc_failed),
         None => Word::atom(at.type_mismatch),
     }
 }

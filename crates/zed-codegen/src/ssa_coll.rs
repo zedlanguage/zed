@@ -210,7 +210,7 @@ pub(crate) fn emit_is_any_atom<M: Module>(
 ) -> SsaVal {
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let raw_bool = match val {
-        SsaVal::Unit | SsaVal::Bool(_) | SsaVal::I64(_) | SsaVal::F64(_) => {
+        SsaVal::Unit | SsaVal::Bool(_) | SsaVal::I64(_) | SsaVal::F32(_) | SsaVal::F64(_) => {
             fl.builder.ins().iconst(types::I8, 0)
         }
         SsaVal::Atom(_) => fl.builder.ins().iconst(types::I8, 1),

@@ -97,19 +97,31 @@ fn stripped_lld_binary_under_1mb_and_unstripped_has_zero_compiler_symbols_and_va
     assert!(obj.debug_summary.line_rows >= 3, "{:?}", obj.debug_summary);
     assert_eq!(obj.debug_summary.files, 1);
 
-    // 1. Verify DWARF5 directly on relocatable `.o` across BOTH `helper` (line 2) AND `main` (lines 4-6)
+    // 1. Verify DWARF5 directly on relocatable `.o` across BOTH `helper` (line 2) AND `main` (lines 4-6),
+    //    including distinct non-zero relocated PCs and zero `.text*` perturbation vs `emit_dwarf: false`.
+    let mut no_dbg_cfg = cfg.clone();
+    no_dbg_cfg.emit_dwarf = false;
+    let obj_no_dbg = emit_module_object(
+        &elab.module,
+        &elab.rc_plan,
+        Some(&sources),
+        Some(&interner),
+        &no_dbg_cfg,
+    )?;
+    assert_text_sections_identical(&obj.bytes, &obj_no_dbg.bytes)?;
+
     let obj_lines = inspect_dwarf5_lines(&obj.bytes)?;
+    let helper_row = obj_lines
+        .iter()
+        .find(|e| e.file == "prog.zed" && e.line == 2)
+        .ok_or_else(|| format!("missing helper line 2 in .o DWARF5: {obj_lines:?}"))?;
+    let main_row = obj_lines
+        .iter()
+        .find(|e| e.file == "prog.zed" && (4..=6).contains(&e.line))
+        .ok_or_else(|| format!("missing main lines 4..=6 in .o DWARF5: {obj_lines:?}"))?;
     assert!(
-        obj_lines
-            .iter()
-            .any(|e| e.file == "prog.zed" && e.line == 2),
-        "missing helper line 2 in .o DWARF5: {obj_lines:?}"
-    );
-    assert!(
-        obj_lines
-            .iter()
-            .any(|e| e.file == "prog.zed" && (4..=6).contains(&e.line)),
-        "missing main lines 4..=6 in .o DWARF5: {obj_lines:?}"
+        helper_row.address > 0 && main_row.address > 0 && helper_row.address != main_row.address,
+        "expected distinct non-zero .o PCs for helper ({helper_row:?}) vs main ({main_row:?})"
     );
 
     let tmp = TempDirGuard::new("size_dwarf")?;
@@ -158,6 +170,14 @@ fn stripped_lld_binary_under_1mb_and_unstripped_has_zero_compiler_symbols_and_va
     assert!(!find_disallowed_symbols(&debug_bytes, &["main"])?.is_empty());
     assert!(matches!(
         check_standalone_elf(&stripped_bytes, COMPILER_SYMBOL_DENYLIST, Some(16)),
+        Err(CodegenError::Backend(_))
+    ));
+    assert!(matches!(
+        check_standalone_elf(
+            &stripped_bytes,
+            COMPILER_SYMBOL_DENYLIST,
+            Some(stripped_bytes.len() as u64)
+        ),
         Err(CodegenError::Backend(_))
     ));
     assert!(matches!(
@@ -436,6 +456,42 @@ fn aot_config_variants_error_paths_system_linker_and_archive_cache() -> TestRes 
     }
     assert_eq!(rt.heap.live_objects(), 0);
     let _ = fid;
+    Ok(())
+}
+
+type TextSectionSig = (String, Vec<u8>, Vec<(u64, String)>);
+
+fn assert_text_sections_identical(with_dbg: &[u8], no_dbg: &[u8]) -> TestRes {
+    use object::{Object, ObjectSection, SectionKind};
+
+    let f_dbg = object::File::parse(with_dbg)?;
+    let f_no = object::File::parse(no_dbg)?;
+    let extract = |f: &object::File<'_>| -> Result<Vec<TextSectionSig>, Box<dyn Error>> {
+        let mut out = Vec::new();
+        for s in f.sections() {
+            if s.kind() == SectionKind::Text {
+                let name = s.name()?.to_owned();
+                let data = s.data()?.to_vec();
+                let relocs: Vec<(u64, String)> = s
+                    .relocations()
+                    .map(|(off, rel)| {
+                        (
+                            off,
+                            format!("{:?}:{}:{}", rel.kind(), rel.size(), rel.addend()),
+                        )
+                    })
+                    .collect();
+                out.push((name, data, relocs));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    };
+    assert_eq!(
+        extract(&f_dbg)?,
+        extract(&f_no)?,
+        "emit_dwarf: true perturbed .text* machine code or relocations"
+    );
     Ok(())
 }
 

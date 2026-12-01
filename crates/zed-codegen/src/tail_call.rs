@@ -145,7 +145,7 @@ impl FuncTailPlan {
 struct TailAnalyzer<'a> {
     zir: &'a ZirModule,
     rc: &'a ModuleRcPlan,
-    opt: &'a ModuleOptPlan,
+    opt: Option<&'a ModuleOptPlan>,
     fid: FuncId,
     body_param_len: usize,
     body_result_len: usize,
@@ -163,6 +163,25 @@ pub fn analyze_func_tail_calls(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
     opt: &ModuleOptPlan,
+    fid: FuncId,
+    body_rid: RegionId,
+) -> FuncTailPlan {
+    analyze_func_tail_calls_inner(zir, rc, Some(opt), fid, body_rid)
+}
+
+pub(crate) fn analyze_func_tail_calls_unopt(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    fid: FuncId,
+    body_rid: RegionId,
+) -> FuncTailPlan {
+    analyze_func_tail_calls_inner(zir, rc, None, fid, body_rid)
+}
+
+fn analyze_func_tail_calls_inner(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt: Option<&ModuleOptPlan>,
     fid: FuncId,
     body_rid: RegionId,
 ) -> FuncTailPlan {
@@ -262,8 +281,7 @@ impl TailAnalyzer<'_> {
         let br_ids = self.zir.gamma_branches(branches).unwrap_or(&[]);
         let chosen = self
             .opt
-            .node(nid)
-            .static_gamma_branch
+            .and_then(|o| o.node(nid).static_gamma_branch)
             .and_then(|c| br_ids.get(c));
         let targets: &[RegionId] = chosen.map_or(br_ids, std::slice::from_ref);
         for &br in targets {
@@ -312,13 +330,13 @@ impl TailAnalyzer<'_> {
     }
 }
 
-fn find_last_live_node(rplan: &RegionRcPlan, opt: &ModuleOptPlan) -> Option<NodeId> {
+fn find_last_live_node(rplan: &RegionRcPlan, opt: Option<&ModuleOptPlan>) -> Option<NodeId> {
     rplan
         .node_order
         .iter()
         .rev()
         .copied()
-        .find(|&nid| !opt.node(nid).is_dead)
+        .find(|&nid| opt.is_none_or(|o| !o.node(nid).is_dead))
 }
 
 fn ops_are_pure_non_output_drops(ops: &[RcOp], outputs: &[ValueId]) -> bool {
@@ -340,10 +358,27 @@ pub(crate) fn region_has_non_tail_calls(
     root: RegionId,
     tail_plan: &FuncTailPlan,
 ) -> bool {
+    region_has_non_tail_calls_inner(zir, Some(opt), root, tail_plan)
+}
+
+pub(crate) fn region_has_non_tail_calls_unopt(
+    zir: &ZirModule,
+    root: RegionId,
+    tail_plan: &FuncTailPlan,
+) -> bool {
+    region_has_non_tail_calls_inner(zir, None, root, tail_plan)
+}
+
+fn region_has_non_tail_calls_inner(
+    zir: &ZirModule,
+    opt: Option<&ModuleOptPlan>,
+    root: RegionId,
+    tail_plan: &FuncTailPlan,
+) -> bool {
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
         for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
-            let nopt = opt.node(nid);
+            let nopt = opt.map(|o| o.node(nid)).unwrap_or_default();
             if nopt.is_dead || tail_plan.is_self_tail_apply(nid) {
                 continue;
             }
@@ -351,7 +386,9 @@ pub(crate) fn region_has_non_tail_calls(
                 match node.kind {
                     NodeKind::Apply { .. } => return true,
                     NodeKind::Gamma { branches } => {
-                        let brs = zir.gamma_branches(branches).unwrap_or(&[]);
+                        let Some(brs) = zir.gamma_branches(branches) else {
+                            return true;
+                        };
                         let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
                         stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
                     }
@@ -362,7 +399,10 @@ pub(crate) fn region_has_non_tail_calls(
                         default_arm,
                     } => {
                         stack.push(body);
-                        for arm in zir.else_arms(arms).unwrap_or(&[]) {
+                        let Some(list) = zir.else_arms(arms) else {
+                            return true;
+                        };
+                        for arm in list {
                             stack.push(arm.handler);
                         }
                         if let Some(def) = default_arm {

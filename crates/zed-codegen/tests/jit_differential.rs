@@ -5,7 +5,7 @@
 
 use std::error::Error;
 
-use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel, rt_arith, rt_shims};
+use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel, rt_arith, rt_atoms, rt_shims};
 use zed_intern::{Interner, SymId};
 use zed_kernel::Value;
 use zed_num::{CanonF64, Int, Rat};
@@ -22,28 +22,17 @@ fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, Box<dyn Erro
         Value::Rat(r) => rt_arith::rat_to_word(ctx, r),
         Value::F64(f) => Word::f64(f.get()),
         Value::Str(s) => ctx.heap.alloc_rope_str(s)?,
-        Value::Atom { name, payload } => match payload.as_slice() {
-            [] => Word::atom(name.0),
-            [only] => {
-                let pw = kernel_to_word(ctx, only)?;
-                let out = ctx.heap.alloc_atom_payload(name.0, pw)?;
-                ctx.heap.dec_rc(pw)?;
-                out
+        Value::Atom { name, payload } => {
+            let items: Vec<Word> = payload
+                .iter()
+                .map(|v| kernel_to_word(ctx, v))
+                .collect::<Result<_, _>>()?;
+            let out = rt_atoms::encode_atom_payload(ctx, name.0, &items)?;
+            for w in items {
+                ctx.heap.dec_rc(w)?;
             }
-            many => {
-                let items: Vec<Word> = many
-                    .iter()
-                    .map(|v| kernel_to_word(ctx, v))
-                    .collect::<Result<_, _>>()?;
-                let tup = ctx.heap.alloc_tuple(&items)?;
-                for w in items {
-                    ctx.heap.dec_rc(w)?;
-                }
-                let out = ctx.heap.alloc_atom_payload(name.0, tup)?;
-                ctx.heap.dec_rc(tup)?;
-                out
-            }
-        },
+            out
+        }
         Value::Tuple(xs) => {
             let items: Vec<Word> = xs
                 .iter()
@@ -79,10 +68,15 @@ fn word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, Box<dyn Error>> 
         return Ok(Value::atom(SymId(id)));
     }
     if let Some(id) = rt_shims::user_atom_id_of(ctx, word) {
-        let (_, pay) = ctx.heap.atom_payload_parts(word)?;
+        let (_, payload_words) =
+            rt_atoms::decode_atom_payload(ctx, word).ok_or("invalid atom payload")?;
+        let payload = payload_words
+            .into_iter()
+            .map(|w| word_to_kernel(ctx, w))
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok(Value::Atom {
             name: SymId(id),
-            payload: vec![word_to_kernel(ctx, pay)?],
+            payload,
         });
     }
     let hdr = ctx.heap.header(word)?;

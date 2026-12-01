@@ -469,7 +469,7 @@ fn indirect_apply_and_stack_overflow_cleanup_release_owned_args() -> TestRes {
     rt.heap.dec_rc(owned_arg)?;
     assert_eq!(
         jit.call_func(fid_usel, &mut rt, &[Word::unit()])?,
-        Word::int(11)
+        Word::atom(atoms.type_mismatch)
     );
     assert_eq!(rt.heap.live_objects(), 0);
     assert_eq!(jit.call_entry(&mut rt), Err(CodegenError::MissingEntry));

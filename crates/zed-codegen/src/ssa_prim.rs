@@ -4,12 +4,12 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use num_bigint::Sign;
-use zed_rt::CANON_NAN_BITS;
-use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId};
+use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId, ZirType};
 
 use crate::CodegenError;
 use crate::abi_map::{
-    SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, convert_repr, unbox_from_word,
+    F32_OP_FLAG, SsaVal, ValRepr, box_to_word, canonicalize_f32_ssa, canonicalize_f64_ssa,
+    convert_repr, unbox_from_word,
 };
 use crate::coll_ops::try_emit_r3_coll_prim;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
@@ -64,6 +64,7 @@ pub fn emit_const_scalar<M: Module>(
         ConstScalar::Unit => SsaVal::Unit,
         ConstScalar::Bool(b) => SsaVal::Bool(fl.builder.ins().iconst(types::I8, i64::from(b))),
         ConstScalar::Int(k) => SsaVal::I64(fl.builder.ins().iconst(types::I64, k)),
+        ConstScalar::F32Bits(bits) => SsaVal::F32(fl.builder.ins().f32const(f32::from_bits(bits))),
         ConstScalar::F64Bits(bits) => SsaVal::F64(fl.builder.ins().f64const(f64::from_bits(bits))),
     };
     convert_repr(&mut fl.builder, raw, target)
@@ -88,15 +89,7 @@ pub fn emit_const<M: Module>(
                 }
             }
             ConstVal::F64(f) => SsaVal::F64(fl.builder.ins().f64const(f.get())),
-            ConstVal::F32(f) => {
-                let v = f64::from(f.get());
-                let bits = if v.is_nan() {
-                    CANON_NAN_BITS
-                } else {
-                    v.to_bits()
-                };
-                SsaVal::F64(fl.builder.ins().f64const(f64::from_bits(bits)))
-            }
+            ConstVal::F32(f) => SsaVal::F32(fl.builder.ins().f32const(f.get())),
             ConstVal::Atom(sym) => {
                 SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
             }
@@ -157,8 +150,8 @@ pub fn emit_prim<M: Module>(
     inputs: &[ValueId],
     out_repr: ValRepr,
     opt: NodeOptInfo,
-) -> SsaVal {
-    match op {
+) -> Result<SsaVal, CodegenError> {
+    let res = match op {
         PrimOp::TupleMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, true),
         PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
         PrimOp::TupleGet(idx) => {
@@ -182,28 +175,68 @@ pub fn emit_prim<M: Module>(
             {
                 res
             } else {
-                emit_scalar_or_boxed_prim(fl, op, inputs, out_repr, opt)
+                emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?
             }
         }
+    };
+    Ok(res)
+}
+
+fn is_f32_boxed_op<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    op: PrimOp,
+    inputs: &[ValueId],
+) -> bool {
+    if !matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Neg
+            | PrimOp::Abs
+    ) {
+        return false;
     }
+    let out_is_f32 = fl
+        .mctx
+        .zir
+        .node_outputs(nid)
+        .and_then(|o| o.first())
+        .and_then(|&v| fl.mctx.zir.edge_fact(v))
+        .is_some_and(|f| f.ty == ZirType::F32);
+    let all_in_f32 = !inputs.is_empty()
+        && inputs.iter().all(|&v| {
+            fl.mctx
+                .zir
+                .edge_fact(v)
+                .is_some_and(|f| f.ty == ZirType::F32)
+        });
+    out_is_f32 || all_in_f32
 }
 
 fn emit_scalar_or_boxed_prim<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
     op: PrimOp,
     inputs: &[ValueId],
     out_repr: ValRepr,
     opt: NodeOptInfo,
-) -> SsaVal {
+) -> Result<SsaVal, CodegenError> {
     let vals = fl.vals(inputs);
     if let Some(fast) = try_emit_unboxed_fast_path(fl, op, &vals, opt) {
-        return convert_repr(&mut fl.builder, fast, out_repr);
+        return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
+    let raw_op = prim_opcode(op)
+        | if is_f32_boxed_op(fl, nid, op, inputs) {
+            F32_OP_FLAG
+        } else {
+            0
+        };
     let atoms_ptr = fl.atoms_ptr_val();
-    let opcode = fl
-        .builder
-        .ins()
-        .iconst(types::I32, i64::from(prim_opcode(op)));
+    let opcode = fl.builder.ins().iconst(types::I32, i64::from(raw_op));
     let (rt, rp) = match vals.as_slice() {
         [a] => {
             let (at, ap) = box_to_word(&mut fl.builder, *a);
@@ -232,9 +265,14 @@ fn emit_scalar_or_boxed_prim<M: Module>(
             let r = fl.builder.inst_results(call);
             (r[0], r[1])
         }
-        _ => return SsaVal::Unit,
+        _ => {
+            return Err(CodegenError::Backend(format!(
+                "invalid arity {} for primitive {op:?}",
+                vals.len()
+            )));
+        }
     };
-    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+    Ok(unbox_from_word(&mut fl.builder, out_repr, rt, rp))
 }
 
 fn try_emit_unboxed_fast_path<M: Module>(
@@ -248,6 +286,17 @@ fn try_emit_unboxed_fast_path<M: Module>(
             PrimOp::Neg if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(*a))),
             PrimOp::Abs if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().iabs(*a))),
             PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
+            _ => None,
+        },
+        [SsaVal::F32(a)] => match op {
+            PrimOp::Neg => {
+                let v = fl.builder.ins().fneg(*a);
+                Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, v)))
+            }
+            PrimOp::Abs => {
+                let v = fl.builder.ins().fabs(*a);
+                Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, v)))
+            }
             _ => None,
         },
         [SsaVal::F64(a)] => match op {
@@ -266,6 +315,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
         [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, *a, *b, opt),
+        [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_f32_binop(fl, op, *a, *b),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_f64_binop(fl, op, *a, *b),
         [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, *a, *b),
         _ => None,
@@ -326,6 +376,34 @@ fn try_fast_i64_binop<M: Module>(
         ))),
         _ => None,
     }
+}
+
+fn try_fast_f32_binop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    a: Value,
+    b: Value,
+) -> Option<SsaVal> {
+    let arith = match op {
+        PrimOp::Add => Some(fl.builder.ins().fadd(a, b)),
+        PrimOp::Sub => Some(fl.builder.ins().fsub(a, b)),
+        PrimOp::Mul => Some(fl.builder.ins().fmul(a, b)),
+        PrimOp::Div => Some(fl.builder.ins().fdiv(a, b)),
+        _ => None,
+    };
+    if let Some(raw) = arith {
+        return Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, raw)));
+    }
+    let cc = match op {
+        PrimOp::Eq => FloatCC::Equal,
+        PrimOp::Ne => FloatCC::NotEqual,
+        PrimOp::Lt => FloatCC::LessThan,
+        PrimOp::Le => FloatCC::LessThanOrEqual,
+        PrimOp::Gt => FloatCC::GreaterThan,
+        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
+        _ => return None,
+    };
+    Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)))
 }
 
 fn try_fast_f64_binop<M: Module>(

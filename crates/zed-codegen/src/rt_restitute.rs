@@ -4,25 +4,14 @@
 //! Zero compiler or kernel dependencies so this module compiles directly into
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
 
-use zed_rt::{ObjTag, RtContext, Word, builtin_atom};
+use zed_rt::{RtContext, Word, builtin_atom};
 
 use crate::abi_map::AtomTable;
-use crate::rt_arith::word_to_int;
-use crate::rt_coll::{ensure_pvec_owned, or_rt_err, propagate_borrowed_atoms, rt_err_atom};
+use crate::rt_coll::{
+    PreflightIdx, ensure_pvec_owned, or_rt_err, preflight_seq_set_index, propagate_borrowed_atoms,
+    rt_err_atom, seq_len_checked,
+};
 use crate::rt_shims::{atoms_ref, ctx_mut, user_atom_id_of};
-
-fn seq_len_checked(c: &RtContext, arr: Word) -> Option<u64> {
-    let hdr = c.heap.header(arr).ok()?;
-    match hdr.tag {
-        ObjTag::PVecRoot => c.heap.pvec_len(arr).ok(),
-        ObjTag::Array => c
-            .heap
-            .array_items(arr)
-            .ok()
-            .and_then(|s| u64::try_from(s.len()).ok()),
-        _ => None,
-    }
-}
 
 /// Restituting persistent vector update `(restitute_mask, arr, idx, val) -> arr | #outOfBounds`.
 ///
@@ -60,8 +49,13 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_set_restitute(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[arr, idx_w]) {
-        let _ = c.heap.dec_rc(arr);
-        let _ = c.heap.dec_rc(val);
+        let is_oob = user_atom_id_of(c, merged) == Some(tbl.out_of_bounds);
+        if !is_oob || (restitute_mask & 1) == 0 {
+            let _ = c.heap.dec_rc(arr);
+        }
+        if !is_oob || (restitute_mask & 4) == 0 {
+            let _ = c.heap.dec_rc(val);
+        }
         return merged;
     }
     let Some(len) = seq_len_checked(c, arr) else {
@@ -69,14 +63,14 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_set_restitute(
         let _ = c.heap.dec_rc(val);
         return Word::atom(tbl.type_mismatch);
     };
-    let Some(idx_int) = word_to_int(c, idx_w) else {
-        let _ = c.heap.dec_rc(arr);
-        let _ = c.heap.dec_rc(val);
-        return Word::atom(tbl.type_mismatch);
-    };
-    let valid_idx = match idx_int.to_i64().and_then(|n| u64::try_from(n).ok()) {
-        Some(i) if i < len => i,
-        _ => {
+    let valid_idx = match preflight_seq_set_index(c, len, idx_w) {
+        PreflightIdx::Valid(i) => i,
+        PreflightIdx::TypeMismatch => {
+            let _ = c.heap.dec_rc(arr);
+            let _ = c.heap.dec_rc(val);
+            return Word::atom(tbl.type_mismatch);
+        }
+        PreflightIdx::OutOfBounds => {
             if (restitute_mask & 1) == 0 {
                 let _ = c.heap.dec_rc(arr);
             }
@@ -130,7 +124,10 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_restitute(
     let (Some(c), tbl) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    if user_atom_id_of(c, arr).is_some() {
+    if let Some(aid) = user_atom_id_of(c, arr) {
+        if aid == tbl.empty && (restitute_mask & 1) != 0 {
+            let _ = c.heap.inc_rc(arr);
+        }
         return arr;
     }
     let Some(len) = seq_len_checked(c, arr) else {

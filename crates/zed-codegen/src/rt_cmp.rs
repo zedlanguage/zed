@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, tag};
 
-use crate::abi_map::INTERNAL_BYTES_TAG;
+use crate::abi_map::{INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG};
 use crate::rt_arith::{is_rope, word_to_int, word_to_rat};
 
 /// Iterative IEEE-754 structural equality matching `zed_kernel::surface_eq`.
@@ -301,8 +301,14 @@ fn format_heap_word_step(ctx: &RtContext, word: Word, out: &mut String, work: &m
     }
     if let Ok((id, pay)) = ctx.heap.atom_payload_parts(word) {
         let _ = write!(out, "atom:{id}(");
-        work.push(FmtStep::Text(")"));
-        work.push(FmtStep::Word(pay));
+        if let Ok((INTERNAL_MULTI_PAYLOAD_TAG, inner)) = ctx.heap.atom_payload_parts(pay)
+            && let Ok(items) = ctx.heap.tuple_items(inner)
+        {
+            push_seq_work(items, ")", work);
+        } else {
+            work.push(FmtStep::Text(")"));
+            work.push(FmtStep::Word(pay));
+        }
         return;
     }
     out.push_str("closure");

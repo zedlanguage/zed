@@ -7,16 +7,23 @@
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_rt::{RtContext, Word};
+use zed_rt::{ObjTag, RtContext, Word, tag};
 use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
 
-use crate::abi_map::{AtomTable, ConstBlobPool, declare_rt_symbols, register_rt_symbols};
+use crate::abi_map::{AtomTable, ConstBlobPool, ValRepr, declare_rt_symbols, register_rt_symbols};
+use crate::proof_fold::domain_i128_bounds;
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_lower::lower_module;
 use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, host_isa};
+
+#[derive(Clone, Copy, Debug)]
+struct ParamExpectation {
+    repr: ValRepr,
+    bounds: Option<(i128, i128)>,
+}
 
 /// Configuration for [`JitModule::compile`].
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +55,10 @@ pub struct JitModule {
     entry: Option<FuncId>,
     wrappers: DenseMap<FuncId, *const u8>,
     param_modes: DenseMap<FuncId, Vec<OwnershipMode>>,
-    names: FastHashMap<SymId, FuncId>,
+    param_specs: DenseMap<FuncId, Vec<ParamExpectation>>,
+    names: FastHashMap<SymId, Option<FuncId>>,
+    has_lambdas: bool,
+    has_indirect_apply: bool,
     stats: OptStats,
     _atoms: Box<AtomTable>,
     _blobs: ConstBlobPool,
@@ -82,11 +92,33 @@ impl JitModule {
 
         let mut wrappers = DenseMap::with_capacity(zir.funcs.len());
         let mut param_modes = DenseMap::with_capacity(zir.funcs.len());
-        let mut names = FastHashMap::default();
+        let mut param_specs = DenseMap::with_capacity(zir.funcs.len());
+        let mut names: FastHashMap<SymId, Option<FuncId>> = FastHashMap::default();
         for (fid, &meta) in lowered.funcs.iter() {
             wrappers.insert(fid, jit.get_finalized_function(meta.wrapper_id));
             param_modes.insert(fid, rc.func_params(fid).to_vec());
-            names.entry(meta.name).or_insert(fid);
+            let specs = zir
+                .regions
+                .get(meta.body)
+                .map_or(&[][..], |r| &r.params)
+                .iter()
+                .map(|&pvid| {
+                    let repr = opt_plan.repr(pvid);
+                    let bounds = if repr == ValRepr::UnboxedI64 {
+                        zir.edge_fact(pvid)
+                            .and_then(|f| f.domain.as_ref())
+                            .and_then(domain_i128_bounds)
+                    } else {
+                        None
+                    };
+                    ParamExpectation { repr, bounds }
+                })
+                .collect();
+            param_specs.insert(fid, specs);
+            names
+                .entry(meta.name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(fid));
         }
 
         Ok(Self {
@@ -94,7 +126,10 @@ impl JitModule {
             entry: zir.entry,
             wrappers,
             param_modes,
+            param_specs,
             names,
+            has_lambdas: lowered.has_lambdas,
+            has_indirect_apply: lowered.has_indirect_apply,
             stats: opt_plan.stats,
             _atoms: boxed_atoms,
             _blobs: lowered.blobs,
@@ -107,10 +142,11 @@ impl JitModule {
         self.stats
     }
 
-    /// Resolves a top-level function's [`FuncId`] by its interned [`SymId`].
+    /// Resolves a unique top-level function's [`FuncId`] by its interned [`SymId`].
+    /// Returns `None` if the name is absent or ambiguous across multiple overloads.
     #[must_use]
     pub fn func_by_name(&self, name: SymId) -> Option<FuncId> {
-        self.names.get(&name).copied()
+        self.names.get(&name).copied().flatten()
     }
 
     /// Invokes the module's designated entry function (`module.entry`) with zero arguments.
@@ -126,17 +162,21 @@ impl JitModule {
         ctx: &mut RtContext,
         args: &[Word],
     ) -> Result<Word, CodegenError> {
-        let fid = self
-            .func_by_name(name)
-            .ok_or(CodegenError::MissingFunction { name })?;
-        self.call_func(fid, ctx, args)
+        match self.names.get(&name).copied() {
+            Some(Some(fid)) => self.call_func(fid, ctx, args),
+            Some(None) => Err(CodegenError::Backend(format!(
+                "ambiguous top-level function symbol {name:?}"
+            ))),
+            None => Err(CodegenError::MissingFunction { name }),
+        }
     }
 
     /// Invokes compiled top-level function `func` with `args` against `ctx`.
     ///
-    /// Preserves caller ownership of every element in `args` (retaining owned
-    /// parameter slots before handoff) and returns one owned [`Word`] that the
-    /// caller should release with `ctx.heap.dec_rc(ret)` when finished.
+    /// Validates argument tags, proof-assumed parameter domains, and closure lifetime
+    /// boundaries; preserves caller ownership of every element in `args` (rolling back
+    /// partial retains on error) and returns one owned [`Word`] that the caller should
+    /// release with `ctx.heap.dec_rc(ret)` when finished.
     pub fn call_func(
         &self,
         func: FuncId,
@@ -148,6 +188,7 @@ impl JitModule {
             .get(func)
             .ok_or(CodegenError::InvalidFuncId(func))?;
         let modes = self.param_modes.get(func).map_or(&[][..], Vec::as_slice);
+        let specs = self.param_specs.get(func).map_or(&[][..], Vec::as_slice);
         if args.len() != modes.len() {
             return Err(CodegenError::ArityMismatch {
                 func,
@@ -155,14 +196,31 @@ impl JitModule {
                 got: args.len(),
             });
         }
-
-        // Retain every Owned parameter so the caller retains ownership of `args`
-        // while the callee consumes its own owned reference cleanly.
-        for (&arg, &mode) in args.iter().zip(modes.iter()) {
-            if mode == OwnershipMode::Owned {
-                ctx.heap
-                    .inc_rc(arg)
-                    .map_err(|e| CodegenError::Runtime(e.to_string()))?;
+        // Validate arguments and retain Owned parameters in one pass, rolling back
+        // any prior retains on validation, closure-boundary, or retain failure.
+        for (idx, ((&arg, &spec), &mode)) in
+            args.iter().zip(specs.iter()).zip(modes.iter()).enumerate()
+        {
+            let step = match validate_arg_word(ctx, arg, spec) {
+                Err(err) => Err(err),
+                Ok(()) if self.has_indirect_apply && contains_closure(ctx, arg) => {
+                    Err(CodegenError::Runtime(
+                        "closure argument cannot cross safe JitModule boundary".to_owned(),
+                    ))
+                }
+                Ok(()) if mode == OwnershipMode::Owned => match ctx.heap.inc_rc(arg) {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(CodegenError::Runtime(e.to_string())),
+                },
+                Ok(()) => Ok(()),
+            };
+            if let Err(err) = step {
+                for (&prev, &pmode) in args[..idx].iter().zip(modes[..idx].iter()) {
+                    if pmode == OwnershipMode::Owned {
+                        let _ = ctx.heap.dec_rc(prev);
+                    }
+                }
+                return Err(err);
             }
         }
 
@@ -184,6 +242,135 @@ impl JitModule {
             entry(ctx_ptr, args_ptr, args_len)
         };
         let _ = &self.jit;
+        if self.has_lambdas && contains_closure(ctx, result) {
+            let _ = ctx.heap.dec_rc(result);
+            return Err(CodegenError::Runtime(
+                "closure value cannot escape JitModule lifetime".to_owned(),
+            ));
+        }
         Ok(result)
+    }
+}
+
+fn validate_arg_word(
+    ctx: &RtContext,
+    arg: Word,
+    spec: ParamExpectation,
+) -> Result<(), CodegenError> {
+    match spec.repr {
+        ValRepr::UnboxedUnit if !arg.is_unit() => Err(CodegenError::Runtime(format!(
+            "expected unit argument, got tag {}",
+            arg.tag
+        ))),
+        ValRepr::UnboxedBool if arg.tag != tag::BOOL || arg.payload > 1 => Err(
+            CodegenError::Runtime(format!("expected bool argument, got tag {}", arg.tag)),
+        ),
+        ValRepr::UnboxedI64 => {
+            if arg.tag != tag::INT {
+                return Err(CodegenError::Runtime(format!(
+                    "expected int argument, got tag {}",
+                    arg.tag
+                )));
+            }
+            if let Some((lo, hi)) = spec.bounds {
+                let v = i128::from(arg.payload as i64);
+                if v < lo || v > hi {
+                    return Err(CodegenError::Runtime(format!(
+                        "int argument {v} outside compiled domain [{lo}..={hi}]"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        ValRepr::UnboxedF32 | ValRepr::UnboxedF64 if arg.tag != tag::F64 => Err(
+            CodegenError::Runtime(format!("expected float argument, got tag {}", arg.tag)),
+        ),
+        ValRepr::UnboxedAtom if arg.tag != tag::ATOM => Err(CodegenError::Runtime(format!(
+            "expected bare atom argument, got tag {}",
+            arg.tag
+        ))),
+        ValRepr::BoxedWord if arg.tag == tag::HEAP_PTR => ctx
+            .heap
+            .header(arg)
+            .map(|_| ())
+            .map_err(|e| CodegenError::Runtime(e.to_string())),
+        _ => Ok(()),
+    }
+}
+
+fn contains_closure(ctx: &RtContext, root: Word) -> bool {
+    if root.tag != tag::HEAP_PTR {
+        return false;
+    }
+    let Ok(hdr) = ctx.heap.header(root) else {
+        return false;
+    };
+    if hdr.tag == ObjTag::Closure {
+        return true;
+    }
+    if matches!(
+        hdr.tag,
+        ObjTag::RopeLeaf | ObjTag::RopeConcat | ObjTag::BigInt | ObjTag::BytesSlice | ObjTag::Range
+    ) {
+        return false;
+    }
+    let mut visited: FastHashSet<u64> = FastHashSet::default();
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        if w.tag != tag::HEAP_PTR || !visited.insert(w.payload) {
+            continue;
+        }
+        let Ok(h) = ctx.heap.header(w) else {
+            continue;
+        };
+        match h.tag {
+            ObjTag::Closure => return true,
+            ObjTag::Tuple => push_heap_words(ctx.heap.tuple_items(w).unwrap_or(&[]), &mut stack),
+            ObjTag::Array => push_heap_words(ctx.heap.array_items(w).unwrap_or(&[]), &mut stack),
+            ObjTag::PVecRoot => {
+                let _ = ctx.heap.pvec_for_each(w, |elem| {
+                    if elem.tag == tag::HEAP_PTR {
+                        stack.push(elem);
+                    }
+                });
+            }
+            ObjTag::Record => {
+                for f in ctx.heap.record_fields(w).unwrap_or(&[]) {
+                    if f.value.tag == tag::HEAP_PTR {
+                        stack.push(f.value);
+                    }
+                }
+            }
+            ObjTag::PMap => {
+                for (k, v) in ctx.heap.pmap_entries(w).unwrap_or_default() {
+                    if k.tag == tag::HEAP_PTR {
+                        stack.push(k);
+                    }
+                    if v.tag == tag::HEAP_PTR {
+                        stack.push(v);
+                    }
+                }
+            }
+            ObjTag::PSet => {
+                push_heap_words(&ctx.heap.pset_to_vec(w).unwrap_or_default(), &mut stack);
+            }
+            ObjTag::AtomPayload => {
+                if let Ok((_, pay)) = ctx.heap.atom_payload_parts(w)
+                    && pay.tag == tag::HEAP_PTR
+                {
+                    stack.push(pay);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn push_heap_words(words: &[Word], stack: &mut Vec<Word>) {
+    for &w in words {
+        if w.tag == tag::HEAP_PTR {
+            stack.push(w);
+        }
     }
 }

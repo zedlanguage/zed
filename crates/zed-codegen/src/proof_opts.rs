@@ -17,10 +17,10 @@ use zed_zir::{
 
 use crate::abi_map::ValRepr;
 use crate::proof_fold::{
-    check_arith_traps, collect_stack_guarded_boxed_values, domain_fits_signed_i64,
-    domain_i128_bounds, domain_singleton_i64, record_const_val, region_preorder,
-    static_gamma_choice, try_fold_prim,
+    check_arith_traps, domain_fits_signed_i64, domain_i128_bounds, domain_singleton_i64,
+    record_const_val, region_preorder, static_gamma_choice, try_fold_prim,
 };
+use crate::proof_taint::{analyze_taint_and_calls, compute_region_has_calls};
 
 /// Scalar constant known statically during lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,6 +31,8 @@ pub enum ConstScalar {
     Bool(bool),
     /// Signed 64-bit integer constant.
     Int(i64),
+    /// Canonical-NaN IEEE-754 `f32` constant stored as raw bits.
+    F32Bits(u32),
     /// Canonical-NaN IEEE-754 `f64` constant stored as raw bits.
     F64Bits(u64),
 }
@@ -94,6 +96,8 @@ pub struct ModuleOptPlan {
     pub node_opts: DenseMap<NodeId, NodeOptInfo>,
     /// Summary counters verifying which optimizations fired.
     pub stats: OptStats,
+    /// Precomputed bottom-up flag per [`RegionId`] indicating whether any `Apply` exists.
+    pub(crate) region_calls: Vec<bool>,
 }
 
 impl ModuleOptPlan {
@@ -111,6 +115,12 @@ impl ModuleOptPlan {
     pub fn node(&self, nid: NodeId) -> NodeOptInfo {
         self.node_opts.get(nid).copied().unwrap_or_default()
     }
+
+    /// Returns `true` when `rid` or any nested non-lambda child region contains an `Apply`.
+    #[must_use]
+    pub(crate) fn region_has_calls(&self, rid: RegionId) -> bool {
+        self.region_calls.get(rid.index()).copied().unwrap_or(true)
+    }
 }
 
 /// Computes a deterministic `O(V + E)` [`ModuleOptPlan`] for `module` and `rc_plan`.
@@ -120,16 +130,69 @@ pub fn analyze_module_opts(
     rc_plan: &ModuleRcPlan,
     enabled: bool,
 ) -> ModuleOptPlan {
-    let mut val_reprs = DenseMap::with_capacity(module.values.len());
     let mut node_opts = DenseMap::with_capacity(module.nodes.len());
     let mut stats = OptStats::default();
+    let order = region_preorder(module);
 
-    let forced_boxed = if enabled {
-        collect_stack_guarded_boxed_values(module)
+    let (forced_boxed, region_calls) = if enabled {
+        let taint = analyze_taint_and_calls(module, rc_plan, &order);
+        (taint.forced_boxed, taint.region_has_calls)
     } else {
-        Vec::new()
+        (Vec::new(), compute_region_has_calls(module, &order))
     };
 
+    let val_reprs = init_val_reprs(module, enabled, &forced_boxed, &mut stats);
+    for (nid, _) in module.nodes.iter_enumerated() {
+        node_opts.insert(nid, NodeOptInfo::default());
+    }
+    if enabled {
+        let mut use_counts = count_value_uses(module);
+        let mut state = RegionOptState {
+            module,
+            rc_plan,
+            val_reprs: &val_reprs,
+            forced_boxed: &forced_boxed,
+            use_counts: &mut use_counts,
+            known_consts: DenseMap::with_capacity(module.values.len()),
+            known_bounds: DenseMap::with_capacity(module.values.len()),
+            known_array_len: DenseMap::with_capacity(module.values.len()),
+            node_opts: &mut node_opts,
+            stats: &mut stats,
+        };
+        seed_value_facts(
+            module,
+            &forced_boxed,
+            &mut state.known_consts,
+            &mut state.known_bounds,
+        );
+        for &rid in &order {
+            analyze_region(&mut state, rid);
+        }
+        cascade_pure_dce(
+            module,
+            rc_plan,
+            &order,
+            &mut use_counts,
+            &mut node_opts,
+            &mut stats,
+        );
+    }
+    ModuleOptPlan {
+        enabled,
+        val_reprs,
+        node_opts,
+        stats,
+        region_calls,
+    }
+}
+
+fn init_val_reprs(
+    module: &ZirModule,
+    enabled: bool,
+    forced_boxed: &[bool],
+    stats: &mut OptStats,
+) -> DenseMap<ValueId, ValRepr> {
+    let mut val_reprs = DenseMap::with_capacity(module.values.len());
     for (vid, _) in module.values.iter_enumerated() {
         let repr = if enabled && !forced_boxed.get(vid.index()).copied().unwrap_or(false) {
             select_val_repr(module.edge_fact(vid))
@@ -141,57 +204,14 @@ pub fn analyze_module_opts(
         }
         val_reprs.insert(vid, repr);
     }
-    for (nid, _) in module.nodes.iter_enumerated() {
-        node_opts.insert(nid, NodeOptInfo::default());
-    }
-    if !enabled {
-        return ModuleOptPlan {
-            enabled,
-            val_reprs,
-            node_opts,
-            stats,
-        };
-    }
-
-    let mut use_counts = count_value_uses(module);
-    let mut state = RegionOptState {
-        module,
-        rc_plan,
-        val_reprs: &val_reprs,
-        use_counts: &mut use_counts,
-        known_consts: DenseMap::with_capacity(module.values.len()),
-        known_bounds: DenseMap::with_capacity(module.values.len()),
-        known_array_len: DenseMap::with_capacity(module.values.len()),
-        node_opts: &mut node_opts,
-        stats: &mut stats,
-    };
-    seed_value_facts(module, &mut state.known_consts, &mut state.known_bounds);
-
-    let order = region_preorder(module);
-    for &rid in &order {
-        analyze_region(&mut state, rid);
-    }
-    cascade_pure_dce(
-        module,
-        rc_plan,
-        &order,
-        &mut use_counts,
-        &mut node_opts,
-        &mut stats,
-    );
-
-    ModuleOptPlan {
-        enabled,
-        val_reprs,
-        node_opts,
-        stats,
-    }
+    val_reprs
 }
 
 struct RegionOptState<'a> {
     module: &'a ZirModule,
     rc_plan: &'a ModuleRcPlan,
     val_reprs: &'a DenseMap<ValueId, ValRepr>,
+    forced_boxed: &'a [bool],
     use_counts: &'a mut [u32],
     known_consts: DenseMap<ValueId, Option<ConstScalar>>,
     known_bounds: DenseMap<ValueId, Option<(i128, i128)>>,
@@ -259,7 +279,8 @@ fn select_val_repr(fact: Option<&EdgeFact>) -> ValRepr {
     match &f.ty {
         ZirType::Unit | ZirType::State(_) => ValRepr::UnboxedUnit,
         ZirType::Bool => ValRepr::UnboxedBool,
-        ZirType::F64 | ZirType::F32 => ValRepr::UnboxedF64,
+        ZirType::F32 => ValRepr::UnboxedF32,
+        ZirType::F64 => ValRepr::UnboxedF64,
         ZirType::Atom(Some(_)) => ValRepr::UnboxedAtom,
         ZirType::Int if f.domain.as_ref().is_some_and(domain_fits_signed_i64) => {
             ValRepr::UnboxedI64
@@ -270,13 +291,16 @@ fn select_val_repr(fact: Option<&EdgeFact>) -> ValRepr {
 
 fn seed_value_facts(
     module: &ZirModule,
+    forced_boxed: &[bool],
     known_consts: &mut DenseMap<ValueId, Option<ConstScalar>>,
     known_bounds: &mut DenseMap<ValueId, Option<(i128, i128)>>,
 ) {
     for (vid, _) in module.values.iter_enumerated() {
         let mut c = None;
         let mut b = None;
-        if let Some(fact) = module.edge_fact(vid)
+        let tainted = forced_boxed.get(vid.index()).copied().unwrap_or(false);
+        if !tainted
+            && let Some(fact) = module.edge_fact(vid)
             && fact.ty == ZirType::Int
             && let Some(dom) = &fact.domain
         {
@@ -347,6 +371,7 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
                     .gamma_branches(branches)
                     .map_or(0, <[RegionId]>::len);
                 if let Some(&sel) = inputs.first()
+                    && !st.forced_boxed.get(sel.index()).copied().unwrap_or(false)
                     && let Some(chosen) = static_gamma_choice(&st.known_consts, sel, br_count)
                 {
                     info.static_gamma_branch = Some(chosen);
@@ -411,6 +436,13 @@ fn analyze_prim_node(
     };
     if op == PrimOp::ArrayMake {
         st.known_array_len.insert(out, Some(inputs.len()));
+        return;
+    }
+    let any_tainted = st.forced_boxed.get(out.index()).copied().unwrap_or(false)
+        || inputs
+            .iter()
+            .any(|&v| st.forced_boxed.get(v.index()).copied().unwrap_or(false));
+    if any_tainted {
         return;
     }
     if op == PrimOp::ArrayGet

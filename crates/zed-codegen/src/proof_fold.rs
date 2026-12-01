@@ -2,14 +2,11 @@
 //! [`crate::proof_opts`].
 
 use zed_ds::{DenseMap, Id};
-use zed_num::Int;
-use zed_zir::{
-    ApplyTarget, ConstVal, DomainSummary, NodeKind, PrimOp, RegionId, ValueId, ZirModule,
-};
+use zed_num::{CanonF32, Int};
+use zed_zir::{ConstVal, DomainSummary, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::proof_opts::{ConstScalar, NodeOptInfo, OptStats};
 use crate::rt_arith::{zed_jit_i64_div_euclid, zed_jit_i64_rem_pos};
-use crate::ssa_entry::region_has_calls;
 
 pub(crate) fn domain_fits_signed_i64(dom: &DomainSummary) -> bool {
     domain_i128_bounds(dom)
@@ -18,7 +15,7 @@ pub(crate) fn domain_fits_signed_i64(dom: &DomainSummary) -> bool {
 
 pub(crate) fn domain_i128_bounds(dom: &DomainSummary) -> Option<(i128, i128)> {
     if dom.is_bottom {
-        return Some((0, 0));
+        return None;
     }
     if let Some(cong) = &dom.congruence
         && cong.modulus.is_zero()
@@ -89,8 +86,7 @@ pub(crate) fn record_const_val(
             known_consts.insert(out, Some(ConstScalar::F64Bits(f.get().to_bits())));
         }
         ConstVal::F32(f) => {
-            let bits = zed_num::CanonF64::new(f64::from(f.get())).get().to_bits();
-            known_consts.insert(out, Some(ConstScalar::F64Bits(bits)));
+            known_consts.insert(out, Some(ConstScalar::F32Bits(f.get().to_bits())));
         }
         _ => {}
     }
@@ -199,6 +195,12 @@ pub(crate) fn try_fold_prim(
         [a] => match (op, consts.get(*a).copied().flatten()?) {
             (PrimOp::Neg, ConstScalar::Int(x)) => x.checked_neg().map(ConstScalar::Int),
             (PrimOp::Abs, ConstScalar::Int(x)) => x.checked_abs().map(ConstScalar::Int),
+            (PrimOp::Neg, ConstScalar::F32Bits(b)) => Some(ConstScalar::F32Bits(
+                CanonF32::new(-f32::from_bits(b)).get().to_bits(),
+            )),
+            (PrimOp::Abs, ConstScalar::F32Bits(b)) => Some(ConstScalar::F32Bits(
+                CanonF32::new(f32::from_bits(b).abs()).get().to_bits(),
+            )),
             (PrimOp::Not, ConstScalar::Bool(b)) => Some(ConstScalar::Bool(!b)),
             (PrimOp::BitNot, ConstScalar::Int(x)) => Some(ConstScalar::Int(!x)),
             _ => None,
@@ -235,6 +237,22 @@ fn fold_binary_scalar(op: PrimOp, ca: ConstScalar, cb: ConstScalar) -> Option<Co
             PrimOp::BitXor => Some(ConstScalar::Int(x ^ y)),
             _ => None,
         },
+        (ConstScalar::F32Bits(xb), ConstScalar::F32Bits(yb)) => {
+            let (x, y) = (f32::from_bits(xb), f32::from_bits(yb));
+            match op {
+                PrimOp::Add => Some(ConstScalar::F32Bits(CanonF32::new(x + y).get().to_bits())),
+                PrimOp::Sub => Some(ConstScalar::F32Bits(CanonF32::new(x - y).get().to_bits())),
+                PrimOp::Mul => Some(ConstScalar::F32Bits(CanonF32::new(x * y).get().to_bits())),
+                PrimOp::Div => Some(ConstScalar::F32Bits(CanonF32::new(x / y).get().to_bits())),
+                PrimOp::Eq => Some(ConstScalar::Bool(x == y)),
+                PrimOp::Ne => Some(ConstScalar::Bool(x != y)),
+                PrimOp::Lt => Some(ConstScalar::Bool(x < y)),
+                PrimOp::Le => Some(ConstScalar::Bool(x <= y)),
+                PrimOp::Gt => Some(ConstScalar::Bool(x > y)),
+                PrimOp::Ge => Some(ConstScalar::Bool(x >= y)),
+                _ => None,
+            }
+        }
         (ConstScalar::Bool(x), ConstScalar::Bool(y)) => match op {
             PrimOp::And => Some(ConstScalar::Bool(x && y)),
             PrimOp::Or => Some(ConstScalar::Bool(x || y)),
@@ -268,25 +286,78 @@ pub(crate) fn region_preorder(module: &ZirModule) -> Vec<RegionId> {
     let mut stack = Vec::new();
     for (_, func) in module.funcs.iter_enumerated() {
         stack.push(func.body);
+        drain_region_dfs(module, &mut visited, &mut stack, &mut order);
     }
     for (rid, _) in module.regions.iter_enumerated() {
         stack.push(rid);
+        drain_region_dfs(module, &mut visited, &mut stack, &mut order);
     }
+    order
+}
+
+fn drain_region_dfs(
+    module: &ZirModule,
+    visited: &mut [bool],
+    stack: &mut Vec<RegionId>,
+    order: &mut Vec<RegionId>,
+) {
     while let Some(rid) = stack.pop() {
         if visited.get(rid.index()).copied().unwrap_or(true) {
             continue;
         }
         visited[rid.index()] = true;
         order.push(rid);
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in reg.nodes.iter().rev() {
-                if let Some(node) = module.nodes.get(nid) {
-                    push_child_regions(module, node.kind, &mut stack);
-                }
+        for &nid in module
+            .regions
+            .get(rid)
+            .map_or(&[][..], |r| &r.nodes)
+            .iter()
+            .rev()
+        {
+            if let Some(node) = module.nodes.get(nid) {
+                push_child_regions(module, node.kind, stack);
             }
         }
     }
-    order
+}
+
+pub(crate) fn compute_region_has_calls(module: &ZirModule, order: &[RegionId]) -> Vec<bool> {
+    let mut has_calls = vec![false; module.regions.len()];
+    for &rid in order.iter().rev() {
+        let found = module.regions.get(rid).is_some_and(|reg| {
+            reg.nodes.iter().any(|&nid| {
+                module
+                    .nodes
+                    .get(nid)
+                    .is_some_and(|n| node_has_calls(module, n.kind, &has_calls))
+            })
+        });
+        has_calls[rid.index()] = found;
+    }
+    has_calls
+}
+
+fn node_has_calls(module: &ZirModule, kind: NodeKind, region_calls: &[bool]) -> bool {
+    let reg_call = |r: RegionId| region_calls.get(r.index()).copied().unwrap_or(true);
+    match kind {
+        NodeKind::Apply { .. } => true,
+        NodeKind::Gamma { branches } => module
+            .gamma_branches(branches)
+            .is_none_or(|brs| brs.iter().any(|&br| reg_call(br))),
+        NodeKind::Theta { body } => reg_call(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            reg_call(body)
+                || module
+                    .else_arms(arms)
+                    .is_none_or(|list| list.iter().any(|a| reg_call(a.handler)))
+                || default_arm.is_some_and(reg_call)
+        }
+        _ => false,
+    }
 }
 
 fn push_child_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>) {
@@ -312,55 +383,4 @@ fn push_child_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<Region
         }
         _ => {}
     }
-}
-
-pub(crate) fn collect_stack_guarded_boxed_values(module: &ZirModule) -> Vec<bool> {
-    let mut boxed = vec![false; module.values.len()];
-    let mut func_calls = vec![false; module.funcs.len()];
-    for (fid, fdef) in module.funcs.iter_enumerated() {
-        if region_has_calls(module, fdef.body) {
-            func_calls[fid.index()] = true;
-            if let Some(reg) = module.regions.get(fdef.body) {
-                for &rvid in &reg.results {
-                    boxed[rvid.index()] = true;
-                }
-            }
-        }
-    }
-    for (nid, node) in module.nodes.iter_enumerated() {
-        let may_overflow = match node.kind {
-            NodeKind::Apply {
-                target: ApplyTarget::Indirect,
-            } => true,
-            NodeKind::Apply {
-                target: ApplyTarget::Direct(fid),
-            } => func_calls.get(fid.index()).copied().unwrap_or(true),
-            NodeKind::Gamma { branches } => module
-                .gamma_branches(branches)
-                .unwrap_or(&[])
-                .iter()
-                .any(|&br| region_has_calls(module, br)),
-            NodeKind::Theta { body } => region_has_calls(module, body),
-            NodeKind::ElseHandle {
-                body,
-                arms,
-                default_arm,
-            } => {
-                region_has_calls(module, body)
-                    || module
-                        .else_arms(arms)
-                        .unwrap_or(&[])
-                        .iter()
-                        .any(|a| region_has_calls(module, a.handler))
-                    || default_arm.is_some_and(|d| region_has_calls(module, d))
-            }
-            _ => false,
-        };
-        if may_overflow {
-            for &ovid in module.node_outputs(nid).unwrap_or(&[]) {
-                boxed[ovid.index()] = true;
-            }
-        }
-    }
-    boxed
 }

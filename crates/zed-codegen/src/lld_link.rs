@@ -4,15 +4,16 @@
 //! `libzed_aot_rt.a` static archive with `--gc-sections` and optional `--strip-all`,
 //! producing `< 1 MB` standalone native binaries containing zero compiler crates.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static TMP_OBJ_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TMP_OBJ_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::obj_emit::AotObject;
-use crate::rt_archive::{RuntimeArchiveConfig, ensure_runtime_archive};
+use crate::rt_archive::{RuntimeArchiveCache, RuntimeArchiveConfig, ensure_runtime_archive};
 use crate::{CodegenError, LinkerKind, io_err, link_err};
 
 /// Configuration for [`link_executable`].
@@ -57,7 +58,7 @@ pub struct LinkedBinary {
     pub archive_cache_hit: bool,
 }
 
-struct TempObjGuard(PathBuf);
+pub(crate) struct TempObjGuard(PathBuf);
 
 impl Drop for TempObjGuard {
     fn drop(&mut self) {
@@ -76,23 +77,40 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CodegenError> {
 /// at `config.output_path`.
 pub fn link_executable(obj: &AotObject, config: &LinkConfig) -> Result<LinkedBinary, CodegenError> {
     let archive = ensure_runtime_archive(&config.archive)?;
-    ensure_parent_dir(&config.output_path)?;
+    link_with_archive(obj, config, &archive)
+}
 
-    let tmp_obj = TempObjGuard(temp_object_path(&config.output_path));
-    fs::write(&tmp_obj.0, &obj.bytes).map_err(io_err)?;
+/// Links `obj` using an explicit caller-owned [`RuntimeArchiveCache`] to avoid
+/// repeated source hashing and `rustc --version` probes across multiple links.
+pub fn link_executable_with_cache(
+    obj: &AotObject,
+    config: &LinkConfig,
+    cache: &mut RuntimeArchiveCache,
+) -> Result<LinkedBinary, CodegenError> {
+    let archive = cache.ensure(&config.archive)?;
+    link_with_archive(obj, config, &archive)
+}
+
+fn link_with_archive(
+    obj: &AotObject,
+    config: &LinkConfig,
+    archive: &crate::rt_archive::RuntimeArchive,
+) -> Result<LinkedBinary, CodegenError> {
+    ensure_parent_dir(&config.output_path)?;
+    let tmp_obj = create_temp_object(&config.output_path, &obj.bytes)?;
 
     let mut cmd = Command::new("cc");
     if config.linker == LinkerKind::Lld {
-        cmd.arg("-fuse-ld=lld");
+        cmd.arg("-fuse-ld=lld").arg("-Wl,--icf=safe");
     }
     cmd.args(["-Wl,--gc-sections", "-Wl,--as-needed"]);
     if config.strip {
         cmd.arg("-Wl,--strip-all");
     }
-    cmd.arg(&tmp_obj.0)
-        .arg(&archive.archive_path)
+    cmd.arg(safe_cc_path(&tmp_obj.0))
+        .arg(safe_cc_path(&archive.archive_path))
         .args(["-lpthread", "-ldl", "-lm", "-o"])
-        .arg(&config.output_path);
+        .arg(safe_cc_path(&config.output_path));
 
     let out = cmd.output().map_err(link_err)?;
     if !out.status.success() {
@@ -113,9 +131,42 @@ pub fn link_executable(obj: &AotObject, config: &LinkConfig) -> Result<LinkedBin
     })
 }
 
-fn temp_object_path(output: &Path) -> PathBuf {
-    let seq = TMP_OBJ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut p = output.to_path_buf().into_os_string();
-    p.push(format!(".{}.{seq}.o", std::process::id()));
-    PathBuf::from(p)
+pub(crate) fn safe_cc_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub(crate) fn temp_parent_dir(output: &Path) -> &Path {
+    match output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p,
+        None => Path::new("."),
+    }
+}
+
+pub(crate) fn create_temp_object(
+    output: &Path,
+    bytes: &[u8],
+) -> Result<TempObjGuard, CodegenError> {
+    let parent = temp_parent_dir(output);
+    let pid = std::process::id();
+    loop {
+        let seq = TMP_OBJ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("zed_link_tmp_{pid}_{seq}.o"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let guard = TempObjGuard(candidate);
+                file.write_all(bytes).map_err(io_err)?;
+                return Ok(guard);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(io_err(err)),
+        }
+    }
 }

@@ -454,12 +454,30 @@ fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
             bin(PrimOp::BitAnd, Word::bool(true), Word::bool(false)),
             Word::atom(at.type_mismatch)
         );
+        let shl_2000 = bin(PrimOp::Shl, Word::int(1), Word::int(2000));
         assert_eq!(
-            bin(PrimOp::Shl, Word::int(1), Word::int(2000)),
+            word_to_int(&rt, shl_2000),
+            Some(Int::from_bigint(Int::from(1).as_bigint() << 2000_usize))
+        );
+        rt.heap.dec_rc(shl_2000).unwrap();
+        assert_eq!(
+            bin(PrimOp::Shr, Word::int(1), Word::int(2000)),
+            Word::int(0)
+        );
+        assert_eq!(
+            bin(PrimOp::Shr, Word::int(-1), Word::int(2000)),
+            Word::int(-1)
+        );
+        assert_eq!(
+            bin(PrimOp::Shl, Word::int(1), Word::int(2_000_000)),
+            Word::atom(at.int_overflow)
+        );
+        assert_eq!(
+            bin(PrimOp::Shl, Word::int(1), Word::int(-1)),
             Word::atom(at.invalid)
         );
         assert_eq!(
-            bin(PrimOp::Shr, Word::int(1), Word::int(2000)),
+            bin(PrimOp::Shr, Word::int(1), Word::int(-1)),
             Word::atom(at.invalid)
         );
         assert_eq!(

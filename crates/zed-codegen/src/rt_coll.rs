@@ -164,6 +164,41 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_push_owned(
     }
 }
 
+pub(crate) fn seq_len_checked(c: &RtContext, word: Word) -> Option<u64> {
+    match c.heap.header(word).ok()?.tag {
+        ObjTag::PVecRoot => c.heap.pvec_len(word).ok(),
+        ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u64),
+        _ => None,
+    }
+}
+
+pub(crate) fn seq_items_vec(c: &RtContext, word: Word) -> Vec<Word> {
+    match c.heap.header(word).map(|h| h.tag) {
+        Ok(ObjTag::PVecRoot) => c.heap.pvec_to_vec(word).unwrap_or_default(),
+        Ok(ObjTag::Array) => c
+            .heap
+            .array_items(word)
+            .map_or_else(|_| Vec::new(), <[Word]>::to_vec),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) enum PreflightIdx {
+    Valid(u64),
+    TypeMismatch,
+    OutOfBounds,
+}
+
+pub(crate) fn preflight_seq_set_index(c: &RtContext, len: u64, idx_w: Word) -> PreflightIdx {
+    let Some(idx_int) = word_to_int(c, idx_w) else {
+        return PreflightIdx::TypeMismatch;
+    };
+    match idx_int.to_i64().and_then(|n| u64::try_from(n).ok()) {
+        Some(i) if i < len => PreflightIdx::Valid(i),
+        _ => PreflightIdx::OutOfBounds,
+    }
+}
+
 /// Persistent vector pop `(arr) -> (new_arr, last) | #empty`, consuming owned `arr`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PVec pop")]
 pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_owned(
@@ -183,6 +218,14 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_owned(
     if user_atom_id_of(c, arr).is_some() {
         return arr;
     }
+    let Some(len) = seq_len_checked(c, arr) else {
+        let _ = c.heap.dec_rc(arr);
+        return Word::atom(tbl.type_mismatch);
+    };
+    if len == 0 {
+        let _ = c.heap.dec_rc(arr);
+        return Word::atom(tbl.empty);
+    }
     let pv = match ensure_pvec_owned(c, arr) {
         Ok(w) => w,
         Err(ref err) => {
@@ -190,10 +233,6 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_owned(
             return rt_err_atom(tbl, err);
         }
     };
-    if c.heap.pvec_len(pv).ok() == Some(0) {
-        let _ = c.heap.dec_rc(pv);
-        return Word::atom(tbl.empty);
-    }
     match c.heap.pvec_pop(pv) {
         Ok((new_vec, popped)) => {
             let res = c.heap.alloc_tuple(&[new_vec, popped]);
@@ -242,6 +281,24 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_set_owned(
         let _ = c.heap.dec_rc(val);
         return merged;
     }
+    let Some(len) = seq_len_checked(c, arr) else {
+        let _ = c.heap.dec_rc(arr);
+        let _ = c.heap.dec_rc(val);
+        return Word::atom(tbl.type_mismatch);
+    };
+    let idx = match preflight_seq_set_index(c, len, idx_w) {
+        PreflightIdx::Valid(i) => i,
+        PreflightIdx::TypeMismatch => {
+            let _ = c.heap.dec_rc(arr);
+            let _ = c.heap.dec_rc(val);
+            return Word::atom(tbl.type_mismatch);
+        }
+        PreflightIdx::OutOfBounds => {
+            let _ = c.heap.dec_rc(arr);
+            let _ = c.heap.dec_rc(val);
+            return Word::atom(tbl.out_of_bounds);
+        }
+    };
     let pv = match ensure_pvec_owned(c, arr) {
         Ok(w) => w,
         Err(ref err) => {
@@ -249,16 +306,6 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_set_owned(
             let _ = c.heap.dec_rc(val);
             return rt_err_atom(tbl, err);
         }
-    };
-    let Some(idx_int) = word_to_int(c, idx_w) else {
-        let _ = c.heap.dec_rc(pv);
-        let _ = c.heap.dec_rc(val);
-        return Word::atom(tbl.type_mismatch);
-    };
-    let Some(idx) = idx_int.to_i64().and_then(|n| u64::try_from(n).ok()) else {
-        let _ = c.heap.dec_rc(pv);
-        let _ = c.heap.dec_rc(val);
-        return Word::atom(tbl.out_of_bounds);
     };
     match c.heap.pvec_set(pv, idx, val) {
         Ok(out) => {
@@ -300,41 +347,54 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
         let _ = c.heap.dec_rc(rhs);
         return merged;
     }
-    let mut acc = match ensure_pvec_owned(c, lhs) {
-        Ok(w) => w,
-        Err(ref err) => {
-            let _ = c.heap.dec_rc(lhs);
-            let _ = c.heap.dec_rc(rhs);
-            return rt_err_atom(tbl, err);
-        }
+    let (Some(llen), Some(rlen)) = (seq_len_checked(c, lhs), seq_len_checked(c, rhs)) else {
+        let _ = c.heap.dec_rc(lhs);
+        let _ = c.heap.dec_rc(rhs);
+        return Word::atom(tbl.type_mismatch);
     };
-    let rhs_pv = match ensure_pvec_owned(c, rhs) {
-        Ok(w) => w,
-        Err(ref err) => {
-            let _ = c.heap.dec_rc(acc);
-            let _ = c.heap.dec_rc(rhs);
-            return rt_err_atom(tbl, err);
-        }
-    };
-    if c.heap.pvec_len(rhs_pv).unwrap_or(0) == 0 {
-        let _ = c.heap.dec_rc(rhs_pv);
-        return acc;
-    }
-    if c.heap.pvec_len(acc).unwrap_or(0) == 0 {
-        let _ = c.heap.dec_rc(acc);
-        return rhs_pv;
-    }
-    let r_items = c.heap.pvec_to_vec(rhs_pv).unwrap_or_default();
-    for item in r_items {
-        match c.heap.pvec_push(acc, item) {
-            Ok(next) => acc = next,
+    if rlen == 0 {
+        let _ = c.heap.dec_rc(rhs);
+        return match ensure_pvec_owned(c, lhs) {
+            Ok(w) => w,
             Err(ref err) => {
-                let _ = c.heap.dec_rc(acc);
-                let _ = c.heap.dec_rc(rhs_pv);
-                return rt_err_atom(tbl, err);
+                let _ = c.heap.dec_rc(lhs);
+                rt_err_atom(tbl, err)
+            }
+        };
+    }
+    if llen == 0 {
+        let _ = c.heap.dec_rc(lhs);
+        return match ensure_pvec_owned(c, rhs) {
+            Ok(w) => w,
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(rhs);
+                rt_err_atom(tbl, err)
+            }
+        };
+    }
+    let lhs_unique_pvec = c.heap.header(lhs).is_ok_and(|h| h.tag == ObjTag::PVecRoot)
+        && c.heap.is_unique(lhs)
+        && llen >= rlen;
+    if lhs_unique_pvec {
+        let mut acc = lhs;
+        let r_items = seq_items_vec(c, rhs);
+        for item in r_items {
+            match c.heap.pvec_push(acc, item) {
+                Ok(next) => acc = next,
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(acc);
+                    let _ = c.heap.dec_rc(rhs);
+                    return rt_err_atom(tbl, err);
+                }
             }
         }
+        let _ = c.heap.dec_rc(rhs);
+        return acc;
     }
-    let _ = c.heap.dec_rc(rhs_pv);
-    acc
+    let mut combined = seq_items_vec(c, lhs);
+    combined.extend(seq_items_vec(c, rhs));
+    let out = or_rt_err(tbl, c.heap.alloc_pvec(&combined));
+    let _ = c.heap.dec_rc(lhs);
+    let _ = c.heap.dec_rc(rhs);
+    out
 }

@@ -200,20 +200,13 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
     fs::create_dir_all(fake_ws.join("crates/zed-codegen/src"))?;
     fs::write(fake_ws.join("crates/zed-num/src/lib.rs"), "")?;
 
-    // 3a. Directory named bad.rs inside zed-rt/src triggers EISDIR on fs::read
-    let bad_rs_dir = fake_ws.join("crates/zed-rt/src/bad.rs");
-    fs::create_dir_all(&bad_rs_dir)?;
-    assert!(matches!(
-        ensure_runtime_archive(&RuntimeArchiveConfig {
-            cache_dir: Some(tmp.0.join("cache")),
-            workspace_root: Some(fake_ws.clone()),
-        }),
-        Err(CodegenError::Io(_))
-    ));
-    fs::remove_dir_all(&bad_rs_dir)?;
+    // 3a. Nested .rs directory traversal succeeds and missing Cargo.lock / Cargo.toml / rt_shims fails
+    let nested_dir = fake_ws.join("crates/zed-rt/src/nested");
+    fs::create_dir_all(&nested_dir)?;
+    fs::write(nested_dir.join("helper.rs"), "// nested")?;
     fs::write(fake_ws.join("crates/zed-rt/src/lib.rs"), "")?;
 
-    // 3b. Missing rt_shims.rs fails during archive key hashing
+    // 3b. Missing Cargo.lock / Cargo.toml / rt_shims.rs fails during archive key hashing
     assert!(matches!(
         ensure_runtime_archive(&RuntimeArchiveConfig {
             cache_dir: Some(tmp.0.join("cache")),
@@ -234,7 +227,19 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         fs::write(fake_ws.join("crates/zed-codegen/src").join(f), "")?;
     }
 
-    // 3c. Existing regular file passed as cache_dir fails on create_dir_all(stage/src)
+    // 3c. Missing Cargo.lock fails during archive key hashing
+    assert!(matches!(
+        ensure_runtime_archive(&RuntimeArchiveConfig {
+            cache_dir: Some(tmp.0.join("cache")),
+            workspace_root: Some(fake_ws.clone()),
+        }),
+        Err(CodegenError::Io(_))
+    ));
+    fs::write(fake_ws.join("Cargo.lock"), "")?;
+    fs::write(fake_ws.join("crates/zed-rt/Cargo.toml"), "invalid = [")?;
+    fs::write(fake_ws.join("crates/zed-num/Cargo.toml"), "invalid = [")?;
+
+    // 3d. Existing regular file passed as cache_dir fails on create_dir_all(stage/src)
     let blocker_file = tmp.0.join("not_a_dir");
     fs::write(&blocker_file, "x")?;
     assert!(matches!(
@@ -245,18 +250,7 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         Err(CodegenError::Io(_))
     ));
 
-    // 3d. Missing Cargo.lock fails on fs::copy
-    assert!(matches!(
-        ensure_runtime_archive(&RuntimeArchiveConfig {
-            cache_dir: Some(tmp.0.join("cache")),
-            workspace_root: Some(fake_ws.clone()),
-        }),
-        Err(CodegenError::Io(_))
-    ));
-
     // 3e. Broken Cargo.toml fails cargo build cleanly and removes stage dir
-    fs::write(fake_ws.join("Cargo.lock"), "")?;
-    fs::write(fake_ws.join("crates/zed-rt/Cargo.toml"), "invalid = [")?;
     let fail = ensure_runtime_archive(&RuntimeArchiveConfig {
         cache_dir: Some(tmp.0.join("cache")),
         workspace_root: Some(fake_ws),

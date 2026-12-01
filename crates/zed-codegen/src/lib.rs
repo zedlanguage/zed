@@ -7,14 +7,19 @@ pub mod abi_map;
 pub mod closure_gen;
 pub mod coll_ops;
 pub mod dwarf5;
+mod dwarf5_read;
 pub mod jit;
+#[cfg(test)]
+mod lib_tests;
 pub mod lld_link;
 pub mod match_gen;
 mod match_plan;
 pub mod obj_emit;
 mod proof_fold;
 pub mod proof_opts;
+mod proof_taint;
 pub mod rt_archive;
+mod rt_archive_src;
 pub mod rt_arith;
 pub mod rt_atoms;
 pub mod rt_cmp;
@@ -36,8 +41,10 @@ pub mod rt_symbols;
 mod rt_unit_tests;
 mod ssa_coll;
 pub mod ssa_ctrl;
+mod ssa_ctrl_branch;
 mod ssa_entry;
 pub mod ssa_lower;
+mod ssa_ports;
 pub mod ssa_prim;
 mod ssa_restitute;
 mod ssa_restitute_ops;
@@ -46,7 +53,8 @@ mod tail_lower;
 
 use std::path::Path;
 
-use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, TrapCode, Value, types};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -60,7 +68,7 @@ use zed_zir::{FuncId, RcPlanError, ZirGraph, ZirOp};
 pub use abi_map::{AtomTable, SsaVal, ValRepr};
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
-pub use lld_link::{LinkConfig, LinkedBinary, link_executable};
+pub use lld_link::{LinkConfig, LinkedBinary, link_executable, link_executable_with_cache};
 pub use match_gen::dump_module_clif;
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
@@ -68,7 +76,9 @@ pub use obj_emit::{
     find_disallowed_symbols, inspect_elf_summary, list_elf_symbols,
 };
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
-pub use rt_archive::{RuntimeArchive, RuntimeArchiveConfig, ensure_runtime_archive};
+pub use rt_archive::{
+    RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, ensure_runtime_archive,
+};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 
 /// Code generation or linking error.
@@ -219,76 +229,133 @@ fn host_isa_with_pic(opt: OptLevel, is_pic: bool) -> Result<OwnedTargetIsa, Code
         .map_err(target_err)
 }
 
+fn checked_i64_binop(
+    builder: &mut FunctionBuilder<'_>,
+    op: ZirOp,
+    a: Value,
+    b: Value,
+) -> (Value, Value) {
+    let aw = builder.ins().sextend(types::I128, a);
+    let bw = builder.ins().sextend(types::I128, b);
+    let wide = match op {
+        ZirOp::AddI64 => builder.ins().iadd(aw, bw),
+        ZirOp::SubI64 => builder.ins().isub(aw, bw),
+        _ => builder.ins().imul(aw, bw),
+    };
+    let narrow = builder.ins().ireduce(types::I64, wide);
+    let back = builder.ins().sextend(types::I128, narrow);
+    let ovf = builder.ins().icmp(IntCC::NotEqual, wide, back);
+    (narrow, ovf)
+}
+
+fn build_root_i64_body(
+    func: &mut cranelift_codegen::ir::Function,
+    target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
+    root: &zed_zir::ZirRegion,
+    result_id: zed_zir::NodeId,
+    ovf_out_param: bool,
+) -> Result<(), CodegenError> {
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(func, &mut fb_ctx);
+    let entry = builder.create_block();
+    if ovf_out_param {
+        builder.append_block_params_for_function_params(entry);
+    }
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let ovf_ptr = ovf_out_param.then(|| builder.block_params(entry)[0]);
+
+    let mut any_ovf = builder.ins().iconst(types::I8, 0);
+    let mut values = Vec::with_capacity(root.nodes.len());
+    for node in &root.nodes {
+        let val = match (node.op, node.inputs.as_slice()) {
+            (ZirOp::ConstI64(v), []) => builder.ins().iconst(types::I64, v),
+            (ZirOp::ConstBool(b), []) => builder.ins().iconst(types::I64, i64::from(b)),
+            (op @ (ZirOp::AddI64 | ZirOp::SubI64 | ZirOp::MulI64), [a, b]) => {
+                let (v, ovf) =
+                    checked_i64_binop(&mut builder, op, values[a.0 as usize], values[b.0 as usize]);
+                any_ovf = builder.ins().bor(any_ovf, ovf);
+                v
+            }
+            (op, _) => return Err(CodegenError::UnsupportedOp(op)),
+        };
+        values.push(val);
+    }
+
+    if let Some(ptr) = ovf_ptr {
+        builder
+            .ins()
+            .store(MachMemFlags::trusted(), any_ovf, ptr, 0);
+    } else {
+        builder.ins().trapnz(any_ovf, TrapCode::INTEGER_OVERFLOW);
+    }
+    let ret_val = values[result_id.0 as usize];
+    builder.ins().return_(&[ret_val]);
+    builder.finalize(target_cfg);
+    Ok(())
+}
+
+fn init_root_i64_sig(sig: &mut cranelift_codegen::ir::Signature, ovf_out_param: bool) {
+    if ovf_out_param {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+}
+
 fn lower_root_i64<M: Module>(
     module: &mut M,
     graph: &ZirGraph,
+    ovf_out_param: bool,
 ) -> Result<cranelift_module::FuncId, CodegenError> {
     let root = graph.regions.first().ok_or(CodegenError::MissingResult)?;
     graph.validate()?;
     let result_id = root.result.ok_or(CodegenError::MissingResult)?;
 
     let mut sig = module.make_signature();
-    sig.returns.push(AbiParam::new(types::I64));
+    init_root_i64_sig(&mut sig, ovf_out_param);
     let func_id = module.declare_function("zed_root", Linkage::Export, &sig)?;
 
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
-    let mut fb_ctx = FunctionBuilderContext::new();
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let entry = builder.create_block();
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-
-        let mut values = Vec::with_capacity(root.nodes.len());
-        for node in &root.nodes {
-            let val = match (node.op, node.inputs.as_slice()) {
-                (ZirOp::ConstI64(v), []) => builder.ins().iconst(types::I64, v),
-                (ZirOp::ConstBool(b), []) => builder.ins().iconst(types::I64, i64::from(b)),
-                (ZirOp::AddI64, [a, b]) => builder
-                    .ins()
-                    .iadd(values[a.0 as usize], values[b.0 as usize]),
-                (ZirOp::SubI64, [a, b]) => builder
-                    .ins()
-                    .isub(values[a.0 as usize], values[b.0 as usize]),
-                (ZirOp::MulI64, [a, b]) => builder
-                    .ins()
-                    .imul(values[a.0 as usize], values[b.0 as usize]),
-                (op, _) => return Err(CodegenError::UnsupportedOp(op)),
-            };
-            values.push(val);
-        }
-
-        let ret_val = values[result_id.0 as usize];
-        builder.ins().return_(&[ret_val]);
-        builder.finalize(module.target_config());
-    }
-
+    build_root_i64_body(
+        &mut ctx.func,
+        module.target_config(),
+        root,
+        result_id,
+        ovf_out_param,
+    )?;
     module.define_function(func_id, &mut ctx)?;
     module.clear_context(&mut ctx);
     Ok(func_id)
 }
 
-/// Compiles a pure `i64` [`ZirGraph`] with Cranelift JIT and executes `zed_root`.
+/// Compiles a pure `i64` [`ZirGraph`] with Cranelift JIT and executes `zed_root`,
+/// returning `Err(CodegenError::Runtime(_))` on signed `i64` arithmetic overflow.
 pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError> {
     let isa = host_isa(opt)?;
     let builder = JITBuilder::with_isa(isa, default_libcall_names());
     let mut module = JITModule::new(builder);
-    let func_id = lower_root_i64(&mut module, graph)?;
+    let func_id = lower_root_i64(&mut module, graph, true)?;
     module.finalize_definitions()?;
 
     let code_ptr = module.get_finalized_function(func_id);
+    let mut overflowed: u8 = 0;
     #[expect(
         unsafe_code,
-        reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn() -> i64`"
+        reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
     )]
-    // SAFETY: `zed_root` was compiled with signature `() -> i64` in the default
-    // host calling convention and finalized above; `module` remains alive until
-    // after the call returns.
+    // SAFETY: `zed_root` was compiled with signature `(*mut u8) -> i64` in the default
+    // host calling convention and finalized above; `module` and `overflowed` remain
+    // alive until after the call returns.
     let result = unsafe {
-        let entry: extern "C" fn() -> i64 = std::mem::transmute(code_ptr);
-        entry()
+        let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
+        entry(&raw mut overflowed)
     };
+    if overflowed != 0 {
+        return Err(CodegenError::Runtime(
+            "signed i64 arithmetic overflow in eval_i64_jit".to_owned(),
+        ));
+    }
     Ok(result)
 }
 
@@ -297,185 +364,6 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
     let isa = host_isa(opt)?;
     let builder = ObjectBuilder::new(isa, "zed_unit", default_libcall_names())?;
     let mut module = ObjectModule::new(builder);
-    let _func_id = lower_root_i64(&mut module, graph)?;
+    let _func_id = lower_root_i64(&mut module, graph, false)?;
     module.finish().emit().map_err(backend_err)
-}
-
-#[cfg(test)]
-mod tests {
-    use object::{Object, ObjectSymbol};
-    use zed_zir::{NodeId, ZirNode, ZirRegion};
-
-    use super::*;
-
-    fn sample_graph() -> ZirGraph {
-        ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![
-                    ZirNode {
-                        op: ZirOp::ConstI64(6),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstI64(7),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::MulI64,
-                        inputs: vec![NodeId(0), NodeId(1)],
-                    },
-                ],
-                result: Some(NodeId(2)),
-            }],
-        }
-    }
-
-    #[test]
-    fn jit_compiles_and_executes_native_code() {
-        let g = sample_graph();
-        assert_eq!(eval_i64_jit(&g, OptLevel::Fast), Ok(42));
-        assert_eq!(eval_i64_jit(&g, OptLevel::Speed), Ok(42));
-
-        let arithmetic = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![
-                    ZirNode {
-                        op: ZirOp::ConstI64(50),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstI64(10),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::SubI64,
-                        inputs: vec![NodeId(0), NodeId(1)],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstBool(true),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::AddI64,
-                        inputs: vec![NodeId(2), NodeId(3)],
-                    },
-                ],
-                result: Some(NodeId(4)),
-            }],
-        };
-        assert_eq!(eval_i64_jit(&arithmetic, OptLevel::Fast), Ok(41));
-
-        let unsupported = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![ZirNode {
-                    op: ZirOp::MakeTuple,
-                    inputs: vec![],
-                }],
-                result: Some(NodeId(0)),
-            }],
-        };
-        assert_eq!(
-            eval_i64_jit(&unsupported, OptLevel::Fast),
-            Err(CodegenError::UnsupportedOp(ZirOp::MakeTuple))
-        );
-        let no_result = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![],
-                result: None,
-            }],
-        };
-        assert_eq!(
-            eval_i64_jit(&no_result, OptLevel::Fast),
-            Err(CodegenError::MissingResult)
-        );
-        let _linker = LinkerKind::detect();
-    }
-
-    #[test]
-    fn aot_emits_valid_elf_object_with_zed_root_symbol() {
-        let bytes = emit_object(&sample_graph(), OptLevel::Fast).unwrap();
-        let file = object::File::parse(&*bytes).unwrap();
-        let has_root = file
-            .symbols()
-            .any(|sym| sym.name().is_ok_and(|name| name == "zed_root"));
-        assert!(has_root);
-    }
-
-    #[test]
-    fn dwarf5_writer_and_srcloc_helpers_cover_constant_reloc_and_empty_funcs() {
-        use cranelift_codegen::ir::{MaybeRelSourceLoc, RelSourceLoc, SourceLoc};
-        use gimli::SectionId as GimliSection;
-        use gimli::write::{Address, Writer};
-        use zed_span::{BytePos, SourceMap, Span};
-
-        // Cover resolve_mach_srcloc for both absolute and relative source locs
-        let base = SourceLoc::new(10);
-        assert_eq!(
-            crate::ssa_entry::resolve_mach_srcloc(MaybeRelSourceLoc::abs(SourceLoc::new(4)), base),
-            SourceLoc::new(4)
-        );
-        let rel = RelSourceLoc::from_base_offset(base, SourceLoc::new(15));
-        assert_eq!(
-            crate::ssa_entry::resolve_mach_srcloc(MaybeRelSourceLoc::rel(rel), base),
-            SourceLoc::new(15)
-        );
-
-        // Cover ElfDwarfWriter Address::Constant and write_offset_at
-        let mut w = crate::dwarf5::ElfDwarfWriter::new();
-        w.write_address(Address::Constant(0x1234), 8).unwrap();
-        w.write_offset_at(0, 12, GimliSection::DebugStr, 4).unwrap();
-        assert_eq!(w.len(), 8);
-
-        // Cover emit_dwarf5_sections zero-size skip and empty line_locs span fallback
-        let isa = host_isa_pic(OptLevel::Fast).unwrap();
-        let builder =
-            ObjectBuilder::new(isa, "unit_dbg".to_owned(), default_libcall_names()).unwrap();
-        let mut obj_mod = ObjectModule::new(builder);
-        let sig = obj_mod.make_signature();
-        let f_span = obj_mod
-            .declare_function("f_span", Linkage::Local, &sig)
-            .unwrap();
-        let mut ctx = obj_mod.make_context();
-        ctx.func.signature = sig;
-        let mut fb_ctx = FunctionBuilderContext::new();
-        {
-            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-            let blk = fb.create_block();
-            fb.switch_to_block(blk);
-            fb.seal_block(blk);
-            fb.ins().return_(&[]);
-            fb.finalize(obj_mod.target_config());
-        }
-        obj_mod.define_function(f_span, &mut ctx).unwrap();
-        let mut product = obj_mod.finish();
-        let mut sm = SourceMap::new();
-        let fid = sm
-            .add_file("u.zed".to_owned(), "a\nb\n".to_owned())
-            .unwrap();
-        let dbg_funcs = vec![
-            crate::ssa_entry::FuncDebugInfo {
-                clif_id: f_span,
-                name: "f_zero".to_owned(),
-                span: Span::synthetic(),
-                code_size: 0,
-                line_locs: Vec::new(),
-            },
-            crate::ssa_entry::FuncDebugInfo {
-                clif_id: f_span,
-                name: "f_span".to_owned(),
-                span: Span::new(fid, BytePos(2), BytePos(3)),
-                code_size: 4,
-                line_locs: Vec::new(),
-            },
-        ];
-        let summary =
-            crate::dwarf5::emit_dwarf5_sections(&mut product, &dbg_funcs, Some(&sm), ".", "u")
-                .unwrap();
-        assert_eq!(summary.functions, 1);
-        assert_eq!(summary.line_rows, 1);
-        assert_eq!(
-            crate::lld_link::ensure_parent_dir(Path::new("bare_exe_name")),
-            Ok(())
-        );
-    }
 }

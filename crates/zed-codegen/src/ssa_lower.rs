@@ -20,6 +20,7 @@ use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
 use crate::ssa_ctrl::{
     emit_direct_apply, emit_else_handle, emit_gamma, emit_port_call, emit_theta,
 };
+pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{
     define_entry_wrapper, emit_rc_ops, func_specialized_sig, intern_blob_in_func,
@@ -39,6 +40,10 @@ pub struct LoweredModule {
     pub debug_funcs: Vec<FuncDebugInfo>,
     /// Count of self-recursive tail calls lowered to zero-frame loop jumps.
     pub tail_calls_lowered: usize,
+    /// `true` when the module compiled at least one `NodeKind::Lambda` trampoline.
+    pub has_lambdas: bool,
+    /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
+    pub has_indirect_apply: bool,
 }
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
@@ -81,6 +86,19 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub clif_dump: Option<String>,
     /// Running count of self-tail-calls lowered across top-level functions.
     pub tail_calls_lowered: usize,
+    /// Reusable per-function SSA value binding scratch table.
+    pub(crate) val_map_scratch: FuncValMap,
+}
+
+impl<M: Module> LowerModuleCtx<'_, M> {
+    pub(crate) fn take_val_map(&mut self) -> FuncValMap {
+        std::mem::take(&mut self.val_map_scratch)
+    }
+
+    pub(crate) fn return_val_map(&mut self, mut map: FuncValMap) {
+        map.clear();
+        self.val_map_scratch = map;
+    }
 }
 
 /// Per-function SSA lowering state holding one [`FunctionBuilder`].
@@ -92,7 +110,7 @@ pub struct FuncLowerCtx<'a, 'b, M: Module> {
     /// Current `ctx: *mut RtContext` SSA register (`I64`).
     pub ctx_val: Value,
     /// SSA register bindings for ZIR [`ValueId`]s (zero per-def stack slots).
-    pub val_map: DenseMap<ValueId, SsaVal>,
+    pub val_map: FuncValMap,
     /// Active zero-frame self-tail-call loop state for top-level functions.
     pub(crate) tail_loop: Option<TailLoopState>,
     /// Optional runtime `restitute_mask: I64` parameter inside `zed_fn_*_rest` companions.
@@ -203,16 +221,12 @@ pub fn lower_module_aot<M: Module>(
     lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|(m, _)| m)
 }
 
-fn lower_module_inner<M: Module>(
+fn declare_top_funcs<M: Module>(
     zir: &ZirModule,
-    rc: &ModuleRcPlan,
     opt: &ModuleOptPlan,
     clif: &mut M,
-    rt: RtSymbols,
-    atoms: AtomTable,
-    opts: LowerOpts<'_>,
-) -> Result<(LoweredModule, String), CodegenError> {
-    let mut funcs: DenseMap<FuncId, FuncMeta> = DenseMap::with_capacity(zir.funcs.len());
+) -> Result<DenseMap<FuncId, FuncMeta>, CodegenError> {
+    let mut funcs = DenseMap::with_capacity(zir.funcs.len());
     let wrap_sig = entry_wrapper_sig(clif);
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         let sig = func_specialized_sig(zir, opt, clif, fdef.body);
@@ -231,9 +245,31 @@ fn lower_module_inner<M: Module>(
             },
         );
     }
+    Ok(funcs)
+}
+
+fn lower_module_inner<M: Module>(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt: &ModuleOptPlan,
+    clif: &mut M,
+    rt: RtSymbols,
+    atoms: AtomTable,
+    opts: LowerOpts<'_>,
+) -> Result<(LoweredModule, String), CodegenError> {
+    let funcs = declare_top_funcs(zir, opt, clif)?;
 
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
+    let has_lambdas = !lambda_list.is_empty();
+    let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::Apply {
+                target: ApplyTarget::Indirect
+            }
+        )
+    });
     let mut mctx = LowerModuleCtx {
         zir,
         rc,
@@ -254,6 +290,7 @@ fn lower_module_inner<M: Module>(
         val_uses: crate::proof_opts::count_value_uses(zir),
         clif_dump: opts.capture_clif.then(String::new),
         tail_calls_lowered: 0,
+        val_map_scratch: FuncValMap::with_len(zir.values.len()),
     };
 
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -273,6 +310,8 @@ fn lower_module_inner<M: Module>(
         blobs: mctx.blobs,
         debug_funcs: mctx.debug_funcs,
         tail_calls_lowered: mctx.tail_calls_lowered,
+        has_lambdas,
+        has_indirect_apply,
     };
     Ok((lowered, dump))
 }
@@ -409,7 +448,7 @@ fn lower_node_kind<M: Module>(
     let first_repr = first_out_repr(fl, outputs);
     match kind {
         NodeKind::Const(cid) => emit_const(fl, cid, first_repr).map(|v| vec![v]),
-        NodeKind::Prim(op) => Ok(vec![emit_prim(fl, nid, op, inputs, first_repr, opt)]),
+        NodeKind::Prim(op) => emit_prim(fl, nid, op, inputs, first_repr, opt).map(|v| vec![v]),
         NodeKind::Lambda { .. } => {
             emit_lambda_alloc(fl, nid, inputs, opt.reuse_from).map(|v| vec![v])
         }
@@ -419,14 +458,29 @@ fn lower_node_kind<M: Module>(
         NodeKind::Apply {
             target: ApplyTarget::Indirect,
         } => emit_indirect_apply(fl, inputs, first_repr).map(|v| vec![v]),
-        NodeKind::Gamma { branches } => emit_gamma(fl, branches, inputs, outputs, opt),
+        NodeKind::Gamma { branches } => {
+            if outputs.is_empty() {
+                crate::ssa_ctrl::emit_gamma_outcome(
+                    fl,
+                    Some(nid),
+                    branches,
+                    inputs,
+                    outputs,
+                    opt,
+                    false,
+                )
+                .map(crate::tail_lower::RegionOutcome::into_values)
+            } else {
+                emit_gamma(fl, branches, inputs, outputs, opt)
+            }
+        }
         NodeKind::Theta { body } => emit_theta(fl, body, inputs, outputs),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => emit_else_handle(fl, rid, body, arms, default_arm, inputs, outputs),
-        NodeKind::PortCall { port, op } => Ok(emit_port_call(fl, port, op, inputs, outputs)),
+        NodeKind::PortCall { port, op } => emit_port_call(fl, port, op, inputs, outputs),
         NodeKind::LoadParam { index } => {
             let pvid = fl
                 .mctx

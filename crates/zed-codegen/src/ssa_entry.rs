@@ -7,18 +7,17 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId as ClifFuncId, Module};
-use zed_ds::DenseMap;
 use zed_intern::SymId;
 use zed_rt::tag;
 use zed_span::Span;
-use zed_zir::{NodeKind, OwnershipMode, PortOp, RcOp, RegionId, ValueId, ZirModule};
+use zed_zir::{OwnershipMode, RcOp, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{
     SsaVal, ValRepr, box_to_word, convert_repr, entry_wrapper_sig, unbox_from_word,
 };
 use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region_outcome};
+use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
 use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
 use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
 
@@ -46,7 +45,14 @@ pub(crate) fn finish_top_func_body<M: Module>(
     needs_stack_guard: bool,
     target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
 ) -> Result<(), CodegenError> {
-    let outcome = lower_region_outcome(&mut fl, body, true)?;
+    let outcome = match lower_region_outcome(&mut fl, body, true) {
+        Ok(o) => o,
+        Err(err) => {
+            let val_map = fl.val_map;
+            fl.mctx.return_val_map(val_map);
+            return Err(err);
+        }
+    };
     seal_tail_loop_header(&mut fl);
     if let RegionOutcome::Value(results) = outcome {
         emit_tail_borrowed_exit_drops(&mut fl);
@@ -65,6 +71,8 @@ pub(crate) fn finish_top_func_body<M: Module>(
         fl.builder.ins().return_(&ret_raw);
     }
     fl.builder.finalize(target_cfg);
+    let val_map = fl.val_map;
+    fl.mctx.return_val_map(val_map);
     Ok(())
 }
 
@@ -162,47 +170,13 @@ pub(crate) fn emit_rc_ops<M: Module>(
     }
 }
 
-pub(crate) fn region_has_calls(zir: &ZirModule, root: RegionId) -> bool {
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
-        if let Some(reg) = zir.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(node) = zir.nodes.get(nid) {
-                    match node.kind {
-                        NodeKind::Apply { .. } => return true,
-                        NodeKind::Gamma { branches } => {
-                            stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
-                        }
-                        NodeKind::Theta { body } => stack.push(body),
-                        NodeKind::ElseHandle {
-                            body,
-                            arms,
-                            default_arm,
-                        } => {
-                            stack.push(body);
-                            for arm in zir.else_arms(arms).unwrap_or(&[]) {
-                                stack.push(arm.handler);
-                            }
-                            if let Some(def) = default_arm {
-                                stack.push(def);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 pub(crate) fn emit_stack_guard_prologue<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     builder: &mut FunctionBuilder<'_>,
     ctx_val: Value,
     body: RegionId,
     param_vids: &[ValueId],
-    val_map: &DenseMap<ValueId, SsaVal>,
+    val_map: &FuncValMap,
     rest_guard: Option<(Value, u64)>,
 ) {
     let enter_fn = mctx
@@ -260,16 +234,103 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
     builder.seal_block(body_blk);
 }
 
+pub(crate) const fn expected_word_tag(repr: ValRepr) -> Option<u64> {
+    match repr {
+        ValRepr::UnboxedUnit => Some(tag::UNIT),
+        ValRepr::UnboxedBool => Some(tag::BOOL),
+        ValRepr::UnboxedI64 => Some(tag::INT),
+        ValRepr::UnboxedF32 | ValRepr::UnboxedF64 => Some(tag::F64),
+        ValRepr::UnboxedAtom => Some(tag::ATOM),
+        ValRepr::BoxedWord => None,
+    }
+}
+
+pub(crate) fn param_i64_bounds(zir: &ZirModule, vid: ValueId, repr: ValRepr) -> Option<(i64, i64)> {
+    if repr != ValRepr::UnboxedI64 {
+        return None;
+    }
+    let dom = zir.edge_fact(vid)?.domain.as_ref()?;
+    let (lo, hi) = crate::proof_fold::domain_i128_bounds(dom)?;
+    let lo64 = i64::try_from(lo).ok()?;
+    let hi64 = i64::try_from(hi).ok()?;
+    (lo64 > i64::MIN || hi64 < i64::MAX).then_some((lo64, hi64))
+}
+
+fn emit_wrapper_tag_guard<M: Module>(
+    mctx: &mut LowerModuleCtx<'_, M>,
+    builder: &mut FunctionBuilder<'_>,
+    ctx_val: Value,
+    args_ptr: Value,
+    param_specs: &[(ValRepr, Option<(i64, i64)>)],
+    param_modes: &[OwnershipMode],
+) -> Vec<(ValRepr, Value, Value)> {
+    let mf = MachMemFlags::trusted();
+    let mut loaded_args = Vec::with_capacity(param_specs.len());
+    let mut tag_ok: Option<Value> = None;
+    for (idx, &(repr, bounds)) in param_specs.iter().enumerate() {
+        let off = (idx * 16) as i32;
+        let wt = builder.ins().load(types::I64, mf, args_ptr, off);
+        let wp = builder.ins().load(types::I64, mf, args_ptr, off + 8);
+        if let Some(want_tag) = expected_word_tag(repr) {
+            let want = builder.ins().iconst(types::I64, want_tag as i64);
+            let mut ok = builder.ins().icmp(IntCC::Equal, wt, want);
+            if let Some((lo, hi)) = bounds {
+                let lo_v = builder.ins().iconst(types::I64, lo);
+                let hi_v = builder.ins().iconst(types::I64, hi);
+                let ge = builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, wp, lo_v);
+                let le = builder.ins().icmp(IntCC::SignedLessThanOrEqual, wp, hi_v);
+                let in_range = builder.ins().band(ge, le);
+                ok = builder.ins().band(ok, in_range);
+            }
+            tag_ok = Some(match tag_ok {
+                Some(prev) => builder.ins().band(prev, ok),
+                None => ok,
+            });
+        }
+        loaded_args.push((repr, wt, wp));
+    }
+    if let Some(all_ok) = tag_ok {
+        let call_blk = builder.create_block();
+        let mismatch_blk = builder.create_block();
+        builder.ins().brif(all_ok, call_blk, &[], mismatch_blk, &[]);
+        builder.switch_to_block(mismatch_blk);
+        builder.seal_block(mismatch_blk);
+        let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
+        for (idx, &(_, wt, wp)) in loaded_args.iter().enumerate() {
+            if param_modes.get(idx).copied() == Some(OwnershipMode::Owned) {
+                builder.ins().call(dec, &[ctx_val, wt, wp]);
+            }
+        }
+        let mt = builder.ins().iconst(types::I64, tag::ATOM as i64);
+        let mp = builder
+            .ins()
+            .iconst(types::I64, i64::from(mctx.atoms.type_mismatch));
+        builder.ins().return_(&[mt, mp]);
+        builder.switch_to_block(call_blk);
+        builder.seal_block(call_blk);
+    }
+    loaded_args
+}
+
 pub(crate) fn define_entry_wrapper<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     meta: FuncMeta,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), CodegenError> {
     let reg = crate::need(mctx.zir.regions.get(meta.body), "missing wrapper region")?;
-    let param_reprs: Vec<ValRepr> = reg.params.iter().map(|&p| mctx.opt.repr(p)).collect();
+    let param_specs: Vec<(ValRepr, Option<(i64, i64)>)> = reg
+        .params
+        .iter()
+        .map(|&p| {
+            let repr = mctx.opt.repr(p);
+            (repr, param_i64_bounds(mctx.zir, p, repr))
+        })
+        .collect();
+    let param_modes: Vec<OwnershipMode> = mctx.rc.func_params(meta.zir_id).to_vec();
     let ret_reprs: Vec<ValRepr> = reg.results.iter().map(|&r| mctx.opt.repr(r)).collect();
     let target_cfg = mctx.clif.target_config();
-    let mf = MachMemFlags::trusted();
 
     let mut ctx = mctx.clif.make_context();
     ctx.func.signature = entry_wrapper_sig(mctx.clif);
@@ -282,11 +343,11 @@ pub(crate) fn define_entry_wrapper<M: Module>(
 
         let params = builder.block_params(entry).to_vec();
         let (ctx_val, args_ptr, args_len) = (params[0], params[1], params[2]);
-        let expected = builder.ins().iconst(types::I64, param_reprs.len() as i64);
+        let expected = builder.ins().iconst(types::I64, param_specs.len() as i64);
         let ok = builder.ins().icmp(IntCC::Equal, args_len, expected);
-        let call_blk = builder.create_block();
+        let check_blk = builder.create_block();
         let bad_blk = builder.create_block();
-        builder.ins().brif(ok, call_blk, &[], bad_blk, &[]);
+        builder.ins().brif(ok, check_blk, &[], bad_blk, &[]);
 
         builder.switch_to_block(bad_blk);
         builder.seal_block(bad_blk);
@@ -296,14 +357,19 @@ pub(crate) fn define_entry_wrapper<M: Module>(
             .iconst(types::I64, i64::from(mctx.atoms.arity_mismatch));
         builder.ins().return_(&[et, ep]);
 
-        builder.switch_to_block(call_blk);
-        builder.seal_block(call_blk);
+        builder.switch_to_block(check_blk);
+        builder.seal_block(check_blk);
+        let loaded = emit_wrapper_tag_guard(
+            mctx,
+            &mut builder,
+            ctx_val,
+            args_ptr,
+            &param_specs,
+            &param_modes,
+        );
 
         let mut call_args = vec![ctx_val];
-        for (idx, &repr) in param_reprs.iter().enumerate() {
-            let off = (idx * 16) as i32;
-            let wt = builder.ins().load(types::I64, mf, args_ptr, off);
-            let wp = builder.ins().load(types::I64, mf, args_ptr, off + 8);
+        for (repr, wt, wp) in loaded {
             unbox_from_word(&mut builder, repr, wt, wp).push_values(&mut call_args);
         }
 
@@ -325,97 +391,6 @@ pub(crate) fn define_entry_wrapper<M: Module>(
     mctx.clif.define_function(meta.wrapper_id, &mut ctx)?;
     mctx.clif.clear_context(&mut ctx);
     Ok(())
-}
-
-/// Lowers `NodeKind::PortCall` to `zed-rt`'s `zed_rt_port_*` C-ABI symbols.
-pub fn emit_port_call<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    port: SymId,
-    op: PortOp,
-    inputs: &[ValueId],
-    outputs: &[ValueId],
-) -> Vec<SsaVal> {
-    match op {
-        PortOp::Read => {
-            let sym = fl.mctx.rt.port_stdin;
-            let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[fl.ctx_val]);
-            let (r0, r1) = {
-                let r = fl.builder.inst_results(call);
-                (r[0], r[1])
-            };
-            let v_repr = outputs
-                .first()
-                .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
-            let val = unbox_from_word(&mut fl.builder, v_repr, r0, r1);
-            vec![val, SsaVal::Unit]
-        }
-        PortOp::Push => {
-            let pv = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-            let (wt, wp) = box_to_word(&mut fl.builder, pv);
-            let sym = if port.0 == fl.mctx.atoms.stderr_port {
-                fl.mctx.rt.port_stderr
-            } else {
-                fl.mctx.rt.port_stdout
-            };
-            let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
-            let (r0, r1) = {
-                let r = fl.builder.inst_results(call);
-                (r[0], r[1])
-            };
-            let dec = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
-            fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-            fl.builder.ins().call(dec, &[fl.ctx_val, r0, r1]);
-            vec![SsaVal::Unit]
-        }
-        PortOp::Sync => emit_port_sync(fl, inputs, outputs),
-    }
-}
-
-fn emit_port_sync<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    inputs: &[ValueId],
-    outputs: &[ValueId],
-) -> Vec<SsaVal> {
-    let dec = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
-    for &inp in inputs.iter().skip(1) {
-        let v = fl.val(inp);
-        let (wt, wp) = box_to_word(&mut fl.builder, v);
-        fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-    }
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.port_clock, fl.builder.func);
-    let call = fl.builder.ins().call(callee, &[fl.ctx_val]);
-    let (r0, r1) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
-    if outputs.len() <= 1 {
-        fl.builder.ins().call(dec, &[fl.ctx_val, r0, r1]);
-        return vec![SsaVal::Unit];
-    }
-    let mut out = vec![SsaVal::Unit];
-    let inc = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
-    for (idx, &ov) in outputs.iter().skip(1).enumerate() {
-        if idx > 0 {
-            fl.builder.ins().call(inc, &[fl.ctx_val, r0, r1]);
-        }
-        let repr = fl.mctx.opt.repr(ov);
-        out.push(unbox_from_word(&mut fl.builder, repr, r0, r1));
-    }
-    out
 }
 
 pub(crate) fn resolve_mach_srcloc(loc: MaybeRelSourceLoc, base: SourceLoc) -> SourceLoc {

@@ -64,6 +64,11 @@ fn assert_o1_bytes(rep: &ScalingReport) {
         PREFERRED_RATIO,
         rep.work_ratio
     );
+    assert!(
+        rep.bytes_ratio.is_some(),
+        "{} must report a non-zero baseline bytes_ratio (got None): {rep:?}",
+        rep.name
+    );
     if let Some(br) = rep.bytes_ratio {
         assert!(
             br <= 1.25,
@@ -512,11 +517,12 @@ fn rc_restitute_and_dismantle_o1_heap_bytes_and_shared_persistence() -> TestRes 
             let mut rt = RtContext::new(32);
             let res = jit_v
                 .call_func(fid_vrun, &mut rt, &[Word::int(steps)])
-                .unwrap_or(Word::unit());
+                .expect("PVec restitute call must succeed");
             let allocs = rt.heap.stats().total_allocs;
             assert!(allocs <= 4, "PVec restitute loop allocated O(N): {allocs}");
             assert!(rt.heap.stats().total_reuses >= (steps as u64) / 4);
-            let _ = rt.heap.dec_rc(res);
+            assert_eq!(rt.heap.pvec_get(res, 1).expect("pvec_get"), Word::int(1));
+            rt.heap.dec_rc(res).expect("dec_rc");
             assert_eq!(rt.heap.live_objects(), 0);
             black_box(allocs);
         },
@@ -563,13 +569,17 @@ fn rc_restitute_and_dismantle_o1_heap_bytes_and_shared_persistence() -> TestRes 
             let mut rt = RtContext::new(32);
             let res = jit_m
                 .call_func(fid_mrun, &mut rt, &[Word::int(steps)])
-                .unwrap_or(Word::unit());
+                .expect("PMap restitute call must succeed");
             let allocs = rt.heap.stats().total_allocs;
             assert!(
                 allocs <= 20,
                 "PMap checked restitute loop allocated O(N): {allocs}"
             );
-            let _ = rt.heap.dec_rc(res);
+            assert_eq!(
+                rt.heap.pmap_get(res, Word::int(1)).expect("pmap_get"),
+                Some(Word::int(1))
+            );
+            rt.heap.dec_rc(res).expect("dec_rc");
             assert_eq!(rt.heap.live_objects(), 0);
             black_box(allocs);
         },
@@ -620,14 +630,16 @@ fn rc_restitute_and_dismantle_o1_heap_bytes_and_shared_persistence() -> TestRes 
                 let mut rt = RtContext::new(32);
                 let res = jit_r
                     .call_func(fid_rrun, &mut rt, &[Word::int(steps)])
-                    .unwrap_or(Word::unit());
+                    .expect("record restitute call must succeed");
                 let allocs = rt.heap.stats().total_allocs;
                 assert!(allocs <= 6, "{label} allocated O(N): {allocs}");
                 assert_eq!(
-                    rt.heap.record_get(res, f_cnt.0).ok(),
-                    Some(Word::int(steps))
+                    rt.heap.record_get(res, f_cnt.0).expect("record_get cnt"),
+                    Word::int(steps)
                 );
-                let _ = rt.heap.dec_rc(res);
+                let xs_w = rt.heap.record_get(res, f_xs.0).expect("record_get xs");
+                assert_eq!(rt.heap.pvec_get(xs_w, 1).expect("pvec_get"), Word::int(1));
+                rt.heap.dec_rc(res).expect("dec_rc");
                 assert_eq!(rt.heap.live_objects(), 0);
                 black_box(allocs);
             },

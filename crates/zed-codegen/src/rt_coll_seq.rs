@@ -8,7 +8,7 @@ use zed_num::Int;
 use zed_rt::{RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, builtin_atom};
 
 use crate::abi_map::AtomTable;
-use crate::rt_arith::{int_to_word, word_to_int};
+use crate::rt_arith::{int_to_word_with_atom, word_to_int};
 use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms, rt_err_atom};
 use crate::rt_shims::{atoms_ref, ctx_mut, slice_from_raw, user_atom_id_of};
 
@@ -252,7 +252,7 @@ pub(crate) unsafe extern "C" fn zed_jit_range_get(
         return Word::atom(tbl.out_of_bounds);
     }
     let out_i = Int::from(body.start).add(&i.mul(&Int::from(body.step)));
-    int_to_word(c, &out_i)
+    int_to_word_with_atom(c, &out_i, tbl.alloc_failed)
 }
 
 /// Membership test `val in range` matching `zed_kernel::IntRange::contains_int`.

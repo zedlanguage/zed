@@ -108,6 +108,8 @@ pub struct RtSymbols {
     pub pvec_set_restitute: ClifFuncId,
     /// `zed_jit_pvec_pop_restitute(ctx, atoms, mask, arr) -> Word` (§2.4.1)
     pub pvec_pop_restitute: ClifFuncId,
+    /// `zed_jit_translate_port_word(atoms, w) -> Word`
+    pub translate_port_word: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
 }
@@ -230,6 +232,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[I64, I64, I64, I64, I64],
         WORD,
     ),
+    ("zed_jit_translate_port_word", &[I64, I64, I64], WORD),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -241,42 +244,27 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_coll_rt_symbols(builder);
 }
 
+macro_rules! reg_syms {
+    ($builder:expr, $mod_path:ident => [$($sym:ident),* $(,)?]) => {
+        $( $builder.symbol(stringify!($sym), $mod_path::$sym as *const u8); )*
+    };
+}
+
 fn register_core_rt_symbols(builder: &mut JITBuilder) {
-    let entries: &[(&str, *const u8)] = &[
-        ("zed_rt_inc_rc", abi::zed_rt_inc_rc as *const u8),
-        ("zed_rt_dec_rc", abi::zed_rt_dec_rc as *const u8),
-        ("zed_rt_stack_enter", abi::zed_rt_stack_enter as *const u8),
-        ("zed_rt_stack_leave", abi::zed_rt_stack_leave as *const u8),
-        ("zed_rt_str_new", abi::zed_rt_str_new as *const u8),
-        ("zed_rt_str_concat", abi::zed_rt_str_concat as *const u8),
-        (
-            "zed_rt_closure_fn_ptr",
-            abi::zed_rt_closure_fn_ptr as *const u8,
-        ),
-        (
-            "zed_rt_closure_capture",
-            abi::zed_rt_closure_capture as *const u8,
-        ),
-        (
-            "zed_rt_port_stdout_write",
-            abi::zed_rt_port_stdout_write as *const u8,
-        ),
-        (
-            "zed_rt_port_stderr_write",
-            abi::zed_rt_port_stderr_write as *const u8,
-        ),
-        (
-            "zed_rt_port_stdin_read_line",
-            abi::zed_rt_port_stdin_read_line as *const u8,
-        ),
-        (
-            "zed_rt_port_clock_monotonic_ns",
-            abi::zed_rt_port_clock_monotonic_ns as *const u8,
-        ),
-    ];
-    for &(name, ptr) in entries {
-        builder.symbol(name, ptr);
-    }
+    reg_syms!(builder, abi => [
+        zed_rt_inc_rc,
+        zed_rt_dec_rc,
+        zed_rt_stack_enter,
+        zed_rt_stack_leave,
+        zed_rt_str_new,
+        zed_rt_str_concat,
+        zed_rt_closure_fn_ptr,
+        zed_rt_closure_capture,
+        zed_rt_port_stdout_write,
+        zed_rt_port_stderr_write,
+        zed_rt_port_stdin_read_line,
+        zed_rt_port_clock_monotonic_ns,
+    ]);
 }
 
 fn register_jit_coll_symbols(builder: &mut JITBuilder) {
@@ -428,6 +416,10 @@ fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
             "zed_jit_i64_rem_pos",
             rt_arith::zed_jit_i64_rem_pos as *const u8,
         ),
+        (
+            "zed_jit_translate_port_word",
+            rt_atoms::zed_jit_translate_port_word as *const u8,
+        ),
     ];
     for &(name, ptr) in entries {
         builder.symbol(name, ptr);
@@ -489,6 +481,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         tuple_refill: ids[44],
         pvec_set_restitute: ids[45],
         pvec_pop_restitute: ids[46],
+        translate_port_word: ids[47],
         coll: declare_coll_rt_symbols(module)?,
     })
 }

@@ -17,7 +17,6 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{
     FuncMeta, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
-    region_has_calls,
 };
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 pub(crate) use crate::ssa_restitute_ops::{
@@ -33,10 +32,17 @@ pub(crate) fn declare_restitute_funcs<M: Module>(
     opt: &ModuleOptPlan,
     clif: &mut M,
 ) -> Result<FastHashMap<FuncId, ClifFuncId>, CodegenError> {
+    validate_restitute_bitmask_limits(rc)?;
     let needed = collect_needed_restitute_funcs(zir, rc);
     let mut map = FastHashMap::default();
     for fid in needed {
         if let Some(fdef) = zir.funcs.get(fid) {
+            let pcount = zir.regions.get(fdef.body).map_or(0, |r| r.params.len());
+            if pcount >= 64 {
+                return Err(CodegenError::Backend(format!(
+                    "restitution requires fewer than 64 parameters (got {pcount})"
+                )));
+            }
             let mut sig = func_specialized_sig(zir, opt, clif, fdef.body);
             sig.params.push(AbiParam::new(types::I64));
             let cid =
@@ -47,7 +53,27 @@ pub(crate) fn declare_restitute_funcs<M: Module>(
     Ok(map)
 }
 
-fn collect_needed_restitute_funcs(zir: &ZirModule, rc: &ModuleRcPlan) -> BTreeSet<FuncId> {
+fn validate_restitute_bitmask_limits(rc: &ModuleRcPlan) -> Result<(), CodegenError> {
+    let cr = rc.callee_restitute();
+    let prop_bad = cr
+        .propagated_calls
+        .iter()
+        .any(|(&(_, slot), &parent_p)| slot >= 64 || parent_p >= 64);
+    let guard_bad = cr.guarded_drops.values().any(|&p| p >= 64)
+        || cr.guarded_unhandled_drops.values().any(|&p| p >= 64)
+        || cr.extra_callee_tag_drops.values().any(|&p| p >= 64);
+    if prop_bad || guard_bad {
+        return Err(CodegenError::Backend(
+            "restitution bitmask does not support parameter index >= 64".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_needed_restitute_funcs(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+) -> BTreeSet<FuncId> {
     let mut needed: BTreeSet<FuncId> = BTreeSet::new();
     let mut work: Vec<FuncId> = Vec::new();
     for &nid in rc.restituted_calls.keys() {
@@ -182,9 +208,12 @@ fn define_restitute_function<M: Module>(
         .iter()
         .map(|&r| mctx.opt.repr(r))
         .collect();
-    let needs_stack_guard = region_has_calls(mctx.zir, meta.body)
-        && result_reprs.len() == 1
-        && result_reprs[0] == ValRepr::BoxedWord;
+    let needs_stack_guard = mctx.opt.region_has_calls(meta.body);
+    if needs_stack_guard && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord) {
+        return Err(CodegenError::Backend(
+            "stack-guarded restitute companion must return a single boxed word".to_owned(),
+        ));
+    }
     let ovf_untouched = stack_overflow_untouched_mask(mctx, meta.zir_id, param_vids.len());
     let target_cfg = mctx.clif.target_config();
     let init_loc = if mctx.record_debug {
@@ -207,7 +236,7 @@ fn define_restitute_function<M: Module>(
         let raw_params = builder.block_params(entry).to_vec();
         let ctx_val = raw_params[0];
         let rest_mask = *crate::need(raw_params.last(), "missing restitute_mask param")?;
-        let mut val_map: DenseMap<ValueId, SsaVal> = DenseMap::with_capacity(mctx.zir.values.len());
+        let mut val_map = mctx.take_val_map();
         let mut pos = 1usize;
         for &pvid in &param_vids {
             val_map.insert(

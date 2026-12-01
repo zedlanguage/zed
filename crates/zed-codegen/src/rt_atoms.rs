@@ -1,12 +1,58 @@
 //! C-ABI runtime shims for failure-atom payloads, closure allocations, batch drops,
 //! and raw `Bytes` constants over [`zed_rt::RtContext`].
 
-use zed_rt::{RtContext, RtError, Word, builtin_atom};
+use zed_rt::{RtContext, RtError, Word, builtin_atom, tag};
 
-use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_RAT_TAG};
+use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
 use crate::rt_shims::{
     atoms_ref, ctx_mut, ctx_ref, or_alloc_failed, release_items, slice_from_raw, user_atom_id_of,
 };
+
+/// Encodes an atom with `0`, `1`, or `>= 2` payload words, preserving multi-element
+/// arity distinct from a single tuple payload via [`INTERNAL_MULTI_PAYLOAD_TAG`].
+pub fn encode_atom_payload(
+    ctx: &mut RtContext,
+    atom_id: u32,
+    items: &[Word],
+) -> Result<Word, RtError> {
+    match items {
+        [] => Ok(Word::atom(atom_id)),
+        [single] => ctx.heap.alloc_atom_payload(atom_id, *single),
+        many => {
+            let tup = ctx.heap.alloc_tuple(many)?;
+            let marker = match ctx.heap.alloc_atom_payload(INTERNAL_MULTI_PAYLOAD_TAG, tup) {
+                Ok(m) => {
+                    let _ = ctx.heap.dec_rc(tup);
+                    m
+                }
+                Err(err) => {
+                    let _ = ctx.heap.dec_rc(tup);
+                    return Err(err);
+                }
+            };
+            let out = ctx.heap.alloc_atom_payload(atom_id, marker);
+            let _ = ctx.heap.dec_rc(marker);
+            out
+        }
+    }
+}
+
+/// Decodes a bare, single-payload, or multi-payload user atom into `(atom_id, payloads)`
+/// without altering reference counts.
+#[must_use]
+pub fn decode_atom_payload(ctx: &RtContext, word: Word) -> Option<(u32, Vec<Word>)> {
+    if let Some(id) = word.as_atom() {
+        return Some((id, Vec::new()));
+    }
+    let id = user_atom_id_of(ctx, word)?;
+    let (_, pay) = ctx.heap.atom_payload_parts(word).ok()?;
+    if let Ok((INTERNAL_MULTI_PAYLOAD_TAG, inner)) = ctx.heap.atom_payload_parts(pay)
+        && let Ok(items) = ctx.heap.tuple_items(inner)
+    {
+        return Some((id, items.to_vec()));
+    }
+    Some((id, vec![pay]))
+}
 
 /// Allocates a payload-bearing atom consuming owned `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move atom wrapping")]
@@ -21,18 +67,7 @@ pub(crate) unsafe extern "C" fn zed_jit_atom_wrap_owned(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    let out = match items {
-        [] => Word::atom(atom_id),
-        [single] => or_alloc_failed(c.heap.alloc_atom_payload(atom_id, *single)),
-        many => match c.heap.alloc_tuple(many) {
-            Ok(tup) => {
-                let res = or_alloc_failed(c.heap.alloc_atom_payload(atom_id, tup));
-                let _ = c.heap.dec_rc(tup);
-                res
-            }
-            Err(_) => Word::atom(builtin_atom::ALLOC_FAILED),
-        },
-    };
+    let out = or_alloc_failed(encode_atom_payload(c, atom_id, items));
     release_items(c, items);
     out
 }
@@ -113,12 +148,56 @@ pub(crate) unsafe extern "C" fn zed_jit_atom_payload_owned(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     match c.heap.atom_payload_parts(word) {
-        Ok((id, payload)) if id != INTERNAL_RAT_TAG && id != INTERNAL_BYTES_TAG => {
-            let _ = c.heap.inc_rc(payload);
-            payload
+        Ok((id, payload))
+            if id != INTERNAL_RAT_TAG
+                && id != INTERNAL_BYTES_TAG
+                && id != INTERNAL_MULTI_PAYLOAD_TAG =>
+        {
+            let target = match c.heap.atom_payload_parts(payload) {
+                Ok((INTERNAL_MULTI_PAYLOAD_TAG, inner)) => inner,
+                _ => payload,
+            };
+            let _ = c.heap.inc_rc(target);
+            target
         }
         _ => Word::atom(at.type_mismatch),
     }
+}
+
+/// Translates `zed_rt::builtin_atom::*` IDs returned by `zed_rt_port_*` C-ABI
+/// calls into the compiled module's interned [`AtomTable`] IDs.
+#[expect(unsafe_code, reason = "C-ABI port builtin-atom translator")]
+pub(crate) unsafe extern "C" fn zed_jit_translate_port_word(
+    atoms: *const AtomTable,
+    w_tag: u64,
+    w_payload: u64,
+) -> Word {
+    if w_tag != tag::ATOM {
+        return Word {
+            tag: w_tag,
+            payload: w_payload,
+        };
+    }
+    // SAFETY: Caller passes a valid aligned `*const AtomTable` (or null -> DEFAULT_ATOMS).
+    let at = unsafe { atoms_ref(atoms) };
+    let mapped = match w_payload as u32 {
+        builtin_atom::DIV_BY_ZERO => at.div_by_zero,
+        builtin_atom::INT_OVERFLOW => at.int_overflow,
+        builtin_atom::OUT_OF_BOUNDS => at.out_of_bounds,
+        builtin_atom::NOT_FOUND => at.not_found,
+        builtin_atom::STACK_OVERFLOW => at.stack_overflow,
+        builtin_atom::TYPE_MISMATCH => at.type_mismatch,
+        builtin_atom::ALLOC_FAILED => at.alloc_failed,
+        builtin_atom::INVALID_UTF8 => at.invalid_utf8,
+        builtin_atom::ARITY_MISMATCH => at.arity_mismatch,
+        builtin_atom::TIMEOUT => at.timeout,
+        builtin_atom::PERMISSION_DENIED => at.permission_denied,
+        builtin_atom::IO_ERROR => at.io_error,
+        builtin_atom::REPLAY_MISMATCH => at.replay_mismatch,
+        builtin_atom::INVALID_LIMIT => at.invalid_limit,
+        other => other,
+    };
+    Word::atom(mapped)
 }
 
 /// Returns `1` iff `word` is a bare or payload atom carrying `atom_id`, else `0`.

@@ -1,0 +1,244 @@
+//! Generated `Cargo.toml` and `src/lib.rs` templates for the standalone AOT
+//! runtime static archive (`libzed_aot_rt.a`).
+
+use std::path::Path;
+
+pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
+    let rt_dir = ws_root.join("crates/zed-rt");
+    let num_dir = ws_root.join("crates/zed-num");
+    format!(
+        r#"[workspace]
+
+[package]
+name = "zed-aot-rt"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+num-bigint = "0.4.8"
+zed-num = {{ path = {:?} }}
+zed-rt = {{ path = {:?} }}
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "deny"
+"#,
+        num_dir.display().to_string(),
+        rt_dir.display().to_string(),
+    )
+}
+
+pub(crate) fn render_archive_lib_rs(ws_root: &Path) -> String {
+    let cg_src = ws_root.join("crates/zed-codegen/src");
+    let shims = cg_src.join("rt_shims.rs");
+    let atoms = cg_src.join("rt_atoms.rs");
+    let arith = cg_src.join("rt_arith.rs");
+    let cmp = cg_src.join("rt_cmp.rs");
+    let coll = cg_src.join("rt_coll.rs");
+    let coll_seq = cg_src.join("rt_coll_seq.rs");
+    let coll_map = cg_src.join("rt_coll_map.rs");
+    let restitute = cg_src.join("rt_restitute.rs");
+    format!(
+        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n#[path = {:?}]\nmod rt_restitute;\n{ARCHIVE_SHIMS_SUFFIX}",
+        shims.display().to_string(),
+        atoms.display().to_string(),
+        arith.display().to_string(),
+        cmp.display().to_string(),
+        coll.display().to_string(),
+        coll_seq.display().to_string(),
+        coll_map.display().to_string(),
+        restitute.display().to_string(),
+    )
+}
+
+const ARCHIVE_ABI_PREFIX: &str = r#"//! Generated standalone AOT runtime archive crate (zero compiler/kernel deps).
+
+pub mod abi_map {
+    pub const INTERNAL_RAT_TAG: u32 = u32::MAX - 1;
+    pub const INTERNAL_BYTES_TAG: u32 = u32::MAX - 2;
+    pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
+    pub const F32_OP_FLAG: u32 = 1 << 8;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomTable {
+        pub div_by_zero: u32,
+        pub int_overflow: u32,
+        pub out_of_bounds: u32,
+        pub invalid: u32,
+        pub stack_overflow: u32,
+        pub type_mismatch: u32,
+        pub arity_mismatch: u32,
+        pub alloc_failed: u32,
+        pub errs: u32,
+        pub stderr_port: u32,
+        pub not_found: u32,
+        pub empty: u32,
+        pub invalid_utf8: u32,
+        pub timeout: u32,
+        pub permission_denied: u32,
+        pub io_error: u32,
+        pub replay_mismatch: u32,
+        pub invalid_limit: u32,
+        pub stdout_port: u32,
+        pub stdin_port: u32,
+        pub stdio_port: u32,
+        pub clock_port: u32,
+    }
+}
+"#;
+
+const ARCHIVE_SHIMS_SUFFIX: &str = r#"
+use std::io::Write as _;
+use zed_rt::{PortCaps, RtContext, StdPortHost, Word, abi};
+use abi_map::AtomTable;
+
+#[expect(unsafe_code, reason = "retaining zed-rt C-ABI symbols in staticlib archive")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
+    match idx {
+        0 => abi::zed_rt_inc_rc as *const () as usize,
+        1 => abi::zed_rt_dec_rc as *const () as usize,
+        2 => abi::zed_rt_stack_enter as *const () as usize,
+        3 => abi::zed_rt_stack_leave as *const () as usize,
+        4 => abi::zed_rt_str_new as *const () as usize,
+        5 => abi::zed_rt_str_concat as *const () as usize,
+        6 => abi::zed_rt_closure_fn_ptr as *const () as usize,
+        7 => abi::zed_rt_closure_capture as *const () as usize,
+        8 => abi::zed_rt_port_stdout_write as *const () as usize,
+        9 => abi::zed_rt_port_stderr_write as *const () as usize,
+        10 => abi::zed_rt_port_stdin_read_line as *const () as usize,
+        11 => abi::zed_rt_port_clock_monotonic_ns as *const () as usize,
+        12 => abi::zed_rt_record_new as *const () as usize,
+        13 => abi::zed_rt_record_get as *const () as usize,
+        14 => abi::zed_rt_record_with as *const () as usize,
+        _ => 0,
+    }
+}
+
+macro_rules! export_shim {
+    ($name:ident => $target:path : ($($arg:ident : $ty:ty),*) -> $ret:ty) => {
+        #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT runtime shim")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+            // SAFETY: Forwarding AOT-compiled C-ABI call to validated runtime helper.
+            unsafe { $target($($arg),*) }
+        }
+    };
+}
+
+export_shim!(zed_jit_tuple_new_owned => rt_shims::zed_jit_tuple_new_owned : (c: *mut RtContext, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_tuple_reuse_owned => rt_shims::zed_jit_tuple_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_tuple_get_owned => rt_shims::zed_jit_tuple_get_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, i: usize) -> Word);
+export_shim!(zed_jit_array_new_owned => rt_shims::zed_jit_array_new_owned : (c: *mut RtContext, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_array_reuse_owned => rt_shims::zed_jit_array_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_array_get_owned => rt_shims::zed_jit_array_get_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_array_get_unchecked_owned => rt_shims::zed_jit_array_get_unchecked_owned : (c: *mut RtContext, at: u64, ap: u64, i: i64) -> Word);
+export_shim!(zed_jit_array_slice_owned => rt_shims::zed_jit_array_slice_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_len => rt_shims::zed_jit_len : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
+export_shim!(zed_jit_atom_wrap_owned => rt_atoms::zed_jit_atom_wrap_owned : (c: *mut RtContext, id: u32, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_atom_wrap_reuse_owned => rt_atoms::zed_jit_atom_wrap_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, id: u32, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_atom_tag => rt_atoms::zed_jit_atom_tag : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
+export_shim!(zed_jit_atom_payload_owned => rt_atoms::zed_jit_atom_payload_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
+export_shim!(zed_jit_atom_is => rt_atoms::zed_jit_atom_is : (c: *mut RtContext, wt: u64, wp: u64, id: u32) -> u8);
+export_shim!(zed_jit_user_atom_id => rt_atoms::zed_jit_user_atom_id : (c: *mut RtContext, wt: u64, wp: u64) -> i64);
+export_shim!(zed_jit_translate_port_word => rt_atoms::zed_jit_translate_port_word : (a: *const AtomTable, wt: u64, wp: u64) -> Word);
+export_shim!(zed_jit_record_make_owned => rt_atoms::zed_jit_record_make_owned : (c: *mut RtContext, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_record_make_reuse_owned => rt_atoms::zed_jit_record_make_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_record_get_owned => rt_atoms::zed_jit_record_get_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, f: u32) -> Word);
+export_shim!(zed_jit_record_with_owned => rt_atoms::zed_jit_record_with_owned : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64, f: u32, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_closure_new_owned => rt_atoms::zed_jit_closure_new_owned : (c: *mut RtContext, fp: usize, ar: u16, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_closure_reuse_owned => rt_atoms::zed_jit_closure_reuse_owned : (c: *mut RtContext, ot: u64, op: u64, fp: usize, ar: u16, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_drop_words => rt_atoms::zed_jit_drop_words : (c: *mut RtContext, p: *const Word, l: usize) -> ());
+export_shim!(zed_jit_const_bytes => rt_atoms::zed_jit_const_bytes : (c: *mut RtContext, p: *const u8, l: usize) -> Word);
+export_shim!(zed_jit_const_bigint => rt_arith::zed_jit_const_bigint : (c: *mut RtContext, s: i8, p: *const u8, l: usize) -> Word);
+export_shim!(zed_jit_const_rat => rt_arith::zed_jit_const_rat : (c: *mut RtContext, p: *const u8, l: usize) -> Word);
+export_shim!(zed_jit_prim_unary => rt_arith::zed_jit_prim_unary : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64) -> Word);
+export_shim!(zed_jit_prim_binary => rt_arith::zed_jit_prim_binary : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_pvec_push_owned => rt_coll::zed_jit_pvec_push_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pvec_pop_owned => rt_coll::zed_jit_pvec_pop_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64) -> Word);
+export_shim!(zed_jit_pvec_set_owned => rt_coll::zed_jit_pvec_set_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pvec_concat_owned => rt_coll::zed_jit_pvec_concat_owned : (c: *mut RtContext, a: *const AtomTable, lt: u64, lp: u64, rt: u64, rp: u64) -> Word);
+export_shim!(zed_jit_pmap_make_owned => rt_coll_map::zed_jit_pmap_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_pmap_get_owned => rt_coll_map::zed_jit_pmap_get_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64) -> Word);
+export_shim!(zed_jit_pmap_set_owned => rt_coll_map::zed_jit_pmap_set_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pmap_remove_owned => rt_coll_map::zed_jit_pmap_remove_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64) -> Word);
+export_shim!(zed_jit_pmap_contains => rt_coll_map::zed_jit_pmap_contains : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, kt: u64, kp: u64) -> Word);
+export_shim!(zed_jit_pmap_extract_owned => rt_coll_map::zed_jit_pmap_extract_owned : (c: *mut RtContext, a: *const AtomTable, mt: u64, mp: u64, v: u8) -> Word);
+export_shim!(zed_jit_pset_make_owned => rt_coll_map::zed_jit_pset_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_pset_insert_owned => rt_coll_map::zed_jit_pset_insert_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_pset_remove_owned => rt_coll_map::zed_jit_pset_remove_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_pset_binary_owned => rt_coll_map::zed_jit_pset_binary_owned : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_bytes_make_owned => rt_coll_seq::zed_jit_bytes_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_bytes_get => rt_coll_seq::zed_jit_bytes_get : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_bytes_slice_owned => rt_coll_seq::zed_jit_bytes_slice_owned : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_bytes_concat_owned => rt_coll_seq::zed_jit_bytes_concat_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_range_make_owned => rt_coll_seq::zed_jit_range_make_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, et: u64, ep: u64, i: u8) -> Word);
+export_shim!(zed_jit_range_make_open_owned => rt_coll_seq::zed_jit_range_make_open_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_range_get => rt_coll_seq::zed_jit_range_get : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_range_contains => rt_coll_seq::zed_jit_range_contains : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_range_slice_owned => rt_coll_seq::zed_jit_range_slice_owned : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, st: u64, sp: u64, et: u64, ep: u64) -> Word);
+export_shim!(zed_jit_record_take_owned => rt_restitute::zed_jit_record_take_owned : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, f: u32) -> Word);
+export_shim!(zed_jit_tuple_take_owned => rt_restitute::zed_jit_tuple_take_owned : (c: *mut RtContext, a: *const AtomTable, tt: u64, tp: u64, i: usize) -> Word);
+export_shim!(zed_jit_record_refill_owned => rt_restitute::zed_jit_record_refill_owned : (c: *mut RtContext, rt: u64, rp: u64, f: u32, vt: u64, vp: u64) -> ());
+export_shim!(zed_jit_tuple_refill_owned => rt_restitute::zed_jit_tuple_refill_owned : (c: *mut RtContext, tt: u64, tp: u64, i: usize, vt: u64, vp: u64) -> ());
+export_shim!(zed_jit_pvec_set_restitute => rt_restitute::zed_jit_pvec_set_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
+export_shim!(zed_jit_pvec_pop_restitute => rt_restitute::zed_jit_pvec_pop_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64) -> Word);
+
+#[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_jit_i64_div_euclid(a: i64, b: i64) -> i64 {
+    rt_arith::zed_jit_i64_div_euclid(a, b)
+}
+
+#[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_jit_i64_rem_pos(a: i64, b: i64) -> i64 {
+    rt_arith::zed_jit_i64_rem_pos(a, b)
+}
+
+#[expect(unsafe_code, reason = "exporting C-ABI AOT entrypoint driver invoked by generated main")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_aot_run(
+    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    stack_limit: u32,
+    caps_bits: i32,
+    output_mode: i32,
+) -> i32 {
+    let caps = PortCaps {
+        stdin: (caps_bits & 1) != 0,
+        stdout: (caps_bits & 2) != 0,
+        stderr: (caps_bits & 4) != 0,
+        clock: (caps_bits & 8) != 0,
+        ..PortCaps::default()
+    };
+    let mut ctx = RtContext::new(stack_limit).with_ports(Box::new(StdPortHost::new(caps)));
+    // SAFETY: `entry` is the Cranelift-emitted `zed_entry_*` C-ABI wrapper in the linked executable.
+    let ret = unsafe { entry(&raw mut ctx, std::ptr::null(), 0) };
+    let mut exit_code: i32 = 0;
+    if output_mode == 1 {
+        let formatted = rt_cmp::format_word_canonical(&ctx, ret);
+        let _ = writeln!(std::io::stdout(), "{formatted}");
+    } else if output_mode == 2 {
+        if let Some(n) = ret.as_int() {
+            exit_code = n as i32;
+        } else if rt_shims::user_atom_id_of(&ctx, ret).is_some() {
+            exit_code = 1;
+        }
+    }
+    let _ = ctx.heap.dec_rc(ret);
+    if ctx.heap.live_objects() != 0 {
+        return 2;
+    }
+    exit_code
+}
+"#;

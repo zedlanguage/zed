@@ -172,7 +172,7 @@ pub const COMPILER_SYMBOL_DENYLIST: &[&str] = &[
 ];
 
 /// Verifies that `elf_bytes` is a valid ELF image containing zero symbols matching
-/// `denylist` and (when `max_bytes` is `Some`) staying within the byte size budget.
+/// `denylist` and (when `max_bytes` is `Some`) staying strictly below `max_bytes`.
 pub fn check_standalone_elf(
     elf_bytes: &[u8],
     denylist: &[&str],
@@ -181,10 +181,10 @@ pub fn check_standalone_elf(
     let file = object::File::parse(elf_bytes).map_err(backend_err)?;
     let sum = summarize_parsed_elf(&file, elf_bytes.len() as u64);
     if let Some(limit) = max_bytes
-        && sum.total_bytes > limit
+        && sum.total_bytes >= limit
     {
         return Err(CodegenError::Backend(format!(
-            "ELF size {} bytes exceeds budget {} bytes",
+            "ELF size {} bytes reaches or exceeds budget {} bytes",
             sum.total_bytes, limit
         )));
     }

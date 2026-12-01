@@ -2,21 +2,18 @@
 //! `.debug_line`, `.debug_str`, `.debug_line_str`) and programmatic ELF/DWARF5
 //! line-table inspection (`R1-08b` `dwarf5`).
 
-use std::borrow::Cow;
-
 use cranelift_object::ObjectProduct;
 use gimli::write::{
     Address, AttributeValue, DwarfUnit, EndianVec, FileId as DwarfFileId, LineProgram, LineString,
     Sections, Writer,
 };
 use gimli::{Encoding, Format, LineEncoding, LittleEndian, SectionId as GimliSection};
+use object::SectionKind;
 use object::write::{Relocation, RelocationEncoding, RelocationFlags, RelocationKind, SymbolId};
-use object::{
-    Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationTarget, SectionKind, SymbolKind,
-};
 use zed_hash::FastHashMap;
 use zed_span::{FileId, SourceMap, Span};
 
+pub use crate::dwarf5_read::inspect_dwarf5_lines;
 use crate::ssa_lower::FuncDebugInfo;
 use crate::{CodegenError, dwarf_err};
 
@@ -45,7 +42,7 @@ pub struct DecodedLineEntry {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum DwarfRelocTarget {
+pub(crate) enum DwarfRelocTarget {
     Sym(usize),
     Section(GimliSection),
 }
@@ -298,10 +295,13 @@ fn emit_subprogram_and_lines(
 
     let mut rows: Vec<(u32, DwarfFileId, u32, u32)> = Vec::new();
     for &(off, sp) in &fdbg.line_locs {
-        if let Some((dfid, line, col)) = resolve_span(sp, sources, file_map) {
+        if off < fdbg.code_size
+            && let Some((dfid, line, col)) = resolve_span(sp, sources, file_map)
+        {
             rows.push((off, dfid, line, col));
         }
     }
+    rows.sort_by_key(|r| r.0);
     if rows.is_empty()
         && let Some((dfid, line, col)) = resolve_span(fdbg.span, sources, file_map)
     {
@@ -374,15 +374,7 @@ fn write_sections_to_object(
 
     for (elf_sec, relocs) in pending {
         for r in relocs {
-            let symbol = match r.target {
-                DwarfRelocTarget::Sym(idx) => sym_table[idx],
-                DwarfRelocTarget::Section(target_sec) => {
-                    let Some(&ssym) = sec_syms.get(&target_sec) else {
-                        continue;
-                    };
-                    ssym
-                }
-            };
+            let symbol = resolve_reloc_symbol(r.target, sym_table, &sec_syms)?;
             product
                 .object
                 .add_relocation(
@@ -404,89 +396,29 @@ fn write_sections_to_object(
     Ok(())
 }
 
-/// Parses an ELF relocatable `.o` or linked executable with `gimli::read` and
-/// returns every DWARF5 `.debug_line` entry (verifying DWARF version 5).
-pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, CodegenError> {
-    let file = object::File::parse(elf_bytes).map_err(dwarf_err)?;
-    let is_reloc = file.kind() == ObjectKind::Relocatable;
-
-    let load_sec = |id: GimliSection| -> Result<Vec<u8>, CodegenError> {
-        let Some(sec) = file.section_by_name(id.name()) else {
-            return Ok(Vec::new());
-        };
-        let mut data = sec
-            .uncompressed_data()
-            .map_or_else(|_| Vec::new(), Cow::into_owned);
-        if is_reloc {
-            apply_debug_section_relocs(&file, &sec, &mut data);
-        }
-        Ok(data)
-    };
-
-    let dwarf_sections = gimli::DwarfSections::load(load_sec)?;
-    let dwarf = dwarf_sections.borrow(|s| gimli::EndianSlice::new(s, LittleEndian));
-    let mut entries = Vec::new();
-    let mut v5_units = 0usize;
-    let mut first_non_v5: Option<u16> = None;
-    let mut units = dwarf.units();
-    while let Some(header) = units.next().map_err(dwarf_err)? {
-        if header.version() != 5 {
-            first_non_v5 = first_non_v5.or_else(|| Some(header.version()));
-            continue;
-        }
-        v5_units += 1;
-        let unit = dwarf.unit(header).map_err(dwarf_err)?;
-        let Some(ref lp) = unit.line_program else {
-            continue;
-        };
-        let mut rows = lp.clone().rows();
-        while let Some((lh, row)) = rows.next_row().map_err(dwarf_err)? {
-            if row.end_sequence() {
-                continue;
+pub(crate) fn resolve_reloc_symbol(
+    target: DwarfRelocTarget,
+    sym_table: &[SymbolId],
+    sec_syms: &FastHashMap<GimliSection, SymbolId>,
+) -> Result<SymbolId, CodegenError> {
+    match target {
+        DwarfRelocTarget::Sym(idx) => {
+            if let Some(&sym) = sym_table.get(idx) {
+                Ok(sym)
+            } else {
+                Err(CodegenError::Dwarf(format!(
+                    "missing DWARF symbol index {idx}"
+                )))
             }
-            let file_name = lh
-                .file(row.file_index())
-                .and_then(|fe| dwarf.attr_string(&unit, fe.path_name()).ok())
-                .and_then(|s| s.to_string().ok().map(str::to_owned))
-                .unwrap_or_default();
-            let line = row.line().map_or(0, |nz| nz.get() as u32);
-            let column = match row.column() {
-                gimli::ColumnType::LeftEdge => 0,
-                gimli::ColumnType::Column(nz) => nz.get() as u32,
-            };
-            entries.push(DecodedLineEntry {
-                file: file_name,
-                line,
-                column,
-                address: row.address(),
-            });
         }
-    }
-    if v5_units == 0
-        && let Some(ver) = first_non_v5
-    {
-        return Err(CodegenError::Dwarf(format!(
-            "expected DWARF version 5, found {ver}"
-        )));
-    }
-    Ok(entries)
-}
-
-fn apply_debug_section_relocs(
-    file: &object::File<'_>,
-    sec: &object::Section<'_, '_>,
-    data: &mut [u8],
-) {
-    for (off, rel) in sec.relocations() {
-        if let RelocationTarget::Symbol(sym_idx) = rel.target()
-            && file
-                .symbol_by_index(sym_idx)
-                .is_ok_and(|s| s.kind() == SymbolKind::Section)
-        {
-            let off = off as usize;
-            let addend = rel.addend() as u32;
-            if rel.size() == 32 && off + 4 <= data.len() {
-                data[off..off + 4].copy_from_slice(&addend.to_le_bytes());
+        DwarfRelocTarget::Section(target_sec) => {
+            if let Some(&ssym) = sec_syms.get(&target_sec) {
+                Ok(ssym)
+            } else {
+                Err(CodegenError::Dwarf(format!(
+                    "missing target DWARF section {}",
+                    target_sec.name()
+                )))
             }
         }
     }

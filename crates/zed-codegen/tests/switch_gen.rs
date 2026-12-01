@@ -33,7 +33,7 @@ fn build_int_match_module(
     let p_fact = if boxed {
         EdgeFact::unknown()
     } else {
-        bounded_int(i64::MIN / 2, i64::MAX / 2)
+        bounded_int(i64::MIN, i64::MAX)
     };
     let (fid, root, params) =
         b.begin_function(interner.intern("sw"), &[ParamSpec::new(p_fact)], true, sp)?;

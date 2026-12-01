@@ -6,6 +6,7 @@ use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, Signature, Type
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_intern::Interner;
+use zed_num::CANON_F32_NAN_BITS;
 use zed_rt::{CANON_NAN_BITS, Word, builtin_atom, tag};
 
 use crate::CodegenError;
@@ -17,6 +18,13 @@ pub const INTERNAL_RAT_TAG: u32 = u32::MAX - 1;
 
 /// Reserved internal [`zed_rt::ObjTag::AtomPayload`] tag for raw byte buffers.
 pub const INTERNAL_BYTES_TAG: u32 = u32::MAX - 2;
+
+/// Reserved internal [`zed_rt::ObjTag::AtomPayload`] tag distinguishing multi-element
+/// atom payloads (`#tag(a, b)`) from single-tuple payloads (`#tag((a, b))`).
+pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
+
+/// Bit flag ORed into C-ABI primitive opcodes when arithmetic must round in IEEE-754 `f32`.
+pub const F32_OP_FLAG: u32 = 1 << 8;
 
 /// Built-in failure atom IDs used by JIT-compiled code when raising runtime errors.
 ///
@@ -50,6 +58,26 @@ pub struct AtomTable {
     pub not_found: u32,
     /// `#empty` empty-collection pop atom identifier.
     pub empty: u32,
+    /// `#invalidUtf8` invalid UTF-8 decoding atom identifier.
+    pub invalid_utf8: u32,
+    /// `#timeout` resource-limit timeout atom identifier.
+    pub timeout: u32,
+    /// `#permissionDenied` port capability denial atom identifier.
+    pub permission_denied: u32,
+    /// `#ioError` underlying port I/O error atom identifier.
+    pub io_error: u32,
+    /// `#replayMismatch` deterministic replay divergence atom identifier.
+    pub replay_mismatch: u32,
+    /// `#invalidLimit` invalid resource-limit configuration atom identifier.
+    pub invalid_limit: u32,
+    /// Interned `stdout` port symbol ID.
+    pub stdout_port: u32,
+    /// Interned `stdin` port symbol ID.
+    pub stdin_port: u32,
+    /// Interned `stdio` port symbol ID.
+    pub stdio_port: u32,
+    /// Interned `clock` port symbol ID.
+    pub clock_port: u32,
 }
 
 impl Default for AtomTable {
@@ -67,6 +95,16 @@ impl Default for AtomTable {
             stderr_port: u32::MAX,
             not_found: builtin_atom::NOT_FOUND,
             empty: 16,
+            invalid_utf8: builtin_atom::INVALID_UTF8,
+            timeout: builtin_atom::TIMEOUT,
+            permission_denied: builtin_atom::PERMISSION_DENIED,
+            io_error: builtin_atom::IO_ERROR,
+            replay_mismatch: builtin_atom::REPLAY_MISMATCH,
+            invalid_limit: builtin_atom::INVALID_LIMIT,
+            stdout_port: u32::MAX,
+            stdin_port: u32::MAX,
+            stdio_port: u32::MAX,
+            clock_port: u32::MAX,
         }
     }
 }
@@ -89,13 +127,23 @@ impl AtomTable {
             stderr_port: interner.intern("stderr").0,
             not_found: interner.intern("notFound").0,
             empty: interner.intern("empty").0,
+            invalid_utf8: interner.intern("invalidUtf8").0,
+            timeout: interner.intern("timeout").0,
+            permission_denied: interner.intern("permissionDenied").0,
+            io_error: interner.intern("ioError").0,
+            replay_mismatch: interner.intern("replayMismatch").0,
+            invalid_limit: interner.intern("invalidLimit").0,
+            stdout_port: interner.intern("stdout").0,
+            stdin_port: interner.intern("stdin").0,
+            stdio_port: interner.intern("stdio").0,
+            clock_port: interner.intern("clock").0,
         }
     }
 
-    /// Serializes this `#[repr(C)]` table into its exact 48-byte little-endian layout
+    /// Serializes this `#[repr(C)]` table into its exact 88-byte little-endian layout
     /// for embedding inside AOT `.rodata` sections.
     #[must_use]
-    pub fn to_le_bytes(&self) -> [u8; 48] {
+    pub fn to_le_bytes(&self) -> [u8; 88] {
         let fields = [
             self.div_by_zero,
             self.int_overflow,
@@ -109,8 +157,18 @@ impl AtomTable {
             self.stderr_port,
             self.not_found,
             self.empty,
+            self.invalid_utf8,
+            self.timeout,
+            self.permission_denied,
+            self.io_error,
+            self.replay_mismatch,
+            self.invalid_limit,
+            self.stdout_port,
+            self.stdin_port,
+            self.stdio_port,
+            self.clock_port,
         ];
-        let mut out = [0u8; 48];
+        let mut out = [0u8; 88];
         for (idx, f) in fields.iter().enumerate() {
             let off = idx * 4;
             out[off..off + 4].copy_from_slice(&f.to_le_bytes());
@@ -128,6 +186,8 @@ pub enum ValRepr {
     UnboxedBool,
     /// Single signed `I64` integer SSA register (zero boxing, zero RC).
     UnboxedI64,
+    /// Single IEEE-754 `F32` SSA register with canonical quiet NaN.
+    UnboxedF32,
     /// Single IEEE-754 `F64` SSA register with canonical quiet NaN.
     UnboxedF64,
     /// Single `I64` bare atom ID register.
@@ -143,6 +203,7 @@ impl ValRepr {
             Self::UnboxedUnit => {}
             Self::UnboxedBool => out.push(AbiParam::new(types::I8)),
             Self::UnboxedI64 | Self::UnboxedAtom => out.push(AbiParam::new(types::I64)),
+            Self::UnboxedF32 => out.push(AbiParam::new(types::F32)),
             Self::UnboxedF64 => out.push(AbiParam::new(types::F64)),
             Self::BoxedWord => {
                 out.push(AbiParam::new(types::I64));
@@ -157,6 +218,7 @@ impl ValRepr {
             Self::UnboxedUnit => {}
             Self::UnboxedBool => out.push(types::I8),
             Self::UnboxedI64 | Self::UnboxedAtom => out.push(types::I64),
+            Self::UnboxedF32 => out.push(types::F32),
             Self::UnboxedF64 => out.push(types::F64),
             Self::BoxedWord => {
                 out.push(types::I64);
@@ -175,6 +237,8 @@ pub enum SsaVal {
     Bool(Value),
     /// Signed `I64` integer register.
     I64(Value),
+    /// Canonical-NaN `F32` float register.
+    F32(Value),
     /// Canonical-NaN `F64` float register.
     F64(Value),
     /// Bare `I64` atom ID register.
@@ -191,6 +255,7 @@ impl SsaVal {
             Self::Unit => ValRepr::UnboxedUnit,
             Self::Bool(_) => ValRepr::UnboxedBool,
             Self::I64(_) => ValRepr::UnboxedI64,
+            Self::F32(_) => ValRepr::UnboxedF32,
             Self::F64(_) => ValRepr::UnboxedF64,
             Self::Atom(_) => ValRepr::UnboxedAtom,
             Self::Word(_, _) => ValRepr::BoxedWord,
@@ -201,7 +266,9 @@ impl SsaVal {
     pub fn push_values(self, out: &mut Vec<Value>) {
         match self {
             Self::Unit => {}
-            Self::Bool(v) | Self::I64(v) | Self::F64(v) | Self::Atom(v) => out.push(v),
+            Self::Bool(v) | Self::I64(v) | Self::F32(v) | Self::F64(v) | Self::Atom(v) => {
+                out.push(v);
+            }
             Self::Word(t, p) => {
                 out.push(t);
                 out.push(p);
@@ -227,6 +294,7 @@ impl SsaVal {
             ValRepr::UnboxedUnit => Ok(Self::Unit),
             ValRepr::UnboxedBool => Ok(Self::Bool(take(pos)?)),
             ValRepr::UnboxedI64 => Ok(Self::I64(take(pos)?)),
+            ValRepr::UnboxedF32 => Ok(Self::F32(take(pos)?)),
             ValRepr::UnboxedF64 => Ok(Self::F64(take(pos)?)),
             ValRepr::UnboxedAtom => Ok(Self::Atom(take(pos)?)),
             ValRepr::BoxedWord => Ok(Self::Word(take(pos)?, take(pos)?)),
@@ -249,6 +317,14 @@ pub fn box_to_word(builder: &mut FunctionBuilder<'_>, val: SsaVal) -> (Value, Va
             (t, p)
         }
         SsaVal::I64(v) => (builder.ins().iconst(types::I64, tag::INT as i64), v),
+        SsaVal::F32(f) => {
+            let wide = builder.ins().fpromote(types::F64, f);
+            let canon = canonicalize_f64_ssa(builder, wide);
+            let bits = builder
+                .ins()
+                .bitcast(types::I64, MachMemFlags::new(), canon);
+            (builder.ins().iconst(types::I64, tag::F64 as i64), bits)
+        }
         SsaVal::F64(f) => {
             let canon = canonicalize_f64_ssa(builder, f);
             let bits = builder
@@ -258,6 +334,14 @@ pub fn box_to_word(builder: &mut FunctionBuilder<'_>, val: SsaVal) -> (Value, Va
         }
         SsaVal::Atom(a) => (builder.ins().iconst(types::I64, tag::ATOM as i64), a),
     }
+}
+
+/// Canonicalizes an `F32` SSA register so any NaN bit pattern becomes [`CANON_F32_NAN_BITS`].
+#[must_use]
+pub fn canonicalize_f32_ssa(builder: &mut FunctionBuilder<'_>, f: Value) -> Value {
+    let is_nan = builder.ins().fcmp(FloatCC::Unordered, f, f);
+    let canon = builder.ins().f32const(f32::from_bits(CANON_F32_NAN_BITS));
+    builder.ins().select(is_nan, canon, f)
 }
 
 /// Canonicalizes an `F64` SSA register so any NaN bit pattern becomes [`CANON_NAN_BITS`].
@@ -283,6 +367,13 @@ pub fn unbox_from_word(
             SsaVal::Bool(builder.ins().icmp(IntCC::NotEqual, payload, zero))
         }
         ValRepr::UnboxedI64 => SsaVal::I64(payload),
+        ValRepr::UnboxedF32 => {
+            let f64_v = builder
+                .ins()
+                .bitcast(types::F64, MachMemFlags::new(), payload);
+            let f32_v = builder.ins().fdemote(types::F32, f64_v);
+            SsaVal::F32(canonicalize_f32_ssa(builder, f32_v))
+        }
         ValRepr::UnboxedF64 => {
             let f = builder
                 .ins()
@@ -300,8 +391,20 @@ pub fn convert_repr(builder: &mut FunctionBuilder<'_>, val: SsaVal, target: ValR
     if val.repr() == target {
         return val;
     }
-    let (t, p) = box_to_word(builder, val);
-    unbox_from_word(builder, target, t, p)
+    match (val, target) {
+        (SsaVal::F32(f), ValRepr::UnboxedF64) => {
+            let wide = builder.ins().fpromote(types::F64, f);
+            SsaVal::F64(canonicalize_f64_ssa(builder, wide))
+        }
+        (SsaVal::F64(f), ValRepr::UnboxedF32) => {
+            let narrow = builder.ins().fdemote(types::F32, f);
+            SsaVal::F32(canonicalize_f32_ssa(builder, narrow))
+        }
+        _ => {
+            let (t, p) = box_to_word(builder, val);
+            unbox_from_word(builder, target, t, p)
+        }
+    }
 }
 
 /// Constant byte buffers owned by a compiled [`crate::jit::JitModule`] so embedded
@@ -384,5 +487,5 @@ pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) ->
 const _: () = {
     assert!(std::mem::size_of::<Word>() == 16);
     assert!(std::mem::align_of::<Word>() == 8);
-    assert!(std::mem::size_of::<AtomTable>() == 48);
+    assert!(std::mem::size_of::<AtomTable>() == 88);
 };

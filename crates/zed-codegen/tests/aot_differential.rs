@@ -50,28 +50,17 @@ fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<Word, Box<dyn Erro
         Value::Rat(r) => rt_arith::rat_to_word(ctx, r),
         Value::F64(f) => Word::f64(f.get()),
         Value::Str(s) => ctx.heap.alloc_rope_str(s)?,
-        Value::Atom { name, payload } => match payload.as_slice() {
-            [] => Word::atom(name.0),
-            [only] => {
-                let pw = kernel_to_word(ctx, only)?;
-                let out = ctx.heap.alloc_atom_payload(name.0, pw)?;
-                ctx.heap.dec_rc(pw)?;
-                out
+        Value::Atom { name, payload } => {
+            let items: Vec<Word> = payload
+                .iter()
+                .map(|v| kernel_to_word(ctx, v))
+                .collect::<Result<_, _>>()?;
+            let out = zed_codegen::rt_atoms::encode_atom_payload(ctx, name.0, &items)?;
+            for w in items {
+                ctx.heap.dec_rc(w)?;
             }
-            many => {
-                let items: Vec<Word> = many
-                    .iter()
-                    .map(|v| kernel_to_word(ctx, v))
-                    .collect::<Result<_, _>>()?;
-                let tup = ctx.heap.alloc_tuple(&items)?;
-                for w in items {
-                    ctx.heap.dec_rc(w)?;
-                }
-                let out = ctx.heap.alloc_atom_payload(name.0, tup)?;
-                ctx.heap.dec_rc(tup)?;
-                out
-            }
-        },
+            out
+        }
         Value::Tuple(xs) => {
             let items: Vec<Word> = xs
                 .iter()

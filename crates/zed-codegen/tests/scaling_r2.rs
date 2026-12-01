@@ -259,6 +259,11 @@ fn r2_switch_compile_dispatch_and_record_ops_scale_cleanly() -> Result<(), Box<d
         },
     )?;
     assert_scaling(&sw_dispatch, BytesExpectation::ExpectZero);
+    assert!(
+        sw_dispatch.work_ratio <= 1.5,
+        "O(1) jump-table switch dispatch scaled super-constantly: {:.2}x > 1.5x",
+        sw_dispatch.work_ratio
+    );
 
     // 3. Record update ops (128 -> 1_024 updates) with pre-compiled JIT modules and
     //    RtContext built outside the timed window (eliminating tiny-n dilution and
