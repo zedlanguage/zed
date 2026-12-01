@@ -412,7 +412,10 @@ impl Rewriter<'_> {
                     .into_iter()
                     .next()
                     .unwrap_or_else(EdgeFact::unknown);
-                vec![self.emit_prim(dst_region, op, &ins, fact, span)]
+                let res = self.builder.emit_prim(dst_region, op, &ins, fact, span);
+                let (new_nid, out_v) = self.record(res, (NodeId(0), ValueId(0)));
+                self.copy_remap_if_present(nid, new_nid);
+                vec![out_v]
             }
             NodeKind::Apply { target } => {
                 let ins = self.map_node_inputs(nid);

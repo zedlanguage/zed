@@ -424,6 +424,10 @@ impl ZirType {
     }
 }
 
+/// Returns `true` iff every value of the integer domain is representable as an
+/// inline signed machine word (`i64`), matching the runtime's single inline
+/// integer tag. Values in `[2^63, u64::MAX]` are heap-allocated big integers at
+/// runtime and therefore MUST stay reference-counted.
 fn int_domain_fits_machine_word(dom: &DomainSummary) -> bool {
     if dom.is_bottom {
         return true;
@@ -445,10 +449,7 @@ fn int_domain_fits_machine_word(dom: &DomainSummary) -> bool {
     {
         let i64_lo = Int::from(i64::MIN);
         let i64_hi = Int::from(i64::MAX);
-        let u64_hi = Int::from(u64::MAX);
-        let all_i64 = vals.iter().all(|v| *v >= i64_lo && *v <= i64_hi);
-        let all_u64 = vals.iter().all(|v| !v.is_negative() && *v <= u64_hi);
-        if all_i64 || all_u64 {
+        if vals.iter().all(|v| *v >= i64_lo && *v <= i64_hi) {
             return true;
         }
     }
@@ -456,7 +457,5 @@ fn int_domain_fits_machine_word(dom: &DomainSummary) -> bool {
 }
 
 fn range_fits_machine_word(lo: &Int, hi: &Int) -> bool {
-    let fits_i64 = *lo >= Int::from(i64::MIN) && *hi <= Int::from(i64::MAX);
-    let fits_u64 = !lo.is_negative() && *hi <= Int::from(u64::MAX);
-    fits_i64 || fits_u64
+    *lo >= Int::from(i64::MIN) && *hi <= Int::from(i64::MAX)
 }

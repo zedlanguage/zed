@@ -1,14 +1,18 @@
 //! Iterative region-tree α-invariant BLAKE3 hasher with `DenseMap` memoization.
 
-use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
+use zed_ds::{DenseMap, Id};
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
+use crate::hash::captures::{build_control_capture_deps, topo_order_region};
 use crate::hash::{is_order_sensitive, module_fact, module_inputs, module_outputs, module_value};
 use crate::hash_facts::{NodeHashCtx, hash_edge_fact, hash_node_kind, hash_region_kind};
 use crate::ir::{FuncId, NodeId, Region, RegionId, ValueId, ValueOrigin, ZirModule};
-use crate::keypath_hash::{build_keypath_index, for_each_outputs_keypath_dep, hash_value_keypath};
+use crate::keypath::ValueKeyPath;
+use crate::keypath_hash::{
+    build_keypath_index, for_each_keypath_dep, for_each_outputs_keypath_dep, hash_value_keypath,
+};
 use crate::remap_hash::{build_remap_index, hash_node_remap};
 use crate::validate::for_each_child_region;
 
@@ -32,6 +36,7 @@ pub(crate) struct RegionHasher<'a> {
     value_digests: DenseMap<ValueId, Digest>,
     keypath_index: DenseMap<ValueId, usize>,
     remap_index: DenseMap<NodeId, usize>,
+    control_capture_deps: DenseMap<NodeId, Vec<NodeId>>,
     region_depths: DenseMap<RegionId, u32>,
     node_digests: DenseMap<NodeId, Digest>,
     local_pos: Vec<u32>,
@@ -50,6 +55,7 @@ impl<'a> RegionHasher<'a> {
             value_digests: DenseMap::with_capacity(module.values.len()),
             keypath_index: build_keypath_index(module),
             remap_index: build_remap_index(module),
+            control_capture_deps: build_control_capture_deps(module),
             region_depths: DenseMap::with_capacity(module.regions.len()),
             node_digests: DenseMap::with_capacity(module.nodes.len()),
             local_pos: vec![u32::MAX; module.nodes.len()],
@@ -58,6 +64,10 @@ impl<'a> RegionHasher<'a> {
             next_used_stamp: 0,
             visited_regions_scratch: Vec::new(),
         }
+    }
+
+    pub(crate) fn region_digest(&self, rid: RegionId) -> Option<Digest> {
+        self.region_digests.get(rid).copied()
     }
 
     pub(crate) fn into_value_digests(self) -> DenseMap<ValueId, Digest> {
@@ -166,7 +176,14 @@ impl<'a> RegionHasher<'a> {
             self.hash_opt_keypath(&mut h, param_vid)?;
             self.value_digests.insert(param_vid, h.finish());
         }
-        let order = self.region_topo_order(rid, reg)?;
+        let order = topo_order_region(
+            self.module,
+            rid,
+            reg,
+            &self.keypath_index,
+            &self.control_capture_deps,
+            &mut self.local_pos,
+        )?;
         stack.push(HashFrame {
             rid,
             depth,
@@ -176,112 +193,48 @@ impl<'a> RegionHasher<'a> {
         Ok(())
     }
 
-    fn region_topo_order(&mut self, rid: RegionId, reg: &Region) -> Result<Vec<NodeId>, ZirError> {
-        let count = reg.nodes.len();
-        if count <= 1 {
-            return Ok(reg.nodes.clone());
-        }
-        for (pos, &nid) in reg.nodes.iter().enumerate() {
-            let slot = self
-                .local_pos
-                .get_mut(nid.index())
-                .ok_or(ZirError::NodeOutOfBounds {
-                    node: nid,
-                    count: self.module.nodes.len(),
-                })?;
-            *slot = u32::try_from(pos).unwrap_or(u32::MAX);
-        }
-
-        // Fast O(|region|) check: skip CSR graph allocation when already topological.
-        // Equivalence proof: every value digest depends strictly on operand/child digests,
-        // never on topological slot order, so any topological order yields the same digest.
-        let mut ordered = true;
-        for (u_pos, &nid) in reg.nodes.iter().enumerate() {
-            for &inp in module_inputs(self.module, nid)? {
-                if self.is_back_edge(rid, u_pos, inp)? {
-                    ordered = false;
-                }
-            }
-            if !self.keypath_index.is_empty() {
-                for_each_outputs_keypath_dep(
-                    self.module,
-                    &self.keypath_index,
-                    module_outputs(self.module, nid)?,
-                    |dep| {
-                        if self.is_back_edge(rid, u_pos, dep).unwrap_or(false) {
-                            ordered = false;
-                        }
-                    },
-                );
-            }
-        }
-        if ordered {
-            self.clear_local_pos(reg);
-            return Ok(reg.nodes.clone());
-        }
-
-        let mut gb = DiGraphBuilder::with_nodes(count);
-        for (u_pos, &nid) in reg.nodes.iter().enumerate() {
-            for &inp in module_inputs(self.module, nid)? {
-                self.add_intra_dep(&mut gb, rid, u_pos, inp)?;
-            }
-            for_each_outputs_keypath_dep(
-                self.module,
-                &self.keypath_index,
-                module_outputs(self.module, nid)?,
-                |dep| {
-                    let _ = self.add_intra_dep(&mut gb, rid, u_pos, dep);
-                },
-            );
-        }
-        self.clear_local_pos(reg);
-        let sorted = topo_sort(&gb.build()).map_err(|cycle| ZirError::ValueCycle {
-            region: rid,
-            nodes: cycle.into_iter().map(|n| reg.nodes[n.index()]).collect(),
-        })?;
-        Ok(sorted.into_iter().map(|n| reg.nodes[n.index()]).collect())
-    }
-
-    fn clear_local_pos(&mut self, reg: &Region) {
-        for &nid in &reg.nodes {
-            if let Some(slot) = self.local_pos.get_mut(nid.index()) {
-                *slot = u32::MAX;
-            }
-        }
-    }
-
-    fn is_back_edge(&self, rid: RegionId, u_pos: usize, dep: ValueId) -> Result<bool, ZirError> {
-        let def = module_value(self.module, dep)?;
-        Ok(def.region == rid
-            && matches!(def.origin, ValueOrigin::NodeOutput { node: def_nid, .. }
-                if self.local_pos.get(def_nid.index()).is_some_and(|&d| d != u32::MAX && (d as usize) >= u_pos)))
-    }
-
-    fn add_intra_dep(
-        &self,
-        gb: &mut DiGraphBuilder,
-        rid: RegionId,
-        u_pos: usize,
-        dep: ValueId,
-    ) -> Result<(), ZirError> {
-        let def = module_value(self.module, dep)?;
-        if def.region == rid
-            && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
-            && let Some(&d_pos) = self.local_pos.get(def_nid.index())
-            && d_pos != u32::MAX
+    fn lookup_scoped_value(&self, vid: ValueId) -> Option<Digest> {
+        let def = self.module.values.get(vid)?;
+        if !self
+            .active_region
+            .get(def.region.index())
+            .copied()
+            .unwrap_or(false)
         {
-            gb.add_edge(
-                DsNodeId(d_pos),
-                DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
-            );
+            return None;
         }
-        Ok(())
+        self.value_digests.get(vid).copied()
+    }
+
+    fn check_keypath_scope(&self, kp: &ValueKeyPath) -> Result<(), ZirError> {
+        let mut bad: Option<ValueId> = None;
+        for_each_keypath_dep(kp, |dep| {
+            if bad.is_none() && self.lookup_scoped_value(dep).is_none() {
+                bad = Some(dep);
+            }
+        });
+        let Some(dep) = bad else {
+            return Ok(());
+        };
+        let owner_def = module_value(self.module, kp.value)?;
+        let dep_def = module_value(self.module, dep)?;
+        let use_node = match owner_def.origin {
+            ValueOrigin::NodeOutput { node, .. } => Some(node),
+            ValueOrigin::RegionParam { .. } => None,
+        };
+        Err(ZirError::ScopeViolation {
+            value: dep,
+            def_region: dep_def.region,
+            use_region: owner_def.region,
+            use_node,
+        })
     }
 
     fn hash_opt_keypath(&self, h: &mut Hasher, vid: ValueId) -> Result<(), ZirError> {
         if let Some(&kp_idx) = self.keypath_index.get(vid)
             && let Some(kp) = self.module.keypaths.get(kp_idx)
         {
+            self.check_keypath_scope(kp)?;
             hash_value_keypath(h, self.module, kp, &self.value_digests, self.interner)?;
         }
         Ok(())
@@ -340,16 +293,14 @@ impl<'a> RegionHasher<'a> {
         }
         h.write_u64(inputs.len() as u64);
         for &inp in inputs {
-            let d =
-                self.value_digests
-                    .get(inp)
-                    .copied()
-                    .ok_or_else(|| ZirError::ScopeViolation {
-                        value: inp,
-                        def_region: module.values.get(inp).map_or(node.region, |v| v.region),
-                        use_region: node.region,
-                        use_node: Some(nid),
-                    })?;
+            let d = self
+                .lookup_scoped_value(inp)
+                .ok_or_else(|| ZirError::ScopeViolation {
+                    value: inp,
+                    def_region: module.values.get(inp).map_or(node.region, |v| v.region),
+                    use_region: node.region,
+                    use_node: Some(nid),
+                })?;
             h.write_digest(d);
         }
         h.write_u64(outputs.len() as u64);
@@ -370,12 +321,9 @@ impl<'a> RegionHasher<'a> {
             vh.write_tag(TAG_OUTPUT);
             vh.write_digest(nd);
             vh.write_u32(u32::try_from(slot).unwrap_or(u32::MAX));
-            hash_edge_fact(
-                &mut vh,
-                module_fact(module, out_vid)?,
-                self.interner,
-                &self.region_depths,
-            );
+            if let Some(fact) = module.edge_fact(out_vid) {
+                hash_edge_fact(&mut vh, fact, self.interner, &self.region_depths);
+            }
             self.value_digests.insert(out_vid, vh.finish());
         }
         Ok(())
@@ -402,16 +350,14 @@ impl<'a> RegionHasher<'a> {
         }
         h.write_u64(reg.results.len() as u64);
         for &res in &reg.results {
-            let d =
-                self.value_digests
-                    .get(res)
-                    .copied()
-                    .ok_or_else(|| ZirError::ScopeViolation {
-                        value: res,
-                        def_region: module.values.get(res).map_or(rid, |v| v.region),
-                        use_region: rid,
-                        use_node: None,
-                    })?;
+            let d = self
+                .lookup_scoped_value(res)
+                .ok_or_else(|| ZirError::ScopeViolation {
+                    value: res,
+                    def_region: module.values.get(res).map_or(rid, |v| v.region),
+                    use_region: rid,
+                    use_node: None,
+                })?;
             h.write_digest(d);
         }
         self.hash_region_effects_and_pure(&mut h, rid, reg, order)?;

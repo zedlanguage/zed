@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zed_ds::{BitSet, DenseMap};
+use zed_ds::{BitSet, DenseMap, NodeId as DsNodeId};
 use zed_intern::SymId;
 
 use crate::error::ZirError;
@@ -16,7 +16,7 @@ use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, ValueId, ZirModule};
 use crate::rc_borrow::{BorrowPlan, value_needs_rc};
 use crate::rc_liveness::ModuleLiveness;
 use crate::rc_outcomes_atoms::{
-    AtomSet, compute_call_graph_sccs, compute_region_atom_sets, func_calls_self,
+    AtomSet, CallGraphSccs, SccWorklist, build_call_graph_sccs, compute_region_atom_sets,
 };
 pub(crate) use crate::rc_outcomes_join::{extract_prim_untouched, zir_type_is_non_atom};
 pub use crate::rc_outcomes_map::{CalleeRestituteMap, compute_callee_restitute_map};
@@ -25,9 +25,6 @@ pub(crate) use crate::rc_outcomes_map::{
 };
 use crate::rc_outcomes_row::{RowEvalCtx, eval_param_row_region};
 use crate::rc_plan::OwnershipMode;
-
-/// Maximum monotone fixpoint rounds for a strongly connected recursive call-graph SCC.
-pub(crate) const MAX_SCC_FIXPOINT_ITERS: usize = 8;
 
 /// Published per-function outcome-conditioned untouched-parameter summary (§2.4.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -187,6 +184,14 @@ pub struct ShellRefill {
     pub slot_mask: u64,
 }
 
+struct OutcomeCtx<'a> {
+    module: &'a ZirModule,
+    liveness: &'a ModuleLiveness,
+    borrows: &'a BorrowPlan,
+    region_atoms: &'a DenseMap<crate::RegionId, AtomSet>,
+    call_sccs: &'a CallGraphSccs,
+}
+
 /// Computes module-wide outcome-conditioned untouched-parameter summaries in
 /// strict `O(P · (V + E))` time using independent per-parameter 2-point rows.
 pub fn analyze_outcomes(
@@ -194,7 +199,8 @@ pub fn analyze_outcomes(
     liveness: &ModuleLiveness,
     borrows: &BorrowPlan,
 ) -> Result<ModuleOutcomes, ZirError> {
-    let region_atoms = compute_region_atom_sets(module, liveness);
+    let call_sccs = build_call_graph_sccs(module);
+    let region_atoms = compute_region_atom_sets(module, liveness, &call_sccs);
     let mut funcs: DenseMap<FuncId, FuncOutcomeSummary> =
         DenseMap::with_capacity(module.funcs.len());
     for (fid, func) in module.funcs.iter_enumerated() {
@@ -212,62 +218,82 @@ pub fn analyze_outcomes(
         );
     }
 
-    let sccs = compute_call_graph_sccs(module);
-    for scc in &sccs {
-        solve_scc_outcomes(module, liveness, borrows, &region_atoms, scc, &mut funcs);
+    let ctx = OutcomeCtx {
+        module,
+        liveness,
+        borrows,
+        region_atoms: &region_atoms,
+        call_sccs: &call_sccs,
+    };
+    let mut worklist = SccWorklist::with_capacity(module.funcs.len());
+    for (scc_idx, comp) in call_sccs.scc.components.iter().enumerate() {
+        let scc_id = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+        solve_scc_outcomes(&ctx, scc_id, comp, &mut worklist, &mut funcs);
     }
     Ok(ModuleOutcomes { funcs })
 }
 
 fn solve_scc_outcomes(
-    module: &ZirModule,
-    liveness: &ModuleLiveness,
-    borrows: &BorrowPlan,
-    region_atoms: &DenseMap<crate::RegionId, AtomSet>,
-    scc: &[FuncId],
+    ctx: &OutcomeCtx<'_>,
+    scc_id: u32,
+    comp: &[DsNodeId],
+    worklist: &mut SccWorklist,
     funcs: &mut DenseMap<FuncId, FuncOutcomeSummary>,
 ) {
-    let is_recursive = scc.len() > 1 || (scc.len() == 1 && func_calls_self(module, scc[0]));
-    if is_recursive {
-        seed_recursive_scc(module, borrows, scc, funcs);
-    }
-    let max_rounds = if is_recursive {
-        MAX_SCC_FIXPOINT_ITERS
-    } else {
-        1
-    };
-    for round in 0..max_rounds {
-        let mut changed = false;
-        for &fid in scc {
-            let next_map =
-                compute_func_untouched(module, liveness, borrows, region_atoms, funcs, fid);
-            if let Some(summary) = funcs.get_mut(fid)
-                && summary.untouched_by_tag != next_map
-            {
+    if !ctx.call_sccs.is_component_recursive(comp) {
+        for &u in comp {
+            let fid = FuncId(u.0);
+            let next_map = compute_func_untouched(ctx, funcs, fid);
+            if let Some(summary) = funcs.get_mut(fid) {
                 summary.untouched_by_tag = next_map;
-                changed = true;
             }
         }
-        if !changed {
-            return;
-        }
-        if is_recursive && round + 1 == max_rounds {
-            for &fid in scc {
-                if let Some(summary) = funcs.get_mut(fid) {
-                    summary.untouched_by_tag.clear();
-                }
-            }
+        return;
+    }
+
+    seed_recursive_scc(ctx.module, ctx.borrows, comp, funcs);
+    for &u in comp {
+        worklist.push(FuncId(u.0));
+    }
+    // Monotone greatest-fixed-point worklist: each update only clears `(tag, param)`
+    // bits from the finite initial seed, guaranteeing termination without an iteration cap.
+    while let Some(fid) = worklist.pop() {
+        let next_map = compute_func_untouched(ctx, funcs, fid);
+        if let Some(summary) = funcs.get_mut(fid)
+            && intersect_untouched(&mut summary.untouched_by_tag, &next_map)
+        {
+            ctx.call_sccs
+                .enqueue_intra_scc_callers(fid, scc_id, worklist);
         }
     }
+}
+
+fn intersect_untouched(
+    cur: &mut BTreeMap<SymId, BitSet>,
+    next_map: &BTreeMap<SymId, BitSet>,
+) -> bool {
+    let mut changed = false;
+    cur.retain(|tag, cur_bits| {
+        let Some(next_bits) = next_map.get(tag) else {
+            changed = true;
+            return false;
+        };
+        if cur_bits.intersect_with(next_bits) {
+            changed = true;
+        }
+        !cur_bits.is_empty()
+    });
+    changed
 }
 
 fn seed_recursive_scc(
     module: &ZirModule,
     borrows: &BorrowPlan,
-    scc: &[FuncId],
+    comp: &[DsNodeId],
     funcs: &mut DenseMap<FuncId, FuncOutcomeSummary>,
 ) {
-    for &fid in scc {
+    for &u in comp {
+        let fid = FuncId(u.0);
         let p_count = module
             .funcs
             .get(fid)
@@ -280,9 +306,11 @@ fn seed_recursive_scc(
                     all_owned.insert(p);
                 }
             }
-            let tags: Vec<SymId> = summary.possible_atoms.iter().copied().collect();
-            for tag in tags {
-                summary.untouched_by_tag.insert(tag, all_owned.clone());
+            if !all_owned.is_empty() {
+                let tags: Vec<SymId> = summary.possible_atoms.iter().copied().collect();
+                for tag in tags {
+                    summary.untouched_by_tag.insert(tag, all_owned.clone());
+                }
             }
         }
     }
@@ -309,21 +337,19 @@ pub(crate) fn is_owned_rc_param(
 }
 
 fn compute_func_untouched(
-    module: &ZirModule,
-    liveness: &ModuleLiveness,
-    borrows: &BorrowPlan,
-    region_atoms: &DenseMap<crate::RegionId, AtomSet>,
+    ctx: &OutcomeCtx<'_>,
     funcs: &DenseMap<FuncId, FuncOutcomeSummary>,
     fid: FuncId,
 ) -> BTreeMap<SymId, BitSet> {
-    let Some(func) = module.funcs.get(fid) else {
+    let Some(func) = ctx.module.funcs.get(fid) else {
         return BTreeMap::new();
     };
-    let Some(body_reg) = module.regions.get(func.body) else {
+    let Some(body_reg) = ctx.module.regions.get(func.body) else {
         return BTreeMap::new();
     };
     if body_reg.results.len() != 1
-        || region_atoms
+        || ctx
+            .region_atoms
             .get(func.body)
             .is_none_or(|a| a.atoms.is_empty())
     {
@@ -332,18 +358,18 @@ fn compute_func_untouched(
 
     let p_count = body_reg.params.len();
     let mut by_tag: BTreeMap<SymId, BitSet> = BTreeMap::new();
-    let ctx = RowEvalCtx {
-        module,
-        liveness,
-        borrows,
-        region_atoms,
+    let row_ctx = RowEvalCtx {
+        module: ctx.module,
+        liveness: ctx.liveness,
+        borrows: ctx.borrows,
+        region_atoms: ctx.region_atoms,
         funcs,
     };
     for (p_idx, &pvid) in body_reg.params.iter().enumerate() {
-        if !is_owned_rc_param(module, borrows, fid, p_idx) {
+        if !is_owned_rc_param(ctx.module, ctx.borrows, fid, p_idx) {
             continue;
         }
-        for tag in eval_param_row_region(&ctx, func.body, pvid) {
+        for tag in eval_param_row_region(&row_ctx, func.body, pvid) {
             by_tag
                 .entry(tag)
                 .or_insert_with(|| BitSet::with_capacity(p_count))

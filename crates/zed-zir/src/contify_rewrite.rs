@@ -8,6 +8,7 @@ use crate::builder::{ModuleBuilder, ParamSpec};
 use crate::contify::{PlannedContify, rid_idx};
 use crate::contify_flow::ValFlow;
 use crate::contify_lower::{ExitId, ExitSpec, ExitTable, vid_idx};
+use crate::contify_meta::ContifyMetaIndex;
 use crate::contify_region_ops::{make_param_specs, pair_params};
 use crate::error::ZirError;
 use crate::facts::{EdgeFact, ZirType};
@@ -40,6 +41,8 @@ pub(crate) struct Rewriter<'a> {
     pub(crate) val_map: Vec<Option<ValueId>>,
     pub(crate) undo: Vec<(ValueId, Option<ValueId>)>,
     pub(crate) stack: Vec<WorkFrame>,
+    pub(crate) meta: ContifyMetaIndex,
+    pub(crate) pending_kps: Vec<(usize, ValueId)>,
 }
 
 pub(crate) enum WorkFrame {
@@ -115,6 +118,7 @@ pub(crate) struct RegionFrame {
     pub(crate) exit_id: ExitId,
     pub(crate) entered: bool,
     pub(crate) undo_mark: usize,
+    pub(crate) kp_mark: usize,
     pub(crate) init_bindings: Vec<(ValueId, ValueId)>,
     pub(crate) tail_handled: bool,
     pub(crate) produced_exit: Option<Vec<ValueId>>,
@@ -188,6 +192,8 @@ impl<'a> Rewriter<'a> {
             val_map: vec![None; src.values.len()],
             undo: Vec::new(),
             stack: Vec::new(),
+            meta: ContifyMetaIndex::build(src),
+            pending_kps: Vec::new(),
         })
     }
 
@@ -375,6 +381,7 @@ impl<'a> Rewriter<'a> {
             exit_id,
             entered: false,
             undo_mark: 0,
+            kp_mark: 0,
             init_bindings,
             tail_handled: false,
             produced_exit: None,
@@ -395,11 +402,16 @@ impl<'a> Rewriter<'a> {
         if !rf.entered {
             rf.entered = true;
             rf.undo_mark = self.undo.len();
+            rf.kp_mark = self.pending_kps.len();
             for (old_v, new_v) in std::mem::take(&mut rf.init_bindings) {
                 self.bind_val(old_v, new_v);
+                if !rf.inlined {
+                    self.queue_keypath_if_present(old_v, new_v);
+                }
             }
         }
         if rf.cursor >= rf.nodes.len() {
+            self.flush_keypaths_since(rf.kp_mark);
             let final_vals = if rf.tail_handled {
                 rf.produced_exit.take().unwrap_or_default()
             } else {

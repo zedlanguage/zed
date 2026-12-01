@@ -286,6 +286,18 @@ pub enum ZirError {
         /// Number of parameters declared on `region`.
         param_count: usize,
     },
+    /// A port call violated linear `State(port)` typing or single-consumption rules.
+    #[error("port state violation on {node:?} in {region:?} for {value:?}: {reason}")]
+    PortStateViolation {
+        /// Enclosing region.
+        region: RegionId,
+        /// Offending node.
+        node: NodeId,
+        /// Violating state value handle.
+        value: ValueId,
+        /// Description of the violated state-edge invariant.
+        reason: &'static str,
+    },
     /// An internal `u32` handle arena reached capacity.
     #[error("{what} exceeded u32 handle capacity")]
     CapacityOverflow {

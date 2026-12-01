@@ -41,6 +41,7 @@ impl Rewriter<'_> {
             .zip(new_outs.iter())
         {
             self.bind_val(old_v, new_v);
+            self.queue_keypath_if_present(old_v, new_v);
         }
     }
 

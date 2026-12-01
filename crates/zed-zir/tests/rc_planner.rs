@@ -47,10 +47,43 @@ fn value_repr_matches_scalar_heap_and_mixed_classifications() {
         bounded_int_fact(i64::MIN, i64::MAX).value_repr(),
         ValueRepr::UnboxedScalar
     );
+    // Unsigned `[0, u64::MAX]` exceeds the inline signed word: `[2^63, u64::MAX]`
+    // values are heap big integers at runtime and must stay reference-counted.
     let u64_fact = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
         IntInterval::closed(Int::from(0u64), Int::from(u64::MAX)),
     ));
-    assert_eq!(u64_fact.value_repr(), ValueRepr::UnboxedScalar);
+    assert_eq!(u64_fact.value_repr(), ValueRepr::Mixed);
+    assert!(u64_fact.needs_rc());
+    let above_i64 = Int::from(i64::MAX).add(&Int::one());
+    for dom in [
+        DomainSummary::from_interval(IntInterval::closed(above_i64.clone(), above_i64.clone())),
+        DomainSummary {
+            congruence: Congruence::new(above_i64.clone(), Int::from(0)),
+            ..DomainSummary::default()
+        },
+        DomainSummary {
+            finite_set: Some(vec![Int::from(1), above_i64.clone()]),
+            ..DomainSummary::default()
+        },
+    ] {
+        let fact = EdgeFact::typed(ZirType::Int).with_domain(dom);
+        assert_eq!(fact.value_repr(), ValueRepr::Mixed);
+        assert!(fact.needs_rc());
+    }
+    let neg_finite = DomainSummary {
+        finite_set: Some(vec![
+            Int::from(i64::MIN),
+            Int::from(-1),
+            Int::from(i64::MAX),
+        ]),
+        ..DomainSummary::default()
+    };
+    assert_eq!(
+        EdgeFact::typed(ZirType::Int)
+            .with_domain(neg_finite)
+            .value_repr(),
+        ValueRepr::UnboxedScalar
+    );
 
     let sing_dom = DomainSummary {
         congruence: Congruence::new(Int::from(42), Int::from(0)),

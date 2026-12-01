@@ -39,6 +39,9 @@ pub(crate) use crate::rc_verify_ops::check_no_uncaptured_lambda_refs;
 use crate::rc_verify_ops::{apply_ops, verify_node_schedule};
 use crate::validate::validate_module;
 
+mod calls;
+mod tables;
+
 /// Verifies ownership conservation, mode agreement, scalar elision, schedule
 /// topology, reuse soundness, §2.4.1 restitution, and §2.4.2 residual shells.
 pub fn verify_rc_balance(module: &ZirModule, plan: &ModuleRcPlan) -> Result<(), RcPlanError> {
@@ -65,7 +68,8 @@ pub fn verify_rc_balance(module: &ZirModule, plan: &ModuleRcPlan) -> Result<(), 
     for &rid in &liveness.region_postorder {
         verify_region(&ctx, rid, &mut state, &mut child_buf, &mut pos_of)?;
     }
-    verify_cross_region_modes(module, plan)
+    verify_cross_region_modes(module, plan)?;
+    tables::verify_published_tables(module, plan, &outcomes, &ext)
 }
 
 pub(crate) struct VerifyCtx<'a> {
@@ -237,8 +241,10 @@ fn seed_region_entry_state(
             st.set_borrowed(ov);
         }
     }
-    if let Some((shell, false)) = ctx.ext.else_shell_for_region(rid) {
-        st.set_residual(shell.agg, Some(shell.full_mask & !shell.taken_mask));
+    if let Some((shells, false)) = ctx.ext.else_shells_for_region(rid) {
+        for shell in shells.values() {
+            st.set_residual(shell.agg, Some(shell.full_mask & !shell.taken_mask));
+        }
     }
 }
 
@@ -271,10 +277,7 @@ fn verify_region_exit(
         }
         st.owned[res.index()] -= 1;
     }
-    let expected_shell = ctx
-        .ext
-        .else_shell_for_region(rid)
-        .map(|(sh, _)| (sh.agg, sh.full_mask & !sh.taken_mask));
+    let expected_shells = ctx.ext.else_shells_for_region(rid).map(|(shs, _)| shs);
     for &vid in &st.touched {
         let rem = st.owned[vid.index()];
         if rem > 0 {
@@ -285,7 +288,9 @@ fn verify_region_exit(
                 remaining_copies: rem,
             });
         }
-        let expected_mask = expected_shell.and_then(|(a, m)| (a == vid).then_some(m));
+        let expected_mask = expected_shells
+            .and_then(|shs| shs.get(&vid))
+            .map(|sh| sh.full_mask & !sh.taken_mask);
         if st.residual_mask[vid.index()] != expected_mask {
             st.reset();
             return Err(RcPlanError::InvalidDismantle {
@@ -445,7 +450,7 @@ fn verify_node_child_captures(
 ) -> Result<(), RcPlanError> {
     verify_else_shell_parent_step(ctx.ext, rid, nid, st)?;
     let moved_outer = ctx.plan.moved_outer_values(nid);
-    let shell_agg = ctx.ext.else_shell_for_node(nid).map(|s| s.agg);
+    let node_shells = ctx.ext.else_shells_for_node(nid);
     child_buf.clear();
     collect_child_regions(ctx.module, kind, child_buf)?;
     for &child in child_buf.iter() {
@@ -454,7 +459,7 @@ fn verify_node_child_captures(
                 if !value_needs_rc(ctx.module, ov)
                     || moved_outer.contains(&ov)
                     || ctx.ext.is_gamma_consumed(nid, ov)
-                    || shell_agg == Some(ov)
+                    || node_shells.is_some_and(|shs| shs.contains_key(&ov))
                 {
                     continue;
                 }

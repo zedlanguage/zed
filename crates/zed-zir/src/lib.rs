@@ -25,6 +25,7 @@ mod contify_dom;
 mod contify_flow;
 mod contify_hierarchy;
 mod contify_lower;
+mod contify_meta;
 mod contify_plan;
 mod contify_region_ops;
 mod contify_rewrite;
@@ -90,6 +91,7 @@ mod remap_text;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
+mod validate_ports;
 mod validate_scope;
 
 pub use builder::{ModuleBuilder, ParamSpec};
@@ -107,7 +109,7 @@ pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
     ValueRepr, ZirType,
 };
-pub use hash::{alpha_hash_func, alpha_hash_module, alpha_hash_region};
+pub use hash::{alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_region};
 pub use ir::{
     ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind,
     PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin,

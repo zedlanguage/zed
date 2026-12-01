@@ -1,9 +1,11 @@
-//! Bottom-up region return-atom summary and iterative call-graph SCC computation
+//! Bottom-up region return-atom summary and condensed call-graph SCC computation
 //! supporting §2.4.1 outcome-conditioned argument restitution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
-use zed_ds::{DenseMap, Id};
+use zed_ds::{
+    BitSet, DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, SccResult, tarjan_scc,
+};
 use zed_intern::SymId;
 
 use crate::ir::{
@@ -11,7 +13,7 @@ use crate::ir::{
     ZirModule,
 };
 use crate::rc_liveness::ModuleLiveness;
-use crate::rc_outcomes::{MAX_SCC_FIXPOINT_ITERS, extract_prim_untouched, zir_type_is_non_atom};
+use crate::rc_outcomes::{extract_prim_untouched, zir_type_is_non_atom};
 
 /// Possible returned atom tags for a region during `O(V + E)` bottom-up analysis.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,9 +54,116 @@ impl AtomSet {
     }
 }
 
+/// Condensed direct call graph (`caller -> callee`), transpose (`callee -> caller`),
+/// and Tarjan SCCs in reverse topological order (callees strictly before callers).
+pub(crate) struct CallGraphSccs {
+    pub(crate) graph: DiGraph,
+    pub(crate) rev_graph: DiGraph,
+    pub(crate) scc: SccResult,
+}
+
+impl CallGraphSccs {
+    pub(crate) fn is_component_recursive(&self, comp: &[DsNodeId]) -> bool {
+        comp.len() > 1
+            || comp
+                .first()
+                .is_some_and(|&u| self.graph.successors(u).contains(&u))
+    }
+
+    pub(crate) fn enqueue_intra_scc_callers(
+        &self,
+        fid: FuncId,
+        scc_id: u32,
+        worklist: &mut SccWorklist,
+    ) {
+        for &caller_ds in self.rev_graph.successors(DsNodeId(fid.0)) {
+            if self.scc.component_of.get(caller_ds.index()).copied() == Some(scc_id) {
+                worklist.push(FuncId(caller_ds.0));
+            }
+        }
+    }
+}
+
+/// Reusable deduplicated FIFO worklist for monotone intra-SCC fixpoint iteration.
+pub(crate) struct SccWorklist {
+    queue: VecDeque<FuncId>,
+    in_queue: BitSet,
+}
+
+impl SccWorklist {
+    pub(crate) fn with_capacity(func_count: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            in_queue: BitSet::with_capacity(func_count),
+        }
+    }
+
+    pub(crate) fn push(&mut self, fid: FuncId) {
+        if self.in_queue.insert(fid.index()) {
+            self.queue.push_back(fid);
+        }
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<FuncId> {
+        let fid = self.queue.pop_front()?;
+        self.in_queue.remove(fid.index());
+        Some(fid)
+    }
+}
+
+pub(crate) fn build_call_graph_sccs(module: &ZirModule) -> CallGraphSccs {
+    let f_count = module.funcs.len();
+    let mut builder = DiGraphBuilder::with_nodes(f_count);
+    let mut stack: Vec<RegionId> = Vec::new();
+    let mut callees: Vec<u32> = Vec::new();
+    for (fid, func) in module.funcs.iter_enumerated() {
+        stack.clear();
+        stack.push(func.body);
+        callees.clear();
+        while let Some(rid) = stack.pop() {
+            for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                if let Some(node) = module.nodes.get(nid) {
+                    if let NodeKind::Apply {
+                        target: ApplyTarget::Direct(callee),
+                    } = node.kind
+                    {
+                        if callee.index() < f_count {
+                            callees.push(callee.0);
+                        }
+                    } else {
+                        push_control_children(module, node.kind, &mut stack);
+                    }
+                }
+            }
+        }
+        callees.sort_unstable();
+        callees.dedup();
+        let src = DsNodeId(fid.0);
+        for &dst in &callees {
+            builder.add_edge(src, DsNodeId(dst));
+        }
+    }
+    let graph = builder.build();
+    let rev_graph = graph.reverse();
+    let scc = tarjan_scc(&graph);
+    CallGraphSccs {
+        graph,
+        rev_graph,
+        scc,
+    }
+}
+
+/// Computes exact least-fixed-point return-atom summaries for every region in `module`.
+///
+/// Processes condensed call-graph SCCs bottom-up (callees strictly before callers)
+/// with a single pass per acyclic function and a monotone worklist inside cyclic
+/// SCCs. Because `AtomSet` only grows over the finite set of syntactic atoms in
+/// `module` plus the single `unknown` bit, every cyclic SCC converges without any
+/// iteration cap.
 pub(crate) fn compute_region_atom_sets(
     module: &ZirModule,
     liveness: &ModuleLiveness,
+    call_sccs: &CallGraphSccs,
 ) -> DenseMap<RegionId, AtomSet> {
     let mut reg_atoms: DenseMap<RegionId, AtomSet> = DenseMap::with_capacity(module.regions.len());
     for (rid, _) in module.regions.iter_enumerated() {
@@ -65,35 +174,154 @@ pub(crate) fn compute_region_atom_sets(
         func_atoms.insert(fid, AtomSet::default());
     }
 
-    for _ in 0..=MAX_SCC_FIXPOINT_ITERS {
-        let mut changed = false;
-        for &rid in &liveness.region_postorder {
-            let next = eval_region_atom_set(module, rid, &reg_atoms, &func_atoms);
-            if let Some(cur) = reg_atoms.get_mut(rid)
-                && *cur != next
-            {
-                *cur = next;
-                changed = true;
+    let (func_regions, non_func_regions) = partition_regions_by_func(module, liveness);
+    let mut worklist = SccWorklist::with_capacity(module.funcs.len());
+
+    for (scc_idx, comp) in call_sccs.scc.components.iter().enumerate() {
+        if !call_sccs.is_component_recursive(comp) {
+            for &u in comp {
+                let fid = FuncId(u.0);
+                eval_func_atom_regions(
+                    module,
+                    &func_regions[fid.index()],
+                    &mut reg_atoms,
+                    &func_atoms,
+                );
+                let _ = update_func_atom_set(module, fid, &reg_atoms, &mut func_atoms);
             }
+            continue;
         }
-        for (fid, func) in module.funcs.iter_enumerated() {
-            if let Some(body_a) = reg_atoms.get(func.body)
-                && let Some(cur) = func_atoms.get_mut(fid)
-                && cur.merge_from(body_a)
-            {
-                changed = true;
-            }
-        }
-        if !changed {
-            return reg_atoms;
-        }
+        let scc_id = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+        solve_cyclic_atom_scc(
+            module,
+            call_sccs,
+            scc_id,
+            comp,
+            &func_regions,
+            &mut worklist,
+            &mut reg_atoms,
+            &mut func_atoms,
+        );
     }
-    for (rid, _) in module.regions.iter_enumerated() {
-        if let Some(a) = reg_atoms.get_mut(rid) {
-            a.unknown = true;
-        }
-    }
+
+    eval_func_atom_regions(module, &non_func_regions, &mut reg_atoms, &func_atoms);
     reg_atoms
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cyclic SCC atom solver threads condensed call graph, worklist, and atom tables"
+)]
+fn solve_cyclic_atom_scc(
+    module: &ZirModule,
+    call_sccs: &CallGraphSccs,
+    scc_id: u32,
+    comp: &[DsNodeId],
+    func_regions: &[Vec<RegionId>],
+    worklist: &mut SccWorklist,
+    reg_atoms: &mut DenseMap<RegionId, AtomSet>,
+    func_atoms: &mut DenseMap<FuncId, AtomSet>,
+) {
+    for &u in comp {
+        worklist.push(FuncId(u.0));
+    }
+    while let Some(fid) = worklist.pop() {
+        eval_func_atom_regions(module, &func_regions[fid.index()], reg_atoms, func_atoms);
+        if update_func_atom_set(module, fid, reg_atoms, func_atoms) {
+            call_sccs.enqueue_intra_scc_callers(fid, scc_id, worklist);
+        }
+    }
+}
+
+fn eval_func_atom_regions(
+    module: &ZirModule,
+    regions: &[RegionId],
+    reg_atoms: &mut DenseMap<RegionId, AtomSet>,
+    func_atoms: &DenseMap<FuncId, AtomSet>,
+) {
+    for &rid in regions {
+        let next = eval_region_atom_set(module, rid, reg_atoms, func_atoms);
+        if let Some(cur) = reg_atoms.get_mut(rid) {
+            *cur = next;
+        }
+    }
+}
+
+fn update_func_atom_set(
+    module: &ZirModule,
+    fid: FuncId,
+    reg_atoms: &DenseMap<RegionId, AtomSet>,
+    func_atoms: &mut DenseMap<FuncId, AtomSet>,
+) -> bool {
+    module
+        .funcs
+        .get(fid)
+        .and_then(|func| reg_atoms.get(func.body))
+        .is_some_and(|body_a| {
+            func_atoms
+                .get_mut(fid)
+                .is_some_and(|cur| cur.merge_from(body_a))
+        })
+}
+
+fn partition_regions_by_func(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+) -> (Vec<Vec<RegionId>>, Vec<RegionId>) {
+    let r_count = module.regions.len();
+    let f_count = module.funcs.len();
+    let mut owner: Vec<u32> = vec![u32::MAX; r_count];
+    let mut stack: Vec<RegionId> = Vec::new();
+    for (fid, func) in module.funcs.iter_enumerated() {
+        stack.clear();
+        stack.push(func.body);
+        while let Some(rid) = stack.pop() {
+            if let Some(slot) = owner.get_mut(rid.index())
+                && *slot == u32::MAX
+            {
+                *slot = fid.0;
+                for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                    if let Some(node) = module.nodes.get(nid) {
+                        push_control_children(module, node.kind, &mut stack);
+                    }
+                }
+            }
+        }
+    }
+    let mut func_regions: Vec<Vec<RegionId>> = vec![Vec::new(); f_count];
+    let mut non_func_regions: Vec<RegionId> = Vec::new();
+    for &rid in &liveness.region_postorder {
+        let idx = rid.index();
+        if idx < r_count && owner[idx] != u32::MAX {
+            func_regions[owner[idx] as usize].push(rid);
+        } else {
+            non_func_regions.push(rid);
+        }
+    }
+    (func_regions, non_func_regions)
+}
+
+fn push_control_children(module: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>) {
+    match kind {
+        NodeKind::Gamma { branches } => {
+            stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+        }
+        NodeKind::Theta { body } => stack.push(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            stack.push(body);
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                stack.push(arm.handler);
+            }
+            if let Some(def) = default_arm {
+                stack.push(def);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn eval_region_atom_set(
@@ -215,155 +443,4 @@ fn fallback_value_atom_set(module: &ZirModule, vid: ValueId) -> AtomSet {
     } else {
         AtomSet::unknown()
     }
-}
-
-pub(crate) fn compute_call_graph_sccs(module: &ZirModule) -> Vec<Vec<FuncId>> {
-    let f_count = module.funcs.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); f_count];
-    for (fid, func) in module.funcs.iter_enumerated() {
-        let mut stack = vec![func.body];
-        while let Some(rid) = stack.pop() {
-            for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
-                if let Some(node) = module.nodes.get(nid) {
-                    collect_direct_callees(module, node.kind, &mut adj[fid.index()], &mut stack);
-                }
-            }
-        }
-        adj[fid.index()].sort_unstable();
-        adj[fid.index()].dedup();
-    }
-    tarjan_scc_iter(&adj)
-        .into_iter()
-        .map(|comp| {
-            comp.into_iter()
-                .map(|i| FuncId(u32::try_from(i).unwrap_or(u32::MAX)))
-                .collect()
-        })
-        .collect()
-}
-
-fn collect_direct_callees(
-    module: &ZirModule,
-    kind: NodeKind,
-    edges: &mut Vec<usize>,
-    stack: &mut Vec<RegionId>,
-) {
-    match kind {
-        NodeKind::Apply {
-            target: ApplyTarget::Direct(callee),
-        } => edges.push(callee.index()),
-        NodeKind::Gamma { branches } => {
-            stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-        }
-        NodeKind::Theta { body } => stack.push(body),
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            stack.push(body);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                stack.push(arm.handler);
-            }
-            if let Some(def) = default_arm {
-                stack.push(def);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Iterative Tarjan SCC returning components in reverse topological order
-/// (callees strictly before callers).
-fn tarjan_scc_iter(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let n = adj.len();
-    let mut index = vec![u32::MAX; n];
-    let mut low = vec![u32::MAX; n];
-    let mut on_stack = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::new();
-    let mut next_idx = 0u32;
-    let mut sccs: Vec<Vec<usize>> = Vec::new();
-    let mut frames: Vec<(usize, usize)> = Vec::new();
-
-    for start in 0..n {
-        if index[start] != u32::MAX {
-            continue;
-        }
-        index[start] = next_idx;
-        low[start] = next_idx;
-        next_idx += 1;
-        tarjan_stack.push(start);
-        on_stack[start] = true;
-        frames.push((start, 0));
-
-        while let Some((u, edge_i)) = frames.pop() {
-            if edge_i < adj[u].len() {
-                let v = adj[u][edge_i];
-                frames.push((u, edge_i + 1));
-                if index[v] == u32::MAX {
-                    index[v] = next_idx;
-                    low[v] = next_idx;
-                    next_idx += 1;
-                    tarjan_stack.push(v);
-                    on_stack[v] = true;
-                    frames.push((v, 0));
-                } else if on_stack[v] {
-                    low[u] = low[u].min(index[v]);
-                }
-            } else {
-                if let Some(&(parent, _)) = frames.last() {
-                    low[parent] = low[parent].min(low[u]);
-                }
-                if low[u] == index[u] {
-                    let mut comp = Vec::new();
-                    while let Some(w) = tarjan_stack.pop() {
-                        on_stack[w] = false;
-                        comp.push(w);
-                        if w == u {
-                            break;
-                        }
-                    }
-                    sccs.push(comp);
-                }
-            }
-        }
-    }
-    sccs
-}
-
-pub(crate) fn func_calls_self(module: &ZirModule, fid: FuncId) -> bool {
-    let Some(func) = module.funcs.get(fid) else {
-        return false;
-    };
-    let mut stack = vec![func.body];
-    while let Some(rid) = stack.pop() {
-        for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
-            if let Some(node) = module.nodes.get(nid) {
-                match node.kind {
-                    NodeKind::Apply {
-                        target: ApplyTarget::Direct(c),
-                    } if c == fid => return true,
-                    NodeKind::Gamma { branches } => {
-                        stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-                    }
-                    NodeKind::Theta { body } => stack.push(body),
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        stack.push(body);
-                        for arm in module.else_arms(arms).unwrap_or(&[]) {
-                            stack.push(arm.handler);
-                        }
-                        if let Some(def) = default_arm {
-                            stack.push(def);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    false
 }

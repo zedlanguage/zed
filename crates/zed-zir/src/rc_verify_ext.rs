@@ -8,7 +8,6 @@ use zed_intern::SymId;
 
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::rc_borrow::{BorrowPlan, value_needs_rc};
-use crate::rc_dismantle_layout::value_ownership_layout;
 use crate::rc_liveness::ModuleLiveness;
 use crate::rc_model::{ModuleRcPlan, RcPlanError};
 use crate::rc_outcomes::{
@@ -16,7 +15,8 @@ use crate::rc_outcomes::{
 };
 use crate::rc_plan::OwnershipMode;
 use crate::rc_restitute_plan::node_children_mention;
-use crate::rc_reuse::RcOp;
+use crate::rc_verify_dismantle::record_else_outer_shell;
+use crate::rc_verify_ops::rest_err;
 use crate::rc_verify_restitute::verify_gamma_restitutions_ext;
 
 /// Verified outer-shell dismantle state carried across an `ElseHandle` node (§2.4.2 + §2.4.1).
@@ -34,8 +34,8 @@ pub(crate) struct VerifyExt {
     pub(crate) region_moved_outer: BTreeMap<RegionId, Vec<ValueId>>,
     pub(crate) dead_on_entry: BTreeMap<RegionId, BTreeSet<ValueId>>,
     pub(crate) gamma_consumed_by_source: BTreeMap<NodeId, BTreeSet<ValueId>>,
-    pub(crate) else_shells: BTreeMap<NodeId, ElseShellInfo>,
-    pub(crate) region_else_shell: BTreeMap<RegionId, (ElseShellInfo, bool)>,
+    pub(crate) else_shells: BTreeMap<NodeId, BTreeMap<ValueId, ElseShellInfo>>,
+    pub(crate) region_else_shells: BTreeMap<RegionId, (BTreeMap<ValueId, ElseShellInfo>, bool)>,
     pub(crate) else_owned_fwd: BTreeMap<NodeId, BTreeSet<usize>>,
     pub(crate) callee_restitute: CalleeRestituteMap,
 }
@@ -61,12 +61,20 @@ impl VerifyExt {
             .is_some_and(|s| s.contains(&vid))
     }
 
-    pub(crate) fn else_shell_for_node(&self, nid: NodeId) -> Option<ElseShellInfo> {
-        self.else_shells.get(&nid).copied()
+    pub(crate) fn else_shells_for_node(
+        &self,
+        nid: NodeId,
+    ) -> Option<&BTreeMap<ValueId, ElseShellInfo>> {
+        self.else_shells.get(&nid)
     }
 
-    pub(crate) fn else_shell_for_region(&self, rid: RegionId) -> Option<(ElseShellInfo, bool)> {
-        self.region_else_shell.get(&rid).copied()
+    pub(crate) fn else_shells_for_region(
+        &self,
+        rid: RegionId,
+    ) -> Option<(&BTreeMap<ValueId, ElseShellInfo>, bool)> {
+        self.region_else_shells
+            .get(&rid)
+            .map(|(sh, is_body)| (sh, *is_body))
     }
 
     pub(crate) fn is_else_owned_fwd(&self, nid: NodeId, slot: usize) -> bool {
@@ -92,7 +100,7 @@ pub(crate) fn build_verify_ext(
         dead_on_entry: BTreeMap::new(),
         gamma_consumed_by_source: BTreeMap::new(),
         else_shells: BTreeMap::new(),
-        region_else_shell: BTreeMap::new(),
+        region_else_shells: BTreeMap::new(),
         else_owned_fwd: BTreeMap::new(),
         callee_restitute,
     };
@@ -122,31 +130,31 @@ fn verify_moved_outer_table(
         for &ov in moved {
             if !seen.insert(ov) || ov.index() >= module.values.len() || !value_needs_rc(module, ov)
             {
-                return Err(RcPlanError::InvalidRestitution {
-                    region: node.region,
-                    node: Some(nid),
-                    value: ov,
-                    reason: "invalid or duplicate value in moved_outer",
-                });
+                return Err(rest_err(
+                    node.region,
+                    Some(nid),
+                    ov,
+                    "invalid or duplicate value in moved_outer",
+                ));
             }
             if inputs.contains(&ov) {
-                return Err(RcPlanError::InvalidRestitution {
-                    region: node.region,
-                    node: Some(nid),
-                    value: ov,
-                    reason: "moved_outer value cannot also be a direct node input",
-                });
+                return Err(rest_err(
+                    node.region,
+                    Some(nid),
+                    ov,
+                    "moved_outer value cannot also be a direct node input",
+                ));
             }
             match node.kind {
                 NodeKind::Gamma { branches } => {
                     let brs = module.gamma_branches(branches).unwrap_or(&[]);
                     if !brs.iter().any(|&b| outer_live_contains(liveness, b, ov)) {
-                        return Err(RcPlanError::InvalidRestitution {
-                            region: node.region,
-                            node: Some(nid),
-                            value: ov,
-                            reason: "Gamma moved_outer value is not live in any branch",
-                        });
+                        return Err(rest_err(
+                            node.region,
+                            Some(nid),
+                            ov,
+                            "Gamma moved_outer value is not live in any branch",
+                        ));
                     }
                     for &br in brs {
                         ext.region_moved_outer.entry(br).or_default().push(ov);
@@ -158,12 +166,12 @@ fn verify_moved_outer_table(
                     default_arm,
                 } => {
                     if !outer_live_contains(liveness, body, ov) {
-                        return Err(RcPlanError::InvalidRestitution {
-                            region: node.region,
-                            node: Some(nid),
-                            value: ov,
-                            reason: "ElseHandle moved_outer value is not live in body",
-                        });
+                        return Err(rest_err(
+                            node.region,
+                            Some(nid),
+                            ov,
+                            "ElseHandle moved_outer value is not live in body",
+                        ));
                     }
                     ext.region_moved_outer.entry(body).or_default().push(ov);
                     for arm in module.else_arms(arms).unwrap_or(&[]) {
@@ -174,12 +182,12 @@ fn verify_moved_outer_table(
                     }
                 }
                 _ => {
-                    return Err(RcPlanError::InvalidRestitution {
-                        region: node.region,
-                        node: Some(nid),
-                        value: ov,
-                        reason: "moved_outer is only valid on Gamma or ElseHandle nodes",
-                    });
+                    return Err(rest_err(
+                        node.region,
+                        Some(nid),
+                        ov,
+                        "moved_outer is only valid on Gamma or ElseHandle nodes",
+                    ));
                 }
             }
         }
@@ -325,85 +333,6 @@ fn check_else_restitute_body_call(
         return false;
     }
     !value_used_after_node_in_region(module, plan, liveness, body, call_nid, v_body)
-}
-
-fn record_else_outer_shell(
-    module: &ZirModule,
-    plan: &ModuleRcPlan,
-    nid: NodeId,
-    body: RegionId,
-    arms: crate::ir::IdSpan,
-    default_arm: Option<RegionId>,
-    ext: &mut VerifyExt,
-) -> Result<(), RcPlanError> {
-    let Some(breg) = module.regions.get(body) else {
-        return Ok(());
-    };
-    let mut found: Option<ElseShellInfo> = None;
-    let call_nid = else_body_result_node(module, body);
-    for &bnid in &breg.nodes {
-        let Some(nops) = plan.node(bnid) else {
-            continue;
-        };
-        for &op in &nops.pre {
-            if let RcOp::DismantleTake {
-                agg,
-                field_index,
-                slot_mask,
-                dst,
-            } = op
-                && module.values.get(agg).is_some_and(|d| d.region != body)
-                && !ext.is_moved_outer_in(body, agg)
-            {
-                let Some(layout) = value_ownership_layout(module, agg) else {
-                    return Err(RcPlanError::InvalidDismantle {
-                        region: body,
-                        node: Some(bnid),
-                        agg,
-                        reason: "ElseBody DismantleTake target has no aggregate ownership layout",
-                    });
-                };
-                let Some(_cn) = call_nid else {
-                    return Err(RcPlanError::InvalidDismantle {
-                        region: body,
-                        node: Some(bnid),
-                        agg,
-                        reason: "ElseBody outer DismantleTake requires a result call node",
-                    });
-                };
-                if found.is_some()
-                    || module
-                        .node_inputs(nid)
-                        .is_some_and(|ins| ins.contains(&agg))
-                {
-                    return Err(RcPlanError::InvalidDismantle {
-                        region: body,
-                        node: Some(bnid),
-                        agg,
-                        reason: "multiple or forwarded outer DismantleTake ops in ElseBody",
-                    });
-                }
-                found = Some(ElseShellInfo {
-                    agg,
-                    field_index,
-                    taken_mask: slot_mask,
-                    full_mask: layout.full_mask,
-                    body_dst: dst,
-                });
-            }
-        }
-    }
-    if let Some(info) = found {
-        ext.else_shells.insert(nid, info);
-        ext.region_else_shell.insert(body, (info, true));
-        for arm in module.else_arms(arms).unwrap_or(&[]) {
-            ext.region_else_shell.insert(arm.handler, (info, false));
-        }
-        if let Some(def_rid) = default_arm {
-            ext.region_else_shell.insert(def_rid, (info, false));
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn outer_live_contains(liveness: &ModuleLiveness, rid: RegionId, vid: ValueId) -> bool {

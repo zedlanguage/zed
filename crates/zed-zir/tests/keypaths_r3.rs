@@ -334,7 +334,7 @@ fn zir_lineage_map_trace_and_standalone_regions() -> TestRes {
         f_ord,
         &[
             ParamSpec::new(bool_f),
-            ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+            ParamSpec::new(EdgeFact::typed(ZirType::State(p_port))),
         ],
         true,
         Span::synthetic(),
@@ -369,12 +369,13 @@ fn zir_lineage_map_trace_and_standalone_regions() -> TestRes {
         KeyPath::from_steps(vec![KeyStep::DynamicKey(a_val)]),
         OriginDescriptor::synthetic(),
     ))?;
+    let st_f2 = EdgeFact::typed(ZirType::State(p_port));
     let (_, port_outs) = b2.emit_port_call(
         r2,
         p_port,
         zed_zir::PortOp::Push,
         &[ps2[1], b_val],
-        std::slice::from_ref(&int_f2),
+        std::slice::from_ref(&st_f2),
         Span::synthetic(),
     )?;
     b2.attach_keypath(ValueKeyPath::derived(

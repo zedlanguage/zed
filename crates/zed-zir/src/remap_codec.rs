@@ -15,7 +15,8 @@ use crate::remap::{
     ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
 };
 
-const MAX_CERT_DEPTH: usize = 256;
+/// Minimum encoded byte width of one [`ZirInjectivityCert`] node (44 bytes).
+const MIN_CERT_BYTES: usize = 44;
 
 /// Records all symbols referenced by `module.remaps` into `syms` iteratively.
 pub(crate) fn collect_remap_syms(module: &ZirModule, syms: &mut SymEncoder) {
@@ -301,33 +302,32 @@ struct CertFrame {
 }
 
 fn read_cert_iter(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirInjectivityCert, CodecError> {
-    let mut stack: Vec<CertFrame> = Vec::new();
+    let mut parents: Vec<CertFrame> = Vec::new();
+    let mut pending_certs: usize = 1;
     loop {
-        if stack.len() >= MAX_CERT_DEPTH {
-            return Err(CodecError::MalformedNested {
-                what: "injectivity_cert",
-            });
-        }
-        let frame = read_cert_header(r, syms)?;
-        stack.push(frame);
-        while let Some(top) = stack.last() {
-            if top.remaining > 0 {
+        let mut cur = read_cert_header(r, syms, &mut pending_certs)?;
+        loop {
+            if cur.remaining > 0 {
+                parents.push(cur);
                 break;
             }
-            let Some(done) = stack.pop() else {
-                break;
-            };
-            if let Some(parent) = stack.last_mut() {
-                parent.cert.sub_witnesses.push(done.cert);
+            if let Some(mut parent) = parents.pop() {
+                parent.cert.sub_witnesses.push(cur.cert);
                 parent.remaining -= 1;
+                cur = parent;
             } else {
-                return Ok(done.cert);
+                return Ok(cur.cert);
             }
         }
     }
 }
 
-fn read_cert_header(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<CertFrame, CodecError> {
+fn read_cert_header(
+    r: &mut BinReader<'_>,
+    syms: &[SymId],
+    pending_certs: &mut usize,
+) -> Result<CertFrame, CodecError> {
+    *pending_certs = pending_certs.saturating_sub(1);
     let catalog_version = r.read_u32()?;
     let entry_off = r.pos;
     let entry_raw = r.read_u8()?;
@@ -343,7 +343,17 @@ fn read_cert_header(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<CertFrame, 
     arr.copy_from_slice(digest_bytes);
     let digest = Digest::from_bytes(arr);
     let detail = read_detail(r, syms)?;
-    let sub_count = r.read_count(44)?;
+    let sub_off = r.pos;
+    let sub_count = r.read_u32()? as usize;
+    let next_pending = pending_certs.saturating_add(sub_count);
+    if next_pending > r.remaining() / MIN_CERT_BYTES {
+        return Err(CodecError::Truncated {
+            offset: sub_off,
+            needed: next_pending.saturating_mul(MIN_CERT_BYTES),
+            remaining: r.remaining(),
+        });
+    }
+    *pending_certs = next_pending;
     Ok(CertFrame {
         cert: ZirInjectivityCert {
             catalog_version,

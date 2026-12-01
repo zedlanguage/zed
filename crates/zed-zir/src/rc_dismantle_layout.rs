@@ -1,12 +1,14 @@
 //! Flattened ownership-slot bitmask layouts for heap aggregates (`Record` and `Tuple`)
 //! (`design/05-compilation-and-runtime/01-zir-and-memory.md` §2.4.2).
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use zed_intern::SymId;
 
 use crate::facts::ZirType;
 use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
-use crate::rc_liveness::ModuleLiveness;
-use crate::rc_restitute_plan::node_children_mention;
+use crate::rc_liveness::{ModuleLiveness, collect_child_regions};
 
 /// Bitmask of refcounted ownership slots inside a heap aggregate (`Record` or `Tuple`).
 ///
@@ -173,77 +175,225 @@ pub(crate) fn value_ownership_layout(
         {
             return layout.is_dismantle_eligible().then_some(layout);
         }
-        let def = module.values.get(cur)?;
-        let ValueOrigin::NodeOutput { node, index: 0 } = def.origin else {
-            return None;
-        };
-        let n = module.nodes.get(node)?;
-        if !matches!(n.kind, NodeKind::Prim(PrimOp::RecordWith(_))) {
-            return None;
-        }
-        let &base = module.node_inputs(node).and_then(|ins| ins.first())?;
-        if base == cur {
-            return None;
-        }
-        cur = base;
+        cur = record_with_base(module, cur)?;
     }
     None
 }
 
-/// Traces a linear chain `agg -> RecordWith(s1) -> ... -> RecordWith(sk)` in `rid`,
-/// returning the union of ownership-slot masks refilled along the chain.
-pub(crate) fn trace_record_with_refill_mask(
+/// Resolves dismantle-eligible aggregate layouts for all `owned_set` values in a
+/// region in `O(V log V)` total time by memoizing `RecordWith` base chains.
+#[must_use]
+pub(crate) fn resolve_region_ownership_layouts(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
-    rid: RegionId,
-    layout: &AggregateOwnershipLayout,
-    first_nid: NodeId,
-    first_sym: SymId,
-    node_order: &[NodeId],
-) -> Option<SlotMask> {
-    if !layout.is_record {
+    owned_set: &[ValueId],
+) -> BTreeMap<ValueId, AggregateOwnershipLayout> {
+    let mut cache: BTreeMap<ValueId, Option<AggregateOwnershipLayout>> = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    let mut path = Vec::new();
+    let max_steps = module.values.len();
+
+    for &root in owned_set {
+        path.clear();
+        let mut cur = root;
+        let resolved = loop {
+            if let Some(cached) = cache.get(&cur) {
+                break cached.clone();
+            }
+            if let Some(layout) = module
+                .edge_fact(cur)
+                .and_then(|fact| compute_ownership_layout(&fact.ty))
+            {
+                break layout.is_dismantle_eligible().then_some(layout);
+            }
+            path.push(cur);
+            let Some(base) = (path.len() <= max_steps)
+                .then(|| record_with_base(module, cur))
+                .flatten()
+            else {
+                break None;
+            };
+            cur = base;
+        };
+        cache.insert(cur, resolved.clone());
+        for vid in path.drain(..) {
+            cache.insert(vid, resolved.clone());
+        }
+        if let Some(layout) = resolved {
+            out.insert(root, layout);
+        }
+    }
+    out
+}
+
+fn record_with_base(module: &ZirModule, vid: ValueId) -> Option<ValueId> {
+    let def = module.values.get(vid)?;
+    let ValueOrigin::NodeOutput { node, index: 0 } = def.origin else {
+        return None;
+    };
+    let n = module.nodes.get(node)?;
+    if !matches!(n.kind, NodeKind::Prim(PrimOp::RecordWith(_))) {
         return None;
     }
-    let mut refilled = layout.field_for_op(PrimOp::RecordWith(first_sym))?.mask;
-    let mut cur_nid = first_nid;
-    let region_results = module
-        .regions
-        .get(rid)
-        .map_or(&[][..], |r| r.results.as_slice());
+    let &base = module.node_inputs(node).and_then(|ins| ins.first())?;
+    (base != vid).then_some(base)
+}
 
-    loop {
-        let cur_out = *module.node_outputs(cur_nid)?.first()?;
-        if region_results.contains(&cur_out) {
-            return Some(refilled);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextWithUse {
+    SingleWith(NodeId, SymId),
+    Blocked,
+}
+
+type LayoutKey = Vec<(Option<SymId>, u32, SlotMask)>;
+
+/// Per-region value-use index and suffix refill-mask memo for linear-time
+/// `RecordWith` chain tracing (`O((V + E) log V)` per region).
+pub(crate) struct RecordWithRefillIndex {
+    uses: BTreeMap<ValueId, NextWithUse>,
+    layout_ids: BTreeMap<LayoutKey, u32>,
+    after_memo: BTreeMap<(u32, NodeId), Option<SlotMask>>,
+}
+
+impl RecordWithRefillIndex {
+    /// Builds the single-use `RecordWith` successor index for `rid` in one pass.
+    #[must_use]
+    pub(crate) fn build(
+        module: &ZirModule,
+        liveness: &ModuleLiveness,
+        rid: RegionId,
+        node_order: &[NodeId],
+    ) -> Self {
+        let mut uses: BTreeMap<ValueId, NextWithUse> = BTreeMap::new();
+        for &res in module
+            .regions
+            .get(rid)
+            .map_or(&[][..], |r| r.results.as_slice())
+        {
+            uses.insert(res, NextWithUse::Blocked);
         }
-        let mut next_with: Option<(NodeId, SymId)> = None;
+        let mut child_buf = Vec::new();
         for &nid in node_order {
-            if nid == cur_nid {
+            let Some(node) = module.nodes.get(nid) else {
                 continue;
-            }
-            if node_children_mention(module, liveness, nid, cur_out) {
-                return Some(refilled);
+            };
+            child_buf.clear();
+            let _ = collect_child_regions(module, node.kind, &mut child_buf);
+            for &child in &child_buf {
+                for &ov in liveness
+                    .region(child)
+                    .map_or(&[][..], |r| r.outer_live_in.as_slice())
+                {
+                    uses.insert(ov, NextWithUse::Blocked);
+                }
             }
             let ins = module.node_inputs(nid).unwrap_or(&[]);
-            if !ins.contains(&cur_out) {
-                continue;
-            }
-            if let Some(node) = module.nodes.get(nid)
-                && let NodeKind::Prim(PrimOp::RecordWith(sym)) = node.kind
-                && ins.first() == Some(&cur_out)
-                && ins.get(1) != Some(&cur_out)
-                && next_with.is_none()
-            {
-                next_with = Some((nid, sym));
+            if let NodeKind::Prim(PrimOp::RecordWith(sym)) = node.kind {
+                if let Some(&base) = ins.first() {
+                    match uses.entry(base) {
+                        Entry::Vacant(v) => {
+                            v.insert(NextWithUse::SingleWith(nid, sym));
+                        }
+                        Entry::Occupied(mut o) => {
+                            *o.get_mut() = NextWithUse::Blocked;
+                        }
+                    }
+                }
+                for &rhs in ins.iter().skip(1) {
+                    uses.insert(rhs, NextWithUse::Blocked);
+                }
             } else {
-                return Some(refilled);
+                for &inp in ins {
+                    uses.insert(inp, NextWithUse::Blocked);
+                }
             }
         }
-        let Some((nx_nid, nx_sym)) = next_with else {
-            return Some(refilled);
+        Self {
+            uses,
+            layout_ids: BTreeMap::new(),
+            after_memo: BTreeMap::new(),
+        }
+    }
+
+    /// Traces a linear chain `agg -> RecordWith(s1) -> ... -> RecordWith(sk)` in
+    /// amortized `O(log V)` time per hop using memoized suffix refill masks.
+    pub(crate) fn trace_refill_mask(
+        &mut self,
+        module: &ZirModule,
+        layout: &AggregateOwnershipLayout,
+        first_nid: NodeId,
+        first_sym: SymId,
+    ) -> Option<SlotMask> {
+        if !layout.is_record {
+            return None;
+        }
+        let first_mask = layout.field_for_op(PrimOp::RecordWith(first_sym))?.mask;
+        let lid = self.intern_layout(layout);
+        let after = self.trace_after_mask(module, layout, lid, first_nid)?;
+        Some(first_mask | after)
+    }
+
+    fn intern_layout(&mut self, layout: &AggregateOwnershipLayout) -> u32 {
+        let key: LayoutKey = layout
+            .fields
+            .iter()
+            .map(|f| (f.field_name, f.field_index, f.mask))
+            .collect();
+        if let Some(&id) = self.layout_ids.get(&key) {
+            return id;
+        }
+        let id = u32::try_from(self.layout_ids.len()).unwrap_or(u32::MAX);
+        self.layout_ids.insert(key, id);
+        id
+    }
+
+    fn trace_after_mask(
+        &mut self,
+        module: &ZirModule,
+        layout: &AggregateOwnershipLayout,
+        lid: u32,
+        start_nid: NodeId,
+    ) -> Option<SlotMask> {
+        let mut path: Vec<(NodeId, SlotMask)> = Vec::new();
+        let max_hops = self.uses.len();
+        let mut cur_nid = start_nid;
+
+        let tail = loop {
+            if let Some(&cached) = self.after_memo.get(&(lid, cur_nid)) {
+                break cached;
+            }
+            let next = module
+                .node_outputs(cur_nid)
+                .and_then(|o| o.first())
+                .and_then(|out| self.uses.get(out))
+                .copied();
+            let Some(NextWithUse::SingleWith(nx_nid, nx_sym)) =
+                next.filter(|_| path.len() < max_hops)
+            else {
+                self.after_memo.insert((lid, cur_nid), Some(0));
+                break Some(0);
+            };
+            let Some(info) = layout.field_for_op(PrimOp::RecordWith(nx_sym)) else {
+                self.after_memo.insert((lid, cur_nid), None);
+                break None;
+            };
+            path.push((cur_nid, info.mask));
+            cur_nid = nx_nid;
         };
-        let info = layout.field_for_op(PrimOp::RecordWith(nx_sym))?;
-        refilled |= info.mask;
-        cur_nid = nx_nid;
+
+        match tail {
+            Some(mut acc) => {
+                for (nid, hop_mask) in path.into_iter().rev() {
+                    acc |= hop_mask;
+                    self.after_memo.insert((lid, nid), Some(acc));
+                }
+                Some(acc)
+            }
+            None => {
+                for (nid, _) in path {
+                    self.after_memo.insert((lid, nid), None);
+                }
+                None
+            }
+        }
     }
 }

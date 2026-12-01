@@ -3,6 +3,7 @@
 use zed_ds::{BitSet, DenseMap, DiGraphBuilder, Dominators, Id, NodeId as DsNodeId, topo_sort};
 
 use crate::error::ZirError;
+use crate::hash::captures::build_control_capture_deps;
 use crate::ir::{
     NodeId, NodeKind, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
 };
@@ -85,40 +86,25 @@ pub(crate) fn check_intra_region_acyclicity(
         }
     }
     let node_kp_deps = build_node_keypath_deps(module)?;
+    let ctrl_cap_deps = build_control_capture_deps(module);
 
     let mut orders = Vec::with_capacity(module.regions.len());
     for (rid, region) in module.regions.iter_enumerated() {
         let mut gb = DiGraphBuilder::with_nodes(region.nodes.len());
         let mut already_ordered = true;
         for (u_pos, &nid) in region.nodes.iter().enumerate() {
-            for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-                record_node_dep(
-                    module,
-                    dom,
-                    rid,
-                    nid,
-                    u_pos,
-                    inp,
-                    &local_pos,
-                    &mut already_ordered,
-                    &mut gb,
-                )?;
-            }
-            if let Some(deps) = node_kp_deps.get(nid) {
-                for &dep in deps {
-                    record_node_dep(
-                        module,
-                        dom,
-                        rid,
-                        nid,
-                        u_pos,
-                        dep,
-                        &local_pos,
-                        &mut already_ordered,
-                        &mut gb,
-                    )?;
-                }
-            }
+            record_region_node_deps(
+                module,
+                dom,
+                rid,
+                nid,
+                u_pos,
+                &local_pos,
+                &node_kp_deps,
+                &ctrl_cap_deps,
+                &mut already_ordered,
+                &mut gb,
+            )?;
         }
         let sorted = topo_sort(&gb.build()).map_err(|cycle| ZirError::ValueCycle {
             region: rid,
@@ -136,6 +122,66 @@ pub(crate) fn check_intra_region_acyclicity(
         }
     }
     Ok(orders)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared dependency collector for node inputs, keypath references, and control captures"
+)]
+fn record_region_node_deps(
+    module: &ZirModule,
+    dom: &Dominators,
+    rid: RegionId,
+    nid: NodeId,
+    u_pos: usize,
+    local_pos: &[u32],
+    node_kp_deps: &DenseMap<NodeId, Vec<ValueId>>,
+    ctrl_cap_deps: &DenseMap<NodeId, Vec<NodeId>>,
+    already_ordered: &mut bool,
+    gb: &mut DiGraphBuilder,
+) -> Result<(), ZirError> {
+    for &inp in module.node_inputs(nid).unwrap_or(&[]) {
+        record_node_dep(
+            module,
+            dom,
+            rid,
+            nid,
+            u_pos,
+            inp,
+            local_pos,
+            already_ordered,
+            gb,
+        )?;
+    }
+    if let Some(deps) = node_kp_deps.get(nid) {
+        for &dep in deps {
+            record_node_dep(
+                module,
+                dom,
+                rid,
+                nid,
+                u_pos,
+                dep,
+                local_pos,
+                already_ordered,
+                gb,
+            )?;
+        }
+    }
+    if let Some(producers) = ctrl_cap_deps.get(nid) {
+        let u_ds = DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX));
+        for &def_nid in producers {
+            if let Some(&d_raw) = local_pos.get(def_nid.index())
+                && d_raw != u32::MAX
+            {
+                if (d_raw as usize) >= u_pos {
+                    *already_ordered = false;
+                }
+                gb.add_edge(DsNodeId(d_raw), u_ds);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[expect(

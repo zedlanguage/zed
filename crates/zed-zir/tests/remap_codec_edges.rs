@@ -26,6 +26,9 @@ fn mk_cert(entry: ZirCatalogEntry, detail: ZirWitnessDetail) -> ZirInjectivityCe
             transactional: true,
             ..
         } if !grade.is_proof_grade() => (ZirEdgeInvertibility::FinitelyInvertible, true),
+        ZirWitnessDetail::MonotonePower { exp } if exp > 1 => {
+            (ZirEdgeInvertibility::Injective, false)
+        }
         _ => (ZirEdgeInvertibility::Bijective, false),
     };
     ZirInjectivityCert {

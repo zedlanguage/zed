@@ -17,8 +17,6 @@ use crate::remap::{
     ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
 };
 
-const MAX_TEXT_CERT_DEPTH: usize = 256;
-
 /// Appends the optional `(remaps ...)` S-expression section when `module.remaps` is non-empty.
 pub(crate) fn write_remaps_section(out: &mut String, module: &ZirModule, interner: &Interner) {
     if module.remaps.is_empty() {
@@ -282,31 +280,27 @@ fn parse_opt_cert_text(
         lex.expect_rparen()?;
         return Ok(None);
     }
-    let root = parse_cert_header_after_ver(lex, first, interner)?;
-    let mut stack = vec![root];
+    let mut cur = parse_cert_header_after_ver(lex, first, interner)?;
+    let mut parents: Vec<ZirInjectivityCert> = Vec::new();
+    // Each nesting push physically consumes a full `(cert ... (detail ...) (subs` header
+    // from `lex` without untrusted preallocation, naturally bounding memory by input size.
     loop {
         if lex.peek_rparen() {
             lex.expect_rparen()?;
             lex.expect_rparen()?;
-            let Some(done) = stack.pop() else {
-                return Err(lex.err("unexpected empty certificate stack"));
-            };
-            if let Some(parent) = stack.last_mut() {
-                parent.sub_witnesses.push(done);
+            if let Some(mut parent) = parents.pop() {
+                parent.sub_witnesses.push(cur);
+                cur = parent;
             } else {
-                return Ok(Some(done));
+                return Ok(Some(cur));
             }
         } else {
-            if stack.len() >= MAX_TEXT_CERT_DEPTH {
-                return Err(CodecError::MalformedNested {
-                    what: "injectivity_cert",
-                });
-            }
             lex.expect_lparen()?;
             lex.expect_kw("cert")?;
             let ver_tok = lex.next_atom()?;
             let child = parse_cert_header_after_ver(lex, ver_tok, interner)?;
-            stack.push(child);
+            parents.push(cur);
+            cur = child;
         }
     }
 }

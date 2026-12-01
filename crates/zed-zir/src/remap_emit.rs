@@ -5,11 +5,234 @@ use zed_span::Span;
 use crate::builder::ModuleBuilder;
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
-use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::keypath::{LineageTransform, ValueKeyPath};
 use crate::remap::{
-    EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, ZirInjectivityCert, ZirRemapOp,
+    EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, ZIR_INJECTIVITY_CATALOG_VERSION,
+    ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert, ZirRemapOp, ZirWitnessDetail,
 };
+
+fn clone_cert_shallow(src: &ZirInjectivityCert) -> ZirInjectivityCert {
+    ZirInjectivityCert {
+        catalog_version: src.catalog_version,
+        entry: src.entry,
+        invertibility: src.invertibility,
+        requires_collision_atom: src.requires_collision_atom,
+        digest: src.digest,
+        detail: src.detail.clone(),
+        sub_witnesses: Vec::with_capacity(src.sub_witnesses.len()),
+    }
+}
+
+impl Clone for ZirInjectivityCert {
+    fn clone(&self) -> Self {
+        let mut root = clone_cert_shallow(self);
+        if self.sub_witnesses.is_empty() {
+            return root;
+        }
+        let mut refs: Vec<&Self> = vec![self];
+        let mut parents: Vec<usize> = vec![0];
+        let mut cursor = 0usize;
+        while cursor < refs.len() {
+            let cur = refs[cursor];
+            for sub in cur.sub_witnesses.iter().rev() {
+                refs.push(sub);
+                parents.push(cursor);
+            }
+            cursor += 1;
+        }
+        let mut children: Vec<Self> = refs[1..].iter().map(|r| clone_cert_shallow(r)).collect();
+        while let Some(child) = children.pop() {
+            let parent = parents[children.len() + 1];
+            if parent == 0 {
+                root.sub_witnesses.push(child);
+            } else {
+                children[parent - 1].sub_witnesses.push(child);
+            }
+        }
+        root
+    }
+}
+
+impl PartialEq for ZirInjectivityCert {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.catalog_version != b.catalog_version
+                || a.entry != b.entry
+                || a.invertibility != b.invertibility
+                || a.requires_collision_atom != b.requires_collision_atom
+                || a.digest != b.digest
+                || a.detail != b.detail
+                || a.sub_witnesses.len() != b.sub_witnesses.len()
+            {
+                return false;
+            }
+            for (sa, sb) in a.sub_witnesses.iter().zip(b.sub_witnesses.iter()) {
+                stack.push((sa, sb));
+            }
+        }
+        true
+    }
+}
+
+impl Eq for ZirInjectivityCert {}
+
+impl Drop for ZirInjectivityCert {
+    fn drop(&mut self) {
+        if self.sub_witnesses.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.sub_witnesses);
+        while let Some(mut cur) = stack.pop() {
+            stack.extend(std::mem::take(&mut cur.sub_witnesses));
+        }
+    }
+}
+
+impl ZirInjectivityCert {
+    /// Iteratively validates structural invariants of `self` and all nested `sub_witnesses`.
+    #[must_use]
+    pub fn verify_structure(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(cert) = stack.pop() {
+            if cert.catalog_version != ZIR_INJECTIVITY_CATALOG_VERSION {
+                return false;
+            }
+            if matches!(cert.invertibility, ZirEdgeInvertibility::Bijective)
+                && cert.requires_collision_atom
+            {
+                return false;
+            }
+            if !entry_matches_detail(cert.entry, &cert.detail) || !detail_is_valid(cert) {
+                return false;
+            }
+            for sub in &cert.sub_witnesses {
+                stack.push(sub);
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when this certificate proves a collision-free layout-preserving
+    /// bijection (such as Entry 1/2/7/8 dimension permutations `(r, c) <-> (c, r)` or
+    /// affine packing/unpacking) that downstream passes may apply to physical storage
+    /// without altering logical keypaths or collapsing keys.
+    #[must_use]
+    pub const fn is_layout_preserving_bijection(&self) -> bool {
+        matches!(self.invertibility, ZirEdgeInvertibility::Bijective)
+            && !self.requires_collision_atom
+    }
+}
+
+fn entry_matches_detail(entry: ZirCatalogEntry, detail: &ZirWitnessDetail) -> bool {
+    let expected = match detail {
+        ZirWitnessDetail::Identity | ZirWitnessDetail::Tagged(_) => ZirCatalogEntry::Identity,
+        ZirWitnessDetail::Permutation(_) => ZirCatalogEntry::TuplePermute,
+        ZirWitnessDetail::ComponentProduct { .. } => ZirCatalogEntry::ComponentProduct,
+        ZirWitnessDetail::Residue { .. } => ZirCatalogEntry::WideningResidue,
+        ZirWitnessDetail::MonotoneIntAffine { .. }
+        | ZirWitnessDetail::MonotoneRatAffine { .. }
+        | ZirWitnessDetail::MonotonePower { .. }
+        | ZirWitnessDetail::PiecewiseMonotone { .. } => ZirCatalogEntry::StrictMonotone,
+        ZirWitnessDetail::ContiguousMod { .. } => ZirCatalogEntry::ContiguousMod,
+        ZirWitnessDetail::EuclideanStride { .. } | ZirWitnessDetail::EuclideanUnpack { .. } => {
+            ZirCatalogEntry::EuclideanPackUnpack
+        }
+        ZirWitnessDetail::AffineRank { .. } => ZirCatalogEntry::FullColumnRankAffine,
+        ZirWitnessDetail::VerifiedCall { .. }
+        | ZirWitnessDetail::UniqueField { .. }
+        | ZirWitnessDetail::ExhaustiveLiteral { .. } => ZirCatalogEntry::VerifiedFacet,
+    };
+    entry == expected
+}
+
+fn detail_is_valid(cert: &ZirInjectivityCert) -> bool {
+    match &cert.detail {
+        ZirWitnessDetail::Permutation(perm) => {
+            if matches!(cert.invertibility, ZirEdgeInvertibility::Bijective) {
+                LineageTransform::is_valid_bijection(perm)
+            } else {
+                !perm.is_empty()
+            }
+        }
+        ZirWitnessDetail::ComponentProduct { groups } => *groups > 0,
+        ZirWitnessDetail::Residue { output_arity } => *output_arity > 0,
+        ZirWitnessDetail::MonotoneIntAffine { slope, .. } => !slope.is_zero(),
+        ZirWitnessDetail::MonotoneRatAffine { slope, .. } => !slope.is_zero(),
+        ZirWitnessDetail::MonotonePower { exp } => {
+            *exp > 0
+                && (*exp == 1 || !matches!(cert.invertibility, ZirEdgeInvertibility::Bijective))
+        }
+        ZirWitnessDetail::PiecewiseMonotone { branch_count } => *branch_count > 0,
+        ZirWitnessDetail::ContiguousMod { modulus } => modulus.is_positive(),
+        ZirWitnessDetail::EuclideanStride { stride } => stride.is_positive(),
+        ZirWitnessDetail::EuclideanUnpack { divisor } => divisor.is_positive(),
+        ZirWitnessDetail::AffineRank { rank, rows } => *rank > 0 && *rows >= *rank,
+        ZirWitnessDetail::VerifiedCall { grade, .. } => grade.is_proof_grade(),
+        ZirWitnessDetail::UniqueField {
+            grade,
+            transactional,
+            ..
+        } => {
+            grade.is_proof_grade()
+                || (*transactional
+                    && cert.requires_collision_atom
+                    && !matches!(cert.invertibility, ZirEdgeInvertibility::Bijective))
+        }
+        ZirWitnessDetail::Identity
+        | ZirWitnessDetail::Tagged(_)
+        | ZirWitnessDetail::ExhaustiveLiteral { .. } => true,
+    }
+}
+
+fn even_power_straddles_zero(module: &ZirModule, nid: NodeId, cert: &ZirInjectivityCert) -> bool {
+    let ZirWitnessDetail::MonotonePower { exp } = cert.detail else {
+        return false;
+    };
+    if exp < 2 || exp % 2 != 0 {
+        return false;
+    }
+    let Some(key_fn_val) = module.node_inputs(nid).and_then(|ins| ins.get(1).copied()) else {
+        return false;
+    };
+    let Some(ValueOrigin::NodeOutput { node: lam_nid, .. }) =
+        module.values.get(key_fn_val).map(|v| v.origin)
+    else {
+        return false;
+    };
+    let Some(NodeKind::Lambda { body, .. }) = module.nodes.get(lam_nid).map(|n| n.kind) else {
+        return false;
+    };
+    let Some(param0) = module
+        .regions
+        .get(body)
+        .and_then(|r| r.params.first().copied())
+    else {
+        return false;
+    };
+    let Some(dom) = module.edge_fact(param0).and_then(|f| f.domain.as_ref()) else {
+        return false;
+    };
+    if dom.is_bottom {
+        return false;
+    }
+    if let Some(iv) = &dom.interval {
+        let has_neg = iv.lo.as_ref().is_none_or(|lo| lo.is_negative());
+        let has_pos = iv.hi.as_ref().is_none_or(|hi| hi.is_positive());
+        if has_neg && has_pos {
+            return true;
+        }
+    }
+    if let Some(vals) = &dom.finite_set {
+        let has_neg = vals.iter().any(|v| v.is_negative());
+        let has_pos = vals.iter().any(|v| v.is_positive());
+        if has_neg && has_pos {
+            return true;
+        }
+    }
+    false
+}
 
 /// Validates a single [`NodeRemapInfo`] entry against `module`.
 pub(crate) fn validate_remap_entry(
@@ -57,6 +280,12 @@ pub(crate) fn validate_remap_entry(
             return Err(ZirError::InvalidRemap {
                 node: info.node,
                 reason: "remap certificate requires #collision atom but may_collide is false",
+            });
+        }
+        if even_power_straddles_zero(module, info.node, cert) {
+            return Err(ZirError::InvalidRemap {
+                node: info.node,
+                reason: "even monotone power witness is invalid on a key domain straddling zero",
             });
         }
     }

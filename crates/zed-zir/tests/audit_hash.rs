@@ -337,14 +337,14 @@ fn chained_port_calls_reversed_hash_identically() -> TestRes {
         io_sym,
         PortOp::Read,
         &[params[0]],
-        &[st_f.clone(), int_f],
+        &[int_f, st_f.clone()],
         span,
     )?;
     let (_, out2) = b.emit_port_call(
         r0,
         io_sym,
         PortOp::Push,
-        &[out1[0], params[1]],
+        &[out1[1], params[1]],
         std::slice::from_ref(&st_f),
         span,
     )?;

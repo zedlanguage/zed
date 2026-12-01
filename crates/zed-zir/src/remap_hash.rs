@@ -5,10 +5,11 @@
 //! canonical UTF-8 text.
 
 use zed_ds::DenseMap;
-use zed_hash::Hasher;
+use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
-use zed_num::{Int, Rat};
+use zed_num::Rat;
 
+use crate::hash_facts::hash_int;
 use crate::ir::{NodeId, ZirModule};
 use crate::keypath_hash::hash_transform;
 use crate::remap::{
@@ -17,6 +18,18 @@ use crate::remap::{
 };
 
 const TAG_NODE_REMAP: u8 = 0x68;
+const CERT_HASH_DOMAIN_TAG: &str = "zed.zir.injectivity_cert.v1";
+
+/// Computes a canonical, interning-order-independent `Domain::Cert` digest for `root`.
+///
+/// Resolves all interned symbols (`Tagged`, `UniqueField`) to canonical UTF-8 text and
+/// hashes exact integer and rational parameters using canonical little-endian signed bytes.
+pub(crate) fn hash_cert_canonical(root: &ZirInjectivityCert, interner: &Interner) -> Digest {
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str(CERT_HASH_DOMAIN_TAG);
+    hash_cert_iter(&mut h, root, interner, false);
+    h.finish()
+}
 
 /// Builds a `NodeId -> index` table over `module.remaps` (zero alloc when empty).
 pub(crate) fn build_remap_index(module: &ZirModule) -> DenseMap<NodeId, usize> {
@@ -44,7 +57,7 @@ pub(crate) fn hash_node_remap(h: &mut Hasher, info: &NodeRemapInfo, interner: &I
         None => h.write_tag(0),
         Some(cert) => {
             h.write_tag(1);
-            hash_cert_iter(h, cert, interner);
+            hash_cert_iter(h, cert, interner, true);
         }
     }
 }
@@ -89,14 +102,21 @@ fn hash_move_kind(h: &mut Hasher, kind: RemapMoveKind) {
     }
 }
 
-fn hash_cert_iter(h: &mut Hasher, root: &ZirInjectivityCert, interner: &Interner) {
+fn hash_cert_iter(
+    h: &mut Hasher,
+    root: &ZirInjectivityCert,
+    interner: &Interner,
+    include_embedded_digest: bool,
+) {
     let mut stack = vec![root];
     while let Some(cert) = stack.pop() {
         h.write_u32(cert.catalog_version);
         h.write_tag(cert.entry.number());
         h.write_tag(invertibility_tag(cert.invertibility));
         h.write_bool(cert.requires_collision_atom);
-        h.write_digest(cert.digest);
+        if include_embedded_digest {
+            h.write_digest(cert.digest);
+        }
         hash_detail(h, &cert.detail, interner);
         h.write_u64(cert.sub_witnesses.len() as u64);
         for sub in cert.sub_witnesses.iter().rev() {
@@ -124,10 +144,6 @@ fn grade_tag(g: ZirProofGrade) -> u8 {
         ZirProofGrade::Assumed => 6,
         ZirProofGrade::Unknown => 7,
     }
-}
-
-fn hash_int(h: &mut Hasher, n: &Int) {
-    h.write_str(&n.to_string());
 }
 
 fn hash_rat(h: &mut Hasher, r: &Rat) {

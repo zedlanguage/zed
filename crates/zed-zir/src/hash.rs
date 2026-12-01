@@ -6,14 +6,19 @@
 //! modules hash strictly in `O(V + E)` time and memory without ever depending on
 //! binder `SymId`s, arena ID numbering, or the order of independent pure defs.
 
+pub(crate) mod captures;
+
 use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
 use crate::facts::{EdgeFact, Purity};
+use crate::hash::captures::find_detached_root_region;
 use crate::hash_region::RegionHasher;
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueDef, ValueId, ZirModule};
+use crate::remap::ZirInjectivityCert;
+use crate::remap_hash::hash_cert_canonical;
 use crate::validate::for_each_child_region;
 
 const TAG_MODULE: u8 = 0x10;
@@ -79,15 +84,39 @@ pub fn alpha_hash_func(
         })
 }
 
-/// Computes the α-invariant BLAKE3-256 content address of a standalone [`RegionId`].
+/// Computes the α-invariant BLAKE3-256 content address of a [`RegionId`].
+///
+/// For nested regions inside a function or detached parent region, ancestor
+/// parameters and dominating outer definitions are hashed in canonical lexical
+/// order so outer captures resolve α-invariantly.
 pub fn alpha_hash_region(
     module: &ZirModule,
     region: RegionId,
     interner: &Interner,
 ) -> Result<Digest, ZirError> {
-    let func_digests = compute_all_func_digests(module, interner)?;
-    let mut state = RegionHasher::new(module, interner);
-    state.hash_region_tree(region, &func_digests, None, None)
+    if region.index() >= module.regions.len() {
+        return Err(ZirError::RegionOutOfBounds {
+            region,
+            count: module.regions.len(),
+        });
+    }
+    let (func_digests, mut hasher) = compute_all_func_digests_with_hasher(module, interner)?;
+    if let Some(digest) = hasher.region_digest(region) {
+        return Ok(digest);
+    }
+    let root = find_detached_root_region(module, region)?;
+    let root_digest = hasher.hash_region_tree(root, &func_digests, None, None)?;
+    Ok(hasher.region_digest(region).unwrap_or(root_digest))
+}
+
+/// Computes a canonical, interning-order-independent `Domain::Cert` BLAKE3-256
+/// digest for a [`ZirInjectivityCert`].
+///
+/// Resolves interned symbol payloads to canonical UTF-8 text and hashes exact
+/// integer and rational parameters as canonical little-endian signed bytes.
+#[must_use]
+pub fn alpha_hash_cert(cert: &ZirInjectivityCert, interner: &Interner) -> Digest {
+    hash_cert_canonical(cert, interner)
 }
 
 /// Computes α-invariant BLAKE3 digests for every [`ValueId`] across all functions
@@ -121,6 +150,7 @@ fn compute_all_func_digests_with_hasher<'a>(
 
     let call_graph = build_call_graph(module)?;
     let sccs = tarjan_scc(&call_graph);
+    let mut ranks: DenseMap<FuncId, u32> = DenseMap::new();
 
     for comp in &sccs.components {
         let is_recursive = comp.len() > 1
@@ -134,7 +164,7 @@ fn compute_all_func_digests_with_hasher<'a>(
             let d = hasher.hash_region_tree(body, &digests, None, Some(fid))?;
             digests.insert(fid, d);
         } else {
-            hash_recursive_scc(module, comp, &mut hasher, &mut digests)?;
+            hash_recursive_scc(module, comp, &mut hasher, &mut digests, &mut ranks)?;
         }
     }
     Ok((digests, hasher))
@@ -145,15 +175,15 @@ fn hash_recursive_scc(
     comp: &[DsNodeId],
     hasher: &mut RegionHasher<'_>,
     digests: &mut DenseMap<FuncId, Digest>,
+    ranks: &mut DenseMap<FuncId, u32>,
 ) -> Result<(), ZirError> {
     // 1-WL color refinement: self-calls use a dedicated self tag while peer SCC
     // calls use canonical rank classes. Tied digests share the same rank (never
     // broken by raw `FuncId`) so symmetric SCCs stay strictly α-invariant.
-    let mut ranks: DenseMap<FuncId, u32> = DenseMap::with_capacity(module.funcs.len());
     for &u in comp {
         ranks.insert(FuncId(u.0), 0);
     }
-    let mut round: Vec<(Digest, FuncId)> = Vec::with_capacity(comp.len());
+    let mut round: Vec<(Digest, FuncId, RegionId)> = Vec::with_capacity(comp.len());
     let mut prev_distinct: usize = 1;
 
     loop {
@@ -161,15 +191,15 @@ fn hash_recursive_scc(
         for &u in comp {
             let fid = FuncId(u.0);
             let body = func_body(module, fid)?;
-            let d = hasher.hash_region_tree_fresh(body, digests, Some(&ranks), Some(fid))?;
-            round.push((d, fid));
+            let d = hasher.hash_region_tree_fresh(body, digests, Some(ranks), Some(fid))?;
+            round.push((d, fid, body));
         }
-        round.sort_unstable_by_key(|&(d, _)| d);
+        round.sort_unstable_by_key(|&(d, _, _)| d);
 
         let mut new_distinct: usize = 0;
         let mut prev_digest: Option<Digest> = None;
         let mut current_rank: u32 = 0;
-        for &(d, fid) in &round {
+        for &(d, fid, _) in &round {
             if prev_digest != Some(d) {
                 current_rank = u32::try_from(new_distinct).unwrap_or(u32::MAX);
                 new_distinct += 1;
@@ -179,27 +209,45 @@ fn hash_recursive_scc(
         }
 
         if new_distinct <= prev_distinct {
-            // Mix every sorted member digest into a single α-invariant group digest
-            // before finalizing each member, so editing ANY peer body in the SCC
-            // changes every member's digest and every downstream caller's digest.
-            let mut gh = Hasher::new(Domain::Zir);
-            gh.write_tag(TAG_SCC_GROUP);
-            gh.write_u64(round.len() as u64);
-            for &(d, _) in &round {
-                gh.write_digest(d);
-            }
-            let group_digest = gh.finish();
-            for &(d, fid) in &round {
-                let mut mh = Hasher::new(Domain::Zir);
-                mh.write_tag(TAG_SCC_MEMBER);
-                mh.write_digest(group_digest);
-                mh.write_digest(d);
-                digests.insert(fid, mh.finish());
+            finalize_scc_digests(&round, hasher, digests)?;
+            for &u in comp {
+                ranks.remove(FuncId(u.0));
             }
             return Ok(());
         }
         prev_distinct = new_distinct;
     }
+}
+
+fn finalize_scc_digests(
+    round: &[(Digest, FuncId, RegionId)],
+    hasher: &mut RegionHasher<'_>,
+    digests: &mut DenseMap<FuncId, Digest>,
+) -> Result<(), ZirError> {
+    // Mix every sorted member digest into a single α-invariant group digest
+    // before finalizing each member, so editing ANY peer body in the SCC
+    // changes every member's digest and every downstream caller's digest.
+    let mut gh = Hasher::new(Domain::Zir);
+    gh.write_tag(TAG_SCC_GROUP);
+    gh.write_u64(round.len() as u64);
+    for &(d, _, _) in round {
+        gh.write_digest(d);
+    }
+    let group_digest = gh.finish();
+    for &(d, fid, _) in round {
+        let mut mh = Hasher::new(Domain::Zir);
+        mh.write_tag(TAG_SCC_MEMBER);
+        mh.write_digest(group_digest);
+        mh.write_digest(d);
+        digests.insert(fid, mh.finish());
+    }
+    // Re-hash every member region tree using finalized SCC function digests so
+    // per-value digests and nested region digests distinguish recursive calls
+    // across distinct SCCs while staying strictly α-invariant.
+    for &(_, _, body) in round {
+        let _ = hasher.hash_region_tree(body, digests, None, None)?;
+    }
+    Ok(())
 }
 
 fn func_body(module: &ZirModule, fid: FuncId) -> Result<RegionId, ZirError> {

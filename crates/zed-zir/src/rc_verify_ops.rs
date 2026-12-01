@@ -395,8 +395,8 @@ pub(crate) fn resolve_else_body_value(
     if plan.moved_outer_values(eh_nid).contains(&value) {
         return Ok(value);
     }
-    if let Some(shell) = ext.else_shell_for_node(eh_nid)
-        && shell.body_dst == value
+    if let Some(shells) = ext.else_shells_for_node(eh_nid)
+        && shells.values().any(|shell| shell.body_dst == value)
     {
         return Ok(value);
     }

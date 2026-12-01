@@ -327,9 +327,10 @@ fn sweep_outcomes_row_map_atoms_and_gamma_else_restitute_branches() -> TestRes {
 
     // 5. Tiny functions returning PortCall / Indirect / Theta / Lambda / Unknown param / 2-result
     //    (covers `rc_outcomes_atoms.rs:106,113,126,155,189,196,203`).
+    let st_port_f = EdgeFact::typed(ZirType::State(port_s));
     let (_, ra1, pa1) = b.begin_function(
         interner.intern("ret_port"),
-        &[ParamSpec::new(int_f.clone())],
+        &[ParamSpec::new(st_port_f.clone())],
         false,
         sp,
     )?;
@@ -338,7 +339,7 @@ fn sweep_outcomes_row_map_atoms_and_gamma_else_restitute_branches() -> TestRes {
         port_s,
         PortOp::Read,
         &[pa1[0]],
-        &[unk_f.clone(), unk_f.clone()],
+        &[unk_f.clone(), st_port_f],
         sp,
     )?;
     b.set_region_results(ra1, &[pco[0]])?;

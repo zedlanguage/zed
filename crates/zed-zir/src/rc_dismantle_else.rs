@@ -10,9 +10,7 @@ use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
 use crate::rc_dismantle::{
     AggScan, DismantleCtx, DropLoc, ElseNodeRef, replace_drop_with_residual,
 };
-use crate::rc_dismantle_layout::{
-    AggregateOwnershipLayout, FieldSlotInfo, trace_record_with_refill_mask,
-};
+use crate::rc_dismantle_layout::{AggregateOwnershipLayout, FieldSlotInfo, RecordWithRefillIndex};
 use crate::rc_liveness::LastUseSite;
 use crate::rc_outcomes::{RestitutedCallSite, ShellRefill};
 use crate::rc_restitute_plan::node_children_mention;
@@ -30,6 +28,10 @@ struct ElseBodyTake {
 /// Composes §2.4.2 (`DismantleTake`) with §2.4.1 (`Restitute`) when `agg` is
 /// dismantled inside `ElseBody` and refilled via `ShellRefill` on untouched
 /// failure arms before a parent `RecordWith` refill or `DropResidual`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composes ElseHandle residual-shell dismantle using the region's shared RecordWith index"
+)]
 pub(crate) fn try_apply_else_shell_dismantle(
     ctx: &mut DismantleCtx<'_>,
     rid: RegionId,
@@ -38,6 +40,7 @@ pub(crate) fn try_apply_else_shell_dismantle(
     scan: &AggScan,
     eh_ref: ElseNodeRef,
     node_order: &[NodeId],
+    rw_index: &mut Option<RecordWithRefillIndex>,
 ) {
     let ElseNodeRef {
         pos: eh_pos,
@@ -63,6 +66,7 @@ pub(crate) fn try_apply_else_shell_dismantle(
         eh_pos,
         body_take.info.mask,
         node_order,
+        rw_index,
     ) else {
         return;
     };
@@ -94,6 +98,10 @@ pub(crate) fn try_apply_else_shell_dismantle(
 
 /// Returns `Some(None)` for valid `RecordWith` refill ending, `Some(Some(loc))` for valid
 /// `Drop(agg)` ending, or `None` when the parent ending is incompatible.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies parent RecordWith refill mask or Drop site using shared region index"
+)]
 fn verify_parent_shell_ending(
     ctx: &DismantleCtx<'_>,
     rid: RegionId,
@@ -102,18 +110,14 @@ fn verify_parent_shell_ending(
     eh_pos: usize,
     slot_mask: u64,
     node_order: &[NodeId],
+    rw_index: &mut Option<RecordWithRefillIndex>,
 ) -> Option<Option<DropLoc>> {
     match (scan.with_node, scan.drop_site) {
         (Some((w_pos, w_nid, first_sym)), None) if w_pos > eh_pos => {
-            let refill = trace_record_with_refill_mask(
-                ctx.module,
-                ctx.liveness,
-                rid,
-                layout,
-                w_nid,
-                first_sym,
-                node_order,
-            )?;
+            let idx = rw_index.get_or_insert_with(|| {
+                RecordWithRefillIndex::build(ctx.module, ctx.liveness, rid, node_order)
+            });
+            let refill = idx.trace_refill_mask(ctx.module, layout, w_nid, first_sym)?;
             ((refill & slot_mask) == slot_mask).then_some(None)
         }
         (None, Some(loc)) => Some(Some(loc)),

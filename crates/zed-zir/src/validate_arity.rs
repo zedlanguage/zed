@@ -9,6 +9,7 @@ use crate::facts::ZirType;
 use crate::ir::{
     ApplyTarget, Node, NodeId, NodeKind, PortOp, Region, RegionId, ValueId, ValueOrigin, ZirModule,
 };
+use crate::validate_ports::check_port_call_types;
 
 /// Validates operand counts, output counts, and child-region parameter/result arities
 /// for every node across every region in `module`.
@@ -117,7 +118,9 @@ fn validate_node_arity(
             arms,
             default_arm,
         } => check_else_handle(module, rid, nid, body, arms, default_arm, inputs, outputs),
-        NodeKind::PortCall { op, .. } => check_port_call(rid, nid, op, inputs, outputs),
+        NodeKind::PortCall { port, op } => {
+            check_port_call(module, rid, nid, port, op, inputs, outputs)
+        }
     }
 }
 
@@ -388,8 +391,10 @@ fn check_else_handle(
 }
 
 fn check_port_call(
+    module: &ZirModule,
     rid: RegionId,
     nid: NodeId,
+    port: SymId,
     op: PortOp,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -397,11 +402,11 @@ fn check_port_call(
     match op {
         PortOp::Read => {
             expect_in(rid, nid, 1, inputs.len())?;
-            expect_out(rid, nid, 2, outputs.len())
+            expect_out(rid, nid, 2, outputs.len())?;
         }
         PortOp::Push => {
             expect_in(rid, nid, 2, inputs.len())?;
-            expect_out(rid, nid, 1, outputs.len())
+            expect_out(rid, nid, 1, outputs.len())?;
         }
         PortOp::Sync => {
             if inputs.is_empty() {
@@ -420,9 +425,9 @@ fn check_port_call(
                     got: 0,
                 });
             }
-            Ok(())
         }
     }
+    check_port_call_types(module, rid, nid, port, op, inputs, outputs)
 }
 
 fn get_region(module: &ZirModule, rid: RegionId) -> Result<&Region, ZirError> {

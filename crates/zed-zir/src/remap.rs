@@ -274,7 +274,7 @@ pub enum ZirWitnessDetail {
 }
 
 /// Self-contained content-addressed injectivity certificate attached to a ZIR remap node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ZirInjectivityCert {
     /// Spec catalog version ([`ZIR_INJECTIVITY_CATALOG_VERSION`]).
     pub catalog_version: u32,
@@ -290,94 +290,6 @@ pub struct ZirInjectivityCert {
     pub detail: ZirWitnessDetail,
     /// Child certificates for composite entries (e.g. `Tagged`, `ComponentProduct`).
     pub sub_witnesses: Vec<ZirInjectivityCert>,
-}
-
-impl ZirInjectivityCert {
-    /// Iteratively validates structural invariants of `self` and all nested `sub_witnesses`.
-    #[must_use]
-    pub fn verify_structure(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(cert) = stack.pop() {
-            if cert.catalog_version != ZIR_INJECTIVITY_CATALOG_VERSION {
-                return false;
-            }
-            if !entry_matches_detail(cert.entry, &cert.detail) || !detail_is_valid(cert) {
-                return false;
-            }
-            for sub in &cert.sub_witnesses {
-                stack.push(sub);
-            }
-        }
-        true
-    }
-
-    /// Returns `true` when this certificate proves a collision-free layout-preserving
-    /// bijection (such as Entry 1/2/7/8 dimension permutations `(r, c) <-> (c, r)` or
-    /// affine packing/unpacking) that downstream passes may apply to physical storage
-    /// without altering logical keypaths or collapsing keys.
-    #[must_use]
-    pub const fn is_layout_preserving_bijection(&self) -> bool {
-        matches!(self.invertibility, ZirEdgeInvertibility::Bijective)
-            && !self.requires_collision_atom
-    }
-}
-
-fn entry_matches_detail(entry: ZirCatalogEntry, detail: &ZirWitnessDetail) -> bool {
-    let expected = match detail {
-        ZirWitnessDetail::Identity | ZirWitnessDetail::Tagged(_) => ZirCatalogEntry::Identity,
-        ZirWitnessDetail::Permutation(_) => ZirCatalogEntry::TuplePermute,
-        ZirWitnessDetail::ComponentProduct { .. } => ZirCatalogEntry::ComponentProduct,
-        ZirWitnessDetail::Residue { .. } => ZirCatalogEntry::WideningResidue,
-        ZirWitnessDetail::MonotoneIntAffine { .. }
-        | ZirWitnessDetail::MonotoneRatAffine { .. }
-        | ZirWitnessDetail::MonotonePower { .. }
-        | ZirWitnessDetail::PiecewiseMonotone { .. } => ZirCatalogEntry::StrictMonotone,
-        ZirWitnessDetail::ContiguousMod { .. } => ZirCatalogEntry::ContiguousMod,
-        ZirWitnessDetail::EuclideanStride { .. } | ZirWitnessDetail::EuclideanUnpack { .. } => {
-            ZirCatalogEntry::EuclideanPackUnpack
-        }
-        ZirWitnessDetail::AffineRank { .. } => ZirCatalogEntry::FullColumnRankAffine,
-        ZirWitnessDetail::VerifiedCall { .. }
-        | ZirWitnessDetail::UniqueField { .. }
-        | ZirWitnessDetail::ExhaustiveLiteral { .. } => ZirCatalogEntry::VerifiedFacet,
-    };
-    entry == expected
-}
-
-fn detail_is_valid(cert: &ZirInjectivityCert) -> bool {
-    match &cert.detail {
-        ZirWitnessDetail::Permutation(perm) => {
-            if matches!(cert.invertibility, ZirEdgeInvertibility::Bijective) {
-                LineageTransform::is_valid_bijection(perm)
-            } else {
-                !perm.is_empty()
-            }
-        }
-        ZirWitnessDetail::MonotoneIntAffine { slope, .. } => !slope.is_zero(),
-        ZirWitnessDetail::MonotoneRatAffine { slope, .. } => !slope.is_zero(),
-        ZirWitnessDetail::ContiguousMod { modulus } => modulus.is_positive(),
-        ZirWitnessDetail::EuclideanStride { stride } => stride.is_positive(),
-        ZirWitnessDetail::EuclideanUnpack { divisor } => divisor.is_positive(),
-        ZirWitnessDetail::AffineRank { rank, rows } => *rank > 0 && *rows >= *rank,
-        ZirWitnessDetail::VerifiedCall { grade, .. } => grade.is_proof_grade(),
-        ZirWitnessDetail::UniqueField {
-            grade,
-            transactional,
-            ..
-        } => {
-            grade.is_proof_grade()
-                || (*transactional
-                    && cert.requires_collision_atom
-                    && !matches!(cert.invertibility, ZirEdgeInvertibility::Bijective))
-        }
-        ZirWitnessDetail::Identity
-        | ZirWitnessDetail::Tagged(_)
-        | ZirWitnessDetail::ComponentProduct { .. }
-        | ZirWitnessDetail::Residue { .. }
-        | ZirWitnessDetail::MonotonePower { .. }
-        | ZirWitnessDetail::PiecewiseMonotone { .. }
-        | ZirWitnessDetail::ExhaustiveLiteral { .. } => true,
-    }
 }
 
 /// Canonical remap, certificate, and provenance metadata attached to one RVSDG node.

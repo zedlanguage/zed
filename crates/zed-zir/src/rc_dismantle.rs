@@ -18,7 +18,7 @@ use crate::rc_dismantle_else::try_apply_else_shell_dismantle;
 pub use crate::rc_dismantle_layout::{
     AggregateOwnershipLayout, FieldSlotInfo, SlotMask, compute_ownership_layout,
 };
-use crate::rc_dismantle_layout::{trace_record_with_refill_mask, value_ownership_layout};
+use crate::rc_dismantle_layout::{RecordWithRefillIndex, resolve_region_ownership_layouts};
 use crate::rc_liveness::{LastUseSite, ModuleLiveness, collect_child_regions};
 use crate::rc_model::RegionRcPlan;
 use crate::rc_outcomes::{CalleeRestituteMap, ModuleOutcomes, RestitutedCallSite, ShellRefill};
@@ -91,29 +91,36 @@ fn plan_region_dismantle(ctx: &mut DismantleCtx<'_>, rid: RegionId) {
         return;
     }
 
-    let mut scans: BTreeMap<ValueId, AggScan> = BTreeMap::new();
-    let mut layouts: BTreeMap<ValueId, AggregateOwnershipLayout> = BTreeMap::new();
-    for &vid in &owned_set {
-        if let Some(l) = value_ownership_layout(ctx.module, vid) {
-            layouts.insert(vid, l);
-            scans.insert(vid, AggScan::default());
-        }
-    }
+    let layouts = resolve_region_ownership_layouts(ctx.module, &owned_set);
     if layouts.is_empty() {
         return;
     }
+    let mut scans: BTreeMap<ValueId, AggScan> = layouts
+        .keys()
+        .map(|&vid| (vid, AggScan::default()))
+        .collect();
 
     scan_region_agg_uses(ctx, rid, region, &node_order, &layouts, &mut scans);
 
+    let mut rw_index: Option<RecordWithRefillIndex> = None;
     for ((agg, scan), (_, layout)) in scans.into_iter().zip(layouts.iter()) {
         if scan.has_dup || scan.escaped {
             continue;
         }
         if let Some(eh_ref) = scan.else_node {
-            try_apply_else_shell_dismantle(ctx, rid, agg, layout, &scan, eh_ref, &node_order);
+            try_apply_else_shell_dismantle(
+                ctx,
+                rid,
+                agg,
+                layout,
+                &scan,
+                eh_ref,
+                &node_order,
+                &mut rw_index,
+            );
             continue;
         }
-        apply_direct_dismantle(ctx, rid, agg, layout, &scan, &node_order);
+        apply_direct_dismantle(ctx, rid, agg, layout, &scan, &node_order, &mut rw_index);
     }
 }
 
@@ -375,18 +382,17 @@ fn apply_direct_dismantle(
     layout: &AggregateOwnershipLayout,
     scan: &AggScan,
     node_order: &[NodeId],
+    rw_index: &mut Option<RecordWithRefillIndex>,
 ) {
+    if scan.takes.is_empty() {
+        return;
+    }
     let (limit_pos, refilled_mask) = match (scan.with_node, scan.drop_site) {
         (Some((w_pos, w_nid, first_sym)), None) => {
-            let Some(mask) = trace_record_with_refill_mask(
-                ctx.module,
-                ctx.liveness,
-                rid,
-                layout,
-                w_nid,
-                first_sym,
-                node_order,
-            ) else {
+            let idx = rw_index.get_or_insert_with(|| {
+                RecordWithRefillIndex::build(ctx.module, ctx.liveness, rid, node_order)
+            });
+            let Some(mask) = idx.trace_refill_mask(ctx.module, layout, w_nid, first_sym) else {
                 return;
             };
             (Some(w_pos), Some(mask))

@@ -181,7 +181,8 @@ fn remap_codec_all_grades_unknown_tags_depth_overflow_and_builder_errors() -> Te
         Err(CodecError::Validation(_))
     ));
 
-    // Deeply nested cert (depth 260 > MAX_CERT_DEPTH 256) triggers MalformedNested in BOTH codecs.
+    // Deeply nested cert (depth 260) decodes iteratively past the old depth 256 boundary
+    // and reaches structural validation; truncated deep payloads fail cleanly without OOM.
     let mut deep = make_cert(ZirWitnessDetail::Identity);
     for _ in 0..260 {
         let mut parent = make_cert(ZirWitnessDetail::ComponentProduct { groups: 1 });
@@ -194,12 +195,20 @@ fn remap_codec_all_grades_unknown_tags_depth_overflow_and_builder_errors() -> Te
     let bin_deep = encode_binary(&m_deep, &interner)?;
     assert!(matches!(
         decode_binary(&bin_deep, &mut Interner::new()),
-        Err(CodecError::MalformedNested { .. })
+        Err(CodecError::Validation(_))
+    ));
+    assert!(matches!(
+        decode_binary(&bin_deep[..bin_deep.len() - 48], &mut Interner::new()),
+        Err(CodecError::Truncated { .. })
     ));
     let txt_deep = encode_text(&m_deep, &interner)?;
     assert!(matches!(
         decode_text(&txt_deep, &mut Interner::new()),
-        Err(CodecError::MalformedNested { .. })
+        Err(CodecError::Validation(_))
+    ));
+    assert!(matches!(
+        decode_text(&txt_deep[..txt_deep.len() - 64], &mut Interner::new()),
+        Err(CodecError::Text { .. })
     ));
 
     // Binary unknown tags for remap_op, remap_move_kind, empty_level_policy, invertibility, detail, proof_grade.

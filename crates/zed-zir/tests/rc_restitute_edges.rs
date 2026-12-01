@@ -222,12 +222,13 @@ fn outcomes_default_arm_atom_wrap_prim_forwarded_and_opaque_nodes() -> TestRes {
     let (_, cl5) = b.emit_const(lam5, ConstVal::Atom(nf), nf_f.clone(), sp)?;
     b.set_region_results(lam5, &[cl5])?;
     let (_, _lam_v) = b.emit_lambda(r5, lam5, 0, 1, &[], unk_f.clone(), sp)?;
+    let (_, st_tok5) = b.emit_const(r5, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
     let (_, pc5) = b.emit_port_call(
         r5,
         port_s,
         PortOp::Read,
-        &[p5[1]],
-        &[unk_f.clone(), unk_f],
+        &[st_tok5],
+        &[unk_f, EdgeFact::typed(ZirType::State(port_s))],
         sp,
     )?;
     let (_, _ind5) = b.emit_apply(

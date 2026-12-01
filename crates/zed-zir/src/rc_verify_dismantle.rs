@@ -1,15 +1,17 @@
 //! Independent verification of §2.4.2 residual-shell dismantle invariants
 //! (`DismantleTake`, `DropResidual`, `ShellRefill`, and `RecordWith` refill chains).
 
+use std::collections::BTreeMap;
+
 use zed_ds::Id;
 
-use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use crate::ir::{IdSpan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 use crate::rc_dismantle_layout::{AggregateOwnershipLayout, value_ownership_layout};
 use crate::rc_model::{ModuleRcPlan, RcPlanError};
 use crate::rc_outcomes::ShellRefill;
 use crate::rc_reuse::RcOp;
 use crate::rc_verify::VerifyState;
-use crate::rc_verify_ext::VerifyExt;
+use crate::rc_verify_ext::{ElseShellInfo, VerifyExt, else_body_result_node};
 use crate::rc_verify_modes::check_rc_target;
 
 /// Applies and validates an [`RcOp::DismantleTake`] in `pre_ops` of a projection node.
@@ -48,8 +50,8 @@ pub(crate) fn verify_dismantle_take_op(
         ));
     }
     let is_else_shell = ext
-        .else_shell_for_region(rid)
-        .is_some_and(|(sh, _)| sh.agg == agg);
+        .else_shells_for_region(rid)
+        .is_some_and(|(shs, _)| shs.contains_key(&agg));
     if !is_else_shell && st.owned[agg.index()] != 1 {
         return Err(dis_err(
             rid,
@@ -231,34 +233,36 @@ fn require_residual_field(
     Ok((layout, info))
 }
 
-/// Validates and applies a parent-region `ElseHandle` outer-shell dismantle transition.
+/// Validates and applies parent-region `ElseHandle` outer-shell dismantle transitions.
 pub(crate) fn verify_else_shell_parent_step(
     ext: &VerifyExt,
     rid: RegionId,
     nid: NodeId,
     st: &mut VerifyState,
 ) -> Result<(), RcPlanError> {
-    let Some(shell) = ext.else_shell_for_node(nid) else {
+    let Some(shells) = ext.else_shells_for_node(nid) else {
         return Ok(());
     };
-    if st.owned[shell.agg.index()] != 1 {
-        return Err(dis_err(
-            rid,
-            Some(nid),
-            shell.agg,
-            "ElseHandle outer-shell dismantle requires unique owned aggregate in parent",
-        ));
+    for shell in shells.values() {
+        if st.owned[shell.agg.index()] != 1 {
+            return Err(dis_err(
+                rid,
+                Some(nid),
+                shell.agg,
+                "ElseHandle outer-shell dismantle requires unique owned aggregate in parent",
+            ));
+        }
+        let cur = st.residual_mask[shell.agg.index()].unwrap_or(shell.full_mask);
+        if (cur & shell.taken_mask) != shell.taken_mask {
+            return Err(dis_err(
+                rid,
+                Some(nid),
+                shell.agg,
+                "ElseHandle outer-shell dismantle targets already-taken slot",
+            ));
+        }
+        st.set_residual(shell.agg, Some(cur & !shell.taken_mask));
     }
-    let cur = st.residual_mask[shell.agg.index()].unwrap_or(shell.full_mask);
-    if (cur & shell.taken_mask) != shell.taken_mask {
-        return Err(dis_err(
-            rid,
-            Some(nid),
-            shell.agg,
-            "ElseHandle outer-shell dismantle targets already-taken slot",
-        ));
-    }
-    st.set_residual(shell.agg, Some(cur & !shell.taken_mask));
     Ok(())
 }
 
@@ -333,7 +337,7 @@ fn validate_shell_refill_entry(
     rid: RegionId,
     rf: &ShellRefill,
 ) -> Result<u64, RcPlanError> {
-    let Some((shell, false)) = ext.else_shell_for_region(rid) else {
+    let Some((shells, false)) = ext.else_shells_for_region(rid) else {
         return Err(dis_err(
             rid,
             None,
@@ -353,12 +357,12 @@ fn validate_shell_refill_entry(
         .fields
         .get(rf.field_index as usize)
         .is_some_and(|f| f.field_name == rf.field_name && f.mask == rf.slot_mask);
-    if !field_ok
-        || shell.agg != rf.agg
-        || shell.body_dst != rf.value
-        || shell.field_index != rf.field_index
-        || shell.taken_mask != rf.slot_mask
-    {
+    let shell_ok = shells.get(&rf.agg).is_some_and(|shell| {
+        shell.body_dst == rf.value
+            && shell.field_index == rf.field_index
+            && shell.taken_mask == rf.slot_mask
+    });
+    if !field_ok || !shell_ok {
         return Err(dis_err(
             rid,
             None,
@@ -367,6 +371,104 @@ fn validate_shell_refill_entry(
         ));
     }
     Ok(layout.full_mask)
+}
+
+/// Records every independent outer-aggregate `DismantleTake` shell inside an
+/// `ElseHandle` body, keyed by `(ElseHandle, agg)`, and propagates the shell
+/// map to the body, explicit handler arms, and optional `default_arm`.
+pub(crate) fn record_else_outer_shell(
+    module: &ZirModule,
+    plan: &ModuleRcPlan,
+    nid: NodeId,
+    body: RegionId,
+    arms: IdSpan,
+    default_arm: Option<RegionId>,
+    ext: &mut VerifyExt,
+) -> Result<(), RcPlanError> {
+    let Some(breg) = module.regions.get(body) else {
+        return Ok(());
+    };
+    let mut found: BTreeMap<ValueId, ElseShellInfo> = BTreeMap::new();
+    let call_nid = else_body_result_node(module, body);
+    for &bnid in &breg.nodes {
+        let Some(nops) = plan.node(bnid) else {
+            continue;
+        };
+        for &op in &nops.pre {
+            if let RcOp::DismantleTake {
+                agg,
+                field_index,
+                slot_mask,
+                dst,
+            } = op
+                && module.values.get(agg).is_some_and(|d| d.region != body)
+                && !ext.is_moved_outer_in(body, agg)
+            {
+                let Some(layout) = value_ownership_layout(module, agg) else {
+                    return Err(dis_err(
+                        body,
+                        Some(bnid),
+                        agg,
+                        "ElseBody DismantleTake target has no aggregate ownership layout",
+                    ));
+                };
+                if call_nid.is_none() {
+                    return Err(dis_err(
+                        body,
+                        Some(bnid),
+                        agg,
+                        "ElseBody outer DismantleTake requires a result call node",
+                    ));
+                }
+                if found.contains_key(&agg)
+                    || module
+                        .node_inputs(nid)
+                        .is_some_and(|ins| ins.contains(&agg))
+                {
+                    return Err(dis_err(
+                        body,
+                        Some(bnid),
+                        agg,
+                        "duplicate or forwarded outer DismantleTake for aggregate in ElseBody",
+                    ));
+                }
+                found.insert(
+                    agg,
+                    ElseShellInfo {
+                        agg,
+                        field_index,
+                        taken_mask: slot_mask,
+                        full_mask: layout.full_mask,
+                        body_dst: dst,
+                    },
+                );
+            }
+        }
+    }
+    if !found.is_empty() {
+        register_else_shells(module, nid, body, arms, default_arm, found, ext);
+    }
+    Ok(())
+}
+
+fn register_else_shells(
+    module: &ZirModule,
+    nid: NodeId,
+    body: RegionId,
+    arms: IdSpan,
+    default_arm: Option<RegionId>,
+    found: BTreeMap<ValueId, ElseShellInfo>,
+    ext: &mut VerifyExt,
+) {
+    ext.else_shells.insert(nid, found.clone());
+    ext.region_else_shells.insert(body, (found.clone(), true));
+    for arm in module.else_arms(arms).unwrap_or(&[]) {
+        ext.region_else_shells
+            .insert(arm.handler, (found.clone(), false));
+    }
+    if let Some(def_rid) = default_arm {
+        ext.region_else_shells.insert(def_rid, (found, false));
+    }
 }
 
 const fn dis_err(
