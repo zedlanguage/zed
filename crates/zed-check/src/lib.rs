@@ -32,6 +32,7 @@ pub mod infer_decl;
 mod infer_else;
 mod infer_local_decl;
 mod infer_step;
+pub mod join;
 pub mod lit;
 mod match_bind;
 mod match_check;

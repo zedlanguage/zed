@@ -35,6 +35,7 @@ mod heartbeat_ctx;
 mod heartbeat_deque;
 mod heartbeat_job;
 mod heartbeat_pool;
+pub mod join;
 pub mod limits;
 pub mod objects;
 pub mod pam;
