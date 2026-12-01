@@ -1084,7 +1084,13 @@ name = "zed-opt"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "zed-benchkit",
  "zed-hash",
+ "zed-intern",
+ "zed-kernel",
+ "zed-num",
+ "zed-rt",
+ "zed-span",
  "zed-zir",
 ]
 
@@ -1166,8 +1172,11 @@ dependencies = [
 name = "zed-verify"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "thiserror",
+ "zed-benchkit",
  "zed-hash",
+ "zed-num",
  "zed-zir",
 ]
 

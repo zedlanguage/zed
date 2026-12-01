@@ -2,6 +2,35 @@
 //!
 //! Every transformation records its `(before, after, rule)` step in a
 //! [`RewriteCertificate`] that `zed-verify` revalidates independently.
+//!
+//! Canonical reductions live in [`fold_plan`] (plans, combiner classification,
+//! policy selection, digests), [`fold_plan_exec`] (canonical-tree, compensated,
+//! exact, and sequential reference executors), and [`fold_plan_zir`]
+//! (`Theta` reduction-loop extraction).
+
+/// Canonical fold plans, combiner classification, policy selection, and digests.
+pub mod fold_plan;
+mod fold_plan_exact;
+/// Iterative canonical-tree, compensated, exact, and sequential fold executors.
+pub mod fold_plan_exec;
+/// Extraction of fold plans from `Theta` reduction loops in ZIR modules.
+pub mod fold_plan_zir;
+mod fold_plan_zir_map;
+
+pub use fold_plan::{
+    AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
+    FoldPlanError, FoldPolicy, MonoidOp, MonoidSpec, PolicyRequest, auto_policy, classify_monoid,
+    validate_policy,
+};
+pub use fold_plan_exact::ExactF64Accumulator;
+pub use fold_plan_exec::{
+    CanonicalF64Tree, CanonicalTreeReducer, FoldExecError, NeumaierF64Tree, execute_plan, fold_f64,
+    reduce_canonical_tree, reduce_left_to_right,
+};
+pub use fold_plan_zir::{
+    ExtractedFold, carrier_of, const_matches_identity, emit_identity_const, extract_fold_plans,
+    loop_policy, module_fold_digest, monoid_op_of, prim_op_of,
+};
 
 use thiserror::Error;
 use zed_hash::ContentAddress;
@@ -49,65 +78,34 @@ pub enum OptError {
 pub fn fold_constants(graph: &ZirGraph) -> Result<(ZirGraph, RewriteCertificate), OptError> {
     graph.validate()?;
     let before = graph.content_address();
-    let Some(root) = graph.regions.first() else {
-        return Ok((
-            graph.clone(),
-            RewriteCertificate {
-                initial: before,
-                final_addr: before,
-                steps: Vec::new(),
-            },
-        ));
-    };
-
-    let mut consts: Vec<Option<i64>> = Vec::with_capacity(root.nodes.len());
-    let mut new_nodes: Vec<ZirNode> = Vec::with_capacity(root.nodes.len());
+    let mut regions = Vec::with_capacity(graph.regions.len());
     let mut changed = false;
 
-    for node in &root.nodes {
-        let folded = match (node.op, node.inputs.as_slice()) {
-            (ZirOp::ConstI64(v), []) => Some(v),
-            (ZirOp::AddI64, [a, b]) => consts
-                .get(a.0 as usize)
-                .copied()
-                .flatten()
-                .zip(consts.get(b.0 as usize).copied().flatten())
-                .and_then(|(x, y)| x.checked_add(y)),
-            (ZirOp::SubI64, [a, b]) => consts
-                .get(a.0 as usize)
-                .copied()
-                .flatten()
-                .zip(consts.get(b.0 as usize).copied().flatten())
-                .and_then(|(x, y)| x.checked_sub(y)),
-            (ZirOp::MulI64, [a, b]) => consts
-                .get(a.0 as usize)
-                .copied()
-                .flatten()
-                .zip(consts.get(b.0 as usize).copied().flatten())
-                .and_then(|(x, y)| x.checked_mul(y)),
-            _ => None,
-        };
-        consts.push(folded);
-        if let Some(val) = folded
-            && !matches!(node.op, ZirOp::ConstI64(_))
-        {
-            changed = true;
-            new_nodes.push(ZirNode {
-                op: ZirOp::ConstI64(val),
-                inputs: Vec::new(),
-            });
-        } else {
-            new_nodes.push(node.clone());
+    if let Some(root) = graph.regions.first() {
+        let mut consts: Vec<Option<i64>> = Vec::with_capacity(root.nodes.len());
+        let mut new_nodes: Vec<ZirNode> = Vec::with_capacity(root.nodes.len());
+        for node in &root.nodes {
+            let folded = eval_const_i64_node(node, &consts);
+            consts.push(folded);
+            if let Some(val) = folded
+                && !matches!(node.op, ZirOp::ConstI64(_))
+            {
+                changed = true;
+                new_nodes.push(ZirNode {
+                    op: ZirOp::ConstI64(val),
+                    inputs: Vec::new(),
+                });
+            } else {
+                new_nodes.push(node.clone());
+            }
         }
+        regions.push(ZirRegion {
+            nodes: new_nodes,
+            result: root.result.map(|r| NodeId(r.0)),
+        });
     }
 
-    let result_node = root.result.map(|r| NodeId(r.0));
-    let out = ZirGraph {
-        regions: vec![ZirRegion {
-            nodes: new_nodes,
-            result: result_node,
-        }],
-    };
+    let out = ZirGraph { regions };
     let after = out.content_address();
     let steps = if changed {
         vec![RewriteStep {
@@ -126,6 +124,23 @@ pub fn fold_constants(graph: &ZirGraph) -> Result<(ZirGraph, RewriteCertificate)
             steps,
         },
     ))
+}
+
+fn eval_const_i64_node(node: &ZirNode, consts: &[Option<i64>]) -> Option<i64> {
+    let pair = |a: NodeId, b: NodeId| {
+        consts
+            .get(a.0 as usize)
+            .copied()
+            .flatten()
+            .zip(consts.get(b.0 as usize).copied().flatten())
+    };
+    match (node.op, node.inputs.as_slice()) {
+        (ZirOp::ConstI64(v), []) => Some(v),
+        (ZirOp::AddI64, [a, b]) => pair(*a, *b).and_then(|(x, y)| x.checked_add(y)),
+        (ZirOp::SubI64, [a, b]) => pair(*a, *b).and_then(|(x, y)| x.checked_sub(y)),
+        (ZirOp::MulI64, [a, b]) => pair(*a, *b).and_then(|(x, y)| x.checked_mul(y)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
