@@ -163,6 +163,21 @@ pub(crate) fn eval_key_expr(expr: &KeyExpr, coords: &[WitnessVal]) -> Option<Wit
             let br = branches.iter().find(|b| b.domain.contains(v))?;
             eval_key_expr(&br.expr, coords)
         }
+        KeyExpr::BitSwizzle {
+            coord,
+            width_bits,
+            basis_masks,
+            outer_affine,
+        } => {
+            let v = coord_int(coords, *coord)?;
+            let out = super::bit_swizzle_check::eval_bit_swizzle_int(
+                v,
+                *width_bits,
+                basis_masks,
+                outer_affine.as_ref(),
+            )?;
+            Some(WitnessVal::Int(out))
+        }
         KeyExpr::VerifiedCall { .. } | KeyExpr::UniqueField { .. } | KeyExpr::Opaque { .. } => {
             Some(WitnessVal::OpaqueVal)
         }
@@ -264,7 +279,8 @@ pub(crate) fn opaque_is_invariant(expr: &KeyExpr, k1: &[WitnessVal], k2: &[Witne
             | KeyExpr::ConstTag(_)
             | KeyExpr::IntLinear { .. }
             | KeyExpr::RatLinear { .. }
-            | KeyExpr::IntPow { .. } => {}
+            | KeyExpr::IntPow { .. }
+            | KeyExpr::BitSwizzle { .. } => {}
         }
     }
     true

@@ -7,7 +7,7 @@
 use zed_ds::DenseMap;
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
-use zed_num::Rat;
+use zed_num::{Int, Rat};
 
 use crate::hash_facts::hash_int;
 use crate::ir::{NodeId, ZirModule};
@@ -176,9 +176,7 @@ fn hash_detail(h: &mut Hasher, detail: &ZirWitnessDetail, interner: &Interner) {
             hash_int(h, offset);
         }
         ZirWitnessDetail::MonotoneRatAffine { slope, offset } => {
-            h.write_tag(7);
-            hash_rat(h, slope);
-            hash_rat(h, offset);
+            hash_rat_affine_detail(h, slope, offset);
         }
         ZirWitnessDetail::MonotonePower { exp } => {
             h.write_tag(8);
@@ -214,15 +212,61 @@ fn hash_detail(h: &mut Hasher, detail: &ZirWitnessDetail, interner: &Interner) {
             field,
             grade,
             transactional,
-        } => {
-            h.write_tag(15);
-            h.write_str(interner.resolve_or_empty(*field));
-            h.write_tag(grade_tag(*grade));
-            h.write_bool(*transactional);
-        }
+        } => hash_unique_field_detail(h, interner.resolve_or_empty(*field), *grade, *transactional),
         ZirWitnessDetail::ExhaustiveLiteral { entry_count } => {
             h.write_tag(16);
             h.write_u32(*entry_count);
+        }
+        ZirWitnessDetail::BitSwizzle {
+            width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine,
+        } => hash_bit_swizzle_detail(
+            h,
+            *width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine.as_ref(),
+        ),
+    }
+}
+
+fn hash_rat_affine_detail(h: &mut Hasher, slope: &Rat, offset: &Rat) {
+    h.write_tag(7);
+    hash_rat(h, slope);
+    hash_rat(h, offset);
+}
+
+fn hash_unique_field_detail(
+    h: &mut Hasher,
+    field: &str,
+    grade: ZirProofGrade,
+    transactional: bool,
+) {
+    h.write_tag(15);
+    h.write_str(field);
+    h.write_tag(grade_tag(grade));
+    h.write_bool(transactional);
+}
+
+fn hash_bit_swizzle_detail(
+    h: &mut Hasher,
+    width_bits: u8,
+    basis_masks: &[u64],
+    inverse_masks: &[u64],
+    outer_affine: Option<&(Int, Int)>,
+) {
+    h.write_tag(17);
+    h.write_tag(width_bits);
+    h.write_slice(basis_masks, |h, &m| h.write_u64(m));
+    h.write_slice(inverse_masks, |h, &m| h.write_u64(m));
+    match outer_affine {
+        None => h.write_tag(0),
+        Some((stride, offset)) => {
+            h.write_tag(1);
+            hash_int(h, stride);
+            hash_int(h, offset);
         }
     }
 }

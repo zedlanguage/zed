@@ -98,6 +98,18 @@ pub struct RemapPlan {
     pub val_ty: TypeId,
 }
 
+impl RemapPlan {
+    /// Returns `true` iff this remap carries a verified affine injectivity
+    /// certificate safe for linear stride-stepping passes (false for non-diagonal
+    /// Entry 10 XOR swizzles).
+    #[must_use]
+    pub fn is_affine(&self) -> bool {
+        self.cert
+            .as_ref()
+            .is_some_and(InjectivityCertificate::is_affine)
+    }
+}
+
 /// Per-session remap metadata, `@injective`/`unique` tables, and pre-interned
 /// remap atoms (`#collision`, `#emptyLevelDropped`) stored on [`TypeEnv`].
 #[derive(Clone, Debug)]

@@ -78,7 +78,8 @@ pub fn classify_witness_monotonicity(
             | WitnessDetail::EuclideanUnpack { .. }
             | WitnessDetail::AffineRank { .. }
             | WitnessDetail::VerifiedCall { .. }
-            | WitnessDetail::UniqueField { .. } => return Monotonicity::NonMonotone,
+            | WitnessDetail::UniqueField { .. }
+            | WitnessDetail::BitSwizzle { .. } => return Monotonicity::NonMonotone,
         }
     }
 }

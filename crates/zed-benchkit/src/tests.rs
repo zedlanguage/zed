@@ -478,3 +478,96 @@ fn evaluation_work_expectations_three_point_and_pmu_policy() {
     assert!(parse_pmu_env_value(Some(OsStr::new("TRUE"))));
     assert!(!parse_pmu_env_value(Some(OsStr::new("false"))));
 }
+
+#[test]
+fn optimization_barriers_and_throughput_report_unit_coverage() {
+    let mut buf = [1u64, 2, 3, 4];
+    keep(&buf);
+    buf[0] = black_box(buf[0].wrapping_add(41));
+    keep(&buf);
+    assert_eq!(black_box(buf[0]), 42);
+
+    assert_eq!(ThroughputUnit::Elements.label(), "elements");
+    assert_eq!(ThroughputUnit::Bytes.label(), "bytes");
+    assert_eq!(ThroughputUnit::Flops.label(), "flops");
+    assert_eq!(ThroughputUnit::Elements.per_unit_label(), "elem");
+    assert_eq!(ThroughputUnit::Bytes.per_unit_label(), "byte");
+    assert_eq!(ThroughputUnit::Flops.per_unit_label(), "flop");
+    assert_eq!(format!("{}", ThroughputUnit::Elements), "elements");
+    assert_eq!(format!("{}", ThroughputUnit::Bytes), "bytes");
+    assert_eq!(format!("{}", ThroughputUnit::Flops), "flops");
+
+    let rep = evaluate_measurements(
+        "tp_linear",
+        1_000,
+        8_000,
+        WorkMetric::RetiredInstructions,
+        (10_000, 4_000),
+        (80_000, 32_000),
+    )
+    .unwrap();
+    let tr = rep
+        .throughput(ThroughputUnit::Elements, 1_000, 8_000)
+        .unwrap();
+    assert_eq!(tr.unit, ThroughputUnit::Elements);
+    assert_eq!(tr.metric, WorkMetric::RetiredInstructions);
+    assert_eq!(tr.count_small, 1_000);
+    assert_eq!(tr.count_large, 8_000);
+    assert!((tr.instr_per_unit_small - 10.0).abs() < 1e-12);
+    assert!((tr.instr_per_unit_large - 10.0).abs() < 1e-12);
+    assert!((tr.per_unit_ratio - 1.0).abs() < 1e-12);
+    assert!((tr.heap_bytes_per_unit_small - 4.0).abs() < 1e-12);
+    assert!((tr.heap_bytes_per_unit() - 4.0).abs() < 1e-12);
+    let rendered = format!("{tr}");
+    assert!(rendered.contains("instr/elem"));
+    assert!(rendered.contains("bytes/elem"));
+
+    let wall_rep = evaluate_measurements(
+        "tp_wall",
+        100,
+        800,
+        WorkMetric::WallNanos,
+        (500, 0),
+        (4_000, 0),
+    )
+    .unwrap();
+    let wall_tr =
+        ThroughputReport::from_scaling(&wall_rep, ThroughputUnit::Flops, 200, 1_600).unwrap();
+    assert!(format!("{wall_tr}").contains("ns/flop"));
+
+    // Negative controls: zero counts return `BenchError::InvalidSize`, never NaN/Inf.
+    let err_small = ThroughputReport::from_scaling(&rep, ThroughputUnit::Bytes, 0, 8_000);
+    assert_eq!(
+        err_small,
+        Err(BenchError::InvalidSize {
+            name: "tp_linear".to_owned(),
+            count_small: 0,
+            count_large: 8_000,
+        })
+    );
+    assert!(
+        format!("{}", err_small.unwrap_err()).contains("requires positive unit counts"),
+        "InvalidSize Display must be descriptive"
+    );
+    let err_large = rep.throughput(ThroughputUnit::Flops, 1_000, 0);
+    assert_eq!(
+        err_large,
+        Err(BenchError::InvalidSize {
+            name: "tp_linear".to_owned(),
+            count_small: 1_000,
+            count_large: 0,
+        })
+    );
+
+    // Negative control: fabricated zero-work ScalingReport returns ZeroMeasurement.
+    let mut zero_work = rep;
+    zero_work.work_small = 0;
+    assert_eq!(
+        ThroughputReport::from_scaling(&zero_work, ThroughputUnit::Elements, 10, 80),
+        Err(BenchError::ZeroMeasurement {
+            name: "tp_linear".to_owned(),
+            work_small: 0,
+            work_large: 80_000,
+        })
+    );
+}

@@ -111,7 +111,10 @@ fn visit_canon_expr<'a>(
         KeyExpr::Piecewise { branches, .. } => {
             parts.push(format_piecewise_canonical(branches, coord_label));
         }
-        KeyExpr::VerifiedCall { .. } | KeyExpr::UniqueField { .. } | KeyExpr::Opaque { .. } => {
+        KeyExpr::VerifiedCall { .. }
+        | KeyExpr::UniqueField { .. }
+        | KeyExpr::BitSwizzle { .. }
+        | KeyExpr::Opaque { .. } => {
             return None;
         }
     }

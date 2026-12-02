@@ -9,7 +9,8 @@ use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirMod
 use crate::keypath::{LineageTransform, ValueKeyPath};
 use crate::remap::{
     EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, ZIR_INJECTIVITY_CATALOG_VERSION,
-    ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert, ZirRemapOp, ZirWitnessDetail,
+    ZIR_INJECTIVITY_CATALOG_VERSION_V1, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
+    ZirRemapOp, ZirWitnessDetail, verify_zir_gf2_inverse,
 };
 
 fn clone_cert_shallow(src: &ZirInjectivityCert) -> ZirInjectivityCert {
@@ -96,7 +97,10 @@ impl ZirInjectivityCert {
     pub fn verify_structure(&self) -> bool {
         let mut stack = vec![self];
         while let Some(cert) = stack.pop() {
-            if cert.catalog_version != ZIR_INJECTIVITY_CATALOG_VERSION {
+            let ver_ok = cert.catalog_version == ZIR_INJECTIVITY_CATALOG_VERSION
+                || (cert.catalog_version == ZIR_INJECTIVITY_CATALOG_VERSION_V1
+                    && cert.entry != ZirCatalogEntry::BitSwizzleAffine);
+            if !ver_ok {
                 return false;
             }
             if matches!(cert.invertibility, ZirEdgeInvertibility::Bijective)
@@ -143,6 +147,7 @@ fn entry_matches_detail(entry: ZirCatalogEntry, detail: &ZirWitnessDetail) -> bo
         ZirWitnessDetail::VerifiedCall { .. }
         | ZirWitnessDetail::UniqueField { .. }
         | ZirWitnessDetail::ExhaustiveLiteral { .. } => ZirCatalogEntry::VerifiedFacet,
+        ZirWitnessDetail::BitSwizzle { .. } => ZirCatalogEntry::BitSwizzleAffine,
     };
     entry == expected
 }
@@ -179,6 +184,18 @@ fn detail_is_valid(cert: &ZirInjectivityCert) -> bool {
                 || (*transactional
                     && cert.requires_collision_atom
                     && !matches!(cert.invertibility, ZirEdgeInvertibility::Bijective))
+        }
+        ZirWitnessDetail::BitSwizzle {
+            width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine,
+        } => {
+            verify_zir_gf2_inverse(*width_bits, basis_masks, inverse_masks)
+                && outer_affine.as_ref().is_none_or(|(stride, _)| {
+                    !matches!(cert.invertibility, ZirEdgeInvertibility::Bijective)
+                        || stride.abs() == zed_num::Int::from(2u64).pow(u32::from(*width_bits))
+                })
         }
         ZirWitnessDetail::Identity
         | ZirWitnessDetail::Tagged(_)

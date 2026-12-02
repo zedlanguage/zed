@@ -12,7 +12,11 @@ use crate::ir::{NodeId, ZirModule};
 use crate::keypath_codec::{read_transform, write_transform};
 use crate::remap::{
     EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirCatalogEntry, ZirClassesMode,
-    ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
+    ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
+};
+use crate::remap_codec_tags::{
+    decode_grade, decode_inv, encode_grade, encode_inv, read_bit_swizzle_detail,
+    write_bit_swizzle_detail,
 };
 
 /// Minimum encoded byte width of one [`ZirInjectivityCert`] node (44 bytes).
@@ -123,13 +127,7 @@ fn write_detail(out: &mut Vec<u8>, detail: &ZirWitnessDetail, syms: &SymEncoder)
             out.push(2);
             write_u32(out, syms.lookup(*s));
         }
-        ZirWitnessDetail::Permutation(order) => {
-            out.push(3);
-            write_len(out, order.len());
-            for &c in order {
-                write_u32(out, c);
-            }
-        }
+        ZirWitnessDetail::Permutation(order) => write_perm_detail(out, order),
         ZirWitnessDetail::ComponentProduct { groups } => {
             out.push(4);
             write_u32(out, *groups);
@@ -144,11 +142,7 @@ fn write_detail(out: &mut Vec<u8>, detail: &ZirWitnessDetail, syms: &SymEncoder)
             write_int(out, offset);
         }
         ZirWitnessDetail::MonotoneRatAffine { slope, offset } => {
-            out.push(7);
-            write_int(out, slope.num_ref());
-            write_int(out, slope.den_ref());
-            write_int(out, offset.num_ref());
-            write_int(out, offset.den_ref());
+            write_rat_affine_detail(out, slope, offset);
         }
         ZirWitnessDetail::MonotonePower { exp } => {
             out.push(8);
@@ -184,17 +178,52 @@ fn write_detail(out: &mut Vec<u8>, detail: &ZirWitnessDetail, syms: &SymEncoder)
             field,
             grade,
             transactional,
-        } => {
-            out.push(15);
-            write_u32(out, syms.lookup(*field));
-            out.push(encode_grade(*grade));
-            out.push(u8::from(*transactional));
-        }
+        } => write_unique_field_detail(out, syms.lookup(*field), *grade, *transactional),
         ZirWitnessDetail::ExhaustiveLiteral { entry_count } => {
             out.push(16);
             write_u32(out, *entry_count);
         }
+        ZirWitnessDetail::BitSwizzle {
+            width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine,
+        } => write_bit_swizzle_detail(
+            out,
+            *width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine.as_ref(),
+        ),
     }
+}
+
+fn write_perm_detail(out: &mut Vec<u8>, order: &[u32]) {
+    out.push(3);
+    write_len(out, order.len());
+    for &c in order {
+        write_u32(out, c);
+    }
+}
+
+fn write_rat_affine_detail(out: &mut Vec<u8>, slope: &Rat, offset: &Rat) {
+    out.push(7);
+    write_int(out, slope.num_ref());
+    write_int(out, slope.den_ref());
+    write_int(out, offset.num_ref());
+    write_int(out, offset.den_ref());
+}
+
+fn write_unique_field_detail(
+    out: &mut Vec<u8>,
+    field_idx: u32,
+    grade: ZirProofGrade,
+    transactional: bool,
+) {
+    out.push(15);
+    write_u32(out, field_idx);
+    out.push(encode_grade(grade));
+    out.push(u8::from(transactional));
 }
 
 /// Decodes the bounds-checked binary remaps section into `module.remaps`.
@@ -421,6 +450,7 @@ fn read_detail(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirWitnessDetail
         16 => Ok(ZirWitnessDetail::ExhaustiveLiteral {
             entry_count: r.read_u32()?,
         }),
+        17 => read_bit_swizzle_detail(r),
         tag => Err(CodecError::UnknownTag {
             offset: off,
             what: "witness_detail",
@@ -440,58 +470,4 @@ fn read_rat_affine_detail(
     let od = r.read_int()?;
     let offset = Rat::new(on, od).map_err(|_| CodecError::InvalidRatDenominator { offset: off })?;
     Ok(ZirWitnessDetail::MonotoneRatAffine { slope, offset })
-}
-
-const fn encode_inv(inv: ZirEdgeInvertibility) -> u8 {
-    match inv {
-        ZirEdgeInvertibility::Bijective => 1,
-        ZirEdgeInvertibility::Injective => 2,
-        ZirEdgeInvertibility::FinitelyInvertible => 3,
-        ZirEdgeInvertibility::Backlinked => 4,
-    }
-}
-
-fn decode_inv(r: &mut BinReader<'_>) -> Result<ZirEdgeInvertibility, CodecError> {
-    let off = r.pos;
-    match r.read_u8()? {
-        1 => Ok(ZirEdgeInvertibility::Bijective),
-        2 => Ok(ZirEdgeInvertibility::Injective),
-        3 => Ok(ZirEdgeInvertibility::FinitelyInvertible),
-        4 => Ok(ZirEdgeInvertibility::Backlinked),
-        tag => Err(CodecError::UnknownTag {
-            offset: off,
-            what: "edge_invertibility",
-            tag,
-        }),
-    }
-}
-
-const fn encode_grade(g: ZirProofGrade) -> u8 {
-    match g {
-        ZirProofGrade::Axiom => 1,
-        ZirProofGrade::CheckedExhaustive => 2,
-        ZirProofGrade::Proved => 3,
-        ZirProofGrade::Bounded => 4,
-        ZirProofGrade::Obligated => 5,
-        ZirProofGrade::Assumed => 6,
-        ZirProofGrade::Unknown => 7,
-    }
-}
-
-fn decode_grade(r: &mut BinReader<'_>) -> Result<ZirProofGrade, CodecError> {
-    let off = r.pos;
-    match r.read_u8()? {
-        1 => Ok(ZirProofGrade::Axiom),
-        2 => Ok(ZirProofGrade::CheckedExhaustive),
-        3 => Ok(ZirProofGrade::Proved),
-        4 => Ok(ZirProofGrade::Bounded),
-        5 => Ok(ZirProofGrade::Obligated),
-        6 => Ok(ZirProofGrade::Assumed),
-        7 => Ok(ZirProofGrade::Unknown),
-        tag => Err(CodecError::UnknownTag {
-            offset: off,
-            what: "proof_grade",
-            tag,
-        }),
-    }
 }

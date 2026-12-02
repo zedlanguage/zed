@@ -112,6 +112,7 @@ const fn lower_catalog_entry(entry: CatalogEntry) -> ZirCatalogEntry {
         CatalogEntry::EuclideanPackUnpack => ZirCatalogEntry::EuclideanPackUnpack,
         CatalogEntry::FullColumnRankAffine => ZirCatalogEntry::FullColumnRankAffine,
         CatalogEntry::VerifiedFacet => ZirCatalogEntry::VerifiedFacet,
+        CatalogEntry::BitSwizzleAffine => ZirCatalogEntry::BitSwizzleAffine,
     }
 }
 
@@ -190,6 +191,17 @@ fn lower_witness_detail(detail: &WitnessDetail, inv: EdgeInvertibility) -> ZirWi
             field: SymId(*field_id),
             grade: lower_grade(*grade),
             transactional: *transactional,
+        },
+        WitnessDetail::BitSwizzle {
+            width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine,
+        } => ZirWitnessDetail::BitSwizzle {
+            width_bits: *width_bits,
+            basis_masks: basis_masks.clone(),
+            inverse_masks: inverse_masks.clone(),
+            outer_affine: outer_affine.clone(),
         },
     }
 }

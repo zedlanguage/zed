@@ -151,6 +151,11 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "rangeDiff",
         "join3",
         "diff",
+        "bitXor",
+        "bitAnd",
+        "bitOr",
+        "shl",
+        "shr",
     ] {
         prelude.funcs.push(interner.intern(name));
     }
@@ -179,7 +184,8 @@ pub(crate) fn seed_prelude_func(
 
     let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
         "abs" => (vec![int_ty], non_neg_int),
-        "min" | "max" => (vec![int_ty, int_ty], int_ty),
+        "min" | "max" | "bitXor" | "bitAnd" | "bitOr" => (vec![int_ty, int_ty], int_ty),
+        "shl" | "shr" => (vec![int_ty, non_neg_int], int_ty),
         "len" => (vec![len_arg], non_neg_int),
         "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
         "show" => (vec![any_ty], str_ty),

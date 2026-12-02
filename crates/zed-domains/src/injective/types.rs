@@ -7,10 +7,10 @@ use crate::interval::Interval;
 use crate::product::IntDomain;
 use crate::refusal::DomainRefusal;
 
-/// Spec-versioned identifier of the fixed 9-entry injectivity witness catalog.
-pub const INJECTIVITY_CATALOG_VERSION: u32 = 1;
+/// Spec-versioned identifier of the fixed 10-entry injectivity witness catalog.
+pub const INJECTIVITY_CATALOG_VERSION: u32 = 2;
 
-/// One of the nine normative entries in Zed's fixed injectivity witness catalog.
+/// One of the ten normative entries in Zed's fixed injectivity witness catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CatalogEntry {
     /// Entry 1: `k -> k` or constant-tagged injection `k -> #tag(k)`.
@@ -31,10 +31,12 @@ pub enum CatalogEntry {
     FullColumnRankAffine = 8,
     /// Entry 9: verified `@injective` function or proven / `#transactional` `unique` field.
     VerifiedFacet = 9,
+    /// Entry 10: GF(2)-linear bit-swizzle or two-level affine+XOR bijection (`W <= 64`).
+    BitSwizzleAffine = 10,
 }
 
 impl CatalogEntry {
-    /// Returns the 1-based spec catalog number (`1..=9`).
+    /// Returns the 1-based spec catalog number (`1..=10`).
     #[must_use]
     pub const fn number(self) -> u8 {
         self as u8
@@ -253,6 +255,17 @@ pub enum KeyExpr {
         /// True for `#transactional` store unique constraints surfacing `| #collision`.
         transactional: bool,
     },
+    /// GF(2)-linear bit-swizzle or two-level affine+XOR map (Catalog Entry 10).
+    BitSwizzle {
+        /// Source integer coordinate.
+        coord: u32,
+        /// Inner bit width `1..=64`.
+        width_bits: u8,
+        /// Column basis masks over GF(2) (`basis_masks[j]` = image of `1 << j`).
+        basis_masks: Vec<u64>,
+        /// Optional outer integer affine `(stride, offset)` applied to `coord div 2^width_bits`.
+        outer_affine: Option<(Int, Int)>,
+    },
     /// Non-catalog or value-dependent subexpression `g(k, v)`.
     Opaque {
         /// True when the expression reads the collection entry value `v`.
@@ -349,6 +362,18 @@ pub enum WitnessDetail {
         /// Whether `#transactional` runtime `| #collision` is required.
         transactional: bool,
     },
+    /// Entry 10: GF(2)-linear bit-swizzle with verified exact inverse basis masks
+    /// and optional two-level outer affine stride/offset `(stride, offset)`.
+    BitSwizzle {
+        /// Bit width `1..=64`.
+        width_bits: u8,
+        /// Forward GF(2) column basis masks.
+        basis_masks: Vec<u64>,
+        /// Exact inverse GF(2) column basis masks.
+        inverse_masks: Vec<u64>,
+        /// Optional two-level outer affine `(stride, offset)` for `stride * (k div 2^W) + offset + B(k mod 2^W)`.
+        outer_affine: Option<(Int, Int)>,
+    },
 }
 
 /// Verified witness proving a key map is injective over its declared domain.
@@ -366,6 +391,57 @@ pub struct InjectivityWitness {
     pub sub_witnesses: Vec<InjectivityWitness>,
     /// Exact entry-specific parameters for certificate hashing and replay.
     pub detail: WitnessDetail,
+}
+
+impl InjectivityWitness {
+    /// Returns `true` iff this witness proves an integer/rational-affine map
+    /// (Entries 1-identity, 2, affine 5, 7, 8, affine Entry 3 products, or
+    /// diagonal-identity Entry 10) safe for linear stride-stepping passes.
+    ///
+    /// Returns `false` whenever Entry 10 carries non-diagonal XOR masks so
+    /// downstream passes never apply linear stride stepping to XOR swizzles.
+    #[must_use]
+    pub fn is_affine(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(w) = stack.pop() {
+            match &w.detail {
+                WitnessDetail::Identity
+                | WitnessDetail::Permutation { .. }
+                | WitnessDetail::MonotoneIntAffine { .. }
+                | WitnessDetail::MonotoneRatAffine { .. }
+                | WitnessDetail::EuclideanStride { .. }
+                | WitnessDetail::EuclideanUnpack { .. }
+                | WitnessDetail::AffineRank { .. } => {}
+                WitnessDetail::MonotonePower { exp } if *exp == 1 => {}
+                WitnessDetail::ComponentProduct { .. } => {
+                    stack.extend(w.sub_witnesses.iter());
+                }
+                WitnessDetail::BitSwizzle {
+                    width_bits,
+                    basis_masks,
+                    outer_affine,
+                    ..
+                } => {
+                    let diag_ok =
+                        super::bit_swizzle::is_diagonal_identity_basis(*width_bits, basis_masks);
+                    let stride_ok = outer_affine.as_ref().is_none_or(|(stride, _)| {
+                        *stride == Int::from(2u64).pow(u32::from(*width_bits))
+                    });
+                    if !diag_ok || !stride_ok {
+                        return false;
+                    }
+                }
+                WitnessDetail::Tagged { .. }
+                | WitnessDetail::Residue { .. }
+                | WitnessDetail::MonotonePower { .. }
+                | WitnessDetail::PiecewiseMonotone { .. }
+                | WitnessDetail::ContiguousMod { .. }
+                | WitnessDetail::VerifiedCall { .. }
+                | WitnessDetail::UniqueField { .. } => return false,
+            }
+        }
+        true
+    }
 }
 
 /// Verified concrete collision pair (`first_key != second_key`, same output).

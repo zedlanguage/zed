@@ -340,6 +340,9 @@ pub(crate) fn emit_kprelude(
     span: Span,
 ) -> Result<TermId, ElabError> {
     let text = ctx.interner.resolve(sym).unwrap_or("");
+    if let Some(tid) = emit_kprelude_bit_op(ctx, text, args, span) {
+        return Ok(tid);
+    }
     match (text, args) {
         ("abs", [x]) => Ok(ctx.arena.alloc_spanned(
             Term::Prim {
@@ -375,4 +378,108 @@ pub(crate) fn emit_kprelude(
             span,
         }),
     }
+}
+
+fn emit_kprelude_bit_op(
+    ctx: &mut KernelLowerer<'_>,
+    text: &str,
+    args: &[TermId],
+    span: Span,
+) -> Option<TermId> {
+    let [a, b] = args else {
+        return None;
+    };
+    let prim = match text {
+        "bitXor" => Prim::BitXor,
+        "bitAnd" => Prim::BitAnd,
+        "bitOr" => Prim::BitOr,
+        "shl" => return Some(emit_kprelude_shift(ctx, true, *a, *b, span)),
+        "shr" => return Some(emit_kprelude_shift(ctx, false, *a, *b, span)),
+        _ => return None,
+    };
+    Some(kprim(ctx, prim, vec![*a, *b], span))
+}
+
+fn kprim(ctx: &mut KernelLowerer<'_>, prim: Prim, args: Vec<TermId>, span: Span) -> TermId {
+    ctx.arena.alloc_spanned(Term::Prim { prim, args }, span)
+}
+
+fn kint(ctx: &mut KernelLowerer<'_>, val: zed_num::Int, span: Span) -> TermId {
+    ctx.arena.alloc_spanned(Term::Lit(Value::Int(val)), span)
+}
+
+fn emit_kprelude_shift(
+    ctx: &mut KernelLowerer<'_>,
+    is_shl: bool,
+    a: TermId,
+    b: TermId,
+    span: Span,
+) -> TermId {
+    let (sa_sym, sb_sym) = (ctx.fresh_sym(), ctx.fresh_sym());
+    let sa = ctx.arena.alloc_spanned(Term::Var(sa_sym), span);
+    let sb = ctx.arena.alloc_spanned(Term::Var(sb_sym), span);
+    let zero = kint(ctx, zed_num::Int::zero(), span);
+    let two = kint(ctx, zed_num::Int::from(2), span);
+    let pow2 = kprim(ctx, Prim::Pow, vec![two, sb], span);
+    let op = if is_shl { Prim::Mul } else { Prim::Div };
+    let normal = kprim(ctx, op, vec![sa, pow2], span);
+    let neg_b = kprim(ctx, Prim::Lt, vec![sb, zero], span);
+    let non_neg = if is_shl {
+        let abs_a = kprim(ctx, Prim::Abs, vec![sa], span);
+        let one = kint(ctx, zed_num::Int::one(), span);
+        let a_zero = kprim(ctx, Prim::Lt, vec![abs_a, one], span);
+        ctx.arena.alloc_spanned(
+            Term::If {
+                cond: a_zero,
+                then_br: zero,
+                else_br: normal,
+            },
+            span,
+        )
+    } else {
+        let cap = kint(ctx, zed_num::Int::from(zed_num::DEFAULT_POW_MAX_BITS), span);
+        let huge_b = kprim(ctx, Prim::Ge, vec![sb, cap], span);
+        let neg_a = kprim(ctx, Prim::Lt, vec![sa, zero], span);
+        let neg_one = kint(ctx, zed_num::Int::from(-1), span);
+        let sat = ctx.arena.alloc_spanned(
+            Term::If {
+                cond: neg_a,
+                then_br: neg_one,
+                else_br: zero,
+            },
+            span,
+        );
+        ctx.arena.alloc_spanned(
+            Term::If {
+                cond: huge_b,
+                then_br: sat,
+                else_br: normal,
+            },
+            span,
+        )
+    };
+    let body = ctx.arena.alloc_spanned(
+        Term::If {
+            cond: neg_b,
+            then_br: normal,
+            else_br: non_neg,
+        },
+        span,
+    );
+    let let_b = ctx.arena.alloc_spanned(
+        Term::Let {
+            name: sb_sym,
+            value: b,
+            body,
+        },
+        span,
+    );
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: sa_sym,
+            value: a,
+            body: let_b,
+        },
+        span,
+    )
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod error;
 mod measure;
+mod throughput;
 
 pub use error::BenchError;
 pub use measure::enforce_pmu_policy;
@@ -18,6 +19,21 @@ use measure::{
     select_coupled_metric, select_coupled_metric_3, validate_scale_size,
     validate_three_point_sizes,
 };
+pub use throughput::{ThroughputReport, ThroughputUnit};
+
+/// Compiler optimization barrier preventing dead-code elimination or constant
+/// hoisting of `x` inside scaling closures without using `unsafe`.
+#[inline(never)]
+pub fn black_box<T>(x: T) -> T {
+    std::hint::black_box(x)
+}
+
+/// Compiler optimization barrier pinning a borrowed value or buffer `x` so
+/// writes and reads inside scaling closures cannot be elided (zero `unsafe`).
+#[inline(never)]
+pub fn keep<T>(x: &T) {
+    let _ = std::hint::black_box(x);
+}
 
 /// Input scale factor (`n` vs `8 * n`).
 pub const FACTOR: usize = 8;

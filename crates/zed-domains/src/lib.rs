@@ -58,9 +58,11 @@ pub use float_interval::{
     CanonFloat, FloatInterval, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
 };
 pub use injective::{
-    CatalogEntry, CollisionCounterexample, EdgeInvertibility, FacetProofGrade,
+    CatalogEntry, CollisionCounterexample, EdgeInvertibility, FacetProofGrade, Gf2SolveResult,
     INJECTIVITY_CATALOG_VERSION, InjectivityOutcome, InjectivityRefusal, InjectivityWitness,
-    KeyDomain, KeyExpr, PieceBranch, WitnessDetail, WitnessVal, check_injective,
+    KeyDomain, KeyExpr, MAX_SWIZZLE_WIDTH, PieceBranch, WitnessDetail, WitnessVal, apply_gf2_masks,
+    check_injective, eval_bit_swizzle_int, invert_bit_swizzle_int, is_diagonal_identity_basis,
+    solve_gf2_stack, swizzle_basis_masks, verify_gf2_inverse, width_mask,
 };
 pub use interval::{IntInterval, Interval};
 pub use preimage::{

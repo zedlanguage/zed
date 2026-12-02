@@ -230,13 +230,7 @@ fn hash_detail(
             h.write_tag(2);
             hash_sym_or_id(h, *tag_id, syms);
         }
-        WitnessDetail::Permutation { order } => {
-            h.write_tag(3);
-            h.write_u64(order.len() as u64);
-            for &c in order {
-                h.write_u32(c);
-            }
-        }
+        WitnessDetail::Permutation { order } => hash_permutation_detail(h, order),
         WitnessDetail::ComponentProduct { groups } => {
             h.write_tag(4);
             h.write_u64(*groups as u64);
@@ -287,11 +281,60 @@ fn hash_detail(
             field_id,
             grade,
             transactional,
-        } => {
-            h.write_tag(15);
-            hash_sym_or_id(h, *field_id, syms);
-            h.write_tag(grade_tag(*grade));
-            h.write_bool(*transactional);
+        } => hash_unique_field_detail(h, *field_id, *grade, *transactional, syms),
+        WitnessDetail::BitSwizzle {
+            width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine,
+        } => hash_bit_swizzle_detail(
+            h,
+            *width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine.as_ref(),
+        ),
+    }
+}
+
+fn hash_permutation_detail(h: &mut Hasher, order: &[u32]) {
+    h.write_tag(3);
+    h.write_u64(order.len() as u64);
+    for &c in order {
+        h.write_u32(c);
+    }
+}
+
+fn hash_unique_field_detail(
+    h: &mut Hasher,
+    field_id: u32,
+    grade: FacetProofGrade,
+    transactional: bool,
+    syms: SymLookup<'_>,
+) {
+    h.write_tag(15);
+    hash_sym_or_id(h, field_id, syms);
+    h.write_tag(grade_tag(grade));
+    h.write_bool(transactional);
+}
+
+fn hash_bit_swizzle_detail(
+    h: &mut Hasher,
+    width_bits: u8,
+    basis_masks: &[u64],
+    inverse_masks: &[u64],
+    outer_affine: Option<&(Int, Int)>,
+) {
+    h.write_tag(17);
+    h.write_tag(width_bits);
+    h.write_slice(basis_masks, |h, &m| h.write_u64(m));
+    h.write_slice(inverse_masks, |h, &m| h.write_u64(m));
+    match outer_affine {
+        None => h.write_tag(0),
+        Some((stride, offset)) => {
+            h.write_tag(1);
+            hash_int(h, stride);
+            hash_int(h, offset);
         }
     }
 }

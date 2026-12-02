@@ -214,6 +214,7 @@ pub(crate) fn merge_opaque(children: &[KeyExpr], extra_value_dep: bool) -> KeyEx
         match cur {
             KeyExpr::Coord(c)
             | KeyExpr::IntPow { coord: c, .. }
+            | KeyExpr::BitSwizzle { coord: c, .. }
             | KeyExpr::UniqueField {
                 receiver_coord: c, ..
             } => coords.push(*c),

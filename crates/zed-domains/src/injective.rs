@@ -5,6 +5,8 @@
 use zed_num::{Int, Rat};
 
 mod affine;
+pub mod bit_swizzle;
+mod bit_swizzle_check;
 mod eval;
 mod facet;
 mod packing;
@@ -14,12 +16,18 @@ mod power;
 mod tuple;
 mod types;
 
+pub use bit_swizzle::{
+    Gf2SolveResult, MAX_SWIZZLE_WIDTH, apply_gf2_masks, is_diagonal_identity_basis,
+    solve_gf2_stack, swizzle_basis_masks, verify_gf2_inverse, width_mask,
+};
+pub use bit_swizzle_check::{eval_bit_swizzle_int, invert_bit_swizzle_int};
 pub use types::{
     CatalogEntry, CollisionCounterexample, EdgeInvertibility, FacetProofGrade,
     INJECTIVITY_CATALOG_VERSION, InjectivityOutcome, InjectivityRefusal, InjectivityWitness,
     KeyDomain, KeyExpr, PieceBranch, WitnessDetail, WitnessVal,
 };
 
+use bit_swizzle_check::check_bit_swizzle;
 use eval::{constant_collision, dropped_coord_collision};
 use facet::{check_unique_field, check_verified_call};
 use packing::{check_contiguous_mod, check_div_alone, check_euclidean_packing};
@@ -115,6 +123,21 @@ pub(crate) fn check_expr_for_active(
             grade,
             transactional,
         } => check_unique_field(*field_id, *receiver_coord, *grade, *transactional, active),
+        KeyExpr::BitSwizzle {
+            coord,
+            width_bits,
+            basis_masks,
+            outer_affine,
+        } => check_bit_swizzle(
+            expr,
+            *coord,
+            *width_bits,
+            basis_masks,
+            outer_affine.as_ref(),
+            domains,
+            active,
+            mode,
+        ),
         KeyExpr::Opaque { .. } => {
             dropped_or_refuse(expr, domains, active, CatalogEntry::WideningResidue, mode)
         }
@@ -289,6 +312,7 @@ pub(crate) fn referenced_active_coords(expr: &KeyExpr, active: &[u32]) -> Vec<u3
         match cur {
             KeyExpr::Coord(c)
             | KeyExpr::IntPow { coord: c, .. }
+            | KeyExpr::BitSwizzle { coord: c, .. }
             | KeyExpr::UniqueField {
                 receiver_coord: c, ..
             } => record_active(*c, active, &mut seen),

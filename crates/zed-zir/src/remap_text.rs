@@ -16,6 +16,7 @@ use crate::remap::{
     EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirCatalogEntry, ZirClassesMode,
     ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
 };
+use crate::remap_codec_tags::{parse_bit_swizzle_text, write_bit_swizzle_text};
 
 /// Appends the optional `(remaps ...)` S-expression section when `module.remaps` is non-empty.
 pub(crate) fn write_remaps_section(out: &mut String, module: &ZirModule, interner: &Interner) {
@@ -136,14 +137,7 @@ fn write_detail_text(out: &mut String, detail: &ZirWitnessDetail, interner: &Int
             let _ = write!(out, "int-affine {slope} {offset}");
         }
         ZirWitnessDetail::MonotoneRatAffine { slope, offset } => {
-            let _ = write!(
-                out,
-                "rat-affine {} {} {} {}",
-                slope.num_ref(),
-                slope.den_ref(),
-                offset.num_ref(),
-                offset.den_ref()
-            );
+            write_rat_affine_text(out, slope, offset);
         }
         ZirWitnessDetail::MonotonePower { exp } => {
             let _ = write!(out, "power {exp}");
@@ -178,8 +172,31 @@ fn write_detail_text(out: &mut String, detail: &ZirWitnessDetail, interner: &Int
         ZirWitnessDetail::ExhaustiveLiteral { entry_count } => {
             let _ = write!(out, "exhaustive-literal {entry_count}");
         }
+        ZirWitnessDetail::BitSwizzle {
+            width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine,
+        } => write_bit_swizzle_text(
+            out,
+            *width_bits,
+            basis_masks,
+            inverse_masks,
+            outer_affine.as_ref(),
+        ),
     }
     out.push(')');
+}
+
+fn write_rat_affine_text(out: &mut String, slope: &Rat, offset: &Rat) {
+    let _ = write!(
+        out,
+        "rat-affine {} {} {} {}",
+        slope.num_ref(),
+        slope.den_ref(),
+        offset.num_ref(),
+        offset.den_ref()
+    );
 }
 
 /// Parses the body of a `(remaps ...)` section (after `(remaps` has been consumed).
@@ -394,6 +411,7 @@ fn parse_detail_text(
         "exhaustive-literal" => ZirWitnessDetail::ExhaustiveLiteral {
             entry_count: lex.parse_u32()?,
         },
+        "bit-swizzle" => parse_bit_swizzle_text(lex)?,
         other => return Err(lex.err(format!("unknown witness detail `{other}`"))),
     };
     lex.expect_rparen()?;

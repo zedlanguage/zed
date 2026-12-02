@@ -264,12 +264,11 @@ fn binary_and_text_prefix_truncations_rat_zero_den_and_emit_attach_errors() -> T
         )
         .is_err()
     );
+    let cert_prefix = format!("(cert {ZIR_INJECTIVITY_CATALOG_VERSION} 1 bijective false \"");
+    let cert_bad_hex = format!("(cert {ZIR_INJECTIVITY_CATALOG_VERSION} 1 bijective false \"zzzz");
     assert!(
         decode_text(
-            &txt.replace(
-                "(cert 1 1 bijective false \"",
-                "(cert 1 1 bijective false \"zzzz"
-            ),
+            &txt.replace(&cert_prefix, &cert_bad_hex),
             &mut Interner::new()
         )
         .is_err()

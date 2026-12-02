@@ -297,6 +297,21 @@ fn emit_prelude_call(
     let text = ctx.interner.resolve(name).unwrap_or("");
     match (text, args) {
         ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
+        ("bitXor", [a, b]) => {
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::BitXor, &[*a, *b], ret_fact, span))
+        }
+        ("bitAnd", [a, b]) => {
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::BitAnd, &[*a, *b], ret_fact, span))
+        }
+        ("bitOr", [a, b]) => {
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::BitOr, &[*a, *b], ret_fact, span))
+        }
+        ("shl", [a, b]) => {
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Shl, &[*a, *b], ret_fact, span))
+        }
+        ("shr", [a, b]) => {
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Shr, &[*a, *b], ret_fact, span))
+        }
         ("len", [x]) if arg_is_str => {
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::ArrayLen, &[*x], ret_fact, span))
         }

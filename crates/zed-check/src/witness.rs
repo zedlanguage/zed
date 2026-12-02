@@ -22,6 +22,8 @@ mod domain;
 mod extract;
 mod extract_opaque;
 mod piecewise_ast;
+mod swizzle;
+mod swizzle_ops;
 
 pub(crate) use cert::{
     canonical_verified_call_key, collect_canonical_tables, hash_witness_with_interner_and_targets,
@@ -181,6 +183,13 @@ impl InjectivityCertificate {
                 &self.canonical_targets,
             ) == self.digest
     }
+
+    /// Returns `true` iff the underlying witness proves an affine key map safe
+    /// for linear stride-stepping passes (false for non-diagonal Entry 10 swizzles).
+    #[must_use]
+    pub fn is_affine(&self) -> bool {
+        self.witness.is_affine()
+    }
 }
 
 /// Outcome of checking a surface key-map expression or lambda against the
@@ -216,7 +225,12 @@ pub fn check_key_map_expr(
     source: Option<&str>,
 ) -> KeyMapCheckResult {
     let (domains, all_exact) = build_coord_domains(ctx);
-    let (expr, targets) = extract_key_expr(ctx, key_expr);
+    let (expr, targets) =
+        if let Some(swiz) = swizzle::try_extract_bit_swizzle(ctx, key_expr, &domains) {
+            (swiz, Vec::new())
+        } else {
+            extract_key_expr(ctx, key_expr)
+        };
     evaluate_extracted(ctx, &expr, &targets, &domains, all_exact, site_span, source)
 }
 

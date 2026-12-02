@@ -150,4 +150,16 @@ pub enum BenchError {
         /// Benchmark name.
         name: String,
     },
+    /// Throughput logical unit count (`count_small` or `count_large`) was zero.
+    #[error(
+        "benchmark `{name}` throughput requires positive unit counts (got small={count_small}, large={count_large})"
+    )]
+    InvalidSize {
+        /// Benchmark name.
+        name: String,
+        /// Small-run logical unit count.
+        count_small: u64,
+        /// Large-run logical unit count.
+        count_large: u64,
+    },
 }

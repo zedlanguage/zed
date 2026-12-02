@@ -59,12 +59,12 @@ fn emit_id_lambda(b: &mut ModuleBuilder, parent: zed_zir::RegionId) -> Result<Va
 
 #[test]
 fn catalog_helpers_and_negative_validation_and_codec_errors() -> TestResult {
-    for n in 1..=9 {
+    for n in 1..=10 {
         let e = ZirCatalogEntry::from_number(n).ok_or("valid catalog number")?;
         assert_eq!(e.number(), n);
     }
     assert!(ZirCatalogEntry::from_number(0).is_none());
-    assert!(ZirCatalogEntry::from_number(10).is_none());
+    assert!(ZirCatalogEntry::from_number(11).is_none());
     assert!(ZirProofGrade::Axiom.is_proof_grade());
     assert!(ZirProofGrade::CheckedExhaustive.is_proof_grade());
     assert!(ZirProofGrade::Proved.is_proof_grade());
@@ -323,20 +323,11 @@ fn catalog_helpers_and_negative_validation_and_codec_errors() -> TestResult {
     );
     assert!(decode_text(&txt.replace("bijective", "bad-tier"), &mut Interner::new()).is_err());
     assert!(decode_text(&txt.replace("repack", "bad-move"), &mut Interner::new()).is_err());
-    assert!(
-        decode_text(
-            &txt.replace("(cert 1 ", "(cert badver "),
-            &mut Interner::new()
-        )
-        .is_err()
-    );
-    assert!(
-        decode_text(
-            &txt.replace("(cert 1 1 ", "(cert 1 99 "),
-            &mut Interner::new()
-        )
-        .is_err()
-    );
+    let cert_v = format!("(cert {ZIR_INJECTIVITY_CATALOG_VERSION} ");
+    let cert_v1 = format!("(cert {ZIR_INJECTIVITY_CATALOG_VERSION} 1 ");
+    let cert_v99 = format!("(cert {ZIR_INJECTIVITY_CATALOG_VERSION} 99 ");
+    assert!(decode_text(&txt.replace(&cert_v, "(cert badver "), &mut Interner::new()).is_err());
+    assert!(decode_text(&txt.replace(&cert_v1, &cert_v99), &mut Interner::new()).is_err());
     assert!(
         decode_text(
             &txt.replace("identity)", "bogus-detail)"),

@@ -26,6 +26,9 @@ pub const fn catalog_entry_name(entry: CatalogEntry) -> &'static str {
         CatalogEntry::EuclideanPackUnpack => "Euclidean affine packing or unpacking",
         CatalogEntry::FullColumnRankAffine => "full-column-rank integer affine map",
         CatalogEntry::VerifiedFacet => "verified `@injective` function or `unique` field",
+        CatalogEntry::BitSwizzleAffine => {
+            "GF(2)-linear bit-swizzle or two-level affine+XOR bijection"
+        }
     }
 }
 

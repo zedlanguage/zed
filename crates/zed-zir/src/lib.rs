@@ -85,6 +85,7 @@ mod rc_verify_restitute;
 /// Canonical RVSDG remap metadata, injectivity certificates, and builder emitters (`R3-02a`).
 pub mod remap;
 mod remap_codec;
+mod remap_codec_tags;
 mod remap_emit;
 mod remap_hash;
 mod remap_text;
@@ -157,8 +158,9 @@ pub use rc_reuse::{RcOp, ReuseLayout, ReuseSizeClass, alloc_layout, infer_value_
 pub use rc_verify::verify_rc_balance;
 pub use remap::{
     EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, RemapMoveKind,
-    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirClassesMode, ZirEdgeInvertibility,
-    ZirInjectivityCert, ZirProofGrade, ZirRemapOp, ZirWitnessDetail,
+    ZIR_INJECTIVITY_CATALOG_VERSION, ZIR_INJECTIVITY_CATALOG_VERSION_V1, ZirCatalogEntry,
+    ZirClassesMode, ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirRemapOp,
+    ZirWitnessDetail,
 };
 pub use scan::{
     AffineElem, AssociativeCombiner, AtomicCombiner, BlellochPhase, ExtInt, FsmMap, MAX_FSM_STATES,
