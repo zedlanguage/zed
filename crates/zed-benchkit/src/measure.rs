@@ -6,7 +6,11 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::{BenchError, FACTOR, REQUIRE_PMU_ENV, WorkMetric, allocated_bytes};
+use crate::pmu::PmuSession;
+use crate::{
+    BenchError, FACTOR, REQUIRE_PMU_ENV, ScalingReport, WorkMetric, allocated_bytes,
+    evaluate_measurements,
+};
 
 pub(crate) fn validate_scale_size(name: &str, n: usize) -> Result<usize, BenchError> {
     if n == 0 {
@@ -180,17 +184,97 @@ pub(crate) fn select_coupled_metric_3(
     )
 }
 
+/// Single process-wide multi-thread measurement returned by [`measure_with_threads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadSample {
+    /// Active CPU work metric (`RetiredInstructions` summed across live threads, or `WallNanos`).
+    pub metric: WorkMetric,
+    /// Measured CPU work in units of `metric`.
+    pub work: u64,
+    /// Elapsed wall-clock nanoseconds.
+    pub nanos: u64,
+    /// Process heap bytes allocated via [`crate::CountingAllocator`].
+    pub bytes: u64,
+}
+
+/// Measures one execution of `run`, aggregating Linux hardware PMU retired
+/// instructions across the calling thread AND every live sibling OS thread in
+/// this process (such as already-running worker pools).
+///
+/// Returns `(output, sample)` so the caller drops `output` outside measurement.
+pub fn measure_with_threads<R>(run: impl FnOnce() -> R) -> Result<(R, ThreadSample), BenchError> {
+    let _guard = MeasurementGuard::acquire("measure_with_threads")?;
+    let mut pmu = PmuSession::open(true);
+    let b0 = allocated_bytes();
+    let enabled = pmu.enable();
+    let t0 = Instant::now();
+    let out = black_box(run());
+    let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let instrs = enabled.then(|| pmu.stop_and_read()).flatten();
+    let bytes = allocated_bytes().saturating_sub(b0);
+    drop(pmu);
+
+    let (metric, work) = match instrs {
+        Some(ins) => (WorkMetric::RetiredInstructions, ins),
+        None => (WorkMetric::WallNanos, nanos),
+    };
+    enforce_pmu_policy("measure_with_threads", metric, require_pmu_env())?;
+    Ok((
+        out,
+        ThreadSample {
+            metric,
+            work,
+            nanos,
+            bytes,
+        },
+    ))
+}
+
+/// Measures `run` on pre-built inputs at `n` and `8 * n`, aggregating Linux
+/// hardware PMU retired instructions across the calling thread AND all live
+/// sibling OS threads (such as pre-spawned thread pools), enforcing `< 10.5x`
+/// on both total retired instructions and allocated bytes.
+pub fn check_scaling_with_threads<I, R>(
+    name: &str,
+    n: usize,
+    runs: usize,
+    mut setup: impl FnMut(usize) -> I,
+    mut run: impl FnMut(&I) -> R,
+) -> Result<ScalingReport, BenchError> {
+    let large_n = validate_scale_size(name, n)?;
+    let _guard = MeasurementGuard::acquire(name)?;
+    let small_input = setup(n);
+    let large_input = setup(large_n);
+    let reps = runs.max(1);
+
+    let small_samples = best_sample_shared_mode(reps, &small_input, &mut run, true);
+    let large_samples = best_sample_shared_mode(reps, &large_input, &mut run, true);
+    let (metric, best_small, best_large) = select_coupled_metric(small_samples, large_samples);
+    enforce_pmu_policy(name, metric, require_pmu_env())?;
+
+    evaluate_measurements(name, n, large_n, metric, best_small, best_large)
+}
+
 pub(crate) fn best_sample_shared<I, R>(
     reps: usize,
     input: &I,
     run: &mut impl FnMut(&I) -> R,
+) -> BestSamples {
+    best_sample_shared_mode(reps, input, run, false)
+}
+
+fn best_sample_shared_mode<I, R>(
+    reps: usize,
+    input: &I,
+    run: &mut impl FnMut(&I) -> R,
+    include_process_threads: bool,
 ) -> BestSamples {
     if reps >= 2 {
         black_box(run(black_box(input)));
     }
     let mut best = BestSamples::default();
     for _ in 0..reps {
-        let sample = measure_once_with(input, run);
+        let sample = measure_once_with(input, run, include_process_threads);
         accumulate_sample(&mut best, sample);
     }
     best
@@ -209,44 +293,29 @@ pub(crate) fn best_sample_fresh<I, R>(
     let mut best = BestSamples::default();
     for _ in 0..reps {
         let input = setup(size);
-        let sample = measure_once_with(input, run);
+        let sample = measure_once_with(input, run, false);
         accumulate_sample(&mut best, sample);
     }
     best
 }
 
-fn measure_once_with<I, R>(input: I, run: &mut impl FnMut(I) -> R) -> RawSample {
-    #[cfg(target_os = "linux")]
-    let mut counter = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS)
-        .inherit(true)
-        .read_format(
-            perf_event::ReadFormat::TOTAL_TIME_ENABLED | perf_event::ReadFormat::TOTAL_TIME_RUNNING,
-        )
-        .build()
-        .ok();
-
+fn measure_once_with<I, R>(
+    input: I,
+    run: &mut impl FnMut(I) -> R,
+    include_process_threads: bool,
+) -> RawSample {
+    let mut pmu = PmuSession::open(include_process_threads);
     let b0 = allocated_bytes();
-    #[cfg(target_os = "linux")]
-    let enabled = counter.as_mut().is_some_and(|c| c.enable().is_ok());
+    let enabled = pmu.enable();
     let t0 = Instant::now();
     let out = black_box(run(black_box(input)));
     let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    #[cfg(target_os = "linux")]
-    let instrs = enabled
-        .then(|| {
-            counter.as_mut().and_then(|c| {
-                c.disable().ok()?;
-                let ct = c.read_count_and_time().ok()?;
-                validate_pmu_count_and_time(ct.count, ct.time_enabled, ct.time_running)
-            })
-        })
-        .flatten();
-    #[cfg(not(target_os = "linux"))]
-    let instrs = None;
+    let instrs = enabled.then(|| pmu.stop_and_read()).flatten();
     let bytes = allocated_bytes().saturating_sub(b0);
-    // Drop `out` AFTER stopping PMU, wall clock, and byte counters so O(n)
-    // return-value destructors never contaminate O(log n) updates (`C1-10`).
+    // Drop `out` and PMU counters AFTER stopping PMU, wall clock, and byte
+    // counters so O(n) destructors never contaminate O(log n) updates (`C1-10`).
     drop(out);
+    drop(pmu);
 
     RawSample {
         instrs,

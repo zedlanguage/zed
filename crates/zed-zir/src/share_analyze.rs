@@ -13,7 +13,7 @@ use crate::ir::{
 };
 use crate::share::{FuncShareSummary, ShareError, ShareMode, SharePlan, ShareRoots};
 use crate::share_graph::{RegionShareMeta, build_region_share_meta, crosses_parallel_boundary};
-use crate::share_lift::LambdaLift;
+use crate::share_lift::emit_lambda_nesting_edges;
 use crate::share_prim::{prim_slot_aliases, value_may_hold_payload_atom};
 use crate::share_promote::collect_required_promote_sites;
 use crate::validate::validate_module;
@@ -35,8 +35,6 @@ struct ShareSolver<'a> {
     module: &'a ZirModule,
     roots: &'a ShareRoots,
     meta: &'a RegionShareMeta,
-    lift: LambdaLift,
-    value_count: usize,
     gb: DiGraphBuilder,
     modes: Vec<ShareMode>,
     worklist: Vec<usize>,
@@ -45,20 +43,14 @@ struct ShareSolver<'a> {
 impl<'a> ShareSolver<'a> {
     fn new(module: &'a ZirModule, roots: &'a ShareRoots, meta: &'a RegionShareMeta) -> Self {
         let value_count = module.values.len();
-        let lift = LambdaLift::build(meta, value_count);
-        let total_nodes = lift.total_nodes;
-        let mut gb = DiGraphBuilder::with_nodes(total_nodes);
-        for &(src, dst) in &lift.edges {
-            gb.add_edge(DsNodeId(src), DsNodeId(dst));
-        }
+        let mut gb = DiGraphBuilder::with_nodes(value_count);
+        emit_lambda_nesting_edges(meta, &mut gb);
         Self {
             module,
             roots,
             meta,
-            lift,
-            value_count,
             gb,
-            modes: vec![ShareMode::Local; total_nodes],
+            modes: vec![ShareMode::Local; value_count],
             worklist: Vec::new(),
         }
     }
@@ -147,14 +139,14 @@ impl<'a> ShareSolver<'a> {
         if crosses_parallel_boundary(self.module, self.meta, rid, val) {
             self.seed(val);
         }
-        if let Some((lam_idx, delta)) = self.meta.crossed_lambda_span(self.module, rid, val) {
-            let dst = DsNodeId(val.0);
-            let gb = &mut self.gb;
-            self.lift.for_each_source(self.meta, lam_idx, delta, |src| {
-                if src != val.0 {
-                    gb.add_edge(DsNodeId(src), dst);
-                }
-            });
+        if let Some((lam_idx, _delta)) = self.meta.crossed_lambda_span(self.module, rid, val)
+            && let Some(lam_val) = self
+                .meta
+                .lambdas
+                .get(lam_idx as usize)
+                .and_then(|info| info.val)
+        {
+            self.link_dir(lam_val, val);
         }
     }
 
@@ -405,7 +397,6 @@ impl<'a> ShareSolver<'a> {
                 }
             }
         }
-        self.modes.truncate(self.value_count);
         self.modes
     }
 }

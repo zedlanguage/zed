@@ -49,23 +49,29 @@ pub(crate) struct PoolState {
     wake_cv: Condvar,
     pub(crate) completion_mu: Mutex<()>,
     pub(crate) completion_cv: Condvar,
+    ready_workers: AtomicUsize,
     shutdown: AtomicBool,
 }
 
 impl PoolState {
     fn new(config: HeartbeatConfig, stealers: Vec<RawWorkStealer>) -> Arc<Self> {
+        let injector_cap = config
+            .max_unfolding_depth
+            .saturating_mul(config.worker_count)
+            .max(64);
         Arc::new(Self {
             clock: Arc::new(SharedClock::new(config.mode)),
             config,
             stats: AtomicHeartbeatStats::new(),
             stealers,
-            injector: Mutex::new(VecDeque::new()),
+            injector: Mutex::new(VecDeque::with_capacity(injector_cap)),
             pending_tasks: AtomicIsize::new(0),
             sleeping_workers: AtomicUsize::new(0),
             sleep_mu: Mutex::new(()),
             wake_cv: Condvar::new(),
             completion_mu: Mutex::new(()),
             completion_cv: Condvar::new(),
+            ready_workers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         })
     }
@@ -172,6 +178,13 @@ impl PoolState {
 
 fn worker_main(worker_id: usize, deque: RawWorkWorker, pool: Arc<PoolState>) {
     let ctx = WorkerCtx::for_worker(&pool, worker_id, &deque);
+    // Signal readiness after OS/TLS thread startup completes so cold-start
+    // callers observe all workers live with zero delayed thread-init allocations.
+    {
+        let _guard = lock_unpoison(&pool.completion_mu);
+        pool.ready_workers.fetch_add(1, Ordering::Release);
+        pool.completion_cv.notify_all();
+    }
     let mut cursor = worker_id.wrapping_add(1);
     while !pool.shutdown.load(Ordering::Acquire) {
         if let Some(stolen) = pool.steal_any(Some(worker_id), cursor) {
@@ -244,6 +257,15 @@ impl HeartbeatScheduler {
                         message: io_err.to_string(),
                     });
                 }
+            }
+        }
+        if bg_count > 0 {
+            let mut guard = lock_unpoison(&state.completion_mu);
+            while state.ready_workers.load(Ordering::Acquire) < bg_count {
+                guard = state
+                    .completion_cv
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         }
         Ok((Self { state, handles }, clock_handle))

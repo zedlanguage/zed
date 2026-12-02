@@ -16,12 +16,11 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
     match op {
         PrimOp::ArraySet => slot == 0 || slot == 2,
         PrimOp::JoinDiff => slot == 0 || slot == 1,
+        PrimOp::SeqSort => slot == 0 || slot >= 2,
+        PrimOp::SeqSliceByKey => slot == 0 || slot >= 4,
         PrimOp::ArrayGet
         | PrimOp::ArraySlice
         | PrimOp::SeqSlice
-        | PrimOp::SeqSliceByKey
-        | PrimOp::SeqSort
-        | PrimOp::SeqChunkBy
         | PrimOp::MapGet
         | PrimOp::MapRemove
         | PrimOp::SetRemove
@@ -55,6 +54,7 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
         | PrimOp::Classes
         | PrimOp::SeqMake
         | PrimOp::SeqConcat
+        | PrimOp::SeqChunkBy
         | PrimOp::SeqOrderedValues
         | PrimOp::PrefixScan
         | PrimOp::Join3
@@ -150,13 +150,22 @@ pub(crate) fn value_may_hold_payload_atom(module: &ZirModule, val: ValueId) -> b
     })
 }
 
+/// Returns `true` when `val` may hold a callback closure (`Function`, `Unknown`, or union).
+#[inline]
+pub(crate) fn value_may_be_function(module: &ZirModule, val: ValueId) -> bool {
+    value_type_any(module, val, |ty| {
+        matches!(ty, ZirType::Function { .. } | ZirType::Unknown)
+    })
+}
+
 /// Type-aware aliasing check for operand `slot` of `op` with output `out`.
 ///
 /// Accounts for:
-/// 1. Static container/projection/wrap aliasing (`prim_aliases_slot`),
+/// 1. Static container/projection/wrap/callback aliasing (`prim_aliases_slot`),
 /// 2. `PrimOp::Add` rope concatenation (`RopeConcat(a, b)`) on `Str`/`Unknown`,
 /// 3. `PrimOp::MapGet` on `Set` returning the `key` (slot 1) directly,
-/// 4. Failure-atom forwarding on every fallible `PrimOp` except the 5 predicates
+/// 4. Callback operands passed to higher-order `Seq*` / `JoinDiff` primitives,
+/// 5. Failure-atom forwarding on every fallible `PrimOp` except the 5 predicates
 ///    (`Eq`, `Ne`, `AtomTag`, `AtomIs`, `IsAnyAtom`).
 pub(crate) fn prim_slot_aliases(
     module: &ZirModule,
@@ -180,6 +189,13 @@ pub(crate) fn prim_slot_aliases(
         && inputs
             .first()
             .is_some_and(|&base| value_may_be_set(module, base))
+    {
+        return true;
+    }
+    if matches!(
+        op,
+        PrimOp::SeqSort | PrimOp::SeqSliceByKey | PrimOp::JoinDiff
+    ) && value_may_be_function(module, inp)
     {
         return true;
     }

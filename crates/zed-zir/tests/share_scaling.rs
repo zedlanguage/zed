@@ -3,8 +3,6 @@
 //! (`verify_share_plan`) across DAG call chains, mutually recursive Tarjan SCCs,
 //! and wide parallel `Theta` fanouts.
 
-use std::hint::black_box;
-
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, assert_bytes_ratio, assert_work_expectation, check_scaling,
@@ -228,16 +226,16 @@ fn run_bench(
             && let Ok(plan) = analyze_share(module, roots)
         {
             let verified = verify_share_plan(module, roots, &plan).is_ok();
-            let _ = black_box((verified, plan.promote_to_atomic.len(), plan.digest));
+            return Some((verified, plan));
         }
+        None
     })?;
     assert_scaling(&report)
 }
 
 /// Builds a depth-`n` nested lambda chain (`L_0 -> L_1 -> ... -> L_{n-1}`) where
 /// `L_0` escapes and every level references both the root value (span `i + 1`) and
-/// a mid-chain ancestor (span `i - i/2`), proving `O(n log n)` binary-lifting scaling
-/// instead of quadratic `O(n^2)` ancestor walks.
+/// a mid-chain ancestor (span `i - i/2`), proving `O(V + E)` work and heap scaling.
 fn build_deep_nested_lambdas(n: usize) -> Result<(ZirModule, ShareRoots), ZirError> {
     let sp = Span::synthetic();
     let mut interner = Interner::new();
@@ -295,6 +293,81 @@ fn build_deep_nested_lambdas(n: usize) -> Result<(ZirModule, ShareRoots), ZirErr
     Ok((b.finish(), roots))
 }
 
+/// Builds a deep-plus-wide lambda forest combining a depth-`n` nested lambda
+/// chain with `4 * n` flat sibling lambdas (`L = 5 * n`), catching any
+/// `O(L log max_depth)` table allocation (`> 10.5x`) and proving strict `O(V + E)`
+/// work and heap bytes (`<= 9.0x`).
+fn build_deep_plus_wide_lambda_forest(n: usize) -> Result<(ZirModule, ShareRoots), ZirError> {
+    let sp = Span::synthetic();
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let arr_ty = ZirType::Array(Box::new(ZirType::Str));
+    let fn_ty = ZirType::Function {
+        params: vec![],
+        results: vec![ZirType::Int],
+    };
+
+    let (fid, root, params) = b.begin_function(
+        interner.intern("deep_plus_wide_lams"),
+        &[ParamSpec::new(f(arr_ty.clone()))],
+        true,
+        sp,
+    )?;
+    b.set_entry(fid);
+
+    // 1. Deep chain of depth `n`.
+    let mut lam_regions = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (r, _) = b.create_region(RegionKind::Lambda, &[])?;
+        lam_regions.push(r);
+    }
+    let mut child_lam: Option<zed_zir::ValueId> = None;
+    let mut outer_lam_val = params[0];
+    for i in (0..n).rev() {
+        let r = lam_regions[i];
+        let (_, len_root) = b.emit_prim(r, PrimOp::ArrayLen, &[params[0]], f_i64(), sp)?;
+        let res = if let Some(inner) = child_lam {
+            let (_, call_out) = b.emit_apply(r, ApplyTarget::Indirect, &[inner], &[f_i64()], sp)?;
+            let (_, sum) = b.emit_prim(r, PrimOp::Add, &[len_root, call_out[0]], f_i64(), sp)?;
+            sum
+        } else {
+            len_root
+        };
+        b.set_region_results(r, &[res])?;
+        let parent_r = if i == 0 { root } else { lam_regions[i - 1] };
+        let (_, lv) = b.emit_lambda(parent_r, r, 0, 1, &[], f(fn_ty.clone()), sp)?;
+        if i == 0 {
+            outer_lam_val = lv;
+        }
+        child_lam = Some(lv);
+    }
+
+    // 2. Wide forest of `4 * n` flat sibling depth-1 lambdas.
+    let mut acc = {
+        let (_, c) = b.emit_apply(
+            root,
+            ApplyTarget::Indirect,
+            &[outer_lam_val],
+            &[f_i64()],
+            sp,
+        )?;
+        c[0]
+    };
+    for _ in 0..(4 * n) {
+        let (rs, _) = b.create_region(RegionKind::Lambda, &[])?;
+        let (_, one) = b.emit_const(rs, ConstVal::Int(Int::from(1i64)), f_i64(), sp)?;
+        b.set_region_results(rs, &[one])?;
+        let (_, lv) = b.emit_lambda(root, rs, 0, 1, &[], f(fn_ty.clone()), sp)?;
+        let (_, call_out) = b.emit_apply(root, ApplyTarget::Indirect, &[lv], &[f_i64()], sp)?;
+        let (_, next_acc) = b.emit_prim(root, PrimOp::Add, &[acc, call_out[0]], f_i64(), sp)?;
+        acc = next_acc;
+    }
+
+    b.set_region_results(root, &[acc])?;
+    let roots = ShareRoots::new().with_shared_value(outer_lam_val);
+    Ok((b.finish(), roots))
+}
+
 #[test]
 fn zed_zir_share_scaling_suite() -> Result<(), BenchError> {
     run_bench("zed_zir_share_analyze_verify_dag", 64, build_dag_chain)?;
@@ -308,6 +381,11 @@ fn zed_zir_share_scaling_suite() -> Result<(), BenchError> {
         "zed_zir_share_analyze_verify_deep_nested_lambdas",
         64,
         build_deep_nested_lambdas,
+    )?;
+    run_bench(
+        "zed_zir_share_analyze_verify_deep_plus_wide_lambda_forest",
+        64,
+        build_deep_plus_wide_lambda_forest,
     )?;
     Ok(())
 }

@@ -1,29 +1,31 @@
-//! Parallel Blelloch-style canonical prefix scan (`Inclusive` and `Exclusive`)
-//! over [`HeartbeatScheduler`] with zero `unsafe` and strict left-most error
-//! determinism.
+//! Parallel canonical binary-tree prefix scan (`Inclusive` and `Exclusive`)
+//! over [`HeartbeatScheduler`] with zero `unsafe`, exact canonical binary
+//! decomposition (`split = max 2^k < n`), and strict leftmost error precedence.
+//!
+//! For every index `i` in `0..n`, `Inclusive[i]` equals the exact canonical
+//! binary-tree reduction of `slice[0..=i]` and `Exclusive[i]` equals the exact
+//! canonical binary-tree reduction of `slice[0..i]` (`identity()` at `i = 0`),
+//! guaranteeing `Inclusive[n - 1] == grand_total` bit-for-bit across all worker
+//! counts (`1..=256`) even for non-associative IEEE-754 `f64` operations.
 
 #![forbid(unsafe_code)]
 
 use crate::heartbeat::{HeartbeatScheduler, WorkerCtx, canonical_tree_split};
-use crate::par_fold::combine_left_most_err;
 
-/// Fixed leaf block size for work-efficient parallel Blelloch prefix scans.
-///
-/// Kept constant regardless of worker count so scan evaluation order is
-/// bit-identical across `1..=256` workers and all heartbeat schedules.
-const SCAN_BLOCK_SIZE: usize = 64;
+/// Leaf chunk size for parallel right-half prefix application (`combine(lt, r[j])`).
+const COMBINE_LEAF_CHUNK: usize = 64;
 
 /// Prefix-scan inclusion mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanKind {
-    /// Output at index `i` includes element `i` (`x[0] ⊕ ... ⊕ x[i]`).
+    /// Output at index `i` includes element `i` (`reduce_canon(0..=i)`).
     Inclusive,
     /// Output at index `i` excludes element `i` (`identity` at `0`,
-    /// `x[0] ⊕ ... ⊕ x[i - 1]` for `i > 0`).
+    /// `reduce_canon(0..i)` for `i > 0`).
     Exclusive,
 }
 
-/// Computes a parallel Blelloch-style canonical prefix scan over `slice`.
+/// Computes a parallel canonical binary-tree prefix scan over `slice`.
 ///
 /// Returns a `Vec<R>` of the same length as `slice` (`Vec::new()` when empty).
 /// Outputs are bit-identical across any worker count and heartbeat schedule.
@@ -45,10 +47,12 @@ where
     par_scan_canonical_with_total(sched, slice, kind, identity, map, combine).0
 }
 
-/// Computes a parallel Blelloch-style canonical prefix scan over `slice`,
+/// Computes a parallel canonical binary-tree prefix scan over `slice`,
 /// returning `(prefixes, total_reduction)`.
 ///
-/// Returns `(Vec::new(), identity())` when `slice` is empty.
+/// Guarantees `prefixes[n - 1] == total_reduction` bit-for-bit in `Inclusive`
+/// mode and `combine(prefixes[n - 1], map(slice[n - 1]))` matches canonical
+/// decomposition across all worker counts (`1..=256`).
 pub fn par_scan_canonical_with_total<T, R, I, M, C>(
     sched: &HeartbeatScheduler,
     slice: &[T],
@@ -64,22 +68,22 @@ where
     M: Fn(&T) -> R + Sync,
     C: Fn(R, R) -> R + Sync,
 {
-    match try_par_scan_canonical(
-        sched,
-        slice,
-        kind,
-        identity,
-        &|x: &T| Ok::<R, std::convert::Infallible>(map(x)),
-        &|a, b| Ok::<R, std::convert::Infallible>(combine(a, b)),
-    ) {
-        Ok(res) => res,
-        Err(never) => match never {},
+    if slice.is_empty() {
+        return (Vec::new(), identity());
     }
+    let mut out: Vec<R> = (0..slice.len()).map(|_| identity()).collect();
+    sched.scope(|ctx| sklansky_scan_infallible(ctx, slice, &mut out, map, combine));
+    let total = out[slice.len() - 1].clone();
+    if kind == ScanKind::Exclusive {
+        out.rotate_right(1);
+        out[0] = identity();
+    }
+    (out, total)
 }
 
-/// Fallible parallel Blelloch-style canonical prefix scan returning
-/// `Ok((prefixes, total_reduction))` or the **strictly left-most error** across
-/// all worker counts and schedules.
+/// Fallible parallel canonical binary-tree prefix scan returning
+/// `Ok((prefixes, total_reduction))` or the **strictly left-most error** ordered
+/// by `(end_idx, phase_span)` across all worker counts and schedules.
 pub fn try_par_scan_canonical<T, R, E, I, M, C>(
     sched: &HeartbeatScheduler,
     slice: &[T],
@@ -99,259 +103,157 @@ where
     if slice.is_empty() {
         return Ok((Vec::new(), identity()));
     }
-    if slice.len() <= SCAN_BLOCK_SIZE {
-        return scan_single_block(slice, kind, identity, map, combine);
+    let mut slots: Vec<Option<Result<R, E>>> = (0..slice.len()).map(|_| None).collect();
+    let first_err = sched.scope(|ctx| sklansky_try_scan(ctx, slice, &mut slots, map, combine));
+    if let Some(err_idx) = first_err
+        && let Some(Err(err)) = slots[err_idx].take()
+    {
+        return Err(err);
     }
-    sched.scope(|ctx| try_par_scan_multi_block(ctx, slice, kind, identity, map, combine))
+    let mut out: Vec<R> = Vec::with_capacity(slice.len());
+    for slot in slots {
+        if let Some(Ok(val)) = slot {
+            out.push(val);
+        }
+    }
+    let total = out[slice.len() - 1].clone();
+    if kind == ScanKind::Exclusive {
+        out.rotate_right(1);
+        out[0] = identity();
+    }
+    Ok((out, total))
 }
 
-fn scan_single_block<T, R, E, I, M, C>(
-    slice: &[T],
-    kind: ScanKind,
-    identity: &I,
-    map: &M,
-    combine: &C,
-) -> Result<(Vec<R>, R), E>
-where
-    R: Clone,
-    I: Fn() -> R,
-    M: Fn(&T) -> Result<R, E>,
-    C: Fn(R, R) -> Result<R, E>,
-{
-    let mut out: Vec<R> = (0..slice.len()).map(|_| identity()).collect();
-    let total = fill_one_scan_block(slice, None, &mut out, kind, identity, map, combine)?;
-    Ok((out, total.unwrap_or_else(identity)))
-}
-
-fn try_par_scan_multi_block<T, R, E, I, M, C>(
+/// Canonical recursive Sklansky prefix scan: `out[i] = reduce_canon(0..=i)`.
+fn sklansky_scan_infallible<T, R, M, C>(
     ctx: &WorkerCtx<'_>,
     slice: &[T],
-    kind: ScanKind,
-    identity: &I,
-    map: &M,
-    combine: &C,
-) -> Result<(Vec<R>, R), E>
-where
-    T: Sync,
-    R: Clone + Send + Sync,
-    E: Send,
-    I: Fn() -> R + Sync,
-    M: Fn(&T) -> Result<R, E> + Sync,
-    C: Fn(R, R) -> Result<R, E> + Sync,
-{
-    let num_blocks = slice.len().div_ceil(SCAN_BLOCK_SIZE);
-    let mut block_res: Vec<Option<Result<R, E>>> = (0..num_blocks).map(|_| None).collect();
-    par_reduce_blocks(ctx, slice, &mut block_res, map, combine);
-
-    let mut totals = Vec::with_capacity(num_blocks);
-    for res in block_res.into_iter().flatten() {
-        totals.push(res?);
-    }
-
-    let mut left_totals: Vec<R> = (0..num_blocks).map(|_| identity()).collect();
-    let grand_total = blelloch_upsweep(ctx, &totals, &mut left_totals, combine)?;
-
-    let mut block_prefixes: Vec<Option<R>> = vec![None; num_blocks];
-    blelloch_downsweep(ctx, None, &left_totals, &mut block_prefixes, combine)?;
-
-    let mut out: Vec<R> = (0..slice.len()).map(|_| identity()).collect();
-    par_fill_scan_blocks(
-        ctx,
-        slice,
-        &block_prefixes,
-        &mut out,
-        kind,
-        identity,
-        map,
-        combine,
-    )?;
-    Ok((out, grand_total))
-}
-
-fn reduce_one_block<T, R, E, M, C>(block: &[T], map: &M, combine: &C) -> Result<R, E>
-where
-    M: Fn(&T) -> Result<R, E>,
-    C: Fn(R, R) -> Result<R, E>,
-{
-    let mut acc = map(&block[0])?;
-    for item in &block[1..] {
-        let val = map(item)?;
-        acc = combine(acc, val)?;
-    }
-    Ok(acc)
-}
-
-fn par_reduce_blocks<T, R, E, M, C>(
-    ctx: &WorkerCtx<'_>,
-    slice: &[T],
-    out_blocks: &mut [Option<Result<R, E>>],
+    out: &mut [R],
     map: &M,
     combine: &C,
 ) where
     T: Sync,
-    R: Send,
-    E: Send,
-    M: Fn(&T) -> Result<R, E> + Sync,
-    C: Fn(R, R) -> Result<R, E> + Sync,
+    R: Clone + Send + Sync,
+    M: Fn(&T) -> R + Sync,
+    C: Fn(R, R) -> R + Sync,
 {
-    if out_blocks.len() <= 1 {
-        out_blocks[0] = Some(reduce_one_block(slice, map, combine));
+    if slice.len() <= 1 {
+        out[0] = map(&slice[0]);
         return;
     }
-    let p = canonical_tree_split(out_blocks.len());
-    let elem_split = p.saturating_mul(SCAN_BLOCK_SIZE).min(slice.len());
-    let (sl, sr) = slice.split_at(elem_split);
-    let (ol, or) = out_blocks.split_at_mut(p);
+    let p = canonical_tree_split(slice.len());
+    let (sl, sr) = slice.split_at(p);
+    let (ol, or) = out.split_at_mut(p);
     ctx.join(
-        |c| par_reduce_blocks(c, sl, ol, map, combine),
-        |c| par_reduce_blocks(c, sr, or, map, combine),
+        |c| sklansky_scan_infallible(c, sl, ol, map, combine),
+        |c| sklansky_scan_infallible(c, sr, or, map, combine),
     );
+    let left_total = &ol[p - 1];
+    par_combine_right_infallible(ctx, left_total, or, combine);
 }
 
-fn blelloch_upsweep<R, E, C>(
+fn par_combine_right_infallible<R, C>(
     ctx: &WorkerCtx<'_>,
-    totals: &[R],
-    left_slots: &mut [R],
+    left_total: &R,
+    right_out: &mut [R],
     combine: &C,
-) -> Result<R, E>
-where
+) where
     R: Clone + Send + Sync,
-    E: Send,
-    C: Fn(R, R) -> Result<R, E> + Sync,
+    C: Fn(R, R) -> R + Sync,
 {
-    if totals.len() <= 1 {
-        return Ok(totals[0].clone());
-    }
-    let p = canonical_tree_split(totals.len());
-    let (tl, tr) = totals.split_at(p);
-    let (sl, sr) = left_slots.split_at_mut(p);
-    let (lr, rr) = ctx.join(
-        |c| blelloch_upsweep(c, tl, sl, combine),
-        |c| blelloch_upsweep(c, tr, sr, combine),
-    );
-    match (lr, rr) {
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-        (Ok(lv), Ok(rv)) => {
-            sr[0] = lv.clone();
-            combine(lv, rv)
+    if right_out.len() <= COMBINE_LEAF_CHUNK {
+        for dst in right_out {
+            let next = combine(left_total.clone(), dst.clone());
+            *dst = next;
         }
+        return;
     }
-}
-
-fn blelloch_downsweep<R, E, C>(
-    ctx: &WorkerCtx<'_>,
-    prefix: Option<R>,
-    left_slots: &[R],
-    out_prefixes: &mut [Option<R>],
-    combine: &C,
-) -> Result<(), E>
-where
-    R: Clone + Send + Sync,
-    E: Send,
-    C: Fn(R, R) -> Result<R, E> + Sync,
-{
-    if out_prefixes.len() <= 1 {
-        out_prefixes[0] = prefix;
-        return Ok(());
-    }
-    let p = canonical_tree_split(out_prefixes.len());
-    let (sl, sr) = left_slots.split_at(p);
-    let (ol, or) = out_prefixes.split_at_mut(p);
-    let prefix_r = prefix.clone();
-    let (lr, rr) = ctx.join(
-        |c| blelloch_downsweep(c, prefix, sl, ol, combine),
-        |c| {
-            let rp = match prefix_r {
-                None => Some(sr[0].clone()),
-                Some(pf) => Some(combine(pf, sr[0].clone())?),
-            };
-            blelloch_downsweep(c, rp, sr, or, combine)
-        },
+    let p = canonical_tree_split(right_out.len());
+    let (rl, rr) = right_out.split_at_mut(p);
+    ctx.join(
+        |c| par_combine_right_infallible(c, left_total, rl, combine),
+        |c| par_combine_right_infallible(c, left_total, rr, combine),
     );
-    combine_left_most_err(lr, rr, &|(), ()| Ok(()))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "block down-sweep needs worker ctx, input slice, block prefixes, output slice, scan kind, identity, map, and combine"
-)]
-fn par_fill_scan_blocks<T, R, E, I, M, C>(
+/// Fallible canonical Sklansky scan returning the strictly leftmost local error
+/// index (`0..slice.len()`), guaranteeing that any error at index `i` (whether
+/// from `map(slice[i])`, an inner combine ending at `i`, or an outer prefix
+/// combine ending at `i`) strictly precedes any error at index `j > i`.
+fn sklansky_try_scan<T, R, E, M, C>(
     ctx: &WorkerCtx<'_>,
     slice: &[T],
-    block_prefixes: &[Option<R>],
-    out: &mut [R],
-    kind: ScanKind,
-    identity: &I,
+    slots: &mut [Option<Result<R, E>>],
     map: &M,
     combine: &C,
-) -> Result<(), E>
+) -> Option<usize>
 where
     T: Sync,
     R: Clone + Send + Sync,
     E: Send,
-    I: Fn() -> R + Sync,
     M: Fn(&T) -> Result<R, E> + Sync,
     C: Fn(R, R) -> Result<R, E> + Sync,
 {
-    if block_prefixes.len() <= 1 {
-        let _ = fill_one_scan_block(
-            slice,
-            block_prefixes[0].clone(),
-            out,
-            kind,
-            identity,
-            map,
-            combine,
-        )?;
-        return Ok(());
+    if slice.len() <= 1 {
+        let res = map(&slice[0]);
+        let failed = res.is_err();
+        slots[0] = Some(res);
+        return failed.then_some(0);
     }
-    let p = canonical_tree_split(block_prefixes.len());
-    let elem_split = p.saturating_mul(SCAN_BLOCK_SIZE).min(slice.len());
-    let (sl, sr) = slice.split_at(elem_split);
-    let (pl, pr) = block_prefixes.split_at(p);
-    let (ol, or) = out.split_at_mut(elem_split);
-    let (lr, rr) = ctx.join(
-        |c| par_fill_scan_blocks(c, sl, pl, ol, kind, identity, map, combine),
-        |c| par_fill_scan_blocks(c, sr, pr, or, kind, identity, map, combine),
+    let p = canonical_tree_split(slice.len());
+    let (sl, sr) = slice.split_at(p);
+    let (ol, or) = slots.split_at_mut(p);
+    let (left_err, right_err_opt) = ctx.join_fallible_scoped(
+        |c| sklansky_try_scan(c, sl, ol, map, combine),
+        |c| sklansky_try_scan(c, sr, or, map, combine),
+        Option::is_some,
     );
-    combine_left_most_err(lr, rr, &|(), ()| Ok(()))
+    if let Some(le) = left_err {
+        return Some(le);
+    }
+    let right_err = right_err_opt.flatten();
+    let valid_r = right_err.unwrap_or(or.len());
+    let Some(Ok(left_total)) = ol[p - 1].as_ref() else {
+        return Some(p - 1);
+    };
+    let merge_err = par_combine_right_fallible(ctx, left_total, &mut or[..valid_r], combine);
+    merge_err.or(right_err).map(|j| p + j)
 }
 
-fn fill_one_scan_block<T, R, E, I, M, C>(
-    block: &[T],
-    mut acc: Option<R>,
-    out: &mut [R],
-    kind: ScanKind,
-    identity: &I,
-    map: &M,
+fn par_combine_right_fallible<R, E, C>(
+    ctx: &WorkerCtx<'_>,
+    left_total: &R,
+    right_slots: &mut [Option<Result<R, E>>],
     combine: &C,
-) -> Result<Option<R>, E>
+) -> Option<usize>
 where
-    R: Clone,
-    I: Fn() -> R,
-    M: Fn(&T) -> Result<R, E>,
-    C: Fn(R, R) -> Result<R, E>,
+    R: Clone + Send + Sync,
+    E: Send,
+    C: Fn(R, R) -> Result<R, E> + Sync,
 {
-    for (item, dst) in block.iter().zip(out.iter_mut()) {
-        let val = map(item)?;
-        match kind {
-            ScanKind::Exclusive => {
-                *dst = acc.clone().unwrap_or_else(identity);
-                acc = Some(match acc {
-                    None => val,
-                    Some(prev) => combine(prev, val)?,
-                });
-            }
-            ScanKind::Inclusive => {
-                let next = match acc {
-                    None => val,
-                    Some(prev) => combine(prev, val)?,
-                };
-                *dst = next.clone();
-                acc = Some(next);
+    if right_slots.is_empty() {
+        return None;
+    }
+    if right_slots.len() <= COMBINE_LEAF_CHUNK {
+        for (j, slot) in right_slots.iter_mut().enumerate() {
+            if let Some(Ok(rv)) = slot.take() {
+                match combine(left_total.clone(), rv) {
+                    Ok(combined) => *slot = Some(Ok(combined)),
+                    Err(err) => {
+                        *slot = Some(Err(err));
+                        return Some(j);
+                    }
+                }
             }
         }
+        return None;
     }
-    Ok(acc)
+    let p = canonical_tree_split(right_slots.len());
+    let (rl, rr) = right_slots.split_at_mut(p);
+    let (le, re_opt) = ctx.join_fallible_scoped(
+        |c| par_combine_right_fallible(c, left_total, rl, combine),
+        |c| par_combine_right_fallible(c, left_total, rr, combine),
+        Option::is_some,
+    );
+    le.or_else(|| re_opt.flatten().map(|j| p + j))
 }

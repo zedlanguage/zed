@@ -155,8 +155,15 @@ impl<'a> WorkerCtx<'a> {
         let reclaimed = match pushed {
             Some(deque) => match deque.pop() {
                 Some(popped) => {
-                    self.pool.record_work_taken();
-                    popped.cast::<JobHeader>() == job_ptr
+                    let popped_job = popped.cast::<JobHeader>();
+                    if popped_job == job_ptr {
+                        self.pool.record_work_taken();
+                        true
+                    } else {
+                        let _ = deque.push(popped);
+                        debug_assert_eq!(popped_job, job_ptr);
+                        false
+                    }
                 }
                 None => false,
             },
@@ -266,5 +273,161 @@ impl<'a> WorkerCtx<'a> {
             }
         };
         (a, b)
+    }
+
+    /// Scoped fallible fork-join: when `left_failed(&a)` is `true`, returns
+    /// `(a, None)` without running `fb` (if inline/reclaimed) and without
+    /// unwinding any speculative panic from a stolen `fb` (strictly preserving
+    /// 1-worker left-to-right `Err`-before-`panic!` determinism).
+    pub(crate) fn join_fallible_scoped<A, B, FA, FB>(
+        &self,
+        fa: FA,
+        fb: FB,
+        left_failed: impl FnOnce(&A) -> bool,
+    ) -> (A, Option<B>)
+    where
+        FA: FnOnce(&WorkerCtx<'_>) -> A,
+        FB: FnOnce(&WorkerCtx<'_>) -> B + Send,
+        A: Send,
+        B: Send,
+    {
+        if !self.should_promote() {
+            self.pool.record_inline_join();
+            let a = fa(self);
+            if left_failed(&a) {
+                return (a, None);
+            }
+            return (a, Some(fb(self)));
+        }
+        self.join_forced_promote_fallible(fa, fb, left_failed)
+    }
+
+    /// Forced-promote fallible fork-join matching [`Self::join_fallible_scoped`].
+    pub(crate) fn join_forced_promote_fallible<A, B, FA, FB>(
+        &self,
+        fa: FA,
+        fb: FB,
+        left_failed: impl FnOnce(&A) -> bool,
+    ) -> (A, Option<B>)
+    where
+        FA: FnOnce(&WorkerCtx<'_>) -> A,
+        FB: FnOnce(&WorkerCtx<'_>) -> B + Send,
+        A: Send,
+        B: Send,
+    {
+        let slot = JobSlot::new(fb);
+        let job_ptr = slot.header_ptr();
+        let Ok(pushed) = self.publish_job(job_ptr) else {
+            let a = fa(self);
+            if left_failed(&a) {
+                return (a, None);
+            }
+            return (a, Some(slot.take_unrun()(self)));
+        };
+        self.heartbeat.inc_depth();
+        let res_a = catch_unwind(AssertUnwindSafe(|| fa(self)));
+        let reclaimed = self.finish_promoted(pushed, job_ptr);
+        let a = match res_a {
+            Ok(val) => val,
+            Err(pa) => {
+                drop(slot);
+                resume_unwind(pa);
+            }
+        };
+        if left_failed(&a) {
+            // Left branch already returned an error: drop `slot` cleanly so any
+            // speculative right-branch panic never unwinds past `a`.
+            drop(slot);
+            return (a, None);
+        }
+        let b = if reclaimed {
+            slot.take_unrun()(self)
+        } else {
+            match slot.take_result() {
+                Ok(val) => val,
+                Err(pb) => resume_unwind(pb),
+            }
+        };
+        (a, Some(b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+    use crate::heartbeat_deque::raw_work_deque;
+
+    #[test]
+    fn try_reclaim_job_preserves_mismatched_job_on_deque() {
+        let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(1, 1)).unwrap();
+        let (deque, _stealer) = raw_work_deque(4, 16).unwrap();
+        let ctx = WorkerCtx::for_worker(sched.state(), 0, &deque);
+        let slot_a = JobSlot::new(|_: &WorkerCtx<'_>| 1usize);
+        let slot_b = JobSlot::new(|_: &WorkerCtx<'_>| 2usize);
+        let ptr_a = slot_a.header_ptr();
+        let ptr_b = slot_b.header_ptr();
+        deque.push(ptr_a.cast::<u8>()).unwrap();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            ctx.try_reclaim_job(Some(&deque), ptr_b)
+        }));
+        #[cfg(debug_assertions)]
+        assert!(res.is_err());
+        #[cfg(not(debug_assertions))]
+        assert_eq!(res.unwrap(), false);
+        // Critical invariant: `ptr_a` was re-pushed onto `deque` and NOT silently dropped!
+        assert_eq!(deque.pop(), Some(ptr_a.cast::<u8>()));
+
+        // Exercise full bounded deque fallback in `join_forced_promote_fallible` (left Ok & left Err).
+        let (full_dq, _st) = raw_work_deque(4, 4).unwrap();
+        let full_ctx = WorkerCtx::for_worker(sched.state(), 0, &full_dq);
+        let dummies: Vec<_> = (0..4)
+            .map(|_| JobSlot::new(|_: &WorkerCtx<'_>| 0usize))
+            .collect();
+        for d in &dummies {
+            full_dq.push(d.header_ptr().cast::<u8>()).unwrap();
+        }
+        fn ok_two(_: &WorkerCtx<'_>) -> Result<usize, u8> {
+            Ok(2)
+        }
+        assert_eq!(
+            full_ctx.join_forced_promote_fallible(|_| Ok::<usize, u8>(1), ok_two, Result::is_err),
+            (Ok(1), Some(Ok(2)))
+        );
+        assert_eq!(
+            full_ctx.join_forced_promote_fallible(|_| Err::<usize, u8>(9), ok_two, Result::is_err),
+            (Err(9), None)
+        );
+        while full_dq.pop().is_some() {}
+
+        // Exercise left-panic and stolen-right-panic propagation in `join_forced_promote_fallible`.
+        let sched2 = HeartbeatScheduler::new(HeartbeatConfig::deterministic(2, 1)).unwrap();
+        let ext_ctx = WorkerCtx::external(sched2.state(), true);
+        let left_panic = catch_unwind(AssertUnwindSafe(|| {
+            ext_ctx.join_forced_promote_fallible(
+                |_| -> Result<usize, u8> { resume_unwind(Box::new("left boom")) },
+                ok_two,
+                Result::is_err,
+            )
+        }));
+        assert!(left_panic.is_err());
+
+        let right_started = std::sync::atomic::AtomicBool::new(false);
+        let right_panic = catch_unwind(AssertUnwindSafe(|| {
+            ext_ctx.join_forced_promote_fallible(
+                |_| -> Result<usize, u8> {
+                    while !right_started.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    Ok(1)
+                },
+                |_| -> Result<usize, u8> {
+                    right_started.store(true, Ordering::Release);
+                    resume_unwind(Box::new("stolen right boom"))
+                },
+                Result::is_err,
+            )
+        }));
+        assert!(right_panic.is_err());
     }
 }

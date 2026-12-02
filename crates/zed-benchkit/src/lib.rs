@@ -10,14 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod error;
 mod measure;
+mod pmu;
 mod throughput;
 
 pub use error::BenchError;
-pub use measure::enforce_pmu_policy;
 use measure::{
     MeasurementGuard, best_sample_fresh, best_sample_shared, require_pmu_env,
     select_coupled_metric, select_coupled_metric_3, validate_scale_size,
     validate_three_point_sizes,
+};
+pub use measure::{
+    ThreadSample, check_scaling_with_threads, enforce_pmu_policy, measure_with_threads,
 };
 pub use throughput::{ThroughputReport, ThroughputUnit};
 

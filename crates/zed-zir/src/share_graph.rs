@@ -1,5 +1,5 @@
-//! Structural region-tree, multi-level lambda nesting, binary-lifting CSR overlay,
-//! and call-graph SCC metadata shared by [`crate::share_analyze`] and [`crate::share_verify`].
+//! Structural region-tree, multi-level lambda nesting, and call-graph SCC
+//! metadata shared by [`crate::share_analyze`] and [`crate::share_verify`].
 
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 

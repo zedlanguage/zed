@@ -12,9 +12,9 @@ use zed_benchkit::{
 };
 use zed_rt::join::{
     DiffMode, IntervalKey, IntervalTree, OverlapKind, OwnedJoin3Opts, SameKeyCombine, diff,
-    interval_overlap_join, join3_owned_by_budgeted, leapfrog_join_pam,
+    interval_overlap_join, join3_owned_by_budgeted, leapfrog_intersect_seq, leapfrog_join_pam,
 };
-use zed_rt::{Join3Policy, PamTree, StdOrd};
+use zed_rt::{Join3Policy, OrderTag, PamTree, Seq, StdOrd};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -192,14 +192,143 @@ fn zed_rt_join_scaling_suite() -> Result<(), Box<dyn Error>> {
             .unwrap_or_default();
             (a, b)
         },
-        |(a, b)| {
-            let out = interval_overlap_join(a, b, OverlapKind::HalfOpen);
-            black_box(out.len())
-        },
+        |(a, b)| interval_overlap_join(a, b, OverlapKind::HalfOpen),
     )?;
     log_report(&iv_join);
     iv_join.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
     iv_join.assert_bytes(BytesExpectation::MustAllocate)?;
     assert!(!iv_join.above_preferred);
+
+    // 7. Descending-singleton leapfrog PAM arity scaling (k = 128 -> 1024, 8x):
+    // catches O(k^2) cursor insertion sort regressing to ~64x.
+    let lf_pam_arity = check_scaling(
+        "leapfrog_pam_descending_arity_128_to_1024",
+        128,
+        5,
+        |k| {
+            (0..k)
+                .rev()
+                .map(|i| PamTree::<i64, i64>::singleton(i as i64, i as i64).unwrap_or_default())
+                .collect::<Vec<_>>()
+        },
+        |trees| {
+            let refs: Vec<&PamTree<i64, i64>> = trees.iter().collect();
+            leapfrog_join_pam(&refs, |_, vs| *vs[0]).unwrap_or_default()
+        },
+    )?;
+    log_report(&lf_pam_arity);
+    lf_pam_arity.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    lf_pam_arity.assert_bytes(BytesExpectation::MustAllocate)?;
+    assert!(!lf_pam_arity.above_preferred);
+
+    // 8. Descending-singleton leapfrog Seq arity scaling (k = 128 -> 1024, 8x).
+    let lf_seq_arity = check_scaling(
+        "leapfrog_seq_descending_arity_128_to_1024",
+        128,
+        5,
+        |k| {
+            (0..k)
+                .rev()
+                .map(|i| {
+                    Seq::<i64>::from_vec_checked(vec![i as i64], OrderTag::StrictlyAscending)
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        },
+        |seqs| {
+            let refs: Vec<&Seq<i64>> = seqs.iter().collect();
+            leapfrog_intersect_seq(&refs).unwrap_or_default()
+        },
+    )?;
+    log_report(&lf_seq_arity);
+    lf_seq_arity.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    lf_seq_arity.assert_bytes(BytesExpectation::MustAllocate)?;
+    assert!(!lf_seq_arity.above_preferred);
+
+    // 8b. Shuffled pseudo-random leapfrog PAM arity scaling (k = 512 -> 4096, 8x):
+    // exercises full multi-run O(k log k) bottom-up mergesort on adversarial non-monotonic order.
+    let lf_pam_shuf = check_scaling(
+        "leapfrog_pam_shuffled_arity_512_to_4096",
+        512,
+        5,
+        |k| {
+            (0..k)
+                .map(|i| {
+                    let key = ((i as u64).wrapping_mul(2_654_435_761) >> 16) as i64;
+                    PamTree::<i64, i64>::singleton(key, i as i64).unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        },
+        |trees| {
+            let refs: Vec<&PamTree<i64, i64>> = trees.iter().collect();
+            leapfrog_join_pam(&refs, |_, vs| *vs[0]).unwrap_or_default()
+        },
+    )?;
+    log_report(&lf_pam_shuf);
+    lf_pam_shuf.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    lf_pam_shuf.assert_bytes(BytesExpectation::MustAllocate)?;
+
+    // 9. Varying interval expiry shape (mix of long-lived & short expiring right intervals)
+    // and varying output size K (n = 512 -> 4096, K = 6*n -> 48*n): O(n log n + K) direct emission.
+    let iv_expiry = check_scaling(
+        "interval_overlap_mixed_expiry_and_output_k_1x_to_8x",
+        512,
+        5,
+        |n| {
+            let a: IntervalTree<i64, i64> = PamTree::from_sorted((0..n).map(|i| {
+                let lo = (i as i64) * 10;
+                let hi = lo + if i % 8 == 0 { 45 } else { 15 };
+                (IntervalKey::new(lo, hi, i as u64), i as i64)
+            }))
+            .unwrap_or_default();
+            let b: IntervalTree<i64, i64> = PamTree::from_sorted((0..n).map(|i| {
+                let lo = (i as i64) * 10 + 2;
+                let hi = lo
+                    + match i % 4 {
+                        0 => 80, // outlives many subsequent short intervals
+                        1 => 4,  // expires immediately
+                        2 => 25, // medium lifetime
+                        _ => 12,
+                    };
+                (IntervalKey::new(lo, hi, i as u64), i as i64)
+            }))
+            .unwrap_or_default();
+            (a, b)
+        },
+        |(a, b)| {
+            let out = interval_overlap_join(a, b, OverlapKind::HalfOpen);
+            assert!((out.len() as u64) >= a.len() * 2);
+            out
+        },
+    )?;
+    log_report(&iv_expiry);
+    iv_expiry.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    iv_expiry.assert_bytes(BytesExpectation::MustAllocate)?;
+    assert!(!iv_expiry.above_preferred);
+
+    // 10. Asymmetric pruned sweep (nr = 16 fixed, nl = 2048 -> 16384): O(nr log nl + K) sublinear.
+    let iv_pruned = check_scaling(
+        "interval_overlap_pruned_nr_small_1x_to_8x",
+        2_048,
+        5,
+        |nl| {
+            let left: IntervalTree<i64, i64> = PamTree::from_sorted((0..nl).map(|i| {
+                let lo = (i as i64) * 10;
+                (IntervalKey::new(lo, lo + 6, i as u64), i as i64)
+            }))
+            .unwrap_or_default();
+            let step = ((nl / 16).max(1) as i64) * 10;
+            let right: IntervalTree<i64, i64> = PamTree::from_sorted((0..16usize).map(|i| {
+                let lo = (i as i64) * step + 2;
+                (IntervalKey::new(lo, lo + 15, i as u64), i as i64)
+            }))
+            .unwrap_or_default();
+            (left, right)
+        },
+        |(left, right)| interval_overlap_join(left, right, OverlapKind::HalfOpen),
+    )?;
+    log_report(&iv_pruned);
+    iv_pruned.assert_work(WorkExpectation::Sublinear { max_ratio: 2.5 })?;
+    assert!(!iv_pruned.above_preferred);
     Ok(())
 }

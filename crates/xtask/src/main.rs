@@ -1,54 +1,63 @@
 //! Workspace build, verification, coverage, and DAG integrity CLI (`cargo run -p xtask -- ...`).
 //!
-//! Replaces thousands of lines of brittle bash scripts with a small, typed Rust
-//! utility enforcing:
+//! Replaces brittle bash scripts with a small, typed Rust utility enforcing:
 //! - Strict acyclicity and layer discipline across Cargo workspace crates.
 //! - Zero `dylib` crate-type hacks and zero `ignore-interior-mutability` exemptions.
 //! - Strict acyclicity, valid `needs`, and transitive reduction of `docs/plan_dag.md`.
-//! - Local line/region coverage reporting using rustup's `llvm-profdata` and `llvm-cov`.
+//! - Consolidated `--all-features` per-file `>= 95.0%` unrounded R/F/L coverage enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
+mod cov;
+mod cov_json;
 mod plan_dag;
+mod plan_dag_validate;
 
+#[cfg(test)]
+mod cov_tests;
+#[cfg(test)]
+mod main_tests;
+#[cfg(test)]
+mod plan_dag_tests;
+
+use cov::{CovExecutor, SystemExecutor, run_cov};
 use plan_dag::check_plan_dag;
 
 #[derive(Debug, Parser)]
 #[command(name = "xtask", about = "Zed workspace verification and task runner")]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
-    command: Task,
+    pub(crate) command: Task,
 }
 
 #[derive(Debug, Subcommand)]
-enum Task {
+pub(crate) enum Task {
     /// Verify workspace crate DAG, lint hygiene, and `docs/plan_dag.md` integrity.
     CheckDag,
     /// Run check-dag, fmt, clippy, unit+doc tests, and rustdoc.
     Check,
     /// Run scaling benchmarks under `--profile bench-test`.
     Bench,
-    /// Compute workspace line and region coverage using rustup's `llvm-cov`.
+    /// Run consolidated `--all-features` coverage and enforce `>= 95.0%` R/F/L.
     Cov,
 }
 
-#[derive(Debug, Deserialize)]
-struct RootManifest {
-    workspace: WorkspaceSection,
+#[derive(Deserialize)]
+pub(crate) struct RootManifest {
+    pub(crate) workspace: WorkspaceSection,
 }
 
-#[derive(Debug, Deserialize)]
-struct WorkspaceSection {
-    members: Vec<String>,
+#[derive(Deserialize)]
+pub(crate) struct WorkspaceSection {
+    pub(crate) members: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CrateManifest {
     package: PackageSection,
     #[serde(default)]
@@ -57,18 +66,18 @@ struct CrateManifest {
     dependencies: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct PackageSection {
     name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct LibSection {
     #[serde(rename = "crate-type", default)]
     crate_type: Vec<String>,
 }
 
-fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
         .parent()
@@ -77,7 +86,7 @@ fn workspace_root() -> PathBuf {
         .unwrap_or(manifest_dir)
 }
 
-fn crate_layer(name: &str) -> Option<u8> {
+pub(crate) fn crate_layer(name: &str) -> Option<u8> {
     match name {
         "zed-span" | "zed-intern" | "zed-hash" | "zed-num" | "zed-diag" | "zed-ds" => Some(0),
         "zed-syntax" | "zed-kernel" | "zed-domains" | "zed-zir" => Some(1),
@@ -89,7 +98,9 @@ fn crate_layer(name: &str) -> Option<u8> {
     }
 }
 
-fn check_workspace_dag(root: &Path) -> Result<usize> {
+fn load_workspace_manifests(
+    root: &Path,
+) -> Result<(BTreeSet<String>, BTreeMap<String, CrateManifest>)> {
     let root_toml_text = std::fs::read_to_string(root.join("Cargo.toml"))
         .context("failed to read root Cargo.toml")?;
     let root_manifest: RootManifest =
@@ -97,7 +108,6 @@ fn check_workspace_dag(root: &Path) -> Result<usize> {
 
     let mut internal_crates: BTreeSet<String> = BTreeSet::new();
     let mut manifests: BTreeMap<String, CrateManifest> = BTreeMap::new();
-
     for member in &root_manifest.workspace.members {
         let path = root.join(member).join("Cargo.toml");
         let text = std::fs::read_to_string(&path)
@@ -115,9 +125,15 @@ fn check_workspace_dag(root: &Path) -> Result<usize> {
         internal_crates.insert(parsed.package.name.clone());
         manifests.insert(parsed.package.name.clone(), parsed);
     }
+    Ok((internal_crates, manifests))
+}
 
+fn build_validated_crate_edges(
+    internal_crates: &BTreeSet<String>,
+    manifests: &BTreeMap<String, CrateManifest>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (pkg, manifest) in &manifests {
+    for (pkg, manifest) in manifests {
         let pkg_layer = crate_layer(pkg)
             .with_context(|| format!("workspace crate `{pkg}` has no assigned DAG layer"))?;
         let mut deps = Vec::new();
@@ -142,7 +158,12 @@ fn check_workspace_dag(root: &Path) -> Result<usize> {
         }
         edges.insert(pkg.clone(), deps);
     }
+    Ok(edges)
+}
 
+pub(crate) fn check_workspace_dag(root: &Path) -> Result<usize> {
+    let (internal_crates, manifests) = load_workspace_manifests(root)?;
+    let edges = build_validated_crate_edges(&internal_crates, &manifests)?;
     verify_acyclic(&edges).context("workspace crate DAG contains a cycle")?;
 
     let clippy_text =
@@ -154,7 +175,6 @@ fn check_workspace_dag(root: &Path) -> Result<usize> {
     if has_exemption {
         bail!("clippy.toml must not configure `ignore-interior-mutability` exemptions");
     }
-
     Ok(manifests.len())
 }
 
@@ -191,148 +211,23 @@ pub(crate) fn verify_acyclic(edges: &BTreeMap<String, Vec<String>>) -> Result<()
     Ok(())
 }
 
-fn find_llvm_tools() -> Result<(PathBuf, PathBuf)> {
-    let sysroot_out = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .context("failed to query rustc sysroot")?;
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib");
-    let entries = std::fs::read_dir(&lib_dir)
-        .with_context(|| format!("failed to scan {}", lib_dir.display()))?;
-    for entry in entries.flatten() {
-        let bin_dir = entry.path().join("bin");
-        let profdata = bin_dir.join("llvm-profdata");
-        let cov = bin_dir.join("llvm-cov");
-        if profdata.is_file() && cov.is_file() {
-            return Ok((profdata, cov));
-        }
-    }
-    bail!(
-        "rustup `llvm-tools` component not found under {}; run `rustup component add llvm-tools`",
-        lib_dir.display()
-    );
+pub(crate) fn run_cmd_with(
+    exec: &dyn CovExecutor,
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<()> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    exec.run_status(root, Path::new(program), &owned, envs)
 }
 
-fn run_cmd(root: &Path, program: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {
-    let mut cmd = Command::new(program);
-    cmd.current_dir(root).args(args);
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
-    let status = cmd
-        .status()
-        .with_context(|| format!("failed to spawn `{program}`"))?;
-    if !status.success() {
-        bail!(
-            "command `{program} {}` exited with {status}",
-            args.join(" ")
-        );
-    }
-    Ok(())
-}
-
-fn run_cov(root: &Path) -> Result<()> {
-    let (llvm_profdata, llvm_cov) = find_llvm_tools()?;
-    let cov_dir = root.join("build/cov");
-    let prof_dir = cov_dir.join("raw");
-    let target_dir = cov_dir.join("target");
-    if prof_dir.exists() {
-        let _ = std::fs::remove_dir_all(&prof_dir);
-    }
-    std::fs::create_dir_all(&prof_dir)?;
-
-    let prof_pattern = prof_dir.join("zed-%p-%m.profraw");
-    let prof_pattern_s = prof_pattern.to_string_lossy().into_owned();
-    let target_s = target_dir.to_string_lossy().into_owned();
-    let rustflags = "-C instrument-coverage -C link-arg=-fuse-ld=lld";
-
-    let list_out = Command::new("cargo")
-        .current_dir(root)
-        .args([
-            "test",
-            "--workspace",
-            "--all-targets",
-            "--no-run",
-            "--message-format=json",
-        ])
-        .env("CARGO_TARGET_DIR", &target_s)
-        .env("RUSTFLAGS", rustflags)
-        .output()
-        .context("failed to build instrumented coverage test binaries")?;
-    if !list_out.status.success() {
-        bail!("coverage test build failed");
-    }
-
-    let mut binaries: Vec<PathBuf> = Vec::new();
-    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
-        if let Some(exe) = extract_json_executable(line) {
-            binaries.push(PathBuf::from(exe));
-        }
-    }
-    if binaries.is_empty() {
-        bail!("no test binaries discovered for coverage run");
-    }
-
-    run_cmd(
-        root,
-        "cargo",
-        &["test", "--workspace", "--all-targets"],
-        &[
-            ("CARGO_TARGET_DIR", &target_s),
-            ("RUSTFLAGS", rustflags),
-            ("LLVM_PROFILE_FILE", &prof_pattern_s),
-        ],
-    )?;
-
-    let mut raw_files: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(&prof_dir)?.flatten() {
-        let p = entry.path();
-        if p.extension().is_some_and(|e| e == "profraw") {
-            raw_files.push(p);
-        }
-    }
-    let merged = cov_dir.join("workspace.profdata");
-    let mut merge_cmd = Command::new(&llvm_profdata);
-    merge_cmd.args(["merge", "-sparse"]);
-    for raw in &raw_files {
-        merge_cmd.arg(raw);
-    }
-    merge_cmd.arg("-o").arg(&merged);
-    if !merge_cmd.status()?.success() {
-        bail!("llvm-profdata merge failed");
-    }
-
-    let mut report_cmd = Command::new(&llvm_cov);
-    report_cmd
-        .args([
-            "report",
-            "--ignore-filename-regex=(/.cargo/registry|/rustc/|/build/)",
-            "--instr-profile",
-        ])
-        .arg(&merged);
-    for (idx, bin) in binaries.iter().enumerate() {
-        if idx > 0 {
-            report_cmd.arg("--object");
-        }
-        report_cmd.arg(bin);
-    }
-    if !report_cmd.status()?.success() {
-        bail!("llvm-cov report failed");
-    }
-    Ok(())
-}
-
-fn extract_json_executable(line: &str) -> Option<&str> {
-    let key = "\"executable\":\"";
-    let start = line.find(key)? + key.len();
-    let rest = line.get(start..)?;
-    let end = rest.find('"')?;
-    let val = rest.get(..end)?;
-    if val.is_empty() { None } else { Some(val) }
-}
-
-fn run_task(root: &Path, task: Task) -> Result<()> {
+pub(crate) fn run_task_with(
+    root: &Path,
+    task: Task,
+    exec: &dyn CovExecutor,
+    cov_fn: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     match task {
         Task::CheckDag => {
             let crates = check_workspace_dag(root)?;
@@ -353,8 +248,9 @@ fn run_task(root: &Path, task: Task) -> Result<()> {
         Task::Check => {
             check_workspace_dag(root)?;
             check_plan_dag(root)?;
-            run_cmd(root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
-            run_cmd(
+            run_cmd_with(exec, root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
+            run_cmd_with(
+                exec,
                 root,
                 "cargo",
                 &[
@@ -368,257 +264,48 @@ fn run_task(root: &Path, task: Task) -> Result<()> {
                 ],
                 &[],
             )?;
-            run_cmd(
+            run_cmd_with(
+                exec,
                 root,
                 "cargo",
-                &["test", "--workspace", "--all-targets"],
+                &["test", "--workspace", "--all-targets", "--all-features"],
                 &[],
             )?;
-            run_cmd(root, "cargo", &["test", "--workspace", "--doc"], &[])?;
-            run_cmd(
+            run_cmd_with(
+                exec,
                 root,
                 "cargo",
-                &["doc", "--workspace", "--no-deps"],
+                &["test", "--workspace", "--doc", "--all-features"],
+                &[],
+            )?;
+            run_cmd_with(
+                exec,
+                root,
+                "cargo",
+                &["doc", "--workspace", "--no-deps", "--all-features"],
                 &[("RUSTDOCFLAGS", "-D warnings")],
             )?;
             println!("xtask check OK");
         }
         Task::Bench => {
-            run_cmd(
+            run_cmd_with(
+                exec,
                 root,
                 "cargo",
                 &["test", "--workspace", "--profile", "bench-test"],
                 &[],
             )?;
         }
-        Task::Cov => {
-            run_cov(root)?;
-        }
+        Task::Cov => cov_fn(root)?,
     }
     Ok(())
+}
+
+pub(crate) fn run_task(root: &Path, task: Task) -> Result<()> {
+    run_task_with(root, task, &SystemExecutor, &mut run_cov)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     run_task(&workspace_root(), cli.command)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::plan_dag::{
-        PlanRow, PlanStatus, parse_plan_dag, parse_plan_status, summarize_plan_rows,
-        validate_plan_rows,
-    };
-
-    #[test]
-    fn validates_workspace_plan_layers_and_tools() {
-        let root = workspace_root();
-        assert_eq!(crate_layer("zed-span"), Some(0));
-        assert_eq!(crate_layer("zed-ds"), Some(0));
-        assert_eq!(crate_layer("zed-kernel"), Some(1));
-        assert_eq!(crate_layer("zed-zir"), Some(1));
-        assert_eq!(crate_layer("zed-types"), Some(2));
-        assert_eq!(crate_layer("zed-opt"), Some(3));
-        assert_eq!(crate_layer("zed-rt"), Some(4));
-        assert_eq!(crate_layer("xtask"), Some(5));
-        assert_eq!(crate_layer("unknown"), None);
-
-        assert_eq!(check_workspace_dag(&root).unwrap(), 22);
-        let plan = check_plan_dag(&root).unwrap();
-        assert!(plan.total >= 50);
-        assert!(plan.done >= 2);
-        assert!(plan.sub_parents >= 25);
-        assert!(plan.sub_total >= 120);
-        assert!(run_task(&root, Task::CheckDag).is_ok());
-        assert!(find_llvm_tools().is_ok());
-        assert!(run_cmd(&root, "true", &[], &[]).is_ok());
-        assert!(run_cmd(&root, "false", &[], &[]).is_err());
-    }
-
-    #[test]
-    fn parses_plan_dag_and_catches_all_malformed_cases() {
-        let md = "# Plan\n## Items by level\n| Level | Id | Title | Size | Hard | Needs | Files |\n|---|---|---|---|---|---|---|\n| 0 | A | Done: root | S | no | none | `a` |\n| 1 | B | child | S | no | A | `b` |\n## Trailing\n| 2 | Ignored | x | S | no | B | `c` |\n";
-        let rows = parse_plan_dag(md).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(validate_plan_rows(&rows).is_ok());
-        assert!(parse_plan_dag("# No section").is_err());
-
-        let dup = vec![rows[0].clone(), rows[0].clone()];
-        assert!(validate_plan_rows(&dup).is_err());
-
-        let unknown_need = vec![PlanRow {
-            level: 1,
-            id: "X".to_owned(),
-            title: "x".to_owned(),
-            needs: vec!["NOPE".to_owned()],
-        }];
-        assert!(validate_plan_rows(&unknown_need).is_err());
-
-        let bad_level = vec![
-            rows[0].clone(),
-            PlanRow {
-                level: 5,
-                id: "B".to_owned(),
-                title: "b".to_owned(),
-                needs: vec!["A".to_owned()],
-            },
-        ];
-        assert!(validate_plan_rows(&bad_level).is_err());
-
-        let redundant = vec![
-            rows[0].clone(),
-            rows[1].clone(),
-            PlanRow {
-                level: 2,
-                id: "C".to_owned(),
-                title: "c".to_owned(),
-                needs: vec!["A".to_owned(), "B".to_owned()],
-            },
-        ];
-        assert!(validate_plan_rows(&redundant).is_err());
-
-        let cyclic = BTreeMap::from([
-            ("A".to_owned(), vec!["B".to_owned()]),
-            ("B".to_owned(), vec!["A".to_owned()]),
-        ]);
-        assert!(verify_acyclic(&cyclic).is_err());
-
-        assert_eq!(
-            extract_json_executable(r#"{"reason":"compiler-artifact","executable":"/tmp/t"}"#),
-            Some("/tmp/t")
-        );
-        assert_eq!(extract_json_executable(r#"{"executable":""}"#), None);
-        assert_eq!(extract_json_executable(r#"{"other":"x"}"#), None);
-
-        assert_eq!(parse_plan_status("Done: ok"), PlanStatus::Done);
-        assert_eq!(
-            parse_plan_status("Verifying [verifier]: ok"),
-            PlanStatus::Verifying
-        );
-        assert_eq!(
-            parse_plan_status("Active [w-kernel]: ok"),
-            PlanStatus::Active
-        );
-        assert_eq!(
-            parse_plan_status("Blocked [design]: ok"),
-            PlanStatus::Blocked
-        );
-        assert_eq!(parse_plan_status("Deferred: ok"), PlanStatus::Waiting);
-        assert_eq!(parse_plan_status("Scheduled item"), PlanStatus::Scheduled);
-
-        let status_rows = vec![
-            PlanRow {
-                level: 0,
-                id: "R0-01".to_owned(),
-                title: "Done: root".to_owned(),
-                needs: vec![],
-            },
-            PlanRow {
-                level: 1,
-                id: "R0-02".to_owned(),
-                title: "Verifying [verifier]: span".to_owned(),
-                needs: vec!["R0-01".to_owned()],
-            },
-            PlanRow {
-                level: 1,
-                id: "R0-03".to_owned(),
-                title: "Active [w-kernel]: kernel".to_owned(),
-                needs: vec!["R0-01".to_owned()],
-            },
-            PlanRow {
-                level: 1,
-                id: "R0-04".to_owned(),
-                title: "Ready item".to_owned(),
-                needs: vec!["R0-01".to_owned()],
-            },
-            PlanRow {
-                level: 1,
-                id: "R0-05".to_owned(),
-                title: "Blocked [q]: held".to_owned(),
-                needs: vec!["R0-01".to_owned()],
-            },
-            PlanRow {
-                level: 2,
-                id: "R1-01".to_owned(),
-                title: "Waiting on R0-02".to_owned(),
-                needs: vec!["R0-02".to_owned()],
-            },
-        ];
-        assert!(validate_plan_rows(&status_rows).is_ok());
-        let summary = summarize_plan_rows(&status_rows, &[]);
-        assert_eq!(summary.total, 6);
-        assert_eq!(summary.done, 1);
-        assert_eq!(summary.verifying, 1);
-        assert_eq!(summary.active, 1);
-        assert_eq!(summary.ready, 1);
-        assert_eq!(summary.blocked, 1);
-
-        let bad_done = vec![
-            PlanRow {
-                level: 0,
-                id: "R0-01".to_owned(),
-                title: "Active [w]: unfinished".to_owned(),
-                needs: vec![],
-            },
-            PlanRow {
-                level: 1,
-                id: "R0-02".to_owned(),
-                title: "Done: impossible".to_owned(),
-                needs: vec!["R0-01".to_owned()],
-            },
-        ];
-        assert!(validate_plan_rows(&bad_done).is_err());
-    }
-
-    #[test]
-    fn check_workspace_dag_catches_dylib_layer_isolation_and_clippy_violations() {
-        let base = std::env::temp_dir().join("xtask_dag_neg_tests");
-        let _ = std::fs::remove_dir_all(&base);
-        let write = |rel: &str, body: &str| {
-            let path = base.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-
-        // 1. Forbidden dylib
-        write("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n");
-        write("clippy.toml", "allow-unwrap-in-tests = true\n");
-        write(
-            "a/Cargo.toml",
-            "[package]\nname = \"zed-span\"\n[lib]\ncrate-type = [\"rlib\", \"dylib\"]\n",
-        );
-        assert!(check_workspace_dag(&base).is_err());
-
-        // 2. Layer violation (layer 0 -> layer 1)
-        write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
-        write(
-            "a/Cargo.toml",
-            "[package]\nname = \"zed-span\"\n[dependencies]\nzed-kernel = { path = \"../b\" }\n",
-        );
-        write("b/Cargo.toml", "[package]\nname = \"zed-kernel\"\n");
-        assert!(check_workspace_dag(&base).is_err());
-
-        // 3. zed-rt isolation violation
-        write(
-            "a/Cargo.toml",
-            "[package]\nname = \"zed-rt\"\n[dependencies]\nzed-kernel = { path = \"../b\" }\n",
-        );
-        assert!(check_workspace_dag(&base).is_err());
-
-        // 4. zed-verify isolation violation
-        write(
-            "a/Cargo.toml",
-            "[package]\nname = \"zed-verify\"\n[dependencies]\nzed-opt = { path = \"../b\" }\n",
-        );
-        write("b/Cargo.toml", "[package]\nname = \"zed-opt\"\n");
-        assert!(check_workspace_dag(&base).is_err());
-
-        // 5. Forbidden clippy ignore-interior-mutability exemption
-        write("Cargo.toml", "[workspace]\nmembers = [\"b\"]\n");
-        write("clippy.toml", "ignore-interior-mutability = [\"Foo\"]\n");
-        assert!(check_workspace_dag(&base).is_err());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

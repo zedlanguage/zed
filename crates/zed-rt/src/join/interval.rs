@@ -5,10 +5,13 @@
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 
+mod sweep;
+
 use crate::pam::PamTree;
 use crate::pam_monoid::AugMonoid;
 use crate::pam_node::{OptNode, node_ref, node_summary_ref};
 use crate::pam_types::{PamBudget, PamError};
+use sweep::sweep_overlap_join;
 
 /// Closed or half-open interval boundary convention for overlap tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,11 +146,13 @@ pub fn query_overlaps<'a, K: Ord + Clone, V>(
     }
 }
 
-/// Overlap join between two [`IntervalTree`]s.
+/// Overlap join between two [`IntervalTree`]s emitting all matches directly in
+/// canonical `(left_key, right_key)` order with zero output comparison sorting.
 ///
-/// Automatically dispatches to `O(m log n + k)` [`MaxEnd`]-pruned probing when
-/// one side is significantly smaller (`min * 16 < max`), and to an `O(n + m + k)`
-/// iterative plane-sweep when sizes are comparable.
+/// Dispatches to `O(nl log nr + K)` [`MaxEnd`]-pruned left probing when
+/// `nl * 16 < nr`, pruned in-order sweep `O(nr log nl + nr log nr + K)` when
+/// `nr * 16 < nl`, and linear-emission `O(nl + nr log nr + K)` heap-expired
+/// plane-sweep when sizes are comparable.
 pub fn interval_overlap_join<K, V1, V2>(
     left: &IntervalTree<K, V1>,
     right: &IntervalTree<K, V2>,
@@ -162,13 +167,32 @@ where
     if nl == 0 || nr == 0 {
         return Vec::new();
     }
+    // OUTPUT-EQUIVALENCE PROOF (`RUST_STANDARDS.md §4` internal crossover):
+    // Both `left` and `right` are strictly ordered by `IntervalKey = (lo, hi, id)`.
+    // Define the specification output `S(left, right, kind)` as the sequence of
+    // `OverlapMatch(lk, lv, rk, rv)` over all `(lk, lv) ∈ left`, `(rk, rv) ∈ right`
+    // with `intervals_overlap(lk.lo, lk.hi, rk.lo, rk.hi, kind)`, ordered
+    // lexicographically by `(lk, rk)`.
+    // 1. `probe_left_into_right` (`nl * 16 < nr`): iterates `(lk, lv) ∈ left` in
+    //    ascending `lk` order; for each `lk`, `query_overlaps` visits `right` in
+    //    ascending `rk` order, pruning only subtrees with `MaxEnd < lk.lo` (or
+    //    `<= lk.lo` for HalfOpen) or `lo > lk.hi` (or `>= lk.hi`), none of which
+    //    can satisfy `intervals_overlap`. Thus it emits exact `S(left, right, kind)`.
+    // 2. `sweep_overlap_join(..., prune_left)` (`nl * 16 >= nr`):
+    //    - When `prune_left == false`: visits every `(lk, lv) ∈ left` in ascending
+    //      `lk` order; `ActiveRightSweep` maintains the exact subset of `right`
+    //      with `rk.lo <= lk.hi` (or `<` for HalfOpen) and `rk.hi >= lk.lo` (or `>`),
+    //      linked in exact ascending `rk` order (preserving original `right` indices).
+    //    - When `prune_left == true`: skips only left subtrees whose `MaxEnd` falls
+    //      before `min(right.lo)` or whose `lo` exceeds `max(right.hi)` (equivalently
+    //      disjoint from every `rk ∈ right`), visiting all remaining `(lk, lv)` in
+    //      ascending `lk` order with the same `ActiveRightSweep` invariant.
+    // Hence all three branches produce bit-for-bit identical `Vec<OverlapMatch>`
+    // for every input `(left, right, kind)` regardless of `nl, nr`.
     if nl.saturating_mul(16) < nr {
         return probe_left_into_right(left, right, kind);
     }
-    if nr.saturating_mul(16) < nl {
-        return probe_right_into_left(left, right, kind);
-    }
-    sweep_overlap_join(left, right, kind)
+    sweep_overlap_join(left, right, kind, nr.saturating_mul(16) < nl)
 }
 
 fn probe_left_into_right<K, V1, V2>(
@@ -191,101 +215,6 @@ where
         }
     }
     out
-}
-
-fn probe_right_into_left<K, V1, V2>(
-    left: &IntervalTree<K, V1>,
-    right: &IntervalTree<K, V2>,
-    kind: OverlapKind,
-) -> Vec<OverlapMatch<K, V1, V2>>
-where
-    K: Ord + Clone,
-    V1: Clone,
-    V2: Clone,
-{
-    let mut out = Vec::new();
-    let mut hits = Vec::new();
-    for (rk, rv) in right.iter() {
-        hits.clear();
-        query_overlaps(left, &rk.lo, &rk.hi, kind, &mut hits);
-        for &(lk, lv) in &hits {
-            out.push(make_overlap_match(lk, lv, rk, rv));
-        }
-    }
-    out.sort_by(|a, b| {
-        a.left_key
-            .cmp(&b.left_key)
-            .then_with(|| a.right_key.cmp(&b.right_key))
-    });
-    out
-}
-
-/// Iterative two-stream plane-sweep overlap join in `O(n + m + k)` for bounded
-/// active overlap sets (deterministic `(left_key, right_key)` order).
-fn sweep_overlap_join<K, V1, V2>(
-    left: &IntervalTree<K, V1>,
-    right: &IntervalTree<K, V2>,
-    kind: OverlapKind,
-) -> Vec<OverlapMatch<K, V1, V2>>
-where
-    K: Ord + Clone,
-    V1: Clone,
-    V2: Clone,
-{
-    let mut il = left.iter();
-    let mut ir = right.iter();
-    let mut next_l = il.next();
-    let mut next_r = ir.next();
-    let mut active_l: Vec<(&IntervalKey<K>, &V1)> = Vec::new();
-    let mut active_r: Vec<(&IntervalKey<K>, &V2)> = Vec::new();
-    let mut out = Vec::new();
-
-    loop {
-        if let Some((lk, lv)) = next_l
-            && next_r.is_none_or(|(rk, _)| lk.lo <= rk.lo)
-        {
-            next_l = il.next();
-            if is_nonempty_interval(&lk.lo, &lk.hi, kind) {
-                prune_expired(&mut active_r, &lk.lo, kind);
-                for &(rk, rv) in &active_r {
-                    if intervals_overlap(&lk.lo, &lk.hi, &rk.lo, &rk.hi, kind) {
-                        out.push(make_overlap_match(lk, lv, rk, rv));
-                    }
-                }
-                active_l.push((lk, lv));
-            }
-        } else if let Some((rk, rv)) = next_r {
-            next_r = ir.next();
-            if is_nonempty_interval(&rk.lo, &rk.hi, kind) {
-                prune_expired(&mut active_l, &rk.lo, kind);
-                for &(lk, lv) in &active_l {
-                    if intervals_overlap(&lk.lo, &lk.hi, &rk.lo, &rk.hi, kind) {
-                        out.push(make_overlap_match(lk, lv, rk, rv));
-                    }
-                }
-                active_r.push((rk, rv));
-            }
-        } else {
-            break;
-        }
-    }
-    out.sort_by(|a, b| {
-        a.left_key
-            .cmp(&b.left_key)
-            .then_with(|| a.right_key.cmp(&b.right_key))
-    });
-    out
-}
-
-fn prune_expired<K: Ord, V>(
-    active: &mut Vec<(&IntervalKey<K>, &V)>,
-    cur_lo: &K,
-    kind: OverlapKind,
-) {
-    active.retain(|(k, _)| match kind {
-        OverlapKind::Closed => k.hi >= *cur_lo,
-        OverlapKind::HalfOpen => k.hi > *cur_lo,
-    });
 }
 
 fn make_overlap_match<K: Ord + Clone, V1: Clone, V2: Clone>(

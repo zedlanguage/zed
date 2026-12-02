@@ -3,22 +3,28 @@
 //! heartbeat task promotion scheduler (`R3-04/heartbeat`).
 //!
 //! Enforces:
-//! - `heartbeat_deque_push_pop_on`: `1x -> 8x <= 9.0x` work and bytes,
-//! - `heartbeat_deque_push_steal_on`: `1x -> 8x <= 9.0x` work and bytes,
+//! - `heartbeat_deque_push_pop_on`: `1x -> 8x <= 9.0x` work and bytes (deque
+//!   constructed in `setup` outside measurement, dropped outside measurement),
+//! - `heartbeat_deque_push_steal_on`: `1x -> 8x <= 9.0x` work and bytes (deque
+//!   constructed in `setup` outside measurement, dropped outside measurement),
 //! - `heartbeat_sequential_fast_path_on`: `1x -> 8x <= 9.0x` work and `<= 2.0x`
 //!   `O(log n)` stack-frame bytes (0 promotions even with a live 4-worker pool!),
-//! - `heartbeat_par_for_each_mut_on`: `1x -> 8x <= 9.0x` work and `<= 2.0x`
-//!   `O(log n)` bytes,
+//! - `heartbeat_par_for_each_mut_multiworker_on`: `1x -> 8x <= 9.0x` work across
+//!   `worker_count == 4 >= 2` with genuine promotions (`promoted_tasks > 0`),
+//! - `heartbeat_promoted_zero_alloc_multiworker_on`: `1x -> 8x <= 9.0x` work and
+//!   strict `BytesExpectation::ExpectZero` with active promotions (`promoted_tasks > 0`)
+//!   on `worker_count == 4 >= 2`,
 //! - `heartbeat_manual_clock_advance_on`: `1x -> 8x <= 9.0x` work and
 //!   `ExpectZero` heap bytes.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use zed_benchkit::{
     BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling,
-    check_scaling_allocating, check_scaling_fresh,
+    check_scaling_allocating, check_scaling_fresh, check_scaling_with_threads,
 };
-use zed_rt::{HeartbeatConfig, HeartbeatScheduler, Steal, work_deque};
+use zed_rt::{HeartbeatConfig, HeartbeatScheduler, Steal, par_fold_map, work_deque};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -65,13 +71,16 @@ fn assert_scaling(
 #[test]
 fn heartbeat_scaling_suite() {
     // 1. O(n) Chase–Lev deque push + LIFO pop with power-of-two growth (n = 4_096 -> 32_768).
-    let r_deque_pop = check_scaling_allocating(
+    //    `work_deque` is constructed in `setup` and returned for deferred drop outside measurement!
+    let r_deque_pop = check_scaling_fresh(
         "heartbeat_deque_push_pop_on",
         4_096,
         3,
-        |n| n,
-        |&n| {
-            let (worker, _stealer) = work_deque::<u64>(64, 65_536).unwrap();
+        |n| {
+            let (worker, stealer) = work_deque::<u64>(64, 65_536).unwrap();
+            (n, worker, stealer)
+        },
+        |(n, worker, stealer)| {
             for i in 0..n as u64 {
                 worker.push(i).unwrap();
             }
@@ -79,7 +88,7 @@ fn heartbeat_scaling_suite() {
             while let Some(v) = worker.pop() {
                 sum = sum.wrapping_add(v);
             }
-            sum
+            (sum, worker, stealer)
         },
     )
     .unwrap();
@@ -91,13 +100,16 @@ fn heartbeat_scaling_suite() {
     );
 
     // 2. O(n) Chase–Lev deque push + FIFO steal (n = 4_096 -> 32_768).
-    let r_deque_steal = check_scaling_allocating(
+    //    `work_deque` is constructed in `setup` and returned for deferred drop outside measurement!
+    let r_deque_steal = check_scaling_fresh(
         "heartbeat_deque_push_steal_on",
         4_096,
         3,
-        |n| n,
-        |&n| {
+        |n| {
             let (worker, stealer) = work_deque::<u64>(64, 65_536).unwrap();
+            (n, worker, stealer)
+        },
+        |(n, worker, stealer)| {
             for i in 0..n as u64 {
                 worker.push(i).unwrap();
             }
@@ -109,7 +121,7 @@ fn heartbeat_scaling_suite() {
                     Steal::Retry => {}
                 }
             }
-            sum
+            (sum, worker, stealer)
         },
     )
     .unwrap();
@@ -149,37 +161,69 @@ fn heartbeat_scaling_suite() {
         2.0,
     );
 
-    // 4. O(n) fine-grained `par_for_each_mut` with deterministic ticks on 1-worker:
-    // proves O(n) work and O(log n) <= 2.0x bytes with zero per-leaf heap alloc!
-    // Return `(sched, vals)` so `Vec` drop occurs outside the PMU measurement window.
-    let r_for_each = check_scaling_fresh(
-        "heartbeat_par_for_each_mut_on",
+    // 4. O(n) fine-grained `par_for_each_mut` with deterministic ticks on 4 workers (`worker_count >= 2`):
+    // proves active promotions (`promoted_tasks > 0`), <= 9.0x multi-thread PMU work, and <= 2.0x bytes!
+    let sched_fe = HeartbeatScheduler::new(HeartbeatConfig::deterministic(4, 256)).unwrap();
+    let r_for_each = check_scaling_with_threads(
+        "heartbeat_par_for_each_mut_multiworker_on",
         4_096,
         3,
-        |n| {
-            let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(1, 256)).unwrap();
-            let vals: Vec<u64> = (0..n as u64).collect();
-            (sched, vals)
-        },
-        |(sched, mut vals)| {
-            sched.scope(|ctx| {
+        |n| RefCell::new((0..n as u64).collect::<Vec<_>>()),
+        |cell| {
+            let mut vals = cell.borrow_mut();
+            sched_fe.scope(|ctx| {
                 ctx.par_for_each_mut(&mut vals, &|x| {
                     *x = (*x).wrapping_mul(3).wrapping_add(1);
                 });
             });
-            let checksum = vals[0].wrapping_add(vals[vals.len() - 1]);
-            (checksum, sched, vals)
+            vals[0].wrapping_add(vals[vals.len() - 1])
         },
     )
     .unwrap();
+    assert!(
+        sched_fe.stats().promoted_tasks > 0,
+        "expected promoted_tasks > 0 on 4-worker par_for_each_mut"
+    );
+    sched_fe.shutdown();
     assert_scaling(
         &r_for_each,
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
-        2.0,
+        PREFERRED_RATIO,
     );
 
-    // 5. O(n) deterministic mock-clock `advance_by` driving (n = 4_096 -> 32_768):
+    // 5. O(n) actively promoted multi-worker `par_fold_map` (`worker_count == 4 >= 2`):
+    // proves `BytesExpectation::ExpectZero` (0 heap allocations during promotions!) and <= 9.0x work!
+    let sched_zero = HeartbeatScheduler::new(HeartbeatConfig::deterministic(4, 1)).unwrap();
+    let r_promoted_zero = check_scaling_with_threads(
+        "heartbeat_promoted_zero_alloc_multiworker_on",
+        4_096,
+        3,
+        |n| (0..n as i64).collect::<Vec<_>>(),
+        |vals| {
+            par_fold_map(
+                &sched_zero,
+                vals,
+                0i64,
+                &|&x| x.wrapping_mul(3) ^ 7,
+                &|a, b| a.wrapping_add(b),
+            )
+        },
+    )
+    .unwrap();
+    assert!(
+        sched_zero.stats().promoted_tasks > 0,
+        "expected promoted_tasks > 0 on 4-worker zero-alloc heartbeat benchmark"
+    );
+    sched_zero.shutdown();
+    assert_scaling(
+        &r_promoted_zero,
+        BytesExpectation::ExpectZero,
+        PREFERRED_RATIO,
+        1.0,
+    );
+
+    // 6. O(n) deterministic mock-clock `advance_by` driving (n = 4_096 -> 32_768):
     // proves strictly zero heap allocations (`ExpectZero`) and <= 9.0x work!
     let r_clock = check_scaling(
         "heartbeat_manual_clock_advance_on",

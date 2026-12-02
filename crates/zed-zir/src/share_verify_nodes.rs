@@ -33,7 +33,7 @@ impl VerifyCtx<'_> {
             }
             NodeKind::Lambda {
                 body, param_count, ..
-            } => self.verify_lambda(nid, body, param_count as usize, inputs, outputs),
+            } => self.verify_lambda(nid, rid, body, param_count as usize, inputs, outputs),
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
             } => self.verify_direct_apply(nid, fid, inputs, outputs),
@@ -92,12 +92,29 @@ impl VerifyCtx<'_> {
     fn verify_lambda(
         &self,
         nid: NodeId,
+        rid: RegionId,
         body: RegionId,
         param_count: usize,
         inputs: &[ValueId],
         outputs: &[ValueId],
     ) -> Result<(), ShareError> {
         if let (Some(&lam_val), Some(breg)) = (outputs.first(), self.module.regions.get(body)) {
+            if let Some(parent_idx) = self.meta.region_lambda.get(rid.index()).copied().flatten()
+                && let Some(parent_val) = self
+                    .meta
+                    .lambdas
+                    .get(parent_idx as usize)
+                    .and_then(|p| p.val)
+                && self.mode(parent_val).is_shared()
+                && self.mode(lam_val).is_local()
+            {
+                return Err(ShareError::ClosureShareMismatch {
+                    node: nid,
+                    lhs: parent_val,
+                    rhs: lam_val,
+                    reason: "shared enclosing lambda contains Local nested lambda",
+                });
+            }
             if self.roots.parallel_regions.contains(&body) {
                 self.require_shared(body, Some(nid), lam_val, "lambda with parallel body")?;
             }

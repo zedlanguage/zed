@@ -497,3 +497,108 @@ fn pam_reentrant_singleton_panic_safety_range_keys_and_checked_ctors() -> TestRe
         Ok(())
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "test exercises unsafe raw-Word RtHeap pam_seq APIs"
+)]
+fn pam_seq_concat_64x_doubling_overflow_returns_typed_error_with_zero_leaks() -> TestRes {
+    // SAFETY: All Words passed to `RtHeap` are live objects allocated on `heap`
+    // and released exactly once before `heap` drops.
+    unsafe {
+        let mut heap = RtHeap::new();
+        let elem = heap.alloc_rope_str("dag-elem")?;
+        let mut seq = heap.alloc_pam_seq(&[elem])?;
+        heap.dec_rc(elem)?;
+
+        let mut overflowed_step = None;
+        for step in 1..=64usize {
+            match heap.pam_seq_concat(seq, seq) {
+                Ok(doubled) => {
+                    heap.dec_rc(seq)?;
+                    seq = doubled;
+                }
+                Err(RtError::OutOfMemory { .. }) => {
+                    overflowed_step = Some(step);
+                    break;
+                }
+                Err(other) => {
+                    heap.dec_rc(seq)?;
+                    return Err(Box::new(other));
+                }
+            }
+        }
+        assert_eq!(
+            overflowed_step,
+            Some(64),
+            "expected typed OutOfMemory overflow on 64th doubling of singleton PamSeq"
+        );
+        assert_eq!(heap.pam_seq_len(seq)?, 1u64 << 63);
+        heap.dec_rc(seq)?;
+        assert_eq!(heap.live_objects(), 0);
+
+        // Also cover empty/full/OOB/non-int/non-PamSeq/partial-sum-overflow and tight-budget OOM paths cleanly.
+        let empty = heap.alloc_pam_seq(&[])?;
+        assert_eq!(heap.pam_seq_len(empty)?, 0);
+        assert_eq!(heap.pam_seq_range_sum_i64(empty, 0, 0)?, Some(0));
+        assert!(heap.pam_seq_to_vec(empty)?.is_empty());
+        let not_seq = Word::int(7);
+        assert!(heap.pam_seq_len(not_seq).is_err());
+        assert!(heap.pam_seq_get(not_seq, 0).is_err());
+        assert!(heap.pam_seq_slice(not_seq, 0, 1).is_err());
+        assert!(heap.pam_seq_range_sum_i64(not_seq, 0, 1).is_err());
+        assert!(heap.pam_seq_to_vec(not_seq).is_err());
+        assert!(heap.pam_seq_concat(not_seq, empty).is_err());
+        assert!(heap.pam_seq_concat(empty, not_seq).is_err());
+        let empty_sl = heap.pam_seq_slice(empty, 0, 0)?;
+        heap.dec_rc(empty_sl)?;
+        heap.dec_rc(empty)?;
+
+        let ovf = heap.alloc_pam_seq(&[
+            Word::int(i64::MAX),
+            Word::int(i64::MAX),
+            Word::int(1),
+            Word::int(2),
+        ])?;
+        assert_eq!(heap.pam_seq_range_sum_i64(ovf, 0, 4)?, None);
+        assert_eq!(heap.pam_seq_range_sum_i64(ovf, 0, 3)?, None);
+        assert_eq!(heap.pam_seq_range_sum_i64(ovf, 0, 2)?, None);
+        assert!(matches!(
+            heap.pam_seq_get(ovf, 9),
+            Err(RtError::OutOfBounds { index: 9, len: 4 })
+        ));
+        let full_sl = heap.pam_seq_slice(ovf, 0, 4)?;
+        heap.dec_rc(full_sl)?;
+        heap.dec_rc(ovf)?;
+
+        let mixed = heap.alloc_pam_seq(&[Word::int(1), Word::bool(true), Word::int(2)])?;
+        assert_eq!(heap.pam_seq_range_sum_i64(mixed, 0, 3)?, None);
+        assert_eq!(heap.pam_seq_range_sum_i64(mixed, 0, 2)?, None);
+        heap.dec_rc(mixed)?;
+        assert_eq!(heap.live_objects(), 0);
+
+        let items: Vec<Word> = (0..8).map(Word::int).collect();
+        let mut saw_oom = false;
+        let mut saw_ok = false;
+        for limit in (64..=4096).step_by(64) {
+            let mut h = RtHeap::with_memory_limit(limit);
+            match h.alloc_pam_seq(&items) {
+                Ok(seq) => {
+                    match h.pam_seq_slice(seq, 2, 6) {
+                        Ok(sl) => {
+                            saw_ok = true;
+                            h.dec_rc(sl)?;
+                        }
+                        Err(_) => saw_oom = true,
+                    }
+                    h.dec_rc(seq)?;
+                }
+                Err(_) => saw_oom = true,
+            }
+            assert_eq!(h.live_objects(), 0);
+        }
+        assert!(saw_oom && saw_ok);
+        Ok(())
+    }
+}

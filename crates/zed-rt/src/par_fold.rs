@@ -265,11 +265,15 @@ where
             let p = canonical_tree_split(cur_slice.len());
             let (left, right) = cur_slice.split_at(p);
             if ctx.should_promote() {
-                let (lr, rr) = ctx.join_forced_promote(
+                let (lr, rr_opt) = ctx.join_forced_promote_fallible(
                     |c| try_par_fold_map_nonempty(c, left, map, combine),
                     |c| try_par_fold_map_nonempty(c, right, map, combine),
+                    Result::is_err,
                 );
-                break combine_left_most_err(lr, rr, combine);
+                break match rr_opt {
+                    Some(rr) => combine_left_most_err(lr, rr, combine),
+                    None => lr,
+                };
             }
             ctx.pool().record_inline_join();
             frames[sp] = Some(CanonFrame::RightPending(right));

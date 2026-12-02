@@ -360,44 +360,127 @@ fn collect_aligned_pam_vals<'a, K, V, M: AugMonoid<K, V>>(
     }
 }
 
-/// Insertion-sorts `k` cursors by initial key (fallible comparator safe).
-fn sort_pam_cursors<K, V, M: AugMonoid<K, V>, O: PamOrder<K>>(
-    entries: &mut [(usize, PamCursor<'_, K, V, M>)],
-    ord: &O,
-) -> Result<(), PamError> {
-    for i in 1..entries.len() {
-        let mut j = i;
-        while j > 0 {
-            if let (Some((ka, _)), Some((kb, _))) =
-                (entries[j - 1].1.current(), entries[j].1.current())
-                && ord.cmp_keys(ka, kb)? == Ordering::Greater
-            {
-                entries.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
+/// Scans one maximal ascending or strictly-descending run starting at `start`,
+/// reversing strictly-descending runs in place, and returns the exclusive end index.
+fn scan_monotonic_run<T, E>(
+    items: &mut [T],
+    start: usize,
+    cmp: &mut impl FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<usize, E> {
+    let n = items.len();
+    let mut i = start + 1;
+    if i < n && cmp(&items[start], &items[i])? == Ordering::Greater {
+        i += 1;
+        while i < n && cmp(&items[i - 1], &items[i])? == Ordering::Greater {
+            i += 1;
         }
+        items[start..i].reverse();
+    } else {
+        while i < n && cmp(&items[i - 1], &items[i])? != Ordering::Greater {
+            i += 1;
+        }
+    }
+    Ok(i)
+}
+
+fn merge_two_runs<T, E>(
+    src: &mut [Option<T>],
+    r0: (usize, usize),
+    r1: (usize, usize),
+    dst: &mut Vec<Option<T>>,
+    cmp: &mut impl FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<(), E> {
+    let (mut i, e0) = r0;
+    let (mut j, e1) = r1;
+    while i < e0 && j < e1 {
+        let take_right = match (&src[i], &src[j]) {
+            (Some(a), Some(b)) => cmp(a, b)? == Ordering::Greater,
+            _ => false,
+        };
+        if take_right {
+            dst.push(src[j].take());
+            j += 1;
+        } else {
+            dst.push(src[i].take());
+            i += 1;
+        }
+    }
+    for slot in &mut src[i..e0] {
+        dst.push(slot.take());
+    }
+    for slot in &mut src[j..e1] {
+        dst.push(slot.take());
     }
     Ok(())
 }
 
+/// Iterative `O(k log k)` worst-case / `O(k)` monotonic-run fallible merge sort
+/// (100% safe Rust, zero `Clone` bound on `T`).
+fn fallible_mergesort<T, E>(
+    items: &mut Vec<T>,
+    mut cmp: impl FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<(), E> {
+    let n = items.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let first_end = scan_monotonic_run(items, 0, &mut cmp)?;
+    if first_end == n {
+        return Ok(());
+    }
+    let mut runs = vec![(0usize, first_end)];
+    let mut pos = first_end;
+    while pos < n {
+        let end = scan_monotonic_run(items, pos, &mut cmp)?;
+        runs.push((pos, end));
+        pos = end;
+    }
+
+    let mut src: Vec<Option<T>> = items.drain(..).map(Some).collect();
+    let mut dst: Vec<Option<T>> = Vec::with_capacity(n);
+    while runs.len() > 1 {
+        dst.clear();
+        let mut next_runs = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut r = 0usize;
+        while r + 1 < runs.len() {
+            let (a, b) = (runs[r], runs[r + 1]);
+            merge_two_runs(&mut src, a, b, &mut dst, &mut cmp)?;
+            next_runs.push((a.0, b.1));
+            r += 2;
+        }
+        if r < runs.len() {
+            let (s, e) = runs[r];
+            for slot in &mut src[s..e] {
+                dst.push(slot.take());
+            }
+            next_runs.push((s, e));
+        }
+        std::mem::swap(&mut src, &mut dst);
+        runs = next_runs;
+    }
+    items.extend(src.into_iter().flatten());
+    Ok(())
+}
+
+/// Sorts `k` PAM cursors by initial key in `O(k log k)` time (fallible comparator safe).
+fn sort_pam_cursors<K, V, M: AugMonoid<K, V>, O: PamOrder<K>>(
+    entries: &mut Vec<(usize, PamCursor<'_, K, V, M>)>,
+    ord: &O,
+) -> Result<(), PamError> {
+    fallible_mergesort(entries, |a, b| match (a.1.current(), b.1.current()) {
+        (Some((ka, _)), Some((kb, _))) => ord.cmp_keys(ka, kb),
+        _ => Ok(Ordering::Equal),
+    })
+}
+
+/// Sorts `k` Seq cursors by initial element in `O(k log k)` time (fallible comparator safe).
 fn sort_seq_cursors<V, M: AugMonoid<(), V>, O: PamOrder<V>>(
-    cursors: &mut [SeqCursor<'_, V, M>],
+    cursors: &mut Vec<SeqCursor<'_, V, M>>,
     ord: &O,
 ) -> Result<(), SeqError> {
-    for i in 1..cursors.len() {
-        let mut j = i;
-        while j > 0 {
-            if let (Some(va), Some(vb)) = (cursors[j - 1].current(), cursors[j].current())
-                && ord.cmp_keys(va, vb)? == Ordering::Greater
-            {
-                cursors.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-    }
-    Ok(())
+    fallible_mergesort(cursors, |a, b| match (a.current(), b.current()) {
+        (Some(va), Some(vb)) => ord.cmp_keys(va, vb),
+        _ => Ok(Ordering::Equal),
+    })
+    .map_err(SeqError::Pam)
 }

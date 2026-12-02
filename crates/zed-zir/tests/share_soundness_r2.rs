@@ -380,3 +380,228 @@ fn else_handle_reverse_catch_to_body_and_helper_escape() -> Result<(), ShareErro
     ));
     Ok(())
 }
+
+#[test]
+fn callback_return_captured_atom_share_flow_across_higher_order_prims() -> Result<(), ShareError> {
+    let sp = Span::synthetic();
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let bad_tag = interner.intern("badKey");
+    let seq_str = ZirType::Array(Box::new(ZirType::Str));
+    let out_ty = ZirType::Union(vec![seq_str.clone(), ZirType::Atom(None)]);
+    let cb_ty = ZirType::Function {
+        params: vec![ZirType::Str],
+        results: vec![out_ty.clone()],
+    };
+
+    let (fid, r, p) = b
+        .begin_function(
+            interner.intern("ho_callback_escape"),
+            &[
+                ParamSpec::new(f(seq_str.clone())), // 0: input sequence
+                ParamSpec::new(f(ZirType::Str)), // 1: err_payload_explicit (captured by SeqChunkBy cb)
+                ParamSpec::new(f(ZirType::Str)), // 2: err_payload_outer (uncaptured outer ref in SeqSort cb)
+                ParamSpec::new(f(ZirType::Str)), // 3: err_payload_slice (captured by SeqSliceByKey cb)
+                ParamSpec::new(f(ZirType::Str)), // 4: err_payload_diff (captured by JoinDiff cb)
+                ParamSpec::new(f_i64()), // 5: scalar flags (stays Local for SeqSort/SeqSliceByKey!)
+            ],
+            true,
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+    b.set_entry(fid);
+
+    // 1. SeqChunkBy: callback explicitly captures boxed `Atom(None)` wrapping `p[1]` and returns it.
+    let (_, atom_chunk) = b
+        .emit_prim(
+            r,
+            PrimOp::AtomWrap(bad_tag),
+            &[p[1]],
+            f(ZirType::Atom(None)),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+    let (r_cb_chunk, p_cb_chunk) = b
+        .create_region(
+            RegionKind::Lambda,
+            &[
+                ParamSpec::new(f(ZirType::Str)),
+                ParamSpec::new(f(ZirType::Atom(None))),
+            ],
+        )
+        .map_err(ShareError::InvalidZir)?;
+    b.set_region_results(r_cb_chunk, &[p_cb_chunk[1]])
+        .map_err(ShareError::InvalidZir)?;
+    let (cb_chunk_nid, cb_chunk) = b
+        .emit_lambda(r, r_cb_chunk, 1, 1, &[atom_chunk], f(cb_ty.clone()), sp)
+        .map_err(ShareError::InvalidZir)?;
+    let (_, chunk_out) = b
+        .emit_prim(
+            r,
+            PrimOp::SeqChunkBy,
+            &[p[0], cb_chunk],
+            f(out_ty.clone()),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+
+    // 2. SeqSort: callback references uncaptured outer `Atom(None)` wrapping `p[2]`; scalar flags stay Local!
+    let (_, atom_sort) = b
+        .emit_prim(
+            r,
+            PrimOp::AtomWrap(bad_tag),
+            &[p[2]],
+            f(ZirType::Atom(None)),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+    let (r_cb_sort, p_cb_sort) = b
+        .create_region(RegionKind::Lambda, &[ParamSpec::new(f(ZirType::Str))])
+        .map_err(ShareError::InvalidZir)?;
+    b.set_region_results(r_cb_sort, &[atom_sort])
+        .map_err(ShareError::InvalidZir)?;
+    let (_, cb_sort) = b
+        .emit_lambda(r, r_cb_sort, 1, 1, &[], f(cb_ty.clone()), sp)
+        .map_err(ShareError::InvalidZir)?;
+    let (_, sort_out) = b
+        .emit_prim(
+            r,
+            PrimOp::SeqSort,
+            &[p[0], p[5], cb_sort],
+            f(out_ty.clone()),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+
+    // 3. SeqSliceByKey: optional callback at slot 4 captures `Atom(None)` wrapping `p[3]`.
+    let (_, atom_slice) = b
+        .emit_prim(
+            r,
+            PrimOp::AtomWrap(bad_tag),
+            &[p[3]],
+            f(ZirType::Atom(None)),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+    let (r_cb_slice, p_cb_slice) = b
+        .create_region(
+            RegionKind::Lambda,
+            &[
+                ParamSpec::new(f(ZirType::Str)),
+                ParamSpec::new(f(ZirType::Atom(None))),
+            ],
+        )
+        .map_err(ShareError::InvalidZir)?;
+    b.set_region_results(r_cb_slice, &[p_cb_slice[1]])
+        .map_err(ShareError::InvalidZir)?;
+    let (_, cb_slice) = b
+        .emit_lambda(r, r_cb_slice, 1, 1, &[atom_slice], f(cb_ty.clone()), sp)
+        .map_err(ShareError::InvalidZir)?;
+    let (_, slice_out) = b
+        .emit_prim(
+            r,
+            PrimOp::SeqSliceByKey,
+            &[p[0], p[5], p[5], p[5], cb_slice],
+            f(out_ty.clone()),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+
+    // 4. JoinDiff with function operand at slot 2 capturing `Atom(None)` wrapping `p[4]`.
+    let (_, atom_diff) = b
+        .emit_prim(
+            r,
+            PrimOp::AtomWrap(bad_tag),
+            &[p[4]],
+            f(ZirType::Atom(None)),
+            sp,
+        )
+        .map_err(ShareError::InvalidZir)?;
+    let (r_cb_diff, p_cb_diff) = b
+        .create_region(
+            RegionKind::Lambda,
+            &[
+                ParamSpec::new(f(ZirType::Str)),
+                ParamSpec::new(f(ZirType::Atom(None))),
+            ],
+        )
+        .map_err(ShareError::InvalidZir)?;
+    b.set_region_results(r_cb_diff, &[p_cb_diff[1]])
+        .map_err(ShareError::InvalidZir)?;
+    let (_, cb_diff) = b
+        .emit_lambda(r, r_cb_diff, 1, 1, &[atom_diff], f(cb_ty), sp)
+        .map_err(ShareError::InvalidZir)?;
+    let (_, diff_out) = b
+        .emit_prim(r, PrimOp::JoinDiff, &[p[0], p[0], cb_diff], f(out_ty), sp)
+        .map_err(ShareError::InvalidZir)?;
+
+    b.set_region_results(r, &[chunk_out, sort_out, slice_out, diff_out])
+        .map_err(ShareError::InvalidZir)?;
+
+    let module = b.finish();
+    let roots = ShareRoots::new()
+        .with_shared_value(chunk_out)
+        .with_shared_value(sort_out)
+        .with_shared_value(slice_out)
+        .with_shared_value(diff_out);
+    let plan = analyze_share(&module, &roots)?;
+    verify_share_plan(&module, &roots, &plan)?;
+
+    // Positive: every callback closure, captured Atom(None), and wrapped payload becomes MaybeShared!
+    for v in [
+        cb_chunk, atom_chunk, p[1], cb_sort, atom_sort, p[2], cb_slice, atom_slice, p[3], cb_diff,
+        atom_diff, p[4],
+    ] {
+        assert_eq!(plan.value_mode(v), ShareMode::MaybeShared);
+        assert_eq!(plan.rc_kind(&module, v), RcKind::Atomic);
+    }
+    assert!(
+        plan.promote_sites_for_node(cb_chunk_nid)
+            .iter()
+            .any(|s| s.value == atom_chunk && s.kind == zed_zir::PromoteKind::SharedLambdaCapture)
+    );
+    // Precision: scalar flags operand on SeqSort / SeqSliceByKey stays Local!
+    assert_eq!(plan.value_mode(p[5]), ShareMode::Local);
+
+    // Negative 1: downgrading SeqChunkBy's callback + captured atom while chunk_out is MaybeShared
+    // MUST be rejected by verify_share_plan (`ContainerShareMismatch`)!
+    let mut bad_cb = plan.clone();
+    for v in [cb_chunk, p_cb_chunk[0], p_cb_chunk[1], atom_chunk, p[1]] {
+        bad_cb.value_modes.insert(v, ShareMode::Local);
+    }
+    resign(&mut bad_cb);
+    assert!(matches!(
+        verify_share_plan(&module, &roots, &bad_cb),
+        Err(ShareError::ContainerShareMismatch { .. })
+    ));
+
+    // Negative 2: keeping cb_chunk MaybeShared while downgrading its captured Atom(None) to Local
+    // MUST be rejected by verify_share_plan (`ClosureShareMismatch`)!
+    let mut bad_cap = plan.clone();
+    bad_cap.value_modes.insert(atom_chunk, ShareMode::Local);
+    bad_cap.value_modes.insert(p[1], ShareMode::Local);
+    resign(&mut bad_cap);
+    assert!(matches!(
+        verify_share_plan(&module, &roots, &bad_cap),
+        Err(ShareError::ClosureShareMismatch { .. })
+    ));
+
+    // Negative 3: downgrading SeqSort, SeqSliceByKey, or JoinDiff callbacks MUST fail verifier
+    // with `ContainerShareMismatch`!
+    for group in [
+        vec![cb_sort, p_cb_sort[0], atom_sort, p[2]],
+        vec![cb_slice, p_cb_slice[0], p_cb_slice[1], atom_slice, p[3]],
+        vec![cb_diff, p_cb_diff[0], p_cb_diff[1], atom_diff, p[4]],
+    ] {
+        let mut bad_other = plan.clone();
+        for v in group {
+            bad_other.value_modes.insert(v, ShareMode::Local);
+        }
+        resign(&mut bad_other);
+        assert!(matches!(
+            verify_share_plan(&module, &roots, &bad_other),
+            Err(ShareError::ContainerShareMismatch { .. })
+        ));
+    }
+    Ok(())
+}

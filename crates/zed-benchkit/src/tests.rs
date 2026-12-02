@@ -1,8 +1,16 @@
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 use super::measure::{
     BestSamples, MeasurementGuard, RawSample, accumulate_sample, parse_pmu_env_value,
     select_coupled_metric, select_coupled_metric_3, validate_pmu_count_and_time,
+};
+#[cfg(target_os = "linux")]
+use super::pmu::discover_sibling_tids_in;
+use super::pmu::{
+    PmuSession, aggregate_thread_pmu_counts, collect_thread_counters, parse_proc_stat_tid,
+    validate_counter_read, validate_sibling_pmu_count_and_time,
 };
 use super::*;
 
@@ -178,6 +186,129 @@ fn live_scaling_checks_fresh_three_point_and_concurrency_guard() {
             name: "no_alloc".to_owned()
         })
     );
+
+    // 6. Multi-thread PMU helpers: `measure_with_threads` & `check_scaling_with_threads`.
+    assert_eq!(
+        check_scaling_with_threads("thr_zero", 0, 1, id_usize, noop_ref),
+        Err(BenchError::ZeroInputSize {
+            name: "thr_zero".to_owned()
+        })
+    );
+    let held2 = MeasurementGuard::acquire("outer2").unwrap();
+    assert_eq!(
+        check_scaling_with_threads("nested_thr", 64, 1, id_usize, noop_ref),
+        Err(BenchError::ConcurrentMeasurement {
+            name: "nested_thr".to_owned()
+        })
+    );
+    assert!(matches!(
+        measure_with_threads(|| 1u64),
+        Err(BenchError::ConcurrentMeasurement { .. })
+    ));
+    drop(held2);
+
+    let (m_out, m_sample) = measure_with_threads(|| {
+        let mut s = 0u64;
+        for i in 0..4_000u64 {
+            s = s.wrapping_add(black_box(i));
+        }
+        s
+    })
+    .unwrap();
+    assert!(m_out > 0 && m_sample.work > 0);
+
+    let thr_ok = check_scaling_with_threads(
+        "thr_linear",
+        4_000,
+        2,
+        |n| (0..n as u64).collect::<Vec<_>>(),
+        |xs| xs.iter().copied().fold(0u64, u64::wrapping_add),
+    )
+    .unwrap();
+    assert!(thr_ok.work_ratio < HARD_LIMIT_RATIO);
+}
+
+#[test]
+fn multicore_pmu_helper_unit_coverage() {
+    assert_eq!(parse_proc_stat_tid("12345 (worker) S 1 2"), Some(12345));
+    assert_eq!(parse_proc_stat_tid(""), None);
+    assert_eq!(parse_proc_stat_tid("not_a_tid (worker) S"), None);
+
+    // Idle sibling (`0, 0, 0`) is valid; multiplexed sibling (`enabled != running`) is rejected.
+    assert_eq!(validate_sibling_pmu_count_and_time(0, 0, 0), Some(0));
+    assert_eq!(
+        validate_sibling_pmu_count_and_time(500, 100, 100),
+        Some(500)
+    );
+    assert_eq!(validate_sibling_pmu_count_and_time(500, 100, 99), None);
+
+    // Aggregation sums all threads and fails closed on any None, overflow, or zero total.
+    assert_eq!(
+        aggregate_thread_pmu_counts(Some(100), [Some(0), Some(250)]),
+        Some(350)
+    );
+    assert_eq!(aggregate_thread_pmu_counts(None, [Some(100)]), None);
+    assert_eq!(aggregate_thread_pmu_counts(Some(100), [None]), None);
+    assert_eq!(aggregate_thread_pmu_counts(Some(u64::MAX), [Some(1)]), None);
+    assert_eq!(aggregate_thread_pmu_counts(Some(0), [Some(0)]), None);
+
+    // `collect_thread_counters`: handles single-thread, exited sibling (`NotFound`),
+    // permission failure on sibling (`None`), and self open failure (`None`).
+    assert_eq!(
+        collect_thread_counters(false, &[10, 20], |tid| Ok(tid.unwrap_or(0))),
+        Some((0, vec![]))
+    );
+    assert_eq!(
+        collect_thread_counters(true, &[10, 20, 30], |tid| match tid {
+            None => Ok(0),
+            Some(20) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "exited")),
+            Some(id) => Ok(id),
+        }),
+        Some((0, vec![10, 30]))
+    );
+    assert_eq!(
+        collect_thread_counters(true, &[10], |tid| match tid {
+            None => Ok(0),
+            Some(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            )),
+        }),
+        None
+    );
+    assert_eq!(
+        collect_thread_counters::<i32>(true, &[10], |_| Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        ))),
+        None
+    );
+
+    let mut disabled = PmuSession::disabled();
+    assert!(!disabled.enable());
+    assert_eq!(disabled.stop_and_read(), None);
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = discover_sibling_tids_in(
+            Path::new("/proc/thread-self/stat"),
+            Path::new("/proc/self/task"),
+        );
+        assert!(
+            discover_sibling_tids_in(
+                Path::new("/nonexistent/zed_benchkit_stat"),
+                Path::new("/proc/self/task"),
+            )
+            .is_empty()
+        );
+        assert!(
+            discover_sibling_tids_in(
+                Path::new("/proc/thread-self/stat"),
+                Path::new("/nonexistent/zed_benchkit_task"),
+            )
+            .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -569,5 +700,19 @@ fn optimization_barriers_and_throughput_report_unit_coverage() {
             work_small: 0,
             work_large: 80_000,
         })
+    );
+
+    // `validate_counter_read`: self & sibling Ok, multiplexed, and I/O Err cases.
+    assert_eq!(validate_counter_read(Ok((120, 10, 10)), false), Some(120));
+    assert_eq!(validate_counter_read(Ok((0, 0, 0)), false), None);
+    assert_eq!(validate_counter_read(Ok((0, 0, 0)), true), Some(0));
+    assert_eq!(validate_counter_read(Ok((10, 10, 5)), true), None);
+    assert_eq!(
+        validate_counter_read(Err(std::io::Error::other("read failed")), false),
+        None
+    );
+    assert_eq!(
+        validate_counter_read(Err(std::io::Error::other("read failed")), true),
+        None
     );
 }

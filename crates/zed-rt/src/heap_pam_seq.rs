@@ -37,6 +37,16 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let (ls, lsum, lok) = self.pam_seq_node_meta(left);
         let (rs, rsum, rok) = self.pam_seq_node_meta(right);
+        let Some(size) = 1u64
+            .checked_add(ls)
+            .and_then(|s| s.checked_add(rs))
+            .filter(|&total| usize::try_from(total).is_ok())
+        else {
+            self.release_live(val);
+            self.release_live(left);
+            self.release_live(right);
+            return Err(RtError::OutOfMemory { bytes: usize::MAX });
+        };
         let (sum_i64, has_i64) = match (lok && rok, val.as_int()) {
             (true, Some(v)) => match lsum.checked_add(v).and_then(|s| s.checked_add(rsum)) {
                 Some(total) => (total, 1u8),
@@ -67,7 +77,7 @@ impl RtHeap {
                 val,
                 left,
                 right,
-                size: 1 + ls + rs,
+                size,
                 sum_i64,
                 has_i64,
                 pad: [0; 7],
@@ -307,9 +317,53 @@ impl RtHeap {
     pub(crate) fn pam_seq_concat_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         let (_, ra) = self.tree_wrapper_root(a, ObjTag::PamSeq)?;
         let (_, rb) = self.tree_wrapper_root(b, ObjTag::PamSeq)?;
+        let la = self.pam_seq_node_meta(ra).0;
+        let lb = self.pam_seq_node_meta(rb).0;
+        if la
+            .checked_add(lb)
+            .and_then(|total| usize::try_from(total).ok())
+            .is_none()
+        {
+            return Err(RtError::OutOfMemory { bytes: usize::MAX });
+        }
         self.retain_live(ra);
         self.retain_live(rb);
         let merged = self.pam_seq_join2_owned(ra, rb)?;
         self.alloc_tree_wrapper(ObjTag::PamSeq, merged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_pam_seq_node_owned_rejects_length_overflow_without_leaking() {
+        let mut heap = RtHeap::new();
+        let Ok(mut cur) = heap.alloc_pam_seq_inner(&[Word::int(1)]) else {
+            return;
+        };
+        for _ in 0..63 {
+            let Ok(next) = heap.pam_seq_concat_inner(cur, cur) else {
+                return;
+            };
+            heap.release_live(cur);
+            cur = next;
+        }
+        assert_eq!(heap.pam_seq_len_inner(cur), Ok(1u64 << 63));
+        assert!(matches!(
+            heap.pam_seq_concat_inner(cur, cur),
+            Err(RtError::OutOfMemory { .. })
+        ));
+        if let Ok((_, root)) = heap.tree_wrapper_root(cur, ObjTag::PamSeq) {
+            heap.retain_live(root);
+            heap.retain_live(root);
+            assert!(matches!(
+                heap.alloc_pam_seq_node_owned(Word::int(0), root, root),
+                Err(RtError::OutOfMemory { .. })
+            ));
+        }
+        heap.release_live(cur);
+        assert_eq!(heap.live_objects(), 0);
     }
 }

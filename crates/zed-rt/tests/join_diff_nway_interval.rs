@@ -189,6 +189,73 @@ fn leapfrog_pam_and_seq_cursors_and_nway_joins() -> TestResult {
     let empty_seq = Seq::<i64>::new_with_order(OrderTag::Ascending);
     assert!(leapfrog_intersect_seq(&[&s0, &empty_seq])?.is_empty());
     assert!(leapfrog_intersect_seq::<i64, SizeOnly>(&[])?.is_empty());
+
+    // Descending-order singletons exercise O(k log k) cursor sort on worst-case order.
+    let singletons: Vec<PamTree<i64, i64>> = (0..64i64)
+        .rev()
+        .map(|k| PamTree::singleton(k, k))
+        .collect::<Result<_, _>>()?;
+    let sing_refs: Vec<&PamTree<i64, i64>> = singletons.iter().collect();
+    assert!(leapfrog_join_pam(&sing_refs, |_, _| 0i64)?.is_empty());
+
+    let shared_trees: Vec<PamTree<i64, i64>> = (0..32i64)
+        .rev()
+        .map(|i| PamTree::from_sorted([(i, i), (1000, i)]))
+        .collect::<Result<_, _>>()?;
+    let shared_refs: Vec<&PamTree<i64, i64>> = shared_trees.iter().collect();
+    let common = leapfrog_join_pam(&shared_refs, |_, vs| vs.iter().copied().sum::<i64>())?;
+    assert_eq!(
+        common.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+        vec![(1000, (0..32i64).sum())]
+    );
+
+    // Shuffled odd-run-count trees exercise multi-run bottom-up mergesort + trailing run carry.
+    let shuffled_keys: [i64; 11] = [7, 2, 9, 1, 5, 8, 3, 6, 0, 10, 4];
+    let shuf_trees: Vec<PamTree<i64, i64>> = shuffled_keys
+        .into_iter()
+        .map(|k| PamTree::from_sorted([(k, k), (500, k)]))
+        .collect::<Result<_, _>>()?;
+    let shuf_refs: Vec<&PamTree<i64, i64>> = shuf_trees.iter().collect();
+    let shuf_common = leapfrog_join_pam(&shuf_refs, |_, vs| vs.iter().copied().sum::<i64>())?;
+    assert_eq!(
+        shuf_common
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect::<Vec<_>>(),
+        vec![(500, (0..11i64).sum())]
+    );
+
+    // Fallible comparator error propagation in both PamTree and Seq leapfrog cursor sorts.
+    struct ErrOnKey(i64);
+    impl zed_rt::PamOrder<i64> for ErrOnKey {
+        fn cmp_keys(&self, a: &i64, b: &i64) -> Result<std::cmp::Ordering, PamError> {
+            if *a == self.0 || *b == self.0 {
+                return Err(PamError::KeyCompare(zed_rt::RtError::NotHeapPtr { tag: 0 }));
+            }
+            Ok(a.cmp(b))
+        }
+    }
+    let bad_pam_res: Result<PamTree<i64, i64, SizeOnly>, PamError> =
+        zed_rt::join::leapfrog_join_pam_by_budgeted(
+            &sing_refs[..8],
+            &ErrOnKey(60),
+            |_, _| 0i64,
+            &mut None,
+        );
+    assert!(matches!(bad_pam_res, Err(PamError::KeyCompare(_))));
+
+    let seq_sings: Vec<Seq<i64>> = (0..16i64)
+        .rev()
+        .map(|k| Seq::from_vec_checked(vec![k], OrderTag::StrictlyAscending))
+        .collect::<Result<_, _>>()?;
+    let seq_refs: Vec<&Seq<i64>> = seq_sings.iter().collect();
+    assert!(leapfrog_intersect_seq(&seq_refs)?.is_empty());
+    let bad_seq_res =
+        zed_rt::join::leapfrog_intersect_seq_by_budgeted(&seq_refs, &ErrOnKey(10), &mut None);
+    assert!(matches!(
+        bad_seq_res,
+        Err(SeqError::Pam(PamError::KeyCompare(_)))
+    ));
     Ok(())
 }
 
@@ -352,5 +419,81 @@ fn interval_overlap_join_and_range_algebra_match_oracle() -> TestResult {
     assert_eq!(to_pts(&ri), &pa & &pb);
     assert_eq!(to_pts(&ru), &pa | &pb);
     assert_eq!(to_pts(&rd), &pa - &pb);
+
+    // Exhaustive canonical `(left_key, right_key)` order & expiry-shape oracle across
+    // comparable sizes, `nl * 16 < nr`, and `nr * 16 < nl` (pruned sweep path).
+    let mixed_left: Vec<(i64, i64)> = (0..40i64)
+        .map(|i| {
+            if i % 5 == 0 {
+                (i * 3, i * 3 + 50) // long-lived spanning interval
+            } else if i % 7 == 0 {
+                (i * 3, i * 3) // point / degenerate half-open interval
+            } else {
+                (i * 3, i * 3 + 4) // short interval
+            }
+        })
+        .collect();
+    let mixed_right: Vec<(i64, i64)> = (0..36i64)
+        .map(|i| {
+            if i % 4 == 0 {
+                (i * 3 + 1, i * 3 + 40) // long-lived right interval outliving short ones
+            } else if i % 9 == 0 {
+                (i * 3 + 2, i * 3 + 2) // point interval
+            } else {
+                (i * 3 + 1, i * 3 + 5) // short expiring right interval
+            }
+        })
+        .collect();
+    let ml = build_iv(&mixed_left)?;
+    let mr = build_iv(&mixed_right)?;
+    let huge_left_raw: Vec<(i64, i64)> = (0..120i64)
+        .map(|i| (i * 4, i * 4 + if i % 6 == 0 { 25 } else { 3 }))
+        .collect();
+    let tiny_right_raw: Vec<(i64, i64)> =
+        vec![(10, 45), (11, 14), (200, 260), (200, 200), (450, 490)];
+    let hl = build_iv(&huge_left_raw)?;
+    let tr = build_iv(&tiny_right_raw)?;
+
+    for (name, lt_case, rt_case) in [
+        ("comparable", &ml, &mr),
+        ("pruned_right_small", &hl, &tr),
+        ("pruned_left_small", &tr, &hl),
+    ] {
+        for kind in [OverlapKind::Closed, OverlapKind::HalfOpen] {
+            let got = interval_overlap_join(lt_case, rt_case, kind);
+            let mut expected = Vec::new();
+            for (lk, lv) in lt_case.iter() {
+                for (rk, rv) in rt_case.iter() {
+                    if intervals_overlap(&lk.lo, &lk.hi, &rk.lo, &rk.hi, kind) {
+                        expected.push((
+                            lk.clone(),
+                            *lv,
+                            rk.clone(),
+                            *rv,
+                            lk.lo.max(rk.lo),
+                            lk.hi.min(rk.hi),
+                        ));
+                    }
+                }
+            }
+            let got_tuples: Vec<_> = got
+                .into_iter()
+                .map(|m| {
+                    (
+                        m.left_key,
+                        m.left_val,
+                        m.right_key,
+                        m.right_val,
+                        m.overlap_lo,
+                        m.overlap_hi,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got_tuples, expected,
+                "canonical order mismatch in {name} ({kind:?})"
+            );
+        }
+    }
     Ok(())
 }

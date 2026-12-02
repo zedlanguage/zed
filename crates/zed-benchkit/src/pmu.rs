@@ -1,0 +1,222 @@
+//! Process-wide multi-thread Linux hardware PMU instruction counter aggregation
+//! (`perf_event_open` via `perf-event2`, 100% safe Rust, zero allocations inside
+//! metered regions).
+
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
+use crate::measure::validate_pmu_count_and_time;
+
+/// Parses the OS thread ID (`tid`) from the leading token of Linux
+/// `/proc/thread-self/stat` (format: `"<tid> (<comm>) <state> ..."`).
+#[must_use]
+pub(crate) fn parse_proc_stat_tid(stat: &str) -> Option<i32> {
+    stat.split_whitespace().next()?.parse::<i32>().ok()
+}
+
+/// Validates a sibling thread's raw PMU sample against kernel multiplexing.
+///
+/// Unlike the calling thread, a sibling pool worker may remain parked for the
+/// entire measurement window (`count == 0`, `time_enabled == 0`, `time_running == 0`),
+/// which is valid and contributes `0` instructions. Any multiplexed reading
+/// (`time_running != time_enabled`) is rejected as `None`.
+#[must_use]
+pub(crate) fn validate_sibling_pmu_count_and_time(
+    count: u64,
+    time_enabled: u64,
+    time_running: u64,
+) -> Option<u64> {
+    (time_running == time_enabled).then_some(count)
+}
+
+/// Sums validated retired-instruction counts from the calling thread and every
+/// observed sibling thread, failing closed (`None`) if any counter was
+/// multiplexed or overflowed, or if total retired instructions is zero.
+#[must_use]
+pub(crate) fn aggregate_thread_pmu_counts(
+    self_sample: Option<u64>,
+    sibling_samples: impl IntoIterator<Item = Option<u64>>,
+) -> Option<u64> {
+    let mut total = self_sample?;
+    for sample in sibling_samples {
+        total = total.checked_add(sample?)?;
+    }
+    (total > 0).then_some(total)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_sibling_tids_in(stat_path: &Path, task_dir: &Path) -> Vec<i32> {
+    let Some(self_tid) = std::fs::read_to_string(stat_path)
+        .ok()
+        .and_then(|s| parse_proc_stat_tid(&s))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(task_dir) else {
+        return Vec::new();
+    };
+    let mut tids: Vec<i32> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+        })
+        .filter(|&tid| tid != self_tid)
+        .collect();
+    tids.sort_unstable();
+    tids
+}
+
+#[cfg(target_os = "linux")]
+fn build_thread_counter(tid: Option<i32>) -> std::io::Result<perf_event::Counter> {
+    let mut builder = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS);
+    if let Some(pid) = tid {
+        builder.observe_pid(pid);
+    }
+    builder
+        .inherit(true)
+        .read_format(
+            perf_event::ReadFormat::TOTAL_TIME_ENABLED | perf_event::ReadFormat::TOTAL_TIME_RUNNING,
+        )
+        .build()
+}
+
+/// Opens `self` plus optional sibling counters using `open_one`, skipping
+/// already-exited threads (`ErrorKind::NotFound`) and failing closed (`None`)
+/// on any other error so live worker threads are never silently dropped.
+pub(crate) fn collect_thread_counters<C>(
+    include_process_threads: bool,
+    sibling_tids: &[i32],
+    mut open_one: impl FnMut(Option<i32>) -> std::io::Result<C>,
+) -> Option<(C, Vec<C>)> {
+    let self_counter = open_one(None).ok()?;
+    let mut sibling_counters = Vec::new();
+    if include_process_threads {
+        for &tid in sibling_tids {
+            match open_one(Some(tid)) {
+                Ok(counter) => sibling_counters.push(counter),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    Some((self_counter, sibling_counters))
+}
+
+/// Prepared hardware PMU counter set for one measurement sample.
+///
+/// All `/proc` scans and `Vec<Counter>` allocations happen in [`Self::open`]
+/// strictly *outside* the metered allocation window so [`Self::enable`] and
+/// [`Self::stop_and_read`] perform zero heap allocations.
+pub(crate) struct PmuSession {
+    #[cfg(target_os = "linux")]
+    self_counter: Option<perf_event::Counter>,
+    #[cfg(target_os = "linux")]
+    sibling_counters: Vec<perf_event::Counter>,
+}
+
+impl PmuSession {
+    /// Opens PMU counters for the calling thread and, when
+    /// `include_process_threads` is `true`, every live sibling thread currently
+    /// running in this process (`/proc/self/task`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(include_process_threads: bool) -> Self {
+        let tids = if include_process_threads {
+            discover_sibling_tids_in(
+                Path::new("/proc/thread-self/stat"),
+                Path::new("/proc/self/task"),
+            )
+        } else {
+            Vec::new()
+        };
+        let (self_counter, sibling_counters) =
+            collect_thread_counters(include_process_threads, &tids, build_thread_counter)
+                .map_or((None, Vec::new()), |(s, sibs)| (Some(s), sibs));
+        Self {
+            self_counter,
+            sibling_counters,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disabled() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                self_counter: None,
+                sibling_counters: Vec::new(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open(_include_process_threads: bool) -> Self {
+        Self {}
+    }
+
+    /// Enables all opened counters without heap allocation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enable(&mut self) -> bool {
+        self.self_counter.as_mut().is_some_and(|self_c| {
+            self_c.enable().is_ok() && self.sibling_counters.iter_mut().all(|c| c.enable().is_ok())
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn enable(&mut self) -> bool {
+        false
+    }
+
+    /// Disables and reads all counters without heap allocation, summing
+    /// validated retired instructions across the calling and sibling threads.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stop_and_read(&mut self) -> Option<u64> {
+        let self_counter = self.self_counter.as_mut()?;
+        let disabled_ok = self_counter.disable().is_ok();
+        for counter in &mut self.sibling_counters {
+            let _ = counter.disable();
+        }
+        let self_sample = disabled_ok.then(|| {
+            validate_counter_read(
+                self_counter
+                    .read_count_and_time()
+                    .map(|ct| (ct.count, ct.time_enabled, ct.time_running)),
+                false,
+            )
+        });
+        let self_val = self_sample.flatten();
+        let sibling_vals = self.sibling_counters.iter_mut().map(|c| {
+            validate_counter_read(
+                c.read_count_and_time()
+                    .map(|ct| (ct.count, ct.time_enabled, ct.time_running)),
+                true,
+            )
+        });
+        aggregate_thread_pmu_counts(self_val, sibling_vals)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn stop_and_read(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// Converts a raw counter read result into a validated instruction sample,
+/// failing closed (`None`) on any I/O or multiplexing error.
+#[must_use]
+pub(crate) fn validate_counter_read(
+    sample: std::io::Result<(u64, u64, u64)>,
+    is_sibling: bool,
+) -> Option<u64> {
+    let (count, enabled, running) = sample.ok()?;
+    if is_sibling {
+        validate_sibling_pmu_count_and_time(count, enabled, running)
+    } else {
+        validate_pmu_count_and_time(count, enabled, running)
+    }
+}
