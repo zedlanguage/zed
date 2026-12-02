@@ -120,7 +120,7 @@ Lazy collection producers and stateful pull-streams (`gen`, ranges, nested compr
 | **Arbitrary-Shape Tree Reduction / DP** | Associative/semiring tree fold over unbalanced algebraic tree | **Heavy-Path / Rake-Compress Tree Contraction** | `O(n log n)` | `O(log^2 n)` |
 | **Monotone Distributed / Parallel Subgraph** | Proven monotone under **CALM** theorem | **Coordination-Free Parallel Execution** (barriers strictly at non-monotone ops) | `O(work)` | Zero barrier latency inside monotone cones |
 
-> **Note (Rationale):** For dense arbitrary closed-semiring closure where no sparsity or selectivity holds, Kerr's `Ω(n^3)` lower bound proves no sub-cubic general algebraic algorithm exists without additive inverses (Strassen-style subtraction); the cost model records the exact SCC block sizes so users can inspect `::cost` and confirm performance statically.
+> **Note (Complexity & I/O Floor Policy):** Three established complexity floors govern linear-algebra lowering in `zed-opt`: (1) **Semiring closure** obeys Kerr's `Ω(n^3)` lower bound whenever additive inverses are absent, so the cost model reports exact Tarjan SCC block sizes in `::cost`; (2) **Strict IEEE 754 `matmul`** remains `Θ(n^3)` by default because floating-point non-associativity and componentwise accuracy forbid silent Strassen-style rewrites (fast finite bilinear schemes fire automatically only on exact rings via checked-in `BilinearCert` + `@equivalent` crossovers, and on floats strictly under explicit `@approx(...)` + `BilinearCert` + `FPTaylor`); and (3) **Memory traffic** obeys the Hong–Kung `Ω(n^3 / sqrt(M))` I/O lower bound for cache capacity `M`, making hierarchical `ZirLayout` cache/register tiling and memory-coalesced swizzles the primary real-world lever rather than galactic asymptotic matrix-multiplication exponents. Compile-time tensor-rank search (NP-hard), border-rank (`ε -> 0`) degenerations, and galactic asymptotic crossovers exceeding Zed's `2^48` collection bound are explicitly forbidden.
 
 ---
 
@@ -128,11 +128,11 @@ Lazy collection producers and stateful pull-streams (`gen`, ranges, nested compr
 
 ### 6.1 Exact NTT + CRT Integer and Rational Convolution
 
-When a nested sum or polynomial product matches the discrete convolution pattern `c[k] = Σ_{i+j=k} a[i] · b[j]` over exact `Int` or `Rat` (with `n` above the calibrated schoolbook crossover):
+When a nested sum or polynomial product matches the discrete convolution pattern `c[k] = Σ_{i+j=k} a[i] · b[j]` over exact `Int` or `Rat` (with `n` above the calibrated schoolbook / `BilinearCert`-verified Karatsuba–Toom–Cook crossover):
 
 1. `zed-opt` lowers the `O(n^2)` loop to a **Number-Theoretic Transform (NTT)** evaluated modulo `r` word-sized NTT-friendly primes `p_1, …, p_r` chosen so `Π p_j > 2 · n · M_a · M_b` (derived from `zed-domains` coefficient bounds or dynamic max-magnitude inspection).
 2. Results are reconstructed losslessly via exact refusal-safe **Chinese Remainder Theorem** (`zed-num::arith`).
-3. **Complexity & exactness:** `O(n log n)` work, `O(log^2 n)` parallel span, and **bit-for-bit exactness** with zero floating-point rounding drift.
+3. **Complexity & exactness:** `O(n log n)` work, `O(log^2 n)` parallel span, and **bit-for-bit exactness** with zero floating-point rounding drift. Across all spec-admissible materialized collection sizes (`<= 2^48`), `O(n log n)` NTT + CRT (bridged by `BilinearCert`-verified Karatsuba/Toom–Cook below crossover) dominates every galactic sub-`n log n` asymptotic construction.
 
 ### 6.2 F1–F3 String-Slice Byte-Offset Rewrites on Finger-Tree Ropes
 
@@ -175,7 +175,7 @@ When closure escape/flow analysis determines that every closure reaching an indi
   - `steps[i].before == steps[i - 1].after` for all `i > 0`,
   - `steps.last().after == final_addr`.
 
-Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal witness payload (matched node IDs, a 3-opcode Farkas / Gomory–Chvátal `LinearCert` witness for domain-fact rewrites such as bounds, overflow, `#divByZero`, or congruence elisions in §2.2, or a polynomial normalization witness) enabling fast `O(|step|)` re-checking without re-running e-graph search or invoking `zed-domains`. Non-trivial e-graph and linear-arithmetic certificates persist into the canonical `zed.proof` artifact so `--replay-only` builds verify every optimization step directly without search ([Contracts and Proofs §4.3](../04-type-system-and-verification/06-contracts-and-proofs.md#43-canonical-zedproof-artifacts---replay-only-and-interface-pinned-reuse)).
+Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal witness payload (matched node IDs, a 3-opcode Farkas / Gomory–Chvátal `LinearCert` witness for domain-fact rewrites such as bounds, overflow, `#divByZero`, or congruence elisions in §2.2, an exact-integer `BilinearCert` witness for finite bilinear-contraction rewrites, or a polynomial normalization witness) enabling fast `O(|step|)` re-checking without re-running e-graph search or invoking `zed-domains`. Non-trivial e-graph, bilinear, and linear-arithmetic certificates persist into the canonical `zed.proof` artifact so `--replay-only` builds verify every optimization step directly without search ([Contracts and Proofs §4.3](../04-type-system-and-verification/06-contracts-and-proofs.md#43-canonical-zedproof-artifacts---replay-only-and-interface-pinned-reuse)).
 
 ### 7.2 Independent Verification Boundary (`zed-verify`)
 
@@ -185,7 +185,7 @@ Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal
 2. Verification outputs an explicit evidence grade: `Grade::{Assumed, Checked, Proved, Axiom}`.
 3. If any certificate fails verification (hash mismatch, broken chain, invalid witness, or semantic drift), compilation **aborts immediately** with an internal compiler error (`VerifyError`) rather than silently emitting unverified code.
 4. **Permanent 4-Way Differential Oracle:** Across the test suite and fuzz corpus, compiled outputs are cross-checked for exact bit-for-bit equality across four paths: `zed-kernel` evaluator == pre-opt ZIR == post-opt JIT == post-opt AOT.
-5. **Early Lean 4 Formal Audit:** Starting with `zed-verify`'s initial certificate replayer, its core verification rules (`verify_hash_chain`, Farkas / Gomory–Chvátal replay, the 10-constructor `Proof` rules, and `FPTaylor` interval-bound checks) are formally audited in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or hidden axioms, exporting canonical conformance vectors checked by `zed-verify`'s test suite.
+5. **Early Lean 4 Formal Audit:** Starting with `zed-verify`'s initial certificate replayer, its core verification rules (`verify_hash_chain`, Farkas / Gomory–Chvátal replay, the 10-constructor `Proof` rules, `BilinearCert` exact replay, and `FPTaylor` interval-bound checks) are formally audited in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or hidden axioms, exporting canonical conformance vectors checked by `zed-verify`'s test suite.
 
 ---
 
