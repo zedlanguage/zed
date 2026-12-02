@@ -489,3 +489,80 @@ fn cov_pmap_coll_lazy_count_last_and_interner_streams() {
     assert!(eval(&arena, kp_lazy, &mut BTreeMap::new(), atoms).is_ok());
     assert!(eval(&arena, fam_with_lazy, &mut BTreeMap::new(), atoms).is_ok());
 }
+
+#[test]
+fn range_contains_and_contains_key_bubble_atoms_and_reject_mismatches() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let e1 = interner.intern("e1");
+    let e2 = interner.intern("e2");
+    let mut arena = TermArena::new();
+    let rng = arena.alloc(Term::Lit(Value::Range(zed_kernel::IntRange::closed(
+        Int::zero(),
+        Int::from(5),
+    ))));
+    let three = arena.alloc(Term::Lit(Value::Int(Int::from(3))));
+    let nine = arena.alloc(Term::Lit(Value::Int(Int::from(9))));
+    let btrue = arena.alloc(Term::Lit(Value::Bool(true)));
+    let a_div = arena.alloc(Term::Lit(Value::atom(atoms.div_by_zero)));
+    let a_e1 = arena.alloc(Term::Lit(Value::atom(e1)));
+    let a_e2 = arena.alloc(Term::Lit(Value::atom(e2)));
+
+    let rc_hit = arena.alloc(Term::Prim {
+        prim: Prim::RangeContains,
+        args: vec![rng, three],
+    });
+    let rc_miss = arena.alloc(Term::Prim {
+        prim: Prim::RangeContains,
+        args: vec![rng, nine],
+    });
+    let rc_key_atom = arena.alloc(Term::Prim {
+        prim: Prim::RangeContains,
+        args: vec![rng, a_div],
+    });
+    let rc_both_atoms = arena.alloc(Term::Prim {
+        prim: Prim::RangeContains,
+        args: vec![a_e1, a_e2],
+    });
+    let rc_bad = arena.alloc(Term::Prim {
+        prim: Prim::RangeContains,
+        args: vec![rng, btrue],
+    });
+    let ck_rng_atom = arena.alloc(Term::Prim {
+        prim: Prim::ContainsKey,
+        args: vec![a_div, rng],
+    });
+
+    assert_eq!(
+        eval(&arena, rc_hit, &mut BTreeMap::new(), atoms),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        eval(&arena, rc_miss, &mut BTreeMap::new(), atoms),
+        Ok(Value::Bool(false))
+    );
+    assert_eq!(
+        eval(&arena, rc_key_atom, &mut BTreeMap::new(), atoms),
+        Ok(Value::atom(atoms.div_by_zero))
+    );
+    assert_eq!(
+        eval(&arena, rc_both_atoms, &mut BTreeMap::new(), atoms),
+        Ok(Value::Atom {
+            name: atoms.errs,
+            payload: vec![Value::Family(BTreeMap::from([
+                (Value::atom(e1), Value::atom(e1)),
+                (Value::atom(e2), Value::atom(e2)),
+            ]))],
+        })
+    );
+    assert!(matches!(
+        eval(&arena, rc_bad, &mut BTreeMap::new(), atoms),
+        Err(zed_kernel::KernelError::TypeMismatch {
+            prim: Prim::RangeContains
+        })
+    ));
+    assert_eq!(
+        eval(&arena, ck_rng_atom, &mut BTreeMap::new(), atoms),
+        Ok(Value::atom(atoms.div_by_zero))
+    );
+}

@@ -8,10 +8,10 @@ use zed_span::Span;
 use zed_syntax::ast::{BinOp, ExprId};
 use zed_types::{
     KeyValidity, LookupOutcome, MissAtomKind, TypeId, TypeNode, classify_lookup, extract_atoms,
-    is_disjoint, is_finite_collection, is_subtype, is_valid_key_type, project_tuple_elem,
-    without_atoms,
+    is_finite_collection, is_subtype, is_valid_key_type, project_tuple_elem, without_atoms,
 };
 
+use crate::atom_bubble::merge_operand_atoms;
 use crate::calls::ResolvedCallArg;
 use crate::diag::{
     E_TYPE_MISMATCH, MismatchDiag, invalid_key_type_diag, invalid_op_diag, non_finite_op_diag,
@@ -181,11 +181,11 @@ fn check_map_ctor(
     let k_ty = env.arena.union(keys);
     let v_ty = env.arena.union(vals);
     let map_ty = env.arena.map(k_ty, v_ty);
-    if atoms.is_empty() {
+    let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &atoms);
+    if bubbled == env.arena.never {
         map_ty
     } else {
-        atoms.push(map_ty);
-        env.arena.union(atoms)
+        env.arena.union([map_ty, bubbled])
     }
 }
 
@@ -238,11 +238,11 @@ fn check_bytes_ctor(
         }
     }
     env.coll_ops.insert(call_id, CollectionOp::BytesMake);
-    if atoms.is_empty() {
+    let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &atoms);
+    if bubbled == env.arena.never {
         env.arena.bytes_ty
     } else {
-        atoms.push(env.arena.bytes_ty);
-        env.arena.union(atoms)
+        env.arena.union([env.arena.bytes_ty, bubbled])
     }
 }
 
@@ -296,17 +296,17 @@ pub(crate) fn check_index_op(
 
     if let Some(elem_ty) = try_index_tuple_const(&mut env.arena, pure_r, idx_ty) {
         let atoms_i = extract_atoms(&mut env.arena, idx_ty);
+        let bub = merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_r, atoms_i]);
         env.coll_ops.insert(id, CollectionOp::ArrayGet);
-        return env.arena.union([elem_ty, atoms_r, atoms_i]);
+        return env.arena.union([elem_ty, bub]);
     }
 
     let Some(cop) = index_coll_op(&env.arena, pure_r) else {
         if recv_ty == env.arena.any {
             env.coll_ops.insert(id, CollectionOp::ArrayGet);
             let atoms_i = extract_atoms(&mut env.arena, idx_ty);
-            return env
-                .arena
-                .union([env.arena.any, env.out_of_bounds_ty, atoms_r, atoms_i]);
+            let bub = merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_r, atoms_i]);
+            return env.arena.union([env.arena.any, env.out_of_bounds_ty, bub]);
         }
         let d = invalid_op_diag(
             &env.arena,
@@ -327,7 +327,7 @@ pub(crate) fn check_index_op(
     } else {
         let atoms_i = extract_atoms(&mut env.arena, idx_ty);
         let pure_i = without_atoms(&mut env.arena, idx_ty);
-        let bub = env.arena.union([atoms_r, atoms_i]);
+        let bub = merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_r, atoms_i]);
         if pure_i == env.arena.never {
             return bub;
         }
@@ -359,7 +359,7 @@ fn resolve_lookup_outcome(
             env.arena.union([val, miss_ty])
         }
         LookupOutcome::AlwaysMiss => {
-            if !index_carrier_compatible(&env.arena, pure_r, key_ty) {
+            if !crate::coll_seq::index_carrier_compatible(&env.arena, pure_r, key_ty) {
                 let d = invalid_op_diag(
                     &env.arena,
                     interner,
@@ -410,22 +410,33 @@ pub(crate) fn check_in_op(
             }
         }
         Some(TypeNode::Range { .. }) => {
-            if !is_subtype(&env.arena, key_ty, env.arena.int_ty).unwrap_or(false) {
+            let atoms_k = extract_atoms(&mut env.arena, key_ty);
+            let pure_k = without_atoms(&mut env.arena, key_ty);
+            if pure_k != env.arena.never
+                && !is_subtype(&env.arena, pure_k, env.arena.int_ty).unwrap_or(false)
+            {
                 let d = invalid_op_diag(
                     &env.arena,
                     interner,
                     span,
                     op_str,
-                    &[key_ty, pure_r],
+                    &[pure_k, pure_r],
                     "range membership requires an integer key",
                 );
                 push_constrained_diag(env, interner, d);
             }
-            if negated {
+            let cop = if negated {
                 CollectionOp::RangeNotContains
             } else {
                 CollectionOp::RangeContains
-            }
+            };
+            env.coll_ops.insert(id, cop);
+            let bub = merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_r, atoms_k]);
+            return if pure_k == env.arena.never {
+                bub
+            } else {
+                env.arena.union([env.arena.bool_ty, bub])
+            };
         }
         _ => {
             let d = invalid_op_diag(
@@ -472,23 +483,5 @@ fn index_coll_op(arena: &zed_types::TypeArena, recv_ty: TypeId) -> Option<Collec
         TypeNode::Morphism { .. } => Some(CollectionOp::MapGet),
         TypeNode::Set(_) => Some(CollectionOp::SetGet),
         _ => None,
-    }
-}
-
-fn index_carrier_compatible(arena: &zed_types::TypeArena, recv_ty: TypeId, idx_ty: TypeId) -> bool {
-    match arena.get(recv_ty) {
-        Some(TypeNode::Array { .. } | TypeNode::Bytes | TypeNode::Range { .. }) => {
-            is_subtype(arena, idx_ty, arena.int_ty).unwrap_or(false)
-        }
-        Some(TypeNode::Morphism { permission, .. }) => {
-            *permission == arena.never
-                || arena
-                    .carriers(idx_ty)
-                    .intersects(arena.carriers(*permission))
-        }
-        Some(TypeNode::Set(elem)) => {
-            *elem == arena.never || arena.carriers(idx_ty).intersects(arena.carriers(*elem))
-        }
-        _ => !is_disjoint(arena, recv_ty, idx_ty).unwrap_or(true),
     }
 }

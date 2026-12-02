@@ -347,3 +347,97 @@ fn oracle_ports_recording_zedrlog1_replay_and_aot_parity() -> TestRes {
     );
     Ok(())
 }
+
+#[test]
+fn oracle_r2_multi_atom_errs_map_ctor_eq_boundary_and_range_in_4way_parity() -> TestRes {
+    let cfg = OracleConfig::default();
+
+    // Negative soundness guards: unhandled `#errs`, wrong `#ok == #ok` return type,
+    // and unhandled `Range` `in` / `.contains` key atoms MUST fail check.
+    let bad_errs = "add_both(a: int | #e1, b: int | #e2) -> int = (a + b) else (#e1 | #e2) -> -1;\n\
+                    main() -> int = add_both(#e1, #e2);\n";
+    let c_bad_errs = zed_driver::compile_source("bad_errs.zed", bad_errs, Default::default())?;
+    assert!(c_bad_errs.has_errors(), "unhandled #errs must fail check");
+
+    let bad_eq = "f() -> #ok = (#ok == #ok);\nmain() -> int = 0;\n";
+    let c_bad_eq = zed_driver::compile_source("bad_eq.zed", bad_eq, Default::default())?;
+    assert!(c_bad_eq.has_errors(), "== must return bool, not bubble #ok");
+
+    let bad_rng_in = "g(d: int) -> bool = (10 div d) in (0..=5);\nmain() -> int = 0;\n";
+    let c_bad_rng_in =
+        zed_driver::compile_source("bad_rng_in.zed", bad_rng_in, Default::default())?;
+    assert!(
+        c_bad_rng_in.has_errors(),
+        "unhandled key atom in Range `in` must fail check"
+    );
+
+    let bad_rng_c = "h(d: int) -> bool = (0..=5).contains(10 div d);\nmain() -> int = 0;\n";
+    let c_bad_rng_c = zed_driver::compile_source("bad_rng_c.zed", bad_rng_c, Default::default())?;
+    assert!(
+        c_bad_rng_c.has_errors(),
+        "unhandled key atom in Range `.contains` must fail check"
+    );
+
+    // Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`, 0 leaks).
+    let src = r#"
+add_errs(a: int | #e1, b: int | #e2) -> int =
+    (a + b) else (#e1 | #e2) -> -1 else #errs(s) -> s.len;
+
+same_atom(x: int, y: int) -> int =
+    ((10 div x) + (20 div y)) else #divByZero -> -7;
+
+map_one(p: (int, int) | #err) -> int = {
+    m = Map(p) else #err -> ({ 9 -> 99 });
+    m[9] else #notFound -> (m[1] else #notFound -> -1)
+};
+
+map_two(p1: (int, int) | #e1, p2: (int, int) | #e2) -> int = {
+    m = Map(p1, p2) else (#e1 | #e2) -> ({ 0 -> -5 }) else #errs(s) -> ({ 0 -> s.len });
+    m[0] else #notFound -> (m[2] else #notFound -> -9)
+};
+
+map_mix(p: (int, int) | #err) -> int = {
+    m = Map((1, 10), p) else #err -> ({ 0 -> -3 });
+    m[0] else #notFound -> (m[2] else #notFound -> -8)
+};
+
+eq_atoms(x: int | #none, d: int) -> (bool, bool, bool) =
+    (#ok == #ok, x == #none, (10 div d) == 5);
+
+rng_in(d: int) -> (bool, bool, bool) = (
+    ((10 div d) in (0..=5)) else #divByZero -> false,
+    ((10 div d) not in (0..=5)) else #divByZero -> true,
+    (0..=5).contains(10 div d) else #divByZero -> false,
+);
+
+rng_both(k: int | #e1, lo: int | #e2) -> int = {
+    r = (lo..=5);
+    b = (k in r) else (#e1 | #e2) -> false else #errs(s) -> (s.len == 2);
+    if b { 1 } else { 0 }
+};
+
+main() -> (int, int, int, int, int, int, int, int, int, int, int, (bool, bool, bool), (bool, bool, bool), (bool, bool, bool), int) = (
+    add_errs(#e1, #e2),
+    add_errs(#e1, 5),
+    same_atom(0, 0),
+    map_one(#err),
+    map_one((1, 42)),
+    map_two(#e1, #e2),
+    map_two(#e1, (2, 25)),
+    map_two((1, 10), #e2),
+    map_two((1, 10), (2, 25)),
+    map_mix(#err),
+    map_mix((2, 77)),
+    eq_atoms(#none, 0),
+    rng_in(0),
+    rng_in(2),
+    rng_both(#e1, #e2),
+);
+"#;
+    let rep = verify_differential("r2_soundness_4way", src, &cfg)?;
+    assert_eq!(
+        rep.kernel_canonical,
+        "tuple:(int:2,int:-1,int:-7,int:99,int:42,int:2,int:-5,int:-5,int:25,int:-3,int:77,tuple:(bool:true,bool:true,bool:false),tuple:(bool:false,bool:true,bool:false),tuple:(bool:true,bool:false,bool:true),int:1)"
+    );
+    Ok(())
+}

@@ -143,6 +143,8 @@ pub enum Prim {
     BytesConcat,
     /// Range 0-based ordinal indexing `r[idx]` -> `elem | #outOfBounds`.
     RangeGet,
+    /// Range integer membership test `k in r` / `r.contains(k)`.
+    RangeContains,
     /// Range rank sub-slice `r.slice(start, end)`.
     RangeSlice,
     /// Map inversion `m.inverse` (`V ->? K | #collision`).
@@ -230,6 +232,7 @@ impl Prim {
                 | Self::BytesSlice
                 | Self::BytesConcat
                 | Self::RangeGet
+                | Self::RangeContains
                 | Self::RangeSlice
         )
     }

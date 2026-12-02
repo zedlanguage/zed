@@ -332,6 +332,28 @@ pub(crate) fn eval_range_get(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Va
     Ok(Value::Int(r.start.add(i)))
 }
 
+pub(crate) fn eval_range_contains(
+    args: Vec<Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
+    let prim = Prim::RangeContains;
+    let [rng, key] = take_n::<2>(args, prim)?;
+    if rng.is_atom() || key.is_atom() {
+        return propagate_args(
+            prim,
+            &[
+                (&rng, matches!(rng, Value::Range(_))),
+                (&key, matches!(key, Value::Int(_))),
+            ],
+            atoms,
+        );
+    }
+    let (Value::Range(r), Value::Int(k)) = (&rng, &key) else {
+        return Err(KernelError::TypeMismatch { prim });
+    };
+    Ok(Value::Bool(r.contains_int(k)))
+}
+
 pub(crate) fn eval_range_slice(
     args: Vec<Value>,
     atoms: BuiltinAtoms,

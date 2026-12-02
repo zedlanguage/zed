@@ -211,6 +211,52 @@ fn split_tagged_atom_arg(
     )
 }
 
+/// Computes the exact failure-atom union produced when strict multi-operand
+/// primitives merge simultaneously failing operands via `merge_failure_atoms`.
+#[must_use]
+pub fn merge_operand_atoms(
+    arena: &mut TypeArena,
+    errs_sym: SymId,
+    operand_atoms: &[TypeId],
+) -> TypeId {
+    let present: Vec<TypeId> = operand_atoms
+        .iter()
+        .copied()
+        .filter(|&a| a != arena.never)
+        .collect();
+    match present.as_slice() {
+        [] => return arena.never,
+        [only] => return *only,
+        _ => {}
+    }
+    let base_union = arena.union(present);
+    if matches!(arena.get(base_union), Some(TypeNode::Atom(_))) {
+        return base_union;
+    }
+    let mut elem_parts = Vec::new();
+    let mut stack = vec![base_union];
+    while let Some(cur) = stack.pop() {
+        match arena.get(cur).cloned() {
+            Some(TypeNode::Union(ms)) => stack.extend(ms.iter().copied()),
+            Some(TypeNode::AtomPayload { tag, payload }) if tag == errs_sym => {
+                if let Some(TypeNode::Set(inner)) = arena.get(payload).cloned() {
+                    elem_parts.push(inner);
+                } else {
+                    elem_parts.push(arena.any_atom);
+                }
+            }
+            _ => elem_parts.push(cur),
+        }
+    }
+    let elem_ty = arena.union(elem_parts);
+    if matches!(arena.get(elem_ty), Some(TypeNode::Atom(_))) {
+        return base_union;
+    }
+    let set_ty = arena.set(elem_ty);
+    let errs_ty = arena.atom_payload(errs_sym, set_ty);
+    arena.union([base_union, errs_ty])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +312,41 @@ mod tests {
         let arg_inter = arena.union([int_ty, only_ok_via_any]);
         let exp_ok_all = arena.union([int_ty, ok_all]);
         assert!(split_arg_atoms(&mut arena, arg_inter, exp_ok_all).is_none());
+    }
+
+    #[test]
+    fn merge_operand_atoms_covers_all_collapse_and_errs_branches() {
+        let mut arena = TypeArena::new();
+        let (int_ty, any_atom) = (arena.int_ty, arena.any_atom);
+        let (ok, bad, errs) = (SymId(1), SymId(2), SymId(99));
+        let ok_ty = arena.atom(ok);
+        let bad_ty = arena.atom(bad);
+        assert_eq!(merge_operand_atoms(&mut arena, errs, &[]), arena.never);
+        assert_eq!(merge_operand_atoms(&mut arena, errs, &[ok_ty]), ok_ty);
+        assert_eq!(
+            merge_operand_atoms(&mut arena, errs, &[ok_ty, ok_ty]),
+            ok_ty
+        );
+        let merged = merge_operand_atoms(&mut arena, errs, &[ok_ty, bad_ty]);
+        let u_ob = arena.union([ok_ty, bad_ty]);
+        let set_ob = arena.set(u_ob);
+        let errs_ob = arena.atom_payload(errs, set_ob);
+        let exp_merged = arena.union([ok_ty, bad_ty, errs_ob]);
+        assert_eq!(merged, exp_merged);
+        let set_ok = arena.set(ok_ty);
+        let errs_ok_only = arena.atom_payload(errs, set_ok);
+        assert_eq!(
+            merge_operand_atoms(&mut arena, errs, &[errs_ok_only, ok_ty]),
+            arena.union([errs_ok_only, ok_ty])
+        );
+        let errs_non_set = arena.atom_payload(errs, int_ty);
+        let merged_non_set = merge_operand_atoms(&mut arena, errs, &[errs_non_set, bad_ty]);
+        let u_any = arena.union([any_atom, bad_ty]);
+        let set_any = arena.set(u_any);
+        let errs_any = arena.atom_payload(errs, set_any);
+        assert_eq!(
+            merged_non_set,
+            arena.union([errs_non_set, bad_ty, errs_any])
+        );
     }
 }

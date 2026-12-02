@@ -10,6 +10,7 @@ use zed_types::{
     LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, is_subtype, without_atoms,
 };
 
+use crate::atom_bubble::merge_operand_atoms;
 use crate::calls::ResolvedCallArg;
 use crate::coll_ops::{CollectionOp, check_key_type, miss_atom_ty};
 use crate::coll_seq::{
@@ -67,11 +68,11 @@ pub(crate) fn try_check_coll_method(
     if atoms_r != env.arena.never {
         atoms.push(atoms_r);
     }
-    if atoms.is_empty() {
+    let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &atoms);
+    if bubbled == env.arena.never {
         Some(core)
     } else {
-        atoms.push(core);
-        Some(env.arena.union(atoms))
+        Some(env.arena.union([core, bubbled]))
     }
 }
 

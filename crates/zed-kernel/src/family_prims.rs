@@ -104,9 +104,14 @@ impl EvalSession<'_, '_> {
             Value::Family(entries) => {
                 Ok(EvalOutcome::Value(Value::Bool(entries.contains_key(key))))
             }
-            Value::Range(r) => Ok(EvalOutcome::Value(Value::Bool(
-                matches!(key, Value::Int(k) if r.contains_int(k)),
-            ))),
+            Value::Range(r) => {
+                if key.is_atom() {
+                    return Ok(EvalOutcome::Value(key.clone()));
+                }
+                Ok(EvalOutcome::Value(Value::Bool(
+                    matches!(key, Value::Int(k) if r.contains_int(k)),
+                )))
+            }
             Value::Lazy(fid) if self.families.is_family_value(fam_val) => self
                 .family_contains_key(*fid, key)
                 .map(|b| EvalOutcome::Value(Value::Bool(b))),

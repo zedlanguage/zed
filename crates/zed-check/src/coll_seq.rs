@@ -185,11 +185,15 @@ pub(crate) fn check_range_method(
             Some((atoms, env.arena.union([elem, env.out_of_bounds_ty])))
         }
         "contains" => {
-            if expect_arity(env, name, 1, args.len(), span) {
-                require_int(env, interner, name, args[0].ty, args[0].span);
-            }
+            let atoms = if expect_arity(env, name, 1, args.len(), span) {
+                let (a, k_p) = split_arg(env, args[0].ty);
+                require_int(env, interner, name, k_p, args[0].span);
+                a
+            } else {
+                Vec::new()
+            };
             env.coll_ops.insert(call_id, CollectionOp::RangeContains);
-            Some((Vec::new(), env.arena.bool_ty))
+            Some((atoms, env.arena.bool_ty))
         }
         "slice" => {
             let atoms = check_slice_args(env, interner, args, span);
@@ -287,4 +291,26 @@ pub(crate) fn split_arg(env: &mut TypeEnv, ty: TypeId) -> (Vec<TypeId>, TypeId) 
         vec![a]
     };
     (atoms, p)
+}
+
+pub(crate) fn index_carrier_compatible(
+    arena: &zed_types::TypeArena,
+    recv_ty: TypeId,
+    idx_ty: TypeId,
+) -> bool {
+    match arena.get(recv_ty) {
+        Some(TypeNode::Array { .. } | TypeNode::Bytes | TypeNode::Range { .. }) => {
+            is_subtype(arena, idx_ty, arena.int_ty).unwrap_or(false)
+        }
+        Some(TypeNode::Morphism { permission, .. }) => {
+            *permission == arena.never
+                || arena
+                    .carriers(idx_ty)
+                    .intersects(arena.carriers(*permission))
+        }
+        Some(TypeNode::Set(elem)) => {
+            *elem == arena.never || arena.carriers(idx_ty).intersects(arena.carriers(*elem))
+        }
+        _ => !zed_types::is_disjoint(arena, recv_ty, idx_ty).unwrap_or(true),
+    }
 }

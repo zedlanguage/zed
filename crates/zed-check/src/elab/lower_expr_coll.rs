@@ -3,7 +3,7 @@
 
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId};
-use zed_zir::{EdgeFact, PrimOp, ValueId, ZirType};
+use zed_zir::{EdgeFact, PrimOp, RegionKind, ValueId, ZirType};
 
 use crate::coll_ops::CollectionOp;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
@@ -150,35 +150,103 @@ fn finish_map_make(
 ) -> ValueId {
     let total: usize = entries.iter().map(|&inl| if inl { 2 } else { 1 }).sum();
     let raw = drain_vals(vals, total);
-    let mut pairs = Vec::with_capacity(entries.len() * 2);
+    if entries.iter().all(|&inl| inl) {
+        return ctx.emit_prim(ctx.cur_region, PrimOp::MapMake, &raw, fact, span);
+    }
+    let bf = EdgeFact::typed(ZirType::Bool);
+    if entries == [false] {
+        let pair = raw[0];
+        let is_atom = ctx.emit_prim(ctx.cur_region, PrimOp::IsAnyAtom, &[pair], bf, span);
+        let saved = ctx.cur_region;
+        let (ok_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        let (err_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        ctx.cur_region = ok_br;
+        let k = ctx.emit_prim(
+            ok_br,
+            PrimOp::TupleGet(0),
+            &[pair],
+            EdgeFact::unknown(),
+            span,
+        );
+        let v = ctx.emit_prim(
+            ok_br,
+            PrimOp::TupleGet(1),
+            &[pair],
+            EdgeFact::unknown(),
+            span,
+        );
+        let m = ctx.emit_prim(ok_br, PrimOp::MapMake, &[k, v], fact.clone(), span);
+        ctx.set_region_results(ok_br, &[m]);
+        ctx.set_region_results(err_br, &[pair]);
+        ctx.cur_region = saved;
+        return ctx.emit_gamma(saved, is_atom, &[], &[ok_br, err_br], &fact, span);
+    }
+    let mut acc = ctx.emit_prim(ctx.cur_region, PrimOp::MapMake, &[], fact.clone(), span);
     let mut idx = 0usize;
     for &inl in entries {
         if inl {
-            pairs.push(raw[idx]);
-            pairs.push(raw[idx + 1]);
+            let (k, v) = (raw[idx], raw[idx + 1]);
             idx += 2;
+            acc = ctx.emit_prim(
+                ctx.cur_region,
+                PrimOp::MapSet,
+                &[acc, k, v],
+                fact.clone(),
+                span,
+            );
         } else {
             let pair = raw[idx];
             idx += 1;
-            let k = ctx.emit_prim(
-                ctx.cur_region,
-                PrimOp::TupleGet(0),
-                &[pair],
-                EdgeFact::unknown(),
-                span,
-            );
-            let v = ctx.emit_prim(
-                ctx.cur_region,
-                PrimOp::TupleGet(1),
-                &[pair],
-                EdgeFact::unknown(),
-                span,
-            );
-            pairs.push(k);
-            pairs.push(v);
+            acc = emit_map_pair_step(ctx, acc, pair, &fact, &bf, span);
         }
     }
-    ctx.emit_prim(ctx.cur_region, PrimOp::MapMake, &pairs, fact, span)
+    acc
+}
+
+fn emit_map_pair_step(
+    ctx: &mut ZirLowerer<'_>,
+    acc: ValueId,
+    pair: ValueId,
+    fact: &EdgeFact,
+    bf: &EdgeFact,
+    span: Span,
+) -> ValueId {
+    let saved = ctx.cur_region;
+    let is_atom = ctx.emit_prim(saved, PrimOp::IsAnyAtom, &[pair], bf.clone(), span);
+    let (ok_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let (err_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.cur_region = ok_br;
+    let k = ctx.emit_prim(
+        ok_br,
+        PrimOp::TupleGet(0),
+        &[pair],
+        EdgeFact::unknown(),
+        span,
+    );
+    let v = ctx.emit_prim(
+        ok_br,
+        PrimOp::TupleGet(1),
+        &[pair],
+        EdgeFact::unknown(),
+        span,
+    );
+    let ins = ctx.emit_prim(ok_br, PrimOp::MapSet, &[acc, k, v], fact.clone(), span);
+    ctx.set_region_results(ok_br, &[ins]);
+
+    ctx.cur_region = err_br;
+    let acc_atom = ctx.emit_prim(err_br, PrimOp::IsAnyAtom, &[acc], bf.clone(), span);
+    let (keep_pair, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let (merge_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(keep_pair, &[pair]);
+    ctx.cur_region = merge_br;
+    let merged = ctx.emit_prim(merge_br, PrimOp::SetUnion, &[acc, pair], fact.clone(), span);
+    ctx.set_region_results(merge_br, &[merged]);
+    ctx.cur_region = err_br;
+    let err_out = ctx.emit_gamma(err_br, acc_atom, &[], &[keep_pair, merge_br], fact, span);
+    ctx.set_region_results(err_br, &[err_out]);
+
+    ctx.cur_region = saved;
+    ctx.emit_gamma(saved, is_atom, &[], &[ok_br, err_br], fact, span)
 }
 
 fn enter_map_make(

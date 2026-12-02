@@ -182,9 +182,7 @@ pub struct TypeEnv {
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
     /// Per-call runtime atom-bubbling policies in formal parameter slot order.
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
-    /// Per-pattern runtime guard and field-ordering plans.
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
-    /// Resolved built-in collection operations keyed by expression id.
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) remaps: RemapTable,
     pub(crate) orders: OrderTable,
@@ -203,11 +201,8 @@ pub struct TypeEnv {
     pub binder_defs: FastHashMap<(SymId, Span), DefId>,
     /// Active lexical `SymId -> DefId` table (undo-tracked for punned args).
     pub scope_syms: FastHashMap<SymId, DefId>,
-    /// `O(1)` lookup from [`DefId`] to its resolved [`SymId`] name.
     pub(crate) def_names: DenseMap<DefId, SymId>,
-    /// Undo-tracked stack of unique actively branch-narrowed [`DefId`]s (`O(1)` rollback).
     pub(crate) narrowed_stack: Vec<DefId>,
-    /// Undo-tracked stack of function-local refined `(SymId, DefId)` bindings (`O(1)` rollback).
     pub(crate) refined_local_stack: Vec<(SymId, DefId)>,
     /// `O(1)` lookup for division-by-zero origin spans (feeds verified repairs).
     pub div_origins: FastHashMap<u32, DivZeroOrigin>,
@@ -227,6 +222,8 @@ pub struct TypeEnv {
     pub empty_sym: SymId,
     /// Pre-interned `#empty` atom type.
     pub empty_ty: TypeId,
+    /// Pre-interned `#errs` multi-failure atom symbol.
+    pub errs_sym: SymId,
     /// True when the active narrowed branch is statically unreachable.
     pub unreachable: bool,
     /// Collected structured diagnostics (stored as flat `Vec` for `O(1)` tx truncation).
@@ -242,12 +239,12 @@ impl TypeEnv {
         let mut arena = TypeArena::new();
         let (div_by_zero_sym, out_of_bounds_sym) =
             (interner.intern("divByZero"), interner.intern("outOfBounds"));
-        let (not_found_sym, empty_sym) = (interner.intern("notFound"), interner.intern("empty"));
+        let not_found_sym = interner.intern("notFound");
+        let (empty_sym, errs_sym) = (interner.intern("empty"), interner.intern("errs"));
         let (div_by_zero_ty, out_of_bounds_ty) =
             (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
         let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
         let remaps = RemapTable::new(&mut arena, interner);
-
         let mut env = Self {
             arena,
             def_types: DenseMap::new(),
@@ -289,6 +286,7 @@ impl TypeEnv {
             not_found_ty,
             empty_sym,
             empty_ty,
+            errs_sym,
             unreachable: false,
             diags: Vec::new(),
             tx: TrialTx::new(),

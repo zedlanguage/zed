@@ -2,7 +2,7 @@
 //! indexing, membership (`in` / `not in`), concatenation, methods, and
 //! properties (`R3-01` Track B).
 
-use zed_kernel::{Prim, Term, TermId, Value};
+use zed_kernel::{MatchArm, Pattern, Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
@@ -91,49 +91,7 @@ pub(crate) fn run_kcoll_step(
             Ok(())
         }
         KCollStep::Map { entries, span } => {
-            let total: usize = entries.iter().map(|&inl| if inl { 2 } else { 1 }).sum();
-            let raw = drain_terms(vals, total);
-            let mut pairs = Vec::with_capacity(entries.len() * 2);
-            let mut idx = 0usize;
-            for inl in entries {
-                if inl {
-                    pairs.push(raw[idx]);
-                    pairs.push(raw[idx + 1]);
-                    idx += 2;
-                } else {
-                    let pair = raw[idx];
-                    idx += 1;
-                    let i0 = ctx
-                        .arena
-                        .alloc_spanned(Term::Lit(Value::Int(Int::zero())), span);
-                    let i1 = ctx
-                        .arena
-                        .alloc_spanned(Term::Lit(Value::Int(Int::one())), span);
-                    let k = ctx.arena.alloc_spanned(
-                        Term::Prim {
-                            prim: Prim::TupleGet,
-                            args: vec![pair, i0],
-                        },
-                        span,
-                    );
-                    let v = ctx.arena.alloc_spanned(
-                        Term::Prim {
-                            prim: Prim::TupleGet,
-                            args: vec![pair, i1],
-                        },
-                        span,
-                    );
-                    pairs.push(k);
-                    pairs.push(v);
-                }
-            }
-            let out = ctx.arena.alloc_spanned(
-                Term::Prim {
-                    prim: Prim::MapMake,
-                    args: pairs,
-                },
-                span,
-            );
+            let out = finish_kmap_make(ctx, &entries, span, vals);
             vals.push(out);
             Ok(())
         }
@@ -196,12 +154,12 @@ fn emit_kcoll_prim(
         CollectionOp::MapLen | CollectionOp::SetLen | CollectionOp::RangeLen => {
             (Prim::Count, false, false)
         }
-        CollectionOp::MapContains | CollectionOp::SetContains | CollectionOp::RangeContains => {
-            (Prim::ContainsKey, true, false)
+        CollectionOp::MapContains | CollectionOp::SetContains => (Prim::ContainsKey, true, false),
+        CollectionOp::MapNotContains | CollectionOp::SetNotContains => {
+            (Prim::ContainsKey, true, true)
         }
-        CollectionOp::MapNotContains
-        | CollectionOp::SetNotContains
-        | CollectionOp::RangeNotContains => (Prim::ContainsKey, true, true),
+        CollectionOp::RangeContains => (Prim::RangeContains, false, false),
+        CollectionOp::RangeNotContains => (Prim::RangeContains, false, true),
         CollectionOp::MapKeys => (Prim::MapKeys, false, false),
         CollectionOp::MapValues => (Prim::MapValues, false, false),
         CollectionOp::SetMake => (Prim::SetMake, false, false),
@@ -241,4 +199,122 @@ fn emit_kcoll_prim(
     } else {
         inner
     }
+}
+
+fn finish_kmap_make(
+    ctx: &mut KernelLowerer<'_>,
+    entries: &[bool],
+    span: Span,
+    vals: &mut Vec<TermId>,
+) -> TermId {
+    let total: usize = entries.iter().map(|&inl| if inl { 2 } else { 1 }).sum();
+    let raw = drain_terms(vals, total);
+    if entries.iter().all(|&inl| inl) {
+        return ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::MapMake,
+                args: raw,
+            },
+            span,
+        );
+    }
+    let mut acc = ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::MapMake,
+            args: Vec::new(),
+        },
+        span,
+    );
+    let mut idx = 0usize;
+    for &inl in entries {
+        if inl {
+            let (k, v) = (raw[idx], raw[idx + 1]);
+            idx += 2;
+            acc = ctx.arena.alloc_spanned(
+                Term::Prim {
+                    prim: Prim::MapSet,
+                    args: vec![acc, k, v],
+                },
+                span,
+            );
+        } else {
+            let pair = raw[idx];
+            idx += 1;
+            acc = emit_kmap_pair_step(ctx, acc, pair, span);
+        }
+    }
+    acc
+}
+
+fn kprim(ctx: &mut KernelLowerer<'_>, prim: Prim, args: Vec<TermId>, span: Span) -> TermId {
+    ctx.arena.alloc_spanned(Term::Prim { prim, args }, span)
+}
+
+fn emit_kmap_pair_step(
+    ctx: &mut KernelLowerer<'_>,
+    acc: TermId,
+    pair: TermId,
+    span: Span,
+) -> TermId {
+    let (acc_sym, pair_sym) = (ctx.fresh_sym(), ctx.fresh_sym());
+    let av = ctx.arena.alloc_spanned(Term::Var(acc_sym), span);
+    let pv = ctx.arena.alloc_spanned(Term::Var(pair_sym), span);
+    let i0 = ctx
+        .arena
+        .alloc_spanned(Term::Lit(Value::Int(Int::zero())), span);
+    let i1 = ctx
+        .arena
+        .alloc_spanned(Term::Lit(Value::Int(Int::one())), span);
+    let k = kprim(ctx, Prim::TupleGet, vec![pv, i0], span);
+    let v = kprim(ctx, Prim::TupleGet, vec![pv, i1], span);
+    let ok_body = kprim(ctx, Prim::MapSet, vec![av, k, v], span);
+    let merged = kprim(ctx, Prim::SetUnion, vec![av, pv], span);
+    let on_atom = ctx.arena.alloc_spanned(
+        Term::Match {
+            scrutinee: av,
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::AnyAtom(None),
+                    body: merged,
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body: pv,
+                },
+            ],
+        },
+        span,
+    );
+    let m_pair = ctx.arena.alloc_spanned(
+        Term::Match {
+            scrutinee: pv,
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::AnyAtom(None),
+                    body: on_atom,
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body: ok_body,
+                },
+            ],
+        },
+        span,
+    );
+    let inner = ctx.arena.alloc_spanned(
+        Term::Let {
+            name: pair_sym,
+            value: pair,
+            body: m_pair,
+        },
+        span,
+    );
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: acc_sym,
+            value: acc,
+            body: inner,
+        },
+        span,
+    )
 }

@@ -12,6 +12,7 @@ use zed_types::{
     FloatDomain, TypeArena, TypeId, TypeNode, extract_atoms, is_disjoint, is_subtype, without_atoms,
 };
 
+use crate::atom_bubble::merge_operand_atoms;
 use crate::coll_ops::{CollectionOp, check_eq_finiteness, check_in_op};
 use crate::diag::invalid_op_diag;
 use crate::diag_constraints::push_constrained_diag;
@@ -130,9 +131,24 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
             input.span,
         );
     }
+    if matches!(input.op, BinOp::Eq | BinOp::Ne) {
+        check_eq_finiteness(
+            env,
+            interner,
+            input.op,
+            input.lhs_ty,
+            input.rhs_ty,
+            input.span,
+        );
+        return env.arena.bool_ty;
+    }
     let atoms_l = extract_atoms(&mut env.arena, input.lhs_ty);
     let atoms_r = extract_atoms(&mut env.arena, input.rhs_ty);
-    let bubbled = env.arena.union([atoms_l, atoms_r]);
+    let bubbled = if matches!(input.op, BinOp::And | BinOp::Or) {
+        env.arena.union([atoms_l, atoms_r])
+    } else {
+        merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_l, atoms_r])
+    };
     let pure_l = without_atoms(&mut env.arena, input.lhs_ty);
     let pure_r = without_atoms(&mut env.arena, input.rhs_ty);
     if pure_l == env.arena.never || pure_r == env.arena.never {
@@ -141,10 +157,6 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
     let core = match input.op {
         BinOp::And | BinOp::Or => {
             synth_logical(env, interner, input.op, pure_l, pure_r, input.span)
-        }
-        BinOp::Eq | BinOp::Ne => {
-            check_eq_finiteness(env, interner, input.op, pure_l, pure_r, input.span);
-            env.arena.bool_ty
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             synth_ordering(env, interner, input.op, pure_l, pure_r, input.span)
@@ -157,7 +169,7 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
         | BinOp::IntDiv
         | BinOp::Mod
         | BinOp::Pow => synth_arith(env, interner, input, pure_l, pure_r),
-        BinOp::In | BinOp::NotIn | BinOp::Reduce => env.arena.any,
+        BinOp::In | BinOp::NotIn | BinOp::Eq | BinOp::Ne | BinOp::Reduce => env.arena.any,
     };
     if bubbled == env.arena.never {
         core
@@ -209,7 +221,7 @@ pub fn synth_range(
         ),
         None => (env.arena.int_ty, env.arena.never),
     };
-    let bubbled = env.arena.union([atoms_s, atoms_e]);
+    let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_s, atoms_e]);
     let elem = match (
         extract_int_domain(&env.arena, pure_s),
         end_ty.and_then(|_| extract_int_domain(&env.arena, pure_e)),

@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::coll_seq_prims::{eval_array_prim, eval_bytes_prim, eval_range_get, eval_range_slice};
+use crate::coll_seq_prims::{
+    eval_array_prim, eval_bytes_prim, eval_range_contains, eval_range_get, eval_range_slice,
+};
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
 use crate::family::LazyFamilyNode;
@@ -39,6 +41,7 @@ impl EvalSession<'_, '_> {
             | Prim::BytesSlice
             | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms)?,
             Prim::RangeGet => eval_range_get(args, self.atoms)?,
+            Prim::RangeContains => eval_range_contains(args, self.atoms)?,
             Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
             Prim::MapMake => eval_coll_make(true, prim, args)?,
             Prim::SetMake => eval_coll_make(false, prim, args)?,
