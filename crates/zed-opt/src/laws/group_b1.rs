@@ -1,6 +1,9 @@
 //! Group B1 laws (Laws 7–9): `EmptyFold`, `SingletonFold`, and `FoldDisjointUnion`
 //! (strictly guarded against IEEE-754 float reassociation).
 
+use std::hash::{Hash, Hasher};
+
+use zed_hash::FxHashSet;
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
 use zed_zir::{ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
@@ -277,19 +280,21 @@ fn try_fold_disjoint_one(
     else {
         return;
     };
-    let set_safe = u_op != PrimOp::SetUnion
-        || idempotent
-        || static_disjoint_sets(module, idx, u_in[0], u_in[1]);
     if batch.is_dead(u_nid)
-        || !set_safe
-        || !is_pure_total_node(module, idx, u_nid)
         || u_in.len() != 2
+        || !is_pure_total_node(module, idx, u_nid)
         || !debug_filter_allows(
             AlgebraLawId::FoldDisjointUnion,
             &[node_span(module, u_nid), sp_n],
             config,
         )
     {
+        return;
+    }
+    let set_safe = u_op != PrimOp::SetUnion
+        || idempotent
+        || static_disjoint_sets(module, idx, u_in[0], u_in[1]);
+    if !set_safe {
         return;
     }
     emit_split_fold(
@@ -326,6 +331,26 @@ fn match_fold_disjoint(
         .map(|u_nid| (out_fact, comb_prim, spec.props.idempotent, u_nid))
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ConstKey<'a>(pub(crate) &'a ConstVal);
+
+impl Hash for ConstKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self.0).hash(state);
+        match self.0 {
+            ConstVal::Unit => {}
+            ConstVal::Bool(b) => b.hash(state),
+            ConstVal::Int(i) => i.hash(state),
+            ConstVal::Rat(r) => r.hash(state),
+            ConstVal::F64(f) => f.to_bits().hash(state),
+            ConstVal::F32(f) => f.to_bits().hash(state),
+            ConstVal::Str(s) => s.hash(state),
+            ConstVal::Bytes(b) => b.hash(state),
+            ConstVal::Atom(sym) => sym.hash(state),
+        }
+    }
+}
+
 fn static_disjoint_sets(module: &ZirModule, idx: &ModuleIndex, a: ValueId, b: ValueId) -> bool {
     let const_elems = |vid: ValueId| -> Option<Vec<&ConstVal>> {
         let p = idx.producer(vid)?;
@@ -341,7 +366,8 @@ fn static_disjoint_sets(module: &ZirModule, idx: &ModuleIndex, a: ValueId, b: Va
     let (Some(sa), Some(sb)) = (const_elems(a), const_elems(b)) else {
         return false;
     };
-    sa.iter().all(|ca| !sb.contains(ca))
+    let sb_set: FxHashSet<ConstKey<'_>> = sb.into_iter().map(ConstKey).collect();
+    sa.into_iter().all(|ca| !sb_set.contains(&ConstKey(ca)))
 }
 
 #[expect(
@@ -415,4 +441,28 @@ fn static_singleton_collection(
     };
     let inputs = module.node_inputs(prod)?;
     (inputs.len() == 1).then(|| (op, inputs[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::SymId;
+    use zed_num::{CanonF32, CanonF64, Int, Rat};
+
+    #[test]
+    fn const_key_hashes_all_const_val_variants() {
+        let vals = [
+            ConstVal::Unit,
+            ConstVal::Bool(true),
+            ConstVal::Int(Int::from(7)),
+            ConstVal::Rat(Rat::from_int(Int::from(3))),
+            ConstVal::F64(CanonF64::new(1.5)),
+            ConstVal::F32(CanonF32::new(2.5)),
+            ConstVal::Str("hi".to_owned()),
+            ConstVal::Bytes(vec![1, 2]),
+            ConstVal::Atom(SymId(4)),
+        ];
+        let set: FxHashSet<ConstKey<'_>> = vals.iter().map(ConstKey).collect();
+        assert_eq!(set.len(), vals.len());
+    }
 }

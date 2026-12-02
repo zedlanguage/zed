@@ -1,5 +1,6 @@
 //! Group D1 laws (Laws 19–21): `EmptySingletonFam`, `DiscardFamFusion`, and `JoinEquivalence`.
 
+use zed_hash::FxHashSet;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
@@ -9,6 +10,7 @@ use zed_zir::{
 
 use super::clone::node_span;
 use super::group_a1::collect_prim_nodes;
+use super::group_b1::ConstKey;
 use super::group_b2::{const_i64, static_empty_collection};
 use super::guards::{debug_filter_allows, is_pure_total_node, is_pure_total_region};
 use super::index::{ModuleIndex, RewriteBatch};
@@ -83,13 +85,7 @@ fn simplify_empty_singleton(
             simplify_small_len(module, idx, batch, rid, anchor, op, inputs[0], span)
         }
         PrimOp::ArrayConcat | PrimOp::SeqConcat | PrimOp::SetUnion if inputs.len() == 2 => {
-            if static_empty_collection(module, idx, inputs[0]).is_some() {
-                Some(batch.resolve(inputs[1]))
-            } else if static_empty_collection(module, idx, inputs[1]).is_some() {
-                Some(batch.resolve(inputs[0]))
-            } else {
-                None
-            }
+            simplify_empty_binary_coll(module, idx, batch, op, inputs[0], inputs[1])
         }
         PrimOp::MapGet if inputs.len() == 2 => simplify_small_map_get(
             module, idx, config, batch, rid, anchor, inputs[0], inputs[1], span,
@@ -106,6 +102,35 @@ fn simplify_empty_singleton(
                 .then(|| batch.resolve(elems[0]))
         }
         _ => None,
+    }
+}
+
+fn simplify_empty_binary_coll(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    batch: &RewriteBatch,
+    op: PrimOp,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Option<ValueId> {
+    let expected_empty = match op {
+        PrimOp::ArrayConcat => PrimOp::ArrayMake,
+        PrimOp::SeqConcat => PrimOp::SeqMake,
+        _ => PrimOp::SetMake,
+    };
+    let surviving_ok = |vid: ValueId| {
+        module.edge_fact(vid).is_some_and(|f| match op {
+            PrimOp::ArrayConcat | PrimOp::SeqConcat => matches!(f.ty, ZirType::Array(_)),
+            _ => matches!(f.ty, ZirType::Set(_)),
+        })
+    };
+    if static_empty_collection(module, idx, lhs) == Some(expected_empty) && surviving_ok(rhs) {
+        Some(batch.resolve(rhs))
+    } else if static_empty_collection(module, idx, rhs) == Some(expected_empty) && surviving_ok(lhs)
+    {
+        Some(batch.resolve(lhs))
+    } else {
+        None
     }
 }
 
@@ -282,13 +307,17 @@ fn filter_static_fam(
 ) -> Option<ValueId> {
     match module.nodes.get(fam_nid)?.kind {
         NodeKind::Prim(PrimOp::MapMake) if fam_in.len() % 2 == 0 => {
+            let key_only = pred.arity == 2 && pred.arg_idx == 0;
+            let value_dependent = !key_only && matches!(pred.kind, StaticPredKind::Cmp(..));
+            if fam_in.len() >= 4
+                && value_dependent
+                && !map_keys_statically_distinct(module, idx, fam_in)
+            {
+                return None;
+            }
             let mut kept = Vec::new();
             for &[k_vid, v_vid] in fam_in.as_chunks::<2>().0 {
-                let target = if pred.arity == 2 && pred.arg_idx == 0 {
-                    k_vid
-                } else {
-                    v_vid
-                };
+                let target = if key_only { k_vid } else { v_vid };
                 if eval_static_pred(module, idx, &pred, target)? {
                     kept.push(batch.resolve(k_vid));
                     kept.push(batch.resolve(v_vid));
@@ -323,6 +352,19 @@ fn filter_static_fam(
         }
         _ => None,
     }
+}
+
+fn map_keys_statically_distinct(module: &ZirModule, idx: &ModuleIndex, fam_in: &[ValueId]) -> bool {
+    let mut seen = FxHashSet::default();
+    for &[k_vid, _] in fam_in.as_chunks::<2>().0 {
+        let Some(k_const) = idx.const_of(module, k_vid) else {
+            return false;
+        };
+        if !seen.insert(ConstKey(k_const)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn value_pure_total(module: &ZirModule, idx: &ModuleIndex, v: ValueId) -> bool {

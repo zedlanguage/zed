@@ -256,16 +256,16 @@ pub(crate) fn check_port_commutation(
     let ((n1, p1), (n2, p2)) = (first, second);
     let (pol1, pol2) = (config.port_policy(p1), config.port_policy(p2));
     if p1 != p2 {
-        if pol1 == PortCommutativity::None || pol2 == PortCommutativity::None {
-            return None;
-        }
-        if matches!(pol1, PortCommutativity::Interchangeable)
-            || matches!(pol2, PortCommutativity::Interchangeable)
-        {
-            return (!in_theta).then_some((PortCommutativity::Interchangeable, None));
-        }
-        return (pol1 == PortCommutativity::All && pol2 == PortCommutativity::All)
-            .then_some((PortCommutativity::All, None));
+        return match (pol1, pol2) {
+            (PortCommutativity::All, PortCommutativity::All) => {
+                Some((PortCommutativity::All, None))
+            }
+            (
+                PortCommutativity::All | PortCommutativity::Interchangeable,
+                PortCommutativity::All | PortCommutativity::Interchangeable,
+            ) => (!in_theta).then_some((PortCommutativity::Interchangeable, None)),
+            _ => None,
+        };
     }
     match pol1 {
         PortCommutativity::None => None,
@@ -346,5 +346,31 @@ mod tests {
         assert!(prove_in_half_open_range(&Int::from(-1), &Int::zero(), &Int::from(5)).is_none());
         assert!(prove_in_half_open_range(&Int::from(5), &Int::zero(), &Int::from(5)).is_none());
         assert!(prove_in_half_open_range(&Int::from(2), &Int::zero(), &Int::from(5)).is_some());
+    }
+
+    #[test]
+    fn compose_certs_handles_missing_and_injective_invertibility() {
+        let interner = Interner::new();
+        let make = |inv| ZirInjectivityCert {
+            catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+            entry: ZirCatalogEntry::StrictMonotone,
+            invertibility: inv,
+            requires_collision_atom: false,
+            digest: zed_hash::Digest::ZERO,
+            detail: ZirWitnessDetail::MonotoneIntAffine {
+                slope: Int::from(2),
+                offset: Int::one(),
+            },
+            sub_witnesses: Vec::new(),
+        };
+        let inj = make(ZirEdgeInvertibility::Injective);
+        let bij = make(ZirEdgeInvertibility::Bijective);
+        assert!(compose_certs(None, Some(&bij), &interner).is_none());
+        assert!(compose_certs(Some(&bij), None, &interner).is_none());
+        let composed = compose_certs(Some(&inj), Some(&bij), &interner);
+        assert_eq!(
+            composed.map(|c| c.invertibility),
+            Some(ZirEdgeInvertibility::Injective)
+        );
     }
 }

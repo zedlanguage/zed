@@ -4,8 +4,6 @@
 use zed_verify::AlgebraLawId;
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ZirModule, ZirType};
 
-use crate::fold_plan::MonoidOp;
-
 use super::clone::node_span;
 use super::group_a1::collect_prim_nodes;
 use super::group_b2::{classify_scan_monoid, const_i64, is_collection_type};
@@ -16,7 +14,8 @@ use super::{LawConfig, LawWitnessDetail};
 
 /// Law 28 (`OrderReversalDualFold`): Eliminates `SeqSort(REVERSE_ONLY)` feeding
 /// a scalar fold over an exact commutative associative monoid (STRICTLY refusing
-/// IEEE `f64`/`f32`, non-commutative combiners, and atom-admitting `And`/`Or`).
+/// IEEE `f64`/`f32`, non-commutative combiners, and atom-admitting element or
+/// output types across all monoids).
 pub(crate) fn apply_order_reversal_dual_fold(
     module: &mut ZirModule,
     idx: &ModuleIndex,
@@ -51,12 +50,11 @@ fn match_dual_fold(
     }
     let flags = const_i64(module, idx, inputs[1]).unwrap_or(0);
     let (spec, _) = classify_scan_monoid(module, idx, inputs[2], flags, out_ty)?;
-    let elem_safe = !matches!(spec.op, MonoidOp::And | MonoidOp::Or)
-        || (!type_admits_atom(out_ty)
-            && module.edge_fact(inputs[0]).is_some_and(|f| match &f.ty {
-                ZirType::Array(t) | ZirType::Set(t) | ZirType::Range(t) => !type_admits_atom(t),
-                _ => false,
-            }));
+    let elem_safe = !type_admits_atom(out_ty)
+        && module.edge_fact(inputs[0]).is_some_and(|f| match &f.ty {
+            ZirType::Array(t) | ZirType::Set(t) | ZirType::Range(t) => !type_admits_atom(t),
+            _ => false,
+        });
     let rev_nid =
         (spec.props.exact && spec.props.associative && spec.props.commutative && elem_safe)
             .then(|| idx.producer(inputs[0]))
