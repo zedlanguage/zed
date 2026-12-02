@@ -67,6 +67,9 @@ pub(crate) fn collect_top_decls(
                     }
                 }
             }
+            Decl::IndexedDef { local, name, .. } => {
+                register_top_value(ctx, id, *name, DefKind::Value, *local, span, false, exports);
+            }
             Decl::Signature { local, name, .. } => deferred_sigs.push((id, *local, *name, span)),
             Decl::Import { .. }
             | Decl::Push { .. }

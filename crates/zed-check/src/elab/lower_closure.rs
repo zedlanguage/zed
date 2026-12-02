@@ -89,6 +89,7 @@ pub(crate) enum CapWork {
     BindDeclTargets(DeclId),
     BindLambdaParams(ExprId),
     BindDeclParams(DeclId),
+    BindName(SymId, Span),
     Pat(PatId),
     PunArg(SymId),
     PushBoundScope,
@@ -147,6 +148,12 @@ pub fn compute_lambda_captures(
             }
             CapWork::BindDeclParams(did) => {
                 bind_decl_params(inputs, did, &mut bound_names, scratch);
+            }
+            CapWork::BindName(sym, span) => {
+                bound_names.push(sym);
+                if let Some(&def_id) = inputs.binder_defs.get(&(sym, span)) {
+                    scratch.mark_bound(def_id);
+                }
             }
             CapWork::Pat(pid) => visit_pat(inputs, pid, &mut bound_names, scratch),
             CapWork::PunArg(sym) => {
@@ -217,7 +224,10 @@ fn visit_expr(
             }
             scratch.work.push(CapWork::Expr(*start));
         }
-        _ => visit_compound_expr(eid, expr, scratch),
+        _ => {
+            let span = inputs.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
+            visit_compound_expr(eid, span, expr, scratch);
+        }
     }
 }
 
@@ -249,5 +259,88 @@ mod tests {
         assert!(!cap.captures_this);
         let mut i2 = Interner::new();
         assert!(crate::elaborate_module_source(FileId(0), src, &mut i2).is_ok());
+    }
+
+    #[test]
+    fn closure_walk_handles_missing_ids_and_captures_generation_constructs() {
+        let mut interner = Interner::new();
+        let src = "\
+type Unused = int;
+f(xs: [int], r: { a: int }, c1: int, c2: int, c3: int, c4: int, c5: int, c6: int) -> int = {
+    g = () -> {
+        ;
+        local k = 1;
+        h(z: int) -> int = k + z;
+        _ = match r { { a } -> a };
+        _ = match xs { [x, y] -> x + y, [hd, ...tl] -> hd + tl.len(), _ -> 0 };
+        w = loop t {
+            initial x: int = c1;
+            initial w::frames[c2].x = 0;
+            initial a[c3] = 0;
+            x' = x + t;
+            a[c4] <- x;
+            x*.bump(c5);
+            local loc_arr[j in 0..<c6] = loc_arr[j - 1] + j with loc_arr[-1] = c1;
+            until x' > 10;
+        };
+        _ = w::frames with bound(c5);
+        h(1)
+    };
+    g()
+};
+";
+        let (p, r, _t) = check_module_source(FileId(0), src, &mut interner);
+        let binder_defs = build_binder_index(&r);
+        let mut outer_locals = FastHashMap::default();
+        let mut outer_scope_syms = FastHashMap::default();
+        for def_idx in 0..r.defs.len() {
+            let did = DefId(u32::try_from(def_idx).unwrap_or(u32::MAX));
+            if let Some(def) = r.def(did)
+                && matches!(def.kind, zed_resolve::DefKind::Param)
+            {
+                outer_locals.insert(did, ValueId(0));
+                outer_scope_syms.insert(def.name, did);
+            }
+        }
+        let inputs = CaptureInputs {
+            ast: &p.arena,
+            resolved: &r,
+            binder_defs: &binder_defs,
+            outer_locals: &outer_locals,
+            outer_scope_syms: &outer_scope_syms,
+            has_this: false,
+        };
+        let mut scratch = CaptureScratch::with_defs(r.defs.len());
+        let mut bound = Vec::new();
+        bind_lambda_params(&inputs, ExprId(999_999), &mut bound, &mut scratch);
+        bind_decl_params(&inputs, DeclId(999_999), &mut bound, &mut scratch);
+        bind_stmt_targets(&inputs, StmtId(999_999), &mut bound, &mut scratch);
+        bind_decl_targets(&inputs, DeclId(999_999), &mut bound, &mut scratch);
+        visit_stmt(&inputs, StmtId(999_999), &mut bound, &mut scratch);
+        visit_pat(&inputs, PatId(999_999), &mut bound, &mut scratch);
+        assert!(bound.is_empty());
+
+        let mut lambda_body = None;
+        for idx in 0..p.arena.expr_count() {
+            let eid = ExprId(u32::try_from(idx).unwrap_or(u32::MAX));
+            if let Some(Expr::Lambda { body, .. }) = p.arena.expr(eid) {
+                lambda_body = Some(*body);
+                break;
+            }
+        }
+        let body = lambda_body.unwrap_or(ExprId(0));
+        assert!(lambda_body.is_some());
+        let cap = compute_lambda_captures(&inputs, &[], body, &mut scratch);
+        let captured_names: Vec<&str> = cap
+            .free_defs
+            .iter()
+            .filter_map(|d| r.def(*d).and_then(|info| interner.resolve(info.name)))
+            .collect();
+        for expected in ["c1", "c2", "c3", "c4", "c5", "c6"] {
+            assert!(
+                captured_names.contains(&expected),
+                "lambda must capture outer `{expected}` inside gen construct; got {captured_names:?}"
+            );
+        }
     }
 }

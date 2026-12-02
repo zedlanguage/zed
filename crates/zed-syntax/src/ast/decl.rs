@@ -3,6 +3,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
+use super::gen_ast::{BoundaryItem, IndexKey, InitTarget};
 use super::{CallArg, DeclId, ExprId, Param, TypeArg, TypeId};
 
 /// Surface annotation `@checked`, `@ensure(x > 0)`, `@invariant(a <= b)`.
@@ -27,20 +28,24 @@ pub enum BindTarget {
     Wild,
 }
 
-/// Push target `m.stdout` or `main::out`.
+/// Push target `m.stdout`, `main::out`, or keyed `x'[i + 1]` / `moves[t][p]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushTarget {
     /// Dotted path segments (`m`, `stdout`).
     pub path: Vec<SymId>,
     /// Optional `::port` suffix.
     pub port: Option<SymId>,
+    /// Optional chained `[key]` expressions (`syntax.peg:99-100`).
+    pub keys: Vec<ExprId>,
 }
 
 /// Statement inside a block `{ ... }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
-    /// Local binding `x = e;`, `x: T = e;`, `a, b = e;`, or `let x: T = e;`.
+    /// Local binding `[local] x = e;`, `[local] x: T = e;`, `[local] a, b = e;`, or `let x: T = e;`.
     Bind {
+        /// Whether marked `local` (hides loop frame fields / step-locals per §4.1).
+        local: bool,
         /// Bound targets.
         targets: Vec<BindTarget>,
         /// Optional declared type (for single-target typed binding).
@@ -48,11 +53,37 @@ pub enum Stmt {
         /// Initializer expression.
         value: ExprId,
     },
+    /// Loop boundary / sentinel initializer `initial target = value [with carryForward];`.
+    Initial {
+        /// Initialized target (`x: T`, `x`, `pos, vel`, `walk::frames[-2].p`, `a[0]`).
+        target: InitTarget,
+        /// Sentinel / boundary value expression.
+        value: ExprId,
+        /// True when contextual `with carryForward` is attached (valid on unkeyed targets only).
+        carry_forward: bool,
+    },
+    /// Pre-step loop/for guard `while cond;`.
+    While(ExprId),
+    /// Post-step loop/for guard `until cond;`.
+    Until(ExprId),
+    /// Deterministic loop/for checkpoint `break;`.
+    Break,
+    /// Indexed family definition `a[i in 0..<n] = expr [with a[-1] = 0];`.
+    IndexedDef {
+        /// Defined family name.
+        name: SymId,
+        /// One or more bracketed index keys.
+        keys: Vec<IndexKey>,
+        /// Element expression.
+        value: ExprId,
+        /// Optional `with` boundary items.
+        boundaries: Vec<BoundaryItem>,
+    },
     /// Explicit `return e1, e2;`.
     Return(Vec<ExprId>),
-    /// Port push `m.stdout <- expr;`.
+    /// Port or generation push `m.stdout <- expr;` or `x'[i + 1] <- expr;`.
     Push {
-        /// Output port target.
+        /// Output port or keyed push target.
         target: PushTarget,
         /// Pushed value.
         value: ExprId,
@@ -205,6 +236,19 @@ pub enum Decl {
         ty: Option<TypeId>,
         /// Initializer expression.
         value: ExprId,
+    },
+    /// Top-level or `local` indexed family definition `[local] a[i in 0..<n] = expr [with ...];`.
+    IndexedDef {
+        /// Whether marked `local`.
+        local: bool,
+        /// Defined family name.
+        name: SymId,
+        /// One or more bracketed index keys.
+        keys: Vec<IndexKey>,
+        /// Element expression.
+        value: ExprId,
+        /// Optional `with` boundary items.
+        boundaries: Vec<BoundaryItem>,
     },
     /// Top-level push statement.
     Push {

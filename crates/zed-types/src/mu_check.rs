@@ -1,0 +1,298 @@
+//! Contractivity and monotone-in-emptiness validation for recursive `mu`-types
+//! and mutually recursive groups (`design/04-01 §2.3 item 1`).
+//!
+//! All walks are strictly iterative (`O(V + E)`, zero native recursion).
+
+use zed_hash::FastHashSet;
+use zed_intern::SymId;
+
+use crate::arena::{TypeArena, TypeId, TypeNode};
+use crate::empty::EmptyEngine;
+use crate::error::MuError;
+use crate::mu::push_all_children;
+
+/// Returns `true` iff `MuVar(0)` is guarded by a value constructor along every
+/// unguarded Boolean/`Mu` path of `body`.
+#[must_use]
+pub(crate) fn is_contractive_mu(arena: &TypeArena, body: TypeId) -> bool {
+    let mut stack = vec![(body, 0u32)];
+    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
+    while let Some((id, depth)) = stack.pop() {
+        if arena.mu_free_depth(id) <= depth || !visited.insert((id, depth)) {
+            continue;
+        }
+        let Some(node) = arena.get(id) else {
+            continue;
+        };
+        match node {
+            TypeNode::MuVar(idx) if *idx == depth => return false,
+            TypeNode::Mu { body: inner, .. } => stack.push((*inner, depth.saturating_add(1))),
+            TypeNode::Union(items) | TypeNode::Inter(items) => {
+                for &c in items.iter() {
+                    stack.push((c, depth));
+                }
+            }
+            TypeNode::Neg(inner) => stack.push((*inner, depth)),
+            TypeNode::Diff(lhs, rhs) => {
+                stack.push((*lhs, depth));
+                stack.push((*rhs, depth));
+            }
+            // Any value constructor (`AtomPayload`, `Tuple`, `Record`, `Fn`,
+            // `Array`, `Set`, `Morphism`, `Range`, scalars) guards the variable.
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Validates a single recursive `mu`-type body for contractivity and
+/// monotone-in-emptiness (`design/04-01 §2.3 item 1`).
+pub fn validate_mu(arena: &TypeArena, body: TypeId) -> Result<(), MuError> {
+    if !is_contractive_mu(arena, body) {
+        return Err(MuError::NonContractive {
+            detail: "recursive variable appears unguarded outside a value constructor".to_owned(),
+        });
+    }
+    check_monotone_emptiness_in_body(arena, body, 1)
+}
+
+/// Validates a mutually recursive group of `k` equations (`MuVar(i)` refers to
+/// `defs[i]`) for non-emptiness, variable bounds, contractivity (no unguarded
+/// cycle), and monotone-in-emptiness across the entire group.
+pub fn validate_mu_group(
+    arena: &TypeArena,
+    defs: &[(Option<SymId>, TypeId)],
+) -> Result<(), MuError> {
+    if defs.is_empty() {
+        return Err(MuError::UnboundMuVar {
+            detail: "mutually recursive type group must contain at least one definition".to_owned(),
+        });
+    }
+    let group_len = u32::try_from(defs.len()).unwrap_or(u32::MAX);
+    for (idx, &(_, body)) in defs.iter().enumerate() {
+        let free = arena.mu_free_depth(body);
+        if free > group_len {
+            return Err(MuError::UnboundMuVar {
+                detail: format!(
+                    "definition {idx} references MuVar({}) outside group size {group_len}",
+                    free - 1
+                ),
+            });
+        }
+    }
+    let unguarded = collect_unguarded_group_edges(arena, defs);
+    if has_directed_cycle(&unguarded) {
+        return Err(MuError::NonContractive {
+            detail: "mutually recursive definitions form an unguarded cycle".to_owned(),
+        });
+    }
+    for &(_, body) in defs {
+        check_monotone_emptiness_in_body(arena, body, group_len)?;
+    }
+    Ok(())
+}
+
+fn collect_unguarded_group_edges(
+    arena: &TypeArena,
+    defs: &[(Option<SymId>, TypeId)],
+) -> Vec<Vec<usize>> {
+    let n = defs.len();
+    let mut adj = vec![Vec::new(); n];
+    for (src, &(_, body)) in defs.iter().enumerate() {
+        let mut stack = vec![(body, 0u32)];
+        let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
+        while let Some((id, depth)) = stack.pop() {
+            if arena.mu_free_depth(id) <= depth || !visited.insert((id, depth)) {
+                continue;
+            }
+            let Some(node) = arena.get(id) else {
+                continue;
+            };
+            match node {
+                TypeNode::MuVar(idx) if *idx >= depth => {
+                    let target = (*idx - depth) as usize;
+                    if target < n && !adj[src].contains(&target) {
+                        adj[src].push(target);
+                    }
+                }
+                TypeNode::Mu { body: inner, .. } => {
+                    stack.push((*inner, depth.saturating_add(1)));
+                }
+                TypeNode::Union(items) | TypeNode::Inter(items) => {
+                    for &c in items.iter() {
+                        stack.push((c, depth));
+                    }
+                }
+                TypeNode::Neg(inner) => stack.push((*inner, depth)),
+                TypeNode::Diff(lhs, rhs) => {
+                    stack.push((*lhs, depth));
+                    stack.push((*rhs, depth));
+                }
+                _ => {}
+            }
+        }
+    }
+    adj
+}
+
+fn has_directed_cycle(adj: &[Vec<usize>]) -> bool {
+    let n = adj.len();
+    let mut indeg = vec![0usize; n];
+    for edges in adj {
+        for &dst in edges {
+            indeg[dst] += 1;
+        }
+    }
+    let mut queue: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop() {
+        visited += 1;
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    visited < n
+}
+
+/// Checks conservative monotone-in-emptiness (`design/04-01 §2.3 item 1`):
+/// no group variable (`outer < group_len`) may occur under `!`, RHS of `\`,
+/// or inside the guaranteed domain of a function/morphism whose codomain is
+/// empty or reaches the recursive group (or whose morphism `permission` does
+/// not statically cover `guarantee`).
+fn check_monotone_emptiness_in_body(
+    arena: &TypeArena,
+    body: TypeId,
+    group_len: u32,
+) -> Result<(), MuError> {
+    let mut stack = vec![(body, 0u32)];
+    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
+    while let Some((id, depth)) = stack.pop() {
+        if !reaches_group_var(arena, id, depth, group_len) || !visited.insert((id, depth)) {
+            continue;
+        }
+        let Some(node) = arena.get(id) else {
+            continue;
+        };
+        match node {
+            TypeNode::Neg(inner) => {
+                if reaches_group_var(arena, *inner, depth, group_len) {
+                    return Err(MuError::NonMonotoneEmptiness {
+                        detail: "recursive variable appears under complement `!`".to_owned(),
+                    });
+                }
+            }
+            TypeNode::Diff(lhs, rhs) => {
+                if reaches_group_var(arena, *rhs, depth, group_len) {
+                    return Err(MuError::NonMonotoneEmptiness {
+                        detail: "recursive variable appears on the right-hand side of `\\`"
+                            .to_owned(),
+                    });
+                }
+                stack.push((*lhs, depth));
+            }
+            TypeNode::Fn { params, ret } => {
+                if params
+                    .iter()
+                    .any(|&p| reaches_group_var(arena, p, depth, group_len))
+                {
+                    check_codomain_inhabited_non_group(arena, *ret, depth, group_len)?;
+                }
+                stack.push((*ret, depth));
+                for &p in params.iter() {
+                    stack.push((p, depth));
+                }
+            }
+            TypeNode::Morphism {
+                guarantee,
+                permission,
+                val,
+                ..
+            } => {
+                if reaches_group_var(arena, *guarantee, depth, group_len) {
+                    check_codomain_inhabited_non_group(arena, *val, depth, group_len)?;
+                    if *permission != arena.any && *guarantee != *permission {
+                        return Err(MuError::NonMonotoneEmptiness {
+                            detail:
+                                "recursive variable in morphism guarantee without matching permission"
+                                    .to_owned(),
+                        });
+                    }
+                }
+                stack.push((*guarantee, depth));
+                stack.push((*permission, depth));
+                stack.push((*val, depth));
+            }
+            TypeNode::Mu { body: inner, .. } => {
+                stack.push((*inner, depth.saturating_add(1)));
+            }
+            _ => push_all_children(node, depth, &mut stack),
+        }
+    }
+    Ok(())
+}
+
+fn check_codomain_inhabited_non_group(
+    arena: &TypeArena,
+    cod: TypeId,
+    depth: u32,
+    group_len: u32,
+) -> Result<(), MuError> {
+    if reaches_group_var(arena, cod, depth, group_len) {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail: "recursive variable appears in guaranteed domain of arrow/morphism whose codomain reaches the same recursive group"
+                .to_owned(),
+        });
+    }
+    if arena.mu_free_depth(cod) != 0 {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail: "recursive variable appears in guaranteed domain of arrow/morphism with open codomain referencing an outer binder"
+                .to_owned(),
+        });
+    }
+    if cod == arena.never {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail: "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain"
+                .to_owned(),
+        });
+    }
+    let mut engine = EmptyEngine::new(arena);
+    if engine.is_empty(cod).unwrap_or(true) {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail: "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `root` contains a free `MuVar(idx)` satisfying
+/// `depth <= idx < depth + group_len`.
+pub(crate) fn reaches_group_var(
+    arena: &TypeArena,
+    root: TypeId,
+    depth: u32,
+    group_len: u32,
+) -> bool {
+    if arena.mu_free_depth(root) <= depth {
+        return false;
+    }
+    let mut stack = vec![(root, depth)];
+    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
+    while let Some((id, d)) = stack.pop() {
+        if arena.mu_free_depth(id) <= d || !visited.insert((id, d)) {
+            continue;
+        }
+        let Some(node) = arena.get(id) else {
+            continue;
+        };
+        match node {
+            TypeNode::MuVar(idx) if *idx >= d && (*idx - d) < group_len => return true,
+            TypeNode::Mu { body, .. } => stack.push((*body, d.saturating_add(1))),
+            _ => push_all_children(node, d, &mut stack),
+        }
+    }
+    false
+}

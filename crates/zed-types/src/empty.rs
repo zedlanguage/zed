@@ -2,22 +2,20 @@
 //! explicit worklist stack (zero native recursion, zero `async` trampolines,
 //! zero global caches).
 
-use zed_hash::FastHashMap;
 use zed_num::Int;
 
-use crate::arena::{TypeArena, TypeId, TypeNode};
-use crate::carrier::CarrierMask;
-use crate::dnf::{
-    Dnf, normalize_conj_diff_dnf, normalize_diff_dnf, normalize_dnf, normalize_payload_dnf,
-};
+use crate::arena::{TypeArena, TypeId};
+use crate::dnf::Dnf;
 use crate::dnf_atom::PayloadExpr;
 use crate::dnf_compound::CompoundDnf;
 use crate::empty_coll::{ArrayPartitionState, schedule_array_clause, step_array_partition};
-use crate::empty_fast::{
-    int_set_is_empty, int_sub_bound_dnf, quick_empty_check, quick_subtype_pair,
-};
+use crate::empty_fast::{int_set_is_empty, int_sub_bound_dnf, step_payload_goal};
 use crate::empty_fn::{FnDisjState, FnWorkState, schedule_fn_clause, step_fn_disj, step_fn_work};
 use crate::empty_map::schedule_map_clause;
+use crate::empty_mu::{
+    CoindKey, CoindState, DEFAULT_COIND_STEP_BUDGET, step_conj_diff_goal, step_empty_type_goal,
+    step_subtype_goal,
+};
 use crate::empty_record::schedule_record_clause;
 use crate::empty_set::{schedule_range_clause, schedule_set_clause};
 use crate::empty_tuple::{TupleWorkState, schedule_tuple_clause, step_tuple_work};
@@ -85,6 +83,14 @@ pub(crate) enum EmptyGoal {
     ConservativeFalse(&'static str),
     /// Record top result under `MemoKey` without consuming it.
     RecordMemo(MemoKey),
+    /// Pop active coinductive recursive hypothesis and commit closed SCC verdicts.
+    PopCoind,
+    /// Leave a constructor-guarded subgoal scope (`guard_depth -= 1`).
+    LeaveGuard,
+    /// Enter a function-closure scope (`fn_depth += 1`) around `inner`.
+    FnGuard(Box<Self>),
+    /// Leave a function-closure scope (`fn_depth -= 1`).
+    LeaveFnGuard,
 }
 
 /// Reusable iterative semantic emptiness and subtyping engine over [`TypeArena`].
@@ -93,8 +99,7 @@ pub(crate) enum EmptyGoal {
 #[derive(Debug)]
 pub struct EmptyEngine<'a> {
     arena: &'a TypeArena,
-    empty_memo: FastHashMap<TypeId, bool>,
-    sub_memo: FastHashMap<(TypeId, TypeId), bool>,
+    coind: CoindState,
     neg_depth: usize,
     saw_conservative: bool,
 }
@@ -103,10 +108,16 @@ impl<'a> EmptyEngine<'a> {
     /// Creates a fresh engine borrowing `arena`.
     #[must_use]
     pub fn new(arena: &'a TypeArena) -> Self {
+        Self::with_coind_budget(arena, DEFAULT_COIND_STEP_BUDGET)
+    }
+
+    /// Creates a fresh engine borrowing `arena` with an explicit coinductive
+    /// recursive step budget per root query.
+    #[must_use]
+    pub fn with_coind_budget(arena: &'a TypeArena, max_coind_steps: usize) -> Self {
         Self {
             arena,
-            empty_memo: FastHashMap::default(),
-            sub_memo: FastHashMap::default(),
+            coind: CoindState::new(max_coind_steps),
             neg_depth: 0,
             saw_conservative: false,
         }
@@ -144,6 +155,7 @@ impl<'a> EmptyEngine<'a> {
 
     pub(crate) fn run_goal(&mut self, root: EmptyGoal) -> Result<bool, TypeRefusal> {
         self.arena.check_capacity()?;
+        self.coind.reset_query();
         self.neg_depth = 0;
         self.saw_conservative = false;
         let mut stack = vec![root];
@@ -160,16 +172,19 @@ impl<'a> EmptyEngine<'a> {
         stack: &mut Vec<EmptyGoal>,
         vals: &mut Vec<bool>,
     ) -> Result<(), TypeRefusal> {
+        let (arena, coind, neg_depth) = (self.arena, &mut self.coind, self.neg_depth);
         match goal {
-            EmptyGoal::EmptyType(ty) => self.step_empty_type(ty, stack, vals),
-            EmptyGoal::Subtype(sub, sup) => self.step_subtype(sub, sup, stack, vals),
+            EmptyGoal::EmptyType(ty) => {
+                step_empty_type_goal(arena, coind, neg_depth, ty, stack, vals)
+            }
+            EmptyGoal::Subtype(sub, sup) => {
+                step_subtype_goal(arena, coind, neg_depth, sub, sup, stack, vals)
+            }
             EmptyGoal::ConjDiff { pos, neg } => {
-                let dnf = normalize_conj_diff_dnf(self.arena, &pos, &neg)?;
-                stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-                Ok(())
+                step_conj_diff_goal(arena, coind, neg_depth, pos, neg, stack, vals)
             }
             EmptyGoal::IntSubBound { ty, hi } => {
-                if let Some(dnf) = int_sub_bound_dnf(self.arena, ty, hi.as_ref())? {
+                if let Some(dnf) = int_sub_bound_dnf(arena, ty, hi.as_ref())? {
                     stack.push(EmptyGoal::Dnf(Box::new(dnf)));
                 } else {
                     vals.push(false);
@@ -177,15 +192,22 @@ impl<'a> EmptyEngine<'a> {
                 Ok(())
             }
             EmptyGoal::Dnf(dnf) => self.step_dnf(*dnf, stack, vals),
-            EmptyGoal::Payload(expr) => {
-                let dnf = normalize_payload_dnf(self.arena, &expr)?;
-                stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-                Ok(())
-            }
-            EmptyGoal::TupleWork(state) => step_tuple_work(self.arena, *state, stack, vals),
-            EmptyGoal::FnWork(state) => step_fn_work(self.arena, *state, stack, vals),
-            EmptyGoal::FnDisj(state) => step_fn_disj(self.arena, *state, stack, vals),
+            EmptyGoal::Payload(expr) => step_payload_goal(arena, &expr, stack, vals),
+            EmptyGoal::TupleWork(state) => step_tuple_work(arena, *state, stack, vals),
+            EmptyGoal::FnWork(state) => step_fn_work(arena, *state, stack, vals),
+            EmptyGoal::FnDisj(state) => step_fn_disj(arena, *state, stack, vals),
             EmptyGoal::ArrayPartition(state) => step_array_partition(*state, stack, vals),
+            other => self.step_control_goal(other, stack, vals),
+        }
+    }
+
+    fn step_control_goal(
+        &mut self,
+        goal: EmptyGoal,
+        stack: &mut Vec<EmptyGoal>,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        match goal {
             EmptyGoal::All { pending, memo } => {
                 self.step_combinator(true, pending, memo, stack, vals)
             }
@@ -226,6 +248,27 @@ impl<'a> EmptyEngine<'a> {
                 }
                 Ok(())
             }
+            EmptyGoal::PopCoind => {
+                if let Some(&v) = vals.last() {
+                    self.coind.pop(v, self.saw_conservative);
+                }
+                Ok(())
+            }
+            EmptyGoal::LeaveGuard => {
+                self.coind.guard_depth = self.coind.guard_depth.saturating_sub(1);
+                Ok(())
+            }
+            EmptyGoal::FnGuard(inner) => {
+                self.coind.fn_depth += 1;
+                stack.push(EmptyGoal::LeaveFnGuard);
+                stack.push(*inner);
+                Ok(())
+            }
+            EmptyGoal::LeaveFnGuard => {
+                self.coind.fn_depth = self.coind.fn_depth.saturating_sub(1);
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -268,97 +311,6 @@ impl<'a> EmptyEngine<'a> {
         self.step_combinator(is_all, pending, memo, stack, vals)
     }
 
-    fn step_empty_type(
-        &mut self,
-        ty: TypeId,
-        stack: &mut Vec<EmptyGoal>,
-        vals: &mut Vec<bool>,
-    ) -> Result<(), TypeRefusal> {
-        if ty == self.arena.never {
-            vals.push(true);
-            return Ok(());
-        }
-        if ty == self.arena.any {
-            vals.push(false);
-            return Ok(());
-        }
-        if let Some(&cached) = self.empty_memo.get(&ty) {
-            vals.push(cached);
-            return Ok(());
-        }
-        if let Some(quick) = quick_empty_check(self.arena, ty) {
-            self.empty_memo.insert(ty, quick);
-            vals.push(quick);
-            return Ok(());
-        }
-        let dnf = normalize_dnf(self.arena, ty)?;
-        stack.push(EmptyGoal::RecordMemo(MemoKey::Empty(ty)));
-        stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-        Ok(())
-    }
-
-    fn step_subtype(
-        &mut self,
-        sub: TypeId,
-        sup: TypeId,
-        stack: &mut Vec<EmptyGoal>,
-        vals: &mut Vec<bool>,
-    ) -> Result<(), TypeRefusal> {
-        if sub == sup || sub == self.arena.never || sup == self.arena.any {
-            vals.push(true);
-            return Ok(());
-        }
-        if let Some(&cached) = self.sub_memo.get(&(sub, sup)) {
-            vals.push(cached);
-            return Ok(());
-        }
-        if self.arena.get(sub).is_none() || self.arena.get(sup).is_none() {
-            vals.push(false);
-            return Ok(());
-        }
-        // Fast path: disjoint carriers -> `sub <: sup` iff `sub` is empty.
-        let sub_c = self.arena.carriers(sub);
-        let sup_c = self.arena.carriers(sup);
-        if !sub_c.intersects(sup_c) {
-            stack.push(EmptyGoal::RecordMemo(MemoKey::Subtype(sub, sup)));
-            stack.push(EmptyGoal::EmptyType(sub));
-            return Ok(());
-        }
-        // Fast path: full carrier coverage `sub_c ⊆ full_carriers(sup)`.
-        if sub_c.diff(self.arena.full_carriers(sup)) == CarrierMask::EMPTY {
-            self.sub_memo.insert((sub, sup), true);
-            vals.push(true);
-            return Ok(());
-        }
-        // Fast path: `sub <: B_1 & ... & B_m` iff `∀ j, sub <: B_j`.
-        if let Some(TypeNode::Inter(members)) = self.arena.get(sup) {
-            let mut pending: Vec<EmptyGoal> = members
-                .iter()
-                .rev()
-                .map(|&m| EmptyGoal::Subtype(sub, m))
-                .collect();
-            if pending.is_empty() {
-                vals.push(true);
-            } else {
-                stack.push(EmptyGoal::All {
-                    pending: std::mem::take(&mut pending),
-                    memo: Some(MemoKey::Subtype(sub, sup)),
-                });
-            }
-            return Ok(());
-        }
-        // Fast path: same-carrier scalar pairs (`Int`, `Float`, `Bool`, `Atom`).
-        if let Some(quick) = quick_subtype_pair(self.arena, sub, sup) {
-            self.sub_memo.insert((sub, sup), quick);
-            vals.push(quick);
-            return Ok(());
-        }
-        let dnf = normalize_diff_dnf(self.arena, sub, sup)?;
-        stack.push(EmptyGoal::RecordMemo(MemoKey::Subtype(sub, sup)));
-        stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-        Ok(())
-    }
-
     fn step_dnf(
         &mut self,
         dnf: Dnf,
@@ -391,8 +343,9 @@ impl<'a> EmptyEngine<'a> {
         for (_, payload_expr) in dnf.atoms.sorted_payloads() {
             checks.push(EmptyGoal::Payload(payload_expr));
         }
+        let mut fn_checks: Vec<EmptyGoal> = Vec::new();
         if !collect_compound_checks(self.arena, &dnf.tuples, CompoundKind::Tuple, &mut checks)?
-            || !collect_compound_checks(self.arena, &dnf.fns, CompoundKind::Fn, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.fns, CompoundKind::Fn, &mut fn_checks)?
             || !collect_compound_checks(self.arena, &dnf.arrays, CompoundKind::Array, &mut checks)?
             || !collect_compound_checks(self.arena, &dnf.sets, CompoundKind::Set, &mut checks)?
             || !collect_compound_checks(self.arena, &dnf.maps, CompoundKind::Map, &mut checks)?
@@ -407,10 +360,19 @@ impl<'a> EmptyEngine<'a> {
             vals.push(false);
             return Ok(());
         }
+        if !fn_checks.is_empty() {
+            fn_checks.reverse();
+            checks.push(EmptyGoal::FnGuard(Box::new(EmptyGoal::All {
+                pending: fn_checks,
+                memo: None,
+            })));
+        }
         if checks.is_empty() {
             vals.push(true);
             return Ok(());
         }
+        self.coind.guard_depth += 1;
+        stack.push(EmptyGoal::LeaveGuard);
         checks.reverse();
         stack.push(EmptyGoal::All {
             pending: checks,
@@ -426,17 +388,12 @@ impl<'a> EmptyEngine<'a> {
     }
 
     fn record_memo(&mut self, key: MemoKey, val: bool) {
-        if !val && self.saw_conservative {
-            return;
-        }
-        match key {
-            MemoKey::Empty(ty) => {
-                self.empty_memo.insert(ty, val);
-            }
-            MemoKey::Subtype(sub, sup) => {
-                self.sub_memo.insert((sub, sup), val);
-            }
-        }
+        let ckey = match key {
+            MemoKey::Empty(ty) => CoindKey::Empty(ty),
+            MemoKey::Subtype(sub, sup) => CoindKey::Subtype(sub, sup),
+        };
+        self.coind
+            .record_non_coind(ckey, val, self.saw_conservative);
     }
 }
 

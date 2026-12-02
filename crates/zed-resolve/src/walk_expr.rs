@@ -3,12 +3,13 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, BindTarget, CallArg, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
-    RecordField, Stmt, StmtId, TypeId,
+    Annot, BindTarget, CallArg, ElseArm, Expr, ExprId, FieldUpdate, MatchArm, Param, RecordField,
+    Stmt, StmtId, TypeId,
 };
 
 use crate::model::{Resolution, ResolveError, ScopeKind, UnitId};
 use crate::walk::{PunSite, WalkCtx, Work};
+use crate::walk_gen::{push_for, push_indexed_def, push_initial, push_loop};
 
 impl WalkCtx<'_> {
     pub(crate) fn step_stmt(&mut self, id: StmtId, work: &mut Vec<Work>) {
@@ -17,7 +18,9 @@ impl WalkCtx<'_> {
         };
         let span = self.arena.stmt_span(id).unwrap_or_else(Span::synthetic);
         match stmt {
-            Stmt::Bind { targets, ty, value } => {
+            Stmt::Bind {
+                targets, ty, value, ..
+            } => {
                 for target in targets.iter().rev() {
                     work.push(Work::BindLocal {
                         target: *target,
@@ -30,9 +33,19 @@ impl WalkCtx<'_> {
                     work.push(Work::Type(*ty_id));
                 }
             }
+            Stmt::Initial { target, value, .. } => push_initial(target, *value, span, work),
+            Stmt::While(cond) | Stmt::Until(cond) => work.push(Work::Expr(*cond)),
+            Stmt::Break | Stmt::Error => {}
+            Stmt::IndexedDef {
+                name,
+                keys,
+                value,
+                boundaries,
+            } => push_indexed_def(*name, keys, *value, boundaries, false, span, work),
             Stmt::Return(exprs) => push_exprs_rev(exprs, work),
             Stmt::Push { target, value } => {
                 work.push(Work::Expr(*value));
+                push_exprs_rev(&target.keys, work);
                 self.check_push_target_root(&target.path, span);
             }
             Stmt::Expr(expr) => work.push(Work::Expr(*expr)),
@@ -40,7 +53,6 @@ impl WalkCtx<'_> {
                 id: *decl,
                 is_top: false,
             }),
-            Stmt::Error => {}
         }
     }
 
@@ -89,6 +101,11 @@ impl WalkCtx<'_> {
                 receiver,
                 method,
                 args,
+            }
+            | Expr::MutMethodCall {
+                receiver,
+                method,
+                args,
             } => self.step_method_call(id, *receiver, *method, args, span, work),
             Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
                 self.step_field_access(id, *receiver, *field, span, work);
@@ -112,9 +129,14 @@ impl WalkCtx<'_> {
                 else_branch,
             } => push_if(*cond, *then_branch, *else_branch, work),
             Expr::With { base, updates } => push_with(*base, updates, work),
+            Expr::WithFacet { base, args, .. } => {
+                push_call_args(Some(id), args, work);
+                work.push(Work::Expr(*base));
+            }
             Expr::Else { expr, arms } => push_else(*expr, arms, work),
             Expr::Match { scrutinee, arms } => push_match(*scrutinee, arms, work),
             Expr::For { gens, guard, body } => push_for(gens, *guard, *body, span, work),
+            Expr::Loop { step_var, body } => push_loop(*step_var, *body, span, work),
         }
     }
 
@@ -291,34 +313,6 @@ fn push_match(scrutinee: ExprId, arms: &[MatchArm], work: &mut Vec<Work>) {
         });
     }
     work.push(Work::Expr(scrutinee));
-}
-
-fn push_for(
-    gens: &[ForGen],
-    guard: Option<ExprId>,
-    body: ExprId,
-    span: Span,
-    work: &mut Vec<Work>,
-) {
-    work.push(Work::ExitScope);
-    work.push(Work::Expr(body));
-    if let Some(g) = guard {
-        work.push(Work::Expr(g));
-    }
-    for clause in gens.iter().rev() {
-        for b in clause.binders.iter().rev() {
-            work.push(Work::BindLocal {
-                target: *b,
-                span: clause.span,
-                must_read: false,
-            });
-        }
-        work.push(Work::Expr(clause.iter));
-    }
-    work.push(Work::EnterScope {
-        kind: ScopeKind::ForLoop,
-        span,
-    });
 }
 
 impl crate::walk::WalkCtx<'_> {

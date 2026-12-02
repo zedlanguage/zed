@@ -159,6 +159,36 @@ pub enum SyntaxError {
         /// Span covering the offending `{ ... }` display.
         span: Span,
     },
+    /// Wildcard `_` written in an `initial` declaration target (`design/03-04 §4.1`).
+    #[error("wildcard `_` is not allowed in an `initial` target")]
+    WildcardInInitial {
+        /// Span covering the offending `_` token.
+        span: Span,
+    },
+    /// `local` prefix placed on an `initial` statement (`design/03-04 §4.1`).
+    #[error("`initial` declarations cannot be marked `local`")]
+    LocalInitial {
+        /// Span covering the offending `local` keyword.
+        span: Span,
+        /// Span covering `local ` up to `initial` for clean deletion repair.
+        delete_span: Span,
+    },
+    /// Contextual `with carryForward` attached to a keyed/frame `initial` target (`design/03-04 §4.1`).
+    #[error("`with carryForward` is only valid on unkeyed `initial` statements")]
+    CarryForwardOnKeyedInitial {
+        /// Span covering `with carryForward`.
+        span: Span,
+        /// Span from end of initializer expression through `carryForward` for clean deletion repair.
+        delete_span: Span,
+    },
+    /// Value expression written after `break` (`design/03-04 §4.3`).
+    #[error("`break;` does not accept a value expression")]
+    BreakWithValue {
+        /// Span covering the stray value expression.
+        span: Span,
+        /// Span from end of `break` through end of the stray value for clean deletion repair.
+        delete_span: Span,
+    },
 }
 
 impl SyntaxError {
@@ -184,7 +214,11 @@ impl SyntaxError {
             | Self::UnexpectedToken { span, .. }
             | Self::BlockInHead { span }
             | Self::DisplayInBody { span, .. }
-            | Self::MixedDisplayEntries { span } => *span,
+            | Self::MixedDisplayEntries { span }
+            | Self::WildcardInInitial { span }
+            | Self::LocalInitial { span, .. }
+            | Self::CarryForwardOnKeyedInitial { span, .. }
+            | Self::BreakWithValue { span, .. } => *span,
         }
     }
 }

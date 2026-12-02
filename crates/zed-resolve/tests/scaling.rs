@@ -132,6 +132,7 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
                 let value = mk_sum(&mut arena);
                 let bind = arena.alloc_stmt(
                     Stmt::Bind {
+                        local: false,
                         targets: vec![BindTarget::Name(shadow)],
                         ty: None,
                         value,

@@ -9,25 +9,12 @@ impl Parser<'_> {
     /// Parses one statement or trailing expression inside a `{ ... }` block.
     pub(crate) fn parse_block_item(&mut self) -> BlockItem {
         let start = self.current().span;
-        if self.at_kw(Keyword::Return) {
-            self.bump();
-            let mut vals = Vec::new();
-            if !self.at(TokenKind::Semi) {
-                vals.push(self.parse_expr());
-                while self.eat(TokenKind::Comma).is_some() {
-                    vals.push(self.parse_expr());
-                }
-            }
-            if self.expect(TokenKind::Semi).is_none() {
-                self.sync_to_stmt();
-            }
-            let span = start.merge(self.prev_span());
-            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Return(vals), span));
+        if let Some(stmt) = self.try_parse_leading_stmt(start) {
+            return BlockItem::Stmt(stmt);
         }
         if matches!(
             self.peek(),
-            TokenKind::Annot(_)
-                | TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local)
+            TokenKind::Annot(_) | TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type)
         ) || self.looks_like_function_decl()
             || self.looks_like_method_decl()
             || self.looks_like_signature()
@@ -35,6 +22,9 @@ impl Parser<'_> {
             let decl = self.parse_decl();
             let span = self.arena.decl_span(decl).unwrap_or(start);
             return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(decl), span));
+        }
+        if self.looks_like_indexed_def_at(self.pos) {
+            return BlockItem::Stmt(self.parse_indexed_def_stmt(start));
         }
         if self.looks_like_push() {
             let (target, value) = self.parse_push_parts(false);
@@ -44,10 +34,15 @@ impl Parser<'_> {
         if self.looks_like_binding() {
             let (targets, ty, value) = self.parse_binding_parts(false);
             let span = start.merge(self.prev_span());
-            return BlockItem::Stmt(
-                self.arena
-                    .alloc_stmt(Stmt::Bind { targets, ty, value }, span),
-            );
+            return BlockItem::Stmt(self.arena.alloc_stmt(
+                Stmt::Bind {
+                    local: false,
+                    targets,
+                    ty,
+                    value,
+                },
+                span,
+            ));
         }
         let expr = self.parse_expr();
         if matches!(self.arena.expr(expr), Some(Expr::Error)) {
@@ -69,6 +64,57 @@ impl Parser<'_> {
         }
     }
 
+    fn try_parse_leading_stmt(&mut self, start: zed_span::Span) -> Option<crate::ast::StmtId> {
+        match self.peek() {
+            TokenKind::Kw(Keyword::Return) => {
+                self.bump();
+                let mut vals = Vec::new();
+                if !self.at(TokenKind::Semi) {
+                    vals.push(self.parse_expr());
+                    while self.eat(TokenKind::Comma).is_some() {
+                        vals.push(self.parse_expr());
+                    }
+                }
+                if self.expect(TokenKind::Semi).is_none() {
+                    self.sync_to_stmt();
+                }
+                let span = start.merge(self.prev_span());
+                Some(self.arena.alloc_stmt(Stmt::Return(vals), span))
+            }
+            TokenKind::Kw(Keyword::Initial) => Some(self.parse_initial_stmt(start)),
+            TokenKind::Kw(Keyword::While) => Some(self.parse_while_stmt()),
+            TokenKind::Kw(Keyword::Until) => Some(self.parse_until_stmt()),
+            TokenKind::Kw(Keyword::Break) => Some(self.parse_break_stmt()),
+            TokenKind::Kw(Keyword::Local) => Some(self.parse_local_stmt(start)),
+            _ => None,
+        }
+    }
+
+    fn parse_local_stmt(&mut self, start: zed_span::Span) -> crate::ast::StmtId {
+        if self.peek_at(1) == TokenKind::Kw(Keyword::Initial) {
+            let local_span = self.bump().span;
+            self.emit_local_initial_error(local_span);
+            return self.parse_initial_stmt(start);
+        }
+        if self.looks_like_binding_at(self.pos + 1) {
+            self.bump(); // `local`
+            let (targets, ty, value) = self.parse_binding_parts(false);
+            let span = start.merge(self.prev_span());
+            return self.arena.alloc_stmt(
+                Stmt::Bind {
+                    local: true,
+                    targets,
+                    ty,
+                    value,
+                },
+                span,
+            );
+        }
+        let decl = self.parse_decl();
+        let span = self.arena.decl_span(decl).unwrap_or(start);
+        self.arena.alloc_stmt(Stmt::Decl(decl), span)
+    }
+
     pub(crate) fn parse_push_parts(&mut self, top_level: bool) -> (PushTarget, ExprId) {
         let path = self.parse_path();
         let port = if self.eat(TokenKind::ColonColon).is_some() {
@@ -76,6 +122,12 @@ impl Parser<'_> {
         } else {
             None
         };
+        let mut keys = Vec::new();
+        while self.at(TokenKind::LBracket) {
+            let open = self.bump().span;
+            keys.push(self.parse_expr());
+            self.expect_close("[", open, TokenKind::RBracket);
+        }
         self.expect(TokenKind::LeftArrow);
         let value = self.parse_expr();
         if self.expect(TokenKind::Semi).is_none() {
@@ -85,7 +137,7 @@ impl Parser<'_> {
                 self.sync_to_stmt();
             }
         }
-        (PushTarget { path, port }, value)
+        (PushTarget { path, port, keys }, value)
     }
 
     pub(crate) fn parse_binding_parts(
@@ -188,14 +240,27 @@ impl Parser<'_> {
         {
             i += 2;
         }
+        while self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::LBracket) {
+            let Some(close) = self.find_matching_paren(i) else {
+                return false;
+            };
+            i = close + 1;
+        }
         self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::LeftArrow)
     }
 
     pub(crate) fn looks_like_binding(&self) -> bool {
-        let mut i = self.pos;
-        if let TokenKind::Ident(sym) = self.peek()
+        self.looks_like_binding_at(self.pos)
+    }
+
+    pub(crate) fn looks_like_binding_at(&self, start: usize) -> bool {
+        let mut i = start;
+        if let Some(TokenKind::Ident(sym)) = self.tokens.get(i).map(|t| t.kind)
             && self.interner.resolve(sym) == Some("let")
-            && matches!(self.peek_at(1), TokenKind::Ident(_) | TokenKind::Underscore)
+            && matches!(
+                self.tokens.get(i + 1).map(|t| t.kind),
+                Some(TokenKind::Ident(_) | TokenKind::Underscore)
+            )
         {
             i += 1;
         }

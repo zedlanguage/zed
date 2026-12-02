@@ -16,6 +16,7 @@ use crate::subtype::{is_disjoint, is_equiv, is_subtype};
 /// `#outOfBounds` on contiguous integer intervals/arrays/bytes/ranges,
 /// `#notFound` on general maps and sets).
 pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -> LookupOutcome {
+    let recv_ty = crate::mu::unfold_head(arena, recv_ty).unwrap_or(recv_ty);
     let Some(node) = arena.get(recv_ty).cloned() else {
         return LookupOutcome::InvalidReceiver;
     };

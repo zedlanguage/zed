@@ -89,6 +89,53 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
                 ],
             )
         }
+        _ => gen_error_to_diag(err),
+    }
+}
+
+fn gen_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
+    match err {
+        SyntaxError::WildcardInInitial { span } => primary_err(
+            "E_SYN_WILDCARD_INITIAL",
+            err,
+            *span,
+            "replace `_` with a named generation variable",
+            Some("every `initial` target must name a generation variable updated by the loop"),
+            Vec::new(),
+        ),
+        SyntaxError::LocalInitial { span, delete_span } => gen_delete_diag(
+            err,
+            *span,
+            *delete_span,
+            GenDeleteText {
+                code: "E_SYN_LOCAL_INITIAL",
+                label: "`local` cannot precede `initial`",
+                note: "mark the primed update `local x' = ...;` to hide a generation variable from frames",
+                repair_title: "remove `local` prefix",
+            },
+        ),
+        SyntaxError::CarryForwardOnKeyedInitial { span, delete_span } => gen_delete_diag(
+            err,
+            *span,
+            *delete_span,
+            GenDeleteText {
+                code: "E_SYN_CARRY_FORWARD_KEYED",
+                label: "`with carryForward` is forbidden on keyed or frame-boundary `initial` declarations",
+                note: "use `with carryForward` only on unkeyed `initial x = e;` or `initial x: T = e;`",
+                repair_title: "remove `with carryForward`",
+            },
+        ),
+        SyntaxError::BreakWithValue { span, delete_span } => gen_delete_diag(
+            err,
+            *span,
+            *delete_span,
+            GenDeleteText {
+                code: "E_SYN_BREAK_VALUE",
+                label: "remove this value expression after `break`",
+                note: "`break;` terminates the innermost `loop` or `for` without producing a value",
+                repair_title: "remove value expression from `break;`",
+            },
+        ),
         _ => hygiene_error_to_diag(err),
     }
 }
@@ -167,6 +214,32 @@ fn brace_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             Vec::new(),
         ),
     }
+}
+
+struct GenDeleteText {
+    code: &'static str,
+    label: &'static str,
+    note: &'static str,
+    repair_title: &'static str,
+}
+
+fn gen_delete_diag(
+    err: &SyntaxError,
+    span: Span,
+    delete_span: Span,
+    text: GenDeleteText,
+) -> SyntaxDiag {
+    primary_err(
+        text.code,
+        err,
+        span,
+        text.label,
+        Some(text.note),
+        vec![
+            SyntaxRepair::single(text.repair_title, delete_span, "")
+                .with_safety(SyntaxRepairSafety::BehaviorPreserving),
+        ],
+    )
 }
 
 fn hygiene_error_to_diag(err: &SyntaxError) -> SyntaxDiag {

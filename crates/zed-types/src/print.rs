@@ -7,13 +7,14 @@
 //! zero Unicode sentinel characters.
 
 use zed_domains::IntDomain;
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::Carrier;
 use crate::coll_rules::is_finite_type;
 use crate::print_doc::{
-    MorphPrintKind, PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_NOT, PREC_UNION,
+    MorphPrintKind, PREC_ARROW, PREC_ATOM, PREC_DIFF, PREC_INTER, PREC_MU, PREC_NOT, PREC_UNION,
     finish_array_doc, finish_morphism_doc, finish_range_doc, finish_record_doc,
     format_float_domain, format_int_domain, sorted_record_fields_for_print, wrap_if,
 };
@@ -99,14 +100,27 @@ enum BuildStep {
     FinishDiff {
         lhs_is_diff: bool,
     },
+    FinishMu(String),
 }
 
 fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> (TyDoc, u8) {
     let mut work: Vec<BuildStep> = vec![BuildStep::Enter(root)];
     let mut out: Vec<(TyDoc, u8)> = Vec::new();
+    let mut binders: Vec<String> = Vec::new();
+    let mut active_binders: FastHashSet<String> = FastHashSet::default();
     while let Some(step) = work.pop() {
         match step {
-            BuildStep::Enter(id) => enter_node(arena, interner, id, &mut work, &mut out),
+            BuildStep::Enter(id) => {
+                enter_node(
+                    arena,
+                    interner,
+                    id,
+                    &mut binders,
+                    &mut active_binders,
+                    &mut work,
+                    &mut out,
+                );
+            }
             BuildStep::FinishAtomPayload(tag) => finish_atom_payload(interner, tag, &mut out),
             BuildStep::FinishTuple(n) => finish_tuple(n, &mut out),
             BuildStep::FinishRecord { names, open } => {
@@ -151,6 +165,16 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
                     TyDoc::Seq(vec![lhs_w, TyDoc::Text(" \\ ".to_owned()), rhs_w])
                 };
                 out.push((doc, PREC_DIFF));
+            }
+            BuildStep::FinishMu(binder) => {
+                if let Some(popped) = binders.pop() {
+                    active_binders.remove(&popped);
+                }
+                let (body_doc, _) = pop_doc(&mut out);
+                out.push((
+                    TyDoc::Seq(vec![TyDoc::Text(format!("mu {binder}. ")), body_doc]),
+                    PREC_MU,
+                ));
             }
         }
     }
@@ -233,6 +257,8 @@ fn enter_node(
     arena: &TypeArena,
     interner: &Interner,
     id: TypeId,
+    binders: &mut Vec<String>,
+    active_binders: &mut FastHashSet<String>,
     work: &mut Vec<BuildStep>,
     out: &mut Vec<(TyDoc, u8)>,
 ) {
@@ -260,7 +286,43 @@ fn enter_node(
             let name = interner.resolve(*sym).unwrap_or("?");
             out.push((TyDoc::Text(format!("#{name}")), PREC_ATOM));
         }
+        TypeNode::MuVar(idx) => {
+            let text = binders
+                .len()
+                .checked_sub(1 + *idx as usize)
+                .map_or_else(|| format!("'mu{idx}"), |pos| binders[pos].clone());
+            out.push((TyDoc::Text(text), PREC_ATOM));
+        }
+        TypeNode::Mu { name, body } => {
+            let chosen = choose_mu_binder_name(interner, *name, binders.len(), active_binders);
+            active_binders.insert(chosen.clone());
+            binders.push(chosen.clone());
+            work.push(BuildStep::FinishMu(chosen));
+            work.push(BuildStep::Enter(*body));
+        }
         _ => enter_compound_node(arena, interner, id, node, work, out),
+    }
+}
+
+fn choose_mu_binder_name(
+    interner: &Interner,
+    hint: Option<SymId>,
+    depth: usize,
+    active: &FastHashSet<String>,
+) -> String {
+    let base = hint
+        .and_then(|sym| interner.resolve(sym))
+        .map_or_else(|| format!("X{depth}"), str::to_owned);
+    if !active.contains(&base) {
+        return base;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let cand = format!("{base}_{suffix}");
+        if !active.contains(&cand) {
+            return cand;
+        }
+        suffix += 1;
     }
 }
 

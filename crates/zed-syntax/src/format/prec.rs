@@ -59,12 +59,14 @@ impl Fmt<'_> {
                     | Expr::Range { start: lhs, .. }
                     | Expr::Call { callee: lhs, .. }
                     | Expr::MethodCall { receiver: lhs, .. }
+                    | Expr::MutMethodCall { receiver: lhs, .. }
                     | Expr::Field { receiver: lhs, .. }
                     | Expr::SafeField { receiver: lhs, .. }
                     | Expr::ReadFacet { receiver: lhs, .. }
                     | Expr::Index { receiver: lhs, .. }
                     | Expr::Else { expr: lhs, .. }
-                    | Expr::With { base: lhs, .. },
+                    | Expr::With { base: lhs, .. }
+                    | Expr::WithFacet { base: lhs, .. },
                 ) => id = *lhs,
                 _ => return false,
             }
@@ -89,11 +91,13 @@ impl Fmt<'_> {
                 Expr::Is { expr, .. }
                 | Expr::Call { callee: expr, .. }
                 | Expr::MethodCall { receiver: expr, .. }
+                | Expr::MutMethodCall { receiver: expr, .. }
                 | Expr::Field { receiver: expr, .. }
                 | Expr::SafeField { receiver: expr, .. }
                 | Expr::ReadFacet { receiver: expr, .. }
                 | Expr::Index { receiver: expr, .. }
-                | Expr::With { base: expr, .. } => stack.push(*expr),
+                | Expr::With { base: expr, .. }
+                | Expr::WithFacet { base: expr, .. } => stack.push(*expr),
                 Expr::Range { start, end, .. } => {
                     stack.push(*start);
                     if let Some(hi) = end {
@@ -118,13 +122,14 @@ impl Fmt<'_> {
             Some(Expr::Else { .. }) => PREC_ELSE,
             Some(Expr::Binary { op, .. }) => bin_prec(*op),
             Some(Expr::Is { .. }) => PREC_REL,
-            Some(Expr::With { .. }) => PREC_REDUCE,
+            Some(Expr::With { .. } | Expr::WithFacet { .. }) => PREC_REDUCE,
             Some(Expr::Range { .. }) => PREC_RANGE,
             Some(Expr::InfixCall { .. }) => PREC_INFIX,
             Some(Expr::Unary { .. }) => PREC_PREFIX,
             Some(
                 Expr::Call { .. }
                 | Expr::MethodCall { .. }
+                | Expr::MutMethodCall { .. }
                 | Expr::Field { .. }
                 | Expr::SafeField { .. }
                 | Expr::ReadFacet { .. }

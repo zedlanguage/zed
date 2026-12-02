@@ -6,6 +6,10 @@
 
 mod decl;
 mod expr;
+#[path = "gen.rs"]
+mod gen_ast;
+mod gen_walk;
+mod gen_walk_expr;
 mod ty_pat;
 
 use zed_intern::SymId;
@@ -17,6 +21,11 @@ pub use decl::{
 pub use expr::{
     BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind,
     RecordField, UnaryOp,
+};
+pub use gen_ast::{
+    BoundaryItem, FrameLookbackSite, GenVarUpdate, GenVarUpdateKind, IndexKey, InitTarget,
+    InitialInfo, LoopKind, LoopSyntaxSummary, StepLocalInfo, StopKind, StopSite,
+    analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
 pub use ty_pat::{ArrowParam, Pat, PatField, Type, TypeArg, TypeField};
 

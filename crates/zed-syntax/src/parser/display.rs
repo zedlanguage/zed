@@ -65,6 +65,10 @@ impl Parser<'_> {
                     | Keyword::Struct
                     | Keyword::Type
                     | Keyword::Import
+                    | Keyword::Initial
+                    | Keyword::While
+                    | Keyword::Until
+                    | Keyword::Break
             ) | TokenKind::Annot(_)
         ) || self.looks_like_block_bodied_decl_at(self.pos + 1)
         {
@@ -261,7 +265,7 @@ impl Parser<'_> {
                     }
                     j += 1;
                 }
-                TokenKind::Kw(Keyword::If | Keyword::Match) => {
+                TokenKind::Kw(Keyword::If | Keyword::Match | Keyword::Loop) => {
                     if in_for_head {
                         head_ctrl_braces += 1;
                     }

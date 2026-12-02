@@ -280,6 +280,15 @@ pub enum Expr {
         /// Arguments after receiver.
         args: Vec<CallArg>,
     },
+    /// Mutating generation method call `x*.m(...)`, `p.field*.m(...)`, `grid[i]*.relax()`.
+    MutMethodCall {
+        /// Receiver expression.
+        receiver: ExprId,
+        /// Method name.
+        method: SymId,
+        /// Call arguments.
+        args: Vec<CallArg>,
+    },
     /// Field access `receiver.field`.
     Field {
         /// Receiver expression.
@@ -360,12 +369,28 @@ pub enum Expr {
         /// Field updates.
         updates: Vec<FieldUpdate>,
     },
+    /// Facet modifier `base with bound(4)` or `base with reducer((+))` (`syntax.peg:146`).
+    WithFacet {
+        /// Base value or facet expression.
+        base: ExprId,
+        /// Facet modifier name.
+        facet: SymId,
+        /// Facet call arguments.
+        args: Vec<CallArg>,
+    },
     /// Comprehension `for x in xs, y -> z in ys [where guard] { body }`.
     For {
         /// One or more generator clauses.
         gens: Vec<ForGen>,
         /// Optional `where` filter guard.
         guard: Option<ExprId>,
+        /// Loop body block expression.
+        body: ExprId,
+    },
+    /// Generation loop `loop { ... }` or `loop t { ... }` (`syntax.peg:236`).
+    Loop {
+        /// Optional explicit step index variable `t`.
+        step_var: Option<SymId>,
         /// Loop body block expression.
         body: ExprId,
     },

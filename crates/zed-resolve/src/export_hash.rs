@@ -15,6 +15,7 @@ use zed_syntax::ast::{
 };
 
 use crate::export_hash_expr::{hash_ident_ref, hash_local_ref, hash_step_expr, hash_step_stmt};
+use crate::export_hash_gen::{hash_indexed_def, hash_push};
 use crate::export_hash_local::{
     compute_local_helper_hashes, decl_bound_syms, export_decl_kind, is_local_decl,
     is_non_export_decl, strip_annots,
@@ -319,6 +320,28 @@ fn hash_step_decl(
             h,
             work,
         ),
+        Decl::IndexedDef {
+            local,
+            name,
+            keys,
+            value,
+            boundaries,
+        } => hash_indexed_def(
+            0x08,
+            *local,
+            *name,
+            keys,
+            *value,
+            boundaries,
+            include_name,
+            bind_in_alpha,
+            interner,
+            h,
+            work,
+        ),
+        Decl::Push { target, value } => {
+            hash_push(0x09, target, *value, interner, local_env, alpha, h, work);
+        }
         other => hash_step_non_callable_decl(other, include_name, interner, ty_alpha, h, work),
     }
 }

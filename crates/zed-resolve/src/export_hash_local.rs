@@ -380,6 +380,7 @@ pub(crate) fn is_local_decl(arena: &AstArena, id: DeclId) -> bool {
                 | Decl::Struct { local: true, .. }
                 | Decl::TypeAlias { local: true, .. }
                 | Decl::Bind { local: true, .. }
+                | Decl::IndexedDef { local: true, .. }
                 | Decl::Signature { local: true, .. }
         )
     )
@@ -405,6 +406,7 @@ pub(crate) fn decl_bound_syms(arena: &AstArena, id: DeclId) -> Vec<(SymId, usize
             | Decl::Method { name, .. }
             | Decl::Struct { name, .. }
             | Decl::TypeAlias { name, .. }
+            | Decl::IndexedDef { name, .. }
             | Decl::Signature { name, .. },
         ) => vec![(*name, 0)],
         Some(Decl::Bind { targets, .. }) => targets
@@ -425,7 +427,7 @@ pub(crate) fn export_decl_kind(arena: &AstArena, id: DeclId) -> Option<&'static 
         Some(Decl::Method { .. }) => Some("method"),
         Some(Decl::Struct { .. }) => Some("struct"),
         Some(Decl::TypeAlias { .. }) => Some("type"),
-        Some(Decl::Bind { .. }) => Some("value"),
+        Some(Decl::Bind { .. } | Decl::IndexedDef { .. }) => Some("value"),
         Some(Decl::Signature { .. }) => Some("sig"),
         _ => None,
     }

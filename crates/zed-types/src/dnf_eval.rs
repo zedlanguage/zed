@@ -207,6 +207,15 @@ fn count_shared_bool_nodes(arena: &TypeArena, ops: &[DnfOp]) -> FastHashMap<Type
                     walk.push(*rhs);
                 }
             }
+            TypeNode::Mu { .. } => {
+                if let Some(unfolded) = arena.unfolded_mu(id) {
+                    let c = counts.entry(id).or_insert(0);
+                    *c += 1;
+                    if *c == 1 {
+                        walk.push(unfolded);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -240,6 +249,13 @@ fn eval_type_leaf(arena: &TypeArena, id: TypeId, ops: &mut Vec<DnfOp>, vals: &mu
             ops.push(DnfOp::Diff);
             ops.push(DnfOp::Eval(*rhs));
             ops.push(DnfOp::Eval(*lhs));
+        }
+        TypeNode::Mu { .. } => {
+            if let Some(unfolded) = arena.unfolded_mu(id) {
+                ops.push(DnfOp::Eval(unfolded));
+            } else {
+                vals.push(Dnf::full());
+            }
         }
         _ => vals.push(leaf_node_to_dnf(arena, id, node)),
     }
@@ -295,7 +311,12 @@ fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Dnf {
             dnf.sets = CompoundDnf::single(id);
         }
         TypeNode::Range { .. } => dnf.ranges = CompoundDnf::single(id),
-        TypeNode::Union(_) | TypeNode::Inter(_) | TypeNode::Neg(_) | TypeNode::Diff(_, _) => {}
+        TypeNode::MuVar(_) => return Dnf::full(),
+        TypeNode::Union(_)
+        | TypeNode::Inter(_)
+        | TypeNode::Neg(_)
+        | TypeNode::Diff(_, _)
+        | TypeNode::Mu { .. } => {}
     }
     dnf
 }

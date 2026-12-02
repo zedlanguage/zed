@@ -33,6 +33,43 @@ pub enum TypeRefusalKind {
     /// Checking coverage by mutually non-dividing coprime congruence classes
     /// lies in the coNP-complete exact covering system fragment.
     CoprimeCongruenceCover,
+    /// Coinductive recursive-type unfolding or mutual-recursion lowering
+    /// exceeded its deterministic polynomial work budget.
+    RecursiveBudgetExceeded,
+}
+
+/// Compile-time admissibility error returned when constructing a recursive
+/// `mu`-type (`design/04-01 §2.3`, `design/03-04 §4.6`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
+pub enum MuError {
+    /// Recursive variable appears unguarded (not beneath a value constructor).
+    #[error("non-contractive recursive type: {detail}")]
+    NonContractive {
+        /// Plain-English explanation of the unguarded cycle.
+        detail: String,
+    },
+    /// Parameterized recursive type generates infinitely many distinct subtrees.
+    #[error("non-regular recursive type: {detail}")]
+    NonRegular {
+        /// Plain-English explanation of the growing type parameter cycle.
+        detail: String,
+    },
+    /// Recursive variable appears in a position that flips emptiness non-monotonely
+    /// (under `!`, RHS of `\`, or guaranteed domain of an empty/self-referential arrow).
+    #[error("non-monotone recursive type emptiness: {detail}")]
+    NonMonotoneEmptiness {
+        /// Plain-English explanation of the non-monotone position.
+        detail: String,
+    },
+    /// Recursive definition group is empty or references an out-of-range variable.
+    #[error("invalid recursive type variable reference: {detail}")]
+    UnboundMuVar {
+        /// Plain-English explanation of the invalid reference.
+        detail: String,
+    },
+    /// Underlying arena capacity or polynomial work budget was exceeded.
+    #[error("{0}")]
+    Refusal(#[from] TypeRefusal),
 }
 
 /// Deterministic structural refusal returned when an exact `O(n log n)` type
@@ -102,6 +139,17 @@ impl TypeRefusal {
             kind: TypeRefusalKind::CapacityOverflow,
             reason: format!("{what} exceeded maximum u32 handle capacity"),
             repair_hint: "split the compilation unit into smaller modules",
+        }
+    }
+
+    /// Constructs a refusal when coinductive recursive-type checking or lowering
+    /// exceeds its deterministic polynomial work budget.
+    #[must_use]
+    pub fn recursive_budget_exceeded(detail: impl Into<String>) -> Self {
+        Self {
+            kind: TypeRefusalKind::RecursiveBudgetExceeded,
+            reason: detail.into(),
+            repair_hint: "simplify nested recursive unions or factor mutual recursion into smaller named types",
         }
     }
 }

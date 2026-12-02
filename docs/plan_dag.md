@@ -296,11 +296,11 @@ Current wave: Wave 8d (R3-03a2/weld-fuse builder loop & map-filter-fold fusion; 
 | R3-04 | share-ana | Done: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |
 | R3-04 | heartbeat | Done: Heartbeat work-stealing deque and task promotion scheduler | share-ana | `crates/zed-rt/src/heartbeat.rs` |
 | R3-04 | par-fold | Done: Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
-| R4-01a | gen-ast | Active [w-kernel]: Generation frames[-1] and for/while/until syntax lowering | none | `crates/zed-syntax/src/ast/gen.rs` |
-| R4-01a | gen-check | Acyclic generation index and U_k break-checkpoint typing | gen-ast | `crates/zed-check/src/gen.rs` |
+| R4-01a | gen-ast | Done: Generation frames[-1] and for/while/until syntax lowering | none | `crates/zed-syntax/src/ast/gen.rs` |
+| R4-01a | gen-check | Active [w-kernel]: Acyclic generation index and U_k break-checkpoint typing | gen-ast | `crates/zed-check/src/gen.rs` |
 | R4-01a | gen-zir | RVSDG theta-loop region lowering with checkpoint slots | gen-check | `crates/zed-zir/src/theta.rs` |
-| R4-02a | mu-types | Active [audit-types]: Contractive regular recursive mu-types, unfolding, and coinductive semantic subtyping | none | `crates/zed-types/src/mu.rs`, `crates/zed-types/src/empty_mu.rs` |
-| R4-02a | rec-scc | Mutual-recursion SCC typing, field-wise SCC splitting, and WTO widening fixpoints | mu-types | `crates/zed-check/src/rec.rs`, `crates/zed-check/src/fix_check.rs` |
+| R4-02a | mu-types | Done: Contractive regular recursive mu-types, unfolding, and coinductive semantic subtyping | none | `crates/zed-types/src/mu.rs`, `crates/zed-types/src/empty_mu.rs` |
+| R4-02a | rec-scc | Active [audit-solvers]: Mutual-recursion SCC typing, field-wise SCC splitting, and WTO widening fixpoints | mu-types | `crates/zed-check/src/rec.rs`, `crates/zed-check/src/fix_check.rs` |
 | R4-02a | fold-map-rec | Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
 | R4-02a | descent-table | Closed-catalog structural and ranking-measure table inference with closed-form call bounds | rec-scc | `crates/zed-check/src/descent.rs`, `crates/zed-check/src/call_bound.rs` |
 | R4-02a | term-verify | Independent termination obligation checking in zed-verify and CompileDag Effects publication | fold-map-rec, descent-table | `crates/zed-verify/src/termination.rs`, `crates/zed-stage/src/rec_effects.rs` |

@@ -94,6 +94,10 @@ pub(crate) fn exec_zir_local_decl(
             kind: "block-local method declaration",
             span: dspan,
         }),
+        Decl::IndexedDef { .. } => Err(ElabError::UnsupportedExpr {
+            kind: "indexed definition",
+            span: dspan,
+        }),
         Decl::TypeAlias { .. }
         | Decl::Struct { .. }
         | Decl::Signature { .. }
@@ -310,6 +314,10 @@ pub(crate) fn enter_kernel_local_decl(
         }
         Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
             kind: "block-local method declaration",
+            span: dspan,
+        }),
+        Decl::IndexedDef { .. } => Err(ElabError::UnsupportedExpr {
+            kind: "indexed definition",
             span: dspan,
         }),
         Decl::TypeAlias { .. }

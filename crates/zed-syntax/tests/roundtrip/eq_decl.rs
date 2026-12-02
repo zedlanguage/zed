@@ -1,6 +1,9 @@
 //! Iterative span-insensitive structural equality for declarations and statements.
 
-use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, Param, Stmt, StmtId, StructField};
+use zed_syntax::ast::{
+    Annot, AstArena, BoundaryItem, Decl, DeclId, IndexKey, InitTarget, Param, PushTarget, Stmt,
+    StmtId, StructField,
+};
 
 use super::eq_expr::{EqTask, push_opt_expr, push_opt_ty, run_eq};
 
@@ -182,6 +185,32 @@ pub(crate) fn push_decl_eq(
             true
         }
         (
+            Some(Decl::IndexedDef {
+                local: l1,
+                name: n1,
+                keys: k1,
+                value: v1,
+                boundaries: b1,
+            }),
+            Some(Decl::IndexedDef {
+                local: l2,
+                name: n2,
+                keys: k2,
+                value: v2,
+                boundaries: b2,
+            }),
+        ) => {
+            if l1 != l2
+                || n1 != n2
+                || !push_index_keys_eq(k1, k2, work)
+                || !push_boundaries_eq(b1, b2, work)
+            {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
+        (
             Some(Decl::Push {
                 target: t1,
                 value: v1,
@@ -191,7 +220,7 @@ pub(crate) fn push_decl_eq(
                 value: v2,
             }),
         ) => {
-            if t1 != t2 {
+            if !push_target_eq(t1, t2, work) {
                 return false;
             }
             work.push(EqTask::Expr(*v1, *v2));
@@ -304,17 +333,63 @@ pub(crate) fn push_stmt_eq(
     match (a.stmt(s1), b.stmt(s2)) {
         (
             Some(Stmt::Bind {
+                local: l1,
                 targets: tg1,
                 ty: t1,
                 value: v1,
             }),
             Some(Stmt::Bind {
+                local: l2,
                 targets: tg2,
                 ty: t2,
                 value: v2,
             }),
         ) => {
-            if tg1 != tg2 || !push_opt_ty(*t1, *t2, work) {
+            if l1 != l2 || tg1 != tg2 || !push_opt_ty(*t1, *t2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
+        (
+            Some(Stmt::Initial {
+                target: tg1,
+                value: v1,
+                carry_forward: c1,
+            }),
+            Some(Stmt::Initial {
+                target: tg2,
+                value: v2,
+                carry_forward: c2,
+            }),
+        ) => {
+            if c1 != c2 || !push_init_target_eq(tg1, tg2, work) {
+                return false;
+            }
+            work.push(EqTask::Expr(*v1, *v2));
+            true
+        }
+        (Some(Stmt::While(e1)), Some(Stmt::While(e2)))
+        | (Some(Stmt::Until(e1)), Some(Stmt::Until(e2))) => {
+            work.push(EqTask::Expr(*e1, *e2));
+            true
+        }
+        (Some(Stmt::Break), Some(Stmt::Break)) => true,
+        (
+            Some(Stmt::IndexedDef {
+                name: n1,
+                keys: k1,
+                value: v1,
+                boundaries: b1,
+            }),
+            Some(Stmt::IndexedDef {
+                name: n2,
+                keys: k2,
+                value: v2,
+                boundaries: b2,
+            }),
+        ) => {
+            if n1 != n2 || !push_index_keys_eq(k1, k2, work) || !push_boundaries_eq(b1, b2, work) {
                 return false;
             }
             work.push(EqTask::Expr(*v1, *v2));
@@ -339,7 +414,7 @@ pub(crate) fn push_stmt_eq(
                 value: v2,
             }),
         ) => {
-            if t1 != t2 {
+            if !push_target_eq(t1, t2, work) {
                 return false;
             }
             work.push(EqTask::Expr(*v1, *v2));
@@ -354,6 +429,89 @@ pub(crate) fn push_stmt_eq(
             true
         }
         (Some(Stmt::Error), Some(Stmt::Error)) => true,
+        _ => false,
+    }
+}
+
+fn push_target_eq(t1: &PushTarget, t2: &PushTarget, work: &mut Vec<EqTask>) -> bool {
+    if t1.path != t2.path || t1.port != t2.port || t1.keys.len() != t2.keys.len() {
+        return false;
+    }
+    for (&k1, &k2) in t1.keys.iter().zip(&t2.keys) {
+        work.push(EqTask::Expr(k1, k2));
+    }
+    true
+}
+
+fn push_index_keys_eq(k1: &[IndexKey], k2: &[IndexKey], work: &mut Vec<EqTask>) -> bool {
+    if k1.len() != k2.len() {
+        return false;
+    }
+    for (x, y) in k1.iter().zip(k2) {
+        match (*x, *y) {
+            (
+                IndexKey::Bound {
+                    name: n1, iter: i1, ..
+                },
+                IndexKey::Bound {
+                    name: n2, iter: i2, ..
+                },
+            ) => {
+                if n1 != n2 {
+                    return false;
+                }
+                work.push(EqTask::Expr(i1, i2));
+            }
+            (IndexKey::Expr { expr: e1, .. }, IndexKey::Expr { expr: e2, .. }) => {
+                work.push(EqTask::Expr(e1, e2));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn push_boundaries_eq(b1: &[BoundaryItem], b2: &[BoundaryItem], work: &mut Vec<EqTask>) -> bool {
+    if b1.len() != b2.len() {
+        return false;
+    }
+    for (x, y) in b1.iter().zip(b2) {
+        if x.name != y.name || !push_index_keys_eq(&x.keys, &y.keys, work) {
+            return false;
+        }
+        work.push(EqTask::Expr(x.value, y.value));
+    }
+    true
+}
+
+fn push_init_target_eq(t1: &InitTarget, t2: &InitTarget, work: &mut Vec<EqTask>) -> bool {
+    match (t1, t2) {
+        (InitTarget::Typed { name: n1, ty: ty1 }, InitTarget::Typed { name: n2, ty: ty2 }) => {
+            if n1 != n2 {
+                return false;
+            }
+            work.push(EqTask::Type(*ty1, *ty2));
+            true
+        }
+        (InitTarget::Names(a), InitTarget::Names(b)) => a == b,
+        (
+            InitTarget::FrameBoundary {
+                loop_name: l1,
+                facet: f1,
+                keys: k1,
+                field: fd1,
+            },
+            InitTarget::FrameBoundary {
+                loop_name: l2,
+                facet: f2,
+                keys: k2,
+                field: fd2,
+            },
+        ) => l1 == l2 && f1 == f2 && fd1 == fd2 && push_index_keys_eq(k1, k2, work),
+        (
+            InitTarget::Indexed { name: n1, keys: k1 },
+            InitTarget::Indexed { name: n2, keys: k2 },
+        ) => n1 == n2 && push_index_keys_eq(k1, k2, work),
         _ => false,
     }
 }

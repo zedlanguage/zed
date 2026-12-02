@@ -3,7 +3,8 @@
 use zed_ds::DenseMap;
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId, StructField,
+    Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
+    StructField,
 };
 
 use crate::imports::{extract_imports_from_ast, import_decl_to_spec};
@@ -82,10 +83,36 @@ fn step_decl(arena: &AstArena, id: DeclId, specs: &mut Vec<ImportSpec>, work: &m
                 }
             }
         }
-        Decl::Bind { value, .. } | Decl::Push { value, .. } | Decl::Expr(value) => {
+        Decl::Bind { value, .. } | Decl::Expr(value) => {
             work.push(ImpWork::Expr(*value));
         }
+        Decl::Push { target, value } => {
+            work.push(ImpWork::Expr(*value));
+            work.extend(target.keys.iter().rev().copied().map(ImpWork::Expr));
+        }
+        Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            for b in boundaries.iter().rev() {
+                work.push(ImpWork::Expr(b.value));
+                push_index_keys(&b.keys, work);
+            }
+            work.push(ImpWork::Expr(*value));
+            push_index_keys(keys, work);
+        }
         Decl::TypeAlias { .. } | Decl::Signature { .. } | Decl::Error => {}
+    }
+}
+
+fn push_index_keys(keys: &[IndexKey], work: &mut Vec<ImpWork>) {
+    for key in keys.iter().rev() {
+        match *key {
+            IndexKey::Bound { iter, .. } => work.push(ImpWork::Expr(iter)),
+            IndexKey::Expr { expr, .. } => work.push(ImpWork::Expr(expr)),
+        }
     }
 }
 
@@ -95,15 +122,40 @@ fn step_stmt(arena: &AstArena, id: StmtId, work: &mut Vec<ImpWork>) {
     };
     match stmt {
         Stmt::Decl(d) => work.push(ImpWork::Decl(*d)),
-        Stmt::Bind { value, .. } | Stmt::Push { value, .. } | Stmt::Expr(value) => {
+        Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
             work.push(ImpWork::Expr(*value));
+        }
+        Stmt::Push { target, value } => {
+            work.push(ImpWork::Expr(*value));
+            work.extend(target.keys.iter().rev().copied().map(ImpWork::Expr));
+        }
+        Stmt::Initial { target, value, .. } => {
+            work.push(ImpWork::Expr(*value));
+            if let InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } =
+                target
+            {
+                push_index_keys(keys, work);
+            }
+        }
+        Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            for b in boundaries.iter().rev() {
+                work.push(ImpWork::Expr(b.value));
+                push_index_keys(&b.keys, work);
+            }
+            work.push(ImpWork::Expr(*value));
+            push_index_keys(keys, work);
         }
         Stmt::Return(es) => {
             for &e in es.iter().rev() {
                 work.push(ImpWork::Expr(e));
             }
         }
-        Stmt::Error => {}
+        Stmt::Break | Stmt::Error => {}
     }
 }
 
@@ -163,6 +215,7 @@ fn step_expr(arena: &AstArena, id: ExprId, work: &mut Vec<ImpWork>) {
                 work.push(ImpWork::Expr(g.iter));
             }
         }
+        Expr::Loop { body, .. } => work.push(ImpWork::Expr(*body)),
         other => step_expr_ops(other, work),
     }
 }
@@ -173,7 +226,13 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
             push_call_args(args, work);
             work.push(ImpWork::Expr(*callee));
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. }
+        | Expr::MutMethodCall { receiver, args, .. }
+        | Expr::WithFacet {
+            base: receiver,
+            args,
+            ..
+        } => {
             push_call_args(args, work);
             work.push(ImpWork::Expr(*receiver));
         }

@@ -1,6 +1,7 @@
 //! Iterative concrete witness synthesis worklist (`zero native recursion`)
 //! for scalars, payload atoms, tuples, and structural records.
 
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId};
@@ -27,6 +28,7 @@ struct CoordState {
 
 enum SynthFrame {
     EvalType(TypeId),
+    LeaveMu(TypeId),
     TryPayloads {
         rest: Vec<(SymId, TypeId)>,
         fallback: Vec<CompoundCandidate>,
@@ -71,32 +73,38 @@ pub(crate) fn synth_witness_iter(
 ) -> Result<Option<TypeWitness>, TypeRefusal> {
     let mut work = vec![SynthFrame::EvalType(root_ty)];
     let mut results: Vec<Option<TypeWitness>> = Vec::new();
+    let mut active_mu: FastHashSet<TypeId> = FastHashSet::default();
     let mut branch_budget = MAX_COORD_BRANCHES;
     while let Some(frame) = work.pop() {
-        step_frame(
-            arena,
-            interner,
-            hints,
-            frame,
-            &mut branch_budget,
-            &mut work,
-            &mut results,
-        )?;
+        match frame {
+            SynthFrame::EvalType(ty) => {
+                step_eval_type(
+                    arena,
+                    interner,
+                    ty,
+                    hints,
+                    &mut active_mu,
+                    &mut work,
+                    &mut results,
+                )?;
+            }
+            SynthFrame::LeaveMu(ty) => {
+                active_mu.remove(&ty);
+            }
+            other => step_frame(arena, other, &mut branch_budget, &mut work, &mut results)?,
+        }
     }
     Ok(results.pop().flatten())
 }
 
 fn step_frame(
     arena: &mut TypeArena,
-    interner: &Interner,
-    hints: &WitnessHints<'_>,
     frame: SynthFrame,
     branch_budget: &mut usize,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
     match frame {
-        SynthFrame::EvalType(ty) => step_eval_type(arena, interner, ty, hints, work, results),
         SynthFrame::TryPayloads {
             mut rest,
             fallback,
@@ -205,12 +213,24 @@ fn step_eval_type(
     interner: &Interner,
     ty: TypeId,
     hints: &WitnessHints<'_>,
+    active_mu: &mut FastHashSet<TypeId>,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
     if ty == arena.never {
         results.push(None);
         return Ok(());
+    }
+    if arena.contains_mu(ty) {
+        if !active_mu.insert(ty) {
+            results.push(None);
+            return Ok(());
+        }
+        work.push(SynthFrame::LeaveMu(ty));
+        if EmptyEngine::new(arena).is_empty(ty)? {
+            results.push(None);
+            return Ok(());
+        }
     }
     let dnf = normalize_dnf(arena, ty)?;
     if let Some(w) = synth_scalar_witness(&dnf, interner, hints)? {

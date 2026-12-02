@@ -72,14 +72,26 @@ impl Parser<'_> {
 
     fn parse_decl_unannotated(&mut self) -> DeclId {
         let start = self.current().span;
-        let local = self.eat_kw(Keyword::Local).is_some();
+        let local_tok = self.eat_kw(Keyword::Local);
+        let local = local_tok.is_some();
 
         match self.peek() {
+            TokenKind::Kw(Keyword::Initial) if local => {
+                if let Some(tok) = local_tok {
+                    self.emit_local_initial_error(tok.span);
+                }
+                let _ = self.parse_initial_stmt(start);
+                let span = start.merge(self.prev_span());
+                self.arena.alloc_decl(Decl::Error, span)
+            }
             TokenKind::Kw(Keyword::Import) => self.parse_import(start),
             TokenKind::Kw(Keyword::Struct) => self.parse_struct(start, local),
             TokenKind::Kw(Keyword::Type) => self.parse_type_alias(start, local),
             _ if self.looks_like_method_decl() => self.parse_method(start, local),
             _ if self.looks_like_function_decl() => self.parse_function(start, local),
+            _ if self.looks_like_indexed_def_at(self.pos) => {
+                self.parse_indexed_def_decl(start, local)
+            }
             _ if self.looks_like_push() => self.parse_push_decl(start),
             _ if self.looks_like_binding() => self.parse_binding_decl(start, local),
             _ if self.looks_like_signature() => self.parse_signature_decl(start, local),

@@ -25,7 +25,11 @@ pub use lexer::{Lexed, lex, lex_recovering};
 pub use token::{FloatSuffix, Keyword, Token, TokenKind};
 
 // Ergonomic re-exports for the modular L0–L2+ surface frontend, diagnostics, and M0-03 tools.
-pub use ast::{PatId, StmtId, TypeId};
+pub use ast::{
+    BoundaryItem, FrameLookbackSite, GenVarUpdate, GenVarUpdateKind, IndexKey, InitTarget,
+    InitialInfo, LoopKind, LoopSyntaxSummary, PatId, StepLocalInfo, StmtId, StopKind, StopSite,
+    TypeId, analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
+};
 pub use corpus::{CorpusEntry, CorpusError, CorpusLexSummary, CorpusManifest, ProgramLayout};
 pub use diag::{
     RepairApplyError, SyntaxDiag, SyntaxEdit, SyntaxLabel, SyntaxRepair, SyntaxSeverity,

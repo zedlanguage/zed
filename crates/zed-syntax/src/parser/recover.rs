@@ -74,7 +74,13 @@ impl Parser<'_> {
                     self.bump();
                     return;
                 }
-                if k == TokenKind::RBrace {
+                if matches!(
+                    k,
+                    TokenKind::RBrace
+                        | TokenKind::Kw(
+                            Keyword::Initial | Keyword::While | Keyword::Until | Keyword::Break
+                        )
+                ) {
                     return;
                 }
             }

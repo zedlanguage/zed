@@ -24,6 +24,7 @@
 pub mod cycles;
 pub mod export_hash;
 mod export_hash_expr;
+mod export_hash_gen;
 mod export_hash_local;
 mod export_hash_refs;
 mod export_hash_ty;
@@ -48,6 +49,7 @@ pub mod units;
 mod walk;
 mod walk_aux;
 mod walk_expr;
+mod walk_gen;
 mod walk_unused;
 
 pub use cycles::{ImportCycleReport, canonical_import_cycles, format_dotted_path};

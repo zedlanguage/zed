@@ -80,6 +80,16 @@ pub(crate) fn enter_kblock(
             Stmt::Decl(did) => {
                 enter_kernel_local_decl(ctx, did, sspan, &mut items, &mut stmt_chunks)?;
             }
+            Stmt::Initial { .. }
+            | Stmt::While(_)
+            | Stmt::Until(_)
+            | Stmt::Break
+            | Stmt::IndexedDef { .. } => {
+                return Err(ElabError::UnsupportedExpr {
+                    kind: "generation statement",
+                    span: sspan,
+                });
+            }
             Stmt::Error | Stmt::Return(_) => {}
         }
     }

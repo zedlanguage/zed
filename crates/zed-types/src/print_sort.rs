@@ -160,6 +160,8 @@ fn node_sort_rank(arena: &TypeArena, id: TypeId) -> u8 {
         TypeNode::AtomPayload { .. } => 23,
         TypeNode::AnyAtom => 24,
         TypeNode::Any => 25,
+        TypeNode::Mu { .. } => 26,
+        TypeNode::MuVar(_) => 27,
     }
 }
 
@@ -196,7 +198,7 @@ fn make_sort_key<'a>(
         }
         _ => SortKey::Text,
     };
-    (rank.min(26), key)
+    (rank.min(28), key)
 }
 
 fn cmp_bucket_entry(a: &(SortKey<'_>, TyDoc), b: &(SortKey<'_>, TyDoc)) -> Ordering {
@@ -222,7 +224,7 @@ pub(crate) fn finish_assoc_op(
     out: &mut Vec<(TyDoc, u8)>,
 ) {
     let start = out.len().saturating_sub(ids.len());
-    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 27] = std::array::from_fn(|_| Vec::new());
+    let mut buckets: [Vec<(SortKey<'_>, TyDoc)>; 29] = std::array::from_fn(|_| Vec::new());
     for (&id, (doc, prec)) in ids.iter().zip(out.drain(start..)) {
         let need_paren = prec < op_prec || prec == PREC_DIFF;
         let wrapped = wrap_if(doc, need_paren);

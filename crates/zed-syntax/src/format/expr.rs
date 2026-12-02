@@ -40,6 +40,7 @@ impl Fmt<'_> {
             | Expr::InfixCall { .. } => self.expand_operator(expr, ind),
             Expr::Call { .. }
             | Expr::MethodCall { .. }
+            | Expr::MutMethodCall { .. }
             | Expr::Field { .. }
             | Expr::SafeField { .. }
             | Expr::ReadFacet { .. }
@@ -58,7 +59,11 @@ impl Fmt<'_> {
             Expr::Else { expr: base, arms } => self.expand_else(*base, arms, ind),
             Expr::Match { scrutinee, arms } => self.expand_match(*scrutinee, arms, ind),
             Expr::With { base, updates } => self.expand_with(*base, updates, ind),
+            Expr::WithFacet { base, facet, args } => {
+                self.expand_with_facet(*base, *facet, args, ind);
+            }
             Expr::For { gens, guard, body } => self.expand_for(gens, *guard, *body, ind),
+            Expr::Loop { step_var, body } => self.expand_loop(*step_var, *body, ind),
             Expr::OpFunc(op) => {
                 self.push_char('(');
                 self.push_str(op.as_str());
@@ -174,6 +179,11 @@ impl Fmt<'_> {
                 self.push_sym(*method);
                 self.push_call_args(args, ind);
             }
+            Expr::MutMethodCall {
+                receiver,
+                method,
+                args,
+            } => self.expand_mut_method_call(*receiver, *method, args, ind),
             Expr::Field { receiver, field } => {
                 self.push_expr(*receiver, PREC_POSTFIX, ind, false);
                 self.push_char('.');

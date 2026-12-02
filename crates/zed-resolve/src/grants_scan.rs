@@ -3,16 +3,18 @@
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, CallArg, Decl, DeclId, Expr, ExprId, RecordField, Stmt, StmtId, StructField,
+    AstArena, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, RecordField, Stmt, StmtId,
+    StructField,
 };
 
 use crate::grants::DirectCapabilityUse;
 use crate::grants_caps::{
-    builtin_call_capability, check_push_target_cap, collect_annot_caps, decl_display_name,
-    facet_port_capability, port_member_capability, receiver_is_ambient_port, unwrap_decl_annots,
+    are_all_user_defs, builtin_call_capability, check_push_target_cap, collect_annot_caps,
+    decl_display_name, facet_port_capability, is_shadowed_by_user, port_member_capability,
+    receiver_is_ambient_port, record_resolution_callees, unwrap_decl_annots,
 };
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
-use crate::model::{DefId, DefKind, Resolution};
+use crate::model::DefId;
 
 enum ScanWork {
     Decl(DeclId),
@@ -113,9 +115,23 @@ fn step_scan_decl(
             }
         }
         Decl::Bind { value, .. } | Decl::Expr(value) => work.push(ScanWork::Expr(*value)),
+        Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            work.push(ScanWork::Expr(*value));
+            push_scan_keys(keys, work);
+            for b in boundaries {
+                work.push(ScanWork::Expr(b.value));
+                push_scan_keys(&b.keys, work);
+            }
+        }
         Decl::Push { target, value } => {
             check_push_target_cap(&target.path, target.port, span, ctx.interner, caps);
             work.push(ScanWork::Expr(*value));
+            work.extend(target.keys.iter().copied().map(ScanWork::Expr));
         }
         Decl::Struct { fields, .. } => {
             for (f_idx, field) in fields.iter().enumerate() {
@@ -150,18 +166,47 @@ fn step_scan_stmt(
     };
     let span = ctx.arena.stmt_span(id).unwrap_or_else(Span::synthetic);
     match stmt {
-        Stmt::Bind { value, .. } | Stmt::Expr(value) => work.push(ScanWork::Expr(*value)),
-        Stmt::Return(exprs) => {
-            for &e in exprs {
-                work.push(ScanWork::Expr(e));
+        Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
+            work.push(ScanWork::Expr(*value))
+        }
+        Stmt::Initial { target, value, .. } => {
+            work.push(ScanWork::Expr(*value));
+            if let InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } =
+                target
+            {
+                push_scan_keys(keys, work);
             }
         }
+        Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            work.push(ScanWork::Expr(*value));
+            push_scan_keys(keys, work);
+            for b in boundaries {
+                work.push(ScanWork::Expr(b.value));
+                push_scan_keys(&b.keys, work);
+            }
+        }
+        Stmt::Return(exprs) => work.extend(exprs.iter().copied().map(ScanWork::Expr)),
         Stmt::Push { target, value } => {
             check_push_target_cap(&target.path, target.port, span, ctx.interner, caps);
             work.push(ScanWork::Expr(*value));
+            work.extend(target.keys.iter().copied().map(ScanWork::Expr));
         }
         Stmt::Decl(d) => work.push(ScanWork::Decl(*d)),
-        Stmt::Error => {}
+        Stmt::Break | Stmt::Error => {}
+    }
+}
+
+fn push_scan_keys(keys: &[IndexKey], work: &mut Vec<ScanWork>) {
+    for key in keys {
+        match *key {
+            IndexKey::Bound { iter, .. } => work.push(ScanWork::Expr(iter)),
+            IndexKey::Expr { expr, .. } => work.push(ScanWork::Expr(expr)),
+        }
     }
 }
 
@@ -202,10 +247,19 @@ fn step_scan_expr(
             receiver,
             method,
             args,
+        }
+        | Expr::MutMethodCall {
+            receiver,
+            method,
+            args,
         } => {
             maybe_record_builtin_cap(*method, shadowed_by_user, span, ctx.interner, caps);
             scan_call_args(ctx, id, args, caps, callees, work);
             work.push(ScanWork::Expr(*receiver));
+        }
+        Expr::WithFacet { base, args, .. } => {
+            scan_call_args(ctx, id, args, caps, callees, work);
+            work.push(ScanWork::Expr(*base));
         }
         Expr::InfixCall { op, lhs, rhs } => {
             maybe_record_builtin_cap(*op, shadowed_by_user, span, ctx.interner, caps);
@@ -338,32 +392,6 @@ fn maybe_record_builtin_cap(
     }
 }
 
-fn are_all_user_defs(defs: &[DefId], ws: &ResolvedWorkspace, allow_method: bool) -> bool {
-    !defs.is_empty()
-        && defs.iter().all(|d| {
-            ws.defs.get(*d).is_some_and(|info| {
-                !matches!(info.kind, DefKind::Prelude { .. })
-                    && (allow_method || !matches!(info.kind, DefKind::Method { .. }))
-            })
-        })
-}
-
-fn is_shadowed_by_user(res: &Resolution, ws: &ResolvedWorkspace, allow_method: bool) -> bool {
-    match res {
-        Resolution::Single(def_id) => {
-            are_all_user_defs(std::slice::from_ref(def_id), ws, allow_method)
-        }
-        Resolution::Overload(set_id)
-        | Resolution::Ufcs {
-            candidates: set_id, ..
-        } => ws
-            .overloads
-            .get(*set_id)
-            .is_some_and(|set| are_all_user_defs(&set.candidates, ws, allow_method)),
-        Resolution::UnitQual(_) | Resolution::Error => false,
-    }
-}
-
 fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
     match expr {
         Expr::Unary { operand, .. } | Expr::Is { expr: operand, .. } => {
@@ -448,25 +476,7 @@ fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             }
             work.extend(gens.iter().map(|g| ScanWork::Expr(g.iter)));
         }
+        Expr::Loop { body, .. } => work.push(ScanWork::Expr(*body)),
         _ => {}
-    }
-}
-
-fn record_resolution_callees(
-    res: &Resolution,
-    workspace: &ResolvedWorkspace,
-    callees: &mut Vec<DefId>,
-) {
-    match res {
-        Resolution::Single(d) => callees.push(*d),
-        Resolution::Overload(set_id)
-        | Resolution::Ufcs {
-            candidates: set_id, ..
-        } => {
-            if let Some(set) = workspace.overloads.get(*set_id) {
-                callees.extend_from_slice(&set.candidates);
-            }
-        }
-        Resolution::UnitQual(_) | Resolution::Error => {}
     }
 }

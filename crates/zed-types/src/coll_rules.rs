@@ -184,7 +184,9 @@ fn push_dnf_compound_children(
 
 fn push_key_children(node: &TypeNode, stack: &mut Vec<TypeId>) {
     match node {
-        TypeNode::AtomPayload { payload, .. } => stack.push(*payload),
+        TypeNode::AtomPayload { payload, .. } | TypeNode::Mu { body: payload, .. } => {
+            stack.push(*payload);
+        }
         TypeNode::Tuple(items) | TypeNode::Union(items) => stack.extend(items.iter().copied()),
         TypeNode::Record(rec) => stack.extend(rec.fields.iter().map(|f| f.ty)),
         TypeNode::Array { elem, .. } | TypeNode::Set(elem) | TypeNode::Range { elem, .. } => {
@@ -378,7 +380,8 @@ fn is_finite_coll_memo(
             | TypeNode::Float(_)
             | TypeNode::Utf8String
             | TypeNode::Bytes
-            | TypeNode::Atom(_),
+            | TypeNode::Atom(_)
+            | TypeNode::MuVar(_),
         ) => DagStep::Leaf(true),
         Some(TypeNode::Range { elem, finite }) => {
             DagStep::Leaf(*finite || is_finite_type_memo(arena, *elem, fin_memo))
@@ -398,7 +401,8 @@ fn is_finite_coll_memo(
         Some(
             TypeNode::Array { elem, .. }
             | TypeNode::Set(elem)
-            | TypeNode::AtomPayload { payload: elem, .. },
+            | TypeNode::AtomPayload { payload: elem, .. }
+            | TypeNode::Mu { body: elem, .. },
         ) => DagStep::All(vec![*elem]),
         Some(TypeNode::Tuple(items) | TypeNode::Union(items)) => DagStep::All(items.to_vec()),
         Some(TypeNode::Record(rec)) if !rec.is_any_struct() => {

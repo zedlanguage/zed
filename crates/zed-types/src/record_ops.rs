@@ -44,6 +44,13 @@ pub fn record_field_type(arena: &mut TypeArena, root: TypeId, field: SymId) -> O
                     }
                 }
                 TypeNode::Diff(lhs, _) => work.push(Step::Enter(lhs)),
+                TypeNode::Mu { .. } => {
+                    if let Some(unfolded) = arena.unfolded_mu(id) {
+                        work.push(Step::Enter(unfolded));
+                    } else {
+                        vals.push(None);
+                    }
+                }
                 _ => vals.push(None),
             },
             Step::FinishUnion(n) => {
@@ -182,6 +189,13 @@ fn enter_with_node(
             }
         }
         TypeNode::Diff(lhs, _) => work.push(WithStep::Enter(lhs)),
+        TypeNode::Mu { .. } => {
+            if let Some(unfolded) = arena.unfolded_mu(id) {
+                work.push(WithStep::Enter(unfolded));
+            } else {
+                vals.push(None);
+            }
+        }
         _ => vals.push(None),
     }
 }
@@ -269,6 +283,13 @@ pub fn record_fields(arena: &mut TypeArena, root: TypeId) -> Option<Vec<RecordFi
                     }
                 }
                 TypeNode::Diff(lhs, _) => work.push(Step::Enter(lhs)),
+                TypeNode::Mu { .. } => {
+                    if let Some(unfolded) = arena.unfolded_mu(id) {
+                        work.push(Step::Enter(unfolded));
+                    } else {
+                        vals.push(None);
+                    }
+                }
                 _ => vals.push(None),
             },
             Step::FinishUnion(n) => {

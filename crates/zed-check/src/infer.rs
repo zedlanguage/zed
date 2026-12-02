@@ -16,7 +16,7 @@ use crate::infer_ctrl::step_block_and_if;
 use crate::infer_else::step_else_and_match;
 use crate::infer_local_decl::step_local_decl;
 pub(crate) use crate::infer_step::{CallableFrame, Step};
-use crate::infer_step::{enter_display_expr, push_synth_rev};
+use crate::infer_step::{enter_display_expr, is_any_synth_expr, push_synth_rev};
 use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
 use crate::record_expr::{step_record_expr, try_enter_record_or_with};
@@ -287,9 +287,7 @@ fn enter_expr(
         Expr::This => record(env, id, fn_ctx.this_ty.unwrap_or(env.arena.any), vals),
         Expr::Name(sym) => enter_name_expr(env, inputs, id, *sym, span, vals),
         Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
-        Expr::OpFunc(_) | Expr::Error | Expr::ReadFacet { .. } | Expr::For { .. } => {
-            record(env, id, env.arena.any, vals);
-        }
+        e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),
         _ => {
             if !enter_op_or_coll(inputs, id, expr, span, work) {
                 enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);

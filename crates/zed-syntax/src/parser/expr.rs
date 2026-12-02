@@ -259,6 +259,12 @@ impl Parser<'_> {
             if self.at_kw(Keyword::With) && self.peek_at(1) == TokenKind::LBrace {
                 return Some((self.parse_with_tail(start, lhs), BP_REDUCE, None));
             }
+            if self.at_kw(Keyword::With)
+                && matches!(self.peek_at(1), TokenKind::Ident(_))
+                && self.peek_at(2) == TokenKind::LParen
+            {
+                return Some((self.parse_with_facet_tail(start, lhs), BP_REDUCE, None));
+            }
             if self.eat(TokenKind::Reduce).is_some() {
                 let rhs = self.parse_postfix(in_head);
                 let next = self.arena.alloc_expr(

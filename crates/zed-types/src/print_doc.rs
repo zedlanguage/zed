@@ -10,6 +10,7 @@ use crate::error::TypeRefusal;
 use crate::float_domain::{FloatDomain, format_float_endpoint};
 use crate::record::{RecordField, RecordType};
 
+pub(crate) const PREC_MU: u8 = 0;
 pub(crate) const PREC_ARROW: u8 = 1;
 pub(crate) const PREC_UNION: u8 = 2;
 pub(crate) const PREC_INTER: u8 = 3;

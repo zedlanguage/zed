@@ -70,6 +70,11 @@ pub fn atom_tags(arena: &TypeArena, ty: TypeId) -> Vec<SymId> {
                 stack.extend(items.iter().copied());
             }
             TypeNode::Diff(lhs, _) => stack.push(*lhs),
+            TypeNode::Mu { .. } => {
+                if let Some(unfolded) = arena.unfolded_mu(cur) {
+                    stack.push(unfolded);
+                }
+            }
             _ => {}
         }
     }
@@ -204,6 +209,11 @@ fn schedule_compound(arena: &TypeArena, id: TypeId, work: &mut Vec<RewriteStep>)
                 rhs: *rhs,
             });
             work.push(RewriteStep::Enter(*lhs));
+        }
+        TypeNode::Mu { .. } => {
+            if let Some(unfolded) = arena.unfolded_mu(id) {
+                work.push(RewriteStep::Enter(unfolded));
+            }
         }
         _ => {}
     }

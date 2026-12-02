@@ -58,7 +58,13 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.push(*callee);
             stack.extend(args.iter().filter_map(|a| a.value));
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. }
+        | Expr::MutMethodCall { receiver, args, .. }
+        | Expr::WithFacet {
+            base: receiver,
+            args,
+            ..
+        } => {
             stack.push(*receiver);
             stack.extend(args.iter().filter_map(|a| a.value));
         }
@@ -91,6 +97,7 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.extend(guard.iter().copied());
             stack.push(*body);
         }
+        Expr::Loop { body, .. } => stack.push(*body),
     }
 }
 
@@ -123,6 +130,11 @@ pub(crate) fn contains_control_or_discarded_stmt(ast: &AstArena, root: ExprId) -
                     Some(
                         Stmt::Return(_)
                         | Stmt::Push { .. }
+                        | Stmt::Initial { .. }
+                        | Stmt::While(_)
+                        | Stmt::Until(_)
+                        | Stmt::Break
+                        | Stmt::IndexedDef { .. }
                         | Stmt::Decl(_)
                         | Stmt::Expr(_)
                         | Stmt::Error,
@@ -161,10 +173,8 @@ pub(crate) fn collect_callable_returns(ast: &AstArena, body: ExprId) -> (Vec<Exp
                         }
                         stack.extend(exprs.iter().copied());
                     }
-                    Some(
-                        Stmt::Bind { value: e, .. } | Stmt::Expr(e) | Stmt::Push { value: e, .. },
-                    ) => stack.push(*e),
-                    Some(Stmt::Decl(_) | Stmt::Error) | None => {}
+                    Some(stmt) => push_stmt_non_return_exprs(stmt, &mut stack),
+                    None => {}
                 }
             }
         } else {
@@ -195,11 +205,9 @@ pub(crate) fn callback_body_has_atoms(env: &mut TypeEnv, ast: &AstArena, key_exp
             stack.extend(tail.iter().copied());
             for &sid in stmts {
                 match ast.stmt(sid) {
-                    Some(
-                        Stmt::Bind { value: e, .. } | Stmt::Expr(e) | Stmt::Push { value: e, .. },
-                    ) => stack.push(*e),
                     Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
-                    Some(Stmt::Decl(_) | Stmt::Error) | None => {}
+                    Some(stmt) => push_stmt_non_return_exprs(stmt, &mut stack),
+                    None => {}
                 }
             }
         } else {
@@ -207,6 +215,49 @@ pub(crate) fn callback_body_has_atoms(env: &mut TypeEnv, ast: &AstArena, key_exp
         }
     }
     false
+}
+
+fn push_stmt_non_return_exprs(stmt: &Stmt, stack: &mut Vec<ExprId>) {
+    match stmt {
+        Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => {
+            stack.push(*e);
+        }
+        Stmt::Push { target, value } => {
+            stack.extend(target.keys.iter().copied());
+            stack.push(*value);
+        }
+        Stmt::Initial { target, value, .. } => {
+            if let zed_syntax::ast::InitTarget::FrameBoundary { keys, .. }
+            | zed_syntax::ast::InitTarget::Indexed { keys, .. } = target
+            {
+                push_index_key_exprs(keys, stack);
+            }
+            stack.push(*value);
+        }
+        Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            push_index_key_exprs(keys, stack);
+            stack.push(*value);
+            for b in boundaries {
+                push_index_key_exprs(&b.keys, stack);
+                stack.push(b.value);
+            }
+        }
+        Stmt::Return(_) | Stmt::Break | Stmt::Decl(_) | Stmt::Error => {}
+    }
+}
+
+fn push_index_key_exprs(keys: &[zed_syntax::ast::IndexKey], stack: &mut Vec<ExprId>) {
+    for key in keys {
+        match *key {
+            zed_syntax::ast::IndexKey::Bound { iter, .. } => stack.push(iter),
+            zed_syntax::ast::IndexKey::Expr { expr, .. } => stack.push(expr),
+        }
+    }
 }
 
 /// Returns `true` iff `fact` may be soundly exported as a callable return order

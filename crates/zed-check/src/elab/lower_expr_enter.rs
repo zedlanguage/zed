@@ -460,6 +460,16 @@ pub(crate) fn exec_stmt(
         Stmt::Decl(did) => {
             crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work)?;
         }
+        Stmt::Initial { .. }
+        | Stmt::While(_)
+        | Stmt::Until(_)
+        | Stmt::Break
+        | Stmt::IndexedDef { .. } => {
+            return Err(ElabError::UnsupportedExpr {
+                kind: "generation statement",
+                span,
+            });
+        }
         Stmt::Error => {}
     }
     Ok(())

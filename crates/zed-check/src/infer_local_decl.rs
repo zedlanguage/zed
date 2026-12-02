@@ -75,7 +75,7 @@ pub(crate) fn exec_local_decl(
         Decl::UnitAnnot(annot) => {
             push_contract_annot_steps(env, inputs, std::slice::from_ref(annot), work);
         }
-        Decl::Import { .. } | Decl::Error | Decl::Annotated { .. } => {}
+        Decl::Import { .. } | Decl::IndexedDef { .. } | Decl::Error | Decl::Annotated { .. } => {}
     }
 }
 

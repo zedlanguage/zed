@@ -207,7 +207,13 @@ fn dispatch_eval(
         } => push_opaque_children(work, &[*operand]),
         Expr::Range { start, end, .. } => push_range(*start, *end, work),
         Expr::InfixCall { lhs, rhs, .. } => push_opaque_children(work, &[*lhs, *rhs]),
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. }
+        | Expr::MutMethodCall { receiver, args, .. }
+        | Expr::WithFacet {
+            base: receiver,
+            args,
+            ..
+        } => {
             dispatch_method_call(ctx, *receiver, args, locals, work);
         }
         Expr::Array(elems) => push_opaque_children(work, elems),
@@ -217,6 +223,7 @@ fn dispatch_eval(
         Expr::Match { scrutinee, arms } => dispatch_match(*scrutinee, arms, work),
         Expr::With { base, updates } => dispatch_with(*base, updates, work),
         Expr::For { gens, guard, body } => dispatch_for(gens, *guard, *body, work),
+        Expr::Loop { body, .. } => push_opaque_children(work, &[*body]),
         Expr::Lambda { params, body } => dispatch_nested_lambda(params, *body, locals, work),
     }
 }

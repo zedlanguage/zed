@@ -2,7 +2,9 @@
 //! for pending-barrier scanning and settled-fact seeding.
 
 use zed_resolve::{Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DisplayExpr, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{
+    AstArena, Decl, DisplayExpr, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
+};
 
 pub(crate) fn walk_expr_preorder(
     ast: &AstArena,
@@ -46,7 +48,11 @@ fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
         E::Call { callee: c, args }
         | E::MethodCall {
             receiver: c, args, ..
-        } => {
+        }
+        | E::MutMethodCall {
+            receiver: c, args, ..
+        }
+        | E::WithFacet { base: c, args, .. } => {
             s.extend(args.iter().rev().filter_map(|a| a.value).chain([*c]));
         }
         E::Lambda { params, body } => {
@@ -73,8 +79,18 @@ fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
             s.extend([*body].into_iter().chain(*guard));
             s.extend(gens.iter().rev().map(|g| g.iter));
         }
+        E::Loop { body, .. } => s.push(*body),
         E::Block { stmts, tail } => push_block_rev(ast, stmts, *tail, s),
         _ => {}
+    }
+}
+
+fn push_keys_rev(keys: &[IndexKey], s: &mut Vec<ExprId>) {
+    for k in keys.iter().rev() {
+        match *k {
+            IndexKey::Bound { iter, .. } => s.push(iter),
+            IndexKey::Expr { expr, .. } => s.push(expr),
+        }
     }
 }
 
@@ -83,7 +99,34 @@ fn push_block_rev(ast: &AstArena, stmts: &[StmtId], tail: Option<ExprId>, s: &mu
     for &sid in stmts.iter().rev() {
         let Some(st) = ast.stmt(sid) else { continue };
         match st {
-            Stmt::Bind { value: e, .. } | Stmt::Expr(e) | Stmt::Push { value: e, .. } => s.push(*e),
+            Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => {
+                s.push(*e);
+            }
+            Stmt::Push { target, value } => {
+                s.push(*value);
+                s.extend(target.keys.iter().rev().copied());
+            }
+            Stmt::Initial { target, value, .. } => {
+                s.push(*value);
+                if let InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } =
+                    target
+                {
+                    push_keys_rev(keys, s);
+                }
+            }
+            Stmt::IndexedDef {
+                keys,
+                value,
+                boundaries,
+                ..
+            } => {
+                for b in boundaries.iter().rev() {
+                    s.push(b.value);
+                    push_keys_rev(&b.keys, s);
+                }
+                s.push(*value);
+                push_keys_rev(keys, s);
+            }
             Stmt::Return(es) => s.extend(es.iter().rev().copied()),
             Stmt::Decl(did) => {
                 let mut id = *did;
@@ -96,13 +139,28 @@ fn push_block_rev(ast: &AstArena, stmts: &[StmtId], tail: Option<ExprId>, s: &mu
                         s.push(*body);
                         s.extend(params.iter().rev().filter_map(|p| p.default));
                     }
-                    Decl::Bind { value: e, .. } | Decl::Push { value: e, .. } | Decl::Expr(e) => {
-                        s.push(*e);
+                    Decl::Bind { value: e, .. } | Decl::Expr(e) => s.push(*e),
+                    Decl::Push { target, value } => {
+                        s.push(*value);
+                        s.extend(target.keys.iter().rev().copied());
+                    }
+                    Decl::IndexedDef {
+                        keys,
+                        value,
+                        boundaries,
+                        ..
+                    } => {
+                        for b in boundaries.iter().rev() {
+                            s.push(b.value);
+                            push_keys_rev(&b.keys, s);
+                        }
+                        s.push(*value);
+                        push_keys_rev(keys, s);
                     }
                     _ => {}
                 }
             }
-            Stmt::Error => {}
+            Stmt::Break | Stmt::Error => {}
         }
     }
 }

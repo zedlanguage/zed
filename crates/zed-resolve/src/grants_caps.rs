@@ -137,6 +137,7 @@ pub(crate) fn decl_display_name(arena: &AstArena, id: DeclId, interner: &StringI
             | Decl::Method { name, .. }
             | Decl::Struct { name, .. }
             | Decl::TypeAlias { name, .. }
+            | Decl::IndexedDef { name, .. }
             | Decl::Signature { name, .. },
         ) => interner.resolve_or_empty(*name).to_owned(),
         Some(Decl::Bind { targets, .. }) => targets
@@ -159,7 +160,61 @@ pub(crate) fn decl_is_local(arena: &AstArena, id: DeclId) -> bool {
                 | Decl::Struct { local: true, .. }
                 | Decl::TypeAlias { local: true, .. }
                 | Decl::Bind { local: true, .. }
+                | Decl::IndexedDef { local: true, .. }
                 | Decl::Signature { local: true, .. }
         )
     )
+}
+
+pub(crate) fn are_all_user_defs(
+    defs: &[crate::model::DefId],
+    ws: &crate::lookup::ResolvedWorkspace,
+    allow_method: bool,
+) -> bool {
+    !defs.is_empty()
+        && defs.iter().all(|d| {
+            ws.defs.get(*d).is_some_and(|info| {
+                !matches!(info.kind, crate::model::DefKind::Prelude { .. })
+                    && (allow_method || !matches!(info.kind, crate::model::DefKind::Method { .. }))
+            })
+        })
+}
+
+pub(crate) fn is_shadowed_by_user(
+    res: &crate::model::Resolution,
+    ws: &crate::lookup::ResolvedWorkspace,
+    allow_method: bool,
+) -> bool {
+    match res {
+        crate::model::Resolution::Single(def_id) => {
+            are_all_user_defs(std::slice::from_ref(def_id), ws, allow_method)
+        }
+        crate::model::Resolution::Overload(set_id)
+        | crate::model::Resolution::Ufcs {
+            candidates: set_id, ..
+        } => ws
+            .overloads
+            .get(*set_id)
+            .is_some_and(|set| are_all_user_defs(&set.candidates, ws, allow_method)),
+        crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => false,
+    }
+}
+
+pub(crate) fn record_resolution_callees(
+    res: &crate::model::Resolution,
+    workspace: &crate::lookup::ResolvedWorkspace,
+    callees: &mut Vec<crate::model::DefId>,
+) {
+    match res {
+        crate::model::Resolution::Single(d) => callees.push(*d),
+        crate::model::Resolution::Overload(set_id)
+        | crate::model::Resolution::Ufcs {
+            candidates: set_id, ..
+        } => {
+            if let Some(set) = workspace.overloads.get(*set_id) {
+                callees.extend_from_slice(&set.candidates);
+            }
+        }
+        crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => {}
+    }
 }

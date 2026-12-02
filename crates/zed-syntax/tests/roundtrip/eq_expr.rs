@@ -189,6 +189,18 @@ fn push_expr_eq(
                 method: m2,
                 args: a2,
             }),
+        )
+        | (
+            Some(Expr::MutMethodCall {
+                receiver: r1,
+                method: m1,
+                args: a1,
+            }),
+            Some(Expr::MutMethodCall {
+                receiver: r2,
+                method: m2,
+                args: a2,
+            }),
         ) => {
             if m1 != m2 || a1.len() != a2.len() {
                 return false;
@@ -402,6 +414,26 @@ fn push_expr_eq(
             })
         }
         (
+            Some(Expr::WithFacet {
+                base: b1,
+                facet: f1,
+                args: a1,
+            }),
+            Some(Expr::WithFacet {
+                base: b2,
+                facet: f2,
+                args: a2,
+            }),
+        ) => {
+            if f1 != f2 || a1.len() != a2.len() {
+                return false;
+            }
+            work.push(EqTask::Expr(*b1, *b2));
+            a1.iter()
+                .zip(a2)
+                .all(|(x, y)| x.label == y.label && push_opt_expr(x.value, y.value, work))
+        }
+        (
             Some(Expr::For {
                 gens: g1,
                 guard: w1,
@@ -421,6 +453,22 @@ fn push_expr_eq(
                 work.push(EqTask::Expr(x.iter, y.iter));
                 x.binders == y.binders
             })
+        }
+        (
+            Some(Expr::Loop {
+                step_var: s1,
+                body: b1,
+            }),
+            Some(Expr::Loop {
+                step_var: s2,
+                body: b2,
+            }),
+        ) => {
+            if s1 != s2 {
+                return false;
+            }
+            work.push(EqTask::Expr(*b1, *b2));
+            true
         }
         _ => false,
     }

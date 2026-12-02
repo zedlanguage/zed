@@ -11,17 +11,19 @@ use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
-use zed_domains::{Congruence, FiniteSet, IntDomain, Interval};
+use zed_domains::IntDomain;
 use zed_ds::{Arena, Id};
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_num::Int;
 
 use crate::arena_ops::{build_diff, build_inter, build_union};
+use crate::arena_repr::compute_node_carriers;
 pub(crate) use crate::arena_repr::is_int_top;
-use crate::arena_repr::{compute_carriers, compute_full_carriers};
 use crate::carrier::CarrierMask;
 use crate::error::TypeRefusal;
 use crate::float_domain::{FloatDomain, FloatKind};
+use crate::mu::{MuMeta, compute_mu_meta, drain_pending_mu_unfoldings};
+use crate::mu_check::is_contractive_mu;
 use crate::record::RecordType;
 
 /// Compact `Copy` handle for an interned type inside [`TypeArena`].
@@ -134,6 +136,16 @@ pub enum TypeNode {
     Neg(TypeId),
     /// Set-theoretic difference `A \ B` (semantically identical to `A & !B`).
     Diff(TypeId, TypeId),
+    /// Bound de Bruijn recursive type variable (`0` = innermost enclosing `Mu`).
+    MuVar(u32),
+    /// Contractive, regular recursive type `mu X. body` (`name` is a display hint;
+    /// structural subtyping ignores `name`).
+    Mu {
+        /// Optional surface display name hint (`None` prints canonical `X0`, `X1`, ...).
+        name: Option<SymId>,
+        /// Recursive body referencing this binder via `TypeNode::MuVar(0)`.
+        body: TypeId,
+    },
 }
 
 /// Owning hash-consed arena for all types in a compilation unit or session.
@@ -142,6 +154,8 @@ pub struct TypeArena {
     nodes: Arena<TypeId, TypeNode>,
     carriers: Vec<CarrierMask>,
     full_carriers: Vec<CarrierMask>,
+    pub(crate) mu_meta: Vec<MuMeta>,
+    pub(crate) mu_unfolded: FastHashMap<TypeId, TypeId>,
     table: HashTable<TypeId>,
     max_nodes: usize,
     overflowed: bool,
@@ -202,6 +216,8 @@ impl TypeArena {
             nodes: Arena::with_capacity(32),
             carriers: Vec::with_capacity(32),
             full_carriers: Vec::with_capacity(32),
+            mu_meta: Vec::with_capacity(32),
+            mu_unfolded: FastHashMap::default(),
             table: HashTable::with_capacity(32),
             max_nodes: cap,
             overflowed: false,
@@ -320,6 +336,19 @@ impl TypeArena {
     }
 
     pub(crate) fn try_intern_raw(&mut self, node: TypeNode) -> Result<TypeId, TypeRefusal> {
+        let mut pending_unfold = Vec::new();
+        let id = self.try_intern_raw_node(node, &mut pending_unfold)?;
+        if !pending_unfold.is_empty() {
+            drain_pending_mu_unfoldings(self, &mut pending_unfold)?;
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn try_intern_raw_node(
+        &mut self,
+        node: TypeNode,
+        pending_unfold: &mut Vec<TypeId>,
+    ) -> Result<TypeId, TypeRefusal> {
         let hash = FxBuildHasher.hash_one(&node);
         if let Some(&existing) = self
             .table
@@ -331,15 +360,23 @@ impl TypeArena {
             self.overflowed = true;
             return Err(TypeRefusal::capacity_overflow("type arena"));
         }
-        let carriers = compute_carriers(self, &node);
-        let full = compute_full_carriers(self, &node);
+        let (carriers, full) = compute_node_carriers(self, &node);
+        let meta = compute_mu_meta(self, &node);
+        let queue_unfold = match &node {
+            TypeNode::Mu { body, .. } => meta.free_depth == 0 && is_contractive_mu(self, *body),
+            _ => false,
+        };
         let id = self.nodes.try_push(node)?;
         self.carriers.push(carriers);
         self.full_carriers.push(full);
+        self.mu_meta.push(meta);
         let nodes = &self.nodes;
         self.table.insert_unique(hash, id, |&existing| {
             nodes.get(existing).map_or(0, |n| FxBuildHasher.hash_one(n))
         });
+        if queue_unfold {
+            pending_unfold.push(id);
+        }
         Ok(id)
     }
 
@@ -359,44 +396,6 @@ impl TypeArena {
             return Ok(*double);
         }
         self.try_intern_raw(TypeNode::Neg(inner))
-    }
-
-    /// Interns a refined integer interval (collapsing empty to `never`).
-    pub fn int_interval(&mut self, interval: Interval) -> TypeId {
-        match IntDomain::reduce(interval, Congruence::top(), None) {
-            Some(dom) => self.int_domain(dom),
-            None => self.never,
-        }
-    }
-
-    /// Interns a non-empty [`IntDomain`] (reusing `self.int_ty` when unconstrained).
-    pub fn int_domain(&mut self, domain: IntDomain) -> TypeId {
-        if is_int_top(&domain) {
-            self.int_ty
-        } else {
-            self.intern_raw(TypeNode::Int(domain))
-        }
-    }
-
-    /// Interns an exact singleton integer `{n}`.
-    pub fn int_singleton(&mut self, n: Int) -> TypeId {
-        self.int_domain(IntDomain::singleton(n))
-    }
-
-    /// Interns an exact finite integer set `{v1, v2, ...}` (empty -> `never`).
-    pub fn int_set(&mut self, set: FiniteSet<Int>) -> TypeId {
-        match IntDomain::reduce(Interval::top(), Congruence::top(), Some(set)) {
-            Some(dom) => self.int_domain(dom),
-            None => self.never,
-        }
-    }
-
-    /// Interns a modular congruence `x ≡ residue (mod modulus)` over all integers.
-    pub fn int_congruence(&mut self, cong: Congruence) -> TypeId {
-        match IntDomain::reduce(Interval::top(), cong, None) {
-            Some(dom) => self.int_domain(dom),
-            None => self.never,
-        }
     }
 
     /// Returns the singleton boolean literal type `true` or `false`.

@@ -15,6 +15,7 @@ use crate::model::{DefId, DefKind, Namespace, Resolution, ResolveError, ScopeKin
 use crate::scopes::LexicalEnv;
 use crate::units::UnitGraph;
 use crate::walk_expr::{push_annot_args, push_bind_decl};
+use crate::walk_gen::push_indexed_def;
 
 pub(crate) const MAX_TYPO_SUGGESTIONS: usize = 3;
 
@@ -230,8 +231,18 @@ impl WalkCtx<'_> {
             Decl::Bind {
                 targets, ty, value, ..
             } => push_bind_decl(targets, *ty, *value, is_top, span, work),
+            Decl::IndexedDef {
+                name,
+                keys,
+                value,
+                boundaries,
+                ..
+            } => push_indexed_def(*name, keys, *value, boundaries, is_top, span, work),
             Decl::Push { target, value } => {
                 work.push(Work::Expr(*value));
+                for &k in target.keys.iter().rev() {
+                    work.push(Work::Expr(k));
+                }
                 self.check_push_target_root(&target.path, span);
             }
             Decl::Signature { ty, .. } => work.push(Work::Type(*ty)),

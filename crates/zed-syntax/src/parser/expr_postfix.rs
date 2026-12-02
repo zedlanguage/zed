@@ -107,6 +107,12 @@ impl Parser<'_> {
                         span,
                     );
                 }
+                TokenKind::StarDot => {
+                    let Some(next) = self.parse_mut_method_suffix(start, cur) else {
+                        break;
+                    };
+                    cur = next;
+                }
                 TokenKind::ColonColon => {
                     self.bump();
                     let Some((facet, _)) = self.expect_ident("facet name after `::`") else {

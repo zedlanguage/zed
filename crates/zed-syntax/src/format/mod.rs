@@ -6,6 +6,8 @@
 
 mod decl;
 mod expr;
+#[path = "gen.rs"]
+mod gen_fmt;
 mod prec;
 mod ty_pat;
 

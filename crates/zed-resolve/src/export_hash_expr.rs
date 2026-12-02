@@ -6,6 +6,9 @@ use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, CallArg, Expr, ExprId, Stmt, StmtId};
 
 use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash_gen::{
+    hash_indexed_def, hash_push, hash_step_expr_match_for, hash_stmt_initial, hash_with_facet_expr,
+};
 use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_lit, hash_sym_slice};
 
 pub(crate) fn hash_ident_ref(
@@ -80,8 +83,16 @@ pub(crate) fn hash_step_stmt(
         return;
     };
     match stmt {
-        Stmt::Bind { targets, ty, value } => {
+        Stmt::Bind {
+            local,
+            targets,
+            ty,
+            value,
+        } => {
             h.write_tag(0x30);
+            if *local {
+                h.write_tag(0x37);
+            }
             h.write_u64(u64::try_from(targets.len()).unwrap_or(u64::MAX));
             h.write_bool(ty.is_some());
             for t in targets.iter().rev() {
@@ -98,6 +109,37 @@ pub(crate) fn hash_step_stmt(
                 work.push(HashWork::Type(*t));
             }
         }
+        Stmt::Initial {
+            target,
+            value,
+            carry_forward,
+        } => hash_stmt_initial(
+            target,
+            *value,
+            *carry_forward,
+            interner,
+            local_env,
+            alpha,
+            h,
+            work,
+        ),
+        Stmt::While(e) => {
+            h.write_tag(0x39);
+            work.push(HashWork::Expr(*e));
+        }
+        Stmt::Until(e) => {
+            h.write_tag(0x3A);
+            work.push(HashWork::Expr(*e));
+        }
+        Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+        } => hash_indexed_def(
+            0x3C, false, *name, keys, *value, boundaries, false, true, interner, h, work,
+        ),
+        Stmt::Break => h.write_tag(0x3B),
         Stmt::Return(exprs) => {
             h.write_tag(0x31);
             h.write_u64(u64::try_from(exprs.len()).unwrap_or(u64::MAX));
@@ -106,16 +148,7 @@ pub(crate) fn hash_step_stmt(
             }
         }
         Stmt::Push { target, value } => {
-            h.write_tag(0x32);
-            if let Some((&first, rest)) = target.path.split_first() {
-                hash_ident_ref(first, interner, local_env, alpha, h);
-                hash_sym_slice(rest, interner, h);
-            }
-            h.write_bool(target.port.is_some());
-            if let Some(p) = target.port {
-                h.write_str(interner.resolve_or_empty(p));
-            }
-            work.push(HashWork::Expr(*value));
+            hash_push(0x32, target, *value, interner, local_env, alpha, h, work);
         }
         Stmt::Expr(e) => {
             h.write_tag(0x33);
@@ -236,19 +269,31 @@ fn hash_step_expr_ops(
             receiver,
             method,
             args,
-        } => hash_member_access(
-            arena,
-            0x6C,
-            0x4E,
-            *receiver,
-            *method,
-            Some(args),
-            interner,
-            local_env,
-            alpha,
-            h,
-            work,
-        ),
+        }
+        | Expr::MutMethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let (u_tag, m_tag) = if matches!(expr, Expr::MutMethodCall { .. }) {
+                (0x6F, 0x64)
+            } else {
+                (0x6C, 0x4E)
+            };
+            hash_member_access(
+                arena,
+                u_tag,
+                m_tag,
+                *receiver,
+                *method,
+                Some(args),
+                interner,
+                local_env,
+                alpha,
+                h,
+                work,
+            );
+        }
         Expr::Field { receiver, field } => hash_member_access(
             arena, 0x6D, 0x4F, *receiver, *field, None, interner, local_env, alpha, h, work,
         ),
@@ -354,6 +399,9 @@ fn hash_step_expr_data(
             }
             work.push(HashWork::Expr(*base));
         }
+        Expr::WithFacet { base, facet, args } => {
+            hash_with_facet_expr(*base, *facet, args, interner, h, work);
+        }
         other => hash_step_expr_ctrl(other, h, work),
     }
 }
@@ -406,65 +454,5 @@ fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
             work.push(HashWork::PushScope);
         }
         other => hash_step_expr_match_for(other, h, work),
-    }
-}
-
-fn hash_step_expr_match_for(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
-    match expr {
-        Expr::Else { expr, arms } => {
-            h.write_tag(0x5E);
-            h.write_u64(u64::try_from(arms.len()).unwrap_or(u64::MAX));
-            for arm in arms.iter().rev() {
-                h.write_bool(arm.pat.is_some());
-                work.push(HashWork::PopScope);
-                work.push(HashWork::Expr(arm.body));
-                if let Some(p) = arm.pat {
-                    work.push(HashWork::Pat(p));
-                }
-                work.push(HashWork::PushScope);
-            }
-            work.push(HashWork::Expr(*expr));
-        }
-        Expr::Match { scrutinee, arms } => {
-            h.write_tag(0x5F);
-            h.write_u64(u64::try_from(arms.len()).unwrap_or(u64::MAX));
-            for arm in arms.iter().rev() {
-                h.write_bool(arm.guard.is_some());
-                work.push(HashWork::PopScope);
-                work.push(HashWork::Expr(arm.body));
-                if let Some(g) = arm.guard {
-                    work.push(HashWork::Expr(g));
-                }
-                work.push(HashWork::Pat(arm.pat));
-                work.push(HashWork::PushScope);
-            }
-            work.push(HashWork::Expr(*scrutinee));
-        }
-        Expr::For { gens, guard, body } => {
-            h.write_tag(0x60);
-            h.write_u64(u64::try_from(gens.len()).unwrap_or(u64::MAX));
-            h.write_bool(guard.is_some());
-            work.push(HashWork::PopScope);
-            work.push(HashWork::Expr(*body));
-            if let Some(g) = guard {
-                work.push(HashWork::Expr(*g));
-            }
-            for g in gens.iter().rev() {
-                h.write_u64(u64::try_from(g.binders.len()).unwrap_or(u64::MAX));
-                for b in g.binders.iter().rev() {
-                    match b {
-                        BindTarget::Name(sym) => {
-                            h.write_tag(0x35);
-                            work.push(HashWork::BindLocal(*sym));
-                        }
-                        BindTarget::Wild => h.write_tag(0x36),
-                    }
-                }
-                work.push(HashWork::Expr(g.iter));
-            }
-            work.push(HashWork::PushScope);
-        }
-        Expr::Error => h.write_tag(0x61),
-        _ => {}
     }
 }

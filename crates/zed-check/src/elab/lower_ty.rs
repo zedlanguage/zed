@@ -64,7 +64,9 @@ fn enter_type_node(arena: &TypeArena, id: TypeId, work: &mut Vec<TyStep>, vals: 
     };
     match node {
         TypeNode::Never | TypeNode::Unit => vals.push(ZirType::Unit),
-        TypeNode::Any | TypeNode::Neg(_) => vals.push(ZirType::Unknown),
+        TypeNode::Any | TypeNode::Neg(_) | TypeNode::Mu { .. } | TypeNode::MuVar(_) => {
+            vals.push(ZirType::Unknown);
+        }
         TypeNode::Bool | TypeNode::BoolLit(_) => vals.push(ZirType::Bool),
         TypeNode::Int(_) => vals.push(ZirType::Int),
         TypeNode::Rat => vals.push(ZirType::Rat),

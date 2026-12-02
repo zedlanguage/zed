@@ -1,0 +1,364 @@
+//! Contractive regular recursive `mu`-type constructors, cached 1-step
+//! unfolding, and exact carrier-mask metadata (`design/04-01 §2.3`, `R4-02a`).
+//!
+//! All traversals are strictly iterative (explicit worklists, DAG-memoized,
+//! zero native recursion, `#![forbid(unsafe_code)]`).
+
+use zed_hash::FastHashSet;
+use zed_intern::SymId;
+
+use crate::arena::{TypeArena, TypeId, TypeNode};
+use crate::carrier::CarrierMask;
+use crate::error::{MuError, TypeRefusal};
+pub use crate::mu_analysis::{
+    RecursiveApp, RecursiveParamDef, has_negative_recursive_occurrence, is_fold_eligible,
+    validate_regular_def, validate_regular_group,
+};
+use crate::mu_check::is_contractive_mu;
+pub use crate::mu_check::{validate_mu, validate_mu_group};
+use crate::mu_group::lower_mu_group;
+pub(crate) use crate::mu_subst::{VarRewrite, rewrite_mu_vars};
+pub use crate::mu_subst::{shift_mu_vars, substitute_mu_var};
+
+/// Cached recursive-variable metadata stored per [`TypeId`] in [`TypeArena`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MuMeta {
+    /// Strict upper bound on free de Bruijn variable indices (`0` iff closed).
+    pub free_depth: u32,
+    /// `true` iff this node is or transitively contains a [`TypeNode::Mu`].
+    pub contains_mu: bool,
+}
+
+impl MuMeta {
+    const CLOSED: Self = Self {
+        free_depth: 0,
+        contains_mu: false,
+    };
+
+    const fn join(self, other: Self) -> Self {
+        Self {
+            free_depth: if self.free_depth >= other.free_depth {
+                self.free_depth
+            } else {
+                other.free_depth
+            },
+            contains_mu: self.contains_mu || other.contains_mu,
+        }
+    }
+}
+
+/// Computes `O(arity)` recursive metadata for a newly interned [`TypeNode`].
+pub(crate) fn compute_mu_meta(arena: &TypeArena, node: &TypeNode) -> MuMeta {
+    match node {
+        TypeNode::MuVar(idx) => MuMeta {
+            free_depth: idx.saturating_add(1),
+            contains_mu: false,
+        },
+        TypeNode::Mu { body, .. } => {
+            let inner = arena.mu_meta_of(*body);
+            MuMeta {
+                free_depth: inner.free_depth.saturating_sub(1),
+                contains_mu: true,
+            }
+        }
+        TypeNode::AtomPayload { payload, .. }
+        | TypeNode::Array { elem: payload, .. }
+        | TypeNode::Set(payload)
+        | TypeNode::Range { elem: payload, .. }
+        | TypeNode::Neg(payload) => arena.mu_meta_of(*payload),
+        TypeNode::Diff(lhs, rhs) => arena.mu_meta_of(*lhs).join(arena.mu_meta_of(*rhs)),
+        TypeNode::Tuple(items) | TypeNode::Union(items) | TypeNode::Inter(items) => items
+            .iter()
+            .fold(MuMeta::CLOSED, |acc, &id| acc.join(arena.mu_meta_of(id))),
+        TypeNode::Record(rec) => rec
+            .fields
+            .iter()
+            .fold(MuMeta::CLOSED, |acc, f| acc.join(arena.mu_meta_of(f.ty))),
+        TypeNode::Fn { params, ret } => params.iter().fold(arena.mu_meta_of(*ret), |acc, &p| {
+            acc.join(arena.mu_meta_of(p))
+        }),
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            ..
+        } => arena
+            .mu_meta_of(*guarantee)
+            .join(arena.mu_meta_of(*permission))
+            .join(arena.mu_meta_of(*val)),
+        _ => MuMeta::CLOSED,
+    }
+}
+
+/// Computes exact `(carriers, full_carriers)` for `TypeNode::Mu { body, .. }`
+/// iteratively along its top-level unguarded Boolean/`Mu` spine.
+pub(crate) fn compute_mu_carriers_and_full(
+    arena: &TypeArena,
+    body: TypeId,
+) -> (CarrierMask, CarrierMask) {
+    enum Step {
+        Enter(TypeId, u32),
+        Union(usize),
+        Inter(usize),
+        Neg,
+        Diff,
+    }
+    let mut work = vec![Step::Enter(body, 0)];
+    let mut vals: Vec<(CarrierMask, CarrierMask)> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Enter(id, depth) => match arena.get(id) {
+                None => vals.push((CarrierMask::EMPTY, CarrierMask::EMPTY)),
+                Some(TypeNode::MuVar(idx)) => {
+                    let c = if *idx <= depth {
+                        CarrierMask::EMPTY
+                    } else {
+                        CarrierMask::ALL
+                    };
+                    vals.push((c, CarrierMask::EMPTY));
+                }
+                Some(TypeNode::Mu { body: inner, .. }) => {
+                    work.push(Step::Enter(*inner, depth.saturating_add(1)));
+                }
+                Some(TypeNode::Union(items)) => {
+                    work.push(Step::Union(items.len()));
+                    for &child in items.iter().rev() {
+                        work.push(Step::Enter(child, depth));
+                    }
+                }
+                Some(TypeNode::Inter(items)) => {
+                    work.push(Step::Inter(items.len()));
+                    for &child in items.iter().rev() {
+                        work.push(Step::Enter(child, depth));
+                    }
+                }
+                Some(TypeNode::Neg(inner)) => {
+                    work.push(Step::Neg);
+                    work.push(Step::Enter(*inner, depth));
+                }
+                Some(TypeNode::Diff(lhs, rhs)) => {
+                    work.push(Step::Diff);
+                    work.push(Step::Enter(*rhs, depth));
+                    work.push(Step::Enter(*lhs, depth));
+                }
+                Some(_) => vals.push((arena.carriers(id), arena.full_carriers(id))),
+            },
+            Step::Union(n) => fold_carrier_pair(&mut vals, n, true),
+            Step::Inter(n) => fold_carrier_pair(&mut vals, n, false),
+            Step::Neg => {
+                let (vc, vf) = vals
+                    .pop()
+                    .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY));
+                vals.push((CarrierMask::ALL.diff(vf), vc.complement()));
+            }
+            Step::Diff => {
+                let (rc, rf) = vals
+                    .pop()
+                    .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY));
+                let (lc, lf) = vals
+                    .pop()
+                    .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY));
+                vals.push((lc.diff(rf), lf.diff(rc)));
+            }
+        }
+    }
+    vals.pop()
+        .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY))
+}
+
+fn fold_carrier_pair(vals: &mut Vec<(CarrierMask, CarrierMask)>, n: usize, is_union: bool) {
+    let start = vals.len().saturating_sub(n);
+    let (mut c, mut f) = if is_union {
+        (CarrierMask::EMPTY, CarrierMask::EMPTY)
+    } else {
+        (CarrierMask::ALL, CarrierMask::ALL)
+    };
+    for (vc, vf) in vals.drain(start..) {
+        if is_union {
+            c = c.union(vc);
+            f = f.union(vf);
+        } else {
+            c = c.inter(vc);
+            f = f.inter(vf);
+        }
+    }
+    vals.push((c, f));
+}
+
+/// Returns `true` iff `MuVar(target)` occurs free inside `root` (iteratively).
+pub(crate) fn has_free_mu_var(arena: &TypeArena, root: TypeId, target: u32) -> bool {
+    let mut stack = vec![(root, target)];
+    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
+    while let Some((id, depth)) = stack.pop() {
+        if arena.mu_free_depth(id) <= depth || !visited.insert((id, depth)) {
+            continue;
+        }
+        let Some(node) = arena.get(id) else {
+            continue;
+        };
+        match node {
+            TypeNode::MuVar(idx) if *idx == depth => return true,
+            TypeNode::Mu { body, .. } => stack.push((*body, depth.saturating_add(1))),
+            _ => push_all_children(node, depth, &mut stack),
+        }
+    }
+    false
+}
+
+pub(crate) fn push_all_children(node: &TypeNode, depth: u32, stack: &mut Vec<(TypeId, u32)>) {
+    match node {
+        TypeNode::AtomPayload { payload, .. }
+        | TypeNode::Array { elem: payload, .. }
+        | TypeNode::Set(payload)
+        | TypeNode::Range { elem: payload, .. }
+        | TypeNode::Neg(payload) => stack.push((*payload, depth)),
+        TypeNode::Diff(lhs, rhs) => {
+            stack.push((*lhs, depth));
+            stack.push((*rhs, depth));
+        }
+        TypeNode::Tuple(items) | TypeNode::Union(items) | TypeNode::Inter(items) => {
+            for &c in items.iter() {
+                stack.push((c, depth));
+            }
+        }
+        TypeNode::Record(rec) => {
+            for f in &rec.fields {
+                stack.push((f.ty, depth));
+            }
+        }
+        TypeNode::Fn { params, ret } => {
+            stack.push((*ret, depth));
+            for &p in params.iter() {
+                stack.push((p, depth));
+            }
+        }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            ..
+        } => {
+            stack.push((*guarantee, depth));
+            stack.push((*permission, depth));
+            stack.push((*val, depth));
+        }
+        _ => {}
+    }
+}
+
+/// Populates cached 1-step unfoldings for closed contractive `Mu` nodes
+/// iteratively without native recursion.
+pub(crate) fn drain_pending_mu_unfoldings(
+    arena: &mut TypeArena,
+    pending: &mut Vec<TypeId>,
+) -> Result<(), TypeRefusal> {
+    while let Some(mu_id) = pending.pop() {
+        if arena.mu_unfolded.contains_key(&mu_id) {
+            continue;
+        }
+        let Some(&TypeNode::Mu { body, .. }) = arena.get(mu_id) else {
+            continue;
+        };
+        if arena.mu_free_depth(mu_id) != 0 || !is_contractive_mu(arena, body) {
+            continue;
+        }
+        let unfolded = rewrite_mu_vars(
+            arena,
+            body,
+            VarRewrite::Unfold {
+                target: 0,
+                replacement: mu_id,
+            },
+            pending,
+        )?;
+        arena.mu_unfolded.insert(mu_id, unfolded);
+    }
+    Ok(())
+}
+
+/// Performs one-step unfolding of a `TypeNode::Mu` (`mu X. body -> body[0 := mu X. body]`).
+/// Non-`Mu` types are returned unchanged.
+pub fn unfold_mu(arena: &mut TypeArena, id: TypeId) -> Result<TypeId, TypeRefusal> {
+    if let Some(cached) = arena.unfolded_mu(id) {
+        return Ok(cached);
+    }
+    let Some(&TypeNode::Mu { body, .. }) = arena.get(id) else {
+        return Ok(id);
+    };
+    substitute_mu_var(arena, body, 0, id)
+}
+
+/// Unfolds all outermost `TypeNode::Mu` wrappers iteratively until a guarded
+/// head node is reached.
+pub fn unfold_head(arena: &mut TypeArena, mut id: TypeId) -> Result<TypeId, TypeRefusal> {
+    let mut seen = FastHashSet::default();
+    while matches!(arena.get(id), Some(TypeNode::Mu { .. })) {
+        if !seen.insert(id) {
+            return Err(TypeRefusal::recursive_budget_exceeded(
+                "non-contractive head unfolding cycle",
+            ));
+        }
+        id = unfold_mu(arena, id)?;
+    }
+    Ok(id)
+}
+
+impl TypeArena {
+    pub(crate) fn mu_meta_of(&self, id: TypeId) -> MuMeta {
+        self.mu_meta
+            .get(id.index())
+            .copied()
+            .unwrap_or(MuMeta::CLOSED)
+    }
+
+    /// Returns the strict upper bound on free de Bruijn `MuVar` indices in `id` (`0` iff closed).
+    #[must_use]
+    pub fn mu_free_depth(&self, id: TypeId) -> u32 {
+        self.mu_meta_of(id).free_depth
+    }
+
+    /// Returns `true` iff `id` is or transitively contains a [`TypeNode::Mu`].
+    #[must_use]
+    pub fn contains_mu(&self, id: TypeId) -> bool {
+        self.mu_meta_of(id).contains_mu
+    }
+
+    /// Returns the precomputed 1-step unfolding of a closed contractive `Mu` node in `O(1)`.
+    #[must_use]
+    pub fn unfolded_mu(&self, id: TypeId) -> Option<TypeId> {
+        self.mu_unfolded.get(&id).copied()
+    }
+
+    /// Interns a bound de Bruijn recursive type variable `MuVar(index)` (`0` = innermost `Mu`).
+    pub fn mu_var(&mut self, index: u32) -> TypeId {
+        self.intern_raw(TypeNode::MuVar(index))
+    }
+
+    /// Validates and interns a contractive, monotone-in-emptiness recursive type
+    /// `mu name. body` (`design/04-01 §2.3`).
+    ///
+    /// Eliminates dead binders automatically when `MuVar(0)` does not occur free
+    /// in `body` (shifting outer free variables down by 1).
+    pub fn mu(&mut self, name: Option<SymId>, body: TypeId) -> Result<TypeId, MuError> {
+        self.check_capacity()?;
+        validate_mu(self, body)?;
+        if !has_free_mu_var(self, body, 0) {
+            return Ok(shift_mu_vars(self, body, -1, 1)?);
+        }
+        Ok(self.try_intern_raw(TypeNode::Mu { name, body })?)
+    }
+
+    /// Validates and lowers a finite mutually recursive system of `k` equations
+    /// into `k` closed contractive `TypeId`s via Tarjan SCC decomposition and
+    /// Bekič elimination (`MuVar(i)` in each body refers to `defs[i]`).
+    pub fn mu_group(&mut self, defs: &[(Option<SymId>, TypeId)]) -> Result<Vec<TypeId>, MuError> {
+        self.check_capacity()?;
+        validate_mu_group(self, defs)?;
+        lower_mu_group(self, defs)
+    }
+
+    /// One-step unfolding of `id` (`mu X. body -> body[0 := mu X. body]`).
+    pub fn unfold_mu(&mut self, id: TypeId) -> Result<TypeId, TypeRefusal> {
+        unfold_mu(self, id)
+    }
+}

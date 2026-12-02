@@ -346,13 +346,24 @@ pub fn narrow_union_type(
 fn split_union_arms(arena: &TypeArena, ty: TypeId) -> Vec<TypeId> {
     let mut out = Vec::new();
     let mut stack = vec![ty];
+    let mut seen_mu = zed_hash::FastHashSet::default();
     while let Some(id) = stack.pop() {
-        if let Some(TypeNode::Union(items)) = arena.get(id) {
-            for &item in items.iter().rev() {
-                stack.push(item);
+        match arena.get(id) {
+            Some(TypeNode::Union(items)) => {
+                for &item in items.iter().rev() {
+                    stack.push(item);
+                }
             }
-        } else {
-            out.push(id);
+            Some(TypeNode::Mu { .. }) => {
+                if seen_mu.insert(id)
+                    && let Some(unfolded) = arena.unfolded_mu(id)
+                {
+                    stack.push(unfolded);
+                } else {
+                    out.push(id);
+                }
+            }
+            _ => out.push(id),
         }
     }
     out

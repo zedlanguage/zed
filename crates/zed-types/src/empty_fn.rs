@@ -285,8 +285,8 @@ pub(crate) fn params_empty_goal(params: &[TypeId]) -> EmptyGoal {
 fn arrow_self_empty_goal(params: &[TypeId], ret: TypeId) -> EmptyGoal {
     EmptyGoal::All {
         pending: vec![
-            EmptyGoal::EmptyType(ret),
             EmptyGoal::Negate(Box::new(params_empty_goal(params))),
+            EmptyGoal::EmptyType(ret),
         ],
         memo: None,
     }

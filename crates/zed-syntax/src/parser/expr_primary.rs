@@ -56,6 +56,7 @@ impl Parser<'_> {
             TokenKind::Kw(Keyword::If) => self.parse_if_expr(),
             TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
             TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
+            TokenKind::Kw(Keyword::Loop) => self.parse_loop_expr(),
             _ => {
                 self.error_unexpected("expression", tok);
                 self.arena.alloc_expr(Expr::Error, tok.span)

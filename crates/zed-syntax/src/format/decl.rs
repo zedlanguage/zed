@@ -45,6 +45,13 @@ impl Fmt<'_> {
                 ty,
                 value,
             } => self.push_bind(*local, targets, *ty, *value, ind),
+            Decl::IndexedDef {
+                local,
+                name,
+                keys,
+                value,
+                boundaries,
+            } => self.push_indexed_def(*local, *name, keys, *value, boundaries, ind),
             Decl::Push { target, value } => self.push_push(target, *value, ind),
             Decl::Annotated { annots, decl } => {
                 for a in annots {
@@ -126,7 +133,34 @@ impl Fmt<'_> {
             return;
         };
         match stmt {
-            Stmt::Bind { targets, ty, value } => self.push_bind(false, targets, *ty, *value, ind),
+            Stmt::Bind {
+                local,
+                targets,
+                ty,
+                value,
+            } => self.push_bind(*local, targets, *ty, *value, ind),
+            Stmt::Initial {
+                target,
+                value,
+                carry_forward,
+            } => self.expand_initial(target, *value, *carry_forward, ind),
+            Stmt::While(cond) => {
+                self.push_str("while ");
+                self.push_expr(*cond, PREC_LAMBDA, ind, false);
+                self.push_char(';');
+            }
+            Stmt::Until(cond) => {
+                self.push_str("until ");
+                self.push_expr(*cond, PREC_LAMBDA, ind, false);
+                self.push_char(';');
+            }
+            Stmt::Break => self.push_str("break;"),
+            Stmt::IndexedDef {
+                name,
+                keys,
+                value,
+                boundaries,
+            } => self.push_indexed_def(false, *name, keys, *value, boundaries, ind),
             Stmt::Return(vals) => {
                 self.push_str("return");
                 for (i, &v) in vals.iter().enumerate() {
@@ -142,11 +176,16 @@ impl Fmt<'_> {
         }
     }
 
-    fn push_target(&mut self, target: &PushTarget) {
+    fn push_target(&mut self, target: &PushTarget, ind: usize) {
         self.push_path(&target.path);
         if let Some(port) = target.port {
             self.push_str("::");
             self.push_sym(port);
+        }
+        for &key in &target.keys {
+            self.push_char('[');
+            self.push_expr(key, PREC_LAMBDA, ind, false);
+            self.push_char(']');
         }
     }
 
@@ -201,7 +240,7 @@ impl Fmt<'_> {
     }
 
     fn push_push(&mut self, target: &PushTarget, value: ExprId, ind: usize) {
-        self.push_target(target);
+        self.push_target(target, ind);
         self.push_str(" <- ");
         self.push_expr(value, PREC_LAMBDA, ind, false);
         self.push_char(';');

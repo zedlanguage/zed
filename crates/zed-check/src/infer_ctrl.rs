@@ -390,7 +390,9 @@ fn exec_stmt(
     let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
     let cur_ret = callables.last().and_then(|frame| frame.ctx.ret_ty);
     match stmt {
-        Stmt::Bind { targets, ty, value } => {
+        Stmt::Bind {
+            targets, ty, value, ..
+        } => {
             let ann = ty.map(|tid| {
                 let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
                 let sp = inputs.ast.type_span(tid).unwrap_or(span);
@@ -427,23 +429,20 @@ fn exec_stmt(
                     count: many.len(),
                     span,
                 });
-                for &e in many.iter().rev() {
-                    work.push(Step::EnterExpr {
-                        id: e,
-                        mode: CheckMode::Synth,
-                    });
-                }
+                crate::infer_step::push_synth_rev(many, work);
             }
         },
         Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
             work.push(Step::PopDiscard);
-            work.push(Step::EnterExpr {
-                id: *e,
-                mode: CheckMode::Synth,
-            });
+            crate::infer_step::push_synth_rev(&[*e], work);
         }
         Stmt::Decl(decl_id) => exec_local_decl(env, inputs, callables, *decl_id, span, work),
-        Stmt::Error => {}
+        Stmt::Initial { .. }
+        | Stmt::While(_)
+        | Stmt::Until(_)
+        | Stmt::Break
+        | Stmt::IndexedDef { .. }
+        | Stmt::Error => {}
     }
 }
 

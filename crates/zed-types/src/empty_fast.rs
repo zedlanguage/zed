@@ -7,8 +7,9 @@ use zed_num::Int;
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::arena_repr::{clip_int_domain_ge, nonneg_int_domain};
 use crate::coll_rules::{is_finite_type, is_provably_infinite_domain};
-use crate::dnf::{Dnf, IntSet, normalize_conj_diff_dnf, normalize_dnf};
+use crate::dnf::{Dnf, IntSet, normalize_conj_diff_dnf, normalize_dnf, normalize_payload_dnf};
 use crate::dnf_atom::PayloadExpr;
+use crate::empty::EmptyGoal;
 use crate::error::TypeRefusal;
 use crate::int_set::int_diff_is_empty;
 
@@ -387,4 +388,77 @@ pub(crate) fn classify_fn_param_len(
         }
         IntSet::General(_) => Ok(FnParamLen::Inexact),
     }
+}
+
+/// Dispatches an atom [`PayloadExpr`] through coinductive `EmptyType`, `Subtype`,
+/// and `ConjDiff` goals so directly nested recursive atoms (`#a(Mu)`) never
+/// bypass the coinductive hypothesis stack.
+pub(crate) fn step_payload_goal(
+    arena: &TypeArena,
+    expr: &PayloadExpr,
+    stack: &mut Vec<EmptyGoal>,
+    vals: &mut Vec<bool>,
+) -> Result<(), TypeRefusal> {
+    match expr {
+        PayloadExpr::Empty => vals.push(true),
+        PayloadExpr::Any => vals.push(false),
+        PayloadExpr::Pos(ty) => stack.push(EmptyGoal::EmptyType(*ty)),
+        PayloadExpr::Not(inner) if matches!(inner.as_ref(), PayloadExpr::Pos(_)) => {
+            if let PayloadExpr::Pos(ty) = inner.as_ref() {
+                stack.push(EmptyGoal::Subtype(arena.any, *ty));
+            }
+        }
+        PayloadExpr::Or(items) => {
+            let pending: Vec<EmptyGoal> = items
+                .iter()
+                .rev()
+                .cloned()
+                .map(EmptyGoal::Payload)
+                .collect();
+            stack.push(EmptyGoal::All {
+                pending,
+                memo: None,
+            });
+        }
+        PayloadExpr::And(items) => {
+            if let Some((pos, neg)) = try_split_payload_conj(items) {
+                stack.push(EmptyGoal::ConjDiff { pos, neg });
+            } else {
+                let dnf = normalize_payload_dnf(arena, expr)?;
+                stack.push(EmptyGoal::Dnf(Box::new(dnf)));
+            }
+        }
+        PayloadExpr::Not(_) => {
+            let dnf = normalize_payload_dnf(arena, expr)?;
+            stack.push(EmptyGoal::Dnf(Box::new(dnf)));
+        }
+    }
+    Ok(())
+}
+
+fn try_split_payload_conj(items: &[PayloadExpr]) -> Option<(Vec<TypeId>, Vec<TypeId>)> {
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    let mut work: Vec<&PayloadExpr> = items.iter().collect();
+    while let Some(cur) = work.pop() {
+        match cur {
+            PayloadExpr::Pos(ty) => pos.push(*ty),
+            PayloadExpr::And(sub) => work.extend(sub.iter()),
+            PayloadExpr::Not(inner) => collect_neg_pos_union(inner, &mut neg)?,
+            _ => return None,
+        }
+    }
+    Some((pos, neg))
+}
+
+fn collect_neg_pos_union(root: &PayloadExpr, neg: &mut Vec<TypeId>) -> Option<()> {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            PayloadExpr::Pos(ty) => neg.push(*ty),
+            PayloadExpr::Or(sub) => stack.extend(sub.iter()),
+            _ => return None,
+        }
+    }
+    Some(())
 }

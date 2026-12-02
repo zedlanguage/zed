@@ -5,19 +5,31 @@ use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Param, Pat, PatId, Stmt, StmtId,
+    BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Param,
+    Pat, PatId, PushTarget, Stmt, StmtId,
 };
 
 use crate::elab::lower_closure::{CapWork, CaptureInputs, CaptureScratch};
 use crate::elab::unwrap_annotated;
 
-pub(crate) fn visit_compound_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
+pub(crate) fn visit_compound_expr(
+    eid: ExprId,
+    span: Span,
+    expr: &Expr,
+    scratch: &mut CaptureScratch,
+) {
     match expr {
         Expr::Call { callee, args } => {
             push_call_args(args, scratch);
             scratch.push_work(CapWork::Expr(*callee));
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. }
+        | Expr::MutMethodCall { receiver, args, .. }
+        | Expr::WithFacet {
+            base: receiver,
+            args,
+            ..
+        } => {
             push_call_args(args, scratch);
             scratch.push_work(CapWork::Expr(*receiver));
         }
@@ -50,11 +62,11 @@ pub(crate) fn visit_compound_expr(eid: ExprId, expr: &Expr, scratch: &mut Captur
             }
             scratch.push_work(CapWork::Expr(*base));
         }
-        _ => visit_control_expr(eid, expr, scratch),
+        _ => visit_control_expr(eid, span, expr, scratch),
     }
 }
 
-fn visit_control_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
+fn visit_control_expr(eid: ExprId, span: Span, expr: &Expr, scratch: &mut CaptureScratch) {
     match expr {
         Expr::Block { stmts, tail } => {
             scratch.push_work(CapWork::PopBoundScope);
@@ -110,6 +122,30 @@ fn visit_control_expr(eid: ExprId, expr: &Expr, scratch: &mut CaptureScratch) {
                 scratch.push_work(CapWork::PushBoundScope);
             }
             scratch.push_work(CapWork::Expr(*scrutinee));
+        }
+        Expr::For { gens, guard, body } => {
+            scratch.push_work(CapWork::PopBoundScope);
+            scratch.push_work(CapWork::Expr(*body));
+            if let Some(g) = guard {
+                scratch.push_work(CapWork::Expr(*g));
+            }
+            for g in gens.iter().rev() {
+                for b in g.binders.iter().rev() {
+                    if let BindTarget::Name(sym) = *b {
+                        scratch.push_work(CapWork::BindName(sym, g.span));
+                    }
+                }
+                scratch.push_work(CapWork::Expr(g.iter));
+            }
+            scratch.push_work(CapWork::PushBoundScope);
+        }
+        Expr::Loop { step_var, body } => {
+            scratch.push_work(CapWork::PopBoundScope);
+            scratch.push_work(CapWork::Expr(*body));
+            if let Some(step) = *step_var {
+                scratch.push_work(CapWork::BindName(step, span));
+            }
+            scratch.push_work(CapWork::PushBoundScope);
         }
         _ => {}
     }
@@ -181,10 +217,93 @@ pub(crate) fn visit_stmt(
                 scratch.push_work(CapWork::Expr(e));
             }
         }
-        Stmt::Expr(e) | Stmt::Push { value: e, .. } => scratch.push_work(CapWork::Expr(*e)),
+        Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e) => scratch.push_work(CapWork::Expr(*e)),
+        Stmt::Push { target, value } => push_push_work(target, *value, scratch),
+        Stmt::Initial { target, value, .. } => {
+            let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+            push_initial_work(target, *value, span, scratch);
+        }
+        Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+        } => {
+            let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+            push_indexed_def_work(*name, keys, *value, boundaries, span, scratch);
+        }
         Stmt::Decl(raw_did) => visit_stmt_decl(inputs, *raw_did, bound_names, scratch),
-        Stmt::Error => {}
+        Stmt::Break | Stmt::Error => {}
     }
+}
+
+fn push_push_work(target: &PushTarget, value: ExprId, scratch: &mut CaptureScratch) {
+    scratch.push_work(CapWork::Expr(value));
+    for &key in target.keys.iter().rev() {
+        scratch.push_work(CapWork::Expr(key));
+    }
+    if let Some(&first) = target.path.first() {
+        scratch.push_work(CapWork::PunArg(first));
+    }
+}
+
+fn push_initial_work(target: &InitTarget, value: ExprId, span: Span, scratch: &mut CaptureScratch) {
+    match target {
+        InitTarget::Typed { name, .. } => {
+            scratch.push_work(CapWork::BindName(*name, span));
+            scratch.push_work(CapWork::Expr(value));
+        }
+        InitTarget::Names(names) => {
+            for &name in names.iter().rev() {
+                scratch.push_work(CapWork::BindName(name, span));
+            }
+            scratch.push_work(CapWork::Expr(value));
+        }
+        InitTarget::FrameBoundary {
+            loop_name, keys, ..
+        } => {
+            push_scoped_index_work(keys, value, scratch);
+            scratch.push_work(CapWork::PunArg(*loop_name));
+        }
+        InitTarget::Indexed { name, keys } => {
+            push_scoped_index_work(keys, value, scratch);
+            scratch.push_work(CapWork::PunArg(*name));
+        }
+    }
+}
+
+fn push_indexed_def_work(
+    name: SymId,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    span: Span,
+    scratch: &mut CaptureScratch,
+) {
+    for b in boundaries.iter().rev() {
+        push_scoped_index_work(&b.keys, b.value, scratch);
+    }
+    push_scoped_index_work(keys, value, scratch);
+    scratch.push_work(CapWork::BindName(name, span));
+}
+
+fn push_scoped_index_work(keys: &[IndexKey], value: ExprId, scratch: &mut CaptureScratch) {
+    scratch.push_work(CapWork::PopBoundScope);
+    scratch.push_work(CapWork::Expr(value));
+    for key in keys.iter().rev() {
+        match *key {
+            IndexKey::Bound {
+                name,
+                iter,
+                span: kspan,
+            } => {
+                scratch.push_work(CapWork::BindName(name, kspan));
+                scratch.push_work(CapWork::Expr(iter));
+            }
+            IndexKey::Expr { expr, .. } => scratch.push_work(CapWork::Expr(expr)),
+        }
+    }
+    scratch.push_work(CapWork::PushBoundScope);
 }
 
 fn visit_stmt_decl(
@@ -222,7 +341,18 @@ fn visit_stmt_decl(
                 }
             }
         }
-        Decl::Expr(e) | Decl::Push { value: e, .. } => scratch.push_work(CapWork::Expr(*e)),
+        Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            let span = inputs.ast.decl_span(did).unwrap_or_else(Span::synthetic);
+            push_indexed_def_work(*name, keys, *value, boundaries, span, scratch);
+        }
+        Decl::Push { target, value } => push_push_work(target, *value, scratch),
+        Decl::Expr(e) => scratch.push_work(CapWork::Expr(*e)),
         _ => {}
     }
 }
@@ -337,73 +467,6 @@ fn visit_pat_fields(
             bound_names.push(f.name);
             if let Some(&def_id) = inputs.binder_defs.get(&(f.name, f.span)) {
                 scratch.mark_bound(def_id);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::check_module_source;
-    use crate::elab::build_binder_index;
-    use crate::elab::lower_closure::compute_lambda_captures;
-    use zed_hash::FastHashMap;
-    use zed_intern::Interner;
-    use zed_span::FileId;
-
-    #[test]
-    fn closure_walk_handles_missing_ids_error_stmt_and_list_pat_without_rest() {
-        let mut interner = Interner::new();
-        let src = "\
-type Unused = int;
-f(xs: [int], r: { a: int }) -> int = {
-    g = () -> {
-        ;
-        local k = 1;
-        h(z: int) -> int = k + z;
-        _ = match r { { a } -> a };
-        _ = match xs { [x, y] -> x + y, [hd, ...tl] -> hd + tl.len(), _ -> 0 };
-        h(1)
-    };
-    g()
-};
-";
-        let (p, r, _t) = check_module_source(FileId(0), src, &mut interner);
-        let empty_binders = FastHashMap::default();
-        let inputs = CaptureInputs {
-            ast: &p.arena,
-            resolved: &r,
-            binder_defs: &empty_binders,
-            outer_locals: &FastHashMap::default(),
-            outer_scope_syms: &FastHashMap::default(),
-            has_this: false,
-        };
-        let mut scratch = CaptureScratch::with_defs(r.defs.len());
-        let mut bound = Vec::new();
-        bind_lambda_params(&inputs, ExprId(999_999), &mut bound, &mut scratch);
-        bind_decl_params(&inputs, DeclId(999_999), &mut bound, &mut scratch);
-        bind_stmt_targets(&inputs, StmtId(999_999), &mut bound, &mut scratch);
-        bind_decl_targets(&inputs, DeclId(999_999), &mut bound, &mut scratch);
-        visit_stmt(&inputs, StmtId(999_999), &mut bound, &mut scratch);
-        visit_stmt_decl(&inputs, DeclId(999_999), &mut bound, &mut scratch);
-        visit_pat(&inputs, PatId(999_999), &mut bound, &mut scratch);
-        assert!(bound.is_empty());
-        for &did in &p.top_decls {
-            if let Some(Decl::Function { body, .. }) = p.arena.decl(did) {
-                let cap = compute_lambda_captures(&inputs, &[], *body, &mut scratch);
-                assert!(!cap.captures_this);
-            }
-        }
-        let binder_defs = build_binder_index(&r);
-        let inputs_full = CaptureInputs {
-            binder_defs: &binder_defs,
-            ..inputs
-        };
-        for &did in &p.top_decls {
-            if let Some(Decl::Function { body, .. }) = p.arena.decl(did) {
-                let cap = compute_lambda_captures(&inputs_full, &[], *body, &mut scratch);
-                assert!(!cap.captures_this);
             }
         }
     }

@@ -104,6 +104,13 @@ fn enter_proj(
             }
         }
         TypeNode::Diff(lhs, _) => work.push(ProjStep::Enter(*lhs)),
+        TypeNode::Mu { .. } => {
+            if let Some(unfolded) = arena.unfolded_mu(id) {
+                work.push(ProjStep::Enter(unfolded));
+            } else {
+                vals.push(arena.never);
+            }
+        }
         TypeNode::Neg(_) => {
             vals.push(if arena.carriers(id).contains(kind_carrier(kind)) {
                 arena.any

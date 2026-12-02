@@ -160,11 +160,11 @@ fn map_single_goal(arena: &TypeArena, p: MorphParts, neg_maps: &[MorphParts]) ->
         p.guarantee,
         p.permission,
     ))));
-    //    (b) `V1` empty while `L1` non-empty
+    //    (b) `V1` empty while `L1` non-empty (check `V1` first for recursive domains).
     or_goals.push(EmptyGoal::All {
         pending: vec![
-            EmptyGoal::EmptyType(p.val),
             EmptyGoal::Negate(Box::new(EmptyGoal::EmptyType(p.guarantee))),
+            EmptyGoal::EmptyType(p.val),
         ],
         memo: None,
     });
@@ -279,13 +279,13 @@ fn map_conj_goal(arena: &TypeArena, pos_maps: &[MorphParts], neg_maps: &[MorphPa
         .collect();
     or_goals.push(EmptyGoal::All {
         pending: vec![
-            EmptyGoal::ConjDiff {
-                pos: vs.clone(),
-                neg: Vec::new(),
-            },
             EmptyGoal::Any {
                 pending: any_l_nonempty,
                 memo: None,
+            },
+            EmptyGoal::ConjDiff {
+                pos: vs.clone(),
+                neg: Vec::new(),
             },
         ],
         memo: None,

@@ -452,3 +452,16 @@ pub(crate) fn push_synth_rev(items: &[ExprId], work: &mut Vec<Step>) {
         });
     }
 }
+
+pub(crate) const fn is_any_synth_expr(expr: &zed_syntax::ast::Expr) -> bool {
+    matches!(
+        expr,
+        zed_syntax::ast::Expr::OpFunc(_)
+            | zed_syntax::ast::Expr::Error
+            | zed_syntax::ast::Expr::ReadFacet { .. }
+            | zed_syntax::ast::Expr::For { .. }
+            | zed_syntax::ast::Expr::Loop { .. }
+            | zed_syntax::ast::Expr::MutMethodCall { .. }
+            | zed_syntax::ast::Expr::WithFacet { .. }
+    )
+}

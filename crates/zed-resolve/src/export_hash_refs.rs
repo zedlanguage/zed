@@ -14,6 +14,9 @@ use zed_syntax::ast::{
     StmtId, StructField, Type, TypeId,
 };
 
+use crate::export_hash_gen::{
+    push_ref_for, push_ref_indexed_def, push_ref_initial, push_ref_loop, push_ref_push,
+};
 use crate::export_hash_ty::AlphaScope;
 
 /// Read-only unit context used to distinguish unshadowed unit qualifiers from
@@ -24,7 +27,7 @@ pub(crate) struct RefCollectEnv<'a> {
     pub(crate) local_syms: &'a FastHashMap<SymId, usize>,
 }
 
-enum RefWork {
+pub(crate) enum RefWork {
     Decl(DeclId),
     Stmt(StmtId),
     Expr(ExprId),
@@ -100,7 +103,7 @@ fn is_unit_alias_receiver(
     env.unit_aliases.contains_key(sym)
 }
 
-fn push_unshadowed(sym: SymId, alpha: &AlphaScope, out: &mut Vec<SymId>) {
+pub(crate) fn push_unshadowed(sym: SymId, alpha: &AlphaScope, out: &mut Vec<SymId>) {
     if alpha.lookup(sym).is_none() {
         out.push(sym);
     }
@@ -152,7 +155,15 @@ fn step_ref_decl(
             work.push(RefWork::Expr(*value));
             work.extend(ty.map(RefWork::Type));
         }
-        Some(Decl::Push { value, .. } | Decl::Expr(value)) => work.push(RefWork::Expr(*value)),
+        Some(Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => push_ref_indexed_def(*name, keys, *value, boundaries, bind_nested, work),
+        Some(Decl::Push { target, value }) => push_ref_push(target, *value, alpha, out, work),
+        Some(Decl::Expr(value)) => work.push(RefWork::Expr(*value)),
         Some(Decl::TypeAlias { ty, .. } | Decl::Signature { ty, .. }) => {
             work.push(RefWork::Type(*ty));
         }
@@ -210,18 +221,26 @@ fn step_ref_stmt(
 ) {
     match arena.stmt(id) {
         Some(Stmt::Decl(d)) => work.push(RefWork::Decl(*d)),
-        Some(Stmt::Bind { targets, ty, value }) => {
+        Some(Stmt::Bind {
+            targets, ty, value, ..
+        }) => {
             push_bind_targets(targets, work);
             work.push(RefWork::Expr(*value));
             work.extend(ty.map(RefWork::Type));
         }
-        Some(Stmt::Expr(value)) => work.push(RefWork::Expr(*value)),
-        Some(Stmt::Push { target, value }) => {
-            if let Some(&first) = target.path.first() {
-                push_unshadowed(first, alpha, out);
-            }
+        Some(Stmt::Initial { target, value, .. }) => {
+            push_ref_initial(target, *value, alpha, out, work);
+        }
+        Some(Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value)) => {
             work.push(RefWork::Expr(*value));
         }
+        Some(Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+        }) => push_ref_indexed_def(*name, keys, *value, boundaries, true, work),
+        Some(Stmt::Push { target, value }) => push_ref_push(target, *value, alpha, out, work),
         Some(Stmt::Return(es)) => work.extend(es.iter().rev().copied().map(RefWork::Expr)),
         _ => {}
     }
@@ -250,12 +269,21 @@ fn push_ref_expr(
             receiver,
             method,
             args,
+        }
+        | Expr::MutMethodCall {
+            receiver,
+            method,
+            args,
         } => {
             if !is_unit_alias_receiver(arena, *receiver, alpha, env) {
                 out.push(*method);
             }
             push_call_arg_refs(args, alpha, out, work);
             work.push(RefWork::Expr(*receiver));
+        }
+        Expr::WithFacet { base, args, .. } => {
+            push_call_arg_refs(args, alpha, out, work);
+            work.push(RefWork::Expr(*base));
         }
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
             if !is_unit_alias_receiver(arena, *receiver, alpha, env) {
@@ -371,16 +399,8 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
             work.extend(updates.iter().rev().map(|u| RefWork::Expr(u.value)));
             work.push(RefWork::Expr(*base));
         }
-        Expr::For { gens, guard, body } => {
-            work.push(RefWork::PopScope);
-            work.push(RefWork::Expr(*body));
-            work.extend(guard.map(RefWork::Expr));
-            for g in gens.iter().rev() {
-                push_bind_targets(&g.binders, work);
-                work.push(RefWork::Expr(g.iter));
-            }
-            work.push(RefWork::PushScope);
-        }
+        Expr::For { gens, guard, body } => push_ref_for(gens, *guard, *body, work),
+        Expr::Loop { step_var, body } => push_ref_loop(*step_var, *body, work),
         _ => {}
     }
 }

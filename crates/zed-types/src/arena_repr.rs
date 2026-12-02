@@ -5,12 +5,27 @@ use zed_domains::{
     Bound, Congruence, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64,
     FloatIntervalBf16, IntDomain, Interval,
 };
+use zed_hash::FastHashSet;
 use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::{Carrier, CarrierMask, ValueRepr};
 use crate::coll_rules::is_finite_type;
 use crate::float_domain::FloatDomain;
+use crate::mu::compute_mu_carriers_and_full;
+
+pub(crate) fn compute_node_carriers(
+    arena: &TypeArena,
+    node: &TypeNode,
+) -> (CarrierMask, CarrierMask) {
+    if let TypeNode::Mu { body, .. } = node {
+        return compute_mu_carriers_and_full(arena, *body);
+    }
+    (
+        compute_carriers(arena, node),
+        compute_full_carriers(arena, node),
+    )
+}
 
 pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMask {
     match node {
@@ -51,6 +66,8 @@ pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMas
             .fold(CarrierMask::ALL, |acc, &id| acc.inter(arena.carriers(id))),
         TypeNode::Neg(inner) => CarrierMask::ALL.diff(arena.full_carriers(*inner)),
         TypeNode::Diff(lhs, rhs) => arena.carriers(*lhs).diff(arena.full_carriers(*rhs)),
+        TypeNode::MuVar(_) => CarrierMask::ALL,
+        TypeNode::Mu { body, .. } => compute_mu_carriers_and_full(arena, *body).0,
     }
 }
 
@@ -80,8 +97,12 @@ pub(crate) fn compute_full_carriers(arena: &TypeArena, node: &TypeNode) -> Carri
 
 pub(crate) fn classify_type_repr(arena: &TypeArena, id: TypeId) -> ValueRepr {
     let mut stack = vec![id];
+    let mut visited = FastHashSet::default();
     let mut acc: Option<ValueRepr> = None;
     while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
         let Some(node) = arena.get(cur) else {
             return ValueRepr::Mixed;
         };
@@ -118,6 +139,11 @@ pub(crate) fn classify_type_repr(arena: &TypeArena, id: TypeId) -> ValueRepr {
                 stack.push(*lhs);
                 continue;
             }
+            TypeNode::Mu { body, .. } => {
+                stack.push(*body);
+                continue;
+            }
+            TypeNode::MuVar(_) => ValueRepr::Mixed,
             TypeNode::Inter(_) | TypeNode::Neg(_) | TypeNode::Any | TypeNode::AnyAtom => {
                 arena.carriers(cur).repr()
             }
@@ -145,6 +171,44 @@ fn int_fits_machine_word(dom: &IntDomain) -> bool {
 }
 
 impl TypeArena {
+    /// Interns a refined integer interval (collapsing empty to `never`).
+    pub fn int_interval(&mut self, interval: Interval) -> TypeId {
+        match IntDomain::reduce(interval, Congruence::top(), None) {
+            Some(dom) => self.int_domain(dom),
+            None => self.never,
+        }
+    }
+
+    /// Interns a non-empty [`IntDomain`] (reusing `self.int_ty` when unconstrained).
+    pub fn int_domain(&mut self, domain: IntDomain) -> TypeId {
+        if is_int_top(&domain) {
+            self.int_ty
+        } else {
+            self.intern_raw(TypeNode::Int(domain))
+        }
+    }
+
+    /// Interns an exact singleton integer `{n}`.
+    pub fn int_singleton(&mut self, n: Int) -> TypeId {
+        self.int_domain(IntDomain::singleton(n))
+    }
+
+    /// Interns an exact finite integer set `{v1, v2, ...}` (empty -> `never`).
+    pub fn int_set(&mut self, set: FiniteSet<Int>) -> TypeId {
+        match IntDomain::reduce(Interval::top(), Congruence::top(), Some(set)) {
+            Some(dom) => self.int_domain(dom),
+            None => self.never,
+        }
+    }
+
+    /// Interns a modular congruence `x ≡ residue (mod modulus)` over all integers.
+    pub fn int_congruence(&mut self, cong: Congruence) -> TypeId {
+        match IntDomain::reduce(Interval::top(), cong, None) {
+            Some(dom) => self.int_domain(dom),
+            None => self.never,
+        }
+    }
+
     /// Interns an unconstrained-length array / persistent vector type `[elem]`.
     pub fn array(&mut self, elem: TypeId) -> TypeId {
         self.intern_raw(TypeNode::Array { elem, len: None })

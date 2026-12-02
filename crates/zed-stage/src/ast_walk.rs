@@ -2,7 +2,9 @@
 //! dependency discovery and transitive purity analysis (`zed-stage`).
 
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{
+    AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
+};
 
 /// Unwraps outer `Decl::Annotated` wrappers to reach the inner declaration.
 #[must_use]
@@ -34,7 +36,11 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
         E::Call { callee: c, args }
         | E::MethodCall {
             receiver: c, args, ..
-        } => {
+        }
+        | E::MutMethodCall {
+            receiver: c, args, ..
+        }
+        | E::WithFacet { base: c, args, .. } => {
             s.extend([*c].into_iter().chain(args.iter().filter_map(|a| a.value)));
         }
         E::Tuple(xs) | E::Array(xs) => s.extend(xs.iter().copied()),
@@ -70,6 +76,7 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
         E::For { gens, guard, body } => {
             s.extend(gens.iter().map(|g| g.iter).chain(*guard).chain([*body]));
         }
+        E::Loop { body, .. } => s.push(*body),
         E::Block { stmts, tail } => {
             s.extend(*tail);
             for &sid in stmts {
@@ -89,14 +96,57 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
     }
 }
 
+fn push_index_keys(keys: &[IndexKey], stack: &mut Vec<ExprId>) {
+    for key in keys {
+        match *key {
+            IndexKey::Bound { iter, .. } => stack.push(iter),
+            IndexKey::Expr { expr, .. } => stack.push(expr),
+        }
+    }
+}
+
+fn push_indexed_def_exprs(
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    stack: &mut Vec<ExprId>,
+) {
+    push_index_keys(keys, stack);
+    stack.push(value);
+    for b in boundaries {
+        push_index_keys(&b.keys, stack);
+        stack.push(b.value);
+    }
+}
+
 fn push_stmt_children(ast: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
     match ast.stmt(sid) {
-        Some(Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. }) => {
+        Some(
+            Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value),
+        ) => {
+            stack.push(*value);
+        }
+        Some(Stmt::Initial { target, value, .. }) => {
+            if let InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } =
+                target
+            {
+                push_index_keys(keys, stack);
+            }
+            stack.push(*value);
+        }
+        Some(Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => push_indexed_def_exprs(keys, *value, boundaries, stack),
+        Some(Stmt::Push { target, value }) => {
+            stack.extend(target.keys.iter().copied());
             stack.push(*value);
         }
         Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
         Some(Stmt::Decl(did)) => push_decl_exprs(ast, *did, stack),
-        Some(Stmt::Error) | None => {}
+        Some(Stmt::Break | Stmt::Error) | None => {}
     }
 }
 
@@ -107,9 +157,17 @@ pub(crate) fn push_decl_exprs(ast: &AstArena, decl_id: DeclId, stack: &mut Vec<E
             stack.extend(params.iter().filter_map(|p| p.default));
             stack.push(*body);
         }
-        Some(Decl::Bind { value, .. } | Decl::Push { value, .. } | Decl::Expr(value)) => {
+        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => stack.push(*value),
+        Some(Decl::Push { target, value }) => {
+            stack.extend(target.keys.iter().copied());
             stack.push(*value);
         }
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => push_indexed_def_exprs(keys, *value, boundaries, stack),
         _ => {}
     }
 }
@@ -132,7 +190,12 @@ pub(crate) fn collect_expr_def_refs(
 
 fn collect_pun_defs(ast: &AstArena, resolved: &ResolvedUnit, eid: ExprId, out: &mut Vec<DefId>) {
     match ast.expr(eid) {
-        Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+        Some(
+            Expr::Call { args, .. }
+            | Expr::MethodCall { args, .. }
+            | Expr::MutMethodCall { args, .. }
+            | Expr::WithFacet { args, .. },
+        ) => {
             for (idx, arg) in args.iter().enumerate() {
                 if arg.value.is_none()
                     && let Some(res) = resolved.call_arg_pun_resolution(eid, idx)
@@ -173,5 +236,73 @@ fn push_res_defs(resolved: &ResolvedUnit, res: &Resolution, out: &mut Vec<DefId>
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_resolve::{PreludeConfig, resolve_unit};
+    use zed_span::FileId;
+    use zed_syntax::parser::parse_module;
+
+    #[test]
+    fn stage_walker_traverses_indexed_def_push_keys_and_punned_mut_facet_args() {
+        let src = r#"
+h1() = 1;
+h2() = 2;
+h3() = 3;
+h4() = 4;
+cdf[i in 0..<h1()] = i + h2() with cdf[h3()] = h4();
+f(w: int, a: int, bound_arg: int) {
+  w = loop t {
+    initial x = h1();
+    initial w::frames[h2()].pos = h3();
+    initial a[h1()] = h2();
+    a[h3()] <- h4();
+    @note a[h1()] <- h2();
+    local sub[k in 0..<h1()] = k + h2() with sub[h3()] = h4();
+    arr[k in 0..<h1()] = k + h2() with arr[h3()] = h4();
+    w*.bump(bound_arg:);
+    while t < 4;
+    if t == 2 { break; };
+    until t > 1;
+  };
+  w::frames with bound(bound_arg:)
+}
+"#;
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let resolved = resolve_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &interner,
+            &PreludeConfig::default(),
+        );
+        let mut cdf_exprs = Vec::new();
+        push_decl_exprs(&parsed.arena, parsed.top_decls[4], &mut cdf_exprs);
+        assert!(
+            cdf_exprs.len() >= 4,
+            "expected keys + value + boundary exprs"
+        );
+
+        let mut refs = Vec::new();
+        let mut f_exprs = Vec::new();
+        push_decl_exprs(&parsed.arena, parsed.top_decls[5], &mut f_exprs);
+        for eid in f_exprs {
+            collect_expr_def_refs(&parsed.arena, &resolved, eid, &mut refs);
+        }
+        let names: Vec<&str> = refs
+            .iter()
+            .filter_map(|d| resolved.def(*d).and_then(|i| interner.resolve(i.name)))
+            .collect();
+        for expected in ["h1", "h2", "h3", "h4", "bound_arg"] {
+            assert!(
+                names.contains(&expected),
+                "expected stage ref `{expected}`, got {names:?}"
+            );
+        }
     }
 }
