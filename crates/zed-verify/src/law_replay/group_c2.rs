@@ -1,0 +1,251 @@
+//! Group C2 law replay (Laws 14–15): `GenUnfoldingPeel` and `GenKeyOnlySplit`.
+
+use zed_num::Int;
+use zed_zir::{
+    ConstVal, EdgeFact, NodeId, NodeKind, NodeRemapInfo, PrimOp, RegionId, ValueId, ZirModule,
+    ZirRemapOp, ZirType,
+};
+
+use crate::LinearProblem;
+
+use super::guards::is_pure_total_lambda_val;
+use super::index::{EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span};
+use super::monoid::{const_i64, in_half_open_range_problem, is_collection_type};
+
+const SCAN_FLAG_HAS_INIT: i64 = 16;
+const SCAN_FAST_OP_MASK: i64 = 0x1F << 5;
+
+/// Law 14 (`GenUnfoldingPeel`): Peels the first element from `RangeMake` / literal seq in `PrefixScan`.
+pub(crate) fn replay_gen_unfolding_peel(
+    module: &mut ZirModule,
+    idx: &ReplayIndex,
+    batch: &mut ReplayBatch,
+) {
+    for (rid, nid) in collect_prim_nodes(module, PrimOp::PrefixScan) {
+        if !batch.can_fire_one(nid) {
+            continue;
+        }
+        try_peel_gen_one(module, idx, batch, rid, nid);
+    }
+}
+
+fn try_peel_gen_one(
+    module: &mut ZirModule,
+    idx: &ReplayIndex,
+    batch: &mut ReplayBatch,
+    rid: RegionId,
+    nid: NodeId,
+) {
+    let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
+    let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+    let out_fact = outputs
+        .first()
+        .and_then(|&v| module.edge_fact(v))
+        .cloned()
+        .unwrap_or_default();
+    let flags = inputs
+        .get(1)
+        .and_then(|&v| const_i64(module, idx, v))
+        .unwrap_or(0);
+    let Some(coll_nid) = (inputs.len() == 4
+        && outputs.len() == 1
+        && !is_collection_type(&out_fact.ty)
+        && (flags & SCAN_FLAG_HAS_INIT) != 0
+        && idx.const_of(module, inputs[3]).is_some()
+        && is_pure_total_lambda_val(module, idx, inputs[2]))
+    .then(|| idx.producer(inputs[0]))
+    .flatten()
+    .filter(|&cid| batch.can_fire_pair(nid, cid)) else {
+        return;
+    };
+    let site = EmitSite::before(rid, nid, node_span(module, nid));
+    let peeled = match module.nodes.get(coll_nid).map(|n| n.kind) {
+        Some(NodeKind::Prim(PrimOp::RangeMake { inclusive })) => {
+            peel_range_make(module, idx, batch, site, coll_nid, inclusive)
+        }
+        Some(NodeKind::Prim(op @ (PrimOp::ArrayMake | PrimOp::SeqMake))) => {
+            peel_literal_seq(module, batch, site, coll_nid, op)
+        }
+        _ => None,
+    };
+    let Some((first_elem, rest_coll, req_prob)) = peeled else {
+        return;
+    };
+    let (_, init1) = batch.emit_apply_indirect(
+        module,
+        site,
+        &[
+            batch.resolve(inputs[2]),
+            batch.resolve(inputs[3]),
+            first_elem,
+        ],
+        out_fact.clone(),
+    );
+    let (_, flags_v) = batch.emit_const(
+        module,
+        site,
+        ConstVal::Int(Int::from(flags & !SCAN_FAST_OP_MASK)),
+        EdgeFact::typed(ZirType::Int),
+    );
+    let (_, new_scan) = batch.emit_prim(
+        module,
+        site,
+        PrimOp::PrefixScan,
+        &[rest_coll, flags_v, batch.resolve(inputs[2]), init1],
+        out_fact,
+    );
+    batch.substitute(outputs[0], new_scan);
+    batch.mark_dead(nid);
+    if let Some(prob) = req_prob {
+        batch.require_linear(prob);
+    }
+    batch.mark_covered_pair(nid, coll_nid);
+}
+
+fn peel_range_make(
+    module: &mut ZirModule,
+    idx: &ReplayIndex,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
+    coll_nid: NodeId,
+    inclusive: bool,
+) -> Option<(ValueId, ValueId, Option<LinearProblem>)> {
+    let r_in = module.node_inputs(coll_nid)?.to_vec();
+    if r_in.len() != 2 {
+        return None;
+    }
+    let (ConstVal::Int(lo), ConstVal::Int(hi)) = (
+        idx.const_of(module, r_in[0])?.clone(),
+        idx.const_of(module, r_in[1])?.clone(),
+    ) else {
+        return None;
+    };
+    let hi_excl = if inclusive { hi.add(&Int::one()) } else { hi };
+    let prob = in_half_open_range_problem(&lo, &lo, &hi_excl)?;
+    let (_, lo1) = batch.emit_const(
+        module,
+        site,
+        ConstVal::Int(lo.add(&Int::one())),
+        EdgeFact::typed(ZirType::Int),
+    );
+    let coll_fact = module
+        .node_outputs(coll_nid)
+        .and_then(|o| o.first())
+        .and_then(|&v| module.edge_fact(v))
+        .cloned()
+        .unwrap_or_default();
+    let (_, rest) = batch.emit_prim(
+        module,
+        site,
+        PrimOp::RangeMake { inclusive },
+        &[lo1, batch.resolve(r_in[1])],
+        coll_fact,
+    );
+    Some((batch.resolve(r_in[0]), rest, Some(prob)))
+}
+
+fn peel_literal_seq(
+    module: &mut ZirModule,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
+    coll_nid: NodeId,
+    op: PrimOp,
+) -> Option<(ValueId, ValueId, Option<LinearProblem>)> {
+    let elems = module.node_inputs(coll_nid)?.to_vec();
+    if elems.len() < 2 {
+        return None;
+    }
+    let rest: Vec<ValueId> = elems[1..].iter().map(|&v| batch.resolve(v)).collect();
+    let coll_fact = module
+        .node_outputs(coll_nid)
+        .and_then(|o| o.first())
+        .and_then(|&v| module.edge_fact(v))
+        .cloned()
+        .unwrap_or_default();
+    let (_, rest_coll) = batch.emit_prim(module, site, op, &rest, coll_fact);
+    Some((batch.resolve(elems[0]), rest_coll, None))
+}
+
+/// Law 15 (`GenKeyOnlySplit`): Strips unused pure-total `val_fn` from `Reindex` under `*Len`.
+pub(crate) fn replay_gen_key_only_split(
+    module: &mut ZirModule,
+    idx: &ReplayIndex,
+    batch: &mut ReplayBatch,
+) {
+    for op in [
+        PrimOp::ArrayLen,
+        PrimOp::MapLen,
+        PrimOp::SetLen,
+        PrimOp::RangeLen,
+    ] {
+        for (rid, nid) in collect_prim_nodes(module, op) {
+            if !batch.can_fire_one(nid) {
+                continue;
+            }
+            try_key_only_one(module, idx, batch, rid, nid, op);
+        }
+    }
+}
+
+fn try_key_only_one(
+    module: &mut ZirModule,
+    idx: &ReplayIndex,
+    batch: &mut ReplayBatch,
+    rid: RegionId,
+    nid: NodeId,
+    len_op: PrimOp,
+) {
+    let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
+    let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+    let Some((r_nid, r_info, move_kind)) = (inputs.len() == 1 && outputs.len() == 1)
+        .then(|| {
+            let rn = idx.producer(inputs[0])?;
+            let info = idx.remap_of(module, rn)?.clone();
+            let ZirRemapOp::Reindex {
+                move_kind,
+                has_val_fn: true,
+            } = info.op
+            else {
+                return None;
+            };
+            (batch.can_fire_pair(nid, rn)
+                && module.nodes.get(rn).is_some_and(|n| {
+                    n.region == rid && matches!(n.kind, NodeKind::Prim(PrimOp::Reindex))
+                }))
+            .then_some((rn, info, move_kind))
+        })
+        .flatten()
+    else {
+        return;
+    };
+    let r_in = module.node_inputs(r_nid).unwrap_or(&[]).to_vec();
+    if r_info.may_collide || r_in.len() != 3 || !is_pure_total_lambda_val(module, idx, r_in[2]) {
+        return;
+    }
+    let r_fact = module.edge_fact(inputs[0]).cloned().unwrap_or_default();
+    let site_r = EmitSite::before(rid, nid, node_span(module, r_nid));
+    let (ko_nid, ko_val) = batch.emit_prim(
+        module,
+        site_r,
+        PrimOp::Reindex,
+        &[batch.resolve(r_in[0]), batch.resolve(r_in[1])],
+        r_fact,
+    );
+    module.remaps.push(NodeRemapInfo {
+        node: ko_nid,
+        op: ZirRemapOp::Reindex {
+            move_kind,
+            has_val_fn: false,
+        },
+        ..r_info
+    });
+    let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
+    let site_n = EmitSite::before(rid, nid, node_span(module, nid));
+    let (_, new_len) = batch.emit_prim(module, site_n, len_op, &[ko_val], out_fact);
+    batch.substitute(outputs[0], new_len);
+    batch.mark_dead(nid);
+    if idx.is_single_use(inputs[0]) {
+        batch.mark_dead(r_nid);
+    }
+    batch.mark_covered_pair(nid, r_nid);
+}

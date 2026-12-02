@@ -10,8 +10,11 @@ publish.workspace = true
 [dependencies]
 num-bigint.workspace = true
 thiserror.workspace = true
+zed-ds.workspace = true
 zed-hash.workspace = true
+zed-intern.workspace = true
 zed-num.workspace = true
+zed-span.workspace = true
 zed-zir.workspace = true
 
 [dev-dependencies]

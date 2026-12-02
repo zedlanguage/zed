@@ -290,7 +290,7 @@ Current wave: Wave 8d (R3-03a2/weld-fuse builder loop & map-filter-fold fusion; 
 | R3-03a2 | weld-fuse | Done: Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
 | R3-03b1 | cert-schema | Done: Self-contained ZIR rewrite, fusion, and algebra certificate IR decoupled from zed-opt | none | `crates/zed-verify/src/cert.rs` |
 | R3-03b1 | farkas-cert | Done: Three-opcode Farkas and Gomory-Chvatal linear contradiction verifier in zed-verify (zero zed-domains dep) plus Lean 4 --trust=0 audit scaffold | cert-schema | `crates/zed-verify/src/farkas.rs`, `verify/lean/ZedVerify.lean` |
-| R3-03b2 | law-replay | Active [audit-types]: Independent structural replay verifier for all 28 algebraic rewrite laws | none | `crates/zed-verify/src/law_replay.rs` |
+| R3-03b2 | law-replay | Done: Independent structural replay verifier for all 28 algebraic rewrite laws | none | `crates/zed-verify/src/law_replay.rs` |
 | R3-03b2 | fuse-check | Active [audit-frontend]: Independent Weld builder fusion equivalence and memory-plan audit pass | none | `crates/zed-verify/src/fuse_check.rs` |
 | R3-03b2 | mutation-audit | Adversarial negative-control certificate mutation suite ensuring zero false accepts | law-replay, fuse-check | `crates/zed-verify/tests/mutation_audit.rs` |
 | R3-04 | share-ana | Done: Static thread-escape share analysis for RC specialization | none | `crates/zed-zir/src/share.rs` |

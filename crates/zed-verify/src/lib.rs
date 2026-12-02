@@ -1,8 +1,11 @@
+#![forbid(unsafe_code)]
+
 //! Independent certificate checker and proof-grade obligation verifier.
 //!
-//! Intentionally depends ONLY on Layer 0/1 primitives (`zed-hash`, `zed-num`,
-//! `zed-zir`)—never on `zed-opt`, `zed-check`, or `zed-domains`—so a bug in
-//! the optimizer, type checker, or domain solvers cannot silently mask itself
+//! Intentionally depends ONLY on Layer 0/1 primitives (`zed-ds`, `zed-hash`,
+//! `zed-intern`, `zed-num`, `zed-span`, `zed-zir`)—never on `zed-opt`,
+//! `zed-check`, `zed-domains`, `zed-stage`, or `zed-codegen`—so a bug in the
+//! optimizer, type checker, or domain solvers cannot silently mask itself
 //! inside the verification check.
 
 mod cert;
@@ -12,6 +15,7 @@ mod cert_error;
 mod cert_validate;
 mod codec;
 mod farkas;
+mod law_replay;
 mod linear;
 
 pub use cert::{
@@ -25,6 +29,10 @@ pub use cert_codec::{
 pub use cert_error::CertError;
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
+pub use law_replay::{
+    DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,
+    replay_law_step, replay_law_trace,
+};
 pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
