@@ -12,6 +12,7 @@ mod cert;
 mod cert_codec;
 mod cert_decode;
 mod cert_error;
+mod cert_replay;
 mod cert_validate;
 mod codec;
 mod farkas;
@@ -28,6 +29,10 @@ pub use cert_codec::{
     encode_linear_witness, encode_verify_cert, linear_witness_digest, verify_cert_digest,
 };
 pub use cert_error::CertError;
+pub use cert_replay::{
+    CombinedAuditReport, CombinedReplayContext, CombinedReplayError, verify_combined_cert,
+    verify_combined_trace,
+};
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
 pub use fuse_check::{

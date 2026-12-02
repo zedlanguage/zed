@@ -14,12 +14,12 @@ use std::collections::BTreeMap;
 use zed_ds::Id;
 use zed_hash::FxHashMap;
 use zed_verify::BuilderKind;
-use zed_zir::{EdgeFact, RegionId, ValueId, ZirModule};
+use zed_zir::{AliasClass, EdgeFact, RegionId, ValueId, ZirModule};
 
 use crate::laws::clone::{inline_region_filtered, node_span};
 use crate::laws::index::{ModuleIndex, RewriteBatch};
 
-use super::analyze::ModuleFuseView;
+use super::analyze::{LoopRole, ModuleFuseView};
 use super::analyze_loop::node_ins;
 use super::emit_common::{emit_guarded_theta, emit_source_elem, emit_source_setup};
 use super::guards::node_contains_impure;
@@ -297,10 +297,18 @@ fn collect_cluster_slots(view: &ModuleFuseView, cluster: &[usize]) -> ClusterSlo
         let cl = &view.loops[ci];
         let start = init_accs.len();
         init_accs.extend_from_slice(&cl.acc_inits);
-        acc_facts.extend(cl.acc_facts.iter().cloned());
+        let u_pres = cl.role.preserves_unique_reuse();
+        let is_merger = matches!(cl.role, LoopRole::Merger { .. });
+        for (slot_i, fact) in cl.acc_facts.iter().enumerate() {
+            let mut f = fact.clone();
+            if slot_i == 0 && !u_pres && !is_merger && matches!(f.alias, AliasClass::Unique) {
+                f.alias = AliasClass::Shared;
+            }
+            acc_facts.push(f);
+        }
         slot_ranges.push((start, init_accs.len()));
         fold_plans.extend(cl.role.fold_plans());
-        preserves_unique &= cl.role.preserves_unique_reuse();
+        preserves_unique &= u_pres;
     }
     (
         init_accs,

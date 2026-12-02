@@ -316,3 +316,58 @@ fn replay_intermediate_step(
     };
     Ok((replayed.module, report))
 }
+
+pub(crate) fn check_rc_balance_only(module: &ZirModule, after: bool) -> Result<(), FuseCheckError> {
+    audit_rc_module(module, after)
+}
+
+pub(crate) fn check_signatures_only(
+    before: &ZirModule,
+    after: &ZirModule,
+) -> Result<(), FuseCheckError> {
+    check_function_signatures(before, after)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "combined replayer delegates validated final fusion step directly into fuse_check"
+)]
+pub(crate) fn verify_single_fusion_final(
+    before: &ZirModule,
+    after: &ZirModule,
+    after_hash: Digest,
+    step: &RewriteStep,
+    fusion: &FusionCert,
+    step_idx: usize,
+    interner: &Interner,
+    ctx: &FuseCheckContext,
+    check_before_rc: bool,
+) -> Result<FusionAuditReport, FuseCheckError> {
+    validate_fusion_step_sets(before, step, fusion)?;
+    verify_step_body(
+        before,
+        after,
+        after_hash,
+        fusion,
+        step_idx,
+        interner,
+        ctx,
+        check_before_rc,
+    )
+}
+
+pub(crate) fn replay_single_fusion_intermediate(
+    before: &ZirModule,
+    step: &RewriteStep,
+    fusion: &FusionCert,
+    step_idx: usize,
+    interner: &Interner,
+    ctx: &FuseCheckContext,
+    check_before_rc: bool,
+) -> Result<(ZirModule, FusionAuditReport), FuseCheckError> {
+    validate_fusion_step_sets(before, step, fusion)?;
+    if check_before_rc {
+        audit_rc_module(before, false)?;
+    }
+    replay_intermediate_step(before, step, fusion, step_idx, interner, ctx)
+}

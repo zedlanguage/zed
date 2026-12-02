@@ -145,7 +145,7 @@ pub fn replay_law_trace(
     Ok(Grade::Proved)
 }
 
-fn replay_step_inner(
+pub(crate) fn replay_step_inner(
     before: &ZirModule,
     step: &RewriteStep,
     step_idx: usize,

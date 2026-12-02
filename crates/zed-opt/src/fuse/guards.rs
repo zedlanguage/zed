@@ -3,6 +3,7 @@
 //! (`design/05-03` §1, §4.3, §8).
 
 use zed_ds::Id;
+use zed_hash::FxHashSet;
 use zed_num::Int;
 use zed_zir::{
     ApplyTarget, ConstVal, NodeId, NodeKind, NodeRemapInfo, PrimOp, Purity, RegionId, ValueId,
@@ -354,16 +355,33 @@ fn apply_is_fuse_safe(
         ApplyTarget::Direct(fid) => module
             .funcs
             .get(fid)
-            .is_some_and(|f| region_cannot_fail(module, idx, f.body)),
+            .is_some_and(|f| fuse_region_cannot_fail(module, idx, f.body)),
         ApplyTarget::Indirect => node_ins(module, nid)
             .first()
             .copied()
             .and_then(|callee| lambda_body_of(module, idx, callee))
-            .is_some_and(|body| region_cannot_fail(module, idx, body)),
+            .is_some_and(|body| fuse_region_cannot_fail(module, idx, body)),
     }
 }
 
 fn prim_is_fuse_safe(module: &ZirModule, idx: &ModuleIndex, nid: NodeId, op: PrimOp) -> bool {
+    if matches!(
+        op,
+        PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes
+    ) {
+        return idx
+            .remap_of(module, nid)
+            .is_some_and(|info| !info.may_collide)
+            && node_ins(module, nid)
+                .iter()
+                .skip(1)
+                .all(|&f| fuse_lambda_cannot_fail(module, idx, f));
+    }
+    if op == PrimOp::SeqSort {
+        return node_ins(module, nid)
+            .get(2)
+            .is_none_or(|&kf| fuse_lambda_cannot_fail(module, idx, kf));
+    }
     if is_pure_total_node(module, idx, nid) {
         return true;
     }
@@ -373,6 +391,66 @@ fn prim_is_fuse_safe(module: &ZirModule, idx: &ModuleIndex, nid: NodeId, op: Pri
         return proved_nonzero_int(module, idx, rhs).is_some();
     }
     false
+}
+
+/// Iteratively checks that `root` (and any outer lambdas referenced by nested
+/// `Reindex`/`Group`/`Discard`/`Classes`/`SeqSort` ops) satisfies
+/// `region_cannot_fail`, matching `zed-verify::fuse_check::guards`.
+pub(crate) fn fuse_region_cannot_fail(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    root: RegionId,
+) -> bool {
+    let mut seen = FxHashSet::default();
+    seen.insert(root);
+    let mut pending = vec![root];
+    let mut regions = Vec::new();
+    while let Some(body) = pending.pop() {
+        if !region_cannot_fail(module, idx, body) {
+            return false;
+        }
+        regions.clear();
+        regions.push(body);
+        while let Some(rid) = regions.pop() {
+            if let Some(reg) = module.regions.get(rid) {
+                for &nid in &reg.nodes {
+                    queue_outer_lambda_args(module, idx, nid, &mut seen, &mut pending);
+                    collect_child_regions(module, nid, &mut regions);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn fuse_lambda_cannot_fail(module: &ZirModule, idx: &ModuleIndex, val: ValueId) -> bool {
+    lambda_body_of(module, idx, val).is_some_and(|root| fuse_region_cannot_fail(module, idx, root))
+}
+
+fn queue_outer_lambda_args(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    nid: NodeId,
+    seen: &mut FxHashSet<RegionId>,
+    pending: &mut Vec<RegionId>,
+) {
+    let Some(NodeKind::Prim(op)) = module.nodes.get(nid).map(|n| n.kind) else {
+        return;
+    };
+    let args: &[ValueId] = match op {
+        PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes => {
+            node_ins(module, nid).get(1..).unwrap_or(&[])
+        }
+        PrimOp::SeqSort => node_ins(module, nid).get(2..3).unwrap_or(&[]),
+        _ => return,
+    };
+    for &arg in args {
+        if let Some(body) = lambda_body_of(module, idx, arg)
+            && seen.insert(body)
+        {
+            pending.push(body);
+        }
+    }
 }
 
 /// Iteratively checks whether `root_nid` (or any nested child region) contains

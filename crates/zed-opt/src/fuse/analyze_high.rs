@@ -8,14 +8,14 @@ use zed_zir::{
 };
 
 use crate::laws::guards::{
-    is_pure_total_lambda_val, lambda_arity, lambda_body_of, region_cannot_fail, value_non_atom_pure,
+    is_pure_total_lambda_val, lambda_arity, lambda_body_of, value_non_atom_pure,
 };
 use crate::laws::index::ModuleIndex;
 
 use super::FuseConfig;
 use super::analyze::{HighNode, HighOp};
 use super::analyze_loop::{node_ins, node_outs};
-use super::guards::{const_i64_val, prefix_scan_sound_to_sequentialize};
+use super::guards::{const_i64_val, fuse_region_cannot_fail, prefix_scan_sound_to_sequentialize};
 
 pub(crate) fn try_analyze_high_node(
     module: &ZirModule,
@@ -163,7 +163,7 @@ fn lambda_pure_non_failing(
 ) -> bool {
     lambda_arity(module, idx, lam) == Some((expected_arity, 1))
         && is_pure_total_lambda_val(module, idx, lam)
-        && lambda_body_of(module, idx, lam).is_some_and(|b| region_cannot_fail(module, idx, b))
+        && lambda_body_of(module, idx, lam).is_some_and(|b| fuse_region_cannot_fail(module, idx, b))
 }
 
 impl HighOp {

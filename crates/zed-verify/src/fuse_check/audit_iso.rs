@@ -380,4 +380,5 @@ fn facts_iso(
         && bf.purity == af.purity
         && bf.domain == af.domain
         && bf.cost == af.cost
+        && bf.fact_addr == af.fact_addr
 }
