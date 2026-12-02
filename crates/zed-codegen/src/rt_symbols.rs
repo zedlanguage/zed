@@ -9,6 +9,7 @@ use zed_rt::abi;
 use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
+use crate::join_ops::{JoinRtSymbols, declare_join_rt_symbols, register_join_rt_symbols};
 use crate::{rt_arith, rt_atoms, rt_restitute, rt_shims};
 
 /// Declared Cranelift `FuncId` handles for `zed_rt_*` and `zed_jit_*` runtime calls.
@@ -112,6 +113,8 @@ pub struct RtSymbols {
     pub translate_port_word: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
+    /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
+    pub join: JoinRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -242,6 +245,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_jit_restitute_symbols(builder);
     register_jit_atom_arith_symbols(builder);
     register_coll_rt_symbols(builder);
+    register_join_rt_symbols(builder);
 }
 
 macro_rules! reg_syms {
@@ -483,5 +487,6 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         pvec_pop_restitute: ids[46],
         translate_port_word: ids[47],
         coll: declare_coll_rt_symbols(module)?,
+        join: declare_join_rt_symbols(module)?,
     })
 }

@@ -418,57 +418,59 @@ unsafe fn contains_closure(ctx: &RtContext, root: Word) -> bool {
             };
             match h.tag {
                 ObjTag::Closure => return true,
-                ObjTag::Tuple => {
-                    push_heap_words(ctx.heap.tuple_items(w).unwrap_or(&[]), &mut stack);
-                }
-                ObjTag::Array => {
-                    push_heap_words(ctx.heap.array_items(w).unwrap_or(&[]), &mut stack);
-                }
-                ObjTag::PVecRoot => {
-                    let _ = ctx.heap.pvec_for_each(w, |elem| {
-                        if elem.tag() == tag::HEAP_PTR {
-                            stack.push(elem);
-                        }
-                    });
-                }
-                ObjTag::Record => {
-                    for f in ctx.heap.record_fields(w).unwrap_or(&[]) {
-                        if f.value.tag() == tag::HEAP_PTR {
-                            stack.push(f.value);
-                        }
-                    }
-                }
-                ObjTag::PMap => {
-                    for (k, v) in ctx.heap.pmap_entries(w).unwrap_or_default() {
-                        if k.tag() == tag::HEAP_PTR {
-                            stack.push(k);
-                        }
-                        if v.tag() == tag::HEAP_PTR {
-                            stack.push(v);
-                        }
-                    }
-                }
-                ObjTag::PSet => {
-                    push_heap_words(&ctx.heap.pset_to_vec(w).unwrap_or_default(), &mut stack);
-                }
-                ObjTag::AtomPayload => {
-                    if let Ok((_, pay)) = ctx.heap.atom_payload_parts(w)
-                        && pay.tag() == tag::HEAP_PTR
-                    {
-                        stack.push(pay);
-                    }
-                }
-                _ => {}
+                tag => push_word_children(ctx, tag, w, &mut stack),
             }
         }
     }
     false
 }
 
+#[expect(
+    unsafe_code,
+    reason = "pushing child heap pointers from a live container Word"
+)]
+unsafe fn push_word_children(ctx: &RtContext, tag: ObjTag, w: Word, stack: &mut Vec<Word>) {
+    // SAFETY: Caller verified `w` is live in `ctx.heap` and carries `tag`.
+    unsafe {
+        match tag {
+            ObjTag::Tuple => push_heap_words(ctx.heap.tuple_items(w).unwrap_or(&[]), stack),
+            ObjTag::Array => push_heap_words(ctx.heap.array_items(w).unwrap_or(&[]), stack),
+            ObjTag::PamSeq => {
+                push_heap_words(&ctx.heap.pam_seq_to_vec(w).unwrap_or_default(), stack);
+            }
+            ObjTag::PVecRoot => {
+                let _ = ctx.heap.pvec_for_each(w, |e| push_if_heap(e, stack));
+            }
+            ObjTag::Record => {
+                for f in ctx.heap.record_fields(w).unwrap_or(&[]) {
+                    push_if_heap(f.value, stack);
+                }
+            }
+            ObjTag::PMap => {
+                for (k, v) in ctx.heap.pmap_entries(w).unwrap_or_default() {
+                    push_if_heap(k, stack);
+                    push_if_heap(v, stack);
+                }
+            }
+            ObjTag::PSet => push_heap_words(&ctx.heap.pset_to_vec(w).unwrap_or_default(), stack),
+            ObjTag::AtomPayload => {
+                if let Ok((_, pay)) = ctx.heap.atom_payload_parts(w) {
+                    push_if_heap(pay, stack);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_if_heap(w: Word, stack: &mut Vec<Word>) {
+    if w.tag() == tag::HEAP_PTR {
+        stack.push(w);
+    }
+}
+
 fn push_heap_words(words: &[Word], stack: &mut Vec<Word>) {
     for &w in words {
-        if w.tag() == tag::HEAP_PTR {
-            stack.push(w);
-        }
+        push_if_heap(w, stack);
     }
 }

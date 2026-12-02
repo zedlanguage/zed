@@ -73,6 +73,13 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     stdin_port: u32::MAX,
     stdio_port: u32::MAX,
     clock_port: u32::MAX,
+    assert_empty: 23,
+    none: 24,
+    left: 25,
+    right: 26,
+    removed: 27,
+    changed: 28,
+    added: 29,
 };
 
 #[expect(
@@ -333,7 +340,8 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
         };
         let elem = c
             .heap
-            .pvec_get(coll, idx as u64)
+            .pam_seq_get(coll, idx as u64)
+            .or_else(|_| c.heap.pvec_get(coll, idx as u64))
             .or_else(|_| c.heap.array_get(coll, idx))
             .or_else(|_| c.heap.tuple_get(coll, idx));
         match elem {
@@ -366,7 +374,8 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
         };
         let elem = c
             .heap
-            .pvec_get(arr, idx as u64)
+            .pam_seq_get(arr, idx as u64)
+            .or_else(|_| c.heap.pvec_get(arr, idx as u64))
             .or_else(|_| c.heap.array_get(arr, idx as usize));
         let Ok(w) = elem else {
             return Word::atom(builtin_atom::OUT_OF_BOUNDS);
@@ -404,12 +413,25 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
             return Word::atom(at.type_mismatch);
         };
         match hdr.tag {
-            ObjTag::PVecRoot => {
-                let len = usize::try_from(c.heap.pvec_len(arr).unwrap_or(0)).unwrap_or(usize::MAX);
+            ObjTag::PamSeq | ObjTag::PVecRoot => {
+                let is_pam = hdr.tag == ObjTag::PamSeq;
+                let raw = if is_pam {
+                    c.heap.pam_seq_len(arr)
+                } else {
+                    c.heap.pvec_len(arr)
+                };
+                let len = usize::try_from(raw.unwrap_or(0)).unwrap_or(usize::MAX);
                 let Some((lo, hi)) = clamp_slice_words(c, start, end, len) else {
                     return Word::atom(at.out_of_bounds);
                 };
-                or_rt_err(at, c.heap.pvec_slice(arr, lo as u64, hi as u64))
+                or_rt_err(
+                    at,
+                    if is_pam {
+                        c.heap.pam_seq_slice(arr, lo as u64, hi as u64)
+                    } else {
+                        c.heap.pvec_slice(arr, lo as u64, hi as u64)
+                    },
+                )
             }
             ObjTag::Array => {
                 let xs = c.heap.array_items(arr).unwrap_or(&[]);
@@ -448,38 +470,9 @@ pub(crate) unsafe extern "C" fn zed_jit_len(
         let Ok(hdr) = c.heap.header(word) else {
             return Word::atom(at.type_mismatch);
         };
-        match word_len_u128(c, hdr.tag, hdr.len, word) {
+        match crate::rt_coll::word_len_u128(c, hdr.tag, hdr.len, word) {
             Some(n) => int_to_word_with_atom(c, &Int::from(n), at.alloc_failed),
             None => Word::atom(at.type_mismatch),
-        }
-    }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "querying container length on raw Word in RtHeap"
-)]
-unsafe fn word_len_u128(c: &RtContext, tag: ObjTag, hdr_len: u32, word: Word) -> Option<u128> {
-    // SAFETY: Caller verified `word` belongs to `c.heap` and carries `tag`.
-    unsafe {
-        match tag {
-            ObjTag::PVecRoot => c.heap.pvec_len(word).ok().map(u128::from),
-            ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u128),
-            ObjTag::Tuple => c.heap.tuple_items(word).ok().map(|s| s.len() as u128),
-            ObjTag::RopeLeaf | ObjTag::RopeConcat => {
-                c.heap.rope_char_len(word).ok().map(|v| v as u128)
-            }
-            ObjTag::BytesSlice => c.heap.bytes_len(word).ok().map(|v| v as u128),
-            ObjTag::PMap => c.heap.pmap_len(word).ok().map(u128::from),
-            ObjTag::PSet => c.heap.pset_len(word).ok().map(u128::from),
-            ObjTag::Range => c.heap.range_len(word).ok().flatten(),
-            ObjTag::AtomPayload if hdr_len == INTERNAL_BYTES_TAG => c
-                .heap
-                .atom_payload_parts(word)
-                .ok()
-                .and_then(|(_, inner)| c.heap.array_items(inner).ok())
-                .map(|s| s.len() as u128),
-            _ => None,
         }
     }
 }

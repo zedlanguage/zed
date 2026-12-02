@@ -15,13 +15,11 @@ use crate::atom_bubble::AtomBubblePolicy;
 use crate::coll_ops::CollectionOp;
 use crate::match_sound::PatGuardPlan;
 pub use crate::ops_num::type_to_scalar_domain;
+use crate::remap::{RemapPlan, RemapTable};
+use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
-use crate::{order::OrderTable, record::StructInfo, scan::ScanTable};
-use crate::{
-    remap::{RemapPlan, RemapTable},
-    repairs::DivZeroOrigin,
-};
+use crate::{join::JoinTable, order::OrderTable, record::StructInfo, scan::ScanTable};
 
 /// Single parameter signature metadata stored on a callable definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +78,7 @@ pub struct TypedUnit {
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
+    pub(crate) joins: JoinTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
@@ -190,6 +189,7 @@ pub struct TypeEnv {
     pub(crate) remaps: RemapTable,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
+    pub(crate) joins: JoinTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
@@ -269,6 +269,7 @@ impl TypeEnv {
             remaps,
             orders: OrderTable::new(),
             scans: ScanTable::new(),
+            joins: JoinTable::new(interner),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -475,9 +476,7 @@ impl TypeEnv {
     #[must_use]
     pub fn into_typed_unit(self) -> TypedUnit {
         let mut bag = DiagBag::new();
-        for d in self.diags {
-            bag.push(d);
-        }
+        self.diags.into_iter().for_each(|d| bag.push(d));
         TypedUnit {
             arena: self.arena,
             expr_types: self.expr_types,
@@ -491,6 +490,7 @@ impl TypeEnv {
             remaps: self.remaps.plans,
             orders: self.orders,
             scans: self.scans,
+            joins: self.joins,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags: bag,
         }

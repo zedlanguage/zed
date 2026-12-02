@@ -300,83 +300,61 @@ const fn node_is_pure_total_leaf(kind: NodeKind) -> bool {
 }
 
 const fn prim_is_pure_total(op: PrimOp) -> bool {
-    match op {
+    matches!(
+        op,
         PrimOp::Add
-        | PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Eq
-        | PrimOp::Ne
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::And
-        | PrimOp::Or
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::TupleMake
-        | PrimOp::TupleGet(_)
-        | PrimOp::ArrayMake
-        | PrimOp::ArrayLen
-        | PrimOp::ArrayPush
-        | PrimOp::ArrayConcat
-        | PrimOp::AtomWrap(_)
-        | PrimOp::AtomTag
-        | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom
-        | PrimOp::RecordMake
-        | PrimOp::MapMake
-        | PrimOp::MapSet
-        | PrimOp::MapRemove
-        | PrimOp::MapLen
-        | PrimOp::MapContains
-        | PrimOp::MapKeys
-        | PrimOp::MapValues
-        | PrimOp::MapImage
-        | PrimOp::SetMake
-        | PrimOp::SetInsert
-        | PrimOp::SetRemove
-        | PrimOp::SetContains
-        | PrimOp::SetLen
-        | PrimOp::SetUnion
-        | PrimOp::SetInter
-        | PrimOp::SetDiff
-        | PrimOp::BytesMake
-        | PrimOp::BytesLen
-        | PrimOp::BytesConcat
-        | PrimOp::RangeMake { .. }
-        | PrimOp::RangeMakeOpen
-        | PrimOp::RangeContains => true,
-        PrimOp::Div
-        | PrimOp::Mod
-        | PrimOp::Pow
-        | PrimOp::Shl
-        | PrimOp::Shr
-        | PrimOp::ArrayGet
-        | PrimOp::ArraySlice
-        | PrimOp::ArrayPop
-        | PrimOp::ArraySet
-        | PrimOp::MapGet
-        | PrimOp::MapInverse
-        | PrimOp::BytesGet
-        | PrimOp::BytesSlice
-        | PrimOp::RangeLen
-        | PrimOp::RangeGet
-        | PrimOp::RangeSlice
-        | PrimOp::AtomPayload
-        | PrimOp::RecordGet(_)
-        | PrimOp::RecordWith(_)
-        | PrimOp::Reindex
-        | PrimOp::Group
-        | PrimOp::Discard
-        | PrimOp::Classes => false,
-    }
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::And
+            | PrimOp::Or
+            | PrimOp::Not
+            | PrimOp::Xor
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::TupleMake
+            | PrimOp::TupleGet(_)
+            | PrimOp::ArrayMake
+            | PrimOp::ArrayLen
+            | PrimOp::ArrayPush
+            | PrimOp::ArrayConcat
+            | PrimOp::AtomWrap(_)
+            | PrimOp::AtomTag
+            | PrimOp::AtomIs(_)
+            | PrimOp::IsAnyAtom
+            | PrimOp::RecordMake
+            | PrimOp::MapMake
+            | PrimOp::MapSet
+            | PrimOp::MapRemove
+            | PrimOp::MapLen
+            | PrimOp::MapContains
+            | PrimOp::MapKeys
+            | PrimOp::MapValues
+            | PrimOp::MapImage
+            | PrimOp::SetMake
+            | PrimOp::SetInsert
+            | PrimOp::SetRemove
+            | PrimOp::SetContains
+            | PrimOp::SetLen
+            | PrimOp::SetUnion
+            | PrimOp::SetInter
+            | PrimOp::SetDiff
+            | PrimOp::BytesMake
+            | PrimOp::BytesLen
+            | PrimOp::BytesConcat
+            | PrimOp::RangeMake { .. }
+            | PrimOp::RangeMakeOpen
+            | PrimOp::RangeContains
+    )
 }
 
 /// Classifies all indirect `Apply` calls to resolved local lambdas as saturated

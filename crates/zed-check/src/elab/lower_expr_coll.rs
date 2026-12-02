@@ -315,6 +315,27 @@ fn emit_coll_prim(
         CollectionOp::RangeContains => (PrimOp::RangeContains, false),
         CollectionOp::RangeNotContains => (PrimOp::RangeContains, true),
         CollectionOp::RangeSlice => (PrimOp::RangeSlice, false),
+        CollectionOp::SeqMake => (PrimOp::SeqMake, false),
+        CollectionOp::SeqConcat => (PrimOp::SeqConcat, false),
+        CollectionOp::SeqRangeSummary => {
+            let mut op_args = args.to_vec();
+            if op_args.len() == 2 {
+                let u = ctx.emit_const(
+                    ctx.cur_region,
+                    zed_zir::ConstVal::Unit,
+                    EdgeFact::typed(ZirType::Unit),
+                    span,
+                );
+                op_args.push(u);
+            }
+            return ctx.emit_prim(
+                ctx.cur_region,
+                PrimOp::SeqRangeSummary,
+                &op_args,
+                fact,
+                span,
+            );
+        }
     };
     if negated {
         let b = ctx.emit_prim(

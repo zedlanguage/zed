@@ -222,7 +222,7 @@ fn enter_lambda(
 }
 
 fn enter_call(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     id: ExprId,
     callee: ExprId,
@@ -248,7 +248,8 @@ fn enter_call(
             work,
         );
     } else if let Some(ctor_sym) = resolve_builtin_coll_ctor(inputs, callee) {
-        push_direct_call_steps(id, callee, ctor_sym, &args, None, span, work);
+        let exp = crate::join::expected_join_method_param_types(env, inputs, ctor_sym, None, &args);
+        push_direct_call_steps(id, callee, ctor_sym, &args, exp.as_deref(), span, work);
     } else if let Some((remap_sym, name)) = resolve_builtin_remap_fn(inputs, callee) {
         if name != "classes"
             && let Some(recv) = args.first().and_then(|a| a.value)
@@ -304,7 +305,8 @@ fn push_direct_call_steps(
 
 fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option<SymId> {
     let (sym, name) = unshadowed_builtin_callee(inputs, callee)?;
-    crate::coll_ops::is_builtin_coll_ctor_name(name).then_some(sym)
+    (crate::coll_ops::is_builtin_coll_ctor_name(name) || crate::join::is_builtin_join_fn_name(name))
+        .then_some(sym)
 }
 
 fn resolve_builtin_remap_fn<'a>(

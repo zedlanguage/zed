@@ -5,21 +5,21 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 8c (R3-02b2/join-codegen native lowering + 4-way parity; off-DAG R0–R3-02h Round-2 cross-review)
+Current wave: Wave 8d (R3-03a2 28 algebraic rewrite laws + Weld fusion; off-DAG R0–R3-02h Round-2 back-patch Tracks R2-C1/R2-C2)
 
 ## Status
 
-### Wave 8c Active — `3/10` Rings, `34/63` Macro Goals, `163/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 8d Active — `3/10` Rings, `35/63` Macro Goals, `164/287` Tasks Done Across All `63/63` Sub-DAGs
 
-- **Wave 8a + Wave 8b sealed and pushed (`f8564edf3`..`0a04c1aa9` + `w8b-p3-word-seal` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
+- **Wave 8a–8c sealed and pushed (`f8564edf3`..`57c3a477d` + `R3-02b2` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
   - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
-  - **`R3-02b2/{seq-order, scan-comb, join-3reg}` (`55c49c181`, `75679f2a8`, `4dfa88d4f`, `44eac363b`) Done:** persistent `Seq` runtime + static order-relation lattice, `chunkBy` certs, sort pruning, `O(log n)` range slices, prefix scan lowering / linear-recurrence tupling / associative combiner synthesis (`crates/zed-{check,zir}/src/scan*.rs`), and 3-region binary/n-way PAM joins, `diff` with `O(1)` shared-subtree skip, leapfrog triejoin, and range-algebra join domains (`crates/zed-{rt,check}/src/join*.rs`).
   - **`R3-04` (`share-ana` `cd087ec1e`, `heartbeat` `3f3a3ce1b`, `par-fold` `1f455a10b`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting, lock-free Chase–Lev + heartbeat promotion scheduler, and bit-identical canonical-tree parallel reductions (`par_fold*`) in `crates/zed-rt`.
+  - **`R3-02b2` (`seq-order`, `scan-comb`, `join-3reg`, `join-codegen`) 100% Done:** persistent `WB(3, 2)` `PamSeq`, `O(1)` shared-subtree structural `pmap_struct_diff`, stable-key `Seq` order lattice, `chunkBy`, sort pruning, `O(log n)` range slices, prefix scan lowering / recurrence tupling / combiner synthesis, 3-region binary/n-way PAM joins & leapfrog triejoin, range-algebra join domains, native Cranelift JIT/AOT lowering (`< 1 MB` stripped ELF, `live_objects() == 0`), 4-way differential parity, `97.21% R / 99.82% F / 98.23% L` across all 68 prod files, and `14/14` PMU scaling suites (`O(1)` `1.00x–1.20x`, `O(log n)` `1.00x–1.34x`, linear `7.59x–8.63x`).
 - **Active code-creation frontier (on-DAG):**
-  - **`R3-02b2` (`join-codegen` Active `[w-kernel]`):** native Cranelift JIT/AOT lowering for PAM trees, `Seq`, prefix scans, and 3-region joins + `crates/zed-driver/tests/r3_joins.rs` 4-way differential parity (`< 1 MB` stripped ELF) & PMU scaling — final sub-task of `R3-02b2`, immediately unlocking `R3-03a2`!
+  - **`R3-03a2` (`laws-28` -> `weld-fuse` Ready/Launching):** 28 algebraic rewrite laws over RVSDG emitting self-contained `zed-verify` certificates, followed by Weld builder loop & map-filter-fold fusion — unlocks `R3-03b2` to complete Ring `R3` and advance into Ring `R4`.
 - **Active background cross-review (off-DAG, never blocking forward code creation):**
-  - **`R0–R3-02h` Round-1 remediation 100% SEALED (`f8564edf3`..`0a04c1aa9` + `w8b-p3-word-seal`):** all Tracks A–F + Part-3 `zed-kernel` iterative `Drop`, `zed-resolve`/`zed-syntax` Invariant 18/`OverloadSetId`/`Expr::Display`, and `zed-rt::Word`/`OwnedWord`/`WordRef` sealing landed cleanly with `zed-driver` 100% `#![forbid(unsafe_code)]`; advancing to off-DAG Round-2 multi-reviewer verification.
+  - **`R0–R3-02h` Round-2 active:** Tracks R2-A (`ca65de3c8`) & R2-B (`57c3a477d`) sealed; Tracks R2-C1 (`R2-C01`/`C02`/`C05`/`C06`) and R2-C2 (`R2-C03`/`C04`) actively implementing verified third-reviewer Round-2 findings concurrently off-DAG.
 
 ## How to read it
 
@@ -88,7 +88,7 @@ Current wave: Wave 8c (R3-02b2/join-codegen native lowering + 4-way parity; off-
 | 15 | R3-02a | Done: R3 keypath provenance, remap law, grouping, and witness catalog | L | yes | R3-01 | `crates/zed-kernel`, `crates/zed-domains`, `crates/zed-check`, `crates/zed-zir` |
 | 16 | R3-02b1 | Done: R3 persistent weight-balanced augmented trees (PAM) with monoid summary tags in zed-rt | M | yes | R3-02a | `crates/zed-rt` |
 | 17 | R3-02h | Done: R3 sealed-layer soundness, Layer-0 hardening, Perceus+ RC restitution, and canonical-source agent diagnostics/CLI | L | yes | R3-02b1 | `crates/zed-check`, `crates/zed-types`, `crates/zed-stage`, `crates/zed-zir`, `crates/zed-codegen`, `crates/zed-diag`, `crates/zed-driver`, `crates/zedc`, `crates/zed-ds`, `crates/zed-intern`, `crates/zed-num`, `crates/zed-span`, `crates/zed-benchkit`, `crates/zed-rt` |
-| 18 | R3-02b2 | Active: R3 ordered sequences, prefix scans, and 3-region relational joins | L | yes | R3-02h | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver` |
+| 18 | R3-02b2 | Done: R3 ordered sequences, prefix scans, and 3-region relational joins | L | yes | R3-02h | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver` |
 | 18 | R3-03a1 | Done: R3 canonical balanced-tree reductions and compensated float fold planner/runtime in zed-opt | M | yes | R3-02h | `crates/zed-opt` |
 | 18 | R3-03b1 | Done: zed-verify self-contained certificate schema, 3-opcode Farkas/Gomory-Chvatal verifier (zero zed-domains/zed-opt dep), and Lean 4 --trust=0 scaffold | M | yes | R3-02h | `crates/zed-verify`, `verify/lean/` |
 | 19 | R3-03a2 | R3 28 algebraic rewrite laws over RVSDG with certificates and Weld builder loop/map-filter-fold fusion | L | yes | R3-02b2, R3-03a1 | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
@@ -282,7 +282,7 @@ Current wave: Wave 8c (R3-02b2/join-codegen native lowering + 4-way parity; off-
 | R3-02b2 | seq-order | Done: Stable-key Seq order relation, chunkBy, sort pruning, and range-slice views | none | `crates/zed-rt/src/seq.rs`, `crates/zed-check/src/order.rs` |
 | R3-02b2 | scan-comb | Done: Prefix scan lowering, tupling, and associative combiner synthesis | seq-order | `crates/zed-check/src/scan.rs`, `crates/zed-zir/src/scan.rs` |
 | R3-02b2 | join-3reg | Done: Three-region binary and n-way relational joins, diff, and range-algebra join domains | seq-order | `crates/zed-check/src/join.rs`, `crates/zed-rt/src/join.rs` |
-| R3-02b2 | join-codegen | Active [w-kernel]: Native Cranelift lowering for PAM trees, scans, joins, and corpus parity checks | scan-comb, join-3reg | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_joins.rs` |
+| R3-02b2 | join-codegen | Done: Native Cranelift lowering for PAM trees, scans, joins, and corpus parity checks | scan-comb, join-3reg | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_joins.rs` |
 | R3-03a1 | fold-rt | Done: Canonical balanced-tree and compensated float fold planner/runtime in zed-opt | none | `crates/zed-opt/src/fold_plan.rs` |
 | R3-03a2 | laws-28 | 28 algebraic rewrite laws over RVSDG with certificates | none | `crates/zed-opt/src/laws.rs` |
 | R3-03a2 | weld-fuse | Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
@@ -419,7 +419,7 @@ Multi-reviewer cross-review runs **behind active code creation** (off-DAG) so au
 
 | Scope | Status | Back-Patch Waves & Notes |
 |---|---|---|
-| `R0–R3-02h` | Active (Round-2 back-patches A & B sealed; awaiting Carbon 4 + Astra back-fill) | R1 100% sealed (`f8564edf3`..`535115f5f`); R2 Orchestrator + Claude Opus (Fable fallback) complete & 100% remediated across Track R2-A (`ca65de3c8`: `R2F-F1` `53x -> 8.02x` `OverloadInterner`, `R2F-F4`, `R2F-F5`) and Track R2-B (`R2F-F2`/`R2F-F3` witness depth/refusal, `O2-01` `calls.rs <= 382` LOC, `O2-02` strict-CBV call default parity, hygiene + `rope_balance` height test); Carbon 4 running, GPT Astra 6.2 back-fill scheduled (`Dec 2 ~10:55 AM`). |
+| `R0–R3-02h` | Active (Round-2 Tracks A & B sealed; Tracks C1 & C2 active; final external back-fill scheduled) | R1 100% sealed (`f8564edf3`..`535115f5f`); R2 internal independent pass + Reviewer A complete & 100% sealed across Track R2-A (`ca65de3c8`: `53x -> 8.02x` prefix-sharing `OverloadInterner`, comment-repair depth cutoff removal, iterative `Value`/`Closure` `Debug`) and Track R2-B (`57c3a477d`: witness depth/refusal `E_TYPE_REFUSAL`, `calls.rs <= 382` LOC, strict-CBV call default parity, hygiene + `rope_balance` height regression); Reviewer B complete with Tracks R2-C1 (`cone_walk` `Display`/puns, 5 `validate_ports` linearity bypasses, `fix` cache rollback, `display` lookahead + `unit_link_ufcs` `O(N log N)`) and R2-C2 (non-inline `Map(p)` bubbling, multi-operand `#errs(Set(...))` static typing, `==`/`!=` Boundary #4, `Range` `in`/`.contains` parity) actively implementing off-DAG; Reviewer C back-fill scheduled. |
 | `R3` | Scheduled behind `R4` | Launches as soon as `R3-03b2` completes (`R3-04` already Done), running concurrently with `R4` over all Ring `R3` crates, tests, and hardware-PMU scaling suites. |
 | `R4` | Scheduled behind `R5` | Launches when `R4-01b` and `R4-02b` complete, running concurrently with `R5`. |
 | `R5` | Scheduled behind `R6` | Launches when `R5-02b` completes, running concurrently with `R6`. |
@@ -565,3 +565,7 @@ Implemented the self-contained `zed-verify` certificate IR (`cert-schema`) and 3
 ### R3-04 — 2026-12-01T21:06:00Z
 
 Completed full multicore parallel foundation (`34/71` macro goals, `161/312` tasks; `824` workspace suites / `2,468` passed / `0` failed / `0` ignored with `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0` PASS) across three sealed slices: static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting and independent `verify_share_plan` (`share-ana`, `cd087ec1e`, `96.67% R / 100.00% F / 97.22% L`, 4/4 PMU); P0982R1-safe Chase–Lev work-stealing deque and `HeartbeatMode::{Timed, DeterministicTicks, Manual}` promotion scheduler (`heartbeat`, `3f3a3ce1b`, `98.89% R / 100.00% F / 98.87% L`, 5/5 PMU); and bit-identical canonical-tree parallel reduction & Blelloch scan runtime (`par-fold`, `97.85% R / 100.00% F / 98.76% L`, 6/6 PMU including `0 -> 0` `ExpectZero` allocations on canonical/compensated/exact `f64` and map reductions, strict left-most error/panic determinism across `1..=16` workers).
+
+### R3-02b2 — 2026-12-02T03:15:00Z
+
+Completed ordered sequences, prefix scans, 3-region/n-way relational joins, and native Cranelift JIT/AOT lowering (`35/63` macro goals, `164/287` tasks) across four verified slices (`seq-order` `55c49c181`/`75679f2a8`, `join-3reg` `4dfa88d4f`, `scan-comb` `44eac363b`, and `join-codegen`): persistent `WB(3, 2)` `PamSeq` with `O(log n)` slice/range summaries, `O(1)` shared-subtree structural `pmap_struct_diff` with zero-leak OOM/error sweeps, stable-key `Seq` order lattice & sort elision, prefix scan lowering / linear-recurrence tupling / tropical & FSM combiner synthesis, 3-region binary/n-way leapfrog triejoin & interval/range-algebra domains, full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` compiler symbols, `live_objects() == 0`), consolidated 6-crate `97.21% R / 99.82% F / 98.23% L` coverage across all 68 executable production files, and `14/14` hardware-PMU `1x -> 8x` scaling benchmarks (`O(1)` `1.00x–1.20x`, `O(log n)` `1.00x–1.34x`, linear `7.59x–8.63x` instr / `7.76x–7.96x` bytes). Caught and closed 7 independent Round-1 audit defects before sealing, including `pmap_struct_diff` error-path RC release & `-0.0`/`+0.0`/`NaN` parity, `check_both_handler` & `rangeUnion` endpoint soundness checks, zero-clone `r3_plan_flags.rs`, named 2-arg `FilterOrder` parity, no-handler `Join3` OOM rollback, and `O((|L|+|R|) log |R| + K)` interval-join sweep — unlocking `R3-03a2`.

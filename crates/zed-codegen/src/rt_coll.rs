@@ -7,7 +7,7 @@
 use zed_num::Int;
 use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
 
-use crate::abi_map::AtomTable;
+use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG};
 use crate::rt_arith::word_to_int;
 use crate::rt_shims::{atoms_ref, ctx_mut, user_atom_id_of};
 
@@ -124,6 +124,12 @@ pub(crate) unsafe fn ensure_pvec_owned(ctx: &mut RtContext, w: Word) -> Result<W
         if hdr.tag == ObjTag::PVecRoot {
             return Ok(w);
         }
+        if hdr.tag == ObjTag::PamSeq {
+            let items = ctx.heap.pam_seq_to_vec(w)?;
+            let pv = ctx.heap.alloc_pvec(&items)?;
+            let _ = ctx.heap.dec_rc(w);
+            return Ok(pv);
+        }
         if hdr.tag == ObjTag::Array {
             let items = ctx.heap.array_items(w)?.to_vec();
             let pv = ctx.heap.alloc_pvec(&items)?;
@@ -185,6 +191,7 @@ pub(crate) unsafe fn seq_len_checked(c: &RtContext, word: Word) -> Option<u64> {
     // SAFETY: Caller guarantees `word` belongs to `c.heap`.
     unsafe {
         match c.heap.header(word).ok()?.tag {
+            ObjTag::PamSeq => c.heap.pam_seq_len(word).ok(),
             ObjTag::PVecRoot => c.heap.pvec_len(word).ok(),
             ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u64),
             _ => None,
@@ -197,6 +204,7 @@ pub(crate) unsafe fn seq_items_vec(c: &RtContext, word: Word) -> Vec<Word> {
     // SAFETY: Caller guarantees `word` belongs to `c.heap`.
     unsafe {
         match c.heap.header(word).map(|h| h.tag) {
+            Ok(ObjTag::PamSeq) => c.heap.pam_seq_to_vec(word).unwrap_or_default(),
             Ok(ObjTag::PVecRoot) => c.heap.pvec_to_vec(word).unwrap_or_default(),
             Ok(ObjTag::Array) => c
                 .heap
@@ -410,5 +418,40 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
         let _ = c.heap.dec_rc(lhs);
         let _ = c.heap.dec_rc(rhs);
         out
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "querying container length on raw Word in RtHeap"
+)]
+pub(crate) unsafe fn word_len_u128(
+    c: &RtContext,
+    tag: ObjTag,
+    hdr_len: u32,
+    word: Word,
+) -> Option<u128> {
+    // SAFETY: Caller verified `word` belongs to `c.heap` and carries `tag`.
+    unsafe {
+        match tag {
+            ObjTag::PamSeq => c.heap.pam_seq_len(word).ok().map(u128::from),
+            ObjTag::PVecRoot => c.heap.pvec_len(word).ok().map(u128::from),
+            ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u128),
+            ObjTag::Tuple => c.heap.tuple_items(word).ok().map(|s| s.len() as u128),
+            ObjTag::RopeLeaf | ObjTag::RopeConcat => {
+                c.heap.rope_char_len(word).ok().map(|v| v as u128)
+            }
+            ObjTag::BytesSlice => c.heap.bytes_len(word).ok().map(|v| v as u128),
+            ObjTag::PMap => c.heap.pmap_len(word).ok().map(u128::from),
+            ObjTag::PSet => c.heap.pset_len(word).ok().map(u128::from),
+            ObjTag::Range => c.heap.range_len(word).ok().flatten(),
+            ObjTag::AtomPayload if hdr_len == INTERNAL_BYTES_TAG => c
+                .heap
+                .atom_payload_parts(word)
+                .ok()
+                .and_then(|(_, inner)| c.heap.array_items(inner).ok())
+                .map(|s| s.len() as u128),
+            _ => None,
+        }
     }
 }

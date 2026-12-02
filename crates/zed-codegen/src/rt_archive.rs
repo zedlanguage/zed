@@ -187,6 +187,12 @@ pub(crate) fn compute_archive_key(
         "crates/zed-codegen/src/rt_coll_seq.rs",
         "crates/zed-codegen/src/rt_coll_map.rs",
         "crates/zed-codegen/src/rt_restitute.rs",
+        "crates/zed-codegen/src/rt_join_seq.rs",
+        "crates/zed-codegen/src/rt_join_seq_ops.rs",
+        "crates/zed-codegen/src/rt_join_scan.rs",
+        "crates/zed-codegen/src/rt_join_scan_par.rs",
+        "crates/zed-codegen/src/rt_join_ops.rs",
+        "crates/zed-codegen/src/rt_join_nway.rs",
     ] {
         let bytes = fs::read(ws_root.join(rel)).map_err(io_err)?;
         hasher.write_str(rel);

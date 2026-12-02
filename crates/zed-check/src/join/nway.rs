@@ -3,25 +3,23 @@
 //! structural `diff` (`Symmetric`, `LeftOnly`, `RightOnly`, `AddedOrChanged`).
 
 use zed_diag::DiagDoc;
-use zed_hash::{ContentAddress, Domain, Hasher};
+use zed_hash::ContentAddress;
 use zed_intern::Interner;
 use zed_span::Span;
 use zed_types::{TypeArena, TypeId, is_finite_type};
 
 use crate::join::diag::{diag_assert_empty_violated, diag_non_collection, diag_nway_too_few};
 use crate::join::helpers::{
-    check_key_carrier_compat, check_key_validity, is_empty_sound, is_subtype_sound,
-    is_trivial_domain, validate_binary_shapes, wrap_absence,
+    JoinAtomSyms, check_key_carrier_compat, check_key_validity, hash_diff_plan, hash_nway_plan,
+    is_empty_sound, is_subtype_sound, is_trivial_domain, symmetric_diff_val_ty,
+    validate_binary_shapes, wrap_absence_with_syms,
 };
 use crate::join::order::{propagate_diff_order, propagate_nway_join_order};
 use crate::join::policy::{
-    AbsenceTag, DiffMode, JoinInput, JoinRegion, NWayJoinKind, NWayJoinShape, write_type_id,
+    AbsenceTag, DiffMode, JoinInput, JoinRegion, NWayJoinKind, NWayJoinShape,
 };
 use crate::order::SeqOrderFact;
 use crate::remap::{CollShape, extract_collection_shape};
-
-const NWAY_PLAN_TAG: &str = "zed.join.nway.v1";
-const DIFF_PLAN_TAG: &str = "zed.join.diff.v1";
 
 /// Content-addressed static plan for an n-way relational join over `k >= 2` inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +75,20 @@ pub fn check_nway_join(
     shape: NWayJoinShape,
     call_span: Span,
 ) -> NWayCheckOutcome {
+    let syms = JoinAtomSyms::from_interner(interner);
+    check_nway_join_with_syms(arena, interner, syms, inputs, kind, shape, call_span)
+}
+
+#[must_use]
+pub(crate) fn check_nway_join_with_syms(
+    arena: &mut TypeArena,
+    interner: &Interner,
+    syms: JoinAtomSyms,
+    inputs: &[JoinInput],
+    kind: NWayJoinKind,
+    shape: NWayJoinShape,
+    call_span: Span,
+) -> NWayCheckOutcome {
     if inputs.len() < 2 {
         return NWayCheckOutcome::Rejected(Box::new(diag_nway_too_few(inputs.len(), call_span)));
     }
@@ -90,11 +102,11 @@ pub fn check_nway_join(
             Err(diag) => return NWayCheckOutcome::Rejected(diag),
         };
     let (val_ty, slot_absences) =
-        compute_nway_val_type(arena, interner, &shapes, kind, shape, permission);
+        compute_nway_val_type(arena, syms, &shapes, kind, shape, permission);
     let finite = compute_nway_finite(arena, &shapes, kind, permission);
     let morph = arena.bounded_morphism(guarantee, permission, val_ty, finite);
     let result_ty = if needs_ae {
-        let ae_atom = arena.atom(interner.intern("assertEmpty"));
+        let ae_atom = arena.atom(syms.assert_empty);
         arena.union([morph, ae_atom])
     } else {
         morph
@@ -223,7 +235,7 @@ fn compute_nway_domains(
 
 fn compute_nway_val_type(
     arena: &mut TypeArena,
-    interner: &mut Interner,
+    syms: JoinAtomSyms,
     shapes: &[CollShape],
     kind: NWayJoinKind,
     shape: NWayJoinShape,
@@ -231,22 +243,20 @@ fn compute_nway_val_type(
 ) -> (TypeId, Vec<AbsenceTag>) {
     if kind == NWayJoinKind::DisjointUnion {
         let vals: Vec<TypeId> = shapes.iter().map(|s| s.val).collect();
-        let absences = vec![AbsenceTag::Omitted; shapes.len()];
-        return (arena.union(vals), absences);
+        return (arena.union(vals), vec![AbsenceTag::Omitted; shapes.len()]);
     }
     let mut slot_tys = Vec::with_capacity(shapes.len());
     let mut absences = Vec::with_capacity(shapes.len());
     for (idx, s) in shapes.iter().enumerate() {
         let may_be_absent = match kind {
-            NWayJoinKind::Inner | NWayJoinKind::Zip => false,
+            NWayJoinKind::Inner | NWayJoinKind::Zip | NWayJoinKind::DisjointUnion => false,
             NWayJoinKind::LeftOuter => {
                 idx > 0 && !is_subtype_sound(arena, out_permission, s.guarantee)
             }
             NWayJoinKind::FullOuter => !is_subtype_sound(arena, out_permission, s.guarantee),
-            NWayJoinKind::DisjointUnion => false,
         };
         if may_be_absent {
-            let (wrapped, tag) = wrap_absence(arena, interner, s.val);
+            let (wrapped, tag) = wrap_absence_with_syms(arena, syms, s.val);
             slot_tys.push(wrapped);
             absences.push(tag);
         } else {
@@ -339,7 +349,7 @@ struct DiffBounds {
 
 fn compute_diff_bounds(
     arena: &mut TypeArena,
-    interner: &mut Interner,
+    syms: JoinAtomSyms,
     sa: CollShape,
     sb: CollShape,
     mode: DiffMode,
@@ -349,7 +359,6 @@ fn compute_diff_bounds(
     let p_added = arena.diff(sb.permission, sa.guarantee);
     let g_removed = arena.diff(sa.guarantee, sb.permission);
     let g_added = arena.diff(sb.guarantee, sa.permission);
-
     let may_have_removed = matches!(mode, DiffMode::Symmetric | DiffMode::LeftOnly)
         && !is_empty_sound(arena, p_removed);
     let may_have_changed = matches!(mode, DiffMode::Symmetric | DiffMode::AddedOrChanged)
@@ -358,52 +367,50 @@ fn compute_diff_bounds(
         mode,
         DiffMode::Symmetric | DiffMode::RightOnly | DiffMode::AddedOrChanged
     ) && !is_empty_sound(arena, p_added);
-
-    let v_rm = if may_have_removed {
-        sa.val
-    } else {
-        arena.never
-    };
-    let v_add = if may_have_added { sb.val } else { arena.never };
-    let v_up = if may_have_added || may_have_changed {
-        sb.val
-    } else {
-        arena.never
-    };
     let (guarantee, permission, val_ty, finite) = match mode {
         DiffMode::Symmetric => {
             let l = arena.union([g_removed, g_added]);
             let u = arena.union([sa.permission, sb.permission]);
-            let mut variants = Vec::with_capacity(3);
-            if may_have_removed {
-                variants.push(arena.atom_payload(interner.intern("removed"), sa.val));
-            }
-            if may_have_changed {
-                let pair = arena.tuple([sa.val, sb.val]);
-                variants.push(arena.atom_payload(interner.intern("changed"), pair));
-            }
-            if may_have_added {
-                variants.push(arena.atom_payload(interner.intern("added"), sb.val));
-            }
-            let fin = is_finite_type(arena, u) || (sa.finite && sb.finite);
-            (l, u, arena.union(variants), fin)
+            let v = symmetric_diff_val_ty(
+                arena,
+                syms,
+                sa.val,
+                sb.val,
+                may_have_removed,
+                may_have_changed,
+                may_have_added,
+            );
+            (
+                l,
+                u,
+                v,
+                is_finite_type(arena, u) || (sa.finite && sb.finite),
+            )
         }
         DiffMode::LeftOnly => (
             g_removed,
             p_removed,
-            v_rm,
+            if may_have_removed {
+                sa.val
+            } else {
+                arena.never
+            },
             is_finite_type(arena, p_removed) || sa.finite,
         ),
         DiffMode::RightOnly => (
             g_added,
             p_added,
-            v_add,
+            if may_have_added { sb.val } else { arena.never },
             is_finite_type(arena, p_added) || sb.finite,
         ),
         DiffMode::AddedOrChanged => (
             g_added,
             sb.permission,
-            v_up,
+            if may_have_added || may_have_changed {
+                sb.val
+            } else {
+                arena.never
+            },
             is_finite_type(arena, sb.permission) || sb.finite,
         ),
     };
@@ -429,11 +436,25 @@ pub fn check_diff(
     mode: DiffMode,
     call_span: Span,
 ) -> DiffCheckOutcome {
+    let syms = JoinAtomSyms::from_interner(interner);
+    check_diff_with_syms(arena, interner, syms, old, new, mode, call_span)
+}
+
+#[must_use]
+pub(crate) fn check_diff_with_syms(
+    arena: &mut TypeArena,
+    interner: &Interner,
+    syms: JoinAtomSyms,
+    old: &JoinInput,
+    new: &JoinInput,
+    mode: DiffMode,
+    call_span: Span,
+) -> DiffCheckOutcome {
     let (sa, sb) = match validate_binary_shapes(arena, interner, "diff", old, new, call_span) {
         Ok(pair) => pair,
         Err(diag) => return DiffCheckOutcome::Rejected(diag),
     };
-    let b = compute_diff_bounds(arena, interner, sa, sb, mode);
+    let b = compute_diff_bounds(arena, syms, sa, sb, mode);
     let result_ty = arena.bounded_morphism(b.guarantee, b.permission, b.val_ty, b.finite);
     let output_trivial = is_trivial_domain(arena, b.permission);
     let keyed_unique = !(sa.is_array && sb.is_array);
@@ -453,41 +474,6 @@ pub fn check_diff(
         output_order,
         digest: ContentAddress::ZERO,
     };
-    plan.digest = hash_diff_plan(&plan);
+    plan.digest = crate::join::helpers::hash_diff_plan(&plan);
     DiffCheckOutcome::Checked(plan)
-}
-
-fn hash_nway_plan(p: &NWayJoinPlan) -> ContentAddress {
-    let mut h = Hasher::new(Domain::Cert);
-    h.write_str(NWAY_PLAN_TAG);
-    h.write_u8(p.kind.hash_tag());
-    h.write_u8(p.shape.hash_tag());
-    write_type_id(&mut h, p.guarantee);
-    write_type_id(&mut h, p.permission);
-    write_type_id(&mut h, p.val_ty);
-    write_type_id(&mut h, p.result_ty);
-    h.write_u64(p.slot_absences.len() as u64);
-    for tag in &p.slot_absences {
-        h.write_u8(tag.hash_tag());
-    }
-    h.write_u8(u8::from(p.needs_runtime_assert_empty));
-    h.write_u8(u8::from(p.finite));
-    h.write_bytes(p.output_order.digest().as_bytes());
-    h.finish()
-}
-
-fn hash_diff_plan(p: &DiffPlan) -> ContentAddress {
-    let mut h = Hasher::new(Domain::Cert);
-    h.write_str(DIFF_PLAN_TAG);
-    h.write_u8(p.mode.hash_tag());
-    write_type_id(&mut h, p.guarantee);
-    write_type_id(&mut h, p.permission);
-    write_type_id(&mut h, p.val_ty);
-    write_type_id(&mut h, p.result_ty);
-    h.write_u8(u8::from(p.may_have_removed));
-    h.write_u8(u8::from(p.may_have_changed));
-    h.write_u8(u8::from(p.may_have_added));
-    h.write_u8(u8::from(p.finite));
-    h.write_bytes(p.output_order.digest().as_bytes());
-    h.finish()
 }

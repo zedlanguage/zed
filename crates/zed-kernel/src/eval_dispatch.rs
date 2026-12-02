@@ -99,6 +99,7 @@ impl EvalSession<'_, '_> {
             | Prim::Sum
             | Prim::Refine => self.eval_family_prim(prim, args),
             p if p.is_coll_prim() => self.eval_coll_prim(p, args),
+            p if p.is_r3_prim() => self.eval_r3_prim(p, args),
             Prim::TupleGet => self.eval_tuple_get_prim(args),
             Prim::Min | Prim::Max | Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge
                 if args.iter().any(value_has_lazy) =>

@@ -22,6 +22,7 @@ use crate::elab::block_plan::BranchSpec;
 use crate::elab::lower_expr_coll::CollStep;
 use crate::elab::lower_expr_record::RecordStep;
 use crate::elab::lower_local_decl::LocalFuncStep;
+use crate::elab::lower_r3_ops::R3Step;
 use crate::elab::lower_remap::RemapStep;
 use crate::elab::lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, CaptureScratch, ElabError, build_binder_index};
@@ -261,6 +262,7 @@ pub(crate) enum LowerStep {
     Record(RecordStep),
     Coll(CollStep),
     Remap(Box<RemapStep>),
+    R3(Box<R3Step>),
 }
 
 pub(crate) struct ZirLowerer<'a> {

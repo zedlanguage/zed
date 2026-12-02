@@ -61,6 +61,11 @@ pub(crate) fn expected_builtin_method_param_types(
     {
         return Some(scan_exp);
     }
+    if let Some(join_exp) =
+        crate::join::expected_join_method_param_types(env, inputs, method, recv_ty, args)
+    {
+        return Some(join_exp);
+    }
     crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
 }
 
@@ -126,14 +131,23 @@ pub(crate) fn try_check_order_field(
     }
     let atoms_r = extract_atoms(&mut env.arena, recv_ty);
     let pure_r = without_atoms(&mut env.arena, recv_ty);
-    let shape = extract_order_coll_shape(&mut env.arena, pure_r)?;
+    let is_bytes = fname == "reverse" && matches!(env.arena.get(pure_r), Some(TypeNode::Bytes));
+    let shape = if is_bytes {
+        bytes_shape(&mut env.arena)
+    } else {
+        extract_order_coll_shape(&mut env.arena, pure_r)?
+    };
     let recv_expr = match inputs.ast.expr(id) {
         Some(Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. }) => Some(*receiver),
         _ => None,
     };
     require_finite(env, inputs.interner, fname, pure_r, span);
     let input_order = resolve_receiver_order(env, recv_expr, pure_r, false);
-    let out_ty = preserve_array_len_type(&mut env.arena, pure_r, shape.val);
+    let out_ty = if is_bytes {
+        env.arena.bytes_ty
+    } else {
+        preserve_array_len_type(&mut env.arena, pure_r, shape.val)
+    };
     let output_order = if fname == "reverse" {
         let out = input_order.reverse();
         env.orders.record_plan(

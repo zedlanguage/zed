@@ -6,7 +6,9 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
-use zed_types::{LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, without_atoms};
+use zed_types::{
+    LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, is_subtype, without_atoms,
+};
 
 use crate::calls::ResolvedCallArg;
 use crate::coll_ops::{CollectionOp, check_key_type, miss_atom_ty};
@@ -135,6 +137,9 @@ fn check_array_method(
             env.coll_ops.insert(call_id, CollectionOp::ArraySlice);
             Some((atoms, env.arena.array(elem)))
         }
+        "concat" | "rangeSummary" => Some(check_array_seq_method(
+            env, interner, call_id, name, elem, args, span,
+        )),
         "len" | "count" => {
             let _ = expect_arity(env, name, 0, args.len(), span);
             env.coll_ops.insert(call_id, CollectionOp::ArrayLen);
@@ -146,6 +151,77 @@ fn check_array_method(
         }
         _ => None,
     }
+}
+
+fn check_array_seq_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    name: &str,
+    elem: TypeId,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> (Vec<TypeId>, TypeId) {
+    if name == "concat" {
+        if !expect_arity(env, name, 1, args.len(), span) {
+            return (Vec::new(), env.arena.array(elem));
+        }
+        let (atoms, rhs_p) = split_arg(env, args[0].ty);
+        let rhs_elem = match env.arena.get(rhs_p) {
+            Some(TypeNode::Array { elem: e, .. }) => *e,
+            _ => {
+                let d = invalid_op_diag(
+                    &env.arena,
+                    interner,
+                    args[0].span,
+                    "concat",
+                    &[rhs_p],
+                    "`concat` expects a sequence/array argument",
+                );
+                env.push_diag(d);
+                env.arena.never
+            }
+        };
+        env.coll_ops.insert(call_id, CollectionOp::SeqConcat);
+        let elem_u = env.arena.union([elem, rhs_elem]);
+        return (atoms, env.arena.array(elem_u));
+    }
+    let mut atoms = Vec::new();
+    if args.len() == 1 {
+        let (a0, p0) = split_arg(env, args[0].ty);
+        atoms.extend(a0);
+        if let Some(TypeNode::Range { elem: re, .. }) = env.arena.get(p0).cloned() {
+            require_int(env, interner, "rangeSummary", re, args[0].span);
+        } else if p0 != env.arena.never {
+            let d = invalid_op_diag(
+                &env.arena,
+                interner,
+                args[0].span,
+                "rangeSummary",
+                &[p0],
+                "1-arg `rangeSummary` expects an integer range",
+            );
+            env.push_diag(d);
+        }
+    } else if args.len() == 2 {
+        let (a0, p0) = split_arg(env, args[0].ty);
+        let (a1, p1) = split_arg(env, args[1].ty);
+        atoms.extend(a0);
+        atoms.extend(a1);
+        require_int(env, interner, "rangeSummary", p0, args[0].span);
+        require_int(env, interner, "rangeSummary", p1, args[1].span);
+    } else {
+        let _ = expect_arity(env, name, 2, args.len(), span);
+    }
+    env.coll_ops.insert(call_id, CollectionOp::SeqRangeSummary);
+    let res_ty = if is_subtype(&env.arena, elem, env.arena.int_ty).unwrap_or(false) {
+        env.arena.int_ty
+    } else if is_subtype(&env.arena, elem, env.arena.f64_ty).unwrap_or(false) {
+        env.arena.f64_ty
+    } else {
+        env.arena.union([env.arena.int_ty, env.arena.f64_ty])
+    };
+    (atoms, res_ty)
 }
 
 #[expect(

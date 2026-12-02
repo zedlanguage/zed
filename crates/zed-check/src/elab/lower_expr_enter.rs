@@ -15,6 +15,7 @@ use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter
 use crate::elab::lower_expr_step::{
     LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
 };
+use crate::elab::lower_r3_ops::{enter_r3_join, enter_r3_order, enter_r3_scan};
 use crate::elab::lower_remap::enter_remap_op;
 
 pub(crate) fn enter_expr(
@@ -106,8 +107,19 @@ fn enter_op_or_coll_expr(
     if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
         return enter_remap_op(ctx, eid, plan, expr, fact, span, work);
     }
+    if let Some(plan) = ctx.typed.join_plan(eid).cloned() {
+        return enter_r3_join(ctx, plan, expr, fact, span, work);
+    }
+    if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
+        return enter_r3_scan(ctx, plan, expr, fact, span, work);
+    }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_coll_op(ctx, eid, cop, expr, fact, span, work);
+    }
+    if let Some(plan) = ctx.typed.order_plan(eid).cloned()
+        && enter_r3_order(ctx, plan, expr.clone(), fact.clone(), span, work)?
+    {
+        return Ok(());
     }
     match expr {
         Expr::Unary { op, operand } => {

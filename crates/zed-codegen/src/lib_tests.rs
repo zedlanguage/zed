@@ -546,6 +546,12 @@ fn archive_key_tracks_nested_sources_cargo_lock_and_crate_manifests() {
         "rt_coll_seq.rs",
         "rt_coll_map.rs",
         "rt_restitute.rs",
+        "rt_join_seq.rs",
+        "rt_join_seq_ops.rs",
+        "rt_join_scan.rs",
+        "rt_join_scan_par.rs",
+        "rt_join_ops.rs",
+        "rt_join_nway.rs",
     ] {
         fs::write(dir.join("crates/zed-codegen/src").join(f), "").unwrap();
     }

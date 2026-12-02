@@ -5,12 +5,12 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, Signature, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
-use zed_intern::Interner;
 use zed_num::CANON_F32_NAN_BITS;
-use zed_rt::{CANON_NAN_BITS, Word, builtin_atom, tag};
+use zed_rt::{CANON_NAN_BITS, Word, tag};
 
 use crate::CodegenError;
 
+pub use crate::atom_table::AtomTable;
 pub use crate::rt_symbols::{RtSymbols, declare_rt_symbols, register_rt_symbols};
 
 /// Reserved internal [`zed_rt::ObjTag::AtomPayload`] tag for exact rational values.
@@ -25,157 +25,6 @@ pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
 
 /// Bit flag ORed into C-ABI primitive opcodes when arithmetic must round in IEEE-754 `f32`.
 pub const F32_OP_FLAG: u32 = 1 << 8;
-
-/// Built-in failure atom IDs used by JIT-compiled code when raising runtime errors.
-///
-/// Defaults to [`zed_rt::builtin_atom`] constants for standalone ZIR execution
-/// and can be populated from an [`Interner`] so `#divByZero`, `#outOfBounds`,
-/// and `#invalid` match elaborated ZIR `ElseHandle` arms verbatim.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AtomTable {
-    /// `#divByZero` atom identifier.
-    pub div_by_zero: u32,
-    /// `#intOverflow` atom identifier.
-    pub int_overflow: u32,
-    /// `#outOfBounds` atom identifier.
-    pub out_of_bounds: u32,
-    /// `#invalid` atom identifier.
-    pub invalid: u32,
-    /// `#stackOverflow` atom identifier.
-    pub stack_overflow: u32,
-    /// `#typeMismatch` atom identifier.
-    pub type_mismatch: u32,
-    /// `#arityMismatch` atom identifier.
-    pub arity_mismatch: u32,
-    /// `#allocFailed` atom identifier.
-    pub alloc_failed: u32,
-    /// `#errs` multi-failure merge atom identifier.
-    pub errs: u32,
-    /// Interned `stderr` port symbol ID for routing `PortOp::Push` to `zed_rt_port_stderr_write`.
-    pub stderr_port: u32,
-    /// `#notFound` lookup-miss atom identifier.
-    pub not_found: u32,
-    /// `#empty` empty-collection pop atom identifier.
-    pub empty: u32,
-    /// `#invalidUtf8` invalid UTF-8 decoding atom identifier.
-    pub invalid_utf8: u32,
-    /// `#timeout` resource-limit timeout atom identifier.
-    pub timeout: u32,
-    /// `#permissionDenied` port capability denial atom identifier.
-    pub permission_denied: u32,
-    /// `#ioError` underlying port I/O error atom identifier.
-    pub io_error: u32,
-    /// `#replayMismatch` deterministic replay divergence atom identifier.
-    pub replay_mismatch: u32,
-    /// `#invalidLimit` invalid resource-limit configuration atom identifier.
-    pub invalid_limit: u32,
-    /// Interned `stdout` port symbol ID.
-    pub stdout_port: u32,
-    /// Interned `stdin` port symbol ID.
-    pub stdin_port: u32,
-    /// Interned `stdio` port symbol ID.
-    pub stdio_port: u32,
-    /// Interned `clock` port symbol ID.
-    pub clock_port: u32,
-}
-
-impl Default for AtomTable {
-    fn default() -> Self {
-        Self {
-            div_by_zero: builtin_atom::DIV_BY_ZERO,
-            int_overflow: builtin_atom::INT_OVERFLOW,
-            out_of_bounds: builtin_atom::OUT_OF_BOUNDS,
-            invalid: builtin_atom::TYPE_MISMATCH,
-            stack_overflow: builtin_atom::STACK_OVERFLOW,
-            type_mismatch: builtin_atom::TYPE_MISMATCH,
-            arity_mismatch: builtin_atom::ARITY_MISMATCH,
-            alloc_failed: builtin_atom::ALLOC_FAILED,
-            errs: builtin_atom::TYPE_MISMATCH,
-            stderr_port: u32::MAX,
-            not_found: builtin_atom::NOT_FOUND,
-            empty: 16,
-            invalid_utf8: builtin_atom::INVALID_UTF8,
-            timeout: builtin_atom::TIMEOUT,
-            permission_denied: builtin_atom::PERMISSION_DENIED,
-            io_error: builtin_atom::IO_ERROR,
-            replay_mismatch: builtin_atom::REPLAY_MISMATCH,
-            invalid_limit: builtin_atom::INVALID_LIMIT,
-            stdout_port: u32::MAX,
-            stdin_port: u32::MAX,
-            stdio_port: u32::MAX,
-            clock_port: u32::MAX,
-        }
-    }
-}
-
-impl AtomTable {
-    /// Interns standard built-in failure atom names in `interner` so runtime
-    /// errors carry the exact `SymId` IDs matched by elaborated `ElseHandle` arms.
-    #[must_use]
-    pub fn from_interner(interner: &mut Interner) -> Self {
-        Self {
-            div_by_zero: interner.intern("divByZero").0,
-            int_overflow: interner.intern("intOverflow").0,
-            out_of_bounds: interner.intern("outOfBounds").0,
-            invalid: interner.intern("invalid").0,
-            stack_overflow: interner.intern("stackOverflow").0,
-            type_mismatch: interner.intern("typeMismatch").0,
-            arity_mismatch: interner.intern("arityMismatch").0,
-            alloc_failed: interner.intern("allocFailed").0,
-            errs: interner.intern("errs").0,
-            stderr_port: interner.intern("stderr").0,
-            not_found: interner.intern("notFound").0,
-            empty: interner.intern("empty").0,
-            invalid_utf8: interner.intern("invalidUtf8").0,
-            timeout: interner.intern("timeout").0,
-            permission_denied: interner.intern("permissionDenied").0,
-            io_error: interner.intern("ioError").0,
-            replay_mismatch: interner.intern("replayMismatch").0,
-            invalid_limit: interner.intern("invalidLimit").0,
-            stdout_port: interner.intern("stdout").0,
-            stdin_port: interner.intern("stdin").0,
-            stdio_port: interner.intern("stdio").0,
-            clock_port: interner.intern("clock").0,
-        }
-    }
-
-    /// Serializes this `#[repr(C)]` table into its exact 88-byte little-endian layout
-    /// for embedding inside AOT `.rodata` sections.
-    #[must_use]
-    pub fn to_le_bytes(&self) -> [u8; 88] {
-        let fields = [
-            self.div_by_zero,
-            self.int_overflow,
-            self.out_of_bounds,
-            self.invalid,
-            self.stack_overflow,
-            self.type_mismatch,
-            self.arity_mismatch,
-            self.alloc_failed,
-            self.errs,
-            self.stderr_port,
-            self.not_found,
-            self.empty,
-            self.invalid_utf8,
-            self.timeout,
-            self.permission_denied,
-            self.io_error,
-            self.replay_mismatch,
-            self.invalid_limit,
-            self.stdout_port,
-            self.stdin_port,
-            self.stdio_port,
-            self.clock_port,
-        ];
-        let mut out = [0u8; 88];
-        for (idx, f) in fields.iter().enumerate() {
-            let off = idx * 4;
-            out[off..off + 4].copy_from_slice(&f.to_le_bytes());
-        }
-        out
-    }
-}
 
 /// Native SSA register representation selected for one ZIR [`zed_zir::ValueId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -487,5 +336,5 @@ pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) ->
 const _: () = {
     assert!(std::mem::size_of::<Word>() == 16);
     assert!(std::mem::align_of::<Word>() == 8);
-    assert!(std::mem::size_of::<AtomTable>() == 88);
+    assert!(std::mem::size_of::<AtomTable>() == 116);
 };

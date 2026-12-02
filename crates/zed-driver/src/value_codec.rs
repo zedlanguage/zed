@@ -81,18 +81,14 @@ fn record_to_word(
         match kernel_to_word(ctx, v) {
             Ok(w) => pairs.push((k.0, w)),
             Err(err) => {
-                for (_, prev) in pairs {
-                    let _ = ctx.heap.release(prev);
-                }
+                release_owned_words(ctx, pairs.into_iter().map(|(_, w)| w).collect());
                 return Err(err);
             }
         }
     }
     let refs: Vec<(u32, &OwnedWord)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
     let out = ctx.heap.alloc_record_owned(&refs);
-    for (_, w) in pairs {
-        let _ = ctx.heap.release(w);
-    }
+    release_owned_words(ctx, pairs.into_iter().map(|(_, w)| w).collect());
     out.map_err(rt_err)
 }
 
@@ -199,6 +195,9 @@ fn heap_word_to_kernel<'a>(ctx: &'a RtContext, word: WordRef<'a>) -> Result<Valu
         ObjTag::Array => decode_word_seq(ctx, &ctx.heap.inspect_array_items(word).map_err(rt_err)?),
         ObjTag::PVecRoot => {
             decode_word_seq(ctx, &ctx.heap.inspect_pvec_items(word).map_err(rt_err)?)
+        }
+        ObjTag::PamSeq => {
+            decode_word_seq(ctx, &ctx.heap.inspect_pam_seq_items(word).map_err(rt_err)?)
         }
         ObjTag::BytesSlice => Ok(Value::Bytes(
             ctx.heap.inspect_bytes(word).map_err(rt_err)?.to_vec(),
@@ -326,29 +325,19 @@ fn write_word_surface<'a>(
 ) {
     if word.is_unit() {
         out.push_str("()");
-        return;
-    }
-    if let Some(b) = word.as_bool() {
+    } else if let Some(b) = word.as_bool() {
         out.push_str(if b { "true" } else { "false" });
-        return;
-    }
-    if let Some(n) = rt_owned::word_ref_to_int(ctx, word) {
+    } else if let Some(n) = rt_owned::word_ref_to_int(ctx, word) {
         let _ = write!(out, "{n}");
-        return;
-    }
-    if let Some(f) = word.as_f64() {
+    } else if let Some(f) = word.as_f64() {
         let _ = write!(out, "{f}");
-        return;
-    }
-    if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
+    } else if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
         let _ = write!(out, "{}/{}r", r.num(), r.den());
-        return;
-    }
-    if let Some(id) = word.as_atom() {
+    } else if let Some(id) = word.as_atom() {
         write_atom_name(interner, id, out);
-        return;
+    } else {
+        write_heap_surface(ctx, word, interner, out);
     }
-    write_heap_surface(ctx, word, interner, out);
 }
 
 fn write_heap_surface<'a>(
@@ -377,11 +366,12 @@ fn write_heap_surface<'a>(
         write_seq_surface(ctx, &items, '(', ')', interner, out);
         return;
     }
-    if let Ok(items) = ctx.heap.inspect_array_items(word) {
-        write_seq_surface(ctx, &items, '[', ']', interner, out);
-        return;
-    }
-    if let Ok(items) = ctx.heap.inspect_pvec_items(word) {
+    if let Ok(items) = ctx
+        .heap
+        .inspect_pam_seq_items(word)
+        .or_else(|_| ctx.heap.inspect_pvec_items(word))
+        .or_else(|_| ctx.heap.inspect_array_items(word))
+    {
         write_seq_surface(ctx, &items, '[', ']', interner, out);
         return;
     }
@@ -432,13 +422,13 @@ fn write_bytes_surface(bytes: &[u8], out: &mut String) {
 }
 
 fn write_range_surface(b: zed_rt::RangeBody, out: &mut String) {
-    if (b.flags & RANGE_FLAG_OPEN) != 0 {
-        let _ = write!(out, "{}..", b.start);
+    let _ = if (b.flags & RANGE_FLAG_OPEN) != 0 {
+        write!(out, "{}..", b.start)
     } else if (b.flags & RANGE_FLAG_INCLUSIVE) != 0 {
-        let _ = write!(out, "{}..={}", b.start, b.end);
+        write!(out, "{}..={}", b.start, b.end)
     } else {
-        let _ = write!(out, "{}..<{}", b.start, b.end);
-    }
+        write!(out, "{}..<{}", b.start, b.end)
+    };
     if b.step != 1 {
         let _ = write!(out, " by {}", b.step);
     }
@@ -459,12 +449,14 @@ fn write_record_surface<'a>(
         if idx > 0 {
             out.push_str(", ");
         }
-        if let Some(name) = interner.resolve(SymId(key)) {
-            out.push_str(name);
-        } else {
-            let _ = write!(out, "f{key}");
+        match interner.resolve(SymId(key)) {
+            Some(name) => {
+                let _ = write!(out, "{name}: ");
+            }
+            None => {
+                let _ = write!(out, "f{key}: ");
+            }
         }
-        out.push_str(": ");
         write_word_surface(ctx, value, interner, out);
     }
     out.push_str(" }");
@@ -489,10 +481,13 @@ fn write_seq_surface<'a>(
 }
 
 fn write_atom_name(interner: &Interner, id: u32, out: &mut String) {
-    if let Some(name) = interner.resolve(SymId(id)) {
-        let _ = write!(out, "#{name}");
-    } else {
-        let _ = write!(out, "#{id}");
+    match interner.resolve(SymId(id)) {
+        Some(name) => {
+            let _ = write!(out, "#{name}");
+        }
+        None => {
+            let _ = write!(out, "#{id}");
+        }
     }
 }
 

@@ -54,6 +54,12 @@ pub(crate) const fn prim_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
         PrimOp::MapContains => Some((47, "map-contains")),
         PrimOp::MapKeys => Some((48, "map-keys")),
         PrimOp::MapValues => Some((49, "map-values")),
+        other => prim_ext_simple_meta(other),
+    }
+}
+
+const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
+    match op {
         PrimOp::SetMake => Some((50, "set-make")),
         PrimOp::SetInsert => Some((51, "set-insert")),
         PrimOp::SetRemove => Some((52, "set-remove")),
@@ -80,11 +86,19 @@ pub(crate) const fn prim_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
         PrimOp::MapInverse => Some((73, "map-inverse")),
         PrimOp::MapImage => Some((74, "map-image")),
         PrimOp::Classes => Some((75, "classes")),
-        PrimOp::TupleGet(_)
-        | PrimOp::AtomWrap(_)
-        | PrimOp::AtomIs(_)
-        | PrimOp::RecordGet(_)
-        | PrimOp::RecordWith(_) => None,
+        PrimOp::SeqMake => Some((76, "seq-make")),
+        PrimOp::SeqConcat => Some((77, "seq-concat")),
+        PrimOp::SeqSlice => Some((78, "seq-slice")),
+        PrimOp::SeqSliceByKey => Some((79, "seq-slice-by-key")),
+        PrimOp::SeqSort => Some((80, "seq-sort")),
+        PrimOp::SeqChunkBy => Some((81, "seq-chunk-by")),
+        PrimOp::SeqRangeSummary => Some((82, "seq-range-summary")),
+        PrimOp::SeqOrderedValues => Some((83, "seq-ordered-values")),
+        PrimOp::PrefixScan => Some((84, "prefix-scan")),
+        PrimOp::Join3 => Some((85, "join3")),
+        PrimOp::JoinDiff => Some((86, "join-diff")),
+        PrimOp::JoinNWay => Some((87, "join-nway")),
+        _ => None,
     }
 }
 
@@ -137,6 +151,12 @@ pub(crate) const fn prim_from_simple_tag(tag: u8) -> Option<PrimOp> {
         47 => Some(PrimOp::MapContains),
         48 => Some(PrimOp::MapKeys),
         49 => Some(PrimOp::MapValues),
+        other => prim_from_ext_tag(other),
+    }
+}
+
+const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
+    match tag {
         50 => Some(PrimOp::SetMake),
         51 => Some(PrimOp::SetInsert),
         52 => Some(PrimOp::SetRemove),
@@ -163,6 +183,18 @@ pub(crate) const fn prim_from_simple_tag(tag: u8) -> Option<PrimOp> {
         73 => Some(PrimOp::MapInverse),
         74 => Some(PrimOp::MapImage),
         75 => Some(PrimOp::Classes),
+        76 => Some(PrimOp::SeqMake),
+        77 => Some(PrimOp::SeqConcat),
+        78 => Some(PrimOp::SeqSlice),
+        79 => Some(PrimOp::SeqSliceByKey),
+        80 => Some(PrimOp::SeqSort),
+        81 => Some(PrimOp::SeqChunkBy),
+        82 => Some(PrimOp::SeqRangeSummary),
+        83 => Some(PrimOp::SeqOrderedValues),
+        84 => Some(PrimOp::PrefixScan),
+        85 => Some(PrimOp::Join3),
+        86 => Some(PrimOp::JoinDiff),
+        87 => Some(PrimOp::JoinNWay),
         _ => None,
     }
 }
@@ -216,6 +248,12 @@ pub(crate) fn prim_from_simple_text(name: &str) -> Option<PrimOp> {
         "map-contains" => Some(PrimOp::MapContains),
         "map-keys" => Some(PrimOp::MapKeys),
         "map-values" => Some(PrimOp::MapValues),
+        other => prim_from_ext_text(other),
+    }
+}
+
+fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
+    match name {
         "set-make" => Some(PrimOp::SetMake),
         "set-insert" => Some(PrimOp::SetInsert),
         "set-remove" => Some(PrimOp::SetRemove),
@@ -242,6 +280,18 @@ pub(crate) fn prim_from_simple_text(name: &str) -> Option<PrimOp> {
         "map-inverse" => Some(PrimOp::MapInverse),
         "map-image" => Some(PrimOp::MapImage),
         "classes" => Some(PrimOp::Classes),
+        "seq-make" => Some(PrimOp::SeqMake),
+        "seq-concat" => Some(PrimOp::SeqConcat),
+        "seq-slice" => Some(PrimOp::SeqSlice),
+        "seq-slice-by-key" => Some(PrimOp::SeqSliceByKey),
+        "seq-sort" => Some(PrimOp::SeqSort),
+        "seq-chunk-by" => Some(PrimOp::SeqChunkBy),
+        "seq-range-summary" => Some(PrimOp::SeqRangeSummary),
+        "seq-ordered-values" => Some(PrimOp::SeqOrderedValues),
+        "prefix-scan" => Some(PrimOp::PrefixScan),
+        "join3" => Some(PrimOp::Join3),
+        "join-diff" => Some(PrimOp::JoinDiff),
+        "join-nway" => Some(PrimOp::JoinNWay),
         _ => None,
     }
 }

@@ -131,17 +131,26 @@ pub use witness::{
 #[must_use]
 pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConfig {
     let mut prelude = PreludeConfig::standard(interner);
-    for name in ["Map", "Set", "Range", "Vec", "NaN"] {
+    for name in ["Map", "Set", "Range", "Vec", "Seq", "NaN"] {
         prelude.types.push(interner.intern(name));
     }
     for name in [
         "Map",
         "Set",
         "Bytes",
+        "Seq",
         "classes",
         "reindex",
         "discard",
         "discardTopDown",
+        "joinN",
+        "zipN",
+        "intervalJoin",
+        "rangeUnion",
+        "rangeIntersect",
+        "rangeDiff",
+        "join3",
+        "diff",
     ] {
         prelude.funcs.push(interner.intern(name));
     }

@@ -305,6 +305,7 @@ fn peek_visit_expr(
     vals: &mut Vec<TypeId>,
 ) {
     match inputs.ast.expr(eid) {
+        Some(Expr::Unary { operand, .. }) => work.push(PeekStep::Visit(*operand)),
         Some(Expr::Int(_)) => vals.push(env.arena.int_ty),
         Some(Expr::Rat(_)) => vals.push(env.arena.rat_ty),
         Some(Expr::Float(sym)) => {

@@ -60,13 +60,16 @@ pub(crate) enum CollectionOp {
     RangeContains,
     RangeNotContains,
     RangeSlice,
+    SeqMake,
+    SeqConcat,
+    SeqRangeSummary,
 }
 
 /// Returns `true` when `name` is one of the built-in polymorphic collection
-/// constructor names (`Map`, `Set`, `Bytes`).
+/// constructor names (`Map`, `Set`, `Bytes`, `Seq`).
 #[must_use]
 pub(crate) fn is_builtin_coll_ctor_name(name: &str) -> bool {
-    matches!(name, "Map" | "Set" | "Bytes")
+    matches!(name, "Map" | "Set" | "Bytes" | "Seq")
 }
 
 /// Validates that `key_ty` is a legal map/set key type (rejecting NaN-capable
@@ -121,8 +124,19 @@ pub(crate) fn check_coll_ctor(
         "Map" => check_map_ctor(env, interner, call_id, args, span),
         "Set" => check_set_ctor(env, interner, call_id, args, span),
         "Bytes" => check_bytes_ctor(env, interner, call_id, args),
+        "Seq" => check_seq_ctor(env, call_id, args),
         _ => env.arena.never,
     }
+}
+
+fn check_seq_ctor(env: &mut TypeEnv, call_id: ExprId, args: &[ResolvedCallArg]) -> TypeId {
+    let elem_ty = env.arena.union(args.iter().map(|a| a.ty));
+    env.coll_ops.insert(call_id, CollectionOp::SeqMake);
+    if args.len() <= 1 {
+        env.orders
+            .set_expr_fact(call_id, crate::order::SeqOrderFact::Trivial);
+    }
+    env.arena.array_exact_len(elem_ty, args.len())
 }
 
 fn check_map_ctor(

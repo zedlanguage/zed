@@ -10,6 +10,7 @@ use zed_syntax::ast::{
 
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_coll::KCollStep;
+use crate::elab::kernel_bridge_r3::KR3Step;
 use crate::elab::kernel_bridge_record::KRecordStep;
 use crate::elab::kernel_bridge_remap::KRemapStep;
 use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
@@ -135,6 +136,7 @@ pub(crate) enum KStep {
     Record(KRecordStep),
     Coll(KCollStep),
     Remap(Box<KRemapStep>),
+    R3(Box<KR3Step>),
 }
 
 pub(crate) fn emit_kint(

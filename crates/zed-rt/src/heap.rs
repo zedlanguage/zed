@@ -47,6 +47,10 @@ pub enum ObjTag {
     BytesSlice = 15,
     /// Exact integer range descriptor (`payload`: [`crate::heap_coll::RangeBody`]).
     Range = 16,
+    /// Persistent `WB(3, 2)` augmented sequence wrapper (`payload`: `[Word; 1]` root).
+    PamSeq = 17,
+    /// Persistent `WB(3, 2)` sequence tree node (`payload`: [`crate::heap_coll::PamSeqNodeBody`]).
+    PamSeqNode = 18,
 }
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated Zed runtime object.
@@ -473,14 +477,11 @@ impl RtHeap {
                     return Err(err);
                 }
             };
-            #[expect(
-                unsafe_code,
-                reason = "deallocating RC block whose refcount reached zero"
-            )]
+            #[expect(unsafe_code, reason = "deallocating RC block whose refcount hit zero")]
             // SAFETY: `ptr` was allocated via `alloc_raw` with the exact same `layout`.
             unsafe {
-                dealloc(ptr.as_ptr().cast::<u8>(), layout);
-            }
+                dealloc(ptr.as_ptr().cast::<u8>(), layout)
+            };
             self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
             self.stats.live_bytes = self.stats.live_bytes.saturating_sub(layout.size() as u64);
             self.stats.total_frees = self.stats.total_frees.saturating_add(1);

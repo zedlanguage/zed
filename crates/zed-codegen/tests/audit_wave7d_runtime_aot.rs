@@ -903,6 +903,12 @@ fn lld_link_and_rt_archive_cache_and_error_paths() -> TestRes {
         "rt_coll_seq.rs",
         "rt_coll_map.rs",
         "rt_restitute.rs",
+        "rt_join_seq.rs",
+        "rt_join_seq_ops.rs",
+        "rt_join_scan.rs",
+        "rt_join_scan_par.rs",
+        "rt_join_ops.rs",
+        "rt_join_nway.rs",
     ] {
         fs::write(fake_ws.join("crates/zed-codegen/src").join(f), "")?;
     }

@@ -6,6 +6,7 @@
 
 use crate::heap::{RtError, RtHeap};
 use crate::heap_coll::RangeBody;
+use crate::heap_pam_diff::PMapDiffAtoms;
 use crate::range::RangeIter;
 use crate::record::RecordField;
 use crate::word::Word;
@@ -367,5 +368,80 @@ impl RtHeap {
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn range_iter(&self, word: Word) -> Result<RangeIter, RtError> {
         self.range_iter_inner(word)
+    }
+
+    /// Allocates a balanced `WB(3, 2)` persistent sequence (`ObjTag::PamSeq`) from `items`.
+    ///
+    /// # Safety
+    /// Every heap-pointer [`Word`] in `items` must be live and owned by `self`.
+    pub unsafe fn alloc_pam_seq(&mut self, items: &[Word]) -> Result<Word, RtError> {
+        self.alloc_pam_seq_inner(items)
+    }
+
+    /// Returns the element count of a `PamSeq` word in `O(1)`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn pam_seq_len(&self, word: Word) -> Result<u64, RtError> {
+        self.pam_seq_len_inner(word)
+    }
+
+    /// Reads element `idx` of a `PamSeq` word in `O(log n)` (unretained borrow).
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn pam_seq_get(&self, word: Word, idx: u64) -> Result<Word, RtError> {
+        self.pam_seq_get_inner(word, idx)
+    }
+
+    /// Slices `[lo..hi)` from a borrowed `PamSeq` in `O(log n)` time and space.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn pam_seq_slice(&mut self, word: Word, lo: u64, hi: u64) -> Result<Word, RtError> {
+        self.pam_seq_slice_inner(word, lo, hi)
+    }
+
+    /// Concatenates two borrowed `PamSeq` values in `O(log(n + m))` time and space.
+    ///
+    /// # Safety
+    /// `a` and `b` must be scalars or live objects owned by `self`.
+    pub unsafe fn pam_seq_concat(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+        self.pam_seq_concat_inner(a, b)
+    }
+
+    /// Computes the exact `i64` sum over `[lo..hi)` of a `PamSeq` in `O(log n)` time.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn pam_seq_range_sum_i64(
+        &self,
+        word: Word,
+        lo: u64,
+        hi: u64,
+    ) -> Result<Option<i64>, RtError> {
+        self.pam_seq_range_sum_i64_inner(word, lo, hi)
+    }
+
+    /// Collects all borrowed element words of a `PamSeq` into a `Vec`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn pam_seq_to_vec(&self, word: Word) -> Result<Vec<Word>, RtError> {
+        self.pam_seq_to_vec_inner(word)
+    }
+
+    /// Computes persistent structural `diff` over two borrowed `PMap`s skipping shared
+    /// subtrees in `O(1)` via physical pointer identity.
+    ///
+    /// # Safety
+    /// `old_map` and `new_map` must be live `ObjTag::PMap` objects owned by `self`.
+    pub unsafe fn pmap_struct_diff(
+        &mut self,
+        old_map: Word,
+        new_map: Word,
+        atoms: PMapDiffAtoms,
+    ) -> Result<Word, RtError> {
+        self.pmap_struct_diff_inner(old_map, new_map, atoms)
     }
 }

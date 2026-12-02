@@ -69,6 +69,26 @@ pub struct RangeBody {
     pub flags: u64,
 }
 
+/// Fixed 72-byte payload for [`ObjTag::PamSeqNode`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PamSeqNodeBody {
+    /// Stored element [`Word`].
+    pub val: Word,
+    /// Left `WB(3, 2)` subtree (`ObjTag::PamSeqNode`), or `Word::unit()`.
+    pub left: Word,
+    /// Right `WB(3, 2)` subtree (`ObjTag::PamSeqNode`), or `Word::unit()`.
+    pub right: Word,
+    /// Exact subtree element count (`1 + left.size + right.size`).
+    pub size: u64,
+    /// Associative `i64` range-sum summary when `has_i64 != 0`.
+    pub sum_i64: i64,
+    /// `1` iff every element in this subtree is an inline `i64` with non-overflowing sum.
+    pub has_i64: u8,
+    /// Explicit zero padding for 8-byte alignment.
+    pub pad: [u8; 7],
+}
+
 /// Flag indicating an inclusive upper/lower bound (`start..=end`).
 pub const RANGE_FLAG_INCLUSIVE: u64 = 1;
 /// Flag indicating an unbounded open-ended range (`start..`).
@@ -83,6 +103,8 @@ const _: () = {
     assert!(std::mem::align_of::<BytesSliceBody>() == 8);
     assert!(std::mem::size_of::<RangeBody>() == 32);
     assert!(std::mem::align_of::<RangeBody>() == 8);
+    assert!(std::mem::size_of::<PamSeqNodeBody>() == 72);
+    assert!(std::mem::align_of::<PamSeqNodeBody>() == 8);
 };
 
 impl RtHeap {
@@ -325,6 +347,40 @@ impl RtHeap {
         }
     }
 
+    /// Initializes [`PamSeqNodeBody`] immediately following [`RcHeader`].
+    #[inline]
+    pub(crate) fn write_pam_seq_node_at(ptr: NonNull<RcHeader>, body: PamSeqNodeBody) {
+        #[expect(
+            unsafe_code,
+            reason = "writing aligned PamSeqNodeBody into freshly allocated PamSeqNode"
+        )]
+        // SAFETY: `ptr` was allocated with `ObjTag::PamSeqNode` reserving `PamSeqNodeBody` at offset 24.
+        unsafe {
+            ptr.as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<PamSeqNodeBody>()
+                .write(body);
+        }
+    }
+
+    /// Borrows [`PamSeqNodeBody`] from a live [`ObjTag::PamSeqNode`] allocation.
+    #[inline]
+    pub(crate) fn pam_seq_node_ref(&self, ptr: NonNull<RcHeader>) -> &PamSeqNodeBody {
+        #[expect(
+            unsafe_code,
+            reason = "borrowing initialized PamSeqNodeBody from live PamSeqNode allocation"
+        )]
+        // SAFETY: `ptr` is a live `ObjTag::PamSeqNode` initialized at offset 24 (align 8).
+        unsafe {
+            &*ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<PamSeqNodeBody>()
+        }
+    }
+
     /// Enqueues all owned child heap pointers of `ptr` onto the iterative drop worklist.
     pub(crate) fn push_children(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag) {
         match tag {
@@ -340,7 +396,7 @@ impl RtHeap {
                     self.push_if_heap_ptr(self.words_slice_raw(ptr, len)[i]);
                 }
             }
-            ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet => {
+            ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => {
                 self.push_if_heap_ptr(self.words_slice_raw(ptr, 1)[0]);
             }
             ObjTag::Closure => {
@@ -363,6 +419,12 @@ impl RtHeap {
             ObjTag::PMapNode => {
                 let body = *self.pmap_node_ref(ptr);
                 self.push_if_heap_ptr(body.key);
+                self.push_if_heap_ptr(body.val);
+                self.push_if_heap_ptr(body.left);
+                self.push_if_heap_ptr(body.right);
+            }
+            ObjTag::PamSeqNode => {
+                let body = *self.pam_seq_node_ref(ptr);
                 self.push_if_heap_ptr(body.val);
                 self.push_if_heap_ptr(body.left);
                 self.push_if_heap_ptr(body.right);

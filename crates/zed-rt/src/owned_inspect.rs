@@ -185,6 +185,20 @@ impl RtHeap {
             .collect())
     }
 
+    /// Returns borrowed element references of a persistent `PamSeq` referenced by `word`.
+    pub fn inspect_pam_seq_items<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<WordRef<'a>>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .pam_seq_to_vec_inner(w)?
+            .into_iter()
+            .map(|item| WordRef::from_heap_child(hid, item))
+            .collect())
+    }
+
     /// Returns the borrowed byte slice view of a `BytesSlice` referenced by `word`.
     pub fn inspect_bytes<'a>(&'a self, word: WordRef<'a>) -> Result<&'a [u8], RtError> {
         let w = self.check_ref(word)?;

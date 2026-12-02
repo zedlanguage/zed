@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use thiserror::Error;
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtHeap};
-use crate::heap_coll::{BytesSliceBody, PMapNodeBody, PVecRootBody, RangeBody};
+use crate::heap_coll::{BytesSliceBody, PMapNodeBody, PVecRootBody, PamSeqNodeBody, RangeBody};
 use crate::record::RecordField;
 use crate::word::Word;
 
@@ -95,13 +95,16 @@ pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
         ObjTag::Tuple | ObjTag::Array | ObjTag::PVecNode => {
             cap_usize.checked_mul(std::mem::size_of::<Word>())
         }
-        ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet => Some(std::mem::size_of::<Word>()),
+        ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => {
+            Some(std::mem::size_of::<Word>())
+        }
         ObjTag::Closure => cap_usize
             .checked_mul(std::mem::size_of::<Word>())
             .and_then(|n| n.checked_add(std::mem::size_of::<u64>())),
         ObjTag::Record => cap_usize.checked_mul(std::mem::size_of::<RecordField>()),
         ObjTag::PVecRoot => Some(std::mem::size_of::<PVecRootBody>()),
         ObjTag::PMapNode => Some(std::mem::size_of::<PMapNodeBody>()),
+        ObjTag::PamSeqNode => Some(std::mem::size_of::<PamSeqNodeBody>()),
         ObjTag::BytesSlice => Some(std::mem::size_of::<BytesSliceBody>()),
         ObjTag::Range => Some(std::mem::size_of::<RangeBody>()),
     }

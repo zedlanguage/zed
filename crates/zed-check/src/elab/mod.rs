@@ -16,6 +16,8 @@ mod kernel_bridge_pat;
 mod kernel_bridge_pat_cond;
 mod kernel_bridge_pat_ext;
 mod kernel_bridge_pat_or;
+mod kernel_bridge_r3;
+mod kernel_bridge_r3_ops;
 mod kernel_bridge_rec;
 mod kernel_bridge_record;
 mod kernel_bridge_remap;
@@ -40,9 +42,14 @@ mod lower_expr_record;
 mod lower_expr_step;
 mod lower_expr_with;
 mod lower_local_decl;
+mod lower_r3_finish;
+mod lower_r3_ops;
 pub mod lower_remap;
 pub mod lower_ty;
 mod pat_ty;
+#[cfg(test)]
+mod r3_elab_tests;
+mod r3_plan_flags;
 pub mod verify;
 
 use std::collections::BTreeMap;

@@ -47,8 +47,14 @@ pub(crate) fn render_archive_lib_rs(ws_root: &Path) -> String {
     let coll_seq = cg_src.join("rt_coll_seq.rs");
     let coll_map = cg_src.join("rt_coll_map.rs");
     let restitute = cg_src.join("rt_restitute.rs");
+    let join_seq = cg_src.join("rt_join_seq.rs");
+    let join_seq_ops = cg_src.join("rt_join_seq_ops.rs");
+    let join_scan = cg_src.join("rt_join_scan.rs");
+    let join_scan_par = cg_src.join("rt_join_scan_par.rs");
+    let join_ops = cg_src.join("rt_join_ops.rs");
+    let join_nway = cg_src.join("rt_join_nway.rs");
     format!(
-        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n#[path = {:?}]\nmod rt_restitute;\n{ARCHIVE_SHIMS_SUFFIX}",
+        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n#[path = {:?}]\nmod rt_restitute;\n#[path = {:?}]\nmod rt_join_seq;\n#[path = {:?}]\nmod rt_join_seq_ops;\n#[path = {:?}]\nmod rt_join_scan;\n#[path = {:?}]\nmod rt_join_scan_par;\n#[path = {:?}]\nmod rt_join_ops;\n#[path = {:?}]\nmod rt_join_nway;\n{ARCHIVE_SHIMS_SUFFIX}",
         shims.display().to_string(),
         atoms.display().to_string(),
         arith.display().to_string(),
@@ -57,6 +63,12 @@ pub(crate) fn render_archive_lib_rs(ws_root: &Path) -> String {
         coll_seq.display().to_string(),
         coll_map.display().to_string(),
         restitute.display().to_string(),
+        join_seq.display().to_string(),
+        join_seq_ops.display().to_string(),
+        join_scan.display().to_string(),
+        join_scan_par.display().to_string(),
+        join_ops.display().to_string(),
+        join_nway.display().to_string(),
     )
 }
 
@@ -93,6 +105,13 @@ pub mod abi_map {
         pub stdin_port: u32,
         pub stdio_port: u32,
         pub clock_port: u32,
+        pub assert_empty: u32,
+        pub none: u32,
+        pub left: u32,
+        pub right: u32,
+        pub removed: u32,
+        pub changed: u32,
+        pub added: u32,
     }
 }
 "#;
@@ -193,6 +212,19 @@ export_shim!(zed_jit_record_refill_owned => rt_restitute::zed_jit_record_refill_
 export_shim!(zed_jit_tuple_refill_owned => rt_restitute::zed_jit_tuple_refill_owned : (c: *mut RtContext, tt: u64, tp: u64, i: usize, vt: u64, vp: u64) -> ());
 export_shim!(zed_jit_pvec_set_restitute => rt_restitute::zed_jit_pvec_set_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_pvec_pop_restitute => rt_restitute::zed_jit_pvec_pop_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64) -> Word);
+export_shim!(zed_jit_seq_make_owned => rt_join_seq::zed_jit_seq_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_seq_concat_owned => rt_join_seq::zed_jit_seq_concat_owned : (c: *mut RtContext, a: *const AtomTable, lt: u64, lp: u64, rt: u64, rp: u64) -> Word);
+export_shim!(zed_jit_seq_slice_owned => rt_join_seq::zed_jit_seq_slice_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, a1t: u64, a1p: u64, a2t: u64, a2p: u64) -> Word);
+export_shim!(zed_jit_seq_slice_by_key_owned => rt_join_seq::zed_jit_seq_slice_by_key_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_seq_sort_owned => rt_join_seq::zed_jit_seq_sort_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_seq_chunk_by_owned => rt_join_seq::zed_jit_seq_chunk_by_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64) -> Word);
+export_shim!(zed_jit_seq_range_summary_owned => rt_join_seq::zed_jit_seq_range_summary_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, a1t: u64, a1p: u64, a2t: u64, a2p: u64) -> Word);
+export_shim!(zed_jit_seq_ordered_values_owned => rt_join_seq::zed_jit_seq_ordered_values_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
+export_shim!(zed_jit_seq_filter_owned => rt_join_seq::zed_jit_seq_filter_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64) -> Word);
+export_shim!(zed_jit_prefix_scan_owned => rt_join_scan::zed_jit_prefix_scan_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_join3_owned => rt_join_ops::zed_jit_join3_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_join_diff_owned => rt_join_ops::zed_jit_join_diff_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, nt: u64, np: u64, mt: u64, mp: u64) -> Word);
+export_shim!(zed_jit_join_nway_owned => rt_join_ops::zed_jit_join_nway_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]

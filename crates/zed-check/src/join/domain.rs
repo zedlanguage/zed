@@ -16,7 +16,8 @@ use zed_types::{TypeArena, TypeId, is_finite_type};
 
 use crate::join::diag::diag_assert_empty_violated;
 use crate::join::helpers::{
-    is_empty_sound, is_subtype_sound, is_trivial_domain, validate_binary_shapes, wrap_absence,
+    JoinAtomSyms, is_empty_sound, is_subtype_sound, is_trivial_domain, validate_binary_shapes,
+    wrap_absence_with_syms,
 };
 use crate::join::order::propagate_binary_join_order;
 use crate::join::policy::{
@@ -110,15 +111,30 @@ pub fn check_binary_join3(
     policy: Join3Policy,
     call_span: Span,
 ) -> Join3CheckOutcome {
+    let syms = JoinAtomSyms::from_interner(interner);
+    check_binary_join3_with_syms(arena, interner, syms, left, right, policy, call_span)
+}
+
+#[must_use]
+pub(crate) fn check_binary_join3_with_syms(
+    arena: &mut TypeArena,
+    interner: &Interner,
+    syms: JoinAtomSyms,
+    left: &JoinInput,
+    right: &JoinInput,
+    policy: Join3Policy,
+    call_span: Span,
+) -> Join3CheckOutcome {
     let op_name = "join";
     let (sa, sb) = match validate_binary_shapes(arena, interner, op_name, left, right, call_span) {
         Ok(pair) => pair,
         Err(diag) => return Join3CheckOutcome::Rejected(diag),
     };
-    let bounds = match compute_join3_bounds(arena, interner, op_name, sa, sb, policy, call_span) {
-        Ok(b) => b,
-        Err(diag) => return Join3CheckOutcome::Rejected(diag),
-    };
+    let bounds =
+        match compute_join3_bounds(arena, interner, syms, op_name, sa, sb, policy, call_span) {
+            Ok(b) => b,
+            Err(diag) => return Join3CheckOutcome::Rejected(diag),
+        };
     let output_trivial = is_trivial_domain(arena, bounds.permission);
     let keyed_unique = !(sa.is_array && sb.is_array);
     let output_order = propagate_binary_join_order(
@@ -216,9 +232,14 @@ fn compute_effective_regions(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes exact two-bound domain algebra from shapes, policy, and pre-interned join atoms"
+)]
 fn compute_join3_bounds(
     arena: &mut TypeArena,
-    interner: &mut Interner,
+    interner: &Interner,
+    syms: JoinAtomSyms,
     op_name: &str,
     sa: CollShape,
     sb: CollShape,
@@ -232,7 +253,7 @@ fn compute_join3_bounds(
 
     let (val_ty, left_absence, right_absence) = compute_join3_val_type(
         arena,
-        interner,
+        syms,
         sa.val,
         sb.val,
         policy,
@@ -241,7 +262,7 @@ fn compute_join3_bounds(
     let finite = compute_output_finite(arena, sa, sb, policy, eff.permission);
     let morph = arena.bounded_morphism(eff.guarantee, eff.permission, val_ty, finite);
     let result_ty = if eff.needs_runtime_assert_empty {
-        let ae_atom = arena.atom(interner.intern("assertEmpty"));
+        let ae_atom = arena.atom(syms.assert_empty);
         arena.union([morph, ae_atom])
     } else {
         morph
@@ -340,7 +361,7 @@ fn combine_region_domains(
 
 fn compute_join3_val_type(
     arena: &mut TypeArena,
-    interner: &mut Interner,
+    syms: JoinAtomSyms,
     va: TypeId,
     vb: TypeId,
     policy: Join3Policy,
@@ -353,12 +374,12 @@ fn compute_join3_val_type(
 
     if policy.both == RegionPolicy::Keep {
         let (va_slot, left_abs) = if right_kept {
-            wrap_absence(arena, interner, va)
+            wrap_absence_with_syms(arena, syms, va)
         } else {
             (va, AbsenceTag::Omitted)
         };
         let (vb_slot, right_abs) = if left_kept {
-            wrap_absence(arena, interner, vb)
+            wrap_absence_with_syms(arena, syms, vb)
         } else {
             (vb, AbsenceTag::Omitted)
         };
@@ -375,18 +396,14 @@ fn compute_join3_val_type(
         (false, false) => (arena.never, AbsenceTag::Omitted, AbsenceTag::Omitted),
         (true, true) => {
             if policy.both == RegionPolicy::Drop {
-                // `symmetricDiff`: `#left(V_a) | #right(V_b)` (`design/03-03 §3.5`).
-                let left_tag = interner.intern("left");
-                let right_tag = interner.intern("right");
-                let l_atom = arena.atom_payload(left_tag, va);
-                let r_atom = arena.atom_payload(right_tag, vb);
+                let l_atom = arena.atom_payload(syms.left, va);
+                let r_atom = arena.atom_payload(syms.right, vb);
                 (
                     arena.union([l_atom, r_atom]),
                     AbsenceTag::Omitted,
                     AbsenceTag::Omitted,
                 )
             } else {
-                // `disjointUnion` (`⊎`): `V_a | V_b`.
                 (
                     arena.union([va, vb]),
                     AbsenceTag::Omitted,

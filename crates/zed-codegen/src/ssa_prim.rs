@@ -12,6 +12,7 @@ use crate::abi_map::{
     convert_repr, unbox_from_word,
 };
 use crate::coll_ops::try_emit_r3_coll_prim;
+use crate::join_ops::try_emit_r3_join_prim;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
 use crate::ssa_coll::{
@@ -173,6 +174,8 @@ pub fn emit_prim<M: Module>(
         _ => {
             if let Some(res) = try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)
             {
+                res
+            } else if let Some(res) = try_emit_r3_join_prim(fl, op, inputs, out_repr) {
                 res
             } else {
                 emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?

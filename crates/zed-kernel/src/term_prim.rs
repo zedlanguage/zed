@@ -153,6 +153,30 @@ pub enum Prim {
     Classes(ClassesMode),
     /// Converts a positional array tuple `[e0, e1, ...]` into a `0..<n` family map.
     ArrayToFamily,
+    /// Ordered persistent sequence construction `Seq(e0, e1, ...)`.
+    SeqMake,
+    /// Ordered sequence concatenation `a.concat(b)`.
+    SeqConcat,
+    /// Positional ordered sequence slice `(seq, lo, hi)` or `(seq, range, ())`.
+    SeqSlice,
+    /// Key-ordered range slice `(coll, flags, lo_or_range [, hi] [, key_fn])`.
+    SeqSliceByKey,
+    /// Order-aware stable sort / reverse `(coll, flags [, key_fn])`.
+    SeqSort,
+    /// Contiguous key-run grouping `seq.chunkBy(key_fn)` returning `[[T]]`.
+    SeqChunkBy,
+    /// Monoid range summary `seq.rangeSummary(lo, hi)`.
+    SeqRangeSummary,
+    /// Ordered value extraction `coll.orderedValues`.
+    SeqOrderedValues,
+    /// Prefix scan `(coll, flags, step_fn [, init])`.
+    PrefixScan,
+    /// Three-region binary relational join `(a, b, flags [, onL, onB, onR])`.
+    Join3,
+    /// Persistent structural diff `(old, new, mode)`.
+    JoinDiff,
+    /// N-way relational, interval overlap, or range-algebra join `(mode, a, b, ...)`.
+    JoinNWay,
 }
 
 /// Static graph input encoding mode for [`Prim::Classes`].
@@ -207,6 +231,27 @@ impl Prim {
                 | Self::BytesConcat
                 | Self::RangeGet
                 | Self::RangeSlice
+        )
+    }
+
+    /// Returns `true` when this primitive is handled by `EvalSession::eval_r3_prim`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_r3_prim(self) -> bool {
+        matches!(
+            self,
+            Self::SeqMake
+                | Self::SeqConcat
+                | Self::SeqSlice
+                | Self::SeqSliceByKey
+                | Self::SeqSort
+                | Self::SeqChunkBy
+                | Self::SeqRangeSummary
+                | Self::SeqOrderedValues
+                | Self::PrefixScan
+                | Self::Join3
+                | Self::JoinDiff
+                | Self::JoinNWay
         )
     }
 }

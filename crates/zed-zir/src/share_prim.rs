@@ -10,48 +10,23 @@ use crate::ir::{PrimOp, ValueId, ZirModule};
 #[inline]
 #[must_use]
 pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
+    if prim_is_non_aliasing_scalar(op) {
+        return false;
+    }
     match op {
-        PrimOp::Add
-        | PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Div
-        | PrimOp::Mod
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Pow
-        | PrimOp::Eq
-        | PrimOp::Ne
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::And
-        | PrimOp::Or
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::Shl
-        | PrimOp::Shr
-        | PrimOp::ArrayLen
-        | PrimOp::MapLen
-        | PrimOp::MapContains
-        | PrimOp::SetLen
-        | PrimOp::SetContains
-        | PrimOp::BytesMake
-        | PrimOp::BytesLen
-        | PrimOp::BytesGet
-        | PrimOp::RangeMake { .. }
-        | PrimOp::RangeMakeOpen
-        | PrimOp::RangeLen
-        | PrimOp::RangeGet
-        | PrimOp::RangeContains
-        | PrimOp::RangeSlice
-        | PrimOp::AtomTag
-        | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom => false,
+        PrimOp::ArraySet => slot == 0 || slot == 2,
+        PrimOp::JoinDiff => slot == 0 || slot == 1,
+        PrimOp::ArrayGet
+        | PrimOp::ArraySlice
+        | PrimOp::SeqSlice
+        | PrimOp::SeqSliceByKey
+        | PrimOp::SeqSort
+        | PrimOp::SeqChunkBy
+        | PrimOp::MapGet
+        | PrimOp::MapRemove
+        | PrimOp::SetRemove
+        | PrimOp::SetDiff
+        | PrimOp::BytesSlice => slot == 0,
         PrimOp::TupleMake
         | PrimOp::TupleGet(_)
         | PrimOp::ArrayMake
@@ -77,16 +52,63 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
         | PrimOp::Reindex
         | PrimOp::Group
         | PrimOp::Discard
-        | PrimOp::Classes => true,
-        PrimOp::ArraySet => slot == 0 || slot == 2,
-        PrimOp::ArrayGet
-        | PrimOp::ArraySlice
-        | PrimOp::MapGet
-        | PrimOp::MapRemove
-        | PrimOp::SetRemove
-        | PrimOp::SetDiff
-        | PrimOp::BytesSlice => slot == 0,
+        | PrimOp::Classes
+        | PrimOp::SeqMake
+        | PrimOp::SeqConcat
+        | PrimOp::SeqOrderedValues
+        | PrimOp::PrefixScan
+        | PrimOp::Join3
+        | PrimOp::JoinNWay => true,
+        _ => false,
     }
+}
+
+const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Pow
+            | PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::And
+            | PrimOp::Or
+            | PrimOp::Not
+            | PrimOp::Xor
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::Shl
+            | PrimOp::Shr
+            | PrimOp::ArrayLen
+            | PrimOp::MapLen
+            | PrimOp::MapContains
+            | PrimOp::SetLen
+            | PrimOp::SetContains
+            | PrimOp::BytesMake
+            | PrimOp::BytesLen
+            | PrimOp::BytesGet
+            | PrimOp::RangeMake { .. }
+            | PrimOp::RangeMakeOpen
+            | PrimOp::RangeLen
+            | PrimOp::RangeGet
+            | PrimOp::RangeContains
+            | PrimOp::RangeSlice
+            | PrimOp::SeqRangeSummary
+            | PrimOp::AtomTag
+            | PrimOp::AtomIs(_)
+            | PrimOp::IsAnyAtom
+    )
 }
 
 /// Iteratively checks whether `val`'s static [`ZirType`] (flattening any nested

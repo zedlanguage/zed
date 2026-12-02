@@ -30,6 +30,9 @@ pub mod heap;
 mod heap_api;
 mod heap_api_coll;
 mod heap_coll;
+mod heap_pam_diff;
+mod heap_pam_seq;
+mod heap_pam_seq_bal;
 mod heap_raw;
 pub mod heartbeat;
 mod heartbeat_clock;
@@ -95,8 +98,10 @@ mod word_cmp_key;
 
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
 pub use heap_coll::{
-    BytesSliceBody, PMapNodeBody, PVecRootBody, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RangeBody,
+    BytesSliceBody, PMapNodeBody, PVecRootBody, PamSeqNodeBody, RANGE_FLAG_INCLUSIVE,
+    RANGE_FLAG_OPEN, RangeBody,
 };
+pub use heap_pam_diff::PMapDiffAtoms;
 pub use heap_raw::object_layout;
 pub use heartbeat::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,

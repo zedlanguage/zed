@@ -134,6 +134,18 @@ pub struct BuiltinAtoms {
     pub io_error: SymId,
     /// `#collision`
     pub collision: SymId,
+    /// `#assertEmpty`
+    pub assert_empty: SymId,
+    /// `#left`
+    pub left: SymId,
+    /// `#right`
+    pub right: SymId,
+    /// `#removed`
+    pub removed: SymId,
+    /// `#changed`
+    pub changed: SymId,
+    /// `#added`
+    pub added: SymId,
 }
 
 impl BuiltinAtoms {
@@ -153,6 +165,12 @@ impl BuiltinAtoms {
             full: interner.intern("full"),
             io_error: interner.intern("ioError"),
             collision: interner.intern("collision"),
+            assert_empty: interner.intern("assertEmpty"),
+            left: interner.intern("left"),
+            right: interner.intern("right"),
+            removed: interner.intern("removed"),
+            changed: interner.intern("changed"),
+            added: interner.intern("added"),
         }
     }
 }

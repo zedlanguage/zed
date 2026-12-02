@@ -13,6 +13,9 @@ use crate::elab::kernel_bridge_flow::{
 use crate::elab::kernel_bridge_pat::{
     bind_else_pat_syms, bind_kpat_syms, finish_kelse, finish_kmatch,
 };
+use crate::elab::kernel_bridge_r3::{
+    enter_kr3_join, enter_kr3_order, enter_kr3_scan, run_kr3_step,
+};
 use crate::elab::kernel_bridge_rec::wrap_z_combinator;
 use crate::elab::kernel_bridge_record::{
     enter_kfield, enter_krecord, enter_kwith, run_krecord_step,
@@ -35,8 +38,19 @@ pub(crate) fn lower_compound_kexpr(
     if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
         return enter_kremap_op(ctx, eid, plan, expr, span, work);
     }
+    if let Some(plan) = ctx.typed.join_plan(eid).cloned() {
+        return enter_kr3_join(plan, expr, span, work);
+    }
+    if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
+        return enter_kr3_scan(ctx, plan, expr, span, work);
+    }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_kcoll_op(ctx, eid, cop, expr, span, work);
+    }
+    if let Some(plan) = ctx.typed.order_plan(eid).cloned()
+        && enter_kr3_order(ctx, plan, expr.clone(), span, work)?
+    {
+        return Ok(());
     }
     match expr {
         Expr::Unary { op, operand } => {
@@ -353,6 +367,7 @@ pub(crate) fn run_k_ctrl_step(
         KStep::Record(rs) => run_krecord_step(ctx, rs, work, vals),
         KStep::Coll(cs) => run_kcoll_step(ctx, cs, vals),
         KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
+        KStep::R3(r3) => run_kr3_step(ctx, *r3, vals),
         other => finish_kterm_step(ctx, other, vals),
     }
 }

@@ -212,12 +212,39 @@ pub enum PrimOp {
     MapImage,
     /// Connected-component partitioning `(links) -> Map(K, Map(K, ()))` (`R3-02a`).
     Classes,
+    /// Persistent `WB(3, 2)` ordered sequence construction (`R3-02b2`).
+    SeqMake,
+    /// Persistent `O(log(n + m))` sequence concatenation (`R3-02b2`).
+    SeqConcat,
+    /// Persistent `O(log n)` positional sequence range slice `(seq, lo, hi)` (`R3-02b2`).
+    SeqSlice,
+    /// Key-ordered sequence/map range slice `(coll, lo, hi, flags [, key_fn])` (`R3-02b2`).
+    SeqSliceByKey,
+    /// Order-aware sort / reverse `(coll, flags [, key_fn])` (`R3-02b2`).
+    SeqSort,
+    /// Stable contiguous key-run chunking `(coll, key_fn) -> [[T]]` (`R3-02b2`).
+    SeqChunkBy,
+    /// `O(log n)` augmented monoid range summary `(seq, lo, hi) -> int` (`R3-02b2`).
+    SeqRangeSummary,
+    /// Canonical ordered value sequence materialization `(coll) -> [V]` (`R3-02b2`).
+    SeqOrderedValues,
+    /// Prefix scan `(coll, flags, step_fn [, init_val]) -> [S]` (`R3-02b2`).
+    PrefixScan,
+    /// Binary three-region relational join `(left, right, flags [, hL, hB, hR])` (`R3-02b2`).
+    Join3,
+    /// Structural shared-subtree map/collection diff `(old, new, mode)` (`R3-02b2`).
+    JoinDiff,
+    /// N-way leapfrog join, interval overlap join, or range-algebra join `(flags, c0, c1, ...)` (`R3-02b2`).
+    JoinNWay,
 }
 
 impl PrimOp {
     /// Returns the input arity rule for this primitive operation.
     #[must_use]
     pub const fn arity(self) -> PrimArity {
+        if self.is_binary_exact() {
+            return PrimArity::Exact(2);
+        }
         match self {
             Self::Neg
             | Self::Abs
@@ -232,6 +259,7 @@ impl PrimOp {
             | Self::MapInverse
             | Self::MapImage
             | Self::Classes
+            | Self::SeqOrderedValues
             | Self::SetLen
             | Self::BytesLen
             | Self::RangeMakeOpen
@@ -241,60 +269,76 @@ impl PrimOp {
             | Self::AtomIs(_)
             | Self::IsAnyAtom
             | Self::RecordGet(_) => PrimArity::Exact(1),
-            Self::Add
-            | Self::Sub
-            | Self::Mul
-            | Self::Div
-            | Self::Mod
-            | Self::Pow
-            | Self::Eq
-            | Self::Ne
-            | Self::Lt
-            | Self::Le
-            | Self::Gt
-            | Self::Ge
-            | Self::And
-            | Self::Or
-            | Self::Xor
-            | Self::BitAnd
-            | Self::BitOr
-            | Self::BitXor
-            | Self::Shl
-            | Self::Shr
-            | Self::ArrayGet
-            | Self::ArrayPush
-            | Self::ArrayConcat
-            | Self::MapGet
-            | Self::MapRemove
-            | Self::MapContains
-            | Self::SetInsert
-            | Self::SetRemove
-            | Self::SetContains
-            | Self::SetUnion
-            | Self::SetInter
-            | Self::SetDiff
-            | Self::BytesGet
-            | Self::BytesConcat
-            | Self::RangeMake { .. }
-            | Self::RangeGet
-            | Self::RangeContains
-            | Self::Group
-            | Self::Discard
-            | Self::RecordWith(_) => PrimArity::Exact(2),
             Self::ArraySlice
             | Self::ArraySet
             | Self::MapSet
             | Self::BytesSlice
-            | Self::RangeSlice => PrimArity::Exact(3),
+            | Self::RangeSlice
+            | Self::SeqSlice
+            | Self::SeqRangeSummary
+            | Self::JoinDiff => PrimArity::Exact(3),
             Self::TupleMake
             | Self::ArrayMake
             | Self::RecordMake
             | Self::MapMake
             | Self::SetMake
-            | Self::BytesMake => PrimArity::AtLeast(0),
+            | Self::BytesMake
+            | Self::SeqMake => PrimArity::AtLeast(0),
             Self::AtomWrap(_) => PrimArity::AtLeast(1),
-            Self::Reindex => PrimArity::AtLeast(2),
+            Self::Reindex | Self::SeqSort => PrimArity::AtLeast(2),
+            Self::SeqSliceByKey | Self::PrefixScan | Self::Join3 | Self::JoinNWay => {
+                PrimArity::AtLeast(3)
+            }
+            _ => PrimArity::Exact(2),
         }
+    }
+
+    const fn is_binary_exact(self) -> bool {
+        matches!(
+            self,
+            Self::Add
+                | Self::Sub
+                | Self::Mul
+                | Self::Div
+                | Self::Mod
+                | Self::Pow
+                | Self::Eq
+                | Self::Ne
+                | Self::Lt
+                | Self::Le
+                | Self::Gt
+                | Self::Ge
+                | Self::And
+                | Self::Or
+                | Self::Xor
+                | Self::BitAnd
+                | Self::BitOr
+                | Self::BitXor
+                | Self::Shl
+                | Self::Shr
+                | Self::ArrayGet
+                | Self::ArrayPush
+                | Self::ArrayConcat
+                | Self::MapGet
+                | Self::MapRemove
+                | Self::MapContains
+                | Self::SetInsert
+                | Self::SetRemove
+                | Self::SetContains
+                | Self::SetUnion
+                | Self::SetInter
+                | Self::SetDiff
+                | Self::BytesGet
+                | Self::BytesConcat
+                | Self::RangeMake { .. }
+                | Self::RangeGet
+                | Self::RangeContains
+                | Self::Group
+                | Self::Discard
+                | Self::SeqConcat
+                | Self::SeqChunkBy
+                | Self::RecordWith(_)
+        )
     }
 }
 

@@ -43,7 +43,7 @@ pub(crate) fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
             Some(ObjTag::RopeLeaf | ObjTag::RopeConcat) => 5,
             Some(ObjTag::BytesBuf | ObjTag::BytesSlice) => 6,
             Some(ObjTag::Tuple) => 7,
-            Some(ObjTag::Array | ObjTag::PVecRoot) => 8,
+            Some(ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq) => 8,
             Some(ObjTag::Record) => 9,
             Some(ObjTag::PMap) => 10,
             Some(ObjTag::PSet) => 11,
@@ -111,7 +111,7 @@ impl RtHeap {
                 continue;
             }
             match hdr.tag {
-                ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet => {
+                ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => {
                     stack.push(self.words_slice_raw(ptr, 1)[0]);
                 }
                 ObjTag::Tuple | ObjTag::Array | ObjTag::PVecNode => {
@@ -129,6 +129,10 @@ impl RtHeap {
                 ObjTag::PMapNode => {
                     let b = *self.pmap_node_ref(ptr);
                     stack.extend([b.left, b.right, b.key, b.val]);
+                }
+                ObjTag::PamSeqNode => {
+                    let b = *self.pam_seq_node_ref(ptr);
+                    stack.extend([b.left, b.right, b.val]);
                 }
                 _ => {}
             }

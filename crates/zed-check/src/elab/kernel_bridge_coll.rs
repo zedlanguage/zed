@@ -216,6 +216,14 @@ fn emit_kcoll_prim(
         CollectionOp::BytesSlice => (Prim::BytesSlice, false, false),
         CollectionOp::BytesConcat => (Prim::BytesConcat, false, false),
         CollectionOp::RangeSlice => (Prim::RangeSlice, false, false),
+        CollectionOp::SeqMake => (Prim::SeqMake, false, false),
+        CollectionOp::SeqConcat => (Prim::SeqConcat, false, false),
+        CollectionOp::SeqRangeSummary => {
+            if args.len() == 2 {
+                args.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
+            }
+            (Prim::SeqRangeSummary, false, false)
+        }
     };
     // Kernel `Prim::ContainsKey` takes `(key, collection)` whereas internal order is `(collection, key)`.
     if swap_contains && args.len() == 2 {

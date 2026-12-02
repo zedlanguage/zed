@@ -4,11 +4,13 @@
 //! spilling every intermediate value to a stack slot.
 
 pub mod abi_map;
+mod atom_table;
 pub mod closure_gen;
 pub mod coll_ops;
 pub mod dwarf5;
 mod dwarf5_read;
 pub mod jit;
+pub mod join_ops;
 #[cfg(test)]
 mod lib_tests;
 pub mod lld_link;
@@ -28,6 +30,20 @@ pub mod rt_coll_map;
 pub mod rt_coll_seq;
 #[cfg(test)]
 mod rt_coll_tests;
+#[cfg(test)]
+mod rt_join_edge_tests;
+pub mod rt_join_nway;
+#[cfg(test)]
+mod rt_join_oom_tests;
+pub mod rt_join_ops;
+pub mod rt_join_scan;
+pub mod rt_join_scan_par;
+#[cfg(test)]
+mod rt_join_scan_tests;
+pub mod rt_join_seq;
+pub mod rt_join_seq_ops;
+#[cfg(test)]
+mod rt_join_tests;
 #[cfg(test)]
 mod rt_oom_tests;
 pub mod rt_owned;

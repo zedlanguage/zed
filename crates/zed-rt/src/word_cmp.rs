@@ -357,20 +357,22 @@ impl RtHeap {
 
     fn seq_len_ptr(&self, ptr: NonNull<RcHeader>) -> usize {
         let hdr = self.header_ref(ptr);
-        if hdr.tag == ObjTag::PVecRoot {
-            self.pvec_root_ref(ptr).len as usize
-        } else {
-            hdr.len as usize
+        match hdr.tag {
+            ObjTag::PVecRoot => self.pvec_root_ref(ptr).len as usize,
+            ObjTag::PamSeq => self.pam_seq_len_ptr(ptr) as usize,
+            _ => hdr.len as usize,
         }
     }
 
     fn seq_get_ptr(&self, ptr: NonNull<RcHeader>, idx: usize) -> Word {
         let hdr = self.header_ref(ptr);
-        if hdr.tag == ObjTag::PVecRoot {
-            let body = *self.pvec_root_ref(ptr);
-            self.pvec_get_from_body(body, idx as u64)
-        } else {
-            self.words_slice_raw(ptr, hdr.len as usize)[idx]
+        match hdr.tag {
+            ObjTag::PVecRoot => {
+                let body = *self.pvec_root_ref(ptr);
+                self.pvec_get_from_body(body, idx as u64)
+            }
+            ObjTag::PamSeq => self.pam_seq_get_ptr(ptr, idx as u64),
+            _ => self.words_slice_raw(ptr, hdr.len as usize)[idx],
         }
     }
 

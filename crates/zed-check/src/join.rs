@@ -3,6 +3,8 @@
 //! interval overlap join domains, [`crate::order::OrderRelation`] preservation,
 //! and structured diagnostics (`R3-02b2/join-3reg`).
 
+mod check;
+mod check_nway;
 mod diag;
 mod domain;
 mod helpers;
@@ -10,6 +12,12 @@ mod nway;
 mod order;
 mod policy;
 mod range;
+
+pub use check::{CheckedJoinPlan, RangeAlgebraOp};
+pub(crate) use check::{
+    JoinTable, expected_join_method_param_types, is_builtin_join_fn_name, try_check_join_callee,
+    try_check_join_method,
+};
 
 pub use diag::{
     E_JOIN_ASSERT_EMPTY_VIOLATED, E_JOIN_INCOMPATIBLE_KEYS, E_JOIN_INVALID_INTERVAL,
