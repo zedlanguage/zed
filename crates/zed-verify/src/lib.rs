@@ -15,6 +15,7 @@ mod cert_error;
 mod cert_validate;
 mod codec;
 mod farkas;
+mod fuse_check;
 mod law_replay;
 mod linear;
 
@@ -29,6 +30,10 @@ pub use cert_codec::{
 pub use cert_error::CertError;
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
+pub use fuse_check::{
+    FuseCheckContext, FuseCheckError, FusionAuditReport, verify_fusion_cert, verify_fusion_step,
+    verify_fusion_trace,
+};
 pub use law_replay::{
     DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,
     replay_law_step, replay_law_trace,
