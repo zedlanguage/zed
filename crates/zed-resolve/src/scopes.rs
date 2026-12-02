@@ -11,13 +11,27 @@ use crate::model::{
 };
 use crate::prelude::{OverloadInterner, PreludeConfig};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ValEntry {
     pub(crate) scope: ScopeId,
-    pub(crate) defs: Vec<DefId>,
+    pub(crate) list_id: u32,
+    pub(crate) len: u32,
     pub(crate) overloadable: bool,
     pub(crate) ambiguous: bool,
     pub(crate) cached_overload: Option<OverloadSetId>,
+}
+
+impl ValEntry {
+    pub(crate) const fn new(scope: ScopeId, list_id: u32, len: u32, overloadable: bool) -> Self {
+        Self {
+            scope,
+            list_id,
+            len,
+            overloadable,
+            ambiguous: false,
+            cached_overload: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -288,12 +302,16 @@ impl LexicalEnv {
         if let Some(top) = stack.last_mut() {
             if top.scope == scope {
                 if overloadable && top.overloadable && !top.ambiguous {
-                    top.defs.push(def_id);
+                    let (list_id, len) =
+                        self.overloads.append_or_fork(top.list_id, top.len, def_id);
+                    top.list_id = list_id;
+                    top.len = len;
                     top.cached_overload = None;
                     return Ok(());
                 }
-                let first = top
-                    .defs
+                let first = self
+                    .overloads
+                    .list_slice(top.list_id, top.len)
                     .first()
                     .and_then(|&d| self.defs.get(d))
                     .map_or(Span::synthetic(), |info| info.span);
@@ -309,28 +327,16 @@ impl LexicalEnv {
                 && !top.ambiguous
                 && !is_unit_prelude_scope(&self.scopes, top.scope)
             {
-                let mut merged = top.defs.clone();
-                merged.push(def_id);
-                stack.push(ValEntry {
-                    scope,
-                    defs: merged,
-                    overloadable: true,
-                    ambiguous: false,
-                    cached_overload: None,
-                });
+                let (list_id, len) = self.overloads.append_or_fork(top.list_id, top.len, def_id);
+                stack.push(ValEntry::new(scope, list_id, len, true));
                 self.trail.push(TrailEntry::Value(name));
                 return Ok(());
             }
         }
 
         let was_empty = stack.is_empty();
-        stack.push(ValEntry {
-            scope,
-            defs: vec![def_id],
-            overloadable,
-            ambiguous: false,
-            cached_overload: None,
-        });
+        let (list_id, len) = self.overloads.new_list(def_id);
+        stack.push(ValEntry::new(scope, list_id, len, overloadable));
         self.trail.push(TrailEntry::Value(name));
         if was_empty {
             let _ = self.visible_val_syms.insert(name);
@@ -414,24 +420,22 @@ impl LexicalEnv {
         Ok(())
     }
 
-    /// Resolves `name` in the value namespace in `O(1)` amortized time.
+    /// Resolves `name` in the value namespace in `O(1)` amortized time for
+    /// monotonic overload chains (verifying slice equality only on cross-chain
+    /// deduplication matches).
     pub fn lookup_value(&mut self, name: SymId) -> Option<Resolution> {
         let entry = self.val_stacks.get_mut(name.0)?.last_mut()?;
         if entry.ambiguous {
             return None;
         }
-        if entry.defs.len() == 1 {
-            return Some(Resolution::Single(entry.defs[0]));
+        if entry.len == 1 {
+            let first = *self.overloads.list_slice(entry.list_id, 1).first()?;
+            return Some(Resolution::Single(first));
         }
         if let Some(id) = entry.cached_overload {
             return Some(Resolution::Overload(id));
         }
-        entry.defs.sort_unstable();
-        entry.defs.dedup();
-        if entry.defs.len() == 1 {
-            return Some(Resolution::Single(entry.defs[0]));
-        }
-        let id = self.overloads.intern(name, entry.defs.clone());
+        let id = self.overloads.intern_prefix(name, entry.list_id, entry.len);
         entry.cached_overload = Some(id);
         Some(Resolution::Overload(id))
     }

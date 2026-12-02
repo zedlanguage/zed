@@ -8,6 +8,8 @@ use zed_ds::Id;
 use zed_intern::SymId;
 use zed_span::Span;
 
+pub use crate::overload::CandidateSlice;
+
 macro_rules! define_u32_id {
     ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
         $(#[$meta])*
@@ -236,8 +238,8 @@ pub struct Scope {
 pub struct OverloadSet {
     /// Shared overload name.
     pub name: SymId,
-    /// Sorted, deduplicated candidate definitions.
-    pub candidates: Vec<DefId>,
+    /// Sorted, deduplicated candidate definitions sharing chain storage.
+    pub candidates: CandidateSlice,
 }
 
 /// Resolved target recorded for an expression, type, or pattern node.

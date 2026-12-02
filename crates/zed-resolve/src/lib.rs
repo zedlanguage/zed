@@ -38,6 +38,7 @@ pub mod lookup;
 pub mod manifest;
 pub mod manifest_parse;
 pub mod model;
+mod overload;
 pub mod pins;
 pub mod prelude;
 pub mod prelude_load;
@@ -70,8 +71,8 @@ pub use manifest_parse::{
     is_valid_zed_name, parse_dotted_name, parse_grants_str, unescape_zed_string,
 };
 pub use model::{
-    BindingId, DefId, DefInfo, DefKind, Namespace, OverloadSet, OverloadSetId, Resolution,
-    ResolveError, Scope, ScopeId, ScopeKind, TypoSuggestion, UnitId, Visibility,
+    BindingId, CandidateSlice, DefId, DefInfo, DefKind, Namespace, OverloadSet, OverloadSetId,
+    Resolution, ResolveError, Scope, ScopeId, ScopeKind, TypoSuggestion, UnitId, Visibility,
 };
 pub use pins::{
     ByteEntryKind, PackageByteEntry, PinEntry, PinFile, PinIndex, PinKind, PinMismatch,

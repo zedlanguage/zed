@@ -464,14 +464,20 @@ fn delimiter_repairs_relex_cleanly_and_control_chars_are_escaped() {
         );
     }
 
-    // Over-deep nested block comments (> 64) omit oversized repairs.
-    let huge_comment = "/*".repeat(70);
-    let lexed_huge = lex_recovering(FileId(0), &huge_comment, &mut interner);
-    assert!(
-        syntax_error_to_diag(&lexed_huge.errors[0])
-            .repairs
-            .is_empty()
-    );
+    // Nested block comments at any depth emit verified self-lexing repairs.
+    for depth in [64usize, 65, 70, 1000] {
+        let src = "/*".repeat(depth);
+        let lexed = lex_recovering(FileId(0), &src, &mut interner);
+        let diag = syntax_error_to_diag(&lexed.errors[0]);
+        assert_eq!(diag.repairs.len(), 1);
+        let fixed = diag.repairs[0].apply(&src).expect("apply comment repair");
+        assert!(lex(FileId(1), &fixed, &mut interner).is_ok());
+    }
+    let zero_comment = SyntaxError::UnterminatedBlockComment {
+        unclosed_depth: 0,
+        span: zed_span::Span::synthetic(),
+    };
+    assert!(syntax_error_to_diag(&zero_comment).repairs.is_empty());
 
     // Control, invisible, and Unicode noncharacter scalars are escaped as `U+XXXX`.
     for (ch, expected_escape) in [

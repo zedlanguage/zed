@@ -76,10 +76,17 @@ impl LexicalEnv {
         let stack = self.val_stacks.get_or_insert_with(name.0, Vec::new);
         if let Some(top) = stack.last_mut() {
             if top.scope == scope {
-                if top.defs.contains(&def_id) {
+                if self
+                    .overloads
+                    .list_slice(top.list_id, top.len)
+                    .binary_search(&def_id)
+                    .is_ok()
+                {
                     return Ok(());
                 }
-                top.defs.push(def_id);
+                let (list_id, len) = self.overloads.append_or_fork(top.list_id, top.len, def_id);
+                top.list_id = list_id;
+                top.len = len;
                 top.cached_overload = None;
                 if !(overloadable && top.overloadable && !top.ambiguous) {
                     top.overloadable = false;
@@ -92,29 +99,15 @@ impl LexicalEnv {
                 && !top.ambiguous
                 && !is_unit_prelude_scope(&self.scopes, top.scope)
             {
-                let mut merged = top.defs.clone();
-                if !merged.contains(&def_id) {
-                    merged.push(def_id);
-                }
-                stack.push(ValEntry {
-                    scope,
-                    defs: merged,
-                    overloadable: true,
-                    ambiguous: false,
-                    cached_overload: None,
-                });
+                let (list_id, len) = self.overloads.append_or_fork(top.list_id, top.len, def_id);
+                stack.push(ValEntry::new(scope, list_id, len, true));
                 self.trail.push(TrailEntry::Value(name));
                 return Ok(());
             }
         }
         let was_empty = stack.is_empty();
-        stack.push(ValEntry {
-            scope,
-            defs: vec![def_id],
-            overloadable,
-            ambiguous: false,
-            cached_overload: None,
-        });
+        let (list_id, len) = self.overloads.new_list(def_id);
+        stack.push(ValEntry::new(scope, list_id, len, overloadable));
         self.trail.push(TrailEntry::Value(name));
         if was_empty {
             let _ = self.visible_val_syms.insert(name);
@@ -166,10 +159,7 @@ impl LexicalEnv {
         if let Some(entry) = self.val_stacks.get(name.0).and_then(|s| s.last())
             && entry.ambiguous
         {
-            let mut candidates = entry.defs.clone();
-            candidates.sort_unstable();
-            candidates.dedup();
-            return Err(candidates);
+            return Err(self.overloads.list_slice(entry.list_id, entry.len).to_vec());
         }
         Ok(self.lookup_value(name))
     }
@@ -199,18 +189,23 @@ impl LexicalEnv {
                 self.scopes
                     .get(e.scope)
                     .is_some_and(|s| s.kind != ScopeKind::Prelude)
-                    && e.defs.iter().any(|&d| {
-                        !matches!(
-                            self.defs.get(d).map(|info| info.kind),
-                            Some(DefKind::Prelude { .. })
-                        )
-                    })
+                    && self
+                        .overloads
+                        .list_slice(e.list_id, e.len)
+                        .iter()
+                        .rev()
+                        .any(|&d| {
+                            !matches!(
+                                self.defs.get(d).map(|info| info.kind),
+                                Some(DefKind::Prelude { .. })
+                            )
+                        })
             })
     }
 
     pub(crate) fn same_scope_value_defs(&self, name: SymId, scope: ScopeId) -> Option<&[DefId]> {
         let top = self.val_stacks.get(name.0)?.last()?;
-        (top.scope == scope).then_some(top.defs.as_slice())
+        (top.scope == scope).then(|| self.overloads.list_slice(top.list_id, top.len))
     }
 
     pub(crate) fn overloadable_value_defs(&self, name: SymId) -> Option<&[DefId]> {
@@ -219,7 +214,7 @@ impl LexicalEnv {
             .iter()
             .rev()
             .find(|e| e.overloadable && !e.ambiguous)
-            .map(|e| e.defs.as_slice())
+            .map(|e| self.overloads.list_slice(e.list_id, e.len))
     }
 
     /// Interns and caches the canonical UFCS candidate set for `method_name`
@@ -244,8 +239,8 @@ impl LexicalEnv {
     pub fn lookup_ufcs(&self, method_name: SymId) -> Vec<DefId> {
         if let Some(&cached) = self.cached_ufcs.get(method_name.0) {
             return cached
-                .and_then(|id| self.overloads.get(id))
-                .map_or_else(Vec::new, |set| set.candidates.clone());
+                .and_then(|id| self.overloads.candidates_of(id))
+                .map_or_else(Vec::new, <[DefId]>::to_vec);
         }
         self.collect_ufcs_candidates(method_name)
     }

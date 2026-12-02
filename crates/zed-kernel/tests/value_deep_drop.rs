@@ -5,10 +5,12 @@
 use std::collections::BTreeMap;
 use std::thread;
 
-use zed_intern::Interner;
-use zed_num::{Int, Rat};
+use zed_intern::{Interner, SymId};
+use zed_num::{CanonF64, Int, Rat};
 
-use zed_kernel::{BuiltinAtoms, Closure, IntRange, Term, TermArena, TermId, Value, eval};
+use zed_kernel::{
+    BuiltinAtoms, Closure, FamilyId, IntRange, KernelError, Term, TermArena, TermId, Value, eval,
+};
 
 const DEEP: usize = 100_000;
 /// Deliberately tiny stack so any recursive destruction overflows immediately.
@@ -155,4 +157,260 @@ fn consuming_accessors_return_payload_or_original_value() {
     assert_eq!(Value::Unit.into_closure(), Err(Value::Unit));
     assert_eq!(Value::Unit.into_range(), Err(Value::Unit));
     assert_eq!(Value::Bool(true).into_atom(), Err(Value::Bool(true)));
+}
+
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "mirror type solely compares std derived Debug output"
+)]
+struct MirrorClosure {
+    params: Vec<SymId>,
+    body: TermId,
+    captures: BTreeMap<SymId, MirrorValue>,
+}
+
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "mirror type solely compares std derived Debug output"
+)]
+enum MirrorValue {
+    Unit,
+    Bool(bool),
+    Int(Int),
+    Rat(Rat),
+    F64(CanonF64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Atom {
+        name: SymId,
+        payload: Vec<MirrorValue>,
+    },
+    Tuple(Vec<MirrorValue>),
+    Record(BTreeMap<SymId, MirrorValue>),
+    KeyPath(Vec<MirrorValue>),
+    Range(IntRange),
+    Family(BTreeMap<MirrorValue, MirrorValue>),
+    Closure(MirrorClosure),
+    Lazy(FamilyId),
+    UnboundKey,
+}
+
+impl PartialEq for MirrorValue {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{self:?}") == format!("{other:?}")
+    }
+}
+impl Eq for MirrorValue {}
+impl PartialOrd for MirrorValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MirrorValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        format!("{self:?}").cmp(&format!("{other:?}"))
+    }
+}
+
+fn to_mirror(v: &Value) -> MirrorValue {
+    match v {
+        Value::Unit => MirrorValue::Unit,
+        Value::Bool(b) => MirrorValue::Bool(*b),
+        Value::Int(n) => MirrorValue::Int(n.clone()),
+        Value::Rat(r) => MirrorValue::Rat(r.clone()),
+        Value::F64(x) => MirrorValue::F64(*x),
+        Value::Str(s) => MirrorValue::Str(s.clone()),
+        Value::Bytes(b) => MirrorValue::Bytes(b.clone()),
+        Value::Atom { name, payload } => MirrorValue::Atom {
+            name: *name,
+            payload: payload.iter().map(to_mirror).collect(),
+        },
+        Value::Tuple(xs) => MirrorValue::Tuple(xs.iter().map(to_mirror).collect()),
+        Value::Record(m) => {
+            MirrorValue::Record(m.iter().map(|(&k, v)| (k, to_mirror(v))).collect())
+        }
+        Value::KeyPath(xs) => MirrorValue::KeyPath(xs.iter().map(to_mirror).collect()),
+        Value::Range(r) => MirrorValue::Range(r.clone()),
+        Value::Family(m) => MirrorValue::Family(
+            m.iter()
+                .map(|(k, v)| (to_mirror(k), to_mirror(v)))
+                .collect(),
+        ),
+        Value::Closure(cl) => MirrorValue::Closure(MirrorClosure {
+            params: cl.params.clone(),
+            body: cl.body,
+            captures: cl
+                .captures
+                .iter()
+                .map(|(&k, v)| (k, to_mirror(v)))
+                .collect(),
+        }),
+        Value::Lazy(id) => MirrorValue::Lazy(*id),
+        Value::UnboundKey => MirrorValue::UnboundKey,
+    }
+}
+
+#[test]
+fn iterative_debug_matches_derived_debug_in_compact_and_alternate_modes() {
+    let s0 = SymId(0);
+    let s1 = SymId(1);
+    let cl_empty = Closure {
+        params: Vec::new(),
+        body: TermId(2),
+        captures: BTreeMap::new(),
+    };
+    let cl_full = Closure {
+        params: vec![s0, s1],
+        body: TermId(9),
+        captures: BTreeMap::from([
+            (s0, Value::Int(Int::from(42))),
+            (s1, Value::Tuple(vec![Value::Unit, Value::Bool(true)])),
+        ]),
+    };
+    let samples = vec![
+        Value::Unit,
+        Value::UnboundKey,
+        Value::Bool(true),
+        Value::Int(Int::from(-123)),
+        Value::Rat(Rat::from_f64(0.75).expect("rat")),
+        Value::F64(CanonF64::new(1.5)),
+        Value::Str("a\nb\"c".to_owned()),
+        Value::Bytes(vec![0, 255]),
+        Value::Range(IntRange::closed(Int::from(1), Int::from(5))),
+        Value::Range(IntRange::open(Int::from(0))),
+        Value::Lazy(FamilyId(7)),
+        Value::Atom {
+            name: s0,
+            payload: Vec::new(),
+        },
+        Value::Atom {
+            name: s1,
+            payload: vec![Value::Int(Int::from(1)), Value::Bool(false)],
+        },
+        Value::Tuple(Vec::new()),
+        Value::Tuple(vec![
+            Value::Unit,
+            Value::Tuple(vec![Value::Int(Int::from(2))]),
+        ]),
+        Value::KeyPath(Vec::new()),
+        Value::KeyPath(vec![Value::Int(Int::from(0)), Value::Str("k".to_owned())]),
+        Value::Record(BTreeMap::new()),
+        Value::Record(BTreeMap::from([
+            (s0, Value::Bool(true)),
+            (
+                s1,
+                Value::Range(IntRange::half_open(Int::from(0), Int::from(3))),
+            ),
+        ])),
+        Value::Family(BTreeMap::new()),
+        Value::Family(BTreeMap::from([
+            (Value::Int(Int::from(1)), Value::Str("one".to_owned())),
+            (
+                Value::Int(Int::from(2)),
+                Value::Tuple(vec![Value::Unit, Value::UnboundKey]),
+            ),
+        ])),
+        Value::Closure(cl_empty.clone()),
+        Value::Closure(cl_full.clone()),
+    ];
+
+    for val in &samples {
+        let mirror = to_mirror(val);
+        let expected_compact = format!("{mirror:?}")
+            .replace("MirrorClosure", "Closure")
+            .replace("MirrorValue", "Value");
+        let expected_alt = format!("{mirror:#?}")
+            .replace("MirrorClosure", "Closure")
+            .replace("MirrorValue", "Value");
+        assert_eq!(format!("{val:?}"), expected_compact);
+        assert_eq!(format!("{val:#?}"), expected_alt);
+    }
+
+    // Standalone Closure Debug matches derived format in both compact and alternate modes.
+    for cl in [&cl_empty, &cl_full] {
+        let mc = MirrorClosure {
+            params: cl.params.clone(),
+            body: cl.body,
+            captures: cl
+                .captures
+                .iter()
+                .map(|(&k, v)| (k, to_mirror(v)))
+                .collect(),
+        };
+        assert_eq!(
+            format!("{cl:?}"),
+            format!("{mc:?}").replace("MirrorClosure", "Closure")
+        );
+        assert_eq!(
+            format!("{cl:#?}"),
+            format!("{mc:#?}").replace("MirrorClosure", "Closure")
+        );
+    }
+
+    // Deep alternate indentation exceeding 16 levels (64+ spaces) exercises multi-chunk indent.
+    let nested = build_deep(|_| 0, 20);
+    let mirror_nested = to_mirror(&nested);
+    assert_eq!(format!("{nested:#?}"), format!("{mirror_nested:#?}"));
+
+    // Formatting errors from failing sinks propagate cleanly without panicking.
+    struct FailAfter(usize);
+    impl std::fmt::Write for FailAfter {
+        fn write_str(&mut self, _s: &str) -> std::fmt::Result {
+            if self.0 == 0 {
+                return Err(std::fmt::Error);
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+    let composite = Value::Tuple(vec![
+        Value::Atom {
+            name: s0,
+            payload: vec![Value::Range(IntRange::closed(Int::from(1), Int::from(2)))],
+        },
+        Value::Record(BTreeMap::from([
+            (s0, Value::Unit),
+            (s1, Value::Bool(false)),
+        ])),
+        Value::Family(BTreeMap::from([
+            (Value::Int(Int::from(1)), Value::Unit),
+            (Value::Int(Int::from(2)), Value::Closure(cl_full)),
+        ])),
+    ]);
+    for limit in 0..160 {
+        let _ = std::fmt::write(&mut FailAfter(limit), format_args!("{composite:?}"));
+        let _ = std::fmt::write(&mut FailAfter(limit), format_args!("{composite:#?}"));
+    }
+}
+
+#[test]
+fn deep_values_and_kernel_errors_format_on_a_tiny_stack() {
+    for kind in 0..7 {
+        let v = build_deep(move |_| kind, DEEP);
+        assert!(on_small_stack(move || {
+            let err = KernelError::KeyCollision { key: v };
+            let rendered = err.to_string();
+            assert!(rendered.starts_with("key collision at "));
+            assert!(rendered.contains("\"leaf\""));
+        }));
+    }
+
+    // Deep standalone Closure and multi-value KernelError variants also stay stack-safe.
+    let deep_tuple = build_deep(|_| 0, DEEP);
+    let deep_closure = Closure {
+        params: vec![SymId(0)],
+        body: TermId(0),
+        captures: BTreeMap::from([(SymId(1), build_deep(|_| 6, DEEP))]),
+    };
+    assert!(on_small_stack(move || {
+        let cl_text = format!("{deep_closure:?}");
+        assert!(cl_text.starts_with("Closure { params: [SymId(0)]"));
+        let distinct = KernelError::DistinctKeysCollision {
+            port: SymId(3),
+            key: deep_tuple,
+        };
+        assert!(distinct.to_string().contains("duplicate key Tuple("));
+    }));
 }

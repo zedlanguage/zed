@@ -11,9 +11,7 @@ use zed_syntax::ast::{
 };
 
 use crate::imports::{bind_single_import, import_decl_to_spec};
-use crate::model::{
-    DefId, DefKind, Namespace, OverloadSetId, Resolution, ResolveError, ScopeKind, UnitId,
-};
+use crate::model::{DefId, DefKind, Namespace, Resolution, ResolveError, ScopeKind, UnitId};
 use crate::scopes::LexicalEnv;
 use crate::units::UnitGraph;
 use crate::walk_expr::{push_annot_args, push_bind_decl};
@@ -45,7 +43,8 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) prelude_struct_defs: zed_hash::FastHashSet<DefId>,
     pub(crate) base_def_idx: usize,
     pub(crate) read_defs: Vec<bool>,
-    pub(crate) marked_overload_sets: zed_hash::FastHashSet<OverloadSetId>,
+    pub(crate) marked_prefix: zed_hash::FastHashMap<u32, u32>,
+    pub(crate) pending_active: zed_hash::FastHashMap<u32, Vec<(u32, DefId)>>,
     pub(crate) must_read_defs: Vec<DefId>,
     pub(crate) scope_must_read_marks: Vec<usize>,
     pub(crate) active_decl_defs: Vec<DefId>,

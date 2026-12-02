@@ -1,11 +1,11 @@
 //! Prelude configuration, canonical [`OverloadInterner`], and backwards-compatible
 //! [`ScopeStack`].
 
-use zed_ds::Arena;
 use zed_hash::FastHashMap;
 use zed_intern::{StringInterner, SymId};
 
-use crate::model::{BindingId, DefId, OverloadSet, OverloadSetId, ResolveError};
+use crate::model::{BindingId, ResolveError};
+pub use crate::overload::{CandidateSlice, OverloadInterner};
 
 /// Backwards-compatible lexical scope stack keyed by [`SymId`].
 #[derive(Clone, Debug, Default)]
@@ -59,54 +59,6 @@ impl ScopeStack {
             }
         }
         None
-    }
-}
-
-/// Canonical deduplicating arena of [`OverloadSet`] values.
-///
-/// Keys strictly on `(name, complete_sorted_candidates)` so distinct overload
-/// sets sharing a first arm and arity can never collide.
-#[derive(Clone, Debug, Default)]
-pub struct OverloadInterner {
-    sets: Arena<OverloadSetId, OverloadSet>,
-    /// Lookup-only deduplication index; never iterated in order-sensitive code.
-    dedup: FastHashMap<(SymId, Vec<DefId>), OverloadSetId>,
-}
-
-impl OverloadInterner {
-    /// Creates an empty overload interner.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Interns `(name, candidates)` after canonically sorting and deduplicating `candidates`.
-    pub fn intern(&mut self, name: SymId, mut candidates: Vec<DefId>) -> OverloadSetId {
-        candidates.sort_unstable();
-        candidates.dedup();
-        let key = (name, candidates);
-        if let Some(&existing) = self.dedup.get(&key) {
-            return existing;
-        }
-        let set = OverloadSet {
-            name: key.0,
-            candidates: key.1.clone(),
-        };
-        let id = self.sets.push(set);
-        self.dedup.insert(key, id);
-        id
-    }
-
-    /// Borrows an [`OverloadSet`] by handle.
-    #[must_use]
-    pub fn get(&self, id: OverloadSetId) -> Option<&OverloadSet> {
-        self.sets.get(id)
-    }
-
-    /// Consumes the interner and returns the underlying flat arena.
-    #[must_use]
-    pub fn into_arena(self) -> Arena<OverloadSetId, OverloadSet> {
-        self.sets
     }
 }
 

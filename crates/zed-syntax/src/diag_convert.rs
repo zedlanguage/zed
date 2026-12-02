@@ -5,9 +5,6 @@ use zed_span::Span;
 use crate::diag::{SyntaxDiag, SyntaxLabel, SyntaxRepair, SyntaxRepairSafety, SyntaxSeverity};
 use crate::error::{SyntaxError, format_diag_char};
 
-/// Maximum nested block-comment closing delimiter count synthesized as a repair.
-const MAX_COMMENT_REPAIR_DEPTH: u32 = 64;
-
 fn primary_err(
     code: &'static str,
     err: &SyntaxError,
@@ -316,7 +313,7 @@ fn unterminated_comment_diag(err: &SyntaxError, unclosed_depth: u32, span: Span)
             Span::new(span.file, span.end, span.end),
             " */",
         )]
-    } else if unclosed_depth > 1 && unclosed_depth <= MAX_COMMENT_REPAIR_DEPTH {
+    } else if unclosed_depth > 1 {
         let closing = " */".repeat(unclosed_depth as usize);
         vec![SyntaxRepair::single(
             format!("close {unclosed_depth} nested block comments with `*/`"),

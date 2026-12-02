@@ -54,6 +54,7 @@ mod term_hash;
 mod term_hash_nodes;
 mod term_prim;
 pub mod value;
+mod value_debug;
 mod value_into;
 mod value_ord;
 mod value_ord_traits;

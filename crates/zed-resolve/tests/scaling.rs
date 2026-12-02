@@ -67,28 +67,36 @@ fn parse_with_prelude(src: &str) -> (StringInterner, zed_syntax::ParseOutput, Pr
     (interner, parsed, prelude)
 }
 
-fn bench_large_single_unit_resolution() -> Result<(), BenchError> {
+fn run_resolve_unit_bench(
+    name: &'static str,
+    base_n: usize,
+    make_src: impl Fn(usize) -> String,
+) -> Result<(), BenchError> {
     let report = check_scaling(
-        "zed_resolve_large_single_unit",
-        128,
+        name,
+        base_n,
         3,
-        |n| {
-            let mut src = String::with_capacity(n * 80);
-            for i in 0..n {
-                let prev = i.saturating_sub(1);
-                let _ = writeln!(src, "struct S{i:04} {{ v: int }}");
-                let _ = writeln!(src, "f{i:04}(x: int) -> int = x + 1;");
-                let _ = writeln!(src, "g{i:04}(a: S{i:04}) -> int = f{prev:04}(a.v);");
-            }
-            parse_with_prelude(&src)
-        },
+        |n| parse_with_prelude(&make_src(n)),
         |(interner, parsed, prelude)| {
             let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
-            assert!(!resolved.has_errors());
+            assert!(!resolved.has_errors(), "{:?}", resolved.errors);
             black_box(resolved);
         },
     )?;
     assert_scaling(&report)
+}
+
+fn bench_large_single_unit_resolution() -> Result<(), BenchError> {
+    run_resolve_unit_bench("zed_resolve_large_single_unit", 128, |n| {
+        let mut src = String::with_capacity(n * 80);
+        for i in 0..n {
+            let prev = i.saturating_sub(1);
+            let _ = writeln!(src, "struct S{i:04} {{ v: int }}");
+            let _ = writeln!(src, "f{i:04}(x: int) -> int = x + 1;");
+            let _ = writeln!(src, "g{i:04}(a: S{i:04}) -> int = f{prev:04}(a.v);");
+        }
+        src
+    })
 }
 
 fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
@@ -106,8 +114,10 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
 
             let mut arena = AstArena::new();
             let mk_sum = |arena: &mut AstArena| {
-                let lhs = arena.alloc_expr(Expr::Name(outer_x), span);
-                let rhs = arena.alloc_expr(Expr::Name(shadow), span);
+                let (lhs, rhs) = (
+                    arena.alloc_expr(Expr::Name(outer_x), span),
+                    arena.alloc_expr(Expr::Name(shadow), span),
+                );
                 arena.alloc_expr(
                     Expr::Binary {
                         op: BinOp::Add,
@@ -166,31 +176,20 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
 }
 
 fn bench_overload_and_ufcs_resolution() -> Result<(), BenchError> {
-    let report = check_scaling(
-        "zed_resolve_overload_and_ufcs",
-        128,
-        3,
-        |n| {
-            let mut src = String::with_capacity(n * 140);
-            src.push_str("struct Item { v: int }\n");
-            for i in 0..n {
-                let _ = writeln!(src, "op{i:04}(a: int) -> int = a + 1;");
-                let _ = writeln!(src, "op{i:04}(a: f64) -> f64 = a;");
-                let _ = writeln!(src, "Item.op{i:04}() -> int = this.v;");
-                let _ = writeln!(
-                    src,
-                    "call{i:04}(it: Item, x: int) -> int = op{i:04}(x) + it.op{i:04}();"
-                );
-            }
-            parse_with_prelude(&src)
-        },
-        |(interner, parsed, prelude)| {
-            let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
-            assert!(!resolved.has_errors());
-            black_box(resolved);
-        },
-    )?;
-    assert_scaling(&report)
+    run_resolve_unit_bench("zed_resolve_overload_and_ufcs", 128, |n| {
+        let mut src = String::with_capacity(n * 140);
+        src.push_str("struct Item { v: int }\n");
+        for i in 0..n {
+            let _ = writeln!(src, "op{i:04}(a: int) -> int = a + 1;");
+            let _ = writeln!(src, "op{i:04}(a: f64) -> f64 = a;");
+            let _ = writeln!(src, "Item.op{i:04}() -> int = this.v;");
+            let _ = writeln!(
+                src,
+                "call{i:04}(it: Item, x: int) -> int = op{i:04}(x) + it.op{i:04}();"
+            );
+        }
+        src
+    })
 }
 
 fn bench_multi_unit_import_graph_topo_and_cycle() -> Result<(), BenchError> {
@@ -449,32 +448,36 @@ fn bench_r2_package_byte_tree_hash() -> Result<(), BenchError> {
 }
 
 fn bench_shared_name_ufcs_resolution() -> Result<(), BenchError> {
-    let report = check_scaling(
-        "zed_resolve_shared_name_ufcs_end_to_end",
-        64,
-        3,
-        |n| {
-            let mut src = String::with_capacity(n * 110);
-            for i in 0..n {
-                let _ = writeln!(src, "struct T{i:04} {{ v: int }}");
-                let _ = writeln!(src, "T{i:04}.show() -> int = this.v;");
-            }
-            src.push_str("run(a: T0000) -> int {\n  v0000 = a.show();\n");
-            for i in 1..n {
-                let prev = i - 1;
-                let _ = writeln!(src, "  v{i:04} = v{prev:04} + a.show();");
-            }
-            let last = n - 1;
-            let _ = writeln!(src, "  v{last:04}\n}}");
-            parse_with_prelude(&src)
-        },
-        |(interner, parsed, prelude)| {
-            let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
-            assert!(!resolved.has_errors());
-            black_box(resolved);
-        },
-    )?;
-    assert_scaling(&report)
+    run_resolve_unit_bench("zed_resolve_shared_name_ufcs_end_to_end", 64, |n| {
+        let mut src = String::with_capacity(n * 110);
+        for i in 0..n {
+            let _ = writeln!(src, "struct T{i:04} {{ v: int }}");
+            let _ = writeln!(src, "T{i:04}.show() -> int = this.v;");
+        }
+        src.push_str("run(a: T0000) -> int {\n  v0000 = a.show();\n");
+        for i in 1..n {
+            let prev = i - 1;
+            let _ = writeln!(src, "  v{i:04} = v{prev:04} + a.show();");
+        }
+        let last = n - 1;
+        let _ = writeln!(src, "  v{last:04}\n}}");
+        src
+    })
+}
+
+fn bench_interleaved_local_overloads() -> Result<(), BenchError> {
+    run_resolve_unit_bench("zed_resolve_interleaved_local_overloads", 1000, |k| {
+        let mut src = String::with_capacity(k * 64);
+        for i in 0..k {
+            let _ = writeln!(src, "struct S{i} {{ x: int }}");
+        }
+        src.push_str("main(s: S0) -> int {\n");
+        for i in 0..k {
+            let _ = writeln!(src, "  local f(a: S{i}) -> int = f(a);");
+        }
+        src.push_str("  f(s)\n}\n");
+        src
+    })
 }
 
 #[test]
@@ -489,5 +492,6 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_r2_export_address_hash()?;
     bench_r2_package_byte_tree_hash()?;
     bench_shared_name_ufcs_resolution()?;
+    bench_interleaved_local_overloads()?;
     Ok(())
 }

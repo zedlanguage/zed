@@ -55,15 +55,15 @@ fn covers_unit_link_fallback_helpers() {
     let mut ws = zed_resolve::resolve_workspace(&mut g, &[], &interner, &p);
     let empty_set = ws.overloads.push(zed_resolve::OverloadSet {
         name: zed_intern::SymId(0),
-        candidates: Vec::new(),
+        candidates: Vec::new().into(),
     });
     let single_set = ws.overloads.push(zed_resolve::OverloadSet {
         name: zed_intern::SymId(0),
-        candidates: vec![DefId(0)],
+        candidates: vec![DefId(0)].into(),
     });
     let pair_set = ws.overloads.push(zed_resolve::OverloadSet {
         name: zed_intern::SymId(0),
-        candidates: vec![DefId(0), DefId(1)],
+        candidates: vec![DefId(0), DefId(1)].into(),
     });
     assert!(resolve_mangled_target(&Resolution::Error, &ws, &empty_map).is_none());
     assert!(resolve_mangled_target(&Resolution::UnitQual(UnitId(0)), &ws, &empty_map).is_none());

@@ -63,7 +63,8 @@ impl<'a> WalkCtx<'a> {
             prelude_struct_defs: zed_hash::FastHashSet::default(),
             base_def_idx,
             read_defs: Vec::new(),
-            marked_overload_sets: zed_hash::FastHashSet::default(),
+            marked_prefix: zed_hash::FastHashMap::default(),
+            pending_active: zed_hash::FastHashMap::default(),
             must_read_defs: Vec::new(),
             scope_must_read_marks: Vec::new(),
             active_decl_defs: Vec::new(),
@@ -98,17 +99,17 @@ impl WalkCtx<'_> {
     }
 
     /// Marks every candidate definition in `set_id` as read in `O(1)` amortized
-    /// time across repeated calls targeting the same immutable overload set.
+    /// time along growing append-only overload chains while preserving Invariant 18
+    /// self-recursion tracking for active declaration bodies.
     pub(crate) fn mark_overload_set_read(&mut self, set_id: OverloadSetId) {
-        if self.marked_overload_sets.contains(&set_id) {
+        let Some((list_id, cands)) = self.env.overloads.entry_list_and_slice(set_id) else {
             return;
-        }
-        let mut skipped_active = false;
-        if let Some(set) = self.env.overloads.get(set_id) {
-            for &def_id in &set.candidates {
-                if self.active_decl_defs.contains(&def_id) {
-                    skipped_active = true;
-                    continue;
+        };
+        let len = cands.len();
+        if let Some(pending) = self.pending_active.get_mut(&list_id) {
+            pending.retain(|&(idx, def_id)| {
+                if (idx as usize) >= len || self.active_decl_defs.contains(&def_id) {
+                    return true;
                 }
                 mark_read_bit(
                     &mut self.read_defs,
@@ -116,11 +117,35 @@ impl WalkCtx<'_> {
                     &self.active_decl_defs,
                     def_id,
                 );
+                false
+            });
+            if pending.is_empty() {
+                let _ = self.pending_active.remove(&list_id);
             }
         }
-        if !skipped_active {
-            self.marked_overload_sets.insert(set_id);
+        let prev = self.marked_prefix.get(&list_id).copied().unwrap_or(0) as usize;
+        if prev >= len {
+            return;
         }
+        for (offset, &def_id) in cands[prev..].iter().enumerate() {
+            if self.active_decl_defs.contains(&def_id) {
+                let idx = u32::try_from(prev + offset).unwrap_or(u32::MAX);
+                self.pending_active
+                    .entry(list_id)
+                    .or_default()
+                    .push((idx, def_id));
+                continue;
+            }
+            mark_read_bit(
+                &mut self.read_defs,
+                self.base_def_idx,
+                &self.active_decl_defs,
+                def_id,
+            );
+        }
+        let _ = self
+            .marked_prefix
+            .insert(list_id, u32::try_from(len).unwrap_or(u32::MAX));
     }
 
     /// Marks every definition referenced by `res` as read.

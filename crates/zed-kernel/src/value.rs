@@ -156,7 +156,7 @@ impl IntRange {
 }
 
 /// First-class lexical closure capturing only true free variables of `body`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Closure {
     /// Formal parameter symbols.
     pub params: Vec<SymId>,
@@ -170,7 +170,6 @@ pub struct Closure {
 ///
 /// Maps (`Family`) and `Record`s use `BTreeMap` so value ordering and equality
 /// are 100% deterministic across runs and platforms.
-#[derive(Debug)]
 pub enum Value {
     /// Unit value `()`.
     Unit,
