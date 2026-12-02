@@ -1178,8 +1178,11 @@ dependencies = [
  "num-bigint",
  "thiserror",
  "zed-benchkit",
+ "zed-ds",
  "zed-hash",
+ "zed-intern",
  "zed-num",
+ "zed-span",
  "zed-zir",
 ]
 
