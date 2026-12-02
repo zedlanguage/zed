@@ -110,10 +110,14 @@ After `rc = submitRead(ring:, fd:, offset: 0, page:)`, the binding `page` ends i
 
 ## 4. Resource Tokens and Library-State Tokens
 
-### 4.1 Pure Zed Tokens with Custom Releases
+### 4.1 Pure Zed Tokens with Custom Releases and Linear `mustConsume` Protocols
 
 Any Zed value—not only foreign pointers—may attach `with release(fn)` to model paired state transitions (e.g., `enterRaw` returning a terminal token whose Zed release calls `tcsetattr` to restore cooked terminal mode, or `openLog` flushing and closing a structured log).
 
+- **Linear must-consume resource facet (`with mustConsume(by: [...], else: "...")`):** When a pure-Zed or `@foreign` resource token (`StoreTxn`, `BufferedWriter`, `GpuFence`, `Lease`, or a C handle with a fallible close such as `fclose -> #ok | #ioError`) MUST NOT be silently dropped and instead requires an explicit consuming transition from a finite set of finalizers (`commit`/`rollback`, `flush`/`abort`, `wait`), the type attaches the `#semantic` facet `with mustConsume(by: [commit, rollback], else: "call commit(tx) or rollback(tx)")`:
+  - Checked statically in `O(V + E)` via `zed-zir::validate_ports` and `zed-zir::rc_verify`: every value carrying `mustConsume` MUST be consumed along every normal and `ElseHandle` exit path exactly once (never silently dropped or aliased to two consumers), requiring zero surface move sigils or mutable borrow annotations.
+  - Unconsumed paths reject at compile time (`E_UNCONSUMED_RESOURCE`), printing the author's `else:` remediation text together with closed `RepairOption`s calling each listed consumer.
+  - **Abnormal stop-release pairing (`with onAbort(fn)`):** Because Step-2 process-stop unwinding (§5.2) runs outside normal control flow, a `mustConsume` type MAY additionally pair `with onAbort(rollback)` strictly for abnormal signal/fault teardown (never invoked on normal drop).
 - **`with notPassed(duringStop: #release)`:** Annotates a token parameter that is only used for logical ordering (not physically dereferenced by an in-progress C call), allowing the stop-release protocol to release that token immediately even while another thread remains blocked inside the foreign call.
 - **Reset ordering:** A reset operation on a resource or token is strictly modeled as a release ordered before re-initialization along the linear state edge—never leaving stale references alive across a reset.
 
@@ -251,6 +255,14 @@ Every generated `<prefix>.h` guarantees ABI soundness at compile time and load t
 | Compile-time layout `_Static_assert`s | **Automatic on every type/field** | Manual | No | C++ header coupling | No |
 | Entry UB validation (`invalidArgument`) | **Automatic** (UTF-8, NULL, tags, order) | Manual `unsafe` checks | Partial | Partial | Runtime exceptions |
 | Caller FP mode save/restore | **Automatic** (`MXCSR`/`FPCR`/`fcsr`) | No | No | No | Platform-dependent |
+
+### 9.5 Zero-Copy Read-Only `DLPack` v1.0 Tensor Exchange
+
+**Normative:** Contiguous immutable numeric tensors (`[T; d1, ..., dk]` with affine layout) MAY export or import across scientific and ML runtimes (NumPy, PyTorch, JAX, CuPy) without embedding a foreign scripting runtime via `@export("dlpack")` and `@foreign("dlpack")`:
+
+1. **Read-only versioned capsules (`DLManagedTensorVersioned`):** Exported Zed tensors MUST emit a `DLPack` v1.0 `DLManagedTensorVersioned` descriptor with `DLPACK_FLAG_BITMASK_READ_ONLY` set, strictly preserving Zed's immutability invariant against foreign mutation.
+2. **Deterministic `held(by:)` refcount pinning and deleter:** Exporting pins the underlying `RtHeap` (or GPU device) tensor via Zed's `held(by:)` refcount pin (§3) and attaches a deterministic `DLManagedTensorVersioned.deleter` callback that decrements the refcount when the foreign consumer releases the capsule — guaranteeing zero leaks (`live_objects() == 0` under test harnesses) and zero copies.
+3. **Safe import policy:** Importing a foreign `DLPack` capsule copies once into an immutable Zed tensor buffer unless the incoming `DLManagedTensorVersioned` capsule already sets `DLPACK_FLAG_BITMASK_READ_ONLY` and transfers exclusive immutable lifetime ownership to Zed's deleter handle.
 
 ---
 

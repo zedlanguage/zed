@@ -41,10 +41,12 @@ provenance**, never a mandatory physical memory layout:
 2. **Bijective dimension remapping over arbitrary storage order:** A logical
    keypath view — for example, row-major `(r, c)` — may be backed by a
    different physical storage layout such as column-major `(c, r)`, blocked/tiled
-   coordinates `(r div B, c div B, r mod B, c mod B)`, or Struct-of-Arrays
+   coordinates `(r div B, c div B, r mod B, c mod B)`, hierarchical `#hint layout(...)`
+   tiles ([Numerics and Approximation §8.4](../04-type-system-and-verification/05-numerics-and-approx.md#84-tensors-shapes-level-units-and-layout)),
+   bank-conflict-free XOR bit-swizzles (Catalog Entry 10 below), or Struct-of-Arrays
    (`SoA`). Prior to lowering, the compiler may freely apply any
    witness-certified **bijective** dimension remapping (such as Catalog
-   Entries 2, 7, or 8 below) and its inverse at consumer boundaries without loss
+   Entries 2, 7, 8, or 10 below) and its inverse at consumer boundaries without loss
    of generality and without collapsing distinct keys. Protected by the Remap
    Conservation Law, physical layout changes never alter observable logical
    keypaths, indexing semantics, provenance, or sort tie-breaking
@@ -123,6 +125,23 @@ spec-versioned catalog of syntactic and algebraic witnesses (in addition to
    a field carrying a proven `unique` constraint (or `#transactional` store
    unique constraint carrying `| #collision`; see
    [Section 6.8](./06-ports-capabilities-and-units.md#68-stored-collections-and-schema-agreement)).
+10. **GF(2)-linear bit-swizzle and two-level affine+XOR bijections:** Bit-level
+    linear permutations `y -> x0 ^ Lambda(y)` over $\mathbb{F}_2^W$ (`1 <= W <= 64`,
+    including bank-conflict-free shared-memory swizzles `swizzle(bits, base, shift)`)
+    and two-level compositions `Outer(o) + (x0 ^ Lambda(y))` pairing an integer-affine
+    outer tiling with an $\mathbb{F}_2$-linear inner bit layout:
+    - **Polynomial exact solver (`O(W^2)`, stack-only):** `zed-domains` decides
+      injectivity/bijectivity via exact $\mathbb{F}_2$ Gaussian elimination over
+      `[u64; 64]` with zero heap allocation, emitting exact inverse bit-basis masks
+      when full rank, a concrete 2-point `CollisionCounterexample` `(0, v)` with
+      verified `f(0) == f(v)` when rank-deficient, and a deterministic
+      `InjectivityRefusal` whenever `width_bits == 0 || width_bits > 64`.
+    - **Normative `is_affine: bool` guard invariant:** Every `InjectivityWitness`
+      and `ZirInjectivityCert` exposes `is_affine: bool` (`true` for integer-affine
+      Entries 1–2 and 7–8; `false` for Entry 10 whenever XOR basis masks are
+      non-diagonal). Downstream fusion, vectorization, and tiling passes
+      ([Optimization and Certificates §4.3](../05-compilation-and-runtime/03-optimization-and-certs.md#43-layout-abstract-deforestation-and-bijective-dimension-remapping))
+      MUST reject linear stride-stepping assumptions whenever `is_affine == false`.
 
 ---
 

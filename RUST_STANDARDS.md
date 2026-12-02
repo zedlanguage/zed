@@ -92,6 +92,18 @@ recursive boundaries.
   preferred** and **`< 10.5x` hard limit** in both CPU work (retired
   instructions / wall time) and allocated bytes. Never add quadratic escape
   hatches or widen thresholds to pass tests.
+  - **Optimization barriers (`black_box` / `keep`):** Inside every
+    `zed-benchkit` measured closure, feed inputs and sink outputs through
+    `zed_benchkit::black_box` (and `zed_benchkit::keep(&buf)` for borrowed
+    buffers) so release optimization under `--profile bench-test` never
+    constant-folds or dead-code-eliminates the measured workload.
+  - **Optional throughput reporting (`ThroughputUnit` / `ThroughputReport`):**
+    Alongside the mandatory `1x -> 8x` hardware-PMU `ScalingReport` checks,
+    numeric, collection, and codegen benchmarks may compute a zero-allocation
+    `ThroughputReport` from an existing `ScalingReport` using
+    `ThroughputUnit::{Elements, Bytes, Flops}` (reporting `instr/unit`,
+    `bytes/unit`, and throughput scaling without altering `ScalingReport`
+    thresholds or accepting zero unit counts).
 - **Tractable fragments & deterministic refusal for superlinear/NP-complete
   problems:** When a problem is NP-complete or provably worse than `O(n log n)`
   with no general `O(n log n)` algorithm:
@@ -212,5 +224,6 @@ which runs:
 5. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 
 Performance-sensitive passes must additionally pass `zed-benchkit` `n` vs `8n`
-scaling checks (`< 10.5x` hard ceiling, `<= 9.0x` preferred) under
-`cargo run -p xtask -- bench`.
+scaling checks (`< 10.5x` hard ceiling, `<= 9.0x` preferred, using
+`zed_benchkit::black_box`/`keep` barriers and optional `ThroughputReport`
+metadata) under `cargo run -p xtask -- bench`.

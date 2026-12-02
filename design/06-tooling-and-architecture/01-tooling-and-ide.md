@@ -15,10 +15,12 @@ The `zedc` driver SHALL expose a deterministic, scriptable command surface whose
 | Subcommand | Purpose |
 | --- | --- |
 | `zedc fmt` | Format source files to their unique canonical layout ([Canonical Formatting](../02-lexical-and-syntax/03-canonical-formatting.md)); `--check` exits non-zero on any byte difference. |
-| `zedc check` | Run parsing, resolution, type checking, domain verification, and interleaved check/partial-evaluation without emitting machine code; accepts `--replay-only` and `--fix-plan [--json]` (non-mutating plan emitting verified repairs tagged with `RepairSafety`). |
-| `zedc run` | Compile and execute a unit or entry point via the native JIT backend; `--interp` executes through the definitional kernel interpreter as a semantic oracle. |
-| `zedc build` | Emit native executables, static/shared C libraries (`--c-library`), WebAssembly modules, or GPU kernels; accepts `--debug`, `--strict`, `--total`, `--replay-only`, `--strip`, and `--explain-plan`. |
-| `zedc test` | Execute inline `test { ... }` tables, `test reject <DiagRuleId>` negative controls, `@exhaustive` checks, and documentation code fences; accepts `--replay-only` and `--mutate` (§1.2). |
+| `zedc check` | Run parsing, resolution, type checking, domain verification, and interleaved check/partial-evaluation without emitting machine code; accepts `--replay-only`, `--remarks=<none\|all\|opt\|reuse\|tailcall>`, and `--fix-plan [--json]` (non-mutating plan emitting verified repairs tagged with `RepairSafety`). |
+| `zedc run` | Compile and execute a unit or entry point via the native JIT backend; `--interp` executes through the definitional kernel interpreter as a semantic oracle; `--debug-nan-origin` enables debug-only numerical NaN/divergence stage tracing (§1.4). |
+| `zedc build` | Emit native executables, static/shared C libraries (`--c-library`), WebAssembly modules, or GPU kernels; accepts `--debug`, `--debug-nan-origin`, `--strict`, `--total`, `--replay-only`, `--remarks=<none\|all\|opt\|reuse\|tailcall>`, `--strip`, and `--explain-plan`. |
+| `zedc test` | Execute inline `test { ... }` tables, `test reject <DiagRuleId>` negative controls, `@exhaustive` checks, seeded property tests, and documentation code fences; accepts `--only <pat>`, `--skip <pat>`, `--replay-only`, and `--mutate` (§1.2). |
+| `zedc doc` | Generate API documentation honoring `@docHidden` (omitting internal helpers from public docs without altering visibility rules); `zedc doc --test` extracts and executes every documentation code fence (`///` and Markdown) cleanly. |
+| `zedc inspect --emit clif\|vcode` | Read-only compiler-side inspection returning deterministic per-function lowered CLIF IR or native target disassembly (`vcode`), code-byte sizes, and optimization stats (`[--fn <name>] [--json]`; never exposed to user runtime semantics). |
 | `zedc explain [--json] <rule-id>` | Offline lookup of any diagnostic rule contract, required witness schema, and closed repair family without triggering a build. |
 | `zedc skills [get <topic> [--section <prefix>]]` | Serve version-locked, ring-accurate, doc-fence-verified agent documentation directly from the installed compiler (paired with a thin ~2 KB repository `SKILL.md` pointer). |
 | `zedc view <unit>` | Token-budgeted scoped reads over canonical `.zed` (`--decl <name>`, `--outline`, `--around <text>`, `--handles`) assigning deterministic `O(n log n)` shortest-unique-prefix structural handles (`#a3f1`, `#head..tail`). |
@@ -85,6 +87,7 @@ clampUnit(positional x: int) -> int =
 - **Negative compile-time controls (`test reject <DiagRuleId> { ... }`):** Package test suites MAY declare negative tests asserting that an embedded snippet is statically rejected with a specific diagnostic rule identifier (`DiagRuleId`); a `test reject` block that unexpectedly passes checking fails `zedc test`.
 - **Deterministic fixture tracking (`tracked("fixtures/...")`):** Test rows referencing external fixture files via `tracked("fixtures/...")` record the fixture's BLAKE3 digest in the test dependency cone so edits to any fixture trigger exact incremental re-execution and prevent untracked workspace reads.
 - **`--replay-only` verification:** `zedc test --replay-only` verifies all `zed.proof` witnesses via cold-cache `zed-verify` replay with tactic and e-graph search disabled.
+- **Test selection filters (`--only` / `--skip`) and seeded deterministic property shrinking:** `zedc test --only <pattern>` and `--skip <pattern>` deterministically filter suites by qualified declaration/row name; property tests (`Rung 7` / `@equivalent` suites) accept an explicit deterministic seed and shrink failing witnesses in `O(n log n)` total work (halving integers toward `0` and halving collections without quadratic single-element deletion).
 - `@exhaustive` instructs the test runner to enumerate the entire finite input domain of a function (for example, all `2^32` bit patterns of a unary `f32 -> T` routine, or every member of a bounded integer or enum domain) in parallel across worker threads.
 - **Dependency-cone selection:** When a source file changes, `zedc test` computes the reverse dependency cone in the verified call/value graph and executes only tests whose transitive dependencies changed, while guaranteeing identical pass/fail outcomes to a full suite run.
 - **Cost-drift reporting:** Every test run records measured runtimes keyed by content address alongside predicted symbolic cost (`f::cost`), printing an informational drift report sorted by measured-to-predicted ratio (with no arbitrary pass/fail timing cutoff).
@@ -93,9 +96,9 @@ clampUnit(positional x: int) -> int =
 
 To measure machine-readability and specification clarity quantitatively (Goal `G4`), the toolchain ships a deterministic **zero-shot agent learnability harness (`zed-evals`)** evaluated against the 31-program falsification corpus. Evaluated agents receive **only** `zedc skills` (plus the thin repository `SKILL.md` pointer) and `zedc`'s 4-part diagnostics (`RepairSafety`, `active_constraints`, `zedc explain`, `zedc dev --json`) — zero external hints or undocumented prompt crutches. `zed-evals` tracks pass rate, turn count, check cycles, and token consumption across releases as an objective regression metric for Zed's syntax, diagnostics, and CLI ergonomics.
 
-### Executable Documentation Code Fences
+### Executable Documentation Code Fences (`zedc doc --test` and `@docHidden`)
 
-**Normative:** `zedc test` parses and checks every fenced ```` ```zed ```` code block inside `///` documentation comments and package Markdown files (`README.md`, `docs/**/*.md`).
+**Normative:** `zedc doc` generates structured API documentation from `///` comments, honoring **`@docHidden`** to exclude internal helper declarations from generated public documentation without altering module visibility or type-checking rules. Both `zedc test` and **`zedc doc --test`** parse, check, and execute every fenced ```` ```zed ```` code block inside `///` documentation comments and package Markdown files (`README.md`, `docs/**/*.md`).
 
 - Valid examples MUST parse, type-check, and evaluate without unhandled failure atoms; assertion comments or `test` trailers inside fences are executed.
 - Examples marked with a `✗` diagnostic marker line (showing an expected static rejection or runtime failure atom) MUST fail at the marked line with the expected diagnostic rule identifier or failure atom; a `✗` example that unexpectedly compiles or succeeds fails `zedc test`.
@@ -165,6 +168,7 @@ Every intermediate value in a Zed computation has a canonical **keypath** addres
 
 - **Precise logging:** Any expression or region can record a keypath-indexed trace of facts without perturbing pure execution order.
 - **Relative debugging:** `zedc run --diff-interp` compares every keypath-addressed fact produced by compiled native code against the definitional kernel interpreter (`--interp`) on the same input stream and pinpoints the **earliest divergent keypath** in topological dependency order rather than the final corrupted output.
+- **Debug-only numerical NaN/divergence provenance (`--debug-nan-origin`):** Under `zedc run --debug-nan-origin`, `zedc build --debug --debug-nan-origin`, and GPU verification harnesses (`gpu-verify`), the runtime records stage-level provenance identifying the first fused stage or kernel where a NaN or accuracy divergence against exact `zed-kernel` reference outputs originates, surfacing it directly in the keypath provenance inspector. Strictly debug/audit-only: `--debug-nan-origin` MUST NEVER alter release codegen or observable program semantics (`P13(2)`).
 
 ### Normative Three-Condition Debug-Rewrite Admission Filter
 

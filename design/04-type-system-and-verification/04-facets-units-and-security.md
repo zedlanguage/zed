@@ -190,12 +190,14 @@ User checker tables are specialized once per content-addressed declaration via `
 
 | Category | Names |
 |---|---|
-| **Prelude facets** (defined via `Facet`) | `units`, `assumedUnits`, `taint`, `inexact`, `precision`, `order`, `names`, `reducer`, `bits`, `endian`, `layout`, `store`, `associative`, `commutative`, `idempotent`, `injective`, `cost`, `fused`, `memoized`, `memoizationArena`, `noalloc`, `preallocated`, `stack` |
+| **Prelude facets** (defined via `Facet`) | `units`, `assumedUnits`, `taint`, `inexact`, `precision`, `order`, `names`, `reducer`, `bits`, `endian`, `layout`, `store`, `mustConsume`, `associative`, `commutative`, `idempotent`, `injective`, `cost`, `fused`, `memoized`, `memoizationArena`, `noalloc`, `preallocated`, `stack` |
 | **Language-defined: Trust** | `@assume`, `@fair`, `@sanitizer`, `@cryptosafe`, `@foreign`, `@stateless`, `@borrowed` |
-| **Language-defined: Build** | `@hash`, `@export`, `@name` |
+| **Language-defined: Build** | `@hash`, `@export`, `@name`, `@deprecated`, `@docHidden` |
 | **Language-defined: Proof & Verification** | `@measure`, `@fuel`, `@decides`, `@exhaustive`, `@exact`, `@ensure`, `@invariant`, `@equivalent` |
 | **Language-defined: Numerics & Approximation** | `@approx`, `@checked`, `@exactEmulate` |
 | **Language-defined: Effects & Runtime** | `@log`, `@nonblocking`, `@timeout`, `@durable`, `@target`, `@require`, `@thread`, `@after`, `@retry`, `@recovery`, `@concurrency` |
+
+*Note on `mustConsume`:* `mustConsume` is a `#semantic`, non-removable (`removable: false`) linear resource facet (`with mustConsume(by: [f1, ..., fk], else: "...")`) enforcing that every value carrying it is consumed exactly once by one of the listed explicit consumer transitions (allowing fallible or multi-path finalizers such as `commit` / `rollback` returning `T | #atom` without introducing surface move sigils or mutable borrow syntax). Dropping an unconsumed `mustConsume` value or aliasing it across two consumers is rejected at compile time (`E_UNCONSUMED_RESOURCE`) surfacing the author's `else:` guidance and closed `RepairOption`s calling each listed consumer; an optional `with onAbort(fn)` pairing specifies teardown solely for Step-2 abnormal stop-release unwinding ([FFI and Interoperability §4.1](../05-compilation-and-runtime/06-ffi-and-interoperability.md#41-pure-zed-tokens-with-custom-releases-and-linear-mustconsume-protocols)).
 
 *Note on `@durable`:* Applied to a file store (`fs = main::files with durable();`), `@durable` ensures each write flushes both the file and its parent directory (`fsync`) before returning `#ok`; writing durably to a FIFO yields `#ioError(why: #unsupported)`, and inability to open the directory yields `#ioError(why: #denied)`.
 
