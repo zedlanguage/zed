@@ -1,14 +1,18 @@
-//! Artifact introspection, target capability matrix, and offline diagnostic
-//! catalog subcommands for `zedc` (`mem`, `size`, `targets`, `explain`).
+//! Artifact introspection, codegen inspection, target capability matrix, and
+//! offline diagnostic catalog subcommands for `zedc` (`mem`, `size`, `targets`,
+//! `explain`, `inspect`).
 
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    explain_rule, mem_report_file, render_mem_report, render_size_report, render_target_blocker,
+    EmitKind, InspectConfig, explain_rule, inspect_compiled_file, mem_report_file,
+    render_inspect_report, render_mem_report, render_size_report, render_target_blocker,
     render_targets_report, size_path, validate_target_request,
 };
+
+use crate::CliOptLevel;
 
 /// CLI arguments for `zedc mem`.
 #[derive(Debug, Args)]
@@ -54,6 +58,28 @@ pub(crate) struct ExplainArgs {
     pub(crate) json: bool,
 }
 
+/// CLI arguments for `zedc inspect` (`A3`: per-function lowered CLIF and native `vcode`).
+#[derive(Debug, Args)]
+pub(crate) struct InspectArgs {
+    /// Output tier (`clif` or `vcode`).
+    #[arg(long, default_value = "vcode")]
+    pub(crate) emit: String,
+    /// Path to the `.zed` entry source file.
+    pub(crate) file: PathBuf,
+    /// Optional top-level function name to inspect (defaults to all top-level functions).
+    #[arg(long = "fn")]
+    pub(crate) func: Option<String>,
+    /// Cranelift optimization level (`fast` or `speed`).
+    #[arg(long, value_enum, default_value_t = CliOptLevel::Speed)]
+    pub(crate) opt: CliOptLevel,
+    /// Disable proof-driven lowering optimizations.
+    #[arg(long)]
+    pub(crate) no_proof_opts: bool,
+    /// Emit deterministic JSON instead of concise plain text.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 pub(crate) fn cmd_mem(args: MemArgs) -> Result<String> {
     let report = mem_report_file(&args.file)?;
     Ok(render_mem_report(&report, args.json))
@@ -89,4 +115,15 @@ pub(crate) fn cmd_targets(args: TargetsArgs) -> Result<String> {
 
 pub(crate) fn cmd_explain(args: ExplainArgs) -> Result<String> {
     Ok(explain_rule(&args.rule_id, args.json)?)
+}
+
+pub(crate) fn cmd_inspect(args: InspectArgs) -> Result<String> {
+    let emit = EmitKind::parse(&args.emit)?;
+    let cfg = InspectConfig {
+        opt_level: args.opt.into(),
+        enable_proof_opts: !args.no_proof_opts,
+        emit,
+    };
+    let items = inspect_compiled_file(&args.file, args.func.as_deref(), &cfg)?;
+    Ok(render_inspect_report(&items, emit, args.json))
 }

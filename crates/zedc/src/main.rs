@@ -29,7 +29,8 @@ use crate::agent_commands::{
 };
 use crate::commands::{BuildArgs, RunArgs, cmd_fmt, cmd_replay, cmd_test};
 use crate::inspect_commands::{
-    ExplainArgs, MemArgs, SizeArgs, TargetsArgs, cmd_explain, cmd_mem, cmd_size, cmd_targets,
+    ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs, cmd_explain, cmd_inspect, cmd_mem,
+    cmd_size, cmd_targets,
 };
 use crate::pkg_commands::{CheckOpts, cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
 
@@ -114,6 +115,12 @@ pub(crate) enum Command {
         /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
         #[arg(long)]
         verify_pins: bool,
+        /// Opt-in optimization remarks (`none`, `all`, `opt`, `reuse`, `tailcall`).
+        #[arg(long)]
+        remarks: Option<String>,
+        /// Treat `Severity::Warning` diagnostics as fatal errors (never triggered by `Severity::Remark`).
+        #[arg(long)]
+        deny_warnings: bool,
     },
     /// Compile a Zed file or multi-unit package into a standalone native ELF executable via LLD.
     Build {
@@ -149,6 +156,12 @@ pub(crate) enum Command {
         /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
         #[arg(long)]
         verify_pins: bool,
+        /// Opt-in optimization remarks (`none`, `all`, `opt`, `reuse`, `tailcall`).
+        #[arg(long)]
+        remarks: Option<String>,
+        /// Treat `Severity::Warning` diagnostics as fatal errors (never triggered by `Severity::Remark`).
+        #[arg(long)]
+        deny_warnings: bool,
     },
     /// Run multi-unit loading, grant/pin verification, and interleaved checking.
     Check {
@@ -169,6 +182,15 @@ pub(crate) enum Command {
         /// Require every reachable import and lockfile entry to carry a valid BLAKE3 pin.
         #[arg(long)]
         verify_pins: bool,
+        /// Cranelift optimization level used when collecting opt-in `--remarks` (`fast` or `speed`).
+        #[arg(long, value_enum, default_value_t = CliOptLevel::Fast)]
+        opt: CliOptLevel,
+        /// Opt-in optimization remarks (`none`, `all`, `opt`, `reuse`, `tailcall`).
+        #[arg(long)]
+        remarks: Option<String>,
+        /// Treat `Severity::Warning` diagnostics as fatal errors (never triggered by `Severity::Remark`).
+        #[arg(long)]
+        deny_warnings: bool,
     },
     /// Compute, write, or verify framed BLAKE3 `@hash` import pins and `zed.pins`.
     Pin {
@@ -225,14 +247,48 @@ pub(crate) enum Command {
     Targets(TargetsArgs),
     /// Offline lookup of any permanent diagnostic rule contract and repair safety tier.
     Explain(ExplainArgs),
+    /// Inspect per-function lowered Cranelift IR (`clif`) and native target `vcode`.
+    Inspect(InspectArgs),
     /// Print compiler version metadata.
     Info,
 }
 
 pub(crate) fn execute(command: Command) -> Result<String> {
     match command {
-        Command::Run { .. } | Command::Build { .. } | Command::Check { .. } => {
-            execute_pkg_command(command)
+        Command::Run { .. } | Command::Check { .. } => execute_pkg_command(command),
+        Command::Build {
+            file,
+            output,
+            strip,
+            no_dwarf,
+            opt,
+            stack_limit,
+            output_mode,
+            target,
+            backend,
+            json,
+            verify_pins,
+            remarks,
+            deny_warnings,
+        } => {
+            let args = BuildArgs {
+                file: &file,
+                output: &output,
+                strip,
+                emit_dwarf: !no_dwarf,
+                opt: opt.into(),
+                stack_limit,
+                output_mode: output_mode.into(),
+                remarks: remarks.as_deref(),
+                deny_warnings,
+            };
+            cmd_build_pkg(
+                &args,
+                verify_pins,
+                target.as_deref(),
+                backend.as_deref(),
+                json,
+            )
         }
         Command::Pin { path, check, repin } => cmd_pin(&path, check, repin),
         Command::Fmt { file, check } => cmd_fmt(&file, check),
@@ -251,6 +307,7 @@ pub(crate) fn execute(command: Command) -> Result<String> {
         Command::Size(args) => cmd_size(args),
         Command::Targets(args) => cmd_targets(args),
         Command::Explain(args) => cmd_explain(args),
+        Command::Inspect(args) => cmd_inspect(args),
         Command::Info => Ok(format!("zedc {}", env!("CARGO_PKG_VERSION"))),
     }
 }
@@ -264,43 +321,20 @@ fn execute_pkg_command(command: Command) -> Result<String> {
             opt,
             no_proof_opts,
             verify_pins,
-        } => cmd_run_pkg(
-            &RunArgs {
+            remarks,
+            deny_warnings,
+        } => {
+            let args = RunArgs {
                 file: &file,
                 stack_limit,
                 replay_record: replay_record.as_deref(),
                 opt: opt.into(),
                 enable_proof_opts: !no_proof_opts,
-            },
-            verify_pins,
-        ),
-        Command::Build {
-            file,
-            output,
-            strip,
-            no_dwarf,
-            opt,
-            stack_limit,
-            output_mode,
-            target,
-            backend,
-            json,
-            verify_pins,
-        } => cmd_build_pkg(
-            &BuildArgs {
-                file: &file,
-                output: &output,
-                strip,
-                emit_dwarf: !no_dwarf,
-                opt: opt.into(),
-                stack_limit,
-                output_mode: output_mode.into(),
-            },
-            verify_pins,
-            target.as_deref(),
-            backend.as_deref(),
-            json,
-        ),
+                remarks: remarks.as_deref(),
+                deny_warnings,
+            };
+            cmd_run_pkg(&args, verify_pins)
+        }
         Command::Check {
             file,
             format,
@@ -308,6 +342,9 @@ fn execute_pkg_command(command: Command) -> Result<String> {
             fix_plan,
             max_safety,
             verify_pins,
+            opt,
+            remarks,
+            deny_warnings,
         } => cmd_check_pkg(&CheckOpts {
             file: &file,
             format: format.into(),
@@ -315,6 +352,9 @@ fn execute_pkg_command(command: Command) -> Result<String> {
             fix_plan,
             max_safety: max_safety.as_deref(),
             json,
+            opt: opt.into(),
+            remarks: remarks.as_deref(),
+            deny_warnings,
         }),
         _ => Ok(String::new()),
     }
@@ -333,6 +373,7 @@ pub(crate) fn command_wants_json(command: &Command) -> bool {
         Command::Size(a) => a.json,
         Command::Targets(a) => a.json,
         Command::Explain(a) => a.json,
+        Command::Inspect(a) => a.json,
         Command::Run { .. }
         | Command::Pin { .. }
         | Command::Fmt { .. }

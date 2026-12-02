@@ -29,6 +29,7 @@ pub(crate) struct Palette {
     pub(crate) error: &'static str,
     pub(crate) warning: &'static str,
     pub(crate) note: &'static str,
+    pub(crate) remark: &'static str,
     pub(crate) gutter: &'static str,
     pub(crate) secondary: &'static str,
     pub(crate) repair: &'static str,
@@ -43,6 +44,7 @@ impl Palette {
                 error: "",
                 warning: "",
                 note: "",
+                remark: "",
                 gutter: "",
                 secondary: "",
                 repair: "",
@@ -53,6 +55,7 @@ impl Palette {
                 error: "\x1b[1;31m",
                 warning: "\x1b[1;33m",
                 note: "\x1b[1;36m",
+                remark: "\x1b[36m",
                 gutter: "\x1b[1;34m",
                 secondary: "\x1b[36m",
                 repair: "\x1b[1;32m",
@@ -65,6 +68,7 @@ impl Palette {
             Severity::Error => self.error,
             Severity::Warning => self.warning,
             Severity::Note => self.note,
+            Severity::Remark => self.remark,
         }
     }
 }

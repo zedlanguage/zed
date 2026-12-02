@@ -469,22 +469,5 @@ fn finalize_top_function<M: Module>(
     tail_count: usize,
     ctx: &mut cranelift_codegen::Context,
 ) -> Result<(), CodegenError> {
-    if let Some(buf) = &mut mctx.clif_dump {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            buf,
-            "; zed_fn_{} clif=u0:{} tail_calls={} lambdas={}",
-            meta.zir_id.0,
-            meta.clif_id.as_u32(),
-            tail_count,
-            mctx.lambdas.len()
-        );
-        buf.push_str(&ctx.func.display().to_string());
-        buf.push('\n');
-    }
-    mctx.clif.define_function(meta.clif_id, ctx)?;
-    let dbg_name = mctx.func_debug_name(meta);
-    mctx.record_compiled_debug(meta.clif_id, dbg_name, meta.span, ctx);
-    mctx.clif.clear_context(ctx);
-    Ok(())
+    crate::code_inspect::define_and_capture_top(mctx, meta, tail_count, ctx)
 }

@@ -18,7 +18,7 @@ use crate::closure_gen::{
 };
 use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
 use crate::ssa_ctrl::{
-    emit_direct_apply, emit_else_handle, emit_gamma, emit_port_call, emit_theta,
+    emit_direct_apply, emit_else_handle, emit_gamma, emit_gamma_outcome, emit_port_call, emit_theta,
 };
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
@@ -84,6 +84,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub val_uses: Vec<u32>,
     /// Optional textual CLIF dump accumulator (used only by [`crate::dump_module_clif`]).
     pub clif_dump: Option<String>,
+    /// Optional per-function CLIF/vcode inspection capture (`code_inspect`).
+    pub(crate) inspect_capture: Option<crate::code_inspect::InspectCapture>,
     /// Running count of self-tail-calls lowered across top-level functions.
     pub tail_calls_lowered: usize,
     /// Reusable per-function SSA value binding scratch table.
@@ -153,13 +155,20 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
 }
 
 #[derive(Default)]
-struct LowerOpts<'a> {
-    atoms_ptr: i64,
-    atoms_data: Option<DataId>,
-    names: Option<&'a Interner>,
-    record_debug: bool,
-    capture_clif: bool,
+pub(crate) struct LowerOpts<'a> {
+    pub(crate) atoms_ptr: i64,
+    pub(crate) atoms_data: Option<DataId>,
+    pub(crate) names: Option<&'a Interner>,
+    pub(crate) record_debug: bool,
+    pub(crate) capture_clif: bool,
+    pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
 }
+
+type LowerInnerOut = (
+    LoweredModule,
+    String,
+    Option<crate::code_inspect::InspectCapture>,
+);
 
 /// Lowers every top-level function, closure trampoline, and uniform C-ABI
 /// entrypoint wrapper in `zir` into JIT module `clif`.
@@ -176,7 +185,7 @@ pub fn lower_module<M: Module>(
         atoms_ptr,
         ..LowerOpts::default()
     };
-    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|(m, _)| m)
+    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| r.0)
 }
 
 pub(crate) fn lower_module_with_clif_dump<M: Module>(
@@ -191,7 +200,7 @@ pub(crate) fn lower_module_with_clif_dump<M: Module>(
         capture_clif: true,
         ..LowerOpts::default()
     };
-    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts)
+    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| (r.0, r.1))
 }
 
 /// Lowers every top-level function, closure trampoline, and uniform C-ABI
@@ -218,7 +227,7 @@ pub fn lower_module_aot<M: Module>(
         record_debug,
         ..LowerOpts::default()
     };
-    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|(m, _)| m)
+    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| r.0)
 }
 
 fn declare_top_funcs<M: Module>(
@@ -248,7 +257,7 @@ fn declare_top_funcs<M: Module>(
     Ok(funcs)
 }
 
-fn lower_module_inner<M: Module>(
+pub(crate) fn lower_module_inner<M: Module>(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
     opt: &ModuleOptPlan,
@@ -256,9 +265,8 @@ fn lower_module_inner<M: Module>(
     rt: RtSymbols,
     atoms: AtomTable,
     opts: LowerOpts<'_>,
-) -> Result<(LoweredModule, String), CodegenError> {
+) -> Result<LowerInnerOut, CodegenError> {
     let funcs = declare_top_funcs(zir, opt, clif)?;
-
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let has_lambdas = !lambda_list.is_empty();
@@ -289,10 +297,10 @@ fn lower_module_inner<M: Module>(
         debug_funcs: Vec::new(),
         val_uses: crate::proof_opts::count_value_uses(zir),
         clif_dump: opts.capture_clif.then(String::new),
+        inspect_capture: opts.inspect,
         tail_calls_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
     };
-
     let mut fb_ctx = FunctionBuilderContext::new();
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
     for meta in &func_metas {
@@ -303,8 +311,7 @@ fn lower_module_inner<M: Module>(
     for lmeta in lambda_list {
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
-
-    let dump = mctx.clif_dump.unwrap_or_default();
+    let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
     let lowered = LoweredModule {
         funcs: mctx.funcs,
         blobs: mctx.blobs,
@@ -313,7 +320,7 @@ fn lower_module_inner<M: Module>(
         has_lambdas,
         has_indirect_apply,
     };
-    Ok((lowered, dump))
+    Ok((lowered, dump, inspect))
 }
 
 /// Lowers one RVSDG region in its verified [`ModuleRcPlan`] topological order,
@@ -460,16 +467,8 @@ fn lower_node_kind<M: Module>(
         } => emit_indirect_apply(fl, inputs, first_repr).map(|v| vec![v]),
         NodeKind::Gamma { branches } => {
             if outputs.is_empty() {
-                crate::ssa_ctrl::emit_gamma_outcome(
-                    fl,
-                    Some(nid),
-                    branches,
-                    inputs,
-                    outputs,
-                    opt,
-                    false,
-                )
-                .map(crate::tail_lower::RegionOutcome::into_values)
+                emit_gamma_outcome(fl, Some(nid), branches, inputs, outputs, opt, false)
+                    .map(RegionOutcome::into_values)
             } else {
                 emit_gamma(fl, branches, inputs, outputs, opt)
             }

@@ -14,6 +14,9 @@ fn check_cmd(file: PathBuf, format: CliDiagFormat, verify_pins: bool) -> Command
         fix_plan: false,
         max_safety: None,
         verify_pins,
+        opt: CliOptLevel::Fast,
+        remarks: None,
+        deny_warnings: false,
     }
 }
 
@@ -38,6 +41,27 @@ fn build_cmd(
         backend: None,
         json: false,
         verify_pins,
+        remarks: None,
+        deny_warnings: false,
+    }
+}
+
+fn run_cmd(
+    file: PathBuf,
+    replay_record: Option<PathBuf>,
+    opt: CliOptLevel,
+    no_proof_opts: bool,
+    verify_pins: bool,
+) -> Command {
+    Command::Run {
+        file,
+        stack_limit: 64,
+        replay_record,
+        opt,
+        no_proof_opts,
+        verify_pins,
+        remarks: None,
+        deny_warnings: false,
     }
 }
 
@@ -99,27 +123,18 @@ fn all_commands_execute_happy_and_error_paths() {
 
     let log = dir.join("sub/r.zedrlog");
     assert_eq!(
-        execute(Command::Run {
-            file: src.clone(),
-            stack_limit: 64,
-            replay_record: Some(log.clone()),
-            opt: CliOptLevel::Fast,
-            no_proof_opts: false,
-            verify_pins: false,
-        })
+        execute(run_cmd(
+            src.clone(),
+            Some(log.clone()),
+            CliOptLevel::Fast,
+            false,
+            false
+        ))
         .unwrap(),
         "42"
     );
     assert_eq!(
-        execute(Command::Run {
-            file: src.clone(),
-            stack_limit: 64,
-            replay_record: None,
-            opt: CliOptLevel::Speed,
-            no_proof_opts: true,
-            verify_pins: false,
-        })
-        .unwrap(),
+        execute(run_cmd(src.clone(), None, CliOptLevel::Speed, true, false)).unwrap(),
         "42"
     );
     let rep = execute(Command::Replay {
@@ -155,17 +170,7 @@ fn all_commands_execute_happy_and_error_paths() {
     fs::write(&bad, "main() -> bool = 1;\n").unwrap();
     assert!(execute(check_cmd(bad.clone(), CliDiagFormat::Plain, false)).is_err());
     assert!(execute(check_cmd(bad.clone(), CliDiagFormat::Ansi, false)).is_err());
-    assert!(
-        execute(Command::Run {
-            file: bad.clone(),
-            stack_limit: 64,
-            replay_record: None,
-            opt: CliOptLevel::Fast,
-            no_proof_opts: false,
-            verify_pins: false,
-        })
-        .is_err()
-    );
+    assert!(execute(run_cmd(bad.clone(), None, CliOptLevel::Fast, false, false)).is_err());
     assert!(
         execute(build_cmd(
             bad,
@@ -182,14 +187,13 @@ fn all_commands_execute_happy_and_error_paths() {
     let missing = dir.join("missing.zed");
     assert!(execute(check_cmd(missing.clone(), CliDiagFormat::Plain, false)).is_err());
     assert!(
-        execute(Command::Run {
-            file: missing.clone(),
-            stack_limit: 64,
-            replay_record: None,
-            opt: CliOptLevel::Fast,
-            no_proof_opts: false,
-            verify_pins: false,
-        })
+        execute(run_cmd(
+            missing.clone(),
+            None,
+            CliOptLevel::Fast,
+            false,
+            false
+        ))
         .is_err()
     );
     assert!(
@@ -235,25 +239,23 @@ fn all_commands_execute_happy_and_error_paths() {
         .is_err()
     );
     assert!(
-        execute(Command::Run {
-            file: dir.join("bad.zed"),
-            stack_limit: 64,
-            replay_record: Some(dir.join("never.zedrlog")),
-            opt: CliOptLevel::Fast,
-            no_proof_opts: false,
-            verify_pins: false,
-        })
+        execute(run_cmd(
+            dir.join("bad.zed"),
+            Some(dir.join("never.zedrlog")),
+            CliOptLevel::Fast,
+            false,
+            false,
+        ))
         .is_err()
     );
     assert!(
-        execute(Command::Run {
-            file: src.clone(),
-            stack_limit: 64,
-            replay_record: Some(dir.clone()),
-            opt: CliOptLevel::Fast,
-            no_proof_opts: false,
-            verify_pins: false,
-        })
+        execute(run_cmd(
+            src.clone(),
+            Some(dir.clone()),
+            CliOptLevel::Fast,
+            false,
+            false,
+        ))
         .is_err()
     );
     assert!(
@@ -342,14 +344,13 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
     let checked = execute(check_cmd(main_file.clone(), CliDiagFormat::Plain, true)).unwrap();
     assert!(checked.contains("2 units, 0 errors"));
 
-    let run_out = execute(Command::Run {
-        file: main_file.clone(),
-        stack_limit: 64,
-        replay_record: None,
-        opt: CliOptLevel::Fast,
-        no_proof_opts: false,
-        verify_pins: true,
-    })
+    let run_out = execute(run_cmd(
+        main_file.clone(),
+        None,
+        CliOptLevel::Fast,
+        false,
+        true,
+    ))
     .unwrap();
     assert_eq!(run_out, "42");
 
@@ -388,15 +389,7 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
     .unwrap();
     assert!(repinned.contains("pinned"));
     assert_eq!(
-        execute(Command::Run {
-            file: main_file,
-            stack_limit: 64,
-            replay_record: None,
-            opt: CliOptLevel::Fast,
-            no_proof_opts: false,
-            verify_pins: true,
-        })
-        .unwrap(),
+        execute(run_cmd(main_file, None, CliOptLevel::Fast, false, true)).unwrap(),
         "43"
     );
 
@@ -427,6 +420,28 @@ fn cli_enum_conversions_and_info_parse() -> anyhow::Result<()> {
     assert!(matches!(targets_parsed.command, Command::Targets(_)));
     let explain_parsed = Cli::try_parse_from(["zedc", "explain", "E_TYPE_MISMATCH"])?;
     assert!(matches!(explain_parsed.command, Command::Explain(_)));
+    let inspect_parsed = Cli::try_parse_from([
+        "zedc", "inspect", "--emit", "vcode", "app.zed", "--fn", "sum", "--json",
+    ])?;
+    assert!(crate::command_wants_json(&inspect_parsed.command));
+    assert!(matches!(inspect_parsed.command, Command::Inspect(_)));
+    let check_rem_parsed = Cli::try_parse_from([
+        "zedc",
+        "check",
+        "app.zed",
+        "--remarks=all",
+        "--deny-warnings",
+        "--opt",
+        "speed",
+    ])?;
+    assert!(matches!(
+        check_rem_parsed.command,
+        Command::Check {
+            deny_warnings: true,
+            opt: CliOptLevel::Speed,
+            ..
+        }
+    ));
     assert_eq!(DiagFormat::from(CliDiagFormat::Plain), DiagFormat::Plain);
     assert_eq!(DiagFormat::from(CliDiagFormat::Ansi), DiagFormat::Ansi);
     assert_eq!(DiagFormat::from(CliDiagFormat::Json), DiagFormat::Json);
@@ -444,5 +459,259 @@ fn cli_enum_conversions_and_info_parse() -> anyhow::Result<()> {
         AotOutputMode::from(CliOutputMode::ExitCode),
         AotOutputMode::ExitCode
     );
+    Ok(())
+}
+
+#[test]
+fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<()> {
+    use crate::inspect_commands::InspectArgs;
+
+    let dir = std::env::temp_dir().join(format!("zedc-rem-insp-unit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    let tail_file = dir.join("tail.zed");
+    fs::write(
+        &tail_file,
+        "sum_tail(n: int, acc: int) -> int = if n <= 0 { acc } else { sum_tail(n - 1, acc + n) };\nmain() -> int = sum_tail(10, 0);\n",
+    )?;
+    let warn_file = dir.join("warn.zed");
+    fs::write(
+        &warn_file,
+        "main() -> int = (1 + 2) else #divByZero -> 0;\n",
+    )?;
+
+    // Check with --remarks=all --deny-warnings passes cleanly (remarks != warnings).
+    let chk = execute(Command::Check {
+        file: tail_file.clone(),
+        format: CliDiagFormat::Plain,
+        json: false,
+        fix_plan: false,
+        max_safety: None,
+        verify_pins: false,
+        opt: CliOptLevel::Speed,
+        remarks: Some("all".to_owned()),
+        deny_warnings: true,
+    })?;
+    assert!(chk.contains("remark[R_OPT_TAILCALL]:"));
+
+    // Check with --deny-warnings fails on a real warning; bogus --remarks fails cleanly.
+    assert!(
+        execute(Command::Check {
+            file: warn_file.clone(),
+            format: CliDiagFormat::Plain,
+            json: false,
+            fix_plan: false,
+            max_safety: None,
+            verify_pins: false,
+            opt: CliOptLevel::Fast,
+            remarks: None,
+            deny_warnings: true,
+        })
+        .is_err()
+    );
+    assert!(
+        execute(Command::Check {
+            file: tail_file.clone(),
+            format: CliDiagFormat::Plain,
+            json: false,
+            fix_plan: false,
+            max_safety: None,
+            verify_pins: false,
+            opt: CliOptLevel::Fast,
+            remarks: Some("bogus".to_owned()),
+            deny_warnings: false,
+        })
+        .is_err()
+    );
+
+    // Run with --remarks=tailcall --deny-warnings succeeds; zero-match --remarks=reuse succeeds; bogus --remarks and warning + --deny-warnings fail.
+    let run_ok = execute(Command::Run {
+        file: tail_file.clone(),
+        stack_limit: 64,
+        replay_record: None,
+        opt: CliOptLevel::Speed,
+        no_proof_opts: false,
+        verify_pins: false,
+        remarks: Some("tailcall".to_owned()),
+        deny_warnings: true,
+    })?;
+    assert_eq!(run_ok, "55");
+    assert_eq!(
+        execute(Command::Run {
+            file: tail_file.clone(),
+            stack_limit: 64,
+            replay_record: None,
+            opt: CliOptLevel::Speed,
+            no_proof_opts: false,
+            verify_pins: false,
+            remarks: Some("reuse".to_owned()),
+            deny_warnings: true,
+        })?,
+        "55"
+    );
+    assert!(
+        execute(Command::Run {
+            file: tail_file.clone(),
+            stack_limit: 64,
+            replay_record: None,
+            opt: CliOptLevel::Fast,
+            no_proof_opts: false,
+            verify_pins: false,
+            remarks: Some("bogus".to_owned()),
+            deny_warnings: false,
+        })
+        .is_err()
+    );
+    assert!(
+        execute(Command::Run {
+            file: warn_file.clone(),
+            stack_limit: 64,
+            replay_record: None,
+            opt: CliOptLevel::Fast,
+            no_proof_opts: false,
+            verify_pins: false,
+            remarks: None,
+            deny_warnings: true,
+        })
+        .is_err()
+    );
+
+    // Build with --remarks=all --deny-warnings succeeds & reports remarks; zero-match --remarks=reuse returns plain summary; bogus --remarks & warnings fail.
+    let bin_path = dir.join("tail_bin");
+    let built = execute(Command::Build {
+        file: tail_file.clone(),
+        output: bin_path.clone(),
+        strip: true,
+        no_dwarf: true,
+        opt: CliOptLevel::Speed,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: None,
+        backend: None,
+        json: false,
+        verify_pins: false,
+        remarks: Some("all".to_owned()),
+        deny_warnings: true,
+    })?;
+    assert!(built.contains("remark[R_OPT_TAILCALL]:") && built.contains("built "));
+    let built_no_rem = execute(Command::Build {
+        file: tail_file.clone(),
+        output: bin_path,
+        strip: true,
+        no_dwarf: true,
+        opt: CliOptLevel::Speed,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: None,
+        backend: None,
+        json: false,
+        verify_pins: false,
+        remarks: Some("reuse".to_owned()),
+        deny_warnings: true,
+    })?;
+    assert!(!built_no_rem.contains("remark[") && built_no_rem.contains("built "));
+    assert!(
+        execute(Command::Build {
+            file: tail_file.clone(),
+            output: dir.join("bogus_bin"),
+            strip: true,
+            no_dwarf: true,
+            opt: CliOptLevel::Fast,
+            stack_limit: 64,
+            output_mode: CliOutputMode::Print,
+            target: None,
+            backend: None,
+            json: false,
+            verify_pins: false,
+            remarks: Some("bogus".to_owned()),
+            deny_warnings: false,
+        })
+        .is_err()
+    );
+    let err_file = dir.join("err.zed");
+    fs::write(&err_file, "main() -> bool = 1;\n")?;
+    assert!(
+        execute(Command::Build {
+            file: err_file,
+            output: dir.join("err_bin"),
+            strip: true,
+            no_dwarf: true,
+            opt: CliOptLevel::Fast,
+            stack_limit: 64,
+            output_mode: CliOutputMode::Print,
+            target: None,
+            backend: None,
+            json: true,
+            verify_pins: false,
+            remarks: None,
+            deny_warnings: false,
+        })
+        .is_err()
+    );
+    for as_json in [false, true] {
+        assert!(
+            execute(Command::Build {
+                file: warn_file.clone(),
+                output: dir.join("warn_bin"),
+                strip: true,
+                no_dwarf: true,
+                opt: CliOptLevel::Fast,
+                stack_limit: 64,
+                output_mode: CliOutputMode::Print,
+                target: None,
+                backend: None,
+                json: as_json,
+                verify_pins: false,
+                remarks: None,
+                deny_warnings: true,
+            })
+            .is_err()
+        );
+    }
+
+    // Inspect subcommand happy + error paths (clif, vcode, json, bogus emit, missing fn).
+    let clif_out = execute(Command::Inspect(InspectArgs {
+        emit: "clif".to_owned(),
+        file: tail_file.clone(),
+        func: Some("sum_tail".to_owned()),
+        opt: CliOptLevel::Speed,
+        no_proof_opts: false,
+        json: false,
+    }))?;
+    assert!(clif_out.contains("; fn sum_tail (emit=clif") && clif_out.contains("jump block"));
+    let vcode_json = execute(Command::Inspect(InspectArgs {
+        emit: "vcode".to_owned(),
+        file: tail_file.clone(),
+        func: None,
+        opt: CliOptLevel::Speed,
+        no_proof_opts: false,
+        json: true,
+    }))?;
+    assert!(vcode_json.contains("\"schema\":\"zedc.inspect.v1\""));
+    assert!(
+        execute(Command::Inspect(InspectArgs {
+            emit: "bogus".to_owned(),
+            file: tail_file.clone(),
+            func: None,
+            opt: CliOptLevel::Fast,
+            no_proof_opts: true,
+            json: false,
+        }))
+        .is_err()
+    );
+    assert!(
+        execute(Command::Inspect(InspectArgs {
+            emit: "vcode".to_owned(),
+            file: tail_file,
+            func: Some("no_such_fn".to_owned()),
+            opt: CliOptLevel::Speed,
+            no_proof_opts: false,
+            json: false,
+        }))
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

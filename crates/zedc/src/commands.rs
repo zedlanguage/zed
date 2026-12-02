@@ -16,6 +16,8 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) replay_record: Option<&'a Path>,
     pub(crate) opt: OptLevel,
     pub(crate) enable_proof_opts: bool,
+    pub(crate) remarks: Option<&'a str>,
+    pub(crate) deny_warnings: bool,
 }
 
 pub(crate) struct BuildArgs<'a> {
@@ -26,6 +28,8 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) opt: OptLevel,
     pub(crate) stack_limit: u32,
     pub(crate) output_mode: AotOutputMode,
+    pub(crate) remarks: Option<&'a str>,
+    pub(crate) deny_warnings: bool,
 }
 
 pub(crate) fn read_source(file: &Path) -> Result<(String, String)> {

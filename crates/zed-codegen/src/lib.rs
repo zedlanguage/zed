@@ -6,6 +6,7 @@
 pub mod abi_map;
 mod atom_table;
 pub mod closure_gen;
+pub mod code_inspect;
 pub mod coll_ops;
 pub mod dwarf5;
 mod dwarf5_read;
@@ -17,6 +18,7 @@ pub mod lld_link;
 pub mod match_gen;
 mod match_plan;
 pub mod obj_emit;
+pub mod opt_summary;
 mod proof_fold;
 pub mod proof_opts;
 mod proof_taint;
@@ -83,6 +85,9 @@ use zed_intern::SymId;
 use zed_zir::{FuncId, RcPlanError, ZirGraph, ZirOp};
 
 pub use abi_map::{AtomTable, SsaVal, ValRepr};
+pub use code_inspect::{
+    EmitKind, FuncCodegenInfo, InspectConfig, inspect_function_codegen, inspect_module_codegen,
+};
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
 pub use lld_link::{LinkConfig, LinkedBinary, link_executable, link_executable_with_cache};
@@ -92,6 +97,7 @@ pub use obj_emit::{
     check_standalone_elf, decode_port_caps, emit_module_object, encode_port_caps,
     find_disallowed_symbols, inspect_elf_summary, list_elf_symbols,
 };
+pub use opt_summary::{FuncOptSummary, summarize_func_opt_stats};
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
 pub use rt_archive::{
     RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, ensure_runtime_archive,

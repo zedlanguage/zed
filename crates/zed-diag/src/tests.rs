@@ -444,3 +444,54 @@ fn derivation_truncates_at_five_lines_except_for_cycles_and_long_lines_elide() {
     assert!(cyc_out.contains("    9. edge 9"));
     assert!(!cyc_out.contains("additional lines not shown"));
 }
+
+#[test]
+fn severity_remark_rendering_and_bag_isolation() {
+    let mut sources = SourceMap::new();
+    let f0 = sources
+        .add_file("opt.zed", "sum(n: int, acc: int) -> int = acc;\n")
+        .unwrap();
+    let sp = Span::new(f0, BytePos(0), BytePos(3));
+
+    assert_eq!(Severity::Remark.as_str(), "remark");
+    assert_eq!(Severity::Remark.to_string(), "remark");
+
+    let rem = DiagDoc::remark("R_OPT_TAILCALL", sp, "lowered 1 self-tail-call")
+        .with_note("category: opt.tailcall");
+    assert_eq!(rem.severity, Severity::Remark);
+
+    let plain = render_plain(&rem, &sources);
+    assert!(plain.starts_with("remark[R_OPT_TAILCALL]: lowered 1 self-tail-call"));
+    assert!(plain.contains("note: category: opt.tailcall"));
+
+    let ansi = render_ansi(&rem, &sources);
+    assert!(ansi.contains("\x1b[36mremark[R_OPT_TAILCALL]"));
+    assert_eq!(strip_ansi(&ansi), plain);
+
+    let json = render_json(&rem, &sources);
+    assert!(json.contains(r#""code":"R_OPT_TAILCALL""#));
+    assert!(json.contains(r#""severity":"remark""#));
+
+    // Remark-only DiagBag never triggers has_errors() or warning_count().
+    let mut bag = DiagBag::new();
+    bag.push(rem.clone());
+    bag.push(rem.clone());
+    assert!(!bag.has_errors());
+    assert_eq!(bag.error_count(), 0);
+    assert_eq!(bag.warning_count(), 0);
+    assert_eq!(bag.remark_count(), 2);
+
+    // Mixed bag counts errors, warnings, and remarks independently.
+    bag.push(DiagDoc::warning("W_TEST", sp, "real warning"));
+    bag.push(DiagDoc::note("N_TEST", sp, "plain note"));
+    assert!(!bag.has_errors());
+    assert_eq!(bag.error_count(), 0);
+    assert_eq!(bag.warning_count(), 1);
+    assert_eq!(bag.remark_count(), 2);
+
+    let sorted = bag.into_sorted();
+    assert_eq!(sorted.len(), 3);
+    assert_eq!(sorted[0].severity, Severity::Warning);
+    assert_eq!(sorted[1].severity, Severity::Note);
+    assert_eq!(sorted[2].severity, Severity::Remark);
+}

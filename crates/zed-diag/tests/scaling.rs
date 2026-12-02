@@ -237,4 +237,46 @@ fn zed_diag_scaling_suite() {
     )
     .expect("diag_render_overlapping_multiline must scale within < 10.5x");
     assert_preferred_alloc(&overlap_report);
+
+    // 8. Severity::Remark text + ANSI + JSON batch rendering (`A2`): strictly O(n) work & bytes.
+    let remark_report = check_scaling_allocating(
+        "diag_render_remark_plain_ansi_json_batch",
+        512,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 28);
+            let mut docs = Vec::with_capacity(n);
+            let mut spans = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = src.len() as u32;
+                let _ = writeln!(src, "fn_opt_{i:04}(x: int) -> int = x;");
+                spans.push((s, s + 11));
+            }
+            let mut map = SourceMap::new();
+            let file = map.add_file("remarks_scale.zed", src).unwrap();
+            for (i, &(s, e)) in spans.iter().enumerate() {
+                let sp = Span::new(file, BytePos(s), BytePos(e));
+                docs.push(
+                    DiagDoc::remark(
+                        "R_OPT_TAILCALL",
+                        sp,
+                        format!("lowered self-tail-call in fn_opt_{i:04}"),
+                    )
+                    .with_note("category: opt.tailcall"),
+                );
+            }
+            (map, docs)
+        },
+        |(sources, docs)| {
+            let plain = render_plain_batch(docs, sources);
+            let ansi = render_ansi_batch(docs, sources);
+            let json = render_json_batch(docs, sources);
+            assert!(plain.contains("remark[R_OPT_TAILCALL]"));
+            assert!(ansi.contains("\x1b[36m"));
+            assert!(json.contains("\"severity\":\"remark\""));
+            plain.len() + ansi.len() + json.len()
+        },
+    )
+    .expect("diag_render_remark_plain_ansi_json_batch must scale within < 10.5x");
+    assert_preferred_alloc(&remark_report);
 }

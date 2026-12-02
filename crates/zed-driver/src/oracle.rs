@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_codegen::{AotOutputMode, OptLevel};
+use zed_codegen::{AotOutputMode, FuncCodegenInfo, InspectConfig, OptLevel};
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, RtContext};
 use zed_types::{TypeArena, TypeId, TypeNode};
 
@@ -159,6 +159,16 @@ pub fn verify_native_parity(
     config: &OracleConfig,
 ) -> Result<OracleReport, DriverError> {
     verify_unit(tag, source, config, false)
+}
+
+/// Compiles `source` and inspects a single named top-level function's lowered
+/// Cranelift IR (`clif`) and optional native machine instructions (`vcode`) (`A3`).
+pub fn inspect_compiled_function(
+    source: &str,
+    fn_name: &str,
+    config: &InspectConfig,
+) -> Result<FuncCodegenInfo, DriverError> {
+    crate::remarks::inspect_single_function(source, fn_name, config)
 }
 
 fn verify_unit(

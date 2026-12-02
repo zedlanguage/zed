@@ -16,6 +16,8 @@ pub enum Severity {
     Warning,
     /// Adds contextual explanation.
     Note,
+    /// Opt-in optimization remark; never fails builds or counts as a warning.
+    Remark,
 }
 
 impl Severity {
@@ -26,6 +28,7 @@ impl Severity {
             Self::Error => "error",
             Self::Warning => "warning",
             Self::Note => "note",
+            Self::Remark => "remark",
         }
     }
 }
@@ -225,6 +228,12 @@ impl DiagDoc {
         Self::new(Severity::Note, code, span, headline)
     }
 
+    /// Creates an opt-in optimization remark diagnostic with a primary span.
+    #[must_use]
+    pub fn remark(code: impl Into<DiagCode>, span: Span, headline: impl Into<String>) -> Self {
+        Self::new(Severity::Remark, code, span, headline)
+    }
+
     /// Appends a primary or secondary label (backwards-compatible builder).
     #[must_use]
     pub fn with_label(mut self, span: Span, message: impl Into<String>, primary: bool) -> Self {
@@ -357,12 +366,21 @@ impl DiagBag {
             .count()
     }
 
-    /// Counts diagnostics with [`Severity::Warning`].
+    /// Counts diagnostics with [`Severity::Warning`] (strictly excludes [`Severity::Remark`]).
     #[must_use]
     pub fn warning_count(&self) -> usize {
         self.items
             .iter()
             .filter(|d| d.severity == Severity::Warning)
+            .count()
+    }
+
+    /// Counts diagnostics with [`Severity::Remark`].
+    #[must_use]
+    pub fn remark_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|d| d.severity == Severity::Remark)
             .count()
     }
 

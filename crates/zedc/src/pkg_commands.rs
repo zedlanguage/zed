@@ -5,9 +5,10 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use zed_driver::{
-    BuildConfig, DiagFormat, PackageConfig, RepairSafety, RunConfig, StdPortHost, build_aot,
-    compile_workspace_file, fix_plan_workspace, parse_max_safety, pin_workspace,
-    render_target_blocker, run_jit, run_jit_recorded, validate_target_request,
+    BuildConfig, DiagFormat, OptLevel, PackageConfig, RemarkFilter, RepairSafety, RunConfig,
+    StdPortHost, build_aot, compile_workspace_file, fix_plan_workspace, parse_max_safety,
+    pin_workspace, render_target_blocker, render_unit_opt_remarks,
+    render_workspace_diagnostics_with_remarks, run_jit, run_jit_recorded, validate_target_request,
 };
 
 use crate::commands::{BuildArgs, RunArgs, default_cli_caps, write_bytes};
@@ -64,11 +65,15 @@ pub(crate) struct CheckOpts<'a> {
     pub(crate) fix_plan: bool,
     pub(crate) max_safety: Option<&'a str>,
     pub(crate) json: bool,
+    pub(crate) opt: OptLevel,
+    pub(crate) remarks: Option<&'a str>,
+    pub(crate) deny_warnings: bool,
 }
 
-/// Runs `zedc check <file> [--format ...] [--json] [--fix-plan [--max-safety <tier>]] [--verify-pins]`
+/// Runs `zedc check <file> [--format ...] [--json] [--fix-plan [--max-safety <tier>]] [--verify-pins] [--remarks <filter>] [--deny-warnings]`
 /// with automatic multi-unit discovery, capability grant checking, and `@hash` pin verification.
 pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
+    let remark_filter = RemarkFilter::parse(opts.remarks.unwrap_or("none"))?;
     let cfg = PackageConfig {
         verify_pins: opts.verify_pins,
         ..PackageConfig::default()
@@ -87,8 +92,14 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
         let report = fix_plan_workspace(&ws, ceiling, effective_fmt == DiagFormat::Json);
         return Ok(report.rendered);
     }
-    let rendered = ws.render_diagnostics(effective_fmt);
-    if ws.has_errors() {
+    let rendered = render_workspace_diagnostics_with_remarks(
+        &ws,
+        effective_fmt,
+        opts.opt,
+        true,
+        remark_filter,
+    )?;
+    if ws.has_errors() || (opts.deny_warnings && ws.diagnostics.warning_count() > 0) {
         bail!("{rendered}");
     }
     if effective_fmt == DiagFormat::Json {
@@ -117,14 +128,30 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
     }
 }
 
-/// Runs `zedc run <file> ... [--verify-pins]` with multi-unit linking support.
+/// Runs `zedc run <file> ... [--verify-pins] [--remarks <filter>] [--deny-warnings]` with multi-unit linking support.
 pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> {
+    let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
     let cfg = PackageConfig {
         verify_pins,
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(args.file, cfg)?;
+    if args.deny_warnings && ws.diagnostics.warning_count() > 0 {
+        bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
+    }
     let unit = ws.require_compiled()?;
+    if remark_filter.is_enabled() {
+        let remarks = render_unit_opt_remarks(
+            unit,
+            DiagFormat::Plain,
+            args.opt,
+            args.enable_proof_opts,
+            remark_filter,
+        )?;
+        if !remarks.is_empty() {
+            eprint!("{remarks}");
+        }
+    }
     let caps = default_cli_caps();
     let run_cfg = RunConfig {
         stack_limit: args.stack_limit,
@@ -143,7 +170,7 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
     Ok(out.surface)
 }
 
-/// Runs `zedc build <file> -o <out> ... [--target ...] [--backend ...] [--verify-pins]`.
+/// Runs `zedc build <file> -o <out> ... [--target ...] [--backend ...] [--verify-pins] [--remarks <filter>] [--deny-warnings]`.
 pub(crate) fn cmd_build_pkg(
     args: &BuildArgs<'_>,
     verify_pins: bool,
@@ -151,6 +178,7 @@ pub(crate) fn cmd_build_pkg(
     backend: Option<&str>,
     json: bool,
 ) -> Result<String> {
+    let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
     if target.is_some() || backend.is_some() {
         let req_target = target.unwrap_or("cpu");
         if let Err(blocker) = validate_target_request(req_target, backend) {
@@ -165,7 +193,20 @@ pub(crate) fn cmd_build_pkg(
     if ws.has_errors() && json {
         bail!("{}", ws.render_diagnostics(DiagFormat::Json));
     }
+    if args.deny_warnings && ws.diagnostics.warning_count() > 0 {
+        let fmt = if json {
+            DiagFormat::Json
+        } else {
+            DiagFormat::Plain
+        };
+        bail!("{}", ws.render_diagnostics(fmt));
+    }
     let unit = ws.require_compiled()?;
+    let remarks = if remark_filter.is_enabled() {
+        render_unit_opt_remarks(unit, DiagFormat::Plain, args.opt, true, remark_filter)?
+    } else {
+        String::new()
+    };
     let mut bcfg = BuildConfig::new(args.output);
     bcfg.strip = args.strip;
     bcfg.emit_dwarf = args.emit_dwarf;
@@ -174,11 +215,16 @@ pub(crate) fn cmd_build_pkg(
     bcfg.port_caps = default_cli_caps();
     bcfg.output_mode = args.output_mode;
     let built = build_aot(unit, &bcfg)?;
-    Ok(format!(
+    let summary = format!(
         "built {} ({} bytes, stripped={}, dwarf_lines={})",
         built.binary.path.display(),
         built.binary.size_bytes,
         built.binary.stripped,
         built.debug_summary.line_rows,
-    ))
+    );
+    if remarks.is_empty() {
+        Ok(summary)
+    } else {
+        Ok(format!("{}\n{summary}", remarks.trim_end_matches('\n')))
+    }
 }

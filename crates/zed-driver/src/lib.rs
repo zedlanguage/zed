@@ -36,6 +36,7 @@ pub mod pin_workflow;
 pub mod pipeline;
 pub mod prelude;
 mod prelude_scan;
+pub mod remarks;
 mod replay_host;
 pub mod skills;
 pub mod test_runner;
@@ -101,8 +102,9 @@ pub use diag_bridge::{
     resolve_errors_to_docs, syntax_errors_to_docs,
 };
 pub use oracle::{
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, verify_differential,
-    verify_native_parity, verify_port_replay_parity,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport,
+    inspect_compiled_function, verify_differential, verify_native_parity,
+    verify_port_replay_parity,
 };
 pub use pin_ops::{
     PinReport, collect_package_byte_entries, compute_package_bytes_digest, splice_inline_hash_pins,
@@ -116,6 +118,11 @@ pub use pipeline::{
 pub use prelude::{
     PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, embedded_prelude_exports, embedded_prelude_hash,
     might_reference_embedded_prelude, prepare_source_with_prelude,
+};
+pub use remarks::{
+    RemarkFilter, collect_unit_opt_remarks, inspect_compiled_file, inspect_compiled_source,
+    remarks_from_opt_stats, render_inspect_report, render_unit_opt_remarks,
+    render_workspace_diagnostics_with_remarks,
 };
 pub use skills::{
     ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
@@ -139,7 +146,7 @@ pub use workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,
     resolve_unit_file, unit_path_from_file,
 };
-pub use zed_codegen::{AotOutputMode, OptLevel};
+pub use zed_codegen::{AotOutputMode, EmitKind, FuncCodegenInfo, InspectConfig, OptLevel};
 pub use zed_diag::{
     DiagnosticFixPlan, E_TARGET_BLOCKED, RepairSafety, RuleExplain, TargetBlocker,
     TargetBlockerStage,
