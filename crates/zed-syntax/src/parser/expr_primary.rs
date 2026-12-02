@@ -1,7 +1,7 @@
 //! Primary and composite expression parsing (literals, tuples, arrays, records,
 //! blocks, `if`, `match`, `for` comprehensions, and operator functions).
 
-use crate::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, ForGen, MatchArm};
+use crate::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, ForGen, MatchArm, StringPart};
 use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
@@ -26,9 +26,7 @@ impl Parser<'_> {
             }
             TokenKind::StringLit => {
                 self.bump();
-                self.validate_string_interpolations(tok.span);
-                let sym = self.intern_span(tok.span);
-                self.arena.alloc_expr(Expr::String(sym), tok.span)
+                self.parse_string_lit(tok.span)
             }
             TokenKind::Kw(Keyword::True) => {
                 self.bump();
@@ -328,59 +326,100 @@ impl Parser<'_> {
         false
     }
 
-    /// Lexes and parses every direct `${...}` interpolation hole inside a string
-    /// literal with original source offsets and shared nesting-depth protection.
+    /// Parses a string literal expression, retaining decoded literal segments and
+    /// parsed `${...}` hole expressions directly in the outer [`AstArena`].
+    fn parse_string_lit(&mut self, tok_span: zed_span::Span) -> ExprId {
+        let sym = self.intern_span(tok_span);
+        let segments = crate::lexer::extract_string_segments(
+            self.source,
+            tok_span.start.as_usize(),
+            tok_span.end.as_usize(),
+        );
+        if segments.is_empty() {
+            return self.arena.alloc_expr(Expr::String(sym), tok_span);
+        }
+        let mut parts = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match seg {
+                crate::lexer::RawStringSegment::Literal(text) => {
+                    let lit_sym = self.interner.intern(&text);
+                    parts.push(StringPart::Literal(lit_sym));
+                }
+                crate::lexer::RawStringSegment::Hole(hole_start, hole_end) => {
+                    let expr_id = self.parse_string_hole(tok_span.file, hole_start, hole_end);
+                    parts.push(StringPart::Hole(expr_id));
+                }
+            }
+        }
+        self.arena
+            .alloc_expr(Expr::StringInterp { raw: sym, parts }, tok_span)
+    }
+
+    /// Lexes and parses every direct `${...}` interpolation hole inside a
+    /// non-expression string literal with original source offsets and shared depth.
     pub(crate) fn validate_string_interpolations(&mut self, tok_span: zed_span::Span) {
         let holes = crate::lexer::extract_direct_string_holes(
             self.source,
             tok_span.start.as_usize(),
             tok_span.end.as_usize(),
         );
-        if holes.is_empty() {
-            return;
-        }
         for (hole_start, hole_end) in holes {
-            if !self.enter_depth() {
-                return;
-            }
-            let lexed = crate::lexer::lex_hole_slice(
-                tok_span.file,
-                self.source,
-                hole_start,
-                hole_end,
-                self.interner,
-            );
-            let mut sub = Parser::new_at_depth(
-                self.source,
-                &lexed.tokens,
-                self.interner,
-                lexed.errors,
-                self.depth(),
-            );
-            if sub.at_eof() {
-                if sub.errors.is_empty() {
-                    let close_end = (hole_end + 1).min(self.source.len());
-                    let span = zed_span::Span::new(
-                        tok_span.file,
-                        zed_span::BytePos(u32::try_from(hole_end).unwrap_or(u32::MAX)),
-                        zed_span::BytePos(u32::try_from(close_end).unwrap_or(u32::MAX)),
-                    );
-                    sub.push_error(crate::token::SyntaxError::UnexpectedToken {
-                        expected: "expression",
-                        found: "}".to_owned(),
-                        span,
-                    });
-                }
-            } else {
-                let _ = sub.parse_expr();
-                if !sub.at_eof() {
-                    let tok = sub.current();
-                    sub.error_unexpected("`}`", tok);
-                }
-            }
-            self.errors.extend(sub.errors);
-            self.leave_depth();
+            let _ = self.parse_string_hole(tok_span.file, hole_start, hole_end);
         }
+    }
+
+    fn parse_string_hole(
+        &mut self,
+        file: zed_span::FileId,
+        hole_start: usize,
+        hole_end: usize,
+    ) -> ExprId {
+        let hole_span = zed_span::Span::new(
+            file,
+            zed_span::BytePos(u32::try_from(hole_start).unwrap_or(u32::MAX)),
+            zed_span::BytePos(u32::try_from(hole_end).unwrap_or(u32::MAX)),
+        );
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, hole_span);
+        }
+        let lexed =
+            crate::lexer::lex_hole_slice(file, self.source, hole_start, hole_end, self.interner);
+        let arena = std::mem::take(&mut self.arena);
+        let mut sub = Parser::new_with_arena(
+            self.source,
+            &lexed.tokens,
+            self.interner,
+            arena,
+            lexed.errors,
+            self.depth(),
+        );
+        let expr_id = if sub.at_eof() {
+            if sub.errors.is_empty() {
+                let close_end = (hole_end + 1).min(self.source.len());
+                let span = zed_span::Span::new(
+                    file,
+                    zed_span::BytePos(u32::try_from(hole_end).unwrap_or(u32::MAX)),
+                    zed_span::BytePos(u32::try_from(close_end).unwrap_or(u32::MAX)),
+                );
+                sub.push_error(crate::token::SyntaxError::UnexpectedToken {
+                    expected: "expression",
+                    found: "}".to_owned(),
+                    span,
+                });
+            }
+            sub.arena.alloc_expr(Expr::Error, hole_span)
+        } else {
+            let id = sub.parse_expr();
+            if !sub.at_eof() {
+                let tok = sub.current();
+                sub.error_unexpected("`}`", tok);
+            }
+            id
+        };
+        self.arena = sub.arena;
+        self.errors.extend(sub.errors);
+        self.leave_depth();
+        expr_id
     }
 }
 

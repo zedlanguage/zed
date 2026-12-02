@@ -262,6 +262,13 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
             }
             work.push(ImpWork::Expr(*start));
         }
+        Expr::StringInterp { parts, .. } => {
+            for part in parts.iter().rev() {
+                if let zed_syntax::ast::StringPart::Hole(hole) = part {
+                    work.push(ImpWork::Expr(*hole));
+                }
+            }
+        }
         Expr::Tuple(items)
         | Expr::Array(items)
         | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {

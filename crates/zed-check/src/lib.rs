@@ -33,6 +33,7 @@ pub mod infer_decl;
 mod infer_else;
 mod infer_local_decl;
 mod infer_step;
+pub mod interp;
 pub mod join;
 pub mod lit;
 mod match_bind;
@@ -193,6 +194,7 @@ pub(crate) fn seed_prelude_func(
         "int" => (vec![num_ty], int_ty),
         "f64" => (vec![num_ty], f64_ty),
         "f32" => (vec![num_ty], f32_ty),
+        "Utf8String" => (vec![str_ty], str_ty),
         _ => return,
     };
     let fn_ty = env.arena.func(param_tys.iter().copied(), ret_ty);

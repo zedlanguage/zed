@@ -38,6 +38,12 @@ fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
         E::Tuple(xs) | E::Array(xs) | E::Display(DisplayExpr::Set(xs)) => {
             s.extend(xs.iter().rev().copied());
         }
+        E::StringInterp { parts, .. } => {
+            s.extend(parts.iter().rev().filter_map(|p| match *p {
+                zed_syntax::ast::StringPart::Hole(h) => Some(h),
+                zed_syntax::ast::StringPart::Literal(_) => None,
+            }));
+        }
         E::Display(DisplayExpr::Map(ps)) => {
             for &(k, v) in ps.iter().rev() {
                 s.push(v);
@@ -194,5 +200,67 @@ pub(crate) fn visit_expr_resolutions<'a>(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_span::{FileId, Span};
+    use zed_syntax::ast::DeclId;
+    use zed_syntax::parser::parse_module;
+
+    #[test]
+    fn walks_loop_indexed_push_decl_and_interp_preorder() {
+        let src = "\
+dp[k in 0..<4] = k with dp[0] = 0;
+out[0] <- 9;
+type Alias = int;
+@checked
+f(n: int) -> int = {
+    w = loop t {
+        initial x = 0;
+        initial w::frames[t - 1].x = 1;
+        tbl[k in 0..<n] = k with tbl[0] = 0;
+        hist'[t] <- x;
+        msg = \"v=${x}\";
+        if t == 1 { break; };
+        until t >= n;
+    };
+    0
+};
+";
+        let mut interner = Interner::new();
+        let mut parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let s0 = parsed
+            .arena
+            .alloc_stmt(Stmt::Decl(parsed.top_decls[0]), Span::synthetic());
+        let s1 = parsed
+            .arena
+            .alloc_stmt(Stmt::Decl(parsed.top_decls[1]), Span::synthetic());
+        let s2 = parsed
+            .arena
+            .alloc_stmt(Stmt::Decl(parsed.top_decls[2]), Span::synthetic());
+        let s3 = parsed
+            .arena
+            .alloc_stmt(Stmt::Decl(parsed.top_decls[3]), Span::synthetic());
+        let s_missing_decl = parsed
+            .arena
+            .alloc_stmt(Stmt::Decl(DeclId(99_999)), Span::synthetic());
+        let root = parsed.arena.alloc_expr(
+            Expr::Block {
+                stmts: vec![s0, s1, s2, s3, s_missing_decl, StmtId(99_999)],
+                tail: Some(ExprId(99_999)),
+            },
+            Span::synthetic(),
+        );
+        let mut count = 0usize;
+        walk_expr_preorder(&parsed.arena, root, |_| {
+            count += 1;
+            true
+        });
+        assert!(count > 10);
     }
 }

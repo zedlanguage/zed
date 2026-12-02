@@ -368,6 +368,9 @@ pub(crate) fn run_k_ctrl_step(
         KStep::Coll(cs) => run_kcoll_step(ctx, cs, vals),
         KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
         KStep::R3(r3) => run_kr3_step(ctx, *r3, vals),
+        KStep::FinishStringInterp(st) => {
+            crate::elab::lower_interp::finish_kernel_string_interp(ctx, st, vals)
+        }
         other => finish_kterm_step(ctx, other, vals),
     }
 }

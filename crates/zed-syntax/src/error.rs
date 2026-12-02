@@ -145,13 +145,18 @@ pub enum SyntaxError {
         /// Span covering the offending `{ ... }` block.
         span: Span,
     },
-    /// Display literal (`{ x: 1 }`, `{ 1, 2 }`, `{ "a" -> 1 }`) written directly in body position (`design/02-02 §3.1`).
-    #[error("display literal in body position must be parenthesized")]
+    /// Display literal (`{ x: 1 }`, `{ 1, 2 }`, `{ "a" -> 1 }`) or bare ungrouped
+    /// lambda (`{ x -> x }`, `{ (a, b) -> a + b }`) written directly in body
+    /// position (`design/02-02 §3.1`).
+    #[error("display literal or bare lambda in body position must be parenthesized")]
     DisplayInBody {
-        /// Span covering the offending `{ ... }` display.
+        /// Span covering the offending `{ ... }` construct.
         span: Span,
-        /// When `true` (`if`/`for`/`fn` block), the verified repair wraps as `{ ({ ... }) }` instead of `({ ... })`.
+        /// When `true` (`if`/`for`/`fn` block), a display repair wraps as `{ ({ ... }) }` instead of `({ ... })`.
         wrap_in_block: bool,
+        /// Inner expression span when the offending body is a bare ungrouped lambda
+        /// whose verified repair wraps the lambda as `{ (x -> x) }`.
+        lambda_span: Option<Span>,
     },
     /// Mixed map (`k -> v`) and set (`k`) entries inside a single `{ ... }` display (`design/02-02 §3.1`).
     #[error("cannot mix map `k -> v` entries and set elements in one display")]

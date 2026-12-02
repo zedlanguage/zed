@@ -24,7 +24,12 @@ impl Fmt<'_> {
             self.push_char('(');
         }
         match expr {
-            Expr::Int(s) | Expr::Rat(s) | Expr::Float(s) | Expr::String(s) | Expr::Name(s) => {
+            Expr::Int(s)
+            | Expr::Rat(s)
+            | Expr::Float(s)
+            | Expr::String(s)
+            | Expr::StringInterp { raw: s, .. }
+            | Expr::Name(s) => {
                 self.push_sym(*s);
             }
             Expr::Bool(b) => self.push_str(if *b { "true" } else { "false" }),

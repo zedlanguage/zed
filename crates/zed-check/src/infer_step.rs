@@ -86,6 +86,11 @@ pub(crate) enum Step {
         id: ExprId,
         count: usize,
     },
+    FinishStringInterp {
+        id: ExprId,
+        holes: Vec<ExprId>,
+        span: Span,
+    },
     FinishDisplay {
         id: ExprId,
         is_map: bool,

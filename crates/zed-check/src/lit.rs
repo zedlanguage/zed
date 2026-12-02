@@ -2,11 +2,12 @@
 //! across type lowering, occurrence narrowing, and expression synthesis.
 
 use zed_domains::{
-    Bound, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16, Interval,
+    Bound, CanonFloat, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
+    Interval,
 };
 use zed_intern::Interner;
 use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int, Rat};
-use zed_syntax::ast::{AstArena, Expr, ExprId, UnaryOp};
+use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
 use zed_types::{FloatDomain, FloatKind, TypeArena, TypeId};
 
 mod range;
@@ -253,35 +254,11 @@ pub fn lower_builtin_type_name(arena: &mut TypeArena, name: &str) -> Option<Type
     }
 }
 
-/// Unescapes a raw Zed string literal token (`"..."` or `"""..."""`).
+/// Decodes a raw Zed string literal token (`"..."` or `"""..."""`), applying
+/// canonical triple-string dedent (`design/02-01 §6.2`) before escape decoding (`§6.3`).
 #[must_use]
 pub fn unescape_string_lit(raw: &str) -> Option<String> {
-    let inner = if raw.len() >= 6 && raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") {
-        &raw[3..raw.len() - 3]
-    } else if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        &raw[1..raw.len() - 1]
-    } else {
-        raw
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let esc = chars.next()?;
-        match esc {
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            '0' => out.push('\0'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            other => out.push(other),
-        }
-    }
-    Some(out)
+    zed_syntax::decode_string_literal(raw)
 }
 
 /// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact [`Rat`].
@@ -307,4 +284,30 @@ pub fn parse_rat_lit(raw: &str) -> Option<Rat> {
         let num = parse_int_lexeme(body, neg)?;
         Rat::new(num, Int::one()).ok()
     }
+}
+
+/// Rounds `value` to IEEE-754 `kind` (`f64`, `f32`, `f16`, or `bf16`).
+pub(crate) fn round_float(value: f64, kind: FloatKind) -> f64 {
+    match kind {
+        FloatKind::F64 => CanonF64::new(value).to_f64(),
+        FloatKind::F32 => CanonF32::new(value as f32).to_f64(),
+        FloatKind::F16 => CanonF16::from_f64(value).to_f64(),
+        FloatKind::Bf16 => CanonBf16::from_f64(value).to_f64(),
+    }
+}
+
+/// Evaluates a constant floating-point binary operation rounded in format `kind`.
+pub(crate) fn eval_float_bin(op: BinOp, fa: f64, fb: f64, kind: FloatKind) -> Option<f64> {
+    let raw = match (kind, op) {
+        (FloatKind::F32, BinOp::Add) => f64::from(fa as f32 + fb as f32),
+        (FloatKind::F32, BinOp::Sub) => f64::from(fa as f32 - fb as f32),
+        (FloatKind::F32, BinOp::Mul) => f64::from(fa as f32 * fb as f32),
+        (FloatKind::F32, BinOp::Div) => f64::from(fa as f32 / fb as f32),
+        (_, BinOp::Add) => fa + fb,
+        (_, BinOp::Sub) => fa - fb,
+        (_, BinOp::Mul) => fa * fb,
+        (_, BinOp::Div) => fa / fb,
+        _ => return None,
+    };
+    Some(round_float(raw, kind))
 }

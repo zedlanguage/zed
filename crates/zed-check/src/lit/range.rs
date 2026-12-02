@@ -14,7 +14,9 @@ use zed_types::{FloatDomain, FloatKind, TypeId, TypeNode};
 
 use crate::diag::E_INVALID_RANGE;
 use crate::env::TypeEnv;
-use crate::lit::{float_singleton_domain, parse_float_lexeme, parse_int_lexeme};
+use crate::lit::{
+    eval_float_bin, float_singleton_domain, parse_float_lexeme, parse_int_lexeme, round_float,
+};
 
 /// Packed AST bounds for [`lower_range_refinement`].
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +73,7 @@ pub(crate) fn seed_const_bind_defs(
         ast,
         resolved,
         interner,
+        target_float: None,
     };
     let mut memo: FastHashMap<DefId, Option<ConstVal>> = FastHashMap::default();
     for def_id in order {
@@ -125,6 +128,7 @@ fn lower_int_range(
         ast,
         resolved,
         interner,
+        target_float: None,
     };
     let lo = match bound_expr(ast, spec.low) {
         None => Bound::NegInf,
@@ -177,32 +181,32 @@ fn lower_float_range(
         ast,
         resolved,
         interner,
+        target_float: Some(fkind),
     };
-    let lo = match bound_expr(ast, spec.low) {
-        None => None,
-        Some(e) => match eval_range_f64(&ctx, e) {
-            Some(v) => Some(v),
-            None => {
-                return invalid_range_error(
-                    env,
-                    spec.span,
-                    "floating-point range lower bound must be a compile-time numeric constant",
-                );
-            }
-        },
+    let lo = if let Some(e) = bound_expr(ast, spec.low) {
+        let Some(v) = eval_range_f64(&ctx, e) else {
+            return invalid_range_error(
+                env,
+                spec.span,
+                "floating-point range lower bound must be a compile-time numeric constant",
+            );
+        };
+        Some(v)
+    } else {
+        None
     };
     let hi = match (spec.kind, bound_expr(ast, spec.high)) {
         (RangeKind::Open, _) | (_, None) => None,
-        (RangeKind::Through | RangeKind::Below, Some(e)) => match eval_range_f64(&ctx, e) {
-            Some(v) => Some(v),
-            None => {
+        (RangeKind::Through | RangeKind::Below, Some(e)) => {
+            let Some(v) = eval_range_f64(&ctx, e) else {
                 return invalid_range_error(
                     env,
                     spec.span,
                     "floating-point range upper bound must be a compile-time numeric constant",
                 );
-            }
-        },
+            };
+            Some(v)
+        }
     };
     let range_ty = env.arena.float(build_float_range(fkind, spec.kind, lo, hi));
     if range_ty == env.arena.never {
@@ -225,6 +229,7 @@ struct ConstEvalCtx<'a> {
     ast: &'a AstArena,
     resolved: &'a ResolvedUnit,
     interner: &'a Interner,
+    target_float: Option<FloatKind>,
 }
 
 fn eval_range_int(ctx: &ConstEvalCtx<'_>, root: ExprId) -> Option<Int> {
@@ -323,13 +328,19 @@ fn step_const_expr(
                 .and_then(|t| parse_int_lexeme(t, false))
                 .map(ConstVal::Int),
         ),
-        Some(Expr::Float(s)) => vals.push(
-            ctx.interner
-                .resolve(*s)
-                .and_then(|t| parse_float_lexeme(t, false))
-                .filter(|(x, _)| !x.is_nan())
-                .map(|(x, k)| ConstVal::Float(x, k)),
-        ),
+        Some(Expr::Float(s)) => vals.push(ctx.interner.resolve(*s).and_then(|t| {
+            let (x, k) = parse_float_lexeme(t, false)?;
+            let eff = if t.ends_with("f64")
+                || t.ends_with("f32")
+                || t.ends_with("f16")
+                || t.ends_with("bf16")
+            {
+                k
+            } else {
+                ctx.target_float.unwrap_or(k)
+            };
+            (!x.is_nan()).then(|| ConstVal::Float(round_float(x, eff), eff))
+        })),
         Some(Expr::Name(_)) => match ctx.resolved.expr_resolution(eid) {
             Some(Resolution::Single(d)) if seed_mode => work.push(EvalStep::Def(*d)),
             Some(Resolution::Single(d)) => {
@@ -408,13 +419,9 @@ fn eval_const_bin(op: BinOp, lhs: Option<ConstVal>, rhs: Option<ConstVal>) -> Op
                 (Some(k), None) | (None, Some(k)) => k,
                 _ => return None,
             };
-            let res = match op {
-                BinOp::Add => fa + fb,
-                BinOp::Sub => fa - fb,
-                BinOp::Mul => fa * fb,
-                BinOp::Div => fa / fb,
-                _ => return None,
-            };
+            let fa = round_float(fa, kind);
+            let fb = round_float(fb, kind);
+            let res = eval_float_bin(op, fa, fb, kind)?;
             (!res.is_nan()).then_some(ConstVal::Float(res, kind))
         }
     }

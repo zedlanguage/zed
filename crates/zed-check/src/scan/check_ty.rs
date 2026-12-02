@@ -320,7 +320,7 @@ fn peek_visit_expr(
             });
         }
         Some(Expr::Bool(_)) => vals.push(env.arena.bool_ty),
-        Some(Expr::String(_)) => vals.push(env.arena.str_ty),
+        Some(Expr::String(_) | Expr::StringInterp { .. }) => vals.push(env.arena.str_ty),
         Some(Expr::Atom(sym)) => vals.push(env.arena.atom(*sym)),
         Some(Expr::Name(sym)) => {
             let ty = env

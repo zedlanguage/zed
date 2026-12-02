@@ -44,16 +44,8 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
             s.extend([*c].into_iter().chain(args.iter().filter_map(|a| a.value)));
         }
         E::Tuple(xs) | E::Array(xs) => s.extend(xs.iter().copied()),
-        E::Display(d) => match d {
-            zed_syntax::ast::DisplayExpr::Empty => {}
-            zed_syntax::ast::DisplayExpr::Set(xs) => s.extend(xs.iter().copied()),
-            zed_syntax::ast::DisplayExpr::Map(es) => {
-                for &(k, v) in es {
-                    s.push(k);
-                    s.push(v);
-                }
-            }
-        },
+        E::StringInterp { parts, .. } => push_interp_children(parts, s),
+        E::Display(d) => push_display_children(d, s),
         E::Record(fs) => s.extend(fs.iter().filter_map(|f| f.value)),
         E::Lambda { params, body } => {
             s.extend(params.iter().filter_map(|p| p.default).chain([*body]));
@@ -93,6 +85,27 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
         | E::Atom(_)
         | E::OpFunc(_)
         | E::Error => {}
+    }
+}
+
+fn push_interp_children(parts: &[zed_syntax::ast::StringPart], stack: &mut Vec<ExprId>) {
+    for part in parts {
+        if let zed_syntax::ast::StringPart::Hole(h) = *part {
+            stack.push(h);
+        }
+    }
+}
+
+fn push_display_children(display: &zed_syntax::ast::DisplayExpr, stack: &mut Vec<ExprId>) {
+    match display {
+        zed_syntax::ast::DisplayExpr::Empty => {}
+        zed_syntax::ast::DisplayExpr::Set(xs) => stack.extend(xs.iter().copied()),
+        zed_syntax::ast::DisplayExpr::Map(es) => {
+            for &(k, v) in es {
+                stack.push(k);
+                stack.push(v);
+            }
+        }
     }
 }
 

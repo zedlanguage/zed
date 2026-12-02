@@ -406,3 +406,48 @@ f_one() = if g_false(3) { 1 / 0 };
     assert_eq!(st_ok.metrics.max_check_executions, 1);
     assert_eq!(st_ok.metrics.pruned_nodes, 2);
 }
+
+#[test]
+fn string_interp_pe_folds_pure_holes_and_residualizes_overloads_and_atoms() {
+    let mut interner = Interner::new();
+
+    // 1. Pure prelude-only interpolation folds at compile time and prunes dead guard branch.
+    let pure_src = "\
+tag = \"zed\";
+label(s: Utf8String) -> Utf8String = \"[${s}]\";
+main() -> Utf8String = if label(tag) == \"[zed]\" { \"ok:${Utf8String(tag)}\" } else { \"bad\" };
+";
+    let st_pure =
+        compile_unit_interleaved(FileId(38), pure_src, &mut interner, StageLimits::default())
+            .expect("pure interp stages");
+    assert!(!st_pure.typed.has_errors(), "{:?}", st_pure.typed.diags);
+    assert!(st_pure.elaborated.is_some());
+    assert!(st_pure.metrics.pruned_nodes >= 1);
+
+    // 2. Impure `Utf8String` overload transitively marks caller impure; user overload residualizes cleanly.
+    let impure_src = "\
+Utf8String(n: int) -> Utf8String = { r = { v: n }; if r.v > 0 { \"pos\" } else { \"neg\" } };
+fmt_n(n: int) -> Utf8String = \"n=${n}\";
+main() -> Utf8String = fmt_n(5);
+";
+    let st_imp = compile_unit_interleaved(
+        FileId(39),
+        impure_src,
+        &mut interner,
+        StageLimits::default(),
+    )
+    .expect("impure interp stages");
+    assert!(!st_imp.typed.has_errors(), "{:?}", st_imp.typed.diags);
+    assert!(st_imp.elaborated.is_some());
+
+    // 3. Atom-valued hole residualizes safely without mis-folding.
+    let atom_src = "\
+maybe(b: bool) -> Utf8String | #err = if b { #err } else { \"ok\" };
+main() -> Utf8String = (\"v=${maybe(true)}\") else #err -> \"caught\";
+";
+    let st_atom =
+        compile_unit_interleaved(FileId(40), atom_src, &mut interner, StageLimits::default())
+            .expect("atom interp stages");
+    assert!(!st_atom.typed.has_errors(), "{:?}", st_atom.typed.diags);
+    assert!(st_atom.elaborated.is_some());
+}

@@ -17,6 +17,7 @@ use crate::infer_else::step_else_and_match;
 use crate::infer_local_decl::step_local_decl;
 pub(crate) use crate::infer_step::{CallableFrame, Step};
 use crate::infer_step::{enter_display_expr, is_any_synth_expr, push_synth_rev};
+use crate::interp::enter_string_interp;
 use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
 use crate::record_expr::{step_record_expr, try_enter_record_or_with};
@@ -279,6 +280,7 @@ fn enter_expr(
             record(env, id, ty, vals);
         }
         Expr::String(_) => record(env, id, env.arena.str_ty, vals),
+        Expr::StringInterp { parts, .. } => enter_string_interp(id, parts, span, work),
         Expr::Bool(b) => record(env, id, env.arena.bool_lit(*b), vals),
         Expr::Atom(sym) => {
             let ty = env.arena.atom(*sym);

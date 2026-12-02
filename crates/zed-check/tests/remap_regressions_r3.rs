@@ -391,17 +391,17 @@ f(m: Map(int, Map(int, int))) -> Map(int, Map(int, int)) =
     // 4b. Closure-operand atom bubbling across `group`/`rekey`/`where`/`map` (and positive handling).
     let bad_fn_atom = r#"
 f(m: Map(int, int), c: bool) -> Map(int, Map(int, int)) =
-    m.group(if c { (v: int) -> v } else { #err });
+    m.group(if c { ((v: int) -> v) } else { #err });
 "#;
     let (_, _, ty_fa) = check_module_source(FileId(0), bad_fn_atom, &mut interner);
     assert!(ty_fa.has_errors(), "closure operand #err must bubble");
     let ok_fn_atom = r#"
 main() -> int = {
     m = Map((1, 10), (2, 20));
-    g = m.group(if false { (v: int) -> v } else { #err }) else #err -> Map();
+    g = m.group(if false { ((v: int) -> v) } else { #err }) else #err -> Map();
     r = m.rekey(#err) else #err -> Map();
-    w = m.where(if false { (v: int) -> v > 0 } else { #err }) else #err -> Map();
-    p = m.map(if false { (v: int) -> v + 1 } else { #err }) else #err -> Map();
+    w = m.where(if false { ((v: int) -> v > 0) } else { #err }) else #err -> Map();
+    p = m.map(if false { ((v: int) -> v + 1) } else { #err }) else #err -> Map();
     g.count + r.count + w.count + p.count
 };
 "#;

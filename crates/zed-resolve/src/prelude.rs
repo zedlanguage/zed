@@ -90,8 +90,24 @@ pub const STANDARD_PRELUDE_TYPES: &[&str] = &[
 
 /// Standard overloadable prelude functions registered in the default Zed prelude.
 pub const STANDARD_PRELUDE_FUNCS: &[&str] = &[
-    "abs", "min", "max", "len", "map", "where", "foldl", "foldr", "round", "floor", "ceil",
-    "trunc", "show", "print", "int", "f64", "f32",
+    "abs",
+    "min",
+    "max",
+    "len",
+    "map",
+    "where",
+    "foldl",
+    "foldr",
+    "round",
+    "floor",
+    "ceil",
+    "trunc",
+    "show",
+    "print",
+    "int",
+    "f64",
+    "f32",
+    "Utf8String",
 ];
 
 /// Sorted canonical list of public export names exposed by the embedded standard prelude.

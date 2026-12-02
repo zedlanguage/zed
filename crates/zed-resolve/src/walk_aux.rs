@@ -3,7 +3,8 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Decl, DeclId, Param, Pat, PatField, PatId, Type, TypeId, TypeParamDecl,
+    BindTarget, Decl, DeclId, ExprId, Param, Pat, PatField, PatId, StringPart, Type, TypeId,
+    TypeParamDecl,
 };
 
 use crate::model::{DefKind, Namespace, Resolution, ResolveError, UnitId, Visibility};
@@ -423,6 +424,31 @@ fn push_pat_slice(pats: &[PatId], allow_or_rebind: bool, work: &mut Vec<Work>) {
             id,
             allow_or_rebind,
         });
+    }
+}
+
+impl WalkCtx<'_> {
+    pub(crate) fn step_string_interp(
+        &mut self,
+        id: ExprId,
+        parts: &[StringPart],
+        work: &mut Vec<Work>,
+    ) {
+        if let Some(sym) = self.interner.get("Utf8String")
+            && let Some(res) = self.env.lookup_value(sym)
+        {
+            match res {
+                Resolution::Single(d) => self.mark_def_read(d),
+                Resolution::Overload(s) => self.mark_overload_set_read(s),
+                _ => {}
+            }
+            let _ = self.expr_res.insert(id.0, res);
+        }
+        for part in parts.iter().rev() {
+            if let StringPart::Hole(hole) = part {
+                work.push(Work::Expr(*hole));
+            }
+        }
     }
 }
 

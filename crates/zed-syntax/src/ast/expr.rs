@@ -202,6 +202,15 @@ pub struct Param {
     pub span: Span,
 }
 
+/// Single segment inside an interpolated string literal (`"a${e1}b"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringPart {
+    /// Decoded literal text segment (after canonical triple-string dedent and escape decoding).
+    Literal(SymId),
+    /// Parsed interpolation hole expression (`${expr}`) preserving original source spans.
+    Hole(ExprId),
+}
+
 /// Surface expression stored in [`super::AstArena`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
@@ -213,6 +222,14 @@ pub enum Expr {
     Float(SymId),
     /// String literal stored as interned raw token text.
     String(SymId),
+    /// Interpolated string literal retaining raw token spelling for formatting
+    /// alongside decoded literal segments and parsed hole expressions (`design/02-01 §6.4`).
+    StringInterp {
+        /// Original raw token spelling for lossless formatting round-trip.
+        raw: SymId,
+        /// Ordered literal and hole segments (`>= 1` hole).
+        parts: Vec<StringPart>,
+    },
     /// Boolean literal.
     Bool(bool),
     /// Identifier reference.

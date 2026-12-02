@@ -21,7 +21,7 @@ pub mod token;
 // consumed by `zed-check` and `zed-driver`.
 pub use compat::{AstArena, BinOp, Decl, DeclId, Expr, ExprId};
 pub use error::SyntaxError;
-pub use lexer::{Lexed, lex, lex_recovering};
+pub use lexer::{Lexed, decode_string_literal, lex, lex_recovering};
 pub use token::{FloatSuffix, Keyword, Token, TokenKind};
 
 // Ergonomic re-exports for the modular L0–L2+ surface frontend, diagnostics, and M0-03 tools.

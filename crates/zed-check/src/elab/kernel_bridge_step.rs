@@ -137,6 +137,7 @@ pub(crate) enum KStep {
     Coll(KCollStep),
     Remap(Box<KRemapStep>),
     R3(Box<KR3Step>),
+    FinishStringInterp(crate::elab::lower_interp::KInterpStep),
 }
 
 pub(crate) fn emit_kint(
@@ -372,7 +373,7 @@ pub(crate) fn emit_kprelude(
             },
             span,
         )),
-        ("int" | "f64" | "f32", [x]) if identity_ok => Ok(*x),
+        ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",
             span,

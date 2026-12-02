@@ -142,6 +142,13 @@ impl LoopWalker<'_> {
                     self.push_expr(item, in_nested_for);
                 }
             }
+            Expr::StringInterp { parts, .. } => {
+                for part in parts {
+                    if let super::StringPart::Hole(h) = *part {
+                        self.push_expr(h, in_nested_for);
+                    }
+                }
+            }
             Expr::Record(fields) => {
                 for f in fields {
                     if let Some(v) = f.value {

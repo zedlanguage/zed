@@ -7,8 +7,11 @@
 mod literal;
 mod nfc;
 mod nfc_tables;
+mod string_decode;
 mod string_rules;
 
+pub use string_decode::decode_string_literal;
+pub(crate) use string_decode::{RawStringSegment, extract_string_segments};
 pub(crate) use string_rules::{extract_direct_string_holes, lex_hole_slice};
 
 use zed_intern::Interner;

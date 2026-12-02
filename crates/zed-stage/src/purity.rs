@@ -29,6 +29,12 @@ pub(crate) fn is_expr_syntactically_pure(ast: &AstArena, root: ExprId) -> bool {
             | Expr::Name(_) => {}
             Expr::Unary { operand, .. } | Expr::Is { expr: operand, .. } => stack.push(*operand),
             Expr::Binary { lhs, rhs, .. } => stack.extend([*lhs, *rhs]),
+            Expr::StringInterp { parts, .. } => {
+                stack.extend(parts.iter().filter_map(|p| match *p {
+                    zed_syntax::ast::StringPart::Hole(h) => Some(h),
+                    zed_syntax::ast::StringPart::Literal(_) => None,
+                }));
+            }
             Expr::If {
                 cond,
                 then_branch,
@@ -86,20 +92,35 @@ pub(crate) fn propagate_transitive_impurity(
             }
         }
         while let Some(eid) = stack.pop() {
-            if let Some(Expr::Call { callee, .. }) = ast.expr(eid) {
-                let res = resolved
-                    .expr_resolution(eid)
-                    .or_else(|| resolved.expr_resolution(*callee));
-                if !record_call_purity_edges(
-                    fn_def,
-                    res,
-                    resolved,
-                    interner,
-                    funcs,
-                    &mut callers_of,
-                ) {
-                    is_impure = true;
+            match ast.expr(eid) {
+                Some(Expr::Call { callee, .. }) => {
+                    let res = resolved
+                        .expr_resolution(eid)
+                        .or_else(|| resolved.expr_resolution(*callee));
+                    if !record_call_purity_edges(
+                        fn_def,
+                        res,
+                        resolved,
+                        interner,
+                        funcs,
+                        &mut callers_of,
+                    ) {
+                        is_impure = true;
+                    }
                 }
+                Some(Expr::StringInterp { .. }) => {
+                    if !record_call_purity_edges(
+                        fn_def,
+                        resolved.expr_resolution(eid),
+                        resolved,
+                        interner,
+                        funcs,
+                        &mut callers_of,
+                    ) {
+                        is_impure = true;
+                    }
+                }
+                _ => {}
             }
             push_expr_children(ast, eid, &mut stack);
         }
@@ -151,7 +172,7 @@ fn is_pure_prelude_def(resolved: &ResolvedUnit, interner: &Interner, def_id: Def
         matches!(info.kind, DefKind::Prelude { is_func: true })
             && matches!(
                 interner.resolve(info.name),
-                Some("abs" | "min" | "max" | "len")
+                Some("abs" | "min" | "max" | "len" | "Utf8String")
             )
     })
 }

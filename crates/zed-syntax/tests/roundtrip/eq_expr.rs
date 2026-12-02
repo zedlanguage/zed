@@ -76,6 +76,34 @@ fn push_expr_eq(
         | (Some(Expr::Name(x)), Some(Expr::Name(y)))
         | (Some(Expr::Atom(x)), Some(Expr::Atom(y))) => x == y,
         (Some(Expr::Bool(x)), Some(Expr::Bool(y))) => x == y,
+        (
+            Some(Expr::StringInterp { raw: r1, parts: p1 }),
+            Some(Expr::StringInterp { raw: r2, parts: p2 }),
+        ) => {
+            if r1 != r2 || p1.len() != p2.len() {
+                return false;
+            }
+            for (s1, s2) in p1.iter().zip(p2) {
+                match (s1, s2) {
+                    (
+                        zed_syntax::ast::StringPart::Literal(x),
+                        zed_syntax::ast::StringPart::Literal(y),
+                    ) => {
+                        if x != y {
+                            return false;
+                        }
+                    }
+                    (
+                        zed_syntax::ast::StringPart::Hole(x),
+                        zed_syntax::ast::StringPart::Hole(y),
+                    ) => {
+                        work.push(EqTask::Expr(*x, *y));
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
         (Some(Expr::OpFunc(x)), Some(Expr::OpFunc(y))) => x == y,
         (Some(Expr::This), Some(Expr::This)) | (Some(Expr::Error), Some(Expr::Error)) => true,
         (Some(Expr::Unary { op: o1, operand: x }), Some(Expr::Unary { op: o2, operand: y })) => {

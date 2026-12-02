@@ -118,6 +118,9 @@ fn run_step(
         LowerStep::Coll(cs) => crate::elab::lower_expr_coll::run_coll_step(ctx, cs, vals),
         LowerStep::Remap(rs) => crate::elab::lower_remap::run_remap_step(ctx, *rs, vals),
         LowerStep::R3(r3) => crate::elab::lower_r3_ops::run_r3_step(ctx, *r3, vals),
+        LowerStep::FinishStringInterp(st) => {
+            crate::elab::lower_interp::finish_zir_string_interp(ctx, st, vals)
+        }
         other => step_control_flow(ctx, other, work, vals),
     }
 }

@@ -39,6 +39,9 @@ pub(crate) fn enter_expr(
         Expr::Rat(sym) => emit_rat_lit(ctx, sym, fact, span, vals),
         Expr::Float(sym) => emit_float_lit(ctx, sym, fact, span, vals),
         Expr::String(sym) => emit_str_lit(ctx, sym, fact, span, vals),
+        Expr::StringInterp { parts, .. } => {
+            crate::elab::lower_interp::enter_zir_string_interp(ctx, eid, parts, fact, span, work)
+        }
         Expr::Bool(b) => {
             let v = ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span);
             vals.push(v);

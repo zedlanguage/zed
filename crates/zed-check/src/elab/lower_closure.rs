@@ -198,6 +198,26 @@ fn visit_expr(
                 scratch.record_free(*def_id, &mut captures.free_defs);
             }
         }
+        Expr::StringInterp { parts, .. } => {
+            match inputs.resolved.expr_resolution(eid) {
+                Some(Resolution::Single(def_id)) if inputs.outer_locals.contains_key(def_id) => {
+                    scratch.record_free(*def_id, &mut captures.free_defs);
+                }
+                Some(Resolution::Overload(set_id)) => {
+                    for &def_id in inputs.resolved.overload_candidates(*set_id) {
+                        if inputs.outer_locals.contains_key(&def_id) {
+                            scratch.record_free(def_id, &mut captures.free_defs);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for p in parts.iter().rev() {
+                if let zed_syntax::ast::StringPart::Hole(h) = *p {
+                    scratch.work.push(CapWork::Expr(h));
+                }
+            }
+        }
         Expr::Unary { operand, .. }
         | Expr::Is { expr: operand, .. }
         | Expr::Field {
@@ -269,6 +289,8 @@ type Unused = int;
 f(xs: [int], r: { a: int }, c1: int, c2: int, c3: int, c4: int, c5: int, c6: int) -> int = {
     g = () -> {
         ;
+        @checked
+        k_annot = c1;
         local k = 1;
         h(z: int) -> int = k + z;
         _ = match r { { a } -> a };

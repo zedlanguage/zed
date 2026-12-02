@@ -332,6 +332,9 @@ fn collect_direct_callees(
                     expr_work.extend(sinfo.fields.iter().filter_map(|f| f.default));
                 }
             }
+            if let Some(plans) = typed.interp_holes(eid) {
+                out.defs.extend(plans.iter().filter_map(|p| p.callee));
+            }
             if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
                 out.defs.push(*def_id);
             }
@@ -402,6 +405,12 @@ fn push_expr_children(
         | Expr::Array(items)
         | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             exprs.extend(items.iter().copied());
+        }
+        Expr::StringInterp { parts, .. } => {
+            exprs.extend(parts.iter().filter_map(|p| match *p {
+                zed_syntax::ast::StringPart::Hole(h) => Some(h),
+                zed_syntax::ast::StringPart::Literal(_) => None,
+            }));
         }
         Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
             for &(k, v) in entries {

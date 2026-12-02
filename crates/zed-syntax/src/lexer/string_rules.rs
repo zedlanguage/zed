@@ -4,6 +4,7 @@
 use zed_intern::Interner;
 use zed_span::FileId;
 
+use super::string_decode::analyze_triple_dedent;
 use super::{Lexed, Scanner, make_span, make_tok};
 use crate::token::{SyntaxError, TokenKind};
 
@@ -55,19 +56,15 @@ pub(super) fn validate_triple_string_dedent(
     errors: &mut Vec<SyntaxError>,
 ) {
     let bytes = src.as_bytes();
-    let Some(first_line_start) = opening_break_end(bytes, open_end, close_start) else {
+    let Some(dedent) = analyze_triple_dedent(bytes, open_end, close_start) else {
         return;
     };
-    let mut close_line_start = close_start;
-    while close_line_start > first_line_start
-        && !matches!(bytes[close_line_start - 1], b'\n' | b'\r')
-    {
-        close_line_start -= 1;
-    }
-    let prefix = &bytes[close_line_start..close_start];
-    if prefix.is_empty() || !prefix.iter().all(|&b| b == b' ' || b == b'\t') {
+    if dedent.prefix.is_empty() {
         return;
     }
+    let first_line_start = dedent.first_line_start;
+    let close_line_start = dedent.close_line_start;
+    let prefix = dedent.prefix;
     for &line_start in outside_line_starts {
         if line_start < first_line_start || line_start >= close_line_start {
             continue;
@@ -92,17 +89,6 @@ pub(super) fn validate_triple_string_dedent(
                 span: make_span(file, line_start, err_end),
             });
         }
-    }
-}
-
-fn opening_break_end(bytes: &[u8], open_end: usize, close_start: usize) -> Option<usize> {
-    if open_end >= close_start {
-        return None;
-    }
-    match bytes[open_end] {
-        b'\r' if open_end + 1 < close_start && bytes[open_end + 1] == b'\n' => Some(open_end + 2),
-        b'\n' | b'\r' => Some(open_end + 1),
-        _ => None,
     }
 }
 

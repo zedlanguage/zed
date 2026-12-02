@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{
-    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Param, Pat, PatField, PatId, Stmt,
-    StmtId, StructField, Type, TypeId,
+    AstArena, BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Param, Pat, PatField,
+    PatId, Stmt, StmtId, StringPart, StructField, Type, TypeId,
 };
 
 use crate::export_hash_gen::{
@@ -25,6 +25,7 @@ pub(crate) struct RefCollectEnv<'a> {
     pub(crate) unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
     pub(crate) top_non_local: &'a FastHashSet<SymId>,
     pub(crate) local_syms: &'a FastHashMap<SymId, usize>,
+    pub(crate) utf8_string_sym: Option<SymId>,
 }
 
 pub(crate) enum RefWork {
@@ -256,14 +257,24 @@ fn push_ref_expr(
 ) {
     match expr {
         Expr::Name(s) => push_unshadowed(*s, alpha, out),
+        Expr::StringInterp { parts, .. } => {
+            if let Some(utf8_sym) = env.utf8_string_sym {
+                push_unshadowed(utf8_sym, alpha, out);
+            }
+            for part in parts.iter().rev() {
+                if let StringPart::Hole(e) = part {
+                    work.push(RefWork::Expr(*e));
+                }
+            }
+        }
         Expr::InfixCall { op, lhs, rhs } => {
             push_unshadowed(*op, alpha, out);
             work.push(RefWork::Expr(*rhs));
             work.push(RefWork::Expr(*lhs));
         }
-        Expr::Call { callee, args } => {
+        Expr::Call { callee: base, args } | Expr::WithFacet { base, args, .. } => {
             push_call_arg_refs(args, alpha, out, work);
-            work.push(RefWork::Expr(*callee));
+            work.push(RefWork::Expr(*base));
         }
         Expr::MethodCall {
             receiver,
@@ -280,10 +291,6 @@ fn push_ref_expr(
             }
             push_call_arg_refs(args, alpha, out, work);
             work.push(RefWork::Expr(*receiver));
-        }
-        Expr::WithFacet { base, args, .. } => {
-            push_call_arg_refs(args, alpha, out, work);
-            work.push(RefWork::Expr(*base));
         }
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
             if !is_unit_alias_receiver(arena, *receiver, alpha, env) {
@@ -302,31 +309,9 @@ fn push_ref_expr(
         }
         Expr::Block { stmts, tail } => {
             work.push(RefWork::PopScope);
-            if let Some(t) = tail {
-                work.push(RefWork::Expr(*t));
-            }
-            for &s in stmts.iter().rev() {
-                work.push(RefWork::Stmt(s));
-            }
+            work.extend(tail.map(RefWork::Expr));
+            work.extend(stmts.iter().rev().copied().map(RefWork::Stmt));
             work.push(RefWork::PushScope);
-        }
-        Expr::Is {
-            expr: operand, ty, ..
-        } => {
-            work.push(RefWork::Type(*ty));
-            work.push(RefWork::Expr(*operand));
-        }
-        Expr::Unary { operand, .. }
-        | Expr::ReadFacet {
-            receiver: operand, ..
-        } => work.push(RefWork::Expr(*operand)),
-        Expr::Binary { lhs, rhs, .. }
-        | Expr::Index {
-            receiver: lhs,
-            index: rhs,
-        } => {
-            work.push(RefWork::Expr(*rhs));
-            work.push(RefWork::Expr(*lhs));
         }
         other => push_ref_expr_ctrl(other, work),
     }
@@ -349,23 +334,37 @@ fn push_call_arg_refs(
 
 fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
     match expr {
+        Expr::Is {
+            expr: operand, ty, ..
+        } => {
+            work.push(RefWork::Type(*ty));
+            work.push(RefWork::Expr(*operand));
+        }
+        Expr::Unary { operand, .. }
+        | Expr::ReadFacet {
+            receiver: operand, ..
+        } => work.push(RefWork::Expr(*operand)),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Index {
+            receiver: lhs,
+            index: rhs,
+        } => {
+            work.push(RefWork::Expr(*rhs));
+            work.push(RefWork::Expr(*lhs));
+        }
         Expr::Range { start, end, .. } => {
             work.extend(end.map(RefWork::Expr));
             work.push(RefWork::Expr(*start));
         }
-        Expr::Tuple(items) | Expr::Array(items) => {
+        Expr::Tuple(items) | Expr::Array(items) | Expr::Display(DisplayExpr::Set(items)) => {
             work.extend(items.iter().rev().copied().map(RefWork::Expr));
         }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
-            work.extend(items.iter().rev().copied().map(RefWork::Expr));
-        }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
+        Expr::Display(DisplayExpr::Map(entries)) => {
             for &(k, v) in entries.iter().rev() {
                 work.push(RefWork::Expr(v));
                 work.push(RefWork::Expr(k));
             }
         }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         Expr::Lambda { params, body } => push_callable_refs(params, None, *body, work),
         Expr::If {
             cond,
@@ -475,21 +474,15 @@ fn push_ref_pat(pat: &Pat, alpha: &mut AlphaScope, out: &mut Vec<SymId>, work: &
             work.extend(items.iter().rev().copied().map(RefWork::Pat));
         }
         Pat::List { items, rest } => {
-            if let Some(sym) = rest {
-                work.push(RefWork::Bind(*sym));
-            }
+            work.extend(rest.map(RefWork::Bind));
             work.extend(items.iter().rev().copied().map(RefWork::Pat));
         }
         Pat::Is { binder, ty } => {
-            if let Some(sym) = binder {
-                work.push(RefWork::Bind(*sym));
-            }
+            work.extend(binder.map(RefWork::Bind));
             work.push(RefWork::Type(*ty));
         }
         Pat::Range { low, high, .. } => {
-            if let Some(hi) = high {
-                work.push(RefWork::Pat(*hi));
-            }
+            work.extend(high.map(RefWork::Pat));
             work.push(RefWork::Pat(*low));
         }
         _ => {}

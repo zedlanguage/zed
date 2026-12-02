@@ -8,10 +8,12 @@ use std::hint::black_box;
 use std::path::Path;
 
 use zed_benchkit::{
-    CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport, check_scaling,
+    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
+use zed_syntax::decode_string_literal;
 use zed_syntax::diag::syntax_errors_to_diags;
 use zed_syntax::format::{format_expr, format_module};
 use zed_syntax::lexer::lex;
@@ -150,6 +152,33 @@ fn generate_display_and_brace_program(n: usize) -> String {
              }}"
         );
     }
+    out
+}
+
+fn generate_triple_dedent_and_interp_program(n: usize) -> String {
+    let mut out = String::with_capacity(n * 180 + 64);
+    for i in 0..n {
+        let _ = writeln!(
+            out,
+            "s{i}(x: Utf8String, y: Utf8String) -> Utf8String = \"\"\"\n\
+               \x20\x20\x20\x20line_a_{i} ${{x}}\n\
+               \x20\x20\x20\x20  line_b_{i} ${{y}}\n\
+               \x20\x20\x20\x20\"\"\";\n\
+             d{i} = \"\"\"\n\
+               \x20\x20\x20\x20plain_{i}\\n\\t\\u{{00E9}}\n\
+               \x20\x20\x20\x20\"\"\";"
+        );
+    }
+    out
+}
+
+fn generate_triple_string_lines(n: usize) -> String {
+    let mut out = String::with_capacity(n * 32 + 16);
+    out.push_str("\"\"\"\n");
+    for i in 0..n {
+        let _ = writeln!(out, "    item_{i}_text\\t\\$");
+    }
+    out.push_str("    \"\"\"");
     out
 }
 
@@ -405,4 +434,71 @@ fn zed_syntax_scaling_suite() {
     )
     .unwrap();
     report_and_assert(&display_rep);
+
+    // Triple-quoted dedent decoding scales linearly O(n) in CPU instructions and heap bytes.
+    let dedent_rep = check_scaling(
+        "zed_syntax_triple_string_dedent",
+        1_000,
+        3,
+        generate_triple_string_lines,
+        |raw| {
+            let decoded = decode_string_literal(raw).expect("valid triple string");
+            black_box(decoded.len());
+        },
+    )
+    .unwrap();
+    dedent_rep
+        .assert_bytes(BytesExpectation::MustAllocate)
+        .unwrap();
+    dedent_rep
+        .assert_work(WorkExpectation::Linear { min_ratio: 5.0 })
+        .unwrap();
+    report_and_assert(&dedent_rep);
+
+    // Interpolated triple-string parse + format scales linearly O(n).
+    let interp_rep = check_scaling(
+        "zed_syntax_parse_format_triple_interp",
+        150,
+        3,
+        generate_triple_dedent_and_interp_program,
+        |src| {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
+            black_box(text.len());
+        },
+    )
+    .unwrap();
+    interp_rep
+        .assert_bytes(BytesExpectation::MustAllocate)
+        .unwrap();
+    interp_rep
+        .assert_work(WorkExpectation::Linear { min_ratio: 5.0 })
+        .unwrap();
+    report_and_assert(&interp_rep);
+
+    // Negative control: quadratic string scan workload MUST fail the scaling check.
+    let quad_ctrl = check_scaling(
+        "zed_syntax_quadratic_negative_control",
+        100,
+        3,
+        generate_triple_string_lines,
+        |raw| {
+            let bytes = raw.as_bytes();
+            let mut acc = 0u64;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                for &b in bytes {
+                    acc = acc.wrapping_add(u64::from(b));
+                }
+                i += 64;
+            }
+            black_box(acc);
+        },
+    );
+    assert!(
+        quad_ctrl.is_err(),
+        "negative control must reject O(n^2) workload, got: {quad_ctrl:?}"
+    );
 }

@@ -6,6 +6,7 @@
 
 mod decl;
 mod display;
+mod display_lookahead;
 mod expr;
 mod expr_postfix;
 mod expr_primary;
@@ -141,6 +142,17 @@ impl<'a> Parser<'a> {
         errors: Vec<SyntaxError>,
         depth: u32,
     ) -> Self {
+        Self::new_with_arena(source, tokens, interner, AstArena::new(), errors, depth)
+    }
+
+    pub(crate) fn new_with_arena(
+        source: &'a str,
+        tokens: &'a [Token],
+        interner: &'a mut Interner,
+        arena: AstArena,
+        errors: Vec<SyntaxError>,
+        depth: u32,
+    ) -> Self {
         let matching_close = precompute_matching_close(tokens);
         Self {
             source,
@@ -148,7 +160,7 @@ impl<'a> Parser<'a> {
             matching_close,
             pos: 0,
             interner,
-            arena: AstArena::new(),
+            arena,
             errors,
             last_error_pos: None,
             depth,

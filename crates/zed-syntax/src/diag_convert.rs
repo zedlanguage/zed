@@ -184,26 +184,43 @@ fn brace_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
         SyntaxError::DisplayInBody {
             span,
             wrap_in_block,
+            lambda_span,
         } => {
-            let (prefix, suffix, title) = if *wrap_in_block {
-                (
-                    "{ (",
-                    ") }",
-                    "wrap display literal inside a block `{ ({ ... }) }`",
+            if let Some(inner) = lambda_span {
+                primary_err(
+                    "E_SYN_DISPLAY_IN_BODY",
+                    err,
+                    *span,
+                    "bare lambda directly in body position must be parenthesized",
+                    Some("parenthesize the lambda expression inside the block as `{ (x -> x) }`"),
+                    vec![wrap_span_repair(
+                        *inner,
+                        "parenthesize lambda inside block `{ (x -> x) }`",
+                        "(",
+                        ")",
+                    )],
                 )
             } else {
-                ("(", ")", "parenthesize display literal `({ ... })`")
-            };
-            primary_err(
-                "E_SYN_DISPLAY_IN_BODY",
-                err,
-                *span,
-                "braces directly in body position always begin a block",
-                Some(
-                    "wrap record, set, or map displays in parentheses `({ ... })` in body position",
-                ),
-                vec![wrap_span_repair(*span, title, prefix, suffix)],
-            )
+                let (prefix, suffix, title) = if *wrap_in_block {
+                    (
+                        "{ (",
+                        ") }",
+                        "wrap display literal inside a block `{ ({ ... }) }`",
+                    )
+                } else {
+                    ("(", ")", "parenthesize display literal `({ ... })`")
+                };
+                primary_err(
+                    "E_SYN_DISPLAY_IN_BODY",
+                    err,
+                    *span,
+                    "braces directly in body position always begin a block",
+                    Some(
+                        "wrap record, set, or map displays in parentheses `({ ... })` in body position",
+                    ),
+                    vec![wrap_span_repair(*span, title, prefix, suffix)],
+                )
+            }
         }
         _ => primary_err(
             "E_SYN_MIXED_DISPLAY",

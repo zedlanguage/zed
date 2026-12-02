@@ -53,6 +53,7 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.extend(end.iter().copied());
         }
         Expr::Tuple(elems) | Expr::Array(elems) => stack.extend(elems.iter().copied()),
+        Expr::StringInterp { parts, .. } => push_interp_children(parts, stack),
         Expr::Display(d) => push_display_children(d, stack),
         Expr::Call { callee, args } => {
             stack.push(*callee);
@@ -73,6 +74,16 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.push(*base);
             stack.extend(updates.iter().map(|u| u.value));
         }
+        Expr::If { .. }
+        | Expr::Else { .. }
+        | Expr::Match { .. }
+        | Expr::For { .. }
+        | Expr::Loop { .. } => push_ctrl_children(expr, stack),
+    }
+}
+
+fn push_ctrl_children(expr: &Expr, stack: &mut Vec<ExprId>) {
+    match expr {
         Expr::If {
             cond,
             then_branch,
@@ -98,6 +109,15 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.push(*body);
         }
         Expr::Loop { body, .. } => stack.push(*body),
+        _ => {}
+    }
+}
+
+fn push_interp_children(parts: &[zed_syntax::ast::StringPart], stack: &mut Vec<ExprId>) {
+    for p in parts {
+        if let zed_syntax::ast::StringPart::Hole(h) = *p {
+            stack.push(h);
+        }
     }
 }
 
@@ -408,5 +428,40 @@ fn classify_int_slice_order(vals: &[Int]) -> SeqOrderFact {
         ))
     } else {
         SeqOrderFact::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_syntax::ast::Decl;
+    use zed_syntax::parser::parse_module;
+
+    #[test]
+    fn walks_loop_initial_indexed_push_and_interp_returns() {
+        let src = "\
+f(n: int) -> int = {
+    w = loop t {
+        initial x = 0;
+        initial w::frames[t - 1].x = 1;
+        dp[k in 0..<n] = k with dp[0] = 0;
+        hist'[t] <- x;
+        msg = \"r=${{ return 7; }}\";
+        until t >= n;
+    };
+    0
+};
+";
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let Some(Decl::Function { body, .. }) = parsed.arena.decl(parsed.top_decls[0]) else {
+            return;
+        };
+        let (rets, non_single) = collect_callable_returns(&parsed.arena, *body);
+        assert!(!non_single);
+        assert_eq!(rets.len(), 1);
     }
 }

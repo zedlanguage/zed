@@ -71,6 +71,7 @@ pub(crate) fn compute_local_helper_hashes(
         unit_aliases,
         top_non_local,
         local_syms: &sym_to_idx,
+        utf8_string_sym: interner.get("Utf8String"),
     };
     let mut builder = DiGraphBuilder::with_nodes(local_syms.len());
     let mut refs = Vec::new();
@@ -274,6 +275,7 @@ fn rooted_scc_order(
         unit_aliases: ctx.unit_aliases,
         top_non_local: ctx.top_non_local,
         local_syms: ctx.sym_to_idx,
+        utf8_string_sym: ctx.interner.get("Utf8String"),
     };
     let mut refs = Vec::new();
     while let Some(u) = queue.pop_front() {

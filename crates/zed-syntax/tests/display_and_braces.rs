@@ -112,14 +112,15 @@ fn head_position_accepts_displays_and_rejects_blocks_with_verified_repair() {
 }
 
 #[test]
-fn body_position_accepts_blocks_and_lambdas_and_repairs_displays() {
+fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_displays_and_bare_lambdas() {
     let mut interner = Interner::new();
 
     for ok_body in [
         "if c { 1 } else { 2 }",
         "if c {} else {}",
-        "if c { x -> x + 1 } else { (y: int) -> y }",
-        "if c { x -> y -> x + y } else { z -> w -> z }",
+        "if c { (x -> x + 1) } else { ((y: int) -> y) }",
+        "if c { (x -> y -> x + y) } else { (z -> w -> z) }",
+        "if c { (a, b) -> a + b; 0 } else { 1 }",
         "if c { a else #err -> 0 } else { 1 }",
         "if c { if d { 1 } else { 2 } } else { 3 }",
         "if c { match v { _ -> 1 } } else { 2 }",
@@ -129,9 +130,75 @@ fn body_position_accepts_blocks_and_lambdas_and_repairs_displays() {
         "x -> ({})",
         "match v { _ -> ({ 1, 2 }) }",
         "e else #a -> ({ \"k\" -> 1 })",
+        "{ k -> v }",
     ] {
         let (_, _, errs) = parse_expr(FileId(0), ok_body, &mut interner);
         assert!(errs.is_empty(), "`{ok_body}` failed: {errs:?}");
+    }
+
+    // Bare ungrouped lambdas directly in body position MUST be rejected with
+    // exact offending `{ ... }` span and verified `{ (x -> x) }` repair (`design/02-02 §3.1`).
+    let bare_lambda_cases = [
+        (
+            "if c { x -> x } else { 0 }",
+            "{ x -> x }",
+            "if c { (x -> x) } else { 0 }",
+        ),
+        (
+            "if c { (a, b) -> a + b } else { 0 }",
+            "{ (a, b) -> a + b }",
+            "if c { ((a, b) -> a + b) } else { 0 }",
+        ),
+        (
+            "if c { (y: int) -> y } else { 0 }",
+            "{ (y: int) -> y }",
+            "if c { ((y: int) -> y) } else { 0 }",
+        ),
+        (
+            "if c { x -> y -> x + y } else { 0 }",
+            "{ x -> y -> x + y }",
+            "if c { (x -> y -> x + y) } else { 0 }",
+        ),
+        (
+            "e else #a -> { k -> v }",
+            "{ k -> v }",
+            "e else #a -> { (k -> v) }",
+        ),
+        (
+            "match v { _ -> { x -> x } }",
+            "{ x -> x }",
+            "match v { _ -> { (x -> x) } }",
+        ),
+    ];
+    for (bad, want_span_text, want_fixed) in bare_lambda_cases {
+        let (_, _, errs) = parse_expr(FileId(0), bad, &mut interner);
+        assert_eq!(errs.len(), 1, "expected 1 error on `{bad}`, got {errs:?}");
+        assert!(
+            matches!(
+                errs[0],
+                SyntaxError::DisplayInBody {
+                    lambda_span: Some(_),
+                    ..
+                }
+            ),
+            "expected DisplayInBody(lambda_span: Some(_)) on `{bad}`, got {errs:?}"
+        );
+        let span = errs[0].span();
+        assert_eq!(
+            &bad[span.start.as_usize()..span.end.as_usize()],
+            want_span_text,
+            "exact span mismatch for `{bad}`"
+        );
+        let diags = syntax_errors_to_diags(&errs);
+        assert_eq!(diags[0].code, "E_SYN_DISPLAY_IN_BODY", "for `{bad}`");
+        assert_eq!(diags[0].repairs.len(), 1, "for `{bad}`");
+        let fixed = apply_repair(bad, &diags[0].repairs[0]);
+        assert_eq!(fixed, want_fixed, "repair mismatch for `{bad}`");
+        let (_, _, re_errs) = parse_expr(FileId(0), &fixed, &mut interner);
+        assert!(
+            re_errs.is_empty(),
+            "repaired `{fixed}` from `{bad}` failed: {re_errs:?}"
+        );
     }
 
     let cases = [

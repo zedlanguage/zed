@@ -212,7 +212,7 @@ fn narrow_candidates_via_buckets(
         .collect_for_arg0(&env.arena, first_arg.ty)
 }
 
-fn collect_matching_candidates(
+pub(crate) fn collect_matching_candidates(
     env: &TypeEnv,
     interner: &Interner,
     candidates: &[DefId],

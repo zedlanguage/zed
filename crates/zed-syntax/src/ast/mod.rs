@@ -20,7 +20,7 @@ pub use decl::{
 };
 pub use expr::{
     BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind,
-    RecordField, UnaryOp,
+    RecordField, StringPart, UnaryOp,
 };
 pub use gen_ast::{
     BoundaryItem, FrameLookbackSite, GenVarUpdate, GenVarUpdateKind, IndexKey, InitTarget,

@@ -13,7 +13,9 @@ use zed_zir::{ConstVal, Purity};
 use crate::StageLimits;
 use crate::ast_walk::unwrap_decl_id;
 use crate::eval_ops::{ScopeFrames, apply_binary, apply_unary, parse_float_const, parse_int_const};
-use crate::eval_r1_call::{check_call_frame_bubbles, finish_eval_call};
+use crate::eval_r1_call::{
+    check_call_frame_bubbles, enter_eval_string_interp, finish_eval_call, finish_eval_string_interp,
+};
 use crate::purity::{is_expr_syntactically_pure, propagate_transitive_impurity};
 
 pub use crate::eval_ops::{
@@ -197,6 +199,7 @@ pub(crate) enum EvalStep {
     ShortLhs(BinOp, ExprId),
     IfCond(ExprId, Option<ExprId>),
     CallFinish(ExprId, usize),
+    StringInterpFinish(ExprId, usize),
     PopBlockScope,
     PopCallFrame,
     BindLocal(SymId),
@@ -272,6 +275,9 @@ fn eval_expr_iter(
             EvalStep::CallFinish(call_id, argc) => {
                 finish_eval_call(ctx, call_id, argc, scopes, &mut work, &mut vals, budget)?;
             }
+            EvalStep::StringInterpFinish(interp_id, hole_count) => {
+                finish_eval_string_interp(ctx, interp_id, hole_count, &mut vals, budget)?;
+            }
             EvalStep::PopBlockScope => budget.release_bytes(scopes.pop_block()),
             EvalStep::PopCallFrame => budget.release_bytes(scopes.pop_call()),
             EvalStep::BindLocal(sym) => {
@@ -314,6 +320,7 @@ fn enter_eval_expr(
             let unescaped = unescape_string_lit(raw).ok_or(ResidualReason::RuntimeFailure)?;
             push_val(ConstVal::Str(unescaped), vals, budget)
         }
+        Expr::StringInterp { parts, .. } => enter_eval_string_interp(ctx, eid, parts, work),
         Expr::Atom(sym) => push_val(ConstVal::Atom(*sym), vals, budget),
         Expr::Name(sym) => eval_name_expr(ctx, eid, *sym, scopes, vals, budget),
         Expr::Unary { op, operand } => {

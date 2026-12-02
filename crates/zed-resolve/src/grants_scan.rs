@@ -239,9 +239,9 @@ fn step_scan_expr(
         Expr::Name(sym) => {
             maybe_record_builtin_cap(*sym, shadowed_by_user, span, ctx.interner, caps);
         }
-        Expr::Call { callee, args } => {
+        Expr::Call { callee: base, args } | Expr::WithFacet { base, args, .. } => {
             scan_call_args(ctx, id, args, caps, callees, work);
-            work.push(ScanWork::Expr(*callee));
+            work.push(ScanWork::Expr(*base));
         }
         Expr::MethodCall {
             receiver,
@@ -256,10 +256,6 @@ fn step_scan_expr(
             maybe_record_builtin_cap(*method, shadowed_by_user, span, ctx.interner, caps);
             scan_call_args(ctx, id, args, caps, callees, work);
             work.push(ScanWork::Expr(*receiver));
-        }
-        Expr::WithFacet { base, args, .. } => {
-            scan_call_args(ctx, id, args, caps, callees, work);
-            work.push(ScanWork::Expr(*base));
         }
         Expr::InfixCall { op, lhs, rhs } => {
             maybe_record_builtin_cap(*op, shadowed_by_user, span, ctx.interner, caps);
@@ -410,6 +406,13 @@ fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
                 work.push(ScanWork::Expr(*e));
             }
             work.push(ScanWork::Expr(*start));
+        }
+        Expr::StringInterp { parts, .. } => {
+            for part in parts {
+                if let zed_syntax::ast::StringPart::Hole(hole) = part {
+                    work.push(ScanWork::Expr(*hole));
+                }
+            }
         }
         Expr::Tuple(items)
         | Expr::Array(items)

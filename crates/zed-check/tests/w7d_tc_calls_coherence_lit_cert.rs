@@ -475,3 +475,162 @@ use_a() -> int = a() + 1;
     assert_eq!(format_type(&typed.arena, &interner, a_ty), "42");
     Ok(())
 }
+
+#[test]
+fn float_range_endpoints_round_each_operation_to_declared_format() {
+    for (kind, large) in [
+        ("f32", 16_777_216_u32),
+        ("f16", 2_048_u32),
+        ("bf16", 256_u32),
+    ] {
+        for (offset, sub_rhs) in [
+            (
+                format!("({large}.0{kind} + 1.0{kind})"),
+                format!("{large}.0{kind}"),
+            ),
+            (
+                format!("(({large}.0{kind} * 1.0{kind} + 1.0{kind}) / 1.0{kind})"),
+                format!("{large}.0{kind}"),
+            ),
+            (format!("{}.0{kind}", large + 1), format!("{large}.0{kind}")),
+            (format!("({large}.0 + 1.0)"), format!("{large}.0")),
+            (format!("{}.0", large + 1), format!("{large}.0")),
+        ] {
+            let bound = format!("({offset} - {sub_rhs})");
+            let mk = |v| format!("@checked\nf() -> {kind}[0.0..={bound}] = {v}.0{kind};\n");
+            let bad_src = mk(1);
+            let (_, bad) = check_src(&bad_src);
+            assert_eq!(diag_codes(&bad), [E_RETURN_TYPE_MISMATCH], "{bound}");
+            let rhs = format!("1.0{kind}");
+            let start = bad_src.rfind(&rhs).unwrap();
+            let span = bad.diags.as_slice()[0].primary_span().unwrap();
+            assert_eq!(span.file, FileId(0));
+            assert_eq!(
+                span.start.0 as usize..span.end.0 as usize,
+                start..start + rhs.len()
+            );
+            let (_, good) = check_src(&mk(0));
+            assert!(!good.has_errors(), "{bound}: {:?}", good.diags.as_slice());
+        }
+    }
+}
+
+#[test]
+fn string_interp_without_prelude_funcs_and_check_ast_walkers() {
+    let mut interner = Interner::new();
+    let mut no_fn_prelude = zed_resolve::PreludeConfig::empty();
+    for &ty_name in zed_resolve::STANDARD_PRELUDE_TYPES {
+        no_fn_prelude.add_type(interner.intern(ty_name));
+    }
+    let src = "\
+ok_str(s: Utf8String) -> Utf8String = \"hi ${s}\";
+ok_bub(s: Utf8String | #err) -> Utf8String | #err = \"hi ${s}\";
+ok_pure() -> Utf8String | #err = \"hi ${#err}\";
+bad_int(n: int) -> Utf8String = \"hi ${n}\";
+";
+    let parsed = zed_syntax::parser::parse_module(FileId(0), src, &mut interner);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let resolved =
+        zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &no_fn_prelude);
+    let typed = zed_check::check_unit(
+        &parsed.arena,
+        &parsed.top_decls,
+        &resolved,
+        &mut interner,
+        Some(src),
+    );
+    assert_eq!(diag_codes(&typed), [zed_check::diag::E_TYPE_MISMATCH]);
+
+    // No-prelude single-def `local Utf8String` captured in a lambda plus nested local bind/fn
+    // and a no-prelude lambda whose interpolation has no `Utf8String` resolution in scope.
+    let cap_src = "\
+main(flag: bool) -> Utf8String = {
+    local Utf8String(b: bool) -> Utf8String = if b { \"T\" } else { \"F\" };
+    mk = (v: bool) -> {
+        local keep = v;
+        local id(x: bool) -> bool = x;
+        \"flag=${id(keep)}\"
+    };
+    mk(flag)
+};
+plain(s: Utf8String) -> Utf8String = {
+    wrap = (t: Utf8String) -> \"p=${t}\";
+    wrap(s)
+};
+";
+    let cap_parsed = zed_syntax::parser::parse_module(FileId(2), cap_src, &mut interner);
+    assert!(cap_parsed.errors.is_empty(), "{:?}", cap_parsed.errors);
+    let cap_res = zed_resolve::resolve_unit(
+        &cap_parsed.arena,
+        &cap_parsed.top_decls,
+        &interner,
+        &no_fn_prelude,
+    );
+    let cap_ty = zed_check::check_unit(
+        &cap_parsed.arena,
+        &cap_parsed.top_decls,
+        &cap_res,
+        &mut interner,
+        Some(cap_src),
+    );
+    assert!(!cap_ty.has_errors(), "{:?}", cap_ty.diags.as_slice());
+    let cap_elab = zed_check::elaborate_unit_checked(
+        &cap_parsed.arena,
+        &cap_parsed.top_decls,
+        &cap_res,
+        &cap_ty,
+        &interner,
+    );
+    assert!(cap_elab.is_ok(), "{cap_elab:?}");
+
+    // Exercise `Expr::StringInterp` inside `order`, `infer_decl/order`, `scan`, and `witness`.
+    let walker_src = r#"
+fwd_a() = "x=${fwd_b()}";
+fwd_b() = "ok";
+main(xs: [Utf8String]) -> ([Utf8String], [Utf8String]) = {
+    sorted = xs.sortBy(s -> "k=${s}");
+    scanned = xs.scan("", (acc, s) -> "${acc}${s}");
+    _ = xs.rekey(k -> ("r=${fwd_b()}", k));
+    (sorted, scanned)
+};
+"#;
+    let (_, _, ty_w) = check_module_source(FileId(1), walker_src, &mut interner);
+    assert!(!ty_w.has_errors(), "{:?}", ty_w.diags.as_slice());
+
+    // Fallible local `Utf8String` closure indirect call in ZIR MUST carry `Utf8String | #neg`
+    // (not plain `ZirType::Str`).
+    let fallible_src = "\
+f(n: int) -> Utf8String = {
+    local Utf8String = (v: int) -> if v < 0 { #neg } else { \"ok\" };
+    (\"v=${n}\") else #neg -> \"bad\"
+};
+";
+    let mut i_fall = Interner::new();
+    let (_, _, _, elab) = elaborate_module_source(FileId(3), fallible_src, &mut i_fall)
+        .expect("fallible local closure interp elaborates");
+    let mut saw_indirect_with_atom = false;
+    for (nid, node) in elab.module.nodes.iter_enumerated() {
+        if matches!(
+            node.kind,
+            zed_zir::NodeKind::Apply {
+                target: zed_zir::ApplyTarget::Indirect,
+                ..
+            }
+        ) {
+            let out_vid = elab.module.node_outputs(nid).expect("indirect outs")[0];
+            let fact = &elab.module.edge_facts[out_vid.0 as usize];
+            assert_ne!(
+                fact.ty,
+                zed_zir::ZirType::Str,
+                "fallible local Utf8String indirect call must not carry plain ZirType::Str"
+            );
+            assert!(
+                matches!(fact.ty, zed_zir::ZirType::Union(_)),
+                "expected Union fact carrying `#neg`, got {:?}",
+                fact.ty
+            );
+            saw_indirect_with_atom = true;
+        }
+    }
+    assert!(saw_indirect_with_atom, "expected Indirect Apply in ZIR");
+}

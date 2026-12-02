@@ -248,7 +248,7 @@ pub(crate) fn finish_call(
     Ok(())
 }
 
-fn emit_guarded_call<F>(
+pub(crate) fn emit_guarded_call<F>(
     ctx: &mut ZirLowerer<'_>,
     args: &[ValueId],
     bubbles: Option<&[AtomBubblePolicy]>,
@@ -315,7 +315,7 @@ fn emit_prelude_call(
         ("len", [x]) if arg_is_str => {
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::ArrayLen, &[*x], ret_fact, span))
         }
-        ("int" | "f64" | "f32", [x]) if identity_ok => Ok(*x),
+        ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
         ("min" | "max", [a, b]) => {
             let op = if text == "min" {
                 PrimOp::Lt

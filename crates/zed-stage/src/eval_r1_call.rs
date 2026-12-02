@@ -5,7 +5,7 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefKind, Resolution};
 use zed_syntax::ast::{
-    AstArena, Decl, DeclId, Expr, ExprId, Param, Type as AstType, TypeId as AstTypeId,
+    AstArena, Decl, DeclId, Expr, ExprId, Param, StringPart, Type as AstType, TypeId as AstTypeId,
 };
 use zed_zir::ConstVal;
 
@@ -25,6 +25,70 @@ enum FitTask {
     Enter(AstTypeId),
     CombineOr(usize),
     CombineAnd(usize),
+}
+
+pub(crate) fn enter_eval_string_interp(
+    ctx: &EvalCtx<'_>,
+    eid: ExprId,
+    parts: &[StringPart],
+    work: &mut Vec<EvalStep>,
+) -> Result<(), ResidualReason> {
+    let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(eid) else {
+        return Err(ResidualReason::NonStaticOperand);
+    };
+    let is_prelude_utf8 = ctx.resolved.defs.get(*def_id).is_some_and(|info| {
+        matches!(info.kind, DefKind::Prelude { is_func: true })
+            && ctx.interner.resolve(info.name) == Some("Utf8String")
+    });
+    if !is_prelude_utf8 {
+        return Err(ResidualReason::NonStaticOperand);
+    }
+    let holes: Vec<ExprId> = parts
+        .iter()
+        .filter_map(|p| match *p {
+            StringPart::Hole(h) => Some(h),
+            StringPart::Literal(_) => None,
+        })
+        .collect();
+    work.push(EvalStep::StringInterpFinish(eid, holes.len()));
+    for &h in holes.iter().rev() {
+        work.push(EvalStep::Enter(h));
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_eval_string_interp(
+    ctx: &EvalCtx<'_>,
+    interp_id: ExprId,
+    hole_count: usize,
+    vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
+) -> Result<(), ResidualReason> {
+    let start = vals.len().saturating_sub(hole_count);
+    let hole_vals: Vec<ConstVal> = vals.drain(start..).collect();
+    let drained_bytes: usize = hole_vals.iter().map(const_val_mem_bytes).sum();
+    budget.release_bytes(drained_bytes);
+    let Some(Expr::StringInterp { parts, .. }) = ctx.ast.expr(interp_id) else {
+        return Err(ResidualReason::RuntimeFailure);
+    };
+    let mut out = String::new();
+    let mut hole_iter = hole_vals.into_iter();
+    for part in parts {
+        match *part {
+            StringPart::Literal(sym) => {
+                let text = ctx
+                    .interner
+                    .resolve(sym)
+                    .ok_or(ResidualReason::RuntimeFailure)?;
+                out.push_str(text);
+            }
+            StringPart::Hole(_) => match hole_iter.next() {
+                Some(ConstVal::Str(s)) => out.push_str(&s),
+                _ => return Err(ResidualReason::RuntimeFailure),
+            },
+        }
+    }
+    push_val(ConstVal::Str(out), vals, budget)
 }
 
 pub(crate) fn finish_eval_call(

@@ -41,6 +41,7 @@ mod lower_expr_pat_pred;
 mod lower_expr_record;
 mod lower_expr_step;
 mod lower_expr_with;
+mod lower_interp;
 mod lower_local_decl;
 mod lower_r3_finish;
 mod lower_r3_ops;

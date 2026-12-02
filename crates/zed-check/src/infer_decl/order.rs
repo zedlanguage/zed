@@ -263,6 +263,13 @@ fn push_expr_children(ast: &AstArena, eid: ExprId, stack: &mut Vec<ExprId>) {
             }
         }
         Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter().copied()),
+        Expr::StringInterp { parts, .. } => {
+            for p in parts {
+                if let zed_syntax::ast::StringPart::Hole(h) = *p {
+                    stack.push(h);
+                }
+            }
+        }
         Expr::Display(zed_syntax::ast::DisplayExpr::Set(xs)) => stack.extend(xs.iter().copied()),
         Expr::Display(zed_syntax::ast::DisplayExpr::Map(es)) => {
             for &(k, v) in es {

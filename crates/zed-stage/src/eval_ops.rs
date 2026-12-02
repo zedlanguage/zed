@@ -255,6 +255,7 @@ pub(crate) fn eval_prelude_const(
             Ok(ConstVal::Int(if a >= b { a.clone() } else { b.clone() }))
         }
         ("len", [ConstVal::Str(s)]) => Ok(ConstVal::Int(Int::from(s.chars().count() as u64))),
+        ("Utf8String", [ConstVal::Str(s)]) => Ok(ConstVal::Str(s.clone())),
         _ => Err(ResidualReason::NonStaticOperand),
     }
 }
@@ -352,7 +353,7 @@ pub(crate) fn apply_binary(
         (BinOp::Le, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() <= b.get())),
         (BinOp::Gt, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() > b.get())),
         (BinOp::Ge, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() >= b.get())),
-        (BinOp::Concat, ConstVal::Str(mut a), ConstVal::Str(b)) => {
+        (BinOp::Add | BinOp::Concat, ConstVal::Str(mut a), ConstVal::Str(b)) => {
             a.push_str(&b);
             Ok(ConstVal::Str(a))
         }

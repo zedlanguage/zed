@@ -179,6 +179,30 @@ pub(crate) fn hash_step_expr(
         Expr::Rat(s) => hash_lit(0x41, *s, interner, h),
         Expr::Float(s) => hash_lit(0x42, *s, interner, h),
         Expr::String(s) => hash_lit(0x43, *s, interner, h),
+        Expr::StringInterp { parts, .. } => {
+            h.write_tag(0x4B);
+            h.write_u64(u64::try_from(parts.len()).unwrap_or(u64::MAX));
+            if let Some(utf8_sym) = interner.get("Utf8String") {
+                hash_ident_ref(utf8_sym, interner, local_env, alpha, h);
+            } else {
+                h.write_tag(0x48);
+                h.write_str("Utf8String");
+            }
+            for part in parts.iter().rev() {
+                if let zed_syntax::ast::StringPart::Hole(e) = part {
+                    work.push(HashWork::Expr(*e));
+                }
+            }
+            for part in parts {
+                match part {
+                    zed_syntax::ast::StringPart::Literal(s) => {
+                        h.write_tag(0x01);
+                        h.write_str(interner.resolve_or_empty(*s));
+                    }
+                    zed_syntax::ast::StringPart::Hole(_) => h.write_tag(0x02),
+                }
+            }
+        }
         Expr::Bool(b) => {
             h.write_tag(0x44);
             h.write_bool(*b);

@@ -70,6 +70,7 @@ impl WalkCtx<'_> {
             | Expr::Atom(_)
             | Expr::OpFunc(_)
             | Expr::Error => {}
+            Expr::StringInterp { parts, .. } => self.step_string_interp(id, parts, work),
             Expr::Name(sym) => {
                 let res = self.resolve_value_ref(*sym, span);
                 let _ = self.expr_res.insert(id.0, res);
@@ -112,15 +113,7 @@ impl WalkCtx<'_> {
             }
             Expr::Tuple(items) | Expr::Array(items) => push_exprs_rev(items, work),
             Expr::Record(fields) => push_record_fields(id, fields, work),
-            Expr::Display(display) => match display {
-                zed_syntax::ast::DisplayExpr::Empty => {}
-                zed_syntax::ast::DisplayExpr::Set(items) => push_exprs_rev(items, work),
-                zed_syntax::ast::DisplayExpr::Map(entries) => {
-                    for &(k, v) in entries.iter().rev() {
-                        push_pair(k, v, work);
-                    }
-                }
-            },
+            Expr::Display(display) => push_display_expr(display, work),
             Expr::Block { stmts, tail } => push_block(stmts, *tail, span, work),
             Expr::Lambda { params, body } => push_lambda(params, *body, span, work),
             Expr::If {
@@ -144,6 +137,18 @@ impl WalkCtx<'_> {
         if !self.env.in_method() {
             self.errors.push(ResolveError::InvalidThis { span });
             let _ = self.expr_res.insert(id.0, Resolution::Error);
+        }
+    }
+}
+
+fn push_display_expr(display: &zed_syntax::ast::DisplayExpr, work: &mut Vec<Work>) {
+    match display {
+        zed_syntax::ast::DisplayExpr::Empty => {}
+        zed_syntax::ast::DisplayExpr::Set(items) => push_exprs_rev(items, work),
+        zed_syntax::ast::DisplayExpr::Map(entries) => {
+            for &(k, v) in entries.iter().rev() {
+                push_pair(k, v, work);
+            }
         }
     }
 }

@@ -360,3 +360,89 @@ checked(x: int) -> int { return x; } test {
     assert_eq!(idx.get(&PinKind::Unit, "z.mod").map(|e| e.digest), Some(d2));
     assert!(!idx.contains(&PinKind::Bytes, "a.mod"));
 }
+
+#[test]
+fn string_interp_export_hash_imports_grants_and_unused_local_tracking() {
+    // 1. Alpha-invariance under local-binder & positional-param renaming inside `${...}` holes,
+    //    and sensitivity to literal text, hole expressions, and local `Utf8String` helpers.
+    let base_a = "\
+local Utf8String(n: int) -> Utf8String = if n == 0 { \"z\" } else { \"n\" };
+local wrap(n: int) -> Utf8String = \"w=${n}\";
+pub_fmt(positional x: int, positional label: Utf8String) -> Utf8String = {
+    tmp = label;
+    \"item ${tmp}=${wrap(x)}\"
+};
+";
+    let base_b = "\
+local Utf8String(k: int) -> Utf8String = if k == 0 { \"z\" } else { \"n\" };
+local fmt_inner(m: int) -> Utf8String = \"w=${m}\";
+pub_fmt(positional v: int, positional tag: Utf8String) -> Utf8String = {
+    cur = tag;
+    \"item ${cur}=${fmt_inner(v)}\"
+};
+";
+    let diff_lit = base_a.replace("item ", "row ");
+    let diff_hole = base_a.replace("${wrap(x)}", "${wrap(x + 1)}");
+    let diff_helper = base_a.replace("\"z\"", "\"zero\"");
+    assert_eq!(hash_src(base_a), hash_src(base_b));
+    assert_ne!(hash_src(base_a), hash_src(&diff_lit));
+    assert_ne!(hash_src(base_a), hash_src(&diff_hole));
+    assert_ne!(hash_src(base_a), hash_src(&diff_helper));
+
+    // 2. Local `Utf8String` helper used solely via interpolation produces zero unused warnings.
+    let mut interner = StringInterner::new();
+    let prelude = zed_resolve::PreludeConfig::standard(&mut interner);
+    let parsed = parse_module(FileId(0), base_a, &mut interner);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    assert!(
+        resolved.errors.is_empty(),
+        "local Utf8String used by interpolation must not trigger errors/unused warnings: {:?}",
+        resolved.errors
+    );
+
+    // 3. Nested `import` extraction walks inside `${...}` holes.
+    let imp_src = "f() -> Utf8String = \"hi ${{ import in_interp; in_interp.name }}\";\n";
+    let imp_parsed = parse_module(FileId(1), imp_src, &mut interner);
+    assert!(imp_parsed.errors.is_empty(), "{:?}", imp_parsed.errors);
+    let specs = extract_all_imports_from_ast(&imp_parsed.arena, &imp_parsed.top_decls);
+    let paths: Vec<String> = specs
+        .iter()
+        .map(|s| format_dotted_path(&s.path, &interner))
+        .collect();
+    assert_eq!(paths, vec!["in_interp"]);
+
+    // 4. Capability grant scanning visits `${...}` holes inside string interpolation.
+    let mut g_int = StringInterner::new();
+    let g_src = "run() -> Utf8String = \"ts=${now()}\";\n";
+    let g_parsed = parse_module(FileId(2), g_src, &mut g_int);
+    assert!(g_parsed.errors.is_empty(), "{:?}", g_parsed.errors);
+    let caps =
+        zed_resolve::scan_unit_direct_capabilities(&g_parsed.arena, &g_parsed.top_decls, &g_int);
+    assert!(
+        caps.iter().any(|(d, u)| d == "run"
+            && u.capability == zed_resolve::Capability::Named("clock".to_owned())),
+        "expected clock capability detected inside interpolation hole: {caps:?}"
+    );
+
+    // 5. Export hash of a unit/decl containing `${...}` is strictly invariant to whether
+    //    `Utf8String` happens to be interned by an unrelated declaration.
+    let solo_src = "f(x) = \"hi ${x}\";\n";
+    let with_unrelated = "f(x) = \"hi ${x}\";\ng(y: Utf8String) = y;\n";
+    let mut i_fresh = StringInterner::new();
+    let p_solo = parse_module(FileId(3), solo_src, &mut i_fresh);
+    assert!(p_solo.errors.is_empty(), "{:?}", p_solo.errors);
+    assert!(i_fresh.get("Utf8String").is_none());
+    let s_solo = zed_resolve::compute_export_summaries(&p_solo.arena, &p_solo.top_decls, &i_fresh);
+
+    let mut i_other = StringInterner::new();
+    let p_both = parse_module(FileId(4), with_unrelated, &mut i_other);
+    assert!(p_both.errors.is_empty(), "{:?}", p_both.errors);
+    assert!(i_other.get("Utf8String").is_some());
+    let s_both = zed_resolve::compute_export_summaries(&p_both.arena, &p_both.top_decls, &i_other);
+
+    let f_solo = s_solo.iter().find(|e| e.name == "f").map(|e| e.digest);
+    let f_both = s_both.iter().find(|e| e.name == "f").map(|e| e.digest);
+    assert!(f_solo.is_some());
+    assert_eq!(f_solo, f_both);
+}

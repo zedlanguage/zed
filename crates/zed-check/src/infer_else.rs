@@ -21,6 +21,9 @@ pub(crate) fn step_else_and_match(
     vals: &mut Vec<TypeId>,
 ) {
     match step {
+        Step::FinishStringInterp { id, holes, span } => {
+            crate::interp::finish_string_interp(env, inputs, id, &holes, span, vals);
+        }
         Step::AfterShortCircuitLhs { .. } | Step::FinishShortCircuit { .. } => {
             step_short_circuit(env, inputs, step, work, vals);
         }

@@ -337,4 +337,28 @@ fn zed_check_o_n_log_n_scaling_suite() {
         Ok(rep) => assert_scaling(&rep),
         Err(err) => assert!(err.to_string().is_empty(), "scaling failed: {err}"),
     }
+
+    // 9. Multi-hole string interpolation with user `Utf8String(int)` overload scales linearly.
+    match check_scaling(
+        "string_interpolation_overload_checking",
+        64,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 96 + 96);
+            src.push_str(
+                "Utf8String(n: int) -> Utf8String = if n == 0 { \"0\" } else { \"n\" };\n",
+            );
+            for i in 0..n {
+                let _ = writeln!(
+                    src,
+                    "fmt_{i}(s: Utf8String, k: int) -> Utf8String = \"row_{i}:${{s}}=${{k}}\";"
+                );
+            }
+            prepare(src)
+        },
+        run_prepared,
+    ) {
+        Ok(rep) => assert_scaling(&rep),
+        Err(err) => assert!(err.to_string().is_empty(), "scaling failed: {err}"),
+    }
 }

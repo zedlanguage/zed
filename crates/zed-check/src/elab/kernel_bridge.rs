@@ -398,6 +398,9 @@ impl<'a> KernelLowerer<'a> {
             Expr::Rat(sym) => emit_krat(self, sym, span, vals),
             Expr::Float(sym) => emit_kfloat(self, sym, span, vals),
             Expr::String(sym) => emit_kstr(self, sym, span, vals),
+            Expr::StringInterp { parts, .. } => {
+                crate::elab::lower_interp::enter_kernel_string_interp(self, eid, parts, span, work)
+            }
             Expr::Bool(b) => {
                 vals.push(self.arena.alloc_spanned(Term::Lit(Value::Bool(b)), span));
                 Ok(())

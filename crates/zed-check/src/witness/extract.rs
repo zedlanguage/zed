@@ -197,6 +197,17 @@ fn dispatch_eval(
         | Expr::This
         | Expr::OpFunc(_)
         | Expr::Error => vals.push(opaque_empty()),
+        other => dispatch_opaque_eval(ctx, other, locals, work),
+    }
+}
+
+fn dispatch_opaque_eval(
+    ctx: &WitnessContext<'_>,
+    expr: &Expr,
+    locals: &mut FastHashMap<SymId, KeyExpr>,
+    work: &mut Vec<Frame>,
+) {
+    match expr {
         Expr::Unary { operand, .. }
         | Expr::Is { expr: operand, .. }
         | Expr::SafeField {
@@ -204,7 +215,8 @@ fn dispatch_eval(
         }
         | Expr::ReadFacet {
             receiver: operand, ..
-        } => push_opaque_children(work, &[*operand]),
+        }
+        | Expr::Loop { body: operand, .. } => push_opaque_children(work, &[*operand]),
         Expr::Range { start, end, .. } => push_range(*start, *end, work),
         Expr::InfixCall { lhs, rhs, .. } => push_opaque_children(work, &[*lhs, *rhs]),
         Expr::MethodCall { receiver, args, .. }
@@ -213,19 +225,29 @@ fn dispatch_eval(
             base: receiver,
             args,
             ..
-        } => {
-            dispatch_method_call(ctx, *receiver, args, locals, work);
-        }
+        } => dispatch_method_call(ctx, *receiver, args, locals, work),
         Expr::Array(elems) => push_opaque_children(work, elems),
+        Expr::StringInterp { parts, .. } => dispatch_string_interp(parts, work),
         Expr::Display(d) => dispatch_display(d, work),
         Expr::Record(fields) => dispatch_record(ctx, fields, locals, work),
         Expr::Else { expr: base, arms } => dispatch_else(*base, arms, work),
         Expr::Match { scrutinee, arms } => dispatch_match(*scrutinee, arms, work),
         Expr::With { base, updates } => dispatch_with(*base, updates, work),
         Expr::For { gens, guard, body } => dispatch_for(gens, *guard, *body, work),
-        Expr::Loop { body, .. } => push_opaque_children(work, &[*body]),
         Expr::Lambda { params, body } => dispatch_nested_lambda(params, *body, locals, work),
+        _ => {}
     }
+}
+
+fn dispatch_string_interp(parts: &[zed_syntax::ast::StringPart], work: &mut Vec<Frame>) {
+    let holes: Vec<ExprId> = parts
+        .iter()
+        .filter_map(|p| match *p {
+            zed_syntax::ast::StringPart::Hole(h) => Some(h),
+            zed_syntax::ast::StringPart::Literal(_) => None,
+        })
+        .collect();
+    push_opaque_children(work, &holes);
 }
 
 fn dispatch_display(d: &zed_syntax::ast::DisplayExpr, work: &mut Vec<Frame>) {

@@ -59,6 +59,7 @@ pub(crate) fn prelude_arg_flags(
         "int" => non_atom.diff(Carrier::Int.mask()).is_empty(),
         "f64" => non_atom.diff(Carrier::F64.mask()).is_empty(),
         "f32" => non_atom.diff(Carrier::F32.mask()).is_empty(),
+        "Utf8String" => non_atom.diff(Carrier::Utf8String.mask()).is_empty(),
         _ => false,
     };
     (arg_is_str, identity_ok)
