@@ -8,10 +8,6 @@ use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, 
 use crate::rt_arith::int_to_word_with_atom;
 use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
 
-pub(crate) fn or_alloc_failed(res: Result<Word, RtError>) -> Word {
-    or_atom(res, builtin_atom::ALLOC_FAILED)
-}
-
 pub(crate) fn or_atom(res: Result<Word, RtError>, fallback: u32) -> Word {
     match res {
         Ok(w) => w,
@@ -132,15 +128,17 @@ pub(crate) unsafe fn release_items(ctx: &mut RtContext, items: &[Word]) {
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move tuple allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_tuple_new_owned(
     ctx: *mut RtContext,
+    atoms: *const AtomTable,
     ptr: *const Word,
     len: usize,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` owned words in `ctx.heap`.
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and `(ptr, len)` owned words in `ctx.heap`.
     unsafe {
+        let at = atoms_ref(atoms);
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
+            return Word::atom(at.type_mismatch);
         };
-        let out = or_alloc_failed(c.heap.alloc_tuple(items));
+        let out = or_atom(c.heap.alloc_tuple(items), at.alloc_failed);
         release_items(c, items);
         out
     }
@@ -151,16 +149,18 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_new_owned(
 #[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus tuple reuse")]
 pub(crate) unsafe extern "C" fn zed_jit_tuple_reuse_owned(
     ctx: *mut RtContext,
+    atoms: *const AtomTable,
     old_tag: u64,
     old_payload: u64,
     ptr: *const Word,
     len: usize,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx`, live `old`, and `(ptr, len)` owned words.
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, live `old`, and `(ptr, len)` owned words.
     unsafe {
+        let at = atoms_ref(atoms);
         let old = Word::from_raw_parts(old_tag, old_payload);
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
+            return Word::atom(at.type_mismatch);
         };
         let can_inplace = !items.is_empty()
             && c.heap.is_unique(old)
@@ -168,9 +168,9 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_reuse_owned(
                 .tuple_items(old)
                 .is_ok_and(|s| s.len() == items.len());
         let out = if can_inplace {
-            reuse_slots_inplace(c, old, items, true)
+            reuse_slots_inplace(c, old, items, true, at.alloc_failed)
         } else {
-            let fresh = or_alloc_failed(c.heap.alloc_tuple(items));
+            let fresh = or_atom(c.heap.alloc_tuple(items), at.alloc_failed);
             let _ = c.heap.dec_rc(old);
             fresh
         };
@@ -185,6 +185,7 @@ unsafe fn reuse_slots_inplace(
     old: Word,
     items: &[Word],
     is_tuple: bool,
+    alloc_failed: u32,
 ) -> Word {
     // SAFETY: Caller guarantees `old` and `items` are live words belonging to `c.heap`.
     unsafe {
@@ -199,7 +200,7 @@ unsafe fn reuse_slots_inplace(
                 cur = w;
             } else {
                 let _ = c.heap.dec_rc(cur);
-                return Word::atom(builtin_atom::ALLOC_FAILED);
+                return Word::atom(alloc_failed);
             }
         }
         cur
@@ -239,15 +240,17 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_get_owned(
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move array allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
     ctx: *mut RtContext,
+    atoms: *const AtomTable,
     ptr: *const Word,
     len: usize,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx` and `(ptr, len)` owned words.
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and `(ptr, len)` owned words.
     unsafe {
+        let at = atoms_ref(atoms);
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
+            return Word::atom(at.type_mismatch);
         };
-        let out = or_alloc_failed(c.heap.alloc_pvec(items));
+        let out = or_atom(c.heap.alloc_pvec(items), at.alloc_failed);
         release_items(c, items);
         out
     }
@@ -258,33 +261,35 @@ pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
 #[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus array reuse")]
 pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
     ctx: *mut RtContext,
+    atoms: *const AtomTable,
     old_tag: u64,
     old_payload: u64,
     ptr: *const Word,
     len: usize,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx`, live `old`, and `(ptr, len)` owned words.
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, live `old`, and `(ptr, len)` owned words.
     unsafe {
+        let at = atoms_ref(atoms);
         let old = Word::from_raw_parts(old_tag, old_payload);
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
+            return Word::atom(at.type_mismatch);
         };
         let out = if !items.is_empty() && c.heap.is_unique(old) {
             if c.heap.pvec_len(old).ok() == Some(items.len() as u64) {
-                reuse_pvec_slots_inplace(c, old, items)
+                reuse_pvec_slots_inplace(c, old, items, at.alloc_failed)
             } else if c
                 .heap
                 .array_items(old)
                 .is_ok_and(|s| s.len() == items.len())
             {
-                reuse_slots_inplace(c, old, items, false)
+                reuse_slots_inplace(c, old, items, false, at.alloc_failed)
             } else {
-                let fresh = or_alloc_failed(c.heap.alloc_pvec(items));
+                let fresh = or_atom(c.heap.alloc_pvec(items), at.alloc_failed);
                 let _ = c.heap.dec_rc(old);
                 fresh
             }
         } else {
-            let fresh = or_alloc_failed(c.heap.alloc_pvec(items));
+            let fresh = or_atom(c.heap.alloc_pvec(items), at.alloc_failed);
             let _ = c.heap.dec_rc(old);
             fresh
         };
@@ -294,7 +299,12 @@ pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
 }
 
 #[expect(unsafe_code, reason = "Perceus in-place PVec slot update on raw Words")]
-unsafe fn reuse_pvec_slots_inplace(c: &mut RtContext, old: Word, items: &[Word]) -> Word {
+unsafe fn reuse_pvec_slots_inplace(
+    c: &mut RtContext,
+    old: Word,
+    items: &[Word],
+    alloc_failed: u32,
+) -> Word {
     // SAFETY: Caller guarantees `old` and `items` are live words belonging to `c.heap`.
     unsafe {
         let mut cur = old;
@@ -303,7 +313,7 @@ unsafe fn reuse_pvec_slots_inplace(c: &mut RtContext, old: Word, items: &[Word])
                 Ok(w) => cur = w,
                 Err(_) => {
                     let _ = c.heap.dec_rc(cur);
-                    return Word::atom(builtin_atom::ALLOC_FAILED);
+                    return Word::atom(alloc_failed);
                 }
             }
         }

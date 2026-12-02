@@ -137,7 +137,7 @@ impl ResidualRewriter<'_> {
         let new_fwd = self.map_vals(old_fwd);
 
         if br_ids.len() == 2
-            && let Some(ConstVal::Bool(b)) = self.val_consts.get(&old_pred)
+            && let Some(ConstVal::Bool(b)) = self.val_const(old_pred)
         {
             let b = *b;
             let taken_rid = br_ids[usize::from(b)];
@@ -194,8 +194,8 @@ impl ResidualRewriter<'_> {
                 .zip(old_fwd.iter())
             {
                 self.val_map[tp.index()] = Some(nf);
-                if let Some(cval) = self.val_consts.get(&of).cloned() {
-                    self.val_consts.insert(tp, cval);
+                if let Some(&cref) = self.val_consts.get(&of) {
+                    self.val_consts.insert(tp, cref);
                 }
             }
         }
@@ -366,9 +366,9 @@ impl ResidualRewriter<'_> {
             self.val_map[old_p.index()] = Some(new_p);
             if propagate_fwd_consts
                 && let Some(&of) = fwd_consts.get(idx)
-                && let Some(cval) = self.val_consts.get(&of).cloned()
+                && let Some(&cref) = self.val_consts.get(&of)
             {
-                self.val_consts.insert(old_p, cval);
+                self.val_consts.insert(old_p, cref);
             }
         }
         new_rid

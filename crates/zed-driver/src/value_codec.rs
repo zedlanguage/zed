@@ -19,8 +19,8 @@ pub fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<OwnedWord, Dri
     match val {
         Value::Unit => Ok(OwnedWord::unit()),
         Value::Bool(b) => Ok(OwnedWord::bool(*b)),
-        Value::Int(n) => Ok(rt_owned::int_to_owned_word(ctx, n)),
-        Value::Rat(r) => Ok(rt_owned::rat_to_owned_word(ctx, r)),
+        Value::Int(n) => rt_owned::try_int_to_owned_word(ctx, n).map_err(rt_err),
+        Value::Rat(r) => rt_owned::try_rat_to_owned_word(ctx, r).map_err(rt_err),
         Value::F64(f) => Ok(OwnedWord::f64(f.get())),
         Value::Str(s) => ctx.heap.alloc_rope_str_owned(s).map_err(rt_err),
         Value::Bytes(raw) => ctx.heap.alloc_bytes_owned(raw).map_err(rt_err),

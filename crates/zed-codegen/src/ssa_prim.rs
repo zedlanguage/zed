@@ -94,7 +94,7 @@ pub fn emit_const<M: Module>(
             ConstVal::Atom(sym) => {
                 SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
             }
-            ConstVal::Str(s) => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.str_new)?,
+            ConstVal::Str(s) => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.const_str)?,
             ConstVal::Bytes(b) => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
             ConstVal::Rat(r) => {
                 let blob = encode_rat_blob(r);
@@ -120,12 +120,16 @@ fn emit_bigint_const<M: Module>(
         bytes.extend_from_slice(&d.to_le_bytes());
     }
     let (pv, lv) = fl.intern_blob_val(&bytes)?;
+    let atoms_ptr = fl.atoms_ptr_val();
     let sv = fl.builder.ins().iconst(types::I8, sign_i8);
     let callee = fl
         .mctx
         .clif
         .declare_func_in_func(fl.mctx.rt.const_bigint, fl.builder.func);
-    let call = fl.builder.ins().call(callee, &[fl.ctx_val, sv, pv, lv]);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, sv, pv, lv]);
     let res = fl.builder.inst_results(call);
     Ok(SsaVal::Word(res[0], res[1]))
 }
@@ -136,8 +140,12 @@ fn emit_blob_call<M: Module>(
     rt_fn: cranelift_module::FuncId,
 ) -> Result<SsaVal, CodegenError> {
     let (pv, lv) = fl.intern_blob_val(bytes)?;
+    let atoms_ptr = fl.atoms_ptr_val();
     let callee = fl.mctx.clif.declare_func_in_func(rt_fn, fl.builder.func);
-    let call = fl.builder.ins().call(callee, &[fl.ctx_val, pv, lv]);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, pv, lv]);
     let res = fl.builder.inst_results(call);
     Ok(SsaVal::Word(res[0], res[1]))
 }

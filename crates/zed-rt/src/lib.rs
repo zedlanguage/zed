@@ -111,7 +111,7 @@ pub use heartbeat::{
     WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
 };
 pub use limits::{LimitError, LimitTracker, MainLimits};
-pub use owned::{OwnedWord, WordRef};
+pub use owned::{OwnedWord, ReleaseError, WordRef};
 pub use pam::{
     Join3Policy, JoinRegion, PamBudget, PamError, PamIter, PamOrder, PamStats, PamTree,
     RegionPolicy, StdOrd, WB_DELTA, WB_GAMMA, WordOrder, is_wb_balanced,

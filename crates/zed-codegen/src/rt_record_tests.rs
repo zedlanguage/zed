@@ -35,11 +35,11 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
     // SAFETY: Testing null-context and validated live-context C-ABI contracts.
     unsafe {
         assert_eq!(
-            zed_jit_record_make_owned(ptr::null_mut(), ptr::null(), 0),
+            zed_jit_record_make_owned(ptr::null_mut(), at, ptr::null(), 0),
             tm
         );
         assert_eq!(
-            zed_jit_record_make_reuse_owned(ptr::null_mut(), 0, 0, ptr::null(), 0),
+            zed_jit_record_make_reuse_owned(ptr::null_mut(), at, 0, 0, ptr::null(), 0),
             tm
         );
         assert_eq!(zed_jit_record_get_owned(ptr::null_mut(), at, 0, 0, 1), tm);
@@ -50,14 +50,17 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
 
         let odd = [Word::atom(10)];
         let bad_key = [Word::int(10), Word::int(1)];
-        assert_eq!(zed_jit_record_make_owned(ctx, odd.as_ptr(), odd.len()), tm);
         assert_eq!(
-            zed_jit_record_make_owned(ctx, bad_key.as_ptr(), bad_key.len()),
+            zed_jit_record_make_owned(ctx, at, odd.as_ptr(), odd.len()),
+            tm
+        );
+        assert_eq!(
+            zed_jit_record_make_owned(ctx, at, bad_key.as_ptr(), bad_key.len()),
             tm
         );
 
         let pair = [Word::atom(10), Word::int(5)];
-        let r0 = zed_jit_record_make_owned(ctx, pair.as_ptr(), pair.len());
+        let r0 = zed_jit_record_make_owned(ctx, at, pair.as_ptr(), pair.len());
         assert_eq!(
             zed_jit_record_get_owned(ctx, at, r0.tag(), r0.payload_bits(), 99),
             tm
@@ -69,6 +72,7 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
         );
         let r1 = zed_jit_record_make_reuse_owned(
             ctx,
+            at,
             r0.tag(),
             r0.payload_bits(),
             pair.as_ptr(),
@@ -77,6 +81,7 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
         assert_eq!(
             zed_jit_record_make_reuse_owned(
                 ctx,
+                at,
                 r1.tag(),
                 r1.payload_bits(),
                 odd.as_ptr(),
@@ -102,7 +107,7 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
 
         let mut tight = RtContext::with_limits(64, 64);
         let tctx = &raw mut tight;
-        let tr = zed_jit_record_make_owned(tctx, pair.as_ptr(), pair.len());
+        let tr = zed_jit_record_make_owned(tctx, at, pair.as_ptr(), pair.len());
         let big_pair = [
             Word::atom(1),
             Word::int(1),
@@ -112,12 +117,13 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
             Word::int(3),
         ];
         assert_eq!(
-            zed_jit_record_make_owned(tctx, pair.as_ptr(), pair.len()),
+            zed_jit_record_make_owned(tctx, at, pair.as_ptr(), pair.len()),
             oom
         );
         assert_eq!(
             zed_jit_record_make_reuse_owned(
                 tctx,
+                at,
                 tr.tag(),
                 tr.payload_bits(),
                 big_pair.as_ptr(),
@@ -127,7 +133,7 @@ fn record_shims_cover_null_odd_reuse_bubbling_and_oom() {
         );
         let mut tight_w = RtContext::with_limits(64, 64);
         let twctx = &raw mut tight_w;
-        let tw_r = zed_jit_record_make_owned(twctx, pair.as_ptr(), pair.len());
+        let tw_r = zed_jit_record_make_owned(twctx, at, pair.as_ptr(), pair.len());
         assert_eq!(
             zed_jit_record_with_owned(
                 twctx,

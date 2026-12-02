@@ -3,19 +3,19 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_diag::DiagBag;
 use zed_hash::{Domain, Hasher};
 use zed_resolve::{PackageManifest, is_valid_zed_name, parse_manifest};
 use zed_span::{FileId, SourceMap};
 
+pub(crate) use crate::workspace_atomic::atomic_write_batch;
+pub use crate::workspace_atomic::atomic_write_file;
+#[cfg(test)]
+pub(crate) use crate::workspace_atomic::create_unique_sibling_temp_with;
 use crate::workspace_diags::manifest_error_to_doc;
 use crate::{DriverError, io_err};
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Advisory exclusive file lock guard backed by a canonical-path-keyed lockfile
 /// in `std::env::temp_dir()`, ensuring concurrent writers contend on a single
@@ -80,78 +80,6 @@ fn canonical_lock_key(path: &Path) -> String {
         Err(_) => path.to_path_buf(),
     };
     full.to_string_lossy().into_owned()
-}
-
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-/// Atomically writes `bytes` to `path` via an exclusively created sibling temp
-/// file (`create_new(true)`), preserving existing file permissions, flushing
-/// via `sync_all`, replacing via `fs::rename`, and removing the temp file on
-/// any failure.
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), DriverError> {
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io_err)?;
-    }
-    let (tmp_path, mut file) = create_unique_sibling_temp(path)?;
-    let mut guard = TempFileGuard {
-        path: Some(tmp_path.clone()),
-    };
-    if let Some(perms) = existing_perms {
-        file.set_permissions(perms).map_err(io_err)?;
-    }
-    file.write_all(bytes).map_err(io_err)?;
-    file.sync_all().map_err(io_err)?;
-    drop(file);
-    fs::rename(&tmp_path, path).map_err(io_err)?;
-    guard.path = None;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-fn create_unique_sibling_temp(path: &Path) -> Result<(PathBuf, File), DriverError> {
-    create_unique_sibling_temp_with(path, 1024, &ATOMIC_TMP_SEQ)
-}
-
-pub(crate) fn create_unique_sibling_temp_with(
-    path: &Path,
-    attempts: u32,
-    next_seq: &AtomicU64,
-) -> Result<(PathBuf, File), DriverError> {
-    let pid = std::process::id();
-    for _ in 0..attempts {
-        let seq = next_seq.fetch_add(1, Ordering::Relaxed);
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(format!(".zedc-tmp-{pid}-{seq}.tmp"));
-        let tmp_path = PathBuf::from(tmp);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(io_err(err)),
-        }
-    }
-    Err(DriverError::Io(format!(
-        "could not allocate unique temp file beside `{}`",
-        path.display()
-    )))
 }
 
 /// Walks upward from `start` to locate the nearest directory containing `zed.manifest`.

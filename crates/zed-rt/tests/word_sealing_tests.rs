@@ -320,22 +320,28 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
         ));
     }
 
-    // Cross-heap `release` fails closed without corrupting `heap_a`'s refcount!
+    // Cross-heap `release` fails closed without corrupting `heap_a`'s refcount
+    // and returns ownership of the rejected handle for safe recovery!
     let s_extra = heap_a.retain_owned(&s)?;
-    assert!(matches!(
-        heap_b.release(s_extra),
-        Err(RtError::RefCount { .. })
-    ));
-    // Restore the leaked handle's refcount on `heap_a` via a controlled release of the retained copy:
-    let s_extra_raw = s.as_raw_word();
-    #[expect(
-        unsafe_code,
-        reason = "cleaning up intentionally cross-heap-rejected handle in test"
-    )]
-    // SAFETY: `s_extra` held a valid +1 refcount on `heap_a` that `heap_b.release` rejected untouched.
-    unsafe {
-        heap_a.dec_rc(s_extra_raw)?;
-    }
+    let Err(rel_err) = heap_b.release(s_extra) else {
+        return Err("expected cross-heap release to fail".into());
+    };
+    assert!(matches!(rel_err.error, RtError::RefCount { .. }));
+    assert!(!rel_err.to_string().is_empty());
+    assert!(std::error::Error::source(&rel_err).is_some());
+    let (recovered, inner_err) = rel_err.into_parts();
+    assert!(matches!(inner_err, RtError::RefCount { .. }));
+    heap_a.release(recovered)?;
+
+    // Also exercise `From<ReleaseError> for RtError` with a zero-leak scalar error.
+    let scalar_rel_err = zed_rt::ReleaseError {
+        owned: OwnedWord::unit(),
+        error: RtError::RefCount {
+            reason: "synthetic release error conversion check",
+        },
+    };
+    let converted: RtError = scalar_rel_err.into();
+    assert!(matches!(converted, RtError::RefCount { .. }));
 
     for w in [
         cl, ap, rec, pm, ps, pv, arr, tup, rgo, rg, bi, by, s, i1, i2,

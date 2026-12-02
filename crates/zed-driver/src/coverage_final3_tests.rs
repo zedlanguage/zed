@@ -35,7 +35,9 @@ fn cov_final3_ws_fs_edit_ws_and_shim_branches() {
     // 1. workspace_fs temp collision retry and exhaustion.
     let probe = tmp.dir.join("probe_tmp.zed");
     let pid = std::process::id();
-    let pre = tmp.dir.join(format!("probe_tmp.zed.zedc-tmp-{pid}-0.tmp"));
+    let pre = tmp
+        .dir
+        .join(format!(".zedc-tmp-{pid}-0000000000000000.tmp"));
     fs::write(&pre, b"taken").unwrap();
     let seq = AtomicU64::new(0);
     assert!(create_unique_sibling_temp_with(&probe, 1, &seq).is_err());

@@ -8,8 +8,8 @@ use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, FuncId, ModuleBuilder, NodeId, NodeKind, RegionId, ValueId, ZirError,
-    ZirModule,
+    ConstId, ConstVal, EdgeFact, FuncId, ModuleBuilder, NodeId, NodeKind, RegionId, ValueId,
+    ZirError, ZirModule,
 };
 
 use crate::residual::{StageTag, const_to_edge_fact};
@@ -55,6 +55,12 @@ pub(crate) enum WorkItem {
     Finish(StructuredFinish),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConstRef {
+    Src(ConstId),
+    SideTable(ValueId),
+}
+
 pub(crate) struct ResidualRewriter<'a> {
     pub(crate) src: &'a ZirModule,
     pub(crate) settled_fn_consts: &'a FastHashMap<FuncId, ConstVal>,
@@ -67,7 +73,7 @@ pub(crate) struct ResidualRewriter<'a> {
     pub(crate) func_new_bodies: Vec<RegionId>,
     pub(crate) val_map: Vec<Option<ValueId>>,
     pub(crate) node_map: Vec<Option<NodeId>>,
-    pub(crate) val_consts: FastHashMap<ValueId, ConstVal>,
+    pub(crate) val_consts: FastHashMap<ValueId, ConstRef>,
     pub(crate) side_table: DenseMap<ValueId, StageTag>,
     pub(crate) folded_values: usize,
     pub(crate) pruned_branches: usize,
@@ -90,7 +96,7 @@ pub(crate) fn rewrite_residual_module(
         settled_fn_consts,
         interner,
         func_is_pure: compute_pure_funcs(pre_spec, interner),
-        fold_cache: FoldCache::default(),
+        fold_cache: FoldCache::new(pre_spec),
         budget,
         builder: ModuleBuilder::new(),
         func_map: Vec::with_capacity(pre_spec.funcs.len()),
@@ -214,9 +220,7 @@ impl ResidualRewriter<'_> {
             let _ = self.latch(ret_res, NodeId(0));
         }
         self.val_map[res_vid.index()] = Some(new_vid);
-        self.val_consts.insert(res_vid, cval.clone());
-        let _ = self.side_table.insert(res_vid, StageTag::StaticConst(cval));
-        self.folded_values += 1;
+        self.record_charged_folded_const(res_vid, cval);
         true
     }
 
@@ -246,10 +250,11 @@ impl ResidualRewriter<'_> {
                 for (&old_out, &taken_res) in gamma_outs.iter().zip(old_reg.results.iter()) {
                     let mapped = self.map_val(taken_res);
                     self.val_map[old_out.index()] = Some(mapped);
-                    if let Some(cval) = self.val_consts.get(&taken_res).cloned() {
-                        self.val_consts.insert(old_out, cval.clone());
-                        let _ = self.side_table.insert(old_out, StageTag::StaticConst(cval));
-                        self.folded_values += 1;
+                    if let Some(&cref) = self.val_consts.get(&taken_res) {
+                        self.val_consts.insert(old_out, cref);
+                        if self.record_side_table_const(old_out, cref) {
+                            self.folded_values += 1;
+                        }
                     }
                 }
             }
@@ -440,10 +445,6 @@ pub(crate) fn empty_region_work() -> RegionWork {
 
 #[cfg(test)]
 mod tests {
-    use zed_hash::FastHashMap;
-    use zed_intern::Interner;
-    use zed_zir::ModuleBuilder;
-
     use super::*;
     use crate::StageLimits;
 
@@ -464,32 +465,22 @@ mod tests {
             .expect("c");
         b.set_region_results(body, &[c]).expect("res");
         let base = b.finish();
-
-        let mut bad_reg_mod = base.clone();
-        if let Some(f) = bad_reg_mod.funcs.get_mut(fid) {
+        let empty = FastHashMap::default();
+        let mut bad_reg = base.clone();
+        if let Some(f) = bad_reg.funcs.get_mut(fid) {
             f.body = RegionId(99);
         }
+        let budget = ResidualBudget::new(StageLimits::default());
         assert!(matches!(
-            rewrite_residual_module(
-                &bad_reg_mod,
-                &FastHashMap::default(),
-                &interner,
-                ResidualBudget::new(StageLimits::default()),
-            ),
+            rewrite_residual_module(&bad_reg, &empty, &interner, budget),
             Err(ZirError::RegionOutOfBounds { .. })
         ));
-
-        let mut bad_node_mod = base;
-        if let Some(reg) = bad_node_mod.regions.get_mut(body) {
+        let mut bad_node = base;
+        if let Some(reg) = bad_node.regions.get_mut(body) {
             reg.nodes.push(NodeId(99));
         }
         assert!(matches!(
-            rewrite_residual_module(
-                &bad_node_mod,
-                &FastHashMap::default(),
-                &interner,
-                ResidualBudget::new(StageLimits::default()),
-            ),
+            rewrite_residual_module(&bad_node, &empty, &interner, budget),
             Err(ZirError::NodeOutOfBounds { .. })
         ));
     }

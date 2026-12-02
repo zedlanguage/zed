@@ -16,7 +16,7 @@ use crate::rt_arith::{
 use crate::rt_atoms::{
     zed_jit_atom_is, zed_jit_atom_payload_owned, zed_jit_atom_tag, zed_jit_atom_wrap_owned,
     zed_jit_atom_wrap_reuse_owned, zed_jit_closure_new_owned, zed_jit_closure_reuse_owned,
-    zed_jit_const_bytes, zed_jit_drop_words, zed_jit_user_atom_id,
+    zed_jit_const_bytes, zed_jit_const_str, zed_jit_drop_words, zed_jit_user_atom_id,
 };
 use crate::rt_cmp::{format_word_canonical, word_ieee_order, word_surface_eq};
 use crate::rt_shims::{
@@ -131,11 +131,11 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
     // SAFETY: Testing explicit null-context error paths and valid `rt` pointers.
     unsafe {
         assert_eq!(
-            zed_jit_tuple_new_owned(null_m, std::ptr::null(), 0),
+            zed_jit_tuple_new_owned(null_m, atoms, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_tuple_reuse_owned(null_m, 0, 0, std::ptr::null(), 0),
+            zed_jit_tuple_reuse_owned(null_m, atoms, 0, 0, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
@@ -153,11 +153,11 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
             Word::atom(builtin_atom::OUT_OF_BOUNDS)
         );
         assert_eq!(
-            zed_jit_array_new_owned(null_m, std::ptr::null(), 0),
+            zed_jit_array_new_owned(null_m, atoms, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_array_reuse_owned(null_m, 0, 0, std::ptr::null(), 0),
+            zed_jit_array_reuse_owned(null_m, atoms, 0, 0, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
@@ -173,11 +173,11 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_atom_wrap_owned(null_m, 1, std::ptr::null(), 0),
+            zed_jit_atom_wrap_owned(null_m, atoms, 1, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_atom_wrap_reuse_owned(null_m, 0, 0, 1, std::ptr::null(), 0),
+            zed_jit_atom_wrap_reuse_owned(null_m, atoms, 0, 0, 1, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
@@ -191,23 +191,37 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
         assert_eq!(zed_jit_atom_is(null_c, 0, 0, 1), 0);
         assert_eq!(zed_jit_user_atom_id(null_c, 0, 0), -1);
         assert_eq!(
-            zed_jit_closure_new_owned(null_m, 0, 0, std::ptr::null(), 0),
+            zed_jit_closure_new_owned(null_m, atoms, 0, 0, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_closure_reuse_owned(null_m, 0, 0, 0, 0, std::ptr::null(), 0),
+            zed_jit_closure_reuse_owned(null_m, atoms, 0, 0, 0, 0, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_const_bytes(null_m, std::ptr::null(), 0),
+            zed_jit_const_str(null_m, atoms, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_const_bigint(null_m, 1, std::ptr::null(), 0),
+            zed_jit_const_str(ctx, atoms, [0xffu8].as_ptr(), 1),
+            Word::atom(builtin_atom::INVALID_UTF8)
+        );
+        let ok_str = zed_jit_const_str(ctx, atoms, b"hi".as_ptr(), 2);
+        assert_eq!(
+            zed_jit_len(ctx, atoms, ok_str.tag(), ok_str.payload_bits()),
+            Word::int(2)
+        );
+        (*ctx).heap.dec_rc(ok_str).unwrap();
+        assert_eq!(
+            zed_jit_const_bytes(null_m, atoms, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_const_rat(null_m, std::ptr::null(), 0),
+            zed_jit_const_bigint(null_m, atoms, 1, std::ptr::null(), 0),
+            Word::atom(builtin_atom::TYPE_MISMATCH)
+        );
+        assert_eq!(
+            zed_jit_const_rat(null_m, atoms, std::ptr::null(), 0),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
@@ -286,10 +300,16 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
 
         // Shared tuple/array reuse fallback
         let items = [Word::int(1), Word::int(2)];
-        let t = zed_jit_tuple_new_owned(ctx, items.as_ptr(), items.len());
+        let t = zed_jit_tuple_new_owned(ctx, atoms, items.as_ptr(), items.len());
         (*ctx).heap.inc_rc(t).unwrap();
-        let t2 =
-            zed_jit_tuple_reuse_owned(ctx, t.tag(), t.payload_bits(), items.as_ptr(), items.len());
+        let t2 = zed_jit_tuple_reuse_owned(
+            ctx,
+            atoms,
+            t.tag(),
+            t.payload_bits(),
+            items.as_ptr(),
+            items.len(),
+        );
         assert_eq!(
             zed_jit_len(ctx, atoms, t2.tag(), t2.payload_bits()),
             Word::int(2)
@@ -297,10 +317,11 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
         (*ctx).heap.dec_rc(t).unwrap();
         (*ctx).heap.dec_rc(t2).unwrap();
 
-        let arr = zed_jit_array_new_owned(ctx, items.as_ptr(), items.len());
+        let arr = zed_jit_array_new_owned(ctx, atoms, items.as_ptr(), items.len());
         (*ctx).heap.inc_rc(arr).unwrap();
         let arr2 = zed_jit_array_reuse_owned(
             ctx,
+            atoms,
             arr.tag(),
             arr.payload_bits(),
             items.as_ptr(),
@@ -326,12 +347,19 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
 
         // Atom wrap 0 args, wrap reuse multi-arg fallback, atom_tag/payload mismatch
         assert_eq!(
-            zed_jit_atom_wrap_owned(ctx, 42, std::ptr::null(), 0),
+            zed_jit_atom_wrap_owned(ctx, atoms, 42, std::ptr::null(), 0),
             Word::atom(42)
         );
-        let ap = zed_jit_atom_wrap_owned(ctx, 42, items.as_ptr(), 2);
-        let ap2 =
-            zed_jit_atom_wrap_reuse_owned(ctx, ap.tag(), ap.payload_bits(), 43, items.as_ptr(), 2);
+        let ap = zed_jit_atom_wrap_owned(ctx, atoms, 42, items.as_ptr(), 2);
+        let ap2 = zed_jit_atom_wrap_reuse_owned(
+            ctx,
+            atoms,
+            ap.tag(),
+            ap.payload_bits(),
+            43,
+            items.as_ptr(),
+            2,
+        );
         assert_eq!(
             zed_jit_atom_tag(cctx, atoms, ap2.tag(), ap2.payload_bits()),
             Word::atom(43)
@@ -347,9 +375,10 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
         (*ctx).heap.dec_rc(ap2).unwrap();
 
         // Closure reuse + bad rat/bigint blobs
-        let clo = zed_jit_closure_new_owned(ctx, 1, 0, std::ptr::null(), 0);
+        let clo = zed_jit_closure_new_owned(ctx, atoms, 1, 0, std::ptr::null(), 0);
         let clo2 = zed_jit_closure_reuse_owned(
             ctx,
+            atoms,
             clo.tag(),
             clo.payload_bits(),
             2,
@@ -360,20 +389,20 @@ fn rt_shims_and_atoms_cover_null_oom_propagation_and_reuse_fallbacks() {
         (*ctx).heap.dec_rc(clo2).unwrap();
 
         assert_eq!(
-            zed_jit_const_rat(ctx, [0u8; 3].as_ptr(), 3),
+            zed_jit_const_rat(ctx, atoms, [0u8; 3].as_ptr(), 3),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         assert_eq!(
-            zed_jit_const_rat(ctx, [0u8; 10].as_ptr(), 10),
+            zed_jit_const_rat(ctx, atoms, [0u8; 10].as_ptr(), 10),
             Word::atom(builtin_atom::TYPE_MISMATCH)
         );
         let zero_rat = Rat::new(Int::zero(), Int::one()).unwrap();
         let zblob = encode_rat_blob(&zero_rat);
-        let zrw = zed_jit_const_rat(ctx, zblob.as_ptr(), zblob.len());
+        let zrw = zed_jit_const_rat(ctx, atoms, zblob.as_ptr(), zblob.len());
         assert_eq!(word_to_rat(&*ctx, zrw), Some(zero_rat));
         (*ctx).heap.dec_rc(zrw).unwrap();
 
-        let zbig = zed_jit_const_bigint(ctx, 0, std::ptr::null(), 0);
+        let zbig = zed_jit_const_bigint(ctx, atoms, 0, std::ptr::null(), 0);
         assert_eq!(word_to_int(&*ctx, zbig), Some(Int::zero()));
         (*ctx).heap.dec_rc(zbig).unwrap();
     }

@@ -25,7 +25,7 @@ use crate::pipeline::{CompileConfig, compile_source, format_source};
 use crate::unit_link::{compile_workspace_file_mapped, compile_workspace_with_overlays};
 use crate::unit_link_map::apply_edits_tracked;
 use crate::workspace_fs::{
-    acquire_sorted_path_locks, apply_non_overlapping_edits, atomic_write_file,
+    acquire_sorted_path_locks, apply_non_overlapping_edits, atomic_write_batch,
 };
 use crate::workspace_loader::{PackageConfig, unit_path_from_file};
 use crate::{DriverError, io_err};
@@ -37,7 +37,8 @@ pub(crate) fn edit_package_file(
     opts: &EditOptions,
 ) -> Result<EditOutput, DriverError> {
     let canon_path = fs::canonicalize(path).map_err(io_err)?;
-    let mut pkg_files = discover_own_package_zed_files(pkg_root);
+    let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
+    let mut pkg_files = discover_own_package_zed_files(&canon_root);
     if !pkg_files.contains(&canon_path) {
         pkg_files.push(canon_path.clone());
     }
@@ -62,40 +63,20 @@ pub(crate) fn edit_package_file(
     let mut overlays = BTreeMap::new();
     overlays.insert(canon_path.clone(), formatted.clone());
 
-    let target_dotted = unit_path_from_file(pkg_root, &canon_path)
-        .ok()
-        .map(|segs| segs.join("."));
-    let importers = match target_dotted.as_deref() {
-        Some(dotted) => find_importing_siblings(&pkg_files, &canon_path, dotted),
-        None => Vec::new(),
-    };
-    if let Some(dotted) = target_dotted.as_deref() {
-        total_edits += stage_sibling_updates(&importers, dotted, &decls, &opts.op, &mut overlays)?;
-    }
-
-    let (checked_ws, _) =
-        compile_workspace_with_overlays(&canon_path, PackageConfig::default(), &overlays)?;
-    let error_count = checked_ws.diagnostics.error_count();
-    let warning_count = checked_ws.diagnostics.warning_count();
-    let diagnostics_json = checked_ws.render_diagnostics(DiagFormat::Json);
-    if error_count > 0 && !opts.force {
-        return Err(DriverError::CompileFailed {
-            error_count,
-            rendered: checked_ws.render_diagnostics(DiagFormat::Plain),
-        });
-    }
-    if !opts.force {
-        verify_sibling_workspaces(&importers, &overlays)?;
-    }
-
-    let written = if opts.dry_run {
-        false
+    let importers = if canon_path.extension().is_some_and(|e| e == "zed") {
+        let target_dotted = unit_path_from_file(&canon_root, &canon_path)
+            .map_err(DriverError::Runtime)?
+            .join(".");
+        let imps = find_importing_siblings(&pkg_files, &canon_path, &target_dotted);
+        total_edits +=
+            stage_sibling_updates(&imps, &target_dotted, &decls, &opts.op, &mut overlays)?;
+        imps
     } else {
-        for (file_path, text) in &overlays {
-            atomic_write_file(file_path, text.as_bytes())?;
-        }
-        true
+        Vec::new()
     };
+
+    let (written, error_count, warning_count, diagnostics_json) =
+        verify_and_publish_overlays(&canon_path, &importers, &overlays, opts)?;
 
     Ok(EditOutput {
         file: name,
@@ -110,6 +91,39 @@ pub(crate) fn edit_package_file(
         formatted,
         diagnostics_json,
     })
+}
+
+fn verify_and_publish_overlays(
+    canon_path: &Path,
+    importers: &[PathBuf],
+    overlays: &BTreeMap<PathBuf, String>,
+    opts: &EditOptions,
+) -> Result<(bool, usize, usize, String), DriverError> {
+    let (checked_ws, _) =
+        compile_workspace_with_overlays(canon_path, PackageConfig::default(), overlays)?;
+    let error_count = checked_ws.diagnostics.error_count();
+    let warning_count = checked_ws.diagnostics.warning_count();
+    let diagnostics_json = checked_ws.render_diagnostics(DiagFormat::Json);
+    if error_count > 0 && !opts.force {
+        return Err(DriverError::CompileFailed {
+            error_count,
+            rendered: checked_ws.render_diagnostics(DiagFormat::Plain),
+        });
+    }
+    if !opts.force {
+        verify_sibling_workspaces(importers, overlays)?;
+    }
+    let written = if opts.dry_run {
+        false
+    } else {
+        let batch: Vec<(&Path, &[u8])> = overlays
+            .iter()
+            .map(|(file_path, text)| (file_path.as_path(), text.as_bytes()))
+            .collect();
+        atomic_write_batch(&batch)?;
+        true
+    };
+    Ok((written, error_count, warning_count, diagnostics_json))
 }
 
 type LocalEditPlan = (Vec<DeclEntry>, &'static str, Vec<(usize, usize, String)>);

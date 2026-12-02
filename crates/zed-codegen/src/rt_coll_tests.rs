@@ -129,7 +129,7 @@ fn rt_coll_null_and_error_branches_cover_pvec_and_errs_merge() {
         assert_eq!(c1(zed_jit_len, c, a, leg_b), Word::int(2));
         let _ = (*c).heap.dec_rc(leg_b);
         let repl = [i9, Word::int(8)];
-        let a1_r = zed_jit_array_reuse_owned(c, a1.tag(), a1.payload_bits(), repl.as_ptr(), 2);
+        let a1_r = zed_jit_array_reuse_owned(c, a, a1.tag(), a1.payload_bits(), repl.as_ptr(), 2);
         let a1_sl = c3(zed_jit_array_slice_owned, c, a, a1_r, Word::int(-5), i1);
         assert_eq!(c1(zed_jit_len, c, a, a1_sl), i1);
         let _ = (*c).heap.dec_rc(a1_sl);
@@ -196,8 +196,14 @@ fn rt_coll_null_and_error_branches_cover_pvec_and_errs_merge() {
         // Reuse fallback, non-int slice bounds, and wrong-tag slice
         let tu = mk_tup(&mut *c);
         assert_eq!(c3(zed_jit_array_slice_owned, c, a, tu, i0, i1), tm);
-        let rf =
-            zed_jit_array_reuse_owned(c, tu.tag(), tu.payload_bits(), [Word::int(2)].as_ptr(), 1);
+        let rf = zed_jit_array_reuse_owned(
+            c,
+            a,
+            tu.tag(),
+            tu.payload_bits(),
+            [Word::int(2)].as_ptr(),
+            1,
+        );
         let _ = (*c).heap.dec_rc(rf);
         let b_true = Word::bool(true);
         let ps = (*c).heap.alloc_pvec(&[i1]).unwrap_or(Word::unit());

@@ -17,6 +17,7 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
 ) -> SsaVal {
     let vals = fl.vals(inputs);
     let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
+    let atoms_ptr = fl.atoms_ptr_val();
     let call = if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
@@ -28,7 +29,7 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
         let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder
             .ins()
-            .call(callee, &[fl.ctx_val, ot, op, ptr, len])
+            .call(callee, &[fl.ctx_val, atoms_ptr, ot, op, ptr, len])
     } else {
         let sym = if is_tuple {
             fl.mctx.rt.tuple_new
@@ -36,7 +37,9 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
             fl.mctx.rt.array_new
         };
         let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-        fl.builder.ins().call(callee, &[fl.ctx_val, ptr, len])
+        fl.builder
+            .ins()
+            .call(callee, &[fl.ctx_val, atoms_ptr, ptr, len])
     };
     let res = fl.builder.inst_results(call);
     SsaVal::Word(res[0], res[1])
@@ -163,6 +166,7 @@ pub(crate) fn emit_atom_wrap<M: Module>(
 ) -> SsaVal {
     let vals = fl.vals(inputs);
     let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
+    let atoms_ptr = fl.atoms_ptr_val();
     let id_v = fl.builder.ins().iconst(types::I32, i64::from(atom_id));
     let call = if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
@@ -173,13 +177,15 @@ pub(crate) fn emit_atom_wrap<M: Module>(
             .declare_func_in_func(fl.mctx.rt.atom_wrap_reuse, fl.builder.func);
         fl.builder
             .ins()
-            .call(callee, &[fl.ctx_val, ot, op, id_v, ptr, len])
+            .call(callee, &[fl.ctx_val, atoms_ptr, ot, op, id_v, ptr, len])
     } else {
         let callee = fl
             .mctx
             .clif
             .declare_func_in_func(fl.mctx.rt.atom_wrap, fl.builder.func);
-        fl.builder.ins().call(callee, &[fl.ctx_val, id_v, ptr, len])
+        fl.builder
+            .ins()
+            .call(callee, &[fl.ctx_val, atoms_ptr, id_v, ptr, len])
     };
     let r = fl.builder.inst_results(call);
     SsaVal::Word(r[0], r[1])
@@ -235,6 +241,7 @@ pub(crate) fn emit_record_make<M: Module>(
 ) -> SsaVal {
     let vals = fl.vals(inputs);
     let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
+    let atoms_ptr = fl.atoms_ptr_val();
     let call = if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
@@ -244,13 +251,15 @@ pub(crate) fn emit_record_make<M: Module>(
             .declare_func_in_func(fl.mctx.rt.record_make_reuse, fl.builder.func);
         fl.builder
             .ins()
-            .call(callee, &[fl.ctx_val, ot, op, ptr, len])
+            .call(callee, &[fl.ctx_val, atoms_ptr, ot, op, ptr, len])
     } else {
         let callee = fl
             .mctx
             .clif
             .declare_func_in_func(fl.mctx.rt.record_make, fl.builder.func);
-        fl.builder.ins().call(callee, &[fl.ctx_val, ptr, len])
+        fl.builder
+            .ins()
+            .call(callee, &[fl.ctx_val, atoms_ptr, ptr, len])
     };
     let res = fl.builder.inst_results(call);
     SsaVal::Word(res[0], res[1])

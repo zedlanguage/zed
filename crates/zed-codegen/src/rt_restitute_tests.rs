@@ -569,6 +569,7 @@ fn flat_array_preflight_restitute_atom_rc_pvec_concat_and_port_translate() -> Te
         let items = [Word::int(10), Word::int(20)];
         let reused = zed_jit_atom_wrap_reuse_owned(
             &raw mut rt,
+            ap,
             old_ap.tag(),
             old_ap.payload_bits(),
             55,

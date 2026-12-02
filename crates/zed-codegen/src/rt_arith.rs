@@ -7,9 +7,7 @@ use zed_rt::{RtContext, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, F32_OP_FLAG, INTERNAL_RAT_TAG};
 use crate::rt_cmp::{eval_order_binary, is_rope, word_surface_eq};
-use crate::rt_shims::{
-    atoms_ref, ctx_mut, or_alloc_failed, or_atom, slice_from_raw, user_atom_id_of,
-};
+use crate::rt_shims::{atoms_ref, ctx_mut, or_atom, slice_from_raw, user_atom_id_of};
 
 /// Converts a [`zed_num::Int`] into a runtime [`Word`] (inline `i64` or RC `BigInt`).
 pub fn int_to_word(ctx: &mut RtContext, value: &Int) -> Word {
@@ -148,35 +146,43 @@ fn le_u64_limbs(raw: &[u8]) -> Vec<u64> {
 #[expect(unsafe_code, reason = "C-ABI JIT shim for BigInt constant allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_const_bigint(
     ctx: *mut RtContext,
+    atoms: *const AtomTable,
     sign: i8,
     ptr: *const u8,
     byte_len: usize,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx` and pinned byte blob of little-endian `u64` limbs.
-    let (Some(c), Some(raw)) = (unsafe { ctx_mut(ctx) }, unsafe {
-        slice_from_raw(ptr, byte_len)
-    }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    or_alloc_failed(c.heap.alloc_bigint(sign, &le_u64_limbs(raw)))
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and pinned little-endian `u64` limb blob.
+    unsafe {
+        let at = atoms_ref(atoms);
+        let (Some(c), Some(raw)) = (ctx_mut(ctx), slice_from_raw(ptr, byte_len)) else {
+            return Word::atom(at.type_mismatch);
+        };
+        or_atom(
+            c.heap.alloc_bigint(sign, &le_u64_limbs(raw)),
+            at.alloc_failed,
+        )
+    }
 }
 
 /// Materializes a [`Rat`] constant from a blob produced by [`encode_rat_blob`].
 #[expect(unsafe_code, reason = "C-ABI JIT shim for Rat constant allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_const_rat(
     ctx: *mut RtContext,
+    atoms: *const AtomTable,
     ptr: *const u8,
     len: usize,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx` and pinned rat constant blob.
-    let (Some(c), Some(raw)) = (unsafe { ctx_mut(ctx) }, unsafe { slice_from_raw(ptr, len) })
-    else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    let Some(r) = decode_rat_blob(raw) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    rat_to_word(c, &r)
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and pinned rat constant blob.
+    unsafe {
+        let at = atoms_ref(atoms);
+        let (Some(c), Some(raw)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
+            return Word::atom(at.type_mismatch);
+        };
+        decode_rat_blob(raw).map_or_else(
+            || Word::atom(at.type_mismatch),
+            |r| rat_to_word_with_atom(c, &r, at.alloc_failed),
+        )
+    }
 }
 
 fn decode_rat_blob(raw: &[u8]) -> Option<Rat> {
@@ -421,16 +427,15 @@ fn eval_f64_arith(op: u32, at: &AtomTable, x: f64, y: f64) -> Word {
 }
 
 fn eval_rat_arith(ctx: &mut RtContext, op: u32, at: &AtomTable, x: &Rat, y: &Rat) -> Word {
-    let res = match op {
-        1 => Ok(x.add(y)),
-        2 => Ok(x.sub(y)),
-        3 => Ok(x.mul(y)),
-        4 => Rat::div(x, y).map_err(|_| at.div_by_zero),
-        _ => Err(at.type_mismatch),
-    };
-    match res {
-        Ok(v) => rat_to_word_with_atom(ctx, &v, at.alloc_failed),
-        Err(atom) => Word::atom(atom),
+    match op {
+        1 => rat_to_word_with_atom(ctx, &x.add(y), at.alloc_failed),
+        2 => rat_to_word_with_atom(ctx, &x.sub(y), at.alloc_failed),
+        3 => rat_to_word_with_atom(ctx, &x.mul(y), at.alloc_failed),
+        4 => match Rat::div(x, y) {
+            Ok(v) => rat_to_word_with_atom(ctx, &v, at.alloc_failed),
+            Err(_) => Word::atom(at.div_by_zero),
+        },
+        _ => Word::atom(at.type_mismatch),
     }
 }
 

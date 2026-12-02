@@ -5,10 +5,48 @@
 //! and cross-heap aliasing in 100% safe Rust (including crates with
 //! `unsafe_code = "forbid"` such as `zed-driver`).
 
+use std::fmt;
 use std::marker::PhantomData;
 
 use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::word::{Word, tag};
+
+/// Failure returned by [`RtHeap::release`] that preserves the rejected
+/// [`OwnedWord`] handle so callers can recover and release it on its true heap
+/// without leaking or resorting to `unsafe` cleanup.
+#[derive(Debug)]
+pub struct ReleaseError {
+    /// Unmodified linear handle returned back to the caller.
+    pub owned: OwnedWord,
+    /// Underlying runtime provenance or refcount error.
+    pub error: RtError,
+}
+
+impl ReleaseError {
+    /// Splits this error into the recovered [`OwnedWord`] and underlying [`RtError`].
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedWord, RtError) {
+        (self.owned, self.error)
+    }
+}
+
+impl fmt::Display for ReleaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for ReleaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<ReleaseError> for RtError {
+    fn from(value: ReleaseError) -> Self {
+        value.error
+    }
+}
 
 /// Move-only, heap-bound handle to an owned runtime value in a specific [`RtHeap`].
 ///
@@ -272,10 +310,15 @@ impl RtHeap {
         Ok(raw)
     }
 
-    /// Consumes and releases `owned`, freeing any sub-objects whose refcount hits zero.
-    pub fn release(&mut self, owned: OwnedWord) -> Result<(), RtError> {
-        let w = self.check_owned(&owned)?;
-        self.dec_rc_inner(w)
+    /// Releases `owned`, freeing any sub-objects whose refcount hits zero.
+    ///
+    /// If `owned` does not belong to this heap or refcount decrement fails,
+    /// returns `Err(ReleaseError { owned, error })` so the caller retains
+    /// ownership and can safely release `owned` on its true heap.
+    pub fn release(&mut self, owned: OwnedWord) -> Result<(), ReleaseError> {
+        self.check_owned(&owned)
+            .and_then(|w| self.dec_rc_inner(w))
+            .map_err(|error| ReleaseError { owned, error })
     }
 
     /// Increments the reference count of `owned` and returns an independent owned handle.

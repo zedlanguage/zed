@@ -39,15 +39,15 @@ pub struct RtSymbols {
     pub port_stdin: ClifFuncId,
     /// `zed_rt_port_clock_monotonic_ns(ctx) -> Word`
     pub port_clock: ClifFuncId,
-    /// `zed_jit_tuple_new_owned(ctx, ptr, len) -> Word`
+    /// `zed_jit_tuple_new_owned(ctx, atoms, ptr, len) -> Word`
     pub tuple_new: ClifFuncId,
-    /// `zed_jit_tuple_reuse_owned(ctx, old, ptr, len) -> Word`
+    /// `zed_jit_tuple_reuse_owned(ctx, atoms, old, ptr, len) -> Word`
     pub tuple_reuse: ClifFuncId,
     /// `zed_jit_tuple_get_owned(ctx, atoms, w, idx) -> Word`
     pub tuple_get: ClifFuncId,
-    /// `zed_jit_array_new_owned(ctx, ptr, len) -> Word`
+    /// `zed_jit_array_new_owned(ctx, atoms, ptr, len) -> Word`
     pub array_new: ClifFuncId,
-    /// `zed_jit_array_reuse_owned(ctx, old, ptr, len) -> Word`
+    /// `zed_jit_array_reuse_owned(ctx, atoms, old, ptr, len) -> Word`
     pub array_reuse: ClifFuncId,
     /// `zed_jit_array_get_owned(ctx, atoms, w, idx) -> Word`
     pub array_get: ClifFuncId,
@@ -57,9 +57,9 @@ pub struct RtSymbols {
     pub array_slice: ClifFuncId,
     /// `zed_jit_len(ctx, atoms, w) -> Word`
     pub len: ClifFuncId,
-    /// `zed_jit_atom_wrap_owned(ctx, tag, ptr, len) -> Word`
+    /// `zed_jit_atom_wrap_owned(ctx, atoms, tag, ptr, len) -> Word`
     pub atom_wrap: ClifFuncId,
-    /// `zed_jit_atom_wrap_reuse_owned(ctx, old, tag, ptr, len) -> Word`
+    /// `zed_jit_atom_wrap_reuse_owned(ctx, atoms, old, tag, ptr, len) -> Word`
     pub atom_wrap_reuse: ClifFuncId,
     /// `zed_jit_atom_tag(ctx, atoms, w) -> Word`
     pub atom_tag: ClifFuncId,
@@ -69,18 +69,20 @@ pub struct RtSymbols {
     pub atom_is: ClifFuncId,
     /// `zed_jit_user_atom_id(ctx, w) -> i64`
     pub user_atom_id: ClifFuncId,
-    /// `zed_jit_closure_new_owned(ctx, fn_ptr, arity, ptr, len) -> Word`
+    /// `zed_jit_closure_new_owned(ctx, atoms, fn_ptr, arity, ptr, len) -> Word`
     pub closure_new: ClifFuncId,
-    /// `zed_jit_closure_reuse_owned(ctx, old, fn_ptr, arity, ptr, len) -> Word`
+    /// `zed_jit_closure_reuse_owned(ctx, atoms, old, fn_ptr, arity, ptr, len) -> Word`
     pub closure_reuse: ClifFuncId,
     /// `zed_jit_drop_words(ctx, ptr, len)`
     pub drop_words: ClifFuncId,
-    /// `zed_jit_const_bigint(ctx, sign, ptr, len) -> Word`
+    /// `zed_jit_const_bigint(ctx, atoms, sign, ptr, len) -> Word`
     pub const_bigint: ClifFuncId,
-    /// `zed_jit_const_rat(ctx, ptr, len) -> Word`
+    /// `zed_jit_const_rat(ctx, atoms, ptr, len) -> Word`
     pub const_rat: ClifFuncId,
-    /// `zed_jit_const_bytes(ctx, ptr, len) -> Word`
+    /// `zed_jit_const_bytes(ctx, atoms, ptr, len) -> Word`
     pub const_bytes: ClifFuncId,
+    /// `zed_jit_const_str(ctx, atoms, ptr, len) -> Word`
+    pub const_str: ClifFuncId,
     /// `zed_jit_prim_unary(ctx, op, atoms, a) -> Word`
     pub prim_unary: ClifFuncId,
     /// `zed_jit_prim_binary(ctx, op, atoms, a, b) -> Word`
@@ -89,9 +91,9 @@ pub struct RtSymbols {
     pub i64_div_euclid: ClifFuncId,
     /// `zed_jit_i64_rem_pos(a, b) -> i64`
     pub i64_rem_pos: ClifFuncId,
-    /// `zed_jit_record_make_owned(ctx, ptr, len) -> Word`
+    /// `zed_jit_record_make_owned(ctx, atoms, ptr, len) -> Word`
     pub record_make: ClifFuncId,
-    /// `zed_jit_record_make_reuse_owned(ctx, old, ptr, len) -> Word`
+    /// `zed_jit_record_make_reuse_owned(ctx, atoms, old, ptr, len) -> Word`
     pub record_make_reuse: ClifFuncId,
     /// `zed_jit_record_get_owned(ctx, atoms, rec, field_id) -> Word`
     pub record_get: ClifFuncId,
@@ -136,17 +138,17 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_port_stderr_write", &[I64, I64, I64], WORD),
     ("zed_rt_port_stdin_read_line", &[I64], WORD),
     ("zed_rt_port_clock_monotonic_ns", &[I64], WORD),
-    ("zed_jit_tuple_new_owned", &[I64, I64, I64], WORD),
+    ("zed_jit_tuple_new_owned", &[I64, I64, I64, I64], WORD),
     (
         "zed_jit_tuple_reuse_owned",
-        &[I64, I64, I64, I64, I64],
+        &[I64, I64, I64, I64, I64, I64],
         WORD,
     ),
     ("zed_jit_tuple_get_owned", &[I64, I64, I64, I64, I64], WORD),
-    ("zed_jit_array_new_owned", &[I64, I64, I64], WORD),
+    ("zed_jit_array_new_owned", &[I64, I64, I64, I64], WORD),
     (
         "zed_jit_array_reuse_owned",
-        &[I64, I64, I64, I64, I64],
+        &[I64, I64, I64, I64, I64, I64],
         WORD,
     ),
     (
@@ -165,10 +167,10 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_jit_len", &[I64, I64, I64, I64], WORD),
-    ("zed_jit_atom_wrap_owned", &[I64, I32, I64, I64], WORD),
+    ("zed_jit_atom_wrap_owned", &[I64, I64, I32, I64, I64], WORD),
     (
         "zed_jit_atom_wrap_reuse_owned",
-        &[I64, I64, I64, I32, I64, I64],
+        &[I64, I64, I64, I64, I32, I64, I64],
         WORD,
     ),
     ("zed_jit_atom_tag", &[I64, I64, I64, I64], WORD),
@@ -177,18 +179,19 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_user_atom_id", &[I64, I64, I64], &[I64]),
     (
         "zed_jit_closure_new_owned",
-        &[I64, I64, I16, I64, I64],
+        &[I64, I64, I64, I16, I64, I64],
         WORD,
     ),
     (
         "zed_jit_closure_reuse_owned",
-        &[I64, I64, I64, I64, I16, I64, I64],
+        &[I64, I64, I64, I64, I64, I16, I64, I64],
         WORD,
     ),
     ("zed_jit_drop_words", &[I64, I64, I64], &[]),
-    ("zed_jit_const_bigint", &[I64, I8, I64, I64], WORD),
-    ("zed_jit_const_rat", &[I64, I64, I64], WORD),
-    ("zed_jit_const_bytes", &[I64, I64, I64], WORD),
+    ("zed_jit_const_bigint", &[I64, I64, I8, I64, I64], WORD),
+    ("zed_jit_const_rat", &[I64, I64, I64, I64], WORD),
+    ("zed_jit_const_bytes", &[I64, I64, I64, I64], WORD),
+    ("zed_jit_const_str", &[I64, I64, I64, I64], WORD),
     ("zed_jit_prim_unary", &[I64, I32, I64, I64, I64], WORD),
     (
         "zed_jit_prim_binary",
@@ -197,10 +200,10 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ),
     ("zed_jit_i64_div_euclid", &[I64, I64], &[I64]),
     ("zed_jit_i64_rem_pos", &[I64, I64], &[I64]),
-    ("zed_jit_record_make_owned", &[I64, I64, I64], WORD),
+    ("zed_jit_record_make_owned", &[I64, I64, I64, I64], WORD),
     (
         "zed_jit_record_make_reuse_owned",
-        &[I64, I64, I64, I64, I64],
+        &[I64, I64, I64, I64, I64, I64],
         WORD,
     ),
     ("zed_jit_record_get_owned", &[I64, I64, I64, I64, I32], WORD),
@@ -272,162 +275,59 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
 }
 
 fn register_jit_coll_symbols(builder: &mut JITBuilder) {
-    let entries: &[(&str, *const u8)] = &[
-        (
-            "zed_jit_tuple_new_owned",
-            rt_shims::zed_jit_tuple_new_owned as *const u8,
-        ),
-        (
-            "zed_jit_tuple_reuse_owned",
-            rt_shims::zed_jit_tuple_reuse_owned as *const u8,
-        ),
-        (
-            "zed_jit_tuple_get_owned",
-            rt_shims::zed_jit_tuple_get_owned as *const u8,
-        ),
-        (
-            "zed_jit_array_new_owned",
-            rt_shims::zed_jit_array_new_owned as *const u8,
-        ),
-        (
-            "zed_jit_array_reuse_owned",
-            rt_shims::zed_jit_array_reuse_owned as *const u8,
-        ),
-        (
-            "zed_jit_array_get_owned",
-            rt_shims::zed_jit_array_get_owned as *const u8,
-        ),
-        (
-            "zed_jit_array_get_unchecked_owned",
-            rt_shims::zed_jit_array_get_unchecked_owned as *const u8,
-        ),
-        (
-            "zed_jit_array_slice_owned",
-            rt_shims::zed_jit_array_slice_owned as *const u8,
-        ),
-        ("zed_jit_len", rt_shims::zed_jit_len as *const u8),
-        (
-            "zed_jit_atom_wrap_owned",
-            rt_atoms::zed_jit_atom_wrap_owned as *const u8,
-        ),
-        (
-            "zed_jit_atom_wrap_reuse_owned",
-            rt_atoms::zed_jit_atom_wrap_reuse_owned as *const u8,
-        ),
-        ("zed_jit_atom_tag", rt_atoms::zed_jit_atom_tag as *const u8),
-        (
-            "zed_jit_atom_payload_owned",
-            rt_atoms::zed_jit_atom_payload_owned as *const u8,
-        ),
-        (
-            "zed_jit_record_make_owned",
-            rt_atoms::zed_jit_record_make_owned as *const u8,
-        ),
-        (
-            "zed_jit_record_make_reuse_owned",
-            rt_atoms::zed_jit_record_make_reuse_owned as *const u8,
-        ),
-        (
-            "zed_jit_record_get_owned",
-            rt_atoms::zed_jit_record_get_owned as *const u8,
-        ),
-        (
-            "zed_jit_record_with_owned",
-            rt_atoms::zed_jit_record_with_owned as *const u8,
-        ),
-    ];
-    for &(name, ptr) in entries {
-        builder.symbol(name, ptr);
-    }
+    reg_syms!(builder, rt_shims => [
+        zed_jit_tuple_new_owned,
+        zed_jit_tuple_reuse_owned,
+        zed_jit_tuple_get_owned,
+        zed_jit_array_new_owned,
+        zed_jit_array_reuse_owned,
+        zed_jit_array_get_owned,
+        zed_jit_array_get_unchecked_owned,
+        zed_jit_array_slice_owned,
+        zed_jit_len,
+    ]);
+    reg_syms!(builder, rt_atoms => [
+        zed_jit_atom_wrap_owned,
+        zed_jit_atom_wrap_reuse_owned,
+        zed_jit_atom_tag,
+        zed_jit_atom_payload_owned,
+        zed_jit_record_make_owned,
+        zed_jit_record_make_reuse_owned,
+        zed_jit_record_get_owned,
+        zed_jit_record_with_owned,
+    ]);
 }
 
 fn register_jit_restitute_symbols(builder: &mut JITBuilder) {
-    let entries: &[(&str, *const u8)] = &[
-        (
-            "zed_jit_record_take_owned",
-            rt_restitute::zed_jit_record_take_owned as *const u8,
-        ),
-        (
-            "zed_jit_tuple_take_owned",
-            rt_restitute::zed_jit_tuple_take_owned as *const u8,
-        ),
-        (
-            "zed_jit_record_refill_owned",
-            rt_restitute::zed_jit_record_refill_owned as *const u8,
-        ),
-        (
-            "zed_jit_tuple_refill_owned",
-            rt_restitute::zed_jit_tuple_refill_owned as *const u8,
-        ),
-        (
-            "zed_jit_pvec_set_restitute",
-            rt_restitute::zed_jit_pvec_set_restitute as *const u8,
-        ),
-        (
-            "zed_jit_pvec_pop_restitute",
-            rt_restitute::zed_jit_pvec_pop_restitute as *const u8,
-        ),
-    ];
-    for &(name, ptr) in entries {
-        builder.symbol(name, ptr);
-    }
+    reg_syms!(builder, rt_restitute => [
+        zed_jit_record_take_owned,
+        zed_jit_tuple_take_owned,
+        zed_jit_record_refill_owned,
+        zed_jit_tuple_refill_owned,
+        zed_jit_pvec_set_restitute,
+        zed_jit_pvec_pop_restitute,
+    ]);
 }
 
 fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
-    let entries: &[(&str, *const u8)] = &[
-        ("zed_jit_atom_is", rt_atoms::zed_jit_atom_is as *const u8),
-        (
-            "zed_jit_user_atom_id",
-            rt_atoms::zed_jit_user_atom_id as *const u8,
-        ),
-        (
-            "zed_jit_closure_new_owned",
-            rt_atoms::zed_jit_closure_new_owned as *const u8,
-        ),
-        (
-            "zed_jit_closure_reuse_owned",
-            rt_atoms::zed_jit_closure_reuse_owned as *const u8,
-        ),
-        (
-            "zed_jit_drop_words",
-            rt_atoms::zed_jit_drop_words as *const u8,
-        ),
-        (
-            "zed_jit_const_bytes",
-            rt_atoms::zed_jit_const_bytes as *const u8,
-        ),
-        (
-            "zed_jit_const_bigint",
-            rt_arith::zed_jit_const_bigint as *const u8,
-        ),
-        (
-            "zed_jit_const_rat",
-            rt_arith::zed_jit_const_rat as *const u8,
-        ),
-        (
-            "zed_jit_prim_unary",
-            rt_arith::zed_jit_prim_unary as *const u8,
-        ),
-        (
-            "zed_jit_prim_binary",
-            rt_arith::zed_jit_prim_binary as *const u8,
-        ),
-        (
-            "zed_jit_i64_div_euclid",
-            rt_arith::zed_jit_i64_div_euclid as *const u8,
-        ),
-        (
-            "zed_jit_i64_rem_pos",
-            rt_arith::zed_jit_i64_rem_pos as *const u8,
-        ),
-        (
-            "zed_jit_translate_port_word",
-            rt_atoms::zed_jit_translate_port_word as *const u8,
-        ),
-    ];
-    for &(name, ptr) in entries {
-        builder.symbol(name, ptr);
-    }
+    reg_syms!(builder, rt_atoms => [
+        zed_jit_atom_is,
+        zed_jit_user_atom_id,
+        zed_jit_closure_new_owned,
+        zed_jit_closure_reuse_owned,
+        zed_jit_drop_words,
+        zed_jit_const_bytes,
+        zed_jit_const_str,
+        zed_jit_translate_port_word,
+    ]);
+    reg_syms!(builder, rt_arith => [
+        zed_jit_const_bigint,
+        zed_jit_const_rat,
+        zed_jit_prim_unary,
+        zed_jit_prim_binary,
+        zed_jit_i64_div_euclid,
+        zed_jit_i64_rem_pos,
+    ]);
 }
 
 /// Declares all runtime C-ABI symbols in `module`.
@@ -471,21 +371,22 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         const_bigint: ids[30],
         const_rat: ids[31],
         const_bytes: ids[32],
-        prim_unary: ids[33],
-        prim_binary: ids[34],
-        i64_div_euclid: ids[35],
-        i64_rem_pos: ids[36],
-        record_make: ids[37],
-        record_make_reuse: ids[38],
-        record_get: ids[39],
-        record_with: ids[40],
-        record_take: ids[41],
-        tuple_take: ids[42],
-        record_refill: ids[43],
-        tuple_refill: ids[44],
-        pvec_set_restitute: ids[45],
-        pvec_pop_restitute: ids[46],
-        translate_port_word: ids[47],
+        const_str: ids[33],
+        prim_unary: ids[34],
+        prim_binary: ids[35],
+        i64_div_euclid: ids[36],
+        i64_rem_pos: ids[37],
+        record_make: ids[38],
+        record_make_reuse: ids[39],
+        record_get: ids[40],
+        record_with: ids[41],
+        record_take: ids[42],
+        tuple_take: ids[43],
+        record_refill: ids[44],
+        tuple_refill: ids[45],
+        pvec_set_restitute: ids[46],
+        pvec_pop_restitute: ids[47],
+        translate_port_word: ids[48],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
     })

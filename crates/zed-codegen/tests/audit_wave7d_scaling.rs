@@ -9,7 +9,7 @@ use std::error::Error;
 use zed_benchkit::{
     BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
 };
-use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
+use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel, analyze_module_opts};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
@@ -203,6 +203,39 @@ fn build_many_small_funcs(fn_count: usize) -> Result<(ZirModule, ModuleRcPlan), 
     Ok((m, rc))
 }
 
+fn build_wide_direct_call_taint(
+    arg_count: usize,
+) -> Result<(ZirModule, ModuleRcPlan), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let unk = EdgeFact::unknown();
+    let bounded = bounded_i64(0, 10_000);
+
+    let callee_params = vec![ParamSpec::new(bounded.clone()); arg_count];
+    let (callee_fid, callee_r, callee_ps) =
+        b.begin_function(interner.intern("wide_callee"), &callee_params, true, sp)?;
+    b.set_region_results(callee_r, &[callee_ps[0]])?;
+
+    let caller_params = vec![ParamSpec::new(unk); arg_count];
+    let (caller_fid, caller_r, caller_ps) =
+        b.begin_function(interner.intern("wide_caller"), &caller_params, true, sp)?;
+    b.set_entry(caller_fid);
+
+    let (_, call_outs) = b.emit_apply(
+        caller_r,
+        ApplyTarget::Direct(callee_fid),
+        &caller_ps,
+        &[bounded],
+        sp,
+    )?;
+    b.set_region_results(caller_r, &[call_outs[0]])?;
+
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    Ok((m, rc))
+}
+
 #[test]
 fn wave7d_compile_paths_scale_linearly_1x_to_8x() -> Result<(), Box<dyn Error>> {
     let cfg = JitConfig {
@@ -252,5 +285,20 @@ fn wave7d_compile_paths_scale_linearly_1x_to_8x() -> Result<(), Box<dyn Error>> 
         },
     )?;
     assert_linear(&many_fn_rep);
+
+    let wide_taint_rep = check_scaling_allocating(
+        "zed_codegen_wide_call_proof_taint_512_to_4096",
+        512,
+        5,
+        |n| build_wide_direct_call_taint(n).expect("build wide direct call"),
+        |(m, rc)| {
+            let plan = analyze_module_opts(m, rc, true);
+            plan.val_reprs
+                .values()
+                .filter(|r| matches!(r, zed_codegen::ValRepr::BoxedWord))
+                .count()
+        },
+    )?;
+    assert_linear(&wide_taint_rep);
     Ok(())
 }

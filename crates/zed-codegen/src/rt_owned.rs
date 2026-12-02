@@ -14,17 +14,31 @@ use zed_rt::{OwnedWord, RtContext, RtError, WordRef, builtin_atom};
 use crate::abi_map::{INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
 use crate::rt_cmp;
 
-/// Converts a [`zed_num::Int`] into an owned runtime handle (inline `i64` or RC `BigInt`).
-pub fn int_to_owned_word(ctx: &mut RtContext, value: &Int) -> OwnedWord {
+/// Converts a [`zed_num::Int`] into an owned runtime handle (inline `i64` or RC `BigInt`),
+/// returning `Err(RtError::OutOfMemory)` on heap budget exhaustion.
+pub fn try_int_to_owned_word(ctx: &mut RtContext, value: &Int) -> Result<OwnedWord, RtError> {
     if let Some(small) = value.as_small() {
-        return OwnedWord::int(small);
+        return Ok(OwnedWord::int(small));
     }
     let big = value.to_bigint();
     let (sign, digits) = big.to_u64_digits();
     let sign_i8 = if sign == Sign::Minus { -1 } else { 1 };
-    ctx.heap
-        .alloc_bigint_owned(sign_i8, &digits)
-        .unwrap_or_else(|_| OwnedWord::atom(builtin_atom::ALLOC_FAILED))
+    ctx.heap.alloc_bigint_owned(sign_i8, &digits)
+}
+
+/// Converts a [`zed_num::Int`] into an owned runtime handle, falling back to
+/// `OwnedWord::atom(alloc_failed)` on heap budget exhaustion.
+pub fn int_to_owned_word_with_atom(
+    ctx: &mut RtContext,
+    value: &Int,
+    alloc_failed: u32,
+) -> OwnedWord {
+    try_int_to_owned_word(ctx, value).unwrap_or_else(|_| OwnedWord::atom(alloc_failed))
+}
+
+/// Converts a [`zed_num::Int`] into an owned runtime handle (inline `i64` or RC `BigInt`).
+pub fn int_to_owned_word(ctx: &mut RtContext, value: &Int) -> OwnedWord {
+    int_to_owned_word_with_atom(ctx, value, builtin_atom::ALLOC_FAILED)
 }
 
 /// Decodes a borrowed inline `Int` or heap `BigInt` handle into a [`zed_num::Int`].
@@ -47,30 +61,39 @@ pub fn word_ref_to_int(ctx: &RtContext, word: WordRef<'_>) -> Option<Int> {
     Some(Int::from_bigint(BigInt::from_slice(s, &digits)))
 }
 
-/// Converts a [`zed_num::Rat`] into an owned RC runtime handle.
-pub fn rat_to_owned_word(ctx: &mut RtContext, value: &Rat) -> OwnedWord {
-    let af = builtin_atom::ALLOC_FAILED;
-    let num_w = int_to_owned_word(ctx, &value.num());
-    if num_w.as_atom() == Some(af) {
-        return num_w;
-    }
-    let den_w = int_to_owned_word(ctx, &value.den());
-    if den_w.as_atom() == Some(af) {
-        let _ = ctx.heap.release(num_w);
-        return den_w;
-    }
+/// Converts a [`zed_num::Rat`] into an owned RC runtime handle, returning
+/// `Err(RtError::OutOfMemory)` without leaking intermediate handles on failure.
+pub fn try_rat_to_owned_word(ctx: &mut RtContext, value: &Rat) -> Result<OwnedWord, RtError> {
+    let num_w = try_int_to_owned_word(ctx, &value.num())?;
+    let den_w = match try_int_to_owned_word(ctx, &value.den()) {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = ctx.heap.release(num_w);
+            return Err(err);
+        }
+    };
     let tup = ctx.heap.alloc_tuple_owned(&[&num_w, &den_w]);
     let _ = ctx.heap.release(num_w);
     let _ = ctx.heap.release(den_w);
-    let Ok(tup_w) = tup else {
-        return OwnedWord::atom(af);
-    };
-    let out = ctx
-        .heap
-        .alloc_atom_payload_owned(INTERNAL_RAT_TAG, &tup_w)
-        .unwrap_or_else(|_| OwnedWord::atom(af));
+    let tup_w = tup?;
+    let out = ctx.heap.alloc_atom_payload_owned(INTERNAL_RAT_TAG, &tup_w);
     let _ = ctx.heap.release(tup_w);
     out
+}
+
+/// Converts a [`zed_num::Rat`] into an owned RC runtime handle, falling back to
+/// `OwnedWord::atom(alloc_failed)` on heap budget exhaustion.
+pub fn rat_to_owned_word_with_atom(
+    ctx: &mut RtContext,
+    value: &Rat,
+    alloc_failed: u32,
+) -> OwnedWord {
+    try_rat_to_owned_word(ctx, value).unwrap_or_else(|_| OwnedWord::atom(alloc_failed))
+}
+
+/// Converts a [`zed_num::Rat`] into an owned RC runtime handle.
+pub fn rat_to_owned_word(ctx: &mut RtContext, value: &Rat) -> OwnedWord {
+    rat_to_owned_word_with_atom(ctx, value, builtin_atom::ALLOC_FAILED)
 }
 
 /// Decodes an internal `Rat` handle back into a [`zed_num::Rat`].

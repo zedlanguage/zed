@@ -21,7 +21,9 @@ use zed_stage::{
 };
 use zed_syntax::ast::{Decl, DeclId, ExprId};
 use zed_syntax::{ParseOutput, parse_module};
-use zed_zir::{ConstVal, ZirModule};
+use zed_zir::{
+    ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirModule, ZirType,
+};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -250,4 +252,107 @@ fn zed_stage_wave7d_hardened_scaling_suite() {
     )
     .expect("deep pure call chain residual fold benchmark succeeds");
     assert_scaling(&chain_rep, true);
+
+    let nested_gamma_rep = check_scaling_fresh(
+        "residual_zir_nested_gamma_topo",
+        96,
+        3,
+        prepare_nested_gamma_fixture,
+        |fix| {
+            let res = build_residual_zir(&fix.module, &FastHashMap::default(), &fix.interner);
+            assert!(res.is_ok(), "nested gamma residual build succeeds");
+            let res = res.ok();
+            black_box(&res);
+            (res, fix)
+        },
+    );
+    assert!(
+        nested_gamma_rep.is_ok(),
+        "nested gamma residual topo scaling benchmark succeeds: {nested_gamma_rep:?}"
+    );
+    if let Ok(rep) = nested_gamma_rep {
+        assert_scaling(&rep, true);
+    }
+}
+
+fn prepare_nested_gamma_fixture(depth: usize) -> DeepChainFixture {
+    let built = try_prepare_nested_gamma_fixture(depth);
+    assert!(
+        built.is_ok(),
+        "build nested gamma fixture: {:?}",
+        built.err()
+    );
+    built.unwrap_or_else(|_| DeepChainFixture {
+        module: ZirModule::default(),
+        interner: Interner::new(),
+    })
+}
+
+fn try_prepare_nested_gamma_fixture(depth: usize) -> Result<DeepChainFixture, zed_zir::ZirError> {
+    let mut interner = Interner::new();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (fid, root_body, root_params) = b.begin_function(
+        interner.intern("nested_gamma"),
+        &[ParamSpec::new(bool_f), ParamSpec::new(int_f.clone())],
+        true,
+        Span::synthetic(),
+    )?;
+    b.set_entry(fid);
+    let cond = root_params[0];
+    let x = root_params[1];
+    let (_, one) = b.emit_const(
+        root_body,
+        ConstVal::Int(Int::from(1)),
+        int_f.clone(),
+        Span::synthetic(),
+    )?;
+
+    let mut branch_pairs = Vec::with_capacity(depth);
+    for _ in 0..depth {
+        let (f_br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (t_br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        branch_pairs.push((f_br, t_br));
+    }
+    let mut inner_out = {
+        let (f_leaf, t_leaf) = branch_pairs[depth - 1];
+        b.set_region_results(f_leaf, &[x])?;
+        let (_, inc) = b.emit_prim(
+            t_leaf,
+            PrimOp::Add,
+            &[x, one],
+            int_f.clone(),
+            Span::synthetic(),
+        )?;
+        b.set_region_results(t_leaf, &[inc])?;
+        (f_leaf, t_leaf)
+    };
+    for lvl in (0..depth - 1).rev() {
+        let (f_br, t_br) = branch_pairs[lvl];
+        b.set_region_results(f_br, &[x])?;
+        let (_, g_outs) = b.emit_gamma(
+            t_br,
+            cond,
+            &[],
+            &[inner_out.0, inner_out.1],
+            std::slice::from_ref(&int_f),
+            Span::synthetic(),
+        )?;
+        b.set_region_results(t_br, &g_outs)?;
+        inner_out = (f_br, t_br);
+    }
+    let (_, top_outs) = b.emit_gamma(
+        root_body,
+        cond,
+        &[],
+        &[inner_out.0, inner_out.1],
+        std::slice::from_ref(&int_f),
+        Span::synthetic(),
+    )?;
+    b.set_region_results(root_body, &top_outs)?;
+    Ok(DeepChainFixture {
+        module: b.finish(),
+        interner,
+    })
 }

@@ -12,9 +12,75 @@ use zed_zir::{
 use crate::eval_ops::eval_zir_prim_const;
 use crate::residual::{StageTag, const_to_edge_fact};
 use crate::residual_fold::fold_direct_pure_call;
-use crate::residual_rewrite::{RegionWork, ResidualRewriter};
+use crate::residual_rewrite::{ConstRef, RegionWork, ResidualRewriter};
+
+fn int_heap_payload_bytes(n: &zed_num::Int) -> usize {
+    if n.as_small().is_some() {
+        0
+    } else {
+        (n.bit_len() as usize).div_ceil(8).max(8)
+    }
+}
+
+fn const_val_heap_payload_bytes(val: &ConstVal) -> usize {
+    match val {
+        ConstVal::Int(n) => int_heap_payload_bytes(n),
+        ConstVal::Rat(r) => int_heap_payload_bytes(&r.num()) + int_heap_payload_bytes(&r.den()),
+        ConstVal::Str(s) => s.len(),
+        ConstVal::Bytes(b) => b.len(),
+        ConstVal::Unit
+        | ConstVal::Bool(_)
+        | ConstVal::F64(_)
+        | ConstVal::F32(_)
+        | ConstVal::Atom(_) => 0,
+    }
+}
+
+fn lookup_const_ref<'a>(
+    src: &'a zed_zir::ZirModule,
+    side_table: &'a zed_ds::DenseMap<ValueId, StageTag>,
+    cref: ConstRef,
+) -> Option<&'a ConstVal> {
+    match cref {
+        ConstRef::Src(cid) => src.const_val(cid),
+        ConstRef::SideTable(vid) => match side_table.get(vid) {
+            Some(StageTag::StaticConst(val)) => Some(val),
+            _ => None,
+        },
+    }
+}
 
 impl ResidualRewriter<'_> {
+    pub(crate) fn const_ref_val(&self, cref: ConstRef) -> Option<&ConstVal> {
+        lookup_const_ref(self.src, &self.side_table, cref)
+    }
+
+    pub(crate) fn val_const(&self, vid: ValueId) -> Option<&ConstVal> {
+        self.val_consts
+            .get(&vid)
+            .and_then(|&cref| self.const_ref_val(cref))
+    }
+
+    pub(crate) fn record_side_table_const(&mut self, vid: ValueId, cref: ConstRef) -> bool {
+        let Some(cval) = self.const_ref_val(cref).cloned() else {
+            return false;
+        };
+        if !self.budget.can_fit_val(&cval) {
+            return false;
+        }
+        let _ = self
+            .budget
+            .charge_bytes(const_val_heap_payload_bytes(&cval));
+        let _ = self.side_table.insert(vid, StageTag::StaticConst(cval));
+        true
+    }
+
+    pub(crate) fn record_charged_folded_const(&mut self, vid: ValueId, cval: ConstVal) {
+        let _ = self.side_table.insert(vid, StageTag::StaticConst(cval));
+        self.val_consts.insert(vid, ConstRef::SideTable(vid));
+        self.folded_values += 1;
+    }
+
     pub(crate) fn step_const(
         &mut self,
         dst_region: RegionId,
@@ -32,17 +98,13 @@ impl ResidualRewriter<'_> {
             return;
         };
         let fact = const_to_edge_fact(&cval);
-        let res = self
-            .builder
-            .emit_const(dst_region, cval.clone(), fact, span);
+        let res = self.builder.emit_const(dst_region, cval, fact, span);
         let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
         self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
-        if self.budget.can_fit_val(&cval) {
-            self.val_consts.insert(old_outs[0], cval.clone());
+        let cref = ConstRef::Src(cid);
+        if self.record_side_table_const(old_outs[0], cref) {
+            self.val_consts.insert(old_outs[0], cref);
         }
-        let _ = self
-            .side_table
-            .insert(old_outs[0], StageTag::StaticConst(cval));
     }
 
     pub(crate) fn step_load_param(
@@ -70,9 +132,9 @@ impl ResidualRewriter<'_> {
             self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
         }
         if let Some(pvid) = src_pvid
-            && let Some(cval) = self.val_consts.get(&pvid).cloned()
+            && let Some(&cref) = self.val_consts.get(&pvid)
         {
-            self.val_consts.insert(old_outs[0], cval);
+            self.val_consts.insert(old_outs[0], cref);
         }
     }
 
@@ -96,7 +158,7 @@ impl ResidualRewriter<'_> {
             && let Some(cval) = eval_zir_prim_const(
                 op,
                 old_ins,
-                |v| self.val_consts.get(&v),
+                |v| self.val_const(v),
                 self.budget.max_pow_bits(),
             )
             && self.budget.charge_val(&cval)
@@ -140,11 +202,20 @@ impl ResidualRewriter<'_> {
             {
                 Some(cval)
             } else if old_ins.iter().all(|v| self.val_consts.contains_key(v)) {
+                let src = self.src;
+                let val_consts = &self.val_consts;
+                let side_table = &self.side_table;
                 fold_direct_pure_call(
-                    self.src,
+                    src,
                     old_fid,
                     old_ins,
-                    &self.val_consts,
+                    |v| {
+                        val_consts
+                            .get(&v)
+                            .copied()
+                            .and_then(|cref| lookup_const_ref(src, side_table, cref))
+                            .cloned()
+                    },
                     self.settled_fn_consts,
                     &self.func_is_pure,
                     self.interner,
@@ -187,11 +258,7 @@ impl ResidualRewriter<'_> {
             .emit_const(dst_region, cval.clone(), fact, span);
         let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
         self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
-        self.val_consts.insert(old_outs[0], cval.clone());
-        let _ = self
-            .side_table
-            .insert(old_outs[0], StageTag::StaticConst(cval));
-        self.folded_values += 1;
+        self.record_charged_folded_const(old_outs[0], cval);
     }
 
     pub(crate) fn copy_metadata(&mut self) {

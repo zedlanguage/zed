@@ -110,6 +110,7 @@ pub fn emit_lambda_alloc<M: Module>(
         .ins()
         .iconst(types::I16, i64::from(meta.param_count));
 
+    let atoms_ptr = fl.atoms_ptr_val();
     let call = if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
@@ -119,16 +120,19 @@ pub fn emit_lambda_alloc<M: Module>(
             .declare_func_in_func(fl.mctx.rt.closure_reuse, fl.builder.func);
         fl.builder.ins().call(
             callee,
-            &[fl.ctx_val, ot, op, fn_addr, arity, cap_ptr, cap_len],
+            &[
+                fl.ctx_val, atoms_ptr, ot, op, fn_addr, arity, cap_ptr, cap_len,
+            ],
         )
     } else {
         let callee = fl
             .mctx
             .clif
             .declare_func_in_func(fl.mctx.rt.closure_new, fl.builder.func);
-        fl.builder
-            .ins()
-            .call(callee, &[fl.ctx_val, fn_addr, arity, cap_ptr, cap_len])
+        fl.builder.ins().call(
+            callee,
+            &[fl.ctx_val, atoms_ptr, fn_addr, arity, cap_ptr, cap_len],
+        )
     };
     let res = fl.builder.inst_results(call);
     Ok(SsaVal::Word(res[0], res[1]))

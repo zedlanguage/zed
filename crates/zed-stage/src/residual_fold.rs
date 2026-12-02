@@ -14,7 +14,7 @@ use zed_zir::{
 use crate::StageLimits;
 use crate::eval_cache::hash_const_val;
 use crate::eval_ops::{const_val_mem_bytes, eval_zir_prim_const};
-use crate::residual_topo::{push_child_regions, topo_order_region_nodes};
+use crate::residual_topo::{ModuleTopoDeps, push_child_regions, topo_order_region_nodes_with_deps};
 
 /// Deterministic work and byte budget governing optional residual ZIR folding.
 #[derive(Clone, Copy, Debug)]
@@ -44,14 +44,17 @@ impl ResidualBudget {
         self.mem_used.saturating_add(const_val_mem_bytes(val)) <= self.mem_limit
     }
 
-    pub(crate) fn charge_val(&mut self, val: &ConstVal) -> bool {
-        let bytes = const_val_mem_bytes(val);
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> bool {
         let next = self.mem_used.saturating_add(bytes);
         if next > self.mem_limit {
             return false;
         }
         self.mem_used = next;
         true
+    }
+
+    pub(crate) fn charge_val(&mut self, val: &ConstVal) -> bool {
+        self.charge_bytes(const_val_mem_bytes(val))
     }
 
     pub(crate) fn release_bytes(&mut self, bytes: usize) {
@@ -68,18 +71,27 @@ impl ResidualBudget {
 }
 
 /// Module-wide memoization cache for pure direct ZIR call folding and
-/// per-region topological node orders (`O(N)` on deep call chains).
-#[derive(Default)]
+/// per-region topological node orders (`O(V + E)` via precomputed capture deps).
 pub(crate) struct FoldCache {
     calls: FastHashMap<(FuncId, Digest), ConstVal>,
     region_topo: FastHashMap<RegionId, Vec<NodeId>>,
+    topo_deps: ModuleTopoDeps,
 }
 
 impl FoldCache {
+    pub(crate) fn new(module: &ZirModule) -> Self {
+        Self {
+            calls: FastHashMap::default(),
+            region_topo: FastHashMap::default(),
+            topo_deps: ModuleTopoDeps::build(module),
+        }
+    }
+
     pub(crate) fn ensure_topo(&mut self, module: &ZirModule, rid: RegionId) {
-        self.region_topo
-            .entry(rid)
-            .or_insert_with(|| topo_order_region_nodes(module, rid));
+        if !self.region_topo.contains_key(&rid) {
+            let ordered = topo_order_region_nodes_with_deps(module, rid, &self.topo_deps);
+            self.region_topo.insert(rid, ordered);
+        }
     }
 
     pub(crate) fn topo_vec(&mut self, module: &ZirModule, rid: RegionId) -> Vec<NodeId> {
@@ -248,7 +260,7 @@ pub(crate) fn fold_direct_pure_call(
     module: &ZirModule,
     fid: FuncId,
     arg_vals: &[ValueId],
-    outer_consts: &FastHashMap<ValueId, ConstVal>,
+    lookup_outer: impl Fn(ValueId) -> Option<ConstVal>,
     settled_fn_consts: &FastHashMap<FuncId, ConstVal>,
     func_is_pure: &[bool],
     interner: &Interner,
@@ -260,7 +272,7 @@ pub(crate) fn fold_direct_pure_call(
     }
     let init_args: Vec<ConstVal> = arg_vals
         .iter()
-        .map(|v| outer_consts.get(v).cloned())
+        .map(|&v| lookup_outer(v))
         .collect::<Option<Vec<_>>>()?;
     let key = call_memo_key(fid, &init_args, interner);
     if let Some(cached) = cache.calls.get(&key) {

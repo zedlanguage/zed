@@ -321,3 +321,165 @@ r_h_div = h_div();
     );
     assert_eq!(res_h, Err(zed_kernel::KernelError::OutOfFuel));
 }
+
+#[test]
+fn residual_side_table_bounds_retained_literal_payloads_under_tight_mem_limit() {
+    use zed_stage::const_val_mem_bytes;
+    use zed_zir::RegionKind;
+
+    let mut interner = Interner::new();
+    let bytes_f = EdgeFact::typed(ZirType::Bytes);
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (_, body, _) = b
+        .begin_function(
+            interner.intern("many_literals"),
+            &[ParamSpec::new(bool_f)],
+            true,
+            Span::synthetic(),
+        )
+        .expect("fn");
+
+    let mut byte_vals = Vec::new();
+    for i in 0u8..32 {
+        let payload = vec![b'A'.wrapping_add(i % 26); 40];
+        let (_, bv) = b
+            .emit_const(
+                body,
+                ConstVal::Bytes(payload),
+                bytes_f.clone(),
+                Span::synthetic(),
+            )
+            .expect("bytes");
+        byte_vals.push(bv);
+    }
+    let mut str_vals = Vec::new();
+    for i in 0u8..16 {
+        let payload = std::iter::repeat_n((b'a' + (i % 26)) as char, 40).collect::<String>();
+        let (_, sv) = b
+            .emit_const(
+                body,
+                ConstVal::Str(payload),
+                str_f.clone(),
+                Span::synthetic(),
+            )
+            .expect("str");
+        str_vals.push(sv);
+    }
+    let (_, c_true) = b
+        .emit_const(
+            body,
+            ConstVal::Bool(true),
+            EdgeFact::typed(ZirType::Bool),
+            Span::synthetic(),
+        )
+        .expect("true");
+    let (dead_r, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("dead");
+    b.set_region_results(dead_r, &[byte_vals[1]])
+        .expect("dead res");
+    let (live_r, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("live");
+    b.set_region_results(live_r, &[byte_vals[0]])
+        .expect("live res");
+    let (_, g_outs) = b
+        .emit_gamma(
+            body,
+            c_true,
+            &[],
+            &[dead_r, live_r],
+            std::slice::from_ref(&bytes_f),
+            Span::synthetic(),
+        )
+        .expect("gamma");
+    b.set_region_results(body, &g_outs).expect("res");
+    let module = b.finish();
+
+    let limits = StageLimits {
+        work_limit: 10_000,
+        mem_limit_bytes: 64,
+    };
+    let res = build_residual_zir_with_limits(&module, &FastHashMap::default(), &interner, limits)
+        .expect("tight mem residual succeeds");
+
+    let mut retained_payload_bytes = 0usize;
+    let mut retained_heap_consts = 0usize;
+    for (_, tag) in res.side_table.iter() {
+        if let StageTag::StaticConst(val) = tag
+            && matches!(val, ConstVal::Bytes(_) | ConstVal::Str(_))
+        {
+            retained_payload_bytes += const_val_mem_bytes(val);
+            retained_heap_consts += 1;
+        }
+    }
+    assert!(
+        retained_payload_bytes <= limits.mem_limit_bytes,
+        "side_table retained {retained_payload_bytes}B exceeding mem_limit_bytes={}",
+        limits.mem_limit_bytes
+    );
+    assert_eq!(
+        retained_heap_consts, 1,
+        "only one 40B literal (64B accounted) fits inside mem_limit_bytes=64"
+    );
+    assert_eq!(res.side_table.get(byte_vals[1]), Some(&StageTag::Dynamic));
+    assert_eq!(res.side_table.get(str_vals[0]), Some(&StageTag::Dynamic));
+}
+
+#[test]
+fn residual_topo_handles_cyclic_keypaths_and_out_of_bounds_consts_without_panicking() {
+    use zed_zir::{
+        ConstId, KeyPath, KeyStep, LineageTransform, NodeKind, OriginDescriptor, ValueKeyPath,
+    };
+
+    let mut interner = Interner::new();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let (_, body, _) = b
+        .begin_function(interner.intern("cyc"), &[], true, sp)
+        .expect("fn");
+    let (n1, v1) = b
+        .emit_const(body, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
+        .expect("v1");
+    let (n2, v2) = b
+        .emit_const(body, ConstVal::Int(Int::from(2)), int_f, sp)
+        .expect("v2");
+    b.attach_keypath(ValueKeyPath::derived(
+        v1,
+        v2,
+        LineageTransform::Preserve,
+        KeyPath::from_steps(vec![KeyStep::DynamicKey(v2)]),
+        OriginDescriptor::synthetic(),
+    ))
+    .expect("kp1");
+    b.attach_keypath(ValueKeyPath::derived(
+        v2,
+        v1,
+        LineageTransform::Preserve,
+        KeyPath::from_steps(vec![KeyStep::DynamicKey(v1)]),
+        OriginDescriptor::synthetic(),
+    ))
+    .expect("kp2");
+    b.set_region_results(body, &[v1]).expect("res");
+    let mut cyc_mod = b.finish();
+    if let Some(reg) = cyc_mod.regions.get_mut(body) {
+        reg.nodes = vec![n2, n1];
+    }
+    let _ = build_residual_zir_with_limits(
+        &cyc_mod,
+        &FastHashMap::default(),
+        &interner,
+        StageLimits::default(),
+    );
+
+    let mut bad_const_mod = cyc_mod;
+    if let Some(node) = bad_const_mod.nodes.get_mut(n1) {
+        node.kind = NodeKind::Const(ConstId(999));
+    }
+    let res = build_residual_zir_with_limits(
+        &bad_const_mod,
+        &FastHashMap::default(),
+        &interner,
+        StageLimits::default(),
+    );
+    assert!(res.is_err());
+}

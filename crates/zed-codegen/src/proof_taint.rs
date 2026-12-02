@@ -31,7 +31,7 @@ enum RegionParent {
 
 struct ConsumerGraph {
     direct_calls: Vec<Vec<NodeId>>,
-    value_nodes: Vec<Vec<NodeId>>,
+    input_uses: Vec<Vec<(NodeId, u32)>>,
     region_parent: Vec<Option<RegionParent>>,
     value_res_sites: Vec<Vec<(RegionId, usize)>>,
     param_loads: Vec<Vec<ValueId>>,
@@ -73,7 +73,7 @@ fn push_adj<T>(table: &mut [Vec<T>], idx: usize, item: T) {
 
 fn build_consumer_graph(module: &ZirModule) -> ConsumerGraph {
     let mut direct_calls = vec![Vec::new(); module.funcs.len()];
-    let mut value_nodes = vec![Vec::new(); module.values.len()];
+    let mut input_uses = vec![Vec::new(); module.values.len()];
     let mut region_parent = vec![None; module.regions.len()];
     let mut value_res_sites = vec![Vec::new(); module.values.len()];
     let mut param_loads = vec![Vec::new(); module.values.len()];
@@ -93,14 +93,14 @@ fn build_consumer_graph(module: &ZirModule) -> ConsumerGraph {
             node.region,
             node.kind,
             &mut direct_calls,
-            &mut value_nodes,
+            &mut input_uses,
             &mut region_parent,
             &mut param_loads,
         );
     }
     ConsumerGraph {
         direct_calls,
-        value_nodes,
+        input_uses,
         region_parent,
         value_res_sites,
         param_loads,
@@ -117,15 +117,13 @@ fn record_node_edges(
     rid: RegionId,
     kind: NodeKind,
     direct_calls: &mut [Vec<NodeId>],
-    value_nodes: &mut [Vec<NodeId>],
+    input_uses: &mut [Vec<(NodeId, u32)>],
     region_parent: &mut [Option<RegionParent>],
     param_loads: &mut [Vec<ValueId>],
 ) {
-    for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-        if let Some(list) = value_nodes.get_mut(inp.index())
-            && list.last() != Some(&nid)
-        {
-            list.push(nid);
+    for (slot, &inp) in module.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {
+        if let Ok(slot_u32) = u32::try_from(slot) {
+            push_adj(input_uses, inp.index(), (nid, slot_u32));
         }
     }
     match kind {
@@ -356,14 +354,14 @@ fn propagate_region_result(
 fn propagate_node_consumer(
     module: &ZirModule,
     nid: NodeId,
-    src: ValueId,
+    input_slot: u32,
     boxed: &mut [bool],
     work: &mut Vec<ValueId>,
 ) {
     let Some(node) = module.nodes.get(nid) else {
         return;
     };
-    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let slot = input_slot as usize;
     let outputs = module.node_outputs(nid).unwrap_or(&[]);
     match node.kind {
         NodeKind::Prim(op) => {
@@ -375,55 +373,37 @@ fn propagate_node_consumer(
             }
         }
         NodeKind::Gamma { branches } => {
-            if inputs.first() == Some(&src) {
+            if slot == 0 {
                 mark_slice(outputs, boxed, work);
-            }
-            let brs = module.gamma_branches(branches).unwrap_or(&[]);
-            for (k, _) in inputs
-                .iter()
-                .skip(1)
-                .enumerate()
-                .filter(|&(_, v)| *v == src)
-            {
-                for &br in brs {
-                    mark_region_param(module, br, k, boxed, work);
+            } else {
+                let param_idx = slot - 1;
+                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                    mark_region_param(module, br, param_idx, boxed, work);
                 }
             }
         }
-        NodeKind::Theta { body } => {
-            for (k, _) in inputs.iter().enumerate().filter(|&(_, v)| *v == src) {
-                mark_region_param(module, body, k, boxed, work);
-            }
-        }
+        NodeKind::Theta { body } => mark_region_param(module, body, slot, boxed, work),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => {
-            for (k, _) in inputs.iter().enumerate().filter(|&(_, v)| *v == src) {
-                mark_region_param(module, body, k, boxed, work);
-                for arm in module.else_arms(arms).unwrap_or(&[]) {
-                    mark_region_param(module, arm.handler, k + 1, boxed, work);
-                }
-                if let Some(def) = default_arm {
-                    mark_region_param(module, def, k + 1, boxed, work);
-                }
+            mark_region_param(module, body, slot, boxed, work);
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                mark_region_param(module, arm.handler, slot + 1, boxed, work);
+            }
+            if let Some(def) = default_arm {
+                mark_region_param(module, def, slot + 1, boxed, work);
             }
         }
         NodeKind::Lambda {
             body, param_count, ..
-        } => {
-            for (k, _) in inputs.iter().enumerate().filter(|&(_, v)| *v == src) {
-                mark_region_param(module, body, param_count as usize + k, boxed, work);
-            }
-        }
+        } => mark_region_param(module, body, param_count as usize + slot, boxed, work),
         NodeKind::Apply {
             target: ApplyTarget::Direct(callee_fid),
         } => {
             if let Some(fdef) = module.funcs.get(callee_fid) {
-                for (k, _) in inputs.iter().enumerate().filter(|&(_, v)| *v == src) {
-                    mark_region_param(module, fdef.body, k, boxed, work);
-                }
+                mark_region_param(module, fdef.body, slot, boxed, work);
             }
         }
         _ => {}
@@ -456,8 +436,8 @@ pub(crate) fn analyze_taint_and_calls(
         for &(rid, slot) in &graph.value_res_sites[vi] {
             propagate_region_result(module, &graph, rid, slot, &mut forced_boxed, &mut work);
         }
-        for &nid in &graph.value_nodes[vi] {
-            propagate_node_consumer(module, nid, v, &mut forced_boxed, &mut work);
+        for &(nid, slot) in &graph.input_uses[vi] {
+            propagate_node_consumer(module, nid, slot, &mut forced_boxed, &mut work);
         }
     }
     TaintAnalysis {

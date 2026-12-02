@@ -159,15 +159,16 @@ pub fn edit_source(
 /// callers when inside a `zed.manifest` package), and atomically writes the
 /// canonical formatted `.zed` file(s) to disk unless `opts.dry_run` is set.
 pub fn edit_file(path: &Path, opts: &EditOptions) -> Result<EditOutput, DriverError> {
-    if let Some(pkg_root) = discover_package_root(path) {
+    let canonical = fs::canonicalize(path).map_err(io_err)?;
+    if let Some(pkg_root) = discover_package_root(&canonical) {
         return edit_package_file(path, &pkg_root, opts);
     }
-    let _lock = acquire_path_lock(path)?;
-    let source = fs::read_to_string(path).map_err(io_err)?;
+    let _lock = acquire_path_lock(&canonical)?;
+    let source = fs::read_to_string(&canonical).map_err(io_err)?;
     let name = path.display().to_string();
     let mut out = edit_source(&name, &source, opts)?;
     if !opts.dry_run {
-        atomic_write_file(path, out.formatted.as_bytes())?;
+        atomic_write_file(&canonical, out.formatted.as_bytes())?;
         out.written = true;
     }
     Ok(out)

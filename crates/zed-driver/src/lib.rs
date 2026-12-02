@@ -46,6 +46,7 @@ mod unit_link_shims;
 mod unit_link_ufcs;
 pub mod value_codec;
 mod value_codec_typed;
+mod workspace_atomic;
 pub mod workspace_diags;
 mod workspace_fs;
 pub mod workspace_loader;
@@ -152,7 +153,9 @@ pub use zed_diag::{
     TargetBlockerStage,
 };
 pub use zed_resolve::{Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind};
-pub use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, PortCaps, ReplayLog, StdPortHost, WordRef};
+pub use zed_rt::{
+    DEFAULT_STACK_LIMIT, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
+};
 
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
