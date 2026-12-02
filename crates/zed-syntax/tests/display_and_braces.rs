@@ -399,6 +399,27 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
             "if c { if d { 1 } else { 2 } -> 3 } else { 0 }",
             "if c { ({ if d { 1 } else { 2 } -> 3 }) } else { 0 }",
         ),
+        (
+            "x -> { a else #e -> 0 -> 1 }",
+            "x -> ({ a else #e -> 0 -> 1 })",
+        ),
+        (
+            "x -> { a else #e(v) -> 0 -> 1 }",
+            "x -> ({ a else #e(v) -> 0 -> 1 })",
+        ),
+        (
+            "x -> { a else (b) + 1 -> 2 }",
+            "x -> ({ a else (b) + 1 -> 2 })",
+        ),
+        (
+            "x -> { a else #default + 1 -> 2 }",
+            "x -> ({ a else #default + 1 -> 2 })",
+        ),
+        ("x -> { a else 0 -> 1 }", "x -> ({ a else 0 -> 1 })"),
+        (
+            "x -> { for y in xs where y is #_ { y }, 1 }",
+            "x -> ({ for y in xs where y is #_ { y }, 1 })",
+        ),
     ];
     for (bad, want) in repair_cases {
         let (_, _, errs) = parse_expr(FileId(0), bad, &mut interner);
@@ -414,4 +435,22 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
         let (_, _, re_errs) = parse_expr(FileId(0), &fixed, &mut interner);
         assert!(re_errs.is_empty(), "repaired `{fixed}` failed: {re_errs:?}");
     }
+    for valid_block in [
+        "x -> { a else #e -> 0 }",
+        "x -> { a else #e(v) -> 0 }",
+        "x -> { a else (#e1 | #e2) -> 0 }",
+        "{ for x in xs where x is #_ { x } }",
+    ] {
+        let (_, _, ok_errs) = parse_expr(FileId(0), valid_block, &mut interner);
+        assert!(
+            ok_errs.is_empty(),
+            "`{valid_block}` must parse as block: {ok_errs:?}"
+        );
+    }
+    let (_, _, wild_errs) = parse_expr(FileId(0), "x -> { a else #_ -> 1 }", &mut interner);
+    assert!(
+        wild_errs
+            .iter()
+            .any(|e| matches!(e, SyntaxError::DisplayInBody { .. }))
+    );
 }

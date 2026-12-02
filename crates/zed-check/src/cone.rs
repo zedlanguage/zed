@@ -8,7 +8,7 @@ use zed_syntax::ast::{Expr, ExprId};
 use zed_types::{TypeArena, TypeId, TypeNode, is_subtype, without_atoms};
 use zed_zir::{ConstVal, EdgeFact, Purity};
 
-use crate::cone_walk::walk_expr_preorder;
+use crate::cone_walk::{visit_expr_resolutions, walk_expr_preorder};
 use crate::diag::E_TYPE_MISMATCH;
 use crate::diag_constraints::push_constrained_diag;
 use crate::elab::lower_type_to_edge_fact;
@@ -188,17 +188,21 @@ pub fn find_pending_barriers(
     let ov = |o| res.overloads.get(o).and_then(|s| pick(&s.candidates));
     let mut demands = Vec::new();
     walk_expr_preorder(inp.ast, root, |eid| {
-        let blocker = if bar.is_expr_blocked(eid) {
-            Some(None)
-        } else {
-            match res.expr_resolution(eid) {
-                Some(Resolution::Single(d)) if bar.is_def_blocked(*d) => Some(Some(*d)),
-                Some(Resolution::Overload(o) | Resolution::Ufcs { candidates: o, .. }) => {
-                    ov(*o).map(Some)
+        let mut blocker = bar.is_expr_blocked(eid).then_some(None);
+        if blocker.is_none() {
+            visit_expr_resolutions(inp.ast, res, eid, |r| {
+                if blocker.is_some() {
+                    return;
                 }
-                _ => None,
-            }
-        };
+                blocker = match r {
+                    Resolution::Single(d) if bar.is_def_blocked(*d) => Some(Some(*d)),
+                    Resolution::Overload(o) | Resolution::Ufcs { candidates: o, .. } => {
+                        ov(*o).map(Some)
+                    }
+                    _ => None,
+                };
+            });
+        }
         if let Some(blocker_def) = blocker {
             let span = inp.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
             demands.push(DynamicDemand {
@@ -406,7 +410,8 @@ fn seed_facts(env: &mut TypeEnv, inp: &CheckInputs<'_>, k: &KnownFacts, root: Ex
         return;
     }
     walk_expr_preorder(inp.ast, root, |eid| {
-        if let Some(Resolution::Single(d)) = inp.resolved.expr_resolution(eid) {
+        visit_expr_resolutions(inp.ast, inp.resolved, eid, |r| {
+            let Resolution::Single(d) = r else { return };
             if let Some(sig) = k.fn_sigs.get(d) {
                 let fty = env.arena.func(sig.params.iter().map(|p| p.ty), sig.ret_ty);
                 env.set_def_type(*d, fty);
@@ -416,7 +421,7 @@ fn seed_facts(env: &mut TypeEnv, inp: &CheckInputs<'_>, k: &KnownFacts, root: Ex
                 let cty = const_val_to_type(&mut env.arena, val);
                 env.set_def_type(*d, cty);
             }
-        }
+        });
         true
     });
 }

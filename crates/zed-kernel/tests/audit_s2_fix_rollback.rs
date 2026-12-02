@@ -406,3 +406,161 @@ fn s2_02_rollback_undoes_memoized_caches_and_preserves_port_pushes() {
         );
     }
 }
+
+#[test]
+fn nested_definedness_fix_undef_dep_rolls_back_journaled_caches_preserving_ports() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let outer = interner.intern("outer");
+    let inner = interner.intern("inner");
+    let h = interner.intern("h");
+    let k = interner.intern("k");
+    let j = interner.intern("j");
+    let log_port = interner.intern("log");
+    let ack = interner.intern("_ack");
+    let t0 = interner.intern("_t0");
+    let mut arena = TermArena::new();
+
+    let zero = int_lit(&mut arena, 0);
+    let one = int_lit(&mut arena, 1);
+    let five = int_lit(&mut arena, 5);
+    let hundred = int_lit(&mut arena, 100);
+    let k_var = arena.alloc(Term::Var(k));
+    let j_var = arena.alloc(Term::Var(j));
+    let dom = arena.alloc(Term::Range {
+        start: zero,
+        end: Some(one),
+        inclusive: true,
+    });
+
+    // Shared `h = fam(0..=1, k -> { log <- k; k + 100 })`.
+    let push_k = arena.alloc(Term::Port(PortOp::Push {
+        port: log_port,
+        key: None,
+        value: k_var,
+    }));
+    let k_plus_100 = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![k_var, hundred],
+    });
+    let h_body = arena.alloc(Term::Let {
+        name: ack,
+        value: push_k,
+        body: k_plus_100,
+    });
+    let h_fam = arena.alloc(Term::Fam {
+        domain: dom,
+        key_var: k,
+        body: h_body,
+    });
+
+    // Inner definedness fix over `j in 0..=1`:
+    //   j == 0 => h[0]  (journals `h.defined[0] = 100` and buffers `log <- 0`)
+    //   j == 1 => let _t0 = inner[0] in _t0 + outer[1]
+    // Outer definedness fix over `k in 0..=1`:
+    //   k == 0 => inner[1]  (hits `UndefinedDep(outer, 1)` after `inner[0]` finishes)
+    //   k == 1 => 5
+    let empty_seed = arena.alloc(Term::Lit(Value::Family(BTreeMap::new())));
+    let outer_var = arena.alloc(Term::Var(outer));
+    let inner_var = arena.alloc(Term::Var(inner));
+    let h_var = arena.alloc(Term::Var(h));
+    let t0_var = arena.alloc(Term::Var(t0));
+
+    let h_at_0 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![h_var, zero],
+    });
+    let inner_at_0 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![inner_var, zero],
+    });
+    let outer_at_1 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![outer_var, one],
+    });
+    let sum_t0_o1 = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![t0_var, outer_at_1],
+    });
+    let inner_1_body = arena.alloc(Term::Let {
+        name: t0,
+        value: inner_at_0,
+        body: sum_t0_o1,
+    });
+    let j_is_0 = arena.alloc(Term::Prim {
+        prim: Prim::Eq,
+        args: vec![j_var, zero],
+    });
+    let inner_step = arena.alloc(Term::If {
+        cond: j_is_0,
+        then_br: h_at_0,
+        else_br: inner_1_body,
+    });
+    let fix_inner = arena.alloc(Term::Fix {
+        self_var: inner,
+        init: empty_seed,
+        step: inner_step,
+        kind: FixKind::Definedness {
+            key_var: j,
+            domain: Some(dom),
+        },
+    });
+    let ask_inner_1 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![fix_inner, one],
+    });
+    let k_is_0 = arena.alloc(Term::Prim {
+        prim: Prim::Eq,
+        args: vec![k_var, zero],
+    });
+    let outer_step = arena.alloc(Term::If {
+        cond: k_is_0,
+        then_br: ask_inner_1,
+        else_br: five,
+    });
+    let fix_outer = arena.alloc(Term::Fix {
+        self_var: outer,
+        init: empty_seed,
+        step: outer_step,
+        kind: FixKind::Definedness {
+            key_var: k,
+            domain: Some(dom),
+        },
+    });
+    let ask_outer_0 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![fix_outer, zero],
+    });
+    let root = arena.alloc(Term::Let {
+        name: h,
+        value: h_fam,
+        body: ask_outer_0,
+    });
+
+    for sched in [
+        FixSchedule::Pull,
+        FixSchedule::Rounds,
+        FixSchedule::Chaotic { seed: 7 },
+    ] {
+        let mut ports = MemoryPorts::new();
+        ports.add_log(log_port);
+        let val = eval_with_ports(
+            &arena,
+            root,
+            &mut BTreeMap::new(),
+            &mut ports,
+            atoms,
+            EvalConfig {
+                fuel: None,
+                fix_schedule: sched,
+            },
+        )
+        .expect("nested fix must converge");
+        assert_eq!(val, Value::Int(Int::from(105)));
+        assert_eq!(
+            ports.canonical_values(log_port),
+            vec![Value::Int(Int::from(0))],
+            "schedule {sched:?} lost port push on inner UndefinedDep retry"
+        );
+    }
+}

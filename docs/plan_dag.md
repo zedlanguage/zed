@@ -19,7 +19,7 @@ Current wave: Wave 8d (R3-03a2 28 algebraic rewrite laws + Weld fusion; off-DAG 
 - **Active code-creation frontier (on-DAG):**
   - **`R3-03a2` (`laws-28` -> `weld-fuse` Ready/Launching):** 28 algebraic rewrite laws over RVSDG emitting self-contained `zed-verify` certificates, followed by Weld builder loop & map-filter-fold fusion — unlocks `R3-03b2` to complete Ring `R3` and advance into Ring `R4`.
 - **Active background cross-review (off-DAG, never blocking forward code creation):**
-  - **`R0–R3-02h` Round-2 active:** Tracks R2-A (`ca65de3c8`), R2-B (`57c3a477d`), and R2-C2 (`R2-C03`/`C04`) sealed; Track R2-C1 (`R2-C01`/`C02`/`C05`/`C06`) under independent verification off-DAG.
+  - **`R0–R3-02h` Round-2 active:** 100% of verified findings from all 3 completed Round-2 review seats sealed across Tracks R2-A (`ca65de3c8`), R2-B (`57c3a477d`), R2-C2 (`a9f4ea797`), and R2-C1 (`R2-C01`/`C02`/`C05`/`C06`); awaiting final external Round-2 back-fill before Round-3 convergence.
 
 ## How to read it
 
@@ -419,7 +419,7 @@ Multi-reviewer cross-review runs **behind active code creation** (off-DAG) so au
 
 | Scope | Status | Back-Patch Waves & Notes |
 |---|---|---|
-| `R0–R3-02h` | Active (Round-2 Tracks A, B & C2 sealed; Track C1 verifying; final external back-fill scheduled) | R1 100% sealed (`f8564edf3`..`535115f5f`); R2 internal independent pass + Reviewer A complete & 100% sealed across Track R2-A (`ca65de3c8`: `53x -> 8.02x` prefix-sharing `OverloadInterner`, comment-repair depth cutoff removal, iterative `Value`/`Closure` `Debug`) and Track R2-B (`57c3a477d`: witness depth/refusal `E_TYPE_REFUSAL`, `calls.rs <= 382` LOC, strict-CBV call default parity, hygiene + `rope_balance` height regression); Reviewer B complete with Track R2-C2 sealed (non-inline `Map(p)` bubbling, multi-operand `#errs(Set(...))` static typing, `==`/`!=` Boundary #4, `Range` `in`/`.contains` parity) and Track R2-C1 (`cone_walk` `Display`/puns, 5 `validate_ports` linearity bypasses, `fix` cache rollback, `display` lookahead + `unit_link_ufcs` `O(N log N)`) under independent verification off-DAG; Reviewer C back-fill scheduled. |
+| `R0–R3-02h` | Active (Round-2 Tracks A, B, C1 & C2 100% sealed; awaiting final external back-fill) | R1 100% sealed (`f8564edf3`..`535115f5f`); R2 internal independent pass + Reviewer A + Reviewer B complete & 100% sealed across Track R2-A (`ca65de3c8`: `53x -> 8.02x` prefix-sharing `OverloadInterner`, comment-repair depth cutoff removal, iterative `Value`/`Closure` `Debug`), Track R2-B (`57c3a477d`: witness depth/refusal `E_TYPE_REFUSAL`, `calls.rs <= 382` LOC, strict-CBV call default parity, hygiene + `rope_balance` height regression), Track R2-C2 (`a9f4ea797`: non-inline `Map(p)` bubbling, multi-operand `#errs(Set(...))` static typing, `==`/`!=` Boundary #4, `Range` `in`/`.contains` parity), and Track R2-C1 (`cone_walk` `Display`/puns, full `validate_ports` linearity incl. zero-`PortCall`/`PortCall` payloads/unused `Lambda` captures, `fix` cache rollback, `display` `skip_else_pattern_arrow`, `unit_link_ufcs` `O(N log N)`); Reviewer C back-fill scheduled. |
 | `R3` | Scheduled behind `R4` | Launches as soon as `R3-03b2` completes (`R3-04` already Done), running concurrently with `R4` over all Ring `R3` crates, tests, and hardware-PMU scaling suites. |
 | `R4` | Scheduled behind `R5` | Launches when `R4-01b` and `R4-02b` complete, running concurrently with `R5`. |
 | `R5` | Scheduled behind `R6` | Launches when `R5-02b` completes, running concurrently with `R6`. |

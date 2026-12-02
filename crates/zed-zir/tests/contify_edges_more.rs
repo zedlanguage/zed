@@ -79,7 +79,7 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     let (_, la_call) = b.emit_apply(
         la_rec,
         ApplyTarget::Indirect,
-        &[lap[1], lap[0], lap[1], s_lit],
+        &[lap[1], lap[0], lap[1], s_lit, lap[7]],
         std::slice::from_ref(&str_f),
         syn,
     )?;
@@ -153,7 +153,7 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
         syn,
     )?;
     b.set_region_results(lb_r, &lb_g)?;
-    let (_, lb_v) = b.emit_lambda(r0, lb_r, 3, 1, &[ps[7]], unk_f, syn)?;
+    let (_, lb_v) = b.emit_lambda(r0, lb_r, 4, 1, &[], unk_f, syn)?;
 
     // Both branches of Gamma enter the loop (`!has_direct_exit`)!
     let (br0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
@@ -170,7 +170,7 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     let (_, c1) = b.emit_apply(
         br1,
         ApplyTarget::Indirect,
-        &[lb_v, la_v, lb_v, ps[2]],
+        &[lb_v, la_v, lb_v, ps[2], ps[7]],
         std::slice::from_ref(&str_f),
         syn,
     )?;

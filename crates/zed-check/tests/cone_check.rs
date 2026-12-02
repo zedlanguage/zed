@@ -414,3 +414,108 @@ fn const_val_singleton_type_roundtrips() {
         assert_eq!(extract_singleton_const(&arena, ty), None);
     }
 }
+
+#[test]
+fn cone_walks_set_and_map_displays_and_punned_resolutions() {
+    let mut interner = Interner::new();
+    let src = "k = 1;
+               m = 2;
+               take_k(k: int, m: int) -> int = k + m;
+               f_set() -> Set(int) = { k, 2 };
+               f_map() -> Map(int, int) = { 1 -> k };
+               f_rec() -> int = { k:, m: }.k;
+               f_pun() -> int = take_k(k:, m:);
+";
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    let prelude = PreludeConfig::standard(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let k_def = resolved.decl_def(parsed.top_decls[0]).expect("k def");
+    let m_def = resolved.decl_def(parsed.top_decls[1]).expect("m def");
+    let take_def = resolved.decl_def(parsed.top_decls[2]).expect("take_k def");
+
+    let mut barrier = PendingPeBarrier::new();
+    barrier.block_def(k_def);
+    barrier.block_def(m_def);
+    let inputs = CheckInputs {
+        ast: &parsed.arena,
+        resolved: &resolved,
+        interner: &interner,
+        source: Some(src),
+    };
+    for idx in 3..=6 {
+        let body = find_decl_expr(&parsed.arena, &parsed.top_decls, idx);
+        let demands = find_pending_barriers(&inputs, &barrier, body);
+        assert_eq!(demands.len(), 1, "decl {idx} must hit blocked k");
+        assert_eq!(demands[0].blocker_def, Some(k_def));
+    }
+
+    barrier.unblock_def(k_def);
+    barrier.unblock_def(m_def);
+    let mut env = TypeEnv::new(&resolved, &mut interner);
+    let int_ty = env.arena.int_ty;
+    let k_sym = interner.intern("k");
+    let m_sym = interner.intern("m");
+    env.fn_sigs.insert(
+        take_def,
+        zed_check::FnSig {
+            def_id: take_def,
+            name: interner.intern("take_k"),
+            params: vec![
+                zed_check::ParamSig {
+                    name: k_sym,
+                    positional: false,
+                    ty: int_ty,
+                    has_default: false,
+                    span: zed_span::Span::synthetic(),
+                },
+                zed_check::ParamSig {
+                    name: m_sym,
+                    positional: false,
+                    ty: int_ty,
+                    has_default: false,
+                    span: zed_span::Span::synthetic(),
+                },
+            ],
+            ret_ty: int_ty,
+            is_method: false,
+            is_prelude: false,
+            span: zed_span::Span::synthetic(),
+            ret_span: None,
+        },
+    );
+    let mut known = KnownFacts::new();
+    known.const_defs.insert(k_def, ConstVal::Int(Int::from(42)));
+    known.const_defs.insert(m_def, ConstVal::Int(Int::from(7)));
+    let inputs2 = CheckInputs {
+        ast: &parsed.arena,
+        resolved: &resolved,
+        interner: &interner,
+        source: Some(src),
+    };
+    for idx in 3..=6 {
+        let body = find_decl_expr(&parsed.arena, &parsed.top_decls, idx);
+        let step = zed_check::cone::check_expr_frontier(
+            &mut env,
+            &inputs2,
+            &known,
+            &barrier,
+            body,
+            zed_check::CheckMode::Synth,
+            FnContext::default(),
+        );
+        assert!(
+            !step.blocked,
+            "decl {idx} should check cleanly once unblocked"
+        );
+    }
+    let seeded_k = env.def_types.get(k_def).copied().expect("seeded k_def");
+    assert_eq!(
+        extract_singleton_const(&env.arena, seeded_k),
+        Some(ConstVal::Int(Int::from(42)))
+    );
+    let seeded_m = env.def_types.get(m_def).copied().expect("seeded m_def");
+    assert_eq!(
+        extract_singleton_const(&env.arena, seeded_m),
+        Some(ConstVal::Int(Int::from(7)))
+    );
+}

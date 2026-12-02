@@ -347,4 +347,97 @@ fn covers_unit_link_fallback_helpers() {
             }
         }
     }
+
+    // Salted overload mangling in `build_mangle_table` must never collide with `s1_<name>`.
+    let mut i4 = Interner::new();
+    let p_entry = zed_syntax::parse_module(
+        zed_span::FileId(0),
+        "__zed_u1_pub_f = 99;\nmain() -> int = __zed_u1_pub_f;\n",
+        &mut i4,
+    );
+    let p_dep = zed_syntax::parse_module(
+        zed_span::FileId(1),
+        "s1_f = 10;\nf(x: int) -> int = x;\nf(x: bool) -> int = 0;\n",
+        &mut i4,
+    );
+    let mut g4 = zed_resolve::UnitGraph::new();
+    let u0 = g4.add_unit(vec![i4.intern("main")]);
+    let u1 = g4.add_unit(vec![i4.intern("dep")]);
+    let rw4 = zed_resolve::resolve_workspace(
+        &mut g4,
+        &[
+            zed_resolve::WorkspaceUnitInput {
+                unit: u0,
+                arena: &p_entry.arena,
+                top_decls: &p_entry.top_decls,
+            },
+            zed_resolve::WorkspaceUnitInput {
+                unit: u1,
+                arena: &p_dep.arena,
+                top_decls: &p_dep.top_decls,
+            },
+        ],
+        &i4,
+        &zed_resolve::PreludeConfig::empty(),
+    );
+    let (mtable, _) = crate::unit_link_ufcs::build_mangle_table(u0, &rw4, &i4);
+    let dep_res = rw4.units.get(u1).expect("u1 res");
+    let d_s1 = dep_res.decl_def(p_dep.top_decls[0]).expect("s1_f");
+    let d_f1 = dep_res.decl_def(p_dep.top_decls[1]).expect("f1");
+    let d_f2 = dep_res.decl_def(p_dep.top_decls[2]).expect("f2");
+    assert_eq!(
+        mtable.get(&d_f1),
+        mtable.get(&d_f2),
+        "overloads must share mangled name"
+    );
+    assert_ne!(
+        mtable.get(&d_f1),
+        mtable.get(&d_s1),
+        "salted f must not collide with s1_f"
+    );
+}
+
+#[test]
+fn build_mangle_table_scales_on_heavily_overloaded_units() {
+    use std::fmt::Write as _;
+
+    let build_ws = |n: usize| {
+        let mut interner = Interner::new();
+        let mut dep_src = String::with_capacity(n * 48);
+        for i in 0..n {
+            let _ = writeln!(dep_src, "struct T{i} {{ v: int }}");
+            let _ = writeln!(dep_src, "f(x: T{i}) -> int = x.v;");
+        }
+        let p_entry =
+            zed_syntax::parse_module(zed_span::FileId(0), "main() -> int = 0;\n", &mut interner);
+        let p_dep = zed_syntax::parse_module(zed_span::FileId(1), &dep_src, &mut interner);
+        let mut g = zed_resolve::UnitGraph::new();
+        let u0 = g.add_unit(vec![interner.intern("main")]);
+        let u1 = g.add_unit(vec![interner.intern("dep")]);
+        let rw = zed_resolve::resolve_workspace(
+            &mut g,
+            &[
+                zed_resolve::WorkspaceUnitInput {
+                    unit: u0,
+                    arena: &p_entry.arena,
+                    top_decls: &p_entry.top_decls,
+                },
+                zed_resolve::WorkspaceUnitInput {
+                    unit: u1,
+                    arena: &p_dep.arena,
+                    top_decls: &p_dep.top_decls,
+                },
+            ],
+            &interner,
+            &zed_resolve::PreludeConfig::empty(),
+        );
+        (interner, u0, u1, p_dep, rw)
+    };
+    let (interner, u0, u1, p_dep, rw) = build_ws(512);
+    let (mtable, _) = crate::unit_link_ufcs::build_mangle_table(u0, &rw, &interner);
+    let dep_res = rw.units.get(u1).expect("dep res");
+    let first_f = dep_res.decl_def(p_dep.top_decls[1]).expect("first f");
+    let last_f = dep_res.decl_def(p_dep.top_decls[1023]).expect("last f");
+    assert_eq!(mtable.get(&first_f), mtable.get(&last_f));
+    assert_eq!(mtable.len(), 1024);
 }

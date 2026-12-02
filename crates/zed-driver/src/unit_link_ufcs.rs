@@ -60,6 +60,7 @@ pub(crate) fn build_mangle_table(
         }
     }
     let mut table = BTreeMap::new();
+    let mut group_mangled: BTreeMap<(UnitId, Visibility, SymId), String> = BTreeMap::new();
     for (def_id, info) in resolved.defs.iter_enumerated() {
         if !info.is_top || info.unit == entry_unit {
             continue;
@@ -89,6 +90,11 @@ pub(crate) fn build_mangle_table(
             }
             continue;
         }
+        let group_key = (info.unit, info.visibility, info.name);
+        if let Some(existing) = group_mangled.get(&group_key) {
+            table.insert(def_id, existing.clone());
+            continue;
+        }
         let vis_tag = match info.visibility {
             Visibility::Public => "pub_",
             Visibility::Local => "loc_",
@@ -96,13 +102,10 @@ pub(crate) fn build_mangle_table(
         let mut cand = format!("__zed_u{}_{vis_tag}{raw_name}", info.unit.0);
         let mut salt = 0usize;
         while !used_names.insert(cand.clone()) {
-            let existing = table.values().any(|v| v == &cand);
-            if existing {
-                break;
-            }
             salt += 1;
             cand = format!("__zed_u{}_{vis_tag}s{salt}_{raw_name}", info.unit.0);
         }
+        group_mangled.insert(group_key, cand.clone());
         table.insert(def_id, cand);
     }
     (table, used_names)

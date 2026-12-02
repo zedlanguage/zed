@@ -214,6 +214,7 @@ impl EvalSession<'_, '_> {
         let committed_ports = match run_res {
             Ok(cp) => cp,
             Err(err) => {
+                self.rollback_cache_journal(cone_journal_mark);
                 self.tx_journal_depth = self.tx_journal_depth.saturating_sub(1);
                 return Err(err);
             }

@@ -476,3 +476,335 @@ fn rejects_apply_prim_load_param_return_and_port_mismatches() -> TestRes {
     ));
     Ok(())
 }
+
+#[test]
+fn rejects_gamma_arg_alias_escape_and_duplicate_state_returns() -> TestRes {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let p_io = interner.intern("io");
+    let st_io = EdgeFact::typed(ZirType::State(p_io));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+
+    // 1. Gamma `[s, s]` where `b0(p0, p1)` consumes `p0` and returns `p1` as `g_out[0]`.
+    let mut b = ModuleBuilder::new();
+    let (fid, r, ps) = b.begin_function(
+        interner.intern("gamma_alias_escape"),
+        &[
+            ParamSpec::new(bool_f),
+            ParamSpec::new(st_io.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
+        true,
+        sp,
+    )?;
+    b.set_entry(fid);
+    let (b0, b0_p) = b.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(st_io.clone())],
+    )?;
+    let (_, _) = b.emit_port_call(
+        b0,
+        p_io,
+        PortOp::Push,
+        &[b0_p[0], ps[2]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(b0, &[b0_p[1]])?;
+    let (b1, b1_p) = b.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(st_io.clone())],
+    )?;
+    b.set_region_results(b1, &[b1_p[0]])?;
+    let (_, g_out) = b.emit_gamma(
+        r,
+        ps[0],
+        &[ps[1], ps[1]],
+        &[b0, b1],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    let (_, s2) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[g_out[0], ps[2]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[s2[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 2. Duplicate `[s, s]` in `region.results` and via `NodeKind::Return`.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("dup_ret"),
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, s1) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[ps[0], ps[1]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[s1[0], s1[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("dup_return_node"),
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, s1) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[ps[0], ps[1]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[s1[0], s1[0]])?;
+    let _ = b.emit_return(r, &[s1[0], s1[0]], sp)?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 3. ElseHandle body consumes `s` while handler arm returns `s`.
+    let err_a = interner.intern("err_a");
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("else_body_consume_arm_return"),
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(int_f)],
+        true,
+        sp,
+    )?;
+    let (eb, eb_p) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(st_io.clone())])?;
+    let (_, ebs) = b.emit_port_call(
+        eb,
+        p_io,
+        PortOp::Push,
+        &[eb_p[0], ps[1]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(eb, &[ebs[0]])?;
+    let (ea, ea_p) = b.create_region(
+        RegionKind::ElseHandler,
+        &[
+            ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(err_a)))),
+            ParamSpec::new(st_io.clone()),
+        ],
+    )?;
+    b.set_region_results(ea, &[ea_p[1]])?;
+    let (_, eh_out) = b.emit_else_handle(
+        r,
+        eb,
+        &[ElseArm {
+            atom: err_a,
+            handler: ea,
+        }],
+        None,
+        &[ps[0]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[eh_out[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_tuple_packing_load_param_aliasing_and_dual_unit_root_minting() -> TestRes {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let p_io = interner.intern("io");
+    let p_log = interner.intern("log");
+    let st_io = EdgeFact::typed(ZirType::State(p_io));
+    let st_log = EdgeFact::typed(ZirType::State(p_log));
+    let int_f = EdgeFact::typed(ZirType::Int);
+
+    // 1. Packing `State(io)` into `PrimOp::TupleMake`.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("pack_tuple"),
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let tup_f = EdgeFact::typed(ZirType::Tuple(vec![ZirType::State(p_io)]));
+    let (_, tup) = b.emit_prim(r, PrimOp::TupleMake, &[ps[0]], tup_f, sp)?;
+    let (_, a) = b.emit_prim(r, PrimOp::TupleGet(0), &[tup], st_io.clone(), sp)?;
+    let (_, s1) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[a, ps[1]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[s1[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 2. Aliasing `params[0]` via `LoadParam(0)` and consuming both.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("load_param_alias"),
+        &[ParamSpec::new(st_io.clone()), ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, lp) = b.emit_load_param(r, 0, st_io.clone(), sp)?;
+    let (_, _) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[lp, ps[1]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    let (_, s2) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[ps[0], ps[1]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[s2[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 3. Minting two `ConstVal::Unit` root tokens for the same port on one path.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("dual_unit"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, u1) = b.emit_const(r, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, u2) = b.emit_const(r, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, _) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[u1, ps[0]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    let (_, s2) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[u2, ps[0]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[s2[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 4. Positive control: two distinct ports each minting their own root `Unit` pass.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("distinct_root_ports"),
+        &[ParamSpec::new(int_f)],
+        true,
+        sp,
+    )?;
+    let (_, u1) = b.emit_const(r, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, u2) = b.emit_const(r, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, s1) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Push,
+        &[u1, ps[0]],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    let (_, s2) = b.emit_port_call(
+        r,
+        p_log,
+        PortOp::Push,
+        &[u2, ps[0]],
+        std::slice::from_ref(&st_log),
+        sp,
+    )?;
+    b.set_region_results(r, &[s1[0], s2[0]])?;
+    validate_module(&b.finish())?;
+
+    // 5. Zero-PortCall module duplicating `State(_)` in `region.results` is rejected.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("dup_no_portcall"),
+        &[ParamSpec::new(st_io.clone())],
+        true,
+        sp,
+    )?;
+    b.set_region_results(r, &[ps[0], ps[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 6. `PortCall` payload slot carrying a `State(_)` value is rejected.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("portcall_state_payload"),
+        &[
+            ParamSpec::new(st_log.clone()),
+            ParamSpec::new(st_io.clone()),
+        ],
+        true,
+        sp,
+    )?;
+    let (_, s1) = b.emit_port_call(r, p_log, PortOp::Push, &[ps[0], ps[1]], &[st_log], sp)?;
+    b.set_region_results(r, &[s1[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 7. `Lambda` capturing an unused `State(_)` token is rejected.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("lambda_unused_state_cap"),
+        &[ParamSpec::new(st_io.clone())],
+        true,
+        sp,
+    )?;
+    let (lb, _) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(st_io)])?;
+    let (_, c1) = b.emit_const(lb, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    b.set_region_results(lb, &[c1])?;
+    let (_, lam) = b.emit_lambda(r, lb, 0, 1, &[ps[0]], EdgeFact::unknown(), sp)?;
+    b.set_region_results(r, &[lam])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+    Ok(())
+}

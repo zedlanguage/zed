@@ -169,17 +169,7 @@ fn rejects_union_mismatched_and_nested_impure_theta_loops() -> Result<(), OptErr
     let (eb3, ebp3) = b3
         .create_region(RegionKind::ElseBody, &[ParamSpec::new(st_f.clone())])
         .map_err(OptError::InvalidZir)?;
-    let (_, st_out) = b3
-        .emit_port_call(
-            eb3,
-            port_sym,
-            PortOp::Push,
-            &[ebp3[0], one3],
-            std::slice::from_ref(&st_f),
-            sp,
-        )
-        .map_err(OptError::InvalidZir)?;
-    b3.set_region_results(eb3, &[st_out[0]])
+    b3.set_region_results(eb3, &[ebp3[0]])
         .map_err(OptError::InvalidZir)?;
     let (eh3, ehp3) = b3
         .create_region(
@@ -190,7 +180,17 @@ fn rejects_union_mismatched_and_nested_impure_theta_loops() -> Result<(), OptErr
             ],
         )
         .map_err(OptError::InvalidZir)?;
-    b3.set_region_results(eh3, &[ehp3[1]])
+    let (_, eh_st) = b3
+        .emit_port_call(
+            eh3,
+            port_sym,
+            PortOp::Push,
+            &[ehp3[1], one3],
+            std::slice::from_ref(&st_f),
+            sp,
+        )
+        .map_err(OptError::InvalidZir)?;
+    b3.set_region_results(eh3, &[eh_st[0]])
         .map_err(OptError::InvalidZir)?;
     let (ed3, edp3) = b3
         .create_region(
@@ -201,7 +201,17 @@ fn rejects_union_mismatched_and_nested_impure_theta_loops() -> Result<(), OptErr
             ],
         )
         .map_err(OptError::InvalidZir)?;
-    b3.set_region_results(ed3, &[edp3[1]])
+    let (_, ed_st) = b3
+        .emit_port_call(
+            ed3,
+            port_sym,
+            PortOp::Push,
+            &[edp3[1], one3],
+            std::slice::from_ref(&st_f),
+            sp,
+        )
+        .map_err(OptError::InvalidZir)?;
+    b3.set_region_results(ed3, &[ed_st[0]])
         .map_err(OptError::InvalidZir)?;
     let (_, eh_outs) = b3
         .emit_else_handle(
