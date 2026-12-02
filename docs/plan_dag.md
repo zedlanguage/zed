@@ -419,7 +419,7 @@ Multi-reviewer cross-review runs **behind active code creation** (off-DAG) so au
 
 | Scope | Status | Back-Patch Waves & Notes |
 |---|---|---|
-| `R0–R3-02h` | Active (Round-2 cross-review + concurrent back-patch wave) | R1 100% sealed (`f8564edf3`..`535115f5f`); R2 Orchestrator + Claude Opus (Fable fallback) complete, Carbon 4 running, GPT Astra 6.2 back-fill scheduled (`Dec 2 ~10:55 AM`); Track R2-A (`R2F-F1` `53x -> 8.02x` prefix-sharing `OverloadInterner`, `R2F-F4` comment-repair cutoff removal, `R2F-F5` iterative `Value` `Debug`) sealed; Track R2-B (`R2F-F2`/`R2F-F3`, `O2-01`, `O2-02`, hygiene) in Round-2 verification. |
+| `R0–R3-02h` | Active (Round-2 back-patches A & B sealed; awaiting Carbon 4 + Astra back-fill) | R1 100% sealed (`f8564edf3`..`535115f5f`); R2 Orchestrator + Claude Opus (Fable fallback) complete & 100% remediated across Track R2-A (`ca65de3c8`: `R2F-F1` `53x -> 8.02x` `OverloadInterner`, `R2F-F4`, `R2F-F5`) and Track R2-B (`R2F-F2`/`R2F-F3` witness depth/refusal, `O2-01` `calls.rs <= 382` LOC, `O2-02` strict-CBV call default parity, hygiene + `rope_balance` height test); Carbon 4 running, GPT Astra 6.2 back-fill scheduled (`Dec 2 ~10:55 AM`). |
 | `R3` | Scheduled behind `R4` | Launches as soon as `R3-03b2` completes (`R3-04` already Done), running concurrently with `R4` over all Ring `R3` crates, tests, and hardware-PMU scaling suites. |
 | `R4` | Scheduled behind `R5` | Launches when `R4-01b` and `R4-02b` complete, running concurrently with `R5`. |
 | `R5` | Scheduled behind `R6` | Launches when `R5-02b` completes, running concurrently with `R6`. |

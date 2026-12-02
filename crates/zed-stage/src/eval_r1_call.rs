@@ -4,7 +4,9 @@
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefKind, Resolution};
-use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Param, Type as AstType, TypeId as AstTypeId};
+use zed_syntax::ast::{
+    AstArena, Decl, DeclId, Expr, ExprId, Param, Type as AstType, TypeId as AstTypeId,
+};
 use zed_zir::ConstVal;
 
 use crate::eval_ops::{
@@ -69,71 +71,95 @@ pub(crate) fn finish_eval_call(
         return push_val(val.clone(), vals, budget);
     }
     let assigned = match_call_args_partial(param_names, ast_args, args)?;
-    let ast_params = match ctx.ast.decl(*decl_id) {
-        Some(Decl::Function { params, .. } | Decl::Method { params, .. }) => params.as_slice(),
-        _ => &[],
-    };
-    if let Some(atom_val) = first_bubbled_atom_arg(ctx.ast, ctx.interner, ast_params, &assigned)? {
+    let ast_params = decl_params(ctx.ast, *decl_id);
+    if assigned.iter().all(Option::is_some)
+        && let Some(atom_val) =
+            first_bubbled_atom_arg(ctx.ast, ctx.interner, ast_params, &assigned)?
+    {
         return push_val(atom_val, vals, budget);
     }
 
+    let CallFrameInit {
+        frame,
+        missing_defaults,
+    } = build_call_frame(param_names, ast_params, assigned)?;
+    let frame_bytes: usize = frame.values().map(const_val_mem_bytes).sum();
+    budget.charge_bytes(frame_bytes)?;
+    scopes.push_call(frame, frame_bytes);
+    work.push(EvalStep::PopCallFrame);
+    work.push(EvalStep::Enter(*body));
+    if !missing_defaults.is_empty() {
+        work.push(EvalStep::CheckCallBubbles(*decl_id));
+        for (pname, def_expr) in missing_defaults.into_iter().rev() {
+            work.push(EvalStep::BindLocal(pname));
+            work.push(EvalStep::Enter(def_expr));
+        }
+    }
+    Ok(())
+}
+
+struct CallFrameInit {
+    frame: FastHashMap<SymId, ConstVal>,
+    missing_defaults: Vec<(SymId, ExprId)>,
+}
+
+fn decl_params(ast: &AstArena, decl_id: DeclId) -> &[Param] {
+    match ast.decl(decl_id) {
+        Some(Decl::Function { params, .. } | Decl::Method { params, .. }) => params.as_slice(),
+        _ => &[],
+    }
+}
+
+fn build_call_frame(
+    param_names: &[SymId],
+    ast_params: &[Param],
+    assigned: Vec<Option<ConstVal>>,
+) -> Result<CallFrameInit, ResidualReason> {
     let mut frame: FastHashMap<SymId, ConstVal> = FastHashMap::default();
-    let mut missing_defaults: Vec<(SymId, Option<AstTypeId>, ExprId)> = Vec::new();
+    let mut missing_defaults: Vec<(SymId, ExprId)> = Vec::new();
     for (idx, (&pname, slot)) in param_names.iter().zip(assigned).enumerate() {
         if let Some(v) = slot {
             frame.insert(pname, v);
         } else if let Some(param) = ast_params.get(idx)
             && let Some(def_expr) = param.default
         {
-            missing_defaults.push((pname, param.ty, def_expr));
+            missing_defaults.push((pname, def_expr));
         } else {
             return Err(ResidualReason::NonStaticOperand);
         }
     }
-    let frame_bytes: usize = frame.values().map(const_val_mem_bytes).sum();
-    budget.charge_bytes(frame_bytes)?;
-    scopes.push_call(frame, frame_bytes);
-    work.push(EvalStep::PopCallFrame);
-    work.push(EvalStep::Enter(*body));
-    for (pname, pty, def_expr) in missing_defaults.into_iter().rev() {
-        work.push(EvalStep::BindCallDefault(pname, pty));
-        work.push(EvalStep::Enter(def_expr));
-    }
-    Ok(())
+    Ok(CallFrameInit {
+        frame,
+        missing_defaults,
+    })
 }
 
-pub(crate) fn bind_call_default_arg(
+pub(crate) fn check_call_frame_bubbles(
     ctx: &EvalCtx<'_>,
-    sym: SymId,
-    param_ty: Option<AstTypeId>,
+    decl_id: DeclId,
     scopes: &mut ScopeFrames,
     work: &mut Vec<EvalStep>,
     vals: &mut Vec<ConstVal>,
     budget: &mut EvalBudget,
 ) -> Result<(), ResidualReason> {
-    let val = vals.pop().ok_or(ResidualReason::RuntimeFailure)?;
-    let new_bytes = const_val_mem_bytes(&val);
-    if let ConstVal::Atom(tag) = val {
-        match classify_atom_param_fit(ctx.ast, ctx.interner, param_ty, tag) {
-            AtomParamFit::Accept => {}
-            AtomParamFit::Bubble => {
-                budget.release_bytes(new_bytes);
-                while let Some(step) = work.pop() {
-                    if matches!(step, EvalStep::PopCallFrame) {
-                        break;
+    for param in decl_params(ctx.ast, decl_id) {
+        if let Some(ConstVal::Atom(tag)) = scopes.lookup_local(param.name) {
+            match classify_atom_param_fit(ctx.ast, ctx.interner, param.ty, *tag) {
+                AtomParamFit::Accept => {}
+                AtomParamFit::Bubble => {
+                    let bubbled = ConstVal::Atom(*tag);
+                    while let Some(step) = work.pop() {
+                        if matches!(step, EvalStep::PopCallFrame) {
+                            break;
+                        }
                     }
+                    budget.release_bytes(scopes.pop_call());
+                    return push_val(bubbled, vals, budget);
                 }
-                budget.release_bytes(scopes.pop_call());
-                return push_val(val, vals, budget);
-            }
-            AtomParamFit::Unknown => {
-                budget.release_bytes(new_bytes);
-                return Err(ResidualReason::NonStaticOperand);
+                AtomParamFit::Unknown => return Err(ResidualReason::NonStaticOperand),
             }
         }
     }
-    let freed = scopes.bind_local(sym, val, new_bytes);
-    budget.release_bytes(freed);
     Ok(())
 }
 

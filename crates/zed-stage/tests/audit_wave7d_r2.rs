@@ -171,3 +171,153 @@ fn residual_cumulative_mem_limit_caps_multiple_folded_pows() {
         .count();
     assert_eq!(remaining_pows, 2);
 }
+
+#[test]
+fn eval_r1_strict_cbv_default_and_atom_bubbling_parity() {
+    let mut interner = Interner::new();
+    let src = "\
+diverge(n: int) -> int = diverge(n + 1);
+f_div0(a: int = 1 div 0, b: int) -> int = a + b;
+f_atom(a: int = #early, b: int) -> int = a + b;
+f_div(a: int = diverge(0), b: int) -> int = a + b;
+g_atom(a: int, b: int = #later) -> int = a + b;
+g_div0(a: int, b: int = 1 div 0) -> int = a + b;
+g_div(a: int, b: int = diverge(0)) -> int = a + b;
+h_div(a: int = #early, b: int = diverge(0)) -> int = a + b;
+r_f_div0 = f_div0(b: #bad);
+r_f_atom = f_atom(b: #bad);
+r_f_div = f_div(b: #bad);
+r_g_atom = g_atom(#bad);
+r_g_div0 = g_div0(#bad);
+r_g_div = g_div(#bad);
+r_h_div = h_div();
+";
+    let parsed = parse_module(FileId(308), src, &mut interner);
+    let prelude = PreludeConfig::standard(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let mut pf = PureFnTable::default();
+    for &d in &parsed.top_decls {
+        pf.register_decl(&parsed.arena, &resolved, d);
+    }
+    pf.finalize_transitive_purity(&parsed.arena, &resolved, &interner);
+
+    let early = ConstVal::Atom(interner.intern("early"));
+    let bad = ConstVal::Atom(interner.intern("bad"));
+    let limits = StageLimits {
+        work_limit: 256,
+        ..StageLimits::default()
+    };
+    let eval_decl = |idx: usize| {
+        let eid = match parsed.arena.decl(parsed.top_decls[idx]) {
+            Some(Decl::Bind { value, .. }) => *value,
+            _ => ExprId(u32::MAX),
+        };
+        eval_r1_expr(
+            &parsed.arena,
+            &resolved,
+            &interner,
+            eid,
+            &FastHashMap::default(),
+            &pf,
+            limits,
+        )
+    };
+
+    // 1. Omitted earlier failing default `a = 1 div 0` residualizes instead of bubbling `#bad`.
+    assert_eq!(
+        eval_decl(8),
+        PeEvalOutcome::Residualized {
+            reason: ResidualReason::RuntimeFailure
+        }
+    );
+    // 2. Omitted earlier bubbling default `a = #early` evaluates first -> param 0 `#early` bubbles.
+    assert_eq!(eval_decl(9), PeEvalOutcome::Evaluated(early));
+    // 3. Omitted earlier diverging default `a = diverge(0)` evaluates first -> WorkLimitExceeded.
+    assert_eq!(
+        eval_decl(10),
+        PeEvalOutcome::Residualized {
+            reason: ResidualReason::WorkLimitExceeded
+        }
+    );
+    // 4. Explicit earlier `#bad` + terminating later default `b = #later` -> param 0 `#bad` bubbles.
+    assert_eq!(eval_decl(11), PeEvalOutcome::Evaluated(bad));
+    // 5. Explicit earlier `#bad` + failing later default `b = 1 div 0` -> strict CBV evaluates `b` first.
+    assert_eq!(
+        eval_decl(12),
+        PeEvalOutcome::Residualized {
+            reason: ResidualReason::RuntimeFailure
+        }
+    );
+    // 6. Explicit earlier `#bad` + diverging later default `b = diverge(0)` -> WorkLimitExceeded.
+    assert_eq!(
+        eval_decl(13),
+        PeEvalOutcome::Residualized {
+            reason: ResidualReason::WorkLimitExceeded
+        }
+    );
+    // 7. Earlier bubbling default `a = #early` + diverging later default `b = diverge(0)` -> WorkLimitExceeded.
+    assert_eq!(
+        eval_decl(14),
+        PeEvalOutcome::Residualized {
+            reason: ResidualReason::WorkLimitExceeded
+        }
+    );
+
+    // Kernel oracle parity on well-typed modules for all strict-CBV cases:
+    let eval_kernel_entry = |fid: u32, mod_src: &str| {
+        let mut ki = Interner::new();
+        let (_, _, _, elab) =
+            zed_check::elaborate_module_source(FileId(fid), mod_src, &mut ki).expect("elaborate");
+        let entry = elab.kernel.entry.expect("main entry");
+        let atoms = zed_kernel::BuiltinAtoms::from_interner(&mut ki);
+        let mut env = std::collections::BTreeMap::new();
+        let mut ports = zed_kernel::MemoryPorts::new();
+        let res = zed_kernel::eval_with_ports(
+            &elab.kernel.arena,
+            entry,
+            &mut env,
+            &mut ports,
+            atoms,
+            zed_kernel::EvalConfig {
+                fuel: Some(256),
+                ..zed_kernel::EvalConfig::default()
+            },
+        );
+        (res, ki)
+    };
+
+    // Earlier diverging default `f_div(b: #bad)` -> OutOfFuel (matches PE WorkLimitExceeded).
+    let (res_f, _) = eval_kernel_entry(
+        309,
+        "diverge(n: int) -> int = diverge(n + 1);\n\
+         f(a: int = diverge(0), b: int) -> int = a + b;\n\
+         main() -> int | #bad = f(b: #bad);\n",
+    );
+    assert_eq!(res_f, Err(zed_kernel::KernelError::OutOfFuel));
+
+    // Later diverging default `g_div(#bad)` -> OutOfFuel (matches PE WorkLimitExceeded).
+    let (res_g_div, _) = eval_kernel_entry(
+        310,
+        "diverge(n: int) -> int = diverge(n + 1);\n\
+         g(a: int, b: int = diverge(0)) -> int = a + b;\n\
+         main() -> int | #bad = g(#bad);\n",
+    );
+    assert_eq!(res_g_div, Err(zed_kernel::KernelError::OutOfFuel));
+
+    // Later terminating default `g(#bad)` -> `#bad` (matches PE Evaluated(#bad)).
+    let (res_g_ok, mut ki_ok) = eval_kernel_entry(
+        311,
+        "g(a: int, b: int = 10) -> int = a + b;\n\
+         main() -> int | #bad = g(#bad);\n",
+    );
+    assert_eq!(res_g_ok, Ok(zed_kernel::Value::atom(ki_ok.intern("bad"))));
+
+    // Two defaults with later diverging `h()` -> OutOfFuel (matches PE WorkLimitExceeded).
+    let (res_h, _) = eval_kernel_entry(
+        312,
+        "diverge(n: int) -> int = diverge(n + 1);\n\
+         h(a: int | #divByZero = 1 div 0, b: int = diverge(0)) -> int | #divByZero = b;\n\
+         main() -> int | #divByZero = h();\n",
+    );
+    assert_eq!(res_h, Err(zed_kernel::KernelError::OutOfFuel));
+}

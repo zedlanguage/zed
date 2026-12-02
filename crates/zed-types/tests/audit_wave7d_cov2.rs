@@ -7,8 +7,8 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_types::{
     KeyValidity, LookupOutcome, MatchTracker, MissAtomKind, PatArena, PatNode, TypeArena,
-    TypeWitness, classify_lookup, find_witness, is_empty, is_finite_collection, is_subtype,
-    is_valid_key_type, normalize_dnf,
+    TypeRefusalKind, TypeWitness, classify_lookup, find_witness, is_empty, is_finite_collection,
+    is_subtype, is_valid_key_type, normalize_dnf,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -186,7 +186,9 @@ fn final_edge_coverage_polish() -> TestRes {
     cov.push(a.tuple(all_t_last));
     let cov_u = a.union(cov);
     let d_budget = a.diff(cube, cov_u);
-    let _ = find_witness(&mut a, &interner, d_budget);
+    let budget_err = find_witness(&mut a, &interner, d_budget)
+        .expect_err("exhausted coord branch budget must return deterministic TypeRefusal");
+    assert_eq!(budget_err.kind, TypeRefusalKind::CoupledTupleCover);
 
     // union_tracker_fast & union_tracker_spans: never scrutinee, FastAtoms Wild, FastInt
     // exhausted Wild, FastInt negative probe, FastInt unbounded is_exhaustive, congruence cover.
@@ -373,5 +375,29 @@ fn remaining_tracker_witness_fast_and_union_branches() -> TestRes {
             .check_arm(&mut a, &pats, 1, p_part_struct, false)?
             .reachable
     );
+    Ok(())
+}
+
+#[test]
+fn deep_nested_tuple_witness_exceeds_depth_32() -> Result<(), Box<dyn std::error::Error>> {
+    let mut a = TypeArena::new();
+    let interner = Interner::new();
+    let mut deep_full = a.int_interval(Interval::from_i64(0, 1));
+    let mut deep_cov = a.int_singleton(Int::zero());
+    for _ in 0..40 {
+        deep_full = a.tuple([deep_full]);
+        deep_cov = a.tuple([deep_cov]);
+    }
+    let deep_rem = a.diff(deep_full, deep_cov);
+    let deep_w = find_witness(&mut a, &interner, deep_rem)?
+        .ok_or("40-deep nested tuple residual must yield concrete witness")?;
+    let mut cur_w = &deep_w;
+    for _ in 0..40 {
+        match cur_w {
+            TypeWitness::Tuple(elems) if elems.len() == 1 => cur_w = &elems[0],
+            other => return Err(format!("expected concrete Tuple at depth, got {other:?}").into()),
+        }
+    }
+    assert_eq!(*cur_w, TypeWitness::Int(Int::from(1)));
     Ok(())
 }

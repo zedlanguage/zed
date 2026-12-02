@@ -7,15 +7,13 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_num::DEFAULT_POW_MAX_BITS;
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
-use zed_syntax::ast::{
-    AstArena, BinOp, Decl, DeclId, Expr, ExprId, Stmt, TypeId as AstTypeId, UnaryOp,
-};
+use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, Stmt, UnaryOp};
 use zed_zir::{ConstVal, Purity};
 
 use crate::StageLimits;
 use crate::ast_walk::unwrap_decl_id;
 use crate::eval_ops::{ScopeFrames, apply_binary, apply_unary, parse_float_const, parse_int_const};
-use crate::eval_r1_call::{bind_call_default_arg, finish_eval_call};
+use crate::eval_r1_call::{check_call_frame_bubbles, finish_eval_call};
 use crate::purity::{is_expr_syntactically_pure, propagate_transitive_impurity};
 
 pub use crate::eval_ops::{
@@ -202,7 +200,7 @@ pub(crate) enum EvalStep {
     PopBlockScope,
     PopCallFrame,
     BindLocal(SymId),
-    BindCallDefault(SymId, Option<AstTypeId>),
+    CheckCallBubbles(DeclId),
     PushUnit,
     Discard,
 }
@@ -282,8 +280,8 @@ fn eval_expr_iter(
                 let freed = scopes.bind_local(sym, val, new_bytes);
                 budget.release_bytes(freed);
             }
-            EvalStep::BindCallDefault(sym, param_ty) => {
-                bind_call_default_arg(ctx, sym, param_ty, scopes, &mut work, &mut vals, budget)?;
+            EvalStep::CheckCallBubbles(decl_id) => {
+                check_call_frame_bubbles(ctx, decl_id, scopes, &mut work, &mut vals, budget)?;
             }
             EvalStep::PushUnit => push_val(ConstVal::Unit, &mut vals, budget)?,
             EvalStep::Discard => {

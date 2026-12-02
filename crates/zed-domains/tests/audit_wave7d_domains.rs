@@ -11,7 +11,7 @@ use zed_domains::{
 
 #[test]
 fn c3_07_int_domain_narrow_finite_chain_and_float_wto_narrowing() {
-    // 1. Carbon 3-node monotone WTO reproducer: doubling loop must stabilize narrowing
+    // 1. 3-node monotone WTO reproducer: doubling loop must stabilize narrowing
     //    in <= 2 rounds instead of 4096 CRT bit-doubling steps!
     let g = DiGraph::from_edges(
         3,

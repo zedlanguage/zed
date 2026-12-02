@@ -1,0 +1,142 @@
+//! Built-in callee, UFCS method, and prelude `len` fast-path dispatch helpers
+//! extracted from [`crate::calls`] to keep call resolution modular.
+
+use zed_intern::Interner;
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_syntax::ast::{Expr, ExprId};
+use zed_types::TypeId;
+
+use crate::calls::{CallSite, ResolvedCallArg};
+use crate::env::TypeEnv;
+use crate::infer::CheckInputs;
+
+/// Attempts built-in UFCS method dispatch (`remap`, `order`, `scan`, and
+/// collection methods) when no explicit user-defined overload matched.
+pub(crate) fn try_check_builtin_method(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    if let Some(ty) = crate::remap::try_check_remap_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
+    if let Some(ty) = crate::order::try_check_order_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
+    if let Some(ty) = crate::scan::try_check_scan_method(env, inputs, site, args) {
+        return Some(ty);
+    }
+    crate::coll_methods::try_check_coll_method(
+        env,
+        inputs.interner,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    )
+}
+
+/// Attempts built-in direct callee dispatch for collection constructors,
+/// `classes`, and built-in remap helpers when the callee resolves to the
+/// prelude (or is unresolved).
+pub(crate) fn try_check_builtin_callee(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    let ce = site.callee_expr?;
+    let Some(Expr::Name(sym)) = inputs.ast.expr(ce) else {
+        return None;
+    };
+    let cname = inputs.interner.resolve(*sym)?;
+    if !is_prelude_or_unresolved(inputs.resolved, ce) {
+        return None;
+    }
+    let cspan = inputs.ast.expr_span(ce).unwrap_or(site.span);
+    if crate::coll_ops::is_builtin_coll_ctor_name(cname) {
+        return Some(crate::coll_ops::check_coll_ctor(
+            env,
+            inputs.interner,
+            site.call_id,
+            cspan,
+            cname,
+            args,
+            site.span,
+        ));
+    }
+    if cname == "classes" {
+        return Some(crate::group::check_classes_op(
+            env,
+            inputs.interner,
+            site.call_id,
+            cspan,
+            args,
+            site.span,
+        ));
+    }
+    if crate::remap::is_builtin_remap_fn_name(cname) {
+        return crate::remap::try_check_remap_method(
+            env,
+            inputs,
+            site.call_id,
+            *sym,
+            args,
+            site.span,
+        );
+    }
+    None
+}
+
+fn is_prelude_or_unresolved(resolved: &ResolvedUnit, expr_id: ExprId) -> bool {
+    match resolved.expr_resolution(expr_id) {
+        None | Some(Resolution::Error) => true,
+        Some(Resolution::Single(def_id)) => resolved
+            .def(*def_id)
+            .is_some_and(|d| matches!(d.kind, zed_resolve::DefKind::Prelude { .. })),
+        _ => false,
+    }
+}
+
+fn is_prelude_len_def(env: &TypeEnv, interner: &Interner, def_id: DefId) -> bool {
+    env.fn_sigs
+        .get(&def_id)
+        .is_some_and(|s| s.is_prelude && interner.resolve(s.name) == Some("len"))
+}
+
+/// Dispatches unary calls to prelude `len(x)` through the specialized
+/// collection length transfer before generic overload resolution.
+pub(crate) fn try_prelude_len_shortcut(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    def_id: DefId,
+    args: &[ResolvedCallArg],
+) -> Option<TypeId> {
+    if is_prelude_len_def(env, inputs.interner, def_id) && args.len() == 1 {
+        crate::coll_methods::try_check_prelude_len(
+            env,
+            inputs.interner,
+            site.call_id,
+            args[0].ty,
+            site.span,
+        )
+    } else {
+        None
+    }
+}

@@ -3,7 +3,9 @@
 //!    dependency-ordered short-circuiting guards, and ZIR/`KernelOracle` parity.
 //! 2. Float literal pattern `0.0` / `-0.0` zero-equivalence and `NaN` emptiness.
 
-use zed_check::diag::{E_RETURN_TYPE_MISMATCH, E_UNDISCRIMINATED_PAT, E_UNREACHABLE_MATCH_ARM};
+use zed_check::diag::{
+    E_RETURN_TYPE_MISMATCH, E_TYPE_REFUSAL, E_UNDISCRIMINATED_PAT, E_UNREACHABLE_MATCH_ARM,
+};
 use zed_check::elab::{lower_unit_to_kernel, lower_unit_to_zir};
 use zed_check::lit::parse_float_pat_type;
 use zed_check::{check_module_source, elaborate_checked, elaborate_module_source};
@@ -448,4 +450,36 @@ f(n: int) -> int = match n {
 };
 "#;
     assert_eq!(check_codes(src_unreach), vec![E_UNREACHABLE_MATCH_ARM]);
+}
+
+#[test]
+fn witness_branch_budget_refusal_propagates_to_match_diagnostics() {
+    // 10-bool tuple with 18 oblique arms plus `(_, ..., false)`:
+    // - every arm is reachable (no refusals during `check_arm`),
+    // - `is_exhaustive` unit-peels `coord[9] -> true` then `coord[0..9] -> false`
+    //   and proves `Ok(false)` (only `(false, ..., false, true)` remains),
+    // - witness synthesis searches `true` before `false` across coords `0..9`
+    //   (511 failed branches > `MAX_COORD_BRANCHES = 256`), returning
+    //   `Err(CoupledTupleCover)` which `match_check` must propagate as
+    //   `E_TYPE_REFUSAL` instead of swallowing into `E_NON_EXHAUSTIVE`.
+    let mut arms = Vec::new();
+    for i in 0..9usize {
+        for lit in ["false", "true"] {
+            let mut pat = ["_"; 10];
+            pat[i] = lit;
+            pat[9] = lit;
+            arms.push(format!("    ({}) -> 0,", pat.join(", ")));
+        }
+    }
+    arms.push("    (_, _, _, _, _, _, _, _, _, false) -> 0,".to_owned());
+    let src = format!(
+        "f(x: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)) -> int = match x {{\n{}\n}};\n",
+        arms.join("\n")
+    );
+    let codes = check_codes(&src);
+    assert_eq!(
+        codes,
+        vec![E_TYPE_REFUSAL],
+        "expected exact E_TYPE_REFUSAL from witness synthesis refusal, got {codes:?}"
+    );
 }

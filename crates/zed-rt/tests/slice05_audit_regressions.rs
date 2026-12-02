@@ -343,3 +343,81 @@ fn s5_17_join3_error_priority_and_s5_23_exhaustive_wb_invariants() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "test exercises unsafe raw-Word RtHeap rope APIs"
+)]
+fn rope_balance_height_bounded_under_sequential_and_self_concat() -> TestRes {
+    // SAFETY: All rope words are allocated and released within this test's RtHeap.
+    unsafe {
+        let mut heap = RtHeap::new();
+
+        // 1. 200 sequential balanced concats of 1-byte leaves coalesce and stay shallow.
+        let mut small = heap.alloc_rope_str("a")?;
+        for _ in 1..200 {
+            let leaf = heap.alloc_rope_str("a")?;
+            let next = heap.rope_concat(small, leaf)?;
+            heap.dec_rc(small)?;
+            heap.dec_rc(leaf)?;
+            small = next;
+        }
+        assert_eq!(heap.rope_byte_len(small)?, 200);
+        assert!(
+            heap.rope_height(small)? < 128,
+            "1-byte sequential rope must stay well below MAX_ROPE_DEPTH"
+        );
+        assert_eq!(heap.rope_byte_at(small, 0)?, b'a');
+        assert_eq!(heap.rope_byte_at(small, 199)?, b'a');
+        heap.dec_rc(small)?;
+        assert_eq!(heap.live_objects(), 0);
+
+        // 2. 200 sequential balanced concats of 513-byte leaves (> LEAF_COALESCE_BYTES = 512)
+        //    force interior AVL rebalancing so height stays logarithmic (<< MAX_ROPE_DEPTH = 128)
+        //    with zero false OutOfMemory errors.
+        let chunk = "x".repeat(513);
+        let mut wide = heap.alloc_rope_str(&chunk)?;
+        for _ in 1..200 {
+            let leaf = heap.alloc_rope_str(&chunk)?;
+            let next = heap.rope_concat(wide, leaf)?;
+            heap.dec_rc(wide)?;
+            heap.dec_rc(leaf)?;
+            wide = next;
+        }
+        assert_eq!(heap.rope_byte_len(wide)?, 200 * 513);
+        let wide_h = heap.rope_height(wide)?;
+        assert!(
+            wide_h <= 24,
+            "balanced 200x513B rope height must stay logarithmic (<< MAX_ROPE_DEPTH = 128), got {wide_h}"
+        );
+        assert_eq!(heap.rope_byte_at(wide, 0)?, b'x');
+        assert_eq!(heap.rope_byte_at(wide, 200 * 513 - 1)?, b'x');
+        heap.dec_rc(wide)?;
+        assert_eq!(heap.live_objects(), 0);
+
+        // 3. Exponential self-concat reaches 2^63 logical bytes with height <= 64 < 128,
+        //    then cleanly fails with OutOfMemory on u64 length overflow at doubling 64.
+        let mut dag = heap.alloc_rope_str("z")?;
+        for step in 0..63u32 {
+            let next = heap.rope_concat(dag, dag)?;
+            heap.dec_rc(dag)?;
+            dag = next;
+            let h = heap.rope_height(dag)?;
+            assert!(
+                h <= 64,
+                "self-concat step {step} height must stay <= 64 (< MAX_ROPE_DEPTH = 128), got {h}"
+            );
+        }
+        assert_eq!(heap.rope_byte_len(dag)?, 1u64 << 63);
+        assert_eq!(heap.rope_byte_at(dag, 0)?, b'z');
+        assert_eq!(heap.rope_byte_at(dag, (1u64 << 63) - 1)?, b'z');
+        assert!(matches!(
+            heap.rope_concat(dag, dag),
+            Err(RtError::OutOfMemory { .. })
+        ));
+        heap.dec_rc(dag)?;
+        assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}

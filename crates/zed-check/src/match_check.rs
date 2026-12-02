@@ -250,35 +250,43 @@ fn finish_match(
             } else {
                 1
             };
-            let wits = st
+            match st
                 .tracker
                 .missing_witnesses(&mut env.arena, inputs.interner, max_w)
-                .unwrap_or_default();
-            let wit_strs: Vec<String> = wits
-                .iter()
-                .map(|w| format_witness(&env.arena, inputs.interner, w))
-                .collect();
-            let expected_ty = match st.mode {
-                CheckMode::Check(exp) => exp,
-                CheckMode::Synth => env.arena.union(st.arm_tys.clone()),
-            };
-            let repairs = synthesize_non_exhaustive_repairs(
-                &env.arena,
-                inputs.source,
-                span,
-                &st.arms,
-                &wit_strs,
-                expected_ty,
-            );
-            let diag = non_exhaustive_match_diag(
-                &env.arena,
-                inputs.interner,
-                span,
-                rem_ty,
-                &wit_strs,
-                repairs,
-            );
-            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
+            {
+                Ok(wits) => {
+                    let wit_strs: Vec<String> = wits
+                        .iter()
+                        .map(|w| format_witness(&env.arena, inputs.interner, w))
+                        .collect();
+                    let expected_ty = match st.mode {
+                        CheckMode::Check(exp) => exp,
+                        CheckMode::Synth => env.arena.union(st.arm_tys.clone()),
+                    };
+                    let repairs = synthesize_non_exhaustive_repairs(
+                        &env.arena,
+                        inputs.source,
+                        span,
+                        &st.arms,
+                        &wit_strs,
+                        expected_ty,
+                    );
+                    let diag = non_exhaustive_match_diag(
+                        &env.arena,
+                        inputs.interner,
+                        span,
+                        rem_ty,
+                        &wit_strs,
+                        repairs,
+                    );
+                    crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
+                }
+                Err(refusal) => crate::diag_constraints::push_constrained_diag(
+                    env,
+                    inputs.interner,
+                    refusal_diag(span, &refusal),
+                ),
+            }
         }
         Err(refusal) => crate::diag_constraints::push_constrained_diag(
             env,

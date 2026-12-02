@@ -300,7 +300,7 @@ fn rope_large_alloc_bytes_concat_and_record_reuse_scaling() -> Result<(), Box<dy
         assert_scaling(&r_char_at, BytesExpectation::ExpectZero, 2.0, 2.0);
 
         // 6. rope_split_byte measured WITHOUT setup/teardown noise,
-        // verifying exact split lengths and seam bytes at every split!
+        // verifying exact split lengths and boundary bytes at every split!
         let r_split_rope = check_scaling_fresh(
             "rope_split_large_alloc_by_size",
             8_192,
@@ -316,14 +316,14 @@ fn rope_large_alloc_bytes_concat_and_record_reuse_scaling() -> Result<(), Box<dy
                         let rl = fx.heap.rope_byte_len(r).unwrap_or(0);
                         assert_eq!(ll, pos);
                         assert_eq!(rl, fx.total_bytes - pos);
-                        let seam_l = fx.heap.rope_byte_at(l, ll - 1).unwrap_or(0);
-                        let seam_r = fx.heap.rope_byte_at(r, 0).unwrap_or(0);
-                        assert_eq!(seam_l, fx.text_bytes[(pos - 1) as usize]);
-                        assert_eq!(seam_r, fx.text_bytes[pos as usize]);
+                        let edge_l = fx.heap.rope_byte_at(l, ll - 1).unwrap_or(0);
+                        let edge_r = fx.heap.rope_byte_at(r, 0).unwrap_or(0);
+                        assert_eq!(edge_l, fx.text_bytes[(pos - 1) as usize]);
+                        assert_eq!(edge_r, fx.text_bytes[pos as usize]);
                         acc = acc
                             .wrapping_add(ll)
-                            .wrapping_add(u64::from(seam_l))
-                            .wrapping_add(u64::from(seam_r));
+                            .wrapping_add(u64::from(edge_l))
+                            .wrapping_add(u64::from(edge_r));
                         let _ = fx.heap.dec_rc(l);
                         let _ = fx.heap.dec_rc(r);
                     }
@@ -334,7 +334,7 @@ fn rope_large_alloc_bytes_concat_and_record_reuse_scaling() -> Result<(), Box<dy
         )?;
         assert_scaling(&r_split_rope, BytesExpectation::MustAllocate, 2.0, 2.0);
 
-        // 7. bytes_concat measured WITHOUT setup/teardown noise, asserting seam bytes.
+        // 7. bytes_concat measured WITHOUT setup/teardown noise, asserting boundary bytes.
         let r_bytes = check_scaling_fresh(
             "bytes_concat_linear",
             4_096,

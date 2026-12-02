@@ -23,36 +23,28 @@ struct CoordState {
     coord_idx: usize,
     chosen: Vec<TypeWitness>,
     active_boxes: Vec<usize>,
-    depth: usize,
 }
 
 enum SynthFrame {
-    EvalType {
-        ty: TypeId,
-        depth: usize,
-    },
+    EvalType(TypeId),
     TryPayloads {
         rest: Vec<(SymId, TypeId)>,
         fallback: Vec<CompoundCandidate>,
         orig_ty: TypeId,
-        depth: usize,
     },
     AfterPayload {
         tag: SymId,
         rest: Vec<(SymId, TypeId)>,
         fallback: Vec<CompoundCandidate>,
         orig_ty: TypeId,
-        depth: usize,
     },
     TryCompounds {
         rest: Vec<CompoundCandidate>,
         orig_ty: TypeId,
-        depth: usize,
     },
     AfterCompoundTry {
         rest: Vec<CompoundCandidate>,
         orig_ty: TypeId,
-        depth: usize,
     },
     StepCoords(Box<CoordState>),
     TryCoordAlts {
@@ -69,7 +61,6 @@ enum SynthFrame {
     },
 }
 
-const MAX_WITNESS_DEPTH: usize = 32;
 const MAX_COORD_BRANCHES: usize = 256;
 
 pub(crate) fn synth_witness_iter(
@@ -78,10 +69,7 @@ pub(crate) fn synth_witness_iter(
     root_ty: TypeId,
     hints: &WitnessHints<'_>,
 ) -> Result<Option<TypeWitness>, TypeRefusal> {
-    let mut work = vec![SynthFrame::EvalType {
-        ty: root_ty,
-        depth: 0,
-    }];
+    let mut work = vec![SynthFrame::EvalType(root_ty)];
     let mut results: Vec<Option<TypeWitness>> = Vec::new();
     let mut branch_budget = MAX_COORD_BRANCHES;
     while let Some(frame) = work.pop() {
@@ -108,14 +96,11 @@ fn step_frame(
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
     match frame {
-        SynthFrame::EvalType { ty, depth } => {
-            step_eval_type(arena, interner, ty, depth, hints, work, results)
-        }
+        SynthFrame::EvalType(ty) => step_eval_type(arena, interner, ty, hints, work, results),
         SynthFrame::TryPayloads {
             mut rest,
             fallback,
             orig_ty,
-            depth,
         } => {
             if let Some((tag, pty)) = rest.pop() {
                 work.push(SynthFrame::AfterPayload {
@@ -123,17 +108,12 @@ fn step_frame(
                     rest,
                     fallback,
                     orig_ty,
-                    depth,
                 });
-                work.push(SynthFrame::EvalType {
-                    ty: pty,
-                    depth: depth + 1,
-                });
+                work.push(SynthFrame::EvalType(pty));
             } else {
                 work.push(SynthFrame::TryCompounds {
                     rest: fallback,
                     orig_ty,
-                    depth,
                 });
             }
             Ok(())
@@ -143,7 +123,6 @@ fn step_frame(
             rest,
             fallback,
             orig_ty,
-            depth,
         } => {
             if let Some(pw) = results.pop().flatten() {
                 results.push(Some(TypeWitness::Atom {
@@ -155,7 +134,6 @@ fn step_frame(
                     rest,
                     fallback,
                     orig_ty,
-                    depth,
                 });
             }
             Ok(())
@@ -172,18 +150,10 @@ fn step_compound_frame(
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
     match frame {
-        SynthFrame::TryCompounds {
-            mut rest,
-            orig_ty,
-            depth,
-        } => {
+        SynthFrame::TryCompounds { mut rest, orig_ty } => {
             if let Some(cand) = rest.pop() {
-                work.push(SynthFrame::AfterCompoundTry {
-                    rest,
-                    orig_ty,
-                    depth,
-                });
-                push_compound_candidate(arena, cand, depth, work, results)?;
+                work.push(SynthFrame::AfterCompoundTry { rest, orig_ty });
+                push_compound_candidate(arena, cand, work, results)?;
             } else {
                 let mut engine = EmptyEngine::new(arena);
                 let res = (!engine.is_empty(orig_ty)?).then_some(TypeWitness::TypedWild(orig_ty));
@@ -191,26 +161,15 @@ fn step_compound_frame(
             }
             Ok(())
         }
-        SynthFrame::AfterCompoundTry {
-            rest,
-            orig_ty,
-            depth,
-        } => {
+        SynthFrame::AfterCompoundTry { rest, orig_ty } => {
             if let Some(w) = results.pop().flatten() {
                 results.push(Some(w));
             } else {
-                work.push(SynthFrame::TryCompounds {
-                    rest,
-                    orig_ty,
-                    depth,
-                });
+                work.push(SynthFrame::TryCompounds { rest, orig_ty });
             }
             Ok(())
         }
-        SynthFrame::StepCoords(st) => {
-            step_coords(arena, *st, branch_budget, work, results);
-            Ok(())
-        }
+        SynthFrame::StepCoords(st) => step_coords(arena, *st, branch_budget, work, results),
         SynthFrame::TryCoordAlts { state, mut rest } => {
             let Some((cand_ty, mode)) = rest.pop() else {
                 results.push(None);
@@ -222,9 +181,8 @@ fn step_compound_frame(
                     rest,
                 });
             }
-            let depth = state.depth + 1;
             work.push(SynthFrame::AfterCoordPick { state, mode });
-            work.push(SynthFrame::EvalType { ty: cand_ty, depth });
+            work.push(SynthFrame::EvalType(cand_ty));
             Ok(())
         }
         SynthFrame::AfterCoordPick { state, mode } => {
@@ -246,19 +204,12 @@ fn step_eval_type(
     arena: &mut TypeArena,
     interner: &Interner,
     ty: TypeId,
-    depth: usize,
     hints: &WitnessHints<'_>,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
     if ty == arena.never {
         results.push(None);
-        return Ok(());
-    }
-    if depth >= MAX_WITNESS_DEPTH {
-        let mut engine = EmptyEngine::new(arena);
-        let res = (!engine.is_empty(ty)?).then_some(TypeWitness::TypedWild(ty));
-        results.push(res);
         return Ok(());
     }
     let dnf = normalize_dnf(arena, ty)?;
@@ -278,7 +229,6 @@ fn step_eval_type(
         rest: payloads,
         fallback: compounds,
         orig_ty: ty,
-        depth,
     });
     Ok(())
 }
@@ -311,7 +261,6 @@ fn collect_atom_payloads(
 fn push_compound_candidate(
     arena: &mut TypeArena,
     cand: CompoundCandidate,
-    depth: usize,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
 ) -> Result<(), TypeRefusal> {
@@ -339,7 +288,6 @@ fn push_compound_candidate(
                     coord_idx: 0,
                     chosen: Vec::new(),
                     active_boxes: Vec::new(),
-                    depth,
                 })));
                 return Ok(());
             }
@@ -351,7 +299,6 @@ fn push_compound_candidate(
                 coord_idx: 0,
                 chosen: Vec::new(),
                 active_boxes: active,
-                depth,
             })));
         }
     }
@@ -386,28 +333,29 @@ fn step_coords(
     branch_budget: &mut usize,
     work: &mut Vec<SynthFrame>,
     results: &mut Vec<Option<TypeWitness>>,
-) {
+) -> Result<(), TypeRefusal> {
     if st.coord_idx == st.coords.len() {
         let res = st.active_boxes.is_empty().then(|| match st.field_names {
             Some(names) => TypeWitness::Record(names.into_iter().zip(st.chosen).collect()),
             None => TypeWitness::Tuple(st.chosen),
         });
         results.push(res);
-        return;
+        return Ok(());
     }
     if st.active_boxes.is_empty() {
         let ty = st.coords[st.coord_idx];
-        let depth = st.depth + 1;
         work.push(SynthFrame::AfterCoordPick {
             state: Box::new(st),
             mode: NextBoxMode::ClearAll,
         });
-        work.push(SynthFrame::EvalType { ty, depth });
-        return;
+        work.push(SynthFrame::EvalType(ty));
+        return Ok(());
     }
     if *branch_budget == 0 {
-        results.push(None);
-        return;
+        return Err(TypeRefusal::coupled_tuple_cover(
+            st.coords.len(),
+            st.active_boxes.len(),
+        ));
     }
     *branch_budget -= 1;
     let mut attempts = expand_coord_at(
@@ -419,13 +367,14 @@ fn step_coords(
     );
     if attempts.is_empty() {
         results.push(None);
-        return;
+        return Ok(());
     }
     attempts.reverse();
     work.push(SynthFrame::TryCoordAlts {
         state: Box::new(st),
         rest: attempts,
     });
+    Ok(())
 }
 
 fn after_coord_pick(
