@@ -268,6 +268,108 @@ pub(crate) fn inline_region_into(
         .collect()
 }
 
+/// Iteratively clones a filtered subset of nodes from `src_region` into
+/// `dst_region` (skipping any node in `skip_nodes`), seeding value mappings with
+/// `arg_vals` (mapped to `src_region.params` and `LoadParam`) plus `extra_map`,
+/// and returns mapped values for `query_vals`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "filtered region inliner needs batch, module, index, regions, anchor, param args, extra mappings, skip list, and query values"
+)]
+pub(crate) fn inline_region_filtered(
+    batch: &mut RewriteBatch,
+    module: &mut ZirModule,
+    idx: &ModuleIndex,
+    src_region: RegionId,
+    dst_region: RegionId,
+    anchor: Option<NodeId>,
+    arg_vals: &[ValueId],
+    extra_map: &[(ValueId, ValueId)],
+    skip_nodes: &[NodeId],
+    query_vals: &[ValueId],
+) -> Vec<ValueId> {
+    let mut val_map = FxHashMap::default();
+    inline_region_filtered_with_map(
+        batch,
+        module,
+        idx,
+        src_region,
+        dst_region,
+        anchor,
+        arg_vals,
+        extra_map,
+        skip_nodes,
+        &mut val_map,
+    );
+    query_vals
+        .iter()
+        .map(|&v| val_map.get(&v).copied().unwrap_or_else(|| batch.resolve(v)))
+        .collect()
+}
+
+/// Like [`inline_region_filtered`], but threads a caller-owned `val_map` across
+/// chained child-region inlinings (e.g., `ThetaBody` -> `FilterMap` `keep_branch`
+/// or `FlatMap` `inner_body`) so intermediates defined in the outer region stay
+/// mapped inside the inner region.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "map-threading filtered inliner extends caller val_map across chained regions"
+)]
+pub(crate) fn inline_region_filtered_with_map(
+    batch: &mut RewriteBatch,
+    module: &mut ZirModule,
+    idx: &ModuleIndex,
+    src_region: RegionId,
+    dst_region: RegionId,
+    anchor: Option<NodeId>,
+    arg_vals: &[ValueId],
+    extra_map: &[(ValueId, ValueId)],
+    skip_nodes: &[NodeId],
+    val_map: &mut FxHashMap<ValueId, ValueId>,
+) {
+    let mut region_map = FxHashMap::default();
+    region_map.insert(src_region, dst_region);
+    let mut ctx = CloneCtx {
+        batch,
+        module,
+        idx,
+        worklist: Vec::new(),
+        region_map,
+    };
+    let src_params = ctx
+        .module
+        .regions
+        .get(src_region)
+        .map(|r| r.params.clone())
+        .unwrap_or_default();
+    for (&p, &arg) in src_params.iter().zip(arg_vals.iter()) {
+        val_map.insert(p, ctx.batch.resolve(arg));
+    }
+    for &(old_v, new_v) in extra_map {
+        val_map.insert(old_v, ctx.batch.resolve(new_v));
+    }
+    let src_nodes = ctx
+        .module
+        .regions
+        .get(src_region)
+        .map(|r| r.nodes.clone())
+        .unwrap_or_default();
+    for src_nid in src_nodes {
+        if skip_nodes.contains(&src_nid) {
+            continue;
+        }
+        if let Some(NodeKind::LoadParam { index }) = ctx.module.nodes.get(src_nid).map(|n| n.kind)
+            && let Some(&arg) = arg_vals.get(index as usize)
+            && let Some(&old_out) = ctx.module.node_outputs(src_nid).and_then(|o| o.first())
+        {
+            val_map.insert(old_out, ctx.batch.resolve(arg));
+            continue;
+        }
+        ctx.clone_node(src_nid, dst_region, anchor, val_map);
+    }
+    ctx.drain();
+}
+
 /// Iteratively deep-clones `src_region` into a fresh region of `new_kind`.
 pub(crate) fn clone_region_tree(
     batch: &mut RewriteBatch,

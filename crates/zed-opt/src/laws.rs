@@ -8,8 +8,8 @@
 //! conditions, preserves `validate_module`, and emits a contiguous BLAKE3
 //! [`VerifyCert`] accepted by [`zed_verify::validate_verify_cert`].
 
-mod clone;
-mod compact;
+pub(crate) mod clone;
+pub(crate) mod compact;
 mod group_a1;
 mod group_a2;
 mod group_a3;
@@ -24,8 +24,8 @@ mod group_d2;
 mod group_d3;
 mod group_d4;
 mod group_d4b;
-mod guards;
-mod index;
+pub(crate) mod guards;
+pub(crate) mod index;
 mod linear;
 
 use std::collections::BTreeMap;

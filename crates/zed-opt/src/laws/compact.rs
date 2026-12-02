@@ -29,6 +29,16 @@ pub(crate) fn compact_module(
     module: &mut ZirModule,
     batch: &mut RewriteBatch,
 ) -> Result<ZirModule, OptError> {
+    compact_module_with_node_map(module, batch).map(|(out, _)| out)
+}
+
+/// Applies pending insertions, substitutions, and dead-node deletions in
+/// `batch`, returning both the dense [`ZirModule`] and the pre-to-post
+/// compaction [`NodeId`] mapping in `O(V + E)` time.
+pub(crate) fn compact_module_with_node_map(
+    module: &mut ZirModule,
+    batch: &mut RewriteBatch,
+) -> Result<(ZirModule, Vec<Option<NodeId>>), OptError> {
     splice_insertions(module, &batch.insert_before);
     flatten_substitutions(&mut batch.subst);
 
@@ -49,7 +59,7 @@ pub(crate) fn compact_module(
     allocate_placeholder_arenas(module, &maps, &mut out);
     materialize_regions_and_nodes(module, batch, &maps, &mut out);
     remap_metadata(module, batch, &maps, &mut out);
-    Ok(out)
+    Ok((out, maps.node_map))
 }
 
 fn splice_insertions(module: &mut ZirModule, insertions: &[(RegionId, NodeId, NodeId)]) {

@@ -16,6 +16,8 @@ pub mod fold_plan_exec;
 /// Extraction of fold plans from `Theta` reduction loops in ZIR modules.
 pub mod fold_plan_zir;
 mod fold_plan_zir_map;
+/// Weld builder loop and map-filter-fold fusion engine with `FusionCert` emission.
+pub mod fuse;
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
 
@@ -32,6 +34,10 @@ pub use fold_plan_exec::{
 pub use fold_plan_zir::{
     ExtractedFold, carrier_of, const_matches_identity, emit_identity_const, extract_fold_plans,
     loop_policy, module_fold_digest, monoid_op_of, prim_op_of,
+};
+pub use fuse::{
+    FuseConfig, FusePassResult, FusePlan, FuseStats, FusionDirection, PipelineOptConfig,
+    PipelineOptResult, fuse_module, optimize_module,
 };
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
