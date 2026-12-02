@@ -149,6 +149,49 @@ fn build_recursive_scc_ring(n: usize) -> (ZirModule, Interner) {
     )
 }
 
+fn build_many_independent_tied_sccs(m: usize) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let mut interner = Interner::new();
+            let sp = Span::synthetic();
+            let int_f = EdgeFact::typed(ZirType::Int);
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut first_entry = None;
+            for g in 0..m {
+                let mut fids = [zed_zir::FuncId(0); 3];
+                let mut rids = [zed_zir::RegionId(0); 3];
+                let mut ps = [zed_zir::ValueId(0); 3];
+                for i in 0..3 {
+                    let name = interner.intern(&format!("tied_{g}_{i}"));
+                    let (rid, p) =
+                        b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+                    fids[i] = b.add_function(name, rid, g == 0 && i == 0, sp)?;
+                    rids[i] = rid;
+                    ps[i] = p[0];
+                }
+                if first_entry.is_none() {
+                    first_entry = Some(fids[0]);
+                }
+                for i in 0..3 {
+                    let next = ApplyTarget::Direct(fids[(i + 1) % 3]);
+                    let prev = ApplyTarget::Direct(fids[(i + 2) % 3]);
+                    let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
+                    let (_, c2) = b.emit_apply(rids[i], prev, &[ps[i]], one_int, sp)?;
+                    let (_, diff) =
+                        b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
+                    b.set_region_results(rids[i], &[diff])?;
+                }
+            }
+            if let Some(entry) = first_entry {
+                b.set_entry(entry);
+            }
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
 fn build_rc_reuse_chain(n: usize) -> ZirModule {
     unwrap_built(
         (|| -> Result<_, ZirError> {
@@ -403,6 +446,17 @@ fn zir_scaling_suite() -> TestRes {
         100,
         3,
         build_recursive_scc_ring,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    assert_preferred(&check_scaling_allocating(
+        "zir_alpha_hash_many_tied_sccs",
+        64,
+        3,
+        build_many_independent_tied_sccs,
         |(m, i)| {
             let d = alpha_hash_module(m, i);
             assert!(d.is_ok());

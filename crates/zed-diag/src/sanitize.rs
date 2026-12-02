@@ -61,46 +61,15 @@ pub(crate) fn is_terminal_unsafe(ch: char) -> bool {
     )
 }
 
-/// Returns monospace terminal display-cell width for a printable scalar (`A1-16`).
+/// Returns monospace terminal display-cell width for a printable scalar.
 ///
 /// Header `line:col` coordinates remain UTF-8 scalar columns (`zed-span`);
 /// underline padding tracks visual cell width so East Asian wide / fullwidth
-/// ideographs, combining marks, and emoji align cleanly.
+/// ideographs, all Unicode combining/enclosing/format marks (`Mn`/`Me`/`Cf`),
+/// and emoji align cleanly.
 #[must_use]
 pub(crate) fn display_cell_width(ch: char) -> usize {
-    let cp = u32::from(ch);
-    if cp < 0x0300 {
-        return 1;
-    }
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    ) {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2E80..=0x303E
-            | 0x3040..=0xA4CF
-            | 0xA960..=0xA97C
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    ) {
-        return 2;
-    }
-    1
+    crate::unicode_width::display_cell_width(ch)
 }
 
 /// Appends one terminal-safe representation of `ch` to `out` and returns the

@@ -481,6 +481,145 @@ fn bench_interleaved_local_overloads() -> Result<(), BenchError> {
     })
 }
 
+fn bench_wide_multi_target_bind() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_wide_multi_target_bind",
+        1024,
+        3,
+        |n| {
+            let mut interner = StringInterner::new();
+            let prelude = PreludeConfig::standard(&mut interner);
+            let span = Span::new(FileId(0), BytePos(0), BytePos(1));
+            let mut arena = AstArena::new();
+            let zero = interner.intern("0");
+            let value = arena.alloc_expr(Expr::Int(zero), span);
+            let targets: Vec<BindTarget> = (0..n)
+                .map(|i| BindTarget::Name(interner.intern(&format!("t{i:05}"))))
+                .collect();
+            let decl = arena.alloc_decl(
+                Decl::Bind {
+                    local: false,
+                    targets,
+                    ty: None,
+                    value,
+                },
+                span,
+            );
+            (interner, arena, vec![decl], prelude, n)
+        },
+        |(interner, arena, top_decls, prelude, n)| {
+            let resolved = resolve_unit(arena, top_decls, interner, prelude);
+            assert!(!resolved.has_errors(), "{:?}", resolved.errors);
+            assert_eq!(resolved.decl_all_defs(top_decls[0]).len(), *n);
+            black_box(resolved);
+        },
+    )?;
+    assert_scaling(&report)
+}
+
+fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_nested_local_decl_reads",
+        40,
+        3,
+        |depth| {
+            let mut interner = StringInterner::new();
+            let prelude = PreludeConfig::standard(&mut interner);
+            let span = Span::new(FileId(0), BytePos(0), BytePos(1));
+            let mut arena = AstArena::new();
+            let x_sym = interner.intern("x");
+            let root_sym = interner.intern("outer_fn");
+            let mut body = arena.alloc_expr(Expr::Name(x_sym), span);
+            for i in (0..depth).rev() {
+                let fname = interner.intern(&format!("inner_{i:04}"));
+                let decl = arena.alloc_decl(
+                    Decl::Function {
+                        local: true,
+                        name: fname,
+                        params: Vec::new(),
+                        ret_ty: None,
+                        body,
+                        tests: Vec::new(),
+                    },
+                    span,
+                );
+                let decl_stmt = arena.alloc_stmt(Stmt::Decl(decl), span);
+                let callee = arena.alloc_expr(Expr::Name(fname), span);
+                let call = arena.alloc_expr(
+                    Expr::Call {
+                        callee,
+                        args: Vec::new(),
+                    },
+                    span,
+                );
+                let x_read = arena.alloc_expr(Expr::Name(x_sym), span);
+                let tail = arena.alloc_expr(
+                    Expr::Binary {
+                        op: BinOp::Add,
+                        lhs: x_read,
+                        rhs: call,
+                    },
+                    span,
+                );
+                body = arena.alloc_expr(
+                    Expr::Block {
+                        stmts: vec![decl_stmt],
+                        tail: Some(tail),
+                    },
+                    span,
+                );
+            }
+            let root = arena.alloc_decl(
+                Decl::Function {
+                    local: false,
+                    name: root_sym,
+                    params: vec![Param {
+                        positional: false,
+                        name: x_sym,
+                        ty: None,
+                        default: None,
+                        span,
+                    }],
+                    ret_ty: None,
+                    body,
+                    tests: Vec::new(),
+                },
+                span,
+            );
+            (interner, arena, vec![root], prelude)
+        },
+        |(interner, arena, top_decls, prelude)| {
+            let resolved = resolve_unit(arena, top_decls, interner, prelude);
+            assert!(!resolved.has_errors(), "{:?}", resolved.errors);
+            black_box(resolved);
+        },
+    )?;
+    assert_scaling(&report)
+}
+
+fn bench_quadratic_negative_control() -> Result<(), BenchError> {
+    let res = check_scaling(
+        "zed_resolve_quadratic_negative_control",
+        256,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            black_box(acc);
+        },
+    );
+    assert!(
+        matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
+        "quadratic workload must fail check_scaling with WorkLimitExceeded, got {res:?}",
+    );
+    Ok(())
+}
+
 #[test]
 fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_large_single_unit_resolution()?;
@@ -494,5 +633,8 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_r2_package_byte_tree_hash()?;
     bench_shared_name_ufcs_resolution()?;
     bench_interleaved_local_overloads()?;
+    bench_wide_multi_target_bind()?;
+    bench_nested_local_decl_reads()?;
+    bench_quadratic_negative_control()?;
     Ok(())
 }

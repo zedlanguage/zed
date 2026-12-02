@@ -261,3 +261,58 @@ fn a1_19_a1_20_a1_27_fix_plan_empty_repairs_dedup_headlines_and_nfc_catalog() {
     assert!(plain_rule.contains("bad:  label = \""));
     assert!(plain_rule.contains("good: label = \""));
 }
+
+#[test]
+fn unicode_combining_width_caret_alignment() {
+    let mut sources = SourceMap::new();
+
+    // Hebrew point sheva (U+05B0, Mn): scalar col of `missing` is 12 (1-based),
+    // while its visual display cell offset is 10 (`_s = "a"; ` = 10 cells).
+    let hebrew_src = "_s = \"a\u{05B0}\"; missing\n";
+    let miss_start = hebrew_src.find("missing").unwrap();
+    let miss_end = miss_start + "missing".len();
+    let f0 = sources.add_file_raw("sheva.zed", hebrew_src).unwrap();
+    let sp0 = Span::new(f0, BytePos(miss_start as u32), BytePos(miss_end as u32));
+    let doc0 = DiagDoc::error("E_RES_UNRESOLVED", sp0, "unresolved `missing`");
+    let plain0 = render_plain(&doc0, &sources);
+    assert!(
+        plain0.contains("sheva.zed:1:12"),
+        "header must keep 1-based UTF-8 scalar column 12:\n{plain0}"
+    );
+    assert!(
+        plain0.contains(" 1 | _s = \"a\u{05B0}\"; missing\n"),
+        "source line must preserve combining mark:\n{plain0}"
+    );
+    assert!(
+        plain0.contains("   |           ^^^^^^^\n"),
+        "caret must align at 10 visual cells (not shifted right by combining mark):\n{plain0}"
+    );
+
+    // Arabic, Devanagari, Thai, Enclosing mark, and printable Cf combining marks all have 0 cell width.
+    let multi_src = "s = \"\u{05B0}\u{064B}\u{0600}\u{093C}\u{0941}\u{0E31}\u{20DD}\"; x\n";
+    let x_pos = multi_src.find("; x").unwrap() + 2;
+    let f1 = sources.add_file_raw("marks.zed", multi_src).unwrap();
+    let sp1 = Span::new(f1, BytePos(x_pos as u32), BytePos((x_pos + 1) as u32));
+    let doc1 = DiagDoc::error("E_MARKS", sp1, "after multi-script marks");
+    let plain1 = render_plain(&doc1, &sources);
+    // Visual cells before `x`: `s = ""; ` = 8 cells.
+    assert!(
+        plain1.contains("   |         ^\n"),
+        "caret must align at 8 visual cells:\n{plain1}"
+    );
+
+    // Negative control: escaped terminal-unsafe zero-width Cf (U+200B -> `\u{200B}`, 8 ASCII cells)
+    // MUST still advance visual column by its emitted escaped width (8), not 0!
+    let esc_src = "\"\u{200B}\"x\n";
+    let ex_pos = esc_src.find('x').unwrap();
+    let f2 = sources.add_file_raw("esc.zed", esc_src).unwrap();
+    let sp2 = Span::new(f2, BytePos(ex_pos as u32), BytePos((ex_pos + 1) as u32));
+    let doc2 = DiagDoc::error("E_ESC", sp2, "after escaped control");
+    let plain2 = render_plain(&doc2, &sources);
+    assert!(plain2.contains(" 1 | \"\\u{200B}\"x\n"));
+    // Visual cells before `x`: `"` (1) + `\u{200B}` (8) + `"` (1) = 10 cells.
+    assert!(
+        plain2.contains("   |           ^\n"),
+        "escaped control must advance caret by emitted ASCII length (10):\n{plain2}"
+    );
+}

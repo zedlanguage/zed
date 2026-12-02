@@ -70,6 +70,10 @@ impl<'a> RegionHasher<'a> {
         self.region_digests.get(rid).copied()
     }
 
+    pub(crate) fn keypath_index(&self) -> &DenseMap<ValueId, usize> {
+        &self.keypath_index
+    }
+
     pub(crate) fn into_value_digests(self) -> DenseMap<ValueId, Digest> {
         self.value_digests
     }
@@ -394,9 +398,10 @@ impl<'a> RegionHasher<'a> {
             if let Some(def) = self.module.values.get(vid)
                 && def.region == rid
                 && let ValueOrigin::NodeOutput { node: nid, .. } = def.origin
-                && self.used_stamp[nid.index()] != stamp
+                && let Some(slot) = self.used_stamp.get_mut(nid.index())
+                && *slot != stamp
             {
-                self.used_stamp[nid.index()] = stamp;
+                *slot = stamp;
                 work.extend_from_slice(module_inputs(self.module, nid)?);
                 for_each_outputs_keypath_dep(
                     self.module,

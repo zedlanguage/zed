@@ -18,16 +18,23 @@ pub(crate) fn is_underscore_exempt(interner: &StringInterner, sym: SymId) -> boo
     interner.resolve(sym).is_some_and(|s| s.starts_with('_'))
 }
 
+fn is_active_decl(active_decl_counts: &[u32], base_def_idx: usize, id: DefId) -> bool {
+    id.index()
+        .checked_sub(base_def_idx)
+        .and_then(|rel| active_decl_counts.get(rel))
+        .is_some_and(|&count| count > 0)
+}
+
 fn mark_read_bit(
     read_defs: &mut Vec<bool>,
     base_def_idx: usize,
-    active_decl_defs: &[DefId],
+    active_decl_counts: &[u32],
     id: DefId,
 ) {
     let Some(rel) = id.index().checked_sub(base_def_idx) else {
         return;
     };
-    if active_decl_defs.contains(&id) {
+    if is_active_decl(active_decl_counts, base_def_idx, id) {
         return;
     }
     if rel >= read_defs.len() {
@@ -57,6 +64,7 @@ impl<'a> WalkCtx<'a> {
             pat_res: DenseMap::with_capacity(arena.pat_count()),
             decl_defs: DenseMap::with_capacity(arena.decl_count()),
             decl_all_defs: DenseMap::with_capacity(arena.decl_count()),
+            recorded_decl_defs: Vec::new(),
             call_arg_pun_res: BTreeMap::new(),
             record_field_pun_res: BTreeMap::new(),
             struct_import_res: BTreeMap::new(),
@@ -67,13 +75,32 @@ impl<'a> WalkCtx<'a> {
             pending_active: zed_hash::FastHashMap::default(),
             must_read_defs: Vec::new(),
             scope_must_read_marks: Vec::new(),
-            active_decl_defs: Vec::new(),
+            active_decl_counts: Vec::new(),
             errors: Vec::new(),
         }
     }
 }
 
 impl WalkCtx<'_> {
+    /// Marks `id` as actively being resolved (`O(1)` dense nesting counter).
+    pub(crate) fn enter_active_decl(&mut self, id: DefId) {
+        if let Some(rel) = id.index().checked_sub(self.base_def_idx) {
+            if rel >= self.active_decl_counts.len() {
+                self.active_decl_counts.resize(rel + 1, 0);
+            }
+            self.active_decl_counts[rel] = self.active_decl_counts[rel].saturating_add(1);
+        }
+    }
+
+    /// Decrements the active-body nesting count for `id` in `O(1)` time.
+    pub(crate) fn leave_active_decl(&mut self, id: DefId) {
+        if let Some(rel) = id.index().checked_sub(self.base_def_idx)
+            && let Some(slot) = self.active_decl_counts.get_mut(rel)
+        {
+            *slot = slot.saturating_sub(1);
+        }
+    }
+
     /// Enters a lexical scope and snapshots the `must_read_defs` stack mark.
     pub(crate) fn enter_tracked_scope(&mut self, kind: ScopeKind, span: Span) {
         let _ = self.env.enter_scope(kind, self.unit, span);
@@ -93,7 +120,7 @@ impl WalkCtx<'_> {
         mark_read_bit(
             &mut self.read_defs,
             self.base_def_idx,
-            &self.active_decl_defs,
+            &self.active_decl_counts,
             id,
         );
     }
@@ -108,13 +135,15 @@ impl WalkCtx<'_> {
         let len = cands.len();
         if let Some(pending) = self.pending_active.get_mut(&list_id) {
             pending.retain(|&(idx, def_id)| {
-                if (idx as usize) >= len || self.active_decl_defs.contains(&def_id) {
+                if (idx as usize) >= len
+                    || is_active_decl(&self.active_decl_counts, self.base_def_idx, def_id)
+                {
                     return true;
                 }
                 mark_read_bit(
                     &mut self.read_defs,
                     self.base_def_idx,
-                    &self.active_decl_defs,
+                    &self.active_decl_counts,
                     def_id,
                 );
                 false
@@ -128,7 +157,7 @@ impl WalkCtx<'_> {
             return;
         }
         for (offset, &def_id) in cands[prev..].iter().enumerate() {
-            if self.active_decl_defs.contains(&def_id) {
+            if is_active_decl(&self.active_decl_counts, self.base_def_idx, def_id) {
                 let idx = u32::try_from(prev + offset).unwrap_or(u32::MAX);
                 self.pending_active
                     .entry(list_id)
@@ -139,7 +168,7 @@ impl WalkCtx<'_> {
             mark_read_bit(
                 &mut self.read_defs,
                 self.base_def_idx,
-                &self.active_decl_defs,
+                &self.active_decl_counts,
                 def_id,
             );
         }
@@ -227,5 +256,56 @@ impl WalkCtx<'_> {
         if let Some(def_id) = owner_def {
             work.push(Work::EnterDeclBody(def_id));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::StringInterner;
+    use zed_syntax::ast::{AstArena, DeclId};
+
+    use crate::model::{DefId, UnitId};
+    use crate::prelude::PreludeConfig;
+    use crate::scopes::LexicalEnv;
+    use crate::units::UnitGraph;
+    use crate::walk::WalkCtx;
+
+    #[test]
+    fn record_decl_def_and_active_decl_counts_handle_dedup_nesting_and_prelude_ids() {
+        let mut interner = StringInterner::new();
+        let prelude = PreludeConfig::standard(&mut interner);
+        let mut env = LexicalEnv::with_prelude(&prelude);
+        let arena = AstArena::new();
+        let units = UnitGraph::new();
+        let mut ctx = WalkCtx::new(&arena, &interner, &units, UnitId(0), &mut env);
+
+        let local_a = DefId(u32::try_from(ctx.base_def_idx).unwrap_or(0));
+        let local_b = DefId(u32::try_from(ctx.base_def_idx + 2).unwrap_or(0));
+        let prelude_id = DefId(0);
+
+        // O(1) dedup preserves first insertion order and skips duplicate recordings.
+        ctx.record_decl_def(DeclId(0), local_a);
+        ctx.record_decl_def(DeclId(0), local_b);
+        ctx.record_decl_def(DeclId(0), local_a);
+        ctx.record_decl_def(DeclId(0), prelude_id);
+        assert_eq!(
+            ctx.decl_all_defs.get(0).map(Vec::as_slice),
+            Some(&[local_a, local_b, prelude_id][..])
+        );
+
+        // Dense active nesting counter handles nested enters, balanced leaves, and out-of-base IDs.
+        ctx.enter_active_decl(local_b);
+        ctx.enter_active_decl(local_b);
+        ctx.enter_active_decl(prelude_id);
+        ctx.mark_def_read(local_b);
+        assert!(!ctx.read_defs.get(2).copied().unwrap_or(false));
+        ctx.leave_active_decl(local_b);
+        ctx.mark_def_read(local_b);
+        assert!(!ctx.read_defs.get(2).copied().unwrap_or(false));
+        ctx.leave_active_decl(local_b);
+        ctx.leave_active_decl(local_b);
+        ctx.leave_active_decl(prelude_id);
+        ctx.mark_def_read(local_b);
+        assert_eq!(ctx.read_defs.get(2).copied(), Some(true));
     }
 }

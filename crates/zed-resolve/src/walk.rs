@@ -38,6 +38,7 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) pat_res: DenseMap<u32, Resolution>,
     pub(crate) decl_defs: DenseMap<u32, DefId>,
     pub(crate) decl_all_defs: DenseMap<u32, Vec<DefId>>,
+    pub(crate) recorded_decl_defs: Vec<Option<DeclId>>,
     pub(crate) call_arg_pun_res: BTreeMap<(u32, u32), Resolution>,
     pub(crate) record_field_pun_res: BTreeMap<(u32, u32), Resolution>,
     pub(crate) struct_import_res: BTreeMap<(u32, u32), Resolution>,
@@ -48,7 +49,7 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) pending_active: zed_hash::FastHashMap<u32, Vec<(u32, DefId)>>,
     pub(crate) must_read_defs: Vec<DefId>,
     pub(crate) scope_must_read_marks: Vec<usize>,
-    pub(crate) active_decl_defs: Vec<DefId>,
+    pub(crate) active_decl_counts: Vec<u32>,
     pub(crate) errors: Vec<ResolveError>,
 }
 
@@ -104,9 +105,16 @@ impl WalkCtx<'_> {
     pub(crate) fn record_decl_def(&mut self, decl_id: DeclId, def_id: DefId) {
         let _ = self.decl_defs.insert(decl_id.0, def_id);
         let list = self.decl_all_defs.get_or_insert_with(decl_id.0, Vec::new);
-        if !list.contains(&def_id) {
-            list.push(def_id);
+        if let Some(rel) = def_id.index().checked_sub(self.base_def_idx) {
+            if rel >= self.recorded_decl_defs.len() {
+                self.recorded_decl_defs.resize(rel + 1, None);
+            }
+            if self.recorded_decl_defs[rel] == Some(decl_id) {
+                return;
+            }
+            self.recorded_decl_defs[rel] = Some(decl_id);
         }
+        list.push(def_id);
     }
 
     /// Resolves top-level declarations iteratively without native recursion.
@@ -163,12 +171,8 @@ impl WalkCtx<'_> {
                         let _ = self.expr_res.insert(call_id.0, res);
                     }
                 }
-                Work::EnterDeclBody(def_id) => self.active_decl_defs.push(def_id),
-                Work::LeaveDeclBody(def_id) => {
-                    if let Some(pos) = self.active_decl_defs.iter().rposition(|&d| d == def_id) {
-                        let _ = self.active_decl_defs.remove(pos);
-                    }
-                }
+                Work::EnterDeclBody(def_id) => self.enter_active_decl(def_id),
+                Work::LeaveDeclBody(def_id) => self.leave_active_decl(def_id),
                 Work::EnterScope { kind, span } => self.enter_tracked_scope(kind, span),
                 Work::ExitScope => self.exit_tracked_scope(),
             }
@@ -404,7 +408,7 @@ impl WalkCtx<'_> {
         };
         if let Some(def_id) = owner_def {
             work.push(Work::LeaveDeclBody(def_id));
-            self.active_decl_defs.push(def_id);
+            self.enter_active_decl(def_id);
         }
         work.push(Work::ExitScope);
         for (f_idx, field) in fields.iter().enumerate().rev() {
@@ -440,8 +444,8 @@ impl WalkCtx<'_> {
                 }
             }
         }
-        if owner_def.is_some() {
-            let _ = self.active_decl_defs.pop();
+        if let Some(def_id) = owner_def {
+            self.leave_active_decl(def_id);
         }
         for tp in type_params.iter().rev() {
             work.push(Work::BindTypeParam(*tp));

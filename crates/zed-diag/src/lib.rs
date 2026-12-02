@@ -16,6 +16,7 @@ mod render_text;
 mod repair;
 mod sanitize;
 mod target_blocker;
+mod unicode_width;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ pub use render_sections::RenderStyle;
 pub use render_text::{render, render_ansi, render_ansi_batch, render_plain, render_plain_batch};
 pub use repair::{DiagError, Repair, RepairOption, RepairSafety, TextEdit};
 pub use target_blocker::{E_TARGET_BLOCKED, TargetBlocker, TargetBlockerStage};
+pub use unicode_width::UNICODE_WIDTH_VERSION;
 
 /// Backwards-compatible alias for [`DiagDoc`].
 pub type Diagnostic = DiagDoc;

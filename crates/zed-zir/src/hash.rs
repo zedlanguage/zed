@@ -7,6 +7,7 @@
 //! binder `SymId`s, arena ID numbering, or the order of independent pure defs.
 
 pub(crate) mod captures;
+mod scc;
 
 use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
@@ -151,6 +152,7 @@ fn compute_all_func_digests_with_hasher<'a>(
     let call_graph = build_call_graph(module)?;
     let sccs = tarjan_scc(&call_graph);
     let mut ranks: DenseMap<FuncId, u32> = DenseMap::new();
+    let mut tied_scratch = scc::TiedSccScratch::default();
 
     for comp in &sccs.components {
         let is_recursive = comp.len() > 1
@@ -164,7 +166,15 @@ fn compute_all_func_digests_with_hasher<'a>(
             let d = hasher.hash_region_tree(body, &digests, None, Some(fid))?;
             digests.insert(fid, d);
         } else {
-            hash_recursive_scc(module, comp, &mut hasher, &mut digests, &mut ranks)?;
+            hash_recursive_scc(
+                module,
+                interner,
+                comp,
+                &mut hasher,
+                &mut digests,
+                &mut ranks,
+                &mut tied_scratch,
+            )?;
         }
     }
     Ok((digests, hasher))
@@ -172,14 +182,17 @@ fn compute_all_func_digests_with_hasher<'a>(
 
 fn hash_recursive_scc(
     module: &ZirModule,
+    interner: &Interner,
     comp: &[DsNodeId],
     hasher: &mut RegionHasher<'_>,
     digests: &mut DenseMap<FuncId, Digest>,
     ranks: &mut DenseMap<FuncId, u32>,
+    tied_scratch: &mut scc::TiedSccScratch,
 ) -> Result<(), ZirError> {
     // 1-WL color refinement: self-calls use a dedicated self tag while peer SCC
-    // calls use canonical rank classes. Tied digests share the same rank (never
-    // broken by raw `FuncId`) so symmetric SCCs stay strictly α-invariant.
+    // calls use canonical rank classes. When refinement leaves tied peers,
+    // rooted canonical peer labeling breaks ties α-invariantly without ever
+    // inspecting raw `FuncId`s or independent pure node order.
     for &u in comp {
         ranks.insert(FuncId(u.0), 0);
     }
@@ -209,6 +222,18 @@ fn hash_recursive_scc(
         }
 
         if new_distinct <= prev_distinct {
+            if new_distinct < comp.len() {
+                scc::canonicalize_tied_scc(
+                    module,
+                    interner,
+                    comp,
+                    ranks,
+                    hasher,
+                    digests,
+                    tied_scratch,
+                    &mut round,
+                )?;
+            }
             finalize_scc_digests(&round, hasher, digests)?;
             for &u in comp {
                 ranks.remove(FuncId(u.0));
@@ -250,7 +275,7 @@ fn finalize_scc_digests(
     Ok(())
 }
 
-fn func_body(module: &ZirModule, fid: FuncId) -> Result<RegionId, ZirError> {
+pub(crate) fn func_body(module: &ZirModule, fid: FuncId) -> Result<RegionId, ZirError> {
     module
         .funcs
         .get(fid)
