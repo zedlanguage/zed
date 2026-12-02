@@ -1085,12 +1085,15 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "zed-benchkit",
+ "zed-codegen",
+ "zed-ds",
  "zed-hash",
  "zed-intern",
  "zed-kernel",
  "zed-num",
  "zed-rt",
  "zed-span",
+ "zed-verify",
  "zed-zir",
 ]
 

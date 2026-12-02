@@ -16,6 +16,8 @@ pub mod fold_plan_exec;
 /// Extraction of fold plans from `Theta` reduction loops in ZIR modules.
 pub mod fold_plan_zir;
 mod fold_plan_zir_map;
+/// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
+pub mod laws;
 
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
@@ -30,6 +32,10 @@ pub use fold_plan_exec::{
 pub use fold_plan_zir::{
     ExtractedFold, carrier_of, const_matches_identity, emit_identity_const, extract_fold_plans,
     loop_policy, module_fold_digest, monoid_op_of, prim_op_of,
+};
+pub use laws::{
+    LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
+    apply_law, optimize_laws,
 };
 
 use thiserror::Error;
@@ -71,6 +77,9 @@ pub enum OptError {
     /// Input ZIR graph failed structural validation.
     #[error("cannot optimize invalid ZIR: {0}")]
     InvalidZir(#[from] zed_zir::ZirError),
+    /// Emitted rewrite certificate failed structural validation.
+    #[error("invalid rewrite certificate: {0}")]
+    InvalidCert(#[from] zed_verify::CertError),
 }
 
 /// Folds pure 64-bit integer constant arithmetic nodes (when no overflow occurs)

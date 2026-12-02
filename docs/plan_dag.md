@@ -5,21 +5,23 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 8d (R3-03a2 28 algebraic rewrite laws + Weld fusion; off-DAG R0–R3-02h Round-2 back-patch Tracks R2-C1/R2-C2)
+Current wave: Wave 8d (R3-03a2/weld-fuse builder loop & map-filter-fold fusion; off-DAG R0–R3-02h Round-2 3/4 seats sealed, awaiting final back-fill)
 
 ## Status
 
-### Wave 8d Active — `3/10` Rings, `35/63` Macro Goals, `164/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 8d Active — `3/10` Rings, `35/63` Macro Goals, `165/287` Tasks Done Across All `63/63` Sub-DAGs
 
-- **Wave 8a–8c sealed and pushed (`f8564edf3`..`57c3a477d` + `R3-02b2` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
+- **Wave 8a–8d sealed and pushed (`f8564edf3`..`246b03ab4` + `R3-03a2/laws-28` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
   - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
   - **`R3-04` (`share-ana` `cd087ec1e`, `heartbeat` `3f3a3ce1b`, `par-fold` `1f455a10b`) Done:** static `O(V + E)` thread-escape share analysis with `O(L log L)` nested-lambda binary lifting, lock-free Chase–Lev + heartbeat promotion scheduler, and bit-identical canonical-tree parallel reductions (`par_fold*`) in `crates/zed-rt`.
-  - **`R3-02b2` (`seq-order`, `scan-comb`, `join-3reg`, `join-codegen`) 100% Done:** persistent `WB(3, 2)` `PamSeq`, `O(1)` shared-subtree structural `pmap_struct_diff`, stable-key `Seq` order lattice, `chunkBy`, sort pruning, `O(log n)` range slices, prefix scan lowering / recurrence tupling / combiner synthesis, 3-region binary/n-way PAM joins & leapfrog triejoin, range-algebra join domains, native Cranelift JIT/AOT lowering (`< 1 MB` stripped ELF, `live_objects() == 0`), 4-way differential parity, `97.21% R / 99.82% F / 98.23% L` across all 68 prod files, and `14/14` PMU scaling suites (`O(1)` `1.00x–1.20x`, `O(log n)` `1.00x–1.34x`, linear `7.59x–8.63x`).
+  - **`R3-02b2` (`seq-order`, `scan-comb`, `join-3reg`, `join-codegen`, `eb14d3cbf`) 100% Done:** persistent `WB(3, 2)` `PamSeq`, `O(1)` shared-subtree structural `pmap_struct_diff`, stable-key `Seq` order lattice, prefix scan lowering / combiner synthesis, 3-region binary/n-way PAM joins & range-algebra domains, native Cranelift JIT/AOT lowering (`97.21% R / 99.82% F / 98.23% L`, `14/14` PMU scaling suites).
+  - **`R3-03a2/laws-28` Done:** complete 28-law deterministic, iterative, `O(V + E)`-per-pass RVSDG algebraic rewrite engine over `ZirModule` emitting `validate_verify_cert`-clean contiguous BLAKE3 `VerifyCert`s and Farkas `LinearWitness`es (`96.37% R / 100.00% F (551/551) / 98.07% L` across all 26 prod files, PMU `7.96x` instr / `7.98x` bytes, real Cranelift JIT before-vs-after parity with `live_objects() == 0`).
+  - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), and per-function CLIF/`vcode` inspection (`zedc inspect`).
 - **Active code-creation frontier (on-DAG):**
-  - **`R3-03a2` (`laws-28` -> `weld-fuse` Ready/Launching):** 28 algebraic rewrite laws over RVSDG emitting self-contained `zed-verify` certificates, followed by Weld builder loop & map-filter-fold fusion — unlocks `R3-03b2` to complete Ring `R3` and advance into Ring `R4`.
+  - **`R3-03a2` (`weld-fuse` Active `[w-kernel]`):** Weld builder loop and map-filter-fold fusion pass emitting `FusionCert`s in `crates/zed-opt/src/fuse.rs` — final sub-task of `R3-03a2`, unlocking `R3-03b2` to finish Ring `R3` and advance into Ring `R4`.
 - **Active background cross-review (off-DAG, never blocking forward code creation):**
-  - **`R0–R3-02h` Round-2 active:** 100% of verified findings from all 3 completed Round-2 review seats sealed across Tracks R2-A (`ca65de3c8`), R2-B (`57c3a477d`), R2-C2 (`a9f4ea797`), and R2-C1 (`R2-C01`/`C02`/`C05`/`C06`); awaiting final external Round-2 back-fill before Round-3 convergence.
+  - **`R0–R3-02h` Round-2 active:** 100% of verified findings from all 3 completed Round-2 review seats sealed across Tracks R2-A (`ca65de3c8`), R2-B (`57c3a477d`), R2-C2 (`a9f4ea797`), and R2-C1 (`4fb4cd9ca`); awaiting final external Round-2 back-fill before Round-3 convergence.
 
 ## How to read it
 
@@ -91,7 +93,7 @@ Current wave: Wave 8d (R3-03a2 28 algebraic rewrite laws + Weld fusion; off-DAG 
 | 18 | R3-02b2 | Done: R3 ordered sequences, prefix scans, and 3-region relational joins | L | yes | R3-02h | `crates/zed-check`, `crates/zed-rt`, `crates/zed-codegen`, `crates/zed-driver` |
 | 18 | R3-03a1 | Done: R3 canonical balanced-tree reductions and compensated float fold planner/runtime in zed-opt | M | yes | R3-02h | `crates/zed-opt` |
 | 18 | R3-03b1 | Done: zed-verify self-contained certificate schema, 3-opcode Farkas/Gomory-Chvatal verifier (zero zed-domains/zed-opt dep), and Lean 4 --trust=0 scaffold | M | yes | R3-02h | `crates/zed-verify`, `verify/lean/` |
-| 19 | R3-03a2 | R3 28 algebraic rewrite laws over RVSDG with certificates and Weld builder loop/map-filter-fold fusion | L | yes | R3-02b2, R3-03a1 | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
+| 19 | R3-03a2 | Active: R3 28 algebraic rewrite laws over RVSDG with certificates and Weld builder loop/map-filter-fold fusion | L | yes | R3-02b2, R3-03a1 | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 19 | R3-04 | Done: zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03a1 | `crates/zed-rt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 20 | R3-03b2 | zed-verify independent 28-law replay, Weld fusion equivalence checker, and adversarial certificate mutation audit | L | yes | R3-03a2, R3-03b1 | `crates/zed-verify` |
 | 21 | R4-01a | R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-03b2, R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
@@ -284,8 +286,8 @@ Current wave: Wave 8d (R3-03a2 28 algebraic rewrite laws + Weld fusion; off-DAG 
 | R3-02b2 | join-3reg | Done: Three-region binary and n-way relational joins, diff, and range-algebra join domains | seq-order | `crates/zed-check/src/join.rs`, `crates/zed-rt/src/join.rs` |
 | R3-02b2 | join-codegen | Done: Native Cranelift lowering for PAM trees, scans, joins, and corpus parity checks | scan-comb, join-3reg | `crates/zed-codegen/src/coll_ops.rs`, `crates/zed-driver/tests/r3_joins.rs` |
 | R3-03a1 | fold-rt | Done: Canonical balanced-tree and compensated float fold planner/runtime in zed-opt | none | `crates/zed-opt/src/fold_plan.rs` |
-| R3-03a2 | laws-28 | 28 algebraic rewrite laws over RVSDG with certificates | none | `crates/zed-opt/src/laws.rs` |
-| R3-03a2 | weld-fuse | Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
+| R3-03a2 | laws-28 | Done: 28 algebraic rewrite laws over RVSDG with certificates | none | `crates/zed-opt/src/laws.rs` |
+| R3-03a2 | weld-fuse | Active [w-kernel]: Builder-based loop and map-filter-fold fusion pass | laws-28 | `crates/zed-opt/src/fuse.rs` |
 | R3-03b1 | cert-schema | Done: Self-contained ZIR rewrite, fusion, and algebra certificate IR decoupled from zed-opt | none | `crates/zed-verify/src/cert.rs` |
 | R3-03b1 | farkas-cert | Done: Three-opcode Farkas and Gomory-Chvatal linear contradiction verifier in zed-verify (zero zed-domains dep) plus Lean 4 --trust=0 audit scaffold | cert-schema | `crates/zed-verify/src/farkas.rs`, `verify/lean/ZedVerify.lean` |
 | R3-03b2 | law-replay | Independent structural replay verifier for all 28 algebraic rewrite laws | none | `crates/zed-verify/src/law_replay.rs` |

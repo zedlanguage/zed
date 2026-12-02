@@ -9,14 +9,17 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+zed-ds.workspace = true
 zed-hash.workspace = true
+zed-intern.workspace = true
 zed-num.workspace = true
 zed-span.workspace = true
+zed-verify.workspace = true
 zed-zir.workspace = true
 
 [dev-dependencies]
 zed-benchkit.workspace = true
-zed-intern.workspace = true
+zed-codegen.workspace = true
 zed-kernel.workspace = true
 zed-rt = { path = "../zed-rt" }
 
