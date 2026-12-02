@@ -14,8 +14,7 @@ use crate::calls::{
 use crate::diag::E_UNBOUND;
 use crate::env::TypeEnv;
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
-use crate::ty_lower::lower_type;
-use crate::ufcs_buckets::check_infix_precedence;
+use crate::{rec::peel_mu_head, ty_lower::lower_type, ufcs_buckets::check_infix_precedence};
 
 pub(crate) fn enter_infix_call(
     env: &mut TypeEnv,
@@ -182,7 +181,7 @@ fn enter_lambda(
 ) {
     let mark = env.begin_tx();
     let (exp_params, exp_ret) = match mode {
-        CheckMode::Check(exp) => match env.arena.get(exp).cloned() {
+        CheckMode::Check(exp) => match env.arena.get(peel_mu_head(&env.arena, exp)).cloned() {
             Some(TypeNode::Fn { params: ep, ret }) => (Some(ep.to_vec()), Some(ret)),
             _ => (None, None),
         },

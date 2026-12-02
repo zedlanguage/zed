@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 9b (Ring R4 active: R4-01a/gen-check & R4-02a/rec-scc; off-DAG R0–R3-02h Round-2 100% sealed, launching Round-3 convergence; Ring-R3 off-DAG multi-reviewer cross-review Round-1 active with back-patch Tracks R3-R1-A, R3-R1-B & R3-R1-C running)
+Current wave: Wave 9c (Ring R4 active: R4-01a/gen-check, R4-02a/fold-map-rec & R4-02a/descent-table; off-DAG R0–R3-02h Round-3 convergence active; Ring-R3 off-DAG Round-1 Tracks R3-R1-A..D running)
 
 ## Status
 
-### Wave 9b Active — `4/10` Rings (`R0`–`R3` 100% Complete), `37/63` Macro Goals, `171/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 9c Active — `4/10` Rings (`R0`–`R3` 100% Complete), `37/63` Macro Goals, `172/287` Tasks Done Across All `63/63` Sub-DAGs
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -20,9 +20,9 @@ Current wave: Wave 9b (Ring R4 active: R4-01a/gen-check & R4-02a/rec-scc; off-DA
   - **`R3-03b2` (`law-replay` `7c191813b`, `fuse-check` `71e621eab`, `mutation-audit` `dba44a1a3`) 100% Done:** independent tiny-TCB 28-law replay, Weld fusion equivalence + Perceus RC audit, unified snapshot-free `verify_combined_cert`, and `320` adversarial certificate mutations with `0` false accepts.
   - **`R4-01a/gen-ast` + `R4-02a/mu-types` (`f483117a2`) Done:** full generation/loop AST (`loop [t]`, `initial [with carryForward]`, `frames[-k]`, `while`/`until`/`break`, `*.`, `with bound(n)`) in `zed-syntax` and contractive regular recursive `TypeNode::Mu`/`MuVar` + coinductive semantic subtyping/emptiness in `zed-types`.
   - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
-- **Active code-creation frontier (on-DAG, Ring `R4` Wave 9b):**
+- **Active code-creation frontier (on-DAG, Ring `R4` Wave 9c):**
   - **`R4-01a` (`gen-check` Active `[w-kernel]`):** acyclic generation, `initial`/`carryForward`, boundary coverage, `while`/`until`/`break;` `U_k` checkpoints, `::frames`/`with bound(n)`, and Presburger `::len` typing in `crates/zed-check/src/gen.rs`.
-  - **`R4-02a` (`rec-scc` Active `[audit-solvers]`):** recursive `type`/`struct` `Mu` lowering, field-wise SCC splitting, mutual-recursion SCC + Bourdoncle WTO widening fixpoints, and `fix` vs `gen` classification in `crates/zed-check/src/{rec.rs, fix_check.rs}`.
+  - **`R4-02a` (`rec-scc` Done; `fold-map-rec` Active `[audit-solvers]` + `descent-table` Active `[rust-standards]`):** recursive union `.fold`/`.map` elaboration with constant-stack Euler-tour contraction (`rec_fold.rs`/`zed-zir/src/rec.rs`) and closed-catalog structural & ranking-measure termination inference with closed-form call bounds (`descent.rs`/`call_bound.rs`).
 - **Active background cross-review (off-DAG, never blocking forward code creation):**
   - **`R0–R3-02h` Round-2 100% sealed (30/30 verified findings across all 4 seats):** Tracks R2-A (`ca65de3c8`), R2-B (`57c3a477d`), R2-C2 (`a9f4ea797`), R2-C1 (`4fb4cd9ca`), R2-A1 (`b9cd12ec4`), R2-A2 (`b1b9aeefb`), and R2-A3 sealed; launching Round-3 convergence across all independent review seats.
   - **`R3` Round-1 active (snapshot `dba44a1a3`):** multi-reviewer cross-review running concurrently with Ring `R4`; verified blocking back-patch Tracks R3-R1-A (`zed-opt`/`zed-verify`/`ZedVerify.lean`), R3-R1-B (`zed-rt`/`zed-zir/share`/`zed-benchkit`/`xtask`), and R3-R1-C (`zed-codegen`/`zed-driver`/`zed-kernel`/`design/05-03`) actively running.
@@ -304,9 +304,9 @@ Current wave: Wave 9b (Ring R4 active: R4-01a/gen-check & R4-02a/rec-scc; off-DA
 | R4-01a | gen-check | Active [w-kernel]: Acyclic generation index and U_k break-checkpoint typing | gen-ast | `crates/zed-check/src/gen.rs` |
 | R4-01a | gen-zir | RVSDG theta-loop region lowering with checkpoint slots | gen-check | `crates/zed-zir/src/theta.rs` |
 | R4-02a | mu-types | Done: Contractive regular recursive mu-types, unfolding, and coinductive semantic subtyping | none | `crates/zed-types/src/mu.rs`, `crates/zed-types/src/empty_mu.rs` |
-| R4-02a | rec-scc | Active [audit-solvers]: Mutual-recursion SCC typing, field-wise SCC splitting, and WTO widening fixpoints | mu-types | `crates/zed-check/src/rec.rs`, `crates/zed-check/src/fix_check.rs` |
-| R4-02a | fold-map-rec | Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
-| R4-02a | descent-table | Closed-catalog structural and ranking-measure table inference with closed-form call bounds | rec-scc | `crates/zed-check/src/descent.rs`, `crates/zed-check/src/call_bound.rs` |
+| R4-02a | rec-scc | Done: Mutual-recursion SCC typing, field-wise SCC splitting, and WTO widening fixpoints | mu-types | `crates/zed-check/src/rec.rs`, `crates/zed-check/src/fix_check.rs` |
+| R4-02a | fold-map-rec | Active [audit-solvers]: Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
+| R4-02a | descent-table | Active [rust-standards]: Closed-catalog structural and ranking-measure table inference with closed-form call bounds | rec-scc | `crates/zed-check/src/descent.rs`, `crates/zed-check/src/call_bound.rs` |
 | R4-02a | term-verify | Independent termination obligation checking in zed-verify and CompileDag Effects publication | fold-map-rec, descent-table | `crates/zed-verify/src/termination.rs`, `crates/zed-stage/src/rec_effects.rs` |
 | R4-01b | frame-ring | Guarded k-frame ring buffers and uniform frames[-k] outOfBounds window indexing | none | `crates/zed-rt/src/frame_ring.rs`, `crates/zed-zir/src/frames.rs` |
 | R4-01b | patch-splice | Persistent augmented-tree patch and splice bulk updates with failure-as-data preservation | none | `crates/zed-rt/src/patch.rs`, `crates/zed-zir/src/patch.rs` |

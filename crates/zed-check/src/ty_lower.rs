@@ -3,7 +3,7 @@
 //! `int[0..=255]`, `f64[0.0..=1.0]`).
 
 use zed_diag::DiagDoc;
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_span::Span;
@@ -53,6 +53,7 @@ struct LowerCtx<'a> {
     ast: &'a AstArena,
     resolved: &'a ResolvedUnit,
     interner: &'a Interner,
+    subst: Option<&'a FastHashMap<DefId, TypeId>>,
     active_aliases: FastHashSet<DefId>,
     work: Vec<LowerStep>,
     out: Vec<TypeId>,
@@ -67,11 +68,36 @@ pub fn lower_type(
     interner: &Interner,
     root: AstTypeId,
 ) -> TypeId {
+    lower_type_opt(env, ast, resolved, interner, root, None)
+}
+
+/// Iteratively lowers an AST type expression while substituting definitions in
+/// `subst` (`MuVar(i)` placeholders or formal type parameters).
+pub(crate) fn lower_type_with_subst(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: AstTypeId,
+    subst: &FastHashMap<DefId, TypeId>,
+) -> TypeId {
+    lower_type_opt(env, ast, resolved, interner, root, Some(subst))
+}
+
+fn lower_type_opt(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: AstTypeId,
+    subst: Option<&FastHashMap<DefId, TypeId>>,
+) -> TypeId {
     let mut ctx = LowerCtx {
         env,
         ast,
         resolved,
         interner,
+        subst,
         active_aliases: FastHashSet::default(),
         work: vec![LowerStep::Enter(root)],
         out: Vec::new(),
@@ -100,6 +126,7 @@ pub(crate) fn lower_struct_by_def(
         ast,
         resolved,
         interner,
+        subst: None,
         active_aliases: FastHashSet::default(),
         work: Vec::with_capacity(plan.raw_fields.len() + 1),
         out: Vec::new(),
@@ -162,9 +189,8 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
                 high,
                 span,
             };
-            let refined =
-                lower_range_refinement(ctx.env, ctx.ast, ctx.resolved, ctx.interner, spec);
-            ctx.out.push(refined);
+            let r = lower_range_refinement(ctx.env, ctx.ast, ctx.resolved, ctx.interner, spec);
+            ctx.out.push(r);
         }
         other => step_lower_combinator(ctx, other),
     }
@@ -195,27 +221,19 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let ty = ctx.env.arena.range(elem);
             ctx.out.push(ty);
         }
-        LowerStep::FinishTuple(n) => {
+        LowerStep::FinishTuple(n) | LowerStep::FinishAnd(n) | LowerStep::FinishOr(n) => {
             let start = ctx.out.len().saturating_sub(n);
             let items: Vec<TypeId> = ctx.out.drain(start..).collect();
-            let ty = ctx.env.arena.tuple(items);
+            let ty = match step {
+                LowerStep::FinishTuple(_) => ctx.env.arena.tuple(items),
+                LowerStep::FinishAnd(_) => ctx.env.arena.inter(items),
+                _ => ctx.env.arena.union(items),
+            };
             ctx.out.push(ty);
         }
         LowerStep::FinishNot => {
             let inner = ctx.out.pop().unwrap_or(ctx.env.arena.never);
             let ty = ctx.env.arena.neg(inner);
-            ctx.out.push(ty);
-        }
-        LowerStep::FinishAnd(n) => {
-            let start = ctx.out.len().saturating_sub(n);
-            let items: Vec<TypeId> = ctx.out.drain(start..).collect();
-            let ty = ctx.env.arena.inter(items);
-            ctx.out.push(ty);
-        }
-        LowerStep::FinishOr(n) => {
-            let start = ctx.out.len().saturating_sub(n);
-            let items: Vec<TypeId> = ctx.out.drain(start..).collect();
-            let ty = ctx.env.arena.union(items);
             ctx.out.push(ty);
         }
         LowerStep::FinishDiff => {
@@ -259,24 +277,26 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
             match (head, args.as_slice()) {
                 (Some("Set"), [a0]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work.push(LowerStep::FinishSet(span));
-                    ctx.work.push(LowerStep::Enter(a0.ty));
+                    ctx.work
+                        .extend([LowerStep::FinishSet(span), LowerStep::Enter(a0.ty)]);
                 }
                 (Some("Map"), [k, v]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work.push(LowerStep::FinishMap(span));
-                    ctx.work.push(LowerStep::Enter(v.ty));
-                    ctx.work.push(LowerStep::Enter(k.ty));
+                    ctx.work.extend([
+                        LowerStep::FinishMap(span),
+                        LowerStep::Enter(v.ty),
+                        LowerStep::Enter(k.ty),
+                    ]);
                 }
                 (Some("Range"), [a0]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work.push(LowerStep::FinishRangeType);
-                    ctx.work.push(LowerStep::Enter(a0.ty));
+                    ctx.work
+                        .extend([LowerStep::FinishRangeType, LowerStep::Enter(a0.ty)]);
                 }
                 (Some("Vec"), [a0]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work.push(LowerStep::FinishArray);
-                    ctx.work.push(LowerStep::Enter(a0.ty));
+                    ctx.work
+                        .extend([LowerStep::FinishArray, LowerStep::Enter(a0.ty)]);
                 }
                 _ => lower_named_type(ctx, tid, path, span),
             }
@@ -341,37 +361,32 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, ty: &AstType, span: Span) {
             });
             ctx.work.push(LowerStep::Enter(*base));
         }
-        AstType::Array(inner) => {
-            ctx.work.push(LowerStep::FinishArray);
-            ctx.work.push(LowerStep::Enter(*inner));
-        }
-        AstType::Not(inner) => {
-            ctx.work.push(LowerStep::FinishNot);
-            ctx.work.push(LowerStep::Enter(*inner));
-        }
+        AstType::Array(inner) => ctx
+            .work
+            .extend([LowerStep::FinishArray, LowerStep::Enter(*inner)]),
+        AstType::Not(inner) => ctx
+            .work
+            .extend([LowerStep::FinishNot, LowerStep::Enter(*inner)]),
         AstType::Tuple(items) => {
             ctx.work.push(LowerStep::FinishTuple(items.len()));
-            for &item in items.iter().rev() {
-                ctx.work.push(LowerStep::Enter(item));
-            }
+            ctx.work
+                .extend(items.iter().rev().copied().map(LowerStep::Enter));
         }
         AstType::And(items) => {
             ctx.work.push(LowerStep::FinishAnd(items.len()));
-            for &item in items.iter().rev() {
-                ctx.work.push(LowerStep::Enter(item));
-            }
+            ctx.work
+                .extend(items.iter().rev().copied().map(LowerStep::Enter));
         }
         AstType::Or(items) => {
             ctx.work.push(LowerStep::FinishOr(items.len()));
-            for &item in items.iter().rev() {
-                ctx.work.push(LowerStep::Enter(item));
-            }
+            ctx.work
+                .extend(items.iter().rev().copied().map(LowerStep::Enter));
         }
-        AstType::Diff { base, without } => {
-            ctx.work.push(LowerStep::FinishDiff);
-            ctx.work.push(LowerStep::Enter(*without));
-            ctx.work.push(LowerStep::Enter(*base));
-        }
+        AstType::Diff { base, without } => ctx.work.extend([
+            LowerStep::FinishDiff,
+            LowerStep::Enter(*without),
+            LowerStep::Enter(*base),
+        ]),
         AstType::Arrow {
             params,
             partial,
@@ -403,6 +418,20 @@ fn is_user_type_def(resolved: &ResolvedUnit, tid: AstTypeId) -> bool {
 
 fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span: Span) {
     if let Some(Resolution::Single(def_id)) = ctx.resolved.type_resolution(tid) {
+        if let Some(subst) = ctx.subst
+            && let Some(&mapped) = subst.get(def_id)
+        {
+            ctx.out.push(mapped);
+            return;
+        }
+        if ctx
+            .resolved
+            .def(*def_id)
+            .is_some_and(|d| matches!(d.kind, DefKind::TypeParam))
+        {
+            ctx.out.push(ctx.env.arena.any);
+            return;
+        }
         if let Some(&cached) = ctx.env.lowered_aliases.get(def_id) {
             ctx.out.push(cached);
             return;
@@ -421,25 +450,14 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
             ctx.work.push(LowerStep::Enter(alias_ast));
             return;
         }
-        if ctx.env.struct_ast_decls.contains_key(def_id) {
-            if !ctx.active_aliases.insert(*def_id) {
-                ctx.env.push_diag(DiagDoc::error(
-                    E_UNKNOWN_TYPE,
-                    span,
-                    "cyclic struct type definition",
-                ));
-                ctx.out.push(ctx.env.arena.never);
-                return;
-            }
-            if let Some(plan) = collect_raw_struct_fields(ctx.env, ctx.ast, ctx.interner, *def_id) {
-                let field_asts: Vec<AstTypeId> = plan.raw_fields.iter().map(|f| f.ast_ty).collect();
-                ctx.work.push(LowerStep::FinishStruct(plan));
-                for f_tid in field_asts.into_iter().rev() {
-                    ctx.work.push(LowerStep::Enter(f_tid));
-                }
-                return;
-            }
-            ctx.active_aliases.remove(def_id);
+        if ctx.active_aliases.contains(def_id) && ctx.env.struct_ast_decls.contains_key(def_id) {
+            ctx.env.push_diag(DiagDoc::error(
+                E_UNKNOWN_TYPE,
+                span,
+                "cyclic struct type definition",
+            ));
+            ctx.out.push(ctx.env.arena.never);
+            return;
         }
     }
     if path.len() == 1

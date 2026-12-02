@@ -146,11 +146,11 @@ pub(crate) fn resolve_indirect_call(
 }
 
 fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId)> {
-    match arena.get(ty) {
+    match arena.get(crate::rec::peel_mu_head(arena, ty)) {
         Some(TypeNode::Fn { params, ret }) => vec![(params.to_vec(), *ret)],
         Some(TypeNode::Inter(items)) => items
             .iter()
-            .filter_map(|&id| match arena.get(id) {
+            .filter_map(|&id| match arena.get(crate::rec::peel_mu_head(arena, id)) {
                 Some(TypeNode::Fn { params, ret }) => Some((params.to_vec(), *ret)),
                 _ => None,
             })

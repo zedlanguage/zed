@@ -17,7 +17,7 @@ use crate::diag::{E_DUPLICATE_FIELD, E_UNKNOWN_TYPE};
 use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
-use crate::ty_lower::{lower_builtin_type_name, lower_struct_by_def, lower_type};
+use crate::ty_lower::{lower_builtin_type_name, lower_struct_by_def};
 
 /// Metadata for a single lowered field inside a [`StructInfo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,19 +108,12 @@ pub fn register_struct_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut dec
     }
 }
 
-/// Lowers every registered top-level `struct` declaration in source order so
-/// method headers, function signatures, and constructors see canonical record types.
+/// Lowers every registered top-level `struct` and `type` declaration in
+/// dependency-first Tarjan SCC order (including recursive `Mu` groups and
+/// field-wise struct splitting) so method headers, function signatures, and
+/// constructors see canonical semantic types.
 pub fn lower_all_structs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
-    for &(mut decl_id) in top_decls {
-        while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
-            decl_id = *decl;
-        }
-        if matches!(inputs.ast.decl(decl_id), Some(Decl::Struct { .. }))
-            && let Some(def_id) = inputs.resolved.decl_def(decl_id)
-        {
-            let _ = lower_struct_by_def(env, inputs.ast, inputs.resolved, inputs.interner, def_id);
-        }
-    }
+    crate::rec::lower_all_type_sccs(env, inputs, top_decls);
 }
 
 /// Resolves a `Type.method(...)` receiver name against lowered `struct`s,
@@ -141,15 +134,10 @@ pub fn resolve_named_receiver_ty(
     {
         return ty;
     }
-    if let Some(&alias_def) = env.type_alias_by_name.get(&receiver) {
-        if let Some(&cached) = env.lowered_aliases.get(&alias_def) {
-            return cached;
-        }
-        if let Some(&alias_ast) = env.type_aliases.get(&alias_def) {
-            let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, alias_ast);
-            env.lowered_aliases.insert(alias_def, lowered);
-            return lowered;
-        }
+    if let Some(&alias_def) = env.type_alias_by_name.get(&receiver)
+        && let Some(&cached) = env.lowered_aliases.get(&alias_def)
+    {
+        return cached;
     }
     inputs
         .interner
@@ -296,6 +284,28 @@ pub(crate) fn finish_struct_lowering(
     plan: StructLowerPlan,
     field_tys: Vec<TypeId>,
 ) -> TypeId {
+    finish_struct_with_ty(env, interner, plan, field_tys, None)
+}
+
+/// Finalizes a lowered recursive `struct` whose canonical type is already a
+/// closed contractive `TypeNode::Mu` produced by `TypeArena::mu_group`.
+pub(crate) fn finish_recursive_struct_lowering(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    plan: StructLowerPlan,
+    field_tys: Vec<TypeId>,
+    mu_record_ty: TypeId,
+) -> TypeId {
+    finish_struct_with_ty(env, interner, plan, field_tys, Some(mu_record_ty))
+}
+
+fn finish_struct_with_ty(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    plan: StructLowerPlan,
+    field_tys: Vec<TypeId>,
+    override_record_ty: Option<TypeId>,
+) -> TypeId {
     let sname = interner.resolve(plan.name).unwrap_or("?");
     let mut fields: Vec<StructFieldInfo> = Vec::with_capacity(plan.raw_fields.len());
     let mut seen: FastHashMap<SymId, (usize, bool)> = FastHashMap::default();
@@ -328,13 +338,15 @@ pub(crate) fn finish_struct_lowering(
         });
     }
 
-    let pairs: Vec<(SymId, TypeId)> = fields.iter().map(|f| (f.name, f.ty)).collect();
     let field_index: FastHashMap<SymId, usize> = fields
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name, i))
         .collect();
-    let record_ty = env.arena.record(pairs);
+    let record_ty = override_record_ty.unwrap_or_else(|| {
+        let pairs: Vec<(SymId, TypeId)> = fields.iter().map(|f| (f.name, f.ty)).collect();
+        env.arena.record(pairs)
+    });
     env.struct_defs.insert(
         plan.def_id,
         StructInfo {

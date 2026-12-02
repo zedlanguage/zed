@@ -1,18 +1,33 @@
-//! Callee-first Tarjan SCC top-level declaration ordering (with `O(V + E)` hub
-//! nodes for overload sets) and overload-cache invalidation for
-//! [`crate::infer_decl`].
+//! Callee-first Tarjan SCC top-level declaration decomposition (with `O(V + E)`
+//! hub nodes for overload sets), intra-SCC edge extraction for Bourdoncle WTO,
+//! and overload-cache invalidation for [`crate::infer_decl`] and [`crate::rec`].
 
-use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
+use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, OverloadSetId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, StructField};
+use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId};
 
 use crate::env::TypeEnv;
+use crate::rec::{push_decl_exprs, push_expr_children_with_owner};
+
+/// One strongly connected component of top-level declarations in callee-first order.
+#[derive(Clone, Debug)]
+pub(crate) struct DeclScc {
+    /// Sorted indices into `top_decls` belonging to this SCC.
+    pub(crate) decl_indices: Vec<usize>,
+    /// True iff this SCC is cyclic (`decl_indices.len() > 1` or self-recursive).
+    pub(crate) is_recursive: bool,
+    /// Intra-SCC `(local_caller, local_callee)` edges among `0..decl_indices.len()`.
+    pub(crate) local_edges: Vec<(usize, usize)>,
+}
 
 /// Evicts any cached overload-set intersection types that contain `def_id`
 /// after an unannotated callable's inferred return type updates.
 pub(crate) fn invalidate_overload_cache(env: &mut TypeEnv, resolved: &ResolvedUnit, def_id: DefId) {
+    if env.overload_set_tys.is_empty() {
+        return;
+    }
     env.overload_set_tys.retain(|&sid, _| {
         !resolved
             .overload_set(OverloadSetId(sid))
@@ -20,22 +35,29 @@ pub(crate) fn invalidate_overload_cache(env: &mut TypeEnv, resolved: &ResolvedUn
     });
 }
 
-/// Orders `top_decls` callee-first via `zed_ds::tarjan_scc` using hub nodes for
-/// overload sets so checking unannotated forward references is strictly `O(V + E)`
-/// and never observes stale `any` return types on acyclic dependencies.
-pub(crate) fn order_top_decls(
+/// Decomposes `top_decls` into callee-first Tarjan SCCs (`O(V + E)` using hub
+/// nodes for overload and UFCS sets) preserving SCC boundaries and intra-SCC
+/// call edges for Bourdoncle WTO widening fixpoints.
+pub(crate) fn order_top_decls_sccs(
     ast: &AstArena,
     top_decls: &[DeclId],
     resolved: &ResolvedUnit,
-) -> Vec<DeclId> {
+) -> Vec<DeclScc> {
     let n = top_decls.len();
-    if n < 2 {
-        return top_decls.to_vec();
+    if n == 0 {
+        return Vec::new();
     }
-    let (def_to_idx, by_name) = index_unannotated_decls(ast, top_decls, resolved);
+    let (def_to_idx, by_name) = index_value_decls(ast, top_decls, resolved);
     if def_to_idx.is_empty() {
-        return top_decls.to_vec();
+        return (0..n)
+            .map(|i| DeclScc {
+                decl_indices: vec![i],
+                is_recursive: false,
+                local_edges: Vec::new(),
+            })
+            .collect();
     }
+
     let mut collector = DepCollector {
         ast,
         resolved,
@@ -45,35 +67,104 @@ pub(crate) fn order_top_decls(
         name_hubs: FastHashMap::default(),
         next_node: n,
         edges: Vec::new(),
+        self_edges: vec![false; n],
     };
     let mut roots = Vec::new();
     for (idx, &raw_id) in top_decls.iter().enumerate() {
         roots.clear();
-        collect_decl_root_exprs(ast, raw_id, &mut roots);
+        push_decl_exprs(ast, raw_id, None, &mut roots);
         collector.collect_for_decl(idx, &roots);
     }
+
     let mut gb = DiGraphBuilder::with_nodes(collector.next_node);
     for (u, v) in collector.edges {
         gb.add_edge(DsNodeId(u as u32), DsNodeId(v as u32));
     }
     let graph = gb.build();
     let sccs = tarjan_scc(&graph);
-    let mut out = Vec::with_capacity(n);
-    for comp in &sccs.components {
+    build_decl_sccs(&graph, &sccs.components, &collector.self_edges, n)
+}
+
+fn build_decl_sccs(
+    graph: &DiGraph,
+    components: &[Vec<DsNodeId>],
+    self_edges: &[bool],
+    n: usize,
+) -> Vec<DeclScc> {
+    let mut out = Vec::with_capacity(components.len());
+    let mut local_map: FastHashMap<usize, usize> = FastHashMap::default();
+
+    for comp in components {
         let mut decl_idxs: Vec<usize> = comp
             .iter()
             .map(|node| node.0 as usize)
             .filter(|&i| i < n)
             .collect();
-        decl_idxs.sort_unstable();
-        for idx in decl_idxs {
-            out.push(top_decls[idx]);
+        if decl_idxs.is_empty() {
+            continue;
         }
+        decl_idxs.sort_unstable();
+        let has_hub_cycle = comp.len() > decl_idxs.len();
+        let is_recursive = decl_idxs.len() > 1
+            || has_hub_cycle
+            || (decl_idxs.len() == 1 && self_edges[decl_idxs[0]]);
+        if !is_recursive {
+            out.push(DeclScc {
+                decl_indices: decl_idxs,
+                is_recursive: false,
+                local_edges: Vec::new(),
+            });
+            continue;
+        }
+
+        local_map.clear();
+        for (local, &global) in decl_idxs.iter().enumerate() {
+            local_map.insert(global, local);
+        }
+        let local_edges = extract_local_edges(graph, &decl_idxs, &local_map, self_edges, n);
+        out.push(DeclScc {
+            decl_indices: decl_idxs,
+            is_recursive: true,
+            local_edges,
+        });
     }
     out
 }
 
-fn index_unannotated_decls(
+fn extract_local_edges(
+    graph: &DiGraph,
+    decl_idxs: &[usize],
+    local_map: &FastHashMap<usize, usize>,
+    self_edges: &[bool],
+    n: usize,
+) -> Vec<(usize, usize)> {
+    let mut local_edges = Vec::new();
+    for (u_local, &u_global) in decl_idxs.iter().enumerate() {
+        if self_edges[u_global] {
+            local_edges.push((u_local, u_local));
+        }
+        for &nbr in graph.successors(DsNodeId(u_global as u32)) {
+            let v_global = nbr.0 as usize;
+            if v_global < n {
+                if let Some(&v_local) = local_map.get(&v_global) {
+                    local_edges.push((u_local, v_local));
+                }
+            } else {
+                // One-hop hub expansion restricted to members of this cyclic SCC.
+                for &hub_dst in graph.successors(nbr) {
+                    if let Some(&v_local) = local_map.get(&(hub_dst.0 as usize)) {
+                        local_edges.push((u_local, v_local));
+                    }
+                }
+            }
+        }
+    }
+    local_edges.sort_unstable();
+    local_edges.dedup();
+    local_edges
+}
+
+fn index_value_decls(
     ast: &AstArena,
     top_decls: &[DeclId],
     resolved: &ResolvedUnit,
@@ -86,20 +177,13 @@ fn index_unannotated_decls(
             decl_id = *decl;
         }
         match ast.decl(decl_id) {
-            Some(
-                Decl::Function {
-                    name, ret_ty: None, ..
-                }
-                | Decl::Method {
-                    name, ret_ty: None, ..
-                },
-            ) => {
+            Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
                 if let Some(def_id) = resolved.decl_def(decl_id) {
                     def_to_idx.insert(def_id, idx);
                     by_name.entry(*name).or_default().push(idx);
                 }
             }
-            Some(Decl::Bind { ty: None, .. }) => {
+            Some(Decl::Bind { .. }) => {
                 if let Some(def_id) = resolved.decl_def(decl_id) {
                     def_to_idx.insert(def_id, idx);
                 }
@@ -108,52 +192,6 @@ fn index_unannotated_decls(
         }
     }
     (def_to_idx, by_name)
-}
-
-fn collect_decl_root_exprs(ast: &AstArena, mut id: DeclId, out: &mut Vec<ExprId>) {
-    while let Some(Decl::Annotated { annots, decl }) = ast.decl(id) {
-        for a in annots {
-            out.extend(a.args.iter().filter_map(|arg| arg.value));
-        }
-        id = *decl;
-    }
-    match ast.decl(id) {
-        Some(
-            Decl::Function {
-                params,
-                body,
-                tests,
-                ..
-            }
-            | Decl::Method {
-                params,
-                body,
-                tests,
-                ..
-            },
-        ) => {
-            out.extend(params.iter().filter_map(|p| p.default));
-            out.push(*body);
-            for tc in tests {
-                out.push(tc.input);
-                out.push(tc.expected);
-            }
-        }
-        Some(Decl::Bind { value, .. } | Decl::Push { value, .. }) => out.push(*value),
-        Some(Decl::Expr(e)) => out.push(*e),
-        Some(Decl::Struct { fields, .. }) => {
-            for f in fields {
-                if let StructField::Typed {
-                    default: Some(e), ..
-                } = f
-                {
-                    out.push(*e);
-                }
-            }
-        }
-        Some(Decl::UnitAnnot(a)) => out.extend(a.args.iter().filter_map(|arg| arg.value)),
-        _ => {}
-    }
 }
 
 struct DepCollector<'a> {
@@ -165,18 +203,21 @@ struct DepCollector<'a> {
     name_hubs: FastHashMap<SymId, usize>,
     next_node: usize,
     edges: Vec<(usize, usize)>,
+    self_edges: Vec<bool>,
 }
 
 impl DepCollector<'_> {
-    fn collect_for_decl(&mut self, src_idx: usize, roots: &[ExprId]) {
-        let mut stack: Vec<ExprId> = roots.to_vec();
-        while let Some(eid) = stack.pop() {
+    fn collect_for_decl(&mut self, src_idx: usize, roots: &[(ExprId, Option<DefId>)]) {
+        let mut stack: Vec<(ExprId, Option<DefId>)> = roots.to_vec();
+        while let Some((eid, owner)) = stack.pop() {
             match self.resolved.expr_resolution(eid) {
                 Some(Resolution::Single(def_id)) => {
-                    if let Some(&dst) = self.def_to_idx.get(def_id)
-                        && dst != src_idx
-                    {
-                        self.edges.push((src_idx, dst));
+                    if let Some(&dst) = self.def_to_idx.get(def_id) {
+                        if dst == src_idx {
+                            self.self_edges[src_idx] = true;
+                        } else {
+                            self.edges.push((src_idx, dst));
+                        }
                     }
                 }
                 Some(Resolution::Overload(set_id)) => self.link_overload_set(src_idx, *set_id),
@@ -185,7 +226,7 @@ impl DepCollector<'_> {
                 }
                 _ => {}
             }
-            push_expr_children(self.ast, eid, &mut stack);
+            push_expr_children_with_owner(self.ast, eid, owner, &mut stack);
         }
     }
 
@@ -229,124 +270,5 @@ impl DepCollector<'_> {
             self.edges.push((hub, dst));
         }
         self.edges.push((src_idx, hub));
-    }
-}
-
-fn push_expr_children(ast: &AstArena, eid: ExprId, stack: &mut Vec<ExprId>) {
-    let Some(expr) = ast.expr(eid) else {
-        return;
-    };
-    match expr {
-        Expr::Unary { operand, .. }
-        | Expr::Is { expr: operand, .. }
-        | Expr::Field {
-            receiver: operand, ..
-        }
-        | Expr::SafeField {
-            receiver: operand, ..
-        }
-        | Expr::ReadFacet {
-            receiver: operand, ..
-        } => stack.push(*operand),
-        Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
-            stack.push(*lhs);
-            stack.push(*rhs);
-        }
-        Expr::Index { receiver, index } => {
-            stack.push(*receiver);
-            stack.push(*index);
-        }
-        Expr::Range { start, end, .. } => {
-            stack.push(*start);
-            if let Some(e) = end {
-                stack.push(*e);
-            }
-        }
-        Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter().copied()),
-        Expr::StringInterp { parts, .. } => {
-            for p in parts {
-                if let zed_syntax::ast::StringPart::Hole(h) = *p {
-                    stack.push(h);
-                }
-            }
-        }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Set(xs)) => stack.extend(xs.iter().copied()),
-        Expr::Display(zed_syntax::ast::DisplayExpr::Map(es)) => {
-            for &(k, v) in es {
-                stack.push(k);
-                stack.push(v);
-            }
-        }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
-        Expr::Record(fs) => stack.extend(fs.iter().filter_map(|f| f.value)),
-        Expr::With { base, updates } => {
-            stack.push(*base);
-            stack.extend(updates.iter().map(|u| u.value));
-        }
-        Expr::Call { callee, args } => {
-            stack.push(*callee);
-            stack.extend(args.iter().filter_map(|a| a.value));
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            stack.push(*receiver);
-            stack.extend(args.iter().filter_map(|a| a.value));
-        }
-        other => push_compound_children(ast, other, stack),
-    }
-}
-
-fn push_compound_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<ExprId>) {
-    match expr {
-        Expr::Lambda { params, body } => {
-            stack.extend(params.iter().filter_map(|p| p.default));
-            stack.push(*body);
-        }
-        Expr::Block { stmts, tail } => {
-            for &sid in stmts {
-                match ast.stmt(sid) {
-                    Some(
-                        Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. },
-                    ) => stack.push(*value),
-                    Some(Stmt::Return(vals)) => stack.extend(vals.iter().copied()),
-                    Some(Stmt::Decl(did)) => collect_decl_root_exprs(ast, *did, stack),
-                    _ => {}
-                }
-            }
-            if let Some(t) = tail {
-                stack.push(*t);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            stack.push(*cond);
-            stack.push(*then_branch);
-            if let Some(eb) = else_branch {
-                stack.push(*eb);
-            }
-        }
-        Expr::Else { expr, arms } => {
-            stack.push(*expr);
-            stack.extend(arms.iter().map(|a| a.body));
-        }
-        Expr::Match { scrutinee, arms } => {
-            stack.push(*scrutinee);
-            for a in arms {
-                if let Some(g) = a.guard {
-                    stack.push(g);
-                }
-                stack.push(a.body);
-            }
-        }
-        Expr::For { gens, guard, body } => {
-            stack.extend(gens.iter().map(|g| g.iter));
-            if let Some(g) = guard {
-                stack.push(*g);
-            }
-            stack.push(*body);
-        }
-        _ => {}
     }
 }

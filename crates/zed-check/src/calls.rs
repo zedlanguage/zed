@@ -373,7 +373,8 @@ pub fn expected_call_param_types(
         _ => {}
     }
     if let Some(cty) = callee_ty
-        && let Some(TypeNode::Fn { params, .. }) = env.arena.get(cty)
+        && let Some(TypeNode::Fn { params, .. }) =
+            env.arena.get(crate::rec::peel_mu_head(&env.arena, cty))
         && params.len() == arg_count
     {
         return Some(params.to_vec());

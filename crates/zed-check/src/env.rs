@@ -11,7 +11,7 @@ use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
-use crate::atom_bubble::AtomBubblePolicy;
+pub use crate::atom_bubble::AtomBubblePolicy;
 use crate::coll_ops::CollectionOp;
 use crate::match_sound::PatGuardPlan;
 pub use crate::ops_num::type_to_scalar_domain;
@@ -19,7 +19,9 @@ use crate::remap::{RemapPlan, RemapTable};
 use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
-use crate::{join::JoinTable, order::OrderTable, record::StructInfo, scan::ScanTable};
+use crate::{
+    join::JoinTable, order::OrderTable, rec::RecUnitSummary, record::StructInfo, scan::ScanTable,
+};
 
 /// Single parameter signature metadata stored on a callable definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +82,7 @@ pub struct TypedUnit {
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
+    pub(crate) rec_summary: RecUnitSummary,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
@@ -92,8 +95,6 @@ impl TypedUnit {
         self.structs.get(&def)
     }
 
-    /// Returns the resolved built-in [`CollectionOp`] for expression `eid`, if any.
-    #[must_use]
     pub(crate) fn coll_op(&self, eid: ExprId) -> Option<CollectionOp> {
         self.coll_ops.get(&eid).copied()
     }
@@ -104,14 +105,10 @@ impl TypedUnit {
         self.remaps.get(&eid)
     }
 
-    /// Returns the runtime guard/field-ordering plan for match pattern `pid`, if any.
-    #[must_use]
     pub(crate) fn pat_guard_plan(&self, pid: PatId) -> Option<&PatGuardPlan> {
         self.pat_guard_plans.get(&pid)
     }
 
-    /// Returns the runtime atom-bubbling policy for a struct constructor field argument.
-    #[must_use]
     pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
         self.ctor_arg_bubbles
             .get(&(call_id, field))
@@ -169,9 +166,7 @@ pub struct TypeEnv {
     pub fn_sigs: FastHashMap<DefId, FnSig>,
     /// `O(1)` lookup from method/function name to all visible UFCS/overload candidates.
     pub ufcs_by_name: FastHashMap<SymId, Vec<DefId>>,
-    /// Cached intersection types for `OverloadSetId`s (avoids `O(N^2)` rebuild per call).
     pub(crate) overload_set_tys: FastHashMap<u32, TypeId>,
-    /// Cached first-parameter dispatch buckets per overload/UFCS set (`O(1)` call dispatch).
     pub(crate) overload_buckets: FastHashMap<BucketCacheKey, OverloadBuckets>,
     /// AST `struct` declaration handles (`DefId -> DeclId`) for lazy/ordered lowering.
     pub struct_ast_decls: FastHashMap<DefId, DeclId>,
@@ -179,9 +174,7 @@ pub struct TypeEnv {
     pub struct_by_name: FastHashMap<SymId, DefId>,
     /// Lowered structural `struct` metadata (`DefId -> StructInfo`).
     pub struct_defs: FastHashMap<DefId, StructInfo>,
-    /// Per-constructor-call runtime atom-bubbling policy keyed by `(call_expr, field)`.
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
-    /// Per-call runtime atom-bubbling policies in formal parameter slot order.
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<crate::interp::InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
@@ -190,6 +183,7 @@ pub struct TypeEnv {
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
+    pub(crate) rec: RecUnitSummary,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
@@ -270,6 +264,7 @@ impl TypeEnv {
             orders: OrderTable::new(),
             scans: ScanTable::new(),
             joins: JoinTable::new(interner),
+            rec: RecUnitSummary::default(),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -424,8 +419,9 @@ impl TypeEnv {
         if prev.is_none() {
             self.narrowed_stack.push(def);
         }
-        let dom = type_to_scalar_domain(&self.arena, ty);
-        let prev_dom = self.domains.insert(def, dom);
+        let prev_dom = self
+            .domains
+            .insert(def, type_to_scalar_domain(&self.arena, ty));
         self.tx.record(UndoEntry::ScalarDom {
             def,
             prev: prev_dom,
@@ -476,8 +472,8 @@ impl TypeEnv {
     /// Consumes this session and returns the immutable [`TypedUnit`].
     #[must_use]
     pub fn into_typed_unit(self) -> TypedUnit {
-        let mut bag = DiagBag::new();
-        self.diags.into_iter().for_each(|d| bag.push(d));
+        let mut diags = DiagBag::new();
+        self.diags.into_iter().for_each(|d| diags.push(d));
         TypedUnit {
             arena: self.arena,
             expr_types: self.expr_types,
@@ -493,8 +489,9 @@ impl TypeEnv {
             orders: self.orders,
             scans: self.scans,
             joins: self.joins,
+            rec_summary: self.rec,
             resolved_builtin_spans: self.resolved_builtin_spans,
-            diags: bag,
+            diags,
         }
     }
 }

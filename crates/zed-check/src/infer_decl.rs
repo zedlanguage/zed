@@ -16,9 +16,9 @@ use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 use crate::infer_ctrl::bind_targets_to_type;
-mod order;
+pub(crate) mod order;
 
-use self::order::{invalidate_overload_cache, order_top_decls};
+use self::order::invalidate_overload_cache;
 use crate::lit::seed_const_bind_defs;
 use crate::record::{
     check_struct_defaults, lower_all_structs, register_struct_decl, resolve_named_receiver_ty,
@@ -57,10 +57,9 @@ pub fn check_unit(
     }
     index_ufcs_candidates(&mut env);
     crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
-    let ordered_decls = order_top_decls(ast, top_decls, resolved);
-    for decl_id in ordered_decls {
-        check_top_decl(&mut env, &inputs, decl_id);
-    }
+    crate::rec::check_ordered_decl_sccs(&mut env, &inputs, top_decls);
+    crate::rec::collect_negative_rec_call_sites(&mut env, &inputs, top_decls);
+    crate::fix_check::classify_unit_loops(&mut env, &inputs, top_decls);
     check_unit_overload_coherence(&mut env, &inputs);
 
     env.into_typed_unit()
@@ -148,7 +147,13 @@ fn insert_fn_sig(
     spec: FnHeaderSpec,
     param_sigs: Vec<ParamSig>,
 ) {
-    let (ret, ret_span) = lower_opt_ret(env, inputs, spec.ret_ty_ast);
+    let (ret, ret_span) = match spec.ret_ty_ast {
+        Some(tid) => (
+            lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+            inputs.ast.type_span(tid),
+        ),
+        None => (env.arena.any, None),
+    };
     let param_tys: Vec<TypeId> = param_sigs.iter().map(|p| p.ty).collect();
     let fn_ty = env.arena.func(param_tys, ret);
     env.set_def_type(spec.def_id, fn_ty);
@@ -181,7 +186,7 @@ struct CallableDecl<'a> {
     span: Span,
 }
 
-fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
+pub(crate) fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
     let mut annots: Vec<Annot> = Vec::new();
     while let Some(Decl::Annotated { annots: a, decl }) = inputs.ast.decl(decl_id) {
         annots.extend(a.iter().cloned());
@@ -242,12 +247,6 @@ fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: Decl
             let _ = check_expr_iter(env, inputs, *e, CheckMode::Synth, FnContext::default());
         }
         Decl::Struct { .. } => check_struct_defaults(env, inputs, decl_id),
-        Decl::TypeAlias { ty, .. } => {
-            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
-                env.lowered_aliases.insert(def_id, lowered);
-            }
-        }
         Decl::UnitAnnot(annot) => check_contract_annot(env, inputs, annot, FnContext::default()),
         _ => {}
     }
@@ -302,10 +301,10 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     bind_callable_params(env, inputs, &decl, sig.as_ref());
 
     let declared_ret = decl.ret_ty_ast.map(|tid| {
-        let t = sig
-            .as_ref()
-            .map(|s| s.ret_ty)
-            .unwrap_or_else(|| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid));
+        let t = match &sig {
+            Some(s) => s.ret_ty,
+            None => lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+        };
         (t, inputs.ast.type_span(tid).unwrap_or(decl.span))
     });
     let fn_ctx = FnContext {
@@ -483,18 +482,4 @@ fn lower_params(env: &mut TypeEnv, inputs: &CheckInputs<'_>, params: &[Param]) -
             span: p.span,
         })
         .collect()
-}
-
-fn lower_opt_ret(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    ret_ty: Option<zed_syntax::ast::TypeId>,
-) -> (TypeId, Option<Span>) {
-    match ret_ty {
-        Some(tid) => (
-            lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
-            inputs.ast.type_span(tid),
-        ),
-        None => (env.arena.any, None),
-    }
 }

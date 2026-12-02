@@ -23,6 +23,7 @@ pub mod elab;
 pub mod env;
 pub mod failure;
 mod failure_else;
+pub mod fix_check;
 pub mod group;
 mod group_as_into;
 mod group_parse;
@@ -49,6 +50,7 @@ mod narrow_float;
 pub mod ops;
 mod ops_num;
 pub mod order;
+pub mod rec;
 pub mod record;
 mod record_ctor;
 mod record_expr;
@@ -86,6 +88,10 @@ pub use elab::{
     lower_cert_to_zir, lower_type_to_edge_fact,
 };
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
+pub use fix_check::{
+    E_FIX_NON_MONOTONE, FixClassification, FixDomainKind, GenForceReason, IterationOrder,
+    classify_loop_iteration_order,
+};
 pub use group::{
     AsIntoClause, CheckedAsInto, IntoKeyLevel, LevelNameSource, MorphismLevel,
     check_as_into_source, infer_nested_morphism, parse_as_into_clause, peel_morphism_levels,
@@ -100,6 +106,11 @@ pub use order::{
     check_slice_by_key_requirement, classify_key_expr_monotonicity,
     classify_piecewise_monotonicity, classify_witness_monotonicity, discharge_sort_pruning,
     propagate_monotone_order, synthesize_chunk_by_cert,
+};
+pub use rec::{
+    E_REC_BUDGET_EXCEEDED, E_REC_NON_CONTRACTIVE, E_REC_NON_MONOTONE, E_REC_NON_REGULAR, FnSccInfo,
+    NonTotalCallSite, NonTotalReason, RecTypeSccInfo, RecUnitSummary, StructFieldSplitInfo,
+    lower_all_type_sccs,
 };
 pub use record::{
     StructFieldInfo, StructInfo, check_struct_defaults, lower_all_structs, register_struct_decl,
