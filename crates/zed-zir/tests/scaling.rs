@@ -14,7 +14,7 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     AliasClass, ApplyTarget, ConstVal, CostHint, DomainSummary, EdgeFact, IntInterval,
-    ModuleBuilder, ParamSpec, PrimOp, Purity, RegionKind, ZirError, ZirModule, ZirType,
+    ModuleBuilder, ParamSpec, PrimOp, Purity, RegionKind, ZirError, ZirModule, ZirRemapOp, ZirType,
     alpha_hash_module, decode_binary, decode_text, encode_binary, encode_text, plan_module_rc,
     validate_module, verify_rc_balance,
 };
@@ -149,7 +149,7 @@ fn build_recursive_scc_ring(n: usize) -> (ZirModule, Interner) {
     )
 }
 
-fn build_many_independent_tied_sccs(m: usize) -> (ZirModule, Interner) {
+fn build_many_independent_tied_sccs(m: usize, with_remaps: bool) -> (ZirModule, Interner) {
     unwrap_built(
         (|| -> Result<_, ZirError> {
             let mut interner = Interner::new();
@@ -180,6 +180,24 @@ fn build_many_independent_tied_sccs(m: usize) -> (ZirModule, Interner) {
                     let (_, c2) = b.emit_apply(rids[i], prev, &[ps[i]], one_int, sp)?;
                     let (_, diff) =
                         b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
+                    if with_remaps && i == 0 {
+                        let map_f = EdgeFact::typed(ZirType::Map(
+                            Box::new(ZirType::Int),
+                            Box::new(ZirType::Int),
+                        ));
+                        let (_, mv) =
+                            b.emit_prim(rids[i], PrimOp::MapMake, &[], map_f.clone(), sp)?;
+                        let _ = b.emit_unary_remap(
+                            rids[i],
+                            ZirRemapOp::Image,
+                            mv,
+                            None,
+                            false,
+                            None,
+                            map_f,
+                            sp,
+                        )?;
+                    }
                     b.set_region_results(rids[i], &[diff])?;
                 }
             }
@@ -404,6 +422,120 @@ fn build_dead_call_star(n: usize) -> (ZirModule, Interner) {
                 b.set_region_results(rids[leaf], &[ps[leaf]])?;
             }
             b.set_region_results(rids[0], &[ps[0]])?;
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum DeadStarMode {
+    CompoundAdd,
+    GammaBranchConst,
+    IdenticalConsumer,
+}
+
+fn build_dead_star_variant(n: usize, mode: DeadStarMode) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let k = n + 1;
+            let (mut interner, sp) = (Interner::new(), Span::synthetic());
+            let (int_f, bool_f) = (
+                EdgeFact::typed(ZirType::Int),
+                EdgeFact::typed(ZirType::Bool),
+            );
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let (mut fids, mut rids, mut ps) = (
+                Vec::with_capacity(k),
+                Vec::with_capacity(k),
+                Vec::with_capacity(k),
+            );
+            let is_gam = matches!(mode, DeadStarMode::GammaBranchConst);
+            let mut cond0 = zed_zir::ValueId(0);
+            for i in 0..k {
+                let name = interner.intern(&format!("dsv_{i}"));
+                let specs = if i == 0 && is_gam {
+                    vec![
+                        ParamSpec::new(int_f.clone()),
+                        ParamSpec::new(bool_f.clone()),
+                    ]
+                } else {
+                    vec![ParamSpec::new(int_f.clone())]
+                };
+                let (rid, p) = b.create_region(RegionKind::Function, &specs)?;
+                fids.push(b.add_function(name, rid, i == 0, sp)?);
+                rids.push(rid);
+                ps.push(p[0]);
+                if i == 0 && p.len() > 1 {
+                    cond0 = p[1];
+                }
+            }
+            b.set_entry(fids[0]);
+            let (call_reg, x_ref) = if is_gam {
+                let pspec = [ParamSpec::new(int_f.clone())];
+                let (br0, bp0) = b.create_region(RegionKind::GammaBranch, &pspec)?;
+                let (br1, bp1) = b.create_region(RegionKind::GammaBranch, &pspec)?;
+                b.set_region_results(br0, &[bp0[0]])?;
+                b.set_region_results(br1, &[bp1[0]])?;
+                let (_, go) = b.emit_gamma(rids[0], cond0, &[ps[0]], &[br0, br1], one_int, sp)?;
+                b.set_region_results(rids[0], &[go[0]])?;
+                (br0, bp0[0])
+            } else {
+                b.set_region_results(rids[0], &[ps[0]])?;
+                (rids[0], ps[0])
+            };
+            let (_, c1) = b.emit_const(call_reg, ConstVal::Int(Int::from(1)), int_f.clone(), sp)?;
+            for leaf in 1..k {
+                let target = ApplyTarget::Direct(fids[leaf]);
+                match mode {
+                    DeadStarMode::CompoundAdd => {
+                        let (_, ki) = b.emit_const(
+                            call_reg,
+                            ConstVal::Int(Int::from(leaf as i64)),
+                            int_f.clone(),
+                            sp,
+                        )?;
+                        let (_, arg) =
+                            b.emit_prim(call_reg, PrimOp::Add, &[x_ref, ki], int_f.clone(), sp)?;
+                        let _ = b.emit_apply(call_reg, target, &[arg], one_int, sp)?;
+                    }
+                    DeadStarMode::GammaBranchConst => {
+                        let (_, ki) = b.emit_const(
+                            call_reg,
+                            ConstVal::Int(Int::from(leaf as i64)),
+                            int_f.clone(),
+                            sp,
+                        )?;
+                        let _ = b.emit_apply(call_reg, target, &[ki], one_int, sp)?;
+                    }
+                    DeadStarMode::IdenticalConsumer => {
+                        let (_, call) = b.emit_apply(call_reg, target, &[x_ref], one_int, sp)?;
+                        let _ =
+                            b.emit_prim(call_reg, PrimOp::Add, &[call[0], c1], int_f.clone(), sp)?;
+                    }
+                }
+                if is_gam {
+                    let (_, cf) =
+                        b.emit_const(rids[leaf], ConstVal::Bool(false), bool_f.clone(), sp)?;
+                    let _ = b.emit_apply(
+                        rids[leaf],
+                        ApplyTarget::Direct(fids[0]),
+                        &[ps[leaf], cf],
+                        one_int,
+                        sp,
+                    )?;
+                } else {
+                    let _ = b.emit_apply(
+                        rids[leaf],
+                        ApplyTarget::Direct(fids[0]),
+                        &[ps[leaf]],
+                        one_int,
+                        sp,
+                    )?;
+                }
+                b.set_region_results(rids[leaf], &[ps[leaf]])?;
+            }
             Ok((b.finish(), interner))
         })(),
         || (ZirModule::new(), Interner::new()),
@@ -637,7 +769,26 @@ fn run_rc_plan_verified(module: &ZirModule, min_reuses: usize) -> (usize, usize,
     (0, 0, 0)
 }
 
-/// Runs all ten 1x-vs-8x scaling checks sequentially inside one test so
+fn check_alpha_scaling(
+    name: &str,
+    small_n: usize,
+    build: impl FnMut(usize) -> (ZirModule, Interner),
+) -> TestRes {
+    assert_preferred(&check_scaling_allocating(
+        name,
+        small_n,
+        3,
+        build,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    Ok(())
+}
+
+/// Runs all 1x-vs-8x scaling checks sequentially inside one test so
 /// process-global `CountingAllocator` byte counts stay deterministic.
 #[test]
 fn zir_scaling_suite() -> TestRes {
@@ -652,90 +803,52 @@ fn zir_scaling_suite() -> TestRes {
             black_box(m.nodes.len())
         },
     )?);
-    assert_preferred(&check_scaling_allocating(
+    check_alpha_scaling(
         "zir_alpha_hash_deep_shared_dag",
         500,
-        3,
         build_deep_diamond_dag,
-        |(m, i)| black_box(alpha_hash_module(m, i).ok()),
-    )?);
-    assert_preferred(&check_scaling_allocating(
+    )?;
+    check_alpha_scaling(
         "zir_alpha_hash_recursive_scc",
         100,
-        3,
         build_recursive_scc_ring,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
-    assert_preferred(&check_scaling_allocating(
-        "zir_alpha_hash_many_tied_sccs",
-        64,
-        3,
-        build_many_independent_tied_sccs,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
-    assert_preferred(&check_scaling_allocating(
+    )?;
+    check_alpha_scaling("zir_alpha_hash_many_tied_sccs", 64, |m| {
+        build_many_independent_tied_sccs(m, false)
+    })?;
+    check_alpha_scaling("zir_alpha_hash_many_tied_sccs_with_remaps", 64, |m| {
+        build_many_independent_tied_sccs(m, true)
+    })?;
+    check_alpha_scaling(
         "zir_alpha_hash_single_tied_cycle",
         125,
-        3,
         build_single_tied_cycle,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
-    assert_preferred(&check_scaling_allocating(
+    )?;
+    check_alpha_scaling(
         "zir_alpha_hash_single_tied_ring_2reg",
         24,
-        3,
         build_single_tied_ring_2reg,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
-    assert_preferred(&check_scaling_allocating(
+    )?;
+    check_alpha_scaling(
         "zir_alpha_hash_ring_with_one_changed_edge",
         24,
-        3,
         build_ring_with_one_changed_edge,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
-    assert_preferred(&check_scaling_allocating(
+    )?;
+    check_alpha_scaling(
         "zir_alpha_hash_distinct_ring_plus_pair",
         64,
-        3,
         build_distinct_ring_plus_pair,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
-    assert_preferred(&check_scaling_allocating(
-        "zir_alpha_hash_dead_call_star",
-        16,
-        3,
-        build_dead_call_star,
-        |(m, i)| {
-            let d = alpha_hash_module(m, i);
-            assert!(d.is_ok());
-            black_box(d.ok())
-        },
-    )?);
+    )?;
+    check_alpha_scaling("zir_alpha_hash_dead_call_star", 16, build_dead_call_star)?;
+    check_alpha_scaling("zir_alpha_hash_dead_compound_add", 16, |n| {
+        build_dead_star_variant(n, DeadStarMode::CompoundAdd)
+    })?;
+    check_alpha_scaling("zir_alpha_hash_dead_gamma_branch_const", 16, |n| {
+        build_dead_star_variant(n, DeadStarMode::GammaBranchConst)
+    })?;
+    check_alpha_scaling("zir_alpha_hash_dead_identical_consumer_star", 16, |n| {
+        build_dead_star_variant(n, DeadStarMode::IdenticalConsumer)
+    })?;
     assert_preferred(&check_scaling_allocating(
         "zir_text_encode_decode",
         400,

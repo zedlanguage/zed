@@ -5,19 +5,25 @@
 //! ordered live peer call occurrences and canonically fingerprinted dead-call
 //! edges (`out_edges` / `in_edges`), then dispatches to:
 //! 1. `O(k * b)` single-cycle canonicalization ([`crate::hash::scc_fast`]), or
-//! 2. `O((k + E) log k)` Hopcroft/Paige-Tarjan equitable partition refinement
-//!    with exact structural twin collapse and `RegionHasher`-verified McKay
-//!    individualization-refinement orbit pruning ([`crate::hash::scc_canon`]).
+//! 2. Exact McKay/nauty individualization-refinement canonicalization
+//!    ([`crate::hash::scc_canon`]), where each Hopcroft/Paige-Tarjan equitable
+//!    refinement pass runs in `O((k + E) log k)` and exact structural twin
+//!    collapse + `RegionHasher`-verified automorphism pruning avoid exploring
+//!    equivalent symmetry branches (with exact backtracking search remaining
+//!    exponential only in worst-case asymmetric high-regularity graphs).
+
+mod dead;
 
 use zed_ds::{DenseMap, Id, NodeId as DsNodeId};
-use zed_hash::{Digest, FastHashMap, FastHashSet};
+use zed_hash::{Digest, FastHashMap};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
+use crate::hash::scc::dead::{DeadCtx, DeadEdgeMap, DeadScratch, collect_dead_peers};
 use crate::hash::scc_canon::canonicalize_nauty_scc;
-use crate::hash::scc_fast::{record_region_dead_applies, try_canonicalize_simple_cycle};
+use crate::hash::scc_fast::try_canonicalize_simple_cycle;
 use crate::hash::{func_body, is_order_sensitive};
-use crate::hash_region::RegionHasher;
+use crate::hash_region::{LiveTag, RegionHasher};
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::keypath_hash::{for_each_keypath_dep, for_each_outputs_keypath_dep};
 use crate::validate::for_each_child_region;
@@ -59,21 +65,22 @@ impl PeerGraph {
 
 /// Lazily initialized, module-reusable scratch buffers for tied-SCC tie-breaking.
 ///
-/// Reusing `local_ranks`, `visited_nodes`, and traversal stacks across all tied
-/// SCCs avoids per-SCC `O(|V| + |F|)` reallocations so modules with `M`
-/// independent small tied SCCs hash in strictly `O(V + E)` time and memory.
+/// Reusing `local_ranks`, `visited_nodes`, `live_slot`, and traversal stacks
+/// across all tied SCCs avoids per-SCC `O(|V| + |F|)` reallocations so modules
+/// with `M` independent small tied SCCs hash in strictly `O(V + E)` time and
+/// memory.
 #[derive(Default)]
 pub(crate) struct TiedSccScratch {
     pub(crate) local_ranks: DenseMap<FuncId, u32>,
     comp_index: DenseMap<FuncId, usize>,
-    visited_nodes: Vec<u64>,
+    pub(crate) visited_nodes: Vec<u64>,
+    pub(crate) live_slot: Vec<u32>,
     visited_regions: Vec<u64>,
-    pub(crate) used_values: Vec<u64>,
     next_stamp: u64,
     stack: Vec<WalkTarget>,
     region_stack: Vec<RegionId>,
-    pub(crate) root_depths: DenseMap<RegionId, u32>,
     dep_scratch: Vec<ValueId>,
+    pub(crate) dead: DeadScratch,
 }
 
 struct LivePeerCollector<'a> {
@@ -83,6 +90,7 @@ struct LivePeerCollector<'a> {
     scratch: &'a mut TiedSccScratch,
     self_idx: usize,
     stamp: u64,
+    next_live_slot: u32,
     out_live: Vec<usize>,
 }
 
@@ -151,6 +159,10 @@ impl LivePeerCollector<'_> {
             return;
         }
         *slot = self.stamp;
+        if let Some(ls) = self.scratch.live_slot.get_mut(nid.index()) {
+            *ls = self.next_live_slot;
+        }
+        self.next_live_slot = self.next_live_slot.saturating_add(1);
         let kind = node.kind;
 
         if let NodeKind::Apply {
@@ -241,13 +253,13 @@ pub(crate) fn canonicalize_tied_scc(
     if scratch.visited_nodes.len() < module.nodes.len() {
         scratch.visited_nodes.resize(module.nodes.len(), 0);
     }
+    if scratch.live_slot.len() < module.nodes.len() {
+        scratch.live_slot.resize(module.nodes.len(), 0);
+    }
     if scratch.visited_regions.len() < module.regions.len() {
         scratch.visited_regions.resize(module.regions.len(), 0);
     }
-    if scratch.used_values.len() < module.values.len() {
-        scratch.used_values.resize(module.values.len(), 0);
-    }
-    let graph = build_peer_graph(module, interner, comp, base_ranks, hasher, scratch)?;
+    let graph = build_peer_graph(module, interner, comp, base_ranks, hasher, digests, scratch)?;
     if try_canonicalize_simple_cycle(&graph, hasher, digests, scratch, round)? {
         return Ok(());
     }
@@ -259,7 +271,8 @@ fn build_peer_graph(
     interner: &Interner,
     comp: &[DsNodeId],
     base_ranks: &DenseMap<FuncId, u32>,
-    hasher: &RegionHasher<'_>,
+    hasher: &mut RegionHasher<'_>,
+    digests: &DenseMap<FuncId, Digest>,
     scratch: &mut TiedSccScratch,
 ) -> Result<PeerGraph, ZirError> {
     let k = comp.len();
@@ -280,10 +293,6 @@ fn build_peer_graph(
     let mut in_edges: Vec<Vec<(usize, EdgeLabel)>> = vec![Vec::new(); k];
     let mut single_next: Vec<Option<usize>> = Vec::with_capacity(k);
     let mut has_complex_dead = false;
-    let mut remap_nodes = FastHashSet::default();
-    for r in &module.remaps {
-        remap_nodes.insert(r.node);
-    }
 
     for (idx, &body) in bodies.iter().enumerate() {
         scratch.next_stamp = scratch.next_stamp.saturating_add(1);
@@ -295,20 +304,14 @@ fn build_peer_graph(
             scratch,
             self_idx: idx,
             stamp,
+            next_live_slot: 0,
             out_live: Vec::new(),
         };
         collector.walk_region(body);
         let live_calls = collector.out_live;
-        let (dead_map, complex) = collect_dead_peers(
-            module,
-            interner,
-            body,
-            idx,
-            stamp,
-            hasher.keypath_index(),
-            &remap_nodes,
-            scratch,
-        );
+        let (dead_map, complex) = collect_member_dead_edges(
+            module, interner, fids[idx], body, idx, stamp, base_ranks, hasher, digests, scratch,
+        )?;
         has_complex_dead |= complex;
         let (edges_u, sole) = build_vertex_edge_list(idx, &live_calls, dead_map, &mut in_edges);
         out_edges.push(edges_u);
@@ -330,6 +333,51 @@ fn build_peer_graph(
         in_edges,
         has_complex_dead,
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dead-edge extraction threads SCC member metadata, hasher, digests, and scratch"
+)]
+fn collect_member_dead_edges(
+    module: &ZirModule,
+    interner: &Interner,
+    self_fid: FuncId,
+    body: RegionId,
+    self_idx: usize,
+    stamp: u64,
+    base_ranks: &DenseMap<FuncId, u32>,
+    hasher: &mut RegionHasher<'_>,
+    digests: &DenseMap<FuncId, Digest>,
+    scratch: &mut TiedSccScratch,
+) -> Result<(DeadEdgeMap, bool), ZirError> {
+    if !has_any_dead_peer(module, body, self_idx, stamp, scratch) {
+        return Ok((FastHashMap::default(), false));
+    }
+    let tag = LiveTag {
+        visited: &scratch.visited_nodes,
+        stamp,
+        slots: &scratch.live_slot,
+    };
+    let hash_res = hasher.hash_region_tree_peer_neutral(body, digests, base_ranks, self_fid, tag);
+    let dead_res = match hash_res {
+        Ok(_) => {
+            let dctx = DeadCtx {
+                module,
+                interner,
+                hasher,
+                comp_index: &scratch.comp_index,
+                visited_nodes: &scratch.visited_nodes,
+                live_slot: &scratch.live_slot,
+                self_idx,
+                stamp,
+            };
+            collect_dead_peers(&dctx, body, &mut scratch.dead)
+        }
+        Err(e) => Err(e),
+    };
+    hasher.clear_visited_regions();
+    dead_res
 }
 
 fn build_vertex_edge_list(
@@ -361,26 +409,15 @@ fn build_vertex_edge_list(
     (edges_u, if multi_peer { None } else { sole_peer })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dead-peer collection shares module, interner, body, stamp, indices, and scratch"
-)]
-fn collect_dead_peers(
+fn has_any_dead_peer(
     module: &ZirModule,
-    interner: &Interner,
     root_body: RegionId,
     self_idx: usize,
     stamp: u64,
-    keypath_index: &DenseMap<ValueId, usize>,
-    remap_nodes: &FastHashSet<NodeId>,
     scratch: &mut TiedSccScratch,
-) -> (FastHashMap<(usize, u64), u32>, bool) {
-    let mut dead: FastHashMap<(usize, u64), u32> = FastHashMap::default();
-    let mut complex = false;
+) -> bool {
     scratch.region_stack.clear();
     scratch.region_stack.push(root_body);
-    scratch.root_depths.insert(root_body, 0);
-
     while let Some(rid) = scratch.region_stack.pop() {
         let (Some(rslot), Some(reg)) = (
             scratch.visited_regions.get_mut(rid.index()),
@@ -392,53 +429,23 @@ fn collect_dead_peers(
             continue;
         }
         *rslot = stamp;
-        let any_dead = push_region_children_and_detect_dead(module, reg, self_idx, stamp, scratch);
-        if !any_dead {
-            continue;
-        }
-        record_region_dead_applies(
-            module,
-            interner,
-            rid,
-            rid == root_body,
-            reg,
-            self_idx,
-            stamp,
-            keypath_index,
-            remap_nodes,
-            scratch,
-            &mut dead,
-            &mut complex,
-        );
-    }
-    scratch.root_depths.remove(root_body);
-    (dead, complex)
-}
-
-fn push_region_children_and_detect_dead(
-    module: &ZirModule,
-    reg: &crate::ir::Region,
-    self_idx: usize,
-    stamp: u64,
-    scratch: &mut TiedSccScratch,
-) -> bool {
-    let mut any_dead = false;
-    for &nid in &reg.nodes {
-        let Some(node) = module.nodes.get(nid) else {
-            continue;
-        };
-        let _ = for_each_child_region(module, node.kind, |child, _| {
-            scratch.region_stack.push(child);
-            Ok(())
-        });
-        if dead_peer_callee(node.kind, nid, self_idx, stamp, scratch).is_some() {
-            any_dead = true;
+        for &nid in &reg.nodes {
+            let Some(node) = module.nodes.get(nid) else {
+                continue;
+            };
+            if dead_peer_callee(node.kind, nid, self_idx, stamp, scratch).is_some() {
+                return true;
+            }
+            let _ = for_each_child_region(module, node.kind, |child, _| {
+                scratch.region_stack.push(child);
+                Ok(())
+            });
         }
     }
-    any_dead
+    false
 }
 
-pub(crate) fn dead_peer_callee(
+fn dead_peer_callee(
     kind: NodeKind,
     nid: NodeId,
     self_idx: usize,

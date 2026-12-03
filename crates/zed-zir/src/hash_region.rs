@@ -28,6 +28,15 @@ struct HashFrame {
     cursor: usize,
 }
 
+/// Optional per-node canonical live-walk tags mixed into node digests during
+/// dead-peer fingerprinting so distinct live values never alias each other.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveTag<'a> {
+    pub(crate) visited: &'a [u64],
+    pub(crate) stamp: u64,
+    pub(crate) slots: &'a [u32],
+}
+
 /// Reusable iterative `O(V + E)` region-tree hasher with `DenseMap` memoization.
 pub(crate) struct RegionHasher<'a> {
     module: &'a ZirModule,
@@ -70,8 +79,20 @@ impl<'a> RegionHasher<'a> {
         self.region_digests.get(rid).copied()
     }
 
+    pub(crate) fn node_digest(&self, nid: NodeId) -> Option<Digest> {
+        self.node_digests.get(nid).copied()
+    }
+
+    pub(crate) fn value_digest(&self, vid: ValueId) -> Option<Digest> {
+        self.value_digests.get(vid).copied()
+    }
+
     pub(crate) fn keypath_index(&self) -> &DenseMap<ValueId, usize> {
         &self.keypath_index
+    }
+
+    pub(crate) fn control_capture_deps(&self) -> &DenseMap<NodeId, Vec<NodeId>> {
+        &self.control_capture_deps
     }
 
     pub(crate) fn into_value_digests(self) -> DenseMap<ValueId, Digest> {
@@ -87,11 +108,34 @@ impl<'a> RegionHasher<'a> {
     ) -> Result<Digest, ZirError> {
         self.visited_regions_scratch.clear();
         let digest =
-            self.hash_region_tree_impl(root, func_digests, scc_ranks, current_func, true)?;
+            self.hash_region_tree_impl(root, func_digests, scc_ranks, current_func, true, None)?;
+        self.clear_visited_regions();
+        Ok(digest)
+    }
+
+    pub(crate) fn hash_region_tree_peer_neutral(
+        &mut self,
+        root: RegionId,
+        func_digests: &DenseMap<FuncId, Digest>,
+        scc_ranks: &DenseMap<FuncId, u32>,
+        current_func: FuncId,
+        live_tag: LiveTag<'_>,
+    ) -> Result<Digest, ZirError> {
+        self.visited_regions_scratch.clear();
+        self.hash_region_tree_impl(
+            root,
+            func_digests,
+            Some(scc_ranks),
+            Some(current_func),
+            true,
+            Some(live_tag),
+        )
+    }
+
+    pub(crate) fn clear_visited_regions(&mut self) {
         for rid in self.visited_regions_scratch.drain(..) {
             self.region_digests.remove(rid);
         }
-        Ok(digest)
     }
 
     pub(crate) fn hash_region_tree(
@@ -101,7 +145,7 @@ impl<'a> RegionHasher<'a> {
         scc_ranks: Option<&DenseMap<FuncId, u32>>,
         current_func: Option<FuncId>,
     ) -> Result<Digest, ZirError> {
-        self.hash_region_tree_impl(root, func_digests, scc_ranks, current_func, false)
+        self.hash_region_tree_impl(root, func_digests, scc_ranks, current_func, false, None)
     }
 
     fn hash_region_tree_impl(
@@ -111,6 +155,7 @@ impl<'a> RegionHasher<'a> {
         scc_ranks: Option<&DenseMap<FuncId, u32>>,
         current_func: Option<FuncId>,
         record_visited: bool,
+        live_tag: Option<LiveTag<'_>>,
     ) -> Result<Digest, ZirError> {
         if let Some(&cached) = self.region_digests.get(root) {
             return Ok(cached);
@@ -126,7 +171,7 @@ impl<'a> RegionHasher<'a> {
                     self.push_region_frame(child, depth + 1, &mut stack)?;
                     continue;
                 }
-                self.hash_node(nid, func_digests, scc_ranks, current_func)?;
+                self.hash_node(nid, func_digests, scc_ranks, current_func, live_tag)?;
                 frame.cursor += 1;
             } else {
                 let rid = frame.rid;
@@ -269,6 +314,7 @@ impl<'a> RegionHasher<'a> {
         func_digests: &DenseMap<FuncId, Digest>,
         scc_ranks: Option<&DenseMap<FuncId, u32>>,
         current_func: Option<FuncId>,
+        live_tag: Option<LiveTag<'_>>,
     ) -> Result<(), ZirError> {
         let module = self.module;
         let node = *module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
@@ -280,6 +326,11 @@ impl<'a> RegionHasher<'a> {
 
         let mut h = Hasher::new(Domain::Zir);
         h.write_tag(TAG_NODE);
+        if let Some(tag) = live_tag {
+            let slot = (tag.visited.get(nid.index()) == Some(&tag.stamp))
+                .then(|| tag.slots.get(nid.index()).copied().unwrap_or(0));
+            h.write_option(slot.as_ref(), |h, &s| h.write_u32(s));
+        }
         let ctx = NodeHashCtx {
             module,
             interner: self.interner,

@@ -12,6 +12,7 @@ use crate::facts::ZirType;
 use crate::ir::{
     ConstVal, IdSpan, NodeId, NodeKind, PortOp, RegionId, ValueId, ValueOrigin, ZirModule,
 };
+use crate::validate::for_each_child_region;
 
 const MSG_BAD_IN: &str = "port call input 0 must have type State(_) or root Unit constant";
 const MSG_BAD_OUT: &str = "port call state output must have type State(port)";
@@ -45,16 +46,11 @@ impl LinearToken {
     }
 }
 
-const fn port_err(
-    region: RegionId,
-    node: NodeId,
-    value: ValueId,
-    reason: &'static str,
-) -> ZirError {
+const fn port_err(r: RegionId, n: NodeId, v: ValueId, reason: &'static str) -> ZirError {
     ZirError::PortStateViolation {
-        region,
-        node,
-        value,
+        region: r,
+        node: n,
+        value: v,
         reason,
     }
 }
@@ -69,15 +65,10 @@ pub(crate) fn check_port_call_types(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<(), ZirError> {
-    let state_in = inputs[0];
-    if !is_valid_port_state_input(module, state_in) {
-        return Err(port_err(rid, nid, state_in, MSG_BAD_IN));
+    if !is_valid_port_state_input(module, inputs[0]) {
+        return Err(port_err(rid, nid, inputs[0], MSG_BAD_IN));
     }
-    let st_out = if matches!(op, PortOp::Read) {
-        outputs[1]
-    } else {
-        outputs[0]
-    };
+    let st_out = outputs[usize::from(matches!(op, PortOp::Read))];
     if !module
         .edge_fact(st_out)
         .is_some_and(|f| f.ty == ZirType::State(port))
@@ -88,12 +79,9 @@ pub(crate) fn check_port_call_types(
 }
 
 fn is_valid_port_state_input(module: &ZirModule, vid: ValueId) -> bool {
-    let Some(fact) = module.edge_fact(vid) else {
-        return false;
-    };
-    match fact.ty {
-        ZirType::State(_) => true,
-        ZirType::Unit => matches!(
+    match module.edge_fact(vid).map(|f| &f.ty) {
+        Some(ZirType::State(_)) => true,
+        Some(ZirType::Unit) => matches!(
             module.values.get(vid).map(|v| v.origin),
             Some(ValueOrigin::NodeOutput { node, .. })
                 if matches!(
@@ -106,17 +94,87 @@ fn is_valid_port_state_input(module: &ZirModule, vid: ValueId) -> bool {
     }
 }
 
-fn is_raw_state(m: &ZirModule, v: ValueId) -> bool {
-    m.edge_fact(v)
-        .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+fn add_child_state_edges(
+    m: &ZirModule,
+    child: RegionId,
+    fwd: &[ValueId],
+    outs: &[ValueId],
+    cfg: (usize, usize, bool),
+    adj: &mut [Vec<ValueId>],
+) {
+    let (p_off, r_off, back) = cfg;
+    let creg = &m.regions.as_slice()[child.index()];
+    for (i, &fv) in fwd.iter().enumerate() {
+        if let Some(&pv) = creg.params.get(p_off + i) {
+            adj[fv.index()].push(pv);
+            if m.edge_fact(fv).is_some_and(|f| f.ty == ZirType::Unknown) {
+                adj[pv.index()].push(fv);
+            }
+        }
+    }
+    for (j, &rv) in creg.results.get(r_off..).unwrap_or(&[]).iter().enumerate() {
+        if let Some(&ov) = outs.get(j) {
+            adj[rv.index()].push(ov);
+        }
+        if back && let Some(&pv) = creg.params.get(j) {
+            adj[rv.index()].push(pv);
+        }
+    }
 }
 
-fn propagate_load_params(module: &ZirModule, state: &mut [bool]) {
-    for dir in [false, true] {
-        for (vid, _) in module.values.iter_enumerated() {
-            let cv = canon_val(module, vid);
-            if (!dir && state[vid.index()]) || (dir && state[cv.index()]) {
-                state[if dir { vid.index() } else { cv.index() }] = true;
+fn propagate_region_states(m: &ZirModule, state: &mut [bool]) {
+    let mut adj = vec![Vec::new(); m.values.len()];
+    for (_, reg) in m.regions.iter_enumerated() {
+        for &nid in &reg.nodes {
+            let ins = m.node_inputs(nid).unwrap_or(&[]);
+            let outs = m.node_outputs(nid).unwrap_or(&[]);
+            match m.nodes.as_slice()[nid.index()].kind {
+                NodeKind::LoadParam { index } => {
+                    if let (Some(&pv), Some(&out)) = (reg.params.get(index as usize), outs.first())
+                    {
+                        adj[pv.index()].push(out);
+                        adj[out.index()].push(pv);
+                    }
+                }
+                NodeKind::Gamma { branches } => {
+                    for &br in m.gamma_branches(branches).unwrap_or(&[]) {
+                        add_child_state_edges(m, br, &ins[1..], outs, (0, 0, false), &mut adj);
+                    }
+                }
+                NodeKind::Theta { body } => {
+                    add_child_state_edges(m, body, ins, outs, (0, 1, true), &mut adj);
+                }
+                NodeKind::ElseHandle {
+                    body,
+                    arms,
+                    default_arm,
+                } => {
+                    add_child_state_edges(m, body, ins, outs, (0, 0, false), &mut adj);
+                    let arms = m.else_arms(arms).unwrap_or(&[]);
+                    for hr in arms.iter().map(|a| a.handler).chain(default_arm) {
+                        add_child_state_edges(m, hr, ins, outs, (1, 0, false), &mut adj);
+                    }
+                }
+                NodeKind::Lambda {
+                    body, param_count, ..
+                } => {
+                    let off = param_count as usize;
+                    add_child_state_edges(m, body, ins, &[], (off, 0, false), &mut adj);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut work: Vec<ValueId> = state
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &s)| s.then_some(ValueId(u32::try_from(i).unwrap_or(u32::MAX))))
+        .collect();
+    while let Some(u) = work.pop() {
+        for &v in &adj[u.index()] {
+            if !state[v.index()] {
+                state[v.index()] = true;
+                work.push(v);
             }
         }
     }
@@ -146,32 +204,30 @@ struct RegionStateSummary {
 }
 
 /// Validates linear single-consumption of port state tokens across every
-/// executable path in `module` via iterative post-order over the region tree.
-pub(crate) fn validate_port_linearity(
-    module: &ZirModule,
-    root_regions: &[RegionId],
-) -> Result<(), ZirError> {
-    let has_port_state = module
+/// executable path in `m` via iterative post-order over the region tree.
+pub(crate) fn validate_port_linearity(m: &ZirModule, roots: &[RegionId]) -> Result<(), ZirError> {
+    let has_port_state = m
         .nodes
-        .iter_enumerated()
-        .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. }))
-        || module
-            .values
-            .iter_enumerated()
-            .any(|(v, _)| is_raw_state(module, v));
+        .as_slice()
+        .iter()
+        .any(|n| matches!(n.kind, NodeKind::PortCall { .. }))
+        || m.edge_facts
+            .iter()
+            .any(|f| matches!(f.ty, ZirType::State(_)));
     if !has_port_state {
         return Ok(());
     }
-    let mut state: Vec<bool> = module
-        .values
-        .iter_enumerated()
-        .map(|(v, _)| is_raw_state(module, v))
+    let mut state: Vec<bool> = m
+        .edge_facts
+        .iter()
+        .map(|f| matches!(f.ty, ZirType::State(_)))
         .collect();
-    propagate_load_params(module, &mut state);
+    let post = compute_region_postorder(m, roots);
+    propagate_region_states(m, &mut state);
     let mut summaries = Vec::new();
-    summaries.resize_with(module.regions.len(), RegionStateSummary::default);
-    for rid in compute_region_postorder(module, root_regions) {
-        summaries[rid.index()] = summarize_region(module, rid, &state, &summaries)?;
+    summaries.resize_with(m.regions.len(), RegionStateSummary::default);
+    for rid in post {
+        summaries[rid.index()] = summarize_region(m, rid, &state, &summaries)?;
     }
     Ok(())
 }
@@ -185,48 +241,17 @@ fn compute_region_postorder(module: &ZirModule, root_regions: &[RegionId]) -> Ve
             continue;
         }
         stack.push((rid, true));
-        for &nid in module.regions.as_slice()[rid.index()].nodes.iter().rev() {
-            match module.nodes.as_slice()[nid.index()].kind {
-                NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
-                    stack.push((body, false));
-                }
-                NodeKind::Gamma { branches } => {
-                    for &br in module.gamma_branches(branches).unwrap_or(&[]).iter().rev() {
-                        stack.push((br, false));
-                    }
-                }
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    if let Some(def) = default_arm {
-                        stack.push((def, false));
-                    }
-                    for arm in module.else_arms(arms).unwrap_or(&[]).iter().rev() {
-                        stack.push((arm.handler, false));
-                    }
-                    stack.push((body, false));
-                }
-                _ => {}
-            }
+        let start = stack.len();
+        for &nid in &module.regions.as_slice()[rid.index()].nodes {
+            let kind = module.nodes.as_slice()[nid.index()].kind;
+            let _ = for_each_child_region(module, kind, |child, _| {
+                stack.push((child, false));
+                Ok(())
+            });
         }
+        stack[start..].reverse();
     }
     post
-}
-
-fn consume_once(
-    consumed: &mut FastHashSet<LinearToken>,
-    rid: RegionId,
-    nid: NodeId,
-    tok: LinearToken,
-    err_val: ValueId,
-    reason: &'static str,
-) -> Result<(), ZirError> {
-    if !consumed.insert(tok) {
-        return Err(port_err(rid, nid, err_val, reason));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -238,6 +263,37 @@ struct LinCtx<'a> {
     nid: NodeId,
 }
 
+impl LinCtx<'_> {
+    const fn err(self, value: ValueId, reason: &'static str) -> ZirError {
+        port_err(self.rid, self.nid, value, reason)
+    }
+
+    fn consume(
+        self,
+        consumed: &mut FastHashSet<LinearToken>,
+        tok: LinearToken,
+        err_val: ValueId,
+        reason: &'static str,
+    ) -> Result<(), ZirError> {
+        if !consumed.insert(tok) {
+            return Err(self.err(err_val, reason));
+        }
+        Ok(())
+    }
+
+    fn consume_all(
+        self,
+        consumed: &mut FastHashSet<LinearToken>,
+        toks: FastHashSet<LinearToken>,
+        reason: &'static str,
+    ) -> Result<(), ZirError> {
+        for tok in toks {
+            self.consume(consumed, tok, tok.error_val(), reason)?;
+        }
+        Ok(())
+    }
+}
+
 fn child_used(
     c: LinCtx<'_>,
     r: RegionId,
@@ -246,17 +302,10 @@ fn child_used(
     off: usize,
 ) -> Result<FastHashSet<LinearToken>, ZirError> {
     let s = &c.sums[r.index()];
-    let mut used: FastHashSet<LinearToken> = s.consumed_outer.iter().copied().collect();
+    let mut used = s.consumed_outer.clone();
     if include_ret {
         for &tok in &s.returned_outer {
-            consume_once(
-                &mut used,
-                c.rid,
-                c.nid,
-                tok,
-                tok.error_val(),
-                MSG_ALIAS_CHILD,
-            )?;
+            c.consume(&mut used, tok, tok.error_val(), MSG_ALIAS_CHILD)?;
         }
     }
     let extra = if include_ret {
@@ -266,8 +315,12 @@ fn child_used(
     };
     for &pidx in s.consumed_param_indices.iter().chain(extra) {
         if let Some(&fv) = pidx.checked_sub(off).and_then(|k| fwd.get(k)) {
-            let tok = LinearToken::Val(canon_val(c.m, fv));
-            consume_once(&mut used, c.rid, c.nid, tok, fv, MSG_ALIAS_CHILD)?;
+            c.consume(
+                &mut used,
+                LinearToken::Val(canon_val(c.m, fv)),
+                fv,
+                MSG_ALIAS_CHILD,
+            )?;
         }
     }
     Ok(used)
@@ -280,56 +333,48 @@ fn summarize_region(
     summaries: &[RegionStateSummary],
 ) -> Result<RegionStateSummary, ZirError> {
     let region = &module.regions.as_slice()[rid.index()];
-    let mut consumed_here = FastHashSet::default();
-    let mut returned_here = FastHashSet::default();
+    let (mut consumed_here, mut returned_here) = (FastHashSet::default(), FastHashSet::default());
+    let first_nid = region.nodes.first().copied().unwrap_or(NodeId(0));
+    let mut c = LinCtx {
+        m: module,
+        state,
+        sums: summaries,
+        rid,
+        nid: first_nid,
+    };
     for &nid in &region.nodes {
-        let c = LinCtx {
-            m: module,
-            state,
-            sums: summaries,
-            rid,
-            nid,
-        };
+        c.nid = nid;
         check_node_linearity(c, &mut consumed_here, &mut returned_here)?;
     }
-    let err_node = region.nodes.first().copied().unwrap_or(NodeId(0));
+    c.nid = first_nid;
     let mut res_seen = FastHashSet::default();
-    check_exit_values(
-        module,
-        state,
-        rid,
-        err_node,
-        &region.results,
-        &consumed_here,
-        &mut res_seen,
-    )?;
+    check_exit_values(c, &region.results, &consumed_here, &mut res_seen)?;
     returned_here.extend(res_seen);
-    let (c_params, c_outer) = partition_region_states(module, rid, &region.params, consumed_here);
-    let (r_params, r_outer) = partition_region_states(module, rid, &region.params, returned_here);
+    let (consumed_param_indices, consumed_outer) =
+        partition_region_states(module, rid, &region.params, consumed_here);
+    let (returned_param_indices, returned_outer) =
+        partition_region_states(module, rid, &region.params, returned_here);
     Ok(RegionStateSummary {
-        consumed_outer: c_outer,
-        consumed_param_indices: c_params,
-        returned_outer: r_outer,
-        returned_param_indices: r_params,
+        consumed_outer,
+        consumed_param_indices,
+        returned_outer,
+        returned_param_indices,
     })
 }
 
 fn check_exit_values(
-    module: &ZirModule,
-    state: &[bool],
-    rid: RegionId,
-    nid: NodeId,
+    c: LinCtx<'_>,
     vals: &[ValueId],
     consumed_here: &FastHashSet<LinearToken>,
     seen_out: &mut FastHashSet<LinearToken>,
 ) -> Result<(), ZirError> {
     for &raw_v in vals {
-        let tok = LinearToken::Val(canon_val(module, raw_v));
+        let tok = LinearToken::Val(canon_val(c.m, raw_v));
         if consumed_here.contains(&tok) {
-            return Err(port_err(rid, nid, raw_v, MSG_RET_USED));
+            return Err(c.err(raw_v, MSG_RET_USED));
         }
-        if state[raw_v.index()] {
-            consume_once(seen_out, rid, nid, tok, raw_v, MSG_RET_DUP)?;
+        if c.state[raw_v.index()] {
+            c.consume(seen_out, tok, raw_v, MSG_RET_DUP)?;
         }
     }
     Ok(())
@@ -341,22 +386,18 @@ fn partition_region_states(
     params: &[ValueId],
     states: FastHashSet<LinearToken>,
 ) -> (Vec<usize>, FastHashSet<LinearToken>) {
-    let mut param_indices = Vec::new();
-    for (pidx, &pv) in params.iter().enumerate() {
-        if states.contains(&LinearToken::Val(pv)) {
-            param_indices.push(pidx);
-        }
-    }
-    let mut outer = FastHashSet::default();
-    for tok in states {
-        let is_outer = match tok {
+    let param_indices = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pv)| states.contains(&LinearToken::Val(pv)).then_some(i))
+        .collect();
+    let outer = states
+        .into_iter()
+        .filter(|tok| match *tok {
             LinearToken::RootPort(_) => true,
             LinearToken::Val(v) => module.values.as_slice()[v.index()].region != rid,
-        };
-        if is_outer {
-            outer.insert(tok);
-        }
-    }
+        })
+        .collect();
     (param_indices, outer)
 }
 
@@ -365,106 +406,64 @@ fn check_node_linearity(
     consumed: &mut FastHashSet<LinearToken>,
     returned: &mut FastHashSet<LinearToken>,
 ) -> Result<(), ZirError> {
-    let (m, state, rid, nid) = (c.m, c.state, c.rid, c.nid);
+    let (m, state, nid) = (c.m, c.state, c.nid);
     let ins = m.node_inputs(nid).unwrap_or(&[]);
     match m.nodes.as_slice()[nid.index()].kind {
         NodeKind::PortCall { port, .. } => {
-            if state[ins[0].index()] {
-                let tok = LinearToken::Val(canon_val(m, ins[0]));
-                consume_once(consumed, rid, nid, tok, ins[0], MSG_FORK)?;
+            let (tok, msg) = if state[ins[0].index()] {
+                (LinearToken::Val(canon_val(m, ins[0])), MSG_FORK)
             } else {
-                let tok = LinearToken::RootPort(port);
-                consume_once(consumed, rid, nid, tok, ins[0], MSG_ROOT_DUP)?;
-            }
+                (LinearToken::RootPort(port), MSG_ROOT_DUP)
+            };
+            c.consume(consumed, tok, ins[0], msg)?;
             if let Some(&v) = ins[1..].iter().find(|&&v| state[v.index()]) {
-                return Err(port_err(rid, nid, v, MSG_PRIM_PACK));
+                return Err(c.err(v, MSG_PRIM_PACK));
             }
         }
         NodeKind::Apply { .. } => {
             for &v in ins.iter().filter(|&&v| state[v.index()]) {
-                let tok = LinearToken::Val(canon_val(m, v));
-                consume_once(consumed, rid, nid, tok, v, MSG_FORK)?;
+                c.consume(consumed, LinearToken::Val(canon_val(m, v)), v, MSG_FORK)?;
             }
         }
-        NodeKind::Gamma { branches } => check_gamma_lin(c, branches, &ins[1..], consumed)?,
+        NodeKind::Gamma { branches } => {
+            let mut union_used = FastHashSet::default();
+            for &br in m.gamma_branches(branches).unwrap_or(&[]) {
+                union_used.extend(child_used(c, br, true, &ins[1..], 0)?);
+            }
+            c.consume_all(consumed, union_used, MSG_FORK)?;
+        }
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => check_else_lin(c, body, arms, default_arm, ins, consumed)?,
-        NodeKind::Theta { body } => check_theta_lin(c, body, ins, consumed)?,
-        NodeKind::Lambda {
-            body, param_count, ..
-        } => check_lambda_lin(c, body, param_count, ins)?,
+        NodeKind::Theta { body } => {
+            let sub = &c.sums[body.index()];
+            if let Some(&tok) = sub.consumed_outer.iter().chain(&sub.returned_outer).next() {
+                return Err(c.err(tok.error_val(), MSG_THETA_OUTER));
+            }
+            c.consume_all(consumed, child_used(c, body, true, ins, 0)?, MSG_THETA_DUP)?;
+        }
+        NodeKind::Lambda { body, .. } => {
+            if let Some(&cap) = ins.iter().find(|&&v| state[v.index()]) {
+                return Err(c.err(cap, MSG_LAM_CAP));
+            }
+            let sub = &c.sums[body.index()];
+            if let Some(&tok) = sub.consumed_outer.iter().chain(&sub.returned_outer).next() {
+                return Err(c.err(tok.error_val(), MSG_LAM_OUTER));
+            }
+        }
         NodeKind::Prim(_) => {
             if let Some(&v) = ins.iter().find(|&&v| state[v.index()]) {
-                return Err(port_err(rid, nid, v, MSG_PRIM_PACK));
+                return Err(c.err(v, MSG_PRIM_PACK));
             }
         }
         NodeKind::Return => {
             let mut ret_seen = FastHashSet::default();
-            check_exit_values(m, state, rid, nid, ins, consumed, &mut ret_seen)?;
+            check_exit_values(c, ins, consumed, &mut ret_seen)?;
             returned.extend(ret_seen);
         }
         NodeKind::Const(_) | NodeKind::LoadParam { .. } => {}
-    }
-    Ok(())
-}
-
-fn check_theta_lin(
-    c: LinCtx<'_>,
-    body: RegionId,
-    ins: &[ValueId],
-    consumed: &mut FastHashSet<LinearToken>,
-) -> Result<(), ZirError> {
-    let sub = &c.sums[body.index()];
-    if let Some(&tok) = sub.consumed_outer.iter().chain(&sub.returned_outer).next() {
-        return Err(port_err(c.rid, c.nid, tok.error_val(), MSG_THETA_OUTER));
-    }
-    for tok in child_used(c, body, true, ins, 0)? {
-        consume_once(consumed, c.rid, c.nid, tok, tok.error_val(), MSG_THETA_DUP)?;
-    }
-    Ok(())
-}
-
-fn check_lambda_lin(
-    c: LinCtx<'_>,
-    body: RegionId,
-    param_count: u32,
-    ins: &[ValueId],
-) -> Result<(), ZirError> {
-    if let Some(&cap) = ins.iter().find(|&&v| c.state[v.index()]) {
-        return Err(port_err(c.rid, c.nid, cap, MSG_LAM_CAP));
-    }
-    let sub = &c.sums[body.index()];
-    if let Some(&tok) = sub.consumed_outer.iter().chain(&sub.returned_outer).next() {
-        return Err(port_err(c.rid, c.nid, tok.error_val(), MSG_LAM_OUTER));
-    }
-    let p_cnt = param_count as usize;
-    let params = sub
-        .consumed_param_indices
-        .iter()
-        .chain(&sub.returned_param_indices);
-    for &pidx in params {
-        if let Some(&cap) = pidx.checked_sub(p_cnt).and_then(|k| ins.get(k)) {
-            return Err(port_err(c.rid, c.nid, cap, MSG_LAM_CAP));
-        }
-    }
-    Ok(())
-}
-
-fn check_gamma_lin(
-    c: LinCtx<'_>,
-    branches: IdSpan,
-    fwd: &[ValueId],
-    consumed: &mut FastHashSet<LinearToken>,
-) -> Result<(), ZirError> {
-    let mut union_used = FastHashSet::default();
-    for &br in c.m.gamma_branches(branches).unwrap_or(&[]) {
-        union_used.extend(child_used(c, br, true, fwd, 0)?);
-    }
-    for tok in union_used {
-        consume_once(consumed, c.rid, c.nid, tok, tok.error_val(), MSG_FORK)?;
     }
     Ok(())
 }
@@ -487,10 +486,7 @@ fn check_else_lin(
         all_moved.extend(hr_moved);
     }
     if let Some(&tok) = arms_moved.iter().find(|t| body_consumed.contains(t)) {
-        return Err(port_err(c.rid, c.nid, tok.error_val(), MSG_ELSE_BOTH));
+        return Err(c.err(tok.error_val(), MSG_ELSE_BOTH));
     }
-    for tok in all_moved {
-        consume_once(consumed, c.rid, c.nid, tok, tok.error_val(), MSG_FORK)?;
-    }
-    Ok(())
+    c.consume_all(consumed, all_moved, MSG_FORK)
 }

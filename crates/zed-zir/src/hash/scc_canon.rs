@@ -1,20 +1,24 @@
 //! Exact McKay/nauty individualization-refinement canonicalizer with structural
 //! twin collapse and `RegionHasher`-verified automorphism orbit pruning.
 //!
-//! Zero output-changing cutoffs or thresholds: always computes the exact
-//! lexicographically minimal `(trace, bodies)` canonical form and exact
+//! Each Hopcroft/Paige-Tarjan equitable refinement pass runs in `O((k + E) log k)`
+//! time; exact structural twin collapse and stabilizer orbit pruning avoid
+//! exploring symmetric subtrees, while worst-case backtracking search remains
+//! exact (potentially exponential on adversarial asymmetric high-regularity
+//! graphs) with zero output-changing cutoffs or thresholds. Always computes the
+//! exact lexicographically minimal `(trace, bodies)` canonical form and exact
 //! `Aut(SCC)` orbit partition over the SCC, strictly α-invariant under any
 //! `FuncId` permutation.
 
 use std::cmp::Ordering;
 
-use zed_ds::DenseMap;
+use zed_ds::{DenseMap, UnionFind};
 use zed_hash::Digest;
 
 use crate::error::ZirError;
 use crate::hash::scc::{PeerGraph, TiedSccScratch};
 use crate::hash::scc_fast::{
-    UnionFind, build_automorphism, check_twin_signatures, emit_orbit_digests, first_divergence,
+    build_automorphism, check_twin_signatures, emit_orbit_digests, first_divergence,
     hash_perm_bodies,
 };
 use crate::hash::scc_part::Partition;
@@ -135,7 +139,7 @@ pub(crate) fn canonicalize_nauty_scc(
         digests,
         scratch,
         part,
-        orbits: UnionFind::new(k),
+        orbits: UnionFind::with_len(k),
         gens: Vec::new(),
         first_leaf: None,
         best_leaf: None,
@@ -371,7 +375,10 @@ impl CanonSearch<'_, '_> {
     fn register_automorphism(&mut self, sigma: Vec<usize>, fca: usize) {
         let k = self.graph.fids.len();
         for (u, &v) in sigma.iter().enumerate() {
-            self.orbits.union(u, v);
+            self.orbits.union(
+                u32::try_from(u).unwrap_or(u32::MAX),
+                u32::try_from(v).unwrap_or(u32::MAX),
+            );
         }
         self.gens.push(sigma);
         for lvl in 0..=fca.min(self.stack.len().saturating_sub(1)) {
@@ -407,9 +414,10 @@ impl CanonSearch<'_, '_> {
             }
             let s = self.part.cell_start[cid];
             let len = self.part.cell_len[cid];
-            let rep = self.part.perm[s];
+            let rep = u32::try_from(self.part.perm[s]).unwrap_or(u32::MAX);
             for pos in s + 1..s + len {
-                self.orbits.union(rep, self.part.perm[pos]);
+                self.orbits
+                    .union(rep, u32::try_from(self.part.perm[pos]).unwrap_or(u32::MAX));
             }
             self.part.split_cell_into_singletons(cid);
         }

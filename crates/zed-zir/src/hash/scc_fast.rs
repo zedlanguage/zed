@@ -1,23 +1,23 @@
 //! Fast paths and helpers for exact tied-SCC canonicalization:
 //! 1. Single Hamilton cycles in `O(k * b)` (KMP minimal period + Duval/Shiloach).
-//! 2. Dead-callsite leaf fingerprinting, twin checks, and orbit finalization.
+//! 2. Exact structural twin checks and orbit finalization.
 
-use zed_ds::{DenseMap, Id};
-use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
-use zed_intern::Interner;
+use zed_ds::{DenseMap, UnionFind};
+use zed_hash::{Digest, Domain, Hasher};
 
 use crate::error::ZirError;
-use crate::facts::AliasClass;
-use crate::hash::scc::{EdgeLabel, PeerGraph, TiedSccScratch, dead_peer_callee};
-use crate::hash_facts::{hash_const, hash_edge_fact, hash_region_kind};
+use crate::hash::scc::{EdgeLabel, PeerGraph, TiedSccScratch};
 use crate::hash_region::RegionHasher;
-use crate::ir::{FuncId, NodeId, NodeKind, Region, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::ir::{FuncId, RegionId};
 
 const TAG_SCC_CANON: u8 = 0x13;
 const TAG_SCC_CYCLE: u8 = 0x14;
 const TAG_SCC_CYCLE_VIEW: u8 = 0x15;
 const TAG_SCC_ORBIT_VIEW: u8 = 0x16;
-const TAG_DEAD_CALLSITE: u8 = 0x17;
+
+fn uf_id(idx: usize) -> u32 {
+    u32::try_from(idx).unwrap_or(u32::MAX)
+}
 
 /// Attempts `O(k * b)` canonicalization when `graph` is a single directed
 /// Hamilton cycle (`out_deg == 1` per member across live + dead SCC edges).
@@ -133,228 +133,58 @@ fn minimal_rotation_start(s: &[Digest]) -> usize {
     i.min(j)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dead-apply recording threads module, region, fingerprint tables, scratch, and outputs"
-)]
-pub(crate) fn record_region_dead_applies(
-    module: &ZirModule,
-    interner: &Interner,
-    rid: RegionId,
-    is_root_body: bool,
-    reg: &Region,
-    self_idx: usize,
-    stamp: u64,
-    keypath_index: &DenseMap<ValueId, usize>,
-    remap_nodes: &FastHashSet<NodeId>,
-    scratch: &mut TiedSccScratch,
-    dead: &mut FastHashMap<(usize, u64), u32>,
-    complex: &mut bool,
-) {
-    if is_root_body {
-        mark_region_used_values(module, reg, stamp, keypath_index, &mut scratch.used_values);
-    }
-    for &nid in &reg.nodes {
-        let Some(node) = module.nodes.get(nid) else {
-            continue;
-        };
-        let Some(peer_idx) = dead_peer_callee(node.kind, nid, self_idx, stamp, scratch) else {
-            continue;
-        };
-        let sig = if is_root_body
-            && let Some(s) = dead_leaf_callsite_sig(
-                module,
-                interner,
-                rid,
-                reg,
-                nid,
-                stamp,
-                keypath_index,
-                remap_nodes,
-                &scratch.root_depths,
-                &scratch.used_values,
-            ) {
-            s
-        } else {
-            *complex = true;
-            u64::MAX
-        };
-        *dead.entry((peer_idx, sig)).or_insert(0) += 1;
-    }
-}
-
-fn mark_used(used_values: &mut [u64], vid: ValueId, stamp: u64) {
-    if let Some(s) = used_values.get_mut(vid.index()) {
-        *s = stamp;
-    }
-}
-
-fn mark_region_used_values(
-    module: &ZirModule,
-    reg: &Region,
-    stamp: u64,
-    keypath_index: &DenseMap<ValueId, usize>,
-    used_values: &mut [u64],
-) {
-    for &res in &reg.results {
-        mark_used(used_values, res, stamp);
-    }
-    for &nid in &reg.nodes {
-        for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-            mark_used(used_values, inp, stamp);
-        }
-        if !keypath_index.is_empty() {
-            for &out in module.node_outputs(nid).unwrap_or(&[]) {
-                if let Some(&kp_idx) = keypath_index.get(out)
-                    && let Some(kp) = module.keypaths.get(kp_idx)
-                {
-                    if let Some(src) = kp.source {
-                        mark_used(used_values, src, stamp);
-                    }
-                    for step in kp.keypath.as_slice() {
-                        if let crate::KeyStep::DynamicKey(dv) = *step {
-                            mark_used(used_values, dv, stamp);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dead callsite fingerprinting checks leaf purity, inputs, outputs, and region alias depth"
-)]
-fn dead_leaf_callsite_sig(
-    module: &ZirModule,
-    interner: &Interner,
-    rid: RegionId,
-    reg: &Region,
-    nid: NodeId,
-    stamp: u64,
-    keypath_index: &DenseMap<ValueId, usize>,
-    remap_nodes: &FastHashSet<NodeId>,
-    root_depths: &DenseMap<RegionId, u32>,
-    used_values: &[u64],
-) -> Option<u64> {
-    if remap_nodes.contains(&nid) {
-        return None;
-    }
-    let outputs = module.node_outputs(nid)?;
-    for &out in outputs {
-        let fact = module.edge_fact(out)?;
-        if used_values.get(out.index()).copied() == Some(stamp)
-            || keypath_index.contains_key(out)
-            || matches!(fact.alias, AliasClass::Region(r) if r != rid)
-        {
-            return None;
-        }
-    }
-    let mut h = Hasher::new(Domain::Zir);
-    h.write_tag(TAG_DEAD_CALLSITE);
-    hash_region_kind(&mut h, reg.kind);
-    let inputs = module.node_inputs(nid)?;
-    h.write_u64(inputs.len() as u64);
-    for &inp in inputs {
-        let def = module.values.get(inp)?;
-        let fact = module.edge_fact(inp)?;
-        if keypath_index.contains_key(inp)
-            || def.region != rid
-            || matches!(fact.alias, AliasClass::Region(r) if r != rid)
-        {
-            return None;
-        }
-        match def.origin {
-            ValueOrigin::RegionParam { index, .. } => {
-                h.write_u8(1);
-                h.write_u32(index);
-            }
-            ValueOrigin::NodeOutput { node: src_nid, .. } => {
-                let src_node = module.nodes.get(src_nid)?;
-                let (NodeKind::Const(cid), false) = (src_node.kind, remap_nodes.contains(&src_nid))
-                else {
-                    return None;
-                };
-                let cval = module.const_val(cid)?;
-                h.write_u8(2);
-                hash_const(&mut h, cval, interner);
-            }
-        }
-        hash_edge_fact(&mut h, fact, interner, root_depths);
-    }
-    h.write_u64(outputs.len() as u64);
-    for &out in outputs {
-        hash_edge_fact(&mut h, module.edge_fact(out)?, interner, root_depths);
-    }
-    let bytes = h.finish().into_bytes();
-    Some(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
-}
-
-pub(crate) struct UnionFind {
-    parent: Vec<usize>,
-}
-
-impl UnionFind {
-    pub(crate) fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
-    }
-
-    pub(crate) fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            let gp = self.parent[self.parent[x]];
-            self.parent[x] = gp;
-            x = gp;
-        }
-        x
-    }
-
-    pub(crate) fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
-    }
-}
-
+/// Returns `true` iff every pair of vertices in `verts` is a mathematically
+/// exact structural twin (identical `base_rank`, external incident edges,
+/// self-loop multisets, and uniform dead-only internal adjacency of degree `0`
+/// or `verts.len() - 1` excluding self-loops).
 pub(crate) fn check_twin_signatures(graph: &PeerGraph, verts: &[usize], in_cell: &[bool]) -> bool {
     let v0 = verts[0];
     let rank0 = graph.base_ranks[v0];
-    let (Some((ext_out0, int_lbl0)), Some((ext_in0, int_in0))) = (
-        split_vertex_edges(&graph.out_edges[v0], in_cell, verts.len()),
-        split_vertex_edges(&graph.in_edges[v0], in_cell, verts.len()),
+    let (Some((ext_out0, self_out0, int_lbl0)), Some((ext_in0, self_in0, int_in0))) = (
+        split_vertex_edges(v0, &graph.out_edges[v0], in_cell, verts.len()),
+        split_vertex_edges(v0, &graph.in_edges[v0], in_cell, verts.len()),
     ) else {
         return false;
     };
     int_lbl0 == int_in0
+        && self_out0 == self_in0
         && verts[1..].iter().all(|&v| {
             graph.base_ranks[v] == rank0
-                && split_vertex_edges(&graph.out_edges[v], in_cell, verts.len())
-                    .zip(split_vertex_edges(&graph.in_edges[v], in_cell, verts.len()))
-                    .is_some_and(|((eo, io), (ei, ii))| {
-                        eo == ext_out0 && ei == ext_in0 && io == int_lbl0 && ii == int_lbl0
+                && split_vertex_edges(v, &graph.out_edges[v], in_cell, verts.len())
+                    .zip(split_vertex_edges(
+                        v,
+                        &graph.in_edges[v],
+                        in_cell,
+                        verts.len(),
+                    ))
+                    .is_some_and(|((eo, so, io), (ei, si, ii))| {
+                        eo == ext_out0
+                            && so == self_out0
+                            && io == int_lbl0
+                            && ei == ext_in0
+                            && si == self_in0
+                            && ii == int_lbl0
                     })
         })
 }
 
-type TwinEdges = (Vec<(usize, EdgeLabel)>, Option<EdgeLabel>);
+type TwinEdges = (Vec<(usize, EdgeLabel)>, Vec<EdgeLabel>, Option<EdgeLabel>);
 
 fn split_vertex_edges(
+    self_v: usize,
     edges: &[(usize, EdgeLabel)],
     in_cell: &[bool],
     cell_len: usize,
 ) -> Option<TwinEdges> {
     let mut ext = Vec::new();
+    let mut self_lbls = Vec::new();
     let mut int_lbl: Option<EdgeLabel> = None;
     let mut int_count = 0usize;
     let mut prev_int_target = usize::MAX;
     for &(nbr, lbl) in edges {
-        if in_cell[nbr] {
+        if nbr == self_v {
+            self_lbls.push(lbl);
+        } else if in_cell[nbr] {
             if matches!(lbl, EdgeLabel::Live(_)) || nbr == prev_int_target {
                 return None;
             }
@@ -372,7 +202,7 @@ fn split_vertex_edges(
     if int_count != 0 && int_count != cell_len - 1 {
         return None;
     }
-    Some((ext, int_lbl))
+    Some((ext, self_lbls, int_lbl))
 }
 
 pub(crate) fn build_automorphism(from_perm: &[usize], to_perm: &[usize]) -> Vec<usize> {
@@ -445,7 +275,7 @@ pub(crate) fn emit_orbit_digests(
 
     let mut orbit_min_pos = vec![usize::MAX; k];
     for (pos, &u) in best_perm.iter().enumerate() {
-        let r = orbits.find(u);
+        let r = orbits.find(uf_id(u)) as usize;
         if pos < orbit_min_pos[r] {
             orbit_min_pos[r] = pos;
         }
@@ -453,7 +283,7 @@ pub(crate) fn emit_orbit_digests(
 
     round.clear();
     for u in 0..k {
-        let r = orbits.find(u);
+        let r = orbits.find(uf_id(u)) as usize;
         let orb_id = orbit_min_pos[r];
         let mut vh = Hasher::new(Domain::Zir);
         vh.write_tag(TAG_SCC_ORBIT_VIEW);
@@ -468,8 +298,30 @@ pub(crate) fn emit_orbit_digests(
 mod tests {
     use super::*;
 
+    fn mk_peer_graph(out_edges: Vec<Vec<(usize, EdgeLabel)>>) -> PeerGraph {
+        let k = out_edges.len();
+        let mut in_edges = vec![Vec::new(); k];
+        for (u, edges) in out_edges.iter().enumerate() {
+            for &(v, lbl) in edges {
+                in_edges[v].push((u, lbl));
+            }
+        }
+        for edges in &mut in_edges {
+            edges.sort_unstable();
+        }
+        PeerGraph {
+            fids: (0..k).map(|i| FuncId(i as u32)).collect(),
+            bodies: (0..k).map(|i| RegionId(i as u32)).collect(),
+            base_ranks: vec![0; k],
+            single_next: vec![None; k],
+            out_edges,
+            in_edges,
+            has_complex_dead: false,
+        }
+    }
+
     #[test]
-    fn kmp_non_dividing_border_and_mark_used_oob() {
+    fn kmp_non_dividing_border_and_self_loop_twin_checks() {
         let mk = |b: u8| {
             let mut h = Hasher::new(Domain::Zir);
             h.write_u8(b);
@@ -477,6 +329,51 @@ mod tests {
         };
         let (a, b) = (mk(1), mk(2));
         assert_eq!(kmp_minimal_period(&[a, a, b, a, a]), 5);
-        mark_used(&mut [], ValueId(0), 1);
+
+        let d1 = EdgeLabel::Dead(1, 11);
+        let d2 = EdgeLabel::Dead(1, 22);
+        let in_all = [true, true, true];
+        let verts = [0, 1, 2];
+
+        // Directed 3-cycle with self-loops (C_3^+): self-loops must NOT count
+        // toward internal peer degree `cell_len - 1`.
+        let c3_plus = mk_peer_graph(vec![
+            vec![(0, d1), (1, d1)],
+            vec![(1, d1), (2, d1)],
+            vec![(0, d1), (2, d1)],
+        ]);
+        assert!(!check_twin_signatures(&c3_plus, &verts, &in_all));
+
+        // Complete 3-clique with uniform self-loops (K_3^+): true twin cell.
+        let k3_plus = mk_peer_graph(vec![
+            vec![(0, d2), (1, d1), (2, d1)],
+            vec![(0, d1), (1, d2), (2, d1)],
+            vec![(0, d1), (1, d1), (2, d2)],
+        ]);
+        assert!(check_twin_signatures(&k3_plus, &verts, &in_all));
+
+        // Mismatched self-loops between members reject twin collapse.
+        let bad_self = mk_peer_graph(vec![
+            vec![(0, d2), (1, d1), (2, d1)],
+            vec![(0, d1), (2, d1)],
+            vec![(0, d1), (1, d1), (2, d2)],
+        ]);
+        assert!(!check_twin_signatures(&bad_self, &verts, &in_all));
+
+        // Internal live edge, duplicate internal target, and mismatched internal
+        // dead labels all fail closed.
+        let live_int = mk_peer_graph(vec![
+            vec![(1, EdgeLabel::Live(0))],
+            vec![(0, EdgeLabel::Live(0))],
+        ]);
+        assert!(!check_twin_signatures(&live_int, &[0, 1], &[true, true]));
+        let dup_int = mk_peer_graph(vec![vec![(1, d1), (1, d2)], vec![(0, d1), (0, d2)]]);
+        assert!(!check_twin_signatures(&dup_int, &[0, 1], &[true, true]));
+        let mismatch_int = mk_peer_graph(vec![
+            vec![(1, d1), (2, d2)],
+            vec![(0, d1), (2, d1)],
+            vec![(0, d2), (1, d1)],
+        ]);
+        assert!(!check_twin_signatures(&mismatch_int, &verts, &in_all));
     }
 }
