@@ -13,7 +13,7 @@
 //! - `frame_ring_full_history_and_snapshot_256_to_2048`: `O(n)` (`<= 9.0x` work & bytes,
 //!   `MustAllocate`, deferred drop outside measurement, `live_objects() == 0`),
 //! - Negative controls proving both the `O(1)` (`<= 1.5x`) and `O(n)` (`<= 9.0x`)
-//!   gates reject linear-scan and quadratic regressions.
+//!   checks reject linear-scan and quadratic regressions.
 
 #![forbid(unsafe_code)]
 
@@ -274,7 +274,38 @@ fn frame_ring_hardware_pmu_scaling_suite() -> TestResult {
         PREFERRED_RATIO,
     )?;
 
-    // 6. Negative control A: linear scan over `n` MUST fail the O(1) <= 1.5x gate!
+    // 5b. Wide 12-slot (> 8 stack threshold) steady-state `push_frame` + `push_owned_refs`
+    //     on `FixedRing(16)` (`4_096 -> 32_768` steps): strictly `0 -> 0` B (`ExpectZero`) and `<= 9.0x`!
+    let r_wide = check_scaling_fresh(
+        "frame_ring_wide_12slot_steady_push_zero_alloc_4096_to_32768",
+        4_096,
+        3,
+        |n| {
+            let mut heap = RtHeap::new();
+            let mut ring = FrameRing::new(FrameRetention::FixedRing(16), 12).unwrap();
+            let words = [Word::int(7); 12];
+            for _ in 0..16 {
+                ring.push_scalars(&mut heap, &words).unwrap();
+            }
+            let owned_slots: Vec<OwnedWord> = (0..12i64).map(OwnedWord::int).collect();
+            (n, heap, ring, words, owned_slots)
+        },
+        |(n, mut heap, mut ring, words, owned_slots)| {
+            let refs: [&OwnedWord; 12] = std::array::from_fn(|i| &owned_slots[i]);
+            for step in 0..n {
+                if step & 1 == 0 {
+                    ring.push_scalars(&mut heap, &words).unwrap();
+                } else {
+                    ring.push_owned_refs(&mut heap, &refs).unwrap();
+                }
+            }
+            let last = ring.latest_slot(11).unwrap().as_int().unwrap_or(0);
+            black_box((last, heap, ring, owned_slots))
+        },
+    )?;
+    assert_linear(&r_wide, BytesExpectation::ExpectZero, PREFERRED_RATIO, 1.0)?;
+
+    // 6. Negative control A: linear scan over `n` MUST fail the O(1) <= 1.5x check!
     let neg_o1 = check_scaling(
         "frame_ring_linear_scan_neg_control_for_o1",
         512,

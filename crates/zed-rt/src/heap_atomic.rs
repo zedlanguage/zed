@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::iter_drop::DropTelemetry;
+use crate::pvec::chunk_tree::{
+    CHUNK_SLOT_LEFT, CHUNK_SLOT_LEFT_ELEMS, CHUNK_SLOT_LEN, CHUNK_SLOT_NODE, CHUNK_SLOT_RIGHT,
+    CHUNK_SLOT_SHIFT, CHUNK_TUPLE_LEN, PVEC_MODE_CHUNK_TREE,
+};
 use crate::pvec::{PVEC_BITS, PVEC_MASK, pvec_tail_offset};
 use crate::word::Word;
 
@@ -23,20 +27,28 @@ pub const RC_ATOMIC_BIT: u64 = 1u64 << 63;
 /// Mask extracting the 63-bit live reference count from [`RcHeader::refcount`].
 pub const RC_COUNT_MASK: u64 = !RC_ATOMIC_BIT;
 
+/// Unified immortal / non-escaping frame-callable sentinel stored in [`RcHeader::refcount`]
+/// (`design/05-01 §2.4.3(2)`).
+///
+/// Uses `u64::MAX` (`-1isize as u64`) so it never collides with [`RC_ATOMIC_BIT`] (`1 << 63`):
+/// [`rc_count_of`] returns `u64::MAX` (never `0`), [`rc_is_atomic`] returns `false`,
+/// `is_unique` returns `false`, and all retain/release/promote paths treat it as a no-op.
+pub const RC_FRAME_IMMORTAL: u64 = u64::MAX;
+
 /// Returns `true` iff `raw` denotes an atomically reference-counted (non-immortal) object.
 #[inline]
 #[must_use]
 pub const fn rc_is_atomic(raw: u64) -> bool {
-    (raw & RC_ATOMIC_BIT) != 0 && raw != u64::MAX
+    (raw & RC_ATOMIC_BIT) != 0 && raw != RC_FRAME_IMMORTAL
 }
 
 /// Extracts the logical reference count from raw [`RcHeader::refcount`] bits,
-/// preserving the `u64::MAX` immortal sentinel.
+/// preserving the [`RC_FRAME_IMMORTAL`] (`u64::MAX`) sentinel.
 #[inline]
 #[must_use]
 pub const fn rc_count_of(raw: u64) -> u64 {
-    if raw == u64::MAX {
-        u64::MAX
+    if raw == RC_FRAME_IMMORTAL {
+        RC_FRAME_IMMORTAL
     } else {
         raw & RC_COUNT_MASK
     }
@@ -120,7 +132,7 @@ impl RtHeap {
         }
         let root = Self::ptr_of(word)?;
         let root_raw = Self::rc_load_raw(root);
-        if root_raw == u64::MAX || rc_is_atomic(root_raw) {
+        if root_raw == RC_FRAME_IMMORTAL || rc_is_atomic(root_raw) {
             return Ok(());
         }
         check_rc_live(root_raw, "promoted object with zero refcount")?;
@@ -128,7 +140,7 @@ impl RtHeap {
         work.push(root);
         while let Some(ptr) = work.pop() {
             let raw = Self::rc_load_raw(ptr);
-            if raw == u64::MAX || rc_is_atomic(raw) {
+            if raw == RC_FRAME_IMMORTAL || rc_is_atomic(raw) {
                 continue;
             }
             check_rc_live(raw, "promoted object with zero refcount")?;
@@ -149,10 +161,10 @@ impl RtHeap {
 
     /// Atomically increments the refcount of a validated live heap header pointer.
     ///
-    /// Preserves the `u64::MAX` immortal sentinel as a no-op returning `Ok(())`.
+    /// Preserves [`RC_FRAME_IMMORTAL`] (`u64::MAX`) as a no-op returning `Ok(())`.
     pub(crate) fn inc_rc_atomic_ptr(&self, ptr: NonNull<RcHeader>) -> Result<(), RtError> {
         let cur = Self::rc_load_raw(ptr);
-        if cur == u64::MAX {
+        if cur == RC_FRAME_IMMORTAL {
             return Ok(());
         }
         let count = rc_count_of(cur);
@@ -301,6 +313,9 @@ impl SharedHeapView<'_> {
                 len: usize::try_from(body.len).unwrap_or(usize::MAX),
             });
         }
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            return self.pvec_get_chunk_tree(body.root, idx);
+        }
         let tail_off = pvec_tail_offset(body.len);
         if idx >= tail_off {
             let tptr = RtHeap::ptr_of(body.tail)?;
@@ -320,6 +335,36 @@ impl SharedHeapView<'_> {
             node = item;
             level -= PVEC_BITS;
         }
+    }
+
+    fn pvec_get_chunk_tree(&self, mut cur: Word, mut idx: u64) -> Result<Word, RtError> {
+        while let Some(cptr) = RtHeap::opt_ptr(cur) {
+            let s = self.0.words_slice_raw(cptr, CHUNK_TUPLE_LEN);
+            let left_elems = s[CHUNK_SLOT_LEFT_ELEMS].as_int().unwrap_or(0) as u64;
+            let chunk_len = s[CHUNK_SLOT_LEN].as_int().unwrap_or(0) as u64;
+            if idx < left_elems {
+                cur = s[CHUNK_SLOT_LEFT];
+            } else if idx < left_elems + chunk_len {
+                let mut node = s[CHUNK_SLOT_NODE];
+                let mut level = s[CHUNK_SLOT_SHIFT].as_int().unwrap_or(0) as u32;
+                let local = idx - left_elems;
+                loop {
+                    let nptr = RtHeap::ptr_of(node)?;
+                    let nlen = RtHeap::header_len_raw(nptr) as usize;
+                    let slot = ((local >> level) & PVEC_MASK) as usize;
+                    let item = self.0.words_slice_raw(nptr, nlen)[slot];
+                    if level == 0 {
+                        return Ok(item);
+                    }
+                    node = item;
+                    level -= PVEC_BITS;
+                }
+            } else {
+                idx -= left_elems + chunk_len;
+                cur = s[CHUNK_SLOT_RIGHT];
+            }
+        }
+        Ok(Word::unit())
     }
 
     /// Returns the entry count of a promoted `PMap`.

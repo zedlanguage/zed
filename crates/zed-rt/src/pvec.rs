@@ -5,10 +5,15 @@
 //! (zero allocations on unique updates), iterative `O(1)`-stack traversal, and zero
 //! native recursion.
 
+pub(crate) mod chunk_ops;
+pub(crate) mod chunk_split;
+pub(crate) mod chunk_tree;
+
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
+use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
 use crate::word::Word;
 
 pub(crate) const PVEC_BITS: u32 = 5;
@@ -115,6 +120,9 @@ impl RtHeap {
 
     /// Reads element `idx < body.len` directly from an already-validated [`PVecRootBody`].
     pub(crate) fn pvec_get_from_body(&self, body: PVecRootBody, idx: u64) -> Word {
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            return self.chunk_tree_get(body.root, idx);
+        }
         let tail_off = pvec_tail_offset(body.len);
         if idx >= tail_off {
             return self.pvec_node_words_opt(body.tail)[(idx - tail_off) as usize];
@@ -163,12 +171,6 @@ impl RtHeap {
         val: Word,
     ) -> Result<Word, RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
-        let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
-            return Err(RtError::OutOfBounds {
-                index: usize::try_from(idx).unwrap_or(usize::MAX),
-                len: 0,
-            });
-        };
         if idx >= body.len {
             return Err(RtError::OutOfBounds {
                 index: usize::try_from(idx).unwrap_or(usize::MAX),
@@ -178,6 +180,15 @@ impl RtHeap {
         if !val.is_scalar() {
             self.header_inner(val)?;
         }
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            return self.pvec_set_chunk_tree(old, body, idx, val);
+        }
+        let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
+            return Err(RtError::OutOfBounds {
+                index: usize::try_from(idx).unwrap_or(usize::MAX),
+                len: 0,
+            });
+        };
         // Retain `val` before checking uniqueness so `val == old` automatically triggers copy.
         self.retain_live(val);
         let target = PVecTarget {
@@ -380,6 +391,10 @@ impl RtHeap {
     }
 
     fn pvec_for_each_body(&self, body: PVecRootBody, mut visit: impl FnMut(Word)) {
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            self.pvec_for_each_chunk_tree(body.root, visit);
+            return;
+        }
         if let Some(root_ptr) = Self::opt_ptr(body.root) {
             let mut stack = vec![(root_ptr, body.shift)];
             while let Some((ptr, level)) = stack.pop() {
@@ -446,6 +461,9 @@ impl RtHeap {
         }
         if start == end {
             return self.alloc_pvec_empty();
+        }
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            return self.pvec_slice_chunk_tree(body, start, end);
         }
         self.build_pvec_from_range(body, start, end)
     }

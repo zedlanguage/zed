@@ -311,6 +311,112 @@ fn iter_drop_pmu_scaling_and_negative_controls() {
         .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
         .unwrap();
 
+    // 5b. `RetireQueue::drain_quantum(1)` on one wide Tuple of `4,096 -> 32,768` slots:
+    //     strictly `O(1)` (`<= 1.5x` work) and `0 -> 0` B (`ExpectZero`)!
+    let rep_wide = check_scaling_fresh(
+        "retire_queue_wide_tuple_quantum_o1_4096_to_32768",
+        4_096,
+        5,
+        |n| {
+            // SAFETY: All Words belong to local `heap` and child refcounts are balanced.
+            unsafe {
+                let mut heap = RtHeap::new();
+                let mut children = Vec::with_capacity(n);
+                for i in 0..n as u64 {
+                    children.push(heap.alloc_bigint(1, &[i + 1]).unwrap());
+                }
+                let wide = heap.alloc_tuple(&children).unwrap();
+                for &c in &children {
+                    heap.dec_rc(c).unwrap();
+                }
+                let mut retire = RetireQueue::new();
+                retire.retire_word(&mut heap, wide).unwrap();
+                RetireCleanupGuard { heap, retire }
+            }
+        },
+        |mut guard| {
+            let stats = guard.retire.drain_quantum(&mut guard.heap, 1).unwrap();
+            assert_eq!(stats.acyclic_bypassed, 32);
+            assert_eq!(stats.remaining_queued, 1);
+            (guard, stats.freed_objects)
+        },
+    )
+    .unwrap();
+    print_report(&rep_wide);
+    rep_wide.assert_bytes(BytesExpectation::ExpectZero).unwrap();
+    rep_wide
+        .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+        .unwrap();
+
+    // 5c. `ResourceFinalizerRegistry::release_all` with 1 active handle
+    //     after `4,096 -> 32,768` already-released handles: strictly `O(1)` (`<= 1.5x`), `0 -> 0` B!
+    let rep_reg_stale = check_scaling_fresh(
+        "resource_registry_release_all_stale_history_o1_4096_to_32768",
+        4_096,
+        5,
+        |n| {
+            let mut reg: ResourceFinalizerRegistry<u64> = ResourceFinalizerRegistry::new();
+            let mut acc = 0u64;
+            for _ in 0..n {
+                let id = reg.register("stale", &[], |c| *c += 1).unwrap();
+                reg.release_one(id, &mut acc).unwrap();
+            }
+            reg.register("live", &[], |c| *c += 10).unwrap();
+            reg
+        },
+        |mut reg| {
+            let mut acc = 0u64;
+            let count = reg.release_all(&mut acc);
+            assert_eq!(count, 1);
+            assert_eq!(acc, 10);
+            (reg, acc)
+        },
+    )
+    .unwrap();
+    print_report(&rep_reg_stale);
+    rep_reg_stale
+        .assert_bytes(BytesExpectation::ExpectZero)
+        .unwrap();
+    rep_reg_stale
+        .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+        .unwrap();
+
+    // 5d. Building a `512 -> 4,096` dependency chain via `add_dependency` is `O(N)`
+    //     (`<= 9.0x` work, zero per-edge `O(N)` reachability scan)!
+    let rep_reg_deps = check_scaling_fresh(
+        "resource_registry_add_dependency_chain_512_to_4096",
+        512,
+        3,
+        |n| {
+            let mut reg: ResourceFinalizerRegistry<u64> = ResourceFinalizerRegistry::new();
+            let mut ids = Vec::with_capacity(n);
+            for _ in 0..n {
+                ids.push(reg.register("node", &[], |c| *c += 1).unwrap());
+            }
+            (reg, ids)
+        },
+        |(mut reg, ids)| {
+            for w in ids.windows(2) {
+                reg.add_dependency(w[1], w[0]).unwrap();
+            }
+            assert_eq!(reg.active_count(), ids.len());
+            (reg, ids)
+        },
+    )
+    .unwrap();
+    print_report(&rep_reg_deps);
+    rep_reg_deps
+        .assert_bytes(BytesExpectation::MustAllocate)
+        .unwrap();
+    rep_reg_deps
+        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+        .unwrap();
+    assert!(
+        rep_reg_deps.work_ratio <= PREFERRED_RATIO,
+        "add_dependency chain exceeded preferred {PREFERRED_RATIO}x: {:.2}x",
+        rep_reg_deps.work_ratio
+    );
+
     // 6. Negative controls proving every scaling and zero-allocation check can fail:
     // (a) Full linear teardown (`FullTeardownVerify` on 1k -> 8k) MUST fail the `O(1) <= 1.5x` check!
     let neg_full_exit = check_scaling_fresh(

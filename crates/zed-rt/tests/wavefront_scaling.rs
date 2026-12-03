@@ -231,6 +231,43 @@ fn wavefront_hardware_pmu_scaling_suite() -> TestResult {
         PREFERRED_RATIO,
     )?;
 
+    // 4b. Thin `r x 2` skewed grid with `dep = (1, -r)` growing
+    //     `r = 128 -> 1_024` (skew slope `a = r + 1` creates `O(r^2)` empty hyperplane indices!).
+    //     Direct occupied-wave jumping keeps work strictly linear `<= 9.0x` (NOT `~63x`)!
+    let r_thin = check_scaling_fresh(
+        "wavefront_thin_skewed_grid_128_to_1024",
+        128,
+        3,
+        |rows| {
+            let cols = 2usize;
+            let sched = plan_wavefront_skew_2d(
+                &[DpDep2D {
+                    di: 1,
+                    dj: -(rows as i32),
+                }],
+                4,
+                2,
+            )
+            .unwrap();
+            (rows, cols, sched, vec![0i64; rows * cols])
+        },
+        |(rows, cols, sched, mut grid)| {
+            wavefront_grid_step(None, rows, cols, sched, &mut grid, &|r, c, g| {
+                let prev = if r > 0 { g[(r - 1) * cols + c] } else { 0 };
+                CellOutcome::Ok(prev + (r as i64) + (c as i64) + 1)
+            })
+            .unwrap();
+            let ans = grid[(rows - 1) * cols + (cols - 1)];
+            black_box((ans, grid))
+        },
+    )?;
+    assert_linear(
+        &r_thin,
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
     // 5. Negative control A: linear scan rejected by O(1) <= 1.5x bound.
     let neg_o1 = check_scaling(
         "wavefront_linear_neg_control_for_o1",

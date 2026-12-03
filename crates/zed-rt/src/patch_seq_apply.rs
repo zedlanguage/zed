@@ -1,23 +1,25 @@
-//! Iterative `WB(3, 2)` rank-split/join application and `O(n)` bottom-up
-//! origin-index rebuilding for [`crate::patch_seq::HeapOriginSeq`].
+//! Iterative `WB(3, 2)` rank-split/join application and `O((k + d) log n)`
+//! incremental origin-index maintenance for [`crate::patch_seq::HeapOriginSeq`].
 
 use std::cmp::Ordering;
 
-use crate::heap::{ObjTag, RtError, RtHeap};
+use crate::heap::{RtError, RtHeap};
 use crate::patch::PatchError;
-use crate::patch_pmap::build_avl_from_owned_sorted;
 use crate::word::Word;
+
+/// Owned `(origin_key, order_key, entry_3tuple)` inserted during `Seq` `splice`/`patch`.
+pub(crate) type InsertTriple = (Word, Word, Word);
 
 pub(crate) struct RankAction {
     pub(crate) rank: u64,
-    pub(crate) inserts: Vec<(Word, Word)>,
+    pub(crate) inserts: Vec<InsertTriple>,
     pub(crate) replacement: RankReplace,
 }
 
 pub(crate) enum RankReplace {
     Keep,
     Replace(Word),
-    Delete,
+    Delete(Word),
 }
 
 enum SeqPatchTask {
@@ -33,92 +35,65 @@ enum SeqPatchTask {
     },
 }
 
-pub(crate) fn rebuild_origin_index(
+/// Incrementally updates the persistent `origin_key -> order_key` `PMap` in
+/// `O((k + d) log n)` time, touching only deleted and newly inserted origin
+/// keys with zero full-map scan or rebuild.
+pub(crate) fn update_origin_index_incremental(
     heap: &mut RtHeap,
     old_index_w: Word,
-    old_len: u64,
     actions: &[RankAction],
 ) -> Result<Word, PatchError> {
-    let (new_rank_of, mut inserted_pairs) = compute_origin_shifts(old_len, actions);
-    sort_and_check_unique_keys(heap, &mut inserted_pairs)?;
-    let old_entries = heap.pmap_entries_inner(old_index_w)?;
-    let merged = merge_shifted_origin_entries(heap, &old_entries, &new_rank_of, &inserted_pairs)?;
-    let owned_merged: Vec<(Word, Word)> = merged
-        .into_iter()
-        .map(|(k, r)| {
-            heap.retain_live(k);
-            (k, r)
-        })
-        .collect();
-    let root = build_avl_from_owned_sorted(heap, owned_merged)?;
-    Ok(heap.alloc_tree_wrapper(ObjTag::PMap, root)?)
-}
-
-fn compute_origin_shifts(
-    old_len: u64,
-    actions: &[RankAction],
-) -> (Vec<Option<u64>>, Vec<(Word, Word)>) {
-    let n = usize::try_from(old_len).unwrap_or(0);
-    let mut new_rank_of: Vec<Option<u64>> = vec![None; n];
     let mut inserted_pairs: Vec<(Word, Word)> = Vec::new();
-    let (mut cum_ins, mut cum_del, mut cur) = (0u64, 0u64, 0usize);
-    for pos in 0..=old_len {
-        let act = if cur < actions.len() && actions[cur].rank == pos {
-            let a = &actions[cur];
-            cur += 1;
-            Some(a)
-        } else {
-            None
-        };
-        if let Some(a) = act {
-            for (q, &(ik, _)) in a.inserts.iter().enumerate() {
-                let nr = pos + cum_ins + q as u64 - cum_del;
-                inserted_pairs.push((ik, Word::int(nr as i64)));
-            }
-            cum_ins += a.inserts.len() as u64;
+    let mut deleted_keys: Vec<Word> = Vec::new();
+    for act in actions {
+        for &(ik, ok, _) in &act.inserts {
+            inserted_pairs.push((ik, ok));
         }
-        if pos < old_len {
-            if act.is_some_and(|a| matches!(a.replacement, RankReplace::Delete)) {
-                cum_del += 1;
-            } else {
-                new_rank_of[pos as usize] = Some(pos + cum_ins - cum_del);
-            }
+        if let RankReplace::Delete(dk) = act.replacement {
+            deleted_keys.push(dk);
         }
     }
-    (new_rank_of, inserted_pairs)
-}
+    sort_and_check_unique_keys(heap, &mut inserted_pairs)?;
 
-fn merge_shifted_origin_entries(
-    heap: &RtHeap,
-    old_entries: &[(Word, Word)],
-    new_rank_of: &[Option<u64>],
-    inserted_pairs: &[(Word, Word)],
-) -> Result<Vec<(Word, Word)>, PatchError> {
-    let mut merged: Vec<(Word, Word)> =
-        Vec::with_capacity(old_entries.len() + inserted_pairs.len());
-    let (mut i_old, mut i_ins) = (0usize, 0usize);
-    while i_old < old_entries.len() {
-        let (ok, or_w) = old_entries[i_old];
-        let old_r = or_w.as_int().unwrap_or(0) as usize;
-        let Some(new_r) = new_rank_of.get(old_r).copied().flatten() else {
-            i_old += 1;
-            continue;
-        };
-        while i_ins < inserted_pairs.len() {
-            match heap.cmp_words_inner(inserted_pairs[i_ins].0, ok)? {
-                Ordering::Less => {
-                    merged.push(inserted_pairs[i_ins]);
-                    i_ins += 1;
+    let mut cur = old_index_w;
+    heap.retain_live(cur);
+    for dk in deleted_keys {
+        match heap.pmap_remove_inner(cur, dk) {
+            Ok((next, removed_opt)) => {
+                if let Some(rem) = removed_opt {
+                    heap.release_live(rem);
                 }
-                Ordering::Equal => return Err(PatchError::DuplicateOriginKey),
-                Ordering::Greater => break,
+                cur = next;
+            }
+            Err(err) => {
+                heap.release_live(cur);
+                return Err(PatchError::Rt(err));
             }
         }
-        merged.push((ok, Word::int(new_r as i64)));
-        i_old += 1;
     }
-    merged.extend_from_slice(&inserted_pairs[i_ins..]);
-    Ok(merged)
+    for &(ik, _) in &inserted_pairs {
+        match heap.pmap_contains_inner(cur, ik) {
+            Ok(true) => {
+                heap.release_live(cur);
+                return Err(PatchError::DuplicateOriginKey);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                heap.release_live(cur);
+                return Err(PatchError::Rt(err));
+            }
+        }
+    }
+    for (ik, ok) in inserted_pairs {
+        match heap.pmap_insert_inner(cur, ik, ok) {
+            Ok(next) => cur = next,
+            Err(err) => {
+                heap.release_live(cur);
+                return Err(PatchError::Rt(err));
+            }
+        }
+    }
+    Ok(cur)
 }
 
 pub(crate) fn apply_rank_actions_to_pam_seq(
@@ -262,7 +237,8 @@ fn resolve_mid_elem(heap: &mut RtHeap, mid_old: Word, repl: RankReplace) -> Opti
             heap.release_live(mid_old);
             Some(w)
         }
-        RankReplace::Delete => {
+        RankReplace::Delete(dk) => {
+            heap.release_live(dk);
             heap.release_live(mid_old);
             None
         }
@@ -297,14 +273,15 @@ fn finish_seq_join_mid(
 
 fn build_pam_seq_from_owned_inserts(
     heap: &mut RtHeap,
-    inserts: Vec<(Word, Word)>,
+    inserts: Vec<InsertTriple>,
 ) -> Result<Word, RtError> {
     if inserts.is_empty() {
         return Ok(Word::unit());
     }
     let mut vals: Vec<Word> = Vec::with_capacity(inserts.len());
-    for (k, tup) in inserts {
+    for (k, ok, tup) in inserts {
         heap.release_live(k);
+        heap.release_live(ok);
         vals.push(tup);
     }
     let mut acc = Word::unit();
@@ -360,18 +337,22 @@ pub(crate) fn release_words(heap: &mut RtHeap, words: Vec<Word>) {
     }
 }
 
-pub(crate) fn release_kv_pairs(heap: &mut RtHeap, pairs: Vec<(Word, Word)>) {
-    for (k, v) in pairs {
+pub(crate) fn release_insert_triples(heap: &mut RtHeap, triples: Vec<InsertTriple>) {
+    for (k, ok, tup) in triples {
         heap.release_live(k);
-        heap.release_live(v);
+        heap.release_live(ok);
+        heap.release_live(tup);
     }
 }
 
 pub(crate) fn release_rank_actions(heap: &mut RtHeap, actions: Vec<RankAction>) {
     for a in actions {
-        release_kv_pairs(heap, a.inserts);
-        if let RankReplace::Replace(w) = a.replacement {
-            heap.release_live(w);
+        release_insert_triples(heap, a.inserts);
+        match a.replacement {
+            RankReplace::Keep => {}
+            RankReplace::Replace(w) | RankReplace::Delete(w) => {
+                heap.release_live(w);
+            }
         }
     }
 }

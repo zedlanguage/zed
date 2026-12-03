@@ -6,18 +6,36 @@
 //! backpressure (`drain_until_under_budget` / `drain_for_limit_tracker`) while
 //! keeping [`crate::RtStats`] accounting exact.
 
+use std::alloc::Layout;
 use std::ptr::NonNull;
 
 use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::heap_raw::object_layout;
 use crate::iter_drop::layout_on_cycle;
 use crate::iter_drop_raw::{
-    ChildSource, IntrusiveDropQueue, dealloc_dead_node, dec_header_mut_raw, extract_child_source,
-    read_indexed_child_word,
+    ChildSource, IndexedKind, IntrusiveDropQueue, dealloc_dead_node, dec_header_mut_raw,
+    extract_child_source, read_indexed_child_word,
 };
 use crate::limits::LimitTracker;
 use crate::owned::{OwnedWord, ReleaseError};
 use crate::word::Word;
+
+/// Maximum variable-length child slots scanned per quantum unit on a wide
+/// [`ChildSource::Indexed`] container (`Tuple`, `Array`, `Record`, `Closure`,
+/// `PVecNode`), bounding each `drain_quantum` step strictly to `O(1)` work
+/// independent of container arity (`design/05-01 §2.9(2)`).
+const INDEXED_SLOTS_PER_QUANTUM: usize = 32;
+
+/// Zero-allocation inline resume cursor for a partially scanned wide indexed
+/// container paused between [`RetireQueue::drain_quantum`] calls.
+#[derive(Clone, Copy, Debug)]
+struct ActiveIndexed {
+    ptr: NonNull<RcHeader>,
+    kind: IndexedKind,
+    cursor: usize,
+    len: usize,
+    layout: Layout,
+}
 
 /// Outcome of submitting a value to [`RetireQueue::retire_word`] or
 /// [`RetireQueue::retire_owned`].
@@ -68,14 +86,27 @@ pub struct QuantumDropOutcome {
 ///
 /// Deferred dead nodes remain counted in [`RtHeap::live_objects`] and
 /// [`crate::RtStats::live_bytes`] until actually freed by a drain call so budget
-/// backpressure and leak verification remain exact.
+/// backpressure and leak verification remain exact. Call [`Self::drain_all`]
+/// before dropping a non-empty queue (checked via `debug_assert!` in debug builds
+/// and non-panicking in release).
 #[derive(Debug, Default)]
 pub struct RetireQueue {
     queue: IntrusiveDropQueue,
+    active_indexed: Option<ActiveIndexed>,
     heap_id: Option<u64>,
     total_enqueued: u64,
     total_drained_objects: u64,
     total_drained_bytes: u64,
+}
+
+impl Drop for RetireQueue {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.is_empty(),
+            "RetireQueue dropped with {} pending dead node(s); call drain_all before dropping",
+            self.pending_queued()
+        );
+    }
 }
 
 impl RetireQueue {
@@ -84,6 +115,7 @@ impl RetireQueue {
     pub const fn new() -> Self {
         Self {
             queue: IntrusiveDropQueue::new(),
+            active_indexed: None,
             heap_id: None,
             total_enqueued: 0,
             total_drained_objects: 0,
@@ -105,7 +137,7 @@ impl RetireQueue {
 
     #[inline]
     fn clear_heap_if_empty(&mut self) {
-        if self.queue.is_empty() {
+        if self.is_empty() {
             self.heap_id = None;
         }
     }
@@ -113,13 +145,14 @@ impl RetireQueue {
     /// Returns `true` iff no dead nodes are currently pending on the retire queue.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.queue.is_empty() && self.active_indexed.is_none()
     }
 
-    /// Returns the number of dead container nodes currently linked on the retire queue.
+    /// Returns the number of dead container nodes currently pending on the retire queue
+    /// (including any partially scanned wide indexed container).
     #[must_use]
     pub const fn pending_queued(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + if self.active_indexed.is_some() { 1 } else { 0 }
     }
 
     /// Cumulative count of dead container nodes ever linked onto this retire queue.
@@ -201,19 +234,20 @@ impl RetireQueue {
                 self.drain_quantum(heap, quantum_nodes)?
             } else {
                 DrainStats {
-                    remaining_queued: self.queue.len(),
+                    remaining_queued: self.pending_queued(),
                     ..DrainStats::default()
                 }
             };
         Ok(QuantumDropOutcome {
             enqueue,
             drained,
-            completed: self.queue.is_empty(),
+            completed: self.is_empty(),
         })
     }
 
-    /// Drains at most `max_nodes` queued container nodes from the retire queue in `O(1)`
-    /// work per bounded quantum with zero heap allocation.
+    /// Drains at most `max_nodes` bounded work units from the retire queue in `O(1)`
+    /// work per unit with zero heap allocation (scanning at most
+    /// `INDEXED_SLOTS_PER_QUANTUM` child slots of any wide indexed container per unit).
     pub fn drain_quantum(
         &mut self,
         heap: &mut RtHeap,
@@ -221,11 +255,11 @@ impl RetireQueue {
     ) -> Result<DrainStats, RtError> {
         self.check_heap(heap)?;
         let mut stats = DrainStats::default();
-        let mut popped = 0usize;
-        while popped < max_nodes && self.drain_next_node(heap, &mut stats)? {
-            popped += 1;
+        let mut units = 0usize;
+        while units < max_nodes && self.drain_next_unit(heap, &mut stats)? {
+            units += 1;
         }
-        stats.remaining_queued = self.queue.len();
+        stats.remaining_queued = self.pending_queued();
         Ok(stats)
     }
 
@@ -238,8 +272,8 @@ impl RetireQueue {
     ) -> Result<DrainStats, RtError> {
         self.check_heap(heap)?;
         let mut stats = DrainStats::default();
-        while heap.stats().live_bytes > target_bytes && self.drain_next_node(heap, &mut stats)? {}
-        stats.remaining_queued = self.queue.len();
+        while heap.stats().live_bytes > target_bytes && self.drain_next_unit(heap, &mut stats)? {}
+        stats.remaining_queued = self.pending_queued();
         Ok(stats)
     }
 
@@ -254,7 +288,7 @@ impl RetireQueue {
         match limits.limits().max_heap_bytes {
             Some(cap) => self.drain_until_under_budget(heap, cap as u64),
             None => Ok(DrainStats {
-                remaining_queued: self.queue.len(),
+                remaining_queued: self.pending_queued(),
                 ..DrainStats::default()
             }),
         }
@@ -280,7 +314,7 @@ impl RetireQueue {
             return self.drain_quantum(heap, quantum_nodes);
         }
         Ok(DrainStats {
-            remaining_queued: self.queue.len(),
+            remaining_queued: self.pending_queued(),
             ..DrainStats::default()
         })
     }
@@ -289,8 +323,8 @@ impl RetireQueue {
     pub fn drain_all(&mut self, heap: &mut RtHeap) -> Result<DrainStats, RtError> {
         self.check_heap(heap)?;
         let mut stats = DrainStats::default();
-        while self.drain_next_node(heap, &mut stats)? {}
-        stats.remaining_queued = self.queue.len();
+        while self.drain_next_unit(heap, &mut stats)? {}
+        stats.remaining_queued = self.pending_queued();
         Ok(stats)
     }
 
@@ -327,11 +361,17 @@ impl RetireQueue {
         Ok(RetireEnqueueOutcome::Enqueued { root_bytes: bytes })
     }
 
-    fn drain_next_node(
+    fn drain_next_unit(
         &mut self,
         heap: &mut RtHeap,
         stats: &mut DrainStats,
     ) -> Result<bool, RtError> {
+        if let Some(active) = self.active_indexed.take() {
+            let res = self.step_active_indexed(heap, active, stats);
+            self.clear_heap_if_empty();
+            res?;
+            return Ok(true);
+        }
         let Some(ptr) = self.queue.pop_dead() else {
             return Ok(false);
         };
@@ -364,17 +404,44 @@ impl RetireQueue {
                 }
             }
             ChildSource::Indexed { kind, len } => {
-                for idx in 0..len {
-                    let w = read_indexed_child_word(ptr, kind, idx);
-                    self.visit_child_word(heap, w, stats)?;
-                }
-                dealloc_dead_node(ptr, layout);
-                heap.record_direct_free(bytes);
-                stats.freed_objects += 1;
-                stats.freed_bytes += bytes;
-                self.total_drained_objects += 1;
-                self.total_drained_bytes += bytes;
+                let active = ActiveIndexed {
+                    ptr,
+                    kind,
+                    cursor: 0,
+                    len,
+                    layout,
+                };
+                self.step_active_indexed(heap, active, stats)?;
             }
+        }
+        Ok(())
+    }
+
+    fn step_active_indexed(
+        &mut self,
+        heap: &mut RtHeap,
+        mut active: ActiveIndexed,
+        stats: &mut DrainStats,
+    ) -> Result<(), RtError> {
+        let end = active
+            .cursor
+            .saturating_add(INDEXED_SLOTS_PER_QUANTUM)
+            .min(active.len);
+        for idx in active.cursor..end {
+            let w = read_indexed_child_word(active.ptr, active.kind, idx);
+            self.visit_child_word(heap, w, stats)?;
+        }
+        active.cursor = end;
+        if active.cursor < active.len {
+            self.active_indexed = Some(active);
+        } else {
+            let bytes = active.layout.size() as u64;
+            dealloc_dead_node(active.ptr, active.layout);
+            heap.record_direct_free(bytes);
+            stats.freed_objects += 1;
+            stats.freed_bytes += bytes;
+            self.total_drained_objects += 1;
+            self.total_drained_bytes += bytes;
         }
         Ok(())
     }

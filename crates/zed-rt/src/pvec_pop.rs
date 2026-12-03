@@ -5,6 +5,7 @@ use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
+use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
 use crate::pvec::{MAX_PVEC_DEPTH, PVEC_BITS, PVEC_BRANCH, PVEC_MASK, PVecTarget};
 use crate::word::Word;
 
@@ -15,6 +16,12 @@ impl RtHeap {
     /// by the caller. Uses Perceus in-place reuse when uniquely owned.
     pub(crate) fn pvec_pop_inner(&mut self, old: Word) -> Result<(Word, Word), RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
+        if body.len == 0 {
+            return Err(RtError::OutOfBounds { index: 0, len: 0 });
+        }
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            return self.pvec_pop_chunk_tree(old, body);
+        }
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds { index: 0, len: 0 });
         };

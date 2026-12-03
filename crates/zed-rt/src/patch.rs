@@ -23,10 +23,17 @@ use crate::owned::OwnedWord;
 use crate::pam_types::PamError;
 use crate::word::{Word, builtin_atom};
 
-pub use crate::patch_fn::{DeferredEdit, FunctionOverrideSlot, FunctionPatchOverlay};
+mod heap_fold;
+
+pub(crate) use heap_fold::{HeapFoldSlot, fold_heap_edits};
+pub use heap_fold::{HeapUpdateFn, HeapUpdateOutcome};
+
+pub use crate::patch_fn::{
+    DeferredEdit, DeferredEditChain, FunctionOverrideSlot, FunctionPatchOverlay,
+};
 pub use crate::patch_map::{patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted};
 pub use crate::patch_pmap::patch_pmap_owned;
-pub use crate::patch_seq::{HeapOriginSeq, HeapSeqSpliceEdit, HeapSpliceKey};
+pub use crate::patch_seq::{HeapOriginSeq, HeapSeqSpliceEdit, HeapSpliceKey, SeqReleaseError};
 pub use crate::patch_vec::{patch_pvec_owned, splice_pvec_owned};
 
 /// Canonical atom ID for `#exists` (`#insert` targeting an already-present key).
@@ -66,6 +73,14 @@ impl PatchAtoms {
             missing: PATCH_ATOM_MISSING,
             out_of_bounds: PATCH_ATOM_OUT_OF_BOUNDS,
         }
+    }
+
+    /// Returns `true` iff `atom_id` is one of this configuration's structural
+    /// patch/splice failure atoms (`exists`, `missing`, or `out_of_bounds`).
+    #[inline]
+    #[must_use]
+    pub const fn is_failure_atom(self, atom_id: u32) -> bool {
+        atom_id == self.exists || atom_id == self.missing || atom_id == self.out_of_bounds
     }
 }
 
@@ -141,23 +156,6 @@ pub enum HeapEditOp<'a, U> {
     Delete,
     /// `#update(u)` — requires presence and applies `u`, else `#missing`.
     Update(U),
-}
-
-/// Heap-aware `#update` callback operating on a live [`OwnedWord`] and returning a fresh [`OwnedWord`].
-pub trait HeapUpdateFn {
-    /// Evaluates the update on `old`. Returning a bare atom `OwnedWord::atom(id)` keeps
-    /// that loose failure atom in-place inside the updated collection.
-    fn apply_heap_update(&self, heap: &mut RtHeap, old: &OwnedWord) -> Result<OwnedWord, RtError>;
-}
-
-impl<F> HeapUpdateFn for F
-where
-    F: Fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>,
-{
-    #[inline]
-    fn apply_heap_update(&self, heap: &mut RtHeap, old: &OwnedWord) -> Result<OwnedWord, RtError> {
-        self(heap, old)
-    }
 }
 
 /// Single ranked edit targeting an implicit key.
@@ -292,6 +290,20 @@ pub fn fold_ranked_edits<V: Clone, U: UpdateFn<V>>(
     edits: &[&EditOp<V, U>],
     atoms: PatchAtoms,
 ) -> FoldSlot<V> {
+    fold_ranked_edits_iter(initial, edits.iter().copied(), atoms)
+}
+
+/// Zero-allocation iterator form of [`fold_ranked_edits`].
+pub fn fold_ranked_edits_iter<'a, V, U, I>(
+    initial: FoldSlot<V>,
+    edits: I,
+    atoms: PatchAtoms,
+) -> FoldSlot<V>
+where
+    V: Clone + 'a,
+    U: UpdateFn<V> + 'a,
+    I: IntoIterator<Item = &'a EditOp<V, U>>,
+{
     let mut state = initial;
     for edit in edits {
         state = match (state, edit) {
@@ -403,94 +415,4 @@ pub(crate) fn wrap_word(heap: &RtHeap, word: Word) -> OwnedWord {
     } else {
         OwnedWord::scalar_unchecked(word)
     }
-}
-
-pub(crate) enum HeapFoldSlot {
-    Absent,
-    Present(Word),
-    Failed(u32),
-}
-
-impl HeapFoldSlot {
-    pub(crate) fn release(self, heap: &mut RtHeap) {
-        if let Self::Present(w) = self {
-            heap.release_live(w);
-        }
-    }
-}
-
-pub(crate) fn fold_heap_edits<U: HeapUpdateFn>(
-    heap: &mut RtHeap,
-    initial: Option<Word>,
-    edits: &[HeapEditOp<'_, U>],
-    atoms: PatchAtoms,
-) -> Result<HeapFoldSlot, PatchError> {
-    let mut state = match initial {
-        Some(w) if w.is_atom() => HeapFoldSlot::Failed(w.as_atom().unwrap_or(atoms.missing)),
-        Some(w) => HeapFoldSlot::Present(w),
-        None => HeapFoldSlot::Absent,
-    };
-    for op in edits {
-        match op {
-            HeapEditOp::Set(val_owned) => {
-                let vw = val_owned.as_raw_word();
-                state.release(heap);
-                if vw.is_atom() {
-                    state = HeapFoldSlot::Failed(vw.as_atom().unwrap_or(atoms.missing));
-                } else {
-                    heap.retain_live(vw);
-                    state = HeapFoldSlot::Present(vw);
-                }
-            }
-            HeapEditOp::Insert(val_owned) => match state {
-                HeapFoldSlot::Absent => {
-                    let vw = val_owned.as_raw_word();
-                    if vw.is_atom() {
-                        state = HeapFoldSlot::Failed(vw.as_atom().unwrap_or(atoms.exists));
-                    } else {
-                        heap.retain_live(vw);
-                        state = HeapFoldSlot::Present(vw);
-                    }
-                }
-                HeapFoldSlot::Present(prev) => {
-                    heap.release_live(prev);
-                    state = HeapFoldSlot::Failed(atoms.exists);
-                }
-                HeapFoldSlot::Failed(id) => state = HeapFoldSlot::Failed(id),
-            },
-            HeapEditOp::Delete => match state {
-                HeapFoldSlot::Present(prev) => {
-                    heap.release_live(prev);
-                    state = HeapFoldSlot::Absent;
-                }
-                HeapFoldSlot::Absent => state = HeapFoldSlot::Failed(atoms.missing),
-                HeapFoldSlot::Failed(id) => state = HeapFoldSlot::Failed(id),
-            },
-            HeapEditOp::Update(u) => match state {
-                HeapFoldSlot::Present(prev) => {
-                    let prev_owned = wrap_word(heap, prev);
-                    let res = u.apply_heap_update(heap, &prev_owned);
-                    let prev_raw = prev_owned.into_raw_word();
-                    heap.release_live(prev_raw);
-                    let next_owned = res?;
-                    let next_w = match heap.check_owned(&next_owned) {
-                        Ok(w) => w,
-                        Err(err) => {
-                            let _ = heap.release(next_owned);
-                            return Err(PatchError::Rt(err));
-                        }
-                    };
-                    let _ = next_owned.into_raw_word();
-                    if next_w.is_atom() {
-                        state = HeapFoldSlot::Failed(next_w.as_atom().unwrap_or(atoms.missing));
-                    } else {
-                        state = HeapFoldSlot::Present(next_w);
-                    }
-                }
-                HeapFoldSlot::Absent => state = HeapFoldSlot::Failed(atoms.missing),
-                HeapFoldSlot::Failed(id) => state = HeapFoldSlot::Failed(id),
-            },
-        }
-    }
-    Ok(state)
 }

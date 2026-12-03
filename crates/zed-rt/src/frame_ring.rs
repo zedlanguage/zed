@@ -5,7 +5,7 @@
 //! [`RtHeap`]'s reference-counted primitives with strict RC conservation and
 //! transactional OOM rollback (`live_objects() == 0` on clear/OOM).
 
-use std::mem::size_of;
+use std::alloc::Layout;
 
 use thiserror::Error;
 
@@ -13,7 +13,12 @@ use crate::heap::{RtError, RtHeap};
 use crate::owned::OwnedWord;
 use crate::word::Word;
 
+mod release;
+
 pub use crate::frame_ring_ops::FrameBank;
+pub use release::{FrameBankReleaseError, FrameRingReleaseError};
+
+const STACK_SLOT_FAST_CAP: usize = 8;
 
 /// Physical retention strategy backing a [`FrameRing`] or one variable inside a [`FrameBank`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +111,12 @@ pub struct FrameRing {
     /// (`sentinels[len - d]` corresponds to frame `-d`, `1 <= d <= sentinel_count`).
     pub(crate) sentinels: Vec<Word>,
     pub(crate) sentinel_count: usize,
+    /// Total host bytes currently reserved against the owning [`RtHeap`] budget
+    /// (covering both `FullHistory` storage and preloaded `sentinels`).
+    pub(crate) reserved_bytes: usize,
+    /// Pre-reserved scratch buffer for wide (`> 8` slots) owned/ref pushes so
+    /// steady-state commits perform zero heap allocations.
+    pub(crate) scratch: Vec<Word>,
 }
 
 impl FrameRing {
@@ -135,19 +146,34 @@ impl FrameRing {
         };
         let total_words = prealloc_frames
             .checked_mul(slot_count)
-            .filter(|&w| w.checked_mul(size_of::<Word>()).is_some())
             .ok_or(FrameRingError::CapacityOverflow)?;
+        let _ = Layout::array::<Word>(total_words).map_err(|_| FrameRingError::CapacityOverflow)?;
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(total_words)
+            .map_err(|_| FrameRingError::CapacityOverflow)?;
+        storage.resize(total_words, Word::unit());
+        let mut scratch = Vec::new();
+        if slot_count > STACK_SLOT_FAST_CAP {
+            let _ =
+                Layout::array::<Word>(slot_count).map_err(|_| FrameRingError::CapacityOverflow)?;
+            scratch
+                .try_reserve_exact(slot_count)
+                .map_err(|_| FrameRingError::CapacityOverflow)?;
+        }
         Ok(Self {
             retention,
             slot_count,
             cap_frames,
             heap_id: 0,
-            storage: vec![Word::unit(); total_words],
+            storage,
             head: 0,
             retained: 0,
             total_committed: 0,
             sentinels: Vec::new(),
             sentinel_count: 0,
+            reserved_bytes: 0,
+            scratch,
         })
     }
 
@@ -204,41 +230,29 @@ impl FrameRing {
     /// and evicting/releasing the oldest frame when at capacity.
     ///
     /// On error (slot mismatch, cross-heap mismatch, or OOM), the ring and heap
-    /// remain unmodified with zero leaked references.
+    /// remain unmodified with zero leaked references. Performs zero steady-state
+    /// allocations across all slot counts (`<= 8` stack fast path, `> 8` reusable scratch).
     pub fn push_frame(
         &mut self,
         heap: &mut RtHeap,
         slots: &[OwnedWord],
     ) -> Result<(), FrameRingError> {
         self.check_slot_len(slots.len())?;
-        let mut raw = [Word::unit(); 8];
-        if slots.len() <= raw.len() {
-            for (i, item) in slots.iter().enumerate() {
-                raw[i] = self.check_owned_for_ring(heap, item)?;
-            }
-            self.push_validated_words(heap, &raw[..slots.len()])
-        } else {
-            let mut buf = Vec::with_capacity(slots.len());
-            for item in slots {
-                buf.push(self.check_owned_for_ring(heap, item)?);
-            }
-            self.push_validated_words(heap, &buf)
-        }
+        self.with_checked_slots(heap, slots.iter(), Self::push_validated_words)
     }
 
     /// Commits one frame from borrowed [`OwnedWord`] references (`&[&OwnedWord]`,
     /// matching [`RtHeap::alloc_tuple_owned`]) without moving caller handles.
+    ///
+    /// Uses the zero-allocation stack fast path for `<= 8` slots and the reusable
+    /// scratch buffer for wider frames.
     pub fn push_owned_refs(
         &mut self,
         heap: &mut RtHeap,
         slots: &[&OwnedWord],
     ) -> Result<(), FrameRingError> {
         self.check_slot_len(slots.len())?;
-        let mut raw = Vec::with_capacity(slots.len());
-        for &item in slots {
-            raw.push(self.check_owned_for_ring(heap, item)?);
-        }
-        self.push_validated_words(heap, &raw)
+        self.with_checked_slots(heap, slots.iter().copied(), Self::push_validated_words)
     }
 
     /// Commits one frame of immediate scalar [`Word`]s with zero heap allocation
@@ -267,11 +281,38 @@ impl FrameRing {
         slots: &[OwnedWord],
     ) -> Result<(), FrameRingError> {
         self.check_slot_len(slots.len())?;
-        let mut raw = Vec::with_capacity(slots.len());
-        for item in slots {
-            raw.push(self.check_owned_for_ring(heap, item)?);
+        self.with_checked_slots(heap, slots.iter(), Self::push_validated_sentinel)
+    }
+
+    fn with_checked_slots<'a, I, F>(
+        &mut self,
+        heap: &mut RtHeap,
+        iter: I,
+        commit: F,
+    ) -> Result<(), FrameRingError>
+    where
+        I: ExactSizeIterator<Item = &'a OwnedWord>,
+        F: FnOnce(&mut Self, &mut RtHeap, &[Word]) -> Result<(), FrameRingError>,
+    {
+        let len = iter.len();
+        if len <= STACK_SLOT_FAST_CAP {
+            let mut raw = [Word::unit(); STACK_SLOT_FAST_CAP];
+            for (i, item) in iter.enumerate() {
+                raw[i] = self.check_owned_for_ring(heap, item)?;
+            }
+            return commit(self, heap, &raw[..len]);
         }
-        self.push_validated_sentinel(heap, &raw)
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let res = (|| {
+            for item in iter {
+                scratch.push(self.check_owned_for_ring(heap, item)?);
+            }
+            commit(self, heap, &scratch)
+        })();
+        scratch.clear();
+        self.scratch = scratch;
+        res
     }
 
     /// Preloads one scalar-only negative boundary sentinel frame before step `0`.
@@ -287,52 +328,6 @@ impl FrameRing {
             }
         }
         self.push_validated_sentinel(heap, slots)
-    }
-
-    /// Releases every heap word retained by committed frames, live `InPlaceZero`
-    /// storage, and negative sentinels, resetting the ring to empty.
-    pub fn clear(&mut self, heap: &mut RtHeap) -> Result<(), FrameRingError> {
-        self.check_ring_heap(heap)?;
-        match self.retention {
-            FrameRetention::InPlaceZero => {
-                if self.total_committed > 0 {
-                    for slot in &mut self.storage {
-                        let old = *slot;
-                        *slot = Word::unit();
-                        heap.release_live(old);
-                    }
-                }
-            }
-            FrameRetention::FixedRing(_) | FrameRetention::BoundedHistory(_) => {
-                for i in 0..self.retained {
-                    let phys = self.phys_index_for_rel(i + 1);
-                    let base = phys * self.slot_count;
-                    for slot in &mut self.storage[base..base + self.slot_count] {
-                        let old = *slot;
-                        *slot = Word::unit();
-                        heap.release_live(old);
-                    }
-                }
-            }
-            FrameRetention::FullHistory => {
-                for w in self.storage.drain(..) {
-                    heap.release_live(w);
-                }
-            }
-        }
-        for w in self.sentinels.drain(..) {
-            heap.release_live(w);
-        }
-        self.head = 0;
-        self.retained = 0;
-        self.total_committed = 0;
-        self.sentinel_count = 0;
-        Ok(())
-    }
-
-    /// Consumes this ring and releases all retained heap objects into `heap`.
-    pub fn release_into(mut self, heap: &mut RtHeap) -> Result<(), FrameRingError> {
-        self.clear(heap)
     }
 
     pub(crate) fn check_slot_len(&self, actual: usize) -> Result<(), FrameRingError> {
@@ -374,98 +369,6 @@ impl FrameRing {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn check_full_history_budget(&self, heap: &RtHeap) -> Result<(), FrameRingError> {
-        if self.retention != FrameRetention::FullHistory || self.slot_count == 0 {
-            return Ok(());
-        }
-        let next_bytes = self
-            .retained
-            .saturating_add(1)
-            .saturating_mul(self.slot_count)
-            .saturating_mul(size_of::<Word>());
-        heap.check_budget(next_bytes)?;
-        Ok(())
-    }
-
-    pub(crate) fn push_validated_words(
-        &mut self,
-        heap: &mut RtHeap,
-        words: &[Word],
-    ) -> Result<(), FrameRingError> {
-        self.check_ring_heap(heap)?;
-        self.check_full_history_budget(heap)?;
-        retain_slice_atomic(heap, words)?;
-        self.commit_retained_words(heap, words);
-        Ok(())
-    }
-
-    pub(crate) fn commit_retained_words(&mut self, heap: &mut RtHeap, words: &[Word]) {
-        self.record_heap_id(heap, words);
-        match self.retention {
-            FrameRetention::InPlaceZero => {
-                let had_live = self.total_committed > 0;
-                for (dst, &new_w) in self.storage.iter_mut().zip(words.iter()) {
-                    let old_w = *dst;
-                    *dst = new_w;
-                    if had_live {
-                        heap.release_live(old_w);
-                    }
-                }
-                self.total_committed = self.total_committed.saturating_add(1);
-            }
-            FrameRetention::FixedRing(_) | FrameRetention::BoundedHistory(_) => {
-                let phys = self.head;
-                let base = phys * self.slot_count;
-                let evicting = self.retained == self.cap_frames;
-                for (dst, &new_w) in self.storage[base..base + self.slot_count]
-                    .iter_mut()
-                    .zip(words.iter())
-                {
-                    let old_w = *dst;
-                    *dst = new_w;
-                    if evicting {
-                        heap.release_live(old_w);
-                    }
-                }
-                self.head = (self.head + 1) % self.cap_frames;
-                if !evicting {
-                    self.retained += 1;
-                }
-                self.total_committed = self.total_committed.saturating_add(1);
-            }
-            FrameRetention::FullHistory => {
-                self.storage.extend_from_slice(words);
-                self.retained += 1;
-                self.total_committed = self.total_committed.saturating_add(1);
-            }
-        }
-    }
-
-    fn push_validated_sentinel(
-        &mut self,
-        heap: &mut RtHeap,
-        words: &[Word],
-    ) -> Result<(), FrameRingError> {
-        self.check_ring_heap(heap)?;
-        let next_bytes = self
-            .sentinels
-            .len()
-            .saturating_add(self.slot_count)
-            .saturating_mul(size_of::<Word>());
-        heap.check_budget(next_bytes)?;
-        retain_slice_atomic(heap, words)?;
-        self.record_heap_id(heap, words);
-        self.sentinels.extend_from_slice(words);
-        self.sentinel_count += 1;
-        Ok(())
-    }
-
-    fn record_heap_id(&mut self, heap: &RtHeap, words: &[Word]) {
-        if self.heap_id == 0 && words.iter().any(|w| w.is_heap_ptr()) {
-            self.heap_id = heap.heap_id();
-        }
     }
 
     #[must_use]

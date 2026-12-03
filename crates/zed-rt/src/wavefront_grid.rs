@@ -2,19 +2,22 @@
 //! execution, and Corpus `#3` Levenshtein edit-distance parity drivers
 //! (`R4-01b/par-seq-upd`).
 
+pub(crate) mod geom;
+
 use crate::heartbeat::HeartbeatScheduler;
 use crate::wavefront::{
     CellOutcome, DpDep2D, SkewSchedule2D, WavefrontError, merge_first_fail, par_indexed_slice_mut,
     plan_wavefront_skew_2d, tile_middle_unswitch_boundaries_2d,
 };
+use geom::WaveGeom;
 
 /// Executes a 2D `rows x cols` DP grid wave-by-wave along validated skewed
-/// hyperplanes `w(r, c) = a * r + b * c` (`a >= 1, b >= 1`).
-///
-/// Every cell `(r, c)` on hyperplane `w` reads exclusively from strictly earlier
-/// hyperplanes (`< w`), so cells within each hyperplane execute independently over
-/// `sched`. On any [`CellOutcome::FailAtom`], wave `w` is NOT committed to `grid`
-/// and the lexicographically smallest `(wave, r * cols + c, atom_id)` is returned.
+/// hyperplanes `w(r, c) = a * r + b * c` (`a >= 1, b >= 1`), jumping directly
+/// between occupied hyperplanes (`0` empty-wave scans) and partitioning each
+/// occupied hyperplane into `(schedule.tile_rows, schedule.tile_cols)` tile
+/// blocks for cache locality while preserving bit-identical results and
+/// lexicographically first `(wave, r * cols + c, atom_id)` failure precedence
+/// across `1, 2, 4, 8` workers.
 pub fn wavefront_grid_step<T, F>(
     sched: Option<&HeartbeatScheduler>,
     rows: usize,
@@ -33,32 +36,28 @@ where
     if rows == 0 || cols == 0 || grid.len() != expected {
         return Err(WavefrontError::InvalidGridDims { rows, cols });
     }
-    let total_waves = schedule.checked_total_waves(rows, cols)?;
+    let _total_waves = schedule.checked_total_waves(rows, cols)?;
+    let geom = WaveGeom::new(rows, cols, schedule);
     let max_wave_len = rows.min(cols);
     let mut coords: Vec<(usize, usize)> = Vec::with_capacity(max_wave_len);
     let mut wave_vals: Vec<T> = Vec::with_capacity(max_wave_len);
+    let mut tile_spans: Vec<(usize, usize)> = Vec::with_capacity(max_wave_len.min(64));
 
-    for wave in 0..total_waves {
+    let mut w_prime = 0u128;
+    while let Some(occ_prime) = geom.next_occupied_wave(w_prime) {
+        let wave = (occ_prime * geom.g) as usize;
         coords.clear();
-        collect_wave_coords(rows, cols, schedule, wave as i64, &mut coords);
-        if coords.is_empty() {
-            continue;
-        }
+        geom.collect_wave_coords(occ_prime, &mut coords);
         wave_vals.clear();
         wave_vals.resize(coords.len(), T::default());
+        partition_wave_tiles(
+            &coords,
+            schedule.tile_rows,
+            schedule.tile_cols,
+            &mut tile_spans,
+        );
 
-        let grid_ro: &[T] = grid;
-        let coords_ro: &[(usize, usize)] = &coords;
-        let fail = par_indexed_slice_mut(sched, 0, &mut wave_vals, &|pos, slot| {
-            let (r, c) = coords_ro[pos];
-            match eval_cell(r, c, grid_ro) {
-                CellOutcome::Ok(v) => {
-                    *slot = v;
-                    None
-                }
-                CellOutcome::FailAtom(atom) => Some(atom),
-            }
-        });
+        let fail = eval_tiled_wave(sched, grid, &coords, &tile_spans, &mut wave_vals, eval_cell);
         if let Some((pos, atom_id)) = fail {
             let (r, c) = coords[pos];
             return Err(WavefrontError::FailureAtom {
@@ -67,40 +66,77 @@ where
                 atom_id,
             });
         }
-        for (&(r, c), &val) in coords.iter().zip(wave_vals.iter()) {
-            grid[r * cols + c] = val;
+        for &(start, end) in &tile_spans {
+            for pos in start..end {
+                let (r, c) = coords[pos];
+                grid[r * cols + c] = wave_vals[pos];
+            }
         }
+        w_prime = occ_prime + 1;
     }
     Ok(())
 }
 
-/// Collects all `(r, c)` on hyperplane `a * r + b * c == w` in strictly increasing `r` order.
-fn collect_wave_coords(
-    rows: usize,
-    cols: usize,
-    schedule: SkewSchedule2D,
-    w: i64,
-    out: &mut Vec<(usize, usize)>,
+fn partition_wave_tiles(
+    coords: &[(usize, usize)],
+    tile_rows: usize,
+    tile_cols: usize,
+    spans: &mut Vec<(usize, usize)>,
 ) {
-    let a = i128::from(schedule.a);
-    let b = i128::from(schedule.b);
-    let w128 = i128::from(w);
-    let max_col_contrib = b * ((cols - 1) as i128);
-    let r_min = if w128 > max_col_contrib {
-        ((w128 - max_col_contrib + a - 1) / a) as usize
-    } else {
-        0
-    };
-    let r_max = ((w128 / a) as usize).min(rows - 1);
-    for r in r_min..=r_max {
-        let rem = w128 - a * (r as i128);
-        if rem >= 0 && rem % b == 0 {
-            let c = (rem / b) as usize;
-            if c < cols {
-                out.push((r, c));
+    spans.clear();
+    if coords.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    let mut cur_tile = (coords[0].0 / tile_rows, coords[0].1 / tile_cols);
+    for (idx, &(r, c)) in coords.iter().enumerate().skip(1) {
+        let tile = (r / tile_rows, c / tile_cols);
+        if tile != cur_tile {
+            spans.push((start, idx));
+            start = idx;
+            cur_tile = tile;
+        }
+    }
+    spans.push((start, coords.len()));
+}
+
+fn eval_tiled_wave<T, F>(
+    sched: Option<&HeartbeatScheduler>,
+    grid: &[T],
+    coords: &[(usize, usize)],
+    tile_spans: &[(usize, usize)],
+    wave_vals: &mut [T],
+    eval_cell: &F,
+) -> Option<(usize, u32)>
+where
+    T: Copy + Send + Sync,
+    F: Fn(usize, usize, &[T]) -> CellOutcome<T> + Sync,
+{
+    if sched.is_some() && coords.len() >= crate::wavefront::PAR_CELL_THRESHOLD {
+        return par_indexed_slice_mut(sched, 0, wave_vals, &|pos, slot| {
+            let (r, c) = coords[pos];
+            match eval_cell(r, c, grid) {
+                CellOutcome::Ok(v) => {
+                    *slot = v;
+                    None
+                }
+                CellOutcome::FailAtom(atom) => Some(atom),
+            }
+        });
+    }
+    let mut first_fail: Option<(usize, u32)> = None;
+    for &(start, end) in tile_spans {
+        for pos in start..end {
+            let (r, c) = coords[pos];
+            match eval_cell(r, c, grid) {
+                CellOutcome::Ok(v) => wave_vals[pos] = v,
+                CellOutcome::FailAtom(atom) => {
+                    first_fail = merge_first_fail(first_fail, Some((pos, atom)));
+                }
             }
         }
     }
+    first_fail
 }
 
 /// Grid dimensions and boundary halo widths for [`wavefront_stencil_2d_step`].

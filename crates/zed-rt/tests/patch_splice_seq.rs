@@ -500,7 +500,10 @@ fn origin_seq_patch_splice_wb_invariants_and_oom() -> TestResult {
     {
         let mut tmp_h = RtHeap::new();
         let tmp_seq = HeapOriginSeq::empty(&mut tmp_h)?;
-        assert!(tmp_seq.release(&mut other_h).is_err());
+        let err = tmp_seq.release(&mut other_h).unwrap_err();
+        let (recovered, _rt_err) = err.into_parts();
+        recovered.release(&mut tmp_h)?;
+        assert_eq!(tmp_h.live_objects(), 0);
     }
     assert!(HeapOriginSeq::from_entries(&mut h2, &[(&f_key, &va)]).is_err());
     assert!(HeapOriginSeq::from_entries(&mut h2, &[(&ka, &f_key)]).is_err());

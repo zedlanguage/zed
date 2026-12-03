@@ -69,6 +69,7 @@ struct ResourceEntry<C> {
     label: &'static str,
     deps: Vec<ResourceId>,
     active_dependents: usize,
+    active_pos: usize,
     released: bool,
     finalizer: Option<FinalizerFn<C>>,
 }
@@ -77,11 +78,16 @@ struct ResourceEntry<C> {
 ///
 /// An edge `dependent -> dependency` guarantees `dependent` is finalized strictly before
 /// `dependency` (`design/05-01 §2.3`). Ready-heap capacity is reserved during [`Self::register`]
-/// so [`Self::release_all`] executes with **zero heap allocation** during shutdown.
+/// so [`Self::release_all`] executes in `O(active)` time with **zero heap allocation**
+/// during shutdown.
 pub struct ResourceFinalizerRegistry<C = ()> {
     entries: Vec<ResourceEntry<C>>,
+    active_ids: Vec<ResourceId>,
     active_count: usize,
     ready_heap: BinaryHeap<ResourceId>,
+    visit_marks: Vec<u32>,
+    visit_epoch: u32,
+    visit_stack: Vec<ResourceId>,
 }
 
 impl<C> Default for ResourceFinalizerRegistry<C> {
@@ -105,8 +111,12 @@ impl<C> ResourceFinalizerRegistry<C> {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            active_ids: Vec::new(),
             active_count: 0,
             ready_heap: BinaryHeap::new(),
+            visit_marks: Vec::new(),
+            visit_epoch: 0,
+            visit_stack: Vec::new(),
         }
     }
 
@@ -181,10 +191,13 @@ impl<C> ResourceFinalizerRegistry<C> {
         for &dep in &unique_deps {
             self.entries[dep.0 as usize].active_dependents += 1;
         }
+        let active_pos = self.active_ids.len();
+        self.active_ids.push(id);
         self.entries.push(ResourceEntry {
             label,
             deps: unique_deps,
             active_dependents: 0,
+            active_pos,
             released: false,
             finalizer: Some(finalizer),
         });
@@ -267,6 +280,7 @@ impl<C> ResourceFinalizerRegistry<C> {
         let finalizer = self.entries[idx].finalizer.take();
         self.entries[idx].released = true;
         self.active_count -= 1;
+        self.remove_active(idx);
         let dep_len = self.entries[idx].deps.len();
         for di in 0..dep_len {
             let dep_idx = self.entries[idx].deps[di].0 as usize;
@@ -305,9 +319,10 @@ impl<C> ResourceFinalizerRegistry<C> {
             return 0;
         }
         self.ready_heap.clear();
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for &id in &self.active_ids {
+            let entry = &self.entries[id.0 as usize];
             if !entry.released && entry.active_dependents == 0 {
-                self.ready_heap.push(ResourceId(idx as u32));
+                self.ready_heap.push(id);
             }
         }
         let mut released = 0usize;
@@ -317,11 +332,7 @@ impl<C> ResourceFinalizerRegistry<C> {
             let finalizer = self.entries[idx].finalizer.take();
             self.entries[idx].released = true;
             self.active_count -= 1;
-            if let Some(f) = finalizer {
-                f(ctx);
-            }
-            on_release(id, label);
-            released += 1;
+            self.remove_active(idx);
             let dep_len = self.entries[idx].deps.len();
             for di in 0..dep_len {
                 let dep_id = self.entries[idx].deps[di];
@@ -331,28 +342,63 @@ impl<C> ResourceFinalizerRegistry<C> {
                     self.ready_heap.push(dep_id);
                 }
             }
+            if let Some(f) = finalizer {
+                f(ctx);
+            }
+            on_release(id, label);
+            released += 1;
         }
         released
     }
 
-    fn reaches_iteratively(&self, start: ResourceId, target: ResourceId) -> bool {
-        let mut visited = vec![false; self.entries.len()];
-        let mut stack = vec![start];
-        while let Some(cur) = stack.pop() {
+    #[inline]
+    fn remove_active(&mut self, idx: usize) {
+        let pos = self.entries[idx].active_pos;
+        let _ = self.active_ids.swap_remove(pos);
+        if pos < self.active_ids.len() {
+            let moved = self.active_ids[pos];
+            self.entries[moved.0 as usize].active_pos = pos;
+        }
+        self.entries[idx].active_pos = usize::MAX;
+    }
+
+    fn reaches_iteratively(&mut self, start: ResourceId, target: ResourceId) -> bool {
+        if self.entries[target.0 as usize].active_dependents == 0
+            || self.entries[start.0 as usize].deps.is_empty()
+        {
+            return false;
+        }
+        if self.visit_marks.len() < self.entries.len() {
+            self.visit_marks.resize(self.entries.len(), 0);
+        }
+        let epoch = self.next_visit_epoch();
+        self.visit_stack.clear();
+        self.visit_stack.push(start);
+        while let Some(cur) = self.visit_stack.pop() {
             if cur == target {
                 return true;
             }
             let idx = cur.0 as usize;
-            if visited[idx] {
+            if self.visit_marks[idx] == epoch {
                 continue;
             }
-            visited[idx] = true;
+            self.visit_marks[idx] = epoch;
             for &next in &self.entries[idx].deps {
-                if !visited[next.0 as usize] {
-                    stack.push(next);
+                if self.visit_marks[next.0 as usize] != epoch {
+                    self.visit_stack.push(next);
                 }
             }
         }
         false
+    }
+
+    #[inline]
+    fn next_visit_epoch(&mut self) -> u32 {
+        self.visit_epoch = self.visit_epoch.wrapping_add(1);
+        if self.visit_epoch == 0 {
+            self.visit_marks.fill(0);
+            self.visit_epoch = 1;
+        }
+        self.visit_epoch
     }
 }

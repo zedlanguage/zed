@@ -4,7 +4,9 @@
 
 use std::marker::PhantomData;
 
-use crate::frame_ring::{FrameRetention, FrameRing, FrameRingError, retain_slice_atomic};
+use crate::frame_ring::{
+    FrameBankReleaseError, FrameRetention, FrameRing, FrameRingError, retain_slice_atomic,
+};
 use crate::heap::RtHeap;
 use crate::owned::{OwnedWord, WordRef};
 use crate::word::{Word, builtin_atom};
@@ -294,7 +296,7 @@ impl FrameBank {
     }
 
     /// Commits one step atomically across all variables (validating every variable's
-    /// heap provenance and `FullHistory` budget before mutating any ring).
+    /// heap provenance and reserving unified `FullHistory` budget before mutating any ring).
     pub fn push_step(
         &mut self,
         heap: &mut RtHeap,
@@ -311,11 +313,12 @@ impl FrameBank {
             ring.check_ring_heap(heap)?;
             raw.push(ring.check_owned_for_ring(heap, val)?);
         }
-        self.check_combined_full_history_budget(heap)?;
-        retain_slice_atomic(heap, &raw)?;
-        for (ring, &w) in self.vars.iter_mut().zip(raw.iter()) {
-            ring.commit_retained_words(heap, &[w]);
+        let total_delta = self.reserve_combined_full_history_budget(heap)?;
+        if let Err(err) = retain_slice_atomic(heap, &raw) {
+            heap.release_host_bytes(total_delta);
+            return Err(err);
         }
+        self.commit_bank_words(heap, &raw);
         Ok(())
     }
 
@@ -338,10 +341,8 @@ impl FrameBank {
                 return Err(FrameRingError::HeapWordRequiresOwned);
             }
         }
-        self.check_combined_full_history_budget(heap)?;
-        for (ring, &w) in self.vars.iter_mut().zip(values.iter()) {
-            ring.commit_retained_words(heap, &[w]);
-        }
+        let _ = self.reserve_combined_full_history_budget(heap)?;
+        self.commit_bank_words(heap, values);
         Ok(())
     }
 
@@ -382,31 +383,65 @@ impl FrameBank {
         Ok(wrap_word(heap, arr))
     }
 
-    /// Releases all heap objects held across every variable ring.
+    /// Releases all heap objects and reserved host bytes held across every variable ring.
+    ///
+    /// Pre-validates every variable ring against `heap` before mutating so a
+    /// [`FrameRingError::CrossHeapMismatch`] leaves the bank completely untouched.
     pub fn clear(&mut self, heap: &mut RtHeap) -> Result<(), FrameRingError> {
+        for ring in &self.vars {
+            ring.check_ring_heap(heap)?;
+        }
         for ring in &mut self.vars {
             ring.clear(heap)?;
         }
         Ok(())
     }
 
-    /// Consumes this bank and releases all retained heap objects into `heap`.
-    pub fn release_into(mut self, heap: &mut RtHeap) -> Result<(), FrameRingError> {
-        self.clear(heap)
+    /// Consumes this bank and releases all retained heap objects and reserved host
+    /// bytes into `heap`. On error (such as [`FrameRingError::CrossHeapMismatch`]),
+    /// returns the unmodified bank inside [`FrameBankReleaseError`] so the caller
+    /// can recover and release it on its true owning heap.
+    pub fn release_into(mut self, heap: &mut RtHeap) -> Result<(), FrameBankReleaseError> {
+        match self.clear(heap) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(FrameBankReleaseError { bank: self, error }),
+        }
     }
 
-    fn check_combined_full_history_budget(&self, heap: &RtHeap) -> Result<(), FrameRingError> {
-        let mut total_words = 0usize;
+    fn reserve_combined_full_history_budget(
+        &mut self,
+        heap: &mut RtHeap,
+    ) -> Result<usize, FrameRingError> {
+        let mut total_delta = 0usize;
         for ring in &self.vars {
-            if ring.retention == FrameRetention::FullHistory {
-                total_words = total_words.saturating_add(ring.retained.saturating_add(1));
+            let delta = ring.full_history_frame_bytes()?;
+            total_delta = total_delta
+                .checked_add(delta)
+                .ok_or(FrameRingError::CapacityOverflow)?;
+        }
+        heap.reserve_host_bytes(total_delta)?;
+        for ring in &mut self.vars {
+            if ring.retention == FrameRetention::FullHistory && ring.storage.try_reserve(1).is_err()
+            {
+                heap.release_host_bytes(total_delta);
+                return Err(FrameRingError::CapacityOverflow);
             }
         }
-        if total_words > 0 {
-            let total_bytes = total_words.saturating_mul(std::mem::size_of::<Word>());
-            heap.check_budget(total_bytes)?;
+        Ok(total_delta)
+    }
+
+    fn commit_bank_words(&mut self, heap: &mut RtHeap, words: &[Word]) {
+        let word_bytes = std::mem::size_of::<Word>();
+        let hid = heap.heap_id();
+        for (ring, &w) in self.vars.iter_mut().zip(words.iter()) {
+            if ring.retention == FrameRetention::FullHistory {
+                ring.reserved_bytes = ring.reserved_bytes.saturating_add(word_bytes);
+                if ring.heap_id == 0 {
+                    ring.heap_id = hid;
+                }
+            }
+            ring.commit_retained_words(heap, &[w]);
         }
-        Ok(())
     }
 }
 

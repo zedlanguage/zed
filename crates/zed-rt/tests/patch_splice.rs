@@ -387,11 +387,11 @@ fn heap_pmap_atom_sticky_cross_heap_and_empty_absent_edges() -> TestResult {
     let k1 = heap.alloc_rope_str_owned("a1")?;
     let k2 = heap.alloc_rope_str_owned("a2")?;
     let k3 = heap.alloc_rope_str_owned("a3")?;
-    let v_atom = OwnedWord::atom(555);
+    let v_fail_atom = OwnedWord::atom(atoms.exists);
     let v_ok = heap.alloc_rope_str_owned("ok")?;
-    let base = heap.alloc_pmap_owned(&[(&k1, &v_atom)])?;
+    let base = heap.alloc_pmap_owned(&[(&k1, &v_fail_atom)])?;
 
-    // Sticky Failed branches in fold_heap_edits (existing bare atom -> insert/delete/update) + update on Absent
+    // Sticky Failed branches in fold_heap_edits (existing structural failure atom -> insert/delete/update) + update on Absent
     let res = patch_pmap_owned(
         &mut heap,
         &base,
@@ -421,7 +421,7 @@ fn heap_pmap_atom_sticky_cross_heap_and_empty_absent_edges() -> TestResult {
     )?;
     {
         let ents = heap.inspect_pmap_entries(res.as_ref(&heap)?)?;
-        assert_eq!(ents[0].1.as_atom(), Some(555));
+        assert_eq!(ents[0].1.as_atom(), Some(atoms.exists));
         assert_eq!(ents[1].1.as_atom(), Some(atoms.missing));
     }
     release_owned(&mut heap, res)?;

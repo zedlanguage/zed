@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use crate::heap_atomic::RC_FRAME_IMMORTAL;
 use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
@@ -237,6 +238,37 @@ impl RtHeap {
         Ok(())
     }
 
+    /// Reserves `bytes` of host-side memory (such as `FrameRing` `FullHistory` or sentinel
+    /// buffers) against `max_live_bytes`, debiting `live_bytes` and updating `peak_live_bytes`
+    /// so independent host buffers and heap allocations share one unified budget pool.
+    pub(crate) fn reserve_host_bytes(&mut self, bytes: usize) -> Result<(), RtError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.ensure_heap_id();
+        let size_u64 = bytes as u64;
+        let cur_live = self
+            .stats
+            .live_bytes
+            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire));
+        if let Some(limit) = self.max_live_bytes
+            && cur_live.saturating_add(size_u64) > limit
+        {
+            return Err(RtError::OutOfMemory { bytes });
+        }
+        self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
+        let new_live = cur_live.saturating_add(size_u64);
+        if new_live > self.stats.peak_live_bytes {
+            self.stats.peak_live_bytes = new_live;
+        }
+        Ok(())
+    }
+
+    /// Releases `bytes` previously reserved via [`Self::reserve_host_bytes`] back to `live_bytes`.
+    pub(crate) fn release_host_bytes(&mut self, bytes: usize) {
+        self.stats.live_bytes = self.stats.live_bytes.saturating_sub(bytes as u64);
+    }
+
     pub(crate) fn live_ptr_and_header(
         &self,
         word: Word,
@@ -301,7 +333,7 @@ impl RtHeap {
         }
         let mut ptr = Self::ptr_of(word)?;
         let raw = Self::rc_load_raw(ptr);
-        if raw == u64::MAX {
+        if raw == RC_FRAME_IMMORTAL {
             return Ok(());
         }
         if rc_is_atomic(raw) {

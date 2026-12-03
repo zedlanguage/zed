@@ -1,7 +1,11 @@
 //! Origin-keyed persistent `WB(3, 2)` sequence ([`HeapOriginSeq`]) backed by
-//! `ObjTag::PamSeq` + an `O(log n)` `ObjTag::PMap` origin index on [`RtHeap`],
-//! supporting `patch` (rejecting `#insert`) and atomic-wave `splice` over
-//! `(origin_key | #end)` with exact `WB(3, 2)` invariants and OOM-safe rollback.
+//! `ObjTag::PamSeq` + an `O(log n)` `ObjTag::PMap` dense order-key index on
+//! [`RtHeap`], supporting `O(k + q log n)` sparse `patch` (rejecting `#insert`)
+//! and atomic-wave `splice` over `(origin_key | #end)` with exact `WB(3, 2)`
+//! invariants, recoverable cross-heap release (`SeqReleaseError`), and OOM-safe rollback.
+
+use std::cmp::Ordering;
+use std::fmt;
 
 use crate::heap::{ObjTag, RtError, RtHeap};
 use crate::owned::{OwnedWord, WordRef};
@@ -12,14 +16,48 @@ use crate::patch::{
 };
 use crate::patch_pmap::build_avl_from_owned_sorted;
 use crate::patch_seq_apply::{
-    RankAction, RankReplace, apply_rank_actions_to_pam_seq, rebuild_origin_index,
-    release_rank_actions, release_words, sort_and_check_unique_keys,
+    RankAction, RankReplace, apply_rank_actions_to_pam_seq, release_rank_actions, release_words,
+    sort_and_check_unique_keys, update_origin_index_incremental,
 };
 use crate::patch_seq_plan::{
     build_splice_rank_actions, group_seq_patch_edits, resolve_and_group_splice,
     resolve_seq_patch_groups, validate_seq_patch_edits, validate_seq_splice_edits,
 };
 use crate::word::Word;
+
+pub(crate) mod order_key;
+
+use order_key::{cmp_order_key, initial_order_key, rank_of_order_key};
+
+/// Failure returned by [`HeapOriginSeq::release`] that preserves the unmodified
+/// [`HeapOriginSeq`] so callers can recover and release it on its true owning [`RtHeap`].
+#[derive(Debug)]
+pub struct SeqReleaseError {
+    /// Unmodified sequence returned back to the caller.
+    pub seq: HeapOriginSeq,
+    /// Underlying runtime provenance or refcount error.
+    pub error: RtError,
+}
+
+impl SeqReleaseError {
+    /// Splits this error into the recovered [`HeapOriginSeq`] and underlying [`RtError`].
+    #[must_use]
+    pub fn into_parts(self) -> (HeapOriginSeq, RtError) {
+        (self.seq, self.error)
+    }
+}
+
+impl fmt::Display for SeqReleaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for SeqReleaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 /// Target position key for `Seq::splice` (`design/03-04 §4.5`).
 #[derive(Clone, Copy, Debug)]
@@ -43,11 +81,7 @@ pub struct HeapSeqSpliceEdit<'a, U> {
     pub insert_origin_key: Option<&'a OwnedWord>,
 }
 
-/// Persistent origin-keyed `WB(3, 2)` sequence on [`RtHeap`].
-///
-/// Stores `(origin_key, value)` tuples inside an `ObjTag::PamSeq` (`WB(3, 2)`
-/// balanced tree) paired with an `ObjTag::PMap` (`origin_key -> rank`) providing
-/// `O(log n)` origin-key lookup.
+/// Persistent origin-keyed `WB(3, 2)` sequence on [`RtHeap`] (`PamSeq` + `PMap` order-key index).
 #[derive(Debug)]
 pub struct HeapOriginSeq {
     entries: OwnedWord,
@@ -71,8 +105,7 @@ impl HeapOriginSeq {
         })
     }
 
-    /// Builds a balanced `WB(3, 2)` `HeapOriginSeq` from `(origin_key, value)` pairs,
-    /// rejecting duplicate origin keys with [`PatchError::DuplicateOriginKey`].
+    /// Builds a `WB(3, 2)` `HeapOriginSeq`, rejecting duplicate origin keys with [`PatchError::DuplicateOriginKey`].
     pub fn from_entries(
         heap: &mut RtHeap,
         items: &[(&OwnedWord, &OwnedWord)],
@@ -80,9 +113,9 @@ impl HeapOriginSeq {
         if items.is_empty() {
             return Self::empty(heap);
         }
-        let (raw_pairs, mut idx_pairs) = collect_validated_origin_items(heap, items)?;
+        let (raw_triples, mut idx_pairs) = collect_validated_origin_items(heap, items)?;
         sort_and_check_unique_keys(heap, &mut idx_pairs)?;
-        let entries_w = alloc_origin_pam_seq(heap, &raw_pairs)?;
+        let entries_w = alloc_origin_pam_seq(heap, &raw_triples)?;
         let index_w = match alloc_origin_index_map(heap, idx_pairs) {
             Ok(w) => w,
             Err(err) => {
@@ -96,14 +129,21 @@ impl HeapOriginSeq {
         })
     }
 
-    /// Releases both backing `PamSeq` and `PMap` structures on `heap`.
-    pub fn release(self, heap: &mut RtHeap) -> Result<(), RtError> {
-        let r1 = heap.release(self.entries);
-        let r2 = heap.release(self.origin_index);
-        match (r1, r2) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(e), _) | (_, Err(e)) => Err(e.error),
+    /// Releases both backing `PamSeq` and `PMap` structures, returning [`SeqReleaseError`] untouched on mismatch.
+    pub fn release(self, heap: &mut RtHeap) -> Result<(), SeqReleaseError> {
+        if let Err(error) = heap
+            .check_owned(&self.entries)
+            .and_then(|_| heap.check_owned(&self.origin_index))
+        {
+            return Err(SeqReleaseError { seq: self, error });
         }
+        let (e, idx) = (
+            self.entries.into_raw_word(),
+            self.origin_index.into_raw_word(),
+        );
+        heap.release_live(e);
+        heap.release_live(idx);
+        Ok(())
     }
 
     /// Returns the number of entries in `O(1)`.
@@ -117,18 +157,20 @@ impl HeapOriginSeq {
         Ok(self.len(heap)? == 0)
     }
 
-    /// Looks up the current 0-based rank of `origin_key` in `O(log n)`.
+    /// Looks up the current 0-based rank of `origin_key` in `O(log n)` with zero allocations.
     pub fn rank_of_origin(
         &self,
         heap: &RtHeap,
         origin_key: &OwnedWord,
     ) -> Result<Option<u64>, PatchError> {
+        let entries_w = heap.check_owned(&self.entries)?;
         let idx_w = heap.check_owned(&self.origin_index)?;
         let kw = heap.check_owned(origin_key)?;
-        Ok(heap
-            .pmap_get_inner(idx_w, kw)?
-            .and_then(Word::as_int)
-            .and_then(|r| u64::try_from(r).ok()))
+        let Some(ok) = heap.pmap_get_inner(idx_w, kw)? else {
+            return Ok(None);
+        };
+        let root = heap.pam_seq_root_inner(entries_w)?;
+        Ok(rank_of_order_key(heap, root, ok)?)
     }
 
     /// Looks up the `(origin_key, val)` pair at `rank` in `O(log n)`.
@@ -179,8 +221,7 @@ impl HeapOriginSeq {
         Ok(out)
     }
 
-    /// Iteratively verifies `WB(3, 2)` balance at every `PamSeqNode` and exact
-    /// consistency between `entries` and `origin_index`.
+    /// Iteratively verifies `WB(3, 2)` balance, strict `order_key` monotonicity, and `origin_index` consistency.
     pub fn verify_wb_invariants(&self, heap: &RtHeap) -> Result<(), &'static str> {
         let (Ok(entries_w), Ok(index_w)) = (
             heap.check_owned(&self.entries),
@@ -194,23 +235,35 @@ impl HeapOriginSeq {
         let total = verify_pam_seq_wb_nodes(heap, root)?;
         let idx_len = heap.pmap_len_inner(index_w).unwrap_or(u64::MAX);
         let items = heap.pam_seq_to_vec_inner(entries_w).unwrap_or_default();
-        let all_match = total == idx_len
-            && items.len() as u64 == total
-            && items.iter().enumerate().all(|(rank, tup)| {
-                heap.tuple_items_inner(*tup).ok().is_some_and(|parts| {
-                    heap.pmap_get_inner(index_w, parts[0]).ok().flatten()
-                        == Some(Word::int(rank as i64))
-                })
-            });
-        if !all_match {
+        if total != idx_len || items.len() as u64 != total {
             return Err("origin_index consistency mismatch");
+        }
+        let mut prev_ok: Option<Word> = None;
+        for tup in &items {
+            let parts = heap
+                .tuple_items_inner(*tup)
+                .ok()
+                .filter(|p| p.len() == 3)
+                .ok_or("origin_index consistency mismatch")?;
+            let (orig_k, cur_ok) = (parts[0], parts[2]);
+            let mono_ok =
+                prev_ok.is_none_or(|prev| cmp_order_key(heap, prev, cur_ok) == Ok(Ordering::Less));
+            let mapped_ok = heap
+                .pmap_get_inner(index_w, orig_k)
+                .ok()
+                .flatten()
+                .is_some_and(|m| cmp_order_key(heap, m, cur_ok) == Ok(Ordering::Equal));
+            if !mono_ok || !mapped_ok {
+                return Err("origin_index consistency mismatch");
+            }
+            prev_ok = Some(cur_ok);
         }
         Ok(())
     }
 
     /// Applies keyed `patch` to this `Seq`, rejecting `#insert` with
     /// [`PatchError::SeqPatchInsertRejected`] while preserving existing order
-    /// across `#set`/`#update`/`#delete`.
+    /// across `#set`/`#update`/`#delete` in `O(q log n)` time.
     pub fn patch<U: HeapUpdateFn + Copy>(
         &self,
         heap: &mut RtHeap,
@@ -226,11 +279,11 @@ impl HeapOriginSeq {
         }
         let grouped = group_seq_patch_edits(heap, edits)?;
         let (mut actions, appends) =
-            resolve_seq_patch_groups(heap, entries_w, index_w, &grouped, atoms)?;
+            resolve_seq_patch_groups(heap, entries_w, index_w, len, &grouped, atoms)?;
         actions.sort_unstable_by_key(|a| a.rank);
         let has_deletes = actions
             .iter()
-            .any(|a| matches!(a.replacement, RankReplace::Delete));
+            .any(|a| matches!(a.replacement, RankReplace::Delete(_)));
         let has_appends = !appends.is_empty();
         if has_appends {
             actions.push(RankAction {
@@ -240,17 +293,11 @@ impl HeapOriginSeq {
             });
         }
         let old_root = heap.pam_seq_root_inner(entries_w)?;
-        self.commit_rank_actions(
-            heap,
-            old_root,
-            index_w,
-            len,
-            actions,
-            has_deletes || has_appends,
-        )
+        self.commit_rank_actions(heap, old_root, index_w, actions, has_deletes || has_appends)
     }
 
-    /// Applies atomic-wave `splice` keyed by existing origin keys and `#end`.
+    /// Applies atomic-wave `splice` keyed by existing origin keys and `#end`
+    /// in `O(k + q log n)` time with full unmodified-subtree sharing.
     pub fn splice<U: HeapUpdateFn + Copy>(
         &self,
         heap: &mut RtHeap,
@@ -266,7 +313,7 @@ impl HeapOriginSeq {
                 heap, entries_w, index_w,
             )));
         }
-        let Some(grouped) = resolve_and_group_splice(heap, index_w, len, edits)? else {
+        let Some(grouped) = resolve_and_group_splice(heap, entries_w, index_w, len, edits)? else {
             return Ok(SpliceOutcome::MissingOrigin(atoms.missing));
         };
         for grp in &grouped {
@@ -282,10 +329,9 @@ impl HeapOriginSeq {
         let actions = build_splice_rank_actions(heap, entries_w, len, &grouped, atoms)?;
         let structural = actions
             .iter()
-            .any(|a| !a.inserts.is_empty() || matches!(a.replacement, RankReplace::Delete));
+            .any(|a| !a.inserts.is_empty() || matches!(a.replacement, RankReplace::Delete(_)));
         let old_root = heap.pam_seq_root_inner(entries_w)?;
-        let updated =
-            self.commit_rank_actions(heap, old_root, index_w, len, actions, structural)?;
+        let updated = self.commit_rank_actions(heap, old_root, index_w, actions, structural)?;
         Ok(SpliceOutcome::Applied(updated))
     }
 
@@ -303,12 +349,11 @@ impl HeapOriginSeq {
         heap: &mut RtHeap,
         old_root: Word,
         index_w: Word,
-        old_len: u64,
         actions: Vec<RankAction>,
-        rebuild_index: bool,
+        update_index: bool,
     ) -> Result<Self, PatchError> {
-        let new_index_w = if rebuild_index {
-            match rebuild_origin_index(heap, index_w, old_len, &actions) {
+        let new_index_w = if update_index {
+            match update_origin_index_incremental(heap, index_w, &actions) {
                 Ok(w) => w,
                 Err(err) => {
                     release_rank_actions(heap, actions);
@@ -340,28 +385,34 @@ impl HeapOriginSeq {
     }
 }
 
+type WordTripleVec = Vec<(Word, Word, Word)>;
 type WordPairVec = Vec<(Word, Word)>;
 
 fn collect_validated_origin_items(
     heap: &RtHeap,
     items: &[(&OwnedWord, &OwnedWord)],
-) -> Result<(WordPairVec, WordPairVec), PatchError> {
-    let mut raw_pairs = Vec::with_capacity(items.len());
-    let mut idx_pairs = Vec::with_capacity(items.len());
+) -> Result<(WordTripleVec, WordPairVec), PatchError> {
+    let total = items.len();
+    let mut raw_triples = Vec::with_capacity(total);
+    let mut idx_pairs = Vec::with_capacity(total);
     for (rank, &(k, v)) in items.iter().enumerate() {
         let kw = heap.check_owned(k)?;
         let vw = heap.check_owned(v)?;
         heap.validate_orderable_key(kw)?;
-        raw_pairs.push((kw, vw));
-        idx_pairs.push((kw, Word::int(rank as i64)));
+        let ok = initial_order_key(rank, total);
+        raw_triples.push((kw, vw, ok));
+        idx_pairs.push((kw, ok));
     }
-    Ok((raw_pairs, idx_pairs))
+    Ok((raw_triples, idx_pairs))
 }
 
-fn alloc_origin_pam_seq(heap: &mut RtHeap, raw_pairs: &[(Word, Word)]) -> Result<Word, PatchError> {
-    let mut tuples = Vec::with_capacity(raw_pairs.len());
-    for &(kw, vw) in raw_pairs {
-        match heap.alloc_tuple_inner(&[kw, vw]) {
+fn alloc_origin_pam_seq(
+    heap: &mut RtHeap,
+    raw_triples: &[(Word, Word, Word)],
+) -> Result<Word, PatchError> {
+    let mut tuples = Vec::with_capacity(raw_triples.len());
+    for &(kw, vw, ok) in raw_triples {
+        match heap.alloc_tuple_inner(&[kw, vw, ok]) {
             Ok(t) => tuples.push(t),
             Err(err) => {
                 release_words(heap, tuples);
@@ -378,14 +429,11 @@ fn alloc_origin_index_map(
     heap: &mut RtHeap,
     idx_pairs: Vec<(Word, Word)>,
 ) -> Result<Word, RtError> {
-    let owned_idx: Vec<(Word, Word)> = idx_pairs
-        .into_iter()
-        .map(|(k, r)| {
-            heap.retain_live(k);
-            (k, r)
-        })
-        .collect();
-    let idx_root = build_avl_from_owned_sorted(heap, owned_idx)?;
+    for &(k, ok) in &idx_pairs {
+        heap.retain_live(k);
+        heap.retain_live(ok);
+    }
+    let idx_root = build_avl_from_owned_sorted(heap, idx_pairs)?;
     heap.alloc_tree_wrapper(ObjTag::PMap, idx_root)
 }
 
@@ -393,14 +441,12 @@ fn verify_pam_seq_wb_nodes(heap: &RtHeap, root: Word) -> Result<u64, &'static st
     if root.is_unit() {
         return Ok(0);
     }
-    let mut stack = vec![root];
-    let mut count = 0u64;
+    let (mut stack, mut count) = (vec![root], 0u64);
     while let Some(node) = stack.pop() {
         let Some((_, left, right, left_len)) = heap.pam_seq_step_inner(node) else {
             continue;
         };
-        let right_len = heap.pam_seq_node_meta(right).0;
-        if !is_wb_balanced(left_len, right_len) {
+        if !is_wb_balanced(left_len, heap.pam_seq_node_meta(right).0) {
             return Err("PamSeq WB(3,2) balance violated");
         }
         count += 1;
@@ -412,4 +458,42 @@ fn verify_pam_seq_wb_nodes(heap: &RtHeap, root: Word) -> Result<u64, &'static st
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_wb_invariants_rejects_corrupt_wrappers_and_mismatches() {
+        let (mut h, other) = (RtHeap::new(), RtHeap::new());
+        let (k0, k1, v0) = (OwnedWord::int(1), OwnedWord::int(2), OwnedWord::int(10));
+        let bad = HeapOriginSeq {
+            entries: OwnedWord::int(0),
+            origin_index: OwnedWord::int(0),
+        };
+        assert_eq!(bad.verify_wb_invariants(&h), Err("invalid PamSeq"));
+        let empty = HeapOriginSeq::from_entries(&mut h, &[]).unwrap();
+        let len_bad = HeapOriginSeq {
+            entries: empty.entries,
+            origin_index: h.alloc_pmap_owned(&[(&k0, &v0)]).unwrap(),
+        };
+        assert!(len_bad.verify_wb_invariants(&h).is_err());
+        let two = HeapOriginSeq::from_entries(&mut h, &[(&k0, &v0), (&k1, &v0)]).unwrap();
+        assert_eq!(two.verify_wb_invariants(&h), Ok(()));
+        assert!(two.verify_wb_invariants(&other).is_err());
+        let val_bad = HeapOriginSeq {
+            entries: two.entries,
+            origin_index: h
+                .alloc_pmap_owned(&[(&k0, &OwnedWord::int(999)), (&k1, &OwnedWord::int(998))])
+                .unwrap(),
+        };
+        assert!(val_bad.verify_wb_invariants(&h).is_err());
+        assert_eq!(verify_pam_seq_wb_nodes(&h, Word::int(0)), Ok(0));
+        h.release(empty.origin_index).unwrap();
+        h.release(two.origin_index).unwrap();
+        len_bad.release(&mut h).unwrap();
+        val_bad.release(&mut h).unwrap();
+        assert_eq!(h.live_objects(), 0);
+    }
 }

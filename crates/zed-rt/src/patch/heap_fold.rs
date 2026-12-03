@@ -1,0 +1,173 @@
+//! Heap-backed per-key ranked edit folding (`fold_heap_edits`) cleanly
+//! separating ordinary bare user data atoms (`#ok`, `#red`, etc.) from sticky
+//! loose failure atoms and preserving cross-heap callback outputs for caller recovery.
+
+use crate::heap::{RtError, RtHeap};
+use crate::owned::OwnedWord;
+use crate::patch::{HeapEditOp, PatchAtoms, PatchError, wrap_word};
+use crate::word::Word;
+
+/// Tagged outcome returned by [`HeapUpdateFn::apply_heap_update_outcome`],
+/// cleanly distinguishing ordinary bare user data atoms (`#ok`, `#red`, etc.)
+/// from sticky loose failure atoms emitted by an updater.
+#[derive(Debug)]
+pub enum HeapUpdateOutcome {
+    /// Normal updated value (may be any [`OwnedWord`], including bare user data atoms).
+    Value(OwnedWord),
+    /// Sticky loose failure atom that persists across subsequent edits until `#set`.
+    FailureAtom(u32),
+}
+
+/// Heap-aware `#update` callback operating on a live [`OwnedWord`] and returning a fresh [`OwnedWord`].
+pub trait HeapUpdateFn {
+    /// Evaluates the update on `old`.
+    fn apply_heap_update(&self, heap: &mut RtHeap, old: &OwnedWord) -> Result<OwnedWord, RtError>;
+
+    /// Evaluates the update on `old`, classifying structural patch failure atoms
+    /// (`atoms.is_failure_atom`) as [`HeapUpdateOutcome::FailureAtom`] while treating
+    /// ordinary bare user data atoms (`#ok`, `#red`, etc.) as [`HeapUpdateOutcome::Value`].
+    ///
+    /// Custom updaters that emit domain-specific sticky failure atoms (e.g., `#insufficient`)
+    /// may override this method to return [`HeapUpdateOutcome::FailureAtom`] explicitly.
+    #[inline]
+    fn apply_heap_update_outcome(
+        &self,
+        heap: &mut RtHeap,
+        old: &OwnedWord,
+        atoms: PatchAtoms,
+    ) -> Result<HeapUpdateOutcome, RtError> {
+        let next = self.apply_heap_update(heap, old)?;
+        if let Some(id) = next.as_atom()
+            && atoms.is_failure_atom(id)
+        {
+            return Ok(HeapUpdateOutcome::FailureAtom(id));
+        }
+        Ok(HeapUpdateOutcome::Value(next))
+    }
+
+    /// Invoked when an update returns an [`OwnedWord`] belonging to a different [`RtHeap`]
+    /// so the caller/updater can recover ownership and release it on its true owning heap
+    /// without leaking (`live_objects() == 0`).
+    #[inline]
+    fn on_rejected_output(&self, _rejected: OwnedWord) {}
+}
+
+impl<F> HeapUpdateFn for F
+where
+    F: Fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>,
+{
+    #[inline]
+    fn apply_heap_update(&self, heap: &mut RtHeap, old: &OwnedWord) -> Result<OwnedWord, RtError> {
+        self(heap, old)
+    }
+}
+
+pub(crate) enum HeapFoldSlot {
+    Absent,
+    Present(Word),
+    Failed(u32),
+}
+
+impl HeapFoldSlot {
+    pub(crate) fn release(self, heap: &mut RtHeap) {
+        if let Self::Present(w) = self {
+            heap.release_live(w);
+        }
+    }
+}
+
+pub(crate) fn fold_heap_edits<U: HeapUpdateFn>(
+    heap: &mut RtHeap,
+    initial: Option<Word>,
+    edits: &[HeapEditOp<'_, U>],
+    atoms: PatchAtoms,
+) -> Result<HeapFoldSlot, PatchError> {
+    let mut state = match initial {
+        Some(w) => match w.as_atom() {
+            Some(id) if atoms.is_failure_atom(id) => HeapFoldSlot::Failed(id),
+            _ => HeapFoldSlot::Present(w),
+        },
+        None => HeapFoldSlot::Absent,
+    };
+    for op in edits {
+        match op {
+            HeapEditOp::Set(val_owned) => {
+                let vw = val_owned.as_raw_word();
+                state.release(heap);
+                heap.retain_live(vw);
+                state = HeapFoldSlot::Present(vw);
+            }
+            HeapEditOp::Insert(val_owned) => match state {
+                HeapFoldSlot::Absent => {
+                    let vw = val_owned.as_raw_word();
+                    heap.retain_live(vw);
+                    state = HeapFoldSlot::Present(vw);
+                }
+                HeapFoldSlot::Present(prev) => {
+                    heap.release_live(prev);
+                    state = HeapFoldSlot::Failed(atoms.exists);
+                }
+                HeapFoldSlot::Failed(id) => state = HeapFoldSlot::Failed(id),
+            },
+            HeapEditOp::Delete => match state {
+                HeapFoldSlot::Present(prev) => {
+                    heap.release_live(prev);
+                    state = HeapFoldSlot::Absent;
+                }
+                HeapFoldSlot::Absent => state = HeapFoldSlot::Failed(atoms.missing),
+                HeapFoldSlot::Failed(id) => state = HeapFoldSlot::Failed(id),
+            },
+            HeapEditOp::Update(u) => match state {
+                HeapFoldSlot::Present(prev) => {
+                    let prev_owned = wrap_word(heap, prev);
+                    let res = u.apply_heap_update_outcome(heap, &prev_owned, atoms);
+                    let prev_raw = prev_owned.into_raw_word();
+                    heap.release_live(prev_raw);
+                    match res? {
+                        HeapUpdateOutcome::Value(next_owned) => {
+                            let next_w = match heap.check_owned(&next_owned) {
+                                Ok(w) => w,
+                                Err(err) => {
+                                    u.on_rejected_output(next_owned);
+                                    return Err(PatchError::Rt(err));
+                                }
+                            };
+                            let _ = next_owned.into_raw_word();
+                            state = HeapFoldSlot::Present(next_w);
+                        }
+                        HeapUpdateOutcome::FailureAtom(id) => {
+                            state = HeapFoldSlot::Failed(id);
+                        }
+                    }
+                }
+                HeapFoldSlot::Absent => state = HeapFoldSlot::Failed(atoms.missing),
+                HeapFoldSlot::Failed(id) => state = HeapFoldSlot::Failed(id),
+            },
+        }
+    }
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bump_one(_heap: &mut RtHeap, old: &OwnedWord) -> Result<OwnedWord, RtError> {
+        Ok(OwnedWord::int(old.as_int().unwrap_or(0) + 1))
+    }
+
+    #[test]
+    fn fold_heap_edits_fn_pointer_and_debug_paths() {
+        let mut heap = RtHeap::new();
+        let atoms = PatchAtoms::canonical();
+        let fptr: fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError> = bump_one;
+        let v1 = OwnedWord::int(10);
+        let edits = [HeapEditOp::Set(&v1), HeapEditOp::Update(fptr)];
+        let slot = fold_heap_edits(&mut heap, None, &edits, atoms).unwrap();
+        slot.release(&mut heap);
+        let out_v = HeapUpdateOutcome::Value(OwnedWord::int(1));
+        let out_f = HeapUpdateOutcome::FailureAtom(atoms.missing);
+        assert!(!format!("{out_v:?} {out_f:?}").is_empty());
+        assert_eq!(heap.live_objects(), 0);
+    }
+}

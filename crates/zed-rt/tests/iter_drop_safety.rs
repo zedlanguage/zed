@@ -314,3 +314,58 @@ fn resource_finalizer_registry_dag_postorder_and_negative_controls() {
     assert!(pos("cache") < pos("db"));
     assert_eq!(log.last(), Some(&"db"));
 }
+
+#[test]
+fn shutdown_retry_releases_dependencies_after_callback_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    // 1. Finalizer panic unwind: `child` is already committed as released and `db`'s
+    //    active-dependent count is already decremented BEFORE the finalizer runs, so
+    //    retrying `release_all` cleanly releases `db` without getting wedged.
+    let mut reg: ResourceFinalizerRegistry<Vec<&'static str>> = ResourceFinalizerRegistry::new();
+    let mut log = Vec::new();
+    let db = reg.register("db", &[], |l| l.push("db")).unwrap();
+    let child = reg
+        .register("child", &[db], |_| {
+            resume_unwind(Box::new("simulated finalizer unwind"))
+        })
+        .unwrap();
+    assert_eq!(reg.active_dependents(db), Some(1));
+
+    let res = catch_unwind(AssertUnwindSafe(|| reg.release_all(&mut log)));
+    assert!(res.is_err(), "finalizer panic must propagate");
+    assert_eq!(reg.is_released(child), Some(true));
+    assert_eq!(reg.is_released(db), Some(false));
+    assert_eq!(reg.active_dependents(db), Some(0));
+    assert_eq!(reg.active_count(), 1);
+
+    let retried = reg.release_all(&mut log);
+    assert_eq!(retried, 1);
+    assert_eq!(reg.active_count(), 0);
+    assert_eq!(reg.is_released(db), Some(true));
+    assert_eq!(log, vec!["db"]);
+
+    // 2. Observer panic unwind in `release_all_with_observer`: `dep` still becomes ready
+    //    and releases cleanly on retry without double-running `leaf`'s finalizer.
+    let mut reg2: ResourceFinalizerRegistry<Vec<&'static str>> = ResourceFinalizerRegistry::new();
+    let mut log2 = Vec::new();
+    let base = reg2.register("base", &[], |l| l.push("base")).unwrap();
+    let leaf = reg2.register("leaf", &[base], |l| l.push("leaf")).unwrap();
+
+    let obs_res = catch_unwind(AssertUnwindSafe(|| {
+        reg2.release_all_with_observer(&mut log2, |id, _| {
+            if id == leaf {
+                resume_unwind(Box::new("simulated observer unwind"));
+            }
+        });
+    }));
+    assert!(obs_res.is_err());
+    assert_eq!(log2, vec!["leaf"]);
+    assert_eq!(reg2.is_released(leaf), Some(true));
+    assert_eq!(reg2.active_dependents(base), Some(0));
+    assert_eq!(reg2.active_count(), 1);
+
+    assert_eq!(reg2.release_all(&mut log2), 1);
+    assert_eq!(reg2.active_count(), 0);
+    assert_eq!(log2, vec!["leaf", "base"]);
+}

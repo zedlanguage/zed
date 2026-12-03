@@ -21,9 +21,10 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling, check_scaling_allocating, check_scaling_fresh,
 };
 use zed_rt::{
-    EditOp, EditRank, HeapEditOp, HeapIndexEdit, HeapKeyedEdit, HeapOriginSeq, HeapSeqSpliceEdit,
-    HeapSpliceKey, HeapUpdateFn, KeyedEdit, OwnedWord, PamTree, PatchAtoms, PatchValue, RtError,
-    RtHeap, SizeOnly, SpliceOutcome, UpdateFn, patch_pam_tree, patch_pmap_owned, splice_pvec_owned,
+    EditOp, EditRank, FunctionPatchOverlay, HeapEditOp, HeapIndexEdit, HeapKeyedEdit,
+    HeapOriginSeq, HeapSeqSpliceEdit, HeapSpliceKey, HeapUpdateFn, KeyedEdit, OwnedWord, PamTree,
+    PatchAtoms, PatchValue, RtError, RtHeap, SizeOnly, SpliceOutcome, UpdateFn, patch_pam_tree,
+    patch_pmap_owned, splice_pvec_owned,
 };
 
 #[global_allocator]
@@ -369,6 +370,141 @@ fn rt_patch_splice_hardware_pmu_scaling_suite() -> TestResult {
         BytesExpectation::ExpectZero,
         WorkExpectation::Sublinear { max_ratio: 2.0 },
         2.0,
+        1.0,
+    )?;
+
+    // 6b. Sparse 1-insert splice on shared HeapOriginSeq (`2048 -> 16384`):
+    //     strictly `O(log n)` (`<= 2.0x` work AND bytes, `MustAllocate`)!
+    let rep_seq_sparse = check_scaling_fresh(
+        "pam_seq_sparse_single_splice_2048_to_16384",
+        2_048,
+        5,
+        |n| {
+            let mut heap = RtHeap::new();
+            let keys: Vec<OwnedWord> = (0..n as i64).map(OwnedWord::int).collect();
+            let vals: Vec<OwnedWord> = (0..n as i64).map(|i| OwnedWord::int(i * 5)).collect();
+            let pairs: Vec<_> = keys.iter().zip(vals.iter()).collect();
+            let seq = HeapOriginSeq::from_entries(&mut heap, &pairs).unwrap();
+            let target_key = OwnedWord::int((n / 2) as i64);
+            let new_key = OwnedWord::int(999_999);
+            let new_val = OwnedWord::int(42);
+            (heap, seq, target_key, new_key, new_val)
+        },
+        |(mut heap, seq, target_key, new_key, new_val)| {
+            let edit = [HeapSeqSpliceEdit {
+                target: HeapSpliceKey::Origin(&target_key),
+                rank: EditRank(0),
+                op: HeapEditOp::Insert::<AddOne>(&new_val),
+                insert_origin_key: Some(&new_key),
+            }];
+            let out = seq.splice(&mut heap, &edit, atoms).unwrap();
+            assert!(matches!(out, SpliceOutcome::Applied(_)));
+            black_box((out, seq, target_key, new_key, new_val, heap))
+        },
+    )?;
+    assert_report(
+        &rep_seq_sparse,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Sublinear { max_ratio: 2.0 },
+        2.0,
+        2.0,
+    )?;
+
+    // 6c. Sparse 1-insert splice at mid on shared PVec (`2048 -> 16384`):
+    //     strictly `O(log n)` (`<= 2.0x` work AND bytes, `MustAllocate`)!
+    let rep_pvec_sparse = check_scaling_fresh(
+        "pvec_sparse_single_splice_2048_to_16384",
+        2_048,
+        5,
+        |n| {
+            let mut heap = RtHeap::new();
+            let items: Vec<OwnedWord> = (0..n as i64).map(OwnedWord::int).collect();
+            let refs: Vec<&OwnedWord> = items.iter().collect();
+            let pv = heap.alloc_pvec_owned(&refs).unwrap();
+            let v_ins = OwnedWord::int(123_456);
+            (heap, pv, n as i64 / 2, v_ins)
+        },
+        |(mut heap, pv, mid, v_ins)| {
+            let edit = [HeapIndexEdit {
+                index: mid,
+                rank: EditRank(0),
+                op: HeapEditOp::Insert::<AddOne>(&v_ins),
+            }];
+            let out = splice_pvec_owned(&mut heap, &pv, &edit, atoms).unwrap();
+            assert!(matches!(out, SpliceOutcome::Applied(_)));
+            black_box((out, pv, v_ins, heap))
+        },
+    )?;
+    assert_report(
+        &rep_pvec_sparse,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Sublinear { max_ratio: 2.0 },
+        2.0,
+        2.0,
+    )?;
+
+    // 6d. Repeated singleton deferred updates on FunctionPatchOverlay (`256 -> 2048`):
+    //     persistent radix-16 chain achieves `<= 9.0x` work AND bytes (NOT `O(q^2)`)!
+    let rep_fn_chain = check_scaling_fresh(
+        "fn_overlay_repeated_deferred_singleton_256_to_2048",
+        256,
+        3,
+        |q| q,
+        |q| {
+            let mut cur: FunctionPatchOverlay<i64, i64, AddOne> = FunctionPatchOverlay::new(atoms);
+            let mut history = Vec::with_capacity(q);
+            for _ in 0..q {
+                let next = cur
+                    .patch(&[KeyedEdit {
+                        key: 7,
+                        rank: EditRank(0),
+                        op: EditOp::Update(AddOne),
+                    }])
+                    .unwrap();
+                history.push(cur);
+                cur = next;
+            }
+            black_box((cur, history))
+        },
+    )?;
+    assert_report(
+        &rep_fn_chain,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
+    // 6e. `FunctionPatchOverlay::eval_at` over deferred chain (`256 -> 2048`):
+    //     strictly `<= 9.0x` work AND `0 -> 0` B (`BytesExpectation::ExpectZero`)!
+    let rep_fn_eval = check_scaling(
+        "fn_overlay_eval_deferred_chain_zero_alloc_256_to_2048",
+        256,
+        5,
+        |q| {
+            let mut cur: FunctionPatchOverlay<i64, i64, AddOne> = FunctionPatchOverlay::new(atoms);
+            for _ in 0..q {
+                cur = cur
+                    .patch(&[KeyedEdit {
+                        key: 7,
+                        rank: EditRank(0),
+                        op: EditOp::Update(AddOne),
+                    }])
+                    .unwrap();
+            }
+            (cur, q as i64)
+        },
+        |(overlay, q)| {
+            let got = overlay.eval_at(&7, |_| Some(PatchValue::Ok(0)));
+            assert_eq!(got, Some(PatchValue::Ok(*q)));
+            black_box(got)
+        },
+    )?;
+    assert_report(
+        &rep_fn_eval,
+        BytesExpectation::ExpectZero,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+        PREFERRED_RATIO,
         1.0,
     )?;
 

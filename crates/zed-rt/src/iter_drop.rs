@@ -198,6 +198,14 @@ fn handle_child_word<B: DropBackend>(
     Ok(())
 }
 
+/// Iteratively drops all dead nodes of `kind` rooted at `first_ptr` using zero-allocation
+/// intrusive links (`DropQueue.outer` depth `<= CYCLIC_TAG_COUNT`).
+///
+/// # Corrupt-Header Non-Recovery Contract
+/// If a child header fails validation (double-free or corrupt metadata), `drop_frame` frees
+/// any still-live current `Indexed` container, best-effort frees dead nodes already linked on
+/// `frame.queue`, and returns `Err(RtError)`. Callers must treat a corrupt-header drop error
+/// as non-recoverable for that heap.
 fn drop_frame<B: DropBackend>(
     backend: &mut B,
     first_ptr: NonNull<RcHeader>,
@@ -221,29 +229,30 @@ fn drop_frame<B: DropBackend>(
     loop {
         let (ptr, layout) = cur;
         let bytes = layout.size() as u64;
-        match extract_child_source(ptr, kind) {
+        let step_res = match extract_child_source(ptr, kind) {
             ChildSource::Inline { words, len } => {
                 dealloc_dead_node(ptr, layout);
                 backend.record_free(bytes);
                 telemetry.freed_objects += 1;
                 telemetry.freed_bytes += bytes;
-                for &w in &words[..len] {
-                    handle_child_word(backend, w, &mut frame, telemetry)?;
-                }
+                visit_inline_children(backend, &words[..len], &mut frame, telemetry)
             }
             ChildSource::Indexed {
                 kind: idx_kind,
                 len,
             } => {
-                for idx in 0..len {
-                    let w = read_indexed_child_word(ptr, idx_kind, idx);
-                    handle_child_word(backend, w, &mut frame, telemetry)?;
-                }
+                let res =
+                    visit_indexed_children(backend, ptr, idx_kind, len, &mut frame, telemetry);
                 dealloc_dead_node(ptr, layout);
                 backend.record_free(bytes);
                 telemetry.freed_objects += 1;
                 telemetry.freed_bytes += bytes;
+                res
             }
+        };
+        if let Err(err) = step_res {
+            drain_local_dead_links(backend, &mut frame.queue, kind, telemetry);
+            return Err(err);
         }
         let Some(next_ptr) = frame.queue.pop_dead() else {
             return Ok(());
@@ -251,6 +260,51 @@ fn drop_frame<B: DropBackend>(
         let next_cap = RtHeap::header_cap_raw(next_ptr);
         let next_layout = object_layout(kind, next_cap)?;
         cur = (next_ptr, next_layout);
+    }
+}
+
+fn visit_inline_children<B: DropBackend>(
+    backend: &mut B,
+    words: &[Word],
+    frame: &mut DropQueueFrame<'_>,
+    telemetry: &mut DropTelemetry,
+) -> Result<(), RtError> {
+    for &w in words {
+        handle_child_word(backend, w, frame, telemetry)?;
+    }
+    Ok(())
+}
+
+fn visit_indexed_children<B: DropBackend>(
+    backend: &mut B,
+    ptr: NonNull<RcHeader>,
+    idx_kind: crate::iter_drop_raw::IndexedKind,
+    len: usize,
+    frame: &mut DropQueueFrame<'_>,
+    telemetry: &mut DropTelemetry,
+) -> Result<(), RtError> {
+    for idx in 0..len {
+        let w = read_indexed_child_word(ptr, idx_kind, idx);
+        handle_child_word(backend, w, frame, telemetry)?;
+    }
+    Ok(())
+}
+
+fn drain_local_dead_links<B: DropBackend>(
+    backend: &mut B,
+    queue: &mut IntrusiveDropQueue,
+    kind: ObjTag,
+    telemetry: &mut DropTelemetry,
+) {
+    while let Some(dead_ptr) = queue.pop_dead() {
+        let cap = RtHeap::header_cap_raw(dead_ptr);
+        if let Ok(layout) = object_layout(kind, cap) {
+            let bytes = layout.size() as u64;
+            dealloc_dead_node(dead_ptr, layout);
+            backend.record_free(bytes);
+            telemetry.freed_objects += 1;
+            telemetry.freed_bytes += bytes;
+        }
     }
 }
 
