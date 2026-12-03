@@ -13,8 +13,7 @@ use crate::empty_fast::{int_set_is_empty, int_sub_bound_dnf, step_payload_goal};
 use crate::empty_fn::{FnDisjState, FnWorkState, schedule_fn_clause, step_fn_disj, step_fn_work};
 use crate::empty_map::schedule_map_clause;
 use crate::empty_mu::{
-    CoindKey, CoindState, DEFAULT_COIND_STEP_BUDGET, step_conj_diff_goal, step_empty_type_goal,
-    step_subtype_goal,
+    CoindKey, CoindState, step_conj_diff_goal, step_empty_type_goal, step_subtype_goal,
 };
 use crate::empty_record::schedule_record_clause;
 use crate::empty_set::{schedule_range_clause, schedule_set_clause};
@@ -108,16 +107,9 @@ impl<'a> EmptyEngine<'a> {
     /// Creates a fresh engine borrowing `arena`.
     #[must_use]
     pub fn new(arena: &'a TypeArena) -> Self {
-        Self::with_coind_budget(arena, DEFAULT_COIND_STEP_BUDGET)
-    }
-
-    /// Creates a fresh engine borrowing `arena` with an explicit coinductive
-    /// recursive step budget per root query.
-    #[must_use]
-    pub fn with_coind_budget(arena: &'a TypeArena, max_coind_steps: usize) -> Self {
         Self {
             arena,
-            coind: CoindState::new(max_coind_steps),
+            coind: CoindState::new(),
             neg_depth: 0,
             saw_conservative: false,
         }

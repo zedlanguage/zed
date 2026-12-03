@@ -27,15 +27,6 @@ impl<'a> SubtypeChecker<'a> {
         }
     }
 
-    /// Creates a new memoized subtyping checker with an explicit coinductive
-    /// recursive step budget.
-    #[must_use]
-    pub fn with_coind_budget(arena: &'a TypeArena, max_steps: usize) -> Self {
-        Self {
-            engine: EmptyEngine::with_coind_budget(arena, max_steps),
-        }
-    }
-
     /// Returns the borrowed [`TypeArena`].
     #[must_use]
     pub const fn arena(&self) -> &'a TypeArena {

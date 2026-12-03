@@ -1,23 +1,22 @@
-//! Tarjan SCC decomposition and Bekič simultaneous-`mu` elimination lowering
-//! finite mutually recursive type groups into closed contractive `TypeNode::Mu`
-//! types (`R4-02a/mu-types`).
+//! Tarjan SCC decomposition and `O(|G|)` graph-backed mutual-SCC lowering
+//! converting finite mutually recursive type groups into closed contractive
+//! `TypeNode::Mu` types without exponential Bekic expansion (`R4-02a/mu-types`).
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
-use crate::error::{MuError, TypeRefusal};
+use crate::carrier::CarrierMask;
+use crate::error::MuError;
 use crate::mu::{
-    VarRewrite, drain_pending_mu_unfoldings, has_free_mu_var, push_all_children, rewrite_mu_vars,
+    MuGroupData, MuGroupEqs, VarRewrite, compute_mu_carriers_with_vars,
+    drain_pending_mu_unfoldings, push_all_children, rewrite_mu_vars,
 };
-
-/// Deterministic node-growth budget per mutual SCC during Bekič elimination so
-/// pathological dense `K_m` mutual recursion cliques refuse cleanly in
-/// polynomial time rather than blowing up exponentially.
-const MAX_SCC_LOWER_BUDGET: usize = 32_768;
+use crate::mu_analysis::compute_scc_analysis;
+use crate::mu_check::collect_unguarded_group_edges;
 
 /// Lowers a validated mutually recursive group of `k` definitions (`MuVar(i)`
-/// refers to `defs[i]`) into `k` closed contractive `TypeId`s.
+/// refers to `defs[i]`) into `k` closed contractive `TypeId`s in `O(|G| log |G|)`.
 pub(crate) fn lower_mu_group(
     arena: &mut TypeArena,
     defs: &[(Option<SymId>, TypeId)],
@@ -27,16 +26,26 @@ pub(crate) fn lower_mu_group(
     let sccs = tarjan_sccs_topo(&adj);
     let mut resolved: Vec<Option<TypeId>> = vec![None; n];
     let mut pending = Vec::new();
+    let mut has_resolved = false;
 
     for scc in sccs {
         if scc.len() == 1 {
             let idx = scc[0];
             let has_self = adj[idx].contains(&idx);
-            let ty = lower_singleton_scc(arena, defs, idx, has_self, &resolved, &mut pending)?;
+            let ty = lower_singleton_scc(
+                arena,
+                defs,
+                idx,
+                has_self,
+                &resolved,
+                has_resolved,
+                &mut pending,
+            )?;
             resolved[idx] = Some(ty);
         } else {
-            lower_mutual_scc(arena, defs, &scc, &mut resolved, &mut pending)?;
+            lower_mutual_scc(arena, defs, &scc, &mut resolved, has_resolved, &mut pending)?;
         }
+        has_resolved = true;
     }
     drain_pending_mu_unfoldings(arena, &mut pending)?;
     Ok(resolved
@@ -51,10 +60,15 @@ fn lower_singleton_scc(
     idx: usize,
     has_self: bool,
     resolved: &[Option<TypeId>],
+    has_resolved: bool,
     pending: &mut Vec<TypeId>,
 ) -> Result<TypeId, MuError> {
     let (name, raw_body) = defs[idx];
-    let subst_body = rewrite_mu_vars(arena, raw_body, VarRewrite::SubstSlice(resolved), pending)?;
+    let subst_body = if has_resolved {
+        rewrite_mu_vars(arena, raw_body, VarRewrite::SubstSlice(resolved), pending)?
+    } else {
+        raw_body
+    };
     if !has_self {
         return Ok(subst_body);
     }
@@ -80,98 +94,155 @@ fn lower_mutual_scc(
     defs: &[(Option<SymId>, TypeId)],
     scc: &[usize],
     resolved: &mut [Option<TypeId>],
+    has_resolved: bool,
     pending: &mut Vec<TypeId>,
 ) -> Result<(), MuError> {
-    let start_nodes = arena.len();
     let m = scc.len();
-    let mut local_map: FastHashMap<u32, u32> = FastHashMap::default();
-    for (local_idx, &global_idx) in scc.iter().enumerate() {
-        local_map.insert(
-            u32::try_from(global_idx).unwrap_or(u32::MAX),
-            u32::try_from(local_idx).unwrap_or(u32::MAX),
-        );
-    }
-    let mut eqs: Vec<(Option<SymId>, TypeId)> = Vec::with_capacity(m);
-    for &global_idx in scc {
-        let (name, raw_body) = defs[global_idx];
-        let step1 = rewrite_mu_vars(arena, raw_body, VarRewrite::SubstSlice(resolved), pending)?;
-        let step2 = rewrite_mu_vars(arena, step1, VarRewrite::RemapMap(&local_map), pending)?;
-        eqs.push((name, step2));
+    let local_eqs = build_local_scc_eqs(arena, defs, scc, resolved, has_resolved, pending)?;
+    if let Some(&gid) = arena.mu_group_table.get(&local_eqs) {
+        let members = arena.mu_groups[gid as usize].members.clone();
+        for (local_idx, &global_idx) in scc.iter().enumerate() {
+            resolved[global_idx] = Some(members[local_idx]);
+        }
+        return Ok(());
     }
 
-    // Bekič elimination: eliminate variables r = m - 1 down to 0.
-    let mut partial: Vec<TypeId> = vec![arena.never; m];
-    for r in (0..m).rev() {
-        check_scc_budget(arena, start_nodes, m)?;
-        let (name, body_r) = eqs[r];
-        let sol_r = close_var_r(arena, name, body_r, r, pending)?;
-        partial[r] = sol_r;
-        if r > 0 {
-            let mut subst = vec![None; m];
-            subst[r] = Some(sol_r);
-            for eq in eqs.iter_mut().take(r) {
-                eq.1 = rewrite_mu_vars(arena, eq.1, VarRewrite::SubstSlice(&subst), pending)?;
+    let member_carriers = compute_scc_carriers(arena, &local_eqs);
+    let (has_neg_occ, fold_eligible) = compute_scc_analysis(arena, &local_eqs);
+    let scc_summary = arena.union(local_eqs.iter().map(|&(_, b)| b));
+    arena.check_capacity()?;
+
+    let mut mu_ids = Vec::with_capacity(m);
+    for (i, &(name, _)) in local_eqs.iter().enumerate() {
+        let (carriers, full) = member_carriers[i];
+        mu_ids.push(arena.alloc_mu_group_member(name, scc_summary, carriers, full)?);
+    }
+    let repls: Vec<Option<TypeId>> = mu_ids.iter().copied().map(Some).collect();
+    let mut unfolded_bodies = Vec::with_capacity(m);
+    for &(_, body) in &local_eqs {
+        unfolded_bodies.push(rewrite_mu_vars(
+            arena,
+            body,
+            VarRewrite::SubstSlice(&repls),
+            pending,
+        )?);
+    }
+
+    let gid = u32::try_from(arena.mu_groups.len()).unwrap_or(u32::MAX);
+    for (local_idx, (&mu_id, unfolded)) in mu_ids.iter().zip(unfolded_bodies).enumerate() {
+        arena.mu_unfolded.insert(mu_id, unfolded);
+        arena
+            .mu_member_of
+            .insert(mu_id, (gid, u32::try_from(local_idx).unwrap_or(u32::MAX)));
+        resolved[scc[local_idx]] = Some(mu_id);
+    }
+    arena.mu_group_table.insert(local_eqs.clone(), gid);
+    arena.mu_groups.push(MuGroupData {
+        eqs: local_eqs,
+        members: mu_ids.into_boxed_slice(),
+        has_neg_occ,
+        fold_eligible,
+    });
+    Ok(())
+}
+
+fn build_local_scc_eqs(
+    arena: &mut TypeArena,
+    defs: &[(Option<SymId>, TypeId)],
+    scc: &[usize],
+    resolved: &[Option<TypeId>],
+    has_resolved: bool,
+    pending: &mut Vec<TypeId>,
+) -> Result<MuGroupEqs, MuError> {
+    let identity_scc = scc.iter().enumerate().all(|(l, &g)| l == g);
+    enum LocalRemap {
+        Identity,
+        Dense(Vec<u32>),
+        Sparse(FastHashMap<u32, u32>),
+    }
+    let remap = if identity_scc {
+        LocalRemap::Identity
+    } else if defs.len() <= scc.len().saturating_mul(2) {
+        let mut table: Vec<u32> = (0..defs.len())
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect();
+        for (local_idx, &global_idx) in scc.iter().enumerate() {
+            table[global_idx] = u32::try_from(local_idx).unwrap_or(u32::MAX);
+        }
+        LocalRemap::Dense(table)
+    } else {
+        let mut map: FastHashMap<u32, u32> = FastHashMap::default();
+        for (local_idx, &global_idx) in scc.iter().enumerate() {
+            map.insert(
+                u32::try_from(global_idx).unwrap_or(u32::MAX),
+                u32::try_from(local_idx).unwrap_or(u32::MAX),
+            );
+        }
+        LocalRemap::Sparse(map)
+    };
+    let mut eqs = Vec::with_capacity(scc.len());
+    for &global_idx in scc {
+        let (name, raw_body) = defs[global_idx];
+        let step1 = if has_resolved {
+            rewrite_mu_vars(arena, raw_body, VarRewrite::SubstSlice(resolved), pending)?
+        } else {
+            raw_body
+        };
+        let step2 = match &remap {
+            LocalRemap::Identity => step1,
+            LocalRemap::Dense(table) => {
+                rewrite_mu_vars(arena, step1, VarRewrite::Remap(table), pending)?
+            }
+            LocalRemap::Sparse(map) => {
+                rewrite_mu_vars(arena, step1, VarRewrite::RemapMap(map), pending)?
+            }
+        };
+        eqs.push((name, step2));
+    }
+    Ok(eqs.into_boxed_slice())
+}
+
+fn compute_scc_carriers(
+    arena: &TypeArena,
+    local_eqs: &[(Option<SymId>, TypeId)],
+) -> Vec<(CarrierMask, CarrierMask)> {
+    let m = local_eqs.len();
+    let unguarded = collect_unguarded_group_edges(arena, local_eqs);
+    let mut outdeg = vec![0usize; m];
+    let mut rev_adj = vec![Vec::new(); m];
+    for (u, edges) in unguarded.iter().enumerate() {
+        outdeg[u] = edges.len();
+        for &v in edges {
+            rev_adj[v].push(u);
+        }
+    }
+    let mut queue: Vec<usize> = (0..m).filter(|&u| outdeg[u] == 0).collect();
+    let mut resolved_vars: Vec<Option<(CarrierMask, CarrierMask)>> = vec![None; m];
+    while let Some(u) = queue.pop() {
+        resolved_vars[u] = Some(compute_mu_carriers_with_vars(
+            arena,
+            local_eqs[u].1,
+            &resolved_vars,
+        ));
+        for &parent in &rev_adj[u] {
+            outdeg[parent] -= 1;
+            if outdeg[parent] == 0 {
+                queue.push(parent);
             }
         }
     }
-
-    // Back-substitute closed solutions forward from r = 0 up to m - 1 so every
-    // member shares closed fixed-point `TypeId`s directly.
-    let mut closed: Vec<Option<TypeId>> = vec![None; m];
-    closed[0] = Some(partial[0]);
-    for r in 1..m {
-        check_scc_budget(arena, start_nodes, m)?;
-        let c = rewrite_mu_vars(arena, partial[r], VarRewrite::SubstSlice(&closed), pending)?;
-        closed[r] = Some(c);
-    }
-    for (local_idx, &global_idx) in scc.iter().enumerate() {
-        resolved[global_idx] = closed[local_idx];
-    }
-    Ok(())
-}
-
-fn check_scc_budget(arena: &TypeArena, start_nodes: usize, m: usize) -> Result<(), MuError> {
-    if arena.len().saturating_sub(start_nodes) > MAX_SCC_LOWER_BUDGET {
-        return Err(MuError::Refusal(TypeRefusal::recursive_budget_exceeded(
-            format!("mutual recursion SCC of {m} definitions exceeded node budget"),
-        )));
-    }
-    Ok(())
-}
-
-/// Closes variable `r` in `body` (whose free variables are in `0..=r`),
-/// returning a type whose free variables are strictly in `0..r`.
-fn close_var_r(
-    arena: &mut TypeArena,
-    name: Option<SymId>,
-    body: TypeId,
-    r: usize,
-    pending: &mut Vec<TypeId>,
-) -> Result<TypeId, MuError> {
-    let r_u32 = u32::try_from(r).unwrap_or(u32::MAX);
-    if !has_free_mu_var(arena, body, r_u32) {
-        return Ok(body);
-    }
-    // Map variable `r` -> `0` (innermost `Mu` binder) and `0..r` -> `1..=r`.
-    let mut remap = Vec::with_capacity(r + 1);
-    for i in 0..r {
-        remap.push(u32::try_from(i + 1).unwrap_or(u32::MAX));
-    }
-    remap.push(0);
-    let shifted_body = rewrite_mu_vars(arena, body, VarRewrite::Remap(&remap), pending)?;
-    Ok(arena.try_intern_raw_node(
-        TypeNode::Mu {
-            name,
-            body: shifted_body,
-        },
-        pending,
-    )?)
+    resolved_vars
+        .into_iter()
+        .map(|slot| slot.unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY)))
+        .collect()
 }
 
 fn build_full_dep_graph(arena: &TypeArena, defs: &[(Option<SymId>, TypeId)]) -> Vec<Vec<usize>> {
     let n = defs.len();
     let mut adj = vec![Vec::new(); n];
+    let mut edge_seen: FastHashSet<usize> = FastHashSet::default();
     for (src, &(_, body)) in defs.iter().enumerate() {
+        edge_seen.clear();
         let mut stack = vec![(body, 0u32)];
         let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
         while let Some((id, depth)) = stack.pop() {
@@ -184,7 +255,7 @@ fn build_full_dep_graph(arena: &TypeArena, defs: &[(Option<SymId>, TypeId)]) -> 
             match node {
                 TypeNode::MuVar(idx) if *idx >= depth => {
                     let target = (*idx - depth) as usize;
-                    if target < n && !adj[src].contains(&target) {
+                    if target < n && edge_seen.insert(target) {
                         adj[src].push(target);
                     }
                 }

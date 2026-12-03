@@ -7,7 +7,6 @@
 //! zero Unicode sentinel characters.
 
 use zed_domains::IntDomain;
-use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
@@ -19,6 +18,7 @@ use crate::print_doc::{
     format_float_domain, format_int_domain, sorted_record_fields_for_print, wrap_if,
 };
 pub use crate::print_doc::{TyDoc, TypeDiffDoc};
+use crate::print_mu::{MuPrintCtx, choose_mu_binder_name, enter_mu_group, finish_mu_group};
 use crate::print_sort::finish_assoc_op;
 use crate::subtype::is_subtype;
 
@@ -101,25 +101,20 @@ enum BuildStep {
         lhs_is_diff: bool,
     },
     FinishMu(String),
+    FinishMuGroup {
+        entry_name: String,
+        peer_names: Vec<String>,
+    },
 }
 
 fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> (TyDoc, u8) {
     let mut work: Vec<BuildStep> = vec![BuildStep::Enter(root)];
     let mut out: Vec<(TyDoc, u8)> = Vec::new();
-    let mut binders: Vec<String> = Vec::new();
-    let mut active_binders: FastHashSet<String> = FastHashSet::default();
+    let mut mu_ctx = MuPrintCtx::default();
     while let Some(step) = work.pop() {
         match step {
             BuildStep::Enter(id) => {
-                enter_node(
-                    arena,
-                    interner,
-                    id,
-                    &mut binders,
-                    &mut active_binders,
-                    &mut work,
-                    &mut out,
-                );
+                enter_node(arena, interner, id, &mut mu_ctx, &mut work, &mut out);
             }
             BuildStep::FinishAtomPayload(tag) => finish_atom_payload(interner, tag, &mut out),
             BuildStep::FinishTuple(n) => finish_tuple(n, &mut out),
@@ -167,8 +162,8 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
                 out.push((doc, PREC_DIFF));
             }
             BuildStep::FinishMu(binder) => {
-                if let Some(popped) = binders.pop() {
-                    active_binders.remove(&popped);
+                if let Some(popped) = mu_ctx.binders.pop() {
+                    mu_ctx.active_binders.remove(&popped);
                 }
                 let (body_doc, _) = pop_doc(&mut out);
                 out.push((
@@ -176,6 +171,10 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
                     PREC_MU,
                 ));
             }
+            BuildStep::FinishMuGroup {
+                entry_name,
+                peer_names,
+            } => finish_mu_group(entry_name, peer_names, &mut mu_ctx, &mut out),
         }
     }
     pop_doc(&mut out)
@@ -257,11 +256,24 @@ fn enter_node(
     arena: &TypeArena,
     interner: &Interner,
     id: TypeId,
-    binders: &mut Vec<String>,
-    active_binders: &mut FastHashSet<String>,
+    mu_ctx: &mut MuPrintCtx,
     work: &mut Vec<BuildStep>,
     out: &mut Vec<(TyDoc, u8)>,
 ) {
+    if let Some((gid, member_idx)) = arena.mu_group_member(id) {
+        if let Some((entry_name, peer_names, bodies)) =
+            enter_mu_group(arena, interner, gid, member_idx, mu_ctx)
+        {
+            work.push(BuildStep::FinishMuGroup {
+                entry_name,
+                peer_names,
+            });
+            for body in bodies.into_iter().rev() {
+                work.push(BuildStep::Enter(body));
+            }
+        }
+        return;
+    }
     let Some(node) = arena.get(id) else {
         out.push((TyDoc::Text("<invalid-type>".to_owned()), PREC_ATOM));
         return;
@@ -287,42 +299,26 @@ fn enter_node(
             out.push((TyDoc::Text(format!("#{name}")), PREC_ATOM));
         }
         TypeNode::MuVar(idx) => {
-            let text = binders
+            let text = mu_ctx
+                .binders
                 .len()
                 .checked_sub(1 + *idx as usize)
-                .map_or_else(|| format!("'mu{idx}"), |pos| binders[pos].clone());
+                .map_or_else(|| format!("'mu{idx}"), |pos| mu_ctx.binders[pos].clone());
             out.push((TyDoc::Text(text), PREC_ATOM));
         }
         TypeNode::Mu { name, body } => {
-            let chosen = choose_mu_binder_name(interner, *name, binders.len(), active_binders);
-            active_binders.insert(chosen.clone());
-            binders.push(chosen.clone());
+            let chosen = choose_mu_binder_name(
+                interner,
+                *name,
+                mu_ctx.binders.len(),
+                &mu_ctx.active_binders,
+            );
+            mu_ctx.active_binders.insert(chosen.clone());
+            mu_ctx.binders.push(chosen.clone());
             work.push(BuildStep::FinishMu(chosen));
             work.push(BuildStep::Enter(*body));
         }
         _ => enter_compound_node(arena, interner, id, node, work, out),
-    }
-}
-
-fn choose_mu_binder_name(
-    interner: &Interner,
-    hint: Option<SymId>,
-    depth: usize,
-    active: &FastHashSet<String>,
-) -> String {
-    let base = hint
-        .and_then(|sym| interner.resolve(sym))
-        .map_or_else(|| format!("X{depth}"), str::to_owned);
-    if !active.contains(&base) {
-        return base;
-    }
-    let mut suffix = 1usize;
-    loop {
-        let cand = format!("{base}_{suffix}");
-        if !active.contains(&cand) {
-            return cand;
-        }
-        suffix += 1;
     }
 }
 

@@ -92,13 +92,15 @@ pub fn validate_mu_group(
     Ok(())
 }
 
-fn collect_unguarded_group_edges(
+pub(crate) fn collect_unguarded_group_edges(
     arena: &TypeArena,
     defs: &[(Option<SymId>, TypeId)],
 ) -> Vec<Vec<usize>> {
     let n = defs.len();
     let mut adj = vec![Vec::new(); n];
+    let mut edge_seen: FastHashSet<usize> = FastHashSet::default();
     for (src, &(_, body)) in defs.iter().enumerate() {
+        edge_seen.clear();
         let mut stack = vec![(body, 0u32)];
         let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
         while let Some((id, depth)) = stack.pop() {
@@ -111,7 +113,7 @@ fn collect_unguarded_group_edges(
             match node {
                 TypeNode::MuVar(idx) if *idx >= depth => {
                     let target = (*idx - depth) as usize;
-                    if target < n && !adj[src].contains(&target) {
+                    if target < n && edge_seen.insert(target) {
                         adj[src].push(target);
                     }
                 }
@@ -159,18 +161,23 @@ fn has_directed_cycle(adj: &[Vec<usize>]) -> bool {
 
 /// Checks conservative monotone-in-emptiness (`design/04-01 §2.3 item 1`):
 /// no group variable (`outer < group_len`) may occur under `!`, RHS of `\`,
-/// or inside the guaranteed domain of a function/morphism whose codomain is
-/// empty or reaches the recursive group (or whose morphism `permission` does
-/// not statically cover `guarantee`).
+/// contravariantly inside any `Inter` or `Diff` (preventing Russell-paradox
+/// arrow/morphism intersections such as `(P -> #a) & (P -> #b)`), or inside
+/// the guaranteed domain of a function/morphism whose codomain is empty or
+/// reaches the recursive group (or whose morphism is `finite` or lacks
+/// matching permission).
 fn check_monotone_emptiness_in_body(
     arena: &TypeArena,
     body: TypeId,
     group_len: u32,
 ) -> Result<(), MuError> {
-    let mut stack = vec![(body, 0u32)];
-    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
-    while let Some((id, depth)) = stack.pop() {
-        if !reaches_group_var(arena, id, depth, group_len) || !visited.insert((id, depth)) {
+    let mut stack = vec![(body, 0u32, false)];
+    let mut visited: FastHashSet<(TypeId, u32, bool)> = FastHashSet::default();
+    let mut child_buf: Vec<(TypeId, u32)> = Vec::new();
+    while let Some((id, depth, under_meet)) = stack.pop() {
+        if !reaches_group_var(arena, id, depth, group_len)
+            || !visited.insert((id, depth, under_meet))
+        {
             continue;
         }
         let Some(node) = arena.get(id) else {
@@ -191,45 +198,104 @@ fn check_monotone_emptiness_in_body(
                             .to_owned(),
                     });
                 }
-                stack.push((*lhs, depth));
+                stack.push((*lhs, depth, true));
+            }
+            TypeNode::Inter(items) => {
+                for &c in items.iter() {
+                    stack.push((c, depth, true));
+                }
             }
             TypeNode::Fn { params, ret } => {
-                if params
-                    .iter()
-                    .any(|&p| reaches_group_var(arena, p, depth, group_len))
-                {
-                    check_codomain_inhabited_non_group(arena, *ret, depth, group_len)?;
-                }
-                stack.push((*ret, depth));
+                check_fn_monotone(arena, params, *ret, depth, group_len, under_meet)?;
+                stack.push((*ret, depth, under_meet));
                 for &p in params.iter() {
-                    stack.push((p, depth));
+                    stack.push((p, depth, under_meet));
                 }
             }
             TypeNode::Morphism {
                 guarantee,
                 permission,
                 val,
-                ..
+                finite,
             } => {
-                if reaches_group_var(arena, *guarantee, depth, group_len) {
-                    check_codomain_inhabited_non_group(arena, *val, depth, group_len)?;
-                    if *permission != arena.any && *guarantee != *permission {
-                        return Err(MuError::NonMonotoneEmptiness {
-                            detail:
-                                "recursive variable in morphism guarantee without matching permission"
-                                    .to_owned(),
-                        });
-                    }
-                }
-                stack.push((*guarantee, depth));
-                stack.push((*permission, depth));
-                stack.push((*val, depth));
+                check_morphism_monotone(
+                    arena,
+                    (*guarantee, *permission, *val, *finite),
+                    depth,
+                    group_len,
+                    under_meet,
+                )?;
+                stack.push((*guarantee, depth, under_meet));
+                stack.push((*permission, depth, under_meet));
+                stack.push((*val, depth, under_meet));
             }
             TypeNode::Mu { body: inner, .. } => {
-                stack.push((*inner, depth.saturating_add(1)));
+                stack.push((*inner, depth.saturating_add(1), under_meet));
             }
-            _ => push_all_children(node, depth, &mut stack),
+            _ => {
+                child_buf.clear();
+                push_all_children(node, depth, &mut child_buf);
+                for (cid, cdepth) in child_buf.drain(..) {
+                    stack.push((cid, cdepth, under_meet));
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+fn check_fn_monotone(
+    arena: &TypeArena,
+    params: &[TypeId],
+    ret: TypeId,
+    depth: u32,
+    group_len: u32,
+    under_meet: bool,
+) -> Result<(), MuError> {
+    if !params
+        .iter()
+        .any(|&p| reaches_group_var(arena, p, depth, group_len))
+    {
+        return Ok(());
+    }
+    if under_meet {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail:
+                "recursive variable appears contravariantly in function parameter under intersection or difference"
+                    .to_owned(),
+        });
+    }
+    check_codomain_inhabited_non_group(arena, ret, depth, group_len)
+}
+
+fn check_morphism_monotone(
+    arena: &TypeArena,
+    (guarantee, permission, val, finite): (TypeId, TypeId, TypeId, bool),
+    depth: u32,
+    group_len: u32,
+    under_meet: bool,
+) -> Result<(), MuError> {
+    if !reaches_group_var(arena, guarantee, depth, group_len) {
+        return Ok(());
+    }
+    if under_meet {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail:
+                "recursive variable appears in morphism guarantee under intersection or difference"
+                    .to_owned(),
+        });
+    }
+    if finite {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail: "recursive variable appears in guaranteed domain of finite morphism".to_owned(),
+        });
+    }
+    check_codomain_inhabited_non_group(arena, val, depth, group_len)?;
+    if permission != arena.any && guarantee != permission {
+        return Err(MuError::NonMonotoneEmptiness {
+            detail: "recursive variable in morphism guarantee without matching permission"
+                .to_owned(),
+        });
     }
     Ok(())
 }

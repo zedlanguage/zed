@@ -63,23 +63,10 @@ enum NegArrowStep {
     Start,
     AwaitDomainEmpty,
     AwaitDomainCover,
-    FindActive {
-        pos_idx: usize,
-        active: Vec<usize>,
-    },
-    CheckAllRet {
-        active: Vec<usize>,
-        idx: usize,
-    },
-    CheckDisjoint {
-        active: Vec<usize>,
-        a: usize,
-        b: usize,
-    },
-    CheckFullOverlap {
-        active: Vec<usize>,
-        idx: usize,
-    },
+    FindActive(usize, Vec<usize>),
+    CheckAllRet(Vec<usize>, usize),
+    CheckDisjoint(Vec<usize>, usize, usize),
+    CheckFullOverlap(Vec<usize>, usize),
     AwaitInterRet,
 }
 
@@ -109,6 +96,19 @@ pub(crate) fn step_fn_work(
     }
 }
 
+/// Evaluates domain overlap (`!disjoint(a, b)`) inside an explicit polarity-
+/// flipping `EmptyGoal::Negate` frame so `neg_depth` increments cleanly across
+/// contravariant parameter checks (`B7`).
+fn params_overlap_goal(a: &[TypeId], b: &[TypeId]) -> EmptyGoal {
+    EmptyGoal::Negate(Box::new(params_disjoint_goal(a, b)))
+}
+
+/// Evaluates joint domain overlap (`!all_disjoint(pos_arrows)`) inside an
+/// explicit polarity-flipping `EmptyGoal::Negate` frame.
+fn params_all_overlap_goal(pos_arrows: &[(Vec<TypeId>, TypeId)]) -> EmptyGoal {
+    EmptyGoal::Negate(Box::new(params_all_disjoint_goal(pos_arrows)))
+}
+
 /// Pairwise domain-conflict check across overloaded positive arrow intersections.
 /// Uses `O(n log n)` fast disjointness before falling back to semantic pairs.
 fn step_pair_conflict(
@@ -134,19 +134,19 @@ fn step_pair_conflict(
                 j += 1;
                 continue;
             }
-            let dis = params_disjoint_goal(&state.pos_arrows[i].0, &state.pos_arrows[j].0);
+            let ov = params_overlap_goal(&state.pos_arrows[i].0, &state.pos_arrows[j].0);
             state.phase = FnPhase::CheckPairConflict {
                 i,
                 j,
                 awaiting_dom: true,
             };
             stack.push(EmptyGoal::FnWork(Box::new(state)));
-            stack.push(dis);
+            stack.push(ov);
             return Ok(());
         }
         return finish_pair_conflicts(state, stack, vals);
     }
-    if vals.pop().unwrap_or(true) {
+    if !vals.pop().unwrap_or(false) {
         state.phase = FnPhase::CheckPairConflict {
             i,
             j: j + 1,
@@ -198,10 +198,10 @@ fn step_all_ret_empty(
     if !vals.pop().unwrap_or(false) {
         return start_neg_arrows(state, 0, stack, vals);
     }
-    let all_dom_disjoint = params_all_disjoint_goal(&state.pos_arrows);
+    let all_overlap = params_all_overlap_goal(&state.pos_arrows);
     state.phase = FnPhase::AwaitAllDomDisjoint;
     stack.push(EmptyGoal::FnWork(Box::new(state)));
-    stack.push(all_dom_disjoint);
+    stack.push(all_overlap);
     Ok(())
 }
 
@@ -210,7 +210,7 @@ fn step_all_dom_disjoint(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if !vals.pop().unwrap_or(true) {
+    if vals.pop().unwrap_or(false) {
         vals.push(true);
         return Ok(());
     }
@@ -278,23 +278,25 @@ fn step_neg_arrow(
             if !vals.pop().unwrap_or(false) {
                 return start_neg_arrows(state, neg_idx + 1, stack, vals);
             }
-            let dis = params_disjoint_goal(&state.neg_arrows[neg_idx].0, &state.pos_arrows[0].0);
-            let next = NegArrowStep::FindActive {
-                pos_idx: 0,
-                active: Vec::new(),
-            };
-            push_neg_step(state, neg_idx, next, dis, stack)
+            let ov = params_overlap_goal(&state.neg_arrows[neg_idx].0, &state.pos_arrows[0].0);
+            push_neg_step(
+                state,
+                neg_idx,
+                NegArrowStep::FindActive(0, Vec::new()),
+                ov,
+                stack,
+            )
         }
-        NegArrowStep::FindActive { pos_idx, active } => {
+        NegArrowStep::FindActive(pos_idx, active) => {
             step_find_active(state, neg_idx, pos_idx, active, stack, vals)
         }
-        NegArrowStep::CheckAllRet { active, idx } => {
+        NegArrowStep::CheckAllRet(active, idx) => {
             step_check_ret(arena, state, neg_idx, active, idx, stack, vals)
         }
-        NegArrowStep::CheckDisjoint { active, a, b } => {
+        NegArrowStep::CheckDisjoint(active, a, b) => {
             step_check_disjoint(arena, state, neg_idx, active, (a, b), stack, vals)
         }
-        NegArrowStep::CheckFullOverlap { active, idx } => {
+        NegArrowStep::CheckFullOverlap(active, idx) => {
             step_check_overlap(state, neg_idx, active, idx, stack, vals)
         }
         NegArrowStep::AwaitInterRet => {
@@ -332,20 +334,17 @@ fn step_find_active(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if !vals.pop().unwrap_or(true) {
+    if vals.pop().unwrap_or(false) {
         active.push(pos_idx);
     }
     let next = pos_idx + 1;
     if next < state.pos_arrows.len() {
-        let dis = params_disjoint_goal(&state.neg_arrows[neg_idx].0, &state.pos_arrows[next].0);
+        let ov = params_overlap_goal(&state.neg_arrows[neg_idx].0, &state.pos_arrows[next].0);
         return push_neg_step(
             state,
             neg_idx,
-            NegArrowStep::FindActive {
-                pos_idx: next,
-                active,
-            },
-            dis,
+            NegArrowStep::FindActive(next, active),
+            ov,
             stack,
         );
     }
@@ -361,7 +360,7 @@ fn step_find_active(
     push_neg_step(
         state,
         neg_idx,
-        NegArrowStep::CheckAllRet { active, idx: 0 },
+        NegArrowStep::CheckAllRet(active, 0),
         sub_ret,
         stack,
     )
@@ -386,7 +385,7 @@ fn step_check_ret(
             return push_neg_step(
                 state,
                 neg_idx,
-                NegArrowStep::CheckAllRet { active, idx: next },
+                NegArrowStep::CheckAllRet(active, next),
                 sub_ret,
                 stack,
             );
@@ -400,15 +399,15 @@ fn step_check_ret(
     {
         return start_neg_arrows(state, neg_idx + 1, stack, vals);
     }
-    let dis = params_disjoint_goal(
+    let ov = params_overlap_goal(
         &state.pos_arrows[active[0]].0,
         &state.pos_arrows[active[1]].0,
     );
     push_neg_step(
         state,
         neg_idx,
-        NegArrowStep::CheckDisjoint { active, a: 0, b: 1 },
-        dis,
+        NegArrowStep::CheckDisjoint(active, 0, 1),
+        ov,
         stack,
     )
 }
@@ -423,7 +422,7 @@ fn step_check_disjoint(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if vals.pop().unwrap_or(false) {
+    if !vals.pop().unwrap_or(false) {
         loop {
             if b + 1 < active.len() {
                 b += 1;
@@ -442,15 +441,15 @@ fn step_check_disjoint(
                 break;
             }
         }
-        let dis = params_disjoint_goal(
+        let ov = params_overlap_goal(
             &state.pos_arrows[active[a]].0,
             &state.pos_arrows[active[b]].0,
         );
         return push_neg_step(
             state,
             neg_idx,
-            NegArrowStep::CheckDisjoint { active, a, b },
-            dis,
+            NegArrowStep::CheckDisjoint(active, a, b),
+            ov,
             stack,
         );
     }
@@ -458,7 +457,7 @@ fn step_check_disjoint(
     push_neg_step(
         state,
         neg_idx,
-        NegArrowStep::CheckFullOverlap { active, idx: 0 },
+        NegArrowStep::CheckFullOverlap(active, 0),
         sub,
         stack,
     )
@@ -484,7 +483,7 @@ fn step_check_overlap(
         return push_neg_step(
             state,
             neg_idx,
-            NegArrowStep::CheckFullOverlap { active, idx: next },
+            NegArrowStep::CheckFullOverlap(active, next),
             sub,
             stack,
         );

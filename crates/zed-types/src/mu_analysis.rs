@@ -200,6 +200,28 @@ fn has_growing_cycle(adj: &[Vec<(usize, bool)>]) -> bool {
     false
 }
 
+/// Precomputes `(has_neg_occ, fold_eligible)` for a graph-backed mutual SCC
+/// (`local_eqs` of length `m >= 2`, binding `MuVar(0..m)`) in `O(|G|)`.
+pub(crate) fn compute_scc_analysis(
+    arena: &TypeArena,
+    local_eqs: &[(Option<SymId>, TypeId)],
+) -> (bool, bool) {
+    let m = u32::try_from(local_eqs.len()).unwrap_or(u32::MAX);
+    let has_neg_occ = has_neg_occ_from_stack(
+        arena,
+        local_eqs.iter().map(|&(_, body)| (body, m)).collect(),
+    );
+    let max_depth = m.saturating_sub(1);
+    let fold_eligible = is_fold_eligible_from_stack(
+        arena,
+        local_eqs
+            .iter()
+            .map(|&(_, body)| (body, max_depth))
+            .collect(),
+    );
+    (has_neg_occ, fold_eligible)
+}
+
 /// Returns `true` iff any reachable recursive `Mu` type inside `ty` has a
 /// negative (contravariant / non-strictly-positive) recursive occurrence across
 /// records, tuples, atoms, both sides of arrows, collections, unions,
@@ -210,7 +232,10 @@ pub fn has_negative_recursive_occurrence(arena: &TypeArena, ty: TypeId) -> bool 
     if !arena.contains_mu(ty) {
         return false;
     }
-    let mut stack: Vec<(TypeId, u32)> = vec![(ty, 0)];
+    has_neg_occ_from_stack(arena, vec![(ty, 0)])
+}
+
+fn has_neg_occ_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>) -> bool {
     let mut best_seen: FastHashMap<TypeId, u32> = FastHashMap::default();
     while let Some((id, strict_pos)) = stack.pop() {
         let norm_sp = strict_pos.min(arena.mu_free_depth(id));
@@ -218,6 +243,12 @@ pub fn has_negative_recursive_occurrence(arena: &TypeArena, ty: TypeId) -> bool 
             continue;
         }
         best_seen.insert(id, norm_sp);
+        if let Some((gid, _)) = arena.mu_group_member(id) {
+            if arena.mu_group_data(gid).is_some_and(|g| g.has_neg_occ) {
+                return true;
+            }
+            continue;
+        }
         let Some(node) = arena.get(id) else {
             continue;
         };
@@ -262,10 +293,16 @@ pub fn has_negative_recursive_occurrence(arena: &TypeArena, ty: TypeId) -> bool 
 /// function parameters, or complements) (`design/04-01 §5.3`).
 #[must_use]
 pub fn is_fold_eligible(arena: &TypeArena, ty: TypeId) -> bool {
+    if let Some((gid, _)) = arena.mu_group_member(ty) {
+        return arena.mu_group_data(gid).is_some_and(|g| g.fold_eligible);
+    }
     let Some(&TypeNode::Mu { body, .. }) = arena.get(ty) else {
         return false;
     };
-    let mut stack: Vec<(TypeId, u32)> = vec![(body, 0)];
+    is_fold_eligible_from_stack(arena, vec![(body, 0)])
+}
+
+fn is_fold_eligible_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>) -> bool {
     let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
     while let Some((id, depth)) = stack.pop() {
         if arena.mu_free_depth(id) == 0 || !visited.insert((id, depth)) {

@@ -1,19 +1,14 @@
-//! Coinductive assumption stack, sound Tarjan-SCC provisional memoization, and
-//! deterministic work budget for recursive `mu`-type emptiness and subtyping
-//! inside [`crate::empty::EmptyEngine`].
+//! Coinductive assumption stack, sound Tarjan-SCC provisional memoization,
+//! active subsumption, and structural polynomial boundary enforcement for
+//! recursive `mu`-type emptiness and subtyping inside [`crate::empty::EmptyEngine`].
 
 use zed_hash::FastHashMap;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
-use crate::carrier::CarrierMask;
-use crate::dnf::{normalize_conj_diff_dnf, normalize_diff_dnf, normalize_dnf};
-use crate::empty::{EmptyGoal, MemoKey};
-use crate::empty_fast::{quick_empty_check, quick_subtype_pair};
+pub(crate) use crate::empty_mu_steps::{
+    step_conj_diff_goal, step_empty_type_goal, step_subtype_goal,
+};
 use crate::error::TypeRefusal;
-
-/// Default polynomial step budget for recursive coinductive unfolding/hypotheses
-/// per root query on [`crate::empty::EmptyEngine`].
-pub const DEFAULT_COIND_STEP_BUDGET: usize = 65_536;
 
 /// Canonical coinductive goal key unifying `Empty(ty)`, `Subtype(sub, sup)`,
 /// and normalized `ConjDiff(pos, neg)`.
@@ -44,10 +39,12 @@ struct ActiveHyp {
     guard_depth: usize,
     fn_depth: usize,
     neg_depth: usize,
-    /// Outermost active stack index (`< my_idx`) relied on via coinduction.
+    /// Outermost active stack index (`< my_idx`) relied on via a `true` coinductive hit.
     min_dep_idx: usize,
-    /// Inner keys proved `true` conditioned only on this frame or frames inside it.
-    provisional_true: Vec<CoindKey>,
+    /// Outermost active stack index (`< my_idx`) relied on via a closure-cycle `false` hit.
+    min_false_dep_idx: usize,
+    /// Start offset in `CoindState::provisional_true` for keys conditioned on this frame.
+    provisional_base: usize,
 }
 
 type ConjDiffKey = (Box<[TypeId]>, Box<[TypeId]>);
@@ -60,33 +57,34 @@ pub(crate) struct CoindState {
     pub conj_memo: FastHashMap<ConjDiffKey, bool>,
     active_stack: Vec<ActiveHyp>,
     active_index: FastHashMap<CoindKey, usize>,
+    active_conj_indices: Vec<usize>,
+    provisional_true: Vec<CoindKey>,
     pub guard_depth: usize,
     pub fn_depth: usize,
-    max_steps: usize,
-    remaining_steps: usize,
 }
 
 impl CoindState {
-    pub(crate) fn new(max_steps: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             empty_memo: FastHashMap::default(),
             sub_memo: FastHashMap::default(),
             conj_memo: FastHashMap::default(),
             active_stack: Vec::new(),
             active_index: FastHashMap::default(),
+            active_conj_indices: Vec::new(),
+            provisional_true: Vec::new(),
             guard_depth: 0,
             fn_depth: 0,
-            max_steps,
-            remaining_steps: max_steps,
         }
     }
 
     pub(crate) fn reset_query(&mut self) {
         self.active_stack.clear();
         self.active_index.clear();
+        self.active_conj_indices.clear();
+        self.provisional_true.clear();
         self.guard_depth = 0;
         self.fn_depth = 0;
-        self.remaining_steps = self.max_steps;
     }
 
     pub(crate) fn has_active_hyps(&self) -> bool {
@@ -95,10 +93,10 @@ impl CoindState {
 
     /// Looks up `key` in memo tables and the active coinductive hypothesis stack.
     ///
-    /// If `key` is already active strictly beneath a constructor guard at the
-    /// same negation polarity (`neg_depth`), discharges it coinductively as
-    /// `Ok(CoindLookup::Resolved(true))` and records the dependency index so
-    /// provisional results never poison global memo tables.
+    /// Exact `Empty` (`O(|V|)`) and `Subtype` (`O(|V|^2)`) queries run without
+    /// arbitrary step counters. Multi-way `ConjDiff` keys use active coinductive
+    /// subsumption and structurally refuse moving/expanding `>= 3`-way recursive
+    /// Boolean products (`design/04-01 §2.3 item 2`).
     pub(crate) fn enter(
         &mut self,
         arena: &TypeArena,
@@ -112,31 +110,27 @@ impl CoindState {
             return Ok(CoindLookup::NonRecursive);
         }
         if let Some(&hit_idx) = self.active_index.get(&key) {
-            let hyp = &self.active_stack[hit_idx];
-            if self.guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth {
-                let pure_empty = match &key {
-                    CoindKey::Empty(_) => true,
-                    CoindKey::ConjDiff { neg, .. } => neg.is_empty(),
-                    CoindKey::Subtype(_, _) => false,
-                };
-                let verdict = !(pure_empty && self.fn_depth > hyp.fn_depth);
+            return self.discharge_exact_hit(&key, hit_idx, neg_depth);
+        }
+        if let CoindKey::ConjDiff { ref pos, ref neg } = key {
+            if let Some(hit_idx) = self.find_subsuming_hyp(pos, neg, neg_depth) {
                 if let Some(top) = self.active_stack.last_mut() {
                     top.min_dep_idx = top.min_dep_idx.min(hit_idx);
                 }
-                return Ok(CoindLookup::Resolved(verdict));
+                return Ok(CoindLookup::Resolved(true));
             }
-            return Err(TypeRefusal::recursive_budget_exceeded(
-                "unguarded or non-monotone coinductive cycle",
-            ));
+            check_poly_conj_diff(
+                arena,
+                pos,
+                neg,
+                &self.active_stack,
+                &self.active_conj_indices,
+            )?;
         }
-        if self.remaining_steps == 0 {
-            return Err(TypeRefusal::recursive_budget_exceeded(format!(
-                "recursive emptiness/subtyping exceeded {} coinductive steps",
-                self.max_steps
-            )));
-        }
-        self.remaining_steps -= 1;
         let idx = self.active_stack.len();
+        if matches!(key, CoindKey::ConjDiff { .. }) {
+            self.active_conj_indices.push(idx);
+        }
         self.active_index.insert(key.clone(), idx);
         self.active_stack.push(ActiveHyp {
             key,
@@ -144,41 +138,134 @@ impl CoindState {
             fn_depth: self.fn_depth,
             neg_depth,
             min_dep_idx: usize::MAX,
-            provisional_true: Vec::new(),
+            min_false_dep_idx: usize::MAX,
+            provisional_base: self.provisional_true.len(),
         });
         Ok(CoindLookup::Pushed)
     }
 
+    fn discharge_exact_hit(
+        &mut self,
+        key: &CoindKey,
+        hit_idx: usize,
+        neg_depth: usize,
+    ) -> Result<CoindLookup, TypeRefusal> {
+        let hyp = &self.active_stack[hit_idx];
+        if self.guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth {
+            let verdict = !(key_is_pure_empty(key) && self.fn_depth > hyp.fn_depth);
+            if let Some(top) = self.active_stack.last_mut() {
+                if verdict {
+                    top.min_dep_idx = top.min_dep_idx.min(hit_idx);
+                } else {
+                    top.min_false_dep_idx = top.min_false_dep_idx.min(hit_idx);
+                }
+            }
+            return Ok(CoindLookup::Resolved(verdict));
+        }
+        Err(TypeRefusal::recursive_budget_exceeded(
+            "unguarded or non-monotone coinductive cycle",
+        ))
+    }
+
+    fn find_subsuming_hyp(
+        &self,
+        pos: &[TypeId],
+        neg: &[TypeId],
+        neg_depth: usize,
+    ) -> Option<usize> {
+        let cur_pure = neg.is_empty();
+        for &p in pos {
+            if let Some(&idx) = self.active_index.get(&CoindKey::Empty(p)) {
+                let hyp = &self.active_stack[idx];
+                if self.guard_depth > hyp.guard_depth
+                    && neg_depth == hyp.neg_depth
+                    && self.fn_depth == hyp.fn_depth
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        if pos.len().saturating_mul(neg.len()) <= 16 {
+            for &p in pos {
+                for &n in neg {
+                    if let Some(&idx) = self.active_index.get(&CoindKey::Subtype(p, n)) {
+                        let hyp = &self.active_stack[idx];
+                        if self.guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth {
+                            return Some(idx);
+                        }
+                    }
+                }
+            }
+        }
+        for &idx in &self.active_conj_indices {
+            let hyp = &self.active_stack[idx];
+            if self.guard_depth > hyp.guard_depth
+                && neg_depth == hyp.neg_depth
+                && let CoindKey::ConjDiff {
+                    pos: hpos,
+                    neg: hneg,
+                } = &hyp.key
+                && !((cur_pure || hneg.is_empty()) && self.fn_depth > hyp.fn_depth)
+                && is_sorted_subset(hpos, pos)
+                && is_sorted_subset(hneg, neg)
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     /// Pops the topmost active coinductive hypothesis after its subgoal produces
     /// `val`, soundly committing closed SCC verdicts to memo tables while
-    /// discarding any provisional hypotheses when a parent fails.
+    /// discarding provisional hypotheses whenever a frame fails or depends on
+    /// an outer closure-cycle assumption.
     pub(crate) fn pop(&mut self, val: bool, saw_conservative: bool) {
         let Some(frame) = self.active_stack.pop() else {
             return;
         };
         let my_idx = self.active_stack.len();
+        if self.active_conj_indices.last() == Some(&my_idx) {
+            self.active_conj_indices.pop();
+        }
         self.active_index.remove(&frame.key);
 
+        let outer_false_dep = frame.min_false_dep_idx < my_idx;
+        let outer_true_dep = frame.min_dep_idx < my_idx;
         if val {
-            if frame.min_dep_idx >= my_idx {
+            if !outer_true_dep && !outer_false_dep {
                 self.insert_memo(frame.key, true);
-                for prov in frame.provisional_true {
-                    self.insert_memo(prov, true);
+                while self.provisional_true.len() > frame.provisional_base {
+                    if let Some(prov) = self.provisional_true.pop() {
+                        self.insert_memo(prov, true);
+                    }
                 }
-            } else if let Some(parent) = self.active_stack.last_mut() {
-                parent.min_dep_idx = parent.min_dep_idx.min(frame.min_dep_idx);
-                parent.provisional_true.push(frame.key);
-                parent.provisional_true.extend(frame.provisional_true);
+            } else {
+                if outer_false_dep {
+                    self.provisional_true.truncate(frame.provisional_base);
+                } else {
+                    self.provisional_true.push(frame.key);
+                }
+                if let Some(parent) = self.active_stack.last_mut() {
+                    if outer_true_dep {
+                        parent.min_dep_idx = parent.min_dep_idx.min(frame.min_dep_idx);
+                    }
+                    if outer_false_dep {
+                        parent.min_false_dep_idx =
+                            parent.min_false_dep_idx.min(frame.min_false_dep_idx);
+                    }
+                }
             }
         } else {
-            // Discard `frame.provisional_true`: inner branches that only
-            // succeeded assuming `frame` are invalidated when `frame` is false.
-            // If `frame` itself depended on an ancestor `< my_idx` (e.g. via a
-            // closure-cycle `false` verdict or negated provisional hit), do NOT
-            // commit `false` globally and propagate `min_dep_idx` up to `parent`.
-            if frame.min_dep_idx < my_idx {
+            self.provisional_true.truncate(frame.provisional_base);
+            if outer_true_dep || outer_false_dep {
                 if let Some(parent) = self.active_stack.last_mut() {
-                    parent.min_dep_idx = parent.min_dep_idx.min(frame.min_dep_idx);
+                    if outer_true_dep {
+                        parent.min_dep_idx = parent.min_dep_idx.min(frame.min_dep_idx);
+                    }
+                    if outer_false_dep {
+                        parent.min_false_dep_idx =
+                            parent.min_false_dep_idx.min(frame.min_false_dep_idx);
+                    }
                 }
             } else if !saw_conservative {
                 self.insert_memo(frame.key, false);
@@ -222,42 +309,68 @@ impl CoindState {
     }
 }
 
-/// Canonicalizes `(⋂ pos) \ (⋃ neg)` into an immediate boolean (if trivially
-/// empty) or a canonical [`CoindKey`] (`Empty`, `Subtype`, or sorted `ConjDiff`).
-pub(crate) enum CanonConjDiff {
-    TriviallyEmpty,
-    Key(CoindKey),
+const fn key_is_pure_empty(key: &CoindKey) -> bool {
+    match key {
+        CoindKey::Empty(_) => true,
+        CoindKey::ConjDiff { neg, .. } => neg.is_empty(),
+        CoindKey::Subtype(_, _) => false,
+    }
 }
 
-pub(crate) fn canonicalize_conj_diff(
-    arena: &TypeArena,
-    mut pos: Vec<TypeId>,
-    mut neg: Vec<TypeId>,
-) -> CanonConjDiff {
-    if pos.contains(&arena.never) || neg.contains(&arena.any) {
-        return CanonConjDiff::TriviallyEmpty;
+fn is_sorted_subset(sub: &[TypeId], sup: &[TypeId]) -> bool {
+    if sub.len() > sup.len() {
+        return false;
     }
-    pos.retain(|&p| p != arena.any);
-    neg.retain(|&n| n != arena.never);
-    pos.sort_unstable();
-    pos.dedup();
-    neg.sort_unstable();
-    neg.dedup();
-    for &p in &pos {
-        if neg.binary_search(&p).is_ok() {
-            return CanonConjDiff::TriviallyEmpty;
+    let mut j = 0usize;
+    for &x in sub {
+        while j < sup.len() && sup[j] < x {
+            j += 1;
+        }
+        if j >= sup.len() || sup[j] != x {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn count_mu_heads(arena: &TypeArena, ids: &[TypeId]) -> usize {
+    ids.iter()
+        .filter(|&&id| matches!(arena.get(id), Some(TypeNode::Mu { .. })))
+        .count()
+}
+
+fn check_poly_conj_diff(
+    arena: &TypeArena,
+    pos: &[TypeId],
+    neg: &[TypeId],
+    active_stack: &[ActiveHyp],
+    active_conj_indices: &[usize],
+) -> Result<(), TypeRefusal> {
+    let pos_mu = count_mu_heads(arena, pos);
+    let neg_mu = count_mu_heads(arena, neg);
+    if pos_mu < 3 && neg_mu < 3 && (pos_mu < 2 || neg_mu < 2) {
+        return Ok(());
+    }
+    for &idx in active_conj_indices {
+        if let CoindKey::ConjDiff {
+            pos: hpos,
+            neg: hneg,
+        } = &active_stack[idx].key
+        {
+            let anc_pos_mu = count_mu_heads(arena, hpos);
+            let anc_neg_mu = count_mu_heads(arena, hneg);
+            let neg_grows = neg_mu >= 3 && anc_neg_mu >= 2 && hneg.as_ref() != neg;
+            let pos_grows = pos_mu >= 3 && anc_pos_mu >= 2 && hpos.as_ref() != pos;
+            let both_multi = pos_mu >= 2 && neg_mu >= 2 && anc_pos_mu >= 2 && anc_neg_mu >= 2;
+            if neg_grows || pos_grows || both_multi {
+                return Err(TypeRefusal::compound_dnf_cross_product(
+                    "multi-way recursive Boolean product exceeds polynomial core",
+                ));
+            }
         }
     }
-    if pos.len() == 1 && neg.is_empty() {
-        return CanonConjDiff::Key(CoindKey::Empty(pos[0]));
-    }
-    if pos.len() == 1 && neg.len() == 1 {
-        return CanonConjDiff::Key(CoindKey::Subtype(pos[0], neg[0]));
-    }
-    CanonConjDiff::Key(CoindKey::ConjDiff {
-        pos: pos.into_boxed_slice(),
-        neg: neg.into_boxed_slice(),
-    })
+    Ok(())
 }
 
 fn key_contains_mu(arena: &TypeArena, key: &CoindKey) -> bool {
@@ -269,182 +382,4 @@ fn key_contains_mu(arena: &TypeArena, key: &CoindKey) -> bool {
                 || neg.iter().any(|&id| arena.contains_mu(id))
         }
     }
-}
-
-pub(crate) fn step_empty_type_goal(
-    arena: &TypeArena,
-    coind: &mut CoindState,
-    neg_depth: usize,
-    ty: TypeId,
-    stack: &mut Vec<EmptyGoal>,
-    vals: &mut Vec<bool>,
-) -> Result<(), TypeRefusal> {
-    if ty == arena.never {
-        vals.push(true);
-        return Ok(());
-    }
-    if ty == arena.any {
-        vals.push(false);
-        return Ok(());
-    }
-    if let Some(&cached) = coind.empty_memo.get(&ty) {
-        vals.push(cached);
-        return Ok(());
-    }
-    if let Some(quick) = quick_empty_check(arena, ty) {
-        if !coind.has_active_hyps() {
-            coind.empty_memo.insert(ty, quick);
-        }
-        vals.push(quick);
-        return Ok(());
-    }
-    let pushed = match coind.enter(arena, CoindKey::Empty(ty), neg_depth)? {
-        CoindLookup::Resolved(b) => {
-            vals.push(b);
-            return Ok(());
-        }
-        CoindLookup::Pushed => true,
-        CoindLookup::NonRecursive => false,
-    };
-    let dnf = normalize_dnf(arena, ty)?;
-    stack.push(if pushed {
-        EmptyGoal::PopCoind
-    } else {
-        EmptyGoal::RecordMemo(MemoKey::Empty(ty))
-    });
-    stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-    Ok(())
-}
-
-pub(crate) fn step_subtype_goal(
-    arena: &TypeArena,
-    coind: &mut CoindState,
-    neg_depth: usize,
-    sub: TypeId,
-    sup: TypeId,
-    stack: &mut Vec<EmptyGoal>,
-    vals: &mut Vec<bool>,
-) -> Result<(), TypeRefusal> {
-    if let Some(fast) = try_fast_subtype(arena, coind, sub, sup) {
-        vals.push(fast);
-        return Ok(());
-    }
-    let pushed = match coind.enter(arena, CoindKey::Subtype(sub, sup), neg_depth)? {
-        CoindLookup::Resolved(b) => {
-            vals.push(b);
-            return Ok(());
-        }
-        CoindLookup::Pushed => true,
-        CoindLookup::NonRecursive => false,
-    };
-    if !arena.carriers(sub).intersects(arena.carriers(sup)) {
-        stack.push(if pushed {
-            EmptyGoal::PopCoind
-        } else {
-            EmptyGoal::RecordMemo(MemoKey::Subtype(sub, sup))
-        });
-        stack.push(EmptyGoal::EmptyType(sub));
-        return Ok(());
-    }
-    if let Some(TypeNode::Inter(members)) = arena.get(sup) {
-        let pending: Vec<EmptyGoal> = members
-            .iter()
-            .rev()
-            .map(|&m| EmptyGoal::Subtype(sub, m))
-            .collect();
-        if pushed {
-            stack.push(EmptyGoal::PopCoind);
-        }
-        if pending.is_empty() {
-            vals.push(true);
-        } else {
-            stack.push(EmptyGoal::All {
-                pending,
-                memo: (!pushed).then_some(MemoKey::Subtype(sub, sup)),
-            });
-        }
-        return Ok(());
-    }
-    let dnf = normalize_diff_dnf(arena, sub, sup)?;
-    stack.push(if pushed {
-        EmptyGoal::PopCoind
-    } else {
-        EmptyGoal::RecordMemo(MemoKey::Subtype(sub, sup))
-    });
-    stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-    Ok(())
-}
-
-fn try_fast_subtype(
-    arena: &TypeArena,
-    coind: &mut CoindState,
-    sub: TypeId,
-    sup: TypeId,
-) -> Option<bool> {
-    if sub == sup || sub == arena.never || sup == arena.any {
-        return Some(true);
-    }
-    if let Some(&cached) = coind.sub_memo.get(&(sub, sup)) {
-        return Some(cached);
-    }
-    if arena.get(sub).is_none() || arena.get(sup).is_none() {
-        return Some(false);
-    }
-    if arena.carriers(sub).diff(arena.full_carriers(sup)) == CarrierMask::EMPTY {
-        if !coind.has_active_hyps() {
-            coind.sub_memo.insert((sub, sup), true);
-        }
-        return Some(true);
-    }
-    if let Some(quick) = quick_subtype_pair(arena, sub, sup) {
-        if !coind.has_active_hyps() {
-            coind.sub_memo.insert((sub, sup), quick);
-        }
-        return Some(quick);
-    }
-    None
-}
-
-pub(crate) fn step_conj_diff_goal(
-    arena: &TypeArena,
-    coind: &mut CoindState,
-    neg_depth: usize,
-    pos: Vec<TypeId>,
-    neg: Vec<TypeId>,
-    stack: &mut Vec<EmptyGoal>,
-    vals: &mut Vec<bool>,
-) -> Result<(), TypeRefusal> {
-    let (pos_s, neg_s) = match canonicalize_conj_diff(arena, pos, neg) {
-        CanonConjDiff::TriviallyEmpty => {
-            vals.push(true);
-            return Ok(());
-        }
-        CanonConjDiff::Key(CoindKey::Empty(ty)) => {
-            stack.push(EmptyGoal::EmptyType(ty));
-            return Ok(());
-        }
-        CanonConjDiff::Key(CoindKey::Subtype(sub, sup)) => {
-            stack.push(EmptyGoal::Subtype(sub, sup));
-            return Ok(());
-        }
-        CanonConjDiff::Key(CoindKey::ConjDiff { pos, neg }) => (pos, neg),
-    };
-    let key = CoindKey::ConjDiff {
-        pos: pos_s.clone(),
-        neg: neg_s.clone(),
-    };
-    let pushed = match coind.enter(arena, key, neg_depth)? {
-        CoindLookup::Resolved(b) => {
-            vals.push(b);
-            return Ok(());
-        }
-        CoindLookup::Pushed => true,
-        CoindLookup::NonRecursive => false,
-    };
-    let dnf = normalize_conj_diff_dnf(arena, &pos_s, &neg_s)?;
-    if pushed {
-        stack.push(EmptyGoal::PopCoind);
-    }
-    stack.push(EmptyGoal::Dnf(Box::new(dnf)));
-    Ok(())
 }

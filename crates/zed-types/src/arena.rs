@@ -22,7 +22,7 @@ pub(crate) use crate::arena_repr::is_int_top;
 use crate::carrier::CarrierMask;
 use crate::error::TypeRefusal;
 use crate::float_domain::{FloatDomain, FloatKind};
-use crate::mu::{MuMeta, compute_mu_meta, drain_pending_mu_unfoldings};
+use crate::mu::{MuGroupData, MuGroupEqs, MuMeta, compute_mu_meta, drain_pending_mu_unfoldings};
 use crate::mu_check::is_contractive_mu;
 use crate::record::RecordType;
 
@@ -151,14 +151,17 @@ pub enum TypeNode {
 /// Owning hash-consed arena for all types in a compilation unit or session.
 #[derive(Clone, Debug)]
 pub struct TypeArena {
-    nodes: Arena<TypeId, TypeNode>,
-    carriers: Vec<CarrierMask>,
-    full_carriers: Vec<CarrierMask>,
+    pub(crate) nodes: Arena<TypeId, TypeNode>,
+    pub(crate) carriers: Vec<CarrierMask>,
+    pub(crate) full_carriers: Vec<CarrierMask>,
     pub(crate) mu_meta: Vec<MuMeta>,
     pub(crate) mu_unfolded: FastHashMap<TypeId, TypeId>,
+    pub(crate) mu_groups: Vec<MuGroupData>,
+    pub(crate) mu_member_of: FastHashMap<TypeId, (u32, u32)>,
+    pub(crate) mu_group_table: FastHashMap<MuGroupEqs, u32>,
     table: HashTable<TypeId>,
-    max_nodes: usize,
-    overflowed: bool,
+    pub(crate) max_nodes: usize,
+    pub(crate) overflowed: bool,
     /// Pre-interned `never` handle.
     pub never: TypeId,
     /// Pre-interned `any` handle.
@@ -218,6 +221,9 @@ impl TypeArena {
             full_carriers: Vec::with_capacity(32),
             mu_meta: Vec::with_capacity(32),
             mu_unfolded: FastHashMap::default(),
+            mu_groups: Vec::new(),
+            mu_member_of: FastHashMap::default(),
+            mu_group_table: FastHashMap::default(),
             table: HashTable::with_capacity(32),
             max_nodes: cap,
             overflowed: false,

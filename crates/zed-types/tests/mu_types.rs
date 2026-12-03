@@ -796,7 +796,7 @@ fn mu_edge_coverage_boolean_spines_open_subst_and_group_forms() {
     let rec_f2_only = arena.record([(f2, int_ty)]);
     assert_eq!(record_with_field(&mut arena, rec_f2_only, f1, int_ty), None);
 
-    // Dense mutual clique with distinct tags triggers deterministic Bekic node-budget refusal.
+    // Dense 14-type mutual clique lowers compactly in O(|G|) nodes with zero exponential blowup.
     let mut dense_arena = TypeArena::new();
     let m = 14usize;
     let mut dense_defs = Vec::with_capacity(m);
@@ -810,10 +810,18 @@ fn mu_edge_coverage_boolean_spines_open_subst_and_group_forms() {
         let body = dense_arena.atom_payload(tag_i, tup);
         dense_defs.push((None, body));
     }
-    assert!(matches!(
-        dense_arena.mu_group(&dense_defs),
-        Err(MuError::Refusal(ref r)) if r.kind == TypeRefusalKind::RecursiveBudgetExceeded
-    ));
+    let before_dense = dense_arena.len();
+    let dense = dense_arena.mu_group(&dense_defs).unwrap();
+    assert_eq!(dense.len(), m);
+    assert!(
+        dense_arena.len().saturating_sub(before_dense) < 100,
+        "graph-backed SCC lowering must stay O(|G|)"
+    );
+    assert!(zed_types::is_empty(&dense_arena, dense[0]).unwrap());
+    assert!(zed_types::is_subtype(&dense_arena, dense[0], dense_arena.any).unwrap());
+    let dense_unfolded = dense_arena.unfold_mu(dense[0]).unwrap();
+    assert!(zed_types::is_equiv(&dense_arena, dense[0], dense_unfolded).unwrap());
+    assert!(format_type(&dense_arena, &interner, dense[0]).contains(" where { "));
 
     // Payload `Or`, `Not(Pos)`, and `And` with nested negative union in `step_payload_goal`.
     let a_int = arena.atom_payload(ta, int_ty);

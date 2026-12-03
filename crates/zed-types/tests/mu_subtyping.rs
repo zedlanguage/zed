@@ -350,7 +350,7 @@ fn provisional_coinductive_assumption_never_poisons_memo_cache() {
 }
 
 #[test]
-fn polynomial_coinductive_budget_refuses_deterministically() {
+fn polynomial_coinductive_core_decides_deterministic_and_refuses_pspace_products() {
     let mut arena = TypeArena::new();
     let mut interner = Interner::new();
     let int_ty = arena.int_ty;
@@ -370,12 +370,36 @@ fn polynomial_coinductive_budget_refuses_deterministically() {
         .mu_group(&[(None, even_body), (None, odd_body)])
         .unwrap();
 
-    // Tight 1-step budget refuses `EvenList <: List` (requires >= 2 coinductive states).
-    let mut tight = SubtypeChecker::with_coind_budget(&arena, 1);
-    let err = tight.is_subtype(eo[0], list).unwrap_err();
-    assert_eq!(err.kind, TypeRefusalKind::RecursiveBudgetExceeded);
+    // Deterministic subtyping succeeds without any step-counter cutoff.
+    let mut checker = SubtypeChecker::new(&arena);
+    assert!(checker.is_subtype(eo[0], list).unwrap());
 
-    // Normal budget succeeds cleanly on the exact same arena.
-    let mut normal = SubtypeChecker::new(&arena);
-    assert!(normal.is_subtype(eo[0], list).unwrap());
+    // Three independent prime-length cyclic languages (periods 2, 3, 5) missing
+    // only multiples of 30 represent the PSPACE-hard multi-DFA union cover
+    // boundary and refuse structurally in O(1) depth rather than via a step cliff.
+    let make_miss_mod = |arena: &mut TypeArena, period: usize| -> TypeId {
+        let mut defs = Vec::with_capacity(period);
+        for i in 0..period {
+            let next = arena.mu_var(((i + 1) % period) as u32);
+            let pair = arena.tuple([int_ty, next]);
+            let step = arena.atom_payload(cons, pair);
+            let body = if i + 1 == period {
+                step
+            } else {
+                arena.union([nil_ty, step])
+            };
+            defs.push((None, body));
+        }
+        let res = arena.mu_group(&defs);
+        assert!(res.is_ok(), "cyclic language must lower: {res:?}");
+        res.map_or(arena.never, |v| v[0])
+    };
+    let c2 = make_miss_mod(&mut arena, 2);
+    let c3 = make_miss_mod(&mut arena, 3);
+    let c5 = make_miss_mod(&mut arena, 5);
+    let union3 = arena.union([c2, c3, c5]);
+    let err = SubtypeChecker::new(&arena)
+        .is_subtype(list, union3)
+        .unwrap_err();
+    assert_eq!(err.kind, TypeRefusalKind::CompoundDnfCrossProduct);
 }

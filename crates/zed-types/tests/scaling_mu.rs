@@ -6,7 +6,7 @@
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, black_box, check_scaling,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_domains::Interval;
 use zed_intern::Interner;
@@ -109,8 +109,10 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
         },
         |(arena, sub_mu, sup_mu)| {
             let mut checker = SubtypeChecker::new(arena);
-            assert!(checker.is_subtype(*sub_mu, *sup_mu).unwrap());
-            black_box(checker.is_empty(*sub_mu).unwrap());
+            let sub_ok = checker.is_subtype(*sub_mu, *sup_mu).unwrap();
+            let empty = checker.is_empty(*sub_mu).unwrap();
+            assert!(sub_ok && !empty);
+            black_box((sub_ok, empty))
         },
     )
     .unwrap();
@@ -148,30 +150,28 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
         },
         |(arena, sub_mu, sup_mu)| {
             let mut checker = SubtypeChecker::new(arena);
-            assert!(checker.is_subtype(*sub_mu, *sup_mu).unwrap());
-            black_box(checker.is_empty(*sub_mu).unwrap());
+            let sub_ok = checker.is_subtype(*sub_mu, *sup_mu).unwrap();
+            let empty = checker.is_empty(*sub_mu).unwrap();
+            assert!(sub_ok && !empty);
+            black_box((sub_ok, empty))
         },
     )
     .unwrap();
     assert_linear_scaling(&rec_rep, 4.0);
 
     // 3. N-node DAG of recursive definitions lowered via `mu_group` + formatted via `TyDoc`.
-    let group_rep = check_scaling(
+    let group_rep = check_scaling_fresh(
         "mu_group_dag_lowering_and_format",
         128,
         5,
         |n| {
             let mut interner = Interner::new();
-            let nil = interner.intern("nil");
-            let cons = interner.intern("cons");
-            let names: Vec<_> = (0..n).map(|i| interner.intern(&format!("L{i}"))).collect();
-            (interner, nil, cons, names)
-        },
-        |(interner, nil, cons, names)| {
             let mut arena = TypeArena::new();
-            let nil_ty = arena.atom(*nil);
-            let mut defs = Vec::with_capacity(names.len());
-            for (i, &sym) in names.iter().enumerate() {
+            let nil_ty = arena.atom(interner.intern("nil"));
+            let cons = interner.intern("cons");
+            let mut defs = Vec::with_capacity(n);
+            for i in 0..n {
+                let sym = interner.intern(&format!("L{i}"));
                 let self_var = arena.mu_var(i as u32);
                 let payload = if i == 0 {
                     arena.tuple([arena.int_ty, self_var])
@@ -179,19 +179,95 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
                     let prev_var = arena.mu_var((i - 1) as u32);
                     arena.tuple([prev_var, self_var])
                 };
-                let c = arena.atom_payload(*cons, payload);
+                let c = arena.atom_payload(cons, payload);
                 let body = arena.union([nil_ty, c]);
                 defs.push((Some(sym), body));
             }
+            (interner, arena, defs)
+        },
+        |(interner, mut arena, defs)| {
             let out = arena.mu_group(&defs).unwrap();
-            let last_str = format_type(&arena, interner, *out.last().unwrap());
-            black_box(last_str);
+            let last_str = format_type(&arena, &interner, *out.last().unwrap());
+            (interner, arena, defs, out, last_str)
         },
     )
     .unwrap();
     assert_linear_scaling(&group_rep, 4.0);
 
-    // 4. Negative-occurrence + `.fold`-eligibility analysis across N-variant recursive AST.
+    // 4. Single m-node mutually recursive sparse cycle (`m = 64 -> 512`) lowered
+    //    via `mu_group` and formatted via `TyDoc` in `O(m log m)` work & bytes.
+    let cycle_lower_rep = check_scaling_fresh(
+        "mu_group_sparse_cycle_lowering_and_format",
+        64,
+        5,
+        |m| {
+            let mut interner = Interner::new();
+            let mut arena = TypeArena::new();
+            let nil_ty = arena.atom(interner.intern("nil"));
+            let mut defs = Vec::with_capacity(m);
+            for i in 0..m {
+                let name = interner.intern(&format!("C{i}"));
+                let tag = interner.intern(&format!("c{i}"));
+                let next_var = arena.mu_var(((i + 1) % m) as u32);
+                let pair = arena.tuple([arena.int_ty, next_var]);
+                let step = arena.atom_payload(tag, pair);
+                let body = arena.union([nil_ty, step]);
+                defs.push((Some(name), body));
+            }
+            (interner, arena, defs)
+        },
+        |(interner, mut arena, defs)| {
+            let out = arena.mu_group(&defs).unwrap();
+            let formatted = format_type(&arena, &interner, out[0]);
+            (interner, arena, defs, out, formatted)
+        },
+    )
+    .unwrap();
+    assert_linear_scaling(&cycle_lower_rep, 4.0);
+
+    // 5. Coinductive subtyping & emptiness traversing all `m` states of a single
+    //    mutually recursive sparse cycle (`m = 64 -> 512`) against `List(int)`.
+    let cycle_sub_rep = check_scaling(
+        "mu_group_sparse_cycle_subtyping_and_emptiness",
+        64,
+        5,
+        |m| {
+            let mut interner = Interner::new();
+            let mut arena = TypeArena::new();
+            let nil_ty = arena.atom(interner.intern("nil"));
+            let cons = interner.intern("cons");
+            let x0 = arena.mu_var(0);
+            let list_pair = arena.tuple([arena.int_ty, x0]);
+            let list_cons = arena.atom_payload(cons, list_pair);
+            let list_body = arena.union([nil_ty, list_cons]);
+            let list_ty = arena.mu(Some(interner.intern("List")), list_body).unwrap();
+            let mut defs = Vec::with_capacity(m);
+            for i in 0..m {
+                let next_var = arena.mu_var(((i + 1) % m) as u32);
+                let pair = arena.tuple([arena.int_ty, next_var]);
+                let step = arena.atom_payload(cons, pair);
+                let body = if i == 0 {
+                    arena.union([nil_ty, step])
+                } else {
+                    step
+                };
+                defs.push((None, body));
+            }
+            let cycle = arena.mu_group(&defs).unwrap();
+            (arena, cycle[0], list_ty)
+        },
+        |(arena, cycle_head, list_ty)| {
+            let mut checker = SubtypeChecker::new(arena);
+            let sub_ok = checker.is_subtype(*cycle_head, *list_ty).unwrap();
+            let empty = checker.is_empty(*cycle_head).unwrap();
+            assert!(sub_ok && !empty);
+            black_box((sub_ok, empty))
+        },
+    )
+    .unwrap();
+    assert_linear_scaling(&cycle_sub_rep, 4.0);
+
+    // 6. Negative-occurrence + `.fold`-eligibility analysis across N-variant recursive AST.
     let analysis_rep = check_scaling(
         "mu_negative_occurrence_and_fold_analysis",
         256,
@@ -215,13 +291,13 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
             let neg = has_negative_recursive_occurrence(arena, *ast_mu);
             let fold = is_fold_eligible(arena, *ast_mu);
             assert!(!neg && fold);
-            black_box((neg, fold));
+            (neg, fold)
         },
     )
     .unwrap();
     assert_linear_scaling(&analysis_rep, 4.0);
 
-    // 5. Explicit quadratic negative control proving `zed-benchkit` catches superlinear blowup.
+    // 7. Explicit quadratic negative control proving `zed-benchkit` catches superlinear blowup.
     let neg_res = check_scaling(
         "mu_negative_control_quadratic",
         64,

@@ -20,6 +20,24 @@ use crate::mu_group::lower_mu_group;
 pub(crate) use crate::mu_subst::{VarRewrite, rewrite_mu_vars};
 pub use crate::mu_subst::{shift_mu_vars, substitute_mu_var};
 
+/// Canonical local equation slice `(name_hint, local_body)` for a mutual SCC.
+pub(crate) type MuGroupEqs = Box<[(Option<SymId>, TypeId)]>;
+
+/// Shared compact representation of a mutually recursive SCC (`m >= 2` types)
+/// lowered in `O(|G|)` arena nodes without Bekic elimination.
+#[derive(Clone, Debug)]
+pub(crate) struct MuGroupData {
+    /// Local equations `(name_hint, local_body)` where `MuVar(j)` (`0 <= j < m`)
+    /// refers to `members[j]`.
+    pub eqs: MuGroupEqs,
+    /// Closed `TypeId` handle allocated for each SCC member `0..m`.
+    pub members: Box<[TypeId]>,
+    /// Precomputed `has_negative_recursive_occurrence` over this SCC.
+    pub has_neg_occ: bool,
+    /// Precomputed `is_fold_eligible` over this SCC.
+    pub fold_eligible: bool,
+}
+
 /// Cached recursive-variable metadata stored per [`TypeId`] in [`TypeArena`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MuMeta {
@@ -96,6 +114,17 @@ pub(crate) fn compute_mu_carriers_and_full(
     arena: &TypeArena,
     body: TypeId,
 ) -> (CarrierMask, CarrierMask) {
+    compute_mu_carriers_with_vars(arena, body, &[])
+}
+
+/// Computes exact `(carriers, full_carriers)` along `body`'s top-level
+/// unguarded Boolean/`Mu` spine, resolving free group variables `0..resolved_vars.len()`
+/// from `resolved_vars` when non-empty.
+pub(crate) fn compute_mu_carriers_with_vars(
+    arena: &TypeArena,
+    body: TypeId,
+    resolved_vars: &[Option<(CarrierMask, CarrierMask)>],
+) -> (CarrierMask, CarrierMask) {
     enum Step {
         Enter(TypeId, u32),
         Union(usize),
@@ -107,42 +136,43 @@ pub(crate) fn compute_mu_carriers_and_full(
     let mut vals: Vec<(CarrierMask, CarrierMask)> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
-            Step::Enter(id, depth) => match arena.get(id) {
-                None => vals.push((CarrierMask::EMPTY, CarrierMask::EMPTY)),
-                Some(TypeNode::MuVar(idx)) => {
-                    let c = if *idx <= depth {
-                        CarrierMask::EMPTY
-                    } else {
-                        CarrierMask::ALL
-                    };
-                    vals.push((c, CarrierMask::EMPTY));
+            Step::Enter(id, depth) => {
+                if arena.mu_free_depth(id) == 0 {
+                    vals.push((arena.carriers(id), arena.full_carriers(id)));
+                    continue;
                 }
-                Some(TypeNode::Mu { body: inner, .. }) => {
-                    work.push(Step::Enter(*inner, depth.saturating_add(1)));
-                }
-                Some(TypeNode::Union(items)) => {
-                    work.push(Step::Union(items.len()));
-                    for &child in items.iter().rev() {
-                        work.push(Step::Enter(child, depth));
+                match arena.get(id) {
+                    None => vals.push((CarrierMask::EMPTY, CarrierMask::EMPTY)),
+                    Some(TypeNode::MuVar(idx)) => {
+                        vals.push(resolve_var_carriers(*idx, depth, resolved_vars));
                     }
-                }
-                Some(TypeNode::Inter(items)) => {
-                    work.push(Step::Inter(items.len()));
-                    for &child in items.iter().rev() {
-                        work.push(Step::Enter(child, depth));
+                    Some(TypeNode::Mu { body: inner, .. }) => {
+                        work.push(Step::Enter(*inner, depth.saturating_add(1)));
                     }
+                    Some(TypeNode::Union(items)) => {
+                        work.push(Step::Union(items.len()));
+                        for &child in items.iter().rev() {
+                            work.push(Step::Enter(child, depth));
+                        }
+                    }
+                    Some(TypeNode::Inter(items)) => {
+                        work.push(Step::Inter(items.len()));
+                        for &child in items.iter().rev() {
+                            work.push(Step::Enter(child, depth));
+                        }
+                    }
+                    Some(TypeNode::Neg(inner)) => {
+                        work.push(Step::Neg);
+                        work.push(Step::Enter(*inner, depth));
+                    }
+                    Some(TypeNode::Diff(lhs, rhs)) => {
+                        work.push(Step::Diff);
+                        work.push(Step::Enter(*rhs, depth));
+                        work.push(Step::Enter(*lhs, depth));
+                    }
+                    Some(_) => vals.push((arena.carriers(id), arena.full_carriers(id))),
                 }
-                Some(TypeNode::Neg(inner)) => {
-                    work.push(Step::Neg);
-                    work.push(Step::Enter(*inner, depth));
-                }
-                Some(TypeNode::Diff(lhs, rhs)) => {
-                    work.push(Step::Diff);
-                    work.push(Step::Enter(*rhs, depth));
-                    work.push(Step::Enter(*lhs, depth));
-                }
-                Some(_) => vals.push((arena.carriers(id), arena.full_carriers(id))),
-            },
+            }
             Step::Union(n) => fold_carrier_pair(&mut vals, n, true),
             Step::Inter(n) => fold_carrier_pair(&mut vals, n, false),
             Step::Neg => {
@@ -163,6 +193,24 @@ pub(crate) fn compute_mu_carriers_and_full(
         }
     }
     vals.pop()
+        .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY))
+}
+
+fn resolve_var_carriers(
+    idx: u32,
+    depth: u32,
+    resolved_vars: &[Option<(CarrierMask, CarrierMask)>],
+) -> (CarrierMask, CarrierMask) {
+    if resolved_vars.is_empty() {
+        let c = if idx <= depth {
+            CarrierMask::EMPTY
+        } else {
+            CarrierMask::ALL
+        };
+        return (c, CarrierMask::EMPTY);
+    }
+    idx.checked_sub(depth)
+        .and_then(|outer| resolved_vars.get(outer as usize).copied().flatten())
         .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY))
 }
 
@@ -329,6 +377,38 @@ impl TypeArena {
         self.mu_unfolded.get(&id).copied()
     }
 
+    pub(crate) fn mu_group_member(&self, id: TypeId) -> Option<(u32, u32)> {
+        self.mu_member_of.get(&id).copied()
+    }
+
+    pub(crate) fn mu_group_data(&self, group_id: u32) -> Option<&MuGroupData> {
+        self.mu_groups.get(group_id as usize)
+    }
+
+    pub(crate) fn alloc_mu_group_member(
+        &mut self,
+        name: Option<SymId>,
+        scc_summary: TypeId,
+        carriers: CarrierMask,
+        full: CarrierMask,
+    ) -> Result<TypeId, TypeRefusal> {
+        if self.nodes.len() >= self.max_nodes {
+            self.overflowed = true;
+            return Err(TypeRefusal::capacity_overflow("type arena"));
+        }
+        let id = self.nodes.try_push(TypeNode::Mu {
+            name,
+            body: scc_summary,
+        })?;
+        self.carriers.push(carriers);
+        self.full_carriers.push(full);
+        self.mu_meta.push(MuMeta {
+            free_depth: 0,
+            contains_mu: true,
+        });
+        Ok(id)
+    }
+
     /// Interns a bound de Bruijn recursive type variable `MuVar(index)` (`0` = innermost `Mu`).
     pub fn mu_var(&mut self, index: u32) -> TypeId {
         self.intern_raw(TypeNode::MuVar(index))
@@ -350,7 +430,7 @@ impl TypeArena {
 
     /// Validates and lowers a finite mutually recursive system of `k` equations
     /// into `k` closed contractive `TypeId`s via Tarjan SCC decomposition and
-    /// Bekič elimination (`MuVar(i)` in each body refers to `defs[i]`).
+    /// compact `O(|G|)` graph-backed SCC lowering (`MuVar(i)` refers to `defs[i]`).
     pub fn mu_group(&mut self, defs: &[(Option<SymId>, TypeId)]) -> Result<Vec<TypeId>, MuError> {
         self.check_capacity()?;
         validate_mu_group(self, defs)?;

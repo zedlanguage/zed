@@ -140,7 +140,7 @@ pub(crate) fn classify_type_repr(arena: &TypeArena, id: TypeId) -> ValueRepr {
                 continue;
             }
             TypeNode::Mu { body, .. } => {
-                stack.push(*body);
+                stack.push(arena.unfolded_mu(cur).unwrap_or(*body));
                 continue;
             }
             TypeNode::MuVar(_) => ValueRepr::Mixed,

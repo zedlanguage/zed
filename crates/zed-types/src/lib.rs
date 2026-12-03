@@ -36,6 +36,7 @@ mod empty_fn_fast;
 mod empty_fn_multi;
 mod empty_map;
 mod empty_mu;
+mod empty_mu_steps;
 mod empty_record;
 mod empty_set;
 mod empty_tuple;
@@ -57,6 +58,7 @@ mod mu_subst;
 /// Structured [`TyDoc`] canonical type printer and subtype diff renderer.
 pub mod print;
 mod print_doc;
+mod print_mu;
 mod print_sort;
 mod print_tydoc;
 /// Canonical structural record types, width subtyping, projection, and `with` updates.
@@ -88,7 +90,6 @@ pub use dnf::{Dnf, FloatSet, IntClause, IntSet, normalize_diff_dnf, normalize_dn
 pub use dnf_atom::{AtomSet, PayloadExpr};
 pub use dnf_compound::{CompoundClause, CompoundDnf};
 pub use empty::{EmptyEngine, is_empty};
-pub use empty_mu::DEFAULT_COIND_STEP_BUDGET;
 pub use error::{MuError, TypeRefusal, TypeRefusalKind};
 pub use float_domain::{FloatDomain, FloatKind, float_diff_is_empty, merge_float_domains};
 pub use mu::{
