@@ -43,17 +43,17 @@ pub(crate) fn extract_order_coll_shape(arena: &mut TypeArena, ty: TypeId) -> Opt
     let mut gs = Vec::with_capacity(members.len());
     let mut ps = Vec::with_capacity(members.len());
     let mut vs = Vec::with_capacity(members.len());
-    let mut finite = true;
-    let mut is_array = true;
-    let mut is_set = true;
+    let (mut finite, mut is_array, mut is_set) = (true, true, true);
     for m in members {
         let s = extract_collection_shape(arena, m)?;
         gs.push(s.guarantee);
         ps.push(s.permission);
         vs.push(s.val);
-        finite &= s.finite;
-        is_array &= s.is_array;
-        is_set &= s.is_set;
+        (finite, is_array, is_set) = (
+            finite && s.finite,
+            is_array && s.is_array,
+            is_set && s.is_set,
+        );
     }
     Some(CollShape {
         guarantee: arena.inter(gs),
@@ -111,9 +111,19 @@ pub(crate) fn check_slice_by_key_method(
         (env.arena.never, None, None, rest)
     };
 
-    let is_genuine_map = is_genuine_keyed_map(env, ctx);
+    let is_genuine_map = matches!(env.arena.get(ctx.pure_r), Some(TypeNode::Morphism { .. }))
+        && ctx
+            .recv_expr
+            .is_none_or(|re| !env.orders.is_array_derived(re));
     let input_order = resolve_receiver_order(env, ctx.recv_expr, ctx.pure_r, true);
-    let req_key = explicit_key.as_ref().map(|e| &e.key_id);
+    let identity_key = OrderKeyId::identity();
+    let req_key = if has_key_fn {
+        explicit_key.as_ref().map(|e| &e.key_id)
+    } else if is_genuine_map {
+        None
+    } else {
+        Some(&identity_key)
+    };
     let expected_key_ty = resolve_slice_key_ty(
         env,
         inputs.interner,
@@ -125,17 +135,11 @@ pub(crate) fn check_slice_by_key_method(
     let (bound_atoms, range_empty, range_singleton, int_bounds) =
         check_key_slice_bounds(env, inputs.interner, bound_args, expected_key_ty, ctx.span);
     let strict_match = input_order.is_trivial()
-        || matches!(
-            &input_order,
-            SeqOrderFact::Ordered(r) if r.strict && req_key.is_none_or(|k| *k == r.key_id)
-        );
+        || matches!(&input_order, SeqOrderFact::Ordered(r) if r.strict && req_key.is_none_or(|k| *k == r.key_id));
     let output_trivial = range_empty || (range_singleton && strict_match);
-
-    let explicit_key_text = if has_key_fn {
-        inputs.source.and_then(|s| slice_span_text(s, rest[0].span))
-    } else {
-        None
-    };
+    let explicit_key_text = has_key_fn
+        .then(|| inputs.source.and_then(|s| slice_span_text(s, rest[0].span)))
+        .flatten();
     let diag_ctx = SliceByKeyDiagCtx {
         call_span: ctx.span,
         receiver_span: ctx.recv_span,
@@ -143,14 +147,15 @@ pub(crate) fn check_slice_by_key_method(
         explicit_key_text,
         offer_positional_slice_hint: ctx.shape.is_array && !has_key_fn && int_bounds,
     };
-    let plan = match check_slice_by_key_requirement(&input_order, req_key, output_trivial, diag_ctx)
-    {
-        SliceByKeyCheck::Proven(p) => p,
-        SliceByKeyCheck::Rejected { plan, diag } => {
-            push_constrained_diag(env, inputs.interner, *diag);
-            plan
-        }
-    };
+    let plan = run_slice_by_key_check(
+        env,
+        inputs.interner,
+        &input_order,
+        req_key,
+        output_trivial,
+        !has_key_fn && !is_genuine_map,
+        diag_ctx,
+    );
     preserve_recv_key_type(env, ctx.recv_expr, ctx.call_id, &plan.output_order);
     if ctx
         .recv_expr
@@ -167,29 +172,56 @@ pub(crate) fn check_slice_by_key_method(
     wrap_atoms(env, out_ty, all_atoms)
 }
 
+fn run_slice_by_key_check(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    input_order: &SeqOrderFact,
+    req_key: Option<&OrderKeyId>,
+    output_trivial: bool,
+    bare_non_map: bool,
+    diag_ctx: SliceByKeyDiagCtx<'_>,
+) -> RangeSlicePlan {
+    match check_slice_by_key_requirement(input_order, req_key, output_trivial, diag_ctx) {
+        SliceByKeyCheck::Proven(p) => p,
+        SliceByKeyCheck::Rejected { plan, mut diag } => {
+            if bare_non_map
+                && let SeqOrderFact::Ordered(rel) = input_order
+                && !rel.key_id.is_identity()
+            {
+                diag.notes.push(format!(
+                    "receiver is ordered by non-identity key `{}`; pass the explicit key projector `.sliceByKey({}, ...)` so runtime comparison uses the same key",
+                    rel.key_id.canonical,
+                    rel.key_id.surface_lambda_hint(),
+                ));
+            }
+            push_constrained_diag(env, interner, *diag);
+            plan
+        }
+    }
+}
+
+type ParsedSliceKey<'a> = (
+    TypeId,
+    Option<crate::order::key_extract::ExtractedOrderKey>,
+    Option<TypeId>,
+    &'a [ResolvedCallArg],
+);
+
 fn parse_slice_by_key_callback<'a>(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     ctx: OrderCallCtx,
     rest: &'a [ResolvedCallArg],
     arg_exprs: &[ExprId],
-) -> (
-    TypeId,
-    Option<crate::order::key_extract::ExtractedOrderKey>,
-    Option<TypeId>,
-    &'a [ResolvedCallArg],
-) {
-    let (_, fa, kty) = check_remap_callback(
-        env,
-        inputs.interner,
-        CallbackInput {
-            op_name: "sliceByKey",
-            fn_ty: rest[0].ty,
-            unary_in: ctx.shape.val,
-            binary_in: (ctx.shape.permission, ctx.shape.val),
-            span: rest[0].span,
-        },
-    );
+) -> ParsedSliceKey<'a> {
+    let cb = CallbackInput {
+        op_name: "sliceByKey",
+        fn_ty: rest[0].ty,
+        unary_in: ctx.shape.val,
+        binary_in: (ctx.shape.permission, ctx.shape.val),
+        span: rest[0].span,
+    };
+    let (_, fa, kty) = check_remap_callback(env, inputs.interner, cb);
     let pure_k = without_atoms(&mut env.arena, kty);
     let ka = extract_atoms(&mut env.arena, kty);
     if pure_k != env.arena.never {
@@ -208,6 +240,21 @@ fn parse_slice_by_key_callback<'a>(
         Some(pure_k),
         &rest[1..],
     )
+}
+
+fn record_positional_slice(
+    env: &mut TypeEnv,
+    ctx: OrderCallCtx,
+    output_trivial: bool,
+    reason: impl Into<String>,
+) {
+    let input_order = resolve_receiver_order(env, ctx.recv_expr, ctx.pure_r, false);
+    let plan = RangeSlicePlan::positional(&input_order, output_trivial, reason);
+    preserve_recv_key_type(env, ctx.recv_expr, ctx.call_id, &plan.output_order);
+    env.orders
+        .set_expr_fact(ctx.call_id, plan.output_order.clone());
+    env.orders
+        .record_plan(ctx.call_id, SeqOrderPlan::RangeSlice(plan));
 }
 
 pub(crate) fn check_range_arg_slice(
@@ -236,17 +283,12 @@ pub(crate) fn check_range_arg_slice(
             push_constrained_diag(env, inputs.interner, d);
         }
     }
-    let input_order = resolve_receiver_order(env, ctx.recv_expr, ctx.pure_r, false);
-    let plan = RangeSlicePlan::positional(
-        &input_order,
+    record_positional_slice(
+        env,
+        ctx,
         output_trivial,
         "positional range slice preserves source order relation",
     );
-    preserve_recv_key_type(env, ctx.recv_expr, ctx.call_id, &plan.output_order);
-    env.orders
-        .set_expr_fact(ctx.call_id, plan.output_order.clone());
-    env.orders
-        .record_plan(ctx.call_id, SeqOrderPlan::RangeSlice(plan));
     let out_ty = if ctx.is_bytes {
         env.arena.bytes_ty
     } else if matches!(env.arena.get(ctx.pure_r), Some(TypeNode::Range { .. })) {
@@ -271,17 +313,12 @@ pub(crate) fn check_take_drop_method(
     let (atoms, pure_n) = split_arg(env, rest[0].ty);
     require_int(env, inputs.interner, name, pure_n, rest[0].span);
     let output_trivial = name == "take" && is_int_at_most_one(&env.arena, pure_n);
-    let input_order = resolve_receiver_order(env, ctx.recv_expr, ctx.pure_r, false);
-    let plan = RangeSlicePlan::positional(
-        &input_order,
+    record_positional_slice(
+        env,
+        ctx,
         output_trivial,
         format!("`.{name}(n)` preserves source order relation"),
     );
-    preserve_recv_key_type(env, ctx.recv_expr, ctx.call_id, &plan.output_order);
-    env.orders
-        .set_expr_fact(ctx.call_id, plan.output_order.clone());
-    env.orders
-        .record_plan(ctx.call_id, SeqOrderPlan::RangeSlice(plan));
     let out_ty = if ctx.is_bytes {
         env.arena.bytes_ty
     } else {
@@ -320,13 +357,6 @@ pub(crate) fn resolve_receiver_order(
     intrinsic_type_order(env, pure_r)
 }
 
-fn is_genuine_keyed_map(env: &TypeEnv, ctx: OrderCallCtx) -> bool {
-    matches!(env.arena.get(ctx.pure_r), Some(TypeNode::Morphism { .. }))
-        && ctx
-            .recv_expr
-            .is_none_or(|re| !env.orders.is_array_derived(re))
-}
-
 fn resolve_slice_key_ty(
     env: &mut TypeEnv,
     interner: &Interner,
@@ -338,7 +368,29 @@ fn resolve_slice_key_ty(
     if let Some(kty) = explicit {
         return kty;
     }
-    if let Some(kty) = infer_ordered_key_type(env, interner, ctx, input_order, is_genuine_map) {
+    if is_genuine_map {
+        return ctx.shape.permission;
+    }
+    let inferred = match input_order {
+        SeqOrderFact::Ordered(rel) if rel.key_id.is_identity() => Some(ctx.shape.val),
+        SeqOrderFact::Ordered(rel) => rel
+            .key_id
+            .as_field_path()
+            .and_then(|s| resolve_field_path_type(&mut env.arena, interner, ctx.shape.val, &s))
+            .or_else(|| {
+                let idxs: Vec<usize> = rel
+                    .key_id
+                    .canonical
+                    .strip_prefix("tuple_idx:")?
+                    .split('.')
+                    .map(|s| s.parse().ok())
+                    .collect::<Option<_>>()?;
+                resolve_tuple_index_type(&env.arena, ctx.shape.val, &idxs)
+            })
+            .or_else(|| ctx.recv_expr.and_then(|re| env.orders.expr_key_type(re))),
+        SeqOrderFact::Trivial | SeqOrderFact::Unknown => Some(ctx.shape.val),
+    };
+    if let Some(kty) = inferred {
         return kty;
     }
     let d = invalid_op_diag(
@@ -353,41 +405,6 @@ fn resolve_slice_key_ty(
     env.arena.any
 }
 
-fn infer_ordered_key_type(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    ctx: OrderCallCtx,
-    input_order: &SeqOrderFact,
-    is_genuine_map: bool,
-) -> Option<TypeId> {
-    if is_genuine_map {
-        return Some(ctx.shape.permission);
-    }
-    match input_order {
-        SeqOrderFact::Ordered(rel) => {
-            if rel.key_id.is_identity() {
-                return Some(ctx.shape.val);
-            }
-            if let Some(segs) = rel.key_id.as_field_path()
-                && let Some(fty) =
-                    resolve_field_path_type(&mut env.arena, interner, ctx.shape.val, &segs)
-            {
-                return Some(fty);
-            }
-            if let Some(rest) = rel.key_id.canonical.strip_prefix("tuple_idx:") {
-                let idxs: Option<Vec<usize>> = rest.split('.').map(|s| s.parse().ok()).collect();
-                if let Some(indices) = idxs
-                    && let Some(tty) = resolve_tuple_index_type(&env.arena, ctx.shape.val, &indices)
-                {
-                    return Some(tty);
-                }
-            }
-            ctx.recv_expr.and_then(|re| env.orders.expr_key_type(re))
-        }
-        SeqOrderFact::Trivial | SeqOrderFact::Unknown => Some(ctx.shape.val),
-    }
-}
-
 fn check_key_slice_bounds(
     env: &mut TypeEnv,
     interner: &Interner,
@@ -398,14 +415,12 @@ fn check_key_slice_bounds(
     match bound_args {
         [only] => {
             let (atoms, pure) = split_arg(env, only.ty);
-            let mut range_empty = false;
-            let mut range_singleton = false;
-            let mut int_bounds = false;
+            let (mut empty, mut single, mut is_int) = (false, false, false);
             match env.arena.get(pure).cloned() {
                 Some(TypeNode::Range { elem, .. }) => {
-                    range_empty = elem == env.arena.never;
-                    range_singleton = !range_empty && is_int_type_len_le_one(&env.arena, elem);
-                    int_bounds = is_subtype(&env.arena, elem, env.arena.int_ty).unwrap_or(false);
+                    empty = elem == env.arena.never;
+                    single = !empty && is_int_type_len_le_one(&env.arena, elem);
+                    is_int = is_subtype(&env.arena, elem, env.arena.int_ty).unwrap_or(false);
                     check_bound_subtype(env, interner, elem, expected_key_ty, only.span);
                 }
                 _ if pure == env.arena.never => {}
@@ -421,12 +436,7 @@ fn check_key_slice_bounds(
                     push_constrained_diag(env, interner, d);
                 }
             }
-            (
-                env.arena.union(atoms),
-                range_empty,
-                range_singleton,
-                int_bounds,
-            )
+            (env.arena.union(atoms), empty, single, is_int)
         }
         [lo, hi] => {
             let (mut atoms, lo_p) = split_arg(env, lo.ty);
@@ -434,9 +444,9 @@ fn check_key_slice_bounds(
             atoms.extend(a1);
             check_bound_subtype(env, interner, lo_p, expected_key_ty, lo.span);
             check_bound_subtype(env, interner, hi_p, expected_key_ty, hi.span);
-            let int_bounds = is_subtype(&env.arena, lo_p, env.arena.int_ty).unwrap_or(false)
+            let is_int = is_subtype(&env.arena, lo_p, env.arena.int_ty).unwrap_or(false)
                 && is_subtype(&env.arena, hi_p, env.arena.int_ty).unwrap_or(false);
-            (env.arena.union(atoms), false, false, int_bounds)
+            (env.arena.union(atoms), false, false, is_int)
         }
         _ => {
             let _ = expect_arity(env, "sliceByKey", 1, bound_args.len(), call_span);

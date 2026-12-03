@@ -183,7 +183,7 @@ fn power_and_piecewise_monotonicity_in_map_and_field_algebra() -> TestRes {
             buckets = by_ts.chunkBy(e -> e.ts div 60);\n\
             proj = by_ts.map(e -> e.ts);\n\
             proj_sort = proj.sortBy(t -> t);\n\
-            win = by_ts.sliceByKey(100..=200);\n\
+            win = by_ts.sliceByKey(e -> e.ts, 100..=200);\n\
             (same_alpha, kept_sort, resorted, fwd_sort, buckets, proj_sort, win)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
@@ -292,7 +292,7 @@ fn control_flow_joins_callees_tuples_named_keys_and_bytes_slices() -> TestRes {
             s_call = b.sortBy(x -> x);\n\
             u = early_unsorted(xs, flag);\n\
             s_early = u.sortBy(x -> x);\n\
-            t = pairs.sortBy(p -> p[0]).sliceByKey(0..=10);\n\
+            t = pairs.sortBy(p -> p[0]).sliceByKey(p -> p[0], 0..=10);\n\
             comp = rows.sortBy(r -> (r.dept, r.id)).sortBy(r -> (r.dept, r.id));\n\
             named = rows.sortBy(key_fn).sortBy(key_fn);\n\
             s_desc = xs.sortByDesc(x -> x).sortBy(x -> x, #desc);\n\

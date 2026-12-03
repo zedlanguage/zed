@@ -189,6 +189,8 @@ pub(crate) fn widen_scan_acc_type(
 ) -> TypeId {
     enum Step {
         Visit(TypeId),
+        Array,
+        Union(usize),
         Tuple(usize),
         Record(Vec<SymId>, bool),
     }
@@ -196,6 +198,15 @@ pub(crate) fn widen_scan_acc_type(
     let mut vals: Vec<TypeId> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
+            Step::Array => {
+                let elem = vals.pop().unwrap_or(arena.never);
+                vals.push(arena.array(elem));
+            }
+            Step::Union(n) => {
+                let start = vals.len().saturating_sub(n);
+                let members: Vec<TypeId> = vals.drain(start..).collect();
+                vals.push(arena.union(members));
+            }
             Step::Tuple(n) => {
                 let start = vals.len().saturating_sub(n);
                 let elems: Vec<TypeId> = vals.drain(start..).collect();
@@ -218,7 +229,18 @@ pub(crate) fn widen_scan_acc_type(
                 Some(TypeNode::BoolLit(_)) => vals.push(arena.bool_ty),
                 Some(TypeNode::Float(FloatDomain::F64(_))) => vals.push(arena.f64_ty),
                 Some(TypeNode::Float(FloatDomain::F32(_))) => vals.push(arena.f32_ty),
-                Some(TypeNode::Array { elem, .. }) => vals.push(arena.array(elem)),
+                Some(TypeNode::Array { elem, .. }) => {
+                    work.push(Step::Array);
+                    work.push(Step::Visit(elem));
+                }
+                Some(TypeNode::Union(members))
+                    if !members.is_empty() && !is_pure_bare_atom_set(arena, tid) =>
+                {
+                    work.push(Step::Union(members.len()));
+                    for &m in members.iter().rev() {
+                        work.push(Step::Visit(m));
+                    }
+                }
                 Some(TypeNode::Tuple(elems)) => {
                     work.push(Step::Tuple(elems.len()));
                     for &e in elems.iter().rev() {

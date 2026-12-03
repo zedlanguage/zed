@@ -54,9 +54,10 @@ ok_edges(m: Map(int, int), s: Set(int), nested: Map(int, Map(int, int | #err)), 
     inv_p = Map(pair).inverse else #collision -> Map();
     s_filt = s.where(v -> v > 0);
     td1 = discardTopDown(nested, v -> v is not #err);
-    w_div = m.where(v -> (10 / v) > 0) else #divByZero -> Map();
+    w_div = m.where(v -> (10 / v) > 0);
+    w_div_v = (w_div[1] else #notFound -> 0) else #divByZero -> 0;
     m_atom = (if x > 0 { m } else { #oops }).image else #oops -> Set();
-    _ = (r_id, r_2, r_3, arr_aff, empty_r, inv_u, inv_m, img_m, inv_dyn, inv_p, s_filt, td1, w_div, m_atom);
+    _ = (r_id, r_2, r_3, arr_aff, empty_r, inv_u, inv_m, img_m, inv_dyn, inv_p, s_filt, td1, w_div, w_div_v, m_atom);
     0
 };
 "#;

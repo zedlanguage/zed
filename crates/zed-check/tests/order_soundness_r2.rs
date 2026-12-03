@@ -238,26 +238,44 @@ fn defect2_map_chained_slice_and_value_op_isolation() -> TestRes {
 fn defect3_bare_slice_by_key_enforces_actual_sort_key_type() -> TestRes {
     let base = "\
         to_tag(x: int) -> Utf8String = if x > 0 { \"pos\" } else { \"neg\" };\n\
+        is_pos(x: int) -> bool = x > 0;\n\
         by_tag(xs: [int]) = xs.sortBy(to_tag);\n";
 
     let ok_src = format!(
         "{base}\
         ok_fn(xs: [int], flag: bool) = {{\n\
-            a = xs.sortBy(to_tag).sliceByKey(\"a\", \"z\");\n\
-            b = xs.sortBy(x -> x > 0).sliceByKey(false, true);\n\
-            c = by_tag(xs).sliceByKey(\"a\", \"z\");\n\
-            d = (if flag {{ xs.sortBy(to_tag) }} else {{ [] }}).sliceByKey(\"a\", \"z\");\n\
+            a = xs.sortBy(to_tag).sliceByKey(to_tag, \"a\", \"z\");\n\
+            b = xs.sortBy(is_pos).sliceByKey(is_pos, false, true);\n\
+            c = by_tag(xs).sliceByKey(to_tag, \"a\", \"z\");\n\
+            d = (if flag {{ xs.sortBy(to_tag) }} else {{ [] }}).sliceByKey(to_tag, \"a\", \"z\");\n\
             (a, b, c, d)\n\
         }};\n"
     );
     let ok_c = check(&ok_src);
     assert!(!ok_c.unit.has_errors(), "{:?}", ok_c.unit.diags);
 
+    // Bare 2-arg sliceByKey on a non-identity sorted sequence must be rejected because
+    // runtime comparison without an explicit projector compares raw elements directly.
+    for bare_non_id in [
+        "bare1(xs: [int]) = xs.sortBy(to_tag).sliceByKey(\"a\", \"z\");\n",
+        "bare2(xs: [int]) = xs.sortBy(x -> x > 0).sliceByKey(false, true);\n",
+        "bare3(xs: [int]) = by_tag(xs).sliceByKey(\"a\", \"z\");\n",
+        "bare4(xs: [int], flag: bool) = (if flag { xs.sortBy(to_tag) } else { [] }).sliceByKey(\"a\", \"z\");\n",
+    ] {
+        let c = check(&format!("{base}{bare_non_id}"));
+        assert!(
+            has_code(&c, E_UNPROVED_KEY_ORDER),
+            "expected E_UNPROVED_KEY_ORDER for bare non-identity {bare_non_id}, got {:?}",
+            c.unit.diags
+        );
+    }
+
     for bad_tail in [
         "bad1(xs: [int]) = xs.sortBy(to_tag).sliceByKey(0..=10);\n",
         "bad2(xs: [int]) = xs.sortBy(x -> x > 0).sliceByKey(0..=10);\n",
         "bad3(xs: [int]) = by_tag(xs).sliceByKey(0..=10);\n",
         "bad4(xs: [int], flag: bool) = (if flag { xs.sortBy(to_tag) } else { [] }).sliceByKey(0..=10);\n",
+        "bad5(xs: [int]) = xs.sortBy(to_tag).sliceByKey(to_tag, 0..=10);\n",
     ] {
         let c = check(&format!("{base}{bad_tail}"));
         assert!(

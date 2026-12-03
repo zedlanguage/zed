@@ -166,7 +166,7 @@ fn tupling_and_matrix_slot_variants_and_refusals() -> TestRes {
         .ok_or("t_f64")?;
     assert_eq!(
         p_f64.plan.strategy,
-        ScanExecutionStrategy::CanonicalTreeScan
+        ScanExecutionStrategy::SequentialLeftToRight
     );
 
     let p_min2 = typed

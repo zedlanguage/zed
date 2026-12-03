@@ -204,25 +204,18 @@ fn top_down_input_types(arena: &mut TypeArena, shape: CollShape) -> (TypeId, Typ
 
 fn inspect_lambda_arity(ast: &AstArena, mut cur: ExprId) -> Option<usize> {
     loop {
-        match ast.expr(cur)? {
+        cur = match ast.expr(cur)? {
             Expr::Lambda { params, .. } => return Some(params.len()),
-            Expr::Block { tail: Some(t), .. } => cur = *t,
-            Expr::Else { expr, .. } => cur = *expr,
+            Expr::Block { tail: Some(t), .. } => *t,
+            Expr::Else { expr, .. } => *expr,
             Expr::If {
                 then_branch,
-                else_branch,
+                else_branch: Some(eb),
                 ..
-            } => {
-                if matches!(ast.expr(*then_branch), Some(Expr::Atom(_)))
-                    && let Some(eb) = else_branch
-                {
-                    cur = *eb;
-                } else {
-                    cur = *then_branch;
-                }
-            }
+            } if matches!(ast.expr(*then_branch), Some(Expr::Atom(_))) => *eb,
+            Expr::If { then_branch, .. } => *then_branch,
             _ => return None,
-        }
+        };
     }
 }
 
@@ -263,53 +256,33 @@ pub(crate) fn expected_remap_method_param_types(
             .and_then(|e| inspect_lambda_arity(inputs.ast, e))
     };
 
-    match mname {
-        "rekey" | "reindex" => {
-            let mut out = Vec::with_capacity(args.len());
-            out.push(expected_cb_type(
-                &mut env.arena,
-                arg_arity(0),
-                shape.permission,
-                bin,
-                any,
-            ));
-            if args.len() >= 2 {
-                out.push(expected_cb_type(
-                    &mut env.arena,
-                    arg_arity(1),
-                    shape.val,
-                    bin,
-                    any,
-                ));
-            }
-            Some(out)
+    let (unary, binary, ret, second) = match mname {
+        "rekey" | "reindex" => (shape.permission, bin, any, args.len() >= 2),
+        "group" | "map" => (shape.val, bin, any, false),
+        "where" | "discard" => (shape.val, bin, bool_ty, false),
+        "discardTopDown" => {
+            let (td_key, td_val) = top_down_input_types(&mut env.arena, shape);
+            (td_val, (td_key, td_val), bool_ty, false)
         }
-        "group" | "map" => Some(vec![expected_cb_type(
+        _ => return None,
+    };
+    let mut out = vec![expected_cb_type(
+        &mut env.arena,
+        arg_arity(0),
+        unary,
+        binary,
+        ret,
+    )];
+    if second {
+        out.push(expected_cb_type(
             &mut env.arena,
-            arg_arity(0),
+            arg_arity(1),
             shape.val,
             bin,
             any,
-        )]),
-        "where" | "discard" => Some(vec![expected_cb_type(
-            &mut env.arena,
-            arg_arity(0),
-            shape.val,
-            bin,
-            bool_ty,
-        )]),
-        "discardTopDown" => {
-            let (td_key, td_val) = top_down_input_types(&mut env.arena, shape);
-            Some(vec![expected_cb_type(
-                &mut env.arena,
-                arg_arity(0),
-                td_val,
-                (td_key, td_val),
-                bool_ty,
-            )])
-        }
-        _ => None,
+        ));
     }
+    Some(out)
 }
 
 #[expect(
@@ -354,16 +327,22 @@ pub(crate) fn check_discard_op(
         .first()
         .and_then(|&pe| try_narrow_where_is(env, inputs, pe, shape.val));
     let narrowed_val = narrowed_opt.unwrap_or(shape.val);
+    let pred_atom_ty = if narrowed_opt.is_some() {
+        env.arena.never
+    } else {
+        env.arena.union(pred_atoms)
+    };
+    let val_with_pred = wrap_atoms(env, narrowed_val, pred_atom_ty);
 
     let out_ty = if shape.is_set {
-        env.arena.set(narrowed_val)
+        env.arena.set(val_with_pred)
     } else if top_down {
-        type_empty_level_filter(env, pure_r, EmptyLevelPolicy::PreserveEmpty, false)
+        type_top_down_discard(env, pure_r, pred_atom_ty)
     } else {
         env.arena.bounded_morphism(
             env.arena.never,
             shape.permission,
-            narrowed_val,
+            val_with_pred,
             shape.finite,
         )
     };
@@ -382,17 +361,35 @@ pub(crate) fn check_discard_op(
             may_collide: false,
             source_key_ty: shape.permission,
             target_key_ty: shape.permission,
-            val_ty: narrowed_val,
+            val_ty: val_with_pred,
         },
     );
-    let with_pred = if pred_atoms.is_empty() || narrowed_opt.is_some() {
-        out_ty
-    } else {
-        let mut items = pred_atoms;
-        items.push(out_ty);
-        env.arena.union(items)
-    };
-    wrap_atoms(env, with_pred, fn_atoms)
+    wrap_atoms(env, out_ty, fn_atoms)
+}
+
+fn type_top_down_discard(env: &mut TypeEnv, pure_r: TypeId, pred_atoms: TypeId) -> TypeId {
+    let base = type_empty_level_filter(env, pure_r, EmptyLevelPolicy::PreserveEmpty, false);
+    if pred_atoms == env.arena.never {
+        return base;
+    }
+    let (mut levels, mut cur) = (Vec::new(), base);
+    while let Some(sh) = extract_collection_shape(&mut env.arena, cur) {
+        if sh.val == cur {
+            break;
+        }
+        cur = sh.val;
+        levels.push(sh);
+    }
+    let mut out = wrap_atoms(env, cur, pred_atoms);
+    while let Some(sh) = levels.pop() {
+        out = env
+            .arena
+            .bounded_morphism(sh.guarantee, sh.permission, out, sh.finite);
+        if !levels.is_empty() {
+            out = wrap_atoms(env, out, pred_atoms);
+        }
+    }
+    out
 }
 
 fn check_bool_pred_ret(

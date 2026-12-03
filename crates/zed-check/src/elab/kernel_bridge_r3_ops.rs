@@ -1,7 +1,8 @@
 //! Completion-step `zed-kernel` term emission for `R3-02b2` ordered sequences,
 //! prefix scans, and relational / `diff` / n-way / interval / range-algebra joins.
 
-use zed_kernel::{DiscardMode, Prim, Term, TermId, Value};
+use zed_intern::SymId;
+use zed_kernel::{DiscardMode, MatchArm, Pattern, Prim, Term, TermId, Value};
 use zed_num::{CanonF64, Int, Rat};
 use zed_span::Span;
 use zed_zir::ScanIdentity;
@@ -104,6 +105,7 @@ fn emit_kr3_scan_join_step(
             use_unit_step,
             has_explicit_init,
             synth_identity,
+            record_fields,
             span,
         } => {
             let count = 1 + usize::from(!use_unit_step) + usize::from(has_explicit_init);
@@ -121,7 +123,7 @@ fn emit_kr3_scan_join_step(
             if has_explicit_init {
                 op_args.push(raw[idx]);
             } else if let Some(id) = synth_identity {
-                op_args.push(k_scan_identity(ctx, &id, span));
+                op_args.push(k_scan_identity(ctx, &id, record_fields.as_deref(), span));
             }
             k_prim(ctx, Prim::PrefixScan, op_args, span)
         }
@@ -203,11 +205,39 @@ fn emit_kseq_filter(
     } else {
         k_prim(ctx, Prim::SeqOrderedValues, vec![disc], span)
     };
+    let guarded = guard_katom_operand(ctx, pred_sym, body, span);
     ctx.arena.alloc_spanned(
         Term::Let {
             name: pred_sym,
             value: args[1],
-            body,
+            body: guarded,
+        },
+        span,
+    )
+}
+
+fn guard_katom_operand(
+    ctx: &mut KernelLowerer<'_>,
+    op_sym: SymId,
+    body: TermId,
+    span: Span,
+) -> TermId {
+    let scrutinee = ctx.arena.alloc_spanned(Term::Var(op_sym), span);
+    let atom_sym = ctx.fresh_sym();
+    let ret_atom = ctx.arena.alloc_spanned(Term::Var(atom_sym), span);
+    ctx.arena.alloc_spanned(
+        Term::Match {
+            scrutinee,
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::AnyAtom(Some(atom_sym)),
+                    body: ret_atom,
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body,
+                },
+            ],
         },
         span,
     )
@@ -236,11 +266,53 @@ pub(super) fn k_scan_identity_value(id: &ScanIdentity) -> Value {
         ScanIdentity::FloatPosInf => Value::F64(CanonF64::new(f64::INFINITY)),
         ScanIdentity::FloatNegInf => Value::F64(CanonF64::new(f64::NEG_INFINITY)),
         ScanIdentity::EmptyStr => Value::Str(String::new()),
+        ScanIdentity::EmptyBytes => Value::Bytes(Vec::new()),
         _ => Value::Unit,
     }
 }
 
-fn k_scan_identity(ctx: &mut KernelLowerer<'_>, id: &ScanIdentity, span: Span) -> TermId {
-    ctx.arena
-        .alloc_spanned(Term::Lit(k_scan_identity_value(id)), span)
+fn k_scan_identity(
+    ctx: &mut KernelLowerer<'_>,
+    root: &ScanIdentity,
+    record_fields: Option<&[SymId]>,
+    span: Span,
+) -> TermId {
+    enum Frame<'a> {
+        Enter(&'a ScanIdentity),
+        PackTuple(usize),
+    }
+    let mut stack = vec![Frame::Enter(root)];
+    let mut out: Vec<TermId> = Vec::new();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(ScanIdentity::Tuple(elems)) => {
+                stack.push(Frame::PackTuple(elems.len()));
+                for sub in elems.iter().rev() {
+                    stack.push(Frame::Enter(sub));
+                }
+            }
+            Frame::Enter(ScanIdentity::EmptyArray) => {
+                out.push(ctx.arena.alloc_spanned(Term::Tuple(Vec::new()), span));
+            }
+            Frame::Enter(ScanIdentity::EmptyBytes) => {
+                out.push(k_prim(ctx, Prim::BytesMake, Vec::new(), span));
+            }
+            Frame::Enter(other) => {
+                let val = k_scan_identity_value(other);
+                out.push(ctx.arena.alloc_spanned(Term::Lit(val), span));
+            }
+            Frame::PackTuple(count) => {
+                let start = out.len().saturating_sub(count);
+                let items: Vec<TermId> = out.drain(start..).collect();
+                let term = match record_fields {
+                    Some(names) if stack.is_empty() && names.len() == items.len() => {
+                        Term::Record(names.iter().copied().zip(items).collect())
+                    }
+                    _ => Term::Tuple(items),
+                };
+                out.push(ctx.arena.alloc_spanned(term, span));
+            }
+        }
+    }
+    out.pop().unwrap_or(TermId(0))
 }

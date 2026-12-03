@@ -264,7 +264,7 @@ pub(crate) fn enter_r3_order(
             Ok(true)
         }
         SeqOrderPlan::RangeSlice(rp) => {
-            enter_r3_range_slice(ctx, &rp.output_order, expr, fact, span, work)
+            enter_r3_range_slice(ctx, &rp.input_order, expr, fact, span, work)
         }
     }
 }

@@ -459,6 +459,7 @@ fn corpus_harness_verifies_all_31_programs_lexes_every_file_and_checks_errors() 
         load_corpus(&tmp),
         Err(CorpusError::IncompleteCorpus { found: 0, .. })
     ));
+    fs::write(tmp.join("1-short.zed"), "// layer L1\n").unwrap();
     fs::write(tmp.join("01-dup.zed"), "// layer L1\nx = 1;\n").unwrap();
     fs::create_dir_all(tmp.join("01-dup")).unwrap();
     fs::write(tmp.join("01-dup/zed.manifest"), "// manifest\n").unwrap();
@@ -466,6 +467,32 @@ fn corpus_harness_verifies_all_31_programs_lexes_every_file_and_checks_errors() 
     assert!(matches!(
         load_corpus(&tmp),
         Err(CorpusError::DuplicateNumber { number: 1 })
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // Duplicate detected when single file sorts before colliding package directory, plus bad UTF-8.
+    fs::create_dir_all(tmp.join("01-zpkg")).unwrap();
+    fs::write(tmp.join("01-afile.zed"), "// layer L1\nx = 1;\n").unwrap();
+    fs::write(tmp.join("01-zpkg/zed.manifest"), "// manifest\n").unwrap();
+    fs::write(tmp.join("01-zpkg/main.zed"), "// layer L1\n").unwrap();
+    assert!(matches!(
+        load_corpus(&tmp),
+        Err(CorpusError::DuplicateNumber { number: 1 })
+    ));
+    fs::write(tmp.join("01-zpkg/zed.manifest"), [0xffu8, 0xfeu8]).unwrap();
+    assert!(matches!(load_corpus(&tmp), Err(CorpusError::Io { .. })));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // Missing `zed.manifest` and missing `main.zed` in a package directory.
+    fs::create_dir_all(tmp.join("02-nomain")).unwrap();
+    assert!(matches!(
+        load_corpus(&tmp),
+        Err(CorpusError::MissingFile { number: 2, .. })
+    ));
+    fs::write(tmp.join("02-nomain/zed.manifest"), "// manifest\n").unwrap();
+    assert!(matches!(
+        load_corpus(&tmp),
+        Err(CorpusError::MissingFile { number: 2, .. })
     ));
     let _ = fs::remove_dir_all(&tmp);
 }

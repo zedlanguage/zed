@@ -18,7 +18,8 @@ use crate::coll_seq::{
     require_int, split_arg,
 };
 pub(crate) use crate::coll_seq::{try_check_coll_field, try_check_prelude_len};
-use crate::diag::invalid_op_diag;
+use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 
 /// Checks built-in collection methods when no user UFCS overload matched.
@@ -187,7 +188,19 @@ fn check_array_seq_method(
         let elem_u = env.arena.union([elem, rhs_elem]);
         return (atoms, env.arena.array(elem_u));
     }
-    let mut atoms = Vec::new();
+    check_range_summary_method(env, interner, call_id, name, elem, args, span)
+}
+
+fn check_range_summary_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    name: &str,
+    elem: TypeId,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> (Vec<TypeId>, TypeId) {
+    let (mut atoms, pure_elem) = split_arg(env, elem);
     if args.len() == 1 {
         let (a0, p0) = split_arg(env, args[0].ty);
         atoms.extend(a0);
@@ -215,12 +228,31 @@ fn check_array_seq_method(
         let _ = expect_arity(env, name, 2, args.len(), span);
     }
     env.coll_ops.insert(call_id, CollectionOp::SeqRangeSummary);
-    let res_ty = if is_subtype(&env.arena, elem, env.arena.int_ty).unwrap_or(false) {
+    let res_ty = if is_subtype(&env.arena, pure_elem, env.arena.int_ty).unwrap_or(false) {
         env.arena.int_ty
-    } else if is_subtype(&env.arena, elem, env.arena.f64_ty).unwrap_or(false) {
+    } else if is_subtype(&env.arena, pure_elem, env.arena.f64_ty).unwrap_or(false) {
         env.arena.f64_ty
+    } else if is_subtype(&env.arena, pure_elem, env.arena.rat_ty).unwrap_or(false) {
+        env.arena.rat_ty
     } else {
-        env.arena.union([env.arena.int_ty, env.arena.f64_ty])
+        let expected = env
+            .arena
+            .union([env.arena.int_ty, env.arena.f64_ty, env.arena.rat_ty]);
+        let d = type_mismatch_diag(
+            &env.arena,
+            interner,
+            MismatchDiag {
+                code: E_TYPE_MISMATCH,
+                span,
+                expected,
+                found: pure_elem,
+                context: "`rangeSummary` requires numeric sequence elements (`int`, `f64`, or `rat`)",
+                expected_span: None,
+                repairs: Vec::new(),
+            },
+        );
+        push_constrained_diag(env, interner, d);
+        env.arena.never
     };
     (atoms, res_ty)
 }

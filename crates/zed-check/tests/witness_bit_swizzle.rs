@@ -388,5 +388,51 @@ f() = k -> bitXor(k, bitAnd(shr(k, 3), 7));
             "expected Refused for `{src}`, got {res:?}"
         );
     }
+
+    // Shift-overflow collision on bounded `int[0..=1]` (`f(0) == f(1) == 0` under
+    // arbitrary-precision integers) must be refused rather than certified bijective.
+    let overflow_collision = check_lambda(
+        "f() = k -> bitXor(k, bitAnd(shr(shr(shl(shl(k, 63), 1), 63), 1), 1));",
+        |a| int_range_ty(a, 0, 1),
+    )?;
+    assert!(
+        matches!(
+            overflow_collision,
+            KeyMapCheckResult::Refused { ref diag, .. } if diag.code == E_REMAP_UNPROVED_INJECTIVE
+        ),
+        "shift-overflow collision on int[0..=1] must never certify, got {overflow_collision:?}"
+    );
+    let mut i_ov = Interner::new();
+    let (_, _, ov_typed) = check_module_source(
+        FileId(0),
+        "f() = Map((0, 10), (1, 20)).rekey(k -> bitXor(k, bitAnd(shr(shr(shl(shl(k, 63), 1), 63), 1), 1)));\n",
+        &mut i_ov,
+    );
+    assert!(
+        ov_typed.has_errors(),
+        "rekey with shift-overflow collision must fail static injectivity check"
+    );
+
+    // Parenthesized swizzle positive control on bounded and unbounded domains.
+    let paren_bounded = check_lambda(
+        "f() = k -> (bitXor((k), (bitAnd((shr((k), 3)), 7))));",
+        |a| int_range_ty(a, 0, 63),
+    )?;
+    assert!(matches!(
+        paren_bounded,
+        KeyMapCheckResult::Certified(c)
+            if c.witness.entry == CatalogEntry::BitSwizzleAffine
+                && c.witness.invertibility == EdgeInvertibility::Bijective
+    ));
+    let paren_unb = check_lambda(
+        "f() = k -> (bitXor((k), (bitAnd((shr((k), 3)), 7))));",
+        |a| a.int_ty,
+    )?;
+    assert!(matches!(
+        paren_unb,
+        KeyMapCheckResult::Certified(c)
+            if c.witness.entry == CatalogEntry::BitSwizzleAffine
+                && c.witness.invertibility == EdgeInvertibility::Bijective
+    ));
     Ok(())
 }

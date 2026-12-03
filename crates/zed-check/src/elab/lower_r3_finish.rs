@@ -1,7 +1,8 @@
 //! Completion-step ZIR emission for `R3-02b2` ordered sequences, prefix scans,
 //! and relational / `diff` / n-way / interval / range-algebra joins.
 
-use zed_num::{CanonF64, Int, Rat};
+use zed_intern::SymId;
+use zed_num::{CanonF32, CanonF64, Int, Rat};
 use zed_span::Span;
 use zed_zir::{ConstVal, EdgeFact, EmptyLevelPolicy, PrimOp, ScanIdentity, ValueId, ZirType};
 
@@ -146,31 +147,16 @@ fn emit_r3_scan_join_step(
             synth_identity,
             fact,
             span,
-        } => {
-            let count = 1 + usize::from(!use_unit_step) + usize::from(has_explicit_init);
-            let raw = drain_vals(vals, count);
-            let mut idx = 1usize;
-            let step_val = if use_unit_step {
-                ctx.emit_const(
-                    ctx.cur_region,
-                    ConstVal::Unit,
-                    EdgeFact::typed(ZirType::Unit),
-                    span,
-                )
-            } else {
-                let v = raw[idx];
-                idx += 1;
-                v
-            };
-            let fv = emit_i64_const(ctx, flags, span);
-            let mut op_args = vec![raw[0], fv, step_val];
-            if has_explicit_init {
-                op_args.push(raw[idx]);
-            } else if let Some(id) = synth_identity {
-                op_args.push(emit_scan_identity_const(ctx, &id, span));
-            }
-            ctx.emit_prim(ctx.cur_region, PrimOp::PrefixScan, &op_args, fact, span)
-        }
+        } => emit_r3_prefix_scan(
+            ctx,
+            flags,
+            use_unit_step,
+            has_explicit_init,
+            synth_identity,
+            fact,
+            span,
+            vals,
+        ),
         R3Step::Join3 {
             flags,
             has_handlers,
@@ -214,6 +200,49 @@ fn emit_r3_scan_join_step(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PrefixScan ZIR emission forwards step descriptor fields from R3Step::PrefixScan"
+)]
+fn emit_r3_prefix_scan(
+    ctx: &mut ZirLowerer<'_>,
+    flags: i64,
+    use_unit_step: bool,
+    has_explicit_init: bool,
+    synth_identity: Option<ScanIdentity>,
+    fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> ValueId {
+    let count = 1 + usize::from(!use_unit_step) + usize::from(has_explicit_init);
+    let raw = drain_vals(vals, count);
+    let mut idx = 1usize;
+    let step_val = if use_unit_step {
+        ctx.emit_const(
+            ctx.cur_region,
+            ConstVal::Unit,
+            EdgeFact::typed(ZirType::Unit),
+            span,
+        )
+    } else {
+        let v = raw[idx];
+        idx += 1;
+        v
+    };
+    let fv = emit_i64_const(ctx, flags, span);
+    let mut op_args = vec![raw[0], fv, step_val];
+    if has_explicit_init {
+        op_args.push(raw[idx]);
+    } else if let Some(id) = synth_identity {
+        let acc_ty = match &fact.ty {
+            ZirType::Array(elem) => Some(elem.as_ref()),
+            _ => None,
+        };
+        op_args.push(emit_scan_identity_const(ctx, &id, acc_ty, span));
+    }
+    ctx.emit_prim(ctx.cur_region, PrimOp::PrefixScan, &op_args, fact, span)
+}
+
 fn emit_i64_const(ctx: &mut ZirLowerer<'_>, n: i64, span: Span) -> ValueId {
     ctx.emit_const(
         ctx.cur_region,
@@ -223,7 +252,12 @@ fn emit_i64_const(ctx: &mut ZirLowerer<'_>, n: i64, span: Span) -> ValueId {
     )
 }
 
+#[cfg(test)]
 pub(super) fn scan_identity_const(id: &ScanIdentity) -> (ConstVal, ZirType) {
+    scan_identity_const_typed(id, false)
+}
+
+fn scan_identity_const_typed(id: &ScanIdentity, is_f32: bool) -> (ConstVal, ZirType) {
     match id {
         ScanIdentity::IntZero => (ConstVal::Int(Int::zero()), ZirType::Int),
         ScanIdentity::IntOne => (ConstVal::Int(Int::one()), ZirType::Int),
@@ -232,19 +266,131 @@ pub(super) fn scan_identity_const(id: &ScanIdentity) -> (ConstVal, ZirType) {
         ScanIdentity::RatOne => (ConstVal::Rat(Rat::one()), ZirType::Rat),
         ScanIdentity::BoolTrue => (ConstVal::Bool(true), ZirType::Bool),
         ScanIdentity::BoolFalse => (ConstVal::Bool(false), ZirType::Bool),
-        ScanIdentity::FloatNegZero => (ConstVal::F64(CanonF64::new(-0.0)), ZirType::F64),
-        ScanIdentity::FloatOne => (ConstVal::F64(CanonF64::new(1.0)), ZirType::F64),
-        ScanIdentity::FloatPosInf => (ConstVal::F64(CanonF64::new(f64::INFINITY)), ZirType::F64),
-        ScanIdentity::FloatNegInf => (
-            ConstVal::F64(CanonF64::new(f64::NEG_INFINITY)),
-            ZirType::F64,
-        ),
+        ScanIdentity::FloatNegZero => float_identity_const(-0.0, is_f32),
+        ScanIdentity::FloatOne => float_identity_const(1.0, is_f32),
+        ScanIdentity::FloatPosInf => float_identity_const(f64::INFINITY, is_f32),
+        ScanIdentity::FloatNegInf => float_identity_const(f64::NEG_INFINITY, is_f32),
         ScanIdentity::EmptyStr => (ConstVal::Str(String::new()), ZirType::Str),
         _ => (ConstVal::Unit, ZirType::Unit),
     }
 }
 
-fn emit_scan_identity_const(ctx: &mut ZirLowerer<'_>, id: &ScanIdentity, span: Span) -> ValueId {
-    let (cv, ty) = scan_identity_const(id);
-    ctx.emit_const(ctx.cur_region, cv, EdgeFact::typed(ty), span)
+fn float_identity_const(val: f64, is_f32: bool) -> (ConstVal, ZirType) {
+    if is_f32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "exact IEEE special values (-0.0, 1.0, +/-inf) convert losslessly to f32"
+        )]
+        let f = CanonF32::new(val as f32);
+        (ConstVal::F32(f), ZirType::F32)
+    } else {
+        (ConstVal::F64(CanonF64::new(val)), ZirType::F64)
+    }
+}
+
+fn emit_scan_identity_const(
+    ctx: &mut ZirLowerer<'_>,
+    root: &ScanIdentity,
+    acc_ty: Option<&ZirType>,
+    span: Span,
+) -> ValueId {
+    enum Frame<'a> {
+        Enter(&'a ScanIdentity, Option<&'a ZirType>),
+        PackTuple(usize),
+        PackRecord(Vec<SymId>),
+    }
+    let mut stack = vec![Frame::Enter(root, acc_ty)];
+    let (mut out, mut out_tys): (Vec<ValueId>, Vec<ZirType>) = (Vec::new(), Vec::new());
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(ScanIdentity::Tuple(elems), Some(ZirType::Record(fields)))
+                if fields.len() == elems.len() =>
+            {
+                let names: Vec<SymId> = fields.iter().map(|(n, _)| *n).collect();
+                stack.push(Frame::PackRecord(names));
+                for (idx, sub) in elems.iter().enumerate().rev() {
+                    stack.push(Frame::Enter(sub, Some(&fields[idx].1)));
+                }
+            }
+            Frame::Enter(ScanIdentity::Tuple(elems), ty_opt) => {
+                stack.push(Frame::PackTuple(elems.len()));
+                for (idx, sub) in elems.iter().enumerate().rev() {
+                    let sub_ty = match ty_opt {
+                        Some(ZirType::Tuple(ts)) => ts.get(idx),
+                        _ => None,
+                    };
+                    stack.push(Frame::Enter(sub, sub_ty));
+                }
+            }
+            Frame::Enter(ScanIdentity::EmptyArray, ty_opt) => {
+                let arr_ty = match ty_opt {
+                    Some(t) => t.clone(),
+                    None => ZirType::Array(Box::new(ZirType::Unknown)),
+                };
+                let f = EdgeFact::typed(arr_ty.clone());
+                let v = ctx.emit_prim(ctx.cur_region, PrimOp::ArrayMake, &[], f, span);
+                out.push(v);
+                out_tys.push(arr_ty);
+            }
+            Frame::Enter(ScanIdentity::EmptyBytes, _) => {
+                let f = EdgeFact::typed(ZirType::Bytes);
+                let v = ctx.emit_prim(ctx.cur_region, PrimOp::BytesMake, &[], f, span);
+                out.push(v);
+                out_tys.push(ZirType::Bytes);
+            }
+            Frame::Enter(other, ty_opt) => {
+                let (cv, ty) =
+                    scan_identity_const_typed(other, matches!(ty_opt, Some(ZirType::F32)));
+                let v = ctx.emit_const(ctx.cur_region, cv, EdgeFact::typed(ty.clone()), span);
+                out.push(v);
+                out_tys.push(ty);
+            }
+            Frame::PackTuple(count) => {
+                let start = out.len().saturating_sub(count);
+                let items: Vec<ValueId> = out.drain(start..).collect();
+                let tup_ty = ZirType::Tuple(out_tys.drain(start..).collect());
+                let f = EdgeFact::typed(tup_ty.clone());
+                out.push(ctx.emit_prim(ctx.cur_region, PrimOp::TupleMake, &items, f, span));
+                out_tys.push(tup_ty);
+            }
+            Frame::PackRecord(names) => {
+                let start = out.len().saturating_sub(names.len());
+                let items: Vec<ValueId> = out.drain(start..).collect();
+                let tys: Vec<ZirType> = out_tys.drain(start..).collect();
+                let (v, rec_ty) = emit_scan_record_make(ctx, names, &items, tys, span);
+                out.push(v);
+                out_tys.push(rec_ty);
+            }
+        }
+    }
+    out.pop().unwrap_or(ValueId(0))
+}
+
+fn emit_scan_record_make(
+    ctx: &mut ZirLowerer<'_>,
+    names: Vec<SymId>,
+    items: &[ValueId],
+    tys: Vec<ZirType>,
+    span: Span,
+) -> (ValueId, ZirType) {
+    let mut ops = Vec::with_capacity(names.len() * 2);
+    for (&name, &val) in names.iter().zip(items.iter()) {
+        let tag = ctx.emit_const(
+            ctx.cur_region,
+            ConstVal::Atom(name),
+            EdgeFact::typed(ZirType::Atom(Some(name))),
+            span,
+        );
+        ops.push(tag);
+        ops.push(val);
+    }
+    let rec_ty = ZirType::Record(names.into_iter().zip(tys).collect());
+    let v = ctx.emit_prim(
+        ctx.cur_region,
+        PrimOp::RecordMake,
+        &ops,
+        EdgeFact::typed(rec_ty.clone()),
+        span,
+    );
+    (v, rec_ty)
 }

@@ -2,8 +2,10 @@
 //! prefix scans, and relational / `diff` / n-way / interval / range-algebra
 //! joins. Completion steps live in [`crate::elab::kernel_bridge_r3_ops`].
 
+use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
+use zed_types::{TypeArena, TypeId, TypeNode};
 use zed_zir::ScanIdentity;
 
 use crate::elab::kernel_bridge::KernelLowerer;
@@ -53,6 +55,7 @@ pub(crate) enum KR3Step {
         use_unit_step: bool,
         has_explicit_init: bool,
         synth_identity: Option<ScanIdentity>,
+        record_fields: Option<Vec<SymId>>,
         span: Span,
     },
     Join3 {
@@ -154,10 +157,15 @@ pub(crate) fn enter_kr3_scan(
     if info.has_explicit_init {
         sources.push(call_arg_source(&args[0], span)?);
     }
-    let synth_identity = if info.synth_init {
-        Some(checked.plan.identity)
+    let (synth_identity, record_fields) = if info.synth_init {
+        let rec_fields = if matches!(checked.plan.identity, ScanIdentity::Tuple(_)) {
+            extract_scan_record_fields(&ctx.typed.arena, ctx.typed.expr_type(receiver))
+        } else {
+            None
+        };
+        (Some(checked.plan.identity), rec_fields)
     } else {
-        None
+        (None, None)
     };
     push_keval_args(
         work,
@@ -166,11 +174,31 @@ pub(crate) fn enter_kr3_scan(
             use_unit_step,
             has_explicit_init: info.has_explicit_init,
             synth_identity,
+            record_fields,
             span,
         })),
         sources,
     );
     Ok(())
+}
+
+fn extract_scan_record_fields(arena: &TypeArena, recv_ty: Option<TypeId>) -> Option<Vec<SymId>> {
+    let mut stack: Vec<TypeId> = recv_ty.into_iter().collect();
+    while let Some(tid) = stack.pop() {
+        match arena.get(tid) {
+            Some(
+                TypeNode::Array { elem, .. }
+                | TypeNode::Set(elem)
+                | TypeNode::Morphism { val: elem, .. },
+            ) => stack.push(*elem),
+            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
+            Some(TypeNode::Record(rec)) => {
+                return Some(rec.fields.iter().map(|f| f.name).collect());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Enqueues `zed-kernel` lowering for a checked [`SeqOrderPlan`]. Returns `Ok(true)` if handled.
@@ -237,7 +265,7 @@ pub(crate) fn enter_kr3_order(
             Ok(true)
         }
         SeqOrderPlan::RangeSlice(rp) => {
-            enter_kr3_range_slice(ctx, &rp.output_order, expr, span, work)
+            enter_kr3_range_slice(ctx, &rp.input_order, expr, span, work)
         }
     }
 }

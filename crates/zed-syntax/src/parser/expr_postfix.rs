@@ -67,31 +67,10 @@ impl Parser<'_> {
                     );
                 }
                 TokenKind::Dot => {
-                    self.bump();
-                    let Some((field, _)) = self.expect_ident("field or method name") else {
+                    let Some(next) = self.parse_dot_suffix(start, cur) else {
                         break;
                     };
-                    if self.at(TokenKind::LParen) {
-                        let args = self.parse_call_args();
-                        let span = start.merge(self.prev_span());
-                        cur = self.arena.alloc_expr(
-                            Expr::MethodCall {
-                                receiver: cur,
-                                method: field,
-                                args,
-                            },
-                            span,
-                        );
-                    } else {
-                        let span = start.merge(self.prev_span());
-                        cur = self.arena.alloc_expr(
-                            Expr::Field {
-                                receiver: cur,
-                                field,
-                            },
-                            span,
-                        );
-                    }
+                    cur = next;
                 }
                 TokenKind::QuestionDot => {
                     self.bump();
@@ -131,5 +110,26 @@ impl Parser<'_> {
             }
         }
         cur
+    }
+
+    fn parse_dot_suffix(&mut self, start: Span, receiver: ExprId) -> Option<ExprId> {
+        self.bump();
+        let (field, _) = self.expect_ident("field or method name")?;
+        let next = if self.at(TokenKind::LParen) {
+            let args = self.parse_call_args();
+            let span = start.merge(self.prev_span());
+            self.arena.alloc_expr(
+                Expr::MethodCall {
+                    receiver,
+                    method: field,
+                    args,
+                },
+                span,
+            )
+        } else {
+            let span = start.merge(self.prev_span());
+            self.arena.alloc_expr(Expr::Field { receiver, field }, span)
+        };
+        Some(next)
     }
 }

@@ -162,22 +162,38 @@ pub enum CorpusError {
 
 /// Loads and verifies all 31 reference programs under `corpus_dir`.
 pub fn load_corpus(corpus_dir: &Path) -> Result<CorpusManifest, CorpusError> {
-    let read_dir = fs::read_dir(corpus_dir).map_err(|err| CorpusError::Io {
-        path: corpus_dir.to_path_buf(),
-        detail: err.to_string(),
-    })?;
+    let discovered = discover_corpus_entries(corpus_dir)?;
+    if discovered.len() != EXPECTED_CORPUS_COUNT {
+        return Err(CorpusError::IncompleteCorpus {
+            expected: EXPECTED_CORPUS_COUNT,
+            found: discovered.len(),
+        });
+    }
+    build_corpus_manifest(corpus_dir, discovered)
+}
+
+fn read_dir_paths(dir: &Path) -> Result<Vec<PathBuf>, CorpusError> {
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => return Err(io_err(dir, err)),
+    };
+    let mut paths = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(err) => return Err(io_err(dir, err)),
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn discover_corpus_entries(
+    corpus_dir: &Path,
+) -> Result<BTreeMap<u8, (String, ProgramLayout)>, CorpusError> {
+    let raw_entries = read_dir_paths(corpus_dir)?;
 
     let mut discovered: BTreeMap<u8, (String, ProgramLayout)> = BTreeMap::new();
-    let mut raw_entries: Vec<PathBuf> = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|err| CorpusError::Io {
-            path: corpus_dir.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-        raw_entries.push(entry.path());
-    }
-    raw_entries.sort();
-
     for path in raw_entries {
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -198,14 +214,13 @@ pub fn load_corpus(corpus_dir: &Path) -> Result<CorpusManifest, CorpusError> {
             return Err(CorpusError::DuplicateNumber { number: num });
         }
     }
+    Ok(discovered)
+}
 
-    if discovered.len() != EXPECTED_CORPUS_COUNT {
-        return Err(CorpusError::IncompleteCorpus {
-            expected: EXPECTED_CORPUS_COUNT,
-            found: discovered.len(),
-        });
-    }
-
+fn build_corpus_manifest(
+    corpus_dir: &Path,
+    discovered: BTreeMap<u8, (String, ProgramLayout)>,
+) -> Result<CorpusManifest, CorpusError> {
     let mut entries = Vec::with_capacity(EXPECTED_CORPUS_COUNT);
     let mut by_layer: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     let mut by_slug: BTreeMap<String, usize> = BTreeMap::new();
@@ -220,7 +235,6 @@ pub fn load_corpus(corpus_dir: &Path) -> Result<CorpusManifest, CorpusError> {
         let main_text = read_utf8(layout.main_file())?;
         let (layer, summary) = parse_header(&main_text, layout.main_file())?;
 
-        // Verify companion units are also valid UTF-8.
         for src in layout.all_source_files().into_iter().skip(1) {
             let _ = read_utf8(src)?;
         }
@@ -333,17 +347,8 @@ fn verify_package_dir(number: u8, slug: &str, dir: &Path) -> Result<ProgramLayou
         });
     }
 
-    let read_dir = fs::read_dir(dir).map_err(|err| CorpusError::Io {
-        path: dir.to_path_buf(),
-        detail: err.to_string(),
-    })?;
     let mut units = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|err| CorpusError::Io {
-            path: dir.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-        let path = entry.path();
+    for path in read_dir_paths(dir)? {
         if path.is_file()
             && path.extension().and_then(|s| s.to_str()) == Some("zed")
             && path.file_name().and_then(|s| s.to_str()) != Some("main.zed")
@@ -351,7 +356,6 @@ fn verify_package_dir(number: u8, slug: &str, dir: &Path) -> Result<ProgramLayou
             units.push(path);
         }
     }
-    units.sort();
     Ok(ProgramLayout::Package {
         dir: dir.to_path_buf(),
         manifest,
@@ -372,11 +376,15 @@ fn verify_utf8_fixture(number: u8, slug: &str, path: &Path) -> Result<(), Corpus
     Ok(())
 }
 
-fn read_utf8(path: &Path) -> Result<String, CorpusError> {
-    fs::read_to_string(path).map_err(|err| CorpusError::Io {
+fn io_err(path: &Path, err: std::io::Error) -> CorpusError {
+    CorpusError::Io {
         path: path.to_path_buf(),
         detail: err.to_string(),
-    })
+    }
+}
+
+fn read_utf8(path: &Path) -> Result<String, CorpusError> {
+    fs::read_to_string(path).map_err(|err| io_err(path, err))
 }
 
 fn parse_header(text: &str, path: &Path) -> Result<(u8, String), CorpusError> {

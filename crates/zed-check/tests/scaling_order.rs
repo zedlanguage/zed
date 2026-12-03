@@ -43,7 +43,7 @@ fn generate_order_pipeline_module(n: usize) -> String {
              \tr2 = r1.map(r -> r with {{ score = r.score + 1 }});\n\
              \tr3 = r2.sortBy(q -> q.ts);\n\
              \tr4 = r3.chunkBy(q -> q.ts div 60);\n\
-             \tr5 = r3.sliceByKey(10..=200);\n\
+             \tr5 = r3.sliceByKey(q -> q.ts, 10..=200);\n\
              \trv = (0..<100).reverse().sortBy(u -> u);\n\
              \t(f, g, r4, r5, rv)\n\
              }};",

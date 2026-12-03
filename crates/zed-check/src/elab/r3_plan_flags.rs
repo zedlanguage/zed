@@ -220,7 +220,7 @@ pub(crate) fn compute_scan_lower_info(
     let fast_op = detect_direct_fast_op(ast, interner, checked, step_expr);
     let synth_init = !has_explicit_init
         && checked.plan.direction == ScanDirection::Exclusive
-        && !matches!(checked.plan.identity, ScanIdentity::NoIdentity);
+        && has_state_carrier_identity(&checked.plan.identity);
     let has_init = has_explicit_init || synth_init;
     let allow_atom_acc = matches!(
         checked.plan.combiner,
@@ -336,4 +336,21 @@ const fn binop_matches_scan_op(bop: BinOp, sop: ScanMonoidOp) -> bool {
             | (BinOp::Or, ScanMonoidOp::Or)
             | (BinOp::Concat, ScanMonoidOp::Concat)
     )
+}
+
+/// Returns `true` iff `root` provides a direct state-carrier seed value
+/// (excluding `NoIdentity` and lifted affine/matrix/FSM monoid identities).
+fn has_state_carrier_identity(root: &ScanIdentity) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match id {
+            ScanIdentity::NoIdentity
+            | ScanIdentity::AffineIdentity(_)
+            | ScanIdentity::MatrixIdentity { .. }
+            | ScanIdentity::FsmIdentity { .. } => return false,
+            ScanIdentity::Tuple(elems) => stack.extend(elems.iter()),
+            _ => {}
+        }
+    }
+    true
 }

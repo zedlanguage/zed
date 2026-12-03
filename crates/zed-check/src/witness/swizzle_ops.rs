@@ -136,7 +136,7 @@ fn apply_disjoint_or(a: SymBitVec, b: SymBitVec) -> Option<BitVal> {
 
 fn apply_shr(mut a: SymBitVec, shift_int: &Int) -> Option<BitVal> {
     let s = u8::try_from(shift_int.as_small()?).ok()?;
-    if s >= 64 {
+    if s >= 64 || (s > 0 && a.overflowed_u64) {
         return None;
     }
     for c in &mut a.cols {
@@ -148,7 +148,7 @@ fn apply_shr(mut a: SymBitVec, shift_int: &Int) -> Option<BitVal> {
         .filter(|&t| t <= 64);
     let shifted_from_high = if let Some(p) = a.shifted_from_high {
         Some(p.saturating_add(s))
-    } else if (a.high_pass || a.overflowed_u64) && s > 0 {
+    } else if a.high_pass && s > 0 {
         Some(s)
     } else {
         None

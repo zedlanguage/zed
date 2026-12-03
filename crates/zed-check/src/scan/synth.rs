@@ -17,7 +17,9 @@ use crate::infer::CheckInputs;
 use crate::order::{OrderDir, SeqOrderFact, contains_control_or_discarded_stmt};
 use crate::scan::CheckedScanPlan;
 use crate::scan::affine::{analyze_semiring_affine, recognize_direct_monoid};
-use crate::scan::ast_util::{AccRef, LocalSubst, extract_min_max_callee, peel_block_bindings};
+use crate::scan::ast_util::{
+    AccRef, LocalSubst, extract_min_max_callee, is_acc_ref, peel_block_bindings, resolve_alias,
+};
 use crate::scan::carrier::{finite_state_cardinality, scalar_carrier_of_type};
 use crate::scan::order_prop::{ScanOrderInputs, derive_scan_output_order, int_type_bounds};
 use crate::scan::tupling::{extract_multi_slot_schema, synthesize_tupled_or_matrix};
@@ -103,6 +105,7 @@ struct SynthResult {
     combiner: AssociativeCombiner,
     identity: ScanIdentity,
     exact_assoc: bool,
+    direct_homomorphism: bool,
     commutative: bool,
     idempotent: bool,
     order_inputs: ScanOrderInputs,
@@ -117,21 +120,27 @@ pub fn synthesize_scan_combiner(
     inputs: &CheckInputs<'_>,
     ctx: ScanSynthCtx,
 ) -> CheckedScanPlan {
-    let mut res = if ctx.has_atoms {
-        fallback_result(
+    if ctx.has_atoms {
+        let msg = "Unlifted-Carrier Rule: failure atoms present in scan input, seed, or step body";
+        let mut res = fallback_result(
             &env.arena,
             ctx,
             ScanRefusalReason::UnliftedAtoms,
-            "Unlifted-Carrier Rule: failure atoms present in scan input, seed, or step body".into(),
+            msg.into(),
             true,
-        )
-    } else {
-        synthesize_pure_step(env, inputs, ctx)
-    };
-    res.order_inputs.has_atoms = ctx.has_atoms;
+        );
+        res.order_inputs.seed_bounds = int_type_bounds(&env.arena, ctx.seed_ty);
+        return finalize_scan_plan(ctx, res);
+    }
+    let raw = synthesize_pure_step(env, inputs, ctx);
+    let mut res = enforce_tree_homomorphism_soundness(&env.arena, ctx, raw);
+    res.order_inputs.has_atoms = false;
     res.order_inputs.output_trivial = ctx.output_trivial;
     res.order_inputs.seed_bounds = int_type_bounds(&env.arena, ctx.seed_ty);
+    finalize_scan_plan(ctx, res)
+}
 
+fn finalize_scan_plan(ctx: ScanSynthCtx, res: SynthResult) -> CheckedScanPlan {
     let output_order = derive_scan_output_order(&res.combiner, &res.order_inputs);
     let (mono_nd, strict_inc) = match &output_order {
         SeqOrderFact::Ordered(rel) if rel.dir == OrderDir::Asc => (true, rel.strict),
@@ -156,24 +165,57 @@ pub fn synthesize_scan_combiner(
     }
 }
 
-fn select_strategy(
-    res: &SynthResult,
-    override_opt: Option<ScanStrategyOverride>,
-) -> ScanExecutionStrategy {
-    let has_fallback = matches!(
+fn enforce_tree_homomorphism_soundness(
+    arena: &TypeArena,
+    ctx: ScanSynthCtx,
+    res: SynthResult,
+) -> SynthResult {
+    let is_fb = matches!(
         res.combiner,
         AssociativeCombiner::Single(AtomicCombiner::SequentialFallback { .. })
     );
-    match override_opt {
+    if is_fb || res.direct_homomorphism {
+        return res;
+    }
+    if !res.exact_assoc {
+        let r = res
+            .refusal
+            .unwrap_or(ScanRefusalReason::FloatNonAssociative);
+        let msg = format!(
+            "{}; canonical tree scan requires direct `acc op x`",
+            r.summary()
+        );
+        return fallback_result(arena, ctx, r, msg, ctx.has_atoms);
+    }
+    if ctx.strategy_override == Some(ScanStrategyOverride::CanonicalTree) {
+        let msg = "canonical tree scan requires direct homogeneous `acc op x`".into();
+        return fallback_result(
+            arena,
+            ctx,
+            ScanRefusalReason::OpaqueAccTransform,
+            msg,
+            ctx.has_atoms,
+        );
+    }
+    res
+}
+
+fn select_strategy(res: &SynthResult, ov: Option<ScanStrategyOverride>) -> ScanExecutionStrategy {
+    let is_fb = matches!(
+        res.combiner,
+        AssociativeCombiner::Single(AtomicCombiner::SequentialFallback { .. })
+    );
+    let can_tree = !is_fb && res.direct_homomorphism;
+    match ov {
         Some(ScanStrategyOverride::Sequential) => ScanExecutionStrategy::SequentialLeftToRight,
-        Some(ScanStrategyOverride::CanonicalTree) if !has_fallback => {
+        Some(ScanStrategyOverride::CanonicalTree) if can_tree => {
             ScanExecutionStrategy::CanonicalTreeScan
         }
         Some(ScanStrategyOverride::Parallel) if res.exact_assoc => {
             ScanExecutionStrategy::BlellochParallel
         }
         _ if res.exact_assoc => ScanExecutionStrategy::BlellochParallel,
-        _ if !has_fallback => ScanExecutionStrategy::CanonicalTreeScan,
+        _ if can_tree => ScanExecutionStrategy::CanonicalTreeScan,
         _ => ScanExecutionStrategy::SequentialLeftToRight,
     }
 }
@@ -192,27 +234,28 @@ fn synthesize_pure_step(env: &TypeEnv, inputs: &CheckInputs<'_>, ctx: ScanSynthC
         Some(Expr::OpFunc(op)) => synth_op_func(env, ctx, *op),
         Some(Expr::Name(_)) => synth_named_step(env, inputs, ctx, step_expr),
         Some(Expr::Lambda { params, body }) if params.len() == 2 => {
-            synth_lambda_step(env, inputs, ctx, params[0], *body)
+            synth_lambda_step(env, inputs, ctx, params[0], params[1], *body)
         }
-        _ => fallback_result(
+        _ => fb(
             &env.arena,
             ctx,
             ScanRefusalReason::OpaqueAccTransform,
-            "step expression is not an analyzable 2-argument lambda, operator, or prelude monoid"
-                .into(),
-            false,
+            "step expression is not an analyzable 2-argument lambda, operator, or prelude monoid",
         ),
     }
 }
 
+fn same_scalar_carrier(arena: &TypeArena, elem_ty: TypeId, carrier: ScanScalarCarrier) -> bool {
+    elem_ty == arena.never || scalar_carrier_of_type(arena, elem_ty) == Some(carrier)
+}
+
 fn synth_op_func(env: &TypeEnv, ctx: ScanSynthCtx, op: BinOp) -> SynthResult {
     let Some(carrier) = scalar_carrier_of_type(&env.arena, ctx.acc_ty) else {
-        return fallback_result(
+        return fb(
             &env.arena,
             ctx,
             ScanRefusalReason::UnsupportedCarrier,
-            "operator function applied to unsupported accumulator carrier".into(),
-            false,
+            "operator function applied to unsupported accumulator carrier",
         );
     };
     let mop = match op {
@@ -224,23 +267,15 @@ fn synth_op_func(env: &TypeEnv, ctx: ScanSynthCtx, op: BinOp) -> SynthResult {
         _ => None,
     };
     let Some(mop) = mop.filter(|&m| is_valid_monoid_pair(m, carrier)) else {
-        return fallback_result(
-            &env.arena,
-            ctx,
-            ScanRefusalReason::NonAssociativeOp,
-            format!(
-                "operator `{}` is not a valid scan monoid over {carrier:?}",
-                op.as_str()
-            ),
-            false,
+        let msg = format!(
+            "operator `{}` is not a valid scan monoid over {carrier:?}",
+            op.as_str()
         );
+        return fb(&env.arena, ctx, ScanRefusalReason::NonAssociativeOp, msg);
     };
-    direct_monoid_result(
-        mop,
-        carrier,
-        int_type_bounds(&env.arena, ctx.elem_ty),
-        false,
-    )
+    let direct_hom = same_scalar_carrier(&env.arena, ctx.elem_ty, carrier);
+    let bounds = int_type_bounds(&env.arena, ctx.elem_ty);
+    direct_monoid_result(mop, carrier, bounds, false, direct_hom)
 }
 
 fn synth_named_step(
@@ -253,19 +288,15 @@ fn synth_named_step(
         && let Some(carrier) = scalar_carrier_of_type(&env.arena, ctx.acc_ty)
         && is_valid_monoid_pair(mop, carrier)
     {
-        return direct_monoid_result(
-            mop,
-            carrier,
-            int_type_bounds(&env.arena, ctx.elem_ty),
-            false,
-        );
+        let direct_hom = same_scalar_carrier(&env.arena, ctx.elem_ty, carrier);
+        let bounds = int_type_bounds(&env.arena, ctx.elem_ty);
+        return direct_monoid_result(mop, carrier, bounds, false, direct_hom);
     }
-    fallback_result(
+    fb(
         &env.arena,
         ctx,
         ScanRefusalReason::OpaqueAccTransform,
-        "named function step is opaque to static associative combiner synthesis".into(),
-        false,
+        "named function step is opaque to static associative combiner synthesis",
     )
 }
 
@@ -274,15 +305,15 @@ fn synth_lambda_step(
     inputs: &CheckInputs<'_>,
     ctx: ScanSynthCtx,
     acc_param: zed_syntax::ast::Param,
+    elem_param: zed_syntax::ast::Param,
     body: ExprId,
 ) -> SynthResult {
     if contains_control_or_discarded_stmt(inputs.ast, body) {
-        return fallback_result(
+        return fb(
             &env.arena,
             ctx,
             ScanRefusalReason::ControlFlowInStep,
-            "step lambda contains early return, push, nested decl, or discarded statement".into(),
-            false,
+            "step lambda contains early return, push, nested decl, or discarded statement",
         );
     }
     let acc_ref = AccRef {
@@ -294,19 +325,21 @@ fn synth_lambda_step(
                 combiner: tup.combiner,
                 identity: tup.identity,
                 exact_assoc: tup.exact_assoc,
+                direct_homomorphism: false,
                 commutative: tup.commutative,
                 idempotent: tup.idempotent,
                 order_inputs: ScanOrderInputs::default(),
                 refusal: (!tup.exact_assoc).then_some(ScanRefusalReason::FloatNonAssociative),
                 rationale: tup.rationale,
             },
-            Err(reason) => finite_state_cardinality(&env.arena, ctx.acc_ty).map_or_else(
-                || fallback_result(&env.arena, ctx, reason, reason.summary().into(), false),
-                fsm_result,
-            ),
+            Err(r) => finite_state_cardinality(&env.arena, ctx.acc_ty)
+                .map_or_else(|| fb(&env.arena, ctx, r, r.summary()), fsm_result),
         };
     }
-    synth_scalar_lambda(env, inputs, ctx, acc_ref, body)
+    let elem_ref = AccRef {
+        def: env.binder_def(elem_param.name, elem_param.span),
+    };
+    synth_scalar_lambda(env, inputs, ctx, acc_ref, elem_ref, body)
 }
 
 fn synth_scalar_lambda(
@@ -314,6 +347,7 @@ fn synth_scalar_lambda(
     inputs: &CheckInputs<'_>,
     ctx: ScanSynthCtx,
     acc_ref: AccRef,
+    elem_ref: AccRef,
     body: ExprId,
 ) -> SynthResult {
     let mut subst = LocalSubst::default();
@@ -325,7 +359,12 @@ fn synth_scalar_lambda(
                 .rhs_expr
                 .and_then(|e| env.expr_types.get(e.0).copied())
                 .and_then(|t| int_type_bounds(&env.arena, t));
-            return direct_monoid_result(dm.op, carrier, rhs_bounds, dm.negated_rhs);
+            let direct_hom = same_scalar_carrier(&env.arena, ctx.elem_ty, carrier)
+                && !dm.negated_rhs
+                && dm.rhs_expr.is_some_and(|rhs| {
+                    is_acc_ref(inputs, resolve_alias(inputs, rhs, &subst), elem_ref)
+                });
+            return direct_monoid_result(dm.op, carrier, rhs_bounds, dm.negated_rhs, direct_hom);
         }
         match analyze_semiring_affine(inputs, tail, acc_ref, carrier, &subst) {
             Ok(Some(am)) => {
@@ -340,6 +379,7 @@ fn synth_scalar_lambda(
                     }),
                     identity: ScanIdentity::AffineIdentity(am.semiring),
                     exact_assoc: true,
+                    direct_homomorphism: false,
                     commutative: false,
                     idempotent: false,
                     order_inputs: ScanOrderInputs {
@@ -359,15 +399,7 @@ fn synth_scalar_lambda(
         }
     }
     finite_state_cardinality(&env.arena, ctx.acc_ty).map_or_else(
-        || {
-            fallback_result(
-                &env.arena,
-                ctx,
-                failure_reason,
-                failure_reason.summary().into(),
-                false,
-            )
-        },
+        || fb(&env.arena, ctx, failure_reason, failure_reason.summary()),
         fsm_result,
     )
 }
@@ -377,35 +409,33 @@ fn direct_monoid_result(
     carrier: ScanScalarCarrier,
     rhs_bounds: Option<(Bound, Bound)>,
     negated_rhs: bool,
+    direct_homomorphism: bool,
 ) -> SynthResult {
+    use ScanMonoidOp as Op;
     let assoc = is_exact_associative_monoid(op, carrier);
+    let idempotent = matches!(
+        op,
+        Op::Min | Op::Max | Op::And | Op::Or | Op::BitAnd | Op::BitOr
+    );
+    let rationale = if assoc {
+        format!("synthesized exact associative direct monoid {op:?} over {carrier:?}")
+    } else {
+        format!("IEEE {carrier:?} {op:?} is non-associative; dispatching to canonical tree scan")
+    };
     SynthResult {
         combiner: AssociativeCombiner::Single(AtomicCombiner::DirectMonoid { op, carrier }),
         identity: canonical_monoid_identity(op, carrier),
         exact_assoc: assoc,
-        commutative: op != ScanMonoidOp::Concat,
-        idempotent: matches!(
-            op,
-            ScanMonoidOp::Min
-                | ScanMonoidOp::Max
-                | ScanMonoidOp::And
-                | ScanMonoidOp::Or
-                | ScanMonoidOp::BitAnd
-                | ScanMonoidOp::BitOr
-        ),
+        direct_homomorphism,
+        commutative: op != Op::Concat,
+        idempotent,
         order_inputs: ScanOrderInputs {
             rhs_bounds,
             negated_rhs,
             ..ScanOrderInputs::default()
         },
         refusal: (!assoc).then_some(ScanRefusalReason::FloatNonAssociative),
-        rationale: if assoc {
-            format!("synthesized exact associative direct monoid {op:?} over {carrier:?}")
-        } else {
-            format!(
-                "IEEE {carrier:?} {op:?} is non-associative; dispatching to deterministic canonical tree scan"
-            )
-        },
+        rationale,
     }
 }
 
@@ -414,14 +444,22 @@ fn fsm_result(states: u32) -> SynthResult {
         combiner: AssociativeCombiner::Single(AtomicCombiner::FiniteStateMap { states }),
         identity: ScanIdentity::FsmIdentity { states },
         exact_assoc: true,
+        direct_homomorphism: false,
         commutative: false,
         idempotent: false,
         order_inputs: ScanOrderInputs::default(),
         refusal: None,
-        rationale: format!(
-            "lifted finite-state accumulator (|S| = {states}) to associative ScanFSM transition-table composition"
-        ),
+        rationale: format!("lifted finite-state accumulator (|S| = {states}) to ScanFSM"),
     }
+}
+
+fn fb(
+    arena: &TypeArena,
+    ctx: ScanSynthCtx,
+    reason: ScanRefusalReason,
+    msg: impl Into<String>,
+) -> SynthResult {
+    fallback_result(arena, ctx, reason, msg.into(), false)
 }
 
 fn fallback_result(
@@ -436,6 +474,7 @@ fn fallback_result(
         combiner: AssociativeCombiner::Single(AtomicCombiner::SequentialFallback { carrier }),
         identity: ScanIdentity::NoIdentity,
         exact_assoc: false,
+        direct_homomorphism: false,
         commutative: false,
         idempotent: false,
         order_inputs: ScanOrderInputs {

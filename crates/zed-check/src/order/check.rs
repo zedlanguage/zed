@@ -69,6 +69,23 @@ pub(crate) fn expected_builtin_method_param_types(
     crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
 }
 
+fn expected_cb_fn_ty(
+    env: &mut TypeEnv,
+    ast: &zed_syntax::ast::AstArena,
+    args: &[CallArg],
+    shape: CollShape,
+    ret_ty: TypeId,
+) -> TypeId {
+    let two_arg = args.first().and_then(|a| a.value).is_some_and(
+        |e| matches!(ast.expr(e), Some(Expr::Lambda { params, .. }) if params.len() == 2),
+    );
+    if two_arg {
+        env.arena.func([shape.permission, shape.val], ret_ty)
+    } else {
+        env.arena.func([shape.val], ret_ty)
+    }
+}
+
 fn expected_order_method_param_types(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -77,43 +94,24 @@ fn expected_order_method_param_types(
     args: &[CallArg],
 ) -> Option<Vec<TypeId>> {
     let mname = inputs.interner.resolve(method)?;
-    match mname {
-        "sortBy" | "sortByDesc" | "chunkBy" => {
-            let pure = without_atoms(&mut env.arena, recv_ty?);
-            let shape = extract_order_coll_shape(&mut env.arena, pure)?;
-            let any = env.arena.any;
-            Some(vec![env.arena.func([shape.val], any)])
-        }
-        "filter" => {
-            let pure = without_atoms(&mut env.arena, recv_ty?);
-            let shape = extract_order_coll_shape(&mut env.arena, pure)?;
-            let bool_ty = env.arena.bool_ty;
-            let two_arg = args
+    let ret_ty = match mname {
+        "sortBy" | "sortByDesc" | "chunkBy" => env.arena.any,
+        "filter" => env.arena.bool_ty,
+        "sliceByKey"
+            if args
                 .first()
                 .and_then(|a| a.value)
-                .is_some_and(|e| matches!(inputs.ast.expr(e), Some(Expr::Lambda { params, .. }) if params.len() == 2));
-            let fn_ty = if two_arg {
-                env.arena.func([shape.permission, shape.val], bool_ty)
-            } else {
-                env.arena.func([shape.val], bool_ty)
-            };
-            Some(vec![fn_ty])
+                .is_some_and(|e| matches!(inputs.ast.expr(e), Some(Expr::Lambda { .. }))) =>
+        {
+            env.arena.any
         }
-        "sliceByKey" => {
-            let first_is_lambda = args
-                .first()
-                .and_then(|a| a.value)
-                .is_some_and(|e| matches!(inputs.ast.expr(e), Some(Expr::Lambda { .. })));
-            if !first_is_lambda {
-                return None;
-            }
-            let pure = without_atoms(&mut env.arena, recv_ty?);
-            let shape = extract_order_coll_shape(&mut env.arena, pure)?;
-            let any = env.arena.any;
-            Some(vec![env.arena.func([shape.val], any)])
-        }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let pure = without_atoms(&mut env.arena, recv_ty?);
+    let shape = extract_order_coll_shape(&mut env.arena, pure)?;
+    Some(vec![expected_cb_fn_ty(
+        env, inputs.ast, args, shape, ret_ty,
+    )])
 }
 
 /// Checks zero-arg order-related properties (`.orderedValues` and `.reverse`).
@@ -481,15 +479,12 @@ fn check_filter_method(
             output_order,
         },
     );
+    let pred_atom_ty = env.arena.union(pred_atoms);
+    let out_val = wrap_atoms(env, ctx.shape.val, pred_atom_ty);
     let out_ty = if ctx.shape.is_set {
-        env.arena.set(ctx.shape.val)
+        env.arena.set(out_val)
     } else {
-        env.arena.array(ctx.shape.val)
+        env.arena.array(out_val)
     };
-    let mut all = pred_atoms;
-    if fn_atoms != env.arena.never {
-        all.push(fn_atoms);
-    }
-    let atom_ty = env.arena.union(all);
-    wrap_atoms(env, out_ty, atom_ty)
+    wrap_atoms(env, out_ty, fn_atoms)
 }
