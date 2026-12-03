@@ -311,7 +311,7 @@ Current wave: Wave 10c (Ring R4: R4-01a & R4-02a 100% Done; R4-01b/frame-ring Do
 | R4-02a | term-verify | Done: Independent termination obligation checking in zed-verify and CompileDag Effects publication | fold-map-rec, descent-table | `crates/zed-verify/src/termination.rs`, `crates/zed-stage/src/rec_effects.rs` |
 | R4-01b | frame-ring | Done: Guarded k-frame ring buffers and uniform frames[-k] outOfBounds window indexing | none | `crates/zed-rt/src/frame_ring.rs`, `crates/zed-zir/src/frames.rs` |
 | R4-01b | patch-splice | Done: Persistent augmented-tree patch and splice bulk updates with failure-as-data preservation | none | `crates/zed-rt/src/patch.rs`, `crates/zed-zir/src/patch.rs` |
-| R4-01b | par-seq-upd | Wavefront skewing and parallel sequence update lowering for stencil and DP loops | frame-ring, patch-splice | `crates/zed-codegen/src/loop_gen.rs`, `crates/zed-rt/src/wavefront.rs` |
+| R4-01b | par-seq-upd | Done: Wavefront skewing and parallel sequence update lowering for stencil and DP loops | frame-ring, patch-splice | `crates/zed-codegen/src/loop_gen.rs`, `crates/zed-rt/src/wavefront.rs` |
 | R4-01b | gen-parity | Edit-distance, heat-stencil, and parent-chain convergence tests plus scaling suite | par-seq-upd | `crates/zed-driver/tests/r4_generations.rs` |
 | R4-02b | reuse-opt | Done: Whole-loop and recursive Perceus reuse token pairing, Value-Hole TRMC constructor-tail lowering, and Frame Callables (REFCOUNT_FRAME) | none | `crates/zed-opt/src/reuse.rs`, `crates/zed-zir/src/reuse_loop.rs` |
 | R4-02b | iter-drop | Done: Constant-stack iterative RC drop worklists, zero-alloc intrusive DropQueue via rc == 0 word, and exit-time OS reclaim fast path | none | `crates/zed-rt/src/iter_drop.rs` |

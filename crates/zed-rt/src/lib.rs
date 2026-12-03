@@ -108,6 +108,9 @@ mod seq_rev;
 mod seq_slice;
 mod seq_sort;
 pub mod stack;
+pub mod wavefront;
+mod wavefront_grid;
+mod wavefront_stencil;
 pub mod word;
 pub mod word_cmp;
 mod word_cmp_key;
@@ -174,6 +177,14 @@ pub use seq::{
     OrderTag, Seq, SeqChunk, SeqError, SeqIter, SeqRevIter, SortStrategy, decide_sort_strategy,
 };
 pub use stack::{DEFAULT_STACK_LIMIT, RtContext, StackGuard};
+pub use wavefront::{
+    CellOutcome, DpDep2D, PAR_CELL_THRESHOLD, SkewSchedule2D, Stencil2DConfig, StencilDep1D,
+    StencilHalo1D, StencilRing1D, UnswitchedRegions1D, UnswitchedRegions2D, WavefrontError,
+    edit_distance_memo_pull, edit_distance_wavefront, par_patch_pvec_owned, par_seq_update,
+    par_stencil_1d_step_unswitched, plan_wavefront_skew_2d, tile_middle_unswitch_boundaries,
+    tile_middle_unswitch_boundaries_2d, validate_stencil_deps_1d, wavefront_grid_step,
+    wavefront_stencil_2d_step,
+};
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
 
 /// Execution scheduler interface allowing serial execution in `R1` and

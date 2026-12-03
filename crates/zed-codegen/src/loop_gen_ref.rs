@@ -1,0 +1,187 @@
+//! Pure sequential reference evaluators for all four [`crate::loop_gen::LoopExecPlan`]
+//! strategies (`0` `unsafe`, `R4-01b/par-seq-upd`).
+
+use zed_rt::{CellOutcome, WavefrontError, edit_distance_memo_pull};
+
+use crate::loop_gen::LoopGenError;
+
+#[inline]
+pub(crate) fn check_stencil_threshold(
+    val: i64,
+    fail_threshold: Option<(i64, u32)>,
+) -> CellOutcome<i64> {
+    if let Some((lim, atom)) = fail_threshold
+        && val > lim
+    {
+        CellOutcome::FailAtom(atom)
+    } else {
+        CellOutcome::Ok(val)
+    }
+}
+
+#[inline]
+pub(crate) fn combine_stencil_2d_vertical(
+    horiz: i64,
+    g: &[i64],
+    rows: usize,
+    cols: usize,
+    r: usize,
+    c: usize,
+) -> i64 {
+    let up = g[r.saturating_sub(1) * cols + c];
+    let dn = g[(r + 1).min(rows - 1) * cols + c];
+    let ctr = g[r * cols + c];
+    horiz
+        .wrapping_add(ctr.wrapping_mul(2))
+        .wrapping_add(up)
+        .wrapping_add(dn)
+        / 8
+}
+
+/// Pure reference evaluator for `DirectRingBuffer` (`out[v] = prev1[v] + prev_k[v] + t + v + 1`)
+/// with chronological negative boundary sentinels `sentinels` (ending at `frames[-1]`).
+pub fn eval_direct_ring_ref(
+    sentinels: &[Vec<i64>],
+    lookback: u32,
+    n_steps: usize,
+) -> Result<Vec<i64>, LoopGenError> {
+    let k = lookback as usize;
+    if k == 0 || sentinels.len() < k || sentinels[0].is_empty() {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "DirectRing requires >= lookback non-empty sentinel frames",
+        });
+    }
+    let vars = sentinels[0].len();
+    if sentinels.iter().any(|r| r.len() != vars) {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "DirectRing sentinel rows must have uniform width",
+        });
+    }
+    let mut history: Vec<Vec<i64>> = sentinels.to_vec();
+    for step in 0..n_steps {
+        let len = history.len();
+        let p1 = &history[len - 1];
+        let pk = &history[len - k];
+        let mut next = vec![0i64; vars];
+        for v in 0..vars {
+            next[v] = p1[v]
+                .wrapping_add(pk[v])
+                .wrapping_add(step as i64)
+                .wrapping_add((v + 1) as i64);
+        }
+        history.push(next);
+    }
+    Ok(history[history.len() - 1].clone())
+}
+
+/// Pure sequential reference evaluator for Corpus `#26` 1D heat-diffusion stencil
+/// across `steps` generations with deterministic leftmost failure-atom reporting.
+pub fn eval_stencil_1d_ref(
+    init: &[i64],
+    weights: [i64; 3],
+    divisor: i64,
+    fail_threshold: Option<(i64, u32)>,
+    steps: usize,
+) -> Result<Vec<i64>, LoopGenError> {
+    if init.is_empty() || divisor <= 0 {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "1D stencil requires non-empty init and divisor >= 1",
+        });
+    }
+    let len = init.len();
+    let mut cur = init.to_vec();
+    let mut next = vec![0i64; len];
+    for wave in 0..steps {
+        for i in 0..len {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 1).min(len - 1);
+            let num = cur[lo]
+                .wrapping_mul(weights[0])
+                .wrapping_add(cur[i].wrapping_mul(weights[1]))
+                .wrapping_add(cur[hi].wrapping_mul(weights[2]));
+            let val = num / divisor;
+            match check_stencil_threshold(val, fail_threshold) {
+                CellOutcome::Ok(v) => next[i] = v,
+                CellOutcome::FailAtom(atom_id) => {
+                    return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                        wave,
+                        cell_idx: i,
+                        atom_id,
+                    }));
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    Ok(cur)
+}
+
+/// Pure reference evaluator for Corpus `#26` 2D heat-diffusion 5-point stencil.
+pub fn eval_stencil_2d_ref(
+    rows: usize,
+    cols: usize,
+    init: &[i64],
+    steps: usize,
+) -> Result<Vec<i64>, LoopGenError> {
+    let Some(total) = rows.checked_mul(cols) else {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "2D stencil dimensions overflow usize",
+        });
+    };
+    if rows == 0 || cols == 0 || init.len() != total {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "2D stencil dimensions do not match init buffer",
+        });
+    }
+    let mut cur = init.to_vec();
+    let mut next = vec![0i64; total];
+    for _ in 0..steps {
+        for r in 0..rows {
+            for c in 0..cols {
+                let up = r.saturating_sub(1);
+                let dn = (r + 1).min(rows - 1);
+                let lt = c.saturating_sub(1);
+                let rt = (c + 1).min(cols - 1);
+                let sum = cur[r * cols + c]
+                    .wrapping_mul(4)
+                    .wrapping_add(cur[up * cols + c])
+                    .wrapping_add(cur[dn * cols + c])
+                    .wrapping_add(cur[r * cols + lt])
+                    .wrapping_add(cur[r * cols + rt]);
+                next[r * cols + c] = sum / 8;
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    Ok(cur)
+}
+
+/// Reference iterative top-down memoized pull DP for Corpus `#3` Levenshtein edit distance.
+#[must_use]
+pub fn eval_edit_distance_ref(a: &[u8], b: &[u8]) -> i64 {
+    edit_distance_memo_pull(a, b)
+}
+
+/// Pure sequential reference evaluator for `ParallelPatchUpdate` with deterministic
+/// leftmost failure-atom reporting.
+pub fn eval_parallel_patch_ref(
+    input: &[i64],
+    scale: i64,
+    bias: i64,
+    fail_on_val: Option<(i64, u32)>,
+) -> Result<Vec<i64>, LoopGenError> {
+    let mut out = Vec::with_capacity(input.len());
+    for (idx, &v) in input.iter().enumerate() {
+        if let Some((bad, atom)) = fail_on_val
+            && v == bad
+        {
+            return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                wave: 0,
+                cell_idx: idx,
+                atom_id: atom,
+            }));
+        }
+        out.push(v.wrapping_mul(scale).wrapping_add(bias));
+    }
+    Ok(out)
+}

@@ -15,6 +15,13 @@ pub mod join_ops;
 #[cfg(test)]
 mod lib_tests;
 pub mod lld_link;
+pub mod loop_gen;
+mod loop_gen_emit;
+#[cfg(test)]
+mod loop_gen_emit_tests;
+mod loop_gen_exec;
+mod loop_gen_ir;
+mod loop_gen_ref;
 pub mod match_gen;
 mod match_plan;
 pub mod obj_emit;
@@ -98,6 +105,14 @@ pub use code_inspect::{
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
 pub use lld_link::{LinkConfig, LinkedBinary, link_executable, link_executable_with_cache};
+pub use loop_gen::{
+    CompiledLoopKernel, LOOP_GEN_HASH_TAG, LoopDependenceSpec, LoopExecPlan, LoopGenError,
+    LoopGenPlan, classify_loop_exec_plan, compile_loop_kernel_jit, compute_loop_gen_digest,
+    dump_loop_kernel_clif, emit_loop_kernel_object, eval_direct_ring_ref, eval_edit_distance_ref,
+    eval_parallel_patch_ref, eval_stencil_1d_ref, eval_stencil_2d_ref, exec_direct_ring_jit,
+    exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_1d_jit,
+    exec_stencil_1d_step_in_ring, exec_stencil_2d_jit,
+};
 pub use match_gen::{dump_module_clif, dump_module_clif_with_share_roots};
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
