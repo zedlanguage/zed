@@ -12,10 +12,16 @@ use crate::model::{
 use crate::overload::{CandidateView, OverloadInterner};
 use crate::scopes::{LexicalEnv, TrailEntry, TyEntry, UnitAliasEntry, ValEntry};
 
+const fn is_synthetic_prelude_stub(info: &DefInfo) -> bool {
+    matches!(info.kind, DefKind::Prelude { .. }) && info.scope.0 != 0
+}
+
 /// Returns `true` when cross-scope function overload merging applies (`design/04-03 §5.2`):
-/// Tiers (2)-(3) (`ScopeKind::Unit`) merge with outer Tiers (2)-(4) (`ScopeKind::Unit`,
-/// root built-in `ScopeId(0)`, or explicit manifest `ScopeKind::Prelude` unit exports),
-/// while synthetic embedded-prelude config stubs (`DefKind::Prelude` in non-root
+/// Tiers (2)-(3) (`ScopeKind::Unit`) and explicit manifest Tier-4 preludes
+/// (non-root `ScopeKind::Prelude` without synthetic `DefKind::Prelude` stubs)
+/// merge with outer Tiers (2)-(4) (`ScopeKind::Unit`, root built-in `ScopeId(0)`,
+/// or explicit manifest `ScopeKind::Prelude` unit exports), while synthetic
+/// embedded-prelude config stubs (`DefKind::Prelude` in non-root
 /// `ScopeKind::Prelude`) and Tier-1 block scopes shadow cleanly in `O(1)`.
 pub(crate) fn can_merge_cross_scope_overloads(
     scopes: &Arena<ScopeId, Scope>,
@@ -24,17 +30,29 @@ pub(crate) fn can_merge_cross_scope_overloads(
     outer: ValEntry,
     inner: ScopeId,
 ) -> bool {
-    if !scopes.get(inner).is_some_and(|s| s.kind == ScopeKind::Unit) {
+    let inner_allows = match scopes.get(inner) {
+        Some(s) if s.kind == ScopeKind::Unit => true,
+        Some(s) if s.kind == ScopeKind::Prelude && inner != ScopeId(0) => !s
+            .defs
+            .last()
+            .and_then(|&d| defs.get(d))
+            .is_some_and(is_synthetic_prelude_stub),
+        _ => false,
+    };
+    if !inner_allows {
         return false;
     }
     match scopes.get(outer.scope).map(|s| s.kind) {
         Some(ScopeKind::Unit) => true,
         Some(ScopeKind::Prelude) if outer.scope == ScopeId(0) => true,
-        Some(ScopeKind::Prelude) => overloads
-            .list_slice(outer.list_id, outer.len)
-            .first()
-            .and_then(|&d| defs.get(d))
-            .is_some_and(|info| !matches!(info.kind, DefKind::Prelude { .. })),
+        Some(ScopeKind::Prelude) => {
+            let slice = overloads.list_slice(outer.list_id, outer.len);
+            !slice.is_empty()
+                && slice.iter().all(|&d| {
+                    defs.get(d)
+                        .is_some_and(|info| !is_synthetic_prelude_stub(info))
+                })
+        }
         _ => false,
     }
 }

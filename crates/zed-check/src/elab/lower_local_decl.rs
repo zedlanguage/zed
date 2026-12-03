@@ -1,27 +1,23 @@
-//! Block-local `Stmt::Decl` lowering for both [`ZirLowerer`] and [`KernelLowerer`].
-//!
-//! Non-recursive local functions desugar directly to minimal-capture closures
-//! (`NodeKind::Lambda` / `Term::Lambda`), zero-capture self-recursive local
-//! functions lift to private ZIR functions (and Z-combinator bindings in the
-//! kernel oracle), local bindings lower identically to `Stmt::Bind`, and
-//! type-only declarations (`TypeAlias`, `Struct`, `Signature`, `Import`) emit
-//! no runtime nodes.
+//! Block-local `Stmt::Decl` lowering for [`ZirLowerer`] and [`KernelLowerer`]:
+//! zero-capture local functions lift to private ZIR functions, capturing local
+//! functions lower to closures, and local binds mirror `Stmt::Bind`.
+
+mod order;
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_kernel::{Term, TermId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param};
 use zed_types::TypeNode;
 use zed_zir::{FuncId, ParamSpec, RegionId, RegionKind, ValueId};
 
+use self::order::{pre_register_zir_block_local_fns, reorder_kernel_local_fns};
 use crate::cone_walk::walk_expr_preorder;
 use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
-use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures_typed};
 use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
-use crate::elab::lower_expr_call::eta_wrap_func;
 use crate::elab::lower_expr_step::{FuncMeta, LowerStep, SavedLambdaEnv, ZirLowerer, pop_val};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::elab::{ElabError, unwrap_annotated};
@@ -135,84 +131,47 @@ fn enter_zir_local_fn(
         .resolved
         .decl_def(decl_id)
         .ok_or(ElabError::UnresolvedBinding { name, span })?;
-    if !expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id) {
-        let fn_fact = ctx.def_fact(def_id);
-        ctx.local_fn_params.insert(def_id, params.clone());
-        work.push(LowerStep::BindLocalDef { def_id, name });
-        work.push(LowerStep::EnterLambda {
-            params,
-            body,
-            fn_fact,
-            span,
-        });
+    if ctx.def_values.contains_key(&def_id) {
         return Ok(());
     }
-    let cap_inputs = CaptureInputs {
-        ast: ctx.ast,
-        resolved: ctx.resolved,
-        binder_defs: &ctx.binder_defs,
-        outer_locals: &ctx.def_values,
-        outer_scope_syms: &ctx.scope_syms,
-        has_this: ctx.this_val.is_some(),
-    };
-    let captures = compute_lambda_captures_typed(
-        &cap_inputs,
-        Some(ctx.typed),
-        &params,
-        body,
-        &mut ctx.capture_scratch,
-    );
-    if !captures.free_defs.is_empty() || captures.captures_this {
+    if pre_register_zir_block_local_fns(ctx, decl_id, def_id, work)? {
+        return Ok(());
+    }
+    if ctx.func_meta.contains_key(&def_id) {
+        return enter_lifted_zir_local_fn(ctx, def_id, name, &params, body, span, work);
+    }
+    if expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id) {
         return Err(ElabError::UnsupportedExpr {
             kind: "capturing recursive local function",
             span,
         });
     }
-    lift_recursive_local_fn(ctx, def_id, name, params, body, span, work)
+    let fn_fact = ctx.def_fact(def_id);
+    ctx.local_fn_params.insert(def_id, params.clone());
+    work.push(LowerStep::BindLocalDef { def_id, name });
+    work.push(LowerStep::EnterLambda {
+        params,
+        body,
+        fn_fact,
+        span,
+    });
+    Ok(())
 }
 
-fn lift_recursive_local_fn(
+fn enter_lifted_zir_local_fn(
     ctx: &mut ZirLowerer<'_>,
     def_id: DefId,
     name: SymId,
-    params: Vec<Param>,
+    params: &[Param],
     body: ExprId,
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
-    let (fn_param_tys, ret_ty) = match ctx
-        .typed
-        .def_type(def_id)
-        .and_then(|t| ctx.typed.arena.get(t).cloned())
-    {
-        Some(TypeNode::Fn { params: ps, ret }) => (ps.to_vec(), ret),
-        _ => (Vec::new(), ctx.typed.arena.any),
-    };
-    let mut specs = Vec::with_capacity(params.len());
-    let mut param_facts = Vec::with_capacity(params.len());
-    for (i, p) in params.iter().enumerate() {
-        let pty = fn_param_tys.get(i).copied().unwrap_or(ctx.typed.arena.any);
-        let pf = lower_type_to_edge_fact(&ctx.typed.arena, pty);
-        specs.push(ParamSpec::named(p.name, pf.clone()));
-        param_facts.push(pf);
-    }
-    let ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
-    let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
-    let fid = ctx.add_function(name, body_rid, false, span);
-    let _ = ctx.func_ids.insert(def_id, fid);
-    ctx.func_meta.insert(
-        def_id,
-        FuncMeta {
-            func_id: fid,
-            body_rid,
-            param_vids: param_vids.clone(),
-            param_facts,
-            ret_fact,
-            ast_params: params.clone(),
-            is_method: false,
-            body_expr: body,
-        },
-    );
+    let (fid, body_rid, param_vids) = ctx
+        .func_meta
+        .get(&def_id)
+        .map(|m| (m.func_id, m.body_rid, m.param_vids.clone()))
+        .ok_or(ElabError::UnresolvedBinding { name, span })?;
     let saved = SavedLambdaEnv {
         region: ctx.cur_region,
         def_values: std::mem::take(&mut ctx.def_values),
@@ -244,8 +203,9 @@ fn lift_recursive_local_fn(
     Ok(())
 }
 
-/// Finalizes a lifted zero-capture self-recursive local function and binds its
-/// eta-wrapped handle in the enclosing block scope.
+/// Finalizes a lifted zero-capture local function, restores the enclosing
+/// lexical environment, and records its surface symbol for punned arguments
+/// without binding it as a runtime closure value.
 pub(crate) fn finish_zir_local_func(
     ctx: &mut ZirLowerer<'_>,
     st: LocalFuncStep,
@@ -260,8 +220,9 @@ pub(crate) fn finish_zir_local_func(
     ctx.sym_undo = st.saved.sym_undo;
     ctx.this_val = st.saved.this_val;
     ctx.non_tail_depth = st.saved.non_tail_depth;
-    let lam = eta_wrap_func(ctx, st.def_id, st.fid, st.span)?;
-    ctx.bind_local(st.def_id, Some(st.name), lam);
+    let prev_s = ctx.scope_syms.insert(st.name, st.def_id);
+    ctx.sym_undo.push((st.name, prev_s));
+    let _ = (st.fid, st.span);
     Ok(())
 }
 
@@ -386,7 +347,7 @@ fn enter_kernel_local_fn(
         },
         KStep::PopNonTail,
         KStep::EnterKLambda {
-            params,
+            params: params.clone(),
             body,
             self_rec_sym: self_rec.then_some((name, fn_sym)),
             span,
@@ -394,7 +355,7 @@ fn enter_kernel_local_fn(
         KStep::PushNonTail,
     ]);
     items.push(KBlockItem::BindDef { sym: fn_sym, span });
-    Ok(())
+    reorder_kernel_local_fns(ctx, def_id, &params, body, span, items, stmt_chunks)
 }
 
 /// Enters a lambda (or block-local function with optional self-recursion) in
@@ -445,4 +406,91 @@ pub(crate) fn wrap_kdef_let(
         },
         span,
     )
+}
+
+/// Pre-allocates a private ZIR function and [`FuncMeta`] entry for a provably
+/// zero-capture block-local function.
+pub(super) fn allocate_lifted_zir_fn(
+    ctx: &mut ZirLowerer<'_>,
+    def_id: DefId,
+    name: SymId,
+    params: &[Param],
+    body: ExprId,
+    span: Span,
+) {
+    let (fn_param_tys, ret_ty) = match ctx
+        .typed
+        .def_type(def_id)
+        .and_then(|t| ctx.typed.arena.get(t).cloned())
+    {
+        Some(TypeNode::Fn { params: ps, ret }) => (ps.to_vec(), ret),
+        _ => (Vec::new(), ctx.typed.arena.any),
+    };
+    let mut specs = Vec::with_capacity(params.len());
+    let mut param_facts = Vec::with_capacity(params.len());
+    for (i, p) in params.iter().enumerate() {
+        let pty = fn_param_tys.get(i).copied().unwrap_or(ctx.typed.arena.any);
+        let pf = lower_type_to_edge_fact(&ctx.typed.arena, pty);
+        specs.push(ParamSpec::named(p.name, pf.clone()));
+        param_facts.push(pf);
+    }
+    let ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
+    let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
+    let fid = ctx.add_function(name, body_rid, false, span);
+    let _ = ctx.func_ids.insert(def_id, fid);
+    ctx.func_meta.insert(
+        def_id,
+        FuncMeta {
+            func_id: fid,
+            body_rid,
+            param_vids,
+            param_facts,
+            ret_fact,
+            ast_params: params.to_vec(),
+            is_method: false,
+            body_expr: body,
+        },
+    );
+}
+
+/// Handles an un-selected overload or overload-alias `Expr::Name` inside
+/// `ZirLowerer`: records unannotated `g = f` alias bindings (whose binder type
+/// is an intersection) as zero-cost `Unit` and rejects annotated or escaping
+/// multi-arm overload values cleanly.
+pub(crate) fn lower_zir_overload_alias(
+    ctx: &mut ZirLowerer<'_>,
+    span: Span,
+    work: &[LowerStep],
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let n = work.len();
+    if n >= 2
+        && matches!(work[n - 1], LowerStep::PopNonTail)
+        && let LowerStep::FinishBindStmt {
+            targets,
+            span: bspan,
+        } = &work[n - 2]
+        && let [BindTarget::Name(bsym)] = targets.as_slice()
+        && let Some(&target_def) = ctx.binder_defs.get(&(*bsym, *bspan))
+        && matches!(
+            ctx.typed
+                .def_type(target_def)
+                .and_then(|t| ctx.typed.arena.get(t)),
+            Some(TypeNode::Inter(_) | TypeNode::Fn { .. })
+        )
+    {
+        ctx.overload_alias_defs.insert(target_def);
+        let u = ctx.emit_const(
+            ctx.cur_region,
+            zed_zir::ConstVal::Unit,
+            zed_zir::EdgeFact::typed(zed_zir::ZirType::Unit),
+            span,
+        );
+        vals.push(u);
+        return Ok(());
+    }
+    Err(ElabError::UnsupportedExpr {
+        kind: "multi-arm overload value",
+        span,
+    })
 }

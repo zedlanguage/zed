@@ -1,6 +1,10 @@
-//! First-parameter dispatch buckets (`ParamBucket`, `OverloadBuckets`) and
-//! infix precedence guard (`E_INFIX_PRECEDENCE`) with verified closed repairs
-//! for [`crate::ufcs`].
+//! First-parameter dispatch buckets (`ParamBucket`, `OverloadBuckets`),
+//! value-position overload selection, and infix precedence guard
+//! (`E_INFIX_PRECEDENCE`) with verified closed repairs for [`crate::ufcs`].
+
+mod value_sel;
+
+pub(crate) use self::value_sel::{enter_name_expr, try_finish_alias_call};
 
 use zed_diag::{DiagDoc, RepairOption, TextEdit};
 use zed_hash::FastHashMap;
@@ -19,8 +23,19 @@ use crate::repairs::{push_verified, slice_span, wrap_span_repair};
 /// Cache key identifying a bucketed candidate set on [`TypeEnv`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BucketCacheKey {
-    OverloadSet(u32),
+    Chain(u32, u32),
     UfcsName(SymId),
+    /// Per-unit index of top-level single-name `Decl::Bind` overload aliases.
+    TopAliasTable,
+}
+
+/// Per-unit top-level `Decl::Bind` overload-alias index cached once on
+/// [`TypeEnv::overload_buckets`] under [`BucketCacheKey::TopAliasTable`].
+pub(crate) struct TopOverloadAliases {
+    /// Maps single-name top-level `Decl::Bind` RHS `ExprId` -> `(DefId, has_type_annotation)`.
+    pub(crate) rhs_to_def: FastHashMap<ExprId, (DefId, bool)>,
+    /// Maps top-level multi-arm overload alias `DefId` -> target `OverloadSetId`.
+    pub(crate) aliases: FastHashMap<DefId, zed_resolve::OverloadSetId>,
 }
 
 /// First-parameter dispatch bucket for `O(1)` overload filtering and `O(N log N)`
@@ -95,9 +110,21 @@ pub(crate) struct OverloadBuckets {
     last_def: Option<DefId>,
     by_bucket: FastHashMap<ParamBucket, Vec<DefId>>,
     wide: Vec<DefId>,
+    pub(crate) top_aliases: Option<Box<TopOverloadAliases>>,
 }
 
 impl OverloadBuckets {
+    pub(crate) fn from_top_aliases(table: TopOverloadAliases) -> Self {
+        Self {
+            source_len: 0,
+            first_def: None,
+            last_def: None,
+            by_bucket: FastHashMap::default(),
+            wide: Vec::new(),
+            top_aliases: Some(Box::new(table)),
+        }
+    }
+
     pub(crate) fn build(env: &TypeEnv, candidates: &[DefId]) -> Self {
         let mut by_bucket: FastHashMap<ParamBucket, Vec<DefId>> = FastHashMap::default();
         let mut wide = Vec::new();
@@ -122,6 +149,7 @@ impl OverloadBuckets {
             last_def: candidates.last().copied(),
             by_bucket,
             wide,
+            top_aliases: None,
         }
     }
 
@@ -136,27 +164,20 @@ impl OverloadBuckets {
         arena: &TypeArena,
         arg0_ty: TypeId,
     ) -> Option<Vec<DefId>> {
-        let key = match arena.get(arg0_ty)? {
-            TypeNode::Int(dom) if !is_empty_int_dom(dom) => classify_param_bucket(arena, arg0_ty),
-            TypeNode::Float(_)
-            | TypeNode::Atom(_)
-            | TypeNode::AtomPayload { .. }
-            | TypeNode::BoolLit(_)
-            | TypeNode::Bool
-            | TypeNode::Rat
-            | TypeNode::Utf8String
-            | TypeNode::Bytes
-            | TypeNode::Unit
-            | TypeNode::Record(_)
-            | TypeNode::Tuple(_)
-            | TypeNode::Array { .. }
-            | TypeNode::Set(_)
-            | TypeNode::Morphism { .. }
-            | TypeNode::Range { .. }
-            | TypeNode::Fn { .. } => classify_param_bucket(arena, arg0_ty),
-            _ => return None,
-        };
         let mut out = Vec::new();
+        self.collect_for_arg0_into(arena, arg0_ty, &mut out)
+            .then_some(out)
+    }
+
+    pub(crate) fn collect_for_arg0_into(
+        &self,
+        arena: &TypeArena,
+        arg0_ty: TypeId,
+        out: &mut Vec<DefId>,
+    ) -> bool {
+        let Some(key) = bucket_key_for_arg0(arena, arg0_ty) else {
+            return false;
+        };
         if let Some(exact) = self.by_bucket.get(&key) {
             out.extend_from_slice(exact);
         }
@@ -166,8 +187,60 @@ impl OverloadBuckets {
             out.extend_from_slice(parent);
         }
         out.extend_from_slice(&self.wide);
-        Some(out)
+        true
     }
+}
+
+fn bucket_key_for_arg0(arena: &TypeArena, arg0_ty: TypeId) -> Option<ParamBucket> {
+    match arena.get(arg0_ty)? {
+        TypeNode::Int(dom) if !is_empty_int_dom(dom) => Some(classify_param_bucket(arena, arg0_ty)),
+        TypeNode::Float(_)
+        | TypeNode::Atom(_)
+        | TypeNode::AtomPayload { .. }
+        | TypeNode::BoolLit(_)
+        | TypeNode::Bool
+        | TypeNode::Rat
+        | TypeNode::Utf8String
+        | TypeNode::Bytes
+        | TypeNode::Unit
+        | TypeNode::Record(_)
+        | TypeNode::Tuple(_)
+        | TypeNode::Array { .. }
+        | TypeNode::Set(_)
+        | TypeNode::Morphism { .. }
+        | TypeNode::Range { .. }
+        | TypeNode::Fn { .. } => Some(classify_param_bucket(arena, arg0_ty)),
+        _ => None,
+    }
+}
+
+/// Narrows one immutable candidate chain `(chain_id, slice)` against `arg0_ty`
+/// in `O(1)` amortized time, reusing a cached per-chain [`OverloadBuckets`]
+/// index for large chains and appending tiny (`<= 4`) per-block chains directly.
+pub(crate) fn narrow_chain_for_arg0(
+    env: &mut TypeEnv,
+    chain_id: u32,
+    slice: &[DefId],
+    arg0_ty: TypeId,
+    out: &mut Vec<DefId>,
+) -> bool {
+    if slice.len() <= 4 {
+        out.extend_from_slice(slice);
+        return true;
+    }
+    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+    let key = BucketCacheKey::Chain(chain_id, len);
+    let needs_build = env
+        .overload_buckets
+        .get(&key)
+        .is_none_or(|b| !b.matches_candidates(slice));
+    if needs_build {
+        let built = OverloadBuckets::build(env, slice);
+        env.overload_buckets.insert(key, built);
+    }
+    env.overload_buckets
+        .get(&key)
+        .is_some_and(|b| b.collect_for_arg0_into(&env.arena, arg0_ty, out))
 }
 
 /// Validates Zed's infix precedence guard on `lhs ~op~ rhs`: unparenthesized

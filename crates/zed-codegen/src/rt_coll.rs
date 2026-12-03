@@ -75,6 +75,8 @@ pub(crate) unsafe fn merge_failure_words(
             if let Ok((id, pay)) = ctx.heap.atom_payload_parts(a)
                 && id == at.errs
                 && let Ok(members) = ctx.heap.pset_to_vec(pay)
+                && !members.is_empty()
+                && members.iter().all(|&w| user_atom_id_of(ctx, w).is_some())
             {
                 work.extend(members);
                 continue;

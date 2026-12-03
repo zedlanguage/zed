@@ -18,30 +18,31 @@ use crate::infer::CheckInputs;
 use crate::ufcs::{MatchedCandidate, build_disambiguation_repairs};
 use crate::ufcs_buckets::{ParamBucket, classify_param_bucket};
 
-/// Checks declaration-site overload coherence across all user-defined callable
-/// groups using `O(N log N)` singleton/carrier bucketing and `Int` interval
-/// sweep-lines.
-/// Validates pairwise overload coherence for every overload set in `env`.
+/// Checks declaration-site overload coherence per lexical scope using
+/// `O(N log N)` singleton/carrier bucketing and `Int` interval sweep-lines.
 pub fn check_unit_overload_coherence(env: &mut TypeEnv, inputs: &CheckInputs<'_>) {
-    let mut groups: FastHashMap<SymId, Vec<FnSig>> = FastHashMap::default();
-    for sig in env.fn_sigs.values() {
-        if sig.is_prelude {
-            continue;
-        }
-        groups.entry(sig.name).or_default().push(sig.clone());
+    let mut groups: FastHashMap<(Option<u32>, SymId), Vec<FnSig>> = FastHashMap::default();
+    for sig in env.fn_sigs.values().filter(|s| !s.is_prelude) {
+        let scope = inputs
+            .resolved
+            .def(sig.def_id)
+            .filter(|i| !i.is_top)
+            .map(|i| i.scope.0);
+        groups
+            .entry((scope, sig.name))
+            .or_default()
+            .push(sig.clone());
     }
 
-    let mut keys: Vec<SymId> = groups.keys().copied().collect();
+    let mut keys: Vec<(Option<u32>, SymId)> = groups.keys().copied().collect();
     keys.sort_unstable();
     for key in keys {
-        let Some(mut sigs) = groups.remove(&key) else {
-            continue;
-        };
-        if sigs.len() < 2 {
-            continue;
+        if let Some(mut sigs) = groups.remove(&key)
+            && sigs.len() >= 2
+        {
+            sigs.sort_by_key(|s| (s.span.start, s.span.end, s.def_id));
+            check_overload_group(env, inputs, &sigs);
         }
-        sigs.sort_by_key(|s| (s.span.start, s.span.end, s.def_id));
-        check_overload_group(env, inputs, &sigs);
     }
 }
 

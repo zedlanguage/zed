@@ -2,14 +2,13 @@
 //! zero native Rust recursion — stack-safe on arbitrarily deep blocks and
 //! expression trees).
 
-use zed_diag::DiagDoc;
-use zed_intern::{Interner, SymId};
-use zed_resolve::{Resolution, ResolvedUnit};
+use zed_hash::FastHashMap;
+use zed_intern::Interner;
+use zed_resolve::{DefId, OverloadSetId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Expr, ExprId};
 use zed_types::{TypeId, is_disjoint, is_subtype};
 
-use crate::diag::E_UNBOUND;
 use crate::env::TypeEnv;
 use crate::infer_call::{enter_infix_call, step_lambda_and_calls};
 use crate::infer_ctrl::step_block_and_if;
@@ -21,7 +20,7 @@ use crate::interp::enter_string_interp;
 use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
 use crate::record_expr::{step_record_expr, try_enter_record_or_with};
-use crate::ufcs_coherence::compute_overload_set_type;
+use crate::ufcs_buckets::{enter_name_expr, try_finish_alias_call};
 
 /// Bidirectional checking mode (`Synth` infers bottom-up; `Check(expected)`
 /// pushes an expected type downward into lambdas, blocks, `if`, and `else`).
@@ -67,9 +66,18 @@ pub fn check_expr_iter(
     let mut work: Vec<Step> = vec![Step::EnterExpr { id: root, mode }];
     let mut vals: Vec<TypeId> = Vec::new();
     let mut callables: Vec<CallableFrame> = vec![CallableFrame::new(fn_ctx)];
+    let mut aliases: FastHashMap<DefId, OverloadSetId> = FastHashMap::default();
     let gen_frame_base = env.gen_plans.frames.len();
     while let Some(step) = work.pop() {
-        step_engine(env, inputs, &mut callables, step, &mut work, &mut vals);
+        step_engine(
+            env,
+            inputs,
+            &mut callables,
+            &mut aliases,
+            step,
+            &mut work,
+            &mut vals,
+        );
         if env.gen_plans.frames.len() > gen_frame_base {
             crate::gen_check::drain_ready_gen_frames(env, inputs, &callables, &mut work, &mut vals);
         }
@@ -89,6 +97,7 @@ fn step_engine(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     callables: &mut Vec<CallableFrame>,
+    aliases: &mut FastHashMap<DefId, OverloadSetId>,
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -98,7 +107,7 @@ fn step_engine(
     match step {
         Step::EnterExpr { id, mode } => {
             let fn_ctx = callables.last().map_or_else(FnContext::default, |f| f.ctx);
-            enter_expr(env, inputs, fn_ctx, id, mode, work, vals);
+            enter_expr(env, inputs, fn_ctx, aliases, id, mode, work, vals);
         }
         Step::FinishUnary { .. }
         | Step::FinishBinary { .. }
@@ -108,9 +117,7 @@ fn step_engine(
         | Step::FinishArray { .. }
         | Step::FinishDisplay { .. }
         | Step::FinishIndex { .. } => step_finish_op(env, inputs, step, vals),
-        Step::PopDiscard => {
-            let _ = vals.pop();
-        }
+        Step::PopDiscard => drop(vals.pop()),
         Step::EnterBlock { .. }
         | Step::ExecStmt(_)
         | Step::FinishBindStmt { .. }
@@ -131,6 +138,7 @@ fn step_engine(
         | Step::FinishField { .. }
         | Step::EnterWith { .. }
         | Step::FinishWith { .. } => step_record_expr(env, inputs, step, work, vals),
+        Step::FinishCall { .. } if try_finish_alias_call(env, inputs, aliases, &step, vals) => {}
         Step::EnterLambda { .. }
         | Step::FinishLambda { .. }
         | Step::EnterCall { .. }
@@ -139,7 +147,7 @@ fn step_engine(
         | Step::AfterMethodRecv { .. }
         | Step::FinishCall { .. }
         | Step::EvalPunArg { .. } => {
-            step_lambda_and_calls(env, inputs, callables, step, work, vals)
+            step_lambda_and_calls(env, inputs, callables, step, work, vals);
         }
         other => step_else_and_match(env, inputs, other, work, vals),
     }
@@ -241,10 +249,15 @@ fn finish_is(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "expression entry threads env, inputs, fn context, overload aliases, id, mode, worklist, and stack"
+)]
 fn enter_expr(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     fn_ctx: FnContext,
+    aliases: &mut FastHashMap<DefId, OverloadSetId>,
     id: ExprId,
     mode: CheckMode,
     work: &mut Vec<Step>,
@@ -284,7 +297,9 @@ fn enter_expr(
             record(env, id, ty, vals);
         }
         Expr::This => record(env, id, fn_ctx.this_ty.unwrap_or(env.arena.any), vals),
-        Expr::Name(sym) => enter_name_expr(env, inputs, id, *sym, span, vals),
+        Expr::Name(sym) => {
+            enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals)
+        }
         Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
         e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),
         _ if !enter_op_or_coll(inputs, id, expr, span, work) => {
@@ -442,50 +457,6 @@ fn enter_ctrl_or_call(
         }),
         _ => {}
     }
-}
-
-fn enter_name_expr(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    id: ExprId,
-    sym: SymId,
-    span: Span,
-    vals: &mut Vec<TypeId>,
-) {
-    let ty = match inputs.resolved.expr_resolution(id) {
-        Some(Resolution::Single(def_id)) => env.effective_type(*def_id).unwrap_or(env.arena.any),
-        Some(Resolution::Overload(set_id)) => {
-            if let Some(&cached) = env.overload_set_tys.get(&set_id.0) {
-                cached
-            } else if let Some(s) = inputs.resolved.overload_set(*set_id) {
-                let inter = s
-                    .candidates
-                    .with_slice(|cands| compute_overload_set_type(env, cands));
-                let unsettled = s.candidates.iter().any(|d| {
-                    env.fn_sigs
-                        .get(d)
-                        .is_some_and(|sig| sig.ret_span.is_none() && sig.ret_ty == env.arena.any)
-                });
-                if !unsettled {
-                    env.overload_set_tys.insert(set_id.0, inter);
-                }
-                inter
-            } else {
-                env.arena.any
-            }
-        }
-        Some(Resolution::Error) | None => {
-            let name = inputs.interner.resolve(sym).unwrap_or("?");
-            env.push_diag(DiagDoc::error(
-                E_UNBOUND,
-                span,
-                format!("unbound identifier `{name}`"),
-            ));
-            env.arena.never
-        }
-        Some(_) => env.arena.any,
-    };
-    record(env, id, ty, vals);
 }
 
 pub(crate) fn record(env: &mut TypeEnv, id: ExprId, ty: TypeId, vals: &mut Vec<TypeId>) {

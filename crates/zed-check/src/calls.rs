@@ -4,10 +4,11 @@
 
 use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
+use zed_resolve::lookup::ChainSlice;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Expr, ExprId};
-use zed_types::{TypeId, TypeNode, is_subtype};
+use zed_types::{TypeId, TypeNode, has_atoms, is_subtype, without_atoms};
 
 use crate::calls_builtin::{
     try_check_builtin_callee, try_check_builtin_method, try_prelude_len_shortcut,
@@ -21,8 +22,8 @@ use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::CheckInputs;
 use crate::record_ctor::check_struct_ctor_call;
-use crate::ufcs::resolve_overload_set;
-use crate::ufcs_buckets::BucketCacheKey;
+use crate::ufcs::{collect_matching_candidates, resolve_overload_set};
+use crate::ufcs_buckets::{BucketCacheKey, narrow_chain_for_arg0};
 
 /// Summarized argument passed into call resolution (after evaluating non-lambda args).
 #[derive(Clone, Copy, Debug)]
@@ -154,16 +155,11 @@ fn try_resolve_direct_call(
             ));
         }
         Some(Resolution::Overload(set_id)) => {
-            if let Some(set) = inputs.resolved.overload_set(*set_id)
-                && !set.candidates.is_empty()
+            if let Some((first, second)) = inputs.resolved.overload_chains(*set_id)
+                && (!first.1.is_empty() || second.is_some_and(|(_, s)| !s.is_empty()))
             {
-                return Some(resolve_candidate_view(
-                    env,
-                    inputs,
-                    site,
-                    Some(BucketCacheKey::OverloadSet(set_id.0)),
-                    set.candidates.view(),
-                    args,
+                return Some(resolve_overload_chains(
+                    env, inputs, site, *set_id, first, second, args,
                 ));
             }
         }
@@ -172,20 +168,16 @@ fn try_resolve_direct_call(
         }) => {
             let candidates = inputs.resolved.overload_candidates(*set_id);
             if candidates.iter().any(|d| env.fn_sigs.contains_key(d)) {
-                if candidates.len() == 1
-                    && let Some(&first) = candidates.first()
+                if let Some(first) = candidates.single()
                     && let Some(ty) = try_prelude_len_shortcut(env, inputs, site, first, args)
                 {
                     return Some(ty);
                 }
-                return Some(resolve_candidate_view(
-                    env,
-                    inputs,
-                    site,
-                    Some(BucketCacheKey::OverloadSet(set_id.0)),
-                    candidates,
-                    args,
-                ));
+                if let Some((first, second)) = inputs.resolved.overload_chains(*set_id) {
+                    return Some(resolve_overload_chains(
+                        env, inputs, site, *set_id, first, second, args,
+                    ));
+                }
             }
         }
         _ => {}
@@ -207,25 +199,113 @@ fn try_resolve_direct_call(
     None
 }
 
-fn resolve_candidate_view(
+/// Resolves a direct call against an explicit `OverloadSetId` (used for
+/// overload-alias calls `g = f; g(args...)` so labels, defaults, specificity,
+/// atom bubbling, `selected_call`, and diagnostics match direct `f(args...)`).
+pub(crate) fn resolve_overload_set_by_id(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     site: CallSite,
-    cache_key: Option<BucketCacheKey>,
-    view: zed_resolve::lookup::CandidateView<'_>,
+    set_id: zed_resolve::OverloadSetId,
     args: &[ResolvedCallArg],
 ) -> TypeId {
-    view.with_slice(|slice| {
-        resolve_overload_set(
+    if let Some((first, second)) = inputs.resolved.overload_chains(set_id) {
+        return resolve_overload_chains(env, inputs, site, set_id, first, second, args);
+    }
+    env.arena.never
+}
+
+fn resolve_overload_chains(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    set_id: zed_resolve::OverloadSetId,
+    first: ChainSlice<'_>,
+    second: Option<ChainSlice<'_>>,
+    args: &[ResolvedCallArg],
+) -> TypeId {
+    let Some(second) = second else {
+        let len = u32::try_from(first.1.len()).unwrap_or(u32::MAX);
+        return resolve_overload_set(
             env,
             inputs.interner,
             inputs.source,
             site,
-            cache_key,
-            slice,
+            Some(BucketCacheKey::Chain(first.0, len)),
+            first.1,
             args,
-        )
+        );
+    };
+    if let Some(narrowed) = narrow_two_chains(env, inputs.interner, first, second, args) {
+        return resolve_overload_set(
+            env,
+            inputs.interner,
+            inputs.source,
+            site,
+            None,
+            &narrowed,
+            args,
+        );
+    }
+    let view = inputs.resolved.overload_candidates(set_id);
+    view.with_slice(|slice| {
+        resolve_overload_set(env, inputs.interner, inputs.source, site, None, slice, args)
     })
+}
+
+fn narrow_two_chains(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    first: ChainSlice<'_>,
+    second: ChainSlice<'_>,
+    args: &[ResolvedCallArg],
+) -> Option<Vec<DefId>> {
+    let first_arg = args.first()?;
+    if first_arg.label.is_some() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let ok = narrow_chain_for_arg0(env, first.0, first.1, first_arg.ty, &mut out)
+        && narrow_chain_for_arg0(env, second.0, second.1, first_arg.ty, &mut out);
+    if !ok {
+        return None;
+    }
+    out.sort_unstable();
+    out.dedup();
+    if !collect_matching_candidates(env, interner, &out, args)
+        .0
+        .is_empty()
+    {
+        return Some(out);
+    }
+    if !args.iter().any(|a| has_atoms(&env.arena, a.ty)) {
+        return None;
+    }
+    let pure0 = without_atoms(&mut env.arena, first_arg.ty);
+    if pure0 == env.arena.never {
+        return None;
+    }
+    if pure0 != first_arg.ty {
+        if !(narrow_chain_for_arg0(env, first.0, first.1, pure0, &mut out)
+            && narrow_chain_for_arg0(env, second.0, second.1, pure0, &mut out))
+        {
+            return None;
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+    let pure_args: Vec<ResolvedCallArg> = args
+        .iter()
+        .map(|a| ResolvedCallArg {
+            label: a.label,
+            ty: without_atoms(&mut env.arena, a.ty),
+            span: a.span,
+        })
+        .collect();
+    (!collect_matching_candidates(env, interner, &out, &pure_args)
+        .0
+        .is_empty())
+    .then_some(out)
 }
 
 /// Returns the target `struct` [`DefId`] if `callee_expr` refers to a known
@@ -388,9 +468,8 @@ pub fn expected_call_param_types(
             candidates: set_id, ..
         }) => {
             let candidates = resolved.overload_candidates(*set_id);
-            if candidates.len() == 1
-                && let Some(first) = candidates.first()
-                && let Some(sig) = env.fn_sigs.get(first)
+            if let Some(first) = candidates.single()
+                && let Some(sig) = env.fn_sigs.get(&first)
                 && sig.params.len() == arg_count + 1
             {
                 return Some(sig.params.iter().skip(1).map(|p| p.ty).collect());

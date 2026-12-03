@@ -276,13 +276,16 @@ pub(crate) fn resolve_mangled_or_shim(
     shims: &mut OverloadShimRegistry,
     used_names: &mut BTreeSet<String>,
 ) -> Option<String> {
+    if ctx.mangled.is_empty() {
+        return None;
+    }
     if let Some(direct) = resolve_mangled_target(res, ctx.resolved, ctx.mangled) {
         return Some(direct);
     }
     let (orig_sym, cands) = match res {
         Resolution::Overload(set_id) => {
             let set = ctx.resolved.overloads.get(*set_id)?;
-            (set.name, set.candidates.view())
+            (set.name, set.candidates)
         }
         Resolution::Ufcs {
             method_name,
@@ -290,11 +293,23 @@ pub(crate) fn resolve_mangled_or_shim(
         } => (*method_name, ctx.resolved.overload_candidates(*candidates)),
         _ => return None,
     };
-    if cands.len() < 2 || !cands.iter().any(|d| ctx.mangled.contains_key(d)) {
+    // Filter out unmangled block-local functions (`!info.is_top`) before
+    // interning so sibling blocks share one shim key without `O(k^2)` churn.
+    let top_cands: Vec<DefId> = cands
+        .iter()
+        .copied()
+        .filter(|d| ctx.resolved.defs.get(*d).is_none_or(|info| info.is_top))
+        .collect();
+    if top_cands.is_empty() || !top_cands.iter().any(|d| ctx.mangled.contains_key(d)) {
         return None;
     }
+    if let Some(first) = ctx.mangled.get(&top_cands[0])
+        && top_cands.iter().all(|d| ctx.mangled.get(d) == Some(first))
+    {
+        return Some(first.clone());
+    }
     let orig = ctx.interner.resolve_or_empty(orig_sym);
-    Some(cands.with_slice(|slice| shims.intern(orig, slice, used_names)))
+    Some(shims.intern(orig, &top_cands, used_names))
 }
 
 /// One candidate `recv.field` site in a linked unit whose field name matches a
@@ -405,11 +420,7 @@ fn zir_type_has_field(root: &ZirType, field: SymId) -> bool {
     while let Some(ty) = stack.pop() {
         match ty {
             ZirType::Atom(_) => {}
-            ZirType::Union(members) => {
-                for m in members {
-                    stack.push(m);
-                }
-            }
+            ZirType::Union(members) => stack.extend(members.iter()),
             ZirType::Record(fields) => {
                 saw_non_atom = true;
                 if !fields.iter().any(|(sym, _)| *sym == field) {

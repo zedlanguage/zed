@@ -228,7 +228,7 @@ fn step_scan_expr(
         {
             callees.extend(set.candidates.iter().copied());
             let allow_method = matches!(expr, Expr::MethodCall { .. });
-            shadowed_by_user = are_all_user_defs(set.candidates.view(), ws, allow_method);
+            shadowed_by_user = are_all_user_defs(set.candidates, ws, allow_method);
         } else if let Some(res) = ures.expr_resolution(id) {
             record_resolution_callees(res, ws, callees);
             let allow_method = matches!(expr, Expr::MethodCall { .. });

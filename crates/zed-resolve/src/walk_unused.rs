@@ -101,6 +101,41 @@ impl WalkCtx<'_> {
         }
     }
 
+    /// Enters a block scope and pre-binds all same-block `Decl::Function`
+    /// declarations (keeping `Stmt::Bind`, `Decl::Bind`, `Struct`, and
+    /// `TypeAlias` strictly sequential) so sibling local overloads see each
+    /// other across forward calls.
+    pub(crate) fn enter_block_with_local_fns(
+        &mut self,
+        stmts: &[zed_syntax::ast::StmtId],
+        span: Span,
+    ) {
+        self.enter_tracked_scope(ScopeKind::Block, span);
+        for &stmt_id in stmts {
+            let Some(zed_syntax::ast::Stmt::Decl(raw_decl)) = self.arena.stmt(stmt_id) else {
+                continue;
+            };
+            let mut decl_id = *raw_decl;
+            while let Some(zed_syntax::ast::Decl::Annotated { decl, .. }) = self.arena.decl(decl_id)
+            {
+                decl_id = *decl;
+            }
+            if let Some(zed_syntax::ast::Decl::Function { local, name, .. }) =
+                self.arena.decl(decl_id)
+            {
+                let dspan = self.arena.decl_span(decl_id).unwrap_or(span);
+                let _ = self.bind_nested_value(
+                    *name,
+                    crate::model::DefKind::Func,
+                    *local,
+                    dspan,
+                    true,
+                    decl_id,
+                );
+            }
+        }
+    }
+
     /// Enters a lexical scope and snapshots the `must_read_defs` stack mark.
     pub(crate) fn enter_tracked_scope(&mut self, kind: ScopeKind, span: Span) {
         let _ = self.env.enter_scope(kind, self.unit, span);
@@ -142,37 +177,43 @@ impl WalkCtx<'_> {
 
     fn mark_chain_read(&mut self, list_id: u32, chain_len: u32) {
         let len = chain_len as usize;
-        if let Some(pending) = self.pending_active.get_mut(&list_id) {
-            pending.retain(|&(idx, def_id)| {
-                if (idx as usize) >= len
-                    || is_active_decl(&self.active_decl_counts, self.base_def_idx, def_id)
-                {
-                    return true;
-                }
-                mark_read_bit(
-                    &mut self.read_defs,
-                    self.base_def_idx,
-                    &self.active_decl_counts,
-                    def_id,
-                );
-                false
-            });
-            if pending.is_empty() {
-                let _ = self.pending_active.remove(&list_id);
-            }
-        }
         let prev = self.marked_prefix.get(&list_id).copied().unwrap_or(0) as usize;
         if prev >= len {
             return;
         }
+        if let Some(pending) = self.pending_active.get_mut(&list_id) {
+            if pending.last().is_some_and(|&(idx, d)| {
+                (idx as usize) < len
+                    && is_active_decl(&self.active_decl_counts, self.base_def_idx, d)
+            }) {
+                return;
+            }
+            pending.clear();
+        }
         let cands = self.env.overloads.list_slice(list_id, chain_len);
-        for (offset, &def_id) in cands[prev..].iter().enumerate() {
+        // Advance `marked_prefix` up to (excluding) the first active `local`
+        // candidate in `cands[prev..len]`: active non-local overloads are not
+        // `MustRead` and may legitimately mark later `local` sibling helpers
+        // read, while active `local` overloads halt prefix marking so uncalled
+        // self-recursive local overload chains preserve Invariant 18 in `O(1)`
+        // amortized time.
+        let mut marked = prev;
+        for &def_id in &cands[prev..len] {
             if is_active_decl(&self.active_decl_counts, self.base_def_idx, def_id) {
-                let idx = u32::try_from(prev + offset).unwrap_or(u32::MAX);
-                self.pending_active
-                    .entry(list_id)
-                    .or_default()
-                    .push((idx, def_id));
+                let is_local = self
+                    .env
+                    .defs
+                    .get(def_id)
+                    .is_some_and(|info| info.visibility == crate::model::Visibility::Local);
+                if is_local {
+                    let idx = u32::try_from(marked).unwrap_or(u32::MAX);
+                    self.pending_active
+                        .entry(list_id)
+                        .or_default()
+                        .push((idx, def_id));
+                    break;
+                }
+                marked += 1;
                 continue;
             }
             mark_read_bit(
@@ -181,8 +222,13 @@ impl WalkCtx<'_> {
                 &self.active_decl_counts,
                 def_id,
             );
+            marked += 1;
         }
-        let _ = self.marked_prefix.insert(list_id, chain_len);
+        if marked > prev {
+            let _ = self
+                .marked_prefix
+                .insert(list_id, u32::try_from(marked).unwrap_or(u32::MAX));
+        }
     }
 
     /// Marks every definition referenced by `res` as read.

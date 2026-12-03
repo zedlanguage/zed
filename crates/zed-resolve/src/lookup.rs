@@ -8,13 +8,14 @@ use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId, ExprId, PatId, TypeId};
 
-pub use crate::overload::{CandidateIter, CandidateView};
+pub use crate::overload::{
+    CandidateIter, CandidateView, ChainSlice, OverloadArena, OverloadSetView,
+};
 
 use crate::imports::{bind_unit_imports, collect_top_decls, extract_imports_from_ast};
 use crate::imports_walk::{build_workspace_topo_graph, register_workspace_inputs};
 use crate::model::{
-    DefId, DefInfo, OverloadSet, OverloadSetId, Resolution, ResolveError, Scope, ScopeId,
-    ScopeKind, UnitId,
+    DefId, DefInfo, OverloadSetId, Resolution, ResolveError, Scope, ScopeId, ScopeKind, UnitId,
 };
 use crate::prelude::PreludeConfig;
 use crate::prelude_load::{
@@ -48,7 +49,7 @@ pub struct ResolvedUnit {
     /// Arena of all lexical scopes.
     pub scopes: Arena<ScopeId, Scope>,
     /// Arena of canonical deduplicated overload sets.
-    pub overloads: Arena<OverloadSetId, OverloadSet>,
+    pub overloads: OverloadArena,
     /// Public export surface and private-name guard of this unit.
     pub exports: UnitExports,
     tables: ResolutionTables,
@@ -137,18 +138,25 @@ impl ResolvedUnit {
         self.scopes.get(id)
     }
 
-    /// Borrows an [`OverloadSet`] by handle.
+    /// Borrows a zero-copy [`OverloadSetView`] by handle.
     #[must_use]
-    pub fn overload_set(&self, id: OverloadSetId) -> Option<&OverloadSet> {
+    pub fn overload_set(&self, id: OverloadSetId) -> Option<OverloadSetView<'_>> {
         self.overloads.get(id)
     }
 
     /// Borrows a zero-copy candidate view of an [`OverloadSetId`] (empty if missing).
     #[must_use]
     pub fn overload_candidates(&self, id: OverloadSetId) -> CandidateView<'_> {
-        self.overloads
-            .get(id)
-            .map_or(CandidateView::EMPTY, |s| s.candidates.view())
+        self.overloads.candidates_of(id)
+    }
+
+    /// Borrows the underlying `(chain_id, prefix_slice)` descriptors of `id` in `O(1)`.
+    #[must_use]
+    pub fn overload_chains(
+        &self,
+        id: OverloadSetId,
+    ) -> Option<(ChainSlice<'_>, Option<ChainSlice<'_>>)> {
+        self.overloads.entry_chains(id)
     }
 
     /// Iterates over all expression resolutions in deterministic ascending [`ExprId`] order.
@@ -290,7 +298,7 @@ pub struct ResolvedWorkspace {
     /// Workspace-wide lexical scope arena.
     pub scopes: Arena<ScopeId, Scope>,
     /// Workspace-wide canonical overload-set arena.
-    pub overloads: Arena<OverloadSetId, OverloadSet>,
+    pub overloads: OverloadArena,
     /// Per-unit resolution tables indexed by [`UnitId`].
     pub units: DenseMap<UnitId, UnitResolution>,
     /// All graph, capability, and per-unit errors in deterministic canonical order.
@@ -307,9 +315,7 @@ impl ResolvedWorkspace {
     /// Borrows a zero-copy candidate view of an [`OverloadSetId`] (empty if missing).
     #[must_use]
     pub fn overload_candidates(&self, id: OverloadSetId) -> CandidateView<'_> {
-        self.overloads
-            .get(id)
-            .map_or(CandidateView::EMPTY, |s| s.candidates.view())
+        self.overloads.candidates_of(id)
     }
 }
 

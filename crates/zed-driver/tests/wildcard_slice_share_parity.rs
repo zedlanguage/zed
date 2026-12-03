@@ -348,3 +348,309 @@ main() -> int = (
         Some("int:184"),
     )
 }
+
+#[test]
+fn r5_errs_soundness_non_atom_payload_and_range_summary_4way_parity() -> TestRes {
+    // R5-01a & R5-01b negative controls: unsound `@checked -> int` functions must fail compilation.
+    for (tag, bad_src, want_code) in [
+        (
+            "errs_union_sets_unsound",
+            "f(a: int | #errs(Set(#e1) | Set(#e2)), b: int | #errs(Set(#e1) | Set(#e2))) -> int = (a + b) else #errs(_) -> 0;\n",
+            "E_UNHANDLED_FAILURE",
+        ),
+        (
+            "errs_any_unsound",
+            "f(a: int | #errs(Any), b: int | #errs(Any)) -> int = (a + b) else #errs(_) -> 0;\n",
+            "E_RETURN_TYPE_MISMATCH",
+        ),
+        (
+            "range_summary_errs_singleton_unsound",
+            "f(xs: [int | #errs(Set(#e))]) -> int = xs.rangeSummary(0, 2) else #errs(_) -> 0;\n",
+            "E_UNHANDLED_FAILURE",
+        ),
+        (
+            "range_summary_two_atoms_unsound",
+            "f(xs: [int | #a | #b]) -> int = (xs.rangeSummary(0, 2) else #a -> 1) else #b -> 2;\n",
+            "E_UNHANDLED_FAILURE",
+        ),
+    ] {
+        let unit = zed_driver::compile_source(
+            &format!("{tag}.zed"),
+            bad_src,
+            zed_driver::CompileConfig::default(),
+        )?;
+        assert!(
+            unit.has_errors(),
+            "{tag}: unsound program must be rejected at compile time"
+        );
+        let rendered = unit.render_diagnostics(zed_driver::DiagFormat::Plain);
+        assert!(
+            rendered.contains(want_code),
+            "{tag}: expected {want_code}, got {rendered}"
+        );
+    }
+
+    // R5-01b handled rangeSummary 4-way parity (1-elem preserved, 2-elem collapsed, 2 distinct wrapped, same atom).
+    let range_handled = r#"
+h_errs(xs: [int | #errs(Set(#e))]) -> int =
+    (xs.rangeSummary(0, xs.len) else #errs(_) -> 12) else #e -> 11;
+h_pair(xs: [int | #a | #b]) -> int =
+    ((xs.rangeSummary(0, xs.len) else #a -> 1) else #b -> 2) else #errs(_) -> 3;
+main() -> (int, int, int, int) = (
+    h_errs([#errs({ #e })]),
+    h_errs([#errs({ #e }), #errs({ #e })]),
+    h_pair([#a, #b]),
+    h_pair([#a, #a])
+);
+"#;
+    assert_4way(
+        "r5_range_summary_handled_4way",
+        range_handled,
+        Some("tuple:(int:12,int:11,int:3,int:1)"),
+    )?;
+
+    // R5-01c 4-way parity: map payload, empty set payload, and non-atom set payload NEVER flatten/unwrap.
+    let map_pay = r#"
+main() -> Any = #errs({ #e1 -> 99 }) + #errs({ #e1 -> 99 });
+"#;
+    let rep_map = verify_differential("r5_errs_map_payload", map_pay, &OracleConfig::default())?;
+    assert!(
+        rep_map.aot_canonical.contains("(map:{atom:")
+            && rep_map.aot_canonical.contains("=>int:99})"),
+        "expected preserved map payload, got {}",
+        rep_map.aot_canonical
+    );
+    assert!(rep_map.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+
+    let empty_pay = r#"
+main() -> #e1 | #errs(Set(int)) | #errs(Set(#e1 | #errs(Set(int)))) = { s: Set(int) = {}; #errs(s) + #e1 };
+"#;
+    let rep_empty = verify_differential(
+        "r5_errs_empty_set_payload",
+        empty_pay,
+        &OracleConfig::default(),
+    )?;
+    assert_eq!(
+        rep_empty.jit_pre_pe_canonical,
+        rep_empty.jit_post_pe_canonical
+    );
+    assert_eq!(rep_empty.jit_post_pe_canonical, rep_empty.aot_canonical);
+    assert!(
+        rep_empty.aot_canonical.contains("(set:{") && rep_empty.aot_canonical.contains("(set:{})"),
+        "expected `#errs({{ #errs({{}}), #e1 }})`, got {}",
+        rep_empty.aot_canonical
+    );
+
+    let non_atom_set = r#"
+f() -> int = (#errs({ 999 }) + #errs({ 999 })) else #errs(_) -> 77;
+main() -> (int, Any) = (f(), #errs({ 999 }) + #errs({ 999 }));
+"#;
+    let rep_non_atom = verify_differential(
+        "r5_errs_non_atom_set_never_unwraps",
+        non_atom_set,
+        &OracleConfig::default(),
+    )?;
+    assert!(
+        rep_non_atom
+            .aot_canonical
+            .starts_with("tuple:(int:77,atom:")
+            && rep_non_atom.aot_canonical.contains("(set:{int:999}))"),
+        "expected wrapped `#errs({{ 999 }})`, never bare `int:999`, got {}",
+        rep_non_atom.aot_canonical
+    );
+
+    // R5-01b oracle `#errs` canonical normalization under `-> Any` (previously skipped by exact_wire_tags).
+    let any_errs = r#"
+main() -> Any = #errs({ #e1 }) + #errs({ #e2 });
+"#;
+    let rep_any_errs = verify_differential(
+        "r5_oracle_any_errs_set_norm",
+        any_errs,
+        &OracleConfig::default(),
+    )?;
+    assert_eq!(
+        rep_any_errs.kernel_canonical,
+        rep_any_errs.jit_post_pe_canonical
+    );
+    assert_eq!(
+        rep_any_errs.jit_post_pe_canonical,
+        rep_any_errs.aot_canonical
+    );
+    assert!(rep_any_errs.aot_canonical.contains("(set:{atom:"));
+    Ok(())
+}
+
+#[test]
+fn r5_local_overload_and_manifest_prelude_4way_parity() -> TestRes {
+    // R5-05a..e permanent 4-way differential parity across all local-overload & overload-value shapes.
+    let local_all = r#"
+top_f(a: int) -> int = a + 1;
+top_f(a: bool) -> int = if a { 10 } else { 20 };
+ap(cb: (int) -> int, x: int) -> int = cb(x);
+take_cb(cb: (int) -> int) -> int = cb(4);
+main() -> (int, int, int, int, int, int) = {
+    fwd = {
+        local f(a: int) -> int = f(true) + a;
+        local f(a: bool) -> int = if a { 7 } else { 0 };
+        f(5) + f(false)
+    };
+    cap_fwd = {
+        offset = 10;
+        local f(a: int) -> int = f(true) + a;
+        local f(a: bool) -> int = if a { offset } else { 0 };
+        f(5)
+    };
+    single_ufcs = {
+        local inc(a: int) -> int = a + 1;
+        local dbl(a: int) = a * 2;
+        5.inc() + 3.dbl()
+    };
+    rec_sib = {
+        local f(b: bool) -> int = if b { 10 } else { 20 };
+        local f(n: int) -> int = if n <= 0 { f(true) + f("k") } else { f(n - 1) + 1 };
+        local f(s: Utf8String) -> int = s.len;
+        f(3)
+    };
+    def_cap = {
+        def_val = 40;
+        local f(a: int, bonus: int = def_val) -> int = a + bonus;
+        local f(a: bool) -> int = if a { 1 } else { 0 };
+        k = (x: int) -> f(x);
+        k(2)
+    };
+    val_pos = {
+        g_top = top_f;
+        h_top: (int) -> int = top_f;
+        local loc_f(a: int) -> int = a * 3;
+        local loc_f(a: bool) -> int = if a { 100 } else { 200 };
+        g_loc = loc_f;
+        h_loc: (int) -> int = loc_f;
+        local cb(n: int) -> int = n + 100;
+        g_top(1) + g_top(true) + h_top(2) + ap(top_f, 4)
+            + g_loc(2) + g_loc(false) + h_loc(3) + ap(loc_f, 5)
+            + take_cb(cb:)
+    };
+    (fwd, cap_fwd, single_ufcs, rec_sib, def_cap, val_pos)
+};
+"#;
+    assert_4way(
+        "r5_local_overload_all_shapes_4way",
+        local_all,
+        Some("tuple:(int:12,int:15,int:12,int:14,int:42,int:354)"),
+    )?;
+
+    // Round-2 audit reproducers (4-way parity): multi-cluster forward-capturing local fns,
+    // intervening Stmt::Bind across zero-capture forward siblings, and full overload-alias
+    // dispatch (labeled args, defaults, subsumed specificity, and Phase-2 atom bubbling).
+    let r2_repros = r#"
+spec_f(x: 0) -> 1 = 1;
+spec_f(x: int) -> int = x + 1;
+al_f(x: int, bonus: int = 10) -> int = x + bonus;
+al_f(s: Utf8String) -> int = s.len;
+union_f(x: int) -> int = x + 1;
+union_f(s: Utf8String) -> int = s.len;
+run_alias(n: int, v: int | #err) -> int = {
+    g1 = spec_f;
+    g2 = al_f;
+    g3: (int | Utf8String) -> int = union_f;
+    r_bub = g2(v) else #err -> 40;
+    g1(n) + g1(0) + g2(x: 3) + g2(s: "hi") + g3(1) + g3("abc") + r_bub
+};
+main() -> (int, int, int, int, int) = {
+    cap_a = {
+        k = 10;
+        local z(x: int) -> int = x + 1;
+        local a(x: int) -> int = b(x) + k;
+        local b(x: int) -> int = x + k;
+        a(z(1))
+    };
+    cap_b = {
+        k = 10;
+        local c(x: int) -> int = x + k;
+        local a(x: int) -> int = b(x) + k;
+        local b(x: int) -> int = x + k;
+        a(c(1))
+    };
+    cap_c = {
+        k = 10;
+        local z(x: int) -> int = x + 1;
+        m = z(k);
+        local a(x: int) -> int = b(x) + m;
+        local b(x: int) -> int = x + m;
+        a(1)
+    };
+    sep_zero = {
+        local a(x: int) -> int = b(x) + 1;
+        y = 5;
+        local b(x: int) -> int = x + 1;
+        a(y)
+    };
+    (cap_a, cap_b, cap_c, sep_zero, run_alias(5, #err))
+};
+"#;
+    assert_4way(
+        "r5_r2_forward_capture_stmt_sep_and_alias_4way",
+        r2_repros,
+        Some("tuple:(int:22,int:31,int:23,int:7,int:67)"),
+    )?;
+
+    // Top-level overload aliases (unannotated `g = f`, chained `h = g`, annotated multi-arm
+    // `g_ann`, single-arm first-class `g_one` passed to `ap`) + local narrowed annotated aliases
+    // all compile cleanly and match 4-way with zero elaboration crashes.
+    let r3_top_alias = r#"
+f(x: int) -> int = x + 1;
+f(s: Utf8String) -> int = s.len;
+band_f(x: int) -> int = x;
+band_f(x: int[1..=10]) -> Utf8String = "hi";
+g = f;
+h = g;
+g_ann: (int | Utf8String) -> int = f;
+g_one: int -> int = f;
+ap(cb: int -> int) -> int = cb(10);
+main() -> (int, int, Utf8String, int) = {
+    h_wide: int -> int | Utf8String = band_f;
+    h_mid: int[5..=15] -> int | Utf8String = band_f;
+    r_top = g(1) + h("abc") + g_ann(x: 2) + g_ann(s: "hi") + ap(g_one);
+    (r_top, h_mid(12), h_wide(5), h_wide(100))
+};
+"#;
+    assert_4way(
+        "r5_r3_top_level_and_annotated_overload_aliases_4way",
+        r3_top_alias,
+        Some("tuple:(int:21,int:12,str:\"hi\",int:100)"),
+    )?;
+
+    // R5-04a end-to-end multi-unit workspace with manifest Tier-4 prelude exporting `Utf8String(Tag)`
+    // alongside root ScopeId(0) built-in `Utf8String(Utf8String)`.
+    let tmp = std::env::temp_dir().join(format!(
+        "zed_r5_manifest_prelude_utf8_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("std"))?;
+    std::fs::write(
+        tmp.join("zed.manifest"),
+        "version = \"0.1.0\";\nprelude = \"std.prel\";\n",
+    )?;
+    std::fs::write(
+        tmp.join("std/prel.zed"),
+        "struct Tag { id: int }\nUtf8String(t: Tag) -> Utf8String = if t.id == 7 { \"tag#7\" } else { \"other\" };\n",
+    )?;
+    let main_path = tmp.join("main.zed");
+    std::fs::write(
+        &main_path,
+        "fmt_both(s: Utf8String, t: Tag) -> Utf8String = \"${s}:${t}\";\nmain() -> Utf8String = fmt_both(\"ok\", Tag(id: 7));\n",
+    )?;
+    let ws = zed_driver::compile_workspace_file(&main_path, zed_driver::PackageConfig::default())?;
+    assert!(
+        !ws.has_errors(),
+        "manifest prelude Utf8String(Tag) must coexist with built-in Utf8String(Utf8String): {}",
+        ws.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+    assert_eq!(ws.unit_count(), 2);
+    let compiled = ws.require_compiled()?;
+    let jit = zed_driver::run_jit(compiled, &zed_driver::RunConfig::default(), None)?;
+    assert_eq!(jit.canonical, "str:\"ok:tag#7\"");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

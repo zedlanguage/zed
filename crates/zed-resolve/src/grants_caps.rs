@@ -197,7 +197,7 @@ pub(crate) fn is_shadowed_by_user(
         } => ws
             .overloads
             .get(*set_id)
-            .is_some_and(|set| are_all_user_defs(set.candidates.view(), ws, allow_method)),
+            .is_some_and(|set| are_all_user_defs(set.candidates, ws, allow_method)),
         crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => false,
     }
 }

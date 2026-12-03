@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_num::{CanonF32, CanonF64};
 use zed_resolve::{DefId, ResolvedUnit};
@@ -289,6 +289,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) capture_scratch: CaptureScratch,
     pub(crate) block_returns: Vec<Option<ValueId>>,
     pub(crate) non_tail_depth: u32,
+    pub(crate) overload_alias_defs: FastHashSet<DefId>,
     pub(crate) first_err: Option<ElabError>,
 }
 
@@ -320,6 +321,7 @@ impl<'a> ZirLowerer<'a> {
             capture_scratch: CaptureScratch::with_defs(resolved.defs.len()),
             block_returns: Vec::new(),
             non_tail_depth: 0,
+            overload_alias_defs: FastHashSet::default(),
             first_err: None,
         }
     }
@@ -354,26 +356,18 @@ impl<'a> ZirLowerer<'a> {
     pub(crate) fn rollback_scope(&mut self, mark: ScopeMark) {
         while self.def_undo.len() > mark.def_undo_len {
             if let Some((def_id, prev)) = self.def_undo.pop() {
-                match prev {
-                    Some(v) => {
-                        self.def_values.insert(def_id, v);
-                    }
-                    None => {
-                        self.def_values.remove(&def_id);
-                    }
-                }
+                let _ = match prev {
+                    Some(v) => self.def_values.insert(def_id, v),
+                    None => self.def_values.remove(&def_id),
+                };
             }
         }
         while self.sym_undo.len() > mark.sym_undo_len {
             if let Some((sym, prev)) = self.sym_undo.pop() {
-                match prev {
-                    Some(d) => {
-                        self.scope_syms.insert(sym, d);
-                    }
-                    None => {
-                        self.scope_syms.remove(&sym);
-                    }
-                }
+                let _ = match prev {
+                    Some(d) => self.scope_syms.insert(sym, d),
+                    None => self.scope_syms.remove(&sym),
+                };
             }
         }
     }
@@ -488,8 +482,8 @@ mod tests {
         assert!(emit_int_lit(&mut ctx, bad, EdgeFact::unknown(), sp, &mut vals).is_err());
         assert!(emit_rat_lit(&mut ctx, bad, EdgeFact::unknown(), sp, &mut vals).is_err());
         assert!(emit_float_lit(&mut ctx, bad, EdgeFact::unknown(), sp, &mut vals).is_err());
-        let bytes_f = EdgeFact::typed(ZirType::Bytes);
-        assert!(emit_str_lit(&mut ctx, ok_str, bytes_f, sp, &mut vals).is_ok());
+        let bytes_fact = EdgeFact::typed(ZirType::Bytes);
+        assert!(emit_str_lit(&mut ctx, ok_str, bytes_fact, sp, &mut vals).is_ok());
         ctx.bind_local(DefId(0), Some(ok_str), ValueId(1));
         let mark = ctx.mark_scope();
         ctx.bind_local(DefId(0), Some(ok_str), ValueId(2));

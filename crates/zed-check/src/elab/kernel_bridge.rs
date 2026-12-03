@@ -1,13 +1,14 @@
 //! Direct iterative typed-AST to [`zed_kernel::TermArena`] oracle translator (`R1-07b`).
 
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_kernel::{Prim, Term, TermArena, TermId, Value};
 use zed_num::Int;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param};
+use zed_types::TypeNode;
 
 use crate::elab::kernel_bridge_ops::{lower_compound_kexpr, run_k_ctrl_step};
 use crate::elab::kernel_bridge_rec::{emit_items_in_scc_order, wrap_z_combinator};
@@ -43,6 +44,7 @@ pub fn lower_unit_to_kernel(
     })
 }
 
+#[derive(Clone)]
 pub(crate) struct KFuncInfo {
     pub(crate) name: SymId,
     pub(crate) params: Vec<Param>,
@@ -75,6 +77,8 @@ pub(crate) struct KernelLowerer<'a> {
     pub(crate) sym_undo: Vec<(SymId, Option<SymId>)>,
     pub(crate) scope_marks: Vec<usize>,
     pub(crate) non_tail_depth: u32,
+    pub(crate) local_fwd_targets: FastHashSet<DefId>,
+    pub(crate) overload_alias_defs: FastHashSet<DefId>,
     next_fresh: u32,
 }
 
@@ -102,6 +106,8 @@ impl<'a> KernelLowerer<'a> {
             sym_undo: Vec::new(),
             scope_marks: Vec::new(),
             non_tail_depth: 0,
+            local_fwd_targets: FastHashSet::default(),
+            overload_alias_defs: FastHashSet::default(),
             next_fresh: 0xC000_0000,
         }
     }
@@ -127,13 +133,10 @@ impl<'a> KernelLowerer<'a> {
     pub(crate) fn rollback_scope(&mut self, mark: usize) {
         while self.sym_undo.len() > mark {
             if let Some((sym, prev)) = self.sym_undo.pop() {
-                match prev {
-                    Some(old) => {
-                        self.scope_syms.insert(sym, old);
-                    }
-                    None => {
-                        self.scope_syms.remove(&sym);
-                    }
+                if let Some(old) = prev {
+                    self.scope_syms.insert(sym, old);
+                } else {
+                    self.scope_syms.remove(&sym);
                 }
             }
         }
@@ -210,8 +213,33 @@ impl<'a> KernelLowerer<'a> {
         }
     }
 
+    fn is_overload_alias_type(&self, def_id: DefId) -> bool {
+        let ty = self.typed.def_type(def_id);
+        matches!(
+            ty.and_then(|t| self.typed.arena.get(t)),
+            Some(TypeNode::Inter(_) | TypeNode::Fn { .. })
+        )
+    }
+
     pub(crate) fn emit_single_bind(&mut self, b: KTopBind) -> Result<(), ElabError> {
-        let val_term = self.lower_expr_iter(b.value)?;
+        let alias_rhs = matches!(
+            self.resolved.expr_resolution(b.value),
+            Some(Resolution::Overload(_))
+        ) || matches!(
+            self.resolved.expr_resolution(b.value),
+            Some(Resolution::Single(rd)) if self.overload_alias_defs.contains(rd)
+        );
+        let val_term = if alias_rhs
+            && matches!(b.targets.as_slice(), [BindTarget::Name(_)])
+            && self.typed.selected_call(b.value).is_none()
+            && let Some(d) = self.resolved.decl_def(b.decl_id)
+            && self.is_overload_alias_type(d)
+        {
+            self.overload_alias_defs.insert(d);
+            self.arena.alloc_spanned(Term::Lit(Value::Unit), b.span)
+        } else {
+            self.lower_expr_iter(b.value)?
+        };
         if b.targets.len() == 1 {
             if let BindTarget::Name(sym) = b.targets[0]
                 && let Some(d) = self.resolved.decl_def(b.decl_id)
@@ -282,18 +310,11 @@ impl<'a> KernelLowerer<'a> {
         def_id: DefId,
         self_rec: bool,
     ) -> Result<(), ElabError> {
-        let (name, params, is_method, body_expr, span) = {
-            let Some(info) = self.func_infos.get(&def_id) else {
-                return Ok(());
-            };
-            (
-                info.name,
-                info.params.clone(),
-                info.is_method,
-                info.body,
-                info.span,
-            )
+        let Some(info) = self.func_infos.get(&def_id).cloned() else {
+            return Ok(());
         };
+        let (name, params, is_method, body_expr, span) =
+            (info.name, info.params, info.is_method, info.body, info.span);
         let mark = self.sym_undo.len();
         let param_syms = self.bind_func_params(&params, is_method);
         let body_term = self.lower_expr_iter(body_expr)?;
@@ -414,10 +435,32 @@ impl<'a> KernelLowerer<'a> {
                 Ok(())
             }
             Expr::Name(sym) => {
-                let Some(Resolution::Single(def_id)) = self.resolved.expr_resolution(eid) else {
-                    return Err(ElabError::UnresolvedBinding { name: sym, span });
+                let def_id = match self.typed.selected_call(eid) {
+                    Some(d) => d,
+                    None => match self.resolved.expr_resolution(eid) {
+                        Some(Resolution::Single(d)) if !self.overload_alias_defs.contains(d) => *d,
+                        Some(Resolution::Single(_) | Resolution::Overload(_)) => {
+                            let n = work.len();
+                            if n >= 2
+                                && matches!(work[n - 1], KStep::PopNonTail)
+                                && let KStep::BindKStmt { targets, span: bs } = &work[n - 2]
+                                && let [BindTarget::Name(bsym)] = targets.as_slice()
+                                && let Some(&tdef) = self.binder_defs.get(&(*bsym, *bs))
+                                && self.is_overload_alias_type(tdef)
+                            {
+                                self.overload_alias_defs.insert(tdef);
+                                vals.push(self.arena.alloc_spanned(Term::Lit(Value::Unit), span));
+                                return Ok(());
+                            }
+                            return Err(ElabError::UnsupportedExpr {
+                                kind: "multi-arm overload value",
+                                span,
+                            });
+                        }
+                        _ => return Err(ElabError::UnresolvedBinding { name: sym, span }),
+                    },
                 };
-                vals.push(self.arena.alloc_spanned(Term::Var(def_sym(*def_id)), span));
+                vals.push(self.arena.alloc_spanned(Term::Var(def_sym(def_id)), span));
                 Ok(())
             }
             other => lower_compound_kexpr(self, eid, other, span, work, vals),
@@ -433,17 +476,8 @@ mod tests {
 
     #[test]
     fn kernel_bridge_rejects_unsupported_for_expr() {
-        let mut interner = Interner::new();
-        let (p, r, t) = check_module_source(
-            FileId(0),
-            "f() -> int = for x in 0..3 { x };\n",
-            &mut interner,
-        );
-        let res = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner);
-        assert!(matches!(res, Err(ElabError::UnsupportedExpr { .. })));
-
-        // Direct kernel-bridge checks for non-tail return, unsupported prelude, and unsupported match pat.
         for bad in [
+            "f() -> int = for x in 0..3 { x };\n",
             "f(x: int) -> int = 1 + (if x < 0 { return -1; } else { x });\n",
             "f(x: int) -> Utf8String = show(x);\n",
             "f(x: [int]) -> int = match x { [a] -> a, _ -> 0, };\n",
@@ -454,8 +488,6 @@ mod tests {
             let k_err = lower_unit_to_kernel(&p2.arena, &p2.top_decls, &r2, &t2, &i);
             assert!(matches!(k_err, Err(ElabError::UnsupportedExpr { .. })));
         }
-
-        // Direct kernel-bridge check for atom/multi-payload/unit match patterns.
         let mut i3 = Interner::new();
         let (p3, r3, t3) = check_module_source(
             FileId(0),

@@ -3,7 +3,10 @@
 //! - Item 4: Atom-only `Utf8String(...)` interpolation conversion types strictly as the atom.
 //! - Item 6: Local non-method overload `FnSig` registration and Tier-1 block shadowing.
 
-use zed_check::diag::{E_NO_MATCHING_OVERLOAD, E_TYPE_MISMATCH, E_UNHANDLED_FAILURE};
+use zed_check::diag::{
+    E_AMBIGUOUS_CALL, E_ARITY_MISMATCH, E_NO_MATCHING_OVERLOAD, E_OVERLOAD_OVERLAP,
+    E_RETURN_TYPE_MISMATCH, E_TYPE_MISMATCH, E_UNHANDLED_FAILURE,
+};
 use zed_check::{check_module_source, elaborate_module_source};
 use zed_intern::Interner;
 use zed_kernel::Value;
@@ -88,23 +91,62 @@ fn errs_set_merge_includes_bare_member_for_every_flattening_shape() {
     // - When only 1 operand can fail, `#errs({ #e })` is propagated unchanged
     //   without unwrapping to `#e`.
     let unsound_multi = [
-        "f(a: int | #errs(Set(#e | #f)), b: int | #errs(Set(#e | #f))) -> int = (a + b) else #errs(_) -> 0;\n",
-        "f(a: int | #errs(Set(#e)), b: int | #f) -> int = ((a + b) else #errs(_) -> 0) else #f -> 2;\n",
-        "f(a: int | #errs(Set(#errs(Set(#e)))), b: int | #errs(Set(#errs(Set(#e))))) -> int = (a + b) else #errs(_) -> 0;\n",
-        "f(a: int | #errs(Set(#tag(int))), b: int | #errs(Set(#tag(int)))) -> int = (a + b) else #errs(_) -> 0;\n",
+        (
+            "f(a: int | #errs(Set(#e | #f)), b: int | #errs(Set(#e | #f))) -> int = (a + b) else #errs(_) -> 0;\n",
+            "(a + b) else #errs(_) -> 0",
+            E_UNHANDLED_FAILURE,
+        ),
+        (
+            "f(a: int | #errs(Set(#e)), b: int | #f) -> int = ((a + b) else #errs(_) -> 0) else #f -> 2;\n",
+            "((a + b) else #errs(_) -> 0) else #f -> 2",
+            E_UNHANDLED_FAILURE,
+        ),
+        (
+            "f(a: int | #errs(Set(#errs(Set(#e)))), b: int | #errs(Set(#errs(Set(#e))))) -> int = (a + b) else #errs(_) -> 0;\n",
+            "(a + b) else #errs(_) -> 0",
+            E_UNHANDLED_FAILURE,
+        ),
+        (
+            "f(a: int | #errs(Set(#tag(int))), b: int | #errs(Set(#tag(int)))) -> int = (a + b) else #errs(_) -> 0;\n",
+            "(a + b) else #errs(_) -> 0",
+            E_UNHANDLED_FAILURE,
+        ),
+        (
+            "f(a: int | #errs(Set(#e1) | Set(#e2)), b: int | #errs(Set(#e1) | Set(#e2))) -> int = (a + b) else #errs(_) -> 0;\n",
+            "(a + b) else #errs(_) -> 0",
+            E_UNHANDLED_FAILURE,
+        ),
+        (
+            "f(a: int | #errs(Any), b: int | #errs(Any)) -> int = (a + b) else #errs(_) -> 0;\n",
+            "(a + b) else #errs(_) -> 0",
+            E_RETURN_TYPE_MISMATCH,
+        ),
     ];
-    for src in unsound_multi {
+    for (src, anchor, want_code) in unsound_multi {
         let (_, _, _, typed) = check_src(src);
-        assert!(
-            typed
-                .diags
-                .as_slice()
-                .iter()
-                .any(|d| d.code == E_UNHANDLED_FAILURE),
-            "expected E_UNHANDLED_FAILURE for {src:?}, got {:?}",
-            typed.diags.as_slice()
+        let diag = typed
+            .diags
+            .as_slice()
+            .iter()
+            .find(|d| d.code == want_code)
+            .expect("expected unsound #errs rejection diagnostic");
+        let prim = diag
+            .labels
+            .iter()
+            .find(|l| l.primary)
+            .expect("primary label")
+            .span;
+        let expected_start = src.find(anchor).expect("anchor start");
+        let expected_end = expected_start + anchor.len();
+        assert_eq!(
+            (prim.start.0 as usize, prim.end.0 as usize),
+            (expected_start, expected_end),
+            "primary label span mismatch for {src:?}"
         );
     }
+    // Single-operand `#errs(Any)` does NOT flatten, so `else #errs(_) -> 0` suffices.
+    let single_any_ok = "f(a: int | #errs(Any), b: int) -> int = (a + b) else #errs(_) -> 0;\n";
+    assert!(!check_src(single_any_ok).3.has_errors());
 
     let handled_cases = [
         (
@@ -557,5 +599,389 @@ main() -> int = {
         (prim_span.start.0 as usize, prim_span.end.0 as usize),
         (outer_start, outer_end),
         "Tier-1 shadow error must point at `\"outer\"`"
+    );
+}
+
+#[test]
+fn range_summary_element_failures_merge_as_multiple_operands() {
+    let unsound = [
+        "f(xs: [int | #errs(Set(#e))]) -> int = xs.rangeSummary(0, 2) else #errs(_) -> 0;\n",
+        "f(xs: [int | #a | #b]) -> int = (xs.rangeSummary(0, 2) else #a -> 1) else #b -> 2;\n",
+    ];
+    for src in unsound {
+        let (_, _, _, typed) = check_src(src);
+        assert!(
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code == E_UNHANDLED_FAILURE),
+            "expected E_UNHANDLED_FAILURE for {src:?}, got {:?}",
+            typed.diags.as_slice()
+        );
+    }
+    let ok_same_atom = "\
+f(xs: [int | #a]) -> int = xs.rangeSummary(0, 2) else #a -> 1;
+g(xs: [int | #errs(Set(#e))]) -> int = (xs.rangeSummary(0, 2) else #errs(_) -> 0) else #e -> 2;
+main() -> int = f([#a, #a]) + g([#errs({ #e }), #errs({ #e })]);
+";
+    let (_, _, _, ok_typed) = check_src(ok_same_atom);
+    assert!(!ok_typed.has_errors(), "{:?}", ok_typed.diags.as_slice());
+}
+
+#[test]
+fn r5_local_overload_forward_ufcs_recursive_default_and_value_positions() {
+    for (label, src, expected) in [
+        (
+            "forward_sibling_local_overload",
+            "\
+main() -> int = {
+    local f(a: int) -> int = f(true) + a;
+    local f(a: bool) -> int = if a { 7 } else { 0 };
+    f(5) + f(false)
+};
+",
+            Value::Int(zed_num::Int::from(12)),
+        ),
+        (
+            "capturing_forward_sibling_local_overload",
+            "\
+main() -> int = {
+    offset = 10;
+    local f(a: int) -> int = f(true) + a;
+    local f(a: bool) -> int = if a { offset } else { 0 };
+    f(5)
+};
+",
+            Value::Int(zed_num::Int::from(15)),
+        ),
+        (
+            "single_local_fn_ufcs_explicit_and_inferred",
+            "\
+main() -> int = {
+    local f(a: int) -> int = a + 1;
+    local g(a: int) = a * 2;
+    5.f() + 3.g()
+};
+",
+            Value::Int(zed_num::Int::from(12)),
+        ),
+        (
+            "recursive_local_overload_calling_earlier_and_later_zero_capture_siblings",
+            "\
+main() -> int = {
+    local f(b: bool) -> int = if b { 10 } else { 20 };
+    local f(n: int) -> int = if n <= 0 { f(true) + f(\"k\") } else { f(n - 1) + 1 };
+    local f(s: Utf8String) -> int = s.len;
+    f(3)
+};
+",
+            Value::Int(zed_num::Int::from(14)),
+        ),
+        (
+            "closure_capturing_omitted_default_arg_of_local_overload",
+            "\
+main() -> int = {
+    def_val = 40;
+    local f(a: int, bonus: int = def_val) -> int = a + bonus;
+    local f(a: bool) -> int = if a { 1 } else { 0 };
+    k = (x: int) -> f(x);
+    k(2)
+};
+",
+            Value::Int(zed_num::Int::from(42)),
+        ),
+        (
+            "overload_as_value_top_and_local_all_three_shapes",
+            "\
+top_f(a: int) -> int = a + 1;
+top_f(a: bool) -> int = if a { 10 } else { 20 };
+ap(cb: (int) -> int, x: int) -> int = cb(x);
+main() -> int = {
+    g_top = top_f;
+    h_top: (int) -> int = top_f;
+    local loc_f(a: int) -> int = a * 3;
+    local loc_f(a: bool) -> int = if a { 100 } else { 200 };
+    g_loc = loc_f;
+    h_loc: (int) -> int = loc_f;
+    g_top(1) + g_top(true) + h_top(2) + ap(top_f, 4) + g_loc(2) + g_loc(false) + h_loc(3) + ap(loc_f, 5)
+};
+",
+            Value::Int(zed_num::Int::from(250)),
+        ),
+    ] {
+        let mut i = Interner::new();
+        let elab_res = elaborate_module_source(FileId(0), src, &mut i);
+        assert!(elab_res.is_ok(), "{label} failed to elaborate: {elab_res:?}");
+        let (_, _, _, elab) = elab_res.expect("elaborate");
+        assert!(
+            zed_zir::validate_module(&elab.module).is_ok(),
+            "{label}: ZIR validation failed"
+        );
+        assert!(
+            zed_zir::verify_rc_balance(&elab.module, &elab.rc_plan).is_ok(),
+            "{label}: RC balance failed"
+        );
+        let got = elab
+            .kernel
+            .eval_entry(&mut i)
+            .expect("kernel eval")
+            .expect("main result");
+        assert_eq!(got, expected, "{label}: value mismatch");
+    }
+
+    // Negative controls: escaping ambiguous bare overload values (including top-level
+    // `escape() = f`, bare `f;`, destructuring `a, b = f;`, and escaping top-level aliases)
+    // emit `E_AMBIGUOUS_CALL`, annotated alias domain/arity/slot/atom bypasses emit
+    // `E_TYPE_MISMATCH`/`E_ARITY_MISMATCH` with cleared `selected_call`, and direct ZIR/Kernel
+    // lowering fails closed with `UnsupportedExpr`.
+    for (code, src) in [
+        (
+            E_AMBIGUOUS_CALL,
+            "f(a: int) -> int = a;\nf(a: bool) -> int = 0;\nmain() -> Any = f;\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(a: int) -> int = a;\nf(a: bool) -> int = 0;\nmain() -> Any = { g = f; g };\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(a: int) -> int = a;\nf(a: bool) -> int = 0;\nmain() -> int = { _ = (f, 1); 0 };\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nap(h: (int | Utf8String) -> int) -> int = h(1);\nmain() -> int = ap(f);\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nap(h: (int | Utf8String) -> int) -> int = h(1);\nmain() -> int = { g: (int | Utf8String) -> int = f; ap(g) };\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: 0) -> 1 = 1;\nf(x: int) -> int = x + 1;\nap(h: (int) -> int) -> int = h(5);\nmain() -> int = ap(f);\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nescape() = f;\nmain() -> int = 0;\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nf;\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\na, b = f;\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ng = f;\nescape() = g;\nmain() -> int = 0;\n",
+        ),
+        (
+            E_AMBIGUOUS_CALL,
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ng: (int | Utf8String) -> int = f;\nap(h: (int | Utf8String) -> int) -> int = h(1);\nmain() -> int = ap(g);\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(s: Utf8String) -> int = s.len;\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(\"not an int!\") };\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(s: Utf8String) -> int = s.len;\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(s: \"not an int!\") };\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { h: int[5..=15] -> int | Utf8String = f; h(100) };\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { h: int[5..=15] -> int | Utf8String = f; h(x: 100) };\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nf(b: bool) -> int = if b { 1 } else { 0 };\nmain() -> int = { g: (int | Utf8String) -> int = f; g(true) };\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nf(b: bool) -> int = if b { 1 } else { 0 };\ng: (int | Utf8String) -> int = f;\nmain() -> int = g(true);\n",
+        ),
+        (
+            E_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(a: #err) -> int = 99;\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(#err) };\n",
+        ),
+        (
+            E_ARITY_MISMATCH,
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nmain() -> int = { g: (int | Utf8String) -> int = f; g(1, 2) };\n",
+        ),
+        (
+            E_ARITY_MISMATCH,
+            "f(a: int = 0, b: Utf8String = \"\") -> int = a;\nf(a: int[1..=5]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(b: \"hi\") };\n",
+        ),
+        (
+            E_NO_MATCHING_OVERLOAD,
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nmain(v: int | Utf8String) -> int = { g = f; g(v) };\n",
+        ),
+        (
+            E_RETURN_TYPE_MISMATCH,
+            "f(x: int) -> int = x;\nf(x: bool) -> int = 0;\nmain() -> int = f;\n",
+        ),
+    ] {
+        let (_, parsed, _, typed) = check_src(src);
+        assert!(
+            typed.diags.as_slice().iter().any(|d| d.code == code),
+            "expected {code:?} for {src:?}, got {:?}",
+            typed.diags.as_slice()
+        );
+        if code == E_TYPE_MISMATCH || code == E_ARITY_MISMATCH {
+            let any_selected = (0..parsed.arena.expr_count())
+                .map(|i| ExprId(i as u32))
+                .any(|eid| {
+                    matches!(parsed.arena.expr(eid), Some(Expr::Call { .. }))
+                        && typed.selected_call(eid).is_some()
+                });
+            assert!(
+                !any_selected,
+                "rejected alias call must clear selected_call for {src:?}"
+            );
+        }
+    }
+
+    // Direct ZIR & Kernel lowering also reject escaping multi-arm values fail-closed.
+    let multi_arm_val = "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nap(h: (int) -> int | Utf8String) -> int | Utf8String = h(5);\nmain() -> int | Utf8String = ap(f);\n";
+    let (i_ma, p_ma, r_ma, t_ma) = check_src(multi_arm_val);
+    assert!(
+        t_ma.diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_AMBIGUOUS_CALL)
+    );
+    assert!(matches!(
+        zed_check::elab::lower_unit_to_zir(&p_ma.arena, &p_ma.top_decls, &r_ma, &t_ma, &i_ma),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "multi-arm overload value",
+            ..
+        })
+    ));
+    assert!(matches!(
+        zed_check::elab::lower_unit_to_kernel(&p_ma.arena, &p_ma.top_decls, &r_ma, &t_ma, &i_ma),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "multi-arm overload value",
+            ..
+        })
+    ));
+
+    let mutual_local = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; local b(n: int) -> int = if n <= 0 { 1 } else { a(n - 1) }; a(2) };\n";
+    let mut i_mut = Interner::new();
+    assert!(matches!(
+        elaborate_module_source(FileId(0), mutual_local, &mut i_mut),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "mutually recursive local function",
+            ..
+        })
+    ));
+
+    // Coherence scoping: disjoint sibling blocks never falsely overlap, same-block duplicates do.
+    let disjoint_ok = "h(x: int) -> int = x + 100;\nmain() -> int = { a = { local h(x: int) -> int = x + 1; h(2) }; b = { local h(x: int) -> int = x + 2; h(3) }; a + b + h(1) };\n";
+    assert!(!check_src(disjoint_ok).3.has_errors());
+    let same_block_dup = "main() -> int = { local h(x: int) -> int = x + 1; local h(x: int) -> int = x + 2; h(1) };\n";
+    assert!(
+        check_src(same_block_dup)
+            .3
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_OVERLOAD_OVERLAP)
+    );
+
+    // Direct kernel lowering rejects mutually recursive local fns; capturing recursive cluster rejected.
+    let (mut i_kmut, p_kmut, r_kmut, t_kmut) = check_src(mutual_local);
+    assert!(matches!(
+        zed_check::elab::lower_unit_to_kernel(
+            &p_kmut.arena,
+            &p_kmut.top_decls,
+            &r_kmut,
+            &t_kmut,
+            &i_kmut
+        ),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "mutually recursive local function",
+            ..
+        })
+    ));
+    let cap_rec_fwd = "main() -> int = { k = 1; local a(n: int) -> int = if n <= 0 { b(0) } else { a(n - 1) }; local b(n: int) -> int = n + k; a(1) };\n";
+    assert!(matches!(
+        elaborate_module_source(FileId(0), cap_rec_fwd, &mut i_kmut),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "capturing recursive local function",
+            ..
+        })
+    ));
+
+    // Extra coverage: method `this` capture, statement-separated local fns, default/interp forward
+    // siblings, two-chain UFCS bubbling, and top-level + annotated valid alias calls.
+    for (label, src, expected) in [
+        (
+            "method_local_fn_capturing_this_and_stmt_separated_locals",
+            "struct Boxed { v: int }\nBoxed.compute() -> int = { local a() -> int = this.v + 1; type Alias = int; @pure c = 2; _ = c; local b(x: Alias) -> int = x + c; a() + b(3) };\nmain() -> int = Boxed(v: 10).compute();\n",
+            Value::Int(zed_num::Int::from(16)),
+        ),
+        (
+            "default_arg_and_interp_hole_forward_siblings",
+            "main() -> Utf8String = { local a(x: int = b()) -> int = x + 1; local b() -> int = 41; local show(n: int) -> Utf8String = \"v=${n}\"; local Utf8String(n: int) -> Utf8String = if n == 42 { \"42\" } else { \"other\" }; show(a()) };\n",
+            Value::Str("v=42".to_owned()),
+        ),
+        (
+            "two_chain_ufcs_phase2_atom_bubbling_and_union_fallback",
+            "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nrun(a: A, y: int | #err, u: A | #err) -> int = { local m(flag: bool) -> int = if flag { 1 } else { 0 }; r1 = a.m(y) else #err -> 5; r2 = u.m(2) else #err -> 6; r3 = (#err).m(2) else #err -> 7; r1 + r2 + r3 + m(true) };\nmain() -> int = run(A(v: 10), #err, #err);\n",
+            Value::Int(zed_num::Int::from(19)),
+        ),
+        (
+            "top_level_and_annotated_valid_aliases",
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ng = f;\nh = g;\ng_ann: (int | Utf8String) -> int = f;\ng_one: int -> int = f;\nap(cb: int -> int) -> int = cb(10);\nmain() -> int = g(1) + h(\"abc\") + g_ann(x: 2) + g_ann(s: \"hi\") + ap(g_one);\n",
+            Value::Int(zed_num::Int::from(21)),
+        ),
+    ] {
+        let mut i = Interner::new();
+        let (_, _, _, elab) =
+            elaborate_module_source(FileId(0), src, &mut i).expect("elaborate extra r5 case");
+        assert!(zed_zir::validate_module(&elab.module).is_ok(), "{label}");
+        assert!(
+            zed_zir::verify_rc_balance(&elab.module, &elab.rc_plan).is_ok(),
+            "{label}"
+        );
+        let got = elab
+            .kernel
+            .eval_entry(&mut i)
+            .expect("kernel eval")
+            .expect("main result");
+        assert_eq!(got, expected, "{label}");
+    }
+
+    // Mutual recursion separated by a `Stmt::Bind` is rejected in both ZIR and Kernel.
+    let mutual_sep = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; y = 5; local b(n: int) -> int = if n <= 0 { y } else { a(n - 1) }; a(2) };\n";
+    let (i_ms, p_ms, r_ms, t_ms) = check_src(mutual_sep);
+    assert!(matches!(
+        zed_check::elab::lower_unit_to_zir(&p_ms.arena, &p_ms.top_decls, &r_ms, &t_ms, &i_ms),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "mutually recursive local function",
+            ..
+        })
+    ));
+    assert!(matches!(
+        zed_check::elab::lower_unit_to_kernel(&p_ms.arena, &p_ms.top_decls, &r_ms, &t_ms, &i_ms),
+        Err(zed_check::elab::ElabError::UnsupportedExpr {
+            kind: "mutually recursive local function",
+            ..
+        })
+    ));
+
+    // Two-chain UFCS labeled arg and no-matching-overload fallback paths.
+    let two_chain_bad = "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nmain(a: A) -> int = { local m(flag: bool) -> int = if flag { 1 } else { 0 }; a.m(\"bad\") + m(true) };\n";
+    assert!(
+        check_src(two_chain_bad)
+            .3
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_NO_MATCHING_OVERLOAD)
     );
 }

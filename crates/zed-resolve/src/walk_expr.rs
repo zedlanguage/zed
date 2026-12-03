@@ -114,7 +114,10 @@ impl WalkCtx<'_> {
             Expr::Tuple(items) | Expr::Array(items) => push_exprs_rev(items, work),
             Expr::Record(fields) => push_record_fields(id, fields, work),
             Expr::Display(display) => push_display_expr(display, work),
-            Expr::Block { stmts, tail } => push_block(stmts, *tail, span, work),
+            Expr::Block { stmts, tail } => {
+                push_block(stmts, *tail, work);
+                self.enter_block_with_local_fns(stmts, span);
+            }
             Expr::Lambda { params, body } => push_lambda(params, *body, span, work),
             Expr::If {
                 cond,
@@ -242,7 +245,7 @@ fn push_record_fields(expr_id: ExprId, fields: &[RecordField], work: &mut Vec<Wo
     }
 }
 
-fn push_block(stmts: &[StmtId], tail: Option<ExprId>, span: Span, work: &mut Vec<Work>) {
+fn push_block(stmts: &[StmtId], tail: Option<ExprId>, work: &mut Vec<Work>) {
     work.push(Work::ExitScope);
     if let Some(t) = tail {
         work.push(Work::Expr(t));
@@ -250,10 +253,6 @@ fn push_block(stmts: &[StmtId], tail: Option<ExprId>, span: Span, work: &mut Vec
     for &stmt in stmts.iter().rev() {
         work.push(Work::Stmt(stmt));
     }
-    work.push(Work::EnterScope {
-        kind: ScopeKind::Block,
-        span,
-    });
 }
 
 fn push_lambda(params: &[Param], body: ExprId, span: Span, work: &mut Vec<Work>) {
@@ -340,6 +339,8 @@ impl crate::walk::WalkCtx<'_> {
     ) {
         let owner = if is_top {
             None
+        } else if let Some(&existing) = self.decl_defs.get(id.0) {
+            Some(existing)
         } else {
             self.bind_nested_value(name, crate::model::DefKind::Func, local, span, true, id)
         };

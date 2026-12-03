@@ -162,11 +162,16 @@ pub(crate) fn eval_arg_source(
             Ok(())
         }
         ArgSource::Pun { sym, span } => {
-            if let Some(&def_id) = ctx.scope_syms.get(&sym)
-                && let Some(&val) = ctx.def_values.get(&def_id)
-            {
-                vals.push(val);
-                return Ok(());
+            if let Some(&def_id) = ctx.scope_syms.get(&sym) {
+                if let Some(&val) = ctx.def_values.get(&def_id) {
+                    vals.push(val);
+                    return Ok(());
+                }
+                if let Some(&fid) = ctx.func_ids.get(def_id) {
+                    let lam = eta_wrap_func(ctx, def_id, fid, span)?;
+                    vals.push(lam);
+                    return Ok(());
+                }
             }
             if let Some(&def_id) = ctx.top_syms.get(&sym) {
                 if let Some(&val) = ctx.def_values.get(&def_id) {

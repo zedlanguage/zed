@@ -201,6 +201,11 @@ fn check_range_summary_method(
     span: Span,
 ) -> (Vec<TypeId>, TypeId) {
     let (mut atoms, pure_elem) = split_arg(env, elem);
+    // Each summarized element is an independent runtime fold operand, so `>= 2`
+    // elements may fail simultaneously and flatten `#errs` sets (`design/03-02 §2.6`).
+    if let Some(&elem_atoms) = atoms.first() {
+        atoms.push(elem_atoms);
+    }
     if args.len() == 1 {
         let (a0, p0) = split_arg(env, args[0].ty);
         atoms.extend(a0);

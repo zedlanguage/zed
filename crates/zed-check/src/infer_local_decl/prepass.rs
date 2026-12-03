@@ -1,7 +1,6 @@
 //! One-pass `O(k)` per-block local-function signature pre-pass for
 //! [`super::exec_local_decl`].
 
-use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
@@ -47,9 +46,10 @@ pub(super) fn lower_local_callable_sig(
     (sigs, tys, ret)
 }
 
-/// Groups same-block local `Decl::Function`s in one `O(k)` pass when the first
-/// function in a block is reached, registering `FnSig`s for overloaded names
-/// before any local body is checked so forward calls resolve cleanly.
+/// Scans same-block local `Decl::Function`s in one `O(k)` pass when the first
+/// function in a block is reached, registering `FnSig`s for every block-local
+/// function (`counts >= 1`) so both single-function UFCS (`5.f()`) and forward
+/// sibling overload calls resolve cleanly before any local body is checked.
 pub(super) fn prepass_block_local_fns(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -58,7 +58,6 @@ pub(super) fn prepass_block_local_fns(
 ) {
     let mut fn_decls: Vec<(DeclId, DefId, SymId)> = Vec::new();
     let mut struct_decls: Vec<DefId> = Vec::new();
-    let mut counts: FastHashMap<SymId, u32> = FastHashMap::default();
     let mut scan = |mut did: DeclId| {
         while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(did) {
             did = *decl;
@@ -77,7 +76,6 @@ pub(super) fn prepass_block_local_fns(
             }
             Some(Decl::Function { name, .. }) => {
                 if let Some(d) = inputs.resolved.decl_def(did) {
-                    *counts.entry(*name).or_insert(0) += 1;
                     fn_decls.push((did, d, *name));
                 }
             }
@@ -106,20 +104,18 @@ pub(super) fn prepass_block_local_fns(
         let ret = declared_ret.map_or(env.arena.any, |(t, _)| t);
         let fn_ty = env.arena.func(param_tys, ret);
         env.set_def_type(d, fn_ty);
-        if counts.get(&name).copied().unwrap_or(0) >= 2 {
-            env.fn_sigs.insert(
-                d,
-                FnSig {
-                    def_id: d,
-                    name,
-                    params: param_sigs,
-                    ret_ty: ret,
-                    is_method: false,
-                    is_prelude: false,
-                    span: dspan,
-                    ret_span: ret_ty.and_then(|t| inputs.ast.type_span(t)),
-                },
-            );
-        }
+        env.fn_sigs.insert(
+            d,
+            FnSig {
+                def_id: d,
+                name,
+                params: param_sigs,
+                ret_ty: ret,
+                is_method: false,
+                is_prelude: false,
+                span: dspan,
+                ret_span: ret_ty.and_then(|t| inputs.ast.type_span(t)),
+            },
+        );
     }
 }

@@ -73,16 +73,25 @@ fn enter_name(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
-    let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(eid) else {
-        return Err(ElabError::UnresolvedBinding { name: sym, span });
+    let def_id = match ctx.typed.selected_call(eid) {
+        Some(d) => d,
+        None => match ctx.resolved.expr_resolution(eid) {
+            Some(Resolution::Single(d)) if !ctx.overload_alias_defs.contains(d) => *d,
+            Some(Resolution::Single(_) | Resolution::Overload(_)) => {
+                return crate::elab::lower_local_decl::lower_zir_overload_alias(
+                    ctx, span, work, vals,
+                );
+            }
+            _ => return Err(ElabError::UnresolvedBinding { name: sym, span }),
+        },
     };
-    if let Some(&v) = ctx.def_values.get(def_id) {
+    if let Some(&v) = ctx.def_values.get(&def_id) {
         vals.push(v);
         return Ok(());
     }
-    if let Some(tb) = ctx.top_binds.get(def_id).cloned() {
+    if let Some(tb) = ctx.top_binds.get(&def_id).cloned() {
         work.push(LowerStep::FinishTopBind {
-            def_id: *def_id,
+            def_id,
             tuple_slot: tb.tuple_slot,
             fact: tb.fact,
             span: tb.span,
@@ -90,8 +99,8 @@ fn enter_name(
         work.push(LowerStep::EnterExpr(tb.value_expr));
         return Ok(());
     }
-    if let Some(&fid) = ctx.func_ids.get(*def_id) {
-        let lam = eta_wrap_func(ctx, *def_id, fid, span)?;
+    if let Some(&fid) = ctx.func_ids.get(def_id) {
+        let lam = eta_wrap_func(ctx, def_id, fid, span)?;
         vals.push(lam);
         return Ok(());
     }

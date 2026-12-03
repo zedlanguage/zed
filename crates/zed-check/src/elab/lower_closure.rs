@@ -6,17 +6,18 @@
 //! closure body (including transitive captures for nested closures).
 
 use zed_ds::BitSet;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Param, PatId, StmtId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Param, PatId, StmtId};
 use zed_zir::ValueId;
 
 use crate::elab::lower_closure_walk::{
     bind_decl_params, bind_decl_targets, bind_lambda_params, bind_stmt_targets,
     visit_compound_expr, visit_pat, visit_stmt,
 };
+use crate::elab::{ArgSource, match_call_args, unwrap_annotated};
 use crate::env::TypedUnit;
 
 /// Exact minimal free-variable capture list computed for one `Expr::Lambda`.
@@ -37,6 +38,8 @@ pub struct CaptureScratch {
     touched_bound: Vec<usize>,
     touched_free: Vec<usize>,
     work: Vec<CapWork>,
+    local_fn_decls: Option<FastHashMap<DefId, DeclId>>,
+    seen_defaults: FastHashSet<ExprId>,
 }
 
 impl CaptureScratch {
@@ -49,7 +52,31 @@ impl CaptureScratch {
             touched_bound: Vec::new(),
             touched_free: Vec::new(),
             work: Vec::new(),
+            local_fn_decls: None,
+            seen_defaults: FastHashSet::default(),
         }
+    }
+
+    fn local_fn_decl(
+        &mut self,
+        ast: &AstArena,
+        resolved: &ResolvedUnit,
+        def_id: DefId,
+    ) -> Option<DeclId> {
+        let map = self.local_fn_decls.get_or_insert_with(|| {
+            let mut m = FastHashMap::default();
+            for raw in 0..u32::try_from(ast.decl_count()).unwrap_or(0) {
+                let did = unwrap_annotated(ast, DeclId(raw));
+                if matches!(ast.decl(did), Some(Decl::Function { .. }))
+                    && let Some(d) = resolved.decl_def(did)
+                    && resolved.def(d).is_some_and(|info| !info.is_top)
+                {
+                    m.insert(d, did);
+                }
+            }
+            m
+        });
+        map.get(&def_id).copied()
     }
 
     pub(crate) fn mark_bound(&mut self, def: DefId) {
@@ -79,6 +106,7 @@ impl CaptureScratch {
             let _ = self.seen_free.remove(idx);
         }
         self.work.clear();
+        self.seen_defaults.clear();
     }
 }
 
@@ -197,10 +225,11 @@ fn record_typed_call_captures(
     captures: &mut CaptureSet,
     scratch: &mut CaptureScratch,
 ) {
-    if let Some(def_id) = typed.selected_call(eid)
-        && inputs.outer_locals.contains_key(&def_id)
-    {
-        scratch.record_free(def_id, &mut captures.free_defs);
+    if let Some(def_id) = typed.selected_call(eid) {
+        if inputs.outer_locals.contains_key(&def_id) {
+            scratch.record_free(def_id, &mut captures.free_defs);
+        }
+        queue_omitted_default_captures(inputs, eid, def_id, scratch);
     }
     if let Some(holes) = typed.interp_holes(eid) {
         for hole in holes {
@@ -209,6 +238,37 @@ fn record_typed_call_captures(
             {
                 scratch.record_free(def_id, &mut captures.free_defs);
             }
+        }
+    }
+}
+
+fn queue_omitted_default_captures(
+    inputs: &CaptureInputs<'_>,
+    call_eid: ExprId,
+    callee_def: DefId,
+    scratch: &mut CaptureScratch,
+) {
+    let Some(decl_id) = scratch.local_fn_decl(inputs.ast, inputs.resolved, callee_def) else {
+        return;
+    };
+    let Some(Decl::Function { params, .. }) = inputs.ast.decl(decl_id) else {
+        return;
+    };
+    if !params.iter().any(|p| p.default.is_some()) {
+        return;
+    }
+    let (receiver, args): (Option<ExprId>, &[zed_syntax::ast::CallArg]) =
+        match inputs.ast.expr(call_eid) {
+            Some(Expr::Call { args, .. }) => (None, args.as_slice()),
+            Some(Expr::MethodCall { receiver, args, .. }) => (Some(*receiver), args.as_slice()),
+            Some(Expr::Field { receiver, .. }) => (Some(*receiver), &[]),
+            _ => return,
+        };
+    for src in match_call_args(params, false, receiver, args) {
+        if let ArgSource::Default(def_expr) = src
+            && scratch.seen_defaults.insert(def_expr)
+        {
+            scratch.work.push(CapWork::Expr(def_expr));
         }
     }
 }

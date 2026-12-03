@@ -5,7 +5,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use zed_intern::StringInterner;
+use zed_intern::{StringInterner, SymId};
 use zed_resolve::{
     CandidateSlice, DefId, DefKind, LexicalEnv, OverloadInterner, PreludeConfig, Resolution,
     ResolveError, ScopeKind, UnitId, Visibility, resolve_unit,
@@ -394,7 +394,46 @@ shadowed() -> int = {
         "Tier-1 local `choose` must still shadow outer overloads cleanly"
     );
 
-    // Exercise two-chain `CandidateView` methods on overlapping and disjoint UFCS sets.
+    // R5-04c: `CandidateSlice::from(Vec<DefId>)` must canonically sort & dedup
+    // so `contains()` (binary search) never contradicts `iter()`.
+    let unsorted = CandidateSlice::from(vec![DefId(9), DefId(2), DefId(9), DefId(5), DefId(2)]);
+    assert_eq!(unsorted.to_vec(), vec![DefId(2), DefId(5), DefId(9)]);
+    assert_eq!(unsorted.len(), 3);
+    assert_eq!(unsorted.first(), Some(&DefId(2)));
+    assert!(unsorted.contains(&DefId(2)));
+    assert!(unsorted.contains(&DefId(5)));
+    assert!(unsorted.contains(&DefId(9)));
+    assert!(!unsorted.contains(&DefId(4)));
+    assert_eq!(
+        unsorted.as_single_slice(),
+        Some(&[DefId(2), DefId(5), DefId(9)][..])
+    );
+    let sorted_via_iter: Vec<DefId> = (&unsorted).into_iter().copied().collect();
+    assert_eq!(sorted_via_iter, vec![DefId(2), DefId(5), DefId(9)]);
+
+    // Exercise `OverloadArena` metadata (`len`, `is_empty`, `values`, `push`, `entry_chains`).
+    let mut ov_meta = OverloadInterner::new();
+    let empty_arena = OverloadInterner::new().into_arena();
+    assert!(empty_arena.is_empty());
+    assert_eq!(empty_arena.len(), 0);
+    let _ = ov_meta.intern(SymId(7), vec![DefId(3), DefId(1)]);
+    let mut meta_arena = ov_meta.into_arena();
+    assert!(!meta_arena.is_empty());
+    assert_eq!(meta_arena.len(), 1);
+    let pushed_id = meta_arena.push(zed_resolve::OverloadSet {
+        name: SymId(8),
+        candidates: CandidateSlice::from(vec![DefId(11), DefId(4)]),
+    });
+    assert_eq!(meta_arena.len(), 2);
+    assert_eq!(
+        meta_arena.candidates_of(pushed_id),
+        vec![DefId(4), DefId(11)]
+    );
+    assert!(meta_arena.entry_chains(pushed_id).is_some());
+    assert_eq!(meta_arena.values().count(), 2);
+
+    // Exercise two-chain `CandidateView` methods on overlapping and disjoint UFCS sets
+    // against independent expected `DefId` sets (with negative controls).
     let (_, ufcs_res) = resolve_src(
         r#"
 struct A { v: int }
@@ -410,32 +449,205 @@ run(a: A, b: B) -> int = {
 "#,
     );
     assert!(ufcs_res.errors.is_empty(), "{:?}", ufcs_res.errors);
-    let mut saw_two_chain = false;
+    let expected_local_two_chain: Vec<DefId> = ufcs_res
+        .defs
+        .iter_enumerated()
+        .filter(|(_, info)| {
+            matches!(info.kind, DefKind::Method { .. })
+                || (info.kind == DefKind::Func && !info.is_top)
+        })
+        .map(|(d, _)| d)
+        .collect();
+    let expected_top_two_chain: Vec<DefId> = ufcs_res
+        .defs
+        .iter_enumerated()
+        .filter(|(_, info)| {
+            matches!(info.kind, DefKind::Method { .. })
+                || (info.kind == DefKind::Func
+                    && info.is_top
+                    && ufcs_res.def(DefId(0)).is_some()
+                    && info.span != Span::synthetic()
+                    && info.name
+                        == ufcs_res
+                            .defs
+                            .get(expected_local_two_chain[0])
+                            .map_or(SymId(0), |m| m.name))
+        })
+        .map(|(d, _)| d)
+        .collect();
+    let mut saw_local_two_chain = false;
+    let mut saw_top_two_chain = false;
+    let mut seen_views = Vec::new();
     for (_, r) in ufcs_res.expr_resolutions() {
         if let Resolution::Ufcs { candidates, .. } = r {
             let v = ufcs_res.overload_candidates(*candidates);
             let set = ufcs_res.overload_set(*candidates).expect("set");
             if v.as_single_slice().is_none() {
+                let expected = if v == expected_local_two_chain {
+                    saw_local_two_chain = true;
+                    &expected_local_two_chain
+                } else {
+                    saw_top_two_chain = true;
+                    &expected_top_two_chain
+                };
                 let mut h1 = DefaultHasher::new();
                 let mut h2 = DefaultHasher::new();
                 v.hash(&mut h1);
                 set.candidates.hash(&mut h2);
                 assert_eq!(h1.finish(), h2.finish());
-                assert_eq!(v, v);
-                assert_eq!(v, v.to_vec());
-                assert_eq!(v, v.to_vec().as_slice());
-                assert_eq!(set.candidates.len(), v.len());
-                assert_eq!(set.candidates.first(), v.first());
+                assert_eq!(v, *expected);
+                assert_eq!(v, expected.as_slice());
+                assert_eq!(v, set.candidates);
+                assert_ne!(v, vec![expected[0]]);
+                assert!(v.single().is_none());
+                assert_eq!(set.candidates.len(), expected.len());
+                assert_eq!(set.candidates.first(), expected.first());
                 let via_into_iter: Vec<_> = v.into_iter().copied().collect();
-                assert_eq!(via_into_iter, v.to_vec());
+                assert_eq!(via_into_iter, *expected);
                 let slice_via_with = v.with_slice(|s| s.to_vec());
-                assert_eq!(slice_via_with, via_into_iter);
-                assert!(v.len() >= 3);
+                assert_eq!(slice_via_with, *expected);
+                assert_eq!(v.len(), 3);
                 assert!(!format!("{v:?}").is_empty());
                 assert!(!format!("{:?}", set.candidates).is_empty());
-                saw_two_chain = true;
+                seen_views.push(v);
             }
         }
     }
-    assert!(saw_two_chain, "expected two-chain UFCS CandidateView");
+    assert!(
+        saw_local_two_chain,
+        "expected local two-chain UFCS CandidateView"
+    );
+    assert!(
+        saw_top_two_chain,
+        "expected top two-chain UFCS CandidateView"
+    );
+    assert_eq!(seen_views.len(), 2);
+    assert_ne!(seen_views[0], seen_views[1]);
+}
+
+#[test]
+fn manifest_tier4_prelude_merges_with_root_builtins_and_tier2_overloads() {
+    let mut interner = StringInterner::new();
+    let prel_src = r#"
+struct Tag { id: int }
+Utf8String(t: Tag) -> Utf8String = "tag";
+"#;
+    let app_src = r#"
+struct Custom { n: int }
+Utf8String(c: Custom) -> Utf8String = "custom";
+use_all(s: Utf8String, t: Tag, c: Custom) -> Utf8String = "${s}:${t}:${c}";
+shadow_local(t: Tag) -> Utf8String = {
+    local Utf8String(x: Tag) -> Utf8String = "local";
+    Utf8String(t)
+};
+"#;
+    let p_prel = parse_module(FileId(0), prel_src, &mut interner);
+    let p_app = parse_module(FileId(1), app_src, &mut interner);
+    assert!(p_prel.errors.is_empty(), "{:?}", p_prel.errors);
+    assert!(p_app.errors.is_empty(), "{:?}", p_app.errors);
+
+    let mut graph = zed_resolve::UnitGraph::new();
+    let u_prel = graph.add_unit(vec![interner.intern("std"), interner.intern("prel")]);
+    let u_app = graph.add_unit(vec![interner.intern("app")]);
+    let inputs = [
+        zed_resolve::WorkspaceUnitInput {
+            unit: u_prel,
+            arena: &p_prel.arena,
+            top_decls: &p_prel.top_decls,
+        },
+        zed_resolve::WorkspaceUnitInput {
+            unit: u_app,
+            arena: &p_app.arena,
+            top_decls: &p_app.top_decls,
+        },
+    ];
+    let builtin = PreludeConfig::standard(&mut interner);
+    let ws = zed_resolve::resolve_workspace_with_prelude(
+        &mut graph,
+        &inputs,
+        &interner,
+        &builtin,
+        &[u_prel],
+    );
+    assert!(ws.errors.is_empty(), "errors: {:?}", ws.errors);
+
+    let prel_res = ws.units.get(u_prel).expect("prel unit");
+    let app_res = ws.units.get(u_app).expect("app unit");
+    let prel_utf8 = prel_res
+        .decl_def(p_prel.top_decls[1])
+        .expect("prel Utf8String");
+    let app_utf8 = app_res
+        .decl_def(p_app.top_decls[1])
+        .expect("app Utf8String");
+    let builtin_utf8 = ws
+        .defs
+        .iter_enumerated()
+        .find(|(_, info)| {
+            info.scope == zed_resolve::ScopeId(0)
+                && interner.resolve(info.name) == Some("Utf8String")
+                && matches!(info.kind, DefKind::Prelude { is_func: true })
+        })
+        .map(|(d, _)| d)
+        .expect("root ScopeId(0) built-in Utf8String");
+
+    let mut saw_three_way = false;
+    let mut saw_local_shadow = false;
+    for raw in 0..u32::try_from(p_app.arena.expr_count()).unwrap_or(0) {
+        match app_res.expr_resolution(zed_syntax::ast::ExprId(raw)) {
+            Some(Resolution::Overload(sid)) => {
+                let cands = ws.overload_candidates(*sid);
+                if cands.contains(&builtin_utf8)
+                    && cands.contains(&prel_utf8)
+                    && cands.contains(&app_utf8)
+                {
+                    assert_eq!(cands.len(), 3);
+                    saw_three_way = true;
+                }
+            }
+            Some(Resolution::Single(d))
+                if ws.defs.get(*d).is_some_and(|info| {
+                    !info.is_top && interner.resolve(info.name) == Some("Utf8String")
+                }) =>
+            {
+                saw_local_shadow = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_three_way,
+        "manifest Tier-4 Utf8String(Tag) must merge with root ScopeId(0) built-in and Tier-2 Utf8String(Custom)"
+    );
+    assert!(
+        saw_local_shadow,
+        "Tier-1 local Utf8String must still shadow outer overloads cleanly"
+    );
+
+    // Non-local overload calling a later `local` sibling marks that `local` helper read
+    // at both block scope and top-level unit scope (0 false UnusedBinding errors).
+    let (i_pub_blk, res_pub_blk) = resolve_src(
+        r#"
+main() -> int {
+    f(x: int) -> int = f("hi") + x;
+    local f(s: Utf8String) -> int = s.len();
+    0
+}
+"#,
+    );
+    assert!(
+        unused_names(&i_pub_blk, &res_pub_blk.errors).is_empty(),
+        "public block overload calling later local sibling must mark it read: {:?}",
+        res_pub_blk.errors
+    );
+    let (i_pub_top, res_pub_top) = resolve_src(
+        r#"
+f(x: int) -> int = f("hi") + x;
+local f(s: Utf8String) -> int = s.len();
+"#,
+    );
+    assert!(
+        unused_names(&i_pub_top, &res_pub_top.errors).is_empty(),
+        "top-level public overload calling later local sibling must mark it read: {:?}",
+        res_pub_top.errors
+    );
 }

@@ -6,6 +6,8 @@
 //! zero RC heap leaks (`live_objects == 0`), stripped standalone AOT binaries
 //! `< 1 MB`, and zero compiler/kernel symbols in AOT artifacts.
 
+mod errs_norm;
+
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -212,19 +214,26 @@ fn verify_unit(
         &native.post_pe,
         &native.aot,
     )?;
-    if check_kernel && exact_wire_tags {
-        assert_parity(
-            "kernel vs JIT canonical",
-            &kernel_canonical,
-            &native.post_pe,
-        )?;
+    let errs_id = unit.interner.get("errs").map(|s| s.0);
+    let kernel_cmp = errs_id.map_or_else(
+        || kernel_canonical.clone(),
+        |eid| errs_norm::normalize_errs_set_canonical(&kernel_canonical, eid),
+    );
+    let errs_norm = kernel_cmp != kernel_canonical
+        && !native.post_pe.contains("arr:[")
+        && !kernel_cmp.contains("map:{");
+    if check_kernel && (exact_wire_tags || errs_norm) {
+        assert_parity("kernel vs JIT canonical", &kernel_cmp, &native.post_pe)?;
     }
-
     let (folded_values, pruned_branches) = unit
         .residual()
         .map_or((0, 0), |r| (r.folded_values, r.pruned_branches));
     Ok(OracleReport {
-        kernel_canonical,
+        kernel_canonical: if errs_norm {
+            kernel_cmp
+        } else {
+            kernel_canonical
+        },
         jit_pre_pe_canonical: native.pre_pe,
         jit_post_pe_canonical: native.post_pe,
         aot_canonical: native.aot,
@@ -315,7 +324,6 @@ fn run_native_tiers(
     };
     let pre_out = run_jit(unit, &pre_cfg, None)?;
     let (post_out, post_kernel) = run_jit_opt_kernel(unit, &post_cfg, None, decode_kernel)?;
-
     let tmp = TempDirGuard::new(tag)?;
     let exe_path = tmp.dir.join(&tmp.safe_tag);
     let build_cfg = BuildConfig {
@@ -339,23 +347,15 @@ fn run_native_tiers(
     })
 }
 
-#[cfg(test)]
-fn verify_aot_artifacts(
-    obj_bytes: &[u8],
-    linked_path: &std::path::Path,
-    strip_aot: bool,
-) -> Result<(), DriverError> {
-    verify_standalone_aot_hygiene(obj_bytes, linked_path, strip_aot)
-}
-
 pub(crate) fn exec_aot_stdout(path: &std::path::Path) -> Result<String, DriverError> {
-    let raw = exec_aot_raw(path)?;
-    decode_utf8_trimmed(raw.stdout)
+    decode_utf8_trimmed(exec_aot_raw(path)?.stdout)
 }
 
 pub(crate) fn decode_utf8_trimmed(bytes: Vec<u8>) -> Result<String, DriverError> {
-    let s = String::from_utf8(bytes).map_err(io_err)?;
-    Ok(s.trim_end_matches('\n').to_owned())
+    Ok(String::from_utf8(bytes)
+        .map_err(io_err)?
+        .trim_end_matches('\n')
+        .to_owned())
 }
 
 pub(crate) fn exec_aot_raw(path: &std::path::Path) -> Result<std::process::Output, DriverError> {
@@ -437,57 +437,58 @@ mod tests {
 
     #[test]
     fn oracle_helpers_diagnose_mismatch_and_bad_binary() {
-        let v1 = zed_kernel::Value::Int(zed_num::Int::from(1));
-        let v2 = zed_kernel::Value::Int(zed_num::Int::from(2));
+        let (v1, v2) = (
+            zed_kernel::Value::Int(zed_num::Int::from(1)),
+            zed_kernel::Value::Int(zed_num::Int::from(2)),
+        );
         assert!(verify_oracle_invariants(1, Some(&v1), Some(&v1), "1", "1", "1").is_ok());
         assert!(verify_oracle_invariants(1, None, None, "1", "1", "1").is_ok());
-        assert!(verify_oracle_invariants(2, None, None, "1", "1", "1").is_err());
-        assert!(verify_oracle_invariants(1, None, None, "1", "2", "1").is_err());
-        assert!(verify_oracle_invariants(1, None, None, "1", "1", "2").is_err());
-        assert!(verify_oracle_invariants(1, Some(&v1), Some(&v2), "1", "1", "1").is_err());
-
+        for bad in [
+            verify_oracle_invariants(2, None, None, "1", "1", "1"),
+            verify_oracle_invariants(1, None, None, "1", "2", "1"),
+            verify_oracle_invariants(1, None, None, "1", "1", "2"),
+            verify_oracle_invariants(1, Some(&v1), Some(&v2), "1", "1", "1"),
+            verify_port_replay_outputs("1", "2", b"a", b"a", b"b", b"b"),
+            verify_port_replay_outputs("1", "1", b"a", b"x", b"b", b"b"),
+            verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"y"),
+        ] {
+            assert!(bad.is_err());
+        }
         assert!(verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"b").is_ok());
-        assert!(verify_port_replay_outputs("1", "2", b"a", b"a", b"b", b"b").is_err());
-        assert!(verify_port_replay_outputs("1", "1", b"a", b"x", b"b", b"b").is_err());
-        assert!(verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"y").is_err());
-
         assert_eq!(decode_utf8_trimmed(b"ok\n".to_vec()).unwrap(), "ok");
         assert!(decode_utf8_trimmed(vec![0xFF]).is_err());
         assert!(exec_aot_stdout(Path::new("/nonexistent/zed_bin")).is_err());
         assert!(exec_aot_raw(Path::new("/bin/false")).is_err());
-
         let mut ok_u =
             compile_source("a.zed", "main() -> int = 1;\n", CompileConfig::default()).unwrap();
-        let kv = eval_kernel_value(&mut ok_u).unwrap();
-        assert_eq!(format_kernel_canonical(&kv, 64).unwrap(), "int:1");
+        assert_eq!(
+            format_kernel_canonical(&eval_kernel_value(&mut ok_u).unwrap(), 64).unwrap(),
+            "int:1"
+        );
         let mut cls_u = compile_source(
             "c.zed",
             "main() -> (int -> int) = (x: int) -> x;\n",
             CompileConfig::default(),
         )
         .unwrap();
-        let cls_v = eval_kernel_value(&mut cls_u).unwrap();
-        assert!(format_kernel_canonical(&cls_v, 64).is_err());
-        let mut no_main = compile_source("nm.zed", "x = 1;\n", CompileConfig::default()).unwrap();
-        assert!(eval_kernel_value(&mut no_main).is_err());
-        let mut arity_u = compile_source(
-            "ar.zed",
-            "main(x: int) -> int = x;\n",
-            CompileConfig::default(),
-        )
-        .unwrap();
-        assert!(eval_kernel_value(&mut arity_u).is_err());
-        let mut err_u =
-            compile_source("e.zed", "main() -> bool = 1;\n", CompileConfig::default()).unwrap();
-        assert!(eval_kernel_value(&mut err_u).is_err());
-
+        assert!(format_kernel_canonical(&eval_kernel_value(&mut cls_u).unwrap(), 64).is_err());
+        for (n, s) in [
+            ("nm.zed", "x = 1;\n"),
+            ("ar.zed", "main(x: int) -> int = x;\n"),
+            ("e.zed", "main() -> bool = 1;\n"),
+        ] {
+            assert!(
+                eval_kernel_value(&mut compile_source(n, s, CompileConfig::default()).unwrap())
+                    .is_err()
+            );
+        }
         let obj = emit_aot_object(&ok_u, &BuildConfig::new("/tmp/unused_aot")).unwrap();
         let tmp = TempDirGuard::new("elf_check").unwrap();
         let bogus = tmp.dir.join("bogus.bin");
         fs::write(&bogus, b"not-an-elf").unwrap();
-        assert!(verify_aot_artifacts(b"not-an-elf", &bogus, true).is_err());
-        assert!(verify_aot_artifacts(&obj.bytes, &tmp.dir.join("missing"), true).is_err());
-        assert!(verify_aot_artifacts(&obj.bytes, &bogus, true).is_err());
+        assert!(verify_standalone_aot_hygiene(b"not-an-elf", &bogus, true).is_err());
+        assert!(verify_standalone_aot_hygiene(&obj.bytes, &tmp.dir.join("missing"), true).is_err());
+        assert!(verify_standalone_aot_hygiene(&obj.bytes, &bogus, true).is_err());
         assert!(TempDirGuard::new("bad\0tag").is_err());
     }
 }

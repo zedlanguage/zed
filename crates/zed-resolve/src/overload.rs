@@ -6,16 +6,120 @@ mod slice;
 
 pub use self::slice::{CandidateIter, CandidateSlice, CandidateView};
 
-use std::sync::Arc;
-
-use zed_ds::Arena;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::model::{DefId, OverloadSet, OverloadSetId};
 
-/// Borrowed `(chain_list_id, prefix_slice)` descriptor inside an [`OverloadInterner`].
-pub(crate) type ChainSlice<'a> = (u32, &'a [DefId]);
+/// Borrowed `(chain_list_id, prefix_slice)` descriptor inside an
+/// [`OverloadInterner`] or [`OverloadArena`].
+pub type ChainSlice<'a> = (u32, &'a [DefId]);
+
+/// Zero-copy borrowed view of an interned overload set inside [`OverloadArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OverloadSetView<'a> {
+    /// Shared overload name.
+    pub name: SymId,
+    /// Zero-copy sorted, deduplicated candidate view.
+    pub candidates: CandidateView<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArenaEntry {
+    name: SymId,
+    list: u32,
+    len: u32,
+    second_list: Option<u32>,
+    second_len: u32,
+}
+
+/// Flat value-owned arena of interned overload sets backed by append-only
+/// `Vec<DefId>` candidate chains (`O(1)` time and `O(1)` memory per set).
+#[derive(Clone, Debug, Default)]
+pub struct OverloadArena {
+    chains: Vec<Vec<DefId>>,
+    entries: Vec<ArenaEntry>,
+}
+
+impl OverloadArena {
+    fn chain_slice(&self, list_id: u32, len: u32) -> &[DefId] {
+        self.chains.get(list_id as usize).map_or(&[], |defs| {
+            let end = (len as usize).min(defs.len());
+            &defs[..end]
+        })
+    }
+
+    fn view_entry(&self, entry: ArenaEntry) -> OverloadSetView<'_> {
+        let first = self.chain_slice(entry.list, entry.len);
+        let second = entry
+            .second_list
+            .map_or(&[][..], |l| self.chain_slice(l, entry.second_len));
+        OverloadSetView {
+            name: entry.name,
+            candidates: CandidateView::new(first, second),
+        }
+    }
+
+    /// Returns the number of interned overload sets in this arena.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the arena contains no overload sets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Borrows a zero-copy [`OverloadSetView`] by handle in `O(1)`.
+    #[must_use]
+    pub fn get(&self, id: OverloadSetId) -> Option<OverloadSetView<'_>> {
+        self.entries.get(id.index()).map(|&e| self.view_entry(e))
+    }
+
+    /// Borrows a zero-copy [`CandidateView`] by handle in `O(1)` (empty if missing).
+    #[must_use]
+    pub fn candidates_of(&self, id: OverloadSetId) -> CandidateView<'_> {
+        self.get(id).map_or(CandidateView::EMPTY, |v| v.candidates)
+    }
+
+    /// Returns up to two `(chain_id, prefix_slice)` descriptors for `id` in `O(1)`.
+    #[must_use]
+    pub fn entry_chains(
+        &self,
+        id: OverloadSetId,
+    ) -> Option<(ChainSlice<'_>, Option<ChainSlice<'_>>)> {
+        let entry = *self.entries.get(id.index())?;
+        let first = (entry.list, self.chain_slice(entry.list, entry.len));
+        let second = entry
+            .second_list
+            .map(|l| (l, self.chain_slice(l, entry.second_len)));
+        Some((first, second))
+    }
+
+    /// Appends an owned [`OverloadSet`] snapshot into the arena and returns its handle.
+    pub fn push(&mut self, set: OverloadSet) -> OverloadSetId {
+        let defs = set.candidates.into_vec();
+        let len = u32::try_from(defs.len()).unwrap_or(u32::MAX);
+        let list = u32::try_from(self.chains.len()).unwrap_or(u32::MAX);
+        self.chains.push(defs);
+        let id = OverloadSetId(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
+        self.entries.push(ArenaEntry {
+            name: set.name,
+            list,
+            len,
+            second_list: None,
+            second_len: 0,
+        });
+        id
+    }
+
+    /// Iterates over zero-copy [`OverloadSetView`] handles for every stored set.
+    pub fn values(&self) -> impl Iterator<Item = OverloadSetView<'_>> {
+        self.entries.iter().map(|&e| self.view_entry(e))
+    }
+}
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -257,31 +361,22 @@ impl OverloadInterner {
         })
     }
 
-    /// Consumes the interner and returns a flat arena sharing immutable
-    /// `Arc<[DefId]>` chain buffers in `O(1)` per interned set.
+    /// Consumes the interner and moves its flat `Vec<DefId>` chains directly
+    /// into an [`OverloadArena`] in `O(1)` per interned set.
     #[must_use]
-    pub fn into_arena(self) -> Arena<OverloadSetId, OverloadSet> {
-        let frozen: Vec<Arc<[DefId]>> = self
-            .chains
+    pub fn into_arena(self) -> OverloadArena {
+        let chains = self.chains.into_iter().map(|chain| chain.defs).collect();
+        let entries = self
+            .entries
             .into_iter()
-            .map(|chain| Arc::<[DefId]>::from(chain.defs))
-            .collect();
-        let empty = Arc::<[DefId]>::from([] as [DefId; 0]);
-        let mut arena = Arena::with_capacity(self.entries.len());
-        for entry in self.entries {
-            let first = Arc::clone(frozen.get(entry.list as usize).unwrap_or(&empty));
-            let candidates = match entry.second_list {
-                Some(sec) => {
-                    let second = Arc::clone(frozen.get(sec as usize).unwrap_or(&empty));
-                    CandidateSlice::from_shared_pair(first, entry.len, second, entry.second_len)
-                }
-                None => CandidateSlice::from_shared(first, entry.len),
-            };
-            let _ = arena.push(OverloadSet {
+            .map(|entry| ArenaEntry {
                 name: entry.name,
-                candidates,
-            });
-        }
-        arena
+                list: entry.list,
+                len: entry.len,
+                second_list: entry.second_list,
+                second_len: entry.second_len,
+            })
+            .collect();
+        OverloadArena { chains, entries }
     }
 }

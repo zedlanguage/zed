@@ -477,6 +477,10 @@ pub fn merge_failure_atoms(found: Vec<Value>, atoms: BuiltinAtoms) -> Value {
         if let Value::Atom { name, payload } = &atom
             && *name == atoms.errs
             && let [Value::Family(inner)] = payload.as_slice()
+            && !inner.is_empty()
+            && inner
+                .iter()
+                .all(|(k, v)| k == v && matches!(k, Value::Atom { .. }))
         {
             work.extend(inner.keys().cloned());
             continue;

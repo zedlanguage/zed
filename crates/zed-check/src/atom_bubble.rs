@@ -212,8 +212,38 @@ fn split_tagged_atom_arg(
     )
 }
 
+/// Extracts all atom member types that `merge_failure_atoms` may flatten out of
+/// `#errs(payload)` (flattening occurs strictly iff `payload` is a non-empty
+/// `Set` whose elements are all atoms).
+fn collect_errs_set_atoms(arena: &mut TypeArena, payload: TypeId, out: &mut Vec<TypeId>) {
+    let mut seen = FastHashSet::default();
+    let mut stack = vec![payload];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) || !arena.carriers(cur).contains(Carrier::Set) {
+            continue;
+        }
+        match arena.get(cur).cloned() {
+            Some(TypeNode::Set(inner)) => {
+                let inner_atoms = extract_atoms(arena, inner);
+                if inner_atoms != arena.never {
+                    out.push(inner_atoms);
+                }
+            }
+            Some(TypeNode::Union(ms) | TypeNode::Inter(ms)) => stack.extend(ms.iter().copied()),
+            Some(TypeNode::Diff(lhs, _)) => stack.push(lhs),
+            Some(TypeNode::Any | TypeNode::Neg(_)) => out.push(arena.any_atom),
+            _ => {}
+        }
+    }
+}
+
 /// Computes the exact failure-atom union produced when strict multi-operand
 /// primitives merge simultaneously failing operands via `merge_failure_atoms`.
+///
+/// Precondition: each entry of `operand_atoms` represents one runtime operand
+/// that may fail independently. Callers folding a multi-element collection
+/// (such as `rangeSummary`) must pass the element failure-atom type twice so
+/// simultaneous failure of `>= 2` elements is modeled soundly.
 #[must_use]
 pub fn merge_operand_atoms(
     arena: &mut TypeArena,
@@ -233,24 +263,27 @@ pub fn merge_operand_atoms(
     }
     let base_union = arena.union(present);
     let mut elem_parts = Vec::new();
-    // When >= 2 operands fail, `merge_failure_atoms` flattens `#errs` sets and
-    // unwraps any runtime singleton set to its bare member, including nested
-    // `#errs(Set(#errs(Set(...))))`.
+    // When >= 2 operands fail, `merge_failure_atoms` flattens non-empty all-atom
+    // `#errs` sets and unwraps any runtime singleton set to its bare member
+    // (including nested `#errs(Set(#errs(Set(...))))`), while keeping empty,
+    // non-set, or non-atom-bearing `#errs(payload)` values opaque.
     let mut with_bare = vec![base_union];
-    let mut seen = zed_hash::FastHashSet::default();
+    let mut seen = FastHashSet::default();
     let mut stack = vec![base_union];
     while let Some(cur) = stack.pop() {
         if !seen.insert(cur) {
             continue;
         }
         match arena.get(cur).cloned() {
-            Some(TypeNode::Union(ms)) => stack.extend(ms.iter().copied()),
+            Some(TypeNode::Union(ms) | TypeNode::Inter(ms)) => stack.extend(ms.iter().copied()),
+            Some(TypeNode::Diff(lhs, _)) => stack.push(lhs),
             Some(TypeNode::AtomPayload { tag, payload }) if tag == errs_sym => {
-                if let Some(TypeNode::Set(inner)) = arena.get(payload).cloned() {
+                elem_parts.push(cur);
+                let mut unwrapped = Vec::new();
+                collect_errs_set_atoms(arena, payload, &mut unwrapped);
+                for inner in unwrapped {
                     with_bare.push(inner);
                     stack.push(inner);
-                } else {
-                    elem_parts.push(arena.any_atom);
                 }
             }
             _ => elem_parts.push(cur),
@@ -348,22 +381,51 @@ mod tests {
             merge_operand_atoms(&mut arena, errs, &[errs_ok_only]),
             errs_ok_only
         );
+        // `#errs(Set(#ok)) + #ok` may unwrap `{#ok}` -> `#ok` OR keep empty `{}` opaque
+        // as `#errs({#errs({}), #ok})`.
+        let u_eo = arena.union([errs_ok_only, ok_ty]);
+        let set_eo = arena.set(u_eo);
+        let errs_eo = arena.atom_payload(errs, set_eo);
+        let exp_eo = arena.union([errs_ok_only, ok_ty, errs_eo]);
         assert_eq!(
             merge_operand_atoms(&mut arena, errs, &[errs_ok_only, ok_ty]),
-            arena.union([errs_ok_only, ok_ty])
+            exp_eo
         );
         assert_eq!(
             merge_operand_atoms(&mut arena, errs, &[errs_ok_only, errs_ok_only]),
-            arena.union([errs_ok_only, ok_ty])
+            exp_eo
         );
+        // Non-set `#errs(int)` never unwraps to bare atoms; stays opaque in `#errs(Set(...))`.
         let errs_non_set = arena.atom_payload(errs, int_ty);
         let merged_non_set = merge_operand_atoms(&mut arena, errs, &[errs_non_set, bad_ty]);
-        let u_any = arena.union([any_atom, bad_ty]);
-        let set_any = arena.set(u_any);
-        let errs_any = arena.atom_payload(errs, set_any);
-        assert_eq!(
-            merged_non_set,
-            arena.union([errs_non_set, bad_ty, errs_any])
-        );
+        let u_ns = arena.union([errs_non_set, bad_ty]);
+        let set_ns = arena.set(u_ns);
+        let errs_ns = arena.atom_payload(errs, set_ns);
+        assert_eq!(merged_non_set, arena.union([errs_non_set, bad_ty, errs_ns]));
+        // `#errs(Set(#ok) | Set(#bad))` and `#errs(Any)` unwrap bare atoms into `with_bare`.
+        let set_bad = arena.set(bad_ty);
+        let union_sets = arena.union([set_ok, set_bad]);
+        let errs_union_sets = arena.atom_payload(errs, union_sets);
+        let merged_us = merge_operand_atoms(&mut arena, errs, &[errs_union_sets, errs_union_sets]);
+        assert!(is_subtype(&arena, ok_ty, merged_us).unwrap_or(false));
+        assert!(is_subtype(&arena, bad_ty, merged_us).unwrap_or(false));
+        let any_ty = arena.any;
+        let errs_any_pay = arena.atom_payload(errs, any_ty);
+        let merged_any = merge_operand_atoms(&mut arena, errs, &[errs_any_pay, errs_any_pay]);
+        assert!(is_subtype(&arena, any_atom, merged_any).unwrap_or(false));
+        // `Diff` and `Inter` on `#errs` payload and operand unwrap cleanly too.
+        let diff_set = arena.diff(union_sets, set_bad);
+        let errs_diff = arena.atom_payload(errs, diff_set);
+        let merged_diff = merge_operand_atoms(&mut arena, errs, &[errs_diff, errs_diff]);
+        assert!(is_subtype(&arena, ok_ty, merged_diff).unwrap_or(false));
+        let inter_op = arena.inter([errs_union_sets, any_atom]);
+        let diff_op = arena.diff(errs_ok_only, bad_ty);
+        let merged_id = merge_operand_atoms(&mut arena, errs, &[inter_op, diff_op]);
+        assert!(is_subtype(&arena, ok_ty, merged_id).unwrap_or(false));
+        // `#errs(Set(int))` contains no atoms and must never unwrap `int`.
+        let set_int = arena.set(int_ty);
+        let errs_set_int = arena.atom_payload(errs, set_int);
+        let merged_si = merge_operand_atoms(&mut arena, errs, &[errs_set_int, errs_set_int]);
+        assert!(!is_subtype(&arena, int_ty, merged_si).unwrap_or(true));
     }
 }

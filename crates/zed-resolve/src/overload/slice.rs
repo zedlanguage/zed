@@ -1,10 +1,9 @@
-//! Zero-copy two-chain [`CandidateView`], [`CandidateIter`], and shared
-//! [`CandidateSlice`] storage for overload and UFCS candidate sets.
+//! Zero-copy two-chain [`CandidateView`], [`CandidateIter`], and canonically
+//! sorted owned [`CandidateSlice`] storage for overload and UFCS candidate sets.
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 use crate::model::DefId;
 
@@ -113,6 +112,20 @@ impl<'a> CandidateView<'a> {
         }
     }
 
+    /// Returns the sole candidate [`DefId`] in `O(1)` iff cardinality is `1`.
+    #[must_use]
+    pub fn single(self) -> Option<DefId> {
+        let mut it = self.iter();
+        let first = *it.next()?;
+        it.next().is_none().then_some(first)
+    }
+
+    /// Returns `self` (compatibility accessor matching [`CandidateSlice::view`]).
+    #[must_use]
+    pub const fn view(self) -> Self {
+        self
+    }
+
     /// Returns the smallest candidate [`DefId`] in `O(1)`.
     #[must_use]
     pub fn first(self) -> Option<&'a DefId> {
@@ -169,6 +182,15 @@ impl<'a> IntoIterator for CandidateView<'a> {
     }
 }
 
+impl<'a> IntoIterator for &CandidateView<'a> {
+    type Item = &'a DefId;
+    type IntoIter = CandidateIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl fmt::Debug for CandidateView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -206,60 +228,30 @@ impl Hash for CandidateView<'_> {
     }
 }
 
-/// Shared immutable candidate set backed by one or two `Arc<[DefId]>` chain
-/// prefixes in `O(1)` time and `O(1)` memory per interned set.
-#[derive(Clone)]
+/// Owned canonically sorted, deduplicated candidate set (`O(log n)` lookup,
+/// zero reference counting).
+#[derive(Clone, Default)]
 pub struct CandidateSlice {
-    first: Arc<[DefId]>,
-    first_len: u32,
-    second: Option<Arc<[DefId]>>,
-    second_len: u32,
+    defs: Vec<DefId>,
 }
 
 impl CandidateSlice {
+    /// Consumes this set and returns its canonically sorted, deduplicated vector.
     #[must_use]
-    pub(crate) fn from_shared(backing: Arc<[DefId]>, len: u32) -> Self {
-        let clamped = u32::try_from((len as usize).min(backing.len())).unwrap_or(u32::MAX);
-        Self {
-            first: backing,
-            first_len: clamped,
-            second: None,
-            second_len: 0,
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn from_shared_pair(
-        first: Arc<[DefId]>,
-        first_len: u32,
-        second: Arc<[DefId]>,
-        second_len: u32,
-    ) -> Self {
-        let fl = u32::try_from((first_len as usize).min(first.len())).unwrap_or(u32::MAX);
-        let sl = u32::try_from((second_len as usize).min(second.len())).unwrap_or(u32::MAX);
-        Self {
-            first,
-            first_len: fl,
-            second: Some(second),
-            second_len: sl,
-        }
+    pub(crate) fn into_vec(self) -> Vec<DefId> {
+        self.defs
     }
 
     /// Borrows a zero-copy [`CandidateView`] over this candidate set.
     #[must_use]
     pub fn view(&self) -> CandidateView<'_> {
-        let first = &self.first[..(self.first_len as usize).min(self.first.len())];
-        let second = match &self.second {
-            Some(buf) => &buf[..(self.second_len as usize).min(buf.len())],
-            None => &[],
-        };
-        CandidateView::new(first, second)
+        CandidateView::new(&self.defs, &[])
     }
 
-    /// Borrows a contiguous slice when backed by a single chain.
+    /// Borrows a contiguous slice of all unique candidates.
     #[must_use]
     pub fn as_single_slice(&self) -> Option<&[DefId]> {
-        self.view().as_single_slice()
+        Some(&self.defs)
     }
 
     /// Iterates over all unique candidates in canonical ascending [`DefId`] order.
@@ -271,47 +263,36 @@ impl CandidateSlice {
     /// Returns `true` when empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.view().is_empty()
+        self.defs.is_empty()
     }
 
     /// Returns the exact count of unique candidates.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.view().len()
+        self.defs.len()
     }
 
     /// Returns the smallest candidate [`DefId`].
     #[must_use]
     pub fn first(&self) -> Option<&DefId> {
-        self.view().first()
+        self.defs.first()
     }
 
-    /// Returns `true` when `target` is contained in this set.
+    /// Returns `true` when `target` is contained in this set (`O(log n)`).
     #[must_use]
     pub fn contains(&self, target: &DefId) -> bool {
-        self.view().contains(target)
+        self.defs.binary_search(target).is_ok()
     }
 
     /// Materializes all candidates into a sorted, deduplicated `Vec<DefId>`.
     #[must_use]
     pub fn to_vec(&self) -> Vec<DefId> {
-        self.view().to_vec()
+        self.defs.clone()
     }
 
     /// Invokes `f` with a contiguous `&[DefId]` view of this candidate set.
     pub fn with_slice<R>(&self, f: impl FnOnce(&[DefId]) -> R) -> R {
-        self.view().with_slice(f)
-    }
-}
-
-impl Default for CandidateSlice {
-    fn default() -> Self {
-        Self {
-            first: Arc::from([] as [DefId; 0]),
-            first_len: 0,
-            second: None,
-            second_len: 0,
-        }
+        f(&self.defs)
     }
 }
 
@@ -323,7 +304,7 @@ impl fmt::Debug for CandidateSlice {
 
 impl PartialEq for CandidateSlice {
     fn eq(&self, other: &Self) -> bool {
-        self.view() == other.view()
+        self.defs == other.defs
     }
 }
 
@@ -331,7 +312,7 @@ impl Eq for CandidateSlice {}
 
 impl PartialEq<Vec<DefId>> for CandidateSlice {
     fn eq(&self, other: &Vec<DefId>) -> bool {
-        self.view() == *other
+        self.defs == *other
     }
 }
 
@@ -351,13 +332,58 @@ impl<'a> IntoIterator for &'a CandidateSlice {
 }
 
 impl From<Vec<DefId>> for CandidateSlice {
-    fn from(defs: Vec<DefId>) -> Self {
-        let len = u32::try_from(defs.len()).unwrap_or(u32::MAX);
-        Self {
-            first: Arc::from(defs),
-            first_len: len,
-            second: None,
-            second_len: 0,
-        }
+    fn from(mut defs: Vec<DefId>) -> Self {
+        defs.sort_unstable();
+        defs.dedup();
+        Self { defs }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_view_and_slice_cover_empty_overlapping_and_single_chain_edges() {
+        let empty = CandidateView::EMPTY;
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.first(), None);
+        assert_eq!(empty.single(), None);
+        assert_eq!(empty.view(), empty);
+        assert_eq!(empty.as_single_slice(), Some(&[][..]));
+
+        let second_only = CandidateView::new(&[], &[DefId(4), DefId(8)]);
+        assert!(!second_only.is_empty());
+        assert_eq!(second_only.len(), 2);
+        assert_eq!(second_only.first(), Some(&DefId(4)));
+        assert_eq!(
+            second_only.as_single_slice(),
+            Some(&[DefId(4), DefId(8)][..])
+        );
+        assert_eq!(second_only.with_slice(|s| s.len()), 2);
+
+        let overlap = CandidateView::new(&[DefId(1), DefId(3), DefId(5)], &[DefId(2), DefId(3)]);
+        assert_eq!(overlap.len(), 4);
+        assert_eq!(overlap.first(), Some(&DefId(1)));
+        assert_eq!(
+            overlap.to_vec(),
+            vec![DefId(1), DefId(2), DefId(3), DefId(5)]
+        );
+        assert_eq!(overlap.with_slice(|s| s.to_vec()), overlap.to_vec());
+
+        let rev_disjoint = CandidateView::new(&[DefId(7)], &[DefId(1), DefId(2)]);
+        assert_eq!(rev_disjoint.len(), 3);
+        assert_eq!(rev_disjoint.first(), Some(&DefId(1)));
+
+        let empty_slice = CandidateSlice::default();
+        assert!(empty_slice.is_empty());
+        assert_eq!(empty_slice, CandidateSlice::default());
+        assert_eq!(empty_slice, Vec::<DefId>::new());
+        assert_eq!(empty_slice.with_slice(<[DefId]>::len), 0);
+        let filled = CandidateSlice::from(vec![DefId(9), DefId(3), DefId(9)]);
+        assert_eq!(filled, vec![DefId(3), DefId(9)]);
+        assert_eq!(filled.with_slice(|s| s.to_vec()), vec![DefId(3), DefId(9)]);
+        assert_eq!(filled.into_vec(), vec![DefId(3), DefId(9)]);
     }
 }
