@@ -444,11 +444,4 @@ impl RtHeap {
             }
         }
     }
-
-    /// Enqueues all owned child heap pointers of `ptr` onto the iterative drop worklist.
-    pub(crate) fn push_children(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag) {
-        let mut work = self.take_drop_work();
-        self.push_children_into(ptr, tag, &mut work);
-        self.restore_drop_work(work);
-    }
 }

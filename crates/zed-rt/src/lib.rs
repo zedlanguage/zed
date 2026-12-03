@@ -43,6 +43,11 @@ mod heartbeat_ctx;
 mod heartbeat_deque;
 mod heartbeat_job;
 mod heartbeat_pool;
+pub mod iter_drop;
+mod iter_drop_exit;
+mod iter_drop_raw;
+mod iter_drop_resources;
+mod iter_drop_retire;
 pub mod join;
 pub mod limits;
 pub mod objects;
@@ -114,6 +119,12 @@ pub use heartbeat::{
     HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler, HeartbeatStats,
     MAX_HEARTBEAT_WORKERS, MIN_DEQUE_CAPACITY, SplitResult, Steal, WorkStealer, WorkWorker,
     WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
+};
+pub use iter_drop::{
+    CYCLIC_TAG_COUNT, DrainStats, DropTelemetry, ExitReclaimError, ExitReclaimPolicy,
+    ExitReclaimReport, IntrusiveDropQueue, QuantumDropOutcome, ResourceError,
+    ResourceFinalizerRegistry, ResourceId, RetireEnqueueOutcome, RetireQueue, exit_reclaim_owned,
+    exit_reclaim_raw, layout_on_cycle,
 };
 pub use limits::{LimitError, LimitTracker, MainLimits};
 pub use owned::{OwnedWord, ReleaseError, WordRef};

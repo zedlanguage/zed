@@ -1,13 +1,15 @@
 //! Precise acyclic reference-counted heap with Perceus in-place reuse and
 //! iterative `O(1)`-stack deallocation.
 
-use std::alloc::{alloc, dealloc};
+use std::alloc::alloc;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
+use crate::iter_drop::{DropTelemetry, IntrusiveDropQueue};
 use crate::word::Word;
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -109,15 +111,15 @@ pub struct RtStats {
     pub peak_live_bytes: u64,
 }
 
-/// Precise reference-counted heap with iterative drop worklist and Perceus reuse.
+/// Precise reference-counted heap with zero-allocation intrusive drop and Perceus reuse.
 #[derive(Debug, Default)]
 pub struct RtHeap {
     heap_id: u64,
     stats: RtStats,
     max_live_bytes: Option<u64>,
-    drop_work: Vec<NonNull<RcHeader>>,
     atomic_freed_objects: AtomicU64,
     atomic_freed_bytes: AtomicU64,
+    _not_send_sync: PhantomData<*mut RcHeader>,
 }
 
 impl RtHeap {
@@ -136,9 +138,9 @@ impl RtHeap {
             heap_id: 0,
             stats,
             max_live_bytes: None,
-            drop_work: Vec::new(),
             atomic_freed_objects: AtomicU64::new(0),
             atomic_freed_bytes: AtomicU64::new(0),
+            _not_send_sync: PhantomData,
         }
     }
 
@@ -186,12 +188,11 @@ impl RtHeap {
         self.atomic_freed_bytes.fetch_add(bytes, Ordering::Release);
     }
 
-    pub(crate) fn take_drop_work(&mut self) -> Vec<NonNull<RcHeader>> {
-        std::mem::take(&mut self.drop_work)
-    }
-
-    pub(crate) fn restore_drop_work(&mut self, work: Vec<NonNull<RcHeader>>) {
-        self.drop_work = work;
+    #[inline]
+    pub(crate) fn record_direct_free(&mut self, bytes: u64) {
+        self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
+        self.stats.live_bytes = self.stats.live_bytes.saturating_sub(bytes);
+        self.stats.total_frees = self.stats.total_frees.saturating_add(1);
     }
 
     /// Returns the configured memory limit, if any.
@@ -312,12 +313,8 @@ impl RtHeap {
     }
 
     pub(crate) fn dec_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
-        if word.is_scalar() {
-            return Ok(());
-        }
-        let ptr = Self::ptr_of(word)?;
-        self.drop_work.push(ptr);
-        self.drain_drop_work()
+        let mut telemetry = DropTelemetry::default();
+        self.iter_drop_word_mut(word, &mut telemetry)
     }
 
     /// Allocates a raw header + trailing payload buffer with `refcount = 1`.
@@ -388,7 +385,8 @@ impl RtHeap {
                 (same, r.tag)
             };
             if can_reuse {
-                self.push_children(old_ptr, old_tag);
+                let mut queue = IntrusiveDropQueue::new();
+                self.release_children_for_reuse(old_ptr, old_tag, &mut queue)?;
                 let mut hdr = new_hdr;
                 hdr.refcount = 1;
                 #[expect(
@@ -401,7 +399,8 @@ impl RtHeap {
                 }
                 write_payload(old_ptr);
                 self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
-                self.drain_drop_work()?;
+                let mut telemetry = DropTelemetry::default();
+                self.drain_intrusive_queue_mut(&mut queue, &mut telemetry)?;
                 return Ok(Self::word_from_ptr(old_ptr));
             }
         }
@@ -412,57 +411,5 @@ impl RtHeap {
         write_payload(fresh);
         self.release_live(old);
         Ok(Self::word_from_ptr(fresh))
-    }
-
-    fn drain_drop_work(&mut self) -> Result<(), RtError> {
-        while let Some(mut ptr) = self.drop_work.pop() {
-            let raw = Self::rc_load_raw(ptr);
-            if rc_is_atomic(raw) {
-                if let Err(e) = self.dec_rc_atomic_ptr(ptr) {
-                    self.drop_work.clear();
-                    return Err(e);
-                }
-                continue;
-            }
-            #[expect(
-                unsafe_code,
-                reason = "validating non-atomic header refcount and layout before mutating or freeing"
-            )]
-            // SAFETY: `ptr` is non-atomic and owned by `&mut self`.
-            let (tag, layout) = unsafe {
-                let hdr = ptr.as_mut();
-                if let Err(e) =
-                    check_rc_live(hdr.refcount, "double free detected (refcount already zero)")
-                {
-                    self.drop_work.clear();
-                    return Err(e);
-                }
-                if hdr.refcount == u64::MAX {
-                    continue;
-                } else if hdr.refcount > 1 {
-                    hdr.refcount -= 1;
-                    continue;
-                }
-                let layout = match object_layout(hdr.tag, hdr.cap) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        self.drop_work.clear();
-                        return Err(e);
-                    }
-                };
-                hdr.refcount = 0;
-                (hdr.tag, layout)
-            };
-            self.push_children(ptr, tag);
-            #[expect(unsafe_code, reason = "deallocating RC block whose refcount hit zero")]
-            // SAFETY: `ptr` was allocated via `alloc_raw` with the exact same `layout`.
-            unsafe {
-                dealloc(ptr.as_ptr().cast::<u8>(), layout)
-            };
-            self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
-            self.stats.live_bytes = self.stats.live_bytes.saturating_sub(layout.size() as u64);
-            self.stats.total_frees = self.stats.total_frees.saturating_add(1);
-        }
-        Ok(())
     }
 }

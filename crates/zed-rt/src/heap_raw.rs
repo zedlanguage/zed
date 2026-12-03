@@ -64,7 +64,7 @@ pub enum RtError {
 
 pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<RcHeader>();
 pub(crate) const HEADER_ALIGN: usize = std::mem::align_of::<RcHeader>();
-const CLOSURE_WORDS_OFFSET: usize = HEADER_SIZE + std::mem::size_of::<u64>();
+pub(crate) const CLOSURE_WORDS_OFFSET: usize = HEADER_SIZE + std::mem::size_of::<u64>();
 
 const _: () = {
     assert!(HEADER_SIZE == 24);

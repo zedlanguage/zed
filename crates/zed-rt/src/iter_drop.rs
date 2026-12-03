@@ -1,0 +1,398 @@
+//! Zero-allocation iterative teardown, amortized heartbeat retire queue, and
+//! `EXIT-nofree` / DAG-postorder resource finalization (`design/05-01 §2.9`).
+//!
+//! # Architecture
+//! - [`layout_on_cycle`] classifies strictly acyclic leaf tags (`BigInt`, `RopeLeaf`,
+//!   `BytesBuf`, `Range`) so they bypass the intrusive queue completely with zero overhead.
+//! - [`IntrusiveDropQueue`] repurposes the dead `rc == 0` header word of exclusively
+//!   owned cyclic/container heap objects as an intrusive singly-linked next pointer,
+//!   performing **zero heap allocation** during teardown (100% OOM-safe).
+//! - Heterogeneous mutual recursion uses a stack-allocated `DropQueueFrame` chain
+//!   (`outer`) whose depth is strictly bounded by [`CYCLIC_TAG_COUNT`] (`14`), never
+//!   by object nesting depth.
+//! - [`RetireQueue`] defers large roots on the same zero-allocation intrusive chain for
+//!   bounded-quantum (`drain_quantum`) and budget-backpressure (`drain_until_under_budget`)
+//!   reclamation.
+//! - [`ExitReclaimPolicy`] and [`ResourceFinalizerRegistry`] provide deterministic
+//!   DAG-postorder explicit-resource finalization paired with either `O(1)` `EXIT-nofree`
+//!   or leak-verifying full teardown (`live_objects == 0 && live_bytes == 0`).
+
+use std::alloc::Layout;
+use std::ptr::NonNull;
+
+use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
+use crate::heap_raw::object_layout;
+use crate::iter_drop_raw::{
+    ChildSource, dealloc_dead_node, dec_header_atomic_raw, dec_header_mut_raw,
+    extract_child_source, read_indexed_child_word,
+};
+use crate::word::Word;
+
+pub use crate::iter_drop_exit::{
+    ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, exit_reclaim_owned, exit_reclaim_raw,
+};
+pub use crate::iter_drop_raw::IntrusiveDropQueue;
+pub use crate::iter_drop_resources::{ResourceError, ResourceFinalizerRegistry, ResourceId};
+pub use crate::iter_drop_retire::{
+    DrainStats, QuantumDropOutcome, RetireEnqueueOutcome, RetireQueue,
+};
+
+/// Number of distinct [`ObjTag`] variants that may contain child heap pointers.
+///
+/// Heterogeneous mutual recursion in the stack-allocated `DropQueue.outer` chain is
+/// strictly bounded by this constant (`14`), independent of runtime value depth.
+pub const CYCLIC_TAG_COUNT: usize = 14;
+
+/// Returns `true` iff heap objects with `tag` may reference child heap objects and
+/// therefore participate in iterative teardown via [`IntrusiveDropQueue`].
+///
+/// Strictly acyclic leaf tags (`BigInt`, `RopeLeaf`, `BytesBuf`, `Range`) return
+/// `false` and bypass the intrusive queue completely with zero overhead.
+#[inline]
+#[must_use]
+pub const fn layout_on_cycle(tag: ObjTag) -> bool {
+    match tag {
+        ObjTag::BigInt | ObjTag::RopeLeaf | ObjTag::BytesBuf | ObjTag::Range => false,
+        ObjTag::RopeConcat
+        | ObjTag::Tuple
+        | ObjTag::Array
+        | ObjTag::AtomPayload
+        | ObjTag::Closure
+        | ObjTag::Record
+        | ObjTag::PVecRoot
+        | ObjTag::PVecNode
+        | ObjTag::PMapNode
+        | ObjTag::PMap
+        | ObjTag::PSet
+        | ObjTag::BytesSlice
+        | ObjTag::PamSeq
+        | ObjTag::PamSeqNode => true,
+    }
+}
+
+/// Summary counters recorded during a zero-allocation iterative teardown pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DropTelemetry {
+    /// Total heap objects freed during this teardown call.
+    pub freed_objects: u64,
+    /// Total heap bytes freed during this teardown call.
+    pub freed_bytes: u64,
+    /// Acyclic leaf objects freed directly without touching the intrusive queue.
+    pub acyclic_bypassed: u64,
+    /// Cyclic/container objects linked through the dead-`rc` intrusive queue.
+    pub queued_nodes: u64,
+    /// Maximum depth of the stack-allocated `DropQueue.outer` kind chain (`<= CYCLIC_TAG_COUNT`).
+    pub max_outer_depth: u8,
+}
+
+trait DropBackend {
+    fn dec_to_dead(&mut self, ptr: NonNull<RcHeader>) -> Result<Option<(ObjTag, Layout)>, RtError>;
+    fn record_free(&mut self, bytes: u64);
+}
+
+struct MutDropBackend<'a>(&'a mut RtHeap);
+
+impl DropBackend for MutDropBackend<'_> {
+    #[inline]
+    fn dec_to_dead(&mut self, ptr: NonNull<RcHeader>) -> Result<Option<(ObjTag, Layout)>, RtError> {
+        dec_header_mut_raw(ptr)
+    }
+
+    #[inline]
+    fn record_free(&mut self, bytes: u64) {
+        self.0.record_direct_free(bytes);
+    }
+}
+
+struct AtomicDropBackend<'a>(&'a RtHeap);
+
+impl DropBackend for AtomicDropBackend<'_> {
+    #[inline]
+    fn dec_to_dead(&mut self, ptr: NonNull<RcHeader>) -> Result<Option<(ObjTag, Layout)>, RtError> {
+        dec_header_atomic_raw(ptr)
+    }
+
+    #[inline]
+    fn record_free(&mut self, bytes: u64) {
+        self.0.record_atomic_free(bytes);
+    }
+}
+
+/// Safe stack-chain interface for heterogeneous mutual recursion (`DropQueue.outer`),
+/// bounded strictly by [`CYCLIC_TAG_COUNT`] (`14`) frames.
+trait DropFrameChain {
+    fn enqueue_for_kind(&mut self, kind: ObjTag, ptr: NonNull<RcHeader>) -> bool;
+}
+
+struct DropQueueFrame<'a> {
+    kind: ObjTag,
+    depth: u8,
+    queue: IntrusiveDropQueue,
+    outer: Option<&'a mut dyn DropFrameChain>,
+}
+
+impl DropFrameChain for DropQueueFrame<'_> {
+    fn enqueue_for_kind(&mut self, kind: ObjTag, ptr: NonNull<RcHeader>) -> bool {
+        if self.kind == kind {
+            self.queue.push_dead(ptr);
+            true
+        } else {
+            self.outer
+                .as_deref_mut()
+                .is_some_and(|parent| parent.enqueue_for_kind(kind, ptr))
+        }
+    }
+}
+
+fn free_acyclic_leaf<B: DropBackend>(
+    backend: &mut B,
+    ptr: NonNull<RcHeader>,
+    layout: Layout,
+    telemetry: &mut DropTelemetry,
+) {
+    let bytes = layout.size() as u64;
+    dealloc_dead_node(ptr, layout);
+    backend.record_free(bytes);
+    telemetry.freed_objects += 1;
+    telemetry.freed_bytes += bytes;
+    telemetry.acyclic_bypassed += 1;
+}
+
+fn handle_child_word<B: DropBackend>(
+    backend: &mut B,
+    word: Word,
+    frame: &mut DropQueueFrame<'_>,
+    telemetry: &mut DropTelemetry,
+) -> Result<(), RtError> {
+    let Some(child) = RtHeap::opt_ptr(word) else {
+        return Ok(());
+    };
+    let Some((child_tag, child_layout)) = backend.dec_to_dead(child)? else {
+        return Ok(());
+    };
+    if !layout_on_cycle(child_tag) {
+        free_acyclic_leaf(backend, child, child_layout, telemetry);
+        return Ok(());
+    }
+    if child_tag == frame.kind {
+        frame.queue.push_dead(child);
+        telemetry.queued_nodes += 1;
+    } else if frame
+        .outer
+        .as_deref_mut()
+        .is_some_and(|outer| outer.enqueue_for_kind(child_tag, child))
+    {
+        telemetry.queued_nodes += 1;
+    } else {
+        let next_depth = frame.depth + 1;
+        drop_frame(
+            backend,
+            child,
+            child_tag,
+            child_layout,
+            Some(frame),
+            next_depth,
+            telemetry,
+        )?;
+    }
+    Ok(())
+}
+
+fn drop_frame<B: DropBackend>(
+    backend: &mut B,
+    first_ptr: NonNull<RcHeader>,
+    kind: ObjTag,
+    first_layout: Layout,
+    outer: Option<&mut dyn DropFrameChain>,
+    depth: u8,
+    telemetry: &mut DropTelemetry,
+) -> Result<(), RtError> {
+    debug_assert!((depth as usize) <= CYCLIC_TAG_COUNT);
+    if depth > telemetry.max_outer_depth {
+        telemetry.max_outer_depth = depth;
+    }
+    let mut frame = DropQueueFrame {
+        kind,
+        depth,
+        queue: IntrusiveDropQueue::new(),
+        outer,
+    };
+    let mut cur = (first_ptr, first_layout);
+    loop {
+        let (ptr, layout) = cur;
+        let bytes = layout.size() as u64;
+        match extract_child_source(ptr, kind) {
+            ChildSource::Inline { words, len } => {
+                dealloc_dead_node(ptr, layout);
+                backend.record_free(bytes);
+                telemetry.freed_objects += 1;
+                telemetry.freed_bytes += bytes;
+                for &w in &words[..len] {
+                    handle_child_word(backend, w, &mut frame, telemetry)?;
+                }
+            }
+            ChildSource::Indexed {
+                kind: idx_kind,
+                len,
+            } => {
+                for idx in 0..len {
+                    let w = read_indexed_child_word(ptr, idx_kind, idx);
+                    handle_child_word(backend, w, &mut frame, telemetry)?;
+                }
+                dealloc_dead_node(ptr, layout);
+                backend.record_free(bytes);
+                telemetry.freed_objects += 1;
+                telemetry.freed_bytes += bytes;
+            }
+        }
+        let Some(next_ptr) = frame.queue.pop_dead() else {
+            return Ok(());
+        };
+        let next_cap = RtHeap::header_cap_raw(next_ptr);
+        let next_layout = object_layout(kind, next_cap)?;
+        cur = (next_ptr, next_layout);
+    }
+}
+
+fn drop_root_ptr<B: DropBackend>(
+    backend: &mut B,
+    ptr: NonNull<RcHeader>,
+    telemetry: &mut DropTelemetry,
+) -> Result<(), RtError> {
+    let Some((tag, layout)) = backend.dec_to_dead(ptr)? else {
+        return Ok(());
+    };
+    if !layout_on_cycle(tag) {
+        free_acyclic_leaf(backend, ptr, layout, telemetry);
+        return Ok(());
+    }
+    drop_frame(backend, ptr, tag, layout, None, 1, telemetry)
+}
+
+impl RtHeap {
+    /// Decrements `word` using zero-allocation intrusive teardown and records telemetry.
+    pub(crate) fn iter_drop_word_mut(
+        &mut self,
+        word: Word,
+        telemetry: &mut DropTelemetry,
+    ) -> Result<(), RtError> {
+        if word.is_scalar() {
+            return Ok(());
+        }
+        let ptr = Self::ptr_of(word)?;
+        let mut backend = MutDropBackend(self);
+        drop_root_ptr(&mut backend, ptr, telemetry)
+    }
+
+    /// Atomically decrements `ptr` using a stack-local zero-allocation intrusive queue.
+    pub(crate) fn iter_drop_ptr_atomic(
+        &self,
+        ptr: NonNull<RcHeader>,
+        telemetry: &mut DropTelemetry,
+    ) -> Result<(), RtError> {
+        let mut backend = AtomicDropBackend(self);
+        drop_root_ptr(&mut backend, ptr, telemetry)
+    }
+
+    /// Decrements all child pointers of a uniquely owned object about to be overwritten
+    /// in place during Perceus reuse, linking dead cyclic children into `queue` with zero
+    /// heap allocation (freeing dead acyclic leaves immediately).
+    pub(crate) fn release_children_for_reuse(
+        &mut self,
+        ptr: NonNull<RcHeader>,
+        tag: ObjTag,
+        queue: &mut IntrusiveDropQueue,
+    ) -> Result<(), RtError> {
+        let mut tel = DropTelemetry::default();
+        match extract_child_source(ptr, tag) {
+            ChildSource::Inline { words, len } => {
+                for &w in &words[..len] {
+                    self.release_reused_child(w, queue, &mut tel)?;
+                }
+            }
+            ChildSource::Indexed { kind, len } => {
+                for idx in 0..len {
+                    let w = read_indexed_child_word(ptr, kind, idx);
+                    self.release_reused_child(w, queue, &mut tel)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_reused_child(
+        &mut self,
+        word: Word,
+        queue: &mut IntrusiveDropQueue,
+        telemetry: &mut DropTelemetry,
+    ) -> Result<(), RtError> {
+        let Some(child) = Self::opt_ptr(word) else {
+            return Ok(());
+        };
+        let mut backend = MutDropBackend(self);
+        let Some((child_tag, child_layout)) = backend.dec_to_dead(child)? else {
+            return Ok(());
+        };
+        if !layout_on_cycle(child_tag) {
+            free_acyclic_leaf(&mut backend, child, child_layout, telemetry);
+        } else {
+            queue.push_dead(child);
+        }
+        Ok(())
+    }
+
+    /// Drains all dead cyclic objects linked in `queue` with zero heap allocation.
+    pub(crate) fn drain_intrusive_queue_mut(
+        &mut self,
+        queue: &mut IntrusiveDropQueue,
+        telemetry: &mut DropTelemetry,
+    ) -> Result<(), RtError> {
+        let mut backend = MutDropBackend(self);
+        while let Some(ptr) = queue.pop_dead() {
+            let tag = Self::header_tag_raw(ptr);
+            let cap = Self::header_cap_raw(ptr);
+            let layout = object_layout(tag, cap)?;
+            drop_frame(&mut backend, ptr, tag, layout, None, 1, telemetry)?;
+        }
+        Ok(())
+    }
+
+    /// Decrements the reference count of `word` via zero-allocation intrusive teardown
+    /// and returns detailed [`DropTelemetry`].
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by
+    /// `self` with one owned reference count transferred to this call.
+    #[expect(
+        unsafe_code,
+        reason = "public unsafe-contract raw-Word drop entrypoint returning DropTelemetry"
+    )]
+    pub unsafe fn dec_rc_with_telemetry(&mut self, word: Word) -> Result<DropTelemetry, RtError> {
+        let mut telemetry = DropTelemetry::default();
+        self.iter_drop_word_mut(word, &mut telemetry)?;
+        Ok(telemetry)
+    }
+
+    /// Atomically decrements the reference count of `word` via zero-allocation intrusive
+    /// teardown and returns detailed [`DropTelemetry`].
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by
+    /// `self` with one owned reference count transferred to this call.
+    #[expect(
+        unsafe_code,
+        reason = "public unsafe-contract shared raw-Word atomic drop entrypoint returning DropTelemetry"
+    )]
+    pub unsafe fn dec_rc_atomic_with_telemetry(
+        &self,
+        word: Word,
+    ) -> Result<DropTelemetry, RtError> {
+        let mut telemetry = DropTelemetry::default();
+        if word.is_scalar() {
+            return Ok(telemetry);
+        }
+        let ptr = Self::ptr_of(word)?;
+        self.iter_drop_ptr_atomic(ptr, &mut telemetry)?;
+        Ok(telemetry)
+    }
+}

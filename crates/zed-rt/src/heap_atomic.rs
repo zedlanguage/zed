@@ -9,12 +9,11 @@
 //!   updates use `Relaxed` atomic `fetch_add` / `AcqRel` atomic `fetch_sub` with
 //!   an `Acquire` fence before deallocation.
 
-use std::alloc::dealloc;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
-use crate::heap_raw::object_layout;
+use crate::iter_drop::DropTelemetry;
 use crate::pvec::{PVEC_BITS, PVEC_MASK, pvec_tail_offset};
 use crate::word::Word;
 
@@ -179,54 +178,11 @@ impl RtHeap {
     }
 
     /// Atomically decrements the refcount of `root`, iteratively reclaiming any
-    /// subtrees whose reference count reaches zero with an `Acquire` fence.
-    ///
-    /// Takes zero heap allocations on the common fast path (`prev_count > 1`).
+    /// subtrees whose reference count reaches zero with an `Acquire` fence and
+    /// zero heap allocation via [`crate::IntrusiveDropQueue`].
     pub(crate) fn dec_rc_atomic_ptr(&self, root: NonNull<RcHeader>) -> Result<(), RtError> {
-        let mut work: Vec<NonNull<RcHeader>> = Vec::new();
-        let mut cur = Some(root);
-        while let Some(ptr) = cur {
-            let raw = Self::rc_load_raw(ptr);
-            if raw != u64::MAX {
-                check_rc_live(raw, "double free detected (refcount already zero)")?;
-                #[expect(
-                    unsafe_code,
-                    reason = "AcqRel atomic decrement on live RcHeader::refcount"
-                )]
-                // SAFETY: Caller transferred one live reference to `ptr`.
-                let prev = unsafe {
-                    AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount)
-                        .fetch_sub(1, Ordering::AcqRel)
-                };
-                if rc_count_of(prev) == 1 {
-                    fence(Ordering::Acquire);
-                    let tag = Self::header_tag_raw(ptr);
-                    let cap = Self::header_cap_raw(ptr);
-                    let layout = object_layout(tag, cap)?;
-                    #[expect(
-                        unsafe_code,
-                        reason = "clearing refcount to zero after exclusive atomic Acquire fence"
-                    )]
-                    // SAFETY: `prev` count was 1 and `Acquire` fence synchronized all prior readers.
-                    unsafe {
-                        AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount)
-                            .store(0, Ordering::Relaxed);
-                    }
-                    self.push_children_into(ptr, tag, &mut work);
-                    #[expect(
-                        unsafe_code,
-                        reason = "deallocating atomically refcounted block whose refcount hit zero"
-                    )]
-                    // SAFETY: `ptr` was allocated with `layout` and now has zero remaining references.
-                    unsafe {
-                        dealloc(ptr.as_ptr().cast::<u8>(), layout);
-                    }
-                    self.record_atomic_free(layout.size() as u64);
-                }
-            }
-            cur = work.pop();
-        }
-        Ok(())
+        let mut telemetry = DropTelemetry::default();
+        self.iter_drop_ptr_atomic(root, &mut telemetry)
     }
 
     /// Atomically decrements the refcount of `word` (no-op for scalars).

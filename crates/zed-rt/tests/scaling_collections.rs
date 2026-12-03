@@ -308,8 +308,8 @@ fn zed_rt_collections_scaling_suite() {
     .unwrap();
     assert_preferred_scaling(&r_push, BytesExpectation::MustAllocate, PREFERRED_RATIO);
 
-    // Collection size AND update count both scale `2_048 -> 16_384` with 0 RtHeap allocs
-    // (only O(log_32 n) bytes for RtHeap::drop_work stack during final teardown).
+    // Collection size AND update count both scale `2_048 -> 16_384` with strictly zero
+    // allocations (`0 -> 0` B, including zero-allocation intrusive teardown).
     let r_pvec_uniq = check_scaling_fresh(
         "rt_pvec_perceus_unique_set",
         2_048,
@@ -318,7 +318,7 @@ fn zed_rt_collections_scaling_suite() {
         |fixture| run_pvec_perceus_unique_set(fixture).unwrap(),
     )
     .unwrap();
-    assert_preferred_scaling(&r_pvec_uniq, BytesExpectation::MustAllocate, 3.0);
+    assert_preferred_scaling(&r_pvec_uniq, BytesExpectation::ExpectZero, 3.0);
 
     // Shared persistent `pvec_set` scaled by **collection size `N` (`2_048 -> 16_384`)**
     // at fixed 4_000 updates: proves genuine `O(log_32 N)` structural sharing (`<= 2.0x`
@@ -369,8 +369,8 @@ fn zed_rt_collections_scaling_suite() {
     );
 
     // Perceus unique `pmap_insert` scaled by **map size `N` (`2_048 -> 16_384`)** at fixed
-    // 16_000 updates with 0 RtHeap allocs: proves genuine `O(log N)` AVL descent (`<= 2.0x`
-    // work & bytes — any `O(N)` full-copy or linear scan explodes to `~8.0x` and fails!).
+    // 16_000 updates with strictly zero allocations (`0 -> 0` B): proves genuine `O(log N)`
+    // AVL descent (`<= 2.0x` work — any `O(N)` full-copy or linear scan explodes to `~8.0x`).
     let r_pmap_uniq_size = check_scaling_fresh(
         "rt_pmap_perceus_unique_update_by_size",
         2_048,
@@ -379,7 +379,7 @@ fn zed_rt_collections_scaling_suite() {
         |fixture| run_pmap_perceus_unique_update_ops(fixture, 16_000).unwrap(),
     )
     .unwrap();
-    assert_preferred_scaling(&r_pmap_uniq_size, BytesExpectation::MustAllocate, 2.0);
+    assert_preferred_scaling(&r_pmap_uniq_size, BytesExpectation::ExpectZero, 2.0);
     assert!(
         r_pmap_uniq_size.work_ratio <= 2.0,
         "unique pmap_insert must be sublinear O(log N) in map size: {:.2}x",
@@ -387,7 +387,7 @@ fn zed_rt_collections_scaling_suite() {
     );
 
     // Perceus unique `pmap_insert` scaled by **operation count (`4_000 -> 32_000`)** on a
-    // 2_048-entry map with 0 RtHeap allocs (`<= 9.0x` work, `1.0x` bytes).
+    // 2_048-entry map with strictly zero allocations (`<= 9.0x` work, `0 -> 0` B).
     let r_pmap_uniq_ops = check_scaling_fresh(
         "rt_pmap_perceus_unique_update_ops",
         4_000,
@@ -396,7 +396,7 @@ fn zed_rt_collections_scaling_suite() {
         |(fixture, ops)| run_pmap_perceus_unique_update_ops(fixture, ops).unwrap(),
     )
     .unwrap();
-    assert_preferred_scaling(&r_pmap_uniq_ops, BytesExpectation::MustAllocate, 2.0);
+    assert_preferred_scaling(&r_pmap_uniq_ops, BytesExpectation::ExpectZero, 2.0);
 
     let r_pset = check_scaling_allocating(
         "rt_pset_algebra",
@@ -409,7 +409,7 @@ fn zed_rt_collections_scaling_suite() {
     assert_preferred_scaling(&r_pset, BytesExpectation::MustAllocate, PREFERRED_RATIO);
 
     // Backing buffer (16 KiB -> 128 KiB) AND slice ops (4_096 -> 32_768) both scale 8x
-    // with 0 RtHeap allocs (only O(1) 32B RtHeap::drop_work during final teardown -> 1.00x).
+    // with strictly zero allocations (`0 -> 0` B, including zero-allocation intrusive teardown).
     let r_bytes = check_scaling_fresh(
         "rt_bytes_zero_copy_reuse_slice",
         4_096,
@@ -418,7 +418,7 @@ fn zed_rt_collections_scaling_suite() {
         |fixture| run_bytes_zero_copy_reuse_slice(fixture).unwrap(),
     )
     .unwrap();
-    assert_preferred_scaling(&r_bytes, BytesExpectation::MustAllocate, 1.15);
+    assert_preferred_scaling(&r_bytes, BytesExpectation::ExpectZero, 1.15);
 
     let r_range = check_scaling_allocating(
         "rt_range_index_and_iter",
