@@ -325,7 +325,13 @@ impl LexicalEnv {
             if overloadable
                 && top.overloadable
                 && !top.ambiguous
-                && can_merge_cross_scope_overloads(&self.scopes, top.scope, scope)
+                && can_merge_cross_scope_overloads(
+                    &self.scopes,
+                    &self.defs,
+                    &self.overloads,
+                    *top,
+                    scope,
+                )
             {
                 let (list_id, len) = self.overloads.append_or_fork(top.list_id, top.len, def_id);
                 stack.push(ValEntry::new(scope, list_id, len, true));

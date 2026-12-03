@@ -1,0 +1,420 @@
+//! Source-level interior-mutability guard for `xtask check-dag` (`RUST_STANDARDS.md §3`).
+//!
+//! Scans production `src/` files of non-runtime workspace crates in a single iterative
+//! lexical pass (skipping comments, string/raw/byte/C/char literals, individual
+//! `#[cfg(test)]`-annotated items, and test-only `*_tests.rs` / `tests.rs` modules)
+//! and rejects forbidden hidden-state primitives (`thread_local!`, `RefCell`,
+//! `Mutex`, `OnceLock`).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+
+const RUNTIME_EXEMPT_CRATES: &[&str] = &["zed-rt", "zed-benchkit"];
+
+/// Scans every non-exempt workspace member's `src/` tree and returns an error on the
+/// first forbidden interior-mutability or thread-local construct in production code.
+pub(crate) fn check_interior_mutability(members: &[(String, PathBuf)]) -> Result<()> {
+    for (pkg, crate_dir) in members {
+        if RUNTIME_EXEMPT_CRATES.contains(&pkg.as_str()) {
+            continue;
+        }
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let files = collect_prod_rs_files(&src_dir)?;
+        for path in files {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(err) => bail!("failed to read {}: {err}", path.display()),
+            };
+            if let Some((line, token)) = find_forbidden_interior_mutability(&text) {
+                bail!(
+                    "forbidden interior mutability `{token}` in production crate `{pkg}` at {}:{}",
+                    path.display(),
+                    line
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_prod_rs_files(src_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) => bail!("failed to read directory {}: {err}", dir.display()),
+        };
+        let mut entries: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                stack.push(path);
+            } else if is_prod_rs_file(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn is_prod_rs_file(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return false;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    !(name == "tests.rs" || name.ends_with("_tests.rs"))
+}
+
+/// Scans Rust production source text (skipping only `#[cfg(test)]`-annotated items,
+/// comments, and string/char literals) and returns `Some((1_based_line, token))` on
+/// the first forbidden interior-mutability token.
+pub(crate) fn find_forbidden_interior_mutability(src: &str) -> Option<(usize, &'static str)> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+
+    while i < bytes.len() {
+        if let Some((next, added)) = skip_non_code(bytes, i) {
+            i = next;
+            line += added;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            if let Some((after_attr, attr_lines)) = match_cfg_test_attr(bytes, i) {
+                let (next, item_lines) = skip_annotated_item(bytes, after_attr);
+                i = next;
+                line += attr_lines + item_lines;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &src[start..i];
+            if ident == "thread_local" {
+                let mut look = i;
+                while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                    look += 1;
+                }
+                if bytes.get(look) == Some(&b'!') {
+                    return Some((line, "thread_local!"));
+                }
+            }
+            if let Some(hit) = match ident {
+                "RefCell" => Some("RefCell"),
+                "Mutex" => Some("Mutex"),
+                "OnceLock" => Some("OnceLock"),
+                _ => None,
+            } {
+                return Some((line, hit));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn skip_non_code(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    match bytes[i] {
+        b'\n' => Some((i + 1, 1)),
+        b'/' if bytes.get(i + 1) == Some(&b'/') => Some((skip_line_comment(bytes, i + 2), 0)),
+        b'/' if bytes.get(i + 1) == Some(&b'*') => Some(skip_block_comment(bytes, i + 2)),
+        b'"' => Some(skip_quoted_string(bytes, i + 1)),
+        b'r' if starts_raw_string(bytes, i) => Some(skip_raw_string(bytes, i)),
+        b'b' | b'c' if bytes.get(i + 1) == Some(&b'r') && starts_raw_string(bytes, i + 1) => {
+            Some(skip_raw_string(bytes, i + 1))
+        }
+        b'\'' => Some((skip_char_or_lifetime(bytes, i), 0)),
+        _ => None,
+    }
+}
+
+fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut lines = 0usize;
+    let (i, l) = skip_ws(bytes, start + 1);
+    lines += l;
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let (i, l) = skip_ws(bytes, i + 1);
+    lines += l;
+    let i = consume_word(bytes, i, b"cfg")?;
+    let (i, l) = skip_ws(bytes, i);
+    lines += l;
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let (i, l) = skip_ws(bytes, i + 1);
+    lines += l;
+    let i = consume_word(bytes, i, b"test")?;
+    let (i, l) = skip_ws(bytes, i);
+    lines += l;
+    if bytes.get(i) != Some(&b')') {
+        return None;
+    }
+    let (i, l) = skip_ws(bytes, i + 1);
+    lines += l;
+    if bytes.get(i) != Some(&b']') {
+        return None;
+    }
+    Some((i + 1, lines))
+}
+
+fn skip_annotated_item(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let mut lines = 0usize;
+    loop {
+        let (ws_end, l) = skip_ws(bytes, i);
+        i = ws_end;
+        lines += l;
+        if i >= bytes.len() {
+            return (i, lines);
+        }
+        if bytes[i] == b'/'
+            && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
+            && let Some((next, added)) = skip_non_code(bytes, i)
+        {
+            i = next;
+            lines += added;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let (after_hash, l) = skip_ws(bytes, i + 1);
+            if bytes.get(after_hash) == Some(&b'[') {
+                lines += l;
+                let (next, added) = skip_bracket_group(bytes, after_hash);
+                i = next;
+                lines += added;
+                continue;
+            }
+        }
+        break;
+    }
+    let semi_only = starts_semi_terminated_item(bytes, i);
+    let mut brace_depth = 0usize;
+    let mut nest_depth = 0usize;
+    while i < bytes.len() {
+        if let Some((next, added)) = skip_non_code(bytes, i) {
+            i = next;
+            lines += added;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => {
+                nest_depth += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                nest_depth = nest_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                i += 1;
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                    if !semi_only && brace_depth == 0 && nest_depth == 0 {
+                        return (i, lines);
+                    }
+                }
+            }
+            b';' if brace_depth == 0 && nest_depth == 0 => return (i + 1, lines),
+            _ => i += 1,
+        }
+    }
+    (i, lines)
+}
+
+fn skip_bracket_group(bytes: &[u8], start: usize) -> (usize, usize) {
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    let mut lines = 0usize;
+    while i < bytes.len() && depth > 0 {
+        if let Some((next, added)) = skip_non_code(bytes, i) {
+            i = next;
+            lines += added;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (i, lines)
+}
+
+fn starts_semi_terminated_item(bytes: &[u8], mut i: usize) -> bool {
+    if let Some(after_pub) = consume_word(bytes, i, b"pub") {
+        let (ws_end, _) = skip_ws(bytes, after_pub);
+        i = if bytes.get(ws_end) == Some(&b'(') {
+            let mut j = ws_end + 1;
+            let mut d = 1usize;
+            while j < bytes.len() && d > 0 {
+                match bytes[j] {
+                    b'(' => d += 1,
+                    b')' => d -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            skip_ws(bytes, j).0
+        } else {
+            ws_end
+        };
+    }
+    if consume_word(bytes, i, b"use").is_some()
+        || consume_word(bytes, i, b"static").is_some()
+        || consume_word(bytes, i, b"type").is_some()
+    {
+        return true;
+    }
+    if let Some(after_const) = consume_word(bytes, i, b"const") {
+        let (ws_end, _) = skip_ws(bytes, after_const);
+        return consume_word(bytes, ws_end, b"fn").is_none();
+    }
+    false
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let mut lines = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        if bytes[i] == b'\n' {
+            lines += 1;
+        }
+        i += 1;
+    }
+    (i, lines)
+}
+
+fn consume_word(bytes: &[u8], i: usize, word: &[u8]) -> Option<usize> {
+    let end = i + word.len();
+    if bytes.get(i..end) != Some(word) {
+        return None;
+    }
+    if bytes.get(end).is_some_and(|&b| is_ident_continue(b)) {
+        return None;
+    }
+    Some(end)
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let mut depth = 1usize;
+    let mut lines = 0usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'\n' {
+            lines += 1;
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (i, lines)
+}
+
+fn skip_quoted_string(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let mut lines = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'"' => return (i + 1, lines),
+            b'\n' => {
+                lines += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (i, lines)
+}
+
+fn starts_raw_string(bytes: &[u8], i: usize) -> bool {
+    let mut j = i + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    bytes.get(j) == Some(&b'"')
+}
+
+fn skip_raw_string(bytes: &[u8], i: usize) -> (usize, usize) {
+    let mut hashes = 0usize;
+    let mut j = i + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    j += 1; // opening `"`
+    let mut lines = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            lines += 1;
+            j += 1;
+        } else if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                return (k, lines);
+            }
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    (j, lines)
+}
+
+fn skip_char_or_lifetime(bytes: &[u8], i: usize) -> usize {
+    if bytes.get(i + 1) == Some(&b'\\') {
+        let mut j = i + 3;
+        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return (j + 1).min(bytes.len());
+    }
+    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+        return i + 3;
+    }
+    i + 1
+}
+
+const fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}

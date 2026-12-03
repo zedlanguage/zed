@@ -326,21 +326,18 @@ impl Parser<'_> {
         false
     }
 
-    /// Parses a string literal expression, retaining decoded literal segments and
-    /// parsed `${...}` hole expressions in strictly `O(n)` single-pass time and
-    /// heap bytes across arbitrarily nested interpolated strings.
     fn parse_string_lit(&mut self, tok_span: zed_span::Span) -> ExprId {
-        let (segments, is_nested, _guard) = crate::lexer::extract_string_segments(
-            tok_span.file,
-            self.source,
-            tok_span.start.as_usize(),
-            tok_span.end.as_usize(),
-            self.interner,
-        );
+        let (start, end) = (tok_span.start.as_usize(), tok_span.end.as_usize());
+        let (segments, is_nested, saved_plan) =
+            self.acquire_string_segments(tok_span.file, start, end);
         if segments.is_empty() {
+            if let Some((p, c)) = saved_plan {
+                (self.interp_plan, self.interp_cursor) = (p, c);
+            }
             let sym = self.intern_span(tok_span);
             return self.arena.alloc_expr(Expr::String(sym), tok_span);
         }
+        // Root interns original raw spelling; nested strings format from `parts` to stay O(N).
         let raw = if is_nested {
             self.interner.intern("")
         } else {
@@ -350,8 +347,7 @@ impl Parser<'_> {
         for seg in segments {
             match seg {
                 crate::lexer::RawStringSegment::Literal(text) => {
-                    let lit_sym = self.interner.intern(&text);
-                    parts.push(StringPart::Literal(lit_sym));
+                    parts.push(StringPart::Literal(self.interner.intern(&text)));
                 }
                 crate::lexer::RawStringSegment::Hole {
                     start,
@@ -364,20 +360,17 @@ impl Parser<'_> {
                 }
             }
         }
+        if let Some((p, c)) = saved_plan {
+            (self.interp_plan, self.interp_cursor) = (p, c);
+        }
         self.arena
             .alloc_expr(Expr::StringInterp { raw, parts }, tok_span)
     }
 
-    /// Validates every `${...}` interpolation hole inside a non-expression string
-    /// literal with original source offsets and shared depth in `O(n)` time.
+    /// Validates every `${...}` interpolation hole inside a non-expression string literal.
     pub(crate) fn validate_string_interpolations(&mut self, tok_span: zed_span::Span) {
-        let (segments, _, _guard) = crate::lexer::extract_string_segments(
-            tok_span.file,
-            self.source,
-            tok_span.start.as_usize(),
-            tok_span.end.as_usize(),
-            self.interner,
-        );
+        let (start, end) = (tok_span.start.as_usize(), tok_span.end.as_usize());
+        let (segments, _, saved_plan) = self.acquire_string_segments(tok_span.file, start, end);
         for seg in segments {
             if let crate::lexer::RawStringSegment::Hole {
                 start,
@@ -389,6 +382,33 @@ impl Parser<'_> {
                 let _ = self.parse_string_hole(tok_span.file, start, end, tokens, errors);
             }
         }
+        if let Some((p, c)) = saved_plan {
+            (self.interp_plan, self.interp_cursor) = (p, c);
+        }
+    }
+
+    fn acquire_string_segments(
+        &mut self,
+        file: zed_span::FileId,
+        start: usize,
+        end: usize,
+    ) -> (
+        Vec<crate::lexer::RawStringSegment>,
+        bool,
+        Option<(super::InterpPlan, usize)>,
+    ) {
+        if let Some(segs) = self.take_planned_segments(start, end) {
+            return (segs, true, None);
+        }
+        let (segments, children) =
+            crate::lexer::extract_string_segments(file, self.source, start, end, self.interner);
+        let saved = (!children.is_empty()).then(|| {
+            (
+                std::mem::replace(&mut self.interp_plan, children),
+                std::mem::replace(&mut self.interp_cursor, 0),
+            )
+        });
+        (segments, false, saved)
     }
 
     fn parse_string_hole(
@@ -408,6 +428,8 @@ impl Parser<'_> {
             return self.arena.alloc_expr(Expr::Error, hole_span);
         }
         let arena = std::mem::take(&mut self.arena);
+        let plan = std::mem::take(&mut self.interp_plan);
+        let cursor = self.interp_cursor;
         let mut sub = Parser::new_with_arena(
             self.source,
             &tokens,
@@ -416,6 +438,8 @@ impl Parser<'_> {
             errors,
             self.depth(),
         );
+        sub.interp_plan = plan;
+        sub.interp_cursor = cursor;
         let expr_id = if sub.at_eof() {
             if sub.errors.is_empty() {
                 let close_end = (hole_end + 1).min(self.source.len());
@@ -440,6 +464,8 @@ impl Parser<'_> {
             id
         };
         self.arena = sub.arena;
+        self.interp_plan = sub.interp_plan;
+        self.interp_cursor = sub.interp_cursor;
         self.errors.extend(sub.errors);
         self.leave_depth();
         expr_id

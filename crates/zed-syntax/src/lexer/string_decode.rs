@@ -48,12 +48,12 @@ pub(crate) fn analyze_triple_dedent(
     while close_line_start > first_line_start
         && !matches!(bytes[close_line_start - 1], b'\n' | b'\r')
     {
+        if !matches!(bytes[close_line_start - 1], b' ' | b'\t') {
+            return None;
+        }
         close_line_start -= 1;
     }
     let prefix = &bytes[close_line_start..close_start];
-    if !prefix.iter().all(|&b| b == b' ' || b == b'\t') {
-        return None;
-    }
     let content_end = if close_line_start == first_line_start {
         first_line_start
     } else if close_line_start >= first_line_start + 2
@@ -132,12 +132,12 @@ fn normalize_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Planned pre-decoded segments for one nested interpolated string `(start, end, segments)`.
+pub(crate) type PlannedInterpEntry = (usize, usize, Option<Vec<RawStringSegment>>);
+
 /// Splits an outer interpolated string token and all nested string literals inside
-/// its `${...}` holes in a single `O(n)` pass, caching nested string segments in
-/// a scoped RAII plan so recursive hole parsing never re-scans inner strings.
-///
-/// Returns `(segments, is_nested, plan_guard)` where `segments` is empty for
-/// non-interpolated literals and `plan_guard` clears the nested plan on drop.
+/// its `${...}` holes in a single `O(n)` pass, returning `(root_segments, nested_plan)`
+/// as pure data so hole subparsers consume nested segments explicitly without global state.
 #[must_use]
 pub(crate) fn extract_string_segments(
     file: FileId,
@@ -145,79 +145,23 @@ pub(crate) fn extract_string_segments(
     tok_start: usize,
     tok_end: usize,
     interner: &mut Interner,
-) -> (Vec<RawStringSegment>, bool, InterpPlanGuard) {
-    if let Some(segs) = take_planned_segments(tok_start, tok_end) {
-        return (segs, true, InterpPlanGuard::noop());
-    }
+) -> (Vec<RawStringSegment>, Vec<PlannedInterpEntry>) {
     let scanned =
         crate::lexer::extract_direct_string_holes(file, src, tok_start, tok_end, interner);
     if scanned.is_empty() {
-        return (Vec::new(), false, InterpPlanGuard::noop());
+        return (Vec::new(), Vec::new());
     }
     let mut iter = scanned.into_iter();
     let root = iter
         .next()
         .map_or_else(Vec::new, |node| decode_scanned_string(src, node));
-    let children: Vec<PlannedEntry> = iter
+    let children: Vec<PlannedInterpEntry> = iter
         .map(|node| {
             let (s, e) = (node.span_start, node.span_end);
             (s, e, Some(decode_scanned_string(src, node)))
         })
         .collect();
-    let guard = if children.is_empty() {
-        InterpPlanGuard::noop()
-    } else {
-        InterpPlanGuard::install(children)
-    };
-    (root, false, guard)
-}
-
-type PlannedEntry = (usize, usize, Option<Vec<RawStringSegment>>);
-
-std::thread_local! {
-    static ACTIVE_INTERP_PLAN: std::cell::RefCell<Option<Vec<PlannedEntry>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Scoped RAII guard restoring the thread-local nested interpolation plan on exit.
-pub(crate) struct InterpPlanGuard {
-    active: bool,
-    prev: Option<Vec<PlannedEntry>>,
-}
-
-impl InterpPlanGuard {
-    const fn noop() -> Self {
-        Self {
-            active: false,
-            prev: None,
-        }
-    }
-
-    fn install(entries: Vec<PlannedEntry>) -> Self {
-        let prev = ACTIVE_INTERP_PLAN.with(|cell| cell.borrow_mut().replace(entries));
-        Self { active: true, prev }
-    }
-}
-
-impl Drop for InterpPlanGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let prev = self.prev.take();
-            ACTIVE_INTERP_PLAN.with(|cell| {
-                *cell.borrow_mut() = prev;
-            });
-        }
-    }
-}
-
-fn take_planned_segments(start: usize, end: usize) -> Option<Vec<RawStringSegment>> {
-    ACTIVE_INTERP_PLAN.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let entries = guard.as_mut()?;
-        let idx = entries.binary_search_by_key(&start, |e| e.0).ok()?;
-        let entry = entries.get_mut(idx)?;
-        (entry.1 == end).then(|| entry.2.take()).flatten()
-    })
+    (root, children)
 }
 
 fn decode_scanned_string(src: &str, node: ScannedString) -> Vec<RawStringSegment> {

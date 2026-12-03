@@ -66,6 +66,7 @@ pub(crate) struct ScopeMark {
 
 pub(crate) enum CallFinishKind {
     Direct(FuncId),
+    LocalClosure(ValueId),
     Indirect,
     AtomWrap(SymId),
     Prelude {
@@ -275,6 +276,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) binder_defs: FastHashMap<(SymId, Span), DefId>,
     pub(crate) func_ids: DenseMap<DefId, FuncId>,
     pub(crate) func_meta: FastHashMap<DefId, FuncMeta>,
+    pub(crate) local_fn_params: FastHashMap<DefId, Vec<Param>>,
     pub(crate) top_binds: FastHashMap<DefId, TopBindInfo>,
     pub(crate) top_syms: FastHashMap<SymId, DefId>,
     pub(crate) cur_region: RegionId,
@@ -305,6 +307,7 @@ impl<'a> ZirLowerer<'a> {
             binder_defs: build_binder_index(resolved),
             func_ids: DenseMap::with_capacity(resolved.defs.len()),
             func_meta: FastHashMap::default(),
+            local_fn_params: FastHashMap::default(),
             top_binds: FastHashMap::default(),
             top_syms: FastHashMap::default(),
             cur_region: RegionId(0),

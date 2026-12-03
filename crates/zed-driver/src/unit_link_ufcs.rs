@@ -279,10 +279,10 @@ pub(crate) fn resolve_mangled_or_shim(
     if let Some(direct) = resolve_mangled_target(res, ctx.resolved, ctx.mangled) {
         return Some(direct);
     }
-    let (orig_sym, cands): (SymId, &[DefId]) = match res {
+    let (orig_sym, cands) = match res {
         Resolution::Overload(set_id) => {
             let set = ctx.resolved.overloads.get(*set_id)?;
-            (set.name, &set.candidates)
+            (set.name, set.candidates.view())
         }
         Resolution::Ufcs {
             method_name,
@@ -294,7 +294,7 @@ pub(crate) fn resolve_mangled_or_shim(
         return None;
     }
     let orig = ctx.interner.resolve_or_empty(orig_sym);
-    Some(shims.intern(orig, cands, used_names))
+    Some(cands.with_slice(|slice| shims.intern(orig, slice, used_names)))
 }
 
 /// One candidate `recv.field` site in a linked unit whose field name matches a

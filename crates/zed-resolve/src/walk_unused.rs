@@ -126,13 +126,22 @@ impl WalkCtx<'_> {
     }
 
     /// Marks every candidate definition in `set_id` as read in `O(1)` amortized
-    /// time along growing append-only overload chains while preserving Invariant 18
-    /// self-recursion tracking for active declaration bodies.
+    /// time along growing append-only overload and two-chain UFCS sets while
+    /// preserving Invariant 18 self-recursion tracking for active declaration bodies.
     pub(crate) fn mark_overload_set_read(&mut self, set_id: OverloadSetId) {
-        let Some((list_id, cands)) = self.env.overloads.entry_list_and_slice(set_id) else {
+        let Some(((l1, c1), second)) = self.env.overloads.entry_chains(set_id) else {
             return;
         };
-        let len = cands.len();
+        let len1 = u32::try_from(c1.len()).unwrap_or(u32::MAX);
+        let second_info = second.map(|(l2, c2)| (l2, u32::try_from(c2.len()).unwrap_or(u32::MAX)));
+        self.mark_chain_read(l1, len1);
+        if let Some((l2, len2)) = second_info {
+            self.mark_chain_read(l2, len2);
+        }
+    }
+
+    fn mark_chain_read(&mut self, list_id: u32, chain_len: u32) {
+        let len = chain_len as usize;
         if let Some(pending) = self.pending_active.get_mut(&list_id) {
             pending.retain(|&(idx, def_id)| {
                 if (idx as usize) >= len
@@ -156,6 +165,7 @@ impl WalkCtx<'_> {
         if prev >= len {
             return;
         }
+        let cands = self.env.overloads.list_slice(list_id, chain_len);
         for (offset, &def_id) in cands[prev..].iter().enumerate() {
             if is_active_decl(&self.active_decl_counts, self.base_def_idx, def_id) {
                 let idx = u32::try_from(prev + offset).unwrap_or(u32::MAX);
@@ -172,9 +182,7 @@ impl WalkCtx<'_> {
                 def_id,
             );
         }
-        let _ = self
-            .marked_prefix
-            .insert(list_id, u32::try_from(len).unwrap_or(u32::MAX));
+        let _ = self.marked_prefix.insert(list_id, chain_len);
     }
 
     /// Marks every definition referenced by `res` as read.

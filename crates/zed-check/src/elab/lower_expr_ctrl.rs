@@ -8,7 +8,7 @@ use zed_zir::{ConstVal, EdgeFact, ParamSpec, RegionId, RegionKind, ValueId, ZirT
 
 use crate::elab::ElabError;
 use crate::elab::block_plan::BranchSpec;
-use crate::elab::lower_closure::{CaptureInputs, CaptureSet, compute_lambda_captures};
+use crate::elab::lower_closure::{CaptureInputs, CaptureSet, compute_lambda_captures_typed};
 use crate::elab::lower_expr_else::step_else_or_match;
 use crate::elab::lower_expr_step::{LowerStep, SavedLambdaEnv, ScopeMark, ZirLowerer, pop_val};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -294,7 +294,13 @@ fn enter_lambda(
         outer_scope_syms: &ctx.scope_syms,
         has_this: ctx.this_val.is_some(),
     };
-    let captures = compute_lambda_captures(&cap_inputs, params, body, &mut ctx.capture_scratch);
+    let captures = compute_lambda_captures_typed(
+        &cap_inputs,
+        Some(ctx.typed),
+        params,
+        body,
+        &mut ctx.capture_scratch,
+    );
     let (specs, cap_vids) = build_lambda_specs(ctx, params, &captures);
     let (body_rid, body_params) = ctx.create_region(RegionKind::Lambda, &specs);
     let saved = swap_in_lambda_env(ctx, body_rid, &body_params, params, &captures);

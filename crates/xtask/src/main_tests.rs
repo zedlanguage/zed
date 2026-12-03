@@ -387,3 +387,154 @@ fn check_workspace_dag_catches_dylib_layer_isolation_and_clippy_violations() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn check_interior_mutability_catches_hidden_state_and_respects_exemptions() {
+    use crate::hygiene::find_forbidden_interior_mutability;
+
+    // Synthetic negative controls for every banned token.
+    assert_eq!(
+        find_forbidden_interior_mutability("fn f() {}\nstd::thread_local! { static X: u8 = 0; }\n"),
+        Some((2, "thread_local!"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("use std::cell::RefCell;\n"),
+        Some((1, "RefCell"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("struct S(std::sync::Mutex<u32>);\n"),
+        Some((1, "Mutex"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability(
+            "static C: std::sync::OnceLock<u8> = OnceLock::new();\n"
+        ),
+        Some((1, "OnceLock"))
+    );
+
+    // Comments, strings, raw strings, char literals, lifetimes, and #[cfg(test)] tails are ignored.
+    let benign = r##"
+// thread_local! RefCell Mutex OnceLock
+/* nested /* RefCell */ Mutex
+   OnceLock */
+fn ok<'a>(_x: &'a str) -> (&'static str, char, char) {
+    let s = "thread_local! \"RefCell\"\nMutex";
+    let raw = r#"OnceLock "RefCell"
+Mutex"#;
+    let _ = (s, raw);
+    ("clean", 'a', '\'')
+}
+#[cfg(test)]
+mod tests {
+    thread_local! { static TEST_ONLY: std::cell::RefCell<u32> = const { std::cell::RefCell::new(0) }; }
+}
+"##;
+    assert_eq!(find_forbidden_interior_mutability(benign), None);
+    // Spaced macro bang, multiline quoted literal, and unterminated string/raw-string edge cases.
+    assert_eq!(
+        find_forbidden_interior_mutability("thread_local ! { static X: u8 = 0; }\n"),
+        Some((1, "thread_local!"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("let s = \"line1\nline2\";\nlet u = \"unterminated"),
+        None
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("let r = r#\"unterminated raw"),
+        None
+    );
+
+    // Mid-file `#[cfg(test)]` imports, chained attributes, consts, and test helpers MUST NOT blind
+    // scanning of subsequent production code (`use`, `const`, `fn`, `mod` items).
+    let mid_file_use_then_prod = r##"
+#[cfg(test)]
+use std::cell::{self, RefCell};
+#[cfg(test)]
+#[allow(dead_code)]
+// comment before test helper
+pub(crate) const TEST_OBJ: S = S { a: [1; 2] };
+#[cfg(test)]
+pub(crate) fn test_only_helper() {
+    let _ = std::sync::Mutex::new(0);
+}
+#[inline]
+pub fn prod_code() {
+    thread_local! { static LEAK: u32 = const { 0 }; }
+}
+"##;
+    assert_eq!(
+        find_forbidden_interior_mutability(mid_file_use_then_prod),
+        Some((14, "thread_local!"))
+    );
+
+    // Mid-file `#[cfg(test)]` fn with nested braces followed by clean prod code passes;
+    // prod `Mutex` after `#[cfg(test)]` const fn is caught on the exact line.
+    let mid_file_const_fn = r##"
+#[cfg(test)]
+const fn test_const_fn() -> usize { 1 }
+pub fn prod_mutex() { let _ = Mutex::new(1); }
+"##;
+    assert_eq!(
+        find_forbidden_interior_mutability(mid_file_const_fn),
+        Some((4, "Mutex"))
+    );
+
+    // Raw byte (`br"\"`) and raw C (`cr"\"`) strings ending with backslash must not desync scanner!
+    let raw_byte_and_c = r##"
+pub fn bytes_ok() -> (&'static [u8], &'static std::ffi::CStr) {
+    let a = br"\";
+    let b = cr#"\""#;
+    (a, b)
+}
+pub fn after_raw_bytes() {
+    let _ = RefCell::new(0);
+}
+"##;
+    assert_eq!(
+        find_forbidden_interior_mutability(raw_byte_and_c),
+        Some((8, "RefCell"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability(
+            "#![forbid(unsafe_code)]\n#[cfg(unix)]\n#[cfg(not(test))]\nfn ok() {}\n"
+        ),
+        None
+    );
+
+    // End-to-end workspace check rejects synthetic `thread_local!` in a compiler crate,
+    // while allowing runtime-exempt `zed-rt`, crates without `src/`, and `*_tests.rs` modules.
+    let base = std::env::temp_dir().join(format!("xtask_hygiene_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let write = |rel: &str, body: &str| {
+        let path = base.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"syn\", \"rt\", \"empty\"]\n",
+    );
+    write("clippy.toml", "allow-unwrap-in-tests = true\n");
+    write("syn/Cargo.toml", "[package]\nname = \"zed-syntax\"\n");
+    write("rt/Cargo.toml", "[package]\nname = \"zed-rt\"\n");
+    write("empty/Cargo.toml", "[package]\nname = \"zed-span\"\n");
+    write("rt/src/lib.rs", "use std::sync::Mutex;\npub fn ok() {}\n");
+    write("syn/src/sub/foo_tests.rs", "use std::cell::RefCell;\n");
+    write("syn/src/sub/notes.txt", "RefCell\n");
+    write("syn/src/lib.rs", "pub fn clean() {}\n");
+    assert_eq!(check_workspace_dag(&base).unwrap(), 3);
+
+    // Inject synthetic `thread_local!` into compiler crate production source -> MUST FAIL.
+    write(
+        "syn/src/sub/bad.rs",
+        "std::thread_local! { static BAD: u32 = const { 0 }; }\n",
+    );
+    let err = check_workspace_dag(&base)
+        .expect_err("synthetic thread_local! in compiler crate must fail check-dag");
+    assert!(
+        err.to_string().contains("thread_local!"),
+        "unexpected error: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

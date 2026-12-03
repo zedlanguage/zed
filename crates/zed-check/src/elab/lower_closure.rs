@@ -17,6 +17,7 @@ use crate::elab::lower_closure_walk::{
     bind_decl_params, bind_decl_targets, bind_lambda_params, bind_stmt_targets,
     visit_compound_expr, visit_pat, visit_stmt,
 };
+use crate::env::TypedUnit;
 
 /// Exact minimal free-variable capture list computed for one `Expr::Lambda`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +122,19 @@ pub fn compute_lambda_captures(
     body: ExprId,
     scratch: &mut CaptureScratch,
 ) -> CaptureSet {
+    compute_lambda_captures_typed(inputs, None, params, body, scratch)
+}
+
+/// Computes exact minimal free variables including selected overloaded local
+/// callees and per-hole interpolation converters from `typed`.
+#[must_use]
+pub(crate) fn compute_lambda_captures_typed(
+    inputs: &CaptureInputs<'_>,
+    typed: Option<&TypedUnit>,
+    params: &[Param],
+    body: ExprId,
+    scratch: &mut CaptureScratch,
+) -> CaptureSet {
     scratch.reset();
     let mut bound_names: Vec<SymId> = Vec::new();
     let mut bound_marks: Vec<usize> = Vec::new();
@@ -135,7 +149,7 @@ pub fn compute_lambda_captures(
 
     while let Some(step) = scratch.work.pop() {
         match step {
-            CapWork::Expr(eid) => visit_expr(inputs, eid, &mut captures, scratch),
+            CapWork::Expr(eid) => visit_expr(inputs, typed, eid, &mut captures, scratch),
             CapWork::Stmt(sid) => visit_stmt(inputs, sid, &mut bound_names, scratch),
             CapWork::BindStmtTargets(sid) => {
                 bind_stmt_targets(inputs, sid, &mut bound_names, scratch);
@@ -176,8 +190,53 @@ pub fn compute_lambda_captures(
     captures
 }
 
+fn record_typed_call_captures(
+    inputs: &CaptureInputs<'_>,
+    typed: &TypedUnit,
+    eid: ExprId,
+    captures: &mut CaptureSet,
+    scratch: &mut CaptureScratch,
+) {
+    if let Some(def_id) = typed.selected_call(eid)
+        && inputs.outer_locals.contains_key(&def_id)
+    {
+        scratch.record_free(def_id, &mut captures.free_defs);
+    }
+    if let Some(holes) = typed.interp_holes(eid) {
+        for hole in holes {
+            if let Some(def_id) = hole.callee
+                && inputs.outer_locals.contains_key(&def_id)
+            {
+                scratch.record_free(def_id, &mut captures.free_defs);
+            }
+        }
+    }
+}
+
+fn record_interp_res_captures(
+    inputs: &CaptureInputs<'_>,
+    eid: ExprId,
+    captures: &mut CaptureSet,
+    scratch: &mut CaptureScratch,
+) {
+    match inputs.resolved.expr_resolution(eid) {
+        Some(Resolution::Single(def_id)) if inputs.outer_locals.contains_key(def_id) => {
+            scratch.record_free(*def_id, &mut captures.free_defs);
+        }
+        Some(Resolution::Overload(set_id)) => {
+            for &def_id in inputs.resolved.overload_candidates(*set_id) {
+                if inputs.outer_locals.contains_key(&def_id) {
+                    scratch.record_free(def_id, &mut captures.free_defs);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn visit_expr(
     inputs: &CaptureInputs<'_>,
+    typed: Option<&TypedUnit>,
     eid: ExprId,
     captures: &mut CaptureSet,
     scratch: &mut CaptureScratch,
@@ -185,6 +244,9 @@ fn visit_expr(
     let Some(expr) = inputs.ast.expr(eid) else {
         return;
     };
+    if let Some(t) = typed {
+        record_typed_call_captures(inputs, t, eid, captures, scratch);
+    }
     match expr {
         Expr::This => {
             if inputs.has_this {
@@ -199,18 +261,8 @@ fn visit_expr(
             }
         }
         Expr::StringInterp { parts, .. } => {
-            match inputs.resolved.expr_resolution(eid) {
-                Some(Resolution::Single(def_id)) if inputs.outer_locals.contains_key(def_id) => {
-                    scratch.record_free(*def_id, &mut captures.free_defs);
-                }
-                Some(Resolution::Overload(set_id)) => {
-                    for &def_id in inputs.resolved.overload_candidates(*set_id) {
-                        if inputs.outer_locals.contains_key(&def_id) {
-                            scratch.record_free(def_id, &mut captures.free_defs);
-                        }
-                    }
-                }
-                _ => {}
+            if typed.is_none_or(|t| t.interp_holes(eid).is_none()) {
+                record_interp_res_captures(inputs, eid, captures, scratch);
             }
             for p in parts.iter().rev() {
                 if let zed_syntax::ast::StringPart::Hole(h) = *p {

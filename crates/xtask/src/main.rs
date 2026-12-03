@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 mod cov;
 mod cov_json;
+mod hygiene;
 mod plan_dag;
 mod plan_dag_validate;
 
@@ -98,9 +99,13 @@ pub(crate) fn crate_layer(name: &str) -> Option<u8> {
     }
 }
 
-fn load_workspace_manifests(
-    root: &Path,
-) -> Result<(BTreeSet<String>, BTreeMap<String, CrateManifest>)> {
+type WorkspaceManifests = (
+    BTreeSet<String>,
+    BTreeMap<String, CrateManifest>,
+    Vec<(String, PathBuf)>,
+);
+
+fn load_workspace_manifests(root: &Path) -> Result<WorkspaceManifests> {
     let root_toml_text = std::fs::read_to_string(root.join("Cargo.toml"))
         .context("failed to read root Cargo.toml")?;
     let root_manifest: RootManifest =
@@ -108,8 +113,10 @@ fn load_workspace_manifests(
 
     let mut internal_crates: BTreeSet<String> = BTreeSet::new();
     let mut manifests: BTreeMap<String, CrateManifest> = BTreeMap::new();
+    let mut member_dirs: Vec<(String, PathBuf)> = Vec::new();
     for member in &root_manifest.workspace.members {
-        let path = root.join(member).join("Cargo.toml");
+        let member_dir = root.join(member);
+        let path = member_dir.join("Cargo.toml");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let parsed: CrateManifest =
@@ -123,9 +130,10 @@ fn load_workspace_manifests(
             );
         }
         internal_crates.insert(parsed.package.name.clone());
+        member_dirs.push((parsed.package.name.clone(), member_dir));
         manifests.insert(parsed.package.name.clone(), parsed);
     }
-    Ok((internal_crates, manifests))
+    Ok((internal_crates, manifests, member_dirs))
 }
 
 fn build_validated_crate_edges(
@@ -162,7 +170,7 @@ fn build_validated_crate_edges(
 }
 
 pub(crate) fn check_workspace_dag(root: &Path) -> Result<usize> {
-    let (internal_crates, manifests) = load_workspace_manifests(root)?;
+    let (internal_crates, manifests, member_dirs) = load_workspace_manifests(root)?;
     let edges = build_validated_crate_edges(&internal_crates, &manifests)?;
     verify_acyclic(&edges).context("workspace crate DAG contains a cycle")?;
 
@@ -175,6 +183,7 @@ pub(crate) fn check_workspace_dag(root: &Path) -> Result<usize> {
     if has_exemption {
         bail!("clippy.toml must not configure `ignore-interior-mutability` exemptions");
     }
+    hygiene::check_interior_mutability(&member_dirs)?;
     Ok(manifests.len())
 }
 

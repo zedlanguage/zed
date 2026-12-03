@@ -6,36 +6,45 @@ use zed_intern::{SpellingIndex, StringInterner, SymId, SymSet};
 use zed_span::Span;
 
 use crate::model::{
-    DefId, DefKind, Namespace, OverloadSetId, Resolution, ResolveError, Scope, ScopeId, ScopeKind,
-    TypoSuggestion, UnitId,
+    DefId, DefInfo, DefKind, Namespace, OverloadSetId, Resolution, ResolveError, Scope, ScopeId,
+    ScopeKind, TypoSuggestion, UnitId,
 };
+use crate::overload::{CandidateView, OverloadInterner};
 use crate::scopes::{LexicalEnv, TrailEntry, TyEntry, UnitAliasEntry, ValEntry};
 
 /// Returns `true` when cross-scope function overload merging applies (`design/04-03 §5.2`):
-/// Tiers (2)-(4) merge (`Unit`/`Prelude` except per-unit Tier-4 preludes), while Tier-1
-/// block scopes shadow outer chains in `O(1)`.
+/// Tiers (2)-(3) (`ScopeKind::Unit`) merge with outer Tiers (2)-(4) (`ScopeKind::Unit`,
+/// root built-in `ScopeId(0)`, or explicit manifest `ScopeKind::Prelude` unit exports),
+/// while synthetic embedded-prelude config stubs (`DefKind::Prelude` in non-root
+/// `ScopeKind::Prelude`) and Tier-1 block scopes shadow cleanly in `O(1)`.
 pub(crate) fn can_merge_cross_scope_overloads(
     scopes: &Arena<ScopeId, Scope>,
-    outer: ScopeId,
+    defs: &Arena<DefId, DefInfo>,
+    overloads: &OverloadInterner,
+    outer: ValEntry,
     inner: ScopeId,
 ) -> bool {
-    let inner_tier_2_4 = scopes
-        .get(inner)
-        .is_some_and(|s| matches!(s.kind, ScopeKind::Unit | ScopeKind::Prelude));
-    let outer_unit_prelude = outer != ScopeId(0)
-        && scopes
-            .get(outer)
-            .is_some_and(|s| s.kind == ScopeKind::Prelude);
-    inner_tier_2_4 && !outer_unit_prelude
+    if !scopes.get(inner).is_some_and(|s| s.kind == ScopeKind::Unit) {
+        return false;
+    }
+    match scopes.get(outer.scope).map(|s| s.kind) {
+        Some(ScopeKind::Unit) => true,
+        Some(ScopeKind::Prelude) if outer.scope == ScopeId(0) => true,
+        Some(ScopeKind::Prelude) => overloads
+            .list_slice(outer.list_id, outer.len)
+            .first()
+            .and_then(|&d| defs.get(d))
+            .is_some_and(|info| !matches!(info.kind, DefKind::Prelude { .. })),
+        _ => false,
+    }
 }
 
 /// Cached UFCS candidate-set state for one method name, enabling `O(1)`
-/// amortized prefix interning and incremental updates across interleaved decls.
+/// amortized prefix and lazy two-chain interning across chain switches.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UfcsCacheEntry {
     method_chain: Option<(u32, u32)>,
     val_chain: Option<(u32, u32)>,
-    merged: Option<(u32, u32)>,
     set_id: Option<OverloadSetId>,
 }
 
@@ -123,7 +132,13 @@ impl LexicalEnv {
             if overloadable
                 && top.overloadable
                 && !top.ambiguous
-                && can_merge_cross_scope_overloads(&self.scopes, top.scope, scope)
+                && can_merge_cross_scope_overloads(
+                    &self.scopes,
+                    &self.defs,
+                    &self.overloads,
+                    *top,
+                    scope,
+                )
             {
                 let (list_id, len) = self.overloads.append_or_fork(top.list_id, top.len, def_id);
                 stack.push(ValEntry::new(scope, list_id, len, true));
@@ -248,82 +263,32 @@ impl LexicalEnv {
     }
 
     /// Interns and caches the canonical UFCS candidate set for `method_name`
-    /// in `O(1)` amortized time by sharing frozen append-only chains and
-    /// applying incremental delta appends when methods and values coexist.
+    /// in `O(1)` amortized time and `O(1)` heap bytes via lazy two-chain sharing
+    /// without ever copying method or value candidate chains across scope switches.
     pub fn lookup_ufcs_set(&mut self, method_name: SymId) -> Option<OverloadSetId> {
         let cur_m = self.method_chain(method_name);
         let cur_v = self.overloadable_value_chain(method_name);
-        let prev = self.cached_ufcs.get(method_name.0).copied();
-        if let Some(c) = prev
+        if let Some(c) = self.cached_ufcs.get(method_name.0)
             && c.method_chain == cur_m
             && c.val_chain == cur_v
         {
             return c.set_id;
         }
-        let (merged, set_id) = match (cur_m, cur_v) {
-            (None, None) => (None, None),
-            (None, Some((vl, vn))) => (
-                None,
-                Some(self.overloads.intern_prefix(method_name, vl, vn)),
-            ),
-            (Some((ml, mn)), None) => (
-                None,
-                Some(self.overloads.intern_prefix(method_name, ml, mn)),
-            ),
-            (Some(m_ch), Some(v_ch)) => {
-                let chain = self.merge_ufcs_chains(prev, m_ch, v_ch);
-                let id = self.overloads.intern_prefix(method_name, chain.0, chain.1);
-                (Some(chain), Some(id))
-            }
+        let set_id = match (cur_m, cur_v) {
+            (None, None) => None,
+            (None, Some((vl, vn))) => Some(self.overloads.intern_prefix(method_name, vl, vn)),
+            (Some((ml, mn)), None) => Some(self.overloads.intern_prefix(method_name, ml, mn)),
+            (Some(m_ch), Some(v_ch)) => Some(self.overloads.intern_pair(method_name, m_ch, v_ch)),
         };
         let _ = self.cached_ufcs.insert(
             method_name.0,
             UfcsCacheEntry {
                 method_chain: cur_m,
                 val_chain: cur_v,
-                merged,
                 set_id,
             },
         );
         set_id
-    }
-
-    fn merge_ufcs_chains(
-        &mut self,
-        prev: Option<UfcsCacheEntry>,
-        m_ch: (u32, u32),
-        v_ch: (u32, u32),
-    ) -> (u32, u32) {
-        if let Some(c) = prev
-            && let Some((mut u_list, mut u_len)) = c.merged
-            && let Some((pm_list, pm_len)) = c.method_chain
-            && let Some((pv_list, pv_len)) = c.val_chain
-            && pm_list == m_ch.0
-            && pm_len <= m_ch.1
-            && pv_list == v_ch.0
-            && pv_len <= v_ch.1
-        {
-            let m_delta: Vec<DefId> = self
-                .overloads
-                .list_slice(m_ch.0, m_ch.1)
-                .get(pm_len as usize..)
-                .unwrap_or(&[])
-                .to_vec();
-            let v_delta: Vec<DefId> = self
-                .overloads
-                .list_slice(v_ch.0, v_ch.1)
-                .get(pv_len as usize..)
-                .unwrap_or(&[])
-                .to_vec();
-            for d in m_delta.into_iter().chain(v_delta) {
-                (u_list, u_len) = self.overloads.append_or_fork(u_list, u_len, d);
-            }
-            return (u_list, u_len);
-        }
-        let m_slice = self.overloads.list_slice(m_ch.0, m_ch.1);
-        let v_slice = self.overloads.list_slice(v_ch.0, v_ch.1);
-        let merged = merge_sorted_dedup_defs(m_slice, v_slice);
-        self.overloads.push_sorted_chain(merged)
     }
 
     /// Collects all visible UFCS candidates for `method_name` (methods + overloadable
@@ -339,17 +304,11 @@ impl LexicalEnv {
             return c
                 .set_id
                 .and_then(|id| self.overloads.candidates_of(id))
-                .map_or_else(Vec::new, <[DefId]>::to_vec);
+                .map_or_else(Vec::new, CandidateView::to_vec);
         }
-        match (cur_m, cur_v) {
-            (None, None) => Vec::new(),
-            (None, Some((vl, vn))) => self.overloads.list_slice(vl, vn).to_vec(),
-            (Some((ml, mn)), None) => self.overloads.list_slice(ml, mn).to_vec(),
-            (Some((ml, mn)), Some((vl, vn))) => merge_sorted_dedup_defs(
-                self.overloads.list_slice(ml, mn),
-                self.overloads.list_slice(vl, vn),
-            ),
-        }
+        let m_slice = cur_m.map_or(&[][..], |(ml, mn)| self.overloads.list_slice(ml, mn));
+        let v_slice = cur_v.map_or(&[][..], |(vl, vn)| self.overloads.list_slice(vl, vn));
+        CandidateView::new(m_slice, v_slice).to_vec()
     }
 
     /// Lazily builds/updates the value [`SpellingIndex`] and suggests up to
@@ -391,42 +350,6 @@ impl LexicalEnv {
         );
         collect_scoped_suggestions(index, interner, text, &self.visible_ty_syms, max_results)
     }
-}
-
-fn merge_sorted_dedup_defs(a: &[DefId], b: &[DefId]) -> Vec<DefId> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let next = match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                i += 1;
-                a[i - 1]
-            }
-            std::cmp::Ordering::Greater => {
-                j += 1;
-                b[j - 1]
-            }
-            std::cmp::Ordering::Equal => {
-                i += 1;
-                j += 1;
-                a[i - 1]
-            }
-        };
-        if out.last().copied() != Some(next) {
-            out.push(next);
-        }
-    }
-    for &d in &a[i..] {
-        if out.last().copied() != Some(d) {
-            out.push(d);
-        }
-    }
-    for &d in &b[j..] {
-        if out.last().copied() != Some(d) {
-            out.push(d);
-        }
-    }
-    out
 }
 
 fn ensure_spelling_index<'a>(

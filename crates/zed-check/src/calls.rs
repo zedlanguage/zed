@@ -157,13 +157,12 @@ fn try_resolve_direct_call(
             if let Some(set) = inputs.resolved.overload_set(*set_id)
                 && !set.candidates.is_empty()
             {
-                return Some(resolve_overload_set(
+                return Some(resolve_candidate_view(
                     env,
-                    inputs.interner,
-                    inputs.source,
+                    inputs,
                     site,
                     Some(BucketCacheKey::OverloadSet(set_id.0)),
-                    &set.candidates,
+                    set.candidates.view(),
                     args,
                 ));
             }
@@ -174,15 +173,14 @@ fn try_resolve_direct_call(
             let candidates = inputs.resolved.overload_candidates(*set_id);
             if candidates.iter().any(|d| env.fn_sigs.contains_key(d)) {
                 if candidates.len() == 1
-                    && let Some(ty) =
-                        try_prelude_len_shortcut(env, inputs, site, candidates[0], args)
+                    && let Some(&first) = candidates.first()
+                    && let Some(ty) = try_prelude_len_shortcut(env, inputs, site, first, args)
                 {
                     return Some(ty);
                 }
-                return Some(resolve_overload_set(
+                return Some(resolve_candidate_view(
                     env,
-                    inputs.interner,
-                    inputs.source,
+                    inputs,
                     site,
                     Some(BucketCacheKey::OverloadSet(set_id.0)),
                     candidates,
@@ -207,6 +205,27 @@ fn try_resolve_direct_call(
         ));
     }
     None
+}
+
+fn resolve_candidate_view(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
+    cache_key: Option<BucketCacheKey>,
+    view: zed_resolve::lookup::CandidateView<'_>,
+    args: &[ResolvedCallArg],
+) -> TypeId {
+    view.with_slice(|slice| {
+        resolve_overload_set(
+            env,
+            inputs.interner,
+            inputs.source,
+            site,
+            cache_key,
+            slice,
+            args,
+        )
+    })
 }
 
 /// Returns the target `struct` [`DefId`] if `callee_expr` refers to a known
@@ -370,7 +389,8 @@ pub fn expected_call_param_types(
         }) => {
             let candidates = resolved.overload_candidates(*set_id);
             if candidates.len() == 1
-                && let Some(sig) = env.fn_sigs.get(&candidates[0])
+                && let Some(first) = candidates.first()
+                && let Some(sig) = env.fn_sigs.get(first)
                 && sig.params.len() == arg_count + 1
             {
                 return Some(sig.params.iter().skip(1).map(|p| p.ty).collect());

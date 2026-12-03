@@ -167,7 +167,7 @@ pub(crate) fn decl_is_local(arena: &AstArena, id: DeclId) -> bool {
 }
 
 pub(crate) fn are_all_user_defs(
-    defs: &[crate::model::DefId],
+    defs: crate::overload::CandidateView<'_>,
     ws: &crate::lookup::ResolvedWorkspace,
     allow_method: bool,
 ) -> bool {
@@ -186,16 +186,18 @@ pub(crate) fn is_shadowed_by_user(
     allow_method: bool,
 ) -> bool {
     match res {
-        crate::model::Resolution::Single(def_id) => {
-            are_all_user_defs(std::slice::from_ref(def_id), ws, allow_method)
-        }
+        crate::model::Resolution::Single(def_id) => are_all_user_defs(
+            crate::overload::CandidateView::new(std::slice::from_ref(def_id), &[]),
+            ws,
+            allow_method,
+        ),
         crate::model::Resolution::Overload(set_id)
         | crate::model::Resolution::Ufcs {
             candidates: set_id, ..
         } => ws
             .overloads
             .get(*set_id)
-            .is_some_and(|set| are_all_user_defs(&set.candidates, ws, allow_method)),
+            .is_some_and(|set| are_all_user_defs(set.candidates.view(), ws, allow_method)),
         crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => false,
     }
 }
@@ -212,7 +214,7 @@ pub(crate) fn record_resolution_callees(
             candidates: set_id, ..
         } => {
             if let Some(set) = workspace.overloads.get(*set_id) {
-                callees.extend_from_slice(&set.candidates);
+                callees.extend(set.candidates.iter().copied());
             }
         }
         crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => {}

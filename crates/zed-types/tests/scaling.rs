@@ -6,7 +6,8 @@
 use std::hint::black_box;
 
 use zed_benchkit::{
-    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, assert_bytes_ratio,
+    check_scaling, check_scaling_fresh,
 };
 use zed_domains::{FloatInterval64, Interval};
 use zed_intern::Interner;
@@ -363,35 +364,41 @@ fn zed_types_o_n_log_n_scaling_suite() {
     assert_scaling(&coll_rep);
 
     // 8. Deeply nested TypeWitness surface formatting (`256 -> 2,048` depth) must scale O(d).
+    let build_deep_witness = |depth: usize| {
+        let arena = TypeArena::new();
+        let mut interner = Interner::new();
+        let tag = interner.intern("wrap");
+        let field = interner.intern("v");
+        let mut cur = TypeWitness::Int(zed_num::Int::from(7));
+        for i in 0..depth {
+            cur = match i % 3 {
+                0 => TypeWitness::Tuple(vec![cur]),
+                1 => TypeWitness::Atom {
+                    name: tag,
+                    payload: Some(Box::new(cur)),
+                },
+                _ => TypeWitness::Record(vec![(field, cur)]),
+            };
+        }
+        (arena, interner, cur)
+    };
+    // Exact structural rendering verification independent of the timed scaling closure.
+    {
+        let (a, i, w) = build_deep_witness(6);
+        assert_eq!(
+            format_witness(&a, &i, &w),
+            "{ v: #wrap(({ v: #wrap((7,)) },)) }"
+        );
+    }
     let witness_fmt_rep = check_scaling(
         "deep_witness_formatting",
         256,
         3,
-        |depth| {
-            let arena = TypeArena::new();
-            let mut interner = Interner::new();
-            let tag = interner.intern("wrap");
-            let field = interner.intern("v");
-            let mut cur = TypeWitness::Int(zed_num::Int::from(7));
-            for i in 0..depth {
-                cur = match i % 3 {
-                    0 => TypeWitness::Tuple(vec![cur]),
-                    1 => TypeWitness::Atom {
-                        name: tag,
-                        payload: Some(Box::new(cur)),
-                    },
-                    _ => TypeWitness::Record(vec![(field, cur)]),
-                };
-            }
-            (arena, interner, cur)
-        },
-        |(arena, interner, witness)| {
-            let text = format_witness(arena, interner, witness);
-            assert!(text.ends_with("7") || text.contains('7'));
-            black_box(text);
-        },
+        build_deep_witness,
+        |(arena, interner, witness)| black_box(format_witness(arena, interner, witness)),
     )
     .unwrap();
+    assert_bytes_ratio(&witness_fmt_rep, BytesExpectation::MustAllocate).unwrap();
     assert_scaling(&witness_fmt_rep);
 
     eprintln!(

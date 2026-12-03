@@ -9,7 +9,7 @@ use std::path::Path;
 
 use zed_benchkit::{
     BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling,
+    WorkExpectation, assert_bytes_ratio, assert_work_expectation, check_scaling,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -503,17 +503,47 @@ fn zed_syntax_scaling_suite() {
             let parsed = parse_module(FileId(0), src, &mut interner);
             assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
             let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
-            black_box(text.len());
+            black_box((parsed, text, interner))
         },
     )
     .unwrap();
-    nested_interp_rep
-        .assert_bytes(BytesExpectation::MustAllocate)
-        .unwrap();
-    nested_interp_rep
-        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-        .unwrap();
+    assert_bytes_ratio(&nested_interp_rep, BytesExpectation::MustAllocate).unwrap();
+    assert_work_expectation(
+        &nested_interp_rep,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )
+    .unwrap();
     report_and_assert(&nested_interp_rep);
+
+    // Nested triple-quoted strings closing on the same line with 256-byte padding per level
+    // (`6 -> 48` depth) must exit `analyze_triple_dedent` in O(1) and scale linearly O(N).
+    let same_line_triple_rep = check_scaling(
+        "zed_syntax_triple_same_line_nested_pad",
+        6,
+        3,
+        |depth| {
+            let pad = "x".repeat(256);
+            let mut body = "\"leaf\"".to_owned();
+            for _ in 0..depth {
+                body = format!("\"\"\"\n${{{body}}}{pad}\"\"\"");
+            }
+            format!("f() -> Utf8String = {body};\n")
+        },
+        |src| {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            black_box((parsed, interner))
+        },
+    )
+    .unwrap();
+    assert_bytes_ratio(&same_line_triple_rep, BytesExpectation::MustAllocate).unwrap();
+    assert_work_expectation(
+        &same_line_triple_rep,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )
+    .unwrap();
+    report_and_assert(&same_line_triple_rep);
 
     // Negative control: quadratic string scan workload MUST fail the scaling check.
     let quad_ctrl = check_scaling(

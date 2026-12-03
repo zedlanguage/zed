@@ -248,8 +248,8 @@ ok() -> Big = 340282346638528859811704183484516925440.0f32;
     let (v_pos_tiny, _) = parse_float_lexeme("1e-400f32", false).expect("tiny +f32");
     let (v_neg_tiny, _) = parse_float_lexeme("1e-400f32", true).expect("tiny -f32");
     let (v_long_tail, _) = parse_float_lexeme(&long_tail, false).expect("long tail f32");
-    assert_eq!(v_pos_tiny, 0.0);
-    assert_eq!(v_neg_tiny, -0.0);
+    assert_eq!(v_pos_tiny.to_bits(), 0.0f64.to_bits());
+    assert_eq!(v_neg_tiny.to_bits(), (-0.0f64).to_bits());
     assert_eq!(v_long_tail, 1.0);
 }
 
@@ -267,27 +267,42 @@ c() -> RBF = 1.0078125bf16;
     let t_ok = check_src(ok_unsuf);
     assert!(!t_ok.has_errors(), "{:?}", t_ok.diags.as_slice());
 
-    for (label, bad_src) in [
+    for (label, bad_src, expected_code) in [
         (
             "f32 unsuffixed rejects 1.0f32",
             "type R32 = f32[1.00000005960464477539062501..=1.00000005960464477539062501];\nbad() -> R32 = 1.0f32;\n",
+            zed_check::diag::E_RETURN_TYPE_MISMATCH,
         ),
         (
             "f16 unsuffixed rejects 1.0f16",
             "type R16 = f16[1.0004882812500000000000001..=1.0004882812500000000000001];\nbad() -> R16 = 1.0f16;\n",
+            zed_check::diag::E_RETURN_TYPE_MISMATCH,
         ),
         (
             "bf16 unsuffixed rejects 1.0bf16",
             "type RBF = bf16[1.0039062500000000000000001..=1.0039062500000000000000001];\nbad() -> RBF = 1.0bf16;\n",
+            zed_check::diag::E_RETURN_TYPE_MISMATCH,
         ),
         (
             "suffixed f32 literal rejects 1.0f32 bound",
             "type One = f32[1.0..=1.0];\nbad() -> One = 1.00000005960464477539062501f32;\n",
+            zed_check::diag::E_RETURN_TYPE_MISMATCH,
+        ),
+        (
+            "inverted narrow f32 range after single rounding fails E_INVALID_RANGE",
+            "type Inv32 = f32[1.00000005960464477539062501..=1.0];\nf(x: Inv32) -> f32 = x;\n",
+            zed_check::diag::E_INVALID_RANGE,
         ),
     ] {
+        let typed = check_src(bad_src);
         assert!(
-            check_src(bad_src).has_errors(),
-            "expected rejection for {label}"
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code == expected_code),
+            "expected {expected_code} for {label}, got {:?}",
+            typed.diags.as_slice()
         );
     }
 }

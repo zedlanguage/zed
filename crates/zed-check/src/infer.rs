@@ -458,7 +458,9 @@ fn enter_name_expr(
             if let Some(&cached) = env.overload_set_tys.get(&set_id.0) {
                 cached
             } else if let Some(s) = inputs.resolved.overload_set(*set_id) {
-                let inter = compute_overload_set_type(env, &s.candidates);
+                let inter = s
+                    .candidates
+                    .with_slice(|cands| compute_overload_set_type(env, cands));
                 let unsettled = s.candidates.iter().any(|d| {
                     env.fn_sigs
                         .get(d)

@@ -81,20 +81,18 @@ pub(crate) fn enter_selected_call(
         return enter_struct_ctor(ctx, call_id, def_id, args, ret_fact, span, work);
     }
     if let Some(meta) = ctx.func_meta.get(&def_id) {
-        let fid = meta.func_id;
         let ordered = match_call_args(&meta.ast_params, meta.is_method, receiver, args);
-        work.push(LowerStep::FinishCall {
-            call_id,
-            kind: CallFinishKind::Direct(fid),
-            arg_count: ordered.len(),
-            ret_fact,
-            span,
-        });
-        work.push(LowerStep::PopNonTail);
-        ctx.non_tail_depth += 1;
-        for src in ordered.into_iter().rev() {
-            work.push(LowerStep::EvalArg(src));
-        }
+        let kind = CallFinishKind::Direct(meta.func_id);
+        push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
+        return Ok(());
+    }
+    if let Some(&callee_val) = ctx.def_values.get(&def_id) {
+        let ordered = match ctx.local_fn_params.get(&def_id) {
+            Some(params) => match_call_args(params, false, receiver, args),
+            None => raw_arg_sources(args),
+        };
+        let kind = CallFinishKind::LocalClosure(callee_val);
+        push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
         return Ok(());
     }
     if let Some(info) = ctx.resolved.def(def_id)
@@ -108,28 +106,41 @@ pub(crate) fn enter_selected_call(
         let first_ty = sources.first().and_then(|s| arg_source_type(ctx, s));
         let name_text = ctx.interner.resolve(info.name).unwrap_or("");
         let (arg_is_str, identity_ok) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
-        work.push(LowerStep::FinishCall {
-            call_id,
-            kind: CallFinishKind::Prelude {
-                name: info.name,
-                arg_is_str,
-                identity_ok,
-            },
-            arg_count: sources.len(),
-            ret_fact,
-            span,
-        });
-        work.push(LowerStep::PopNonTail);
-        ctx.non_tail_depth += 1;
-        for src in sources.into_iter().rev() {
-            work.push(LowerStep::EvalArg(src));
-        }
+        let kind = CallFinishKind::Prelude {
+            name: info.name,
+            arg_is_str,
+            identity_ok,
+        };
+        push_selected_call(ctx, call_id, kind, sources, ret_fact, span, work);
         return Ok(());
     }
     Err(ElabError::UnresolvedBinding {
         name: SymId(0),
         span,
     })
+}
+
+fn push_selected_call(
+    ctx: &mut ZirLowerer<'_>,
+    call_id: ExprId,
+    kind: CallFinishKind,
+    ordered: Vec<ArgSource>,
+    ret_fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) {
+    work.push(LowerStep::FinishCall {
+        call_id,
+        kind,
+        arg_count: ordered.len(),
+        ret_fact,
+        span,
+    });
+    work.push(LowerStep::PopNonTail);
+    ctx.non_tail_depth += 1;
+    for src in ordered.into_iter().rev() {
+        work.push(LowerStep::EvalArg(src));
+    }
 }
 
 fn arg_source_type(ctx: &ZirLowerer<'_>, src: &ArgSource) -> Option<zed_types::TypeId> {
@@ -206,20 +217,12 @@ pub(crate) fn finish_call(
                 ))
             })?
         }
+        CallFinishKind::LocalClosure(callee) => {
+            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)?
+        }
         CallFinishKind::Indirect => {
             let callee = pop_val(vals);
-            emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, |c| {
-                let mut inputs = Vec::with_capacity(args.len() + 1);
-                inputs.push(callee);
-                inputs.extend_from_slice(&args);
-                Ok(c.emit_apply(
-                    c.cur_region,
-                    ApplyTarget::Indirect,
-                    &inputs,
-                    &ret_fact,
-                    span,
-                ))
-            })?
+            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)?
         }
         CallFinishKind::AtomWrap(tag) => {
             if args.is_empty() {
@@ -246,6 +249,22 @@ pub(crate) fn finish_call(
     };
     vals.push(out);
     Ok(())
+}
+
+fn emit_indirect_call(
+    ctx: &mut ZirLowerer<'_>,
+    callee: ValueId,
+    args: &[ValueId],
+    bubbles: Option<&[AtomBubblePolicy]>,
+    ret_fact: &EdgeFact,
+    span: Span,
+) -> Result<ValueId, ElabError> {
+    emit_guarded_call(ctx, args, bubbles, ret_fact, span, |c| {
+        let mut inputs = Vec::with_capacity(args.len() + 1);
+        inputs.push(callee);
+        inputs.extend_from_slice(args);
+        Ok(c.emit_apply(c.cur_region, ApplyTarget::Indirect, &inputs, ret_fact, span))
+    })
 }
 
 pub(crate) fn emit_guarded_call<F>(

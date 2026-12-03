@@ -80,7 +80,7 @@ fn run_resolve_unit_bench(
         |(interner, parsed, prelude)| {
             let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, prelude);
             assert!(!resolved.has_errors(), "{:?}", resolved.errors);
-            black_box(resolved);
+            black_box(resolved)
         },
     )?;
     assert_scaling(&report)
@@ -635,6 +635,51 @@ fn bench_sibling_nested_scope_overloads() -> Result<(), BenchError> {
     })
 }
 
+fn bench_methods_sibling_blocks_ufcs() -> Result<(), BenchError> {
+    run_resolve_unit_bench("zed_resolve_methods_sibling_blocks_ufcs", 128, |k| {
+        let mut src = String::with_capacity(k * 160 + 128);
+        src.push_str("struct T { v: int }\n");
+        for i in 0..k {
+            let _ = writeln!(src, "struct S{i} {{ x: int }}");
+            let _ = writeln!(src, "S{i}.f() -> int = this.x;");
+        }
+        src.push_str("main(s: S0) -> int {\n");
+        for i in 0..k {
+            let _ = writeln!(src, "  r{i} = {{ local f(a: T) -> int = a.v; s.f() }};");
+        }
+        src.push_str("  r0");
+        for i in 1..k {
+            let _ = write!(src, " + r{i}");
+        }
+        src.push_str("\n}\n");
+        src
+    })
+}
+
+fn bench_alternating_block_and_outer_ufcs() -> Result<(), BenchError> {
+    run_resolve_unit_bench("zed_resolve_alternating_block_and_outer_ufcs", 128, |k| {
+        let mut src = String::with_capacity(k * 160 + 128);
+        src.push_str("struct T { v: int }\nT.f() -> int = this.v;\n");
+        for i in 0..k {
+            let _ = writeln!(src, "struct S{i} {{ x: int }}");
+            let _ = writeln!(src, "f(a: S{i}) -> int = a.x;");
+        }
+        src.push_str("main(t: T) -> int {\n");
+        for i in 0..k {
+            let _ = writeln!(
+                src,
+                "  r{i} = {{ local f(a: T) -> int = a.v; t.f() }} + t.f();"
+            );
+        }
+        src.push_str("  r0");
+        for i in 1..k {
+            let _ = write!(src, " + r{i}");
+        }
+        src.push_str("\n}\n");
+        src
+    })
+}
+
 fn bench_quadratic_negative_control() -> Result<(), BenchError> {
     let res = check_scaling(
         "zed_resolve_quadratic_negative_control",
@@ -673,6 +718,8 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_interleaved_local_overloads()?;
     bench_interleaved_local_ufcs_calls()?;
     bench_sibling_nested_scope_overloads()?;
+    bench_methods_sibling_blocks_ufcs()?;
+    bench_alternating_block_and_outer_ufcs()?;
     bench_wide_multi_target_bind()?;
     bench_nested_local_decl_reads()?;
     bench_quadratic_negative_control()?;

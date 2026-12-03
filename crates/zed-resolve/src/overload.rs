@@ -1,9 +1,11 @@
-//! Append-only prefix-sharing [`CandidateSlice`] and `O(1)` amortized
-//! [`OverloadInterner`] for overload and UFCS candidate sets.
+//! Append-only prefix-sharing [`CandidateSlice`], zero-copy two-chain
+//! [`CandidateView`], and `O(1)` amortized [`OverloadInterner`] for overload
+//! and UFCS candidate sets.
 
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::Deref;
+mod slice;
+
+pub use self::slice::{CandidateIter, CandidateSlice, CandidateView};
+
 use std::sync::Arc;
 
 use zed_ds::Arena;
@@ -11,6 +13,9 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::model::{DefId, OverloadSet, OverloadSetId};
+
+/// Borrowed `(chain_list_id, prefix_slice)` descriptor inside an [`OverloadInterner`].
+pub(crate) type ChainSlice<'a> = (u32, &'a [DefId]);
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -27,104 +32,6 @@ fn hash_def_slice(defs: &[DefId]) -> u64 {
         .fold(HASH_SEED, |acc, &def| mix_def_hash(acc, def))
 }
 
-/// Shared immutable slice of sorted, deduplicated candidate [`DefId`]s.
-///
-/// Prefixes along a monotonically growing local-overload chain share one
-/// `Arc<[DefId]>` backing buffer in `O(1)` time and `O(1)` memory per prefix
-/// while dereferencing transparently to `&[DefId]`.
-#[derive(Clone)]
-pub struct CandidateSlice {
-    backing: Arc<[DefId]>,
-    len: u32,
-}
-
-impl CandidateSlice {
-    /// Creates a slice viewing the first `len` elements of `backing`.
-    #[must_use]
-    pub(crate) fn from_shared(backing: Arc<[DefId]>, len: u32) -> Self {
-        let clamped = u32::try_from((len as usize).min(backing.len())).unwrap_or(u32::MAX);
-        Self {
-            backing,
-            len: clamped,
-        }
-    }
-
-    /// Borrows the candidate definitions as a plain slice.
-    #[must_use]
-    pub fn as_slice(&self) -> &[DefId] {
-        let end = (self.len as usize).min(self.backing.len());
-        &self.backing[..end]
-    }
-}
-
-impl Default for CandidateSlice {
-    fn default() -> Self {
-        Self {
-            backing: Arc::from([] as [DefId; 0]),
-            len: 0,
-        }
-    }
-}
-
-impl Deref for CandidateSlice {
-    type Target = [DefId];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl AsRef<[DefId]> for CandidateSlice {
-    fn as_ref(&self) -> &[DefId] {
-        self.as_slice()
-    }
-}
-
-impl fmt::Debug for CandidateSlice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
-    }
-}
-
-impl PartialEq for CandidateSlice {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for CandidateSlice {}
-
-impl PartialEq<Vec<DefId>> for CandidateSlice {
-    fn eq(&self, other: &Vec<DefId>) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Hash for CandidateSlice {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
-
-impl<'a> IntoIterator for &'a CandidateSlice {
-    type Item = &'a DefId;
-    type IntoIter = std::slice::Iter<'a, DefId>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
-    }
-}
-
-impl From<Vec<DefId>> for CandidateSlice {
-    fn from(defs: Vec<DefId>) -> Self {
-        let len = u32::try_from(defs.len()).unwrap_or(u32::MAX);
-        Self {
-            backing: Arc::from(defs),
-            len,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct CandidateChain {
     defs: Vec<DefId>,
@@ -136,26 +43,19 @@ struct InternedEntry {
     name: SymId,
     list: u32,
     len: u32,
+    second_list: Option<u32>,
+    second_len: u32,
     next_same_hash: Option<OverloadSetId>,
 }
 
 /// Canonical deduplicating arena of [`OverloadSet`] values backed by
-/// append-only sorted candidate chains.
-///
-/// Monotonic tail extensions within a scope (or across Tiers 2-4) append in
-/// `O(1)` amortized time and intern prefixes in `O(1)` amortized time via
-/// rolling hashes without cloning earlier candidates; out-of-order insertions
-/// or diverging chain suffixes fork a sorted copy to preserve exact canonical
-/// deduplication across distinct candidate sets.
+/// append-only sorted candidate chains and zero-copy two-chain UFCS pairs.
 #[derive(Clone, Debug, Default)]
 pub struct OverloadInterner {
-    /// Append-only sorted, deduplicated candidate chains with rolling hashes.
     chains: Vec<CandidateChain>,
-    /// Interned overload set descriptors indexed by `OverloadSetId`.
     entries: Vec<InternedEntry>,
-    /// Fast exact hit table for already-interned `(name, list_id, len)` prefixes.
     prefix_dedup: FastHashMap<(SymId, u32, u32), OverloadSetId>,
-    /// Collision-chained deduplication table keyed by `(name, len, prefix_hash)`.
+    pair_dedup: FastHashMap<(SymId, u32, u32, u32, u32), OverloadSetId>,
     hash_dedup: FastHashMap<(SymId, u32, u64), OverloadSetId>,
 }
 
@@ -184,16 +84,7 @@ impl OverloadInterner {
         (id, 1)
     }
 
-    /// Allocates a new append-only chain from an already-sorted, deduplicated slice.
-    pub(crate) fn push_sorted_chain(&mut self, defs: Vec<DefId>) -> (u32, u32) {
-        let len = u32::try_from(defs.len()).unwrap_or(u32::MAX);
-        let id = self.push_chain(defs);
-        (id, len)
-    }
-
-    /// Appends `def_id` to the sorted prefix `(list_id, cur_len)`, mutating
-    /// in place in `O(1)` when extending monotonically at the chain tail and
-    /// forking only when diverging from an existing suffix or inserting out of order.
+    /// Appends `def_id` to `(list_id, cur_len)` in `O(1)` on monotonic tail growth.
     pub(crate) fn append_or_fork(
         &mut self,
         list_id: u32,
@@ -254,7 +145,7 @@ impl OverloadInterner {
         let mut cur = self.hash_dedup.get(&key).copied();
         while let Some(existing) = cur {
             let entry = self.entries.get(existing.index())?;
-            if self.list_slice(entry.list, entry.len) == target {
+            if entry.second_list.is_none() && self.list_slice(entry.list, entry.len) == target {
                 return Some(existing);
             }
             cur = entry.next_same_hash;
@@ -262,21 +153,22 @@ impl OverloadInterner {
         None
     }
 
-    fn alloc_entry(&mut self, name: SymId, list: u32, len: u32, hash: u64) -> OverloadSetId {
+    fn alloc_single(&mut self, name: SymId, list: u32, len: u32, hash: u64) -> OverloadSetId {
         let id = OverloadSetId(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
         let prev_head = self.hash_dedup.insert((name, len, hash), id);
         self.entries.push(InternedEntry {
             name,
             list,
             len,
+            second_list: None,
+            second_len: 0,
             next_same_hash: prev_head,
         });
         let _ = self.prefix_dedup.insert((name, list, len), id);
         id
     }
 
-    /// Interns the already-sorted prefix `(list_id, len)` under `name` in `O(1)`
-    /// amortized time (scanning candidates only on cross-chain deduplication matches).
+    /// Interns the sorted prefix `(list_id, len)` under `name` in `O(1)` amortized time.
     pub(crate) fn intern_prefix(&mut self, name: SymId, list_id: u32, len: u32) -> OverloadSetId {
         if let Some(&existing) = self.prefix_dedup.get(&(name, list_id, len)) {
             return existing;
@@ -290,7 +182,33 @@ impl OverloadInterner {
                 return existing;
             }
         }
-        self.alloc_entry(name, list_id, len, hash)
+        self.alloc_single(name, list_id, len, hash)
+    }
+
+    /// Interns a lazy two-chain union `(a, b)` under `name` in `O(1)` time and
+    /// `O(1)` memory without copying either candidate chain.
+    pub(crate) fn intern_pair(
+        &mut self,
+        name: SymId,
+        a: (u32, u32),
+        b: (u32, u32),
+    ) -> OverloadSetId {
+        let (p1, p2) = if a <= b { (a, b) } else { (b, a) };
+        let key = (name, p1.0, p1.1, p2.0, p2.1);
+        if let Some(&existing) = self.pair_dedup.get(&key) {
+            return existing;
+        }
+        let id = OverloadSetId(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
+        self.entries.push(InternedEntry {
+            name,
+            list: p1.0,
+            len: p1.1,
+            second_list: Some(p2.0),
+            second_len: p2.1,
+            next_same_hash: None,
+        });
+        let _ = self.pair_dedup.insert(key, id);
+        id
     }
 
     /// Interns `(name, candidates)` after canonically sorting and deduplicating `candidates`.
@@ -304,35 +222,43 @@ impl OverloadInterner {
             return existing;
         }
         let list_id = self.push_chain(candidates);
-        self.alloc_entry(name, list_id, len, hash)
+        self.alloc_single(name, list_id, len, hash)
     }
 
-    /// Returns `(list_id, candidates)` for an interned [`OverloadSetId`] in `O(1)`.
+    /// Returns up to two `(list_id, slice)` chain descriptors for `id` in `O(1)`.
     #[must_use]
-    pub(crate) fn entry_list_and_slice(&self, id: OverloadSetId) -> Option<(u32, &[DefId])> {
+    pub(crate) fn entry_chains(
+        &self,
+        id: OverloadSetId,
+    ) -> Option<(ChainSlice<'_>, Option<ChainSlice<'_>>)> {
         let entry = self.entries.get(id.index())?;
-        Some((entry.list, self.list_slice(entry.list, entry.len)))
+        let first = (entry.list, self.list_slice(entry.list, entry.len));
+        let second = entry
+            .second_list
+            .map(|l| (l, self.list_slice(l, entry.second_len)));
+        Some((first, second))
     }
 
-    /// Borrows the candidate slice of an interned [`OverloadSetId`] in `O(1)`.
+    /// Borrows a zero-copy [`CandidateView`] for an interned [`OverloadSetId`] in `O(1)`.
     #[must_use]
-    pub fn candidates_of(&self, id: OverloadSetId) -> Option<&[DefId]> {
-        self.entry_list_and_slice(id).map(|(_, slice)| slice)
+    pub fn candidates_of(&self, id: OverloadSetId) -> Option<CandidateView<'_>> {
+        let ((_, a), b) = self.entry_chains(id)?;
+        Some(CandidateView::new(a, b.map_or(&[], |(_, s)| s)))
     }
 
     /// Materializes an [`OverloadSet`] snapshot by handle.
     #[must_use]
     pub fn get(&self, id: OverloadSetId) -> Option<OverloadSet> {
         let entry = self.entries.get(id.index())?;
-        let slice = self.list_slice(entry.list, entry.len);
+        let view = self.candidates_of(id)?;
         Some(OverloadSet {
             name: entry.name,
-            candidates: CandidateSlice::from(slice.to_vec()),
+            candidates: CandidateSlice::from(view.to_vec()),
         })
     }
 
-    /// Consumes the interner and returns a flat arena where all prefixes of
-    /// each append-only chain share a single immutable `Arc<[DefId]>` buffer.
+    /// Consumes the interner and returns a flat arena sharing immutable
+    /// `Arc<[DefId]>` chain buffers in `O(1)` per interned set.
     #[must_use]
     pub fn into_arena(self) -> Arena<OverloadSetId, OverloadSet> {
         let frozen: Vec<Arc<[DefId]>> = self
@@ -340,14 +266,20 @@ impl OverloadInterner {
             .into_iter()
             .map(|chain| Arc::<[DefId]>::from(chain.defs))
             .collect();
+        let empty = Arc::<[DefId]>::from([] as [DefId; 0]);
         let mut arena = Arena::with_capacity(self.entries.len());
         for entry in self.entries {
-            let backing = frozen
-                .get(entry.list as usize)
-                .map_or_else(|| Arc::from([] as [DefId; 0]), Arc::clone);
+            let first = Arc::clone(frozen.get(entry.list as usize).unwrap_or(&empty));
+            let candidates = match entry.second_list {
+                Some(sec) => {
+                    let second = Arc::clone(frozen.get(sec as usize).unwrap_or(&empty));
+                    CandidateSlice::from_shared_pair(first, entry.len, second, entry.second_len)
+                }
+                None => CandidateSlice::from_shared(first, entry.len),
+            };
             let _ = arena.push(OverloadSet {
                 name: entry.name,
-                candidates: CandidateSlice::from_shared(backing, entry.len),
+                candidates,
             });
         }
         arena

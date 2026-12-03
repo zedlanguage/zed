@@ -2,7 +2,7 @@
 
 use crate::ast::{
     BinOp, BindTarget, DisplayExpr, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
-    RecordField, StmtId, UnaryOp,
+    RecordField, StmtId, StringPart, UnaryOp,
 };
 
 use super::prec::{bin_prec_bounds, infix_operand_needs_parens};
@@ -24,13 +24,15 @@ impl Fmt<'_> {
             self.push_char('(');
         }
         match expr {
-            Expr::Int(s)
-            | Expr::Rat(s)
-            | Expr::Float(s)
-            | Expr::String(s)
-            | Expr::StringInterp { raw: s, .. }
-            | Expr::Name(s) => {
+            Expr::Int(s) | Expr::Rat(s) | Expr::Float(s) | Expr::String(s) | Expr::Name(s) => {
                 self.push_sym(*s);
+            }
+            Expr::StringInterp { raw, parts } => {
+                if !self.sym(*raw).is_empty() {
+                    self.push_sym(*raw);
+                } else {
+                    self.expand_string_interp(parts, ind);
+                }
             }
             Expr::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
             Expr::This => self.push_str("this"),
@@ -421,5 +423,47 @@ impl Fmt<'_> {
         }
         self.push_char(' ');
         self.push_expr(body, PREC_LAMBDA, ind, false);
+    }
+
+    fn expand_string_interp(&mut self, parts: &[StringPart], ind: usize) {
+        // Verbatim (non-dedent) triple-quoted wrapper allows multiline holes (`Block`, `Loop`,
+        // `Match`) at arbitrary nesting depth in `O(1)` without triggering canonical dedent or
+        // premature closing because `expand_interp_literal` escapes newlines and quotes.
+        self.push_str("\"\"\"");
+        for (idx, part) in parts.iter().enumerate() {
+            match *part {
+                StringPart::Literal(sym) => {
+                    let followed_by_hole = matches!(parts.get(idx + 1), Some(StringPart::Hole(_)));
+                    self.expand_interp_literal(sym, followed_by_hole);
+                }
+                StringPart::Hole(hole) => {
+                    self.push_str("${");
+                    self.push_expr(hole, PREC_LAMBDA, ind, false);
+                    self.push_char('}');
+                }
+            }
+        }
+        self.push_str("\"\"\"");
+    }
+
+    fn expand_interp_literal(&mut self, sym: zed_intern::SymId, followed_by_hole: bool) {
+        let text = self.sym(sym);
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\n' => self.push_str("\\n"),
+                '\r' => self.push_str("\\r"),
+                '\t' => self.push_str("\\t"),
+                '\0' => self.push_str("\\0"),
+                '\\' => self.push_str("\\\\"),
+                '"' => self.push_str("\\\""),
+                '$' if chars.peek() == Some(&'{')
+                    || (chars.peek().is_none() && followed_by_hole) =>
+                {
+                    self.push_str("\\$");
+                }
+                other => self.push_char(other),
+            }
+        }
     }
 }

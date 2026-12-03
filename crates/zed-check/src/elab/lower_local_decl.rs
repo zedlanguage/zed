@@ -17,13 +17,14 @@ use zed_types::TypeNode;
 use zed_zir::{FuncId, ParamSpec, RegionId, RegionKind, ValueId};
 
 use crate::cone_walk::walk_expr_preorder;
-use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
-use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures};
+use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures_typed};
 use crate::elab::lower_expr_call::eta_wrap_func;
 use crate::elab::lower_expr_step::{FuncMeta, LowerStep, SavedLambdaEnv, ZirLowerer, pop_val};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::elab::{ElabError, unwrap_annotated};
+use crate::env::TypedUnit;
 
 /// Continuation state for a lifted zero-capture self-recursive local function.
 pub(crate) struct LocalFuncStep {
@@ -35,11 +36,13 @@ pub(crate) struct LocalFuncStep {
     pub(crate) span: Span,
 }
 
-/// Returns `true` when `root` references `target` anywhere inside its AST subtree.
+/// Returns `true` when `root` references `target` anywhere inside its AST subtree,
+/// including selected overloaded calls and string-interpolation converters.
 #[must_use]
 pub(crate) fn expr_refs_def(
     ast: &AstArena,
     resolved: &ResolvedUnit,
+    typed: &TypedUnit,
     root: ExprId,
     target: DefId,
 ) -> bool {
@@ -48,7 +51,17 @@ pub(crate) fn expr_refs_def(
         if found {
             return false;
         }
-        if matches!(resolved.expr_resolution(eid), Some(Resolution::Single(d)) if *d == target) {
+        let mut hits = matches!(resolved.expr_resolution(eid), Some(Resolution::Single(d)) if *d == target)
+            || typed.selected_call(eid) == Some(target);
+        if !hits && let Some(hs) = typed.interp_holes(eid) {
+            for h in hs {
+                if h.callee == Some(target) {
+                    hits = true;
+                    break;
+                }
+            }
+        }
+        if hits {
             found = true;
             return false;
         }
@@ -121,8 +134,9 @@ fn enter_zir_local_fn(
         .resolved
         .decl_def(decl_id)
         .ok_or(ElabError::UnresolvedBinding { name, span })?;
-    if !expr_refs_def(ctx.ast, ctx.resolved, body, def_id) {
+    if !expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id) {
         let fn_fact = ctx.def_fact(def_id);
+        ctx.local_fn_params.insert(def_id, params.clone());
         work.push(LowerStep::BindLocalDef { def_id, name });
         work.push(LowerStep::EnterLambda {
             params,
@@ -140,7 +154,13 @@ fn enter_zir_local_fn(
         outer_scope_syms: &ctx.scope_syms,
         has_this: ctx.this_val.is_some(),
     };
-    let captures = compute_lambda_captures(&cap_inputs, &params, body, &mut ctx.capture_scratch);
+    let captures = compute_lambda_captures_typed(
+        &cap_inputs,
+        Some(ctx.typed),
+        &params,
+        body,
+        &mut ctx.capture_scratch,
+    );
     if !captures.free_defs.is_empty() || captures.captures_this {
         return Err(ElabError::UnsupportedExpr {
             kind: "capturing recursive local function",
@@ -246,7 +266,7 @@ pub(crate) fn finish_zir_local_func(
 
 /// Schedules kernel-oracle lowering for a block-local `Stmt::Decl`.
 pub(crate) fn enter_kernel_local_decl(
-    ctx: &KernelLowerer<'_>,
+    ctx: &mut KernelLowerer<'_>,
     raw_decl_id: DeclId,
     stmt_span: Span,
     items: &mut Vec<KBlockItem>,
@@ -276,33 +296,18 @@ pub(crate) fn enter_kernel_local_decl(
         }
         Decl::Function {
             name, params, body, ..
-        } => {
-            let def_id = ctx
-                .resolved
-                .decl_def(decl_id)
-                .ok_or(ElabError::UnresolvedBinding { name, span: dspan })?;
-            let self_rec = expr_refs_def(ctx.ast, ctx.resolved, body, def_id);
-            let fn_sym = def_sym(def_id);
-            stmt_chunks.push(vec![
-                KStep::BindLocalSym {
-                    name,
-                    synth: fn_sym,
-                },
-                KStep::PopNonTail,
-                KStep::EnterKLambda {
-                    params,
-                    body,
-                    self_rec_sym: self_rec.then_some((name, fn_sym)),
-                    span: dspan,
-                },
-                KStep::PushNonTail,
-            ]);
-            items.push(KBlockItem::BindDef {
-                sym: fn_sym,
+        } => enter_kernel_local_fn(
+            ctx,
+            KernelLocalFn {
+                decl_id,
+                name,
+                params,
+                body,
                 span: dspan,
-            });
-            Ok(())
-        }
+            },
+            items,
+            stmt_chunks,
+        ),
         Decl::Expr(e) | Decl::Push { value: e, .. } => {
             stmt_chunks.push(vec![
                 KStep::PopNonTail,
@@ -328,6 +333,61 @@ pub(crate) fn enter_kernel_local_decl(
         | Decl::Annotated { .. }
         | Decl::Error => Ok(()),
     }
+}
+
+struct KernelLocalFn {
+    decl_id: DeclId,
+    name: SymId,
+    params: Vec<Param>,
+    body: ExprId,
+    span: Span,
+}
+
+fn enter_kernel_local_fn(
+    ctx: &mut KernelLowerer<'_>,
+    info: KernelLocalFn,
+    items: &mut Vec<KBlockItem>,
+    stmt_chunks: &mut Vec<Vec<KStep>>,
+) -> Result<(), ElabError> {
+    let KernelLocalFn {
+        decl_id,
+        name,
+        params,
+        body,
+        span,
+    } = info;
+    let def_id = ctx
+        .resolved
+        .decl_def(decl_id)
+        .ok_or(ElabError::UnresolvedBinding { name, span })?;
+    ctx.func_infos.insert(
+        def_id,
+        KFuncInfo {
+            name,
+            params: params.clone(),
+            is_method: false,
+            body,
+            span,
+        },
+    );
+    let self_rec = expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id);
+    let fn_sym = def_sym(def_id);
+    stmt_chunks.push(vec![
+        KStep::BindLocalSym {
+            name,
+            synth: fn_sym,
+        },
+        KStep::PopNonTail,
+        KStep::EnterKLambda {
+            params,
+            body,
+            self_rec_sym: self_rec.then_some((name, fn_sym)),
+            span,
+        },
+        KStep::PushNonTail,
+    ]);
+    items.push(KBlockItem::BindDef { sym: fn_sym, span });
+    Ok(())
 }
 
 /// Enters a lambda (or block-local function with optional self-recursion) in

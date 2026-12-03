@@ -184,8 +184,14 @@ pub fn find_pending_barriers(
         return Vec::new();
     }
     let res = inp.resolved;
-    let pick = |xs: &[DefId]| xs.iter().copied().find(|d| bar.is_def_blocked(*d));
-    let ov = |o| res.overloads.get(o).and_then(|s| pick(&s.candidates));
+    let ov = |o| {
+        res.overloads.get(o).and_then(|s| {
+            s.candidates
+                .iter()
+                .copied()
+                .find(|d| bar.is_def_blocked(*d))
+        })
+    };
     let mut demands = Vec::new();
     walk_expr_preorder(inp.ast, root, |eid| {
         let mut blocker = bar.is_expr_blocked(eid).then_some(None);

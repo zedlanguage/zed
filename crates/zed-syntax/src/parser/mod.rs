@@ -112,6 +112,9 @@ pub(crate) const MAX_PARSE_DEPTH: u32 = 384;
 /// Maximum recursive pattern nesting depth (lightweight frames safely support deep or-patterns).
 pub(crate) const MAX_PAT_DEPTH: u32 = 1024;
 
+/// Pre-decoded nested interpolation segments passed explicitly to hole subparsers.
+pub(crate) type InterpPlan = Vec<(usize, usize, Option<Vec<crate::lexer::RawStringSegment>>)>;
+
 /// Internal recursive-descent and Pratt parser cursor.
 pub(crate) struct Parser<'a> {
     pub(crate) source: &'a str,
@@ -121,6 +124,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) interner: &'a mut Interner,
     pub(crate) arena: AstArena,
     pub(crate) errors: Vec<SyntaxError>,
+    pub(crate) interp_plan: InterpPlan,
+    pub(crate) interp_cursor: usize,
     last_error_pos: Option<usize>,
     depth: u32,
 }
@@ -162,8 +167,33 @@ impl<'a> Parser<'a> {
             interner,
             arena,
             errors,
+            interp_plan: Vec::new(),
+            interp_cursor: 0,
             last_error_pos: None,
             depth,
+        }
+    }
+
+    /// Consumes pre-decoded segments for a nested string token `(start, end)` in
+    /// `O(1)` amortized time using the strictly monotonic cursor.
+    pub(crate) fn take_planned_segments(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Option<Vec<crate::lexer::RawStringSegment>> {
+        while self
+            .interp_plan
+            .get(self.interp_cursor)
+            .is_some_and(|e| e.0 < start)
+        {
+            self.interp_cursor += 1;
+        }
+        let entry = self.interp_plan.get_mut(self.interp_cursor)?;
+        if entry.0 == start && entry.1 == end {
+            self.interp_cursor += 1;
+            entry.2.take()
+        } else {
+            None
         }
     }
 

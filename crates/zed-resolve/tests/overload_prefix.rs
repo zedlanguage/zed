@@ -42,14 +42,17 @@ fn unused_names(interner: &StringInterner, errors: &[ResolveError]) -> Vec<Strin
 fn candidate_slice_and_overload_interner_prefix_sharing_and_dedup() {
     let empty = CandidateSlice::default();
     assert!(empty.is_empty());
-    assert_eq!(empty.as_ref(), &[]);
+    assert_eq!(empty.as_single_slice(), Some(&[][..]));
+    assert_eq!(empty.first(), None);
     assert_eq!(format!("{empty:?}"), "[]");
 
     let s1 = CandidateSlice::from(vec![DefId(1), DefId(2)]);
     let s2 = CandidateSlice::from(vec![DefId(1), DefId(2)]);
     assert_eq!(s1, s2);
     assert_eq!(s1, vec![DefId(1), DefId(2)]);
-    assert_eq!(s1.as_ref(), &[DefId(1), DefId(2)]);
+    assert_eq!(s1.as_single_slice(), Some(&[DefId(1), DefId(2)][..]));
+    assert_eq!(s1.first(), Some(&DefId(1)));
+    assert!(s1.contains(&DefId(2)));
     assert_eq!(
         (&s1).into_iter().copied().collect::<Vec<_>>(),
         vec![DefId(1), DefId(2)]
@@ -67,8 +70,15 @@ fn candidate_slice_and_overload_interner_prefix_sharing_and_dedup() {
     let empty_id = ov.intern(f, Vec::new());
     let empty_id2 = ov.intern(f, Vec::new());
     assert_eq!(empty_id, empty_id2);
-    assert_eq!(ov.candidates_of(empty_id), Some(&[][..]));
+    assert!(
+        ov.candidates_of(empty_id)
+            .is_some_and(|v| v.is_empty() && v == &[][..])
+    );
     let a = ov.intern(f, vec![DefId(3), DefId(1)]);
+    assert!(
+        ov.candidates_of(a)
+            .is_some_and(|v| v == vec![DefId(1), DefId(3)])
+    );
     let ov_clone = ov.clone();
     assert!(format!("{ov_clone:?}").contains("OverloadInterner"));
     assert_eq!(ov.get(a).expect("set").candidates, vec![DefId(1), DefId(3)]);
@@ -303,4 +313,129 @@ main() -> int {
 "#,
     );
     assert_eq!(unused_names(&interner3, &res3.errors), vec!["f"]);
+}
+
+#[test]
+fn tier2_unit_merges_with_tier4_manifest_prelude_and_lazy_two_chain_ufcs_dedups() {
+    let mut interner = StringInterner::new();
+    let p_prel = parse_module(FileId(0), "choose(x: int) -> int = x + 1;\n", &mut interner);
+    let p_main = parse_module(
+        FileId(1),
+        "\
+choose(x: bool) -> int = if x { 7 } else { 8 };
+main() -> int = choose(4) + choose(true);
+shadowed() -> int = {
+    local choose(x: bool) -> int = if x { 1 } else { 2 };
+    choose(true)
+};
+",
+        &mut interner,
+    );
+    assert!(p_prel.errors.is_empty());
+    assert!(p_main.errors.is_empty());
+
+    let mut graph = zed_resolve::UnitGraph::new();
+    let u_prel = graph.add_unit(vec![interner.intern("std"), interner.intern("prel")]);
+    let u_main = graph.add_unit(vec![interner.intern("main")]);
+    let inputs = [
+        zed_resolve::WorkspaceUnitInput {
+            unit: u_prel,
+            arena: &p_prel.arena,
+            top_decls: &p_prel.top_decls,
+        },
+        zed_resolve::WorkspaceUnitInput {
+            unit: u_main,
+            arena: &p_main.arena,
+            top_decls: &p_main.top_decls,
+        },
+    ];
+    let builtin = PreludeConfig::standard(&mut interner);
+    let ws = zed_resolve::resolve_workspace_with_prelude(
+        &mut graph,
+        &inputs,
+        &interner,
+        &builtin,
+        &[u_prel],
+    );
+    assert!(ws.errors.is_empty(), "errors: {:?}", ws.errors);
+
+    let main_res = ws.units.get(u_main).expect("main unit");
+    let prel_res = ws.units.get(u_prel).expect("prelude unit");
+    let prel_choose = prel_res.decl_def(p_prel.top_decls[0]).expect("prel choose");
+    let unit_choose = main_res.decl_def(p_main.top_decls[0]).expect("unit choose");
+
+    let mut saw_merged_tier2_tier4 = false;
+    let mut saw_tier1_single = false;
+    for raw in 0..u32::try_from(p_main.arena.expr_count()).unwrap_or(0) {
+        match main_res.expr_resolution(zed_syntax::ast::ExprId(raw)) {
+            Some(Resolution::Overload(sid)) => {
+                let view = ws.overload_candidates(*sid);
+                if view.contains(&prel_choose) && view.contains(&unit_choose) {
+                    assert_eq!(view.len(), 2);
+                    saw_merged_tier2_tier4 = true;
+                }
+            }
+            Some(Resolution::Single(d))
+                if ws.defs.get(*d).is_some_and(|info| {
+                    interner.resolve(info.name) == Some("choose") && !info.is_top
+                }) =>
+            {
+                saw_tier1_single = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_merged_tier2_tier4,
+        "Tier-2 unit overload must merge with Tier-4 manifest prelude overload"
+    );
+    assert!(
+        saw_tier1_single,
+        "Tier-1 local `choose` must still shadow outer overloads cleanly"
+    );
+
+    // Exercise two-chain `CandidateView` methods on overlapping and disjoint UFCS sets.
+    let (_, ufcs_res) = resolve_src(
+        r#"
+struct A { v: int }
+struct B { v: int }
+A.tag() -> int = this.v;
+B.tag() -> int = this.v;
+tag(x: int) -> int = x;
+run(a: A, b: B) -> int = {
+    r1 = { local tag(z: bool) -> int = if z { 1 } else { 0 }; a.tag() };
+    r2 = b.tag();
+    r1 + r2
+};
+"#,
+    );
+    assert!(ufcs_res.errors.is_empty(), "{:?}", ufcs_res.errors);
+    let mut saw_two_chain = false;
+    for (_, r) in ufcs_res.expr_resolutions() {
+        if let Resolution::Ufcs { candidates, .. } = r {
+            let v = ufcs_res.overload_candidates(*candidates);
+            let set = ufcs_res.overload_set(*candidates).expect("set");
+            if v.as_single_slice().is_none() {
+                let mut h1 = DefaultHasher::new();
+                let mut h2 = DefaultHasher::new();
+                v.hash(&mut h1);
+                set.candidates.hash(&mut h2);
+                assert_eq!(h1.finish(), h2.finish());
+                assert_eq!(v, v);
+                assert_eq!(v, v.to_vec());
+                assert_eq!(v, v.to_vec().as_slice());
+                assert_eq!(set.candidates.len(), v.len());
+                assert_eq!(set.candidates.first(), v.first());
+                let via_into_iter: Vec<_> = v.into_iter().copied().collect();
+                assert_eq!(via_into_iter, v.to_vec());
+                let slice_via_with = v.with_slice(|s| s.to_vec());
+                assert_eq!(slice_via_with, via_into_iter);
+                assert!(v.len() >= 3);
+                assert!(!format!("{v:?}").is_empty());
+                assert!(!format!("{:?}", set.candidates).is_empty());
+                saw_two_chain = true;
+            }
+        }
+    }
+    assert!(saw_two_chain, "expected two-chain UFCS CandidateView");
 }

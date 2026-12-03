@@ -8,6 +8,8 @@ use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId, ExprId, PatId, TypeId};
 
+pub use crate::overload::{CandidateIter, CandidateView};
+
 use crate::imports::{bind_unit_imports, collect_top_decls, extract_imports_from_ast};
 use crate::imports_walk::{build_workspace_topo_graph, register_workspace_inputs};
 use crate::model::{
@@ -141,12 +143,12 @@ impl ResolvedUnit {
         self.overloads.get(id)
     }
 
-    /// Borrows the candidate slice of an [`OverloadSetId`] (empty if missing).
+    /// Borrows a zero-copy candidate view of an [`OverloadSetId`] (empty if missing).
     #[must_use]
-    pub fn overload_candidates(&self, id: OverloadSetId) -> &[DefId] {
+    pub fn overload_candidates(&self, id: OverloadSetId) -> CandidateView<'_> {
         self.overloads
             .get(id)
-            .map_or(&[], |s| s.candidates.as_slice())
+            .map_or(CandidateView::EMPTY, |s| s.candidates.view())
     }
 
     /// Iterates over all expression resolutions in deterministic ascending [`ExprId`] order.
@@ -302,12 +304,12 @@ impl ResolvedWorkspace {
         !self.errors.is_empty()
     }
 
-    /// Borrows the candidate slice of an [`OverloadSetId`] (empty if missing).
+    /// Borrows a zero-copy candidate view of an [`OverloadSetId`] (empty if missing).
     #[must_use]
-    pub fn overload_candidates(&self, id: OverloadSetId) -> &[DefId] {
+    pub fn overload_candidates(&self, id: OverloadSetId) -> CandidateView<'_> {
         self.overloads
             .get(id)
-            .map_or(&[], |s| s.candidates.as_slice())
+            .map_or(CandidateView::EMPTY, |s| s.candidates.view())
     }
 }
 

@@ -225,23 +225,28 @@ pub fn merge_operand_atoms(
         .copied()
         .filter(|&a| a != arena.never)
         .collect();
-    match present.as_slice() {
-        [] => return arena.never,
-        [only] => return *only,
-        _ => {}
+    if present.is_empty() {
+        return arena.never;
     }
+    let multi = present.len() > 1;
     let base_union = arena.union(present);
-    if matches!(arena.get(base_union), Some(TypeNode::Atom(_))) {
-        return base_union;
-    }
     let mut elem_parts = Vec::new();
+    // Flattening `#errs` sets in `merge_failure_atoms` unwraps any runtime
+    // singleton set to its bare member, even for a single failing operand or
+    // recursively wrapped `#errs(Set(#errs(Set(...))))`.
+    let mut with_bare = vec![base_union];
+    let mut seen = zed_hash::FastHashSet::default();
     let mut stack = vec![base_union];
     while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
         match arena.get(cur).cloned() {
             Some(TypeNode::Union(ms)) => stack.extend(ms.iter().copied()),
             Some(TypeNode::AtomPayload { tag, payload }) if tag == errs_sym => {
                 if let Some(TypeNode::Set(inner)) = arena.get(payload).cloned() {
-                    elem_parts.push(inner);
+                    with_bare.push(inner);
+                    stack.push(inner);
                 } else {
                     elem_parts.push(arena.any_atom);
                 }
@@ -249,13 +254,17 @@ pub fn merge_operand_atoms(
             _ => elem_parts.push(cur),
         }
     }
+    let with_bare = arena.union(with_bare);
+    if !multi {
+        return with_bare;
+    }
     let elem_ty = arena.union(elem_parts);
     if matches!(arena.get(elem_ty), Some(TypeNode::Atom(_))) {
-        return arena.union([base_union, elem_ty]);
+        return with_bare;
     }
     let set_ty = arena.set(elem_ty);
     let errs_ty = arena.atom_payload(errs_sym, set_ty);
-    arena.union([base_union, errs_ty])
+    arena.union([with_bare, errs_ty])
 }
 
 #[cfg(test)]

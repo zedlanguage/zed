@@ -2,16 +2,18 @@
 //! (`Decl::Function`, `Decl::Method`, `Decl::Bind`, `Decl::TypeAlias`,
 //! `Decl::Struct`, `Decl::Signature`, `Decl::UnitAnnot`, `Decl::Expr`).
 
+mod prepass;
+
 use zed_diag::DiagDoc;
 use zed_intern::SymId;
-use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{Annot, Decl, DeclId, ExprId, Param, TestCase};
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
+use self::prepass::{lower_local_callable_sig, prepass_block_local_fns};
 use crate::diag::{E_CONTRACT_NOT_BOOL, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
-use crate::env::{FnSig, ParamSig, TypeEnv};
+use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext};
 use crate::infer_decl::order::invalidate_overload_cache;
@@ -43,6 +45,14 @@ pub(crate) fn exec_local_decl(
             targets, ty, value, ..
         } => exec_local_bind(env, inputs, targets, *ty, *value, dspan, work),
         Decl::Function { .. } | Decl::Method { .. } => {
+            if matches!(decl, Decl::Function { .. })
+                && inputs
+                    .resolved
+                    .decl_def(decl_id)
+                    .is_some_and(|d| !env.def_types.contains_key(d))
+            {
+                prepass_block_local_fns(env, inputs, decl_id, work);
+            }
             let this_ty = callables.last().and_then(|f| f.ctx.this_ty);
             exec_local_callable_decl(env, inputs, (decl_id, decl, dspan), (annots, this_ty), work);
         }
@@ -112,9 +122,9 @@ fn exec_local_callable_decl(
     meta: (Vec<Annot>, Option<TypeId>),
     work: &mut Vec<Step>,
 ) {
-    let (decl_id, decl, dspan) = target;
+    let (decl_id, decl, decl_span) = target;
     let (annots, outer_this) = meta;
-    match decl {
+    let (name, params, ret_ty_ast, body, tests, this_ty, is_method) = match decl {
         Decl::Function {
             name,
             params,
@@ -122,21 +132,7 @@ fn exec_local_callable_decl(
             body,
             tests,
             ..
-        } => {
-            let input = LocalCallableInput {
-                decl_id,
-                name: *name,
-                params,
-                ret_ty_ast: *ret_ty,
-                body: *body,
-                tests,
-                annots,
-                this_ty: outer_this,
-                is_method: false,
-                decl_span: dspan,
-            };
-            schedule_local_callable(env, inputs, input, work);
-        }
+        } => (*name, params, *ret_ty, *body, tests, outer_this, false),
         Decl::Method {
             receiver,
             name,
@@ -145,24 +141,34 @@ fn exec_local_callable_decl(
             body,
             tests,
             ..
-        } => {
-            let recv_ty = resolve_named_receiver_ty(env, inputs, *receiver);
-            let input = LocalCallableInput {
-                decl_id,
-                name: *name,
-                params,
-                ret_ty_ast: *ret_ty,
-                body: *body,
-                tests,
-                annots,
-                this_ty: Some(recv_ty),
-                is_method: true,
-                decl_span: dspan,
-            };
-            schedule_local_callable(env, inputs, input, work);
-        }
-        _ => {}
-    }
+        } => (
+            *name,
+            params,
+            *ret_ty,
+            *body,
+            tests,
+            Some(resolve_named_receiver_ty(env, inputs, *receiver)),
+            true,
+        ),
+        _ => return,
+    };
+    schedule_local_callable(
+        env,
+        inputs,
+        LocalCallableInput {
+            decl_id,
+            name,
+            params,
+            ret_ty_ast,
+            body,
+            tests,
+            annots,
+            this_ty,
+            is_method,
+            decl_span,
+        },
+        work,
+    );
 }
 
 /// Executes iterative completion steps produced by [`exec_local_decl`].
@@ -245,28 +251,20 @@ fn schedule_local_callable(
     inp: LocalCallableInput<'_>,
     work: &mut Vec<Step>,
 ) {
-    let param_sigs: Vec<ParamSig> = inp
-        .params
-        .iter()
-        .map(|p| ParamSig {
-            name: p.name,
-            positional: p.positional,
-            ty: p.ty.map_or(env.arena.any, |tid| {
-                lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
-            }),
-            has_default: p.default.is_some(),
-            span: p.span,
-        })
-        .collect();
-    let param_tys: Vec<TypeId> = param_sigs.iter().map(|p| p.ty).collect();
-    let declared_ret = inp.ret_ty_ast.map(|tid| {
-        let t = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-        (t, inputs.ast.type_span(tid).unwrap_or(inp.decl_span))
-    });
+    let (_, param_tys, declared_ret) =
+        lower_local_callable_sig(env, inputs, inp.params, inp.ret_ty_ast, inp.decl_span);
     let def_id = inputs.resolved.decl_def(inp.decl_id);
     if let Some(d) = def_id {
-        let ret_ty = declared_ret.map_or(env.arena.any, |(t, _)| t);
-        register_local_callable_def(env, inputs, &inp, d, param_sigs, &param_tys, ret_ty);
+        if !env.def_types.contains_key(d) {
+            let fn_ty = env.arena.func(
+                param_tys.clone(),
+                declared_ret.map_or(env.arena.any, |(t, _)| t),
+            );
+            env.set_def_type(d, fn_ty);
+        }
+        if !inp.is_method {
+            env.bind_scope_sym(inp.name, d);
+        }
     }
     for tc in inp.tests.iter().rev() {
         for id in [tc.expected, tc.input] {
@@ -302,50 +300,6 @@ fn schedule_local_callable(
             });
         }
     }
-}
-
-fn register_local_callable_def(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    inp: &LocalCallableInput<'_>,
-    d: DefId,
-    params: Vec<ParamSig>,
-    param_tys: &[TypeId],
-    ret_ty: TypeId,
-) {
-    let fn_ty = env.arena.func(param_tys.to_vec(), ret_ty);
-    env.set_def_type(d, fn_ty);
-    if !inp.is_method {
-        if is_overloaded_local_fn(env, inputs.resolved, inp.name, d) {
-            let sig = FnSig {
-                def_id: d,
-                name: inp.name,
-                params,
-                ret_ty,
-                is_method: false,
-                is_prelude: false,
-                span: inp.decl_span,
-                ret_span: inp.ret_ty_ast.and_then(|t| inputs.ast.type_span(t)),
-            };
-            env.fn_sigs.insert(d, sig);
-        }
-        env.bind_scope_sym(inp.name, d);
-    }
-}
-
-fn is_overloaded_local_fn(env: &TypeEnv, res: &ResolvedUnit, name: SymId, d: DefId) -> bool {
-    res.def(d).is_some_and(|info| {
-        let sid = info.scope;
-        env.lookup_scope_sym(name)
-            .is_some_and(|p| p != d && res.def(p).map(|i| i.scope) == Some(sid))
-            || res.scopes.get(sid).is_some_and(|scope| {
-                let start = scope.defs.binary_search(&d).map_or(0, |i| i + 1);
-                scope.defs[start..].iter().any(|&o| {
-                    res.def(o)
-                        .is_some_and(|i| i.name == name && matches!(i.kind, DefKind::Func))
-                })
-            })
-    })
 }
 
 fn enter_local_fn_body(
