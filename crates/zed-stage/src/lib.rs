@@ -19,6 +19,12 @@ pub mod pe_barrier;
 pub mod pipeline;
 mod pipeline_pe;
 mod purity;
+pub mod rec_effects;
+mod rec_effects_affine;
+mod rec_effects_ast;
+mod rec_effects_cert;
+mod rec_effects_proof;
+mod rec_effects_pub;
 pub mod residual;
 mod residual_fold;
 mod residual_nodes;
@@ -47,6 +53,11 @@ pub use eval_r1::{
 };
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
 pub use pipeline::{compile_parsed_unit_interleaved, compile_unit_interleaved};
+pub use rec_effects::{
+    CompiledRecEffect, PublishedEndingVerdict, PublishedEulerKind, PublishedEulerOp,
+    RecEffectsTable, StagedRecEffects, VerifiedSccEffects, compile_and_publish_rec_effects,
+    publish_external_scc_cert, publish_rec_effects_from_typed,
+};
 pub use residual::{
     ResidualZir, StageSideTable, StageTag, build_residual_zir, build_residual_zir_with_limits,
     const_to_edge_fact, is_unboxed_scalar_fact,

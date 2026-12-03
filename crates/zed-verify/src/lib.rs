@@ -21,6 +21,13 @@ mod farkas;
 mod fuse_check;
 mod law_replay;
 mod linear;
+pub mod termination;
+mod termination_check;
+mod termination_codec;
+mod termination_decode;
+mod termination_error;
+mod termination_lex;
+mod termination_linear;
 
 pub use cert::{
     AlgebraLawId, BuilderKind, CERT_FORMAT_VERSION, DomainFactKind, FusionCert, LinearWitness,
@@ -48,6 +55,16 @@ pub use law_replay::{
 pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
+};
+pub use termination::{
+    AffineMeasure, CombinatorSiteWitness, ExternalCalleeObligation, FixHeightWitness,
+    KIND_TERMINATION_CERT, LexLevelSpec, LinearObligationWitness, LoopWitnessKind,
+    MeasureCallWitness, NumericEdgeWitness, SlotNumericWitness, TERM_CERT_HASH_TAG, TermCallEdge,
+    TermEdgeOrigin, TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec,
+    TerminationProofWitness, TerminationSccCert, TerminationVerifyError, VerifiedTerminationReport,
+    build_constant_halving_witness, build_constant_halving_witness_with_floor,
+    build_linear_decrease_witness, build_measure_decrease_witness, build_measure_floor_witness,
+    decode_termination_cert, encode_termination_cert, term_cert_digest, verify_termination_cert,
 };
 
 use thiserror::Error;

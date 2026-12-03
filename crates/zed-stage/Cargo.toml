@@ -19,6 +19,7 @@ zed-syntax.workspace = true
 zed-kernel.workspace = true
 zed-domains.workspace = true
 zed-zir.workspace = true
+zed-verify.workspace = true
 zed-types.workspace = true
 zed-resolve = { path = "../zed-resolve" }
 zed-check = { path = "../zed-check" }

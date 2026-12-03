@@ -1143,6 +1143,7 @@ dependencies = [
  "zed-span",
  "zed-syntax",
  "zed-types",
+ "zed-verify",
  "zed-zir",
 ]
 
