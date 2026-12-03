@@ -227,3 +227,22 @@ Performance-sensitive passes must additionally pass `zed-benchkit` `n` vs `8n`
 scaling checks (`< 10.5x` hard ceiling, `<= 9.0x` preferred, using
 `zed_benchkit::black_box`/`keep` barriers and optional `ThroughputReport`
 metadata) under `cargo run -p xtask -- bench`.
+
+### Mandatory Audit Regression Tests & Benchmarks
+
+Whenever any defect is discovered during an audit or multi-reviewer review and
+confirmed against the specification, its existence proves that the tests and/or
+benchmarks merged with the original code failed to catch it. Therefore:
+
+1. **Functional, soundness, verifier, parity, and hygiene defects:** Every
+   confirmed fix must add a dedicated, non-vacuous unit, integration, or 4-way
+   differential parity regression test that exercises the exact broken case
+   (failing without the fix and passing with it).
+2. **Complexity, scaling, and allocation defects:** Every confirmed fix must
+   add a dedicated `zed-benchkit` hardware-PMU `1x` vs `8x` scaling benchmark
+   (`ZED_BENCH_REQUIRE_PMU=1 --profile bench-test -- --test-threads=1`, explicit
+   `BytesExpectation::{MustAllocate, ExpectZero}`, zero setup/teardown noise
+   inside measured closures) reproducing the exact broken workload shape.
+3. **Verification enforcement:** Missing or vacuous regression tests or scaling
+   benchmarks for any confirmed audit fix are blocking rejections during peer
+   verification and subsequent review rounds.

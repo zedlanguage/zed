@@ -422,7 +422,7 @@ Current wave: Wave 10c (Ring R4: R4-01a & R4-02a 100% Done; R4-01b/frame-ring Do
 
 ## Pipelined Cross-Review (Off-DAG)
 
-Multi-reviewer cross-review runs **behind active code creation** (off-DAG) so auditing and back-patching never block forward DAG tasks. Every confirmed finding is verified on its own merits against source, `design/`, and `RUST_STANDARDS.md`, back-patched concurrently with downstream development, and verified across all downstream workspace tests, `>= 95%` R/F/L `llvm-cov`, 4-way differential parity, and `1x`-vs-`8x` hardware-PMU scaling benchmarks before landing.
+Multi-reviewer cross-review runs **behind active code creation** (off-DAG) so auditing and back-patching never block forward DAG tasks. Every confirmed finding is verified on its own merits against source, `design/`, and `RUST_STANDARDS.md`, back-patched concurrently with downstream development, and verified across all downstream workspace tests, `>= 95%` R/F/L `llvm-cov`, 4-way differential parity, and `1x`-vs-`8x` hardware-PMU scaling benchmarks before landing. **Mandatory audit regression rule:** because any confirmed audit defect proves the originally merged tests or benchmarks missed it, every confirmed fix must add a dedicated, non-vacuous regression test (for functional, soundness, verifier, parity, or hygiene defects) and/or a dedicated `zed-benchkit` hardware-PMU `1x`-vs-`8x` scaling benchmark (for complexity, scaling, or allocation defects) reproducing the exact failure mode.
 
 | Scope | Status | Back-Patch Waves & Notes |
 |---|---|---|
