@@ -177,7 +177,7 @@ main() -> int = {
 ";
     let sz = size_source("coll.zed", coll_src)?;
     assert!(sz.text_bytes > 0);
-    let lib_src = "add_one(x: int) -> int = x + 1;\nlocal dead_helper(x: int) -> int = x;\n";
+    let lib_src = "add_one(x: int) -> int = x + 1;\nlocal _dead_helper(x: int) -> int = x;\n";
     let sz_lib = size_source("lib_only.zed", lib_src)?;
     assert!(sz_lib.text_bytes > 0);
 

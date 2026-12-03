@@ -106,7 +106,7 @@ fn sibling_method_receiver_zero_arg_ufcs_overloads_and_verify_edges() -> TestRes
         "\
 struct Base { x: int }
 local priv_fn(x: int) -> int = x;
-zero() -> int = 1;
+zero() -> int = priv_fn(1);
 add2(a: int, b: int) -> int = a + b;
 ov(x: int) -> int = x;
 ov(x: bool) -> int = 1;
@@ -414,7 +414,7 @@ test { 1 -> 2, 20 -> 10 }
     ws2.write("zed.manifest", "version = \"0.1.0\";\n")?;
     let a_p = ws2.write(
         "a.zed",
-        "local lf(x: int) -> int = x;\nloner(x: int) -> int = x + 1;\nval = 7;\n",
+        "local lf(x: int) -> int = x;\nloner(x: int) -> int = lf(x) + 1;\nval = 7;\n",
     )?;
     let b_p = ws2.write(
         "b.zed",

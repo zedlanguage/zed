@@ -21,6 +21,7 @@ fn multi_unit_workspace_resolves_qualified_selective_aliased_ufcs_and_overloads(
 PI = 3;
 local secret_seed = 99;
 local struct SecretBox { v: int }
+use_secret(b: SecretBox) -> int = b.v + secret_seed;
 struct Vec2 {
     x: int,
     y: int,

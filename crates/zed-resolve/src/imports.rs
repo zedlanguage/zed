@@ -103,6 +103,7 @@ fn register_top_struct(
             ctx.record_decl_def(id, struct_def);
             if local {
                 exports.add_local_type(name);
+                ctx.record_must_read(struct_def, name);
             } else {
                 exports.add_public_type(name, struct_def);
             }
@@ -126,6 +127,7 @@ fn register_top_type_alias(
             ctx.record_decl_def(id, def_id);
             if local {
                 exports.add_local_type(name);
+                ctx.record_must_read(def_id, name);
             } else {
                 exports.add_public_type(name, def_id);
             }
@@ -157,6 +159,7 @@ fn register_top_value(
             ctx.record_decl_def(decl_id, def_id);
             if local {
                 exports.add_local_value(name);
+                ctx.record_must_read(def_id, name);
             } else if matches!(kind, DefKind::Method { .. }) {
                 exports.add_public_method(name, def_id);
             } else if overloadable {

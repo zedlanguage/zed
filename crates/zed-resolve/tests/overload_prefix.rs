@@ -651,3 +651,55 @@ local f(s: Utf8String) -> int = s.len();
         res_pub_top.errors
     );
 }
+
+#[test]
+fn r4_n1_forward_local_overload_call_resolves_full_overload_set() {
+    let src = r#"
+main() -> int {
+    local f(a: int) -> int = f(true) + a;
+    local f(a: bool) -> int = if a { 7 } else { 0 };
+    f(1)
+}
+"#;
+    let mut interner = StringInterner::new();
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let prelude = PreludeConfig::standard(&mut interner);
+    let res = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+
+    let f_sym = interner.get("f").expect("interned f");
+    let local_f_defs: Vec<DefId> = res
+        .defs
+        .iter_enumerated()
+        .filter(|(_, info)| !info.is_top && info.kind == DefKind::Func && info.name == f_sym)
+        .map(|(d, _)| d)
+        .collect();
+    assert_eq!(local_f_defs.len(), 2, "expected 2 local `f` overloads");
+
+    // Both `f(true)` (forward call inside earlier `local f` body) and `f(1)` (block tail)
+    // must resolve to the full 2-arm local overload set.
+    let mut f_call_sets = Vec::new();
+    for raw in 0..u32::try_from(parsed.arena.expr_count()).unwrap_or(0) {
+        let eid = zed_syntax::ast::ExprId(raw);
+        if matches!(parsed.arena.expr(eid), Some(zed_syntax::ast::Expr::Name(s)) if *s == f_sym) {
+            let resolved = res.expr_resolution(eid);
+            assert!(
+                matches!(resolved, Some(Resolution::Overload(_))),
+                "expected 2-arm Resolution::Overload for `f`, got {resolved:?}"
+            );
+            if let Some(Resolution::Overload(sid)) = resolved {
+                let cands = res.overload_candidates(*sid);
+                assert_eq!(cands.len(), 2);
+                assert!(cands.contains(&local_f_defs[0]));
+                assert!(cands.contains(&local_f_defs[1]));
+                f_call_sets.push(*sid);
+            }
+        }
+    }
+    assert_eq!(
+        f_call_sets.len(),
+        2,
+        "expected both forward `f(true)` and tail `f(1)` calls to resolve to the full overload set"
+    );
+}

@@ -124,6 +124,7 @@ impl WalkCtx<'_> {
             work.push(Work::Decl { id, is_top: true });
         }
         self.drain_work(&mut work);
+        self.check_unread_since(0);
     }
 
     fn drain_work(&mut self, work: &mut Vec<Work>) {
@@ -188,38 +189,9 @@ impl WalkCtx<'_> {
             Decl::Annotated { decl: inner, .. } => {
                 self.step_annotated_decl(id, *inner, is_top, work);
             }
-            Decl::Function {
-                local,
-                name,
-                params,
-                ret_ty,
-                body,
-                tests,
-            } => self.step_fn_decl(
-                id, *local, *name, params, *ret_ty, *body, tests, is_top, span, work,
-            ),
-            Decl::Method {
-                local,
-                receiver,
-                name,
-                params,
-                ret_ty,
-                body,
-                tests,
-            } => self.step_method_decl(
-                id,
-                *local,
-                *receiver,
-                *name,
-                params,
-                *ret_ty,
-                *body,
-                tests,
-                &[],
-                is_top,
-                span,
-                work,
-            ),
+            Decl::Function { .. } | Decl::Method { .. } => {
+                let _ = self.try_step_callable(id, &[], is_top, span, work);
+            }
             Decl::Struct {
                 local,
                 name,
@@ -277,7 +249,26 @@ impl WalkCtx<'_> {
             .arena
             .decl_span(inner_id)
             .unwrap_or_else(Span::synthetic);
-        match self.arena.decl(inner_id) {
+        if !self.try_step_callable(inner_id, &annot_ids, is_top, span, work) {
+            for &ad in annot_ids.iter().rev() {
+                work.push(Work::ResolveAnnots(ad));
+            }
+            work.push(Work::Decl {
+                id: inner_id,
+                is_top,
+            });
+        }
+    }
+
+    fn try_step_callable(
+        &mut self,
+        id: DeclId,
+        annot_decls: &[DeclId],
+        is_top: bool,
+        span: Span,
+        work: &mut Vec<Work>,
+    ) -> bool {
+        match self.arena.decl(id) {
             Some(Decl::Function {
                 local,
                 name,
@@ -286,22 +277,20 @@ impl WalkCtx<'_> {
                 body,
                 tests,
             }) => {
-                let owner = if is_top {
-                    None
-                } else {
-                    self.bind_nested_value(*name, DefKind::Func, *local, span, true, inner_id)
-                };
-                self.schedule_callable(
-                    ScopeKind::Function,
+                self.step_fn_decl(
+                    id,
+                    *local,
+                    *name,
                     params,
                     *ret_ty,
                     *body,
                     tests,
-                    &annot_ids,
-                    owner,
+                    annot_decls,
+                    is_top,
                     span,
                     work,
                 );
+                true
             }
             Some(Decl::Method {
                 local,
@@ -313,19 +302,22 @@ impl WalkCtx<'_> {
                 tests,
             }) => {
                 self.step_method_decl(
-                    inner_id, *local, *receiver, *name, params, *ret_ty, *body, tests, &annot_ids,
-                    is_top, span, work,
-                );
-            }
-            _ => {
-                for &ad in annot_ids.iter().rev() {
-                    work.push(Work::ResolveAnnots(ad));
-                }
-                work.push(Work::Decl {
-                    id: inner_id,
+                    id,
+                    *local,
+                    *receiver,
+                    *name,
+                    params,
+                    *ret_ty,
+                    *body,
+                    tests,
+                    annot_decls,
                     is_top,
-                });
+                    span,
+                    work,
+                );
+                true
             }
+            _ => false,
         }
     }
 
@@ -349,7 +341,7 @@ impl WalkCtx<'_> {
         work: &mut Vec<Work>,
     ) {
         let owner = if is_top {
-            None
+            local.then(|| self.decl_defs.get(id.0).copied()).flatten()
         } else {
             let kind = DefKind::Method { receiver };
             self.bind_nested_value(name, kind, local, span, true, id)
@@ -402,7 +394,7 @@ impl WalkCtx<'_> {
         work: &mut Vec<Work>,
     ) {
         let owner_def = if is_top {
-            None
+            local.then(|| self.decl_defs.get(id.0).copied()).flatten()
         } else {
             self.bind_nested_type(name, DefKind::Struct, local, span, id)
         };
@@ -475,7 +467,7 @@ impl WalkCtx<'_> {
         work: &mut Vec<Work>,
     ) {
         let owner_def = if is_top {
-            None
+            local.then(|| self.decl_defs.get(id.0).copied()).flatten()
         } else {
             self.bind_nested_type(name, DefKind::Type, local, span, id)
         };

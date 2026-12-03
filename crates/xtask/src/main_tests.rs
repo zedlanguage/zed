@@ -651,3 +651,103 @@ fn check_interior_mutability_unicode_comments_banned_types_and_line_numbers() {
     assert!(check_workspace_dag(&bad_base).is_err());
     let _ = std::fs::remove_dir_all(&bad_base);
 }
+
+#[test]
+fn check_workspace_rc_arc_hygiene_ban_rejects_refs_and_allows_enum_variants_and_literals() {
+    use crate::hygiene::find_forbidden_interior_mutability;
+
+    // Forbidden `Rc`/`Arc` type, associated-call, and import forms MUST fail with exact lines.
+    for (src, expected_line, expected_tok) in [
+        ("struct S(Rc<u32>);\n", 1, "Rc"),
+        ("fn f() { let _ = Rc::new(1); }\n", 1, "Rc"),
+        ("fn f() { let _ = Rc :: <u8>::new(1); }\n", 1, "Rc"),
+        ("struct S(Arc<str>);\n", 1, "Arc"),
+        ("fn f() { let _ = Arc::new(1); }\n", 1, "Arc"),
+        ("fn f(x: u8) { let _ = Arc::clone(&x); }\n", 1, "Arc"),
+        ("use std::rc::Rc;\n", 1, "std::rc::Rc"),
+        ("use alloc::rc::Rc;\n", 1, "std::rc::Rc"),
+        ("use std::rc::{self, Rc};\n", 1, "std::rc::Rc"),
+        ("use std::rc::{Weak, Rc as Shared};\n", 1, "std::rc::Rc"),
+        ("use std::sync::Arc;\n", 1, "std::sync::Arc"),
+        ("use alloc::sync::Arc;\n", 1, "std::sync::Arc"),
+        ("use std::sync::{self, Arc};\n", 1, "std::sync::Arc"),
+        (
+            "use std::sync::{atomic::Ordering, /* ok */ Arc};\n",
+            1,
+            "std::sync::Arc",
+        ),
+        ("fn ok() {}\nlet _ = Arc::new(0);\n", 2, "Arc"),
+    ] {
+        assert_eq!(
+            find_forbidden_interior_mutability(src),
+            Some((expected_line, expected_tok)),
+            "expected hygiene ban for `{src}`"
+        );
+    }
+
+    // Benign `Rc(RcPlanError)` enum variant, `Self::Rc(e)`, comments, strings, non-Rc/Arc
+    // `std::sync` imports, and `#[cfg(test)]` items MUST pass with zero false positives.
+    let benign = r##"
+// Rc<u32> Arc<u32> std::rc::Rc std::sync::Arc
+/* Arc::new(1) Rc::clone(&x) */
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{self, atomic::{AtomicBool, AtomicU8}};
+use std::sync::{MyArc, ArcHelper};
+pub enum VerifyErr {
+    Rc(RcPlanError),
+}
+impl VerifyErr {
+    pub fn wrap(e: RcPlanError) -> Self {
+        let s1 = "Arc<T>";
+        let s2 = r#"Rc::new(0) std::sync::Arc"#;
+        let _ = (s1, s2, AtomicU64::new(0), AtomicBool::new(false), Ordering::Relaxed);
+        match Self::Rc(e) {
+            Self::Rc(inner) => Self::Rc(inner),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+    fn ok() { let _ = (Rc::new(1), Arc::new(2)); }
+}
+"##;
+    assert_eq!(find_forbidden_interior_mutability(benign), None);
+    assert_eq!(
+        find_forbidden_interior_mutability("use std::sync::{foo"),
+        None
+    );
+
+    // End-to-end `check_workspace_dag` allows `Arc` in `zed-rt` and rejects `Rc<T>`/`Arc::new`
+    // in non-runtime compiler crates.
+    let base = std::env::temp_dir().join(format!("xtask_rc_arc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let write = |rel: &str, body: &str| {
+        let path = base.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"res\", \"rt\"]\n");
+    write("clippy.toml", "allow-unwrap-in-tests = true\n");
+    write("res/Cargo.toml", "[package]\nname = \"zed-resolve\"\n");
+    write("rt/Cargo.toml", "[package]\nname = \"zed-rt\"\n");
+    write(
+        "rt/src/lib.rs",
+        "use std::sync::Arc;\npub fn ok() { let _ = Arc::new(1); }\n",
+    );
+    write(
+        "res/src/lib.rs",
+        "pub enum E { Rc(u32) }\npub fn ok() -> E { E::Rc(1) }\n",
+    );
+    assert_eq!(check_workspace_dag(&base).unwrap(), 2);
+
+    write(
+        "res/src/bad.rs",
+        "pub fn leak() { let _ = std::sync::Arc::new(1); }\n",
+    );
+    let err = check_workspace_dag(&base).expect_err("Arc in zed-resolve must fail check-dag");
+    assert!(err.to_string().contains("Arc"), "unexpected error: {err}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

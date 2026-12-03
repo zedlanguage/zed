@@ -170,7 +170,7 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
         |(interner, arena, top_decls, prelude)| {
             let resolved = resolve_unit(arena, top_decls, interner, prelude);
             assert!(!resolved.has_errors());
-            black_box(resolved);
+            black_box(resolved)
         },
     )?;
     assert_scaling(&report)
@@ -236,7 +236,7 @@ fn bench_multi_unit_import_graph_topo_and_cycle() -> Result<(), BenchError> {
             let cyc = cyclic.topo_order();
             assert!(cyc.is_err());
             let sccs = dag.strongly_connected();
-            let _ = black_box((order.ok(), cyc.err(), sccs));
+            black_box((order.ok(), cyc.err(), sccs))
         },
     )?;
     assert_scaling(&report)
@@ -330,7 +330,7 @@ fn bench_r2_canonical_cycles_and_grants() -> Result<(), BenchError> {
                 interner,
             );
             assert!(violations.is_empty(), "violations: {violations:?}");
-            black_box((cyc, violations));
+            black_box((cyc, violations))
         },
     )?;
     assert_scaling(&report)
@@ -353,7 +353,8 @@ fn bench_r2_pin_file_parse_and_serialize() -> Result<(), BenchError> {
         |text| {
             let parsed = PinFile::parse(FileId(0), text).unwrap_or_default();
             assert!(!parsed.entries.is_empty());
-            black_box((parsed.entries.len(), parsed.format_canonical()));
+            let canonical = parsed.format_canonical();
+            black_box((parsed, canonical))
         },
     )?;
     assert_scaling(&report)
@@ -380,13 +381,15 @@ fn bench_r2_pin_batch_upsert_and_index() -> Result<(), BenchError> {
                     .iter()
                     .map(|(k, key, d)| (k.clone(), key.clone(), *d)),
             );
-            let idx = pf.index();
-            let hits = updates
-                .iter()
-                .filter(|(k, key, _)| idx.contains(k, key))
-                .count();
+            let hits = {
+                let idx = pf.index();
+                updates
+                    .iter()
+                    .filter(|(k, key, _)| idx.contains(k, key))
+                    .count()
+            };
             assert_eq!(hits, updates.len());
-            black_box((pf.entries.len(), hits));
+            black_box((pf, hits))
         },
     )?;
     assert_scaling(&report)
@@ -421,7 +424,7 @@ fn bench_r2_export_address_hash() -> Result<(), BenchError> {
         },
         |(interner, parsed)| {
             let d = compute_unit_export_address(&parsed.arena, &parsed.top_decls, interner);
-            black_box(d);
+            black_box(d)
         },
     )?;
     assert_scaling(&report)
@@ -441,9 +444,7 @@ fn bench_r2_package_byte_tree_hash() -> Result<(), BenchError> {
                 })
                 .collect::<Vec<_>>()
         },
-        |entries| {
-            black_box(hash_package_byte_entries(entries));
-        },
+        |entries| black_box(hash_package_byte_entries(entries)),
     )?;
     assert_scaling(&report)
 }
@@ -511,16 +512,20 @@ fn bench_wide_multi_target_bind() -> Result<(), BenchError> {
             let resolved = resolve_unit(arena, top_decls, interner, prelude);
             assert!(!resolved.has_errors(), "{:?}", resolved.errors);
             assert_eq!(resolved.decl_all_defs(top_decls[0]).len(), *n);
-            black_box(resolved);
+            black_box(resolved)
         },
     )?;
     assert_scaling(&report)
 }
 
 fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
+    // R2-A12: `depth` nested local functions (`32 -> 256`) with `64 * depth` reads
+    // of `x` at the innermost depth (`2,048 -> 16,384` reads while all `depth` local
+    // decls are active). `O(1)` dense `active_decl_counts` scales linearly (`~8x`);
+    // reverting to `Vec::contains` triggers `Theta(depth^2)` (`> 15x`) failure.
     let report = check_scaling(
         "zed_resolve_nested_local_decl_reads",
-        40,
+        32,
         3,
         |depth| {
             let mut interner = StringInterner::new();
@@ -529,7 +534,11 @@ fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
             let mut arena = AstArena::new();
             let x_sym = interner.intern("x");
             let root_sym = interner.intern("outer_fn");
-            let mut body = arena.alloc_expr(Expr::Name(x_sym), span);
+            let read_count = 64 * depth;
+            let reads: Vec<_> = (0..read_count)
+                .map(|_| arena.alloc_expr(Expr::Name(x_sym), span))
+                .collect();
+            let mut body = arena.alloc_expr(Expr::Array(reads), span);
             for i in (0..depth).rev() {
                 let fname = interner.intern(&format!("inner_{i:04}"));
                 let decl = arena.alloc_decl(
@@ -552,19 +561,10 @@ fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
                     },
                     span,
                 );
-                let x_read = arena.alloc_expr(Expr::Name(x_sym), span);
-                let tail = arena.alloc_expr(
-                    Expr::Binary {
-                        op: BinOp::Add,
-                        lhs: x_read,
-                        rhs: call,
-                    },
-                    span,
-                );
                 body = arena.alloc_expr(
                     Expr::Block {
                         stmts: vec![decl_stmt],
-                        tail: Some(tail),
+                        tail: Some(call),
                     },
                     span,
                 );
@@ -591,7 +591,7 @@ fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
         |(interner, arena, top_decls, prelude)| {
             let resolved = resolve_unit(arena, top_decls, interner, prelude);
             assert!(!resolved.has_errors(), "{:?}", resolved.errors);
-            black_box(resolved);
+            black_box(resolved)
         },
     )?;
     assert_scaling(&report)
@@ -693,7 +693,7 @@ fn bench_quadratic_negative_control() -> Result<(), BenchError> {
                     acc = acc.wrapping_add((i ^ j) as u64);
                 }
             }
-            black_box(acc);
+            black_box(acc)
         },
     );
     assert!(

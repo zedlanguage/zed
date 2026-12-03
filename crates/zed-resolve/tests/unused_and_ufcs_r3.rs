@@ -183,7 +183,7 @@ fn workspace_ufcs_candidates_and_isolated_per_unit_unused_tracking() {
     let mut interner = StringInterner::new();
     let lib_src = r#"
 struct Boxed { v: int }
-Boxed.bump() -> int = this.v + 1;
+Boxed.bump() -> int = this.v + lib_fn();
 local lib_fn() -> int {
     used = 1;
     used
@@ -350,4 +350,75 @@ f() -> int {
     let mut got = unused_names(&interner, &res.errors);
     got.sort();
     assert_eq!(got, vec!["UnusedNode", "UnusedSelf", "UnusedSelfImport"]);
+}
+
+#[test]
+fn s3_07_unit_level_local_decls_diagnose_unused_binding_while_exports_and_wildcards_are_exempt() {
+    let (interner, _, res) = resolve_src(
+        r#"
+struct PubS { x: int }
+type PubT = int;
+pub_k = 1;
+pub_f() -> int = 2;
+
+local _ = 10;
+local _ignored = 20;
+
+local unused_val = 1;
+local unused_fn() -> int = 1;
+local unused_rec(n: int) -> int = unused_rec(n - 1);
+local PubS.unused_m() -> int = this.x;
+local type UnusedT = int;
+local type UnusedSelfT = UnusedSelfT | int;
+local struct UnusedS { x: int }
+local struct UnusedSelfS { next: UnusedSelfS | #none }
+
+local used_val = 3;
+local used_fn() -> int = used_val;
+local type UsedT = int;
+local struct UsedS { x: UsedT }
+local UsedS.used_m() -> int = this.x;
+entry(u: UsedS) -> int = used_fn() + u.used_m();
+"#,
+    );
+    let mut got = unused_names(&interner, &res.errors);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "UnusedS",
+            "UnusedSelfS",
+            "UnusedSelfT",
+            "UnusedT",
+            "unused_fn",
+            "unused_m",
+            "unused_rec",
+            "unused_val",
+        ],
+        "unexpected resolution errors: {:?}",
+        res.errors
+    );
+    assert_eq!(res.errors.len(), 8, "all errors must be UnusedBinding");
+
+    // Clean unit with read locals, wildcards, and unread exported top-level decls -> 0 errors.
+    let (_, _, clean) = resolve_src(
+        r#"
+struct ExportedS { x: int }
+type ExportedT = int;
+exported_k = 1;
+exported_f() -> int = 2;
+local _ = 99;
+local _unused_prefixed = 100;
+local helper_k = 7;
+local helper_fn() -> int = helper_k;
+local type LocalT = int;
+local struct LocalS { v: LocalT }
+use_all(s: LocalS) -> int = s.v + helper_fn();
+"#,
+    );
+    assert!(
+        clean.errors.is_empty(),
+        "expected 0 errors: {:?}",
+        clean.errors
+    );
 }

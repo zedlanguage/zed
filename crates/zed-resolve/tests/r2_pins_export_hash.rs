@@ -278,6 +278,7 @@ fn resolves_struct_ctor_calls_qualified_ctors_and_prior_struct_field_defaults() 
     let geo_src = r#"
 struct Point { x: int = 1, y: int = x }
 local struct Hidden { z: int }
+use_hidden(h: Hidden) -> int = h.z;
 "#;
     let app_src = r#"
 import geo as g;

@@ -333,12 +333,13 @@ impl crate::walk::WalkCtx<'_> {
         ret_ty: Option<zed_syntax::ast::TypeId>,
         body: ExprId,
         tests: &[zed_syntax::ast::TestCase],
+        annot_decls: &[zed_syntax::ast::DeclId],
         is_top: bool,
         span: Span,
         work: &mut Vec<Work>,
     ) {
         let owner = if is_top {
-            None
+            local.then(|| self.decl_defs.get(id.0).copied()).flatten()
         } else if let Some(&existing) = self.decl_defs.get(id.0) {
             Some(existing)
         } else {
@@ -350,7 +351,7 @@ impl crate::walk::WalkCtx<'_> {
             ret_ty,
             body,
             tests,
-            &[],
+            annot_decls,
             owner,
             span,
             work,

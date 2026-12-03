@@ -89,7 +89,7 @@ fn agent_query_ws_and_render_cover_all_modes_and_port_forms() -> TestRes {
         "\
 struct Pt { x: int }
 Pt.norm() -> int = this.x;
-add_op(a: int, b: int) -> int = a + b;
+add_op(a: int, b: int) -> int = priv_fn(a) + b;
 local priv_fn(x: int) -> int = x;
 ",
     )?;
@@ -343,7 +343,7 @@ struct Box { v: int }
 Box.fmt(k: int) -> int = this.v + k;
 fmt(x: int) -> int = x + 10;
 local _, kept = (1, 2);
-typed_b: int = 9;
+typed_b: int = kept + 7;
 run_abs() -> int = abs(-7);
 ",
     )?;
