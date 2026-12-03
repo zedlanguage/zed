@@ -329,7 +329,7 @@ fn eval_provenance_nested_fold_gen_and_topdown_discard() -> TestRes {
     let nested_lit = arena.alloc(Term::Lit(Value::Family(outer)));
 
     let k_var = arena.alloc(Term::Var(k));
-    let drop_kp = arena.alloc(Term::Lit(Value::KeyPath(vec![
+    let drop_kp = arena.alloc(Term::Lit(Value::Tuple(vec![
         Value::Int(Int::from(1)),
         Value::Int(Int::from(1)),
     ])));

@@ -1,8 +1,8 @@
 //! N-way relational joins (`joinN`, `zipN`), interval overlap joins, and
 //! canonical range-algebra joins for the reference kernel (`R3-02b2`).
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::coll_prims::take_n;
 use crate::error::KernelError;
@@ -18,6 +18,8 @@ const NWAY_INTERVAL_HALF_OPEN: i64 = 3;
 const NWAY_RANGE_UNION: i64 = 4;
 const NWAY_RANGE_INTERSECT: i64 = 5;
 const NWAY_RANGE_DIFF: i64 = 6;
+
+type RankPair = (u32, u32);
 
 impl EvalSession<'_, '_> {
     /// Evaluates `Prim::JoinNWay` (`joinN`, `zipN`, `intervalJoin`, `rangeUnion/Intersect/Diff`).
@@ -114,112 +116,103 @@ impl EvalSession<'_, '_> {
         if l_iv.is_empty() || r_iv.is_empty() {
             return Ok(self.make_pvec(Vec::new()));
         }
-        let (cap, mut max_hi) = self.build_interval_max_hi(&r_iv);
-        let mut out = Vec::new();
-        let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(64);
-        for (llo, lhi, _, lv) in &l_iv {
-            let r_end = r_iv.partition_point(|(rlo, _, _, _)| {
-                let ord = self.cmp_keys(rlo, lhi);
-                if half_open {
-                    ord == Ordering::Less
-                } else {
-                    ord != Ordering::Greater
-                }
-            });
-            if r_end == 0 {
-                continue;
-            }
-            self.collect_interval_overlaps(
-                &r_iv,
-                &mut max_hi,
-                cap,
-                r_end,
-                llo,
-                lv,
-                half_open,
-                &mut stack,
-                &mut out,
-            );
-        }
+        let out = self.sweep_interval_overlaps(&l_iv, &r_iv, half_open);
         Ok(self.make_pvec(out))
     }
 
-    fn build_interval_max_hi(
+    fn compress_interval_ranks(
         &self,
+        l_iv: &[(Value, Value, u64, Value)],
         r_iv: &[(Value, Value, u64, Value)],
-    ) -> (usize, Vec<Option<usize>>) {
-        let cap = r_iv.len().next_power_of_two();
-        let mut max_hi: Vec<Option<usize>> = vec![None; cap * 2];
-        for i in 0..r_iv.len() {
-            max_hi[cap + i] = Some(i);
+    ) -> (Vec<RankPair>, Vec<RankPair>) {
+        let mut coords: Vec<&Value> = Vec::with_capacity((l_iv.len() + r_iv.len()) * 2);
+        for (lo, hi, _, _) in l_iv.iter().chain(r_iv.iter()) {
+            coords.push(lo);
+            coords.push(hi);
         }
-        for node in (1..cap).rev() {
-            max_hi[node] = match (max_hi[node * 2], max_hi[node * 2 + 1]) {
-                (Some(a), Some(b)) => {
-                    Some(if self.cmp_keys(&r_iv[a].1, &r_iv[b].1) == Ordering::Less {
-                        b
-                    } else {
-                        a
-                    })
-                }
-                (a, None) => a,
-                (None, b) => b,
-            };
-        }
-        (cap, max_hi)
+        coords.sort_by(|a, b| self.cmp_keys(a, b));
+        coords.dedup_by(|a, b| self.cmp_keys(a, b) == Ordering::Equal);
+        let rank_of = |v: &Value| -> u32 {
+            let idx = coords
+                .binary_search_by(|c| self.cmp_keys(c, v))
+                .unwrap_or(0);
+            u32::try_from(idx).unwrap_or(u32::MAX)
+        };
+        let l_ranks = l_iv
+            .iter()
+            .map(|(lo, hi, _, _)| (rank_of(lo), rank_of(hi)))
+            .collect();
+        let r_ranks = r_iv
+            .iter()
+            .map(|(lo, hi, _, _)| (rank_of(lo), rank_of(hi)))
+            .collect();
+        (l_ranks, r_ranks)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "iterative segment-tree overlap query threads tree arrays, bounds, left payload, and reusable stack"
-    )]
-    fn collect_interval_overlaps(
+    fn sweep_interval_overlaps(
         &self,
+        l_iv: &[(Value, Value, u64, Value)],
         r_iv: &[(Value, Value, u64, Value)],
-        max_hi: &mut [Option<usize>],
-        cap: usize,
-        r_end: usize,
-        llo: &Value,
-        lv: &Value,
         half_open: bool,
-        stack: &mut Vec<(usize, usize, usize)>,
-        out: &mut Vec<Value>,
-    ) {
-        stack.clear();
-        stack.push((1, 0, cap));
-        while let Some((node, seg_l, seg_r)) = stack.pop() {
-            if seg_l >= r_end {
-                continue;
+    ) -> Vec<Value> {
+        let (l_ranks, r_ranks) = self.compress_interval_ranks(l_iv, r_iv);
+        const LIST_NONE: usize = usize::MAX;
+        let m = r_ranks.len();
+        let mut prev = vec![LIST_NONE; m];
+        let mut next = vec![LIST_NONE; m];
+        let (mut head, mut tail, mut cursor) = (LIST_NONE, LIST_NONE, 0usize);
+        let mut expiry: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+        let mut out = Vec::new();
+        let overlaps = |lo: u32, hi: u32| if half_open { lo < hi } else { lo <= hi };
+
+        for (l_idx, &(l_lo, l_hi)) in l_ranks.iter().enumerate() {
+            let lv = &l_iv[l_idx].3;
+            while cursor < m && r_ranks[cursor].0 <= l_lo {
+                let idx = cursor;
+                cursor += 1;
+                let r_hi = r_ranks[idx].1;
+                if overlaps(l_lo, r_hi) {
+                    prev[idx] = tail;
+                    next[idx] = LIST_NONE;
+                    if tail != LIST_NONE {
+                        next[tail] = idx;
+                    } else {
+                        head = idx;
+                    }
+                    tail = idx;
+                    expiry.push(Reverse((r_hi, idx)));
+                }
             }
-            let Some(best_idx) = max_hi[node] else {
-                continue;
-            };
-            let ord = self.cmp_keys(&r_iv[best_idx].1, llo);
-            let can_overlap = if half_open {
-                ord == Ordering::Greater
-            } else {
-                ord != Ordering::Less
-            };
-            if !can_overlap {
-                // `l_iv` is sorted ascending by `llo`, so any subtree whose maximum `hi`
-                // already precedes `llo` can never overlap this or any subsequent query.
-                max_hi[node] = None;
-                continue;
+            while let Some(&Reverse((r_hi, idx))) = expiry.peek() {
+                if overlaps(l_lo, r_hi) {
+                    break;
+                }
+                let _ = expiry.pop();
+                let (p, n) = (prev[idx], next[idx]);
+                if p != LIST_NONE {
+                    next[p] = n;
+                } else {
+                    head = n;
+                }
+                if n != LIST_NONE {
+                    prev[n] = p;
+                } else {
+                    tail = p;
+                }
             }
-            if seg_r - seg_l == 1 {
-                out.push(Value::Tuple(vec![lv.clone(), r_iv[seg_l].3.clone()]));
-                continue;
+            let mut cur = head;
+            while cur != LIST_NONE {
+                out.push(Value::Tuple(vec![lv.clone(), r_iv[cur].3.clone()]));
+                cur = next[cur];
             }
-            let mid = seg_l + (seg_r - seg_l) / 2;
-            let lc = node * 2;
-            let rc = lc + 1;
-            if mid < r_end && max_hi[rc].is_some() {
-                stack.push((rc, mid, seg_r));
-            }
-            if max_hi[lc].is_some() {
-                stack.push((lc, seg_l, mid));
+            for (idx, &(r_lo, _)) in r_ranks[cursor..].iter().enumerate() {
+                if !overlaps(r_lo, l_hi) {
+                    break;
+                }
+                out.push(Value::Tuple(vec![lv.clone(), r_iv[cursor + idx].3.clone()]));
             }
         }
+        out
     }
 
     fn eval_range_algebra(&mut self, colls: Vec<Value>, mode: i64) -> Result<Value, EvalBreak> {

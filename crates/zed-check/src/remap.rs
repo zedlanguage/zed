@@ -128,17 +128,27 @@ pub struct RemapTable {
     pub empty_level_dropped_sym: SymId,
     /// Pre-interned `#emptyLevelDropped` atom type.
     pub empty_level_dropped_ty: TypeId,
+    /// Pre-interned `#boundary` atom symbol.
+    pub boundary_sym: SymId,
+    /// Pre-interned `#boundary` bare atom type.
+    pub boundary_ty: TypeId,
+    /// Pre-interned `#boundary | #boundary(..)` union type for overlap checks.
+    pub boundary_any_ty: TypeId,
 }
 
 impl RemapTable {
-    /// Initializes an empty remap table with pre-interned `#collision` and
-    /// `#emptyLevelDropped` symbols and atom types.
+    /// Initializes an empty remap table with pre-interned `#collision`,
+    /// `#emptyLevelDropped`, and `#boundary` symbols and atom types.
     #[must_use]
     pub fn new(arena: &mut TypeArena, interner: &mut Interner) -> Self {
         let collision_sym = interner.intern("collision");
         let collision_ty = arena.atom(collision_sym);
         let empty_level_dropped_sym = interner.intern("emptyLevelDropped");
         let empty_level_dropped_ty = arena.atom(empty_level_dropped_sym);
+        let boundary_sym = interner.intern("boundary");
+        let boundary_ty = arena.atom(boundary_sym);
+        let boundary_pay = arena.atom_any_payload(boundary_sym);
+        let boundary_any_ty = arena.union([boundary_ty, boundary_pay]);
         Self {
             plans: FastHashMap::default(),
             injective_fns: FastHashMap::default(),
@@ -147,6 +157,9 @@ impl RemapTable {
             collision_ty,
             empty_level_dropped_sym,
             empty_level_dropped_ty,
+            boundary_sym,
+            boundary_ty,
+            boundary_any_ty,
         }
     }
 }
@@ -320,29 +333,7 @@ pub fn type_empty_level_filter(
     policy: EmptyLevelPolicy,
     flag_dropped_atom: bool,
 ) -> TypeId {
-    let Some(outer) = extract_collection_shape(&mut env.arena, outer_ty) else {
-        return outer_ty;
-    };
-    let inner_ty = match extract_collection_shape(&mut env.arena, outer.val) {
-        Some(inner) => {
-            env.arena
-                .bounded_morphism(env.arena.never, inner.permission, inner.val, inner.finite)
-        }
-        None => outer.val,
-    };
-    let outer_guarantee = match policy {
-        EmptyLevelPolicy::PreserveEmpty => outer.guarantee,
-        EmptyLevelPolicy::DropExplicit => env.arena.never,
-    };
-    let filtered =
-        env.arena
-            .bounded_morphism(outer_guarantee, outer.permission, inner_ty, outer.finite);
-    if matches!(policy, EmptyLevelPolicy::DropExplicit) && flag_dropped_atom {
-        env.arena
-            .union([filtered, env.remaps.empty_level_dropped_ty])
-    } else {
-        filtered
-    }
+    crate::remap_topdown::type_empty_level_filter_inner(env, outer_ty, policy, flag_dropped_atom)
 }
 
 /// Returns `true` for built-in calculus-register remap/group call names.

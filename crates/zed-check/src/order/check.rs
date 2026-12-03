@@ -6,7 +6,7 @@ use zed_domains::{Congruence, IntDomain, Interval};
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId};
+use zed_syntax::ast::{Expr, ExprId};
 use zed_types::{TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
 
 use crate::calls::ResolvedCallArg;
@@ -18,12 +18,13 @@ use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::order::SeqOrderPlan;
 use crate::order::ast_walk::callback_body_has_atoms;
+use crate::order::check_helpers::choose_sort_by_plan;
 use crate::order::check_slice::{
     check_range_arg_slice, check_slice_by_key_method, check_take_drop_method,
     extract_order_coll_shape, resolve_receiver_order,
 };
 use crate::order::chunk::synthesize_chunk_by_cert;
-use crate::order::discharge::{SortRequest, discharge_sort_pruning, force_stable_sort_plan};
+use crate::order::discharge::{SortRequest, discharge_sort_pruning};
 use crate::order::field_alg::{
     array_len_bounds, bytes_shape, parse_dir_arg, preserve_array_len_type, preserve_recv_key_type,
 };
@@ -42,76 +43,6 @@ pub(crate) struct OrderCallCtx {
     pub(crate) shape: CollShape,
     pub(crate) is_bytes: bool,
     pub(crate) span: Span,
-}
-
-/// Computes bidirectional expected lambda parameter types for all built-in
-/// order and remap collection methods.
-pub(crate) fn expected_builtin_method_param_types(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    method: SymId,
-    recv_ty: Option<TypeId>,
-    args: &[CallArg],
-) -> Option<Vec<TypeId>> {
-    if let Some(order_exp) = expected_order_method_param_types(env, inputs, method, recv_ty, args) {
-        return Some(order_exp);
-    }
-    if let Some(scan_exp) =
-        crate::scan::expected_scan_method_param_types(env, inputs, method, recv_ty, args)
-    {
-        return Some(scan_exp);
-    }
-    if let Some(join_exp) =
-        crate::join::expected_join_method_param_types(env, inputs, method, recv_ty, args)
-    {
-        return Some(join_exp);
-    }
-    crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
-}
-
-fn expected_cb_fn_ty(
-    env: &mut TypeEnv,
-    ast: &zed_syntax::ast::AstArena,
-    args: &[CallArg],
-    shape: CollShape,
-    ret_ty: TypeId,
-) -> TypeId {
-    let two_arg = args.first().and_then(|a| a.value).is_some_and(
-        |e| matches!(ast.expr(e), Some(Expr::Lambda { params, .. }) if params.len() == 2),
-    );
-    if two_arg {
-        env.arena.func([shape.permission, shape.val], ret_ty)
-    } else {
-        env.arena.func([shape.val], ret_ty)
-    }
-}
-
-fn expected_order_method_param_types(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    method: SymId,
-    recv_ty: Option<TypeId>,
-    args: &[CallArg],
-) -> Option<Vec<TypeId>> {
-    let mname = inputs.interner.resolve(method)?;
-    let ret_ty = match mname {
-        "sortBy" | "sortByDesc" | "chunkBy" => env.arena.any,
-        "filter" => env.arena.bool_ty,
-        "sliceByKey"
-            if args
-                .first()
-                .and_then(|a| a.value)
-                .is_some_and(|e| matches!(inputs.ast.expr(e), Some(Expr::Lambda { .. }))) =>
-        {
-            env.arena.any
-        }
-        _ => return None,
-    };
-    let pure = without_atoms(&mut env.arena, recv_ty?);
-    let shape = extract_order_coll_shape(&mut env.arena, pure)?;
-    Some(vec![expected_cb_fn_ty(
-        env, inputs.ast, args, shape, ret_ty,
-    )])
 }
 
 /// Checks zero-arg order-related properties (`.orderedValues` and `.reverse`).
@@ -291,7 +222,7 @@ fn check_sort_by_method(
         return env.arena.array(ctx.shape.val);
     }
     require_finite(env, inputs.interner, op_name, ctx.pure_r, ctx.span);
-    let (_, fn_atoms, key_ret_ty) = check_remap_callback(
+    let (two_arg, fn_atoms, key_ret_ty) = check_remap_callback(
         env,
         inputs.interner,
         CallbackInput {
@@ -318,6 +249,7 @@ fn check_sort_by_method(
         &env.binder_defs,
         arg_exprs,
         ctx.shape.val,
+        two_arg,
     );
     let mut req = SortRequest::stable(extracted.key_id, dir);
     if let Some((base_key, mono)) = extracted.derived_from {
@@ -329,15 +261,12 @@ fn check_sort_by_method(
         || arg_exprs
             .first()
             .is_some_and(|&ke| callback_body_has_atoms(env, inputs.ast, ke));
-    let plan = if has_cb_atoms {
-        force_stable_sort_plan(
-            &input_order,
-            &req,
-            "sortBy callback carries failure atoms; executing stable sort to preserve atom evaluation",
-        )
-    } else {
-        discharge_sort_pruning(&input_order, &req)
-    };
+    let plan = choose_sort_by_plan(
+        &input_order,
+        &req,
+        extracted.position_dependent,
+        has_cb_atoms,
+    );
     env.orders
         .set_expr_fact(ctx.call_id, plan.output_order.clone());
     env.orders
@@ -359,7 +288,7 @@ fn check_chunk_by_method(
         return env.arena.array(inner);
     }
     require_finite(env, inputs.interner, "chunkBy", ctx.pure_r, ctx.span);
-    let (_, fn_atoms, key_ret_ty) = check_remap_callback(
+    let (two_arg, fn_atoms, key_ret_ty) = check_remap_callback(
         env,
         inputs.interner,
         CallbackInput {
@@ -382,10 +311,16 @@ fn check_chunk_by_method(
         &env.binder_defs,
         arg_exprs,
         ctx.shape.val,
+        two_arg,
     );
     let input_order = resolve_receiver_order(env, ctx.recv_expr, ctx.pure_r, false);
+    let effective_in = if extracted.position_dependent {
+        SeqOrderFact::Unknown
+    } else {
+        input_order
+    };
     let derived_ref = extracted.derived_from.as_ref().map(|(k, m)| (k, *m));
-    let cert = synthesize_chunk_by_cert(&input_order, &extracted.key_id, derived_ref);
+    let cert = synthesize_chunk_by_cert(&effective_in, &extracted.key_id, derived_ref);
     env.orders
         .set_expr_fact(ctx.call_id, cert.output_order.clone());
     env.orders
@@ -480,7 +415,12 @@ fn check_filter_method(
         },
     );
     let pred_atom_ty = env.arena.union(pred_atoms);
-    let out_val = wrap_atoms(env, ctx.shape.val, pred_atom_ty);
+    let out_val = crate::remap_topdown::apply_boundary_atom_typing(
+        env,
+        ctx.shape.val,
+        ctx.shape.permission,
+        pred_atom_ty,
+    );
     let out_ty = if ctx.shape.is_set {
         env.arena.set(out_val)
     } else {

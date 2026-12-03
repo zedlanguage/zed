@@ -63,6 +63,7 @@ pub mod remap;
 mod remap_filter;
 mod remap_lit;
 mod remap_ops;
+mod remap_topdown;
 pub mod repairs;
 pub mod scan;
 pub mod tx;
@@ -126,6 +127,7 @@ pub use group::{
     propagate_level_names, reduction_op_word,
 };
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
+pub use infer_ctrl::wild::has_explicit_loose_atoms;
 /// Checks a complete parsed and resolved compilation unit, returning an
 /// immutable [`TypedUnit`] including checked generation loops and top-level
 /// indexed definitions.

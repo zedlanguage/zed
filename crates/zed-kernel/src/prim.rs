@@ -170,7 +170,7 @@ fn eval_unary_prim(prim: Prim, args: &[Value]) -> Result<Value, KernelError> {
             let n = i64::try_from(s.chars().count()).unwrap_or(i64::MAX);
             Ok(Value::Int(Int::from(n)))
         }
-        (Prim::PathLen, Value::KeyPath(p)) => {
+        (Prim::PathLen, Value::KeyPath(p) | Value::Tuple(p)) => {
             let n = i64::try_from(p.len()).unwrap_or(i64::MAX);
             Ok(Value::Int(Int::from(n)))
         }

@@ -1,5 +1,6 @@
 //! C-ABI runtime shim for `O(log n)` key-ordered range slicing (`SeqSliceByKey`)
-//! across `PMap`, `PSet`, ordered `PamSeq` (identity and key-fn), and fallback sequences.
+//! across `PMap`, `PSet`, ordered `PamSeq`, `PVecRoot`, `O(1)` finite `Range`,
+//! and linear-scan fallback (including fallible `key_fn` 4-way parity).
 //!
 //! Zero compiler or kernel dependencies so this module compiles directly into
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
@@ -10,18 +11,30 @@ use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, bui
 
 use crate::abi_map::AtomTable;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
-use crate::rt_join_seq::{closure_arity, cmp_words_canon, conv_err_word, extract_seq_words_res};
-use crate::rt_join_seq_ops::invoke_key_fn;
+use crate::rt_join_seq::{closure_arity, cmp_words_canon, conv_err_word, extract_sorted_kv_res};
+use crate::rt_join_seq_ops::{alloc_clamped_int_seq, invoke_key_fn};
 use crate::rt_shims::{atoms_ref, ctx_mut, slice_from_raw, user_atom_id_of};
 
 const SLICE_KEY_FLAG_DESC: i64 = 1;
 const SLICE_KEY_FLAG_HAS_KEY_FN: i64 = 2;
 const SLICE_KEY_FLAG_RANGE_ARG: i64 = 4;
 const SLICE_KEY_FLAG_INCLUSIVE_HI: i64 = 8;
+const SLICE_KEY_FLAG_KEY_FN_MAY_FAIL: i64 = 16;
+const SLICE_KEY_FLAG_KEY_PROJ_IDENTITY: i64 = 32;
+
+#[derive(Clone, Copy)]
+struct SliceSpec {
+    desc: bool,
+    kf_opt: Option<Word>,
+    lo: Word,
+    hi_opt: Option<Word>,
+    inc_hi: bool,
+}
 
 /// Key-ordered range slice `(coll, flags, lo_or_range [, hi] [, key_fn])` with
-/// `O(log n)` AVL split on `PMap`/`PSet` and single-pass `O(log n)` tree descent
-/// on ordered `PamSeq`.
+/// `O(log n)` AVL split on `PMap`/`PSet`, single-pass `O(log n)` descent on
+/// `PamSeq`, `O(log n)` binary search on `PVecRoot`, and `O(1)` endpoint
+/// clamping on finite `Range`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for O(log n) sliceByKey")]
 pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
     ctx: *mut RtContext,
@@ -41,13 +54,12 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, at, args) {
             return merged;
         }
-        let coll = args[0];
-        let flags = args[1].as_int().unwrap_or(0);
-        let rest = &args[2..];
-        let desc = (flags & SLICE_KEY_FLAG_DESC) != 0;
+        let (coll, flags, rest) = (args[0], args[1].as_int().unwrap_or(0), &args[2..]);
         let has_kf = (flags & SLICE_KEY_FLAG_HAS_KEY_FN) != 0;
         let is_range = (flags & SLICE_KEY_FLAG_RANGE_ARG) != 0;
         let inc_hi = (flags & SLICE_KEY_FLAG_INCLUSIVE_HI) != 0;
+        let kf_may_fail = (flags & SLICE_KEY_FLAG_KEY_FN_MAY_FAIL) != 0;
+        let kf_id_proj = (flags & SLICE_KEY_FLAG_KEY_PROJ_IDENTITY) != 0;
         let (kf_opt, bound_slice) = if has_kf {
             let Some((&kf, bs)) = rest.split_last() else {
                 return Word::atom(at.arity_mismatch);
@@ -56,21 +68,31 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
         } else {
             (None, rest)
         };
-        let (lo_w, hi_opt, inclusive_hi) =
-            match parse_slice_bounds(c, at, bound_slice, is_range, inc_hi) {
-                Ok(bounds) => bounds,
-                Err(atom) => return atom,
-            };
+        let (lo, hi_opt, inc_hi) = match parse_slice_bounds(c, at, bound_slice, is_range, inc_hi) {
+            Ok(bounds) => bounds,
+            Err(atom) => return atom,
+        };
+        let spec = SliceSpec {
+            desc: (flags & SLICE_KEY_FLAG_DESC) != 0,
+            kf_opt,
+            lo,
+            hi_opt,
+            inc_hi,
+        };
         let Ok(hdr) = c.heap.header(coll) else {
             return Word::atom(at.type_mismatch);
         };
-        if matches!(hdr.tag, ObjTag::PMap | ObjTag::PSet) && kf_opt.is_none() {
-            return slice_map_or_set_by_key(c, at, coll, hdr.tag, lo_w, hi_opt, inclusive_hi);
+        let force_scan = kf_opt.is_some() && kf_may_fail;
+        match hdr.tag {
+            ObjTag::PMap | ObjTag::PSet if kf_opt.is_none() || (kf_id_proj && !kf_may_fail) => {
+                slice_map_or_set_by_key(c, at, coll, hdr.tag, spec)
+            }
+            ObjTag::PMap | ObjTag::PSet => scan_entries_by_key(c, at, coll, hdr.tag, spec),
+            ObjTag::PamSeq if !force_scan => slice_pam_seq_by_key(c, at, coll, spec),
+            ObjTag::PVecRoot if !force_scan => slice_pvec_by_key(c, at, coll, spec),
+            ObjTag::Range if !force_scan => slice_range_by_key(c, at, coll, spec),
+            _ => scan_entries_by_key(c, at, coll, ObjTag::PamSeq, spec),
         }
-        if hdr.tag == ObjTag::PamSeq {
-            return slice_pam_seq_by_key(c, at, coll, desc, kf_opt, lo_w, hi_opt, inclusive_hi);
-        }
-        slice_seq_scan_by_key(c, at, coll, kf_opt, lo_w, hi_opt, inclusive_hi)
     }
 }
 
@@ -94,20 +116,15 @@ unsafe fn parse_slice_bounds(
             let Ok(b) = c.heap.range_body(bound_slice[0]) else {
                 return Err(Word::atom(at.type_mismatch));
             };
-            let hi = if (b.flags & RANGE_FLAG_OPEN) != 0 {
-                None
-            } else {
-                Some(Word::int(b.end))
-            };
+            let hi = ((b.flags & RANGE_FLAG_OPEN) == 0).then_some(Word::int(b.end));
             Ok((
                 Word::int(b.start),
                 hi,
                 (b.flags & RANGE_FLAG_INCLUSIVE) != 0,
             ))
+        } else if bound_slice.len() != 2 {
+            Err(Word::atom(at.arity_mismatch))
         } else {
-            if bound_slice.len() != 2 {
-                return Err(Word::atom(at.arity_mismatch));
-            }
             Ok((bound_slice[0], Some(bound_slice[1]), inc_hi))
         }
     }
@@ -122,25 +139,21 @@ unsafe fn slice_map_or_set_by_key(
     at: &AtomTable,
     coll: Word,
     tag: ObjTag,
-    lo: Word,
-    hi_opt: Option<Word>,
-    inc_hi: bool,
+    spec: SliceSpec,
 ) -> Word {
     // SAFETY: Caller verified `coll` is `PMap` or `PSet` in `c.heap`.
     unsafe {
         let res = if tag == ObjTag::PSet {
-            c.heap.pset_slice_by_key(coll, lo, hi_opt, inc_hi)
+            c.heap
+                .pset_slice_by_key(coll, spec.lo, spec.hi_opt, spec.inc_hi)
         } else {
-            c.heap.pmap_slice_by_key(coll, lo, hi_opt, inc_hi)
+            c.heap
+                .pmap_slice_by_key(coll, spec.lo, spec.hi_opt, spec.inc_hi)
         };
         or_rt_err(at, res)
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-pass O(log n) PamSeq descent requires ctx, atoms, seq, dir, optional key_fn, and bounds"
-)]
 #[expect(
     unsafe_code,
     reason = "single-pass O(log n) tree descent slice over ordered PamSeq"
@@ -149,71 +162,21 @@ unsafe fn slice_pam_seq_by_key(
     c: &mut RtContext,
     at: &AtomTable,
     seq: Word,
-    desc: bool,
-    kf_opt: Option<Word>,
-    lo: Word,
-    hi_opt: Option<Word>,
-    inc_hi: bool,
+    spec: SliceSpec,
 ) -> Word {
     // SAFETY: Caller verified `seq` is `ObjTag::PamSeq` in `c.heap`.
     unsafe {
         let n = c.heap.pam_seq_len(seq).unwrap_or(0);
         if n == 0 {
-            return or_rt_err(at, c.heap.alloc_pam_seq(&[]));
+            return or_rt_err(at, c.heap.alloc_pam_seq_empty());
         }
-        match pam_slice_bounds(c, at, seq, n, desc, kf_opt, lo, hi_opt, inc_hi) {
+        let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
+        let bounds = eval_order_bounds(c, n, spec, |ctx, pred| {
+            descend_pam_partition(ctx, at, seq, spec.kf_opt, two_arg, pred)
+        });
+        match bounds {
             Ok((start, end)) => or_rt_err(at, c.heap.pam_seq_slice(seq, start, end)),
             Err(atom) => atom,
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "computes (start, end) via two single-pass O(log n) PamSeq descents"
-)]
-#[expect(unsafe_code, reason = "single-pass O(log n) PamSeq descent bounds")]
-unsafe fn pam_slice_bounds(
-    c: &mut RtContext,
-    at: &AtomTable,
-    seq: Word,
-    n: u64,
-    desc: bool,
-    kf_opt: Option<Word>,
-    lo: Word,
-    hi_opt: Option<Word>,
-    inc_hi: bool,
-) -> Result<(u64, u64), Word> {
-    // SAFETY: Caller guarantees `seq` and optional `kf_opt` are live in `c.heap`.
-    unsafe {
-        let two_arg = kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
-        let below_hi = |ctx: &RtContext, k: Word, hi: Word| match cmp_words_canon(ctx, k, hi) {
-            Ordering::Less => true,
-            Ordering::Equal => inc_hi,
-            Ordering::Greater => false,
-        };
-        if !desc {
-            let s = descend_pam_partition(c, at, seq, kf_opt, two_arg, |ctx, k| {
-                cmp_words_canon(ctx, k, lo) == Ordering::Less
-            })?;
-            let e = match hi_opt {
-                None => n,
-                Some(hi) => descend_pam_partition(c, at, seq, kf_opt, two_arg, |ctx, k| {
-                    below_hi(ctx, k, hi)
-                })?,
-            };
-            Ok((s, e.max(s)))
-        } else {
-            let s = match hi_opt {
-                None => 0,
-                Some(hi) => descend_pam_partition(c, at, seq, kf_opt, two_arg, |ctx, k| {
-                    !below_hi(ctx, k, hi)
-                })?,
-            };
-            let e = descend_pam_partition(c, at, seq, kf_opt, two_arg, |ctx, k| {
-                cmp_words_canon(ctx, k, lo) != Ordering::Less
-            })?;
-            Ok((s, e.max(s)))
         }
     }
 }
@@ -242,7 +205,8 @@ unsafe fn descend_pam_partition(
         while let Some((val, left, right, left_len)) = c.heap.pam_seq_step(cur) {
             let idx = offset + left_len;
             let (key, owned) = if let Some(kf) = kf_opt {
-                let k = invoke_key_fn(c, at, kf, two_arg, idx as usize, val);
+                let idx_w = Word::int(i64::try_from(idx).unwrap_or(i64::MAX));
+                let k = invoke_key_fn(c, at, kf, two_arg, idx_w, val);
                 if user_atom_id_of(c, k).is_some() {
                     return Err(k);
                 }
@@ -267,64 +231,244 @@ unsafe fn descend_pam_partition(
 
 #[expect(
     unsafe_code,
-    reason = "scanning sequence elements with key_fn for sliceByKey"
+    reason = "O(log n) binary-search key slicing on ordered PVecRoot"
 )]
-unsafe fn slice_seq_scan_by_key(
+unsafe fn slice_pvec_by_key(
+    c: &mut RtContext,
+    at: &AtomTable,
+    vec_w: Word,
+    spec: SliceSpec,
+) -> Word {
+    // SAFETY: Caller verified `vec_w` is `ObjTag::PVecRoot` in `c.heap`.
+    unsafe {
+        let n = match c.heap.pvec_len(vec_w) {
+            Ok(len) => len,
+            Err(err) => return or_rt_err(at, Err(err)),
+        };
+        if n == 0 {
+            return or_rt_err(at, c.heap.alloc_pvec_empty());
+        }
+        let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
+        let get_pair = |ctx: &RtContext, idx: u64| {
+            let v = ctx.heap.pvec_get(vec_w, idx).unwrap_or(Word::unit());
+            (Word::int(i64::try_from(idx).unwrap_or(i64::MAX)), v)
+        };
+        let bounds = eval_order_bounds(c, n, spec, |ctx, pred| {
+            bsearch_partition(ctx, at, n, spec.kf_opt, two_arg, &get_pair, pred)
+        });
+        match bounds {
+            Ok((start, end)) => or_rt_err(at, c.heap.pvec_slice(vec_w, start, end)),
+            Err(atom) => atom,
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "O(1) endpoint clamping and O(log n) binary-search slicing on finite Range"
+)]
+unsafe fn slice_range_by_key(
+    c: &mut RtContext,
+    at: &AtomTable,
+    rng_w: Word,
+    spec: SliceSpec,
+) -> Word {
+    // SAFETY: Caller verified `rng_w` is `ObjTag::Range` in `c.heap`.
+    unsafe {
+        let Ok(b) = c.heap.range_body(rng_w) else {
+            return Word::atom(at.type_mismatch);
+        };
+        if (b.flags & RANGE_FLAG_OPEN) != 0 || b.step != 1 {
+            return Word::atom(at.type_mismatch);
+        }
+        let r_start = i128::from(b.start);
+        let r_end_excl = i128::from(b.end) + i128::from((b.flags & RANGE_FLAG_INCLUSIVE) != 0);
+        if r_end_excl <= r_start {
+            return or_rt_err(at, c.heap.alloc_pam_seq_empty());
+        }
+        if !spec.desc
+            && spec.kf_opt.is_none()
+            && let Some(lo_i) = spec.lo.as_int()
+            && spec.hi_opt.is_none_or(|h| h.as_int().is_some())
+        {
+            let clamped_lo = r_start.max(i128::from(lo_i));
+            let clamped_hi = match spec.hi_opt.and_then(Word::as_int) {
+                None => r_end_excl,
+                Some(h) => r_end_excl.min(i128::from(h) + i128::from(spec.inc_hi)),
+            };
+            return alloc_clamped_int_seq(c, at, clamped_lo, clamped_hi);
+        }
+        let Ok(n) = u64::try_from(r_end_excl - r_start) else {
+            return Word::atom(at.alloc_failed);
+        };
+        let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
+        let get_pair = |_ctx: &RtContext, idx: u64| {
+            let v = Word::int((r_start + i128::from(idx)) as i64);
+            (v, v)
+        };
+        let bounds = eval_order_bounds(c, n, spec, |ctx, pred| {
+            bsearch_partition(ctx, at, n, spec.kf_opt, two_arg, &get_pair, pred)
+        });
+        match bounds {
+            Ok((start, end)) => alloc_clamped_int_seq(
+                c,
+                at,
+                r_start + i128::from(start),
+                r_start + i128::from(end),
+            ),
+            Err(atom) => atom,
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "evaluating ascending or descending partition endpoints for sliceByKey"
+)]
+unsafe fn eval_order_bounds(
+    c: &mut RtContext,
+    n: u64,
+    spec: SliceSpec,
+    mut partition: impl FnMut(
+        &mut RtContext,
+        &mut dyn FnMut(&RtContext, Word) -> bool,
+    ) -> Result<u64, Word>,
+) -> Result<(u64, u64), Word> {
+    // SAFETY: Caller guarantees `spec` words live in `c.heap`.
+    unsafe {
+        let below_hi = |ctx: &RtContext, k: Word, hi: Word| match cmp_words_canon(ctx, k, hi) {
+            Ordering::Less => true,
+            Ordering::Equal => spec.inc_hi,
+            Ordering::Greater => false,
+        };
+        let (s, e) = if !spec.desc {
+            let s = partition(c, &mut |ctx, k| {
+                cmp_words_canon(ctx, k, spec.lo) == Ordering::Less
+            })?;
+            let e = match spec.hi_opt {
+                None => n,
+                Some(hi) => partition(c, &mut |ctx, k| below_hi(ctx, k, hi))?,
+            };
+            (s, e)
+        } else {
+            let s = match spec.hi_opt {
+                None => 0,
+                Some(hi) => partition(c, &mut |ctx, k| !below_hi(ctx, k, hi))?,
+            };
+            let e = partition(c, &mut |ctx, k| {
+                cmp_words_canon(ctx, k, spec.lo) != Ordering::Less
+            })?;
+            (s, e)
+        };
+        Ok((s, e.max(s)))
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "O(log n) binary-search partition step with optional key closure"
+)]
+unsafe fn bsearch_partition(
+    c: &mut RtContext,
+    at: &AtomTable,
+    n: u64,
+    kf_opt: Option<Word>,
+    two_arg: bool,
+    get_pair: &impl Fn(&RtContext, u64) -> (Word, Word),
+    pred_left: &mut dyn FnMut(&RtContext, Word) -> bool,
+) -> Result<u64, Word> {
+    // SAFETY: Caller guarantees `kf_opt` and words yielded by `get_pair` live in `c.heap`.
+    unsafe {
+        let (mut lo, mut hi) = (0u64, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (k_w, val) = get_pair(c, mid);
+            let (key, owned) = if let Some(kf) = kf_opt {
+                let k = invoke_key_fn(c, at, kf, two_arg, k_w, val);
+                if user_atom_id_of(c, k).is_some() {
+                    return Err(k);
+                }
+                (k, true)
+            } else {
+                (val, false)
+            };
+            let go_right = pred_left(c, key);
+            if owned {
+                let _ = c.heap.dec_rc(key);
+            }
+            if go_right {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "linear scan fallback for sliceByKey preserving output tag"
+)]
+unsafe fn scan_entries_by_key(
     c: &mut RtContext,
     at: &AtomTable,
     coll: Word,
-    kf_opt: Option<Word>,
-    lo: Word,
-    hi_opt: Option<Word>,
-    inc_hi: bool,
+    out_tag: ObjTag,
+    spec: SliceSpec,
 ) -> Word {
-    // SAFETY: Caller guarantees `coll` and `kf_opt` are live words in `c.heap`.
+    // SAFETY: Caller guarantees `coll` and `spec.kf_opt` are live words in `c.heap`.
     unsafe {
-        let elems = match extract_seq_words_res(c, coll) {
-            Ok(elems) => elems,
+        let entries = match extract_sorted_kv_res(c, coll) {
+            Ok(es) => es,
             Err(err) => return conv_err_word(at, err),
         };
-        let two_arg = kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
-        let mut kept = Vec::new();
-        for (idx, &elem) in elems.iter().enumerate() {
-            let (key, owned) = if let Some(kf) = kf_opt {
-                let k = invoke_key_fn(c, at, kf, two_arg, idx, elem);
+        let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
+        let is_map_or_set = matches!(out_tag, ObjTag::PMap | ObjTag::PSet);
+        let mut kept: Vec<(Word, Word)> = Vec::new();
+        for &(k_w, elem) in &entries {
+            let (key, owned) = if let Some(kf) = spec.kf_opt {
+                let k = invoke_key_fn(c, at, kf, two_arg, k_w, elem);
                 if user_atom_id_of(c, k).is_some() {
                     return k;
                 }
                 (k, true)
             } else {
-                (elem, false)
+                (if is_map_or_set { k_w } else { elem }, false)
             };
-            if key_in_bounds(c, key, lo, hi_opt, inc_hi) {
-                kept.push(elem);
+            if key_in_bounds(c, key, spec) {
+                kept.push((k_w, elem));
             }
             if owned {
                 let _ = c.heap.dec_rc(key);
             }
         }
-        or_rt_err(at, c.heap.alloc_pam_seq(&kept))
+        match out_tag {
+            ObjTag::PSet => {
+                let xs: Vec<Word> = kept.into_iter().map(|(k, _)| k).collect();
+                or_rt_err(at, c.heap.alloc_pset(&xs))
+            }
+            ObjTag::PMap => or_rt_err(at, c.heap.alloc_pmap(&kept)),
+            _ => {
+                let xs: Vec<Word> = kept.into_iter().map(|(_, v)| v).collect();
+                or_rt_err(at, c.heap.alloc_pam_seq(&xs))
+            }
+        }
     }
 }
 
 #[expect(unsafe_code, reason = "checking key membership within bounds")]
-unsafe fn key_in_bounds(
-    c: &RtContext,
-    key: Word,
-    lo: Word,
-    hi_opt: Option<Word>,
-    inc_hi: bool,
-) -> bool {
-    // SAFETY: Caller guarantees `key`, `lo`, `hi_opt` are live words in `c.heap`.
+unsafe fn key_in_bounds(c: &RtContext, key: Word, spec: SliceSpec) -> bool {
+    // SAFETY: Caller guarantees `key`, `spec.lo`, `spec.hi_opt` are live words in `c.heap`.
     unsafe {
-        if cmp_words_canon(c, key, lo) == Ordering::Less {
+        if cmp_words_canon(c, key, spec.lo) == Ordering::Less {
             return false;
         }
-        match hi_opt {
+        match spec.hi_opt {
             None => true,
             Some(hi) => match cmp_words_canon(c, key, hi) {
                 Ordering::Less => true,
-                Ordering::Equal => inc_hi,
+                Ordering::Equal => spec.inc_hi,
                 Ordering::Greater => false,
             },
         }

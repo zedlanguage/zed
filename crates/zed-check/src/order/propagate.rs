@@ -11,9 +11,8 @@ use crate::coll_ops::CollectionOp;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::order::SeqOrderPlan;
-use crate::order::ast_walk::{
-    collect_callable_returns, is_exportable_order_fact, propagate_array_lit_order,
-};
+use crate::order::ast_walk::{collect_callable_returns, is_exportable_order_fact};
+use crate::order::check_helpers::propagate_array_lit_order;
 use crate::order::field_alg::{is_int_type_len_le_one, is_type_len_le_one, preserve_recv_key_type};
 use crate::order::key_extract::propagate_map_lambda_order;
 use crate::order::lattice::{OrderKeyId, OrderRelation, SeqOrderFact};

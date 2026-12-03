@@ -98,13 +98,22 @@ demo(m: Map(Utf8String, int)) = {
     d = [10, 20, 30, 40].chunkBy((k, v) -> k mod 2);
     e = m.sortBy((k, v) -> v + 1);
     f = [10, 20, 30].filter((k, v) -> (k + v) > 20);
-    g = [10, 20, 30].sortBy(key_idx).sliceByKey(key_idx, 0..=1);
-    (a, b, c, d, e, f, g)
+    g = [30, 10, 20].sortBy((_k, v) -> v).sliceByKey((_k, v) -> v, 10..=20);
+    h = m.sliceByKey((k, _v) -> k, "a", "z");
+    (a, b, c, d, e, f, g, h)
 };
 "#;
     let (_, resolved, typed, _) = check(src);
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
     assert!(!typed.has_errors(), "{:?}", typed.diags.as_slice());
+
+    // Opaque 2-arg named functions may depend on positional index `k` and must NOT stamp `Ordered`.
+    let bad_opaque_2arg = "\
+key_idx(k: int, _v: int) -> int = 0 - k;
+bad() = [10, 20, 30].sortBy(key_idx).sliceByKey(key_idx, -2..=0);
+";
+    let (_, _, bad_typed, _) = check(bad_opaque_2arg);
+    assert!(bad_typed.has_errors());
 
     let val_a = eval_main("main() = [2, 1].sortBy((k, v) -> k);\n")?;
     assert_eq!(val_a, seq_ints(&[2, 1]));

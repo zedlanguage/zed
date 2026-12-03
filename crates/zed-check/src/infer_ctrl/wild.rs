@@ -24,12 +24,13 @@ use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::CheckInputs;
 
-/// Returns `true` when `ty` explicitly contains loose failure atoms (concrete
-/// atom tags or `#_`, including inside `Union`, `Inter`, `Diff`, and `Mu`),
-/// excluding the unconstrained top type `any` and pure non-atom negations.
+/// Returns `true` when `ty` may hold loose failure atoms (concrete atom tags,
+/// `#_`, `Any`, or atom-admitting negations such as `!int`, including inside
+/// `Union`, `Inter`, `Diff`, and `Mu`), excluding pure non-atom types such as
+/// `!#_`.
 #[must_use]
-pub(crate) fn has_explicit_loose_atoms(arena: &TypeArena, ty: TypeId) -> bool {
-    if !has_atoms(arena, ty) || ty == arena.any {
+pub fn has_explicit_loose_atoms(arena: &TypeArena, ty: TypeId) -> bool {
+    if !has_atoms(arena, ty) {
         return false;
     }
     if !atom_tags(arena, ty).is_empty() {
@@ -41,21 +42,20 @@ pub(crate) fn has_explicit_loose_atoms(arena: &TypeArena, ty: TypeId) -> bool {
         if !arena.carriers(cur).contains(Carrier::Atom) || !visited.insert(cur) {
             continue;
         }
-        let Some(node) = arena.get(cur) else {
-            continue;
-        };
-        match node {
-            TypeNode::AnyAtom => return true,
-            TypeNode::Union(items) | TypeNode::Inter(items) => {
-                stack.extend(items.iter().copied());
-            }
-            TypeNode::Diff(lhs, _) => stack.push(*lhs),
-            TypeNode::Mu { .. } => {
-                if let Some(unfolded) = arena.unfolded_mu(cur) {
-                    stack.push(unfolded);
+        if let Some(node) = arena.get(cur) {
+            match node {
+                TypeNode::AnyAtom | TypeNode::Any | TypeNode::Neg(_) => return true,
+                TypeNode::Union(items) | TypeNode::Inter(items) => {
+                    stack.extend(items.iter().copied());
                 }
+                TypeNode::Diff(lhs, _) => stack.push(*lhs),
+                TypeNode::Mu { .. } => {
+                    if let Some(unfolded) = arena.unfolded_mu(cur) {
+                        stack.push(unfolded);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     false
@@ -82,60 +82,71 @@ pub(crate) fn collect_discarded_block_atoms(
     };
     let mut acc = env.arena.never;
     for &sid in stmts {
-        let Some(stmt) = inputs.ast.stmt(sid) else {
-            continue;
-        };
-        match stmt {
-            Stmt::Return(_) | Stmt::Break => break,
-            Stmt::Expr(e) => {
-                if let Some(ty) = env.expr_types.get(e.0).copied() {
-                    let atoms = loose_atoms_of(&mut env.arena, ty);
-                    if atoms != env.arena.never {
-                        acc = env.arena.union([acc, atoms]);
+        if let Some(stmt) = inputs.ast.stmt(sid) {
+            match stmt {
+                Stmt::Return(_) | Stmt::Break => break,
+                Stmt::Expr(e) => {
+                    acc = union_expr_loose_atoms(env, *e, acc);
+                    if expr_always_returns(inputs.ast, *e) {
+                        break;
                     }
                 }
-                if expr_always_returns(inputs.ast, *e) {
-                    break;
+                Stmt::Bind { targets, value, .. } => {
+                    acc = union_bind_discard_atoms(env, targets, *value, acc);
                 }
-            }
-            Stmt::Bind { targets, value, .. } => {
-                let Some(rhs_ty) = env.expr_types.get(value.0).copied() else {
-                    continue;
-                };
-                let atoms = discarded_bind_atoms(&mut env.arena, targets, rhs_ty);
-                if atoms != env.arena.never {
-                    acc = env.arena.union([acc, atoms]);
-                }
-            }
-            Stmt::Decl(raw_did) => {
-                let inner_id = unwrap_annotated(inputs.ast, *raw_did);
-                match inputs.ast.decl(inner_id) {
-                    Some(Decl::Expr(e)) => {
-                        if let Some(ty) = env.expr_types.get(e.0).copied() {
-                            let atoms = loose_atoms_of(&mut env.arena, ty);
-                            if atoms != env.arena.never {
-                                acc = env.arena.union([acc, atoms]);
+                Stmt::Decl(raw_did) => {
+                    let inner_id = unwrap_annotated(inputs.ast, *raw_did);
+                    match inputs.ast.decl(inner_id) {
+                        Some(Decl::Expr(e)) => {
+                            acc = union_expr_loose_atoms(env, *e, acc);
+                            if expr_always_returns(inputs.ast, *e) {
+                                break;
                             }
                         }
-                        if expr_always_returns(inputs.ast, *e) {
-                            break;
+                        Some(Decl::Bind { targets, value, .. }) => {
+                            acc = union_bind_discard_atoms(env, targets, *value, acc);
                         }
+                        _ => {}
                     }
-                    Some(Decl::Bind { targets, value, .. }) => {
-                        if let Some(rhs_ty) = env.expr_types.get(value.0).copied() {
-                            let atoms = discarded_bind_atoms(&mut env.arena, targets, rhs_ty);
-                            if atoms != env.arena.never {
-                                acc = env.arena.union([acc, atoms]);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     acc
+}
+
+fn union_expr_loose_atoms(env: &mut TypeEnv, e: ExprId, acc: TypeId) -> TypeId {
+    let atoms = env
+        .expr_types
+        .get(e.0)
+        .copied()
+        .map_or(env.arena.never, |ty| loose_atoms_of(&mut env.arena, ty));
+    if atoms != env.arena.never {
+        env.arena.union([acc, atoms])
+    } else {
+        acc
+    }
+}
+
+fn union_bind_discard_atoms(
+    env: &mut TypeEnv,
+    targets: &[BindTarget],
+    value: ExprId,
+    acc: TypeId,
+) -> TypeId {
+    let atoms = env
+        .expr_types
+        .get(value.0)
+        .copied()
+        .map_or(env.arena.never, |ty| {
+            discarded_bind_atoms(&mut env.arena, targets, ty)
+        });
+    if atoms != env.arena.never {
+        env.arena.union([acc, atoms])
+    } else {
+        acc
+    }
 }
 
 fn discarded_bind_atoms(arena: &mut TypeArena, targets: &[BindTarget], rhs_ty: TypeId) -> TypeId {

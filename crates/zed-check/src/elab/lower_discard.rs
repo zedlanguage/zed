@@ -10,12 +10,12 @@
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, ExprId, StmtId};
+use zed_syntax::ast::{BindTarget, ExprId};
 use zed_zir::{EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::ElabError;
 use crate::elab::block_plan::{
-    BlockEnding, expr_has_loose_atoms, plan_block_with_types, wild_tuple_atom_slots,
+    BlockEnding, BlockStmtSlice, expr_has_loose_atoms, plan_block_with_types, wild_tuple_atom_slots,
 };
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::KBlockItem;
@@ -27,7 +27,7 @@ use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
 /// `if`s and fallible discard guards) for [`ZirLowerer`].
 pub(crate) fn enter_zir_block(
     ctx: &mut ZirLowerer<'_>,
-    stmts: &[StmtId],
+    stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     prefix_discard: Option<ExprId>,
     fact: EdgeFact,
@@ -91,7 +91,7 @@ pub(crate) fn enter_zir_block(
             work.push(LowerStep::EnterExpr(value_expr));
         }
     }
-    for &sid in plan.prefix_stmts.iter().rev() {
+    for &sid in plan.prefix_stmts.resolve(ctx.ast).iter().rev() {
         work.push(LowerStep::ExecStmt(sid));
     }
     if let Some(pe) = prefix_discard {
@@ -110,7 +110,7 @@ pub(crate) enum DiscardGuardStep {
     AfterValue {
         targets: Vec<BindTarget>,
         wild_tuple_slots: Option<Vec<usize>>,
-        rest_stmts: Vec<StmtId>,
+        rest_stmts: BlockStmtSlice,
         tail: Option<ExprId>,
         block_fact: EdgeFact,
         stmt_span: Span,
@@ -190,7 +190,7 @@ fn after_discard_value(
     ctx: &mut ZirLowerer<'_>,
     targets: Vec<BindTarget>,
     wild_tuple_slots: Option<Vec<usize>>,
-    rest_stmts: Vec<StmtId>,
+    rest_stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     block_fact: EdgeFact,
     stmt_span: Span,

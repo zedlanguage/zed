@@ -7,7 +7,7 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Param, Stmt, StmtId};
 
 use crate::atom_bubble::prelude_arg_flags;
-use crate::elab::block_plan::{BlockEnding, BranchSpec, plan_block};
+use crate::elab::block_plan::{BlockEnding, BlockStmtSlice, BranchSpec, plan_block};
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_record::{enter_kstruct_ctor, wrap_kcall_atom_bubbles};
 use crate::elab::kernel_bridge_step::{
@@ -30,7 +30,7 @@ pub(crate) fn enter_klambda(
 
 pub(crate) fn enter_kblock(
     ctx: &mut KernelLowerer<'_>,
-    stmts: &[StmtId],
+    stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     prefix_discard: Option<ExprId>,
     span: Span,
@@ -50,7 +50,8 @@ pub(crate) fn enter_kblock(
             KStep::PushNonTail,
         ]);
     }
-    for &sid in &plan.prefix_stmts {
+    let ast = ctx.ast;
+    for &sid in plan.prefix_stmts.resolve(ast) {
         push_kprefix_stmt(ctx, sid, span, &mut items, &mut stmt_chunks)?;
     }
 
@@ -453,4 +454,27 @@ fn raw_karg_sources(args: &[CallArg]) -> Vec<ArgSource> {
             }
         })
         .collect()
+}
+
+pub(crate) fn eval_karg(
+    ctx: &mut KernelLowerer<'_>,
+    src: ArgSource,
+    work: &mut Vec<KStep>,
+    vals: &mut Vec<TermId>,
+) -> Result<(), ElabError> {
+    match src {
+        ArgSource::Expr(e) | ArgSource::Default(e) => {
+            work.push(KStep::EnterExpr(e));
+            Ok(())
+        }
+        ArgSource::Pun { sym, span } => {
+            let synth = ctx
+                .scope_syms
+                .get(&sym)
+                .copied()
+                .ok_or(ElabError::UnresolvedBinding { name: sym, span })?;
+            vals.push(ctx.arena.alloc_spanned(Term::Var(synth), span));
+            Ok(())
+        }
+    }
 }

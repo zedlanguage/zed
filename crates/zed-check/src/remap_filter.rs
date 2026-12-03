@@ -16,11 +16,11 @@ use crate::diag::{
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
-use crate::remap::{
-    CollShape, RemapOpKind, RemapPlan, extract_collection_shape, type_empty_level_filter,
-    wrap_atoms,
-};
+use crate::remap::{CollShape, RemapOpKind, RemapPlan, extract_collection_shape, wrap_atoms};
 use crate::remap_lit::synthesize_identity_cert;
+use crate::remap_topdown::{
+    apply_boundary_atom_typing, top_down_input_types, type_top_down_discard,
+};
 use crate::ty_lower::lower_type;
 
 /// Input bundle for validating a collection/remap callback closure's arity and parameter types.
@@ -186,22 +186,6 @@ fn check_inter_callback(
     (two_arg, fn_atoms, first.1)
 }
 
-fn top_down_input_types(arena: &mut TypeArena, shape: CollShape) -> (TypeId, TypeId) {
-    let mut val_tys = vec![shape.val];
-    let mut cur = shape.val;
-    let mut nested = false;
-    while let Some(inner) = extract_collection_shape(arena, cur) {
-        nested = true;
-        val_tys.push(inner.val);
-        if inner.val == cur {
-            break;
-        }
-        cur = inner.val;
-    }
-    let td_key = if nested { arena.any } else { shape.permission };
-    (td_key, arena.union(val_tys))
-}
-
 fn inspect_lambda_arity(ast: &AstArena, mut cur: ExprId) -> Option<usize> {
     loop {
         cur = match ast.expr(cur)? {
@@ -323,16 +307,21 @@ pub(crate) fn check_discard_op(
     let (pred_atoms, pure_pred) = split_arg(env, pred_ret);
     check_bool_pred_ret(env, inputs.interner, op_name, pure_pred, rest[0].span);
 
-    let narrowed_opt = arg_exprs
-        .first()
-        .and_then(|&pe| try_narrow_where_is(env, inputs, pe, shape.val));
+    let narrowed_opt = if top_down {
+        None
+    } else {
+        arg_exprs
+            .first()
+            .and_then(|&pe| try_narrow_where_is(env, inputs, pe, shape.val))
+    };
     let narrowed_val = narrowed_opt.unwrap_or(shape.val);
     let pred_atom_ty = if narrowed_opt.is_some() {
         env.arena.never
     } else {
         env.arena.union(pred_atoms)
     };
-    let val_with_pred = wrap_atoms(env, narrowed_val, pred_atom_ty);
+    let val_with_pred =
+        apply_boundary_atom_typing(env, narrowed_val, shape.permission, pred_atom_ty);
 
     let out_ty = if shape.is_set {
         env.arena.set(val_with_pred)
@@ -347,6 +336,18 @@ pub(crate) fn check_discard_op(
         )
     };
 
+    record_discard_plan(env, call_id, top_down, two_arg, shape, val_with_pred);
+    wrap_atoms(env, out_ty, fn_atoms)
+}
+
+fn record_discard_plan(
+    env: &mut TypeEnv,
+    call_id: ExprId,
+    top_down: bool,
+    two_arg: bool,
+    shape: CollShape,
+    val_ty: TypeId,
+) {
     env.remaps.plans.insert(
         call_id,
         RemapPlan {
@@ -361,35 +362,9 @@ pub(crate) fn check_discard_op(
             may_collide: false,
             source_key_ty: shape.permission,
             target_key_ty: shape.permission,
-            val_ty: val_with_pred,
+            val_ty,
         },
     );
-    wrap_atoms(env, out_ty, fn_atoms)
-}
-
-fn type_top_down_discard(env: &mut TypeEnv, pure_r: TypeId, pred_atoms: TypeId) -> TypeId {
-    let base = type_empty_level_filter(env, pure_r, EmptyLevelPolicy::PreserveEmpty, false);
-    if pred_atoms == env.arena.never {
-        return base;
-    }
-    let (mut levels, mut cur) = (Vec::new(), base);
-    while let Some(sh) = extract_collection_shape(&mut env.arena, cur) {
-        if sh.val == cur {
-            break;
-        }
-        cur = sh.val;
-        levels.push(sh);
-    }
-    let mut out = wrap_atoms(env, cur, pred_atoms);
-    while let Some(sh) = levels.pop() {
-        out = env
-            .arena
-            .bounded_morphism(sh.guarantee, sh.permission, out, sh.finite);
-        if !levels.is_empty() {
-            out = wrap_atoms(env, out, pred_atoms);
-        }
-    }
-    out
 }
 
 fn check_bool_pred_ret(

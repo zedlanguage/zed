@@ -5,14 +5,15 @@
 
 use zed_domains::{InjectivityOutcome, KeyDomain, check_injective};
 use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
+use zed_intern::SymId;
 use zed_resolve::DefId;
-use zed_syntax::ast::{AstArena, Expr, ExprId, FieldUpdate, UnaryOp};
+use zed_syntax::ast::{AstArena, Expr, ExprId, UnaryOp};
 use zed_types::{TypeArena, TypeId};
 
 use crate::infer::CheckInputs;
 use crate::lit::parse_int_lexeme;
-use crate::order::ast_walk::contains_control_or_discarded_stmt;
+use crate::order::ast_walk::{contains_control_or_discarded_stmt, expr_uses_param};
+use crate::order::check_helpers::preserves_field_path;
 use crate::order::field_alg::{canonicalize_key_expr, fold_field_algebra, resolve_field_path_type};
 use crate::order::lattice::{OrderKeyId, OrderRelation, SeqOrderFact};
 use crate::order::mono_alg::{Monotonicity, propagate_monotone_order};
@@ -26,6 +27,11 @@ pub(crate) struct ExtractedOrderKey {
     pub(crate) key_id: OrderKeyId,
     /// Optional underlying base key together with proven monotonicity relative to it.
     pub(crate) derived_from: Option<(OrderKeyId, Monotonicity)>,
+    /// `true` when a 2-arg callback may depend on its first (index/key) parameter
+    /// and therefore does NOT induce a reusable post-sort sequence order.
+    pub(crate) position_dependent: bool,
+    /// `true` when the callback is literally `(k, _v) -> k` (direct map/set key projection).
+    pub(crate) is_first_param_proj: bool,
 }
 
 impl ExtractedOrderKey {
@@ -33,6 +39,8 @@ impl ExtractedOrderKey {
         Self {
             derived_from: Some((key_id.clone(), Monotonicity::StrictIncreasing)),
             key_id,
+            position_dependent: false,
+            is_first_param_proj: false,
         }
     }
 
@@ -40,6 +48,17 @@ impl ExtractedOrderKey {
         Self {
             key_id,
             derived_from: None,
+            position_dependent: false,
+            is_first_param_proj: false,
+        }
+    }
+
+    pub(crate) fn pos_dependent(key_id: OrderKeyId, is_first_param_proj: bool) -> Self {
+        Self {
+            key_id,
+            derived_from: None,
+            position_dependent: true,
+            is_first_param_proj,
         }
     }
 }
@@ -58,9 +77,10 @@ pub(crate) fn extract_first_arg_key(
     binder_defs: &FastHashMap<(SymId, zed_span::Span), DefId>,
     arg_exprs: &[ExprId],
     elem_ty: TypeId,
+    two_arg: bool,
 ) -> ExtractedOrderKey {
     if let Some(&ke) = arg_exprs.first() {
-        extract_order_key(inputs, arena, binder_defs, ke, elem_ty)
+        extract_order_key(inputs, arena, binder_defs, ke, elem_ty, two_arg)
     } else {
         ExtractedOrderKey::direct(OrderKeyId::identity())
     }
@@ -73,6 +93,7 @@ pub(crate) fn extract_order_key(
     binder_defs: &FastHashMap<(SymId, zed_span::Span), DefId>,
     key_expr: ExprId,
     elem_ty: TypeId,
+    two_arg: bool,
 ) -> ExtractedOrderKey {
     let expr = unwrap_trivial_blocks(inputs.ast, key_expr);
     if let Some(Expr::Name(sym)) = inputs.ast.expr(expr) {
@@ -81,20 +102,44 @@ pub(crate) fn extract_order_key(
             Some(def) => OrderKeyId::from_canonical(format!("fn:{name}#{}", def.0)),
             None => OrderKeyId::named_fn(name),
         };
-        return ExtractedOrderKey::direct(key_id);
+        return if two_arg {
+            ExtractedOrderKey::pos_dependent(key_id, false)
+        } else {
+            ExtractedOrderKey::direct(key_id)
+        };
     }
     let Some(Expr::Lambda { params, body }) = inputs.ast.expr(expr) else {
-        return ExtractedOrderKey::opaque(OrderKeyId::from_canonical(format!("expr:{}", expr.0)));
+        let kid = OrderKeyId::from_canonical(format!("expr:{}", expr.0));
+        return if two_arg {
+            ExtractedOrderKey::pos_dependent(kid, false)
+        } else {
+            ExtractedOrderKey::opaque(kid)
+        };
     };
     let Some(param) = params.first() else {
         return ExtractedOrderKey::opaque(OrderKeyId::from_canonical("const:unit"));
     };
+    let body = unwrap_trivial_blocks(inputs.ast, *body);
+    if params.len() == 2 {
+        let key_param = ParamRef {
+            sym: param.name,
+            def: binder_defs.get(&(param.name, param.span)).copied(),
+        };
+        if matches_param(inputs, body, key_param) {
+            return ExtractedOrderKey::pos_dependent(OrderKeyId::from_canonical("map_key"), true);
+        }
+        if expr_uses_param(inputs, body, key_param.sym, key_param.def) {
+            return ExtractedOrderKey::pos_dependent(
+                OrderKeyId::from_canonical(format!("pos_lambda:{}", body.0)),
+                false,
+            );
+        }
+    }
     let val_param = if params.len() == 2 { &params[1] } else { param };
     let target = ParamRef {
         sym: val_param.name,
         def: binder_defs.get(&(val_param.name, val_param.span)).copied(),
     };
-    let body = unwrap_trivial_blocks(inputs.ast, *body);
     extract_body_order_key(inputs, arena, target, body, elem_ty)
 }
 
@@ -113,7 +158,7 @@ pub(crate) fn unwrap_trivial_blocks(ast: &AstArena, mut id: ExprId) -> ExprId {
     id
 }
 
-fn matches_param(inputs: &CheckInputs<'_>, eid: ExprId, param: ParamRef) -> bool {
+pub(crate) fn matches_param(inputs: &CheckInputs<'_>, eid: ExprId, param: ParamRef) -> bool {
     let Some(Expr::Name(sym)) = inputs.ast.expr(eid) else {
         return false;
     };
@@ -303,6 +348,8 @@ fn extract_direct_algebra_key(
     Some(ExtractedOrderKey {
         key_id: OrderKeyId::from_canonical(canonical),
         derived_from: mono.is_monotone().then(|| (OrderKeyId::identity(), mono)),
+        position_dependent: false,
+        is_first_param_proj: false,
     })
 }
 
@@ -338,6 +385,8 @@ fn extract_pure_literal_const_key(
     Some(ExtractedOrderKey {
         key_id: OrderKeyId::from_canonical(canonical),
         derived_from: Some((OrderKeyId::identity(), Monotonicity::Constant)),
+        position_dependent: false,
+        is_first_param_proj: false,
     })
 }
 
@@ -369,6 +418,8 @@ fn extract_field_algebra_key(
     Some(ExtractedOrderKey {
         key_id: OrderKeyId::from_canonical(canonical),
         derived_from: mono.is_monotone().then_some((base_key, mono)),
+        position_dependent: false,
+        is_first_param_proj: false,
     })
 }
 
@@ -429,46 +480,4 @@ pub(crate) fn propagate_map_lambda_order(
         }
         _ => (SeqOrderFact::Unknown, Monotonicity::NonMonotone),
     }
-}
-
-fn preserves_field_path(
-    inputs: &CheckInputs<'_>,
-    param: ParamRef,
-    body: ExprId,
-    key_path: &[&str],
-) -> bool {
-    match inputs.ast.expr(body) {
-        Some(Expr::With { base, updates }) => {
-            matches_param(inputs, unwrap_trivial_blocks(inputs.ast, *base), param)
-                && updates
-                    .iter()
-                    .all(|u| !update_touches_path(inputs.interner, u, key_path))
-        }
-        Some(Expr::Record(fields)) => {
-            let Some(&first_seg) = key_path.first() else {
-                return false;
-            };
-            fields.iter().any(|f| {
-                inputs.interner.resolve(f.name) == Some(first_seg)
-                    && f.value.is_some_and(|ve| {
-                        peel_field_path(inputs, ve, param)
-                            .is_some_and(|p| p.len() == 1 && p[0] == first_seg)
-                    })
-            })
-        }
-        _ => false,
-    }
-}
-
-fn update_touches_path(interner: &Interner, update: &FieldUpdate, key_path: &[&str]) -> bool {
-    let min_len = update.path.len().min(key_path.len());
-    if min_len == 0 {
-        return true;
-    }
-    for i in 0..min_len {
-        if interner.resolve(update.path[i]) != Some(key_path[i]) {
-            return false;
-        }
-    }
-    true
 }

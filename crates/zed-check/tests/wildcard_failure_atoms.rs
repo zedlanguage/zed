@@ -139,11 +139,13 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         "expected #divByZero atom from unannotated main(), got {out:?}"
     );
 
-    // 7. `AnyAtom` (`#_`) in a union propagates on wildcard discard; pure negation `!int` does not.
+    // 7. `AnyAtom` (`#_`) and atom-admitting `!int` propagate on wildcard discard,
+    //    while pure non-atom negation `!#_` carries no loose failure atoms.
     let any_atom_src = concat!(
         "f(x: int | #_) -> int | #_ = { _ = x; 0 };\n",
-        "g(x: !int) -> int = { _ = x; 0 };\n",
-        "main() -> int = g(\"ok\") + (f(#err) else 5);\n",
+        "g(x: !#_) -> int = { _ = x; 0 };\n",
+        "h(x: !int) -> int = { _ = x else 0; 0 };\n",
+        "main() -> int = g(\"ok\") + h(\"ok\") + (f(#err) else 5);\n",
     );
     let mut a_int = Interner::new();
     let (_, _, a_unit) = check_module_source(FileId(0), any_atom_src, &mut a_int);
@@ -155,13 +157,17 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     assert_eq!(eval_kernel(any_atom_src)?, Some(Value::Int(Int::from(5))));
 
     // 8. Partially-handled `#_` (`Diff(AnyAtom, #divByZero)` / `Inter`), recursive `Mu`,
-    //    and block-local annotated `Stmt::Decl(Decl::Bind | Decl::Expr)` must reject dropped
-    //    loose atoms against `-> int` and propagate them when allowed.
+    //    `Any`, `!int`, and block-local annotated `Stmt::Decl(Decl::Bind | Decl::Expr)`
+    //    must reject dropped loose atoms against `-> int` and propagate them when allowed.
     for bad in [
         "f(x: int | #_) -> int = { _ = x else #divByZero -> 0; 7 };\n",
         "f(x: int | #_) -> int = { a, _ = (1, x else #divByZero -> 0); a };\n",
         "f(x: #_ & !#divByZero) -> int = { _ = x; 7 };\n",
         "type RecAtom = int | #_ | (RecAtom,);\nf(x: RecAtom) -> int = { _ = x; 7 };\n",
+        "f(x: Any) -> int = { _ = x; 7 };\n",
+        "f(x: Any) -> int = { a, _ = (1, x); a };\n",
+        "f(x: !int) -> int = { _ = x; 7 };\n",
+        "f(x: !int) -> int = { x; 7 };\n",
         "f(x: int) -> int = { @custom _ = 1 div x; 7 };\n",
         "f(x: int) -> int = { @custom 1 div x; 7 };\n",
         "f(x: int) -> int = { @custom a, _ = (1, 1 div x); a };\n",
@@ -193,5 +199,48 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         eval_kernel(diff_and_annot_ok)?,
         Some(Value::Int(Int::from(184)))
     );
+
+    // 9. Unannotated / atom-carrying discards of `Any` and `!int` propagate failure atoms.
+    let top_and_neg_ok = concat!(
+        "discard_any(x: Any) = { _ = x; 7 };\n",
+        "discard_any_tuple(x: Any) = { a, _ = (1, x); a };\n",
+        "discard_neg(x: !int) = { x; 8 };\n",
+        "main() -> int = (\n",
+        "    (discard_any(#boom) else 100)\n",
+        "    + (discard_any_tuple(#boom) else 200)\n",
+        "    + (discard_neg(#boom) else 300)\n",
+        "    + (discard_any(1) else 0)\n",
+        "    + (discard_neg(\"ok\") else 0)\n",
+        ");\n",
+    );
+    assert_eq!(
+        eval_kernel(top_and_neg_ok)?,
+        Some(Value::Int(Int::from(615)))
+    );
+
+    // 10. Direct `has_explicit_loose_atoms` coverage on `Diff`, `Mu`, `Inter`, and
+    //     early-return block statements (`expr_always_returns` inside `collect_discarded_block_atoms`).
+    let mut ta = zed_types::TypeArena::new();
+    let diff_atoms = ta.diff(ta.any, ta.int_ty);
+    assert!(zed_check::has_explicit_loose_atoms(&ta, diff_atoms));
+    let pure_not_atom = ta.neg(ta.any_atom);
+    assert!(!zed_check::has_explicit_loose_atoms(&ta, pure_not_atom));
+    let not_bool = ta.neg(ta.bool_ty);
+    let inter_atoms = ta.inter([ta.any, not_bool]);
+    assert!(zed_check::has_explicit_loose_atoms(&ta, inter_atoms));
+    let mu_var = zed_intern::SymId(900);
+    let mu_v_ty = ta.mu_var(0);
+    let mu_arr = ta.array(mu_v_ty);
+    let mu_body = ta.union([ta.any_atom, mu_arr]);
+    let mu_ty = ta.mu(Some(mu_var), mu_body)?;
+    assert!(zed_check::has_explicit_loose_atoms(&ta, mu_ty));
+
+    let early_ret_src = concat!(
+        "f1() -> int = { { return 11; }; 99 };\n",
+        "f2() -> int = { @custom { return 22; }; 99 };\n",
+        "f3() -> int = { 1 + 2; @custom (3 + 4); @custom _ = 5 + 6; 10 };\n",
+        "main() -> int = f1() + f2() + f3();\n",
+    );
+    assert_eq!(eval_kernel(early_ret_src)?, Some(Value::Int(Int::from(43))));
     Ok(())
 }

@@ -8,7 +8,7 @@ use zed_types::TypeNode;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::block_plan::BranchSpec;
+use crate::elab::block_plan::{BlockStmtSlice, BranchSpec};
 use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
 use crate::elab::lower_expr_coll::{CollStep, enter_coll_op};
 use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter_with_expr};
@@ -298,9 +298,9 @@ fn enter_ctrl_or_call_expr(
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
     match expr {
-        Expr::Block { stmts, tail } => {
+        Expr::Block { tail, .. } => {
             work.push(LowerStep::EnterBlock {
-                stmts,
+                stmts: BlockStmtSlice::full(ctx.ast, eid),
                 tail,
                 prefix_discard: None,
                 fact,

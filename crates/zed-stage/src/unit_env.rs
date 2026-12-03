@@ -6,19 +6,17 @@ use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
 use zed_check::{
     CheckInputs, CheckMode, ElaboratedUnit, FnContext, FnSig, ParamSig, TypeEnv, TypedUnit,
-    elaborate_unit_checked, index_ufcs_candidates, lower_all_structs, lower_type,
-    register_struct_decl, resolve_named_receiver_ty,
+    elaborate_unit_checked, has_explicit_loose_atoms, index_ufcs_candidates, lower_all_structs,
+    lower_type, register_struct_decl, resolve_named_receiver_ty,
 };
 use zed_diag::Severity;
-use zed_hash::{Digest, FastHashMap, FastHashSet};
+use zed_hash::{Digest, FastHashMap};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
-use zed_types::{
-    Carrier, TypeArena, TypeId, TypeNode, atom_tags, has_atoms, project_tuple_elem, without_atoms,
-};
+use zed_types::{TypeId, project_tuple_elem, without_atoms};
 use zed_zir::{ConstVal, FuncId};
 
 use crate::ast_walk::unwrap_decl_id;
@@ -352,36 +350,6 @@ pub(crate) fn bind_top_targets(
         }
     }
     defs
-}
-
-fn has_explicit_loose_atoms(arena: &TypeArena, ty: TypeId) -> bool {
-    if !has_atoms(arena, ty) || ty == arena.any {
-        return false;
-    }
-    if !atom_tags(arena, ty).is_empty() {
-        return true;
-    }
-    let mut visited: FastHashSet<TypeId> = FastHashSet::default();
-    let mut stack = vec![ty];
-    while let Some(cur) = stack.pop() {
-        if !arena.carriers(cur).contains(Carrier::Atom) || !visited.insert(cur) {
-            continue;
-        }
-        match arena.get(cur) {
-            Some(TypeNode::AnyAtom) => return true,
-            Some(TypeNode::Union(items) | TypeNode::Inter(items)) => {
-                stack.extend(items.iter().copied());
-            }
-            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
-            Some(TypeNode::Mu { .. }) => {
-                if let Some(unfolded) = arena.unfolded_mu(cur) {
-                    stack.push(unfolded);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn reject_top_wildcard_atom(

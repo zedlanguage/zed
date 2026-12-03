@@ -88,7 +88,7 @@ fn cov_final2_oracle_port_size_fs_query_and_tests() {
     let unsup_p = sz_pkg.join("unsup.zed");
     fs::write(
         &unsup_p,
-        "f(m: int) -> int = { _ = m::stdout; 1 };\nmain() -> int = f(0);\n",
+        "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n",
     )
     .unwrap();
     assert!(size_path(&unsup_p).is_err());
@@ -143,7 +143,7 @@ fn cov_final2_oracle_port_size_fs_query_and_tests() {
     assert!(
         run_tests_source(
             "unsup_t.zed",
-            "f(m: int) -> int = { _ = m::stdout; 1 };\nmain() -> int = f(0);\n",
+            "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n",
             &rcfg,
         )
         .is_err()
@@ -355,7 +355,7 @@ main() -> int = {
         )
         .is_err()
     );
-    let r1_unsup = "f(m: int) -> int = { _ = m::stdout; 1 };\nmain() -> int = f(0);\n";
+    let r1_unsup = "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n";
     assert!(
         plan_local_unit_edits(
             "u.zed",

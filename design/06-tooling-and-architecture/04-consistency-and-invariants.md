@@ -130,7 +130,7 @@ The following settled corner cases are normative across all implementations:
     - Floats whose domain may contain NaN MUST NOT serve as map keys or ranking comparators (`sort`, `asc`/`desc`, `maxBy`, `minBy`, `.first`/`.last`) because IEEE `<` is not total on NaN; narrow first with `.where(x -> !x.isNaN)`.
 16. **Empty ranges:** `0..<0`, `a..=b` with `a > b`, and `a..<b` with `a >= b` are valid empty domains.
 17. **Shadowing vs. reassignment:** Rebinding a name in a nested scope shadows the outer binding; same-scope reassignment is forbidden (generations with `x'` are the sole indexed state-transition form).
-18. **Unused block bindings are compile errors:** Every `x = e` binding in a block, function body, or `local` step-local MUST be read at least once in its scope; otherwise compilation fails. Explicitly discarding a value requires `_ = e`, which still MUST handle any loose failure atom (`else #atom -> ...` or `match`) because `_` never drops failures. Exempt: function/lambda parameters, non-`local` top-level declarations, generation variables, and non-`local` loop frame fields.
+18. **Unused block bindings are compile errors:** Every `x = e` binding in a block, function body, or `local` step-local MUST be read at least once in its scope; otherwise compilation fails. Explicitly discarding a value requires `_ = e`, which still MUST handle any loose failure atom (`else #atom -> ...` or `match`) or propagate it into the enclosing block's result type, because `_` never drops failures. Exempt: function/lambda parameters, non-`local` top-level declarations, generation variables, and non-`local` loop frame fields.
 
 ```zed
 total(positional xs: [int]) -> int {

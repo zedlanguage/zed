@@ -1,10 +1,6 @@
-//! Permanent differential verification oracle (`R1-09` `oracle`).
-//!
-//! Proves bit-for-bit semantic parity across all execution tiers:
-//! `Cranelift JIT (Pre-PE) == Cranelift JIT (Post-PE) == AOT ELF Binary == zed-kernel`,
-//! while asserting zero duplicated checks (`max_check_executions <= 1`),
-//! zero RC heap leaks (`live_objects == 0`), stripped standalone AOT binaries
-//! `< 1 MB`, and zero compiler/kernel symbols in AOT artifacts.
+//! Permanent differential verification oracle (`R1-09` `oracle`):
+//! `Cranelift JIT (Pre-PE) == Cranelift JIT (Post-PE) == AOT ELF == zed-kernel`,
+//! zero duplicated checks, zero RC leaks, and `< 1 MB` standalone AOT binaries.
 
 mod errs_norm;
 
@@ -28,8 +24,6 @@ use crate::pipeline::{
     BuildConfig, CompileConfig, CompiledUnit, RunConfig, compile_source, emit_aot_object,
     link_aot_object, run_jit, run_jit_opt_kernel,
 };
-#[cfg(test)]
-use crate::value_codec::kernel_to_word;
 use crate::value_codec::{format_owned_canonical, values_bit_identical};
 use crate::value_codec_typed::kernel_to_word_typed;
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
@@ -49,8 +43,7 @@ impl TempDirGuard {
         if tag.contains('\0') {
             return Err(DriverError::Io("invalid NUL byte in oracle tag".to_owned()));
         }
-        let safe_tag = sanitize_tag(tag);
-        let pid = std::process::id();
+        let (safe_tag, pid) = (sanitize_tag(tag), std::process::id());
         for _ in 0..1024 {
             let seq = ORACLE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("zed-oracle-{safe_tag}-{pid}-{seq}"));
@@ -73,22 +66,13 @@ impl Drop for TempDirGuard {
 }
 
 fn sanitize_tag(tag: &str) -> String {
-    let cleaned: String = tag
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let s: String = tag
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if ok(c) { c } else { '_' })
         .take(64)
         .collect();
-    if cleaned.is_empty() {
-        "unit".to_owned()
-    } else {
-        cleaned
-    }
+    if s.is_empty() { "unit".to_owned() } else { s }
 }
 
 /// Configuration for [`verify_differential`] and [`verify_native_parity`].
@@ -141,10 +125,6 @@ pub struct OracleReport {
 
 /// Runs the full 4-way differential oracle over `source`:
 /// `zed-kernel == JIT (Pre-PE) == JIT (Post-PE) == standalone AOT ELF`.
-///
-/// Also enforces zero duplicated checks (`max_check_executions <= 1`),
-/// zero RC heap leaks, zero compiler/kernel symbols in the AOT `.o`,
-/// and `< 1 MB` stripped standalone AOT binary size.
 pub fn verify_differential(
     tag: &str,
     source: &str,
@@ -154,8 +134,7 @@ pub fn verify_differential(
 }
 
 /// Runs the 3-way native parity oracle (`JIT Pre-PE == JIT Post-PE == AOT ELF`)
-/// for runtime-limit scenarios such as tight `#stackOverflow` depths where
-/// native call-stack accounting is tested directly.
+/// for runtime-limit scenarios such as tight `#stackOverflow` depths.
 pub fn verify_native_parity(
     tag: &str,
     source: &str,
@@ -165,7 +144,7 @@ pub fn verify_native_parity(
 }
 
 /// Compiles `source` and inspects a single named top-level function's lowered
-/// Cranelift IR (`clif`) and optional native machine instructions (`vcode`) (`A3`).
+/// Cranelift IR (`clif`) and optional native machine instructions (`vcode`).
 pub fn inspect_compiled_function(
     source: &str,
     fn_name: &str,
@@ -188,11 +167,9 @@ fn verify_unit(
         });
     }
     let max_check = unit.metrics().max_check_executions;
-    let kernel_val = if check_kernel {
-        Some(eval_kernel_value(&mut unit)?)
-    } else {
-        None
-    };
+    let kernel_val = check_kernel
+        .then(|| eval_kernel_value(&mut unit))
+        .transpose()?;
     let native = run_native_tiers(tag, &unit, config, check_kernel)?;
     let (kernel_canonical, exact_wire_tags) = match &kernel_val {
         Some(k) => {
@@ -215,21 +192,30 @@ fn verify_unit(
         &native.aot,
     )?;
     let errs_id = unit.interner.get("errs").map(|s| s.0);
-    let kernel_cmp = errs_id.map_or_else(
+    let mut kernel_cmp = errs_id.map_or_else(
         || kernel_canonical.clone(),
         |eid| errs_norm::normalize_errs_set_canonical(&kernel_canonical, eid),
     );
     let errs_norm = kernel_cmp != kernel_canonical
         && !native.post_pe.contains("arr:[")
         && !kernel_cmp.contains("map:{");
-    if check_kernel && (exact_wire_tags || errs_norm) {
-        assert_parity("kernel vs JIT canonical", &kernel_cmp, &native.post_pe)?;
+    if check_kernel {
+        if exact_wire_tags || errs_norm {
+            assert_parity("kernel vs JIT canonical", &kernel_cmp, &native.post_pe)?;
+        } else {
+            assert_parity(
+                "kernel vs JIT canonical",
+                &normalize_any_canon(&kernel_cmp),
+                &normalize_any_canon(&native.post_pe),
+            )?;
+            kernel_cmp = native.post_pe.clone();
+        }
     }
     let (folded_values, pruned_branches) = unit
         .residual()
         .map_or((0, 0), |r| (r.folded_values, r.pruned_branches));
     Ok(OracleReport {
-        kernel_canonical: if errs_norm {
+        kernel_canonical: if !exact_wire_tags || errs_norm {
             kernel_cmp
         } else {
             kernel_canonical
@@ -252,17 +238,14 @@ struct NativeTierResults {
     aot_size_bytes: u64,
 }
 
-pub(crate) fn eval_kernel_value(
-    unit: &mut crate::pipeline::CompiledUnit,
-) -> Result<zed_kernel::Value, DriverError> {
+pub(crate) fn eval_kernel_value(unit: &mut CompiledUnit) -> Result<zed_kernel::Value, DriverError> {
     let main_sym = unit.interner.get("main").ok_or(DriverError::MissingEntry)?;
     let elab = unit
         .staged
         .elaborated
         .as_ref()
         .ok_or(DriverError::MissingEntry)?;
-    let k_val = elab.kernel.eval_call(main_sym, &[], &mut unit.interner)?;
-    Ok(k_val)
+    Ok(elab.kernel.eval_call(main_sym, &[], &mut unit.interner)?)
 }
 
 pub(crate) fn extract_main_return_type(unit: &CompiledUnit) -> Option<TypeId> {
@@ -276,19 +259,6 @@ pub(crate) fn extract_main_return_type(unit: &CompiledUnit) -> Option<TypeId> {
         }
     }
     None
-}
-
-#[cfg(test)]
-fn format_kernel_canonical(
-    k_val: &zed_kernel::Value,
-    stack_limit: u32,
-) -> Result<String, DriverError> {
-    let mut k_rt = RtContext::new(stack_limit);
-    let k_word = kernel_to_word(&mut k_rt, k_val)?;
-    let k_canon = format_owned_canonical(&k_rt, &k_word);
-    k_rt.heap.release(k_word).map_err(rt_err)?;
-    let _ = check_zero_leaks(&k_rt)?;
-    Ok(k_canon)
 }
 
 pub(crate) fn format_kernel_canonical_typed(
@@ -307,7 +277,7 @@ pub(crate) fn format_kernel_canonical_typed(
 
 fn run_native_tiers(
     tag: &str,
-    unit: &crate::pipeline::CompiledUnit,
+    unit: &CompiledUnit,
     config: &OracleConfig,
     decode_kernel: bool,
 ) -> Result<NativeTierResults, DriverError> {
@@ -378,32 +348,6 @@ pub(crate) fn verify_oracle_invariants(
     post_pe: &str,
     aot: &str,
 ) -> Result<(), DriverError> {
-    assert_zero_dup_checks(max_check)?;
-    assert_parity("pre-PE vs post-PE JIT", pre_pe, post_pe)?;
-    assert_parity("AOT vs JIT", post_pe, aot)?;
-    match (kernel, jit_kernel) {
-        (Some(k_val), Some(j_val)) => {
-            if !values_bit_identical(k_val, j_val) {
-                return Err(DriverError::OracleMismatch {
-                    stage: "JIT vs kernel",
-                    expected: format!("{k_val:?}"),
-                    actual: format!("{j_val:?}"),
-                });
-            }
-        }
-        (None, None) => {}
-        (k_opt, j_opt) => {
-            return Err(DriverError::OracleMismatch {
-                stage: "JIT vs kernel presence",
-                expected: format!("{k_opt:?}"),
-                actual: format!("{j_opt:?}"),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn assert_zero_dup_checks(max_check: u32) -> Result<(), DriverError> {
     if max_check > 1 {
         return Err(DriverError::OracleMismatch {
             stage: "zero-duplication",
@@ -411,7 +355,23 @@ fn assert_zero_dup_checks(max_check: u32) -> Result<(), DriverError> {
             actual: format!("max_check_executions == {max_check}"),
         });
     }
-    Ok(())
+    assert_parity("pre-PE vs post-PE JIT", pre_pe, post_pe)?;
+    assert_parity("AOT vs JIT", post_pe, aot)?;
+    match (kernel, jit_kernel) {
+        (Some(k_val), Some(j_val)) if !values_bit_identical(k_val, j_val) => {
+            Err(DriverError::OracleMismatch {
+                stage: "JIT vs kernel",
+                expected: format!("{k_val:?}"),
+                actual: format!("{j_val:?}"),
+            })
+        }
+        (Some(_), Some(_)) | (None, None) => Ok(()),
+        (k_opt, j_opt) => Err(DriverError::OracleMismatch {
+            stage: "JIT vs kernel presence",
+            expected: format!("{k_opt:?}"),
+            actual: format!("{j_opt:?}"),
+        }),
+    }
 }
 
 pub(crate) fn assert_parity(
@@ -429,6 +389,67 @@ pub(crate) fn assert_parity(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum AnyFrame {
+    Plain,
+    Arr,
+    Set(usize),
+}
+
+fn normalize_any_canon(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let (mut out, mut stack) = (String::with_capacity(s.len() + 16), Vec::new());
+    let (mut i, mut in_str, mut esc) = (0usize, false, false);
+    while i < bytes.len() {
+        let (b, mut step) = (bytes[i], 1usize);
+        if in_str {
+            out.push(b as char);
+            in_str = esc || b != b'"';
+            esc = !esc && b == b'\\';
+        } else if b == b'"' {
+            out.push('"');
+            in_str = true;
+        } else if bytes[i..].starts_with(b"array:[") {
+            out.push_str("tuple:(");
+            stack.push(AnyFrame::Arr);
+            step = 7;
+        } else if bytes[i..].starts_with(b"set:{}") {
+            out.push_str("map:{}");
+            step = 6;
+        } else if bytes[i..].starts_with(b"set:{") {
+            out.push_str("map:{");
+            stack.push(AnyFrame::Set(out.len()));
+            step = 5;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            out.push(b as char);
+            stack.push(AnyFrame::Plain);
+        } else if b == b',' && matches!(stack.last(), Some(AnyFrame::Set(_))) {
+            if let Some(AnyFrame::Set(st)) = stack.last_mut() {
+                let item = out[*st..].to_owned();
+                out.push_str("=>");
+                out.push_str(&item);
+                out.push(',');
+                *st = out.len();
+            }
+        } else if matches!(b, b')' | b']' | b'}') {
+            match stack.pop() {
+                Some(AnyFrame::Arr) => out.push(')'),
+                Some(AnyFrame::Set(st)) => {
+                    let item = out[st..].to_owned();
+                    out.push_str("=>");
+                    out.push_str(&item);
+                    out.push('}');
+                }
+                _ => out.push(b as char),
+            }
+        } else {
+            out.push(b as char);
+        }
+        i += step;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -437,50 +458,32 @@ mod tests {
 
     #[test]
     fn oracle_helpers_diagnose_mismatch_and_bad_binary() {
-        let (v1, v2) = (
-            zed_kernel::Value::Int(zed_num::Int::from(1)),
-            zed_kernel::Value::Int(zed_num::Int::from(2)),
-        );
+        let v1 = zed_kernel::Value::Int(1.into());
+        let v2 = zed_kernel::Value::Int(2.into());
         assert!(verify_oracle_invariants(1, Some(&v1), Some(&v1), "1", "1", "1").is_ok());
         assert!(verify_oracle_invariants(1, None, None, "1", "1", "1").is_ok());
-        for bad in [
-            verify_oracle_invariants(2, None, None, "1", "1", "1"),
-            verify_oracle_invariants(1, None, None, "1", "2", "1"),
-            verify_oracle_invariants(1, None, None, "1", "1", "2"),
-            verify_oracle_invariants(1, Some(&v1), Some(&v2), "1", "1", "1"),
-            verify_port_replay_outputs("1", "2", b"a", b"a", b"b", b"b"),
-            verify_port_replay_outputs("1", "1", b"a", b"x", b"b", b"b"),
-            verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"y"),
-        ] {
-            assert!(bad.is_err());
-        }
+        assert!(verify_oracle_invariants(2, None, None, "1", "1", "1").is_err());
+        assert!(verify_oracle_invariants(1, None, None, "1", "2", "1").is_err());
+        assert!(verify_oracle_invariants(1, None, None, "1", "1", "2").is_err());
+        assert!(verify_oracle_invariants(1, Some(&v1), Some(&v2), "1", "1", "1").is_err());
+        assert!(verify_oracle_invariants(1, Some(&v1), None, "1", "1", "1").is_err());
         assert!(verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"b").is_ok());
+        assert!(verify_port_replay_outputs("1", "2", b"a", b"a", b"b", b"b").is_err());
+        assert!(verify_port_replay_outputs("1", "1", b"a", b"x", b"b", b"b").is_err());
+        assert!(verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"y").is_err());
         assert_eq!(decode_utf8_trimmed(b"ok\n".to_vec()).unwrap(), "ok");
         assert!(decode_utf8_trimmed(vec![0xFF]).is_err());
         assert!(exec_aot_stdout(Path::new("/nonexistent/zed_bin")).is_err());
         assert!(exec_aot_raw(Path::new("/bin/false")).is_err());
-        let mut ok_u =
-            compile_source("a.zed", "main() -> int = 1;\n", CompileConfig::default()).unwrap();
-        assert_eq!(
-            format_kernel_canonical(&eval_kernel_value(&mut ok_u).unwrap(), 64).unwrap(),
-            "int:1"
-        );
-        let mut cls_u = compile_source(
-            "c.zed",
-            "main() -> (int -> int) = (x: int) -> x;\n",
-            CompileConfig::default(),
-        )
-        .unwrap();
-        assert!(format_kernel_canonical(&eval_kernel_value(&mut cls_u).unwrap(), 64).is_err());
-        for (n, s) in [
-            ("nm.zed", "x = 1;\n"),
-            ("ar.zed", "main(x: int) -> int = x;\n"),
-            ("e.zed", "main() -> bool = 1;\n"),
+        let cfg = CompileConfig::default();
+        let mut ok_u = compile_source("a.zed", "main() -> int = 1;\n", cfg).unwrap();
+        assert!(eval_kernel_value(&mut ok_u).is_ok());
+        for s in [
+            "x = 1;\n",
+            "main(x: int) -> int = x;\n",
+            "main() -> bool = 1;\n",
         ] {
-            assert!(
-                eval_kernel_value(&mut compile_source(n, s, CompileConfig::default()).unwrap())
-                    .is_err()
-            );
+            assert!(eval_kernel_value(&mut compile_source("e.zed", s, cfg).unwrap()).is_err());
         }
         let obj = emit_aot_object(&ok_u, &BuildConfig::new("/tmp/unused_aot")).unwrap();
         let tmp = TempDirGuard::new("elf_check").unwrap();

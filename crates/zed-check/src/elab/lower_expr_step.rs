@@ -18,7 +18,7 @@ use zed_zir::{
     ZirType,
 };
 
-use crate::elab::block_plan::BranchSpec;
+use crate::elab::block_plan::{BlockStmtSlice, BranchSpec};
 use crate::elab::lower_expr_coll::CollStep;
 use crate::elab::lower_expr_record::RecordStep;
 use crate::elab::lower_local_decl::LocalFuncStep;
@@ -165,7 +165,7 @@ pub(crate) enum LowerStep {
         span: Span,
     },
     EnterBlock {
-        stmts: Vec<StmtId>,
+        stmts: BlockStmtSlice,
         tail: Option<ExprId>,
         prefix_discard: Option<ExprId>,
         fact: EdgeFact,

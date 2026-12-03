@@ -4,9 +4,9 @@ use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::CanonF64;
 use zed_span::Span;
-use zed_syntax::ast::{
-    BinOp, BindTarget, ElseArm, ExprId, MatchArm, Param, PatId, StmtId, UnaryOp,
-};
+use zed_syntax::ast::{BinOp, BindTarget, ElseArm, ExprId, MatchArm, Param, PatId, UnaryOp};
+
+use crate::elab::block_plan::BlockStmtSlice;
 
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_coll::KCollStep;
@@ -55,7 +55,7 @@ pub(crate) enum KBlockItem {
 pub(crate) enum KStep {
     EnterExpr(ExprId),
     EnterKBlock {
-        stmts: Vec<StmtId>,
+        stmts: BlockStmtSlice,
         tail: Option<ExprId>,
         prefix_discard: Option<ExprId>,
         span: Span,

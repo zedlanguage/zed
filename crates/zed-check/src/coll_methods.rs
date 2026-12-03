@@ -14,8 +14,8 @@ use crate::atom_bubble::merge_operand_atoms;
 use crate::calls::ResolvedCallArg;
 use crate::coll_ops::{CollectionOp, check_key_type, miss_atom_ty};
 use crate::coll_seq::{
-    check_bytes_method, check_range_method, check_slice_args, expect_arity, require_finite,
-    require_int, split_arg,
+    check_bytes_method, check_range_method, check_slice_args, classify_homogeneous_coll_union,
+    expect_arity, require_finite, require_int, split_arg,
 };
 pub(crate) use crate::coll_seq::{try_check_coll_field, try_check_prelude_len};
 use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
@@ -61,6 +61,12 @@ pub(crate) fn try_check_coll_method(
         TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
         TypeNode::Range { elem, .. } => {
             check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span)?
+        }
+        TypeNode::Union(members) if matches!(mname, "len" | "count") => {
+            let _ = expect_arity(env, mname, 0, rest.len(), span);
+            let (cop, ty) = classify_homogeneous_coll_union(env, interner, &members, mname, span)?;
+            env.coll_ops.insert(call_id, cop);
+            (Vec::new(), ty)
         }
         _ => return None,
     };

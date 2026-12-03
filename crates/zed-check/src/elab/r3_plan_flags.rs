@@ -25,6 +25,8 @@ pub(crate) const SLICE_KEY_FLAG_DESC: i64 = 1;
 pub(crate) const SLICE_KEY_FLAG_HAS_KEY_FN: i64 = 2;
 pub(crate) const SLICE_KEY_FLAG_RANGE_ARG: i64 = 4;
 pub(crate) const SLICE_KEY_FLAG_INCLUSIVE_HI: i64 = 8;
+pub(crate) const SLICE_KEY_FLAG_KEY_FN_MAY_FAIL: i64 = 16;
+pub(crate) const SLICE_KEY_FLAG_KEY_PROJ_IDENTITY: i64 = 32;
 
 pub(crate) const JOIN3_FLAG_HAS_HANDLERS: i64 = 1024;
 pub(crate) const JOIN3_FLAG_LEFT_SEMI: i64 = 2048;

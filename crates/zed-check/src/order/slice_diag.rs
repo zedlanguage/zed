@@ -5,6 +5,7 @@
 use zed_diag::{DerivationStep, DiagDoc, Label, RepairOption, RepairSafety, Severity};
 use zed_hash::{ContentAddress, Domain, Hasher};
 use zed_span::{BytePos, Span};
+use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
 
 use crate::order::lattice::{
     OrderDir, OrderKeyId, SeqOrderFact, write_order_fact, write_order_key,
@@ -41,6 +42,13 @@ pub struct RangeSlicePlan {
     pub output_order: SeqOrderFact,
     /// `true` when every static order precondition was satisfied.
     pub order_proven: bool,
+    /// `true` when an explicit `sliceByKey` callback may evaluate to a failure atom,
+    /// requiring left-to-right linear evaluation for 4-way differential parity.
+    pub key_fn_may_fail: bool,
+    /// `true` when an explicit `sliceByKey` callback is a pure identity/key projection
+    /// (`(k, v) -> k` on `Map`, or `x -> x` / `(k, v) -> k` / `(k, v) -> v` on `Set`)
+    /// eligible for `O(log n)` persistent tree splitting.
+    pub key_proj_identity: bool,
     /// Deterministic justification of the plan or rejection.
     pub rationale: String,
     /// Framed BLAKE3-256 plan digest (`Domain::Cert`).
@@ -56,7 +64,25 @@ impl RangeSlicePlan {
             &self.input_order,
             &self.output_order,
             self.order_proven,
+            self.key_fn_may_fail,
+            self.key_proj_identity,
         ) == self.digest
+    }
+
+    /// Attaches explicit `sliceByKey` callback purity/projection flags and updates [`Self::digest`].
+    #[must_use]
+    pub fn with_key_fn_flags(mut self, key_fn_may_fail: bool, key_proj_identity: bool) -> Self {
+        self.key_fn_may_fail = key_fn_may_fail;
+        self.key_proj_identity = key_proj_identity;
+        self.digest = hash_slice_plan(
+            &self.kind,
+            &self.input_order,
+            &self.output_order,
+            self.order_proven,
+            self.key_fn_may_fail,
+            self.key_proj_identity,
+        );
+        self
     }
 
     /// Constructs a verified positional slice plan preserving `input_order`
@@ -71,15 +97,42 @@ impl RangeSlicePlan {
             .preserve_subsequence()
             .refine_trivial(output_trivial);
         let kind = RangeSliceKind::Positional;
-        let digest = hash_slice_plan(&kind, input_order, &output_order, true);
+        let digest = hash_slice_plan(&kind, input_order, &output_order, true, false, false);
         Self {
             kind,
             input_order: input_order.clone(),
             output_order,
             order_proven: true,
+            key_fn_may_fail: false,
+            key_proj_identity: false,
             rationale: rationale.into(),
             digest,
         }
+    }
+}
+
+/// Widens a refined scalar key type (e.g. `int[x mod 2 == 1]` or `int[1..=5]`)
+/// to its base order-comparable carrier (`int`, `f64`, `bool`, etc.) iteratively.
+pub(crate) fn widen_to_order_carrier(arena: &mut TypeArena, root: TypeId) -> TypeId {
+    let mut work = vec![root];
+    let mut out = Vec::new();
+    while let Some(ty) = work.pop() {
+        match arena.get(ty).cloned() {
+            Some(TypeNode::Int(_)) => out.push(arena.int_ty),
+            Some(TypeNode::BoolLit(_)) => out.push(arena.bool_ty),
+            Some(TypeNode::Float(fd)) => match fd {
+                FloatDomain::F64(_) => out.push(arena.f64_ty),
+                FloatDomain::F32(_) => out.push(arena.f32_ty),
+                _ => out.push(ty),
+            },
+            Some(TypeNode::Union(members)) if !members.is_empty() => work.extend(members),
+            _ => out.push(ty),
+        }
+    }
+    if out.len() == 1 {
+        out[0]
+    } else {
+        arena.union(out)
     }
 }
 
@@ -128,12 +181,14 @@ pub fn check_slice_by_key_requirement(
             let key_id = required_key.cloned().unwrap_or_else(OrderKeyId::identity);
             let kind = RangeSliceKind::KeyOrdered { key_id, dir: None };
             let output_order = SeqOrderFact::Trivial;
-            let digest = hash_slice_plan(&kind, input_order, &output_order, true);
+            let digest = hash_slice_plan(&kind, input_order, &output_order, true, false, false);
             SliceByKeyCheck::Proven(RangeSlicePlan {
                 kind,
                 input_order: SeqOrderFact::Trivial,
                 output_order,
                 order_proven: true,
+                key_fn_may_fail: false,
+                key_proj_identity: false,
                 rationale:
                     "input has static length <= 1; `sliceByKey` order precondition holds vacuously"
                         .to_owned(),
@@ -148,12 +203,14 @@ pub fn check_slice_by_key_requirement(
             let output_order = input_order
                 .preserve_subsequence()
                 .refine_trivial(output_trivial);
-            let digest = hash_slice_plan(&kind, input_order, &output_order, true);
+            let digest = hash_slice_plan(&kind, input_order, &output_order, true, false, false);
             SliceByKeyCheck::Proven(RangeSlicePlan {
                 kind,
                 input_order: input_order.clone(),
                 output_order,
                 order_proven: true,
+                key_fn_may_fail: false,
+                key_proj_identity: false,
                 rationale: format!(
                     "input is statically proven {} by `{}`; `sliceByKey` executes as O(log n) PAM split",
                     rel.dir.as_str(),
@@ -169,7 +226,7 @@ pub fn check_slice_by_key_requirement(
                 dir: None,
             };
             let output_order = SeqOrderFact::Unknown.refine_trivial(output_trivial);
-            let digest = hash_slice_plan(&kind, other, &output_order, false);
+            let digest = hash_slice_plan(&kind, other, &output_order, false, false, false);
             let rationale = format!(
                 "`sliceByKey` requires sequence ordered by `{}`, found {}",
                 req_key.canonical,
@@ -180,6 +237,8 @@ pub fn check_slice_by_key_requirement(
                 input_order: other.clone(),
                 output_order,
                 order_proven: false,
+                key_fn_may_fail: false,
+                key_proj_identity: false,
                 rationale,
                 digest,
             };
@@ -292,6 +351,8 @@ fn hash_slice_plan(
     input: &SeqOrderFact,
     output: &SeqOrderFact,
     order_proven: bool,
+    key_fn_may_fail: bool,
+    key_proj_identity: bool,
 ) -> ContentAddress {
     let mut h = Hasher::new(Domain::Cert);
     h.write_str(SLICE_PLAN_TAG);
@@ -306,5 +367,7 @@ fn hash_slice_plan(
     write_order_fact(&mut h, input);
     write_order_fact(&mut h, output);
     h.write_u8(u8::from(order_proven));
+    h.write_u8(u8::from(key_fn_may_fail));
+    h.write_u8(u8::from(key_proj_identity));
     h.finish()
 }

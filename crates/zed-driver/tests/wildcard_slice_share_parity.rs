@@ -158,12 +158,27 @@ main() -> int = 0;
 "#;
     assert_compile_rejected("top_level_any_atom", top_level_any_atom, "E_TYPE_MISMATCH")?;
 
-    let top_level_neg_ok = r#"
-g() -> !int = "ok";
+    let top_level_neg_rejected = r#"
+g() -> !int = #boom;
 _ = g();
 main() -> int = 1;
 "#;
-    assert_4way("top_level_neg_wildcard_ok", top_level_neg_ok, Some("int:1"))
+    assert_compile_rejected(
+        "top_level_neg_wildcard_rejected",
+        top_level_neg_rejected,
+        "E_TYPE_MISMATCH",
+    )?;
+
+    let top_level_neg_no_atoms_ok = r#"
+g() -> !int & !#_ = "ok";
+_ = g();
+main() -> int = 1;
+"#;
+    assert_4way(
+        "top_level_neg_no_atoms_wildcard_ok",
+        top_level_neg_no_atoms_ok,
+        Some("int:1"),
+    )
 }
 
 #[test]

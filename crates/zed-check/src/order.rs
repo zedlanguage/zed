@@ -9,6 +9,7 @@ use zed_types::TypeId;
 
 mod ast_walk;
 mod check;
+mod check_helpers;
 mod check_slice;
 mod chunk;
 mod discharge;
@@ -21,9 +22,8 @@ mod propagate;
 mod slice_diag;
 
 pub(crate) use ast_walk::{contains_control_or_discarded_stmt, push_expr_children};
-pub(crate) use check::{
-    expected_builtin_method_param_types, try_check_order_field, try_check_order_method,
-};
+pub(crate) use check::{try_check_order_field, try_check_order_method};
+pub(crate) use check_helpers::expected_builtin_method_param_types;
 pub(crate) use check_slice::extract_order_coll_shape;
 pub use chunk::{ChunkByCertificate, ChunkByGrouping, synthesize_chunk_by_cert};
 pub use discharge::{SortPruningDecision, SortPruningPlan, SortRequest, discharge_sort_pruning};

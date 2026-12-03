@@ -159,7 +159,7 @@ fn run_value_or_block_step(
             prefix_discard,
             fact,
             span,
-        } => enter_zir_block(ctx, &stmts, tail, prefix_discard, fact, span, work),
+        } => enter_zir_block(ctx, stmts, tail, prefix_discard, fact, span, work),
         LowerStep::PopDiscard => {
             let _ = vals.pop();
         }

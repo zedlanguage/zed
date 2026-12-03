@@ -407,39 +407,30 @@ impl RtHeap {
     }
 
     /// Returns the element count of a `PamSeq` word in `O(1)`.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn pam_seq_len(&self, word: Word) -> Result<u64, RtError> {
         self.pam_seq_len_inner(word)
     }
-
     /// Reads element `idx` of a `PamSeq` word in `O(log n)` (unretained borrow).
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn pam_seq_get(&self, word: Word, idx: u64) -> Result<Word, RtError> {
         self.pam_seq_get_inner(word, idx)
     }
-
     /// Slices `[lo..hi)` from a borrowed `PamSeq` in `O(log n)` time and space.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn pam_seq_slice(&mut self, word: Word, lo: u64, hi: u64) -> Result<Word, RtError> {
         self.pam_seq_slice_inner(word, lo, hi)
     }
-
     /// Concatenates two borrowed `PamSeq` values in `O(log(n + m))` time and space.
-    ///
     /// # Safety
     /// `a` and `b` must be scalars or live objects owned by `self`.
     pub unsafe fn pam_seq_concat(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.pam_seq_concat_inner(a, b)
     }
-
     /// Computes the exact `i64` sum over `[lo..hi)` of a `PamSeq` in `O(log n)` time.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn pam_seq_range_sum_i64(
@@ -450,35 +441,41 @@ impl RtHeap {
     ) -> Result<Option<i64>, RtError> {
         self.pam_seq_range_sum_i64_inner(word, lo, hi)
     }
-
     /// Collects all borrowed element words of a `PamSeq` into a `Vec`.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn pam_seq_to_vec(&self, word: Word) -> Result<Vec<Word>, RtError> {
         self.pam_seq_to_vec_inner(word)
     }
-
     /// Returns the internal root node word of a `PamSeq` for single-pass `O(log n)` descent.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live `PamSeq` allocated by `self`.
     pub unsafe fn pam_seq_root(&self, word: Word) -> Result<Word, RtError> {
         self.pam_seq_root_inner(word)
     }
-
+    /// Returns the `O(1)` non-atom carrier summary bitmask of a `PamSeq`
+    /// (`1 = int`, `2 = f64`, `4 = internal payload`, `8 = other`; `0 = empty/all-atom`).
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live `PamSeq` allocated by `self`.
+    pub unsafe fn pam_seq_carrier_mask(&self, word: Word) -> Result<u8, RtError> {
+        self.pam_seq_carrier_mask_inner(word)
+    }
+    /// Returns the leftmost non-atom element word of a `PamSeq` in `O(log n)` time
+    /// (`Ok(None)` in `O(1)` when empty or all-atom).
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live `PamSeq` allocated by `self`.
+    pub unsafe fn pam_seq_first_non_atom(&self, word: Word) -> Result<Option<Word>, RtError> {
+        self.pam_seq_first_non_atom_inner(word)
+    }
     /// Inspects one `PamSeqNode` during single-pass `O(log n)` descent, returning
     /// `(val, left, right, left_subtree_len)`.
-    ///
     /// # Safety
     /// `node` must be `Word::unit()` or a live `PamSeqNode` reachable from `self`.
     pub unsafe fn pam_seq_step(&self, node: Word) -> Option<(Word, Word, Word, u64)> {
         self.pam_seq_step_inner(node)
     }
-
     /// Computes persistent structural `diff` over two borrowed `PMap`s skipping shared
     /// subtrees in `O(1)` via physical pointer identity.
-    ///
     /// # Safety
     /// `old_map` and `new_map` must be live `ObjTag::PMap` objects owned by `self`.
     pub unsafe fn pmap_struct_diff(

@@ -85,8 +85,13 @@ pub struct PamSeqNodeBody {
     pub sum_i64: i64,
     /// `1` iff every element in this subtree is an inline `i64` with non-overflowing sum.
     pub has_i64: u8,
+    /// Bitmask of non-atom value carriers present in this subtree:
+    /// bit 0 (`1`) = `Int`/`BigInt`, bit 1 (`2`) = `F64`,
+    /// bit 2 (`4`) = internal tagged payload (e.g. `Rat`), bit 3 (`8`) = other non-atom.
+    /// User atoms (`tag::ATOM` or user `ObjTag::AtomPayload`) contribute `0`.
+    pub carrier_mask: u8,
     /// Explicit zero padding for 8-byte alignment.
-    pub pad: [u8; 7],
+    pub pad: [u8; 6],
 }
 
 /// Flag indicating an inclusive upper/lower bound (`start..=end`).

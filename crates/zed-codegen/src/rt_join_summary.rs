@@ -76,7 +76,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_range_summary_hinted_owned(
                 return Word::atom(at.out_of_bounds);
             };
             if lo >= hi {
-                return empty_pam_seq_identity(c, at, seq, len, carrier_hint);
+                return empty_pam_seq_identity(c, at, seq, carrier_hint);
             }
             if let Ok(Some(sum)) = c.heap.pam_seq_range_sum_i64(seq, lo as u64, hi as u64) {
                 return Word::int(sum);
@@ -139,27 +139,32 @@ fn empty_identity_from_hint(c: &mut RtContext, at: &AtomTable, carrier_hint: u8)
 
 #[expect(
     unsafe_code,
-    reason = "O(log n) zero-alloc carrier probe on PamSeq for empty rangeSummary"
+    reason = "O(1) summary / O(log n) single-pass carrier probe on PamSeq for empty rangeSummary"
 )]
 unsafe fn empty_pam_seq_identity(
     c: &mut RtContext,
     at: &AtomTable,
     seq: Word,
-    len: usize,
     carrier_hint: u8,
 ) -> Word {
-    // SAFETY: Caller verified `seq` is a live `ObjTag::PamSeq` of length `len`.
+    // SAFETY: Caller verified `seq` is a live `ObjTag::PamSeq`.
     unsafe {
-        for idx in 0..len {
-            let Ok(w) = c.heap.pam_seq_get(seq, idx as u64) else {
-                return Word::atom(at.type_mismatch);
-            };
-            if user_atom_id_of(c, w).is_some() {
-                continue;
-            }
-            return empty_identity_for_word(c, at, w);
+        if carrier_hint != 0 {
+            return empty_identity_from_hint(c, at, carrier_hint);
         }
-        empty_identity_from_hint(c, at, carrier_hint)
+        let Ok(mask) = c.heap.pam_seq_carrier_mask(seq) else {
+            return Word::atom(at.type_mismatch);
+        };
+        match mask {
+            0 => empty_identity_from_hint(c, at, 0),
+            1 => Word::int(0),
+            2 => Word::f64(-0.0),
+            _ => match c.heap.pam_seq_first_non_atom(seq) {
+                Ok(Some(w)) => empty_identity_for_word(c, at, w),
+                Ok(None) => empty_identity_from_hint(c, at, 0),
+                Err(_) => Word::atom(at.type_mismatch),
+            },
+        }
     }
 }
 

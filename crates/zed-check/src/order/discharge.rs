@@ -146,6 +146,42 @@ pub(crate) fn force_stable_sort_plan(
     }
 }
 
+/// Builds a sound `StableSort` plan whose output order is `Unknown` (or `Trivial`
+/// when `input_order` is trivial) when a 2-arg callback may depend on pre-sort
+/// positions/keys and therefore cannot establish a reusable sequence order.
+pub(crate) fn force_stable_sort_unknown_order(
+    input_order: &SeqOrderFact,
+    req: &SortRequest,
+    rationale: impl Into<String>,
+) -> SortPruningPlan {
+    let decision = SortPruningDecision::StableSort;
+    let output_order = if input_order.is_trivial() {
+        SeqOrderFact::Trivial
+    } else {
+        SeqOrderFact::Unknown
+    };
+    let digest = hash_sort_plan(
+        decision,
+        input_order,
+        &output_order,
+        &req.key_id,
+        req.dir,
+        req.require_stable,
+        None,
+    );
+    SortPruningPlan {
+        decision,
+        input_order: input_order.clone(),
+        output_order,
+        requested_key: req.key_id.clone(),
+        requested_dir: req.dir,
+        require_stable: req.require_stable,
+        monotonicity_witness: None,
+        rationale: rationale.into(),
+        digest,
+    }
+}
+
 /// Discharges static sort pruning for `req` given `input_order`.
 #[must_use]
 pub fn discharge_sort_pruning(input_order: &SeqOrderFact, req: &SortRequest) -> SortPruningPlan {

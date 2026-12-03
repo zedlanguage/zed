@@ -10,6 +10,11 @@ use crate::heap_coll::PamSeqNodeBody;
 use crate::word::Word;
 
 const MAX_SEQ_DEPTH: usize = 160;
+const PAM_CARRIER_INT: u8 = 1;
+const PAM_CARRIER_F64: u8 = 2;
+const PAM_CARRIER_INTERNAL_PAYLOAD: u8 = 4;
+const PAM_CARRIER_OTHER: u8 = 8;
+const RESERVED_INTERNAL_ATOM_MIN: u32 = u32::MAX - 3;
 
 impl RtHeap {
     /// Allocates an empty persistent `WB(3, 2)` sequence (`ObjTag::PamSeq`).
@@ -26,6 +31,41 @@ impl RtHeap {
             }
             None => (0, 0, true),
         }
+    }
+
+    #[inline]
+    fn pam_seq_node_carrier_mask(&self, node: Word) -> u8 {
+        match Self::opt_ptr(node) {
+            Some(ptr) => self.pam_seq_node_ref(ptr).carrier_mask,
+            None => 0,
+        }
+    }
+
+    fn pam_seq_word_carrier_mask(&self, word: Word) -> u8 {
+        if word.as_int().is_some() {
+            return PAM_CARRIER_INT;
+        }
+        if word.as_f64().is_some() {
+            return PAM_CARRIER_F64;
+        }
+        if word.as_atom().is_some() {
+            return 0;
+        }
+        if let Some(ptr) = Self::opt_ptr(word) {
+            let hdr = self.header_ref(ptr);
+            return match hdr.tag {
+                ObjTag::BigInt => PAM_CARRIER_INT,
+                ObjTag::AtomPayload => {
+                    if hdr.len >= RESERVED_INTERNAL_ATOM_MIN {
+                        PAM_CARRIER_INTERNAL_PAYLOAD
+                    } else {
+                        0
+                    }
+                }
+                _ => PAM_CARRIER_OTHER,
+            };
+        }
+        PAM_CARRIER_OTHER
     }
 
     /// Allocates one `ObjTag::PamSeqNode` taking ownership of `(val, left, right)`.
@@ -71,6 +111,9 @@ impl RtHeap {
                 return Err(err);
             }
         };
+        let carrier_mask = self.pam_seq_node_carrier_mask(left)
+            | self.pam_seq_word_carrier_mask(val)
+            | self.pam_seq_node_carrier_mask(right);
         Self::write_pam_seq_node_at(
             ptr,
             PamSeqNodeBody {
@@ -80,7 +123,8 @@ impl RtHeap {
                 size,
                 sum_i64,
                 has_i64,
-                pad: [0; 7],
+                carrier_mask,
+                pad: [0; 6],
             },
         );
         Ok(Self::word_from_ptr(ptr))
@@ -156,6 +200,32 @@ impl RtHeap {
     pub(crate) fn pam_seq_root_inner(&self, word: Word) -> Result<Word, RtError> {
         let (_, root) = self.tree_wrapper_root(word, ObjTag::PamSeq)?;
         Ok(root)
+    }
+
+    /// Returns the `O(1)` non-atom carrier summary bitmask of a `PamSeq`.
+    pub(crate) fn pam_seq_carrier_mask_inner(&self, word: Word) -> Result<u8, RtError> {
+        let (_, root) = self.tree_wrapper_root(word, ObjTag::PamSeq)?;
+        Ok(self.pam_seq_node_carrier_mask(root))
+    }
+
+    /// Returns the leftmost non-atom element word of a `PamSeq` in `O(log n)`
+    /// single-pass tree descent (`Ok(None)` in `O(1)` if empty or all-atom).
+    pub(crate) fn pam_seq_first_non_atom_inner(&self, word: Word) -> Result<Option<Word>, RtError> {
+        let (_, mut cur) = self.tree_wrapper_root(word, ObjTag::PamSeq)?;
+        while let Some(ptr) = Self::opt_ptr(cur) {
+            let b = self.pam_seq_node_ref(ptr);
+            if b.carrier_mask == 0 {
+                return Ok(None);
+            }
+            if self.pam_seq_node_carrier_mask(b.left) != 0 {
+                cur = b.left;
+            } else if self.pam_seq_word_carrier_mask(b.val) != 0 {
+                return Ok(Some(b.val));
+            } else {
+                cur = b.right;
+            }
+        }
+        Ok(None)
     }
 
     /// Inspects one `PamSeqNode` during a single-pass `O(log n)` tree descent,

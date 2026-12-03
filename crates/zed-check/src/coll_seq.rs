@@ -51,6 +51,9 @@ pub(crate) fn try_check_coll_field(
             require_finite(env, interner, fname, pure, span);
             (CollectionOp::MapValues, env.arena.array(val))
         }
+        (TypeNode::Union(members), "len" | "count") => {
+            classify_homogeneous_coll_union(env, interner, &members, fname, span)?
+        }
         _ => return None,
     };
     env.coll_ops.insert(id, cop);
@@ -72,7 +75,8 @@ pub(crate) fn try_check_prelude_len(
     span: Span,
 ) -> Option<TypeId> {
     let atoms = extract_atoms(&mut env.arena, arg_ty);
-    let pure = without_atoms(&mut env.arena, arg_ty);
+    let raw_pure = without_atoms(&mut env.arena, arg_ty);
+    let pure = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
     let (cop, res) = match env.arena.get(pure).cloned()? {
         TypeNode::Array { len, .. } => (
@@ -89,6 +93,9 @@ pub(crate) fn try_check_prelude_len(
             require_finite(env, interner, "len", pure, span);
             (CollectionOp::RangeLen, non_neg)
         }
+        TypeNode::Union(members) => {
+            classify_homogeneous_coll_union(env, interner, &members, "len", span)?
+        }
         _ => return None,
     };
     env.coll_ops.insert(call_id, cop);
@@ -97,6 +104,49 @@ pub(crate) fn try_check_prelude_len(
     } else {
         env.arena.union([res, atoms])
     })
+}
+
+pub(crate) fn classify_homogeneous_coll_union(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    members: &[TypeId],
+    op_name: &str,
+    span: Span,
+) -> Option<(CollectionOp, TypeId)> {
+    if members.is_empty() {
+        return None;
+    }
+    let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
+    let first = env.arena.get(members[0]).cloned()?;
+    match first {
+        TypeNode::Array { .. } => {
+            let mut len_tys = Vec::with_capacity(members.len());
+            for &m in members {
+                let Some(TypeNode::Array { len, .. }) = env.arena.get(m).cloned() else {
+                    return None;
+                };
+                len_tys.push(len.map_or(non_neg, |d| env.arena.int_domain(d)));
+            }
+            Some((CollectionOp::ArrayLen, env.arena.union(len_tys)))
+        }
+        TypeNode::Set(_) => members
+            .iter()
+            .all(|&m| matches!(env.arena.get(m), Some(TypeNode::Set(_))))
+            .then_some((CollectionOp::SetLen, non_neg)),
+        TypeNode::Range { .. } => {
+            if !members
+                .iter()
+                .all(|&m| matches!(env.arena.get(m), Some(TypeNode::Range { .. })))
+            {
+                return None;
+            }
+            for &m in members {
+                require_finite(env, interner, op_name, m, span);
+            }
+            Some((CollectionOp::RangeLen, non_neg))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn check_bytes_method(

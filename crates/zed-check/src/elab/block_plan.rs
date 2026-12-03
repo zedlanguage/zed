@@ -55,14 +55,73 @@ pub(crate) fn expr_always_returns(ast: &AstArena, root: ExprId) -> bool {
     true
 }
 
+/// Zero-copy slice handle into an [`Expr::Block`]'s statement list in [`AstArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockStmtSlice {
+    pub(crate) block_expr: ExprId,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+impl BlockStmtSlice {
+    pub(crate) fn full(ast: &AstArena, block_expr: ExprId) -> Self {
+        let end = match ast.expr(block_expr) {
+            Some(Expr::Block { stmts, .. }) => stmts.len(),
+            _ => 0,
+        };
+        Self {
+            block_expr,
+            start: 0,
+            end,
+        }
+    }
+
+    pub(crate) fn resolve(self, ast: &AstArena) -> &[StmtId] {
+        match ast.expr(self.block_expr) {
+            Some(Expr::Block { stmts, .. }) => {
+                let hi = self.end.min(stmts.len());
+                let lo = self.start.min(hi);
+                &stmts[lo..hi]
+            }
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn subrange(self, rel_start: usize, rel_end: usize) -> Self {
+        let start = self.start.saturating_add(rel_start).min(self.end);
+        let end = self.start.saturating_add(rel_end).min(self.end);
+        Self {
+            block_expr: self.block_expr,
+            start,
+            end: end.max(start),
+        }
+    }
+
+    pub(crate) fn suffix_from(self, rel_start: usize) -> Self {
+        self.subrange(rel_start, self.end.saturating_sub(self.start))
+    }
+
+    pub(crate) const fn empty(block_expr: ExprId) -> Self {
+        Self {
+            block_expr,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    pub(crate) const fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+}
+
 /// Branch body representation shared by regular `if` and guard-clause blocks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum BranchSpec {
     /// A single AST expression.
     Expr(ExprId),
     /// Remaining block statements plus optional tail expression.
     Seq {
-        stmts: Vec<StmtId>,
+        stmts: BlockStmtSlice,
         tail: Option<ExprId>,
         prefix_discard: Option<ExprId>,
         span: Span,
@@ -75,7 +134,7 @@ pub(crate) enum BranchSpec {
 /// early returns or lowering dead statements after `return`.
 pub(crate) struct BlockPlan {
     /// Prefix statements executed before the block's terminating construct.
-    pub(crate) prefix_stmts: Vec<StmtId>,
+    pub(crate) prefix_stmts: BlockStmtSlice,
     /// Terminating construct (optional tail expr, direct return, or guard `if`).
     pub(crate) ending: BlockEnding,
 }
@@ -100,7 +159,7 @@ pub(crate) enum BlockEnding {
         value_expr: ExprId,
         targets: Vec<BindTarget>,
         wild_tuple_slots: Option<Vec<usize>>,
-        rest_stmts: Vec<StmtId>,
+        rest_stmts: BlockStmtSlice,
         tail: Option<ExprId>,
         stmt_span: Span,
     },
@@ -175,7 +234,7 @@ pub(crate) fn wild_tuple_atom_slots(
 pub(crate) fn plan_block_with_types(
     ast: &AstArena,
     typed: &TypedUnit,
-    stmts: &[StmtId],
+    stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     prefix_discard: Option<ExprId>,
     span: Span,
@@ -186,7 +245,7 @@ pub(crate) fn plan_block_with_types(
         return (
             None,
             BlockPlan {
-                prefix_stmts: Vec::new(),
+                prefix_stmts: BlockStmtSlice::empty(stmts.block_expr),
                 ending: guard_single_discard(
                     pe,
                     Vec::new(),
@@ -197,13 +256,13 @@ pub(crate) fn plan_block_with_types(
             },
         );
     }
-    let mut prefix = Vec::with_capacity(stmts.len());
-    for (i, &sid) in stmts.iter().enumerate() {
+    let slice = stmts.resolve(ast);
+    for (i, &sid) in slice.iter().enumerate() {
         let Some(stmt) = ast.stmt(sid) else {
             continue;
         };
         let sspan = ast.stmt_span(sid).unwrap_or(span);
-        let rest = &stmts[i + 1..];
+        let rest = stmts.suffix_from(i + 1);
         let ending = match stmt {
             Stmt::Return(_) => Some(BlockEnding::DirectReturn(sid)),
             Stmt::Expr(eid) => try_plan_diverging_expr(ast, *eid, rest, tail, span).or_else(|| {
@@ -234,17 +293,16 @@ pub(crate) fn plan_block_with_types(
             return (
                 prefix_discard,
                 BlockPlan {
-                    prefix_stmts: prefix,
+                    prefix_stmts: stmts.subrange(0, i),
                     ending,
                 },
             );
         }
-        prefix.push(sid);
     }
     (
         prefix_discard,
         BlockPlan {
-            prefix_stmts: prefix,
+            prefix_stmts: stmts,
             ending: BlockEnding::Tail(tail),
         },
     )
@@ -253,7 +311,7 @@ pub(crate) fn plan_block_with_types(
 fn guard_single_discard(
     value_expr: ExprId,
     targets: Vec<BindTarget>,
-    rest_stmts: &[StmtId],
+    rest_stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     stmt_span: Span,
 ) -> BlockEnding {
@@ -261,7 +319,7 @@ fn guard_single_discard(
         value_expr,
         targets,
         wild_tuple_slots: None,
-        rest_stmts: rest_stmts.to_vec(),
+        rest_stmts,
         tail,
         stmt_span,
     }
@@ -271,7 +329,7 @@ fn try_plan_bind_discard(
     typed: &TypedUnit,
     targets: &[BindTarget],
     value: ExprId,
-    rest: &[StmtId],
+    rest: BlockStmtSlice,
     tail: Option<ExprId>,
     stmt_span: Span,
 ) -> Option<BlockEnding> {
@@ -293,7 +351,7 @@ fn try_plan_bind_discard(
             value_expr: value,
             targets: targets.to_vec(),
             wild_tuple_slots: Some(wild_slots),
-            rest_stmts: rest.to_vec(),
+            rest_stmts: rest,
             tail,
             stmt_span,
         });
@@ -307,51 +365,47 @@ fn try_plan_bind_discard(
 #[must_use]
 pub(crate) fn plan_block(
     ast: &AstArena,
-    stmts: &[StmtId],
+    stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     span: Span,
 ) -> BlockPlan {
-    let mut prefix = Vec::with_capacity(stmts.len());
-    for (i, &sid) in stmts.iter().enumerate() {
+    let slice = stmts.resolve(ast);
+    for (i, &sid) in slice.iter().enumerate() {
         let Some(stmt) = ast.stmt(sid) else {
             continue;
         };
+        let rest = stmts.suffix_from(i + 1);
         match stmt {
             Stmt::Return(_) => {
                 return BlockPlan {
-                    prefix_stmts: prefix,
+                    prefix_stmts: stmts.subrange(0, i),
                     ending: BlockEnding::DirectReturn(sid),
                 };
             }
             Stmt::Expr(eid) => {
-                if let Some(ending) =
-                    try_plan_diverging_expr(ast, *eid, &stmts[i + 1..], tail, span)
-                {
+                if let Some(ending) = try_plan_diverging_expr(ast, *eid, rest, tail, span) {
                     return BlockPlan {
-                        prefix_stmts: prefix,
+                        prefix_stmts: stmts.subrange(0, i),
                         ending,
                     };
                 }
-                prefix.push(sid);
             }
             Stmt::Decl(raw_did) => {
                 let inner_id = unwrap_annotated(ast, *raw_did);
                 if let Some(Decl::Expr(eid)) = ast.decl(inner_id)
-                    && let Some(ending) =
-                        try_plan_diverging_expr(ast, *eid, &stmts[i + 1..], tail, span)
+                    && let Some(ending) = try_plan_diverging_expr(ast, *eid, rest, tail, span)
                 {
                     return BlockPlan {
-                        prefix_stmts: prefix,
+                        prefix_stmts: stmts.subrange(0, i),
                         ending,
                     };
                 }
-                prefix.push(sid);
             }
-            _ => prefix.push(sid),
+            _ => {}
         }
     }
     BlockPlan {
-        prefix_stmts: prefix,
+        prefix_stmts: stmts,
         ending: BlockEnding::Tail(tail),
     }
 }
@@ -359,7 +413,7 @@ pub(crate) fn plan_block(
 fn try_plan_diverging_expr(
     ast: &AstArena,
     eid: ExprId,
-    rest_stmts: &[StmtId],
+    rest_stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     span: Span,
 ) -> Option<BlockEnding> {
@@ -376,7 +430,7 @@ fn try_plan_diverging_expr(
         }
         if then_ret {
             let rest = BranchSpec::Seq {
-                stmts: rest_stmts.to_vec(),
+                stmts: rest_stmts,
                 tail,
                 prefix_discard: *else_branch,
                 span,
@@ -392,7 +446,7 @@ fn try_plan_diverging_expr(
             && else_ret
         {
             let rest = BranchSpec::Seq {
-                stmts: rest_stmts.to_vec(),
+                stmts: rest_stmts,
                 tail,
                 prefix_discard: Some(*then_branch),
                 span,

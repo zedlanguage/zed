@@ -4,14 +4,17 @@
 use std::collections::BTreeMap;
 
 use zed_intern::SymId;
+use zed_num::Int;
 
+use crate::coll_prims::take_n;
+use crate::diff_eq::{KeySliceBounds, SliceStop};
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::{DiscardDecision, LazyFamilyNode};
 use crate::family_demand::gen_key_to_frame_index;
 use crate::port::PureRegionKind;
-use crate::term::{DiscardMode, TermId};
-use crate::value::{FamilyId, Value};
+use crate::term::{DiscardMode, Prim, TermId};
+use crate::value::{FamilyId, IntRange, Value, merge_failure_atoms};
 
 struct DiscardSubFrame {
     iter: std::collections::btree_map::IntoIter<Value, Value>,
@@ -96,7 +99,7 @@ impl EvalSession<'_, '_> {
             };
             let mut full_path = cur.prefix.clone();
             full_path.push(k.clone());
-            let kp_val = Value::KeyPath(full_path.clone());
+            let kp_val = Value::Tuple(full_path.clone());
             let res = self.eval_entry_body(
                 PureRegionKind::Discard,
                 cap_fid,
@@ -210,5 +213,174 @@ pub(crate) fn decision_to_value(dec: &DiscardDecision, not_found: SymId) -> Valu
     match dec {
         DiscardDecision::Drop => Value::atom(not_found),
         DiscardDecision::Keep(v) | DiscardDecision::Boundary(v) => v.clone(),
+    }
+}
+
+pub(crate) fn check_slice_by_key_atoms(
+    coll: &Value,
+    rest: &[Value],
+    atoms: crate::error::BuiltinAtoms,
+) -> Option<Value> {
+    let mut found: Vec<Value> = rest.iter().filter(|v| v.is_atom()).cloned().collect();
+    if coll.is_atom() {
+        found.insert(0, coll.clone());
+    }
+    (!found.is_empty()).then(|| merge_failure_atoms(found, atoms))
+}
+
+pub(crate) fn parse_key_slice_args(
+    mut rest: Vec<Value>,
+    has_key_fn: bool,
+    is_range: bool,
+    inclusive_hi: bool,
+    desc: bool,
+    prim: Prim,
+) -> Result<(KeySliceBounds, Option<Value>), KernelError> {
+    let key_fn = if has_key_fn {
+        Some(rest.pop().ok_or(KernelError::TypeMismatch { prim })?)
+    } else {
+        None
+    };
+    if is_range {
+        let [rng] = take_n::<1>(rest, prim)?;
+        let Value::Range(ref r) = rng else {
+            return Err(KernelError::TypeMismatch { prim });
+        };
+        Ok((
+            KeySliceBounds {
+                lo: Value::Int(r.start.clone()),
+                hi: r.end.clone().map(Value::Int),
+                inclusive_hi: r.inclusive,
+                desc,
+            },
+            key_fn,
+        ))
+    } else {
+        let [lo, hi] = take_n::<2>(rest, prim)?;
+        Ok((
+            KeySliceBounds {
+                lo,
+                hi: Some(hi),
+                inclusive_hi,
+                desc,
+            },
+            key_fn,
+        ))
+    }
+}
+
+impl EvalSession<'_, '_> {
+    pub(crate) fn as_range_val(&self, coll: &Value) -> Option<IntRange> {
+        match coll {
+            Value::Range(r) => Some(r.clone()),
+            Value::Lazy(fid) => match self.families.get(*fid) {
+                Some(LazyFamilyNode::Range(r)) => Some(r.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn slice_pvec_by_key(
+        &mut self,
+        root: u32,
+        bounds: &KeySliceBounds,
+        key_fn: Option<&Value>,
+    ) -> Result<EvalOutcome, EvalBreak> {
+        let n = self.families.pvecs.len(root);
+        if n == 0 {
+            return Ok(EvalOutcome::Value(self.make_pvec(Vec::new())));
+        }
+        let res = self.bsearch_seq_bounds(n, bounds, key_fn, |s, idx| {
+            let v = s
+                .families
+                .pvecs
+                .get(root, idx)
+                .cloned()
+                .unwrap_or(Value::Unit);
+            (
+                Value::Int(Int::from(i64::try_from(idx).unwrap_or(i64::MAX))),
+                v,
+            )
+        });
+        match res {
+            Ok((s, e)) => {
+                let sliced = self.families.pvecs.slice(root, s, e);
+                Ok(EvalOutcome::Value(Value::Lazy(
+                    self.families.alloc_pvec(sliced),
+                )))
+            }
+            Err(SliceStop::Early(o)) => Ok(o),
+            Err(SliceStop::Break(b)) => Err(b),
+        }
+    }
+
+    pub(crate) fn slice_range_by_key(
+        &mut self,
+        rng: &IntRange,
+        bounds: &KeySliceBounds,
+        key_fn: Option<&Value>,
+    ) -> Result<EvalOutcome, EvalBreak> {
+        let Some(ref r_end) = rng.end else {
+            return Err(KernelError::UnboundedFamily("sliceByKey").into());
+        };
+        let r_end_excl = if rng.inclusive {
+            r_end.add(&Int::one())
+        } else {
+            r_end.clone()
+        };
+        if r_end_excl <= rng.start {
+            return Ok(EvalOutcome::Value(self.make_pvec(Vec::new())));
+        }
+        if !bounds.desc
+            && key_fn.is_none()
+            && let Value::Int(ref lo_i) = bounds.lo
+            && matches!(bounds.hi, None | Some(Value::Int(_)))
+        {
+            let lo = rng.start.clone().max(lo_i.clone());
+            let hi = match &bounds.hi {
+                Some(Value::Int(hi_i)) => r_end_excl.min(if bounds.inclusive_hi {
+                    hi_i.add(&Int::one())
+                } else {
+                    hi_i.clone()
+                }),
+                _ => r_end_excl,
+            };
+            return Ok(EvalOutcome::Value(self.make_int_range_pvec(lo, hi)));
+        }
+        let n = r_end_excl
+            .sub(&rng.start)
+            .to_i64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(KernelError::UnboundedFamily("sliceByKey"))?;
+        let start_val = rng.start.clone();
+        let res = self.bsearch_seq_bounds(n, bounds, key_fn, |_s, idx| {
+            let off = Int::from(i64::try_from(idx).unwrap_or(i64::MAX));
+            let v = Value::Int(start_val.add(&off));
+            (v.clone(), v)
+        });
+        match res {
+            Ok((s, e)) => {
+                let lo = rng
+                    .start
+                    .add(&Int::from(i64::try_from(s).unwrap_or(i64::MAX)));
+                let hi = rng
+                    .start
+                    .add(&Int::from(i64::try_from(e).unwrap_or(i64::MAX)));
+                Ok(EvalOutcome::Value(self.make_int_range_pvec(lo, hi)))
+            }
+            Err(SliceStop::Early(o)) => Ok(o),
+            Err(SliceStop::Break(b)) => Err(b),
+        }
+    }
+
+    fn make_int_range_pvec(&mut self, mut cur: Int, hi_excl: Int) -> Value {
+        let one = Int::one();
+        let mut out = Vec::new();
+        while cur < hi_excl {
+            out.push(Value::Int(cur.clone()));
+            cur = cur.add(&one);
+        }
+        self.make_pvec(out)
     }
 }

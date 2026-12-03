@@ -12,7 +12,8 @@ use zed_rt::{ObjTag, RtContext, Word, builtin_atom};
 use crate::abi_map::AtomTable;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
 use crate::rt_join_seq::{
-    closure_arity, cmp_words_canon, conv_err_word, extract_seq_words_res, invoke_closure_borrowed,
+    closure_arity, cmp_words_canon, conv_err_word, extract_seq_words_res, extract_sorted_kv_res,
+    invoke_closure_borrowed,
 };
 pub(crate) use crate::rt_join_seq_slice::zed_jit_seq_slice_by_key_owned;
 use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
@@ -54,8 +55,8 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_sort_owned(
         if (flags & SORT_FLAG_REVERSE_ONLY) != 0 {
             return eval_reverse_only(c, at, coll);
         }
-        let elems = match extract_seq_words_res(c, coll) {
-            Ok(elems) => elems,
+        let entries = match extract_sorted_kv_res(c, coll) {
+            Ok(entries) => entries,
             Err(err) => return conv_err_word(at, err),
         };
         let kf_opt = if (flags & SORT_FLAG_HAS_KEY_FN) != 0 {
@@ -66,7 +67,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_sort_owned(
         } else {
             None
         };
-        sort_elems_stable(c, at, &elems, kf_opt, (flags & SORT_FLAG_DESC) != 0)
+        sort_elems_stable(c, at, &entries, kf_opt, (flags & SORT_FLAG_DESC) != 0)
     }
 }
 
@@ -77,18 +78,18 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_sort_owned(
 unsafe fn sort_elems_stable(
     c: &mut RtContext,
     at: &AtomTable,
-    elems: &[Word],
+    entries: &[(Word, Word)],
     kf_opt: Option<Word>,
     desc: bool,
 ) -> Word {
-    // SAFETY: Caller guarantees `elems` and `kf_opt` are live words in `c.heap`.
+    // SAFETY: Caller guarantees `entries` and `kf_opt` are live words in `c.heap`.
     unsafe {
         let mut owned_keys: Vec<Word> = Vec::new();
-        let mut keyed: Vec<(Word, Word)> = Vec::with_capacity(elems.len());
+        let mut keyed: Vec<(Word, Word)> = Vec::with_capacity(entries.len());
         if let Some(kf) = kf_opt {
             let two_arg = closure_arity(c, kf) == Some(2);
-            for (idx, &elem) in elems.iter().enumerate() {
-                let key = invoke_key_fn(c, at, kf, two_arg, idx, elem);
+            for &(key_w, elem) in entries {
+                let key = invoke_key_fn(c, at, kf, two_arg, key_w, elem);
                 if user_atom_id_of(c, key).is_some() {
                     release_items(c, &owned_keys);
                     return key;
@@ -97,7 +98,7 @@ unsafe fn sort_elems_stable(
                 keyed.push((key, elem));
             }
         } else {
-            for &elem in elems {
+            for &(_, elem) in entries {
                 keyed.push((elem, elem));
             }
         }
@@ -114,21 +115,20 @@ unsafe fn sort_elems_stable(
 
 #[expect(
     unsafe_code,
-    reason = "invoking 1-arg or 2-arg key closure on borrowed element"
+    reason = "invoking 1-arg or 2-arg key closure on borrowed (key, element) pair"
 )]
 pub(crate) unsafe fn invoke_key_fn(
     c: &mut RtContext,
     at: &AtomTable,
     kf: Word,
     two_arg: bool,
-    idx: usize,
+    key_w: Word,
     elem: Word,
 ) -> Word {
-    // SAFETY: Caller guarantees `kf` and `elem` live in `c.heap`.
+    // SAFETY: Caller guarantees `kf`, `key_w`, and `elem` live in `c.heap`.
     unsafe {
         if two_arg {
-            let idx_w = Word::int(i64::try_from(idx).unwrap_or(i64::MAX));
-            invoke_closure_borrowed(c, at, kf, &[idx_w, elem])
+            invoke_closure_borrowed(c, at, kf, &[key_w, elem])
         } else {
             invoke_closure_borrowed(c, at, kf, &[elem])
         }
@@ -178,8 +178,8 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_chunk_by_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, at, &[coll, kf]) {
             return merged;
         }
-        let elems = match extract_seq_words_res(c, coll) {
-            Ok(elems) => elems,
+        let entries = match extract_sorted_kv_res(c, coll) {
+            Ok(entries) => entries,
             Err(err) => return conv_err_word(at, err),
         };
         let two_arg = closure_arity(c, kf) == Some(2);
@@ -187,8 +187,8 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_chunk_by_owned(
         let mut owned_keys: Vec<Word> = Vec::new();
         let mut cur_key: Option<Word> = None;
         let mut cur_run: Vec<Word> = Vec::new();
-        for (idx, &elem) in elems.iter().enumerate() {
-            let key = invoke_key_fn(c, at, kf, two_arg, idx, elem);
+        for &(key_w, elem) in &entries {
+            let key = invoke_key_fn(c, at, kf, two_arg, key_w, elem);
             if user_atom_id_of(c, key).is_some() {
                 release_items(c, &owned_keys);
                 release_items(c, &chunk_words);
@@ -244,4 +244,39 @@ unsafe fn flush_chunk_run(
             Err(_) => false,
         }
     }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "allocating clamped integer slice PamSeq in RtHeap"
+)]
+pub(crate) unsafe fn alloc_clamped_int_seq(
+    c: &mut RtContext,
+    at: &AtomTable,
+    lo: i128,
+    hi_excl: i128,
+) -> Word {
+    if hi_excl <= lo {
+        return or_rt_err(at, c.heap.alloc_pam_seq_empty());
+    }
+    let Ok(len) = usize::try_from(hi_excl - lo) else {
+        return Word::atom(at.alloc_failed);
+    };
+    if let Some(lim) = c.heap.memory_limit() {
+        let need = (len as u64).saturating_mul(std::mem::size_of::<Word>() as u64);
+        if c.heap.stats().live_bytes.saturating_add(need) > lim {
+            return Word::atom(at.alloc_failed);
+        }
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() {
+        return Word::atom(at.alloc_failed);
+    }
+    let mut cur = lo as i64;
+    for _ in 0..len {
+        out.push(Word::int(cur));
+        cur = cur.wrapping_add(1);
+    }
+    // SAFETY: All words in `out` are inline scalar integers.
+    unsafe { or_rt_err(at, c.heap.alloc_pam_seq(&out)) }
 }

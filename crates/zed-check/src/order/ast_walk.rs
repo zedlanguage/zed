@@ -2,17 +2,13 @@
 //! soundness: lambda control-flow rejection, callable early-return collection,
 //! callback-atom scanning, and closed order-key export validation (`R3-02b2`).
 
-use std::cmp::Ordering;
-
-use zed_num::Int;
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_syntax::ast::{AstArena, Expr, ExprId, Stmt};
 use zed_types::extract_atoms;
 
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
-use crate::lit::parse_int_lexeme;
-use crate::order::lattice::{OrderDir, OrderKeyId, OrderRelation, SeqOrderFact};
+use crate::order::lattice::SeqOrderFact;
 
 /// Pushes every direct child expression of `expr` within the same callable
 /// return scope onto `stack` (100% exhaustive on [`Expr`], skipping nested
@@ -237,6 +233,75 @@ pub(crate) fn callback_body_has_atoms(env: &mut TypeEnv, ast: &AstArena, key_exp
     false
 }
 
+/// Returns `true` iff `root` (including nested blocks, local declarations, and
+/// nested capturing lambdas) may reference `(param_sym, param_def)`.
+pub(crate) fn expr_uses_param(
+    inputs: &CheckInputs<'_>,
+    root: ExprId,
+    param_sym: zed_intern::SymId,
+    param_def: Option<DefId>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = inputs.ast.expr(eid) else {
+            continue;
+        };
+        match expr {
+            Expr::Name(sym) => {
+                if let (Some(pd), Some(ed)) = (
+                    param_def,
+                    crate::witness::resolved_expr_def(inputs.resolved, eid),
+                ) {
+                    if pd == ed {
+                        return true;
+                    }
+                } else if *sym == param_sym {
+                    return true;
+                }
+            }
+            Expr::Lambda { params, body } => {
+                if param_def.is_some() || !params.iter().any(|p| p.name == param_sym) {
+                    stack.push(*body);
+                }
+            }
+            Expr::Block { stmts, tail } => {
+                stack.extend(tail.iter().copied());
+                for &sid in stmts {
+                    match inputs.ast.stmt(sid) {
+                        Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
+                        Some(Stmt::Decl(_)) => return true,
+                        Some(stmt) => push_stmt_non_return_exprs(stmt, &mut stack),
+                        None => {}
+                    }
+                }
+            }
+            Expr::Call { callee, args } => {
+                if args
+                    .iter()
+                    .any(|a| a.value.is_none() && a.label == Some(param_sym))
+                {
+                    return true;
+                }
+                stack.push(*callee);
+                stack.extend(args.iter().filter_map(|a| a.value));
+            }
+            Expr::MethodCall { receiver, args, .. }
+            | Expr::MutMethodCall { receiver, args, .. } => {
+                if args
+                    .iter()
+                    .any(|a| a.value.is_none() && a.label == Some(param_sym))
+                {
+                    return true;
+                }
+                stack.push(*receiver);
+                stack.extend(args.iter().filter_map(|a| a.value));
+            }
+            _ => push_expr_children(expr, &mut stack),
+        }
+    }
+    false
+}
+
 fn push_stmt_non_return_exprs(stmt: &Stmt, stack: &mut Vec<ExprId>) {
     match stmt {
         Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => {
@@ -350,94 +415,12 @@ fn push_top_level_tuple_parts<'a>(inner: &'a str, stack: &mut Vec<&'a str>) {
     }
 }
 
-/// Classifies the static order of a constant integer array literal (`[1, 2, 3]`,
-/// `[10, 5, 1]`, or trivial `len <= 1`).
-pub(crate) fn propagate_array_lit_order(
-    inputs: &CheckInputs<'_>,
-    elems: &[ExprId],
-) -> SeqOrderFact {
-    if elems.len() <= 1 {
-        return SeqOrderFact::Trivial;
-    }
-    let mut vals = Vec::with_capacity(elems.len());
-    for &eid in elems {
-        let Some(n) = extract_const_int(inputs, eid) else {
-            return SeqOrderFact::Unknown;
-        };
-        vals.push(n);
-    }
-    classify_int_slice_order(&vals)
-}
-
-fn extract_const_int(inputs: &CheckInputs<'_>, eid: ExprId) -> Option<Int> {
-    match inputs.ast.expr(eid)? {
-        Expr::Int(sym) => inputs
-            .interner
-            .resolve(*sym)
-            .and_then(|s| parse_int_lexeme(s, false)),
-        Expr::Unary {
-            op: zed_syntax::ast::UnaryOp::Neg,
-            operand,
-        } => {
-            let Expr::Int(sym) = inputs.ast.expr(*operand)? else {
-                return None;
-            };
-            inputs
-                .interner
-                .resolve(*sym)
-                .and_then(|s| parse_int_lexeme(s, true))
-        }
-        _ => None,
-    }
-}
-
-fn classify_int_slice_order(vals: &[Int]) -> SeqOrderFact {
-    let mut asc_ok = true;
-    let mut strict_asc = true;
-    let mut desc_ok = true;
-    let mut strict_desc = true;
-    for win in vals.windows(2) {
-        match win[0].cmp(&win[1]) {
-            Ordering::Less => {
-                desc_ok = false;
-                strict_desc = false;
-            }
-            Ordering::Greater => {
-                asc_ok = false;
-                strict_asc = false;
-            }
-            Ordering::Equal => {
-                strict_asc = false;
-                strict_desc = false;
-            }
-        }
-    }
-    if asc_ok {
-        SeqOrderFact::Ordered(OrderRelation::new(
-            OrderKeyId::identity(),
-            OrderDir::Asc,
-            strict_asc,
-            true,
-        ))
-    } else if desc_ok {
-        SeqOrderFact::Ordered(OrderRelation::new(
-            OrderKeyId::identity(),
-            OrderDir::Desc,
-            strict_desc,
-            true,
-        ))
-    } else {
-        SeqOrderFact::Unknown
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use zed_intern::Interner;
     use zed_span::FileId;
     use zed_syntax::ast::Decl;
-    use zed_syntax::parser::parse_module;
 
     #[test]
     fn walks_loop_initial_indexed_push_and_interp_returns() {
@@ -455,7 +438,7 @@ f(n: int) -> int = {
 };
 ";
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(0), src, &mut interner);
+        let (parsed, resolved, _) = crate::check_module_source(FileId(0), src, &mut interner);
         assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
         let Some(Decl::Function { body, .. }) = parsed.arena.decl(parsed.top_decls[0]) else {
             return;
@@ -463,5 +446,31 @@ f(n: int) -> int = {
         let (rets, non_single) = collect_callable_returns(&parsed.arena, *body);
         assert!(!non_single);
         assert_eq!(rets.len(), 1);
+
+        let mut parts = Vec::new();
+        push_top_level_tuple_parts("id,tuple:(field:a,field:b)", &mut parts);
+        push_top_level_tuple_parts("", &mut parts);
+        assert_eq!(parts, vec!["id", "tuple:(field:a,field:b)"]);
+
+        assert!(!contains_control_or_discarded_stmt(
+            &parsed.arena,
+            ExprId(9999)
+        ));
+        assert_eq!(
+            collect_callable_returns(&parsed.arena, ExprId(9999)),
+            (Vec::new(), false)
+        );
+
+        let n_sym = interner.intern("n");
+        let unused_sym = interner.intern("never_used_sym");
+        let inputs = CheckInputs {
+            ast: &parsed.arena,
+            resolved: &resolved,
+            interner: &interner,
+            source: Some(src),
+        };
+        assert!(expr_uses_param(&inputs, *body, n_sym, None));
+        assert!(!expr_uses_param(&inputs, *body, unused_sym, None));
+        assert!(!expr_uses_param(&inputs, ExprId(9999), n_sym, None));
     }
 }

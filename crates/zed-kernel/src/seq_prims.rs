@@ -12,9 +12,10 @@ use crate::coll_seq_prims::{eval_array_prim, eval_bytes_prim, eval_range_slice};
 use crate::diff_eq::empty_range_summary_identity;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
+use crate::family_discard::{check_slice_by_key_atoms, parse_key_slice_args};
 use crate::reduce::fold_values_prim;
 use crate::term::{FoldPolicy, Prim};
-use crate::value::{Value, merge_failure_atoms};
+use crate::value::Value;
 use crate::value_ord::{canonical_sorted_entries, map_has_symbol_key};
 
 pub(crate) const SORT_FLAG_DESC: i64 = 1;
@@ -22,9 +23,12 @@ pub(crate) const SORT_FLAG_REVERSE_ONLY: i64 = 2;
 pub(crate) const SORT_FLAG_HAS_KEY_FN: i64 = 4;
 pub(crate) const SORT_FLAG_ELIDE_NOOP: i64 = 8;
 
+pub(crate) const SLICE_KEY_FLAG_DESC: i64 = 1;
 pub(crate) const SLICE_KEY_FLAG_HAS_KEY_FN: i64 = 2;
 pub(crate) const SLICE_KEY_FLAG_RANGE_ARG: i64 = 4;
 pub(crate) const SLICE_KEY_FLAG_INCLUSIVE_HI: i64 = 8;
+pub(crate) const SLICE_KEY_FLAG_KEY_FN_MAY_FAIL: i64 = 16;
+pub(crate) const SLICE_KEY_FLAG_KEY_PROJ_IDENTITY: i64 = 32;
 
 impl EvalSession<'_, '_> {
     /// Dispatches all `R3-02b2` sequence, prefix-scan, and join primitives.
@@ -59,6 +63,55 @@ impl EvalSession<'_, '_> {
             Prim::JoinDiff => self.eval_join_diff(args).map(EvalOutcome::Value),
             Prim::JoinNWay => self.eval_join_nway(args).map(EvalOutcome::Value),
             _ => Err(KernelError::TypeMismatch { prim }.into()),
+        }
+    }
+
+    pub(crate) fn extract_ordered_kv(
+        &mut self,
+        prim: Prim,
+        op_name: &'static str,
+        mut val: Value,
+    ) -> Result<Vec<(Value, Value)>, EvalBreak> {
+        match val {
+            Value::Tuple(ref mut elems) => Ok(std::mem::take(elems)
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    (
+                        Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX))),
+                        v,
+                    )
+                })
+                .collect()),
+            Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
+                let root = self
+                    .families
+                    .pvec_root(fid)
+                    .unwrap_or(crate::pseq::EMPTY_SEQ);
+                Ok(self
+                    .families
+                    .pvecs
+                    .to_vec(root)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        (
+                            Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX))),
+                            v,
+                        )
+                    })
+                    .collect())
+            }
+            other => {
+                let map = self.materialize_coll_entries(prim, op_name, other)?;
+                if let Some(interner) = self.interner
+                    && map_has_symbol_key(&map)
+                {
+                    Ok(canonical_sorted_entries(&map, interner))
+                } else {
+                    Ok(map.into_iter().collect())
+                }
+            }
         }
     }
 
@@ -218,19 +271,16 @@ impl EvalSession<'_, '_> {
                 .eval_seq_reverse_only(prim, coll)
                 .map(EvalOutcome::Value);
         }
-        let elems = self.extract_ordered_elems(prim, "sort", coll)?;
+        let entries = self.extract_ordered_kv(prim, "sort", coll)?;
         let desc = (flags & SORT_FLAG_DESC) != 0;
         let has_key = (flags & SORT_FLAG_HAS_KEY_FN) != 0;
-        let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(elems.len());
+        let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(entries.len());
         if has_key {
             let kf = key_fn.ok_or(KernelError::TypeMismatch { prim })?;
             let two_arg = matches!(kf, Value::Closure(ref c) if c.params.len() == 2);
-            for (idx, elem) in elems.into_iter().enumerate() {
+            for (k_val, elem) in entries {
                 let call_args = if two_arg {
-                    vec![
-                        Value::Int(Int::from(i64::try_from(idx).unwrap_or(i64::MAX))),
-                        elem.clone(),
-                    ]
+                    vec![k_val, elem.clone()]
                 } else {
                     vec![elem.clone()]
                 };
@@ -245,7 +295,7 @@ impl EvalSession<'_, '_> {
                 keyed.push((key, elem));
             }
         } else {
-            for elem in elems {
+            for (_, elem) in entries {
                 let key = self.normalize_key_if_lazy(elem.clone())?;
                 keyed.push((key, elem));
             }
@@ -298,17 +348,14 @@ impl EvalSession<'_, '_> {
             .map(EvalOutcome::Value)
             .map_err(EvalBreak::Err);
         }
-        let elems = self.extract_ordered_elems(prim, "chunkBy", coll)?;
+        let entries = self.extract_ordered_kv(prim, "chunkBy", coll)?;
         let two_arg = matches!(key_fn, Value::Closure(ref c) if c.params.len() == 2);
         let mut chunks: Vec<Value> = Vec::new();
         let mut cur_key: Option<Value> = None;
         let mut cur_run: Vec<Value> = Vec::new();
-        for (idx, elem) in elems.into_iter().enumerate() {
+        for (k_val, elem) in entries {
             let call_args = if two_arg {
-                vec![
-                    Value::Int(Int::from(i64::try_from(idx).unwrap_or(i64::MAX))),
-                    elem.clone(),
-                ]
+                vec![k_val, elem.clone()]
             } else {
                 vec![elem.clone()]
             };
@@ -339,7 +386,10 @@ impl EvalSession<'_, '_> {
         Ok(EvalOutcome::Value(self.make_pvec(chunks)))
     }
 
-    fn eval_seq_slice_by_key(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
+    pub(crate) fn eval_seq_slice_by_key(
+        &mut self,
+        args: Vec<Value>,
+    ) -> Result<EvalOutcome, EvalBreak> {
         let prim = Prim::SeqSliceByKey;
         let mut it = args.into_iter();
         let (Some(coll), Some(flags_val)) = (it.next(), it.next()) else {
@@ -353,135 +403,45 @@ impl EvalSession<'_, '_> {
         if let Some(atom_res) = check_slice_by_key_atoms(&coll, &rest, self.atoms) {
             return Ok(EvalOutcome::Value(atom_res));
         }
-        let has_key_fn = (flags & SLICE_KEY_FLAG_HAS_KEY_FN) != 0;
-        let is_range = (flags & SLICE_KEY_FLAG_RANGE_ARG) != 0;
-        let inclusive_hi = (flags & SLICE_KEY_FLAG_INCLUSIVE_HI) != 0;
+        let (has_kf, is_range, inc_hi) = (
+            (flags & SLICE_KEY_FLAG_HAS_KEY_FN) != 0,
+            (flags & SLICE_KEY_FLAG_RANGE_ARG) != 0,
+            (flags & SLICE_KEY_FLAG_INCLUSIVE_HI) != 0,
+        );
+        let kf_may_fail = (flags & SLICE_KEY_FLAG_KEY_FN_MAY_FAIL) != 0;
+        let kf_id_proj = (flags & SLICE_KEY_FLAG_KEY_PROJ_IDENTITY) != 0;
+        let desc = (flags & SLICE_KEY_FLAG_DESC) != 0;
         let (mut bounds, key_fn) =
-            parse_key_slice_args(rest, has_key_fn, is_range, inclusive_hi, prim)?;
+            parse_key_slice_args(rest, has_kf, is_range, inc_hi, desc, prim)?;
         bounds.lo = self.normalize_key_if_lazy(bounds.lo)?;
         if let Some(hi) = bounds.hi.take() {
             bounds.hi = Some(self.normalize_key_if_lazy(hi)?);
         }
+        let force_scan = key_fn.is_some() && kf_may_fail;
+        if let Some(rng) = self.as_range_val(&coll) {
+            return if !force_scan {
+                self.slice_range_by_key(&rng, &bounds, key_fn.as_ref())
+            } else {
+                self.slice_scan_by_key(coll, &bounds, key_fn.as_ref(), false)
+            };
+        }
+        if !force_scan
+            && let Value::Lazy(fid) = coll
+            && let Some(root) = self.families.pvec_root(fid)
+        {
+            return self.slice_pvec_by_key(root, &bounds, key_fn.as_ref());
+        }
         let is_map_like = matches!(coll, Value::Family(_))
             || matches!(coll, Value::Lazy(fid) if self.families.pvec_root(fid).is_none() && self.families.pbytes_root(fid).is_none());
-        if is_map_like && key_fn.is_none() {
+        if is_map_like && (key_fn.is_none() || (kf_id_proj && !kf_may_fail)) {
             let map = self.materialize_coll_entries(prim, "sliceByKey", coll)?;
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                if self.key_in_bounds(&k, &bounds) {
-                    out.insert(k, v);
-                }
-            }
+            let out: BTreeMap<Value, Value> = map
+                .into_iter()
+                .filter(|(k, _)| self.key_in_bounds(k, &bounds))
+                .collect();
             return Ok(EvalOutcome::Value(Value::Family(out)));
         }
-        let elems = self.extract_ordered_elems(prim, "sliceByKey", coll)?;
-        let mut out = Vec::new();
-        let two_arg = matches!(key_fn, Some(Value::Closure(ref c)) if c.params.len() == 2);
-        for (idx, elem) in elems.into_iter().enumerate() {
-            let key = match key_fn {
-                Some(ref kf) => {
-                    let call_args = if two_arg {
-                        vec![
-                            Value::Int(Int::from(i64::try_from(idx).unwrap_or(i64::MAX))),
-                            elem.clone(),
-                        ]
-                    } else {
-                        vec![elem.clone()]
-                    };
-                    match self.apply_value_call(kf.clone(), call_args)? {
-                        EvalOutcome::Value(v) => {
-                            if v.is_atom() {
-                                return Ok(EvalOutcome::Value(v));
-                            }
-                            self.normalize_key_if_lazy(v)?
-                        }
-                        dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
-                    }
-                }
-                None => self.normalize_key_if_lazy(elem.clone())?,
-            };
-            if self.key_in_bounds(&key, &bounds) {
-                out.push(elem);
-            }
-        }
-        Ok(EvalOutcome::Value(self.make_pvec(out)))
-    }
-
-    fn key_in_bounds(&self, key: &Value, bounds: &KeySliceBounds) -> bool {
-        if self.cmp_keys(key, &bounds.lo) == Ordering::Less {
-            return false;
-        }
-        match &bounds.hi {
-            None => true,
-            Some(hi) => match self.cmp_keys(key, hi) {
-                Ordering::Less => true,
-                Ordering::Equal => bounds.inclusive_hi,
-                Ordering::Greater => false,
-            },
-        }
-    }
-}
-
-struct KeySliceBounds {
-    lo: Value,
-    hi: Option<Value>,
-    inclusive_hi: bool,
-}
-
-fn check_slice_by_key_atoms(
-    coll: &Value,
-    rest: &[Value],
-    atoms: crate::error::BuiltinAtoms,
-) -> Option<Value> {
-    let mut found = Vec::new();
-    if coll.is_atom() {
-        found.push(coll.clone());
-    }
-    for v in rest {
-        if v.is_atom() {
-            found.push(v.clone());
-        }
-    }
-    if found.is_empty() {
-        None
-    } else {
-        Some(merge_failure_atoms(found, atoms))
-    }
-}
-
-fn parse_key_slice_args(
-    mut rest: Vec<Value>,
-    has_key_fn: bool,
-    is_range: bool,
-    inclusive_hi: bool,
-    prim: Prim,
-) -> Result<(KeySliceBounds, Option<Value>), KernelError> {
-    let key_fn = if has_key_fn {
-        Some(rest.pop().ok_or(KernelError::TypeMismatch { prim })?)
-    } else {
-        None
-    };
-    if is_range {
-        let [rng] = take_n::<1>(rest, prim)?;
-        let Value::Range(ref r) = rng else {
-            return Err(KernelError::TypeMismatch { prim });
-        };
-        let bounds = KeySliceBounds {
-            lo: Value::Int(r.start.clone()),
-            hi: r.end.clone().map(Value::Int),
-            inclusive_hi: r.inclusive,
-        };
-        Ok((bounds, key_fn))
-    } else {
-        let [lo, hi] = take_n::<2>(rest, prim)?;
-        Ok((
-            KeySliceBounds {
-                lo,
-                hi: Some(hi),
-                inclusive_hi,
-            },
-            key_fn,
-        ))
+        self.slice_scan_by_key(coll, &bounds, key_fn.as_ref(), is_map_like)
     }
 }
 

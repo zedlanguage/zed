@@ -163,7 +163,7 @@ pub(crate) unsafe fn extract_sorted_kv_res(
                 .pset_to_vec(coll)
                 .map(|xs| xs.into_iter().map(|x| (x, x)).collect())
                 .map_err(ConvErr::Rt),
-            ObjTag::PamSeq | ObjTag::PVecRoot | ObjTag::Array => {
+            ObjTag::PamSeq | ObjTag::PVecRoot | ObjTag::Array | ObjTag::Tuple => {
                 let xs = extract_seq_words_res(c, coll)?;
                 Ok(xs
                     .into_iter()

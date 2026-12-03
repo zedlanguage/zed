@@ -3,11 +3,12 @@
 //! allocated persistent containers (`PVec`, `PBytes`, `PMap`, lazy families).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use zed_num::{CanonF64, Int, Rat};
 
 use crate::error::KernelError;
-use crate::eval::{EvalBreak, EvalSession};
+use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::LazyFamilyNode;
 use crate::remap_prims::tuple_to_family_map;
 use crate::term::Prim;
@@ -65,20 +66,22 @@ impl EvalSession<'_, '_> {
     }
 
     fn same_lazy_root(&self, fa: FamilyId, fb: FamilyId) -> bool {
-        if fa == fb {
-            return true;
-        }
-        match (self.families.get(fa), self.families.get(fb)) {
-            (Some(LazyFamilyNode::PVec { root: ra }), Some(LazyFamilyNode::PVec { root: rb }))
-            | (
-                Some(LazyFamilyNode::PBytes { root: ra }),
-                Some(LazyFamilyNode::PBytes { root: rb }),
-            )
-            | (Some(LazyFamilyNode::PMap { root: ra }), Some(LazyFamilyNode::PMap { root: rb })) => {
-                ra == rb
+        fa == fb
+            || match (self.families.get(fa), self.families.get(fb)) {
+                (
+                    Some(LazyFamilyNode::PVec { root: a }),
+                    Some(LazyFamilyNode::PVec { root: b }),
+                )
+                | (
+                    Some(LazyFamilyNode::PBytes { root: a }),
+                    Some(LazyFamilyNode::PBytes { root: b }),
+                )
+                | (
+                    Some(LazyFamilyNode::PMap { root: a }),
+                    Some(LazyFamilyNode::PMap { root: b }),
+                ) => a == b,
+                _ => false,
             }
-            _ => false,
-        }
     }
 
     fn step_diff_eq(
@@ -152,9 +155,10 @@ impl EvalSession<'_, '_> {
             Value::Family(ref mut map) => std::mem::take(map).into_iter().collect(),
             Value::Lazy(fid) => self.shallow_lazy_entries(fid, op_name)?,
             other => {
-                let Some(fid) = self.families.ensure_family_id(other) else {
-                    return Err(KernelError::TypeMismatch { prim }.into());
-                };
+                let fid = self
+                    .families
+                    .ensure_family_id(other)
+                    .ok_or(KernelError::TypeMismatch { prim })?;
                 self.shallow_lazy_entries(fid, op_name)?
             }
         };
@@ -239,18 +243,12 @@ fn step_other_diff_eq(mut a: Value, mut b: Value, stack: &mut Vec<(Value, Value)
             push_seq_pairs(std::mem::take(xs), std::mem::take(ys), stack)
         }
         (Value::Record(xs), Value::Record(ys)) => {
-            let xs = std::mem::take(xs);
-            let ys = std::mem::take(ys);
-            if xs.len() != ys.len() {
-                return false;
-            }
-            for ((kx, vx), (ky, vy)) in xs.into_iter().zip(ys) {
-                if kx != ky {
-                    return false;
-                }
-                stack.push((vx, vy));
-            }
-            true
+            let (xs, ys) = (std::mem::take(xs), std::mem::take(ys));
+            xs.len() == ys.len()
+                && xs
+                    .into_iter()
+                    .zip(ys)
+                    .all(|((kx, vx), (ky, vy))| (kx == ky).then(|| stack.push((vx, vy))).is_some())
         }
         _ => false,
     }
@@ -283,5 +281,171 @@ pub(crate) fn empty_range_summary_identity(
         2 => Ok(Value::F64(CanonF64::new(-0.0))),
         3 => Ok(Value::Rat(Rat::zero())),
         _ => Err(KernelError::TypeMismatch { prim }),
+    }
+}
+
+pub(crate) struct KeySliceBounds {
+    pub(crate) lo: Value,
+    pub(crate) hi: Option<Value>,
+    pub(crate) inclusive_hi: bool,
+    pub(crate) desc: bool,
+}
+
+pub(crate) enum SliceStop {
+    Break(EvalBreak),
+    Early(EvalOutcome),
+}
+
+impl From<EvalBreak> for SliceStop {
+    fn from(b: EvalBreak) -> Self {
+        Self::Break(b)
+    }
+}
+
+impl From<KernelError> for SliceStop {
+    fn from(e: KernelError) -> Self {
+        Self::Break(EvalBreak::Err(e))
+    }
+}
+
+impl EvalSession<'_, '_> {
+    pub(crate) fn bsearch_seq_bounds(
+        &mut self,
+        n: usize,
+        bounds: &KeySliceBounds,
+        key_fn: Option<&Value>,
+        get_pair: impl Fn(&Self, usize) -> (Value, Value),
+    ) -> Result<(usize, usize), SliceStop> {
+        let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
+        let below_hi = |s: &Self, k: &Value, hi: &Value| match s.cmp_keys(k, hi) {
+            Ordering::Less => true,
+            Ordering::Equal => bounds.inclusive_hi,
+            Ordering::Greater => false,
+        };
+        let (s, e) = if !bounds.desc {
+            let s = self.bsearch_part(n, key_fn, two_arg, &get_pair, |s, k| {
+                s.cmp_keys(k, &bounds.lo) == Ordering::Less
+            })?;
+            let e = match &bounds.hi {
+                None => n,
+                Some(hi) => {
+                    self.bsearch_part(n, key_fn, two_arg, &get_pair, |s, k| below_hi(s, k, hi))?
+                }
+            };
+            (s, e)
+        } else {
+            let s = match &bounds.hi {
+                None => 0,
+                Some(hi) => {
+                    self.bsearch_part(n, key_fn, two_arg, &get_pair, |s, k| !below_hi(s, k, hi))?
+                }
+            };
+            let e = self.bsearch_part(n, key_fn, two_arg, &get_pair, |s, k| {
+                s.cmp_keys(k, &bounds.lo) != Ordering::Less
+            })?;
+            (s, e)
+        };
+        Ok((s, e.max(s)))
+    }
+
+    fn bsearch_part(
+        &mut self,
+        n: usize,
+        key_fn: Option<&Value>,
+        two_arg: bool,
+        get_pair: &impl Fn(&Self, usize) -> (Value, Value),
+        pred_left: impl Fn(&Self, &Value) -> bool,
+    ) -> Result<usize, SliceStop> {
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (k_val, elem) = get_pair(self, mid);
+            let key = self.eval_slice_key_opt(key_fn, two_arg, k_val, elem, false)?;
+            if pred_left(self, &key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
+    }
+
+    fn eval_slice_key_opt(
+        &mut self,
+        key_fn: Option<&Value>,
+        two_arg: bool,
+        k_val: Value,
+        elem: Value,
+        preserve_map: bool,
+    ) -> Result<Value, SliceStop> {
+        match key_fn {
+            Some(kf) => {
+                let args = if two_arg {
+                    vec![k_val, elem]
+                } else {
+                    vec![elem]
+                };
+                match self.apply_value_call(kf.clone(), args)? {
+                    EvalOutcome::Value(v) if v.is_atom() => {
+                        Err(SliceStop::Early(EvalOutcome::Value(v)))
+                    }
+                    EvalOutcome::Value(v) => Ok(self.normalize_key_if_lazy(v)?),
+                    dep @ EvalOutcome::UndefinedDep { .. } => Err(SliceStop::Early(dep)),
+                }
+            }
+            None if preserve_map => Ok(k_val),
+            None => Ok(self.normalize_key_if_lazy(elem)?),
+        }
+    }
+
+    pub(crate) fn slice_scan_by_key(
+        &mut self,
+        coll: Value,
+        bounds: &KeySliceBounds,
+        key_fn: Option<&Value>,
+        preserve_map: bool,
+    ) -> Result<EvalOutcome, EvalBreak> {
+        let entries = self.extract_ordered_kv(Prim::SeqSliceByKey, "sliceByKey", coll)?;
+        let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
+        let (mut out_map, mut out_vec) = (BTreeMap::new(), Vec::new());
+        for (k_val, elem) in entries {
+            let key = match self.eval_slice_key_opt(
+                key_fn,
+                two_arg,
+                k_val.clone(),
+                elem.clone(),
+                preserve_map,
+            ) {
+                Ok(k) => k,
+                Err(SliceStop::Early(o)) => return Ok(o),
+                Err(SliceStop::Break(b)) => return Err(b),
+            };
+            if self.key_in_bounds(&key, bounds) {
+                if preserve_map {
+                    out_map.insert(k_val, elem);
+                } else {
+                    out_vec.push(elem);
+                }
+            }
+        }
+        Ok(EvalOutcome::Value(if preserve_map {
+            Value::Family(out_map)
+        } else {
+            self.make_pvec(out_vec)
+        }))
+    }
+
+    pub(crate) fn key_in_bounds(&self, key: &Value, bounds: &KeySliceBounds) -> bool {
+        if self.cmp_keys(key, &bounds.lo) == Ordering::Less {
+            return false;
+        }
+        match &bounds.hi {
+            None => true,
+            Some(hi) => match self.cmp_keys(key, hi) {
+                Ordering::Less => true,
+                Ordering::Equal => bounds.inclusive_hi,
+                Ordering::Greater => false,
+            },
+        }
     }
 }

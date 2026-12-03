@@ -6,10 +6,13 @@ use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind, Type 
 use zed_types::{TypeNode, is_subtype};
 
 use crate::coll_ops::CollectionOp;
+use crate::elab::ElabError;
+use crate::elab::block_plan::BlockStmtSlice;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_coll::{KCollStep, enter_kcoll_op, run_kcoll_step};
 use crate::elab::kernel_bridge_flow::{
-    enter_kblock, enter_kcall, enter_klambda, enter_kselected_call, finish_kblock, finish_kcall,
+    enter_kblock, enter_kcall, enter_klambda, enter_kselected_call, eval_karg, finish_kblock,
+    finish_kcall,
 };
 use crate::elab::kernel_bridge_pat::{
     bind_else_pat_syms, bind_kpat_syms, finish_kelse, finish_kmatch,
@@ -26,7 +29,6 @@ use crate::elab::kernel_bridge_step::{
     KStep, drain_terms, finish_kbinary, finish_kis, finish_kshort, finish_kunary, pop_term,
 };
 use crate::elab::lower_local_decl::enter_klambda_impl;
-use crate::elab::{ArgSource, ElabError};
 
 pub(crate) fn lower_compound_kexpr(
     ctx: &mut KernelLowerer<'_>,
@@ -183,7 +185,14 @@ fn lower_kctrl_expr(
             Ok(())
         }
         Expr::Lambda { params, body } => enter_klambda(ctx, &params, body, span, work),
-        Expr::Block { stmts, tail } => enter_kblock(ctx, &stmts, tail, None, span, work),
+        Expr::Block { tail, .. } => enter_kblock(
+            ctx,
+            BlockStmtSlice::full(ctx.ast, eid),
+            tail,
+            None,
+            span,
+            work,
+        ),
         Expr::Call { callee, args } => enter_kcall(ctx, eid, callee, &args, span, work),
         Expr::MethodCall { receiver, args, .. } => {
             enter_kselected_call(ctx, eid, Some(receiver), &args, span, work)
@@ -315,7 +324,7 @@ pub(crate) fn run_k_ctrl_step(
             tail,
             prefix_discard,
             span,
-        } => enter_kblock(ctx, &stmts, tail, prefix_discard, span, work),
+        } => enter_kblock(ctx, stmts, tail, prefix_discard, span, work),
         KStep::EvalArg(src) => eval_karg(ctx, src, work, vals),
         KStep::PushNonTail => {
             ctx.non_tail_depth += 1;
@@ -470,28 +479,5 @@ fn finish_kterm_step(
             Ok(())
         }
         _ => Ok(()),
-    }
-}
-
-fn eval_karg(
-    ctx: &mut KernelLowerer<'_>,
-    src: ArgSource,
-    work: &mut Vec<KStep>,
-    vals: &mut Vec<TermId>,
-) -> Result<(), ElabError> {
-    match src {
-        ArgSource::Expr(e) | ArgSource::Default(e) => {
-            work.push(KStep::EnterExpr(e));
-            Ok(())
-        }
-        ArgSource::Pun { sym, span } => {
-            let synth = ctx
-                .scope_syms
-                .get(&sym)
-                .copied()
-                .ok_or(ElabError::UnresolvedBinding { name: sym, span })?;
-            vals.push(ctx.arena.alloc_spanned(Term::Var(synth), span));
-            Ok(())
-        }
     }
 }

@@ -14,13 +14,16 @@ use crate::elab::kernel_bridge_step::KStep;
 use crate::elab::lower_r3_ops::{SeqSliceMode, call_arg_source};
 use crate::elab::r3_plan_flags::{
     SLICE_KEY_FLAG_DESC, SLICE_KEY_FLAG_HAS_KEY_FN, SLICE_KEY_FLAG_INCLUSIVE_HI,
-    SLICE_KEY_FLAG_RANGE_ARG, SORT_FLAG_DESC, SORT_FLAG_HAS_KEY_FN, SORT_FLAG_REVERSE_ONLY,
-    compute_scan_lower_info, encode_diff_mode, encode_join3_flags, encode_nway_mode,
-    extract_all_arg_sources, is_pure_array_expr, is_pure_fn_expr, is_pure_set_expr, pure_fn_arity,
+    SLICE_KEY_FLAG_KEY_FN_MAY_FAIL, SLICE_KEY_FLAG_KEY_PROJ_IDENTITY, SLICE_KEY_FLAG_RANGE_ARG,
+    SORT_FLAG_DESC, SORT_FLAG_HAS_KEY_FN, SORT_FLAG_REVERSE_ONLY, compute_scan_lower_info,
+    encode_diff_mode, encode_join3_flags, encode_nway_mode, extract_all_arg_sources,
+    is_pure_array_expr, is_pure_fn_expr, is_pure_set_expr, pure_fn_arity,
 };
 use crate::elab::{ArgSource, ElabError};
 use crate::join::CheckedJoinPlan;
-use crate::order::{OrderDir, SeqOrderFact, SeqOrderPlan, SortPruningDecision, SortPruningPlan};
+use crate::order::{
+    OrderDir, RangeSlicePlan, SeqOrderFact, SeqOrderPlan, SortPruningDecision, SortPruningPlan,
+};
 use crate::scan::CheckedScanPlan;
 
 /// Worklist completion frames for `R3-02b2` `zed-kernel` lowering.
@@ -264,9 +267,7 @@ pub(crate) fn enter_kr3_order(
             );
             Ok(true)
         }
-        SeqOrderPlan::RangeSlice(rp) => {
-            enter_kr3_range_slice(ctx, &rp.input_order, expr, span, work)
-        }
+        SeqOrderPlan::RangeSlice(rp) => enter_kr3_range_slice(ctx, &rp, expr, span, work),
     }
 }
 
@@ -303,8 +304,7 @@ fn enter_kr3_sort(
     }
     let mname = ctx.interner.resolve(method).unwrap_or("");
     let has_key_fn = matches!(mname, "sortBy" | "sortByDesc");
-    let is_desc =
-        matches!(sp.output_order, SeqOrderFact::Ordered(ref r) if r.dir == OrderDir::Desc);
+    let is_desc = sp.requested_dir == OrderDir::Desc;
     let mut flags = if is_desc { SORT_FLAG_DESC } else { 0 };
     let mut sources = vec![ArgSource::Expr(receiver)];
     if has_key_fn && let Some(a0) = args.first() {
@@ -325,7 +325,7 @@ fn enter_kr3_sort(
 
 fn enter_kr3_range_slice(
     ctx: &KernelLowerer<'_>,
-    output_order: &SeqOrderFact,
+    plan: &RangeSlicePlan,
     expr: Expr,
     span: Span,
     work: &mut Vec<KStep>,
@@ -354,14 +354,14 @@ fn enter_kr3_range_slice(
             );
             Ok(true)
         }
-        "sliceByKey" => enter_kr3_slice_by_key(ctx, output_order, receiver, &args, span, work),
+        "sliceByKey" => enter_kr3_slice_by_key(ctx, plan, receiver, &args, span, work),
         _ => Ok(false),
     }
 }
 
 fn enter_kr3_slice_by_key(
     ctx: &KernelLowerer<'_>,
-    output_order: &SeqOrderFact,
+    plan: &RangeSlicePlan,
     receiver: ExprId,
     args: &[CallArg],
     span: Span,
@@ -371,10 +371,16 @@ fn enter_kr3_slice_by_key(
         args.len() >= 2 && args[0].value.is_some_and(|e| is_pure_fn_expr(ctx.typed, e));
     let bound_args = if has_key_fn { &args[1..] } else { args };
     let is_range = bound_args.len() == 1;
-    let desc = matches!(output_order, SeqOrderFact::Ordered(r) if r.dir == OrderDir::Desc);
+    let desc = matches!(plan.input_order, SeqOrderFact::Ordered(ref r) if r.dir == OrderDir::Desc);
     let mut flags = if desc { SLICE_KEY_FLAG_DESC } else { 0 };
     if has_key_fn {
         flags |= SLICE_KEY_FLAG_HAS_KEY_FN;
+    }
+    if plan.key_fn_may_fail {
+        flags |= SLICE_KEY_FLAG_KEY_FN_MAY_FAIL;
+    }
+    if plan.key_proj_identity {
+        flags |= SLICE_KEY_FLAG_KEY_PROJ_IDENTITY;
     }
     flags |= if is_range {
         SLICE_KEY_FLAG_RANGE_ARG
