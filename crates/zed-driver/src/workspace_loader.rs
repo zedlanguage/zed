@@ -342,11 +342,15 @@ fn select_workspace_prelude(
     let manifest_prelude_uid = manifest
         .and_then(|m| m.prelude.as_ref())
         .and_then(|segs| st.loaded_by_dotted.get(&segs.join(".")).copied());
+    let mut cfg = zed_check::standard_prelude_with_collections(&mut st.interner);
     if let Some(pid) = manifest_prelude_uid {
-        (PreludeConfig::standard(&mut st.interner), vec![pid])
+        (cfg, vec![pid])
     } else {
-        let embedded = load_embedded_prelude(&mut st.interner, 0);
-        (embedded.to_prelude_config(&mut st.interner), Vec::new())
+        let emb = load_embedded_prelude(&mut st.interner, 0).to_prelude_config(&mut st.interner);
+        cfg.unit_types = emb.unit_types;
+        cfg.unit_structs = emb.unit_structs;
+        cfg.unit_values = emb.unit_values;
+        (cfg, Vec::new())
     }
 }
 
