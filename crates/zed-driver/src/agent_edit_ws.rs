@@ -2,7 +2,7 @@
 //! sibling caller updates for exported `--rename` and `--add-param`, and
 //! pre-write workspace overlay verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -63,14 +63,18 @@ pub(crate) fn edit_package_file(
     let mut overlays = BTreeMap::new();
     overlays.insert(canon_path.clone(), formatted.clone());
 
-    let importers = if canon_path.extension().is_some_and(|e| e == "zed") {
-        let target_dotted = unit_path_from_file(&canon_root, &canon_path)
-            .map_err(DriverError::Runtime)?
-            .join(".");
-        let imps = find_importing_siblings(&pkg_files, &canon_path, &target_dotted);
-        total_edits +=
-            stage_sibling_updates(&imps, &target_dotted, &decls, &opts.op, &mut overlays)?;
-        imps
+    let is_zed = path.extension().is_some_and(|e| e == "zed")
+        || canon_path.extension().is_some_and(|e| e == "zed");
+    let importers = if is_zed {
+        let target_dotteds = collect_target_dotted_aliases(path, &canon_path, &canon_root)?;
+        let mut by_sib: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        for target_dotted in &target_dotteds {
+            for sib in find_importing_siblings(&pkg_files, &canon_path, target_dotted) {
+                by_sib.entry(sib).or_default().push(target_dotted.clone());
+            }
+        }
+        total_edits += stage_multi_alias_sibling_updates(&by_sib, &decls, &opts.op, &mut overlays)?;
+        by_sib.into_keys().collect()
     } else {
         Vec::new()
     };
@@ -226,6 +230,7 @@ pub(crate) fn verify_sibling_workspaces(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn stage_sibling_updates(
     importers: &[PathBuf],
     target_dotted: &str,
@@ -233,62 +238,110 @@ pub(crate) fn stage_sibling_updates(
     op: &EditOp,
     overlays: &mut BTreeMap<PathBuf, String>,
 ) -> Result<usize, DriverError> {
-    let mut added = 0usize;
+    let by_sib: BTreeMap<PathBuf, Vec<String>> = importers
+        .iter()
+        .map(|s| (s.clone(), vec![target_dotted.to_owned()]))
+        .collect();
+    stage_multi_alias_sibling_updates(&by_sib, target_decls, op, overlays)
+}
+
+fn stage_multi_alias_sibling_updates(
+    by_sib: &BTreeMap<PathBuf, Vec<String>>,
+    target_decls: &[DeclEntry],
+    op: &EditOp,
+    overlays: &mut BTreeMap<PathBuf, String>,
+) -> Result<usize, DriverError> {
     match op {
         EditOp::Rename { old, new } => {
-            if !is_exported_symbol(target_decls, old) {
-                return Ok(0);
-            }
-            for sib in importers {
-                let edits = plan_sibling_rename(sib, target_dotted, old, new)?;
-                if edits.is_empty() {
-                    continue;
-                }
-                added += edits.len();
-                let raw = read_sibling_source(sib)?;
-                let (rewritten, _, runs) = apply_edits_tracked(&raw, edits.clone(), &[]);
-                verify_sibling_rename_capture(
-                    &SibCaptureCheck {
-                        sib,
-                        target_dotted,
-                        old,
-                        new,
-                        rewritten: &rewritten,
-                        edits: &edits,
-                        runs: &runs,
-                    },
-                    overlays,
-                )?;
-                format_and_stage_sibling(sib, &rewritten, overlays)?;
-            }
+            stage_multi_alias_rename(by_sib, target_decls, old, new, overlays)
         }
         EditOp::AddParam {
             func, default_expr, ..
-        } => {
-            let entry = select_decl_for_edit(target_decls, func)?;
-            if entry.local {
-                return Ok(0);
-            }
-            let decl_span = (!entry.span.is_synthetic())
-                .then_some((entry.span.start.as_usize(), entry.span.end.as_usize()));
-            for sib in importers {
-                let edits = plan_sibling_add_param(
-                    sib,
-                    target_dotted,
-                    &entry.name,
-                    decl_span,
-                    default_expr,
-                )?;
-                if edits.is_empty() {
-                    continue;
+        } => stage_multi_alias_add_param(by_sib, target_decls, func, default_expr, overlays),
+        EditOp::ReplaceDecl { .. } => Ok(0),
+    }
+}
+
+fn stage_multi_alias_rename(
+    by_sib: &BTreeMap<PathBuf, Vec<String>>,
+    target_decls: &[DeclEntry],
+    old: &str,
+    new: &str,
+    overlays: &mut BTreeMap<PathBuf, String>,
+) -> Result<usize, DriverError> {
+    if !is_exported_symbol(target_decls, old) {
+        return Ok(0);
+    }
+    let mut added = 0usize;
+    for (sib, dotteds) in by_sib {
+        let mut all_edits = Vec::new();
+        let mut seen_spans = BTreeSet::new();
+        let mut per_alias = Vec::with_capacity(dotteds.len());
+        for td in dotteds {
+            let td_edits = plan_sibling_rename(sib, td, old, new)?;
+            for ed in &td_edits {
+                if seen_spans.insert((ed.0, ed.1)) {
+                    all_edits.push(ed.clone());
                 }
-                added += edits.len();
-                let raw = read_sibling_source(sib)?;
-                let rewritten = apply_non_overlapping_edits(&raw, edits);
-                format_and_stage_sibling(sib, &rewritten, overlays)?;
+            }
+            per_alias.push((td.as_str(), td_edits));
+        }
+        if all_edits.is_empty() {
+            continue;
+        }
+        added += all_edits.len();
+        let raw = read_sibling_source(sib)?;
+        let (rewritten, _, runs) = apply_edits_tracked(&raw, all_edits, &[]);
+        for (td, td_edits) in &per_alias {
+            verify_sibling_rename_capture(
+                &SibCaptureCheck {
+                    sib,
+                    target_dotted: td,
+                    old,
+                    new,
+                    rewritten: &rewritten,
+                    edits: td_edits,
+                    runs: &runs,
+                },
+                overlays,
+            )?;
+        }
+        format_and_stage_sibling(sib, &rewritten, overlays)?;
+    }
+    Ok(added)
+}
+
+fn stage_multi_alias_add_param(
+    by_sib: &BTreeMap<PathBuf, Vec<String>>,
+    target_decls: &[DeclEntry],
+    func: &str,
+    default_expr: &str,
+    overlays: &mut BTreeMap<PathBuf, String>,
+) -> Result<usize, DriverError> {
+    let entry = select_decl_for_edit(target_decls, func)?;
+    if entry.local {
+        return Ok(0);
+    }
+    let decl_span = (!entry.span.is_synthetic())
+        .then_some((entry.span.start.as_usize(), entry.span.end.as_usize()));
+    let mut added = 0usize;
+    for (sib, dotteds) in by_sib {
+        let mut all_edits = Vec::new();
+        let mut seen_spans = BTreeSet::new();
+        for td in dotteds {
+            for ed in plan_sibling_add_param(sib, td, &entry.name, decl_span, default_expr)? {
+                if seen_spans.insert((ed.0, ed.1)) {
+                    all_edits.push(ed);
+                }
             }
         }
-        EditOp::ReplaceDecl { .. } => {}
+        if all_edits.is_empty() {
+            continue;
+        }
+        added += all_edits.len();
+        let raw = read_sibling_source(sib)?;
+        let rewritten = apply_non_overlapping_edits(&raw, all_edits);
+        format_and_stage_sibling(sib, &rewritten, overlays)?;
     }
     Ok(added)
 }
@@ -314,8 +367,7 @@ fn is_exported_symbol(decls: &[DeclEntry], selector: &str) -> bool {
         .any(|d| !d.local && (d.name == selector || d.name == bare))
 }
 
-pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+fn walk_own_package_entries(pkg_root: &Path, mut visit: impl FnMut(PathBuf, fs::FileType)) {
     let mut stack = vec![pkg_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -331,14 +383,62 @@ pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
                     continue;
                 }
                 stack.push(p);
-            } else if ft.is_file() && p.extension().is_some_and(|e| e == "zed") {
-                files.push(fs::canonicalize(&p).unwrap_or(p));
+            } else {
+                visit(p, ft);
             }
         }
     }
+}
+
+pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk_own_package_entries(pkg_root, |p, ft| {
+        if is_zed_file_or_symlink(&p, &ft) {
+            files.push(fs::canonicalize(&p).unwrap_or(p));
+        }
+    });
     files.sort();
     files.dedup();
     files
+}
+
+fn is_zed_file_or_symlink(path: &Path, ft: &fs::FileType) -> bool {
+    path.extension().is_some_and(|e| e == "zed")
+        && (ft.is_file() || (ft.is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_file())))
+}
+
+/// Collects every dotted module name by which siblings inside `canon_root` may
+/// import `path` / `canon_path`, preserving symlinked module aliases (e.g.
+/// `alias.zed -> base.zed`) alongside the canonical target unit path.
+fn collect_target_dotted_aliases(
+    path: &Path,
+    canon_path: &Path,
+    canon_root: &Path,
+) -> Result<Vec<String>, DriverError> {
+    let mut aliases = BTreeSet::new();
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && let Ok(segs) = unit_path_from_file(canon_root, &canon_parent.join(file_name))
+    {
+        aliases.insert(segs.join("."));
+    }
+    walk_own_package_entries(canon_root, |p, ft| {
+        if ft.is_symlink()
+            && p.extension().is_some_and(|e| e == "zed")
+            && fs::canonicalize(&p).ok().as_deref() == Some(canon_path)
+            && let Ok(segs) = unit_path_from_file(canon_root, &p)
+        {
+            aliases.insert(segs.join("."));
+        }
+    });
+    match unit_path_from_file(canon_root, canon_path) {
+        Ok(segs) => {
+            aliases.insert(segs.join("."));
+        }
+        Err(msg) if aliases.is_empty() => return Err(DriverError::Runtime(msg)),
+        Err(_) => {}
+    }
+    Ok(aliases.into_iter().collect())
 }
 
 pub(crate) fn find_importing_siblings(

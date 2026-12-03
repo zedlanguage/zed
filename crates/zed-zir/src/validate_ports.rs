@@ -109,9 +109,11 @@ fn is_valid_port_state_input(module: &ZirModule, vid: ValueId) -> bool {
 }
 
 fn is_state_value(module: &ZirModule, vid: ValueId) -> bool {
-    module
-        .edge_fact(vid)
-        .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+    [vid, canon_val(module, vid)].into_iter().any(|v| {
+        module
+            .edge_fact(v)
+            .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+    })
 }
 
 fn canon_val(module: &ZirModule, vid: ValueId) -> ValueId {

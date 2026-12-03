@@ -192,6 +192,80 @@ fn build_many_independent_tied_sccs(m: usize) -> (ZirModule, Interner) {
     )
 }
 
+fn build_single_tied_cycle(k: usize) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let mut interner = Interner::new();
+            let sp = Span::synthetic();
+            let int_f = EdgeFact::typed(ZirType::Int);
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut fids = Vec::with_capacity(k);
+            let mut rids = Vec::with_capacity(k);
+            let mut ps = Vec::with_capacity(k);
+            for i in 0..k {
+                let name = interner.intern(&format!("tcyc_{i}"));
+                let (rid, p) =
+                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+                fids.push(b.add_function(name, rid, i == 0, sp)?);
+                rids.push(rid);
+                ps.push(p[0]);
+            }
+            if let Some(&entry) = fids.first() {
+                b.set_entry(entry);
+            }
+            for i in 0..k {
+                let next = ApplyTarget::Direct(fids[(i + 1) % k]);
+                let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
+                let (_, k1) =
+                    b.emit_const(rids[i], ConstVal::Int(Int::from(1)), int_f.clone(), sp)?;
+                let (_, out) =
+                    b.emit_prim(rids[i], PrimOp::Add, &[c1[0], k1], int_f.clone(), sp)?;
+                b.set_region_results(rids[i], &[out])?;
+            }
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
+fn build_single_tied_ring_2reg(k: usize) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let mut interner = Interner::new();
+            let sp = Span::synthetic();
+            let int_f = EdgeFact::typed(ZirType::Int);
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut fids = Vec::with_capacity(k);
+            let mut rids = Vec::with_capacity(k);
+            let mut ps = Vec::with_capacity(k);
+            for i in 0..k {
+                let name = interner.intern(&format!("tring2_{i}"));
+                let (rid, p) =
+                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+                fids.push(b.add_function(name, rid, i == 0, sp)?);
+                rids.push(rid);
+                ps.push(p[0]);
+            }
+            if let Some(&entry) = fids.first() {
+                b.set_entry(entry);
+            }
+            for i in 0..k {
+                let next = ApplyTarget::Direct(fids[(i + 1) % k]);
+                let prev = ApplyTarget::Direct(fids[(i + k - 1) % k]);
+                let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
+                let (_, c2) = b.emit_apply(rids[i], prev, &[ps[i]], one_int, sp)?;
+                let (_, out) =
+                    b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
+                b.set_region_results(rids[i], &[out])?;
+            }
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
 fn build_rc_reuse_chain(n: usize) -> ZirModule {
     unwrap_built(
         (|| -> Result<_, ZirError> {
@@ -457,6 +531,28 @@ fn zir_scaling_suite() -> TestRes {
         64,
         3,
         build_many_independent_tied_sccs,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    assert_preferred(&check_scaling_allocating(
+        "zir_alpha_hash_single_tied_cycle",
+        125,
+        3,
+        build_single_tied_cycle,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    assert_preferred(&check_scaling_allocating(
+        "zir_alpha_hash_single_tied_ring_2reg",
+        24,
+        3,
+        build_single_tied_ring_2reg,
         |(m, i)| {
             let d = alpha_hash_module(m, i);
             assert!(d.is_ok());

@@ -14,6 +14,9 @@ use crate::word::{Word, tag};
 /// Failure returned by [`RtHeap::release`] that preserves the rejected
 /// [`OwnedWord`] handle so callers can recover and release it on its true heap
 /// without leaking or resorting to `unsafe` cleanup.
+///
+/// Intentionally does **not** implement `From<ReleaseError> for RtError` so `?`
+/// in `Result<_, RtError>` functions cannot silently drop and leak [`Self::owned`].
 #[derive(Debug)]
 pub struct ReleaseError {
     /// Unmodified linear handle returned back to the caller.
@@ -39,12 +42,6 @@ impl fmt::Display for ReleaseError {
 impl std::error::Error for ReleaseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
-    }
-}
-
-impl From<ReleaseError> for RtError {
-    fn from(value: ReleaseError) -> Self {
-        value.error
     }
 }
 
@@ -312,9 +309,15 @@ impl RtHeap {
 
     /// Releases `owned`, freeing any sub-objects whose refcount hits zero.
     ///
-    /// If `owned` does not belong to this heap or refcount decrement fails,
-    /// returns `Err(ReleaseError { owned, error })` so the caller retains
-    /// ownership and can safely release `owned` on its true heap.
+    /// Top-level ownership, refcount, and root layout validation fail
+    /// non-destructively (leaving `refcount` and heap statistics unmodified)
+    /// and return `Err(ReleaseError { owned, error })` so the caller retains
+    /// ownership and can safely recover or release `owned` on its true heap.
+    ///
+    /// If a corrupted nested child header is encountered mid-cascade after the
+    /// root's refcount was already decremented, the drop worklist is cleared
+    /// before returning `Err(ReleaseError { owned, error })` to prevent
+    /// double-free/UB; treat the heap as poisoned rather than retrying `release`.
     pub fn release(&mut self, owned: OwnedWord) -> Result<(), ReleaseError> {
         self.check_owned(&owned)
             .and_then(|w| self.dec_rc_inner(w))

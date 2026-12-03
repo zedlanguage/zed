@@ -447,3 +447,51 @@ fn residual_direct_fold_covers_load_param_settled_callee_memo_mem_and_unsupporte
         .expect("tight mem leaves callee dynamic");
     assert_eq!(res_mem.side_table.get(a1[0]), Some(&StageTag::Dynamic));
 }
+
+#[test]
+fn pe_budget_rejects_oversized_const_before_cloning_side_table_or_settled_body() {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let sp = Span::synthetic();
+
+    // f0: zero-arg pure function returning a 64 KiB string literal; settled map also holds
+    // a 64 KiB payload exceeding `mem_limit_bytes = 64`.
+    let big_payload = "x".repeat(65_536);
+    let (f0, r0, _) = b
+        .begin_function(interner.intern("big_const"), &[], true, sp)
+        .expect("f0");
+    let (_, c0) = b
+        .emit_const(r0, ConstVal::Str(big_payload.clone()), str_f.clone(), sp)
+        .expect("c0");
+    b.set_region_results(r0, &[c0]).expect("r0");
+
+    // f1: calls f0() directly so `step_apply` also checks `settled_fn_consts` under budget.
+    let (_, r1, _) = b
+        .begin_function(interner.intern("caller"), &[], true, sp)
+        .expect("f1");
+    let (_, call0) = b
+        .emit_apply(
+            r1,
+            ApplyTarget::Direct(f0),
+            &[],
+            std::slice::from_ref(&str_f),
+            sp,
+        )
+        .expect("call0");
+    b.set_region_results(r1, &call0).expect("r1");
+    let module = b.finish();
+
+    let mut settled = FastHashMap::default();
+    settled.insert(f0, ConstVal::Str(big_payload));
+
+    let tiny = StageLimits {
+        work_limit: 1_000,
+        mem_limit_bytes: 64,
+    };
+    let res = build_residual_zir_with_limits(&module, &settled, &interner, tiny)
+        .expect("oversized payload rejected cleanly");
+    assert_eq!(res.side_table.get(c0), Some(&StageTag::Dynamic));
+    assert_eq!(res.side_table.get(call0[0]), Some(&StageTag::Dynamic));
+    assert_eq!(res.folded_values, 0);
+}

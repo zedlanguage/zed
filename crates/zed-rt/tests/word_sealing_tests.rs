@@ -333,15 +333,34 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     assert!(matches!(inner_err, RtError::RefCount { .. }));
     heap_a.release(recovered)?;
 
-    // Also exercise `From<ReleaseError> for RtError` with a zero-leak scalar error.
-    let scalar_rel_err = zed_rt::ReleaseError {
-        owned: OwnedWord::unit(),
-        error: RtError::RefCount {
-            reason: "synthetic release error conversion check",
-        },
+    // Top-level refcount failure fails non-destructively and returns `OwnedWord` for recovery.
+    let probe = heap_a.alloc_rope_str_owned("non-destructive-release")?;
+    let live_before = heap_a.live_objects();
+    let probe_ptr = probe.as_raw_word().payload_bits() as *mut zed_rt::RcHeader;
+    #[expect(
+        unsafe_code,
+        reason = "test simulates corrupted zero refcount to verify non-destructive release error"
+    )]
+    // SAFETY: `probe` is a live heap object exclusively owned by `heap_a`.
+    unsafe {
+        (*probe_ptr).refcount = 0;
+    }
+    let Err(corrupt_err) = heap_a.release(probe) else {
+        return Err("expected zero-refcount release to fail".into());
     };
-    let converted: RtError = scalar_rel_err.into();
-    assert!(matches!(converted, RtError::RefCount { .. }));
+    assert!(matches!(corrupt_err.error, RtError::RefCount { .. }));
+    assert_eq!(heap_a.live_objects(), live_before);
+    let (recovered_probe, _) = corrupt_err.into_parts();
+    #[expect(
+        unsafe_code,
+        reason = "restoring test-corrupted refcount before clean owned release"
+    )]
+    // SAFETY: `recovered_probe` is the unmodified live heap object returned by `ReleaseError`.
+    unsafe {
+        (*probe_ptr).refcount = 1;
+    }
+    heap_a.release(recovered_probe)?;
+    assert_eq!(heap_a.live_objects(), live_before - 1);
 
     for w in [
         cl, ap, rec, pm, ps, pv, arr, tup, rgo, rg, bi, by, s, i1, i2,

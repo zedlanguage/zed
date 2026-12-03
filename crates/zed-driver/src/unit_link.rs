@@ -7,14 +7,20 @@
 //! compiles through the interleaved `Check <-> PE` pipeline to Cranelift JIT
 //! or standalone native AOT ELF executables.
 
+mod interp;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use zed_diag::DiagBag;
-use zed_resolve::{Resolution, UnitResolution, extract_all_imports_from_ast};
+use zed_resolve::{Resolution, UnitResolution};
 use zed_rt::RtPortHost;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
+
+use self::interp::{
+    InterpShimLines, collect_import_erasure_edits, collect_unit_string_interp_edits,
+};
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
@@ -246,12 +252,14 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
         graph: &ws.graph,
     };
     let mut shims = OverloadShimRegistry::default();
+    let mut interp_shims = InterpShimLines::default();
     let mut drafts: Vec<UnitDraftSpec<'_>> = Vec::with_capacity(ws.compile_order.len());
     let mut field_cands: Vec<FieldUfcsCandidate> = Vec::new();
     for &uid in &ws.compile_order {
         if let (Some(unit), Some(unit_res)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
             let draft_idx = drafts.len();
             let base_edits = collect_unit_edits(
+                ws,
                 unit,
                 uid == ws.entry_unit,
                 unit_res,
@@ -259,6 +267,7 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
                 draft_idx,
                 &mut shims,
                 &mut used_names,
+                &mut interp_shims,
                 &mut field_cands,
             );
             drafts.push(UnitDraftSpec {
@@ -268,6 +277,12 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
                 base_edits,
             });
         }
+    }
+    if !interp_shims.is_empty()
+        && let Some(last) = drafts.last_mut()
+    {
+        let end = last.source.len();
+        last.base_edits.push((end, end, interp_shims.render()));
     }
     if !field_cands.is_empty() {
         let use_embedded_prelude = ws
@@ -293,6 +308,7 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
     reason = "per-unit linker edit collector threads shared workspace tables and registries"
 )]
 fn collect_unit_edits(
+    ws: &LoadedWorkspace,
     unit: &LoadedUnit,
     is_entry: bool,
     unit_res: &UnitResolution,
@@ -300,38 +316,13 @@ fn collect_unit_edits(
     draft_idx: usize,
     shims: &mut OverloadShimRegistry,
     used_names: &mut BTreeSet<String>,
+    interp_shims: &mut InterpShimLines,
     field_cands: &mut Vec<FieldUfcsCandidate>,
 ) -> Vec<(usize, usize, String)> {
     let source = &unit.source;
     let arena = &unit.parsed.arena;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-
-    let top_import_spans: BTreeSet<(usize, usize)> = unit
-        .parsed
-        .top_decls
-        .iter()
-        .filter_map(|&did| {
-            let mut inner = did;
-            while let Some(Decl::Annotated { decl, .. }) = arena.decl(inner) {
-                inner = *decl;
-            }
-            matches!(arena.decl(inner), Some(Decl::Import { .. }))
-                .then(|| arena.decl_span(inner))
-                .flatten()
-                .map(|sp| (sp.start.as_usize(), sp.end.as_usize()))
-        })
-        .collect();
-    for spec in extract_all_imports_from_ast(arena, &unit.parsed.top_decls) {
-        let key = (spec.span.start.as_usize(), spec.span.end.as_usize());
-        // Preserve block classification (`&('{' Item)`) when erasing nested
-        // block-level imports so `{ import m; m.f() }` stays a `Block`.
-        let repl = if top_import_spans.contains(&key) {
-            String::new()
-        } else {
-            "_ = ();".to_owned()
-        };
-        push_valid_edit(source, key.0, key.1, repl, &mut edits);
-    }
+    collect_import_erasure_edits(source, arena, &unit.parsed.top_decls, &mut edits);
     for &raw_id in &unit.parsed.top_decls {
         collect_decl_edits(unit, raw_id, is_entry, unit_res, ctx, &mut edits);
     }
@@ -345,6 +336,18 @@ fn collect_unit_edits(
         used_names,
         &mut edits,
         field_cands,
+    );
+    collect_unit_string_interp_edits(
+        ws,
+        source,
+        arena,
+        is_entry,
+        unit_res,
+        ctx,
+        shims,
+        used_names,
+        interp_shims,
+        &mut edits,
     );
     collect_type_and_pat_edits(source, arena, unit_res, ctx, &mut edits);
     edits
@@ -374,6 +377,9 @@ fn collect_expr_edits(
         let Some(res) = unit_res.expr_resolution(eid) else {
             continue;
         };
+        if matches!(arena.expr(eid), Some(Expr::StringInterp { .. })) {
+            continue;
+        }
         let (s, e) = (span.start.as_usize(), span.end.as_usize());
         let Some(target) = resolve_mangled_or_shim(res, ctx, shims, used_names) else {
             continue;
@@ -401,8 +407,8 @@ fn collect_expr_edits(
                     unit_res.expr_resolution(*receiver),
                     Some(Resolution::UnitQual(_))
                 ) {
-                    if let Some(paren_rel) = source.get(s..e).and_then(|sl| sl.find('(')) {
-                        push_valid_edit(source, s, s + paren_rel, target, edits);
+                    if let Some(rel) = source.get(s..e).and_then(|sl| sl.find('(')) {
+                        push_valid_edit(source, s, s + rel, target, edits);
                     }
                 } else if let Some((start, end)) =
                     find_member_ident_span(source, arena, *receiver, e, *method, ctx.interner)
@@ -413,12 +419,11 @@ fn collect_expr_edits(
             Some(Expr::InfixCall { op, lhs, rhs }) => {
                 if let (Some(ls), Some(rs)) = (arena.expr_span(*lhs), arena.expr_span(*rhs))
                     && let Some(mid) = source.get(ls.end.as_usize()..rs.start.as_usize())
+                    && let orig = ctx.interner.resolve_or_empty(*op)
+                    && let Some(rel) = find_ident_offset(mid, orig)
                 {
-                    let orig = ctx.interner.resolve_or_empty(*op);
-                    if let Some(ident_rel) = find_ident_offset(mid, orig) {
-                        let start = ls.end.as_usize() + ident_rel;
-                        push_valid_edit(source, start, start + orig.len(), target, edits);
-                    }
+                    let start = ls.end.as_usize() + rel;
+                    push_valid_edit(source, start, start + orig.len(), target, edits);
                 }
             }
             _ => {}
@@ -467,20 +472,16 @@ fn collect_decl_edits(
         }
         _ => {}
     }
-    if is_entry {
-        return;
-    }
-    let Some(new_name) = unit_res
-        .decl_def(inner)
-        .or_else(|| unit_res.decl_def(raw_id))
-        .and_then(|def_id| ctx.mangled.get(&def_id))
-    else {
-        return;
-    };
-    if let (Some(span), Some((kw_prefix, orig_name))) = (
-        arena.decl_span(inner),
-        decl_header_parts(arena, inner, ctx.interner),
-    ) && let Some(slice) = source.get(span.start.as_usize()..span.end.as_usize())
+    if !is_entry
+        && let Some(new_name) = unit_res
+            .decl_def(inner)
+            .or_else(|| unit_res.decl_def(raw_id))
+            .and_then(|def_id| ctx.mangled.get(&def_id))
+        && let (Some(span), Some((kw_prefix, orig_name))) = (
+            arena.decl_span(inner),
+            decl_header_parts(arena, inner, ctx.interner),
+        )
+        && let Some(slice) = source.get(span.start.as_usize()..span.end.as_usize())
         && let Some(pos) = find_ident_offset(slice, &orig_name)
     {
         let s = span.start.as_usize();

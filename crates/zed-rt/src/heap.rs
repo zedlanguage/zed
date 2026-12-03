@@ -446,37 +446,36 @@ impl RtHeap {
 
     fn drain_drop_work(&mut self) -> Result<(), RtError> {
         while let Some(mut ptr) = self.drop_work.pop() {
-            #[expect(unsafe_code, reason = "decrementing refcount before iterative drop")]
+            #[expect(
+                unsafe_code,
+                reason = "validating header refcount and layout before mutating refcount or freeing"
+            )]
             // SAFETY: `ptr` was extracted from a live heap `Word` owned by `&mut self`.
-            let (tag, cap, should_free) = unsafe {
+            let (tag, layout) = unsafe {
                 let hdr = ptr.as_mut();
-                if let Err(err) =
+                if let Err(e) =
                     check_rc_live(hdr.refcount, "double free detected (refcount already zero)")
                 {
                     self.drop_work.clear();
-                    return Err(err);
+                    return Err(e);
                 }
                 if hdr.refcount == u64::MAX {
-                    (hdr.tag, hdr.cap, false)
+                    continue;
                 } else if hdr.refcount > 1 {
                     hdr.refcount -= 1;
-                    (hdr.tag, hdr.cap, false)
-                } else {
-                    hdr.refcount = 0;
-                    (hdr.tag, hdr.cap, true)
+                    continue;
                 }
+                let layout = match object_layout(hdr.tag, hdr.cap) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.drop_work.clear();
+                        return Err(e);
+                    }
+                };
+                hdr.refcount = 0;
+                (hdr.tag, layout)
             };
-            if !should_free {
-                continue;
-            }
             self.push_children(ptr, tag);
-            let layout = match object_layout(tag, cap) {
-                Ok(l) => l,
-                Err(err) => {
-                    self.drop_work.clear();
-                    return Err(err);
-                }
-            };
             #[expect(unsafe_code, reason = "deallocating RC block whose refcount hit zero")]
             // SAFETY: `ptr` was allocated via `alloc_raw` with the exact same `layout`.
             unsafe {

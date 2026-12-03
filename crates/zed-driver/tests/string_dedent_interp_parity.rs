@@ -211,7 +211,7 @@ fn string_interpolation_negative_controls_report_exact_hole_spans() -> TestRes {
     assert_eq!(res_span.start.as_usize(), missing_start);
     assert_eq!(res_span.end.as_usize(), missing_end);
 
-    // 2. Missing `Utf8String(int)` overload -> exact diagnostic on hole `42`.
+    // 2. Missing `Utf8String(int)` overload -> exact `E_TYPE_MISMATCH` on hole `42`.
     let no_ov_src = "main() -> Utf8String = \"n = ${42}\";\n";
     let compiled_no = compile_source("no_ov.zed", no_ov_src, CompileConfig::default())?;
     assert!(compiled_no.has_errors());
@@ -221,8 +221,8 @@ fn string_interpolation_negative_controls_report_exact_hole_spans() -> TestRes {
         .diagnostics
         .as_slice()
         .iter()
-        .find(|d| d.code == "E_NO_MATCHING_OVERLOAD" || d.code == "E_TYPE_MISMATCH")
-        .ok_or("expected missing-overload or type-mismatch diagnostic")?;
+        .find(|d| d.code == "E_TYPE_MISMATCH")
+        .ok_or("expected exact E_TYPE_MISMATCH diagnostic on hole `42`")?;
     let ov_span = ov_diag.primary_span().ok_or("missing primary span")?;
     assert_eq!(ov_span.start.as_usize(), num_start);
     assert_eq!(ov_span.end.as_usize(), num_end);
@@ -243,33 +243,67 @@ fn string_interpolation_negative_controls_report_exact_hole_spans() -> TestRes {
     assert_eq!(br_span.start.as_usize(), br_start);
     assert_eq!(br_span.end.as_usize(), br_end);
 
-    // 4. `any` parameter MUST NOT silently bypass `Utf8String(...)` check.
+    // 4. `any` parameter MUST NOT silently bypass `Utf8String(...)` check -> exact E_TYPE_MISMATCH on `x`.
     let any_src = "f(x: any) -> Utf8String = \"v=${x}\";\n";
     let compiled_any = compile_source("any_hole.zed", any_src, CompileConfig::default())?;
-    assert!(
-        compiled_any.has_errors(),
-        "`any` hole without `Utf8String(any)` must be rejected"
-    );
+    assert!(compiled_any.has_errors());
+    let any_x_start = any_src.find("${x}").ok_or("${x} offset")? + 2;
+    let any_x_end = any_x_start + 1;
+    let any_diag = compiled_any
+        .diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code == "E_TYPE_MISMATCH")
+        .ok_or("expected exact E_TYPE_MISMATCH on `any` hole")?;
+    let any_span = any_diag.primary_span().ok_or("missing primary span")?;
+    assert_eq!(any_span.start.as_usize(), any_x_start);
+    assert_eq!(any_span.end.as_usize(), any_x_end);
 
-    // 5. Unhandled failure atom inside hole must bubble out and fail return type check.
+    // 5. Unhandled failure atom inside hole must bubble out -> exact E_UNHANDLED_FAILURE on string expr.
     let bubble_src = "f(x: Utf8String | #err) -> Utf8String = \"hi ${x}\";\n";
     let compiled_bub = compile_source("bubble_hole.zed", bubble_src, CompileConfig::default())?;
-    assert!(
-        compiled_bub.has_errors(),
-        "unhandled #err inside interpolation hole must fail checking"
-    );
+    assert!(compiled_bub.has_errors());
+    let bub_lit = "\"hi ${x}\"";
+    let bub_start = bubble_src.find(bub_lit).ok_or("bubble lit offset")?;
+    let bub_end = bub_start + bub_lit.len();
+    let bub_diag = compiled_bub
+        .diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code == "E_UNHANDLED_FAILURE")
+        .ok_or("expected exact E_UNHANDLED_FAILURE on unhandled #err hole")?;
+    let bub_span = bub_diag.primary_span().ok_or("missing primary span")?;
+    assert_eq!(bub_span.start.as_usize(), bub_start);
+    assert_eq!(bub_span.end.as_usize(), bub_end);
 
-    // 6. Empty `${}` and malformed `${1 +}` holes fail syntax validation cleanly.
-    for bad_hole in [
-        "main() -> Utf8String = \"${}\";\n",
-        "main() -> Utf8String = \"${1 +}\";\n",
-    ] {
-        let compiled = compile_source("bad_hole.zed", bad_hole, CompileConfig::default())?;
-        assert!(
-            compiled.has_errors(),
-            "expected syntax error for {bad_hole}"
-        );
-    }
+    // 6. Empty `${}` and malformed `${1 +}` holes emit exact E_SYN_UNEXPECTED_TOKEN at `}`.
+    let empty_hole = "main() -> Utf8String = \"${}\";\n";
+    let compiled_empty = compile_source("empty_hole.zed", empty_hole, CompileConfig::default())?;
+    assert!(compiled_empty.has_errors());
+    let empty_close = empty_hole.find('}').ok_or("empty } offset")?;
+    let empty_diag = compiled_empty
+        .diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code == "E_SYN_UNEXPECTED_TOKEN")
+        .ok_or("expected exact E_SYN_UNEXPECTED_TOKEN for empty `${}`")?;
+    let empty_span = empty_diag.primary_span().ok_or("missing primary span")?;
+    assert_eq!(empty_span.start.as_usize(), empty_close);
+    assert_eq!(empty_span.end.as_usize(), empty_close + 1);
+
+    let bad_expr_hole = "main() -> Utf8String = \"${1 +}\";\n";
+    let compiled_bad = compile_source("bad_hole.zed", bad_expr_hole, CompileConfig::default())?;
+    assert!(compiled_bad.has_errors());
+    let bad_close = bad_expr_hole.find('}').ok_or("bad } offset")?;
+    let bad_diag = compiled_bad
+        .diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code == "E_SYN_UNEXPECTED_TOKEN")
+        .ok_or("expected exact E_SYN_UNEXPECTED_TOKEN for malformed `${1 +}`")?;
+    let bad_span = bad_diag.primary_span().ok_or("missing primary span")?;
+    assert_eq!(bad_span.start.as_usize(), bad_close);
+    assert_eq!(bad_span.end.as_usize(), bad_close);
 
     // 7. Structural `--calls` query walks into `${...}` interpolation holes.
     let q = zed_driver::query_source(
@@ -282,5 +316,143 @@ fn string_interpolation_negative_controls_report_exact_hole_spans() -> TestRes {
         "expected query --calls to find `g()` inside string interpolation hole: {:?}",
         q.hits
     );
+    Ok(())
+}
+
+#[test]
+fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> TestRes {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zed_driver::{PackageConfig, compile_workspace_file, run_workspace_jit};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "zed_multi_unit_interp_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        dir.join("fmt.zed"),
+        concat!(
+            "local Utf8String(x: int) -> Utf8String = if x == 7 { \"seven\" } else { \"other\" };\n",
+            "local bump(n: int) -> int = n + 1;\n",
+            "render(name: Utf8String, x: int) -> Utf8String = \"hi ${name}: val=${bump(x)}\";\n",
+            "nested(x: int) -> Utf8String = \"out[${\"in(${x})\"}]\";\n",
+            "dedented(x: int) -> Utf8String = \"\"\"\n",
+            "    cost=\\$${x}\n",
+            "    \"\"\";\n",
+            "esc_and_adj(a: int, b: int) -> Utf8String = \"${a}${b}\\n\\r\\t\\0\\\\\\\"\\u{0001}\";\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("plain.zed"),
+        concat!(
+            "echo(s: Utf8String) -> Utf8String = \"plain=${s}\";\n",
+            "echo2(s: Utf8String) -> Utf8String = \"${s}\";\n",
+            "block_local_flag(flag: bool) -> Utf8String = {\n",
+            "    local Utf8String(b: bool) -> Utf8String = if b { \"yes\" } else { \"no\" };\n",
+            "    \"flag=${flag}\"\n",
+            "};\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("shout.zed"),
+        concat!(
+            "local Utf8String(s: Utf8String) -> Utf8String = s ++ \"!\";\n",
+            "exclaim(s: Utf8String) -> Utf8String = \"${s}\";\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("ushout.zed"),
+        concat!(
+            "local Utf8String(_v: bool | Utf8String, tag: Utf8String = \"?\") -> Utf8String = tag;\n",
+            "ask(s: Utf8String) -> Utf8String = \"${s}\";\n",
+        ),
+    )?;
+    let main_p = dir.join("main.zed");
+    fs::write(
+        &main_p,
+        concat!(
+            "import fmt.{render, nested, dedented, esc_and_adj};\n",
+            "import plain.{echo, echo2, block_local_flag};\n",
+            "import shout.{exclaim};\n",
+            "import ushout.{ask};\n",
+            "Utf8String(x: int) -> Utf8String = if x == 7 { \"ENTRY_WRONG\" } else { \"entry\" };\n",
+            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
+            "    render(\"zed\", 6),\n",
+            "    nested(7),\n",
+            "    dedented(7),\n",
+            "    esc_and_adj(7, 8),\n",
+            "    echo(\"ok\"),\n",
+            "    echo2(\"id\"),\n",
+            "    block_local_flag(true),\n",
+            "    exclaim(\"boom\"),\n",
+            "    ask(\"hi\"),\n",
+            "    \"entry=${7}\"\n",
+            ");\n",
+        ),
+    )?;
+
+    let ws_compiled = compile_workspace_file(&main_p, PackageConfig::default())?;
+    assert!(
+        !ws_compiled.has_errors(),
+        "multi-unit StringInterp compile failed:\n{}",
+        ws_compiled.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+    let expected = concat!(
+        "tuple:(",
+        "str:\"hi zed: val=seven\",",
+        "str:\"out[in(seven)]\",",
+        "str:\"cost=$seven\",",
+        "str:\"sevenother\\n\\r\\t\\0\\\\\\\"\\u{1}\",",
+        "str:\"plain=ok\",",
+        "str:\"id\",",
+        "str:\"flag=yes\",",
+        "str:\"boom!\",",
+        "str:\"?\",",
+        "str:\"entry=ENTRY_WRONG\"",
+        ")",
+    );
+    let run = run_workspace_jit(
+        &main_p,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run.live_objects, 0);
+    assert_eq!(run.canonical, expected);
+
+    let linked = ws_compiled
+        .linked_source
+        .as_deref()
+        .ok_or("expected linked source for multi-unit workspace")?;
+    assert_4way_parity("multi_unit_interp_linked", linked, expected)?;
+
+    // Negative isolation control: non-entry unit lacking `Utf8String(int)` MUST NOT
+    // silently capture entry unit's `Utf8String(int)` after linking.
+    fs::write(
+        dir.join("leak.zed"),
+        "bad(x: int) -> Utf8String = \"leak=${x}\";\n",
+    )?;
+    let leak_main = dir.join("leak_main.zed");
+    fs::write(
+        &leak_main,
+        concat!(
+            "import leak.{bad};\n",
+            "Utf8String(x: int) -> Utf8String = \"captured\";\n",
+            "main() -> Utf8String = bad(1);\n",
+        ),
+    )?;
+    let leak_ws = compile_workspace_file(&leak_main, PackageConfig::default())?;
+    assert!(
+        leak_ws.has_errors(),
+        "non-entry unit must not capture entry unit's Utf8String(int)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

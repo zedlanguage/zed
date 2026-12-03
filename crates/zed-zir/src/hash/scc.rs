@@ -1,26 +1,22 @@
 //! Canonical α-invariant tie-breaking for mutually recursive SCCs whose peers
 //! remain indistinguishable under 1-WL color refinement.
 //!
-//! When 1-WL leaves tied peers in an SCC (`distinct_classes < |SCC|`), each
-//! member `u` induces a canonical rooted view: peers are assigned dense local
-//! indices `0, 1, ...` strictly in first-visit order of an iterative backward
-//! traversal from region results and effectful nodes (never inspecting raw
-//! `FuncId`s or the array order of independent pure nodes). Hashing the ordered
-//! peer bodies under `u`'s local numbering preserves exact repeated-vs-distinct
-//! peer call identity and multi-hop call-graph topology while staying 100%
-//! α-invariant under all `FuncId` permutations and independent-node reorderings.
+//! Performs a single `O(k * b)` pass over the SCC to extract each member's
+//! ordered live peer list and α-invariant structurally grouped dead-call peer
+//! list, then dispatches to the `O(k * b)` simple-cycle or generator-verified
+//! automorphism-orbit canonicalizers in [`crate::hash::scc_fast`].
 
 use zed_ds::{DenseMap, Id, NodeId as DsNodeId};
-use zed_hash::{Digest, Domain, Hasher};
+use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
+use crate::hash::scc_fast::{canonicalize_multi_edge_scc, try_canonicalize_simple_cycle};
 use crate::hash::{func_body, is_order_sensitive};
 use crate::hash_region::RegionHasher;
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::keypath_hash::{for_each_keypath_dep, for_each_outputs_keypath_dep};
-
-const TAG_SCC_VIEW: u8 = 0x13;
+use crate::validate::for_each_child_region;
 
 enum WalkTarget {
     Region(RegionId),
@@ -28,32 +24,59 @@ enum WalkTarget {
     Node(NodeId),
 }
 
-/// Lazily initialized, module-reusable scratch buffers for tied-SCC tie-breaking.
-///
-/// Reusing `local_ranks`, `visited_nodes`, and the traversal stacks across all
-/// tied SCCs in a module avoids per-SCC `O(|V| + |F|)` reallocations so modules
-/// with `M` independent small tied SCCs hash in strictly `O(V + E)` time and memory.
-#[derive(Default)]
-pub(crate) struct TiedSccScratch {
-    local_ranks: DenseMap<FuncId, u32>,
-    bfs: Vec<FuncId>,
-    visited_nodes: Vec<u64>,
-    next_stamp: u64,
-    stack: Vec<WalkTarget>,
-    dep_scratch: Vec<ValueId>,
-    unreached_digests: Vec<Digest>,
+/// Pre-extracted SCC peer adjacency used by [`crate::hash::scc_fast`].
+pub(crate) struct PeerGraph {
+    pub(crate) fids: Vec<FuncId>,
+    pub(crate) bodies: Vec<RegionId>,
+    pub(crate) live_peers: Vec<Vec<usize>>,
+    pub(crate) dead_groups: Vec<Vec<Vec<usize>>>,
+    pub(crate) all_out: Vec<FastHashSet<usize>>,
+    pub(crate) all_in: Vec<FastHashSet<usize>>,
 }
 
-struct PeerDiscovery<'a> {
+impl PeerGraph {
+    /// Returns the sole non-self SCC peer of `u` iff `u` calls exactly one
+    /// distinct non-self peer across both live and dead direct calls.
+    pub(crate) fn single_peer(&self, u: usize) -> Option<usize> {
+        let live = &self.live_peers[u];
+        let dead = &self.dead_groups[u];
+        match (live.len(), dead.len()) {
+            (1, 0) => Some(live[0]),
+            (0, 1) if dead[0].len() == 1 => Some(dead[0][0]),
+            _ => None,
+        }
+    }
+}
+
+/// Lazily initialized, module-reusable scratch buffers for tied-SCC tie-breaking.
+///
+/// Reusing `local_ranks`, `visited_nodes`, and traversal stacks across all tied
+/// SCCs avoids per-SCC `O(|V| + |F|)` reallocations so modules with `M`
+/// independent small tied SCCs hash in strictly `O(V + E)` time and memory.
+#[derive(Default)]
+pub(crate) struct TiedSccScratch {
+    pub(crate) local_ranks: DenseMap<FuncId, u32>,
+    comp_index: DenseMap<FuncId, usize>,
+    visited_nodes: Vec<u64>,
+    visited_regions: Vec<u64>,
+    next_stamp: u64,
+    stack: Vec<WalkTarget>,
+    region_stack: Vec<RegionId>,
+    dep_scratch: Vec<ValueId>,
+}
+
+struct LivePeerCollector<'a> {
     module: &'a ZirModule,
     interner: &'a Interner,
     keypath_index: &'a DenseMap<ValueId, usize>,
-    base_ranks: &'a DenseMap<FuncId, u32>,
     scratch: &'a mut TiedSccScratch,
+    self_idx: usize,
     stamp: u64,
+    seen_live: FastHashSet<usize>,
+    out_live: Vec<usize>,
 }
 
-impl PeerDiscovery<'_> {
+impl LivePeerCollector<'_> {
     fn walk_region(&mut self, root: RegionId) {
         self.scratch.stack.clear();
         self.scratch.stack.push(WalkTarget::Region(root));
@@ -68,10 +91,6 @@ impl PeerDiscovery<'_> {
 
     fn visit_region(&mut self, rid: RegionId) {
         if let Some(reg) = self.module.regions.get(rid) {
-            // Push LIFO in reverse of canonical visit order:
-            // 1. `reg.results[0..]`
-            // 2. order-sensitive (effectful) nodes in program order
-            // 3. region-parameter keypath dependencies (when present)
             if !self.keypath_index.is_empty() {
                 for &param_vid in reg.params.iter().rev() {
                     self.push_value_keypath_deps(param_vid);
@@ -127,15 +146,13 @@ impl PeerDiscovery<'_> {
         if let NodeKind::Apply {
             target: ApplyTarget::Direct(callee),
         } = kind
-            && self.base_ranks.contains_key(callee)
-            && !self.scratch.local_ranks.contains_key(callee)
+            && let Some(&peer_idx) = self.scratch.comp_index.get(callee)
+            && peer_idx != self.self_idx
+            && self.seen_live.insert(peer_idx)
         {
-            let next_id = u32::try_from(self.scratch.bfs.len()).unwrap_or(u32::MAX);
-            self.scratch.local_ranks.insert(callee, next_id);
-            self.scratch.bfs.push(callee);
+            self.out_live.push(peer_idx);
         }
 
-        // Canonical visit order: inputs -> output keypath deps -> child regions.
         self.push_child_regions_rev(kind);
         if !self.keypath_index.is_empty() {
             self.scratch.dep_scratch.clear();
@@ -215,99 +232,199 @@ pub(crate) fn canonicalize_tied_scc(
     if scratch.visited_nodes.len() < module.nodes.len() {
         scratch.visited_nodes.resize(module.nodes.len(), 0);
     }
-    let offset = u32::try_from(comp.len()).unwrap_or(u32::MAX);
-    round.clear();
-
-    for &u in comp {
-        let root_fid = FuncId(u.0);
-        let root_body = func_body(module, root_fid)?;
-        scratch.next_stamp = scratch.next_stamp.saturating_add(1);
-        let stamp = scratch.next_stamp;
-        scratch.bfs.clear();
-        scratch.local_ranks.insert(root_fid, 0);
-        scratch.bfs.push(root_fid);
-
-        let mut head = 0usize;
-        while head < scratch.bfs.len() {
-            let cur_body = func_body(module, scratch.bfs[head])?;
-            head += 1;
-            let mut walker = PeerDiscovery {
-                module,
-                interner,
-                keypath_index: hasher.keypath_index(),
-                base_ranks,
-                scratch,
-                stamp,
-            };
-            walker.walk_region(cur_body);
-        }
-
-        let has_unreached = scratch.bfs.len() < comp.len();
-        if has_unreached {
-            for &w in comp {
-                let fid = FuncId(w.0);
-                if !scratch.local_ranks.contains_key(fid) {
-                    let base_r = base_ranks.get(fid).copied().unwrap_or(0);
-                    scratch
-                        .local_ranks
-                        .insert(fid, offset.saturating_add(base_r));
-                }
-            }
-        }
-
-        let view = hash_rooted_view(
-            module,
-            comp,
-            offset,
-            has_unreached,
-            hasher,
-            digests,
-            scratch,
-        )?;
-        round.push((view, root_fid, root_body));
-        for &w in comp {
-            scratch.local_ranks.remove(FuncId(w.0));
-        }
+    if scratch.visited_regions.len() < module.regions.len() {
+        scratch.visited_regions.resize(module.regions.len(), 0);
     }
-    round.sort_unstable_by_key(|&(d, _, _)| d);
-    Ok(())
+    let graph = build_peer_graph(module, interner, comp, base_ranks, hasher, scratch)?;
+    if try_canonicalize_simple_cycle(&graph, hasher, digests, scratch, round)? {
+        return Ok(());
+    }
+    canonicalize_multi_edge_scc(&graph, base_ranks, hasher, digests, scratch, round)
 }
 
-fn hash_rooted_view(
+fn build_peer_graph(
     module: &ZirModule,
+    interner: &Interner,
     comp: &[DsNodeId],
-    offset: u32,
-    has_unreached: bool,
-    hasher: &mut RegionHasher<'_>,
-    digests: &DenseMap<FuncId, Digest>,
+    base_ranks: &DenseMap<FuncId, u32>,
+    hasher: &RegionHasher<'_>,
     scratch: &mut TiedSccScratch,
-) -> Result<Digest, ZirError> {
-    let mut vh = Hasher::new(Domain::Zir);
-    vh.write_tag(TAG_SCC_VIEW);
-    vh.write_u64(scratch.bfs.len() as u64);
-    for &fid in &scratch.bfs {
-        let body = func_body(module, fid)?;
-        let d =
-            hasher.hash_region_tree_fresh(body, digests, Some(&scratch.local_ranks), Some(fid))?;
-        vh.write_digest(d);
+) -> Result<PeerGraph, ZirError> {
+    let k = comp.len();
+    let mut fids = Vec::with_capacity(k);
+    let mut bodies = Vec::with_capacity(k);
+    for (idx, &u) in comp.iter().enumerate() {
+        let fid = FuncId(u.0);
+        fids.push(fid);
+        bodies.push(func_body(module, fid)?);
+        scratch.comp_index.insert(fid, idx);
     }
-    scratch.unreached_digests.clear();
-    if has_unreached {
-        for &w in comp {
-            let fid = FuncId(w.0);
-            if scratch.local_ranks.get(fid).copied().unwrap_or(0) >= offset {
-                let body = func_body(module, fid)?;
-                let d = hasher.hash_region_tree_fresh(
-                    body,
-                    digests,
-                    Some(&scratch.local_ranks),
-                    Some(fid),
-                )?;
-                scratch.unreached_digests.push(d);
+
+    let mut live_peers = Vec::with_capacity(k);
+    let mut dead_counts: Vec<FastHashMap<usize, u32>> = Vec::with_capacity(k);
+    let mut any_dead = false;
+
+    for (idx, &body) in bodies.iter().enumerate() {
+        scratch.next_stamp = scratch.next_stamp.saturating_add(1);
+        let stamp = scratch.next_stamp;
+        let mut collector = LivePeerCollector {
+            module,
+            interner,
+            keypath_index: hasher.keypath_index(),
+            scratch,
+            self_idx: idx,
+            stamp,
+            seen_live: FastHashSet::default(),
+            out_live: Vec::new(),
+        };
+        collector.walk_region(body);
+        let seen_live = collector.seen_live;
+        live_peers.push(collector.out_live);
+
+        let dead = collect_dead_peers(module, body, idx, stamp, &seen_live, scratch);
+        if !dead.is_empty() {
+            any_dead = true;
+        }
+        dead_counts.push(dead);
+    }
+
+    for &fid in &fids {
+        scratch.comp_index.remove(fid);
+    }
+
+    let (dead_groups, all_out, all_in) = if any_dead {
+        group_dead_peers_canonically(&fids, &live_peers, &dead_counts, base_ranks)
+    } else {
+        (vec![Vec::new(); k], Vec::new(), Vec::new())
+    };
+
+    Ok(PeerGraph {
+        fids,
+        bodies,
+        live_peers,
+        dead_groups,
+        all_out,
+        all_in,
+    })
+}
+
+fn collect_dead_peers(
+    module: &ZirModule,
+    root_body: RegionId,
+    self_idx: usize,
+    stamp: u64,
+    seen_live: &FastHashSet<usize>,
+    scratch: &mut TiedSccScratch,
+) -> FastHashMap<usize, u32> {
+    let mut dead = FastHashMap::default();
+    scratch.region_stack.clear();
+    scratch.region_stack.push(root_body);
+
+    while let Some(rid) = scratch.region_stack.pop() {
+        let (Some(rslot), Some(reg)) = (
+            scratch.visited_regions.get_mut(rid.index()),
+            module.regions.get(rid),
+        ) else {
+            continue;
+        };
+        if *rslot == stamp {
+            continue;
+        }
+        *rslot = stamp;
+        for &nid in &reg.nodes {
+            let Some(node) = module.nodes.get(nid) else {
+                continue;
+            };
+            let _ = for_each_child_region(module, node.kind, |child, _| {
+                scratch.region_stack.push(child);
+                Ok(())
+            });
+            let is_live = scratch
+                .visited_nodes
+                .get(nid.index())
+                .is_some_and(|&s| s == stamp);
+            if !is_live
+                && let NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } = node.kind
+                && let Some(&peer_idx) = scratch.comp_index.get(callee)
+                && peer_idx != self_idx
+                && !seen_live.contains(&peer_idx)
+            {
+                *dead.entry(peer_idx).or_insert(0) += 1;
             }
         }
-        scratch.unreached_digests.sort_unstable();
     }
-    vh.write_slice(&scratch.unreached_digests, |h, &d| h.write_digest(d));
-    Ok(vh.finish())
+    dead
+}
+
+type DeadProfile = (u32, u32, bool, usize, usize, usize, usize);
+
+type GroupedDeadPeers = (
+    Vec<Vec<Vec<usize>>>,
+    Vec<FastHashSet<usize>>,
+    Vec<FastHashSet<usize>>,
+);
+
+fn group_dead_peers_canonically(
+    fids: &[FuncId],
+    live_peers: &[Vec<usize>],
+    dead_counts: &[FastHashMap<usize, u32>],
+    base_ranks: &DenseMap<FuncId, u32>,
+) -> GroupedDeadPeers {
+    let k = fids.len();
+    let all_out: Vec<FastHashSet<usize>> = (0..k)
+        .map(|u| {
+            let mut s: FastHashSet<usize> = live_peers[u].iter().copied().collect();
+            s.extend(dead_counts[u].keys().copied());
+            s
+        })
+        .collect();
+    let mut all_in: Vec<FastHashSet<usize>> = (0..k).map(|_| FastHashSet::default()).collect();
+    for (u, nbrs) in all_out.iter().enumerate() {
+        for &v in nbrs {
+            all_in[v].insert(u);
+        }
+    }
+
+    let mut out = Vec::with_capacity(k);
+    for (u, (dead_u, live_u)) in dead_counts.iter().zip(live_peers).enumerate() {
+        let mut items: Vec<(DeadProfile, usize)> = Vec::with_capacity(dead_u.len());
+        for (&v, &count) in dead_u {
+            let rank_v = base_ranks.get(fids[v]).copied().unwrap_or(0);
+            let has_back = all_out[v].contains(&u);
+            let (mut sib_out, mut sib_in) = (0usize, 0usize);
+            for &x in dead_u.keys() {
+                if x != v {
+                    sib_out += usize::from(all_out[v].contains(&x));
+                    sib_in += usize::from(all_out[x].contains(&v));
+                }
+            }
+            let (mut live_out, mut live_in) = (0usize, 0usize);
+            for &x in live_u {
+                live_out += usize::from(all_out[v].contains(&x));
+                live_in += usize::from(all_out[x].contains(&v));
+            }
+            items.push((
+                (rank_v, count, has_back, sib_out, sib_in, live_out, live_in),
+                v,
+            ));
+        }
+        items.sort_unstable_by_key(|&(prof, _)| prof);
+
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut prev_prof: Option<DeadProfile> = None;
+        for (prof, v) in items {
+            if prev_prof == Some(prof)
+                && let Some(last) = groups.last_mut()
+            {
+                last.push(v);
+            } else {
+                groups.push(vec![v]);
+                prev_prof = Some(prof);
+            }
+        }
+        out.push(groups);
+    }
+    (out, all_out, all_in)
 }

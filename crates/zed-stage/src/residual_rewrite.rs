@@ -189,9 +189,6 @@ impl ResidualRewriter<'_> {
         new_body_rid: RegionId,
         span: Span,
     ) -> bool {
-        let Some(cval) = self.settled_fn_consts.get(&old_fid).cloned() else {
-            return false;
-        };
         let is_pure = self
             .func_is_pure
             .get(old_fid.index())
@@ -200,13 +197,16 @@ impl ResidualRewriter<'_> {
         let Some(old_reg) = self.src.regions.get(old_body_rid) else {
             return false;
         };
-        if !is_pure
-            || !old_reg.params.is_empty()
-            || old_reg.results.len() != 1
-            || !self.budget.charge_val(&cval)
-        {
+        if !is_pure || !old_reg.params.is_empty() || old_reg.results.len() != 1 {
             return false;
         }
+        let Some(cval_ref) = self.settled_fn_consts.get(&old_fid) else {
+            return false;
+        };
+        if !self.budget.charge_val(cval_ref) {
+            return false;
+        }
+        let cval = cval_ref.clone();
         let res_vid = old_reg.results[0];
         let fact = const_to_edge_fact(&cval);
         let res = self

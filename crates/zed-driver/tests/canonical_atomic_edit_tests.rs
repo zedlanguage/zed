@@ -189,3 +189,224 @@ fn kernel_to_word_reports_oom_error_for_bigint_and_rat_without_leaks() -> Result
     assert_eq!(oom.heap.live_objects(), 0);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_module_alias_updates_importers_when_editing_alias_or_target()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let scratch = ScratchDir::new("symlink_alias")?;
+    let pkg = scratch.path.join("pkg");
+    fs::create_dir_all(&pkg)?;
+    fs::write(pkg.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+
+    let base_src = "helper(x: int) -> int = x + 10;\n";
+    let main_src = "import alias.{helper};\nmain() -> int = helper(32);\n";
+    let base_p = pkg.join("base.zed");
+    let alias_p = pkg.join("alias.zed");
+    let main_p = pkg.join("main.zed");
+    fs::write(&base_p, base_src)?;
+    symlink(&base_p, &alias_p)?;
+    fs::write(&main_p, main_src)?;
+
+    // 1. Editing through the symlink path `alias.zed` preserves `alias` and updates `main.zed`.
+    let out1 = edit_file(
+        &alias_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(base_src),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "add_ten".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out1.written);
+    let main_after_1 = fs::read_to_string(&main_p)?;
+    assert!(
+        main_after_1.contains("import alias.{add_ten}"),
+        "sibling importing symlink alias missed update: {main_after_1}"
+    );
+    assert!(main_after_1.contains("add_ten(32)"));
+    let run1 = run_workspace_jit(
+        &main_p,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run1.canonical, "int:42");
+
+    // 2. Editing the canonical target `base.zed` directly ALSO discovers `alias.zed` and updates `main.zed`.
+    let base_mid = fs::read_to_string(&base_p)?;
+    let out2 = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_mid),
+            op: EditOp::Rename {
+                old: "add_ten".to_owned(),
+                new: "plus_ten".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out2.written);
+    let main_after_2 = fs::read_to_string(&main_p)?;
+    assert!(
+        main_after_2.contains("import alias.{plus_ten}"),
+        "editing base.zed missed symlink-alias importer: {main_after_2}"
+    );
+    assert!(main_after_2.contains("plus_ten(32)"));
+    let run2 = run_workspace_jit(
+        &main_p,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run2.canonical, "int:42");
+
+    // 3. In-package symlink whose canonical target has a non-unit filename still updates importers.
+    let ext_p = pkg.join("ext-target.zed");
+    let ext_src = "ext_fn(x: int) -> int = x * 3;\n";
+    let ext_link = pkg.join("ext_alias.zed");
+    let ext_main = pkg.join("ext_main.zed");
+    fs::write(&ext_p, ext_src)?;
+    symlink(&ext_p, &ext_link)?;
+    fs::write(
+        &ext_main,
+        "import ext_alias.{ext_fn};\nmain() -> int = ext_fn(14);\n",
+    )?;
+    let out3 = edit_file(
+        &ext_link,
+        &EditOptions {
+            expect_hash: hash_source_hex(ext_src),
+            op: EditOp::Rename {
+                old: "ext_fn".to_owned(),
+                new: "triple_it".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out3.written);
+    let ext_main_after = fs::read_to_string(&ext_main)?;
+    assert!(ext_main_after.contains("import ext_alias.{triple_it}"));
+    let run3 = run_workspace_jit(
+        &ext_main,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run3.canonical, "int:42");
+
+    // 4. Sibling importing BOTH `alias` and `base` receives cumulative edits (no clobber)
+    // for both `--rename` and `--add-param`, and symlink to non-`.zed` target also updates.
+    let dual_main = pkg.join("dual_main.zed");
+    fs::write(
+        &dual_main,
+        concat!(
+            "import alias;\n",
+            "import base.{plus_ten};\n",
+            "main() -> int = alias.plus_ten(11) + plus_ten(11);\n",
+        ),
+    )?;
+    let base_cur = fs::read_to_string(&base_p)?;
+    let out4 = edit_file(
+        &alias_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_cur),
+            op: EditOp::Rename {
+                old: "plus_ten".to_owned(),
+                new: "bump_ten".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out4.written);
+    let dual_after_ren = fs::read_to_string(&dual_main)?;
+    assert!(
+        dual_after_ren.contains("alias.bump_ten(11)")
+            && dual_after_ren.contains("import base.{bump_ten}")
+            && dual_after_ren.contains("+ bump_ten(11)"),
+        "dual-alias rename clobbered sibling edits: {dual_after_ren}"
+    );
+    let run4 = run_workspace_jit(
+        &dual_main,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run4.canonical, "int:42");
+
+    let base_cur2 = fs::read_to_string(&base_p)?;
+    let out5 = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_cur2),
+            op: EditOp::AddParam {
+                func: "bump_ten".to_owned(),
+                param_name: "extra".to_owned(),
+                param_type: "int".to_owned(),
+                default_expr: "0".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out5.written);
+    let dual_after_add = fs::read_to_string(&dual_main)?;
+    assert!(
+        dual_after_add.contains("alias.bump_ten(11, 0)")
+            && dual_after_add.contains("+ bump_ten(11, 0)"),
+        "dual-alias add-param clobbered sibling edits: {dual_after_add}"
+    );
+    let run5 = run_workspace_jit(
+        &dual_main,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run5.canonical, "int:42");
+
+    // 5. `.zed` symlink pointing to a non-`.zed` target file still triggers sibling updates.
+    let raw_target = pkg.join("raw_impl.txt");
+    let raw_alias = pkg.join("raw_alias.zed");
+    let raw_main = pkg.join("raw_main.zed");
+    let raw_src = "raw_fn(x: int) -> int = x + 2;\n";
+    fs::write(&raw_target, raw_src)?;
+    symlink(&raw_target, &raw_alias)?;
+    fs::write(
+        &raw_main,
+        "import raw_alias.{raw_fn};\nmain() -> int = raw_fn(40);\n",
+    )?;
+    let out6 = edit_file(
+        &raw_alias,
+        &EditOptions {
+            expect_hash: hash_source_hex(raw_src),
+            op: EditOp::Rename {
+                old: "raw_fn".to_owned(),
+                new: "add_two".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out6.written);
+    let raw_main_after = fs::read_to_string(&raw_main)?;
+    assert!(
+        raw_main_after.contains("import raw_alias.{add_two}")
+            && raw_main_after.contains("add_two(40)"),
+        "non-.zed symlink target missed sibling update: {raw_main_after}"
+    );
+    let run6 = run_workspace_jit(
+        &raw_main,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run6.canonical, "int:42");
+    Ok(())
+}

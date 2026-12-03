@@ -62,15 +62,15 @@ impl ResidualRewriter<'_> {
     }
 
     pub(crate) fn record_side_table_const(&mut self, vid: ValueId, cref: ConstRef) -> bool {
-        let Some(cval) = self.const_ref_val(cref).cloned() else {
+        let Some(cval_ref) = self.const_ref_val(cref) else {
             return false;
         };
-        if !self.budget.can_fit_val(&cval) {
+        if !self.budget.can_fit_val(cval_ref) {
             return false;
         }
-        let _ = self
-            .budget
-            .charge_bytes(const_val_heap_payload_bytes(&cval));
+        let payload_bytes = const_val_heap_payload_bytes(cval_ref);
+        let cval = cval_ref.clone();
+        let _ = self.budget.charge_bytes(payload_bytes);
         let _ = self.side_table.insert(vid, StageTag::StaticConst(cval));
         true
     }
@@ -197,10 +197,11 @@ impl ResidualRewriter<'_> {
                 .unwrap_or(false)
         {
             let folded = if old_ins.is_empty()
-                && let Some(cval) = self.settled_fn_consts.get(&old_fid).cloned()
+                && let Some(cval_ref) = self.settled_fn_consts.get(&old_fid)
+                && self.budget.can_fit_val(cval_ref)
                 && self.budget.tick()
             {
-                Some(cval)
+                Some(cval_ref.clone())
             } else if old_ins.iter().all(|v| self.val_consts.contains_key(v)) {
                 let src = self.src;
                 let val_consts = &self.val_consts;

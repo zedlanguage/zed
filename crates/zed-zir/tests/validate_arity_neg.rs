@@ -797,11 +797,70 @@ fn rejects_tuple_packing_load_param_aliasing_and_dual_unit_root_minting() -> Tes
         true,
         sp,
     )?;
-    let (lb, _) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(st_io)])?;
+    let (lb, _) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(st_io.clone())])?;
     let (_, c1) = b.emit_const(lb, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
     b.set_region_results(lb, &[c1])?;
     let (_, lam) = b.emit_lambda(r, lb, 0, 1, &[ps[0]], EdgeFact::unknown(), sp)?;
     b.set_region_results(r, &[lam])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    // 8. `LoadParam` with `EdgeFact::unknown()` aliasing a `State(_)` param is rejected
+    // when returned alongside the param, packed into a `Prim`, or forked across `Apply`.
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("dup_load_param_unknown_fact"),
+        &[ParamSpec::new(st_io.clone())],
+        true,
+        sp,
+    )?;
+    let (_, lp) = b.emit_load_param(r, 0, EdgeFact::unknown(), sp)?;
+    b.set_region_results(r, &[ps[0], lp])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("prim_load_param_unknown_fact"),
+        &[ParamSpec::new(st_io.clone())],
+        true,
+        sp,
+    )?;
+    let (_, lp) = b.emit_load_param(r, 0, EdgeFact::unknown(), sp)?;
+    let (_, bad_add) = b.emit_prim(r, PrimOp::Add, &[lp, lp], EdgeFact::unknown(), sp)?;
+    b.set_region_results(r, &[ps[0], bad_add])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation { .. })
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (sink, sr, sps) = b.begin_function(
+        interner.intern("state_sink"),
+        &[ParamSpec::new(st_io.clone())],
+        true,
+        sp,
+    )?;
+    b.set_region_results(sr, &[sps[0]])?;
+    let (_, r, ps) = b.begin_function(
+        interner.intern("apply_load_param_unknown_fact"),
+        &[ParamSpec::new(st_io.clone())],
+        true,
+        sp,
+    )?;
+    let (_, lp) = b.emit_load_param(r, 0, EdgeFact::unknown(), sp)?;
+    let (_, out1) = b.emit_apply(
+        r,
+        ApplyTarget::Direct(sink),
+        &[lp],
+        std::slice::from_ref(&st_io),
+        sp,
+    )?;
+    b.set_region_results(r, &[ps[0], out1[0]])?;
     assert!(matches!(
         validate_module(&b.finish()),
         Err(ZirError::PortStateViolation { .. })

@@ -133,10 +133,24 @@ pub(crate) fn atomic_write_batch(files: &[(&Path, &[u8])]) -> Result<(), DriverE
 
 pub(crate) fn atomic_write_batch_with_rename<F>(
     files: &[(&Path, &[u8])],
-    mut rename_fn: F,
+    rename_fn: F,
 ) -> Result<(), DriverError>
 where
     F: FnMut(&Path, &Path) -> Result<(), DriverError>,
+{
+    atomic_write_batch_with_renames(files, rename_fn, |src, dst| {
+        fs::rename(src, dst).map_err(io_err)
+    })
+}
+
+fn atomic_write_batch_with_renames<F, R>(
+    files: &[(&Path, &[u8])],
+    mut publish_rename: F,
+    mut rollback_rename: R,
+) -> Result<(), DriverError>
+where
+    F: FnMut(&Path, &Path) -> Result<(), DriverError>,
+    R: FnMut(&Path, &Path) -> Result<(), DriverError>,
 {
     if files.is_empty() {
         return Ok(());
@@ -144,15 +158,15 @@ where
     let mut staged = stage_batch(files)?;
     let mut published = Vec::with_capacity(staged.len());
     for (idx, item) in staged.iter_mut().enumerate() {
-        match rename_fn(&item.staged.path, item.dest) {
+        match publish_rename(&item.staged.path, item.dest) {
             Ok(()) => {
                 item.staged.disarm();
                 published.push(idx);
             }
             Err(err) => {
-                rollback_published(&mut staged, &published);
+                let rb_failures = rollback_published(&mut staged, &published, &mut rollback_rename);
                 sync_parent_dirs(&staged);
-                return Err(err);
+                return Err(combine_rollback_error(err, &rb_failures));
             }
         }
     }
@@ -173,7 +187,8 @@ fn stage_batch<'a>(files: &[(&'a Path, &[u8])]) -> Result<Vec<StagedWrite<'a>>, 
                 let bak = write_temp_file(dest, ".zedc-bak-", &orig, Some(perms.clone()))?;
                 (Some(bak), Some(perms))
             }
-            Err(_) => (None, None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(err) => return Err(io_err(err)),
         };
         let staged = write_temp_file(dest, ".zedc-tmp-", bytes, existing_perms)?;
         out.push(StagedWrite {
@@ -185,17 +200,42 @@ fn stage_batch<'a>(files: &[(&'a Path, &[u8])]) -> Result<Vec<StagedWrite<'a>>, 
     Ok(out)
 }
 
-fn rollback_published(staged: &mut [StagedWrite<'_>], published: &[usize]) {
+fn rollback_published<R>(
+    staged: &mut [StagedWrite<'_>],
+    published: &[usize],
+    rollback_rename: &mut R,
+) -> Vec<String>
+where
+    R: FnMut(&Path, &Path) -> Result<(), DriverError>,
+{
+    let mut failures = Vec::new();
     for &idx in published.iter().rev() {
         let item = &mut staged[idx];
         if let Some(bak) = item.backup.as_mut() {
-            if fs::rename(&bak.path, item.dest).is_ok() {
-                bak.disarm();
+            match rollback_rename(&bak.path, item.dest) {
+                Ok(()) => bak.disarm(),
+                Err(rb_err) => {
+                    // Preserve the backup file on disk instead of deleting it on drop.
+                    bak.disarm();
+                    failures.push(format!(
+                        "rollback failed for `{}` ({rb_err}); backup preserved at `{}`",
+                        item.dest.display(),
+                        bak.path.display()
+                    ));
+                }
             }
         } else {
             let _ = fs::remove_file(item.dest);
         }
     }
+    failures
+}
+
+fn combine_rollback_error(publish_err: DriverError, rb_failures: &[String]) -> DriverError {
+    if rb_failures.is_empty() {
+        return publish_err;
+    }
+    DriverError::Io(format!("{publish_err}; {}", rb_failures.join("; ")))
 }
 
 fn sync_parent_dirs(staged: &[StagedWrite<'_>]) {
@@ -295,5 +335,54 @@ mod tests {
             atomic_write_batch(&[(bad_parent.as_path(), b"1"), (third.as_path(), b"2")]).is_err()
         );
         sync_dir(&tmp.dir.join("missing_sync_dir"));
+
+        // Non-NotFound `metadata` error (directory without +x) must fail `stage_batch`
+        // rather than silently treating destination as missing.
+        let no_exec_dir = tmp.dir.join("no_exec");
+        fs::create_dir_all(&no_exec_dir).unwrap();
+        let hidden = no_exec_dir.join("secret.zed");
+        fs::write(&hidden, b"keep_me\n").unwrap();
+        fs::set_permissions(&no_exec_dir, Permissions::from_mode(0o000)).unwrap();
+        let meta_err =
+            atomic_write_batch(&[(hidden.as_path(), b"overwrite"), (third.as_path(), b"y")]);
+        fs::set_permissions(&no_exec_dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(meta_err.is_err());
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), "keep_me\n");
+
+        // Double-failure (publish failure + rollback restore failure): backup MUST remain
+        // intact on disk and error MUST report the preserved backup path.
+        let mut pub_calls = 0usize;
+        let double_err = atomic_write_batch_with_renames(
+            &[
+                (existing.as_path(), b"broken_a\n"),
+                (third.as_path(), b"broken_c\n"),
+            ],
+            |src, dst| {
+                pub_calls += 1;
+                if pub_calls == 2 {
+                    return Err(DriverError::Io("injected publish failure 2".to_owned()));
+                }
+                fs::rename(src, dst).map_err(io_err)
+            },
+            |_bak, _dst| Err(DriverError::Io("injected rollback failure".to_owned())),
+        )
+        .unwrap_err();
+        let msg = double_err.to_string();
+        assert!(msg.contains("injected publish failure 2"), "msg={msg}");
+        assert!(msg.contains("rollback failed"), "msg={msg}");
+        assert!(msg.contains(".zedc-bak-"), "msg={msg}");
+        let preserved_baks: Vec<PathBuf> = fs::read_dir(&tmp.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".zedc-bak-"))
+            })
+            .collect();
+        assert_eq!(preserved_baks.len(), 1, "baks={preserved_baks:?}");
+        assert_eq!(fs::read_to_string(&preserved_baks[0]).unwrap(), "final_a\n");
+        fs::remove_file(&preserved_baks[0]).unwrap();
     }
 }

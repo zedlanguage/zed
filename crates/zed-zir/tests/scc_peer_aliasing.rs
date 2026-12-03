@@ -448,3 +448,303 @@ fn unvalidated_tied_scc_with_out_of_bounds_param_origin_never_panics() -> TestRe
     let _digest = alpha_hash_module(&built.module, &interner)?;
     Ok(())
 }
+
+fn build_dead_circulant_scc(
+    interner: &mut Interner,
+    perm: &[usize],
+    offsets: (usize, usize),
+    swap_dead_order: bool,
+) -> Result<ZirModule, ZirError> {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let one_int = std::slice::from_ref(&int_f);
+    let k = perm.len();
+    let mut b = ModuleBuilder::new();
+    let mut fids = vec![FuncId(0); k];
+    let mut rids = vec![RegionId(0); k];
+    let mut ps = vec![ValueId(0); k];
+    for &logical in perm {
+        let name = interner.intern(&format!("dcirc_{logical}"));
+        let (rid, p) = b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+        fids[logical] = b.add_function(name, rid, true, sp)?;
+        rids[logical] = rid;
+        ps[logical] = p[0];
+    }
+    b.set_entry(fids[0]);
+    for i in 0..k {
+        let p1 = fids[(i + offsets.0) % k];
+        let p2 = fids[(i + offsets.1) % k];
+        let (first, second) = if swap_dead_order { (p2, p1) } else { (p1, p2) };
+        let _ = b.emit_apply(rids[i], ApplyTarget::Direct(first), &[ps[i]], one_int, sp)?;
+        let _ = b.emit_apply(rids[i], ApplyTarget::Direct(second), &[ps[i]], one_int, sp)?;
+        b.set_region_results(rids[i], &[ps[i]])?;
+    }
+    let m = b.finish();
+    validate_module(&m)?;
+    Ok(m)
+}
+
+#[test]
+fn dead_call_seven_node_topologies_distinguished_and_permutation_invariant() -> TestRes {
+    let id_perm = [0, 1, 2, 3, 4, 5, 6];
+    let shuf_perm = [4, 1, 6, 0, 5, 2, 3];
+
+    // Undirected 7-cycle (i -> {i+1, i-1}) vs directed circulant (i -> {i+1, i+2})
+    // where ALL peer calls are unreached dead pure nodes.
+    let mut i1 = Interner::new();
+    let m_undir_a = build_dead_circulant_scc(&mut i1, &id_perm, (1, 6), false)?;
+    let mut i2 = Interner::new();
+    let m_undir_b = build_dead_circulant_scc(&mut i2, &shuf_perm, (1, 6), true)?;
+    let mut i3 = Interner::new();
+    let m_dir_a = build_dead_circulant_scc(&mut i3, &id_perm, (1, 2), false)?;
+    let mut i4 = Interner::new();
+    let m_dir_b = build_dead_circulant_scc(&mut i4, &shuf_perm, (1, 2), true)?;
+
+    let d_undir_a = alpha_hash_module(&m_undir_a, &i1)?;
+    let d_undir_b = alpha_hash_module(&m_undir_b, &i2)?;
+    let d_dir_a = alpha_hash_module(&m_dir_a, &i3)?;
+    let d_dir_b = alpha_hash_module(&m_dir_b, &i4)?;
+
+    assert_eq!(d_undir_a, d_undir_b, "dead C_7 must be alpha-invariant");
+    assert_eq!(d_dir_a, d_dir_b, "dead C_7(1,2) must be alpha-invariant");
+    assert_ne!(
+        d_undir_a, d_dir_a,
+        "dead-call C_7 and C_7(1,2) topologies must have distinct digests"
+    );
+
+    // 7-node 3-regular dead-call circulant i -> {i+1, i+2, i+4} mod 7: all 3 dead
+    // neighbors form an oriented 3-cycle with identical DeadProfile; even AND odd
+    // FuncId permutations plus reversed dead-node order must produce identical digests.
+    let build_dead_3reg = |perm: &[usize], rev: bool| -> Result<(ZirModule, Interner), ZirError> {
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let one_int = std::slice::from_ref(&int_f);
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let mut fids = [FuncId(0); 7];
+        let mut rids = [RegionId(0); 7];
+        let mut ps = [ValueId(0); 7];
+        for &logical in perm {
+            let name = interner.intern(&format!("d3_{logical}"));
+            let (rid, p) =
+                b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+            fids[logical] = b.add_function(name, rid, true, sp)?;
+            rids[logical] = rid;
+            ps[logical] = p[0];
+        }
+        b.set_entry(fids[0]);
+        for i in 0..7 {
+            let mut offs = [1usize, 2, 4];
+            if rev {
+                offs.reverse();
+            }
+            for o in offs {
+                let target = ApplyTarget::Direct(fids[(i + o) % 7]);
+                let _ = b.emit_apply(rids[i], target, &[ps[i]], one_int, sp)?;
+            }
+            b.set_region_results(rids[i], &[ps[i]])?;
+        }
+        let m = b.finish();
+        validate_module(&m)?;
+        Ok((m, interner))
+    };
+
+    let (m3_id, i3_id) = build_dead_3reg(&[0, 1, 2, 3, 4, 5, 6], false)?;
+    let (m3_odd, i3_odd) = build_dead_3reg(&[0, 1, 2, 3, 4, 6, 5], true)?;
+    let (m3_shuf, i3_shuf) = build_dead_3reg(&[5, 2, 0, 6, 3, 1, 4], true)?;
+    let d3_id = alpha_hash_module(&m3_id, &i3_id)?;
+    let d3_odd = alpha_hash_module(&m3_odd, &i3_odd)?;
+    let d3_shuf = alpha_hash_module(&m3_shuf, &i3_shuf)?;
+    assert_eq!(
+        d3_id, d3_odd,
+        "dead 3-reg circulant must be invariant under odd perm"
+    );
+    assert_eq!(
+        d3_id, d3_shuf,
+        "dead 3-reg circulant must be invariant under shuffle"
+    );
+    assert_ne!(
+        d3_id, d_dir_a,
+        "3-reg dead circulant must differ from 2-reg"
+    );
+
+    // Multi-pair-tie dead-call SCC: 3 sequential dead-pair ties (0->{1,2}, 1&2->{3,4},
+    // 3&4->{5,6}, 5&6->{0}) plus asymmetric second-tie variant stay strictly alpha-invariant.
+    let build_dead_pairs = |edges: &[&[usize]],
+                            perm: &[usize],
+                            rev: bool|
+     -> Result<(ZirModule, Interner), ZirError> {
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let one_int = std::slice::from_ref(&int_f);
+        let k = perm.len();
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let mut fids = vec![FuncId(0); k];
+        let mut rids = vec![RegionId(0); k];
+        let mut ps = vec![ValueId(0); k];
+        for &logical in perm {
+            let name = interner.intern(&format!("mp_{logical}"));
+            let (rid, p) =
+                b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+            fids[logical] = b.add_function(name, rid, true, sp)?;
+            rids[logical] = rid;
+            ps[logical] = p[0];
+        }
+        b.set_entry(fids[0]);
+        for (i, nbrs) in edges.iter().enumerate() {
+            let ordered: Vec<usize> = if rev {
+                nbrs.iter().rev().copied().collect()
+            } else {
+                nbrs.to_vec()
+            };
+            for target_i in ordered {
+                let _ = b.emit_apply(
+                    rids[i],
+                    ApplyTarget::Direct(fids[target_i]),
+                    &[ps[i]],
+                    one_int,
+                    sp,
+                )?;
+            }
+            b.set_region_results(rids[i], &[ps[i]])?;
+        }
+        let m = b.finish();
+        validate_module(&m)?;
+        Ok((m, interner))
+    };
+
+    let sym_pairs: [&[usize]; 7] = [&[1, 2], &[3, 4], &[3, 4], &[5, 6], &[5, 6], &[0], &[0]];
+    let (mp_a, imp_a) = build_dead_pairs(&sym_pairs, &[0, 1, 2, 3, 4, 5, 6], false)?;
+    let (mp_b, imp_b) = build_dead_pairs(&sym_pairs, &[6, 4, 2, 0, 5, 3, 1], true)?;
+    assert_eq!(
+        alpha_hash_module(&mp_a, &imp_a)?,
+        alpha_hash_module(&mp_b, &imp_b)?,
+        "multi-pair-tie dead SCC must stay alpha-invariant"
+    );
+
+    // 8-node dead SCC with asymmetric depth-2 pair tie (exercises min-view selection across leaves).
+    let asym_pairs: [&[usize]; 8] = [
+        &[1, 2],
+        &[3, 4],
+        &[5, 6],
+        &[4, 7],
+        &[7, 0],
+        &[6, 0],
+        &[7, 0],
+        &[0, 1],
+    ];
+    let (ma_1, ima_1) = build_dead_pairs(&asym_pairs, &[0, 1, 2, 3, 4, 5, 6, 7], false)?;
+    let (ma_2, ima_2) = build_dead_pairs(&asym_pairs, &[7, 2, 1, 6, 5, 4, 3, 0], true)?;
+    assert_eq!(
+        alpha_hash_module(&ma_1, &ima_1)?,
+        alpha_hash_module(&ma_2, &ima_2)?,
+        "asymmetric multi-tie dead SCC must pick identical canonical min view"
+    );
+    Ok(())
+}
+
+#[test]
+fn periodic_simple_cycle_and_non_transitive_tied_scc_invariance() -> TestRes {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let one_int = std::slice::from_ref(&int_f);
+
+    // Periodic 6-cycle A-B-C-A-B-C vs A-C-B-A-C-B exercises KMP period > 1 & minimal rotation.
+    let build_periodic = |consts: &[i64],
+                          perm: &[usize]|
+     -> Result<(ZirModule, Interner), ZirError> {
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let k = perm.len();
+        let mut fids = vec![FuncId(0); k];
+        let mut rids = vec![RegionId(0); k];
+        let mut ps = vec![ValueId(0); k];
+        for &logical in perm {
+            let name = interner.intern(&format!("per_{logical}"));
+            let (rid, p) =
+                b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+            fids[logical] = b.add_function(name, rid, true, sp)?;
+            rids[logical] = rid;
+            ps[logical] = p[0];
+        }
+        b.set_entry(fids[0]);
+        for i in 0..k {
+            let next = fids[(i + 1) % k];
+            let (_, c) = b.emit_const(
+                rids[i],
+                ConstVal::Int(Int::from(consts[i])),
+                int_f.clone(),
+                sp,
+            )?;
+            let (_, call) =
+                b.emit_apply(rids[i], ApplyTarget::Direct(next), &[ps[i]], one_int, sp)?;
+            let (_, sum) = b.emit_prim(rids[i], PrimOp::Add, &[call[0], c], int_f.clone(), sp)?;
+            b.set_region_results(rids[i], &[sum])?;
+        }
+        let m = b.finish();
+        validate_module(&m)?;
+        Ok((m, interner))
+    };
+
+    let (m_abc_1, i_abc_1) = build_periodic(&[1, 1, 2, 1, 1, 2], &[0, 1, 2, 3, 4, 5])?;
+    let (m_abc_2, i_abc_2) = build_periodic(&[1, 1, 2, 1, 1, 2], &[4, 2, 0, 5, 3, 1])?;
+    let (m_acb, i_acb) = build_periodic(&[1, 3, 2, 1, 3, 2], &[0, 1, 2, 3, 4, 5])?;
+    let d_abc_1 = alpha_hash_module(&m_abc_1, &i_abc_1)?;
+    let d_abc_2 = alpha_hash_module(&m_abc_2, &i_abc_2)?;
+    let d_acb = alpha_hash_module(&m_acb, &i_acb)?;
+    assert_eq!(d_abc_1, d_abc_2, "periodic cycle must be alpha-invariant");
+    assert_ne!(d_abc_1, d_acb, "reversed periodic cycle must differ");
+
+    // Non-vertex-transitive 2-regular tied SCC (6 vertices: 2 triangles bridged into
+    // two distinct orbits under 1-WL: 0->1,2; 1->2,3; 2->0,4; 3->4,5; 4->5,0; 5->3,1).
+    let build_non_trans = |perm: &[usize]| -> Result<(ZirModule, Interner), ZirError> {
+        let edges: [(usize, usize); 6] = [(1, 2), (2, 3), (0, 4), (4, 5), (5, 0), (3, 1)];
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let mut fids = [FuncId(0); 6];
+        let mut rids = [RegionId(0); 6];
+        let mut ps = [ValueId(0); 6];
+        for &logical in perm {
+            let name = interner.intern(&format!("nt_{logical}"));
+            let (rid, p) =
+                b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+            fids[logical] = b.add_function(name, rid, true, sp)?;
+            rids[logical] = rid;
+            ps[logical] = p[0];
+        }
+        b.set_entry(fids[0]);
+        for i in 0..6 {
+            let (e1, e2) = edges[i];
+            let (_, c1) = b.emit_apply(
+                rids[i],
+                ApplyTarget::Direct(fids[e1]),
+                &[ps[i]],
+                one_int,
+                sp,
+            )?;
+            let (_, c2) = b.emit_apply(
+                rids[i],
+                ApplyTarget::Direct(fids[e2]),
+                &[ps[i]],
+                one_int,
+                sp,
+            )?;
+            let (_, diff) =
+                b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
+            b.set_region_results(rids[i], &[diff])?;
+        }
+        let m = b.finish();
+        validate_module(&m)?;
+        Ok((m, interner))
+    };
+
+    let (m_nt_1, i_nt_1) = build_non_trans(&[0, 1, 2, 3, 4, 5])?;
+    let (m_nt_2, i_nt_2) = build_non_trans(&[5, 3, 1, 4, 2, 0])?;
+    assert_eq!(
+        alpha_hash_module(&m_nt_1, &i_nt_1)?,
+        alpha_hash_module(&m_nt_2, &i_nt_2)?,
+        "non-vertex-transitive tied SCC must stay alpha-invariant"
+    );
+    Ok(())
+}
