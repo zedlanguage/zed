@@ -28,6 +28,7 @@ mod lower_as_into_fold;
 mod lower_as_into_kernel;
 pub mod lower_closure;
 mod lower_closure_walk;
+mod lower_discard;
 pub mod lower_expr;
 mod lower_expr_call;
 mod lower_expr_coll;

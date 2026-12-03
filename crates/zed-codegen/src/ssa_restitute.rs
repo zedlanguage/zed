@@ -388,13 +388,11 @@ fn emit_maybe_masked_dec_rc<M: Module>(
     }
 }
 
-/// Emits an unconditional `zed_rt_dec_rc` call on `vid` (never skipped by `restitute_mask`).
+/// Emits an unconditional RC decrement call on `vid` (atomic or non-atomic per `SharePlan`).
 pub(crate) fn emit_unconditional_dec_rc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId) {
     let val = fl.val(vid);
     let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let dec = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+    let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid);
+    let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
 }

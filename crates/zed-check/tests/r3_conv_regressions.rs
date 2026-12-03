@@ -81,17 +81,19 @@ main() -> int = f(#errs({ #e }), #errs({ #e }));
 
 #[test]
 fn errs_set_merge_includes_bare_member_for_every_flattening_shape() {
-    // Each shape flattens `#errs({ #e })` to bare `#e` in `merge_failure_atoms`,
-    // including union element sets, single failing operand, mixed bare+set operands,
-    // and recursively wrapped `#errs(Set(#errs(Set(#e))))`.
-    let unsound = [
+    // Per `design/03-02 §2.6:332-333`:
+    // - When >= 2 operands can fail, `merge_failure_atoms` flattens `#errs` sets
+    //   and unwraps runtime singletons to their bare member, so `#errs(_)` alone
+    //   leaves bare members unhandled (`E_UNHANDLED_FAILURE`).
+    // - When only 1 operand can fail, `#errs({ #e })` is propagated unchanged
+    //   without unwrapping to `#e`.
+    let unsound_multi = [
         "f(a: int | #errs(Set(#e | #f)), b: int | #errs(Set(#e | #f))) -> int = (a + b) else #errs(_) -> 0;\n",
-        "f(a: int | #errs(Set(#e)), b: int) -> int = (a + b) else #errs(_) -> 0;\n",
         "f(a: int | #errs(Set(#e)), b: int | #f) -> int = ((a + b) else #errs(_) -> 0) else #f -> 2;\n",
-        "f(a: int | #errs(Set(#errs(Set(#e)))), b: int) -> int = (a + b) else #errs(_) -> 0;\n",
-        "f(a: int | #errs(Set(#tag(int))), b: int) -> int = (a + b) else #errs(_) -> 0;\n",
+        "f(a: int | #errs(Set(#errs(Set(#e)))), b: int | #errs(Set(#errs(Set(#e))))) -> int = (a + b) else #errs(_) -> 0;\n",
+        "f(a: int | #errs(Set(#tag(int))), b: int | #errs(Set(#tag(int)))) -> int = (a + b) else #errs(_) -> 0;\n",
     ];
-    for src in unsound {
+    for src in unsound_multi {
         let (_, _, _, typed) = check_src(src);
         assert!(
             typed
@@ -104,12 +106,29 @@ fn errs_set_merge_includes_bare_member_for_every_flattening_shape() {
         );
     }
 
-    let handled = [
-        "f(a: int | #errs(Set(#e | #f)), b: int | #errs(Set(#e | #f))) -> int =\n    (((a + b) else #errs(_) -> 0) else #e -> 1) else #f -> 2;\nmain() -> int = f(#errs({ #e }), #errs({ #e }));\n",
-        "f(a: int | #errs(Set(#e)), b: int) -> int = ((a + b) else #errs(_) -> 0) else #e -> 1;\nmain() -> int = f(#errs({ #e }), 1);\n",
-        "f(a: int | #errs(Set(#e)), b: int | #f) -> int =\n    (((a + b) else #errs(_) -> 0) else #f -> 2) else #e -> 1;\nmain() -> int = f(#errs({ #e }), 1);\n",
+    let handled_cases = [
+        (
+            "f(a: int | #errs(Set(#e | #f)), b: int | #errs(Set(#e | #f))) -> int =\n    (((a + b) else #errs(_) -> 0) else #e -> 1) else #f -> 2;\nmain() -> int = f(#errs({ #e }), #errs({ #e }));\n",
+            1,
+        ),
+        (
+            "f(a: int | #errs(Set(#e)), b: int) -> int = (a + b) else #errs(_) -> 11;\nmain() -> int = f(#errs({ #e }), 1);\n",
+            11,
+        ),
+        (
+            "f(a: int | #errs(Set(#errs(Set(#e)))), b: int) -> int = (a + b) else #errs(_) -> 12;\nmain() -> int = f(#errs({ #errs({ #e }) }), 1);\n",
+            12,
+        ),
+        (
+            "f(a: int | #errs(Set(#tag(int))), b: int) -> int = (a + b) else #errs(_) -> 13;\nmain() -> int = f(#errs({ #tag(9) }), 1);\n",
+            13,
+        ),
+        (
+            "f(a: int | #errs(Set(#e)), b: int | #f) -> int =\n    (((a + b) else #errs(_) -> 14) else #f -> 2) else #e -> 1;\nmain() -> int = f(#errs({ #e }), 1);\n",
+            14,
+        ),
     ];
-    for src in handled {
+    for (src, want) in handled_cases {
         let (_, _, _, typed) = check_src(src);
         assert!(!typed.has_errors(), "{src:?}: {:?}", typed.diags.as_slice());
         let mut interner = Interner::new();
@@ -120,7 +139,7 @@ fn errs_set_merge_includes_bare_member_for_every_flattening_shape() {
             .eval_entry(&mut interner)
             .expect("kernel eval")
             .expect("main result");
-        assert_eq!(val, Value::Int(zed_num::Int::from(1)), "{src:?}");
+        assert_eq!(val, Value::Int(zed_num::Int::from(want)), "{src:?}");
     }
 }
 

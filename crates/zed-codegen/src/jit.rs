@@ -7,15 +7,16 @@
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use zed_ds::DenseMap;
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_rt::{ObjTag, OwnedWord, RtContext, Word, tag};
-use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
+use zed_rt::{OwnedWord, RtContext, Word, tag};
+use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, SharePlan, ShareRoots, ShareStats, ZirModule};
 
 use crate::abi_map::{AtomTable, ConstBlobPool, ValRepr, declare_rt_symbols, register_rt_symbols};
 use crate::proof_fold::domain_i128_bounds;
 use crate::proof_opts::{OptStats, analyze_module_opts};
-use crate::ssa_lower::lower_module;
+use crate::rt_owned::contains_closure;
+use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, host_isa};
 
@@ -60,17 +61,38 @@ pub struct JitModule {
     has_lambdas: bool,
     has_indirect_apply: bool,
     stats: OptStats,
+    share_plan: SharePlan,
+    share_stats: ShareStats,
     _atoms: Box<AtomTable>,
     _blobs: ConstBlobPool,
 }
 
 impl JitModule {
-    /// Verifies `rc_plan` against `module`, runs `proof-opts`, lowers all ZIR
-    /// functions and closures to Cranelift SSA registers, and finalizes native code.
+    /// Verifies `rc_plan` against `module`, runs `proof-opts` + `SharePlan` analysis,
+    /// lowers all ZIR functions and closures to Cranelift SSA registers, and finalizes code.
     pub fn compile(
         module: &ZirModule,
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
+    ) -> Result<Self, CodegenError> {
+        Self::compile_inner(module, rc_plan, config, None)
+    }
+
+    /// Compiles `module` with explicit [`ShareRoots`] overriding auto-derived parallel roots.
+    pub fn compile_with_share_roots(
+        module: &ZirModule,
+        rc_plan: &ModuleRcPlan,
+        config: JitConfig,
+        share_roots: &ShareRoots,
+    ) -> Result<Self, CodegenError> {
+        Self::compile_inner(module, rc_plan, config, Some(share_roots))
+    }
+
+    fn compile_inner(
+        module: &ZirModule,
+        rc_plan: &ModuleRcPlan,
+        config: JitConfig,
+        share_roots: Option<&ShareRoots>,
     ) -> Result<Self, CodegenError> {
         let prepared = prepare_module_for_codegen(module, rc_plan)?;
         let zir = prepared.zir();
@@ -85,7 +107,14 @@ impl JitModule {
 
         let boxed_atoms = Box::new(config.atoms);
         let atoms_ptr = (&raw const *boxed_atoms) as usize as i64;
-        let lowered = lower_module(zir, rc, &opt_plan, &mut jit, rt, config.atoms, atoms_ptr)?;
+        let lower_opts = LowerOpts {
+            atoms_ptr,
+            share_roots,
+            strict_share: true,
+            ..LowerOpts::default()
+        };
+        let (lowered, _, _) =
+            lower_module_inner(zir, rc, &opt_plan, &mut jit, rt, config.atoms, lower_opts)?;
         opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
         opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
         jit.finalize_definitions()?;
@@ -131,6 +160,8 @@ impl JitModule {
             has_lambdas: lowered.has_lambdas,
             has_indirect_apply: lowered.has_indirect_apply,
             stats: opt_plan.stats,
+            share_plan: lowered.share_plan,
+            share_stats: lowered.share_stats,
             _atoms: boxed_atoms,
             _blobs: lowered.blobs,
         })
@@ -140,6 +171,18 @@ impl JitModule {
     #[must_use]
     pub const fn opt_stats(&self) -> OptStats {
         self.stats
+    }
+
+    /// Returns the verified [`SharePlan`] lowered during compilation.
+    #[must_use]
+    pub const fn share_plan(&self) -> &SharePlan {
+        &self.share_plan
+    }
+
+    /// Returns summary counters for [`Self::share_plan`].
+    #[must_use]
+    pub const fn share_stats(&self) -> ShareStats {
+        self.share_stats
     }
 
     /// Resolves a unique top-level function's [`FuncId`] by its interned [`SymId`].
@@ -378,99 +421,5 @@ unsafe fn validate_arg_word(
                 .map_err(|e| CodegenError::Runtime(e.to_string()))
         }
         _ => Ok(()),
-    }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "traversing raw Word graph in RtHeap for closures"
-)]
-unsafe fn contains_closure(ctx: &RtContext, root: Word) -> bool {
-    if root.tag() != tag::HEAP_PTR {
-        return false;
-    }
-    // SAFETY: Caller guarantees `root` and all reachable heap words live in `ctx.heap`.
-    unsafe {
-        let Ok(hdr) = ctx.heap.header(root) else {
-            return false;
-        };
-        if hdr.tag == ObjTag::Closure {
-            return true;
-        }
-        if matches!(
-            hdr.tag,
-            ObjTag::RopeLeaf
-                | ObjTag::RopeConcat
-                | ObjTag::BigInt
-                | ObjTag::BytesSlice
-                | ObjTag::Range
-        ) {
-            return false;
-        }
-        let mut visited: FastHashSet<u64> = FastHashSet::default();
-        let mut stack = vec![root];
-        while let Some(w) = stack.pop() {
-            if w.tag() != tag::HEAP_PTR || !visited.insert(w.payload_bits()) {
-                continue;
-            }
-            let Ok(h) = ctx.heap.header(w) else {
-                continue;
-            };
-            match h.tag {
-                ObjTag::Closure => return true,
-                tag => push_word_children(ctx, tag, w, &mut stack),
-            }
-        }
-    }
-    false
-}
-
-#[expect(
-    unsafe_code,
-    reason = "pushing child heap pointers from a live container Word"
-)]
-unsafe fn push_word_children(ctx: &RtContext, tag: ObjTag, w: Word, stack: &mut Vec<Word>) {
-    // SAFETY: Caller verified `w` is live in `ctx.heap` and carries `tag`.
-    unsafe {
-        match tag {
-            ObjTag::Tuple => push_heap_words(ctx.heap.tuple_items(w).unwrap_or(&[]), stack),
-            ObjTag::Array => push_heap_words(ctx.heap.array_items(w).unwrap_or(&[]), stack),
-            ObjTag::PamSeq => {
-                push_heap_words(&ctx.heap.pam_seq_to_vec(w).unwrap_or_default(), stack);
-            }
-            ObjTag::PVecRoot => {
-                let _ = ctx.heap.pvec_for_each(w, |e| push_if_heap(e, stack));
-            }
-            ObjTag::Record => {
-                for f in ctx.heap.record_fields(w).unwrap_or(&[]) {
-                    push_if_heap(f.value, stack);
-                }
-            }
-            ObjTag::PMap => {
-                for (k, v) in ctx.heap.pmap_entries(w).unwrap_or_default() {
-                    push_if_heap(k, stack);
-                    push_if_heap(v, stack);
-                }
-            }
-            ObjTag::PSet => push_heap_words(&ctx.heap.pset_to_vec(w).unwrap_or_default(), stack),
-            ObjTag::AtomPayload => {
-                if let Ok((_, pay)) = ctx.heap.atom_payload_parts(w) {
-                    push_if_heap(pay, stack);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn push_if_heap(w: Word, stack: &mut Vec<Word>) {
-    if w.tag() == tag::HEAP_PTR {
-        stack.push(w);
-    }
-}
-
-fn push_heap_words(words: &[Word], stack: &mut Vec<Word>) {
-    for &w in words {
-        push_if_heap(w, stack);
     }
 }

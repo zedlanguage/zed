@@ -183,7 +183,7 @@ pub fn emit_indirect_apply<M: Module>(
 
     fl.builder.switch_to_block(bad_blk);
     fl.builder.seal_block(bad_blk);
-    emit_indirect_bad_callee(fl, ct, cp, args_ptr, args_len, merge_blk);
+    emit_indirect_bad_callee(fl, clo_vid, ct, cp, args_ptr, args_len, merge_blk);
 
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
@@ -194,6 +194,7 @@ pub fn emit_indirect_apply<M: Module>(
 
 fn emit_indirect_bad_callee<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    clo_vid: ValueId,
     ct: Value,
     cp: Value,
     args_ptr: Value,
@@ -223,10 +224,8 @@ fn emit_indirect_bad_callee<M: Module>(
 
     fl.builder.switch_to_block(atom_blk);
     fl.builder.seal_block(atom_blk);
-    let inc_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
+    let inc_sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, clo_vid);
+    let inc_fn = fl.mctx.clif.declare_func_in_func(inc_sym, fl.builder.func);
     fl.builder.ins().call(inc_fn, &[fl.ctx_val, ct, cp]);
     fl.builder
         .ins()
@@ -294,14 +293,12 @@ pub fn define_lambda_function<M: Module>(
         let val_map = load_lambda_params(
             mctx,
             &mut builder,
+            meta,
             &region_params,
-            meta.param_count as usize,
             needs_stack_guard,
             ctx_val,
-            clo_t,
-            clo_p,
-            args_ptr,
-            args_len,
+            (clo_t, clo_p),
+            (args_ptr, args_len),
         );
 
         let fl = FuncLowerCtx {
@@ -432,17 +429,19 @@ fn emit_lambda_arity_guard<M: Module>(
 fn load_lambda_params<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     builder: &mut FunctionBuilder<'_>,
+    meta: LambdaMeta,
     region_params: &[ValueId],
-    param_count: usize,
     needs_stack_guard: bool,
     ctx_val: Value,
-    clo_t: Value,
-    clo_p: Value,
-    args_ptr: Value,
-    args_len: Value,
+    clo: (Value, Value),
+    args: (Value, Value),
 ) -> FuncValMap {
+    let (clo_t, clo_p) = clo;
+    let (args_ptr, args_len) = args;
+    let param_count = meta.param_count as usize;
     let mut val_map = mctx.take_val_map();
     let mf = MachMemFlags::trusted();
+    let par_body = mctx.share.is_region_parallel(meta.body);
     for (idx, &pvid) in region_params.iter().enumerate() {
         let repr = mctx.opt.repr(pvid);
         let (wt, wp) = if idx < param_count {
@@ -451,12 +450,14 @@ fn load_lambda_params<M: Module>(
             let wp = builder.ins().load(types::I64, mf, args_ptr, off + 8);
             if let Some(want_tag) = expected_word_tag(repr) {
                 let bounds = param_i64_bounds(mctx.zir, pvid, repr);
+                let use_atomic = par_body || mctx.share.value_is_shared(pvid);
                 emit_lambda_param_tag_guard(
                     mctx,
                     builder,
                     want_tag,
                     bounds,
                     needs_stack_guard,
+                    use_atomic,
                     ctx_val,
                     args_ptr,
                     args_len,

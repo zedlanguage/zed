@@ -359,6 +359,7 @@ fn aot_config_variants_error_paths_system_linker_and_archive_cache() -> TestRes 
             bytes: b"not-an-elf-object".to_vec(),
             opt_stats: syn_obj.opt_stats,
             debug_summary: syn_obj.debug_summary,
+            share_stats: syn_obj.share_stats,
         };
         let bad_link = link_executable(&bad_obj, &LinkConfig::new(tmp.0.join("bad_exe")));
         assert!(matches!(bad_link, Err(CodegenError::Link(_))));

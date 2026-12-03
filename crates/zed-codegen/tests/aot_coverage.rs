@@ -226,6 +226,7 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         "rt_restitute.rs",
         "rt_join_seq.rs",
         "rt_join_seq_ops.rs",
+        "rt_join_seq_slice.rs",
         "rt_join_summary.rs",
         "rt_join_scan.rs",
         "rt_join_scan_par.rs",
@@ -274,6 +275,7 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         bytes: Vec::new(),
         opt_stats: Default::default(),
         debug_summary: Default::default(),
+        share_stats: Default::default(),
     };
     let mut bad_arch_cfg = LinkConfig::new(tmp.0.join("never_created"));
     bad_arch_cfg.archive.workspace_root = Some(tmp.0.join("no_such_ws"));

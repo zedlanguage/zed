@@ -16,6 +16,7 @@ use crate::ssa_entry::{
     FuncMeta, emit_rc_ops, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
 };
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
+use crate::ssa_share::{emit_node_promotions, emit_region_exit_promotions};
 use crate::tail_call::{
     FuncTailPlan, analyze_func_tail_calls, region_has_non_tail_calls, value_needs_rc,
 };
@@ -222,9 +223,10 @@ pub(crate) fn lower_tail_node<M: Module>(
         .as_ref()
         .is_some_and(|tl| tl.plan.is_self_tail_apply(nid));
     let outcome = if is_self_apply {
-        emit_self_tail_jump(fl, rid, &nops.pre, &inputs)?
+        emit_self_tail_jump(fl, rid, nid, &nops.pre, &inputs)?
     } else {
         emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
+        emit_node_promotions(fl, nid);
         if let NodeKind::Gamma { branches } = kind {
             emit_gamma_outcome(fl, Some(nid), branches, &inputs, &outputs, opt, true)?
         } else if let NodeKind::ElseHandle {
@@ -257,10 +259,13 @@ pub(crate) fn lower_tail_node<M: Module>(
 fn emit_self_tail_jump<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
+    nid: NodeId,
     pre_ops: &[RcOp],
     inputs: &[ValueId],
 ) -> Result<RegionOutcome, CodegenError> {
     emit_rc_ops(fl, rid, pre_ops, None);
+    emit_node_promotions(fl, nid);
+    emit_region_exit_promotions(fl, rid);
     let next_args = fl.vals(inputs);
     let (header_blk, mut jump_reprs, borrowed_slots, mut cleanups) = {
         let tl = crate::need(fl.tail_loop.as_ref(), "missing tail loop state")?;
@@ -292,10 +297,8 @@ fn emit_self_tail_jump<M: Module>(
             fl.builder.ins().iconst(types::I8, 1)
         } else {
             let (wt, wp) = box_to_word(&mut fl.builder, jump_vals[slot.param_idx]);
-            let inc = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
+            let sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, arg_vid);
+            let inc = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
             fl.builder.ins().call(inc, &[fl.ctx_val, wt, wp]);
             fl.builder.ins().iconst(types::I8, 1)
         };
@@ -333,10 +336,8 @@ fn emit_conditional_drop<M: Module>(
     fl.builder.seal_block(drop_blk);
     let val = fl.val(pvid);
     let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let dec = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+    let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, pvid);
+    let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
     fl.builder.ins().jump(cont_blk, &[]);
     fl.builder.switch_to_block(cont_blk);

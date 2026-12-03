@@ -162,7 +162,7 @@ fn heartbeat_scaling_suite() {
     );
 
     // 4. O(n) fine-grained `par_for_each_mut` with deterministic ticks on 4 workers (`worker_count >= 2`):
-    // proves active promotions (`promoted_tasks > 0`), <= 9.0x multi-thread PMU work, and <= 2.0x bytes!
+    // proves active promotions (`promoted_tasks > 0`), <= 9.0x multi-thread PMU work, and 0 heap bytes!
     let sched_fe = HeartbeatScheduler::new(HeartbeatConfig::deterministic(4, 256)).unwrap();
     let r_for_each = check_scaling_with_threads(
         "heartbeat_par_for_each_mut_multiworker_on",
@@ -187,9 +187,9 @@ fn heartbeat_scaling_suite() {
     sched_fe.shutdown();
     assert_scaling(
         &r_for_each,
-        BytesExpectation::MustAllocate,
+        BytesExpectation::ExpectZero,
         PREFERRED_RATIO,
-        PREFERRED_RATIO,
+        1.0,
     );
 
     // 5. O(n) actively promoted multi-worker `par_fold_map` (`worker_count == 4 >= 2`):

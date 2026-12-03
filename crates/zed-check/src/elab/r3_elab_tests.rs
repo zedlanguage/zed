@@ -116,7 +116,7 @@ fn r3_plan_flags_detect_all_direct_fast_ops_and_arg_sources() {
             ua = if c { a } else { #miss }; \
             um = if c { a } else { s }; \
             at = #onlyAtom; \
-            _ = ua; _ = um; _ = at; \
+            _ = ua else #miss -> a; _ = um; _ = at else #onlyAtom -> 0; \
             f(a.len, s.len) \
         };",
         &mut interner,

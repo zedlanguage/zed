@@ -202,6 +202,50 @@ pub unsafe extern "C" fn zed_rt_inc_rc(ctx: *mut RtContext, word: Word) {
     }
 }
 
+/// Transitively promotes `word` and its reachable heap subgraph to atomic RC
+/// (`RC_ATOMIC_BIT`, idempotent `O(1)` on already-promoted objects).
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer, and
+/// `word` must be either a scalar or a live heap word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI atomic RC promotion entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_promote_rc_atomic(ctx: *mut RtContext, word: Word) {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    if let Some(c) = unsafe { ctx_mut(ctx) } {
+        let _ = c.heap.promote_rc_atomic_inner(word);
+    }
+}
+
+/// Atomically increments the reference count of `word` (no-op for scalars or null `ctx`).
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and `word` must be
+/// either a scalar or a live heap word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI atomic RC retain entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_inc_rc_atomic(ctx: *const RtContext, word: Word) {
+    // SAFETY: Forwarded to `ctx_ref` with caller's shared context precondition.
+    if let Some(c) = unsafe { ctx_ref(ctx) } {
+        let _ = c.heap.inc_rc_atomic_inner(word);
+    }
+}
+
+/// Atomically decrements the reference count of `word`, iteratively reclaiming
+/// subtrees whose count hits zero after an `Acquire` fence.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer, and `word` must be
+/// either a scalar or a live heap word from `ctx` with one owned ref transferred.
+#[expect(unsafe_code, reason = "C-ABI atomic RC release entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_dec_rc_atomic(ctx: *const RtContext, word: Word) {
+    // SAFETY: Forwarded to `ctx_ref` with caller's shared context precondition.
+    if let Some(c) = unsafe { ctx_ref(ctx) } {
+        let _ = c.heap.dec_rc_atomic_inner(word);
+    }
+}
+
 /// Checked RC retain returning `Word::unit()` on success or an error atom on null
 /// `ctx`, zero-RC handle, or `u64::MAX` reference-count overflow.
 ///

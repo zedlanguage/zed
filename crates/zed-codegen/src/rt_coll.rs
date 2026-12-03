@@ -51,9 +51,9 @@ pub(crate) unsafe fn propagate_borrowed_atoms(
     }
 }
 
-/// Merges one or more borrowed failure-atom [`Word`]s into an owned canonical
-/// failure value (singletons unwrap directly; `>= 2` distinct atoms wrap into
-/// `#errs(PSet)` matching `zed_kernel::merge_failure_atoms`).
+/// Propagates a single borrowed failing operand unchanged (`design/03-02 §2.6`);
+/// when `>= 2` operands fail, merges into an owned canonical failure value
+/// matching `zed_kernel::merge_failure_atoms`.
 #[expect(
     unsafe_code,
     reason = "constructing canonical #errs(PSet) from raw Words"
@@ -65,6 +65,10 @@ pub(crate) unsafe fn merge_failure_words(
 ) -> Word {
     // SAFETY: Caller guarantees every heap word in `atoms` belongs to `ctx.heap`.
     unsafe {
+        if let [only] = atoms {
+            let _ = ctx.heap.inc_rc(*only);
+            return *only;
+        }
         let mut flat: Vec<Word> = Vec::with_capacity(atoms.len());
         let mut work: Vec<Word> = atoms.to_vec();
         while let Some(a) = work.pop() {

@@ -10,13 +10,15 @@ use zed_check::{
     register_struct_decl, resolve_named_receiver_ty,
 };
 use zed_diag::Severity;
-use zed_hash::{Digest, FastHashMap};
+use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
-use zed_types::{TypeId, project_tuple_elem, without_atoms};
+use zed_types::{
+    Carrier, TypeArena, TypeId, TypeNode, atom_tags, has_atoms, project_tuple_elem, without_atoms,
+};
 use zed_zir::{ConstVal, FuncId};
 
 use crate::ast_walk::unwrap_decl_id;
@@ -313,6 +315,9 @@ pub(crate) fn bind_top_targets(
 ) -> Vec<DefId> {
     let mut defs = Vec::new();
     if targets.len() == 1 {
+        if matches!(targets[0], BindTarget::Wild) {
+            reject_top_wildcard_atom(env, inputs, val_ty, value, span);
+        }
         if let Some(def_id) = def {
             env.set_def_type(def_id, val_ty);
             if let BindTarget::Name(sym) = targets[0] {
@@ -334,16 +339,72 @@ pub(crate) fn bind_top_targets(
     let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
     let pure_val = without_atoms(&mut env.arena, val_ty);
     for (i, target) in targets.iter().enumerate() {
-        if let BindTarget::Name(sym) = *target
-            && let Some(def_id) = env.binder_def(sym, span)
-        {
-            let sub = project_tuple_elem(&mut env.arena, pure_val, targets.len(), i);
-            env.set_def_type(def_id, sub);
-            env.bind_scope_sym(sym, def_id);
-            defs.push(def_id);
+        let sub = project_tuple_elem(&mut env.arena, pure_val, targets.len(), i);
+        match *target {
+            BindTarget::Name(sym) => {
+                if let Some(def_id) = env.binder_def(sym, span) {
+                    env.set_def_type(def_id, sub);
+                    env.bind_scope_sym(sym, def_id);
+                    defs.push(def_id);
+                }
+            }
+            BindTarget::Wild => reject_top_wildcard_atom(env, inputs, sub, value, span),
         }
     }
     defs
+}
+
+fn has_explicit_loose_atoms(arena: &TypeArena, ty: TypeId) -> bool {
+    if !has_atoms(arena, ty) || ty == arena.any {
+        return false;
+    }
+    if !atom_tags(arena, ty).is_empty() {
+        return true;
+    }
+    let mut visited: FastHashSet<TypeId> = FastHashSet::default();
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        if !arena.carriers(cur).contains(Carrier::Atom) || !visited.insert(cur) {
+            continue;
+        }
+        match arena.get(cur) {
+            Some(TypeNode::AnyAtom) => return true,
+            Some(TypeNode::Union(items) | TypeNode::Inter(items)) => {
+                stack.extend(items.iter().copied());
+            }
+            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
+            Some(TypeNode::Mu { .. }) => {
+                if let Some(unfolded) = arena.unfolded_mu(cur) {
+                    stack.push(unfolded);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn reject_top_wildcard_atom(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    ty: TypeId,
+    value: ExprId,
+    span: Span,
+) {
+    if !has_explicit_loose_atoms(&env.arena, ty) {
+        return;
+    }
+    let non_atom = without_atoms(&mut env.arena, ty);
+    let vspan = inputs.ast.expr_span(value).unwrap_or(span);
+    let exp = CheckExpectation {
+        expected: non_atom,
+        expr_id: Some(value),
+        span: vspan,
+        annot_span: None,
+        context: "unhandled failure discarded by top-level wildcard binding",
+        is_return: false,
+    };
+    let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, ty, exp);
 }
 
 /// Checks a callable body's return type against its annotation (or updates

@@ -2,17 +2,18 @@
 
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataId, FuncId as ClifFuncId, Linkage, Module};
+use cranelift_module::{DataId, FuncId as ClifFuncId, Module};
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_span::Span;
-use zed_zir::{ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use zed_zir::{
+    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, SharePlan, ShareRoots,
+    ShareStats, ValueId, ZirModule,
+};
 
 use crate::CodegenError;
-use crate::abi_map::{
-    AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr, convert_repr, entry_wrapper_sig,
-};
+use crate::abi_map::{AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr, convert_repr};
 use crate::closure_gen::{
     LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply, emit_lambda_alloc,
 };
@@ -22,11 +23,10 @@ use crate::ssa_ctrl::{
 };
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
-use crate::ssa_entry::{
-    define_entry_wrapper, emit_rc_ops, func_specialized_sig, intern_blob_in_func,
-};
+use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops, intern_blob_in_func};
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
+use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_promotions};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 
 /// Output handles returned by [`lower_module`] and [`lower_module_aot`].
@@ -44,6 +44,10 @@ pub struct LoweredModule {
     pub has_lambdas: bool,
     /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
     pub has_indirect_apply: bool,
+    /// Verified static share-analysis plan lowered into atomic/non-atomic RC ops.
+    pub share_plan: SharePlan,
+    /// Summary counters for `share_plan`.
+    pub share_stats: ShareStats,
 }
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
@@ -54,6 +58,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub rc: &'a ModuleRcPlan,
     /// Proof-driven optimization plan.
     pub opt: &'a ModuleOptPlan,
+    /// Indexed verified static share-analysis plan.
+    pub(crate) share: ShareLowerIndex,
     /// Target Cranelift module (`JITModule` or `ObjectModule`).
     pub clif: &'a mut M,
     /// Declared `zed_rt_*` and `zed_jit_*` runtime symbols.
@@ -161,6 +167,8 @@ pub(crate) struct LowerOpts<'a> {
     pub(crate) names: Option<&'a Interner>,
     pub(crate) record_debug: bool,
     pub(crate) capture_clif: bool,
+    pub(crate) share_roots: Option<&'a ShareRoots>,
+    pub(crate) strict_share: bool,
     pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
 }
 
@@ -195,9 +203,12 @@ pub(crate) fn lower_module_with_clif_dump<M: Module>(
     clif: &mut M,
     rt: RtSymbols,
     atoms: AtomTable,
+    share_roots: Option<&ShareRoots>,
 ) -> Result<(LoweredModule, String), CodegenError> {
     let opts = LowerOpts {
         capture_clif: true,
+        share_roots,
+        strict_share: true,
         ..LowerOpts::default()
     };
     lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| (r.0, r.1))
@@ -225,36 +236,10 @@ pub fn lower_module_aot<M: Module>(
         atoms_data: Some(atoms_data),
         names,
         record_debug,
+        strict_share: true,
         ..LowerOpts::default()
     };
     lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| r.0)
-}
-
-fn declare_top_funcs<M: Module>(
-    zir: &ZirModule,
-    opt: &ModuleOptPlan,
-    clif: &mut M,
-) -> Result<DenseMap<FuncId, FuncMeta>, CodegenError> {
-    let mut funcs = DenseMap::with_capacity(zir.funcs.len());
-    let wrap_sig = entry_wrapper_sig(clif);
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        let sig = func_specialized_sig(zir, opt, clif, fdef.body);
-        let clif_id = clif.declare_function(&format!("zed_fn_{}", fid.0), Linkage::Local, &sig)?;
-        let wrapper_id =
-            clif.declare_function(&format!("zed_entry_{}", fid.0), Linkage::Export, &wrap_sig)?;
-        funcs.insert(
-            fid,
-            FuncMeta {
-                zir_id: fid,
-                name: fdef.name,
-                body: fdef.body,
-                span: fdef.span,
-                clif_id,
-                wrapper_id,
-            },
-        );
-    }
-    Ok(funcs)
 }
 
 pub(crate) fn lower_module_inner<M: Module>(
@@ -266,6 +251,7 @@ pub(crate) fn lower_module_inner<M: Module>(
     atoms: AtomTable,
     opts: LowerOpts<'_>,
 ) -> Result<LowerInnerOut, CodegenError> {
+    let share = ShareLowerIndex::build(zir, opts.share_roots, opts.strict_share)?;
     let funcs = declare_top_funcs(zir, opt, clif)?;
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
@@ -282,6 +268,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         zir,
         rc,
         opt,
+        share,
         clif,
         rt,
         atoms,
@@ -312,6 +299,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
     let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
+    let (share_plan, share_stats) = mctx.share.into_plan_and_stats();
     let lowered = LoweredModule {
         funcs: mctx.funcs,
         blobs: mctx.blobs,
@@ -319,6 +307,8 @@ pub(crate) fn lower_module_inner<M: Module>(
         tail_calls_lowered: mctx.tail_calls_lowered,
         has_lambdas,
         has_indirect_apply,
+        share_plan,
+        share_stats,
     };
     Ok((lowered, dump, inspect))
 }
@@ -384,6 +374,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
             lower_node(fl, rid, nid)?;
         }
     }
+    emit_region_exit_promotions(fl, rid);
     emit_rc_ops(fl, rid, &exit_ops, None);
     Ok(RegionOutcome::Value(fl.vals(&region_results)))
 }
@@ -415,6 +406,7 @@ fn lower_node<M: Module>(
     let nops = fl.mctx.rc.node(nid).cloned().unwrap_or_default();
 
     emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
+    emit_node_promotions(fl, nid);
 
     let out_vals: Vec<SsaVal> = if let Some(alias) = opt.cse_alias {
         let src = fl.val(alias);

@@ -329,10 +329,8 @@ fn release_deferred_reuse<M: Module>(
     if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
-        let dec = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+        let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, old_vid);
+        let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder.ins().call(dec, &[fl.ctx_val, ot, op]);
     }
 }

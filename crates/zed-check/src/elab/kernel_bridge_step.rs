@@ -38,6 +38,14 @@ pub(crate) enum KBlockItem {
         span: Span,
     },
     Discard,
+    DiscardGuard {
+        span: Span,
+    },
+    BindGuard {
+        targets: Vec<BindTarget>,
+        wild_slots: Vec<usize>,
+        span: Span,
+    },
     Return {
         count: usize,
         span: Span,

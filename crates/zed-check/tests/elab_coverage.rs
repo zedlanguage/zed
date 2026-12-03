@@ -227,7 +227,7 @@ ops_and_prelude(x: int, y: int) -> int = {
     open_rng = 0..;
     _ = open_rng;
     empty_atom = #empty();
-    _ = empty_atom;
+    _ = empty_atom else #empty -> 0;
     if is_i && not_b && !n { i + d } else { 0 }
 };
 
@@ -455,5 +455,19 @@ main() -> int = run_rich(3);
     let zir_err =
         zed_check::elab::lower_expr::lower_unit_to_zir(&up.arena, &up.top_decls, &ur, &ut, &u_int);
     assert!(matches!(zir_err, Err(ElabError::UnsupportedExpr { .. })));
+
+    // 5. Kernel lowering rejects standalone generation statement (`break;`) and handles unit-ending guard `if`.
+    let mut b_int = Interner::new();
+    let (bp, br, bt) = check_module_source(FileId(0), "f() -> int = { break; 1 };\n", &mut b_int);
+    let k_err = zed_check::elab::lower_unit_to_kernel(&bp.arena, &bp.top_decls, &br, &bt, &b_int);
+    assert!(matches!(k_err, Err(ElabError::UnsupportedExpr { .. })));
+
+    let (g_unit, mut g_int) = eval_src(
+        "g(c: bool) -> int | () = { if c { return 7; }; };\nmain() -> int | () = g(true);\n",
+    )?;
+    assert_eq!(
+        g_unit.kernel.eval_entry(&mut g_int)?,
+        Some(Value::Int(Int::from(7)))
+    );
     Ok(())
 }

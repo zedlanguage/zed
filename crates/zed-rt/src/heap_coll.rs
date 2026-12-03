@@ -381,58 +381,74 @@ impl RtHeap {
         }
     }
 
-    /// Enqueues all owned child heap pointers of `ptr` onto the iterative drop worklist.
-    pub(crate) fn push_children(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag) {
+    /// Pushes all owned child heap pointers of `ptr` into `out` without aliasing `refcount`.
+    pub(crate) fn push_children_into(
+        &self,
+        ptr: NonNull<RcHeader>,
+        tag: ObjTag,
+        out: &mut Vec<NonNull<RcHeader>>,
+    ) {
+        let push = |w: Word, dst: &mut Vec<NonNull<RcHeader>>| {
+            if let Ok(child) = Self::ptr_of(w) {
+                dst.push(child);
+            }
+        };
         match tag {
             ObjTag::BigInt | ObjTag::RopeLeaf | ObjTag::BytesBuf | ObjTag::Range => {}
             ObjTag::RopeConcat => {
                 let body = self.concat_body_raw(ptr);
-                self.push_if_heap_ptr(body.left);
-                self.push_if_heap_ptr(body.right);
+                push(body.left, out);
+                push(body.right, out);
             }
             ObjTag::Tuple | ObjTag::Array | ObjTag::PVecNode => {
-                let len = self.header_ref(ptr).len as usize;
-                for i in 0..len {
-                    self.push_if_heap_ptr(self.words_slice_raw(ptr, len)[i]);
+                let len = Self::header_len_raw(ptr) as usize;
+                for &w in self.words_slice_raw(ptr, len) {
+                    push(w, out);
                 }
             }
             ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => {
-                self.push_if_heap_ptr(self.words_slice_raw(ptr, 1)[0]);
+                push(self.words_slice_raw(ptr, 1)[0], out);
             }
             ObjTag::Closure => {
-                let len = self.header_ref(ptr).len as usize;
-                for i in 0..len {
-                    self.push_if_heap_ptr(self.closure_raw(ptr, len).1[i]);
+                let len = Self::header_len_raw(ptr) as usize;
+                for &w in self.closure_raw(ptr, len).1 {
+                    push(w, out);
                 }
             }
             ObjTag::Record => {
-                let len = self.header_ref(ptr).len as usize;
-                for i in 0..len {
-                    self.push_if_heap_ptr(self.record_slice_raw(ptr, len)[i].value);
+                let len = Self::header_len_raw(ptr) as usize;
+                for f in self.record_slice_raw(ptr, len) {
+                    push(f.value, out);
                 }
             }
             ObjTag::PVecRoot => {
                 let body = *self.pvec_root_ref(ptr);
-                self.push_if_heap_ptr(body.root);
-                self.push_if_heap_ptr(body.tail);
+                push(body.root, out);
+                push(body.tail, out);
             }
             ObjTag::PMapNode => {
                 let body = *self.pmap_node_ref(ptr);
-                self.push_if_heap_ptr(body.key);
-                self.push_if_heap_ptr(body.val);
-                self.push_if_heap_ptr(body.left);
-                self.push_if_heap_ptr(body.right);
+                push(body.key, out);
+                push(body.val, out);
+                push(body.left, out);
+                push(body.right, out);
             }
             ObjTag::PamSeqNode => {
                 let body = *self.pam_seq_node_ref(ptr);
-                self.push_if_heap_ptr(body.val);
-                self.push_if_heap_ptr(body.left);
-                self.push_if_heap_ptr(body.right);
+                push(body.val, out);
+                push(body.left, out);
+                push(body.right, out);
             }
             ObjTag::BytesSlice => {
-                let buf = self.bytes_slice_body_ref(ptr).buf;
-                self.push_if_heap_ptr(buf);
+                push(self.bytes_slice_body_ref(ptr).buf, out);
             }
         }
+    }
+
+    /// Enqueues all owned child heap pointers of `ptr` onto the iterative drop worklist.
+    pub(crate) fn push_children(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag) {
+        let mut work = self.take_drop_work();
+        self.push_children_into(ptr, tag, &mut work);
+        self.restore_drop_work(work);
     }
 }

@@ -1,9 +1,11 @@
 //! Iterative block, statement, binding, `return`, and `if`/branch-narrowing
 //! steps for [`crate::infer::check_expr_iter`].
 
+pub(crate) mod wild;
+
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, ExprId, Stmt, StmtId};
-use zed_types::{TypeId, extract_atoms, is_subtype, project_tuple_elem, without_atoms};
+use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
 use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
@@ -86,7 +88,7 @@ fn step_block_stmt(
             diverges,
             mark,
         } => {
-            let res = if has_tail {
+            let mut res = if has_tail {
                 let tail_ty = vals.pop().unwrap_or(env.arena.unit);
                 if diverges { env.arena.never } else { tail_ty }
             } else if diverges {
@@ -94,6 +96,10 @@ fn step_block_stmt(
             } else {
                 env.arena.unit
             };
+            let discarded = wild::collect_discarded_block_atoms(env, inputs, id);
+            if discarded != env.arena.never {
+                res = env.arena.union([res, discarded]);
+            }
             env.rollback_branch_narrowings(mark);
             record(env, id, res, vals);
         }
@@ -163,7 +169,15 @@ fn finish_bind_stmt(
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, ctx);
         val_ty = exp;
     }
-    bind_targets_to_type(env, inputs, targets, val_ty, Some(val_expr), stmt_span);
+    wild::bind_targets_inner(
+        env,
+        inputs,
+        targets,
+        val_ty,
+        Some(val_expr),
+        stmt_span,
+        true,
+    );
 }
 
 fn step_if(
@@ -455,45 +469,5 @@ pub(crate) fn bind_targets_to_type(
     val_expr: Option<ExprId>,
     stmt_span: Span,
 ) {
-    if targets.len() == 1 {
-        if let BindTarget::Name(sym) = targets[0]
-            && let Some(def_id) = env.binder_def(sym, stmt_span)
-        {
-            env.set_def_type(def_id, ty);
-            env.bind_scope_sym(sym, def_id);
-            if let Some(ve) = val_expr {
-                env.orders.bind_def_from_expr(def_id, ve);
-            }
-        }
-        return;
-    }
-    let arity = targets.len();
-    let expected_tup = env.arena.tuple(vec![env.arena.any; arity]);
-    let vspan = val_expr
-        .and_then(|e| inputs.ast.expr_span(e))
-        .unwrap_or(stmt_span);
-    let _ = check_subtype_with_repairs(
-        env,
-        inputs.interner,
-        inputs.source,
-        ty,
-        CheckExpectation {
-            expected: expected_tup,
-            expr_id: val_expr,
-            span: vspan,
-            annot_span: None,
-            context: "tuple destructuring type mismatch",
-            is_return: false,
-        },
-    );
-    let pure = without_atoms(&mut env.arena, ty);
-    for (i, target) in targets.iter().enumerate() {
-        if let BindTarget::Name(sym) = *target
-            && let Some(def_id) = env.binder_def(sym, stmt_span)
-        {
-            let sub = project_tuple_elem(&mut env.arena, pure, arity, i);
-            env.set_def_type(def_id, sub);
-            env.bind_scope_sym(sym, def_id);
-        }
-    }
+    wild::bind_targets_inner(env, inputs, targets, ty, val_expr, stmt_span, false);
 }

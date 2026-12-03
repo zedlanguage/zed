@@ -228,12 +228,14 @@ pub fn merge_operand_atoms(
     if present.is_empty() {
         return arena.never;
     }
-    let multi = present.len() > 1;
+    if present.len() == 1 {
+        return present[0];
+    }
     let base_union = arena.union(present);
     let mut elem_parts = Vec::new();
-    // Flattening `#errs` sets in `merge_failure_atoms` unwraps any runtime
-    // singleton set to its bare member, even for a single failing operand or
-    // recursively wrapped `#errs(Set(#errs(Set(...))))`.
+    // When >= 2 operands fail, `merge_failure_atoms` flattens `#errs` sets and
+    // unwraps any runtime singleton set to its bare member, including nested
+    // `#errs(Set(#errs(Set(...))))`.
     let mut with_bare = vec![base_union];
     let mut seen = zed_hash::FastHashSet::default();
     let mut stack = vec![base_union];
@@ -255,9 +257,6 @@ pub fn merge_operand_atoms(
         }
     }
     let with_bare = arena.union(with_bare);
-    if !multi {
-        return with_bare;
-    }
     let elem_ty = arena.union(elem_parts);
     if matches!(arena.get(elem_ty), Some(TypeNode::Atom(_))) {
         return with_bare;
@@ -345,6 +344,10 @@ mod tests {
         assert_eq!(merged, exp_merged);
         let set_ok = arena.set(ok_ty);
         let errs_ok_only = arena.atom_payload(errs, set_ok);
+        assert_eq!(
+            merge_operand_atoms(&mut arena, errs, &[errs_ok_only]),
+            errs_ok_only
+        );
         assert_eq!(
             merge_operand_atoms(&mut arena, errs, &[errs_ok_only, ok_ty]),
             arena.union([errs_ok_only, ok_ty])

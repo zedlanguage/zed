@@ -265,6 +265,7 @@ pub(crate) enum LowerStep {
     Remap(Box<RemapStep>),
     R3(Box<R3Step>),
     FinishStringInterp(crate::elab::lower_interp::ZirInterpStep),
+    DiscardGuard(Box<crate::elab::lower_discard::DiscardGuardStep>),
 }
 
 pub(crate) struct ZirLowerer<'a> {

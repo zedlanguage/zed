@@ -79,12 +79,12 @@ pub fn emit_port_call<M: Module>(
                 let r = fl.builder.inst_results(call);
                 (r[0], r[1])
             };
-            let dec = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
-            fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-            fl.builder.ins().call(dec, &[fl.ctx_val, r0, r1]);
+            let dec_in = inputs.get(1).map_or(fl.mctx.rt.dec_rc_atomic, |&v| {
+                fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, v)
+            });
+            let dec_in_ref = fl.mctx.clif.declare_func_in_func(dec_in, fl.builder.func);
+            fl.builder.ins().call(dec_in_ref, &[fl.ctx_val, wt, wp]);
+            emit_port_word_dec(fl, inputs, outputs, r0, r1);
             Ok(vec![SsaVal::Unit])
         }
         PortOp::Sync => {
@@ -108,13 +108,11 @@ fn emit_port_sync<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Vec<SsaVal> {
-    let dec = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
     for &inp in inputs.iter().skip(1) {
         let v = fl.val(inp);
         let (wt, wp) = box_to_word(&mut fl.builder, v);
+        let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, inp);
+        let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
     }
     let callee = fl
@@ -128,20 +126,34 @@ fn emit_port_sync<M: Module>(
     };
     let (r0, r1) = translate_port_word(fl, raw0, raw1);
     if outputs.len() <= 1 {
-        fl.builder.ins().call(dec, &[fl.ctx_val, r0, r1]);
+        emit_port_word_dec(fl, inputs, outputs, r0, r1);
         return vec![SsaVal::Unit];
     }
     let mut out = vec![SsaVal::Unit];
-    let inc = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
     for (idx, &ov) in outputs.iter().skip(1).enumerate() {
         if idx > 0 {
+            let sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, ov);
+            let inc = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
             fl.builder.ins().call(inc, &[fl.ctx_val, r0, r1]);
         }
         let repr = fl.mctx.opt.repr(ov);
         out.push(unbox_from_word(&mut fl.builder, repr, r0, r1));
     }
     out
+}
+
+fn emit_port_word_dec<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    wt: Value,
+    wp: Value,
+) {
+    let atomic = inputs
+        .iter()
+        .chain(outputs.iter())
+        .any(|&v| fl.mctx.share.is_atomic(fl.mctx.zir, v));
+    let dec_sym = fl.mctx.share.rc_dec_for_flag(&fl.mctx.rt, atomic);
+    let dec = fl.mctx.clif.declare_func_in_func(dec_sym, fl.builder.func);
+    fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
 }

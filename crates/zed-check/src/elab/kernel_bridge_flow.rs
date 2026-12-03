@@ -1,11 +1,10 @@
 //! Block, lambda, and call translation helpers for [`KernelLowerer`].
 
 use zed_intern::SymId;
-use zed_kernel::{Prim, Term, TermId, Value};
-use zed_num::Int;
+use zed_kernel::{Term, TermId, Value};
 use zed_resolve::DefKind;
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId, Param, Stmt, StmtId};
+use zed_syntax::ast::{CallArg, Expr, ExprId, Param, Stmt, StmtId};
 
 use crate::atom_bubble::prelude_arg_flags;
 use crate::elab::block_plan::{BlockEnding, BranchSpec, plan_block};
@@ -14,6 +13,8 @@ use crate::elab::kernel_bridge_record::{enter_kstruct_ctor, wrap_kcall_atom_bubb
 use crate::elab::kernel_bridge_step::{
     KBlockItem, KCallKind, KStep, drain_terms, emit_kprelude, pop_term,
 };
+use crate::elab::kernel_bridge_with::wrap_atom_passthrough;
+use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item, wrap_kbind_targets};
 use crate::elab::lower_local_decl::{enter_kernel_local_decl, enter_klambda_impl, wrap_kdef_let};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
@@ -41,7 +42,8 @@ pub(crate) fn enter_kblock(
     let mut stmt_chunks: Vec<Vec<KStep>> = Vec::new();
 
     if let Some(pe) = prefix_discard {
-        items.push(KBlockItem::Discard);
+        let pspan = ctx.ast.expr_span(pe).unwrap_or(span);
+        items.push(classify_kdiscard_item(ctx, pe, pspan));
         stmt_chunks.push(vec![
             KStep::PopNonTail,
             KStep::EnterExpr(pe),
@@ -49,49 +51,7 @@ pub(crate) fn enter_kblock(
         ]);
     }
     for &sid in &plan.prefix_stmts {
-        let Some(stmt) = ctx.ast.stmt(sid).cloned() else {
-            continue;
-        };
-        let sspan = ctx.ast.stmt_span(sid).unwrap_or(span);
-        match stmt {
-            Stmt::Bind { targets, value, .. } => {
-                stmt_chunks.push(vec![
-                    KStep::BindKStmt {
-                        targets: targets.clone(),
-                        span: sspan,
-                    },
-                    KStep::PopNonTail,
-                    KStep::EnterExpr(value),
-                    KStep::PushNonTail,
-                ]);
-                items.push(KBlockItem::Bind {
-                    targets,
-                    span: sspan,
-                });
-            }
-            Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
-                stmt_chunks.push(vec![
-                    KStep::PopNonTail,
-                    KStep::EnterExpr(e),
-                    KStep::PushNonTail,
-                ]);
-                items.push(KBlockItem::Discard);
-            }
-            Stmt::Decl(did) => {
-                enter_kernel_local_decl(ctx, did, sspan, &mut items, &mut stmt_chunks)?;
-            }
-            Stmt::Initial { .. }
-            | Stmt::While(_)
-            | Stmt::Until(_)
-            | Stmt::Break
-            | Stmt::IndexedDef { .. } => {
-                return Err(ElabError::UnsupportedExpr {
-                    kind: "generation statement",
-                    span: sspan,
-                });
-            }
-            Stmt::Error | Stmt::Return(_) => {}
-        }
+        push_kprefix_stmt(ctx, sid, span, &mut items, &mut stmt_chunks)?;
     }
 
     let mut ending_steps: Vec<KStep> = Vec::new();
@@ -110,6 +70,64 @@ pub(crate) fn enter_kblock(
     Ok(())
 }
 
+fn push_kprefix_stmt(
+    ctx: &mut KernelLowerer<'_>,
+    sid: StmtId,
+    span: Span,
+    items: &mut Vec<KBlockItem>,
+    stmt_chunks: &mut Vec<Vec<KStep>>,
+) -> Result<(), ElabError> {
+    let Some(stmt) = ctx.ast.stmt(sid).cloned() else {
+        return Ok(());
+    };
+    let sspan = ctx.ast.stmt_span(sid).unwrap_or(span);
+    match stmt {
+        Stmt::Bind { targets, value, .. } => {
+            stmt_chunks.push(vec![
+                KStep::BindKStmt {
+                    targets: targets.clone(),
+                    span: sspan,
+                },
+                KStep::PopNonTail,
+                KStep::EnterExpr(value),
+                KStep::PushNonTail,
+            ]);
+            items.push(classify_kbind_item(ctx, targets, value, sspan));
+        }
+        Stmt::Expr(e) => {
+            stmt_chunks.push(vec![
+                KStep::PopNonTail,
+                KStep::EnterExpr(e),
+                KStep::PushNonTail,
+            ]);
+            items.push(classify_kdiscard_item(ctx, e, sspan));
+        }
+        Stmt::Push { value: e, .. } => {
+            stmt_chunks.push(vec![
+                KStep::PopNonTail,
+                KStep::EnterExpr(e),
+                KStep::PushNonTail,
+            ]);
+            items.push(KBlockItem::Discard);
+        }
+        Stmt::Decl(did) => {
+            enter_kernel_local_decl(ctx, did, sspan, items, stmt_chunks)?;
+        }
+        Stmt::Initial { .. }
+        | Stmt::While(_)
+        | Stmt::Until(_)
+        | Stmt::Break
+        | Stmt::IndexedDef { .. } => {
+            return Err(ElabError::UnsupportedExpr {
+                kind: "generation statement",
+                span: sspan,
+            });
+        }
+        Stmt::Error | Stmt::Return(_) => {}
+    }
+    Ok(())
+}
+
 fn plan_kblock_ending(
     ctx: &KernelLowerer<'_>,
     ending: BlockEnding,
@@ -122,7 +140,7 @@ fn plan_kblock_ending(
             ending_steps.push(KStep::EnterExpr(t));
             Ok(true)
         }
-        BlockEnding::Tail(None) => Ok(false),
+        BlockEnding::Tail(None) | BlockEnding::GuardDiscard { .. } => Ok(false),
         BlockEnding::DirectReturn(sid) => {
             if ctx.non_tail_depth > 0 {
                 return Err(ElabError::UnsupportedExpr {
@@ -219,12 +237,33 @@ pub(crate) fn finish_kblock(
                     span,
                 );
             }
+            KBlockItem::DiscardGuard { span: gspan } => {
+                let expr_val = pop_term(vals);
+                let tmp = ctx.fresh_sym();
+                let guarded = wrap_atom_passthrough(ctx, tmp, body, *gspan);
+                body = ctx.arena.alloc_spanned(
+                    Term::Let {
+                        name: tmp,
+                        value: expr_val,
+                        body: guarded,
+                    },
+                    *gspan,
+                );
+            }
             KBlockItem::Bind {
                 targets,
                 span: bspan,
             } => {
                 let expr_val = pop_term(vals);
-                body = wrap_kbind_targets(ctx, targets, expr_val, body, *bspan);
+                body = wrap_kbind_targets(ctx, targets, &[], expr_val, body, *bspan);
+            }
+            KBlockItem::BindGuard {
+                targets,
+                wild_slots,
+                span: bspan,
+            } => {
+                let expr_val = pop_term(vals);
+                body = wrap_kbind_targets(ctx, targets, wild_slots, expr_val, body, *bspan);
             }
             KBlockItem::BindDef { sym, span: bspan } => {
                 let expr_val = pop_term(vals);
@@ -235,63 +274,6 @@ pub(crate) fn finish_kblock(
     ctx.rollback_scope(mark);
     vals.push(body);
     Ok(())
-}
-
-fn wrap_kbind_targets(
-    ctx: &mut KernelLowerer<'_>,
-    targets: &[BindTarget],
-    val_term: TermId,
-    mut body: TermId,
-    span: Span,
-) -> TermId {
-    if targets.len() == 1 {
-        let name = match targets[0] {
-            BindTarget::Name(sym) => ctx.binder_or_fresh(sym, span),
-            BindTarget::Wild => ctx.fresh_sym(),
-        };
-        return ctx.arena.alloc_spanned(
-            Term::Let {
-                name,
-                value: val_term,
-                body,
-            },
-            span,
-        );
-    }
-    let tmp = ctx.fresh_sym();
-    for (i, target) in targets.iter().enumerate().rev() {
-        if let BindTarget::Name(sym) = *target
-            && let Some(&d) = ctx.binder_defs.get(&(sym, span))
-        {
-            let tmp_ref = ctx.arena.alloc_spanned(Term::Var(tmp), span);
-            let idx = ctx
-                .arena
-                .alloc_spanned(Term::Lit(Value::Int(Int::from(i as i64))), span);
-            let proj = ctx.arena.alloc_spanned(
-                Term::Prim {
-                    prim: Prim::TupleGet,
-                    args: vec![tmp_ref, idx],
-                },
-                span,
-            );
-            body = ctx.arena.alloc_spanned(
-                Term::Let {
-                    name: def_sym(d),
-                    value: proj,
-                    body,
-                },
-                span,
-            );
-        }
-    }
-    ctx.arena.alloc_spanned(
-        Term::Let {
-            name: tmp,
-            value: val_term,
-            body,
-        },
-        span,
-    )
 }
 
 pub(crate) fn enter_kcall(

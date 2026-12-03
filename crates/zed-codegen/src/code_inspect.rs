@@ -207,6 +207,7 @@ fn inspect_codegen_inner(
 
     let opts = LowerOpts {
         names,
+        strict_share: true,
         inspect: Some(InspectCapture {
             want_vcode: config.emit == EmitKind::VCode,
             target_fn,

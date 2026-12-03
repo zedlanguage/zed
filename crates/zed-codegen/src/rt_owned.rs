@@ -8,8 +8,9 @@
 use std::cmp::Ordering;
 
 use num_bigint::{BigInt, Sign};
+use zed_hash::FastHashSet;
 use zed_num::{Int, Rat};
-use zed_rt::{OwnedWord, RtContext, RtError, WordRef, builtin_atom};
+use zed_rt::{ObjTag, OwnedWord, RtContext, RtError, Word, WordRef, builtin_atom, tag};
 
 use crate::abi_map::{INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
 use crate::rt_cmp;
@@ -235,4 +236,98 @@ pub fn format_word_ref_canonical<'a>(
     }
     // SAFETY: `word` is lifetime-bound to `ctx.heap` and verified owned by it.
     Ok(unsafe { rt_cmp::format_word_canonical(ctx, word.as_word()) })
+}
+
+#[expect(
+    unsafe_code,
+    reason = "traversing raw Word graph in RtHeap for closures"
+)]
+pub(crate) unsafe fn contains_closure(ctx: &RtContext, root: Word) -> bool {
+    if root.tag() != tag::HEAP_PTR {
+        return false;
+    }
+    // SAFETY: Caller guarantees `root` and all reachable heap words live in `ctx.heap`.
+    unsafe {
+        let Ok(hdr) = ctx.heap.header(root) else {
+            return false;
+        };
+        if hdr.tag == ObjTag::Closure {
+            return true;
+        }
+        if matches!(
+            hdr.tag,
+            ObjTag::RopeLeaf
+                | ObjTag::RopeConcat
+                | ObjTag::BigInt
+                | ObjTag::BytesSlice
+                | ObjTag::Range
+        ) {
+            return false;
+        }
+        let mut visited: FastHashSet<u64> = FastHashSet::default();
+        let mut stack = vec![root];
+        while let Some(w) = stack.pop() {
+            if w.tag() != tag::HEAP_PTR || !visited.insert(w.payload_bits()) {
+                continue;
+            }
+            let Ok(h) = ctx.heap.header(w) else {
+                continue;
+            };
+            match h.tag {
+                ObjTag::Closure => return true,
+                tag => push_word_children(ctx, tag, w, &mut stack),
+            }
+        }
+    }
+    false
+}
+
+#[expect(
+    unsafe_code,
+    reason = "pushing child heap pointers from a live container Word"
+)]
+unsafe fn push_word_children(ctx: &RtContext, tag: ObjTag, w: Word, stack: &mut Vec<Word>) {
+    // SAFETY: Caller verified `w` is live in `ctx.heap` and carries `tag`.
+    unsafe {
+        match tag {
+            ObjTag::Tuple => push_heap_words(ctx.heap.tuple_items(w).unwrap_or(&[]), stack),
+            ObjTag::Array => push_heap_words(ctx.heap.array_items(w).unwrap_or(&[]), stack),
+            ObjTag::PamSeq => {
+                push_heap_words(&ctx.heap.pam_seq_to_vec(w).unwrap_or_default(), stack);
+            }
+            ObjTag::PVecRoot => {
+                let _ = ctx.heap.pvec_for_each(w, |e| push_if_heap(e, stack));
+            }
+            ObjTag::Record => {
+                for f in ctx.heap.record_fields(w).unwrap_or(&[]) {
+                    push_if_heap(f.value, stack);
+                }
+            }
+            ObjTag::PMap => {
+                for (k, v) in ctx.heap.pmap_entries(w).unwrap_or_default() {
+                    push_if_heap(k, stack);
+                    push_if_heap(v, stack);
+                }
+            }
+            ObjTag::PSet => push_heap_words(&ctx.heap.pset_to_vec(w).unwrap_or_default(), stack),
+            ObjTag::AtomPayload => {
+                if let Ok((_, pay)) = ctx.heap.atom_payload_parts(w) {
+                    push_if_heap(pay, stack);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_if_heap(w: Word, stack: &mut Vec<Word>) {
+    if w.tag() == tag::HEAP_PTR {
+        stack.push(w);
+    }
+}
+
+fn push_heap_words(words: &[Word], stack: &mut Vec<Word>) {
+    for &w in words {
+        push_if_heap(w, stack);
+    }
 }

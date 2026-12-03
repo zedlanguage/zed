@@ -18,6 +18,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_restitute",
     "rt_join_seq",
     "rt_join_seq_ops",
+    "rt_join_seq_slice",
     "rt_join_summary",
     "rt_join_scan",
     "rt_join_scan_par",
@@ -146,6 +147,9 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         12 => abi::zed_rt_record_new as *const () as usize,
         13 => abi::zed_rt_record_get as *const () as usize,
         14 => abi::zed_rt_record_with as *const () as usize,
+        15 => abi::zed_rt_promote_rc_atomic as *const () as usize,
+        16 => abi::zed_rt_inc_rc_atomic as *const () as usize,
+        17 => abi::zed_rt_dec_rc_atomic as *const () as usize,
         _ => 0,
     }
 }

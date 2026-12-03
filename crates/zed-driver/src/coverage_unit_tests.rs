@@ -388,6 +388,7 @@ fn link_map_oracle_size_elf_fs_and_pipeline_edges() {
         bytes: bad_obj.bytes,
         opt_stats: OptStats::default(),
         debug_summary: DwarfSummary::default(),
+        share_stats: Default::default(),
     };
     let _ = link_aot_object(&fake_obj, &bcfg);
 

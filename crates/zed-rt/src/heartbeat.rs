@@ -163,7 +163,8 @@ impl WorkerCtx<'_> {
     }
 
     /// Executes `f` over every element of `slice` in parallel using heartbeat
-    /// work-stealing bisection (`split_at_mut`, zero clones, zero `'static`).
+    /// work-stealing bisection (`split_at_mut`, zero clones, zero `'static`,
+    /// zero heap allocations per promotion).
     pub fn par_for_each_mut<T, F>(&self, slice: &mut [T], f: &F)
     where
         T: Send,
@@ -172,24 +173,44 @@ impl WorkerCtx<'_> {
         if slice.is_empty() {
             return;
         }
-        self.divide_and_conquer(
-            slice,
-            &|s: &mut [T]| {
-                if s.len() <= 1 {
-                    SplitResult::Leaf(s)
-                } else {
-                    let mid = s.len() / 2;
-                    let (l, r) = s.split_at_mut(mid);
-                    SplitResult::Split(l, r)
-                }
-            },
-            &|leaf: &mut [T]| {
-                for item in leaf {
+        let mut stack: [Option<&mut [T]>; 64] = std::array::from_fn(|_| None);
+        let mut top = 0usize;
+        let mut cur = slice;
+        loop {
+            if cur.len() <= 1 {
+                if let Some(item) = cur.first_mut() {
                     f(item);
                 }
-            },
-            &|(), ()| (),
-        );
+                if top == 0 {
+                    return;
+                }
+                top -= 1;
+                if let Some(next) = stack[top].take() {
+                    cur = next;
+                }
+            } else {
+                let mid = cur.len() / 2;
+                let (left, right) = std::mem::take(&mut cur).split_at_mut(mid);
+                if self.should_promote() {
+                    let _ = self.join_forced_promote(
+                        |ctx| ctx.par_for_each_mut(left, f),
+                        |ctx| ctx.par_for_each_mut(right, f),
+                    );
+                    if top == 0 {
+                        return;
+                    }
+                    top -= 1;
+                    if let Some(next) = stack[top].take() {
+                        cur = next;
+                    }
+                } else {
+                    self.pool().record_inline_join();
+                    stack[top] = Some(right);
+                    top += 1;
+                    cur = left;
+                }
+            }
+        }
     }
 
     /// Computes a parallel reduction over `slice` using Zed's exact canonical

@@ -59,20 +59,16 @@ impl FuncValMap {
     }
 }
 
-fn dec_ssa<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, val: SsaVal) {
+fn dec_ssa<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, val: SsaVal, use_atomic: bool) {
     let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let dec = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+    let sym = fl.mctx.share.rc_dec_for_flag(&fl.mctx.rt, use_atomic);
+    let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
 }
 
-fn inc_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, wt: Value, wp: Value) {
-    let inc = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
+fn inc_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, wt: Value, wp: Value, use_atomic: bool) {
+    let sym = fl.mctx.share.rc_inc_for_flag(&fl.mctx.rt, use_atomic);
+    let inc = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     fl.builder.ins().call(inc, &[fl.ctx_val, wt, wp]);
 }
 
@@ -102,35 +98,45 @@ fn drop_gamma_aborted_inputs<M: Module>(
         .rc
         .node(nid)
         .map_or_else(Vec::new, |n| n.input_modes.clone());
+    let gamma_inputs: Vec<ValueId> = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
     for (idx, &val) in fwd_vals.iter().enumerate() {
         if modes.get(idx + 1).copied() == Some(OwnershipMode::Owned) {
-            dec_ssa(fl, val);
+            let atomic = gamma_inputs
+                .get(idx + 1)
+                .is_some_and(|&v| fl.mctx.share.is_atomic(fl.mctx.zir, v));
+            dec_ssa(fl, val, atomic);
         }
     }
     let moved: Vec<ValueId> = fl.mctx.rc.moved_outer_values(nid).to_vec();
     for ov in moved {
         let v = fl.val(ov);
-        dec_ssa(fl, v);
+        let atomic = fl.mctx.share.is_atomic(fl.mctx.zir, ov);
+        dec_ssa(fl, v, atomic);
     }
+}
+
+struct GammaSc<'a> {
+    nid: Option<NodeId>,
+    fwd_vals: &'a [SsaVal],
+    out_reprs: &'a [ValRepr],
+    sel_atomic: bool,
 }
 
 fn jump_gamma_short_circuit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    gamma_nid: Option<NodeId>,
-    fwd_vals: &[SsaVal],
+    g: &GammaSc<'_>,
     merge_blk: &mut Option<Block>,
-    out_reprs: &[ValRepr],
     ret_word: (Value, Value),
     retain_per_out: bool,
 ) {
-    drop_gamma_aborted_inputs(fl, gamma_nid, fwd_vals);
+    drop_gamma_aborted_inputs(fl, g.nid, g.fwd_vals);
     if retain_per_out {
-        for _ in 0..out_reprs.len() {
-            inc_word(fl, ret_word.0, ret_word.1);
+        for _ in 0..g.out_reprs.len() {
+            inc_word(fl, ret_word.0, ret_word.1, g.sel_atomic);
         }
     }
-    let res = vec![SsaVal::Word(ret_word.0, ret_word.1); out_reprs.len()];
-    jump_to_lazy_merge(&mut fl.builder, merge_blk, &res, out_reprs);
+    let res = vec![SsaVal::Word(ret_word.0, ret_word.1); g.out_reprs.len()];
+    jump_to_lazy_merge(&mut fl.builder, merge_blk, &res, g.out_reprs);
 }
 
 /// Validates a `Gamma` selector and returns `Some(sel_i64)` when branch dispatch
@@ -143,40 +149,28 @@ pub(crate) fn lower_gamma_selector<M: Module>(
     out_reprs: &[ValRepr],
     merge_blk: &mut Option<Block>,
 ) -> Option<Value> {
+    let g = GammaSc {
+        nid: gamma_nid,
+        fwd_vals,
+        out_reprs,
+        sel_atomic: fl.mctx.share.is_atomic(fl.mctx.zir, sel_vid),
+    };
     match fl.val(sel_vid) {
         SsaVal::Bool(b) => Some(fl.builder.ins().uextend(types::I64, b)),
         SsaVal::I64(v) => Some(v),
         SsaVal::Atom(aid) => {
             let wt = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
-            jump_gamma_short_circuit(
-                fl,
-                gamma_nid,
-                fwd_vals,
-                merge_blk,
-                out_reprs,
-                (wt, aid),
-                false,
-            );
+            jump_gamma_short_circuit(fl, &g, merge_blk, (wt, aid), false);
             None
         }
-        SsaVal::Word(wt, wp) => Some(emit_boxed_gamma_selector(
-            fl, gamma_nid, fwd_vals, out_reprs, merge_blk, wt, wp,
-        )),
+        SsaVal::Word(wt, wp) => Some(emit_boxed_gamma_selector(fl, &g, merge_blk, wt, wp)),
         SsaVal::Unit | SsaVal::F64(_) | SsaVal::F32(_) => {
             let wt = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
             let wp = fl
                 .builder
                 .ins()
                 .iconst(types::I64, i64::from(fl.mctx.atoms.type_mismatch));
-            jump_gamma_short_circuit(
-                fl,
-                gamma_nid,
-                fwd_vals,
-                merge_blk,
-                out_reprs,
-                (wt, wp),
-                false,
-            );
+            jump_gamma_short_circuit(fl, &g, merge_blk, (wt, wp), false);
             None
         }
     }
@@ -184,9 +178,7 @@ pub(crate) fn lower_gamma_selector<M: Module>(
 
 fn emit_boxed_gamma_selector<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    gamma_nid: Option<NodeId>,
-    fwd_vals: &[SsaVal],
-    out_reprs: &[ValRepr],
+    g: &GammaSc<'_>,
     merge_blk: &mut Option<Block>,
     wt: Value,
     wp: Value,
@@ -208,15 +200,7 @@ fn emit_boxed_gamma_selector<M: Module>(
 
     fl.builder.switch_to_block(atom_blk);
     fl.builder.seal_block(atom_blk);
-    jump_gamma_short_circuit(
-        fl,
-        gamma_nid,
-        fwd_vals,
-        merge_blk,
-        out_reprs,
-        (wt, wp),
-        true,
-    );
+    jump_gamma_short_circuit(fl, g, merge_blk, (wt, wp), true);
 
     fl.builder.switch_to_block(check_blk);
     fl.builder.seal_block(check_blk);
@@ -237,15 +221,7 @@ fn emit_boxed_gamma_selector<M: Module>(
         .builder
         .ins()
         .iconst(types::I64, i64::from(fl.mctx.atoms.type_mismatch));
-    jump_gamma_short_circuit(
-        fl,
-        gamma_nid,
-        fwd_vals,
-        merge_blk,
-        out_reprs,
-        (et, ep),
-        false,
-    );
+    jump_gamma_short_circuit(fl, g, merge_blk, (et, ep), false);
 
     fl.builder.switch_to_block(ok_blk);
     fl.builder.seal_block(ok_blk);
@@ -267,8 +243,13 @@ fn pack_block_args(
 
 /// Emits the tail condition branch of a `Theta` loop, requiring `tag == tag::BOOL`
 /// to continue and propagating non-bool failure atoms cleanly to `exit_blk`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Theta condition dispatch threads body region, cond, carried vals, reprs, and loop blocks"
+)]
 pub(crate) fn emit_theta_cond_branch<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: zed_zir::RegionId,
     cond_val: SsaVal,
     next_carried: &[SsaVal],
     param_reprs: &[ValRepr],
@@ -306,24 +287,56 @@ pub(crate) fn emit_theta_cond_branch<M: Module>(
 
     fl.builder.switch_to_block(err_blk);
     fl.builder.seal_block(err_blk);
+    let body_res_vids: Vec<ValueId> = fl
+        .mctx
+        .zir
+        .regions
+        .get(body)
+        .map_or_else(Vec::new, |r| r.results.clone());
+    let par = fl.mctx.share.is_region_parallel(body);
+    let cond_atomic = par
+        || body_res_vids
+            .first()
+            .is_some_and(|&v| fl.mctx.share.is_atomic(fl.mctx.zir, v));
     if !out_reprs.is_empty() && out_reprs.iter().all(|&r| r == ValRepr::BoxedWord) {
-        emit_theta_err_exit(fl, wt, wp, next_carried, out_reprs, exit_blk);
+        emit_theta_err_exit(
+            fl,
+            wt,
+            wp,
+            cond_atomic,
+            par,
+            &body_res_vids,
+            next_carried,
+            out_reprs,
+            exit_blk,
+        );
     } else {
-        dec_ssa(fl, SsaVal::Word(wt, wp));
+        dec_ssa(fl, SsaVal::Word(wt, wp), cond_atomic);
         fl.builder.ins().jump(exit_blk, &exit_args);
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Theta error exit threads cond word, atomic flags, result ValueIds, carried vals, reprs, and exit block"
+)]
 fn emit_theta_err_exit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     wt: Value,
     wp: Value,
+    cond_atomic: bool,
+    par: bool,
+    body_res_vids: &[ValueId],
     next_carried: &[SsaVal],
     out_reprs: &[ValRepr],
     exit_blk: Block,
 ) {
-    for &v in next_carried {
-        dec_ssa(fl, v);
+    for (idx, &v) in next_carried.iter().enumerate() {
+        let atomic = par
+            || body_res_vids
+                .get(idx + 1)
+                .is_some_and(|&vid| fl.mctx.share.is_atomic(fl.mctx.zir, vid));
+        dec_ssa(fl, v, atomic);
     }
     let check_fn = fl
         .mctx
@@ -341,7 +354,7 @@ fn emit_theta_err_exit<M: Module>(
     fl.builder.switch_to_block(atom_blk);
     fl.builder.seal_block(atom_blk);
     for _ in 1..out_reprs.len() {
-        inc_word(fl, wt, wp);
+        inc_word(fl, wt, wp, cond_atomic);
     }
     let atom_vals = vec![SsaVal::Word(wt, wp); out_reprs.len()];
     let atom_args = pack_block_args(&mut fl.builder, &atom_vals, out_reprs);
@@ -349,7 +362,7 @@ fn emit_theta_err_exit<M: Module>(
 
     fl.builder.switch_to_block(bad_blk);
     fl.builder.seal_block(bad_blk);
-    dec_ssa(fl, SsaVal::Word(wt, wp));
+    dec_ssa(fl, SsaVal::Word(wt, wp), cond_atomic);
     let et = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
     let ep = fl
         .builder
@@ -390,6 +403,7 @@ pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
     want_tag: u64,
     bounds: Option<(i64, i64)>,
     needs_stack_guard: bool,
+    use_atomic: bool,
     ctx_val: Value,
     args_ptr: Value,
     args_len: Value,
@@ -427,7 +441,8 @@ pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
 
     builder.switch_to_block(atom_blk);
     builder.seal_block(atom_blk);
-    let inc = mctx.clif.declare_func_in_func(mctx.rt.inc_rc, builder.func);
+    let inc_sym = mctx.share.rc_inc_for_flag(&mctx.rt, use_atomic);
+    let inc = mctx.clif.declare_func_in_func(inc_sym, builder.func);
     builder.ins().call(inc, &[ctx_val, wt, wp]);
     emit_drop_args(
         mctx,

@@ -12,13 +12,13 @@ use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use zed_intern::Interner;
 use zed_rt::PortCaps;
 use zed_span::{SourceMap, Span};
-use zed_zir::{ModuleRcPlan, ZirModule};
+use zed_zir::{ModuleRcPlan, ShareRoots, ShareStats, ZirModule};
 
 use crate::abi_map::{AtomTable, aot_run_sig, declare_rt_symbols, make_sig};
 use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_entry::extract_compiled_debug;
-use crate::ssa_lower::{FuncDebugInfo, lower_module_aot};
+use crate::ssa_lower::{FuncDebugInfo, LowerOpts, lower_module_inner};
 use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, backend_err, host_isa_pic};
 
@@ -85,6 +85,8 @@ pub struct AotObject {
     pub opt_stats: OptStats,
     /// Summary of emitted DWARF5 debug entries (zeros when `emit_dwarf == false`).
     pub debug_summary: DwarfSummary,
+    /// Summary counters for the verified [`zed_zir::SharePlan`] lowered into AOT code.
+    pub share_stats: ShareStats,
 }
 
 /// Encodes [`PortCaps`] into a compact C-ABI bitmask passed to `zed_aot_run`.
@@ -268,6 +270,29 @@ pub fn emit_module_object(
     names: Option<&Interner>,
     config: &AotConfig,
 ) -> Result<AotObject, CodegenError> {
+    emit_module_object_inner(module, rc_plan, sources, names, config, None)
+}
+
+/// Emits a relocatable ELF `.o` object with explicit [`ShareRoots`].
+pub fn emit_module_object_with_share_roots(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    sources: Option<&SourceMap>,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    share_roots: &ShareRoots,
+) -> Result<AotObject, CodegenError> {
+    emit_module_object_inner(module, rc_plan, sources, names, config, Some(share_roots))
+}
+
+fn emit_module_object_inner(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    sources: Option<&SourceMap>,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    share_roots: Option<&ShareRoots>,
+) -> Result<AotObject, CodegenError> {
     let prepared = prepare_module_for_codegen(module, rc_plan)?;
     let zir = prepared.zir();
     let rc = prepared.rc();
@@ -285,16 +310,22 @@ pub fn emit_module_object(
     atoms_desc.define(config.atoms.to_le_bytes().to_vec().into_boxed_slice());
     obj_mod.define_data(atoms_did, &atoms_desc)?;
 
-    let mut lowered = lower_module_aot(
+    let lower_opts = LowerOpts {
+        atoms_data: Some(atoms_did),
+        names,
+        record_debug: config.emit_dwarf,
+        share_roots,
+        strict_share: true,
+        ..LowerOpts::default()
+    };
+    let (mut lowered, _, _) = lower_module_inner(
         zir,
         rc,
         &opt_plan,
         &mut obj_mod,
         rt,
         config.atoms,
-        atoms_did,
-        names,
-        config.emit_dwarf,
+        lower_opts,
     )?;
     opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
     opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
@@ -329,6 +360,7 @@ pub fn emit_module_object(
         bytes,
         opt_stats: opt_plan.stats,
         debug_summary,
+        share_stats: lowered.share_stats,
     })
 }
 

@@ -152,6 +152,21 @@ impl RtHeap {
         Ok(self.pam_seq_node_meta(root).0)
     }
 
+    /// Returns the internal root node word (`Word::unit()` if empty) of a `PamSeq` in `O(1)`.
+    pub(crate) fn pam_seq_root_inner(&self, word: Word) -> Result<Word, RtError> {
+        let (_, root) = self.tree_wrapper_root(word, ObjTag::PamSeq)?;
+        Ok(root)
+    }
+
+    /// Inspects one `PamSeqNode` during a single-pass `O(log n)` tree descent,
+    /// returning `(val, left, right, left_subtree_len)`.
+    pub(crate) fn pam_seq_step_inner(&self, node: Word) -> Option<(Word, Word, Word, u64)> {
+        let ptr = Self::opt_ptr(node)?;
+        let b = *self.pam_seq_node_ref(ptr);
+        let left_len = self.pam_seq_node_meta(b.left).0;
+        Some((b.val, b.left, b.right, left_len))
+    }
+
     /// Reads element `idx` from a validated `ObjTag::PamSeq` pointer in `O(log n)`.
     pub(crate) fn pam_seq_get_ptr(&self, ptr: NonNull<RcHeader>, mut idx: u64) -> Word {
         let mut cur = self.words_slice_raw(ptr, 1)[0];

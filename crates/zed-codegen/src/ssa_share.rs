@@ -1,0 +1,222 @@
+//! `SharePlan` integration for Cranelift SSA codegen.
+//!
+//! Connects [`zed_zir::analyze_share`] + [`zed_zir::verify_share_plan`] to
+//! Cranelift lowering so that:
+//! - Proven thread-local heap values (`RcKind::NonAtomic`) emit zero-overhead
+//!   `zed_rt_inc_rc` / `zed_rt_dec_rc` calls and zero promotions.
+//! - Shared heap values (`RcKind::Atomic`) emit `zed_rt_inc_rc_atomic` /
+//!   `zed_rt_dec_rc_atomic`.
+//! - Every verified [`zed_zir::PromoteSite`] emits `zed_rt_promote_rc_atomic` before the
+//!   value crosses a parallel node/region/function, shared closure capture, or
+//!   inter-thread port channel boundary.
+
+use cranelift_codegen::ir::InstBuilder;
+use cranelift_module::{FuncId as ClifFuncId, Module};
+use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
+use zed_zir::{
+    ConstVal, NodeId, NodeKind, PrimOp, RcKind, RegionId, ShareError, ShareMode, SharePlan,
+    ShareRoots, ShareStats, ValueId, ValueOrigin, ZirModule, analyze_share, verify_share_plan,
+};
+
+use crate::CodegenError;
+use crate::abi_map::{RtSymbols, box_to_word};
+use crate::ssa_lower::FuncLowerCtx;
+
+const SCAN_STRAT_BLELLOCH_PAR: i64 = 2;
+
+/// Derives default [`ShareRoots`] from `zir`, seeding inter-thread ports and
+/// any `#parallel` Blelloch [`PrimOp::PrefixScan`] nodes as parallel roots.
+#[must_use]
+pub fn derive_share_roots(zir: &ZirModule) -> ShareRoots {
+    let mut roots = ShareRoots::new();
+    for (nid, node) in zir.nodes.iter_enumerated() {
+        if matches!(node.kind, NodeKind::Prim(PrimOp::PrefixScan))
+            && is_parallel_scan_node(zir, nid)
+        {
+            roots.parallel_nodes.insert(nid);
+        }
+    }
+    roots
+}
+
+fn is_parallel_scan_node(zir: &ZirModule, nid: NodeId) -> bool {
+    if let Some(&flags_vid) = zir.node_inputs(nid).and_then(|ins| ins.get(1))
+        && let Some(vdef) = zir.values.get(flags_vid)
+        && let ValueOrigin::NodeOutput { node: cnid, .. } = vdef.origin
+        && let Some(NodeKind::Const(cid)) = zir.nodes.get(cnid).map(|n| n.kind)
+        && let Some(ConstVal::Int(flags)) = zir.consts.get(cid)
+    {
+        return flags
+            .as_small()
+            .is_some_and(|v| ((v >> 2) & 3) == SCAN_STRAT_BLELLOCH_PAR);
+    }
+    false
+}
+
+/// Runs [`analyze_share`] followed by independent [`verify_share_plan`] validation.
+pub fn analyze_and_verify_share_plan(
+    zir: &ZirModule,
+    roots: &ShareRoots,
+) -> Result<SharePlan, CodegenError> {
+    let plan = analyze_share(zir, roots)?;
+    verify_share_plan(zir, roots, &plan)?;
+    Ok(plan)
+}
+
+/// Indexed view of a verified [`SharePlan`] for `O(1)` codegen lookup.
+#[derive(Debug)]
+pub(crate) struct ShareLowerIndex {
+    plan: SharePlan,
+    stats: ShareStats,
+    promote_before_node: FastHashMap<NodeId, Vec<ValueId>>,
+    promote_at_region_exit: FastHashMap<RegionId, Vec<ValueId>>,
+}
+
+impl ShareLowerIndex {
+    /// Builds and verifies a [`ShareLowerIndex`] using explicit `override_roots`
+    /// or [`derive_share_roots`] when `None`.
+    pub(crate) fn build(
+        zir: &ZirModule,
+        override_roots: Option<&ShareRoots>,
+        strict_zir: bool,
+    ) -> Result<Self, CodegenError> {
+        let derived;
+        let roots = match override_roots {
+            Some(r) => r,
+            None => {
+                derived = derive_share_roots(zir);
+                &derived
+            }
+        };
+        let plan = match analyze_and_verify_share_plan(zir, roots) {
+            Ok(plan) => plan,
+            Err(CodegenError::InvalidSharePlan(ShareError::InvalidZir(_))) if !strict_zir => {
+                return Ok(Self::fallback_local(zir));
+            }
+            Err(err) => return Err(err),
+        };
+        let stats = plan.stats(zir);
+        let mut promote_before_node: FastHashMap<NodeId, Vec<ValueId>> = FastHashMap::default();
+        let mut promote_at_region_exit: FastHashMap<RegionId, Vec<ValueId>> =
+            FastHashMap::default();
+        for site in &plan.promote_to_atomic {
+            if let Some(nid) = site.node {
+                let entry = promote_before_node.entry(nid).or_default();
+                if !entry.contains(&site.value) {
+                    entry.push(site.value);
+                }
+            } else {
+                let entry = promote_at_region_exit.entry(site.region).or_default();
+                if !entry.contains(&site.value) {
+                    entry.push(site.value);
+                }
+            }
+        }
+        Ok(Self {
+            plan,
+            stats,
+            promote_before_node,
+            promote_at_region_exit,
+        })
+    }
+
+    fn fallback_local(zir: &ZirModule) -> Self {
+        let mut value_modes = DenseMap::with_capacity(zir.values.len());
+        for (vid, _) in zir.values.iter_enumerated() {
+            value_modes.insert(vid, ShareMode::Local);
+        }
+        let mut region_parallel = DenseMap::with_capacity(zir.regions.len());
+        for (rid, _) in zir.regions.iter_enumerated() {
+            region_parallel.insert(rid, false);
+        }
+        let plan = SharePlan {
+            value_modes,
+            func_summaries: DenseMap::new(),
+            region_parallel,
+            promote_to_atomic: Vec::new(),
+            digest: zed_hash::Digest::ZERO,
+        };
+        let stats = plan.stats(zir);
+        Self {
+            plan,
+            stats,
+            promote_before_node: FastHashMap::default(),
+            promote_at_region_exit: FastHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_atomic(&self, zir: &ZirModule, vid: ValueId) -> bool {
+        self.plan.rc_kind(zir, vid) == RcKind::Atomic
+    }
+
+    #[inline]
+    pub(crate) fn value_is_shared(&self, vid: ValueId) -> bool {
+        self.plan.value_mode(vid).is_shared()
+    }
+
+    #[inline]
+    pub(crate) fn is_region_parallel(&self, rid: RegionId) -> bool {
+        self.plan.is_region_parallel(rid)
+    }
+
+    #[inline]
+    pub(crate) fn rc_inc_for_flag(&self, rt: &RtSymbols, atomic: bool) -> ClifFuncId {
+        if atomic { rt.inc_rc_atomic } else { rt.inc_rc }
+    }
+
+    #[inline]
+    pub(crate) fn rc_dec_for_flag(&self, rt: &RtSymbols, atomic: bool) -> ClifFuncId {
+        if atomic { rt.dec_rc_atomic } else { rt.dec_rc }
+    }
+
+    #[inline]
+    pub(crate) fn rc_inc_sym(&self, zir: &ZirModule, rt: &RtSymbols, vid: ValueId) -> ClifFuncId {
+        self.rc_inc_for_flag(rt, self.is_atomic(zir, vid))
+    }
+
+    #[inline]
+    pub(crate) fn rc_dec_sym(&self, zir: &ZirModule, rt: &RtSymbols, vid: ValueId) -> ClifFuncId {
+        self.rc_dec_for_flag(rt, self.is_atomic(zir, vid))
+    }
+
+    pub(crate) fn into_plan_and_stats(self) -> (SharePlan, ShareStats) {
+        (self.plan, self.stats)
+    }
+}
+
+/// Emits `zed_rt_promote_rc_atomic` for every [`PromoteSite`] attached to `nid`.
+pub(crate) fn emit_node_promotions<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, nid: NodeId) {
+    let Some(vids) = fl.mctx.share.promote_before_node.get(&nid).cloned() else {
+        return;
+    };
+    emit_promote_vids(fl, &vids);
+}
+
+/// Emits `zed_rt_promote_rc_atomic` for region-exit outer-capture promotions.
+pub(crate) fn emit_region_exit_promotions<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
+) {
+    let Some(vids) = fl.mctx.share.promote_at_region_exit.get(&rid).cloned() else {
+        return;
+    };
+    emit_promote_vids(fl, &vids);
+}
+
+fn emit_promote_vids<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vids: &[ValueId]) {
+    let mut callee: Option<cranelift_codegen::ir::FuncRef> = None;
+    for &vid in vids {
+        let Some(&val) = fl.val_map.get(vid) else {
+            continue;
+        };
+        let (wt, wp) = box_to_word(&mut fl.builder, val);
+        let func_ref = *callee.get_or_insert_with(|| {
+            fl.mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.promote_rc_atomic, fl.builder.func)
+        });
+        fl.builder.ins().call(func_ref, &[fl.ctx_val, wt, wp]);
+    }
+}

@@ -5,6 +5,8 @@
 //! insertion history, `O(1)` cardinality, `O(log N)` membership/insert/remove/rank,
 //! `O(m log(n/m + 1))` union/intersection/difference, and Perceus in-place reuse.
 
+use std::cmp::Ordering;
+
 use crate::heap::{ObjTag, RtError, RtHeap};
 use crate::pmap_ops::CombineOp;
 use crate::word::Word;
@@ -95,5 +97,112 @@ impl RtHeap {
     /// Computes canonical set difference `a \ b` in `O(m log(n/m + 1))`.
     pub(crate) fn pset_diff_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.tree_wrapper_combine(ObjTag::PSet, CombineOp::Diff, a, b)
+    }
+
+    /// Persistent `O(log n)` key-range slice on `PMap` reusing intact interior subtrees.
+    pub(crate) fn pmap_slice_by_key_inner(
+        &mut self,
+        map: Word,
+        lo: Word,
+        hi_opt: Option<Word>,
+        inclusive_hi: bool,
+    ) -> Result<Word, RtError> {
+        self.tree_wrapper_slice_by_key(ObjTag::PMap, map, lo, hi_opt, inclusive_hi)
+    }
+
+    /// Persistent `O(log n)` key-range slice on `PSet` reusing intact interior subtrees.
+    pub(crate) fn pset_slice_by_key_inner(
+        &mut self,
+        set: Word,
+        lo: Word,
+        hi_opt: Option<Word>,
+        inclusive_hi: bool,
+    ) -> Result<Word, RtError> {
+        self.tree_wrapper_slice_by_key(ObjTag::PSet, set, lo, hi_opt, inclusive_hi)
+    }
+
+    fn tree_find_kv(&self, mut cur: Word, target: Word) -> Result<Option<(Word, Word)>, RtError> {
+        while let Some(ptr) = Self::opt_ptr(cur) {
+            let b = self.pmap_node_ref(ptr);
+            let ord = if let (Some(kx), Some(ky)) = (target.as_int(), b.key.as_int()) {
+                kx.cmp(&ky)
+            } else {
+                self.cmp_words_inner(target, b.key)?
+            };
+            match ord {
+                Ordering::Equal => return Ok(Some((b.key, b.val))),
+                Ordering::Less => cur = b.left,
+                Ordering::Greater => cur = b.right,
+            }
+        }
+        Ok(None)
+    }
+
+    fn tree_wrapper_slice_by_key(
+        &mut self,
+        tag: ObjTag,
+        coll: Word,
+        lo: Word,
+        hi_opt: Option<Word>,
+        inclusive_hi: bool,
+    ) -> Result<Word, RtError> {
+        let (_, root) = self.tree_wrapper_root(coll, tag)?;
+        if Self::opt_ptr(root).is_none() {
+            return self.alloc_tree_wrapper(tag, Word::unit());
+        }
+        if let Some(hi) = hi_opt {
+            match self.cmp_words_inner(lo, hi)? {
+                Ordering::Greater => return self.alloc_tree_wrapper(tag, Word::unit()),
+                Ordering::Equal if !inclusive_hi => {
+                    return self.alloc_tree_wrapper(tag, Word::unit());
+                }
+                Ordering::Equal => {
+                    let Some((k, v)) = self.tree_find_kv(root, lo)? else {
+                        return self.alloc_tree_wrapper(tag, Word::unit());
+                    };
+                    self.retain_live(k);
+                    self.retain_live(v);
+                    let node = self.alloc_pmap_node_owned(k, v, Word::unit(), Word::unit())?;
+                    return self.alloc_tree_wrapper(tag, node);
+                }
+                Ordering::Less => {}
+            }
+        }
+        let (lt_lo, eq_lo, gt_lo) = self.avl_split_kv(root, lo)?;
+        self.release_live(lt_lo);
+        let ge_lo = if let Some((k, v)) = eq_lo {
+            self.avl_join_owned(Word::unit(), k, v, gt_lo)?
+        } else {
+            gt_lo
+        };
+        let slice_root = if let Some(hi) = hi_opt
+            && Self::opt_ptr(ge_lo).is_some()
+        {
+            let (lt_hi, eq_hi, gt_hi) = match self.avl_split_kv(ge_lo, hi) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    self.release_live(ge_lo);
+                    return Err(err);
+                }
+            };
+            self.release_live(ge_lo);
+            self.release_live(gt_hi);
+            if inclusive_hi {
+                if let Some((k, v)) = eq_hi {
+                    self.avl_join_owned(lt_hi, k, v, Word::unit())?
+                } else {
+                    lt_hi
+                }
+            } else {
+                if let Some((k, v)) = eq_hi {
+                    self.release_live(k);
+                    self.release_live(v);
+                }
+                lt_hi
+            }
+        } else {
+            ge_lo
+        };
+        self.alloc_tree_wrapper(tag, slice_root)
     }
 }

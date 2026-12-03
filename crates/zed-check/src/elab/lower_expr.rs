@@ -11,7 +11,7 @@ use zed_zir::{
 };
 
 use crate::elab::ElabError;
-use crate::elab::block_plan::{BlockEnding, plan_block};
+use crate::elab::lower_discard::{enter_zir_block, run_discard_guard_step};
 use crate::elab::lower_expr_call::{bind_targets, eval_arg_source, finish_call};
 use crate::elab::lower_expr_ctrl::step_control_flow;
 use crate::elab::lower_expr_decl::{lower_registered_decls, register_top_decls};
@@ -131,6 +131,7 @@ fn run_step(
         LowerStep::FinishStringInterp(st) => {
             crate::elab::lower_interp::finish_zir_string_interp(ctx, st, vals)
         }
+        LowerStep::DiscardGuard(dg) => run_discard_guard_step(ctx, *dg, work, vals),
         other => step_control_flow(ctx, other, work, vals),
     }
 }
@@ -158,50 +159,7 @@ fn run_value_or_block_step(
             prefix_discard,
             fact,
             span,
-        } => {
-            let plan = plan_block(ctx.ast, &stmts, tail, span);
-            let mark = ctx.mark_scope();
-            ctx.block_returns.push(None);
-            let has_result = matches!(
-                plan.ending,
-                BlockEnding::Tail(Some(_)) | BlockEnding::GuardIf { .. }
-            );
-            work.push(LowerStep::FinishBlock {
-                has_result,
-                mark,
-                span,
-            });
-            match plan.ending {
-                BlockEnding::Tail(Some(t)) => work.push(LowerStep::EnterExpr(t)),
-                BlockEnding::Tail(None) => {}
-                BlockEnding::DirectReturn(sid) => work.push(LowerStep::ExecStmt(sid)),
-                BlockEnding::GuardIf {
-                    cond,
-                    then_spec,
-                    else_spec,
-                    span: ispan,
-                } => {
-                    work.push(LowerStep::AfterIfCond {
-                        then_br: then_spec,
-                        else_br: else_spec,
-                        fact,
-                        span: ispan,
-                    });
-                    work.push(LowerStep::PopNonTail);
-                    ctx.non_tail_depth += 1;
-                    work.push(LowerStep::EnterExpr(cond));
-                }
-            }
-            for &sid in plan.prefix_stmts.iter().rev() {
-                work.push(LowerStep::ExecStmt(sid));
-            }
-            if let Some(pe) = prefix_discard {
-                work.push(LowerStep::PopDiscard);
-                work.push(LowerStep::PopNonTail);
-                ctx.non_tail_depth += 1;
-                work.push(LowerStep::EnterExpr(pe));
-            }
-        }
+        } => enter_zir_block(ctx, &stmts, tail, prefix_discard, fact, span, work),
         LowerStep::PopDiscard => {
             let _ = vals.pop();
         }

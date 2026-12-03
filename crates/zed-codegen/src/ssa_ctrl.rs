@@ -168,6 +168,7 @@ pub fn emit_theta<M: Module>(
     append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
     emit_theta_cond_branch(
         fl,
+        body,
         cond_val,
         next_carried,
         &param_reprs,
@@ -385,7 +386,8 @@ fn emit_else_arm<M: Module>(
     handler: RegionId,
     ectx: &ElseCtx<'_>,
 ) -> Result<(), CodegenError> {
-    let released = release_untracked_handler_atom(fl, handler, ectx.caught.0, ectx.caught.1);
+    let released =
+        release_untracked_handler_atom(fl, ectx.body, handler, ectx.caught.0, ectx.caught.1);
     let first = if released {
         SsaVal::Atom(ectx.atom_id_val)
     } else {
@@ -403,6 +405,7 @@ fn emit_else_arm<M: Module>(
 
 fn release_untracked_handler_atom<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
     handler: RegionId,
     bt: Value,
     bp: Value,
@@ -416,10 +419,16 @@ fn release_untracked_handler_atom<M: Module>(
         .and_then(|&p0| fl.mctx.zir.edge_fact(p0))
         .is_some_and(|f| !f.needs_rc());
     if untracked {
-        let dec = fl
+        let body_vid = fl
             .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+            .zir
+            .regions
+            .get(body)
+            .and_then(|r| r.results.first().copied());
+        let atomic = fl.mctx.share.is_region_parallel(handler)
+            || body_vid.is_some_and(|v| fl.mctx.share.is_atomic(fl.mctx.zir, v));
+        let sym = fl.mctx.share.rc_dec_for_flag(&fl.mctx.rt, atomic);
+        let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder.ins().call(dec, &[fl.ctx_val, bt, bp]);
     }
     untracked

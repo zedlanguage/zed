@@ -248,15 +248,15 @@ fn extract_switch_key<M: Module>(
     kind: SwitchKind,
     default_blk: Block,
 ) -> Value {
-    let (val, release_temp) = match scrut {
-        ScrutineeSource::Value(vid) => (fl.val(vid), false),
+    let (val, release_src) = match scrut {
+        ScrutineeSource::Value(vid) => (fl.val(vid), None),
         ScrutineeSource::RecordField(base, field) => (
             emit_record_get(fl, &[base], field.0, ValRepr::BoxedWord, false),
-            true,
+            Some(base),
         ),
         ScrutineeSource::TupleElem(base, idx) => (
             emit_tuple_get(fl, &[base], idx, ValRepr::BoxedWord, false),
-            true,
+            Some(base),
         ),
     };
     match (kind, val) {
@@ -268,21 +268,17 @@ fn extract_switch_key<M: Module>(
                 .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
             let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
             let id = fl.builder.inst_results(call)[0];
-            if release_temp {
-                let dec = fl
-                    .mctx
-                    .clif
-                    .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+            if let Some(base) = release_src {
+                let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, base);
+                let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
                 fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
             }
             id
         }
         (SwitchKind::Int, SsaVal::Word(wt, wp)) => {
-            if release_temp {
-                let dec = fl
-                    .mctx
-                    .clif
-                    .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+            if let Some(base) = release_src {
+                let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, base);
+                let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
                 fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
             }
             let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
@@ -298,14 +294,38 @@ fn extract_switch_key<M: Module>(
 }
 
 /// Lowers `zir` into Cranelift IR and returns the textual CLIF dump of all
-/// top-level functions (used to verify jump-table `br_table` and binary-split
-/// decision-tree code generation directly).
+/// top-level functions (used to verify jump-table `br_table`, decision-tree,
+/// and `SharePlan` atomic/non-atomic RC code generation directly).
 pub fn dump_module_clif(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
     atoms: AtomTable,
     opt: OptLevel,
     enable_proof_opts: bool,
+) -> Result<String, CodegenError> {
+    dump_module_clif_inner(zir, rc, atoms, opt, enable_proof_opts, None)
+}
+
+/// Lowers `zir` into Cranelift IR with explicit [`zed_zir::ShareRoots`] and
+/// returns the textual CLIF dump of all top-level functions.
+pub fn dump_module_clif_with_share_roots(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    atoms: AtomTable,
+    opt: OptLevel,
+    enable_proof_opts: bool,
+    share_roots: &zed_zir::ShareRoots,
+) -> Result<String, CodegenError> {
+    dump_module_clif_inner(zir, rc, atoms, opt, enable_proof_opts, Some(share_roots))
+}
+
+fn dump_module_clif_inner(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    atoms: AtomTable,
+    opt: OptLevel,
+    enable_proof_opts: bool,
+    share_roots: Option<&zed_zir::ShareRoots>,
 ) -> Result<String, CodegenError> {
     let prepared = prepare_module_for_codegen(zir, rc)?;
     let p_zir = prepared.zir();
@@ -315,6 +335,7 @@ pub fn dump_module_clif(
     let builder = ObjectBuilder::new(isa, "zed_clif_dump", default_libcall_names())?;
     let mut obj = ObjectModule::new(builder);
     let rt = declare_rt_symbols(&mut obj)?;
-    let (_, dump) = lower_module_with_clif_dump(p_zir, p_rc, &opt_plan, &mut obj, rt, atoms)?;
+    let (_, dump) =
+        lower_module_with_clif_dump(p_zir, p_rc, &opt_plan, &mut obj, rt, atoms, share_roots)?;
     Ok(dump)
 }

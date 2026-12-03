@@ -417,4 +417,70 @@ impl RtHeap {
     pub unsafe fn dec_rc_raw(&mut self, word: Word) -> Result<(), RtError> {
         self.dec_rc_inner(word)
     }
+
+    /// Updates one [`Word`] slot of a `Tuple` or `Array` in place when unique (`O(1)`),
+    /// or allocates a shallow copy when shared (`refcount > 1`).
+    pub(crate) fn set_word_slot_or_reuse(
+        &mut self,
+        old: Word,
+        expected: ObjTag,
+        idx: usize,
+        new_val: Word,
+    ) -> Result<Word, RtError> {
+        let (ptr, len_u32) = {
+            let (ptr, hdr) = self.live_ptr_and_header(old)?;
+            if hdr.tag != expected {
+                return Err(RtError::TagMismatch {
+                    expected,
+                    actual: hdr.tag,
+                });
+            }
+            (ptr, hdr.len)
+        };
+        let len = len_u32 as usize;
+        if idx >= len {
+            return Err(RtError::OutOfBounds { index: idx, len });
+        }
+        // Increment `new_val` BEFORE inspecting uniqueness so self-set (`new_val == old`)
+        // sees `refcount == 2` and clones instead of building an uncollectable RC cycle.
+        self.inc_rc_inner(new_val)?;
+        if self.is_unique_inner(old) {
+            let prev = {
+                let slice = self.words_slice_mut_raw(ptr, len);
+                let prev = slice[idx];
+                slice[idx] = new_val;
+                prev
+            };
+            self.bump_reuse_count();
+            self.release_live(prev);
+            return Ok(old);
+        }
+        let fresh = match self.alloc_raw(RcHeader {
+            refcount: 1,
+            tag: expected,
+            aux: 0,
+            flags: 0,
+            len: len_u32,
+            cap: len_u32,
+            reserved: 0,
+        }) {
+            Ok(f) => f,
+            Err(err) => {
+                self.release_live(new_val);
+                return Err(err);
+            }
+        };
+        for i in 0..len {
+            let item = if i == idx {
+                new_val
+            } else {
+                let existing = self.words_slice_raw(ptr, len)[i];
+                self.retain_live(existing);
+                existing
+            };
+            Self::write_word_at(fresh, i, item);
+        }
+        self.release_live(old);
+        Ok(Self::word_from_ptr(fresh))
+    }
 }

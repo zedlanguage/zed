@@ -6,7 +6,8 @@ use cranelift_codegen::ir::{
     AbiParam, InstBuilder, MachMemFlags, MaybeRelSourceLoc, Signature, SourceLoc, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, FuncId as ClifFuncId, Module};
+use cranelift_module::{DataDescription, FuncId as ClifFuncId, Linkage, Module};
+use zed_ds::DenseMap;
 use zed_intern::SymId;
 use zed_rt::tag;
 use zed_span::Span;
@@ -36,6 +37,33 @@ pub struct FuncMeta {
     pub clif_id: ClifFuncId,
     /// Declared uniform C-ABI wrapper handle `(ctx, args_ptr, args_len) -> Word`.
     pub wrapper_id: ClifFuncId,
+}
+
+pub(crate) fn declare_top_funcs<M: Module>(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    clif: &mut M,
+) -> Result<DenseMap<zed_zir::FuncId, FuncMeta>, CodegenError> {
+    let mut funcs = DenseMap::with_capacity(zir.funcs.len());
+    let wrap_sig = entry_wrapper_sig(clif);
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        let sig = func_specialized_sig(zir, opt, clif, fdef.body);
+        let clif_id = clif.declare_function(&format!("zed_fn_{}", fid.0), Linkage::Local, &sig)?;
+        let wrapper_id =
+            clif.declare_function(&format!("zed_entry_{}", fid.0), Linkage::Export, &wrap_sig)?;
+        funcs.insert(
+            fid,
+            FuncMeta {
+                zir_id: fid,
+                name: fdef.name,
+                body: fdef.body,
+                span: fdef.span,
+                clif_id,
+                wrapper_id,
+            },
+        );
+    }
+    Ok(funcs)
 }
 
 pub(crate) fn finish_top_func_body<M: Module>(
@@ -154,10 +182,8 @@ pub(crate) fn emit_rc_ops<M: Module>(
             RcOp::Dup(vid) => {
                 let val = fl.val(vid);
                 let (wt, wp) = box_to_word(&mut fl.builder, val);
-                let callee = fl
-                    .mctx
-                    .clif
-                    .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
+                let sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, vid);
+                let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
                 fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
             }
             RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
@@ -200,6 +226,7 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                 let skip_on_rest = rest_guard
                     .filter(|&(_, ovf_mask)| idx < 64 && (ovf_mask & (1u64 << idx)) != 0)
                     .map(|(mask_val, _)| mask_val);
+                let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
                 if let Some(mask_val) = skip_on_rest {
                     let bit = builder.ins().iconst(types::I64, 1i64 << idx);
                     let masked = builder.ins().band(mask_val, bit);
@@ -211,14 +238,14 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                     builder.switch_to_block(d_blk);
                     builder.seal_block(d_blk);
                     let (wt, wp) = box_to_word(builder, v);
-                    let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
+                    let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                     builder.ins().call(dec, &[ctx_val, wt, wp]);
                     builder.ins().jump(n_blk, &[]);
                     builder.switch_to_block(n_blk);
                     builder.seal_block(n_blk);
                 } else {
                     let (wt, wp) = box_to_word(builder, v);
-                    let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
+                    let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                     builder.ins().call(dec, &[ctx_val, wt, wp]);
                 }
             }
@@ -256,11 +283,17 @@ pub(crate) fn param_i64_bounds(zir: &ZirModule, vid: ValueId, repr: ValRepr) -> 
     (lo64 > i64::MIN || hi64 < i64::MAX).then_some((lo64, hi64))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wrapper tag validation threads body region, param ValueIds, specs, and ownership modes"
+)]
 fn emit_wrapper_tag_guard<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     builder: &mut FunctionBuilder<'_>,
+    body_rid: RegionId,
     ctx_val: Value,
     args_ptr: Value,
+    param_vids: &[ValueId],
     param_specs: &[(ValRepr, Option<(i64, i64)>)],
     param_modes: &[OwnershipMode],
 ) -> Vec<(ValRepr, Value, Value)> {
@@ -297,9 +330,15 @@ fn emit_wrapper_tag_guard<M: Module>(
         builder.ins().brif(all_ok, call_blk, &[], mismatch_blk, &[]);
         builder.switch_to_block(mismatch_blk);
         builder.seal_block(mismatch_blk);
-        let dec = mctx.clif.declare_func_in_func(mctx.rt.dec_rc, builder.func);
+        let par_body = mctx.share.is_region_parallel(body_rid);
         for (idx, &(_, wt, wp)) in loaded_args.iter().enumerate() {
             if param_modes.get(idx).copied() == Some(OwnershipMode::Owned) {
+                let atomic = par_body
+                    || param_vids
+                        .get(idx)
+                        .is_some_and(|&p| mctx.share.is_atomic(mctx.zir, p));
+                let dec_sym = mctx.share.rc_dec_for_flag(&mctx.rt, atomic);
+                let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                 builder.ins().call(dec, &[ctx_val, wt, wp]);
             }
         }
@@ -320,8 +359,8 @@ pub(crate) fn define_entry_wrapper<M: Module>(
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), CodegenError> {
     let reg = crate::need(mctx.zir.regions.get(meta.body), "missing wrapper region")?;
-    let param_specs: Vec<(ValRepr, Option<(i64, i64)>)> = reg
-        .params
+    let param_vids: Vec<ValueId> = reg.params.clone();
+    let param_specs: Vec<(ValRepr, Option<(i64, i64)>)> = param_vids
         .iter()
         .map(|&p| {
             let repr = mctx.opt.repr(p);
@@ -362,8 +401,10 @@ pub(crate) fn define_entry_wrapper<M: Module>(
         let loaded = emit_wrapper_tag_guard(
             mctx,
             &mut builder,
+            meta.body,
             ctx_val,
             args_ptr,
+            &param_vids,
             &param_specs,
             &param_modes,
         );

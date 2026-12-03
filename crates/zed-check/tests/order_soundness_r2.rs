@@ -315,6 +315,14 @@ fn defect4_control_stmt_lambdas_and_fallible_sort_callbacks() -> TestRes {
             "{name} digest invalid"
         );
     }
+    // `_ = 1 div x;` inside `s_div_atom` must propagate `#divByZero`
+    // into the callback's return type rather than silently dropping it!
+    let div_id = stmt_rhs(&c, "f", "s_div_atom")?;
+    let div_ty = c.unit.expr_type(div_id).ok_or("missing s_div_atom type")?;
+    assert!(
+        zed_types::has_atoms(&c.unit.arena, div_ty),
+        "expected s_div_atom callback to propagate #divByZero atom"
+    );
     assert_eq!(
         c.unit.expr_order_fact(stmt_rhs(&c, "f", "m_ret")?),
         SeqOrderFact::Unknown

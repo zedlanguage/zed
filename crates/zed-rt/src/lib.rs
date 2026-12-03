@@ -29,6 +29,7 @@ pub mod bytes;
 pub mod heap;
 mod heap_api;
 mod heap_api_coll;
+mod heap_atomic;
 mod heap_coll;
 mod heap_pam_diff;
 mod heap_pam_seq;
@@ -97,6 +98,7 @@ pub mod word_cmp;
 mod word_cmp_key;
 
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
+pub use heap_atomic::{RC_ATOMIC_BIT, RC_COUNT_MASK, SharedHeapView, rc_count_of, rc_is_atomic};
 pub use heap_coll::{
     BytesSliceBody, PMapNodeBody, PVecRootBody, PamSeqNodeBody, RANGE_FLAG_INCLUSIVE,
     RANGE_FLAG_OPEN, RangeBody,

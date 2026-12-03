@@ -229,6 +229,34 @@ impl RtHeap {
         self.pmap_diff_inner(a, b)
     }
 
+    /// Extracts a persistent `O(log n)` key-range slice from a borrowed `PMap`.
+    ///
+    /// # Safety
+    /// `map`, `lo`, and any `hi_opt` word must be scalars or live objects allocated by `self`.
+    pub unsafe fn pmap_slice_by_key(
+        &mut self,
+        map: Word,
+        lo: Word,
+        hi_opt: Option<Word>,
+        inclusive_hi: bool,
+    ) -> Result<Word, RtError> {
+        self.pmap_slice_by_key_inner(map, lo, hi_opt, inclusive_hi)
+    }
+
+    /// Extracts a persistent `O(log n)` key-range slice from a borrowed `PSet`.
+    ///
+    /// # Safety
+    /// `set`, `lo`, and any `hi_opt` word must be scalars or live objects allocated by `self`.
+    pub unsafe fn pset_slice_by_key(
+        &mut self,
+        set: Word,
+        lo: Word,
+        hi_opt: Option<Word>,
+        inclusive_hi: bool,
+    ) -> Result<Word, RtError> {
+        self.pset_slice_by_key_inner(set, lo, hi_opt, inclusive_hi)
+    }
+
     /// Allocates a persistent ordered set retaining all elements in `items`.
     ///
     /// # Safety
@@ -429,6 +457,23 @@ impl RtHeap {
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
     pub unsafe fn pam_seq_to_vec(&self, word: Word) -> Result<Vec<Word>, RtError> {
         self.pam_seq_to_vec_inner(word)
+    }
+
+    /// Returns the internal root node word of a `PamSeq` for single-pass `O(log n)` descent.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live `PamSeq` allocated by `self`.
+    pub unsafe fn pam_seq_root(&self, word: Word) -> Result<Word, RtError> {
+        self.pam_seq_root_inner(word)
+    }
+
+    /// Inspects one `PamSeqNode` during single-pass `O(log n)` descent, returning
+    /// `(val, left, right, left_subtree_len)`.
+    ///
+    /// # Safety
+    /// `node` must be `Word::unit()` or a live `PamSeqNode` reachable from `self`.
+    pub unsafe fn pam_seq_step(&self, node: Word) -> Option<(Word, Word, Word, u64)> {
+        self.pam_seq_step_inner(node)
     }
 
     /// Computes persistent structural `diff` over two borrowed `PMap`s skipping shared

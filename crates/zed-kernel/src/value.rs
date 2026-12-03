@@ -461,34 +461,33 @@ fn is_min_max_carrier(val: &Value) -> bool {
     true
 }
 
-/// Merges one or more failure atoms into a canonical failure value.
-///
-/// Flattens nested `#errs` sets, deduplicates distinct atoms deterministically,
-/// unwraps singletons to the atom itself, and wraps two or more distinct atoms
-/// into `#errs({a -> a, ...})`.
+/// Propagates a single failing operand unchanged (`design/03-02 §2.6`); when
+/// `>= 2` operands fail, flattens `#errs` sets, deduplicates, and wraps `>= 2`
+/// distinct atoms into `#errs({a -> a, ...})`.
 #[must_use]
 pub fn merge_failure_atoms(found: Vec<Value>, atoms: BuiltinAtoms) -> Value {
-    let mut set: BTreeMap<Value, Value> = BTreeMap::new();
     let mut work = found;
+    if work.len() == 1
+        && let Some(only) = work.pop()
+    {
+        return only;
+    }
+    let mut set: BTreeMap<Value, Value> = BTreeMap::new();
     while let Some(atom) = work.pop() {
         if let Value::Atom { name, payload } = &atom
             && *name == atoms.errs
             && let [Value::Family(inner)] = payload.as_slice()
         {
-            for member in inner.keys() {
-                work.push(member.clone());
-            }
+            work.extend(inner.keys().cloned());
             continue;
         }
         set.insert(atom.clone(), atom);
     }
-
     if set.len() == 1
         && let Some((single, _)) = set.pop_first()
     {
         return single;
     }
-
     Value::Atom {
         name: atoms.errs,
         payload: vec![Value::Family(set)],

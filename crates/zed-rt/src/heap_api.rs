@@ -59,6 +59,42 @@ impl RtHeap {
         self.dec_rc_inner(word)
     }
 
+    /// Returns `true` iff `word` is a live heap object currently in atomic-RC mode.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`.
+    pub unsafe fn is_atomic_rc(&self, word: Word) -> Result<bool, RtError> {
+        self.is_atomic_rc_inner(word)
+    }
+
+    /// Transitively promotes `word` and all reachable heap descendants to atomic
+    /// reference counting (`RC_ATOMIC_BIT`), disabling Perceus in-place reuse.
+    /// Re-promoting an already-promoted object returns in `O(1)` with zero allocations.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`.
+    pub unsafe fn promote_rc_atomic(&mut self, word: Word) -> Result<(), RtError> {
+        self.promote_rc_atomic_inner(word)
+    }
+
+    /// Atomically increments the reference count of `word` (no-op for scalars).
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`.
+    pub unsafe fn inc_rc_atomic(&self, word: Word) -> Result<(), RtError> {
+        self.inc_rc_atomic_inner(word)
+    }
+
+    /// Atomically decrements the reference count of `word`, reclaiming subtrees
+    /// whose count reaches zero after an `Acquire` fence (no-op for scalars).
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`
+    /// with one owned reference count transferred to this call.
+    pub unsafe fn dec_rc_atomic(&self, word: Word) -> Result<(), RtError> {
+        self.dec_rc_atomic_inner(word)
+    }
+
     /// Allocates an immutable fixed-length tuple retaining every element in `items`.
     ///
     /// # Safety

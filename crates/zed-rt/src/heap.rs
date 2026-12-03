@@ -5,6 +5,7 @@ use std::alloc::{alloc, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
 use crate::word::Word;
@@ -115,6 +116,8 @@ pub struct RtHeap {
     stats: RtStats,
     max_live_bytes: Option<u64>,
     drop_work: Vec<NonNull<RcHeader>>,
+    atomic_freed_objects: AtomicU64,
+    atomic_freed_bytes: AtomicU64,
 }
 
 impl RtHeap {
@@ -134,6 +137,8 @@ impl RtHeap {
             stats,
             max_live_bytes: None,
             drop_work: Vec::new(),
+            atomic_freed_objects: AtomicU64::new(0),
+            atomic_freed_bytes: AtomicU64::new(0),
         }
     }
 
@@ -156,16 +161,37 @@ impl RtHeap {
         h
     }
 
-    /// Returns current heap statistics.
+    /// Returns current heap statistics (accounting for atomic worker frees).
     #[must_use]
-    pub const fn stats(&self) -> RtStats {
-        self.stats
+    pub fn stats(&self) -> RtStats {
+        let af_obj = self.atomic_freed_objects.load(Ordering::Acquire);
+        let af_bytes = self.atomic_freed_bytes.load(Ordering::Acquire);
+        let mut s = self.stats;
+        s.live_objects = s.live_objects.saturating_sub(af_obj);
+        s.live_bytes = s.live_bytes.saturating_sub(af_bytes);
+        s.total_frees = s.total_frees.saturating_add(af_obj);
+        s
     }
 
     /// Returns the number of currently live heap objects.
     #[must_use]
-    pub const fn live_objects(&self) -> u64 {
-        self.stats.live_objects
+    pub fn live_objects(&self) -> u64 {
+        self.stats
+            .live_objects
+            .saturating_sub(self.atomic_freed_objects.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn record_atomic_free(&self, bytes: u64) {
+        self.atomic_freed_objects.fetch_add(1, Ordering::Release);
+        self.atomic_freed_bytes.fetch_add(bytes, Ordering::Release);
+    }
+
+    pub(crate) fn take_drop_work(&mut self) -> Vec<NonNull<RcHeader>> {
+        std::mem::take(&mut self.drop_work)
+    }
+
+    pub(crate) fn restore_drop_work(&mut self, work: Vec<NonNull<RcHeader>>) {
+        self.drop_work = work;
     }
 
     /// Returns the configured memory limit, if any.
@@ -192,9 +218,12 @@ impl RtHeap {
     /// Returns remaining byte headroom under `max_live_bytes`, or `None` when unbounded.
     #[must_use]
     pub fn remaining_budget(&self) -> Option<usize> {
-        self.max_live_bytes.map(|limit| {
-            usize::try_from(limit.saturating_sub(self.stats.live_bytes)).unwrap_or(usize::MAX)
-        })
+        let live = self
+            .stats
+            .live_bytes
+            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire));
+        self.max_live_bytes
+            .map(|limit| usize::try_from(limit.saturating_sub(live)).unwrap_or(usize::MAX))
     }
 
     /// Checks whether a host-side temporary allocation of `bytes` fits within `max_live_bytes`.
@@ -207,7 +236,10 @@ impl RtHeap {
         Ok(())
     }
 
-    fn live_ptr_and_header(&self, word: Word) -> Result<(NonNull<RcHeader>, &RcHeader), RtError> {
+    pub(crate) fn live_ptr_and_header(
+        &self,
+        word: Word,
+    ) -> Result<(NonNull<RcHeader>, &RcHeader), RtError> {
         let ptr = Self::ptr_of(word)?;
         #[expect(
             unsafe_code,
@@ -233,7 +265,7 @@ impl RtHeap {
         if word.is_scalar() {
             return Ok(0);
         }
-        Ok(self.header_inner(word)?.refcount)
+        Ok(rc_count_of(self.header_inner(word)?.refcount))
     }
 
     /// Increments the reference count of an already-validated live heap word or scalar.
@@ -259,16 +291,23 @@ impl RtHeap {
             return Ok(());
         }
         let mut ptr = Self::ptr_of(word)?;
+        let raw = Self::rc_load_raw(ptr);
+        if rc_is_atomic(raw) {
+            return self.inc_rc_atomic_ptr(ptr);
+        }
         #[expect(
             unsafe_code,
-            reason = "updating refcount field of a live RtHeap object under &mut self"
+            reason = "updating non-atomic refcount field of a live RtHeap object under &mut self"
         )]
-        // SAFETY: `&mut self` grants exclusive access to heap metadata for this context.
+        // SAFETY: `&mut self` grants exclusive access and `raw` is not in atomic mode.
         let hdr = unsafe { ptr.as_mut() };
         check_rc_live(hdr.refcount, "incremented object with zero refcount")?;
-        hdr.refcount = hdr.refcount.checked_add(1).ok_or(RtError::RefCount {
-            reason: "reference count overflowed u64::MAX",
-        })?;
+        if hdr.refcount == u64::MAX || hdr.refcount >= RC_COUNT_MASK {
+            return Err(RtError::RefCount {
+                reason: "reference count overflowed u64::MAX",
+            });
+        }
+        hdr.refcount += 1;
         Ok(())
     }
 
@@ -286,8 +325,12 @@ impl RtHeap {
         self.ensure_heap_id();
         let layout = object_layout(hdr.tag, hdr.cap)?;
         let size_u64 = layout.size() as u64;
+        let cur_live = self
+            .stats
+            .live_bytes
+            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire));
         if let Some(limit) = self.max_live_bytes
-            && self.stats.live_bytes.saturating_add(size_u64) > limit
+            && cur_live.saturating_add(size_u64) > limit
         {
             return Err(RtError::OutOfMemory {
                 bytes: layout.size(),
@@ -316,8 +359,9 @@ impl RtHeap {
         self.stats.live_objects = self.stats.live_objects.saturating_add(1);
         self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
         self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
-        if self.stats.live_bytes > self.stats.peak_live_bytes {
-            self.stats.peak_live_bytes = self.stats.live_bytes;
+        let new_live = cur_live.saturating_add(size_u64);
+        if new_live > self.stats.peak_live_bytes {
+            self.stats.peak_live_bytes = new_live;
         }
         Ok(ptr)
     }
@@ -370,87 +414,21 @@ impl RtHeap {
         Ok(Self::word_from_ptr(fresh))
     }
 
-    /// Updates one [`Word`] slot of a `Tuple` or `Array` in place when unique (`O(1)`),
-    /// or allocates a shallow copy when shared (`refcount > 1`).
-    pub(crate) fn set_word_slot_or_reuse(
-        &mut self,
-        old: Word,
-        expected: ObjTag,
-        idx: usize,
-        new_val: Word,
-    ) -> Result<Word, RtError> {
-        let (ptr, len_u32) = {
-            let (ptr, hdr) = self.live_ptr_and_header(old)?;
-            if hdr.tag != expected {
-                return Err(RtError::TagMismatch {
-                    expected,
-                    actual: hdr.tag,
-                });
-            }
-            (ptr, hdr.len)
-        };
-        let len = len_u32 as usize;
-        if idx >= len {
-            return Err(RtError::OutOfBounds { index: idx, len });
-        }
-        // Increment `new_val` BEFORE inspecting uniqueness so self-set (`new_val == old`)
-        // sees `refcount == 2` and clones instead of building an uncollectable RC cycle.
-        self.inc_rc_inner(new_val)?;
-        if self.is_unique_inner(old) {
-            let prev = {
-                let slice = self.words_slice_mut_raw(ptr, len);
-                let prev = slice[idx];
-                slice[idx] = new_val;
-                prev
-            };
-            self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
-            self.release_live(prev);
-            return Ok(old);
-        }
-        let fresh = match self.alloc_raw(RcHeader {
-            refcount: 1,
-            tag: expected,
-            aux: 0,
-            flags: 0,
-            len: len_u32,
-            cap: len_u32,
-            reserved: 0,
-        }) {
-            Ok(f) => f,
-            Err(err) => {
-                self.release_live(new_val);
-                return Err(err);
-            }
-        };
-        for i in 0..len {
-            let item = if i == idx {
-                new_val
-            } else {
-                let existing = self.words_slice_raw(ptr, len)[i];
-                self.retain_live(existing);
-                existing
-            };
-            Self::write_word_at(fresh, i, item);
-        }
-        self.release_live(old);
-        Ok(Self::word_from_ptr(fresh))
-    }
-
-    /// Enqueues `word`'s header pointer on the iterative drop worklist when it is a heap pointer.
-    #[inline]
-    pub(crate) fn push_if_heap_ptr(&mut self, word: Word) {
-        if let Ok(child) = Self::ptr_of(word) {
-            self.drop_work.push(child);
-        }
-    }
-
     fn drain_drop_work(&mut self) -> Result<(), RtError> {
         while let Some(mut ptr) = self.drop_work.pop() {
+            let raw = Self::rc_load_raw(ptr);
+            if rc_is_atomic(raw) {
+                if let Err(e) = self.dec_rc_atomic_ptr(ptr) {
+                    self.drop_work.clear();
+                    return Err(e);
+                }
+                continue;
+            }
             #[expect(
                 unsafe_code,
-                reason = "validating header refcount and layout before mutating refcount or freeing"
+                reason = "validating non-atomic header refcount and layout before mutating or freeing"
             )]
-            // SAFETY: `ptr` was extracted from a live heap `Word` owned by `&mut self`.
+            // SAFETY: `ptr` is non-atomic and owned by `&mut self`.
             let (tag, layout) = unsafe {
                 let hdr = ptr.as_mut();
                 if let Err(e) =
@@ -487,12 +465,4 @@ impl RtHeap {
         }
         Ok(())
     }
-}
-
-#[inline]
-fn check_rc_live(refcount: u64, reason: &'static str) -> Result<(), RtError> {
-    if refcount == 0 {
-        return Err(RtError::RefCount { reason });
-    }
-    Ok(())
 }

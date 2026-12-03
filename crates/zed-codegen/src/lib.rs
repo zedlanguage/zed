@@ -45,6 +45,7 @@ pub mod rt_join_scan_par;
 mod rt_join_scan_tests;
 pub mod rt_join_seq;
 pub mod rt_join_seq_ops;
+pub mod rt_join_seq_slice;
 pub mod rt_join_summary;
 #[cfg(test)]
 mod rt_join_tests;
@@ -72,6 +73,7 @@ mod ssa_ports;
 pub mod ssa_prim;
 mod ssa_restitute;
 mod ssa_restitute_ops;
+pub mod ssa_share;
 pub mod tail_call;
 mod tail_lower;
 
@@ -96,11 +98,12 @@ pub use code_inspect::{
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
 pub use lld_link::{LinkConfig, LinkedBinary, link_executable, link_executable_with_cache};
-pub use match_gen::dump_module_clif;
+pub use match_gen::{dump_module_clif, dump_module_clif_with_share_roots};
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
-    check_standalone_elf, decode_port_caps, emit_module_object, encode_port_caps,
-    find_disallowed_symbols, inspect_elf_summary, list_elf_symbols,
+    check_standalone_elf, decode_port_caps, emit_module_object,
+    emit_module_object_with_share_roots, encode_port_caps, find_disallowed_symbols,
+    inspect_elf_summary, list_elf_symbols,
 };
 pub use opt_summary::{FuncOptSummary, summarize_func_opt_stats};
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
@@ -108,6 +111,7 @@ pub use rt_archive::{
     RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, ensure_runtime_archive,
 };
 pub use rt_archive_src::ARCHIVE_RT_MODULES;
+pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 
 /// Code generation or linking error.
@@ -119,6 +123,9 @@ pub enum CodegenError {
     /// Input ZIR Perceus RC plan failed balance verification.
     #[error("invalid ZIR RC plan: {0}")]
     InvalidRcPlan(#[from] RcPlanError),
+    /// Input ZIR static share-analysis plan failed verification.
+    #[error("invalid ZIR share plan: {0}")]
+    InvalidSharePlan(#[from] zed_zir::ShareError),
     /// Host target ISA could not be constructed.
     #[error("unsupported host target: {0}")]
     Target(String),

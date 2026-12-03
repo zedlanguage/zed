@@ -20,6 +20,7 @@ use crate::cone_walk::walk_expr_preorder;
 use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
 use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures_typed};
+use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
 use crate::elab::lower_expr_call::eta_wrap_func;
 use crate::elab::lower_expr_step::{FuncMeta, LowerStep, SavedLambdaEnv, ZirLowerer, pop_val};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -288,10 +289,7 @@ pub(crate) fn enter_kernel_local_decl(
                 KStep::EnterExpr(value),
                 KStep::PushNonTail,
             ]);
-            items.push(KBlockItem::Bind {
-                targets,
-                span: dspan,
-            });
+            items.push(classify_kbind_item(ctx, targets, value, dspan));
             Ok(())
         }
         Decl::Function {
@@ -308,7 +306,16 @@ pub(crate) fn enter_kernel_local_decl(
             items,
             stmt_chunks,
         ),
-        Decl::Expr(e) | Decl::Push { value: e, .. } => {
+        Decl::Expr(e) => {
+            stmt_chunks.push(vec![
+                KStep::PopNonTail,
+                KStep::EnterExpr(e),
+                KStep::PushNonTail,
+            ]);
+            items.push(classify_kdiscard_item(ctx, e, dspan));
+            Ok(())
+        }
+        Decl::Push { value: e, .. } => {
             stmt_chunks.push(vec![
                 KStep::PopNonTail,
                 KStep::EnterExpr(e),
