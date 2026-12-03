@@ -54,6 +54,22 @@ fn is_parallel_scan_node(zir: &ZirModule, nid: NodeId) -> bool {
     false
 }
 
+/// Returns `true` iff `roots` and `zir` contain zero parallel or inter-thread
+/// sharing roots (making `ShareMode::Local` fallback strictly single-threaded).
+#[must_use]
+pub fn has_no_sharing_roots(zir: &ZirModule, roots: &ShareRoots) -> bool {
+    roots.parallel_regions.is_empty()
+        && roots.parallel_nodes.is_empty()
+        && roots.parallel_funcs.is_empty()
+        && roots.shared_values.is_empty()
+        && !roots.exported_may_run_parallel
+        && (!roots.ports_share_values
+            || !zir
+                .nodes
+                .iter_enumerated()
+                .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. })))
+}
+
 /// Runs [`analyze_share`] followed by independent [`verify_share_plan`] validation.
 pub fn analyze_and_verify_share_plan(
     zir: &ZirModule,
@@ -91,7 +107,9 @@ impl ShareLowerIndex {
         };
         let plan = match analyze_and_verify_share_plan(zir, roots) {
             Ok(plan) => plan,
-            Err(CodegenError::InvalidSharePlan(ShareError::InvalidZir(_))) if !strict_zir => {
+            Err(CodegenError::InvalidSharePlan(ShareError::InvalidZir(_)))
+                if !strict_zir && has_no_sharing_roots(zir, roots) =>
+            {
                 return Ok(Self::fallback_local(zir));
             }
             Err(err) => return Err(err),

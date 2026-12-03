@@ -13,7 +13,7 @@ use zed_rt::{CANON_NAN_BITS, RtContext, Word, builtin_atom};
 use crate::abi_map::AtomTable;
 use crate::rt_arith::{int_to_word_with_atom, word_to_int};
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
-use crate::rt_join_scan_par::try_blelloch_fast_scan;
+use crate::rt_join_scan_par::{try_blelloch_fast_scan, try_blelloch_summary_scan};
 use crate::rt_join_seq::{conv_err_word, extract_seq_words_res, invoke_closure_borrowed};
 use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
 
@@ -96,11 +96,19 @@ pub(crate) unsafe extern "C" fn zed_jit_prefix_scan_owned(
         if elems.is_empty() {
             return or_rt_err(at, c.heap.alloc_pam_seq(&[]));
         }
-        if cfg.strategy == SCAN_STRAT_BLELLOCH_PAR
-            && cfg.fast_op != FAST_OP_CLOSURE
-            && let Some(out) = try_blelloch_fast_scan(c, at, &elems, init_opt, cfg)
-        {
-            return out;
+        if cfg.strategy == SCAN_STRAT_BLELLOCH_PAR {
+            if cfg.fast_op != FAST_OP_CLOSURE
+                && let Some(out) = try_blelloch_fast_scan(c, at, &elems, init_opt, cfg)
+            {
+                return out;
+            }
+            let par_summary = flags >> 11;
+            if par_summary != 0
+                && let Some(out) =
+                    try_blelloch_summary_scan(c, at, &elems, step_fn, init_opt, cfg, par_summary)
+            {
+                return out;
+            }
         }
         if cfg.strategy == SCAN_STRAT_CANONICAL_TREE {
             return eval_canonical_tree_scan(c, at, &elems, step_fn, init_opt, cfg);

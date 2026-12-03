@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use zed_benchkit::{
-    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, WorkMetric, assert_bytes_ratio, assert_work_expectation,
-    check_scaling, check_scaling_with_threads, measure_with_threads, nlogn_ratio_limit,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, WorkMetric, assert_bytes_ratio, assert_work_expectation, check_scaling,
+    check_scaling_with_threads, measure_with_threads,
 };
 use zed_rt::{
     F64ReduceOp, HeartbeatConfig, HeartbeatScheduler, ScanKind, Seq, SumI64,
@@ -130,8 +130,8 @@ fn zed_rt_par_fold_scaling_suite() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     assert_linear_report(&r_seq, BytesExpectation::MustAllocate, PREFERRED_RATIO)?;
 
-    // 6. Canonical binary-tree parallel prefix scan: O(n log n) work & O(n) bytes,
-    //    returning the output `Vec<i64>` directly to benchkit for deferred drop!
+    // 6. Work-efficient O(n) Blelloch parallel prefix scan: O(n) work & O(n) bytes
+    //    (<= PREFERRED_RATIO 9.0x), returning output `Vec<i64>` directly for deferred drop!
     let r_scan = check_scaling(
         "zed_rt_par_scan_canonical_tree",
         4096,
@@ -148,8 +148,7 @@ fn zed_rt_par_fold_scaling_suite() -> Result<(), Box<dyn std::error::Error>> {
             )
         },
     )?;
-    let scan_ceiling = nlogn_ratio_limit(4096, 0.03).min(HARD_LIMIT_RATIO);
-    assert_linear_report(&r_scan, BytesExpectation::MustAllocate, scan_ceiling)?;
+    assert_linear_report(&r_scan, BytesExpectation::MustAllocate, PREFERRED_RATIO)?;
 
     // Shut down the inline scheduler before spawning the promoted multi-worker pool
     // so `/proc/self/task` contains strictly the active worker pool threads.

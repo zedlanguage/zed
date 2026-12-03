@@ -55,11 +55,11 @@ impl RtHeap {
     pub(crate) fn header_tag_raw(ptr: NonNull<RcHeader>) -> ObjTag {
         #[expect(
             unsafe_code,
-            reason = "reading immutable ObjTag field at offset 8 without aliasing refcount"
+            reason = "reading immutable ObjTag field at offset 8 via raw field pointer without forming &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `tag` is immutable after allocation.
         unsafe {
-            (*ptr.as_ptr()).tag
+            std::ptr::addr_of!((*ptr.as_ptr()).tag).read()
         }
     }
 
@@ -67,11 +67,11 @@ impl RtHeap {
     pub(crate) fn header_len_raw(ptr: NonNull<RcHeader>) -> u32 {
         #[expect(
             unsafe_code,
-            reason = "reading immutable len field at offset 12 without aliasing refcount"
+            reason = "reading immutable len field at offset 12 via raw field pointer without forming &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `len` is immutable once shared.
         unsafe {
-            (*ptr.as_ptr()).len
+            std::ptr::addr_of!((*ptr.as_ptr()).len).read()
         }
     }
 
@@ -79,11 +79,11 @@ impl RtHeap {
     pub(crate) fn header_cap_raw(ptr: NonNull<RcHeader>) -> u32 {
         #[expect(
             unsafe_code,
-            reason = "reading immutable cap field at offset 16 without aliasing refcount"
+            reason = "reading immutable cap field at offset 16 via raw field pointer without forming &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `cap` is immutable after allocation.
         unsafe {
-            (*ptr.as_ptr()).cap
+            std::ptr::addr_of!((*ptr.as_ptr()).cap).read()
         }
     }
 
@@ -148,11 +148,16 @@ impl RtHeap {
     }
 
     /// Atomically increments the refcount of a validated live heap header pointer.
+    ///
+    /// Preserves the `u64::MAX` immortal sentinel as a no-op returning `Ok(())`.
     pub(crate) fn inc_rc_atomic_ptr(&self, ptr: NonNull<RcHeader>) -> Result<(), RtError> {
         let cur = Self::rc_load_raw(ptr);
+        if cur == u64::MAX {
+            return Ok(());
+        }
         let count = rc_count_of(cur);
         check_rc_live(count, "incremented object with zero refcount")?;
-        if cur == u64::MAX || count >= RC_COUNT_MASK - 1 {
+        if count >= RC_COUNT_MASK - 1 {
             return Err(RtError::RefCount {
                 reason: "atomic reference count overflowed limit",
             });
@@ -196,9 +201,13 @@ impl RtHeap {
 
     /// Creates a thread-safe shared view over `self` for concurrent worker reads
     /// and atomic RC retain/release of already-promoted immutable collections.
+    ///
+    /// Taking `&mut self` statically excludes owner-side `&RtHeap` header reads
+    /// (`header`, `refcount`, `is_unique`) while any worker holds a copy of the
+    /// returned `Copy + Send + Sync` [`SharedHeapView`].
     #[must_use]
-    pub const fn shared_view(&self) -> SharedHeapView<'_> {
-        SharedHeapView(self)
+    pub const fn shared_view(&mut self) -> SharedHeapView<'_> {
+        SharedHeapView(&*self)
     }
 }
 

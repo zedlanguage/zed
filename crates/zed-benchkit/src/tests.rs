@@ -290,24 +290,70 @@ fn multicore_pmu_helper_unit_coverage() {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = discover_sibling_tids_in(
-            Path::new("/proc/thread-self/stat"),
-            Path::new("/proc/self/task"),
+        assert!(
+            discover_sibling_tids_in(
+                Path::new("/proc/thread-self/stat"),
+                Path::new("/proc/self/task"),
+            )
+            .is_ok()
         );
+        // Fail closed on missing stat file, unparseable stat file, missing task dir,
+        // and per-entry directory iteration error.
         assert!(
             discover_sibling_tids_in(
                 Path::new("/nonexistent/zed_benchkit_stat"),
                 Path::new("/proc/self/task"),
             )
-            .is_empty()
+            .is_err()
         );
+        let bad_stat =
+            std::env::temp_dir().join(format!("zed_benchkit_bad_stat_{}.txt", std::process::id()));
+        std::fs::write(&bad_stat, "not-a-tid (worker) R").expect("write bad stat");
+        let bad_stat_res = discover_sibling_tids_in(&bad_stat, Path::new("/proc/self/task"));
+        let _ = std::fs::remove_file(&bad_stat);
+        assert!(bad_stat_res.is_err());
+
         assert!(
             discover_sibling_tids_in(
                 Path::new("/proc/thread-self/stat"),
                 Path::new("/nonexistent/zed_benchkit_task"),
             )
-            .is_empty()
+            .is_err()
         );
+
+        let ok_tids = crate::pmu::collect_sibling_tids(
+            42,
+            [
+                Ok(std::ffi::OsString::from("42")),
+                Ok(std::ffi::OsString::from("99")),
+                Ok(std::ffi::OsString::from("not_numeric")),
+                Ok(std::ffi::OsString::from("17")),
+            ],
+        )
+        .expect("collect_sibling_tids");
+        assert_eq!(ok_tids, vec![17, 99]);
+
+        let err_tids = crate::pmu::collect_sibling_tids(
+            42,
+            [
+                Ok(std::ffi::OsString::from("17")),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "entry read failed",
+                )),
+            ],
+        );
+        assert!(err_tids.is_err());
+
+        // `PmuSession::open_with_paths(true, ...)` MUST fail closed (disabled counters)
+        // when sibling thread discovery errors, instead of silently counting only self.
+        let mut failed_sess = PmuSession::open_with_paths(
+            true,
+            Path::new("/nonexistent/zed_benchkit_stat"),
+            Path::new("/proc/self/task"),
+        );
+        assert!(!failed_sess.enable());
+        assert_eq!(failed_sess.stop_and_read(), None);
     }
 }
 

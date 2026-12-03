@@ -242,14 +242,16 @@ impl RtHeap {
         word: Word,
     ) -> Result<(NonNull<RcHeader>, &RcHeader), RtError> {
         let ptr = Self::ptr_of(word)?;
+        let raw = Self::rc_load_raw(ptr);
+        check_rc_live(raw, "header accessed after refcount reached zero")?;
         #[expect(
             unsafe_code,
-            reason = "reading immutable header metadata from a live RtHeap allocation"
+            reason = "reading header metadata under exclusive single-owner &RtHeap outside any SharedHeapView borrow"
         )]
-        // SAFETY: `ptr` was produced by `RtHeap::alloc_raw` and remains live while
-        // the caller holds a valid `Word` reference against `&self`.
+        // SAFETY: `ptr` was produced by `RtHeap::alloc_raw`, its refcount was verified
+        // non-zero via `rc_load_raw`, and `RtHeap::shared_view(&mut self)` statically
+        // prevents any concurrent worker atomic RC mutation while `&self` is held.
         let hdr = unsafe { ptr.as_ref() };
-        check_rc_live(hdr.refcount, "header accessed after refcount reached zero")?;
         Ok((ptr, hdr))
     }
 
@@ -259,14 +261,20 @@ impl RtHeap {
 
     #[must_use]
     pub(crate) fn is_unique_inner(&self, word: Word) -> bool {
-        self.header_inner(word).is_ok_and(|hdr| hdr.refcount == 1)
+        if word.is_scalar() {
+            return false;
+        }
+        Self::ptr_of(word).is_ok_and(|ptr| Self::rc_load_raw(ptr) == 1)
     }
 
     pub(crate) fn refcount_inner(&self, word: Word) -> Result<u64, RtError> {
         if word.is_scalar() {
             return Ok(0);
         }
-        Ok(rc_count_of(self.header_inner(word)?.refcount))
+        let ptr = Self::ptr_of(word)?;
+        let raw = Self::rc_load_raw(ptr);
+        check_rc_live(raw, "header accessed after refcount reached zero")?;
+        Ok(rc_count_of(raw))
     }
 
     /// Increments the reference count of an already-validated live heap word or scalar.
@@ -293,6 +301,9 @@ impl RtHeap {
         }
         let mut ptr = Self::ptr_of(word)?;
         let raw = Self::rc_load_raw(ptr);
+        if raw == u64::MAX {
+            return Ok(());
+        }
         if rc_is_atomic(raw) {
             return self.inc_rc_atomic_ptr(ptr);
         }
@@ -303,7 +314,7 @@ impl RtHeap {
         // SAFETY: `&mut self` grants exclusive access and `raw` is not in atomic mode.
         let hdr = unsafe { ptr.as_mut() };
         check_rc_live(hdr.refcount, "incremented object with zero refcount")?;
-        if hdr.refcount == u64::MAX || hdr.refcount >= RC_COUNT_MASK {
+        if hdr.refcount >= RC_COUNT_MASK {
             return Err(RtError::RefCount {
                 reason: "reference count overflowed u64::MAX",
             });

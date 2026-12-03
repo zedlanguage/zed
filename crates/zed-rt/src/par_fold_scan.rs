@@ -1,31 +1,34 @@
-//! Parallel canonical binary-tree prefix scan (`Inclusive` and `Exclusive`)
-//! over [`HeartbeatScheduler`] with zero `unsafe`, exact canonical binary
-//! decomposition (`split = max 2^k < n`), and strict leftmost error precedence.
+//! Work-efficient parallel Blelloch up-sweep / down-sweep prefix scan
+//! (`Inclusive` and `Exclusive`) over [`HeartbeatScheduler`] with zero
+//! `unsafe`, exact canonical binary-tree decomposition (`split = max 2^k < n`),
+//! strictly `O(n)` combines (`2n - 2 - ceil(log2 n) < 2n`), `O(log n)` span,
+//! and strict leftmost error and panic precedence.
 //!
-//! For every index `i` in `0..n`, `Inclusive[i]` equals the exact canonical
-//! binary-tree reduction of `slice[0..=i]` and `Exclusive[i]` equals the exact
-//! canonical binary-tree reduction of `slice[0..i]` (`identity()` at `i = 0`),
-//! guaranteeing `Inclusive[n - 1] == grand_total` bit-for-bit across all worker
-//! counts (`1..=256`) even for non-associative IEEE-754 `f64` operations.
+//! Up-sweep computes every left-subtree canonical total in `n - 1` combines;
+//! down-sweep propagates exclusive prefixes in `n - 1 - ceil(log2 n)` combines
+//! with a fixed worker-count-independent evaluation tree. Thus:
+//! - For every associative monoid, `Inclusive[i]` and `Exclusive[i]` match
+//!   exact sequential left-to-right and canonical-tree prefix scans.
+//! - Even for non-associative operations (e.g., raw IEEE-754 `f64` `+`),
+//!   every output index is bit-identical across all worker counts (`1..=256`),
+//!   `Exclusive[i] == Inclusive[i - 1]` for all `i > 0`, and
+//!   `Inclusive[n - 1] == grand_total == par_fold_canonical_tree(slice)`.
 
 #![forbid(unsafe_code)]
 
 use crate::heartbeat::{HeartbeatScheduler, WorkerCtx, canonical_tree_split};
 
-/// Leaf chunk size for parallel right-half prefix application (`combine(lt, r[j])`).
-const COMBINE_LEAF_CHUNK: usize = 64;
-
 /// Prefix-scan inclusion mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanKind {
-    /// Output at index `i` includes element `i` (`reduce_canon(0..=i)`).
+    /// Output at index `i` includes element `i` (`x[0] ⊕ ... ⊕ x[i]`).
     Inclusive,
     /// Output at index `i` excludes element `i` (`identity` at `0`,
-    /// `reduce_canon(0..i)` for `i > 0`).
+    /// `x[0] ⊕ ... ⊕ x[i - 1]` for `i > 0`).
     Exclusive,
 }
 
-/// Computes a parallel canonical binary-tree prefix scan over `slice`.
+/// Computes a work-efficient `O(n)` Blelloch parallel prefix scan over `slice`.
 ///
 /// Returns a `Vec<R>` of the same length as `slice` (`Vec::new()` when empty).
 /// Outputs are bit-identical across any worker count and heartbeat schedule.
@@ -47,12 +50,11 @@ where
     par_scan_canonical_with_total(sched, slice, kind, identity, map, combine).0
 }
 
-/// Computes a parallel canonical binary-tree prefix scan over `slice`,
+/// Computes a work-efficient `O(n)` Blelloch parallel prefix scan over `slice`,
 /// returning `(prefixes, total_reduction)`.
 ///
 /// Guarantees `prefixes[n - 1] == total_reduction` bit-for-bit in `Inclusive`
-/// mode and `combine(prefixes[n - 1], map(slice[n - 1]))` matches canonical
-/// decomposition across all worker counts (`1..=256`).
+/// mode and bit-identical outputs across all worker counts (`1..=256`).
 pub fn par_scan_canonical_with_total<T, R, I, M, C>(
     sched: &HeartbeatScheduler,
     slice: &[T],
@@ -71,19 +73,25 @@ where
     if slice.is_empty() {
         return (Vec::new(), identity());
     }
-    let mut out: Vec<R> = (0..slice.len()).map(|_| identity()).collect();
-    sched.scope(|ctx| sklansky_scan_infallible(ctx, slice, &mut out, map, combine));
-    let total = out[slice.len() - 1].clone();
-    if kind == ScanKind::Exclusive {
-        out.rotate_right(1);
-        out[0] = identity();
+    let n = slice.len();
+    let mut left_totals: Vec<R> = (0..n.saturating_sub(1)).map(|_| identity()).collect();
+    let mut out: Vec<R> = (0..n).map(|_| identity()).collect();
+    let total = sched.scope(|ctx| {
+        let tot = blelloch_upsweep(ctx, slice, &mut left_totals, map, combine);
+        blelloch_downsweep(ctx, &left_totals, &mut out, None, identity, combine);
+        tot
+    });
+    if kind == ScanKind::Inclusive {
+        out.rotate_left(1);
+        out[n - 1] = total.clone();
     }
     (out, total)
 }
 
-/// Fallible parallel canonical binary-tree prefix scan returning
-/// `Ok((prefixes, total_reduction))` or the **strictly left-most error** ordered
-/// by `(end_idx, phase_span)` across all worker counts and schedules.
+/// Fallible `O(n)` Blelloch parallel prefix scan returning
+/// `Ok((prefixes, total_reduction))` or the **strictly left-most error**
+/// across all worker counts and schedules (suppressing speculative right panics
+/// whenever a left branch returns `Err`).
 pub fn try_par_scan_canonical<T, R, E, I, M, C>(
     sched: &HeartbeatScheduler,
     slice: &[T],
@@ -103,90 +111,125 @@ where
     if slice.is_empty() {
         return Ok((Vec::new(), identity()));
     }
-    let mut slots: Vec<Option<Result<R, E>>> = (0..slice.len()).map(|_| None).collect();
-    let first_err = sched.scope(|ctx| sklansky_try_scan(ctx, slice, &mut slots, map, combine));
-    if let Some(err_idx) = first_err
-        && let Some(Err(err)) = slots[err_idx].take()
-    {
-        return Err(err);
-    }
-    let mut out: Vec<R> = Vec::with_capacity(slice.len());
-    for slot in slots {
-        if let Some(Ok(val)) = slot {
-            out.push(val);
+    let n = slice.len();
+    let mut left_totals: Vec<R> = (0..n.saturating_sub(1)).map(|_| identity()).collect();
+    let mut out: Vec<R> = (0..n).map(|_| identity()).collect();
+    let total = sched.scope(|ctx| {
+        match try_blelloch_upsweep(ctx, slice, &mut left_totals, map, combine) {
+            UpRes::Ok(tot) => {
+                if let Some((_, err)) =
+                    try_blelloch_downsweep(ctx, &left_totals, &mut out, None, n, identity, combine)
+                {
+                    return Err(err);
+                }
+                Ok(tot)
+            }
+            UpRes::Err { idx, err } => {
+                if let Some((_, earlier)) = try_blelloch_downsweep(
+                    ctx,
+                    &left_totals,
+                    &mut out,
+                    None,
+                    idx.saturating_add(1).min(n),
+                    identity,
+                    combine,
+                ) {
+                    return Err(earlier);
+                }
+                Err(err)
+            }
         }
-    }
-    let total = out[slice.len() - 1].clone();
-    if kind == ScanKind::Exclusive {
-        out.rotate_right(1);
-        out[0] = identity();
+    })?;
+    if kind == ScanKind::Inclusive {
+        out.rotate_left(1);
+        out[n - 1] = total.clone();
     }
     Ok((out, total))
 }
 
-/// Canonical recursive Sklansky prefix scan: `out[i] = reduce_canon(0..=i)`.
-fn sklansky_scan_infallible<T, R, M, C>(
+enum UpRes<R, E> {
+    Ok(R),
+    Err { idx: usize, err: E },
+}
+
+/// Up-sweep phase (`n - 1` combines): computes canonical subtree totals and
+/// stores each internal node's left-subtree total in `left_totals[p - 1]`.
+fn blelloch_upsweep<T, R, M, C>(
     ctx: &WorkerCtx<'_>,
     slice: &[T],
-    out: &mut [R],
+    left_totals: &mut [R],
     map: &M,
     combine: &C,
-) where
+) -> R
+where
     T: Sync,
     R: Clone + Send + Sync,
     M: Fn(&T) -> R + Sync,
     C: Fn(R, R) -> R + Sync,
 {
     if slice.len() <= 1 {
-        out[0] = map(&slice[0]);
-        return;
+        return map(&slice[0]);
     }
     let p = canonical_tree_split(slice.len());
     let (sl, sr) = slice.split_at(p);
-    let (ol, or) = out.split_at_mut(p);
-    ctx.join(
-        |c| sklansky_scan_infallible(c, sl, ol, map, combine),
-        |c| sklansky_scan_infallible(c, sr, or, map, combine),
+    let (nl, rest) = left_totals.split_at_mut(p - 1);
+    let (root_slot, nr) = rest.split_at_mut(1);
+    let (lt, rt) = ctx.join(
+        |c| blelloch_upsweep(c, sl, nl, map, combine),
+        |c| blelloch_upsweep(c, sr, nr, map, combine),
     );
-    let left_total = &ol[p - 1];
-    par_combine_right_infallible(ctx, left_total, or, combine);
+    let total = combine(lt.clone(), rt);
+    root_slot[0] = lt;
+    total
 }
 
-fn par_combine_right_infallible<R, C>(
+/// Down-sweep phase (`n - 1 - ceil(log2 n)` combines): computes exclusive
+/// prefixes into `out`, running `combine(prefix, left_total)` inside the right
+/// `ctx.join` branch so leftmost panics strictly win across all worker counts.
+fn blelloch_downsweep<R, I, C>(
     ctx: &WorkerCtx<'_>,
-    left_total: &R,
-    right_out: &mut [R],
+    left_totals: &[R],
+    out: &mut [R],
+    prefix: Option<R>,
+    identity: &I,
     combine: &C,
 ) where
     R: Clone + Send + Sync,
+    I: Fn() -> R + Sync,
     C: Fn(R, R) -> R + Sync,
 {
-    if right_out.len() <= COMBINE_LEAF_CHUNK {
-        for dst in right_out {
-            let next = combine(left_total.clone(), dst.clone());
-            *dst = next;
-        }
+    if out.len() <= 1 {
+        out[0] = prefix.unwrap_or_else(identity);
         return;
     }
-    let p = canonical_tree_split(right_out.len());
-    let (rl, rr) = right_out.split_at_mut(p);
+    let p = canonical_tree_split(out.len());
+    let (ol, or) = out.split_at_mut(p);
+    let (nl, rest) = left_totals.split_at(p - 1);
+    let lt = &rest[0];
+    let nr = &rest[1..];
+    let pfx_right = prefix.clone();
     ctx.join(
-        |c| par_combine_right_infallible(c, left_total, rl, combine),
-        |c| par_combine_right_infallible(c, left_total, rr, combine),
+        |c| blelloch_downsweep(c, nl, ol, prefix, identity, combine),
+        |c| {
+            let next_pfx = match pfx_right {
+                Some(acc) => combine(acc, lt.clone()),
+                None => lt.clone(),
+            };
+            blelloch_downsweep(c, nr, or, Some(next_pfx), identity, combine);
+        },
     );
 }
 
-/// Fallible canonical Sklansky scan returning the strictly leftmost local error
-/// index (`0..slice.len()`), guaranteeing that any error at index `i` (whether
-/// from `map(slice[i])`, an inner combine ending at `i`, or an outer prefix
-/// combine ending at `i`) strictly precedes any error at index `j > i`.
-fn sklansky_try_scan<T, R, E, M, C>(
+/// Fallible up-sweep returning the subtree total or the strictly leftmost
+/// map/combine failure index while guaranteeing every ancestor `left_totals`
+/// slot strictly left of `idx` is populated for bounded down-sweep checking.
+fn try_blelloch_upsweep<T, R, E, M, C>(
     ctx: &WorkerCtx<'_>,
     slice: &[T],
-    slots: &mut [Option<Result<R, E>>],
+    left_totals: &mut [R],
     map: &M,
     combine: &C,
-) -> Option<usize>
+) -> UpRes<R, E>
 where
     T: Sync,
     R: Clone + Send + Sync,
@@ -195,65 +238,83 @@ where
     C: Fn(R, R) -> Result<R, E> + Sync,
 {
     if slice.len() <= 1 {
-        let res = map(&slice[0]);
-        let failed = res.is_err();
-        slots[0] = Some(res);
-        return failed.then_some(0);
+        return match map(&slice[0]) {
+            Ok(v) => UpRes::Ok(v),
+            Err(err) => UpRes::Err { idx: 0, err },
+        };
     }
     let p = canonical_tree_split(slice.len());
     let (sl, sr) = slice.split_at(p);
-    let (ol, or) = slots.split_at_mut(p);
-    let (left_err, right_err_opt) = ctx.join_fallible_scoped(
-        |c| sklansky_try_scan(c, sl, ol, map, combine),
-        |c| sklansky_try_scan(c, sr, or, map, combine),
-        Option::is_some,
+    let (nl, rest) = left_totals.split_at_mut(p - 1);
+    let (root_slot, nr) = rest.split_at_mut(1);
+    let (l_res, r_res_opt) = ctx.join_fallible_scoped(
+        |c| try_blelloch_upsweep(c, sl, nl, map, combine),
+        |c| try_blelloch_upsweep(c, sr, nr, map, combine),
+        |r| matches!(r, UpRes::Err { .. }),
     );
-    if let Some(le) = left_err {
-        return Some(le);
-    }
-    let right_err = right_err_opt.flatten();
-    let valid_r = right_err.unwrap_or(or.len());
-    let Some(Ok(left_total)) = ol[p - 1].as_ref() else {
-        return Some(p - 1);
+    let lt = match l_res {
+        UpRes::Ok(v) => v,
+        UpRes::Err { idx, err } => return UpRes::Err { idx, err },
     };
-    let merge_err = par_combine_right_fallible(ctx, left_total, &mut or[..valid_r], combine);
-    merge_err.or(right_err).map(|j| p + j)
+    root_slot[0] = lt.clone();
+    match r_res_opt {
+        Some(UpRes::Ok(rt)) => match combine(lt, rt) {
+            Ok(total) => UpRes::Ok(total),
+            Err(err) => UpRes::Err {
+                idx: slice.len() - 1,
+                err,
+            },
+        },
+        Some(UpRes::Err { idx, err }) => UpRes::Err { idx: p + idx, err },
+        None => UpRes::Ok(lt),
+    }
 }
 
-fn par_combine_right_fallible<R, E, C>(
+/// Fallible down-sweep restricted to the valid prefix `[0..valid_len)`,
+/// returning the strictly leftmost down-sweep combine error and suppressing
+/// speculative right panics when the left subtree fails.
+fn try_blelloch_downsweep<R, E, I, C>(
     ctx: &WorkerCtx<'_>,
-    left_total: &R,
-    right_slots: &mut [Option<Result<R, E>>],
+    left_totals: &[R],
+    out: &mut [R],
+    prefix: Option<R>,
+    valid_len: usize,
+    identity: &I,
     combine: &C,
-) -> Option<usize>
+) -> Option<(usize, E)>
 where
     R: Clone + Send + Sync,
     E: Send,
+    I: Fn() -> R + Sync,
     C: Fn(R, R) -> Result<R, E> + Sync,
 {
-    if right_slots.is_empty() {
+    if out.len() <= 1 {
+        out[0] = prefix.unwrap_or_else(identity);
         return None;
     }
-    if right_slots.len() <= COMBINE_LEAF_CHUNK {
-        for (j, slot) in right_slots.iter_mut().enumerate() {
-            if let Some(Ok(rv)) = slot.take() {
-                match combine(left_total.clone(), rv) {
-                    Ok(combined) => *slot = Some(Ok(combined)),
-                    Err(err) => {
-                        *slot = Some(Err(err));
-                        return Some(j);
-                    }
-                }
-            }
-        }
-        return None;
+    let p = canonical_tree_split(out.len());
+    let (ol, or) = out.split_at_mut(p);
+    let (nl, rest) = left_totals.split_at(p - 1);
+    if valid_len <= p {
+        return try_blelloch_downsweep(ctx, nl, ol, prefix, valid_len, identity, combine);
     }
-    let p = canonical_tree_split(right_slots.len());
-    let (rl, rr) = right_slots.split_at_mut(p);
+    let lt = &rest[0];
+    let nr = &rest[1..];
+    let r_valid = valid_len - p;
+    let pfx_right = prefix.clone();
     let (le, re_opt) = ctx.join_fallible_scoped(
-        |c| par_combine_right_fallible(c, left_total, rl, combine),
-        |c| par_combine_right_fallible(c, left_total, rr, combine),
+        |c| try_blelloch_downsweep(c, nl, ol, prefix, p, identity, combine),
+        |c| {
+            let next_pfx = match pfx_right {
+                Some(acc) => match combine(acc, lt.clone()) {
+                    Ok(v) => v,
+                    Err(err) => return Some((0, err)),
+                },
+                None => lt.clone(),
+            };
+            try_blelloch_downsweep(c, nr, or, Some(next_pfx), r_valid, identity, combine)
+        },
         Option::is_some,
     );
-    le.or_else(|| re_opt.flatten().map(|j| p + j))
+    le.or_else(|| re_opt.flatten().map(|(j, err)| (p + j, err)))
 }

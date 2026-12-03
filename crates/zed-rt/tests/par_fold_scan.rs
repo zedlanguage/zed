@@ -3,6 +3,7 @@
 //! and `try_par_scan_canonical`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zed_rt::{
     ExactF64Acc, HeartbeatConfig, HeartbeatError, HeartbeatScheduler, ScanKind,
@@ -214,7 +215,7 @@ fn try_par_scan_leftmost_error_across_all_phases() -> Result<(), HeartbeatError>
         &|| 0usize,
         &|_| Ok(1usize),
         &|a, b| {
-            if a == 8 && b == 3 {
+            if a == 8 && b == 8 {
                 Err(900usize)
             } else {
                 Ok(a + b)
@@ -366,6 +367,61 @@ fn reduce_canon_oracle<T: Clone>(slice: &[T], id: T, combine: &impl Fn(T, T) -> 
     }
 }
 
+fn blelloch_oracle<T: Clone>(
+    slice: &[T],
+    kind: ScanKind,
+    id: T,
+    combine: &impl Fn(T, T) -> T,
+) -> (Vec<T>, T) {
+    fn up<T: Clone>(slice: &[T], lefts: &mut [T], combine: &impl Fn(T, T) -> T) -> T {
+        if slice.len() <= 1 {
+            return slice[0].clone();
+        }
+        let p = canonical_split_oracle(slice.len());
+        let (sl, sr) = slice.split_at(p);
+        let (nl, rest) = lefts.split_at_mut(p - 1);
+        let (slot, nr) = rest.split_at_mut(1);
+        let lt = up(sl, nl, combine);
+        let rt = up(sr, nr, combine);
+        let tot = combine(lt.clone(), rt);
+        slot[0] = lt;
+        tot
+    }
+    fn down<T: Clone>(
+        lefts: &[T],
+        out: &mut [T],
+        pfx: Option<T>,
+        id: &T,
+        combine: &impl Fn(T, T) -> T,
+    ) {
+        if out.len() <= 1 {
+            out[0] = pfx.unwrap_or_else(|| id.clone());
+            return;
+        }
+        let p = canonical_split_oracle(out.len());
+        let (ol, or) = out.split_at_mut(p);
+        let (nl, rest) = lefts.split_at(p - 1);
+        let rp = match pfx.clone() {
+            Some(acc) => combine(acc, rest[0].clone()),
+            None => rest[0].clone(),
+        };
+        down(nl, ol, pfx, id, combine);
+        down(&rest[1..], or, Some(rp), id, combine);
+    }
+    if slice.is_empty() {
+        return (Vec::new(), id);
+    }
+    let mut lefts = vec![id.clone(); slice.len().saturating_sub(1)];
+    let mut out = vec![id.clone(); slice.len()];
+    let tot = up(slice, &mut lefts, combine);
+    down(&lefts, &mut out, None, &id, combine);
+    if kind == ScanKind::Inclusive {
+        out.rotate_left(1);
+        out[slice.len() - 1] = tot.clone();
+    }
+    (out, tot)
+}
+
 #[test]
 fn canonical_tree_oracle_matches_scan_and_reduce_across_1_to_16_workers()
 -> Result<(), HeartbeatError> {
@@ -384,13 +440,11 @@ fn canonical_tree_oracle_matches_scan_and_reduce_across_1_to_16_workers()
     case_129[128] = 1.0;
 
     for (label, data) in [("n=4", &case_4), ("n=66", &case_66), ("n=129", &case_129)] {
-        let exp_inc: Vec<f64> = (0..data.len())
-            .map(|i| reduce_canon_oracle(&data[..=i], -0.0_f64, &|a, b| a + b))
-            .collect();
-        let exp_exc: Vec<f64> = (0..data.len())
-            .map(|i| reduce_canon_oracle(&data[..i], -0.0_f64, &|a, b| a + b))
-            .collect();
-        let exp_total = reduce_canon_oracle(data, -0.0_f64, &|a, b| a + b);
+        let (exp_inc, exp_total) =
+            blelloch_oracle(data, ScanKind::Inclusive, -0.0_f64, &|a, b| a + b);
+        let (exp_exc, _) = blelloch_oracle(data, ScanKind::Exclusive, -0.0_f64, &|a, b| a + b);
+        let exp_reduce = reduce_canon_oracle(data, -0.0_f64, &|a, b| a + b);
+        assert_eq!(exp_total.to_bits(), exp_reduce.to_bits(), "{label}");
 
         for &w in &workers_list {
             let sched = make_sched(w, 1)?;
@@ -461,13 +515,15 @@ fn canonical_tree_oracle_matches_scan_and_reduce_across_1_to_16_workers()
     ];
     for &n in &lengths {
         let items: Vec<u64> = (0..n as u64).map(|i| i.wrapping_add(11)).collect();
-        let exp_inc: Vec<u64> = (0..n)
-            .map(|i| reduce_canon_oracle(&items[..=i], 0xDEAD_BEEF_u64, &hash_combine))
-            .collect();
-        let exp_exc: Vec<u64> = (0..n)
-            .map(|i| reduce_canon_oracle(&items[..i], 0xDEAD_BEEF_u64, &hash_combine))
-            .collect();
-        let exp_tot = exp_inc[n - 1];
+        let (exp_inc, exp_tot) =
+            blelloch_oracle(&items, ScanKind::Inclusive, 0xDEAD_BEEF_u64, &hash_combine);
+        let (exp_exc, _) =
+            blelloch_oracle(&items, ScanKind::Exclusive, 0xDEAD_BEEF_u64, &hash_combine);
+        assert_eq!(
+            exp_tot,
+            reduce_canon_oracle(&items, 0xDEAD_BEEF_u64, &hash_combine),
+            "grand_total must match canonical tree reduction n={n}"
+        );
 
         let special_f64: Vec<f64> = (0..n)
             .map(|i| match i % 7 {
@@ -480,9 +536,9 @@ fn canonical_tree_oracle_matches_scan_and_reduce_across_1_to_16_workers()
                 _ => -0.125_f64,
             })
             .collect();
-        let exp_f64_inc: Vec<u64> = (0..n)
-            .map(|i| reduce_canon_oracle(&special_f64[..=i], -0.0_f64, &|a, b| a + b).to_bits())
-            .collect();
+        let (exp_f64_inc_v, _) =
+            blelloch_oracle(&special_f64, ScanKind::Inclusive, -0.0_f64, &|a, b| a + b);
+        let exp_f64_inc: Vec<u64> = exp_f64_inc_v.into_iter().map(f64::to_bits).collect();
 
         for &w in &workers_list {
             let sched = make_sched(w, 1)?;
@@ -535,117 +591,133 @@ fn canonical_tree_oracle_matches_scan_and_reduce_across_1_to_16_workers()
 #[test]
 fn try_par_scan_strict_leftmost_error_precedence_across_1_to_16_workers()
 -> Result<(), HeartbeatError> {
+    fn assert_scan_err<M, C>(
+        sched: &HeartbeatScheduler,
+        sl: &[usize],
+        kind: ScanKind,
+        map: &M,
+        combine: &C,
+        want: usize,
+        label: &str,
+    ) where
+        M: Fn(&usize) -> Result<usize, usize> + Sync,
+        C: Fn(usize, usize) -> Result<usize, usize> + Sync,
+    {
+        let got = try_par_scan_canonical(sched, sl, kind, &|| 0usize, map, combine);
+        assert_eq!(got, Err(want), "{label} (kind={kind:?})");
+    }
+
     let data: Vec<usize> = (0..256).collect();
     for &w in &[1usize, 2, 4, 8, 16] {
         let sched = make_sched(w, 1)?;
         for kind in [ScanKind::Inclusive, ScanKind::Exclusive] {
-            // 1. Combine error at prefix ending index 64 (`[0..64) + [64..65)`) MUST beat
-            //    map error at index 128 across every worker count.
-            let combine_vs_later_map = try_par_scan_canonical(
+            // 1. Combine at prefix ending idx 64 beats map error at idx 128.
+            assert_scan_err(
                 &sched,
                 &data,
                 kind,
-                &|| 0usize,
-                &|&idx| {
-                    if idx == 128 {
-                        Err(2000usize)
-                    } else {
-                        Ok(1usize)
-                    }
-                },
+                &|&i| if i == 128 { Err(2000) } else { Ok(1) },
                 &|a, b| {
                     if a == 64 && b == 1 {
-                        Err(1000usize)
+                        Err(1000)
                     } else {
                         Ok(a + b)
                     }
                 },
+                1000,
+                "combine@64 beats map@128",
             );
-            assert_eq!(
-                combine_vs_later_map,
-                Err(1000),
-                "earlier combine error at idx 64 must beat map error at idx 128 (kind={kind:?}, w={w})"
-            );
-
-            // 2. Map error at index 64 MUST beat combine error at index 64 (`a==64 && b==1`)
-            //    because element 64 fails before the merge at 64 can run.
-            let map_at_64_vs_combine_at_64 = try_par_scan_canonical(
+            // 2. Map error at idx 64 beats combine at idx 64 (`64 + 1`).
+            assert_scan_err(
                 &sched,
                 &data,
                 kind,
-                &|| 0usize,
-                &|&idx| {
-                    if idx == 64 {
-                        Err(1500usize)
-                    } else {
-                        Ok(1usize)
-                    }
-                },
+                &|&i| if i == 64 { Err(1500) } else { Ok(1) },
                 &|a, b| {
                     if a == 64 && b == 1 {
-                        Err(1000usize)
+                        Err(1000)
                     } else {
                         Ok(a + b)
                     }
                 },
+                1500,
+                "map@64 beats combine@64",
             );
-            assert_eq!(
-                map_at_64_vs_combine_at_64,
-                Err(1500),
-                "map error at idx 64 must beat combine error at idx 64 (kind={kind:?}, w={w})"
-            );
-
-            // 3. Earlier combine error at idx 63 (`32 + 32`) beats both combine at 64 and map at 65.
-            let combine_63_beats_all = try_par_scan_canonical(
+            // 3. Combine at idx 63 (`32 + 32`) beats combine@64 and map@65.
+            assert_scan_err(
                 &sched,
                 &data,
                 kind,
-                &|| 0usize,
-                &|&idx| {
-                    if idx == 65 {
-                        Err(3000usize)
-                    } else {
-                        Ok(1usize)
-                    }
+                &|&i| if i == 65 { Err(3000) } else { Ok(1) },
+                &|a, b| match (a, b) {
+                    (32, 32) => Err(630),
+                    (64, 1) => Err(640),
+                    _ => Ok(a + b),
                 },
-                &|a, b| {
-                    if a == 32 && b == 32 {
-                        Err(630usize)
-                    } else if a == 64 && b == 1 {
-                        Err(640usize)
-                    } else {
-                        Ok(a + b)
-                    }
-                },
+                630,
+                "combine@63 beats combine@64 and map@65",
             );
-            assert_eq!(
-                combine_63_beats_all,
-                Err(630),
-                "combine at idx 63 must beat idx 64 combine and idx 65 map (kind={kind:?}, w={w})"
-            );
-
-            // 4. Inner right-subtree combine at idx 96 (`32 + 1` in `[64..128)`) beats
-            //    outer merge error at idx 96 (`64 + 33`).
-            let inner_vs_outer_same_idx = try_par_scan_canonical(
+            // 4. Inner up-sweep combine (`16 + 16`) beats outer down-sweep (`64 + 32`).
+            assert_scan_err(
                 &sched,
                 &data,
                 kind,
-                &|| 0usize,
-                &|_| Ok(1usize),
+                &|_| Ok(1),
+                &|a, b| match (a, b) {
+                    (16, 16) => Err(961),
+                    (64, 32) => Err(962),
+                    _ => Ok(a + b),
+                },
+                961,
+                "inner upsweep beats outer downsweep",
+            );
+            // 5. Boundary `out[idx]` (`Exclusive[idx] == Inclusive[idx - 1]`) down-sweep errors
+            //    MUST beat up-sweep errors at `idx` (`valid_len = idx + 1`):
+            //    (a) n=4 map@3 vs combine(2, 1) at out[3] (Inclusive[2]);
+            //    (b) n=4 root combine(2, 2)@3 vs combine(2, 1) at out[3];
+            //    (c) n=8 map@6 vs combine(4, 2) at out[6] (Inclusive[5]).
+            assert_scan_err(
+                &sched,
+                &[1, 1, 1, 999],
+                kind,
+                &|&v| if v == 999 { Err(301) } else { Ok(v) },
                 &|a, b| {
-                    if a == 32 && b == 1 {
-                        Err(961usize)
-                    } else if a == 64 && b == 33 {
-                        Err(962usize)
+                    if a == 2 && b == 1 {
+                        Err(201)
                     } else {
                         Ok(a + b)
                     }
                 },
+                201,
+                "out[3] combine beats map@3",
             );
-            assert_eq!(
-                inner_vs_outer_same_idx,
-                Err(961),
-                "inner combine error at idx 96 must beat outer merge at idx 96 (kind={kind:?}, w={w})"
+            assert_scan_err(
+                &sched,
+                &[1, 1, 1, 1],
+                kind,
+                &|&v| Ok(v),
+                &|a, b| match (a, b) {
+                    (2, 1) => Err(202),
+                    (2, 2) => Err(302),
+                    _ => Ok(a + b),
+                },
+                202,
+                "out[3] combine beats root combine@3",
+            );
+            assert_scan_err(
+                &sched,
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                kind,
+                &|&i| if i == 6 { Err(603) } else { Ok(1) },
+                &|a, b| {
+                    if a == 4 && b == 2 {
+                        Err(503)
+                    } else {
+                        Ok(a + b)
+                    }
+                },
+                503,
+                "out[6] combine beats map@6",
             );
         }
     }
@@ -765,7 +837,7 @@ fn left_err_strictly_precedes_speculative_right_panic_across_1_to_16_workers()
                     "try_par_scan_canonical must return left Err before right panic (kind={kind:?}, w={w})"
                 );
 
-                // Merge-phase left error (`a == 128 && b == 1` at idx 128) vs right merge panic!
+                // Merge-phase left error (`a == 128 && b == 1`) vs right down-sweep panic (`128 + 16`)!
                 let merge_scan_res = catch_unwind(AssertUnwindSafe(|| {
                     try_par_scan_canonical(
                         &sched,
@@ -777,7 +849,7 @@ fn left_err_strictly_precedes_speculative_right_panic_across_1_to_16_workers()
                             if a == 128 && b == 1 {
                                 std::thread::yield_now();
                                 Err("left_merge_err")
-                            } else if a == 128 && b == 20 {
+                            } else if a == 128 && b == 16 {
                                 resume_unwind(Box::new("right_merge_boom"))
                             } else {
                                 Ok(a + b)
@@ -833,6 +905,72 @@ fn left_err_strictly_precedes_speculative_right_panic_across_1_to_16_workers()
             .and_then(|p| p.downcast_ref::<&str>().copied())
             .unwrap_or("unexpected");
         assert_eq!(msg, "left_boom", "left panic must beat right panic (w={w})");
+    }
+    Ok(())
+}
+
+#[test]
+fn blelloch_scan_strictly_linear_combine_counts_under_2n() -> Result<(), HeartbeatError> {
+    // Prove exact O(n) Blelloch combine counts (< 2n, exact `2n - 2 - log2 n` on powers of 2)
+    // across 64 -> 512 and 4096 -> 32768 and 1/2/4/8 workers for both infallible and fallible scans.
+    for &w in &[1usize, 2, 4, 8] {
+        let sched = make_sched(w, 1)?;
+        let mut counts = Vec::new();
+        for &n in &[64usize, 512, 4096, 32768] {
+            let data = vec![1i64; n];
+            let calls = AtomicUsize::new(0);
+            let (out, tot) = par_scan_canonical_with_total(
+                &sched,
+                &data,
+                ScanKind::Inclusive,
+                &|| 0i64,
+                &|&v| v,
+                &|a, b| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    a + b
+                },
+            );
+            assert_eq!(tot, n as i64);
+            assert_eq!(out[n - 1], n as i64);
+            let c = calls.load(Ordering::Relaxed);
+            let exact = 2 * n - 2 - (n.trailing_zeros() as usize);
+            assert_eq!(
+                c, exact,
+                "Blelloch exact combine count mismatch n={n} w={w}"
+            );
+            assert!(c < 2 * n, "combines {c} >= 2n ({}) for n={n}", 2 * n);
+
+            let try_calls = AtomicUsize::new(0);
+            let (tout, ttot) = try_par_scan_canonical::<i64, i64, (), _, _, _>(
+                &sched,
+                &data,
+                ScanKind::Exclusive,
+                &|| 0i64,
+                &|&v| Ok(v),
+                &|a, b| {
+                    try_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(a + b)
+                },
+            )
+            .expect("fallible Blelloch scan must succeed");
+            assert_eq!(ttot, n as i64);
+            assert_eq!(tout[n - 1], (n - 1) as i64);
+            assert_eq!(
+                try_calls.load(Ordering::Relaxed),
+                exact,
+                "fallible Blelloch exact combine count mismatch n={n} w={w}"
+            );
+            counts.push(c);
+        }
+        // Ratios at 8x: 64->512 is 1013/120 = 8.44x (was 12.0x Sklansky),
+        // 4096->32768 is 65519/8178 = 8.01x (was 10.0x Sklansky).
+        let r_small = (counts[1] as f64) / (counts[0] as f64);
+        let r_large = (counts[3] as f64) / (counts[2] as f64);
+        assert!(r_small < 8.5, "64->512 combine ratio {r_small:.3}x >= 8.5x");
+        assert!(
+            r_large < 8.05,
+            "4096->32768 combine ratio {r_large:.3}x >= 8.05x"
+        );
     }
     Ok(())
 }

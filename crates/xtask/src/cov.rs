@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -16,6 +17,18 @@ pub(crate) const MIN_COV_DEN: u64 = 20;
 
 const COV_RUSTFLAGS: &str = "-C instrument-coverage -C link-arg=-fuse-ld=lld";
 const IGNORE_REGEX: &str = "(/\\.cargo/registry|/rustc/|/build/)";
+
+static COV_RUN_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard removing a per-invocation coverage staging directory on both
+/// normal completion and early error/panic unwinding.
+struct CovRunDirGuard(PathBuf);
+
+impl Drop for CovRunDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// Discovered rustup `llvm-profdata` and `llvm-cov` binaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,9 +394,11 @@ pub(crate) fn run_cov_with(
     tools: &CovTools,
     exec: &dyn CovExecutor,
 ) -> Result<CovSummary> {
-    let cov_dir = root.join("build/cov");
-    let prof_dir = cov_dir.join("raw");
-    let target_dir = cov_dir.join("target");
+    let target_dir = root.join("build/cov/target");
+    let nonce = COV_RUN_NONCE.fetch_add(1, Ordering::Relaxed);
+    let run_dir = target_dir.join(format!("profraw-xtask-{}-{nonce}", std::process::id()));
+    let prof_dir = run_dir.join("raw");
+    let _run_guard = CovRunDirGuard(run_dir.clone());
     clear_profraw_dir(&prof_dir)?;
 
     let target_s = target_dir.to_string_lossy().into_owned();
@@ -422,7 +437,7 @@ pub(crate) fn run_cov_with(
     if raw_count == 0 {
         bail!("no `.profraw` files generated under {}", prof_dir.display());
     }
-    let merged = cov_dir.join("workspace.profdata");
+    let merged = run_dir.join("workspace.profdata");
     merge_args.push("-o".to_owned());
     merge_args.push(merged.to_string_lossy().into_owned());
     exec.run_status(root, &tools.profdata, &merge_args, &[])?;

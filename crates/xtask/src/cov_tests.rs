@@ -239,12 +239,18 @@ impl MockCovExecutor {
         }
         Ok(())
     }
+
+    fn profraw_dir_from_envs(envs: &[(&str, &str)]) -> Option<PathBuf> {
+        envs.iter()
+            .find(|&&(k, _)| k == "LLVM_PROFILE_FILE")
+            .and_then(|&(_, v)| Path::new(v).parent().map(Path::to_path_buf))
+    }
 }
 
 impl CovExecutor for MockCovExecutor {
     fn run_output(
         &self,
-        root: &Path,
+        _root: &Path,
         program: &Path,
         args: &[String],
         envs: &[(&str, &str)],
@@ -260,11 +266,10 @@ impl CovExecutor for MockCovExecutor {
         self.check_fail()?;
         if prog == "cargo" {
             // Simulate a build script / proc-macro writing a build-time profraw into prof_dir.
-            let build_prof = root.join("build/cov/raw/build_script.profraw");
-            if let Some(parent) = build_prof.parent()
-                && parent.is_dir()
+            if let Some(dir) = Self::profraw_dir_from_envs(envs)
+                && dir.is_dir()
             {
-                let _ = std::fs::write(&build_prof, b"build-profraw");
+                let _ = std::fs::write(dir.join("build_script.profraw"), b"build-profraw");
             }
             if !self.emit_binaries {
                 return Ok(Vec::new());
@@ -291,7 +296,7 @@ impl CovExecutor for MockCovExecutor {
 
     fn run_status(
         &self,
-        root: &Path,
+        _root: &Path,
         program: &Path,
         args: &[String],
         envs: &[(&str, &str)],
@@ -305,10 +310,12 @@ impl CovExecutor for MockCovExecutor {
             .borrow_mut()
             .push((prog.clone(), args.to_vec(), owned_envs));
         self.check_fail()?;
-        if prog == "cargo" && args.first().map(String::as_str) == Some("test") && self.emit_profraw
+        if prog == "cargo"
+            && args.first().map(String::as_str) == Some("test")
+            && self.emit_profraw
+            && let Some(dir) = Self::profraw_dir_from_envs(envs)
         {
-            let prof_path = root.join("build/cov/raw/mock.profraw");
-            std::fs::write(prof_path, b"profraw")?;
+            std::fs::write(dir.join("mock.profraw"), b"profraw")?;
         }
         Ok(())
     }
@@ -442,20 +449,46 @@ fn run_cov_with_enforces_all_features_cli_binaries_and_feature_gated_files() {
     let summary = run_cov_with(&base, &tools, &mock_ok).unwrap();
     assert_eq!(summary.checked_files, 3);
     assert_eq!(summary.binaries_used, 2);
-    // Raw profraw directory is cleaned up after merge.
+    // Per-invocation profraw/profdata staging dir is cleaned up completely on return,
+    // and the legacy shared `build/cov/raw` / `build/cov/workspace.profdata` are never created.
     assert!(!base.join("build/cov/raw").exists());
+    assert!(!base.join("build/cov/workspace.profdata").exists());
+    let target_entries = std::fs::read_dir(base.join("build/cov/target"))
+        .unwrap()
+        .count();
+    assert_eq!(
+        target_entries, 0,
+        "RAII guard must remove invocation profraw dir on success"
+    );
 
-    // Verify `--all-features`, `--bins`, `LLVM_PROFILE_FILE` on BOTH build calls, and both
-    // deduplicated binaries were passed, and build-time `.profraw` files were purged!
-    let expected_prof_env = base
-        .join("build/cov/raw/zed-%p-%m.profraw")
+    // Verify `--all-features`, `--bins`, unique per-invocation `LLVM_PROFILE_FILE` inside
+    // `build/cov/target/profraw-xtask-<pid>-<nonce>/raw/zed-%p-%m.profraw`, and build-time
+    // `.profraw` purge.
+    let prof_prefix = base
+        .join(format!(
+            "build/cov/target/profraw-xtask-{}-",
+            std::process::id()
+        ))
         .to_string_lossy()
         .into_owned();
+    let calls = mock_ok.calls.borrow();
+    let observed_prof_env = calls
+        .iter()
+        .find_map(|(_, _, e)| {
+            e.iter()
+                .find(|(k, _)| k == "LLVM_PROFILE_FILE")
+                .map(|(_, v)| v.clone())
+        })
+        .unwrap();
+    assert!(
+        observed_prof_env.starts_with(&prof_prefix)
+            && observed_prof_env.ends_with("/raw/zed-%p-%m.profraw"),
+        "unexpected per-invocation LLVM_PROFILE_FILE: {observed_prof_env}"
+    );
     let has_prof_env = |envs: &[(String, String)]| {
         envs.iter()
-            .any(|(k, v)| k == "LLVM_PROFILE_FILE" && v == &expected_prof_env)
+            .any(|(k, v)| k == "LLVM_PROFILE_FILE" && v == &observed_prof_env)
     };
-    let calls = mock_ok.calls.borrow();
     assert!(calls.iter().any(|(p, a, e)| p == "cargo"
         && a.first().map(String::as_str) == Some("test")
         && a.contains(&"--no-run".to_owned())
@@ -471,16 +504,72 @@ fn run_cov_with_enforces_all_features_cli_binaries_and_feature_gated_files() {
         && !a.contains(&"--no-run".to_owned())
         && a.contains(&"--all-features".to_owned())
         && has_prof_env(e)));
+    let run_dir_prefix = observed_prof_env
+        .strip_suffix("/raw/zed-%p-%m.profraw")
+        .unwrap();
+    let expected_merged = format!("{run_dir_prefix}/workspace.profdata");
     assert!(calls.iter().any(|(p, a, _)| p == "llvm-profdata"
+        && a.contains(&expected_merged)
         && a.iter().all(|arg| !arg.ends_with("build_script.profraw"))));
     assert!(calls.iter().any(|(p, a, _)| p == "llvm-cov"
         && a.first().map(String::as_str) == Some("export")
         && a.contains(&"--summary-only".to_owned())
         && a.contains(&"/mock/cli_bin".to_owned())
         && a.contains(&"/mock/test_bin".to_owned())));
+    drop(calls);
+
+    // Concurrent invocations on the same root MUST receive distinct staging dirs and
+    // never interfere with or delete each other's raw profiles or merged profdata.
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let base_ref = &base;
+        let tools_ref = &tools;
+        let json_ref = &ok_json;
+        let h1 = s.spawn(move || {
+            let m = MockCovExecutor {
+                calls: RefCell::new(Vec::new()),
+                export_bytes: json_ref.as_bytes().to_vec(),
+                emit_profraw: true,
+                emit_binaries: true,
+                fail_on_call: None,
+            };
+            let sum = run_cov_with(base_ref, tools_ref, &m).unwrap();
+            let env_val = m.calls.borrow()[0]
+                .2
+                .iter()
+                .find(|(k, _)| k == "LLVM_PROFILE_FILE")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            (sum, env_val)
+        });
+        let h2 = s.spawn(move || {
+            let m = MockCovExecutor {
+                calls: RefCell::new(Vec::new()),
+                export_bytes: json_ref.as_bytes().to_vec(),
+                emit_profraw: true,
+                emit_binaries: true,
+                fail_on_call: None,
+            };
+            let sum = run_cov_with(base_ref, tools_ref, &m).unwrap();
+            let env_val = m.calls.borrow()[0]
+                .2
+                .iter()
+                .find(|(k, _)| k == "LLVM_PROFILE_FILE")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            (sum, env_val)
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    assert_eq!(res_a.0.checked_files, 3);
+    assert_eq!(res_b.0.checked_files, 3);
+    assert_ne!(
+        res_a.1, res_b.1,
+        "concurrent xtask cov runs must use distinct per-invocation profile directories"
+    );
+    assert_ne!(res_a.1, observed_prof_env);
 
     // Exercise failure propagation at each pipeline stage (build test/bin, cargo test, merge,
-    // report, export), plus non-UTF-8 and malformed JSON export payloads.
+    // report, export), verifying RAII Drop guard cleans up the staging dir on EVERY error!
     for fail_step in 0..6 {
         let mock_fail = MockCovExecutor {
             calls: RefCell::new(Vec::new()),
@@ -490,6 +579,13 @@ fn run_cov_with_enforces_all_features_cli_binaries_and_feature_gated_files() {
             fail_on_call: Some(fail_step),
         };
         assert!(run_cov_with(&base, &tools, &mock_fail).is_err());
+        assert_eq!(
+            std::fs::read_dir(base.join("build/cov/target"))
+                .unwrap()
+                .count(),
+            0,
+            "RAII guard leaked profraw dir after failure at stage {fail_step}"
+        );
     }
     let mock_bad_utf8 = MockCovExecutor {
         calls: RefCell::new(Vec::new()),

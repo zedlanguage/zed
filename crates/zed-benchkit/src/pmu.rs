@@ -3,6 +3,8 @@
 //! metered regions).
 
 #[cfg(target_os = "linux")]
+use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use crate::measure::validate_pmu_count_and_time;
@@ -45,27 +47,37 @@ pub(crate) fn aggregate_thread_pmu_counts(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn discover_sibling_tids_in(stat_path: &Path, task_dir: &Path) -> Vec<i32> {
-    let Some(self_tid) = std::fs::read_to_string(stat_path)
-        .ok()
-        .and_then(|s| parse_proc_stat_tid(&s))
-    else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(task_dir) else {
-        return Vec::new();
-    };
-    let mut tids: Vec<i32> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|name| name.parse::<i32>().ok())
-        })
-        .filter(|&tid| tid != self_tid)
-        .collect();
+pub(crate) fn collect_sibling_tids<I>(self_tid: i32, entries: I) -> std::io::Result<Vec<i32>>
+where
+    I: IntoIterator<Item = std::io::Result<OsString>>,
+{
+    let mut tids = Vec::new();
+    for entry in entries {
+        let name = entry?;
+        if let Some(tid) = name.to_str().and_then(|s| s.parse::<i32>().ok())
+            && tid != self_tid
+        {
+            tids.push(tid);
+        }
+    }
     tids.sort_unstable();
-    tids
+    Ok(tids)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_sibling_tids_in(
+    stat_path: &Path,
+    task_dir: &Path,
+) -> std::io::Result<Vec<i32>> {
+    let stat = std::fs::read_to_string(stat_path)?;
+    let self_tid = parse_proc_stat_tid(&stat).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "failed to parse current tid from /proc stat",
+        )
+    })?;
+    let entries = std::fs::read_dir(task_dir)?;
+    collect_sibling_tids(self_tid, entries.map(|res| res.map(|e| e.file_name())))
 }
 
 #[cfg(target_os = "linux")]
@@ -119,14 +131,31 @@ pub(crate) struct PmuSession {
 impl PmuSession {
     /// Opens PMU counters for the calling thread and, when
     /// `include_process_threads` is `true`, every live sibling thread currently
-    /// running in this process (`/proc/self/task`).
+    /// running in this process (`/proc/self/task`), failing closed to disabled
+    /// counters if thread discovery encounters any I/O, parse, or entry error.
     #[cfg(target_os = "linux")]
     pub(crate) fn open(include_process_threads: bool) -> Self {
+        Self::open_with_paths(
+            include_process_threads,
+            Path::new("/proc/thread-self/stat"),
+            Path::new("/proc/self/task"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_with_paths(
+        include_process_threads: bool,
+        stat_path: &Path,
+        task_dir: &Path,
+    ) -> Self {
         let tids = if include_process_threads {
-            discover_sibling_tids_in(
-                Path::new("/proc/thread-self/stat"),
-                Path::new("/proc/self/task"),
-            )
+            let Ok(tids) = discover_sibling_tids_in(stat_path, task_dir) else {
+                return Self {
+                    self_counter: None,
+                    sibling_counters: Vec::new(),
+                };
+            };
+            tids
         } else {
             Vec::new()
         };

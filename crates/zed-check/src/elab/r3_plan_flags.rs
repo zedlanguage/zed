@@ -7,7 +7,7 @@ use zed_syntax::ast::{AstArena, BinOp, CallArg, Expr, ExprId};
 use zed_types::{TypeId, TypeNode};
 use zed_zir::{
     AssociativeCombiner, AtomicCombiner, ScanDirection, ScanExecutionStrategy, ScanIdentity,
-    ScanMonoidOp, ScanScalarCarrier,
+    ScanMonoidOp, ScanScalarCarrier, ScanSemiring,
 };
 
 use crate::elab::ArgSource;
@@ -200,6 +200,12 @@ pub(crate) struct ScanLowerInfo {
     pub(crate) synth_init: bool,
 }
 
+pub(crate) const PAR_SUMMARY_AFFINE_ADD_MUL: i64 = 1;
+pub(crate) const PAR_SUMMARY_AFFINE_MAX_ADD: i64 = 2;
+pub(crate) const PAR_SUMMARY_AFFINE_MIN_ADD: i64 = 3;
+pub(crate) const PAR_SUMMARY_AFFINE_OR_AND: i64 = 4;
+pub(crate) const PAR_SUMMARY_FSM_TABLE: i64 = 5;
+
 /// Computes `PrefixScan` flags and whether `step_expr` can use a direct `fast_op`.
 pub(crate) fn compute_scan_lower_info(
     ast: &AstArena,
@@ -226,16 +232,44 @@ pub(crate) fn compute_scan_lower_info(
         checked.plan.combiner,
         AssociativeCombiner::Single(AtomicCombiner::FiniteStateMap { .. })
     );
+    let par_summary = detect_par_summary_flags(checked);
     let flags = dir
         | (strat << 2)
         | (i64::from(has_init) << 4)
         | (fast_op << 5)
-        | (i64::from(allow_atom_acc) << 10);
+        | (i64::from(allow_atom_acc) << 10)
+        | par_summary;
     ScanLowerInfo {
         flags,
         fast_op,
         has_explicit_init,
         synth_init,
+    }
+}
+
+fn detect_par_summary_flags(checked: &CheckedScanPlan) -> i64 {
+    if checked.plan.strategy != ScanExecutionStrategy::BlellochParallel
+        || !checked.plan.proof.associative
+    {
+        return 0;
+    }
+    match checked.plan.combiner {
+        AssociativeCombiner::Single(AtomicCombiner::AffineLinear { semiring, carrier }) => {
+            let kind = match (semiring, carrier) {
+                (ScanSemiring::AddMul, ScanScalarCarrier::Int) => PAR_SUMMARY_AFFINE_ADD_MUL,
+                (ScanSemiring::MaxAdd, ScanScalarCarrier::Int) => PAR_SUMMARY_AFFINE_MAX_ADD,
+                (ScanSemiring::MinAdd, ScanScalarCarrier::Int) => PAR_SUMMARY_AFFINE_MIN_ADD,
+                (ScanSemiring::OrAnd, ScanScalarCarrier::Bool) => PAR_SUMMARY_AFFINE_OR_AND,
+                _ => 0,
+            };
+            kind << 11
+        }
+        AssociativeCombiner::Single(AtomicCombiner::FiniteStateMap { states })
+            if (1..=64).contains(&states) =>
+        {
+            (PAR_SUMMARY_FSM_TABLE << 11) | (i64::from(states) << 15)
+        }
+        _ => 0,
     }
 }
 

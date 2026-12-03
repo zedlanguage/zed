@@ -180,6 +180,15 @@ type LowerInnerOut = (
 
 /// Lowers every top-level function, closure trampoline, and uniform C-ABI
 /// entrypoint wrapper in `zir` into JIT module `clif`.
+///
+/// Validates and verifies [`SharePlan`] for every valid ZIR module and fails
+/// closed on every genuine [`zed_zir::ShareError`] as well as any malformed ZIR
+/// that carries parallel/shared roots or `PortCall` nodes. Only strictly
+/// single-threaded, port-free, parallel-root-free malformed ZIR (such as
+/// low-level Cranelift deduplication unit tests) falls back to
+/// `ShareMode::Local`; all production entrypoints (`JitModule::compile`,
+/// `emit_module_object`, `lower_module_aot`, `dump_module_clif`) enforce
+/// `strict_share: true` unconditionally.
 pub fn lower_module<M: Module>(
     zir: &ZirModule,
     rc: &ModuleRcPlan,

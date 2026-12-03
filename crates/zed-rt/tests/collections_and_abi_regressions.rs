@@ -291,19 +291,30 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             );
             (*ctx).heap.dec_rc(big_r)?;
 
-            // Saturated RC (u64::MAX) returns overflow on inc_rc_checked and stays immortal on dec_rc.
+            // Immortal sentinel (`u64::MAX`) succeeds as no-op on inc/dec, while true
+            // non-atomic (`RC_COUNT_MASK`) and atomic (`RC_ATOMIC_BIT | (RC_COUNT_MASK - 1)`)
+            // overflow limits fail closed with `TYPE_MISMATCH`.
             let sat = (*ctx).heap.alloc_tuple(&[Word::int(7)])?;
             if sat.is_heap_ptr() {
                 let hdr_ptr =
                     std::ptr::with_exposed_provenance_mut::<RcHeader>(sat.payload_bits() as usize);
                 (*hdr_ptr).refcount = u64::MAX;
+                assert_eq!(zed_rt_inc_rc_checked(ctx, sat), Word::unit());
+                zed_rt_dec_rc(ctx, sat);
+                assert_eq!((*ctx).heap.refcount(sat)?, u64::MAX);
+                assert_eq!((*ctx).heap.live_objects(), 1);
+
+                (*hdr_ptr).refcount = zed_rt::RC_COUNT_MASK;
                 assert_eq!(
                     zed_rt_inc_rc_checked(ctx, sat),
                     Word::atom(builtin_atom::TYPE_MISMATCH)
                 );
-                zed_rt_dec_rc(ctx, sat);
-                assert_eq!((*ctx).heap.refcount(sat)?, u64::MAX);
-                assert_eq!((*ctx).heap.live_objects(), 1);
+                (*hdr_ptr).refcount = zed_rt::RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1);
+                assert_eq!(
+                    zed_rt_inc_rc_checked(ctx, sat),
+                    Word::atom(builtin_atom::TYPE_MISMATCH)
+                );
+
                 (*hdr_ptr).refcount = 1;
                 zed_rt_dec_rc(ctx, sat);
             }
