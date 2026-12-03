@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod atom_bubble;
+pub mod call_bound;
 pub mod calls;
 mod calls_builtin;
 mod calls_match;
@@ -17,6 +18,7 @@ mod coll_seq;
 pub mod compat;
 pub mod cone;
 mod cone_walk;
+pub mod descent;
 pub mod diag;
 pub mod diag_constraints;
 pub mod elab;
@@ -79,11 +81,18 @@ use zed_syntax::{ParseOutput, parse_module};
 use zed_types::TypeId;
 
 pub use atom_bubble::AtomBubblePolicy;
+pub use call_bound::{CallBound, MemoryVerdict};
 pub use compat::{CheckError, CheckSession, CheckedExpr};
 pub use cone::{
     CheckStepOutput, DiscoveredPe, DynamicDemand, GuardDecision, KnownFacts, PePromotionKind,
     PendingPeBarrier, check_expr_frontier, check_guard_frontier, const_val_to_type,
     extract_singleton_const, find_pending_barriers,
+};
+pub use descent::{
+    CycleWitness, CycleWitnessReason, DefTerminationVerdict, DescentOrigin, E_INVALID_FUEL,
+    E_INVALID_MEASURE, E_PREALLOCATED_UNBOUNDED, E_TOTAL_UNPROVED_TERMINATION, EndingVerdict,
+    LexRankLevel, LexRankSlot, SizeChangeEdge, SizeChangeGraph, SizeRel, TerminationProofKind,
+    TerminationTable,
 };
 pub use elab::{
     ElabError, ElaboratedAsInto, ElaboratedUnit, KernelOracle, elaborate_checked,

@@ -40,6 +40,7 @@ pub fn check_unit(
     source: Option<&str>,
 ) -> TypedUnit {
     let mut env = TypeEnv::new(resolved, interner);
+    let fuel_exhaust_sym = interner.intern("fuelExhausted");
     let inputs = CheckInputs {
         ast,
         resolved,
@@ -60,6 +61,7 @@ pub fn check_unit(
     crate::rec::check_ordered_decl_sccs(&mut env, &inputs, top_decls);
     crate::rec::collect_negative_rec_call_sites(&mut env, &inputs, top_decls);
     crate::fix_check::classify_unit_loops(&mut env, &inputs, top_decls);
+    crate::descent::analyze_unit_termination(&mut env, &inputs, top_decls, fuel_exhaust_sym);
     check_unit_overload_coherence(&mut env, &inputs);
 
     env.into_typed_unit()

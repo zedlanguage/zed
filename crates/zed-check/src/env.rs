@@ -16,9 +16,9 @@ use crate::remap::{RemapPlan, RemapTable};
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 use crate::{
-    coll_ops::CollectionOp, gen_check::GenTable, join::JoinTable, match_sound::PatGuardPlan,
-    order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable, record::StructInfo,
-    repairs::DivZeroOrigin, scan::ScanTable,
+    coll_ops::CollectionOp, descent::TerminationTable, gen_check::GenTable, join::JoinTable,
+    match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable,
+    record::StructInfo, repairs::DivZeroOrigin, scan::ScanTable,
 };
 
 /// Single parameter signature metadata stored on a callable definition.
@@ -82,6 +82,7 @@ pub struct TypedUnit {
     pub(crate) gen_plans: GenTable,
     pub(crate) rec_summary: RecUnitSummary,
     pub(crate) rec_fold: RecFoldTable,
+    pub(crate) termination: TerminationTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
@@ -183,6 +184,7 @@ pub struct TypeEnv {
     pub(crate) gen_plans: GenTable,
     pub(crate) rec: RecUnitSummary,
     pub(crate) rec_fold: RecFoldTable,
+    pub(crate) termination: TerminationTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
@@ -267,6 +269,7 @@ impl TypeEnv {
             gen_plans,
             rec: RecUnitSummary::default(),
             rec_fold: RecFoldTable::default(),
+            termination: TerminationTable::default(),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -488,6 +491,7 @@ impl TypeEnv {
             gen_plans: self.gen_plans,
             rec_summary: self.rec,
             rec_fold: self.rec_fold,
+            termination: self.termination,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags,
         }
