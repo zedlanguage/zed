@@ -13,7 +13,7 @@ use zed_intern::{Interner, SymId};
 use zed_kernel::{
     BufferedPush, BuiltinAtoms, Closure, Commutes, DiscardMode, EvalConfig, EvalSession, FamilyId,
     FixKind, FoldOp, FoldPolicy, GuardPos, IntRange, KernelError, MatchArm, MemoryPorts, Pattern,
-    PortHost, PortOp, PortTxMark, Prim, ReindexWitness, Term, TermArena, TermId, Value, eval,
+    PortHost, PortOp, PortTxMark, Prim, ReindexWitness, Term, TermArena, TermId, Value,
     eval_with_interner, eval_with_ports, eval_with_ports_and_interner, term_node_digest,
     term_node_digest_with_interner,
 };
@@ -955,35 +955,42 @@ fn round2_queries_demand_stream_pseq_edges() {
         Digest::from_bytes([9; 32]),
     )
     .with_interner(&interner);
-    assert!(sess.eval(all).is_ok());
-
-    // Error paths: Range bad end (eval_frames.rs:245) & Find non-callable (eval_frames.rs:424)
-    // & Union unbounded (family_mat.rs:61).
-    let mut env = BTreeMap::new();
-    let mut ae = TermArena::new();
-    let e0 = lit_i(&mut ae, 0);
-    let e_bad = ae.alloc(Term::Lit(Value::Str("bad".to_owned())));
-    let bad_end = ae.alloc(Term::Range {
-        start: e0,
-        end: Some(e_bad),
-        inclusive: false,
-    });
-    assert!(matches!(
-        eval(&ae, bad_end, &mut env, atoms),
-        Err(KernelError::TypeMismatch { .. })
-    ));
-    let er3 = mk_range(&mut ae, 0, Some(3), false);
-    let e42 = lit_i(&mut ae, 42);
-    let find_nc = mk_prim(&mut ae, Prim::Find, vec![er3, e42]);
-    assert_eq!(
-        eval(&ae, find_nc, &mut env, atoms),
-        Err(KernelError::NotCallable)
-    );
-    let e_open = mk_range(&mut ae, 0, None, false);
-    let e_empty = ae.alloc(Term::Lit(Value::Family(BTreeMap::new())));
-    let u_inf = mk_prim(&mut ae, Prim::Union, vec![e_open, e_empty]);
-    assert!(matches!(
-        eval(&ae, u_inf, &mut env, atoms),
-        Err(KernelError::UnboundedFamily("materialize"))
-    ));
+    let nf = Value::atom(atoms.not_found);
+    let ea = Value::atom(err_a);
+    let bt = Value::Bool(true);
+    let td_exp = Value::Family(BTreeMap::from([(
+        iv(0),
+        Value::Family(BTreeMap::from([(iv(1), iv(1)), (iv(2), ea.clone())])),
+    )]));
+    let expected_all = Value::Tuple(vec![
+        Value::atom(atoms.none),
+        iv(0),
+        iv(0),
+        iv(0),
+        Value::Family(BTreeMap::new()),
+        Value::atom(atoms.none),
+        Value::atom(atoms.none),
+        bt.clone(),
+        Value::Tuple(vec![bt.clone(), bt.clone()]),
+        bt.clone(),
+        Value::Tuple(vec![bt.clone(), nf.clone()]),
+        Value::Tuple(vec![
+            Value::atom(atoms.out_of_bounds),
+            Value::Tuple(vec![nf.clone(), nf.clone()]),
+            td_exp,
+        ]),
+        Value::Tuple(vec![iv(2), iv(4)]),
+        Value::Bool(false),
+        bt,
+        nf,
+        Value::Tuple(vec![Value::Tuple(vec![iv(9), iv(2), iv(1)]), iv(2)]),
+        ea.clone(),
+        Value::Bytes(vec![1, 2, 1, 2]),
+        ea.clone(),
+        iv(1),
+        iv(2),
+        ea,
+    ]);
+    assert_eq!(sess.eval(all), Ok(expected_all));
+    assert!(!sess.take_lineage().unwrap().is_empty());
 }

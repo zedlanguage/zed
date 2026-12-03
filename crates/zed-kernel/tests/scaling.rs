@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 
 use zed_benchkit::{
-    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_intern::Interner;
 use zed_num::{CanonF64, Int};
 
 use zed_kernel::{
-    BuiltinAtoms, DiscardMode, EvalConfig, FixKind, FixSchedule, FoldOp, FoldPolicy, MemoryPorts,
-    Prim, ReindexWitness, Term, TermArena, TermId, Value, eval, eval_with_ports, fold_values_prim,
+    BuiltinAtoms, DiscardMode, EvalConfig, EvalSession, FixKind, FixSchedule, FoldOp, FoldPolicy,
+    MemoryPorts, Prim, ReindexWitness, Term, TermArena, TermId, Value, fold_values_prim,
 };
 
 #[global_allocator]
@@ -166,6 +167,11 @@ fn assert_scaling(rep: &ScalingReport) {
         rep.bytes_ratio.unwrap_or(0.0),
         PREFERRED_RATIO
     );
+    assert_eq!(
+        rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 }),
+        Ok(())
+    );
+    assert_eq!(rep.assert_bytes(BytesExpectation::MustAllocate), Ok(()));
     assert!(
         !rep.above_preferred,
         "{} exceeded preferred {:.1}x: work={:.2}x bytes={:?}",
@@ -191,9 +197,17 @@ fn assert_scaling(rep: &ScalingReport) {
 fn scaling_1x_vs_8x_suite() {
     // 1. Deep expression evaluation (2k vs 16k nested Lets).
     let deep = check_scaling("kernel_deep_eval", 2_000, 3, build_deep_let_fixture, |fx| {
-        let mut env = BTreeMap::new();
-        let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
-        black_box(v);
+        let mut ports = MemoryPorts::new();
+        let mut sess = EvalSession::new(
+            &fx.arena,
+            BTreeMap::new(),
+            &mut ports,
+            fx.atoms,
+            EvalConfig::default(),
+        );
+        let v = sess.eval(fx.root).unwrap();
+        let parts = sess.into_parts();
+        black_box((v, parts, ports))
     })
     .unwrap();
     assert_scaling(&deep);
@@ -205,9 +219,17 @@ fn scaling_1x_vs_8x_suite() {
         3,
         build_family_pipeline_fixture,
         |fx| {
-            let mut env = BTreeMap::new();
-            let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
-            black_box(v);
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                BTreeMap::new(),
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
+            let parts = sess.into_parts();
+            black_box((v, parts, ports))
         },
     )
     .unwrap();
@@ -228,7 +250,7 @@ fn scaling_1x_vs_8x_suite() {
         |vals| {
             let res =
                 fold_values_prim(Prim::Add, vals, None, FoldPolicy::CanonicalTree, atoms).unwrap();
-            black_box(res);
+            black_box(res)
         },
     )
     .unwrap();
@@ -241,40 +263,61 @@ fn scaling_1x_vs_8x_suite() {
         ("kernel_fix_chaotic", FixSchedule::Chaotic { seed: 42 }),
     ] {
         let rep = check_scaling(label, 500, 3, build_fix_chain_fixture, |fx| {
-            let mut env = BTreeMap::new();
             let mut ports = MemoryPorts::new();
-            let v = eval_with_ports(
+            let mut sess = EvalSession::new(
                 &fx.arena,
-                fx.root,
-                &mut env,
+                BTreeMap::new(),
                 &mut ports,
                 fx.atoms,
                 EvalConfig {
                     fuel: None,
                     fix_schedule: sched,
                 },
-            )
-            .unwrap();
-            black_box(v);
+            );
+            let v = sess.eval(fx.root).unwrap();
+            let parts = sess.into_parts();
+            black_box((v, parts, ports))
         })
         .unwrap();
         assert_scaling(&rep);
     }
 
     // 5. R3-01 collections: MapKeys/Values, SetUnion/Inter/Diff, Array/Bytes/Range ops
-    //    (fresh owned env per sample so setup cloning never contaminates measurements).
+    //    (returns owned `(fx, parts, ports, v)` so drops run outside the measured window).
     let coll = check_scaling_fresh(
         "kernel_collections_map_set_bytes_range",
         1_000,
         3,
         build_collections_fixture,
-        |(fx, mut env)| {
-            let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
-            black_box(v);
+        |(fx, env)| {
+            let mut ports = MemoryPorts::new();
+            let mut sess =
+                EvalSession::new(&fx.arena, env, &mut ports, fx.atoms, EvalConfig::default());
+            let v = sess.eval(fx.root).unwrap();
+            let parts = sess.into_parts();
+            black_box((fx, parts, ports, v))
         },
     )
     .unwrap();
     assert_scaling(&coll);
+
+    // Negative control: deliberate O(n^2) work must fail WorkLimitExceeded.
+    let neg = check_scaling(
+        "kernel_scaling_quadratic_neg_ctrl",
+        128,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc: u64 = 0;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(neg, Err(BenchError::WorkLimitExceeded { .. })));
 }
 
 fn build_collections_fixture(n: usize) -> (EvalFixture, BTreeMap<zed_intern::SymId, Value>) {

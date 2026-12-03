@@ -112,7 +112,17 @@ pub fn insert_keypath(
             }
         }
     }
-    if cur.contains_key(last) {
+    if let Some(existing_slot) = cur.get_mut(last) {
+        if let (Value::Family(existing), Value::Family(incoming)) = (existing_slot, &leaf)
+            && !(existing.is_empty() && incoming.is_empty())
+        {
+            if !incoming.is_empty() {
+                let lhs = std::mem::take(existing);
+                let rhs = leaf.into_family().unwrap_or_default();
+                *existing = disjoint_union_maps(lhs, rhs)?;
+            }
+            return Ok(());
+        }
         return Err(KernelError::KeyCollision {
             key: if path.len() == 1 {
                 last.clone()

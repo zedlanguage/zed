@@ -51,21 +51,12 @@ impl EvalSession<'_, '_> {
                 });
                 Ok(StepTarget::Eval(*cond))
             }
-            Term::Else {
-                expr,
-                atoms,
-                bind,
-                fallback,
-            } => {
-                frames.push(Frame::ElseExpr {
-                    atoms: atoms.clone(),
-                    bind: *bind,
-                    fallback: *fallback,
-                });
+            Term::Else { expr, .. } => {
+                frames.push(Frame::ElseExpr { tid });
                 Ok(StepTarget::Eval(*expr))
             }
-            Term::Match { scrutinee, arms } => {
-                frames.push(Frame::MatchScrutinee { arms: arms.clone() });
+            Term::Match { scrutinee, .. } => {
+                frames.push(Frame::MatchScrutinee { tid });
                 Ok(StepTarget::Eval(*scrutinee))
             }
             _ => self.step_eval_generator(tid, term, frames),
@@ -91,13 +82,8 @@ impl EvalSession<'_, '_> {
             | Prim::Take
             | Prim::Drop
             | Prim::Slice
-            | Prim::Find
-            | Prim::Any
-            | Prim::All
             | Prim::OrderedValues
-            | Prim::Group
-            | Prim::Sum
-            | Prim::Refine => self.eval_family_prim(prim, args),
+            | Prim::Sum => self.eval_family_prim(prim, args),
             p if p.is_coll_prim() => self.eval_coll_prim(p, args),
             p if p.is_r3_prim() => self.eval_r3_prim(p, args),
             Prim::TupleGet => self.eval_tuple_get_prim(args),

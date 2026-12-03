@@ -7,9 +7,11 @@ use zed_intern::SymId;
 
 use crate::error::KernelError;
 use crate::eval::{EvalOutcome, EvalSession, FoldOpEval, FrameResult, StepTarget};
+use crate::eval_fold_trampoline::{FoldFlatState, FoldNestedState};
+use crate::eval_trampoline::{CursorPredState, GroupStepState, LatticeFixState};
 use crate::term::{
     DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, Pattern, Prim, ReindexWitness,
-    TermId,
+    Term, TermArena, TermId,
 };
 use crate::value::{FamilyId, IntRange, Value, surface_eq};
 
@@ -65,6 +67,7 @@ pub(crate) enum Frame {
         prev: Option<Value>,
     },
     RestoreEnv(BTreeMap<SymId, Value>),
+    PopPureCtx,
     LetValue {
         name: SymId,
         body: TermId,
@@ -74,12 +77,10 @@ pub(crate) enum Frame {
         else_br: TermId,
     },
     ElseExpr {
-        atoms: Vec<SymId>,
-        bind: Option<SymId>,
-        fallback: TermId,
+        tid: TermId,
     },
     MatchScrutinee {
-        arms: Vec<MatchArm>,
+        tid: TermId,
     },
     FieldAccess {
         field: SymId,
@@ -97,14 +98,21 @@ pub(crate) enum Frame {
         inclusive: bool,
     },
     SeqEval {
-        kind: SeqKind,
+        tid: TermId,
+        callee: Option<Value>,
         done: Vec<Value>,
-        rest: Vec<TermId>,
         next_idx: usize,
     },
     AppCallee {
-        args: Vec<TermId>,
+        tid: TermId,
     },
+    RefineWait(Value),
+    CursorPred(Box<CursorPredState>),
+    GroupStep(Box<GroupStepState>),
+    FoldFlat(Box<FoldFlatState>),
+    FoldNested(Box<FoldNestedState>),
+    LatticeStep(Box<LatticeFixState>),
+    LatticeJoin(Box<LatticeFixState>),
     FamDomain {
         key_var: SymId,
         body: TermId,
@@ -162,6 +170,9 @@ pub(crate) enum Frame {
         guard: TermId,
         guard_pos: GuardPos,
     },
+    PortRead {
+        port: SymId,
+    },
     PortLookupKey {
         port: SymId,
     },
@@ -175,45 +186,64 @@ pub(crate) enum Frame {
     },
 }
 
-pub(crate) enum SeqKind {
-    Tuple,
-    KeyPath,
-    Atom(SymId),
-    Record(Vec<SymId>),
-    RecordWith(Vec<SymId>),
-    Prim(Prim),
-    App(Value),
+pub(crate) fn seq_term_len_and_item(
+    arena: &TermArena,
+    tid: TermId,
+    idx: usize,
+) -> (usize, Option<TermId>) {
+    match arena.get(tid) {
+        Some(
+            Term::Tuple(xs)
+            | Term::KeyPath(xs)
+            | Term::Atom { payload: xs, .. }
+            | Term::Prim { args: xs, .. }
+            | Term::App { args: xs, .. },
+        ) => (xs.len(), xs.get(idx).copied()),
+        Some(Term::Record(fields)) => (fields.len(), fields.get(idx).map(|(_, v)| *v)),
+        Some(Term::RecordWith { target, updates }) => {
+            let item = if idx == 0 {
+                Some(*target)
+            } else {
+                updates.get(idx - 1).map(|(_, v)| *v)
+            };
+            (updates.len() + 1, item)
+        }
+        _ => (0, None),
+    }
 }
 
-pub(crate) fn start_seq(
-    kind: SeqKind,
-    items: &[TermId],
+pub(crate) fn start_seq_term(
+    arena: &TermArena,
+    tid: TermId,
+    callee: Option<Value>,
     frames: &mut Vec<Frame>,
 ) -> Result<StepTarget, KernelError> {
-    if items.is_empty() {
-        return match kind {
-            SeqKind::Tuple => Ok(StepTarget::Apply(Value::Tuple(Vec::new()))),
-            SeqKind::KeyPath => Ok(StepTarget::Apply(Value::KeyPath(Vec::new()))),
-            SeqKind::Atom(name) => Ok(StepTarget::Apply(Value::atom(name))),
-            SeqKind::Record(_) | SeqKind::RecordWith(_) => {
-                Ok(StepTarget::Apply(Value::Record(BTreeMap::new())))
-            }
-            SeqKind::Prim(Prim::MapMake | Prim::SetMake) => {
-                Ok(StepTarget::Apply(Value::Family(BTreeMap::new())))
-            }
-            SeqKind::Prim(Prim::BytesMake) => Ok(StepTarget::Apply(Value::Bytes(Vec::new()))),
-            SeqKind::Prim(prim) => Err(KernelError::TypeMismatch { prim }),
-            SeqKind::App(_) => Err(KernelError::NotCallable),
-        };
+    let (len, first_opt) = seq_term_len_and_item(arena, tid, 0);
+    if let Some(first) = first_opt {
+        frames.push(Frame::SeqEval {
+            tid,
+            callee,
+            done: Vec::with_capacity(len),
+            next_idx: 1,
+        });
+        return Ok(StepTarget::Eval(first));
     }
-    let first = items[0];
-    frames.push(Frame::SeqEval {
-        kind,
-        done: Vec::with_capacity(items.len()),
-        rest: items.to_vec(),
-        next_idx: 1,
-    });
-    Ok(StepTarget::Eval(first))
+    match arena.get(tid) {
+        Some(Term::Tuple(_)) => Ok(StepTarget::Apply(Value::Tuple(Vec::new()))),
+        Some(Term::KeyPath(_)) => Ok(StepTarget::Apply(Value::KeyPath(Vec::new()))),
+        Some(Term::Atom { name, .. }) => Ok(StepTarget::Apply(Value::atom(*name))),
+        Some(Term::Record(_)) => Ok(StepTarget::Apply(Value::Record(BTreeMap::new()))),
+        Some(Term::Prim {
+            prim: Prim::MapMake | Prim::SetMake,
+            ..
+        }) => Ok(StepTarget::Apply(Value::Family(BTreeMap::new()))),
+        Some(Term::Prim {
+            prim: Prim::BytesMake,
+            ..
+        }) => Ok(StepTarget::Apply(Value::Bytes(Vec::new()))),
+        Some(Term::Prim { prim, .. }) => Err(KernelError::TypeMismatch { prim: *prim }),
+        _ => Err(KernelError::NotCallable),
+    }
 }
 
 pub(crate) fn tail_reaches_restore_env(frames: &[Frame]) -> bool {
@@ -275,7 +305,7 @@ pub(crate) fn apply_range_end(
 pub(crate) fn apply_match_arms(
     env: &mut BTreeMap<SymId, Value>,
     families: &crate::family::FamilyArena,
-    arms: Vec<MatchArm>,
+    arms: &[MatchArm],
     val: &Value,
     frames: &mut Vec<Frame>,
 ) -> Result<FrameResult, KernelError> {
@@ -437,27 +467,29 @@ impl EvalSession<'_, '_> {
     }
 }
 
+fn first_update_sym(updates: &[(SymId, TermId)]) -> SymId {
+    updates.first().map_or(SymId(0), |&(n, _)| n)
+}
+
 pub(crate) fn apply_record_with(
-    names: Vec<SymId>,
+    updates: &[(SymId, TermId)],
     vals: Vec<Value>,
 ) -> Result<FrameResult, KernelError> {
     let mut iter = vals.into_iter();
-    let Some(base) = iter.next() else {
-        return Err(KernelError::MissingField(
-            names.first().copied().unwrap_or(SymId(0)),
-        ));
+    let Some(mut base) = iter.next() else {
+        return Err(KernelError::MissingField(first_update_sym(updates)));
     };
-    let mut base = base;
     match base {
         Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
         Value::Record(ref mut map) => {
-            for (name, val) in names.into_iter().zip(iter) {
-                map.insert(name, val);
+            for (&(name, _), val) in updates.iter().zip(iter) {
+                let Some(slot) = map.get_mut(&name) else {
+                    return Err(KernelError::MissingField(name));
+                };
+                *slot = val;
             }
             Ok(FrameResult::Next(StepTarget::Apply(base)))
         }
-        _ => Err(KernelError::MissingField(
-            names.first().copied().unwrap_or(SymId(0)),
-        )),
+        _ => Err(KernelError::MissingField(first_update_sym(updates))),
     }
 }

@@ -7,9 +7,11 @@ use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 
+use crate::error::KernelError;
 use crate::keypath::KeyStep;
 use crate::term::TermId;
 use crate::value::Value;
+use crate::value_ord::value_has_lazy;
 
 pub use crate::term_hash::{term_node_digest, term_node_digest_with_interner};
 
@@ -100,7 +102,17 @@ pub(crate) fn hash_value_iter_opt(h: &mut Hasher, root: &Value, interner: Option
     h.write_digest(value_digest_iter(root, interner));
 }
 
-fn value_digest_iter(root: &Value, interner: Option<&Interner>) -> Digest {
+/// Computes the canonical, interner-independent BLAKE3 digest of `root`,
+/// rejecting any unmaterialized [`Value::Lazy`] handle so digests never depend
+/// on arena allocation order.
+pub fn try_value_digest(root: &Value, interner: Option<&Interner>) -> Result<Digest, KernelError> {
+    if value_has_lazy(root) {
+        return Err(KernelError::UnboundedFamily("digest"));
+    }
+    Ok(value_digest_iter(root, interner))
+}
+
+pub(crate) fn value_digest_iter(root: &Value, interner: Option<&Interner>) -> Digest {
     let mut work: Vec<HashWork<'_>> = vec![HashWork::Enter(root)];
     let mut results: Vec<Digest> = Vec::new();
     while let Some(task) = work.pop() {
@@ -302,7 +314,7 @@ fn hash_leaf_value(val: &Value) -> Digest {
                 hash_int_canon(h, &last);
             }
         }),
-        Value::Lazy(fid) => h.write_variant(14, |h| h.write_u32(fid.0)),
+        Value::Lazy(_) => h.write_tag(14),
         Value::UnboundKey => h.write_tag(15),
         _ => {}
     }

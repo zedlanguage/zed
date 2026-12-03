@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling,
+};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
@@ -121,6 +124,11 @@ fn assert_scaling(rep: &ScalingReport) {
         rep.bytes_large,
         PREFERRED_RATIO
     );
+    assert_eq!(
+        rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 }),
+        Ok(())
+    );
+    assert_eq!(rep.assert_bytes(BytesExpectation::MustAllocate), Ok(()));
     assert!(
         !rep.above_preferred,
         "{} exceeded preferred {:.1}x: work={:.2}x bytes={:?}",
@@ -148,20 +156,19 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
                 fx.root_addr,
             );
             assert!(sess.is_provenance_enabled());
-            let val = sess.eval(fx.root).expect("provenance eval must succeed");
+            let val = sess.eval(fx.root).unwrap();
             assert_eq!(val, fx.expected);
             let recorded = sess.provenance_events_recorded();
             assert!(
                 recorded > fx.n * 3,
                 "expected Fam + Reindex + Discard + Fold provenance entries, got {recorded}"
             );
-            let lineage = sess.take_lineage().expect("lineage must be present");
-            let fold_entry = lineage
-                .get(&KeyPath::root())
-                .expect("fold result entry at root");
+            let lineage = sess.take_lineage().unwrap();
+            let fold_entry = lineage.get(&KeyPath::root()).unwrap();
             assert_eq!(fold_entry.origin.kind(), OriginKind::FoldResult);
             assert_eq!(fold_entry.sources.len(), fx.n);
-            black_box((val, lineage.len()));
+            let parts = sess.into_parts();
+            black_box((val, lineage, parts, ports))
         },
     )?;
     assert_scaling(&rep_eval);
@@ -210,11 +217,14 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
                 });
             }
             assert!(prev_kp.is_some() && root_kp.is_some());
-            if let (Some(tail), Some(root)) = (prev_kp, root_kp) {
-                let chain = lm.trace_back(&tail);
-                assert_eq!(chain, vec![root]);
-                black_box((shard_acc, lm.len(), chain.len()));
-            }
+            let chain = if let (Some(tail), Some(root)) = (prev_kp, root_kp) {
+                let c = lm.trace_back(&tail);
+                assert_eq!(c, vec![root]);
+                c
+            } else {
+                Vec::new()
+            };
+            black_box((shard_acc, lm, chain))
         },
     )?;
     assert_scaling(&rep_map);
@@ -235,14 +245,33 @@ fn keypaths_scaling_1x_vs_8x_suite() -> TestRes {
                 EvalConfig::default(),
             );
             assert!(!sess.is_provenance_enabled());
-            let val = sess.eval(fx.root).expect("plain eval must succeed");
+            let val = sess.eval(fx.root).unwrap();
             assert_eq!(val, fx.expected);
             assert_eq!(sess.provenance_events_recorded(), 0);
             assert!(sess.take_lineage().is_none());
-            black_box(val);
+            let parts = sess.into_parts();
+            black_box((val, parts, ports))
         },
     )?;
     assert_scaling(&rep_plain);
+
+    // Quadratic negative control proving the scaling harness catches O(n^2) regressions.
+    let neg = check_scaling(
+        "kernel_keypaths_quadratic_neg_ctrl",
+        128,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc: u64 = 0;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(neg, Err(BenchError::WorkLimitExceeded { .. })));
 
     assert!(
         rep_plain.work_large < rep_eval.work_large && rep_plain.bytes_large < rep_eval.bytes_large,

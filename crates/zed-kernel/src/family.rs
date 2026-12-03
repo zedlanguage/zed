@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
+use crate::family_stream::StreamCursor;
 use crate::fix::FixSchedule;
 use crate::pmap::PMapArena;
 use crate::pseq::PSeqArena;
@@ -186,14 +187,28 @@ pub enum LazyFamilyNode {
     },
 }
 
+/// Progressive cached rank-window state for sparse `Take`/`Slice` lookups.
+#[derive(Clone, Debug)]
+pub(crate) struct SliceScanCache {
+    pub(crate) dom_id: FamilyId,
+    pub(crate) cursor: Option<StreamCursor>,
+    pub(crate) skipped: usize,
+    pub(crate) first_kept: Option<Value>,
+    pub(crate) last_seen: Option<Value>,
+    pub(crate) kept_count: usize,
+    pub(crate) complete: bool,
+}
+
 /// Flat owning arena of lazy family nodes indexed by [`FamilyId`].
 #[derive(Clone, Debug, Default)]
 pub struct FamilyArena {
     nodes: Vec<LazyFamilyNode>,
+    unbounded_flags: Vec<bool>,
     pub(crate) pmaps: PMapArena,
     pub(crate) pvecs: PSeqArena<Value, 32>,
     pub(crate) pbytes: PSeqArena<u8, 256>,
     pub(crate) drop_first_kept: BTreeMap<FamilyId, Option<Value>>,
+    pub(crate) slice_scan_cache: BTreeMap<FamilyId, SliceScanCache>,
     pub(crate) origin_keypaths: BTreeMap<FamilyId, Vec<Value>>,
 }
 
@@ -203,10 +218,12 @@ impl FamilyArena {
     pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            unbounded_flags: Vec::new(),
             pmaps: PMapArena::new(),
             pvecs: PSeqArena::new(),
             pbytes: PSeqArena::new(),
             drop_first_kept: BTreeMap::new(),
+            slice_scan_cache: BTreeMap::new(),
             origin_keypaths: BTreeMap::new(),
         }
     }
@@ -280,9 +297,32 @@ impl FamilyArena {
 
     /// Allocates a new lazy family node and returns its [`FamilyId`].
     pub fn alloc(&mut self, node: LazyFamilyNode) -> FamilyId {
+        let unbounded = self.node_is_unbounded(&node);
         let id = FamilyId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
         self.nodes.push(node);
+        self.unbounded_flags.push(unbounded);
         id
+    }
+
+    fn node_is_unbounded(&self, node: &LazyFamilyNode) -> bool {
+        match node {
+            LazyFamilyNode::Concrete { .. }
+            | LazyFamilyNode::PMap { .. }
+            | LazyFamilyNode::PVec { .. }
+            | LazyFamilyNode::PBytes { .. }
+            | LazyFamilyNode::Take { .. }
+            | LazyFamilyNode::Slice { .. }
+            | LazyFamilyNode::Gen { .. } => false,
+            LazyFamilyNode::Range(r) => r.is_unbounded(),
+            LazyFamilyNode::Fam { domain, .. } => self.is_unbounded(*domain),
+            LazyFamilyNode::Map { source, .. }
+            | LazyFamilyNode::Reindex { source, .. }
+            | LazyFamilyNode::Discard { source, .. }
+            | LazyFamilyNode::Drop { source, .. } => self.is_unbounded(*source),
+            LazyFamilyNode::DefinednessFix { domain, .. } => {
+                domain.is_none_or(|d| self.is_unbounded(d))
+            }
+        }
     }
 
     /// Borrows the family node at `id`.
@@ -319,36 +359,13 @@ impl FamilyArena {
     }
 
     /// Returns `true` if `id` is known to be unbounded (e.g. an open range or
-    /// lazy transformation over one without a finite `Take`/`Slice`).
+    /// lazy transformation over one without a finite `Take`/`Slice`), in `O(1)`.
     #[must_use]
-    pub fn is_unbounded(&self, mut id: FamilyId) -> bool {
-        let mut steps = 0usize;
-        while steps <= self.nodes.len() {
-            steps += 1;
-            let Some(node) = self.get(id) else {
-                return false;
-            };
-            match node {
-                LazyFamilyNode::Concrete { .. }
-                | LazyFamilyNode::PMap { .. }
-                | LazyFamilyNode::PVec { .. }
-                | LazyFamilyNode::PBytes { .. }
-                | LazyFamilyNode::Take { .. }
-                | LazyFamilyNode::Slice { .. }
-                | LazyFamilyNode::Gen { .. } => return false,
-                LazyFamilyNode::Range(r) => return r.is_unbounded(),
-                LazyFamilyNode::Fam { domain, .. } => id = *domain,
-                LazyFamilyNode::Map { source, .. }
-                | LazyFamilyNode::Reindex { source, .. }
-                | LazyFamilyNode::Discard { source, .. }
-                | LazyFamilyNode::Drop { source, .. } => id = *source,
-                LazyFamilyNode::DefinednessFix { domain, .. } => match domain {
-                    Some(d) => id = *d,
-                    None => return true,
-                },
-            }
-        }
-        false
+    pub fn is_unbounded(&self, id: FamilyId) -> bool {
+        self.unbounded_flags
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Returns `true` if misses on `id` should report `#outOfBounds` rather

@@ -1,15 +1,8 @@
-//! Immutable keypath provenance descriptors, content-addressed [`FactAddr`],
-//! and opaque diagnostic [`Origin`] metadata for the reference kernel.
+//! Immutable keypath provenance descriptors, [`FactAddr`], and opaque [`Origin`].
 //!
-//! Enforces the normative rules of Zed's provenance model:
-//! - Every coordinate in a [`KeyPath`] is an explicit semantic [`KeyStep`]
-//!   (no hidden pointer addresses, hash bucket indices, or insertion counters).
-//! - [`FactAddr`] pairs an α-invariant static node [`Digest`] with a dynamic
-//!   [`KeyPath`], unifying failure forensics, memoization keys, and deterministic
-//!   keypath-prefix sharding / seeded PRNG derivation.
-//! - [`Origin`] (`::origin`) is strictly opaque diagnostic metadata (no
-//!   `PartialEq`/`Eq`/`Ord`/`Hash`), preventing programs from branching on
-//!   provenance while exposing diagnostic inspection via [`Origin::show`].
+//! Coordinates in a [`KeyPath`] are explicit semantic [`KeyStep`]s (never raw
+//! pointers or hash slots); [`FactAddr`] pairs a static node [`Digest`] with a
+//! dynamic [`KeyPath`]; [`Origin`] is opaque diagnostic metadata (no `Eq`/`Ord`).
 
 use std::fmt::Write as _;
 
@@ -17,8 +10,10 @@ use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 
+use crate::error::KernelError;
 use crate::keypath_hash::{format_value_diag, hash_key_step};
 use crate::value::Value;
+use crate::value_ord::value_has_lazy;
 
 /// Single semantic coordinate in a [`KeyPath`].
 ///
@@ -257,6 +252,19 @@ impl KeyPath {
         self.prefix(keep_levels)
     }
 
+    /// Computes the canonical digest of this keypath, rejecting unmaterialized
+    /// [`Value::Lazy`] handles so digests never depend on arena allocation order.
+    pub fn try_digest(&self, interner: &Interner) -> Result<Digest, KernelError> {
+        let has_lazy = self
+            .steps
+            .iter()
+            .any(|s| matches!(s, KeyStep::Key(v) if value_has_lazy(v)));
+        if has_lazy {
+            return Err(KernelError::UnboundedFamily("digest"));
+        }
+        Ok(self.digest(interner))
+    }
+
     /// Computes the canonical, interner-independent BLAKE3-256 digest of this keypath.
     #[must_use]
     pub fn digest(&self, interner: &Interner) -> Digest {
@@ -415,13 +423,7 @@ impl OriginKind {
     }
 }
 
-/// Opaque diagnostic provenance metadata (`v::origin`).
-///
-/// Intentionally does **not** implement `PartialEq`, `Eq`, `PartialOrd`, `Ord`,
-/// or `Hash`, and keeps all fields private so user programs cannot semantically
-/// branch or pattern-match on `::origin` (preserving referential transparency).
-/// Diagnostic tooling inspects provenance via [`Origin::show`], [`Origin::keypath`],
-/// [`Origin::fact_addr`], and [`Origin::span`].
+/// Opaque diagnostic provenance metadata (`v::origin`, intentionally no `Eq`/`Ord`/`Hash`).
 #[derive(Clone, Debug)]
 pub struct Origin {
     fact_addr: FactAddr,

@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_fresh};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
+};
 use zed_intern::SymId;
 use zed_num::Int;
 
@@ -41,11 +44,23 @@ fn wide_family_of_pairs(n: usize) -> Value {
     )
 }
 
-fn assert_report(rep: &ScalingReport) {
+fn assert_report(rep: &ScalingReport, bytes_exp: BytesExpectation) {
     eprintln!(
-        "[scaling] {}: work={:.2}x ({:?}) bytes={:?}",
-        rep.name, rep.work_ratio, rep.metric, rep.bytes_ratio
+        "[scaling] {}: work={:.2}x ({:?}, {}->{}) bytes={:?} ({}->{})",
+        rep.name,
+        rep.work_ratio,
+        rep.metric,
+        rep.work_small,
+        rep.work_large,
+        rep.bytes_ratio,
+        rep.bytes_small,
+        rep.bytes_large,
     );
+    assert_eq!(
+        rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 }),
+        Ok(())
+    );
+    assert_eq!(rep.assert_bytes(bytes_exp), Ok(()));
     assert!(
         rep.work_ratio <= PREFERRED_RATIO,
         "{} work ratio {:.2}x exceeds {PREFERRED_RATIO:.1}x",
@@ -64,7 +79,7 @@ fn assert_report(rep: &ScalingReport) {
 #[test]
 fn value_drop_scaling_suite() {
     let deep = check_scaling_fresh("kernel_value_drop_deep", 4_000, 3, deep_mixed, drop).unwrap();
-    assert_report(&deep);
+    assert_report(&deep, BytesExpectation::MustAllocate);
 
     let wide = check_scaling_fresh(
         "kernel_value_drop_wide_nested",
@@ -74,5 +89,26 @@ fn value_drop_scaling_suite() {
         drop,
     )
     .unwrap();
-    assert_report(&wide);
+    assert_report(&wide, BytesExpectation::MustAllocate);
+
+    // Negative control: deliberate O(n^2) work must fail the scaling harness.
+    let neg = check_scaling(
+        "kernel_value_drop_quadratic_neg_ctrl",
+        128,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc: u64 = 0;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(neg, Err(BenchError::WorkLimitExceeded { .. })),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {neg:?}"
+    );
 }

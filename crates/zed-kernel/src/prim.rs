@@ -239,6 +239,11 @@ fn eval_arith_prim(
             Err(NumError::NegativeExponent) => Ok(Value::atom(atoms.invalid)),
             Err(_) => Err(KernelError::ExponentOverflow),
         },
+        (Prim::Pow, Value::Rat(a), Value::Int(b)) => match a.pow_checked(b, DEFAULT_POW_MAX_BITS) {
+            Ok(p) => Ok(Value::Rat(p)),
+            Err(NumError::DivisionByZero) => Ok(Value::atom(atoms.div_by_zero)),
+            Err(_) => Err(KernelError::ExponentOverflow),
+        },
         (Prim::Pow, Value::F64(a), Value::Int(b)) => Ok(Value::F64(f64_pow_int(a.get(), b))),
         _ => Err(KernelError::TypeMismatch { prim }),
     }
@@ -330,7 +335,7 @@ fn validate_binary_arg_for_atom_propagation(
             Ok(())
         }
         Prim::Pow => match (arg_idx, val) {
-            (0, Value::Int(_) | Value::F64(_)) | (1, Value::Int(_)) => Ok(()),
+            (0, Value::Int(_) | Value::Rat(_) | Value::F64(_)) | (1, Value::Int(_)) => Ok(()),
             _ => Err(KernelError::TypeMismatch { prim }),
         },
         Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge => {

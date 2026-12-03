@@ -127,8 +127,22 @@ fn cov_pmap_coll_lazy_count_last_and_interner_streams() {
         eval(&arena, pm_empty_last, &mut BTreeMap::new(), atoms),
         Ok(Value::atom(atoms.none))
     );
-    assert!(eval(&arena, pm_rm_root_left, &mut BTreeMap::new(), atoms).is_ok());
-    assert!(eval(&arena, pm_nested_lazy, &mut BTreeMap::new(), atoms).is_ok());
+    let exp_02 = Value::Family(BTreeMap::from([
+        (Value::Int(Int::from(0)), Value::Int(Int::from(0))),
+        (Value::Int(Int::from(1)), Value::Int(Int::from(1))),
+    ]));
+    assert_eq!(
+        eval(&arena, pm_rm_root_left, &mut BTreeMap::new(), atoms),
+        Ok(Value::Family(BTreeMap::from([(
+            Value::Int(Int::from(1)),
+            Value::Int(Int::from(1))
+        )])))
+    );
+    let nested_val = eval(&arena, pm_nested_lazy, &mut BTreeMap::new(), atoms).unwrap();
+    assert_eq!(
+        nested_val,
+        Value::Family(BTreeMap::from([(Value::Int(Int::from(0)), exp_02.clone())]))
+    );
 
     // MapGet on finite & unbounded Range and unbounded Fam.
     let mg_r_hit = arena.alloc(Term::Prim {
@@ -486,8 +500,36 @@ fn cov_pmap_coll_lazy_count_last_and_interner_streams() {
         eval(&arena, eq_unb, &mut BTreeMap::new(), atoms),
         Ok(Value::Bool(true))
     );
-    assert!(eval(&arena, kp_lazy, &mut BTreeMap::new(), atoms).is_ok());
-    assert!(eval(&arena, fam_with_lazy, &mut BTreeMap::new(), atoms).is_ok());
+    let kp_mat = eval(&arena, kp_lazy, &mut BTreeMap::new(), atoms).unwrap();
+    assert_eq!(kp_mat, Value::KeyPath(vec![exp_02.clone()]));
+    assert!(!contains_any_lazy(&kp_mat));
+    let fam_mat = eval(&arena, fam_with_lazy, &mut BTreeMap::new(), atoms).unwrap();
+    assert_eq!(
+        fam_mat,
+        Value::Family(BTreeMap::from([(Value::Int(Int::from(0)), exp_02)]))
+    );
+    assert!(!contains_any_lazy(&fam_mat));
+}
+
+fn contains_any_lazy(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Lazy(_) => return true,
+            Value::Tuple(xs) | Value::KeyPath(xs) | Value::Atom { payload: xs, .. } => {
+                stack.extend(xs.iter());
+            }
+            Value::Record(m) => stack.extend(m.values()),
+            Value::Family(m) => {
+                for (k, val) in m {
+                    stack.push(k);
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[test]

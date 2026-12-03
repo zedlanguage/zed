@@ -153,7 +153,7 @@ impl EvalSession<'_, '_> {
                 }
                 ContainsTag::TakeSlice(source, start, end) => {
                     return self
-                        .take_slice_contains_key(source, start, end, key)
+                        .take_slice_contains_key(fid, source, start, end, key)
                         .map(Some);
                 }
                 ContainsTag::Drop => {
@@ -230,7 +230,7 @@ impl EvalSession<'_, '_> {
                 Ok(None)
             }
             LookupAction::TakeSlice(source, start, end) => {
-                if !self.take_slice_contains_key(source, start, end, key)? {
+                if !self.take_slice_contains_key(fid, source, start, end, key)? {
                     return Ok(Some(self.miss_atom_for(fid)));
                 }
                 stack.push(DemandFrame::Lookup(source));

@@ -195,6 +195,24 @@ impl PMapArena {
         self.get(root, key).is_some()
     }
 
+    /// Iterative `O(log n)` 0-based rank of `key` in sorted key order, if present.
+    #[must_use]
+    pub(crate) fn rank_of(&self, mut cur: u32, key: &Value) -> Option<usize> {
+        let mut rank = 0usize;
+        while cur != PMAP_EMPTY {
+            let node = &self.nodes[cur as usize];
+            match key.cmp(&node.key) {
+                Ordering::Less => cur = node.left,
+                Ordering::Greater => {
+                    rank += self.len(node.left) + 1;
+                    cur = node.right;
+                }
+                Ordering::Equal => return Some(rank + self.len(node.left)),
+            }
+        }
+        None
+    }
+
     /// Iterative `O(log n)` minimum entry.
     #[must_use]
     pub(crate) fn first(&self, mut cur: u32) -> Option<(&Value, &Value)> {

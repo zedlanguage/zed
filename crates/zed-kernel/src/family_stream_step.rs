@@ -9,7 +9,7 @@ use zed_num::Int;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalSession};
 use crate::family::{DiscardDecision, LazyFamilyNode};
-use crate::family_stream::{CursorId, CursorNode, StreamCursor};
+use crate::family_stream::{BTreeCursorState, CursorId, CursorNode, StreamCursor};
 use crate::keypath::{KeyPath, OriginKind};
 use crate::port::PureRegionKind;
 use crate::term::Prim;
@@ -70,23 +70,27 @@ impl EvalSession<'_, '_> {
             return Ok(Some(None));
         };
         match node {
-            CursorNode::Concrete { fid, last_key } => {
-                let fid = *fid;
+            CursorNode::Concrete(st) => {
+                if let Some(pair) = st.chunk.pop() {
+                    return Ok(Some(Some(pair)));
+                }
+                let fid = st.fid;
                 let item = match self.families.get(fid) {
-                    Some(LazyFamilyNode::Concrete { entries, .. }) => {
-                        next_btree_entry(entries, last_key)
-                    }
+                    Some(LazyFamilyNode::Concrete { entries, .. }) => next_btree_entry(entries, st),
                     _ => None,
                 };
                 Ok(Some(item))
             }
-            CursorNode::ReindexCached { fid, last_key } => {
-                let fid = *fid;
+            CursorNode::ReindexCached(st) => {
+                if let Some(pair) = st.chunk.pop() {
+                    return Ok(Some(Some(pair)));
+                }
+                let fid = st.fid;
                 let item = match self.families.get(fid) {
                     Some(LazyFamilyNode::Reindex {
                         materialized: Some(entries),
                         ..
-                    }) => next_btree_entry(entries, last_key),
+                    }) => next_btree_entry(entries, st),
                     _ => None,
                 };
                 Ok(Some(item))
@@ -407,15 +411,26 @@ fn step_cursor_finish_window(
 
 fn next_btree_entry(
     entries: &BTreeMap<Value, Value>,
-    last_key: &mut Option<Value>,
+    st: &mut BTreeCursorState,
 ) -> Option<(Value, Value)> {
-    let next = match last_key {
-        None => entries.iter().next(),
-        Some(prev) => entries
-            .range((Bound::Excluded(prev.clone()), Bound::Unbounded))
-            .next(),
+    if st.exhausted {
+        return None;
+    }
+    let cap = st.batch_cap;
+    let iter = match &st.last_key {
+        None => entries.range::<Value, _>(..),
+        Some(prev) => entries.range::<Value, _>((Bound::Excluded(prev), Bound::Unbounded)),
     };
-    let (k, v) = next?;
-    *last_key = Some(k.clone());
-    Some((k.clone(), v.clone()))
+    st.chunk.reserve(cap.min(entries.len()));
+    for (k, v) in iter.take(cap) {
+        st.chunk.push((k.clone(), v.clone()));
+    }
+    if st.chunk.len() < cap {
+        st.exhausted = true;
+    } else if let Some((last_k, _)) = st.chunk.last() {
+        st.last_key = Some(last_k.clone());
+        st.batch_cap = cap.saturating_mul(2);
+    }
+    st.chunk.reverse();
+    st.chunk.pop()
 }

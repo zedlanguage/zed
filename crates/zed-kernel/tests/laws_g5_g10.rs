@@ -233,22 +233,34 @@ fn g8_g9_g10_boom_canonical_tree_scan_and_ordered_values() {
     }
     assert_eq!(comp_direct.finish(), Some(CanonF64::new(7.0)));
 
-    // Non-associative negative control.
+    // Associative prim fold agrees between CanonicalTree and Default, while
+    // non-associative built-in prims (`Sub`, `Div`, `Mod`, `FDiv`) are rejected (`S2-32`).
     let ints: Vec<Value> = [1, 2, 3, 4]
         .iter()
         .map(|&n| Value::Int(Int::from(n)))
         .collect();
-    let sub_tree = fold_values_prim(
-        Prim::Sub,
+    let add_tree = fold_values_prim(
+        Prim::Add,
         ints.clone(),
         None,
         FoldPolicy::CanonicalTree,
         atoms,
     )
     .unwrap();
-    let sub_left = fold_values_prim(Prim::Sub, ints, None, FoldPolicy::Default, atoms).unwrap();
-    assert_eq!(sub_tree, Value::Int(Int::from(0)));
-    assert_eq!(sub_left, Value::Int(Int::from(-8)));
+    let add_left =
+        fold_values_prim(Prim::Add, ints.clone(), None, FoldPolicy::Default, atoms).unwrap();
+    assert_eq!(add_tree, Value::Int(Int::from(10)));
+    assert_eq!(add_left, Value::Int(Int::from(10)));
+    for bad in [Prim::Sub, Prim::Div, Prim::Mod, Prim::FDiv] {
+        assert_eq!(
+            fold_values_prim(bad, ints.clone(), None, FoldPolicy::Default, atoms),
+            Err(zed_kernel::KernelError::TypeMismatch { prim: bad })
+        );
+        assert_eq!(
+            fold_values_prim(bad, ints.clone(), None, FoldPolicy::CanonicalTree, atoms),
+            Err(zed_kernel::KernelError::TypeMismatch { prim: bad })
+        );
+    }
 
     // G9: Canonical-tree prefix scan matches CanonicalTreeFold on every prefix 0..=i bit-for-bit.
     let mut tree = CanonicalTreeFold::new();

@@ -4,15 +4,14 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::error::KernelError;
-use crate::eval::{
-    EvalBreak, EvalOutcome, EvalSession, FrameResult, StepTarget, break_to_frame_result,
-};
+use crate::eval::{EvalBreak, EvalSession, FrameResult, StepTarget, break_to_frame_result};
 use crate::eval_frames::Frame;
 use crate::family::LazyFamilyNode;
 use crate::keypath::{KeyPath, KeyStep, OriginKind};
 use crate::port::check_port_in_pure_regions;
 use crate::term::{FixKind, GuardPos, PortOp, Prim, Term, TermId};
 use crate::value::{FamilyId, Value};
+use crate::value_ord::value_has_lazy;
 
 impl EvalSession<'_, '_> {
     pub(crate) fn step_eval_fix_gen_port(
@@ -73,7 +72,9 @@ impl EvalSession<'_, '_> {
                 init_val,
                 step,
                 kind,
-            } => break_to_frame_result(self.apply_fix_aux(val, self_var, init_val, step, kind)),
+            } => break_to_frame_result(
+                self.apply_fix_aux(val, self_var, init_val, step, kind, frames),
+            ),
             Frame::GenInit {
                 state_var,
                 step_var,
@@ -81,15 +82,12 @@ impl EvalSession<'_, '_> {
                 guard,
                 guard_pos,
             } => self.apply_gen_init(val, state_var, step_var, step, guard, guard_pos),
+            Frame::PortRead { port } => break_to_frame_result(self.apply_port_read(port)),
             Frame::PortLookupKey { port } => {
                 if val.is_atom() {
                     return Ok(FrameResult::Next(StepTarget::Apply(val)));
                 }
-                let kp = self.current_keypath();
-                let res =
-                    self.ports
-                        .lookup_with_interner(port, &val, &kp, self.atoms, self.interner)?;
-                Ok(FrameResult::Next(StepTarget::Apply(res)))
+                break_to_frame_result(self.apply_port_lookup_key(port, val))
             }
             Frame::PortPushKey { port, value_term } => {
                 if val.is_atom() {
@@ -107,9 +105,7 @@ impl EvalSession<'_, '_> {
                         self.atoms.ok,
                     ))));
                 }
-                let kp = self.current_keypath();
-                let ack = self.ports.push(port, key, val, &kp, self.atoms)?;
-                Ok(FrameResult::Next(StepTarget::Apply(ack)))
+                break_to_frame_result(self.apply_port_push_val(port, key, val))
             }
             _ => Err(KernelError::NotYetRunnable("frame")),
         }
@@ -164,6 +160,55 @@ impl EvalSession<'_, '_> {
         }
     }
 
+    fn materialize_current_keypath(&mut self) -> Result<Vec<Value>, EvalBreak> {
+        let mut kp = self.current_keypath();
+        for item in &mut kp {
+            if value_has_lazy(item) {
+                let owned = std::mem::replace(item, Value::Unit);
+                *item = self.materialize_value(owned)?;
+            }
+        }
+        Ok(kp)
+    }
+
+    fn materialize_if_lazy(&mut self, val: Value) -> Result<Value, EvalBreak> {
+        if value_has_lazy(&val) {
+            self.materialize_value(val)
+        } else {
+            Ok(val)
+        }
+    }
+
+    fn apply_port_read(&mut self, port: SymId) -> Result<FrameResult, EvalBreak> {
+        let kp = self.materialize_current_keypath()?;
+        let res = self.ports.read_with_interner(port, &kp, self.interner)?;
+        Ok(FrameResult::Next(StepTarget::Apply(res)))
+    }
+
+    fn apply_port_lookup_key(&mut self, port: SymId, val: Value) -> Result<FrameResult, EvalBreak> {
+        let kp = self.materialize_current_keypath()?;
+        let key = self.materialize_if_lazy(val)?;
+        let res = self
+            .ports
+            .lookup_with_interner(port, &key, &kp, self.atoms, self.interner)?;
+        Ok(FrameResult::Next(StepTarget::Apply(res)))
+    }
+
+    fn apply_port_push_val(
+        &mut self,
+        port: SymId,
+        key: Option<Value>,
+        val: Value,
+    ) -> Result<FrameResult, EvalBreak> {
+        let kp = self.materialize_current_keypath()?;
+        let key = match key {
+            Some(k) => Some(self.materialize_if_lazy(k)?),
+            None => None,
+        };
+        let ack = self.ports.push(port, key, val, &kp, self.atoms)?;
+        Ok(FrameResult::Next(StepTarget::Apply(ack)))
+    }
+
     fn apply_fix_aux(
         &mut self,
         val: Value,
@@ -171,13 +216,11 @@ impl EvalSession<'_, '_> {
         init_val: Value,
         step: TermId,
         kind: FixKind,
+        frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
         match kind {
             FixKind::Lattice { .. } => {
-                match self.eval_lattice_fix(self_var, init_val, step, val)? {
-                    EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
-                    dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
-                }
+                self.start_lattice_fix(self_var, init_val, step, val, frames)
             }
             FixKind::Definedness { key_var, .. } => {
                 if val.is_atom() {
@@ -275,10 +318,8 @@ impl EvalSession<'_, '_> {
         match op {
             PortOp::Read { port } => {
                 check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;
-                let kp = self.current_keypath();
-                self.ports
-                    .read_with_interner(port, &kp, self.interner)
-                    .map(StepTarget::Apply)
+                frames.push(Frame::PortRead { port });
+                Ok(StepTarget::Apply(Value::Unit))
             }
             PortOp::Lookup { port, key } => {
                 check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;

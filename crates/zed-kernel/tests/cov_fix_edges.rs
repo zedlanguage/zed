@@ -232,7 +232,7 @@ fn fix_domain_misses_error_rollback_unbounded_and_nested_deps() {
         prim: Prim::At,
         args: vec![fix_cap, zero],
     });
-    assert!(
+    assert_eq!(
         eval_with_ports(
             &arena,
             at_cap,
@@ -240,8 +240,8 @@ fn fix_domain_misses_error_rollback_unbounded_and_nested_deps() {
             &mut ports,
             atoms,
             EvalConfig::default()
-        )
-        .is_ok()
+        ),
+        Ok(Value::atom(atoms.full))
     );
     assert_eq!(ports.output_entries(p_all).len(), 1);
     let r01_port = arena.alloc(Term::Range {
@@ -257,7 +257,7 @@ fn fix_domain_misses_error_rollback_unbounded_and_nested_deps() {
         new_val: Some(push_t),
         witness: ReindexWitness::Identity,
     });
-    assert!(
+    assert_eq!(
         eval_with_ports(
             &arena,
             reidx_all_ok,
@@ -265,8 +265,11 @@ fn fix_domain_misses_error_rollback_unbounded_and_nested_deps() {
             &mut ports,
             atoms,
             EvalConfig::default()
-        )
-        .is_ok()
+        ),
+        Ok(Value::Family(BTreeMap::from([(
+            Value::Int(Int::from(0)),
+            Value::atom(atoms.full)
+        )])))
     );
 
     // Nested fix reading undefined outer fix key -> UndefinedCycle (dep_fix != fix_id),
@@ -381,9 +384,22 @@ fn fix_domain_misses_error_rollback_unbounded_and_nested_deps() {
         prim: Prim::Eq,
         args: vec![k_var, one],
     });
-    for step_t in [
-        step_find, step_any, step_grp, step_ref, step_lat1, step_lat2,
-    ] {
+    let expected_grp = Value::Family(BTreeMap::from([(
+        Value::Int(Int::from(0)),
+        Value::Family(BTreeMap::from([(
+            Value::Int(Int::from(0)),
+            Value::Int(Int::from(0)),
+        )])),
+    )]));
+    let expected_steps = [
+        (step_find, Value::Int(Int::from(0))),
+        (step_any, Value::Bool(true)),
+        (step_grp, expected_grp),
+        (step_ref, Value::Int(Int::from(0))),
+        (step_lat1, Value::Int(Int::from(0))),
+        (step_lat2, Value::Int(Int::from(0))),
+    ];
+    for (step_t, expected_val) in expected_steps {
         // Key 1 resolves to 0; key 2 suspends on key 1 inside Find/Any/Group/Refine/LatticeFix!
         let gated = arena.alloc(Term::If {
             cond: k_eq1,
@@ -403,7 +419,7 @@ fn fix_domain_misses_error_rollback_unbounded_and_nested_deps() {
             prim: Prim::At,
             args: vec![fx, two],
         });
-        assert!(eval(&arena, q, &mut env, atoms).is_ok());
+        assert_eq!(eval(&arena, q, &mut env, atoms), Ok(expected_val));
     }
 
     // Acyclic active-fix reads inside Fam / Gen / Fold propagate UndefinedDep and converge;

@@ -22,8 +22,10 @@ pub mod error;
 pub mod eval;
 mod eval_dispatch;
 mod eval_fix_gen;
+mod eval_fold_trampoline;
 mod eval_frames;
 mod eval_gen;
+mod eval_trampoline;
 pub mod family;
 mod family_demand;
 mod family_demand_ops;
@@ -76,7 +78,7 @@ pub use crate::eval::{EvalConfig, EvalSession};
 pub use crate::family::{FamilyArena, LazyFamilyNode};
 pub use crate::fix::FixSchedule;
 pub use crate::keypath::{FactAddr, KeyPath, KeyStep, Origin, OriginKind};
-pub use crate::keypath_hash::{term_node_digest, term_node_digest_with_interner};
+pub use crate::keypath_hash::{term_node_digest, term_node_digest_with_interner, try_value_digest};
 pub use crate::lineage::{LineageEntry, LineageMap};
 pub use crate::port::{
     BufferedPush, Commutes, MemoryPorts, PortEntry, PortHost, PortTxMark, PureRegionCtx,

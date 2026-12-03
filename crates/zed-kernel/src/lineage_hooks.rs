@@ -6,15 +6,17 @@ use zed_hash::{Digest, FastHashMap};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 
-use crate::error::BuiltinAtoms;
-use crate::eval::{EvalConfig, EvalSession};
+use crate::error::{BuiltinAtoms, KernelError};
+use crate::eval::{EvalBreak, EvalConfig, EvalSession};
 use crate::family::{DiscardDecision, LazyFamilyNode};
 use crate::keypath::{FactAddr, KeyPath, KeyStep, Origin, OriginKind};
+use crate::keypath_hash::value_digest_iter;
 use crate::lineage::{LineageEntry, LineageMap};
 use crate::port::PortHost;
 use crate::term::{TermArena, TermId};
 use crate::term_hash::term_node_digest_with_interner;
 use crate::value::{FamilyId, Value};
+use crate::value_ord::value_has_lazy;
 
 /// Active opt-in provenance tracker owned by [`EvalSession`] when requested.
 pub(crate) struct ProvenanceTracker {
@@ -105,6 +107,52 @@ impl<'a, 'p> EvalSession<'a, 'p> {
     #[must_use]
     pub fn take_lineage(&mut self) -> Option<LineageMap> {
         self.provenance.take().map(|t| t.into_lineage())
+    }
+
+    /// Materializes any finite [`Value::Lazy`] handles inside `val` and returns
+    /// its canonical, allocation-order-independent BLAKE3 digest.
+    pub fn value_digest(&mut self, val: Value) -> Result<Digest, KernelError> {
+        let mat = match self.materialize_value(val) {
+            Ok(v) | Err(EvalBreak::GenAtom(v)) => v,
+            Err(EvalBreak::Err(err)) => return Err(err),
+            Err(EvalBreak::UndefinedDep { key, .. }) => {
+                return Err(KernelError::UndefinedCycle { keys: vec![key] });
+            }
+        };
+        Ok(value_digest_iter(&mat, self.interner))
+    }
+
+    /// Materializes any finite [`Value::Lazy`] steps inside `kp` and returns
+    /// its canonical, allocation-order-independent BLAKE3 digest.
+    pub fn keypath_digest(
+        &mut self,
+        kp: &KeyPath,
+        interner: &Interner,
+    ) -> Result<Digest, KernelError> {
+        if !kp
+            .as_slice()
+            .iter()
+            .any(|s| matches!(s, KeyStep::Key(v) if value_has_lazy(v)))
+        {
+            return Ok(kp.digest(interner));
+        }
+        let mut mat_steps = Vec::with_capacity(kp.len());
+        for step in kp.as_slice() {
+            match step {
+                KeyStep::Key(v) if value_has_lazy(v) => {
+                    let mat = match self.materialize_value(v.clone()) {
+                        Ok(mv) | Err(EvalBreak::GenAtom(mv)) => mv,
+                        Err(EvalBreak::Err(err)) => return Err(err),
+                        Err(EvalBreak::UndefinedDep { key, .. }) => {
+                            return Err(KernelError::UndefinedCycle { keys: vec![key] });
+                        }
+                    };
+                    mat_steps.push(KeyStep::Key(mat));
+                }
+                other => mat_steps.push(other.clone()),
+            }
+        }
+        Ok(KeyPath::from_steps(mat_steps).digest(interner))
     }
 
     pub(crate) fn has_recorded_provenance(&self, target: &KeyPath) -> bool {

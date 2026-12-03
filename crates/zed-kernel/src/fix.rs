@@ -15,11 +15,10 @@ use zed_hash::{FastHashMap, FastHashSet, SplitMix64};
 use zed_intern::SymId;
 
 use crate::error::KernelError;
-use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
+use crate::eval::{EvalBreak, EvalSession};
 use crate::family::LazyFamilyNode;
 use crate::fix_tx::{
-    AttemptResult, CacheUndo, FixDiscovery, fix_pending_atom, restore_env_binding,
-    value_contains_fix_pending,
+    AttemptResult, CacheUndo, FixDiscovery, fix_pending_atom, value_contains_fix_pending,
 };
 use crate::port::{BufferedPush, PureRegionKind};
 use crate::term::TermId;
@@ -118,50 +117,6 @@ impl WaiterGraph {
 }
 
 impl EvalSession<'_, '_> {
-    /// Evaluates a monotone join-semilattice fixpoint `x := join(x, step(x))`
-    /// iteratively until reaching a stationary iterate.
-    pub(crate) fn eval_lattice_fix(
-        &mut self,
-        self_var: SymId,
-        init_val: Value,
-        step_term: TermId,
-        join_val: Value,
-    ) -> Result<EvalOutcome, KernelError> {
-        let mut current = init_val;
-        loop {
-            self.consume_fuel()?;
-            self.push_pure_ctx(PureRegionKind::Fix, Vec::new(), false);
-            let prev = self.env.insert(self_var, current.clone());
-            let stepped = self.eval_term_internal(step_term);
-            restore_env_binding(&mut self.env, self_var, prev);
-
-            let next_raw = match stepped {
-                Ok(EvalOutcome::Value(v)) => v,
-                Ok(other @ EvalOutcome::UndefinedDep { .. }) => {
-                    self.pop_pure_ctx();
-                    return Ok(other);
-                }
-                Err(err) => {
-                    self.pop_pure_ctx();
-                    return Err(err);
-                }
-            };
-
-            let joined_res =
-                self.apply_value_call(join_val.clone(), vec![current.clone(), next_raw]);
-            self.pop_pure_ctx();
-            let joined = match joined_res? {
-                EvalOutcome::Value(v) => v,
-                other @ EvalOutcome::UndefinedDep { .. } => return Ok(other),
-            };
-
-            if joined == current {
-                return Ok(EvalOutcome::Value(current));
-            }
-            current = joined;
-        }
-    }
-
     pub(crate) fn cmp_keys(&self, a: &Value, b: &Value) -> Ordering {
         match self.interner {
             Some(interner) => canonical_value_cmp(a, b, interner),

@@ -144,10 +144,15 @@ impl EvalSession<'_, '_> {
                 op_kind,
                 depth,
                 policy,
-            } => break_to_frame_result(
-                self.eval_fold_value(Some(fold_tid), source, op_kind, Some(val), depth, policy)
-                    .map(|res| FrameResult::Next(StepTarget::Apply(res))),
-            ),
+            } => break_to_frame_result(self.run_fold_eval(
+                Some(fold_tid),
+                source,
+                op_kind,
+                Some(val),
+                depth,
+                policy,
+                frames,
+            )),
             other => self.step_apply_fix_gen_frame(other, val, frames),
         }
     }
@@ -365,8 +370,41 @@ impl EvalSession<'_, '_> {
             });
             Ok(FrameResult::Next(StepTarget::Eval(id_term)))
         } else {
-            let res = self.eval_fold_value(Some(fold_tid), source, op_kind, None, depth, policy)?;
-            Ok(FrameResult::Next(StepTarget::Apply(res)))
+            self.run_fold_eval(Some(fold_tid), source, op_kind, None, depth, policy, frames)
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routes Term::Fold prim vs closure execution to flat trampoline"
+    )]
+    fn run_fold_eval(
+        &mut self,
+        fold_tid: Option<TermId>,
+        source: Value,
+        op_kind: FoldOpEval,
+        identity: Option<Value>,
+        depth: u32,
+        policy: FoldPolicy,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, EvalBreak> {
+        match op_kind {
+            FoldOpEval::Prim(prim) => self
+                .eval_fold_prim(fold_tid, source, prim, identity, depth, policy)
+                .map(|res| FrameResult::Next(StepTarget::Apply(res))),
+            FoldOpEval::Closure {
+                func,
+                consumes_atoms,
+            } => self.start_fold_closure(
+                fold_tid,
+                source,
+                func,
+                consumes_atoms,
+                identity,
+                depth,
+                policy,
+                frames,
+            ),
         }
     }
 }

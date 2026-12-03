@@ -12,7 +12,8 @@ use zed_intern::{Interner, SymId};
 use crate::error::{BuiltinAtoms, KernelError};
 pub(crate) use crate::eval_frames::{EvalBreak, break_to_frame_result, break_to_outcome};
 use crate::eval_frames::{
-    Frame, SeqKind, apply_match_arms, apply_range_end, apply_range_start, start_seq,
+    Frame, apply_match_arms, apply_range_end, apply_range_start, seq_term_len_and_item,
+    start_seq_term,
 };
 use crate::family::FamilyArena;
 use crate::fix::FixSchedule;
@@ -167,6 +168,19 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         self.env
     }
 
+    /// Installs a pre-populated lazy family arena.
+    #[must_use]
+    pub fn with_families(mut self, families: FamilyArena) -> Self {
+        self.families = families;
+        self
+    }
+
+    /// Extracts `(env, families)` so callers can drop owned state outside timed windows.
+    #[must_use]
+    pub fn into_parts(self) -> (BTreeMap<SymId, Value>, FamilyArena) {
+        (self.env, self.families)
+    }
+
     pub(crate) fn consume_fuel(&mut self) -> Result<(), KernelError> {
         if let Some(rem) = &mut self.fuel_left {
             if *rem == 0 {
@@ -246,6 +260,12 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     self.env = saved;
                     self.active_cap_fids.pop();
                 }
+                Frame::PopPureCtx => {
+                    self.pop_pure_ctx();
+                }
+                Frame::FoldNested(st) => {
+                    self.unwind_nested_prov(st.pushed_steps);
+                }
                 _ => {}
             }
         }
@@ -280,28 +300,15 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     captures,
                 })))
             }
-            Term::App { callee, args } => {
-                frames.push(Frame::AppCallee { args: args.clone() });
+            Term::App { callee, .. } => {
+                frames.push(Frame::AppCallee { tid });
                 Ok(StepTarget::Eval(*callee))
             }
-            Term::Tuple(items) => start_seq(SeqKind::Tuple, items, frames),
-            Term::KeyPath(items) => start_seq(SeqKind::KeyPath, items, frames),
-            Term::Atom { name, payload } => start_seq(SeqKind::Atom(*name), payload, frames),
-            Term::Record(fields) => {
-                let names: Vec<SymId> = fields.iter().map(|(n, _)| *n).collect();
-                let vals: Vec<TermId> = fields.iter().map(|(_, v)| *v).collect();
-                start_seq(SeqKind::Record(names), &vals, frames)
-            }
-            Term::RecordWith { target, updates } => {
-                let mut names = Vec::with_capacity(updates.len());
-                let mut items = Vec::with_capacity(updates.len() + 1);
-                items.push(*target);
-                for &(n, v) in updates {
-                    names.push(n);
-                    items.push(v);
-                }
-                start_seq(SeqKind::RecordWith(names), &items, frames)
-            }
+            Term::Tuple(_)
+            | Term::KeyPath(_)
+            | Term::Atom { .. }
+            | Term::Record(_)
+            | Term::RecordWith { .. } => start_seq_term(self.arena, tid, None, frames),
             Term::Field { target, field } => {
                 frames.push(Frame::FieldAccess { field: *field });
                 Ok(StepTarget::Eval(*target))
@@ -323,7 +330,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 if args.is_empty() && *prim == Prim::SeqMake {
                     return Ok(StepTarget::Apply(self.make_pvec(Vec::new())));
                 }
-                start_seq(SeqKind::Prim(*prim), args, frames)
+                start_seq_term(self.arena, tid, None, frames)
             }
             _ => self.step_eval_control(tid, term, frames),
         }
@@ -356,23 +363,25 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
                 _ => Err(KernelError::InvalidCondition { context: "if" }),
             },
-            Frame::ElseExpr {
-                atoms,
-                bind,
-                fallback,
-            } => {
-                if let Value::Atom { name, .. } = &val
+            Frame::ElseExpr { tid } => {
+                if let Some(Term::Else {
+                    atoms,
+                    bind,
+                    fallback,
+                    ..
+                }) = self.arena.get(tid)
+                    && let Value::Atom { name, .. } = &val
                     && atoms.contains(name)
                 {
-                    if let Some(sym) = bind {
+                    if let Some(sym) = *bind {
                         let prev = self.env.insert(sym, val);
                         frames.push(Frame::RestoreBind { name: sym, prev });
                     }
-                    return Ok(FrameResult::Next(StepTarget::Eval(fallback)));
+                    return Ok(FrameResult::Next(StepTarget::Eval(*fallback)));
                 }
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
-            Frame::MatchScrutinee { arms } => self.apply_match_frame(arms, &val, frames),
+            Frame::MatchScrutinee { tid } => self.apply_match_frame(tid, &val, frames),
             Frame::FieldAccess { field } => match val {
                 Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
                 Value::Record(ref mut fields) => fields
@@ -385,86 +394,105 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             Frame::RangeStart { end, inclusive } => apply_range_start(val, end, inclusive, frames),
             Frame::RangeEnd { start, inclusive } => apply_range_end(start, val, inclusive),
             Frame::SeqEval {
-                kind,
+                tid,
+                callee,
                 mut done,
-                rest,
                 next_idx,
             } => {
                 done.push(val);
-                if next_idx < rest.len() {
-                    let next_term = rest[next_idx];
+                let (_, next_opt) = seq_term_len_and_item(self.arena, tid, next_idx);
+                if let Some(next_term) = next_opt {
                     frames.push(Frame::SeqEval {
-                        kind,
+                        tid,
+                        callee,
                         done,
-                        rest,
                         next_idx: next_idx + 1,
                     });
                     return Ok(FrameResult::Next(StepTarget::Eval(next_term)));
                 }
-                self.finish_seq(kind, done, frames)
+                self.finish_seq(tid, callee, done, frames)
             }
-            Frame::AppCallee { args } => self.apply_app_callee(val, args, frames),
-            other => self.step_apply_generator_frame(other, val, frames),
+            Frame::AppCallee { tid } => self.apply_app_callee(val, tid, frames),
+            other => self.step_apply_trampoline_frame(other, val, frames),
         }
     }
 
     fn apply_match_frame(
         &mut self,
-        arms: Vec<crate::term::MatchArm>,
+        tid: TermId,
         val: &Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
         if self.in_fix_discovery() && value_contains_fix_pending(val) {
             return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
         }
+        let Some(Term::Match { arms, .. }) = self.arena.get(tid) else {
+            return Err(KernelError::InvalidTerm(tid));
+        };
         apply_match_arms(&mut self.env, &self.families, arms, val, frames)
     }
 
     fn apply_app_callee(
         &mut self,
         val: Value,
-        args: Vec<TermId>,
+        tid: TermId,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
         if val.is_atom() {
             return Ok(FrameResult::Next(StepTarget::Apply(val)));
         }
+        let Some(Term::App { args, .. }) = self.arena.get(tid) else {
+            return Err(KernelError::InvalidTerm(tid));
+        };
         if args.is_empty() {
             return self.invoke_closure_frame(val, Vec::new(), frames);
         }
-        let first = args[0];
-        frames.push(Frame::SeqEval {
-            kind: SeqKind::App(val),
-            done: Vec::with_capacity(args.len()),
-            rest: args,
-            next_idx: 1,
-        });
-        Ok(FrameResult::Next(StepTarget::Eval(first)))
+        let next = start_seq_term(self.arena, tid, Some(val), frames)?;
+        Ok(FrameResult::Next(next))
     }
 
     fn finish_seq(
         &mut self,
-        kind: SeqKind,
+        tid: TermId,
+        callee: Option<Value>,
         vals: Vec<Value>,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
-        match kind {
-            SeqKind::Tuple => Ok(FrameResult::Next(StepTarget::Apply(Value::Tuple(vals)))),
-            SeqKind::KeyPath => Ok(FrameResult::Next(StepTarget::Apply(Value::KeyPath(vals)))),
-            SeqKind::Atom(name) => Ok(FrameResult::Next(StepTarget::Apply(Value::Atom {
-                name,
-                payload: vals,
-            }))),
-            SeqKind::Record(names) => {
-                let map = names.into_iter().zip(vals).collect();
+        match self.arena.get(tid) {
+            Some(Term::Tuple(_)) => Ok(FrameResult::Next(StepTarget::Apply(Value::Tuple(vals)))),
+            Some(Term::KeyPath(_)) => {
+                Ok(FrameResult::Next(StepTarget::Apply(Value::KeyPath(vals))))
+            }
+            Some(Term::Atom { name, .. }) => {
+                Ok(FrameResult::Next(StepTarget::Apply(Value::Atom {
+                    name: *name,
+                    payload: vals,
+                })))
+            }
+            Some(Term::Record(fields)) => {
+                let map = fields.iter().map(|(n, _)| *n).zip(vals).collect();
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
             }
-            SeqKind::RecordWith(names) => crate::eval_frames::apply_record_with(names, vals),
-            SeqKind::Prim(prim) => match self.eval_prim_dispatch(prim, vals)? {
-                EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
-                dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
-            },
-            SeqKind::App(callee) => self.invoke_closure_frame(callee, vals, frames),
+            Some(Term::RecordWith { updates, .. }) => {
+                crate::eval_frames::apply_record_with(updates, vals)
+            }
+            Some(Term::Prim { prim, .. }) => {
+                if matches!(
+                    prim,
+                    Prim::Refine | Prim::Find | Prim::Any | Prim::All | Prim::Group
+                ) {
+                    return self.start_trampoline_prim(*prim, vals, frames);
+                }
+                match self.eval_prim_dispatch(*prim, vals)? {
+                    EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
+                    dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
+                }
+            }
+            Some(Term::App { .. }) => {
+                let callee = callee.ok_or(KernelError::NotCallable)?;
+                self.invoke_closure_frame(callee, vals, frames)
+            }
+            _ => Err(KernelError::InvalidTerm(tid)),
         }
     }
 }

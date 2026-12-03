@@ -129,10 +129,27 @@ fn neumaier_combine((s1, c1): (f64, f64), (s2, c2): (f64, f64)) -> (f64, f64) {
     (s, (c1 + c2) + err)
 }
 
+const fn is_associative_fold_prim(prim: Prim) -> bool {
+    matches!(
+        prim,
+        Prim::Add
+            | Prim::Mul
+            | Prim::Min
+            | Prim::Max
+            | Prim::And
+            | Prim::Or
+            | Prim::BitAnd
+            | Prim::BitOr
+            | Prim::BitXor
+            | Prim::Concat
+    )
+}
+
 /// Evaluates a built-in `Fold` over a vector of already-evaluated level values.
 ///
-/// Validates EVERY non-atom element against `prim`'s carrier before merging
-/// failure atoms so sibling type errors are never swallowed.
+/// Validates that `prim` is an associative reduction operator and validates
+/// EVERY non-atom element against `prim`'s carrier before merging failure atoms
+/// so sibling type errors are never swallowed.
 pub fn fold_values_prim(
     prim: Prim,
     values: Vec<Value>,
@@ -140,6 +157,9 @@ pub fn fold_values_prim(
     policy: FoldPolicy,
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
+    if !is_associative_fold_prim(prim) {
+        return Err(KernelError::TypeMismatch { prim });
+    }
     if matches!(policy, FoldPolicy::Compensated) && prim != Prim::Add {
         return Err(KernelError::TypeMismatch { prim });
     }

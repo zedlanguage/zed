@@ -8,18 +8,34 @@ use crate::value_ord::{
     canonical_sorted_entries, canonical_value_cmp, map_has_symbol_key, value_has_symbol,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CursorId(pub(crate) usize);
 
+#[derive(Clone, Debug)]
+pub(crate) struct BTreeCursorState {
+    pub(crate) fid: FamilyId,
+    pub(crate) last_key: Option<Value>,
+    pub(crate) chunk: Vec<(Value, Value)>,
+    pub(crate) batch_cap: usize,
+    pub(crate) exhausted: bool,
+}
+
+impl BTreeCursorState {
+    pub(crate) const fn new(fid: FamilyId) -> Self {
+        Self {
+            fid,
+            last_key: None,
+            chunk: Vec::new(),
+            batch_cap: 1,
+            exhausted: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum CursorNode {
-    Concrete {
-        fid: FamilyId,
-        last_key: Option<Value>,
-    },
-    ReindexCached {
-        fid: FamilyId,
-        last_key: Option<Value>,
-    },
+    Concrete(BTreeCursorState),
+    ReindexCached(BTreeCursorState),
     OwnedMap {
         entries: Vec<(Value, Value)>,
         pos: usize,
@@ -69,6 +85,7 @@ pub(crate) enum CursorNode {
 ///
 /// Backed by a flat `Vec` arena so construction, advancement, and `Drop` use
 /// `O(1)` OS stack space even for 50,000+ chained lazy views.
+#[derive(Clone, Debug)]
 pub(crate) struct StreamCursor {
     pub(crate) nodes: Vec<CursorNode>,
     pub(crate) root: CursorId,
@@ -225,10 +242,7 @@ impl EvalSession<'_, '_> {
                 pos: 0,
             });
         }
-        Ok(CursorNode::ReindexCached {
-            fid,
-            last_key: None,
-        })
+        Ok(CursorNode::ReindexCached(BTreeCursorState::new(fid)))
     }
 
     fn open_fix_cursor_node(&mut self, fid: FamilyId) -> Result<CursorNode, EvalBreak> {
@@ -254,10 +268,7 @@ impl EvalSession<'_, '_> {
                         pos: 0,
                     })
                 } else {
-                    CursorOpen::Ready(CursorNode::Concrete {
-                        fid,
-                        last_key: None,
-                    })
+                    CursorOpen::Ready(CursorNode::Concrete(BTreeCursorState::new(fid)))
                 }
             }
             LazyFamilyNode::PMap { root } => {

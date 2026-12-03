@@ -9,15 +9,16 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 
 use zed_benchkit::{
-    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 
 use zed_kernel::{
-    BuiltinAtoms, ClassesMode, EvalConfig, FixKind, FixSchedule, FoldOp, FoldPolicy, GuardPos,
-    MemoryPorts, Prim, ReindexWitness, Term, TermArena, TermId, Value, eval, eval_with_ports,
-    fold_values_prim, free_vars,
+    BuiltinAtoms, ClassesMode, EvalConfig, EvalSession, FixKind, FixSchedule, FoldOp, FoldPolicy,
+    GuardPos, MemoryPorts, Prim, ReindexWitness, Term, TermArena, TermId, Value, fold_values_prim,
+    free_vars,
 };
 
 #[global_allocator]
@@ -44,6 +45,11 @@ fn assert_scaling(rep: &ScalingReport) {
         rep.bytes_large,
         PREFERRED_RATIO
     );
+    assert_eq!(
+        rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 }),
+        Ok(())
+    );
+    assert_eq!(rep.assert_bytes(BytesExpectation::MustAllocate), Ok(()));
     assert!(
         !rep.above_preferred,
         "{} exceeded preferred {:.1}x: work={:.2}x bytes={:?}",
@@ -246,31 +252,49 @@ fn build_gen_map_set_chain(n: usize) -> EnvFixture {
 
 #[test]
 fn scaling_audit_slice02_1x_vs_8x_suite() {
-    // 1. Captured Tuple indexed inside fam -> fold (S2-37; fresh owned env outside timing).
+    // 1. Captured Tuple indexed inside fam -> fold (S2-37; returns all owned state outside timing).
     let rep_tuple = check_scaling_fresh(
         "kernel_captured_tuple_fam_fold",
         500,
         3,
         |n| build_captured_container_fam_fold(n, true),
-        |mut fx| {
-            let v = eval(&fx.arena, fx.root, &mut fx.env, fx.atoms).unwrap();
+        |fx| {
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                fx.env,
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((fx.arena, parts, ports, v))
         },
     )
     .unwrap();
     assert_scaling(&rep_tuple);
 
-    // 2. Captured Family indexed inside fam -> fold (S2-37; fresh owned env outside timing).
+    // 2. Captured Family indexed inside fam -> fold (S2-37; returns all owned state outside timing).
     let rep_fam = check_scaling_fresh(
         "kernel_captured_family_fam_fold",
         500,
         3,
         |n| build_captured_container_fam_fold(n, false),
-        |mut fx| {
-            let v = eval(&fx.arena, fx.root, &mut fx.env, fx.atoms).unwrap();
+        |fx| {
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                fx.env,
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((fx.arena, parts, ports, v))
         },
     )
     .unwrap();
@@ -286,28 +310,27 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         ),
     ] {
         let rep = check_scaling(label, 250, 3, build_star_fanin_fix, |fx| {
-            let mut env = BTreeMap::new();
             let mut ports = MemoryPorts::new();
-            let v = eval_with_ports(
+            let mut sess = EvalSession::new(
                 &fx.arena,
-                fx.root,
-                &mut env,
+                BTreeMap::new(),
                 &mut ports,
                 fx.atoms,
                 EvalConfig {
                     fuel: None,
                     fix_schedule: sched,
                 },
-            )
-            .unwrap();
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((v, parts, ports))
         })
         .unwrap();
         assert_scaling(&rep);
     }
 
-    // 4. Linear `++` string fold over n strings (S2-41; fresh owned input outside timing).
+    // 4. Linear `++` string fold over n strings (S2-41; returns owned `res` outside timing).
     let mut interner = Interner::new();
     let atoms = BuiltinAtoms::from_interner(&mut interner);
     let rep_concat = check_scaling_fresh(
@@ -322,7 +345,7 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         |vals| {
             let res =
                 fold_values_prim(Prim::Concat, vals, None, FoldPolicy::Default, atoms).unwrap();
-            black_box(res);
+            black_box(res)
         },
     )
     .unwrap();
@@ -335,10 +358,18 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         3,
         build_gen_map_set_chain,
         |fx| {
-            let mut env = BTreeMap::new();
-            let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                BTreeMap::new(),
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((v, parts, ports))
         },
     )
     .unwrap();
@@ -350,10 +381,19 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         500,
         3,
         build_captured_family_all_misses,
-        |mut fx| {
-            let v = eval(&fx.arena, fx.root, &mut fx.env, fx.atoms).unwrap();
+        |fx| {
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                fx.env,
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((fx.arena, parts, ports, v))
         },
     )
     .unwrap();
@@ -365,10 +405,19 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         1_000,
         3,
         build_r3_02a_remap_fixture,
-        |mut fx| {
-            let v = eval(&fx.arena, fx.root, &mut fx.env, fx.atoms).unwrap();
+        |fx| {
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                fx.env,
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((fx.arena, parts, ports, v))
         },
     )
     .unwrap();
@@ -383,7 +432,7 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         |(arena, root, expected_len)| {
             let fv = free_vars(arena, *root, &[]);
             assert_eq!(fv.len(), *expected_len);
-            black_box(fv.len());
+            black_box(fv)
         },
     )
     .unwrap();
@@ -396,14 +445,40 @@ fn scaling_audit_slice02_1x_vs_8x_suite() {
         3,
         build_gen_pseq_chain,
         |fx| {
-            let mut env = BTreeMap::new();
-            let v = eval(&fx.arena, fx.root, &mut env, fx.atoms).unwrap();
+            let mut ports = MemoryPorts::new();
+            let mut sess = EvalSession::new(
+                &fx.arena,
+                BTreeMap::new(),
+                &mut ports,
+                fx.atoms,
+                EvalConfig::default(),
+            );
+            let v = sess.eval(fx.root).unwrap();
             assert_eq!(v, fx.expected);
-            black_box(v);
+            let parts = sess.into_parts();
+            black_box((v, parts, ports))
         },
     )
     .unwrap();
     assert_scaling(&rep_pseq);
+
+    // 10. Quadratic negative control proving the scaling harness catches O(n^2) regressions.
+    let neg = check_scaling(
+        "kernel_slice02_quadratic_neg_ctrl",
+        128,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc: u64 = 0;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(neg, Err(BenchError::WorkLimitExceeded { .. })));
 }
 
 fn build_captured_family_all_misses(n: usize) -> EnvFixture {
