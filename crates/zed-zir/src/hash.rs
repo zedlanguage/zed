@@ -410,3 +410,29 @@ pub(crate) fn module_fact(module: &ZirModule, vid: ValueId) -> Result<&EdgeFact,
         count: module.values.len(),
     })
 }
+
+/// Returns the `idx`-th direct child region of `kind` in `O(1)` time.
+pub(crate) fn nth_child_region(module: &ZirModule, kind: NodeKind, idx: usize) -> Option<RegionId> {
+    match kind {
+        NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => (idx == 0).then_some(body),
+        NodeKind::Gamma { branches } => module.gamma_branches(branches)?.get(idx).copied(),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            if idx == 0 {
+                return Some(body);
+            }
+            let slice = module.else_arms(arms).unwrap_or(&[]);
+            if let Some(arm) = slice.get(idx - 1) {
+                Some(arm.handler)
+            } else if idx == slice.len() + 1 {
+                default_arm
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}

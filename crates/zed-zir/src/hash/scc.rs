@@ -1,9 +1,11 @@
 //! Canonical α-invariant tie-breaking for mutually recursive SCCs whose peers
 //! remain indistinguishable under 1-WL body hashing.
 //!
-//! Performs a single `O(k * b)` pass over the SCC to extract each member's
-//! ordered live peer call occurrences and canonically fingerprinted dead-call
-//! edges (`out_edges` / `in_edges`), then dispatches to:
+//! Extracts each SCC member's ordered live peer call occurrences and
+//! canonically fingerprinted dead-call edges (`out_edges` / `in_edges`) in
+//! `O(k * b log b)` time (iterative `O(1)`-cursor region-tree walk plus
+//! `ElseHandle` arm, dead-cone/consumer, and peer-edge sorting), then
+//! dispatches to:
 //! 1. `O(k * b)` single-cycle canonicalization ([`crate::hash::scc_fast`]), or
 //! 2. Exact McKay/nauty individualization-refinement canonicalization
 //!    ([`crate::hash::scc_canon`]), where each Hopcroft/Paige-Tarjan equitable
@@ -13,6 +15,8 @@
 //!    exponential only in worst-case asymmetric high-regularity graphs).
 
 mod dead;
+#[cfg(test)]
+mod dead_tests;
 
 use zed_ds::{DenseMap, Id, NodeId as DsNodeId};
 use zed_hash::{Digest, FastHashMap};

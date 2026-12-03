@@ -1,10 +1,9 @@
-//! Single-pass iterative `O(|N_u| + |E_u|)` dead-callsite fingerprinting and
-//! single-peer dead-cone tracking for tied SCC tie-breaking.
+//! Iterative `O(|N_u| + |E_u| + |C_u|)` dead-callsite traversal with `O(1)`
+//! per-child cursor advance across `Gamma`/`ElseHandle` regions and `O(c log c)`
+//! canonical dead-cone/consumer sorting during finalization.
 //!
-//! Consumes peer-neutral, live-slot-tagged digests produced by
-//! [`RegionHasher::hash_region_tree_peer_neutral`] so remaps, keypaths, edge
-//! facts, region depths, and sorted `ElseHandle` arms share one canonical
-//! implementation with zero duplication.
+//! Consumes peer-neutral, live-slot-tagged digests from
+//! [`RegionHasher::hash_region_tree_peer_neutral`] with zero duplication.
 
 use zed_ds::{DenseMap, Id};
 use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
@@ -12,7 +11,7 @@ use zed_intern::Interner;
 
 use crate::error::ZirError;
 use crate::hash::captures::topo_order_region;
-use crate::hash::{is_order_sensitive, module_inputs, module_outputs};
+use crate::hash::{is_order_sensitive, module_inputs, module_outputs, nth_child_region};
 use crate::hash_region::RegionHasher;
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::keypath_hash::{for_each_keypath_dep, for_each_outputs_keypath_dep};
@@ -141,6 +140,7 @@ struct DeadFrame {
     meta: FrameMeta,
     order: Vec<NodeId>,
     cursor: usize,
+    child_idx: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -163,7 +163,7 @@ struct DeadCallRecord {
     complex: bool,
 }
 
-fn collect_used_outside_region(module: &ZirModule) -> Vec<bool> {
+pub(super) fn collect_used_outside_region(module: &ZirModule) -> Vec<bool> {
     let mut escaped = vec![false; module.values.len()];
     let mark = |use_rid: RegionId, vid: ValueId, out: &mut [bool]| {
         if let Some(def) = module.values.get(vid)
@@ -273,7 +273,7 @@ impl<'b> DeadCollector<'_, 'b> {
         while let Some(frame) = stack.last_mut() {
             if frame.cursor < frame.order.len() {
                 let (nid, meta) = (frame.order[frame.cursor], frame.meta);
-                if let Some((child, role)) = self.next_unvisited_child(nid)? {
+                if let Some((child, role)) = self.next_unvisited_child(nid, &mut frame.child_idx)? {
                     let cslot = self.ctx.live_slot_of(nid);
                     let child_meta = FrameMeta {
                         rid: child,
@@ -285,6 +285,7 @@ impl<'b> DeadCollector<'_, 'b> {
                 }
                 self.process_node(nid, meta)?;
                 frame.cursor += 1;
+                frame.child_idx = 0;
             } else {
                 let meta = frame.meta;
                 stack.pop();
@@ -337,6 +338,7 @@ impl<'b> DeadCollector<'_, 'b> {
             meta,
             order,
             cursor: 0,
+            child_idx: 0,
         });
         Ok(())
     }
@@ -344,46 +346,51 @@ impl<'b> DeadCollector<'_, 'b> {
     fn next_unvisited_child(
         &self,
         nid: NodeId,
+        child_idx: &mut usize,
     ) -> Result<Option<(RegionId, ChildRole<'b>)>, ZirError> {
         let m = self.ctx.module;
         let node = m.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
             node: nid,
             count: m.nodes.len(),
         })?;
-        let todo = |r: RegionId| !self.done_regions.contains(&r);
-        Ok(match node.kind {
-            NodeKind::Lambda { body, .. } => todo(body).then_some((body, ChildRole::Lambda)),
-            NodeKind::Theta { body } => todo(body).then_some((body, ChildRole::Theta)),
+        while let Some((child, role)) = self.nth_child(node.kind, *child_idx) {
+            *child_idx += 1;
+            if !self.done_regions.contains(&child) {
+                return Ok(Some((child, role)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn nth_child(&self, kind: NodeKind, idx: usize) -> Option<(RegionId, ChildRole<'b>)> {
+        let m = self.ctx.module;
+        match kind {
+            NodeKind::Lambda { body, .. } => (idx == 0).then_some((body, ChildRole::Lambda)),
+            NodeKind::Theta { body } => (idx == 0).then_some((body, ChildRole::Theta)),
             NodeKind::Gamma { branches } => m
-                .gamma_branches(branches)
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-                .find(|&(_, &br)| todo(br))
-                .map(|(i, &br)| (br, ChildRole::Gamma(u32::try_from(i).unwrap_or(u32::MAX)))),
+                .gamma_branches(branches)?
+                .get(idx)
+                .map(|&br| (br, ChildRole::Gamma(u32::try_from(idx).unwrap_or(u32::MAX)))),
             NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
             } => {
-                if todo(body) {
-                    Some((body, ChildRole::ElseBody))
-                } else if let Some(arm) = m
-                    .else_arms(arms)
-                    .unwrap_or(&[])
-                    .iter()
-                    .find(|a| todo(a.handler))
-                {
+                if idx == 0 {
+                    return Some((body, ChildRole::ElseBody));
+                }
+                let slice = m.else_arms(arms).unwrap_or(&[]);
+                if let Some(arm) = slice.get(idx - 1) {
                     let atom = self.ctx.interner.resolve_or_empty(arm.atom);
                     Some((arm.handler, ChildRole::ElseArm(atom)))
+                } else if idx == slice.len() + 1 {
+                    default_arm.map(|d| (d, ChildRole::ElseDefault))
                 } else {
-                    default_arm
-                        .filter(|&d| todo(d))
-                        .map(|d| (d, ChildRole::ElseDefault))
+                    None
                 }
             }
             _ => None,
-        })
+        }
     }
 
     fn process_node(&mut self, nid: NodeId, meta: FrameMeta) -> Result<(), ZirError> {
@@ -406,19 +413,13 @@ impl<'b> DeadCollector<'_, 'b> {
         }
 
         if let Some(peer_idx) = self.ctx.dead_peer_callee(node.kind, nid) {
-            self.record_dead_call(peer_idx, meta, nd, combined, inputs, outputs);
+            self.record_dead_call(peer_idx, meta, (nd, combined), (inputs, outputs));
             return Ok(());
         }
         if combined == PeerDep::None {
             return Ok(());
         }
-        let is_ctrl = matches!(
-            node.kind,
-            NodeKind::Gamma { .. }
-                | NodeKind::Theta { .. }
-                | NodeKind::Lambda { .. }
-                | NodeKind::ElseHandle { .. }
-        );
+        let is_ctrl = nth_child_region(m, node.kind, 0).is_some();
         let pure_dead =
             self.ctx.live_slot_of(nid).is_none() && !is_ctrl && !is_order_sensitive(m, nid);
         if let PeerDep::DeadCall(c) = combined
@@ -449,10 +450,8 @@ impl<'b> DeadCollector<'_, 'b> {
         &mut self,
         peer_idx: usize,
         meta: FrameMeta,
-        nd: Digest,
-        combined: PeerDep,
-        inputs: &[ValueId],
-        outputs: &[ValueId],
+        (nd, combined): (Digest, PeerDep),
+        (inputs, outputs): (&[ValueId], &[ValueId]),
     ) {
         let escapes = outputs.iter().any(|&v| self.dead.is_used_outside(v));
         let complex = !meta.uniq || combined != PeerDep::None || escapes;
@@ -488,12 +487,8 @@ impl<'b> DeadCollector<'_, 'b> {
         if let Some(reg) = self.ctx.module.regions.get(rid) {
             let rd = self.ctx.hasher.region_digest(rid).unwrap_or(Digest::ZERO);
             for (idx, &rv) in reg.results.iter().enumerate() {
-                self.mark_consumer(
-                    rv,
-                    esig,
-                    rd,
-                    SLOT_RESULT_BIT | u32::try_from(idx).unwrap_or(0),
-                );
+                let slot = SLOT_RESULT_BIT | u32::try_from(idx).unwrap_or(0);
+                self.mark_consumer(rv, esig, rd, slot);
             }
         }
     }

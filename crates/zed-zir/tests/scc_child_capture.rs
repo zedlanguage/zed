@@ -518,3 +518,73 @@ fn dead_identical_consumer_cone_collapses_and_distinguishes_constants() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn wide_gamma_and_wide_else_handle_tied_scc_cursor_stays_alpha_invariant() -> TestRes {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let one_int = std::slice::from_ref(&int_f);
+    let build = |perm: &[usize],
+                 is_else: bool,
+                 rev_arms: bool|
+     -> Result<(ZirModule, Interner, Vec<FuncId>), ZirError> {
+        let (mut interner, mut b) = (Interner::new(), ModuleBuilder::new());
+        let (fids, rids, ps) = mk_fns(&mut b, &mut interner, "wide", perm, true)?;
+        b.set_entry(fids[0]);
+        for i in 0..3 {
+            let (r, x, cond) = (rids[i], ps[i][0], ps[i][1]);
+            for peer in [(i + 1) % 3, (i + 2) % 3] {
+                let _ =
+                    b.emit_apply(r, ApplyTarget::Direct(fids[peer]), &[x, cond], one_int, sp)?;
+            }
+            if is_else {
+                let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+                b.set_region_results(eb, &[x])?;
+                let ap = [ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)))];
+                let mut arms = Vec::with_capacity(24);
+                for a in 0..24usize {
+                    let idx = if rev_arms { 23 - a } else { a };
+                    let atom = interner.intern(&format!("arm_{idx:02}"));
+                    let (hr, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
+                    let (_, kv) =
+                        b.emit_const(hr, ConstVal::Int(Int::from(idx as i64)), int_f.clone(), sp)?;
+                    b.set_region_results(hr, &[kv])?;
+                    arms.push(ElseArm { atom, handler: hr });
+                }
+                let (def_r, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
+                b.set_region_results(def_r, &[x])?;
+                let (_, out) = b.emit_else_handle(r, eb, &arms, Some(def_r), &[], one_int, sp)?;
+                b.set_region_results(r, &[out[0]])?;
+            } else {
+                let mut brs = Vec::with_capacity(24);
+                for idx in 0..24i64 {
+                    let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+                    let (_, kv) =
+                        b.emit_const(br, ConstVal::Int(Int::from(idx)), int_f.clone(), sp)?;
+                    b.set_region_results(br, &[kv])?;
+                    brs.push(br);
+                }
+                let (_, out) = b.emit_gamma(r, cond, &[], &brs, one_int, sp)?;
+                b.set_region_results(r, &[out[0]])?;
+            }
+        }
+        let m = b.finish();
+        validate_module(&m)?;
+        Ok((m, interner, fids))
+    };
+
+    for is_else in [false, true] {
+        let (m0, i0, f0) = build(&[0, 1, 2], is_else, false)?;
+        let d0 = alpha_hash_module(&m0, &i0)?;
+        let df0 = alpha_hash_func(&m0, f0[0], &i0)?;
+        assert_eq!(df0, alpha_hash_func(&m0, f0[1], &i0)?);
+        assert_eq!(df0, alpha_hash_func(&m0, f0[2], &i0)?);
+        for perm in PERMS_3 {
+            for rev in [false, true] {
+                let (mp, ip, _) = build(&perm, is_else, rev)?;
+                assert_eq!(alpha_hash_module(&mp, &ip)?, d0);
+            }
+        }
+    }
+    Ok(())
+}

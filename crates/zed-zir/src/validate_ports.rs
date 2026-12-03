@@ -1,18 +1,20 @@
 //! Iterative `O(V + E)` port-state typing and single-consumption linearity validation.
 //! Ensures every [`NodeKind::PortCall`] uses linear state tokens without forking,
 //! aliasing, packing, or replaying across `Gamma`, `ElseHandle`, `Theta`, `Lambda`,
-//! `LoadParam`, `Prim`, `Return`, and root `ConstVal::Unit` minting.
+//! direct `Apply`, `LoadParam`, `Prim`, `Return`, and root `ConstVal::Unit` minting.
+
+mod state_graph;
 
 use zed_ds::Id;
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 
+use self::state_graph::{canon_val, compute_region_postorder, propagate_region_states};
 use crate::error::ZirError;
 use crate::facts::ZirType;
 use crate::ir::{
     ConstVal, IdSpan, NodeId, NodeKind, PortOp, RegionId, ValueId, ValueOrigin, ZirModule,
 };
-use crate::validate::for_each_child_region;
 
 const MSG_BAD_IN: &str = "port call input 0 must have type State(_) or root Unit constant";
 const MSG_BAD_OUT: &str = "port call state output must have type State(port)";
@@ -94,107 +96,6 @@ fn is_valid_port_state_input(module: &ZirModule, vid: ValueId) -> bool {
     }
 }
 
-fn add_child_state_edges(
-    m: &ZirModule,
-    child: RegionId,
-    fwd: &[ValueId],
-    outs: &[ValueId],
-    cfg: (usize, usize, bool),
-    adj: &mut [Vec<ValueId>],
-) {
-    let (p_off, r_off, back) = cfg;
-    let creg = &m.regions.as_slice()[child.index()];
-    for (i, &fv) in fwd.iter().enumerate() {
-        if let Some(&pv) = creg.params.get(p_off + i) {
-            adj[fv.index()].push(pv);
-            if m.edge_fact(fv).is_some_and(|f| f.ty == ZirType::Unknown) {
-                adj[pv.index()].push(fv);
-            }
-        }
-    }
-    for (j, &rv) in creg.results.get(r_off..).unwrap_or(&[]).iter().enumerate() {
-        if let Some(&ov) = outs.get(j) {
-            adj[rv.index()].push(ov);
-        }
-        if back && let Some(&pv) = creg.params.get(j) {
-            adj[rv.index()].push(pv);
-        }
-    }
-}
-
-fn propagate_region_states(m: &ZirModule, state: &mut [bool]) {
-    let mut adj = vec![Vec::new(); m.values.len()];
-    for (_, reg) in m.regions.iter_enumerated() {
-        for &nid in &reg.nodes {
-            let ins = m.node_inputs(nid).unwrap_or(&[]);
-            let outs = m.node_outputs(nid).unwrap_or(&[]);
-            match m.nodes.as_slice()[nid.index()].kind {
-                NodeKind::LoadParam { index } => {
-                    if let (Some(&pv), Some(&out)) = (reg.params.get(index as usize), outs.first())
-                    {
-                        adj[pv.index()].push(out);
-                        adj[out.index()].push(pv);
-                    }
-                }
-                NodeKind::Gamma { branches } => {
-                    for &br in m.gamma_branches(branches).unwrap_or(&[]) {
-                        add_child_state_edges(m, br, &ins[1..], outs, (0, 0, false), &mut adj);
-                    }
-                }
-                NodeKind::Theta { body } => {
-                    add_child_state_edges(m, body, ins, outs, (0, 1, true), &mut adj);
-                }
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    add_child_state_edges(m, body, ins, outs, (0, 0, false), &mut adj);
-                    let arms = m.else_arms(arms).unwrap_or(&[]);
-                    for hr in arms.iter().map(|a| a.handler).chain(default_arm) {
-                        add_child_state_edges(m, hr, ins, outs, (1, 0, false), &mut adj);
-                    }
-                }
-                NodeKind::Lambda {
-                    body, param_count, ..
-                } => {
-                    let off = param_count as usize;
-                    add_child_state_edges(m, body, ins, &[], (off, 0, false), &mut adj);
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut work: Vec<ValueId> = state
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &s)| s.then_some(ValueId(u32::try_from(i).unwrap_or(u32::MAX))))
-        .collect();
-    while let Some(u) = work.pop() {
-        for &v in &adj[u.index()] {
-            if !state[v.index()] {
-                state[v.index()] = true;
-                work.push(v);
-            }
-        }
-    }
-}
-
-fn canon_val(module: &ZirModule, vid: ValueId) -> ValueId {
-    if let Some(vdef) = module.values.get(vid)
-        && let ValueOrigin::NodeOutput { node, .. } = vdef.origin
-        && let Some(n) = module.nodes.get(node)
-        && let NodeKind::LoadParam { index } = n.kind
-        && let Some(&pv) = module
-            .regions
-            .get(n.region)
-            .and_then(|r| r.params.get(index as usize))
-    {
-        return pv;
-    }
-    vid
-}
-
 #[derive(Default)]
 struct RegionStateSummary {
     consumed_outer: FastHashSet<LinearToken>,
@@ -230,28 +131,6 @@ pub(crate) fn validate_port_linearity(m: &ZirModule, roots: &[RegionId]) -> Resu
         summaries[rid.index()] = summarize_region(m, rid, &state, &summaries)?;
     }
     Ok(())
-}
-
-fn compute_region_postorder(module: &ZirModule, root_regions: &[RegionId]) -> Vec<RegionId> {
-    let mut post = Vec::with_capacity(module.regions.len());
-    let mut stack: Vec<(RegionId, bool)> = root_regions.iter().rev().map(|&r| (r, false)).collect();
-    while let Some((rid, expanded)) = stack.pop() {
-        if expanded {
-            post.push(rid);
-            continue;
-        }
-        stack.push((rid, true));
-        let start = stack.len();
-        for &nid in &module.regions.as_slice()[rid.index()].nodes {
-            let kind = module.nodes.as_slice()[nid.index()].kind;
-            let _ = for_each_child_region(module, kind, |child, _| {
-                stack.push((child, false));
-                Ok(())
-            });
-        }
-        stack[start..].reverse();
-    }
-    post
 }
 
 #[derive(Clone, Copy)]
@@ -444,15 +323,9 @@ fn check_node_linearity(
             }
             c.consume_all(consumed, child_used(c, body, true, ins, 0)?, MSG_THETA_DUP)?;
         }
-        NodeKind::Lambda { body, .. } => {
-            if let Some(&cap) = ins.iter().find(|&&v| state[v.index()]) {
-                return Err(c.err(cap, MSG_LAM_CAP));
-            }
-            let sub = &c.sums[body.index()];
-            if let Some(&tok) = sub.consumed_outer.iter().chain(&sub.returned_outer).next() {
-                return Err(c.err(tok.error_val(), MSG_LAM_OUTER));
-            }
-        }
+        NodeKind::Lambda {
+            body, param_count, ..
+        } => check_lambda_lin(c, body, param_count, ins)?,
         NodeKind::Prim(_) => {
             if let Some(&v) = ins.iter().find(|&&v| state[v.index()]) {
                 return Err(c.err(v, MSG_PRIM_PACK));
@@ -489,4 +362,40 @@ fn check_else_lin(
         return Err(c.err(tok.error_val(), MSG_ELSE_BOTH));
     }
     c.consume_all(consumed, all_moved, MSG_FORK)
+}
+
+fn check_lambda_lin(
+    c: LinCtx<'_>,
+    body: RegionId,
+    param_count: u32,
+    ins: &[ValueId],
+) -> Result<(), ZirError> {
+    if let Some(&cap) = ins.iter().find(|&&v| c.state[v.index()]) {
+        return Err(c.err(cap, MSG_LAM_CAP));
+    }
+    let cap_off = param_count as usize;
+    let creg = &c.m.regions.as_slice()[body.index()];
+    let sub = &c.sums[body.index()];
+    let bad_cap = creg
+        .params
+        .get(cap_off..)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .find(|&pv| c.state[pv.index()])
+        .or_else(|| {
+            sub.consumed_param_indices
+                .iter()
+                .chain(&sub.returned_param_indices)
+                .copied()
+                .find(|&pidx| pidx >= cap_off)
+                .map(|pidx| creg.params[pidx])
+        });
+    if let Some(pv) = bad_cap {
+        return Err(c.err(pv, MSG_LAM_CAP));
+    }
+    if let Some(&tok) = sub.consumed_outer.iter().chain(&sub.returned_outer).next() {
+        return Err(c.err(tok.error_val(), MSG_LAM_OUTER));
+    }
+    Ok(())
 }

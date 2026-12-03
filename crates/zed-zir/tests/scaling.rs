@@ -1,19 +1,24 @@
+#![forbid(unsafe_code)]
 //! Strict `O(n log n)` 1x-vs-8x scaling tests for `zed-zir` using `zed-benchkit`.
 //!
-//! Asserts `!rep.above_preferred` (`<= 9.0x` CPU work AND allocated heap bytes)
-//! across validation, α-hashing (deep shared DAG + recursive SCC), text/binary
-//! codecs, Perceus RC planning (chain, reuse-pool contention, wide gamma, call
-//! graph), and R3 collections.
+//! Asserts `WorkExpectation::Linear`, `BytesExpectation::MustAllocate`, and
+//! `!rep.above_preferred` (`<= 9.0x` CPU work AND allocated heap bytes) across
+//! validation, α-hashing (deep shared DAG, recursive/tied SCCs, wide `Gamma` and
+//! `ElseHandle` child cursors), text/binary codecs, Perceus RC planning, and R3
+//! collections, plus quadratic and `ExpectZero` negative controls.
 
 use std::error::Error;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, ScalingReport, check_scaling_allocating};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, ScalingReport, WorkExpectation, check_scaling,
+    check_scaling_allocating,
+};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    AliasClass, ApplyTarget, ConstVal, CostHint, DomainSummary, EdgeFact, IntInterval,
+    AliasClass, ApplyTarget, ConstVal, CostHint, DomainSummary, EdgeFact, ElseArm, IntInterval,
     ModuleBuilder, ParamSpec, PrimOp, Purity, RegionKind, ZirError, ZirModule, ZirRemapOp, ZirType,
     alpha_hash_module, decode_binary, decode_text, encode_binary, encode_text, plan_module_rc,
     validate_module, verify_rc_balance,
@@ -120,28 +125,22 @@ fn build_deep_diamond_dag(n: usize) -> (ZirModule, Interner) {
 fn build_recursive_scc_ring(n: usize) -> (ZirModule, Interner) {
     unwrap_built(
         (|| -> Result<_, ZirError> {
-            let mut interner = Interner::new();
-            let sp = Span::synthetic();
-            let int_f = EdgeFact::typed(ZirType::Int);
+            let (mut interner, sp, int_f) = (
+                Interner::new(),
+                Span::synthetic(),
+                EdgeFact::typed(ZirType::Int),
+            );
             let mut b = ModuleBuilder::new();
-            let mut regs = Vec::with_capacity(n);
-            let mut fids = Vec::with_capacity(n);
+            let (fids, rids, ps) = alloc_int_fns(&mut b, &mut interner, "scc", n)?;
             for i in 0..n {
-                let name = interner.intern(&format!("scc_{i}"));
-                let (rid, ps) =
-                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
-                fids.push(b.add_function(name, rid, i == 0, sp)?);
-                regs.push((rid, ps[0]));
-            }
-            b.set_entry(fids[0]);
-            for (i, &(rid, p0)) in regs.iter().enumerate() {
                 let target = ApplyTarget::Direct(fids[(i + 1) % n]);
                 let (_, call) =
-                    b.emit_apply(rid, target, &[p0], std::slice::from_ref(&int_f), sp)?;
+                    b.emit_apply(rids[i], target, &[ps[i]], std::slice::from_ref(&int_f), sp)?;
                 let c = ConstVal::Int(Int::from(i as i64 + 1));
-                let (_, cv) = b.emit_const(rid, c, int_f.clone(), sp)?;
-                let (_, out) = b.emit_prim(rid, PrimOp::Add, &[call[0], cv], int_f.clone(), sp)?;
-                b.set_region_results(rid, &[out])?;
+                let (_, cv) = b.emit_const(rids[i], c, int_f.clone(), sp)?;
+                let (_, out) =
+                    b.emit_prim(rids[i], PrimOp::Add, &[call[0], cv], int_f.clone(), sp)?;
+                b.set_region_results(rids[i], &[out])?;
             }
             Ok((b.finish(), interner))
         })(),
@@ -180,58 +179,148 @@ fn build_many_independent_tied_sccs(m: usize, with_remaps: bool) -> (ZirModule, 
                     let (_, c2) = b.emit_apply(rids[i], prev, &[ps[i]], one_int, sp)?;
                     let (_, diff) =
                         b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
-                    if with_remaps && i == 0 {
-                        let map_f = EdgeFact::typed(ZirType::Map(
-                            Box::new(ZirType::Int),
-                            Box::new(ZirType::Int),
-                        ));
-                        let (_, mv) =
-                            b.emit_prim(rids[i], PrimOp::MapMake, &[], map_f.clone(), sp)?;
-                        let _ = b.emit_unary_remap(
-                            rids[i],
-                            ZirRemapOp::Image,
-                            mv,
-                            None,
-                            false,
-                            None,
-                            map_f,
-                            sp,
-                        )?;
-                    }
                     b.set_region_results(rids[i], &[diff])?;
                 }
+            }
+            if with_remaps {
+                // Keep remaps outside the tied components so 1-WL rank refinement
+                // does not split the 3-cycles before peer-graph canonicalization.
+                let map =
+                    EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+                let (_, root, input) = b.begin_function(
+                    interner.intern("remaps"),
+                    &[ParamSpec::new(map.clone())],
+                    false,
+                    sp,
+                )?;
+                for _ in 0..3 * m {
+                    b.emit_unary_remap(
+                        root,
+                        ZirRemapOp::Image,
+                        input[0],
+                        None,
+                        false,
+                        None,
+                        map.clone(),
+                        sp,
+                    )?;
+                }
+                b.set_region_results(root, &input)?;
             }
             if let Some(entry) = first_entry {
                 b.set_entry(entry);
             }
-            Ok((b.finish(), interner))
+            let module = b.finish();
+            validate_module(&module)?;
+            Ok((module, interner))
         })(),
         || (ZirModule::new(), Interner::new()),
     )
 }
 
+fn build_wide_control_tied_scc(k: usize, is_else: bool) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let (mut interner, sp) = (Interner::new(), Span::synthetic());
+            let (int_f, bool_f) = (
+                EdgeFact::typed(ZirType::Int),
+                EdgeFact::typed(ZirType::Bool),
+            );
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut fs = Vec::with_capacity(3);
+            for j in 0..3 {
+                let name = interner.intern(&format!("wf_{j}"));
+                let specs = [
+                    ParamSpec::new(int_f.clone()),
+                    ParamSpec::new(bool_f.clone()),
+                ];
+                fs.push(b.begin_function(name, &specs, j == 0, sp)?);
+            }
+            b.set_entry(fs[0].0);
+            for &(fid, r, ref p) in &fs {
+                for &(other, _, _) in &fs {
+                    if fid != other {
+                        let _ = b.emit_apply(r, ApplyTarget::Direct(other), p, one_int, sp)?;
+                    }
+                }
+                if is_else {
+                    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+                    b.set_region_results(eb, &[p[0]])?;
+                    let ap = [ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)))];
+                    let mut arms = Vec::with_capacity(k);
+                    for idx in 0..k {
+                        let atom = interner.intern(&format!("e_{idx:04}"));
+                        let (hr, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
+                        b.set_region_results(hr, &[p[0]])?;
+                        arms.push(ElseArm { atom, handler: hr });
+                    }
+                    let (def_r, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
+                    b.set_region_results(def_r, &[p[0]])?;
+                    let (_, v) = b.emit_else_handle(r, eb, &arms, Some(def_r), &[], one_int, sp)?;
+                    b.set_region_results(r, &v)?;
+                } else {
+                    let mut brs = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+                        b.set_region_results(br, &[p[0]])?;
+                        brs.push(br);
+                    }
+                    let (_, v) = b.emit_gamma(r, p[1], &[], &brs, one_int, sp)?;
+                    b.set_region_results(r, &v)?;
+                }
+            }
+            let module = b.finish();
+            validate_module(&module)?;
+            Ok((module, interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
+type IntFnTable = (
+    Vec<zed_zir::FuncId>,
+    Vec<zed_zir::RegionId>,
+    Vec<zed_zir::ValueId>,
+);
+
+fn alloc_int_fns(
+    b: &mut ModuleBuilder,
+    interner: &mut Interner,
+    prefix: &str,
+    k: usize,
+) -> Result<IntFnTable, ZirError> {
+    let sp = Span::synthetic();
+    let pspec = [ParamSpec::new(EdgeFact::typed(ZirType::Int))];
+    let (mut fids, mut rids, mut ps) = (
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+    );
+    for i in 0..k {
+        let name = interner.intern(&format!("{prefix}_{i}"));
+        let (rid, p) = b.create_region(RegionKind::Function, &pspec)?;
+        fids.push(b.add_function(name, rid, i == 0, sp)?);
+        rids.push(rid);
+        ps.push(p[0]);
+    }
+    if let Some(&entry) = fids.first() {
+        b.set_entry(entry);
+    }
+    Ok((fids, rids, ps))
+}
+
 fn build_single_tied_cycle(k: usize) -> (ZirModule, Interner) {
     unwrap_built(
         (|| -> Result<_, ZirError> {
-            let mut interner = Interner::new();
-            let sp = Span::synthetic();
-            let int_f = EdgeFact::typed(ZirType::Int);
+            let (mut interner, sp, int_f) = (
+                Interner::new(),
+                Span::synthetic(),
+                EdgeFact::typed(ZirType::Int),
+            );
             let one_int = std::slice::from_ref(&int_f);
             let mut b = ModuleBuilder::new();
-            let mut fids = Vec::with_capacity(k);
-            let mut rids = Vec::with_capacity(k);
-            let mut ps = Vec::with_capacity(k);
-            for i in 0..k {
-                let name = interner.intern(&format!("tcyc_{i}"));
-                let (rid, p) =
-                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
-                fids.push(b.add_function(name, rid, i == 0, sp)?);
-                rids.push(rid);
-                ps.push(p[0]);
-            }
-            if let Some(&entry) = fids.first() {
-                b.set_entry(entry);
-            }
+            let (fids, rids, ps) = alloc_int_fns(&mut b, &mut interner, "tcyc", k)?;
             for i in 0..k {
                 let next = ApplyTarget::Direct(fids[(i + 1) % k]);
                 let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
@@ -247,71 +336,37 @@ fn build_single_tied_cycle(k: usize) -> (ZirModule, Interner) {
     )
 }
 
-fn build_single_tied_ring_2reg(k: usize) -> (ZirModule, Interner) {
+fn build_tied_ring_2reg(k: usize, change_first_edge: bool) -> (ZirModule, Interner) {
     unwrap_built(
         (|| -> Result<_, ZirError> {
-            let mut interner = Interner::new();
-            let sp = Span::synthetic();
-            let int_f = EdgeFact::typed(ZirType::Int);
+            let (mut interner, sp, int_f) = (
+                Interner::new(),
+                Span::synthetic(),
+                EdgeFact::typed(ZirType::Int),
+            );
             let one_int = std::slice::from_ref(&int_f);
             let mut b = ModuleBuilder::new();
-            let mut fids = Vec::with_capacity(k);
-            let mut rids = Vec::with_capacity(k);
-            let mut ps = Vec::with_capacity(k);
-            for i in 0..k {
-                let name = interner.intern(&format!("tring2_{i}"));
-                let (rid, p) =
-                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
-                fids.push(b.add_function(name, rid, i == 0, sp)?);
-                rids.push(rid);
-                ps.push(p[0]);
-            }
-            if let Some(&entry) = fids.first() {
-                b.set_entry(entry);
-            }
+            let prefix = if change_first_edge {
+                "ring1e"
+            } else {
+                "tring2"
+            };
+            let (fids, rids, ps) = alloc_int_fns(&mut b, &mut interner, prefix, k)?;
             for i in 0..k {
                 let next = ApplyTarget::Direct(fids[(i + 1) % k]);
-                let prev = ApplyTarget::Direct(fids[(i + k - 1) % k]);
+                let alt = if change_first_edge && i == 0 {
+                    2 % k
+                } else {
+                    (i + k - 1) % k
+                };
                 let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
-                let (_, c2) = b.emit_apply(rids[i], prev, &[ps[i]], one_int, sp)?;
-                let (_, out) =
-                    b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
-                b.set_region_results(rids[i], &[out])?;
-            }
-            Ok((b.finish(), interner))
-        })(),
-        || (ZirModule::new(), Interner::new()),
-    )
-}
-
-fn build_ring_with_one_changed_edge(k: usize) -> (ZirModule, Interner) {
-    unwrap_built(
-        (|| -> Result<_, ZirError> {
-            let mut interner = Interner::new();
-            let sp = Span::synthetic();
-            let int_f = EdgeFact::typed(ZirType::Int);
-            let one_int = std::slice::from_ref(&int_f);
-            let mut b = ModuleBuilder::new();
-            let mut fids = Vec::with_capacity(k);
-            let mut rids = Vec::with_capacity(k);
-            let mut ps = Vec::with_capacity(k);
-            for i in 0..k {
-                let name = interner.intern(&format!("ring1e_{i}"));
-                let (rid, p) =
-                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
-                fids.push(b.add_function(name, rid, i == 0, sp)?);
-                rids.push(rid);
-                ps.push(p[0]);
-            }
-            if let Some(&entry) = fids.first() {
-                b.set_entry(entry);
-            }
-            for i in 0..k {
-                let next = ApplyTarget::Direct(fids[(i + 1) % k]);
-                let alt = if i == 0 { 2 % k } else { (i + k - 1) % k };
-                let second = ApplyTarget::Direct(fids[alt]);
-                let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
-                let (_, c2) = b.emit_apply(rids[i], second, &[ps[i]], one_int, sp)?;
+                let (_, c2) = b.emit_apply(
+                    rids[i],
+                    ApplyTarget::Direct(fids[alt]),
+                    &[ps[i]],
+                    one_int,
+                    sp,
+                )?;
                 let (_, out) =
                     b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
                 b.set_region_results(rids[i], &[out])?;
@@ -326,23 +381,14 @@ fn build_distinct_ring_plus_pair(n: usize) -> (ZirModule, Interner) {
     unwrap_built(
         (|| -> Result<_, ZirError> {
             let k = n + 2;
-            let mut interner = Interner::new();
-            let sp = Span::synthetic();
-            let int_f = EdgeFact::typed(ZirType::Int);
+            let (mut interner, sp, int_f) = (
+                Interner::new(),
+                Span::synthetic(),
+                EdgeFact::typed(ZirType::Int),
+            );
             let one_int = std::slice::from_ref(&int_f);
             let mut b = ModuleBuilder::new();
-            let mut fids = Vec::with_capacity(k);
-            let mut rids = Vec::with_capacity(k);
-            let mut ps = Vec::with_capacity(k);
-            for i in 0..k {
-                let name = interner.intern(&format!("dring_{i}"));
-                let (rid, p) =
-                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
-                fids.push(b.add_function(name, rid, i == 0, sp)?);
-                rids.push(rid);
-                ps.push(p[0]);
-            }
-            b.set_entry(fids[0]);
+            let (fids, rids, ps) = alloc_int_fns(&mut b, &mut interner, "dring", k)?;
             for i in 0..n {
                 let next = ApplyTarget::Direct(fids[(i + 1) % n]);
                 let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
@@ -383,53 +429,9 @@ fn build_distinct_ring_plus_pair(n: usize) -> (ZirModule, Interner) {
     )
 }
 
-fn build_dead_call_star(n: usize) -> (ZirModule, Interner) {
-    unwrap_built(
-        (|| -> Result<_, ZirError> {
-            let k = n + 1;
-            let mut interner = Interner::new();
-            let sp = Span::synthetic();
-            let int_f = EdgeFact::typed(ZirType::Int);
-            let one_int = std::slice::from_ref(&int_f);
-            let mut b = ModuleBuilder::new();
-            let mut fids = Vec::with_capacity(k);
-            let mut rids = Vec::with_capacity(k);
-            let mut ps = Vec::with_capacity(k);
-            for i in 0..k {
-                let name = interner.intern(&format!("dstar_{i}"));
-                let (rid, p) =
-                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
-                fids.push(b.add_function(name, rid, i == 0, sp)?);
-                rids.push(rid);
-                ps.push(p[0]);
-            }
-            b.set_entry(fids[0]);
-            for leaf in 1..k {
-                let _ = b.emit_apply(
-                    rids[0],
-                    ApplyTarget::Direct(fids[leaf]),
-                    &[ps[0]],
-                    one_int,
-                    sp,
-                )?;
-                let _ = b.emit_apply(
-                    rids[leaf],
-                    ApplyTarget::Direct(fids[0]),
-                    &[ps[leaf]],
-                    one_int,
-                    sp,
-                )?;
-                b.set_region_results(rids[leaf], &[ps[leaf]])?;
-            }
-            b.set_region_results(rids[0], &[ps[0]])?;
-            Ok((b.finish(), interner))
-        })(),
-        || (ZirModule::new(), Interner::new()),
-    )
-}
-
 #[derive(Clone, Copy)]
 enum DeadStarMode {
+    Plain,
     CompoundAdd,
     GammaBranchConst,
     IdenticalConsumer,
@@ -489,6 +491,9 @@ fn build_dead_star_variant(n: usize, mode: DeadStarMode) -> (ZirModule, Interner
             for leaf in 1..k {
                 let target = ApplyTarget::Direct(fids[leaf]);
                 match mode {
+                    DeadStarMode::Plain => {
+                        let _ = b.emit_apply(call_reg, target, &[x_ref], one_int, sp)?;
+                    }
                     DeadStarMode::CompoundAdd => {
                         let (_, ki) = b.emit_const(
                             call_reg,
@@ -733,7 +738,7 @@ fn build_collections_pipeline(n: usize) -> (ZirModule, Interner) {
     )
 }
 
-fn assert_preferred(rep: &ScalingReport) {
+fn assert_preferred(rep: &ScalingReport) -> Result<(), BenchError> {
     eprintln!(
         "[scaling] {}: n={}..{} metric={:?} work_ratio={:.2}x ({}->{}) bytes_ratio={:.2}x ({}->{})",
         rep.name,
@@ -747,14 +752,17 @@ fn assert_preferred(rep: &ScalingReport) {
         rep.bytes_small,
         rep.bytes_large,
     );
+    rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    rep.assert_bytes(BytesExpectation::MustAllocate)?;
     assert!(
         !rep.above_preferred,
         "{} exceeded 9.0x preferred ceiling: work={:.2}x, bytes={:?}",
         rep.name, rep.work_ratio, rep.bytes_ratio
     );
+    Ok(())
 }
 
-fn run_rc_plan_verified(module: &ZirModule, min_reuses: usize) -> (usize, usize, usize) {
+fn run_rc_plan_verified(module: &ZirModule, min_reuses: usize) -> Option<impl Sized + use<>> {
     let res = plan_module_rc(module);
     assert!(res.is_ok(), "plan_module_rc failed: {:?}", res.err());
     if let Ok(plan) = res {
@@ -764,9 +772,9 @@ fn run_rc_plan_verified(module: &ZirModule, min_reuses: usize) -> (usize, usize,
             counts.2 >= min_reuses,
             "expected >= {min_reuses} TryReuse ops, got {counts:?}"
         );
-        return counts;
+        return Some(plan);
     }
-    (0, 0, 0)
+    None
 }
 
 fn check_alpha_scaling(
@@ -784,7 +792,43 @@ fn check_alpha_scaling(
             assert!(d.is_ok());
             black_box(d.ok())
         },
-    )?);
+    )?)?;
+    Ok(())
+}
+
+fn zir_scaling_negative_controls() -> TestRes {
+    let quad = check_scaling(
+        "zir_quadratic_negative_control",
+        64,
+        3,
+        |n| (0..n as i64).collect::<Vec<_>>(),
+        |xs| {
+            let mut acc = 0i64;
+            for &a in xs {
+                for &b in xs {
+                    acc = acc.wrapping_add(a.wrapping_mul(b));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
+
+    let alloc_rep = check_scaling(
+        "zir_expect_zero_negative_control",
+        128,
+        3,
+        |n| (0..n as i64).collect::<Vec<_>>(),
+        |xs| {
+            let mut out = Vec::with_capacity(xs.len());
+            out.extend_from_slice(xs);
+            black_box(out)
+        },
+    )?;
+    assert!(matches!(
+        alloc_rep.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
     Ok(())
 }
 
@@ -798,11 +842,11 @@ fn zir_scaling_suite() -> TestRes {
         3,
         |n| n,
         |&n| {
-            let (m, _) = build_staged_rvsdg(n);
+            let (m, i) = build_staged_rvsdg(n);
             assert!(validate_module(&m).is_ok());
-            black_box(m.nodes.len())
+            black_box((m, i))
         },
-    )?);
+    )?)?;
     check_alpha_scaling(
         "zir_alpha_hash_deep_shared_dag",
         500,
@@ -816,30 +860,34 @@ fn zir_scaling_suite() -> TestRes {
     check_alpha_scaling("zir_alpha_hash_many_tied_sccs", 64, |m| {
         build_many_independent_tied_sccs(m, false)
     })?;
-    check_alpha_scaling("zir_alpha_hash_many_tied_sccs_with_remaps", 64, |m| {
+    check_alpha_scaling("zir_alpha_hash_many_tied_sccs_with_remaps", 128, |m| {
         build_many_independent_tied_sccs(m, true)
+    })?;
+    check_alpha_scaling("zir_alpha_hash_wide_gamma_tied_scc", 512, |k| {
+        build_wide_control_tied_scc(k, false)
+    })?;
+    check_alpha_scaling("zir_alpha_hash_wide_else_tied_scc", 512, |k| {
+        build_wide_control_tied_scc(k, true)
     })?;
     check_alpha_scaling(
         "zir_alpha_hash_single_tied_cycle",
         125,
         build_single_tied_cycle,
     )?;
-    check_alpha_scaling(
-        "zir_alpha_hash_single_tied_ring_2reg",
-        24,
-        build_single_tied_ring_2reg,
-    )?;
-    check_alpha_scaling(
-        "zir_alpha_hash_ring_with_one_changed_edge",
-        24,
-        build_ring_with_one_changed_edge,
-    )?;
+    check_alpha_scaling("zir_alpha_hash_single_tied_ring_2reg", 24, |k| {
+        build_tied_ring_2reg(k, false)
+    })?;
+    check_alpha_scaling("zir_alpha_hash_ring_with_one_changed_edge", 24, |k| {
+        build_tied_ring_2reg(k, true)
+    })?;
     check_alpha_scaling(
         "zir_alpha_hash_distinct_ring_plus_pair",
         64,
         build_distinct_ring_plus_pair,
     )?;
-    check_alpha_scaling("zir_alpha_hash_dead_call_star", 16, build_dead_call_star)?;
+    check_alpha_scaling("zir_alpha_hash_dead_call_star", 16, |n| {
+        build_dead_star_variant(n, DeadStarMode::Plain)
+    })?;
     check_alpha_scaling("zir_alpha_hash_dead_compound_add", 16, |n| {
         build_dead_star_variant(n, DeadStarMode::CompoundAdd)
     })?;
@@ -858,14 +906,14 @@ fn zir_scaling_suite() -> TestRes {
             let txt = encode_text(m, i);
             assert!(txt.is_ok());
             let mut out_i = Interner::new();
-            let n = txt
-                .ok()
-                .and_then(|t| decode_text(&t, &mut out_i).ok())
-                .map_or(0, |d| d.nodes.len());
-            assert!(n > 0);
-            black_box(n)
+            let txt_s = txt.ok();
+            let dec = txt_s
+                .as_deref()
+                .and_then(|t| decode_text(t, &mut out_i).ok());
+            assert!(dec.as_ref().is_some_and(|d| !d.nodes.is_empty()));
+            black_box((txt_s, dec, out_i))
         },
-    )?);
+    )?)?;
     assert_preferred(&check_scaling_allocating(
         "zir_binary_encode_decode",
         500,
@@ -875,42 +923,45 @@ fn zir_scaling_suite() -> TestRes {
             let bin = encode_binary(m, i);
             assert!(bin.is_ok());
             let mut out_i = Interner::new();
-            let n = bin
-                .ok()
-                .and_then(|bs| decode_binary(&bs, &mut out_i).ok())
-                .map_or(0, |d| d.nodes.len());
-            assert!(n > 0);
-            black_box(n)
+            let bin_b = bin.ok();
+            let dec = bin_b
+                .as_deref()
+                .and_then(|bs| decode_binary(bs, &mut out_i).ok());
+            assert!(dec.as_ref().is_some_and(|d| !d.nodes.is_empty()));
+            black_box((bin_b, dec, out_i))
         },
-    )?);
-    assert_preferred(&check_scaling_allocating(
-        "zir_rc_plan_straight_line_chain",
-        500,
-        3,
-        build_rc_reuse_chain,
-        |m| black_box(run_rc_plan_verified(m, 1)),
-    )?);
+    )?)?;
+    for (name, n, min_r, build) in [
+        (
+            "zir_rc_plan_straight_line_chain",
+            500usize,
+            1usize,
+            build_rc_reuse_chain as fn(usize) -> ZirModule,
+        ),
+        (
+            "zir_rc_plan_wide_gamma_dag",
+            400,
+            0,
+            build_rc_wide_gamma_dag,
+        ),
+        (
+            "zir_rc_plan_apply_call_graph",
+            400,
+            0,
+            build_rc_apply_call_graph,
+        ),
+    ] {
+        assert_preferred(&check_scaling_allocating(name, n, 3, build, |m| {
+            black_box(run_rc_plan_verified(m, min_r))
+        })?)?;
+    }
     assert_preferred(&check_scaling_allocating(
         "zir_rc_reuse_pool_contention",
         500,
         3,
         |n| (build_rc_reuse_pool_contention(n), n),
         |(m, n)| black_box(run_rc_plan_verified(m, *n + *n / 4)),
-    )?);
-    assert_preferred(&check_scaling_allocating(
-        "zir_rc_plan_wide_gamma_dag",
-        400,
-        3,
-        build_rc_wide_gamma_dag,
-        |m| black_box(run_rc_plan_verified(m, 0)),
-    )?);
-    assert_preferred(&check_scaling_allocating(
-        "zir_rc_plan_apply_call_graph",
-        400,
-        3,
-        build_rc_apply_call_graph,
-        |m| black_box(run_rc_plan_verified(m, 0)),
-    )?);
+    )?)?;
     assert_preferred(&check_scaling_allocating(
         "zir_collections_rc_hash_and_codecs",
         250,
@@ -918,18 +969,22 @@ fn zir_scaling_suite() -> TestRes {
         build_collections_pipeline,
         |(m, i)| {
             assert!(validate_module(m).is_ok());
-            let counts = run_rc_plan_verified(m, 0);
-            assert!(alpha_hash_module(m, i).is_ok());
-            if let Ok(bin) = encode_binary(m, i) {
-                let mut i2 = Interner::new();
-                assert!(decode_binary(&bin, &mut i2).is_ok());
-            }
-            if let Ok(txt) = encode_text(m, i) {
-                let mut i3 = Interner::new();
-                assert!(decode_text(&txt, &mut i3).is_ok());
-            }
-            black_box(counts)
+            let plan = run_rc_plan_verified(m, 0);
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            let bin = encode_binary(m, i).ok();
+            let mut i2 = Interner::new();
+            let bin_dec = bin
+                .as_deref()
+                .and_then(|bs| decode_binary(bs, &mut i2).ok());
+            assert!(bin_dec.is_some());
+            let txt = encode_text(m, i).ok();
+            let mut i3 = Interner::new();
+            let txt_dec = txt.as_deref().and_then(|ts| decode_text(ts, &mut i3).ok());
+            assert!(txt_dec.is_some());
+            black_box((plan, d.ok(), bin, bin_dec, i2, txt, txt_dec, i3))
         },
-    )?);
+    )?)?;
+    zir_scaling_negative_controls()?;
     Ok(())
 }

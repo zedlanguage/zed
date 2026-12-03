@@ -6,7 +6,9 @@ use zed_intern::Interner;
 
 use crate::error::ZirError;
 use crate::hash::captures::{build_control_capture_deps, topo_order_region};
-use crate::hash::{is_order_sensitive, module_fact, module_inputs, module_outputs, module_value};
+use crate::hash::{
+    is_order_sensitive, module_fact, module_inputs, module_outputs, module_value, nth_child_region,
+};
 use crate::hash_facts::{NodeHashCtx, hash_edge_fact, hash_node_kind, hash_region_kind};
 use crate::ir::{FuncId, NodeId, Region, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::keypath::ValueKeyPath;
@@ -14,7 +16,6 @@ use crate::keypath_hash::{
     build_keypath_index, for_each_keypath_dep, for_each_outputs_keypath_dep, hash_value_keypath,
 };
 use crate::remap_hash::{build_remap_index, hash_node_remap};
-use crate::validate::for_each_child_region;
 
 const TAG_REGION: u8 = 0x20;
 const TAG_PARAM: u8 = 0x30;
@@ -26,6 +27,7 @@ struct HashFrame {
     depth: u32,
     order: Vec<NodeId>,
     cursor: usize,
+    child_idx: usize,
 }
 
 /// Optional per-node canonical live-walk tags mixed into node digests during
@@ -167,12 +169,13 @@ impl<'a> RegionHasher<'a> {
             if frame.cursor < frame.order.len() {
                 let nid = frame.order[frame.cursor];
                 let depth = frame.depth;
-                if let Some(child) = self.next_unhashed_child(nid)? {
+                if let Some(child) = self.next_unhashed_child(nid, &mut frame.child_idx)? {
                     self.push_region_frame(child, depth + 1, &mut stack)?;
                     continue;
                 }
                 self.hash_node(nid, func_digests, scc_ranks, current_func, live_tag)?;
                 frame.cursor += 1;
+                frame.child_idx = 0;
             } else {
                 let rid = frame.rid;
                 let order = std::mem::take(&mut frame.order);
@@ -238,6 +241,7 @@ impl<'a> RegionHasher<'a> {
             depth,
             order,
             cursor: 0,
+            child_idx: 0,
         });
         Ok(())
     }
@@ -289,23 +293,23 @@ impl<'a> RegionHasher<'a> {
         Ok(())
     }
 
-    fn next_unhashed_child(&self, nid: NodeId) -> Result<Option<RegionId>, ZirError> {
-        let node = self
-            .module
-            .nodes
-            .get(nid)
-            .ok_or(ZirError::NodeOutOfBounds {
-                node: nid,
-                count: self.module.nodes.len(),
-            })?;
-        let mut next = None;
-        for_each_child_region(self.module, node.kind, |child, _| {
-            if next.is_none() && !self.region_digests.contains_key(child) {
-                next = Some(child);
-            }
-            Ok(())
+    fn next_unhashed_child(
+        &self,
+        nid: NodeId,
+        child_idx: &mut usize,
+    ) -> Result<Option<RegionId>, ZirError> {
+        let m = self.module;
+        let node = m.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
+            node: nid,
+            count: m.nodes.len(),
         })?;
-        Ok(next)
+        while let Some(child) = nth_child_region(m, node.kind, *child_idx) {
+            *child_idx += 1;
+            if !self.region_digests.contains_key(child) {
+                return Ok(Some(child));
+            }
+        }
+        Ok(None)
     }
 
     fn hash_node(

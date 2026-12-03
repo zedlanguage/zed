@@ -182,7 +182,11 @@ fn nested_state_types_and_caller_order_rejections() -> TestRes {
         let main_sym = interner.intern("main");
         let (efid, erid, eps) = b.begin_function(
             main_sym,
-            &[ParamSpec::new(f_unk()), ParamSpec::new(f_unk())],
+            &[
+                ParamSpec::new(f_unk()),
+                ParamSpec::new(f_unk()),
+                ParamSpec::new(f_unk()),
+            ],
             true,
             sp(),
         )?;
@@ -197,7 +201,7 @@ fn nested_state_types_and_caller_order_rejections() -> TestRes {
         let (c2, m2) = b.emit_apply(
             erid,
             ApplyTarget::Direct(mfid),
-            &[m1[0], eps[1]],
+            &[m1[0], eps[2]],
             &[f_unk()],
             sp(),
         )?;
