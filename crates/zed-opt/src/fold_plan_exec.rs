@@ -16,6 +16,19 @@ use crate::fold_plan::{
     AccumulatorSide, FoldCarrier, FoldPlan, FoldPlanError, FoldPolicy, MonoidOp,
 };
 use crate::fold_plan_exact::ExactF64Accumulator;
+pub use crate::fold_plan_f32::{CanonicalF32Tree, fold_f32};
+
+/// Returns `true` iff canonical-tree / unordered execution reverses leaf order
+/// and places `init` on the right (`AccumulatorSide::Right` with a
+/// non-commutative combiner).
+///
+/// Shared by [`execute_plan`], [`fold_f64`], and [`fold_f32`]: commutative
+/// combiners (including IEEE `f64`/`f32` `+`, `*`, `min`, `max`) keep forward
+/// leaf order so irregular trees stay bit-identical across all executors.
+#[must_use]
+pub const fn canonical_tree_reverses(plan: &FoldPlan) -> bool {
+    matches!(plan.side, AccumulatorSide::Right) && !plan.spec.props.commutative
+}
 
 /// Maximum tree height tracked by the fixed-capacity `f64` reducers (`n < 2^64`).
 const MAX_HEIGHT: usize = 64;
@@ -161,7 +174,8 @@ pub fn execute_plan<T, E>(
             Ok(acc)
         }
         FoldPolicy::CanonicalTree | FoldPolicy::UnorderedAssociative => {
-            if right {
+            let reverse = canonical_tree_reverses(plan);
+            if reverse {
                 items.reverse();
             }
             let reduced =
@@ -169,7 +183,7 @@ pub fn execute_plan<T, E>(
             match (init, reduced) {
                 (None, r) => Ok(r),
                 (Some(i), None) => Ok(Some(i)),
-                (Some(i), Some(r)) if right => {
+                (Some(i), Some(r)) if reverse => {
                     combine(r, i).map(Some).map_err(FoldExecError::Combine)
                 }
                 (Some(i), Some(r)) => combine(i, r).map(Some).map_err(FoldExecError::Combine),

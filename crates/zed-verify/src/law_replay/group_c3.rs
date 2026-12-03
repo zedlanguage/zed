@@ -22,46 +22,37 @@ pub(crate) fn replay_failure_bubbling(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    let rids: Vec<RegionId> = module.regions.iter_enumerated().map(|(r, _)| r).collect();
-    for rid in rids {
-        let nodes = module
-            .regions
-            .get(rid)
-            .map(|r| r.nodes.clone())
-            .unwrap_or_default();
-        for nid in nodes {
-            if !batch.can_fire_one(nid) {
-                continue;
-            }
-            let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-            let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
-            if outputs.len() != 1 {
-                continue;
-            }
-            let Some((fail_idx, fail_val, fail_sym)) =
-                inputs.iter().enumerate().find_map(|(i, &v)| {
-                    let rv = batch.resolve(v);
-                    static_failure_atom(module, idx, rv).map(|sym| (i, rv, sym))
-                })
-            else {
-                continue;
-            };
-            let fail_is_bare = is_bare_const_atom(module, idx, fail_val, fail_sym);
-            let siblings_safe = inputs.iter().enumerate().all(|(j, &v)| {
-                if j == fail_idx {
-                    return true;
-                }
-                let rv = batch.resolve(v);
-                value_non_atom_pure(module, idx, rv)
-                    || (fail_is_bare && is_bare_const_atom(module, idx, rv, fail_sym))
-            });
-            if is_hard_bubbling_boundary(module, idx, nid, fail_idx) || !siblings_safe {
-                continue;
-            }
-            batch.substitute(outputs[0], fail_val);
-            batch.mark_dead(nid);
-            batch.mark_covered(nid);
+    let matched = batch.matched_nodes.clone();
+    for nid in matched {
+        if !batch.can_fire_one(nid) {
+            continue;
         }
+        let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+        let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
+        if outputs.len() != 1 {
+            continue;
+        }
+        let Some((fail_idx, fail_val, fail_sym)) = inputs.iter().enumerate().find_map(|(i, &v)| {
+            let rv = batch.resolve(v);
+            static_failure_atom(module, idx, rv).map(|sym| (i, rv, sym))
+        }) else {
+            continue;
+        };
+        let fail_is_bare = is_bare_const_atom(module, idx, fail_val, fail_sym);
+        let siblings_safe = inputs.iter().enumerate().all(|(j, &v)| {
+            if j == fail_idx {
+                return true;
+            }
+            let rv = batch.resolve(v);
+            value_non_atom_pure(module, idx, rv)
+                || (fail_is_bare && is_bare_const_atom(module, idx, rv, fail_sym))
+        });
+        if is_hard_bubbling_boundary(module, idx, nid, fail_idx) || !siblings_safe {
+            continue;
+        }
+        batch.substitute(outputs[0], fail_val);
+        batch.mark_dead(nid);
+        batch.mark_covered(nid);
     }
 }
 
@@ -77,16 +68,15 @@ pub(crate) fn replay_else_recovery(
     batch: &mut ReplayBatch,
 ) {
     let mut else_nodes = Vec::new();
-    for (rid, reg) in module.regions.iter_enumerated() {
-        for &nid in &reg.nodes {
-            if let Some(NodeKind::ElseHandle {
+    for &nid in &batch.matched_nodes {
+        if let Some(node) = module.nodes.get(nid)
+            && let NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
-            }) = module.nodes.get(nid).map(|n| n.kind)
-            {
-                else_nodes.push((rid, nid, body, arms, default_arm));
-            }
+            } = node.kind
+        {
+            else_nodes.push((node.region, nid, body, arms, default_arm));
         }
     }
     for (rid, nid, body, arms, default_arm) in else_nodes {
@@ -161,11 +151,11 @@ pub(crate) fn replay_conditional_commuting(
 
 fn replay_const_gamma_elim(module: &mut ZirModule, idx: &ReplayIndex, batch: &mut ReplayBatch) {
     let mut gammas = Vec::new();
-    for (rid, reg) in module.regions.iter_enumerated() {
-        for &nid in &reg.nodes {
-            if let Some(NodeKind::Gamma { branches }) = module.nodes.get(nid).map(|n| n.kind) {
-                gammas.push((rid, nid, branches));
-            }
+    for &nid in &batch.matched_nodes {
+        if let Some(node) = module.nodes.get(nid)
+            && let NodeKind::Gamma { branches } = node.kind
+        {
+            gammas.push((node.region, nid, branches));
         }
     }
     for (rid, nid, branches) in gammas {
@@ -206,17 +196,12 @@ fn replay_strict_context_commute(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    let rids: Vec<RegionId> = module.regions.iter_enumerated().map(|(r, _)| r).collect();
-    for rid in rids {
-        let nodes = module
-            .regions
-            .get(rid)
-            .map(|r| r.nodes.clone())
-            .unwrap_or_default();
-        for e_nid in nodes {
-            if !batch.can_fire_one(e_nid) {
-                continue;
-            }
+    let matched = batch.matched_nodes.clone();
+    for e_nid in matched {
+        if !batch.can_fire_one(e_nid) {
+            continue;
+        }
+        if let Some(rid) = module.nodes.get(e_nid).map(|n| n.region) {
             try_commute_context_one(module, idx, batch, rid, e_nid);
         }
     }
@@ -247,10 +232,17 @@ fn try_commute_context_one(
     if !batch.can_fire_pair(e_nid, g_nid) {
         return;
     }
+    let g_in = module.node_inputs(g_nid).unwrap_or(&[]).to_vec();
+    let sel_ok = g_in
+        .first()
+        .is_some_and(|&sel| value_non_atom_pure(module, idx, sel));
     let extra_ok = e_in.iter().enumerate().all(|(i, &v)| {
-        i == g_pos || idx.const_of(module, v).is_some() || idx.producer(v).is_none()
+        i == g_pos
+            || ((idx.const_of(module, v).is_some() || idx.producer(v).is_none())
+                && value_non_atom_pure(module, idx, v))
     });
-    if !extra_ok
+    if !sel_ok
+        || !extra_ok
         || is_hard_bubbling_boundary(module, idx, e_nid, g_pos)
         || !brs
             .iter()
@@ -259,7 +251,6 @@ fn try_commute_context_one(
     {
         return;
     }
-    let g_in = module.node_inputs(g_nid).unwrap_or(&[]).to_vec();
     let out_fact = module.edge_fact(e_out[0]).cloned().unwrap_or_default();
     let (sp_e, sp_g) = (node_span(module, e_nid), node_span(module, g_nid));
     let br_start = u32::try_from(module.region_pool.len()).unwrap_or(u32::MAX);

@@ -537,12 +537,12 @@ fn remaining_law_subcases_scans_joins_lookups_ports_and_sorts() -> TestResult {
     let p_le = emit_cmp_lam(&mut bd, rd, PrimOp::Le, 2)?;
     let p_ge = emit_cmp_lam(&mut bd, rd, PrimOp::Ge, 2)?;
     let p_false = emit_const_bool_lam(&mut bd, rd, false)?;
-    let (da1, da1v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_eq], f_arr_int(), sp())?;
-    let (da2, da2v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_ne], f_arr_int(), sp())?;
-    let (da3, da3v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_lt], f_arr_int(), sp())?;
-    let (da4, da4v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_le], f_arr_int(), sp())?;
-    let (da5, da5v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_ge], f_arr_int(), sp())?;
-    let (da6, da6v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_false], f_arr_int(), sp())?;
+    let (da1, da1v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_eq], f_map_int(), sp())?;
+    let (da2, da2v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_ne], f_map_int(), sp())?;
+    let (da3, da3v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_lt], f_map_int(), sp())?;
+    let (da4, da4v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_le], f_map_int(), sp())?;
+    let (da5, da5v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_ge], f_map_int(), sp())?;
+    let (da6, da6v) = bd.emit_prim(rd, PrimOp::Discard, &[a3, p_false], f_map_int(), sp())?;
     let (_, empty_m) = bd.emit_prim(rd, PrimOp::MapMake, &[], f_map_int(), sp())?;
     let (_, fl_ranti) = bd.emit_const(rd, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let (_, fl_lanti) = bd.emit_const(rd, ConstVal::Int(Int::from(1)), f_int(), sp())?;
@@ -594,7 +594,7 @@ fn remaining_law_subcases_scans_joins_lookups_ports_and_sorts() -> TestResult {
         EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
         sp(),
     )?;
-    let (_, g_rng_inc) = bd.emit_prim(rd, PrimOp::RangeGet, &[rng_inc, c3], f_int(), sp())?;
+    let (_, g_rng_inc) = bd.emit_prim(rd, PrimOp::RangeGet, &[rng_inc, c2], f_int(), sp())?;
     // Law 26: idempotent SeqSort + Case C SeqSort(Reindex(unsorted, +1)) + Law 27 ELIDE_NOOP
     let (_, asc) = bd.emit_const(rd, ConstVal::Int(Int::zero()), f_int(), sp())?;
     let (_, elide) = bd.emit_const(rd, ConstVal::Int(Int::from(8)), f_int(), sp())?;

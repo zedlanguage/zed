@@ -11,7 +11,7 @@ use super::analyze::{AnalyzedNode, AppShape, LoopRole, analyze_cert_node};
 use super::compact::compact_module_with_node_map;
 use super::emit_stages::ProducerStage;
 use super::index::{EditBatch, VerifyIndex};
-use super::prune::prune_orphaned_pure_defs;
+use super::prune::{downgrade_shared_container_aliases, prune_orphaned_pure_defs};
 use super::replay_horiz::replay_horizontal;
 use super::replay_vert::replay_vertical;
 use super::{FuseCheckContext, FuseCheckError};
@@ -93,7 +93,8 @@ pub(crate) fn finish_replay(
     step_idx: usize,
 ) -> Result<ReplayedFusion, FuseCheckError> {
     prune_orphaned_pure_defs(module, batch);
-    let (compacted, node_map) = compact_module_with_node_map(module, batch);
+    let (mut compacted, node_map) = compact_module_with_node_map(module, batch);
+    downgrade_shared_container_aliases(&mut compacted);
     let mut fused_thetas = Vec::with_capacity(pre_thetas.len());
     let mut expected_slot_unique = Vec::with_capacity(pre_thetas.len());
     for (pre_tn, slot_u) in pre_thetas {

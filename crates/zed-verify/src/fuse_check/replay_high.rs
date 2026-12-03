@@ -1,8 +1,12 @@
 //! High-ZIR consumer vertical fusion replay (`PrefixScan`, `Group`, `Reindex`,
 //! `Discard`) backing [`super::replay_vert`].
 
+use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{AliasClass, EdgeFact, NodeId, PrimOp, ValueId, ZirModule, ZirType};
+use zed_zir::{
+    AliasClass, EdgeFact, NodeId, NodeRemapInfo, PrimOp, ValueId, ZirModule, ZirType,
+    ZirWitnessDetail,
+};
 
 use super::FuseCheckError;
 use super::analyze::{HighNode, HighOp};
@@ -193,7 +197,16 @@ fn prepare_high_reindex<'a>(
         affine_stride_ok: flags.linear_stride_eligible,
         is_array_out: matches!(hn.out_fact.ty, ZirType::Array(_)),
     });
-    prepare_high_appender(module, batch, hn, chain.order_preserving, true, true, span)
+    let allow_array_out = chain.index_preserving && reindex_is_dense_identity(info);
+    prepare_high_appender(
+        module,
+        batch,
+        hn,
+        chain.order_preserving,
+        true,
+        allow_array_out,
+        span,
+    )
 }
 
 fn prepare_high_discard<'a>(
@@ -320,7 +333,7 @@ fn prepare_high_appender<'a>(
     let is_map_out = match &hn.out_fact.ty {
         ZirType::Map(_, _) if key_valid => true,
         ZirType::Array(_) if allow_array_out && order_preserving => false,
-        ZirType::Array(_) if allow_array_out => {
+        ZirType::Array(_) if !order_preserving => {
             return Err(FuseCheckError::OrderViolation {
                 producer: hn.node,
                 consumer: hn.node,
@@ -359,4 +372,14 @@ fn prepare_high_appender<'a>(
         0,
         true,
     ))
+}
+
+fn reindex_is_dense_identity(info: &NodeRemapInfo) -> bool {
+    info.cert.as_ref().is_some_and(|c| match &c.detail {
+        ZirWitnessDetail::Identity => true,
+        ZirWitnessDetail::MonotoneIntAffine { slope, offset } => {
+            *slope == Int::one() && offset.is_zero()
+        }
+        _ => false,
+    })
 }

@@ -713,6 +713,40 @@ fn replay_laws_10_11_and_multi_step_chain_without_intermediates() -> TestResult 
     let (d3n, _) = b11.emit_prim(r11, PrimOp::Div, &[ps11[0], ps11[2]], f_int(), sp())?;
     b11.set_region_results(r11, &[ps11[0]])?;
 
+    let b11_mod = b11.finish();
+    let mut s1_b = ModuleBuilder::new();
+    let (sf1, sr1, sps1) = s1_b.begin_function(
+        interner.intern("l11"),
+        &[
+            ParamSpec::new(f_int()),
+            ParamSpec::new(pos_iv.clone()),
+            ParamSpec::new(neg_iv.clone()),
+        ],
+        true,
+        sp(),
+    )?;
+    s1_b.set_entry(sf1);
+    let (d2_s1, _) = s1_b.emit_prim(sr1, PrimOp::Mod, &[sps1[0], sps1[1]], f_int(), sp())?;
+    let (_, _) = s1_b.emit_prim(sr1, PrimOp::Div, &[sps1[0], sps1[2]], f_int(), sp())?;
+    s1_b.set_region_results(sr1, &[sps1[0]])?;
+    let s1_mod = s1_b.finish();
+
+    let mut s2_b = ModuleBuilder::new();
+    let (sf2, sr2, sps2) = s2_b.begin_function(
+        interner.intern("l11"),
+        &[
+            ParamSpec::new(f_int()),
+            ParamSpec::new(pos_iv.clone()),
+            ParamSpec::new(neg_iv.clone()),
+        ],
+        true,
+        sp(),
+    )?;
+    s2_b.set_entry(sf2);
+    let (d3_s2, _) = s2_b.emit_prim(sr2, PrimOp::Div, &[sps2[0], sps2[2]], f_int(), sp())?;
+    s2_b.set_region_results(sr2, &[sps2[0]])?;
+    let s2_mod = s2_b.finish();
+
     let mut a11 = ModuleBuilder::new();
     let (af11, ar11, aps11) = a11.begin_function(
         interner.intern("l11"),
@@ -726,15 +760,69 @@ fn replay_laws_10_11_and_multi_step_chain_without_intermediates() -> TestResult 
     )?;
     a11.set_entry(af11);
     a11.set_region_results(ar11, &[aps11[0]])?;
-    check_single_step(
-        &b11.finish(),
-        &a11.finish(),
-        AlgebraLawId::DeadPruning,
-        vec![c3n.0, d1n.0, d2n.0, d3n.0],
-        Some(nonzero_witness(3)),
-        &interner,
-        &ctx,
-    )?;
+    let a11_mod = a11.finish();
+    let (hb11, hs1, hs2, ha11) = (
+        alpha_hash_module(&b11_mod, &interner)?,
+        alpha_hash_module(&s1_mod, &interner)?,
+        alpha_hash_module(&s2_mod, &interner)?,
+        alpha_hash_module(&a11_mod, &interner)?,
+    );
+    // Negative control: packing 3 distinct linear obligations into 1 witness MUST be rejected!
+    assert!(matches!(
+        replay_law_step(
+            &b11_mod,
+            &a11_mod,
+            &RewriteStep {
+                before: hb11,
+                after: ha11,
+                matched: vec![c3n.0, d1n.0, d2n.0, d3n.0],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::DeadPruning,
+                    side: Some(nonzero_witness(3)),
+                },
+            },
+            &interner,
+            &ctx,
+        ),
+        Err(zed_verify::LawReplayError::LinearWitnessMismatch { .. })
+    ));
+    let l11_cert = VerifyCert {
+        initial: hb11,
+        final_addr: ha11,
+        steps: vec![
+            RewriteStep {
+                before: hb11,
+                after: hs1,
+                matched: vec![c3n.0, d1n.0],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::DeadPruning,
+                    side: Some(nonzero_witness(3)),
+                },
+            },
+            RewriteStep {
+                before: hs1,
+                after: hs2,
+                matched: vec![d2_s1.0],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::DeadPruning,
+                    side: Some(nonzero_witness(2)),
+                },
+            },
+            RewriteStep {
+                before: hs2,
+                after: ha11,
+                matched: vec![d3_s2.0],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::DeadPruning,
+                    side: Some(nonzero_witness(-3)),
+                },
+            },
+        ],
+    };
+    assert_eq!(
+        replay_law_cert(&b11_mod, &a11_mod, &l11_cert, &interner, &ctx)?,
+        Grade::Proved
+    );
 
     // Multi-step chain WITHOUT intermediate snapshots: IdentityReindex -> DeadPruning
     let mut mb = ModuleBuilder::new();

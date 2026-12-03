@@ -21,7 +21,7 @@ pub(crate) fn replay_gen_unfolding_peel(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::PrefixScan) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::PrefixScan) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -178,7 +178,7 @@ pub(crate) fn replay_gen_key_only_split(
         PrimOp::SetLen,
         PrimOp::RangeLen,
     ] {
-        for (rid, nid) in collect_prim_nodes(module, op) {
+        for (rid, nid) in collect_prim_nodes(module, batch, op) {
             if !batch.can_fire_one(nid) {
                 continue;
             }

@@ -1,6 +1,6 @@
 //! Group B2 law replay (Laws 10–11): `MapReduceFusion` and demand-honest `DeadPruning`.
 
-use zed_ds::Id;
+use zed_hash::FxHashMap;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
@@ -16,6 +16,7 @@ use super::index::{
 };
 use super::monoid::{const_i64, nonzero_int_problem};
 
+const SCAN_STRATEGY_MASK: i64 = 3 << 2;
 const SCAN_FAST_OP_MASK: i64 = 0x1F << 5;
 
 /// Law 10 (`MapReduceFusion`):
@@ -25,7 +26,7 @@ pub(crate) fn replay_map_reduce_fusion(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::PrefixScan) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::PrefixScan) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -65,6 +66,9 @@ fn try_map_reduce_one(
     if !eligible {
         return;
     }
+    let Some(orig_flags) = const_i64(module, idx, inputs[1]) else {
+        return;
+    };
     let site = EmitSite::before(rid, nid, node_span(module, nid));
     let fused_step = emit_fused_step_lambda(
         module,
@@ -73,7 +77,10 @@ fn try_map_reduce_one(
         (r_in[2], inputs[2]),
         node_span(module, r_nid),
     );
-    let raw_flags = const_i64(module, idx, inputs[1]).unwrap_or(0) & !SCAN_FAST_OP_MASK;
+    let mut raw_flags = orig_flags & !SCAN_FAST_OP_MASK;
+    if !is_identity_lambda(module, idx, r_in[2]) {
+        raw_flags &= !SCAN_STRATEGY_MASK;
+    }
     let (_, flags_v) = batch.emit_const(
         module,
         site,
@@ -142,51 +149,42 @@ pub(crate) fn replay_dead_pruning(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    let mut live_uses = idx.use_counts.clone();
-    for rid_raw in (0..module.regions.len()).rev() {
-        let rid = RegionId(u32::try_from(rid_raw).unwrap_or(u32::MAX));
-        let nodes = module
-            .regions
-            .get(rid)
-            .map(|r| r.nodes.clone())
-            .unwrap_or_default();
-        for &nid in nodes.iter().rev() {
-            if !batch.can_fire_one(nid) {
-                continue;
-            }
-            let Some(node) = module.nodes.get(nid) else {
+    let mut use_dec: FxHashMap<ValueId, u32> = FxHashMap::default();
+    let matched = batch.matched_nodes.clone();
+    for &nid in matched.iter().rev() {
+        if !batch.can_fire_one(nid) {
+            continue;
+        }
+        let Some(node) = module.nodes.get(nid) else {
+            continue;
+        };
+        if matches!(node.kind, NodeKind::Return | NodeKind::PortCall { .. }) {
+            continue;
+        }
+        let outputs = module.node_outputs(nid).unwrap_or(&[]);
+        let still_used = outputs.iter().any(|&v| {
+            idx.use_count(v)
+                .saturating_sub(use_dec.get(&v).copied().unwrap_or(0))
+                > 0
+        });
+        if outputs.is_empty() || still_used || !is_pure_total_node(module, idx, nid) {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::Prim(PrimOp::Div | PrimOp::Mod)) {
+            let Some(prob) = module
+                .node_inputs(nid)
+                .and_then(|ins| ins.get(1).copied())
+                .and_then(|d| proved_nonzero_int(module, idx, d))
+                .and_then(|nz| nonzero_int_problem(&nz))
+            else {
                 continue;
             };
-            if matches!(node.kind, NodeKind::Return | NodeKind::PortCall { .. }) {
-                continue;
-            }
-            let outputs = module.node_outputs(nid).unwrap_or(&[]);
-            if outputs.is_empty()
-                || outputs
-                    .iter()
-                    .any(|&v| live_uses.get(v.index()).copied().unwrap_or(0) > 0)
-                || !is_pure_total_node(module, idx, nid)
-            {
-                continue;
-            }
-            if matches!(node.kind, NodeKind::Prim(PrimOp::Div | PrimOp::Mod)) {
-                let Some(prob) = module
-                    .node_inputs(nid)
-                    .and_then(|ins| ins.get(1).copied())
-                    .and_then(|d| proved_nonzero_int(module, idx, d))
-                    .and_then(|nz| nonzero_int_problem(&nz))
-                else {
-                    continue;
-                };
-                batch.require_linear(prob);
-            }
-            for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-                if let Some(slot) = live_uses.get_mut(inp.index()) {
-                    *slot = slot.saturating_sub(1);
-                }
-            }
-            batch.mark_dead(nid);
-            batch.mark_covered(nid);
+            batch.require_linear(prob);
         }
+        for &inp in module.node_inputs(nid).unwrap_or(&[]) {
+            *use_dec.entry(inp).or_insert(0) += 1;
+        }
+        batch.mark_dead(nid);
+        batch.mark_covered(nid);
     }
 }

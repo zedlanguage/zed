@@ -1,6 +1,7 @@
 //! Strictly `O(V + E)` iterative two-pass RVSDG compactor for law replay.
 
 use zed_ds::Id;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_zir::{
     AliasClass, EdgeFact, ElseArm, FuncDef, IdSpan, KeyPath, KeyStep, Node, NodeId, NodeKind,
     Region, RegionId, ValueDef, ValueId, ValueKeyPath, ValueOrigin, ZirModule,
@@ -66,35 +67,34 @@ fn splice_insertions(module: &mut ZirModule, insertions: &[(RegionId, NodeId, No
     }
 }
 
-fn flatten_substitutions(subst: &mut [Option<ValueId>]) {
+pub(crate) fn flatten_substitutions(subst: &mut FxHashMap<ValueId, ValueId>) {
     let limit = subst.len();
-    let mut done = vec![false; limit];
+    let keys: Vec<ValueId> = subst.keys().copied().collect();
+    let mut done: FxHashSet<ValueId> = FxHashSet::default();
     let mut trail = Vec::new();
-    for start in 0..limit {
-        if done[start] {
+    for start in keys {
+        if done.contains(&start) {
             continue;
         }
-        let Some(mut cur) = subst[start] else {
-            done[start] = true;
+        let Some(mut cur) = subst.get(&start).copied() else {
             continue;
         };
         trail.clear();
         trail.push(start);
-        while let Some(next) = subst.get(cur.index()).copied().flatten() {
-            let ci = cur.index();
-            if done[ci] {
+        while let Some(&next) = subst.get(&cur) {
+            if done.contains(&cur) {
                 cur = next;
                 break;
             }
             if next == cur || trail.len() >= limit {
                 break;
             }
-            trail.push(ci);
+            trail.push(cur);
             cur = next;
         }
-        for &idx in &trail {
-            subst[idx] = Some(cur);
-            done[idx] = true;
+        for &vid in &trail {
+            subst.insert(vid, cur);
+            done.insert(vid);
         }
     }
 }
@@ -272,7 +272,7 @@ fn materialize_regions_and_nodes(
     out: &mut ZirModule,
 ) {
     let map_val = |v: ValueId| -> ValueId {
-        let resolved = batch.subst.get(v.index()).copied().flatten().unwrap_or(v);
+        let resolved = batch.subst.get(&v).copied().unwrap_or(v);
         maps.value_map
             .get(resolved.index())
             .copied()
@@ -406,7 +406,7 @@ fn remap_metadata(
     }
 
     let map_live = |v: ValueId| -> Option<ValueId> {
-        let resolved = batch.subst.get(v.index()).copied().flatten().unwrap_or(v);
+        let resolved = batch.subst.get(&v).copied().unwrap_or(v);
         maps.value_map.get(resolved.index()).copied().flatten()
     };
     for kp in &module.keypaths {
@@ -453,19 +453,17 @@ mod tests {
 
     #[test]
     fn flatten_substitutions_handles_non_monotonic_chains_and_self_loops() {
-        // Non-monotonic chain: 0 -> 2 -> 1 -> 3 (hits trail push, done[ci], and self-loop break)
-        let mut subst = vec![
-            Some(ValueId(2)),
-            Some(ValueId(3)),
-            Some(ValueId(1)),
-            None,
-            Some(ValueId(4)),
-        ];
+        // Non-monotonic chain: 0 -> 2 -> 1 -> 3 (hits trail push, done, and self-loop break)
+        let mut subst = FxHashMap::default();
+        subst.insert(ValueId(0), ValueId(2));
+        subst.insert(ValueId(1), ValueId(3));
+        subst.insert(ValueId(2), ValueId(1));
+        subst.insert(ValueId(4), ValueId(4));
         flatten_substitutions(&mut subst);
-        assert_eq!(subst[0], Some(ValueId(3)));
-        assert_eq!(subst[1], Some(ValueId(3)));
-        assert_eq!(subst[2], Some(ValueId(3)));
-        assert_eq!(subst[3], None);
-        assert_eq!(subst[4], Some(ValueId(4)));
+        assert_eq!(subst.get(&ValueId(0)), Some(&ValueId(3)));
+        assert_eq!(subst.get(&ValueId(1)), Some(&ValueId(3)));
+        assert_eq!(subst.get(&ValueId(2)), Some(&ValueId(3)));
+        assert_eq!(subst.get(&ValueId(3)), None);
+        assert_eq!(subst.get(&ValueId(4)), Some(&ValueId(4)));
     }
 }

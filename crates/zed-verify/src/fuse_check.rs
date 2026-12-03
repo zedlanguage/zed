@@ -7,7 +7,7 @@
 
 mod analyze;
 mod analyze_high;
-mod analyze_loop;
+pub(crate) mod analyze_loop;
 mod audit;
 mod audit_hash;
 mod audit_iso;
@@ -17,11 +17,12 @@ mod emit_stages;
 mod emit_stages_ext;
 mod emit_terminal;
 mod error;
-mod guards;
-mod guards_algebra;
-mod index;
+pub(crate) mod guards;
+pub(crate) mod guards_algebra;
+pub(crate) mod index;
 mod inliner;
-mod prune;
+pub(crate) mod prune;
+pub(crate) mod purity_cache;
 mod replay;
 mod replay_high;
 mod replay_horiz;
@@ -30,6 +31,7 @@ mod roles;
 mod roles_ext;
 
 pub use self::error::FuseCheckError;
+pub(crate) use self::prune::find_multi_use_unique_values;
 
 use zed_hash::Digest;
 use zed_intern::Interner;

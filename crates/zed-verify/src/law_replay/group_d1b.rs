@@ -20,7 +20,7 @@ pub(crate) fn replay_join_equivalence(
 }
 
 fn replay_join3_equiv(module: &mut ZirModule, idx: &ReplayIndex, batch: &mut ReplayBatch) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::Join3) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::Join3) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -79,7 +79,7 @@ fn replay_join3_equiv(module: &mut ZirModule, idx: &ReplayIndex, batch: &mut Rep
 }
 
 fn replay_join_diff_equiv(module: &mut ZirModule, idx: &ReplayIndex, batch: &mut ReplayBatch) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::JoinDiff) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::JoinDiff) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -105,7 +105,7 @@ fn replay_join_diff_equiv(module: &mut ZirModule, idx: &ReplayIndex, batch: &mut
 }
 
 fn replay_join_nway_equiv(module: &mut ZirModule, idx: &ReplayIndex, batch: &mut ReplayBatch) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::JoinNWay) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::JoinNWay) {
         if !batch.can_fire_one(nid) {
             continue;
         }

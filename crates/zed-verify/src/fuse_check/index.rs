@@ -7,6 +7,8 @@ use zed_zir::{
     RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
 };
 
+use super::purity_cache::VerifyPurityCache;
+
 /// Fallback empty source span when a synthetic node carries no location.
 pub(crate) const EMPTY_SPAN: Span = Span::new(FileId(0), BytePos(0), BytePos(0));
 
@@ -18,6 +20,7 @@ pub(crate) struct VerifyIndex {
     pub(crate) value_const: Vec<Option<ConstId>>,
     pub(crate) region_parent: Vec<Option<RegionId>>,
     pub(crate) node_pos: Vec<usize>,
+    pub(crate) purity: VerifyPurityCache,
 }
 
 impl VerifyIndex {
@@ -56,14 +59,17 @@ impl VerifyIndex {
         for (idx, info) in module.remaps.iter().enumerate() {
             remap_by_node[info.node.index()] = Some(idx);
         }
-        Self {
+        let mut out = Self {
             value_producer,
             use_counts,
             remap_by_node,
             value_const,
             region_parent,
             node_pos,
-        }
+            purity: VerifyPurityCache::empty(),
+        };
+        out.purity = VerifyPurityCache::build(module, &out);
+        out
     }
 
     pub(crate) fn producer(&self, vid: ValueId) -> Option<NodeId> {

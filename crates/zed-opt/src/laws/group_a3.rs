@@ -62,8 +62,13 @@ fn try_distribute_over_union(
     let mut b_args = vec![batch.resolve(u_in[1])];
     for &fn_v in inputs.iter().skip(1) {
         let rv = batch.resolve(fn_v);
+        batch.downgrade_unique(module, rv);
         a_args.push(rv);
         b_args.push(rv);
+    }
+    if !idx.is_single_use(inputs[0]) {
+        batch.downgrade_unique(module, a_args[0]);
+        batch.downgrade_unique(module, b_args[0]);
     }
     let (na, va) = batch.emit_prim(module, rid, Some(nid), op, &a_args, out_fact.clone(), sp_n);
     let (nb, vb) = batch.emit_prim(module, rid, Some(nid), op, &b_args, out_fact.clone(), sp_n);

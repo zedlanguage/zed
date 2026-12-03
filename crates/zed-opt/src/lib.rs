@@ -13,6 +13,7 @@ pub mod fold_plan;
 mod fold_plan_exact;
 /// Iterative canonical-tree, compensated, exact, and sequential fold executors.
 pub mod fold_plan_exec;
+mod fold_plan_f32;
 /// Extraction of fold plans from `Theta` reduction loops in ZIR modules.
 pub mod fold_plan_zir;
 mod fold_plan_zir_map;
@@ -20,6 +21,16 @@ mod fold_plan_zir_map;
 pub mod fuse;
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
+#[cfg(test)]
+mod r3_cov_opt2_tests;
+#[cfg(test)]
+mod r3_cov_opt3_tests;
+#[cfg(test)]
+mod r3_cov_opt4_tests;
+#[cfg(test)]
+mod r3_cov_opt5_tests;
+#[cfg(test)]
+mod r3_cov_opt_tests;
 
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
@@ -28,8 +39,9 @@ pub use fold_plan::{
 };
 pub use fold_plan_exact::ExactF64Accumulator;
 pub use fold_plan_exec::{
-    CanonicalF64Tree, CanonicalTreeReducer, FoldExecError, NeumaierF64Tree, execute_plan, fold_f64,
-    reduce_canonical_tree, reduce_left_to_right,
+    CanonicalF32Tree, CanonicalF64Tree, CanonicalTreeReducer, FoldExecError, NeumaierF64Tree,
+    canonical_tree_reverses, execute_plan, fold_f32, fold_f64, reduce_canonical_tree,
+    reduce_left_to_right,
 };
 pub use fold_plan_zir::{
     ExtractedFold, carrier_of, const_matches_identity, emit_identity_const, extract_fold_plans,

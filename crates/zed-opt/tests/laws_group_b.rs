@@ -331,7 +331,7 @@ fn law08_singleton_fold_and_single_trip_theta_plus_float_guard() -> TestResult {
         resf.module
             .nodes
             .iter_enumerated()
-            .any(|(_, n)| matches!(n.kind, NodeKind::Apply { .. }))
+            .any(|(_, n)| matches!(n.kind, NodeKind::Prim(PrimOp::Add)))
     );
 
     // Single-trip Theta (continue == false) inlines body once

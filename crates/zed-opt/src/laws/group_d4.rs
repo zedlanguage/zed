@@ -5,7 +5,7 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
 use zed_zir::{
-    NodeId, NodeKind, NodeRemapInfo, PrimOp, RegionId, ValueId, ZirModule, ZirRemapOp,
+    NodeId, NodeKind, NodeRemapInfo, PrimOp, RegionId, ValueId, ZirModule, ZirRemapOp, ZirType,
     ZirWitnessDetail,
 };
 
@@ -59,11 +59,12 @@ pub(crate) fn apply_order_preserving_reindex(
         };
         match module.nodes.get(inner_nid).map(|n| n.kind) {
             Some(NodeKind::Prim(PrimOp::SeqSort)) => {
-                if module
-                    .node_inputs(inner_nid)
-                    .and_then(|ins| ins.get(1))
-                    .and_then(|&fv| const_i64(module, idx, fv))
-                    == Some(flags)
+                if same_concrete_carrier(module, outputs[0], inputs[0])
+                    && module
+                        .node_inputs(inner_nid)
+                        .and_then(|ins| ins.get(1))
+                        .and_then(|&fv| const_i64(module, idx, fv))
+                        == Some(flags)
                 {
                     let repl = batch.resolve(inputs[0]);
                     batch.substitute(outputs[0], repl);
@@ -112,6 +113,14 @@ fn commute_order_preserving(
     let Some((r_info, r_in)) = match_order_preserving_reindex(module, idx, n_reidx) else {
         return;
     };
+    if !matches!(
+        module.edge_fact(out_v).map(|f| &f.ty),
+        Some(ZirType::Array(_))
+    ) || !same_concrete_carrier(module, out_v, reidx_val)
+        || !same_concrete_carrier(module, out_v, r_in[0])
+    {
+        return;
+    }
     if inner_already_sorted(module, idx, r_in[0], flags) {
         let repl = batch.resolve(reidx_val);
         batch.substitute(out_v, repl);
@@ -128,6 +137,31 @@ fn commute_order_preserving(
         );
         return;
     }
+    emit_commuted_sort_reindex(
+        module, idx, batch, rid, n_sort, n_reidx, reidx_val, &r_in, r_info, flags_val, out_v, sp_s,
+        sp_r,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits commuted SeqSort(f) followed by dense-identity Reindex"
+)]
+fn emit_commuted_sort_reindex(
+    module: &mut ZirModule,
+    idx: &ModuleIndex,
+    batch: &mut RewriteBatch,
+    rid: RegionId,
+    n_sort: NodeId,
+    n_reidx: NodeId,
+    reidx_val: ValueId,
+    r_in: &[ValueId],
+    r_info: NodeRemapInfo,
+    flags_val: ValueId,
+    out_v: ValueId,
+    sp_s: Span,
+    sp_r: Span,
+) {
     let f_fact = module.edge_fact(r_in[0]).cloned().unwrap_or_default();
     let (_, sorted_f) = batch.emit_prim(
         module,
@@ -176,13 +210,15 @@ fn match_order_preserving_reindex(
 ) -> Option<(NodeRemapInfo, Vec<ValueId>)> {
     let r_info = idx.remap_of(module, n_reidx)?.clone();
     let r_in = module.node_inputs(n_reidx)?.to_vec();
-    let strictly_inc = r_info.cert.as_ref().is_some_and(|c| match &c.detail {
+    let is_dense_identity = r_info.cert.as_ref().is_some_and(|c| match &c.detail {
         ZirWitnessDetail::Identity => true,
-        ZirWitnessDetail::MonotoneIntAffine { slope, .. } => slope.is_positive(),
+        ZirWitnessDetail::MonotoneIntAffine { slope, offset } => {
+            *slope == Int::one() && offset.is_zero()
+        }
         _ => false,
     });
     let ok = !r_info.may_collide
-        && strictly_inc
+        && is_dense_identity
         && matches!(
             r_info.op,
             ZirRemapOp::Reindex {
@@ -245,6 +281,7 @@ fn apply_sort_bijection_cancel(
         };
         let sp = node_span(module, nid);
         if (flags & SORT_FLAG_ELIDE_NOOP) != 0
+            && same_concrete_carrier(module, outputs[0], inputs[0])
             && debug_filter_allows(AlgebraLawId::RankPassBijection, &[sp], config)
         {
             let repl = batch.resolve(inputs[0]);
@@ -261,27 +298,8 @@ fn apply_sort_bijection_cancel(
             );
             continue;
         }
-        let Some((inner, i_in)) = ((flags & SORT_FLAG_REVERSE_ONLY) != 0
-            && (flags & SORT_FLAG_HAS_KEY_FN) == 0)
-            .then(|| {
-                let inner = idx.producer(inputs[0])?;
-                let i_in = module.node_inputs(inner)?.to_vec();
-                let i_flags = i_in.get(1).and_then(|&fv| const_i64(module, idx, fv))?;
-                let ok = !batch.is_dead(inner)
-                    && matches!(
-                        module.nodes.get(inner).map(|n| n.kind),
-                        Some(NodeKind::Prim(PrimOp::SeqSort))
-                    )
-                    && (i_flags & SORT_FLAG_REVERSE_ONLY) != 0
-                    && (i_flags & SORT_FLAG_HAS_KEY_FN) == 0
-                    && debug_filter_allows(
-                        AlgebraLawId::RankPassBijection,
-                        &[node_span(module, inner), sp],
-                        config,
-                    );
-                ok.then_some((inner, i_in))
-            })
-            .flatten()
+        let Some((inner, i_in)) =
+            match_reverse_sort_pair(module, idx, config, batch, &inputs, outputs[0], flags, sp)
         else {
             continue;
         };
@@ -302,6 +320,42 @@ fn apply_sort_bijection_cancel(
             None,
         );
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches double REVERSE_ONLY SeqSort involution with carrier preservation"
+)]
+fn match_reverse_sort_pair(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    config: &LawConfig,
+    batch: &RewriteBatch,
+    inputs: &[ValueId],
+    out_v: ValueId,
+    flags: i64,
+    sp: Span,
+) -> Option<(NodeId, Vec<ValueId>)> {
+    if (flags & SORT_FLAG_REVERSE_ONLY) == 0 || (flags & SORT_FLAG_HAS_KEY_FN) != 0 {
+        return None;
+    }
+    let inner = idx.producer(inputs[0])?;
+    let i_in = module.node_inputs(inner)?.to_vec();
+    let i_flags = i_in.get(1).and_then(|&fv| const_i64(module, idx, fv))?;
+    let ok = !batch.is_dead(inner)
+        && matches!(
+            module.nodes.get(inner).map(|n| n.kind),
+            Some(NodeKind::Prim(PrimOp::SeqSort))
+        )
+        && (i_flags & SORT_FLAG_REVERSE_ONLY) != 0
+        && (i_flags & SORT_FLAG_HAS_KEY_FN) == 0
+        && same_concrete_carrier(module, out_v, i_in[0])
+        && debug_filter_allows(
+            AlgebraLawId::RankPassBijection,
+            &[node_span(module, inner), sp],
+            config,
+        );
+    ok.then_some((inner, i_in))
 }
 
 fn apply_inverse_reindex_cancel(
@@ -343,6 +397,7 @@ fn try_inverse_reindex_one(
                 && s2.mul(&o1).add(&o2).is_zero()
                 && is_pure_total_lambda_val(module, idx, in1[1])
                 && is_pure_total_lambda_val(module, idx, in2[1])
+                && same_concrete_carrier(module, out2[0], in1[0])
                 && debug_filter_allows(
                     AlgebraLawId::RankPassBijection,
                     &[node_span(module, n1), node_span(module, n2)],
@@ -390,5 +445,15 @@ fn affine_reindex_params(module: &ZirModule, idx: &ModuleIndex, nid: NodeId) -> 
             Some((slope.clone(), offset.clone()))
         }
         _ => None,
+    }
+}
+
+fn same_concrete_carrier(module: &ZirModule, a: ValueId, b: ValueId) -> bool {
+    match (
+        module.edge_fact(a).map(|f| &f.ty),
+        module.edge_fact(b).map(|f| &f.ty),
+    ) {
+        (Some(ta), Some(tb)) => ta == tb && !matches!(ta, ZirType::Unknown),
+        _ => false,
     }
 }

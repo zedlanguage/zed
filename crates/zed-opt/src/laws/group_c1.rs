@@ -1,6 +1,6 @@
 //! Group C1 laws (Laws 12–13): `FixUnfolding` and `FixFusion`.
 
-use zed_hash::FxHashMap;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
@@ -9,7 +9,7 @@ use zed_zir::{
 };
 
 use super::clone::{
-    clone_region_tree, inline_region_into, node_span, region_tree_uses_any, set_region_results,
+    clone_region_tree, inline_region_into, node_span, region_tree_uses_any_set, set_region_results,
 };
 use super::group_b2::collect_theta_nodes;
 use super::guards::{debug_filter_allows, is_pure_total_region};
@@ -62,6 +62,7 @@ fn try_unfold_theta_one(
     if !eligible {
         return;
     }
+    downgrade_outer_unique_refs(module, batch, body);
     let inlined = inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
     if inlined.len() == outputs.len() + 1 {
         let gamma_outs = emit_unfold_gamma(
@@ -89,6 +90,58 @@ fn try_unfold_theta_one(
             },
             None,
         );
+    }
+}
+
+fn downgrade_outer_unique_refs(module: &mut ZirModule, batch: &mut RewriteBatch, root: RegionId) {
+    let mut inner_regions = FxHashSet::default();
+    let mut stack = vec![root];
+    let mut referenced = Vec::new();
+    while let Some(rid) = stack.pop() {
+        if !inner_regions.insert(rid) {
+            continue;
+        }
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        referenced.extend_from_slice(&reg.results);
+        for &nid in &reg.nodes {
+            referenced.extend_from_slice(module.node_inputs(nid).unwrap_or(&[]));
+            if let Some(node) = module.nodes.get(nid) {
+                match node.kind {
+                    NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
+                    NodeKind::Gamma { branches } => {
+                        stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+                    }
+                    NodeKind::ElseHandle {
+                        body,
+                        arms,
+                        default_arm,
+                    } => {
+                        stack.push(body);
+                        stack.extend(
+                            module
+                                .else_arms(arms)
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|a| a.handler),
+                        );
+                        stack.extend(default_arm);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for v in referenced {
+        let rv = batch.resolve(v);
+        if module
+            .values
+            .get(rv)
+            .is_some_and(|vd| !inner_regions.contains(&vd.region))
+        {
+            batch.downgrade_unique(module, rv);
+        }
     }
 }
 
@@ -211,12 +264,13 @@ fn try_fuse_lockstep_thetas(
     let out1 = module.node_outputs(t1).unwrap_or(&[]).to_vec();
     let out2 = module.node_outputs(t2).unwrap_or(&[]).to_vec();
     let (sp1, sp2) = (node_span(module, t1), node_span(module, t2));
+    let out1_set: FxHashSet<ValueId> = out1.iter().copied().collect();
     if in1.is_empty()
         || in2.is_empty()
         || !is_pure_total_region(module, idx, b1)
         || !is_pure_total_region(module, idx, b2)
-        || in2.iter().any(|v| out1.contains(v))
-        || region_tree_uses_any(module, b2, &out1)
+        || in2.iter().any(|v| out1_set.contains(v))
+        || region_tree_uses_any_set(module, b2, &out1_set)
         || !same_value_or_int_const(module, idx, in1[0], in2[0])
         || !same_induction_driver(module, idx, b1, b2)
         || !debug_filter_allows(AlgebraLawId::FixFusion, &[sp1, sp2], config)

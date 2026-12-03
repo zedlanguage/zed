@@ -11,9 +11,9 @@ use crate::laws::index::ModuleIndex;
 use super::FuseConfig;
 use super::analyze::{AppShape, FilterMapShape, FlatMapShape, LoopRole};
 use super::analyze_loop::{
-    acc_used_only_structurally, extract_theta_fold_plans, find_sole_theta_in_region, gamma_brs,
-    match_induction_step, match_len_positive_guard, match_source_read, node_ins, node_outs,
-    resolve_param_alias,
+    acc_used_only_at_sites, acc_used_only_structurally, extract_theta_fold_plans,
+    find_sole_theta_in_region, gamma_brs, match_induction_step, match_len_positive_guard,
+    match_source_read, node_ins, node_outs, resolve_param_alias,
 };
 use super::guards::{const_i64_val, value_exclusively_consumed};
 
@@ -60,7 +60,7 @@ pub(crate) fn classify_loop_role(
         }
         if is_empty_map_make(module, idx, init)
             && let Some((is_group, else_nid, get_nid)) =
-                match_map_merger_role(module, idx, interner, reg, prod, node, param)
+                match_map_merger_role(module, idx, interner, body, reg, prod, node, param)
         {
             let role = if is_group {
                 LoopRole::GroupMerger {
@@ -73,9 +73,17 @@ pub(crate) fn classify_loop_role(
             };
             return Some((role, vec![get_nid], vec![else_nid], None));
         }
-        if let Some((preserves_unique, special)) =
-            match_vec_merger_role(module, idx, reg, prod, node, param, init, exclusive_init)
-        {
+        if let Some((preserves_unique, special)) = match_vec_merger_role(
+            module,
+            idx,
+            body,
+            reg,
+            prod,
+            node,
+            param,
+            init,
+            exclusive_init,
+        ) {
             return Some((
                 LoopRole::VecMerger { preserves_unique },
                 special,
@@ -340,10 +348,15 @@ fn match_flat_map_inner_body(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "map-merger matcher verifies MapSet, #notFound-guarded MapGet, and structural acc use"
+)]
 fn match_map_merger_role(
     module: &ZirModule,
     idx: &ModuleIndex,
     interner: &Interner,
+    body: RegionId,
     reg: &Region,
     set_nid: NodeId,
     snode: &Node,
@@ -357,6 +370,9 @@ fn match_map_merger_role(
         return None;
     }
     let (else_nid, get_nid) = find_guarded_map_get(module, idx, interner, reg, acc_param)?;
+    if !acc_used_only_at_sites(module, body, acc_param, &[set_nid, get_nid], Some(else_nid)) {
+        return None;
+    }
     let is_group = idx.producer(set_ins[2]).is_some_and(|p| {
         matches!(
             module.nodes.get(p).map(|n| n.kind),
@@ -417,11 +433,12 @@ fn find_guarded_map_get(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "vec-merger matcher checks ArraySet/MapSet ownership and strict AliasClass::Unique"
+    reason = "vec-merger matcher checks ArraySet/MapSet ownership, structural acc use, and AliasClass::Unique"
 )]
 fn match_vec_merger_role(
     module: &ZirModule,
     idx: &ModuleIndex,
+    body: RegionId,
     reg: &Region,
     upd_nid: NodeId,
     unode: &Node,
@@ -442,7 +459,7 @@ fn match_vec_merger_role(
         )
     });
     let unique = exclusive_init && (fresh_coll || init_has_unique_alias(module, acc_init));
-    match unode.kind {
+    let special = match unode.kind {
         NodeKind::Prim(PrimOp::ArraySet) => {
             let mut special = vec![upd_nid];
             for &nid in &reg.nodes {
@@ -454,9 +471,13 @@ fn match_vec_merger_role(
                     special.push(nid);
                 }
             }
-            Some((unique, special))
+            special
         }
-        NodeKind::Prim(PrimOp::MapSet) => Some((unique, vec![upd_nid])),
-        _ => None,
+        NodeKind::Prim(PrimOp::MapSet) => vec![upd_nid],
+        _ => return None,
+    };
+    if !acc_used_only_at_sites(module, body, acc_param, &special, None) {
+        return None;
     }
+    Some((unique, special))
 }

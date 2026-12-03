@@ -8,7 +8,7 @@ use zed_zir::{
 
 use super::FuseCheckError;
 use super::analyze::{AppShape, FilterMapShape, LoopRole};
-use super::analyze_loop::acc_used_only_structurally;
+use super::analyze_loop::{acc_used_only_at_sites, acc_used_only_structurally};
 use super::guards::resolve_region_param_alias;
 use super::index::{VerifyIndex, gamma_brs, node_ins};
 use super::roles_ext::{classify_merger_order, match_flat_map_gamma};
@@ -57,8 +57,9 @@ pub(crate) fn classify_loop_role(
             ));
         }
         if is_empty_map_make(module, idx, init)
-            && let Some((is_group, else_nid, get_nid)) =
-                match_map_merger_role(module, idx, interner, body, reg, prod, node, param)?
+            && let Some((is_group, else_nid, get_nid)) = match_map_merger_role(
+                module, idx, interner, outer_node, body, reg, prod, node, param,
+            )?
         {
             let role = if is_group {
                 LoopRole::GroupMerger {
@@ -74,6 +75,7 @@ pub(crate) fn classify_loop_role(
         if let Some((preserves_unique, special)) = match_vec_merger_role(
             module,
             idx,
+            outer_node,
             body,
             reg,
             prod,
@@ -81,7 +83,7 @@ pub(crate) fn classify_loop_role(
             param,
             init,
             exclusive_init,
-        ) {
+        )? {
             return Ok((
                 LoopRole::VecMerger { preserves_unique },
                 special,
@@ -263,6 +265,7 @@ fn match_map_merger_role(
     module: &ZirModule,
     idx: &VerifyIndex,
     interner: &Interner,
+    outer_node: NodeId,
     body: RegionId,
     reg: &Region,
     set_nid: NodeId,
@@ -282,6 +285,9 @@ fn match_map_merger_role(
     else {
         return Ok(None);
     };
+    if !acc_used_only_at_sites(module, body, acc_param, &[set_nid, get_nid], Some(else_nid)) {
+        return Err(FuseCheckError::NonStructuralAccEscape { node: outer_node });
+    }
     let is_group = idx.producer(set_ins[2]).is_some_and(|p| {
         matches!(
             module.nodes.get(p).map(|n| n.kind),
@@ -350,6 +356,7 @@ fn find_guarded_map_get(
 fn match_vec_merger_role(
     module: &ZirModule,
     idx: &VerifyIndex,
+    outer_node: NodeId,
     body: RegionId,
     reg: &Region,
     upd_nid: NodeId,
@@ -357,12 +364,12 @@ fn match_vec_merger_role(
     acc_param: ValueId,
     acc_init: ValueId,
     exclusive_init: bool,
-) -> Option<(bool, Vec<NodeId>)> {
+) -> Result<Option<(bool, Vec<NodeId>)>, FuseCheckError> {
     let upd_ins = node_ins(module, upd_nid);
     if upd_ins.len() != 3
         || resolve_region_param_alias(module, idx, body, reg, upd_ins[0]) != acc_param
     {
-        return None;
+        return Ok(None);
     }
     let fresh_coll = idx.producer(acc_init).is_some_and(|p| {
         matches!(
@@ -371,7 +378,7 @@ fn match_vec_merger_role(
         )
     });
     let unique = exclusive_init && (fresh_coll || init_has_unique_alias(module, acc_init));
-    match unode.kind {
+    let special = match unode.kind {
         NodeKind::Prim(PrimOp::ArraySet) => {
             let mut special = vec![upd_nid];
             for &nid in &reg.nodes {
@@ -383,9 +390,13 @@ fn match_vec_merger_role(
                     special.push(nid);
                 }
             }
-            Some((unique, special))
+            special
         }
-        NodeKind::Prim(PrimOp::MapSet) => Some((unique, vec![upd_nid])),
-        _ => None,
+        NodeKind::Prim(PrimOp::MapSet) => vec![upd_nid],
+        _ => return Ok(None),
+    };
+    if !acc_used_only_at_sites(module, body, acc_param, &special, None) {
+        return Err(FuseCheckError::NonStructuralAccEscape { node: outer_node });
     }
+    Ok(Some((unique, special)))
 }

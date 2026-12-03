@@ -22,6 +22,7 @@ use super::index::{ModuleIndex, RewriteBatch};
 use super::linear::prove_nonzero_int;
 use super::{LawConfig, LawWitnessDetail};
 
+const SCAN_STRATEGY_MASK: i64 = 3 << 2;
 const SCAN_FAST_OP_MASK: i64 = 0x1F << 5;
 
 /// Law 10 (`MapReduceFusion`):
@@ -58,26 +59,28 @@ fn try_map_reduce_one(
     };
     let r_in = module.node_inputs(r_nid).unwrap_or(&[]).to_vec();
     let (sp_n, sp_r) = (node_span(module, nid), node_span(module, r_nid));
-    let eligible = !batch.is_dead(r_nid)
-        && module
-            .nodes
-            .get(r_nid)
-            .is_some_and(|n| n.region == rid && matches!(n.kind, NodeKind::Prim(PrimOp::Reindex)))
-        && idx.remap_of(module, r_nid).is_some_and(|info| {
-            !info.may_collide
-                && r_in.len() == 3
-                && (is_identity_lambda(module, idx, r_in[1]) || cert_is_identity(info))
-        })
-        && lambda_arity(module, idx, r_in[2]) == Some((1, 1))
-        && lambda_body_of(module, idx, r_in[2]).is_some_and(|b| region_cannot_fail(module, idx, b))
-        && is_pure_total_lambda_val(module, idx, inputs[2])
-        && debug_filter_allows(AlgebraLawId::MapReduceFusion, &[sp_r, sp_n], config);
-    if !eligible {
+    if !is_map_reduce_eligible(
+        module,
+        idx,
+        config,
+        batch,
+        rid,
+        r_nid,
+        &r_in,
+        &inputs,
+        (sp_r, sp_n),
+    ) {
         return;
     }
+    let Some(orig_flags) = const_i64(module, idx, inputs[1]) else {
+        return;
+    };
     let fused_step =
         emit_fused_step_lambda(module, batch, rid, nid, r_in[2], inputs[2], sp_r, sp_n);
-    let raw_flags = const_i64(module, idx, inputs[1]).unwrap_or(0) & !SCAN_FAST_OP_MASK;
+    let mut raw_flags = orig_flags & !SCAN_FAST_OP_MASK;
+    if !is_identity_lambda(module, idx, r_in[2]) {
+        raw_flags &= !SCAN_STRATEGY_MASK;
+    }
     let (_, flags_v) = batch.emit_const(
         module,
         rid,
@@ -113,6 +116,37 @@ fn try_map_reduce_one(
         },
         None,
     );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks Law 10 Reindex-into-PrefixScan eligibility guards"
+)]
+fn is_map_reduce_eligible(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    config: &LawConfig,
+    batch: &RewriteBatch,
+    rid: RegionId,
+    r_nid: NodeId,
+    r_in: &[ValueId],
+    inputs: &[ValueId],
+    spans: (Span, Span),
+) -> bool {
+    !batch.is_dead(r_nid)
+        && module
+            .nodes
+            .get(r_nid)
+            .is_some_and(|n| n.region == rid && matches!(n.kind, NodeKind::Prim(PrimOp::Reindex)))
+        && idx.remap_of(module, r_nid).is_some_and(|info| {
+            !info.may_collide
+                && r_in.len() == 3
+                && (is_identity_lambda(module, idx, r_in[1]) || cert_is_identity(info))
+        })
+        && lambda_arity(module, idx, r_in[2]) == Some((1, 1))
+        && lambda_body_of(module, idx, r_in[2]).is_some_and(|b| region_cannot_fail(module, idx, b))
+        && is_pure_total_lambda_val(module, idx, inputs[2])
+        && debug_filter_allows(AlgebraLawId::MapReduceFusion, &[spans.0, spans.1], config)
 }
 
 #[expect(
@@ -215,6 +249,11 @@ pub(crate) fn apply_dead_pruning(
                     .and_then(|nz| prove_nonzero_int(&nz)),
                 _ => None,
             };
+            if let Some(ref lw) = linear
+                && !batch.can_accept_linear(lw)
+            {
+                continue;
+            }
             for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                 if let Some(slot) = live_uses.get_mut(inp.index()) {
                     *slot = slot.saturating_sub(1);
@@ -238,11 +277,78 @@ pub(crate) fn const_i64(module: &ZirModule, idx: &ModuleIndex, vid: ValueId) -> 
     }
 }
 
-pub(crate) fn is_collection_type(ty: &ZirType) -> bool {
+pub(crate) const fn is_collection_type(ty: &ZirType) -> bool {
     matches!(
         ty,
         ZirType::Array(_) | ZirType::Map(_, _) | ZirType::Set(_) | ZirType::Range(_)
     )
+}
+
+/// Returns `true` iff `ty` is a concrete non-atom type (cannot carry a failure atom).
+pub(crate) const fn is_concrete_non_atom_type(ty: &ZirType) -> bool {
+    matches!(
+        ty,
+        ZirType::Unit
+            | ZirType::Bool
+            | ZirType::Int
+            | ZirType::Rat
+            | ZirType::F64
+            | ZirType::F32
+            | ZirType::Str
+            | ZirType::Bytes
+            | ZirType::Array(_)
+            | ZirType::Map(_, _)
+            | ZirType::Set(_)
+            | ZirType::Range(_)
+            | ZirType::Tuple(_)
+            | ZirType::Record(_)
+            | ZirType::Function { .. }
+    )
+}
+
+/// Maps a packed `PrefixScan` `fast_op` code (`1..=15`) to its exact ZIR
+/// `(PrimOp, carrier_ty, is_exact)` when representable as a single primitive op.
+pub(crate) const fn fast_scan_prim(fast_op: i64) -> Option<(PrimOp, ZirType, bool)> {
+    match fast_op {
+        1 => Some((PrimOp::Add, ZirType::Int, true)),
+        2 => Some((PrimOp::Mul, ZirType::Int, true)),
+        5 => Some((PrimOp::BitAnd, ZirType::Int, true)),
+        6 => Some((PrimOp::BitOr, ZirType::Int, true)),
+        7 => Some((PrimOp::BitXor, ZirType::Int, true)),
+        8 => Some((PrimOp::And, ZirType::Bool, true)),
+        9 => Some((PrimOp::Or, ZirType::Bool, true)),
+        10 => Some((PrimOp::Xor, ZirType::Bool, true)),
+        11 => Some((PrimOp::Add, ZirType::F64, false)),
+        12 => Some((PrimOp::Mul, ZirType::F64, false)),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_fast_step_sentinel(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    step_fn: ValueId,
+) -> bool {
+    matches!(idx.const_of(module, step_fn), Some(ConstVal::Unit))
+        || idx
+            .producer(step_fn)
+            .and_then(|p| module.nodes.get(p))
+            .is_some_and(|n| matches!(n.kind, NodeKind::Lambda { .. }))
+}
+
+pub(crate) fn is_callable_binary_fn(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    step_fn: ValueId,
+) -> bool {
+    if idx.const_of(module, step_fn).is_some() {
+        return false;
+    }
+    lambda_arity(module, idx, step_fn) == Some((2, 1))
+        || matches!(
+            module.edge_fact(step_fn).map(|f| &f.ty),
+            Some(ZirType::Function { params, results }) if params.len() == 2 && results.len() == 1
+        )
 }
 
 pub(crate) fn static_empty_collection(

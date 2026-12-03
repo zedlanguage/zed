@@ -234,19 +234,20 @@ struct MixedBaseline {
     lf_cert: VerifyCert,
     ldf_cert: VerifyCert,
     rn: u32,
+    div_s2: u32,
 }
 
-/// Builds `s1` (`id_lam` + `Map(*2, xs)` + `Sum`) in exact BFS node order
+/// Builds `s1` (`id_lam` + `Map(*2, xs)` + `Sum` + `Div(_, 7)`) in exact BFS node order
 /// matching `law_replay::compact_module(s0)` so both `verify_combined_cert` and
 /// `verify_combined_trace` accept the exact same `producers`/`consumers` IDs.
 fn build_s1_bfs(
     interner: &mut Interner,
     f: zed_intern::SymId,
-) -> Result<(ZirModule, NodeId, NodeId), Box<dyn Error>> {
+) -> Result<(ZirModule, NodeId, NodeId, NodeId), Box<dyn Error>> {
     let mut b = ModuleBuilder::new();
     let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
     b.set_entry(fid);
-    // Root region nodes first (BFS level 0 -> NodeId 0..11)
+    // Root region nodes first (BFS level 0 -> NodeId 0..13)
     let (id_lb, id_lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
     let _ = b.emit_lambda(rid, id_lb, 1, 1, &[], EdgeFact::default(), sp())?;
     let (_, len1) = b.emit_prim(rid, PrimOp::ArrayLen, &[ps[0]], f_int(), sp())?;
@@ -263,7 +264,9 @@ fn build_s1_bfs(
     let (eb2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (lb2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (c1, g2) = b.emit_gamma(rid, has2, &[], &[eb2, lb2], &[f_int()], sp())?;
-    b.set_region_results(rid, &[g2[0]])?;
+    let (_, c7) = b.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+    let (div_s1, dv1) = b.emit_prim(rid, PrimOp::Div, &[g2[0], c7], f_int(), sp())?;
+    b.set_region_results(rid, &[dv1])?;
 
     // Populate child regions after root
     b.set_region_results(id_lb, &[id_lp[0]])?;
@@ -297,7 +300,7 @@ fn build_s1_bfs(
     let (_, to2) = b.emit_theta(lb2, tb2, &[z2, init2], &[f_int(), f_int()], sp())?;
     b.set_region_results(lb2, &[to2[1]])?;
     let _ = interner;
-    Ok((b.finish(), p1, c1))
+    Ok((b.finish(), p1, c1, div_s1))
 }
 
 fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dyn Error>> {
@@ -310,7 +313,9 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
     let (rn, r_out) = b0.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_arr_int(), sp())?;
     let (_, mapped) = emit_map_loop(&mut b0, rid, r_out, 2)?;
     let (_, sum) = emit_sum_loop(&mut b0, rid, mapped)?;
-    b0.set_region_results(rid, &[sum])?;
+    let (_, c7_0) = b0.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+    let (_, dv0) = b0.emit_prim(rid, PrimOp::Div, &[sum, c7_0], f_int(), sp())?;
+    b0.set_region_results(rid, &[dv0])?;
     let mut s0 = b0.finish();
     s0.remaps.push(NodeRemapInfo {
         node: rn,
@@ -324,7 +329,7 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
         may_collide: false,
     });
 
-    let (s1, p1, c1) = build_s1_bfs(interner, f)?;
+    let (s1, p1, c1, div_s1) = build_s1_bfs(interner, f)?;
 
     let mut b2 = ModuleBuilder::new();
     let (fid, rid, ps) = b2.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
@@ -339,7 +344,9 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
     let (eb2, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
     let (lb2, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
     let (_, g2) = b2.emit_gamma(rid, has2, &[], &[eb2, lb2], &[f_int()], sp())?;
-    b2.set_region_results(rid, &[g2[0]])?;
+    let (_, c7_2) = b2.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+    let (div_s2, dv2) = b2.emit_prim(rid, PrimOp::Div, &[g2[0], c7_2], f_int(), sp())?;
+    b2.set_region_results(rid, &[dv2])?;
     b2.set_region_results(id_lb2, &[id_lp2[0]])?;
     let tn = fill_fused_branches(&mut b2, ps[0], len2, z2, init2, eb2, lb2)?;
     let s2 = b2.finish();
@@ -363,9 +370,9 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
     let step_df = RewriteStep {
         before: h1,
         after: h1,
-        matched: vec![p1.0],
+        matched: vec![div_s1.0],
         justification: StepJustification::DomainFact {
-            kind: DomainFactKind::BoundsCheck,
+            kind: DomainFactKind::DivByZeroCheck,
             witness: nonzero_witness(7),
         },
     };
@@ -409,6 +416,7 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
         lf_cert,
         ldf_cert,
         rn: rn.0,
+        div_s2: div_s2.0,
     })
 }
 
@@ -556,10 +564,10 @@ fn combined_replayer_mixed_chains_and_all_error_variants() -> TestRes {
         lfd.steps.push(RewriteStep {
             before: h2,
             after: h2,
-            matched: vec![0],
+            matched: vec![mb.div_s2],
             justification: StepJustification::DomainFact {
-                kind: DomainFactKind::BoundsCheck,
-                witness: nonzero_witness(5),
+                kind: DomainFactKind::DivByZeroCheck,
+                witness: nonzero_witness(7),
             },
         });
         let r = verify_combined_cert(&mb.s0, &mb.s2, &lfd, &interner, &ctx)?;

@@ -584,17 +584,17 @@ fn replay_law03_fam_reindex_fusion_map_and_lambda() -> TestResult {
 fn replay_laws_04_05_06_discard_commute_and_union_dist() -> TestResult {
     let mut interner = Interner::new();
     let ctx = LawReplayContext::strict();
-    // Law 4a: discard(f, true) -> f
+    // Law 4a: discard(f, true) -> f (Map/Set carrier only — never Array)
     let mut b = ModuleBuilder::new();
     let (fid, root, ps) = b.begin_function(
         interner.intern("l04a"),
-        &[ParamSpec::new(f_arr_int())],
+        &[ParamSpec::new(f_map_int())],
         true,
         sp(),
     )?;
     b.set_entry(fid);
     let t_lam = emit_const_bool_lambda(&mut b, root, true)?;
-    let (dn, dv) = b.emit_prim(root, PrimOp::Discard, &[ps[0], t_lam], f_arr_int(), sp())?;
+    let (dn, dv) = b.emit_prim(root, PrimOp::Discard, &[ps[0], t_lam], f_map_int(), sp())?;
     b.set_region_results(root, &[dv])?;
     let mut before = b.finish();
     attach_discard(&mut before, dn);
@@ -602,7 +602,7 @@ fn replay_laws_04_05_06_discard_commute_and_union_dist() -> TestResult {
     let mut a = ModuleBuilder::new();
     let (af, ar, aps) = a.begin_function(
         interner.intern("l04a"),
-        &[ParamSpec::new(f_arr_int())],
+        &[ParamSpec::new(f_map_int())],
         true,
         sp(),
     )?;

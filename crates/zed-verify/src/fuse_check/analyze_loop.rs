@@ -203,6 +203,79 @@ pub(crate) fn acc_used_only_structurally(
     true
 }
 
+/// Verifies `acc_param` (plus `LoadParam { index: 1 }` and optional `ElseHandle`
+/// forwarded aliases) is ONLY used at `slot == 0` of `allowed_slot0_nodes` or
+/// forwarded into `allowed_else_forward`, never escaping into results or other ops.
+pub(crate) fn acc_used_only_at_sites(
+    module: &ZirModule,
+    root_body: RegionId,
+    acc_param: ValueId,
+    allowed_slot0_nodes: &[NodeId],
+    allowed_else_forward: Option<NodeId>,
+) -> bool {
+    let mut aliases = FxHashSet::default();
+    aliases.insert(acc_param);
+    if let Some(reg) = module.regions.get(root_body) {
+        for &nid in &reg.nodes {
+            if matches!(
+                module.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::LoadParam { index: 1 })
+            ) && let Some(&ov) = node_outs(module, nid).first()
+            {
+                aliases.insert(ov);
+            }
+        }
+    }
+    if let Some(else_nid) = allowed_else_forward
+        && let Some(NodeKind::ElseHandle { body: eb, .. }) =
+            module.nodes.get(else_nid).map(|n| n.kind)
+        && let Some(eb_reg) = module.regions.get(eb)
+    {
+        for (pos, iv) in node_ins(module, else_nid).iter().enumerate() {
+            if aliases.contains(iv)
+                && let Some(&fp) = eb_reg.params.get(pos)
+            {
+                aliases.insert(fp);
+                for &enid in &eb_reg.nodes {
+                    if matches!(
+                        module.nodes.get(enid).map(|n| n.kind),
+                        Some(NodeKind::LoadParam { index }) if index as usize == pos
+                    ) && let Some(&ov) = node_outs(module, enid).first()
+                    {
+                        aliases.insert(ov);
+                    }
+                }
+            }
+        }
+    }
+    let mut stack = vec![root_body];
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = module.regions.get(rid) else {
+            return false;
+        };
+        if reg.results.iter().any(|v| aliases.contains(v)) {
+            return false;
+        }
+        for &nid in &reg.nodes {
+            if !matches!(
+                module.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::Return)
+            ) {
+                for (slot, iv) in node_ins(module, nid).iter().enumerate() {
+                    if aliases.contains(iv)
+                        && !((slot == 0 && allowed_slot0_nodes.contains(&nid))
+                            || Some(nid) == allowed_else_forward)
+                    {
+                        return false;
+                    }
+                }
+                collect_child_regions(module, nid, &mut stack);
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn body_uses_idx_outside_skip(
     module: &ZirModule,
     body: RegionId,

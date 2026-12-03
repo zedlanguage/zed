@@ -14,6 +14,7 @@ mod group_a1;
 mod group_a2;
 mod group_a3;
 mod group_b1;
+mod group_b1_scan;
 mod group_b2;
 mod group_c1;
 mod group_c1b;
@@ -21,12 +22,15 @@ mod group_c2;
 mod group_d1;
 mod group_d1b;
 mod group_d2;
+mod group_d2_port;
 mod group_d3;
+mod group_d3_group;
 mod group_d4;
 mod group_d4b;
 pub(crate) mod guards;
 pub(crate) mod index;
-mod linear;
+pub(crate) mod linear;
+pub(crate) mod purity_cache;
 
 use std::collections::BTreeMap;
 
@@ -311,7 +315,7 @@ pub fn optimize_laws(
             }
             if run_single_law(
                 &mut current,
-                &idx,
+                &mut idx,
                 interner,
                 law,
                 config,
@@ -322,7 +326,6 @@ pub fn optimize_laws(
                 &mut stats,
             )? {
                 round_changed = true;
-                idx = ModuleIndex::build(&current);
             }
         }
         if !round_changed {
@@ -367,7 +370,7 @@ pub fn apply_law(
 )]
 fn run_single_law(
     module: &mut ZirModule,
-    idx: &ModuleIndex,
+    idx: &mut ModuleIndex,
     interner: &Interner,
     law: AlgebraLawId,
     config: &LawConfig,
@@ -377,39 +380,47 @@ fn run_single_law(
     witnesses: &mut Vec<LawWitness>,
     stats: &mut LawStats,
 ) -> Result<bool, OptError> {
-    let mut batch = RewriteBatch::new(module, *remaining_budget);
-    dispatch_law(law, module, idx, interner, config, &mut batch);
-    if batch.budget_hit {
-        stats.budget_exhausted = true;
-    }
-    if batch.matched.is_empty() {
-        return Ok(false);
-    }
-    let applied = batch.witnesses.len();
-    *remaining_budget = batch.remaining_budget;
-    let compacted = compact_module(module, &mut batch)?;
-    validate_module(&compacted)?;
-    let after = alpha_hash_module(&compacted, interner)?;
+    let mut any_changed = false;
+    loop {
+        let mut batch = RewriteBatch::new(module, *remaining_budget);
+        dispatch_law(law, module, idx, interner, config, &mut batch);
+        if batch.budget_hit {
+            stats.budget_exhausted = true;
+        }
+        if batch.matched.is_empty() {
+            return Ok(any_changed);
+        }
+        let deferred = batch.deferred_linear;
+        let applied = batch.witnesses.len();
+        *remaining_budget = batch.remaining_budget;
+        let compacted = compact_module(module, &mut batch)?;
+        validate_module(&compacted)?;
+        let after = alpha_hash_module(&compacted, interner)?;
 
-    batch.matched.sort_unstable();
-    batch.matched.dedup();
-    steps.push(VerifyRewriteStep {
-        before: *cursor,
-        after,
-        matched: batch.matched,
-        justification: StepJustification::Law {
-            law,
-            side: batch.side_witness,
-        },
-    });
-    *cursor = after;
-    *module = compacted;
-    witnesses.extend(batch.witnesses);
-    stats.rewrites_applied += applied;
-    let slot = usize::from(law.number() - 1);
-    stats.per_law[slot] =
-        stats.per_law[slot].saturating_add(u32::try_from(applied).unwrap_or(u32::MAX));
-    Ok(true)
+        batch.matched.sort_unstable();
+        batch.matched.dedup();
+        steps.push(VerifyRewriteStep {
+            before: *cursor,
+            after,
+            matched: batch.matched,
+            justification: StepJustification::Law {
+                law,
+                side: batch.side_witness,
+            },
+        });
+        *cursor = after;
+        *module = compacted;
+        *idx = ModuleIndex::build(module);
+        witnesses.extend(batch.witnesses);
+        stats.rewrites_applied += applied;
+        let slot = usize::from(law.number() - 1);
+        stats.per_law[slot] =
+            stats.per_law[slot].saturating_add(u32::try_from(applied).unwrap_or(u32::MAX));
+        any_changed = true;
+        if !deferred || *remaining_budget == 0 {
+            return Ok(true);
+        }
+    }
 }
 
 fn dispatch_law(
@@ -453,10 +464,12 @@ fn dispatch_law(
         L::JoinEquivalence => group_d1b::apply_join_equivalence(module, idx, config, batch),
         L::PredicatePushdown => group_d2::apply_predicate_pushdown(module, idx, config, batch),
         L::PortCommutationBarrier => {
-            group_d2::apply_port_commutation_barrier(module, idx, config, batch);
+            group_d2_port::apply_port_commutation_barrier(module, idx, config, batch);
         }
         L::LookupThroughFam => group_d3::apply_lookup_through_fam(module, idx, config, batch),
-        L::LookupThroughGroup => group_d3::apply_lookup_through_group(module, idx, config, batch),
+        L::LookupThroughGroup => {
+            group_d3_group::apply_lookup_through_group(module, idx, config, batch);
+        }
         L::OrderPreservingReindex => {
             group_d4::apply_order_preserving_reindex(module, idx, config, batch);
         }

@@ -752,7 +752,10 @@ fn roundtrip_group_d(
             empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
             may_collide: false,
         });
-        check_roundtrip_law(&m, interner, AlgebraLawId::LookupThroughGroup, cfg, cov)?;
+        let nf = interner.intern("notFound");
+        let mut cfg_nf = cfg.clone();
+        cfg_nf.not_found_atom = Some(nf);
+        check_roundtrip_law(&m, interner, AlgebraLawId::LookupThroughGroup, &cfg_nf, cov)?;
     }
     // Laws 26 & 27: OrderPreservingReindex & RankPassBijection
     for (law, sort_flag) in [

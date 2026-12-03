@@ -8,8 +8,9 @@ use zed_verify::{
     LinearWitness, VarDomain,
 };
 use zed_zir::{
-    ConstVal, KeyStep, NodeId, NodeKind, PrimOp, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry,
-    ZirEdgeInvertibility, ZirInjectivityCert, ZirModule, ZirWitnessDetail, alpha_hash_cert,
+    ConstVal, KeyStep, LineageTransform, NodeId, NodeKind, PrimOp, ZIR_INJECTIVITY_CATALOG_VERSION,
+    ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert, ZirModule, ZirWitnessDetail,
+    alpha_hash_cert,
 };
 
 use super::index::{ModuleIndex, op_mask as m};
@@ -311,22 +312,45 @@ pub(crate) fn port_const_int_key(
 fn port_keypaths_disjoint(module: &ZirModule, idx: &ModuleIndex, n1: NodeId, n2: NodeId) -> bool {
     let kp_of = |nid: NodeId| {
         let payload = *module.node_inputs(nid)?.get(1)?;
-        module.keypaths.iter().find(|k| k.value == payload)
+        idx.keypath_of(module, payload)
     };
     let (Some(k1), Some(k2)) = (kp_of(n1), kp_of(n2)) else {
         return false;
     };
-    match (k1.keypath.as_slice().first(), k2.keypath.as_slice().first()) {
-        (Some(KeyStep::DynamicKey(v1)), Some(KeyStep::DynamicKey(v2))) => {
-            matches!(
-                (idx.const_of(module, *v1), idx.const_of(module, *v2)),
-                (Some(a), Some(b)) if a != b
-            )
+    let same_root = match (k1.source, k2.source) {
+        (None, None) => k1.origin == k2.origin,
+        (Some(s1), Some(s2)) => {
+            s1 == s2
+                && k1.transform == LineageTransform::Preserve
+                && k2.transform == LineageTransform::Preserve
         }
-        (Some(KeyStep::DynamicKey(_)), _) | (_, Some(KeyStep::DynamicKey(_))) => false,
-        (Some(a), Some(b)) => a != b,
         _ => false,
+    };
+    if !same_root {
+        return false;
     }
+    for (s1, s2) in k1.keypath.as_slice().iter().zip(k2.keypath.as_slice()) {
+        match (s1, s2) {
+            (KeyStep::Field(a), KeyStep::Field(b)) if a != b => return true,
+            (KeyStep::Field(_), KeyStep::Field(_)) => continue,
+            (KeyStep::ConstKey(a), KeyStep::ConstKey(b)) if a != b => return true,
+            (KeyStep::ConstKey(_), KeyStep::ConstKey(_)) => continue,
+            (KeyStep::Rank(a), KeyStep::Rank(b)) if a != b => return true,
+            (KeyStep::Rank(_), KeyStep::Rank(_)) => continue,
+            (KeyStep::DynamicKey(v1), KeyStep::DynamicKey(v2)) => {
+                if v1 == v2 {
+                    continue;
+                }
+                match (idx.const_of(module, *v1), idx.const_of(module, *v2)) {
+                    (Some(a), Some(b)) if a == b => continue,
+                    (Some(_), Some(_)) => return true,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

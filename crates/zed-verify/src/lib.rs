@@ -15,6 +15,8 @@ mod cert_error;
 mod cert_replay;
 mod cert_validate;
 mod codec;
+mod domain_fact;
+mod domain_fact_problems;
 mod farkas;
 mod fuse_check;
 mod law_replay;

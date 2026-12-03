@@ -277,6 +277,9 @@ fn peel_range_make(
     };
     let hi_excl = if inclusive { hi.add(&Int::one()) } else { hi };
     let linear = prove_in_half_open_range(&lo, &lo, &hi_excl)?;
+    if !batch.can_accept_linear(&linear) {
+        return None;
+    }
     let (_, lo1) = batch.emit_const(
         module,
         rid,

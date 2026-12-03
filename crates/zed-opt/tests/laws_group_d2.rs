@@ -234,7 +234,7 @@ fn law24_and_law25_lookup_through_fam_and_group() -> TestResult {
         AlgebraLawId::LookupThroughFam,
         &LawConfig::release(),
     )?;
-    assert_eq!(replay_linear_witnesses(&res.cert)?, 1);
+    assert_eq!(replay_linear_witnesses(&res.cert)?, 2);
     assert_eq!(count_prim(&res.module, PrimOp::RangeGet), 0);
     assert_eq!(count_prim(&res.module, PrimOp::ArrayGet), 0);
 
@@ -288,14 +288,18 @@ fn law24_and_law25_lookup_through_fam_and_group() -> TestResult {
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,
     });
-    let resg = verify_fired(
-        &mg,
-        &interner,
-        AlgebraLawId::LookupThroughGroup,
-        &LawConfig::release(),
-    )?;
+    let nf = interner.intern("notFound");
+    let mut cfg_nf = LawConfig::release();
+    cfg_nf.not_found_atom = Some(nf);
+    let resg = verify_fired(&mg, &interner, AlgebraLawId::LookupThroughGroup, &cfg_nf)?;
     assert_eq!(count_prim(&resg.module, PrimOp::Group), 0);
     assert_eq!(count_prim(&resg.module, PrimOp::Discard), 1);
+    assert!(
+        resg.module
+            .nodes
+            .iter_enumerated()
+            .any(|(_, n)| matches!(n.kind, NodeKind::Gamma { .. }))
+    );
     Ok(())
 }
 
@@ -313,7 +317,7 @@ fn law26_law27_law28_order_bijection_and_dual_fold_plus_guards() -> TestResult {
     b26.set_entry(f26);
     let (_, asc) = b26.emit_const(r26, ConstVal::Int(Int::zero()), f_int(), sp())?;
     let (_, s1) = b26.emit_prim(r26, PrimOp::SeqSort, &[p26[0], asc], f_arr_int(), sp())?;
-    let inc = emit_unary_int_lambda(&mut b26, r26, PrimOp::Add, 5)?;
+    let inc = emit_unary_int_lambda(&mut b26, r26, PrimOp::Add, 0)?;
     let (rn, rv) = b26.emit_prim(r26, PrimOp::Reindex, &[s1, inc], f_arr_int(), sp())?;
     let (_, s2) = b26.emit_prim(r26, PrimOp::SeqSort, &[rv, asc], f_arr_int(), sp())?;
     b26.set_region_results(r26, &[s2])?;
@@ -324,7 +328,7 @@ fn law26_law27_law28_order_bijection_and_dual_fold_plus_guards() -> TestResult {
             move_kind: RemapMoveKind::Repack,
             has_val_fn: false,
         },
-        cert: Some(make_affine_cert(&interner, 1, 5)),
+        cert: Some(make_affine_cert(&interner, 1, 0)),
         lineage: LineageTransform::Preserve,
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,

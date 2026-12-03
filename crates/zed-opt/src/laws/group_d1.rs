@@ -12,7 +12,9 @@ use super::clone::node_span;
 use super::group_a1::collect_prim_nodes;
 use super::group_b1::ConstKey;
 use super::group_b2::{const_i64, static_empty_collection};
-use super::guards::{debug_filter_allows, is_pure_total_node, is_pure_total_region};
+use super::guards::{
+    debug_filter_allows, is_pure_total_region, static_failure_atom, value_non_atom_pure,
+};
 use super::index::{ModuleIndex, RewriteBatch};
 use super::{LawConfig, LawWitnessDetail};
 
@@ -119,10 +121,11 @@ fn simplify_empty_binary_coll(
         _ => PrimOp::SetMake,
     };
     let surviving_ok = |vid: ValueId| {
-        module.edge_fact(vid).is_some_and(|f| match op {
-            PrimOp::ArrayConcat | PrimOp::SeqConcat => matches!(f.ty, ZirType::Array(_)),
-            _ => matches!(f.ty, ZirType::Set(_)),
-        })
+        static_failure_atom(module, idx, vid).is_none()
+            && module.edge_fact(vid).is_some_and(|f| match op {
+                PrimOp::ArrayConcat | PrimOp::SeqConcat => matches!(f.ty, ZirType::Array(_)),
+                _ => matches!(f.ty, ZirType::Set(_)),
+            })
     };
     if static_empty_collection(module, idx, lhs) == Some(expected_empty) && surviving_ok(rhs) {
         Some(batch.resolve(rhs))
@@ -165,7 +168,7 @@ fn simplify_small_len(
         _ => return None,
     };
     p_in.iter()
-        .all(|&v| value_pure_total(module, idx, v))
+        .all(|&v| value_non_atom_pure(module, idx, v))
         .then(|| {
             batch
                 .emit_const(
@@ -204,7 +207,7 @@ fn simplify_small_map_get(
     .flatten()?;
     if pairs.is_empty() {
         let sym = config.not_found_atom?;
-        return value_pure_total(module, idx, key).then(|| {
+        return value_non_atom_pure(module, idx, key).then(|| {
             batch
                 .emit_const(
                     module,
@@ -217,8 +220,11 @@ fn simplify_small_map_get(
                 .1
         });
     }
-    (pairs.len() == 2 && same_key_value(module, idx, pairs[0], key))
-        .then(|| batch.resolve(pairs[1]))
+    (pairs.len() == 2
+        && value_non_atom_pure(module, idx, key)
+        && value_non_atom_pure(module, idx, pairs[0])
+        && same_key_value(module, idx, pairs[0], key))
+    .then(|| batch.resolve(pairs[1]))
 }
 
 /// Law 20 (`DiscardFamFusion`): `discard(fam(D, g), p) ≡ fam({k ∈ D | p(k)}, g)`.
@@ -263,7 +269,7 @@ fn try_discard_fam_one(
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
     let Some(repl) = (!batch.is_dead(fam_nid)
         && debug_filter_allows(AlgebraLawId::DiscardFamFusion, &[sp_f, sp_d], config)
-        && fam_in.iter().all(|&v| value_pure_total(module, idx, v)))
+        && fam_in.iter().all(|&v| value_non_atom_pure(module, idx, v)))
     .then(|| {
         filter_static_fam(
             module, idx, batch, rid, nid, fam_nid, &fam_in, pred, out_fact, sp_d,
@@ -305,17 +311,18 @@ fn filter_static_fam(
     out_fact: EdgeFact,
     span: Span,
 ) -> Option<ValueId> {
+    if !matches!(out_fact.ty, ZirType::Map(_, _) | ZirType::Unknown) {
+        return None;
+    }
+    let key_only = pred.arity == 2 && pred.arg_idx == 0;
+    let mut kept = Vec::new();
     match module.nodes.get(fam_nid)?.kind {
         NodeKind::Prim(PrimOp::MapMake) if fam_in.len() % 2 == 0 => {
-            let key_only = pred.arity == 2 && pred.arg_idx == 0;
-            let value_dependent = !key_only && matches!(pred.kind, StaticPredKind::Cmp(..));
-            if fam_in.len() >= 4
-                && value_dependent
-                && !map_keys_statically_distinct(module, idx, fam_in)
+            let value_dep = !key_only && matches!(pred.kind, StaticPredKind::Cmp(..));
+            if fam_in.len() >= 4 && value_dep && !map_keys_statically_distinct(module, idx, fam_in)
             {
                 return None;
             }
-            let mut kept = Vec::new();
             for &[k_vid, v_vid] in fam_in.as_chunks::<2>().0 {
                 let target = if key_only { k_vid } else { v_vid };
                 if eval_static_pred(module, idx, &pred, target)? {
@@ -323,35 +330,43 @@ fn filter_static_fam(
                     kept.push(batch.resolve(v_vid));
                 }
             }
-            Some(
-                batch
-                    .emit_prim(
+        }
+        NodeKind::Prim(PrimOp::ArrayMake | PrimOp::SeqMake) => {
+            for (i, &elem) in fam_in.iter().enumerate() {
+                let keep = if key_only {
+                    eval_static_int_val(&pred, &Int::from(i as i64))
+                } else {
+                    eval_static_pred(module, idx, &pred, elem)?
+                };
+                if keep {
+                    let (_, k_vid) = batch.emit_const(
                         module,
                         rid,
                         Some(anchor),
-                        PrimOp::MapMake,
-                        &kept,
-                        out_fact,
+                        ConstVal::Int(Int::from(i as i64)),
+                        EdgeFact::typed(ZirType::Int),
                         span,
-                    )
-                    .1,
-            )
-        }
-        NodeKind::Prim(op @ (PrimOp::ArrayMake | PrimOp::SeqMake)) if pred.arity == 1 => {
-            let mut kept = Vec::new();
-            for &elem in fam_in {
-                if eval_static_pred(module, idx, &pred, elem)? {
+                    );
+                    kept.push(k_vid);
                     kept.push(batch.resolve(elem));
                 }
             }
-            Some(
-                batch
-                    .emit_prim(module, rid, Some(anchor), op, &kept, out_fact, span)
-                    .1,
-            )
         }
-        _ => None,
+        _ => return None,
     }
+    Some(
+        batch
+            .emit_prim(
+                module,
+                rid,
+                Some(anchor),
+                PrimOp::MapMake,
+                &kept,
+                out_fact,
+                span,
+            )
+            .1,
+    )
 }
 
 fn map_keys_statically_distinct(module: &ZirModule, idx: &ModuleIndex, fam_in: &[ValueId]) -> bool {
@@ -365,11 +380,6 @@ fn map_keys_statically_distinct(module: &ZirModule, idx: &ModuleIndex, fam_in: &
         }
     }
     true
-}
-
-pub(crate) fn value_pure_total(module: &ZirModule, idx: &ModuleIndex, v: ValueId) -> bool {
-    idx.producer(v)
-        .is_none_or(|p| is_pure_total_node(module, idx, p))
 }
 
 fn same_key_value(module: &ZirModule, idx: &ModuleIndex, a: ValueId, b: ValueId) -> bool {
@@ -438,6 +448,20 @@ fn analyze_static_int_pred(
     }
 }
 
+fn eval_static_int_val(pred: &StaticIntPred, lhs: &Int) -> bool {
+    match &pred.kind {
+        StaticPredKind::Const(b) => *b,
+        StaticPredKind::Cmp(op, rhs) => match op {
+            PrimOp::Eq => lhs == rhs,
+            PrimOp::Ne => lhs != rhs,
+            PrimOp::Lt => lhs < rhs,
+            PrimOp::Le => lhs <= rhs,
+            PrimOp::Gt => lhs > rhs,
+            _ => lhs >= rhs,
+        },
+    }
+}
+
 fn eval_static_pred(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -446,15 +470,8 @@ fn eval_static_pred(
 ) -> Option<bool> {
     match &pred.kind {
         StaticPredKind::Const(b) => Some(*b),
-        StaticPredKind::Cmp(op, rhs) => match idx.const_of(module, val)? {
-            ConstVal::Int(lhs) => Some(match op {
-                PrimOp::Eq => lhs == rhs,
-                PrimOp::Ne => lhs != rhs,
-                PrimOp::Lt => lhs < rhs,
-                PrimOp::Le => lhs <= rhs,
-                PrimOp::Gt => lhs > rhs,
-                _ => lhs >= rhs,
-            }),
+        StaticPredKind::Cmp(..) => match idx.const_of(module, val)? {
+            ConstVal::Int(lhs) => Some(eval_static_int_val(pred, lhs)),
             _ => None,
         },
     }

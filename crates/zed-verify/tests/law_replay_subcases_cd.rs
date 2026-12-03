@@ -391,14 +391,14 @@ fn subcases_laws_19_20_21_22_23() -> TestResult {
     for op in [PrimOp::Eq, PrimOp::Ne, PrimOp::Lt, PrimOp::Le, PrimOp::Ge] {
         let (an, av) = b20.emit_prim(r20, PrimOp::ArrayMake, &[k1, k3], f_arr_int(), sp())?;
         let p = emit_pred_1(&mut b20, r20, op, 2)?;
-        let (dn, dv) = b20.emit_prim(r20, PrimOp::Discard, &[av, p], f_arr_int(), sp())?;
+        let (dn, dv) = b20.emit_prim(r20, PrimOp::Discard, &[av, p], f_map_int(), sp())?;
         m20.extend([an.0, dn.0]);
         disc_nodes.push(dn);
         o20.push(dv);
     }
     let (sqn, sqv) = b20.emit_prim(r20, PrimOp::SeqMake, &[k1, k3], f_arr_int(), sp())?;
     let cb = emit_const_bool_lam(&mut b20, r20, false)?;
-    let (dn_cb, dv_cb) = b20.emit_prim(r20, PrimOp::Discard, &[sqv, cb], f_arr_int(), sp())?;
+    let (dn_cb, dv_cb) = b20.emit_prim(r20, PrimOp::Discard, &[sqv, cb], f_map_int(), sp())?;
     m20.extend([sqn.0, dn_cb.0]);
     disc_nodes.push(dn_cb);
     o20.push(dv_cb);
@@ -689,6 +689,7 @@ fn subcases_laws_24_26_28_lookup_order_and_fast_ops() -> TestResult {
     )?;
     b24.set_entry(f24);
     let (_, c1) = b24.emit_const(r24, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let (_, c4) = b24.emit_const(r24, ConstVal::Int(Int::from(4)), f_int(), sp())?;
     let (_, c5) = b24.emit_const(r24, ConstVal::Int(Int::from(5)), f_int(), sp())?;
     let (_, c10) = b24.emit_const(r24, ConstVal::Int(Int::from(10)), f_int(), sp())?;
     let (_, c50) = b24.emit_const(r24, ConstVal::Int(Int::from(50)), f_int(), sp())?;
@@ -699,7 +700,7 @@ fn subcases_laws_24_26_28_lookup_order_and_fast_ops() -> TestResult {
         EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
         sp(),
     )?;
-    let (rg_i, v_rgi) = b24.emit_prim(r24, PrimOp::RangeGet, &[rng_i, c5], f_int(), sp())?;
+    let (rg_i, v_rgi) = b24.emit_prim(r24, PrimOp::RangeGet, &[rng_i, c4], f_int(), sp())?;
     let (_, mm2) = b24.emit_prim(r24, PrimOp::MapMake, &[c1, c10, c5, c50], f_map_int(), sp())?;
     let (mg_m, v_mgm) = b24.emit_prim(r24, PrimOp::MapGet, &[mm2, c5], f_int(), sp())?;
     let lam = emit_id_lam(&mut b24, r24)?;
@@ -736,7 +737,7 @@ fn subcases_laws_24_26_28_lookup_order_and_fast_ops() -> TestResult {
         &m24,
         AlgebraLawId::LookupThroughFam,
         vec![rg_i.0, mg_m.0, mg_l.0, mg_r.0],
-        Some(range_witness(5, 1, 6)),
+        Some(range_witness(4, 0, 5)),
         &interner,
         &ctx,
     )?;
@@ -772,7 +773,7 @@ fn subcases_laws_24_26_28_lookup_order_and_fast_ops() -> TestResult {
     b26.set_region_results(r26, &[t26])?;
     let mut m26 = b26.finish();
     for (node, cert) in [
-        (r_elide, affine_cert(&interner, 2, 1)),
+        (r_elide, affine_cert(&interner, 1, 0)),
         (r_comm, id_cert(&interner)),
         (r_neg, affine_cert(&interner, -1, 0)),
     ] {

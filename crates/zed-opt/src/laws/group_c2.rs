@@ -316,11 +316,18 @@ fn try_commute_context_one(
     else {
         return;
     };
+    let g_in = module.node_inputs(g_nid).unwrap_or(&[]).to_vec();
+    let sel_ok = g_in
+        .first()
+        .is_some_and(|&sel| value_non_atom_pure(module, idx, sel));
     let extra_ok = e_in.iter().enumerate().all(|(i, &v)| {
-        i == g_pos || idx.const_of(module, v).is_some() || idx.producer(v).is_none()
+        i == g_pos
+            || ((idx.const_of(module, v).is_some() || idx.producer(v).is_none())
+                && value_non_atom_pure(module, idx, v))
     });
     let (sp_e, sp_g) = (node_span(module, e_nid), node_span(module, g_nid));
-    if !extra_ok
+    if !sel_ok
+        || !extra_ok
         || is_hard_bubbling_boundary(module, idx, e_nid, g_pos)
         || !brs
             .iter()
@@ -330,7 +337,6 @@ fn try_commute_context_one(
     {
         return;
     }
-    let g_in = module.node_inputs(g_nid).unwrap_or(&[]).to_vec();
     let out_fact = module.edge_fact(e_out[0]).cloned().unwrap_or_default();
     let br_start = u32::try_from(module.region_pool.len()).unwrap_or(u32::MAX);
     for &br in &brs {

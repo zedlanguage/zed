@@ -14,8 +14,8 @@ use crate::fold_plan::{Determinism, classify_monoid};
 use crate::fold_plan_zir::{carrier_of, monoid_op_of};
 use crate::laws::OptLevel;
 use crate::laws::guards::{
-    is_float_type, is_pure_total_node, lambda_body_of, proved_nonzero_int, region_cannot_fail,
-    static_failure_atom, type_admits_atom,
+    is_float_type, is_pure_total_node, lambda_body_of, proved_nonzero_int, static_failure_atom,
+    type_admits_atom,
 };
 use crate::laws::index::ModuleIndex;
 
@@ -212,17 +212,11 @@ pub(crate) fn const_i64_val(module: &ZirModule, idx: &ModuleIndex, vid: ValueId)
     }
 }
 
-/// Returns `true` iff `vid` is statically proved `>= 1` (interval lower bound
-/// `>= 1`, or `ArrayLen` of a non-empty `ArrayMake`).
+/// Returns `true` iff `vid` is statically proved `>= 1` (literal positive constant,
+/// `ArrayLen` of a non-empty `ArrayMake`, or interval lower bound `>= 1`).
 pub(crate) fn proved_positive_int(module: &ZirModule, idx: &ModuleIndex, vid: ValueId) -> bool {
-    if module
-        .edge_fact(vid)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(|d| d.interval.as_ref())
-        .and_then(|iv| iv.lo.as_ref())
-        .is_some_and(|lo| *lo >= Int::one())
-    {
-        return true;
+    if let Some(cv) = idx.const_of(module, vid) {
+        return matches!(cv, ConstVal::Int(n) if n.is_positive());
     }
     if let Some(len_nid) = idx.producer(vid)
         && matches!(
@@ -238,7 +232,12 @@ pub(crate) fn proved_positive_int(module: &ZirModule, idx: &ModuleIndex, vid: Va
     {
         return !node_ins(module, arr_nid).is_empty();
     }
-    false
+    module
+        .edge_fact(vid)
+        .and_then(|f| f.domain.as_ref())
+        .and_then(|d| d.interval.as_ref())
+        .and_then(|iv| iv.lo.as_ref())
+        .is_some_and(|lo| *lo >= Int::one())
 }
 
 /// Returns `true` iff `vid` has exactly `internal_uses` total uses across all
@@ -252,9 +251,8 @@ pub(crate) fn value_exclusively_consumed(
 }
 
 /// Returns `true` iff `region` (and all nested child regions) is pure,
-/// port-free, and failure-safe for Weld fusion, permitting ONLY explicitly
-/// whitelisted structural loop prims in `allowed_special_prims` and verified
-/// `#notFound`-catching `ElseHandle` nodes in `allowed_else_handles`.
+/// port-free, and failure-safe for Weld fusion, using `O(1)` memoized answers
+/// on every child region containing no whitelisted structural nodes.
 pub(crate) fn region_is_fuse_safe(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -263,8 +261,54 @@ pub(crate) fn region_is_fuse_safe(
     allowed_else_handles: &[NodeId],
     allow_inner_theta: Option<RegionId>,
 ) -> bool {
+    if allowed_special_prims.is_empty()
+        && allowed_else_handles.is_empty()
+        && allow_inner_theta.is_none()
+    {
+        return idx
+            .purity
+            .region_plain_fuse_safe
+            .get(root.index())
+            .copied()
+            .unwrap_or(false);
+    }
+    let mut dirty_regions = FxHashSet::default();
+    let mut mark_ancestors = |mut rid: RegionId| {
+        while dirty_regions.insert(rid) {
+            if rid == root {
+                break;
+            }
+            let Some(p) = idx.region_parent.get(rid.index()).copied().flatten() else {
+                break;
+            };
+            rid = p;
+        }
+    };
+    for &nid in allowed_special_prims
+        .iter()
+        .chain(allowed_else_handles.iter())
+    {
+        if let Some(r) = module.nodes.get(nid).map(|n| n.region) {
+            mark_ancestors(r);
+        }
+    }
+    if let Some(tb) = allow_inner_theta {
+        mark_ancestors(tb);
+    }
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
+        if !dirty_regions.contains(&rid) {
+            if !idx
+                .purity
+                .region_plain_fuse_safe
+                .get(rid.index())
+                .copied()
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            continue;
+        }
         let Some(reg) = module.regions.get(rid) else {
             return false;
         };
@@ -393,100 +437,33 @@ fn prim_is_fuse_safe(module: &ZirModule, idx: &ModuleIndex, nid: NodeId, op: Pri
     false
 }
 
-/// Iteratively checks that `root` (and any outer lambdas referenced by nested
-/// `Reindex`/`Group`/`Discard`/`Classes`/`SeqSort` ops) satisfies
-/// `region_cannot_fail`, matching `zed-verify::fuse_check::guards`.
+/// `O(1)` lookup of precomputed `fuse_region_cannot_fail` (matching `zed-verify`).
 pub(crate) fn fuse_region_cannot_fail(
-    module: &ZirModule,
+    _module: &ZirModule,
     idx: &ModuleIndex,
     root: RegionId,
 ) -> bool {
-    let mut seen = FxHashSet::default();
-    seen.insert(root);
-    let mut pending = vec![root];
-    let mut regions = Vec::new();
-    while let Some(body) = pending.pop() {
-        if !region_cannot_fail(module, idx, body) {
-            return false;
-        }
-        regions.clear();
-        regions.push(body);
-        while let Some(rid) = regions.pop() {
-            if let Some(reg) = module.regions.get(rid) {
-                for &nid in &reg.nodes {
-                    queue_outer_lambda_args(module, idx, nid, &mut seen, &mut pending);
-                    collect_child_regions(module, nid, &mut regions);
-                }
-            }
-        }
-    }
-    true
+    idx.purity
+        .fuse_region_cannot_fail
+        .get(root.index())
+        .copied()
+        .unwrap_or(false)
 }
 
 fn fuse_lambda_cannot_fail(module: &ZirModule, idx: &ModuleIndex, val: ValueId) -> bool {
     lambda_body_of(module, idx, val).is_some_and(|root| fuse_region_cannot_fail(module, idx, root))
 }
 
-fn queue_outer_lambda_args(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    nid: NodeId,
-    seen: &mut FxHashSet<RegionId>,
-    pending: &mut Vec<RegionId>,
-) {
-    let Some(NodeKind::Prim(op)) = module.nodes.get(nid).map(|n| n.kind) else {
-        return;
-    };
-    let args: &[ValueId] = match op {
-        PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes => {
-            node_ins(module, nid).get(1..).unwrap_or(&[])
-        }
-        PrimOp::SeqSort => node_ins(module, nid).get(2..3).unwrap_or(&[]),
-        _ => return,
-    };
-    for &arg in args {
-        if let Some(body) = lambda_body_of(module, idx, arg)
-            && seen.insert(body)
-        {
-            pending.push(body);
-        }
-    }
-}
-
-/// Iteratively checks whether `root_nid` (or any nested child region) contains
-/// a `PortCall` or any non-`Purity::Pure` edge.
-pub(crate) fn node_contains_impure(module: &ZirModule, root_nid: NodeId) -> bool {
-    let mut regions = Vec::new();
-    if check_single_impure(module, root_nid, &mut regions) {
-        return true;
-    }
-    while let Some(rid) = regions.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            return true;
-        };
-        for &nid in &reg.nodes {
-            if check_single_impure(module, nid, &mut regions) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn check_single_impure(module: &ZirModule, nid: NodeId, child_regions: &mut Vec<RegionId>) -> bool {
+/// Returns `true` iff `nid` itself (without recursing into child regions) is a
+/// `PortCall` or produces a non-`Purity::Pure` edge (`O(|outputs|)`).
+pub(crate) fn is_node_directly_impure(module: &ZirModule, nid: NodeId) -> bool {
     let Some(node) = module.nodes.get(nid) else {
         return true;
     };
-    if matches!(node.kind, NodeKind::PortCall { .. }) {
-        return true;
-    }
-    if node_outs(module, nid).iter().any(|&v| {
-        module
-            .edge_fact(v)
-            .is_some_and(|f| f.purity != Purity::Pure)
-    }) {
-        return true;
-    }
-    collect_child_regions(module, nid, child_regions);
-    false
+    matches!(node.kind, NodeKind::PortCall { .. })
+        || node_outs(module, nid).iter().any(|&v| {
+            module
+                .edge_fact(v)
+                .is_some_and(|f| f.purity != Purity::Pure)
+        })
 }

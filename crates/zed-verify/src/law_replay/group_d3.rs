@@ -3,15 +3,16 @@
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, NodeId, NodeKind, NodeRemapInfo,
-    PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirRemapOp, ZirType,
+    AliasClass, ConstVal, EdgeFact, EmptyLevelPolicy, IdSpan, LineageTransform, NodeId, NodeKind,
+    NodeRemapInfo, PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirRemapOp, ZirType,
 };
 
 use crate::LinearProblem;
 
+use super::LawReplayContext;
 use super::guards::{
     is_identity_lambda, is_pure_total_lambda_val, lambda_arity, lambda_body_of, type_admits_atom,
-    value_pure_total,
+    value_non_atom_pure,
 };
 use super::index::{
     EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span, set_region_results,
@@ -26,7 +27,7 @@ pub(crate) fn replay_lookup_through_fam(
     batch: &mut ReplayBatch,
 ) {
     for op in [PrimOp::RangeGet, PrimOp::ArrayGet, PrimOp::MapGet] {
-        for (rid, nid) in collect_prim_nodes(module, op) {
+        for (rid, nid) in collect_prim_nodes(module, batch, op) {
             if !batch.can_fire_one(nid) {
                 continue;
             }
@@ -77,7 +78,7 @@ fn resolve_fam_lookup(
     let prod = idx.producer(fam)?;
     match (op, module.nodes.get(prod)?.kind) {
         (PrimOp::RangeGet, NodeKind::Prim(PrimOp::RangeMake { inclusive })) => {
-            lookup_range_make(module, idx, batch, prod, key, inclusive)
+            lookup_range_make(module, idx, batch, site, prod, key, inclusive)
         }
         (PrimOp::ArrayGet, NodeKind::Prim(PrimOp::ArrayMake)) => {
             lookup_array_make(module, idx, batch, prod, key)
@@ -103,9 +104,10 @@ fn resolve_fam_lookup(
 }
 
 fn lookup_range_make(
-    module: &ZirModule,
+    module: &mut ZirModule,
     idx: &ReplayIndex,
-    batch: &ReplayBatch,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
     prod: NodeId,
     key: ValueId,
     inclusive: bool,
@@ -114,22 +116,34 @@ fn lookup_range_make(
     let (ConstVal::Int(lo), ConstVal::Int(hi), ConstVal::Int(k)) = (r_in.len() == 2)
         .then(|| {
             Some((
-                idx.const_of(module, r_in[0])?,
-                idx.const_of(module, r_in[1])?,
-                idx.const_of(module, key)?,
+                idx.const_of(module, r_in[0])?.clone(),
+                idx.const_of(module, r_in[1])?.clone(),
+                idx.const_of(module, key)?.clone(),
             ))
         })
         .flatten()?
     else {
         return None;
     };
+    lo.to_i64()?;
+    hi.to_i64()?;
     let hi_excl = if inclusive {
         hi.add(&Int::one())
     } else {
         hi.clone()
     };
-    let prob = in_half_open_range_problem(k, lo, &hi_excl)?;
-    Some((batch.resolve(key), Some(prob)))
+    let len = hi_excl.sub(&lo);
+    if !len.is_positive() {
+        return None;
+    }
+    let prob = in_half_open_range_problem(&k, &Int::zero(), &len)?;
+    let (_, val) = batch.emit_const(
+        module,
+        site,
+        ConstVal::Int(lo.add(&k)),
+        EdgeFact::typed(ZirType::Int),
+    );
+    Some((val, Some(prob)))
 }
 
 fn lookup_array_make(
@@ -148,7 +162,7 @@ fn lookup_array_make(
     elems
         .iter()
         .enumerate()
-        .all(|(i, &e)| i == k_usize || value_pure_total(module, idx, e))
+        .all(|(i, &e)| i == k_usize || value_non_atom_pure(module, idx, e))
         .then(|| (batch.resolve(elems[k_usize]), Some(prob)))
 }
 
@@ -160,7 +174,7 @@ fn lookup_map_make(
     key: ValueId,
 ) -> Option<(ValueId, Option<LinearProblem>)> {
     let pairs = module.node_inputs(prod)?;
-    if pairs.len() % 2 != 0 || pairs.len() < 4 {
+    if pairs.len() % 2 != 0 || pairs.len() < 4 || !value_non_atom_pure(module, idx, key) {
         return None;
     }
     let k_const = idx.const_of(module, key)?;
@@ -172,7 +186,7 @@ fn lookup_map_make(
                 return None;
             }
             matched_val = Some(v_vid);
-        } else if !value_pure_total(module, idx, v_vid) {
+        } else if !value_non_atom_pure(module, idx, v_vid) {
             return None;
         }
     }
@@ -202,10 +216,18 @@ fn lookup_reindex_val(
                             .is_some_and(|f| !type_admits_atom(&f.ty))
                 })
     });
+    let src_non_atom_map = r_in.first().is_some_and(|&src| {
+        matches!(
+            module.edge_fact(src).map(|f| &f.ty),
+            Some(ZirType::Map(_, v)) if !type_admits_atom(v)
+        )
+    });
     let ok = !info.may_collide
         && r_in.len() == 3
+        && src_non_atom_map
         && is_identity_lambda(module, idx, r_in[1])
-        && strict_val_fn;
+        && strict_val_fn
+        && value_non_atom_pure(module, idx, key);
     ok.then(|| {
         let (_, raw_get) = batch.emit_prim(
             module,
@@ -214,35 +236,67 @@ fn lookup_reindex_val(
             &[batch.resolve(r_in[0]), batch.resolve(key)],
             EdgeFact::default(),
         );
-        let (_, res) =
-            batch.emit_apply_indirect(module, site, &[batch.resolve(r_in[2]), raw_get], out_fact);
-        (res, None)
+        let (_, is_atom) = batch.emit_prim(
+            module,
+            site,
+            PrimOp::IsAnyAtom,
+            &[raw_get],
+            EdgeFact::typed(ZirType::Bool),
+        );
+        let (false_br, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+        let (_, applied) = batch.emit_apply_indirect(
+            module,
+            EmitSite::append(false_br, site.span),
+            &[batch.resolve(r_in[2]), raw_get],
+            out_fact.clone(),
+        );
+        set_region_results(module, false_br, vec![applied]);
+        let (true_br, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+        set_region_results(module, true_br, vec![raw_get]);
+        let br_start = u32::try_from(module.region_pool.len()).unwrap_or(u32::MAX);
+        module.region_pool.push(false_br);
+        module.region_pool.push(true_br);
+        let (_, g_outs) = batch.emit_node(
+            module,
+            site,
+            NodeKind::Gamma {
+                branches: IdSpan::new(br_start, 2),
+            },
+            &[is_atom],
+            &[out_fact],
+        );
+        (g_outs[0], None)
     })
 }
 
-/// Law 25 (`LookupThroughGroup`): `group(f, g)[k] ≡ discard(f, λx. g(x) == k)`.
+/// Law 25 (`LookupThroughGroup`): `group(f, g)[k] ≡ empty-guarded discard(f, λx. g(x) == k)`.
 pub(crate) fn replay_lookup_through_group(
     module: &mut ZirModule,
     idx: &ReplayIndex,
+    ctx: &LawReplayContext,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::MapGet) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::MapGet) {
         if !batch.can_fire_one(nid) {
             continue;
         }
-        try_lookup_group_one(module, idx, batch, rid, nid);
+        try_lookup_group_one(module, idx, ctx, batch, rid, nid);
     }
 }
 
 fn try_lookup_group_one(
     module: &mut ZirModule,
     idx: &ReplayIndex,
+    ctx: &LawReplayContext,
     batch: &mut ReplayBatch,
     rid: RegionId,
     nid: NodeId,
 ) {
     let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+    let Some(nf_sym) = ctx.not_found_atom else {
+        return;
+    };
     let Some(grp_nid) = (inputs.len() == 2 && outputs.len() == 1 && idx.is_single_use(inputs[0]))
         .then(|| idx.producer(inputs[0]))
         .flatten()
@@ -252,7 +306,6 @@ fn try_lookup_group_one(
     let g_in = module.node_inputs(grp_nid).unwrap_or(&[]).to_vec();
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
     let eligible = batch.can_fire_pair(nid, grp_nid)
-        && !type_admits_atom(&out_fact.ty)
         && module
             .nodes
             .get(grp_nid)
@@ -261,10 +314,11 @@ fn try_lookup_group_one(
         && g_in.len() == 2
         && is_pure_total_lambda_val(module, idx, g_in[1])
         && lambda_arity(module, idx, g_in[1]) == Some((1, 1))
-        && value_pure_total(module, idx, inputs[1]);
+        && value_non_atom_pure(module, idx, inputs[1]);
     if !eligible {
         return;
     }
+    let disc_fact = group_bucket_fact(&out_fact, module.edge_fact(g_in[0]));
     let site = EmitSite::before(rid, nid, node_span(module, nid));
     let pred_lam = emit_group_eq_pred(
         module,
@@ -278,7 +332,7 @@ fn try_lookup_group_one(
         site,
         PrimOp::Discard,
         &[batch.resolve(g_in[0]), pred_lam],
-        out_fact,
+        disc_fact.clone(),
     );
     module.remaps.push(NodeRemapInfo {
         node: d_nid,
@@ -288,10 +342,96 @@ fn try_lookup_group_one(
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,
     });
-    batch.substitute(outputs[0], d_val);
+    let guarded =
+        emit_empty_guarded_discard(module, batch, site, d_val, &disc_fact, out_fact, nf_sym);
+    batch.substitute(outputs[0], guarded);
     batch.mark_dead(nid);
     batch.mark_dead(grp_nid);
     batch.mark_covered_pair(nid, grp_nid);
+}
+
+fn emit_empty_guarded_discard(
+    module: &mut ZirModule,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
+    d_val: ValueId,
+    disc_fact: &EdgeFact,
+    out_fact: EdgeFact,
+    nf_sym: zed_intern::SymId,
+) -> ValueId {
+    let len_op = if matches!(disc_fact.ty, ZirType::Set(_)) {
+        PrimOp::SetLen
+    } else {
+        PrimOp::MapLen
+    };
+    let (_, d_len) = batch.emit_prim(
+        module,
+        site,
+        len_op,
+        &[d_val],
+        EdgeFact::typed(ZirType::Int),
+    );
+    let (_, zero) = batch.emit_const(
+        module,
+        site,
+        ConstVal::Int(Int::zero()),
+        EdgeFact::typed(ZirType::Int),
+    );
+    let (_, is_empty) = batch.emit_prim(
+        module,
+        site,
+        PrimOp::Eq,
+        &[d_len, zero],
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let (false_br, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+    set_region_results(module, false_br, vec![d_val]);
+    let (true_br, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+    let (_, nf_val) = batch.emit_const(
+        module,
+        EmitSite::append(true_br, site.span),
+        ConstVal::Atom(nf_sym),
+        EdgeFact::typed(ZirType::Atom(Some(nf_sym))),
+    );
+    set_region_results(module, true_br, vec![nf_val]);
+    let br_start = u32::try_from(module.region_pool.len()).unwrap_or(u32::MAX);
+    module.region_pool.push(false_br);
+    module.region_pool.push(true_br);
+    batch
+        .emit_node(
+            module,
+            site,
+            NodeKind::Gamma {
+                branches: IdSpan::new(br_start, 2),
+            },
+            &[is_empty],
+            &[out_fact],
+        )
+        .1[0]
+}
+
+fn group_bucket_fact(out_fact: &EdgeFact, src_fact: Option<&EdgeFact>) -> EdgeFact {
+    if let ZirType::Union(arms) = &out_fact.ty {
+        let non_atoms: Vec<&ZirType> = arms.iter().filter(|t| !type_admits_atom(t)).collect();
+        if non_atoms.len() == 1 {
+            return EdgeFact::typed(non_atoms[0].clone());
+        }
+    }
+    if !type_admits_atom(&out_fact.ty) {
+        let mut fact = out_fact.clone();
+        if matches!(fact.alias, AliasClass::Unique) {
+            fact.alias = AliasClass::Shared;
+        }
+        return fact;
+    }
+    match src_fact.map(|f| &f.ty) {
+        Some(ZirType::Map(k, v)) => EdgeFact::typed(ZirType::Map(k.clone(), v.clone())),
+        Some(ZirType::Array(v) | ZirType::Range(v)) => {
+            EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), v.clone()))
+        }
+        Some(ZirType::Set(k)) => EdgeFact::typed(ZirType::Set(k.clone())),
+        _ => EdgeFact::default(),
+    }
 }
 
 fn emit_group_eq_pred(

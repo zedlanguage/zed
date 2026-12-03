@@ -1,5 +1,6 @@
 //! Independent purity, totality, failure-atom, and region fuse-safety guards.
 
+use zed_ds::Id;
 use zed_hash::FxHashSet;
 use zed_intern::SymId;
 use zed_zir::{
@@ -9,6 +10,7 @@ use zed_zir::{
 
 use super::FuseCheckError;
 use super::index::{VerifyIndex, collect_child_regions, gamma_brs, node_ins, node_outs};
+use super::purity_cache::node_pure_total_with_tables;
 
 /// Iteratively returns `true` iff `ty` may hold a failure atom.
 pub(crate) fn type_admits_atom(ty: &ZirType) -> bool {
@@ -80,14 +82,13 @@ pub(crate) fn value_non_atom_pure(module: &ZirModule, idx: &VerifyIndex, v: Valu
 }
 
 pub(crate) fn is_pure_total_node(module: &ZirModule, idx: &VerifyIndex, nid: NodeId) -> bool {
-    let mut regions = Vec::new();
-    check_node_purity(module, idx, nid, &mut regions)
-        && drain_pure_regions(module, idx, &mut regions)
-}
-
-pub(crate) fn is_pure_total_region(module: &ZirModule, idx: &VerifyIndex, root: RegionId) -> bool {
-    let mut regions = vec![root];
-    drain_pure_regions(module, idx, &mut regions)
+    node_pure_total_with_tables(
+        module,
+        idx,
+        nid,
+        &idx.purity.region_pure_total,
+        &idx.purity.region_cannot_fail,
+    )
 }
 
 pub(crate) fn is_pure_total_lambda_val(
@@ -98,166 +99,12 @@ pub(crate) fn is_pure_total_lambda_val(
     lambda_body_of(module, idx, val).is_some_and(|body| region_cannot_fail(module, idx, body))
 }
 
-pub(crate) fn region_cannot_fail(module: &ZirModule, idx: &VerifyIndex, root: RegionId) -> bool {
-    is_pure_total_region(module, idx, root)
-        && module.regions.get(root).is_some_and(|reg| {
-            reg.results.iter().all(|&v| {
-                static_failure_atom(module, idx, v).is_none()
-                    && module
-                        .edge_fact(v)
-                        .is_some_and(|f| !type_admits_atom(&f.ty))
-            })
-        })
-}
-
-fn drain_pure_regions(module: &ZirModule, idx: &VerifyIndex, stack: &mut Vec<RegionId>) -> bool {
-    while let Some(rid) = stack.pop() {
-        let ok = module.regions.get(rid).is_some_and(|reg| {
-            reg.nodes
-                .iter()
-                .all(|&nid| check_node_purity(module, idx, nid, stack))
-        });
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn check_node_purity(
-    module: &ZirModule,
-    idx: &VerifyIndex,
-    nid: NodeId,
-    child_regions: &mut Vec<RegionId>,
-) -> bool {
-    let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
-        return false;
-    };
-    if matches!(kind, NodeKind::Return) {
-        return true;
-    }
-    if !node_outs(module, nid).iter().all(|&v| {
-        module
-            .edge_fact(v)
-            .is_some_and(|f| f.purity == Purity::Pure)
-    }) {
-        return false;
-    }
-    match kind {
-        NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => true,
-        NodeKind::Lambda { body, .. } => {
-            child_regions.push(body);
-            true
-        }
-        NodeKind::Gamma { branches } => {
-            child_regions.extend_from_slice(gamma_brs(module, branches));
-            true
-        }
-        NodeKind::ElseHandle { .. } => {
-            collect_child_regions(module, nid, child_regions);
-            true
-        }
-        NodeKind::Prim(op) => is_pure_total_prim(module, idx, nid, op),
-        NodeKind::Apply { .. } | NodeKind::Theta { .. } | NodeKind::PortCall { .. } => false,
-    }
-}
-
-fn is_always_total_prim(op: PrimOp) -> bool {
-    use PrimOp as P;
-    matches!(
-        op,
-        P::Add
-            | P::Sub
-            | P::Mul
-            | P::Neg
-            | P::Abs
-            | P::Eq
-            | P::Ne
-            | P::Lt
-            | P::Le
-            | P::Gt
-            | P::Ge
-            | P::And
-            | P::Or
-            | P::Not
-            | P::Xor
-            | P::BitAnd
-            | P::BitOr
-            | P::BitXor
-            | P::BitNot
-            | P::TupleMake
-            | P::TupleGet(_)
-            | P::RecordMake
-            | P::RecordGet(_)
-            | P::RecordWith(_)
-            | P::AtomWrap(_)
-            | P::AtomTag
-            | P::AtomPayload
-            | P::AtomIs(_)
-            | P::IsAnyAtom
-            | P::ArrayMake
-            | P::ArrayLen
-            | P::ArrayPush
-            | P::ArrayConcat
-            | P::MapMake
-            | P::MapSet
-            | P::MapRemove
-            | P::MapLen
-            | P::MapContains
-            | P::MapKeys
-            | P::MapValues
-            | P::MapImage
-            | P::SetMake
-            | P::SetInsert
-            | P::SetRemove
-            | P::SetContains
-            | P::SetLen
-            | P::SetUnion
-            | P::SetInter
-            | P::SetDiff
-            | P::BytesLen
-            | P::BytesConcat
-            | P::RangeMake { .. }
-            | P::RangeMakeOpen
-            | P::RangeLen
-            | P::RangeContains
-            | P::SeqMake
-            | P::SeqConcat
-            | P::SeqOrderedValues
-    )
-}
-
-fn is_pure_total_prim(module: &ZirModule, idx: &VerifyIndex, nid: NodeId, op: PrimOp) -> bool {
-    if is_always_total_prim(op) {
-        return true;
-    }
-    let inputs = node_ins(module, nid);
-    match op {
-        PrimOp::Div | PrimOp::Mod => inputs
-            .get(1)
-            .is_some_and(|&d| proved_nonzero_int(module, idx, d)),
-        PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes => {
-            idx.remap_of(module, nid)
-                .is_some_and(|info| !info.may_collide)
-                && inputs
-                    .iter()
-                    .skip(1)
-                    .all(|&f| is_pure_total_lambda_val(module, idx, f))
-        }
-        PrimOp::Join3 => inputs
-            .get(2)
-            .and_then(|&fv| const_i64_val(module, idx, fv))
-            .is_some_and(|raw| {
-                let lp = (raw & 3) as u8;
-                let bp = ((raw >> 2) & 3) as u8;
-                let rp = ((raw >> 4) & 3) as u8;
-                lp != 2 && bp != 2 && rp != 2 && (raw & 1024) == 0
-            }),
-        PrimOp::SeqSort => inputs
-            .get(2)
-            .is_none_or(|&kf| is_pure_total_lambda_val(module, idx, kf)),
-        _ => false,
-    }
+pub(crate) fn region_cannot_fail(_module: &ZirModule, idx: &VerifyIndex, root: RegionId) -> bool {
+    idx.purity
+        .region_cannot_fail
+        .get(root.index())
+        .copied()
+        .unwrap_or(false)
 }
 
 /// Iteratively returns the first `PortCall` or non-`Pure` node inside `root_nid`.
@@ -277,18 +124,22 @@ pub(crate) fn first_impure_node(module: &ZirModule, root_nid: NodeId) -> Option<
     None
 }
 
-fn single_node_impure(module: &ZirModule, nid: NodeId, child_regions: &mut Vec<RegionId>) -> bool {
+/// Returns `true` iff `nid` itself (without recursing into child regions) is a
+/// `PortCall` or produces a non-`Purity::Pure` edge (`O(|outputs|)`).
+pub(crate) fn is_node_directly_impure(module: &ZirModule, nid: NodeId) -> bool {
     let Some(node) = module.nodes.get(nid) else {
         return true;
     };
-    if matches!(node.kind, NodeKind::PortCall { .. }) {
-        return true;
-    }
-    if node_outs(module, nid).iter().any(|&v| {
-        module
-            .edge_fact(v)
-            .is_some_and(|f| f.purity != Purity::Pure)
-    }) {
+    matches!(node.kind, NodeKind::PortCall { .. })
+        || node_outs(module, nid).iter().any(|&v| {
+            module
+                .edge_fact(v)
+                .is_some_and(|f| f.purity != Purity::Pure)
+        })
+}
+
+fn single_node_impure(module: &ZirModule, nid: NodeId, child_regions: &mut Vec<RegionId>) -> bool {
+    if is_node_directly_impure(module, nid) {
         return true;
     }
     collect_child_regions(module, nid, child_regions);
@@ -296,7 +147,8 @@ fn single_node_impure(module: &ZirModule, nid: NodeId, child_regions: &mut Vec<R
 }
 
 /// Independently verifies that `root` (and all nested child regions) is pure,
-/// port-free, and failure-safe for Weld fusion.
+/// port-free, and failure-safe for Weld fusion, using `O(1)` memoized answers
+/// on every child region free of whitelisted structural nodes.
 pub(crate) fn check_region_fuse_safe(
     module: &ZirModule,
     idx: &VerifyIndex,
@@ -306,10 +158,40 @@ pub(crate) fn check_region_fuse_safe(
     allow_inner_theta: Option<RegionId>,
     step_idx: usize,
 ) -> Result<(), FuseCheckError> {
+    let mut dirty_regions = FxHashSet::default();
+    let mut mark_ancestors = |mut rid: RegionId| {
+        while dirty_regions.insert(rid) {
+            if rid == root {
+                break;
+            }
+            let Some(p) = idx.region_parent.get(rid.index()).copied().flatten() else {
+                break;
+            };
+            rid = p;
+        }
+    };
+    for &nid in allowed_prims.iter().chain(allowed_else.iter()) {
+        if let Some(r) = module.nodes.get(nid).map(|n| n.region) {
+            mark_ancestors(r);
+        }
+    }
+    if let Some(tb) = allow_inner_theta {
+        mark_ancestors(tb);
+    }
     let allowed_prims: FxHashSet<NodeId> = allowed_prims.iter().copied().collect();
     let allowed_else: FxHashSet<NodeId> = allowed_else.iter().copied().collect();
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
+        if !dirty_regions.contains(&rid)
+            && idx
+                .purity
+                .region_plain_fuse_safe
+                .get(rid.index())
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let Some(reg) = module.regions.get(rid) else {
             return Err(FuseCheckError::ReplayMismatch {
                 step: step_idx,

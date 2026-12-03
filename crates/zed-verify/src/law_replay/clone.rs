@@ -283,19 +283,18 @@ pub(crate) fn clone_region_tree(
 }
 
 /// Iteratively checks whether `root` or any nested child region references any
-/// value in `needles`.
-pub(crate) fn region_tree_uses_any(
+/// value in `needles` (`O(|subtree|)`).
+pub(crate) fn region_tree_uses_any_set(
     module: &ZirModule,
     root: RegionId,
-    needles: &[ValueId],
+    needles: &FxHashSet<ValueId>,
 ) -> bool {
-    let needle_set: FxHashSet<ValueId> = needles.iter().copied().collect();
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
         let Some(reg) = module.regions.get(rid) else {
             continue;
         };
-        if reg.results.iter().any(|v| needle_set.contains(v)) {
+        if reg.results.iter().any(|v| needles.contains(v)) {
             return true;
         }
         for &nid in &reg.nodes {
@@ -303,7 +302,7 @@ pub(crate) fn region_tree_uses_any(
                 .node_inputs(nid)
                 .unwrap_or(&[])
                 .iter()
-                .any(|v| needle_set.contains(v))
+                .any(|v| needles.contains(v))
             {
                 return true;
             }
@@ -355,9 +354,13 @@ pub(crate) fn is_key_only_binary_pred(
         return false;
     };
     module.regions.get(body).is_some_and(|reg| {
+        let mut val_param = FxHashSet::default();
+        if let Some(&p1) = reg.params.get(1) {
+            val_param.insert(p1);
+        }
         reg.params.len() >= 2
             && reg.results.len() == 1
-            && !region_tree_uses_any(module, body, &[reg.params[1]])
+            && !region_tree_uses_any_set(module, body, &val_param)
             && !reg.nodes.iter().any(|&nid| {
                 matches!(
                     module.nodes.get(nid).map(|n| n.kind),

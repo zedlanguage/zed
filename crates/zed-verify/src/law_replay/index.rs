@@ -1,14 +1,17 @@
 //! `O(V + E)` RVSDG structural index and matched-site-gated replay accumulator.
 
 use zed_ds::Id;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_span::{BytePos, FileId, Span};
 use zed_zir::{
-    ApplyTarget, ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, NodeRemapInfo,
-    PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueKeyPath, ValueOrigin, ZirModule,
-    ZirType,
+    AliasClass, ApplyTarget, ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind,
+    NodeRemapInfo, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueKeyPath,
+    ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::LinearProblem;
+
+use super::purity_cache::{ReplayPurityCache, for_each_child_region};
 
 /// Fallback empty source span when a synthetic node carries no source location.
 pub(crate) const EMPTY_SPAN: Span = Span::new(FileId(0), BytePos(0), BytePos(0));
@@ -47,6 +50,7 @@ pub(crate) struct ReplayIndex {
     pub(crate) keypath_by_value: Vec<Option<usize>>,
     pub(crate) value_const: Vec<Option<ConstId>>,
     pub(crate) region_parent: Vec<Option<RegionId>>,
+    pub(crate) purity: ReplayPurityCache,
 }
 
 impl ReplayIndex {
@@ -67,9 +71,11 @@ impl ReplayIndex {
         let mut region_parent = vec![None; module.regions.len()];
         for (rid, reg) in module.regions.iter_enumerated() {
             for &nid in &reg.nodes {
-                if let Some(node) = module.nodes.get(nid) {
-                    record_child_parents(module, rid, node.kind, &mut region_parent);
-                }
+                for_each_child_region(module, nid, |child| {
+                    if let Some(slot) = region_parent.get_mut(child.index()) {
+                        *slot = Some(rid);
+                    }
+                });
                 for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                     inc_use(&mut use_counts, inp);
                 }
@@ -78,29 +84,24 @@ impl ReplayIndex {
                 inc_use(&mut use_counts, res);
             }
         }
-        count_keypath_uses(module, &mut use_counts);
+        let keypath_by_value = index_keypaths(module, &mut use_counts);
         let mut remap_by_node = vec![None; module.nodes.len()];
         for (idx, info) in module.remaps.iter().enumerate() {
             if let Some(slot) = remap_by_node.get_mut(info.node.index()) {
                 *slot = Some(idx);
             }
         }
-        let mut keypath_by_value = vec![None; v_len];
-        for (idx, kp) in module.keypaths.iter().enumerate() {
-            if let Some(slot) = keypath_by_value.get_mut(kp.value.index())
-                && slot.is_none()
-            {
-                *slot = Some(idx);
-            }
-        }
-        Self {
+        let mut out = Self {
             value_producer,
             use_counts,
             remap_by_node,
             keypath_by_value,
             value_const,
             region_parent,
-        }
+            purity: ReplayPurityCache::empty(),
+        };
+        out.purity = ReplayPurityCache::build(module, &out);
+        out
     }
 
     pub(crate) fn producer(&self, vid: ValueId) -> Option<NodeId> {
@@ -131,7 +132,11 @@ impl ReplayIndex {
     }
 
     pub(crate) fn is_single_use(&self, vid: ValueId) -> bool {
-        self.use_counts.get(vid.index()).copied().unwrap_or(0) <= 1
+        self.use_count(vid) <= 1
+    }
+
+    pub(crate) fn use_count(&self, vid: ValueId) -> u32 {
+        self.use_counts.get(vid.index()).copied().unwrap_or(0)
     }
 }
 
@@ -141,8 +146,14 @@ fn inc_use(counts: &mut [u32], vid: ValueId) {
     }
 }
 
-fn count_keypath_uses(module: &ZirModule, counts: &mut [u32]) {
-    for kp in &module.keypaths {
+fn index_keypaths(module: &ZirModule, counts: &mut [u32]) -> Vec<Option<usize>> {
+    let mut by_val = vec![None; module.values.len()];
+    for (idx, kp) in module.keypaths.iter().enumerate() {
+        if let Some(slot) = by_val.get_mut(kp.value.index())
+            && slot.is_none()
+        {
+            *slot = Some(idx);
+        }
         if let Some(src) = kp.source {
             inc_use(counts, src);
         }
@@ -152,81 +163,65 @@ fn count_keypath_uses(module: &ZirModule, counts: &mut [u32]) {
             }
         }
     }
+    by_val
 }
 
-fn record_child_parents(
-    module: &ZirModule,
-    parent: RegionId,
-    kind: NodeKind,
-    region_parent: &mut [Option<RegionId>],
-) {
-    let mut set = |child: RegionId| {
-        if let Some(slot) = region_parent.get_mut(child.index()) {
-            *slot = Some(parent);
-        }
-    };
-    match kind {
-        NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => set(body),
-        NodeKind::Gamma { branches } => {
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                set(br);
-            }
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            set(body);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                set(arm.handler);
-            }
-            if let Some(def) = default_arm {
-                set(def);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Accumulated single-step replay edits strictly gated by `step.matched`.
+/// Sparse `O(|matched|)` single-step replay edit accumulator strictly gated by `step.matched`.
 pub(crate) struct ReplayBatch {
-    pub(crate) subst: Vec<Option<ValueId>>,
-    pub(crate) dead_nodes: Vec<bool>,
+    pub(crate) subst: FxHashMap<ValueId, ValueId>,
+    pub(crate) subst_order: Vec<(ValueId, ValueId)>,
+    pub(crate) dead_nodes: FxHashSet<NodeId>,
+    pub(crate) dead_order: Vec<NodeId>,
     pub(crate) insert_before: Vec<(RegionId, NodeId, NodeId)>,
-    pub(crate) allowed_matched: Vec<bool>,
-    pub(crate) covered_matched: Vec<bool>,
+    pub(crate) emitted_nodes: Vec<NodeId>,
+    pub(crate) created_regions: Vec<RegionId>,
+    pub(crate) matched_compact: Vec<u32>,
+    pub(crate) matched_nodes: Vec<NodeId>,
+    pub(crate) matched_ranks: Vec<usize>,
+    pub(crate) allowed_matched: FxHashSet<NodeId>,
+    pub(crate) covered_matched: FxHashSet<NodeId>,
     pub(crate) required_linear: Vec<LinearProblem>,
+    pub(crate) orig_remaps_len: usize,
+    pub(crate) alias_downgraded: bool,
 }
 
 impl ReplayBatch {
-    pub(crate) fn new(module: &ZirModule, matched: &[u32]) -> Self {
-        let orig_nodes = module.nodes.len();
-        let mut allowed_matched = vec![false; orig_nodes];
-        for &id in matched {
-            if let Some(slot) = allowed_matched.get_mut(id as usize) {
-                *slot = true;
-            }
+    pub(crate) fn new(
+        module: &ZirModule,
+        matched_compact: Vec<u32>,
+        matched_nodes: Vec<NodeId>,
+        matched_ranks: Vec<usize>,
+    ) -> Self {
+        let mut allowed_matched = FxHashSet::default();
+        allowed_matched.reserve(matched_nodes.len());
+        for &nid in &matched_nodes {
+            allowed_matched.insert(nid);
         }
         Self {
-            subst: vec![None; module.values.len()],
-            dead_nodes: vec![false; orig_nodes],
+            subst: FxHashMap::default(),
+            subst_order: Vec::new(),
+            dead_nodes: FxHashSet::default(),
+            dead_order: Vec::new(),
             insert_before: Vec::new(),
+            emitted_nodes: Vec::new(),
+            created_regions: Vec::new(),
+            matched_compact,
+            matched_nodes,
+            matched_ranks,
             allowed_matched,
-            covered_matched: vec![false; orig_nodes],
+            covered_matched: FxHashSet::default(),
             required_linear: Vec::new(),
+            orig_remaps_len: module.remaps.len(),
+            alias_downgraded: false,
         }
     }
 
     pub(crate) fn is_dead(&self, nid: NodeId) -> bool {
-        self.dead_nodes.get(nid.index()).copied().unwrap_or(false)
+        self.dead_nodes.contains(&nid)
     }
 
     pub(crate) fn is_allowed(&self, nid: NodeId) -> bool {
-        self.allowed_matched
-            .get(nid.index())
-            .copied()
-            .unwrap_or(false)
+        self.allowed_matched.contains(&nid)
     }
 
     pub(crate) fn can_fire_one(&self, nid: NodeId) -> bool {
@@ -238,15 +233,22 @@ impl ReplayBatch {
     }
 
     pub(crate) fn mark_dead(&mut self, nid: NodeId) {
-        if let Some(slot) = self.dead_nodes.get_mut(nid.index()) {
-            *slot = true;
+        if self.dead_nodes.insert(nid) {
+            self.dead_order.push(nid);
+        }
+    }
+
+    pub(crate) fn downgrade_unique(&mut self, module: &mut ZirModule, vid: ValueId) {
+        if let Some(fact) = module.edge_facts.get_mut(vid.index())
+            && matches!(fact.alias, AliasClass::Unique)
+        {
+            fact.alias = AliasClass::Shared;
+            self.alias_downgraded = true;
         }
     }
 
     pub(crate) fn mark_covered(&mut self, nid: NodeId) {
-        if let Some(slot) = self.covered_matched.get_mut(nid.index()) {
-            *slot = true;
-        }
+        self.covered_matched.insert(nid);
     }
 
     pub(crate) fn mark_covered_pair(&mut self, primary: NodeId, partner: NodeId) {
@@ -258,28 +260,30 @@ impl ReplayBatch {
         self.required_linear.push(problem);
     }
 
-    pub(crate) fn first_uncovered(&self, matched: &[u32]) -> Option<u32> {
-        matched.iter().copied().find(|&id| {
-            !self
-                .covered_matched
-                .get(id as usize)
-                .copied()
-                .unwrap_or(false)
-        })
+    pub(crate) fn first_uncovered(&self) -> Option<u32> {
+        self.matched_compact
+            .iter()
+            .zip(self.matched_nodes.iter())
+            .find_map(|(&compact, &phys)| {
+                (!self.covered_matched.contains(&phys)).then_some(compact)
+            })
     }
 
     pub(crate) fn substitute(&mut self, old_vid: ValueId, new_vid: ValueId) {
-        if old_vid != new_vid
-            && let Some(slot) = self.subst.get_mut(old_vid.index())
-        {
-            *slot = Some(new_vid);
+        if old_vid != new_vid {
+            if self.subst.insert(old_vid, new_vid).is_none() {
+                self.subst_order.push((old_vid, new_vid));
+            } else if let Some(slot) = self.subst_order.iter_mut().find(|(k, _)| *k == old_vid) {
+                slot.1 = new_vid;
+            }
         }
     }
 
     pub(crate) fn resolve(&self, mut vid: ValueId) -> ValueId {
+        let limit = self.subst.len();
         let mut hops = 0usize;
-        while let Some(next) = self.subst.get(vid.index()).copied().flatten() {
-            if next == vid || hops > self.subst.len() {
+        while let Some(&next) = self.subst.get(&vid) {
+            if next == vid || hops > limit {
                 break;
             }
             vid = next;
@@ -324,12 +328,7 @@ impl ReplayBatch {
             region: site.region,
         });
         module.node_spans.push(site.span);
-        if self.dead_nodes.len() <= pushed_nid.index() {
-            self.dead_nodes.resize(pushed_nid.index() + 1, false);
-        }
-        if self.subst.len() < module.values.len() {
-            self.subst.resize(module.values.len(), None);
-        }
+        self.emitted_nodes.push(pushed_nid);
         if let Some(anc) = site.anchor {
             self.insert_before.push((site.region, anc, pushed_nid));
         } else if let Some(reg) = module.regions.get_mut(site.region) {
@@ -407,9 +406,7 @@ impl ReplayBatch {
             nodes: Vec::new(),
             results: Vec::new(),
         });
-        if self.subst.len() < module.values.len() {
-            self.subst.resize(module.values.len(), None);
-        }
+        self.created_regions.push(pushed_rid);
         (pushed_rid, params)
     }
 
@@ -443,25 +440,32 @@ impl ReplayBatch {
     }
 }
 
-pub(crate) fn collect_prim_nodes(module: &ZirModule, op: PrimOp) -> Vec<(RegionId, NodeId)> {
+pub(crate) fn collect_prim_nodes(
+    module: &ZirModule,
+    batch: &ReplayBatch,
+    op: PrimOp,
+) -> Vec<(RegionId, NodeId)> {
     let mut out = Vec::new();
-    for (rid, reg) in module.regions.iter_enumerated() {
-        for &nid in &reg.nodes {
-            if matches!(module.nodes.get(nid).map(|n| n.kind), Some(NodeKind::Prim(p)) if p == op) {
-                out.push((rid, nid));
-            }
+    for &nid in &batch.matched_nodes {
+        if let Some(node) = module.nodes.get(nid)
+            && node.kind == NodeKind::Prim(op)
+        {
+            out.push((node.region, nid));
         }
     }
     out
 }
 
-pub(crate) fn collect_theta_nodes(module: &ZirModule) -> Vec<(RegionId, NodeId, RegionId)> {
+pub(crate) fn collect_theta_nodes(
+    module: &ZirModule,
+    batch: &ReplayBatch,
+) -> Vec<(RegionId, NodeId, RegionId)> {
     let mut out = Vec::new();
-    for (rid, reg) in module.regions.iter_enumerated() {
-        for &nid in &reg.nodes {
-            if let Some(NodeKind::Theta { body }) = module.nodes.get(nid).map(|n| n.kind) {
-                out.push((rid, nid, body));
-            }
+    for &nid in &batch.matched_nodes {
+        if let Some(node) = module.nodes.get(nid)
+            && let NodeKind::Theta { body } = node.kind
+        {
+            out.push((node.region, nid, body));
         }
     }
     out

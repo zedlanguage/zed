@@ -4,38 +4,25 @@ use zed_ds::Id;
 use zed_span::Span;
 use zed_verify::{AlgebraLawId, LinearWitness};
 use zed_zir::{
-    ApplyTarget, ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, NodeRemapInfo,
-    PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
+    AliasClass, ApplyTarget, ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind,
+    NodeRemapInfo, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueKeyPath,
+    ValueOrigin, ZirModule, ZirType,
 };
 
+pub(crate) use super::purity_cache::op_mask;
+use super::purity_cache::{PurityCache, classify_node_mask, for_each_child_region};
 use super::{LawWitness, LawWitnessDetail};
-
-/// Operation presence bitmask constants for `O(1)` law fast-skipping.
-pub(crate) mod op_mask {
-    pub(crate) const REINDEX: u64 = 1 << 0;
-    pub(crate) const DISCARD: u64 = 1 << 1;
-    pub(crate) const GROUP: u64 = 1 << 2;
-    pub(crate) const PREFIX_SCAN: u64 = 1 << 3;
-    pub(crate) const THETA: u64 = 1 << 4;
-    pub(crate) const GAMMA: u64 = 1 << 5;
-    pub(crate) const ELSE_HANDLE: u64 = 1 << 6;
-    pub(crate) const PORT_CALL: u64 = 1 << 7;
-    pub(crate) const LOOKUP: u64 = 1 << 8;
-    pub(crate) const COLL_LEN: u64 = 1 << 9;
-    pub(crate) const UNION: u64 = 1 << 10;
-    pub(crate) const JOIN: u64 = 1 << 11;
-    pub(crate) const SEQ_SORT: u64 = 1 << 12;
-    pub(crate) const ATOM: u64 = 1 << 13;
-}
 
 /// Read-only `O(V + E)` structural index built once before each rewrite sweep.
 pub(crate) struct ModuleIndex {
     pub(crate) value_producer: Vec<Option<NodeId>>,
     pub(crate) use_counts: Vec<u32>,
     pub(crate) remap_by_node: Vec<Option<usize>>,
+    pub(crate) keypath_by_value: Vec<Option<usize>>,
     pub(crate) value_const: Vec<Option<ConstId>>,
     pub(crate) region_parent: Vec<Option<RegionId>>,
     pub(crate) op_mask: u64,
+    pub(crate) purity: PurityCache,
 }
 
 impl ModuleIndex {
@@ -59,7 +46,11 @@ impl ModuleIndex {
             for &nid in &reg.nodes {
                 if let Some(node) = module.nodes.get(nid) {
                     op_mask |= classify_node_mask(module, node.kind);
-                    record_child_parents(module, rid, node.kind, &mut region_parent);
+                    for_each_child_region(module, nid, |child| {
+                        if let Some(slot) = region_parent.get_mut(child.index()) {
+                            *slot = Some(rid);
+                        }
+                    });
                 }
                 for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                     inc_use(&mut use_counts, inp);
@@ -69,21 +60,25 @@ impl ModuleIndex {
                 inc_use(&mut use_counts, res);
             }
         }
-        count_keypath_uses(module, &mut use_counts);
+        let keypath_by_value = index_keypaths(module, &mut use_counts);
         let mut remap_by_node = vec![None; module.nodes.len()];
         for (idx, info) in module.remaps.iter().enumerate() {
             if let Some(slot) = remap_by_node.get_mut(info.node.index()) {
                 *slot = Some(idx);
             }
         }
-        Self {
+        let mut out = Self {
             value_producer,
             use_counts,
             remap_by_node,
+            keypath_by_value,
             value_const,
             region_parent,
             op_mask,
-        }
+            purity: PurityCache::empty(),
+        };
+        out.purity = PurityCache::build(module, &out);
+        out
     }
 
     pub(crate) fn producer(&self, vid: ValueId) -> Option<NodeId> {
@@ -104,6 +99,15 @@ impl ModuleIndex {
         module.remaps.get(idx)
     }
 
+    pub(crate) fn keypath_of<'a>(
+        &self,
+        module: &'a ZirModule,
+        vid: ValueId,
+    ) -> Option<&'a ValueKeyPath> {
+        let idx = self.keypath_by_value.get(vid.index()).copied().flatten()?;
+        module.keypaths.get(idx)
+    }
+
     pub(crate) fn is_single_use(&self, vid: ValueId) -> bool {
         self.use_counts.get(vid.index()).copied().unwrap_or(0) <= 1
     }
@@ -115,8 +119,14 @@ fn inc_use(counts: &mut [u32], vid: ValueId) {
     }
 }
 
-fn count_keypath_uses(module: &ZirModule, counts: &mut [u32]) {
-    for kp in &module.keypaths {
+fn index_keypaths(module: &ZirModule, counts: &mut [u32]) -> Vec<Option<usize>> {
+    let mut by_val = vec![None; module.values.len()];
+    for (idx, kp) in module.keypaths.iter().enumerate() {
+        if let Some(slot) = by_val.get_mut(kp.value.index())
+            && slot.is_none()
+        {
+            *slot = Some(idx);
+        }
         if let Some(src) = kp.source {
             inc_use(counts, src);
         }
@@ -126,72 +136,7 @@ fn count_keypath_uses(module: &ZirModule, counts: &mut [u32]) {
             }
         }
     }
-}
-
-fn classify_node_mask(module: &ZirModule, kind: NodeKind) -> u64 {
-    use op_mask as m;
-    match kind {
-        NodeKind::Const(cid) => {
-            if matches!(module.const_val(cid), Some(ConstVal::Atom(_))) {
-                m::ATOM
-            } else {
-                0
-            }
-        }
-        NodeKind::Theta { .. } => m::THETA,
-        NodeKind::Gamma { .. } => m::GAMMA,
-        NodeKind::ElseHandle { .. } => m::ELSE_HANDLE,
-        NodeKind::PortCall { .. } => m::PORT_CALL,
-        NodeKind::Prim(op) => match op {
-            PrimOp::Reindex => m::REINDEX,
-            PrimOp::Discard => m::DISCARD,
-            PrimOp::Group => m::GROUP,
-            PrimOp::PrefixScan => m::PREFIX_SCAN,
-            PrimOp::MapGet | PrimOp::ArrayGet | PrimOp::RangeGet => m::LOOKUP,
-            PrimOp::ArrayLen | PrimOp::MapLen | PrimOp::SetLen | PrimOp::RangeLen => m::COLL_LEN,
-            PrimOp::ArrayConcat | PrimOp::SeqConcat | PrimOp::SetUnion => m::UNION,
-            PrimOp::Join3 | PrimOp::JoinDiff | PrimOp::JoinNWay => m::JOIN,
-            PrimOp::SeqSort => m::SEQ_SORT,
-            PrimOp::AtomWrap(_) => m::ATOM,
-            _ => 0,
-        },
-        _ => 0,
-    }
-}
-
-fn record_child_parents(
-    module: &ZirModule,
-    parent: RegionId,
-    kind: NodeKind,
-    region_parent: &mut [Option<RegionId>],
-) {
-    let mut set = |child: RegionId| {
-        if let Some(slot) = region_parent.get_mut(child.index()) {
-            *slot = Some(parent);
-        }
-    };
-    match kind {
-        NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => set(body),
-        NodeKind::Gamma { branches } => {
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                set(br);
-            }
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            set(body);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                set(arm.handler);
-            }
-            if let Some(def) = default_arm {
-                set(def);
-            }
-        }
-        _ => {}
-    }
+    by_val
 }
 
 /// Accumulated edits produced during a single `O(V + E)` law sweep.
@@ -202,6 +147,7 @@ pub(crate) struct RewriteBatch {
     pub(crate) matched: Vec<u32>,
     pub(crate) witnesses: Vec<LawWitness>,
     pub(crate) side_witness: Option<LinearWitness>,
+    pub(crate) deferred_linear: bool,
     pub(crate) remaining_budget: usize,
     pub(crate) budget_hit: bool,
     pub(crate) orig_node_count: usize,
@@ -216,9 +162,24 @@ impl RewriteBatch {
             matched: Vec::new(),
             witnesses: Vec::new(),
             side_witness: None,
+            deferred_linear: false,
             remaining_budget,
             budget_hit: false,
             orig_node_count: module.nodes.len(),
+        }
+    }
+
+    /// Returns `true` iff `lw` agrees with this batch's single step-level linear
+    /// witness (setting `deferred_linear` when a distinct obligation must be
+    /// emitted as a separate step so every step obligation is 100% discharged).
+    pub(crate) fn can_accept_linear(&mut self, lw: &LinearWitness) -> bool {
+        match &self.side_witness {
+            None => true,
+            Some(existing) if existing.problem == lw.problem => true,
+            Some(_) => {
+                self.deferred_linear = true;
+                false
+            }
         }
     }
 
@@ -241,6 +202,14 @@ impl RewriteBatch {
     pub(crate) fn mark_dead(&mut self, nid: NodeId) {
         if let Some(slot) = self.dead_nodes.get_mut(nid.index()) {
             *slot = true;
+        }
+    }
+
+    pub(crate) fn downgrade_unique(&mut self, module: &mut ZirModule, vid: ValueId) {
+        if let Some(fact) = module.edge_facts.get_mut(vid.index())
+            && matches!(fact.alias, AliasClass::Unique)
+        {
+            fact.alias = AliasClass::Shared;
         }
     }
 
@@ -410,13 +379,14 @@ impl RewriteBatch {
         out_fact: EdgeFact,
         span: Span,
     ) -> (NodeId, ValueId) {
+        let kind = NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        };
         let (nid, outs) = self.emit_node(
             module,
             region,
             anchor,
-            NodeKind::Apply {
-                target: ApplyTarget::Indirect,
-            },
+            kind,
             callee_and_args,
             &[out_fact],
             span,

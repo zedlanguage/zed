@@ -5,7 +5,7 @@
 
 mod analyze;
 mod analyze_high;
-mod analyze_loop;
+pub(crate) mod analyze_loop;
 mod analyze_roles;
 mod emit_common;
 mod emit_horizontal;
@@ -14,8 +14,8 @@ mod emit_stages_ext;
 mod emit_terminal;
 mod emit_vertical;
 mod emit_vertical_high;
-mod guards;
-mod prune;
+pub(crate) mod guards;
+pub(crate) mod prune;
 mod types;
 
 pub use self::types::{
@@ -267,7 +267,8 @@ fn commit_fusion_sweep(
     stats: &mut FuseStats,
 ) -> Result<(), OptError> {
     prune::prune_orphaned_pure_defs(module, &mut batch);
-    let (compacted, node_map) = compact_module_with_node_map(module, &mut batch)?;
+    let (mut compacted, node_map) = compact_module_with_node_map(module, &mut batch)?;
+    prune::downgrade_shared_container_aliases(&mut compacted);
     validate_module(&compacted)?;
     let after = alpha_hash_module(&compacted, interner)?;
 

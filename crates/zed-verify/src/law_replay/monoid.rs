@@ -3,7 +3,9 @@
 
 use zed_intern::SymId;
 use zed_num::{Int, Rat};
-use zed_zir::{ConstVal, KeyStep, NodeId, NodeKind, PrimOp, ValueId, ZirModule, ZirType};
+use zed_zir::{
+    ConstVal, KeyStep, LineageTransform, NodeId, NodeKind, PrimOp, ValueId, ZirModule, ZirType,
+};
 
 use crate::{LinearIneq, LinearProblem, LinearTerm, VarDomain};
 
@@ -357,38 +359,25 @@ pub(crate) fn distinct_ints_problem(k1: &Int, k2: &Int) -> Option<LinearProblem>
     })
 }
 
+fn single_term_ineq(var: u32, coeff: Int, bound: Int) -> LinearIneq {
+    LinearIneq {
+        terms: vec![LinearTerm { var, coeff }],
+        bound,
+    }
+}
+
 /// Builds the canonical [`LinearProblem`] asserting `lo <= k < hi`.
 pub(crate) fn in_half_open_range_problem(k: &Int, lo: &Int, hi: &Int) -> Option<LinearProblem> {
     if k < lo || k >= hi {
         return None;
     }
-    let premises = vec![
-        LinearIneq {
-            terms: vec![LinearTerm {
-                var: 0,
-                coeff: Int::one(),
-            }],
-            bound: k.clone(),
-        },
-        LinearIneq {
-            terms: vec![LinearTerm {
-                var: 0,
-                coeff: Int::from(-1),
-            }],
-            bound: lo.neg(),
-        },
-    ];
-    let goal = LinearIneq {
-        terms: vec![LinearTerm {
-            var: 0,
-            coeff: Int::one(),
-        }],
-        bound: hi.sub(&Int::one()),
-    };
     Some(LinearProblem {
         domains: vec![VarDomain::Int],
-        premises,
-        goal: Some(goal),
+        premises: vec![
+            single_term_ineq(0, Int::one(), k.clone()),
+            single_term_ineq(0, Int::from(-1), lo.neg()),
+        ],
+        goal: Some(single_term_ineq(0, Int::one(), hi.sub(&Int::one()))),
     })
 }
 
@@ -457,22 +446,42 @@ pub(crate) fn port_const_int_key(
 }
 
 fn port_keypaths_disjoint(module: &ZirModule, idx: &ReplayIndex, n1: NodeId, n2: NodeId) -> bool {
-    let kp_of = |nid: NodeId| {
-        let payload = *module.node_inputs(nid)?.get(1)?;
-        idx.keypath_of(module, payload)
-    };
+    let kp_of = |nid: NodeId| idx.keypath_of(module, *module.node_inputs(nid)?.get(1)?);
     let (Some(k1), Some(k2)) = (kp_of(n1), kp_of(n2)) else {
         return false;
     };
-    match (k1.keypath.as_slice().first(), k2.keypath.as_slice().first()) {
-        (Some(KeyStep::DynamicKey(v1)), Some(KeyStep::DynamicKey(v2))) => {
-            matches!(
-                (idx.const_of(module, *v1), idx.const_of(module, *v2)),
-                (Some(a), Some(b)) if a != b
-            )
+    let same_root = match (k1.source, k2.source) {
+        (None, None) => k1.origin == k2.origin,
+        (Some(s1), Some(s2)) => {
+            s1 == s2
+                && k1.transform == LineageTransform::Preserve
+                && k2.transform == LineageTransform::Preserve
         }
-        (Some(KeyStep::DynamicKey(_)), _) | (_, Some(KeyStep::DynamicKey(_))) => false,
-        (Some(a), Some(b)) => a != b,
         _ => false,
+    };
+    if !same_root {
+        return false;
     }
+    for (s1, s2) in k1.keypath.as_slice().iter().zip(k2.keypath.as_slice()) {
+        match (s1, s2) {
+            (KeyStep::Field(a), KeyStep::Field(b)) if a != b => return true,
+            (KeyStep::ConstKey(a), KeyStep::ConstKey(b)) if a != b => return true,
+            (KeyStep::Rank(a), KeyStep::Rank(b)) if a != b => return true,
+            (KeyStep::Field(_), KeyStep::Field(_))
+            | (KeyStep::ConstKey(_), KeyStep::ConstKey(_))
+            | (KeyStep::Rank(_), KeyStep::Rank(_)) => continue,
+            (KeyStep::DynamicKey(v1), KeyStep::DynamicKey(v2)) => {
+                if v1 == v2 {
+                    continue;
+                }
+                match (idx.const_of(module, *v1), idx.const_of(module, *v2)) {
+                    (Some(a), Some(b)) if a == b => continue,
+                    (Some(_), Some(_)) => return true,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }

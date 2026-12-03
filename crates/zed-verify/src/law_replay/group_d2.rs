@@ -2,14 +2,15 @@
 //! fail-closed `PortCommutationBarrier`.
 
 use zed_ds::Id;
+use zed_hash::FxHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_zir::{
-    EdgeFact, NodeId, NodeKind, NodeRemapInfo, PortOp, PrimOp, RegionId, RegionKind, ValueId,
-    ZirModule,
+    AliasClass, EdgeFact, NodeId, NodeKind, NodeRemapInfo, PortOp, PrimOp, RegionId, RegionKind,
+    ValueId, ZirModule, ZirType,
 };
 
-use super::clone::is_key_only_binary_pred;
+use super::clone::{clone_region_tree, is_key_only_binary_pred};
 use super::guards::{
     POLICY_DROP, POLICY_KEEP, decode_join3_flags, is_pure_total_lambda_val, lambda_arity,
 };
@@ -25,7 +26,7 @@ pub(crate) fn replay_predicate_pushdown(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, n_disc) in collect_prim_nodes(module, PrimOp::Discard) {
+    for (rid, n_disc) in collect_prim_nodes(module, batch, PrimOp::Discard) {
         if !batch.can_fire_one(n_disc) {
             continue;
         }
@@ -56,12 +57,26 @@ fn try_pushdown_one(
     };
     let p_res = batch.resolve(m.d_in[1]);
     let site_d = EmitSite::before(rid, n_disc, m.sp_d);
-    let l_fact = module.edge_fact(m.j_in[0]).cloned().unwrap_or_default();
+    let l_fact = discard_side_fact(module.edge_fact(m.j_in[0]).cloned().unwrap_or_default());
+    let (pl_val, pr_val) = if m.left_semi {
+        (p_res, p_res)
+    } else {
+        let r_in_fact = module.edge_fact(m.j_in[1]).cloned().unwrap_or_default();
+        let Some(pl) = synth_key_only_pred(module, idx, batch, site_d, m.d_in[1], &l_fact.ty)
+        else {
+            return;
+        };
+        let Some(pr) = synth_key_only_pred(module, idx, batch, site_d, m.d_in[1], &r_in_fact.ty)
+        else {
+            return;
+        };
+        (pl, pr)
+    };
     let (dl_nid, dl_val) = batch.emit_prim(
         module,
         site_d,
         PrimOp::Discard,
-        &[batch.resolve(m.j_in[0]), p_res],
+        &[batch.resolve(m.j_in[0]), pl_val],
         l_fact,
     );
     module.remaps.push(NodeRemapInfo {
@@ -71,12 +86,12 @@ fn try_pushdown_one(
     let rhs_val = if m.left_semi {
         batch.resolve(m.j_in[1])
     } else {
-        let r_fact = module.edge_fact(m.j_in[1]).cloned().unwrap_or_default();
+        let r_fact = discard_side_fact(module.edge_fact(m.j_in[1]).cloned().unwrap_or_default());
         let (dr_nid, dr_val) = batch.emit_prim(
             module,
             site_d,
             PrimOp::Discard,
-            &[batch.resolve(m.j_in[1]), p_res],
+            &[batch.resolve(m.j_in[1]), pr_val],
             r_fact,
         );
         module.remaps.push(NodeRemapInfo {
@@ -99,6 +114,81 @@ fn try_pushdown_one(
         batch.mark_dead(m.n_join);
     }
     batch.mark_covered_pair(n_disc, m.n_join);
+}
+
+fn discard_side_fact(mut fact: EdgeFact) -> EdgeFact {
+    if let ZirType::Array(v) | ZirType::Range(v) = &fact.ty {
+        fact.ty = ZirType::Map(Box::new(ZirType::Int), v.clone());
+    }
+    if matches!(fact.alias, AliasClass::Unique) {
+        fact.alias = AliasClass::Shared;
+    }
+    fact
+}
+
+fn synth_key_only_pred(
+    module: &mut ZirModule,
+    idx: &ReplayIndex,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
+    pred_val: ValueId,
+    side_ty: &ZirType,
+) -> Option<ValueId> {
+    let p_nid = idx.producer(pred_val)?;
+    let NodeKind::Lambda { body, .. } = module.nodes.get(p_nid)?.kind else {
+        return None;
+    };
+    let p_caps: Vec<ValueId> = module
+        .node_inputs(p_nid)?
+        .iter()
+        .map(|&v| batch.resolve(v))
+        .collect();
+    for &c in &p_caps {
+        batch.downgrade_unique(module, c);
+    }
+    let (side_k, side_v) = match side_ty {
+        ZirType::Map(k, v) => ((**k).clone(), (**v).clone()),
+        ZirType::Array(v) | ZirType::Range(v) => (ZirType::Int, (**v).clone()),
+        ZirType::Set(k) => ((**k).clone(), ZirType::Unit),
+        _ => (ZirType::Unknown, ZirType::Unknown),
+    };
+    let new_body = clone_region_tree(
+        batch,
+        module,
+        idx,
+        body,
+        RegionKind::Lambda,
+        &FxHashMap::default(),
+    );
+    let params = module.regions.get(new_body)?.params.clone();
+    let k_ty = module
+        .edge_fact(*params.first()?)
+        .map(|f| f.ty.clone())
+        .filter(|t| !matches!(t, ZirType::Unknown))
+        .unwrap_or(side_k);
+    if let Some(&v_param) = params.get(1)
+        && let Some(slot) = module.edge_facts.get_mut(v_param.index())
+    {
+        *slot = EdgeFact::typed(side_v.clone());
+    }
+    for &cap_p in params.iter().skip(2) {
+        if let Some(slot) = module.edge_facts.get_mut(cap_p.index())
+            && matches!(slot.alias, AliasClass::Unique)
+        {
+            slot.alias = AliasClass::Shared;
+        }
+    }
+    Some(
+        batch
+            .emit_lambda(
+                module,
+                site,
+                new_body,
+                &p_caps,
+                (vec![k_ty, side_v], vec![ZirType::Bool]),
+            )
+            .1,
+    )
 }
 
 fn match_pushdown(
@@ -156,24 +246,30 @@ pub(crate) fn replay_port_commutation_barrier(
     ctx: &LawReplayContext,
     batch: &mut ReplayBatch,
 ) {
-    let rids: Vec<RegionId> = module.regions.iter_enumerated().map(|(r, _)| r).collect();
-    for rid in rids {
-        let in_theta = region_inside_theta(module, idx, rid);
-        let nodes = module
-            .regions
-            .get(rid)
-            .map(|r| r.nodes.clone())
-            .unwrap_or_default();
-        let mut i = 0usize;
-        while i + 1 < nodes.len() {
-            let (n1, n2) = (nodes[i], nodes[i + 1]);
-            if batch.can_fire_pair(n1, n2)
-                && try_commute_port_pair(module, idx, ctx, batch, (rid, in_theta), (n1, n2))
-            {
-                i += 2;
-            } else {
-                i += 1;
-            }
+    let matched_nodes = batch.matched_nodes.clone();
+    let matched_ranks = batch.matched_ranks.clone();
+    let mut i = 0usize;
+    while i + 1 < matched_nodes.len() {
+        let (n1, n2) = (matched_nodes[i], matched_nodes[i + 1]);
+        if matched_ranks[i + 1] == matched_ranks[i].saturating_add(1)
+            && batch.can_fire_pair(n1, n2)
+            && let (Some(r1), Some(r2)) = (
+                module.nodes.get(n1).map(|n| n.region),
+                module.nodes.get(n2).map(|n| n.region),
+            )
+            && r1 == r2
+            && try_commute_port_pair(
+                module,
+                idx,
+                ctx,
+                batch,
+                (r1, region_inside_theta(module, idx, r1)),
+                (n1, n2),
+            )
+        {
+            i += 2;
+        } else {
+            i += 1;
         }
     }
 }

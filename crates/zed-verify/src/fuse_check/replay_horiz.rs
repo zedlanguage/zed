@@ -11,62 +11,115 @@ use crate::cert::{BuilderKind, FusionCert};
 use super::FuseCheckError;
 use super::analyze::{AnalyzedNode, CountedLoop, LoopRole};
 use super::emit::{emit_guarded_theta, emit_source_elem, emit_source_setup};
-use super::guards::first_impure_node;
+use super::guards::is_node_directly_impure;
 use super::index::{EditBatch, VerifyIndex, collect_child_regions, node_ins, node_span};
 use super::inliner::inline_region_filtered;
 use super::replay::{ReplayedFusion, finish_replay};
 
-struct RegionHorizIndex {
-    barrier_prefix: Vec<u32>,
-    barrier_node: Vec<Option<NodeId>>,
-    first_use_pos: FxHashMap<ValueId, usize>,
+enum HorizFrame {
+    EnterRegion(RegionId),
+    StepRegion {
+        rid: RegionId,
+        pos: usize,
+    },
+    ExitNode {
+        rid: RegionId,
+        nid: NodeId,
+        child_start: usize,
+        child_len: usize,
+    },
 }
 
-impl RegionHorizIndex {
-    fn build(module: &ZirModule, rid: RegionId) -> Self {
-        let Some(reg) = module.regions.get(rid) else {
-            return Self {
-                barrier_prefix: Vec::new(),
-                barrier_node: Vec::new(),
-                first_use_pos: FxHashMap::default(),
-            };
+struct HorizDfs {
+    visited: Vec<bool>,
+    active_pos: Vec<usize>,
+    earliest_use: Vec<usize>,
+    node_impure: Vec<Option<NodeId>>,
+    region_impure: Vec<Option<NodeId>>,
+    child_pool: Vec<RegionId>,
+    tmp_children: Vec<RegionId>,
+    stack: Vec<HorizFrame>,
+}
+
+/// Whole-module `O(V + E)` summary for horizontal barrier and dominance replay.
+struct ModuleHorizSummary {
+    earliest_use: Vec<usize>,
+    node_impure: Vec<Option<NodeId>>,
+    barrier_prefixes: Vec<Option<Vec<u32>>>,
+}
+
+impl ModuleHorizSummary {
+    fn build(module: &ZirModule) -> Self {
+        let num_regions = module.regions.len();
+        let mut dfs = HorizDfs {
+            visited: vec![false; num_regions],
+            active_pos: vec![usize::MAX; num_regions],
+            earliest_use: vec![usize::MAX; module.values.len()],
+            node_impure: vec![None; module.nodes.len()],
+            region_impure: vec![None; num_regions],
+            child_pool: Vec::new(),
+            tmp_children: Vec::new(),
+            stack: Vec::new(),
         };
-        let mut barrier_prefix = Vec::with_capacity(reg.nodes.len() + 1);
-        barrier_prefix.push(0u32);
-        let mut barrier_node = Vec::with_capacity(reg.nodes.len());
-        let mut first_use_pos = FxHashMap::default();
-        let mut child_stack = Vec::new();
-        let mut running = 0u32;
-        for (pos, &nid) in reg.nodes.iter().enumerate() {
-            let bn = first_impure_node(module, nid);
-            if bn.is_some() {
-                running = running.saturating_add(1);
-            }
-            barrier_prefix.push(running);
-            barrier_node.push(bn);
-            record_subtree_uses(module, nid, pos, &mut first_use_pos, &mut child_stack);
+        for root in find_root_regions(module, num_regions) {
+            dfs_region_tree(module, root, &mut dfs);
         }
         Self {
-            barrier_prefix,
-            barrier_node,
-            first_use_pos,
+            earliest_use: dfs.earliest_use,
+            node_impure: dfs.node_impure,
+            barrier_prefixes: vec![None; num_regions],
         }
     }
 
-    /// `O(1)` fast path via prefix sum; only scans on the error path to report exact node ID.
-    fn first_barrier_between(&self, pos_a: usize, pos_b: usize) -> Option<NodeId> {
+    fn ensure_prefix(&mut self, module: &ZirModule, rid: RegionId) {
+        let slot = &mut self.barrier_prefixes[rid.index()];
+        if slot.is_some() {
+            return;
+        }
+        let nodes = module
+            .regions
+            .get(rid)
+            .map_or(&[][..], |r| r.nodes.as_slice());
+        let mut prefix = Vec::with_capacity(nodes.len() + 1);
+        prefix.push(0u32);
+        let mut running = 0u32;
+        for &nid in nodes {
+            if self
+                .node_impure
+                .get(nid.index())
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                running = running.saturating_add(1);
+            }
+            prefix.push(running);
+        }
+        *slot = Some(prefix);
+    }
+
+    /// `O(1)` fast path via prefix sum; scans only on the error path to report exact node ID.
+    fn first_barrier_between(
+        &self,
+        module: &ZirModule,
+        rid: RegionId,
+        pos_a: usize,
+        pos_b: usize,
+    ) -> Option<NodeId> {
+        let prefix = self.barrier_prefixes.get(rid.index())?.as_ref()?;
         let (lo, hi) = if pos_a <= pos_b {
             (pos_a, pos_b)
         } else {
             (pos_b, pos_a)
         };
-        let b_lo = self.barrier_prefix.get(lo + 1).copied().unwrap_or(0);
-        let b_hi = self.barrier_prefix.get(hi).copied().unwrap_or(0);
+        let b_lo = prefix.get(lo + 1).copied().unwrap_or(0);
+        let b_hi = prefix.get(hi).copied().unwrap_or(0);
         if b_lo == b_hi {
             return None;
         }
-        for pos in (lo + 1)..hi {
-            if let Some(bn) = self.barrier_node.get(pos).copied().flatten() {
+        let nodes = module.regions.get(rid)?.nodes.as_slice();
+        for &nid in nodes.get((lo + 1)..hi).unwrap_or(&[]) {
+            if let Some(bn) = self.node_impure.get(nid.index()).copied().flatten() {
                 return Some(bn);
             }
         }
@@ -74,34 +127,108 @@ impl RegionHorizIndex {
     }
 
     fn earliest_use(&self, vid: ValueId) -> usize {
-        self.first_use_pos.get(&vid).copied().unwrap_or(usize::MAX)
+        self.earliest_use
+            .get(vid.index())
+            .copied()
+            .unwrap_or(usize::MAX)
     }
 }
 
-fn record_subtree_uses(
-    module: &ZirModule,
-    root_nid: NodeId,
-    pos: usize,
-    first_use_pos: &mut FxHashMap<ValueId, usize>,
-    stack: &mut Vec<RegionId>,
-) {
-    for &iv in node_ins(module, root_nid) {
-        first_use_pos.entry(iv).or_insert(pos);
-    }
-    stack.clear();
-    collect_child_regions(module, root_nid, stack);
-    while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &rv in &reg.results {
-            first_use_pos.entry(rv).or_insert(pos);
-        }
-        for &nid in &reg.nodes {
-            for &iv in node_ins(module, nid) {
-                first_use_pos.entry(iv).or_insert(pos);
+fn find_root_regions(module: &ZirModule, num_regions: usize) -> Vec<RegionId> {
+    let mut has_parent = vec![false; num_regions];
+    let mut children = Vec::new();
+    for (nid, _) in module.nodes.iter_enumerated() {
+        children.clear();
+        collect_child_regions(module, nid, &mut children);
+        for &crid in &children {
+            if let Some(slot) = has_parent.get_mut(crid.index()) {
+                *slot = true;
             }
-            collect_child_regions(module, nid, stack);
+        }
+    }
+    (0..num_regions)
+        .filter(|&i| !has_parent[i])
+        .map(|i| RegionId(u32::try_from(i).unwrap_or(u32::MAX)))
+        .collect()
+}
+
+#[inline]
+fn record_use(module: &ZirModule, active_pos: &[usize], earliest_use: &mut [usize], iv: ValueId) {
+    if let Some(val) = module.values.get(iv) {
+        let p = active_pos[val.region.index()];
+        let slot = &mut earliest_use[iv.index()];
+        if p < *slot {
+            *slot = p;
+        }
+    }
+}
+
+fn dfs_region_tree(module: &ZirModule, root: RegionId, dfs: &mut HorizDfs) {
+    dfs.stack.push(HorizFrame::EnterRegion(root));
+    while let Some(frame) = dfs.stack.pop() {
+        match frame {
+            HorizFrame::EnterRegion(rid) => {
+                if !dfs.visited[rid.index()] {
+                    dfs.visited[rid.index()] = true;
+                    dfs.stack.push(HorizFrame::StepRegion { rid, pos: 0 });
+                }
+            }
+            HorizFrame::StepRegion { rid, pos } => {
+                let Some(reg) = module.regions.get(rid) else {
+                    continue;
+                };
+                if pos < reg.nodes.len() {
+                    let nid = reg.nodes[pos];
+                    dfs.active_pos[rid.index()] = pos;
+                    for &iv in node_ins(module, nid) {
+                        record_use(module, &dfs.active_pos, &mut dfs.earliest_use, iv);
+                    }
+                    let direct = is_node_directly_impure(module, nid).then_some(nid);
+                    dfs.node_impure[nid.index()] = direct;
+                    dfs.stack.push(HorizFrame::StepRegion { rid, pos: pos + 1 });
+                    dfs.tmp_children.clear();
+                    collect_child_regions(module, nid, &mut dfs.tmp_children);
+                    if dfs.tmp_children.is_empty() {
+                        if dfs.region_impure[rid.index()].is_none() {
+                            dfs.region_impure[rid.index()] = direct;
+                        }
+                    } else {
+                        let child_start = dfs.child_pool.len();
+                        dfs.child_pool.extend_from_slice(&dfs.tmp_children);
+                        let child_len = dfs.tmp_children.len();
+                        dfs.stack.push(HorizFrame::ExitNode {
+                            rid,
+                            nid,
+                            child_start,
+                            child_len,
+                        });
+                        for &crid in dfs.tmp_children.iter().rev() {
+                            dfs.stack.push(HorizFrame::EnterRegion(crid));
+                        }
+                    }
+                } else {
+                    dfs.active_pos[rid.index()] = usize::MAX;
+                    for &rv in &reg.results {
+                        record_use(module, &dfs.active_pos, &mut dfs.earliest_use, rv);
+                    }
+                }
+            }
+            HorizFrame::ExitNode {
+                rid,
+                nid,
+                child_start,
+                child_len,
+            } => {
+                let child_impure = dfs.child_pool[child_start..child_start + child_len]
+                    .iter()
+                    .find_map(|&crid| dfs.region_impure[crid.index()]);
+                dfs.child_pool.truncate(child_start);
+                let impure = dfs.node_impure[nid.index()].or(child_impure);
+                dfs.node_impure[nid.index()] = impure;
+                if dfs.region_impure[rid.index()].is_none() {
+                    dfs.region_impure[rid.index()] = impure;
+                }
+            }
         }
     }
 }
@@ -134,18 +261,20 @@ pub(crate) fn replay_horizontal(
 
     let mut module = before.clone();
     let mut batch = EditBatch::new(&module);
-    let mut region_indices: Vec<Option<RegionHorizIndex>> =
-        (0..before.regions.len()).map(|_| None).collect();
+    let mut summary = (!by_key.is_empty()).then(|| ModuleHorizSummary::build(before));
     let mut pre_thetas: Vec<(NodeId, Vec<bool>)> = Vec::new();
     let mut all_unique = true;
 
     for ((rid, src), mut items) in by_key {
         items.sort_by_key(|(cl, _)| cl.pos_in_region);
         let clusters = split_horizontal_clusters(&items, step_idx)?;
-        let r_idx =
-            region_indices[rid.index()].get_or_insert_with(|| RegionHorizIndex::build(before, rid));
+        if let Some(s) = summary.as_mut() {
+            s.ensure_prefix(before, rid);
+            for cluster in &clusters {
+                verify_horizontal_cluster(s, before, rid, cluster, fusion.builder, step_idx)?;
+            }
+        }
         for cluster in clusters {
-            verify_horizontal_cluster(r_idx, &cluster, fusion.builder, step_idx)?;
             let (theta_nid, slot_unique, cluster_unique) = emit_horizontal_cluster(
                 &mut module,
                 idx,
@@ -210,7 +339,9 @@ fn split_horizontal_clusters<'a>(
 }
 
 fn verify_horizontal_cluster(
-    r_idx: &RegionHorizIndex,
+    summary: &ModuleHorizSummary,
+    before: &ZirModule,
+    rid: RegionId,
     cluster: &[&CountedLoop],
     declared: BuilderKind,
     step_idx: usize,
@@ -219,11 +350,13 @@ fn verify_horizontal_cluster(
     let mut min_out_use = first
         .out_vals
         .iter()
-        .map(|&ov| r_idx.earliest_use(ov))
+        .map(|&ov| summary.earliest_use(ov))
         .min()
         .unwrap_or(usize::MAX);
     for &cand in &cluster[1..] {
-        if let Some(bn) = r_idx.first_barrier_between(first.pos_in_region, cand.pos_in_region) {
+        if let Some(bn) =
+            summary.first_barrier_between(before, rid, first.pos_in_region, cand.pos_in_region)
+        {
             return Err(FuseCheckError::ImpureBarrier { node: bn });
         }
         if cand.pos_in_region >= min_out_use {
@@ -233,7 +366,7 @@ fn verify_horizontal_cluster(
             });
         }
         for &ov in &cand.out_vals {
-            min_out_use = min_out_use.min(r_idx.earliest_use(ov));
+            min_out_use = min_out_use.min(summary.earliest_use(ov));
         }
     }
     let inferred = pick_horizontal_builder(cluster);

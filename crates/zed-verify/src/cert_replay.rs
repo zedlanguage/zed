@@ -11,15 +11,18 @@ use zed_intern::Interner;
 use zed_zir::{ZirError, ZirModule, alpha_hash_module, validate_module};
 
 use crate::Grade;
-use crate::cert::{LinearWitness, RewriteStep, StepJustification, VerifyCert};
+use crate::cert::{DomainFactKind, RewriteStep, StepJustification, VerifyCert};
 use crate::cert_error::CertError;
-use crate::cert_validate::{validate_verify_cert, verify_linear_witness};
+use crate::cert_validate::validate_verify_cert;
+use crate::domain_fact::verify_domain_fact_step;
 use crate::farkas::FarkasError;
 use crate::fuse_check::{
     FuseCheckContext, FuseCheckError, FusionAuditReport, check_rc_balance_only,
     check_signatures_only, replay_single_fusion_intermediate, verify_single_fusion_final,
 };
-use crate::law_replay::{LawReplayContext, LawReplayError, replay_step_inner};
+use crate::law_replay::{
+    IncrementalReplayState, LawReplayContext, LawReplayError, replay_step_inner,
+};
 
 /// Combined policy context for unified `Law` + `Fusion` + `DomainFact`
 /// certificate verification.
@@ -161,6 +164,17 @@ pub enum CombinedReplayError {
         /// Zero-based step index.
         step: usize,
     },
+    /// A `DomainFact` step's kind, matched node opcode, or linear problem
+    /// failed semantic binding against the pre-step ZIR module.
+    #[error("domain-fact step {step} ({kind:?}) binding mismatch: {reason}")]
+    DomainFactBindingMismatch {
+        /// Zero-based step index.
+        step: usize,
+        /// Declared domain-fact kind.
+        kind: DomainFactKind,
+        /// Plain-language failure reason.
+        reason: &'static str,
+    },
 }
 
 fn validate_and_hash(module: &ZirModule, interner: &Interner) -> Result<ContentAddress, ZirError> {
@@ -168,45 +182,33 @@ fn validate_and_hash(module: &ZirModule, interner: &Interner) -> Result<ContentA
     alpha_hash_module(module, interner)
 }
 
-fn verify_domain_fact_step(
-    before: &ZirModule,
-    step: &RewriteStep,
-    witness: &LinearWitness,
-    step_idx: usize,
-) -> Result<(), CombinedReplayError> {
-    if step.matched.is_empty() {
-        return Err(CombinedReplayError::InvalidDomainFactMatched {
-            step: step_idx,
-            reason: "domain-fact step has an empty matched node set",
-        });
-    }
-    let count = before.nodes.len();
-    for &node in &step.matched {
-        if (node as usize) >= count {
-            return Err(CombinedReplayError::InvalidDomainFactMatched {
-                step: step_idx,
-                reason: "domain-fact matched node id is out of bounds",
-            });
-        }
-    }
-    let _ = verify_linear_witness(witness).map_err(|source| {
-        CombinedReplayError::InvalidDomainFactWitness {
-            step: step_idx,
-            source,
-        }
-    })?;
-    if step.before != step.after {
-        return Err(CombinedReplayError::DomainFactStateChange { step: step_idx });
-    }
-    Ok(())
-}
-
 struct CombinedStepAcc {
     law_steps: usize,
     fusion_reports: Vec<FusionAuditReport>,
     domain_fact_steps: usize,
     current: Option<ZirModule>,
+    inc: Option<IncrementalReplayState>,
     cur_rc_audited: bool,
+}
+
+impl CombinedStepAcc {
+    fn ensure_incremental(
+        &mut self,
+        before: &ZirModule,
+        step_before_hash: ContentAddress,
+        interner: &Interner,
+    ) -> &mut IncrementalReplayState {
+        let base = self.current.as_ref().unwrap_or(before);
+        self.inc
+            .get_or_insert_with(|| IncrementalReplayState::new(base, step_before_hash, interner))
+    }
+
+    fn materialize_for_fusion<'a>(&'a mut self, before: &'a ZirModule) -> &'a ZirModule {
+        if let Some(mut inc) = self.inc.take() {
+            self.current = Some(inc.materialize_compacted());
+        }
+        self.current.as_ref().unwrap_or(before)
+    }
 }
 
 #[expect(
@@ -224,24 +226,30 @@ fn replay_combined_step(
     ctx: &CombinedReplayContext,
     acc: &mut CombinedStepAcc,
 ) -> Result<(), CombinedReplayError> {
-    let state_before = acc.current.as_ref().unwrap_or(before);
     match &step.justification {
         StepJustification::Law { .. } => {
-            let next = replay_step_inner(state_before, step, step_idx, interner, &ctx.law)
+            let inc = acc.ensure_incremental(before, step.before, interner);
+            inc.apply_law_step(step, step_idx, interner, &ctx.law)
                 .map_err(|source| CombinedReplayError::Law {
                     step: step_idx,
                     source,
                 })?;
             acc.law_steps += 1;
-            acc.current = Some(next);
             acc.cur_rc_audited = false;
         }
-        StepJustification::DomainFact { witness, .. } => {
-            verify_domain_fact_step(state_before, step, witness, step_idx)?;
+        StepJustification::DomainFact { kind, witness } => {
+            if let Some(inc) = acc.inc.as_ref() {
+                inc.verify_domain_fact(step, *kind, witness, step_idx)?;
+            } else {
+                let state_before = acc.current.as_ref().unwrap_or(before);
+                verify_domain_fact_step(state_before, step, *kind, witness, step_idx)?;
+            }
             acc.domain_fact_steps += 1;
             acc.cur_rc_audited = false;
         }
         StepJustification::Fusion(fusion) if is_last => {
+            let check_before_rc = !acc.cur_rc_audited;
+            let state_before = acc.materialize_for_fusion(before);
             let rep = verify_single_fusion_final(
                 state_before,
                 after,
@@ -251,7 +259,7 @@ fn replay_combined_step(
                 step_idx,
                 interner,
                 &ctx.fuse,
-                !acc.cur_rc_audited,
+                check_before_rc,
             )
             .map_err(|source| CombinedReplayError::Fusion {
                 step: step_idx,
@@ -261,6 +269,8 @@ fn replay_combined_step(
             acc.cur_rc_audited = true;
         }
         StepJustification::Fusion(fusion) => {
+            let check_before_rc = !acc.cur_rc_audited;
+            let state_before = acc.materialize_for_fusion(before);
             let (next, rep) = replay_single_fusion_intermediate(
                 state_before,
                 step,
@@ -268,7 +278,7 @@ fn replay_combined_step(
                 step_idx,
                 interner,
                 &ctx.fuse,
-                !acc.cur_rc_audited,
+                check_before_rc,
             )
             .map_err(|source| CombinedReplayError::Fusion {
                 step: step_idx,
@@ -328,6 +338,7 @@ pub fn verify_combined_cert(
         fusion_reports: Vec::new(),
         domain_fact_steps: 0,
         current: None,
+        inc: None,
         cur_rc_audited: true,
     };
     let last_idx = cert.steps.len() - 1;
@@ -381,8 +392,8 @@ fn replay_trace_step(
             acc.law_steps += 1;
             acc.cur_rc_audited = false;
         }
-        StepJustification::DomainFact { witness, .. } => {
-            verify_domain_fact_step(prev, step, witness, step_idx)?;
+        StepJustification::DomainFact { kind, witness } => {
+            verify_domain_fact_step(prev, step, *kind, witness, step_idx)?;
             acc.domain_fact_steps += 1;
             acc.cur_rc_audited = false;
         }
@@ -441,6 +452,7 @@ pub fn verify_combined_trace(
         fusion_reports: Vec::new(),
         domain_fact_steps: 0,
         current: None,
+        inc: None,
         cur_rc_audited: true,
     };
     let mut prev = initial;

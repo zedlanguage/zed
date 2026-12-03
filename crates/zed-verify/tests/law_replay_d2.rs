@@ -264,12 +264,36 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
     let (_, sum) = b24.emit_prim(r24, PrimOp::Add, &[rg_v, ag_v], f_int(), sp())?;
     b24.set_region_results(r24, &[sum])?;
 
+    let b24_mod = b24.finish();
+    let mut mid24 = ModuleBuilder::new();
+    let (mf24, mr24, _) = mid24.begin_function(interner.intern("l24"), &[], true, sp())?;
+    mid24.set_entry(mf24);
+    let (_, mlo) = mid24.emit_const(mr24, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, mhi) = mid24.emit_const(mr24, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+    let _ = mid24.emit_const(mr24, ConstVal::Int(Int::from(4)), f_int(), sp())?;
+    let _ = mid24.emit_prim(
+        mr24,
+        PrimOp::RangeMake { inclusive: false },
+        &[mlo, mhi],
+        f_rng_int(),
+        sp(),
+    )?;
+    let (_, mk4) = mid24.emit_const(mr24, ConstVal::Int(Int::from(4)), f_int(), sp())?;
+    let (_, mc7) = mid24.emit_const(mr24, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+    let (_, mc8) = mid24.emit_const(mr24, ConstVal::Int(Int::from(8)), f_int(), sp())?;
+    let (_, marr) = mid24.emit_prim(mr24, PrimOp::ArrayMake, &[mc7, mc8], f_arr_int(), sp())?;
+    let (_, mi1) = mid24.emit_const(mr24, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let (mag_n, mag_v) = mid24.emit_prim(mr24, PrimOp::ArrayGet, &[marr, mi1], f_int(), sp())?;
+    let (_, msum) = mid24.emit_prim(mr24, PrimOp::Add, &[mk4, mag_v], f_int(), sp())?;
+    mid24.set_region_results(mr24, &[msum])?;
+    let mid24_mod = mid24.finish();
+
     let mut a24 = ModuleBuilder::new();
     let (af24, ar24, _) = a24.begin_function(interner.intern("l24"), &[], true, sp())?;
     a24.set_entry(af24);
     let (_, alo) = a24.emit_const(ar24, ConstVal::Int(Int::zero()), f_int(), sp())?;
     let (_, ahi) = a24.emit_const(ar24, ConstVal::Int(Int::from(10)), f_int(), sp())?;
-    let (_, ak4) = a24.emit_const(ar24, ConstVal::Int(Int::from(4)), f_int(), sp())?;
+    let _ = a24.emit_const(ar24, ConstVal::Int(Int::from(4)), f_int(), sp())?;
     let _ = a24.emit_prim(
         ar24,
         PrimOp::RangeMake { inclusive: false },
@@ -277,23 +301,52 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
         f_rng_int(),
         sp(),
     )?;
+    let (_, ak4) = a24.emit_const(ar24, ConstVal::Int(Int::from(4)), f_int(), sp())?;
     let (_, ac7) = a24.emit_const(ar24, ConstVal::Int(Int::from(7)), f_int(), sp())?;
     let (_, ac8) = a24.emit_const(ar24, ConstVal::Int(Int::from(8)), f_int(), sp())?;
     let _ = a24.emit_prim(ar24, PrimOp::ArrayMake, &[ac7, ac8], f_arr_int(), sp())?;
     let _ = a24.emit_const(ar24, ConstVal::Int(Int::one()), f_int(), sp())?;
     let (_, asum) = a24.emit_prim(ar24, PrimOp::Add, &[ak4, ac8], f_int(), sp())?;
     a24.set_region_results(ar24, &[asum])?;
-    check_law(
-        &b24.finish(),
-        &a24.finish(),
-        AlgebraLawId::LookupThroughFam,
-        vec![rg_n.0, ag_n.0],
-        Some(range_witness(4, 0, 10)),
-        &interner,
-        &ctx,
-    )?;
+    let a24_mod = a24.finish();
+    let (hb24, hm24, ha24) = (
+        alpha_hash_module(&b24_mod, &interner)?,
+        alpha_hash_module(&mid24_mod, &interner)?,
+        alpha_hash_module(&a24_mod, &interner)?,
+    );
+    let l24_cert = VerifyCert {
+        initial: hb24,
+        final_addr: ha24,
+        steps: vec![
+            RewriteStep {
+                before: hb24,
+                after: hm24,
+                matched: vec![rg_n.0],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::LookupThroughFam,
+                    side: Some(range_witness(4, 0, 10)),
+                },
+            },
+            RewriteStep {
+                before: hm24,
+                after: ha24,
+                matched: vec![mag_n.0],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::LookupThroughFam,
+                    side: Some(range_witness(1, 0, 2)),
+                },
+            },
+        ],
+    };
+    assert_eq!(
+        replay_law_cert(&b24_mod, &a24_mod, &l24_cert, &interner, &ctx)?,
+        Grade::Proved
+    );
+    let _ = ag_n;
 
-    // Law 25: LookupThroughGroup: group(f, g)[k] -> discard(f, λx. g(x) == k)
+    // Law 25: LookupThroughGroup: group(f, g)[k] -> empty-guarded discard(f, λx. g(x) == k)
+    let nf = interner.intern("notFound");
+    let ctx_nf = LawReplayContext::strict().with_not_found_atom(nf);
     let mut b25 = ModuleBuilder::new();
     let (f25, r25, ps25) = b25.begin_function(
         interner.intern("l25"),
@@ -304,7 +357,7 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
     b25.set_entry(f25);
     let gfn = emit_unary_add(&mut b25, r25, 1)?;
     let (gn25, gv25) = b25.emit_prim(r25, PrimOp::Group, &[ps25[0], gfn], f_map_int(), sp())?;
-    let (mn25, mv25) = b25.emit_prim(r25, PrimOp::MapGet, &[gv25, ps25[1]], f_arr_int(), sp())?;
+    let (mn25, mv25) = b25.emit_prim(r25, PrimOp::MapGet, &[gv25, ps25[1]], f_map_int(), sp())?;
     b25.set_region_results(r25, &[mv25])?;
     let mut before25 = b25.finish();
     before25.remaps.push(NodeRemapInfo {
@@ -358,8 +411,22 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
         sp(),
     )?;
     let (adn25, adv25) =
-        a25.emit_prim(ar25, PrimOp::Discard, &[aps25[0], plam], f_arr_int(), sp())?;
-    a25.set_region_results(ar25, &[adv25])?;
+        a25.emit_prim(ar25, PrimOp::Discard, &[aps25[0], plam], f_map_int(), sp())?;
+    let (_, dlen) = a25.emit_prim(ar25, PrimOp::MapLen, &[adv25], f_int(), sp())?;
+    let (_, z0) = a25.emit_const(ar25, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, is_emp) = a25.emit_prim(ar25, PrimOp::Eq, &[dlen, z0], f_bool(), sp())?;
+    let (fbr, _) = a25.create_region(RegionKind::GammaBranch, &[])?;
+    a25.set_region_results(fbr, &[adv25])?;
+    let (tbr, _) = a25.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, nfv) = a25.emit_const(
+        tbr,
+        ConstVal::Atom(nf),
+        EdgeFact::typed(ZirType::Atom(Some(nf))),
+        sp(),
+    )?;
+    a25.set_region_results(tbr, &[nfv])?;
+    let (_, gouts) = a25.emit_gamma(ar25, is_emp, &[], &[fbr, tbr], &[f_map_int()], sp())?;
+    a25.set_region_results(ar25, &[gouts[0]])?;
     let mut after25 = a25.finish();
     attach_discard(&mut after25, adn25);
     check_law(
@@ -369,7 +436,7 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
         vec![gn25.0, mn25.0],
         None,
         &interner,
-        &ctx,
+        &ctx_nf,
     )
 }
 

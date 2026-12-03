@@ -17,6 +17,7 @@ use super::audit_hash::{
 };
 use super::guards::first_impure_node;
 use super::index::{collect_child_regions, node_outs};
+use super::prune::find_multi_use_unique_values;
 use super::replay::ReplayedFusion;
 
 /// Validates producer, consumer, and `step.matched` node sets against `before`.
@@ -263,6 +264,11 @@ fn check_forged_unique_aliases(
                 return Err(FuseCheckError::ForgedUniqueAlias { value: av });
             }
         }
+    }
+    let mut multi_unique = find_multi_use_unique_values(after);
+    multi_unique.sort_by_key(|v| v.0);
+    if let Some(&vid) = multi_unique.first() {
+        return Err(FuseCheckError::ForgedUniqueAlias { value: vid });
     }
     Ok(())
 }

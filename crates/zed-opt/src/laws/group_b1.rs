@@ -13,11 +13,15 @@ use crate::fold_plan_zir_map::init_is_identity;
 
 use super::clone::{inline_region_into, node_span};
 use super::group_a1::collect_prim_nodes;
+use super::group_b1_scan::{simplify_singleton_step, singleton_step_fact};
 use super::group_b2::{
     classify_scan_monoid, collect_theta_nodes, const_i64, is_collection_type,
     static_empty_collection,
 };
-use super::guards::{debug_filter_allows, is_float_type, is_pure_total_node};
+use super::guards::{
+    debug_filter_allows, is_float_type, is_pure_total_node, static_failure_atom, type_admits_atom,
+    value_non_atom_pure,
+};
 use super::index::{ModuleIndex, RewriteBatch};
 use super::{LawConfig, LawWitnessDetail};
 
@@ -40,6 +44,10 @@ pub(crate) fn apply_empty_fold(
         let sp = node_span(module, nid);
         let Some(empty_op) = (inputs.len() >= 3
             && outputs.len() == 1
+            && value_non_atom_pure(module, idx, inputs[2])
+            && inputs
+                .get(3)
+                .is_none_or(|&init_v| value_non_atom_pure(module, idx, init_v))
             && debug_filter_allows(AlgebraLawId::EmptyFold, &[sp], config))
         .then(|| static_empty_collection(module, idx, inputs[0]))
         .flatten() else {
@@ -103,44 +111,48 @@ fn try_singleton_scan_one(
     let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
     let sp = node_span(module, nid);
-    let Some((make_op, elem)) = (inputs.len() >= 3
+    let Some((make_op, elem)) = ((inputs.len() == 3 || inputs.len() == 4)
         && outputs.len() == 1
         && debug_filter_allows(AlgebraLawId::SingletonFold, &[sp], config))
     .then(|| static_singleton_collection(module, idx, inputs[0]))
     .flatten() else {
         return;
     };
-    let flags = const_i64(module, idx, inputs[1]).unwrap_or(0);
+    let Some(flags) = const_i64(module, idx, inputs[1]) else {
+        return;
+    };
+    let exclusive = (flags & 3) == SCAN_FLAG_EXCLUSIVE;
+    let has_init = (flags & SCAN_FLAG_HAS_INIT) != 0;
+    if has_init != (inputs.len() == 4) || (exclusive && !has_init) {
+        return;
+    }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
-    let x = batch.resolve(elem);
-    let outer_is_float = is_float_type(&out_fact.ty);
     let is_coll = is_collection_type(&out_fact.ty);
-    let step_fact = if is_coll {
-        module.edge_fact(x).cloned().unwrap_or_default()
-    } else {
-        out_fact.clone()
+    if exclusive && !is_coll {
+        return;
+    }
+    let elem_fact = module.edge_fact(elem).cloned().unwrap_or_default();
+    if !singleton_inputs_non_atom(module, idx, elem, &elem_fact, &inputs, exclusive) {
+        return;
+    }
+    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact, is_coll) else {
+        return;
     };
-    let item = if is_coll && (flags & 3) == SCAN_FLAG_EXCLUSIVE {
-        inputs.get(3).map(|&iv| batch.resolve(iv))
-    } else if let Some(&init_v) = inputs.get(3) {
-        Some(simplify_step(
-            module,
-            idx,
-            batch,
-            rid,
-            nid,
-            inputs[2],
-            flags,
-            init_v,
-            x,
-            step_fact,
-            outer_is_float,
-            sp,
-        ))
-    } else {
-        Some(x)
-    };
-    let Some(val) = item else {
+    let x = batch.resolve(elem);
+    let Some(val) = simplify_singleton_step(
+        module,
+        idx,
+        batch,
+        rid,
+        nid,
+        &inputs,
+        flags,
+        x,
+        &elem_fact.ty,
+        step_fact,
+        is_float_type(&out_fact.ty),
+        sp,
+    ) else {
         return;
     };
     let repl = if is_coll {
@@ -163,42 +175,27 @@ fn try_singleton_scan_one(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "singleton step checks exact non-float monoid identity before emitting Apply"
-)]
-fn simplify_step(
-    module: &mut ZirModule,
+fn singleton_inputs_non_atom(
+    module: &ZirModule,
     idx: &ModuleIndex,
-    batch: &mut RewriteBatch,
-    rid: RegionId,
-    anchor: NodeId,
-    step_fn: ValueId,
-    flags: i64,
-    init_v: ValueId,
-    x: ValueId,
-    out_fact: EdgeFact,
-    forbid_float: bool,
-    span: Span,
-) -> ValueId {
-    if !forbid_float
-        && !is_float_type(&out_fact.ty)
-        && let Some((spec, _)) = classify_scan_monoid(module, idx, step_fn, flags, &out_fact.ty)
-        && spec.props.exact
-        && init_is_identity(module, init_v, spec.identity)
-    {
-        return x;
-    }
-    batch
-        .emit_apply_indirect(
-            module,
-            rid,
-            Some(anchor),
-            &[batch.resolve(step_fn), batch.resolve(init_v), x],
-            out_fact,
-            span,
-        )
-        .1
+    elem: ValueId,
+    elem_fact: &EdgeFact,
+    inputs: &[ValueId],
+    exclusive: bool,
+) -> bool {
+    static_failure_atom(module, idx, elem).is_none()
+        && !type_admits_atom(&elem_fact.ty)
+        && (!exclusive || value_non_atom_pure(module, idx, elem))
+        && static_failure_atom(module, idx, inputs[2]).is_none()
+        && module
+            .edge_fact(inputs[2])
+            .is_some_and(|f| !type_admits_atom(&f.ty))
+        && inputs.get(3).is_none_or(|&iv| {
+            static_failure_atom(module, idx, iv).is_none()
+                && module
+                    .edge_fact(iv)
+                    .is_some_and(|f| !type_admits_atom(&f.ty))
+        })
 }
 
 fn apply_singleton_theta(
@@ -393,12 +390,20 @@ fn emit_split_fold(
         batch.resolve(inputs[2]),
         batch.resolve(inputs[3]),
     );
+    let (ua, ub) = (batch.resolve(u_in[0]), batch.resolve(u_in[1]));
+    for v in [fv, sv, iv] {
+        batch.downgrade_unique(module, v);
+    }
+    if !idx.is_single_use(inputs[0]) {
+        batch.downgrade_unique(module, ua);
+        batch.downgrade_unique(module, ub);
+    }
     let (_, fa) = batch.emit_prim(
         module,
         rid,
         Some(nid),
         PrimOp::PrefixScan,
-        &[batch.resolve(u_in[0]), fv, sv, iv],
+        &[ua, fv, sv, iv],
         out_fact.clone(),
         sp_n,
     );
@@ -407,7 +412,7 @@ fn emit_split_fold(
         rid,
         Some(nid),
         PrimOp::PrefixScan,
-        &[batch.resolve(u_in[1]), fv, sv, iv],
+        &[ub, fv, sv, iv],
         out_fact.clone(),
         sp_n,
     );

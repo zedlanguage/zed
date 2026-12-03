@@ -8,7 +8,7 @@ use zed_zir::{
 };
 
 use super::clone::is_key_only_binary_pred;
-use super::group_a1::emit_composed_unary_lambda;
+use super::group_a1::{emit_composed_key_only_pred, emit_composed_unary_lambda};
 use super::guards::{
     is_pure_total_lambda_val, is_pure_total_node, is_pure_total_region, lambda_arity,
     lambda_body_of, region_cannot_fail,
@@ -24,7 +24,7 @@ pub(crate) fn replay_discard_identity_fusion(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::Discard) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::Discard) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -33,7 +33,9 @@ pub(crate) fn replay_discard_identity_fusion(
         if inputs.len() != 2 || outputs.len() != 1 {
             continue;
         }
-        if lambda_returns_const_bool(module, idx, inputs[1]) == Some(true) {
+        if lambda_returns_const_bool(module, idx, inputs[1]) == Some(true)
+            && discard_identity_preserves_repr(module, idx, inputs[0], outputs[0])
+        {
             let repl = batch.resolve(inputs[0]);
             batch.substitute(outputs[0], repl);
             batch.mark_dead(nid);
@@ -58,7 +60,7 @@ pub(crate) fn replay_discard_reindex_commutation(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, n_disc) in collect_prim_nodes(module, PrimOp::Discard) {
+    for (rid, n_disc) in collect_prim_nodes(module, batch, PrimOp::Discard) {
         if !batch.can_fire_one(n_disc) {
             continue;
         }
@@ -73,8 +75,8 @@ pub(crate) fn replay_disjoint_union_distribution(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    let mut candidates = collect_prim_nodes(module, PrimOp::Reindex);
-    candidates.extend(collect_prim_nodes(module, PrimOp::Discard));
+    let mut candidates = collect_prim_nodes(module, batch, PrimOp::Reindex);
+    candidates.extend(collect_prim_nodes(module, batch, PrimOp::Discard));
     for (rid, nid) in candidates {
         if !batch.can_fire_one(nid) {
             continue;
@@ -185,6 +187,38 @@ fn match_discard_reindex(
         sp_d: node_span(module, n_disc),
         sp_r: node_span(module, n_reidx),
     })
+}
+
+fn discard_identity_preserves_repr(
+    module: &ZirModule,
+    idx: &ReplayIndex,
+    src: ValueId,
+    out: ValueId,
+) -> bool {
+    let prod = idx
+        .producer(src)
+        .and_then(|p| module.nodes.get(p))
+        .map(|n| n.kind);
+    let non_coll = |bad_set: bool| {
+        !matches!(
+            prod,
+            Some(NodeKind::Prim(
+                PrimOp::ArrayMake | PrimOp::SeqMake | PrimOp::RangeMake { .. }
+            ))
+        ) && !matches!(
+            (bad_set, prod),
+            (true, Some(NodeKind::Prim(PrimOp::SetMake)))
+                | (false, Some(NodeKind::Prim(PrimOp::MapMake)))
+        )
+    };
+    match (
+        module.edge_fact(src).map(|f| &f.ty),
+        module.edge_fact(out).map(|f| &f.ty),
+    ) {
+        (Some(ZirType::Map(_, _)), Some(ZirType::Map(_, _))) => non_coll(true),
+        (Some(ZirType::Set(_)), Some(ZirType::Set(_))) => non_coll(false),
+        _ => false,
+    }
 }
 
 fn lambda_returns_const_bool(module: &ZirModule, idx: &ReplayIndex, val: ValueId) -> Option<bool> {
@@ -345,49 +379,6 @@ fn emit_conj_pred_lambda(
         .1
 }
 
-fn emit_composed_key_only_pred(
-    module: &mut ZirModule,
-    batch: &mut ReplayBatch,
-    site: EmitSite,
-    key_fn: ValueId,
-    pred_fn: ValueId,
-) -> ValueId {
-    let (k_cap, p_cap) = (batch.resolve(key_fn), batch.resolve(pred_fn));
-    let k_fact = module.edge_fact(k_cap).cloned().unwrap_or_default();
-    let p_fact = module.edge_fact(p_cap).cloned().unwrap_or_default();
-    let (body, params) = batch.create_region(
-        module,
-        RegionKind::Lambda,
-        &[EdgeFact::default(), EdgeFact::default(), k_fact, p_fact],
-    );
-    let body_site = EmitSite::append(body, site.span);
-    let (_, rk) = batch.emit_apply_indirect(
-        module,
-        body_site,
-        &[params[2], params[0]],
-        EdgeFact::default(),
-    );
-    let (_, res) = batch.emit_apply_indirect(
-        module,
-        body_site,
-        &[params[3], rk, params[1]],
-        EdgeFact::typed(ZirType::Bool),
-    );
-    set_region_results(module, body, vec![res]);
-    batch
-        .emit_lambda(
-            module,
-            site,
-            body,
-            &[k_cap, p_cap],
-            (
-                vec![ZirType::Unknown, ZirType::Unknown],
-                vec![ZirType::Bool],
-            ),
-        )
-        .1
-}
-
 fn try_distribute_over_union(
     module: &mut ZirModule,
     idx: &ReplayIndex,
@@ -411,8 +402,13 @@ fn try_distribute_over_union(
     let mut b_args = vec![batch.resolve(u_in[1])];
     for &fn_v in inputs.iter().skip(1) {
         let rv = batch.resolve(fn_v);
+        batch.downgrade_unique(module, rv);
         a_args.push(rv);
         b_args.push(rv);
+    }
+    if !idx.is_single_use(inputs[0]) {
+        batch.downgrade_unique(module, a_args[0]);
+        batch.downgrade_unique(module, b_args[0]);
     }
     let site_n = EmitSite::before(rid, nid, node_span(module, nid));
     let site_u = EmitSite::before(rid, nid, node_span(module, u_nid));
@@ -445,9 +441,9 @@ fn match_union_dist(
         return None;
     };
     let info = idx.remap_of(module, nid)?.clone();
-    let u_nid = (!info.may_collide
-        && inputs.len() >= 2
+    let u_nid = (inputs.len() >= 2
         && outputs.len() == 1
+        && !info.may_collide
         && inputs
             .iter()
             .skip(1)

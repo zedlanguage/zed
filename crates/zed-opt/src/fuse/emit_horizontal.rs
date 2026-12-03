@@ -12,9 +12,8 @@
 use std::collections::BTreeMap;
 
 use zed_ds::Id;
-use zed_hash::FxHashMap;
 use zed_verify::BuilderKind;
-use zed_zir::{AliasClass, EdgeFact, RegionId, ValueId, ZirModule};
+use zed_zir::{AliasClass, EdgeFact, NodeId, RegionId, ValueId, ZirModule};
 
 use crate::laws::clone::{inline_region_filtered, node_span};
 use crate::laws::index::{ModuleIndex, RewriteBatch};
@@ -22,87 +21,203 @@ use crate::laws::index::{ModuleIndex, RewriteBatch};
 use super::analyze::{LoopRole, ModuleFuseView};
 use super::analyze_loop::node_ins;
 use super::emit_common::{emit_guarded_theta, emit_source_elem, emit_source_setup};
-use super::guards::node_contains_impure;
+use super::guards::is_node_directly_impure;
 use super::prune::collect_child_regions;
 use super::{FuseConfig, FusionDirection, PendingFusion};
 
-/// Per-region `O(V + E)` index supporting `O(1)` barrier and dominance checks.
-struct RegionHorizIndex {
-    barrier_prefix: Vec<u32>,
-    first_use_pos: FxHashMap<ValueId, usize>,
+enum HorizFrame {
+    EnterRegion(RegionId),
+    StepRegion {
+        rid: RegionId,
+        pos: usize,
+    },
+    ExitNode {
+        rid: RegionId,
+        nid: NodeId,
+        child_start: usize,
+        child_len: usize,
+    },
 }
 
-impl RegionHorizIndex {
-    fn build(module: &ZirModule, rid: RegionId) -> Self {
-        let Some(reg) = module.regions.get(rid) else {
-            return Self {
-                barrier_prefix: Vec::new(),
-                first_use_pos: FxHashMap::default(),
-            };
-        };
-        let mut barrier_prefix = Vec::with_capacity(reg.nodes.len() + 1);
-        barrier_prefix.push(0u32);
-        let mut first_use_pos: FxHashMap<ValueId, usize> = FxHashMap::default();
-        let mut child_stack = Vec::new();
-        let mut running = 0u32;
+struct HorizDfs {
+    visited: Vec<bool>,
+    active_pos: Vec<usize>,
+    earliest_use: Vec<usize>,
+    node_impure: Vec<bool>,
+    region_impure: Vec<bool>,
+    child_pool: Vec<RegionId>,
+    tmp_children: Vec<RegionId>,
+    stack: Vec<HorizFrame>,
+}
 
-        for (pos, &nid) in reg.nodes.iter().enumerate() {
-            if node_contains_impure(module, nid) {
-                running = running.saturating_add(1);
-            }
-            barrier_prefix.push(running);
-            record_subtree_uses(module, nid, pos, &mut first_use_pos, &mut child_stack);
+/// Whole-module `O(V + E)` summary for horizontal barrier and dominance queries
+/// across arbitrarily deep region nesting without re-walking subtrees.
+struct ModuleHorizSummary {
+    earliest_use: Vec<usize>,
+    node_impure: Vec<bool>,
+    barrier_prefixes: Vec<Option<Vec<u32>>>,
+}
+
+impl ModuleHorizSummary {
+    fn build(module: &ZirModule) -> Self {
+        let num_regions = module.regions.len();
+        let mut dfs = HorizDfs {
+            visited: vec![false; num_regions],
+            active_pos: vec![usize::MAX; num_regions],
+            earliest_use: vec![usize::MAX; module.values.len()],
+            node_impure: vec![false; module.nodes.len()],
+            region_impure: vec![false; num_regions],
+            child_pool: Vec::new(),
+            tmp_children: Vec::new(),
+            stack: Vec::new(),
+        };
+        let roots = find_root_regions(module, num_regions);
+        for root in roots {
+            dfs_region_tree(module, root, &mut dfs);
         }
         Self {
-            barrier_prefix,
-            first_use_pos,
+            earliest_use: dfs.earliest_use,
+            node_impure: dfs.node_impure,
+            barrier_prefixes: vec![None; num_regions],
         }
     }
 
-    /// `O(1)` check: no impure node strictly between `pos_a` and `pos_b`.
-    fn no_barrier_between(&self, pos_a: usize, pos_b: usize) -> bool {
-        let (lo, hi) = if pos_a <= pos_b {
-            (pos_a, pos_b)
-        } else {
-            (pos_b, pos_a)
-        };
-        let b_lo = self.barrier_prefix.get(lo + 1).copied().unwrap_or(0);
-        let b_hi = self.barrier_prefix.get(hi).copied().unwrap_or(0);
-        b_hi == b_lo
+    fn barrier_prefix(&mut self, module: &ZirModule, rid: RegionId) -> &[u32] {
+        let idx = rid.index();
+        let slot = &mut self.barrier_prefixes[idx];
+        let node_impure = &self.node_impure;
+        slot.get_or_insert_with(|| {
+            let nodes = module
+                .regions
+                .get(rid)
+                .map_or(&[][..], |r| r.nodes.as_slice());
+            let mut prefix = Vec::with_capacity(nodes.len() + 1);
+            prefix.push(0u32);
+            let mut running = 0u32;
+            for &nid in nodes {
+                if node_impure.get(nid.index()).copied().unwrap_or(true) {
+                    running = running.saturating_add(1);
+                }
+                prefix.push(running);
+            }
+            prefix
+        })
     }
 
-    /// `O(1)` lookup: earliest top-level node position in this region using `vid`.
+    /// `O(1)` lookup: earliest top-level position in `vid`'s defining region using `vid`.
     fn earliest_use(&self, vid: ValueId) -> usize {
-        self.first_use_pos.get(&vid).copied().unwrap_or(usize::MAX)
+        self.earliest_use
+            .get(vid.index())
+            .copied()
+            .unwrap_or(usize::MAX)
     }
 }
 
-fn record_subtree_uses(
-    module: &ZirModule,
-    root_nid: zed_zir::NodeId,
-    pos: usize,
-    first_use_pos: &mut FxHashMap<ValueId, usize>,
-    stack: &mut Vec<RegionId>,
-) {
-    for &iv in node_ins(module, root_nid) {
-        first_use_pos.entry(iv).or_insert(pos);
-    }
-    stack.clear();
-    collect_child_regions(module, root_nid, stack);
-    while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &rv in &reg.results {
-            first_use_pos.entry(rv).or_insert(pos);
-        }
-        for &nid in &reg.nodes {
-            for &iv in node_ins(module, nid) {
-                first_use_pos.entry(iv).or_insert(pos);
+fn find_root_regions(module: &ZirModule, num_regions: usize) -> Vec<RegionId> {
+    let mut has_parent = vec![false; num_regions];
+    let mut children = Vec::new();
+    for (nid, _) in module.nodes.iter_enumerated() {
+        children.clear();
+        collect_child_regions(module, nid, &mut children);
+        for &crid in &children {
+            if let Some(slot) = has_parent.get_mut(crid.index()) {
+                *slot = true;
             }
-            collect_child_regions(module, nid, stack);
         }
     }
+    (0..num_regions)
+        .filter(|&i| !has_parent[i])
+        .map(|i| RegionId(u32::try_from(i).unwrap_or(u32::MAX)))
+        .collect()
+}
+
+#[inline]
+fn record_use(module: &ZirModule, active_pos: &[usize], earliest_use: &mut [usize], iv: ValueId) {
+    if let Some(val) = module.values.get(iv) {
+        let p = active_pos[val.region.index()];
+        let slot = &mut earliest_use[iv.index()];
+        if p < *slot {
+            *slot = p;
+        }
+    }
+}
+
+fn dfs_region_tree(module: &ZirModule, root: RegionId, dfs: &mut HorizDfs) {
+    dfs.stack.push(HorizFrame::EnterRegion(root));
+    while let Some(frame) = dfs.stack.pop() {
+        match frame {
+            HorizFrame::EnterRegion(rid) => {
+                if !dfs.visited[rid.index()] {
+                    dfs.visited[rid.index()] = true;
+                    dfs.stack.push(HorizFrame::StepRegion { rid, pos: 0 });
+                }
+            }
+            HorizFrame::StepRegion { rid, pos } => {
+                let Some(reg) = module.regions.get(rid) else {
+                    continue;
+                };
+                if pos < reg.nodes.len() {
+                    let nid = reg.nodes[pos];
+                    dfs.active_pos[rid.index()] = pos;
+                    for &iv in node_ins(module, nid) {
+                        record_use(module, &dfs.active_pos, &mut dfs.earliest_use, iv);
+                    }
+                    let direct = is_node_directly_impure(module, nid);
+                    dfs.node_impure[nid.index()] = direct;
+                    dfs.stack.push(HorizFrame::StepRegion { rid, pos: pos + 1 });
+                    dfs.tmp_children.clear();
+                    collect_child_regions(module, nid, &mut dfs.tmp_children);
+                    if dfs.tmp_children.is_empty() {
+                        dfs.region_impure[rid.index()] |= direct;
+                    } else {
+                        let child_start = dfs.child_pool.len();
+                        dfs.child_pool.extend_from_slice(&dfs.tmp_children);
+                        let child_len = dfs.tmp_children.len();
+                        dfs.stack.push(HorizFrame::ExitNode {
+                            rid,
+                            nid,
+                            child_start,
+                            child_len,
+                        });
+                        for &crid in dfs.tmp_children.iter().rev() {
+                            dfs.stack.push(HorizFrame::EnterRegion(crid));
+                        }
+                    }
+                } else {
+                    dfs.active_pos[rid.index()] = usize::MAX;
+                    for &rv in &reg.results {
+                        record_use(module, &dfs.active_pos, &mut dfs.earliest_use, rv);
+                    }
+                }
+            }
+            HorizFrame::ExitNode {
+                rid,
+                nid,
+                child_start,
+                child_len,
+            } => {
+                let child_impure = dfs.child_pool[child_start..child_start + child_len]
+                    .iter()
+                    .any(|&crid| dfs.region_impure[crid.index()]);
+                dfs.child_pool.truncate(child_start);
+                let impure = dfs.node_impure[nid.index()] | child_impure;
+                dfs.node_impure[nid.index()] = impure;
+                dfs.region_impure[rid.index()] |= impure;
+            }
+        }
+    }
+}
+
+/// `O(1)` check: no impure node strictly between `pos_a` and `pos_b`.
+fn no_barrier_between(barrier_prefix: &[u32], pos_a: usize, pos_b: usize) -> bool {
+    let (lo, hi) = if pos_a <= pos_b {
+        (pos_a, pos_b)
+    } else {
+        (pos_b, pos_a)
+    };
+    let b_lo = barrier_prefix.get(lo + 1).copied().unwrap_or(0);
+    let b_hi = barrier_prefix.get(hi).copied().unwrap_or(0);
+    b_hi == b_lo
 }
 
 /// Runs one strictly `O(V + E)` horizontal multi-consumer fusion sweep across
@@ -121,18 +236,18 @@ pub(crate) fn run_horizontal_fusion_sweep(
             by_key.entry((cl.region, cl.src)).or_default().push(li);
         }
     }
+    if !by_key.values().any(|v| v.len() >= 2) {
+        return Vec::new();
+    }
 
-    let mut region_indices: Vec<Option<RegionHorizIndex>> =
-        (0..module.regions.len()).map(|_| None).collect();
+    let mut summary = ModuleHorizSummary::build(module);
     let mut out = Vec::new();
     for ((rid, src), mut indices) in by_key {
         if indices.len() < 2 {
             continue;
         }
         indices.sort_by_key(|&i| view.loops[i].pos_in_region);
-        let r_idx =
-            region_indices[rid.index()].get_or_insert_with(|| RegionHorizIndex::build(module, rid));
-        let clusters = partition_independent_clusters(r_idx, view, &indices);
+        let clusters = partition_independent_clusters(&mut summary, module, rid, view, &indices);
         for cluster in clusters {
             if pick_horizontal_builder(view, &cluster) != target_builder {
                 continue;
@@ -167,10 +282,13 @@ pub(crate) fn run_horizontal_fusion_sweep(
 /// 2. `cand` itself does not depend on any output of `cur` (which would give
 ///    `min_out_use <= cand.pos_in_region`).
 fn partition_independent_clusters(
-    r_idx: &RegionHorizIndex,
+    summary: &mut ModuleHorizSummary,
+    module: &ZirModule,
+    rid: RegionId,
     view: &ModuleFuseView,
     indices: &[usize],
 ) -> Vec<Vec<usize>> {
+    let prefix = summary.barrier_prefix(module, rid).to_vec();
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut min_out_use = usize::MAX;
@@ -179,12 +297,12 @@ fn partition_independent_clusters(
         let cand = &view.loops[li];
         let can_join = cur.first().is_some_and(|&first_i| {
             let first = &view.loops[first_i];
-            r_idx.no_barrier_between(first.pos_in_region, cand.pos_in_region)
+            no_barrier_between(&prefix, first.pos_in_region, cand.pos_in_region)
                 && cand.pos_in_region < min_out_use
         });
         if cur.is_empty() || can_join {
             for &ov in &cand.out_vals {
-                min_out_use = min_out_use.min(r_idx.earliest_use(ov));
+                min_out_use = min_out_use.min(summary.earliest_use(ov));
             }
             cur.push(li);
         } else {
@@ -194,7 +312,7 @@ fn partition_independent_clusters(
             min_out_use = cand
                 .out_vals
                 .iter()
-                .map(|&ov| r_idx.earliest_use(ov))
+                .map(|&ov| summary.earliest_use(ov))
                 .min()
                 .unwrap_or(usize::MAX);
             cur = vec![li];

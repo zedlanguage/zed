@@ -36,7 +36,9 @@ pub(crate) fn apply_discard_identity_fusion(
             continue;
         }
         let sp = node_span(module, nid);
-        if lambda_returns_const_bool(module, idx, inputs[1]) == Some(true) {
+        if lambda_returns_const_bool(module, idx, inputs[1]) == Some(true)
+            && discard_identity_preserves_repr(module, idx, inputs[0], outputs[0])
+        {
             if !debug_filter_allows(AlgebraLawId::DiscardIdentityFusion, &[sp], config) {
                 continue;
             }
@@ -209,6 +211,36 @@ fn emit_commuted_discard_reindex(
         },
         None,
     );
+}
+
+fn discard_identity_preserves_repr(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    src: ValueId,
+    out: ValueId,
+) -> bool {
+    let prod_kind = idx
+        .producer(src)
+        .and_then(|p| module.nodes.get(p))
+        .map(|n| n.kind);
+    match (
+        module.edge_fact(src).map(|f| &f.ty),
+        module.edge_fact(out).map(|f| &f.ty),
+    ) {
+        (Some(ZirType::Map(_, _)), Some(ZirType::Map(_, _))) => !matches!(
+            prod_kind,
+            Some(NodeKind::Prim(
+                PrimOp::ArrayMake | PrimOp::SeqMake | PrimOp::SetMake | PrimOp::RangeMake { .. }
+            ))
+        ),
+        (Some(ZirType::Set(_)), Some(ZirType::Set(_))) => !matches!(
+            prod_kind,
+            Some(NodeKind::Prim(
+                PrimOp::ArrayMake | PrimOp::SeqMake | PrimOp::MapMake | PrimOp::RangeMake { .. }
+            ))
+        ),
+        _ => false,
+    }
 }
 
 fn lambda_returns_const_bool(module: &ZirModule, idx: &ModuleIndex, val: ValueId) -> Option<bool> {

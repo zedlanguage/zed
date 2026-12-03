@@ -20,7 +20,7 @@ pub(crate) fn replay_identity_reindex(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (_, nid) in collect_prim_nodes(module, PrimOp::Reindex) {
+    for (_, nid) in collect_prim_nodes(module, batch, PrimOp::Reindex) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -49,7 +49,7 @@ pub(crate) fn replay_reindex_fusion(
     interner: &Interner,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, n2) in collect_prim_nodes(module, PrimOp::Reindex) {
+    for (rid, n2) in collect_prim_nodes(module, batch, PrimOp::Reindex) {
         if !batch.can_fire_one(n2) {
             continue;
         }
@@ -90,7 +90,7 @@ pub(crate) fn replay_fam_reindex_fusion(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::Reindex) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::Reindex) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -355,6 +355,49 @@ pub(crate) fn emit_composed_unary_lambda(
             body,
             &[f1, f2],
             (vec![ZirType::Unknown], vec![ZirType::Unknown]),
+        )
+        .1
+}
+
+pub(crate) fn emit_composed_key_only_pred(
+    module: &mut ZirModule,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
+    key_fn: ValueId,
+    pred_fn: ValueId,
+) -> ValueId {
+    let (k_cap, p_cap) = (batch.resolve(key_fn), batch.resolve(pred_fn));
+    let k_fact = module.edge_fact(k_cap).cloned().unwrap_or_default();
+    let p_fact = module.edge_fact(p_cap).cloned().unwrap_or_default();
+    let (body, params) = batch.create_region(
+        module,
+        RegionKind::Lambda,
+        &[EdgeFact::default(), EdgeFact::default(), k_fact, p_fact],
+    );
+    let body_site = EmitSite::append(body, site.span);
+    let (_, rk) = batch.emit_apply_indirect(
+        module,
+        body_site,
+        &[params[2], params[0]],
+        EdgeFact::default(),
+    );
+    let (_, res) = batch.emit_apply_indirect(
+        module,
+        body_site,
+        &[params[3], rk, params[1]],
+        EdgeFact::typed(ZirType::Bool),
+    );
+    set_region_results(module, body, vec![res]);
+    batch
+        .emit_lambda(
+            module,
+            site,
+            body,
+            &[k_cap, p_cap],
+            (
+                vec![ZirType::Unknown, ZirType::Unknown],
+                vec![ZirType::Bool],
+            ),
         )
         .1
 }

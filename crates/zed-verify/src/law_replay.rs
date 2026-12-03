@@ -8,12 +8,14 @@
 //! conditions, embedded Farkas [`LinearWitness`] obligations, and replaying the
 //! single-step rewrite on `before` restricted strictly to `step.matched`.
 
+mod btree_seq;
 mod clone;
 mod compact;
 mod error;
 mod group_a1;
 mod group_a2;
 mod group_b1;
+mod group_b1_scan;
 mod group_b2;
 mod group_c1;
 mod group_c2;
@@ -24,14 +26,47 @@ mod group_d2;
 mod group_d3;
 mod group_d4;
 mod guards;
+mod incremental;
+mod incremental_commit;
+mod incremental_edits;
+mod incremental_extract;
+mod incremental_hash;
+mod incremental_validate;
 mod index;
 mod monoid;
+mod purity_cache;
+#[cfg(test)]
+mod r3_cov_domain_tests;
+#[cfg(test)]
+mod r3_cov_inc2_tests;
+#[cfg(test)]
+mod r3_cov_inc3_tests;
+#[cfg(test)]
+mod r3_cov_inc4_tests;
+#[cfg(test)]
+mod r3_cov_inc_tests;
+#[cfg(test)]
+mod r3_cov_laws2_tests;
+#[cfg(test)]
+mod r3_cov_laws3_tests;
+#[cfg(test)]
+mod r3_cov_laws4_tests;
+#[cfg(test)]
+mod r3_cov_laws5_tests;
+#[cfg(test)]
+mod r3_cov_laws6_tests;
+#[cfg(test)]
+mod r3_cov_laws7_tests;
+#[cfg(test)]
+mod r3_cov_laws_tests;
 
+pub(crate) use self::incremental::IncrementalReplayState;
+pub(crate) use self::monoid::{in_half_open_range_problem, nonzero_int_problem};
 pub use error::{DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy};
 
 use zed_hash::ContentAddress;
 use zed_intern::Interner;
-use zed_zir::{ZirError, ZirModule, alpha_hash_module, validate_module};
+use zed_zir::{NodeId, ZirError, ZirModule, alpha_hash_module, validate_module};
 
 use crate::Grade;
 use crate::cert::{AlgebraLawId, LinearWitness, RewriteStep, StepJustification, VerifyCert};
@@ -98,11 +133,12 @@ pub fn replay_law_cert(
             step: cert.steps.len(),
         });
     }
-    let mut current: Option<ZirModule> = None;
+    if cert.steps.is_empty() {
+        return Ok(Grade::Proved);
+    }
+    let mut state = IncrementalReplayState::new(before, before_hash, interner);
     for (idx, step) in cert.steps.iter().enumerate() {
-        let state_before = current.as_ref().unwrap_or(before);
-        let next = replay_step_inner(state_before, step, idx, interner, ctx)?;
-        current = Some(next);
+        state.apply_law_step(step, idx, interner, ctx)?;
     }
     Ok(Grade::Proved)
 }
@@ -171,10 +207,11 @@ pub(crate) fn replay_step_inner(
 
     let idx = ReplayIndex::build(before);
     let mut working = before.clone();
-    let mut batch = ReplayBatch::new(before, &step.matched);
+    let (m_compact, m_nodes, m_ranks) = order_raw_matched(before, &step.matched);
+    let mut batch = ReplayBatch::new(before, m_compact, m_nodes, m_ranks);
     dispatch_law(*law, &mut working, &idx, interner, ctx, &mut batch);
 
-    if let Some(uncovered) = batch.first_uncovered(&step.matched) {
+    if let Some(uncovered) = batch.first_uncovered() {
         return Err(LawReplayError::SideConditionFailed {
             step: step_idx,
             law: *law,
@@ -200,6 +237,37 @@ pub(crate) fn replay_step_inner(
         });
     }
     Ok(compacted)
+}
+
+fn order_raw_matched(before: &ZirModule, matched: &[u32]) -> (Vec<u32>, Vec<NodeId>, Vec<usize>) {
+    let mut entries: Vec<(u32, usize, u32, NodeId)> = Vec::with_capacity(matched.len());
+    for &id in matched {
+        let nid = NodeId(id);
+        let (rid_key, rank) = before
+            .nodes
+            .get(nid)
+            .and_then(|n| {
+                let pos = before
+                    .regions
+                    .get(n.region)?
+                    .nodes
+                    .iter()
+                    .position(|&x| x == nid)?;
+                Some((n.region.0, pos))
+            })
+            .unwrap_or((u32::MAX, usize::MAX));
+        entries.push((rid_key, rank, id, nid));
+    }
+    entries.sort_unstable_by_key(|&(rid_key, rank, id, _)| (rid_key, rank, id));
+    let mut compact = Vec::with_capacity(entries.len());
+    let mut nodes = Vec::with_capacity(entries.len());
+    let mut ranks = Vec::with_capacity(entries.len());
+    for (_, rank, id, nid) in entries {
+        compact.push(id);
+        nodes.push(nid);
+        ranks.push(rank);
+    }
+    (compact, nodes, ranks)
 }
 
 fn validate_matched_nodes(
@@ -234,6 +302,12 @@ fn check_linear_obligations(
     batch: &ReplayBatch,
 ) -> Result<(), LawReplayError> {
     if batch.required_linear.is_empty() {
+        if side.is_some() {
+            return Err(LawReplayError::LinearWitnessMismatch {
+                step: step_idx,
+                law,
+            });
+        }
         return Ok(());
     }
     let Some(lw) = side else {
@@ -242,9 +316,9 @@ fn check_linear_obligations(
             law,
         });
     };
-    let matches_obligation = conclusion == Some(FarkasConclusion::EntailsGoal)
-        && batch.required_linear.iter().any(|req| req == &lw.problem);
-    if !matches_obligation {
+    let matches_all = conclusion == Some(FarkasConclusion::EntailsGoal)
+        && batch.required_linear.iter().all(|req| req == &lw.problem);
+    if !matches_all {
         return Err(LawReplayError::LinearWitnessMismatch {
             step: step_idx,
             law,
@@ -293,7 +367,7 @@ fn dispatch_law(
             group_d2::replay_port_commutation_barrier(module, idx, ctx, batch);
         }
         L::LookupThroughFam => group_d3::replay_lookup_through_fam(module, idx, batch),
-        L::LookupThroughGroup => group_d3::replay_lookup_through_group(module, idx, batch),
+        L::LookupThroughGroup => group_d3::replay_lookup_through_group(module, idx, ctx, batch),
         L::OrderPreservingReindex => group_d4::replay_order_preserving_reindex(module, idx, batch),
         L::RankPassBijection => group_d4::replay_rank_pass_bijection(module, idx, batch),
         L::OrderReversalDualFold => {

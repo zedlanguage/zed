@@ -1,8 +1,11 @@
 //! High-ZIR consumer vertical fusion (`PrefixScan`, `Group`, `Reindex`,
 //! `Discard`) backing [`super::emit_vertical`].
 
+use zed_num::Int;
 use zed_verify::BuilderKind;
-use zed_zir::{AliasClass, EdgeFact, PrimOp, ValueId, ZirModule, ZirType};
+use zed_zir::{
+    AliasClass, EdgeFact, NodeRemapInfo, PrimOp, ValueId, ZirModule, ZirType, ZirWitnessDetail,
+};
 
 use crate::laws::clone::node_span;
 use crate::laws::index::{ModuleIndex, RewriteBatch};
@@ -128,50 +131,83 @@ fn prepare_high_consumer<'a>(
             key_fn,
             val_fn,
             info,
-        } => {
-            if !chain.key_valid {
-                return None;
-            }
-            let flags = remap_layout_flags(info);
-            chain.layout.merge(flags);
-            if !reindex_is_strictly_order_preserving(module, *src, info) {
-                chain.order_preserving = false;
-            }
-            chain.stages.push(ProducerStage::HighReindex {
-                key_fn: *key_fn,
-                val_fn: *val_fn,
-                info: info.clone(),
-                affine_stride_ok: flags.linear_stride_eligible,
-                is_array_out: matches!(hn.out_fact.ty, ZirType::Array(_)),
-            });
-            prepare_high_appender(module, batch, hn, chain.order_preserving, true, true, span)
-        }
+        } => prepare_high_reindex(module, batch, hn, chain, *src, *key_fn, *val_fn, info, span),
         HighOp::Discard {
             pred_fn,
             pred_arity,
             ..
-        } => {
-            if *pred_arity == 2 && !chain.key_valid {
-                return None;
-            }
-            chain.stages.push(ProducerStage::HighDiscard {
-                pred_fn: *pred_fn,
-                pred_arity: *pred_arity,
-                is_array_out: matches!(hn.out_fact.ty, ZirType::Array(_)),
-            });
-            // `PrimOp::Discard` returns a key-preserving `Map` (never a dense `Array`),
-            // so forbid lowering a `Discard` consumer into `ArrayMake`/`ArrayPush`.
-            prepare_high_appender(
-                module,
-                batch,
-                hn,
-                chain.order_preserving,
-                chain.key_valid,
-                false,
-                span,
-            )
-        }
+        } => prepare_high_discard(module, batch, hn, chain, *pred_fn, *pred_arity, span),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reindex high consumer validates keys, merges layout flags, and sets dense identity guard"
+)]
+fn prepare_high_reindex<'a>(
+    module: &mut ZirModule,
+    batch: &mut RewriteBatch,
+    hn: &'a HighNode,
+    chain: &mut ProducerChain<'a>,
+    src: ValueId,
+    key_fn: ValueId,
+    val_fn: Option<ValueId>,
+    info: &zed_zir::NodeRemapInfo,
+    span: zed_span::Span,
+) -> Option<PreparedHigh<'a>> {
+    if !chain.key_valid {
+        return None;
+    }
+    let flags = remap_layout_flags(info);
+    chain.layout.merge(flags);
+    if !reindex_is_strictly_order_preserving(module, src, info) {
+        chain.order_preserving = false;
+    }
+    chain.stages.push(ProducerStage::HighReindex {
+        key_fn,
+        val_fn,
+        info: info.clone(),
+        affine_stride_ok: flags.linear_stride_eligible,
+        is_array_out: matches!(hn.out_fact.ty, ZirType::Array(_)),
+    });
+    let allow_array_out = chain.index_preserving && reindex_is_dense_identity(info);
+    prepare_high_appender(
+        module,
+        batch,
+        hn,
+        chain.order_preserving,
+        true,
+        allow_array_out,
+        span,
+    )
+}
+
+fn prepare_high_discard<'a>(
+    module: &mut ZirModule,
+    batch: &mut RewriteBatch,
+    hn: &'a HighNode,
+    chain: &mut ProducerChain<'a>,
+    pred_fn: ValueId,
+    pred_arity: usize,
+    span: zed_span::Span,
+) -> Option<PreparedHigh<'a>> {
+    if pred_arity == 2 && !chain.key_valid {
+        return None;
+    }
+    chain.stages.push(ProducerStage::HighDiscard {
+        pred_fn,
+        pred_arity,
+        is_array_out: matches!(hn.out_fact.ty, ZirType::Array(_)),
+    });
+    prepare_high_appender(
+        module,
+        batch,
+        hn,
+        chain.order_preserving,
+        chain.key_valid,
+        false,
+        span,
+    )
 }
 
 fn prepare_high_scan<'a>(
@@ -296,4 +332,14 @@ fn prepare_high_appender<'a>(
         0,
         true,
     ))
+}
+
+fn reindex_is_dense_identity(info: &NodeRemapInfo) -> bool {
+    info.cert.as_ref().is_some_and(|c| match &c.detail {
+        ZirWitnessDetail::Identity => true,
+        ZirWitnessDetail::MonotoneIntAffine { slope, offset } => {
+            *slope == Int::one() && offset.is_zero()
+        }
+        _ => false,
+    })
 }

@@ -432,7 +432,7 @@ fn guards_linear_and_non_affine_cert_composition_edges() -> TestResult {
         &LawConfig::release(),
     )?;
     validate_module(&res_d.module)?;
-    assert_eq!(replay_linear_witnesses(&res_d.cert)?, 1);
+    assert_eq!(replay_linear_witnesses(&res_d.cert)?, 2);
 
     // 3. ReindexFusion non-affine composition (Injective + Backlinked -> Backlinked + sub_witnesses) + --debug distinct span refusal
     let sp1 = Span::new(FileId(1), BytePos(0), BytePos(5));

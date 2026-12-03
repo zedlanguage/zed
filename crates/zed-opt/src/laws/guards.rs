@@ -3,16 +3,17 @@
 //! boundaries (`design/03-02 §2.6`), `--debug` location-preservation filter
 //! (`design/05-03 §8`), and value-sound port commutation barriers.
 
+use zed_ds::Id;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
 use zed_zir::{
-    ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
 };
 
 use super::index::ModuleIndex;
-use super::linear::{POLICY_ASSERT_EMPTY, decode_join3_flags};
+use super::purity_cache::node_pure_total_with_table;
 use super::{LawConfig, OptLevel};
 
 /// Iteratively returns `true` iff `ty` contains or is an IEEE float (`f64`/`f32`).
@@ -72,10 +73,14 @@ pub(crate) fn proved_nonzero_int(
     idx: &ModuleIndex,
     vid: ValueId,
 ) -> Option<Int> {
-    if let Some(ConstVal::Int(n)) = idx.const_of(module, vid)
-        && !n.is_zero()
-    {
-        return Some(n.clone());
+    if let Some(cv) = idx.const_of(module, vid) {
+        return match cv {
+            ConstVal::Int(n) if !n.is_zero() => Some(n.clone()),
+            _ => None,
+        };
+    }
+    if let Some(len) = literal_array_len(module, idx, vid) {
+        return (len > 0).then(|| Int::from(len as i64));
     }
     let iv = module.edge_fact(vid)?.domain.as_ref()?.interval.as_ref()?;
     if let Some(lo) = &iv.lo
@@ -89,6 +94,22 @@ pub(crate) fn proved_nonzero_int(
         return Some(hi.clone());
     }
     None
+}
+
+fn literal_array_len(module: &ZirModule, idx: &ModuleIndex, vid: ValueId) -> Option<usize> {
+    let len_nid = idx.producer(vid)?;
+    matches!(
+        module.nodes.get(len_nid)?.kind,
+        NodeKind::Prim(PrimOp::ArrayLen)
+    )
+    .then_some(())?;
+    let arr_nid = idx.producer(*module.node_inputs(len_nid)?.first()?)?;
+    matches!(
+        module.nodes.get(arr_nid)?.kind,
+        NodeKind::Prim(PrimOp::ArrayMake)
+    )
+    .then_some(())?;
+    Some(module.node_inputs(arr_nid)?.len())
 }
 
 /// Returns `true` iff `v` is pure, total, and provably cannot carry a failure atom.
@@ -130,129 +151,21 @@ pub(crate) fn lambda_arity(
     }
 }
 
-/// Returns `true` iff `nid` is pure and guaranteed not to fail or touch ports.
+/// Returns `true` iff `nid` is pure and guaranteed not to fail or touch ports (`O(deg(nid))`).
 pub(crate) fn is_pure_total_node(module: &ZirModule, idx: &ModuleIndex, nid: NodeId) -> bool {
-    let mut regions = Vec::new();
-    check_node_purity(module, idx, nid, &mut regions)
-        && drain_pure_regions(module, idx, &mut regions)
+    node_pure_total_with_table(module, idx, nid, &idx.purity.region_pure_total)
 }
 
-/// Iteratively checks whether every node in `root` (and nested regions) is pure and total.
-pub(crate) fn is_pure_total_region(module: &ZirModule, idx: &ModuleIndex, root: RegionId) -> bool {
-    let mut regions = vec![root];
-    drain_pure_regions(module, idx, &mut regions)
+/// Returns `true` iff every node in `root` (and nested regions) is pure and total (`O(1)`).
+pub(crate) fn is_pure_total_region(_module: &ZirModule, idx: &ModuleIndex, root: RegionId) -> bool {
+    idx.purity
+        .region_pure_total
+        .get(root.index())
+        .copied()
+        .unwrap_or(false)
 }
 
-fn drain_pure_regions(module: &ZirModule, idx: &ModuleIndex, stack: &mut Vec<RegionId>) -> bool {
-    while let Some(rid) = stack.pop() {
-        let ok = module.regions.get(rid).is_some_and(|reg| {
-            reg.nodes
-                .iter()
-                .all(|&nid| check_node_purity(module, idx, nid, stack))
-        });
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn check_node_purity(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    nid: NodeId,
-    child_regions: &mut Vec<RegionId>,
-) -> bool {
-    let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
-        return false;
-    };
-    if matches!(kind, NodeKind::Return) {
-        return true;
-    }
-    if !outputs_pure(module, nid) {
-        return false;
-    }
-    match kind {
-        NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => true,
-        NodeKind::Lambda { body, .. } => {
-            child_regions.push(body);
-            true
-        }
-        NodeKind::Gamma { branches } => {
-            child_regions.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-            true
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            child_regions.push(body);
-            child_regions.extend(
-                module
-                    .else_arms(arms)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|a| a.handler),
-            );
-            child_regions.extend(default_arm);
-            true
-        }
-        NodeKind::Prim(op) => is_pure_total_prim(module, idx, nid, op),
-        NodeKind::Apply { .. } | NodeKind::Theta { .. } | NodeKind::PortCall { .. } => false,
-    }
-}
-
-fn is_pure_total_prim(module: &ZirModule, idx: &ModuleIndex, nid: NodeId, op: PrimOp) -> bool {
-    use PrimOp as P;
-    let inputs = module.node_inputs(nid).unwrap_or(&[]);
-    match op {
-        P::Add | P::Sub | P::Mul | P::Neg | P::Abs => true,
-        P::Eq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge => true,
-        P::And | P::Or | P::Not | P::Xor => true,
-        P::BitAnd | P::BitOr | P::BitXor | P::BitNot => true,
-        P::TupleMake | P::TupleGet(_) | P::RecordMake | P::RecordGet(_) | P::RecordWith(_) => true,
-        P::AtomWrap(_) | P::AtomTag | P::AtomPayload | P::AtomIs(_) | P::IsAnyAtom => true,
-        P::ArrayMake | P::ArrayLen | P::ArrayPush | P::ArrayConcat => true,
-        P::MapMake | P::MapSet | P::MapRemove | P::MapLen | P::MapContains => true,
-        P::MapKeys | P::MapValues | P::MapImage => true,
-        P::SetMake | P::SetInsert | P::SetRemove | P::SetContains | P::SetLen => true,
-        P::SetUnion | P::SetInter | P::SetDiff | P::BytesLen | P::BytesConcat => true,
-        P::RangeMake { .. } | P::RangeMakeOpen | P::RangeLen | P::RangeContains => true,
-        P::SeqMake | P::SeqConcat | P::SeqOrderedValues => true,
-        P::Div | P::Mod => inputs
-            .get(1)
-            .is_some_and(|&d| proved_nonzero_int(module, idx, d).is_some()),
-        P::Reindex | P::Group | P::Discard | P::Classes => {
-            idx.remap_of(module, nid)
-                .is_some_and(|info| !info.may_collide)
-                && inputs
-                    .iter()
-                    .skip(1)
-                    .all(|&f| is_pure_total_lambda_val(module, idx, f))
-        }
-        P::Join3 => inputs
-            .get(2)
-            .and_then(|&fv| super::group_b2::const_i64(module, idx, fv))
-            .is_some_and(|raw| {
-                let f = decode_join3_flags(raw);
-                f.lp != POLICY_ASSERT_EMPTY
-                    && f.bp != POLICY_ASSERT_EMPTY
-                    && f.rp != POLICY_ASSERT_EMPTY
-                    && !f.has_handlers
-            }),
-        P::SeqSort => inputs
-            .get(2)
-            .is_none_or(|&kf| is_pure_total_lambda_val(module, idx, kf)),
-        P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
-        P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
-        P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
-        P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary => false,
-        P::PrefixScan | P::JoinDiff | P::JoinNWay => false,
-    }
-}
-
-/// Returns `true` iff `val` is a `Lambda` whose body is strictly pure and total.
+/// Returns `true` iff `val` is a `Lambda` whose body is strictly pure and total (`O(1)`).
 pub(crate) fn is_pure_total_lambda_val(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -261,25 +174,13 @@ pub(crate) fn is_pure_total_lambda_val(
     lambda_body_of(module, idx, val).is_some_and(|body| is_pure_total_region(module, idx, body))
 }
 
-fn outputs_pure(module: &ZirModule, nid: NodeId) -> bool {
-    module.node_outputs(nid).unwrap_or(&[]).iter().all(|&v| {
-        module
-            .edge_fact(v)
-            .is_some_and(|f| f.purity == Purity::Pure)
-    })
-}
-
-/// Returns `true` iff `root` is pure total and none of its result types admit atoms.
-pub(crate) fn region_cannot_fail(module: &ZirModule, idx: &ModuleIndex, root: RegionId) -> bool {
-    is_pure_total_region(module, idx, root)
-        && module.regions.get(root).is_some_and(|reg| {
-            reg.results.iter().all(|&v| {
-                static_failure_atom(module, idx, v).is_none()
-                    && module
-                        .edge_fact(v)
-                        .is_some_and(|f| !type_admits_atom(&f.ty))
-            })
-        })
+/// Returns `true` iff `root` is pure total and none of its result types admit atoms (`O(1)`).
+pub(crate) fn region_cannot_fail(_module: &ZirModule, idx: &ModuleIndex, root: RegionId) -> bool {
+    idx.purity
+        .region_cannot_fail
+        .get(root.index())
+        .copied()
+        .unwrap_or(false)
 }
 
 /// Enforces ALL 10 hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).

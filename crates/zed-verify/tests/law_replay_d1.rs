@@ -446,21 +446,11 @@ fn replay_laws_22_23_predicate_pushdown_and_port_barriers() -> TestResult {
     )?;
     a22.set_entry(af22);
     let (_, afl22) = a22.emit_const(ar22, ConstVal::Int(Int::from(4)), f_int(), sp())?;
-    let apred22 = emit_key_only_pred(&mut a22, ar22, 0)?;
-    let (dl, dlv) = a22.emit_prim(
-        ar22,
-        PrimOp::Discard,
-        &[aps22[0], apred22],
-        f_map_int(),
-        sp(),
-    )?;
-    let (dr, drv) = a22.emit_prim(
-        ar22,
-        PrimOp::Discard,
-        &[aps22[1], apred22],
-        f_map_int(),
-        sp(),
-    )?;
+    let _orig_pred22 = emit_key_only_pred(&mut a22, ar22, 0)?;
+    let pl22 = emit_key_only_pred(&mut a22, ar22, 0)?;
+    let pr22 = emit_key_only_pred(&mut a22, ar22, 0)?;
+    let (dl, dlv) = a22.emit_prim(ar22, PrimOp::Discard, &[aps22[0], pl22], f_map_int(), sp())?;
+    let (dr, drv) = a22.emit_prim(ar22, PrimOp::Discard, &[aps22[1], pr22], f_map_int(), sp())?;
     let (_, ajv) = a22.emit_prim(ar22, PrimOp::Join3, &[dlv, drv, afl22], f_map_int(), sp())?;
     a22.set_region_results(ar22, &[ajv])?;
     let mut after22 = a22.finish();

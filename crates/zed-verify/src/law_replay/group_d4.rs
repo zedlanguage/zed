@@ -24,7 +24,7 @@ pub(crate) fn replay_order_preserving_reindex(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::SeqSort) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::SeqSort) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -48,11 +48,12 @@ pub(crate) fn replay_order_preserving_reindex(
         };
         match module.nodes.get(inner_nid).map(|n| n.kind) {
             Some(NodeKind::Prim(PrimOp::SeqSort)) => {
-                if module
-                    .node_inputs(inner_nid)
-                    .and_then(|ins| ins.get(1))
-                    .and_then(|&fv| const_i64(module, idx, fv))
-                    == Some(flags)
+                if same_concrete_carrier(module, outputs[0], inputs[0])
+                    && module
+                        .node_inputs(inner_nid)
+                        .and_then(|ins| ins.get(1))
+                        .and_then(|&fv| const_i64(module, idx, fv))
+                        == Some(flags)
                 {
                     let repl = batch.resolve(inputs[0]);
                     batch.substitute(outputs[0], repl);
@@ -88,6 +89,14 @@ fn commute_order_preserving(
     let Some((r_info, r_in)) = match_order_preserving_reindex(module, idx, n_reidx) else {
         return;
     };
+    if !matches!(
+        module.edge_fact(out_v).map(|f| &f.ty),
+        Some(ZirType::Array(_))
+    ) || !same_concrete_carrier(module, out_v, reidx_val)
+        || !same_concrete_carrier(module, out_v, r_in[0])
+    {
+        return;
+    }
     if inner_already_sorted(module, idx, r_in[0], flags) {
         let repl = batch.resolve(reidx_val);
         batch.substitute(out_v, repl);
@@ -130,13 +139,15 @@ fn match_order_preserving_reindex(
 ) -> Option<(NodeRemapInfo, Vec<ValueId>)> {
     let r_info = idx.remap_of(module, n_reidx)?.clone();
     let r_in = module.node_inputs(n_reidx)?.to_vec();
-    let strictly_inc = r_info.cert.as_ref().is_some_and(|c| match &c.detail {
+    let is_dense_identity = r_info.cert.as_ref().is_some_and(|c| match &c.detail {
         ZirWitnessDetail::Identity => true,
-        ZirWitnessDetail::MonotoneIntAffine { slope, .. } => slope.is_positive(),
+        ZirWitnessDetail::MonotoneIntAffine { slope, offset } => {
+            *slope == Int::one() && offset.is_zero()
+        }
         _ => false,
     });
     let ok = !r_info.may_collide
-        && strictly_inc
+        && is_dense_identity
         && matches!(
             r_info.op,
             ZirRemapOp::Reindex {
@@ -183,7 +194,7 @@ fn replay_sort_bijection_cancel(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (_, nid) in collect_prim_nodes(module, PrimOp::SeqSort) {
+    for (_, nid) in collect_prim_nodes(module, batch, PrimOp::SeqSort) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -195,7 +206,9 @@ fn replay_sort_bijection_cancel(
         else {
             continue;
         };
-        if (flags & SORT_FLAG_ELIDE_NOOP) != 0 {
+        if (flags & SORT_FLAG_ELIDE_NOOP) != 0
+            && same_concrete_carrier(module, outputs[0], inputs[0])
+        {
             let repl = batch.resolve(inputs[0]);
             batch.substitute(outputs[0], repl);
             batch.mark_dead(nid);
@@ -214,7 +227,8 @@ fn replay_sort_bijection_cancel(
                         Some(NodeKind::Prim(PrimOp::SeqSort))
                     )
                     && (i_flags & SORT_FLAG_REVERSE_ONLY) != 0
-                    && (i_flags & SORT_FLAG_HAS_KEY_FN) == 0;
+                    && (i_flags & SORT_FLAG_HAS_KEY_FN) == 0
+                    && same_concrete_carrier(module, outputs[0], i_in[0]);
                 ok.then_some((inner, i_in))
             })
             .flatten()
@@ -236,7 +250,7 @@ fn replay_inverse_reindex_cancel(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, n2) in collect_prim_nodes(module, PrimOp::Reindex) {
+    for (rid, n2) in collect_prim_nodes(module, batch, PrimOp::Reindex) {
         if !batch.can_fire_one(n2) {
             continue;
         }
@@ -256,7 +270,8 @@ fn replay_inverse_reindex_cancel(
                     && s2.mul(&s1) == Int::one()
                     && s2.mul(&o1).add(&o2).is_zero()
                     && is_pure_total_lambda_val(module, idx, in1[1])
-                    && is_pure_total_lambda_val(module, idx, in2[1]);
+                    && is_pure_total_lambda_val(module, idx, in2[1])
+                    && same_concrete_carrier(module, out2[0], in1[0]);
                 ok.then_some((n1, in1))
             })
             .flatten()
@@ -294,6 +309,16 @@ fn affine_reindex_params(module: &ZirModule, idx: &ReplayIndex, nid: NodeId) -> 
     }
 }
 
+fn same_concrete_carrier(module: &ZirModule, a: ValueId, b: ValueId) -> bool {
+    match (
+        module.edge_fact(a).map(|f| &f.ty),
+        module.edge_fact(b).map(|f| &f.ty),
+    ) {
+        (Some(ta), Some(tb)) => ta == tb && !matches!(ta, ZirType::Unknown),
+        _ => false,
+    }
+}
+
 /// Law 28 (`OrderReversalDualFold`): Eliminates `SeqSort(REVERSE_ONLY)` feeding
 /// a scalar fold over an exact commutative associative monoid.
 pub(crate) fn replay_order_reversal_dual_fold(
@@ -302,7 +327,7 @@ pub(crate) fn replay_order_reversal_dual_fold(
     ctx: &LawReplayContext,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::PrefixScan) {
+    for (rid, nid) in collect_prim_nodes(module, batch, PrimOp::PrefixScan) {
         if !batch.can_fire_one(nid) {
             continue;
         }

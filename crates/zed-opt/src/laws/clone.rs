@@ -2,7 +2,7 @@
 //! control-flow rewrites (Laws 8, 12, 13, 17, 18).
 
 use zed_ds::Id;
-use zed_hash::FxHashMap;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_span::{BytePos, FileId, Span};
 use zed_zir::{
     AliasClass, EdgeFact, ElseArm, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId,
@@ -407,11 +407,11 @@ pub(crate) fn set_region_results(module: &mut ZirModule, rid: RegionId, results:
 }
 
 /// Iteratively checks whether `root` or any nested child region references any
-/// value in `needles` as a node input or region result.
-pub(crate) fn region_tree_uses_any(
+/// value in `needles` as a node input or region result (`O(|subtree|)`).
+pub(crate) fn region_tree_uses_any_set(
     module: &ZirModule,
     root: RegionId,
-    needles: &[ValueId],
+    needles: &FxHashSet<ValueId>,
 ) -> bool {
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
@@ -478,9 +478,13 @@ pub(crate) fn is_key_only_binary_pred(
         return false;
     };
     module.regions.get(body).is_some_and(|reg| {
+        let mut val_param = FxHashSet::default();
+        if let Some(&p1) = reg.params.get(1) {
+            val_param.insert(p1);
+        }
         reg.params.len() >= 2
             && reg.results.len() == 1
-            && !region_tree_uses_any(module, body, &[reg.params[1]])
+            && !region_tree_uses_any_set(module, body, &val_param)
             && !reg.nodes.iter().any(|&nid| {
                 matches!(
                     module.nodes.get(nid).map(|n| n.kind),

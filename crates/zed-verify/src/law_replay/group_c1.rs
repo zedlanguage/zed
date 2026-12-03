@@ -1,13 +1,13 @@
 //! Group C1 law replay (Laws 12–13): `FixUnfolding` and `FixFusion`.
 
-use zed_hash::FxHashMap;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_num::Int;
 use zed_zir::{
     ConstVal, EdgeFact, IdSpan, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
 };
 
 use super::LawReplayContext;
-use super::clone::{clone_region_tree, inline_region_into, region_tree_uses_any};
+use super::clone::{clone_region_tree, inline_region_into, region_tree_uses_any_set};
 use super::guards::is_pure_total_region;
 use super::index::{
     EmitSite, ReplayBatch, ReplayIndex, collect_theta_nodes, node_span, set_region_results,
@@ -20,7 +20,7 @@ pub(crate) fn replay_fix_unfolding(
     ctx: &LawReplayContext,
     batch: &mut ReplayBatch,
 ) {
-    for (rid, nid, body) in collect_theta_nodes(module) {
+    for (rid, nid, body) in collect_theta_nodes(module, batch) {
         if !batch.can_fire_one(nid) {
             continue;
         }
@@ -56,6 +56,7 @@ fn try_unfold_theta_one(
     if !eligible {
         return;
     }
+    downgrade_outer_unique_refs(module, batch, body);
     let inlined = inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
     if inlined.len() == outputs.len() + 1 {
         let site = EmitSite::before(rid, nid, node_span(module, nid));
@@ -72,6 +73,58 @@ fn try_unfold_theta_one(
         }
         batch.mark_dead(nid);
         batch.mark_covered(nid);
+    }
+}
+
+fn downgrade_outer_unique_refs(module: &mut ZirModule, batch: &mut ReplayBatch, root: RegionId) {
+    let mut inner_regions = FxHashSet::default();
+    let mut stack = vec![root];
+    let mut referenced = Vec::new();
+    while let Some(rid) = stack.pop() {
+        if !inner_regions.insert(rid) {
+            continue;
+        }
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        referenced.extend_from_slice(&reg.results);
+        for &nid in &reg.nodes {
+            referenced.extend_from_slice(module.node_inputs(nid).unwrap_or(&[]));
+            if let Some(node) = module.nodes.get(nid) {
+                match node.kind {
+                    NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
+                    NodeKind::Gamma { branches } => {
+                        stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+                    }
+                    NodeKind::ElseHandle {
+                        body,
+                        arms,
+                        default_arm,
+                    } => {
+                        stack.push(body);
+                        stack.extend(
+                            module
+                                .else_arms(arms)
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|a| a.handler),
+                        );
+                        stack.extend(default_arm);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for v in referenced {
+        let rv = batch.resolve(v);
+        if module
+            .values
+            .get(rv)
+            .is_some_and(|vd| !inner_regions.contains(&vd.region))
+        {
+            batch.downgrade_unique(module, rv);
+        }
     }
 }
 
@@ -136,27 +189,21 @@ pub(crate) fn replay_fix_fusion(
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
-    let rids: Vec<RegionId> = module.regions.iter_enumerated().map(|(r, _)| r).collect();
-    for rid in rids {
-        let nodes = module
-            .regions
-            .get(rid)
-            .map(|r| r.nodes.clone())
-            .unwrap_or_default();
-        let mut i = 0usize;
-        while i + 1 < nodes.len() {
-            let (t1, t2) = (nodes[i], nodes[i + 1]);
-            if batch.can_fire_pair(t2, t1)
-                && let (Some(NodeKind::Theta { body: b1 }), Some(NodeKind::Theta { body: b2 })) = (
-                    module.nodes.get(t1).map(|n| n.kind),
-                    module.nodes.get(t2).map(|n| n.kind),
-                )
-                && try_fuse_lockstep_thetas(module, idx, batch, rid, (t1, b1), (t2, b2))
-            {
-                i += 2;
-            } else {
-                i += 1;
-            }
+    let matched_nodes = batch.matched_nodes.clone();
+    let matched_ranks = batch.matched_ranks.clone();
+    let mut i = 0usize;
+    while i + 1 < matched_nodes.len() {
+        let (t1, t2) = (matched_nodes[i], matched_nodes[i + 1]);
+        if matched_ranks[i + 1] == matched_ranks[i].saturating_add(1)
+            && batch.can_fire_pair(t2, t1)
+            && let (Some(n1), Some(n2)) = (module.nodes.get(t1), module.nodes.get(t2))
+            && n1.region == n2.region
+            && let (NodeKind::Theta { body: b1 }, NodeKind::Theta { body: b2 }) = (n1.kind, n2.kind)
+            && try_fuse_lockstep_thetas(module, idx, batch, n1.region, (t1, b1), (t2, b2))
+        {
+            i += 2;
+        } else {
+            i += 1;
         }
     }
 }
@@ -174,12 +221,13 @@ fn try_fuse_lockstep_thetas(
     let in2 = module.node_inputs(t2).unwrap_or(&[]).to_vec();
     let out1 = module.node_outputs(t1).unwrap_or(&[]).to_vec();
     let out2 = module.node_outputs(t2).unwrap_or(&[]).to_vec();
+    let out1_set: FxHashSet<ValueId> = out1.iter().copied().collect();
     if in1.is_empty()
         || in2.is_empty()
         || !is_pure_total_region(module, idx, b1)
         || !is_pure_total_region(module, idx, b2)
-        || in2.iter().any(|v| out1.contains(v))
-        || region_tree_uses_any(module, b2, &out1)
+        || in2.iter().any(|v| out1_set.contains(v))
+        || region_tree_uses_any_set(module, b2, &out1_set)
         || !same_value_or_int_const(module, idx, in1[0], in2[0])
         || !same_induction_driver(module, idx, b1, b2)
     {
