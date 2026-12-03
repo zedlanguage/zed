@@ -2,7 +2,6 @@
 //! lowering (`build_origin_index_theta`, `compact_deleted_seq_theta`,
 //! `assemble_seq_splice_theta`) backing [`crate::patch_lower_seq`].
 
-use zed_intern::SymId;
 use zed_span::Span;
 
 use crate::builder::ParamSpec;
@@ -107,20 +106,20 @@ fn emit_origin_index_theta_body(
     th_body
 }
 
-/// Emits a `Gamma`-guarded `Theta` compaction loop omitting entries tombstoned
-/// with `deleted_sentinel` while preserving exact relative order.
+/// Emits a `Gamma`-guarded `Theta` compaction loop omitting ranks recorded in
+/// `deleted_ranks` while preserving exact relative order and arbitrary user atoms.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Seq compaction Theta helper threads appender, region, entries, sentinel, facts, and span"
+    reason = "Seq compaction Theta helper threads appender, region, entries, deleted_ranks, facts, and span"
 )]
 pub(crate) fn compact_deleted_seq_theta(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
     entries: ValueId,
-    deleted_sentinel: SymId,
+    deleted_ranks: ValueId,
     coll_fact: &EdgeFact,
+    del_fact: &EdgeFact,
     pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
     span: Span,
 ) -> ValueId {
     let len_v = a.emit_prim(reg, PrimOp::ArrayLen, &[entries], pure_int_fact(), span);
@@ -129,53 +128,47 @@ pub(crate) fn compact_deleted_seq_theta(
     let non_empty = a.emit_prim(reg, PrimOp::Lt, &[zero, len_v], pure_bool_fact(), span);
     let g_specs = [
         ParamSpec::new(coll_fact.clone()),
+        ParamSpec::new(del_fact.clone()),
         ParamSpec::new(pure_int_fact()),
         ParamSpec::new(coll_fact.clone()),
     ];
     let (br_empty, pe) = a.create_region(RegionKind::GammaBranch, &g_specs);
-    a.set_region_results(br_empty, &[pe[2]]);
+    a.set_region_results(br_empty, &[pe[3]]);
 
     let (br_loop, pl) = a.create_region(RegionKind::GammaBranch, &g_specs);
     let t_specs = [
         ParamSpec::new(pure_int_fact()),
         ParamSpec::new(coll_fact.clone()),
         ParamSpec::new(coll_fact.clone()),
+        ParamSpec::new(del_fact.clone()),
         ParamSpec::new(pure_int_fact()),
     ];
     let (th_body, tp) = a.create_region(RegionKind::ThetaBody, &t_specs);
     let next_out = emit_keep_unless_deleted(
-        a,
-        th_body,
-        tp[1],
-        tp[2],
-        tp[0],
-        deleted_sentinel,
-        coll_fact,
-        pair_fact,
-        val_fact,
-        span,
+        a, th_body, tp[1], tp[2], tp[3], tp[0], coll_fact, pair_fact, span,
     );
     let one = a.emit_int(th_body, 1, span);
     let next_i = a.emit_prim(th_body, PrimOp::Add, &[tp[0], one], pure_int_fact(), span);
     let cont = a.emit_prim(
         th_body,
         PrimOp::Lt,
-        &[next_i, tp[3]],
+        &[next_i, tp[4]],
         pure_bool_fact(),
         span,
     );
-    a.set_region_results(th_body, &[cont, next_i, next_out, tp[2], tp[3]]);
+    a.set_region_results(th_body, &[cont, next_i, next_out, tp[2], tp[3], tp[4]]);
     let z2 = a.emit_int(br_loop, 0, span);
     let out_facts = [
         pure_int_fact(),
         coll_fact.clone(),
         coll_fact.clone(),
+        del_fact.clone(),
         pure_int_fact(),
     ];
     let (_, th_outs) = a.emit_theta(
         br_loop,
         th_body,
-        &[z2, pl[2], pl[0], pl[1]],
+        &[z2, pl[3], pl[0], pl[1], pl[2]],
         &out_facts,
         span,
     );
@@ -184,7 +177,7 @@ pub(crate) fn compact_deleted_seq_theta(
     a.emit_gamma(
         reg,
         non_empty,
-        &[entries, len_v, empty_out],
+        &[entries, deleted_ranks, len_v, empty_out],
         &[br_empty, br_loop],
         std::slice::from_ref(coll_fact),
         span,
@@ -198,17 +191,17 @@ pub(crate) fn compact_deleted_seq_theta(
 /// before each non-deleted entry `entries[i]` in exact atomic-wave order.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Seq splice assembly Theta helper threads appender, region, entries, gap_inserts, sentinel, facts, and span"
+    reason = "Seq splice assembly Theta helper threads appender, region, entries, deleted_ranks, gap_inserts, facts, and span"
 )]
 pub(crate) fn assemble_seq_splice_theta(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
     entries: ValueId,
+    deleted_ranks: ValueId,
     gap_inserts: ValueId,
-    deleted_sentinel: SymId,
     coll_fact: &EdgeFact,
+    del_fact: &EdgeFact,
     pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
     gap_map_fact: &EdgeFact,
     span: Span,
 ) -> ValueId {
@@ -218,35 +211,29 @@ pub(crate) fn assemble_seq_splice_theta(
     let non_empty = a.emit_prim(reg, PrimOp::Lt, &[zero, len_v], pure_bool_fact(), span);
     let g_specs = [
         ParamSpec::new(coll_fact.clone()),
+        ParamSpec::new(del_fact.clone()),
         ParamSpec::new(pure_int_fact()),
         ParamSpec::new(gap_map_fact.clone()),
         ParamSpec::new(coll_fact.clone()),
     ];
     let (br_empty, pe) = a.create_region(RegionKind::GammaBranch, &g_specs);
-    a.set_region_results(br_empty, &[pe[3]]);
+    a.set_region_results(br_empty, &[pe[4]]);
 
     let (br_loop, pl) = a.create_region(RegionKind::GammaBranch, &g_specs);
-    let th_body = emit_seq_splice_theta_body(
-        a,
-        deleted_sentinel,
-        coll_fact,
-        pair_fact,
-        val_fact,
-        gap_map_fact,
-        span,
-    );
+    let th_body = emit_seq_splice_theta_body(a, coll_fact, del_fact, pair_fact, gap_map_fact, span);
     let z2 = a.emit_int(br_loop, 0, span);
     let out_facts = [
         pure_int_fact(),
         coll_fact.clone(),
         coll_fact.clone(),
+        del_fact.clone(),
         gap_map_fact.clone(),
         pure_int_fact(),
     ];
     let (_, th_outs) = a.emit_theta(
         br_loop,
         th_body,
-        &[z2, pl[3], pl[0], pl[2], pl[1]],
+        &[z2, pl[4], pl[0], pl[1], pl[3], pl[2]],
         &out_facts,
         span,
     );
@@ -255,7 +242,7 @@ pub(crate) fn assemble_seq_splice_theta(
     a.emit_gamma(
         reg,
         non_empty,
-        &[entries, len_v, gap_inserts, empty_out],
+        &[entries, deleted_ranks, len_v, gap_inserts, empty_out],
         &[br_empty, br_loop],
         std::slice::from_ref(coll_fact),
         span,
@@ -267,10 +254,9 @@ pub(crate) fn assemble_seq_splice_theta(
 
 fn emit_seq_splice_theta_body(
     a: &mut ZirAppender<'_>,
-    deleted_sentinel: SymId,
     coll_fact: &EdgeFact,
+    del_fact: &EdgeFact,
     pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
     gap_map_fact: &EdgeFact,
     span: Span,
 ) -> RegionId {
@@ -278,6 +264,7 @@ fn emit_seq_splice_theta_body(
         ParamSpec::new(pure_int_fact()),
         ParamSpec::new(coll_fact.clone()),
         ParamSpec::new(coll_fact.clone()),
+        ParamSpec::new(del_fact.clone()),
         ParamSpec::new(gap_map_fact.clone()),
         ParamSpec::new(pure_int_fact()),
     ];
@@ -286,34 +273,28 @@ fn emit_seq_splice_theta_body(
         a,
         th_body,
         tp[1],
-        tp[3],
+        tp[4],
         tp[0],
         coll_fact,
         gap_map_fact,
         span,
     );
     let next_out = emit_keep_unless_deleted(
-        a,
-        th_body,
-        after_ins,
-        tp[2],
-        tp[0],
-        deleted_sentinel,
-        coll_fact,
-        pair_fact,
-        val_fact,
-        span,
+        a, th_body, after_ins, tp[2], tp[3], tp[0], coll_fact, pair_fact, span,
     );
     let one = a.emit_int(th_body, 1, span);
     let next_i = a.emit_prim(th_body, PrimOp::Add, &[tp[0], one], pure_int_fact(), span);
     let cont = a.emit_prim(
         th_body,
         PrimOp::Lt,
-        &[next_i, tp[4]],
+        &[next_i, tp[5]],
         pure_bool_fact(),
         span,
     );
-    a.set_region_results(th_body, &[cont, next_i, next_out, tp[2], tp[3], tp[4]]);
+    a.set_region_results(
+        th_body,
+        &[cont, next_i, next_out, tp[2], tp[3], tp[4], tp[5]],
+    );
     th_body
 }
 
@@ -376,18 +357,17 @@ fn emit_concat_gap_inserts(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "entry retention helper threads appender, region, acc, entries, idx, sentinel, facts, and span"
+    reason = "entry retention helper checks out-of-band deleted_ranks map by rank index"
 )]
 fn emit_keep_unless_deleted(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
     acc: ValueId,
     entries: ValueId,
+    deleted_ranks: ValueId,
     idx: ValueId,
-    deleted_sentinel: SymId,
     coll_fact: &EdgeFact,
     pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
     span: Span,
 ) -> ValueId {
     let pair = a.emit_prim(
@@ -397,11 +377,10 @@ fn emit_keep_unless_deleted(
         pair_fact.clone(),
         span,
     );
-    let val = a.emit_prim(reg, PrimOp::TupleGet(1), &[pair], val_fact.clone(), span);
     let is_del = a.emit_prim(
         reg,
-        PrimOp::AtomIs(deleted_sentinel),
-        &[val],
+        PrimOp::MapContains,
+        &[deleted_ranks, idx],
         pure_bool_fact(),
         span,
     );

@@ -776,12 +776,23 @@ fn lower_op_kinds_emit_callable_dispatch_atom_is_and_exact_atom_types() -> TestR
 
         let mut atom_is_count = 0usize;
         let mut atom_tag_count = 0usize;
+        let mut map_get_count = 0usize;
         let mut indirect_count = 0usize;
         let mut atom_typed_count = 0usize;
         for (nid, node) in ir.module.nodes.iter_enumerated() {
             match node.kind {
                 NodeKind::Prim(PrimOp::AtomIs(_)) => atom_is_count += 1,
                 NodeKind::Prim(PrimOp::AtomTag) => atom_tag_count += 1,
+                NodeKind::Prim(PrimOp::MapGet) => map_get_count += 1,
+                NodeKind::Gamma { .. } => {
+                    let ins = ir.module.node_inputs(nid).ok_or("missing gamma inputs")?;
+                    let pred_f = ir.module.edge_fact(ins[0]).ok_or("missing pred fact")?;
+                    assert!(
+                        matches!(pred_f.ty, ZirType::Bool | ZirType::Int),
+                        "Gamma selector must be Bool or Int, never raw AtomTag: {:?}",
+                        pred_f.ty
+                    );
+                }
                 NodeKind::Apply {
                     target: ApplyTarget::Indirect,
                 } => indirect_count += 1,
@@ -802,8 +813,10 @@ fn lower_op_kinds_emit_callable_dispatch_atom_is_and_exact_atom_types() -> TestR
                 _ => {}
             }
         }
-        assert_eq!(atom_tag_count, 0, "must never feed AtomTag to Gamma");
-        assert!(atom_is_count >= 2, "must dispatch tags via PrimOp::AtomIs");
+        assert!(
+            atom_is_count >= 1 || (atom_tag_count >= 1 && map_get_count >= 1),
+            "must dispatch tags via O(1) AtomIs (V<=2) or O(log V) AtomTag+MapGet (V>=3)"
+        );
         assert!(indirect_count >= min_indirect);
         assert!(atom_typed_count >= 2);
         let rc = plan_module_rc(&ir.module)?;

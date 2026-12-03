@@ -135,7 +135,13 @@ pub fn validate_frame_window_plan(
         validate_var_window(var, plan.step_count, skipped_sym)?;
     }
     for (site_idx, site) in plan.access_sites.iter().enumerate() {
-        validate_access_site(site_idx, site, &plan.vars, plan.step_count)?;
+        validate_access_site(
+            site_idx,
+            site,
+            &plan.vars,
+            plan.step_count,
+            plan.has_break_checkpoints,
+        )?;
     }
     Ok(())
 }
@@ -194,6 +200,7 @@ fn validate_access_site(
     site: &FrameAccessSite,
     vars: &[FrameVarWindowSpec],
     step_count: ThetaStepCountSpec,
+    has_break_checkpoints: bool,
 ) -> Result<(), FramePlanError> {
     let Some(var) = vars.get(site.var_slot as usize) else {
         return Err(FramePlanError::OutOfRangeAccessSlot {
@@ -208,13 +215,18 @@ fn validate_access_site(
     if site.bounds != FrameBoundsProof::StaticallyProved {
         return Ok(());
     }
-    if let ThetaStepCountSpec::ExactConst(exact) = step_count
-        && site.min_step_at_site > exact
-    {
-        return Err(FramePlanError::UnsoundGuardElision {
-            site_idx,
-            reason: "min_step_at_site exceeds exact loop step count",
-        });
+    let guaranteed_min_steps = if has_break_checkpoints {
+        0
+    } else {
+        step_count.min_steps()
+    };
+    if site.min_step_at_site > guaranteed_min_steps {
+        let reason = if has_break_checkpoints {
+            "min_step_at_site > 0 cannot be statically proved across break checkpoints"
+        } else {
+            "min_step_at_site exceeds guaranteed minimum loop step count"
+        };
+        return Err(FramePlanError::UnsoundGuardElision { site_idx, reason });
     }
     match site.kind {
         FrameAccessKind::RelativeLookback { dist } => {
@@ -236,6 +248,12 @@ fn validate_access_site(
             }
         }
         FrameAccessKind::AbsoluteIndex { gen_index } => {
+            if has_break_checkpoints {
+                return Err(FramePlanError::UnsoundGuardElision {
+                    site_idx,
+                    reason: "break checkpoints may truncate committed frames before absolute read",
+                });
+            }
             validate_abs_guard_elision(
                 site_idx,
                 gen_index,

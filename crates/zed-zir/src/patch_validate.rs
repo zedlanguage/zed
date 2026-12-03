@@ -2,15 +2,19 @@
 //! always-failing edit validator for [`PatchPlan`] and [`SplicePlan`]
 //! (`design/03-04 §4.5`, `design/04-01:198-199`, `design/06-04:83-84`).
 
+mod sim;
+
 use thiserror::Error;
 use zed_hash::FastHashSet;
 
 use crate::error::ZirError;
 use crate::patch::{
     PatchEditKind, PatchEditSpec, PatchKeyPresence, PatchOpKind, PatchPlan, PatchTargetKind,
-    PatchUpdateOp, SplicePlan,
+    SplicePlan,
 };
 use crate::rc_model::RcPlanError;
+
+use self::sim::{RequiredAtoms, simulate_all_key_groups};
 
 /// Typed validation, codec, lowering, and evaluation errors for `PatchPlan`/`SplicePlan`.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -153,98 +157,6 @@ pub enum PatchPlanError {
     /// Underlying Perceus RC planning or balance verification error.
     #[error("RC verification error during patch lowering: {0}")]
     RcPlan(#[from] RcPlanError),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SimState {
-    GuaranteedPresent,
-    GuaranteedAbsent,
-    GuaranteedFailed,
-    Dynamic,
-    PresentOrFailed,
-    AbsentOrFailed,
-}
-
-impl SimState {
-    const fn from_presence(p: PatchKeyPresence) -> Self {
-        match p {
-            PatchKeyPresence::GuaranteedPresent => Self::GuaranteedPresent,
-            PatchKeyPresence::GuaranteedAbsent => Self::GuaranteedAbsent,
-            PatchKeyPresence::Dynamic => Self::Dynamic,
-        }
-    }
-
-    fn step_patch(
-        self,
-        edit: &PatchEditSpec,
-        key_exists: &mut bool,
-        key_missing: &mut bool,
-    ) -> Result<Self, PatchPlanError> {
-        let fail_atom = matches!(edit.update_op, Some(PatchUpdateOp::EmitFailureAtom(_)));
-        match (edit.kind, self) {
-            (PatchEditKind::Set, _) => {
-                (*key_exists, *key_missing) = (false, false);
-                Ok(Self::GuaranteedPresent)
-            }
-            (PatchEditKind::Insert, Self::GuaranteedAbsent) => Ok(Self::GuaranteedPresent),
-            (PatchEditKind::Insert, Self::Dynamic) => {
-                *key_exists = true;
-                Ok(Self::PresentOrFailed)
-            }
-            (PatchEditKind::Insert, Self::AbsentOrFailed) => Ok(Self::PresentOrFailed),
-            (PatchEditKind::Delete, Self::GuaranteedPresent) => Ok(Self::GuaranteedAbsent),
-            (PatchEditKind::Delete, Self::Dynamic) => {
-                *key_missing = true;
-                Ok(Self::AbsentOrFailed)
-            }
-            (PatchEditKind::Delete, Self::PresentOrFailed) => Ok(Self::AbsentOrFailed),
-            (
-                PatchEditKind::Update,
-                Self::GuaranteedPresent | Self::Dynamic | Self::PresentOrFailed,
-            ) => {
-                if self == Self::Dynamic {
-                    *key_missing = true;
-                }
-                Ok(if fail_atom {
-                    Self::GuaranteedFailed
-                } else if self == Self::GuaranteedPresent {
-                    Self::GuaranteedPresent
-                } else {
-                    Self::PresentOrFailed
-                })
-            }
-            _ => Err(always_failing(edit)),
-        }
-    }
-
-    fn step_splice_entry(self, edit: &PatchEditSpec) -> Result<Self, PatchPlanError> {
-        let fail_atom = matches!(edit.update_op, Some(PatchUpdateOp::EmitFailureAtom(_)));
-        match (edit.kind, self) {
-            (PatchEditKind::Insert, _) => Ok(self),
-            (PatchEditKind::Set, _) => Ok(Self::GuaranteedPresent),
-            (PatchEditKind::Delete, Self::GuaranteedPresent) => Ok(Self::GuaranteedAbsent),
-            (PatchEditKind::Update, Self::GuaranteedPresent) => Ok(if fail_atom {
-                Self::GuaranteedFailed
-            } else {
-                Self::GuaranteedPresent
-            }),
-            _ => Err(always_failing(edit)),
-        }
-    }
-}
-
-const fn always_failing(edit: &PatchEditSpec) -> PatchPlanError {
-    PatchPlanError::StaticallyAlwaysFailingEdit {
-        slot: edit.slot,
-        kind: edit.kind,
-    }
-}
-
-#[derive(Default)]
-struct RequiredAtoms {
-    exists: bool,
-    missing: bool,
-    oob: bool,
 }
 
 /// Validates every structural, target-kind, static-bounds, always-failing-edit,
@@ -397,78 +309,6 @@ fn validate_rank_bounds(plan: &PatchPlan, edit: &PatchEditSpec) -> Result<(), Pa
     Ok(())
 }
 
-fn simulate_all_key_groups(
-    plan: &PatchPlan,
-    req: &mut RequiredAtoms,
-) -> Result<(), PatchPlanError> {
-    if plan.target_kind == PatchTargetKind::RankArray
-        && plan.static_target_len.is_none()
-        && !plan.edits.is_empty()
-    {
-        req.oob = true;
-    }
-    let mut i = 0usize;
-    while i < plan.edits.len() {
-        let key_id = (plan.edits[i].is_seq_end, plan.edits[i].key);
-        let start = i;
-        while i < plan.edits.len() && (plan.edits[i].is_seq_end, plan.edits[i].key) == key_id {
-            i += 1;
-        }
-        let group = &plan.edits[start..i];
-        check_uniform_presence(group)?;
-        match plan.op_kind {
-            PatchOpKind::Patch => simulate_patch_group(group, req)?,
-            PatchOpKind::Splice => simulate_splice_group(plan.target_kind, group, req)?,
-        }
-    }
-    Ok(())
-}
-
-fn check_uniform_presence(group: &[PatchEditSpec]) -> Result<(), PatchPlanError> {
-    let expected = group[0].presence;
-    if let Some(bad) = group[1..].iter().find(|e| e.presence != expected) {
-        return Err(PatchPlanError::InconsistentKeyPresence {
-            slot: bad.slot,
-            expected,
-            got: bad.presence,
-        });
-    }
-    Ok(())
-}
-
-fn simulate_patch_group(
-    group: &[PatchEditSpec],
-    req: &mut RequiredAtoms,
-) -> Result<(), PatchPlanError> {
-    let (mut state, mut key_exists, mut key_missing) =
-        (SimState::from_presence(group[0].presence), false, false);
-    for edit in group {
-        state = state.step_patch(edit, &mut key_exists, &mut key_missing)?;
-    }
-    req.exists |= key_exists;
-    req.missing |= key_missing;
-    Ok(())
-}
-
-fn simulate_splice_group(
-    target_kind: PatchTargetKind,
-    group: &[PatchEditSpec],
-    req: &mut RequiredAtoms,
-) -> Result<(), PatchPlanError> {
-    if target_kind == PatchTargetKind::Seq && !group[0].is_seq_end {
-        match group[0].presence {
-            PatchKeyPresence::GuaranteedAbsent => return Err(always_failing(&group[0])),
-            PatchKeyPresence::Dynamic => req.missing = true,
-            PatchKeyPresence::GuaranteedPresent => {}
-        }
-    }
-    let mut state = SimState::GuaranteedPresent;
-    for edit in group {
-        state = state.step_splice_entry(edit)?;
-    }
-    Ok(())
-}
-
 fn validate_domain_prune(plan: &PatchPlan, req: &RequiredAtoms) -> Result<(), PatchPlanError> {
     let dp = plan.domain_prune;
     let err = if (plan.op_kind == PatchOpKind::Splice
@@ -488,6 +328,8 @@ fn validate_domain_prune(plan: &PatchPlan, req: &RequiredAtoms) -> Result<(), Pa
         Some("cannot prune undischarged #missing atom")
     } else if req.oob && !dp.may_emit_oob {
         Some("cannot prune undischarged #outOfBounds atom")
+    } else if req.updater_failure && !dp.has_any_failure_atom() {
+        Some("cannot prune all failure atoms when #update emits an unrepaired failure atom")
     } else {
         None
     };

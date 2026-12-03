@@ -1,29 +1,48 @@
 //! Strictly iterative RVSDG interpreter executing lowered [`PatchLoweredIr`]
-//! driver functions (`Gamma` + `Theta` + collection `PrimOp`s) to verify
-//! bit-for-bit execution parity against [`crate::patch_eval::eval_patch_plan`]
+//! driver functions (`Gamma` + `Theta` + `Lambda` + collection `PrimOp`s) to
+//! verify bit-for-bit execution parity against [`crate::patch_eval::eval_patch_plan`]
 //! and `zed-rt::patch`.
 
-use std::collections::BTreeMap;
+mod fn_vm;
+mod prims;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_ds::Id;
 use zed_intern::SymId;
 
-use crate::ir::{ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use crate::ir::{ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::patch::PatchTargetKind;
-use crate::patch_eval::{PatchEvalAtoms, PatchEvalInput, PatchEvalResult, PatchEvalVal};
+use crate::patch_eval::{PatchEvalAtoms, PatchEvalInput, PatchEvalResult};
 use crate::patch_lower::PatchLoweredIr;
 use crate::patch_validate::PatchPlanError;
+
+pub(crate) use self::fn_vm::LoweredFnOverlayExec;
+use self::fn_vm::{
+    InterpAtomMap, decode_fn_overlay, encode_fn_input, eval_val_to_vm, vm_to_eval_val,
+};
+use self::prims::eval_prim;
 
 const MAX_THETA_ITERS: u64 = 50_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum VmVal {
+pub(super) enum VmVal {
     Int(i64),
     Bool(bool),
     Atom(SymId),
     Tuple(Vec<VmVal>),
     Array(Vec<VmVal>),
     Map(BTreeMap<i64, VmVal>),
+    HostBaseFn {
+        base: BTreeMap<i64, VmVal>,
+        divergent_keys: BTreeSet<i64>,
+        dummy_atom: SymId,
+    },
+    Closure {
+        body: RegionId,
+        param_count: u32,
+        captures: Vec<VmVal>,
+    },
 }
 
 struct Frame {
@@ -45,33 +64,45 @@ pub fn eval_lowered_patch_zir(
     input: &PatchEvalInput,
     atoms: PatchEvalAtoms,
 ) -> Result<PatchEvalResult, PatchPlanError> {
-    let arg = encode_eval_input(lowered, input, atoms)?;
-    let out = run_driver(module, lowered.driver_fn, arg)?;
-    decode_eval_output(&out, lowered, atoms)
+    let mut atom_map = InterpAtomMap::new(module, lowered, atoms);
+    let arg = encode_eval_input(lowered, input, &mut atom_map)?;
+    let out = run_driver(module, lowered.driver_fn, arg, &atom_map)?;
+    decode_eval_output(module, &out, lowered, input, atom_map, atoms)
 }
 
-const fn eval_err(reason: &'static str) -> PatchPlanError {
+pub(super) const fn eval_err(reason: &'static str) -> PatchPlanError {
     PatchPlanError::Eval { reason }
 }
 
 fn encode_eval_input(
     lowered: &PatchLoweredIr,
     input: &PatchEvalInput,
-    atoms: PatchEvalAtoms,
+    atom_map: &mut InterpAtomMap,
 ) -> Result<VmVal, PatchPlanError> {
     match (lowered.plan.target_kind, input) {
-        (PatchTargetKind::Map, PatchEvalInput::Map(m))
-        | (PatchTargetKind::FunctionOverride, PatchEvalInput::FunctionOverride { base: m, .. }) => {
+        (PatchTargetKind::Map, PatchEvalInput::Map(m)) => {
             let mut map = BTreeMap::new();
             for (&k, &v) in m {
-                map.insert(k, eval_val_to_vm(v, lowered, atoms));
+                map.insert(k, eval_val_to_vm(v, atom_map));
             }
             Ok(VmVal::Map(map))
         }
+        (
+            PatchTargetKind::FunctionOverride,
+            PatchEvalInput::FunctionOverride {
+                base,
+                divergent_keys,
+            },
+        ) => Ok(encode_fn_input(
+            base,
+            divergent_keys,
+            lowered.missing_atom,
+            atom_map,
+        )),
         (PatchTargetKind::RankArray, PatchEvalInput::RankArray(xs)) => {
             let mut out = Vec::with_capacity(xs.len());
             for &v in xs {
-                out.push(eval_val_to_vm(v, lowered, atoms));
+                out.push(eval_val_to_vm(v, atom_map));
             }
             Ok(VmVal::Array(out))
         }
@@ -80,7 +111,7 @@ fn encode_eval_input(
             for &(k, v) in items {
                 out.push(VmVal::Tuple(vec![
                     VmVal::Int(k),
-                    eval_val_to_vm(v, lowered, atoms),
+                    eval_val_to_vm(v, atom_map),
                 ]));
             }
             Ok(VmVal::Array(out))
@@ -91,58 +122,12 @@ fn encode_eval_input(
     }
 }
 
-fn eval_val_to_vm(v: PatchEvalVal, lowered: &PatchLoweredIr, atoms: PatchEvalAtoms) -> VmVal {
-    match v {
-        PatchEvalVal::Int(n) => VmVal::Int(n),
-        PatchEvalVal::Atom(id) if id == atoms.exists => VmVal::Atom(lowered.exists_atom),
-        PatchEvalVal::Atom(id) if id == atoms.missing => VmVal::Atom(lowered.missing_atom),
-        PatchEvalVal::Atom(id) if id == atoms.out_of_bounds => VmVal::Atom(lowered.oob_atom),
-        PatchEvalVal::Atom(id) => {
-            for &(cid, sym) in &lowered.custom_atoms {
-                if cid == id {
-                    return VmVal::Atom(sym);
-                }
-            }
-            VmVal::Atom(SymId(id))
-        }
-    }
-}
-
-fn vm_to_eval_val(
-    v: &VmVal,
-    lowered: &PatchLoweredIr,
-    atoms: PatchEvalAtoms,
-) -> Result<PatchEvalVal, PatchPlanError> {
-    match *v {
-        VmVal::Int(n) => Ok(PatchEvalVal::Int(n)),
-        VmVal::Atom(sym) => Ok(PatchEvalVal::Atom(sym_to_atom_id(sym, lowered, atoms))),
-        _ => Err(eval_err(
-            "expected Int or Atom value in lowered patch VM output",
-        )),
-    }
-}
-
-fn sym_to_atom_id(sym: SymId, lowered: &PatchLoweredIr, atoms: PatchEvalAtoms) -> u32 {
-    if sym == lowered.exists_atom {
-        return atoms.exists;
-    }
-    if sym == lowered.missing_atom {
-        return atoms.missing;
-    }
-    if sym == lowered.oob_atom {
-        return atoms.out_of_bounds;
-    }
-    for &(id, s) in &lowered.custom_atoms {
-        if s == sym {
-            return id;
-        }
-    }
-    sym.0
-}
-
 fn decode_eval_output(
+    module: &ZirModule,
     out: &VmVal,
     lowered: &PatchLoweredIr,
+    input: &PatchEvalInput,
+    atom_map: InterpAtomMap,
     atoms: PatchEvalAtoms,
 ) -> Result<PatchEvalResult, PatchPlanError> {
     if let VmVal::Atom(sym) = *out {
@@ -157,17 +142,20 @@ fn decode_eval_output(
         ));
     }
     match (lowered.plan.target_kind, out) {
-        (PatchTargetKind::Map | PatchTargetKind::FunctionOverride, VmVal::Map(m)) => {
+        (PatchTargetKind::Map, VmVal::Map(m)) => {
             let mut decoded = BTreeMap::new();
             for (&k, v) in m {
-                decoded.insert(k, vm_to_eval_val(v, lowered, atoms)?);
+                decoded.insert(k, vm_to_eval_val(v, &atom_map)?);
             }
             Ok(PatchEvalResult::Map(decoded))
+        }
+        (PatchTargetKind::FunctionOverride, _) => {
+            decode_fn_overlay(module, lowered, input, out, atom_map, atoms)
         }
         (PatchTargetKind::RankArray, VmVal::Array(xs)) => {
             let mut decoded = Vec::with_capacity(xs.len());
             for v in xs {
-                decoded.push(vm_to_eval_val(v, lowered, atoms)?);
+                decoded.push(vm_to_eval_val(v, &atom_map)?);
             }
             Ok(PatchEvalResult::RankArray(decoded))
         }
@@ -180,7 +168,7 @@ fn decode_eval_output(
                 let [VmVal::Int(k), val] = parts.as_slice() else {
                     return Err(eval_err("expected (Int, val) 2-tuple in Seq driver output"));
                 };
-                let v = vm_to_eval_val(val, lowered, atoms)?;
+                let v = vm_to_eval_val(val, &atom_map)?;
                 decoded.push((*k, v));
             }
             Ok(PatchEvalResult::Seq(decoded))
@@ -189,16 +177,30 @@ fn decode_eval_output(
     }
 }
 
-fn run_driver(module: &ZirModule, fid: FuncId, arg: VmVal) -> Result<VmVal, PatchPlanError> {
+fn run_driver(
+    module: &ZirModule,
+    fid: FuncId,
+    arg: VmVal,
+    atom_map: &InterpAtomMap,
+) -> Result<VmVal, PatchPlanError> {
     let func = module
         .funcs
         .get(fid)
         .ok_or(eval_err("invalid driver FuncId"))?;
+    run_region(module, func.body, &[arg], atom_map)
+}
+
+pub(super) fn run_region(
+    module: &ZirModule,
+    entry_region: RegionId,
+    args: &[VmVal],
+    atom_map: &InterpAtomMap,
+) -> Result<VmVal, PatchPlanError> {
     let mut vals: Vec<Option<VmVal>> = vec![None; module.values.len()];
-    bind_region_params(module, func.body, &[arg], &mut vals)?;
+    bind_region_params(module, entry_region, args, &mut vals)?;
     let mut stack: Vec<(Frame, NodeId)> = Vec::new();
     let mut cur = Frame {
-        region: func.body,
+        region: entry_region,
         cursor: 0,
         theta_loop: None,
     };
@@ -210,7 +212,7 @@ fn run_driver(module: &ZirModule, fid: FuncId, arg: VmVal) -> Result<VmVal, Patc
         if cur.cursor < reg.nodes.len() {
             let nid = reg.nodes[cur.cursor];
             cur.cursor += 1;
-            if let Some(child) = step_node(module, nid, &mut vals)? {
+            if let Some(child) = step_node(module, nid, &mut vals, atom_map)? {
                 stack.push((cur, nid));
                 cur = child;
             }
@@ -253,6 +255,7 @@ fn step_node(
     module: &ZirModule,
     nid: NodeId,
     vals: &mut [Option<VmVal>],
+    atom_map: &InterpAtomMap,
 ) -> Result<Option<Frame>, PatchPlanError> {
     let node = module
         .nodes
@@ -277,30 +280,26 @@ fn step_node(
         }
         NodeKind::Prim(op) => {
             let args = read_vals(vals, inputs)?;
-            let out = eval_prim(op, &args)?;
+            let out = eval_prim(op, &args, atom_map)?;
             bind_node_outputs(module, nid, &[out], vals)?;
             Ok(None)
         }
-        NodeKind::Gamma { branches } => {
-            let idx = match read_val(vals, inputs[0])? {
-                VmVal::Bool(false) => 0usize,
-                VmVal::Bool(true) => 1usize,
-                _ => return Err(eval_err("Gamma predicate is not Bool")),
+        NodeKind::Lambda {
+            body, param_count, ..
+        } => {
+            let captures = read_vals(vals, inputs)?;
+            let clo = VmVal::Closure {
+                body,
+                param_count,
+                captures,
             };
-            let brs = module
-                .gamma_branches(branches)
-                .ok_or(eval_err("Gamma branches out of bounds"))?;
-            let br = *brs
-                .get(idx)
-                .ok_or(eval_err("Gamma branch index out of bounds"))?;
-            let fwd = read_vals(vals, &inputs[1..])?;
-            bind_region_params(module, br, &fwd, vals)?;
-            Ok(Some(Frame {
-                region: br,
-                cursor: 0,
-                theta_loop: None,
-            }))
+            bind_node_outputs(module, nid, &[clo], vals)?;
+            Ok(None)
         }
+        NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        } => step_indirect_apply(module, nid, inputs, vals),
+        NodeKind::Gamma { branches } => step_gamma_node(module, branches, inputs, vals),
         NodeKind::Theta { body } => {
             let init = read_vals(vals, inputs)?;
             bind_region_params(module, body, &init, vals)?;
@@ -314,76 +313,81 @@ fn step_node(
     }
 }
 
-fn eval_prim(op: PrimOp, args: &[VmVal]) -> Result<VmVal, PatchPlanError> {
-    match (op, args) {
-        (PrimOp::Add, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Int(a.wrapping_add(*b))),
-        (PrimOp::Mul, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Int(a.wrapping_mul(*b))),
-        (PrimOp::Lt, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a < b)),
-        (PrimOp::Le, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a <= b)),
-        (PrimOp::And, [VmVal::Bool(a), VmVal::Bool(b)]) => Ok(VmVal::Bool(*a && *b)),
-        (PrimOp::IsAnyAtom, [v]) => Ok(VmVal::Bool(matches!(v, VmVal::Atom(_)))),
-        (PrimOp::AtomIs(sym), [v]) => Ok(VmVal::Bool(matches!(v, VmVal::Atom(s) if *s == sym))),
-        (PrimOp::TupleMake, _) => Ok(VmVal::Tuple(args.to_vec())),
-        (PrimOp::TupleGet(idx), [VmVal::Tuple(xs)]) => xs
-            .get(idx as usize)
-            .cloned()
-            .ok_or(eval_err("TupleGet index out of bounds")),
-        _ => eval_coll_prim(op, args),
-    }
+fn step_gamma_node(
+    module: &ZirModule,
+    branches: crate::ir::IdSpan,
+    inputs: &[ValueId],
+    vals: &mut [Option<VmVal>],
+) -> Result<Option<Frame>, PatchPlanError> {
+    let idx = match read_val(vals, inputs[0])? {
+        VmVal::Bool(false) => 0usize,
+        VmVal::Bool(true) => 1usize,
+        _ => return Err(eval_err("Gamma predicate is not Bool")),
+    };
+    let brs = module
+        .gamma_branches(branches)
+        .ok_or(eval_err("Gamma branches out of bounds"))?;
+    let br = *brs
+        .get(idx)
+        .ok_or(eval_err("Gamma branch index out of bounds"))?;
+    let fwd = read_vals(vals, &inputs[1..])?;
+    bind_region_params(module, br, &fwd, vals)?;
+    Ok(Some(Frame {
+        region: br,
+        cursor: 0,
+        theta_loop: None,
+    }))
 }
 
-fn eval_coll_prim(op: PrimOp, args: &[VmVal]) -> Result<VmVal, PatchPlanError> {
-    match (op, args) {
-        (PrimOp::ArrayMake, _) => Ok(VmVal::Array(args.to_vec())),
-        (PrimOp::ArrayLen, [VmVal::Array(xs)]) => Ok(VmVal::Int(xs.len() as i64)),
-        (PrimOp::ArrayGet, [VmVal::Array(xs), VmVal::Int(i)]) => usize::try_from(*i)
-            .ok()
-            .and_then(|idx| xs.get(idx))
-            .cloned()
-            .ok_or(eval_err("ArrayGet out of bounds")),
-        (PrimOp::ArraySet, [VmVal::Array(xs), VmVal::Int(i), val]) => {
-            let mut out = xs.clone();
-            let slot = usize::try_from(*i)
-                .ok()
-                .and_then(|idx| out.get_mut(idx))
-                .ok_or(eval_err("ArraySet out of bounds"))?;
-            *slot = val.clone();
-            Ok(VmVal::Array(out))
+fn step_indirect_apply(
+    module: &ZirModule,
+    nid: NodeId,
+    inputs: &[ValueId],
+    vals: &mut [Option<VmVal>],
+) -> Result<Option<Frame>, PatchPlanError> {
+    let Some(&callee_id) = inputs.first() else {
+        return Err(eval_err("Indirect Apply missing callee"));
+    };
+    let callee = read_val(vals, callee_id)?;
+    let call_args = read_vals(vals, &inputs[1..])?;
+    match callee {
+        VmVal::HostBaseFn {
+            base,
+            divergent_keys,
+            dummy_atom,
+        } => {
+            let [VmVal::Int(key)] = call_args.as_slice() else {
+                return Err(eval_err("HostBaseFn expects single Int key"));
+            };
+            if divergent_keys.contains(key) {
+                return Err(eval_err("forced evaluation of divergent base function key"));
+            }
+            let pair = match base.get(key) {
+                Some(v) => VmVal::Tuple(vec![VmVal::Bool(true), v.clone()]),
+                None => VmVal::Tuple(vec![VmVal::Bool(false), VmVal::Atom(dummy_atom)]),
+            };
+            bind_node_outputs(module, nid, &[pair], vals)?;
+            Ok(None)
         }
-        (PrimOp::ArrayPush, [VmVal::Array(xs), val]) => {
-            let mut out = xs.clone();
-            out.push(val.clone());
-            Ok(VmVal::Array(out))
+        VmVal::Closure {
+            body,
+            param_count,
+            captures,
+        } => {
+            if call_args.len() != param_count as usize {
+                return Err(eval_err("Closure call argument arity mismatch"));
+            }
+            let mut reg_params = Vec::with_capacity(call_args.len() + captures.len());
+            reg_params.extend(call_args);
+            reg_params.extend(captures);
+            bind_region_params(module, body, &reg_params, vals)?;
+            Ok(Some(Frame {
+                region: body,
+                cursor: 0,
+                theta_loop: None,
+            }))
         }
-        (PrimOp::ArrayConcat, [VmVal::Array(a), VmVal::Array(b)]) => {
-            let mut out = a.clone();
-            out.extend_from_slice(b);
-            Ok(VmVal::Array(out))
-        }
-        (PrimOp::ArraySlice, [VmVal::Array(xs), VmVal::Int(lo), VmVal::Int(hi)]) => {
-            let slice = usize::try_from(*lo)
-                .ok()
-                .zip(usize::try_from(*hi).ok())
-                .and_then(|(l, h)| xs.get(l..h))
-                .ok_or(eval_err("ArraySlice out of bounds"))?;
-            Ok(VmVal::Array(slice.to_vec()))
-        }
-        (PrimOp::MapMake, []) => Ok(VmVal::Map(BTreeMap::new())),
-        (PrimOp::MapContains, [VmVal::Map(m), VmVal::Int(k)]) => Ok(VmVal::Bool(m.contains_key(k))),
-        (PrimOp::MapGet, [VmVal::Map(m), VmVal::Int(k)]) => {
-            m.get(k).cloned().ok_or(eval_err("MapGet key missing"))
-        }
-        (PrimOp::MapSet, [VmVal::Map(m), VmVal::Int(k), val]) => {
-            let mut out = m.clone();
-            out.insert(*k, val.clone());
-            Ok(VmVal::Map(out))
-        }
-        (PrimOp::MapRemove, [VmVal::Map(m), VmVal::Int(k)]) => {
-            let mut out = m.clone();
-            out.remove(k);
-            Ok(VmVal::Map(out))
-        }
-        _ => Err(eval_err("unsupported PrimOp or operand types in patch VM")),
+        _ => Err(eval_err("Indirect Apply callee is not callable")),
     }
 }
 

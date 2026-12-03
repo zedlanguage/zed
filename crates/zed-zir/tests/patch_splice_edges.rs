@@ -28,7 +28,11 @@ fn codec_exhaustive_truncation_and_tag_negative_controls() -> TestResult {
         ZirType::Int,
         ZirType::Int,
         Some(10),
-        PatchDomainPrune::pruned_all(),
+        PatchDomainPrune {
+            may_emit_exists: false,
+            may_emit_missing: false,
+            may_emit_oob: true,
+        },
         vec![
             PatchEditSpec::set(0, 0, 0, 5, PatchKeyPresence::GuaranteedPresent),
             PatchEditSpec::update(

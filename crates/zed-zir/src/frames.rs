@@ -169,15 +169,18 @@ impl FrameWindowPlan {
         interner: &Interner,
     ) -> Result<Self, FramePlanError> {
         validate_theta_plan(theta)?;
+        let has_break_checkpoints = !theta.checkpoints.is_empty();
+        let guaranteed_min_steps = if has_break_checkpoints {
+            0
+        } else {
+            theta.step_count.min_steps()
+        };
         let vars: Vec<FrameVarWindowSpec> = theta
             .gen_vars
             .iter()
             .map(|gv| {
-                let sentinel_depth = if theta.step_count.min_steps() < u64::from(gv.max_lookback) {
-                    gv.max_lookback
-                } else {
-                    0
-                };
+                let sentinel_depth =
+                    infer_var_sentinel_depth(gv.slot, gv.max_lookback, requested_sites);
                 FrameVarWindowSpec {
                     slot: gv.slot,
                     ty: gv.ty.clone(),
@@ -199,18 +202,20 @@ impl FrameWindowPlan {
                     var_count: vars.len(),
                 });
             };
-            let bounds = infer_bounds_proof(
+            let effective_min_step = min_step_at_site.min(guaranteed_min_steps);
+            let bounds = infer_bounds_proof_with_breaks(
                 var.retention,
                 theta.step_count,
+                has_break_checkpoints,
                 var.sentinel_depth,
-                min_step_at_site,
+                effective_min_step,
                 kind,
             );
             access_sites.push(FrameAccessSite {
                 var_slot,
                 kind,
                 bounds,
-                min_step_at_site,
+                min_step_at_site: effective_min_step,
                 span,
             });
         }
@@ -218,7 +223,7 @@ impl FrameWindowPlan {
             vars,
             theta.step_count,
             theta.demanded_bound,
-            !theta.checkpoints.is_empty(),
+            has_break_checkpoints,
             access_sites,
             theta.span,
             interner,
@@ -232,6 +237,51 @@ impl FrameWindowPlan {
     }
 }
 
+fn infer_var_sentinel_depth(
+    slot: u32,
+    max_lookback: u32,
+    requested_sites: &[(u32, FrameAccessKind, u64, Span)],
+) -> u32 {
+    if max_lookback == 0 {
+        return 0;
+    }
+    if requested_sites.is_empty() {
+        return max_lookback;
+    }
+    let mut needed = 0u64;
+    for &(site_slot, kind, min_step, _) in requested_sites {
+        if site_slot == slot
+            && let FrameAccessKind::RelativeLookback { dist } = kind
+        {
+            needed = needed.max(u64::from(dist).saturating_sub(min_step));
+        }
+    }
+    let clamped = needed.min(u64::from(max_lookback));
+    u32::try_from(clamped).unwrap_or(max_lookback)
+}
+
+const fn infer_bounds_proof_with_breaks(
+    retention: ThetaRetentionSpec,
+    step_count: ThetaStepCountSpec,
+    has_break_checkpoints: bool,
+    sentinel_depth: u32,
+    min_step_at_site: u64,
+    kind: FrameAccessKind,
+) -> FrameBoundsProof {
+    if has_break_checkpoints
+        && (min_step_at_site > 0 || matches!(kind, FrameAccessKind::AbsoluteIndex { .. }))
+    {
+        return FrameBoundsProof::RuntimeGuarded;
+    }
+    infer_bounds_proof(
+        retention,
+        step_count,
+        sentinel_depth,
+        min_step_at_site,
+        kind,
+    )
+}
+
 /// Computes whether `#outOfBounds` runtime guarding can be soundly elided for one access site.
 #[must_use]
 pub const fn infer_bounds_proof(
@@ -241,6 +291,9 @@ pub const fn infer_bounds_proof(
     min_step_at_site: u64,
     kind: FrameAccessKind,
 ) -> FrameBoundsProof {
+    if min_step_at_site > step_count.min_steps() {
+        return FrameBoundsProof::RuntimeGuarded;
+    }
     match kind {
         FrameAccessKind::RelativeLookback { dist } => {
             if dist >= 1

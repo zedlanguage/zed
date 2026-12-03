@@ -1,6 +1,6 @@
 //! Faithful `O(E)` RVSDG lowering for origin-keyed `Seq` `patch` and atomic-wave
-//! `splice`, plus shared collection/element edge-fact constructors backing
-//! [`crate::patch_lower`].
+//! `splice` backing [`crate::patch_lower`], tracking deleted ranks out-of-band
+//! via `Map(Int, Bool)` so arbitrary user atom values round-trip losslessly.
 
 use zed_intern::Interner;
 use zed_span::Span;
@@ -10,8 +10,8 @@ use crate::facts::{CostHint, EdgeFact, ZirType};
 use crate::ir::{ConstVal, PrimOp, RegionId, RegionKind, ValueId};
 use crate::patch::{PatchEditKind, PatchEditSpec, PatchPlan};
 use crate::patch_lower::{
-    LowerAtoms, elem_val_fact, emit_seq_entry_update_at_rank, fold_slot_edits_zir, pure_fact,
-    seq_index_fact, seq_pair_fact,
+    LowerAtoms, deleted_ranks_fact, elem_val_fact, emit_seq_entry_update_at_rank,
+    fold_slot_edits_zir, pure_fact, seq_index_fact, seq_pair_fact,
 };
 use crate::patch_lower_seq_loops::{
     assemble_seq_splice_theta, build_origin_index_theta, compact_deleted_seq_theta,
@@ -35,8 +35,10 @@ pub(crate) fn lower_seq_patch(
     let val_fact = elem_val_fact(plan, atoms);
     let pair_fact = seq_pair_fact(plan, &val_fact);
     let idx_fact = seq_index_fact(plan);
+    let del_fact = deleted_ranks_fact();
     let idx_map = build_origin_index_theta(a, body, target, coll_fact, &pair_fact, &idx_fact, span);
     let mut cur_entries = target;
+    let mut deleted_ranks = a.emit_prim(body, PrimOp::MapMake, &[], del_fact.clone(), span);
     let mut appends = a.emit_prim(body, PrimOp::ArrayMake, &[], coll_fact.clone(), span);
     let mut has_delete = false;
     let mut i = 0usize;
@@ -50,18 +52,13 @@ pub(crate) fn lower_seq_patch(
             i += 1;
         }
         let group = &plan.edits[start..i];
-        (cur_entries, appends) = emit_seq_patch_group(
+        (cur_entries, deleted_ranks, appends) = emit_seq_patch_group(
             a,
             body,
-            cur_entries,
-            appends,
-            idx_map,
+            (cur_entries, deleted_ranks, appends, idx_map),
             key,
             group,
-            coll_fact,
-            &pair_fact,
-            &val_fact,
-            &idx_fact,
+            (coll_fact, &del_fact, &pair_fact, &val_fact, &idx_fact),
             atoms,
             interner,
             span,
@@ -72,10 +69,10 @@ pub(crate) fn lower_seq_patch(
             a,
             body,
             cur_entries,
-            atoms.deleted_sentinel,
+            deleted_ranks,
             coll_fact,
+            &del_fact,
             &pair_fact,
-            &val_fact,
             span,
         )
     } else {
@@ -92,24 +89,21 @@ pub(crate) fn lower_seq_patch(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Seq patch group helper threads appender, region, entries, appends, idx_map, key, group, facts, atoms, interner, and span"
+    reason = "Seq patch group helper threads appender, region, carrier tuple, key, group, facts, atoms, interner, and span"
 )]
 fn emit_seq_patch_group(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
-    cur_entries: ValueId,
-    appends: ValueId,
-    idx_map: ValueId,
+    state: (ValueId, ValueId, ValueId, ValueId),
     key: i64,
     group: &[PatchEditSpec],
-    coll_fact: &EdgeFact,
-    pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
-    idx_fact: &EdgeFact,
+    facts: (&EdgeFact, &EdgeFact, &EdgeFact, &EdgeFact, &EdgeFact),
     atoms: &mut LowerAtoms,
     interner: &mut Interner,
     span: Span,
-) -> (ValueId, ValueId) {
+) -> (ValueId, ValueId, ValueId) {
+    let (cur_entries, deleted_ranks, appends, idx_map) = state;
+    let (coll_fact, del_fact, pair_fact, val_fact, idx_fact) = facts;
     let key_v = a.emit_int(reg, key, span);
     let has = a.emit_prim(
         reg,
@@ -120,26 +114,27 @@ fn emit_seq_patch_group(
     );
     let specs = [
         ParamSpec::new(coll_fact.clone()),
+        ParamSpec::new(del_fact.clone()),
         ParamSpec::new(coll_fact.clone()),
         ParamSpec::new(idx_fact.clone()),
         ParamSpec::new(pure_int_fact()),
     ];
-    let out_facts = [coll_fact.clone(), coll_fact.clone()];
+    let out_facts = [coll_fact.clone(), del_fact.clone(), coll_fact.clone()];
     let br_abs = emit_seq_patch_absent_branch(
         a, &specs, group, coll_fact, pair_fact, val_fact, atoms, interner, span,
     );
     let br_pres = emit_seq_patch_present_branch(
-        a, &specs, group, coll_fact, pair_fact, val_fact, atoms, interner, span,
+        a, &specs, group, coll_fact, del_fact, pair_fact, val_fact, atoms, interner, span,
     );
     let outs = a.emit_gamma(
         reg,
         has,
-        &[cur_entries, appends, idx_map, key_v],
+        &[cur_entries, deleted_ranks, appends, idx_map, key_v],
         &[br_abs, br_pres],
         &out_facts,
         span,
     );
-    (outs[0], outs[1])
+    (outs[0], outs[1], outs[2])
 }
 
 #[expect(
@@ -195,15 +190,15 @@ fn emit_seq_patch_absent_branch(
         .emit_gamma(
             br_abs,
             fp,
-            &[pa[1], pa[3], fv],
+            &[pa[2], pa[4], fv],
             &[br_skip, br_push],
             std::slice::from_ref(coll_fact),
             span,
         )
         .first()
         .copied()
-        .unwrap_or(pa[1]);
-    a.set_region_results(br_abs, &[pa[0], next_app]);
+        .unwrap_or(pa[2]);
+    a.set_region_results(br_abs, &[pa[0], pa[1], next_app]);
     br_abs
 }
 
@@ -216,6 +211,7 @@ fn emit_seq_patch_present_branch(
     specs: &[ParamSpec],
     group: &[PatchEditSpec],
     coll_fact: &EdgeFact,
+    del_fact: &EdgeFact,
     pair_fact: &EdgeFact,
     val_fact: &EdgeFact,
     atoms: &mut LowerAtoms,
@@ -226,15 +222,15 @@ fn emit_seq_patch_present_branch(
     let rank = a.emit_prim(
         br_pres,
         PrimOp::MapGet,
-        &[pr[2], pr[3]],
+        &[pr[3], pr[4]],
         pure_int_fact(),
         span,
     );
-    let next_entries = emit_seq_entry_update_at_rank(
-        a, br_pres, pr[0], rank, pr[3], group, coll_fact, pair_fact, val_fact, atoms, interner,
-        span,
+    let (next_entries, next_del) = emit_seq_entry_update_at_rank(
+        a, br_pres, pr[0], pr[1], rank, pr[4], group, coll_fact, del_fact, pair_fact, val_fact,
+        atoms, interner, span,
     );
-    a.set_region_results(br_pres, &[next_entries, pr[1]]);
+    a.set_region_results(br_pres, &[next_entries, next_del, pr[2]]);
     br_pres
 }
 
@@ -265,32 +261,7 @@ pub(crate) fn lower_seq_splice(
             a, body, target, idx_map, plan, coll_fact, &pair_fact, &val_fact, atoms, interner,
         );
     }
-    let mut all_found = a.emit_const(body, ConstVal::Bool(true), pure_bool_fact(), span);
-    let mut i = 0usize;
-    while i < plan.edits.len() {
-        let e = &plan.edits[i];
-        let key_id = (e.is_seq_end, e.key);
-        while i < plan.edits.len() && (plan.edits[i].is_seq_end, plan.edits[i].key) == key_id {
-            i += 1;
-        }
-        if !e.is_seq_end {
-            let kv = a.emit_int(body, e.key, span);
-            let found = a.emit_prim(
-                body,
-                PrimOp::MapContains,
-                &[idx_map, kv],
-                pure_bool_fact(),
-                span,
-            );
-            all_found = a.emit_prim(
-                body,
-                PrimOp::And,
-                &[all_found, found],
-                pure_bool_fact(),
-                span,
-            );
-        }
-    }
+    let all_found = emit_all_keys_found(a, body, idx_map, &plan.edits, span);
     let specs = [
         ParamSpec::new(coll_fact.clone()),
         ParamSpec::new(idx_fact.clone()),
@@ -323,6 +294,42 @@ pub(crate) fn lower_seq_splice(
     .unwrap_or(target)
 }
 
+fn emit_all_keys_found(
+    a: &mut ZirAppender<'_>,
+    body: RegionId,
+    idx_map: ValueId,
+    edits: &[PatchEditSpec],
+    span: Span,
+) -> ValueId {
+    let mut all_found = a.emit_const(body, ConstVal::Bool(true), pure_bool_fact(), span);
+    let mut i = 0usize;
+    while i < edits.len() {
+        let e = &edits[i];
+        let key_id = (e.is_seq_end, e.key);
+        while i < edits.len() && (edits[i].is_seq_end, edits[i].key) == key_id {
+            i += 1;
+        }
+        if !e.is_seq_end {
+            let kv = a.emit_int(body, e.key, span);
+            let found = a.emit_prim(
+                body,
+                PrimOp::MapContains,
+                &[idx_map, kv],
+                pure_bool_fact(),
+                span,
+            );
+            all_found = a.emit_prim(
+                body,
+                PrimOp::And,
+                &[all_found, found],
+                pure_bool_fact(),
+                span,
+            );
+        }
+    }
+    all_found
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Seq splice wave helper threads appender, region, target, idx_map, plan, facts, atoms, and interner"
@@ -344,7 +351,9 @@ fn emit_seq_splice_wave(
         ZirType::Map(Box::new(ZirType::Int), Box::new(coll_fact.ty.clone())),
         CostHint::Linear,
     );
+    let del_fact = deleted_ranks_fact();
     let mut cur_entries = target;
+    let mut deleted_ranks = a.emit_prim(reg, PrimOp::MapMake, &[], del_fact.clone(), span);
     let mut gap_inserts = a.emit_prim(reg, PrimOp::MapMake, &[], gap_map_fact.clone(), span);
     let mut tail_inserts = a.emit_prim(reg, PrimOp::ArrayMake, &[], coll_fact.clone(), span);
     let mut i = 0usize;
@@ -363,19 +372,14 @@ fn emit_seq_splice_wave(
                 emit_seq_tail_inserts(a, reg, tail_inserts, group, coll_fact, pair_fact, span);
             continue;
         }
-        (cur_entries, gap_inserts) = emit_seq_splice_origin_group(
+        (cur_entries, deleted_ranks, gap_inserts) = emit_seq_splice_origin_group(
             a,
             reg,
-            cur_entries,
-            gap_inserts,
-            idx_map,
+            (cur_entries, deleted_ranks, gap_inserts, idx_map),
             key,
             group,
             &mut ins_pairs,
-            coll_fact,
-            pair_fact,
-            val_fact,
-            &gap_map_fact,
+            (coll_fact, &del_fact, pair_fact, val_fact, &gap_map_fact),
             atoms,
             interner,
             span,
@@ -385,11 +389,11 @@ fn emit_seq_splice_wave(
         a,
         reg,
         cur_entries,
+        deleted_ranks,
         gap_inserts,
-        atoms.deleted_sentinel,
         coll_fact,
+        &del_fact,
         pair_fact,
-        val_fact,
         &gap_map_fact,
         span,
     );
@@ -404,25 +408,22 @@ fn emit_seq_splice_wave(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Seq splice origin-group helper threads appender, region, entries, gap_inserts, idx_map, key, group, scratch vecs, facts, atoms, interner, and span"
+    reason = "Seq splice origin-group helper threads appender, region, carrier tuple, key, group, scratch vec, facts, atoms, interner, and span"
 )]
 fn emit_seq_splice_origin_group(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
-    mut cur_entries: ValueId,
-    mut gap_inserts: ValueId,
-    idx_map: ValueId,
+    state: (ValueId, ValueId, ValueId, ValueId),
     key: i64,
     group: &[PatchEditSpec],
     ins_pairs: &mut Vec<ValueId>,
-    coll_fact: &EdgeFact,
-    pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
-    gap_map_fact: &EdgeFact,
+    facts: (&EdgeFact, &EdgeFact, &EdgeFact, &EdgeFact, &EdgeFact),
     atoms: &mut LowerAtoms,
     interner: &mut Interner,
     span: Span,
-) -> (ValueId, ValueId) {
+) -> (ValueId, ValueId, ValueId) {
+    let (mut cur_entries, mut deleted_ranks, mut gap_inserts, idx_map) = state;
+    let (coll_fact, del_fact, pair_fact, val_fact, gap_map_fact) = facts;
     let key_v = a.emit_int(reg, key, span);
     let rank = a.emit_prim(
         reg,
@@ -453,14 +454,16 @@ fn emit_seq_splice_origin_group(
         );
     }
     if has_entry_ops {
-        cur_entries = emit_seq_entry_update_at_rank(
+        (cur_entries, deleted_ranks) = emit_seq_entry_update_at_rank(
             a,
             reg,
             cur_entries,
+            deleted_ranks,
             rank,
             key_v,
             group,
             coll_fact,
+            del_fact,
             pair_fact,
             val_fact,
             atoms,
@@ -468,5 +471,5 @@ fn emit_seq_splice_origin_group(
             span,
         );
     }
-    (cur_entries, gap_inserts)
+    (cur_entries, deleted_ranks, gap_inserts)
 }

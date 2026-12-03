@@ -5,6 +5,7 @@
 //! work/result stack engine so arbitrarily deep recursive trees (e.g. 100,000+
 //! depth) build, evaluate, and drop in `O(1)` native call stack space.
 
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use super::{EulerSlotKind, EulerTourPlan, EulerVariantSpec, RecZirError, validate_euler_plan};
@@ -276,6 +277,7 @@ fn run_euler_tour<R>(
     on_exit: ExitHook<'_, R>,
 ) -> Result<(R, EulerEvalStats), RecZirError> {
     validate_euler_plan(plan)?;
+    let tag_tables = build_tag_tables(plan);
     let mut work: Vec<EvalFrame> = vec![EvalFrame::Enter(root)];
     let mut res: Vec<R> = Vec::new();
     let mut stats = EulerEvalStats {
@@ -290,7 +292,7 @@ fn run_euler_tour<R>(
                 let node = arena
                     .get(nid)
                     .ok_or(RecZirError::EvalMismatch("node handle out of bounds"))?;
-                let (variant_idx, variant) = lookup_variant(plan, node)?;
+                let (variant_idx, variant) = lookup_variant(plan, &tag_tables, node)?;
                 let child_count = variant.recursive_child_count();
                 work.push(EvalFrame::Exit {
                     node: nid,
@@ -322,20 +324,34 @@ fn run_euler_tour<R>(
         .ok_or(RecZirError::EvalMismatch("empty result stack after tour"))
 }
 
+fn build_tag_tables(plan: &EulerTourPlan) -> Vec<FastHashMap<SymId, usize>> {
+    plan.members
+        .iter()
+        .map(|m| {
+            let mut tbl = FastHashMap::default();
+            for (vidx, v) in m.variants.iter().enumerate() {
+                tbl.insert(v.tag, vidx);
+            }
+            tbl
+        })
+        .collect()
+}
+
 fn lookup_variant<'a>(
     plan: &'a EulerTourPlan,
+    tag_tables: &[FastHashMap<SymId, usize>],
     node: &EulerTreeNode,
 ) -> Result<(usize, &'a EulerVariantSpec), RecZirError> {
+    let m_idx = node.member_idx as usize;
     let member = plan
         .members
-        .get(node.member_idx as usize)
+        .get(m_idx)
         .ok_or(RecZirError::EvalMismatch("member index out of bounds"))?;
-    let (vidx, variant) = member
-        .variants
-        .iter()
-        .enumerate()
-        .find(|(_, v)| v.tag == node.tag)
+    let vidx = *tag_tables
+        .get(m_idx)
+        .and_then(|tbl| tbl.get(&node.tag))
         .ok_or(RecZirError::EvalMismatch("unknown variant tag"))?;
+    let variant = &member.variants[vidx];
     if variant.slots.len() != node.fields.len() {
         return Err(RecZirError::EvalMismatch("variant field arity mismatch"));
     }

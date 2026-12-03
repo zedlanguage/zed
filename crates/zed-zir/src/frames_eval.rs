@@ -38,8 +38,11 @@ pub enum FrameEvalVal {
 /// Deterministic parity output produced by both [`eval_frame_plan_ref`] and [`eval_lowered_frame_zir`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameEvalResult {
-    /// Total committed steps (`sim::len` excluding any broken final step).
+    /// Count of unbroken step-body updates committed before loop exit.
     pub total_committed: u64,
+    /// Total frame count `sim::len` (`design/03-04 §4.3`), including the final broken
+    /// frame at `::len - 1` carrying pre-step generation values when `break;` fires.
+    pub frames_len: u64,
     /// Latest committed value per variable (`sim.v`, or initial sentinel if `total_committed == 0`).
     pub latest: Vec<i64>,
     /// Retained chronological history per variable (empty for `InPlaceZero`).
@@ -50,16 +53,52 @@ pub struct FrameEvalResult {
     pub snapshot_slices: Vec<Vec<i64>>,
 }
 
+fn validate_eval_sentinels(
+    plan: &FrameWindowPlan,
+    input: &FrameEvalInput,
+) -> Result<(), FramePlanError> {
+    for site in &plan.access_sites {
+        if site.bounds == crate::frames::FrameBoundsProof::StaticallyProved
+            && let FrameAccessKind::RelativeLookback { dist } = site.kind
+        {
+            let need = usize::try_from(u64::from(dist).saturating_sub(site.min_step_at_site))
+                .unwrap_or(usize::MAX);
+            let provided = input
+                .sentinels
+                .get(site.var_slot as usize)
+                .map_or(0, Vec::len);
+            if provided < need {
+                return Err(eval_err(
+                    "insufficient preloaded boundary sentinels for elided lookback",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_eval_step_bound(
+    plan: &FrameWindowPlan,
+    input: &FrameEvalInput,
+) -> Result<(), FramePlanError> {
+    if !plan.has_break_checkpoints && input.n_steps < plan.step_count.min_steps() {
+        return Err(eval_err("n_steps is below plan guaranteed minimum steps"));
+    }
+    Ok(())
+}
+
 /// Pure mathematical reference evaluator implementing exact `FrameWindowPlan` semantics.
 pub fn eval_frame_plan_ref(
     plan: &FrameWindowPlan,
     input: &FrameEvalInput,
 ) -> Result<FrameEvalResult, FramePlanError> {
-    let (total_committed, latest, rings) = run_ref_steps(plan, input);
+    validate_eval_sentinels(plan, input)?;
+    validate_eval_step_bound(plan, input)?;
+    let (total_committed, frames_len, latest, rings) = run_ref_steps(plan, input);
     let access_results = plan
         .access_sites
         .iter()
-        .map(|site| eval_ref_access_site(plan, *site, total_committed, &rings, &input.sentinels))
+        .map(|site| eval_ref_access_site(plan, *site, frames_len, &rings, &input.sentinels))
         .collect();
     let k_u = input.slice_k as usize;
     let snapshot_slices = rings
@@ -72,6 +111,7 @@ pub fn eval_frame_plan_ref(
 
     Ok(FrameEvalResult {
         total_committed,
+        frames_len,
         latest,
         retained_histories: rings,
         access_results,
@@ -79,39 +119,52 @@ pub fn eval_frame_plan_ref(
     })
 }
 
-fn run_ref_steps(plan: &FrameWindowPlan, input: &FrameEvalInput) -> (u64, Vec<i64>, Vec<Vec<i64>>) {
+fn push_var_ring(ring: &mut Vec<i64>, val: i64, retention: ThetaRetentionSpec) {
+    match retention {
+        ThetaRetentionSpec::InPlaceZero => {}
+        ThetaRetentionSpec::FullHistory => ring.push(val),
+        ThetaRetentionSpec::FixedRing(cap) | ThetaRetentionSpec::BoundedHistory(cap) => {
+            ring.push(val);
+            let cap_u = cap as usize;
+            if ring.len() > cap_u {
+                let drop_n = ring.len() - cap_u;
+                ring.drain(..drop_n);
+            }
+        }
+    }
+}
+
+fn run_ref_steps(
+    plan: &FrameWindowPlan,
+    input: &FrameEvalInput,
+) -> (u64, u64, Vec<i64>, Vec<Vec<i64>>) {
     let v_count = plan.vars.len();
     let mut latest: Vec<i64> = (0..v_count)
         .map(|v| input.init_seed.wrapping_add(i64::try_from(v).unwrap_or(0)))
         .collect();
     let mut rings: Vec<Vec<i64>> = vec![Vec::new(); v_count];
     let mut total_committed = 0u64;
+    let mut frames_len = 0u64;
 
     for t in 0..input.n_steps {
         if plan.has_break_checkpoints && input.break_at == Some(t) {
-            break;
+            for (v, var) in plan.vars.iter().enumerate() {
+                push_var_ring(&mut rings[v], latest[v], var.retention);
+            }
+            frames_len = total_committed + 1;
+            return (total_committed, frames_len, latest, rings);
         }
         let next_t = i64::try_from(t + 1).unwrap_or(i64::MAX);
         for (v, var) in plan.vars.iter().enumerate() {
             let delta = next_t.wrapping_add(i64::try_from(v + 1).unwrap_or(1));
             let next_v = latest[v].wrapping_add(delta);
             latest[v] = next_v;
-            match var.retention {
-                ThetaRetentionSpec::InPlaceZero => {}
-                ThetaRetentionSpec::FullHistory => rings[v].push(next_v),
-                ThetaRetentionSpec::FixedRing(cap) | ThetaRetentionSpec::BoundedHistory(cap) => {
-                    rings[v].push(next_v);
-                    let cap_u = cap as usize;
-                    if rings[v].len() > cap_u {
-                        let drop_n = rings[v].len() - cap_u;
-                        rings[v].drain(..drop_n);
-                    }
-                }
-            }
+            push_var_ring(&mut rings[v], next_v, var.retention);
         }
         total_committed += 1;
+        frames_len = total_committed;
     }
-    (total_committed, latest, rings)
+    (total_committed, frames_len, latest, rings)
 }
 
 fn eval_ref_access_site(
@@ -164,6 +217,7 @@ pub fn eval_lowered_frame_zir(
     plan: &FrameWindowPlan,
     input: &FrameEvalInput,
 ) -> Result<FrameEvalResult, FramePlanError> {
+    validate_eval_sentinels(plan, input)?;
     let brk_arg = input
         .break_at
         .map_or(-1i64, |b| i64::try_from(b).unwrap_or(i64::MAX));
@@ -176,7 +230,7 @@ pub fn eval_lowered_frame_zir(
             ZVal::Int(brk_arg),
         ],
     )?;
-    let (total_i64, latest, ring_vals) = unpack_step_tuple(step_out)?;
+    let (total_i64, frames_len_i64, latest, ring_vals) = unpack_step_tuple(step_out)?;
     let mut retained_histories = Vec::with_capacity(ring_vals.len());
     for rv in &ring_vals {
         retained_histories.push(rv.as_int_vec()?);
@@ -189,12 +243,13 @@ pub fn eval_lowered_frame_zir(
             module,
             lowered,
             idx,
-            total_i64,
+            frames_len_i64,
             &ring_vals[v],
             input.sentinels.get(v).map_or(&[][..], Vec::as_slice),
         )?;
         access_results.push(val);
     }
+    validate_eval_step_bound(plan, input)?;
 
     let mut snapshot_slices = Vec::with_capacity(ring_vals.len());
     for rv in &ring_vals {
@@ -208,6 +263,7 @@ pub fn eval_lowered_frame_zir(
 
     Ok(FrameEvalResult {
         total_committed: u64::try_from(total_i64).unwrap_or(0),
+        frames_len: u64::try_from(frames_len_i64).unwrap_or(0),
         latest,
         retained_histories,
         access_results,
@@ -215,17 +271,27 @@ pub fn eval_lowered_frame_zir(
     })
 }
 
-fn unpack_step_tuple(step_out: ZVal) -> Result<(i64, Vec<i64>, Vec<ZVal>), FramePlanError> {
+fn unpack_step_tuple(step_out: ZVal) -> Result<(i64, i64, Vec<i64>, Vec<ZVal>), FramePlanError> {
     let ZVal::Tuple(parts) = step_out else {
-        return Err(eval_err("step_fn did not return 3-tuple"));
+        return Err(eval_err("step_fn did not return tuple"));
     };
-    let [tot_v, lat_v, rng_v]: [ZVal; 3] = parts
-        .try_into()
-        .map_err(|_| eval_err("step_fn tuple arity mismatch"))?;
+    let (tot_v, flen_v, lat_v, rng_v) = match <[ZVal; 4]>::try_from(parts) {
+        Ok([tot_v, flen_v, lat_v, rng_v]) => (tot_v, flen_v, lat_v, rng_v),
+        Err(parts) => {
+            let [tot_v, lat_v, rng_v] = <[ZVal; 3]>::try_from(parts)
+                .map_err(|_| eval_err("step_fn tuple arity mismatch"))?;
+            (tot_v.clone(), tot_v, lat_v, rng_v)
+        }
+    };
     let ZVal::Array(ring_vals) = rng_v else {
         return Err(eval_err("step_fn rings slot not Array"));
     };
-    Ok((tot_v.as_int()?, lat_v.as_int_vec()?, ring_vals))
+    Ok((
+        tot_v.as_int()?,
+        flen_v.as_int()?,
+        lat_v.as_int_vec()?,
+        ring_vals,
+    ))
 }
 
 fn eval_lowered_access_site(

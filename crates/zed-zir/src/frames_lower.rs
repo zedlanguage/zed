@@ -159,28 +159,30 @@ fn emit_step_driver_fn(a: &mut ZirAppender<'_>, plan: &FrameWindowPlan, name: Sy
         int_fact(),
         int_fact(),
         int_fact(),
+        int_fact(),
         arr_int_fact(),
         rings_arr_fact(),
     ];
     let carried_specs: Vec<ParamSpec> = carried_facts.iter().cloned().map(ParamSpec::new).collect();
     let (br_zero, pz) = a.create_region(RegionKind::GammaBranch, &carried_specs);
-    a.set_region_results(br_zero, &[pz[0], pz[3], pz[4]]);
+    a.set_region_results(br_zero, &[pz[0], pz[1], pz[4], pz[5]]);
 
     let (br_run, pr) = a.create_region(RegionKind::GammaBranch, &carried_specs);
     let theta_body = emit_theta_body_region(a, plan, &carried_specs, &carried_facts);
     let touts = a.emit_theta(br_run, theta_body, &pr, &carried_facts, sp).1;
-    a.set_region_results(br_run, &[touts[0], touts[3], touts[4]]);
+    a.set_region_results(br_run, &[touts[0], touts[1], touts[4], touts[5]]);
 
-    let out_facts = [int_fact(), arr_int_fact(), rings_arr_fact()];
+    let out_facts = [int_fact(), int_fact(), arr_int_fact(), rings_arr_fact()];
     let outs = a.emit_gamma(
         fn_reg,
         enter_pred,
-        &[zero, n_steps, break_at, init_lat, init_rng],
+        &[zero, zero, n_steps, break_at, init_lat, init_rng],
         &[br_zero, br_run],
         &out_facts,
         sp,
     );
     let tup_fact = EdgeFact::typed(ZirType::Tuple(vec![
+        ZirType::Int,
         ZirType::Int,
         arr_int_fact().ty,
         rings_arr_fact().ty,
@@ -227,8 +229,8 @@ fn emit_theta_body_region(
         return body;
     }
     let zero = a.emit_int(body, 0, sp);
-    let brk_on = a.emit_prim(body, PrimOp::Ge, &[p[2], zero], bool_fact(), sp);
-    let brk_eq = a.emit_prim(body, PrimOp::Eq, &[p[0], p[2]], bool_fact(), sp);
+    let brk_on = a.emit_prim(body, PrimOp::Ge, &[p[3], zero], bool_fact(), sp);
+    let brk_eq = a.emit_prim(body, PrimOp::Eq, &[p[0], p[3]], bool_fact(), sp);
     let hit_brk = a.emit_prim(body, PrimOp::And, &[brk_on, brk_eq], bool_fact(), sp);
 
     let (cont_br, pc) = a.create_region(RegionKind::GammaBranch, carried_specs);
@@ -236,8 +238,8 @@ fn emit_theta_body_region(
     a.set_region_results(cont_br, &cont_res);
 
     let (brk_br, pb) = a.create_region(RegionKind::GammaBranch, carried_specs);
-    let stop_f = a.emit_const(brk_br, ConstVal::Bool(false), bool_fact(), sp);
-    a.set_region_results(brk_br, &[stop_f, pb[0], pb[1], pb[2], pb[3], pb[4]]);
+    let brk_res = emit_break_final_frame(a, brk_br, plan, &pb);
+    a.set_region_results(brk_br, &brk_res);
 
     let mut res_facts = Vec::with_capacity(carried_facts.len() + 1);
     res_facts.push(bool_fact());
@@ -247,16 +249,35 @@ fn emit_theta_body_region(
     body
 }
 
+fn emit_break_final_frame(
+    a: &mut ZirAppender<'_>,
+    reg: RegionId,
+    plan: &FrameWindowPlan,
+    pb: &[ValueId],
+) -> [ValueId; 7] {
+    let sp = plan.span;
+    let stop_f = a.emit_const(reg, ConstVal::Bool(false), bool_fact(), sp);
+    let one = a.emit_int(reg, 1, sp);
+    let next_flen = a.emit_prim(reg, PrimOp::Add, &[pb[0], one], int_fact(), sp);
+    let mut cur_rng = pb[5];
+    for (v, var) in plan.vars.iter().enumerate() {
+        let v_idx = a.emit_int(reg, i64::try_from(v).unwrap_or(0), sp);
+        let kept_v = a.emit_prim(reg, PrimOp::ArrayGet, &[pb[4], v_idx], int_fact(), sp);
+        cur_rng = emit_var_ring_push(a, reg, cur_rng, v_idx, kept_v, var.retention, sp);
+    }
+    [stop_f, pb[0], next_flen, pb[2], pb[3], pb[4], cur_rng]
+}
+
 fn emit_step_updates(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
     plan: &FrameWindowPlan,
     p: &[ValueId],
-) -> [ValueId; 6] {
+) -> [ValueId; 7] {
     let sp = plan.span;
-    let (cur_t, cur_n, cur_brk) = (p[0], p[1], p[2]);
-    let mut cur_lat = p[3];
-    let mut cur_rng = p[4];
+    let (cur_t, cur_n, cur_brk) = (p[0], p[2], p[3]);
+    let mut cur_lat = p[4];
+    let mut cur_rng = p[5];
     let one = a.emit_int(reg, 1, sp);
     let next_t = a.emit_prim(reg, PrimOp::Add, &[cur_t, one], int_fact(), sp);
 
@@ -277,7 +298,7 @@ fn emit_step_updates(
     }
 
     let cont = a.emit_prim(reg, PrimOp::Lt, &[next_t, cur_n], bool_fact(), sp);
-    [cont, next_t, cur_n, cur_brk, cur_lat, cur_rng]
+    [cont, next_t, next_t, cur_n, cur_brk, cur_lat, cur_rng]
 }
 
 fn emit_var_ring_push(

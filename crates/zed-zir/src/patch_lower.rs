@@ -1,11 +1,18 @@
 //! Strictly iterative `O(E)` RVSDG lowering for validated [`PatchPlan`] and
 //! [`SplicePlan`] descriptors (`design/03-04 §4.5`, `design/04-01:198-199`).
 //!
-//! Emits faithful `Gamma`/`Theta`-structured RVSDG regions preserving sticky
-//! failure atoms (`PrimOp::IsAnyAtom`), exact atomic-wave `RankArray` and `Seq`
-//! `splice` ordering, distinct `EmitFailureAtom(id)` symbols, and static guard
-//! elision when domain-pruned; verifies [`validate_module`], [`plan_module_rc`],
-//! [`apply_alias_facts`], and [`verify_rc_balance`].
+//! Emits faithful `Gamma`/`Theta`/`Lambda`-structured RVSDG regions preserving
+//! sticky failure atoms (`PrimOp::IsAnyAtom`), lazy `FunctionOverride` callable
+//! overlays, exact atomic-wave `RankArray` and `Seq` `splice` ordering, distinct
+//! `EmitFailureAtom(id)` symbols, and static guard elision when domain-pruned;
+//! verifies [`validate_module`], [`plan_module_rc`], [`apply_alias_facts`], and
+//! [`verify_rc_balance`].
+
+mod fn_emit;
+mod fn_folds;
+mod fn_overlay;
+
+pub(crate) use self::fn_folds::emit_seq_entry_update_at_rank;
 
 use std::collections::BTreeMap;
 
@@ -31,12 +38,11 @@ use crate::rc_verify::verify_rc_balance;
 use crate::theta_lower::{ZirAppender, atom_fact, pure_bool_fact};
 use crate::validate::validate_module;
 
-/// Interned failure and internal sentinel atoms threaded through patch lowering.
+/// Interned failure atoms threaded through patch lowering.
 pub(crate) struct LowerAtoms {
     pub(crate) exists: SymId,
     pub(crate) missing: SymId,
     pub(crate) oob: SymId,
-    pub(crate) deleted_sentinel: SymId,
     pub(crate) custom: BTreeMap<u32, SymId>,
 }
 
@@ -97,10 +103,11 @@ pub fn lower_patch_plan_to_zir(
         exists: interner.intern("exists"),
         missing: interner.intern("missing"),
         oob: interner.intern("outOfBounds"),
-        deleted_sentinel: interner.intern("__zed_patch_deleted"),
         custom: BTreeMap::new(),
     };
-    let driver_fn = {
+    let driver_fn = if plan.target_kind == PatchTargetKind::FunctionOverride {
+        fn_overlay::build_fn_patch_driver(module, plan, &mut atoms, interner)?
+    } else {
         let mut app = ZirAppender::new(module);
         let fid = build_patch_driver(&mut app, plan, &mut atoms, interner);
         app.take_err()?;
@@ -158,7 +165,7 @@ fn build_patch_driver(
         plan.span,
     );
     let res = match (plan.op_kind, plan.target_kind) {
-        (PatchOpKind::Patch, PatchTargetKind::Map | PatchTargetKind::FunctionOverride) => {
+        (PatchOpKind::Patch, PatchTargetKind::Map) => {
             lower_map_patch(a, body, pvals[0], plan, &coll_fact, atoms, interner)
         }
         (PatchOpKind::Patch, PatchTargetKind::RankArray) => lower_rank_patch(
@@ -355,9 +362,11 @@ pub(crate) fn elem_val_fact(plan: &PatchPlan, atoms: &LowerAtoms) -> EdgeFact {
 pub(crate) fn collection_type(plan: &PatchPlan, atoms: &LowerAtoms) -> ZirType {
     let elem = elem_val_fact(plan, atoms).ty;
     match plan.target_kind {
-        PatchTargetKind::Map | PatchTargetKind::FunctionOverride => {
-            ZirType::Map(Box::new(plan.key_ty.clone()), Box::new(elem))
-        }
+        PatchTargetKind::Map => ZirType::Map(Box::new(plan.key_ty.clone()), Box::new(elem)),
+        PatchTargetKind::FunctionOverride => ZirType::Function {
+            params: vec![plan.key_ty.clone()],
+            results: vec![ZirType::Tuple(vec![ZirType::Bool, elem])],
+        },
         PatchTargetKind::RankArray => ZirType::Array(Box::new(elem)),
         PatchTargetKind::Seq => {
             ZirType::Array(Box::new(ZirType::Tuple(vec![plan.key_ty.clone(), elem])))
@@ -390,39 +399,6 @@ pub(crate) fn pure_fact(ty: ZirType, cost: CostHint) -> EdgeFact {
         .with_cost(cost)
 }
 
-pub(crate) fn select_value_or_deleted(
-    a: &mut ZirAppender<'_>,
-    reg: RegionId,
-    present: ValueId,
-    val: ValueId,
-    deleted_sentinel: SymId,
-    val_fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    let specs = [ParamSpec::new(val_fact.clone())];
-    let (br_del, _) = a.create_region(RegionKind::GammaBranch, &specs);
-    let del_v = a.emit_const(
-        br_del,
-        ConstVal::Atom(deleted_sentinel),
-        atom_fact(deleted_sentinel),
-        span,
-    );
-    a.set_region_results(br_del, &[del_v]);
-    let (br_keep, pk) = a.create_region(RegionKind::GammaBranch, &specs);
-    a.set_region_results(br_keep, &[pk[0]]);
-    a.emit_gamma(
-        reg,
-        present,
-        &[val],
-        &[br_del, br_keep],
-        std::slice::from_ref(val_fact),
-        span,
-    )
-    .first()
-    .copied()
-    .unwrap_or(val)
-}
-
 pub(crate) fn seq_pair_fact(plan: &PatchPlan, val_fact: &EdgeFact) -> EdgeFact {
     pure_fact(
         ZirType::Tuple(vec![plan.key_ty.clone(), val_fact.ty.clone()]),
@@ -437,53 +413,9 @@ pub(crate) fn seq_index_fact(plan: &PatchPlan) -> EdgeFact {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Seq entry rank-update helper threads appender, region, entries, rank, key, ops, facts, atoms, interner, and span"
-)]
-pub(crate) fn emit_seq_entry_update_at_rank(
-    a: &mut ZirAppender<'_>,
-    reg: RegionId,
-    cur_entries: ValueId,
-    rank: ValueId,
-    key_v: ValueId,
-    ops: &[PatchEditSpec],
-    coll_fact: &EdgeFact,
-    pair_fact: &EdgeFact,
-    val_fact: &EdgeFact,
-    atoms: &mut LowerAtoms,
-    interner: &mut Interner,
-    span: Span,
-) -> ValueId {
-    let old_pair = a.emit_prim(
-        reg,
-        PrimOp::ArrayGet,
-        &[cur_entries, rank],
-        pair_fact.clone(),
-        span,
-    );
-    let old_v = a.emit_prim(
-        reg,
-        PrimOp::TupleGet(1),
-        &[old_pair],
-        val_fact.clone(),
-        span,
-    );
-    let init_t = a.emit_const(reg, ConstVal::Bool(true), pure_bool_fact(), span);
-    let (fp, fv) = fold_slot_edits_zir(a, reg, init_t, old_v, ops, val_fact, atoms, interner, span);
-    let next_v = select_value_or_deleted(a, reg, fp, fv, atoms.deleted_sentinel, val_fact, span);
-    let new_pair = a.emit_prim(
-        reg,
-        PrimOp::TupleMake,
-        &[key_v, next_v],
-        pair_fact.clone(),
-        span,
-    );
-    a.emit_prim(
-        reg,
-        PrimOp::ArraySet,
-        &[cur_entries, rank, new_pair],
-        coll_fact.clone(),
-        span,
+pub(crate) fn deleted_ranks_fact() -> EdgeFact {
+    pure_fact(
+        ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Bool)),
+        CostHint::Linear,
     )
 }

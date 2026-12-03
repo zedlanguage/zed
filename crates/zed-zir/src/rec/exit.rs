@@ -11,7 +11,6 @@ use crate::facts::{CostHint, ZirType};
 use crate::ir::{ApplyTarget, ConstVal, FuncId, PrimOp, RegionId, RegionKind, ValueId};
 
 use super::emit::{EulerTypes, RecEmitter, callable_facts, callable_param_specs, pure_fact};
-use super::lower::emit_variant_tag_index;
 use super::{EulerMemberSpec, EulerOpKind, EulerSlotKind, EulerTourPlan, EulerVariantSpec};
 
 pub(super) fn build_exit_fn(
@@ -26,15 +25,17 @@ pub(super) fn build_exit_fn(
         ParamSpec::named(interner.intern("res"), tys.res_stack_f.clone()),
         ParamSpec::named(interner.intern("node"), tys.node_f.clone()),
         ParamSpec::named(interner.intern("member_idx"), tys.int_f.clone()),
+        ParamSpec::named(interner.intern("tag_idx"), tys.int_f.clone()),
     ];
     params.extend(callable_param_specs(plan.op_kind, tys, interner));
     let (fid, body, p) = e.begin_function(fname, &params, false, span);
-    let (res_stack, node, member_idx) = (p[0], p[1], p[2]);
-    let callables = &p[3..];
+    let (res_stack, node, member_idx, tag_idx) = (p[0], p[1], p[2], p[3]);
+    let callables = &p[4..];
 
     let mut br_specs = vec![
         ParamSpec::new(tys.res_stack_f.clone()),
         ParamSpec::new(tys.node_f.clone()),
+        ParamSpec::new(tys.int_f.clone()),
     ];
     for cf in callable_facts(plan.op_kind, tys) {
         br_specs.push(ParamSpec::new(cf));
@@ -46,7 +47,7 @@ pub(super) fn build_exit_fn(
         e.set_region_results(mbr, &[next_res]);
         member_branches.push(mbr);
     }
-    let mut forwarded = vec![res_stack, node];
+    let mut forwarded = vec![res_stack, node, tag_idx];
     forwarded.extend_from_slice(callables);
     let out = e.emit_gamma(
         body,
@@ -62,7 +63,7 @@ pub(super) fn build_exit_fn(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "member exit selects dense tag discriminant and member algebra once before variant dispatch"
+    reason = "member exit dispatches in O(1) on cached tag_idx and selects member algebra once"
 )]
 fn emit_member_exit(
     e: &mut RecEmitter,
@@ -74,8 +75,7 @@ fn emit_member_exit(
     tys: &EulerTypes,
     span: Span,
 ) -> ValueId {
-    let (res_stack, node) = (mp[0], mp[1]);
-    let tag_idx = emit_variant_tag_index(e, region, node, &member.variants, tys, span);
+    let (res_stack, node, tag_idx) = (mp[0], mp[1], mp[2]);
     let alg_fn_f = pure_fact(
         ZirType::Function {
             params: vec![ZirType::Unknown],
@@ -90,19 +90,19 @@ fn emit_member_exit(
     let mut var_fwd = vec![res_stack, node];
     match plan.op_kind {
         EulerOpKind::Fold => {
-            let alg_fn = fetch_member_alg(e, region, mp[2], member_idx, &alg_fn_f, tys, span);
+            let alg_fn = fetch_member_alg(e, region, mp[3], member_idx, &alg_fn_f, tys, span);
             var_specs.push(ParamSpec::new(alg_fn_f));
             var_fwd.push(alg_fn);
         }
         EulerOpKind::Map => {
             var_specs.push(ParamSpec::new(tys.mappers_f.clone()));
-            var_fwd.push(mp[2]);
+            var_fwd.push(mp[3]);
         }
         EulerOpKind::FusedMapFold => {
-            let alg_fn = fetch_member_alg(e, region, mp[3], member_idx, &alg_fn_f, tys, span);
+            let alg_fn = fetch_member_alg(e, region, mp[4], member_idx, &alg_fn_f, tys, span);
             var_specs.push(ParamSpec::new(tys.mappers_f.clone()));
             var_specs.push(ParamSpec::new(alg_fn_f));
-            var_fwd.push(mp[2]);
+            var_fwd.push(mp[3]);
             var_fwd.push(alg_fn);
         }
     }
@@ -308,26 +308,25 @@ fn build_variant_tagged_val(
         }
     }
 
-    let atom_f = pure_fact(ZirType::Atom(Some(variant.tag)), CostHint::Constant(1));
-    match slot_vals.as_slice() {
-        [] => e.emit_const(region, ConstVal::Atom(variant.tag), atom_f, span),
-        [single] => e.emit_prim(
-            region,
-            PrimOp::AtomWrap(variant.tag),
-            &[*single],
-            atom_f,
-            span,
-        ),
+    wrap_variant_slots(e, region, variant.tag, &slot_vals, slot_tys, span)
+}
+
+fn wrap_variant_slots(
+    e: &mut RecEmitter,
+    region: RegionId,
+    tag: zed_intern::SymId,
+    slot_vals: &[ValueId],
+    slot_tys: Vec<ZirType>,
+    span: Span,
+) -> ValueId {
+    let atom_f = pure_fact(ZirType::Atom(Some(tag)), CostHint::Constant(1));
+    match slot_vals {
+        [] => e.emit_const(region, ConstVal::Atom(tag), atom_f, span),
+        [single] => e.emit_prim(region, PrimOp::AtomWrap(tag), &[*single], atom_f, span),
         many => {
             let tup_f = pure_fact(ZirType::Tuple(slot_tys), CostHint::Constant(1));
             let packed = e.emit_prim(region, PrimOp::TupleMake, many, tup_f, span);
-            e.emit_prim(
-                region,
-                PrimOp::AtomWrap(variant.tag),
-                &[packed],
-                atom_f,
-                span,
-            )
+            e.emit_prim(region, PrimOp::AtomWrap(tag), &[packed], atom_f, span)
         }
     }
 }

@@ -2,6 +2,8 @@
 //! across `Map`, `RankArray`, `Seq`, and lazy `FunctionOverride` targets
 //! (`design/03-04 §4.5`).
 
+mod fn_overlay;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::patch::{
@@ -9,6 +11,8 @@ use crate::patch::{
     SplicePlan,
 };
 use crate::patch_validate::{PatchPlanError, validate_patch_plan, validate_splice_plan};
+
+pub use self::fn_overlay::{EvalFunctionOverlay, EvalFunctionSlot};
 
 /// Canonical `#exists` atom ID matching `zed-rt::PATCH_ATOM_EXISTS`.
 pub const PATCH_EVAL_ATOM_EXISTS: u32 = 0x1001;
@@ -18,6 +22,9 @@ pub const PATCH_EVAL_ATOM_MISSING: u32 = 0x1002;
 
 /// Canonical `#outOfBounds` atom ID matching `zed-rt::PATCH_ATOM_OUT_OF_BOUNDS`.
 pub const PATCH_EVAL_ATOM_OOB: u32 = 3;
+
+/// Arithmetic overflow atom ID emitted on checked 64-bit integer overflow.
+pub(crate) const PATCH_EVAL_ATOM_OVERFLOW: u32 = 2;
 
 /// Configurable failure atom IDs for [`eval_patch_plan`] / [`eval_splice_plan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,7 +61,7 @@ impl PatchEvalAtoms {
 pub enum PatchEvalVal {
     /// Normal integer value.
     Int(i64),
-    /// Loose failure atom carried as data (`#exists`, `#missing`, `#outOfBounds`, or updater atom).
+    /// Loose failure atom or user atom carried as data.
     Atom(u32),
 }
 
@@ -77,59 +84,6 @@ pub enum PatchEvalInput {
     },
 }
 
-/// Persistent override slot produced by evaluating a `FunctionOverride` `PatchPlan`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EvalFunctionSlot {
-    /// Eagerly bound value or loose failure atom (never forces base function).
-    Value(PatchEvalVal),
-    /// Explicit tombstone (key absent without forcing base function).
-    Tombstone,
-    /// Deferred ranked edit chain folded lazily against base function upon lookup.
-    Deferred(Vec<PatchEditSpec>),
-}
-
-/// Persistent evaluated function overlay (`f.patch(delta)`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvalFunctionOverlay {
-    /// Override map keyed by `i64`.
-    pub overrides: BTreeMap<i64, EvalFunctionSlot>,
-    /// Underlying base map for non-divergent keys.
-    pub base: BTreeMap<i64, PatchEvalVal>,
-    /// Keys whose base evaluation diverges if forced.
-    pub divergent_keys: BTreeSet<i64>,
-    /// Atom identifiers used for lazy fold failures.
-    pub atoms: PatchEvalAtoms,
-}
-
-impl EvalFunctionOverlay {
-    /// Evaluates the patched function at `key`, forcing `base(key)` ONLY when
-    /// `key` has no eager `Value`/`Tombstone` override.
-    pub fn eval_at(&self, key: i64) -> Result<Option<PatchEvalVal>, PatchPlanError> {
-        if let Some(slot) = self.overrides.get(&key) {
-            return match slot {
-                EvalFunctionSlot::Value(v) => Ok(Some(*v)),
-                EvalFunctionSlot::Tombstone => Ok(None),
-                EvalFunctionSlot::Deferred(chain) => {
-                    self.ensure_not_divergent(key)?;
-                    let init = EvalFoldSlot::from_opt(self.base.get(&key).copied());
-                    Ok(fold_eval_edits(init, chain, self.atoms).into_opt())
-                }
-            };
-        }
-        self.ensure_not_divergent(key)?;
-        Ok(self.base.get(&key).copied())
-    }
-
-    fn ensure_not_divergent(&self, key: i64) -> Result<(), PatchPlanError> {
-        if self.divergent_keys.contains(&key) {
-            return Err(PatchPlanError::Eval {
-                reason: "forced evaluation of divergent base function key",
-            });
-        }
-        Ok(())
-    }
-}
-
 /// Result returned by [`eval_patch_plan`] and [`eval_splice_plan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatchEvalResult {
@@ -148,14 +102,14 @@ pub enum PatchEvalResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvalFoldSlot {
+pub(super) enum EvalFoldSlot {
     Absent,
     Present(i64),
     Failed(u32),
 }
 
 impl EvalFoldSlot {
-    const fn from_opt(opt: Option<PatchEvalVal>) -> Self {
+    pub(super) const fn from_opt(opt: Option<PatchEvalVal>) -> Self {
         match opt {
             Some(PatchEvalVal::Int(v)) => Self::Present(v),
             Some(PatchEvalVal::Atom(id)) => Self::Failed(id),
@@ -163,7 +117,7 @@ impl EvalFoldSlot {
         }
     }
 
-    const fn into_opt(self) -> Option<PatchEvalVal> {
+    pub(super) const fn into_opt(self) -> Option<PatchEvalVal> {
         match self {
             Self::Absent => None,
             Self::Present(v) => Some(PatchEvalVal::Int(v)),
@@ -450,10 +404,11 @@ fn eval_fn_patch(
         base: base.clone(),
         divergent_keys: divergent_keys.clone(),
         atoms,
+        zir_exec: None,
     }
 }
 
-fn fold_eval_edits(
+pub(super) fn fold_eval_edits(
     initial: EvalFoldSlot,
     edits: &[PatchEditSpec],
     atoms: PatchEvalAtoms,
@@ -487,11 +442,11 @@ fn apply_eval_update(old: i64, op: PatchUpdateOp) -> EvalFoldSlot {
         PatchUpdateOp::Identity => EvalFoldSlot::Present(old),
         PatchUpdateOp::AddConst(d) => match old.checked_add(d) {
             Some(v) => EvalFoldSlot::Present(v),
-            None => EvalFoldSlot::Failed(2),
+            None => EvalFoldSlot::Failed(PATCH_EVAL_ATOM_OVERFLOW),
         },
         PatchUpdateOp::MulConst(m) => match old.checked_mul(m) {
             Some(v) => EvalFoldSlot::Present(v),
-            None => EvalFoldSlot::Failed(2),
+            None => EvalFoldSlot::Failed(PATCH_EVAL_ATOM_OVERFLOW),
         },
         PatchUpdateOp::EmitFailureAtom(id) => EvalFoldSlot::Failed(id),
     }

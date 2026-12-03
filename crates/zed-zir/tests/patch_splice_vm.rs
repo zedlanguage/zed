@@ -237,12 +237,16 @@ fn lowered_zir_map_and_function_sticky_atom_parity() -> TestResult {
     let PatchEvalResult::FunctionOverlay(ov) = eval_patch_plan(&fn_plan, &fn_in, atoms)? else {
         return Err("expected FunctionOverlay".into());
     };
-    let PatchEvalResult::Map(vm_f) = eval_lowered_patch_zir(&mf, &lf, &fn_in, atoms)? else {
-        return Err("expected Map from FunctionOverride VM".into());
+    let PatchEvalResult::FunctionOverlay(vm_f) = eval_lowered_patch_zir(&mf, &lf, &fn_in, atoms)?
+    else {
+        return Err("expected FunctionOverlay from FunctionOverride VM".into());
     };
-    for k in [1, 2, 3] {
-        assert_eq!(vm_f.get(&k).copied(), ov.eval_at(k)?);
+    assert!(vm_f.is_zir_backed());
+    assert_eq!(vm_f, ov);
+    for k in [1, 2, 3, 42] {
+        assert_eq!(vm_f.eval_at(k)?, ov.eval_at(k)?);
     }
+    assert!(vm_f.eval_at(999).is_err());
     Ok(())
 }
 
