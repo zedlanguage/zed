@@ -19,21 +19,19 @@ use crate::rt_join_scan::{
     FAST_OP_INT_ADD, FAST_OP_INT_BIT_AND, FAST_OP_INT_BIT_OR, FAST_OP_INT_BIT_XOR, FAST_OP_INT_MAX,
     FAST_OP_INT_MIN, FAST_OP_INT_MUL, ScanCfg, ieee_max_f64, ieee_min_f64,
 };
+use crate::rt_join_scan_par_tuple::{
+    PAR_SUMMARY_TUPLE_AFFINE, blelloch_affine_add_mul, blelloch_tuple_matrix_scan,
+};
 use crate::rt_join_seq::invoke_closure_borrowed;
-use crate::rt_shims::user_atom_id_of;
+use crate::rt_shims::{release_items, user_atom_id_of};
 
 // OUTPUT-EQUIVALENCE PROOF (`RUST_STANDARDS.md §4` internal crossover):
-// Every scan routed here executes a statically proved associative monoid `(M, ⊕, e)`
-// over `elems[0..n]` (`i64` Add/Mul/Min/Max/BitOps, `bool` And/Or/Xor, IEEE `f64`
-// Min/Max, semiring-affine `(a2, b2) ∘ (a1, b1)`, or FSM transition composition
-// `T2[T1[s]]`). Both `len < PAR_SCAN_MIN_ELEMS` (`worker_count = 1`) and
-// `len >= PAR_SCAN_MIN_ELEMS` (`worker_count ∈ 2..=4`) invoke the exact same
-// `O(n)` Blelloch tree (`try_par_scan_canonical`, `split = max 2^k < m`), whose
-// evaluation tree depends strictly on `len` and never on worker count. Associativity
-// guarantees `M_k ∘ ... ∘ M_0` matches sequential left-to-right evaluation for every
-// `k ∈ 0..n` in both `Inclusive` and `Exclusive` modes; overflow or non-inline values
-// return `None` on both sides and fall back to arbitrary-precision `eval_linear_scan`.
-// Hence both sides produce bit-for-bit identical `PamSeq` outputs for every input.
+// Every scan executes a statically proved associative monoid over `elems[0..n]`
+// (`i64`/bool/`f64` direct ops, semiring-affine pairs, coupled tuple matrices, or
+// FSM transition tables). Both `len < PAR_SCAN_MIN_ELEMS` (`workers = 1`) and
+// `len >= PAR_SCAN_MIN_ELEMS` (`workers ∈ 2..=4`) run the exact same `O(n)` Blelloch
+// tree (`try_par_scan_canonical`), producing bit-identical `PamSeq` outputs (or `None`
+// fallback to `eval_linear_scan` on overflow / non-inline values).
 const PAR_SCAN_MIN_ELEMS: usize = 65;
 
 const PAR_SUMMARY_AFFINE_ADD_MUL: i64 = 1;
@@ -45,17 +43,17 @@ const MAX_FSM_STATES: usize = 64;
 const TROPICAL_PROBE_M: i64 = 1i64 << 45;
 const TROPICAL_SAFE_BOUND: i64 = 1i64 << 40;
 
-struct ProbeCtx<'a> {
-    c: &'a mut RtContext,
-    at: &'a AtomTable,
-    step_fn: Word,
-    allow_atom: bool,
-    require_bool: bool,
+pub(crate) struct ProbeCtx<'a> {
+    pub(crate) c: &'a mut RtContext,
+    pub(crate) at: &'a AtomTable,
+    pub(crate) step_fn: Word,
+    pub(crate) allow_atom: bool,
+    pub(crate) require_bool: bool,
 }
 
 impl ProbeCtx<'_> {
     #[expect(unsafe_code, reason = "probing pure int scan closure")]
-    unsafe fn int_step(&mut self, state: i64, elem: Word) -> Option<i64> {
+    pub(crate) unsafe fn int_step(&mut self, state: i64, elem: Word) -> Option<i64> {
         // SAFETY: Caller guarantees `step_fn` and `elem` are live in `c.heap`.
         unsafe {
             let w =
@@ -169,9 +167,8 @@ pub(crate) unsafe fn try_blelloch_fast_scan_with_stats(
     }
 }
 
-/// Executes `#parallel` Blelloch prefix scan for semiring-affine recurrences
-/// (`AddMul`, `MaxAdd`, `MinAdd`, `OrAnd`) and finite-state transition tables
-/// (`|S| <= 64`), returning `None` on overflow or non-scalar states.
+/// Executes `#parallel` Blelloch prefix scan for semiring-affine recurrences,
+/// coupled integer tuple recurrences, and finite-state transition tables (`|S| <= 64`).
 #[expect(unsafe_code, reason = "probing scan closure and allocating PamSeq")]
 pub(crate) unsafe fn try_blelloch_summary_scan(
     c: &mut RtContext,
@@ -182,6 +179,24 @@ pub(crate) unsafe fn try_blelloch_summary_scan(
     cfg: ScanCfg,
     par_summary: i64,
 ) -> Option<Word> {
+    // SAFETY: Caller guarantees `elems`, `step_fn`, and `init_opt` are live in `c.heap`.
+    unsafe {
+        try_blelloch_summary_scan_with_stats(c, at, elems, step_fn, init_opt, cfg, par_summary)
+            .map(|(w, _)| w)
+    }
+}
+
+/// Executes `#parallel` Blelloch summary scan and returns `(result_word, HeartbeatStats)`.
+#[expect(unsafe_code, reason = "probing scan closure and allocating PamSeq")]
+pub(crate) unsafe fn try_blelloch_summary_scan_with_stats(
+    c: &mut RtContext,
+    at: &AtomTable,
+    elems: &[Word],
+    step_fn: Word,
+    init_opt: Option<Word>,
+    cfg: ScanCfg,
+    par_summary: i64,
+) -> Option<(Word, HeartbeatStats)> {
     // SAFETY: Caller guarantees `elems`, `step_fn`, and `init_opt` are live in `c.heap`.
     unsafe {
         let init = init_opt.filter(|_| cfg.has_init)?;
@@ -215,10 +230,18 @@ pub(crate) unsafe fn try_blelloch_summary_scan(
                 let max_s = usize::from(((par_summary >> 4) & 0x7F) as u8);
                 blelloch_fsm_scan(&mut probe, &sched, elems, init, kind, max_s)
             }
+            PAR_SUMMARY_TUPLE_AFFINE => {
+                let dim = usize::from(((par_summary >> 4) & 0x7) as u8);
+                blelloch_tuple_matrix_scan(&mut probe, &sched, elems, init, kind, dim)
+            }
             _ => None,
         };
+        let stats = sched.stats();
         sched.shutdown();
-        Some(or_rt_err(at, probe.c.heap.alloc_pam_seq(&words_opt?)))
+        let words = words_opt?;
+        let out = or_rt_err(at, probe.c.heap.alloc_pam_seq(&words));
+        release_items(probe.c, &words);
+        Some((out, stats))
     }
 }
 
@@ -263,18 +286,12 @@ fn run_direct<T: Copy + Send + Sync>(
     let (mut prefixes, _) =
         try_par_scan_canonical(sched, &vals, kind, &|| id_val, &|&x| Ok(x), &combine).ok()?;
     if let Some(z) = init_v {
-        match kind {
-            ScanKind::Exclusive => {
-                prefixes[0] = z;
-                for slot in &mut prefixes[1..] {
-                    *slot = combine(z, *slot).ok()?;
-                }
-            }
-            ScanKind::Inclusive => {
-                for slot in &mut prefixes {
-                    *slot = combine(z, *slot).ok()?;
-                }
-            }
+        if kind == ScanKind::Exclusive {
+            prefixes[0] = z;
+        }
+        let start = usize::from(kind == ScanKind::Exclusive);
+        for slot in &mut prefixes[start..] {
+            *slot = combine(z, *slot).ok()?;
         }
     }
     Some(prefixes.into_iter().map(pack).collect())
@@ -282,61 +299,22 @@ fn run_direct<T: Copy + Send + Sync>(
 
 fn blelloch_i64_scan(sched: &HeartbeatScheduler, inp: DirectInput<'_>) -> Option<Vec<Word>> {
     let op = inp.cfg.fast_op;
-    let id_val = match op {
+    let id = match op {
         FAST_OP_INT_MUL => 1i64,
-        FAST_OP_INT_BIT_AND => -1i64,
+        FAST_OP_INT_BIT_AND => -1,
         FAST_OP_INT_MIN => i64::MAX,
         FAST_OP_INT_MAX => i64::MIN,
-        _ => 0i64,
+        _ => 0,
     };
-    run_direct(
-        sched,
-        inp,
-        id_val,
-        (Word::as_int, Word::int),
-        |a, b| match op {
-            FAST_OP_INT_ADD => a.checked_add(b).ok_or(()),
-            FAST_OP_INT_MUL => a.checked_mul(b).ok_or(()),
-            FAST_OP_INT_MIN => Ok(a.min(b)),
-            FAST_OP_INT_MAX => Ok(a.max(b)),
-            FAST_OP_INT_BIT_AND => Ok(a & b),
-            FAST_OP_INT_BIT_OR => Ok(a | b),
-            _ => Ok(a ^ b),
-        },
-    )
-}
-
-#[expect(unsafe_code, reason = "probing AddMul affine coefficients")]
-unsafe fn blelloch_affine_add_mul(
-    probe: &mut ProbeCtx<'_>,
-    sched: &HeartbeatScheduler,
-    elems: &[Word],
-    init: Word,
-    kind: ScanKind,
-) -> Option<Vec<Word>> {
-    let s0 = init.as_int()?;
-    let mut ops = Vec::with_capacity(elems.len());
-    for &elem in elems {
-        // SAFETY: `probe.step_fn` and `elem` are live in `probe.c.heap`.
-        let b = unsafe { probe.int_step(0, elem)? };
-        // SAFETY: `probe.step_fn` and `elem` are live in `probe.c.heap`.
-        let f1 = unsafe { probe.int_step(1, elem)? };
-        ops.push((f1.checked_sub(b)?, b));
-    }
-    let combine = |(a1, b1): (i64, i64), (a2, b2): (i64, i64)| -> Result<(i64, i64), ()> {
-        let a = a2.checked_mul(a1).ok_or(())?;
-        let b = a2
-            .checked_mul(b1)
-            .and_then(|t| t.checked_add(b2))
-            .ok_or(())?;
-        Ok((a, b))
-    };
-    let (prefixes, _) =
-        try_par_scan_canonical(sched, &ops, kind, &|| (1i64, 0i64), &|&p| Ok(p), &combine).ok()?;
-    prefixes
-        .into_iter()
-        .map(|(a, b)| a.checked_mul(s0)?.checked_add(b).map(Word::int))
-        .collect()
+    run_direct(sched, inp, id, (Word::as_int, Word::int), |a, b| match op {
+        FAST_OP_INT_ADD => a.checked_add(b).ok_or(()),
+        FAST_OP_INT_MUL => a.checked_mul(b).ok_or(()),
+        FAST_OP_INT_MIN => Ok(a.min(b)),
+        FAST_OP_INT_MAX => Ok(a.max(b)),
+        FAST_OP_INT_BIT_AND => Ok(a & b),
+        FAST_OP_INT_BIT_OR => Ok(a | b),
+        _ => Ok(a ^ b),
+    })
 }
 
 #[expect(unsafe_code, reason = "probing tropical MaxAdd/MinAdd operators")]
@@ -390,13 +368,12 @@ fn intern_fsm_state(
     if let Some(&id) = state_ids.get(&key) {
         return Some(id);
     }
-    if states.len() >= max_states {
-        return None;
-    }
-    let id = states.len() as u8;
-    states.push(w);
-    state_ids.insert(key, id);
-    Some(id)
+    (states.len() < max_states).then(|| {
+        let id = states.len() as u8;
+        states.push(w);
+        state_ids.insert(key, id);
+        id
+    })
 }
 
 #[expect(unsafe_code, reason = "probing pure FSM transition tables")]

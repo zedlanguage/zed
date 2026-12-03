@@ -316,7 +316,7 @@ fn emit_self_tail_jump<M: Module>(
     Ok(RegionOutcome::TailJumped)
 }
 
-fn find_drop_pos(ops: &[RcOp], target: ValueId) -> Option<usize> {
+pub(crate) fn find_drop_pos(ops: &[RcOp], target: ValueId) -> Option<usize> {
     ops.iter().position(
         |&op| matches!(op, RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } if v == target),
     )

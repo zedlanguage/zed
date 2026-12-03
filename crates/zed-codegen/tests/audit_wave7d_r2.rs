@@ -205,11 +205,15 @@ fn compiler_rejects_multi_result_guarded_fn_bad_arity_64_restitute_params_and_bo
                 ..JitConfig::default()
             },
         );
-        if rc4.restitute_count() > 0 {
-            assert!(matches!(res4, Err(CodegenError::Backend(_))));
-        } else {
-            assert!(res4.is_ok());
-        }
+        assert!(
+            rc4.restitute_count() > 0,
+            "64-param restitution fixture must unconditionally plan restitution"
+        );
+        let err4 = res4.err();
+        assert!(
+            matches!(err4, Some(CodegenError::Backend(ref msg)) if msg.contains("64")),
+            "64-param restitution callee must be rejected cleanly, got {err4:?}"
+        );
         Ok(())
     }
 }

@@ -400,3 +400,138 @@ fn atom_close_guard_or_pattern_nway_gamma_and_else_handle_emit_br_table() -> Tes
         Ok(())
     }
 }
+
+#[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
+fn extreme_i64_bounds_and_f64_scrutinee_switches_dispatch_cleanly() -> TestRes {
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        // 1. Extreme i64::MIN / i64::MAX switch keys (unboxed & boxed) must not overflow range math.
+        let extreme_keys = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        for boxed in [false, true] {
+            let (m, rc) = build_int_match_module(&extreme_keys, boxed, false)?;
+            let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
+            assert!(
+                !clif.contains("br_table"),
+                "extreme i64::MIN..=i64::MAX span must use binary split, not br_table"
+            );
+            assert!(
+                clif.contains("icmp slt") || clif.contains("icmp.i64 slt"),
+                "expected binary split `icmp[.i64] slt` for boxed={boxed}, got:\n{clif}"
+            );
+            let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+            let fid = m.entry.ok_or("missing extreme switch entry")?;
+            let mut rt = RtContext::default();
+            for (idx, &k) in extreme_keys.iter().enumerate() {
+                assert_eq!(
+                    jit.call_func(fid, &mut rt, &[Word::int(k)])?,
+                    Word::int((idx as i64) * 10 + 1),
+                    "boxed={boxed} key={k}"
+                );
+            }
+            for miss in [i64::MIN + 2, -2, 2, 42, i64::MAX - 2] {
+                assert_eq!(
+                    jit.call_func(fid, &mut rt, &[Word::int(miss)])?,
+                    Word::int(-999),
+                    "boxed={boxed} miss={miss}"
+                );
+            }
+            assert_eq!(rt.heap.live_objects(), 0);
+        }
+
+        // 2. f64 scrutinee switch chain (`0.0`, `1.5`, `-2.25`, default) preserves IEEE-754 semantics
+        //    (`-0.0 == 0.0`, `NaN != anything` -> default, `+inf` -> default).
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let f64_f = EdgeFact::typed(ZirType::F64);
+        let bool_f = EdgeFact::typed(ZirType::Bool);
+        let unk = EdgeFact::unknown();
+        let (fid_f, root_f, pf) = b.begin_function(
+            interner.intern("f64_sw"),
+            &[ParamSpec::new(f64_f.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid_f);
+        let f_keys = [0.0f64, 1.5f64, -2.25f64];
+        let mut pending = Vec::with_capacity(f_keys.len());
+        let mut cur = root_f;
+        for (idx, &k) in f_keys.iter().enumerate() {
+            let (_, ck) = b.emit_const(
+                cur,
+                ConstVal::F64(zed_num::CanonF64::new(k)),
+                f64_f.clone(),
+                sp,
+            )?;
+            let (_, pred) = b.emit_prim(cur, PrimOp::Eq, &[pf[0], ck], bool_f.clone(), sp)?;
+            let (then_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (else_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (_, rv) = b.emit_const(
+                then_r,
+                ConstVal::Int(Int::from((idx as i64) * 10 + 1)),
+                unk.clone(),
+                sp,
+            )?;
+            b.set_region_results(then_r, &[rv])?;
+            pending.push((cur, pred, else_r, then_r));
+            cur = else_r;
+        }
+        let (_, def_v) = b.emit_const(cur, ConstVal::Int(Int::from(-999)), unk.clone(), sp)?;
+        b.set_region_results(cur, &[def_v])?;
+        let mut cur_val = def_v;
+        while let Some((owner, pred, else_r, then_r)) = pending.pop() {
+            b.set_region_results(else_r, &[cur_val])?;
+            cur_val = b
+                .emit_gamma(
+                    owner,
+                    pred,
+                    &[],
+                    &[else_r, then_r],
+                    std::slice::from_ref(&unk),
+                    sp,
+                )?
+                .1[0];
+        }
+        b.set_region_results(root_f, &[cur_val])?;
+        let mf = b.finish();
+        let rcf = plan_module_rc(&mf)?;
+        let clif_f = dump_module_clif(&mf, &rcf, AtomTable::default(), OptLevel::Speed, true)?;
+        assert!(
+            !clif_f.contains("br_table"),
+            "f64 equality switch must not lower to integer br_table"
+        );
+        let jit_f = JitModule::compile(&mf, &rcf, JitConfig::default())?;
+        let mut rt = RtContext::default();
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(0.0)])?,
+            Word::int(1)
+        );
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(-0.0)])?,
+            Word::int(1)
+        );
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(1.5)])?,
+            Word::int(11)
+        );
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(-2.25)])?,
+            Word::int(21)
+        );
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(f64::NAN)])?,
+            Word::int(-999)
+        );
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(f64::INFINITY)])?,
+            Word::int(-999)
+        );
+        assert_eq!(
+            jit_f.call_func(fid_f, &mut rt, &[Word::f64(3.25)])?,
+            Word::int(-999)
+        );
+        assert_eq!(rt.heap.live_objects(), 0);
+        Ok(())
+    }
+}

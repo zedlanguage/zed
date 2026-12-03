@@ -339,7 +339,13 @@ fn dwarf5_writer_and_srcloc_helpers_cover_constant_reloc_and_empty_funcs() {
     let collide = tmp_dir.join(format!("zed_link_tmp_{}_{next_seq}.o", std::process::id()));
     std::fs::write(&collide, b"taken").unwrap();
     let g = crate::lld_link::create_temp_object(&tmp_dir.join("out_exe"), b"obj").unwrap();
+    assert_ne!(g.0, collide);
     drop(g);
+    assert_eq!(
+        std::fs::read(&collide).unwrap(),
+        b"taken",
+        "O_EXCL retry must preserve pre-existing colliding file untouched"
+    );
     // Non-existent parent dir covers `Err(err) => return Err(io_err(err))`.
     assert!(matches!(
         crate::lld_link::create_temp_object(&tmp_dir.join("missing/sub/out_exe"), b"obj"),
@@ -559,4 +565,278 @@ fn archive_key_tracks_nested_sources_cargo_lock_and_crate_manifests() {
         "zed-rt Cargo.toml mutation must invalidate cache key"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lld_link_uses_safe_icf_and_never_unsafe_icf_all() {
+    use std::ffi::OsStr;
+    let lld_cfg = LinkConfig {
+        output_path: std::path::PathBuf::from("out_bin"),
+        strip: true,
+        linker: LinkerKind::Lld,
+        archive: RuntimeArchiveConfig::default(),
+    };
+    let lld_args = crate::lld_link::build_link_args(
+        &lld_cfg,
+        Path::new("tmp.o"),
+        Path::new("libzed_aot_rt.a"),
+    );
+    assert!(lld_args.iter().any(|a| a == OsStr::new("-fuse-ld=lld")));
+    assert!(lld_args.iter().any(|a| a == OsStr::new("-Wl,--icf=safe")));
+    assert!(!lld_args.iter().any(|a| a == OsStr::new("-Wl,--icf=all")));
+    assert!(
+        lld_args
+            .iter()
+            .any(|a| a == OsStr::new("-Wl,--gc-sections"))
+    );
+    assert!(lld_args.iter().any(|a| a == OsStr::new("-Wl,--as-needed")));
+    assert!(lld_args.iter().any(|a| a == OsStr::new("-Wl,--strip-all")));
+
+    let sys_cfg = LinkConfig {
+        output_path: std::path::PathBuf::from("-dash_out"),
+        strip: false,
+        linker: LinkerKind::SystemDriver,
+        archive: RuntimeArchiveConfig::default(),
+    };
+    let sys_args = crate::lld_link::build_link_args(
+        &sys_cfg,
+        Path::new("-tmp.o"),
+        Path::new("libzed_aot_rt.a"),
+    );
+    assert!(!sys_args.iter().any(|a| a == OsStr::new("-fuse-ld=lld")));
+    assert!(
+        !sys_args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("--icf"))
+    );
+    assert!(!sys_args.iter().any(|a| a == OsStr::new("-Wl,--strip-all")));
+    assert!(sys_args.iter().any(|a| a == OsStr::new("./-tmp.o")));
+    assert!(sys_args.iter().any(|a| a == OsStr::new("./-dash_out")));
+}
+
+#[test]
+fn s6_20_proof_fold_missing_metadata_tail_drop_residual_and_peeled_else_restitute_guard() {
+    use zed_ds::Id;
+    use zed_intern::Interner;
+    use zed_zir::{
+        ConstVal, DomainSummary, EdgeFact, IdSpan, IntInterval, ModuleBuilder, NodeKind, ParamSpec,
+        PrimOp, RcOp, RegionId, RegionKind, ValueId, ZirModule, ZirType,
+    };
+
+    // 1. `proof_fold.rs:341-356`: missing gamma/else slice metadata and OOB region index
+    //    must conservatively report `has_calls == true` (never falsely elide stack checks!).
+    let make_malformed = |make_kind: fn(RegionId) -> NodeKind| -> (ZirModule, RegionId) {
+        let mut intr = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let (fid, root, _) = b.begin_function(intr.intern("f"), &[], true, sp).unwrap();
+        b.set_entry(fid);
+        let (aux_r, _) = b.create_region(RegionKind::ElseBody, &[]).unwrap();
+        let (nid, v) = b
+            .emit_const(root, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)
+            .unwrap();
+        b.set_region_results(root, &[v]).unwrap();
+        let mut m = b.finish();
+        m.nodes.get_mut(nid).unwrap().kind = make_kind(aux_r);
+        (m, root)
+    };
+    for (label, make_kind) in [
+        (
+            "missing gamma_branches slice",
+            (|_| NodeKind::Gamma {
+                branches: IdSpan::new(99, 2),
+            }) as fn(RegionId) -> NodeKind,
+        ),
+        (
+            "missing else_arms slice",
+            (|aux| NodeKind::ElseHandle {
+                body: aux,
+                arms: IdSpan::new(99, 1),
+                default_arm: None,
+            }) as fn(RegionId) -> NodeKind,
+        ),
+        (
+            "OOB child region id",
+            (|_| NodeKind::Theta {
+                body: RegionId(999),
+            }) as fn(RegionId) -> NodeKind,
+        ),
+    ] {
+        let (m, root) = make_malformed(make_kind);
+        let order = crate::proof_fold::region_preorder(&m);
+        let hc = crate::proof_fold::compute_region_has_calls(&m, &order);
+        assert!(
+            hc[root.index()],
+            "{label} must conservatively default to true"
+        );
+    }
+
+    // 2. `tail_lower.rs:321`: `find_drop_pos` matches `RcOp::DropResidual { agg, .. }`.
+    let v0 = ValueId(0);
+    let v1 = ValueId(1);
+    let ops = [
+        RcOp::Dup(v0),
+        RcOp::DropResidual {
+            agg: v1,
+            remaining_mask: 0b10,
+        },
+    ];
+    assert_eq!(crate::tail_lower::find_drop_pos(&ops, v1), Some(1));
+    assert_eq!(crate::tail_lower::find_drop_pos(&ops, v0), None);
+
+    // 3. `match_plan.rs:171-172`: peeled `else`-region `region_has_restitute` guard
+    //    blocks switch collapse when either `brs[0]` or `brs[1]` inside the peeled
+    //    `else` region contains `RcOp::Restitute`, while the identical clean chain collapses.
+    let mut interner = Interner::new();
+    let oob = interner.intern("outOfBounds");
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(zed_num::Int::from(0), zed_num::Int::from(10)),
+    ));
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (fid, root, ps) = b
+        .begin_function(
+            interner.intern("peel_sw"),
+            &[ParamSpec::new(int_f.clone())],
+            true,
+            sp,
+        )
+        .unwrap();
+    b.set_entry(fid);
+    let (_, k0) = b
+        .emit_const(
+            root,
+            ConstVal::Int(zed_num::Int::from(0)),
+            int_f.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, p0) = b
+        .emit_prim(root, PrimOp::Eq, &[ps[0], k0], bool_f.clone(), sp)
+        .unwrap();
+    let (then0, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (_, r0) = b
+        .emit_const(
+            then0,
+            ConstVal::Int(zed_num::Int::from(1)),
+            int_f.clone(),
+            sp,
+        )
+        .unwrap();
+    b.set_region_results(then0, &[r0]).unwrap();
+    let (else0, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (_, k1) = b
+        .emit_const(
+            else0,
+            ConstVal::Int(zed_num::Int::from(1)),
+            int_f.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, p1) = b
+        .emit_prim(else0, PrimOp::Eq, &[ps[0], k1], bool_f, sp)
+        .unwrap();
+    let (br0, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (_, r_def) = b
+        .emit_const(br0, ConstVal::Int(zed_num::Int::from(3)), int_f.clone(), sp)
+        .unwrap();
+    b.set_region_results(br0, &[r_def]).unwrap();
+    let (br1, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (_, r1) = b
+        .emit_const(br1, ConstVal::Int(zed_num::Int::from(2)), int_f.clone(), sp)
+        .unwrap();
+    b.set_region_results(br1, &[r1]).unwrap();
+    let (_, g1) = b
+        .emit_gamma(
+            else0,
+            p1,
+            &[],
+            &[br0, br1],
+            std::slice::from_ref(&int_f),
+            sp,
+        )
+        .unwrap();
+    b.set_region_results(else0, &[g1[0]]).unwrap();
+    let (_, g0) = b
+        .emit_gamma(root, p0, &[], &[else0, then0], &[int_f], sp)
+        .unwrap();
+    b.set_region_results(root, &[g0[0]]).unwrap();
+    let m_clean = b.finish();
+    let rc_clean = zed_zir::plan_module_rc(&m_clean).unwrap();
+    let opt_clean = analyze_module_opts(&m_clean, &rc_clean, true);
+    assert_eq!(
+        analyze_module_switch_plans(&m_clean, &rc_clean, &opt_clean),
+        vec![SwitchPlanSummary {
+            arm_count: 2,
+            key_count: 2
+        }],
+        "clean 2-arm chain must collapse into a 2-arm SwitchPlan"
+    );
+
+    for (branch_idx, rid) in [(0usize, br0), (1usize, br1)] {
+        let mut rc_rest = rc_clean.clone();
+        rc_rest
+            .regions
+            .get_mut(rid)
+            .unwrap()
+            .entry_ops
+            .push(RcOp::Restitute {
+                value: ps[0],
+                source_node: NodeId(0),
+                tag: oob,
+            });
+        assert!(
+            analyze_module_switch_plans(&m_clean, &rc_rest, &opt_clean).is_empty(),
+            "peeled else-region branch {branch_idx} with restitution must block switch collapse"
+        );
+    }
+}
+
+#[test]
+fn s6_20_bad_scalar_prim_arity_returns_backend_error() {
+    use zed_intern::Interner;
+    use zed_zir::{EdgeFact, IdSpan, ModuleBuilder, ParamSpec, PrimOp, plan_module_rc};
+
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let sp = Span::synthetic();
+    let unk = EdgeFact::unknown();
+    let mut b = ModuleBuilder::new();
+    let (fid, root, ps) = b
+        .begin_function(
+            interner.intern("bad_add_arity"),
+            &[
+                ParamSpec::new(unk.clone()),
+                ParamSpec::new(unk.clone()),
+                ParamSpec::new(unk.clone()),
+            ],
+            true,
+            sp,
+        )
+        .unwrap();
+    b.set_entry(fid);
+    let (add_nid, out) = b
+        .emit_prim(root, PrimOp::Add, &[ps[0], ps[1]], unk, sp)
+        .unwrap();
+    b.set_region_results(root, &[out]).unwrap();
+    let mut m = b.finish();
+    let rc = plan_module_rc(&m).unwrap();
+    let opt = analyze_module_opts(&m, &rc, false);
+    // Mutate PrimOp::Add to 3 inputs after RC planning so lowering directly hits
+    // `ssa_prim.rs:301` (`Err(CodegenError::Backend("invalid arity 3 for primitive Add"))`).
+    let start = m.value_pool.len() as u32;
+    m.value_pool.extend_from_slice(&ps);
+    m.nodes.get_mut(add_nid).unwrap().inputs = IdSpan::new(start, 3);
+
+    let isa = host_isa(OptLevel::Fast).unwrap();
+    let obj_builder = ObjectBuilder::new(isa, "bad_arity_test", default_libcall_names()).unwrap();
+    let mut obj = ObjectModule::new(obj_builder);
+    let rt = crate::rt_symbols::declare_rt_symbols(&mut obj).unwrap();
+    let err = crate::ssa_lower::lower_module(&m, &rc, &opt, &mut obj, rt, atoms, 0)
+        .expect_err("3-arg PrimOp::Add must fail lowering with Backend error");
+    assert!(
+        matches!(err, CodegenError::Backend(ref msg) if msg.contains("invalid arity 3") && msg.contains("Add")),
+        "unexpected error: {err:?}"
+    );
 }

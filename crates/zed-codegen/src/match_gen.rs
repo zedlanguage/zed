@@ -16,7 +16,7 @@ use crate::abi_map::{AtomTable, SsaVal, ValRepr};
 use crate::match_plan::{
     ScrutineeSource, SwitchAnalysisCtx, SwitchArm, SwitchKind, collect_switch_chain,
 };
-use crate::proof_opts::analyze_module_opts;
+use crate::proof_opts::{ModuleOptPlan, analyze_module_opts};
 use crate::rt_symbols::declare_rt_symbols;
 use crate::ssa_coll::{emit_record_get, emit_tuple_get};
 use crate::ssa_ctrl::bind_region_params;
@@ -291,6 +291,63 @@ fn extract_switch_key<M: Module>(
         }
         _ => fl.builder.ins().iconst(types::I64, -1),
     }
+}
+
+/// Summary of one recognized RVSDG `Gamma` switch decision chain (`match_plan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchPlanSummary {
+    /// Number of flattened switch arms (`>= 2`).
+    pub arm_count: usize,
+    /// Total distinct literal or tag keys across all recognized arms.
+    pub key_count: usize,
+}
+
+/// Runs `match_plan::collect_switch_chain` directly across every root `Gamma`
+/// node in `zir` without Cranelift lowering.
+#[must_use]
+pub fn analyze_module_switch_plans(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt: &ModuleOptPlan,
+) -> Vec<SwitchPlanSummary> {
+    let val_uses = crate::proof_opts::count_value_uses(zir);
+    let mut val_map = crate::ssa_lower::FuncValMap::with_len(zir.values.len());
+    let dummy = Value::from_u32(0);
+    for (vid, _) in zir.values.iter_enumerated() {
+        val_map.insert(vid, SsaVal::Word(dummy, dummy));
+    }
+    let ctx = SwitchAnalysisCtx {
+        zir,
+        rc,
+        opt,
+        val_uses: &val_uses,
+        val_map: &val_map,
+    };
+    let mut out = Vec::new();
+    for fdef in zir.funcs.values() {
+        let Some(rplan) = rc.region(fdef.body) else {
+            continue;
+        };
+        for &nid in &rplan.node_order {
+            let Some(zed_zir::NodeKind::Gamma { branches }) = zir.nodes.get(nid).map(|n| n.kind)
+            else {
+                continue;
+            };
+            let brs = zir.gamma_branches(branches).unwrap_or(&[]);
+            let ins = zir.node_inputs(nid).unwrap_or(&[]);
+            let outs = zir.node_outputs(nid).unwrap_or(&[]);
+            if brs.len() == 2
+                && ins.len() == 1
+                && let Some(plan) = collect_switch_chain(&ctx, ins[0], brs[0], brs[1], outs.len())
+            {
+                out.push(SwitchPlanSummary {
+                    arm_count: plan.arms.len(),
+                    key_count: plan.arms.iter().map(|a| a.keys.len()).sum(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Lowers `zir` into Cranelift IR and returns the textual CLIF dump of all

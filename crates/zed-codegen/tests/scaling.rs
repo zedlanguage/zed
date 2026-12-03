@@ -1,12 +1,14 @@
 //! 1x-vs-8x scaling verification (`<= 9.0x` work and bytes) for `R1-08a`
 //! Cranelift JIT compilation/execution and `R1-08b` AOT ELF + DWARF5 object
-//! emission.
+//! emission (`S6-21`: raised `128 -> 1024`, zero in-closure drops, explicit
+//! `WorkExpectation::Linear`, and quadratic negative control).
 
 use std::error::Error;
+use std::hint::black_box;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
-    check_scaling_fresh,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling, check_scaling_allocating, check_scaling_fresh,
 };
 use zed_codegen::{AotConfig, AtomTable, JitConfig, JitModule, OptLevel, emit_module_object};
 use zed_intern::Interner;
@@ -148,6 +150,12 @@ fn assert_scaling(rep: &ScalingReport, expected_bytes: BytesExpectation) {
         rep.bytes_large,
     );
     assert!(
+        rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} failed Linear work expectation: {rep:?}",
+        rep.name
+    );
+    assert!(
         rep.assert_bytes(expected_bytes).is_ok(),
         "{} failed bytes expectation {:?}: {rep:?}",
         rep.name,
@@ -177,8 +185,8 @@ fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
     // SAFETY: Test operates on live Words allocated in this test's RtHeap.
     unsafe {
         let compile_report = check_scaling_allocating(
-            "zed_codegen_jit_compile",
-            32,
+            "zed_codegen_jit_compile_128_to_1024",
+            128,
             3,
             |n| try_build_multi_func_module(n).expect("build multi-func module"),
             |(m, rc)| {
@@ -192,7 +200,7 @@ fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
                     },
                 )
                 .expect("JIT compile must succeed");
-                compiled.opt_stats().unboxed_scalars
+                black_box(compiled)
             },
         )?;
         assert_scaling(&compile_report, BytesExpectation::MustAllocate);
@@ -209,8 +217,8 @@ fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
         )?;
         let fid = lm.entry.ok_or("missing loop entry")?;
         let exec_report = check_scaling_fresh(
-            "zed_codegen_jit_exec_theta",
-            20_000,
+            "zed_codegen_jit_exec_theta_40k_to_320k",
+            40_000,
             5,
             |n| (n as i64, RtContext::default()),
             |(n, mut rt)| {
@@ -219,14 +227,14 @@ fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
                     .expect("theta loop call must succeed");
                 let expected = n * (n + 1) / 2;
                 assert_eq!(w, Word::int(expected));
-                w
+                black_box((rt, w))
             },
         )?;
         assert_scaling(&exec_report, BytesExpectation::ExpectZero);
 
         let aot_report = check_scaling_allocating(
-            "zed_codegen_aot_emit_object",
-            32,
+            "zed_codegen_aot_emit_object_128_to_1024",
+            128,
             3,
             |n| try_build_multi_func_aot_input(n).expect("build AOT input"),
             |(m, rc, sm, interner)| {
@@ -244,10 +252,30 @@ fn codegen_jit_compile_and_exec_scale_linearly() -> Result<(), Box<dyn Error>> {
                     },
                 )
                 .expect("AOT object emission must succeed");
-                (emitted.bytes.len(), emitted.debug_summary.line_rows)
+                black_box(emitted)
             },
         )?;
         assert_scaling(&aot_report, BytesExpectation::MustAllocate);
+
+        let quad = check_scaling(
+            "zed_codegen_scaling_quadratic_negative_control",
+            256,
+            3,
+            |n| (0..n as u64).collect::<Vec<u64>>(),
+            |xs| {
+                let mut acc = 0u64;
+                for &x in xs {
+                    for &y in xs {
+                        acc = acc.wrapping_add(black_box(x ^ y));
+                    }
+                }
+                black_box(acc)
+            },
+        );
+        assert!(
+            matches!(quad, Err(BenchError::WorkLimitExceeded { .. })),
+            "quadratic negative control must fail with WorkLimitExceeded, got {quad:?}"
+        );
         Ok(())
     }
 }

@@ -90,6 +90,16 @@ pub fn ensure_runtime_archive(
     RuntimeArchiveCache::default().ensure(config)
 }
 
+/// Computes the deterministic BLAKE3 cache key for `config` over the current
+/// runtime sources and active `rustc --version`.
+pub fn archive_cache_key(config: &RuntimeArchiveConfig) -> Result<String, CodegenError> {
+    let (ws_root, _) = resolve_archive_dirs(config);
+    let rustc_ver = query_rustc_version()?;
+    let cargo_toml = render_archive_cargo_toml(&ws_root);
+    let lib_rs = render_archive_lib_rs(&ws_root);
+    compute_archive_key(&ws_root, &rustc_ver, &cargo_toml, &lib_rs)
+}
+
 fn resolve_archive_dirs(config: &RuntimeArchiveConfig) -> (PathBuf, PathBuf) {
     let ws_root = match &config.workspace_root {
         Some(p) => p.clone(),

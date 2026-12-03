@@ -1,13 +1,18 @@
-//! `1x -> 8x` scaling benchmarks for `R2-04` Part 2 (`tail-codegen`):
-//! 1. `zed_codegen_tail_rec_exec`: `O(N)` work and `O(1)` (`1.00x`) heap bytes on
-//!    self-tail-recursive record update under tight `stack_limit = 32`.
-//! 2. `zed_codegen_contify_and_lower`: `O(N log N)` (`<= 9.0x`) work and bytes
-//!    compiling `N` contified local tail-lambdas + self-tail-recursive functions.
+//! `1x -> 8x` scaling benchmarks for `R2-04` Part 2 (`tail-codegen`, hardened for `S6-21`):
+//! 1. `zed_codegen_tail_rec_exec`: `O(N)` work and `O(1)` (`<= 1.5x`) heap bytes on
+//!    self-tail-recursive record update under tight `stack_limit = 32` (zero setup/teardown in closure).
+//! 2. `zed_codegen_contify_and_lower_64_to_512`: `O(N log N)` (`<= 9.0x`) work and bytes
+//!    compiling `64 -> 512` contified local tail-lambdas + self-tail-recursive functions.
+//!
+//! Also includes a quadratic negative control proving `zed-benchkit` rejects `O(n^2)` regressions.
 
 use std::error::Error;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling, check_scaling_allocating, check_scaling_fresh,
+};
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
@@ -23,6 +28,27 @@ static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
+struct TailExecGuard {
+    rt: RtContext,
+    init: Word,
+    out: Word,
+}
+
+impl Drop for TailExecGuard {
+    #[expect(
+        unsafe_code,
+        reason = "releasing owned RtHeap words outside PMU window"
+    )]
+    fn drop(&mut self) {
+        // SAFETY: `self.init` and `self.out` are owned live Words in `self.rt.heap`.
+        unsafe {
+            let _ = self.rt.heap.dec_rc(self.init);
+            let _ = self.rt.heap.dec_rc(self.out);
+            assert_eq!(self.rt.heap.live_objects(), 0);
+        }
+    }
+}
+
 fn bounded(lo: i64, hi: i64) -> EdgeFact {
     EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
         Int::from(lo),
@@ -30,7 +56,7 @@ fn bounded(lo: i64, hi: i64) -> EdgeFact {
     )))
 }
 
-fn assert_scaling(rep: &ScalingReport, max_bytes_ratio: f64) {
+fn assert_scaling(rep: &ScalingReport, bytes_exp: BytesExpectation, max_bytes_ratio: f64) {
     eprintln!(
         "[scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({}->{})",
         rep.name,
@@ -41,6 +67,17 @@ fn assert_scaling(rep: &ScalingReport, max_bytes_ratio: f64) {
         rep.bytes_ratio,
         rep.bytes_small,
         rep.bytes_large
+    );
+    assert!(
+        rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} failed Linear work expectation: {rep:?}",
+        rep.name
+    );
+    assert!(
+        rep.assert_bytes(bytes_exp).is_ok(),
+        "{} failed bytes expectation {bytes_exp:?}: {rep:?}",
+        rep.name
     );
     assert!(
         rep.work_ratio <= PREFERRED_RATIO,
@@ -199,7 +236,7 @@ fn build_contify_and_tail_batch(
 fn r2_tail_exec_and_contify_compile_scale_cleanly() -> TestRes {
     // SAFETY: Test operates on live Words allocated in this test's RtHeap.
     unsafe {
-        // 1. Tail-recursive record update execution: O(N) work and O(1) (1.00x) heap bytes!
+        // 1. Tail-recursive record update execution: O(N) work and O(1) (<= 1.5x) heap bytes!
         let (m_exec, rc_exec, atoms_exec, f_val) = build_tail_record_loop()?;
         let jit = JitModule::compile(
             &m_exec,
@@ -213,58 +250,78 @@ fn r2_tail_exec_and_contify_compile_scale_cleanly() -> TestRes {
         assert_eq!(jit.opt_stats().tail_calls_lowered, 1);
         let fid = FuncId(0);
 
-        let rep_exec = check_scaling(
+        let rep_exec = check_scaling_fresh(
             "zed_codegen_tail_rec_exec",
             20_000,
             5,
-            |n| n as i64,
-            |&steps| {
+            |n| {
                 let mut rt = RtContext::new(32);
                 let init = rt
                     .heap
                     .alloc_record(&[(f_val.0, Word::int(0))])
-                    .unwrap_or(Word::unit());
+                    .expect("alloc init record");
+                (n as i64, rt, init)
+            },
+            |(steps, mut rt, init)| {
                 let out = jit
                     .call_func(fid, &mut rt, &[Word::int(steps), init])
-                    .unwrap_or(Word::unit());
-                let got_v = rt.heap.record_get(out, f_val.0).unwrap_or(Word::unit());
+                    .expect("tail rec call");
+                let got_v = rt.heap.record_get(out, f_val.0).expect("record_get");
                 assert_eq!(got_v, Word::int(steps));
-                let _ = rt.heap.dec_rc(init);
-                let _ = rt.heap.dec_rc(out);
-                assert_eq!(rt.heap.live_objects(), 0);
-                black_box(got_v);
+                black_box((TailExecGuard { rt, init, out }, got_v))
             },
         )?;
-        assert_scaling(&rep_exec, 1.5);
+        assert_scaling(&rep_exec, BytesExpectation::MustAllocate, 1.5);
 
-        // 2. Contification + RC re-plan + tail analysis + Cranelift JIT compilation scaling: <= 9.0x!
-        let rep_comp = check_scaling(
-            "zed_codegen_contify_and_lower",
-            20,
+        // 2. Contification + RC re-plan + tail analysis + Cranelift JIT compilation (64 -> 512).
+        let rep_comp = check_scaling_allocating(
+            "zed_codegen_contify_and_lower_64_to_512",
+            64,
             3,
-            |n| build_contify_and_tail_batch(n).ok().map(|t| (n, t)),
-            |entry| {
-                assert!(entry.is_some());
-                if let Some((n, (m, rc, atoms))) = entry {
-                    let compiled = JitModule::compile(
-                        m,
-                        rc,
-                        JitConfig {
-                            opt_level: OptLevel::Fast,
-                            enable_proof_opts: true,
-                            atoms: *atoms,
-                        },
-                    );
-                    assert!(compiled.is_ok());
-                    if let Ok(j) = compiled {
-                        assert_eq!(j.opt_stats().contified_lambdas, *n);
-                        assert_eq!(j.opt_stats().tail_calls_lowered, *n);
-                        black_box(j.opt_stats().tail_calls_lowered);
+            |n| {
+                (
+                    n,
+                    build_contify_and_tail_batch(n).expect("build contify batch"),
+                )
+            },
+            |(n, (m, rc, atoms))| {
+                let compiled = JitModule::compile(
+                    m,
+                    rc,
+                    JitConfig {
+                        opt_level: OptLevel::Fast,
+                        enable_proof_opts: true,
+                        atoms: *atoms,
+                    },
+                )
+                .expect("contify compile");
+                assert_eq!(compiled.opt_stats().contified_lambdas, *n);
+                assert_eq!(compiled.opt_stats().tail_calls_lowered, *n);
+                black_box(compiled)
+            },
+        )?;
+        assert_scaling(&rep_comp, BytesExpectation::MustAllocate, PREFERRED_RATIO);
+
+        // 3. Quadratic negative control proving PMU check rejects `O(n^2)` regressions.
+        let quad = check_scaling(
+            "zed_codegen_tail_quadratic_negative_control",
+            256,
+            3,
+            |n| (0..n as u64).collect::<Vec<u64>>(),
+            |xs| {
+                let mut acc = 0u64;
+                for &x in xs {
+                    for &y in xs {
+                        acc = acc.wrapping_add(black_box(x ^ y));
                     }
                 }
+                black_box(acc)
             },
-        )?;
-        assert_scaling(&rep_comp, PREFERRED_RATIO);
+        );
+        assert!(
+            matches!(quad, Err(BenchError::WorkLimitExceeded { .. })),
+            "quadratic negative control must fail with WorkLimitExceeded, got {quad:?}"
+        );
         Ok(())
     }
 }

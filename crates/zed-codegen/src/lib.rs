@@ -49,6 +49,9 @@ pub mod rt_join_ops;
 pub mod rt_join_scan;
 pub mod rt_join_scan_par;
 #[cfg(test)]
+mod rt_join_scan_par_tests;
+pub mod rt_join_scan_par_tuple;
+#[cfg(test)]
 mod rt_join_scan_tests;
 pub mod rt_join_seq;
 pub mod rt_join_seq_ops;
@@ -113,7 +116,10 @@ pub use loop_gen::{
     exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_1d_jit,
     exec_stencil_1d_step_in_ring, exec_stencil_2d_jit,
 };
-pub use match_gen::{dump_module_clif, dump_module_clif_with_share_roots};
+pub use match_gen::{
+    SwitchPlanSummary, analyze_module_switch_plans, dump_module_clif,
+    dump_module_clif_with_share_roots,
+};
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
     check_standalone_elf, decode_port_caps, emit_module_object,
@@ -123,7 +129,8 @@ pub use obj_emit::{
 pub use opt_summary::{FuncOptSummary, summarize_func_opt_stats};
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
 pub use rt_archive::{
-    RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, ensure_runtime_archive,
+    RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, archive_cache_key,
+    ensure_runtime_archive,
 };
 pub use rt_archive_src::ARCHIVE_RT_MODULES;
 pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};

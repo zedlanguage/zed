@@ -2,12 +2,17 @@
 //! across all `--json` / `--format json` subcommands (zero `Error: ` prefix),
 //! multi-unit `test`/`replay`/`query`/`dev`/`mem`/`size`/`edit`, and atomic `fmt`.
 
+#![forbid(unsafe_code)]
+
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::{JsonVal, parse_json};
 use zed_driver::hash_source_hex;
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -52,11 +57,18 @@ fn assert_clean_json_failure(out: &std::process::Output, label: &str) {
         !trimmed.starts_with("Error:"),
         "{label}: JSON stderr must not have `Error:` prefix, got:\n{trimmed}"
     );
+    let parsed = parse_json(trimmed);
     assert!(
-        (trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']')),
-        "{label}: expected valid JSON object/array on stderr, got:\n{trimmed}"
+        parsed.is_ok(),
+        "{label}: invalid RFC 8259 JSON on stderr ({:?}):\n{trimmed}",
+        parsed.err()
     );
+    if let Ok(val) = parsed {
+        assert!(
+            matches!(val, JsonVal::Object(_) | JsonVal::Array(_)),
+            "{label}: expected JSON object/array on stderr, got: {val:?}"
+        );
+    }
 }
 
 #[test]
@@ -234,7 +246,11 @@ main() -> int = Box(v: 41).bump();
         .arg(&main_p)
         .output()?;
     assert!(dev_out.status.success());
-    assert!(String::from_utf8_lossy(&dev_out.stdout).contains("\"error_count\":0"));
+    let dev_json = parse_json(&String::from_utf8_lossy(&dev_out.stdout))?;
+    assert_eq!(
+        dev_json.field("error_count"),
+        Some(&JsonVal::Num("0".to_owned()))
+    );
 
     let q_out = Command::new(bin)
         .args(["query"])
@@ -242,19 +258,34 @@ main() -> int = Box(v: 41).bump();
         .args(["--calls", "inc", "--json"])
         .output()?;
     assert!(q_out.status.success());
-    assert!(String::from_utf8_lossy(&q_out.stdout).contains("incoming_call"));
+    let q_json = parse_json(&String::from_utf8_lossy(&q_out.stdout))?;
+    assert_eq!(
+        q_json.field("mode").and_then(JsonVal::as_str),
+        Some("calls")
+    );
+    assert!(
+        q_json
+            .field("hits")
+            .and_then(JsonVal::as_array)
+            .is_some_and(|hits| !hits.is_empty()),
+        "expected non-empty query hits in parsed JSON: {q_json:?}"
+    );
 
     let mem_out = Command::new(bin)
         .args(["mem", "--json"])
         .arg(&main_p)
         .output()?;
     assert!(mem_out.status.success());
+    let mem_json = parse_json(&String::from_utf8_lossy(&mem_out.stdout))?;
+    assert!(mem_json.as_obj().is_some());
 
     let size_out = Command::new(bin)
         .args(["size", "--json"])
         .arg(&main_p)
         .output()?;
     assert!(size_out.status.success());
+    let size_json = parse_json(&String::from_utf8_lossy(&size_out.stdout))?;
+    assert!(size_json.as_obj().is_some());
 
     let lib_hash = hash_source_hex(&fs::read_to_string(&lib_p)?);
     let edit_out = Command::new(bin)

@@ -22,6 +22,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_join_summary",
     "rt_join_scan",
     "rt_join_scan_par",
+    "rt_join_scan_par_tuple",
     "rt_join_ops",
     "rt_join_nway",
     "rt_remap",

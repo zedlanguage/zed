@@ -4,6 +4,7 @@
 //! `libzed_aot_rt.a` static archive with `--gc-sections` and optional `--strip-all`,
 //! producing `< 1 MB` standalone native binaries containing zero compiler crates.
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -58,7 +59,7 @@ pub struct LinkedBinary {
     pub archive_cache_hit: bool,
 }
 
-pub(crate) struct TempObjGuard(PathBuf);
+pub(crate) struct TempObjGuard(pub(crate) PathBuf);
 
 impl Drop for TempObjGuard {
     fn drop(&mut self) {
@@ -91,6 +92,30 @@ pub fn link_executable_with_cache(
     link_with_archive(obj, config, &archive)
 }
 
+pub(crate) fn build_link_args(
+    config: &LinkConfig,
+    tmp_obj: &Path,
+    archive_path: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::with_capacity(12);
+    if config.linker == LinkerKind::Lld {
+        args.push(OsString::from("-fuse-ld=lld"));
+        args.push(OsString::from("-Wl,--icf=safe"));
+    }
+    args.push(OsString::from("-Wl,--gc-sections"));
+    args.push(OsString::from("-Wl,--as-needed"));
+    if config.strip {
+        args.push(OsString::from("-Wl,--strip-all"));
+    }
+    args.push(safe_cc_path(tmp_obj).into_os_string());
+    args.push(safe_cc_path(archive_path).into_os_string());
+    for flag in ["-lpthread", "-ldl", "-lm", "-o"] {
+        args.push(OsString::from(flag));
+    }
+    args.push(safe_cc_path(&config.output_path).into_os_string());
+    args
+}
+
 fn link_with_archive(
     obj: &AotObject,
     config: &LinkConfig,
@@ -100,17 +125,7 @@ fn link_with_archive(
     let tmp_obj = create_temp_object(&config.output_path, &obj.bytes)?;
 
     let mut cmd = Command::new("cc");
-    if config.linker == LinkerKind::Lld {
-        cmd.arg("-fuse-ld=lld").arg("-Wl,--icf=safe");
-    }
-    cmd.args(["-Wl,--gc-sections", "-Wl,--as-needed"]);
-    if config.strip {
-        cmd.arg("-Wl,--strip-all");
-    }
-    cmd.arg(safe_cc_path(&tmp_obj.0))
-        .arg(safe_cc_path(&archive.archive_path))
-        .args(["-lpthread", "-ldl", "-lm", "-o"])
-        .arg(safe_cc_path(&config.output_path));
+    cmd.args(build_link_args(config, &tmp_obj.0, &archive.archive_path));
 
     let out = cmd.output().map_err(link_err)?;
     if !out.status.success() {
