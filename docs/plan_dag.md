@@ -305,7 +305,7 @@ Current wave: Wave 9c (Ring R4 active: R4-01a/gen-check, R4-02a/fold-map-rec & R
 | R4-01a | gen-zir | Active [w-kernel]: RVSDG theta-loop region lowering with checkpoint slots | gen-check | `crates/zed-zir/src/theta.rs` |
 | R4-02a | mu-types | Done: Contractive regular recursive mu-types, unfolding, and coinductive semantic subtyping | none | `crates/zed-types/src/mu.rs`, `crates/zed-types/src/empty_mu.rs` |
 | R4-02a | rec-scc | Done: Mutual-recursion SCC typing, field-wise SCC splitting, and WTO widening fixpoints | mu-types | `crates/zed-check/src/rec.rs`, `crates/zed-check/src/fix_check.rs` |
-| R4-02a | fold-map-rec | Active [audit-solvers]: Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
+| R4-02a | fold-map-rec | Done: Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
 | R4-02a | descent-table | Active [rust-standards]: Closed-catalog structural and ranking-measure table inference with closed-form call bounds | rec-scc | `crates/zed-check/src/descent.rs`, `crates/zed-check/src/call_bound.rs` |
 | R4-02a | term-verify | Independent termination obligation checking in zed-verify and CompileDag Effects publication | fold-map-rec, descent-table | `crates/zed-verify/src/termination.rs`, `crates/zed-stage/src/rec_effects.rs` |
 | R4-01b | frame-ring | Guarded k-frame ring buffers and uniform frames[-k] outOfBounds window indexing | none | `crates/zed-rt/src/frame_ring.rs`, `crates/zed-zir/src/frames.rs` |

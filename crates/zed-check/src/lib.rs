@@ -53,6 +53,7 @@ pub mod ops;
 mod ops_num;
 pub mod order;
 pub mod rec;
+pub mod rec_fold;
 pub mod record;
 mod record_ctor;
 mod record_expr;
@@ -143,6 +144,11 @@ pub use rec::{
     E_REC_BUDGET_EXCEEDED, E_REC_NON_CONTRACTIVE, E_REC_NON_MONOTONE, E_REC_NON_REGULAR, FnSccInfo,
     NonTotalCallSite, NonTotalReason, RecTypeSccInfo, RecUnitSummary, StructFieldSplitInfo,
     lower_all_type_sccs,
+};
+pub use rec_fold::{
+    E_REC_FOLD_ALG_MISMATCH, E_REC_FOLD_INELIGIBLE, E_REC_FOLD_MISSING_MEMBER,
+    E_REC_MAP_INELIGIBLE, FunctorLawFlags, RecFoldMemberAlg, RecFoldPlan, RecMapParamTransform,
+    RecMapPlan,
 };
 pub use record::{
     StructFieldInfo, StructInfo, check_struct_defaults, lower_all_structs, register_struct_decl,

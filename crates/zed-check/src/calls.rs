@@ -96,6 +96,12 @@ pub(crate) fn resolve_call_with_source(
     }
 
     if site.callee_expr.is_none()
+        && let Some(ty) = crate::rec_fold::try_check_rec_fold_or_map(env, inputs, site, args)
+    {
+        return ty;
+    }
+
+    if site.callee_expr.is_none()
         && let Some(ty) = try_check_builtin_method(env, inputs, site, args)
     {
         return ty;

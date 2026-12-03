@@ -1,5 +1,4 @@
-//! Flat `DenseMap`-backed typing environment ([`TypeEnv`]), callable signature
-//! metadata, failure-atom provenance, and immutable [`TypedUnit`] output.
+//! Flat `DenseMap`-backed typing environment ([`TypeEnv`]) and immutable [`TypedUnit`].
 
 use zed_diag::{DiagBag, DiagDoc};
 use zed_domains::ScalarDomain;
@@ -12,16 +11,14 @@ use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
 pub use crate::atom_bubble::AtomBubblePolicy;
-use crate::coll_ops::CollectionOp;
-use crate::match_sound::PatGuardPlan;
 pub use crate::ops_num::type_to_scalar_domain;
 use crate::remap::{RemapPlan, RemapTable};
-use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 use crate::{
-    gen_check::GenTable, join::JoinTable, order::OrderTable, rec::RecUnitSummary,
-    record::StructInfo, scan::ScanTable,
+    coll_ops::CollectionOp, gen_check::GenTable, join::JoinTable, match_sound::PatGuardPlan,
+    order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable, record::StructInfo,
+    repairs::DivZeroOrigin, scan::ScanTable,
 };
 
 /// Single parameter signature metadata stored on a callable definition.
@@ -60,8 +57,7 @@ pub struct FnSig {
     pub ret_span: Option<Span>,
 }
 
-/// Immutable checking result produced by [`crate::check_unit`] and consumed
-/// directly by downstream elaboration and diagnostics.
+/// Immutable checking result produced by [`crate::check_unit`] for elaboration and diagnostics.
 #[derive(Clone, Debug)]
 pub struct TypedUnit {
     /// Interned semantic type arena.
@@ -85,6 +81,7 @@ pub struct TypedUnit {
     pub(crate) joins: JoinTable,
     pub(crate) gen_plans: GenTable,
     pub(crate) rec_summary: RecUnitSummary,
+    pub(crate) rec_fold: RecFoldTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
@@ -114,8 +111,7 @@ impl TypedUnit {
     pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
         self.ctor_arg_bubbles
             .get(&(call_id, field))
-            .cloned()
-            .unwrap_or(AtomBubblePolicy::None)
+            .map_or(AtomBubblePolicy::None, Clone::clone)
     }
 
     /// Returns per-parameter-slot runtime atom-bubbling policies for call `call_id`, if any.
@@ -149,8 +145,7 @@ impl TypedUnit {
     }
 }
 
-/// Explicit mutable checking environment backed by flat `DenseMap` tables and an
-/// undo-log [`TrialTx`] (zero cloning, zero global caches).
+/// Explicit mutable checking environment backed by flat `DenseMap` tables and [`TrialTx`].
 pub struct TypeEnv {
     /// Hash-consed semantic type arena.
     pub arena: TypeArena,
@@ -187,6 +182,7 @@ pub struct TypeEnv {
     pub(crate) joins: JoinTable,
     pub(crate) gen_plans: GenTable,
     pub(crate) rec: RecUnitSummary,
+    pub(crate) rec_fold: RecFoldTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
@@ -270,6 +266,7 @@ impl TypeEnv {
             joins: JoinTable::new(interner),
             gen_plans,
             rec: RecUnitSummary::default(),
+            rec_fold: RecFoldTable::default(),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
@@ -463,7 +460,7 @@ impl TypeEnv {
     pub(crate) fn set_call_arg_bubbles(&mut self, call_id: ExprId, bubbles: Vec<AtomBubblePolicy>) {
         if bubbles.iter().any(|b| !b.is_none()) {
             self.call_arg_bubbles.insert(call_id, bubbles);
-        } else if !self.call_arg_bubbles.is_empty() {
+        } else {
             self.call_arg_bubbles.remove(&call_id);
         }
     }
@@ -490,6 +487,7 @@ impl TypeEnv {
             joins: self.joins,
             gen_plans: self.gen_plans,
             rec_summary: self.rec,
+            rec_fold: self.rec_fold,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags,
         }

@@ -145,7 +145,7 @@ pub(crate) fn resolve_indirect_call(
     )
 }
 
-fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId)> {
+pub(crate) fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId)> {
     match arena.get(crate::rec::peel_mu_head(arena, ty)) {
         Some(TypeNode::Fn { params, ret }) => vec![(params.to_vec(), *ret)],
         Some(TypeNode::Inter(items)) => items
@@ -383,7 +383,7 @@ fn split_indirect_arg_atoms(
     ))
 }
 
-fn union_with_atoms(arena: &mut TypeArena, ret: TypeId, atoms: TypeId) -> TypeId {
+pub(crate) fn union_with_atoms(arena: &mut TypeArena, ret: TypeId, atoms: TypeId) -> TypeId {
     if atoms == arena.never {
         ret
     } else {

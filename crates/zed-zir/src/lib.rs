@@ -82,6 +82,8 @@ mod rc_verify_ext;
 mod rc_verify_modes;
 mod rc_verify_ops;
 mod rc_verify_restitute;
+/// Constant-stack Euler-tour RVSDG lowering and evaluator for recursive `.fold`/`.map` (`R4-02a`).
+pub mod rec;
 /// Canonical RVSDG remap metadata, injectivity certificates, and builder emitters (`R3-02a`).
 pub mod remap;
 mod remap_codec;
@@ -156,6 +158,14 @@ pub use rc_outcomes::{
 pub use rc_plan::{MemoryPlan, OwnershipMode, ZirGraph, ZirNode, ZirOp, ZirRegion};
 pub use rc_reuse::{RcOp, ReuseLayout, ReuseSizeClass, alloc_layout, infer_value_layouts};
 pub use rc_verify::verify_rc_balance;
+pub use rec::{
+    EulerEvalStats, EulerFieldVal, EulerLoweredIr, EulerMemberSpec, EulerNodeId, EulerOpKind,
+    EulerScalar, EulerSlotKind, EulerTourPlan, EulerTreeArena, EulerTreeNode, EulerVariantSpec,
+    REC_LOWER_HASH_TAG, REC_PLAN_HASH_TAG, RecZirError, StackDepthBound, ZirRecFoldOp, ZirRecMapOp,
+    compute_euler_lowered_digest, compute_euler_plan_digest, eval_euler_fold,
+    eval_euler_fold_with_stats, eval_euler_map, eval_fused_map_fold, lower_euler_plan_to_zir,
+    lower_rec_fold_to_zir, lower_rec_map_to_zir, validate_euler_plan,
+};
 pub use remap::{
     EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, RemapMoveKind,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZIR_INJECTIVITY_CATALOG_VERSION_V1, ZirCatalogEntry,
