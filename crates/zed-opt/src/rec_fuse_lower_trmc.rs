@@ -1,0 +1,367 @@
+//! Two-phase Value-Hole TRMC stage-fusion emitter for
+//! [`super::RecFuseKind::TrmcStageFuse`] in `zed-opt::rec_fuse`.
+
+use zed_num::Int;
+use zed_span::Span;
+use zed_zir::rc_liveness::ModuleLiveness;
+use zed_zir::{
+    ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
+    ZirType,
+};
+
+use super::analyze::{TrmcStageCand, topo_nodes};
+use super::lower::{OptCloneScratch, OptEmitter, clone_node_opt};
+
+/// Emits the fused two-phase Value-Hole TRMC `Theta` replacing `(stage1_call, stage2_call)`.
+pub(crate) fn emit_opt_trmc_stage(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+    e: &mut OptEmitter,
+    dst_r: RegionId,
+    c: &TrmcStageCand,
+    scratch: &mut OptCloneScratch,
+) -> NodeId {
+    let sp = Span::synthetic();
+    let frames_fact = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Unknown)));
+    let (k, m, inits, theta_facts, s1_params) =
+        build_opt_trmc_header(module, e, dst_r, c, &frames_fact, scratch);
+    let theta_specs: Vec<ParamSpec> = theta_facts.iter().cloned().map(ParamSpec::new).collect();
+    let (tb1, tp1) = e.create_region(RegionKind::ThetaBody, &theta_specs);
+    for (&op, &np) in s1_params.iter().zip(tp1[..k].iter()) {
+        scratch.vmap.insert(op, np);
+    }
+    for &nid in topo_nodes(liveness, c.stage1.body) {
+        if nid == c.stage1.gamma_node {
+            break;
+        }
+        clone_node_opt(module, liveness, e, tb1, nid, scratch);
+    }
+    let g_outs = emit_opt_trmc_gamma(
+        module,
+        liveness,
+        e,
+        tb1,
+        &tp1,
+        &theta_facts,
+        &frames_fact,
+        k,
+        m,
+        c,
+        scratch,
+    );
+    e.set_region_results(tb1, &g_outs);
+    let (theta1_nid, theta1_outs) = e.emit_theta(dst_r, tb1, &inits, &theta_facts, sp);
+    let ret_fact = module
+        .node_outputs(c.stage2_call)
+        .and_then(|o| o.first())
+        .and_then(|&v| module.edge_fact(v))
+        .cloned()
+        .unwrap_or_default();
+    let final_out = emit_opt_trmc_phase2(
+        e,
+        dst_r,
+        theta1_outs[k + m],
+        theta1_outs[k + m + 1],
+        &ret_fact,
+    );
+    if let Some(&orig_out) = module.node_outputs(c.stage2_call).and_then(|o| o.first()) {
+        scratch.vmap.insert(orig_out, final_out);
+    }
+    scratch.nmap.insert(c.stage2_call, theta1_nid);
+    theta1_nid
+}
+
+fn build_opt_trmc_header<'a>(
+    module: &'a ZirModule,
+    e: &mut OptEmitter,
+    dst_r: RegionId,
+    c: &TrmcStageCand,
+    frames_fact: &EdgeFact,
+    scratch: &OptCloneScratch,
+) -> (usize, usize, Vec<ValueId>, Vec<EdgeFact>, &'a [ValueId]) {
+    let sp = Span::synthetic();
+    let s1_ins = module.node_inputs(c.stage1_call).unwrap_or(&[]);
+    let s2_ins = module.node_inputs(c.stage2_call).unwrap_or(&[]);
+    let (k, m) = (s1_ins.len(), s2_ins.len().saturating_sub(1));
+    let base_fact = EdgeFact::typed(ZirType::Unknown);
+    let (_, init_frames) = e.emit_prim(dst_r, PrimOp::ArrayMake, &[], frames_fact.clone(), sp);
+    let (_, init_base) = e.emit_const(dst_r, ConstVal::Unit, base_fact.clone(), sp);
+    let mut inits: Vec<ValueId> = s1_ins
+        .iter()
+        .chain(s2_ins[1..].iter())
+        .map(|&v| e.map_val(&scratch.vmap, v))
+        .collect();
+    inits.push(init_frames);
+    inits.push(init_base);
+    let s1_params = module
+        .regions
+        .get(c.stage1.body)
+        .map_or(&[][..], |r| r.params.as_slice());
+    let s2_params = module
+        .regions
+        .get(c.stage2.trmc.body)
+        .map_or(&[][..], |r| r.params.as_slice());
+    let mut theta_facts: Vec<EdgeFact> = s1_params
+        .iter()
+        .chain(s2_params[1..].iter())
+        .map(|&pv| module.edge_fact(pv).cloned().unwrap_or_default())
+        .collect();
+    theta_facts.push(frames_fact.clone());
+    theta_facts.push(base_fact);
+    (k, m, inits, theta_facts, s1_params)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits composed stage1->stage2 Value-Hole Gamma inside Phase-1 ThetaBody"
+)]
+fn emit_opt_trmc_gamma(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+    e: &mut OptEmitter,
+    tb1: RegionId,
+    tp1: &[ValueId],
+    theta_facts: &[EdgeFact],
+    frames_fact: &EdgeFact,
+    k: usize,
+    m: usize,
+    c: &TrmcStageCand,
+    scratch: &mut OptCloneScratch,
+) -> Vec<ValueId> {
+    let g1_ins = module.node_inputs(c.stage1.gamma_node).unwrap_or(&[]);
+    let mapped_pred = e.map_val(&scratch.vmap, g1_ins[0]);
+    let mapped_fwds: Vec<ValueId> = g1_ins[1..]
+        .iter()
+        .map(|&v| e.map_val(&scratch.vmap, v))
+        .collect();
+    let fwd_len = mapped_fwds.len();
+    let mut g_fwds = mapped_fwds;
+    g_fwds.extend_from_slice(tp1);
+    let mut g_specs: Vec<ParamSpec> = g1_ins[1..]
+        .iter()
+        .map(|&v| ParamSpec::new(module.edge_fact(v).cloned().unwrap_or_default()))
+        .collect();
+    g_specs.extend(theta_facts.iter().cloned().map(ParamSpec::new));
+    let mut g_facts = vec![EdgeFact::typed(ZirType::Bool)];
+    g_facts.extend(theta_facts.iter().cloned());
+
+    let mut built_brs = [RegionId(0); 2];
+    built_brs[c.stage1.base_bi] =
+        emit_opt_trmc_base(module, liveness, e, &g_specs, fwd_len, k, m, c, scratch);
+    built_brs[c.stage1.rec_bi] = emit_opt_trmc_rec(
+        module,
+        liveness,
+        e,
+        &g_specs,
+        frames_fact,
+        fwd_len,
+        k,
+        m,
+        c,
+        scratch,
+    );
+    e.emit_gamma(
+        tb1,
+        mapped_pred,
+        &g_fwds,
+        &built_brs,
+        &g_facts,
+        Span::synthetic(),
+    )
+    .1
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits TRMC fused stage base branch"
+)]
+fn emit_opt_trmc_base(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+    e: &mut OptEmitter,
+    g_specs: &[ParamSpec],
+    fwd_len: usize,
+    k: usize,
+    m: usize,
+    c: &TrmcStageCand,
+    scratch: &mut OptCloneScratch,
+) -> RegionId {
+    let sp = Span::synthetic();
+    let (nb, bp) = e.create_region(RegionKind::GammaBranch, g_specs);
+    for (&op, &np) in c
+        .stage2
+        .base_extra_params
+        .iter()
+        .zip(bp[fwd_len + k..fwd_len + k + m].iter())
+    {
+        scratch.vmap.insert(op, np);
+    }
+    for &nid in topo_nodes(liveness, c.stage2.trmc.base_br) {
+        clone_node_opt(module, liveness, e, nb, nid, scratch);
+    }
+    let s2_base_old = module
+        .regions
+        .get(c.stage2.trmc.base_br)
+        .and_then(|r| r.results.first())
+        .copied()
+        .unwrap_or(ValueId(0));
+    let base_res = e.map_val(&scratch.vmap, s2_base_old);
+    let (_, cont_f) = e.emit_const(
+        nb,
+        ConstVal::Bool(false),
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    );
+    let mut b_res = Vec::with_capacity(k + m + 3);
+    b_res.push(cont_f);
+    b_res.extend_from_slice(&bp[fwd_len..fwd_len + k + m]);
+    b_res.push(bp[fwd_len + k + m]);
+    b_res.push(base_res);
+    e.set_region_results(nb, &b_res);
+    nb
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits TRMC fused stage1->stage2 recursive branch"
+)]
+fn emit_opt_trmc_rec(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+    e: &mut OptEmitter,
+    g_specs: &[ParamSpec],
+    frames_fact: &EdgeFact,
+    fwd_len: usize,
+    k: usize,
+    m: usize,
+    c: &TrmcStageCand,
+    scratch: &mut OptCloneScratch,
+) -> RegionId {
+    let sp = Span::synthetic();
+    let (nr, rp) = e.create_region(RegionKind::GammaBranch, g_specs);
+    if let Some(orig_r1) = module.regions.get(c.stage1.rec_br) {
+        for (&op, &np) in orig_r1.params.iter().zip(rp[..fwd_len].iter()) {
+            scratch.vmap.insert(op, np);
+        }
+    }
+    for &nid in topo_nodes(liveness, c.stage1.rec_br) {
+        if nid != c.stage1.call_node && nid != c.stage1.ctor_node {
+            clone_node_opt(module, liveness, e, nr, nid, scratch);
+        }
+    }
+    let elem1 = e.map_val(
+        &scratch.vmap,
+        module.node_inputs(c.stage1.ctor_node).unwrap_or(&[])[0],
+    );
+    let next_s1: Vec<ValueId> = module
+        .node_inputs(c.stage1.call_node)
+        .unwrap_or(&[])
+        .iter()
+        .map(|&v| e.map_val(&scratch.vmap, v))
+        .collect();
+    scratch.vmap.insert(c.stage2.hd_val, elem1);
+    for (&op, &np) in c
+        .stage2
+        .rec_extra_params
+        .iter()
+        .zip(rp[fwd_len + k..fwd_len + k + m].iter())
+    {
+        scratch.vmap.insert(op, np);
+    }
+    for &nid in topo_nodes(liveness, c.stage2.trmc.rec_br) {
+        if nid != c.stage2.hd_node
+            && nid != c.stage2.tl_node
+            && nid != c.stage2.trmc.call_node
+            && nid != c.stage2.trmc.ctor_node
+        {
+            clone_node_opt(module, liveness, e, nr, nid, scratch);
+        }
+    }
+    let elem2 = e.map_val(
+        &scratch.vmap,
+        module.node_inputs(c.stage2.trmc.ctor_node).unwrap_or(&[])[0],
+    );
+    let (_, next_frames) = e.emit_prim(
+        nr,
+        PrimOp::ArrayPush,
+        &[rp[fwd_len + k + m], elem2],
+        frames_fact.clone(),
+        sp,
+    );
+    let (_, cont_t) = e.emit_const(nr, ConstVal::Bool(true), EdgeFact::typed(ZirType::Bool), sp);
+    let mut r_res = Vec::with_capacity(k + m + 3);
+    r_res.push(cont_t);
+    r_res.extend_from_slice(&next_s1);
+    r_res.extend_from_slice(&rp[fwd_len + k..fwd_len + k + m]);
+    r_res.push(next_frames);
+    r_res.push(rp[fwd_len + k + m + 1]);
+    e.set_region_results(nr, &r_res);
+    nr
+}
+
+fn emit_opt_trmc_phase2(
+    e: &mut OptEmitter,
+    dst_r: RegionId,
+    final_frames: ValueId,
+    final_base: ValueId,
+    ret_fact: &EdgeFact,
+) -> ValueId {
+    let sp = Span::synthetic();
+    let f_int = EdgeFact::typed(ZirType::Int);
+    let f_bool = EdgeFact::typed(ZirType::Bool);
+    let frames_fact = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Unknown)));
+    let base_fact = EdgeFact::typed(ZirType::Unknown);
+    let (_, flen) = e.emit_prim(dst_r, PrimOp::ArrayLen, &[final_frames], f_int.clone(), sp);
+    let (_, zero) = e.emit_const(dst_r, ConstVal::Int(Int::zero()), f_int.clone(), sp);
+    let (_, has_frames) = e.emit_prim(dst_r, PrimOp::Gt, &[flen, zero], f_bool.clone(), sp);
+
+    let br_specs = [
+        ParamSpec::new(frames_fact),
+        ParamSpec::new(base_fact.clone()),
+        ParamSpec::new(f_int.clone()),
+    ];
+    let (empty_br, ep) = e.create_region(RegionKind::GammaBranch, &br_specs);
+    e.set_region_results(empty_br, &[ep[1]]);
+
+    let (fill_br, fp) = e.create_region(RegionKind::GammaBranch, &br_specs);
+    let (_, one_f) = e.emit_const(fill_br, ConstVal::Int(Int::one()), f_int.clone(), sp);
+    let (_, start_idx) = e.emit_prim(fill_br, PrimOp::Sub, &[fp[2], one_f], f_int.clone(), sp);
+    let (tb2, tp2) = e.create_region(
+        RegionKind::ThetaBody,
+        &[
+            ParamSpec::new(f_int.clone()),
+            ParamSpec::new(base_fact.clone()),
+        ],
+    );
+    let (_, elem) = e.emit_prim(
+        tb2,
+        PrimOp::ArrayGet,
+        &[fp[0], tp2[0]],
+        base_fact.clone(),
+        sp,
+    );
+    let (_, cell) = e.emit_prim(
+        tb2,
+        PrimOp::TupleMake,
+        &[elem, tp2[1]],
+        ret_fact.clone(),
+        sp,
+    );
+    let (_, one_t) = e.emit_const(tb2, ConstVal::Int(Int::one()), f_int.clone(), sp);
+    let (_, next_idx) = e.emit_prim(tb2, PrimOp::Sub, &[tp2[0], one_t], f_int.clone(), sp);
+    let (_, z_t) = e.emit_const(tb2, ConstVal::Int(Int::zero()), f_int.clone(), sp);
+    let (_, cont2) = e.emit_prim(tb2, PrimOp::Ge, &[next_idx, z_t], f_bool, sp);
+    e.set_region_results(tb2, &[cont2, next_idx, cell]);
+    let (_, t2_outs) = e.emit_theta(fill_br, tb2, &[start_idx, fp[1]], &[f_int, base_fact], sp);
+    e.set_region_results(fill_br, &[t2_outs[1]]);
+
+    e.emit_gamma(
+        dst_r,
+        has_frames,
+        &[final_frames, final_base, flen],
+        &[empty_br, fill_br],
+        std::slice::from_ref(ret_fact),
+        sp,
+    )
+    .1[0]
+}

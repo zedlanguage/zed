@@ -21,6 +21,7 @@ mod farkas;
 mod fuse_check;
 mod law_replay;
 mod linear;
+pub mod rec_fuse_check;
 pub mod termination;
 mod termination_check;
 mod termination_codec;
@@ -55,6 +56,12 @@ pub use law_replay::{
 pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
+};
+pub use rec_fuse_check::{
+    ContainerFuseSubKind, KIND_REC_FUSE_CERT, MAX_REC_FUSE_STEPS, REC_FUSE_CERT_HASH_TAG,
+    RecFuseAuditReport, RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness,
+    compute_rec_fuse_cert_digest, decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert,
+    verify_rec_fuse_step,
 };
 pub use termination::{
     AffineMeasure, CombinatorSiteWitness, ExternalCalleeObligation, FixHeightWitness,

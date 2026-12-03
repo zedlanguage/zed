@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 10c (Ring R4: R4-01a & R4-02a 100% Done; R4-01b/frame-ring Done, R4-01b/patch-splice & R4-02b/{reuse-opt,iter-drop} Active; off-DAG R0–R3-02h Round-5 running & Ring-R3 Round-2 staged)
+Current wave: Wave 11b (Ring R4: R4-01a, R4-02a, R4-01b 100% Done; R4-02b/{reuse-opt,iter-drop,rec-fuse} Done — only R4-02b/r4-corpus remains to finish Ring R4 100% and unlock Ring R5; off-DAG R0–R3-02h R5-CONV-1 verifying, Ring-R3 R2-T2 sealed & R2-T1/BF-* active)
 
 ## Status
 
-### Wave 10c Active — `4/10` Rings (`R0`–`R3` 100% Complete), `39/63` Macro Goals, `178/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 11b Active — `4/10` Rings (`R0`–`R3` 100% Complete), `40/63` Macro Goals, `184/287` Tasks Done Across All `63/63` Sub-DAGs
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -20,13 +20,13 @@ Current wave: Wave 10c (Ring R4: R4-01a & R4-02a 100% Done; R4-01b/frame-ring Do
   - **`R3-03b2` (`law-replay` `7c191813b`, `fuse-check` `71e621eab`, `mutation-audit` `dba44a1a3`) 100% Done:** independent tiny-TCB 28-law replay, Weld fusion equivalence + Perceus RC audit, unified snapshot-free `verify_combined_cert`, and `320` adversarial certificate mutations with `0` false accepts.
   - **`R4-01a/gen-ast` + `R4-02a/mu-types` (`f483117a2`) Done:** full generation/loop AST (`loop [t]`, `initial [with carryForward]`, `frames[-k]`, `while`/`until`/`break`, `*.`, `with bound(n)`) in `zed-syntax` and contractive regular recursive `TypeNode::Mu`/`MuVar` + coinductive semantic subtyping/emptiness in `zed-types`.
   - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
-- **Active code-creation frontier (on-DAG, Ring `R4` Wave 10c):**
-  - **`R4-01a` (`22046a2a6`) & `R4-02a` (`492e32d4c`) 100% Done (`39/63` macro goals, `178/287` tasks):** both first-half Ring-`R4` macro goals are completely sealed!
-  - **`R4-01b` Active (`frame-ring` Done; `patch-splice` Active `[rust-standards]`):** guarded `k`-frame ring buffers & ZIR frame windows sealed (`98.80% R / 100.00% F / 99.74% L`, `1.00x` `O(1)` `ExpectZero`); persistent augmented-tree `patch`/`splice` bulk updates actively building (unlocks `par-seq-upd`).
-  - **`R4-02b` Active (`reuse-opt` Active `[audit-frontend]`, `iter-drop` Active `[audit-backend-build]`):** Perceus whole-loop/TRMC/`REFCOUNT_FRAME` reuse and constant-stack zero-alloc intrusive `DropQueue` / retire queue / `EXIT-nofree` actively building in parallel.
-- **Active background cross-review (off-DAG, never blocking forward code creation):**
-  - **`R0–R3-02h` Round-5 final convergence running (`80619561d`):** all `17/17` Round-4 blocking + `10/10` non-blocking fixes sealed (`ac1b8a308`, `2e523fec7`, `80619561d`); all 4 independent seats running Round-5 final convergence check.
-  - **`R3` Round-1 100% sealed (`5/5` tracks, `37/37` blocking + `11/11` non-blocking):** `R3-R1-B` (`7c6836f70`), `R3-R1-D` (`53b5e2697`), `R3-R1-C` (`d67826286`), `R3-R1-A` (`a0f614489`), and `R3-R1-E` (`80619561d`) all sealed — Ring-`R3` Round-2 convergence queued next.
+- **Active code-creation frontier (on-DAG, Ring `R4` Wave 11b):**
+  - **`R4-01a` (`22046a2a6`), `R4-02a` (`492e32d4c`), & `R4-01b` (`8264ce536`) 100% Done (`40/63` macro goals, `184/287` tasks):** three of four Ring-`R4` macro goals are completely sealed!
+  - **`R4-02b` Active (`reuse-opt`, `iter-drop`, `rec-fuse` Done; ONLY `r4-corpus` remaining):** Perceus whole-loop/TRMC/`REFCOUNT_FRAME` reuse (`294bf6f6a`), zero-alloc intrusive `DropQueue` (`2b86727d7`), and recursive deforestation/TRMC/stream stage fusion with tiny-TCB `RecFuseCert` verification (`rec-fuse`) are sealed; dispatching `r4-corpus` finishes **Ring `R4` 100%** and unlocks **Ring `R5` (`R5-01a`, `R5-02a`)**.
+- **Active background cross-review & regression backfills (off-DAG, never blocking forward code creation):**
+  - **`R0–R3-02h` Round-5 convergence (`2/3` sealed: `R5-CONV-3` `d66470d0e`, `R5-CONV-2` `2a3fef6fe`; `R5-CONV-1` in final peer verification):** finishing `R5-CONV-1` completes Round 5 100% and launches Round-6 sign-off.
+  - **`R3` Round-2 convergence (`1/3` sealed: `R3-R2-T2` `3cf3a5238`; `R3-R2-T1` active; `R3-R2-T3` queued behind `R5-CONV-1`):** all `22` blocking + `8` non-blocking findings from 4/4 seats verified (`0` false positives).
+  - **Audit Regression Backfills (`BF-1`, `BF-2`, `BF-3a`, `BF-5` active):** closing all `121` historical audit regression test & hardware-PMU scaling gaps under Standing Rule `#1077`.
 
 ## How to read it
 
@@ -315,7 +315,7 @@ Current wave: Wave 10c (Ring R4: R4-01a & R4-02a 100% Done; R4-01b/frame-ring Do
 | R4-01b | gen-parity | Done: Edit-distance, heat-stencil, and parent-chain convergence tests plus scaling suite | par-seq-upd | `crates/zed-driver/tests/r4_generations.rs` |
 | R4-02b | reuse-opt | Done: Whole-loop and recursive Perceus reuse token pairing, Value-Hole TRMC constructor-tail lowering, and Frame Callables (REFCOUNT_FRAME) | none | `crates/zed-opt/src/reuse.rs`, `crates/zed-zir/src/reuse_loop.rs` |
 | R4-02b | iter-drop | Done: Constant-stack iterative RC drop worklists, zero-alloc intrusive DropQueue via rc == 0 word, and exit-time OS reclaim fast path | none | `crates/zed-rt/src/iter_drop.rs` |
-| R4-02b | rec-fuse | Deforestation, Value-Hole TRMC fusion, and recursive container stage fusion with verified certificates | reuse-opt | `crates/zed-opt/src/rec_fuse.rs` |
+| R4-02b | rec-fuse | Done: Deforestation, Value-Hole TRMC fusion, and recursive container stage fusion with verified certificates | reuse-opt | `crates/zed-opt/src/rec_fuse.rs` |
 | R4-02b | r4-corpus | End-to-end R4 corpus suite including 100k-node constant-stack fold and tiny typechecker canary | iter-drop, rec-fuse | `crates/zed-driver/tests/r4_corpus.rs` |
 | R5-01a | port-types | Capability port types, InStream/OutStream descriptors, purity-region effect tags, and linear mustConsume(by:, else:) + optional onAbort resource token checking (E_UNCONSUMED_RESOURCE) | none | `crates/zed-rt/src/port_types.rs`, `crates/zed-check/src/ports.rs`, `crates/zed-zir/src/validate_ports.rs` |
 | R5-01a | net-proc | Sandboxed filesystem, process spawn, TCP/UDP socket, clock, and structured log hosts | port-types | `crates/zed-rt/src/port_net.rs`, `crates/zed-rt/src/port_proc.rs` |
