@@ -108,6 +108,27 @@ impl RangeKind {
     }
 }
 
+/// Sort-key direction modifier on a positional call argument (`asc` / `desc`,
+/// `zed/grammar/syntax.peg:194`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SortDir {
+    /// Ascending sort order (`asc` / `asc expr`).
+    Asc,
+    /// Descending sort order (`desc` / `desc expr`).
+    Desc,
+}
+
+impl SortDir {
+    /// Returns the canonical Zed source spelling of this sort direction.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+}
+
 /// Positional or named argument in a call expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallArg {

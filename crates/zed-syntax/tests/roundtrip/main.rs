@@ -10,7 +10,7 @@ use std::path::Path;
 
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::ast::{Decl, Expr};
+use zed_syntax::ast::{Decl, Expr, Pat, SortDir};
 use zed_syntax::format::{format_expr, format_module, format_pat, format_stmt, format_type};
 use zed_syntax::parser::{parse_expr, parse_module, parse_pat, parse_type};
 
@@ -222,6 +222,24 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "match v { _ -> ({ a: 1 }.a) }",
         "y else #err -> ({ a: 1 }.a)",
         "y else ({ a: 1 }.a)",
+        // Nested tuple-destructuring lambda params & `asc`/`desc` `SortArg` (`R3-CORPUS-SYNTAX`):
+        "((s, b), x) -> (s + x, max(b, s + x))",
+        "((a, b)) -> a * b",
+        "((s1, b1), (s2, b2)) -> (s1 + s2, max(b1, s1 + b2))",
+        "(((a, b), c), d) -> a + b + c + d",
+        "((a, (b, _)), c) -> a + b + c",
+        "((a, b): (int, int), x: int) -> a + b + x",
+        "((a, b,)) -> a + b",
+        "(((a, b)) -> a * b) + 1",
+        "es.sort(desc e -> e.score, asc e -> e.name).take(3)",
+        "xs.sort(desc)",
+        "xs.sort(asc)",
+        "xs.sort(desc, asc)",
+        "xs.sort(desc key_fn)",
+        "xs.sort(desc ((a, b)) -> a + b)",
+        "sort(asc x -> x, desc)",
+        "es*.sort(desc)",
+        "xs with order(asc k -> k)",
     ] {
         let (a1, x1, e1) = parse_expr(FileId(0), expr_src, &mut interner);
         assert!(e1.is_empty(), "errors parsing `{expr_src}`: {e1:?}");
@@ -309,4 +327,159 @@ r1_showcase(xs: [int], ys: [int]) {
         let src = fs::read_to_string(corpus_dir.join(rel)).unwrap();
         assert_module_roundtrip(&src);
     }
+}
+
+#[test]
+fn roundtrip_and_validate_tuple_params_sort_args_and_all_21_r3_r4_corpus_files() {
+    // 1. Module-level `TupleParam` on functions, methods, nested block fns, and `SortArg` on annotations.
+    let mod_src = r#"
+@order(desc x);
+@meta(asc, desc k -> k)
+add_pair((a, b): (int, int), c: int) -> int = a + b + c;
+struct S { v: int }
+S.combine((a, (b, _)), d: int) -> int {
+  local inner((x, y)) { x + y }
+  blk = {
+    nested((x, (y, _)): (int, (int, int)), z: int = 1) { x + y + z }
+    nested((a, (b, 0)), d)
+  };
+  inner((a, b)) + blk + this.v
+}
+run(es: [int]) = es.sort(desc e -> e, asc e -> -e).map(((a, b)) -> a * b);
+"#;
+    assert_module_roundtrip(mod_src);
+
+    // 2. Non-vacuous AST side-table verification for `SortDir` and tuple-param `PatId`.
+    let mut interner = Interner::new();
+    let (a_sort, e_sort, errs) = parse_expr(
+        FileId(0),
+        "es.sort(desc e -> e.score, asc e -> e.name, desc)",
+        &mut interner,
+    );
+    assert!(errs.is_empty(), "sort parse errors: {errs:?}");
+    assert_eq!(a_sort.call_arg_sort_dir(e_sort, 0), Some(SortDir::Desc));
+    assert_eq!(a_sort.call_arg_sort_dir(e_sort, 1), Some(SortDir::Asc));
+    assert_eq!(a_sort.call_arg_sort_dir(e_sort, 2), Some(SortDir::Desc));
+    assert_eq!(a_sort.call_arg_sort_dir(e_sort, 3), None);
+    assert_eq!(
+        format_expr(&a_sort, &interner, e_sort),
+        "es.sort(desc e -> e.score, asc e -> e.name, desc)"
+    );
+
+    let (a_lam, e_lam, errs) =
+        parse_expr(FileId(0), "(((a, b), _), x) -> a + b + x", &mut interner);
+    assert!(errs.is_empty(), "nested tuple lambda errors: {errs:?}");
+    let p0 = a_lam
+        .expr_param_pat(e_lam, 0)
+        .expect("param 0 must record tuple PatId");
+    assert!(a_lam.expr_param_pat(e_lam, 1).is_none());
+    assert!(matches!(a_lam.pat(p0), Some(Pat::Tuple(v)) if v.len() == 2));
+    assert_eq!(
+        format_expr(&a_lam, &interner, e_lam),
+        "(((a, b), _), x) -> a + b + x"
+    );
+
+    let out_decl = parse_module(
+        FileId(0),
+        "f((a, b): (int, int)) -> int = a + b;\n",
+        &mut interner,
+    );
+    assert!(out_decl.errors.is_empty());
+    assert!(
+        out_decl
+            .arena
+            .decl_param_pat(out_decl.top_decls[0], 0)
+            .is_some()
+    );
+
+    // 3. Negative controls: invalid tuple params, invalid sort args, bare lambda in body, deep nesting.
+    for bad_expr in [
+        "((a)) -> a",
+        "((a,)) -> a",
+        "(()) -> 1",
+        "(positional (a, b)) -> a",
+        "((a, b) = (1, 2)) -> a",
+        "((1, 2)) -> 3",
+        "((a + b), c) -> c",
+        "xs.sort(desc desc)",
+        "xs.sort(desc: 1)",
+        "xs.sort(asc x: 1)",
+        "desc",
+        "asc",
+    ] {
+        let (_, _, bad_errs) = parse_expr(FileId(0), bad_expr, &mut interner);
+        assert!(
+            !bad_errs.is_empty(),
+            "expected syntax error for `{bad_expr}`"
+        );
+    }
+    assert_module_roundtrip("f() -> int {\n  g(x = 1) -> int { x }\n  g()\n}");
+    for bad_body in [
+        "f() { ((a, b)) -> a + b }",
+        "f() { ((a, (b, _)): (int, (int, int)), c: int = 1) -> a + b + c }",
+        "f() { ((a)) -> a }",
+        "f() { (((a), b)) -> a }",
+        "f() { ((1, 2)) -> 3 }",
+        "f() { ((a, b) = (1, 2)) -> a }",
+        "f() { g((a, b) = (1, 2)) { a } }",
+        "f() { ((a, b) + 1) -> a }",
+        "f() { ((a b)) -> a }",
+        "f() { g(x) -> (int",
+        "f() { g(x) -> Box(int",
+        "f() { g(x) -> int",
+    ] {
+        let body_bare = parse_module(FileId(0), bad_body, &mut interner);
+        assert!(
+            !body_bare.errors.is_empty(),
+            "expected syntax error in body block for `{bad_body}`"
+        );
+    }
+    let body_bare = parse_module(FileId(0), "f() { ((a, b)) -> a + b }", &mut interner);
+    assert!(
+        body_bare
+            .errors
+            .iter()
+            .any(|e| matches!(e, zed_syntax::SyntaxError::DisplayInBody { .. })),
+        "bare tuple-param lambda in body block must emit DisplayInBody, got {:?}",
+        body_bare.errors
+    );
+    // Error recovery inside malformed tuple params followed by valid trailing params.
+    let (_, _, rec_errs) = parse_expr(FileId(0), "((a), (1, 2), (x, y)) -> x + y", &mut interner);
+    assert!(!rec_errs.is_empty());
+    let mut deep = "a, b".to_owned();
+    for _ in 0..400 {
+        deep = format!("({deep}), c");
+    }
+    let (_, _, deep_errs) = parse_expr(FileId(0), &format!("(({deep})) -> a"), &mut interner);
+    assert!(
+        deep_errs
+            .iter()
+            .any(|e| matches!(e, zed_syntax::SyntaxError::NestingTooDeep { .. })),
+        "deeply nested tuple params must fail closed with NestingTooDeep, got {deep_errs:?}"
+    );
+
+    // 4. ALL 21/31 R3 (11) + R4 (10) corpus programs on disk parse with 0 errors and round-trip!
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/corpus");
+    let manifest = zed_syntax::corpus::load_corpus(&corpus_dir).expect("load corpus manifest");
+    let r3_r4_nums: &[u8] = &[
+        1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 19, 21, 22, 23, 24, 25, 26, 27, 28, 31,
+    ];
+    assert_eq!(r3_r4_nums.len(), 21);
+    let mut checked_files = 0usize;
+    for &num in r3_r4_nums {
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|e| e.number == num)
+            .expect("corpus entry exists");
+        for path in entry.layout.all_source_files() {
+            let src = fs::read_to_string(path).expect("read corpus source");
+            assert_module_roundtrip(&src);
+            checked_files += 1;
+        }
+    }
+    assert!(
+        checked_files >= 24,
+        "expected >= 24 .zed files across 21 R3+R4 corpus entries (incl. multi-unit packages), checked {checked_files}"
+    );
 }

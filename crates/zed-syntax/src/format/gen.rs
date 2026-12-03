@@ -19,6 +19,7 @@ impl Fmt<'_> {
 
     pub(super) fn expand_mut_method_call(
         &mut self,
+        id: ExprId,
         receiver: ExprId,
         method: SymId,
         args: &[CallArg],
@@ -27,11 +28,12 @@ impl Fmt<'_> {
         self.push_expr(receiver, PREC_POSTFIX, ind, false);
         self.push_str("*.");
         self.push_sym(method);
-        self.push_call_args(args, ind);
+        self.push_expr_call_args(id, args, ind);
     }
 
     pub(super) fn expand_with_facet(
         &mut self,
+        id: ExprId,
         base: ExprId,
         facet: SymId,
         args: &[CallArg],
@@ -40,7 +42,7 @@ impl Fmt<'_> {
         self.push_expr(base, PREC_REDUCE, ind, false);
         self.push_str(" with ");
         self.push_sym(facet);
-        self.push_call_args(args, ind);
+        self.push_expr_call_args(id, args, ind);
     }
 
     pub(super) fn expand_initial(

@@ -51,13 +51,13 @@ impl Fmt<'_> {
             | Expr::Field { .. }
             | Expr::SafeField { .. }
             | Expr::ReadFacet { .. }
-            | Expr::Index { .. } => self.expand_postfix(expr, ind),
+            | Expr::Index { .. } => self.expand_postfix(id, expr, ind),
             Expr::Tuple(items) => self.expand_tuple(items, ind),
             Expr::Array(items) => self.expand_array(items, ind),
             Expr::Record(fields) => self.expand_record(fields, ind),
             Expr::Display(display) => self.expand_display(display, ind),
             Expr::Block { stmts, tail } => self.expand_block(stmts, *tail, ind),
-            Expr::Lambda { params, body } => self.expand_lambda(params, *body, ind),
+            Expr::Lambda { params, body } => self.expand_lambda(id, params, *body, ind),
             Expr::If {
                 cond,
                 then_branch,
@@ -67,7 +67,7 @@ impl Fmt<'_> {
             Expr::Match { scrutinee, arms } => self.expand_match(*scrutinee, arms, ind),
             Expr::With { base, updates } => self.expand_with(*base, updates, ind),
             Expr::WithFacet { base, facet, args } => {
-                self.expand_with_facet(*base, *facet, args, ind);
+                self.expand_with_facet(id, *base, *facet, args, ind);
             }
             Expr::For { gens, guard, body } => self.expand_for(gens, *guard, *body, ind),
             Expr::Loop { step_var, body } => self.expand_loop(*step_var, *body, ind),
@@ -161,7 +161,7 @@ impl Fmt<'_> {
         self.push_expr(rhs, rp, ind, false);
     }
 
-    fn expand_postfix(&mut self, expr: &Expr, ind: usize) {
+    fn expand_postfix(&mut self, id: ExprId, expr: &Expr, ind: usize) {
         match expr {
             Expr::Call { callee, args } => {
                 // Parenthesize `Expr::Field` callees `(a.f)(x)` so they do not
@@ -174,7 +174,7 @@ impl Fmt<'_> {
                 if wrap_field {
                     self.push_char(')');
                 }
-                self.push_call_args(args, ind);
+                self.push_expr_call_args(id, args, ind);
             }
             Expr::MethodCall {
                 receiver,
@@ -184,13 +184,13 @@ impl Fmt<'_> {
                 self.push_expr(*receiver, PREC_POSTFIX, ind, false);
                 self.push_char('.');
                 self.push_sym(*method);
-                self.push_call_args(args, ind);
+                self.push_expr_call_args(id, args, ind);
             }
             Expr::MutMethodCall {
                 receiver,
                 method,
                 args,
-            } => self.expand_mut_method_call(*receiver, *method, args, ind),
+            } => self.expand_mut_method_call(id, *receiver, *method, args, ind),
             Expr::Field { receiver, field } => {
                 self.push_expr(*receiver, PREC_POSTFIX, ind, false);
                 self.push_char('.');
@@ -305,15 +305,16 @@ impl Fmt<'_> {
         self.push_char('}');
     }
 
-    fn expand_lambda(&mut self, params: &[Param], body: ExprId, ind: usize) {
+    fn expand_lambda(&mut self, id: ExprId, params: &[Param], body: ExprId, ind: usize) {
         if let [p] = params
             && !p.positional
             && p.ty.is_none()
             && p.default.is_none()
+            && self.arena.expr_param_pat(id, 0).is_none()
         {
             self.push_sym(p.name);
         } else {
-            self.push_params(params, ind);
+            self.push_expr_params(id, params, ind);
         }
         self.push_str(" -> ");
         self.push_arrow_body(body, PREC_LAMBDA, ind);

@@ -3,7 +3,7 @@
 use zed_span::Span;
 
 use crate::ast::{
-    Annot, Decl, DeclId, Expr, ImportKind, Param, StructField, TestCase, TypeParamDecl,
+    Annot, Decl, DeclId, Expr, ImportKind, SortDir, StructField, TestCase, TypeParamDecl,
 };
 use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
@@ -28,46 +28,59 @@ impl Parser<'_> {
     fn parse_decl_inner(&mut self) -> DeclId {
         if let TokenKind::Annot(_) = self.peek() {
             let start = self.current().span;
-            let first = self.parse_annot();
+            let (first, first_dirs) = self.parse_annot();
             if self.eat(TokenKind::Semi).is_some() {
                 let span = start.merge(self.prev_span());
-                return self.arena.alloc_decl(Decl::UnitAnnot(first), span);
+                let id = self.arena.alloc_decl(Decl::UnitAnnot(first), span);
+                self.attach_annot_sort_dirs(id, 0, &first_dirs);
+                return id;
             }
             let mut annots = vec![first];
+            let mut annot_dirs = vec![first_dirs];
             while matches!(self.peek(), TokenKind::Annot(_)) {
-                annots.push(self.parse_annot());
+                let (a, dirs) = self.parse_annot();
+                annots.push(a);
+                annot_dirs.push(dirs);
             }
             let inner = self.parse_decl_unannotated();
             let span = start.merge(self.prev_span());
-            return self.arena.alloc_decl(
+            let id = self.arena.alloc_decl(
                 Decl::Annotated {
                     annots,
                     decl: inner,
                 },
                 span,
             );
+            for (idx, dirs) in annot_dirs.iter().enumerate() {
+                self.attach_annot_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
+            }
+            return id;
         }
         self.parse_decl_unannotated()
     }
 
-    fn parse_annot(&mut self) -> Annot {
+    fn parse_annot(&mut self) -> (Annot, Vec<(u32, SortDir)>) {
         let tok = self.bump();
         let name = match tok.kind {
             TokenKind::Annot(sym) => sym,
             _ => self.interner.intern("_"),
         };
-        let (has_parens, args) = if self.at(TokenKind::LParen) {
-            (true, self.parse_call_args())
+        let (has_parens, args, dirs) = if self.at(TokenKind::LParen) {
+            let (args, dirs) = self.parse_call_args();
+            (true, args, dirs)
         } else {
-            (false, Vec::new())
+            (false, Vec::new(), Vec::new())
         };
         let span = tok.span.merge(self.prev_span());
-        Annot {
-            name,
-            args,
-            has_parens,
-            span,
-        }
+        (
+            Annot {
+                name,
+                args,
+                has_parens,
+                span,
+            },
+            dirs,
+        )
     }
 
     fn parse_decl_unannotated(&mut self) -> DeclId {
@@ -336,7 +349,7 @@ impl Parser<'_> {
         let Some((name, _)) = self.expect_ident("function name") else {
             return self.abort_decl(start);
         };
-        let params = self.parse_param_list();
+        let (params, param_pats) = self.parse_param_list();
         let ret_ty = if self.eat(TokenKind::Arrow).is_some() {
             Some(self.parse_type())
         } else {
@@ -344,7 +357,7 @@ impl Parser<'_> {
         };
         let (body, tests) = self.parse_fn_body_and_tests();
         let span = start.merge(self.prev_span());
-        self.arena.alloc_decl(
+        let id = self.arena.alloc_decl(
             Decl::Function {
                 local,
                 name,
@@ -354,7 +367,9 @@ impl Parser<'_> {
                 tests,
             },
             span,
-        )
+        );
+        self.attach_decl_param_pats(id, &param_pats);
+        id
     }
 
     fn parse_method(&mut self, start: Span, local: bool) -> DeclId {
@@ -365,10 +380,10 @@ impl Parser<'_> {
         let Some((name, _)) = self.expect_ident("method name") else {
             return self.abort_decl(start);
         };
-        let params = if self.at(TokenKind::LParen) {
+        let (params, param_pats) = if self.at(TokenKind::LParen) {
             self.parse_param_list()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let ret_ty = if self.eat(TokenKind::Arrow).is_some() {
             Some(self.parse_type())
@@ -377,7 +392,7 @@ impl Parser<'_> {
         };
         let (body, tests) = self.parse_fn_body_and_tests();
         let span = start.merge(self.prev_span());
-        self.arena.alloc_decl(
+        let id = self.arena.alloc_decl(
             Decl::Method {
                 local,
                 receiver,
@@ -388,7 +403,9 @@ impl Parser<'_> {
                 tests,
             },
             span,
-        )
+        );
+        self.attach_decl_param_pats(id, &param_pats);
+        id
     }
 
     fn parse_fn_body_and_tests(&mut self) -> (crate::ast::ExprId, Vec<TestCase>) {
@@ -411,48 +428,6 @@ impl Parser<'_> {
             block
         };
         (body, tests)
-    }
-
-    pub(crate) fn parse_param_list(&mut self) -> Vec<Param> {
-        let Some(open_tok) = self.expect(TokenKind::LParen) else {
-            return Vec::new();
-        };
-        let open_span = open_tok.span;
-        let mut params = Vec::new();
-        while !self.at(TokenKind::RParen) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let p_start = self.current().span;
-            let positional = self.eat_kw(Keyword::Positional).is_some();
-            let Some((name, _)) = self.expect_ident("parameter name") else {
-                if !self.sync_to_delim_item(TokenKind::RParen) {
-                    break;
-                }
-                continue;
-            };
-            let ty = if self.eat(TokenKind::Colon).is_some() {
-                Some(self.parse_type())
-            } else {
-                None
-            };
-            let default = if self.eat(TokenKind::Eq).is_some() {
-                Some(self.parse_expr())
-            } else {
-                None
-            };
-            let span = p_start.merge(self.prev_span());
-            params.push(Param {
-                positional,
-                name,
-                ty,
-                default,
-                span,
-            });
-            if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
-                break;
-            }
-        }
-        self.expect_close("(", open_span, TokenKind::RParen);
-        params
     }
 
     fn parse_push_decl(&mut self, start: Span) -> DeclId {

@@ -47,11 +47,13 @@ impl Parser<'_> {
         loop {
             match self.peek() {
                 TokenKind::LParen => {
-                    let args = self.parse_call_args();
+                    let (args, sort_dirs) = self.parse_call_args();
                     let span = start.merge(self.prev_span());
-                    cur = self
+                    let call_id = self
                         .arena
                         .alloc_expr(Expr::Call { callee: cur, args }, span);
+                    self.attach_call_sort_dirs(call_id, &sort_dirs);
+                    cur = call_id;
                 }
                 TokenKind::LBracket => {
                     self.bump();
@@ -116,16 +118,18 @@ impl Parser<'_> {
         self.bump();
         let (field, _) = self.expect_ident("field or method name")?;
         let next = if self.at(TokenKind::LParen) {
-            let args = self.parse_call_args();
+            let (args, sort_dirs) = self.parse_call_args();
             let span = start.merge(self.prev_span());
-            self.arena.alloc_expr(
+            let id = self.arena.alloc_expr(
                 Expr::MethodCall {
                     receiver,
                     method: field,
                     args,
                 },
                 span,
-            )
+            );
+            self.attach_call_sort_dirs(id, &sort_dirs);
+            id
         } else {
             let span = start.merge(self.prev_span());
             self.arena.alloc_expr(Expr::Field { receiver, field }, span)

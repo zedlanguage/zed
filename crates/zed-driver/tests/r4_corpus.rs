@@ -40,9 +40,6 @@ static WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const R3_CORPUS_NUMS: [u8; 11] = [1, 2, 4, 5, 6, 9, 11, 21, 22, 23, 25];
 const R4_CORPUS_NUMS: [u8; 10] = [3, 8, 12, 13, 19, 24, 26, 27, 28, 31];
-/// R3 corpus files exercising `syntax.peg` nested-tuple lambda params (`#5`, `#25`)
-/// or `asc`/`desc` sort-key modifiers (`#22`), tracked separately in `R3-CORPUS-SYNTAX`.
-const PENDING_R3_SYNTAX_NUMS: [u8; 3] = [5, 22, 25];
 
 struct TempPkg(PathBuf);
 
@@ -173,20 +170,17 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
         );
 
         let is_r4 = R4_CORPUS_NUMS.contains(&num);
-        let is_pending_r3_syntax = PENDING_R3_SYNTAX_NUMS.contains(&num);
         for src_path in entry.layout.all_source_files() {
             let src = fs::read_to_string(src_path)?;
             let mut interner = Interner::new();
             let parsed = parse_module(FileId(u32::from(num)), &src, &mut interner);
             if !parsed.errors.is_empty() {
-                if !is_pending_r3_syntax {
-                    unexpected_parse_failures.push(format!(
-                        "#{:02} {}: {:?}",
-                        num,
-                        src_path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
-                        parsed.errors
-                    ));
-                }
+                unexpected_parse_failures.push(format!(
+                    "#{:02} {}: {:?}",
+                    num,
+                    src_path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                    parsed.errors
+                ));
                 continue;
             }
             let name_tag = src_path
@@ -244,9 +238,9 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
         r4_parsed_files, 13,
         "all 10/10 Ring-R4 corpus entries (13 source files) must parse and format cleanly"
     );
-    assert!(
-        (22..=25).contains(&parsed_files),
-        "expected 22..=25 parsed corpus source files (all 13 R4 + >= 9 R3), got {parsed_files}"
+    assert_eq!(
+        parsed_files, 25,
+        "all 21/31 R3+R4 corpus entries (25 source files: 13 R4 + 12 R3) must parse and format cleanly"
     );
     Ok(())
 }

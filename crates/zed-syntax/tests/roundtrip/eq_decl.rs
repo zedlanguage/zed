@@ -1,8 +1,8 @@
 //! Iterative span-insensitive structural equality for declarations and statements.
 
 use zed_syntax::ast::{
-    Annot, AstArena, BoundaryItem, Decl, DeclId, IndexKey, InitTarget, Param, PushTarget, Stmt,
-    StmtId, StructField,
+    Annot, AstArena, BoundaryItem, Decl, DeclId, ExprId, IndexKey, InitTarget, Param, PatId,
+    PushTarget, Stmt, StmtId, StructField,
 };
 
 use super::eq_expr::{EqTask, push_opt_expr, push_opt_ty, run_eq};
@@ -11,14 +11,24 @@ pub(crate) fn decl_eq(a: &AstArena, d1: DeclId, b: &AstArena, d2: DeclId) -> boo
     run_eq(a, b, EqTask::Decl(d1, d2))
 }
 
-fn push_annot_eq(x: &Annot, y: &Annot, work: &mut Vec<EqTask>) -> bool {
+fn push_annot_eq(
+    lhs: (&AstArena, DeclId, &Annot),
+    rhs: (&AstArena, DeclId, &Annot),
+    annot_idx: u32,
+    work: &mut Vec<EqTask>,
+) -> bool {
+    let (a, d1, x) = lhs;
+    let (b, d2, y) = rhs;
     x.name == y.name
         && x.has_parens == y.has_parens
         && x.args.len() == y.args.len()
-        && x.args
-            .iter()
-            .zip(&y.args)
-            .all(|(u, v)| u.label == v.label && push_opt_expr(u.value, v.value, work))
+        && x.args.iter().zip(&y.args).enumerate().all(|(i, (u, v))| {
+            let arg_idx = u32::try_from(i).unwrap_or(u32::MAX);
+            u.label == v.label
+                && a.annot_arg_sort_dir(d1, annot_idx, arg_idx)
+                    == b.annot_arg_sort_dir(d2, annot_idx, arg_idx)
+                && push_opt_expr(u.value, v.value, work)
+        })
 }
 
 pub(crate) fn push_decl_eq(
@@ -116,7 +126,7 @@ pub(crate) fn push_decl_eq(
             if l1 != l2
                 || n1 != n2
                 || ts1.len() != ts2.len()
-                || !push_params_eq(p1, p2, work)
+                || !push_decl_params_eq(a, d1, p1, b, d2, p2, work)
                 || !push_opt_ty(*r1, *r2, work)
             {
                 return false;
@@ -152,7 +162,7 @@ pub(crate) fn push_decl_eq(
                 || rc1 != rc2
                 || n1 != n2
                 || ts1.len() != ts2.len()
-                || !push_params_eq(p1, p2, work)
+                || !push_decl_params_eq(a, d1, p1, b, d2, p2, work)
                 || !push_opt_ty(*r1, *r2, work)
             {
                 return false;
@@ -236,13 +246,24 @@ pub(crate) fn push_decl_eq(
                 decl: x2,
             }),
         ) => {
-            if a1.len() != a2.len() || !a1.iter().zip(a2).all(|(u, v)| push_annot_eq(u, v, work)) {
+            if a1.len() != a2.len()
+                || !a1.iter().zip(a2).enumerate().all(|(idx, (u, v))| {
+                    push_annot_eq(
+                        (a, d1, u),
+                        (b, d2, v),
+                        u32::try_from(idx).unwrap_or(u32::MAX),
+                        work,
+                    )
+                })
+            {
                 return false;
             }
             work.push(EqTask::Decl(*x1, *x2));
             true
         }
-        (Some(Decl::UnitAnnot(x)), Some(Decl::UnitAnnot(y))) => push_annot_eq(x, y, work),
+        (Some(Decl::UnitAnnot(x)), Some(Decl::UnitAnnot(y))) => {
+            push_annot_eq((a, d1, x), (b, d2, y), 0, work)
+        }
         (
             Some(Decl::Signature {
                 local: l1,
@@ -313,10 +334,62 @@ fn push_struct_field_eq(f1: &StructField, f2: &StructField, work: &mut Vec<EqTas
     }
 }
 
-pub(crate) fn push_params_eq(p1: &[Param], p2: &[Param], work: &mut Vec<EqTask>) -> bool {
+pub(crate) fn push_expr_params_eq(
+    a: &AstArena,
+    e1: ExprId,
+    p1: &[Param],
+    b: &AstArena,
+    e2: ExprId,
+    p2: &[Param],
+    work: &mut Vec<EqTask>,
+) -> bool {
+    push_params_eq_with(
+        p1,
+        p2,
+        |idx| a.expr_param_pat(e1, idx),
+        |idx| b.expr_param_pat(e2, idx),
+        work,
+    )
+}
+
+fn push_decl_params_eq(
+    a: &AstArena,
+    d1: DeclId,
+    p1: &[Param],
+    b: &AstArena,
+    d2: DeclId,
+    p2: &[Param],
+    work: &mut Vec<EqTask>,
+) -> bool {
+    push_params_eq_with(
+        p1,
+        p2,
+        |idx| a.decl_param_pat(d1, idx),
+        |idx| b.decl_param_pat(d2, idx),
+        work,
+    )
+}
+
+fn push_params_eq_with(
+    p1: &[Param],
+    p2: &[Param],
+    pat1: impl Fn(u32) -> Option<PatId>,
+    pat2: impl Fn(u32) -> Option<PatId>,
+    work: &mut Vec<EqTask>,
+) -> bool {
     p1.len() == p2.len()
-        && p1.iter().zip(p2).all(|(x, y)| {
-            x.positional == y.positional
+        && p1.iter().zip(p2).enumerate().all(|(i, (x, y))| {
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            let pat_ok = match (pat1(idx), pat2(idx)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    work.push(EqTask::Pat(a, b));
+                    true
+                }
+                _ => false,
+            };
+            pat_ok
+                && x.positional == y.positional
                 && x.name == y.name
                 && push_opt_ty(x.ty, y.ty, work)
                 && push_opt_expr(x.default, y.default, work)

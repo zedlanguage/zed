@@ -48,22 +48,24 @@ impl Parser<'_> {
     ) -> Option<ExprId> {
         self.bump(); // `*.`
         let (method, _) = self.expect_ident("method name after `*.`")?;
-        let args = if self.at(TokenKind::LParen) {
+        let (args, sort_dirs) = if self.at(TokenKind::LParen) {
             self.parse_call_args()
         } else {
             let found = self.current();
             self.error_unexpected("`(` argument list after `*.` method", found);
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let span = start.merge(self.prev_span());
-        Some(self.arena.alloc_expr(
+        let id = self.arena.alloc_expr(
             Expr::MutMethodCall {
                 receiver,
                 method,
                 args,
             },
             span,
-        ))
+        );
+        self.attach_call_sort_dirs(id, &sort_dirs);
+        Some(id)
     }
 
     /// Parses `base with facet(args...) Suffix*` (`syntax.peg:146`).
@@ -73,11 +75,12 @@ impl Parser<'_> {
             TokenKind::Ident(sym) => sym,
             _ => self.interner.intern("_"),
         };
-        let args = self.parse_call_args();
+        let (args, sort_dirs) = self.parse_call_args();
         let span = start.merge(self.prev_span());
         let with_expr = self
             .arena
             .alloc_expr(Expr::WithFacet { base, facet, args }, span);
+        self.attach_call_sort_dirs(with_expr, &sort_dirs);
         self.parse_postfix_suffixes(start, with_expr)
     }
 

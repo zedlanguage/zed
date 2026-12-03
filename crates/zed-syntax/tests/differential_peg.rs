@@ -415,23 +415,95 @@ g(p: Pt(int)) -> int {
     }
 
     let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/corpus");
-    for rel in [
-        "01-word-count.zed",
-        "02-histogram.zed",
-        "09-canonical-equal.zed",
-        "21-stats-module/main.zed",
-        "21-stats-module/stats.zed",
+    let manifest = zed_syntax::corpus::load_corpus(&corpus_dir).expect("load corpus manifest");
+    let peg_r4 = load_syntax_peg(14).expect("load syntax.peg L14");
+
+    // R3-CORPUS-SYNTAX differential `syntax.peg == parse_expr`/`parse_module` checks
+    // for `SortArg` (`asc`/`desc`) and `TupleParam` (`syntax.peg:77,194`).
+    for (expr_src, expect_ok) in [
+        ("es.sort(desc e -> e.score, asc e -> e.name).take(3)", true),
+        ("xs.sort(desc)", true),
+        ("xs.sort(asc)", true),
+        ("xs.sort(desc, asc)", true),
+        ("xs.sort(desc key_fn)", true),
+        ("sort(asc x -> x, desc)", true),
+        ("es*.sort(desc)", true),
+        ("xs with order(asc k -> k)", true),
+        ("((s, b), x) -> (s + x, max(b, s + x))", true),
+        ("((a, b)) -> a * b", true),
+        ("((s1, b1), (s2, b2)) -> (s1 + s2, max(b1, s1 + b2))", true),
+        ("((a, _): (int, int)) -> a", true),
+        ("((a, b,)) -> a + b", true),
+        ("((a)) -> a", false),
+        ("((a,)) -> a", false),
+        ("(()) -> 1", false),
+        ("(positional (a, b)) -> a", false),
+        ("((a, b) = (1, 2)) -> a", false),
+        ("((1, 2)) -> 3", false),
+        ("xs.sort(desc desc)", false),
+        ("xs.sort(desc: 1)", false),
+        ("xs.sort(asc x: 1)", false),
+        ("desc", false),
+        ("asc", false),
     ] {
-        let src = fs::read_to_string(corpus_dir.join(rel)).expect("read corpus file");
-        let toks = lex(FileId(0), &src, &mut interner).expect("lex corpus");
-        let peg_ok = peg.matches_full("Unit", &src, &toks);
-        let out = parse_module(FileId(0), &src, &mut interner);
-        assert!(peg_ok, "syntax.peg rejected corpus file {rel}");
-        assert!(
-            out.errors.is_empty(),
-            "parse_module rejected corpus file {rel}: {:?}",
+        let toks = lex(FileId(0), expr_src, &mut interner).expect("lex r3-corpus expr case");
+        let peg_ok = peg_r4.matches_full("Expr", expr_src, &toks);
+        let (_, _, errs) = parse_expr(FileId(0), expr_src, &mut interner);
+        let parser_ok = errs.is_empty();
+        assert_eq!(
+            peg_ok, expect_ok,
+            "syntax.peg unexpected Expr verdict for `{expr_src}`"
+        );
+        assert_eq!(
+            parser_ok, peg_ok,
+            "differential mismatch on Expr `{expr_src}`: syntax.peg={peg_ok}, parse_expr={parser_ok} ({errs:?})"
+        );
+    }
+
+    for (unit_src, expect_ok) in [
+        ("f((a, b): (int, int)) -> int = a + b;", true),
+        ("S.m((a, b)) -> int = a + b;", true),
+        ("@meta(desc x);", true),
+        ("f((a)) -> int = a;", false),
+    ] {
+        let toks = lex(FileId(0), unit_src, &mut interner).expect("lex r3-corpus unit case");
+        let peg_ok = peg_r4.matches_full("Unit", unit_src, &toks);
+        let out = parse_module(FileId(0), unit_src, &mut interner);
+        let parser_ok = out.errors.is_empty();
+        assert_eq!(
+            peg_ok, expect_ok,
+            "syntax.peg unexpected Unit verdict for `{unit_src}`"
+        );
+        assert_eq!(
+            parser_ok, peg_ok,
+            "differential mismatch on Unit `{unit_src}`: syntax.peg={peg_ok}, parse_module={parser_ok} ({:?})",
             out.errors
         );
+    }
+
+    // ALL 21/31 R3 + R4 corpus programs MUST be accepted by BOTH `syntax.peg` (`Unit`) and `parse_module`!
+    let r3_r4_nums: &[u8] = &[
+        1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 19, 21, 22, 23, 24, 25, 26, 27, 28, 31,
+    ];
+    for &num in r3_r4_nums {
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|e| e.number == num)
+            .expect("corpus entry exists");
+        for path in entry.layout.all_source_files() {
+            let src = fs::read_to_string(path).expect("read corpus file");
+            let toks = lex(FileId(0), &src, &mut interner).expect("lex corpus");
+            let peg_ok = peg_r4.matches_full("Unit", &src, &toks);
+            let out = parse_module(FileId(0), &src, &mut interner);
+            assert!(peg_ok, "syntax.peg rejected corpus file {}", path.display());
+            assert!(
+                out.errors.is_empty(),
+                "parse_module rejected corpus file {}: {:?}",
+                path.display(),
+                out.errors
+            );
+        }
     }
 }
 

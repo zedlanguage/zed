@@ -152,11 +152,13 @@ impl Parser<'_> {
             && let Some(close) = self.find_matching_paren(self.pos)
             && self.tokens.get(close + 1).map(|t| t.kind) == Some(TokenKind::Arrow)
         {
-            let params = self.parse_param_list();
+            let (params, param_pats) = self.parse_param_list();
             self.bump(); // `->`
             let body = self.parse_lambda_body();
             let span = start.merge(self.prev_span());
-            return Some(self.arena.alloc_expr(Expr::Lambda { params, body }, span));
+            let id = self.arena.alloc_expr(Expr::Lambda { params, body }, span);
+            self.attach_expr_param_pats(id, &param_pats);
+            return Some(id);
         }
         None
     }

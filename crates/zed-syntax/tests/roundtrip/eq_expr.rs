@@ -2,7 +2,7 @@
 
 use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, PatId, StmtId, TypeId};
 
-use super::eq_decl::{push_decl_eq, push_params_eq, push_stmt_eq};
+use super::eq_decl::{push_decl_eq, push_expr_params_eq, push_stmt_eq};
 use super::eq_ty_pat::{push_pat_eq, push_ty_eq};
 
 #[derive(Clone, Copy)]
@@ -202,9 +202,7 @@ fn push_expr_eq(
                 return false;
             }
             work.push(EqTask::Expr(*c1, *c2));
-            a1.iter()
-                .zip(a2)
-                .all(|(x, y)| x.label == y.label && push_opt_expr(x.value, y.value, work))
+            push_expr_call_args_eq(a, e1, a1, b, e2, a2, work)
         }
         (
             Some(Expr::MethodCall {
@@ -234,9 +232,7 @@ fn push_expr_eq(
                 return false;
             }
             work.push(EqTask::Expr(*r1, *r2));
-            a1.iter()
-                .zip(a2)
-                .all(|(x, y)| x.label == y.label && push_opt_expr(x.value, y.value, work))
+            push_expr_call_args_eq(a, e1, a1, b, e2, a2, work)
         }
         (
             Some(Expr::Field {
@@ -363,7 +359,7 @@ fn push_expr_eq(
             }),
         ) => {
             work.push(EqTask::Expr(*b1, *b2));
-            push_params_eq(p1, p2, work)
+            push_expr_params_eq(a, e1, p1, b, e2, p2, work)
         }
         (
             Some(Expr::If {
@@ -457,9 +453,7 @@ fn push_expr_eq(
                 return false;
             }
             work.push(EqTask::Expr(*b1, *b2));
-            a1.iter()
-                .zip(a2)
-                .all(|(x, y)| x.label == y.label && push_opt_expr(x.value, y.value, work))
+            push_expr_call_args_eq(a, e1, a1, b, e2, a2, work)
         }
         (
             Some(Expr::For {
@@ -500,4 +494,21 @@ fn push_expr_eq(
         }
         _ => false,
     }
+}
+
+fn push_expr_call_args_eq(
+    a: &AstArena,
+    e1: ExprId,
+    a1: &[zed_syntax::ast::CallArg],
+    b: &AstArena,
+    e2: ExprId,
+    a2: &[zed_syntax::ast::CallArg],
+    work: &mut Vec<EqTask>,
+) -> bool {
+    a1.iter().zip(a2).enumerate().all(|(i, (x, y))| {
+        let idx = u32::try_from(i).unwrap_or(u32::MAX);
+        x.label == y.label
+            && a.call_arg_sort_dir(e1, idx) == b.call_arg_sort_dir(e2, idx)
+            && push_opt_expr(x.value, y.value, work)
+    })
 }

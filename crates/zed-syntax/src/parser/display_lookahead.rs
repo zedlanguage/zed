@@ -115,46 +115,83 @@ impl Parser<'_> {
     }
 
     /// Returns `true` when `tokens[open..=close]` matches a `Param` list
-    /// (`()` or comma-separated `[positional] ident [: Type] [= Expr]` items).
+    /// (`()` or comma-separated `[positional] ident [: Type] [= Expr]` or
+    /// tuple-destructuring `(Target, Target, ...) [: Type]` items).
     pub(super) fn looks_like_param_list_at(&self, open: usize, close: usize) -> bool {
         let mut i = open + 1;
         while i < close {
-            if self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Kw(Keyword::Positional)) {
+            let is_positional = self.kind_at(i) == Some(TokenKind::Kw(Keyword::Positional));
+            if is_positional {
                 i += 1;
             }
-            if !matches!(
-                self.tokens.get(i).map(|t| t.kind),
-                Some(TokenKind::Ident(_))
-            ) {
+            let is_tuple_param = !is_positional && self.kind_at(i) == Some(TokenKind::LParen);
+            if is_tuple_param {
+                let Some(inner_close) = self
+                    .find_matching_paren(i)
+                    .filter(|&c| c < close && self.looks_like_tuple_param_at(i, c))
+                else {
+                    return false;
+                };
+                i = inner_close + 1;
+            } else if matches!(self.kind_at(i), Some(TokenKind::Ident(_))) {
+                i += 1;
+            } else {
                 return false;
             }
-            i += 1;
             if i == close {
                 return true;
             }
-            match self.tokens.get(i).map(|t| t.kind) {
+            match self.kind_at(i) {
                 Some(TokenKind::Comma) => i += 1,
-                Some(TokenKind::Colon | TokenKind::Eq) => {
-                    i += 1;
-                    while i < close {
-                        match self.tokens.get(i).map(|t| t.kind) {
-                            Some(TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace) => {
-                                let Some(inner_close) = self.find_matching_paren(i) else {
-                                    return false;
-                                };
-                                i = inner_close + 1;
-                            }
-                            Some(TokenKind::Comma) => {
-                                i += 1;
-                                break;
-                            }
-                            _ => i += 1,
-                        }
-                    }
+                Some(TokenKind::Colon) => i = self.skip_param_tail_to_comma(i + 1, close),
+                Some(TokenKind::Eq) if !is_tuple_param => {
+                    i = self.skip_param_tail_to_comma(i + 1, close);
                 }
                 _ => return false,
             }
         }
         i == close
+    }
+
+    fn skip_param_tail_to_comma(&self, start: usize, close: usize) -> usize {
+        let mut i = start;
+        while i < close {
+            match self.kind_at(i) {
+                Some(TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace) => {
+                    i = self.find_matching_paren(i).map_or(close, |c| c + 1);
+                }
+                Some(TokenKind::Comma) => return i + 1,
+                _ => i += 1,
+            }
+        }
+        i
+    }
+
+    fn looks_like_tuple_param_at(&self, open: usize, close: usize) -> bool {
+        let mut counts = vec![0usize];
+        let mut expect_elem = true;
+        for i in (open + 1)..close {
+            match self.kind_at(i) {
+                Some(TokenKind::LParen) if expect_elem => counts.push(0),
+                Some(TokenKind::Ident(_) | TokenKind::Underscore) if expect_elem => {
+                    if let Some(top) = counts.last_mut() {
+                        *top += 1;
+                    }
+                    expect_elem = false;
+                }
+                Some(TokenKind::Comma) if !expect_elem => expect_elem = true,
+                Some(TokenKind::RParen) if counts.len() > 1 => {
+                    if counts.pop().unwrap_or(0) < 2 {
+                        return false;
+                    }
+                    if let Some(parent) = counts.last_mut() {
+                        *parent += 1;
+                    }
+                    expect_elem = false;
+                }
+                _ => return false,
+            }
+        }
+        counts.len() == 1 && counts[0] >= 2
     }
 }

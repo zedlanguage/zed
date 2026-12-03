@@ -38,7 +38,7 @@ impl Fmt<'_> {
                 self.push_ty(*ty, TPREC_BOUNDS);
                 self.push_char(';');
             }
-            Decl::Function { .. } | Decl::Method { .. } => self.expand_callable(decl, ind),
+            Decl::Function { .. } | Decl::Method { .. } => self.expand_callable(id, decl, ind),
             Decl::Bind {
                 local,
                 targets,
@@ -54,15 +54,15 @@ impl Fmt<'_> {
             } => self.push_indexed_def(*local, *name, keys, *value, boundaries, ind),
             Decl::Push { target, value } => self.push_push(target, *value, ind),
             Decl::Annotated { annots, decl } => {
-                for a in annots {
-                    self.push_annot(a, ind);
+                for (idx, a) in annots.iter().enumerate() {
+                    self.push_annot(id, u32::try_from(idx).unwrap_or(u32::MAX), a, ind);
                     self.push_char('\n');
                     self.push_indent(ind);
                 }
                 self.push_decl(*decl, ind);
             }
             Decl::UnitAnnot(a) => {
-                self.push_annot(a, ind);
+                self.push_annot(id, 0, a, ind);
                 self.push_char(';');
             }
             Decl::Signature { local, name, ty } => {
@@ -79,7 +79,7 @@ impl Fmt<'_> {
         }
     }
 
-    fn expand_callable(&mut self, decl: &Decl, ind: usize) {
+    fn expand_callable(&mut self, id: DeclId, decl: &Decl, ind: usize) {
         match decl {
             Decl::Function {
                 local,
@@ -93,7 +93,7 @@ impl Fmt<'_> {
                     self.push_str("local ");
                 }
                 self.push_sym(*name);
-                self.push_params(params, ind);
+                self.push_decl_params(id, params, ind);
                 if let Some(ret) = ret_ty {
                     self.push_str(" -> ");
                     self.push_ty(*ret, TPREC_BOUNDS);
@@ -116,7 +116,7 @@ impl Fmt<'_> {
                 self.push_char('.');
                 self.push_sym(*name);
                 if !params.is_empty() {
-                    self.push_params(params, ind);
+                    self.push_decl_params(id, params, ind);
                 }
                 if let Some(ret) = ret_ty {
                     self.push_str(" -> ");
@@ -246,11 +246,11 @@ impl Fmt<'_> {
         self.push_char(';');
     }
 
-    fn push_annot(&mut self, a: &Annot, ind: usize) {
+    fn push_annot(&mut self, decl_id: DeclId, annot_idx: u32, a: &Annot, ind: usize) {
         self.push_char('@');
         self.push_sym(a.name);
         if a.has_parens || !a.args.is_empty() {
-            self.push_call_args(&a.args, ind);
+            self.push_annot_call_args(decl_id, annot_idx, &a.args, ind);
         }
     }
 

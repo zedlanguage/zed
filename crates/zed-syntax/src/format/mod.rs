@@ -15,7 +15,9 @@ pub use prec::infix_operand_needs_parens;
 
 use zed_intern::{Interner, SymId};
 
-use crate::ast::{AstArena, CallArg, DeclId, ExprId, Param, PatId, StmtId, TypeArg, TypeId};
+use crate::ast::{
+    AstArena, CallArg, DeclId, ExprId, Param, PatId, SortDir, StmtId, TypeArg, TypeId,
+};
 
 pub(super) const PREC_LAMBDA: u8 = 0;
 pub(super) const PREC_ELSE: u8 = 1;
@@ -234,16 +236,34 @@ impl<'a> Fmt<'a> {
         self.push_char(')');
     }
 
-    pub(super) fn push_params(&mut self, params: &[Param], ind: usize) {
+    pub(super) fn push_expr_params(&mut self, id: ExprId, params: &[Param], ind: usize) {
+        self.push_params_with(params, ind, |arena, idx| arena.expr_param_pat(id, idx));
+    }
+
+    pub(super) fn push_decl_params(&mut self, id: DeclId, params: &[Param], ind: usize) {
+        self.push_params_with(params, ind, |arena, idx| arena.decl_param_pat(id, idx));
+    }
+
+    fn push_params_with(
+        &mut self,
+        params: &[Param],
+        ind: usize,
+        pat_at: impl Fn(&AstArena, u32) -> Option<PatId>,
+    ) {
         self.push_char('(');
         for (i, p) in params.iter().enumerate() {
             if i > 0 {
                 self.push_str(", ");
             }
-            if p.positional {
-                self.push_str("positional ");
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            if let Some(pat) = pat_at(self.arena, idx) {
+                self.push_pat(pat);
+            } else {
+                if p.positional {
+                    self.push_str("positional ");
+                }
+                self.push_sym(p.name);
             }
-            self.push_sym(p.name);
             if let Some(ty) = p.ty {
                 self.push_str(": ");
                 self.push_ty(ty, TPREC_BOUNDS);
@@ -256,13 +276,41 @@ impl<'a> Fmt<'a> {
         self.push_char(')');
     }
 
-    pub(super) fn push_call_args(&mut self, args: &[CallArg], ind: usize) {
+    pub(super) fn push_expr_call_args(&mut self, id: ExprId, args: &[CallArg], ind: usize) {
+        self.push_call_args_with(args, ind, |arena, idx| arena.call_arg_sort_dir(id, idx));
+    }
+
+    pub(super) fn push_annot_call_args(
+        &mut self,
+        decl_id: DeclId,
+        annot_idx: u32,
+        args: &[CallArg],
+        ind: usize,
+    ) {
+        self.push_call_args_with(args, ind, |arena, arg_idx| {
+            arena.annot_arg_sort_dir(decl_id, annot_idx, arg_idx)
+        });
+    }
+
+    fn push_call_args_with(
+        &mut self,
+        args: &[CallArg],
+        ind: usize,
+        dir_at: impl Fn(&AstArena, u32) -> Option<SortDir>,
+    ) {
         self.push_char('(');
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {
                 self.push_str(", ");
             }
-            if let Some(label) = arg.label {
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            if let Some(dir) = dir_at(self.arena, idx) {
+                self.push_str(dir.as_str());
+                if let Some(val) = arg.value {
+                    self.push_char(' ');
+                    self.push_expr(val, PREC_LAMBDA, ind, false);
+                }
+            } else if let Some(label) = arg.label {
                 self.push_sym(label);
                 self.push_char(':');
                 if let Some(val) = arg.value {

@@ -1,7 +1,7 @@
 //! Primary and composite expression parsing (literals, tuples, arrays, records,
 //! blocks, `if`, `match`, `for` comprehensions, and operator functions).
 
-use crate::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, ForGen, MatchArm, StringPart};
+use crate::ast::{BinOp, BindTarget, Expr, ExprId, ForGen, MatchArm, StringPart};
 use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
@@ -284,36 +284,6 @@ impl Parser<'_> {
         };
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::For { gens, guard, body }, span)
-    }
-
-    pub(crate) fn parse_call_args(&mut self) -> Vec<CallArg> {
-        let open_span = self.bump().span; // `(`
-        let mut args = Vec::new();
-        while !self.at(TokenKind::RParen) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let arg_start = self.current().span;
-            let (label, value) = if matches!(self.peek(), TokenKind::Ident(_))
-                && self.peek_at(1) == TokenKind::Colon
-            {
-                let sym = self.expect_ident("argument name").map(|(s, _)| s);
-                self.bump(); // `:`
-                let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
-                    None
-                } else {
-                    Some(self.parse_expr())
-                };
-                (sym, val)
-            } else {
-                (None, Some(self.parse_expr()))
-            };
-            let span = arg_start.merge(self.prev_span());
-            args.push(CallArg { label, value, span });
-            if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
-                break;
-            }
-        }
-        self.expect_close("(", open_span, TokenKind::RParen);
-        args
     }
 
     pub(crate) fn eat_ident_word(&mut self, word: &str) -> bool {

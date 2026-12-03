@@ -618,6 +618,32 @@ fn zed_syntax_scaling_suite() {
     .unwrap();
     report_and_assert(&same_line_triple_rep);
 
+    // Nested tuple-destructuring lambda params + `asc`/`desc` `SortArg` calls (`64 -> 512`)
+    // must parse and format in O(N log N) or better with linear heap allocation.
+    let tuple_sort_rep = check_scaling(
+        "zed_syntax_tuple_params_and_sort_args",
+        64,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 96);
+            for i in 0..n {
+                src.push_str(&format!(
+                    "f{i}(es: [int]) = es.sort(desc e -> e, asc).foldl((0, 0), (((s, b), _), x) -> (s + x, b));\n"
+                ));
+            }
+            src
+        },
+        |src| {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
+            black_box((parsed, text, interner))
+        },
+    )
+    .unwrap();
+    report_and_assert(&tuple_sort_rep);
+
     // Negative control: quadratic string scan workload MUST fail the scaling check.
     let quad_ctrl = check_scaling(
         "zed_syntax_quadratic_negative_control",

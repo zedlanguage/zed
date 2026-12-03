@@ -20,7 +20,7 @@ pub use decl::{
 };
 pub use expr::{
     BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind,
-    RecordField, StringPart, UnaryOp,
+    RecordField, SortDir, StringPart, UnaryOp,
 };
 pub use gen_ast::{
     BoundaryItem, FrameLookbackSite, GenVarUpdate, GenVarUpdateKind, IndexKey, InitTarget,
@@ -68,6 +68,10 @@ pub struct AstArena {
     any_tuple_types: Vec<TypeId>,
     any_payload_atoms: Vec<TypeId>,
     type_bounds: Vec<(TypeId, Vec<TypeBound>)>,
+    call_arg_sort_dirs: Vec<((ExprId, u32), SortDir)>,
+    annot_arg_sort_dirs: Vec<((DeclId, u32, u32), SortDir)>,
+    expr_param_pats: Vec<((ExprId, u32), PatId)>,
+    decl_param_pats: Vec<((DeclId, u32), PatId)>,
 }
 
 impl AstArena {
@@ -91,6 +95,10 @@ impl AstArena {
             any_tuple_types: Vec::new(),
             any_payload_atoms: Vec::new(),
             type_bounds: Vec::new(),
+            call_arg_sort_dirs: Vec::new(),
+            annot_arg_sort_dirs: Vec::new(),
+            expr_param_pats: Vec::new(),
+            decl_param_pats: Vec::new(),
         }
     }
 
@@ -271,6 +279,77 @@ impl AstArena {
             .binary_search_by_key(&id, |&(tid, _)| tid)
             .ok()
             .map(|idx| self.type_bounds[idx].1.as_slice())
+    }
+
+    /// Attaches a [`SortDir`] (`asc` / `desc`) to argument `arg_idx` of call expression `expr`.
+    pub fn set_call_arg_sort_dir(&mut self, expr: ExprId, arg_idx: u32, dir: SortDir) {
+        insert_sorted_kv(&mut self.call_arg_sort_dirs, (expr, arg_idx), dir);
+    }
+
+    /// Returns the [`SortDir`] attached to argument `arg_idx` of call expression `expr`, if any.
+    #[must_use]
+    pub fn call_arg_sort_dir(&self, expr: ExprId, arg_idx: u32) -> Option<SortDir> {
+        self.call_arg_sort_dirs
+            .binary_search_by_key(&(expr, arg_idx), |&(k, _)| k)
+            .ok()
+            .map(|idx| self.call_arg_sort_dirs[idx].1)
+    }
+
+    /// Attaches a [`SortDir`] (`asc` / `desc`) to argument `arg_idx` of annotation `annot_idx` on `decl`.
+    pub fn set_annot_arg_sort_dir(
+        &mut self,
+        decl: DeclId,
+        annot_idx: u32,
+        arg_idx: u32,
+        dir: SortDir,
+    ) {
+        insert_sorted_kv(
+            &mut self.annot_arg_sort_dirs,
+            (decl, annot_idx, arg_idx),
+            dir,
+        );
+    }
+
+    /// Returns the [`SortDir`] attached to argument `arg_idx` of annotation `annot_idx` on `decl`, if any.
+    #[must_use]
+    pub fn annot_arg_sort_dir(
+        &self,
+        decl: DeclId,
+        annot_idx: u32,
+        arg_idx: u32,
+    ) -> Option<SortDir> {
+        self.annot_arg_sort_dirs
+            .binary_search_by_key(&(decl, annot_idx, arg_idx), |&(k, _)| k)
+            .ok()
+            .map(|idx| self.annot_arg_sort_dirs[idx].1)
+    }
+
+    /// Attaches a tuple-destructuring parameter [`PatId`] to parameter `param_idx` of lambda `expr`.
+    pub fn set_expr_param_pat(&mut self, expr: ExprId, param_idx: u32, pat: PatId) {
+        insert_sorted_kv(&mut self.expr_param_pats, (expr, param_idx), pat);
+    }
+
+    /// Returns the tuple-destructuring parameter [`PatId`] for parameter `param_idx` of lambda `expr`.
+    #[must_use]
+    pub fn expr_param_pat(&self, expr: ExprId, param_idx: u32) -> Option<PatId> {
+        self.expr_param_pats
+            .binary_search_by_key(&(expr, param_idx), |&(k, _)| k)
+            .ok()
+            .map(|idx| self.expr_param_pats[idx].1)
+    }
+
+    /// Attaches a tuple-destructuring parameter [`PatId`] to parameter `param_idx` of callable `decl`.
+    pub fn set_decl_param_pat(&mut self, decl: DeclId, param_idx: u32, pat: PatId) {
+        insert_sorted_kv(&mut self.decl_param_pats, (decl, param_idx), pat);
+    }
+
+    /// Returns the tuple-destructuring parameter [`PatId`] for parameter `param_idx` of callable `decl`.
+    #[must_use]
+    pub fn decl_param_pat(&self, decl: DeclId, param_idx: u32) -> Option<PatId> {
+        self.decl_param_pats
+            .binary_search_by_key(&(decl, param_idx), |&(k, _)| k)
+            .ok()
+            .map(|idx| self.decl_param_pats[idx].1)
     }
 
     /// Returns total allocated expression nodes.

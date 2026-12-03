@@ -12,6 +12,7 @@ mod expr_postfix;
 mod expr_primary;
 #[path = "gen.rs"]
 mod gen_parse;
+mod param_arg;
 mod pat;
 mod recover;
 mod stmt;
