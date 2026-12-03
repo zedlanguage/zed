@@ -368,9 +368,10 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
     // SAFETY: `ctx` and `atoms` are live for the duration of these calls.
     unsafe {
         let bin = move |op: PrimOp, a: Word, b: Word| {
+            let code = prim_opcode(op).expect("scalar binary PrimOp");
             zed_jit_prim_binary(
                 ctx,
-                prim_opcode(op),
+                code,
                 atoms,
                 a.tag(),
                 a.payload_bits(),
@@ -441,7 +442,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
         assert_eq!(
             crate::rt_arith::zed_jit_prim_unary(
                 ctx,
-                prim_opcode(PrimOp::Neg),
+                prim_opcode(PrimOp::Neg).expect("Neg opcode"),
                 atoms,
                 Word::int(3).tag(),
                 3
@@ -451,7 +452,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
         assert_eq!(
             crate::rt_arith::zed_jit_prim_unary(
                 ctx,
-                prim_opcode(PrimOp::Abs),
+                prim_opcode(PrimOp::Abs).expect("Abs opcode"),
                 atoms,
                 Word::int(-3).tag(),
                 (-3i64) as u64
@@ -461,7 +462,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
         assert_eq!(
             crate::rt_arith::zed_jit_prim_unary(
                 ctx,
-                prim_opcode(PrimOp::Not),
+                prim_opcode(PrimOp::Not).expect("Not opcode"),
                 atoms,
                 Word::bool(true).tag(),
                 1
@@ -471,7 +472,7 @@ fn rt_arith_covers_negative_bigint_malformed_rat_and_f64_bool_ops() {
         assert_eq!(
             crate::rt_arith::zed_jit_prim_unary(
                 ctx,
-                prim_opcode(PrimOp::BitNot),
+                prim_opcode(PrimOp::BitNot).expect("BitNot opcode"),
                 atoms,
                 Word::int(0).tag(),
                 0

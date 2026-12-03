@@ -5,8 +5,9 @@ use zed_span::Span;
 use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind, Type as AstType};
 use zed_types::{TypeNode, is_subtype};
 
+use crate::coll_ops::CollectionOp;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
-use crate::elab::kernel_bridge_coll::{enter_kcoll_op, run_kcoll_step};
+use crate::elab::kernel_bridge_coll::{KCollStep, enter_kcoll_op, run_kcoll_step};
 use crate::elab::kernel_bridge_flow::{
     enter_kblock, enter_kcall, enter_klambda, enter_kselected_call, finish_kblock, finish_kcall,
 };
@@ -103,15 +104,22 @@ fn lower_kcoll_expr(
     work: &mut Vec<KStep>,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
+    let is_array = matches!(expr, Expr::Array(_));
     match expr {
         Expr::Tuple(items) if items.is_empty() => {
             vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
             Ok(())
         }
         Expr::Tuple(items) | Expr::Array(items) => {
-            work.push(KStep::FinishTuple {
-                count: items.len(),
-                span,
+            let count = items.len();
+            work.push(if is_array {
+                KStep::Coll(KCollStep::Op {
+                    op: CollectionOp::SeqMake,
+                    count,
+                    span,
+                })
+            } else {
+                KStep::FinishTuple { count, span }
             });
             work.push(KStep::PopNonTail);
             for &it in items.iter().rev() {

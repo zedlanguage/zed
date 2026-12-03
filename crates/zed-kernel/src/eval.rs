@@ -320,6 +320,9 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     });
                     return Ok(StepTarget::Eval(*idx_tid));
                 }
+                if args.is_empty() && *prim == Prim::SeqMake {
+                    return Ok(StepTarget::Apply(self.make_pvec(Vec::new())));
+                }
                 start_seq(SeqKind::Prim(*prim), args, frames)
             }
             _ => self.step_eval_control(tid, term, frames),

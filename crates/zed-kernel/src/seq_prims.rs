@@ -9,6 +9,7 @@ use zed_num::Int;
 
 use crate::coll_prims::{propagate_args, take_n};
 use crate::coll_seq_prims::{eval_array_prim, eval_bytes_prim, eval_range_slice};
+use crate::diff_eq::empty_range_summary_identity;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
 use crate::reduce::fold_values_prim;
@@ -41,7 +42,7 @@ impl EvalSession<'_, '_> {
         args: Vec<Value>,
     ) -> Result<EvalOutcome, EvalBreak> {
         match prim {
-            Prim::SeqMake => Ok(EvalOutcome::Value(Value::Tuple(args))),
+            Prim::SeqMake => Ok(EvalOutcome::Value(self.make_pvec(args))),
             Prim::SeqConcat => {
                 eval_array_prim(&mut self.families, Prim::ArrayConcat, args, self.atoms)
                     .map(EvalOutcome::Value)
@@ -98,7 +99,7 @@ impl EvalSession<'_, '_> {
             return Ok(coll);
         }
         let elems = self.extract_ordered_elems(Prim::SeqOrderedValues, "orderedValues", coll)?;
-        Ok(Value::Tuple(elems))
+        Ok(self.make_pvec(elems))
     }
 
     fn eval_seq_slice(&mut self, args: Vec<Value>) -> Result<Value, EvalBreak> {
@@ -143,12 +144,21 @@ impl EvalSession<'_, '_> {
         }
         let elems = self.extract_ordered_elems(prim, "slice", seq)?;
         let (lo, hi) = clamp_range_bounds(&lo_val, &hi_val, elems.len(), prim)?;
-        Ok(Value::Tuple(elems[lo..hi].to_vec()))
+        Ok(self.make_pvec(elems[lo..hi].to_vec()))
     }
 
     fn eval_seq_range_summary(&mut self, args: Vec<Value>) -> Result<Value, EvalBreak> {
         let prim = Prim::SeqRangeSummary;
-        let [seq, a1, a2] = take_n::<3>(args, prim)?;
+        let mut it = args.into_iter();
+        let (Some(seq), Some(a1), Some(a2)) = (it.next(), it.next(), it.next()) else {
+            return Err(KernelError::TypeMismatch { prim }.into());
+        };
+        let carrier_hint = match (it.next(), it.next()) {
+            (None, _) => 0,
+            (Some(v), None) => u8::try_from(expect_i64(&v, prim)?)
+                .map_err(|_| KernelError::TypeMismatch { prim })?,
+            _ => return Err(KernelError::TypeMismatch { prim }.into()),
+        };
         if seq.is_atom() || a1.is_atom() || a2.is_atom() {
             let seq_ok = is_sliceable(&self.families, &seq);
             let a1_ok = matches!(a1, Value::Int(_) | Value::Range(_));
@@ -165,7 +175,8 @@ impl EvalSession<'_, '_> {
         let (lo, hi) = clamp_range_bounds(&lo_val, &hi_val, elems.len(), prim)?;
         let slice = elems[lo..hi].to_vec();
         if slice.is_empty() {
-            return Ok(Value::Int(Int::zero()));
+            return empty_range_summary_identity(&elems, carrier_hint, prim)
+                .map_err(EvalBreak::Err);
         }
         fold_values_prim(
             Prim::Add,
@@ -174,18 +185,22 @@ impl EvalSession<'_, '_> {
             FoldPolicy::CanonicalTree,
             self.atoms,
         )
-        .map_err(EvalBreak::Err)
+        .map_err(|err| match err {
+            KernelError::TypeMismatch { .. } => EvalBreak::Err(KernelError::TypeMismatch { prim }),
+            other => EvalBreak::Err(other),
+        })
     }
 
     fn eval_seq_sort(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
         let prim = Prim::SeqSort;
-        if args.len() < 2 || args.len() > 3 {
+        let mut it = args.into_iter();
+        let (Some(coll), Some(flags_val)) = (it.next(), it.next()) else {
+            return Err(KernelError::TypeMismatch { prim }.into());
+        };
+        let key_fn = it.next();
+        if it.next().is_some() {
             return Err(KernelError::TypeMismatch { prim }.into());
         }
-        let mut it = args.into_iter();
-        let coll = it.next().ok_or(KernelError::TypeMismatch { prim })?;
-        let flags_val = it.next().ok_or(KernelError::TypeMismatch { prim })?;
-        let key_fn = it.next();
         let flags = expect_i64(&flags_val, prim)?;
         if (flags & SORT_FLAG_ELIDE_NOOP) != 0 {
             return Ok(EvalOutcome::Value(coll));
@@ -226,11 +241,13 @@ impl EvalSession<'_, '_> {
                 if key.is_atom() {
                     return Ok(EvalOutcome::Value(key));
                 }
+                let key = self.normalize_key_if_lazy(key)?;
                 keyed.push((key, elem));
             }
         } else {
             for elem in elems {
-                keyed.push((elem.clone(), elem));
+                let key = self.normalize_key_if_lazy(elem.clone())?;
+                keyed.push((key, elem));
             }
         }
         keyed.sort_by(|(ka, _), (kb, _)| {
@@ -238,7 +255,7 @@ impl EvalSession<'_, '_> {
             if desc { ord.reverse() } else { ord }
         });
         let out = keyed.into_iter().map(|(_, e)| e).collect();
-        Ok(EvalOutcome::Value(Value::Tuple(out)))
+        Ok(EvalOutcome::Value(self.make_pvec(out)))
     }
 
     fn eval_seq_reverse_only(&mut self, prim: Prim, mut coll: Value) -> Result<Value, EvalBreak> {
@@ -260,7 +277,7 @@ impl EvalSession<'_, '_> {
             other => {
                 let mut elems = self.extract_ordered_elems(prim, "reverse", other)?;
                 elems.reverse();
-                Ok(Value::Tuple(elems))
+                Ok(self.make_pvec(elems))
             }
         }
     }
@@ -302,42 +319,49 @@ impl EvalSession<'_, '_> {
             if key.is_atom() {
                 return Ok(EvalOutcome::Value(key));
             }
+            let key = self.normalize_key_if_lazy(key)?;
             if let Some(ref prev) = cur_key
                 && self.cmp_keys(prev, &key) == Ordering::Equal
             {
                 cur_run.push(elem);
             } else {
                 if !cur_run.is_empty() {
-                    chunks.push(Value::Tuple(std::mem::take(&mut cur_run)));
+                    let run = std::mem::take(&mut cur_run);
+                    chunks.push(self.make_pvec(run));
                 }
                 cur_key = Some(key);
                 cur_run.push(elem);
             }
         }
         if !cur_run.is_empty() {
-            chunks.push(Value::Tuple(cur_run));
+            chunks.push(self.make_pvec(cur_run));
         }
-        Ok(EvalOutcome::Value(Value::Tuple(chunks)))
+        Ok(EvalOutcome::Value(self.make_pvec(chunks)))
     }
 
     fn eval_seq_slice_by_key(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
         let prim = Prim::SeqSliceByKey;
-        if args.len() < 3 || args.len() > 5 {
+        let mut it = args.into_iter();
+        let (Some(coll), Some(flags_val)) = (it.next(), it.next()) else {
+            return Err(KernelError::TypeMismatch { prim }.into());
+        };
+        let rest: Vec<Value> = it.collect();
+        if rest.is_empty() || rest.len() > 3 {
             return Err(KernelError::TypeMismatch { prim }.into());
         }
-        let mut it = args.into_iter();
-        let coll = it.next().ok_or(KernelError::TypeMismatch { prim })?;
-        let flags_val = it.next().ok_or(KernelError::TypeMismatch { prim })?;
         let flags = expect_i64(&flags_val, prim)?;
-        let rest: Vec<Value> = it.collect();
         if let Some(atom_res) = check_slice_by_key_atoms(&coll, &rest, self.atoms) {
             return Ok(EvalOutcome::Value(atom_res));
         }
         let has_key_fn = (flags & SLICE_KEY_FLAG_HAS_KEY_FN) != 0;
         let is_range = (flags & SLICE_KEY_FLAG_RANGE_ARG) != 0;
         let inclusive_hi = (flags & SLICE_KEY_FLAG_INCLUSIVE_HI) != 0;
-        let (bounds, key_fn) =
+        let (mut bounds, key_fn) =
             parse_key_slice_args(rest, has_key_fn, is_range, inclusive_hi, prim)?;
+        bounds.lo = self.normalize_key_if_lazy(bounds.lo)?;
+        if let Some(hi) = bounds.hi.take() {
+            bounds.hi = Some(self.normalize_key_if_lazy(hi)?);
+        }
         let is_map_like = matches!(coll, Value::Family(_))
             || matches!(coll, Value::Lazy(fid) if self.families.pvec_root(fid).is_none() && self.families.pbytes_root(fid).is_none());
         if is_map_like && key_fn.is_none() {
@@ -369,18 +393,18 @@ impl EvalSession<'_, '_> {
                             if v.is_atom() {
                                 return Ok(EvalOutcome::Value(v));
                             }
-                            v
+                            self.normalize_key_if_lazy(v)?
                         }
                         dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
                     }
                 }
-                None => elem.clone(),
+                None => self.normalize_key_if_lazy(elem.clone())?,
             };
             if self.key_in_bounds(&key, &bounds) {
                 out.push(elem);
             }
         }
-        Ok(EvalOutcome::Value(Value::Tuple(out)))
+        Ok(EvalOutcome::Value(self.make_pvec(out)))
     }
 
     fn key_in_bounds(&self, key: &Value, bounds: &KeySliceBounds) -> bool {

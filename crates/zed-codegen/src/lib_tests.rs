@@ -537,23 +537,13 @@ fn archive_key_tracks_nested_sources_cargo_lock_and_crate_manifests() {
     fs::write(dir.join("crates/zed-rt/src/lib.rs"), "").unwrap();
     fs::write(dir.join("crates/zed-num/src/lib.rs"), "").unwrap();
     fs::write(dir.join("crates/zed-num/src/float/sub.rs"), "fn a() {}").unwrap();
-    for f in [
-        "rt_shims.rs",
-        "rt_atoms.rs",
-        "rt_arith.rs",
-        "rt_cmp.rs",
-        "rt_coll.rs",
-        "rt_coll_seq.rs",
-        "rt_coll_map.rs",
-        "rt_restitute.rs",
-        "rt_join_seq.rs",
-        "rt_join_seq_ops.rs",
-        "rt_join_scan.rs",
-        "rt_join_scan_par.rs",
-        "rt_join_ops.rs",
-        "rt_join_nway.rs",
-    ] {
-        fs::write(dir.join("crates/zed-codegen/src").join(f), "").unwrap();
+    for name in crate::rt_archive_src::ARCHIVE_RT_MODULES {
+        fs::write(
+            dir.join("crates/zed-codegen/src")
+                .join(format!("{name}.rs")),
+            "",
+        )
+        .unwrap();
     }
     let k0 = crate::rt_archive::compute_archive_key(&dir, b"rustc 1.0", "toml", "lib").unwrap();
     fs::write(dir.join("crates/zed-num/src/float/sub.rs"), "fn b() {}").unwrap();

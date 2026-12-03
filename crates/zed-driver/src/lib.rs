@@ -30,6 +30,7 @@ pub mod agent_targets;
 pub mod agent_view;
 pub mod diag_bridge;
 pub mod oracle;
+pub mod oracle_opt;
 mod oracle_port;
 pub mod pin_ops;
 pub mod pin_workflow;
@@ -103,9 +104,9 @@ pub use diag_bridge::{
     resolve_errors_to_docs, syntax_errors_to_docs,
 };
 pub use oracle::{
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport,
-    inspect_compiled_function, verify_differential, verify_native_parity,
-    verify_port_replay_parity,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
+    R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,
+    verify_differential, verify_native_parity, verify_port_replay_parity,
 };
 pub use pin_ops::{
     PinReport, collect_package_byte_entries, compute_package_bytes_digest, splice_inline_hash_pins,

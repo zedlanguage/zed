@@ -32,6 +32,7 @@ pub mod rt_coll_map;
 pub mod rt_coll_seq;
 #[cfg(test)]
 mod rt_coll_tests;
+pub mod rt_discard;
 #[cfg(test)]
 mod rt_join_edge_tests;
 pub mod rt_join_nway;
@@ -44,6 +45,7 @@ pub mod rt_join_scan_par;
 mod rt_join_scan_tests;
 pub mod rt_join_seq;
 pub mod rt_join_seq_ops;
+pub mod rt_join_summary;
 #[cfg(test)]
 mod rt_join_tests;
 #[cfg(test)]
@@ -51,6 +53,9 @@ mod rt_oom_tests;
 pub mod rt_owned;
 #[cfg(test)]
 mod rt_record_tests;
+pub mod rt_remap;
+#[cfg(test)]
+mod rt_remap_tests;
 pub mod rt_restitute;
 #[cfg(test)]
 mod rt_restitute_tests;
@@ -102,6 +107,7 @@ pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_
 pub use rt_archive::{
     RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, ensure_runtime_archive,
 };
+pub use rt_archive_src::ARCHIVE_RT_MODULES;
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 
 /// Code generation or linking error.

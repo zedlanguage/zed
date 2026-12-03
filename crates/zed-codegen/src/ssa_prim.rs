@@ -23,36 +23,56 @@ use crate::ssa_coll::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_restitute::has_dismantle_take;
 
-/// Encodes a [`PrimOp`] into a compact C-ABI `u32` opcode for runtime dispatch.
-#[must_use]
-pub const fn prim_opcode(op: PrimOp) -> u32 {
-    match op {
-        PrimOp::Add => 1,
-        PrimOp::Sub => 2,
-        PrimOp::Mul => 3,
-        PrimOp::Div => 4,
-        PrimOp::Mod => 5,
-        PrimOp::Neg => 6,
-        PrimOp::Abs => 7,
-        PrimOp::Pow => 8,
-        PrimOp::Eq => 9,
-        PrimOp::Ne => 10,
-        PrimOp::Lt => 11,
-        PrimOp::Le => 12,
-        PrimOp::Gt => 13,
-        PrimOp::Ge => 14,
-        PrimOp::And => 15,
-        PrimOp::Or => 16,
-        PrimOp::Not => 17,
-        PrimOp::Xor => 18,
-        PrimOp::BitAnd => 19,
-        PrimOp::BitOr => 20,
-        PrimOp::BitXor => 21,
-        PrimOp::BitNot => 22,
-        PrimOp::Shl => 23,
-        PrimOp::Shr => 24,
-        _ => 0,
-    }
+/// Encodes a scalar/boxed [`PrimOp`] into its compact C-ABI `u32` opcode for
+/// runtime dispatch, returning [`CodegenError::Backend`] for any non-scalar
+/// primitive that must be lowered by a dedicated SSA emitter (wildcard-free).
+pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
+    use PrimOp as P;
+    let code = match op {
+        P::Add => Some(1),
+        P::Sub => Some(2),
+        P::Mul => Some(3),
+        P::Div => Some(4),
+        P::Mod => Some(5),
+        P::Neg => Some(6),
+        P::Abs => Some(7),
+        P::Pow => Some(8),
+        P::Eq => Some(9),
+        P::Ne => Some(10),
+        P::Lt => Some(11),
+        P::Le => Some(12),
+        P::Gt => Some(13),
+        P::Ge => Some(14),
+        P::And => Some(15),
+        P::Or => Some(16),
+        P::Not => Some(17),
+        P::Xor => Some(18),
+        P::BitAnd => Some(19),
+        P::BitOr => Some(20),
+        P::BitXor => Some(21),
+        P::BitNot => Some(22),
+        P::Shl => Some(23),
+        P::Shr => Some(24),
+        P::TupleMake | P::TupleGet(_) | P::ArrayMake | P::ArrayGet | P::ArrayLen => None,
+        P::ArraySlice | P::AtomWrap(_) | P::AtomTag | P::AtomPayload | P::AtomIs(_) => None,
+        P::IsAnyAtom | P::RecordMake | P::RecordGet(_) | P::RecordWith(_) => None,
+        P::ArrayPush | P::ArrayPop | P::ArraySet | P::ArrayConcat => None,
+        P::MapMake | P::MapGet | P::MapSet | P::MapRemove | P::MapLen => None,
+        P::MapContains | P::MapKeys | P::MapValues | P::SetMake | P::SetInsert => None,
+        P::SetRemove | P::SetContains | P::SetLen | P::SetUnion | P::SetInter => None,
+        P::SetDiff | P::BytesMake | P::BytesLen | P::BytesGet | P::BytesSlice => None,
+        P::BytesConcat | P::RangeMake { .. } | P::RangeMakeOpen | P::RangeLen => None,
+        P::RangeGet | P::RangeContains | P::RangeSlice | P::Reindex | P::Group => None,
+        P::Discard | P::MapInverse | P::MapImage | P::Classes | P::SeqMake => None,
+        P::SeqConcat | P::SeqSlice | P::SeqSliceByKey | P::SeqSort | P::SeqChunkBy => None,
+        P::SeqRangeSummary | P::SeqOrderedValues | P::PrefixScan | P::Join3 => None,
+        P::JoinDiff | P::JoinNWay => None,
+    };
+    code.ok_or_else(|| {
+        CodegenError::Backend(format!(
+            "unhandled non-scalar PrimOp in scalar runtime dispatch: {op:?}"
+        ))
+    })
 }
 
 /// Emits a folded [`ConstScalar`] directly into `target` representation.
@@ -183,7 +203,7 @@ pub fn emit_prim<M: Module>(
             if let Some(res) = try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)
             {
                 res
-            } else if let Some(res) = try_emit_r3_join_prim(fl, op, inputs, out_repr) {
+            } else if let Some(res) = try_emit_r3_join_prim(fl, nid, op, inputs, out_repr) {
                 res
             } else {
                 emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?
@@ -240,7 +260,7 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     if let Some(fast) = try_emit_unboxed_fast_path(fl, op, &vals, opt) {
         return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
-    let raw_op = prim_opcode(op)
+    let raw_op = prim_opcode(op)?
         | if is_f32_boxed_op(fl, nid, op, inputs) {
             F32_OP_FLAG
         } else {

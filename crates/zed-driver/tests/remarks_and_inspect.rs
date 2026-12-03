@@ -318,9 +318,39 @@ fn driver_inspect_compiled_function_source_file_and_reports() -> TestRes {
         "unexpected call in unboxed add_f64 vcode:\n{add_vc}"
     );
 
-    // 3. Whole-module inspection + plain/JSON report rendering for both Clif and VCode.
+    // 3. Whole-module inspection + per-function contification attribution + plain/JSON reports.
     let all_vcode = inspect_compiled_source("rich.zed", OPT_RICH_SOURCE, None, &cfg_vcode)?;
     assert!(all_vcode.len() >= 5);
+    let add_fast_info = all_vcode
+        .iter()
+        .find(|f| f.name == "add_fast")
+        .ok_or("missing add_fast")?;
+    let contify_info = all_vcode
+        .iter()
+        .find(|f| f.name == "contify_pick")
+        .ok_or("missing contify_pick")?;
+    assert_eq!(
+        add_fast_info.opt_stats.contified_lambdas, 0,
+        "add_fast must not inherit module-wide contified_lambdas"
+    );
+    assert_eq!(
+        tail_a.opt_stats.contified_lambdas, 0,
+        "sum_tail must not inherit module-wide contified_lambdas"
+    );
+    assert_eq!(
+        contify_info.opt_stats.contified_lambdas, 1,
+        "contify_pick must attribute its own contified lambda"
+    );
+    // Verify R_OPT_CONTIFY remarks attribute strictly to contify_pick (never add_fast or sum_tail).
+    let unit_rich = compile_source("rich.zed", OPT_RICH_SOURCE, CompileConfig::default())?;
+    let contify_remarks: Vec<_> =
+        collect_unit_opt_remarks(&unit_rich, OptLevel::Speed, true, RemarkFilter::TailCall)?
+            .into_iter()
+            .filter(|d| d.code.as_ref() == "R_OPT_CONTIFY")
+            .collect();
+    assert_eq!(contify_remarks.len(), 1);
+    assert!(contify_remarks[0].headline.contains("in `contify_pick`"));
+    assert!(!contify_remarks[0].headline.contains("in `add_fast`"));
     let plain_vcode = render_inspect_report(&all_vcode, EmitKind::VCode, false);
     assert!(plain_vcode.contains("; fn sum_tail (emit=vcode"));
     let json_vcode = render_inspect_report(&all_vcode, EmitKind::VCode, true);

@@ -12,15 +12,15 @@ use zed_rt::join::{
     leapfrog_join_pam_by_budgeted, range_algebra_difference, range_algebra_intersect,
     range_algebra_union,
 };
-use zed_rt::{ObjTag, PamBudget, PamError, PamTree, RtContext, SizeOnly, Word, builtin_atom};
+use zed_rt::{PamBudget, PamError, PamTree, RtContext, SizeOnly, Word, builtin_atom};
 
 use crate::abi_map::AtomTable;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
 use crate::rt_join_ops::{HeapWordOrd, pam_budget_from_heap};
 use crate::rt_join_seq::{
-    closure_arity, cmp_words_canon, extract_seq_words, extract_sorted_kv, invoke_closure_borrowed,
+    cmp_words_canon, conv_err_word, extract_seq_words_res, extract_sorted_kv_res,
 };
-use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
+use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw};
 
 const NWAY_JOIN_INNER: i64 = 0;
 const NWAY_ZIP: i64 = 1;
@@ -83,8 +83,9 @@ unsafe fn eval_leapfrog_nway(
         {
             let ord = HeapWordOrd(c);
             for &coll in colls {
-                let Some(kvs) = extract_sorted_kv(c, coll) else {
-                    return Word::atom(at.type_mismatch);
+                let kvs = match extract_sorted_kv_res(c, coll) {
+                    Ok(kvs) => kvs,
+                    Err(err) => return conv_err_word(at, err),
                 };
                 let Ok(tree) = PamTree::<Word, Word, SizeOnly>::from_sorted_checked_by_budgeted(
                     &ord,
@@ -167,11 +168,13 @@ unsafe fn eval_interval_overlap(
         if colls.len() != 2 {
             return Word::atom(at.arity_mismatch);
         }
-        let (Some(li), Some(ri)) = (
-            extract_seq_words(c, colls[0]),
-            extract_seq_words(c, colls[1]),
-        ) else {
-            return Word::atom(at.type_mismatch);
+        let li = match extract_seq_words_res(c, colls[0]) {
+            Ok(xs) => xs,
+            Err(err) => return conv_err_word(at, err),
+        };
+        let ri = match extract_seq_words_res(c, colls[1]) {
+            Ok(xs) => xs,
+            Err(err) => return conv_err_word(at, err),
         };
         let (Some(l_triples), Some(r_triples)) = (parse_triples(c, &li), parse_triples(c, &ri))
         else {
@@ -216,11 +219,13 @@ unsafe fn eval_range_algebra_join(
         if colls.len() != 2 {
             return Word::atom(at.arity_mismatch);
         }
-        let (Some(li), Some(ri)) = (
-            extract_seq_words(c, colls[0]),
-            extract_seq_words(c, colls[1]),
-        ) else {
-            return Word::atom(at.type_mismatch);
+        let li = match extract_seq_words_res(c, colls[0]) {
+            Ok(xs) => xs,
+            Err(err) => return conv_err_word(at, err),
+        };
+        let ri = match extract_seq_words_res(c, colls[1]) {
+            Ok(xs) => xs,
+            Err(err) => return conv_err_word(at, err),
         };
         let (Some(l_pairs), Some(r_pairs)) = (parse_pairs(c, &li), parse_pairs(c, &ri)) else {
             return Word::atom(at.type_mismatch);
@@ -274,7 +279,7 @@ unsafe fn parse_triples(c: &RtContext, items: &[Word]) -> Option<Vec<(Word, Word
     unsafe {
         let mut out = Vec::with_capacity(items.len());
         for &it in items {
-            let xs = extract_seq_words(c, it)?;
+            let xs = extract_seq_words_res(c, it).ok()?;
             if xs.len() != 3 {
                 return None;
             }
@@ -290,7 +295,7 @@ unsafe fn parse_pairs(c: &RtContext, items: &[Word]) -> Option<Vec<(Word, Word)>
     unsafe {
         let mut out = Vec::with_capacity(items.len());
         for &it in items {
-            let xs = extract_seq_words(c, it)?;
+            let xs = extract_seq_words_res(c, it).ok()?;
             if xs.len() != 2 {
                 return None;
             }
@@ -350,68 +355,5 @@ unsafe fn build_interval_tree(
     }
 }
 
-/// Evaluates `PrimOp::Discard` (`filter` / `where`) on `PSet`, `PMap`, `PamSeq`, `Array`, `PVec`.
-#[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for Discard / filter")]
-pub(crate) unsafe extern "C" fn zed_jit_seq_filter_owned(
-    ctx: *mut RtContext,
-    atoms: *const AtomTable,
-    ct: u64,
-    cp: u64,
-    ft: u64,
-    fp: u64,
-) -> Word {
-    // SAFETY: Caller passes valid `ctx`, `atoms`, and borrowed `coll`/`pred_fn`.
-    unsafe {
-        let (coll, pred) = (Word::from_raw_parts(ct, cp), Word::from_raw_parts(ft, fp));
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(merged) = propagate_borrowed_atoms(c, at, &[coll, pred]) {
-            return merged;
-        }
-        let Ok(hdr) = c.heap.header(coll) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let two_arg = closure_arity(c, pred) == Some(2);
-        if hdr.tag == ObjTag::PSet {
-            let items = c.heap.pset_to_vec(coll).unwrap_or_default();
-            let mut kept = Vec::new();
-            for x in items {
-                let r = if two_arg {
-                    invoke_closure_borrowed(c, at, pred, &[x, x])
-                } else {
-                    invoke_closure_borrowed(c, at, pred, &[x])
-                };
-                if user_atom_id_of(c, r).is_some() {
-                    return r;
-                }
-                let keep = r.as_bool().unwrap_or(false);
-                let _ = c.heap.dec_rc(r);
-                if keep {
-                    kept.push(x);
-                }
-            }
-            return or_rt_err(at, c.heap.alloc_pset(&kept));
-        }
-        let Some(entries) = extract_sorted_kv(c, coll) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let mut kept: Vec<(Word, Word)> = Vec::new();
-        for (k, v) in entries {
-            let r = if two_arg {
-                invoke_closure_borrowed(c, at, pred, &[k, v])
-            } else {
-                invoke_closure_borrowed(c, at, pred, &[v])
-            };
-            if user_atom_id_of(c, r).is_some() {
-                return r;
-            }
-            let keep = r.as_bool().unwrap_or(false);
-            let _ = c.heap.dec_rc(r);
-            if keep {
-                kept.push((k, v));
-            }
-        }
-        or_rt_err(at, c.heap.alloc_pmap(&kept))
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::rt_discard::zed_jit_seq_filter_owned;

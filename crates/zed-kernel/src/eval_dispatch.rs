@@ -168,6 +168,14 @@ impl EvalSession<'_, '_> {
         if self.in_fix_discovery() && value_contains_fix_pending(&idx_val) {
             return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
         }
+        let idx_val = if matches!(prim, Prim::At | Prim::MapGet) && value_has_lazy(&idx_val) {
+            match break_to_outcome(self.normalize_key_if_lazy(idx_val).map(EvalOutcome::Value))? {
+                EvalOutcome::Value(v) => v,
+                dep @ EvalOutcome::UndefinedDep { .. } => return Ok(FrameResult::Suspend(dep)),
+            }
+        } else {
+            idx_val
+        };
         let Some(base_ref) = self.lookup_var_ref(var) else {
             return Err(KernelError::UnboundVar(var));
         };

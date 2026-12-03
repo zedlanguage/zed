@@ -76,6 +76,8 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     removed: 27,
     changed: 28,
     added: 29,
+    collision: 30,
+    boundary: 31,
 };
 
 #[expect(

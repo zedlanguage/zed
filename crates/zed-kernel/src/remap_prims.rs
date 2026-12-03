@@ -55,7 +55,7 @@ impl EvalSession<'_, '_> {
                 vec![v.clone()]
             };
             let gk = match self.apply_value_call(key_fn.clone(), call_args)? {
-                EvalOutcome::Value(gv) => gv,
+                EvalOutcome::Value(gv) => self.normalize_key_if_lazy(gv)?,
                 dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
             };
             groups.entry(gk).or_default().push((k, v));
@@ -128,7 +128,8 @@ impl EvalSession<'_, '_> {
         let entries = self.materialize_coll_entries(Prim::MapInverse, "inverse", base)?;
         let mut inv = BTreeMap::new();
         for (k, v) in entries {
-            if inv.insert(v, k).is_some() {
+            let vk = self.normalize_key_if_lazy(v)?;
+            if inv.insert(vk, k).is_some() {
                 return Ok(Value::atom(self.atoms.collision));
             }
         }
@@ -143,7 +144,8 @@ impl EvalSession<'_, '_> {
         let entries = self.materialize_coll_entries(Prim::MapImage, "image", base)?;
         let mut img = BTreeMap::new();
         for (_, v) in entries {
-            img.insert(v.clone(), v);
+            let vk = self.normalize_key_if_lazy(v.clone())?;
+            img.insert(vk, v);
         }
         Ok(Value::Family(img))
     }

@@ -43,7 +43,8 @@ pub fn summarize_func_opt_stats(
         let tail_plan = analyze_func_tail_calls(p_zir, p_rc, &opt_plan, fid, fdef.body);
         let tails = tail_plan.tail_call_count();
         total_tails += tails;
-        let stats = collect_func_region_stats(p_zir, &opt_plan, fdef.body, tails);
+        let mut stats = collect_func_region_stats(p_zir, &opt_plan, fdef.body, tails);
+        stats.contified_lambdas = prepared.contified_for_func(fid);
         funcs.push(FuncOptSummary {
             name: fdef.name,
             span: fdef.span,

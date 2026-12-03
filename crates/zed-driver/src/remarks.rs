@@ -178,29 +178,16 @@ pub fn collect_unit_opt_remarks(
     let Some(res) = unit.residual() else {
         return Ok(Vec::new());
     };
-    let (mod_stats, funcs) = summarize_func_opt_stats(
+    let (_mod_stats, funcs) = summarize_func_opt_stats(
         &res.residual_module,
         &res.residual_rc_plan,
         enable_proof_opts,
     )?;
     let mut bag = DiagBag::new();
-    let mut first_span = Span::synthetic();
     for f in &funcs {
-        if first_span.is_synthetic() && !f.span.is_synthetic() {
-            first_span = f.span;
-        }
         let name = unit.interner.resolve(f.name);
         bag.extend_docs(remarks_from_opt_stats(
             f.span, name, f.stats, opt_level, filter,
-        ));
-    }
-    if mod_stats.contified_lambdas > 0 {
-        let mod_only = OptStats {
-            contified_lambdas: mod_stats.contified_lambdas,
-            ..OptStats::default()
-        };
-        bag.extend_docs(remarks_from_opt_stats(
-            first_span, None, mod_only, opt_level, filter,
         ));
     }
     Ok(bag.into_sorted())

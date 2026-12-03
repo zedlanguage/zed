@@ -4,7 +4,7 @@
 //! Zero compiler or kernel dependencies so this module compiles directly into
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
 
-use zed_rt::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+use zed_rt::heartbeat::{HeartbeatConfig, HeartbeatScheduler, HeartbeatStats};
 use zed_rt::par_fold::{ScanKind, try_par_scan_canonical};
 use zed_rt::{RtContext, Word};
 
@@ -16,6 +16,22 @@ use crate::rt_join_scan::{
     FAST_OP_INT_MIN, FAST_OP_INT_MUL, ScanCfg, ieee_max_f64, ieee_min_f64,
 };
 use crate::rt_shims::user_atom_id_of;
+
+const PAR_SCAN_MIN_ELEMS: usize = 65;
+
+/// Selects a single-worker scheduler for small scans and a deterministic
+/// multi-worker (`2..=4`) heartbeat scheduler for multi-block parallel scans.
+#[must_use]
+pub(crate) fn scan_scheduler_config(len: usize) -> HeartbeatConfig {
+    if len < PAR_SCAN_MIN_ELEMS {
+        return HeartbeatConfig::default();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 4);
+    HeartbeatConfig::deterministic(workers, 1)
+}
 
 /// Executes `#parallel` Blelloch prefix scan via `zed_rt::par_fold::try_par_scan_canonical`
 /// for unboxed inline associative monoids (`i64`, `bool`, IEEE `f64` min/max).
@@ -31,6 +47,23 @@ pub(crate) unsafe fn try_blelloch_fast_scan(
     cfg: ScanCfg,
 ) -> Option<Word> {
     // SAFETY: Caller guarantees every word in `elems` and `init_opt` is live in `c.heap`.
+    unsafe { try_blelloch_fast_scan_with_stats(c, at, elems, init_opt, cfg).map(|(w, _)| w) }
+}
+
+/// Executes `#parallel` Blelloch prefix scan and returns both the allocated
+/// result `Word` and the scheduler's [`HeartbeatStats`] after joining all workers.
+#[expect(
+    unsafe_code,
+    reason = "allocating Blelloch scan output PamSeq in RtHeap with explicit worker shutdown"
+)]
+pub(crate) unsafe fn try_blelloch_fast_scan_with_stats(
+    c: &mut RtContext,
+    at: &AtomTable,
+    elems: &[Word],
+    init_opt: Option<Word>,
+    cfg: ScanCfg,
+) -> Option<(Word, HeartbeatStats)> {
+    // SAFETY: Caller guarantees every word in `elems` and `init_opt` is live in `c.heap`.
     unsafe {
         if elems.iter().any(|&w| user_atom_id_of(c, w).is_some()) {
             return None;
@@ -40,21 +73,24 @@ pub(crate) unsafe fn try_blelloch_fast_scan(
         } else {
             ScanKind::Inclusive
         };
-        let sched = HeartbeatScheduler::new(HeartbeatConfig::default()).ok()?;
-        let words: Vec<Word> = match cfg.fast_op {
+        let sched = HeartbeatScheduler::new(scan_scheduler_config(elems.len())).ok()?;
+        let words_opt: Option<Vec<Word>> = match cfg.fast_op {
             FAST_OP_INT_ADD | FAST_OP_INT_MUL | FAST_OP_INT_MIN | FAST_OP_INT_MAX
             | FAST_OP_INT_BIT_AND | FAST_OP_INT_BIT_OR | FAST_OP_INT_BIT_XOR => {
-                blelloch_i64_scan(&sched, elems, init_opt, cfg, kind)?
+                blelloch_i64_scan(&sched, elems, init_opt, cfg, kind)
             }
             FAST_OP_BOOL_AND | FAST_OP_BOOL_OR | FAST_OP_BOOL_XOR => {
-                blelloch_bool_scan(&sched, elems, init_opt, cfg, kind)?
+                blelloch_bool_scan(&sched, elems, init_opt, cfg, kind)
             }
             FAST_OP_F64_MIN | FAST_OP_F64_MAX => {
-                blelloch_f64_minmax_scan(&sched, elems, init_opt, cfg, kind)?
+                blelloch_f64_minmax_scan(&sched, elems, init_opt, cfg, kind)
             }
-            _ => return None,
+            _ => None,
         };
-        Some(or_rt_err(at, c.heap.alloc_pam_seq(&words)))
+        let stats = sched.stats();
+        sched.shutdown();
+        let words = words_opt?;
+        Some((or_rt_err(at, c.heap.alloc_pam_seq(&words)), stats))
     }
 }
 

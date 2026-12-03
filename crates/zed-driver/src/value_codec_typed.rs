@@ -192,6 +192,9 @@ fn convert_family(
 ) -> Result<OwnedWord, DriverError> {
     match classify_family_type(ty, arena) {
         FamilyKind::Set(elem_ty) => {
+            if entries.iter().any(|(k, v)| v.is_atom() && k != v) {
+                return convert_map_entries(ctx, entries, elem_ty, None, arena, exact);
+            }
             let mut items = Vec::with_capacity(entries.len());
             for k in entries.keys() {
                 match convert_val(ctx, k, elem_ty, arena, exact) {

@@ -8,17 +8,38 @@
 
 use std::cmp::Ordering;
 
-use zed_num::Int;
-use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, builtin_atom};
+use zed_rt::{
+    ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, RtError, Word, builtin_atom,
+};
 
 use crate::abi_map::AtomTable;
-use crate::rt_arith::{int_to_word_with_atom, word_to_int};
 use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
-pub(crate) use crate::rt_join_nway::zed_jit_seq_filter_owned;
 pub(crate) use crate::rt_join_seq_ops::{
     zed_jit_seq_chunk_by_owned, zed_jit_seq_slice_by_key_owned, zed_jit_seq_sort_owned,
 };
+#[cfg(test)]
+pub(crate) use crate::rt_join_summary::zed_jit_seq_range_summary_owned;
 use crate::rt_shims::{atoms_ref, ctx_mut, slice_from_raw, user_atom_id_of};
+
+/// Error produced while extracting or converting a collection [`Word`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConvErr {
+    /// Input had an unsupported tag, open range, or non-unit step.
+    TypeMismatch,
+    /// Expansion exceeded heap memory limit or `Vec` capacity.
+    AllocFailed,
+    /// Allocation or runtime failure (such as [`RtError::OutOfMemory`]).
+    Rt(RtError),
+}
+
+/// Converts a [`ConvErr`] into its corresponding runtime failure atom [`Word`].
+pub(crate) fn conv_err_word(at: &AtomTable, err: ConvErr) -> Word {
+    match err {
+        ConvErr::TypeMismatch => Word::atom(at.type_mismatch),
+        ConvErr::AllocFailed => Word::atom(at.alloc_failed),
+        ConvErr::Rt(rt_err) => or_rt_err(at, Err(rt_err)),
+    }
+}
 
 type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
 
@@ -73,88 +94,137 @@ pub(crate) unsafe fn cmp_words_canon(c: &RtContext, a: Word, b: Word) -> Orderin
 }
 
 /// Extracts borrowed ordered element words from `PamSeq`, `PVecRoot`, `Array`,
-/// `Tuple`, `PMap`, `PSet`, or finite `Range`.
+/// `Tuple`, `PMap`, `PSet`, or finite `Range`, preserving OOM errors distinctly
+/// from type mismatches.
 #[expect(
     unsafe_code,
     reason = "extracting ordered sequence elements from raw Word on RtHeap"
 )]
-pub(crate) unsafe fn extract_seq_words(c: &RtContext, coll: Word) -> Option<Vec<Word>> {
+pub(crate) unsafe fn extract_seq_words_res(
+    c: &RtContext,
+    coll: Word,
+) -> Result<Vec<Word>, ConvErr> {
     // SAFETY: Caller guarantees `coll` is a live word in `c.heap`.
     unsafe {
-        let tag = c.heap.header(coll).ok()?.tag;
+        let tag = c.heap.header(coll).map_err(|_| ConvErr::TypeMismatch)?.tag;
         match tag {
-            ObjTag::PamSeq => c.heap.pam_seq_to_vec(coll).ok(),
-            ObjTag::PVecRoot => c.heap.pvec_to_vec(coll).ok(),
-            ObjTag::Array => c.heap.array_items(coll).ok().map(<[Word]>::to_vec),
-            ObjTag::Tuple => c.heap.tuple_items(coll).ok().map(<[Word]>::to_vec),
+            ObjTag::PamSeq => c.heap.pam_seq_to_vec(coll).map_err(ConvErr::Rt),
+            ObjTag::PVecRoot => c.heap.pvec_to_vec(coll).map_err(ConvErr::Rt),
+            ObjTag::Array => c
+                .heap
+                .array_items(coll)
+                .map(<[Word]>::to_vec)
+                .map_err(ConvErr::Rt),
+            ObjTag::Tuple => c
+                .heap
+                .tuple_items(coll)
+                .map(<[Word]>::to_vec)
+                .map_err(ConvErr::Rt),
             ObjTag::PMap => c
                 .heap
                 .pmap_entries(coll)
-                .ok()
-                .map(|es| es.into_iter().map(|(_, v)| v).collect()),
-            ObjTag::PSet => c.heap.pset_to_vec(coll).ok(),
+                .map(|es| es.into_iter().map(|(_, v)| v).collect())
+                .map_err(ConvErr::Rt),
+            ObjTag::PSet => c.heap.pset_to_vec(coll).map_err(ConvErr::Rt),
             ObjTag::Range => expand_finite_range_words(c, coll),
-            _ => None,
+            _ => Err(ConvErr::TypeMismatch),
         }
     }
 }
 
-/// Extracts canonical ascending `(key, value)` pairs from any map/set/sequence/range.
+/// Convenience wrapper discarding [`ConvErr`] details for existing test callers.
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "delegating ordered sequence extraction to extract_seq_words_res"
+)]
+pub(crate) unsafe fn extract_seq_words(c: &RtContext, coll: Word) -> Option<Vec<Word>> {
+    // SAFETY: Caller guarantees `coll` is a live word in `c.heap`.
+    unsafe { extract_seq_words_res(c, coll).ok() }
+}
+
+/// Extracts canonical ascending `(key, value)` pairs from any map/set/sequence/range,
+/// preserving OOM errors distinctly from type mismatches.
 #[expect(
     unsafe_code,
     reason = "extracting canonical (key, value) pairs from raw Word on RtHeap"
 )]
-pub(crate) unsafe fn extract_sorted_kv(c: &RtContext, coll: Word) -> Option<Vec<(Word, Word)>> {
+pub(crate) unsafe fn extract_sorted_kv_res(
+    c: &RtContext,
+    coll: Word,
+) -> Result<Vec<(Word, Word)>, ConvErr> {
     // SAFETY: Caller guarantees `coll` is a live word in `c.heap`.
     unsafe {
-        let tag = c.heap.header(coll).ok()?.tag;
+        let tag = c.heap.header(coll).map_err(|_| ConvErr::TypeMismatch)?.tag;
         match tag {
-            ObjTag::PMap => c.heap.pmap_entries(coll).ok(),
+            ObjTag::PMap => c.heap.pmap_entries(coll).map_err(ConvErr::Rt),
             ObjTag::PSet => c
                 .heap
                 .pset_to_vec(coll)
-                .ok()
-                .map(|xs| xs.into_iter().map(|x| (x, x)).collect()),
+                .map(|xs| xs.into_iter().map(|x| (x, x)).collect())
+                .map_err(ConvErr::Rt),
             ObjTag::PamSeq | ObjTag::PVecRoot | ObjTag::Array => {
-                let xs = extract_seq_words(c, coll)?;
-                Some(
-                    xs.into_iter()
-                        .enumerate()
-                        .map(|(i, v)| (Word::int(i64::try_from(i).unwrap_or(i64::MAX)), v))
-                        .collect(),
-                )
+                let xs = extract_seq_words_res(c, coll)?;
+                Ok(xs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (Word::int(i64::try_from(i).unwrap_or(i64::MAX)), v))
+                    .collect())
             }
             ObjTag::Range => {
                 let xs = expand_finite_range_words(c, coll)?;
-                Some(xs.into_iter().map(|x| (x, x)).collect())
+                Ok(xs.into_iter().map(|x| (x, x)).collect())
             }
-            _ => None,
+            _ => Err(ConvErr::TypeMismatch),
         }
     }
 }
 
+/// Convenience wrapper discarding [`ConvErr`] details for existing test callers.
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "delegating canonical (key, value) extraction to extract_sorted_kv_res"
+)]
+pub(crate) unsafe fn extract_sorted_kv(c: &RtContext, coll: Word) -> Option<Vec<(Word, Word)>> {
+    // SAFETY: Caller guarantees `coll` is a live word in `c.heap`.
+    unsafe { extract_sorted_kv_res(c, coll).ok() }
+}
+
 #[expect(unsafe_code, reason = "reading finite Range body on RtHeap")]
-unsafe fn expand_finite_range_words(c: &RtContext, rng: Word) -> Option<Vec<Word>> {
+unsafe fn expand_finite_range_words(c: &RtContext, rng: Word) -> Result<Vec<Word>, ConvErr> {
     // SAFETY: Caller verified `rng` is `ObjTag::Range`.
     unsafe {
-        let b = c.heap.range_body(rng).ok()?;
+        let b = c.heap.range_body(rng).map_err(|_| ConvErr::TypeMismatch)?;
         if (b.flags & RANGE_FLAG_OPEN) != 0 || b.step != 1 {
-            return None;
+            return Err(ConvErr::TypeMismatch);
         }
-        let end = if (b.flags & RANGE_FLAG_INCLUSIVE) != 0 {
-            b.end.checked_add(1)?
-        } else {
-            b.end
-        };
-        if end <= b.start {
-            return Some(Vec::new());
+        let inclusive = (b.flags & RANGE_FLAG_INCLUSIVE) != 0;
+        let end_excl = i128::from(b.end) + i128::from(inclusive);
+        let start = i128::from(b.start);
+        if end_excl <= start {
+            return Ok(Vec::new());
         }
-        let len = usize::try_from(end.checked_sub(b.start)?).ok()?;
-        let mut out = Vec::with_capacity(len);
-        for k in b.start..end {
-            out.push(Word::int(k));
+        let count_i128 = end_excl - start;
+        let len = usize::try_from(count_i128).map_err(|_| ConvErr::AllocFailed)?;
+        if let Some(lim) = c.heap.memory_limit() {
+            let need_bytes = u64::try_from(len)
+                .ok()
+                .and_then(|n| n.checked_mul(std::mem::size_of::<Word>() as u64))
+                .ok_or(ConvErr::AllocFailed)?;
+            if c.heap.stats().live_bytes.saturating_add(need_bytes) > lim {
+                return Err(ConvErr::AllocFailed);
+            }
         }
-        Some(out)
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| ConvErr::AllocFailed)?;
+        let mut cur = b.start;
+        for _ in 0..len {
+            out.push(Word::int(cur));
+            cur = cur.wrapping_add(1);
+        }
+        Ok(out)
     }
 }
 
@@ -199,16 +269,16 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_concat_owned(
             return merged;
         }
         let (l_seq, l_tmp) = match ensure_pam_seq(c, lhs) {
-            Some(pair) => pair,
-            None => return Word::atom(at.type_mismatch),
+            Ok(pair) => pair,
+            Err(err) => return conv_err_word(at, err),
         };
         let (r_seq, r_tmp) = match ensure_pam_seq(c, rhs) {
-            Some(pair) => pair,
-            None => {
+            Ok(pair) => pair,
+            Err(err) => {
                 if l_tmp {
                     let _ = c.heap.dec_rc(l_seq);
                 }
-                return Word::atom(at.type_mismatch);
+                return conv_err_word(at, err);
             }
         };
         let out = or_rt_err(at, c.heap.pam_seq_concat(l_seq, r_seq));
@@ -226,15 +296,15 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_concat_owned(
     unsafe_code,
     reason = "borrowing or converting sequence Word to PamSeq"
 )]
-unsafe fn ensure_pam_seq(c: &mut RtContext, w: Word) -> Option<(Word, bool)> {
+unsafe fn ensure_pam_seq(c: &mut RtContext, w: Word) -> Result<(Word, bool), ConvErr> {
     // SAFETY: Caller guarantees `w` is a live word in `c.heap`.
     unsafe {
-        if c.heap.header(w).ok()?.tag == ObjTag::PamSeq {
-            return Some((w, false));
+        if c.heap.header(w).map_err(|_| ConvErr::TypeMismatch)?.tag == ObjTag::PamSeq {
+            return Ok((w, false));
         }
-        let xs = extract_seq_words(c, w)?;
-        let seq = c.heap.alloc_pam_seq(&xs).ok()?;
-        Some((seq, true))
+        let xs = extract_seq_words_res(c, w)?;
+        let seq = c.heap.alloc_pam_seq(&xs).map_err(ConvErr::Rt)?;
+        Ok((seq, true))
     }
 }
 
@@ -242,7 +312,7 @@ unsafe fn ensure_pam_seq(c: &mut RtContext, w: Word) -> Option<(Word, bool)> {
     unsafe_code,
     reason = "resolving positional (lo, hi) or Range bounds on RtHeap"
 )]
-unsafe fn resolve_pos_bounds(
+pub(crate) unsafe fn resolve_pos_bounds(
     c: &RtContext,
     a1: Word,
     a2: Word,
@@ -343,8 +413,9 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_owned(
                 )
             }
             _ => {
-                let Some(xs) = extract_seq_words(c, seq) else {
-                    return Word::atom(at.type_mismatch);
+                let xs = match extract_seq_words_res(c, seq) {
+                    Ok(xs) => xs,
+                    Err(err) => return conv_err_word(at, err),
                 };
                 let Some((lo, hi)) = resolve_pos_bounds(c, a1, a2, xs.len()) else {
                     return Word::atom(at.out_of_bounds);
@@ -352,93 +423,6 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_owned(
                 or_rt_err(at, c.heap.alloc_pam_seq(&xs[lo..hi]))
             }
         }
-    }
-}
-
-/// Computes `O(log n)` augmented monoid range sum on `PamSeq` (`i64` zero-alloc fast path)
-/// with exact `Int`/canonical-tree `f64` fallback.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT/AOT shim for O(log n) PamSeq rangeSummary"
-)]
-pub(crate) unsafe extern "C" fn zed_jit_seq_range_summary_owned(
-    ctx: *mut RtContext,
-    atoms: *const AtomTable,
-    st: u64,
-    sp: u64,
-    a1t: u64,
-    a1p: u64,
-    a2t: u64,
-    a2p: u64,
-) -> Word {
-    // SAFETY: Caller passes valid `ctx`, `atoms`, and borrowed `seq`/`a1`/`a2`.
-    unsafe {
-        let seq = Word::from_raw_parts(st, sp);
-        let a1 = Word::from_raw_parts(a1t, a1p);
-        let a2 = Word::from_raw_parts(a2t, a2p);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(merged) = propagate_borrowed_atoms(c, at, &[seq, a1, a2]) {
-            return merged;
-        }
-        if c.heap.header(seq).is_ok_and(|h| h.tag == ObjTag::PamSeq) {
-            let len = usize::try_from(c.heap.pam_seq_len(seq).unwrap_or(0)).unwrap_or(usize::MAX);
-            let Some((lo, hi)) = resolve_pos_bounds(c, a1, a2, len) else {
-                return Word::atom(at.out_of_bounds);
-            };
-            if let Ok(Some(sum)) = c.heap.pam_seq_range_sum_i64(seq, lo as u64, hi as u64) {
-                return Word::int(sum);
-            }
-        }
-        let Some(xs) = extract_seq_words(c, seq) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let Some((lo, hi)) = resolve_pos_bounds(c, a1, a2, xs.len()) else {
-            return Word::atom(at.out_of_bounds);
-        };
-        sum_slice_words(c, at, &xs[lo..hi])
-    }
-}
-
-#[expect(unsafe_code, reason = "summing borrowed numeric slice Words in RtHeap")]
-unsafe fn sum_slice_words(c: &mut RtContext, at: &AtomTable, slice: &[Word]) -> Word {
-    // SAFETY: Caller guarantees every word in `slice` is live in `c.heap`.
-    unsafe {
-        if let Some(merged) = propagate_borrowed_atoms(c, at, slice) {
-            return merged;
-        }
-        let Some(&first) = slice.first() else {
-            return Word::int(0);
-        };
-        if first.as_f64().is_some() {
-            let mut blocks: Vec<(u32, f64)> = Vec::new();
-            for &w in slice {
-                let Some(mut cur) = w.as_f64() else {
-                    return Word::atom(at.type_mismatch);
-                };
-                let mut h = 0u32;
-                while let Some((_, left)) = blocks.pop_if(|(th, _)| *th == h) {
-                    cur += left;
-                    h += 1;
-                }
-                blocks.push((h, cur));
-            }
-            let mut it = blocks.into_iter().rev().map(|(_, v)| v);
-            let mut acc = it.next().unwrap_or(0.0);
-            for left in it {
-                acc += left;
-            }
-            return Word::f64(acc);
-        }
-        let mut acc = Int::zero();
-        for &w in slice {
-            let Some(v) = word_to_int(c, w) else {
-                return Word::atom(at.type_mismatch);
-            };
-            acc = acc.add(&v);
-        }
-        int_to_word_with_atom(c, &acc, at.alloc_failed)
     }
 }
 
@@ -467,8 +451,9 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_ordered_values_owned(
             let _ = c.heap.inc_rc(coll);
             return coll;
         }
-        let Some(xs) = extract_seq_words(c, coll) else {
-            return Word::atom(at.type_mismatch);
+        let xs = match extract_seq_words_res(c, coll) {
+            Ok(xs) => xs,
+            Err(err) => return conv_err_word(at, err),
         };
         or_rt_err(at, c.heap.alloc_pam_seq(&xs))
     }

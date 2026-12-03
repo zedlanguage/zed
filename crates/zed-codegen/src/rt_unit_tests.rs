@@ -418,7 +418,8 @@ fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
     let (mut rt, at) = (RtContext::default(), AtomTable::default());
     let (ctx, atoms): (*mut RtContext, *const AtomTable) = (&raw mut rt, &raw const at);
 
-    assert_eq!(prim_opcode(PrimOp::TupleMake), 0);
+    assert!(prim_opcode(PrimOp::TupleMake).is_err());
+    assert!(prim_opcode(PrimOp::Classes).is_err());
     let d = |a, b| zed_jit_i64_div_euclid(a, b);
     assert_eq!((d(-7, 2), d(7, -2), d(-7, -2), d(-1, 4)), (-4, -3, 4, -1));
     assert_eq!(zed_jit_i64_rem_pos(-7, 5), 3);
@@ -428,12 +429,14 @@ fn rt_arith_covers_unary_binary_rat_f64_pow_shift_and_error_paths() {
     // SAFETY: `ctx` and `atoms` are valid live pointers for this test.
     unsafe {
         let unary = move |op: PrimOp, w: Word| {
-            zed_jit_prim_unary(ctx, prim_opcode(op), atoms, w.tag(), w.payload_bits())
+            let code = prim_opcode(op).expect("scalar unary PrimOp");
+            zed_jit_prim_unary(ctx, code, atoms, w.tag(), w.payload_bits())
         };
         let bin = move |op: PrimOp, a: Word, b: Word| {
+            let code = prim_opcode(op).expect("scalar binary PrimOp");
             zed_jit_prim_binary(
                 ctx,
-                prim_opcode(op),
+                code,
                 atoms,
                 a.tag(),
                 a.payload_bits(),
@@ -640,4 +643,31 @@ fn bytes_lexicographical_ordering_and_rat_oom_short_circuit() {
     let mut rt_den = RtContext::with_limits(64, num_bytes);
     assert_eq!(rat_to_word(&mut rt_den, &big_r), af);
     assert_eq!(rt_den.heap.live_objects(), 0);
+}
+
+#[test]
+fn prim_opcode_rejects_every_non_scalar_category() {
+    use zed_zir::PrimOp as P;
+
+    let non_scalar = [
+        P::TupleMake,
+        P::ArraySlice,
+        P::IsAnyAtom,
+        P::ArrayPush,
+        P::MapMake,
+        P::MapContains,
+        P::SetRemove,
+        P::SetDiff,
+        P::BytesConcat,
+        P::RangeGet,
+        P::Discard,
+        P::SeqConcat,
+        P::SeqRangeSummary,
+        P::JoinDiff,
+    ];
+    for op in non_scalar {
+        let err = crate::ssa_prim::prim_opcode(op)
+            .expect_err("non-scalar PrimOp must be rejected by scalar opcode dispatch");
+        assert!(err.to_string().contains("unhandled non-scalar PrimOp"));
+    }
 }

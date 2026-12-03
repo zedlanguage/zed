@@ -294,17 +294,17 @@ impl EvalSession<'_, '_> {
         {
             return Ok(Value::Family(BTreeMap::new()));
         }
-        let left = self.sorted_entries_of(prim, "diff", old_c)?;
-        let right = self.sorted_entries_of(prim, "diff", new_c)?;
-        Ok(Value::Family(self.merge_diff_entries(&left, &right, mode)))
+        let left = self.sorted_diff_entries_of(prim, "diff", old_c)?;
+        let right = self.sorted_diff_entries_of(prim, "diff", new_c)?;
+        Ok(Value::Family(self.merge_diff_entries(&left, &right, mode)?))
     }
 
     fn merge_diff_entries(
-        &self,
+        &mut self,
         left: &[(Value, Value)],
         right: &[(Value, Value)],
         mode: i64,
-    ) -> BTreeMap<Value, Value> {
+    ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
         let mut out = BTreeMap::new();
         let (mut i, mut j) = (0usize, 0usize);
         while i < left.len() || j < right.len() {
@@ -325,7 +325,7 @@ impl EvalSession<'_, '_> {
                     let (_, vb) = &right[j];
                     i += 1;
                     j += 1;
-                    if va != vb {
+                    if !self.diff_values_equal(va, vb)? {
                         record_diff_changed(&mut out, k, va, vb, mode, self.atoms);
                     }
                 }
@@ -336,7 +336,7 @@ impl EvalSession<'_, '_> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     pub(crate) fn sorted_entries_of(

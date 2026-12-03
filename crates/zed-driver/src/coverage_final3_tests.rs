@@ -489,3 +489,307 @@ main() -> int = Base(x: 3).extra(4) + LocalS(y: 1).m();
     );
     assert!(p_res.unwrap_err().to_string().contains("pattern"));
 }
+
+#[test]
+fn oracle_opt_audit_outcomes_and_remarks_edge_paths() {
+    use zed_codegen::{InspectConfig, OptLevel};
+    use zed_kernel::Value;
+    use zed_num::Int;
+    use zed_opt::{PipelineOptConfig, optimize_module};
+    use zed_verify::Grade;
+    use zed_zir::plan_module_rc;
+
+    use crate::oracle::OracleConfig;
+    use crate::oracle_opt::{
+        check_r3_opt_audit, ensure_proved_grade, exec_opt_jit, verify_r3_opt_outcomes,
+    };
+    use crate::pipeline::{CompileConfig, compile_source};
+    use crate::remarks::{
+        RemarkFilter, inspect_compiled_source, render_unit_opt_remarks,
+        render_workspace_diagnostics_with_remarks,
+    };
+    use crate::unit_link::CompiledWorkspace;
+    use crate::{DiagFormat, DriverError};
+
+    // 1. `oracle_opt`: verify_r3_opt_outcomes error and success paths.
+    let v1 = Value::Int(Int::from(1));
+    let v2 = Value::Int(Int::from(2));
+    assert!(verify_r3_opt_outcomes(1, &v1, &v1, "int:1", "int:1", "int:1", "int:1", true).is_ok());
+    assert!(verify_r3_opt_outcomes(1, &v1, &v1, "int:1", "int:1", "int:1", "other", false).is_ok());
+    assert!(matches!(
+        verify_r3_opt_outcomes(2, &v1, &v1, "int:1", "int:1", "int:1", "int:1", true),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+    assert!(matches!(
+        verify_r3_opt_outcomes(1, &v1, &v1, "int:1", "int:2", "int:2", "int:1", true),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+    assert!(matches!(
+        verify_r3_opt_outcomes(1, &v1, &v1, "int:1", "int:1", "int:2", "int:1", true),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+    assert!(matches!(
+        verify_r3_opt_outcomes(1, &v1, &v2, "int:1", "int:1", "int:1", "int:1", true),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+    assert!(matches!(
+        verify_r3_opt_outcomes(1, &v1, &v1, "int:1", "int:1", "int:1", "int:2", true),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+    assert!(ensure_proved_grade(Grade::Proved).is_ok());
+    assert!(matches!(
+        ensure_proved_grade(Grade::Assumed),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+
+    // 2. `oracle_opt`: tampered combined cert replay fails cleanly + MissingEntry in `exec_opt_jit`.
+    let unit = compile_source(
+        "opt_unit.zed",
+        "main() -> int = 1;\n",
+        CompileConfig::default(),
+    )
+    .expect("compile ok");
+    let zir = unit.residual().expect("residual").residual_module.clone();
+    let mut opt =
+        optimize_module(&zir, &unit.interner, &PipelineOptConfig::default()).expect("opt ok");
+    assert!(check_r3_opt_audit(&zir, &opt.module, &opt.cert, &unit.interner, true).is_ok());
+    assert!(check_r3_opt_audit(&zir, &opt.module, &opt.cert, &unit.interner, false).is_ok());
+    opt.cert.final_addr = zed_hash::Digest::ZERO;
+    assert!(matches!(
+        check_r3_opt_audit(&zir, &opt.module, &opt.cert, &unit.interner, true),
+        Err(DriverError::Runtime(_))
+    ));
+    let mut no_entry = opt.module.clone();
+    no_entry.entry = None;
+    let rc = plan_module_rc(&no_entry).expect("rc plan");
+    assert!(matches!(
+        exec_opt_jit(&unit, &no_entry, &rc, &OracleConfig::default()),
+        Err(DriverError::MissingEntry)
+    ));
+
+    // 3. `remarks`: empty remarks rendering, compiled=None workspace rendering, and syntax error in inspect.
+    let rendered = render_unit_opt_remarks(
+        &unit,
+        DiagFormat::Plain,
+        OptLevel::Speed,
+        true,
+        RemarkFilter::TailCall,
+    )
+    .expect("empty remarks ok");
+    assert!(rendered.is_empty());
+
+    let empty_ws = CompiledWorkspace {
+        workspace: None,
+        linked_source: None,
+        compiled: None,
+        diagnostics: zed_diag::DiagBag::new(),
+    };
+    let ws_out = render_workspace_diagnostics_with_remarks(
+        &empty_ws,
+        DiagFormat::Plain,
+        OptLevel::Speed,
+        true,
+        RemarkFilter::All,
+    )
+    .expect("empty ws remarks ok");
+    assert!(ws_out.is_empty());
+
+    let bad_inspect = inspect_compiled_source(
+        "bad_inspect.zed",
+        "main( = ",
+        None,
+        &InspectConfig::default(),
+    );
+    assert!(matches!(
+        bad_inspect,
+        Err(DriverError::CompileFailed { .. })
+    ));
+
+    // Non-empty remarks rendering + missing fn + missing file + VCode=None report rendering.
+    let tail_src = "sum_tail(n: int, acc: int) -> int = if n <= 0 { acc } else { sum_tail(n - 1, acc + n) };\nmain() -> int = sum_tail(5, 0);\n";
+    let tail_unit = compile_source("tail_rem.zed", tail_src, CompileConfig::default())
+        .expect("tail compile ok");
+    let non_empty_rem = render_unit_opt_remarks(
+        &tail_unit,
+        DiagFormat::Plain,
+        OptLevel::Speed,
+        true,
+        RemarkFilter::All,
+    )
+    .expect("tail remarks ok");
+    assert!(!non_empty_rem.is_empty());
+    assert!(
+        inspect_compiled_source(
+            "ok_fn.zed",
+            "main() -> int = 1;\n",
+            Some("missing_fn"),
+            &InspectConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        crate::remarks::inspect_compiled_file(
+            std::path::Path::new("/nonexistent/zed_missing_inspect_file.zed"),
+            None,
+            &InspectConfig::default(),
+        )
+        .is_err()
+    );
+    let clif_infos = inspect_compiled_source(
+        "vcode_none.zed",
+        "main() -> int = 1;\n",
+        Some("main"),
+        &InspectConfig::default(),
+    )
+    .expect("inspect ok");
+    let vcode_none_txt =
+        crate::remarks::render_inspect_report(&clif_infos, zed_codegen::EmitKind::VCode, false);
+    assert!(vcode_none_txt.contains("main"));
+
+    // 4. `oracle_opt`: error propagation paths across kernel/JIT/opt/RC/AOT/leak checks.
+    use crate::oracle_opt::{
+        R3OptOracleConfig, decode_opt_jit_word, exec_opt_aot, plan_and_verify_opt_rc,
+        run_r3_opt_on_zir,
+    };
+
+    // Arity mismatch in `exec_opt_jit` (`call_func_owned` err) + missing entry inside `run_r3_opt_on_zir`.
+    let unary_unit = compile_source(
+        "unary_opt.zed",
+        "main(x: int) -> int = x + 1;\n",
+        CompileConfig::default(),
+    )
+    .expect("unary compile");
+    let unary_zir = unary_unit
+        .residual()
+        .expect("unary residual")
+        .residual_module
+        .clone();
+    let unary_rc = plan_module_rc(&unary_zir).expect("unary rc");
+    assert!(exec_opt_jit(&unary_unit, &unary_zir, &unary_rc, &OracleConfig::default()).is_err());
+    assert!(matches!(
+        run_r3_opt_on_zir(
+            "r3_no_entry_zir",
+            &unit,
+            &no_entry,
+            &v1,
+            "int:1".to_owned(),
+            true,
+            "int:1".to_owned(),
+            1,
+            &R3OptOracleConfig::default(),
+        ),
+        Err(DriverError::MissingEntry)
+    ));
+
+    assert!(matches!(
+        run_r3_opt_on_zir(
+            "r3_parity_err",
+            &unit,
+            &zir,
+            &v1,
+            "int:1".to_owned(),
+            true,
+            "int:999".to_owned(),
+            1,
+            &R3OptOracleConfig::default(),
+        ),
+        Err(DriverError::OracleMismatch { .. })
+    ));
+    let mut bad_zir = zir.clone();
+    bad_zir.entry = Some(zed_zir::FuncId(999));
+    assert!(
+        run_r3_opt_on_zir(
+            "r3_bad_zir",
+            &unit,
+            &bad_zir,
+            &v1,
+            "int:1".to_owned(),
+            true,
+            "int:1".to_owned(),
+            1,
+            &R3OptOracleConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        exec_opt_aot(
+            "r3_no_entry_aot",
+            &unit,
+            &no_entry,
+            &rc,
+            &OracleConfig::default(),
+        )
+        .is_err()
+    );
+    let mut broken_rc_zir = opt.module.clone();
+    if let Some(reg) = broken_rc_zir.regions.get_mut(zed_zir::RegionId(0)) {
+        reg.results.push(zed_zir::ValueId(999_999));
+    }
+    assert!(plan_and_verify_opt_rc(&mut broken_rc_zir).is_err());
+    assert!(exec_opt_jit(&unit, &broken_rc_zir, &rc, &OracleConfig::default()).is_err());
+
+    let mut rt_a = zed_rt::RtContext::new(64);
+    let mut rt_b = zed_rt::RtContext::new(64);
+    let arr_b = rt_b.heap.alloc_array_owned(&[]).expect("alloc b");
+    assert!(decode_opt_jit_word(&mut rt_a, arr_b).is_err());
+    let arr_a = rt_a.heap.alloc_array_owned(&[]).expect("alloc a");
+    let leak_a = rt_a.heap.alloc_array_owned(&[]).expect("alloc leak");
+    assert!(decode_opt_jit_word(&mut rt_a, arr_a).is_err());
+    let _ = rt_a.heap.release(leak_a);
+
+    // 5. `remarks`: missing residual and invalid-ZIR error propagation in unit/workspace remarks & inspect.
+    let mut no_res_unit = compile_source(
+        "no_res.zed",
+        "main() -> int = 1;\n",
+        CompileConfig::default(),
+    )
+    .expect("compile ok");
+    no_res_unit.staged.residual = None;
+    assert!(matches!(
+        crate::remarks::inspect_compiled_unit(&mut no_res_unit, None, &InspectConfig::default()),
+        Err(DriverError::MissingEntry)
+    ));
+    let mut broken_res_unit = compile_source(
+        "broken_res.zed",
+        "main() -> int = 1;\n",
+        CompileConfig::default(),
+    )
+    .expect("compile ok");
+    if let Some(res) = broken_res_unit.staged.residual.as_mut() {
+        res.residual_module = broken_rc_zir;
+    }
+    assert!(
+        render_unit_opt_remarks(
+            &broken_res_unit,
+            DiagFormat::Plain,
+            OptLevel::Speed,
+            true,
+            RemarkFilter::All,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::remarks::inspect_compiled_unit(
+            &mut broken_res_unit,
+            None,
+            &InspectConfig::default(),
+        )
+        .is_err()
+    );
+    let broken_ws = CompiledWorkspace {
+        workspace: None,
+        linked_source: None,
+        compiled: Some(broken_res_unit),
+        diagnostics: zed_diag::DiagBag::new(),
+    };
+    assert!(
+        render_workspace_diagnostics_with_remarks(
+            &broken_ws,
+            DiagFormat::Plain,
+            OptLevel::Speed,
+            true,
+            RemarkFilter::All,
+        )
+        .is_err()
+    );
+}

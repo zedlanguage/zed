@@ -61,15 +61,14 @@ impl EvalSession<'_, '_> {
     }
 
     fn eval_prim_at(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
-        let [fam_val, key] = args.as_slice() else {
-            return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
-        };
+        let [fam_val, key] = crate::coll_prims::take_n::<2>(args, Prim::At)?;
         if fam_val.is_atom() {
-            return Ok(EvalOutcome::Value(fam_val.clone()));
+            return Ok(EvalOutcome::Value(fam_val));
         }
-        match fam_val {
+        let key = self.normalize_key_if_lazy(key)?;
+        match &fam_val {
             Value::Family(entries) => {
-                if let Some(v) = entries.get(key) {
+                if let Some(v) = entries.get(&key) {
                     return Ok(EvalOutcome::Value(v.clone()));
                 }
                 let miss = if is_contiguous_int_interval(entries) {
@@ -79,41 +78,37 @@ impl EvalSession<'_, '_> {
                 };
                 Ok(EvalOutcome::Value(Value::atom(miss)))
             }
-            Value::Range(r) => Ok(EvalOutcome::Value(match key {
+            Value::Range(r) => Ok(EvalOutcome::Value(match &key {
                 Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                 _ => Value::atom(self.atoms.out_of_bounds),
             })),
-            Value::Lazy(fid) if self.families.is_family_value(fam_val) => {
-                self.demand_lookup(*fid, key).map(EvalOutcome::Value)
+            Value::Lazy(fid) if self.families.is_family_value(&fam_val) => {
+                self.demand_lookup(*fid, &key).map(EvalOutcome::Value)
             }
             _ => Err(KernelError::TypeMismatch { prim: Prim::At }.into()),
         }
     }
 
     fn eval_prim_contains_key(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
-        let [key, fam_val] = args.as_slice() else {
-            return Err(KernelError::TypeMismatch {
-                prim: Prim::ContainsKey,
-            }
-            .into());
-        };
+        let [key, fam_val] = crate::coll_prims::take_n::<2>(args, Prim::ContainsKey)?;
         if fam_val.is_atom() {
-            return Ok(EvalOutcome::Value(fam_val.clone()));
+            return Ok(EvalOutcome::Value(fam_val));
         }
-        match fam_val {
+        let key = self.normalize_key_if_lazy(key)?;
+        match &fam_val {
             Value::Family(entries) => {
-                Ok(EvalOutcome::Value(Value::Bool(entries.contains_key(key))))
+                Ok(EvalOutcome::Value(Value::Bool(entries.contains_key(&key))))
             }
             Value::Range(r) => {
                 if key.is_atom() {
-                    return Ok(EvalOutcome::Value(key.clone()));
+                    return Ok(EvalOutcome::Value(key));
                 }
                 Ok(EvalOutcome::Value(Value::Bool(
-                    matches!(key, Value::Int(k) if r.contains_int(k)),
+                    matches!(&key, Value::Int(k) if r.contains_int(k)),
                 )))
             }
-            Value::Lazy(fid) if self.families.is_family_value(fam_val) => self
-                .family_contains_key(*fid, key)
+            Value::Lazy(fid) if self.families.is_family_value(&fam_val) => self
+                .family_contains_key(*fid, &key)
                 .map(|b| EvalOutcome::Value(Value::Bool(b))),
             _ => Err(KernelError::TypeMismatch {
                 prim: Prim::ContainsKey,

@@ -7,24 +7,27 @@
 //! structural `diff`, n-way Leapfrog, `MaxEnd` interval overlap, and range algebra.
 
 use std::error::Error;
+use std::process::Command;
 
 use zed_codegen::{
-    AotConfig, AotOutputMode, AtomTable, JitConfig, JitModule, LinkConfig, OptLevel,
-    emit_module_object, link_executable,
+    AotConfig, AotOutputMode, AtomTable, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule,
+    LinkConfig, OptLevel, check_standalone_elf, emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source, kernel_to_word,
-    verify_differential, word_to_kernel,
+    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source, format_word_canonical,
+    kernel_to_word, verify_differential, word_to_kernel,
 };
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_num::Int;
 use zed_rt::RtContext;
+use zed_span::Span;
 use zed_zir::{
-    AssociativeCombiner, AtomicCombiner, NodeKind, PrimOp, ScanAlgebraicProof, ScanCombineSlot,
-    ScanDirection, ScanExecutionStrategy, ScanIdentity, ScanMonoidOp, ScanPlan, ScanScalarCarrier,
-    ScanSemiring, blelloch_scan_monoid, lower_scan_plan_to_zir, plan_module_rc,
-    sequential_scan_monoid,
+    ApplyTarget, AssociativeCombiner, AtomicCombiner, ConstVal, EdgeFact, FuncDef, FuncId, IdSpan,
+    Node, NodeKind, PrimOp, Region, RegionKind, ScanAlgebraicProof, ScanCombineSlot, ScanDirection,
+    ScanExecutionStrategy, ScanIdentity, ScanMonoidOp, ScanPlan, ScanScalarCarrier, ScanSemiring,
+    ValueDef, ValueOrigin, ZirModule, ZirType, blelloch_scan_monoid, lower_scan_plan_to_zir,
+    plan_module_rc, sequential_scan_monoid, validate_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -306,6 +309,7 @@ fn r3_lower_scan_plan_to_zir_jit_and_aot_parity() -> TestRes {
         let mut interner = Interner::new();
         let lowered = lower_scan_plan_to_zir(plan, &mut interner)?;
         assert!(lowered.verify_digest(&interner));
+        let (xs_val, seed_val, want_val) = scan_plan_test_case(idx);
         let rc = plan_module_rc(&lowered.module)?;
         let atoms = AtomTable::from_interner(&mut interner);
         let jit = JitModule::compile(
@@ -317,26 +321,17 @@ fn r3_lower_scan_plan_to_zir_jit_and_aot_parity() -> TestRes {
                 atoms,
             },
         )?;
+        let mut rt = RtContext::new(64);
+        let xs = kernel_to_word(&mut rt, &xs_val)?;
+        let seed = kernel_to_word(&mut rt, &seed_val)?;
+        let out = jit.call_func_owned(lowered.driver_fn, &mut rt, &[&xs, &seed])?;
+        let jit_canon = format_word_canonical(&rt, out.as_ref(&rt.heap)?);
+        let got = word_to_kernel(&rt, out.as_ref(&rt.heap)?)?;
+        rt.heap.release(out)?;
+        rt.heap.release(xs)?;
+        rt.heap.release(seed)?;
+        assert_eq!(rt.heap.live_objects(), 0);
         if idx < 2 {
-            let mut rt = RtContext::new(64);
-            let xs = kernel_to_word(
-                &mut rt,
-                &Value::Tuple(vec![
-                    Value::Int(Int::from(2)),
-                    Value::Int(Int::from(3)),
-                    Value::Int(Int::from(4)),
-                ]),
-            )?;
-            let seed = kernel_to_word(
-                &mut rt,
-                &Value::Int(Int::from(if idx == 0 { 0 } else { 1 })),
-            )?;
-            let out = jit.call_func_owned(lowered.driver_fn, &mut rt, &[&xs, &seed])?;
-            let got = word_to_kernel(&rt, out.as_ref(&rt.heap)?)?;
-            rt.heap.release(out)?;
-            rt.heap.release(xs)?;
-            rt.heap.release(seed)?;
-            assert_eq!(rt.heap.live_objects(), 0);
             let (blelloch, _) = if idx == 0 {
                 blelloch_scan_monoid(ScanDirection::Inclusive, &[2i64, 3, 4], 0, |a, b| a + b)
             } else {
@@ -348,39 +343,266 @@ fn r3_lower_scan_plan_to_zir_jit_and_aot_parity() -> TestRes {
                 sequential_scan_monoid(ScanDirection::Exclusive, &[2i64, 3, 4], 1, |a, b| a * b)
             };
             assert_eq!(blelloch, seq);
-            let want = Value::Tuple(
-                blelloch
-                    .into_iter()
-                    .map(|n| Value::Int(Int::from(n)))
-                    .collect(),
-            );
-            assert_eq!(
-                got, want,
-                "lower_scan_plan_to_zir JIT mismatch on plan {idx}"
-            );
         }
-        if idx == 0 {
-            let obj = emit_module_object(
-                &lowered.module,
-                &rc,
-                None,
-                Some(&interner),
-                &AotConfig {
-                    opt_level: OptLevel::Speed,
-                    enable_proof_opts: true,
-                    atoms,
-                    output_mode: AotOutputMode::ExitCode,
-                    ..AotConfig::default()
-                },
-            )?;
-            let out_bin =
-                std::env::temp_dir().join(format!("zed-scan-plan-aot-{}", std::process::id()));
-            let linked = link_executable(&obj, &LinkConfig::new(&out_bin))?;
-            assert!(linked.size_bytes < MAX_STANDALONE_AOT_BYTES);
-            let _ = std::fs::remove_file(&out_bin);
-        }
+        assert_eq!(
+            got, want_val,
+            "lower_scan_plan_to_zir JIT mismatch on plan {idx}"
+        );
+
+        // Wrap `driver_fn` in a 0-arg `main()`, emit AOT `.o`, link stripped `< 1 MB` ELF,
+        // verify zero compiler symbols, and ACTUALLY EXECUTE the ELF asserting exact stdout
+        // and exit code 0 (`live_objects() == 0` in `zed_aot_run`).
+        let mut aot_mod = lowered.module.clone();
+        append_scan_plan_main(&mut aot_mod, lowered.driver_fn, idx, &mut interner)?;
+        validate_module(&aot_mod)?;
+        let aot_rc = plan_module_rc(&aot_mod)?;
+        let aot_atoms = AtomTable::from_interner(&mut interner);
+        let obj = emit_module_object(
+            &aot_mod,
+            &aot_rc,
+            None,
+            Some(&interner),
+            &AotConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms: aot_atoms,
+                output_mode: AotOutputMode::PrintResult,
+                ..AotConfig::default()
+            },
+        )?;
+        let out_bin =
+            std::env::temp_dir().join(format!("zed-scan-plan-aot-{}-{idx}", std::process::id()));
+        let linked = link_executable(&obj, &LinkConfig::new(&out_bin))?;
+        let elf_bytes = std::fs::read(&linked.path)?;
+        check_standalone_elf(&obj.bytes, COMPILER_SYMBOL_DENYLIST, None)?;
+        check_standalone_elf(
+            &elf_bytes,
+            COMPILER_SYMBOL_DENYLIST,
+            Some(MAX_STANDALONE_AOT_BYTES),
+        )?;
+        assert!(linked.size_bytes < MAX_STANDALONE_AOT_BYTES);
+        let run = Command::new(&linked.path).output()?;
+        let _ = std::fs::remove_file(&out_bin);
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "executed scan plan {idx} AOT ELF failed (exit {:?}, stderr={})",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let aot_stdout = String::from_utf8(run.stdout)?;
+        assert_eq!(
+            aot_stdout.trim_end_matches('\n'),
+            jit_canon,
+            "executed AOT ELF stdout diverged from JIT on scan plan {idx}"
+        );
     }
     Ok(())
+}
+
+fn scan_plan_test_case(idx: usize) -> (Value, Value, Value) {
+    let iv = |n: i64| Value::Int(Int::from(n));
+    let pair = |a: i64, b: i64| Value::Tuple(vec![iv(a), iv(b)]);
+    match idx {
+        0 => (
+            Value::Tuple(vec![iv(2), iv(3), iv(4)]),
+            iv(0),
+            Value::Tuple(vec![iv(2), iv(5), iv(9)]),
+        ),
+        1 => (
+            Value::Tuple(vec![iv(2), iv(3), iv(4)]),
+            iv(1),
+            Value::Tuple(vec![iv(1), iv(2), iv(6)]),
+        ),
+        2 => (
+            Value::Tuple(vec![iv(2), iv(3), iv(4)]),
+            iv(10),
+            Value::Tuple(vec![iv(12), iv(15), iv(19)]),
+        ),
+        3 => (
+            Value::Tuple(vec![pair(1, 2), pair(3, 4), pair(5, 6)]),
+            pair(10, 20),
+            Value::Tuple(vec![pair(11, 22), pair(14, 26), pair(19, 32)]),
+        ),
+        4 => (
+            Value::Tuple(vec![iv(0), iv(1), iv(0)]),
+            iv(1),
+            Value::Tuple(vec![iv(1), iv(1), iv(1)]),
+        ),
+        _ => (
+            Value::Tuple(vec![pair(2, 2), pair(3, 3), pair(4, 4)]),
+            pair(0, 1),
+            Value::Tuple(vec![pair(2, 2), pair(5, 6), pair(9, 24)]),
+        ),
+    }
+}
+
+fn append_scan_plan_main(
+    m: &mut ZirModule,
+    driver_fn: FuncId,
+    idx: usize,
+    interner: &mut Interner,
+) -> Result<(), Box<dyn Error>> {
+    let span = Span::synthetic();
+    let body = m.regions.push(Region {
+        kind: RegionKind::Function,
+        params: Vec::new(),
+        nodes: Vec::new(),
+        results: Vec::new(),
+    });
+    let emit_i = |m: &mut ZirModule, n: i64| -> zed_zir::ValueId {
+        let cid = m.consts.push(ConstVal::Int(Int::from(n)));
+        push_node_val(
+            m,
+            body,
+            NodeKind::Const(cid),
+            &[],
+            EdgeFact::typed(ZirType::Int),
+            span,
+        )
+    };
+    let tup_ty = ZirType::Tuple(vec![ZirType::Int, ZirType::Int]);
+    let (state_ty, xs_v, seed_v) = match idx {
+        0..=2 => {
+            let a = emit_i(m, 2);
+            let b = emit_i(m, 3);
+            let c = emit_i(m, 4);
+            let seed = emit_i(
+                m,
+                if idx == 0 {
+                    0
+                } else if idx == 1 {
+                    1
+                } else {
+                    10
+                },
+            );
+            let arr = push_node_val(
+                m,
+                body,
+                NodeKind::Prim(PrimOp::ArrayMake),
+                &[a, b, c],
+                EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))),
+                span,
+            );
+            (ZirType::Int, arr, seed)
+        }
+        4 => {
+            let a = emit_i(m, 0);
+            let b = emit_i(m, 1);
+            let c = emit_i(m, 0);
+            let seed = emit_i(m, 1);
+            let arr = push_node_val(
+                m,
+                body,
+                NodeKind::Prim(PrimOp::ArrayMake),
+                &[a, b, c],
+                EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))),
+                span,
+            );
+            (ZirType::Int, arr, seed)
+        }
+        _ => {
+            let pairs = if idx == 3 {
+                [(1, 2), (3, 4), (5, 6)]
+            } else {
+                [(2, 2), (3, 3), (4, 4)]
+            };
+            let mut items = Vec::with_capacity(3);
+            for (x, y) in pairs {
+                let vx = emit_i(m, x);
+                let vy = emit_i(m, y);
+                items.push(push_node_val(
+                    m,
+                    body,
+                    NodeKind::Prim(PrimOp::TupleMake),
+                    &[vx, vy],
+                    EdgeFact::typed(tup_ty.clone()),
+                    span,
+                ));
+            }
+            let (sx, sy) = if idx == 3 { (10, 20) } else { (0, 1) };
+            let svx = emit_i(m, sx);
+            let svy = emit_i(m, sy);
+            let seed = push_node_val(
+                m,
+                body,
+                NodeKind::Prim(PrimOp::TupleMake),
+                &[svx, svy],
+                EdgeFact::typed(tup_ty.clone()),
+                span,
+            );
+            let arr = push_node_val(
+                m,
+                body,
+                NodeKind::Prim(PrimOp::ArrayMake),
+                &items,
+                EdgeFact::typed(ZirType::Array(Box::new(tup_ty.clone()))),
+                span,
+            );
+            (tup_ty, arr, seed)
+        }
+    };
+    let out = push_node_val(
+        m,
+        body,
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(driver_fn),
+        },
+        &[xs_v, seed_v],
+        EdgeFact::typed(ZirType::Array(Box::new(state_ty))),
+        span,
+    );
+    if let Some(r) = m.regions.get_mut(body) {
+        r.results.push(out);
+    }
+    let main_sym = interner.intern("main");
+    let main_fid = m.funcs.push(FuncDef {
+        name: main_sym,
+        body,
+        exported: true,
+        span,
+    });
+    m.entry = Some(main_fid);
+    Ok(())
+}
+
+fn push_node_val(
+    m: &mut ZirModule,
+    region: zed_zir::RegionId,
+    kind: NodeKind,
+    inputs: &[zed_zir::ValueId],
+    fact: EdgeFact,
+    span: Span,
+) -> zed_zir::ValueId {
+    let in_start = m.value_pool.len() as u32;
+    m.value_pool.extend_from_slice(inputs);
+    let in_span = IdSpan::new(in_start, inputs.len() as u32);
+    let nid = m.nodes.push(Node {
+        region,
+        kind,
+        inputs: in_span,
+        outputs: IdSpan::EMPTY,
+    });
+    m.node_spans.push(span);
+    let vid = m.values.push(ValueDef {
+        region,
+        origin: ValueOrigin::NodeOutput {
+            node: nid,
+            index: 0,
+        },
+        name: None,
+    });
+    m.edge_facts.push(fact);
+    let out_start = m.value_pool.len() as u32;
+    m.value_pool.push(vid);
+    if let Some(n) = m.nodes.get_mut(nid) {
+        n.outputs = IdSpan::new(out_start, 1);
+    }
+    if let Some(r) = m.regions.get_mut(region) {
+        r.nodes.push(nid);
+    }
+    vid
 }
 
 #[test]

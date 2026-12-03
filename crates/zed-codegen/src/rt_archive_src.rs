@@ -1,7 +1,30 @@
 //! Generated `Cargo.toml` and `src/lib.rs` templates for the standalone AOT
 //! runtime static archive (`libzed_aot_rt.a`).
 
+use std::fmt::Write as _;
 use std::path::Path;
+
+/// Canonical list of `zed-codegen` runtime shim modules embedded into
+/// `libzed_aot_rt.a` and hashed into its content-addressed cache key.
+pub const ARCHIVE_RT_MODULES: &[&str] = &[
+    "rt_shims",
+    "rt_atoms",
+    "rt_arith",
+    "rt_cmp",
+    "rt_coll",
+    "rt_coll_seq",
+    "rt_coll_map",
+    "rt_discard",
+    "rt_restitute",
+    "rt_join_seq",
+    "rt_join_seq_ops",
+    "rt_join_summary",
+    "rt_join_scan",
+    "rt_join_scan_par",
+    "rt_join_ops",
+    "rt_join_nway",
+    "rt_remap",
+];
 
 pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
     let rt_dir = ws_root.join("crates/zed-rt");
@@ -39,37 +62,18 @@ unsafe_code = "deny"
 
 pub(crate) fn render_archive_lib_rs(ws_root: &Path) -> String {
     let cg_src = ws_root.join("crates/zed-codegen/src");
-    let shims = cg_src.join("rt_shims.rs");
-    let atoms = cg_src.join("rt_atoms.rs");
-    let arith = cg_src.join("rt_arith.rs");
-    let cmp = cg_src.join("rt_cmp.rs");
-    let coll = cg_src.join("rt_coll.rs");
-    let coll_seq = cg_src.join("rt_coll_seq.rs");
-    let coll_map = cg_src.join("rt_coll_map.rs");
-    let restitute = cg_src.join("rt_restitute.rs");
-    let join_seq = cg_src.join("rt_join_seq.rs");
-    let join_seq_ops = cg_src.join("rt_join_seq_ops.rs");
-    let join_scan = cg_src.join("rt_join_scan.rs");
-    let join_scan_par = cg_src.join("rt_join_scan_par.rs");
-    let join_ops = cg_src.join("rt_join_ops.rs");
-    let join_nway = cg_src.join("rt_join_nway.rs");
-    format!(
-        "{ARCHIVE_ABI_PREFIX}\n#[path = {:?}]\nmod rt_shims;\n#[path = {:?}]\nmod rt_atoms;\n#[path = {:?}]\nmod rt_arith;\n#[path = {:?}]\nmod rt_cmp;\n#[path = {:?}]\nmod rt_coll;\n#[path = {:?}]\nmod rt_coll_seq;\n#[path = {:?}]\nmod rt_coll_map;\n#[path = {:?}]\nmod rt_restitute;\n#[path = {:?}]\nmod rt_join_seq;\n#[path = {:?}]\nmod rt_join_seq_ops;\n#[path = {:?}]\nmod rt_join_scan;\n#[path = {:?}]\nmod rt_join_scan_par;\n#[path = {:?}]\nmod rt_join_ops;\n#[path = {:?}]\nmod rt_join_nway;\n{ARCHIVE_SHIMS_SUFFIX}",
-        shims.display().to_string(),
-        atoms.display().to_string(),
-        arith.display().to_string(),
-        cmp.display().to_string(),
-        coll.display().to_string(),
-        coll_seq.display().to_string(),
-        coll_map.display().to_string(),
-        restitute.display().to_string(),
-        join_seq.display().to_string(),
-        join_seq_ops.display().to_string(),
-        join_scan.display().to_string(),
-        join_scan_par.display().to_string(),
-        join_ops.display().to_string(),
-        join_nway.display().to_string(),
-    )
+    let mut out = String::from(ARCHIVE_ABI_PREFIX);
+    out.push('\n');
+    for name in ARCHIVE_RT_MODULES {
+        let path = cg_src.join(format!("{name}.rs"));
+        let _ = writeln!(
+            out,
+            "#[path = {:?}]\nmod {name};",
+            path.display().to_string()
+        );
+    }
+    out.push_str(ARCHIVE_SHIMS_SUFFIX);
+    out
 }
 
 const ARCHIVE_ABI_PREFIX: &str = r#"//! Generated standalone AOT runtime archive crate (zero compiler/kernel deps).
@@ -112,6 +116,8 @@ pub mod abi_map {
         pub removed: u32,
         pub changed: u32,
         pub added: u32,
+        pub collision: u32,
+        pub boundary: u32,
     }
 }
 "#;
@@ -219,13 +225,18 @@ export_shim!(zed_jit_seq_slice_owned => rt_join_seq::zed_jit_seq_slice_owned : (
 export_shim!(zed_jit_seq_slice_by_key_owned => rt_join_seq::zed_jit_seq_slice_by_key_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_seq_sort_owned => rt_join_seq::zed_jit_seq_sort_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_seq_chunk_by_owned => rt_join_seq::zed_jit_seq_chunk_by_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64) -> Word);
-export_shim!(zed_jit_seq_range_summary_owned => rt_join_seq::zed_jit_seq_range_summary_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, a1t: u64, a1p: u64, a2t: u64, a2p: u64) -> Word);
+export_shim!(zed_jit_seq_range_summary_hinted_owned => rt_join_summary::zed_jit_seq_range_summary_hinted_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, a1t: u64, a1p: u64, a2t: u64, a2p: u64, h: u8) -> Word);
 export_shim!(zed_jit_seq_ordered_values_owned => rt_join_seq::zed_jit_seq_ordered_values_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
-export_shim!(zed_jit_seq_filter_owned => rt_join_seq::zed_jit_seq_filter_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64) -> Word);
+export_shim!(zed_jit_discard_owned => rt_discard::zed_jit_discard_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64, fl: u8) -> Word);
 export_shim!(zed_jit_prefix_scan_owned => rt_join_scan::zed_jit_prefix_scan_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_join3_owned => rt_join_ops::zed_jit_join3_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_join_diff_owned => rt_join_ops::zed_jit_join_diff_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, nt: u64, np: u64, mt: u64, mp: u64) -> Word);
 export_shim!(zed_jit_join_nway_owned => rt_join_ops::zed_jit_join_nway_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_reindex_owned => rt_remap::zed_jit_reindex_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_group_owned => rt_remap::zed_jit_group_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64) -> Word);
+export_shim!(zed_jit_map_inverse_owned => rt_remap::zed_jit_map_inverse_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
+export_shim!(zed_jit_map_image_owned => rt_remap::zed_jit_map_image_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
+export_shim!(zed_jit_classes_owned => rt_remap::zed_jit_classes_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, m: u8) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]

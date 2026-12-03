@@ -126,6 +126,7 @@ main() -> int = {
         .eval_entry(&mut interner)?
         .ok_or("missing reindex main")?;
     assert_eq!(k_val, Value::Int(Int::from(100)));
+    assert_4way("entry10_reindex_4way", reindex_src, "int:100")?;
 
     // 3. 4-way differential parity on large-shift (`b >= DEFAULT_POW_MAX_BITS`),
     //    zero-base, and negative-base shift edge cases matching `rt_arith.rs`.

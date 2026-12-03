@@ -18,6 +18,7 @@ use zed_types::{TypeArena, TypeId, TypeNode};
 
 #[cfg(test)]
 use crate::agent_elf::verify_standalone_aot_hygiene;
+pub use crate::oracle_opt::{R3OptOracleConfig, R3OptOracleReport, run_r3_opt_differential_oracle};
 #[cfg(test)]
 use crate::oracle_port::verify_port_replay_outputs;
 pub use crate::oracle_port::{PortReplayReport, verify_port_replay_parity};
@@ -242,7 +243,7 @@ struct NativeTierResults {
     aot_size_bytes: u64,
 }
 
-fn eval_kernel_value(
+pub(crate) fn eval_kernel_value(
     unit: &mut crate::pipeline::CompiledUnit,
 ) -> Result<zed_kernel::Value, DriverError> {
     let main_sym = unit.interner.get("main").ok_or(DriverError::MissingEntry)?;
@@ -281,7 +282,7 @@ fn format_kernel_canonical(
     Ok(k_canon)
 }
 
-fn format_kernel_canonical_typed(
+pub(crate) fn format_kernel_canonical_typed(
     k_val: &zed_kernel::Value,
     ret_ty: Option<TypeId>,
     type_arena: &TypeArena,
@@ -347,7 +348,7 @@ fn verify_aot_artifacts(
     verify_standalone_aot_hygiene(obj_bytes, linked_path, strip_aot)
 }
 
-fn exec_aot_stdout(path: &std::path::Path) -> Result<String, DriverError> {
+pub(crate) fn exec_aot_stdout(path: &std::path::Path) -> Result<String, DriverError> {
     let raw = exec_aot_raw(path)?;
     decode_utf8_trimmed(raw.stdout)
 }

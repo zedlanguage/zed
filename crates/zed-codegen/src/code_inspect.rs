@@ -216,14 +216,13 @@ fn inspect_codegen_inner(
     };
     let (_, _, capture) = lower_module_inner(p_zir, p_rc, &opt_plan, &mut obj, rt, atoms, opts)?;
     let captured = capture.unwrap_or_default().results;
-    let contified = prepared.contify_stats().lambdas_contified;
 
     let mut out = Vec::with_capacity(captured.len());
     for item in captured {
         let mut stats = p_zir.funcs.get(item.zir_id).map_or(opt_plan.stats, |fdef| {
             collect_func_region_stats(p_zir, &opt_plan, fdef.body, item.tail_calls_lowered)
         });
-        stats.contified_lambdas = contified;
+        stats.contified_lambdas = prepared.contified_for_func(item.zir_id);
         out.push(FuncCodegenInfo {
             name: item.name,
             clif: item.clif,

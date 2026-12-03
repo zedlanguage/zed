@@ -894,23 +894,13 @@ fn lld_link_and_rt_archive_cache_and_error_paths() -> TestRes {
     fs::write(fake_ws.join("crates/zed-num/src/lib.rs"), "")?;
     fs::write(fake_ws.join("crates/zed-rt/Cargo.toml"), "broken = [")?;
     fs::write(fake_ws.join("crates/zed-num/Cargo.toml"), "broken = [")?;
-    for f in [
-        "rt_shims.rs",
-        "rt_atoms.rs",
-        "rt_arith.rs",
-        "rt_cmp.rs",
-        "rt_coll.rs",
-        "rt_coll_seq.rs",
-        "rt_coll_map.rs",
-        "rt_restitute.rs",
-        "rt_join_seq.rs",
-        "rt_join_seq_ops.rs",
-        "rt_join_scan.rs",
-        "rt_join_scan_par.rs",
-        "rt_join_ops.rs",
-        "rt_join_nway.rs",
-    ] {
-        fs::write(fake_ws.join("crates/zed-codegen/src").join(f), "")?;
+    for name in zed_codegen::ARCHIVE_RT_MODULES {
+        fs::write(
+            fake_ws
+                .join("crates/zed-codegen/src")
+                .join(format!("{name}.rs")),
+            "",
+        )?;
     }
     let fake_cfg = RuntimeArchiveConfig {
         cache_dir: Some(dir.0.join("fake_cache")),

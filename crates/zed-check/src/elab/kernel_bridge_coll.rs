@@ -6,6 +6,7 @@ use zed_kernel::{MatchArm, Pattern, Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
+use zed_types::{TypeArena, TypeId, TypeNode};
 
 use crate::coll_ops::CollectionOp;
 use crate::elab::kernel_bridge::KernelLowerer;
@@ -20,6 +21,11 @@ pub(crate) enum KCollStep {
         count: usize,
         span: Span,
     },
+    RangeSummary {
+        count: usize,
+        carrier_hint: u8,
+        span: Span,
+    },
     Map {
         entries: Vec<bool>,
         span: Span,
@@ -29,7 +35,7 @@ pub(crate) enum KCollStep {
 /// Enqueues kernel lowering for a checked built-in [`CollectionOp`] expression.
 pub(crate) fn enter_kcoll_op(
     ctx: &KernelLowerer<'_>,
-    _eid: ExprId,
+    eid: ExprId,
     op: CollectionOp,
     expr: Expr,
     span: Span,
@@ -63,12 +69,25 @@ pub(crate) fn enter_kcoll_op(
         };
     }
 
+    let summary_hint = if op == CollectionOp::SeqRangeSummary {
+        Some(range_summary_carrier_hint(ctx, eid, &expr))
+    } else {
+        None
+    };
     let sources = collect_coll_sources(op, expr, span)?;
-    work.push(KStep::Coll(KCollStep::Op {
-        op,
-        count: sources.len(),
-        span,
-    }));
+    if let Some(carrier_hint) = summary_hint {
+        work.push(KStep::Coll(KCollStep::RangeSummary {
+            count: sources.len(),
+            carrier_hint,
+            span,
+        }));
+    } else {
+        work.push(KStep::Coll(KCollStep::Op {
+            op,
+            count: sources.len(),
+            span,
+        }));
+    }
     work.push(KStep::PopNonTail);
     for src in sources.into_iter().rev() {
         work.push(KStep::EvalArg(src));
@@ -90,12 +109,109 @@ pub(crate) fn run_kcoll_step(
             vals.push(out);
             Ok(())
         }
+        KCollStep::RangeSummary {
+            count,
+            carrier_hint,
+            span,
+        } => {
+            let mut args = drain_terms(vals, count);
+            if args.len() == 2 {
+                args.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
+            }
+            if carrier_hint != 0 {
+                args.push(
+                    ctx.arena
+                        .alloc_spanned(Term::Lit(Value::Int(Int::from(carrier_hint))), span),
+                );
+            }
+            let out = kprim(ctx, Prim::SeqRangeSummary, args, span);
+            vals.push(out);
+            Ok(())
+        }
         KCollStep::Map { entries, span } => {
             let out = finish_kmap_make(ctx, &entries, span, vals);
             vals.push(out);
             Ok(())
         }
     }
+}
+
+fn range_summary_carrier_hint(ctx: &KernelLowerer<'_>, eid: ExprId, expr: &Expr) -> u8 {
+    if let Expr::MethodCall { receiver, .. } = expr
+        && let Some(tid) = ctx.typed.expr_type(*receiver)
+    {
+        let hint = coll_elem_carrier_hint(&ctx.typed.arena, tid);
+        if hint != 0 {
+            return hint;
+        }
+    }
+    match ctx.typed.expr_type(eid) {
+        Some(tid) => scalar_carrier_hint(&ctx.typed.arena, tid),
+        None => 0,
+    }
+}
+
+fn coll_elem_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
+    let mut stack = vec![tid];
+    let mut found: Option<u8> = None;
+    while let Some(cur) = stack.pop() {
+        let elem = match arena.get(cur) {
+            Some(
+                TypeNode::Array { elem, .. } | TypeNode::Set(elem) | TypeNode::Range { elem, .. },
+            ) => *elem,
+            Some(TypeNode::Morphism { val, .. }) => *val,
+            Some(TypeNode::Union(arms)) => {
+                stack.extend(arms.iter().copied());
+                continue;
+            }
+            Some(
+                TypeNode::Never
+                | TypeNode::Atom(_)
+                | TypeNode::AnyAtom
+                | TypeNode::AtomPayload { .. },
+            ) => continue,
+            _ => return 0,
+        };
+        let h = scalar_carrier_hint(arena, elem);
+        if h == 0 {
+            return 0;
+        }
+        match found {
+            None => found = Some(h),
+            Some(prev) if prev == h => {}
+            Some(_) => return 0,
+        }
+    }
+    found.unwrap_or(0)
+}
+
+fn scalar_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
+    let mut stack = vec![tid];
+    let mut found: Option<u8> = None;
+    while let Some(cur) = stack.pop() {
+        let h = match arena.get(cur) {
+            Some(TypeNode::Int(_)) => 1,
+            Some(TypeNode::Float(_)) => 2,
+            Some(TypeNode::Rat) => 3,
+            Some(TypeNode::Union(arms)) => {
+                stack.extend(arms.iter().copied());
+                continue;
+            }
+            Some(
+                TypeNode::Never
+                | TypeNode::Atom(_)
+                | TypeNode::AnyAtom
+                | TypeNode::AtomPayload { .. },
+            ) => continue,
+            _ => return 0,
+        };
+        match found {
+            None => found = Some(h),
+            Some(prev) if prev == h => {}
+            Some(_) => return 0,
+        }
+    }
+    found.unwrap_or(0)
 }
 
 fn enter_kmap_make(
@@ -176,12 +292,7 @@ fn emit_kcoll_prim(
         CollectionOp::RangeSlice => (Prim::RangeSlice, false, false),
         CollectionOp::SeqMake => (Prim::SeqMake, false, false),
         CollectionOp::SeqConcat => (Prim::SeqConcat, false, false),
-        CollectionOp::SeqRangeSummary => {
-            if args.len() == 2 {
-                args.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
-            }
-            (Prim::SeqRangeSummary, false, false)
-        }
+        CollectionOp::SeqRangeSummary => (Prim::SeqRangeSummary, false, false),
     };
     // Kernel `Prim::ContainsKey` takes `(key, collection)` whereas internal order is `(collection, key)`.
     if swap_contains && args.len() == 2 {

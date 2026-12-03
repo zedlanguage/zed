@@ -43,8 +43,8 @@ impl EvalSession<'_, '_> {
             Prim::RangeGet => eval_range_get(args, self.atoms)?,
             Prim::RangeContains => eval_range_contains(args, self.atoms)?,
             Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
-            Prim::MapMake => eval_coll_make(true, prim, args)?,
-            Prim::SetMake => eval_coll_make(false, prim, args)?,
+            Prim::MapMake => self.eval_coll_make(true, prim, args)?,
+            Prim::SetMake => self.eval_coll_make(false, prim, args)?,
             Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
                 self.eval_remap_prim(prim, args)?
             }
@@ -108,6 +108,7 @@ impl EvalSession<'_, '_> {
                 if base.is_atom() {
                     return Ok(base);
                 }
+                let key = self.normalize_key_if_lazy(key)?;
                 let root = self.ensure_pmap_root(prim, "map.set", base)?;
                 let next = self.families.pmaps.insert(root, key, val);
                 Ok(Value::Lazy(self.families.alloc_pmap(next)))
@@ -117,6 +118,7 @@ impl EvalSession<'_, '_> {
                 if base.is_atom() {
                     return Ok(base);
                 }
+                let key = self.normalize_key_if_lazy(key)?;
                 let root = self.ensure_pmap_root(prim, "remove", base)?;
                 let next = self.families.pmaps.remove(root, &key);
                 Ok(Value::Lazy(self.families.alloc_pmap(next)))
@@ -146,15 +148,16 @@ impl EvalSession<'_, '_> {
                 } else {
                     map.into_values().collect()
                 };
-                Ok(Value::Tuple(elems))
+                Ok(self.make_pvec(elems))
             }
             Prim::SetInsert => {
                 let [base, elem] = take_n::<2>(args, prim)?;
                 if base.is_atom() {
                     return Ok(base);
                 }
+                let key = self.normalize_key_if_lazy(elem.clone())?;
                 let root = self.ensure_pmap_root(prim, "set.insert", base)?;
-                let next = self.families.pmaps.insert(root, elem.clone(), elem);
+                let next = self.families.pmaps.insert(root, key, elem);
                 Ok(Value::Lazy(self.families.alloc_pmap(next)))
             }
             _ => self.eval_set_binary(prim, args),
@@ -166,6 +169,7 @@ impl EvalSession<'_, '_> {
         if base.is_atom() {
             return Ok(base);
         }
+        let key = self.normalize_key_if_lazy(key)?;
         match base {
             Value::Family(ref map) => Ok(map
                 .get(&key)
@@ -233,6 +237,31 @@ impl EvalSession<'_, '_> {
         }
         Ok(Value::Family(lm))
     }
+
+    fn eval_coll_make(
+        &mut self,
+        is_map: bool,
+        prim: Prim,
+        args: Vec<Value>,
+    ) -> Result<Value, EvalBreak> {
+        let mut map = BTreeMap::new();
+        if is_map {
+            if !args.len().is_multiple_of(2) {
+                return Err(KernelError::TypeMismatch { prim }.into());
+            }
+            let mut it = args.into_iter();
+            while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                let k = self.normalize_key_if_lazy(k)?;
+                map.insert(k, v);
+            }
+        } else {
+            for elem in args {
+                let k = self.normalize_key_if_lazy(elem.clone())?;
+                map.insert(k, elem);
+            }
+        }
+        Ok(Value::Family(map))
+    }
 }
 
 fn retain_sorted_set(
@@ -258,24 +287,6 @@ fn retain_sorted_set(
         }
         found == keep_matches
     });
-}
-
-fn eval_coll_make(is_map: bool, prim: Prim, args: Vec<Value>) -> Result<Value, KernelError> {
-    let mut map = BTreeMap::new();
-    if is_map {
-        if !args.len().is_multiple_of(2) {
-            return Err(KernelError::TypeMismatch { prim });
-        }
-        let mut it = args.into_iter();
-        while let (Some(k), Some(v)) = (it.next(), it.next()) {
-            map.insert(k, v);
-        }
-    } else {
-        for elem in args {
-            map.insert(elem.clone(), elem);
-        }
-    }
-    Ok(Value::Family(map))
 }
 
 pub(crate) fn propagate_args(

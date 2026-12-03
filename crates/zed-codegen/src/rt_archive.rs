@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_hash::{Domain, Hasher};
 
-use crate::rt_archive_src::{render_archive_cargo_toml, render_archive_lib_rs};
+use crate::rt_archive_src::{ARCHIVE_RT_MODULES, render_archive_cargo_toml, render_archive_lib_rs};
 use crate::{CodegenError, io_err, link_err};
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -179,23 +179,15 @@ pub(crate) fn compute_archive_key(
         "Cargo.lock",
         "crates/zed-rt/Cargo.toml",
         "crates/zed-num/Cargo.toml",
-        "crates/zed-codegen/src/rt_shims.rs",
-        "crates/zed-codegen/src/rt_atoms.rs",
-        "crates/zed-codegen/src/rt_arith.rs",
-        "crates/zed-codegen/src/rt_cmp.rs",
-        "crates/zed-codegen/src/rt_coll.rs",
-        "crates/zed-codegen/src/rt_coll_seq.rs",
-        "crates/zed-codegen/src/rt_coll_map.rs",
-        "crates/zed-codegen/src/rt_restitute.rs",
-        "crates/zed-codegen/src/rt_join_seq.rs",
-        "crates/zed-codegen/src/rt_join_seq_ops.rs",
-        "crates/zed-codegen/src/rt_join_scan.rs",
-        "crates/zed-codegen/src/rt_join_scan_par.rs",
-        "crates/zed-codegen/src/rt_join_ops.rs",
-        "crates/zed-codegen/src/rt_join_nway.rs",
     ] {
         let bytes = fs::read(ws_root.join(rel)).map_err(io_err)?;
         hasher.write_str(rel);
+        hasher.write_bytes(&bytes);
+    }
+    for name in ARCHIVE_RT_MODULES {
+        let rel = format!("crates/zed-codegen/src/{name}.rs");
+        let bytes = fs::read(ws_root.join(&rel)).map_err(io_err)?;
+        hasher.write_str(&rel);
         hasher.write_bytes(&bytes);
     }
     Ok(hasher.finish().to_hex())

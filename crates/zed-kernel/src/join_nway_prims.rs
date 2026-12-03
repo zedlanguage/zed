@@ -111,15 +111,12 @@ impl EvalSession<'_, '_> {
                 .then_with(|| self.cmp_keys(&a.1, &b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let mut r_prefix_max_hi: Vec<&Value> = Vec::with_capacity(r_iv.len());
-        for (_, rhi, _, _) in &r_iv {
-            let next_max = match r_prefix_max_hi.last().copied() {
-                Some(prev) if self.cmp_keys(prev, rhi) == Ordering::Greater => prev,
-                _ => rhi,
-            };
-            r_prefix_max_hi.push(next_max);
+        if l_iv.is_empty() || r_iv.is_empty() {
+            return Ok(self.make_pvec(Vec::new()));
         }
+        let (cap, mut max_hi) = self.build_interval_max_hi(&r_iv);
         let mut out = Vec::new();
+        let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(64);
         for (llo, lhi, _, lv) in &l_iv {
             let r_end = r_iv.partition_point(|(rlo, _, _, _)| {
                 let ord = self.cmp_keys(rlo, lhi);
@@ -129,21 +126,100 @@ impl EvalSession<'_, '_> {
                     ord != Ordering::Greater
                 }
             });
-            let r_start = r_prefix_max_hi[..r_end].partition_point(|&max_hi| {
-                let ord = self.cmp_keys(max_hi, llo);
-                if half_open {
-                    ord != Ordering::Greater
-                } else {
-                    ord == Ordering::Less
+            if r_end == 0 {
+                continue;
+            }
+            self.collect_interval_overlaps(
+                &r_iv,
+                &mut max_hi,
+                cap,
+                r_end,
+                llo,
+                lv,
+                half_open,
+                &mut stack,
+                &mut out,
+            );
+        }
+        Ok(self.make_pvec(out))
+    }
+
+    fn build_interval_max_hi(
+        &self,
+        r_iv: &[(Value, Value, u64, Value)],
+    ) -> (usize, Vec<Option<usize>>) {
+        let cap = r_iv.len().next_power_of_two();
+        let mut max_hi: Vec<Option<usize>> = vec![None; cap * 2];
+        for i in 0..r_iv.len() {
+            max_hi[cap + i] = Some(i);
+        }
+        for node in (1..cap).rev() {
+            max_hi[node] = match (max_hi[node * 2], max_hi[node * 2 + 1]) {
+                (Some(a), Some(b)) => {
+                    Some(if self.cmp_keys(&r_iv[a].1, &r_iv[b].1) == Ordering::Less {
+                        b
+                    } else {
+                        a
+                    })
                 }
-            });
-            for (rlo, rhi, _, rv) in &r_iv[r_start..r_end] {
-                if self.intervals_overlap(llo, lhi, rlo, rhi, half_open) {
-                    out.push(Value::Tuple(vec![lv.clone(), rv.clone()]));
-                }
+                (a, None) => a,
+                (None, b) => b,
+            };
+        }
+        (cap, max_hi)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "iterative segment-tree overlap query threads tree arrays, bounds, left payload, and reusable stack"
+    )]
+    fn collect_interval_overlaps(
+        &self,
+        r_iv: &[(Value, Value, u64, Value)],
+        max_hi: &mut [Option<usize>],
+        cap: usize,
+        r_end: usize,
+        llo: &Value,
+        lv: &Value,
+        half_open: bool,
+        stack: &mut Vec<(usize, usize, usize)>,
+        out: &mut Vec<Value>,
+    ) {
+        stack.clear();
+        stack.push((1, 0, cap));
+        while let Some((node, seg_l, seg_r)) = stack.pop() {
+            if seg_l >= r_end {
+                continue;
+            }
+            let Some(best_idx) = max_hi[node] else {
+                continue;
+            };
+            let ord = self.cmp_keys(&r_iv[best_idx].1, llo);
+            let can_overlap = if half_open {
+                ord == Ordering::Greater
+            } else {
+                ord != Ordering::Less
+            };
+            if !can_overlap {
+                // `l_iv` is sorted ascending by `llo`, so any subtree whose maximum `hi`
+                // already precedes `llo` can never overlap this or any subsequent query.
+                max_hi[node] = None;
+                continue;
+            }
+            if seg_r - seg_l == 1 {
+                out.push(Value::Tuple(vec![lv.clone(), r_iv[seg_l].3.clone()]));
+                continue;
+            }
+            let mid = seg_l + (seg_r - seg_l) / 2;
+            let lc = node * 2;
+            let rc = lc + 1;
+            if mid < r_end && max_hi[rc].is_some() {
+                stack.push((rc, mid, seg_r));
+            }
+            if max_hi[lc].is_some() {
+                stack.push((lc, seg_l, mid));
             }
         }
-        Ok(Value::Tuple(out))
     }
 
     fn eval_range_algebra(&mut self, colls: Vec<Value>, mode: i64) -> Result<Value, EvalBreak> {
@@ -157,12 +233,11 @@ impl EvalSession<'_, '_> {
             NWAY_RANGE_INTERSECT => self.range_intersect_spans(&a, &b),
             _ => self.range_diff_spans(&a, &b),
         };
-        Ok(Value::Tuple(
-            spans
-                .into_iter()
-                .map(|(lo, hi)| Value::Tuple(vec![lo, hi]))
-                .collect(),
-        ))
+        let pairs = spans
+            .into_iter()
+            .map(|(lo, hi)| Value::Tuple(vec![lo, hi]))
+            .collect();
+        Ok(self.make_pvec(pairs))
     }
 
     fn parse_interval_triples(
@@ -303,22 +378,6 @@ impl EvalSession<'_, '_> {
             Ordering::Less => true,
             Ordering::Equal => !half_open,
             Ordering::Greater => false,
-        }
-    }
-
-    fn intervals_overlap(
-        &self,
-        lo1: &Value,
-        hi1: &Value,
-        lo2: &Value,
-        hi2: &Value,
-        half_open: bool,
-    ) -> bool {
-        if half_open {
-            self.cmp_keys(lo1, hi2) == Ordering::Less && self.cmp_keys(lo2, hi1) == Ordering::Less
-        } else {
-            self.cmp_keys(lo1, hi2) != Ordering::Greater
-                && self.cmp_keys(lo2, hi1) != Ordering::Greater
         }
     }
 }

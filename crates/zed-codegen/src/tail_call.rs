@@ -13,9 +13,10 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, ContifyStats, FuncId, ModuleRcPlan, NodeId, NodeKind, OwnershipMode, RcOp,
-    RegionId, RegionRcPlan, ValueId, ZirModule, analyze_contification, apply_alias_facts,
-    contify_module_in_place, plan_module_rc, verify_rc_balance,
+    ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeId,
+    NodeKind, OwnershipMode, RcOp, RegionId, RegionRcPlan, ValueId, ZirModule,
+    analyze_contification, apply_alias_facts, contify_module_in_place, plan_module_rc,
+    verify_rc_balance,
 };
 
 use crate::CodegenError;
@@ -33,6 +34,7 @@ pub(crate) enum PreparedModule<'a> {
     Owned {
         owned: Box<(ZirModule, ModuleRcPlan)>,
         contify_stats: ContifyStats,
+        per_func_contified: Vec<usize>,
     },
 }
 
@@ -61,6 +63,61 @@ impl PreparedModule<'_> {
             }
         }
     }
+
+    #[inline]
+    pub(crate) fn contified_for_func(&self, fid: FuncId) -> usize {
+        match self {
+            Self::Borrowed { .. } => 0,
+            Self::Owned {
+                per_func_contified, ..
+            } => per_func_contified.get(fid.0 as usize).copied().unwrap_or(0),
+        }
+    }
+}
+
+fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
+    let mut counts = vec![0usize; zir.funcs.len()];
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        let mut stack = vec![fdef.body];
+        let mut count = 0usize;
+        while let Some(rid) = stack.pop() {
+            let Some(reg) = zir.regions.get(rid) else {
+                continue;
+            };
+            for &nid in &reg.nodes {
+                if plan
+                    .decision(nid)
+                    .is_some_and(ContifyDecision::is_contified)
+                {
+                    count += 1;
+                }
+                if let Some(node) = zir.nodes.get(nid) {
+                    match node.kind {
+                        NodeKind::Gamma { branches } => {
+                            stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
+                        }
+                        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
+                            stack.push(body);
+                        }
+                        NodeKind::ElseHandle {
+                            body,
+                            arms,
+                            default_arm,
+                        } => {
+                            stack.push(body);
+                            for arm in zir.else_arms(arms).unwrap_or(&[]) {
+                                stack.push(arm.handler);
+                            }
+                            stack.extend(default_arm);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        counts[fid.0 as usize] = count;
+    }
+    counts
 }
 
 /// Verifies `rc_plan` against `zir`, runs dominator tail-lambda contification
@@ -90,6 +147,7 @@ pub(crate) fn prepare_module_for_codegen<'a>(
             contify_stats: plan.stats(),
         });
     }
+    let per_func_contified = count_contified_per_func(zir, &plan);
     let mut owned = zir.clone();
     let contify_stats = contify_module_in_place(&mut owned)?;
     let new_rc = plan_module_rc(&owned)?;
@@ -98,6 +156,7 @@ pub(crate) fn prepare_module_for_codegen<'a>(
     Ok(PreparedModule::Owned {
         owned: Box::new((owned, new_rc)),
         contify_stats,
+        per_func_contified,
     })
 }
 

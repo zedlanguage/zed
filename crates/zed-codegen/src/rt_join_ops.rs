@@ -17,7 +17,8 @@ use crate::abi_map::AtomTable;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
 pub(crate) use crate::rt_join_nway::zed_jit_join_nway_owned;
 use crate::rt_join_seq::{
-    closure_arity, cmp_words_canon, extract_sorted_kv, invoke_closure_borrowed,
+    ConvErr, closure_arity, cmp_words_canon, conv_err_word, extract_sorted_kv_res,
+    invoke_closure_borrowed,
 };
 use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
 
@@ -105,9 +106,13 @@ pub(crate) unsafe extern "C" fn zed_jit_join3_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, at, &atom_check) {
             return merged;
         }
-        let (Some(le), Some(re)) = (extract_sorted_kv(c, args[0]), extract_sorted_kv(c, args[1]))
-        else {
-            return Word::atom(at.type_mismatch);
+        let le = match extract_sorted_kv_res(c, args[0]) {
+            Ok(es) => es,
+            Err(err) => return conv_err_word(at, err),
+        };
+        let re = match extract_sorted_kv_res(c, args[1]) {
+            Ok(es) => es,
+            Err(err) => return conv_err_word(at, err),
         };
         let joined_entries = {
             let ord = HeapWordOrd(c);
@@ -373,16 +378,16 @@ pub(crate) unsafe extern "C" fn zed_jit_join_diff_owned(
             added: at.added,
         };
         let (m_old, old_tmp) = match ensure_pmap(c, old_w) {
-            Some(p) => p,
-            None => return Word::atom(at.type_mismatch),
+            Ok(p) => p,
+            Err(err) => return conv_err_word(at, err),
         };
         let (m_new, new_tmp) = match ensure_pmap(c, new_w) {
-            Some(p) => p,
-            None => {
+            Ok(p) => p,
+            Err(err) => {
                 if old_tmp {
                     let _ = c.heap.dec_rc(m_old);
                 }
-                return Word::atom(at.type_mismatch);
+                return conv_err_word(at, err);
             }
         };
         let out = or_rt_err(at, c.heap.pmap_struct_diff(m_old, m_new, diff_atoms));
@@ -400,14 +405,14 @@ pub(crate) unsafe extern "C" fn zed_jit_join_diff_owned(
     unsafe_code,
     reason = "borrowing PMap or converting collection Word to PMap"
 )]
-unsafe fn ensure_pmap(c: &mut RtContext, w: Word) -> Option<(Word, bool)> {
+unsafe fn ensure_pmap(c: &mut RtContext, w: Word) -> Result<(Word, bool), ConvErr> {
     // SAFETY: Caller guarantees `w` is live in `c.heap`.
     unsafe {
-        if c.heap.header(w).ok()?.tag == ObjTag::PMap {
-            return Some((w, false));
+        if c.heap.header(w).map_err(|_| ConvErr::TypeMismatch)?.tag == ObjTag::PMap {
+            return Ok((w, false));
         }
-        let kvs = extract_sorted_kv(c, w)?;
-        let m = c.heap.alloc_pmap(&kvs).ok()?;
-        Some((m, true))
+        let kvs = extract_sorted_kv_res(c, w)?;
+        let m = c.heap.alloc_pmap(&kvs).map_err(ConvErr::Rt)?;
+        Ok((m, true))
     }
 }

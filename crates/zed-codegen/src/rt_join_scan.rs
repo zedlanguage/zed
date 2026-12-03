@@ -14,7 +14,7 @@ use crate::abi_map::AtomTable;
 use crate::rt_arith::{int_to_word_with_atom, word_to_int};
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
 use crate::rt_join_scan_par::try_blelloch_fast_scan;
-use crate::rt_join_seq::{extract_seq_words, invoke_closure_borrowed};
+use crate::rt_join_seq::{conv_err_word, extract_seq_words_res, invoke_closure_borrowed};
 use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
 
 const SCAN_DIR_EXCLUSIVE: i64 = 1;
@@ -89,8 +89,9 @@ pub(crate) unsafe extern "C" fn zed_jit_prefix_scan_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, at, &check_atoms) {
             return merged;
         }
-        let Some(elems) = extract_seq_words(c, coll) else {
-            return Word::atom(at.type_mismatch);
+        let elems = match extract_seq_words_res(c, coll) {
+            Ok(elems) => elems,
+            Err(err) => return conv_err_word(at, err),
         };
         if elems.is_empty() {
             return or_rt_err(at, c.heap.alloc_pam_seq(&[]));
@@ -126,7 +127,7 @@ unsafe fn eval_canonical_tree_scan(
         let mut owned_out: Vec<Word> = Vec::with_capacity(elems.len());
         let n = elems.len();
         for (idx, &elem) in elems.iter().enumerate() {
-            if user_atom_id_of(c, elem).is_some() {
+            if !cfg.allow_atom_acc && user_atom_id_of(c, elem).is_some() {
                 let _ = c.heap.inc_rc(elem);
                 release_tree_blocks(c, &blocks);
                 release_items(c, &owned_out);
@@ -144,28 +145,27 @@ unsafe fn eval_canonical_tree_scan(
                 } else {
                     finish_tree_prefix_word(c, at, &blocks, init_opt, cfg, step_fn)
                 };
-                if user_atom_id_of(c, cur).is_some() {
+                if !cfg.allow_atom_acc && user_atom_id_of(c, cur).is_some() {
                     release_tree_blocks(c, &blocks);
                     release_items(c, &owned_out);
                     return cur;
                 }
                 owned_out.push(cur);
                 if idx + 1 < n
-                    && let Some(err) =
-                        push_tree_block(c, at, &mut blocks, elem, cfg.fast_op, step_fn)
+                    && let Some(err) = push_tree_block(c, at, &mut blocks, elem, cfg, step_fn)
                 {
                     release_tree_blocks(c, &blocks);
                     release_items(c, &owned_out);
                     return err;
                 }
             } else {
-                if let Some(err) = push_tree_block(c, at, &mut blocks, elem, cfg.fast_op, step_fn) {
+                if let Some(err) = push_tree_block(c, at, &mut blocks, elem, cfg, step_fn) {
                     release_tree_blocks(c, &blocks);
                     release_items(c, &owned_out);
                     return err;
                 }
                 let cur = finish_tree_prefix_word(c, at, &blocks, init_opt, cfg, step_fn);
-                if user_atom_id_of(c, cur).is_some() {
+                if !cfg.allow_atom_acc && user_atom_id_of(c, cur).is_some() {
                     release_tree_blocks(c, &blocks);
                     release_items(c, &owned_out);
                     return cur;
@@ -189,7 +189,7 @@ unsafe fn push_tree_block(
     at: &AtomTable,
     blocks: &mut Vec<(u32, Word)>,
     elem: Word,
-    fast_op: i64,
+    cfg: ScanCfg,
     step_fn: Word,
 ) -> Option<Word> {
     // SAFETY: Caller guarantees `blocks` contains owned words and `elem`/`step_fn` are live.
@@ -198,10 +198,10 @@ unsafe fn push_tree_block(
         let mut cur = elem;
         let mut h = 0u32;
         while let Some((_, left)) = blocks.pop_if(|(th, _)| *th == h) {
-            let next = apply_scan_word(c, at, fast_op, false, step_fn, left, cur);
+            let next = apply_scan_word(c, at, cfg.fast_op, cfg.allow_atom_acc, step_fn, left, cur);
             let _ = c.heap.dec_rc(left);
             let _ = c.heap.dec_rc(cur);
-            if user_atom_id_of(c, next).is_some() {
+            if !cfg.allow_atom_acc && user_atom_id_of(c, next).is_some() {
                 return Some(next);
             }
             cur = next;
@@ -356,7 +356,7 @@ unsafe fn apply_scan_word(
             let _ = c.heap.inc_rc(lhs);
             return lhs;
         }
-        if user_atom_id_of(c, rhs).is_some() {
+        if !allow_atom_acc && user_atom_id_of(c, rhs).is_some() {
             let _ = c.heap.inc_rc(rhs);
             return rhs;
         }

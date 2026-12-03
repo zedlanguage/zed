@@ -12,7 +12,7 @@ use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, bui
 use crate::abi_map::AtomTable;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
 use crate::rt_join_seq::{
-    closure_arity, cmp_words_canon, extract_seq_words, invoke_closure_borrowed,
+    closure_arity, cmp_words_canon, conv_err_word, extract_seq_words_res, invoke_closure_borrowed,
 };
 use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
 
@@ -58,8 +58,9 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_sort_owned(
         if (flags & SORT_FLAG_REVERSE_ONLY) != 0 {
             return eval_reverse_only(c, at, coll);
         }
-        let Some(elems) = extract_seq_words(c, coll) else {
-            return Word::atom(at.type_mismatch);
+        let elems = match extract_seq_words_res(c, coll) {
+            Ok(elems) => elems,
+            Err(err) => return conv_err_word(at, err),
         };
         let kf_opt = if (flags & SORT_FLAG_HAS_KEY_FN) != 0 {
             match args.get(2).copied() {
@@ -153,8 +154,9 @@ unsafe fn eval_reverse_only(c: &mut RtContext, at: &AtomTable, coll: Word) -> Wo
             bs.reverse();
             return or_rt_err(at, c.heap.alloc_bytes(&bs));
         }
-        let Some(mut xs) = extract_seq_words(c, coll) else {
-            return Word::atom(at.type_mismatch);
+        let mut xs = match extract_seq_words_res(c, coll) {
+            Ok(xs) => xs,
+            Err(err) => return conv_err_word(at, err),
         };
         xs.reverse();
         or_rt_err(at, c.heap.alloc_pam_seq(&xs))
@@ -180,8 +182,9 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_chunk_by_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, at, &[coll, kf]) {
             return merged;
         }
-        let Some(elems) = extract_seq_words(c, coll) else {
-            return Word::atom(at.type_mismatch);
+        let elems = match extract_seq_words_res(c, coll) {
+            Ok(elems) => elems,
+            Err(err) => return conv_err_word(at, err),
         };
         let two_arg = closure_arity(c, kf) == Some(2);
         let mut chunk_words: Vec<Word> = Vec::new();
@@ -435,8 +438,9 @@ unsafe fn slice_seq_scan_by_key(
 ) -> Word {
     // SAFETY: Caller guarantees `coll` and `kf_opt` are live words in `c.heap`.
     unsafe {
-        let Some(elems) = extract_seq_words(c, coll) else {
-            return Word::atom(at.type_mismatch);
+        let elems = match extract_seq_words_res(c, coll) {
+            Ok(elems) => elems,
+            Err(err) => return conv_err_word(at, err),
         };
         let two_arg = kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
         let mut kept = Vec::new();

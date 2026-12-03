@@ -74,7 +74,7 @@ impl EvalSession<'_, '_> {
         }
         let elems = self.extract_ordered_elems(prim, "scan", coll)?;
         if elems.is_empty() {
-            return Ok(EvalOutcome::Value(Value::Tuple(Vec::new())));
+            return Ok(EvalOutcome::Value(self.make_pvec(Vec::new())));
         }
         if cfg.canonical_tree {
             return self.eval_scan_canonical_tree(elems, step_fn, init_opt, cfg);
@@ -137,7 +137,7 @@ impl EvalSession<'_, '_> {
                 acc = Some(next);
             }
         }
-        Ok(EvalOutcome::Value(Value::Tuple(out)))
+        Ok(EvalOutcome::Value(self.make_pvec(out)))
     }
 
     fn eval_scan_canonical_tree(
@@ -151,7 +151,7 @@ impl EvalSession<'_, '_> {
         let mut tree = CanonicalTreeFold::new();
         let n = elems.len();
         for (idx, elem) in elems.into_iter().enumerate() {
-            if elem.is_atom() {
+            if !cfg.allow_atom_acc && elem.is_atom() {
                 return Ok(EvalOutcome::Value(elem));
             }
             if cfg.exclusive {
@@ -165,31 +165,38 @@ impl EvalSession<'_, '_> {
                         dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
                     }
                 };
-                if cur.is_atom() {
+                if !cfg.allow_atom_acc && cur.is_atom() {
                     return Ok(EvalOutcome::Value(cur));
                 }
                 out.push(cur);
                 if idx + 1 < n
-                    && let Some(dep) =
-                        self.push_tree_leaf(&mut tree, elem, cfg.fast_op, &step_fn)?
+                    && let Some(dep) = self.push_tree_leaf(
+                        &mut tree,
+                        elem,
+                        cfg.fast_op,
+                        cfg.allow_atom_acc,
+                        &step_fn,
+                    )?
                 {
                     return Ok(dep);
                 }
             } else {
-                if let Some(dep) = self.push_tree_leaf(&mut tree, elem, cfg.fast_op, &step_fn)? {
+                if let Some(dep) =
+                    self.push_tree_leaf(&mut tree, elem, cfg.fast_op, cfg.allow_atom_acc, &step_fn)?
+                {
                     return Ok(dep);
                 }
                 let cur = match self.finish_tree_prefix(&tree, &init_opt, cfg, &step_fn)? {
                     EvalOutcome::Value(v) => v,
                     dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
                 };
-                if cur.is_atom() {
+                if !cfg.allow_atom_acc && cur.is_atom() {
                     return Ok(EvalOutcome::Value(cur));
                 }
                 out.push(cur);
             }
         }
-        Ok(EvalOutcome::Value(Value::Tuple(out)))
+        Ok(EvalOutcome::Value(self.make_pvec(out)))
     }
 
     fn push_tree_leaf(
@@ -197,6 +204,7 @@ impl EvalSession<'_, '_> {
         tree: &mut CanonicalTreeFold,
         elem: Value,
         fast_op: i64,
+        allow_atom_acc: bool,
         step_fn: &Value,
     ) -> Result<Option<EvalOutcome>, EvalBreak> {
         let mut early: Option<EvalOutcome> = None;
@@ -204,9 +212,9 @@ impl EvalSession<'_, '_> {
             if early.is_some() {
                 return Ok(Value::Unit);
             }
-            match self.apply_scan_step(fast_op, false, step_fn, a, b) {
+            match self.apply_scan_step(fast_op, allow_atom_acc, step_fn, a, b) {
                 Ok(EvalOutcome::Value(v)) => {
-                    if v.is_atom() {
+                    if !allow_atom_acc && v.is_atom() {
                         early = Some(EvalOutcome::Value(v.clone()));
                     }
                     Ok(v)
@@ -286,7 +294,7 @@ impl EvalSession<'_, '_> {
         if !allow_atom_acc && lhs.is_atom() {
             return Ok(EvalOutcome::Value(lhs));
         }
-        if rhs.is_atom() {
+        if !allow_atom_acc && rhs.is_atom() {
             return Ok(EvalOutcome::Value(rhs));
         }
         if fast_op == FAST_OP_CLOSURE {

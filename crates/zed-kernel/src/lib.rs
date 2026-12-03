@@ -17,6 +17,7 @@ pub mod analysis;
 mod analysis_ports;
 mod coll_prims;
 mod coll_seq_prims;
+mod diff_eq;
 pub mod error;
 pub mod eval;
 mod eval_dispatch;

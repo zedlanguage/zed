@@ -314,12 +314,23 @@ fn rt_join_edge_closures_and_happy_paths() -> Result<(), Box<dyn std::error::Err
             4,
         );
         ctx.heap.dec_rc(r_atom_acc)?;
+        let r_tree_atom = zed_jit_prefix_scan_owned(
+            &raw mut ctx,
+            &raw const at,
+            [f_s, Word::int(1 | (1 << 2) | 16 | 1024), clo_first2, boom].as_ptr(),
+            4,
+        );
+        assert_eq!(
+            ctx.heap.pam_seq_to_vec(r_tree_atom)?,
+            vec![boom, boom, boom]
+        );
+        ctx.heap.dec_rc(r_tree_atom)?;
         assert_eq!(
             zed_jit_prefix_scan_owned(
                 &raw mut ctx,
                 &raw const at,
-                [f_s, Word::int(1 | (1 << 2) | 16 | 1024), clo_first2, boom].as_ptr(),
-                4
+                [f_s, Word::int(1 | (1 << 2) | 16), clo_first2, boom].as_ptr(),
+                4,
             ),
             boom
         );
@@ -655,28 +666,38 @@ fn rt_join_edge_closures_and_happy_paths() -> Result<(), Box<dyn std::error::Err
         for w in [clo_true1, clo_first1, s_runs] {
             ctx.heap.dec_rc(w)?;
         }
-        assert_eq!(
-            zed_jit_seq_filter_owned(
-                &raw mut ctx,
-                &raw const at,
-                ps1.tag(),
-                ps1.payload_bits(),
-                clo_boom1.tag(),
-                clo_boom1.payload_bits()
-            ),
-            boom
+        // Predicate failure atoms are retained per key (`Map(K, V | F_p)`).
+        let flt_pset_boom = zed_jit_seq_filter_owned(
+            &raw mut ctx,
+            &raw const at,
+            ps1.tag(),
+            ps1.payload_bits(),
+            clo_boom1.tag(),
+            clo_boom1.payload_bits(),
         );
         assert_eq!(
-            zed_jit_seq_filter_owned(
-                &raw mut ctx,
-                &raw const at,
-                s_desc.tag(),
-                s_desc.payload_bits(),
-                clo_boom1.tag(),
-                clo_boom1.payload_bits()
-            ),
-            boom
+            ctx.heap.pmap_entries(flt_pset_boom)?,
+            vec![(Word::int(1), boom), (Word::int(2), boom)]
         );
+        ctx.heap.dec_rc(flt_pset_boom)?;
+
+        let flt_seq_boom = zed_jit_seq_filter_owned(
+            &raw mut ctx,
+            &raw const at,
+            s_desc.tag(),
+            s_desc.payload_bits(),
+            clo_boom1.tag(),
+            clo_boom1.payload_bits(),
+        );
+        assert_eq!(
+            ctx.heap.pmap_entries(flt_seq_boom)?,
+            vec![
+                (Word::int(0), boom),
+                (Word::int(1), boom),
+                (Word::int(2), boom),
+            ]
+        );
+        ctx.heap.dec_rc(flt_seq_boom)?;
 
         for w in [
             s_desc,

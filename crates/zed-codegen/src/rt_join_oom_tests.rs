@@ -287,3 +287,414 @@ fn rt_join_oom_sweeps_preserve_zero_leaks() -> Result<(), Box<dyn std::error::Er
     }
     Ok(())
 }
+
+#[test]
+fn zir_carrier_hint_and_archive_error_paths() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_zir::ZirType;
+
+    use crate::join_ops::{zir_coll_elem_carrier_hint, zir_scalar_carrier_hint};
+    use crate::rt_archive::{compute_archive_key, install_built_archive, stage_archive_crate};
+
+    assert_eq!(zir_scalar_carrier_hint(&ZirType::Int), 1);
+    assert_eq!(zir_scalar_carrier_hint(&ZirType::F64), 2);
+    assert_eq!(zir_scalar_carrier_hint(&ZirType::F32), 2);
+    assert_eq!(zir_scalar_carrier_hint(&ZirType::Rat), 3);
+    assert_eq!(zir_scalar_carrier_hint(&ZirType::Bool), 0);
+    assert_eq!(
+        zir_scalar_carrier_hint(&ZirType::Union(vec![
+            ZirType::Int,
+            ZirType::Int,
+            ZirType::Atom(None),
+        ])),
+        1
+    );
+    assert_eq!(
+        zir_scalar_carrier_hint(&ZirType::Union(vec![ZirType::Int, ZirType::F64])),
+        0
+    );
+
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Array(Box::new(ZirType::Int))),
+        1
+    );
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Set(Box::new(ZirType::F64))),
+        2
+    );
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Range(Box::new(ZirType::Rat))),
+        3
+    );
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Map(
+            Box::new(ZirType::Int),
+            Box::new(ZirType::F64),
+        )),
+        2
+    );
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Union(vec![
+            ZirType::Array(Box::new(ZirType::Int)),
+            ZirType::Set(Box::new(ZirType::Int)),
+            ZirType::Atom(None),
+        ])),
+        1
+    );
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Union(vec![
+            ZirType::Array(Box::new(ZirType::Int)),
+            ZirType::Array(Box::new(ZirType::F64)),
+        ])),
+        0
+    );
+    assert_eq!(
+        zir_coll_elem_carrier_hint(&ZirType::Array(Box::new(ZirType::Bool))),
+        0
+    );
+    assert_eq!(zir_coll_elem_carrier_hint(&ZirType::Bool), 0);
+
+    // Exercise `rt_archive` I/O failure paths on a minimal temp directory.
+    let tmp = std::env::temp_dir().join(format!("zed_rt_arch_err_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("crates/zed-rt/src"))?;
+    std::fs::create_dir_all(tmp.join("crates/zed-num/src"))?;
+    std::fs::write(tmp.join("Cargo.lock"), "")?;
+    std::fs::write(tmp.join("crates/zed-rt/Cargo.toml"), "")?;
+    std::fs::write(tmp.join("crates/zed-num/Cargo.toml"), "")?;
+    assert!(compute_archive_key(&tmp, b"rustc", "", "").is_err());
+
+    let blocker = tmp.join("blocker_file");
+    std::fs::write(&blocker, b"x")?;
+    assert!(stage_archive_crate(&tmp, &blocker, "", "").is_err());
+    let stage_toml_dir = tmp.join("stage_toml_dir");
+    std::fs::create_dir_all(stage_toml_dir.join("Cargo.toml"))?;
+    assert!(stage_archive_crate(&tmp, &stage_toml_dir, "", "").is_err());
+    let stage_lib_dir = tmp.join("stage_lib_dir");
+    std::fs::create_dir_all(stage_lib_dir.join("src/lib.rs"))?;
+    assert!(stage_archive_crate(&tmp, &stage_lib_dir, "", "").is_err());
+    assert!(
+        install_built_archive(&blocker, &blocker, &tmp.join("a.tmp"), &tmp.join("a.out"),).is_err()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "unit testing C-ABI rt_join, rt_join_seq, and rt_remap error and OOM paths"
+)]
+#[test]
+fn rt_join_seq_and_remap_error_and_oom_paths() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rt_remap::{
+        CLASSES_MODE_ADJ_MAP, CLASSES_MODE_LINK_MAP, CLASSES_MODE_PAIR_SEQ, CLASSES_MODE_PAIR_SET,
+        zed_jit_classes_owned, zed_jit_group_owned,
+    };
+
+    #[expect(unsafe_code, reason = "C-ABI test closure returning user atom")]
+    unsafe extern "C" fn tramp_err_atom(
+        ctx_ptr: *mut RtContext,
+        _ct: u64,
+        _cp: u64,
+        args: *const Word,
+        len: usize,
+    ) -> Word {
+        // SAFETY: Test trampoline releases owned args and returns user atom.
+        unsafe {
+            let ctx = &mut *ctx_ptr;
+            for w in std::slice::from_raw_parts(args, len) {
+                let _ = ctx.heap.dec_rc(*w);
+            }
+            Word::atom(12345)
+        }
+    }
+
+    #[expect(unsafe_code, reason = "C-ABI test closure returning group key")]
+    unsafe extern "C" fn tramp_id_key(
+        ctx_ptr: *mut RtContext,
+        _ct: u64,
+        _cp: u64,
+        args: *const Word,
+        len: usize,
+    ) -> Word {
+        // SAFETY: Returns scalar value arg after releasing owned args.
+        unsafe {
+            let ctx = &mut *ctx_ptr;
+            let s = std::slice::from_raw_parts(args, len);
+            let k = s
+                .get(1)
+                .or_else(|| s.first())
+                .copied()
+                .unwrap_or(Word::int(0));
+            for w in s {
+                let _ = ctx.heap.dec_rc(*w);
+            }
+            let _ = ctx.heap.inc_rc(k);
+            k
+        }
+    }
+
+    let (mut ctx, at) = make_ctx_and_atoms();
+    let u = Word::unit();
+    // SAFETY: All `Word` values are live in `ctx.heap` and cleaned up with zero leaks.
+    unsafe {
+        // 1. Join3 invalid RHS + duplicate-region atom handler + JoinDiff old_tmp cleanup + SeqConcat l_tmp cleanup.
+        let pm = ctx
+            .heap
+            .alloc_pmap(&[(Word::int(1), Word::int(10)), (Word::int(2), Word::int(20))])?;
+        let empty = ctx.heap.alloc_pmap(&[])?;
+        let bad_args = [pm, Word::int(7), Word::int(0)];
+        let r_bad = zed_jit_join3_owned(&raw mut ctx, &raw const at, bad_args.as_ptr(), 3);
+        assert_eq!(r_bad, Word::atom(at.type_mismatch));
+
+        let err_cl = ctx
+            .heap
+            .alloc_closure(tramp_err_atom as *const () as usize, 2, &[])?;
+        let dup_args = [pm, empty, Word::int(1 | 1024), err_cl, err_cl, err_cl];
+        let r_dup = zed_jit_join3_owned(&raw mut ctx, &raw const at, dup_args.as_ptr(), 6);
+        assert_eq!(r_dup, Word::atom(12345));
+
+        let seq = ctx.heap.alloc_array(&[Word::int(1), Word::int(2)])?;
+        let bad = Word::int(9);
+        let d_bad = zed_jit_join_diff_owned(
+            &raw mut ctx,
+            &raw const at,
+            seq.tag(),
+            seq.payload_bits(),
+            bad.tag(),
+            bad.payload_bits(),
+            u.tag(),
+            u.payload_bits(),
+        );
+        assert_eq!(d_bad, Word::atom(at.type_mismatch));
+        let c_bad = zed_jit_seq_concat_owned(
+            &raw mut ctx,
+            &raw const at,
+            seq.tag(),
+            seq.payload_bits(),
+            bad.tag(),
+            bad.payload_bits(),
+        );
+        assert_eq!(c_bad, Word::atom(at.type_mismatch));
+
+        // 2. `rt_remap`: invalid graph/pair inputs across all 4 `Classes` modes.
+        for mode in [
+            CLASSES_MODE_PAIR_SEQ,
+            CLASSES_MODE_PAIR_SET,
+            CLASSES_MODE_LINK_MAP,
+            CLASSES_MODE_ADJ_MAP,
+            99,
+        ] {
+            let r = zed_jit_classes_owned(
+                &raw mut ctx,
+                &raw const at,
+                bad.tag(),
+                bad.payload_bits(),
+                mode,
+            );
+            assert_eq!(r, Word::atom(at.type_mismatch));
+        }
+        let bad_seq_non_heap = ctx.heap.alloc_array(&[Word::int(1)])?;
+        assert_eq!(
+            zed_jit_classes_owned(
+                &raw mut ctx,
+                &raw const at,
+                bad_seq_non_heap.tag(),
+                bad_seq_non_heap.payload_bits(),
+                CLASSES_MODE_PAIR_SEQ,
+            ),
+            Word::atom(at.type_mismatch)
+        );
+        let triple = ctx
+            .heap
+            .alloc_array(&[Word::int(1), Word::int(2), Word::int(3)])?;
+        let bad_seq_triple = ctx.heap.alloc_array(&[triple])?;
+        assert_eq!(
+            zed_jit_classes_owned(
+                &raw mut ctx,
+                &raw const at,
+                bad_seq_triple.tag(),
+                bad_seq_triple.payload_bits(),
+                CLASSES_MODE_PAIR_SEQ,
+            ),
+            Word::atom(at.type_mismatch)
+        );
+        let bad_pset = ctx.heap.alloc_pset(&[Word::int(1)])?;
+        assert_eq!(
+            zed_jit_classes_owned(
+                &raw mut ctx,
+                &raw const at,
+                bad_pset.tag(),
+                bad_pset.payload_bits(),
+                CLASSES_MODE_PAIR_SET,
+            ),
+            Word::atom(at.type_mismatch)
+        );
+        let bad_adj = ctx.heap.alloc_pmap(&[(Word::int(1), Word::int(9))])?;
+        assert_eq!(
+            zed_jit_classes_owned(
+                &raw mut ctx,
+                &raw const at,
+                bad_adj.tag(),
+                bad_adj.payload_bits(),
+                CLASSES_MODE_ADJ_MAP,
+            ),
+            Word::atom(at.type_mismatch)
+        );
+        for w in [
+            pm,
+            empty,
+            err_cl,
+            seq,
+            bad_seq_non_heap,
+            triple,
+            bad_seq_triple,
+            bad_pset,
+            bad_adj,
+        ] {
+            ctx.heap.dec_rc(w)?;
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+
+        // 3. `expand_finite_range_words` memory-limit check on a large finite range.
+        let mut r_ctx = RtContext::with_limits(64, 512);
+        let big_rng = r_ctx.heap.alloc_range(0, 10_000, 1, false)?;
+        let e_pm = r_ctx.heap.alloc_pmap(&[])?;
+        let r_oom = zed_jit_join_diff_owned(
+            &raw mut r_ctx,
+            &raw const at,
+            big_rng.tag(),
+            big_rng.payload_bits(),
+            e_pm.tag(),
+            e_pm.payload_bits(),
+            u.tag(),
+            u.payload_bits(),
+        );
+        assert_eq!(r_oom, Word::atom(at.alloc_failed));
+        r_ctx.heap.dec_rc(big_rng)?;
+        r_ctx.heap.dec_rc(e_pm)?;
+        assert_eq!(r_ctx.heap.live_objects(), 0);
+
+        // 4. `zed_jit_group_owned` and `zed_jit_classes_owned` inner-bucket OOM sweeps.
+        let mut saw_grp_oom = false;
+        let mut saw_cls_oom = false;
+        for extra in (0..=4096u64).step_by(64) {
+            let mut g_ctx = RtContext::with_limits(64, 512 + extra);
+            let Ok(m) = g_ctx.heap.alloc_pmap(&[
+                (Word::int(1), Word::int(10)),
+                (Word::int(2), Word::int(20)),
+                (Word::int(3), Word::int(30)),
+            ]) else {
+                assert_eq!(g_ctx.heap.live_objects(), 0);
+                continue;
+            };
+            let Ok(kf) = g_ctx
+                .heap
+                .alloc_closure(tramp_id_key as *const () as usize, 2, &[])
+            else {
+                g_ctx.heap.dec_rc(m)?;
+                assert_eq!(g_ctx.heap.live_objects(), 0);
+                continue;
+            };
+            let g_out = zed_jit_group_owned(
+                &raw mut g_ctx,
+                &raw const at,
+                m.tag(),
+                m.payload_bits(),
+                kf.tag(),
+                kf.payload_bits(),
+            );
+            if g_out == Word::atom(at.alloc_failed) {
+                saw_grp_oom = true;
+            } else {
+                g_ctx.heap.dec_rc(g_out)?;
+            }
+            let c_out = zed_jit_classes_owned(
+                &raw mut g_ctx,
+                &raw const at,
+                m.tag(),
+                m.payload_bits(),
+                CLASSES_MODE_LINK_MAP,
+            );
+            if c_out == Word::atom(at.alloc_failed) {
+                saw_cls_oom = true;
+            } else {
+                g_ctx.heap.dec_rc(c_out)?;
+            }
+            g_ctx.heap.dec_rc(m)?;
+            g_ctx.heap.dec_rc(kf)?;
+            assert_eq!(g_ctx.heap.live_objects(), 0);
+        }
+        assert!(saw_grp_oom, "expected Group inner-bucket OOM");
+        assert!(saw_cls_oom, "expected Classes inner-bucket OOM");
+
+        // 5. `rt_discard`: nested open Range under `DISCARD_FLAG_TOP_DOWN` propagates error cleanly.
+        #[expect(unsafe_code, reason = "C-ABI test closure returning true")]
+        unsafe extern "C" fn tramp_true(
+            ctx_ptr: *mut RtContext,
+            _ct: u64,
+            _cp: u64,
+            args: *const Word,
+            len: usize,
+        ) -> Word {
+            // SAFETY: Releases owned args and returns `true`.
+            unsafe {
+                let ctx = &mut *ctx_ptr;
+                for w in std::slice::from_raw_parts(args, len) {
+                    let _ = ctx.heap.dec_rc(*w);
+                }
+                Word::bool(true)
+            }
+        }
+        let mut d_ctx = RtContext::default();
+        let open_rng = d_ctx.heap.alloc_range_open(1, 1)?;
+        let nested_open = d_ctx.heap.alloc_pmap(&[(Word::int(1), open_rng)])?;
+        let cl_true = d_ctx
+            .heap
+            .alloc_closure(tramp_true as *const () as usize, 2, &[])?;
+        let d_err = crate::rt_discard::zed_jit_discard_owned(
+            &raw mut d_ctx,
+            &raw const at,
+            nested_open.tag(),
+            nested_open.payload_bits(),
+            cl_true.tag(),
+            cl_true.payload_bits(),
+            crate::rt_discard::DISCARD_FLAG_TOP_DOWN,
+        );
+        assert_eq!(d_err, Word::atom(at.type_mismatch));
+        // Top-level open Range fails `extract_sorted_kv_res`; nested Tuple is kept as non-family leaf.
+        let top_open_err = crate::rt_discard::zed_jit_discard_owned(
+            &raw mut d_ctx,
+            &raw const at,
+            open_rng.tag(),
+            open_rng.payload_bits(),
+            cl_true.tag(),
+            cl_true.payload_bits(),
+            0,
+        );
+        assert_eq!(top_open_err, Word::atom(at.type_mismatch));
+        let leaf_tup = d_ctx.heap.alloc_tuple(&[Word::int(7), Word::int(8)])?;
+        let map_with_tup = d_ctx.heap.alloc_pmap(&[(Word::int(1), leaf_tup)])?;
+        let td_leaf = crate::rt_discard::zed_jit_discard_owned(
+            &raw mut d_ctx,
+            &raw const at,
+            map_with_tup.tag(),
+            map_with_tup.payload_bits(),
+            cl_true.tag(),
+            cl_true.payload_bits(),
+            crate::rt_discard::DISCARD_FLAG_TOP_DOWN,
+        );
+        assert_eq!(d_ctx.heap.header(td_leaf)?.tag, ObjTag::PMap);
+        for w in [
+            td_leaf,
+            map_with_tup,
+            leaf_tup,
+            open_rng,
+            nested_open,
+            cl_true,
+        ] {
+            d_ctx.heap.dec_rc(w)?;
+        }
+        assert_eq!(d_ctx.heap.live_objects(), 0);
+    }
+    Ok(())
+}
