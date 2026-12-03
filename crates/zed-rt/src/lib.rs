@@ -26,6 +26,12 @@ pub mod abi_maps;
 pub mod abi_objects;
 pub mod abi_ports;
 pub mod bytes;
+pub mod dbsp;
+mod dbsp_delay;
+mod dbsp_fix;
+mod dbsp_sched;
+mod dbsp_wave;
+mod dbsp_window;
 pub mod frame_ring;
 mod frame_ring_ops;
 pub mod heap;
@@ -123,6 +129,13 @@ mod zset_float_forest;
 mod zset_ops;
 mod zset_trace;
 
+pub use dbsp::{
+    ClosedWindow, DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, FirstArrivalDedupWindow,
+    FixConfig, FixOutcome, FrontierAntichain, KeyedCoalescer, LatePolicy, LatestSignal,
+    MergeStream, MergeTag, NestedFixRunner, OrderMode, PathGraph, PathSummary, TaggedEvent,
+    TumblingWindow, WaveScheduler, WaveStamp, WindowEventOutcome, ZDelay, ZDifferentiator,
+    ZIntegrator,
+};
 pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
 pub use heap_atomic::{RC_ATOMIC_BIT, RC_COUNT_MASK, SharedHeapView, rc_count_of, rc_is_atomic};
