@@ -8,8 +8,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use zed_intern::Interner;
-use zed_resolve::{DefId, DefKind, Resolution};
+use zed_resolve::{DefId, DefKind, Resolution, UnitId};
 use zed_syntax::ast::{AstArena, Decl, StringPart, Type, TypeId};
 
 use crate::agent_handles::unwrap_annotated;
@@ -23,7 +22,6 @@ use crate::workspace_loader::LoadedWorkspace;
 #[derive(Default)]
 pub(crate) struct InterpShimLines {
     lines: BTreeSet<String>,
-    builtin_id_name: Option<String>,
 }
 
 impl InterpShimLines {
@@ -47,19 +45,24 @@ impl InterpShimLines {
         ));
     }
 
-    fn intern_builtin_id(&mut self, used_names: &mut BTreeSet<String>) -> String {
-        if let Some(existing) = &self.builtin_id_name {
-            return existing.clone();
+    fn record_never_overload(&mut self, fn_name: &str) {
+        self.lines
+            .insert(format!("{fn_name}(__zed_n: Never) -> Never = __zed_n;"));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltinParam {
+    Utf8String,
+    Never,
+}
+
+impl BuiltinParam {
+    fn matches_name(self, name: &str) -> bool {
+        match self {
+            Self::Utf8String => matches!(name, "Utf8String" | "String"),
+            Self::Never => matches!(name, "Never" | "never"),
         }
-        let mut idx = 0usize;
-        let mut cand = format!("__zed_interp_id{idx}");
-        while !used_names.insert(cand.clone()) {
-            idx += 1;
-            cand = format!("__zed_interp_id{idx}");
-        }
-        self.record_identity_overload(&cand);
-        self.builtin_id_name = Some(cand.clone());
-        cand
     }
 }
 
@@ -85,20 +88,28 @@ pub(crate) fn collect_unit_string_interp_edits(
             continue;
         };
         if let (Some(span), Some(res)) = (arena.expr_span(eid), unit_res.expr_resolution(eid)) {
+            let (s, e) = (span.start.as_usize(), span.end.as_usize());
             let (has_builtin, all_builtin) = builtin_utf8_status(res, ctx);
-            let target = if let Some(mangled) = resolve_mangled_or_shim(res, ctx, shims, used_names)
-            {
-                if has_builtin && !resolution_has_user_utf8_overload(res, ws, ctx) {
+            if let Some(mangled) = resolve_mangled_or_shim(res, ctx, shims, used_names) {
+                if has_builtin
+                    && !resolution_has_exact_user_param(res, ws, ctx, BuiltinParam::Utf8String)
+                {
                     interp_shims.record_identity_overload(&mangled);
                 }
-                mangled
+                if !resolution_has_exact_user_param(res, ws, ctx, BuiltinParam::Never) {
+                    interp_shims.record_never_overload(&mangled);
+                }
+                emit_inter_hole_edits(source, arena, parts, (s, e), &mangled, ctx, edits);
             } else if !is_entry && all_builtin {
-                interp_shims.intern_builtin_id(used_names)
-            } else {
-                continue;
-            };
-            let (s, e) = (span.start.as_usize(), span.end.as_usize());
-            emit_inter_hole_edits(source, arena, parts, (s, e), &target, ctx, edits);
+                push_valid_edit(
+                    source,
+                    s,
+                    s,
+                    "{ local Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; ".to_owned(),
+                    edits,
+                );
+                push_valid_edit(source, e, e, " }".to_owned(), edits);
+            }
         }
     }
 }
@@ -127,10 +138,15 @@ fn is_builtin_utf8(def_id: DefId, ctx: &LinkCtx<'_>) -> bool {
     })
 }
 
-fn resolution_has_user_utf8_overload(
+/// Returns `true` only when a user overload has an exact unary `target`
+/// parameter (following type aliases, never suppressing the builtin identity
+/// overload for broader unions like `bool | Utf8String`, `any`, or defaulted
+/// multi-parameter overloads where the builtin is strictly more specific).
+fn resolution_has_exact_user_param(
     res: &Resolution,
     ws: &LoadedWorkspace,
     ctx: &LinkCtx<'_>,
+    target: BuiltinParam,
 ) -> bool {
     matches!(
         res,
@@ -139,11 +155,16 @@ fn resolution_has_user_utf8_overload(
                 .resolved
                 .overload_candidates(*set_id)
                 .iter()
-                .any(|&d| !is_builtin_utf8(d, ctx) && def_accepts_unary_utf8(d, ws, ctx))
+                .any(|&d| !is_builtin_utf8(d, ctx) && def_has_exact_unary_param(d, ws, ctx, target))
     )
 }
 
-fn def_accepts_unary_utf8(def_id: DefId, ws: &LoadedWorkspace, ctx: &LinkCtx<'_>) -> bool {
+fn def_has_exact_unary_param(
+    def_id: DefId,
+    ws: &LoadedWorkspace,
+    ctx: &LinkCtx<'_>,
+    target: BuiltinParam,
+) -> bool {
     ctx.resolved.defs.get(def_id).is_some_and(|info| {
         ws.units
             .get(info.unit.index())
@@ -156,10 +177,9 @@ fn def_accepts_unary_utf8(def_id: DefId, ws: &LoadedWorkspace, ctx: &LinkCtx<'_>
                         && matches!(
                             arena.decl(id),
                             Some(Decl::Function { params, .. })
-                                if !params.is_empty()
-                                    && params[1..].iter().all(|p| p.default.is_some())
-                                    && params[0].ty.is_none_or(|tid| {
-                                        type_covers_utf8_string(arena, tid, ctx.interner)
+                                if params.len() == 1
+                                    && params[0].ty.is_some_and(|tid| {
+                                        type_is_exact_builtin(info.unit, tid, ws, ctx, target)
                                     })
                         )
                 })
@@ -167,23 +187,74 @@ fn def_accepts_unary_utf8(def_id: DefId, ws: &LoadedWorkspace, ctx: &LinkCtx<'_>
     })
 }
 
-fn type_covers_utf8_string(arena: &AstArena, root: TypeId, interner: &Interner) -> bool {
-    let mut stack = vec![root];
-    while let Some(tid) = stack.pop() {
-        match arena.ty(tid) {
-            Some(Type::Name(segs)) if segs.len() == 1 => {
-                if matches!(
-                    interner.resolve_or_empty(segs[0]),
-                    "Utf8String" | "Any" | "any"
-                ) {
-                    return true;
+fn type_is_exact_builtin(
+    start_unit: UnitId,
+    root: TypeId,
+    ws: &LoadedWorkspace,
+    ctx: &LinkCtx<'_>,
+    target: BuiltinParam,
+) -> bool {
+    let mut stack = vec![(start_unit, root)];
+    let mut visited_aliases = BTreeSet::new();
+    while let Some((uid, tid)) = stack.pop() {
+        let Some((unit, ures)) = ws.units.get(uid.index()).zip(ctx.resolved.units.get(uid)) else {
+            return false;
+        };
+        match unit.parsed.arena.ty(tid) {
+            Some(Type::Name(_)) => {
+                let Some(Resolution::Single(target_def)) = ures.type_resolution(tid) else {
+                    return false;
+                };
+                let Some(tinfo) = ctx.resolved.defs.get(*target_def) else {
+                    return false;
+                };
+                if matches!(tinfo.kind, DefKind::Prelude { is_func: false })
+                    && target.matches_name(ctx.interner.resolve_or_empty(tinfo.name))
+                {
+                    continue;
+                }
+                if matches!(tinfo.kind, DefKind::Type)
+                    && visited_aliases.insert(*target_def)
+                    && let Some(alias_body) = find_type_alias_body(*target_def, tinfo.unit, ws, ctx)
+                {
+                    stack.push((tinfo.unit, alias_body));
+                    continue;
+                }
+                return false;
+            }
+            Some(Type::Or(alts)) if !alts.is_empty() => {
+                for &alt in alts {
+                    stack.push((uid, alt));
                 }
             }
-            Some(Type::Or(alts)) => stack.extend(alts.iter().copied()),
-            _ => {}
+            _ => return false,
         }
     }
-    false
+    true
+}
+
+fn find_type_alias_body(
+    def_id: DefId,
+    uid: UnitId,
+    ws: &LoadedWorkspace,
+    ctx: &LinkCtx<'_>,
+) -> Option<TypeId> {
+    let unit = ws.units.get(uid.index())?;
+    let ures = ctx.resolved.units.get(uid)?;
+    let arena = &unit.parsed.arena;
+    unit.parsed.top_decls.iter().find_map(|&raw_id| {
+        let id = unwrap_annotated(arena, raw_id);
+        if (ures.decl_def(id) == Some(def_id) || ures.decl_all_defs(id).contains(&def_id))
+            && let Some(Decl::TypeAlias {
+                type_params, ty, ..
+            }) = arena.decl(id)
+            && type_params.is_empty()
+        {
+            Some(*ty)
+        } else {
+            None
+        }
+    })
 }
 
 fn emit_inter_hole_edits(

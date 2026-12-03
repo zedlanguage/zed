@@ -27,7 +27,7 @@ use crate::unit_link_map::apply_edits_tracked;
 use crate::workspace_fs::{
     acquire_sorted_path_locks, apply_non_overlapping_edits, atomic_write_batch,
 };
-use crate::workspace_loader::{PackageConfig, unit_path_from_file};
+use crate::workspace_loader::{PackageConfig, resolve_unit_file, unit_path_from_file};
 use crate::{DriverError, io_err};
 
 /// Executes a locked, workspace-aware semantic edit on `path` inside `pkg_root`.
@@ -66,13 +66,8 @@ pub(crate) fn edit_package_file(
     let is_zed = path.extension().is_some_and(|e| e == "zed")
         || canon_path.extension().is_some_and(|e| e == "zed");
     let importers = if is_zed {
-        let target_dotteds = collect_target_dotted_aliases(path, &canon_path, &canon_root)?;
-        let mut by_sib: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-        for target_dotted in &target_dotteds {
-            for sib in find_importing_siblings(&pkg_files, &canon_path, target_dotted) {
-                by_sib.entry(sib).or_default().push(target_dotted.clone());
-            }
-        }
+        ensure_valid_unit_path(path, &canon_path, &canon_root)?;
+        let by_sib = find_importing_siblings_by_canon(&pkg_files, &canon_root, &canon_path);
         total_edits += stage_multi_alias_sibling_updates(&by_sib, &decls, &opts.op, &mut overlays)?;
         by_sib.into_keys().collect()
     } else {
@@ -367,108 +362,136 @@ fn is_exported_symbol(decls: &[DeclEntry], selector: &str) -> bool {
         .any(|d| !d.local && (d.name == selector || d.name == bare))
 }
 
-fn walk_own_package_entries(pkg_root: &Path, mut visit: impl FnMut(PathBuf, fs::FileType)) {
-    let mut stack = vec![pkg_root.to_path_buf()];
+pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
+    let Ok(canon_root) = fs::canonicalize(pkg_root) else {
+        return Vec::new();
+    };
+    let mut visited_dirs = BTreeSet::from([canon_root.clone()]);
+    let mut stack = vec![canon_root.clone()];
+    let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
             let p = entry.path();
-            if ft.is_dir() {
-                if p != pkg_root && p.join("zed.manifest").is_file() {
-                    continue;
+            if let Ok(canon_p) = fs::canonicalize(&p)
+                && canon_p.starts_with(&canon_root)
+            {
+                if canon_p.is_dir() {
+                    if !(canon_p != canon_root && canon_p.join("zed.manifest").is_file())
+                        && visited_dirs.insert(canon_p)
+                    {
+                        stack.push(p);
+                    }
+                } else if p.extension().is_some_and(|e| e == "zed") && canon_p.is_file() {
+                    files.push(canon_p);
                 }
-                stack.push(p);
-            } else {
-                visit(p, ft);
             }
         }
     }
-}
-
-pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    walk_own_package_entries(pkg_root, |p, ft| {
-        if is_zed_file_or_symlink(&p, &ft) {
-            files.push(fs::canonicalize(&p).unwrap_or(p));
-        }
-    });
     files.sort();
     files.dedup();
     files
 }
 
-fn is_zed_file_or_symlink(path: &Path, ft: &fs::FileType) -> bool {
-    path.extension().is_some_and(|e| e == "zed")
-        && (ft.is_file() || (ft.is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_file())))
-}
-
-/// Collects every dotted module name by which siblings inside `canon_root` may
-/// import `path` / `canon_path`, preserving symlinked module aliases (e.g.
-/// `alias.zed -> base.zed`) alongside the canonical target unit path.
-fn collect_target_dotted_aliases(
+fn ensure_valid_unit_path(
     path: &Path,
     canon_path: &Path,
     canon_root: &Path,
-) -> Result<Vec<String>, DriverError> {
-    let mut aliases = BTreeSet::new();
+) -> Result<(), DriverError> {
     if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
-        && let Ok(segs) = unit_path_from_file(canon_root, &canon_parent.join(file_name))
+        && unit_path_from_file(canon_root, &canon_parent.join(file_name)).is_ok()
     {
-        aliases.insert(segs.join("."));
+        return Ok(());
     }
-    walk_own_package_entries(canon_root, |p, ft| {
-        if ft.is_symlink()
-            && p.extension().is_some_and(|e| e == "zed")
-            && fs::canonicalize(&p).ok().as_deref() == Some(canon_path)
-            && let Ok(segs) = unit_path_from_file(canon_root, &p)
-        {
-            aliases.insert(segs.join("."));
-        }
-    });
-    match unit_path_from_file(canon_root, canon_path) {
-        Ok(segs) => {
-            aliases.insert(segs.join("."));
-        }
-        Err(msg) if aliases.is_empty() => return Err(DriverError::Runtime(msg)),
-        Err(_) => {}
-    }
-    Ok(aliases.into_iter().collect())
+    unit_path_from_file(canon_root, canon_path)
+        .map(|_| ())
+        .map_err(DriverError::Runtime)
 }
 
+fn sibling_import_paths(sib: &Path) -> Option<Vec<Vec<String>>> {
+    let src = fs::read_to_string(sib).ok()?;
+    let mut interner = Interner::new();
+    let parsed = zed_syntax::parse_module(FileId(0), &src, &mut interner);
+    let imports = extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls);
+    Some(
+        imports
+            .into_iter()
+            .map(|spec| {
+                spec.path
+                    .iter()
+                    .map(|&s| interner.resolve_or_empty(s).to_owned())
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
+/// Matches siblings' dotted imports to `canon_target` by canonical path.
+fn find_importing_siblings_by_canon(
+    pkg_files: &[PathBuf],
+    canon_root: &Path,
+    canon_target: &Path,
+) -> BTreeMap<PathBuf, Vec<String>> {
+    let mut by_sib: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for sib in pkg_files {
+        if sib == canon_target {
+            continue;
+        }
+        let Some(paths) = sibling_import_paths(sib) else {
+            continue;
+        };
+        let mut matched = BTreeSet::new();
+        for dep_segs in paths {
+            let dep_file = resolve_unit_file(canon_root, &dep_segs);
+            if fs::canonicalize(&dep_file).ok().as_deref() == Some(canon_target) {
+                matched.insert(dep_segs.join("."));
+            }
+        }
+        if !matched.is_empty() {
+            by_sib.insert(sib.clone(), matched.into_iter().collect());
+        }
+    }
+    by_sib
+}
+
+#[cfg(test)]
 pub(crate) fn find_importing_siblings(
     pkg_files: &[PathBuf],
     canon_target: &Path,
     target_dotted: &str,
 ) -> Vec<PathBuf> {
-    let mut importers = Vec::new();
+    let mut out = Vec::new();
     for sib in pkg_files {
-        if sib == canon_target {
-            continue;
-        }
-        let Ok(src) = fs::read_to_string(sib) else {
-            continue;
-        };
-        let mut interner = Interner::new();
-        let parsed = zed_syntax::parse_module(FileId(0), &src, &mut interner);
-        let imports = extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls);
-        let imports_target = imports.iter().any(|spec| {
-            let dotted: String = spec
-                .path
-                .iter()
-                .map(|&s| interner.resolve_or_empty(s))
-                .collect::<Vec<_>>()
-                .join(".");
-            dotted == target_dotted
-        });
-        if imports_target {
-            importers.push(sib.clone());
+        if sib.as_path() != canon_target
+            && let Some(paths) = sibling_import_paths(sib)
+        {
+            for segs in paths {
+                if segs.join(".") == target_dotted {
+                    out.push(sib.clone());
+                    break;
+                }
+            }
         }
     }
-    importers
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oracle::TempDirGuard;
+
+    #[test]
+    fn find_importing_siblings_matches_target_dotted() {
+        if let Ok(tmp) = TempDirGuard::new("agent_edit_ws_sib") {
+            let (t, a) = (tmp.dir.join("b.zed"), tmp.dir.join("a.zed"));
+            let _ = fs::write(&t, "f() -> int = 1;\n");
+            let _ = fs::write(&a, "import b.{f};\nmain() -> int = f();\n");
+            let res = find_importing_siblings(&[t.clone(), a.clone()], &t, "b");
+            assert_eq!(res, vec![a]);
+        }
+    }
 }

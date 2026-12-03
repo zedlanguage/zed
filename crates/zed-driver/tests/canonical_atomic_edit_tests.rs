@@ -408,5 +408,62 @@ fn symlinked_module_alias_updates_importers_when_editing_alias_or_target()
         None,
     )?;
     assert_eq!(run6.canonical, "int:42");
+
+    // 6. Directory symlink alias (`aliasdir -> real`) + symlink loop (`loopdir -> pkg`)
+    // AND unrelated in-package symlink pointing outside the package root (R4-B10 / #7 / R4-N5).
+    let real_dir = pkg.join("real");
+    fs::create_dir_all(&real_dir)?;
+    let real_base = real_dir.join("mod_base.zed");
+    let real_src = "helper(x: int) -> int = x + 5;\n";
+    fs::write(&real_base, real_src)?;
+    let alias_dir = pkg.join("aliasdir");
+    symlink(&real_dir, &alias_dir)?;
+    let loop_dir = pkg.join("loopdir");
+    symlink(&pkg, &loop_dir)?;
+
+    let out_pkg_file = scratch.path.join("outside_unrelated.zed");
+    let out_pkg_src = "unrelated() -> int = 99;\n";
+    fs::write(&out_pkg_file, out_pkg_src)?;
+    symlink(&out_pkg_file, pkg.join("outside_link.zed"))?;
+    let out_pkg_dir = scratch.path.join("outside_dir");
+    fs::create_dir_all(&out_pkg_dir)?;
+    fs::write(out_pkg_dir.join("ext.zed"), "ext() -> int = 1;\n")?;
+    symlink(&out_pkg_dir, pkg.join("outside_dir_link"))?;
+
+    let dir_main = pkg.join("dir_main.zed");
+    fs::write(
+        &dir_main,
+        concat!(
+            "import aliasdir.mod_base.{helper};\n",
+            "main() -> int = helper(37);\n",
+        ),
+    )?;
+    let out7 = edit_file(
+        &real_base,
+        &EditOptions {
+            expect_hash: hash_source_hex(real_src),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "add_five".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out7.written);
+    let dir_main_after = fs::read_to_string(&dir_main)?;
+    assert!(
+        dir_main_after.contains("import aliasdir.mod_base.{add_five}")
+            && dir_main_after.contains("add_five(37)"),
+        "directory-symlink alias missed sibling update: {dir_main_after}"
+    );
+    assert_eq!(fs::read_to_string(&out_pkg_file)?, out_pkg_src);
+    let run7 = run_workspace_jit(
+        &dir_main,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run7.canonical, "int:42");
     Ok(())
 }

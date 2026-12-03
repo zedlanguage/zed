@@ -94,7 +94,7 @@ pub fn const_val_mem_bytes(val: &ConstVal) -> usize {
         | ConstVal::F32(_)
         | ConstVal::Atom(_) => 16,
         ConstVal::Int(n) => int_mem_bytes(n),
-        ConstVal::Rat(r) => 32 + int_payload_bytes(&r.num()) + int_payload_bytes(&r.den()),
+        ConstVal::Rat(r) => 32 + int_payload_bytes(r.num_ref()) + int_payload_bytes(r.den_ref()),
         ConstVal::Str(s) => 24 + s.len(),
         ConstVal::Bytes(b) => 24 + b.len(),
     }

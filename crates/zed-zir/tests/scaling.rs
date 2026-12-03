@@ -266,6 +266,150 @@ fn build_single_tied_ring_2reg(k: usize) -> (ZirModule, Interner) {
     )
 }
 
+fn build_ring_with_one_changed_edge(k: usize) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let mut interner = Interner::new();
+            let sp = Span::synthetic();
+            let int_f = EdgeFact::typed(ZirType::Int);
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut fids = Vec::with_capacity(k);
+            let mut rids = Vec::with_capacity(k);
+            let mut ps = Vec::with_capacity(k);
+            for i in 0..k {
+                let name = interner.intern(&format!("ring1e_{i}"));
+                let (rid, p) =
+                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+                fids.push(b.add_function(name, rid, i == 0, sp)?);
+                rids.push(rid);
+                ps.push(p[0]);
+            }
+            if let Some(&entry) = fids.first() {
+                b.set_entry(entry);
+            }
+            for i in 0..k {
+                let next = ApplyTarget::Direct(fids[(i + 1) % k]);
+                let alt = if i == 0 { 2 % k } else { (i + k - 1) % k };
+                let second = ApplyTarget::Direct(fids[alt]);
+                let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
+                let (_, c2) = b.emit_apply(rids[i], second, &[ps[i]], one_int, sp)?;
+                let (_, out) =
+                    b.emit_prim(rids[i], PrimOp::Sub, &[c1[0], c2[0]], int_f.clone(), sp)?;
+                b.set_region_results(rids[i], &[out])?;
+            }
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
+fn build_distinct_ring_plus_pair(n: usize) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let k = n + 2;
+            let mut interner = Interner::new();
+            let sp = Span::synthetic();
+            let int_f = EdgeFact::typed(ZirType::Int);
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut fids = Vec::with_capacity(k);
+            let mut rids = Vec::with_capacity(k);
+            let mut ps = Vec::with_capacity(k);
+            for i in 0..k {
+                let name = interner.intern(&format!("dring_{i}"));
+                let (rid, p) =
+                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+                fids.push(b.add_function(name, rid, i == 0, sp)?);
+                rids.push(rid);
+                ps.push(p[0]);
+            }
+            b.set_entry(fids[0]);
+            for i in 0..n {
+                let next = ApplyTarget::Direct(fids[(i + 1) % n]);
+                let (_, c1) = b.emit_apply(rids[i], next, &[ps[i]], one_int, sp)?;
+                if i == 0 {
+                    let _ =
+                        b.emit_apply(rids[i], ApplyTarget::Direct(fids[n]), &[ps[i]], one_int, sp)?;
+                    let _ = b.emit_apply(
+                        rids[i],
+                        ApplyTarget::Direct(fids[n + 1]),
+                        &[ps[i]],
+                        one_int,
+                        sp,
+                    )?;
+                }
+                let (_, k_i) = b.emit_const(
+                    rids[i],
+                    ConstVal::Int(Int::from((i + 1) as i64)),
+                    int_f.clone(),
+                    sp,
+                )?;
+                let (_, out) =
+                    b.emit_prim(rids[i], PrimOp::Add, &[c1[0], k_i], int_f.clone(), sp)?;
+                b.set_region_results(rids[i], &[out])?;
+            }
+            for pair_i in [n, n + 1] {
+                let _ = b.emit_apply(
+                    rids[pair_i],
+                    ApplyTarget::Direct(fids[0]),
+                    &[ps[pair_i]],
+                    one_int,
+                    sp,
+                )?;
+                b.set_region_results(rids[pair_i], &[ps[pair_i]])?;
+            }
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
+fn build_dead_call_star(n: usize) -> (ZirModule, Interner) {
+    unwrap_built(
+        (|| -> Result<_, ZirError> {
+            let k = n + 1;
+            let mut interner = Interner::new();
+            let sp = Span::synthetic();
+            let int_f = EdgeFact::typed(ZirType::Int);
+            let one_int = std::slice::from_ref(&int_f);
+            let mut b = ModuleBuilder::new();
+            let mut fids = Vec::with_capacity(k);
+            let mut rids = Vec::with_capacity(k);
+            let mut ps = Vec::with_capacity(k);
+            for i in 0..k {
+                let name = interner.intern(&format!("dstar_{i}"));
+                let (rid, p) =
+                    b.create_region(RegionKind::Function, &[ParamSpec::new(int_f.clone())])?;
+                fids.push(b.add_function(name, rid, i == 0, sp)?);
+                rids.push(rid);
+                ps.push(p[0]);
+            }
+            b.set_entry(fids[0]);
+            for leaf in 1..k {
+                let _ = b.emit_apply(
+                    rids[0],
+                    ApplyTarget::Direct(fids[leaf]),
+                    &[ps[0]],
+                    one_int,
+                    sp,
+                )?;
+                let _ = b.emit_apply(
+                    rids[leaf],
+                    ApplyTarget::Direct(fids[0]),
+                    &[ps[leaf]],
+                    one_int,
+                    sp,
+                )?;
+                b.set_region_results(rids[leaf], &[ps[leaf]])?;
+            }
+            b.set_region_results(rids[0], &[ps[0]])?;
+            Ok((b.finish(), interner))
+        })(),
+        || (ZirModule::new(), Interner::new()),
+    )
+}
+
 fn build_rc_reuse_chain(n: usize) -> ZirModule {
     unwrap_built(
         (|| -> Result<_, ZirError> {
@@ -553,6 +697,39 @@ fn zir_scaling_suite() -> TestRes {
         24,
         3,
         build_single_tied_ring_2reg,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    assert_preferred(&check_scaling_allocating(
+        "zir_alpha_hash_ring_with_one_changed_edge",
+        24,
+        3,
+        build_ring_with_one_changed_edge,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    assert_preferred(&check_scaling_allocating(
+        "zir_alpha_hash_distinct_ring_plus_pair",
+        64,
+        3,
+        build_distinct_ring_plus_pair,
+        |(m, i)| {
+            let d = alpha_hash_module(m, i);
+            assert!(d.is_ok());
+            black_box(d.ok())
+        },
+    )?);
+    assert_preferred(&check_scaling_allocating(
+        "zir_alpha_hash_dead_call_star",
+        16,
+        3,
+        build_dead_call_star,
         |(m, i)| {
             let d = alpha_hash_module(m, i);
             assert!(d.is_ok());

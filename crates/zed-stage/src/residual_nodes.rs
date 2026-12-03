@@ -3,16 +3,72 @@
 
 use zed_ds::Id;
 use zed_hash::FastHashSet;
+use zed_num::DEFAULT_POW_MAX_BITS;
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstId, ConstVal, EdgeFact, KeyPath, KeyStep, NodeId, PrimOp, RegionId, ValueId,
     ZirError,
 };
 
-use crate::eval_ops::eval_zir_prim_const;
+use crate::StageLimits;
+use crate::eval_ops::{const_val_mem_bytes, eval_zir_prim_const};
 use crate::residual::{StageTag, const_to_edge_fact};
 use crate::residual_fold::fold_direct_pure_call;
 use crate::residual_rewrite::{ConstRef, RegionWork, ResidualRewriter};
+
+/// Deterministic work and byte budget governing optional residual ZIR folding.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResidualBudget {
+    steps_used: u64,
+    work_limit: u64,
+    mem_used: usize,
+    mem_limit: usize,
+}
+
+impl ResidualBudget {
+    pub(crate) const fn new(limits: StageLimits) -> Self {
+        Self {
+            steps_used: 0,
+            work_limit: limits.work_limit,
+            mem_used: 0,
+            mem_limit: limits.mem_limit_bytes,
+        }
+    }
+
+    pub(crate) fn tick(&mut self) -> bool {
+        self.steps_used = self.steps_used.saturating_add(1);
+        self.steps_used <= self.work_limit
+    }
+
+    pub(crate) fn can_fit_val(&self, val: &ConstVal) -> bool {
+        self.mem_used.saturating_add(const_val_mem_bytes(val)) <= self.mem_limit
+    }
+
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> bool {
+        let next = self.mem_used.saturating_add(bytes);
+        if next > self.mem_limit {
+            return false;
+        }
+        self.mem_used = next;
+        true
+    }
+
+    pub(crate) fn charge_val(&mut self, val: &ConstVal) -> bool {
+        self.charge_bytes(const_val_mem_bytes(val))
+    }
+
+    pub(crate) fn release_bytes(&mut self, bytes: usize) {
+        self.mem_used = self.mem_used.saturating_sub(bytes);
+    }
+
+    pub(crate) fn max_pow_bits(&self) -> u64 {
+        let rem = self.mem_limit.saturating_sub(self.mem_used);
+        let payload_bytes = rem.saturating_sub(16);
+        (payload_bytes as u64)
+            .saturating_mul(8)
+            .min(DEFAULT_POW_MAX_BITS)
+    }
+}
 
 fn int_heap_payload_bytes(n: &zed_num::Int) -> usize {
     if n.as_small().is_some() {
@@ -25,7 +81,9 @@ fn int_heap_payload_bytes(n: &zed_num::Int) -> usize {
 fn const_val_heap_payload_bytes(val: &ConstVal) -> usize {
     match val {
         ConstVal::Int(n) => int_heap_payload_bytes(n),
-        ConstVal::Rat(r) => int_heap_payload_bytes(&r.num()) + int_heap_payload_bytes(&r.den()),
+        ConstVal::Rat(r) => {
+            int_heap_payload_bytes(r.num_ref()) + int_heap_payload_bytes(r.den_ref())
+        }
         ConstVal::Str(s) => s.len(),
         ConstVal::Bytes(b) => b.len(),
         ConstVal::Unit
@@ -198,10 +256,8 @@ impl ResidualRewriter<'_> {
         {
             let folded = if old_ins.is_empty()
                 && let Some(cval_ref) = self.settled_fn_consts.get(&old_fid)
-                && self.budget.can_fit_val(cval_ref)
-                && self.budget.tick()
             {
-                Some(cval_ref.clone())
+                (self.budget.can_fit_val(cval_ref) && self.budget.tick()).then(|| cval_ref.clone())
             } else if old_ins.iter().all(|v| self.val_consts.contains_key(v)) {
                 let src = self.src;
                 let val_consts = &self.val_consts;
@@ -215,7 +271,6 @@ impl ResidualRewriter<'_> {
                             .get(&v)
                             .copied()
                             .and_then(|cref| lookup_const_ref(src, side_table, cref))
-                            .cloned()
                     },
                     self.settled_fn_consts,
                     &self.func_is_pure,

@@ -209,15 +209,22 @@ fn local_single_utf8_string_shadows_outer_overload() -> TestRes {
         compiled_sh.has_errors(),
         "block-local Utf8String(bool) must shadow outer Utf8String and reject Utf8String hole"
     );
-    assert!(
-        compiled_sh
-            .diagnostics
-            .as_slice()
-            .iter()
-            .any(|d| d.code == "E_NO_MATCHING_OVERLOAD" || d.code == "E_TYPE_MISMATCH"),
-        "expected missing-overload diagnostic on shadowed Utf8String hole: {:?}",
-        compiled_sh.diagnostics.as_slice()
-    );
+    let outer_start = shadow_src.find("${outer}").ok_or("outer hole offset")? + 2;
+    let outer_end = outer_start + "outer".len();
+    let sh_diag = compiled_sh
+        .diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code == "E_TYPE_MISMATCH")
+        .ok_or_else(|| {
+            format!(
+                "expected E_TYPE_MISMATCH on shadowed Utf8String hole, got: {:?}",
+                compiled_sh.diagnostics.as_slice()
+            )
+        })?;
+    let sh_span = sh_diag.primary_span().ok_or("missing primary span")?;
+    assert_eq!(sh_span.start.as_usize(), outer_start);
+    assert_eq!(sh_span.end.as_usize(), outer_end);
     Ok(())
 }
 
@@ -384,6 +391,8 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "    cost=\\$${x}\n",
             "    \"\"\";\n",
             "esc_and_adj(a: int, b: int) -> Utf8String = \"${a}${b}\\n\\r\\t\\0\\\\\\\"\\u{0001}\";\n",
+            "local fail() -> #boom = #boom;\n",
+            "render_fail() -> #boom = \"val=${fail()}\";\n",
         ),
     )?;
     fs::write(
@@ -391,6 +400,7 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         concat!(
             "echo(s: Utf8String) -> Utf8String = \"plain=${s}\";\n",
             "echo2(s: Utf8String) -> Utf8String = \"${s}\";\n",
+            "plain_fail() -> #boom = \"val=${#boom}\";\n",
             "block_local_flag(flag: bool) -> Utf8String = {\n",
             "    local Utf8String(b: bool) -> Utf8String = if b { \"yes\" } else { \"no\" };\n",
             "    \"flag=${flag}\"\n",
@@ -404,23 +414,53 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "exclaim(s: Utf8String) -> Utf8String = \"${s}\";\n",
         ),
     )?;
+    fs::write(dir.join("alias_types.zed"), "type StrAlias = Utf8String;\n")?;
+    fs::write(
+        dir.join("alias_shout.zed"),
+        concat!(
+            "import alias_types.{StrAlias};\n",
+            "type StrAlias2 = StrAlias | Utf8String;\n",
+            "local Utf8String(s: StrAlias2) -> Utf8String = s ++ \"!\";\n",
+            "exclaim_alias(s: Utf8String) -> Utf8String = \"${s}\";\n",
+            "alias_fail() -> #boom = \"val=${#boom}\";\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("atom_fmt.zed"),
+        concat!(
+            "local Utf8String(_e: #boom) -> Utf8String = \"caught_atom\";\n",
+            "catch_atom() -> Utf8String = \"a=${#boom}\";\n",
+        ),
+    )?;
     fs::write(
         dir.join("ushout.zed"),
         concat!(
             "local Utf8String(_v: bool | Utf8String, tag: Utf8String = \"?\") -> Utf8String = tag;\n",
             "ask(s: Utf8String) -> Utf8String = \"${s}\";\n",
+            "ask_bool(b: bool) -> Utf8String = \"${b}\";\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("wide_alias.zed"),
+        concat!(
+            "type Wide = bool | Utf8String;\n",
+            "local Utf8String(_v: Wide) -> Utf8String = \"WIDE\";\n",
+            "render_wide(s: Utf8String) -> Utf8String = \"${s}\";\n",
         ),
     )?;
     let main_p = dir.join("main.zed");
     fs::write(
         &main_p,
         concat!(
-            "import fmt.{render, nested, dedented, esc_and_adj};\n",
-            "import plain.{echo, echo2, block_local_flag};\n",
+            "import fmt.{render, nested, dedented, esc_and_adj, render_fail};\n",
+            "import plain.{echo, echo2, plain_fail, block_local_flag};\n",
             "import shout.{exclaim};\n",
-            "import ushout.{ask};\n",
+            "import alias_shout.{exclaim_alias, alias_fail};\n",
+            "import atom_fmt.{catch_atom};\n",
+            "import ushout.{ask, ask_bool};\n",
+            "import wide_alias.{render_wide};\n",
             "Utf8String(x: int) -> Utf8String = if x == 7 { \"ENTRY_WRONG\" } else { \"entry\" };\n",
-            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
+            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
             "    render(\"zed\", 6),\n",
             "    nested(7),\n",
             "    dedented(7),\n",
@@ -429,8 +469,15 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "    echo2(\"id\"),\n",
             "    block_local_flag(true),\n",
             "    exclaim(\"boom\"),\n",
+            "    exclaim_alias(\"boom\"),\n",
             "    ask(\"hi\"),\n",
-            "    \"entry=${7}\"\n",
+            "    ask_bool(true),\n",
+            "    render_wide(\"hello\"),\n",
+            "    \"entry=${7}\",\n",
+            "    render_fail() else #boom -> \"fmt_boom\",\n",
+            "    plain_fail() else #boom -> \"plain_boom\",\n",
+            "    alias_fail() else #boom -> \"alias_boom\",\n",
+            "    catch_atom()\n",
             ");\n",
         ),
     )?;
@@ -451,8 +498,15 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         "str:\"id\",",
         "str:\"flag=yes\",",
         "str:\"boom!\",",
+        "str:\"boom!\",",
+        "str:\"hi\",",
         "str:\"?\",",
-        "str:\"entry=ENTRY_WRONG\"",
+        "str:\"hello\",",
+        "str:\"entry=ENTRY_WRONG\",",
+        "str:\"fmt_boom\",",
+        "str:\"plain_boom\",",
+        "str:\"alias_boom\",",
+        "str:\"a=caught_atom\"",
         ")",
     );
     let run = run_workspace_jit(
@@ -470,8 +524,21 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         .ok_or("expected linked source for multi-unit workspace")?;
     assert_4way_parity("multi_unit_interp_linked", linked, expected)?;
 
+    // Single-unit vs linked multi-unit specificity parity:
+    // a broader user union `bool | Utf8String` MUST NOT displace builtin `Utf8String(Utf8String)`.
+    let single_src = concat!(
+        "local Utf8String(_v: bool | Utf8String, tag: Utf8String = \"?\") -> Utf8String = tag;\n",
+        "render(s: Utf8String) -> Utf8String = \"${s}\";\n",
+        "main() -> (Utf8String, Utf8String) = (render(\"hello\"), \"${true}\");\n",
+    );
+    assert_4way_parity(
+        "single_unit_wide_utf8_specificity",
+        single_src,
+        "tuple:(str:\"hello\",str:\"?\")",
+    )?;
+
     // Negative isolation control: non-entry unit lacking `Utf8String(int)` MUST NOT
-    // silently capture entry unit's `Utf8String(int)` after linking.
+    // silently capture entry unit's `Utf8String(int)` after linking (pin exact code & file).
     fs::write(
         dir.join("leak.zed"),
         "bad(x: int) -> Utf8String = \"leak=${x}\";\n",
@@ -489,6 +556,19 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
     assert!(
         leak_ws.has_errors(),
         "non-entry unit must not capture entry unit's Utf8String(int)"
+    );
+    let leak_diag = leak_ws.render_diagnostics(zed_driver::DiagFormat::Plain);
+    assert!(
+        leak_ws
+            .diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_str() == "E_TYPE_MISMATCH"),
+        "expected E_TYPE_MISMATCH on isolated non-entry unit, got:\n{leak_diag}"
+    );
+    assert!(
+        leak_diag.contains("leak.zed"),
+        "diagnostic must point at leak.zed, got:\n{leak_diag}"
     );
 
     let _ = fs::remove_dir_all(&dir);

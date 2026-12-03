@@ -1,17 +1,21 @@
 //! Canonical α-invariant tie-breaking for mutually recursive SCCs whose peers
-//! remain indistinguishable under 1-WL color refinement.
+//! remain indistinguishable under 1-WL body hashing.
 //!
 //! Performs a single `O(k * b)` pass over the SCC to extract each member's
-//! ordered live peer list and α-invariant structurally grouped dead-call peer
-//! list, then dispatches to the `O(k * b)` simple-cycle or generator-verified
-//! automorphism-orbit canonicalizers in [`crate::hash::scc_fast`].
+//! ordered live peer call occurrences and canonically fingerprinted dead-call
+//! edges (`out_edges` / `in_edges`), then dispatches to:
+//! 1. `O(k * b)` single-cycle canonicalization ([`crate::hash::scc_fast`]), or
+//! 2. `O((k + E) log k)` Hopcroft/Paige-Tarjan equitable partition refinement
+//!    with exact structural twin collapse and `RegionHasher`-verified McKay
+//!    individualization-refinement orbit pruning ([`crate::hash::scc_canon`]).
 
 use zed_ds::{DenseMap, Id, NodeId as DsNodeId};
 use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
-use crate::hash::scc_fast::{canonicalize_multi_edge_scc, try_canonicalize_simple_cycle};
+use crate::hash::scc_canon::canonicalize_nauty_scc;
+use crate::hash::scc_fast::{record_region_dead_applies, try_canonicalize_simple_cycle};
 use crate::hash::{func_body, is_order_sensitive};
 use crate::hash_region::RegionHasher;
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
@@ -24,27 +28,32 @@ enum WalkTarget {
     Node(NodeId),
 }
 
-/// Pre-extracted SCC peer adjacency used by [`crate::hash::scc_fast`].
+/// Typed directed edge label inside an SCC peer graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum EdgeLabel {
+    /// Ordered live direct call occurrence `slot` in the caller's canonical walk.
+    Live(u32),
+    /// Unordered dead-call edge `(multiplicity, canonical_callsite_sig)`.
+    Dead(u32, u64),
+}
+
+/// Pre-extracted SCC peer adjacency used by [`crate::hash::scc_fast`],
+/// [`crate::hash::scc_part`], and [`crate::hash::scc_canon`].
 pub(crate) struct PeerGraph {
     pub(crate) fids: Vec<FuncId>,
     pub(crate) bodies: Vec<RegionId>,
-    pub(crate) live_peers: Vec<Vec<usize>>,
-    pub(crate) dead_groups: Vec<Vec<Vec<usize>>>,
-    pub(crate) all_out: Vec<FastHashSet<usize>>,
-    pub(crate) all_in: Vec<FastHashSet<usize>>,
+    pub(crate) base_ranks: Vec<u32>,
+    pub(crate) single_next: Vec<Option<usize>>,
+    pub(crate) out_edges: Vec<Vec<(usize, EdgeLabel)>>,
+    pub(crate) in_edges: Vec<Vec<(usize, EdgeLabel)>>,
+    pub(crate) has_complex_dead: bool,
 }
 
 impl PeerGraph {
     /// Returns the sole non-self SCC peer of `u` iff `u` calls exactly one
     /// distinct non-self peer across both live and dead direct calls.
     pub(crate) fn single_peer(&self, u: usize) -> Option<usize> {
-        let live = &self.live_peers[u];
-        let dead = &self.dead_groups[u];
-        match (live.len(), dead.len()) {
-            (1, 0) => Some(live[0]),
-            (0, 1) if dead[0].len() == 1 => Some(dead[0][0]),
-            _ => None,
-        }
+        self.single_next[u]
     }
 }
 
@@ -59,9 +68,11 @@ pub(crate) struct TiedSccScratch {
     comp_index: DenseMap<FuncId, usize>,
     visited_nodes: Vec<u64>,
     visited_regions: Vec<u64>,
+    pub(crate) used_values: Vec<u64>,
     next_stamp: u64,
     stack: Vec<WalkTarget>,
     region_stack: Vec<RegionId>,
+    pub(crate) root_depths: DenseMap<RegionId, u32>,
     dep_scratch: Vec<ValueId>,
 }
 
@@ -72,7 +83,6 @@ struct LivePeerCollector<'a> {
     scratch: &'a mut TiedSccScratch,
     self_idx: usize,
     stamp: u64,
-    seen_live: FastHashSet<usize>,
     out_live: Vec<usize>,
 }
 
@@ -148,7 +158,6 @@ impl LivePeerCollector<'_> {
         } = kind
             && let Some(&peer_idx) = self.scratch.comp_index.get(callee)
             && peer_idx != self.self_idx
-            && self.seen_live.insert(peer_idx)
         {
             self.out_live.push(peer_idx);
         }
@@ -213,8 +222,8 @@ impl LivePeerCollector<'_> {
     }
 }
 
-/// Replaces `round` with canonical rooted-view digests for every member of a
-/// tied SCC, sorted ascending by view digest.
+/// Replaces `round` with exact α-invariant canonical digests for every member
+/// of a tied SCC, sorted ascending by canonical digest.
 #[expect(
     clippy::too_many_arguments,
     reason = "tied SCC tie-breaker threads module, interner, SCC, ranks, hasher, digests, scratch, and round"
@@ -235,11 +244,14 @@ pub(crate) fn canonicalize_tied_scc(
     if scratch.visited_regions.len() < module.regions.len() {
         scratch.visited_regions.resize(module.regions.len(), 0);
     }
+    if scratch.used_values.len() < module.values.len() {
+        scratch.used_values.resize(module.values.len(), 0);
+    }
     let graph = build_peer_graph(module, interner, comp, base_ranks, hasher, scratch)?;
     if try_canonicalize_simple_cycle(&graph, hasher, digests, scratch, round)? {
         return Ok(());
     }
-    canonicalize_multi_edge_scc(&graph, base_ranks, hasher, digests, scratch, round)
+    canonicalize_nauty_scc(&graph, hasher, digests, scratch, round)
 }
 
 fn build_peer_graph(
@@ -251,18 +263,27 @@ fn build_peer_graph(
     scratch: &mut TiedSccScratch,
 ) -> Result<PeerGraph, ZirError> {
     let k = comp.len();
-    let mut fids = Vec::with_capacity(k);
-    let mut bodies = Vec::with_capacity(k);
+    let (mut fids, mut bodies, mut ranks) = (
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+    );
     for (idx, &u) in comp.iter().enumerate() {
         let fid = FuncId(u.0);
         fids.push(fid);
         bodies.push(func_body(module, fid)?);
+        ranks.push(base_ranks.get(fid).copied().unwrap_or(0));
         scratch.comp_index.insert(fid, idx);
     }
 
-    let mut live_peers = Vec::with_capacity(k);
-    let mut dead_counts: Vec<FastHashMap<usize, u32>> = Vec::with_capacity(k);
-    let mut any_dead = false;
+    let mut out_edges: Vec<Vec<(usize, EdgeLabel)>> = Vec::with_capacity(k);
+    let mut in_edges: Vec<Vec<(usize, EdgeLabel)>> = vec![Vec::new(); k];
+    let mut single_next: Vec<Option<usize>> = Vec::with_capacity(k);
+    let mut has_complex_dead = false;
+    let mut remap_nodes = FastHashSet::default();
+    for r in &module.remaps {
+        remap_nodes.insert(r.node);
+    }
 
     for (idx, &body) in bodies.iter().enumerate() {
         scratch.next_stamp = scratch.next_stamp.saturating_add(1);
@@ -274,51 +295,91 @@ fn build_peer_graph(
             scratch,
             self_idx: idx,
             stamp,
-            seen_live: FastHashSet::default(),
             out_live: Vec::new(),
         };
         collector.walk_region(body);
-        let seen_live = collector.seen_live;
-        live_peers.push(collector.out_live);
-
-        let dead = collect_dead_peers(module, body, idx, stamp, &seen_live, scratch);
-        if !dead.is_empty() {
-            any_dead = true;
-        }
-        dead_counts.push(dead);
+        let live_calls = collector.out_live;
+        let (dead_map, complex) = collect_dead_peers(
+            module,
+            interner,
+            body,
+            idx,
+            stamp,
+            hasher.keypath_index(),
+            &remap_nodes,
+            scratch,
+        );
+        has_complex_dead |= complex;
+        let (edges_u, sole) = build_vertex_edge_list(idx, &live_calls, dead_map, &mut in_edges);
+        out_edges.push(edges_u);
+        single_next.push(sole);
     }
-
+    for edges in &mut in_edges {
+        edges.sort_unstable();
+    }
     for &fid in &fids {
         scratch.comp_index.remove(fid);
     }
 
-    let (dead_groups, all_out, all_in) = if any_dead {
-        group_dead_peers_canonically(&fids, &live_peers, &dead_counts, base_ranks)
-    } else {
-        (vec![Vec::new(); k], Vec::new(), Vec::new())
-    };
-
     Ok(PeerGraph {
         fids,
         bodies,
-        live_peers,
-        dead_groups,
-        all_out,
-        all_in,
+        base_ranks: ranks,
+        single_next,
+        out_edges,
+        in_edges,
+        has_complex_dead,
     })
 }
 
+fn build_vertex_edge_list(
+    idx: usize,
+    live_calls: &[usize],
+    dead_map: FastHashMap<(usize, u64), u32>,
+    in_edges: &mut [Vec<(usize, EdgeLabel)>],
+) -> (Vec<(usize, EdgeLabel)>, Option<usize>) {
+    let mut edges_u = Vec::with_capacity(live_calls.len() + dead_map.len());
+    let mut sole_peer: Option<usize> = None;
+    let mut multi_peer = false;
+    let mut record_peer = |p: usize| match sole_peer {
+        None => sole_peer = Some(p),
+        Some(prev) if prev == p => {}
+        Some(_) => multi_peer = true,
+    };
+    for (slot, &p) in live_calls.iter().enumerate() {
+        record_peer(p);
+        edges_u.push((p, EdgeLabel::Live(u32::try_from(slot).unwrap_or(u32::MAX))));
+    }
+    for ((p, sig), count) in dead_map {
+        record_peer(p);
+        edges_u.push((p, EdgeLabel::Dead(count, sig)));
+    }
+    edges_u.sort_unstable();
+    for &(v, lbl) in &edges_u {
+        in_edges[v].push((idx, lbl));
+    }
+    (edges_u, if multi_peer { None } else { sole_peer })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dead-peer collection shares module, interner, body, stamp, indices, and scratch"
+)]
 fn collect_dead_peers(
     module: &ZirModule,
+    interner: &Interner,
     root_body: RegionId,
     self_idx: usize,
     stamp: u64,
-    seen_live: &FastHashSet<usize>,
+    keypath_index: &DenseMap<ValueId, usize>,
+    remap_nodes: &FastHashSet<NodeId>,
     scratch: &mut TiedSccScratch,
-) -> FastHashMap<usize, u32> {
-    let mut dead = FastHashMap::default();
+) -> (FastHashMap<(usize, u64), u32>, bool) {
+    let mut dead: FastHashMap<(usize, u64), u32> = FastHashMap::default();
+    let mut complex = false;
     scratch.region_stack.clear();
     scratch.region_stack.push(root_body);
+    scratch.root_depths.insert(root_body, 0);
 
     while let Some(rid) = scratch.region_stack.pop() {
         let (Some(rslot), Some(reg)) = (
@@ -331,100 +392,73 @@ fn collect_dead_peers(
             continue;
         }
         *rslot = stamp;
-        for &nid in &reg.nodes {
-            let Some(node) = module.nodes.get(nid) else {
-                continue;
-            };
-            let _ = for_each_child_region(module, node.kind, |child, _| {
-                scratch.region_stack.push(child);
-                Ok(())
-            });
-            let is_live = scratch
-                .visited_nodes
-                .get(nid.index())
-                .is_some_and(|&s| s == stamp);
-            if !is_live
-                && let NodeKind::Apply {
-                    target: ApplyTarget::Direct(callee),
-                } = node.kind
-                && let Some(&peer_idx) = scratch.comp_index.get(callee)
-                && peer_idx != self_idx
-                && !seen_live.contains(&peer_idx)
-            {
-                *dead.entry(peer_idx).or_insert(0) += 1;
-            }
+        let any_dead = push_region_children_and_detect_dead(module, reg, self_idx, stamp, scratch);
+        if !any_dead {
+            continue;
         }
+        record_region_dead_applies(
+            module,
+            interner,
+            rid,
+            rid == root_body,
+            reg,
+            self_idx,
+            stamp,
+            keypath_index,
+            remap_nodes,
+            scratch,
+            &mut dead,
+            &mut complex,
+        );
     }
-    dead
+    scratch.root_depths.remove(root_body);
+    (dead, complex)
 }
 
-type DeadProfile = (u32, u32, bool, usize, usize, usize, usize);
-
-type GroupedDeadPeers = (
-    Vec<Vec<Vec<usize>>>,
-    Vec<FastHashSet<usize>>,
-    Vec<FastHashSet<usize>>,
-);
-
-fn group_dead_peers_canonically(
-    fids: &[FuncId],
-    live_peers: &[Vec<usize>],
-    dead_counts: &[FastHashMap<usize, u32>],
-    base_ranks: &DenseMap<FuncId, u32>,
-) -> GroupedDeadPeers {
-    let k = fids.len();
-    let all_out: Vec<FastHashSet<usize>> = (0..k)
-        .map(|u| {
-            let mut s: FastHashSet<usize> = live_peers[u].iter().copied().collect();
-            s.extend(dead_counts[u].keys().copied());
-            s
-        })
-        .collect();
-    let mut all_in: Vec<FastHashSet<usize>> = (0..k).map(|_| FastHashSet::default()).collect();
-    for (u, nbrs) in all_out.iter().enumerate() {
-        for &v in nbrs {
-            all_in[v].insert(u);
+fn push_region_children_and_detect_dead(
+    module: &ZirModule,
+    reg: &crate::ir::Region,
+    self_idx: usize,
+    stamp: u64,
+    scratch: &mut TiedSccScratch,
+) -> bool {
+    let mut any_dead = false;
+    for &nid in &reg.nodes {
+        let Some(node) = module.nodes.get(nid) else {
+            continue;
+        };
+        let _ = for_each_child_region(module, node.kind, |child, _| {
+            scratch.region_stack.push(child);
+            Ok(())
+        });
+        if dead_peer_callee(node.kind, nid, self_idx, stamp, scratch).is_some() {
+            any_dead = true;
         }
     }
+    any_dead
+}
 
-    let mut out = Vec::with_capacity(k);
-    for (u, (dead_u, live_u)) in dead_counts.iter().zip(live_peers).enumerate() {
-        let mut items: Vec<(DeadProfile, usize)> = Vec::with_capacity(dead_u.len());
-        for (&v, &count) in dead_u {
-            let rank_v = base_ranks.get(fids[v]).copied().unwrap_or(0);
-            let has_back = all_out[v].contains(&u);
-            let (mut sib_out, mut sib_in) = (0usize, 0usize);
-            for &x in dead_u.keys() {
-                if x != v {
-                    sib_out += usize::from(all_out[v].contains(&x));
-                    sib_in += usize::from(all_out[x].contains(&v));
-                }
-            }
-            let (mut live_out, mut live_in) = (0usize, 0usize);
-            for &x in live_u {
-                live_out += usize::from(all_out[v].contains(&x));
-                live_in += usize::from(all_out[x].contains(&v));
-            }
-            items.push((
-                (rank_v, count, has_back, sib_out, sib_in, live_out, live_in),
-                v,
-            ));
-        }
-        items.sort_unstable_by_key(|&(prof, _)| prof);
-
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut prev_prof: Option<DeadProfile> = None;
-        for (prof, v) in items {
-            if prev_prof == Some(prof)
-                && let Some(last) = groups.last_mut()
-            {
-                last.push(v);
-            } else {
-                groups.push(vec![v]);
-                prev_prof = Some(prof);
-            }
-        }
-        out.push(groups);
+pub(crate) fn dead_peer_callee(
+    kind: NodeKind,
+    nid: NodeId,
+    self_idx: usize,
+    stamp: u64,
+    scratch: &TiedSccScratch,
+) -> Option<usize> {
+    let is_live = scratch
+        .visited_nodes
+        .get(nid.index())
+        .is_some_and(|&s| s == stamp);
+    if is_live {
+        return None;
     }
-    (out, all_out, all_in)
+    if let NodeKind::Apply {
+        target: ApplyTarget::Direct(callee),
+    } = kind
+        && let Some(&peer_idx) = scratch.comp_index.get(callee)
+        && peer_idx != self_idx
+    {
+        return Some(peer_idx);
+    }
+    None
 }

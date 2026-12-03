@@ -110,7 +110,11 @@ fn write_temp_file(
 /// flushing via `sync_all`, replacing via `fs::rename`, and removing the temp
 /// file on any failure.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), DriverError> {
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let existing_perms = match fs::metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(io_err(err)),
+    };
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(io_err)?;
     }
@@ -175,19 +179,29 @@ where
 }
 
 fn stage_batch<'a>(files: &[(&'a Path, &[u8])]) -> Result<Vec<StagedWrite<'a>>, DriverError> {
+    stage_batch_with_meta(files, |p| fs::metadata(p))
+}
+
+fn stage_batch_with_meta<'a, M>(
+    files: &[(&'a Path, &[u8])],
+    mut meta_fn: M,
+) -> Result<Vec<StagedWrite<'a>>, DriverError>
+where
+    M: FnMut(&Path) -> std::io::Result<fs::Metadata>,
+{
     let mut out = Vec::with_capacity(files.len());
     for &(dest, bytes) in files {
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(io_err)?;
         }
-        let (backup, existing_perms) = match fs::metadata(dest) {
+        let (backup, existing_perms) = match meta_fn(dest) {
             Ok(meta) => {
                 let perms = meta.permissions();
                 let orig = fs::read(dest).map_err(io_err)?;
                 let bak = write_temp_file(dest, ".zedc-bak-", &orig, Some(perms.clone()))?;
                 (Some(bak), Some(perms))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(err) if err.kind() == ErrorKind::NotFound => (None, None),
             Err(err) => return Err(io_err(err)),
         };
         let staged = write_temp_file(dest, ".zedc-tmp-", bytes, existing_perms)?;
@@ -224,8 +238,13 @@ where
                     ));
                 }
             }
-        } else {
-            let _ = fs::remove_file(item.dest);
+        } else if let Err(err) = fs::remove_file(item.dest)
+            && err.kind() != ErrorKind::NotFound
+        {
+            failures.push(format!(
+                "rollback failed to remove new file `{}`: {err}",
+                item.dest.display()
+            ));
         }
     }
     failures
@@ -254,6 +273,34 @@ mod tests {
 
     use super::*;
     use crate::oracle::TempDirGuard;
+
+    #[test]
+    fn reports_failed_removal_of_new_file_during_rollback() {
+        let tmp = TempDirGuard::new("rollback_unlink").unwrap();
+        let parent = tmp.dir.join("first");
+        fs::create_dir(&parent).unwrap();
+        let created = parent.join("new.zed");
+        let second = tmp.dir.join("second.zed");
+        let result = atomic_write_batch_with_rename(
+            &[
+                (created.as_path(), b"published"),
+                (second.as_path(), b"unused"),
+            ],
+            |src, dst| {
+                if dst == second {
+                    fs::set_permissions(&parent, Permissions::from_mode(0o555)).map_err(io_err)?;
+                    return Err(DriverError::Io("injected publish failure".to_owned()));
+                }
+                fs::rename(src, dst).map_err(io_err)
+            },
+        );
+        fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read(&created).unwrap(), b"published");
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("injected publish failure"), "{msg}");
+        assert!(msg.contains("rollback failed to remove new file"), "{msg}");
+        assert!(msg.contains(&created.display().to_string()), "{msg}");
+    }
 
     #[test]
     fn batch_rolls_back_existing_and_new_files_on_injected_publish_failure() {
@@ -336,16 +383,33 @@ mod tests {
         );
         sync_dir(&tmp.dir.join("missing_sync_dir"));
 
-        // Non-NotFound `metadata` error (directory without +x) must fail `stage_batch`
-        // rather than silently treating destination as missing.
+        // Non-NotFound `metadata` error in a WRITABLE directory must propagate the
+        // exact metadata failure before staging any temp file, and `atomic_write_file`
+        // must likewise propagate non-NotFound metadata errors.
+        let meta_target = tmp.dir.join("meta_target.zed");
+        fs::write(&meta_target, b"keep_meta\n").unwrap();
+        let inj_err = stage_batch_with_meta(&[(meta_target.as_path(), b"overwrite")], |_| {
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "injected metadata EACCES",
+            ))
+        })
+        .err()
+        .expect("injected metadata error must propagate")
+        .to_string();
+        assert!(inj_err.contains("injected metadata EACCES"), "{inj_err}");
+        assert_eq!(fs::read_to_string(&meta_target).unwrap(), "keep_meta\n");
+
         let no_exec_dir = tmp.dir.join("no_exec");
         fs::create_dir_all(&no_exec_dir).unwrap();
         let hidden = no_exec_dir.join("secret.zed");
         fs::write(&hidden, b"keep_me\n").unwrap();
         fs::set_permissions(&no_exec_dir, Permissions::from_mode(0o000)).unwrap();
+        let single_meta_err = atomic_write_file(&hidden, b"overwrite");
         let meta_err =
             atomic_write_batch(&[(hidden.as_path(), b"overwrite"), (third.as_path(), b"y")]);
         fs::set_permissions(&no_exec_dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(single_meta_err.is_err());
         assert!(meta_err.is_err());
         assert_eq!(fs::read_to_string(&hidden).unwrap(), "keep_me\n");
 

@@ -808,7 +808,8 @@ fn rejects_tuple_packing_load_param_aliasing_and_dual_unit_root_minting() -> Tes
     ));
 
     // 8. `LoadParam` with `EdgeFact::unknown()` aliasing a `State(_)` param is rejected
-    // when returned alongside the param, packed into a `Prim`, or forked across `Apply`.
+    // with exact region/value/reason payloads when returned alongside the param, packed
+    // into a `Prim`, or forked across `Apply`.
     let mut b = ModuleBuilder::new();
     let (_, r, ps) = b.begin_function(
         interner.intern("dup_load_param_unknown_fact"),
@@ -820,7 +821,12 @@ fn rejects_tuple_packing_load_param_aliasing_and_dual_unit_root_minting() -> Tes
     b.set_region_results(r, &[ps[0], lp])?;
     assert!(matches!(
         validate_module(&b.finish()),
-        Err(ZirError::PortStateViolation { .. })
+        Err(ZirError::PortStateViolation {
+            region,
+            value,
+            reason,
+            ..
+        }) if region == r && value == lp && reason.contains("duplicate")
     ));
 
     let mut b = ModuleBuilder::new();
@@ -831,11 +837,16 @@ fn rejects_tuple_packing_load_param_aliasing_and_dual_unit_root_minting() -> Tes
         sp,
     )?;
     let (_, lp) = b.emit_load_param(r, 0, EdgeFact::unknown(), sp)?;
-    let (_, bad_add) = b.emit_prim(r, PrimOp::Add, &[lp, lp], EdgeFact::unknown(), sp)?;
+    let (prim_nid, bad_add) = b.emit_prim(r, PrimOp::Add, &[lp, lp], EdgeFact::unknown(), sp)?;
     b.set_region_results(r, &[ps[0], bad_add])?;
     assert!(matches!(
         validate_module(&b.finish()),
-        Err(ZirError::PortStateViolation { .. })
+        Err(ZirError::PortStateViolation {
+            region,
+            node,
+            value,
+            reason,
+        }) if region == r && node == prim_nid && value == lp && reason.contains("data primitives")
     ));
 
     let mut b = ModuleBuilder::new();
@@ -863,7 +874,87 @@ fn rejects_tuple_packing_load_param_aliasing_and_dual_unit_root_minting() -> Tes
     b.set_region_results(r, &[ps[0], out1[0]])?;
     assert!(matches!(
         validate_module(&b.finish()),
-        Err(ZirError::PortStateViolation { .. })
+        Err(ZirError::PortStateViolation {
+            region,
+            value,
+            reason,
+            ..
+        }) if region == r && value == ps[0] && reason.contains("already-consumed")
+    ));
+
+    // 9. Mirror configuration: `RegionParam` has `EdgeFact::unknown()` while `LoadParam(0)`
+    // carries `ZirType::State(io)` (plus transitive unknown `LoadParam(0)` emitted before it).
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("dup_return_unknown_param_state_lp"),
+        &[ParamSpec::new(EdgeFact::unknown())],
+        true,
+        sp,
+    )?;
+    let (_, lp) = b.emit_load_param(r, 0, st_io.clone(), sp)?;
+    b.set_region_results(r, &[lp, ps[0]])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation {
+            region,
+            value,
+            reason,
+            ..
+        }) if region == r && value == ps[0] && reason.contains("duplicate")
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        interner.intern("pack_unknown_param_state_lp"),
+        &[ParamSpec::new(EdgeFact::unknown())],
+        true,
+        sp,
+    )?;
+    let (_, lp) = b.emit_load_param(r, 0, st_io.clone(), sp)?;
+    let (_, pc) = b.emit_port_call(
+        r,
+        p_io,
+        PortOp::Read,
+        &[lp],
+        &[EdgeFact::typed(ZirType::Int), st_io.clone()],
+        sp,
+    )?;
+    let (tup_nid, tup) = b.emit_prim(
+        r,
+        PrimOp::TupleMake,
+        &[ps[0], pc[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    b.set_region_results(r, &[pc[1], tup])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation {
+            region,
+            node,
+            value,
+            reason,
+        }) if region == r && node == tup_nid && value == ps[0] && reason.contains("data primitives")
+    ));
+
+    let mut b = ModuleBuilder::new();
+    let (_, r, _) = b.begin_function(
+        interner.intern("transitive_unknown_lp_before_state_lp"),
+        &[ParamSpec::new(EdgeFact::unknown())],
+        true,
+        sp,
+    )?;
+    let (_, lp_unk) = b.emit_load_param(r, 0, EdgeFact::unknown(), sp)?;
+    let (_, lp_st) = b.emit_load_param(r, 0, st_io.clone(), sp)?;
+    b.set_region_results(r, &[lp_unk, lp_st])?;
+    assert!(matches!(
+        validate_module(&b.finish()),
+        Err(ZirError::PortStateViolation {
+            region,
+            value,
+            reason,
+            ..
+        }) if region == r && value == lp_st && reason.contains("duplicate")
     ));
     Ok(())
 }

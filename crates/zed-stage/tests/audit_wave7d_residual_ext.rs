@@ -3,6 +3,11 @@
 //! `#stackOverflow` purity exclusion, non-spliced `LoadParam`, `ApplyTarget::Indirect`,
 //! and remap/keypath metadata filtering.
 
+use zed_benchkit::{CountingAllocator, allocated_bytes, black_box};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_num::Int;
@@ -494,4 +499,171 @@ fn pe_budget_rejects_oversized_const_before_cloning_side_table_or_settled_body()
     assert_eq!(res.side_table.get(c0), Some(&StageTag::Dynamic));
     assert_eq!(res.side_table.get(call0[0]), Some(&StageTag::Dynamic));
     assert_eq!(res.folded_values, 0);
+}
+
+#[test]
+fn rejected_repeated_settled_calls_and_big_rat_budget_do_not_clone_payload() {
+    let sp = Span::synthetic();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let payload_len = 131_072usize;
+    let payload = "y".repeat(payload_len);
+
+    let build_n_calls = |n_calls: usize, settle: bool| {
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (f0, r0, _) = b
+            .begin_function(interner.intern("big_fn"), &[], true, sp)
+            .expect("f0");
+        let (_, c0) = b
+            .emit_const(r0, ConstVal::Str(payload.clone()), str_f.clone(), sp)
+            .expect("c0");
+        b.set_region_results(r0, &[c0]).expect("r0");
+
+        let (_, r1, _) = b
+            .begin_function(interner.intern("caller"), &[], true, sp)
+            .expect("f1");
+        let mut last = c0;
+        for _ in 0..n_calls {
+            let (_, out) = b
+                .emit_apply(
+                    r1,
+                    ApplyTarget::Direct(f0),
+                    &[],
+                    std::slice::from_ref(&str_f),
+                    sp,
+                )
+                .expect("call");
+            last = out[0];
+        }
+        b.set_region_results(r1, &[last]).expect("r1");
+        let module = b.finish();
+        let mut settled = FastHashMap::default();
+        if settle {
+            settled.insert(f0, ConstVal::Str(payload.clone()));
+        }
+        (module, settled, interner, last)
+    };
+
+    let tiny = StageLimits {
+        work_limit: 10_000,
+        mem_limit_bytes: 64,
+    };
+
+    // Measure 1 call vs 17 calls for both settled and unsettled 0-arg callees:
+    // 16 extra rejected calls must NEVER clone the 128 KiB payload (delta << payload_len).
+    for settle in [true, false] {
+        let (m1, s1, i1, last1) = build_n_calls(1, settle);
+        let (m17, s17, i17, last17) = build_n_calls(17, settle);
+        let mut best_delta = u64::MAX;
+        for _ in 0..3 {
+            let b0 = allocated_bytes();
+            let r1 = build_residual_zir_with_limits(&m1, &s1, &i1, tiny).expect("r1");
+            let a1 = allocated_bytes().saturating_sub(b0);
+            assert_eq!(r1.side_table.get(last1), Some(&StageTag::Dynamic));
+            assert_eq!(r1.folded_values, 0);
+            black_box(r1);
+
+            let b1 = allocated_bytes();
+            let r17 = build_residual_zir_with_limits(&m17, &s17, &i17, tiny).expect("r17");
+            let a17 = allocated_bytes().saturating_sub(b1);
+            assert_eq!(r17.side_table.get(last17), Some(&StageTag::Dynamic));
+            assert_eq!(r17.folded_values, 0);
+            black_box(r17);
+
+            best_delta = best_delta.min(a17.saturating_sub(a1));
+        }
+        assert!(
+            best_delta < (payload_len as u64) / 2,
+            "settle={settle}: 16 extra rejected calls allocated {best_delta} B (expected << {payload_len} B)"
+        );
+    }
+
+    // Large rational budget check must borrow numerator/denominator with zero heap clones.
+    let big_num = Int::from(2)
+        .pow_checked(&Int::from(2048), 4096)
+        .expect("pow");
+    let big_den = big_num.add(&Int::from(1));
+    let big_rat = ConstVal::Rat(zed_num::Rat::new(big_num, big_den).expect("rat"));
+    let mut min_rat_alloc = u64::MAX;
+    for _ in 0..64 {
+        let b0 = allocated_bytes();
+        let sz = black_box(zed_stage::const_val_mem_bytes(black_box(&big_rat)));
+        let delta = allocated_bytes().saturating_sub(b0);
+        assert!(sz > 500, "expected large rat byte estimate, got {sz}");
+        min_rat_alloc = min_rat_alloc.min(delta);
+    }
+    assert_eq!(
+        min_rat_alloc, 0,
+        "const_val_mem_bytes(Rat) must not clone numerator/denominator"
+    );
+
+    // Parent-frame return inside nested Gamma must pre-check budget before cloning outer value.
+    let build_gamma_parent_ret = |n_calls: usize| {
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let bool_f = EdgeFact::typed(ZirType::Bool);
+        let (f_gam, rf, _) = b
+            .begin_function(interner.intern("gam_parent_ret"), &[], true, sp)
+            .expect("f_gam");
+        let (_, big_v) = b
+            .emit_const(rf, ConstVal::Str(payload.clone()), str_f.clone(), sp)
+            .expect("big_v");
+        let (_, cond) = b
+            .emit_const(rf, ConstVal::Bool(true), bool_f.clone(), sp)
+            .expect("cond");
+        let (br0, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("br0");
+        b.set_region_results(br0, &[big_v]).expect("br0_res");
+        let (br1, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("br1");
+        b.set_region_results(br1, &[big_v]).expect("br1_res");
+        let (_, g_out) = b
+            .emit_gamma(rf, cond, &[], &[br0, br1], std::slice::from_ref(&str_f), sp)
+            .expect("gamma");
+        b.set_region_results(rf, &[g_out[0]]).expect("rf_res");
+
+        let (_, rc, _) = b
+            .begin_function(interner.intern("gam_caller"), &[], true, sp)
+            .expect("gam_caller");
+        let mut last = g_out[0];
+        for _ in 0..n_calls {
+            let (_, out) = b
+                .emit_apply(
+                    rc,
+                    ApplyTarget::Direct(f_gam),
+                    &[],
+                    std::slice::from_ref(&str_f),
+                    sp,
+                )
+                .expect("call");
+            last = out[0];
+        }
+        b.set_region_results(rc, &[last]).expect("rc_res");
+        (b.finish(), interner, last)
+    };
+    let tight_outer = StageLimits {
+        work_limit: 10_000,
+        mem_limit_bytes: payload_len + 256,
+    };
+    let (mg1, ig1, lg1) = build_gamma_parent_ret(1);
+    let (mg9, ig9, lg9) = build_gamma_parent_ret(9);
+    let empty_settled = FastHashMap::default();
+    let mut best_g_delta = u64::MAX;
+    for _ in 0..3 {
+        let b0 = allocated_bytes();
+        let rg1 =
+            build_residual_zir_with_limits(&mg1, &empty_settled, &ig1, tight_outer).expect("rg1");
+        let a1 = allocated_bytes().saturating_sub(b0);
+        assert_eq!(rg1.side_table.get(lg1), Some(&StageTag::Dynamic));
+        black_box(rg1);
+        let b1 = allocated_bytes();
+        let rg9 =
+            build_residual_zir_with_limits(&mg9, &empty_settled, &ig9, tight_outer).expect("rg9");
+        let a9 = allocated_bytes().saturating_sub(b1);
+        assert_eq!(rg9.side_table.get(lg9), Some(&StageTag::Dynamic));
+        black_box(rg9);
+        best_g_delta = best_g_delta.min(a9.saturating_sub(a1));
+    }
+    assert!(
+        best_g_delta < (payload_len as u64) * 2,
+        "parent-frame gamma return must not clone oversized outer payload repeatedly: {best_g_delta} B"
+    );
 }

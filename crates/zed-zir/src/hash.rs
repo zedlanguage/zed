@@ -8,7 +8,9 @@
 
 pub(crate) mod captures;
 mod scc;
+mod scc_canon;
 mod scc_fast;
+mod scc_part;
 
 use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
