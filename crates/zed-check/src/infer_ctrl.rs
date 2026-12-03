@@ -51,7 +51,7 @@ fn step_block_stmt(
         } => {
             let mark = env.begin_tx();
             let diverges = stmts.iter().any(|&s| match inputs.ast.stmt(s) {
-                Some(Stmt::Return(_)) => true,
+                Some(Stmt::Return(_) | Stmt::Break) => true,
                 Some(Stmt::Expr(sub)) => expr_always_returns(inputs.ast, *sub),
                 _ => false,
             });
@@ -399,6 +399,7 @@ fn exec_stmt(
                 (lowered, sp)
             });
             let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
+            crate::gen_check::note_bound_loop(env, inputs, targets, *value, span);
             work.push(Step::FinishBindStmt {
                 targets: targets.clone(),
                 ann_ty: ann,
@@ -432,17 +433,17 @@ fn exec_stmt(
                 crate::infer_step::push_synth_rev(many, work);
             }
         },
-        Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
+        Stmt::Expr(e) => {
             work.push(Step::PopDiscard);
             crate::infer_step::push_synth_rev(&[*e], work);
         }
-        Stmt::Decl(decl_id) => exec_local_decl(env, inputs, callables, *decl_id, span, work),
-        Stmt::Initial { .. }
-        | Stmt::While(_)
-        | Stmt::Until(_)
-        | Stmt::Break
-        | Stmt::IndexedDef { .. }
-        | Stmt::Error => {}
+        Stmt::Decl(decl_id) => {
+            if !crate::gen_check::try_exec_local_gen_decl(env, inputs, *decl_id, span, work) {
+                exec_local_decl(env, inputs, callables, *decl_id, span, work);
+            }
+        }
+        Stmt::Error => {}
+        _ => crate::gen_check::exec_gen_stmt(env, inputs, callables, sid, span, work),
     }
 }
 

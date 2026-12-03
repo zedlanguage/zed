@@ -67,8 +67,12 @@ pub fn check_expr_iter(
     let mut work: Vec<Step> = vec![Step::EnterExpr { id: root, mode }];
     let mut vals: Vec<TypeId> = Vec::new();
     let mut callables: Vec<CallableFrame> = vec![CallableFrame::new(fn_ctx)];
+    let gen_frame_base = env.gen_plans.frames.len();
     while let Some(step) = work.pop() {
         step_engine(env, inputs, &mut callables, step, &mut work, &mut vals);
+        if env.gen_plans.frames.len() > gen_frame_base {
+            crate::gen_check::drain_ready_gen_frames(env, inputs, &callables, &mut work, &mut vals);
+        }
     }
     let body_ty = vals.pop().unwrap_or(env.arena.never);
     if let Some(mut base) = callables.pop()
@@ -90,11 +94,10 @@ fn step_engine(
     vals: &mut Vec<TypeId>,
 ) {
     let post_id = step.order_expr_id();
+    crate::gen_check::track_block_step(env, &step);
     match step {
         Step::EnterExpr { id, mode } => {
-            let fn_ctx = callables
-                .last()
-                .map_or_else(FnContext::default, |frame| frame.ctx);
+            let fn_ctx = callables.last().map_or_else(FnContext::default, |f| f.ctx);
             enter_expr(env, inputs, fn_ctx, id, mode, work, vals);
         }
         Step::FinishUnary { .. }
@@ -148,11 +151,10 @@ fn step_engine(
 }
 
 fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals: &mut Vec<TypeId>) {
-    match step {
+    let (id, res) = match step {
         Step::FinishUnary { id, op, span } => {
-            let op_ty = vals.pop().unwrap_or(env.arena.never);
-            let res = synth_unary(env, inputs.interner, op, op_ty, span);
-            record(env, id, res, vals);
+            let arg = vals.pop().unwrap_or(env.arena.never);
+            (id, synth_unary(env, inputs.interner, op, arg, span))
         }
         Step::FinishBinary {
             id,
@@ -170,14 +172,13 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
                 rhs_span,
                 span,
             };
-            let res = synth_binary(env, inputs.interner, input);
-            record(env, id, res, vals);
+            (id, synth_binary(env, inputs.interner, input))
         }
         Step::FinishIs {
             id,
             negated,
             ast_ty,
-        } => finish_is(env, inputs, id, negated, ast_ty, vals),
+        } => (id, finish_is(env, inputs, negated, ast_ty, vals)),
         Step::FinishRange {
             id,
             kind,
@@ -186,49 +187,43 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
         } => {
             let end_ty = if has_end { vals.pop() } else { None };
             let start_ty = vals.pop().unwrap_or(env.arena.never);
-            let res = synth_range(env, inputs.interner, start_ty, kind, end_ty, span);
-            record(env, id, res, vals);
-        }
-        Step::FinishTuple { id, count } => {
-            let start = vals.len().saturating_sub(count);
-            let items: Vec<TypeId> = vals.drain(start..).collect();
-            let res = env.arena.tuple(items);
-            record(env, id, res, vals);
-        }
-        Step::FinishArray { id, count } => {
-            let start = vals.len().saturating_sub(count);
-            let items: Vec<TypeId> = vals.drain(start..).collect();
-            let elem = env.arena.union(items);
-            let res = env.arena.array_exact_len(elem, count);
-            record(env, id, res, vals);
-        }
-        Step::FinishDisplay { id, is_map, spans } => {
-            let res = crate::infer_step::finish_display_expr(
-                env,
-                inputs.interner,
+            (
                 id,
-                is_map,
-                &spans,
-                vals,
-            );
-            record(env, id, res, vals);
+                synth_range(env, inputs.interner, start_ty, kind, end_ty, span),
+            )
         }
-        Step::FinishIndex { id } => {
-            let res = crate::infer_step::finish_index_expr(env, inputs, id, vals);
-            record(env, id, res, vals);
+        Step::FinishTuple { id, count } | Step::FinishArray { id, count } => {
+            let is_array = matches!(step, Step::FinishArray { .. });
+            let start = vals.len().saturating_sub(count);
+            let items: Vec<TypeId> = vals.drain(start..).collect();
+            let res = if is_array {
+                let elem = env.arena.union(items);
+                env.arena.array_exact_len(elem, count)
+            } else {
+                env.arena.tuple(items)
+            };
+            (id, res)
         }
-        _ => {}
-    }
+        Step::FinishDisplay { id, is_map, spans } => (
+            id,
+            crate::infer_step::finish_display_expr(env, inputs.interner, id, is_map, &spans, vals),
+        ),
+        Step::FinishIndex { id } => (
+            id,
+            crate::infer_step::finish_index_expr(env, inputs, id, vals),
+        ),
+        _ => return,
+    };
+    record(env, id, res, vals);
 }
 
 fn finish_is(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    id: ExprId,
     negated: bool,
     ast_ty: zed_syntax::ast::TypeId,
     vals: &mut Vec<TypeId>,
-) {
+) -> TypeId {
     let expr_ty = vals.pop().unwrap_or(env.arena.never);
     let test_ty = crate::narrow::lower_is_test_type(
         env,
@@ -237,14 +232,13 @@ fn finish_is(
         inputs.interner,
         ast_ty,
     );
-    let res = if is_subtype(&env.arena, expr_ty, test_ty).unwrap_or(false) {
+    if is_subtype(&env.arena, expr_ty, test_ty).unwrap_or(false) {
         env.arena.bool_lit(!negated)
     } else if is_disjoint(&env.arena, expr_ty, test_ty).unwrap_or(false) {
         env.arena.bool_lit(negated)
     } else {
         env.arena.bool_ty
-    };
-    record(env, id, res, vals);
+    }
 }
 
 fn enter_expr(
@@ -261,6 +255,9 @@ fn enter_expr(
         return;
     };
     let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
+    if crate::gen_check::try_enter_gen_expr(env, inputs, id, expr, mode, span, work) {
+        return;
+    }
     match expr {
         Expr::Int(sym) => {
             let ty = inputs
@@ -290,11 +287,10 @@ fn enter_expr(
         Expr::Name(sym) => enter_name_expr(env, inputs, id, *sym, span, vals),
         Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
         e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),
-        _ => {
-            if !enter_op_or_coll(inputs, id, expr, span, work) {
-                enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
-            }
+        _ if !enter_op_or_coll(inputs, id, expr, span, work) => {
+            enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
         }
+        _ => {}
     }
 }
 
@@ -347,27 +343,24 @@ fn enter_op_or_coll(
             push_synth_rev(&[*target], work);
         }
         Expr::Range { start, kind, end } => {
-            let has_end = end.is_some();
             work.push(Step::FinishRange {
                 id,
                 kind: *kind,
-                has_end,
+                has_end: end.is_some(),
                 span,
             });
-            if let Some(e) = end {
-                push_synth_rev(&[*start, *e], work);
-            } else {
-                push_synth_rev(&[*start], work);
+            match end {
+                Some(e) => push_synth_rev(&[*start, *e], work),
+                None => push_synth_rev(&[*start], work),
             }
         }
-        Expr::Tuple(items) => {
+        Expr::Tuple(items) | Expr::Array(items) => {
             let count = items.len();
-            work.push(Step::FinishTuple { id, count });
-            push_synth_rev(items, work);
-        }
-        Expr::Array(items) => {
-            let count = items.len();
-            work.push(Step::FinishArray { id, count });
+            work.push(if matches!(expr, Expr::Array(_)) {
+                Step::FinishArray { id, count }
+            } else {
+                Step::FinishTuple { id, count }
+            });
             push_synth_rev(items, work);
         }
         Expr::Index { receiver, index } => {

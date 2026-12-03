@@ -1,0 +1,340 @@
+//! Iterative zero-recursion `Expr::For`-with-stops checking, non-key-dependent
+//! `*.` mutation rejection, and `U_k` checkpoint computation (`design/03-04 §4.1, §4.4`).
+
+use zed_intern::Interner;
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, ForGen, StmtId, analyze_loop_syntax};
+use zed_types::{TypeId, without_atoms};
+
+use crate::env::TypeEnv;
+use crate::gen_check::boundary_expr::extract_const_range_interval;
+use crate::gen_check::checkpoint::compute_break_checkpoints;
+use crate::gen_check::disjoint_ast::find_non_key_mut_calls;
+use crate::gen_check::flow::analyze_loop_flow;
+use crate::gen_check::loop_check::{check_loop_guards, validate_guard_bool};
+use crate::gen_check::presburger::{ClosedFormLen, StepCountKind, StepCountPlan};
+use crate::gen_check::state::{ActiveLoopCtx, ForBodyState, ForInitState, GenFrame};
+use crate::gen_check::{E_GEN_NON_DISJOINT_MUT, GenLoopPlan, emit_gen_error};
+use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step, record};
+
+/// Phase 1 of `Expr::For`: schedules all generator iterator expressions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "for-loop entry threads generator clauses, optional where guard, body, and worklist"
+)]
+pub(crate) fn enter_for_expr(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    gens: &[ForGen],
+    guard: Option<ExprId>,
+    body: ExprId,
+    span: Span,
+    work: &mut Vec<Step>,
+) {
+    let summary = analyze_loop_syntax(inputs.ast, inputs.interner, id);
+    let resume_at = work.len();
+    env.gen_plans.frames.push(GenFrame::AfterForIters {
+        resume_at,
+        state: Box::new(ForInitState {
+            id,
+            gens: gens.to_vec(),
+            guard,
+            body,
+            span,
+            summary,
+        }),
+    });
+    for g in gens.iter().rev() {
+        work.push(Step::EnterExpr {
+            id: g.iter,
+            mode: CheckMode::Synth,
+        });
+    }
+}
+
+/// Phase 2 of `Expr::For`: binds loop keys, opens `For` loop context, and
+/// schedules `where` guard, `while` guards, body, and `until` guards.
+pub(crate) fn finish_for_iters(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    callables: &[CallableFrame],
+    state: ForInitState,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) {
+    let start = vals.len().saturating_sub(state.gens.len());
+    let iter_tys: Vec<TypeId> = vals.drain(start..).collect();
+    let for_mark = env.begin_tx();
+    let (bound_keys, domain_may_exceed_one) =
+        bind_for_gen_vars(env, inputs, &state.gens, &iter_tys);
+
+    env.gen_plans.active_loops.push(ActiveLoopCtx {
+        is_loop: false,
+        loop_name: None,
+        callable_depth: callables.len(),
+        frame_ty: env.arena.any_struct,
+    });
+
+    let (while_stops, until_stops) = collect_stop_lists(&state.summary);
+    let single_gen_iter = (state.gens.len() == 1).then(|| state.gens[0].iter);
+    let body = state.body;
+    let guard = state.guard;
+    let resume_at = work.len();
+    env.gen_plans.frames.push(GenFrame::AfterForBody {
+        resume_at,
+        state: Box::new(ForBodyState {
+            id: state.id,
+            single_gen_iter,
+            bound_keys,
+            domain_may_exceed_one,
+            guard,
+            body,
+            span: state.span,
+            summary: state.summary,
+            while_stops: while_stops.clone(),
+            until_stops: until_stops.clone(),
+            for_mark,
+        }),
+    });
+    schedule_loop_body_steps(&while_stops, body, &until_stops, work);
+    if let Some(gd) = guard {
+        work.push(Step::EnterExpr {
+            id: gd,
+            mode: CheckMode::Synth,
+        });
+    }
+}
+
+fn bind_for_gen_vars(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    gens: &[ForGen],
+    iter_tys: &[TypeId],
+) -> (Vec<zed_intern::SymId>, bool) {
+    let mut bound_keys = Vec::new();
+    let mut domain_may_exceed_one = false;
+    for (g, &ity) in gens.iter().zip(iter_tys) {
+        if domain_expr_may_exceed_one(inputs.ast, inputs.interner, g.iter) {
+            domain_may_exceed_one = true;
+        }
+        let elem_ty = iter_element_type(env, ity);
+        for b in &g.binders {
+            if let BindTarget::Name(sym) = *b {
+                bound_keys.push(sym);
+                if let Some(def_id) = env.binder_def(sym, g.span) {
+                    env.set_def_type(def_id, elem_ty);
+                    env.bind_scope_sym(sym, def_id);
+                }
+            }
+        }
+    }
+    (bound_keys, domain_may_exceed_one)
+}
+
+pub(crate) type StopList = Vec<(StmtId, ExprId, Span)>;
+
+pub(crate) fn collect_stop_lists(
+    summary: &zed_syntax::ast::LoopSyntaxSummary,
+) -> (StopList, StopList) {
+    let while_stops = summary
+        .while_stops()
+        .filter_map(|s| s.cond.map(|c| (s.stmt, c, s.span)))
+        .collect();
+    let until_stops = summary
+        .until_stops()
+        .filter_map(|s| s.cond.map(|c| (s.stmt, c, s.span)))
+        .collect();
+    (while_stops, until_stops)
+}
+
+pub(crate) fn schedule_loop_body_steps(
+    while_stops: &[(StmtId, ExprId, Span)],
+    body: ExprId,
+    until_stops: &[(StmtId, ExprId, Span)],
+    work: &mut Vec<Step>,
+) {
+    for &(_, cond, _) in until_stops.iter().rev() {
+        work.push(Step::EnterExpr {
+            id: cond,
+            mode: CheckMode::Synth,
+        });
+    }
+    work.push(Step::EnterExpr {
+        id: body,
+        mode: CheckMode::Synth,
+    });
+    for &(_, cond, _) in while_stops.iter().rev() {
+        work.push(Step::EnterExpr {
+            id: cond,
+            mode: CheckMode::Synth,
+        });
+    }
+}
+
+/// Phase 3 of `Expr::For`: checks stops/checkpoints, rejects non-key-dependent
+/// `*.` calls over domains of size `> 1`, and synthesizes `[body_ty] | guard_atoms`.
+pub(crate) fn finish_for_body(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    state: ForBodyState,
+    vals: &mut Vec<TypeId>,
+) {
+    let u_start = vals.len().saturating_sub(state.until_stops.len());
+    let until_tys: Vec<TypeId> = vals.drain(u_start..).collect();
+    let body_ty = vals.pop().unwrap_or(env.arena.unit);
+    let w_start = vals.len().saturating_sub(state.while_stops.len());
+    let while_tys: Vec<TypeId> = vals.drain(w_start..).collect();
+    let where_ty = state.guard.and_then(|_| vals.pop());
+
+    let (guards, mut guard_atoms) = check_loop_guards(
+        env,
+        &state.while_stops,
+        &while_tys,
+        &state.until_stops,
+        &until_tys,
+    );
+    if let Some(wt) = where_ty {
+        let w_span = state
+            .guard
+            .and_then(|g| inputs.ast.expr_span(g))
+            .unwrap_or(state.span);
+        let w_atoms = validate_guard_bool(env, wt, w_span, "`for` `where` guard must be `bool`");
+        if w_atoms != env.arena.never {
+            guard_atoms = env.arena.union([guard_atoms, w_atoms]);
+        }
+    }
+
+    if state.domain_may_exceed_one {
+        for v in find_non_key_mut_calls(inputs.ast, state.body, &state.bound_keys) {
+            emit_gen_error(
+                env,
+                E_GEN_NON_DISJOINT_MUT,
+                v.span,
+                "mutating `*.` call inside `for` does not depend on the loop key (concurrent write collision)".to_owned(),
+            );
+        }
+    }
+
+    let flow = analyze_loop_flow(
+        inputs.ast,
+        inputs.interner,
+        &state.summary,
+        state.body,
+        None,
+        false,
+    );
+    let checkpoints = compute_break_checkpoints(&flow.break_dag);
+    let _ = env.gen_plans.active_loops.pop();
+    env.rollback_branch_narrowings(state.for_mark);
+
+    let result_ty = record_for_plan(
+        env,
+        inputs,
+        &state,
+        body_ty,
+        guards,
+        checkpoints,
+        guard_atoms,
+    );
+    record(env, state.id, result_ty, vals);
+}
+
+fn record_for_plan(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    state: &ForBodyState,
+    body_ty: TypeId,
+    guards: Vec<crate::gen_check::GuardPlan>,
+    checkpoints: crate::gen_check::BreakCheckpointPlan,
+    guard_atoms: TypeId,
+) -> TypeId {
+    let arr_ty = env.arena.array(body_ty);
+    let result_ty = if guard_atoms != env.arena.never {
+        env.arena.union([arr_ty, guard_atoms])
+    } else {
+        arr_ty
+    };
+    let step_count = build_for_step_count(inputs, state);
+    env.gen_plans.loops.insert(
+        state.id,
+        GenLoopPlan {
+            expr: state.id,
+            is_loop: false,
+            step_var: None,
+            loop_name: None,
+            gen_vars: Vec::new(),
+            step_locals: Vec::new(),
+            guards,
+            checkpoints,
+            step_count,
+            frame_ty: body_ty,
+            result_ty,
+            demanded_bound: None,
+            guard_atoms,
+        },
+    );
+    result_ty
+}
+
+fn build_for_step_count(inputs: &CheckInputs<'_>, state: &ForBodyState) -> StepCountPlan {
+    if !state.summary.has_stops()
+        && state.guard.is_none()
+        && let Some(iter) = state.single_gen_iter
+    {
+        if let Some((lo, hi)) = extract_const_range_interval(inputs.ast, inputs.interner, iter) {
+            let len = if hi >= lo {
+                u64::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+            return StepCountPlan {
+                kind: StepCountKind::Presburger(ClosedFormLen::ExactConst(len)),
+                has_upper_bound: true,
+                may_be_zero: len == 0,
+                exact_const: Some(len),
+            };
+        }
+        if let Some(Expr::Array(items)) = inputs.ast.expr(iter) {
+            let len = items.len() as u64;
+            return StepCountPlan {
+                kind: StepCountKind::Presburger(ClosedFormLen::ExactConst(len)),
+                has_upper_bound: true,
+                may_be_zero: len == 0,
+                exact_const: Some(len),
+            };
+        }
+        return StepCountPlan {
+            kind: StepCountKind::Presburger(ClosedFormLen::DomainLen(iter)),
+            has_upper_bound: true,
+            may_be_zero: true,
+            exact_const: None,
+        };
+    }
+    StepCountPlan {
+        kind: StepCountKind::RuntimeTested,
+        has_upper_bound: true,
+        may_be_zero: true,
+        exact_const: None,
+    }
+}
+
+fn domain_expr_may_exceed_one(arena: &AstArena, interner: &Interner, iter: ExprId) -> bool {
+    if let Some((lo, hi)) = extract_const_range_interval(arena, interner, iter) {
+        return hi.saturating_sub(lo) >= 1;
+    }
+    if let Some(Expr::Array(items)) = arena.expr(iter) {
+        return items.len() > 1;
+    }
+    true
+}
+
+fn iter_element_type(env: &mut TypeEnv, iter_ty: TypeId) -> TypeId {
+    let pure = without_atoms(&mut env.arena, iter_ty);
+    match env.arena.get(pure).cloned() {
+        Some(zed_types::TypeNode::Array { elem, .. } | zed_types::TypeNode::Set(elem)) => elem,
+        Some(zed_types::TypeNode::Range { elem, .. }) => elem,
+        Some(zed_types::TypeNode::Morphism { val, .. }) => val,
+        _ => env.arena.int_ty,
+    }
+}

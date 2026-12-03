@@ -20,7 +20,8 @@ use crate::repairs::DivZeroOrigin;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 use crate::{
-    join::JoinTable, order::OrderTable, rec::RecUnitSummary, record::StructInfo, scan::ScanTable,
+    gen_check::GenTable, join::JoinTable, order::OrderTable, rec::RecUnitSummary,
+    record::StructInfo, scan::ScanTable,
 };
 
 /// Single parameter signature metadata stored on a callable definition.
@@ -82,6 +83,7 @@ pub struct TypedUnit {
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
+    pub(crate) gen_plans: GenTable,
     pub(crate) rec_summary: RecUnitSummary,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Structured diagnostics and verified repair options.
@@ -183,6 +185,7 @@ pub struct TypeEnv {
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
+    pub(crate) gen_plans: GenTable,
     pub(crate) rec: RecUnitSummary,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
     /// Cycle guard while lowering mutually importing `struct` declarations.
@@ -241,6 +244,7 @@ impl TypeEnv {
             (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
         let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
         let remaps = RemapTable::new(&mut arena, interner);
+        let gen_plans = GenTable::new(&mut arena, interner);
         let mut env = Self {
             arena,
             def_types: DenseMap::new(),
@@ -264,6 +268,7 @@ impl TypeEnv {
             orders: OrderTable::new(),
             scans: ScanTable::new(),
             joins: JoinTable::new(interner),
+            gen_plans,
             rec: RecUnitSummary::default(),
             resolved_builtin_spans: FastHashSet::default(),
             active_structs: FastHashSet::default(),
@@ -419,13 +424,7 @@ impl TypeEnv {
         if prev.is_none() {
             self.narrowed_stack.push(def);
         }
-        let prev_dom = self
-            .domains
-            .insert(def, type_to_scalar_domain(&self.arena, ty));
-        self.tx.record(UndoEntry::ScalarDom {
-            def,
-            prev: prev_dom,
-        });
+        self.set_scalar_domain(def, type_to_scalar_domain(&self.arena, ty));
     }
 
     /// Sets the active scalar domain refinement on `def` (undo-tracked).
@@ -489,6 +488,7 @@ impl TypeEnv {
             orders: self.orders,
             scans: self.scans,
             joins: self.joins,
+            gen_plans: self.gen_plans,
             rec_summary: self.rec,
             resolved_builtin_spans: self.resolved_builtin_spans,
             diags,

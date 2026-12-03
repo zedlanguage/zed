@@ -1,0 +1,373 @@
+//! Iterative zero-recursion `Expr::Loop` state machine orchestrating `initial`
+//! validation, `while`/`until` guard typing, intra-step flow checks, must-assign,
+//! `U_k` checkpoints, static boundaries, and plan synthesis (`design/03-04 §4.1–§4.4`).
+
+use zed_domains::Interval;
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::{Interner, SymId};
+use zed_num::Int;
+use zed_span::Span;
+use zed_syntax::ast::{
+    ExprId, InitTarget, LoopSyntaxSummary, Stmt, StmtId, analyze_loop_syntax, primed_base_name,
+};
+use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
+
+use crate::env::TypeEnv;
+use crate::gen_check::checkpoint::{
+    MustAssignResult, analyze_must_assign, compute_break_checkpoints,
+};
+use crate::gen_check::flow::{LoopFlowAnalysis, analyze_loop_flow};
+use crate::gen_check::loop_init::{
+    bind_initial_target_types, build_prelim_frame_ty, validate_loop_initials,
+};
+use crate::gen_check::loop_plan::{check_loop_static_boundaries, synthesize_loop_plan};
+use crate::gen_check::presburger::synthesize_loop_step_count;
+use crate::gen_check::retention::infer_retention_windows;
+use crate::gen_check::state::{ActiveLoopCtx, GenFrame, LoopBodyState, LoopInitState};
+use crate::gen_check::{
+    E_GEN_GUARD_NOT_BOOL, E_GEN_PRIMED_READ, E_GEN_SELF_LOOP_FIELD, E_GEN_UNPRIMED_LOOP_PUSH,
+    E_GEN_UNUPDATED_RECURRENCE, GuardPlan, GuardPos, emit_gen_error, emit_gen_error_with_note,
+    ensure_top_loop_bindings_indexed,
+};
+use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step, record};
+use crate::ty_lower::lower_type;
+
+/// Phase 1 of `Expr::Loop`: validates `initial` targets/scoping/collisions and
+/// schedules all `initial` RHS expressions in the enclosing outer scope.
+pub(crate) fn enter_loop_expr(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    step_var: Option<SymId>,
+    body: ExprId,
+    span: Span,
+    work: &mut Vec<Step>,
+) {
+    ensure_top_loop_bindings_indexed(env, inputs);
+    let summary = analyze_loop_syntax(inputs.ast, inputs.interner, id);
+    let loop_name = env.gen_plans.loop_bindings.get(&id).copied();
+
+    let (init_stmts, boundaries_by_var, carry_forward_vars) =
+        validate_loop_initials(env, inputs, &summary, step_var, loop_name, span);
+
+    let resume_at = work.len();
+    env.gen_plans.frames.push(GenFrame::AfterLoopInitials {
+        resume_at,
+        state: Box::new(LoopInitState {
+            id,
+            step_var,
+            body,
+            loop_name,
+            span,
+            summary,
+            init_stmts: init_stmts.clone(),
+            boundaries_by_var,
+            carry_forward_vars,
+        }),
+    });
+
+    for &sid in init_stmts.iter().rev() {
+        if let Some(Stmt::Initial { target, value, .. }) = inputs.ast.stmt(sid) {
+            let mode = match target {
+                InitTarget::Typed { ty, .. } => {
+                    let t = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
+                    CheckMode::Check(t)
+                }
+                _ => CheckMode::Synth,
+            };
+            work.push(Step::EnterExpr { id: *value, mode });
+        }
+    }
+}
+
+/// Phase 2 of `Expr::Loop`: pops `initial` RHS types, opens loop scope, binds
+/// `t : int[0..]` and initial generation-variable types, and schedules
+/// `while` guards -> body -> `until` guards iteratively.
+pub(crate) fn finish_loop_initials(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    callables: &[CallableFrame],
+    state: LoopInitState,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) {
+    let start = vals.len().saturating_sub(state.init_stmts.len());
+    let init_tys: Vec<TypeId> = vals.drain(start..).collect();
+    let loop_mark = env.begin_tx();
+    let mut init_var_tys: FastHashMap<SymId, TypeId> = FastHashMap::default();
+
+    for (&sid, &rhs_ty) in state.init_stmts.iter().zip(&init_tys) {
+        let Some(Stmt::Initial { target, value, .. }) = inputs.ast.stmt(sid) else {
+            continue;
+        };
+        let sspan = inputs.ast.stmt_span(sid).unwrap_or(state.span);
+        bind_initial_target_types(
+            env,
+            inputs,
+            target,
+            rhs_ty,
+            *value,
+            sspan,
+            &mut init_var_tys,
+        );
+    }
+
+    if let Some(t) = state.step_var
+        && let Some(def_id) = env.binder_def(t, state.span)
+    {
+        let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
+        env.set_def_type(def_id, non_neg);
+        env.bind_scope_sym(t, def_id);
+    }
+
+    let prelim_frame = build_prelim_frame_ty(env, &state.summary, &init_var_tys);
+    env.gen_plans.active_loops.push(ActiveLoopCtx {
+        is_loop: true,
+        loop_name: state.loop_name,
+        callable_depth: callables.len(),
+        frame_ty: prelim_frame,
+    });
+
+    let (while_stops, until_stops) =
+        crate::gen_check::for_check::collect_stop_lists(&state.summary);
+    let body = state.body;
+    let resume_at = work.len();
+    env.gen_plans.frames.push(GenFrame::AfterLoopBody {
+        resume_at,
+        state: Box::new(LoopBodyState {
+            id: state.id,
+            step_var: state.step_var,
+            body,
+            loop_name: state.loop_name,
+            span: state.span,
+            summary: state.summary,
+            boundaries_by_var: state.boundaries_by_var,
+            carry_forward_vars: state.carry_forward_vars,
+            init_var_tys,
+            while_stops: while_stops.clone(),
+            until_stops: until_stops.clone(),
+            loop_mark,
+        }),
+    });
+    crate::gen_check::for_check::schedule_loop_body_steps(&while_stops, body, &until_stops, work);
+}
+
+/// Phase 3 of `Expr::Loop`: checks guards, flow violations, must-assign,
+/// `U_k` checkpoints, static boundary coverage, Presburger `::len`, retention
+/// windows, and synthesizes exact `Frame` and post-loop result types.
+pub(crate) fn finish_loop_body(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    state: LoopBodyState,
+    vals: &mut Vec<TypeId>,
+) {
+    let until_start = vals.len().saturating_sub(state.until_stops.len());
+    let until_tys: Vec<TypeId> = vals.drain(until_start..).collect();
+    let _body_ty = vals.pop();
+    let while_start = vals.len().saturating_sub(state.while_stops.len());
+    let while_tys: Vec<TypeId> = vals.drain(while_start..).collect();
+
+    let (guards, guard_atoms) = check_loop_guards(
+        env,
+        &state.while_stops,
+        &while_tys,
+        &state.until_stops,
+        &until_tys,
+    );
+    let plan = analyze_and_build_loop_plan(env, inputs, &state, &guards, guard_atoms);
+    let _ = env.gen_plans.active_loops.pop();
+    env.rollback_branch_narrowings(state.loop_mark);
+
+    let result_ty = plan.result_ty;
+    env.gen_plans.loops.insert(state.id, plan);
+    record(env, state.id, result_ty, vals);
+}
+
+fn analyze_and_build_loop_plan(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    state: &LoopBodyState,
+    guards: &[GuardPlan],
+    guard_atoms: TypeId,
+) -> crate::gen_check::GenLoopPlan {
+    let flow = analyze_loop_flow(
+        inputs.ast,
+        inputs.interner,
+        &state.summary,
+        state.body,
+        state.loop_name,
+        true,
+    );
+    emit_flow_diagnostics(env, inputs.interner, &flow);
+    let checkpoints = compute_break_checkpoints(&flow.break_dag);
+    let must_assign = analyze_must_assign(inputs.ast, inputs.interner, state.body);
+    let step_count = synthesize_loop_step_count(
+        inputs.ast,
+        inputs.interner,
+        &state.summary,
+        state.step_var,
+        state.body,
+    );
+    let carry_fallback_vars = check_must_assign_and_carry(
+        env,
+        inputs.interner,
+        &state.summary,
+        &must_assign,
+        &state.carry_forward_vars,
+        state.span,
+    );
+    check_loop_static_boundaries(env, inputs, state, &flow, &step_count, &carry_fallback_vars);
+    let retention = infer_retention_windows(
+        inputs.ast,
+        inputs.interner,
+        &state.summary,
+        &flow,
+        state.step_var,
+        state.loop_name,
+        None,
+    );
+    synthesize_loop_plan(
+        env,
+        inputs,
+        state,
+        guards,
+        guard_atoms,
+        checkpoints,
+        step_count,
+        &carry_fallback_vars,
+        &retention,
+    )
+}
+
+pub(crate) fn check_loop_guards(
+    env: &mut TypeEnv,
+    while_stops: &[(StmtId, ExprId, Span)],
+    while_tys: &[TypeId],
+    until_stops: &[(StmtId, ExprId, Span)],
+    until_tys: &[TypeId],
+) -> (Vec<GuardPlan>, TypeId) {
+    let mut guards = Vec::with_capacity(while_stops.len() + until_stops.len());
+    let mut all_atoms = Vec::new();
+    for (&(stmt, cond, span), &ty) in while_stops.iter().zip(while_tys) {
+        let atoms = validate_guard_bool(env, ty, span, "`while` guard must be `bool`");
+        if atoms != env.arena.never {
+            all_atoms.push(atoms);
+        }
+        guards.push(GuardPlan {
+            pos: GuardPos::Before,
+            stmt,
+            cond,
+            bubbled_atoms: atoms,
+        });
+    }
+    for (&(stmt, cond, span), &ty) in until_stops.iter().zip(until_tys) {
+        let atoms = validate_guard_bool(env, ty, span, "`until` guard must be `bool`");
+        if atoms != env.arena.never {
+            all_atoms.push(atoms);
+        }
+        guards.push(GuardPlan {
+            pos: GuardPos::After,
+            stmt,
+            cond,
+            bubbled_atoms: atoms,
+        });
+    }
+    (guards, env.arena.union(all_atoms))
+}
+
+pub(crate) fn validate_guard_bool(env: &mut TypeEnv, ty: TypeId, span: Span, msg: &str) -> TypeId {
+    let pure = without_atoms(&mut env.arena, ty);
+    if !is_subtype(&env.arena, pure, env.arena.bool_ty).unwrap_or(false) {
+        emit_gen_error(env, E_GEN_GUARD_NOT_BOOL, span, msg.to_owned());
+    }
+    extract_atoms(&mut env.arena, ty)
+}
+
+fn emit_flow_diagnostics(env: &mut TypeEnv, interner: &Interner, flow: &LoopFlowAnalysis) {
+    for &span in &flow.self_loop_reads {
+        emit_gen_error(
+            env,
+            E_GEN_SELF_LOOP_FIELD,
+            span,
+            "cannot read the enclosing loop's own binding inside its body; use `<loop>::frames[...]`"
+                .to_owned(),
+        );
+    }
+    for &(sym, span) in &flow.illegal_primed_reads {
+        let name = interner.resolve(sym).unwrap_or("?");
+        emit_gen_error(
+            env,
+            E_GEN_PRIMED_READ,
+            span,
+            format!("primed variable `{name}` may only be read in `until` guards"),
+        );
+    }
+    for &(sym, span) in &flow.unprimed_loop_pushes {
+        let name = interner.resolve(sym).unwrap_or("?");
+        emit_gen_error_with_note(
+            env,
+            E_GEN_UNPRIMED_LOOP_PUSH,
+            span,
+            format!("unprimed keyed push `{name}[...] <- ...` inside a `loop`"),
+            format!("write `{name}'[...] <- ...` to target the new generation frame"),
+        );
+    }
+}
+
+fn check_must_assign_and_carry(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    summary: &LoopSyntaxSummary,
+    must_assign: &MustAssignResult,
+    carry_forward_vars: &FastHashSet<SymId>,
+    loop_span: Span,
+) -> FastHashSet<SymId> {
+    let mut fallback = FastHashSet::default();
+    if must_assign.always_exits {
+        return fallback;
+    }
+    for &gv in &summary.gen_vars {
+        if !must_assign.definitely_updated.contains(&gv) {
+            if carry_forward_vars.contains(&gv) {
+                fallback.insert(gv);
+            } else {
+                let name = interner.resolve(gv).unwrap_or("?");
+                let span = summary
+                    .gen_updates
+                    .iter()
+                    .find(|u| u.base_sym == Some(gv))
+                    .map_or(loop_span, |u| u.span);
+                emit_gen_error_with_note(
+                    env,
+                    E_GEN_UNUPDATED_RECURRENCE,
+                    span,
+                    format!(
+                        "generation variable `{name}` is not updated on all non-breaking paths"
+                    ),
+                    format!(
+                        "add `with carryForward` on `initial {name} = ...;` or update `{name}'` on every path"
+                    ),
+                );
+            }
+        }
+    }
+    let mut seen_uninterned = FastHashSet::default();
+    for upd in &summary.gen_updates {
+        if upd.base_sym.is_none()
+            && seen_uninterned.insert(upd.sym)
+            && !must_assign.definitely_updated.contains(&upd.sym)
+        {
+            let name = primed_base_name(interner, upd.sym).unwrap_or("?");
+            emit_gen_error_with_note(
+                env,
+                E_GEN_UNUPDATED_RECURRENCE,
+                upd.span,
+                format!("generation variable `{name}` is not updated on all non-breaking paths"),
+                format!(
+                    "add `with carryForward` on `initial {name} = ...;` or update `{name}'` on every path"
+                ),
+            );
+        }
+    }
+    fallback
+}

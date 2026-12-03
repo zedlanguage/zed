@@ -24,6 +24,8 @@ pub mod env;
 pub mod failure;
 mod failure_else;
 pub mod fix_check;
+#[path = "gen.rs"]
+pub mod gen_check;
 pub mod group;
 mod group_as_into;
 mod group_parse;
@@ -92,13 +94,43 @@ pub use fix_check::{
     E_FIX_NON_MONOTONE, FixClassification, FixDomainKind, GenForceReason, IterationOrder,
     classify_loop_iteration_order,
 };
+pub use gen_check::{
+    BindingNodeInput, BoundFacetValidation, Boundary1D, BoundaryCollision, BoundaryCoverageResult,
+    BoundaryReadReason, BreakCheckpointPlan, BreakDagInput, BreakNodeInput, CheckpointLevel,
+    ClosedFormLen, DisjointnessProof, E_GEN_BOUNDARY_COLLISION, E_GEN_BREAK_INVALID,
+    E_GEN_CARRY_FORWARD_KEYED, E_GEN_FORWARD_READ, E_GEN_GUARD_NOT_BOOL, E_GEN_INITIAL_SCOPE,
+    E_GEN_INVALID_BOUND_FACET, E_GEN_MISSING_BOUNDARY, E_GEN_NON_DISJOINT_MUT,
+    E_GEN_PIECEWISE_COLLISION, E_GEN_PRIMED_READ, E_GEN_SELF_LOOP_FIELD, E_GEN_UNBOUNDED_FRAMES,
+    E_GEN_UNBOUNDED_LOOKBACK, E_GEN_UNPRIMED_LOOP_PUSH, E_GEN_UNUPDATED_RECURRENCE, ExclusiveArm,
+    GenLoopPlan, GenTable, GenVarPlan, GuardPlan, GuardPos, IndexedDefKey, IndexedDefPlan,
+    MultiDimBoundary, MultiDimObligation, MultiDimRead, MustAssignResult, NonKeyMutViolation,
+    PiecewiseCollision, PiecewiseDomain, RelativeOffset, RetentionWindow, SelfRead1D,
+    StepCountKind, StepCountPlan, StepLocalPlan, UncoveredRead1D, analyze_must_assign,
+    check_1d_boundary_collisions, check_1d_boundary_coverage, check_multi_dim_boundaries,
+    check_piecewise_disjointness, compute_break_checkpoints, find_non_key_mut_calls,
+    validate_bound_facet,
+};
 pub use group::{
     AsIntoClause, CheckedAsInto, IntoKeyLevel, LevelNameSource, MorphismLevel,
     check_as_into_source, infer_nested_morphism, parse_as_into_clause, peel_morphism_levels,
     propagate_level_names, reduction_op_word,
 };
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
-pub use infer_decl::check_unit;
+/// Checks a complete parsed and resolved compilation unit, returning an
+/// immutable [`TypedUnit`] including checked generation loops and top-level
+/// indexed definitions.
+#[must_use]
+pub fn check_unit(
+    ast: &zed_syntax::ast::AstArena,
+    top_decls: &[zed_syntax::ast::DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+    source: Option<&str>,
+) -> TypedUnit {
+    let mut typed = infer_decl::check_unit(ast, top_decls, resolved, interner, source);
+    gen_check::check_top_level_indexed_defs(&mut typed, ast, top_decls, resolved, interner, source);
+    typed
+}
 pub use order::{
     ChunkByCertificate, ChunkByGrouping, E_UNPROVED_KEY_ORDER, Monotonicity, OrderDir, OrderKeyId,
     OrderRelation, RangeSliceKind, RangeSlicePlan, SeqOrderFact, SeqOrderPlan, SliceByKeyCheck,
