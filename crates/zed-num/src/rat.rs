@@ -257,7 +257,11 @@ impl Rat {
     }
 
     /// Exact integer power `self ^ exp` (supports negative exponents when `self != 0`).
-    pub fn pow(&self, exp: i32) -> Result<Self, NumError> {
+    ///
+    /// Restricted to crate-internal tests (`S1-19`); external callers MUST use
+    /// [`Rat::pow_checked`] with an explicit bit-width cap.
+    #[cfg(test)]
+    pub(crate) fn pow(&self, exp: i32) -> Result<Self, NumError> {
         if exp == 0 {
             return Ok(Self::one());
         }
@@ -275,6 +279,14 @@ impl Rat {
     ///
     /// Supports arbitrary [`Int`] exponents including negative exponents when
     /// `self != 0` (`0^0 == 1`, `0^(-k)` returns `Err(NumError::DivisionByZero)`).
+    ///
+    /// Unbounded `Rat::pow` is intentionally not part of the public API (`S1-19`):
+    ///
+    /// ```compile_fail
+    /// use zed_num::{Int, Rat};
+    /// let r = Rat::from_int(Int::from(2));
+    /// let _ = r.pow(10);
+    /// ```
     pub fn pow_checked(&self, exp: &Int, max_bits: u64) -> Result<Self, NumError> {
         if exp.is_zero() {
             return if max_bits == 0 {
@@ -388,5 +400,19 @@ impl fmt::Display for Rat {
         } else {
             write!(f, "{}/{}r", self.num, self.den)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rat_internal_pow_matches_pow_checked() {
+        let a = Rat::new(Int::from(-1), Int::from(2)).unwrap_or_else(|_| Rat::zero());
+        assert_eq!(a.pow(0), Ok(Rat::one()));
+        assert_eq!(a.pow(3), a.pow_checked(&Int::from(3), 64));
+        assert_eq!(a.pow(-3), a.pow_checked(&Int::from(-3), 64));
+        assert_eq!(Rat::zero().pow(-1), Err(NumError::DivisionByZero));
     }
 }

@@ -448,7 +448,10 @@ fn float_pow_int_faithful_rounding_against_exact_rat_oracle() {
     // between actual and an adjacent IEEE 754 f64 neighbor.
     let assert_faithful = |base: f64, exp: i32| {
         let actual = float_pow_int(base, &Int::from(exp));
-        let exact = Rat::from_f64(base).unwrap().pow(exp).unwrap();
+        let exact = Rat::from_f64(base)
+            .unwrap()
+            .pow_checked(&Int::from(exp), 1 << 20)
+            .unwrap();
         let cmp = exact.cmp_f64(actual).unwrap();
         match cmp {
             Ordering::Equal => {}

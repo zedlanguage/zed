@@ -33,6 +33,7 @@ pub(super) const PREC_POW: u8 = 22;
 pub(super) const PREC_POSTFIX: u8 = 24;
 pub(super) const PREC_ATOM: u8 = 26;
 
+pub(super) const TPREC_BOUNDS: u8 = 0;
 pub(super) const TPREC_ARROW: u8 = 1;
 pub(super) const TPREC_UNION: u8 = 2;
 pub(super) const TPREC_AND: u8 = 3;
@@ -70,7 +71,7 @@ pub fn format_expr(arena: &AstArena, interner: &Interner, id: ExprId) -> String 
 #[must_use]
 pub fn format_type(arena: &AstArena, interner: &Interner, id: TypeId) -> String {
     let mut f = Fmt::new(arena, interner);
-    f.push_ty(id, TPREC_ARROW);
+    f.push_ty(id, TPREC_BOUNDS);
     f.run();
     f.out
 }
@@ -228,7 +229,7 @@ impl<'a> Fmt<'a> {
                 self.push_sym(name);
                 self.push_str(": ");
             }
-            self.push_ty(arg.ty, TPREC_ARROW);
+            self.push_ty(arg.ty, TPREC_BOUNDS);
         }
         self.push_char(')');
     }
@@ -245,7 +246,7 @@ impl<'a> Fmt<'a> {
             self.push_sym(p.name);
             if let Some(ty) = p.ty {
                 self.push_str(": ");
-                self.push_ty(ty, TPREC_ARROW);
+                self.push_ty(ty, TPREC_BOUNDS);
             }
             if let Some(def) = p.default {
                 self.push_str(" = ");

@@ -15,6 +15,7 @@ pub mod float;
 pub mod float16;
 /// Exact unbounded integers with inline `i64` fast path.
 pub mod int;
+mod radix;
 /// Exact canonical rational numbers (`num / den`, `den > 0`, `gcd(|num|, den) == 1`).
 pub mod rat;
 

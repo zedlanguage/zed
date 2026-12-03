@@ -19,6 +19,44 @@ pub(crate) fn push_ty_eq(
     t2: TypeId,
     work: &mut Vec<EqTask>,
 ) -> bool {
+    if a.is_any_tuple_type(t1) != b.is_any_tuple_type(t2)
+        || a.is_any_payload_atom(t1) != b.is_any_payload_atom(t2)
+    {
+        return false;
+    }
+    match (a.arrow_domain_upper(t1), b.arrow_domain_upper(t2)) {
+        (Some(u1), Some(u2)) => work.push(EqTask::Type(u1, u2)),
+        (None, None) => {}
+        _ => return false,
+    }
+    match (a.array_type_dims(t1), b.array_type_dims(t2)) {
+        (Some(d1), Some(d2)) => {
+            if d1.len() != d2.len()
+                || !d1
+                    .iter()
+                    .zip(d2)
+                    .all(|(x, y)| x.name == y.name && push_opt_expr(x.extent, y.extent, work))
+            {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
+    }
+    match (a.type_bounds(t1), b.type_bounds(t2)) {
+        (Some(b1), Some(b2)) => {
+            if b1.len() != b2.len()
+                || !b1.iter().zip(b2).all(|(x, y)| {
+                    work.push(EqTask::Type(x.bound, y.bound));
+                    x.name == y.name
+                })
+            {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
+    }
     match (a.ty(t1), b.ty(t2)) {
         (Some(Type::Name(x)), Some(Type::Name(y))) => x == y,
         (Some(Type::Apply { path: p1, args: a1 }), Some(Type::Apply { path: p2, args: a2 })) => {

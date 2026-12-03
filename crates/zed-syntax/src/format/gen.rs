@@ -5,7 +5,7 @@ use zed_intern::SymId;
 
 use crate::ast::{BoundaryItem, CallArg, ExprId, IndexKey, InitTarget};
 
-use super::{Fmt, PREC_LAMBDA, PREC_POSTFIX, PREC_REDUCE, TPREC_ARROW};
+use super::{Fmt, PREC_LAMBDA, PREC_POSTFIX, PREC_REDUCE, TPREC_BOUNDS};
 
 impl Fmt<'_> {
     pub(super) fn expand_loop(&mut self, step_var: Option<SymId>, body: ExprId, ind: usize) {
@@ -55,7 +55,7 @@ impl Fmt<'_> {
             InitTarget::Typed { name, ty } => {
                 self.push_sym(*name);
                 self.push_str(": ");
-                self.push_ty(*ty, TPREC_ARROW);
+                self.push_ty(*ty, TPREC_BOUNDS);
             }
             InitTarget::Names(names) => {
                 for (i, &name) in names.iter().enumerate() {

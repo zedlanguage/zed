@@ -8,17 +8,21 @@ use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
 impl Parser<'_> {
-    /// Parses a complete type expression.
+    /// Parses a complete type expression (including `TypeBounds` `for A in U`).
     pub(crate) fn parse_type(&mut self) -> TypeId {
-        self.parse_arrow_type()
+        let ty = self.parse_arrow_type();
+        if self.at_kw(Keyword::For) {
+            self.parse_type_bounds(ty);
+        }
+        ty
     }
 
     /// Parses a type union (used after `is` / `is not` and inside `(n is T)`).
     pub(crate) fn parse_type_union(&mut self) -> TypeId {
-        self.parse_type_or_or_diff()
+        self.parse_type_or_or_diff().0
     }
 
-    fn parse_arrow_type(&mut self) -> TypeId {
+    pub(crate) fn parse_arrow_type(&mut self) -> TypeId {
         let start = self.current().span;
         if !self.enter_depth() {
             return self.arena.alloc_type(Type::Error, start);
@@ -43,12 +47,12 @@ impl Parser<'_> {
                 span,
             );
         }
-        let lhs = self.parse_type_or_or_diff();
+        let (lhs, is_compound) = self.parse_type_or_or_diff();
+        if self.at(TokenKind::DotDot) {
+            return self.parse_range_arrow_type(start, lhs, is_compound);
+        }
         if let Some(partial) = self.eat_arrow_op() {
-            if matches!(
-                self.arena.ty(lhs),
-                Some(Type::Or(_) | Type::And(_) | Type::Diff { .. })
-            ) {
+            if is_compound {
                 let op_span = self.prev_span();
                 let op_text = self.slice(op_span).to_owned();
                 self.push_error(crate::token::SyntaxError::UnexpectedToken {
@@ -89,7 +93,9 @@ impl Parser<'_> {
     /// Checks whether `(...)` at the current position is followed by `->` or `->?`
     /// and holds arrow parameters (including `()`, `(x: T)`, `(A, B)`, and `(T,)`).
     fn try_parse_arrow_params(&mut self) -> Option<Vec<ArrowParam>> {
-        if !self.at(TokenKind::LParen) {
+        if !self.at(TokenKind::LParen)
+            || (self.peek_at(1) == TokenKind::DotDot && self.peek_at(2) == TokenKind::RParen)
+        {
             return None;
         }
         let close = self.find_matching_paren(self.pos)?;
@@ -151,7 +157,7 @@ impl Parser<'_> {
         Some(params)
     }
 
-    fn parse_type_or_or_diff(&mut self) -> TypeId {
+    fn parse_type_or_or_diff(&mut self) -> (TypeId, bool) {
         let start = self.current().span;
         let first_not = self.parse_type_not();
         if self.at(TokenKind::Backslash) {
@@ -167,18 +173,19 @@ impl Parser<'_> {
                     span,
                 );
             }
-            return cur;
+            return (cur, true);
         }
+        let had_amp = self.at(TokenKind::Amp);
         let first = self.finish_type_and(start, first_not);
         if !self.at(TokenKind::Pipe) {
-            return first;
+            return (first, had_amp);
         }
         let mut items = vec![first];
         while self.eat(TokenKind::Pipe).is_some() {
             items.push(self.parse_type_and());
         }
         let span = start.merge(self.prev_span());
-        self.arena.alloc_type(Type::Or(items), span)
+        (self.arena.alloc_type(Type::Or(items), span), true)
     }
 
     fn parse_type_and(&mut self) -> TypeId {
@@ -199,7 +206,7 @@ impl Parser<'_> {
         self.arena.alloc_type(Type::And(items), span)
     }
 
-    fn parse_type_not(&mut self) -> TypeId {
+    pub(crate) fn parse_type_not(&mut self) -> TypeId {
         if let Some(tok) = self.eat(TokenKind::Bang) {
             if !self.enter_depth() {
                 return self.arena.alloc_type(Type::Error, tok.span);
@@ -271,9 +278,26 @@ impl Parser<'_> {
             TokenKind::Atom(name) => {
                 self.bump();
                 if self.at(TokenKind::LParen) {
-                    let args = self.parse_type_arg_list();
-                    let span = tok.span.merge(self.prev_span());
-                    self.arena.alloc_type(Type::AtomApply { name, args }, span)
+                    if self.peek_at(1) == TokenKind::DotDot && self.peek_at(2) == TokenKind::RParen
+                    {
+                        self.bump(); // `(`
+                        self.bump(); // `..`
+                        self.bump(); // `)`
+                        let span = tok.span.merge(self.prev_span());
+                        let id = self.arena.alloc_type(
+                            Type::AtomApply {
+                                name,
+                                args: Vec::new(),
+                            },
+                            span,
+                        );
+                        self.arena.mark_any_payload_atom(id);
+                        id
+                    } else {
+                        let args = self.parse_type_arg_list();
+                        let span = tok.span.merge(self.prev_span());
+                        self.arena.alloc_type(Type::AtomApply { name, args }, span)
+                    }
                 } else {
                     self.arena.alloc_type(Type::Atom(name), tok.span)
                 }
@@ -306,13 +330,7 @@ impl Parser<'_> {
             TokenKind::Minus | TokenKind::IntLit | TokenKind::RatLit | TokenKind::FloatLit => {
                 self.parse_signed_lit_type()
             }
-            TokenKind::LBracket => {
-                self.bump();
-                let inner = self.parse_type();
-                self.expect(TokenKind::RBracket);
-                let span = tok.span.merge(self.prev_span());
-                self.arena.alloc_type(Type::Array(inner), span)
-            }
+            TokenKind::LBracket => self.parse_array_type(tok.span),
             TokenKind::LParen => self.parse_tuple_or_group_type(),
             TokenKind::LBrace => self.parse_record_type(),
             _ => {
@@ -363,6 +381,13 @@ impl Parser<'_> {
             let span = start.merge(self.prev_span());
             return self.arena.alloc_type(Type::Tuple(Vec::new()), span);
         }
+        if self.eat(TokenKind::DotDot).is_some() {
+            self.expect_close("(", start, TokenKind::RParen);
+            let span = start.merge(self.prev_span());
+            let id = self.arena.alloc_type(Type::Tuple(Vec::new()), span);
+            self.arena.mark_any_tuple_type(id);
+            return id;
+        }
         let err_before = self.errors.len();
         let first = self.parse_type();
         if self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
@@ -389,6 +414,13 @@ impl Parser<'_> {
             self.expect_close("{", start, TokenKind::RBrace);
             let span = start.merge(self.prev_span());
             return self.arena.alloc_type(Type::Record(Vec::new()), span);
+        }
+        if self.at(TokenKind::RBrace) {
+            let found = self.current();
+            self.error_unexpected("record field or `..` (write `{..}` for any record)", found);
+            self.bump(); // `}`
+            let span = start.merge(self.prev_span());
+            return self.arena.alloc_type(Type::Error, span);
         }
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {

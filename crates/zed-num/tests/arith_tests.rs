@@ -249,6 +249,22 @@ fn arith_crt_coprime_non_coprime_and_overflow_refusal() {
             max_bits: DEFAULT_CRT_MAX_BITS
         })
     );
+    // S1-09 non-vacuous inconsistent oversized pair: gcd(m1, m2) == 2 and r1 != r2 (mod 2),
+    // so reverting the upfront bit_len guard returns `Ok(None)` instead of `Err(ModulusOverflow)`.
+    let even_giant_1 = Int::from(2).mul(&Int::pow2(10_000).add(&Int::one()));
+    let even_giant_2 = Int::from(2).mul(&Int::pow2(10_000).add(&Int::from(3)));
+    assert_eq!(
+        crt(
+            &Int::zero(),
+            &even_giant_1,
+            &Int::one(),
+            &even_giant_2,
+            DEFAULT_CRT_MAX_BITS
+        ),
+        Err(NumError::ModulusOverflow {
+            max_bits: DEFAULT_CRT_MAX_BITS
+        })
+    );
 
     // S1-10: upfront O(k) validation in `crt_many` is order-independent even after an
     // inconsistent prefix.

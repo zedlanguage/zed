@@ -27,7 +27,7 @@ pub use gen_ast::{
     InitialInfo, LoopKind, LoopSyntaxSummary, StepLocalInfo, StopKind, StopSite,
     analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
-pub use ty_pat::{ArrowParam, Pat, PatField, Type, TypeArg, TypeField};
+pub use ty_pat::{ArrowParam, Pat, PatField, ShapeDim, Type, TypeArg, TypeBound, TypeField};
 
 /// Compact `Copy` handle for an [`Expr`] node in [`AstArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,6 +63,11 @@ pub struct AstArena {
     decls: Vec<Decl>,
     decl_spans: Vec<Span>,
     import_pin_annots: Vec<(DeclId, SymId)>,
+    array_type_dims: Vec<(TypeId, Vec<ShapeDim>)>,
+    arrow_domain_upper: Vec<(TypeId, TypeId)>,
+    any_tuple_types: Vec<TypeId>,
+    any_payload_atoms: Vec<TypeId>,
+    type_bounds: Vec<(TypeId, Vec<TypeBound>)>,
 }
 
 impl AstArena {
@@ -81,6 +86,11 @@ impl AstArena {
             decls: Vec::new(),
             decl_spans: Vec::new(),
             import_pin_annots: Vec::new(),
+            array_type_dims: Vec::new(),
+            arrow_domain_upper: Vec::new(),
+            any_tuple_types: Vec::new(),
+            any_payload_atoms: Vec::new(),
+            type_bounds: Vec::new(),
         }
     }
 
@@ -187,13 +197,7 @@ impl AstArena {
     /// Associates a custom import pin annotation name (e.g. `@blake3(...)`)
     /// with an import declaration without altering [`Decl::Import`].
     pub fn set_import_pin_annot(&mut self, id: DeclId, annot: SymId) {
-        match self
-            .import_pin_annots
-            .binary_search_by_key(&id, |&(decl_id, _)| decl_id)
-        {
-            Ok(idx) => self.import_pin_annots[idx].1 = annot,
-            Err(idx) => self.import_pin_annots.insert(idx, (id, annot)),
-        }
+        insert_sorted_kv(&mut self.import_pin_annots, id, annot);
     }
 
     /// Returns the preserved import pin annotation name for `id`, if recorded.
@@ -203,6 +207,70 @@ impl AstArena {
             .binary_search_by_key(&id, |&(decl_id, _)| decl_id)
             .ok()
             .map(|idx| self.import_pin_annots[idx].1)
+    }
+
+    /// Attaches fixed-shape dimension specifiers (`[T; N, ...]`) to a [`Type::Array`] node.
+    pub fn set_array_type_dims(&mut self, id: TypeId, dims: Vec<ShapeDim>) {
+        insert_sorted_kv(&mut self.array_type_dims, id, dims);
+    }
+
+    /// Returns fixed-shape dimension specifiers for a [`Type::Array`] node, if present.
+    #[must_use]
+    pub fn array_type_dims(&self, id: TypeId) -> Option<&[ShapeDim]> {
+        self.array_type_dims
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.array_type_dims[idx].1.as_slice())
+    }
+
+    /// Attaches the upper domain type `U` of a ranged arrow `L .. U -> R` to a [`Type::Arrow`] node.
+    pub fn set_arrow_domain_upper(&mut self, id: TypeId, upper: TypeId) {
+        insert_sorted_kv(&mut self.arrow_domain_upper, id, upper);
+    }
+
+    /// Returns the upper domain type `U` of a ranged arrow `L .. U -> R`, if present.
+    #[must_use]
+    pub fn arrow_domain_upper(&self, id: TypeId) -> Option<TypeId> {
+        self.arrow_domain_upper
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.arrow_domain_upper[idx].1)
+    }
+
+    /// Marks a [`Type::Tuple`] node as the open any-tuple type `(..)`.
+    pub fn mark_any_tuple_type(&mut self, id: TypeId) {
+        insert_sorted_id(&mut self.any_tuple_types, id);
+    }
+
+    /// Returns `true` when `id` represents the open any-tuple type `(..)`.
+    #[must_use]
+    pub fn is_any_tuple_type(&self, id: TypeId) -> bool {
+        self.any_tuple_types.binary_search(&id).is_ok()
+    }
+
+    /// Marks a [`Type::AtomApply`] node as wildcard-payload `#tag(..)`.
+    pub fn mark_any_payload_atom(&mut self, id: TypeId) {
+        insert_sorted_id(&mut self.any_payload_atoms, id);
+    }
+
+    /// Returns `true` when `id` represents a wildcard-payload atom type `#tag(..)`.
+    #[must_use]
+    pub fn is_any_payload_atom(&self, id: TypeId) -> bool {
+        self.any_payload_atoms.binary_search(&id).is_ok()
+    }
+
+    /// Attaches `TypeBounds` (`for A in U, ...`) to a [`Type`] node.
+    pub fn set_type_bounds(&mut self, id: TypeId, bounds: Vec<TypeBound>) {
+        insert_sorted_kv(&mut self.type_bounds, id, bounds);
+    }
+
+    /// Returns `TypeBounds` (`for A in U, ...`) attached to `id`, if present.
+    #[must_use]
+    pub fn type_bounds(&self, id: TypeId) -> Option<&[TypeBound]> {
+        self.type_bounds
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.type_bounds[idx].1.as_slice())
     }
 
     /// Returns total allocated expression nodes.
@@ -233,5 +301,26 @@ impl AstArena {
     #[must_use]
     pub fn decl_count(&self) -> usize {
         self.decls.len()
+    }
+}
+
+fn insert_sorted_kv<K: Copy + Ord, V>(table: &mut Vec<(K, V)>, key: K, val: V) {
+    if table.last().is_none_or(|(last, _)| *last < key) {
+        table.push((key, val));
+        return;
+    }
+    match table.binary_search_by_key(&key, |&(k, _)| k) {
+        Ok(idx) => table[idx].1 = val,
+        Err(idx) => table.insert(idx, (key, val)),
+    }
+}
+
+fn insert_sorted_id<K: Ord>(table: &mut Vec<K>, key: K) {
+    if table.last().is_none_or(|last| *last < key) {
+        table.push(key);
+        return;
+    }
+    if let Err(idx) = table.binary_search(&key) {
+        table.insert(idx, key);
     }
 }

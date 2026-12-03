@@ -2,14 +2,21 @@
 
 use zed_intern::SymId;
 
-use crate::ast::{ArrowParam, ExprId, Pat, PatField, PatId, RangeKind, Type, TypeField, TypeId};
+use crate::ast::{
+    ArrowParam, ExprId, Pat, PatField, PatId, RangeKind, ShapeDim, Type, TypeBound, TypeField,
+    TypeId,
+};
 
 use super::{
-    Fmt, PREC_ADD, TPREC_AND, TPREC_ARROW, TPREC_ATOM, TPREC_NOT, TPREC_POSTFIX, TPREC_UNION,
+    Fmt, PREC_ADD, TPREC_AND, TPREC_ARROW, TPREC_ATOM, TPREC_BOUNDS, TPREC_NOT, TPREC_POSTFIX,
+    TPREC_UNION,
 };
 
 impl Fmt<'_> {
     fn ty_prec(&self, id: TypeId) -> u8 {
+        if self.arena.type_bounds(id).is_some() {
+            return TPREC_BOUNDS;
+        }
         match self.arena.ty(id) {
             Some(Type::Arrow { .. }) => TPREC_ARROW,
             Some(Type::Or(_) | Type::Diff { .. }) => TPREC_UNION,
@@ -41,7 +48,11 @@ impl Fmt<'_> {
             Type::AtomApply { name, args } => {
                 self.push_char('#');
                 self.push_sym(*name);
-                self.push_type_args(args);
+                if self.arena.is_any_payload_atom(id) {
+                    self.push_str("(..)");
+                } else {
+                    self.push_type_args(args);
+                }
             }
             Type::AnyAtom => self.push_str("#_"),
             Type::Infer => self.push_char('_'),
@@ -56,12 +67,8 @@ impl Fmt<'_> {
                 kind,
                 high,
             } => self.expand_ty_range(*base, *low, *kind, *high),
-            Type::Array(inner) => {
-                self.push_char('[');
-                self.push_ty(*inner, TPREC_ARROW);
-                self.push_char(']');
-            }
-            Type::Tuple(items) => self.expand_ty_tuple(items),
+            Type::Array(inner) => self.expand_ty_array(id, *inner),
+            Type::Tuple(items) => self.expand_ty_tuple(id, items),
             Type::Record(fields) => self.expand_ty_record(fields),
             Type::Not(inner) => {
                 self.push_char('!');
@@ -83,11 +90,52 @@ impl Fmt<'_> {
                 params,
                 partial,
                 ret,
-            } => self.expand_ty_arrow(params, *partial, *ret),
+            } => self.expand_ty_arrow(id, params, *partial, *ret),
             Type::Error => self.push_str("/* error */"),
+        }
+        if let Some(bounds) = self.arena.type_bounds(id) {
+            self.expand_ty_bounds(bounds);
         }
         if parens {
             self.push_char(')');
+        }
+    }
+
+    fn expand_ty_array(&mut self, id: TypeId, inner: TypeId) {
+        self.push_char('[');
+        self.push_ty(inner, TPREC_BOUNDS);
+        if let Some(dims) = self.arena.array_type_dims(id) {
+            self.push_str("; ");
+            for (i, d) in dims.iter().enumerate() {
+                if i > 0 {
+                    self.push_str(", ");
+                }
+                self.push_shape_dim(*d);
+            }
+        }
+        self.push_char(']');
+    }
+
+    fn push_shape_dim(&mut self, dim: ShapeDim) {
+        if let Some(name) = dim.name {
+            self.push_sym(name);
+            self.push_str(": ");
+        }
+        match dim.extent {
+            Some(e) => self.push_expr(e, PREC_ADD, 0, false),
+            None => self.push_char('_'),
+        }
+    }
+
+    fn expand_ty_bounds(&mut self, bounds: &[TypeBound]) {
+        self.push_str(" for ");
+        for (i, b) in bounds.iter().enumerate() {
+            if i > 0 {
+                self.push_str(", ");
+            }
+            self.push_sym(b.name);
+            self.push_str(" in ");
+            self.push_ty(b.bound, TPREC_UNION);
         }
     }
 
@@ -121,13 +169,17 @@ impl Fmt<'_> {
         self.push_char(']');
     }
 
-    fn expand_ty_tuple(&mut self, items: &[TypeId]) {
+    fn expand_ty_tuple(&mut self, id: TypeId, items: &[TypeId]) {
+        if self.arena.is_any_tuple_type(id) {
+            self.push_str("(..)");
+            return;
+        }
         self.push_char('(');
         for (i, &it) in items.iter().enumerate() {
             if i > 0 {
                 self.push_str(", ");
             }
-            self.push_ty(it, TPREC_ARROW);
+            self.push_ty(it, TPREC_BOUNDS);
         }
         if items.len() == 1 {
             self.push_char(',');
@@ -147,7 +199,7 @@ impl Fmt<'_> {
             }
             self.push_sym(f.name);
             self.push_str(": ");
-            self.push_ty(f.ty, TPREC_ARROW);
+            self.push_ty(f.ty, TPREC_BOUNDS);
         }
         self.push_str(" }");
     }
@@ -161,7 +213,17 @@ impl Fmt<'_> {
         }
     }
 
-    fn expand_ty_arrow(&mut self, params: &[ArrowParam], partial: bool, ret: TypeId) {
+    fn expand_ty_arrow(&mut self, id: TypeId, params: &[ArrowParam], partial: bool, ret: TypeId) {
+        if let Some(upper) = self.arena.arrow_domain_upper(id)
+            && let [p] = params
+        {
+            self.push_ty(p.ty, TPREC_NOT);
+            self.push_str(" .. ");
+            self.push_ty(upper, TPREC_NOT);
+            self.push_str(" -> ");
+            self.push_ty(ret, TPREC_ARROW);
+            return;
+        }
         if let [p] = params
             && !p.positional
             && p.name.is_none()
@@ -181,7 +243,7 @@ impl Fmt<'_> {
                     self.push_sym(name);
                     self.push_str(": ");
                 }
-                self.push_ty(p.ty, TPREC_ARROW);
+                self.push_ty(p.ty, TPREC_BOUNDS);
             }
             self.push_char(')');
         }

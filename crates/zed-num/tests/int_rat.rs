@@ -199,6 +199,10 @@ fn int_pow_and_checked_conversions() {
     assert_eq!(Int::from(-1).pow(5), Int::from(-1));
     assert_eq!(Int::from(3).pow(5), Int::from(243));
     assert_eq!(Int::from(2).pow(64), Int::from(1u128 << 64));
+    assert_eq!(Int::pow2(0), Int::one());
+    assert_eq!(Int::pow2(62), Int::from(1i64 << 62));
+    assert_eq!(Int::pow2(63), Int::from(1u128 << 63));
+    assert_eq!(Int::pow2(256), Int::from(2).pow(256));
     assert_eq!(
         Int::from(1u128 << 64).pow(2),
         Int::from_bigint(BigInt::from(1u8) << 128)
@@ -334,10 +338,19 @@ fn rat_arithmetic_rounding_and_huge_ord_transitivity() {
         Ok(Rat::new(Int::from(-3), Int::from(2)).unwrap())
     );
     assert_eq!(a.div(&Rat::zero()), Err(NumError::DivisionByZero));
-    assert_eq!(a.pow(0), Ok(Rat::one()));
-    assert_eq!(a.pow(3), Ok(Rat::new(Int::from(-1), Int::from(8)).unwrap()));
-    assert_eq!(a.pow(-3), Ok(Rat::from_int(Int::from(-8))));
-    assert_eq!(Rat::zero().pow(-1), Err(NumError::DivisionByZero));
+    assert_eq!(a.pow_checked(&Int::zero(), 64), Ok(Rat::one()));
+    assert_eq!(
+        a.pow_checked(&Int::from(3), 64),
+        Ok(Rat::new(Int::from(-1), Int::from(8)).unwrap())
+    );
+    assert_eq!(
+        a.pow_checked(&Int::from(-3), 64),
+        Ok(Rat::from_int(Int::from(-8)))
+    );
+    assert_eq!(
+        Rat::zero().pow_checked(&Int::from(-1), 64),
+        Err(NumError::DivisionByZero)
+    );
 
     // floor / ceil / trunc.
     let p = Rat::new(Int::from(7), Int::from(3)).unwrap();

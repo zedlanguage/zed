@@ -325,6 +325,9 @@ impl Int {
     }
 
     /// Exact non-negative integer power `self ^ exp` (`0^0 == 1`).
+    ///
+    /// Prefer [`Int::pow_checked`] for untrusted exponents and [`Int::pow2`]
+    /// for bounded power-of-two shift widths (`S1-19`).
     #[must_use]
     pub fn pow(&self, exp: u32) -> Self {
         if exp == 0 {
@@ -339,6 +342,16 @@ impl Int {
                 None => Self::from_bigint(BigInt::from(*v).pow(exp)),
             },
             IntRepr::Big(b) => Self::from_bigint(b.pow(exp)),
+        }
+    }
+
+    /// Exact bounded power of two `2 ^ shift` (`shift <= u16::MAX`, `S1-19`).
+    #[must_use]
+    pub fn pow2(shift: u16) -> Self {
+        if shift < 63 {
+            Self(IntRepr::Small(1i64 << shift))
+        } else {
+            Self::from_bigint(BigInt::from(1u8) << usize::from(shift))
         }
     }
 

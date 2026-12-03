@@ -320,8 +320,54 @@ fn ast_arena_deep_drop_and_metadata() {
     assert_eq!(arena.decl_count(), 1);
     assert_eq!(arena.expr_span(expr), Some(sp));
     assert_eq!(arena.type_span(ty), Some(sp));
+    assert_eq!(arena.pat_span(zed_syntax::ast::PatId(0)), Some(sp));
     assert_eq!(arena.stmt_span(st), Some(sp));
     assert_eq!(arena.decl_span(dc), Some(sp));
+
+    // Exercise out-of-order insertion, duplicate/overwrite, and lookup on all AstArena side-tables.
+    let (t0, t1, t2) = (
+        zed_syntax::ast::TypeId(0),
+        zed_syntax::ast::TypeId(1),
+        zed_syntax::ast::TypeId(2),
+    );
+    let dim_a = zed_syntax::ast::ShapeDim {
+        name: None,
+        extent: Some(expr),
+        span: sp,
+    };
+    arena.set_array_type_dims(t2, vec![dim_a]);
+    arena.set_array_type_dims(t0, vec![dim_a]);
+    arena.set_array_type_dims(t2, vec![dim_a, dim_a]);
+    assert_eq!(arena.array_type_dims(t0).map(<[_]>::len), Some(1));
+    assert_eq!(arena.array_type_dims(t2).map(<[_]>::len), Some(2));
+    arena.set_arrow_domain_upper(t2, t1);
+    arena.set_arrow_domain_upper(t0, t2);
+    arena.set_arrow_domain_upper(t2, t0);
+    assert_eq!(arena.arrow_domain_upper(t0), Some(t2));
+    assert_eq!(arena.arrow_domain_upper(t2), Some(t0));
+    arena.mark_any_tuple_type(t2);
+    arena.mark_any_tuple_type(t0);
+    arena.mark_any_tuple_type(t2);
+    assert!(arena.is_any_tuple_type(t0) && arena.is_any_tuple_type(t2));
+    arena.mark_any_payload_atom(t2);
+    arena.mark_any_payload_atom(t0);
+    arena.mark_any_payload_atom(t2);
+    assert!(arena.is_any_payload_atom(t0) && arena.is_any_payload_atom(t2));
+    let sym_a = zed_intern::SymId(0);
+    let bnd = zed_syntax::ast::TypeBound {
+        name: sym_a,
+        bound: t1,
+        span: sp,
+    };
+    arena.set_type_bounds(t2, vec![bnd]);
+    arena.set_type_bounds(t0, vec![bnd]);
+    arena.set_type_bounds(t2, vec![bnd]);
+    assert_eq!(arena.type_bounds(t0).map(<[_]>::len), Some(1));
+    arena.set_import_pin_annot(zed_syntax::ast::DeclId(2), sym_a);
+    arena.set_import_pin_annot(dc, sym_a);
+    arena.set_import_pin_annot(dc, zed_intern::SymId(1));
+    assert_eq!(arena.import_pin_annot(dc), Some(zed_intern::SymId(1)));
+
     assert_eq!(BinOp::NotIn.as_str(), "not in");
     assert_eq!(RangeKind::Below.as_str(), "..<");
     drop(arena);

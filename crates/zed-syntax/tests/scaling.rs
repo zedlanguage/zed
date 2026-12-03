@@ -8,8 +8,8 @@ use std::hint::black_box;
 use std::path::Path;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, assert_bytes_ratio, assert_work_expectation, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, assert_bytes_ratio, assert_work_expectation, check_scaling,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -107,6 +107,48 @@ fn generate_long_block(n: usize) -> String {
     }
     out.push_str("  a\n}\n");
     out
+}
+
+/// S2-26: right-deep (`^` and `->`) expression chains of depth `n` (`32 -> 256`,
+/// strictly below `MAX_PARSE_DEPTH = 384`, repeated 8x to separate from startup noise).
+/// Any `O(depth^2)` right-spine walk in parsing or formatting trips ~64x.
+fn generate_right_deep_expr(depth: usize) -> String {
+    let mut out = String::with_capacity(8 * depth * 12 + 64);
+    out.push('[');
+    for r in 0..8 {
+        if r > 0 {
+            out.push_str(", ");
+        }
+        out.push('(');
+        for i in 0..depth {
+            let _ = write!(out, "x{} -> ", i % 32);
+        }
+        out.push_str("y, ");
+        for i in 0..depth {
+            if i > 0 {
+                out.push('^');
+            }
+            let _ = write!(out, "a{}", i % 32);
+        }
+        out.push(')');
+    }
+    out.push(']');
+    out
+}
+
+/// S2-40: 128-rule PEG grammar where only 3 rules match at runtime, verifying
+/// sparse memoization allocates `O(N)` bytes instead of dense `O(R * N)`.
+fn generate_many_rule_sparse_peg() -> String {
+    let mut g = String::with_capacity(4_096);
+    g.push_str("Start = Entry+ L1\nEntry = R0");
+    for i in 1..128 {
+        let _ = write!(g, " | R{i}");
+    }
+    g.push_str(" L1\nR0 = 'a' L1\n");
+    for i in 1..128 {
+        let _ = writeln!(g, "R{i} = 'z{i}' L1");
+    }
+    g
 }
 
 fn generate_unicode_nfc_program(n: usize) -> String {
@@ -214,8 +256,22 @@ fn report_and_assert(rep: &ScalingReport) {
         "benchmark `{}` exceeded preferred <= {PREFERRED_RATIO:.1}x target (work={:.2}x, bytes={:?})",
         rep.name, rep.work_ratio, rep.bytes_ratio
     );
+    assert!(
+        assert_work_expectation(rep, WorkExpectation::Linear { min_ratio: 4.0 }).is_ok(),
+        "benchmark `{}` work must scale linearly (>= 4.0x): {rep:?}",
+        rep.name
+    );
+    assert!(
+        assert_bytes_ratio(rep, BytesExpectation::MustAllocate).is_ok(),
+        "benchmark `{}` must allocate O(n) heap bytes: {rep:?}",
+        rep.name
+    );
     if let Some(br) = rep.bytes_ratio {
-        assert!(br < HARD_LIMIT_RATIO);
+        assert!(
+            br <= PREFERRED_RATIO,
+            "benchmark `{}` bytes exceeded preferred <= {PREFERRED_RATIO:.1}x ({br:.2}x)",
+            rep.name
+        );
     }
 }
 
@@ -224,7 +280,8 @@ fn zed_syntax_scaling_suite() {
     let lex_rep = check_scaling("zed_syntax_lex", 300, 3, generate_valid_program, |src| {
         let mut interner = Interner::new();
         let toks = lex(FileId(0), src, &mut interner).unwrap();
-        black_box(toks.len());
+        assert!(!toks.is_empty());
+        black_box((toks, interner))
     })
     .unwrap();
     report_and_assert(&lex_rep);
@@ -233,7 +290,7 @@ fn zed_syntax_scaling_suite() {
         let mut interner = Interner::new();
         let out = parse_module(FileId(0), src, &mut interner);
         assert!(out.errors.is_empty());
-        black_box(out.top_decls.len());
+        black_box((out, interner))
     })
     .unwrap();
     report_and_assert(&parse_rep);
@@ -251,7 +308,7 @@ fn zed_syntax_scaling_suite() {
         },
         |(parsed, interner)| {
             let text = format_module(&parsed.arena, interner, &parsed.top_decls);
-            black_box(text.len());
+            black_box(text)
         },
     )
     .unwrap();
@@ -266,7 +323,7 @@ fn zed_syntax_scaling_suite() {
             let mut interner = Interner::new();
             let out = parse_module(FileId(0), src, &mut interner);
             assert!(!out.errors.is_empty());
-            black_box(out.top_decls.len());
+            black_box((out, interner))
         },
     )
     .unwrap();
@@ -279,7 +336,7 @@ fn zed_syntax_scaling_suite() {
         |n| parse_peg(&generate_peg_grammar(n)).unwrap(),
         |grammar| {
             let report = verify_peg(grammar, &[]).unwrap();
-            black_box(report.rules.len());
+            black_box(report)
         },
     )
     .unwrap();
@@ -303,7 +360,7 @@ fn zed_syntax_scaling_suite() {
             let res = compiled_lr.parse("E", input).unwrap();
             assert!(res.full_match);
             assert!(res.stats.cycles_closed >= 1);
-            black_box(res.tree.node_count());
+            black_box(res)
         },
     )
     .unwrap();
@@ -320,7 +377,7 @@ fn zed_syntax_scaling_suite() {
         },
         |errors| {
             let diags = syntax_errors_to_diags(errors);
-            black_box(diags.len());
+            black_box(diags)
         },
     )
     .unwrap();
@@ -340,13 +397,13 @@ fn zed_syntax_scaling_suite() {
         },
         |(arena, root, interner)| {
             let text = format_expr(arena, interner, *root);
-            black_box(text.len());
+            black_box(text)
         },
     )
     .unwrap();
     report_and_assert(&head_chain_rep);
 
-    // S2-26: long single expression (parse + iterative format).
+    // S2-26: long single expression (left-deep `+`/`*`, parse + iterative format).
     let long_expr_rep = check_scaling(
         "zed_syntax_parse_format_long_expr",
         500,
@@ -357,11 +414,28 @@ fn zed_syntax_scaling_suite() {
             let (arena, root, errs) = parse_expr(FileId(0), src, &mut interner);
             assert!(errs.is_empty());
             let text = format_expr(&arena, &interner, root);
-            black_box(text.len());
+            black_box((arena, text, interner))
         },
     )
     .unwrap();
     report_and_assert(&long_expr_rep);
+
+    // S2-26: right-deep (`^` and `->`) expression chains (parse + iterative format).
+    let right_deep_rep = check_scaling(
+        "zed_syntax_parse_format_right_deep_expr",
+        32,
+        3,
+        generate_right_deep_expr,
+        |src| {
+            let mut interner = Interner::new();
+            let (arena, root, errs) = parse_expr(FileId(0), src, &mut interner);
+            assert!(errs.is_empty(), "{errs:?}");
+            let text = format_expr(&arena, &interner, root);
+            black_box((arena, text, interner))
+        },
+    )
+    .unwrap();
+    report_and_assert(&right_deep_rep);
 
     // S2-26: single function with long sequential block.
     let long_block_rep = check_scaling(
@@ -374,13 +448,13 @@ fn zed_syntax_scaling_suite() {
             let parsed = parse_module(FileId(0), src, &mut interner);
             assert!(parsed.errors.is_empty());
             let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
-            black_box(text.len());
+            black_box((parsed, text, interner))
         },
     )
     .unwrap();
     report_and_assert(&long_block_rep);
 
-    // Sparse PEG memo scaling on real `lexical.peg`.
+    // S2-40: Sparse PEG memo scaling on real `lexical.peg`.
     let lex_peg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/grammar/lexical.peg");
     let lex_peg_src = fs::read_to_string(&lex_peg_path).expect("read lexical.peg");
     let lex_peg_compiled = CompiledPeg::compile(&parse_peg(&lex_peg_src).unwrap()).unwrap();
@@ -392,11 +466,33 @@ fn zed_syntax_scaling_suite() {
         |src| {
             let res = lex_peg_compiled.parse("Source", src).unwrap();
             assert!(res.full_match);
-            black_box(res.tree.node_count());
+            black_box(res)
         },
     )
     .unwrap();
     report_and_assert(&sparse_peg_rep);
+
+    // S2-40: 128-rule sparse-memo PEG grammar proving O(N) bytes vs dense O(R * N) explosion.
+    let many_rule_peg =
+        CompiledPeg::compile(&parse_peg(&generate_many_rule_sparse_peg()).unwrap()).unwrap();
+    let many_rule_rep = check_scaling(
+        "zed_syntax_peg_128_rule_sparse_memo",
+        500,
+        3,
+        |n| "a".repeat(n),
+        |input| {
+            let res = many_rule_peg.parse("Start", input).unwrap();
+            assert!(res.full_match);
+            black_box(res)
+        },
+    )
+    .unwrap();
+    report_and_assert(&many_rule_rep);
+    assert!(
+        many_rule_rep.bytes_large < 4_000_000,
+        "S2-40 128-rule sparse PEG allocated dense O(R*N) bytes: {} B",
+        many_rule_rep.bytes_large
+    );
 
     // Non-ASCII NFC lexing scaling (exercises `lexer/nfc.rs` without ASCII fast-exit).
     let nfc_lex_rep = check_scaling(
@@ -407,13 +503,14 @@ fn zed_syntax_scaling_suite() {
         |src| {
             let mut interner = Interner::new();
             let toks = lex(FileId(0), src, &mut interner).unwrap();
-            black_box(toks.len());
+            assert!(!toks.is_empty());
+            black_box((toks, interner))
         },
     )
     .unwrap();
     report_and_assert(&nfc_lex_rep);
 
-    // Transparent left recursion `E = ~E T | T` scaling in both work and heap bytes.
+    // A2-25: Transparent left recursion `E = ~E T | T` scaling in both work and heap bytes.
     let trans_grammar = parse_peg("E = ~E T | T L1\nT = 'x' L1").unwrap();
     verify_peg(&trans_grammar, &[]).unwrap();
     let compiled_trans = CompiledPeg::compile(&trans_grammar).unwrap();
@@ -427,7 +524,7 @@ fn zed_syntax_scaling_suite() {
             assert!(res.full_match);
             let root = res.root.unwrap();
             assert_eq!(res.tree.children(root).len(), input.len());
-            black_box(res.tree.node_count());
+            black_box(res)
         },
     )
     .unwrap();
@@ -443,7 +540,7 @@ fn zed_syntax_scaling_suite() {
             let parsed = parse_module(FileId(0), src, &mut interner);
             assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
             let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
-            black_box(text.len());
+            black_box((parsed, text, interner))
         },
     )
     .unwrap();
@@ -457,16 +554,10 @@ fn zed_syntax_scaling_suite() {
         generate_triple_string_lines,
         |raw| {
             let decoded = decode_string_literal(raw).expect("valid triple string");
-            black_box(decoded.len());
+            black_box(decoded)
         },
     )
     .unwrap();
-    dedent_rep
-        .assert_bytes(BytesExpectation::MustAllocate)
-        .unwrap();
-    dedent_rep
-        .assert_work(WorkExpectation::Linear { min_ratio: 5.0 })
-        .unwrap();
     report_and_assert(&dedent_rep);
 
     // Interpolated triple-string parse + format scales linearly O(n).
@@ -480,16 +571,10 @@ fn zed_syntax_scaling_suite() {
             let parsed = parse_module(FileId(0), src, &mut interner);
             assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
             let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
-            black_box(text.len());
+            black_box((parsed, text, interner))
         },
     )
     .unwrap();
-    interp_rep
-        .assert_bytes(BytesExpectation::MustAllocate)
-        .unwrap();
-    interp_rep
-        .assert_work(WorkExpectation::Linear { min_ratio: 5.0 })
-        .unwrap();
     report_and_assert(&interp_rep);
 
     // Deeply nested `${"...${...}..."}` string interpolation (`8 -> 64` depth) scales O(N).
@@ -505,12 +590,6 @@ fn zed_syntax_scaling_suite() {
             let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
             black_box((parsed, text, interner))
         },
-    )
-    .unwrap();
-    assert_bytes_ratio(&nested_interp_rep, BytesExpectation::MustAllocate).unwrap();
-    assert_work_expectation(
-        &nested_interp_rep,
-        WorkExpectation::Linear { min_ratio: 4.0 },
     )
     .unwrap();
     report_and_assert(&nested_interp_rep);
@@ -537,12 +616,6 @@ fn zed_syntax_scaling_suite() {
         },
     )
     .unwrap();
-    assert_bytes_ratio(&same_line_triple_rep, BytesExpectation::MustAllocate).unwrap();
-    assert_work_expectation(
-        &same_line_triple_rep,
-        WorkExpectation::Linear { min_ratio: 4.0 },
-    )
-    .unwrap();
     report_and_assert(&same_line_triple_rep);
 
     // Negative control: quadratic string scan workload MUST fail the scaling check.
@@ -561,11 +634,11 @@ fn zed_syntax_scaling_suite() {
                 }
                 i += 64;
             }
-            black_box(acc);
+            black_box(acc)
         },
     );
     assert!(
-        quad_ctrl.is_err(),
-        "negative control must reject O(n^2) workload, got: {quad_ctrl:?}"
+        matches!(quad_ctrl, Err(BenchError::WorkLimitExceeded { .. })),
+        "negative control must reject O(n^2) workload with WorkLimitExceeded, got: {quad_ctrl:?}"
     );
 }

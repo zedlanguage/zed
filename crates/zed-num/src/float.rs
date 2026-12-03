@@ -167,40 +167,7 @@ impl CanonF64 {
             slice.sort_unstable();
             return;
         }
-        let n = slice.len();
-        let mut scratch = vec![Self(0.0); n];
-        let mut src_is_slice = true;
-        for shift in (0..64u32).step_by(8) {
-            let mut counts = [0usize; 256];
-            let (src, dst) = if src_is_slice {
-                (&slice[..], &mut scratch[..])
-            } else {
-                (&scratch[..], &mut slice[..])
-            };
-            for &val in src {
-                let bucket = ((val.total_order_key() >> shift) & 0xff) as usize;
-                counts[bucket] += 1;
-            }
-            if counts.contains(&n) {
-                continue;
-            }
-            let mut sum = 0usize;
-            for count in &mut counts {
-                let c = *count;
-                *count = sum;
-                sum += c;
-            }
-            for &val in src {
-                let bucket = ((val.total_order_key() >> shift) & 0xff) as usize;
-                let pos = counts[bucket];
-                dst[pos] = val;
-                counts[bucket] = pos + 1;
-            }
-            src_is_slice = !src_is_slice;
-        }
-        if !src_is_slice {
-            slice.copy_from_slice(&scratch);
-        }
+        crate::radix::lsd_radix_sort::<Self, 8>(slice, Self(0.0), Self::total_order_key);
     }
 }
 

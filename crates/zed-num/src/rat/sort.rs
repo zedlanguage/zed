@@ -45,7 +45,7 @@ impl Rat {
             }
         }
 
-        radix_sort_pairs(&mut pairs);
+        crate::radix::lsd_radix_sort::<(u32, usize), 4>(&mut pairs, (0, 0), |p| u64::from(p.0));
 
         // Permute `slice` in O(n) via a temporary buffer so we never clone BigInts unnecessarily.
         let mut ordered: Vec<Self> = Vec::with_capacity(n);
@@ -154,40 +154,4 @@ fn scaled_ratio_top25(num: &Int, den: &Int, shift: i64) -> u32 {
             q_mag.to_u32().unwrap_or(1u32 << 24)
         })
     })
-}
-
-fn radix_sort_pairs(pairs: &mut [(u32, usize)]) {
-    let n = pairs.len();
-    let mut scratch = vec![(0u32, 0usize); n];
-    let mut src_is_pairs = true;
-    for shift in (0..32u32).step_by(8) {
-        let mut counts = [0usize; 256];
-        let (src, dst) = if src_is_pairs {
-            (&pairs[..], &mut scratch[..])
-        } else {
-            (&scratch[..], &mut pairs[..])
-        };
-        for &(key, _) in src {
-            counts[((key >> shift) & 0xff) as usize] += 1;
-        }
-        if counts.contains(&n) {
-            continue;
-        }
-        let mut sum = 0usize;
-        for count in &mut counts {
-            let c = *count;
-            *count = sum;
-            sum += c;
-        }
-        for &item in src {
-            let bucket = ((item.0 >> shift) & 0xff) as usize;
-            let pos = counts[bucket];
-            dst[pos] = item;
-            counts[bucket] = pos + 1;
-        }
-        src_is_pairs = !src_is_pairs;
-    }
-    if !src_is_pairs {
-        pairs.copy_from_slice(&scratch);
-    }
 }

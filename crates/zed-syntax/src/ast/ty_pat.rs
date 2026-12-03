@@ -36,6 +36,28 @@ pub struct TypeArg {
     pub ty: TypeId,
 }
 
+/// Dimension specifier inside a fixed-shape array type `[T; 2]` or `[f64; m: 3, n: _]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeDim {
+    /// Optional dimension label (`m:` in `[f64; m: 3]`).
+    pub name: Option<SymId>,
+    /// Dimension extent expression (`None` for wildcard `_`).
+    pub extent: Option<ExprId>,
+    /// Span covering the dimension specifier.
+    pub span: Span,
+}
+
+/// Type variable bound inside a `TypeBounds` trailer (`T for A in U, B in V`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeBound {
+    /// Bound type variable name.
+    pub name: SymId,
+    /// Upper/domain bound type (`TypeUnion`).
+    pub bound: TypeId,
+    /// Span covering `Name 'in' TypeUnion`.
+    pub span: Span,
+}
+
 /// Surface type expression stored in [`super::AstArena`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {

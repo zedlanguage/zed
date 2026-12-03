@@ -7,7 +7,7 @@ use crate::ast::{
     StructField, TestCase, TypeId, TypeParamDecl,
 };
 
-use super::{Fmt, PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_ARROW};
+use super::{Fmt, PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
 impl Fmt<'_> {
     pub(super) fn expand_decl(&mut self, id: DeclId, ind: usize) {
@@ -35,7 +35,7 @@ impl Fmt<'_> {
                 self.push_sym(*name);
                 self.push_type_param_decls(type_params);
                 self.push_str(" = ");
-                self.push_ty(*ty, TPREC_ARROW);
+                self.push_ty(*ty, TPREC_BOUNDS);
                 self.push_char(';');
             }
             Decl::Function { .. } | Decl::Method { .. } => self.expand_callable(decl, ind),
@@ -71,7 +71,7 @@ impl Fmt<'_> {
                 }
                 self.push_sym(*name);
                 self.push_str(": ");
-                self.push_ty(*ty, TPREC_ARROW);
+                self.push_ty(*ty, TPREC_BOUNDS);
                 self.push_char(';');
             }
             Decl::Expr(e) => self.push_expr_stmt(*e, ind),
@@ -96,7 +96,7 @@ impl Fmt<'_> {
                 self.push_params(params, ind);
                 if let Some(ret) = ret_ty {
                     self.push_str(" -> ");
-                    self.push_ty(*ret, TPREC_ARROW);
+                    self.push_ty(*ret, TPREC_BOUNDS);
                 }
                 self.push_fn_body(*body, tests, ind);
             }
@@ -120,7 +120,7 @@ impl Fmt<'_> {
                 }
                 if let Some(ret) = ret_ty {
                     self.push_str(" -> ");
-                    self.push_ty(*ret, TPREC_ARROW);
+                    self.push_ty(*ret, TPREC_BOUNDS);
                 }
                 self.push_fn_body(*body, tests, ind);
             }
@@ -232,7 +232,7 @@ impl Fmt<'_> {
         self.push_targets(targets);
         if let Some(t) = ty {
             self.push_str(": ");
-            self.push_ty(t, TPREC_ARROW);
+            self.push_ty(t, TPREC_BOUNDS);
         }
         self.push_str(" = ");
         self.push_expr(value, PREC_LAMBDA, ind, false);
@@ -321,7 +321,7 @@ impl Fmt<'_> {
                     }
                     self.push_sym(*fnm);
                     self.push_str(": ");
-                    self.push_ty(*ty, TPREC_ARROW);
+                    self.push_ty(*ty, TPREC_BOUNDS);
                     if let Some(def) = default {
                         self.push_str(" = ");
                         self.push_expr(*def, PREC_LAMBDA, ind, false);

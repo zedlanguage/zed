@@ -7,8 +7,9 @@
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling_allocating, check_scaling_fresh, nlogn_ratio_limit,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, check_scaling, check_scaling_allocating, check_scaling_fresh,
+    nlogn_ratio_limit,
 };
 use zed_ds::{
     Arena, BitSet, DenseMap, DiGraph, DiGraphBuilder, Dominators, NodeId, UnionFind,
@@ -188,7 +189,7 @@ fn zed_ds_scaling_suite() {
             for (id, &v) in arena.iter_enumerated() {
                 acc = acc.wrapping_add(v ^ map.get(id).copied().unwrap_or(0));
             }
-            acc
+            (arena, map, acc)
         },
     )
     .expect("arena_and_dense_map scaling");
@@ -219,7 +220,8 @@ fn zed_ds_scaling_suite() {
             inter.intersect_with(b);
             let sub = inter.is_subset(&u);
             let sum: usize = inter.ones().sum();
-            (sub, sum, d.count_ones())
+            let d_ones = d.count_ones();
+            (u, d, inter, sub, sum, d_ones)
         },
     )
     .expect("bitset_bulk_ops scaling");
@@ -252,7 +254,7 @@ fn zed_ds_scaling_suite() {
                 assert_eq!(r, root);
                 acc = acc.wrapping_add(u64::from(r));
             }
-            acc
+            (uf, acc)
         },
     )
     .expect("union_find_batch scaling");
@@ -261,7 +263,8 @@ fn zed_ds_scaling_suite() {
     // 4. Iterative Tarjan SCC on nested-loop structured CFG (O(V + E)).
     let scc_rep = check_scaling_allocating("tarjan_scc", 512, 3, build_structured_cfg, |g| {
         let res = tarjan_scc(g);
-        res.components.len()
+        assert!(!res.components.is_empty());
+        res
     })
     .expect("tarjan_scc scaling");
     assert_preferred(&scc_rep, true);
@@ -269,7 +272,8 @@ fn zed_ds_scaling_suite() {
     // 5. Iterative Bourdoncle WTO on nested-loop structured CFG (O(V + E)).
     let wto_rep = check_scaling_allocating("bourdoncle_wto", 512, 3, build_structured_cfg, |g| {
         let wto = bourdoncle_wto(g, NodeId(0)).expect("valid entry");
-        wto.len()
+        assert!(!wto.is_empty());
+        wto
     })
     .expect("bourdoncle_wto scaling");
     assert_preferred(&wto_rep, true);
@@ -290,7 +294,7 @@ fn zed_ds_scaling_suite() {
                 }
                 count += df[u.index()].len();
             }
-            count
+            (dom, df, count)
         },
     )
     .expect("dominators_and_frontiers scaling");
@@ -310,7 +314,7 @@ fn zed_ds_scaling_suite() {
                     sum = sum.wrapping_add(p.index());
                 }
             }
-            black_box(sum)
+            black_box((dom, sum))
         },
     )
     .expect("dominators_chain_with_joins scaling");
@@ -330,7 +334,7 @@ fn zed_ds_scaling_suite() {
             let df = dom.dom_frontiers(g);
             let total: usize = df.iter().map(Vec::len).sum();
             assert_eq!(total, g.node_count() - 2);
-            black_box(total)
+            black_box((df, total))
         },
     )
     .expect("dom_frontiers_single_shared_join scaling");
@@ -349,7 +353,7 @@ fn zed_ds_scaling_suite() {
                 elem.flatten_into(&mut flat);
             }
             assert_eq!(flat.len(), g.node_count());
-            black_box(flat.len())
+            black_box((wto, flat))
         },
     )
     .expect("wto_deep_nested_dispatcher scaling");
@@ -364,7 +368,7 @@ fn zed_ds_scaling_suite() {
         |g| {
             let order = topo_sort(g).expect("acyclic DAG");
             assert_eq!(order.len(), g.node_count());
-            black_box(order.last().map_or(0, |n| n.index()))
+            black_box(order)
         },
     )
     .expect("topo_sort_wide_dag scaling");
@@ -415,4 +419,51 @@ fn zed_ds_scaling_suite() {
     )
     .expect("radix_sort_by_u64 scaling");
     assert_preferred(&radix_rep, true);
+
+    // 11. A1-32: `BitSet::clear()` after setting a high bit `64*m - 1` must shrink `words`
+    //     so `m` repeated `clear()` calls run in `O(m)` (`~8x`) with 0 heap allocations
+    //     rather than `Theta(m^2)` (`~64x`) if reverted to `words.fill(0)`.
+    let clear_rep = check_scaling_fresh(
+        "bitset_repeated_clear_after_high_bit",
+        1_024,
+        3,
+        |m| {
+            let mut bs = BitSet::new();
+            bs.insert(64 * m - 1);
+            (bs, m)
+        },
+        |(mut bs, m)| {
+            let mut cleared = 0usize;
+            for _ in 0..m {
+                bs.insert(0);
+                bs.clear();
+                cleared += usize::from(bs.is_empty());
+            }
+            assert_eq!(cleared, m);
+            (bs, cleared)
+        },
+    )
+    .expect("bitset_repeated_clear_after_high_bit scaling");
+    assert_preferred(&clear_rep, false);
+
+    // 12. Negative control: deliberate O(n^2) work must be rejected by `zed-benchkit`.
+    let quad_ctrl = check_scaling(
+        "zed_ds_quadratic_negative_control",
+        256,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc = 0usize;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add(i ^ j);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(quad_ctrl, Err(BenchError::WorkLimitExceeded { .. })),
+        "zed-ds quadratic negative control must fail with WorkLimitExceeded, got {quad_ctrl:?}"
+    );
 }

@@ -16,6 +16,7 @@ mod pat;
 mod recover;
 mod stmt;
 mod ty;
+mod ty_ext;
 
 use zed_intern::{Interner, SymId};
 use zed_span::{FileId, Span};

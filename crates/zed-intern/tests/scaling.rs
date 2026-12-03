@@ -112,7 +112,7 @@ fn bench_bulk_interning() -> Result<(), BenchError> {
                 let _ = interner.intern(name);
             }
             assert_eq!(interner.len(), names.len());
-            black_box(interner);
+            black_box(interner)
         },
     )?;
     assert_linear_scaling(&report, true);
@@ -162,7 +162,7 @@ fn bench_spelling_build_by_n() -> Result<(), BenchError> {
         |interner| {
             let index = SpellingIndex::from_interner(interner);
             assert_eq!(index.len(), interner.len());
-            black_box(index);
+            black_box(index)
         },
     )?;
     assert_linear_scaling(&report, true);
@@ -240,7 +240,7 @@ fn bench_spelling_build_and_query_by_word_len() -> Result<(), BenchError> {
                 }
             }
             assert_eq!(found, queries.len());
-            black_box((index, found));
+            black_box((index, found))
         },
     )?;
     assert_linear_scaling(&report, true);
@@ -461,11 +461,95 @@ fn bench_dense_sym_map_and_set() -> Result<(), BenchError> {
                     acc = acc.wrapping_add(u64::from(val));
                 }
             }
-            black_box((set, map, acc));
+            black_box((set, map, acc))
         },
     )?;
     assert_linear_scaling(&report, true);
     Ok(())
+}
+
+fn bench_sym_map_and_set_eq_sparse_tail_o1() -> Result<(), BenchError> {
+    // C1-14: `SymMap::eq` and `SymSet::eq` iterate `O(min(len_a, len_b))` rather than
+    // scanning cleared high-index tails (`O(max)`). Reverting `min` to `max` jumps ~8x.
+    let report = check_scaling(
+        "sym_map_and_set_eq_sparse_tail_o1",
+        8_192,
+        3,
+        |n| {
+            let mut sparse_map = SymMap::new();
+            sparse_map.insert(SymId(0), 7u32);
+            sparse_map.insert(SymId(n as u32), 99u32);
+            assert_eq!(sparse_map.remove(SymId(n as u32)), Some(99u32));
+
+            let mut compact_map = SymMap::new();
+            compact_map.insert(SymId(0), 7u32);
+
+            let mut sparse_set = SymSet::new();
+            let _ = sparse_set.insert(SymId(0));
+            let _ = sparse_set.insert(SymId(n as u32));
+            assert!(sparse_set.remove(SymId(n as u32)));
+
+            let mut compact_set = SymSet::new();
+            let _ = compact_set.insert(SymId(0));
+
+            (sparse_map, compact_map, sparse_set, compact_set)
+        },
+        |(sm, cm, ss, cs)| {
+            let mut eq_count = 0usize;
+            for _ in 0..4_096 {
+                assert_eq!(sm, cm);
+                assert_eq!(cm, sm);
+                assert_eq!(ss, cs);
+                assert_eq!(cs, ss);
+                eq_count += 4;
+            }
+            black_box(eq_count)
+        },
+    )?;
+    println!(
+        "{}: metric={:?} work={}->{} ({:.2}x) bytes={}->{} ({:?})",
+        report.name,
+        report.metric,
+        report.work_small,
+        report.work_large,
+        report.work_ratio,
+        report.bytes_small,
+        report.bytes_large,
+        report.bytes_ratio
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+            .is_ok(),
+        "C1-14 SymMap/SymSet sparse-tail equality must be O(1) (<= 1.5x): {report:?}"
+    );
+    assert!(
+        report.assert_bytes(BytesExpectation::ExpectZero).is_ok(),
+        "C1-14 SymMap/SymSet sparse-tail equality must allocate 0 bytes: {report:?}"
+    );
+    Ok(())
+}
+
+fn bench_quadratic_negative_control() {
+    let quad_ctrl = check_scaling(
+        "zed_intern_quadratic_negative_control",
+        256,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc = 0usize;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add(i ^ j);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(quad_ctrl, Err(BenchError::WorkLimitExceeded { .. })),
+        "zed-intern quadratic negative control must fail with WorkLimitExceeded, got {quad_ctrl:?}"
+    );
 }
 
 #[test]
@@ -480,5 +564,7 @@ fn zed_intern_scaling_suite() -> Result<(), BenchError> {
     bench_spelling_adversarial_folded_bucket()?;
     bench_spelling_disjoint_scope_sweep()?;
     bench_dense_sym_map_and_set()?;
+    bench_sym_map_and_set_eq_sparse_tail_o1()?;
+    bench_quadratic_negative_control();
     Ok(())
 }

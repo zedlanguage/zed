@@ -296,6 +296,8 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
         ("for i -> x in xs where x > 0 { x + i }", true),
         ("for x in { 1, 2 } { x }", true),
         ("({ a: 1 } ~f~ k)", true),
+        ("x else #a -> 1", true),
+        ("x else (#a | #b) -> 1", true),
         // Negative cases — both syntax.peg (L1..L7) and parse_expr MUST reject!
         ("if { x = 1; x } { 1 } else { 2 }", false),
         ("a == b == c", false),
@@ -387,6 +389,31 @@ g(p: Pt(int)) -> int {
         );
     }
 
+    // S2-30 / C2-07(4) declaration conformance against `syntax.peg`:
+    // Top-level `if` statements MUST terminate with `;` per `syntax.peg:46`.
+    // (Note: open `if` in expr position, bare `return;`, contextual `let`, and
+    // general `else (pat) -> ...` delegated to `zed-check::failure_else` `E_INVALID_ELSE_PAT`
+    // are established downstream contracts relied on by `zed-resolve`/`zed-check`/`zed-stage`/`zed-driver`.)
+    for (unit_src, expect_ok) in [
+        ("if c { 1 };", true),
+        ("if c { 1 } else { 2 };", true),
+        ("f() { if c { 1 }; 0 }", true),
+        ("f(x: A -> A for A in int, y: bool) -> int { 0 }", true),
+        ("if c { 1 }", false),
+        ("if c { 1 } else { 2 }", false),
+    ] {
+        let toks = lex(FileId(0), unit_src, &mut interner).expect("lex unit case");
+        let peg_ok = peg.matches_full("Unit", unit_src, &toks);
+        let out = parse_module(FileId(0), unit_src, &mut interner);
+        let parser_ok = out.errors.is_empty();
+        assert_eq!(peg_ok, expect_ok, "syntax.peg unexpected Unit `{unit_src}`");
+        assert_eq!(
+            parser_ok, peg_ok,
+            "differential mismatch on Unit `{unit_src}`: syntax.peg={peg_ok}, parse_module={parser_ok} ({:?})",
+            out.errors
+        );
+    }
+
     let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/corpus");
     for rel in [
         "01-word-count.zed",
@@ -410,7 +437,7 @@ g(p: Pt(int)) -> int {
 
 #[test]
 fn differential_syntax_peg_vs_parser_on_types() {
-    let peg = load_syntax_peg(10).expect("load syntax.peg");
+    let peg = load_syntax_peg(14).expect("load syntax.peg");
     let mut interner = Interner::new();
     let type_cases = [
         // Positive cases — both syntax.peg (`Type`) and `parse_type` MUST accept.
@@ -436,7 +463,36 @@ fn differential_syntax_peg_vs_parser_on_types() {
         ("(A & B) \\ C", true),
         ("(A \\ B) | C", true),
         ("(A \\ B) & C", true),
+        // A3-23 + S2-30 extended L1/L2/L14 type forms:
+        ("[bool; 2]", true),
+        ("[f64; m: 3, n: 4]", true),
+        ("[int; _]", true),
+        ("[int]", true),
+        ("0..10 -> int", true),
+        ("K .. K -> V", true),
+        ("(int | bool) .. int -> int", true),
+        ("(int & !0) .. int -> int", true),
+        ("(int \\ 0) .. int -> int", true),
+        ("(..)", true),
+        ("(..) -> int", true),
+        ("#err(..)", true),
+        ("{..}", true),
+        ("{ x: int }", true),
+        ("A -> A for A in int | f64", true),
+        ("A -> B for A in int, B in bool", true),
+        ("(A -> A for A in int, bool)", true),
+        ("(A -> A for A in int, B in bool, f64)", true),
+        ("{ f: A -> A for A in int, g: bool }", true),
+        ("Box(A -> A for A in int, bool)", true),
+        ("(x: A -> A for A in int, y: bool) -> int", true),
+        ("(A for A in int) for B in bool", true),
         // Negative cases — both syntax.peg (`Type`) and `parse_type` MUST reject.
+        ("{}", false),
+        ("[int;]", false),
+        ("int | bool .. int -> int", false),
+        ("(int | bool) | f64 .. int -> int", false),
+        ("int & !0 .. int -> int", false),
+        ("int \\ 0 .. int -> int", false),
         ("int | #a -> int", false),
         ("int & bool -> int", false),
         ("int \\ 0 -> int", false),

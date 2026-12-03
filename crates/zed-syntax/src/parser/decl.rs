@@ -106,10 +106,7 @@ impl Parser<'_> {
                     let span = start.merge(self.prev_span());
                     return self.arena.alloc_decl(Decl::Error, span);
                 }
-                if (!matches!(self.arena.expr(expr), Some(Expr::If { .. }))
-                    || self.at(TokenKind::Semi))
-                    && self.expect(TokenKind::Semi).is_none()
-                {
+                if self.expect(TokenKind::Semi).is_none() {
                     self.sync_to_decl();
                 }
                 let span = start.merge(self.prev_span());
