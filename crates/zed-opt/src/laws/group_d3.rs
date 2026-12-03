@@ -93,18 +93,19 @@ fn resolve_fam_lookup(
         (PrimOp::MapGet, NodeKind::Prim(PrimOp::MapMake)) => {
             lookup_map_make(module, idx, batch, prod, key)
         }
-        (PrimOp::MapGet, NodeKind::Lambda { .. }) => is_pure_total_lambda_val(module, idx, fam)
-            .then(|| {
-                let (_, res) = batch.emit_apply_indirect(
-                    module,
-                    rid,
-                    Some(anchor),
-                    &[batch.resolve(fam), batch.resolve(key)],
-                    out_fact,
-                    span,
-                );
-                (res, None)
-            }),
+        (PrimOp::MapGet, NodeKind::Lambda { .. }) => (is_pure_total_lambda_val(module, idx, fam)
+            && value_non_atom_pure(module, idx, key))
+        .then(|| {
+            let (_, res) = batch.emit_apply_indirect(
+                module,
+                rid,
+                Some(anchor),
+                &[batch.resolve(fam), batch.resolve(key)],
+                out_fact,
+                span,
+            );
+            (res, None)
+        }),
         (PrimOp::MapGet, NodeKind::Prim(PrimOp::Reindex)) => {
             lookup_reindex_val(module, idx, batch, rid, anchor, prod, key, out_fact, span)
         }

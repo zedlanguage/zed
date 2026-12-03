@@ -424,3 +424,34 @@ fn cov_verify_borderline_laws_a2_b1_b2_d1_d2_d3_d4() -> Res {
     }
     Ok(())
 }
+
+#[test]
+fn r3_02_verify_forged_pos_one_interval_rejected_by_fuse_and_law_guards() -> Res {
+    let mut interner = Interner::new();
+    let f = interner.intern("verify_r3_02_unit");
+    let mut forged = f_int();
+    forged.domain = Some(zed_zir::DomainSummary {
+        interval: Some(zed_zir::IntInterval {
+            lo: Some(Int::one()),
+            hi: Some(Int::one()),
+        }),
+        ..zed_zir::DomainSummary::default()
+    });
+    let mut b = ModuleBuilder::new();
+    let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
+    b.set_entry(fid);
+    let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::zero()), forged.clone(), sp())?;
+    let (_, emp) = b.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+    let (_, alen0) = b.emit_prim(rid, PrimOp::ArrayLen, &[emp], forged, sp())?;
+    b.set_region_results(rid, &[alen0])?;
+    let m = b.finish();
+    let vidx = VerifyIndex::build(&m);
+    let ridx = ReplayIndex::build(&m);
+    assert!(!fuse_positive(&m, &vidx, c0));
+    assert!(!fuse_positive(&m, &vidx, alen0));
+    assert!(!fuse_nonzero(&m, &vidx, c0));
+    assert!(!fuse_nonzero(&m, &vidx, alen0));
+    assert!(proved_nonzero_int(&m, &ridx, c0).is_none());
+    assert!(proved_nonzero_int(&m, &ridx, alen0).is_none());
+    Ok(())
+}

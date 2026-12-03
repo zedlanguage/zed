@@ -141,33 +141,48 @@ fn emit_fused_step_lambda(
         .1
 }
 
+fn outputs_all_dead(
+    outputs: &[ValueId],
+    idx: &ReplayIndex,
+    use_dec: &FxHashMap<ValueId, u32>,
+) -> bool {
+    !outputs.is_empty()
+        && outputs.iter().all(|&v| {
+            idx.use_count(v)
+                .saturating_sub(use_dec.get(&v).copied().unwrap_or(0))
+                == 0
+        })
+}
+
 /// Law 11 (`DeadPruning`): Demand-honest elimination of unused pure, total nodes.
 ///
 /// Requires a verified nonzero-divisor Farkas witness whenever pruning `Div` or `Mod`.
+/// Replays `matched` via an `O(|matched| + |edges|)` causal consumer-before-producer
+/// worklist so dead chains with `consumer_nid < producer_nid` across regions or branches
+/// verify cleanly while any forged deletion of a live consumer fails side conditions.
 pub(crate) fn replay_dead_pruning(
     module: &mut ZirModule,
     idx: &ReplayIndex,
     batch: &mut ReplayBatch,
 ) {
     let mut use_dec: FxHashMap<ValueId, u32> = FxHashMap::default();
-    let matched = batch.matched_nodes.clone();
-    for &nid in matched.iter().rev() {
-        if !batch.can_fire_one(nid) {
-            continue;
-        }
-        let Some(node) = module.nodes.get(nid) else {
+    let mut ready: Vec<NodeId> = batch
+        .matched_nodes
+        .iter()
+        .copied()
+        .filter(|&nid| outputs_all_dead(module.node_outputs(nid).unwrap_or(&[]), idx, &use_dec))
+        .collect();
+    while let Some(nid) = ready.pop() {
+        let Some(node) = batch
+            .can_fire_one(nid)
+            .then(|| module.nodes.get(nid))
+            .flatten()
+        else {
             continue;
         };
-        if matches!(node.kind, NodeKind::Return | NodeKind::PortCall { .. }) {
-            continue;
-        }
-        let outputs = module.node_outputs(nid).unwrap_or(&[]);
-        let still_used = outputs.iter().any(|&v| {
-            idx.use_count(v)
-                .saturating_sub(use_dec.get(&v).copied().unwrap_or(0))
-                > 0
-        });
-        if outputs.is_empty() || still_used || !is_pure_total_node(module, idx, nid) {
+        if matches!(node.kind, NodeKind::Return | NodeKind::PortCall { .. })
+            || !is_pure_total_node(module, idx, nid)
+        {
             continue;
         }
         if matches!(node.kind, NodeKind::Prim(PrimOp::Div | PrimOp::Mod)) {
@@ -182,7 +197,15 @@ pub(crate) fn replay_dead_pruning(
             batch.require_linear(prob);
         }
         for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-            *use_dec.entry(inp).or_insert(0) += 1;
+            let dec = use_dec.entry(inp).or_insert(0);
+            *dec += 1;
+            if idx.use_count(inp) == *dec
+                && let Some(prod) = idx.producer(inp)
+                && batch.can_fire_one(prod)
+                && outputs_all_dead(module.node_outputs(prod).unwrap_or(&[]), idx, &use_dec)
+            {
+                ready.push(prod);
+            }
         }
         batch.mark_dead(nid);
         batch.mark_covered(nid);
