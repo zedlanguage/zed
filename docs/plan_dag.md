@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 9c (Ring R4 active: R4-01a/gen-check, R4-02a/fold-map-rec & R4-02a/descent-table; off-DAG R0–R3-02h Round-3 convergence active; Ring-R3 off-DAG Round-1 Tracks R3-R1-A..D running)
+Current wave: Wave 10a (Ring R4 active: R4-01a Done, R4-02a/term-verify Active, R4-01b unlocked; off-DAG R0–R3-02h Round-4 & Ring-R3 Round-1 final tracks R3-R1-A & R3-R1-E active)
 
 ## Status
 
-### Wave 9c Active — `4/10` Rings (`R0`–`R3` 100% Complete), `37/63` Macro Goals, `172/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 10a Active — `4/10` Rings (`R0`–`R3` 100% Complete), `38/63` Macro Goals, `176/287` Tasks Done Across All `63/63` Sub-DAGs
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -20,12 +20,12 @@ Current wave: Wave 9c (Ring R4 active: R4-01a/gen-check, R4-02a/fold-map-rec & R
   - **`R3-03b2` (`law-replay` `7c191813b`, `fuse-check` `71e621eab`, `mutation-audit` `dba44a1a3`) 100% Done:** independent tiny-TCB 28-law replay, Weld fusion equivalence + Perceus RC audit, unified snapshot-free `verify_combined_cert`, and `320` adversarial certificate mutations with `0` false accepts.
   - **`R4-01a/gen-ast` + `R4-02a/mu-types` (`f483117a2`) Done:** full generation/loop AST (`loop [t]`, `initial [with carryForward]`, `frames[-k]`, `while`/`until`/`break`, `*.`, `with bound(n)`) in `zed-syntax` and contractive regular recursive `TypeNode::Mu`/`MuVar` + coinductive semantic subtyping/emptiness in `zed-types`.
   - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
-- **Active code-creation frontier (on-DAG, Ring `R4` Wave 9c):**
-  - **`R4-01a` (`gen-check` Active `[w-kernel]`):** acyclic generation, `initial`/`carryForward`, boundary coverage, `while`/`until`/`break;` `U_k` checkpoints, `::frames`/`with bound(n)`, and Presburger `::len` typing in `crates/zed-check/src/gen.rs`.
-  - **`R4-02a` (`rec-scc` Done; `fold-map-rec` Active `[audit-solvers]` + `descent-table` Active `[rust-standards]`):** recursive union `.fold`/`.map` elaboration with constant-stack Euler-tour contraction (`rec_fold.rs`/`zed-zir/src/rec.rs`) and closed-catalog structural & ranking-measure termination inference with closed-form call bounds (`descent.rs`/`call_bound.rs`).
+- **Active code-creation frontier (on-DAG, Ring `R4` Wave 10a):**
+  - **`R4-01a` 100% Done (`gen-ast` + `gen-check` `449defba5` + `gen-zir`):** acyclic generation syntax, `initial`/`carryForward`, boundary coverage, `while`/`until`/`break;` `U_k` checkpoints, `::frames`/`with bound(n)`, Presburger `::len`, and RVSDG `Theta` region lowering — unlocking **`R4-01b`** (`frame-ring`, `patch-splice`).
+  - **`R4-02a` (`mu-types` + `rec-scc` + `fold-map-rec` `453d2447f` + `descent-table` `ab272b14a` Done; `term-verify` Active `[audit-solvers]`):** independent termination obligation checking in `crates/zed-verify/src/termination.rs` and `CompileDag` `Effects` publication in `crates/zed-stage/src/rec_effects.rs` (sealing completes `R4-02a` and unlocks `R4-02b`).
 - **Active background cross-review (off-DAG, never blocking forward code creation):**
-  - **`R0–R3-02h` Round-2 100% sealed (30/30 verified findings across all 4 seats):** Tracks R2-A (`ca65de3c8`), R2-B (`57c3a477d`), R2-C2 (`a9f4ea797`), R2-C1 (`4fb4cd9ca`), R2-A1 (`b9cd12ec4`), R2-A2 (`b1b9aeefb`), and R2-A3 sealed; launching Round-3 convergence across all independent review seats.
-  - **`R3` Round-1 active (snapshot `dba44a1a3`):** multi-reviewer cross-review running concurrently with Ring `R4`; verified blocking back-patch Tracks R3-R1-A (`zed-opt`/`zed-verify`/`ZedVerify.lean`), R3-R1-B (`zed-rt`/`zed-zir/share`/`zed-benchkit`/`xtask`), and R3-R1-C (`zed-codegen`/`zed-driver`/`zed-kernel`/`design/05-03`) actively running.
+  - **`R0–R3-02h` Round-4 4/4 seats verified (`16/17` blocking sealed):** `R4-CONV-1` (`ac1b8a308`) and `R4-CONV-2` (`2e523fec7`) sealed; final item (`R4-C01(b)` single-operand `#errs({ #e })` parity) in `R3-R1-E`, after which Round-5 final convergence launches.
+  - **`R3` Round-1 active (`R3-R1-B` `7c6836f70`, `R3-R1-D` `53b5e2697`, `R3-R1-C` `d67826286` sealed):** final two tracks `R3-R1-A` (`zed-opt`/`zed-verify`/`ZedVerify.lean`) and `R3-R1-E` (`_ = e`/`e;`, `O(log n)` `sliceByKey` split, `SharePlan` atomic RC wiring, `R4-C01(b)`) in Round-2 verification, after which Ring-`R3` Round-2 convergence launches.
 
 ## How to read it
 
@@ -100,7 +100,7 @@ Current wave: Wave 9c (Ring R4 active: R4-01a/gen-check, R4-02a/fold-map-rec & R
 | 19 | R3-03a2 | Done: R3 28 algebraic rewrite laws over RVSDG with certificates and Weld builder loop/map-filter-fold fusion | L | yes | R3-02b2, R3-03a1 | `crates/zed-opt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 19 | R3-04 | Done: zed-rt heartbeat work-stealing parallel scheduler, share-analyzed atomic/non-atomic RC, and bit-identical parallel float folds | L | yes | R3-03a1 | `crates/zed-rt`, `crates/zed-zir`, `crates/zed-codegen` |
 | 20 | R3-03b2 | Done: zed-verify independent 28-law replay, Weld fusion equivalence checker, and adversarial certificate mutation audit | L | yes | R3-03a2, R3-03b1 | `crates/zed-verify` |
-| 21 | R4-01a | Active: R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-03b2, R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
+| 21 | R4-01a | Done: R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-03b2, R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
 | 21 | R4-02a | Active: R4 recursive functions, mu-types, and structural termination admission and descent checks | L | yes | R3-03b2, R3-04 | `crates/zed-types`, `crates/zed-check`, `crates/zed-verify` |
 | 22 | R4-01b | R4 generation history windows, patch/splice, and parallel sequence updates | M | yes | R4-01a | `crates/zed-zir`, `crates/zed-rt`, `crates/zed-codegen` |
 | 22 | R4-02b | R4 Perceus in-place reuse specialization, Value-Hole TRMC, Frame Callables, intrusive DropQueue, and recursive container fusion | L | yes | R4-01a, R4-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
@@ -302,7 +302,7 @@ Current wave: Wave 9c (Ring R4 active: R4-01a/gen-check, R4-02a/fold-map-rec & R
 | R3-04 | par-fold | Done: Bit-identical parallel tree reduction runtime | heartbeat | `crates/zed-rt/src/par_fold.rs` |
 | R4-01a | gen-ast | Done: Generation frames[-1] and for/while/until syntax lowering | none | `crates/zed-syntax/src/ast/gen.rs` |
 | R4-01a | gen-check | Done: Acyclic generation index and U_k break-checkpoint typing | gen-ast | `crates/zed-check/src/gen.rs` |
-| R4-01a | gen-zir | Active [w-kernel]: RVSDG theta-loop region lowering with checkpoint slots | gen-check | `crates/zed-zir/src/theta.rs` |
+| R4-01a | gen-zir | Done: RVSDG theta-loop region lowering with checkpoint slots | gen-check | `crates/zed-zir/src/theta.rs` |
 | R4-02a | mu-types | Done: Contractive regular recursive mu-types, unfolding, and coinductive semantic subtyping | none | `crates/zed-types/src/mu.rs`, `crates/zed-types/src/empty_mu.rs` |
 | R4-02a | rec-scc | Done: Mutual-recursion SCC typing, field-wise SCC splitting, and WTO widening fixpoints | mu-types | `crates/zed-check/src/rec.rs`, `crates/zed-check/src/fix_check.rs` |
 | R4-02a | fold-map-rec | Done: Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
@@ -586,3 +586,7 @@ Completed the 28-law RVSDG algebraic rewrite engine (`laws-28`, `122ff6e0b`) and
 ### R3-03b2 — 2026-12-02T19:18:53Z
 
 Completed **Ring `R3` 100%** (`37/63` macro goals, `169/287` tasks Done) by sealing the independent tiny-TCB certificate replay and adversarial mutation audit suite in `crates/zed-verify` (strictly Layer 0/1 dependencies ONLY — zero `zed-opt`, `zed-domains`, `zed-check`, `zed-stage`, or `zed-codegen` dependency) across three verified slices: (1) `law-replay` (`7c191813b`/`803b7b739`, independent structural replay verifier for all 28 `AlgebraLawId`s, `27/27` files `>= 95%` R/F/L, PMU `7.65x`/`6.67x`); (2) `fuse-check` (`71e621eab`, independent Weld builder equivalence, Perceus RC balance, anti-forged `AliasClass::Unique`, Entry-10 XOR non-affine guard, and inline `O(|keypath|)` uninvolved-function isomorphism verifier, `50/50` files `>= 95%` R/F/L, PMU `8.00x`/`7.27x`/`6.70x`); and (3) `mutation-audit` (unified snapshot-free `verify_combined_cert`/`verify_combined_trace` dispatcher over mixed `Law + DomainFact + Fusion` chains, `320` seeded structural/node-ID/digest/flag/binary-codec mutations with `0` false accepts, permanent end-to-end `optimize_module -> encode/decode -> verify_combined_cert` suite, and TCB alignment of 2 `zed-opt/fuse` guards, `51/51` `zed-verify` files at `96.77% R / 99.90% F / 97.88% L` and `41/41` `zed-opt` files at `96.57% R / 99.88% F / 98.14% L`, PMU `7.99x` instr / `7.96x` bytes + quadratic negative control rejected) — unlocking Ring `R4` (`R4-01a` + `R4-02a`) and off-DAG Ring-`R3` multi-reviewer cross-review.
+
+### R4-01a — 2026-12-03T05:42:00Z
+
+Completed **Ring `R4` macro-goal `R4-01a` 100%** (`38/63` macro goals, `176/287` tasks Done) across three verified slices: (1) `gen-ast` (`f483117a2`, full generation/loop AST including `loop [t]`, `initial [with carryForward]`, `frames[-k]`, `while`/`until`/`break`, `*.`, and `with bound(n)` in `zed-syntax`); (2) `gen-check` (`449defba5`, acyclic generation index, 1D/multi-dimensional symbolic upper-bound boundary coverage, `U_1..U_k` break checkpoints, Presburger `ClosedFormLen::DomainLen`, and per-variable retention typing in `zed-check`, `24/24` prod files `97.72% R / 100.00% F [367/367] / 98.14% L`, PMU `<= 8.61x`); and (3) `gen-zir` (RVSDG `Theta` region lowering with checkpoint slots, `FramesDemandMode` + `with bound(n)` sliding windows, lazy next-step `while` after `until`, unified iterative `GenTreeState` for branch-local `Block`/`If`/`Match` breaks across `loop`/`for`, multi-generator `Expr::For` 5-slot carried state, `24/24` executable prod files `97.56% R / 99.75% F [402/403] / 98.16% L`, single-loop `(G,L,K)=16->128` PMU `7.49x–7.79x`, quadratic negative controls rejected at `62.1x`, full 4-way differential parity `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` compiler symbols, `live_objects() == 0`) — unlocking **`R4-01b`** (`frame-ring`, `patch-splice`).

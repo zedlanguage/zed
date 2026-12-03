@@ -41,6 +41,17 @@ mod lower_expr_pat_pred;
 mod lower_expr_record;
 mod lower_expr_step;
 mod lower_expr_with;
+pub mod lower_gen;
+mod lower_gen_body;
+mod lower_gen_branch;
+mod lower_gen_break;
+mod lower_gen_finish;
+mod lower_gen_for;
+mod lower_gen_for_ops;
+mod lower_gen_loop_ops;
+mod lower_gen_parse;
+pub mod lower_gen_plan;
+mod lower_gen_tree;
 mod lower_interp;
 mod lower_local_decl;
 mod lower_r3_finish;
@@ -71,6 +82,8 @@ use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
 pub use kernel_bridge::lower_unit_to_kernel;
 pub use lower_closure::{CaptureScratch, CaptureSet, compute_lambda_captures};
 pub use lower_expr::lower_unit_to_zir;
+pub use lower_gen::{LoweredGenUnit, lower_gen_checked, lower_gen_unit_to_zir};
+pub use lower_gen_plan::{build_theta_plan_from_gen, extract_unit_theta_plans};
 pub use lower_remap::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
 pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 pub use verify::{elaborate_checked, elaborate_module_source, elaborate_unit_checked};
@@ -122,6 +135,9 @@ pub enum ElabError {
     /// Emitted [`ZirModule`] failed Perceus RC planning or balance verification.
     #[error("elaborated ZIR failed RC verification: {0}")]
     RcPlan(#[from] RcPlanError),
+    /// Generation `Theta` plan validation or lowering failed.
+    #[error("elaborated generation Theta plan failed validation: {0}")]
+    Theta(#[from] zed_zir::ThetaError),
 }
 
 /// Translated `zed-kernel` reference oracle for differential verification

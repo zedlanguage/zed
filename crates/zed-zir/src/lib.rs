@@ -110,6 +110,18 @@ mod share_prim;
 mod share_promote;
 mod share_verify;
 mod share_verify_nodes;
+/// Canonical RVSDG `Theta`-loop plans, validation, α-invariant hashing, binary codec, lowering, and parity evaluation (`R4-01a/gen-zir`).
+pub mod theta;
+mod theta_codec;
+mod theta_codec_ty;
+mod theta_eval;
+mod theta_hash;
+mod theta_interp;
+mod theta_interp_ops;
+mod theta_lower;
+mod theta_lower_body;
+mod theta_lower_ops;
+mod theta_validate;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
@@ -185,5 +197,14 @@ pub use scan::{
 pub use share::{
     FuncShareSummary, PromoteKind, PromoteSite, RcKind, ShareError, ShareMode, SharePlan,
     ShareRoots, ShareStats, analyze_share, verify_share_plan,
+};
+pub use theta::{
+    THETA_CODEC_MAGIC, THETA_CODEC_VERSION, THETA_LOWER_HASH_TAG, THETA_PLAN_HASH_TAG,
+    ThetaBreakTrigger, ThetaCheckpointSlot, ThetaError, ThetaEvalInput, ThetaEvalResult,
+    ThetaExitReason, ThetaFrameSnapshot, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind,
+    ThetaLoopPlan, ThetaLoweredIr, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStepLocalSpec,
+    ThetaStopKind, ThetaStopSpec, ThetaVal, compute_theta_lowered_digest,
+    compute_theta_plan_digest, decode_theta_plan, encode_theta_plan, eval_lowered_theta_zir,
+    eval_theta_plan_ref, lower_theta_plan_to_zir, validate_theta_plan,
 };
 pub use validate::validate_module;

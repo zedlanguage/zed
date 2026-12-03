@@ -18,6 +18,8 @@ use crate::elab::lower_expr_decl::{lower_registered_decls, register_top_decls};
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
 use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
+use crate::elab::lower_gen_break::expr_frames_demand_mode;
 use crate::env::TypedUnit;
 
 /// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`],
@@ -42,8 +44,16 @@ pub(crate) fn lower_expr_iter(
 ) -> Result<ValueId, ElabError> {
     let mut work = vec![LowerStep::EnterExpr(root)];
     let mut vals: Vec<ValueId> = Vec::new();
+    let mut gen_state = GenLowerState::new(expr_frames_demand_mode(ctx.ast, ctx.interner, root));
     while let Some(step) = work.pop() {
+        if let LowerStep::EnterExpr(eid) = step
+            && try_enter_gen_expr(ctx, eid, &mut work, &mut gen_state)
+        {
+            drain_gen_frames(ctx, &mut work, &mut vals, &mut gen_state);
+            continue;
+        }
         run_step(ctx, step, &mut work, &mut vals)?;
+        drain_gen_frames(ctx, &mut work, &mut vals, &mut gen_state);
     }
     ctx.take_err()?;
     Ok(pop_val(&mut vals))
