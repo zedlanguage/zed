@@ -56,6 +56,18 @@ mod keypath_hash;
 /// On-demand ZIR lineage maps and strictly opaque diagnostic origins.
 pub mod keypath_lineage;
 mod keypath_text;
+/// Canonical RVSDG `patch` & `splice` plans, domain pruning, validation, α-hashing, codec, lowering, and parity evaluation (`R4-01b/patch-splice`).
+pub mod patch;
+mod patch_codec;
+mod patch_eval;
+mod patch_hash;
+mod patch_interp;
+mod patch_lower;
+mod patch_lower_map;
+mod patch_lower_rank;
+mod patch_lower_seq;
+mod patch_lower_seq_loops;
+mod patch_validate;
 /// Human-readable pretty-printer, summary formatter, and round-trip parser facade.
 pub mod pretty;
 mod prim_meta;
@@ -100,6 +112,8 @@ mod remap_codec_tags;
 mod remap_emit;
 mod remap_hash;
 mod remap_text;
+/// Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and Frame Callables (`R4-02b`).
+pub mod reuse_loop;
 /// Canonical ZIR prefix-scan descriptors, algebraic combiner algebra, Blelloch lowering, and evaluator (`R3-02b2`).
 pub mod scan;
 mod scan_eval;
@@ -170,6 +184,17 @@ pub use keypath::{FactAddr, KeyPath, KeyStep, LineageTransform, OriginDescriptor
 pub use keypath_lineage::{
     ZirLineageEntry, ZirLineageMap, ZirOrigin, build_zir_lineage, value_fact_addr,
 };
+pub use patch::{
+    EvalFunctionOverlay, EvalFunctionSlot, PATCH_CODEC_MAGIC, PATCH_CODEC_VERSION,
+    PATCH_EVAL_ATOM_EXISTS, PATCH_EVAL_ATOM_MISSING, PATCH_EVAL_ATOM_OOB, PATCH_LOWER_HASH_TAG,
+    PATCH_PLAN_HASH_TAG, PatchDomainPrune, PatchEditKind, PatchEditSpec, PatchEvalAtoms,
+    PatchEvalInput, PatchEvalResult, PatchEvalVal, PatchKeyPresence, PatchLoweredIr, PatchOpKind,
+    PatchPlan, PatchPlanError, PatchTargetKind, PatchUpdateOp, SplicePlan,
+    compute_patch_lowered_digest, compute_patch_plan_digest, compute_splice_plan_digest,
+    decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan,
+    eval_lowered_patch_zir, eval_patch_plan, eval_splice_plan, lower_patch_plan_to_zir,
+    lower_splice_plan_to_zir, validate_patch_plan, validate_splice_plan,
+};
 pub use pretty::{format_module, format_summary, parse_module};
 pub use rc_borrow::{BorrowPlan, infer_borrows};
 pub use rc_dismantle::{
@@ -200,6 +225,17 @@ pub use remap::{
     ZIR_INJECTIVITY_CATALOG_VERSION, ZIR_INJECTIVITY_CATALOG_VERSION_V1, ZirCatalogEntry,
     ZirClassesMode, ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirRemapOp,
     ZirWitnessDetail,
+};
+pub use reuse_loop::{
+    ClosureAllocMode, FrameCallableAnalysis, FrameCallableSite, FuncEscapeSummary,
+    MAX_NONESCAPING_PARAM_BITS, REFCOUNT_FRAME, REUSE_LOOP_CODEC_MAGIC, REUSE_LOOP_CODEC_VERSION,
+    REUSE_LOOP_HASH_TAG, ReuseDispatchKind, ReuseLoopError, ReuseLoopPlan, ReuseLoopStats,
+    ReuseScope, ReuseSitePlan, TrmcCandidate, TrmcHoleOp, TrmcLoweredFunc, ValueHoleEvalResult,
+    ValueHoleEvalStats, ValueHoleNode, ValueHoleOp, ValueHoleProgram, analyze_frame_callables,
+    compute_reuse_loop_digest, decode_reuse_loop_plan, detect_trmc_candidates,
+    encode_reuse_loop_plan, eval_trmc_reference, eval_trmc_value_hole,
+    eval_trmc_value_hole_in_place, lower_trmc_module, plan_reuse_loop, plan_reuse_loop_with_trmc,
+    verify_reuse_loop_plan,
 };
 pub use scan::{
     AffineElem, AssociativeCombiner, AtomicCombiner, BlellochPhase, ExtInt, FsmMap, MAX_FSM_STATES,

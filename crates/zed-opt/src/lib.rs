@@ -31,6 +31,8 @@ mod r3_cov_opt4_tests;
 mod r3_cov_opt5_tests;
 #[cfg(test)]
 mod r3_cov_opt_tests;
+/// Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and `REFCOUNT_FRAME` pass (`R4-02b`).
+pub mod reuse;
 
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
@@ -54,6 +56,11 @@ pub use fuse::{
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
     apply_law, optimize_laws,
+};
+pub use reuse::{
+    REUSE_OPT_CERT_HASH_TAG, ReuseOptCert, ReuseOptConfig, ReuseOptError, ReuseOptResult,
+    ReuseOptStats, ReuseParityReport, compute_reuse_opt_cert_digest, optimize_reuse,
+    verify_reuse_module_invariants, verify_reuse_opt_cert, verify_value_hole_parity,
 };
 
 use thiserror::Error;

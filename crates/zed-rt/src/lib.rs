@@ -71,6 +71,14 @@ pub mod par_fold;
 mod par_fold_f64;
 mod par_fold_scan;
 mod par_fold_seq;
+pub mod patch;
+mod patch_fn;
+mod patch_map;
+mod patch_pmap;
+mod patch_seq;
+mod patch_seq_apply;
+mod patch_seq_plan;
+mod patch_vec;
 pub mod pmap;
 mod pmap_balance;
 mod pmap_ops;
@@ -146,6 +154,15 @@ pub use par_fold::{
     par_fold_seq_map, par_fold_seq_range_summary, par_scan_canonical,
     par_scan_canonical_with_total, try_par_fold_canonical_tree, try_par_fold_map,
     try_par_fold_map_ctx, try_par_fold_seq_canonical, try_par_scan_canonical,
+};
+pub use patch::{
+    DeferredEdit, EditOp, EditRank, FoldSlot, FunctionOverrideSlot, FunctionPatchOverlay,
+    HeapEditOp, HeapIndexEdit, HeapKeyedEdit, HeapOriginSeq, HeapSeqSpliceEdit, HeapSpliceKey,
+    HeapUpdateFn, KeyedEdit, PATCH_ATOM_EXISTS, PATCH_ATOM_MISSING, PATCH_ATOM_OUT_OF_BOUNDS,
+    PatchAtoms, PatchError, PatchValue, RankPatchOutcome, RankedEdit, SpliceOutcome,
+    SplicePosSummary, SpliceShiftEntry, UpdateFn, compute_splice_shifts, fold_ranked_edits,
+    patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted, patch_pmap_owned,
+    patch_pvec_owned, splice_pvec_owned,
 };
 pub use ports::{
     ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
