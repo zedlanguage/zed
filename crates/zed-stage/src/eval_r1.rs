@@ -3,7 +3,7 @@
 //! memoization and `zed-kernel` value interop.
 
 use zed_check::elab::unescape_string_lit;
-use zed_hash::FastHashMap;
+use zed_hash::{Digest, FastHashMap};
 use zed_intern::{Interner, SymId};
 use zed_num::DEFAULT_POW_MAX_BITS;
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
@@ -12,12 +12,14 @@ use zed_zir::{ConstVal, Purity};
 
 use crate::StageLimits;
 use crate::ast_walk::unwrap_decl_id;
+use crate::eval_memo::CallMemo;
 use crate::eval_ops::{ScopeFrames, apply_binary, apply_unary, parse_float_const, parse_int_const};
 use crate::eval_r1_call::{
     check_call_frame_bubbles, enter_eval_string_interp, finish_eval_call, finish_eval_string_interp,
 };
 use crate::purity::{is_expr_syntactically_pure, propagate_transitive_impurity};
 
+pub use crate::eval_memo::{eval_r1_expr, eval_r1_expr_with_cache};
 pub use crate::eval_ops::{
     PeCache, const_to_kernel_value, const_val_mem_bytes, eval_kernel_term_metered,
     kernel_value_to_const,
@@ -156,10 +158,11 @@ impl EvalBudget {
     }
 }
 
-/// Evaluates a pure R1 expression `root` iteratively against settled top-level
-/// `known_consts` and `pure_fns`, strictly metered by `limits`.
-#[must_use]
-pub fn eval_r1_expr(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal evaluation entry threads AST, resolution, interner, root expr, known consts, pure table, limits, and optional call memo"
+)]
+pub(crate) fn eval_r1_expr_inner(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     interner: &Interner,
@@ -167,6 +170,7 @@ pub fn eval_r1_expr(
     known_consts: &FastHashMap<DefId, ConstVal>,
     pure_fns: &PureFnTable,
     limits: StageLimits,
+    mut memo: Option<&mut CallMemo<'_>>,
 ) -> PeEvalOutcome {
     let mut budget = EvalBudget::new(limits);
     let mut scopes = ScopeFrames::new();
@@ -177,7 +181,7 @@ pub fn eval_r1_expr(
         known_consts,
         pure_fns,
     };
-    match eval_expr_iter(&ctx, root, &mut scopes, &mut budget) {
+    match eval_expr_iter(&ctx, root, &mut scopes, &mut budget, &mut memo) {
         Ok(val) => PeEvalOutcome::Evaluated(val),
         Err(reason) => PeEvalOutcome::Residualized { reason },
     }
@@ -202,8 +206,9 @@ pub(crate) enum EvalStep {
     StringInterpFinish(ExprId, usize),
     PopBlockScope,
     PopCallFrame,
+    CacheCallResult(Digest),
     BindLocal(SymId),
-    CheckCallBubbles(DeclId),
+    CheckCallBubbles(DefId, DeclId),
     PushUnit,
     Discard,
 }
@@ -232,74 +237,91 @@ fn eval_expr_iter(
     root: ExprId,
     scopes: &mut ScopeFrames,
     budget: &mut EvalBudget,
+    memo: &mut Option<&mut CallMemo<'_>>,
 ) -> Result<ConstVal, ResidualReason> {
     let mut work = vec![EvalStep::Enter(root)];
     let mut vals: Vec<ConstVal> = Vec::new();
     while let Some(step) = work.pop() {
         budget.tick()?;
-        match step {
-            EvalStep::Enter(eid) => {
-                enter_eval_expr(ctx, eid, scopes, &mut work, &mut vals, budget)?;
-            }
-            EvalStep::LookupPun(call_id, arg_idx, sym) => {
-                let v = eval_pun_lookup(ctx, call_id, arg_idx, sym, scopes)?;
-                push_val(v, &mut vals, budget)?;
-            }
-            EvalStep::Unary(op) => {
-                let out = apply_unary(op, pop_val(&mut vals, budget)?)?;
-                push_val(out, &mut vals, budget)?;
-            }
-            EvalStep::Binary(op) => {
-                let r = pop_val(&mut vals, budget)?;
-                let l = pop_val(&mut vals, budget)?;
-                let out = apply_binary(op, l, r, budget.max_pow_bits())?;
-                push_val(out, &mut vals, budget)?;
-            }
-            EvalStep::ShortLhs(op, rhs) => {
-                let b = pop_bool(&mut vals, budget)?;
-                if (op == BinOp::And && !b) || (op == BinOp::Or && b) {
-                    push_val(ConstVal::Bool(b), &mut vals, budget)?;
-                } else {
-                    work.push(EvalStep::Enter(rhs));
-                }
-            }
-            EvalStep::IfCond(then_br, else_br) => {
-                if pop_bool(&mut vals, budget)? {
-                    work.push(EvalStep::Enter(then_br));
-                } else if let Some(eb) = else_br {
-                    work.push(EvalStep::Enter(eb));
-                } else {
-                    push_val(ConstVal::Unit, &mut vals, budget)?;
-                }
-            }
-            EvalStep::CallFinish(call_id, argc) => {
-                finish_eval_call(ctx, call_id, argc, scopes, &mut work, &mut vals, budget)?;
-            }
-            EvalStep::StringInterpFinish(interp_id, hole_count) => {
-                finish_eval_string_interp(ctx, interp_id, hole_count, &mut vals, budget)?;
-            }
-            EvalStep::PopBlockScope => budget.release_bytes(scopes.pop_block()),
-            EvalStep::PopCallFrame => budget.release_bytes(scopes.pop_call()),
-            EvalStep::BindLocal(sym) => {
-                let val = vals.pop().ok_or(ResidualReason::RuntimeFailure)?;
-                let new_bytes = const_val_mem_bytes(&val);
-                let freed = scopes.bind_local(sym, val, new_bytes);
-                budget.release_bytes(freed);
-            }
-            EvalStep::CheckCallBubbles(decl_id) => {
-                check_call_frame_bubbles(ctx, decl_id, scopes, &mut work, &mut vals, budget)?;
-            }
-            EvalStep::PushUnit => push_val(ConstVal::Unit, &mut vals, budget)?,
-            EvalStep::Discard => {
-                if let Some(v) = vals.pop() {
-                    budget.release_val(&v);
-                }
-            }
-        }
+        step_eval_work(ctx, step, scopes, &mut work, &mut vals, budget, memo)?;
     }
     let out = pop_val(&mut vals, budget)?;
     debug_assert_eq!(budget.mem_used, 0);
     Ok(out)
+}
+
+fn step_eval_work(
+    ctx: &EvalCtx<'_>,
+    step: EvalStep,
+    scopes: &mut ScopeFrames,
+    work: &mut Vec<EvalStep>,
+    vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
+    memo: &mut Option<&mut CallMemo<'_>>,
+) -> Result<(), ResidualReason> {
+    match step {
+        EvalStep::Enter(eid) => enter_eval_expr(ctx, eid, scopes, work, vals, budget)?,
+        EvalStep::LookupPun(call_id, arg_idx, sym) => {
+            let v = eval_pun_lookup(ctx, call_id, arg_idx, sym, scopes)?;
+            push_val(v, vals, budget)?;
+        }
+        EvalStep::Unary(op) => {
+            let out = apply_unary(op, pop_val(vals, budget)?)?;
+            push_val(out, vals, budget)?;
+        }
+        EvalStep::Binary(op) => {
+            let r = pop_val(vals, budget)?;
+            let l = pop_val(vals, budget)?;
+            let out = apply_binary(op, l, r, budget.max_pow_bits())?;
+            push_val(out, vals, budget)?;
+        }
+        EvalStep::ShortLhs(op, rhs) => {
+            let b = pop_bool(vals, budget)?;
+            if (op == BinOp::And && !b) || (op == BinOp::Or && b) {
+                push_val(ConstVal::Bool(b), vals, budget)?;
+            } else {
+                work.push(EvalStep::Enter(rhs));
+            }
+        }
+        EvalStep::IfCond(then_br, else_br) => {
+            if pop_bool(vals, budget)? {
+                work.push(EvalStep::Enter(then_br));
+            } else if let Some(eb) = else_br {
+                work.push(EvalStep::Enter(eb));
+            } else {
+                push_val(ConstVal::Unit, vals, budget)?;
+            }
+        }
+        EvalStep::CallFinish(call_id, argc) => {
+            finish_eval_call(ctx, call_id, argc, scopes, work, vals, budget, memo)?;
+        }
+        EvalStep::StringInterpFinish(interp_id, hole_count) => {
+            finish_eval_string_interp(ctx, interp_id, hole_count, vals, budget)?;
+        }
+        EvalStep::PopBlockScope => budget.release_bytes(scopes.pop_block()),
+        EvalStep::PopCallFrame => budget.release_bytes(scopes.pop_call()),
+        EvalStep::CacheCallResult(key) => {
+            if let (Some(m), Some(val)) = (memo.as_deref_mut(), vals.last()) {
+                m.store_call(key, val);
+            }
+        }
+        EvalStep::BindLocal(sym) => {
+            let val = vals.pop().ok_or(ResidualReason::RuntimeFailure)?;
+            let new_bytes = const_val_mem_bytes(&val);
+            let freed = scopes.bind_local(sym, val, new_bytes);
+            budget.release_bytes(freed);
+        }
+        EvalStep::CheckCallBubbles(def_id, decl_id) => {
+            check_call_frame_bubbles(ctx, def_id, decl_id, scopes, work, vals, budget, memo)?;
+        }
+        EvalStep::PushUnit => push_val(ConstVal::Unit, vals, budget)?,
+        EvalStep::Discard => {
+            if let Some(v) = vals.pop() {
+                budget.release_val(&v);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn enter_eval_expr(

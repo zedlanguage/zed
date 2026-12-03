@@ -1,20 +1,15 @@
 //! Content-addressed BLAKE3 PE memo table (`PeCache`), canonical constant
 //! hashing, and transitive-dependency staged evaluation lookup.
 
-use std::collections::VecDeque;
-
-use zed_check::CheckInputs;
-use zed_check::cone::KnownFacts;
-use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_resolve::{DefId, DefKind};
-use zed_syntax::ast::{Decl, ExprId};
+use zed_resolve::DefId;
+use zed_syntax::ast::ExprId;
 use zed_zir::ConstVal;
 
 use crate::StageLimits;
-use crate::ast_walk::collect_expr_def_refs;
-use crate::eval_r1::{PeEvalOutcome, PureFnTable, eval_r1_expr};
+use crate::eval_r1::PeEvalOutcome;
 
 /// Content-addressed BLAKE3 memo table preventing duplicate PE executions.
 #[derive(Clone, Debug, Default)]
@@ -41,6 +36,45 @@ impl PeCache {
         for (def, val) in deps {
             h.write_u32(def.0);
             hash_const_val(&mut h, val, None);
+        }
+        h.finish()
+    }
+
+    /// Computes a deterministic domain-separated BLAKE3 content key for a pure
+    /// function call `(callee, args)` independent of call-site `ExprId`.
+    #[must_use]
+    pub fn key_for_call(callee: DefId, args: &[ConstVal], interner: Option<&Interner>) -> Digest {
+        let mut h = Hasher::new(Domain::Value);
+        h.write_tag(0x43);
+        h.write_u32(callee.0);
+        h.write_u64(args.len() as u64);
+        for arg in args {
+            hash_const_val(&mut h, arg, interner);
+        }
+        h.finish()
+    }
+
+    /// Computes a canonical BLAKE3 content key for a staged pure call
+    /// `(callee, args)` across distinct call-site `ExprId`s, incorporating
+    /// callee transitive dependency state and configured [`StageLimits`].
+    #[must_use]
+    pub(crate) fn key_for_staged_call(
+        callee: DefId,
+        callee_name: Option<&str>,
+        args: &[ConstVal],
+        env_digest: Digest,
+        limits: StageLimits,
+        interner: &Interner,
+    ) -> Digest {
+        let mut h = Hasher::new(Domain::Value);
+        h.write_tag(0x44);
+        hash_def_identity(&mut h, callee, callee_name);
+        h.write_bytes(env_digest.as_bytes());
+        h.write_u64(limits.work_limit);
+        h.write_u64(limits.mem_limit_bytes as u64);
+        h.write_u64(args.len() as u64);
+        for arg in args {
+            hash_const_val(&mut h, arg, Some(interner));
         }
         h.finish()
     }
@@ -92,86 +126,7 @@ impl PeCache {
     }
 }
 
-/// Evaluates `expr` via `pe_cache` using direct and transitive settled `known`
-/// constants, `active_pure_fns` state, and configured `limits`.
-pub(crate) fn eval_cached_expr(
-    inputs: &CheckInputs<'_>,
-    known: &KnownFacts,
-    active_pure_fns: &PureFnTable,
-    limits: StageLimits,
-    pe_cache: &mut PeCache,
-    expr: ExprId,
-) -> PeEvalOutcome {
-    let mut visited_defs: FastHashSet<DefId> = FastHashSet::default();
-    let mut queue: VecDeque<DefId> = VecDeque::new();
-    let mut direct_refs = Vec::new();
-    collect_expr_def_refs(inputs.ast, inputs.resolved, expr, &mut direct_refs);
-    for d in direct_refs {
-        if visited_defs.insert(d) {
-            queue.push_back(d);
-        }
-    }
-    let mut all_refs: Vec<DefId> = Vec::new();
-    while let Some(d) = queue.pop_front() {
-        all_refs.push(d);
-        if let Some((decl_id, _, body)) = active_pure_fns.funcs.get(&d) {
-            let mut sub_refs = Vec::new();
-            collect_expr_def_refs(inputs.ast, inputs.resolved, *body, &mut sub_refs);
-            if let Some(Decl::Function { params, .. } | Decl::Method { params, .. }) =
-                inputs.ast.decl(*decl_id)
-            {
-                for def_e in params.iter().filter_map(|p| p.default) {
-                    collect_expr_def_refs(inputs.ast, inputs.resolved, def_e, &mut sub_refs);
-                }
-            }
-            for sd in sub_refs {
-                if visited_defs.insert(sd) {
-                    queue.push_back(sd);
-                }
-            }
-        }
-    }
-    all_refs.sort_unstable();
-    let name_of = |d: DefId| {
-        inputs
-            .resolved
-            .defs
-            .get(d)
-            .and_then(|info| inputs.interner.resolve(info.name))
-    };
-    let mut deps: Vec<(DefId, Option<&str>, Option<&ConstVal>)> = Vec::new();
-    let mut callees: Vec<(DefId, Option<&str>, bool, Option<&ConstVal>)> = Vec::new();
-    for d in all_refs {
-        let kind = inputs.resolved.defs.get(d).map(|info| info.kind);
-        if matches!(kind, Some(DefKind::Value)) {
-            deps.push((d, name_of(d), known.const_defs.get(&d)));
-        } else if matches!(kind, Some(DefKind::Func | DefKind::Method { .. })) {
-            callees.push((
-                d,
-                name_of(d),
-                active_pure_fns.funcs.contains_key(&d),
-                active_pure_fns.settled_zero_arg.get(&d),
-            ));
-        }
-    }
-    let key = PeCache::key_for_staged_eval(expr, &deps, &callees, limits, inputs.interner);
-    if let Some(cached) = pe_cache.get(&key) {
-        return cached;
-    }
-    let outcome = eval_r1_expr(
-        inputs.ast,
-        inputs.resolved,
-        inputs.interner,
-        expr,
-        &known.const_defs,
-        active_pure_fns,
-        limits,
-    );
-    pe_cache.insert(key, outcome.clone());
-    outcome
-}
-
-fn hash_def_identity(h: &mut Hasher, def: DefId, name: Option<&str>) {
+pub(crate) fn hash_def_identity(h: &mut Hasher, def: DefId, name: Option<&str>) {
     h.write_u32(def.0);
     if let Some(s) = name {
         h.write_tag(1);
@@ -181,7 +136,7 @@ fn hash_def_identity(h: &mut Hasher, def: DefId, name: Option<&str>) {
     }
 }
 
-fn hash_opt_const(h: &mut Hasher, val: Option<&ConstVal>, interner: &Interner) {
+pub(crate) fn hash_opt_const(h: &mut Hasher, val: Option<&ConstVal>, interner: &Interner) {
     if let Some(v) = val {
         h.write_tag(1);
         hash_const_val(h, v, Some(interner));
@@ -248,13 +203,16 @@ fn hash_int_canonical(h: &mut Hasher, n: &Int) {
 
 #[cfg(test)]
 mod tests {
-    use zed_check::standard_prelude_with_collections;
+    use zed_check::cone::KnownFacts;
+    use zed_check::{CheckInputs, standard_prelude_with_collections};
     use zed_resolve::resolve_unit;
     use zed_span::FileId;
+    use zed_syntax::ast::Decl;
     use zed_syntax::parse_module;
 
     use super::*;
-    use crate::eval_r1::ResidualReason;
+    use crate::eval_memo::eval_cached_expr;
+    use crate::eval_r1::{PureFnTable, ResidualReason};
 
     #[test]
     fn staged_pe_cache_isolates_transitive_deps_active_callees_limits_and_symbol_ids() {

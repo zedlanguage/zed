@@ -60,8 +60,8 @@ inlinePick(x: int) -> int = (if mask < 32 { x + 1 } else { x + 2 }) + 0;
     let recomputed_hash = alpha_hash_module(&elab.module, &interner).expect("alpha hash");
     assert_eq!(recomputed_hash, res.pre_spec_hash);
     assert_eq!(staged.pre_spec_hash, Some(recomputed_hash));
-    assert!(res.folded_values >= 3);
-    assert!(res.pruned_branches >= 1);
+    assert_eq!(res.folded_values, 6);
+    assert_eq!(res.pruned_branches, 1);
 
     assert!(res.side_table.values().any(|t| *t == StageTag::Pruned));
     assert!(
@@ -305,6 +305,18 @@ e4 = even(4);
         compile_unit_interleaved(FileId(13), cyc_src, &mut interner, StageLimits::default())
             .expect("cycle returns StagedUnit");
     assert_eq!(st_cyc.metrics.refused_cycles.len(), 1);
+    let cyc_w = &st_cyc.metrics.refused_cycles[0];
+    assert_eq!(cyc_w.once_node, zed_stage::CompileNodeId(0));
+    assert_eq!(
+        cyc_w.cycle_nodes,
+        vec![
+            zed_stage::CompileNodeId(0),
+            zed_stage::CompileNodeId(1),
+            zed_stage::CompileNodeId(0),
+        ]
+    );
+    assert!(st_cyc.elaborated.is_none());
+    assert!(st_cyc.residual.is_none());
 
     // 2c: BothLive narrowings (`x != 0` in else eliminates `#divByZero`),
     // multi-arm union, 1-arm pruned `if` -> `unit`, 1-arm dynamic `if` -> `1 | unit`.
@@ -394,7 +406,7 @@ maybe_one(b: bool) = if b { 1 };
         compile_unit_interleaved(FileId(16), zero_src, &mut interner, StageLimits::default())
             .expect("zero-arg fold ok");
     let res_z = st_z.residual.expect("residual");
-    assert!(res_z.folded_values >= 2);
+    assert_eq!(res_z.folded_values, 2);
     assert!(
         res_z
             .side_table
@@ -410,8 +422,16 @@ maybe_one(b: bool) = if b { 1 };
         StageLimits::default(),
     );
     assert!(
-        matches!(err, Err(zed_stage::StageError::Elab(_))),
-        "expected StageError::Elab for unsupported `for` elaboration, got {err:?}"
+        matches!(
+            err,
+            Err(zed_stage::StageError::Elab(
+                zed_check::elab::ElabError::UnsupportedExpr {
+                    kind: "non-R1 kernel expression",
+                    ..
+                }
+            ))
+        ),
+        "expected typed StageError::Elab(UnsupportedExpr {{ kind: \"for\" }}), got {err:?}"
     );
 }
 

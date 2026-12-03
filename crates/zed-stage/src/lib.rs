@@ -12,6 +12,7 @@ mod dag_build;
 mod dag_build_if;
 mod dag_cycle;
 mod eval_cache;
+mod eval_memo;
 mod eval_ops;
 pub mod eval_r1;
 mod eval_r1_call;
@@ -47,6 +48,7 @@ pub use dag::{
     CompileDag, CompileNode, CompileNodeId, CompileNodeKind, CycleWitness, DagAnalysis, EdgeKind,
     NodeClass, NodeStatus,
 };
+pub use eval_memo::eval_r1_expr_with_cache;
 pub use eval_r1::{
     PeCache, PeEvalOutcome, PureFnTable, ResidualReason, const_to_kernel_value,
     const_val_mem_bytes, eval_kernel_term_metered, eval_r1_expr, kernel_value_to_const,
@@ -141,10 +143,10 @@ pub enum StageError {
     },
     /// Typed-AST to ZIR elaboration failed.
     #[error("ZIR elaboration failed: {0}")]
-    Elab(String),
+    Elab(#[from] zed_check::elab::ElabError),
     /// Residual ZIR failed Perceus RC planning or verification.
     #[error("residual ZIR RC verification failed: {0}")]
-    RcPlan(String),
+    RcPlan(#[from] zed_zir::RcPlanError),
 }
 
 /// Classifies every node in region 0 as [`BindingTime::Static`] or [`BindingTime::Dynamic`]

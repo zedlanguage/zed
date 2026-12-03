@@ -15,7 +15,7 @@ use zed_types::TypeId;
 use zed_zir::ConstVal;
 
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
-pub(crate) use crate::eval_cache::eval_cached_expr;
+pub(crate) use crate::eval_memo::eval_cached_expr;
 use crate::eval_r1::ResidualReason;
 use crate::pe_barrier::PeOutcome;
 use crate::{StageError, StageLimits};

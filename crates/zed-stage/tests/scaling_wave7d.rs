@@ -7,7 +7,8 @@
 use std::hint::black_box;
 
 use zed_benchkit::{
-    CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling, check_scaling_fresh,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
@@ -81,7 +82,7 @@ fn prepare_bigint_vm_fixture(bit_width: usize) -> BigIntVmFixture {
     let src = "\
 step(n: int, x: int) -> int = if n <= 0 { x } else { step(n - 1, x) };
 big_k = 1;
-run_k = step(160, big_k);
+run_k = step(16, big_k);
 ";
     let parsed = parse_module(FileId(77), src, &mut interner);
     let prelude = PreludeConfig::standard(&mut interner);
@@ -155,6 +156,13 @@ fn assert_scaling(report: &ScalingReport, require_bytes: bool) {
         report.bytes_large,
         report.metric,
     );
+    let work_check = report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 });
+    assert!(
+        work_check.is_ok(),
+        "{} failed WorkExpectation::Linear: {:?}",
+        report.name,
+        work_check.err()
+    );
     assert!(
         !report.above_preferred && report.work_ratio <= PREFERRED_RATIO,
         "{} work_ratio {:.2}x exceeded {:.1}x",
@@ -163,10 +171,12 @@ fn assert_scaling(report: &ScalingReport, require_bytes: bool) {
         PREFERRED_RATIO,
     );
     if require_bytes {
+        let bytes_check = report.assert_bytes(BytesExpectation::MustAllocate);
         assert!(
-            report.bytes_ratio.is_some(),
-            "{} CountingAllocator must observe heap allocations",
+            bytes_check.is_ok(),
+            "{} failed BytesExpectation::MustAllocate: {:?}",
             report.name,
+            bytes_check.err()
         );
     }
     if let Some(br) = report.bytes_ratio {
@@ -213,13 +223,22 @@ fn zed_stage_wave7d_hardened_scaling_suite() {
 
     let bigint_vm_rep = check_scaling_fresh(
         "eval_r1_bigint_mem_bytes_and_stack",
-        8_192,
+        32_768,
         3,
         prepare_bigint_vm_fixture,
         |fix| {
             let expected_bytes = const_val_mem_bytes(&fix.big_val);
-            assert!(expected_bytes > 1_000);
-            let digest = PeCache::key_for_expr(fix.root_expr, &[(DefId(1), &fix.big_val)]);
+            assert!(expected_bytes > 4_000);
+            let mut digest_acc = 0u8;
+            for idx in 0..8u32 {
+                let d1 = PeCache::key_for_expr(fix.root_expr, &[(DefId(idx), &fix.big_val)]);
+                let d2 = PeCache::key_for_call(
+                    DefId(idx),
+                    std::slice::from_ref(&fix.big_val),
+                    Some(&fix.interner),
+                );
+                digest_acc ^= d1.as_bytes()[0] ^ d2.as_bytes()[0];
+            }
             let outcome = eval_r1_expr(
                 &fix.parsed.arena,
                 &fix.resolved,
@@ -229,8 +248,11 @@ fn zed_stage_wave7d_hardened_scaling_suite() {
                 &fix.pure_fns,
                 StageLimits::default(),
             );
-            assert_eq!(outcome, PeEvalOutcome::Evaluated(fix.big_val.clone()));
-            black_box((digest, expected_bytes));
+            assert!(
+                matches!(&outcome, PeEvalOutcome::Evaluated(v) if v == &fix.big_val),
+                "expected Evaluated(big_val), got {outcome:?}"
+            );
+            black_box((digest_acc, expected_bytes));
             (outcome, fix)
         },
     )
@@ -273,6 +295,27 @@ fn zed_stage_wave7d_hardened_scaling_suite() {
     if let Ok(rep) = nested_gamma_rep {
         assert_scaling(&rep, true);
     }
+
+    // Negative control (`R2-A06`): prove an O(n^2) regression fails `check_scaling` loudly.
+    let quad_neg = check_scaling(
+        "zed_stage_wave7d_quadratic_neg_control",
+        64,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n as u64 {
+                for j in 0..n as u64 {
+                    acc = acc.wrapping_add(i.wrapping_mul(j) ^ 0x9e37_79b9);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(quad_neg, Err(BenchError::WorkLimitExceeded { .. })),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {quad_neg:?}"
+    );
 }
 
 fn prepare_nested_gamma_fixture(depth: usize) -> DeepChainFixture {

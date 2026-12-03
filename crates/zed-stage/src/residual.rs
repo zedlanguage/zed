@@ -84,10 +84,7 @@ pub fn build_residual_zir_with_limits(
     let mut rewritten = rewrite_residual_module(pre_spec, settled_fn_consts, interner, budget)?;
 
     validate_module(&rewritten.module)?;
-    let rc_plan = match plan_and_verify_rc(&mut rewritten.module) {
-        Ok(plan) => plan,
-        Err(err) => return Err(StageError::RcPlan(err.to_string())),
-    };
+    let rc_plan = plan_and_verify_rc(&mut rewritten.module)?;
 
     Ok(ResidualZir {
         pre_spec_hash,

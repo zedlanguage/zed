@@ -3,12 +3,13 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefKind, Resolution};
+use zed_resolve::{DefId, DefKind, Resolution};
 use zed_syntax::ast::{
     AstArena, Decl, DeclId, Expr, ExprId, Param, StringPart, Type as AstType, TypeId as AstTypeId,
 };
 use zed_zir::ConstVal;
 
+use crate::eval_memo::CallMemo;
 use crate::eval_ops::{
     ScopeFrames, const_val_mem_bytes, eval_prelude_const, match_call_args_partial,
 };
@@ -91,6 +92,10 @@ pub(crate) fn finish_eval_string_interp(
     push_val(ConstVal::Str(out), vals, budget)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call dispatch threads eval context, call site, arity, scopes, work/value stacks, budget, and optional call memo"
+)]
 pub(crate) fn finish_eval_call(
     ctx: &EvalCtx<'_>,
     call_id: ExprId,
@@ -99,6 +104,7 @@ pub(crate) fn finish_eval_call(
     work: &mut Vec<EvalStep>,
     vals: &mut Vec<ConstVal>,
     budget: &mut EvalBudget,
+    memo: &mut Option<&mut CallMemo<'_>>,
 ) -> Result<(), ResidualReason> {
     let start = vals.len().saturating_sub(argc);
     let args: Vec<ConstVal> = vals.drain(start..).collect();
@@ -136,13 +142,52 @@ pub(crate) fn finish_eval_call(
     }
     let assigned = match_call_args_partial(param_names, ast_args, args)?;
     let ast_params = decl_params(ctx.ast, *decl_id);
-    if assigned.iter().all(Option::is_some)
-        && let Some(atom_val) =
+    let mut cache_key = None;
+    if assigned.iter().all(Option::is_some) {
+        if let Some(atom_val) =
             first_bubbled_atom_arg(ctx.ast, ctx.interner, ast_params, &assigned)?
-    {
-        return push_val(atom_val, vals, budget);
+        {
+            return push_val(atom_val, vals, budget);
+        }
+        if let Some(m) = memo.as_deref_mut() {
+            let ordered: Vec<ConstVal> = assigned.iter().filter_map(Clone::clone).collect();
+            let (key, cached) = m.lookup_call(ctx, *def_id, &ordered);
+            if let Some(val) = cached {
+                return push_val(val, vals, budget);
+            }
+            cache_key = Some(key);
+        }
     }
+    push_call_frame_steps(
+        param_names,
+        ast_params,
+        assigned,
+        *def_id,
+        *decl_id,
+        *body,
+        cache_key,
+        scopes,
+        work,
+        budget,
+    )
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "frame push threads params, args, callee ids, optional cache key, scopes, work stack, and budget"
+)]
+fn push_call_frame_steps(
+    param_names: &[SymId],
+    ast_params: &[Param],
+    assigned: Vec<Option<ConstVal>>,
+    def_id: DefId,
+    decl_id: DeclId,
+    body: ExprId,
+    cache_key: Option<zed_hash::Digest>,
+    scopes: &mut ScopeFrames,
+    work: &mut Vec<EvalStep>,
+    budget: &mut EvalBudget,
+) -> Result<(), ResidualReason> {
     let CallFrameInit {
         frame,
         missing_defaults,
@@ -150,10 +195,13 @@ pub(crate) fn finish_eval_call(
     let frame_bytes: usize = frame.values().map(const_val_mem_bytes).sum();
     budget.charge_bytes(frame_bytes)?;
     scopes.push_call(frame, frame_bytes);
+    if let Some(key) = cache_key {
+        work.push(EvalStep::CacheCallResult(key));
+    }
     work.push(EvalStep::PopCallFrame);
-    work.push(EvalStep::Enter(*body));
+    work.push(EvalStep::Enter(body));
     if !missing_defaults.is_empty() {
-        work.push(EvalStep::CheckCallBubbles(*decl_id));
+        work.push(EvalStep::CheckCallBubbles(def_id, decl_id));
         for (pname, def_expr) in missing_defaults.into_iter().rev() {
             work.push(EvalStep::BindLocal(pname));
             work.push(EvalStep::Enter(def_expr));
@@ -198,15 +246,22 @@ fn build_call_frame(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-default check threads eval context, callee def/decl, scopes, work/value stacks, budget, and optional call memo"
+)]
 pub(crate) fn check_call_frame_bubbles(
     ctx: &EvalCtx<'_>,
+    def_id: DefId,
     decl_id: DeclId,
     scopes: &mut ScopeFrames,
     work: &mut Vec<EvalStep>,
     vals: &mut Vec<ConstVal>,
     budget: &mut EvalBudget,
+    memo: &mut Option<&mut CallMemo<'_>>,
 ) -> Result<(), ResidualReason> {
-    for param in decl_params(ctx.ast, decl_id) {
+    let params = decl_params(ctx.ast, decl_id);
+    for param in params {
         if let Some(ConstVal::Atom(tag)) = scopes.lookup_local(param.name) {
             match classify_atom_param_fit(ctx.ast, ctx.interner, param.ty, *tag) {
                 AtomParamFit::Accept => {}
@@ -222,6 +277,32 @@ pub(crate) fn check_call_frame_bubbles(
                 }
                 AtomParamFit::Unknown => return Err(ResidualReason::NonStaticOperand),
             }
+        }
+    }
+    if let Some(m) = memo.as_deref_mut() {
+        let mut ordered = Vec::with_capacity(params.len());
+        for p in params {
+            let val = scopes
+                .lookup_local(p.name)
+                .ok_or(ResidualReason::RuntimeFailure)?;
+            ordered.push(val.clone());
+        }
+        let (call_key, cached) = m.lookup_call(ctx, def_id, &ordered);
+        if let Some(val) = cached {
+            while let Some(step) = work.pop() {
+                if matches!(step, EvalStep::PopCallFrame) {
+                    break;
+                }
+            }
+            budget.release_bytes(scopes.pop_call());
+            return push_val(val, vals, budget);
+        }
+        if let Some(body_step) = work.pop()
+            && let Some(pop_step) = work.pop()
+        {
+            work.push(EvalStep::CacheCallResult(call_key));
+            work.push(pop_step);
+            work.push(body_step);
         }
     }
     Ok(())
