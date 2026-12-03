@@ -239,21 +239,91 @@ pub fn build_zir_lineage(
     })
 }
 
+/// Precomputed `O(V + E)` index resolving any [`ValueId`]'s α-invariant
+/// [`FactAddr`] in `O(1)` time without re-validating or re-hashing the module
+/// (`S4-22`).
+#[derive(Clone, Debug)]
+pub struct ValueFactIndex {
+    value_digests: DenseMap<ValueId, Digest>,
+    keypaths: DenseMap<ValueId, KeyPath>,
+    value_count: usize,
+}
+
+impl ValueFactIndex {
+    /// Validates `module`, computes all α-invariant value digests once, and
+    /// indexes all attached keypaths in `O(V + E)` time.
+    pub fn build(module: &ZirModule, interner: &Interner) -> Result<Self, ZirError> {
+        validate_module(module)?;
+        let value_digests = compute_module_value_digests(module, interner)?;
+        let mut keypaths: DenseMap<ValueId, KeyPath> = if module.keypaths.is_empty() {
+            DenseMap::new()
+        } else {
+            DenseMap::with_capacity(module.values.len())
+        };
+        for kp in &module.keypaths {
+            keypaths.insert(kp.value, kp.keypath.clone());
+        }
+        Ok(Self {
+            value_digests,
+            keypaths,
+            value_count: module.values.len(),
+        })
+    }
+
+    /// Resolves the α-invariant [`FactAddr`] for `value` in `O(1)` time.
+    ///
+    /// Uses the value's attached [`KeyPath`] when present, or [`KeyPath::root`]
+    /// otherwise.
+    pub fn fact_addr(&self, value: ValueId) -> Result<FactAddr, ZirError> {
+        let static_node_addr = lookup_value_digest(&self.value_digests, value, self.value_count)?;
+        let keypath = self
+            .keypaths
+            .get(value)
+            .cloned()
+            .unwrap_or_else(KeyPath::root);
+        Ok(FactAddr::new(static_node_addr, keypath))
+    }
+
+    /// Resolves only the α-invariant static node digest for `value` in `O(1)` time.
+    pub fn static_node_addr(&self, value: ValueId) -> Result<Digest, ZirError> {
+        lookup_value_digest(&self.value_digests, value, self.value_count)
+    }
+
+    /// Returns the total number of SSA values indexed from the module.
+    #[must_use]
+    pub const fn value_count(&self) -> usize {
+        self.value_count
+    }
+}
+
+/// Computes the α-invariant [`FactAddr`] for each value in `values` in a single
+/// `O(V + E + |values|)` pass using [`ValueFactIndex`].
+pub fn value_fact_addrs(
+    module: &ZirModule,
+    values: &[ValueId],
+    interner: &Interner,
+) -> Result<Vec<FactAddr>, ZirError> {
+    let index = ValueFactIndex::build(module, interner)?;
+    let mut out = Vec::with_capacity(values.len());
+    for &value in values {
+        out.push(index.fact_addr(value)?);
+    }
+    Ok(out)
+}
+
 /// Computes the α-invariant [`FactAddr`] for a single SSA `value` in `module`.
 ///
 /// Uses the value's attached [`KeyPath`] when present, or [`KeyPath::root`] otherwise.
+/// Callers resolving multiple values from the same module should build a
+/// [`ValueFactIndex`] (or call [`value_fact_addrs`]) once to avoid repeated
+/// module validation and hashing.
 pub fn value_fact_addr(
     module: &ZirModule,
     value: ValueId,
     interner: &Interner,
 ) -> Result<FactAddr, ZirError> {
-    validate_module(module)?;
-    let value_digests = compute_module_value_digests(module, interner)?;
-    let static_node_addr = lookup_value_digest(&value_digests, value, module.values.len())?;
-    let keypath = module
-        .keypath_of(value)
-        .map_or_else(KeyPath::root, |kp| kp.keypath.clone());
-    Ok(FactAddr::new(static_node_addr, keypath))
+    let index = ValueFactIndex::build(module, interner)?;
+    index.fact_addr(value)
 }
 
 fn lookup_value_digest(

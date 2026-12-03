@@ -25,7 +25,7 @@ use zed_ds::{DenseMap, Id};
 use crate::error::ZirError;
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::rc_borrow::{infer_borrows_with_liveness, value_needs_rc};
-use crate::rc_liveness::{ModuleLiveness, analyze_liveness, collect_child_regions};
+use crate::rc_liveness::{ModuleLiveness, analyze_liveness};
 use crate::rc_model::{ModuleRcPlan, NodeRcOps, RcPlanError};
 use crate::rc_outcomes::{ModuleOutcomes, analyze_outcomes};
 use crate::rc_plan::OwnershipMode;
@@ -40,34 +40,70 @@ use crate::rc_verify_ops::{apply_ops, verify_node_schedule};
 use crate::validate::validate_module;
 
 mod calls;
+mod indep_layout;
+mod indep_liveness;
+mod state;
 mod tables;
+
+pub(crate) use state::VerifyState;
 
 /// Verifies ownership conservation, mode agreement, scalar elision, schedule
 /// topology, reuse soundness, §2.4.1 restitution, and §2.4.2 residual shells.
+///
+/// Independently derives outer-reference liveness and `EdgeFact`-verified reuse
+/// layouts directly from `module` without relying solely on the planner's
+/// analyses.
 pub fn verify_rc_balance(module: &ZirModule, plan: &ModuleRcPlan) -> Result<(), RcPlanError> {
     validate_module(module)?;
     let liveness = analyze_liveness(module)?;
-    check_no_uncaptured_lambda_refs(module, &liveness)?;
-    let borrows = infer_borrows_with_liveness(module, &liveness)?;
-    let outcomes = analyze_outcomes(module, &liveness, &borrows)?;
     let layouts = infer_value_layouts(module, &liveness);
-    let ext = build_verify_ext(module, plan, &liveness, &borrows, &outcomes)?;
+    verify_rc_balance_checked(module, plan, &liveness, &layouts)
+}
+
+/// Verifies `plan` while explicitly cross-checking caller-supplied
+/// `assumed_liveness` and `assumed_layouts` against independent verifier
+/// derivations (`S4-13`).
+pub fn verify_rc_balance_with_assumptions(
+    module: &ZirModule,
+    plan: &ModuleRcPlan,
+    assumed_liveness: &ModuleLiveness,
+    assumed_layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+) -> Result<(), RcPlanError> {
+    validate_module(module)?;
+    verify_rc_balance_checked(module, plan, assumed_liveness, assumed_layouts)
+}
+
+fn verify_rc_balance_checked(
+    module: &ZirModule,
+    plan: &ModuleRcPlan,
+    assumed_liveness: &ModuleLiveness,
+    assumed_layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+) -> Result<(), RcPlanError> {
+    let indep_live = indep_liveness::IndepLiveness::compute(module);
+    indep_live.check_no_uncaptured_lambda_refs(module)?;
+    indep_live.cross_check_liveness(assumed_liveness)?;
+    let borrows = infer_borrows_with_liveness(module, assumed_liveness)?;
+    let outcomes = analyze_outcomes(module, assumed_liveness, &borrows)?;
+    let indep_layouts = indep_layout::compute_independent_layouts(module, &indep_live);
+    let ext = build_verify_ext(module, plan, assumed_liveness, &borrows, &outcomes)?;
 
     let ctx = VerifyCtx {
         module,
         plan,
-        liveness: &liveness,
+        liveness: assumed_liveness,
+        indep_live: &indep_live,
         outcomes: &outcomes,
-        layouts: &layouts,
+        layouts: &indep_layouts,
         ext: &ext,
     };
     let mut state = VerifyState::new(module.values.len());
     let mut child_buf: Vec<RegionId> = Vec::new();
     let mut pos_of = vec![u32::MAX; module.nodes.len()];
 
-    for &rid in &liveness.region_postorder {
+    for &rid in &indep_live.region_postorder {
         verify_region(&ctx, rid, &mut state, &mut child_buf, &mut pos_of)?;
     }
+    indep_layout::cross_check_reuse_layouts(module, plan, &indep_layouts, assumed_layouts)?;
     verify_cross_region_modes(module, plan)?;
     tables::verify_published_tables(module, plan, &outcomes, &ext)
 }
@@ -76,62 +112,10 @@ pub(crate) struct VerifyCtx<'a> {
     pub(crate) module: &'a ZirModule,
     pub(crate) plan: &'a ModuleRcPlan,
     pub(crate) liveness: &'a ModuleLiveness,
+    indep_live: &'a indep_liveness::IndepLiveness,
     pub(crate) outcomes: &'a ModuleOutcomes,
     pub(crate) layouts: &'a DenseMap<ValueId, Option<ReuseLayout>>,
     pub(crate) ext: &'a VerifyExt,
-}
-
-pub(crate) struct VerifyState {
-    pub(crate) borrowed: Vec<bool>,
-    pub(crate) owned: Vec<u32>,
-    pub(crate) residual_mask: Vec<Option<u64>>,
-    pub(crate) step_taken_field: Option<(ValueId, u64)>,
-    touched: Vec<ValueId>,
-}
-
-impl VerifyState {
-    fn new(v_count: usize) -> Self {
-        Self {
-            borrowed: vec![false; v_count],
-            owned: vec![0u32; v_count],
-            residual_mask: vec![None; v_count],
-            step_taken_field: None,
-            touched: Vec::new(),
-        }
-    }
-
-    fn touch(&mut self, vid: ValueId) {
-        let idx = vid.index();
-        if !self.borrowed[idx] && self.owned[idx] == 0 && self.residual_mask[idx].is_none() {
-            self.touched.push(vid);
-        }
-    }
-
-    fn set_borrowed(&mut self, vid: ValueId) {
-        self.touch(vid);
-        self.borrowed[vid.index()] = true;
-    }
-
-    pub(crate) fn give_owned(&mut self, vid: ValueId) {
-        self.touch(vid);
-        self.owned[vid.index()] = self.owned[vid.index()].saturating_add(1);
-    }
-
-    pub(crate) fn set_residual(&mut self, vid: ValueId, mask: Option<u64>) {
-        if mask.is_some() {
-            self.touch(vid);
-        }
-        self.residual_mask[vid.index()] = mask;
-    }
-
-    fn reset(&mut self) {
-        for v in self.touched.drain(..) {
-            self.borrowed[v.index()] = false;
-            self.owned[v.index()] = 0;
-            self.residual_mask[v.index()] = None;
-        }
-        self.step_taken_field = None;
-    }
 }
 
 fn verify_region(
@@ -166,16 +150,12 @@ fn verify_region(
         child_buf,
     )?;
 
-    let reg_live = ctx
-        .liveness
-        .region(rid)
-        .ok_or(RcPlanError::MissingRegionPlan { region: rid })?;
     seed_region_entry_state(
         ctx,
         rid,
         &region.params,
         &rplan.param_modes,
-        &reg_live.outer_live_in,
+        ctx.indep_live.outer_live_in(rid),
         st,
     );
 
@@ -452,32 +432,30 @@ fn verify_node_child_captures(
     let moved_outer = ctx.plan.moved_outer_values(nid);
     let node_shells = ctx.ext.else_shells_for_node(nid);
     child_buf.clear();
-    collect_child_regions(ctx.module, kind, child_buf)?;
+    indep_liveness::push_direct_children(ctx.module, kind, child_buf);
     for &child in child_buf.iter() {
-        if let Some(child_live) = ctx.liveness.region(child) {
-            for &ov in &child_live.outer_live_in {
-                if !value_needs_rc(ctx.module, ov)
-                    || moved_outer.contains(&ov)
-                    || ctx.ext.is_gamma_consumed(nid, ov)
-                    || node_shells.is_some_and(|shs| shs.contains_key(&ov))
-                {
-                    continue;
-                }
-                if st.residual_mask[ov.index()].is_some() {
-                    return Err(RcPlanError::InvalidDismantle {
-                        region: rid,
-                        node: Some(nid),
-                        agg: ov,
-                        reason: "incomplete residual shell borrowed by child region",
-                    });
-                }
-                if !st.borrowed[ov.index()] && st.owned[ov.index()] == 0 {
-                    return Err(RcPlanError::UseAfterDrop {
-                        region: rid,
-                        value: ov,
-                        node: Some(nid),
-                    });
-                }
+        for &ov in ctx.indep_live.outer_live_in(child) {
+            if !value_needs_rc(ctx.module, ov)
+                || moved_outer.contains(&ov)
+                || ctx.ext.is_gamma_consumed(nid, ov)
+                || node_shells.is_some_and(|shs| shs.contains_key(&ov))
+            {
+                continue;
+            }
+            if st.residual_mask[ov.index()].is_some() {
+                return Err(RcPlanError::InvalidDismantle {
+                    region: rid,
+                    node: Some(nid),
+                    agg: ov,
+                    reason: "incomplete residual shell borrowed by child region",
+                });
+            }
+            if !st.borrowed[ov.index()] && st.owned[ov.index()] == 0 {
+                return Err(RcPlanError::UseAfterDrop {
+                    region: rid,
+                    value: ov,
+                    node: Some(nid),
+                });
             }
         }
     }

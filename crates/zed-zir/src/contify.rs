@@ -15,7 +15,10 @@
 //! region dominance and the Fluet-Weeks continuation graph, and
 //! [`zed_ds::tarjan_scc`] for self- and mutually-tail-recursive lambda cycles.
 
+use std::hash::{Hash, Hasher};
+
 use zed_ds::{DenseMap, Id};
+use zed_hash::FastHashSet;
 
 use crate::contify_dom::plan_contification;
 use crate::contify_flow::{FlowAnalysis, analyze_flow};
@@ -268,17 +271,22 @@ fn rewrite_and_validate(
     Ok(rewritten)
 }
 
-/// Joins two [`ZirType`] values into a single unified carrier type.
+/// Joins two [`ZirType`] values into a single unified carrier type in `O(|a| + |b|)`.
 ///
 /// Identical scalar types remain unboxed; heterogeneous or heap-with-unit types
-/// flatten cleanly into a deterministic [`ZirType::Union`] (or [`ZirType::Unknown`]).
-pub(crate) fn join_zir_types(a: &ZirType, b: &ZirType) -> ZirType {
+/// flatten cleanly into a deterministic deduplicated [`ZirType::Union`] (or
+/// [`ZirType::Unknown`]).
+#[must_use]
+pub fn join_zir_types(a: &ZirType, b: &ZirType) -> ZirType {
     if matches!(a, ZirType::Unknown) || matches!(b, ZirType::Unknown) {
         return ZirType::Unknown;
     }
-    let mut members = Vec::new();
-    push_union_members(a, &mut members);
-    push_union_members(b, &mut members);
+    let cap = union_hint_len(a).saturating_add(union_hint_len(b));
+    let mut members = Vec::with_capacity(cap);
+    let mut seen: FastHashSet<ZirTypeRef<'_>> =
+        FastHashSet::with_capacity_and_hasher(cap, Default::default());
+    push_union_members(a, &mut seen, &mut members);
+    push_union_members(b, &mut seen, &mut members);
     if members.len() == 1 {
         members.swap_remove(0)
     } else {
@@ -300,15 +308,108 @@ pub(crate) fn widen_with_sentinel(ty: &ZirType) -> ZirType {
     }
 }
 
-fn push_union_members(ty: &ZirType, out: &mut Vec<ZirType>) {
+fn union_hint_len(ty: &ZirType) -> usize {
+    match ty {
+        ZirType::Union(items) => items.len(),
+        _ => 1,
+    }
+}
+
+fn push_union_members<'a>(
+    ty: &'a ZirType,
+    seen: &mut FastHashSet<ZirTypeRef<'a>>,
+    out: &mut Vec<ZirType>,
+) {
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
         if let ZirType::Union(items) = cur {
             for item in items.iter().rev() {
                 stack.push(item);
             }
-        } else if !out.contains(cur) {
+        } else if seen.insert(ZirTypeRef(cur)) {
             out.push(cur.clone());
+        }
+    }
+}
+
+/// Borrowed structural hash wrapper over [`ZirType`] using an explicit iterative
+/// stack for `O(1)` amortized union-member deduplication without native recursion.
+#[derive(Clone, Copy)]
+struct ZirTypeRef<'a>(&'a ZirType);
+
+impl PartialEq for ZirTypeRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for ZirTypeRef<'_> {}
+
+impl Hash for ZirTypeRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut stack = vec![self.0];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                ZirType::Unknown => 0u8.hash(state),
+                ZirType::Unit => 1u8.hash(state),
+                ZirType::Bool => 2u8.hash(state),
+                ZirType::Int => 3u8.hash(state),
+                ZirType::Rat => 4u8.hash(state),
+                ZirType::F64 => 5u8.hash(state),
+                ZirType::F32 => 6u8.hash(state),
+                ZirType::Str => 7u8.hash(state),
+                ZirType::Bytes => 8u8.hash(state),
+                ZirType::Atom(sym) => {
+                    9u8.hash(state);
+                    sym.hash(state);
+                }
+                ZirType::State(sym) => {
+                    10u8.hash(state);
+                    sym.hash(state);
+                }
+                ZirType::Tuple(items) => {
+                    11u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                ZirType::Record(fields) => {
+                    12u8.hash(state);
+                    fields.len().hash(state);
+                    for (name, fty) in fields.iter().rev() {
+                        name.hash(state);
+                        stack.push(fty);
+                    }
+                }
+                ZirType::Array(elem) => {
+                    13u8.hash(state);
+                    stack.push(elem);
+                }
+                ZirType::Map(k, v) => {
+                    14u8.hash(state);
+                    stack.push(v);
+                    stack.push(k);
+                }
+                ZirType::Set(elem) => {
+                    15u8.hash(state);
+                    stack.push(elem);
+                }
+                ZirType::Range(elem) => {
+                    16u8.hash(state);
+                    stack.push(elem);
+                }
+                ZirType::Function { params, results } => {
+                    17u8.hash(state);
+                    params.len().hash(state);
+                    results.len().hash(state);
+                    stack.extend(results.iter().rev());
+                    stack.extend(params.iter().rev());
+                }
+                ZirType::Union(items) => {
+                    18u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+            }
         }
     }
 }
