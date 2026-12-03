@@ -2,14 +2,31 @@
 //! Adversarial combinator, loop, BKN07 lex, SwapSum, measure, fuel, and memory tests.
 
 use zed_num::Int;
+use zed_verify::termination::{
+    build_guarded_halving_witness, build_guarded_linear_decrease_witness,
+    build_weak_non_increase_witness,
+};
 use zed_verify::{
     AffineMeasure, CombinatorSiteWitness, ExternalCalleeObligation, FixHeightWitness, LexLevelSpec,
-    LoopWitnessKind, MeasureCallWitness, SlotNumericWitness, TermCallEdge, TermEdgeOrigin,
-    TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TerminationVerifyError, build_constant_halving_witness,
-    build_linear_decrease_witness, build_measure_decrease_witness, build_measure_floor_witness,
-    decode_termination_cert, encode_termination_cert, verify_termination_cert,
+    LoopWitnessKind, MeasureCallWitness, NumericEdgeWitness, SlotNumericWitness, TermCallEdge,
+    TermEdgeOrigin, TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec,
+    TerminationProofWitness, TerminationSccCert, TerminationVerifyError, decode_termination_cert,
+    encode_termination_cert, verify_termination_cert,
 };
+
+fn size_edge(
+    src_param: u32,
+    dst_param: u32,
+    rel: TermSizeRel,
+    origin: TermEdgeOrigin,
+) -> TermSizeEdge {
+    TermSizeEdge {
+        src_param,
+        dst_param,
+        rel,
+        origin,
+    }
+}
 
 fn base_member(name: &str, param_count: u32) -> TerminationMemberSpec {
     TerminationMemberSpec {
@@ -94,7 +111,11 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
                     initialized: false,
                     not_shadowed: true,
                     floor_bound: Int::zero(),
-                    witness: Box::new(build_linear_decrease_witness(&Int::zero(), &Int::one())),
+                    witness: Box::new(build_guarded_linear_decrease_witness(
+                        &Int::zero(),
+                        &Int::one(),
+                        &Int::one(),
+                    )),
                 }],
             },
             "ShadowedOrUninitializedLoopVariant",
@@ -105,7 +126,7 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
                     initialized: true,
                     not_shadowed: true,
                     floor_bound: Int::one(),
-                    witness: Box::new(build_constant_halving_witness(1)),
+                    witness: Box::new(build_guarded_halving_witness(1, &Int::one(), &Int::from(2))),
                 }],
             },
             "InvalidNumericDivisor",
@@ -169,7 +190,11 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
             origin: TermEdgeOrigin::NumericDiff,
         }],
         is_tail_call: true,
-        numeric_witnesses: Vec::new(),
+        numeric_witnesses: vec![SlotNumericWitness {
+            src_param: 0,
+            dst_param: 0,
+            witness: build_weak_non_increase_witness(&Int::zero(), &Int::one(), &Int::zero()),
+        }],
     };
     let lex_cases: Vec<(TerminationSccCert, &str)> = vec![
         (
@@ -299,7 +324,7 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
                     numeric_witnesses: vec![SlotNumericWitness {
                         src_param: 0,
                         dst_param: 0,
-                        witness: build_constant_halving_witness(3),
+                        witness: build_guarded_halving_witness(3, &Int::one(), &Int::from(2)),
                     }],
                 }],
                 proof: TerminationProofWitness::LexicographicRank {
@@ -470,6 +495,14 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
         is_tail_call: true,
         numeric_witnesses: Vec::new(),
     };
+    let NumericEdgeWitness::LinearDecrease {
+        floor: m_floor,
+        decrease: m_dec,
+        ..
+    } = build_guarded_linear_decrease_witness(&Int::zero(), &Int::one(), &Int::one())
+    else {
+        return Err("expected linear decrease witness".into());
+    };
     let meas_cases: Vec<(TerminationProofWitness, &str)> = vec![
         (
             TerminationProofWitness::ExplicitMeasure {
@@ -521,13 +554,13 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
                 call_witnesses: vec![
                     MeasureCallWitness {
                         call_edge_idx: 0,
-                        floor: build_measure_floor_witness(&m_ok, 1),
-                        decrease: build_measure_decrease_witness(&m_ok, 1, &m_ok, 1),
+                        floor: m_floor.clone(),
+                        decrease: m_dec.clone(),
                     },
                     MeasureCallWitness {
                         call_edge_idx: 0,
-                        floor: build_measure_floor_witness(&m_ok, 1),
-                        decrease: build_measure_decrease_witness(&m_ok, 1, &m_ok, 1),
+                        floor: m_floor,
+                        decrease: m_dec,
                     },
                 ],
             },
@@ -637,83 +670,22 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
     let err: TerminationVerifyError = codec_err.into();
     assert!(matches!(err, TerminationVerifyError::Codec(_)));
 
-    // SwapSum: both stay_pair and swap_pair present (stay strict vs swap strict),
-    // structural + halving, plus missing numeric witness on SwapSum.
-    let rep_swap_both = roundtrip_and_verify(TerminationSccCert {
+    // SwapSum: pure structural stay-strict + swap-weak, AND pure numeric halving swap-strict!
+    let rep_swap_struct = roundtrip_and_verify(TerminationSccCert {
         scc_id: 90,
-        members: vec![base_member("swap_both", 2)],
-        call_edges: vec![
-            // stay strict (aa Strict, bb Weak) AND swap weak (ab Weak, ba Weak)
-            TermCallEdge {
-                caller: 0,
-                callee: 0,
-                edges: vec![
-                    TermSizeEdge {
-                        src_param: 0,
-                        dst_param: 0,
-                        rel: TermSizeRel::Strict,
-                        origin: TermEdgeOrigin::StructuralSubterm,
-                    },
-                    TermSizeEdge {
-                        src_param: 1,
-                        dst_param: 1,
-                        rel: TermSizeRel::Weak,
-                        origin: TermEdgeOrigin::StructuralSubterm,
-                    },
-                    TermSizeEdge {
-                        src_param: 0,
-                        dst_param: 1,
-                        rel: TermSizeRel::Weak,
-                        origin: TermEdgeOrigin::StructuralSubterm,
-                    },
-                    TermSizeEdge {
-                        src_param: 1,
-                        dst_param: 0,
-                        rel: TermSizeRel::Weak,
-                        origin: TermEdgeOrigin::StructuralSubterm,
-                    },
-                ],
-                is_tail_call: true,
-                numeric_witnesses: Vec::new(),
-            },
-            // stay weak (aa Weak, bb Weak) AND swap strict via NumericDiv(2) on ba
-            TermCallEdge {
-                caller: 0,
-                callee: 0,
-                edges: vec![
-                    TermSizeEdge {
-                        src_param: 0,
-                        dst_param: 0,
-                        rel: TermSizeRel::Weak,
-                        origin: TermEdgeOrigin::NumericDiff,
-                    },
-                    TermSizeEdge {
-                        src_param: 1,
-                        dst_param: 1,
-                        rel: TermSizeRel::Weak,
-                        origin: TermEdgeOrigin::NumericDiff,
-                    },
-                    TermSizeEdge {
-                        src_param: 0,
-                        dst_param: 1,
-                        rel: TermSizeRel::Weak,
-                        origin: TermEdgeOrigin::NumericDiff,
-                    },
-                    TermSizeEdge {
-                        src_param: 1,
-                        dst_param: 0,
-                        rel: TermSizeRel::Strict,
-                        origin: TermEdgeOrigin::NumericDiv(2),
-                    },
-                ],
-                is_tail_call: true,
-                numeric_witnesses: vec![SlotNumericWitness {
-                    src_param: 1,
-                    dst_param: 0,
-                    witness: build_constant_halving_witness(2),
-                }],
-            },
-        ],
+        members: vec![base_member("swap_struct", 2)],
+        call_edges: vec![TermCallEdge {
+            caller: 0,
+            callee: 0,
+            edges: vec![
+                size_edge(0, 0, TermSizeRel::Strict, TermEdgeOrigin::StructuralSubterm),
+                size_edge(1, 1, TermSizeRel::Weak, TermEdgeOrigin::StructuralSubterm),
+                size_edge(0, 1, TermSizeRel::Weak, TermEdgeOrigin::StructuralSubterm),
+                size_edge(1, 0, TermSizeRel::Weak, TermEdgeOrigin::StructuralSubterm),
+            ],
+            is_tail_call: true,
+            numeric_witnesses: Vec::new(),
+        }],
         proof: TerminationProofWitness::LexicographicRank {
             levels: vec![LexLevelSpec::SwapSum {
                 member_idx: 0,
@@ -724,7 +696,49 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
         claim_preallocated: false,
         claimed_static_bytes: None,
     })?;
-    assert!(rep_swap_both.verified_always_ends);
+    assert!(rep_swap_struct.verified_always_ends);
+
+    let rep_swap_num = roundtrip_and_verify(TerminationSccCert {
+        scc_id: 900,
+        members: vec![base_member("swap_num", 2)],
+        call_edges: vec![TermCallEdge {
+            caller: 0,
+            callee: 0,
+            edges: vec![
+                size_edge(0, 0, TermSizeRel::Weak, TermEdgeOrigin::NumericDiff),
+                size_edge(1, 1, TermSizeRel::Weak, TermEdgeOrigin::NumericDiff),
+                size_edge(0, 1, TermSizeRel::Weak, TermEdgeOrigin::NumericDiff),
+                size_edge(1, 0, TermSizeRel::Strict, TermEdgeOrigin::NumericDiv(2)),
+            ],
+            is_tail_call: true,
+            numeric_witnesses: vec![
+                SlotNumericWitness {
+                    src_param: 0,
+                    dst_param: 1,
+                    witness: build_weak_non_increase_witness(
+                        &Int::one(),
+                        &Int::from(2),
+                        &Int::zero(),
+                    ),
+                },
+                SlotNumericWitness {
+                    src_param: 1,
+                    dst_param: 0,
+                    witness: build_guarded_halving_witness(2, &Int::one(), &Int::from(2)),
+                },
+            ],
+        }],
+        proof: TerminationProofWitness::LexicographicRank {
+            levels: vec![LexLevelSpec::SwapSum {
+                member_idx: 0,
+                param_a: 0,
+                param_b: 1,
+            }],
+        },
+        claim_preallocated: false,
+        claimed_static_bytes: None,
+    })?;
+    assert!(rep_swap_num.verified_always_ends);
 
     // SwapSum numeric halving with missing witness fails closed!
     assert!(matches!(
@@ -857,7 +871,7 @@ fn adversarial_combinator_loop_lex_measure_fuel_and_memory_errors()
 
     // Round-2 Item 4: cross-domain SwapSum mixing (Strict Numeric + Weak Structural,
     // and Strict Structural + Weak Numeric) MUST fail closed!
-    let w_dec = build_linear_decrease_witness(&Int::zero(), &Int::one());
+    let w_dec = build_guarded_linear_decrease_witness(&Int::zero(), &Int::one(), &Int::one());
     for (e0_rel, e0_orig, e1_rel, e1_orig, nw) in [
         (
             TermSizeRel::Strict,

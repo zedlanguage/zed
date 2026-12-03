@@ -3,12 +3,15 @@
 
 use zed_hash::Digest;
 use zed_num::Int;
+use zed_verify::termination::{
+    build_guarded_halving_witness, build_guarded_linear_decrease_witness,
+};
 use zed_verify::{
     AffineMeasure, ExternalCalleeObligation, FarkasCert, FarkasStep, LexLevelSpec, LinearIneq,
     LinearObligationWitness, LinearProblem, NumericEdgeWitness, SlotNumericWitness, TermCallEdge,
     TermEdgeOrigin, TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec,
     TerminationProofWitness, TerminationSccCert, TerminationVerifyError, VarDomain,
-    build_constant_halving_witness, build_linear_decrease_witness, verify_termination_cert,
+    verify_termination_cert,
 };
 
 fn base_member(name: &str, param_count: u32) -> TerminationMemberSpec {
@@ -344,7 +347,7 @@ fn adversarial_proof_farkas_lex_and_memory_mutations_fail_closed()
             members: vec![base_member("f", 1)],
             call_edges: vec![num_edge(
                 TermEdgeOrigin::NumericDiv(2),
-                Some(build_constant_halving_witness(3)),
+                Some(build_guarded_halving_witness(3, &Int::one(), &Int::from(2))),
             )],
             proof: TerminationProofWitness::NumericDescent {
                 member_param: 0,
@@ -361,7 +364,11 @@ fn adversarial_proof_farkas_lex_and_memory_mutations_fail_closed()
             members: vec![base_member("f", 1)],
             call_edges: vec![num_edge(
                 TermEdgeOrigin::NumericDiff,
-                Some(build_linear_decrease_witness(&Int::from(-1), &Int::one())),
+                Some(build_guarded_linear_decrease_witness(
+                    &Int::from(-1),
+                    &Int::zero(),
+                    &Int::one(),
+                )),
             )],
             proof: TerminationProofWitness::NumericDescent {
                 member_param: 0,
@@ -378,7 +385,7 @@ fn adversarial_proof_farkas_lex_and_memory_mutations_fail_closed()
             members: vec![base_member("f", 1)],
             call_edges: vec![num_edge(
                 TermEdgeOrigin::NumericDiv(2),
-                Some(build_constant_halving_witness(2)),
+                Some(build_guarded_halving_witness(2, &Int::one(), &Int::from(2))),
             )],
             proof: TerminationProofWitness::NumericDescent {
                 member_param: 0,
@@ -395,10 +402,7 @@ fn adversarial_proof_farkas_lex_and_memory_mutations_fail_closed()
             members: vec![base_member("f", 1)],
             call_edges: vec![num_edge(
                 TermEdgeOrigin::NumericDiv(2),
-                Some(zed_verify::build_constant_halving_witness_with_floor(
-                    2,
-                    &Int::zero(),
-                )),
+                Some(build_guarded_halving_witness(2, &Int::zero(), &Int::one())),
             )],
             proof: TerminationProofWitness::NumericDescent {
                 member_param: 0,
@@ -428,7 +432,7 @@ fn adversarial_proof_farkas_lex_and_memory_mutations_fail_closed()
             ],
         },
     };
-    let good_w = build_linear_decrease_witness(&Int::zero(), &Int::one());
+    let good_w = build_guarded_linear_decrease_witness(&Int::zero(), &Int::one(), &Int::one());
     let NumericEdgeWitness::LinearDecrease { decrease, .. } = good_w else {
         return Err("expected linear witness".into());
     };
@@ -491,7 +495,7 @@ fn adversarial_proof_farkas_lex_and_memory_mutations_fail_closed()
 
 #[test]
 fn adversarial_round2_slot_binding_and_fuel_preallocated_bypasses_fail_closed() {
-    let w_dec = build_linear_decrease_witness(&Int::zero(), &Int::one());
+    let w_dec = build_guarded_linear_decrease_witness(&Int::zero(), &Int::one(), &Int::one());
 
     // 1. Out-of-range SlotNumericWitness src_param & dst_param rejected.
     for (src_param, dst_param) in [(2, 0), (0, 2)] {
@@ -624,7 +628,7 @@ fn adversarial_round2_slot_binding_and_fuel_preallocated_bypasses_fail_closed() 
         Err(TerminationVerifyError::MissingNumericWitness { edge_idx: 0 })
     );
 
-    // 4. FuelBounded + @preallocated MUST reject indirect calls & negative-Mu calls.
+    // 4. FuelBounded MUST reject indirect calls & negative-Mu calls (even without @preallocated!).
     let mut fuel_ind = base_member("fuel_ind", 1);
     fuel_ind.has_indirect_call = true;
     assert_eq!(
@@ -639,7 +643,7 @@ fn adversarial_round2_slot_binding_and_fuel_preallocated_bypasses_fail_closed() 
             claim_preallocated: true,
             claimed_static_bytes: Some(32),
         })),
-        Err(TerminationVerifyError::PreallocatedIndirectCall { member_idx: 0 })
+        Err(TerminationVerifyError::IndirectCallNotTotal { member_idx: 0 })
     );
 
     let mut fuel_neg = base_member("fuel_neg", 1);
@@ -656,7 +660,7 @@ fn adversarial_round2_slot_binding_and_fuel_preallocated_bypasses_fail_closed() 
             claim_preallocated: true,
             claimed_static_bytes: Some(32),
         })),
-        Err(TerminationVerifyError::PreallocatedNegativeMuCall { member_idx: 0 })
+        Err(TerminationVerifyError::NegativeMuCallNotTotal { member_idx: 0 })
     );
 
     // 5. u64 static stack overflow (own_frame_bytes + ext_bytes > u64::MAX) rejected.

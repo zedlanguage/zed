@@ -2,16 +2,25 @@
 //! callee metadata scanner feeding [`crate::rec_effects`] certificate
 //! synthesis (`R4-02a/term-verify`).
 
+#[path = "rec_effects_ast_scan.rs"]
+mod scan;
+
 use zed_check::TypedUnit;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{
-    AstArena, BinOp, BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, StmtId,
+    AstArena, BinOp, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, StmtId,
 };
 use zed_types::Carrier;
 
 use crate::ast_walk::{push_expr_children, unwrap_decl_id};
+
+pub(crate) use scan::LoopVarInfo;
+use scan::{
+    analyze_loop_variant, count_bind_targets, count_pat_locals, is_builtin_allocating_combinator,
+    is_builtin_allocating_method,
+};
 
 /// Static stack-frame word size in bytes (matches `zed-rt::Word` 16-byte ABI).
 const WORD_BYTES: u64 = 16;
@@ -24,6 +33,8 @@ pub(crate) struct DeclCertInfo {
     pub(crate) param_names: Vec<SymId>,
     /// True when the declaration is `Decl::Method`.
     pub(crate) is_method: bool,
+    /// Root body expression handle for guard and call-argument extraction.
+    pub(crate) body: ExprId,
     /// Computed static stack-frame footprint in bytes (`(params + locals + 1) * 16`).
     pub(crate) own_frame_bytes: u64,
     /// True iff the body performs any heap allocation.
@@ -34,8 +45,8 @@ pub(crate) struct DeclCertInfo {
     pub(crate) callees: Vec<DefId>,
     /// Deduplicated user callable `DefId`s passed as callbacks inside this body.
     pub(crate) callback_defs: Vec<DefId>,
-    /// `Expr::Loop` handles inside this body with `(eid, halving_divisor_opt)`.
-    pub(crate) loops: Vec<(ExprId, Option<i64>)>,
+    /// `Expr::Loop` handles inside this body paired with extracted variant metadata.
+    pub(crate) loops: Vec<(ExprId, LoopVarInfo)>,
     /// `Expr::For` handles inside this body.
     pub(crate) fors: Vec<ExprId>,
     /// `ExprId`s visited inside this body (maps `.fold`/`.map` sites to enclosing SCC).
@@ -51,7 +62,7 @@ struct BodyScan<'a> {
     callees: Vec<DefId>,
     seen_callbacks: FastHashSet<DefId>,
     callback_defs: Vec<DefId>,
-    loops: Vec<(ExprId, Option<i64>)>,
+    loops: Vec<(ExprId, LoopVarInfo)>,
     fors: Vec<ExprId>,
     expr_ids_seen: FastHashSet<ExprId>,
     local_bindings: usize,
@@ -113,6 +124,7 @@ pub(crate) fn scan_callable_decls(
                 DeclCertInfo {
                     param_names,
                     is_method,
+                    body,
                     own_frame_bytes,
                     has_heap_alloc: scan.has_heap_alloc,
                     has_indirect_call: scan.has_indirect_call,
@@ -144,10 +156,14 @@ impl BodyScan<'_> {
                 | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_))
                 | Expr::Record(_)
                 | Expr::With { .. }
+                | Expr::String(_)
                 | Expr::StringInterp { .. }
+                | Expr::Range { .. }
+                | Expr::Lambda { .. }
                 | Expr::Binary {
                     op: BinOp::Concat, ..
                 } => self.has_heap_alloc = true,
+                Expr::Tuple(elems) if !elems.is_empty() => self.has_heap_alloc = true,
                 Expr::Call { callee, args } => self.record_call(eid, *callee, args),
                 Expr::MethodCall { method, args, .. } => {
                     self.record_method_call(eid, *method, args);
@@ -160,12 +176,17 @@ impl BodyScan<'_> {
                     }
                 }
                 Expr::Loop { body, .. } => {
-                    let div = detect_loop_halving_divisor(self.ast, self.interner, *body);
-                    self.loops.push((eid, div));
+                    let info = analyze_loop_variant(self.ast, self.interner, *body);
+                    self.loops.push((eid, info));
                 }
                 Expr::For { .. } => {
                     self.has_heap_alloc = true;
                     self.fors.push(eid);
+                }
+                Expr::Match { arms, .. } => {
+                    for arm in arms {
+                        self.local_bindings += count_pat_locals(self.ast, arm.pat);
+                    }
                 }
                 Expr::Block { stmts, .. } => {
                     for &sid in stmts {
@@ -180,20 +201,14 @@ impl BodyScan<'_> {
 
     fn count_stmt_locals(&mut self, sid: StmtId) {
         match self.ast.stmt(sid) {
-            Some(Stmt::Bind { targets, .. })
-                if matches!(targets.as_slice(), [BindTarget::Name(_)]) =>
-            {
-                self.local_bindings += 1;
+            Some(Stmt::Bind { targets, .. }) => {
+                self.local_bindings += count_bind_targets(targets);
             }
             Some(Stmt::IndexedDef { .. }) => self.local_bindings += 1,
             Some(Stmt::Decl(raw_did)) => {
                 let inner = unwrap_decl_id(self.ast, *raw_did);
-                if matches!(
-                    self.ast.decl(inner),
-                    Some(Decl::Bind { targets, .. })
-                        if matches!(targets.as_slice(), [BindTarget::Name(_)])
-                ) {
-                    self.local_bindings += 1;
+                if let Some(Decl::Bind { targets, .. }) = self.ast.decl(inner) {
+                    self.local_bindings += count_bind_targets(targets);
                 }
             }
             _ => {}
@@ -280,7 +295,7 @@ impl BodyScan<'_> {
         }
         if !is_user_method {
             if let Some(mname) = self.interner.resolve(method)
-                && matches!(mname, "map" | "filter" | "scan" | "join")
+                && is_builtin_allocating_method(mname)
             {
                 self.has_heap_alloc = true;
             }
@@ -329,49 +344,4 @@ impl BodyScan<'_> {
             .expr_type(eid)
             .is_some_and(|ty| self.typed.arena.carriers(ty).contains(Carrier::Fn))
     }
-}
-
-fn is_builtin_allocating_combinator(name: &str) -> bool {
-    matches!(
-        name,
-        "join3"
-            | "joinN"
-            | "zipN"
-            | "intervalJoin"
-            | "rangeUnion"
-            | "rangeIntersect"
-            | "rangeDiff"
-            | "diff"
-            | "classes"
-            | "reindex"
-            | "discard"
-            | "discardTopDown"
-            | "map"
-            | "filter"
-            | "scan"
-            | "join"
-    )
-}
-
-fn detect_loop_halving_divisor(ast: &AstArena, interner: &Interner, body: ExprId) -> Option<i64> {
-    let mut stack = vec![body];
-    while let Some(eid) = stack.pop() {
-        if let Some(expr) = ast.expr(eid) {
-            if let Expr::Binary {
-                op: BinOp::Div | BinOp::IntDiv,
-                rhs,
-                ..
-            } = expr
-                && let Some(Expr::Int(sym)) = ast.expr(*rhs)
-                && let Some(d) = interner
-                    .resolve(*sym)
-                    .and_then(|s| s.replace('_', "").parse::<i64>().ok())
-                && d >= 2
-            {
-                return Some(d);
-            }
-            push_expr_children(ast, eid, &mut stack);
-        }
-    }
-    None
 }

@@ -13,7 +13,7 @@ use crate::termination::{
 use crate::termination_lex::{verify_acyclic, verify_lexicographic_rank};
 use crate::termination_linear::{
     check_affine_measure, verify_measure_decrease_witness, verify_measure_floor_witness,
-    verify_numeric_edge_witness,
+    verify_strict_numeric_edge_witness,
 };
 
 /// Verifies every structural, termination, and `@preallocated` obligation on `scc`.
@@ -40,9 +40,7 @@ pub(crate) fn verify_scc_obligations(
 fn verify_proof_obligation(
     scc: &TerminationSccCert,
 ) -> Result<(Grade, bool), TerminationVerifyError> {
-    if !matches!(scc.proof, TerminationProofWitness::FuelBounded { .. }) {
-        check_total_member_prerequisites(&scc.members)?;
-    }
+    check_total_member_prerequisites(&scc.members)?;
     match &scc.proof {
         TerminationProofWitness::FuelBounded { fuel, exhaust_atom } => {
             if *fuel == 0 {
@@ -294,7 +292,7 @@ fn verify_numeric_descent(
         if !origin_matches {
             return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
         }
-        verify_numeric_edge_witness(Some(lower_bound), witness)?;
+        verify_strict_numeric_edge_witness(Some(lower_bound), witness)?;
     }
     Ok(())
 }
@@ -338,7 +336,7 @@ fn verify_bounded_loops(loops: &[LoopWitnessKind]) -> Result<(), TerminationVeri
                         loop_idx,
                     });
                 }
-                verify_numeric_edge_witness(Some(floor_bound), witness)?;
+                verify_strict_numeric_edge_witness(Some(floor_bound), witness)?;
             }
             LoopWitnessKind::FiniteFix { height } => {
                 let positive = match height {
@@ -387,6 +385,7 @@ fn verify_explicit_measure(
         verify_measure_decrease_witness(
             &member_measures[u],
             scc.members[u].param_count,
+            v,
             &member_measures[v],
             &w.decrease,
         )?;
@@ -402,8 +401,11 @@ fn verify_explicit_measure(
 fn verify_memory_obligation(
     scc: &TerminationSccCert,
 ) -> Result<(bool, Option<u64>), TerminationVerifyError> {
-    if !scc.claim_preallocated && scc.claimed_static_bytes.is_none() {
-        return Ok((false, None));
+    if !scc.claim_preallocated {
+        return match scc.claimed_static_bytes {
+            None => Ok((false, None)),
+            Some(claimed) => Err(TerminationVerifyError::UnclaimedStaticBytes { claimed }),
+        };
     }
     let mut max_frame = 0u64;
     let mut max_ext = 0u64;
@@ -413,12 +415,6 @@ fn verify_memory_obligation(
         }
         if m.has_combinator_alloc {
             return Err(TerminationVerifyError::PreallocatedCombinatorAlloc { member_idx });
-        }
-        if m.has_indirect_call {
-            return Err(TerminationVerifyError::PreallocatedIndirectCall { member_idx });
-        }
-        if m.has_negative_mu_call {
-            return Err(TerminationVerifyError::PreallocatedNegativeMuCall { member_idx });
         }
         max_frame = max_frame.max(m.own_frame_bytes);
         for ext in &m.external_callees {

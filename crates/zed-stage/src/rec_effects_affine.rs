@@ -28,10 +28,8 @@ pub(crate) fn extract_affine_measure(
 ) -> Option<AffineMeasure> {
     let mut stack = vec![AffOp::Eval(root)];
     let mut vals: Vec<AffVal> = Vec::new();
-    let mut budget = 128usize;
 
     while let Some(op) = stack.pop() {
-        budget = budget.checked_sub(1)?;
         match op {
             AffOp::Eval(eid) => {
                 eval_affine_node(
@@ -209,12 +207,19 @@ mod tests {
             })
         );
 
-        // Nonlinear product, unsupported division, unknown variable, and budget exhaustion rejected.
+        // Nonlinear product, unsupported division, unknown variable, and non-method `this` rejected.
         assert!(parse_and_extract("x * y", &["x", "y"], false).is_none());
         assert!(parse_and_extract("x div 2", &["x"], false).is_none());
         assert!(parse_and_extract("z + 1", &["x"], false).is_none());
         assert!(parse_and_extract("this", &["x"], false).is_none());
-        let deep = vec!["1"; 80].join(" + ");
-        assert!(parse_and_extract(&deep, &["x"], false).is_none());
+        // Deep 200-term affine expression succeeds without any arbitrary node cutoff.
+        let deep = vec!["1"; 200].join(" + ");
+        assert_eq!(
+            parse_and_extract(&deep, &["x"], false),
+            Some(zed_verify::AffineMeasure {
+                terms: Vec::new(),
+                constant: Int::from(200),
+            })
+        );
     }
 }

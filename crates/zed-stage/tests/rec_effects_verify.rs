@@ -62,7 +62,8 @@ type Loop = (Loop) -> int;
     if m + n <= 0 { 0 } else if m > 0 { 1 + m_sum(m - 1, n) } else if n > 0 { 1 + m_sum(m, n - 1) } else { 0 };
 @total @measure(100 - i) m_up(i: int[0..=100]) -> int =
     if i >= 100 { 0 } else { 1 + m_up(i + 1) };
-@total @fuel(64) fueled_neg_rec(f: Loop) -> int = f(f);
+@total @fuel(64) collatz_fueled(n: int) -> int | #fuelExhausted =
+    if n <= 1 { 0 } else if n mod 2 == 0 { collatz_fueled(n div 2) } else { collatz_fueled(3 * n + 1) };
 "#;
     let mut interner = Interner::new();
     let staged = compile_and_publish_rec_effects(FileId(0), src, &mut interner);
@@ -152,7 +153,7 @@ type Loop = (Loop) -> int;
     assert!(b_chain >= b_add1 + 32);
 
     // `@fuel(64)` published as Grade::Checked FuelBounded (not AlwaysEnds!).
-    let d_fuel = find_def(&staged.resolved, &interner, "fueled_neg_rec")?;
+    let d_fuel = find_def(&staged.resolved, &interner, "collatz_fueled")?;
     let e_fuel = staged.effects.get(d_fuel).ok_or("fueled effect")?;
     assert!(matches!(
         e_fuel.ending,
@@ -596,9 +597,10 @@ fn round2_scanner_indirect_for_combinator_tuple_and_mixed_lex_halving() -> TestR
         );
     }
     let d_swap = find_def(&pos.resolved, &p_int, "swap_pair")?;
-    assert!(
-        pos.effects.verified_static_bytes(d_swap).is_some(),
-        "tuple-destructuring @preallocated function must verify StaticBytes, got {:?}",
+    assert_eq!(
+        pos.effects.verified_static_bytes(d_swap),
+        Some(80),
+        "tuple-destructuring @preallocated function must count all destructured locals (1 param + 3 locals + 1 ret = 80 B), got {:?}",
         pos.effects.get(d_swap)
     );
     let d_zip = find_def(&pos.resolved, &p_int, "use_zip_comb")?;

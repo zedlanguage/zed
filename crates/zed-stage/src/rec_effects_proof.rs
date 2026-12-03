@@ -1,5 +1,6 @@
 //! Proof-witness translation (catalog entries 1–6, explicit `@measure(e)`, and
-//! `@fuel(n)`) from `zed-check` verdicts into `zed-verify` witnesses.
+//! `@fuel(n)`) from `zed-check` verdicts and AST-extracted linear facts into
+//! grounded `zed-verify` witnesses.
 
 use zed_check::fix_check::{FixDomainKind, IterationOrder};
 use zed_check::{
@@ -9,13 +10,15 @@ use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_resolve::DefId;
-use zed_syntax::ast::AstArena;
+use zed_syntax::ast::{AstArena, ExprId};
 use zed_verify::{
     AffineMeasure, CombinatorSiteWitness, FixHeightWitness, LexLevelSpec, LoopWitnessKind,
-    MeasureCallWitness, TermCallEdge, TerminationProofWitness, build_constant_halving_witness,
-    build_linear_decrease_witness, build_measure_decrease_witness, build_measure_floor_witness,
+    MeasureCallWitness, TermCallEdge, TerminationProofWitness,
 };
 
+use crate::rec_effects::guards::{
+    CallSiteFacts, build_loop_numeric_witness, build_measure_witnesses_for_call,
+};
 use crate::rec_effects_affine::extract_affine_measure;
 use crate::rec_effects_ast::DeclCertInfo;
 
@@ -25,10 +28,13 @@ pub(crate) struct ProofBuildCtx<'a> {
     pub(crate) typed: &'a TypedUnit,
     pub(crate) decl_info: &'a FastHashMap<DefId, DeclCertInfo>,
     pub(crate) interner: &'a Interner,
+    pub(crate) call_facts: &'a FastHashMap<ExprId, CallSiteFacts>,
+    pub(crate) edge_exprs: &'a [ExprId],
+    pub(crate) slot_floors: &'a FastHashMap<(u32, u32), Int>,
 }
 
 /// Builds the [`TerminationProofWitness`] for one SCC, returning `None` when
-/// any required evidence (such as a valid affine `@measure`) cannot be extracted.
+/// any required grounded evidence cannot be extracted (strictly fail-closed).
 pub(crate) fn build_proof_witness(
     ctx: &ProofBuildCtx<'_>,
     members: &[DefId],
@@ -62,10 +68,17 @@ pub(crate) fn build_proof_witness(
                 param_index,
                 lower_bound,
                 ..
-            } => Some(TerminationProofWitness::NumericDescent {
-                member_param: *param_index as u32,
-                lower_bound: lower_bound.clone(),
-            }),
+            } => {
+                let floor = ctx
+                    .slot_floors
+                    .get(&(0, *param_index as u32))
+                    .cloned()
+                    .unwrap_or_else(|| lower_bound.clone());
+                Some(TerminationProofWitness::NumericDescent {
+                    member_param: *param_index as u32,
+                    lower_bound: floor,
+                })
+            }
             TerminationProofKind::FiniteCombinator { combinator_count } => {
                 let n = (*combinator_count).max(1);
                 Some(TerminationProofWitness::FiniteCombinator {
@@ -97,8 +110,8 @@ fn build_bounded_loop_witness(
     let mut loops = Vec::new();
     for &def_id in members {
         if let Some(info) = ctx.decl_info.get(&def_id) {
-            for &(loop_eid, halving_div) in &info.loops {
-                if let Some(cls) = ctx.typed.rec_summary().fix_classifications.get(&loop_eid)
+            for (loop_eid, var_info) in &info.loops {
+                if let Some(cls) = ctx.typed.rec_summary().fix_classifications.get(loop_eid)
                     && let IterationOrder::Fix(domain) = cls.order
                 {
                     let height = match domain {
@@ -110,19 +123,13 @@ fn build_bounded_loop_witness(
                         }
                     };
                     loops.push(LoopWitnessKind::FiniteFix { height });
-                } else if let Some(d) = halving_div {
-                    loops.push(LoopWitnessKind::NumericVariant {
-                        initialized: true,
-                        not_shadowed: true,
-                        floor_bound: Int::one(),
-                        witness: Box::new(build_constant_halving_witness(d)),
-                    });
                 } else {
+                    let (floor_bound, witness) = build_loop_numeric_witness(var_info)?;
                     loops.push(LoopWitnessKind::NumericVariant {
                         initialized: true,
                         not_shadowed: true,
-                        floor_bound: Int::zero(),
-                        witness: Box::new(build_linear_decrease_witness(&Int::zero(), &Int::one())),
+                        floor_bound,
+                        witness: Box::new(witness),
                     });
                 }
             }
@@ -197,13 +204,15 @@ fn build_explicit_measure_witness(
     for (edge_idx, edge) in call_edges.iter().enumerate() {
         let u = edge.caller as usize;
         let v = edge.callee as usize;
-        let floor = build_measure_floor_witness(&member_measures[u], param_counts[u]);
-        let decrease = build_measure_decrease_witness(
+        let call_expr = *ctx.edge_exprs.get(edge_idx)?;
+        let facts = ctx.call_facts.get(&call_expr)?;
+        let (floor, decrease) = build_measure_witnesses_for_call(
+            facts,
             &member_measures[u],
             param_counts[u],
             &member_measures[v],
             param_counts[v],
-        );
+        )?;
         call_witnesses.push(MeasureCallWitness {
             call_edge_idx: edge_idx as u32,
             floor,
@@ -224,6 +233,7 @@ mod tests {
     };
     use zed_hash::FastHashMap;
     use zed_intern::Interner;
+    use zed_num::Int;
     use zed_resolve::{DefId, resolve_unit};
     use zed_span::{FileId, Span};
     use zed_syntax::ast::ExprId;
@@ -269,11 +279,16 @@ mod tests {
         let f_sym = interner.intern("f");
         let n_sym = interner.intern("n");
         let empty_decls = FastHashMap::default();
+        let empty_facts = FastHashMap::default();
+        let empty_floors = FastHashMap::default();
         let ctx = ProofBuildCtx {
             ast: &parsed.arena,
             typed: &typed,
             decl_info: &empty_decls,
             interner: &interner,
+            call_facts: &empty_facts,
+            edge_exprs: &[],
+            slot_floors: &empty_floors,
         };
         let empty_idx = FastHashMap::default();
         let d0 = DefId(0);
@@ -323,6 +338,23 @@ mod tests {
             build_proof_witness(&ctx, &[d0], &[&v_lex], &[], &empty_idx),
             Some(TerminationProofWitness::LexicographicRank {
                 levels: vec![LexLevelSpec::ParamTuple { slots: vec![None] }],
+            })
+        );
+
+        let v_num = make_verdict(
+            d0,
+            f_sym,
+            EndingVerdict::AlwaysEnds(TerminationProofKind::NumericDescent {
+                param_index: 0,
+                param_name: n_sym,
+                lower_bound: Int::from(2),
+            }),
+        );
+        assert_eq!(
+            build_proof_witness(&ctx, &[d0], &[&v_num], &[], &empty_idx),
+            Some(TerminationProofWitness::NumericDescent {
+                member_param: 0,
+                lower_bound: Int::from(2),
             })
         );
     }

@@ -1,9 +1,11 @@
 //! Acyclicity, Tarjan SCC cycle filtering, and polynomial BKN07 lexicographic
-//! ranking verification (`ParamTuple` + `SwapSum`) with mandatory Farkas replay
-//! for every strict numeric decrease edge.
+//! ranking verification (`ParamTuple` + `SwapSum`) with mandatory single-domain
+//! enforcement, cross-edge floor consistency, and Farkas replay on BOTH strict
+//! and weak numeric edges.
 
 use zed_ds::{DiGraphBuilder, NodeId, tarjan_scc};
 use zed_hash::FastHashSet;
+use zed_num::Int;
 
 use crate::termination::{
     LexLevelSpec, NumericEdgeWitness, TermCallEdge, TermEdgeOrigin, TermSizeEdge, TermSizeRel,
@@ -123,6 +125,25 @@ fn validate_lex_level(
     Ok(())
 }
 
+fn check_level_domain(
+    level_idx: usize,
+    edge_idx: usize,
+    is_structural: bool,
+    level_domain: &mut Option<bool>,
+) -> Result<(), TerminationVerifyError> {
+    match *level_domain {
+        None => {
+            *level_domain = Some(is_structural);
+            Ok(())
+        }
+        Some(expected) if expected == is_structural => Ok(()),
+        Some(_) => Err(TerminationVerifyError::LexDomainMismatch {
+            level_idx,
+            edge_idx,
+        }),
+    }
+}
+
 fn verify_param_tuple_level(
     scc: &TerminationSccCert,
     level_idx: usize,
@@ -130,6 +151,8 @@ fn verify_param_tuple_level(
     active: &[usize],
 ) -> Result<FastHashSet<usize>, TerminationVerifyError> {
     let mut eliminated = FastHashSet::default();
+    let mut level_domain: Option<bool> = None;
+    let mut level_floor: Option<&Int> = None;
     for &edge_idx in active {
         let edge = &scc.call_edges[edge_idx];
         let (Some(src_slot), Some(dst_slot)) =
@@ -146,8 +169,22 @@ fn verify_param_tuple_level(
                 edge_idx,
             });
         };
+        check_level_domain(
+            level_idx,
+            edge_idx,
+            rel_kind.is_structural(),
+            &mut level_domain,
+        )?;
+        verify_edge_evidence(
+            level_idx,
+            edge_idx,
+            edge,
+            src_slot,
+            dst_slot,
+            rel_kind,
+            &mut level_floor,
+        )?;
         if rel_kind.is_strict() {
-            verify_strict_evidence(edge_idx, edge, src_slot, dst_slot, rel_kind)?;
             eliminated.insert(edge_idx);
         }
     }
@@ -165,6 +202,8 @@ fn verify_swap_sum_level(
     active: &[usize],
 ) -> Result<FastHashSet<usize>, TerminationVerifyError> {
     let mut eliminated = FastHashSet::default();
+    let mut level_domain: Option<bool> = None;
+    let mut level_floor: Option<&Int> = None;
     for &edge_idx in active {
         let edge = &scc.call_edges[edge_idx];
         if edge.caller != member_idx || edge.callee != member_idx {
@@ -181,16 +220,10 @@ fn verify_swap_sum_level(
                 edge_idx,
             });
         };
-        let mut strict_hit = false;
-        if p0.is_strict() {
-            verify_strict_evidence(edge_idx, edge, s0, d0, p0)?;
-            strict_hit = true;
-        }
-        if p1.is_strict() {
-            verify_strict_evidence(edge_idx, edge, s1, d1, p1)?;
-            strict_hit = true;
-        }
-        if strict_hit {
+        check_level_domain(level_idx, edge_idx, p0.is_structural(), &mut level_domain)?;
+        verify_edge_evidence(level_idx, edge_idx, edge, s0, d0, p0, &mut level_floor)?;
+        verify_edge_evidence(level_idx, edge_idx, edge, s1, d1, p1, &mut level_floor)?;
+        if p0.is_strict() || p1.is_strict() {
             eliminated.insert(edge_idx);
         }
     }
@@ -275,24 +308,30 @@ fn best_edge_evidence(edges: &[TermSizeEdge], src: u32, dst: u32) -> Option<Edge
     best
 }
 
-fn verify_strict_evidence(
+fn verify_edge_evidence<'a>(
+    level_idx: usize,
     edge_idx: usize,
-    edge: &TermCallEdge,
+    edge: &'a TermCallEdge,
     src_param: u32,
     dst_param: u32,
     ev: EdgeEvidence,
+    level_floor: &mut Option<&'a Int>,
 ) -> Result<(), TerminationVerifyError> {
-    match ev {
-        EdgeEvidence::WeakStructural
-        | EdgeEvidence::WeakNumeric
-        | EdgeEvidence::StrictStructural => Ok(()),
+    let witness = match ev {
+        EdgeEvidence::WeakStructural | EdgeEvidence::StrictStructural => return Ok(()),
+        EdgeEvidence::WeakNumeric => {
+            let Some(w) = edge.numeric_witness_for(src_param, dst_param) else {
+                return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
+            };
+            w
+        }
         EdgeEvidence::StrictNumericDiff => {
             let Some(w @ NumericEdgeWitness::LinearDecrease { .. }) =
                 edge.numeric_witness_for(src_param, dst_param)
             else {
                 return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
             };
-            verify_numeric_edge_witness(None, w)
+            w
         }
         EdgeEvidence::StrictNumericDiv(d) => {
             let Some(w @ NumericEdgeWitness::ConstantHalving { divisor, .. }) =
@@ -303,9 +342,21 @@ fn verify_strict_evidence(
             if *divisor != d {
                 return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
             }
-            verify_numeric_edge_witness(None, w)
+            w
         }
+    };
+    let lb = witness.lower_bound();
+    match *level_floor {
+        None => *level_floor = Some(lb),
+        Some(expected) if expected != lb => {
+            return Err(TerminationVerifyError::LexFloorMismatch {
+                level_idx,
+                edge_idx,
+            });
+        }
+        Some(_) => {}
     }
+    verify_numeric_edge_witness(*level_floor, witness)
 }
 
 /// Retains strictly those call-edge indices lying inside a directed cycle

@@ -271,6 +271,16 @@ fn write_numeric_witness(w: &mut Writer, nw: &NumericEdgeWitness) {
             write_linear_obligation(w, floor);
             write_linear_obligation(w, decrease);
         }
+        NumericEdgeWitness::WeakNonIncrease {
+            lower_bound,
+            floor,
+            non_increase,
+        } => {
+            w.tag(2);
+            w.int(lower_bound);
+            write_linear_obligation(w, floor);
+            write_linear_obligation(w, non_increase);
+        }
     }
 }
 

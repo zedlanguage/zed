@@ -2,15 +2,17 @@
 //! Hardware-PMU `1x`-vs-`8x` scaling benchmarks for `zed_stage::rec_effects`:
 //! 1. `publish_rec_effects_from_typed` over growing modules of SCCs + recursive
 //!    `.fold`/`.map` Euler-tour plans (`O(n)`, `MustAllocate`).
-//! 2. `compile_and_publish_rec_effects` full single-pass pipeline (`O(n)`, `MustAllocate`).
-//! 3. Quadratic `O(n^2)` negative control proving `check_scaling` rejects superlinear blowup.
+//! 2. `publish_rec_effects_from_typed` over `s = 64 -> 512` small SCCs each
+//!    containing a negative-recursive call site (`O(s + q)` hoisted `neg_defs`).
+//! 3. `compile_and_publish_rec_effects` full single-pass pipeline (`O(n)`, `MustAllocate`).
+//! 4. `BytesExpectation::ExpectZero` and quadratic `O(n^2)` negative controls.
 
 use std::fmt::Write as _;
 use std::hint::black_box;
 
 use zed_benchkit::{
     BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    check_scaling,
+    WorkExpectation, check_scaling,
 };
 use zed_check::{TypedUnit, check_unit, standard_prelude_with_collections};
 use zed_intern::Interner;
@@ -52,10 +54,18 @@ fn generate_rec_module_source(n: usize) -> String {
     src
 }
 
-fn prepare_typed_unit(n: usize) -> PreparedUnit {
-    let src = generate_rec_module_source(n);
+fn generate_neg_rec_sccs_source(s: usize) -> String {
+    let mut src = String::with_capacity(s * 64 + 64);
+    src.push_str("type Loop = (Loop) -> int;\n");
+    for i in 0..s {
+        let _ = writeln!(src, "neg_scc_{i}(f: Loop) -> int = f(f);");
+    }
+    src
+}
+
+fn prepare_unit_from_source(src: &str) -> PreparedUnit {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), &src, &mut interner);
+    let parsed = parse_module(FileId(0), src, &mut interner);
     assert!(parsed.errors.is_empty());
     let prelude = standard_prelude_with_collections(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
@@ -64,7 +74,7 @@ fn prepare_typed_unit(n: usize) -> PreparedUnit {
         &parsed.top_decls,
         &resolved,
         &mut interner,
-        Some(&src),
+        Some(src),
     );
     assert!(!typed.has_errors());
     PreparedUnit {
@@ -73,6 +83,16 @@ fn prepare_typed_unit(n: usize) -> PreparedUnit {
         resolved,
         typed,
     }
+}
+
+fn prepare_typed_unit(n: usize) -> PreparedUnit {
+    prepare_unit_from_source(&generate_rec_module_source(n))
+}
+
+fn prepare_neg_rec_unit(s: usize) -> PreparedUnit {
+    let prep = prepare_unit_from_source(&generate_neg_rec_sccs_source(s));
+    assert_eq!(prep.typed.rec_summary().non_total_calls.len(), s);
+    prep
 }
 
 fn assert_linear_scaling(report: &ScalingReport) {
@@ -86,6 +106,14 @@ fn assert_linear_scaling(report: &ScalingReport) {
         report.bytes_small,
         report.bytes_large,
         report.metric,
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} failed linear work expectation (min 4.0x, got {:.2}x)",
+        report.name,
+        report.work_ratio,
     );
     assert!(
         !report.above_preferred && report.work_ratio <= PREFERRED_RATIO,
@@ -135,6 +163,29 @@ fn rec_effects_publish_linear_scaling_and_negative_control()
     )?;
     assert_linear_scaling(&pub_rep);
 
+    // Regression benchmark: s = 64 -> 512 small SCCs each with a negative-recursive call.
+    // Must scale O(s + q) (<= 9.0x) instead of O(s * q) (~64x).
+    let neg_rep = check_scaling(
+        "rec_effects_neg_defs_sccs_64_to_512",
+        64,
+        3,
+        prepare_neg_rec_unit,
+        |prep| {
+            let mut dag = CompileDag::new();
+            let table = publish_rec_effects_from_typed(
+                &prep.parsed.arena,
+                &prep.parsed.top_decls,
+                &prep.resolved,
+                &prep.typed,
+                &prep.interner,
+                &mut dag,
+            );
+            assert_eq!(table.len(), prep.typed.termination_table().len());
+            black_box((table, dag))
+        },
+    )?;
+    assert_linear_scaling(&neg_rep);
+
     let e2e_rep = check_scaling(
         "rec_effects_compile_and_publish_e2e",
         16,
@@ -149,6 +200,12 @@ fn rec_effects_publish_linear_scaling_and_negative_control()
         },
     )?;
     assert_linear_scaling(&e2e_rep);
+
+    // Explicit ExpectZero negative control: allocating reports MUST fail ExpectZero.
+    assert!(
+        neg_rep.assert_bytes(BytesExpectation::ExpectZero).is_err(),
+        "ExpectZero must reject allocating rec_effects publication"
+    );
 
     // Explicit quadratic negative control: verifies check_scaling rejects O(n^2) (~64x).
     let quad_res = check_scaling(

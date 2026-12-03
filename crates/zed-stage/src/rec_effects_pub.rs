@@ -6,6 +6,7 @@ use zed_check::{
     CallBound, DefTerminationVerdict, EndingVerdict, MemoryVerdict, TerminationProofKind, TypedUnit,
 };
 use zed_hash::FastHashMap;
+use zed_intern::Interner;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
@@ -46,72 +47,34 @@ impl PublishState {
         members: Vec<DefId>,
         verdicts: &[&DefTerminationVerdict],
         cert: Option<TerminationCert>,
+        interner: Option<&Interner>,
     ) {
         let (mut encoded_cert, mut report, mut verify_error) =
             verify_cert_fail_closed(cert.as_ref());
         let bound = match (cert.as_ref(), report.as_ref()) {
-            (Some(c), Some(rep)) => match bind_verified_endings(scc_id, &members, verdicts, c, rep)
-            {
-                Ok(endings) => Some(endings),
-                Err(err) => {
-                    encoded_cert = None;
-                    report = None;
-                    verify_error = Some(err);
-                    None
+            (Some(c), Some(rep)) => {
+                match bind_verified_endings(scc_id, &members, verdicts, c, rep, interner) {
+                    Ok(endings) => Some(endings),
+                    Err(err) => {
+                        encoded_cert = None;
+                        report = None;
+                        verify_error = Some(err);
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
 
+        let outcome = SccOutcome {
+            scc_id,
+            dag_node,
+            report: report.as_ref(),
+            verify_error: verify_error.as_ref(),
+        };
         for (idx, (&def_id, v)) in members.iter().zip(verdicts.iter()).enumerate() {
-            let (ending, call_bound, memory) = match (&bound, report.as_ref()) {
-                (Some(endings), Some(rep)) => {
-                    let mem = published_memory(v.memory, rep);
-                    (endings[idx].clone(), v.call_bound, mem)
-                }
-                _ => {
-                    let reason = match &v.ending {
-                        EndingVerdict::Unproved(w) => Some(w.reason),
-                        _ => None,
-                    };
-                    (
-                        PublishedEndingVerdict::Unproved {
-                            reason,
-                            verify_error: verify_error.clone(),
-                        },
-                        CallBound::Unbounded,
-                        MemoryVerdict::Unbounded,
-                    )
-                }
-            };
-            let proved_total = matches!(
-                ending,
-                PublishedEndingVerdict::AlwaysEnds { .. }
-                    | PublishedEndingVerdict::FuelBounded { .. }
-            );
-            let static_b = match memory {
-                MemoryVerdict::StaticBytes(b) => Some(b),
-                _ => None,
-            };
-            self.verified_callees
-                .insert(def_id, (proved_total, static_b));
-            self.def_to_scc.insert(def_id, (scc_id, dag_node));
-
-            self.table.defs.insert(
-                def_id,
-                CompiledRecEffect {
-                    def_id,
-                    name: v.name,
-                    scc_id,
-                    dag_effects_node: dag_node,
-                    ending,
-                    call_bound,
-                    memory,
-                    cert_digest: report.as_ref().map(|r| r.digest),
-                    verified_report: report.clone(),
-                },
-            );
-            self.table.def_order.push(def_id);
+            let ending_opt = bound.as_ref().map(|es| &es[idx]);
+            self.publish_member_effect(&outcome, def_id, v, ending_opt);
         }
 
         self.table.effects_nodes.insert(scc_id, dag_node);
@@ -125,6 +88,63 @@ impl PublishState {
             verify_error,
         });
     }
+
+    fn publish_member_effect(
+        &mut self,
+        outcome: &SccOutcome<'_>,
+        def_id: DefId,
+        v: &DefTerminationVerdict,
+        bound_ending: Option<&PublishedEndingVerdict>,
+    ) {
+        let (ending, call_bound, memory) = match (bound_ending, outcome.report) {
+            (Some(end), Some(rep)) => (end.clone(), v.call_bound, published_memory(v.memory, rep)),
+            _ => {
+                let reason = match &v.ending {
+                    EndingVerdict::Unproved(w) => Some(w.reason),
+                    _ => None,
+                };
+                (
+                    PublishedEndingVerdict::Unproved {
+                        reason,
+                        verify_error: outcome.verify_error.cloned(),
+                    },
+                    CallBound::Unbounded,
+                    MemoryVerdict::Unbounded,
+                )
+            }
+        };
+        let proved_total = matches!(ending, PublishedEndingVerdict::AlwaysEnds { .. });
+        let static_b = match memory {
+            MemoryVerdict::StaticBytes(b) => Some(b),
+            _ => None,
+        };
+        self.verified_callees
+            .insert(def_id, (proved_total, static_b));
+        self.def_to_scc
+            .insert(def_id, (outcome.scc_id, outcome.dag_node));
+        self.table.defs.insert(
+            def_id,
+            CompiledRecEffect {
+                def_id,
+                name: v.name,
+                scc_id: outcome.scc_id,
+                dag_effects_node: outcome.dag_node,
+                ending,
+                call_bound,
+                memory,
+                cert_digest: outcome.report.map(|r| r.digest),
+                verified_report: outcome.report.cloned(),
+            },
+        );
+        self.table.def_order.push(def_id);
+    }
+}
+
+struct SccOutcome<'a> {
+    scc_id: u32,
+    dag_node: CompileNodeId,
+    report: Option<&'a VerifiedTerminationReport>,
+    verify_error: Option<&'a TerminationVerifyError>,
 }
 
 fn verify_cert_fail_closed(
@@ -153,6 +173,7 @@ fn bind_verified_endings(
     verdicts: &[&DefTerminationVerdict],
     cert: &TerminationCert,
     rep: &VerifiedTerminationReport,
+    interner: Option<&Interner>,
 ) -> Result<Vec<PublishedEndingVerdict>, TerminationVerifyError> {
     if members.len() != verdicts.len() {
         return Err(TerminationVerifyError::SccBindingMismatch {
@@ -164,16 +185,18 @@ fn bind_verified_endings(
             detail: "certificate scc_id does not match target SCC",
         });
     }
-    if rep.member_count != members.len() {
+    if rep.member_count != members.len() || cert.scc.members.len() != members.len() {
         return Err(TerminationVerifyError::SccBindingMismatch {
             detail: "certificate member_count does not match target SCC",
         });
     }
+    check_member_identities_and_edges(members, verdicts, cert, interner)?;
     let mut endings = Vec::with_capacity(verdicts.len());
     for v in verdicts {
-        let Some(ending) = match_verdict_to_proof(v, &cert.scc.proof, rep) else {
+        let Some(ending) = match_verdict_to_proof(v, members.len(), &cert.scc.proof, rep, interner)
+        else {
             return Err(TerminationVerifyError::SccBindingMismatch {
-                detail: "verdict ending or fuel does not match verified certificate proof",
+                detail: "verdict ending, fuel, or exhaust atom does not match verified certificate",
             });
         };
         endings.push(ending);
@@ -181,14 +204,62 @@ fn bind_verified_endings(
     Ok(endings)
 }
 
+fn check_member_identities_and_edges(
+    members: &[DefId],
+    verdicts: &[&DefTerminationVerdict],
+    cert: &TerminationCert,
+    interner: Option<&Interner>,
+) -> Result<(), TerminationVerifyError> {
+    let mut local_idx: FastHashMap<DefId, u32> = FastHashMap::default();
+    for (idx, (&def_id, v)) in members.iter().zip(verdicts.iter()).enumerate() {
+        if v.def_id != def_id {
+            return Err(TerminationVerifyError::SccBindingMismatch {
+                detail: "verdict DefId disagrees with target SCC member order",
+            });
+        }
+        if let Some(int) = interner
+            && int.resolve(v.name) != Some(cert.scc.members[idx].name.as_str())
+        {
+            return Err(TerminationVerifyError::SccBindingMismatch {
+                detail: "certificate member name disagrees with target SCC member",
+            });
+        }
+        local_idx.insert(def_id, idx as u32);
+    }
+    let mut expected_edges: Vec<(u32, u32)> = Vec::new();
+    for v in verdicts {
+        for g in &v.size_change_graphs {
+            if let (Some(&u), Some(&w)) = (local_idx.get(&g.caller), local_idx.get(&g.callee)) {
+                expected_edges.push((u, w));
+            }
+        }
+    }
+    let mut actual_edges: Vec<(u32, u32)> = cert
+        .scc
+        .call_edges
+        .iter()
+        .map(|e| (e.caller, e.callee))
+        .collect();
+    expected_edges.sort_unstable();
+    actual_edges.sort_unstable();
+    if expected_edges != actual_edges {
+        return Err(TerminationVerifyError::SccBindingMismatch {
+            detail: "certificate intra-SCC call edges disagree with target SCC",
+        });
+    }
+    Ok(())
+}
+
 fn match_verdict_to_proof(
     v: &DefTerminationVerdict,
+    member_count: usize,
     proof: &TerminationProofWitness,
     rep: &VerifiedTerminationReport,
+    interner: Option<&Interner>,
 ) -> Option<PublishedEndingVerdict> {
     match (&v.ending, proof, rep.grade, rep.verified_always_ends) {
         (EndingVerdict::AlwaysEnds(pk), p, Grade::Proved, true)
-            if proof_kind_matches_witness(pk, p) =>
+            if proof_kind_matches_witness(pk, p, member_count) =>
         {
             Some(PublishedEndingVerdict::AlwaysEnds {
                 proof_kind: pk.clone(),
@@ -198,15 +269,21 @@ fn match_verdict_to_proof(
         (
             EndingVerdict::FuelBounded { fuel, exhaust_atom },
             TerminationProofWitness::FuelBounded {
-                fuel: cert_fuel, ..
+                fuel: cert_fuel,
+                exhaust_atom: cert_atom,
             },
             Grade::Checked,
             false,
-        ) if *fuel == *cert_fuel => Some(PublishedEndingVerdict::FuelBounded {
-            fuel: *cert_fuel,
-            exhaust_atom: *exhaust_atom,
-            cert_digest: rep.digest,
-        }),
+        ) if *fuel == *cert_fuel
+            && interner
+                .is_none_or(|int| int.resolve(*exhaust_atom) == Some(cert_atom.as_str())) =>
+        {
+            Some(PublishedEndingVerdict::FuelBounded {
+                fuel: *cert_fuel,
+                exhaust_atom: *exhaust_atom,
+                cert_digest: rep.digest,
+            })
+        }
         _ => None,
     }
 }
@@ -214,32 +291,47 @@ fn match_verdict_to_proof(
 fn proof_kind_matches_witness(
     kind: &TerminationProofKind,
     witness: &TerminationProofWitness,
+    member_count: usize,
 ) -> bool {
-    matches!(
-        (kind, witness),
+    match (kind, witness) {
+        (TerminationProofKind::Acyclic, TerminationProofWitness::Acyclic) => true,
         (
-            TerminationProofKind::Acyclic,
-            TerminationProofWitness::Acyclic
-        ) | (
-            TerminationProofKind::StructuralDescent { .. },
-            TerminationProofWitness::StructuralDescent { .. }
-        ) | (
-            TerminationProofKind::NumericDescent { .. },
-            TerminationProofWitness::NumericDescent { .. }
-        ) | (
-            TerminationProofKind::FiniteCombinator { .. },
-            TerminationProofWitness::FiniteCombinator { .. }
-        ) | (
-            TerminationProofKind::BoundedLoop { .. },
-            TerminationProofWitness::BoundedLoop { .. }
-        ) | (
-            TerminationProofKind::Lexicographic { .. },
-            TerminationProofWitness::LexicographicRank { .. }
-        ) | (
+            TerminationProofKind::StructuralDescent { param_index, .. },
+            TerminationProofWitness::StructuralDescent { member_param },
+        ) => *param_index as u32 == *member_param,
+        (
+            TerminationProofKind::NumericDescent {
+                param_index,
+                lower_bound,
+                ..
+            },
+            TerminationProofWitness::NumericDescent {
+                member_param,
+                lower_bound: cert_lb,
+            },
+        ) => *param_index as u32 == *member_param && cert_lb <= lower_bound,
+        (
+            TerminationProofKind::FiniteCombinator { combinator_count },
+            TerminationProofWitness::FiniteCombinator { sites },
+        ) => sites.len() == (*combinator_count).max(1),
+        (
+            TerminationProofKind::BoundedLoop { loop_count, .. },
+            TerminationProofWitness::BoundedLoop { loops },
+        ) => !loops.is_empty() && loops.len() >= *loop_count,
+        (
+            TerminationProofKind::Lexicographic { levels },
+            TerminationProofWitness::LexicographicRank {
+                levels: cert_levels,
+            },
+        ) => cert_levels.len() == levels.len(),
+        (
             TerminationProofKind::ExplicitMeasure { .. },
-            TerminationProofWitness::ExplicitMeasure { .. }
-        )
-    )
+            TerminationProofWitness::ExplicitMeasure {
+                member_measures, ..
+            },
+        ) => member_measures.len() == member_count,
+        _ => false,
+    }
 }
 
 fn published_memory(raw: MemoryVerdict, rep: &VerifiedTerminationReport) -> MemoryVerdict {

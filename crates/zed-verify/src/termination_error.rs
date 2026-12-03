@@ -113,6 +113,12 @@ pub enum TerminationVerifyError {
         /// Mismatch detail.
         detail: &'static str,
     },
+    /// Embedded Farkas witness relies on an unsatisfiable row or tautological self-premise.
+    #[error("vacuous linear obligation premise: {detail}")]
+    VacuousLinearPremise {
+        /// Rejection detail.
+        detail: &'static str,
+    },
     /// Embedded 3-opcode Farkas certificate failed independent replay.
     #[error("Farkas linear replay failed: {0}")]
     LinearReplayFailed(#[from] FarkasError),
@@ -178,6 +184,22 @@ pub enum TerminationVerifyError {
     /// Active cyclic call edge is not `Weak` or `Strict` at lexicographic level `level_idx`.
     #[error("lex level {level_idx} leaves cyclic call edge {edge_idx} unranked")]
     LexUnrankedEdge {
+        /// Level index.
+        level_idx: usize,
+        /// Call edge index.
+        edge_idx: usize,
+    },
+    /// Active cyclic call edge mixes structural and numeric domains at lexicographic level `level_idx`.
+    #[error("lex level {level_idx} mixes structural and numeric domains on edge {edge_idx}")]
+    LexDomainMismatch {
+        /// Level index.
+        level_idx: usize,
+        /// Call edge index.
+        edge_idx: usize,
+    },
+    /// Active numeric call edges on lexicographic level `level_idx` disagree on their well-founded floor.
+    #[error("lex level {level_idx} disagrees on numeric floor lower bound at edge {edge_idx}")]
+    LexFloorMismatch {
         /// Level index.
         level_idx: usize,
         /// Call edge index.
@@ -273,9 +295,21 @@ pub enum TerminationVerifyError {
         /// Independently computed minimum static stack bytes.
         required: u64,
     },
+    /// Claimed `StaticBytes(claimed)` was provided while `claim_preallocated` is `false`.
+    #[error("claimed static bytes {claimed} requires claim_preallocated = true")]
+    UnclaimedStaticBytes {
+        /// Claimed static byte bound.
+        claimed: u64,
+    },
     /// Certificate payload does not match the target SCC identity, member count, or proof category.
     #[error("certificate SCC binding mismatch: {detail}")]
     SccBindingMismatch {
+        /// Mismatch detail.
+        detail: &'static str,
+    },
+    /// Certificate obligations disagree with the independently inspected ZIR module.
+    #[error("termination certificate ZIR binding mismatch: {detail}")]
+    ZirBindingMismatch {
         /// Mismatch detail.
         detail: &'static str,
     },

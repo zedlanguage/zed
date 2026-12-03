@@ -8,6 +8,11 @@
 //! flags: every proof obligation, call-graph cycle property, linear decrease,
 //! and whole-SCC `@preallocated` static stack bound is re-checked from scratch.
 
+#[path = "termination_builders.rs"]
+mod builders;
+#[path = "termination_zir.rs"]
+mod zir;
+
 use zed_hash::Digest;
 use zed_num::Int;
 
@@ -22,10 +27,13 @@ pub use crate::termination_codec::{
 };
 pub use crate::termination_decode::decode_termination_cert;
 pub use crate::termination_error::TerminationVerifyError;
-pub use crate::termination_linear::{
+pub use builders::{
     build_constant_halving_witness, build_constant_halving_witness_with_floor,
-    build_linear_decrease_witness, build_measure_decrease_witness, build_measure_floor_witness,
+    build_guarded_halving_witness, build_guarded_linear_decrease_witness,
+    build_halving_as_linear_decrease_witness, build_linear_decrease_witness,
+    build_measure_decrease_witness, build_measure_floor_witness, build_weak_non_increase_witness,
 };
+pub use zir::verify_termination_cert_against_zir;
 
 /// Parameter size-change relation carried on an intra-SCC call edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +105,27 @@ pub enum NumericEdgeWitness {
         /// Farkas witness entailing `-x[0] + divisor * x[1] <= 0`.
         decrease: LinearObligationWitness,
     },
+    /// Proves `x >= lower_bound` (`-x <= -lower_bound`) and weak non-increase `y <= x` (`-x + y <= 0`).
+    WeakNonIncrease {
+        /// Verified finite integer lower bound establishing well-foundedness.
+        lower_bound: Int,
+        /// Farkas witness entailing `-x[0] <= -lower_bound`.
+        floor: LinearObligationWitness,
+        /// Farkas witness entailing `-x[0] + x[1] <= 0`.
+        non_increase: LinearObligationWitness,
+    },
+}
+
+impl NumericEdgeWitness {
+    /// Returns the claimed integer floor lower bound for this numeric witness.
+    #[must_use]
+    pub const fn lower_bound(&self) -> &Int {
+        match self {
+            Self::LinearDecrease { lower_bound, .. }
+            | Self::ConstantHalving { lower_bound, .. }
+            | Self::WeakNonIncrease { lower_bound, .. } => lower_bound,
+        }
+    }
 }
 
 /// Numeric Farkas decrease witness bound strictly to one `(src_param -> dst_param)`

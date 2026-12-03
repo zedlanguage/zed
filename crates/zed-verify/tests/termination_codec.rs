@@ -3,13 +3,16 @@
 //! rejection tests for `TerminationCert` (`R4-02a/term-verify`).
 
 use zed_num::Int;
+use zed_verify::termination::{
+    build_guarded_halving_witness, build_guarded_linear_decrease_witness,
+    build_weak_non_increase_witness,
+};
 use zed_verify::{
     AffineMeasure, CertError, FarkasCert, FarkasStep, KIND_TERMINATION_CERT, LexLevelSpec,
     LinearIneq, LinearObligationWitness, LinearProblem, LoopWitnessKind, MeasureCallWitness,
     NumericEdgeWitness, SlotNumericWitness, TermCallEdge, TermEdgeOrigin, TermSizeEdge,
     TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, VarDomain, build_constant_halving_witness, build_linear_decrease_witness,
-    decode_termination_cert, encode_termination_cert,
+    TerminationSccCert, VarDomain, decode_termination_cert, encode_termination_cert,
 };
 
 fn minimal_acyclic_bytes() -> Vec<u8> {
@@ -199,7 +202,7 @@ fn codec_rejects_oom_count_bombs_invalid_utf8_and_unknown_tags() {
             numeric_witnesses: vec![SlotNumericWitness {
                 src_param: 0,
                 dst_param: 0,
-                witness: build_constant_halving_witness(2),
+                witness: build_guarded_halving_witness(2, &Int::one(), &Int::from(2)),
             }],
         }],
         proof: TerminationProofWitness::LexicographicRank {
@@ -251,7 +254,11 @@ fn codec_rejects_oom_count_bombs_invalid_utf8_and_unknown_tags() {
                     initialized: true,
                     not_shadowed: true,
                     floor_bound: Int::zero(),
-                    witness: Box::new(build_linear_decrease_witness(&Int::zero(), &Int::one())),
+                    witness: Box::new(build_guarded_linear_decrease_witness(
+                        &Int::zero(),
+                        &Int::one(),
+                        &Int::one(),
+                    )),
                 },
                 LoopWitnessKind::FiniteFix {
                     height: zed_verify::FixHeightWitness::FiniteDomain { max_height: 4 },
@@ -307,10 +314,18 @@ fn codec_rejects_oom_count_bombs_invalid_utf8_and_unknown_tags() {
                 witness: NumericEdgeWitness::ConstantHalving {
                     divisor: 2,
                     lower_bound: Int::one(),
-                    floor: build_linear_decrease_witness(&Int::one(), &Int::one())
-                        .into_floor_for_test(),
-                    decrease: build_linear_decrease_witness(&Int::one(), &Int::one())
-                        .into_floor_for_test(),
+                    floor: build_guarded_linear_decrease_witness(
+                        &Int::one(),
+                        &Int::from(2),
+                        &Int::one(),
+                    )
+                    .into_floor_for_test(),
+                    decrease: build_guarded_linear_decrease_witness(
+                        &Int::one(),
+                        &Int::from(2),
+                        &Int::one(),
+                    )
+                    .into_floor_for_test(),
                 },
             }],
         }],
@@ -321,7 +336,7 @@ fn codec_rejects_oom_count_bombs_invalid_utf8_and_unknown_tags() {
     big_div_cert.scc.call_edges[0].numeric_witnesses = vec![SlotNumericWitness {
         src_param: 0,
         dst_param: 0,
-        witness: build_constant_halving_witness(2),
+        witness: build_guarded_halving_witness(2, &Int::one(), &Int::from(2)),
     }];
     assert!(decode_termination_cert(&encode_termination_cert(&big_div_cert)).is_ok());
 
@@ -384,11 +399,22 @@ fn codec_rejects_oom_count_bombs_invalid_utf8_and_unknown_tags() {
                     },
                 ],
                 is_tail_call: true,
-                numeric_witnesses: vec![SlotNumericWitness {
-                    src_param: 0,
-                    dst_param: 1,
-                    witness: build_constant_halving_witness(2),
-                }],
+                numeric_witnesses: vec![
+                    SlotNumericWitness {
+                        src_param: 0,
+                        dst_param: 1,
+                        witness: build_guarded_halving_witness(2, &Int::one(), &Int::from(2)),
+                    },
+                    SlotNumericWitness {
+                        src_param: 1,
+                        dst_param: 1,
+                        witness: build_weak_non_increase_witness(
+                            &Int::zero(),
+                            &Int::one(),
+                            &Int::zero(),
+                        ),
+                    },
+                ],
             }],
             proof: TerminationProofWitness::LexicographicRank {
                 levels: vec![
@@ -442,7 +468,11 @@ fn codec_rejects_oom_count_bombs_invalid_utf8_and_unknown_tags() {
                         initialized: true,
                         not_shadowed: true,
                         floor_bound: Int::zero(),
-                        witness: Box::new(build_linear_decrease_witness(&Int::zero(), &Int::one())),
+                        witness: Box::new(build_guarded_linear_decrease_witness(
+                            &Int::zero(),
+                            &Int::one(),
+                            &Int::one(),
+                        )),
                     },
                     LoopWitnessKind::FiniteFix {
                         height: zed_verify::FixHeightWitness::FiniteDomain { max_height: 4 },
@@ -508,7 +538,9 @@ trait FloorExtract {
 impl FloorExtract for NumericEdgeWitness {
     fn into_floor_for_test(self) -> LinearObligationWitness {
         match self {
-            Self::LinearDecrease { floor, .. } | Self::ConstantHalving { floor, .. } => floor,
+            Self::LinearDecrease { floor, .. }
+            | Self::ConstantHalving { floor, .. }
+            | Self::WeakNonIncrease { floor, .. } => floor,
         }
     }
 }

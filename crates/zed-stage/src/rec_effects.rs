@@ -9,11 +9,14 @@
 //! [`PublishedEndingVerdict::AlwaysEnds`] or [`MemoryVerdict::StaticBytes`] may
 //! be published onto [`CompileDag`].
 
+#[path = "rec_effects_guards.rs"]
+pub(crate) mod guards;
+
 use zed_check::{
     CallBound, CycleWitnessReason, DefTerminationVerdict, MemoryVerdict, TerminationProofKind,
     TypedUnit, check_unit, standard_prelude_with_collections,
 };
-use zed_hash::{Digest, FastHashMap};
+use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::{FileId, Span};
@@ -279,6 +282,12 @@ pub fn publish_rec_effects_from_typed(
     let decl_info = scan_callable_decls(ast, top_decls, resolved, typed, interner);
     let scc_groups = group_verdicts_into_sccs(typed.termination_table());
     let existing = map_defs_to_existing_effects_nodes(dag);
+    let neg_defs: FastHashSet<DefId> = typed
+        .rec_summary()
+        .non_total_calls
+        .iter()
+        .filter_map(|s| s.enclosing_def)
+        .collect();
 
     let mut state = PublishState::new();
     for (raw_idx, members) in scc_groups.into_iter().enumerate() {
@@ -298,9 +307,10 @@ pub fn publish_rec_effects_from_typed(
             decl_info: &decl_info,
             interner,
             verified_callees: &state.verified_callees,
+            neg_defs: &neg_defs,
         };
         let cert = build_scc_termination_cert(&build_ctx, scc_id, &members);
-        state.publish_scc(scc_id, dag_node, members, &verdicts, cert);
+        state.publish_scc(scc_id, dag_node, members, &verdicts, cert, Some(interner));
     }
 
     publish_euler_ops(typed, &decl_info, &state.def_to_scc, &mut state.table);
@@ -327,6 +337,33 @@ pub fn publish_external_scc_cert(
     let dag_node = ensure_scc_effects_node(dag, scc_id, &members, &existing, span);
     let mut state = PublishState::new();
     std::mem::swap(&mut state.table, table);
-    state.publish_scc(scc_id, dag_node, members, verdicts, Some(cert));
+    state.publish_scc(scc_id, dag_node, members, verdicts, Some(cert), None);
+    std::mem::swap(&mut state.table, table);
+}
+
+/// Fail-closed entry point for publishing an externally supplied [`TerminationCert`]
+/// with full `interner`-backed member-name and `exhaust_atom` identity binding.
+pub fn publish_external_scc_cert_checked(
+    table: &mut RecEffectsTable,
+    dag: &mut CompileDag,
+    scc_id: u32,
+    members: Vec<DefId>,
+    verdicts: &[&DefTerminationVerdict],
+    cert: TerminationCert,
+    interner: &Interner,
+) {
+    let span = verdicts.first().map_or_else(Span::synthetic, |v| v.span);
+    let existing = map_defs_to_existing_effects_nodes(dag);
+    let dag_node = ensure_scc_effects_node(dag, scc_id, &members, &existing, span);
+    let mut state = PublishState::new();
+    std::mem::swap(&mut state.table, table);
+    state.publish_scc(
+        scc_id,
+        dag_node,
+        members,
+        verdicts,
+        Some(cert),
+        Some(interner),
+    );
     std::mem::swap(&mut state.table, table);
 }

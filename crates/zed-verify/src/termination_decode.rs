@@ -288,6 +288,11 @@ fn read_numeric_witness(r: &mut Reader<'_>) -> Result<NumericEdgeWitness, CertEr
             floor: read_linear_obligation(r)?,
             decrease: read_linear_obligation(r)?,
         }),
+        2 => Ok(NumericEdgeWitness::WeakNonIncrease {
+            lower_bound: r.int()?,
+            floor: read_linear_obligation(r)?,
+            non_increase: read_linear_obligation(r)?,
+        }),
         tag => Err(bad_tag(offset, tag)),
     }
 }

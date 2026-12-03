@@ -2,21 +2,27 @@
 //! Hardware-PMU `1x`-vs-`8x` scaling benchmarks for `zed_verify::termination`:
 //! 1. BKN07 mutual-SCC lexicographic ranking verification (`O(n)`, `MustAllocate`).
 //! 2. `TerminationCert` encode + decode + Farkas `ExplicitMeasure` verification (`O(n)`, `MustAllocate`).
-//! 3. Quadratic `O(n^2)` negative control proving `check_scaling` rejects superlinear blowup.
+//! 3. `BytesExpectation::ExpectZero` negative control & positive zero-alloc check.
+//! 4. Quadratic `O(n^2)` negative control proving `check_scaling` rejects superlinear blowup.
 
 use std::hint::black_box;
 
 use zed_benchkit::{
     BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    check_scaling,
+    WorkExpectation, check_scaling,
 };
+use zed_intern::Interner;
 use zed_num::Int;
+use zed_span::Span;
+use zed_verify::termination::verify_termination_cert_against_zir;
 use zed_verify::{
-    AffineMeasure, Grade, LexLevelSpec, MeasureCallWitness, TermCallEdge, TermEdgeOrigin,
+    AffineMeasure, FarkasCert, FarkasStep, Grade, LexLevelSpec, LinearIneq,
+    LinearObligationWitness, LinearProblem, MeasureCallWitness, TermCallEdge, TermEdgeOrigin,
     TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, build_measure_decrease_witness, build_measure_floor_witness,
-    decode_termination_cert, encode_termination_cert, verify_termination_cert,
+    TerminationSccCert, VarDomain, decode_termination_cert, encode_termination_cert,
+    verify_termination_cert,
 };
+use zed_zir::{ApplyTarget, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ZirModule, ZirType};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -77,8 +83,37 @@ fn build_measure_ring_cert(n: usize) -> TerminationCert {
         terms: vec![(0, Int::one())],
         constant: Int::zero(),
     };
-    let floor = build_measure_floor_witness(&aff, 1);
-    let dec = build_measure_decrease_witness(&aff, 1, &aff, 1);
+    let floor = LinearObligationWitness {
+        problem: LinearProblem {
+            domains: vec![VarDomain::Int],
+            premises: vec![LinearIneq::from_pairs(&[(0, -1)], -1)],
+            goal: Some(LinearIneq::from_pairs(&[(0, -1)], 0)),
+        },
+        cert: FarkasCert {
+            steps: vec![
+                FarkasStep::Premise(0),
+                FarkasStep::NegatedGoal,
+                FarkasStep::add_scaled(Int::one(), 0, Int::one(), 1),
+            ],
+        },
+    };
+    let dec = LinearObligationWitness {
+        problem: LinearProblem {
+            domains: vec![VarDomain::Int, VarDomain::Int],
+            premises: vec![
+                LinearIneq::from_pairs(&[(0, -1), (1, 1)], -1),
+                LinearIneq::from_pairs(&[(0, 1), (1, -1)], 1),
+            ],
+            goal: Some(LinearIneq::from_pairs(&[(0, -1), (1, 1)], -1)),
+        },
+        cert: FarkasCert {
+            steps: vec![
+                FarkasStep::Premise(0),
+                FarkasStep::NegatedGoal,
+                FarkasStep::add_scaled(Int::one(), 0, Int::one(), 1),
+            ],
+        },
+    };
 
     for i in 0..n {
         members.push(TerminationMemberSpec {
@@ -118,6 +153,46 @@ fn build_measure_ring_cert(n: usize) -> TerminationCert {
     })
 }
 
+fn build_zir_ring_fixture(n: usize) -> (TerminationCert, ZirModule, Interner) {
+    let cert = build_lex_ring_cert(n);
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let any_f = EdgeFact::typed(ZirType::Unknown);
+    let mut funcs = Vec::with_capacity(n);
+    for i in 0..n {
+        let sym = interner.intern(&format!("ring_fn_{i}"));
+        let res = b.begin_function(sym, &[ParamSpec::new(any_f.clone())], true, sp);
+        assert!(res.is_ok());
+        if let Ok(entry) = res {
+            funcs.push(entry);
+        }
+    }
+    for i in 0..n {
+        let (_, body, ref ps) = funcs[i];
+        let next_fid = funcs[(i + 1) % n].0;
+        let arg = if i + 1 == n {
+            let sub = b.emit_prim(body, PrimOp::AtomPayload, &[ps[0]], any_f.clone(), sp);
+            assert!(sub.is_ok());
+            sub.map_or(ps[0], |(_, v)| v)
+        } else {
+            ps[0]
+        };
+        let app = b.emit_apply(
+            body,
+            ApplyTarget::Direct(next_fid),
+            &[arg],
+            std::slice::from_ref(&any_f),
+            sp,
+        );
+        assert!(app.is_ok());
+        if let Ok((_, outs)) = app {
+            assert!(b.set_region_results(body, &outs).is_ok());
+        }
+    }
+    (cert, b.finish(), interner)
+}
+
 fn assert_linear_scaling(report: &ScalingReport) {
     eprintln!(
         "{}: work={:.2}x ({} -> {}) bytes={:?} ({:?} -> {:?}) metric={:?}",
@@ -129,6 +204,14 @@ fn assert_linear_scaling(report: &ScalingReport) {
         report.bytes_small,
         report.bytes_large,
         report.metric,
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} failed linear work expectation (min 4.0x, got {:.2}x)",
+        report.name,
+        report.work_ratio,
     );
     assert!(
         !report.above_preferred && report.work_ratio <= PREFERRED_RATIO,
@@ -187,6 +270,54 @@ fn termination_verify_linear_scaling_and_negative_control() -> Result<(), Box<dy
         },
     )?;
     assert_linear_scaling(&codec_meas_rep);
+
+    let zir_bound_rep = check_scaling(
+        "term_verify_zir_bound_ring",
+        64,
+        3,
+        build_zir_ring_fixture,
+        |(cert, module, interner)| {
+            let rep = verify_termination_cert_against_zir(cert, module, interner);
+            assert!(rep.is_ok());
+            black_box(rep)
+        },
+    )?;
+    assert_linear_scaling(&zir_bound_rep);
+
+    // Explicit ExpectZero negative control: allocating report MUST fail ExpectZero,
+    // while a genuine zero-alloc linear scan MUST pass ExpectZero!
+    assert!(
+        lex_rep.assert_bytes(BytesExpectation::ExpectZero).is_err(),
+        "ExpectZero must reject an allocating verification benchmark"
+    );
+    let zero_alloc_rep = check_scaling(
+        "term_verify_zero_alloc_control",
+        2048,
+        3,
+        |n| (0..n).map(|i| i as u64).collect::<Vec<_>>(),
+        |xs| {
+            let mut acc = 0u64;
+            for &x in xs {
+                acc = acc.wrapping_add(x.rotate_left(3));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        zero_alloc_rep
+            .assert_bytes(BytesExpectation::ExpectZero)
+            .is_ok(),
+        "zero-alloc control unexpectedly allocated bytes: {:?} -> {:?}",
+        zero_alloc_rep.bytes_small,
+        zero_alloc_rep.bytes_large,
+    );
+    assert!(
+        zero_alloc_rep
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "zero-alloc control work_ratio {:.2}x failed linear bound",
+        zero_alloc_rep.work_ratio,
+    );
 
     // Explicit quadratic negative control: verifies check_scaling rejects O(n^2) (~64x).
     let quad_res = check_scaling(
