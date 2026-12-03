@@ -217,7 +217,7 @@ fn cov_verify_guards_purity_cache_and_unique_prune_edges() -> Res {
     assert!(proved_nonzero_int(&m, &ridx, ps[2]).is_none());
     assert!(proved_nonzero_int(&m, &ridx, alen1).is_some());
     assert!(proved_nonzero_int(&m, &ridx, alen0).is_none());
-    assert!(proved_nonzero_int(&m, &ridx, rlen_pos).is_none());
+    assert_eq!(proved_nonzero_int(&m, &ridx, rlen_pos), Some(Int::from(6)));
     assert!(proved_nonzero_int(&m, &ridx, rlen_empty).is_none());
     assert!(is_pure_total_node(&m, &ridx, lp_n));
     assert!(value_non_atom_pure(&m, &ridx, alen1));

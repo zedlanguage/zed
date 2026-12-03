@@ -151,7 +151,7 @@ fn collection_rules_emptiness_and_printing_edges() -> TestRes {
     let bm_fin = a.bounded_morphism(i0_2, i0_5, a.bool_ty, true);
     assert_eq!(
         format_type(&a, &interner, bm_fin),
-        "Map(int[0..=2] .. int[0..=5], bool)"
+        "int[0..=2] .. int[0..=5] -> bool"
     );
     let u_rng = a.union([r_open, a.bool_ty]);
     assert!(format_type(&a, &interner, u_rng).contains("Range(int)"));

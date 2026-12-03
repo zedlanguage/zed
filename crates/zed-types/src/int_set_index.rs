@@ -5,7 +5,8 @@ use zed_domains::{Bound, Congruence, IntDomain, Interval};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::{Int, Rat, floor_div};
 
-use crate::int_set::{IntSpan, merge_int_spans};
+use crate::int_set::{IntSpan, merge_int_spans, spans_contain};
+use crate::int_set_cover::covers_all_sorted_indexed;
 
 pub(crate) struct SpanCongEntry {
     pub(crate) span: IntSpan,
@@ -107,10 +108,14 @@ impl SpanCongTree {
     }
 }
 
+const HEAVY_BOUNDED_MOD_MIN_RESIDUES: usize = 4;
+
 pub(crate) struct NegCongIndex {
     pub(crate) by_cong: FastHashMap<Congruence, Vec<IntSpan>>,
     unbounded_by_mod: Vec<(Int, FastHashSet<Int>)>,
     pub(crate) unbounded_congs: Vec<Congruence>,
+    bounded_heavy_by_mod: Vec<(Int, FastHashMap<Int, Vec<IntSpan>>)>,
+    bounded_light_tree: SpanCongTree,
     pub(crate) bounded_tree: SpanCongTree,
 }
 
@@ -131,10 +136,15 @@ impl NegCongIndex {
         let mut unbounded_map: FastHashMap<Int, FastHashSet<Int>> = FastHashMap::default();
         let mut unbounded_congs = Vec::new();
         let mut bounded_entries = Vec::new();
+        let mut bounded_mod_map: FastHashMap<Int, FastHashMap<Int, Vec<IntSpan>>> =
+            FastHashMap::default();
         for c in order {
             if let Some(spans) = by_cong.get_mut(&c) {
                 merge_int_spans(spans);
-                if spans.len() == 1 && spans[0].lo == Bound::NegInf && spans[0].hi == Bound::PosInf
+                if !c.modulus.is_zero()
+                    && spans.len() == 1
+                    && spans[0].lo == Bound::NegInf
+                    && spans[0].hi == Bound::PosInf
                 {
                     unbounded_map
                         .entry(c.modulus.clone())
@@ -148,12 +158,19 @@ impl NegCongIndex {
                             cong: c.clone(),
                         });
                     }
+                    bounded_mod_map
+                        .entry(c.modulus.clone())
+                        .or_default()
+                        .insert(c.residue.clone(), spans.clone());
                 }
             }
         }
         let mut unbounded_by_mod: Vec<(Int, FastHashSet<Int>)> =
             unbounded_map.into_iter().collect();
         unbounded_by_mod.sort_by(|a, b| {
+            if a.1.len() == b.1.len() {
+                return a.0.cmp(&b.0);
+            }
             let lhs = b.1.len() as u128;
             let rhs = a.1.len() as u128;
             Int::from(lhs)
@@ -161,10 +178,13 @@ impl NegCongIndex {
                 .cmp(&Int::from(rhs).mul(&b.0))
                 .then_with(|| a.0.cmp(&b.0))
         });
+        let (bounded_heavy_by_mod, light_entries) = split_bounded_mod_map(bounded_mod_map);
         Self {
             by_cong,
             unbounded_by_mod,
             unbounded_congs,
+            bounded_heavy_by_mod,
+            bounded_light_tree: SpanCongTree::new(light_entries),
             bounded_tree: SpanCongTree::new(bounded_entries),
         }
     }
@@ -178,50 +198,55 @@ impl NegCongIndex {
                 return true;
             }
         }
-        self.bounded_tree.any_contains(x)
+        for (m, res_map) in &self.bounded_heavy_by_mod {
+            if x.rem_positive(m)
+                .ok()
+                .and_then(|r| res_map.get(&r))
+                .is_some_and(|spans| spans_contain(spans, x))
+            {
+                return true;
+            }
+        }
+        self.bounded_light_tree.any_contains(x)
     }
 
     /// Checks whether every sorted, deduplicated integer in `uncovered` is
-    /// covered by `self`, switching to residue-driven `O(1)` lookup per
-    /// congruence whenever `residues.len() * (1 + span_width / m) <= |rem|`.
+    /// covered by `self` using prefix small-LCM tables, arithmetic-progression
+    /// `egcd` index stepping, and a modulus-grouped bounded sweep-line.
     pub(crate) fn covers_all_sorted(&self, uncovered: &[&Int]) -> bool {
-        if uncovered.is_empty() {
-            return true;
-        }
-        if self.unbounded_by_mod.is_empty() {
-            return uncovered.iter().all(|x| self.bounded_tree.any_contains(x));
-        }
-        let x_min = uncovered[0];
-        let x_max = uncovered[uncovered.len() - 1];
-        let span_width = x_max.sub(x_min);
-        let mut rem: FastHashSet<&Int> = uncovered.iter().copied().collect();
-        for (m, residues) in &self.unbounded_by_mod {
-            if rem.is_empty() {
-                return true;
-            }
-            let steps_per_res = floor_div(&span_width, m)
-                .unwrap_or_default()
-                .add(&Int::one());
-            let res_work = steps_per_res.mul(&Int::from(residues.len() as u64));
-            if res_work <= Int::from(rem.len() as u64) {
-                for r in residues {
-                    let offset = r.sub(x_min).rem_positive(m).unwrap_or_default();
-                    let mut cand = x_min.add(&offset);
-                    while cand <= *x_max {
-                        rem.remove(&cand);
-                        cand = cand.add(m);
-                    }
-                }
-            } else {
-                rem.retain(|x| {
-                    !x.rem_positive(m)
-                        .ok()
-                        .is_some_and(|r| residues.contains(&r))
-                });
-            }
-        }
-        rem.into_iter().all(|x| self.bounded_tree.any_contains(x))
+        covers_all_sorted_indexed(
+            uncovered,
+            &self.unbounded_by_mod,
+            &self.bounded_tree.entries,
+        )
     }
+}
+
+type BoundedModMap = FastHashMap<Int, FastHashMap<Int, Vec<IntSpan>>>;
+type BoundedHeavyByMod = Vec<(Int, FastHashMap<Int, Vec<IntSpan>>)>;
+
+fn split_bounded_mod_map(
+    bounded_mod_map: BoundedModMap,
+) -> (BoundedHeavyByMod, Vec<SpanCongEntry>) {
+    let mut bounded_heavy_by_mod = Vec::new();
+    let mut light_entries = Vec::new();
+    for (m, res_map) in bounded_mod_map {
+        if !m.is_zero() && res_map.len() >= HEAVY_BOUNDED_MOD_MIN_RESIDUES {
+            bounded_heavy_by_mod.push((m, res_map));
+        } else {
+            for (r, spans) in res_map {
+                let cong = Congruence::new(m.clone(), r);
+                for sp in spans {
+                    light_entries.push(SpanCongEntry {
+                        span: sp,
+                        cong: cong.clone(),
+                    });
+                }
+            }
+        }
+    }
+    bounded_heavy_by_mod.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    (bounded_heavy_by_mod, light_entries)
 }
 
 pub(crate) fn count_class_in_interval(lo: &Int, hi: &Int, m: &Int, r: &Int) -> Int {

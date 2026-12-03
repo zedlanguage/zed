@@ -75,12 +75,12 @@ fn try_map_reduce_one(
     let Some(orig_flags) = const_i64(module, idx, inputs[1]) else {
         return;
     };
+    if !is_identity_lambda(module, idx, r_in[2]) && (orig_flags & SCAN_STRATEGY_MASK) != 0 {
+        return;
+    }
     let fused_step =
         emit_fused_step_lambda(module, batch, rid, nid, r_in[2], inputs[2], sp_r, sp_n);
-    let mut raw_flags = orig_flags & !SCAN_FAST_OP_MASK;
-    if !is_identity_lambda(module, idx, r_in[2]) {
-        raw_flags &= !SCAN_STRATEGY_MASK;
-    }
+    let raw_flags = orig_flags & !SCAN_FAST_OP_MASK;
     let (_, flags_v) = batch.emit_const(
         module,
         rid,
@@ -277,11 +277,18 @@ pub(crate) fn const_i64(module: &ZirModule, idx: &ModuleIndex, vid: ValueId) -> 
     }
 }
 
-pub(crate) const fn is_collection_type(ty: &ZirType) -> bool {
-    matches!(
-        ty,
-        ZirType::Array(_) | ZirType::Map(_, _) | ZirType::Set(_) | ZirType::Range(_)
-    )
+pub(crate) fn is_collection_type(ty: &ZirType) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Array(_) | ZirType::Map(_, _) | ZirType::Set(_) | ZirType::Range(_) => {
+                return true;
+            }
+            ZirType::Union(arms) => stack.extend(arms.iter()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Returns `true` iff `ty` is a concrete non-atom type (cannot carry a failure atom).

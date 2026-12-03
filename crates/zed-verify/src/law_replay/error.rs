@@ -219,4 +219,12 @@ pub enum LawReplayError {
         /// Replayed law.
         law: AlgebraLawId,
     },
+    /// Output module retains a forged or conflicting multi-use `AliasClass::Unique` value.
+    #[error("step {step} output retains conflicting multi-use AliasClass::Unique on {value:?}")]
+    ForgedUniqueAlias {
+        /// Zero-based step index (or `cert.steps.len()` for final output check).
+        step: usize,
+        /// Value carrying the conflicting `AliasClass::Unique` annotation.
+        value: zed_zir::ValueId,
+    },
 }

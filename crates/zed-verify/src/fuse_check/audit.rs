@@ -125,16 +125,29 @@ pub(crate) fn check_function_signatures(
     Ok(())
 }
 
+/// Rejects any module containing conflicting multi-use `AliasClass::Unique` values.
+pub(crate) fn check_no_multi_use_unique(module: &ZirModule) -> Result<(), FuseCheckError> {
+    let mut multi_unique = find_multi_use_unique_values(module);
+    multi_unique.sort_unstable();
+    if let Some(&vid) = multi_unique.first() {
+        return Err(FuseCheckError::ForgedUniqueAlias { value: vid });
+    }
+    Ok(())
+}
+
 /// Runs full Perceus RC planning and static ownership balance verification on `module`.
 pub(crate) fn audit_rc_module(module: &ZirModule, after: bool) -> Result<(), FuseCheckError> {
     let plan = match plan_module_rc(module) {
         Ok(plan) => plan,
         Err(source) => return Err(FuseCheckError::RcImbalance { after, source }),
     };
-    match verify_rc_balance(module, &plan) {
-        Ok(()) => Ok(()),
-        Err(source) => Err(FuseCheckError::RcImbalance { after, source }),
+    if let Err(source) = verify_rc_balance(module, &plan) {
+        return Err(FuseCheckError::RcImbalance { after, source });
     }
+    if after {
+        check_no_multi_use_unique(module)?;
+    }
+    Ok(())
 }
 
 /// Audits `after` against `before`, `fusion`, and independent `replayed` result.
@@ -264,11 +277,6 @@ fn check_forged_unique_aliases(
                 return Err(FuseCheckError::ForgedUniqueAlias { value: av });
             }
         }
-    }
-    let mut multi_unique = find_multi_use_unique_values(after);
-    multi_unique.sort_by_key(|v| v.0);
-    if let Some(&vid) = multi_unique.first() {
-        return Err(FuseCheckError::ForgedUniqueAlias { value: vid });
     }
     Ok(())
 }

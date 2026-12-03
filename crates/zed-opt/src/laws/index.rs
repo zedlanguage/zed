@@ -51,6 +51,9 @@ impl ModuleIndex {
                             *slot = Some(rid);
                         }
                     });
+                    if matches!(node.kind, NodeKind::Return) {
+                        continue;
+                    }
                 }
                 for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                     inc_use(&mut use_counts, inp);

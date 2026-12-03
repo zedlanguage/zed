@@ -1,10 +1,14 @@
 //! Strict `O(n log n)` 1x-vs-8x scaling tests for `zed-types` union narrowing,
 //! `MatchTracker`, Maranget non-exponential `k`-tuple or-patterns, and witness
 //! synthesis (`R2-02` `union-narrow`).
+//!
+//! All `Interner`, `TypeArena`, and `PatArena` fixtures are built outside the
+//! measured window via [`check_scaling_fresh`].
 
-use std::hint::black_box;
-
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
+};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_types::{MatchTracker, PatArena, PatNode, TypeArena, format_witness};
@@ -18,11 +22,24 @@ fn assert_scaling(report: &ScalingReport) {
         report.name, report.work_ratio, report.work_small, report.work_large, report.bytes_ratio
     );
     assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x fell below linear minimum 4.0x",
+        report.name,
+        report.work_ratio
+    );
+    assert!(
         report.work_ratio <= PREFERRED_RATIO,
         "{} work ratio {:.2}x exceeded preferred {:.1}x",
         report.name,
         report.work_ratio,
         PREFERRED_RATIO
+    );
+    assert!(
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+        "{} CountingAllocator must observe heap allocations",
+        report.name
     );
     if let Some(br) = report.bytes_ratio {
         assert!(
@@ -43,13 +60,12 @@ fn assert_scaling(report: &ScalingReport) {
 #[test]
 fn union_narrow_o_n_log_n_scaling_suite() {
     // 1. k=64 vs 8k=512 nested tuple-of-or-patterns `((#zero|#one), ..., (#zero|#one))`:
-    // proves O(k) checking + O(k) witness synthesis on `((#zero|#one), ..., #zero)` with ZERO 2^k expansion!
-    let or_tuple_rep = check_scaling(
+    // proves O(k) checking + O(k) witness synthesis with zero setup inside timed closure.
+    let or_tuple_rep = check_scaling_fresh(
         "nested_tuple_or_patterns_no_2_pow_k",
         64,
         3,
-        |k| k,
-        |&k| {
+        |k| {
             let mut interner = Interner::new();
             let zero = interner.intern("zero");
             let one = interner.intern("one");
@@ -76,6 +92,17 @@ fn union_narrow_o_n_log_n_scaling_suite() {
                 full_elems.push(por);
             }
             let full_pat = pats.alloc(PatNode::Tuple(full_elems));
+            let mut miss_elems = or_nodes[..k - 1].to_vec();
+            miss_elems.push(pats.alloc(PatNode::Atom {
+                name: zero,
+                payload: None,
+            }));
+            let miss_pat = pats.alloc(PatNode::Tuple(miss_elems));
+            (
+                interner, arena, pats, bit, scrut, or_nodes, full_pat, miss_pat,
+            )
+        },
+        |(interner, mut arena, pats, bit, scrut, or_nodes, full_pat, miss_pat)| {
             let mut tracker = MatchTracker::new(&mut arena, scrut).unwrap();
             let snap = tracker.snapshot(&mut arena);
             let arm = tracker
@@ -98,13 +125,6 @@ fn union_narrow_o_n_log_n_scaling_suite() {
             }
             assert!(tracker.is_exhaustive(&mut arena).unwrap());
 
-            // Also verify non-exhaustive `((#zero|#one), ..., #zero)` produces exact witness!
-            let mut miss_elems = or_nodes[..k - 1].to_vec();
-            miss_elems.push(pats.alloc(PatNode::Atom {
-                name: zero,
-                payload: None,
-            }));
-            let miss_pat = pats.alloc(PatNode::Tuple(miss_elems));
             let mut miss_tracker = MatchTracker::new(&mut arena, scrut).unwrap();
             assert!(
                 miss_tracker
@@ -118,57 +138,75 @@ fn union_narrow_o_n_log_n_scaling_suite() {
                 .unwrap();
             let rendered = format_witness(&arena, &interner, &wits[0]);
             assert!(rendered.ends_with("#one)"));
-            black_box(rendered.len());
+            black_box((
+                interner,
+                arena,
+                pats,
+                or_nodes,
+                tracker,
+                miss_tracker,
+                rendered,
+            ))
         },
     )
     .unwrap();
     assert_scaling(&or_tuple_rep);
 
-    // 2. n vs 8n arms over an n-variant atom union.
-    let atoms_rep = check_scaling(
+    // 2. n vs 8n arms over an n-variant atom union (fixture built outside timed closure).
+    let atoms_rep = check_scaling_fresh(
         "match_tracker_n_atom_arms",
-        128,
+        256,
         3,
         |n| {
             let mut interner = Interner::new();
-            let syms: Vec<_> = (0..n).map(|i| interner.intern(&format!("a{i}"))).collect();
-            (interner, syms)
-        },
-        |(interner, syms)| {
             let mut arena = TypeArena::new();
-            let atoms: Vec<_> = syms.iter().map(|&s| arena.atom(s)).collect();
-            let scrut = arena.union(atoms);
             let mut pats = PatArena::new();
-            let mut tracker = MatchTracker::new(&mut arena, scrut).unwrap();
-            for (i, &s) in syms.iter().enumerate() {
-                let p = pats.alloc(PatNode::Atom {
+            let mut atoms = Vec::with_capacity(n);
+            let mut arm_pats = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = interner.intern(&format!("a{i}"));
+                atoms.push(arena.atom(s));
+                arm_pats.push(pats.alloc(PatNode::Atom {
                     name: s,
                     payload: None,
-                });
+                }));
+            }
+            let scrut = arena.union(atoms);
+            (arena, pats, scrut, arm_pats)
+        },
+        |(mut arena, pats, scrut, arm_pats)| {
+            let mut tracker = MatchTracker::new(&mut arena, scrut).unwrap();
+            for (i, &p) in arm_pats.iter().enumerate() {
                 let out = tracker.check_arm(&mut arena, &pats, i, p, false).unwrap();
                 assert!(out.reachable);
             }
             assert!(tracker.is_exhaustive(&mut arena).unwrap());
-            black_box(interner.len());
+            black_box((arena, pats, arm_pats, tracker))
         },
     )
     .unwrap();
     assert_scaling(&atoms_rep);
 
     // 3. n vs 8n non-contiguous integer literal arms (`0, 2, 4, ..., 2n`, then `_`).
-    let ints_rep = check_scaling(
+    let ints_rep = check_scaling_fresh(
         "match_tracker_n_noncontiguous_int_arms",
         512,
         3,
-        |n| n,
-        |&n| {
+        |n| {
             let mut arena = TypeArena::new();
             let int_ty = arena.int_ty;
             let mut pats = PatArena::new();
-            let mut tracker = MatchTracker::new(&mut arena, int_ty).unwrap();
+            let mut arm_pats = Vec::with_capacity(n);
             for i in 0..n {
                 let lit = arena.int_singleton(Int::from((i as i64) * 2));
-                let p = pats.alloc(PatNode::Exact(lit));
+                arm_pats.push(pats.alloc(PatNode::Exact(lit)));
+            }
+            let pwild = pats.alloc(PatNode::Wild);
+            (arena, pats, int_ty, arm_pats, pwild)
+        },
+        |(mut arena, pats, int_ty, arm_pats, pwild)| {
+            let mut tracker = MatchTracker::new(&mut arena, int_ty).unwrap();
+            for (i, &p) in arm_pats.iter().enumerate() {
                 assert!(
                     tracker
                         .check_arm(&mut arena, &pats, i, p, false)
@@ -176,56 +214,53 @@ fn union_narrow_o_n_log_n_scaling_suite() {
                         .reachable
                 );
             }
-            let pwild = pats.alloc(PatNode::Wild);
             assert!(
                 tracker
-                    .check_arm(&mut arena, &pats, n, pwild, false)
+                    .check_arm(&mut arena, &pats, arm_pats.len(), pwild, false)
                     .unwrap()
                     .reachable
             );
             assert!(tracker.is_exhaustive(&mut arena).unwrap());
-            black_box(arena.len());
+            black_box((arena, pats, arm_pats, tracker))
         },
     )
     .unwrap();
     assert_scaling(&ints_rep);
 
     // 4. n vs 8n arms over an n-variant atom-discriminated record union.
-    let recs_rep = check_scaling(
+    let recs_rep = check_scaling_fresh(
         "match_tracker_n_discriminated_record_arms",
-        128,
+        256,
         3,
         |n| {
             let mut interner = Interner::new();
             let tag = interner.intern("tag");
             let val = interner.intern("val");
-            let tags: Vec<_> = (0..n).map(|i| interner.intern(&format!("r{i}"))).collect();
-            (tag, val, tags)
-        },
-        |(tag, val, tags)| {
-            let (tag, val) = (*tag, *val);
             let mut arena = TypeArena::new();
             let int_ty = arena.int_ty;
-            let variants: Vec<_> = tags
-                .iter()
-                .map(|&t| {
-                    let ta = arena.atom(t);
-                    arena.record([(tag, ta), (val, int_ty)])
-                })
-                .collect();
-            let scrut = arena.union(variants);
             let mut pats = PatArena::new();
-            let mut tracker = MatchTracker::new(&mut arena, scrut).unwrap();
-            for (i, &t) in tags.iter().enumerate() {
+            let mut variants = Vec::with_capacity(n);
+            let mut arm_pats = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = interner.intern(&format!("r{i}"));
+                let ta = arena.atom(t);
+                variants.push(arena.record([(tag, ta), (val, int_ty)]));
                 let pt = pats.alloc(PatNode::Atom {
                     name: t,
                     payload: None,
                 });
                 let pw = pats.alloc(PatNode::Wild);
-                let pr = pats.alloc(PatNode::Record {
+                arm_pats.push(pats.alloc(PatNode::Record {
                     struct_ty: None,
                     fields: vec![(tag, pt), (val, pw)],
-                });
+                }));
+            }
+            let scrut = arena.union(variants);
+            (arena, pats, scrut, arm_pats)
+        },
+        |(mut arena, pats, scrut, arm_pats)| {
+            let mut tracker = MatchTracker::new(&mut arena, scrut).unwrap();
+            for (i, &pr) in arm_pats.iter().enumerate() {
                 assert!(
                     tracker
                         .check_arm(&mut arena, &pats, i, pr, false)
@@ -234,9 +269,32 @@ fn union_narrow_o_n_log_n_scaling_suite() {
                 );
             }
             assert!(tracker.is_exhaustive(&mut arena).unwrap());
-            black_box(arena.len());
+            black_box((arena, pats, arm_pats, tracker))
         },
     )
     .unwrap();
     assert_scaling(&recs_rep);
+    assert_quadratic_negative_control();
+}
+
+fn assert_quadratic_negative_control() {
+    let res = check_scaling(
+        "union_quadratic_negative_control",
+        128,
+        2,
+        |n| (0..n).map(|i| i as u64).collect::<Vec<_>>(),
+        |xs| {
+            let mut acc = 0u64;
+            for &a in xs {
+                for &b in xs {
+                    acc = acc.wrapping_add(a ^ b);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {res:?}"
+    );
 }

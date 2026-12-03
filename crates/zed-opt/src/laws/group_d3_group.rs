@@ -56,13 +56,18 @@ fn try_lookup_group_one(
     let g_in = module.node_inputs(grp_nid).unwrap_or(&[]).to_vec();
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
     let (sp_get, sp_grp) = (node_span(module, nid), node_span(module, grp_nid));
+    let Some(src_bucket_ty) = (g_in.len() == 2)
+        .then(|| group_source_bucket_type(module.edge_fact(g_in[0])))
+        .flatten()
+    else {
+        return;
+    };
     let eligible = !batch.is_dead(grp_nid)
         && module
             .nodes
             .get(grp_nid)
             .is_some_and(|n| n.region == rid && matches!(n.kind, NodeKind::Prim(PrimOp::Group)))
         && !idx.remap_of(module, grp_nid).is_some_and(|i| i.may_collide)
-        && g_in.len() == 2
         && is_pure_total_lambda_val(module, idx, g_in[1])
         && lambda_arity(module, idx, g_in[1]) == Some((1, 1))
         && value_non_atom_pure(module, idx, inputs[1])
@@ -70,7 +75,7 @@ fn try_lookup_group_one(
     if !eligible {
         return;
     }
-    let disc_fact = group_bucket_fact(&out_fact, module.edge_fact(g_in[0]));
+    let disc_fact = group_bucket_fact(&out_fact, src_bucket_ty);
     let pred_lam = emit_group_eq_pred(module, batch, rid, nid, g_in[1], inputs[1], sp_grp, sp_get);
     let (d_nid, d_val) = batch.emit_prim(
         module,
@@ -78,7 +83,7 @@ fn try_lookup_group_one(
         Some(nid),
         PrimOp::Discard,
         &[batch.resolve(g_in[0]), pred_lam],
-        disc_fact.clone(),
+        disc_fact,
         sp_get,
     );
     module.remaps.push(NodeRemapInfo {
@@ -89,9 +94,8 @@ fn try_lookup_group_one(
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,
     });
-    let guarded = emit_empty_guarded_discard(
-        module, batch, rid, nid, d_val, &disc_fact, out_fact, nf_sym, sp_get,
-    );
+    let guarded =
+        emit_empty_guarded_discard(module, batch, rid, nid, d_val, out_fact, nf_sym, sp_get);
     batch.substitute(outputs[0], guarded);
     batch.mark_dead(nid);
     batch.mark_dead(grp_nid);
@@ -117,21 +121,15 @@ fn emit_empty_guarded_discard(
     rid: RegionId,
     anchor: NodeId,
     d_val: ValueId,
-    disc_fact: &EdgeFact,
     out_fact: EdgeFact,
     nf_sym: SymId,
     span: Span,
 ) -> ValueId {
-    let len_op = if matches!(disc_fact.ty, ZirType::Set(_)) {
-        PrimOp::SetLen
-    } else {
-        PrimOp::MapLen
-    };
     let (_, d_len) = batch.emit_prim(
         module,
         rid,
         Some(anchor),
-        len_op,
+        PrimOp::MapLen,
         &[d_val],
         EdgeFact::typed(ZirType::Int),
         span,
@@ -183,7 +181,17 @@ fn emit_empty_guarded_discard(
         .1[0]
 }
 
-fn group_bucket_fact(out_fact: &EdgeFact, src_fact: Option<&EdgeFact>) -> EdgeFact {
+fn group_source_bucket_type(src_fact: Option<&EdgeFact>) -> Option<ZirType> {
+    match src_fact.map(|f| &f.ty) {
+        Some(ZirType::Map(k, v)) => Some(ZirType::Map(k.clone(), v.clone())),
+        Some(ZirType::Array(v) | ZirType::Range(v)) => {
+            Some(ZirType::Map(Box::new(ZirType::Int), v.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn group_bucket_fact(out_fact: &EdgeFact, src_bucket_ty: ZirType) -> EdgeFact {
     if let ZirType::Union(arms) = &out_fact.ty {
         let non_atoms: Vec<&ZirType> = arms.iter().filter(|t| !type_admits_atom(t)).collect();
         if non_atoms.len() == 1 {
@@ -197,14 +205,7 @@ fn group_bucket_fact(out_fact: &EdgeFact, src_fact: Option<&EdgeFact>) -> EdgeFa
         }
         return fact;
     }
-    match src_fact.map(|f| &f.ty) {
-        Some(ZirType::Map(k, v)) => EdgeFact::typed(ZirType::Map(k.clone(), v.clone())),
-        Some(ZirType::Array(v) | ZirType::Range(v)) => {
-            EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), v.clone()))
-        }
-        Some(ZirType::Set(k)) => EdgeFact::typed(ZirType::Set(k.clone())),
-        _ => EdgeFact::default(),
-    }
+    EdgeFact::typed(src_bucket_ty)
 }
 
 #[expect(

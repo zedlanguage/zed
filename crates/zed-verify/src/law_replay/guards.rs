@@ -145,49 +145,14 @@ pub(crate) fn static_failure_atom(
     }
 }
 
-/// Returns a nonzero integer witness if `vid` is a nonzero constant or interval excluding `0`.
+/// Returns a nonzero integer witness if `vid` is a nonzero constant,
+/// non-empty literal collection length, or sound interval excluding `0`.
 pub(crate) fn proved_nonzero_int(
     module: &ZirModule,
-    idx: &ReplayIndex,
+    _idx: &ReplayIndex,
     vid: ValueId,
 ) -> Option<Int> {
-    if let Some(cv) = idx.const_of(module, vid) {
-        return match cv {
-            ConstVal::Int(n) if !n.is_zero() => Some(n.clone()),
-            _ => None,
-        };
-    }
-    if let Some(len) = literal_array_len(module, idx, vid) {
-        return (len > 0).then(|| Int::from(len as i64));
-    }
-    let iv = module.edge_fact(vid)?.domain.as_ref()?.interval.as_ref()?;
-    if let Some(lo) = &iv.lo
-        && lo.is_positive()
-    {
-        return Some(lo.clone());
-    }
-    if let Some(hi) = &iv.hi
-        && hi.is_negative()
-    {
-        return Some(hi.clone());
-    }
-    None
-}
-
-fn literal_array_len(module: &ZirModule, idx: &ReplayIndex, vid: ValueId) -> Option<usize> {
-    let len_nid = idx.producer(vid)?;
-    matches!(
-        module.nodes.get(len_nid)?.kind,
-        NodeKind::Prim(PrimOp::ArrayLen)
-    )
-    .then_some(())?;
-    let arr_nid = idx.producer(*module.node_inputs(len_nid)?.first()?)?;
-    matches!(
-        module.nodes.get(arr_nid)?.kind,
-        NodeKind::Prim(PrimOp::ArrayMake)
-    )
-    .then_some(())?;
-    Some(module.node_inputs(arr_nid)?.len())
+    crate::domain_fact::proved_nonzero_int_value(module, vid)
 }
 
 /// Returns `true` iff `v` is pure, total, and provably cannot carry a failure atom.

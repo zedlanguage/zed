@@ -7,9 +7,10 @@
 //! - Growing `UtvpiSolver` single-chain mixed `Sum + NegSum` diagonal closure.
 //! - Growing `AcyclicLinearSolver` single wide equation `x_0 + ... + x_{n-1} == 1`.
 
-use std::hint::black_box;
-
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling,
+};
 use zed_domains::{
     AcyclicLinearSolver, CmpOp, DiffConstraint, DiffGraph, DiffSolution, DiffUnsatWitness,
     Interval, LinearConstraint, LinearSolution, LinearTerm, UtvpiConstraint, UtvpiSolution,
@@ -26,6 +27,14 @@ fn assert_scaling(report: &ScalingReport) {
         report.name, report.work_ratio, report.work_small, report.work_large, report.bytes_ratio
     );
     assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x fell below linear minimum 4.0x",
+        report.name,
+        report.work_ratio
+    );
+    assert!(
         report.work_ratio <= PREFERRED_RATIO,
         "{} work ratio {:.2}x exceeded preferred {:.1}x",
         report.name,
@@ -33,8 +42,8 @@ fn assert_scaling(report: &ScalingReport) {
         PREFERRED_RATIO
     );
     assert!(
-        report.bytes_ratio.is_some(),
-        "{} missing CountingAllocator heap bytes ratio",
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+        "{} CountingAllocator must observe heap allocations",
         report.name
     );
     if let Some(br) = report.bytes_ratio {
@@ -46,6 +55,11 @@ fn assert_scaling(report: &ScalingReport) {
             PREFERRED_RATIO
         );
     }
+    assert!(
+        !report.above_preferred,
+        "{} exceeded preferred {:.1}x ratio",
+        report.name, PREFERRED_RATIO
+    );
 }
 
 #[test]
@@ -84,7 +98,7 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
                 ),
                 "expected Sat ladder, got {sol:?}"
             );
-            black_box(sol);
+            black_box(sol)
         },
     )
     .unwrap();
@@ -131,7 +145,7 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
                 ),
                 "expected NegativeCycle, got {sol:?}"
             );
-            black_box(sol);
+            black_box(sol)
         },
     )
     .unwrap();
@@ -178,7 +192,7 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
                 DiffSolution::Unsat(DiffUnsatWitness::NegativeCycle { ref total_weight, .. })
                     if total_weight.is_negative()
             ));
-            black_box(sol);
+            black_box(sol)
         },
     )
     .unwrap();
@@ -221,7 +235,7 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
                 ),
                 "zero-cost ring must be Sat, got {sol:?}"
             );
-            black_box(sol);
+            black_box(sol)
         },
     )
     .unwrap();
@@ -255,7 +269,7 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
         |(u, n)| {
             let sol = u.solve().unwrap();
             assert!(matches!(sol, UtvpiSolution::Sat { ref bounds, .. } if bounds.len() == *n));
-            black_box(sol);
+            black_box(sol)
         },
     )
     .unwrap();
@@ -290,9 +304,32 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
                 ),
                 "wide sum must be Sat, got {sol:?}"
             );
-            black_box(sol);
+            black_box(sol)
         },
     )
     .unwrap();
     assert_scaling(&wide_rep);
+    assert_quadratic_negative_control();
+}
+
+fn assert_quadratic_negative_control() {
+    let res = check_scaling(
+        "wave7d_quadratic_negative_control",
+        128,
+        2,
+        |n| (0..n).map(|i| i as u64).collect::<Vec<_>>(),
+        |xs| {
+            let mut acc = 0u64;
+            for &a in xs {
+                for &b in xs {
+                    acc = acc.wrapping_add(a.wrapping_mul(b));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {res:?}"
+    );
 }

@@ -407,3 +407,70 @@ main() -> int = compute(32);
     assert!(matches!(bad_src, Err(DriverError::CompileFailed { .. })));
     Ok(())
 }
+
+#[test]
+fn r3_r2_t1_law7_law10_law25_end_to_end_4way_and_opt_parity() -> TestRes {
+    // 1. Law 7: empty & non-empty atom-step scans (`[int] | #stepErr`) must keep
+    //    exact collection shape (`[]` -> len 0, NOT scalar init `0`!) pre- vs post-opt.
+    let law7_src = r#"
+scan_pos(xs: [int]) -> [int] | #stepErr =
+    xs.scan(0, (a, b) -> if b < 0 { #stepErr } else { a + b });
+
+main() -> int = {
+    empty_xs: [int] = [];
+    fallback: [int] = [];
+    s_empty: [int] | #stepErr = empty_xs.scan(0, (a, b) -> if b < 0 { #stepErr } else { a + b });
+    s_full = scan_pos([1, 2, 3]);
+    s_fail = scan_pos([1, -2, 3]);
+    e_arr: [int] = s_empty else #stepErr -> fallback;
+    f_arr: [int] = s_full else #stepErr -> fallback;
+    fail_hit: [int] = s_fail else #stepErr -> [9];
+    f2 = f_arr[2] else #outOfBounds -> -1;
+    fail0 = fail_hit[0] else #outOfBounds -> -1;
+    e_arr.len * 1000 + f_arr.len * 100 + f2 * 10 + fail0
+};
+"#;
+    let cfg0 = R3OptOracleConfig {
+        min_steps_applied: 0,
+        ..R3OptOracleConfig::default()
+    };
+    let rep7 = run_r3_opt_differential_oracle("r3_r2_law7_union_scan", law7_src, &cfg0)
+        .map_err(|e| format!("law7: {e}"))?;
+    assert_eq!(rep7.verify_grade, Grade::Proved);
+    assert_eq!(rep7.kernel_canonical, "int:369");
+    assert_eq!(rep7.pre_opt_jit_canonical, "int:369");
+    assert_eq!(rep7.post_opt_jit_canonical, "int:369");
+    assert_eq!(rep7.post_opt_aot_canonical, "int:369");
+    assert!(rep7.post_opt_aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+
+    // 2. Law 10: `[1e8, 1.0, 1.0, 1.0]` and `[1e16, 1.0, 1.0, 1.0]` with `-0.0` float
+    //    canonical balanced-tree grouping preserve exact IEEE-754 bits pre- vs post-opt.
+    let law10_src = r#"
+main() -> ([f64], [f64]) = (
+    [100000000.0, 1.0, 1.0, 1.0].map(x -> x * 1.0).orderedValues.scan(-0.0, (+), #canonicalTree),
+    [10000000000000000.0, 1.0, 1.0, 1.0].map(x -> x * 1.0).orderedValues.scan(-0.0, (+), #canonicalTree),
+);
+"#;
+    let rep10 = run_r3_opt_differential_oracle("r3_r2_law10_float_canon", law10_src, &cfg0)
+        .map_err(|e| format!("law10: {e}"))?;
+    assert_eq!(rep10.verify_grade, Grade::Proved);
+    assert_eq!(rep10.kernel_canonical, rep10.pre_opt_jit_canonical);
+    assert_eq!(rep10.pre_opt_jit_canonical, rep10.post_opt_jit_canonical);
+    assert_eq!(rep10.post_opt_jit_canonical, rep10.post_opt_aot_canonical);
+    assert!(rep10.post_opt_aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+
+    // 3. Law 25: `Set(10, 11).group(x -> x mod 2)[0]` preserves identical Map bucket
+    //    representation pre- vs post-opt across all 4 engines.
+    let law25_src = r#"
+main() -> int ->? int = Set(10, 11).group(x -> x mod 2)[0] else #notFound -> Map();
+"#;
+    let rep25 = run_r3_opt_differential_oracle("r3_r2_law25_set_group", law25_src, &cfg0)
+        .map_err(|e| format!("law25: {e}"))?;
+    assert_eq!(rep25.verify_grade, Grade::Proved);
+    assert_eq!(rep25.kernel_canonical, "map:{int:10=>int:10}");
+    assert_eq!(rep25.pre_opt_jit_canonical, "map:{int:10=>int:10}");
+    assert_eq!(rep25.post_opt_jit_canonical, "map:{int:10=>int:10}");
+    assert_eq!(rep25.post_opt_aot_canonical, "map:{int:10=>int:10}");
+    assert!(rep25.post_opt_aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+    Ok(())
+}

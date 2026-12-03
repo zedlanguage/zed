@@ -59,6 +59,7 @@ pub(crate) fn compact_module_with_node_map(
     allocate_placeholder_arenas(module, &maps, &mut out);
     materialize_regions_and_nodes(module, batch, &maps, &mut out);
     remap_metadata(module, batch, &maps, &mut out);
+    crate::fuse::prune::downgrade_shared_container_aliases(&mut out);
     Ok((out, maps.node_map))
 }
 

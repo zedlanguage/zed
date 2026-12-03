@@ -39,6 +39,7 @@ pub(crate) fn compact_module(module: &mut ZirModule, batch: &mut ReplayBatch) ->
     allocate_placeholder_arenas(module, &maps, &mut out);
     materialize_regions_and_nodes(module, batch, &maps, &mut out);
     remap_metadata(module, batch, &maps, &mut out);
+    crate::fuse_check::downgrade_shared_container_aliases(&mut out);
     out
 }
 

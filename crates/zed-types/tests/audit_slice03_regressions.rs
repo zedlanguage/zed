@@ -375,50 +375,75 @@ fn s3_24_arena_overflow_refusal_and_iterative_drop_clone_eq() {
         TypeRefusalKind::CapacityOverflow
     );
 
-    // Deep iterative Drop / Clone / PartialEq on PayloadExpr, TypeWitness, and TyDoc.
-    let mut pe = PayloadExpr::Pos(id0);
-    for i in 0..8_000 {
-        pe = if i % 3 == 0 {
-            PayloadExpr::Not(Box::new(pe))
-        } else if i % 3 == 1 {
-            PayloadExpr::Or(vec![pe, PayloadExpr::Empty])
-        } else {
-            PayloadExpr::And(vec![pe, PayloadExpr::Any])
-        };
-    }
-    let pe_clone = pe.clone();
-    assert_eq!(pe, pe_clone);
-    assert_ne!(pe, PayloadExpr::Empty);
-    drop(pe_clone);
-    drop(pe);
+    // Deep iterative Drop / Clone / PartialEq on PayloadExpr, TypeWitness, and TyDoc
+    // at depth 50_000 on a tiny 128 KiB stack thread (guarantees stack overflow if recursive).
+    let handle = std::thread::Builder::new()
+        .name("deep-iter-stack-check".to_owned())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            const DEPTH: usize = 50_000;
 
-    let mut tw = TypeWitness::Float {
-        kind: FloatKind::F32,
-        text: "1.5".to_owned(),
-    };
-    for i in 0..8_000 {
-        tw = if i % 3 == 0 {
-            TypeWitness::Atom {
-                name: t0,
-                payload: Some(Box::new(tw)),
+            let mut pe = PayloadExpr::Pos(id0);
+            for i in 0..DEPTH {
+                pe = if i % 3 == 0 {
+                    PayloadExpr::Not(Box::new(pe))
+                } else if i % 3 == 1 {
+                    PayloadExpr::Or(vec![pe, PayloadExpr::Empty])
+                } else {
+                    PayloadExpr::And(vec![pe, PayloadExpr::Any])
+                };
             }
-        } else if i % 3 == 1 {
-            TypeWitness::Tuple(vec![tw, TypeWitness::Bool(true)])
-        } else {
-            TypeWitness::Record(vec![(t1, tw)])
-        };
-    }
-    let tw_clone = tw.clone();
-    assert_eq!(tw, tw_clone);
-    assert_ne!(tw, TypeWitness::Unit);
-    drop(tw_clone);
-    drop(tw);
+            let pe_clone = pe.clone();
+            assert_eq!(pe, pe_clone);
+            assert_ne!(pe, PayloadExpr::Empty);
+            drop(pe_clone);
+            drop(pe);
 
-    let mut doc = TyDoc::Text("int".to_owned());
-    for _ in 0..8_000 {
-        doc = TyDoc::Paren(Box::new(doc));
-    }
-    drop(doc);
+            let mut tw = TypeWitness::Float {
+                kind: FloatKind::F32,
+                text: "1.5".to_owned(),
+            };
+            for i in 0..DEPTH {
+                tw = if i % 3 == 0 {
+                    TypeWitness::Atom {
+                        name: t0,
+                        payload: Some(Box::new(tw)),
+                    }
+                } else if i % 3 == 1 {
+                    TypeWitness::Tuple(vec![tw, TypeWitness::Bool(true)])
+                } else {
+                    TypeWitness::Record(vec![(t1, tw)])
+                };
+            }
+            let tw_clone = tw.clone();
+            assert_eq!(tw, tw_clone);
+            assert_ne!(tw, TypeWitness::Unit);
+            drop(tw_clone);
+            drop(tw);
+
+            let mut doc = TyDoc::Text("int".to_owned());
+            for i in 0..DEPTH {
+                doc = if i % 3 == 0 {
+                    TyDoc::Paren(Box::new(doc))
+                } else if i % 3 == 1 {
+                    TyDoc::Seq(vec![doc, TyDoc::Text("".to_owned())])
+                } else {
+                    TyDoc::Group {
+                        open: "(",
+                        sep: ", ",
+                        close: ")",
+                        parts: vec![doc],
+                    }
+                };
+            }
+            let doc_clone = doc.clone();
+            assert_eq!(doc, doc_clone);
+            assert_ne!(doc, TyDoc::Text("bool".to_owned()));
+            drop(doc_clone);
+            drop(doc);
+        })
+        .unwrap();
+    handle.join().unwrap();
 }
 
 #[test]

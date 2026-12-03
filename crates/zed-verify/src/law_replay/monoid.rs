@@ -73,11 +73,18 @@ pub(crate) fn const_i64(module: &ZirModule, idx: &ReplayIndex, vid: ValueId) -> 
     }
 }
 
-pub(crate) const fn is_collection_type(ty: &ZirType) -> bool {
-    matches!(
-        ty,
-        ZirType::Array(_) | ZirType::Map(_, _) | ZirType::Set(_) | ZirType::Range(_)
-    )
+pub(crate) fn is_collection_type(ty: &ZirType) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Array(_) | ZirType::Map(_, _) | ZirType::Set(_) | ZirType::Range(_) => {
+                return true;
+            }
+            ZirType::Union(arms) => stack.extend(arms.iter()),
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(crate) fn static_empty_collection(

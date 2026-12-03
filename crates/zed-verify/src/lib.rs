@@ -44,10 +44,11 @@ pub use cert_replay::{
     verify_combined_trace,
 };
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
+pub use domain_fact::{proved_nonzero_int_value, proved_positive_int_value, sound_int_bounds};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
 pub use fuse_check::{
-    FuseCheckContext, FuseCheckError, FusionAuditReport, verify_fusion_cert, verify_fusion_step,
-    verify_fusion_trace,
+    FuseCheckContext, FuseCheckError, FusionAuditReport, find_multi_use_unique_values,
+    verify_fusion_cert, verify_fusion_step, verify_fusion_trace,
 };
 pub use law_replay::{
     DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,

@@ -81,6 +81,15 @@ fn validate_and_hash(module: &ZirModule, interner: &Interner) -> Result<ContentA
     alpha_hash_module(module, interner)
 }
 
+fn check_after_unique_aliases(after: &ZirModule, step: usize) -> Result<(), LawReplayError> {
+    let mut multi_unique = crate::fuse_check::find_multi_use_unique_values(after);
+    multi_unique.sort_unstable();
+    if let Some(&value) = multi_unique.first() {
+        return Err(LawReplayError::ForgedUniqueAlias { step, value });
+    }
+    Ok(())
+}
+
 /// Independently validates and replays a single algebraic law [`RewriteStep`]
 /// from `before` to `after` restricted strictly to `step.matched`.
 ///
@@ -103,6 +112,7 @@ pub fn replay_law_step(
     if after_hash != step.after {
         return Err(LawReplayError::AfterHashMismatch { step: 0 });
     }
+    check_after_unique_aliases(after, 0)?;
     let _ = replay_step_inner(before, step, 0, interner, ctx)?;
     Ok(Grade::Proved)
 }
@@ -133,6 +143,7 @@ pub fn replay_law_cert(
             step: cert.steps.len(),
         });
     }
+    check_after_unique_aliases(after, cert.steps.len())?;
     if cert.steps.is_empty() {
         return Ok(Grade::Proved);
     }
@@ -168,6 +179,10 @@ pub fn replay_law_trace(
     if init_hash != cert.initial {
         return Err(LawReplayError::BeforeHashMismatch { step: 0 });
     }
+    if cert.steps.is_empty() {
+        check_after_unique_aliases(initial, 0)?;
+        return Ok(Grade::Proved);
+    }
     let mut prev = initial;
     for (idx, (step, &after_state)) in cert.steps.iter().zip(states_after.iter()).enumerate() {
         let after_hash =
@@ -175,6 +190,7 @@ pub fn replay_law_trace(
         if after_hash != step.after {
             return Err(LawReplayError::AfterHashMismatch { step: idx });
         }
+        check_after_unique_aliases(after_state, idx)?;
         let _ = replay_step_inner(prev, step, idx, interner, ctx)?;
         prev = after_state;
     }

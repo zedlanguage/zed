@@ -29,9 +29,11 @@ mod replay_horiz;
 mod replay_vert;
 mod roles;
 mod roles_ext;
+mod unique_alias;
 
 pub use self::error::FuseCheckError;
-pub(crate) use self::prune::find_multi_use_unique_values;
+pub(crate) use self::unique_alias::downgrade_shared_container_aliases;
+pub use self::unique_alias::find_multi_use_unique_values;
 
 use zed_hash::Digest;
 use zed_intern::Interner;
@@ -42,7 +44,8 @@ use crate::cert::{BuilderKind, FusionCert, RewriteStep, StepJustification, Verif
 use crate::cert_validate::validate_verify_cert;
 
 use self::audit::{
-    audit_after_module, audit_rc_module, check_function_signatures, validate_fusion_step_sets,
+    audit_after_module, audit_rc_module, check_function_signatures, check_no_multi_use_unique,
+    validate_fusion_step_sets,
 };
 use self::replay::replay_fusion_step;
 
@@ -212,6 +215,7 @@ pub fn verify_fusion_trace(
     }
     audit_rc_module(initial, false)?;
     if cert.steps.is_empty() {
+        check_no_multi_use_unique(initial)?;
         return Ok(Vec::new());
     }
 
@@ -321,6 +325,10 @@ fn replay_intermediate_step(
 
 pub(crate) fn check_rc_balance_only(module: &ZirModule, after: bool) -> Result<(), FuseCheckError> {
     audit_rc_module(module, after)
+}
+
+pub(crate) fn check_unique_aliases_only(module: &ZirModule) -> Result<(), FuseCheckError> {
+    check_no_multi_use_unique(module)
 }
 
 pub(crate) fn check_signatures_only(

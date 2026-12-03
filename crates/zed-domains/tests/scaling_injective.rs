@@ -2,9 +2,10 @@
 //! witness catalog (`zed_domains::injective`, `R3-02a`), verifying `<= 9.0x` on
 //! BOTH `RetiredInstructions` and `CountingAllocator` heap bytes.
 
-use std::hint::black_box;
-
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling,
+};
 use zed_domains::{
     CatalogEntry, Congruence, InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr,
     PieceBranch, check_injective,
@@ -20,6 +21,14 @@ fn assert_scaling(report: &ScalingReport) {
         report.name, report.work_ratio, report.work_small, report.work_large, report.bytes_ratio
     );
     assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x fell below linear minimum 4.0x",
+        report.name,
+        report.work_ratio
+    );
+    assert!(
         report.work_ratio <= PREFERRED_RATIO,
         "{} work ratio {:.2}x exceeded preferred {:.1}x",
         report.name,
@@ -27,7 +36,7 @@ fn assert_scaling(report: &ScalingReport) {
         PREFERRED_RATIO
     );
     assert!(
-        report.bytes_ratio.is_some(),
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
         "{} CountingAllocator must observe heap allocations",
         report.name
     );
@@ -88,7 +97,7 @@ fn injective_catalog_o_n_log_n_scaling_suite() {
                 out,
                 InjectivityOutcome::Proven(ref w) if w.entry == CatalogEntry::FullColumnRankAffine
             ));
-            black_box(out);
+            black_box(out)
         },
     )
     .unwrap();
@@ -133,7 +142,7 @@ fn injective_catalog_o_n_log_n_scaling_suite() {
                 out,
                 InjectivityOutcome::Proven(ref w) if w.entry == CatalogEntry::StrictMonotone
             ));
-            black_box(out);
+            black_box(out)
         },
     )
     .unwrap();
@@ -168,7 +177,7 @@ fn injective_catalog_o_n_log_n_scaling_suite() {
                 o2,
                 InjectivityOutcome::Proven(ref w) if w.entry == CatalogEntry::ComponentProduct
             ));
-            black_box((o1, o2));
+            black_box((o1, o2))
         },
     )
     .unwrap();
@@ -215,9 +224,77 @@ fn injective_catalog_o_n_log_n_scaling_suite() {
                 out,
                 InjectivityOutcome::Proven(ref w) if w.entry == CatalogEntry::WideningResidue
             ));
-            black_box(out);
+            black_box(out)
         },
     )
     .unwrap();
     assert_scaling(&unpack_rep);
+
+    // 5. Collision synthesis over growing d-coordinate tuples (component mod collision +
+    //    dropped-coordinate collision), verifying O(d) counterexample synthesis & verification.
+    let col_rep = check_scaling(
+        "injective_collision_synthesis_d_coords",
+        256,
+        3,
+        |d| {
+            let mut mod_elems = Vec::with_capacity(d);
+            for i in 0..(d - 1) {
+                mod_elems.push(KeyExpr::IntLinear {
+                    terms: vec![(i as u32, Int::from(2))],
+                    offset: Int::zero(),
+                });
+            }
+            mod_elems.push(KeyExpr::Mod {
+                inner: Box::new(KeyExpr::Coord((d - 1) as u32)),
+                modulus: Int::from(2),
+            });
+            let mut drop_elems = Vec::with_capacity(d);
+            for i in 0..(d - 1) {
+                drop_elems.push(KeyExpr::Coord(i as u32));
+            }
+            drop_elems.push(KeyExpr::ConstInt(Int::zero()));
+            let bounded =
+                IntDomain::reduce(Interval::from_i64(0, 100), Congruence::top(), None).unwrap();
+            let doms = vec![KeyDomain::Int(bounded); d];
+            (KeyExpr::Tuple(mod_elems), KeyExpr::Tuple(drop_elems), doms)
+        },
+        |(mod_expr, drop_expr, doms)| {
+            let c1 = check_injective(mod_expr, doms);
+            let c2 = check_injective(drop_expr, doms);
+            assert!(matches!(
+                c1,
+                InjectivityOutcome::Collision(ref col) if col.first_key != col.second_key
+            ));
+            assert!(matches!(
+                c2,
+                InjectivityOutcome::Collision(ref col) if col.first_key != col.second_key
+            ));
+            black_box((c1, c2))
+        },
+    )
+    .unwrap();
+    assert_scaling(&col_rep);
+    assert_quadratic_negative_control();
+}
+
+fn assert_quadratic_negative_control() {
+    let res = check_scaling(
+        "injective_quadratic_negative_control",
+        128,
+        2,
+        |n| (0..n).map(|i| i as u64).collect::<Vec<_>>(),
+        |xs| {
+            let mut acc = 0u64;
+            for &a in xs {
+                for &b in xs {
+                    acc = acc.wrapping_add(a.wrapping_add(b));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {res:?}"
+    );
 }

@@ -10,6 +10,7 @@ use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::empty::EmptyEngine;
 use crate::error::TypeRefusal;
 use crate::union::{PatArena, PatIdx, PatNode, intersect_branch_structural, narrow_union_type};
+use crate::union_tracker_cover::CoverIndex;
 use crate::union_tracker_fast::{
     TrackerMode, check_fast_atoms, check_fast_float, check_fast_int, check_fast_records,
     classify_scrutinee_mode, materialize_mode, mode_is_empty, subtract_flat_union,
@@ -55,7 +56,7 @@ pub struct MatchTracker {
     mode: TrackerMode,
     covered_strs: FastHashSet<SymId>,
     covered_rats: Vec<Rat>,
-    unguarded_covers: Vec<(usize, TypeId)>,
+    cover_index: CoverIndex,
     unguarded_str_arms: FastHashMap<SymId, usize>,
     unguarded_rat_arms: FastHashMap<Rat, usize>,
     had_subtraction: bool,
@@ -72,7 +73,7 @@ impl MatchTracker {
             },
             covered_strs: FastHashSet::default(),
             covered_rats: Vec::new(),
-            unguarded_covers: Vec::new(),
+            cover_index: CoverIndex::new(None),
             unguarded_str_arms: FastHashMap::default(),
             unguarded_rat_arms: FastHashMap::default(),
             had_subtraction: false,
@@ -83,12 +84,16 @@ impl MatchTracker {
     pub fn new(arena: &mut TypeArena, scrutinee: TypeId) -> Result<Self, TypeRefusal> {
         arena.check_capacity()?;
         let mode = classify_scrutinee_mode(arena, scrutinee)?;
+        let disc_field = match &mode {
+            TrackerMode::FastDiscrimRecords { disc_field, .. } => Some(*disc_field),
+            _ => None,
+        };
         Ok(Self {
             scrutinee,
             mode,
             covered_strs: FastHashSet::default(),
             covered_rats: Vec::new(),
-            unguarded_covers: Vec::new(),
+            cover_index: CoverIndex::new(disc_field),
             unguarded_str_arms: FastHashMap::default(),
             unguarded_rat_arms: FastHashMap::default(),
             had_subtraction: false,
@@ -135,8 +140,8 @@ impl MatchTracker {
         } else {
             self.find_covering_arms(arena, accept_ty)
         };
-        if !guarded && cover_ty != arena.never {
-            self.unguarded_covers.push((arm_idx, cover_ty));
+        if reachable && !guarded && cover_ty != arena.never {
+            self.cover_index.record(arena, arm_idx, cover_ty);
             self.had_subtraction = true;
         }
         Ok(ArmCheckOutcome {
@@ -441,17 +446,10 @@ impl MatchTracker {
     }
 
     fn find_covering_arms(&self, arena: &mut TypeArena, accept_ty: TypeId) -> Vec<usize> {
-        let mut out = Vec::new();
         let base_hit = intersect_branch_structural(arena, self.scrutinee, accept_ty);
         if base_hit == arena.never {
-            return out;
+            return Vec::new();
         }
-        for &(idx, cov) in &self.unguarded_covers {
-            let hit = intersect_branch_structural(arena, base_hit, cov);
-            if hit != arena.never && !EmptyEngine::new(arena).is_empty(hit).unwrap_or(true) {
-                out.push(idx);
-            }
-        }
-        out
+        self.cover_index.find_covering(arena, base_hit)
     }
 }

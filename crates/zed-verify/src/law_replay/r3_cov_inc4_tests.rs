@@ -139,10 +139,8 @@ fn cov_incremental_commit_all_tiers_negative_paths_and_edits() -> Res {
         let mut st2 = IncrementalReplayState::new(&m, h, &interner);
         let mut b2 = ReplayBatch::new(&st2.module, vec![p2n.0], vec![p2n], vec![4]);
         b2.substitute(u2, u1);
-        assert!(
-            st2.commit_batch(b2, AlgebraLawId::IdentityReindex, 0, &interner)
-                .is_err()
-        );
+        st2.commit_batch(b2, AlgebraLawId::IdentityReindex, 0, &interner)?;
+        assert!(crate::fuse_check::find_multi_use_unique_values(&st2.module).is_empty());
 
         let mut st2e = IncrementalReplayState::new(&m, h, &interner);
         let mut b2e = ReplayBatch::new(&st2e.module, vec![p1n.0], vec![p1n], vec![3]);
@@ -163,10 +161,8 @@ fn cov_incremental_commit_all_tiers_negative_paths_and_edits() -> Res {
         let mut st3 = IncrementalReplayState::new(&m, Digest::ZERO, &interner);
         let mut b3 = ReplayBatch::new(&st3.module, vec![p2n.0], vec![p2n], vec![4]);
         b3.substitute(u2, u1);
-        assert!(
-            st3.commit_batch(b3, AlgebraLawId::IdentityReindex, 0, &interner)
-                .is_err()
-        );
+        st3.commit_batch(b3, AlgebraLawId::IdentityReindex, 0, &interner)?;
+        assert!(crate::fuse_check::find_multi_use_unique_values(&st3.module).is_empty());
         let mut st3v = IncrementalReplayState::new(&m, Digest::ZERO, &interner);
         let mut b3v = ReplayBatch::new(&st3v.module, vec![p1n.0], vec![p1n], vec![3]);
         b3v.substitute(p1v, ValueId(999));
@@ -370,14 +366,12 @@ fn cov_incremental_commit_all_tiers_negative_paths_and_edits() -> Res {
                 st.commit_batch(bt, AlgebraLawId::IdentityReindex, 0, &interner)
                     .is_ok()
             );
-            // Tier-1 check_val(rv) Unique multi-use via substitution ub -> ua (commit:222)!
+            // Tier-1 fallback to Tier-3 compaction on Unique multi-use via substitution ub -> ua!
             let mut st_u = IncrementalReplayState::new(&mm, hm, &interner);
             let mut bt_u = ReplayBatch::new(&st_u.module, vec![un1.0], vec![un1], vec![2]);
             bt_u.substitute(ub, ua);
-            assert!(
-                st_u.commit_batch(bt_u, AlgebraLawId::IdentityReindex, 0, &interner)
-                    .is_err()
-            );
+            st_u.commit_batch(bt_u, AlgebraLawId::IdentityReindex, 0, &interner)?;
+            assert!(crate::fuse_check::find_multi_use_unique_values(&st_u.module).is_empty());
             // Tier-1 validate_def_dominates_node error on dirty user un2 (commit:242)!
             let mut st_d = IncrementalReplayState::new(&mm, hm, &interner);
             let mut bt_d = ReplayBatch::new(&st_d.module, vec![un1.0], vec![un1], vec![2]);

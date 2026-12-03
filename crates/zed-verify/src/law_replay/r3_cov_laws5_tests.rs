@@ -9,9 +9,10 @@ use zed_span::Span;
 use zed_zir::{
     AliasClass, ConstVal, EdgeFact, KeyPath, KeyStep, LineageTransform, ModuleBuilder, NodeId,
     NodeKind, OriginDescriptor, ParamSpec, PortOp, PrimOp, RegionId, RegionKind, ValueKeyPath,
-    ZirType,
+    ZirType, alpha_hash_module,
 };
 
+use crate::cert::AlgebraLawId;
 use crate::fuse_check::guards::{
     check_region_fuse_safe, first_impure_node, is_node_directly_impure,
 };
@@ -19,7 +20,9 @@ use crate::fuse_check::index::VerifyIndex;
 use crate::fuse_check::prune::find_multi_use_unique_values;
 
 use super::guards::{lambda_arity, lambda_body_of, proved_nonzero_int, region_cannot_fail};
-use super::index::ReplayIndex;
+use super::incremental::IncrementalReplayState;
+use super::incremental_hash::{finalize_region_digest, hash_node_and_outputs};
+use super::index::{EmitSite, ReplayBatch, ReplayIndex};
 use super::monoid::check_port_commutation;
 use super::{LawReplayContext, PortCommutePolicy};
 
@@ -283,6 +286,214 @@ fn cov_verify_fuse_guards_prune_and_law_guards_monoid() -> Res {
             m.region_pool[branches.start as usize] = RegionId(99);
         }
         let _ = find_multi_use_unique_values(&m);
+    }
+    Ok(())
+}
+
+#[test]
+fn cov_incremental_return_child_region_and_unique_conflicts() -> Res {
+    let mut interner = Interner::new();
+    let f0 = interner.intern("inc5_f0");
+    let f1 = interner.intern("inc5_f1");
+    let f_arr_u = EdgeFact {
+        alias: AliasClass::Unique,
+        ..EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
+    };
+    let mut b = ModuleBuilder::new();
+    let (fid0, r0, p0) = b.begin_function(
+        f0,
+        &[ParamSpec::new(f_arr_u), ParamSpec::new(f_bool())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid0);
+    let (_, c2) = b.emit_const(r0, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+    let (gb0, gp0) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_int())])?;
+    let (gb_dead, _) = b.emit_const(gb0, ConstVal::Int(Int::from(9)), f_int(), sp())?;
+    b.set_region_results(gb0, &[gp0[0]])?;
+    let (gb1, gp1) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_int())])?;
+    b.set_region_results(gb1, &[gp1[0]])?;
+    let (n_gam, g_out) = b.emit_gamma(r0, p0[1], &[c2], &[gb0, gb1], &[f_int()], sp())?;
+    let n_ret = b.emit_return(r0, &[g_out[0]], sp())?;
+    b.set_region_results(r0, &[g_out[0]])?;
+    let (_, r1, p1) = b.begin_function(f1, &[ParamSpec::new(f_int())], false, sp())?;
+    b.set_region_results(r1, &[p1[0]])?;
+    let m0 = b.finish();
+    let h0 = alpha_hash_module(&m0, &interner)?;
+
+    let mut st = IncrementalReplayState::new(&m0, h0, &interner);
+    let mut b_child = ReplayBatch::new(&st.module, vec![gb_dead.0], vec![gb_dead], vec![0]);
+    b_child.mark_dead(gb_dead);
+    st.commit_batch(b_child, AlgebraLawId::DeadPruning, 0, &interner)?;
+    let mut b_sub = ReplayBatch::new(&st.module, vec![n_ret.0], vec![n_ret], vec![0]);
+    b_sub.substitute(g_out[0], c2);
+    st.commit_batch(b_sub, AlgebraLawId::DeadPruning, 1, &interner)?;
+    let mut b_rm = ReplayBatch::new(&st.module, vec![n_ret.0], vec![n_ret], vec![0]);
+    b_rm.mark_dead(n_ret);
+    st.commit_batch(b_rm, AlgebraLawId::DeadPruning, 2, &interner)?;
+    let mut b_em = ReplayBatch::new(&st.module, vec![n_gam.0], vec![n_gam], vec![0]);
+    let _ = b_em.emit_node(
+        &mut st.module,
+        EmitSite::before(r0, n_gam, sp()),
+        NodeKind::Return,
+        &[c2],
+        &[],
+    );
+    st.commit_batch(b_em, AlgebraLawId::DeadPruning, 3, &interner)?;
+    let mut b_gam = ReplayBatch::new(&st.module, vec![n_gam.0], vec![n_gam], vec![0]);
+    b_gam.mark_dead(n_gam);
+    st.commit_batch(b_gam, AlgebraLawId::DeadPruning, 4, &interner)?;
+
+    let mut st_xr = IncrementalReplayState::new(&m0, h0, &interner);
+    let mut b_xr = ReplayBatch::new(&st_xr.module, vec![gb_dead.0], vec![gb_dead], vec![0]);
+    let _ = b_xr.emit_prim(
+        &mut st_xr.module,
+        EmitSite::before(gb0, gb_dead, sp()),
+        PrimOp::ArrayLen,
+        &[p0[0]],
+        f_int(),
+    );
+    st_xr.commit_batch(b_xr, AlgebraLawId::DeadPruning, 0, &interner)?;
+
+    let mut mk = m0;
+    let c2_nid = NodeId(0);
+    mk.keypaths.push(ValueKeyPath {
+        value: c2,
+        source: None,
+        transform: LineageTransform::Root,
+        keypath: KeyPath::root(),
+        origin: OriginDescriptor::new(None, sp()),
+    });
+    let idx_kp = ReplayIndex::build(&mk);
+    let vds = vec![Some(zed_hash::Digest::ZERO); mk.values.len()];
+    let rds = vec![Some(zed_hash::Digest::ZERO); mk.regions.len()];
+    assert!(hash_node_and_outputs(&mk, &idx_kp, c2_nid, &vds, &rds, &interner).is_none());
+    mk.edge_facts[0].alias = AliasClass::Region(r0);
+    assert!(
+        finalize_region_digest(
+            &mk,
+            r0,
+            &vds,
+            &[],
+            &[],
+            &std::collections::BTreeMap::new(),
+            &interner
+        )
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn cov_subst_unique_into_child_region_falls_back_to_tier3() -> Res {
+    // Regression for R3-R2-T1 Finding (2b): `s_val` (Shared, defined in `r0`) has
+    // `use_count == 1` ONLY inside child `Lambda` `lr`; substituting `s_val -> u_val`
+    // (0-use Unique in `r0`) forces Tier-3 compaction and downgrades `u_val` to `Shared`.
+    let mut interner = Interner::new();
+    let f0 = interner.intern("f2b_0");
+    let f1 = interner.intern("f2b_1");
+    let f_arr = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let f_arr_u = EdgeFact {
+        alias: AliasClass::Unique,
+        ..f_arr.clone()
+    };
+
+    for (use_as_result, with_kp) in [(false, false), (true, false), (false, true)] {
+        let mut b = ModuleBuilder::new();
+        let (fid0, r0, p0) = b.begin_function(
+            f0,
+            &[
+                ParamSpec::new(f_arr.clone()),
+                ParamSpec::new(f_arr_u.clone()),
+            ],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid0);
+        let (lr, _) = b.create_region(RegionKind::Lambda, &[])?;
+        let ret_ty = if use_as_result {
+            b.set_region_results(lr, &[p0[0]])?;
+            ZirType::Array(Box::new(ZirType::Int))
+        } else {
+            let (_, len_v) = b.emit_prim(lr, PrimOp::ArrayLen, &[p0[0]], f_int(), sp())?;
+            b.set_region_results(lr, &[len_v])?;
+            ZirType::Int
+        };
+        let (n_lam, lam_v) = b.emit_lambda(
+            r0,
+            lr,
+            0,
+            1,
+            &[],
+            EdgeFact::typed(ZirType::Function {
+                params: vec![],
+                results: vec![ret_ty],
+            }),
+            sp(),
+        )?;
+        b.set_region_results(r0, &[lam_v])?;
+        let (_, r1, p1) = b.begin_function(f1, &[ParamSpec::new(f_int())], false, sp())?;
+        b.set_region_results(r1, &[p1[0]])?;
+        let mut m = b.finish();
+        if with_kp {
+            m.keypaths.push(ValueKeyPath {
+                value: lam_v,
+                source: None,
+                transform: LineageTransform::Root,
+                keypath: KeyPath::root(),
+                origin: OriginDescriptor::new(None, sp()),
+            });
+        }
+        let h = alpha_hash_module(&m, &interner)?;
+        let mut st = IncrementalReplayState::new(&m, h, &interner);
+        let mut batch = ReplayBatch::new(&st.module, vec![n_lam.0], vec![n_lam], vec![0]);
+        batch.substitute(p0[0], p0[1]);
+        st.commit_batch(batch, AlgebraLawId::DeadPruning, 0, &interner)?;
+        assert!(find_multi_use_unique_values(&st.module).is_empty());
+        assert_eq!(st.current_digest, alpha_hash_module(&st.module, &interner)?);
+    }
+    // Same-region 1-use subst of Shared -> 0-use Unique stays in Tier-1 (`subst_reaches_other_region == false`).
+    for mode in 0u8..3 {
+        let mut b = ModuleBuilder::new();
+        let (fid0, r0, p0) = b.begin_function(
+            f0,
+            &[
+                ParamSpec::new(f_arr.clone()),
+                ParamSpec::new(f_arr_u.clone()),
+            ],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid0);
+        let (n_anchor, anchor_out) = match mode {
+            1 => (
+                b.emit_const(r0, ConstVal::Int(Int::one()), f_int(), sp())?
+                    .0,
+                p0[0],
+            ),
+            2 => {
+                let (ln, _) = b.emit_prim(r0, PrimOp::ArrayLen, &[p0[0]], f_int(), sp())?;
+                let (_, cv) = b.emit_const(r0, ConstVal::Int(Int::one()), f_int(), sp())?;
+                (ln, cv)
+            }
+            _ => b.emit_prim(r0, PrimOp::ArrayLen, &[p0[0]], f_int(), sp())?,
+        };
+        b.set_region_results(r0, &[anchor_out])?;
+        let m_same = b.finish();
+        let h_same = alpha_hash_module(&m_same, &interner)?;
+        let mut st_same = IncrementalReplayState::new(&m_same, h_same, &interner);
+        let mut batch_same =
+            ReplayBatch::new(&st_same.module, vec![n_anchor.0], vec![n_anchor], vec![0]);
+        if mode == 2 {
+            batch_same.mark_dead(n_anchor);
+        }
+        batch_same.substitute(p0[0], p0[1]);
+        st_same.commit_batch(batch_same, AlgebraLawId::DeadPruning, 0, &interner)?;
+        st_same.sync_all_dirty_regions();
+        assert_eq!(
+            st_same.current_digest,
+            alpha_hash_module(&st_same.module, &interner)?
+        );
     }
     Ok(())
 }

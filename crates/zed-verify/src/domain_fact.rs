@@ -6,14 +6,17 @@
 //! forged `EdgeFact` intervals over literal constants or literal collections).
 
 use zed_num::Int;
-use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule, ZirType};
+use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, ValueId, ZirModule, ZirType};
 
 use crate::cert::{DomainFactKind, LinearWitness, RewriteStep};
 use crate::cert_replay::CombinedReplayError;
 use crate::cert_validate::verify_linear_witness;
 use crate::domain_fact_problems::{
     bounds_check_problem, congruence_mod_problem, congruence_neq_problem, derived_arith_bounds,
-    overflow_check_problem, slice_bounds_problem,
+    literal_int, overflow_check_problem, producer_of, slice_bounds_problem, sound_coll_len,
+};
+pub use crate::domain_fact_problems::{
+    proved_nonzero_int_value, proved_positive_int_value, sound_int_bounds,
 };
 use crate::farkas::FarkasConclusion;
 use crate::law_replay::{in_half_open_range_problem, nonzero_int_problem};
@@ -363,89 +366,6 @@ fn verify_congruence(
             "linear problem does not match derived congruence obligation",
         ))
     }
-}
-
-fn producer_of(module: &ZirModule, vid: ValueId) -> Option<NodeId> {
-    match module.values.get(vid)?.origin {
-        ValueOrigin::NodeOutput { node, .. } => Some(node),
-        ValueOrigin::RegionParam { .. } => None,
-    }
-}
-
-fn literal_int(module: &ZirModule, vid: ValueId) -> Option<Int> {
-    let prod = producer_of(module, vid)?;
-    let Some(NodeKind::Const(cid)) = module.nodes.get(prod).map(|n| n.kind) else {
-        return None;
-    };
-    match module.const_val(cid) {
-        Some(ConstVal::Int(n)) => Some(n.clone()),
-        _ => None,
-    }
-}
-
-fn sound_coll_len(module: &ZirModule, coll: ValueId) -> Option<Int> {
-    let prod = producer_of(module, coll)?;
-    let kind = module.nodes.get(prod).map(|n| n.kind)?;
-    let ins = module.node_inputs(prod).unwrap_or(&[]);
-    match kind {
-        NodeKind::Prim(PrimOp::ArrayMake | PrimOp::SeqMake) => Some(Int::from(ins.len() as i64)),
-        NodeKind::Prim(PrimOp::RangeMake { inclusive }) if ins.len() == 2 => {
-            let (lo, hi) = (literal_int(module, ins[0])?, literal_int(module, ins[1])?);
-            lo.to_i64()?;
-            hi.to_i64()?;
-            let hi_excl = if inclusive { hi.add(&Int::one()) } else { hi };
-            let diff = hi_excl.sub(&lo);
-            Some(if diff.is_positive() {
-                diff
-            } else {
-                Int::zero()
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Derives sound `(lo, hi)` integer bounds for `vid`. Literal constants and
-/// literal `ArrayLen`/`RangeLen` decide directly without trusting `EdgeFact`.
-pub(crate) fn sound_int_bounds(
-    module: &ZirModule,
-    vid: ValueId,
-) -> Option<(Option<Int>, Option<Int>)> {
-    if let Some(prod) = producer_of(module, vid)
-        && let Some(node) = module.nodes.get(prod)
-    {
-        match node.kind {
-            NodeKind::Const(cid) => {
-                return match module.const_val(cid) {
-                    Some(ConstVal::Int(n)) => Some((Some(n.clone()), Some(n.clone()))),
-                    _ => None,
-                };
-            }
-            NodeKind::Prim(PrimOp::ArrayLen | PrimOp::RangeLen) => {
-                if let Some(&coll) = module.node_inputs(prod).and_then(|ins| ins.first())
-                    && let Some(len) = sound_coll_len(module, coll)
-                {
-                    return Some((Some(len.clone()), Some(len)));
-                }
-            }
-            _ => {}
-        }
-    }
-    let fact = module.edge_fact(vid)?;
-    if fact.ty != ZirType::Int {
-        return None;
-    }
-    let dom = fact.domain.as_ref()?;
-    if dom.is_bottom {
-        return None;
-    }
-    let iv = dom.interval.as_ref()?;
-    if let (Some(lo), Some(hi)) = (&iv.lo, &iv.hi)
-        && lo > hi
-    {
-        return None;
-    }
-    Some((iv.lo.clone(), iv.hi.clone()))
 }
 
 fn sound_congruence(module: &ZirModule, lhs: ValueId, op: PrimOp, rhs: &Int) -> Option<(Int, Int)> {

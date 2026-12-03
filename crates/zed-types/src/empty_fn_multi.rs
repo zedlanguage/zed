@@ -7,6 +7,9 @@ use crate::empty_fn::{
     empty_domain_ret_goal, fast_params_carrier_disjoint, params_all_disjoint_goal,
     params_covered_by_union, params_disjoint_goal, params_empty_goal, params_sub_goal,
 };
+use crate::empty_fn_fast::{
+    active_arrows_fast_pairwise_disjoint, all_arrows_fast_pairwise_disjoint,
+};
 use crate::error::TypeRefusal;
 
 /// Explicit state machine for overloaded positive arrow intersections (`p >= 2`)
@@ -107,12 +110,7 @@ pub(crate) fn step_fn_work(
 }
 
 /// Pairwise domain-conflict check across overloaded positive arrow intersections.
-///
-/// Rule 4 complexity: entered ONLY for multi-arrow intersections (`pos_conj.len() >= 2`;
-/// flat arrow unions use `O(N + M)` [`crate::empty_fn::FnDisjState`]). Checking
-/// disjointness among `k` arbitrary semantic parameter sets has an `Ω(k^2)` lower
-/// bound in general; `fast_params_carrier_disjoint` skips carrier-disjoint pairs
-/// in `O(1)` without scheduling `ConjDiff` goals.
+/// Uses `O(n log n)` fast disjointness before falling back to semantic pairs.
 fn step_pair_conflict(
     arena: &TypeArena,
     mut state: FnWorkState,
@@ -123,6 +121,9 @@ fn step_pair_conflict(
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
     if !awaiting_dom {
+        if i == 0 && j == 1 && all_arrows_fast_pairwise_disjoint(arena, &state.pos_arrows) {
+            return finish_pair_conflicts(state, stack, vals);
+        }
         while i + 1 < state.pos_arrows.len() {
             if j >= state.pos_arrows.len() {
                 i += 1;
@@ -288,7 +289,7 @@ fn step_neg_arrow(
             step_find_active(state, neg_idx, pos_idx, active, stack, vals)
         }
         NegArrowStep::CheckAllRet { active, idx } => {
-            step_check_ret(state, neg_idx, active, idx, stack, vals)
+            step_check_ret(arena, state, neg_idx, active, idx, stack, vals)
         }
         NegArrowStep::CheckDisjoint { active, a, b } => {
             step_check_disjoint(arena, state, neg_idx, active, (a, b), stack, vals)
@@ -367,6 +368,7 @@ fn step_find_active(
 }
 
 fn step_check_ret(
+    arena: &TypeArena,
     state: FnWorkState,
     neg_idx: usize,
     active: Vec<usize>,
@@ -392,7 +394,10 @@ fn step_check_ret(
         vals.push(true);
         return Ok(());
     }
-    if active.len() <= 1 {
+    if active.len() <= 1
+        || !state.has_overlap
+        || active_arrows_fast_pairwise_disjoint(arena, &state.pos_arrows, &active)
+    {
         return start_neg_arrows(state, neg_idx + 1, stack, vals);
     }
     let dis = params_disjoint_goal(
@@ -408,10 +413,7 @@ fn step_check_ret(
     )
 }
 
-/// Verifies pairwise domain disjointness among active overloaded arrows covering
-/// `neg_arrows[neg_idx]`. Rule 4 complexity: `active` is a subset of the
-/// single-intersection overload set (`k = |pos_conj|`), with `O(1)` carrier-mask
-/// short-circuiting before scheduling semantic `ConjDiff` goals.
+/// Verifies pairwise domain disjointness among active overloaded arrows.
 fn step_check_disjoint(
     arena: &TypeArena,
     state: FnWorkState,

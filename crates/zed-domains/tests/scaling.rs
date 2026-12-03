@@ -3,7 +3,8 @@
 //! `CountingAllocator` heap bytes across all 6 core domain workloads).
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling, check_scaling_allocating,
 };
 use zed_ds::{DiGraphBuilder, NodeId};
 use zed_num::{CanonF16, CanonF64, Int, Rat};
@@ -26,6 +27,14 @@ fn lcg(seed: &mut u64) -> u64 {
 }
 
 fn assert_scaling(report: &ScalingReport) {
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x fell below linear minimum 4.0x",
+        report.name,
+        report.work_ratio
+    );
     assert!(
         report.work_ratio <= PREFERRED_RATIO,
         "{} work ratio {:.2}x exceeded preferred {:.1}x",
@@ -443,5 +452,29 @@ fn zed_domains_o_n_log_n_scaling_suite() {
         diff_scc_rep.work_ratio,
         diff_scc_rep.metric,
         diff_scc_rep.bytes_ratio.unwrap_or(0.0),
+    );
+
+    assert_quadratic_negative_control();
+}
+
+fn assert_quadratic_negative_control() {
+    let res = check_scaling(
+        "quadratic_negative_control",
+        128,
+        2,
+        |n| (0..n).map(|i| i as u64).collect::<Vec<_>>(),
+        |xs| {
+            let mut acc = 0u64;
+            for &a in xs {
+                for &b in xs {
+                    acc = acc.wrapping_add(a ^ b);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(
+        matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {res:?}"
     );
 }

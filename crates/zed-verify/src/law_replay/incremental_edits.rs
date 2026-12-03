@@ -89,12 +89,15 @@ impl IncrementalReplayState {
             }
             let in_start = node.inputs.start as usize;
             let in_end = in_start + node.inputs.len as usize;
+            let count_uses = !matches!(node.kind, NodeKind::Return);
             for pos in in_start..in_end {
                 let raw = self.module.value_pool[pos];
                 let resolved = batch.subst.get(&raw).copied().unwrap_or(raw);
                 self.module.value_pool[pos] = resolved;
-                self.idx.use_counts[resolved.index()] =
-                    self.idx.use_counts[resolved.index()].saturating_add(1);
+                if count_uses {
+                    self.idx.use_counts[resolved.index()] =
+                        self.idx.use_counts[resolved.index()].saturating_add(1);
+                }
                 self.value_users[resolved.index()].push(nid);
             }
         }
@@ -142,11 +145,15 @@ impl IncrementalReplayState {
                 }
             }
             if rewrote > 0 {
-                self.idx.use_counts[old_v.index()] =
-                    self.idx.use_counts[old_v.index()].saturating_sub(rewrote);
-                if let Some(cnt) = self.idx.use_counts.get_mut(new_v.index()) {
-                    *cnt = cnt.saturating_add(rewrote);
-                    self.value_users[new_v.index()].push(c);
+                if !matches!(node.kind, NodeKind::Return) {
+                    self.idx.use_counts[old_v.index()] =
+                        self.idx.use_counts[old_v.index()].saturating_sub(rewrote);
+                    if let Some(cnt) = self.idx.use_counts.get_mut(new_v.index()) {
+                        *cnt = cnt.saturating_add(rewrote);
+                    }
+                }
+                if let Some(users) = self.value_users.get_mut(new_v.index()) {
+                    users.push(c);
                 }
                 dirty_nodes.push(c);
                 if track_reach && self.reach_count[c.index()] > 0 {
@@ -211,9 +218,11 @@ impl IncrementalReplayState {
             {
                 remove_unreached(&mut self.region_unreached[node.region.index()], old_nd);
             }
-            for &inp in self.module.node_inputs(nid).unwrap_or(&[]) {
-                self.idx.use_counts[inp.index()] =
-                    self.idx.use_counts[inp.index()].saturating_sub(1);
+            if !matches!(node.kind, NodeKind::Return) {
+                for &inp in self.module.node_inputs(nid).unwrap_or(&[]) {
+                    self.idx.use_counts[inp.index()] =
+                        self.idx.use_counts[inp.index()].saturating_sub(1);
+                }
             }
             self.idx.purity.update_node_purity(node.region, nid, true);
             self.idx.remap_by_node[nid.index()] = None;

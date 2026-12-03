@@ -1,15 +1,13 @@
-//! Persistent `O((n + s) log n)` incremental certificate replay state.
-//!
-//! Eliminates per-step `O(n)` cloning, full-index rebuilding, full compaction,
-//! and full-module re-hashing by threading a persistent mutable graph,
-//! `RegionNodeTree` + `Fenwick` compact-ID translator, incremental `ReplayIndex`,
-//! and 3-tier BLAKE3 hash state across multi-step certificates.
+//! Persistent `O((n + s) log n)` incremental certificate replay state:
+//! persistent mutable graph, `RegionNodeTree` + `Fenwick` compact-ID
+//! translator, incremental `ReplayIndex`, and 3-tier BLAKE3 hash state.
 
 use std::collections::BTreeMap;
 
 use zed_ds::Id;
 use zed_hash::{Digest, FxHashMap};
 use zed_intern::Interner;
+use zed_zir::hash::FuncDigestTrie;
 use zed_zir::{AliasClass, FuncId, NodeId, RegionId, ValueId, ZirModule, alpha_hash_func};
 
 use crate::cert::{DomainFactKind, LinearWitness, RewriteStep, StepJustification};
@@ -22,8 +20,8 @@ use super::compact::compact_module;
 use super::incremental_edits::{build_bfs_regions, build_use_and_call_tables, in_region_producer};
 use super::incremental_extract::extract_single_func_module;
 use super::incremental_hash::{
-    combine_module_digest, finalize_region_digest, hash_node_and_outputs, hash_param_digest,
-    is_order_sensitive,
+    finalize_region_digest, hash_node_and_outputs, hash_param_digest, is_order_sensitive,
+    module_digest_from_trie,
 };
 use super::index::{ReplayBatch, ReplayIndex};
 use super::purity_cache::for_each_child_region;
@@ -46,7 +44,9 @@ pub(crate) struct IncrementalReplayState {
     pub(super) node_tree: RegionNodeTree,
     pub(super) fenwick: Fenwick,
     pub(super) func_digests: Vec<Digest>,
+    pub(super) func_trie: FuncDigestTrie,
     pub(super) func_has_calls: Vec<bool>,
+    pub(super) has_any_unique_conflict: bool,
     pub(super) func_tier1_ok: Vec<bool>,
     pub(super) all_func_digests_valid: bool,
     pub(super) region_digests: Vec<Option<Digest>>,
@@ -86,6 +86,8 @@ impl IncrementalReplayState {
         let n_len = module.nodes.len();
         let v_len = module.values.len();
         let f_len = module.funcs.len();
+        let has_any_unique_conflict =
+            !crate::fuse_check::find_multi_use_unique_values(&module).is_empty();
 
         let mut state = Self {
             module,
@@ -99,7 +101,9 @@ impl IncrementalReplayState {
             node_tree,
             fenwick,
             func_digests: vec![Digest::ZERO; f_len],
+            func_trie: FuncDigestTrie::new(),
             func_has_calls,
+            has_any_unique_conflict,
             func_tier1_ok: vec![false; f_len],
             all_func_digests_valid: false,
             region_digests: vec![None; r_len],
@@ -116,7 +120,7 @@ impl IncrementalReplayState {
     }
 
     fn init_hashes(&mut self, expected_hash: Digest, interner: &Interner) {
-        if self.func_has_calls.iter().any(|&c| c) {
+        if self.has_any_unique_conflict || self.func_has_calls.iter().any(|&c| c) {
             return;
         }
         let mut all_ok = true;
@@ -135,11 +139,20 @@ impl IncrementalReplayState {
                 break;
             }
         }
-        if all_ok && combine_module_digest(&self.module, &self.func_digests) == expected_hash {
-            self.all_func_digests_valid = true;
-        } else {
-            self.func_tier1_ok.fill(false);
+        if all_ok {
+            let trie = FuncDigestTrie::from_entries(
+                self.module
+                    .funcs
+                    .iter_enumerated()
+                    .map(|(fid, f)| (f.exported, self.func_digests[fid.index()])),
+            );
+            if module_digest_from_trie(&self.module, &self.func_digests, &trie) == expected_hash {
+                self.func_trie = trie;
+                self.all_func_digests_valid = true;
+                return;
+            }
         }
+        self.func_tier1_ok.fill(false);
     }
 
     fn init_func_tier1(&mut self, fid: FuncId, interner: &Interner) -> Option<Digest> {
@@ -231,8 +244,7 @@ impl IncrementalReplayState {
                 return None;
             }
             let fact = self.module.edge_fact(pvid).unwrap_or(&fallback_fact);
-            if depth > 0 && matches!(fact.alias, AliasClass::Unique) && self.idx.use_count(pvid) > 1
-            {
+            if matches!(fact.alias, AliasClass::Unique) && self.idx.use_count(pvid) > 1 {
                 return None;
             }
             let d =
@@ -444,23 +456,24 @@ impl IncrementalReplayState {
                 "domain-fact matched node ids must be strictly ascending",
             ));
         }
+        let oob = "domain-fact matched node id is out of bounds";
         let mut matched_nodes = Vec::with_capacity(step.matched.len());
         if self.use_raw_ids {
             let count = self.module.nodes.len();
             for &id in &step.matched {
                 if (id as usize) >= count {
-                    return Err(bad("domain-fact matched node id is out of bounds"));
+                    return Err(bad(oob));
                 }
                 matched_nodes.push(NodeId(id));
             }
         } else {
             for &compact in &step.matched {
                 let Some((bfs_idx, offset)) = self.fenwick.find(compact as usize) else {
-                    return Err(bad("domain-fact matched node id is out of bounds"));
+                    return Err(bad(oob));
                 };
                 let rid = self.bfs_regions[bfs_idx];
                 let Some(phys) = self.node_tree.nth(rid, offset) else {
-                    return Err(bad("domain-fact matched node id is out of bounds"));
+                    return Err(bad(oob));
                 };
                 matched_nodes.push(phys);
             }

@@ -17,7 +17,7 @@ fn formats_every_type_node_and_precedence_combination() {
     let mut arena = TypeArena::new();
 
     assert_eq!(arena.format_type(arena.never, &interner), "never");
-    assert_eq!(arena.format_type(arena.any, &interner), "any");
+    assert_eq!(arena.format_type(arena.any, &interner), "_");
     assert_eq!(arena.format_type(arena.unit, &interner), "()");
     assert_eq!(arena.format_type(arena.bool_ty, &interner), "bool");
     assert_eq!(arena.format_type(arena.bool_true, &interner), "true");
@@ -100,13 +100,18 @@ fn formats_every_type_node_and_precedence_combination() {
         false,
     ));
     assert_eq!(format_type(&arena, &interner, f64_unit), "f64[0.0..=1.0]");
-    assert_eq!(format_type(&arena, &interner, f64_non_nan), "f64[!NaN]");
+    assert_eq!(format_type(&arena, &interner, f64_non_nan), "f64[_..]");
     assert_eq!(format_type(&arena, &interner, f64_lo_inf), "f64[..=1.0]");
     assert_eq!(format_type(&arena, &interner, f64_hi_inf), "f64[0.0..]");
-    assert_eq!(format_type(&arena, &interner, f64_nan), "f64[NaN]");
+    assert_eq!(format_type(&arena, &interner, f64_nan), "f64 \\ f64[_..]");
     assert_eq!(
         format_type(&arena, &interner, f64_unit_nan),
-        "f64[0.0..=1.0] | f64[NaN]"
+        "f64[0.0..=1.0] | (f64 \\ f64[_..])"
+    );
+    let not_f64_nan = arena.neg(f64_nan);
+    assert_eq!(
+        format_type(&arena, &interner, not_f64_nan),
+        "!(f64 \\ f64[_..])"
     );
     assert_eq!(format_type(&arena, &interner, f32_iv), "f32[-0.0..=2.5]");
     assert_eq!(format_type(&arena, &interner, f16_iv), "f16[0.0..=1.0]");

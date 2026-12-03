@@ -290,7 +290,7 @@ fn cov_incremental_init_fallbacks_and_all_three_commit_tiers() -> Res {
                 .is_err()
         );
 
-        // Unique Function entry param is allowed in Tier-1 (matches Tier-2/3 find_multi_use_unique_values).
+        // Same-scope borrowed MapLen read on Unique Function entry param is allowed (falls back cleanly).
         let mut st_u = IncrementalReplayState::new(&m0, h0, &interner);
         let mut b_u = ReplayBatch::new(&st_u.module, vec![unr_use.0], vec![unr_use], vec![0]);
         let _ = b_u.emit_prim(

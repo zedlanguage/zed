@@ -20,53 +20,13 @@ pub(crate) fn const_i64_val(module: &ZirModule, idx: &VerifyIndex, vid: ValueId)
 }
 
 /// Returns `true` iff `vid` is statically proved `>= 1`.
-pub(crate) fn proved_positive_int(module: &ZirModule, idx: &VerifyIndex, vid: ValueId) -> bool {
-    if let Some(cv) = idx.const_of(module, vid) {
-        return matches!(cv, ConstVal::Int(n) if n.is_positive());
-    }
-    if let Some(len) = literal_array_len(module, idx, vid) {
-        return len > 0;
-    }
-    module
-        .edge_fact(vid)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(|d| d.interval.as_ref())
-        .and_then(|iv| iv.lo.as_ref())
-        .is_some_and(|lo| *lo >= Int::one())
+pub(crate) fn proved_positive_int(module: &ZirModule, _idx: &VerifyIndex, vid: ValueId) -> bool {
+    crate::domain_fact::proved_positive_int_value(module, vid)
 }
 
 /// Returns `true` iff `vid` is statically proved nonzero.
-pub(crate) fn proved_nonzero_int(module: &ZirModule, idx: &VerifyIndex, vid: ValueId) -> bool {
-    if let Some(cv) = idx.const_of(module, vid) {
-        return matches!(cv, ConstVal::Int(n) if !n.is_zero());
-    }
-    if let Some(len) = literal_array_len(module, idx, vid) {
-        return len > 0;
-    }
-    module
-        .edge_fact(vid)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(|d| d.interval.as_ref())
-        .is_some_and(|iv| {
-            iv.lo.as_ref().is_some_and(Int::is_positive)
-                || iv.hi.as_ref().is_some_and(Int::is_negative)
-        })
-}
-
-fn literal_array_len(module: &ZirModule, idx: &VerifyIndex, vid: ValueId) -> Option<usize> {
-    let len_nid = idx.producer(vid)?;
-    matches!(
-        module.nodes.get(len_nid)?.kind,
-        NodeKind::Prim(PrimOp::ArrayLen)
-    )
-    .then_some(())?;
-    let arr_nid = idx.producer(*node_ins(module, len_nid).first()?)?;
-    matches!(
-        module.nodes.get(arr_nid)?.kind,
-        NodeKind::Prim(PrimOp::ArrayMake)
-    )
-    .then_some(())?;
-    Some(node_ins(module, arr_nid).len())
+pub(crate) fn proved_nonzero_int(module: &ZirModule, _idx: &VerifyIndex, vid: ValueId) -> bool {
+    crate::domain_fact::proved_nonzero_int_value(module, vid).is_some()
 }
 
 /// Layout bijection & Entry-10 `is_affine` classification across a fused pipeline.

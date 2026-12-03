@@ -536,7 +536,7 @@ fn verifies_dict_merger_group_merger_and_vec_merger_builders() -> TestResult {
         let mut a = ModuleBuilder::new();
         let (fid, rid, ps) = a.begin_function(
             f,
-            &[ParamSpec::new(f_arr_int()), ParamSpec::new(init_f.clone())],
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(out_f.clone())],
             true,
             sp(),
         )?;

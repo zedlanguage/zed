@@ -18,7 +18,8 @@ use crate::domain_fact::verify_domain_fact_step;
 use crate::farkas::FarkasError;
 use crate::fuse_check::{
     FuseCheckContext, FuseCheckError, FusionAuditReport, check_rc_balance_only,
-    check_signatures_only, replay_single_fusion_intermediate, verify_single_fusion_final,
+    check_signatures_only, check_unique_aliases_only, replay_single_fusion_intermediate,
+    verify_single_fusion_final,
 };
 use crate::law_replay::{
     IncrementalReplayState, LawReplayContext, LawReplayError, replay_step_inner,
@@ -380,6 +381,7 @@ fn replay_trace_step(
     if next_hash != step.after {
         return Err(CombinedReplayError::AfterHashMismatch { step: step_idx });
     }
+    check_unique_aliases_only(next_state).map_err(CombinedReplayError::RcOrSignature)?;
     match &step.justification {
         StepJustification::Law { .. } => {
             let _ =
@@ -446,6 +448,9 @@ pub fn verify_combined_trace(
         return Err(CombinedReplayError::InitialHashMismatch);
     }
     check_rc_balance_only(initial, false).map_err(CombinedReplayError::RcOrSignature)?;
+    if cert.steps.is_empty() {
+        check_unique_aliases_only(initial).map_err(CombinedReplayError::RcOrSignature)?;
+    }
 
     let mut acc = CombinedStepAcc {
         law_steps: 0,

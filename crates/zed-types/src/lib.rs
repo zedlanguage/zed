@@ -32,6 +32,7 @@ pub mod empty;
 mod empty_coll;
 mod empty_fast;
 mod empty_fn;
+mod empty_fn_fast;
 mod empty_fn_multi;
 mod empty_map;
 mod empty_mu;
@@ -45,6 +46,7 @@ pub mod float_domain;
 /// Exact `O(n log n)` integer-domain set algebra with divisor-chain modular coverage.
 pub mod int_set;
 mod int_set_cong;
+mod int_set_cover;
 mod int_set_index;
 /// Contractive regular recursive `mu`-types, unfolding, validation, and polarity analyses.
 pub mod mu;
@@ -56,6 +58,7 @@ mod mu_subst;
 pub mod print;
 mod print_doc;
 mod print_sort;
+mod print_tydoc;
 /// Canonical structural record types, width subtyping, projection, and `with` updates.
 pub mod record;
 mod record_ops;
@@ -65,6 +68,7 @@ pub mod subtype;
 pub mod union;
 mod union_project;
 mod union_tracker;
+mod union_tracker_cover;
 mod union_tracker_fast;
 mod union_tracker_spans;
 /// Concrete missing-case witness synthesis from non-empty residual types.

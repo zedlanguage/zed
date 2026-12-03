@@ -9,14 +9,15 @@ use zed_num::{CanonF64, Int};
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
 use zed_zir::{
-    AliasClass, ConstVal, DomainSummary, EdgeFact, EmptyLevelPolicy, IntInterval, LineageTransform,
-    ModuleBuilder, NodeRemapInfo, ParamSpec, PrimOp, RegionKind, ZirRemapOp, ZirType,
+    AliasClass, ConstVal, DomainSummary, EdgeFact, EmptyLevelPolicy, IntInterval, KeyPath, KeyStep,
+    LineageTransform, ModuleBuilder, NodeRemapInfo, OriginDescriptor, ParamSpec, PrimOp,
+    RegionKind, ValueKeyPath, ZirRemapOp, ZirType,
 };
 
 use crate::fuse::guards::{is_node_directly_impure, prefix_scan_sound_to_sequentialize};
-use crate::fuse::prune::downgrade_shared_container_aliases;
+use crate::fuse::prune::{downgrade_shared_container_aliases, prune_orphaned_pure_defs};
 use crate::laws::guards::{proved_nonzero_int, value_non_atom_pure};
-use crate::laws::index::ModuleIndex;
+use crate::laws::index::{ModuleIndex, RewriteBatch};
 use crate::{FuseConfig, LawConfig, apply_law, fuse_module};
 
 type Res = Result<(), Box<dyn Error>>;
@@ -232,7 +233,7 @@ fn cov_opt_b1_scan_b2_d2_and_d3_group_edges() -> Res {
                 .cert
                 .steps
                 .len(),
-            1
+            usize::from(!is_set)
         );
     }
     Ok(())
@@ -331,7 +332,7 @@ fn cov_opt_guards_fuse_nonzero_and_acc_escape() -> Res {
     assert!(proved_nonzero_int(&m, &idx, ps[2]).is_none());
     assert!(proved_nonzero_int(&m, &idx, alen1).is_some());
     assert!(proved_nonzero_int(&m, &idx, alen0).is_none());
-    assert!(proved_nonzero_int(&m, &idx, rlen_pos).is_none());
+    assert_eq!(proved_nonzero_int(&m, &idx, rlen_pos), Some(Int::from(6)));
     assert!(proved_nonzero_int(&m, &idx, rlen_empty).is_none());
     assert!(value_non_atom_pure(&m, &idx, alen1));
     assert!(is_node_directly_impure(&m, zed_zir::NodeId(9999)));
@@ -342,6 +343,59 @@ fn cov_opt_guards_fuse_nonzero_and_acc_escape() -> Res {
         &FuseConfig::default()
     ));
     downgrade_shared_container_aliases(&mut m);
+    m.keypaths.push(ValueKeyPath {
+        value: alen1,
+        source: Some(ps[0]),
+        transform: LineageTransform::Preserve,
+        keypath: KeyPath::from_steps(vec![KeyStep::DynamicKey(ps[1])]),
+        origin: OriginDescriptor::new(None, sp()),
+    });
+    m.keypaths.push(ValueKeyPath {
+        value: alen0,
+        source: None,
+        transform: LineageTransform::Root,
+        keypath: KeyPath::from_steps(vec![KeyStep::Rank(0)]),
+        origin: OriginDescriptor::new(None, sp()),
+    });
+    let mut pbatch = RewriteBatch::new(&m, 64);
+    pbatch.mark_dead(zed_zir::NodeId(m.nodes.len() as u32 - 1));
+    prune_orphaned_pure_defs(&m, &mut pbatch);
+    // Cascade-delete an orphaned pure Lambda whose body uses an outer pure Const,
+    // a non-prunable Div, and an already-dead inner node to cover `fuse/prune.rs`.
+    let mut bl = ModuleBuilder::new();
+    let (lfid, lrid, lps) = bl.begin_function(
+        f,
+        &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    bl.set_entry(lfid);
+    let (_, outer_c) = bl.emit_const(lrid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+    let (_, outer_div) = bl.emit_prim(lrid, PrimOp::Div, &[lps[1], outer_c], f_int(), sp())?;
+    let (lbody, lbp) = bl.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
+    let (inner_dead, _) = bl.emit_const(lbody, ConstVal::Int(Int::from(9)), f_int(), sp())?;
+    let (_, ladd) = bl.emit_prim(lbody, PrimOp::Add, &[lbp[0], outer_div], f_int(), sp())?;
+    bl.set_region_results(lbody, &[ladd])?;
+    let (lam_n, lam_v) = bl.emit_lambda(
+        lrid,
+        lbody,
+        1,
+        1,
+        &[],
+        EdgeFact::typed(ZirType::Function {
+            params: vec![ZirType::Int],
+            results: vec![ZirType::Int],
+        }),
+        sp(),
+    )?;
+    let (reidx_n, _) = bl.emit_prim(lrid, PrimOp::Reindex, &[lps[0], lam_v], f_arr_int(), sp())?;
+    bl.set_region_results(lrid, &[lps[1]])?;
+    let ml = bl.finish();
+    let mut lbatch = RewriteBatch::new(&ml, 64);
+    lbatch.mark_dead(reidx_n);
+    lbatch.mark_dead(inner_dead);
+    prune_orphaned_pure_defs(&ml, &mut lbatch);
+    assert!(lbatch.is_dead(lam_n));
     assert!(
         fuse_module(&m, &interner, &FuseConfig::default())?
             .cert

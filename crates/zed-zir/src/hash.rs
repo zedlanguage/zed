@@ -7,10 +7,17 @@
 //! binder `SymId`s, arena ID numbering, or the order of independent pure defs.
 
 pub(crate) mod captures;
+/// Canonical `O(log F)` order-independent prefix Merkle multiset trie for module function digests.
+pub mod merkle;
 mod scc;
 mod scc_canon;
 mod scc_fast;
 mod scc_part;
+
+pub use crate::hash_facts::{
+    hash_const, hash_edge_fact, hash_int, hash_prim_op, hash_region_kind, hash_type,
+};
+pub use merkle::FuncDigestTrie;
 
 use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
@@ -29,15 +36,23 @@ const TAG_MODULE: u8 = 0x10;
 const TAG_SCC_GROUP: u8 = 0x11;
 const TAG_SCC_MEMBER: u8 = 0x12;
 
+/// Combines an optional entry function digest and a canonical [`FuncDigestTrie`]
+/// root digest into the α-invariant BLAKE3-256 [`ZirModule`] digest.
+#[must_use]
+pub fn combine_module_digest_with_trie(entry_digest: Option<Digest>, trie_root: Digest) -> Digest {
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_tag(TAG_MODULE);
+    h.write_option(entry_digest.as_ref(), |h, &d| h.write_digest(d));
+    h.write_digest(trie_root);
+    h.finish()
+}
+
 /// Computes the α-invariant BLAKE3-256 content address of an entire [`ZirModule`].
 ///
 /// Independent of binder names, `SymId` integers, arena ID numbering, and the
 /// order of independent pure nodes or top-level functions.
 pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Digest, ZirError> {
     let func_digests = compute_all_func_digests(module, interner)?;
-    let mut h = Hasher::new(Domain::Zir);
-    h.write_tag(TAG_MODULE);
-
     let entry_digest = match module.entry {
         Some(fid) => {
             let d = func_digests
@@ -51,8 +66,6 @@ pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Dige
         }
         None => None,
     };
-    h.write_option(entry_digest.as_ref(), |h, &d| h.write_digest(d));
-
     let mut entries: Vec<(bool, Digest)> = Vec::with_capacity(module.funcs.len());
     for (fid, func) in module.funcs.iter_enumerated() {
         let d = func_digests
@@ -64,12 +77,11 @@ pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Dige
             })?;
         entries.push((func.exported, d));
     }
-    entries.sort_unstable();
-    h.write_slice(&entries, |h, &(exported, digest)| {
-        h.write_bool(exported);
-        h.write_digest(digest);
-    });
-    Ok(h.finish())
+    let trie = FuncDigestTrie::from_entries(entries);
+    Ok(combine_module_digest_with_trie(
+        entry_digest,
+        trie.root_digest(),
+    ))
 }
 
 /// Computes the α-invariant BLAKE3-256 content address of a single [`FuncId`].

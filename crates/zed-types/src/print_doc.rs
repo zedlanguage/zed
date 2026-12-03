@@ -18,167 +18,7 @@ pub(crate) const PREC_DIFF: u8 = 4;
 pub(crate) const PREC_NOT: u8 = 5;
 pub(crate) const PREC_ATOM: u8 = 6;
 
-/// Structured type formatting document IR (zero string-sentinel hacks).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TyDoc {
-    /// Atomic literal text fragment.
-    Text(String),
-    /// Adjacent sequence of sub-documents.
-    Seq(Vec<Self>),
-    /// Delimited separator-joined sequence (`open`, `parts.join(sep)`, `close`).
-    Group {
-        /// Opening delimiter (may be empty).
-        open: &'static str,
-        /// Separator between adjacent parts.
-        sep: &'static str,
-        /// Closing delimiter (may be empty).
-        close: &'static str,
-        /// Ordered child documents.
-        parts: Vec<Self>,
-    },
-    /// Parenthesized sub-document `(<inner>)`.
-    Paren(Box<Self>),
-}
-
-impl Drop for TyDoc {
-    fn drop(&mut self) {
-        let mut stack = Vec::new();
-        drain_doc_children(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain_doc_children(&mut node, &mut stack);
-        }
-    }
-}
-
-fn drain_doc_children(doc: &mut TyDoc, stack: &mut Vec<TyDoc>) {
-    match doc {
-        TyDoc::Seq(parts) | TyDoc::Group { parts, .. } => stack.append(parts),
-        TyDoc::Paren(inner) => {
-            stack.push(std::mem::replace(
-                inner.as_mut(),
-                TyDoc::Text(String::new()),
-            ));
-        }
-        TyDoc::Text(_) => {}
-    }
-}
-
-impl TyDoc {
-    /// Computes the exact UTF-8 byte length of [`Self::render`] iteratively in
-    /// `O(nodes)` time and `O(depth)` stack space.
-    #[must_use]
-    pub fn rendered_len(&self) -> usize {
-        let mut total = 0usize;
-        let mut stack: Vec<&Self> = vec![self];
-        while let Some(doc) = stack.pop() {
-            match doc {
-                Self::Text(s) => total += s.len(),
-                Self::Seq(parts) => stack.extend(parts.iter()),
-                Self::Paren(inner) => {
-                    total += 2;
-                    stack.push(inner);
-                }
-                Self::Group {
-                    open,
-                    sep,
-                    close,
-                    parts,
-                } => {
-                    total += open.len() + close.len();
-                    if parts.len() > 1 {
-                        total += sep.len() * (parts.len() - 1);
-                    }
-                    stack.extend(parts.iter());
-                }
-            }
-        }
-        total
-    }
-
-    /// Iteratively renders this document tree into a canonical UTF-8 [`String`]
-    /// using `O(depth)` stack space and a single output allocation.
-    #[must_use]
-    pub fn render(&self) -> String {
-        if let Self::Text(s) = self {
-            return s.clone();
-        }
-        let mut out = String::with_capacity(self.rendered_len());
-        self.render_into(&mut out);
-        out
-    }
-
-    pub(crate) fn render_into(&self, out: &mut String) {
-        enum Item<'a> {
-            Doc(&'a TyDoc),
-            SeqRest(&'a [TyDoc]),
-            GroupRest {
-                sep: &'static str,
-                close: &'static str,
-                parts: &'a [TyDoc],
-            },
-            Lit(&'static str),
-        }
-        let mut stack: Vec<Item<'_>> = vec![Item::Doc(self)];
-        while let Some(item) = stack.pop() {
-            match item {
-                Item::Lit(s) => out.push_str(s),
-                Item::Doc(Self::Text(s)) => out.push_str(s),
-                Item::Doc(Self::Seq(parts)) => {
-                    if let Some((first, rest)) = parts.split_first() {
-                        if !rest.is_empty() {
-                            stack.push(Item::SeqRest(rest));
-                        }
-                        stack.push(Item::Doc(first));
-                    }
-                }
-                Item::SeqRest(parts) => {
-                    if let Some((first, rest)) = parts.split_first() {
-                        if !rest.is_empty() {
-                            stack.push(Item::SeqRest(rest));
-                        }
-                        stack.push(Item::Doc(first));
-                    }
-                }
-                Item::Doc(Self::Paren(inner)) => {
-                    stack.push(Item::Lit(")"));
-                    stack.push(Item::Doc(inner));
-                    out.push('(');
-                }
-                Item::Doc(Self::Group {
-                    open,
-                    sep,
-                    close,
-                    parts,
-                }) => {
-                    out.push_str(open);
-                    if let Some((first, rest)) = parts.split_first() {
-                        stack.push(Item::GroupRest {
-                            sep,
-                            close,
-                            parts: rest,
-                        });
-                        stack.push(Item::Doc(first));
-                    } else {
-                        out.push_str(close);
-                    }
-                }
-                Item::GroupRest { sep, close, parts } => {
-                    if let Some((first, rest)) = parts.split_first() {
-                        out.push_str(sep);
-                        stack.push(Item::GroupRest {
-                            sep,
-                            close,
-                            parts: rest,
-                        });
-                        stack.push(Item::Doc(first));
-                    } else {
-                        out.push_str(close);
-                    }
-                }
-            }
-        }
-    }
-}
+pub use crate::print_tydoc::TyDoc;
 
 /// Structured comparison report explaining a subtype check `found <: expected`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,10 +136,10 @@ fn format_float_iv<F: CanonFloat>(name: &str, iv: FloatInterval<F>) -> (String, 
     }
     match (iv.bounds(), iv.may_nan()) {
         (None, false) => ("never".to_owned(), PREC_ATOM),
-        (None, true) => (format!("{name}[NaN]"), PREC_ATOM),
+        (None, true) => (format!("{name} \\ {name}[_..]"), PREC_DIFF),
         (Some((lo, hi)), may_nan) => {
             let range = if lo == F::neg_inf() && hi == F::pos_inf() {
-                format!("{name}[!NaN]")
+                format!("{name}[_..]")
             } else if lo == F::neg_inf() {
                 format!("{name}[..={}]", format_float_endpoint(hi))
             } else if hi == F::pos_inf() {
@@ -312,7 +152,7 @@ fn format_float_iv<F: CanonFloat>(name: &str, iv: FloatInterval<F>) -> (String, 
                 )
             };
             if may_nan {
-                (format!("{range} | {name}[NaN]"), PREC_UNION)
+                (format!("{range} | ({name} \\ {name}[_..])"), PREC_UNION)
             } else {
                 (range, PREC_ATOM)
             }
@@ -420,7 +260,7 @@ pub(crate) fn finish_range_doc(explicit_finite: bool, out: &mut Vec<(TyDoc, u8)>
 pub(crate) enum MorphPrintKind {
     Map,
     Partial,
-    TwoBound { finite: bool },
+    TwoBound,
 }
 
 pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8)>) {
@@ -446,36 +286,19 @@ pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8
                 PREC_ARROW,
             ));
         }
-        MorphPrintKind::TwoBound { finite } => {
+        MorphPrintKind::TwoBound => {
             let (perm_doc, perm_prec) = pop_doc(out);
             let (guar_doc, guar_prec) = pop_doc(out);
-            if finite {
-                let bounds = TyDoc::Seq(vec![
+            out.push((
+                TyDoc::Seq(vec![
                     wrap_if(guar_doc, guar_prec < PREC_NOT),
                     TyDoc::Text(" .. ".to_owned()),
                     wrap_if(perm_doc, perm_prec < PREC_NOT),
-                ]);
-                out.push((
-                    TyDoc::Group {
-                        open: "Map(",
-                        sep: ", ",
-                        close: ")",
-                        parts: vec![bounds, val_doc],
-                    },
-                    PREC_ATOM,
-                ));
-            } else {
-                out.push((
-                    TyDoc::Seq(vec![
-                        wrap_if(guar_doc, guar_prec < PREC_NOT),
-                        TyDoc::Text(" .. ".to_owned()),
-                        wrap_if(perm_doc, perm_prec < PREC_NOT),
-                        TyDoc::Text(" -> ".to_owned()),
-                        val_doc,
-                    ]),
-                    PREC_ARROW,
-                ));
-            }
+                    TyDoc::Text(" -> ".to_owned()),
+                    val_doc,
+                ]),
+                PREC_ARROW,
+            ));
         }
     }
 }

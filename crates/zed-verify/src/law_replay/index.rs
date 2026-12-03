@@ -76,6 +76,12 @@ impl ReplayIndex {
                         *slot = Some(rid);
                     }
                 });
+                if matches!(
+                    module.nodes.get(nid).map(|n| n.kind),
+                    Some(NodeKind::Return)
+                ) {
+                    continue;
+                }
                 for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                     inc_use(&mut use_counts, inp);
                 }

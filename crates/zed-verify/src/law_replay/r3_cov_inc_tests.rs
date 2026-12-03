@@ -464,5 +464,32 @@ fn cov_incremental_hash_all_const_type_fact_and_remap_variants() -> Res {
         let got = hash_node_and_outputs(&m, &idx2, n_tg, &vds, &rds, &interner);
         assert_eq!(got.is_some(), i % 4 != 3);
     }
+    let sub_cert = ZirInjectivityCert {
+        catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+        entry: ZirCatalogEntry::Identity,
+        invertibility: ZirEdgeInvertibility::Bijective,
+        requires_collision_atom: false,
+        digest: Digest::ZERO,
+        detail: ZirWitnessDetail::Identity,
+        sub_witnesses: vec![ZirInjectivityCert {
+            catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+            entry: ZirCatalogEntry::Identity,
+            invertibility: ZirEdgeInvertibility::Bijective,
+            requires_collision_atom: false,
+            digest: Digest::ZERO,
+            detail: ZirWitnessDetail::Identity,
+            sub_witnesses: Vec::new(),
+        }],
+    };
+    m.remaps = vec![NodeRemapInfo {
+        node: n_tg,
+        op: ZirRemapOp::Group,
+        cert: Some(sub_cert),
+        lineage: LineageTransform::Root,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    }];
+    let idx_sub = ReplayIndex::build(&m);
+    assert!(hash_node_and_outputs(&m, &idx_sub, n_tg, &vds, &rds, &interner).is_none());
     Ok(())
 }

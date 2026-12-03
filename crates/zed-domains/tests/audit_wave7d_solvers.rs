@@ -39,26 +39,62 @@ fn c3_01_and_a3_12_acyclic_linear_soundness_matrix() {
         RefusalKind::CoupledDenseSystem
     );
 
-    // 2. Triangular equality component alongside unrelated inequality component succeeds!
-    let mut s_split = AcyclicLinearSolver::new(4);
-    s_split.add(lc(vec![term(0, 1)], CmpOp::Eq, 2)).unwrap();
+    // 2. Non-tree triangular equality component with bipartite 4-cycles alongside an
+    //    unrelated inequality component succeeds with exact narrowed bounds (not CoupledDenseSystem).
+    let mut s_split = AcyclicLinearSolver::with_bounds(vec![
+        Interval::top(),
+        Interval::top(),
+        Interval::top(),
+        Interval::top(),
+        Interval::from_i64(0, 20),
+        Interval::from_i64(2, 20),
+    ]);
+    s_split.add(lc(vec![term(0, 1)], CmpOp::Eq, 1)).unwrap();
+    // Raw bipartite graph has 4-cycles: (r1-v0-r2-v1-r1) and (r2-v1-r3-v2-r2).
     s_split
-        .add(lc(vec![term(0, 1), term(1, 1)], CmpOp::Eq, 5))
+        .add(lc(vec![term(0, 1), term(1, 1)], CmpOp::Eq, 3))
         .unwrap();
     s_split
-        .add(lc(vec![term(2, 1), term(3, 1)], CmpOp::Le, 10))
+        .add(lc(vec![term(0, 1), term(1, 1), term(2, 1)], CmpOp::Eq, 6))
+        .unwrap();
+    s_split
+        .add(lc(vec![term(1, 1), term(2, 1), term(3, 1)], CmpOp::Eq, 9))
+        .unwrap();
+    s_split
+        .add(lc(vec![term(4, 1), term(5, 1)], CmpOp::Le, 10))
         .unwrap();
     assert_eq!(
         s_split.solve(),
         Ok(LinearSolution::Narrowed {
             bounds: vec![
+                Interval::singleton(Int::from(1)),
                 Interval::singleton(Int::from(2)),
                 Interval::singleton(Int::from(3)),
-                Interval::top(),
-                Interval::top(),
+                Interval::singleton(Int::from(4)),
+                Interval::from_i64(0, 8),
+                Interval::from_i64(2, 10),
             ]
         })
     );
+
+    // 2b. Contradictory non-tree triangular equality 4-cycle alongside an unrelated inequality -> Unsat.
+    let mut s_split_unsat = AcyclicLinearSolver::new(5);
+    s_split_unsat
+        .add(lc(vec![term(0, 1)], CmpOp::Eq, 1))
+        .unwrap();
+    s_split_unsat
+        .add(lc(vec![term(0, 1), term(1, 1)], CmpOp::Eq, 3))
+        .unwrap();
+    s_split_unsat
+        .add(lc(vec![term(0, 1), term(1, 1), term(2, 1)], CmpOp::Eq, 6))
+        .unwrap();
+    s_split_unsat
+        .add(lc(vec![term(0, 1), term(1, 2), term(2, 1)], CmpOp::Eq, 9))
+        .unwrap();
+    s_split_unsat
+        .add(lc(vec![term(3, 1), term(4, 1)], CmpOp::Le, 10))
+        .unwrap();
+    assert_eq!(s_split_unsat.solve(), Ok(LinearSolution::Unsat));
 
     // 3. Row-level GCD contradiction (2x + 2y == 1 and rational 2/3 x + 2/3 y == 1/3) -> Unsat!
     let mut s_gcd = AcyclicLinearSolver::new(2);

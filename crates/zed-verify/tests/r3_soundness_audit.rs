@@ -674,15 +674,16 @@ fn r3_r2_tier1_capturing_gamma_unique_entry_and_law_negatives() -> TestRes {
     }
 
     // (1b) Tier-1 Unique consistency:
-    //      (i) Unique Function entry param touched with use_count > 1 -> ACCEPTED;
+    //      (i) Unique Function entry param with all-borrowed reads -> ACCEPTED;
     //      (ii) Non-entry-param Unique array with all-borrowed reads (ArrayLen + ArrayGet) -> ACCEPTED;
     //      (iii) Non-entry-param Unique array with conflicting writes (ArrayPush + ArrayPush) -> REJECTED!
-    for mode in 0..3u8 {
+    //      (iv) Unique Function entry param with conflicting writes (ArrayPush + ArrayPush) -> REJECTED!
+    for mode in 0..4u8 {
         let mut uniq_arr = f_arr_int();
         uniq_arr.alias = AliasClass::Unique;
         let build = |with_reindex: bool| -> Result<(ZirModule, Option<NodeId>), Box<dyn Error>> {
             let mut b = ModuleBuilder::new();
-            let params = if mode == 0 {
+            let params = if mode == 0 || mode == 3 {
                 vec![ParamSpec::new(uniq_arr.clone())]
             } else {
                 Vec::new()
@@ -690,7 +691,7 @@ fn r3_r2_tier1_capturing_gamma_unique_entry_and_law_negatives() -> TestRes {
             let (fid, rid, ps) = b.begin_function(f, &params, true, sp())?;
             b.set_entry(fid);
             let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
-            let src = if mode == 0 {
+            let src = if mode == 0 || mode == 3 {
                 ps[0]
             } else {
                 b.emit_prim(rid, PrimOp::ArrayMake, &[z0], uniq_arr.clone(), sp())?
@@ -704,7 +705,7 @@ fn r3_r2_tier1_capturing_gamma_unique_entry_and_law_negatives() -> TestRes {
             } else {
                 (None, src)
             };
-            let out = if mode == 2 {
+            let out = if mode >= 2 {
                 let (_, a1) = b.emit_prim(rid, PrimOp::ArrayPush, &[src, z0], f_arr_int(), sp())?;
                 let (_, a2) = b.emit_prim(rid, PrimOp::ArrayPush, &[v0, z0], f_arr_int(), sp())?;
                 let (_, l1) = b.emit_prim(rid, PrimOp::ArrayLen, &[a1], f_int(), sp())?;
@@ -750,10 +751,10 @@ fn r3_r2_tier1_capturing_gamma_unique_entry_and_law_negatives() -> TestRes {
             }],
         };
         let res = replay_law_cert(&before, &after, &cert, &interner, &ctx);
-        if mode == 2 {
+        if mode >= 2 {
             assert!(
-                matches!(res, Err(LawReplayError::SideConditionFailed { .. })),
-                "conflicting non-entry Unique must be rejected, got {res:?}"
+                matches!(res, Err(LawReplayError::ForgedUniqueAlias { .. })),
+                "conflicting Unique must be rejected with ForgedUniqueAlias, got {res:?}"
             );
         } else {
             res?;

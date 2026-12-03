@@ -8,12 +8,11 @@ use zed_ds::Id;
 use zed_hash::{FxHashMap, FxHashSet};
 use zed_intern::Interner;
 use zed_zir::{
-    AliasClass, FuncId, NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ValueOrigin,
-    ZirError, ZirModule, alpha_hash_func, alpha_hash_module, validate_module,
+    AliasClass, FuncId, NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ZirError,
+    ZirModule, alpha_hash_func, alpha_hash_module, validate_module,
 };
 
 use crate::cert::AlgebraLawId;
-use crate::fuse_check::find_multi_use_unique_values;
 
 use super::LawReplayError;
 use super::compact::{compact_module, flatten_substitutions};
@@ -21,7 +20,7 @@ use super::incremental::IncrementalReplayState;
 use super::incremental_edits::{has_child_regions, remove_unreached};
 use super::incremental_extract::extract_single_func_module;
 use super::incremental_hash::{
-    combine_module_digest, finalize_region_digest, hash_node_and_outputs, is_order_sensitive,
+    finalize_region_digest, hash_node_and_outputs, is_order_sensitive, module_digest_from_trie,
 };
 use super::incremental_validate::{
     validate_def_dominates_node, validate_def_dominates_result, validate_emitted_node_local,
@@ -33,18 +32,20 @@ impl IncrementalReplayState {
     pub(super) fn commit_batch(
         &mut self,
         mut batch: ReplayBatch,
-        law: AlgebraLawId,
+        _law: AlgebraLawId,
         step_idx: usize,
         interner: &Interner,
     ) -> Result<(), LawReplayError> {
         flatten_substitutions(&mut batch.subst);
-        if let Some(touched_rids) = self.eligible_tier1(&batch) {
-            return self.commit_tier1(batch, &touched_rids, step_idx, interner);
+        if !self.has_any_unique_conflict {
+            if let Some(touched_rids) = self.eligible_tier1(&batch) {
+                return self.commit_tier1(batch, &touched_rids, step_idx, interner);
+            }
+            if let Some(touched_funcs) = self.eligible_tier2(&batch) {
+                return self.commit_tier2(batch, &touched_funcs, step_idx, interner);
+            }
         }
-        if let Some(touched_funcs) = self.eligible_tier2(&batch) {
-            return self.commit_tier2(batch, &touched_funcs, law, step_idx, interner);
-        }
-        self.commit_tier3(batch, law, step_idx, interner)
+        self.commit_tier3(batch, step_idx, interner)
     }
 
     fn eligible_tier1(&self, batch: &ReplayBatch) -> Option<Vec<RegionId>> {
@@ -88,29 +89,62 @@ impl IncrementalReplayState {
 
     fn batch_may_create_multi_use_unique(&self, batch: &ReplayBatch) -> bool {
         let mut added: FxHashMap<ValueId, u32> = FxHashMap::default();
-        let mut track = |v: ValueId, delta: u32| -> bool {
-            if !is_unique_non_entry_param(&self.module, v) {
-                return false;
-            }
+        let mut bump = |v: ValueId, delta: u32| -> bool {
             let e = added.entry(v).or_insert(0);
             *e = e.saturating_add(delta);
             self.idx.use_count(v).saturating_add(*e) > 1
         };
         for &nid in &batch.emitted_nodes {
+            let node_reg = self.module.nodes.get(nid).map(|n| n.region);
             for &iv in self.module.node_inputs(nid).unwrap_or(&[]) {
                 let rv = batch.subst.get(&iv).copied().unwrap_or(iv);
-                if track(rv, 1) {
+                if !is_unique_value(&self.module, rv) {
+                    continue;
+                }
+                if self.module.values.get(rv).map(|vd| vd.region) != node_reg || bump(rv, 1) {
                     return true;
                 }
             }
         }
         for &(old_v, _) in &batch.subst_order {
             let rv = batch.subst.get(&old_v).copied().unwrap_or(old_v);
-            if rv != old_v && track(rv, self.idx.use_count(old_v)) {
+            if rv == old_v || !is_unique_value(&self.module, rv) {
+                continue;
+            }
+            let rv_reg = self.module.values.get(rv).map(|vd| vd.region);
+            if bump(rv, self.idx.use_count(old_v))
+                || self.subst_reaches_other_region(old_v, rv_reg, batch)
+            {
                 return true;
             }
         }
         false
+    }
+
+    fn subst_reaches_other_region(
+        &self,
+        old_v: ValueId,
+        rv_reg: Option<RegionId>,
+        batch: &ReplayBatch,
+    ) -> bool {
+        if !self.module.keypaths.is_empty() {
+            return true;
+        }
+        for &u in self
+            .value_users
+            .get(old_v.index())
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if !batch.is_dead(u)
+                && self.node_tree.is_live(u)
+                && self.module.nodes.get(u).map(|n| n.region) != rv_reg
+            {
+                return true;
+            }
+        }
+        self.region_results_users
+            .get(&old_v)
+            .is_some_and(|rids| rids.iter().any(|&rid| Some(rid) != rv_reg))
     }
 
     fn record_tier1_rid(&self, rid: RegionId, out: &mut Vec<RegionId>) -> Option<()> {
@@ -134,8 +168,10 @@ impl IncrementalReplayState {
 
     fn eligible_tier2(&self, batch: &ReplayBatch) -> Option<Vec<FuncId>> {
         if !self.all_func_digests_valid
+            || batch.alias_downgraded
             || !batch.created_regions.is_empty()
             || self.module.funcs.len() <= 1
+            || self.batch_may_create_multi_use_unique(batch)
         {
             return None;
         }
@@ -189,7 +225,8 @@ impl IncrementalReplayState {
             self.finalize_touched_regions(touched_rids, interner),
             step_idx,
         )?;
-        self.current_digest = combine_module_digest(&self.module, &self.func_digests);
+        self.current_digest =
+            module_digest_from_trie(&self.module, &self.func_digests, &self.func_trie);
         Ok(())
     }
 
@@ -312,7 +349,11 @@ impl IncrementalReplayState {
             })?;
             self.region_digests[rid.index()] = Some(rd);
             if let Some(fid) = self.region_owner_func[rid.index()] {
+                let old_d = self.func_digests[fid.index()];
                 self.func_digests[fid.index()] = rd;
+                if let Some(f) = self.module.funcs.get(fid) {
+                    self.func_trie.update(f.exported, old_d, rd);
+                }
             }
         }
         Ok(())
@@ -322,7 +363,6 @@ impl IncrementalReplayState {
         &mut self,
         batch: ReplayBatch,
         touched_funcs: &[FuncId],
-        law: AlgebraLawId,
         step_idx: usize,
         interner: &Interner,
     ) -> Result<(), LawReplayError> {
@@ -339,16 +379,12 @@ impl IncrementalReplayState {
                 step_idx,
             )?;
             map_invalid_zir(validate_module(&mini), step_idx)?;
-            if !find_multi_use_unique_values(&mini).is_empty() {
-                let node = batch.matched_compact.first().copied().unwrap_or(0);
-                return Err(LawReplayError::SideConditionFailed {
-                    step: step_idx,
-                    law,
-                    node,
-                });
+            let new_d = map_invalid_zir(alpha_hash_func(&mini, FuncId(0), interner), step_idx)?;
+            let old_d = self.func_digests[fid.index()];
+            self.func_digests[fid.index()] = new_d;
+            if let Some(f) = self.module.funcs.get(fid) {
+                self.func_trie.update(f.exported, old_d, new_d);
             }
-            self.func_digests[fid.index()] =
-                map_invalid_zir(alpha_hash_func(&mini, FuncId(0), interner), step_idx)?;
             if let Some(root) = self.module.funcs.get(fid).map(|f| f.body) {
                 if self.region_nodes_dirty[root.index()] {
                     let nodes = self.node_tree.collect_region(root);
@@ -363,49 +399,30 @@ impl IncrementalReplayState {
                 self.idx.purity = purity;
             }
         }
-        self.current_digest = combine_module_digest(&self.module, &self.func_digests);
+        self.current_digest =
+            module_digest_from_trie(&self.module, &self.func_digests, &self.func_trie);
         Ok(())
     }
 
     fn commit_tier3(
         &mut self,
         mut batch: ReplayBatch,
-        law: AlgebraLawId,
         step_idx: usize,
         interner: &Interner,
     ) -> Result<(), LawReplayError> {
-        let first_matched = batch.matched_compact.first().copied().unwrap_or(0);
         self.sync_all_dirty_regions();
         let compacted = compact_module(&mut self.module, &mut batch);
         map_invalid_zir(validate_module(&compacted), step_idx)?;
-        if !find_multi_use_unique_values(&compacted).is_empty() {
-            return Err(LawReplayError::SideConditionFailed {
-                step: step_idx,
-                law,
-                node: first_matched,
-            });
-        }
         let after = map_invalid_zir(alpha_hash_module(&compacted, interner), step_idx)?;
         *self = Self::from_owned(compacted, after, interner, false);
         Ok(())
     }
 }
 
-fn is_unique_non_entry_param(module: &ZirModule, vid: ValueId) -> bool {
-    if !module
+fn is_unique_value(module: &ZirModule, vid: ValueId) -> bool {
+    module
         .edge_fact(vid)
         .is_some_and(|f| matches!(f.alias, AliasClass::Unique))
-    {
-        return false;
-    }
-    !matches!(
-        module.values.get(vid).map(|vd| vd.origin),
-        Some(ValueOrigin::RegionParam { region, .. })
-            if module
-                .regions
-                .get(region)
-                .is_some_and(|r| r.kind == RegionKind::Function)
-    )
 }
 
 pub(super) fn map_invalid_zir<T>(

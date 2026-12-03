@@ -268,7 +268,7 @@ fn enter_node(
     };
     match node {
         TypeNode::Never => out.push((TyDoc::Text("never".to_owned()), PREC_ATOM)),
-        TypeNode::Any => out.push((TyDoc::Text("any".to_owned()), PREC_ATOM)),
+        TypeNode::Any => out.push((TyDoc::Text("_".to_owned()), PREC_ATOM)),
         TypeNode::Unit => out.push((TyDoc::Text("()".to_owned()), PREC_ATOM)),
         TypeNode::Bool => out.push((TyDoc::Text("bool".to_owned()), PREC_ATOM)),
         TypeNode::BoolLit(true) => out.push((TyDoc::Text("true".to_owned()), PREC_ATOM)),
@@ -418,9 +418,7 @@ fn enter_container_or_bool_node(
                 work.push(BuildStep::Enter(*val));
                 work.push(BuildStep::Enter(*permission));
             } else {
-                work.push(BuildStep::FinishMorphism(MorphPrintKind::TwoBound {
-                    finite: *finite,
-                }));
+                work.push(BuildStep::FinishMorphism(MorphPrintKind::TwoBound));
                 work.push(BuildStep::Enter(*val));
                 work.push(BuildStep::Enter(*permission));
                 work.push(BuildStep::Enter(*guarantee));

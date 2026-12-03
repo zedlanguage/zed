@@ -263,7 +263,7 @@ fn zed_opt_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let theta_rep = check_scaling(
         "opt_wide_theta_fix_fusion_1x_to_8x",
         32,
-        256,
+        3,
         |n| build_wide_theta_fixture(n).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = apply_law(
@@ -282,7 +282,7 @@ fn zed_opt_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let horiz_rep = check_scaling(
         "opt_nested_horizontal_fusion_1x_to_8x",
         16,
-        128,
+        3,
         |n| build_nested_horiz_fixture(n).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = fuse_module(&fx.module, &fx.interner, &FuseConfig::default());
@@ -298,7 +298,7 @@ fn zed_opt_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let gamma_law_rep = check_scaling(
         "opt_nested_gamma_depth_64_to_512_laws",
         64,
-        512,
+        3,
         |d| build_nested_gamma_depth_fixture(d).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = optimize_laws(&fx.module, &fx.interner, &LawConfig::release());
@@ -311,7 +311,7 @@ fn zed_opt_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let gamma_fuse_rep = check_scaling(
         "opt_nested_gamma_depth_64_to_512_fuse",
         64,
-        512,
+        3,
         |d| build_nested_gamma_depth_fixture(d).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = fuse_module(&fx.module, &fx.interner, &FuseConfig::default());
@@ -325,7 +325,7 @@ fn zed_opt_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let neg_res = check_scaling(
         "opt_r3_quadratic_negative_control",
         128,
-        1024,
+        3,
         |n| n,
         |&n| {
             let mut acc = 0u64;

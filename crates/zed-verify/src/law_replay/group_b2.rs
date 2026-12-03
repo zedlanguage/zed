@@ -69,6 +69,9 @@ fn try_map_reduce_one(
     let Some(orig_flags) = const_i64(module, idx, inputs[1]) else {
         return;
     };
+    if !is_identity_lambda(module, idx, r_in[2]) && (orig_flags & SCAN_STRATEGY_MASK) != 0 {
+        return;
+    }
     let site = EmitSite::before(rid, nid, node_span(module, nid));
     let fused_step = emit_fused_step_lambda(
         module,
@@ -77,10 +80,7 @@ fn try_map_reduce_one(
         (r_in[2], inputs[2]),
         node_span(module, r_nid),
     );
-    let mut raw_flags = orig_flags & !SCAN_FAST_OP_MASK;
-    if !is_identity_lambda(module, idx, r_in[2]) {
-        raw_flags &= !SCAN_STRATEGY_MASK;
-    }
+    let raw_flags = orig_flags & !SCAN_FAST_OP_MASK;
     let (_, flags_v) = batch.emit_const(
         module,
         site,

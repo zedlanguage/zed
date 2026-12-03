@@ -25,11 +25,13 @@ use zed_verify::{
     LawReplayContext, RewriteStep, StepJustification, VerifyCert, replay_law_cert,
     verify_combined_cert, verify_fusion_cert,
 };
+use zed_zir::hash::{FuncDigestTrie, combine_module_digest_with_trie};
 use zed_zir::{
-    ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, ModuleBuilder, NodeId, NodeRemapInfo,
-    ParamSpec, PrimOp, RegionId, RegionKind, RemapMoveKind, ValueId,
+    ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, LineageTransform, ModuleBuilder, NodeId,
+    NodeRemapInfo, ParamSpec, PrimOp, RegionId, RegionKind, RemapMoveKind, ValueId,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert, alpha_hash_module,
+    ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert, alpha_hash_func,
+    alpha_hash_module,
 };
 
 #[global_allocator]
@@ -108,16 +110,12 @@ fn id_cert(interner: &Interner) -> ZirInjectivityCert {
     c
 }
 
-/// Builds a balanced binary reduction tree over `n` leaf `MapLen(Reindex(m, id))`
-/// (with `peeled` leaves already simplified to `MapLen(m)`), returning `(module, remaining_reindex_nodes)`.
-fn build_balanced_reindex_tree(
-    _interner: &Interner,
+fn emit_balanced_reindex_func(
+    b: &mut ModuleBuilder,
     fn_sym: zed_intern::SymId,
-    cert: &ZirInjectivityCert,
     n: usize,
     peeled: usize,
-) -> Result<(ZirModule, Vec<NodeId>), Box<dyn Error>> {
-    let mut b = ModuleBuilder::new();
+) -> Result<Vec<NodeId>, Box<dyn Error>> {
     let (fid, rid, ps) = b.begin_function(fn_sym, &[ParamSpec::new(f_map_int())], true, sp())?;
     b.set_entry(fid);
     let (lr, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
@@ -172,8 +170,11 @@ fn build_balanced_reindex_tree(
         level = next;
     }
     b.set_region_results(rid, &[level[0]])?;
-    let mut m = b.finish();
-    for &rn in &rem_nodes {
+    Ok(rem_nodes)
+}
+
+fn attach_id_remaps(m: &mut ZirModule, rem_nodes: &[NodeId], cert: &ZirInjectivityCert) {
+    for &rn in rem_nodes {
         m.remaps.push(NodeRemapInfo {
             node: rn,
             op: ZirRemapOp::Reindex {
@@ -186,7 +187,121 @@ fn build_balanced_reindex_tree(
             may_collide: false,
         });
     }
+}
+
+/// Builds a balanced binary reduction tree over `n` leaf `MapLen(Reindex(m, id))`
+/// (with `peeled` leaves already simplified to `MapLen(m)`), returning `(module, remaining_reindex_nodes)`.
+fn build_balanced_reindex_tree(
+    _interner: &Interner,
+    fn_sym: zed_intern::SymId,
+    cert: &ZirInjectivityCert,
+    n: usize,
+    peeled: usize,
+) -> Result<(ZirModule, Vec<NodeId>), Box<dyn Error>> {
+    let mut b = ModuleBuilder::new();
+    let rem_nodes = emit_balanced_reindex_func(&mut b, fn_sym, n, peeled)?;
+    let mut m = b.finish();
+    attach_id_remaps(&mut m, &rem_nodes, cert);
     Ok((m, rem_nodes))
+}
+
+fn emit_unchanged_helpers(
+    b: &mut ModuleBuilder,
+    helper_syms: &[zed_intern::SymId],
+) -> Result<(), Box<dyn Error>> {
+    for (idx, &sym) in helper_syms.iter().enumerate() {
+        let (_, rid, ps) = b.begin_function(sym, &[ParamSpec::new(f_int())], false, sp())?;
+        let (_, c) = b.emit_const(
+            rid,
+            ConstVal::Int(Int::from((idx + 1) as i64)),
+            f_int(),
+            sp(),
+        )?;
+        let (_, sum) = b.emit_prim(rid, PrimOp::Add, &[ps[0], c], f_int(), sp())?;
+        b.set_region_results(rid, &[sum])?;
+    }
+    Ok(())
+}
+
+/// Scales BOTH unchanged function count `F = 16 * s` (`512 -> 4096`) AND local
+/// Tier-1 rewrite step count `s` (`32 -> 256`) simultaneously (`1x -> 8x`), proving
+/// `O(F + s log F)` scaling via `FuncDigestTrie` rather than `O(s * F log F)`.
+fn build_multifunc_tier1_fixture(s: usize) -> Result<VerifyFixture, Box<dyn Error>> {
+    let extra_funcs = s * 16;
+    let mut interner = Interner::new();
+    let entry_sym = interner.intern("tier1_entry");
+    let helper_syms: Vec<_> = (0..extra_funcs)
+        .map(|i| interner.intern(&format!("unchanged_fn_{i}")))
+        .collect();
+    let cert = id_cert(&interner);
+
+    let mut b_before = ModuleBuilder::new();
+    let rem_before = emit_balanced_reindex_func(&mut b_before, entry_sym, s, 0)?;
+    emit_unchanged_helpers(&mut b_before, &helper_syms)?;
+    let mut before = b_before.finish();
+    attach_id_remaps(&mut before, &rem_before, &cert);
+
+    let mut b_after = ModuleBuilder::new();
+    let rem_after = emit_balanced_reindex_func(&mut b_after, entry_sym, s, s)?;
+    emit_unchanged_helpers(&mut b_after, &helper_syms)?;
+    let mut after = b_after.finish();
+    attach_id_remaps(&mut after, &rem_after, &cert);
+
+    let mut trie_entries = Vec::with_capacity(extra_funcs + 1);
+    let (f0_init, mut rem) = build_balanced_reindex_tree(&interner, entry_sym, &cert, s, 0)?;
+    let mut cur_f0_d = alpha_hash_func(&f0_init, FuncId(0), &interner)?;
+    trie_entries.push((true, cur_f0_d));
+    for (idx, &sym) in helper_syms.iter().enumerate() {
+        let mut hb = ModuleBuilder::new();
+        let (_, rid, ps) = hb.begin_function(sym, &[ParamSpec::new(f_int())], false, sp())?;
+        let (_, c) = hb.emit_const(
+            rid,
+            ConstVal::Int(Int::from((idx + 1) as i64)),
+            f_int(),
+            sp(),
+        )?;
+        let (_, sum) = hb.emit_prim(rid, PrimOp::Add, &[ps[0], c], f_int(), sp())?;
+        hb.set_region_results(rid, &[sum])?;
+        let hm = hb.finish();
+        trie_entries.push((false, alpha_hash_func(&hm, FuncId(0), &interner)?));
+    }
+    let mut trie = FuncDigestTrie::from_entries(trie_entries);
+    let init_h = combine_module_digest_with_trie(Some(cur_f0_d), trie.root_digest());
+    assert_eq!(init_h, alpha_hash_module(&before, &interner)?);
+
+    let mut cur_h = init_h;
+    let mut steps = Vec::with_capacity(s);
+    for step_i in 0..s {
+        let target = rem[0];
+        let (f0_next, next_rem) =
+            build_balanced_reindex_tree(&interner, entry_sym, &cert, s, step_i + 1)?;
+        let next_f0_d = alpha_hash_func(&f0_next, FuncId(0), &interner)?;
+        trie.update(true, cur_f0_d, next_f0_d);
+        let next_h = combine_module_digest_with_trie(Some(next_f0_d), trie.root_digest());
+        steps.push(RewriteStep {
+            before: cur_h,
+            after: next_h,
+            matched: vec![target.0],
+            justification: StepJustification::Law {
+                law: AlgebraLawId::IdentityReindex,
+                side: None,
+            },
+        });
+        cur_f0_d = next_f0_d;
+        cur_h = next_h;
+        rem = next_rem;
+    }
+    assert_eq!(cur_h, alpha_hash_module(&after, &interner)?);
+    Ok(VerifyFixture {
+        before,
+        after,
+        cert: VerifyCert {
+            initial: init_h,
+            final_addr: cur_h,
+            steps,
+        },
+        interner,
+    })
 }
 
 /// Scales BOTH graph size `n = 4 * s` AND single-site step count `s` simultaneously (`1x -> 8x`).
@@ -469,7 +584,7 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let rep_law_ns = check_scaling(
         "verify_replay_law_cert_combined_n_s_1x_to_8x",
         32,
-        256,
+        3,
         |s| build_combined_n_s_fixture(s).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = replay_law_cert(
@@ -488,7 +603,7 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let rep_comb_ns = check_scaling(
         "verify_combined_cert_combined_n_s_1x_to_8x",
         32,
-        256,
+        3,
         |s| build_combined_n_s_fixture(s).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = verify_combined_cert(
@@ -504,11 +619,31 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     )?;
     assert_linear(&rep_comb_ns, BytesExpectation::MustAllocate)?;
 
+    // 1b. Multi-function Tier-1 Merkle scaling: (512 funcs, 32 steps) -> (4096 funcs, 256 steps).
+    let rep_multifunc = check_scaling(
+        "verify_replay_law_cert_multifunc_tier1_512_to_4096",
+        32,
+        3,
+        |s| build_multifunc_tier1_fixture(s).unwrap_or_else(|_| std::process::abort()),
+        |fx| {
+            let r = replay_law_cert(
+                &fx.before,
+                &fx.after,
+                &fx.cert,
+                &fx.interner,
+                &LawReplayContext::strict(),
+            );
+            assert!(r.is_ok(), "multifunc Tier-1 replay_law_cert failed: {r:?}");
+            black_box(r)
+        },
+    )?;
+    assert_linear(&rep_multifunc, BytesExpectation::MustAllocate)?;
+
     // 2. Nested-Gamma depth 64 -> 512 in replay_law_cert AND verify_fusion_cert.
     let rep_gamma_law = check_scaling(
         "verify_nested_gamma_depth_64_to_512_law_replay",
         64,
-        512,
+        3,
         |d| build_nested_gamma_law_fixture(d).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = replay_law_cert(
@@ -527,7 +662,7 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let rep_gamma_fuse = check_scaling(
         "verify_nested_gamma_depth_64_to_512_fuse_check",
         64,
-        512,
+        3,
         |d| build_nested_gamma_fuse_fixture(d).unwrap_or_else(|_| std::process::abort()),
         |fx| {
             let r = verify_fusion_cert(
@@ -547,7 +682,7 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     let neg_res = check_scaling(
         "verify_r3_quadratic_negative_control",
         128,
-        1024,
+        3,
         |n| n,
         |&n| {
             let mut acc = 0u64;

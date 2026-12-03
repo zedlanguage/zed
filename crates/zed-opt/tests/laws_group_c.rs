@@ -694,3 +694,58 @@ fn law18_conditional_commuting_const_gamma_and_strict_context() -> TestResult {
     assert_eq!(count_prim(&res2.module, PrimOp::Add), 2);
     Ok(())
 }
+
+#[test]
+fn law14_elaborated_scan_collection_and_union_types_refused() -> TestResult {
+    let mut interner = Interner::new();
+    let err_sym = interner.intern("stepErr");
+    let scan_types = [
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Union(vec![
+            ZirType::Array(Box::new(ZirType::Int)),
+            ZirType::Atom(Some(err_sym)),
+        ]),
+        ZirType::Union(vec![
+            ZirType::Atom(Some(err_sym)),
+            ZirType::Union(vec![ZirType::Array(Box::new(ZirType::Int))]),
+        ]),
+    ];
+    for (idx, out_ty) in scan_types.into_iter().enumerate() {
+        let mut b = ModuleBuilder::new();
+        let (fid, root, _) = b.begin_function(
+            interner.intern(&format!("peel_scan_{idx}")),
+            &[],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid);
+        let (_, lo) = b.emit_const(root, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, hi) = b.emit_const(root, ConstVal::Int(Int::from(5)), f_int(), sp())?;
+        let (_, rng) = b.emit_prim(
+            root,
+            PrimOp::RangeMake { inclusive: false },
+            &[lo, hi],
+            EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
+            sp(),
+        )?;
+        // Elaborated scan flags: bit 4 (has_init=16), bit 0 (inclusive=0).
+        let (_, fl) = b.emit_const(root, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+        let step = emit_bin_lambda(&mut b, root, PrimOp::Add, ZirType::Int)?;
+        let (_, z) = b.emit_const(root, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, out) = b.emit_prim(
+            root,
+            PrimOp::PrefixScan,
+            &[rng, fl, step, z],
+            EdgeFact::typed(out_ty),
+            sp(),
+        )?;
+        b.set_region_results(root, &[out])?;
+        verify_refused(
+            &b.finish(),
+            &interner,
+            AlgebraLawId::GenUnfoldingPeel,
+            &LawConfig::release(),
+        )?;
+    }
+    Ok(())
+}

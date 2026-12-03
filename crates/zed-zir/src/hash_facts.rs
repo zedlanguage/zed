@@ -17,7 +17,7 @@ use crate::ir::{
 };
 
 /// Hashes an arbitrary-precision [`Int`] identically across small and big representations.
-pub(crate) fn hash_int(h: &mut Hasher, value: &Int) {
+pub fn hash_int(h: &mut Hasher, value: &Int) {
     if let Some(small) = value.as_small() {
         let mut buf = small.to_le_bytes();
         let mut len = buf.len();
@@ -42,7 +42,7 @@ pub(crate) fn hash_int(h: &mut Hasher, value: &Int) {
 }
 
 /// Hashes a [`ConstVal`] structurally, resolving atom symbols via `interner`.
-pub(crate) fn hash_const(h: &mut Hasher, val: &ConstVal, interner: &Interner) {
+pub fn hash_const(h: &mut Hasher, val: &ConstVal, interner: &Interner) {
     match val {
         ConstVal::Unit => h.write_tag(0),
         ConstVal::Bool(b) => h.write_variant(1, |h| h.write_bool(*b)),
@@ -60,7 +60,7 @@ pub(crate) fn hash_const(h: &mut Hasher, val: &ConstVal, interner: &Interner) {
 }
 
 /// Hashes a [`ZirType`] iteratively using an explicit stack (zero native recursion).
-pub(crate) fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
+pub fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
     let mut stack: Vec<&ZirType> = vec![root];
     while let Some(ty) = stack.pop() {
         match ty {
@@ -140,7 +140,7 @@ pub(crate) fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
 }
 
 /// Hashes an [`EdgeFact`] modulo raw `RegionId` numbering via `region_depths`.
-pub(crate) fn hash_edge_fact(
+pub fn hash_edge_fact(
     h: &mut Hasher,
     fact: &EdgeFact,
     interner: &Interner,
@@ -409,7 +409,7 @@ fn get_child(
 }
 
 /// Hashes a [`RegionKind`] tag.
-pub(crate) fn hash_region_kind(h: &mut Hasher, kind: RegionKind) {
+pub fn hash_region_kind(h: &mut Hasher, kind: RegionKind) {
     let tag = match kind {
         RegionKind::Function => 0,
         RegionKind::Lambda => 1,
@@ -430,7 +430,8 @@ fn hash_port_op(h: &mut Hasher, op: PortOp) {
     h.write_tag(tag);
 }
 
-fn hash_prim_op(h: &mut Hasher, op: PrimOp, interner: &Interner) {
+/// Hashes a [`PrimOp`] structurally, resolving symbol operands via `interner`.
+pub fn hash_prim_op(h: &mut Hasher, op: PrimOp, interner: &Interner) {
     if let Some((tag, _)) = crate::prim_meta::prim_simple_meta(op) {
         h.write_tag(tag);
         return;

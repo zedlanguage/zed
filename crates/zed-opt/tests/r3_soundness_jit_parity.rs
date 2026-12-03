@@ -483,8 +483,10 @@ fn laws_7_8_10_scan_jit_parity_and_negative_controls() -> TestResult {
         assert!(res.cert.steps.is_empty(), "Law 7 must refuse atom init");
     }
 
-    // (e) Law 10 JIT parity: [2.0, 3.0].map(x -> x*x).scan(-0.0, (+)) clears SCAN_STRATEGY_MASK bits.
-    {
+    // (e) Law 10 JIT parity: non-identity val_fn with non-zero SCAN_STRATEGY_MASK REFUSES
+    //     (preserving exact canonical balanced-tree float grouping), while strategy == 0 fuses
+    //     and clears SCAN_FAST_OP_MASK with bit-exact JIT parity.
+    for strategy_bits in [2 << 2, 0] {
         let mut b = ModuleBuilder::new();
         let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
         b.set_entry(fid);
@@ -514,10 +516,9 @@ fn laws_7_8_10_scan_jit_parity_and_negative_controls() -> TestResult {
             f_arr_f64(),
             sp(),
         )?;
-        // Set strategy bits (2 << 2) and fast_op=11 (11 << 5) to verify Law 10 clears both.
         let (_, fl) = b.emit_const(
             rid,
-            ConstVal::Int(Int::from(16 | (2 << 2) | (11 << 5))),
+            ConstVal::Int(Int::from(16 | strategy_bits | (11 << 5))),
             f_int(),
             sp(),
         )?;
@@ -544,9 +545,15 @@ fn laws_7_8_10_scan_jit_parity_and_negative_controls() -> TestResult {
             may_collide: false,
         });
         let res = apply_law(&m, &interner, AlgebraLawId::MapReduceFusion, &cfg)?;
+        if strategy_bits != 0 {
+            assert!(
+                res.cert.steps.is_empty(),
+                "Law 10 must refuse stripping non-zero strategy bits on non-identity val_fn"
+            );
+            continue;
+        }
         assert_eq!(res.cert.steps.len(), 1);
         replay_law_cert(&m, &res.module, &res.cert, &interner, &ctx)?;
-        // Verify rewritten flags cleared both SCAN_STRATEGY_MASK (3<<2) and SCAN_FAST_OP_MASK (0x1F<<5).
         let ps_node = res
             .module
             .nodes
@@ -570,9 +577,8 @@ fn laws_7_8_10_scan_jit_parity_and_negative_controls() -> TestResult {
         assert_eq!(
             new_fl.to_i64(),
             Some(16),
-            "Law 10 must clear strategy & fast-op bits while preserving HAS_INIT"
+            "Law 10 must clear fast-op bits while preserving HAS_INIT"
         );
-
         for proof_opts in [false, true] {
             let got = eval_jit(&res.module, atoms, proof_opts, &[])?;
             assert_eq!(got, "array:[f64:0x4010000000000000,f64:0x402a000000000000]");
