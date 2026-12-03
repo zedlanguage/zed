@@ -116,6 +116,12 @@ mod wavefront_stencil;
 pub mod word;
 pub mod word_cmp;
 mod word_cmp_key;
+pub mod zset;
+mod zset_altneu;
+mod zset_float;
+mod zset_float_forest;
+mod zset_ops;
+mod zset_trace;
 
 pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
@@ -189,6 +195,10 @@ pub use wavefront::{
     wavefront_stencil_2d_step,
 };
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
+pub use zset::{
+    AltNeu, AltNeuInput, CanonF64, FloatFoldPolicy, ZArrangement, ZBatch, ZEntry, ZFloatTree,
+    ZSetError, altneu_join_k_delta, altneu_join2_delta, altneu_join3_delta,
+};
 
 /// Execution scheduler interface allowing serial execution in `R1` and
 /// heartbeat work-stealing in `R3` without changing callers.

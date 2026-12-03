@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 12a (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goals, 185/287 Tasks; advancing into Ring R5 [R5-02a/zset] while pipelining off-DAG Ring-R4 Round-1, R0–R3-02h Round-6 fixes, Ring-R3 R2-T3, and Audit Backfills BF-2/BF-6a)
+Current wave: Wave 12a (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goals, 186/287 Tasks; advancing into Ring R5 [R5-02a/zset Done, R5-02a/delay-op next] while pipelining off-DAG Ring-R4 Round-1, R0–R3-02h Round-6, Ring-R3 R2-T3, and Audit Backfills)
 
 ## Status
 
-### Wave 12a Active — `5/10` Rings (`R0`–`R4` 100% Complete), `41/63` Macro Goals, `185/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 12a Active — `5/10` Rings (`R0`–`R4` 100% Complete), `41/63` Macro Goals, `186/287` Tasks Done Across All `63/63` Sub-DAGs
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -22,7 +22,7 @@ Current wave: Wave 12a (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goal
   - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
 - **Active code-creation frontier (on-DAG, Ring `R5` Wave 12a):**
   - **Ring `R4` 100% COMPLETE (`R4-01a` `22046a2a6`, `R4-02a` `492e32d4c`, `R4-01b` `8264ce536`, `R4-02b` sealed — `5/10` Rings `R0`–`R4`, `41/63` macro goals, `185/287` tasks Done!):** generations, loops, `::frames` windows, `.patch`/`.splice`, wavefront skewing, `mu`-types, structural termination + tiny-TCB `TerminationCert`, whole-loop/TRMC/`REFCOUNT_FRAME` Perceus reuse, zero-alloc intrusive `DropQueue`, recursive deforestation/TRMC/stream fusion + tiny-TCB `RecFuseCert`, and the full `R4` corpus + 100k-node constant-stack `.fold` + `#31` tiny typechecker self-hosting canary are all sealed!
-  - **Advancing immediately into Ring `R5` (`R5-02a` Active -> `zset`; `R5-01a` unlocking right behind):** signed integer-weight Z-set deltas, DBSP `Z^-1` delay & wave epoch scheduler, capability ports, and deterministic test doubles.
+  - **Advancing immediately into Ring `R5` (`R5-02a/zset` Done [`186/287` tasks]; `R5-02a/delay-op` & `R5-01a` unlocking right behind):** signed integer-weight Z-set deltas (`ZBatch`, `PamTree`-backed `ZArrangement`, single-trace `diff_distinct`, linear `k`-term `AltNeu` joins, bit-identical `ZFloatTree`), DBSP `Z^-1` delay & wave epoch scheduler, capability ports, and deterministic test doubles.
 - **Active background cross-review & regression backfills (off-DAG, never blocking forward code creation):**
   - **`R0–R3-02h` Round-6 verified (`18` distinct blocking + `8` non-blocking, `0` false positives across 4/4 seats):** **`R6-CONV-ZIR` sealed**; `R6-CONV-DRV` active; `R6-CONV-CHK` queued behind `R3-R2-T3`.
   - **`R3` Round-2 convergence (`2/3` sealed: `R3-R2-T2` `3cf3a5238`, `R3-R2-T1` `d8e0ef4a3`; `R3-R2-T3` finalizing):** launching Ring-`R3` Round-3 sign-off once `R3-R2-T3` seals.
@@ -327,7 +327,7 @@ Current wave: Wave 12a (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goal
 | R5-01b | bin-codecs | Endian-pinned integer, float, varint, length-prefixed, and framed binary codecs | codec-trait | `zed/prelude/codec_bin.zed`, `crates/zed-rt/src/codec_bin.rs` |
 | R5-01b | text-codecs | UTF-8 line, CSV, delimited, and escaped text codecs with exact failure positions | codec-trait | `zed/prelude/codec_text.zed`, `crates/zed-rt/src/codec_text.rs` |
 | R5-01b | codec-verify | Property-tested round-trip decode(encode(v)) == v and malformed-input fuzz harness | bin-codecs, text-codecs | `crates/zed-driver/tests/r5_codecs.rs` |
-| R5-02a | zset | Signed integer-weight Z-set delta representation | none | `crates/zed-rt/src/zset.rs` |
+| R5-02a | zset | Done: Signed integer-weight Z-set delta representation | none | `crates/zed-rt/src/zset.rs` |
 | R5-02a | delay-op | Bounded DBSP Z^-1 delay state and wave epoch scheduler | zset | `crates/zed-rt/src/dbsp.rs` |
 | R5-02a | stream-fuse | Push-pull stream fusion and shared indexed arrangements | delay-op | `crates/zed-opt/src/stream_fuse.rs` |
 | R5-02b | fact-cache | BLAKE3 fact-address memo table with @memoizationArena lifetimes | none | `crates/zed-rt/src/memo.rs` |
