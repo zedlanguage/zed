@@ -139,6 +139,7 @@ fn string_interpolation_4way_differential_parity_overloads_closures_and_bubbles(
         "safe_div(a: int, b: int) -> int | #divByZero = a div b;\n\n",
         "with_local_and_capture(flag: bool, outer: Utf8String) -> Utf8String = {\n",
         "    local Utf8String(b: bool) -> Utf8String = if b { \"yes\" } else { \"no\" };\n",
+        "    local Utf8String(s: Utf8String) -> Utf8String = s;\n",
         "    maker = () -> \"flag=${flag}, cap=${outer}\";\n",
         "    maker()\n",
         "};\n\n",
@@ -191,6 +192,43 @@ fn string_interpolation_4way_differential_parity_overloads_closures_and_bubbles(
         ")",
     );
     assert_4way_parity("string_interp_parity", src, expected)
+}
+
+#[test]
+fn local_single_utf8_string_shadows_outer_overload() -> TestRes {
+    // Block-local `local Utf8String(b: bool)` shadows outer Tiers (2)-(4) `Utf8String`,
+    // so `${outer}` (`outer: Utf8String`) must fail cleanly with a missing-overload error.
+    let shadow_src = concat!(
+        "f(flag: bool, outer: Utf8String) -> Utf8String = {\n",
+        "    local Utf8String(b: bool) -> Utf8String = if b { \"yes\" } else { \"no\" };\n",
+        "    \"flag=${flag}, cap=${outer}\"\n",
+        "};\n",
+    );
+    let compiled_sh = compile_source("shadow_utf8.zed", shadow_src, CompileConfig::default())?;
+    assert!(
+        compiled_sh.has_errors(),
+        "block-local Utf8String(bool) must shadow outer Utf8String and reject Utf8String hole"
+    );
+    assert!(
+        compiled_sh
+            .diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code == "E_NO_MATCHING_OVERLOAD" || d.code == "E_TYPE_MISMATCH"),
+        "expected missing-overload diagnostic on shadowed Utf8String hole: {:?}",
+        compiled_sh.diagnostics.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn atom_only_interp_conversion_4way_differential_parity() -> TestRes {
+    let src = concat!(
+        "Utf8String(x: int) -> #bad = #bad;\n",
+        "always_bad() -> #bad = \"prefix${1}\";\n",
+        "main() -> Utf8String = always_bad() else #bad -> \"caught_bad\";\n",
+    );
+    assert_4way_parity("atom_only_interp_parity", src, "str:\"caught_bad\"")
 }
 
 #[test]

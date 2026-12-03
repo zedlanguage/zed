@@ -98,10 +98,10 @@ fn lexical_env_forks_reuses_and_dedups_non_monotonic_overload_chains() {
         .expect("d1");
     let outer_id = overload_id(env.lookup_value(f)).expect("outer overload");
 
-    // Inner scope A extends the chain in place.
-    let _ = env.enter_scope(ScopeKind::Block, UnitId(0), span);
+    // Nested Unit tier A (Tier 2 over Tier 3) extends the chain in place.
+    let _ = env.enter_scope(ScopeKind::Unit, UnitId(0), span);
     let d2 = env
-        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .define_value(f, DefKind::Func, Visibility::Public, span, true, true)
         .expect("d2");
     let a_id = overload_id(env.lookup_value(f)).expect("scope a overload");
     // Duplicate binds keep the set sorted and deduplicated.
@@ -111,18 +111,18 @@ fn lexical_env_forks_reuses_and_dedups_non_monotonic_overload_chains() {
         .expect("prefix dup");
     env.exit_scope();
 
-    // Inner scope B reuses the exact next element (d2).
-    let _ = env.enter_scope(ScopeKind::Block, UnitId(0), span);
+    // Nested Unit tier B reuses the exact next element (d2).
+    let _ = env.enter_scope(ScopeKind::Unit, UnitId(0), span);
     env.bind_existing_value(f, d2, span, true)
         .expect("reuse next");
     let b_same = overload_id(env.lookup_value(f)).expect("scope b overload");
     assert_eq!(a_id, b_same);
     env.exit_scope();
 
-    // Inner scope C diverges from outer chain with d3 and deduplicates via `intern_prefix`.
-    let _ = env.enter_scope(ScopeKind::Block, UnitId(0), span);
+    // Nested Unit tier C diverges from outer chain with d3 and deduplicates via `intern_prefix`.
+    let _ = env.enter_scope(ScopeKind::Unit, UnitId(0), span);
     let d3 = env
-        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .define_value(f, DefKind::Func, Visibility::Public, span, true, true)
         .expect("d3");
     let explicit = env.overloads.intern(f, vec![d3, d1, d0]);
     let c_id = overload_id(env.lookup_value(f)).expect("scope c overload");
@@ -130,10 +130,126 @@ fn lexical_env_forks_reuses_and_dedups_non_monotonic_overload_chains() {
     assert_eq!(explicit, c_id);
     env.exit_scope();
 
+    // Tier-1 Block scope shadows outer Tiers (2)-(4) via `new_list` in O(1),
+    // merges within the same block, and is itself shadowed by inner blocks.
+    let _ = env.enter_scope(ScopeKind::Block, UnitId(0), span);
+    let b0 = env
+        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .expect("b0");
+    assert_eq!(env.lookup_value(f), Some(Resolution::Single(b0)));
+    let b1 = env
+        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .expect("b1");
+    let blk_id = overload_id(env.lookup_value(f)).expect("same-block overload");
+    let _ = env.enter_scope(ScopeKind::Block, UnitId(0), span);
+    let inner0 = env
+        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .expect("inner0");
+    assert_eq!(env.lookup_value(f), Some(Resolution::Single(inner0)));
+    env.exit_scope();
+    assert_eq!(env.lookup_value(f), Some(Resolution::Overload(blk_id)));
+    env.exit_scope();
+    assert_eq!(env.lookup_value(f), Some(Resolution::Overload(outer_id)));
+
     let arena = env.overloads.into_arena();
     assert_eq!(arena.get(outer_id).expect("outer").candidates, vec![d0, d1]);
     assert_eq!(arena.get(a_id).expect("a").candidates, vec![d0, d1, d2]);
     assert_eq!(arena.get(c_id).expect("c").candidates, vec![d0, d1, d3]);
+    assert_eq!(arena.get(blk_id).expect("blk").candidates, vec![b0, b1]);
+}
+
+#[test]
+fn ufcs_merges_methods_and_local_overloads_incrementally_and_unwinds_cleanly() {
+    let mut interner = StringInterner::new();
+    let f = interner.intern("f");
+    let recv = interner.intern("Box");
+    let span = Span::synthetic();
+    let mut env = LexicalEnv::with_prelude(&PreludeConfig::empty());
+    let _ = env.enter_scope(ScopeKind::Unit, UnitId(0), span);
+
+    // Pure method chain (no value overloads yet via direct `register_method`).
+    let m0 = env
+        .define_value(
+            f,
+            DefKind::Method { receiver: recv },
+            Visibility::Public,
+            span,
+            true,
+            true,
+        )
+        .expect("m0");
+    let m_only = env.lookup_ufcs_set(f).expect("method set");
+    assert_eq!(env.lookup_ufcs(f), vec![m0]);
+
+    // Block shadows value chain while keeping method `m0` visible for UFCS.
+    let _ = env.enter_scope(ScopeKind::Block, UnitId(0), span);
+    let l0 = env
+        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .expect("l0");
+    let u0 = env.lookup_ufcs_set(f).expect("merged 0");
+    assert_ne!(u0, m_only);
+    assert_eq!(env.lookup_ufcs(f), vec![m0, l0]);
+
+    // Incremental monotonic delta append into merged UFCS chain.
+    let l1 = env
+        .define_value(f, DefKind::Func, Visibility::Local, span, false, true)
+        .expect("l1");
+    let u1 = env.lookup_ufcs_set(f).expect("merged 1");
+    assert_ne!(u1, u0);
+    assert_eq!(env.lookup_ufcs(f), vec![m0, l0, l1]);
+    // Second method registered while merged cache is warm exercises `m_delta`.
+    let m1 = env.alloc_def(zed_resolve::DefInfo {
+        name: f,
+        kind: DefKind::Method { receiver: recv },
+        visibility: Visibility::Local,
+        unit: UnitId(0),
+        scope: env.current_scope(),
+        span,
+        is_top: false,
+    });
+    env.register_method(f, m1);
+    let u2 = env.lookup_ufcs_set(f).expect("merged 2");
+    assert_ne!(u2, u1);
+    assert_eq!(env.lookup_ufcs(f), vec![m0, l0, l1, m1]);
+
+    // Cold `lookup_ufcs` before cache refresh after block exit restores `[m0]`.
+    env.exit_scope();
+    assert_eq!(env.lookup_ufcs(f), vec![m0]);
+    assert_eq!(env.lookup_ufcs_set(f), Some(m_only));
+
+    // Cold `lookup_ufcs` edge branches: absent symbol, method-only symbol, and `b[j] < a[i]`
+    // merge order (value def allocated before method def) plus `max_results == 1` suggestion.
+    let absent = interner.intern("never_bound_ufcs");
+    assert!(env.lookup_ufcs(absent).is_empty());
+    let meth_only = interner.intern("only_meth");
+    let mo_def = env.alloc_def(zed_resolve::DefInfo {
+        name: meth_only,
+        kind: DefKind::Method { receiver: recv },
+        visibility: Visibility::Public,
+        unit: UnitId(0),
+        scope: env.current_scope(),
+        span,
+        is_top: true,
+    });
+    env.register_method(meth_only, mo_def);
+    assert_eq!(env.lookup_ufcs(meth_only), vec![mo_def]);
+    let swapped = interner.intern("val_before_meth");
+    let v0 = env
+        .define_value(swapped, DefKind::Func, Visibility::Public, span, true, true)
+        .expect("v0");
+    let m_after = env.alloc_def(zed_resolve::DefInfo {
+        name: swapped,
+        kind: DefKind::Method { receiver: recv },
+        visibility: Visibility::Public,
+        unit: UnitId(0),
+        scope: env.current_scope(),
+        span,
+        is_top: true,
+    });
+    env.register_method(swapped, m_after);
+    assert_eq!(env.lookup_ufcs(swapped), vec![v0, m_after]);
+    let typo = interner.intern("val_before_metx");
+    assert_eq!(env.suggest_value_typos(&interner, typo, 1).len(), 1);
 }
 
 #[test]

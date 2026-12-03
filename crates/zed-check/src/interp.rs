@@ -48,16 +48,14 @@ pub(crate) fn enter_string_interp(
             StringPart::Literal(_) => None,
         })
         .collect();
-    work.push(Step::FinishStringInterp {
-        id,
-        holes: holes.clone(),
-        span,
-    });
-    for &h in holes.iter().rev() {
-        work.push(Step::EnterExpr {
-            id: h,
-            mode: CheckMode::Synth,
-        });
+    work.push(Step::FinishStringInterp { id, holes, span });
+    for part in parts.iter().rev() {
+        if let StringPart::Hole(h) = *part {
+            work.push(Step::EnterExpr {
+                id: h,
+                mode: CheckMode::Synth,
+            });
+        }
     }
 }
 
@@ -104,6 +102,9 @@ pub(crate) fn finish_string_interp(
             hole_span,
             &mut bubbled_atoms,
         );
+        if without_atoms(&mut env.arena, plan.out_ty) == env.arena.never {
+            saw_never = true;
+        }
         plans.push(plan);
     }
 

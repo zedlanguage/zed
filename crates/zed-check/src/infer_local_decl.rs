@@ -4,15 +4,17 @@
 
 use zed_diag::DiagDoc;
 use zed_intern::SymId;
+use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{Annot, Decl, DeclId, ExprId, Param, TestCase};
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
 use crate::diag::{E_CONTRACT_NOT_BOOL, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
-use crate::env::TypeEnv;
+use crate::env::{FnSig, ParamSig, TypeEnv};
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext};
+use crate::infer_decl::order::invalidate_overload_cache;
 use crate::infer_step::{CallableFrame, LocalFnBodySpec, LocalFnFinishSpec, Step};
 use crate::record::{check_struct_defaults, register_struct_decl, resolve_named_receiver_ty};
 use crate::ty_lower::{lower_struct_by_def, lower_type};
@@ -243,40 +245,37 @@ fn schedule_local_callable(
     inp: LocalCallableInput<'_>,
     work: &mut Vec<Step>,
 ) {
-    let param_tys: Vec<TypeId> = inp
+    let param_sigs: Vec<ParamSig> = inp
         .params
         .iter()
-        .map(|p| {
-            p.ty.map_or(env.arena.any, |tid| {
+        .map(|p| ParamSig {
+            name: p.name,
+            positional: p.positional,
+            ty: p.ty.map_or(env.arena.any, |tid| {
                 lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
-            })
+            }),
+            has_default: p.default.is_some(),
+            span: p.span,
         })
         .collect();
+    let param_tys: Vec<TypeId> = param_sigs.iter().map(|p| p.ty).collect();
     let declared_ret = inp.ret_ty_ast.map(|tid| {
         let t = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
         (t, inputs.ast.type_span(tid).unwrap_or(inp.decl_span))
     });
     let def_id = inputs.resolved.decl_def(inp.decl_id);
     if let Some(d) = def_id {
-        let prov_ret = declared_ret.map_or(env.arena.any, |(t, _)| t);
-        let fn_ty = env.arena.func(param_tys.clone(), prov_ret);
-        env.set_def_type(d, fn_ty);
-        if !inp.is_method {
-            env.bind_scope_sym(inp.name, d);
-        }
+        let ret_ty = declared_ret.map_or(env.arena.any, |(t, _)| t);
+        register_local_callable_def(env, inputs, &inp, d, param_sigs, &param_tys, ret_ty);
     }
-
     for tc in inp.tests.iter().rev() {
-        work.push(Step::PopDiscard);
-        work.push(Step::EnterExpr {
-            id: tc.expected,
-            mode: CheckMode::Synth,
-        });
-        work.push(Step::PopDiscard);
-        work.push(Step::EnterExpr {
-            id: tc.input,
-            mode: CheckMode::Synth,
-        });
+        for id in [tc.expected, tc.input] {
+            work.push(Step::PopDiscard);
+            work.push(Step::EnterExpr {
+                id,
+                mode: CheckMode::Synth,
+            });
+        }
     }
     work.push(Step::EnterLocalFnBody(Box::new(LocalFnBodySpec {
         def_id,
@@ -290,12 +289,11 @@ fn schedule_local_callable(
     })));
     for (p, &pty) in inp.params.iter().zip(&param_tys).rev() {
         if let Some(def_expr) = p.default {
-            let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
             work.push(Step::FinishLocalExpect {
                 expected: pty,
                 expr_id: def_expr,
                 annot_span: p.ty.and_then(|t| inputs.ast.type_span(t)),
-                span: dspan,
+                span: inputs.ast.expr_span(def_expr).unwrap_or(p.span),
                 context: "default parameter value mismatch",
             });
             work.push(Step::EnterExpr {
@@ -304,6 +302,50 @@ fn schedule_local_callable(
             });
         }
     }
+}
+
+fn register_local_callable_def(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    inp: &LocalCallableInput<'_>,
+    d: DefId,
+    params: Vec<ParamSig>,
+    param_tys: &[TypeId],
+    ret_ty: TypeId,
+) {
+    let fn_ty = env.arena.func(param_tys.to_vec(), ret_ty);
+    env.set_def_type(d, fn_ty);
+    if !inp.is_method {
+        if is_overloaded_local_fn(env, inputs.resolved, inp.name, d) {
+            let sig = FnSig {
+                def_id: d,
+                name: inp.name,
+                params,
+                ret_ty,
+                is_method: false,
+                is_prelude: false,
+                span: inp.decl_span,
+                ret_span: inp.ret_ty_ast.and_then(|t| inputs.ast.type_span(t)),
+            };
+            env.fn_sigs.insert(d, sig);
+        }
+        env.bind_scope_sym(inp.name, d);
+    }
+}
+
+fn is_overloaded_local_fn(env: &TypeEnv, res: &ResolvedUnit, name: SymId, d: DefId) -> bool {
+    res.def(d).is_some_and(|info| {
+        let sid = info.scope;
+        env.lookup_scope_sym(name)
+            .is_some_and(|p| p != d && res.def(p).map(|i| i.scope) == Some(sid))
+            || res.scopes.get(sid).is_some_and(|scope| {
+                let start = scope.defs.binary_search(&d).map_or(0, |i| i + 1);
+                scope.defs[start..].iter().any(|&o| {
+                    res.def(o)
+                        .is_some_and(|i| i.name == name && matches!(i.kind, DefKind::Func))
+                })
+            })
+    })
 }
 
 fn enter_local_fn_body(
@@ -404,6 +446,13 @@ fn finish_local_fn(
         if let Some(d) = spec.def_id {
             let updated = env.arena.func(spec.param_tys, actual_ret);
             env.set_def_type(d, updated);
+            if let Some(sig) = env.fn_sigs.get_mut(&d) {
+                let prev_ret = sig.ret_ty;
+                sig.ret_ty = actual_ret;
+                if actual_ret != prev_ret {
+                    invalidate_overload_cache(env, inputs.resolved, d);
+                }
+            }
         }
     }
     env.rollback_branch_narrowings(spec.mark);

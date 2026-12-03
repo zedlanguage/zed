@@ -327,17 +327,25 @@ impl Parser<'_> {
     }
 
     /// Parses a string literal expression, retaining decoded literal segments and
-    /// parsed `${...}` hole expressions directly in the outer [`AstArena`].
+    /// parsed `${...}` hole expressions in strictly `O(n)` single-pass time and
+    /// heap bytes across arbitrarily nested interpolated strings.
     fn parse_string_lit(&mut self, tok_span: zed_span::Span) -> ExprId {
-        let sym = self.intern_span(tok_span);
-        let segments = crate::lexer::extract_string_segments(
+        let (segments, is_nested, _guard) = crate::lexer::extract_string_segments(
+            tok_span.file,
             self.source,
             tok_span.start.as_usize(),
             tok_span.end.as_usize(),
+            self.interner,
         );
         if segments.is_empty() {
+            let sym = self.intern_span(tok_span);
             return self.arena.alloc_expr(Expr::String(sym), tok_span);
         }
+        let raw = if is_nested {
+            self.interner.intern("")
+        } else {
+            self.intern_span(tok_span)
+        };
         let mut parts = Vec::with_capacity(segments.len());
         for seg in segments {
             match seg {
@@ -345,26 +353,41 @@ impl Parser<'_> {
                     let lit_sym = self.interner.intern(&text);
                     parts.push(StringPart::Literal(lit_sym));
                 }
-                crate::lexer::RawStringSegment::Hole(hole_start, hole_end) => {
-                    let expr_id = self.parse_string_hole(tok_span.file, hole_start, hole_end);
+                crate::lexer::RawStringSegment::Hole {
+                    start,
+                    end,
+                    tokens,
+                    errors,
+                } => {
+                    let expr_id = self.parse_string_hole(tok_span.file, start, end, tokens, errors);
                     parts.push(StringPart::Hole(expr_id));
                 }
             }
         }
         self.arena
-            .alloc_expr(Expr::StringInterp { raw: sym, parts }, tok_span)
+            .alloc_expr(Expr::StringInterp { raw, parts }, tok_span)
     }
 
-    /// Lexes and parses every direct `${...}` interpolation hole inside a
-    /// non-expression string literal with original source offsets and shared depth.
+    /// Validates every `${...}` interpolation hole inside a non-expression string
+    /// literal with original source offsets and shared depth in `O(n)` time.
     pub(crate) fn validate_string_interpolations(&mut self, tok_span: zed_span::Span) {
-        let holes = crate::lexer::extract_direct_string_holes(
+        let (segments, _, _guard) = crate::lexer::extract_string_segments(
+            tok_span.file,
             self.source,
             tok_span.start.as_usize(),
             tok_span.end.as_usize(),
+            self.interner,
         );
-        for (hole_start, hole_end) in holes {
-            let _ = self.parse_string_hole(tok_span.file, hole_start, hole_end);
+        for seg in segments {
+            if let crate::lexer::RawStringSegment::Hole {
+                start,
+                end,
+                tokens,
+                errors,
+            } = seg
+            {
+                let _ = self.parse_string_hole(tok_span.file, start, end, tokens, errors);
+            }
         }
     }
 
@@ -373,6 +396,8 @@ impl Parser<'_> {
         file: zed_span::FileId,
         hole_start: usize,
         hole_end: usize,
+        tokens: Vec<crate::token::Token>,
+        errors: Vec<crate::token::SyntaxError>,
     ) -> ExprId {
         let hole_span = zed_span::Span::new(
             file,
@@ -382,15 +407,13 @@ impl Parser<'_> {
         if !self.enter_depth() {
             return self.arena.alloc_expr(Expr::Error, hole_span);
         }
-        let lexed =
-            crate::lexer::lex_hole_slice(file, self.source, hole_start, hole_end, self.interner);
         let arena = std::mem::take(&mut self.arena);
         let mut sub = Parser::new_with_arena(
             self.source,
-            &lexed.tokens,
+            &tokens,
             self.interner,
             arena,
-            lexed.errors,
+            errors,
             self.depth(),
         );
         let expr_id = if sub.at_eof() {

@@ -10,6 +10,7 @@ use crate::model::{
     ScopeKind, UnitId, Visibility,
 };
 use crate::prelude::{OverloadInterner, PreludeConfig};
+use crate::suggest::{UfcsCacheEntry, can_merge_cross_scope_overloads};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValEntry {
@@ -79,8 +80,8 @@ pub struct LexicalEnv {
     pub(crate) val_stacks: DenseMap<u32, Vec<ValEntry>>,
     pub(crate) ty_stacks: DenseMap<u32, Vec<TyEntry>>,
     pub(crate) unit_stacks: DenseMap<u32, Vec<UnitAliasEntry>>,
-    pub(crate) methods_by_name: DenseMap<u32, Vec<DefId>>,
-    pub(crate) cached_ufcs: DenseMap<u32, Option<OverloadSetId>>,
+    pub(crate) methods_by_name: DenseMap<u32, Vec<(u32, u32)>>,
+    pub(crate) cached_ufcs: DenseMap<u32, UfcsCacheEntry>,
     pub(crate) visible_val_syms: SymSet,
     pub(crate) visible_ty_syms: SymSet,
     pub(crate) trail: Vec<TrailEntry>,
@@ -115,13 +116,14 @@ impl LexicalEnv {
             pending_val_spelling: Vec::new(),
             pending_ty_spelling: Vec::new(),
         };
-        let _ = env.enter_scope(ScopeKind::Prelude, UnitId(0), Span::synthetic());
+        let sp = Span::synthetic();
+        let _ = env.enter_scope(ScopeKind::Prelude, UnitId(0), sp);
         for &ty_name in &prelude.types {
             let _ = env.define_type(
                 ty_name,
                 DefKind::Prelude { is_func: false },
                 Visibility::Public,
-                Span::synthetic(),
+                sp,
                 true,
             );
         }
@@ -130,7 +132,7 @@ impl LexicalEnv {
                 fn_name,
                 DefKind::Prelude { is_func: true },
                 Visibility::Public,
-                Span::synthetic(),
+                sp,
                 true,
                 true,
             );
@@ -206,7 +208,6 @@ impl LexicalEnv {
     fn unwind_trail_entry(&mut self, entry: TrailEntry) {
         match entry {
             TrailEntry::Value(sym) => {
-                let _ = self.cached_ufcs.remove(sym.0);
                 if let Some(stack) = self.val_stacks.get_mut(sym.0) {
                     let _ = stack.pop();
                     if stack.is_empty() {
@@ -228,7 +229,6 @@ impl LexicalEnv {
                 }
             }
             TrailEntry::Method(sym) => {
-                let _ = self.cached_ufcs.remove(sym.0);
                 if let Some(stack) = self.methods_by_name.get_mut(sym.0) {
                     let _ = stack.pop();
                 }
@@ -238,8 +238,9 @@ impl LexicalEnv {
 
     /// Defines a value/function/method/local symbol in the current scope.
     ///
-    /// When `overloadable` is `true`, merges with any visible prelude, imported,
-    /// or outer overloadable function bindings into a unified overload set.
+    /// When `overloadable` is `true`, merges within the same scope and across
+    /// Tiers (2)-(4) (`Unit`/`Prelude`), while inner Tier-1 block scopes shadow
+    /// outer overload chains in `O(1)` (`design/04-03 §5.2`).
     pub fn define_value(
         &mut self,
         name: SymId,
@@ -297,7 +298,6 @@ impl LexicalEnv {
             });
         }
 
-        let _ = self.cached_ufcs.remove(name.0);
         let stack = self.val_stacks.get_or_insert_with(name.0, Vec::new);
         if let Some(top) = stack.last_mut() {
             if top.scope == scope {
@@ -325,7 +325,7 @@ impl LexicalEnv {
             if overloadable
                 && top.overloadable
                 && !top.ambiguous
-                && !is_unit_prelude_scope(&self.scopes, top.scope)
+                && can_merge_cross_scope_overloads(&self.scopes, top.scope, scope)
             {
                 let (list_id, len) = self.overloads.append_or_fork(top.list_id, top.len, def_id);
                 stack.push(ValEntry::new(scope, list_id, len, true));
@@ -349,11 +349,14 @@ impl LexicalEnv {
 
     /// Registers a method [`DefId`] under `method_name` for UFCS lookup in this scope.
     pub fn register_method(&mut self, method_name: SymId, def_id: DefId) {
-        let _ = self.cached_ufcs.remove(method_name.0);
-        let list = self
+        let stack = self
             .methods_by_name
             .get_or_insert_with(method_name.0, Vec::new);
-        list.push(def_id);
+        let next = match stack.last().copied() {
+            Some((list_id, len)) => self.overloads.append_or_fork(list_id, len, def_id),
+            None => self.overloads.new_list(def_id),
+        };
+        stack.push(next);
         self.trail.push(TrailEntry::Method(method_name));
     }
 
@@ -486,13 +489,4 @@ impl LexicalEnv {
         }
         id
     }
-}
-
-/// Returns `true` when `scope` is a per-unit Tier-4 prelude scope (distinct
-/// from the compiler built-in root prelude scope `ScopeId(0)`).
-pub(crate) fn is_unit_prelude_scope(scopes: &Arena<ScopeId, Scope>, scope: ScopeId) -> bool {
-    scope != ScopeId(0)
-        && scopes
-            .get(scope)
-            .is_some_and(|s| s.kind == ScopeKind::Prelude)
 }

@@ -280,52 +280,30 @@ pub fn find_witnesses_with_hints(
     Ok(out)
 }
 
-/// Formats `witness` iteratively as valid Zed surface pattern syntax.
+/// Formats `witness` iteratively as valid Zed surface pattern syntax in
+/// `O(output_len)` time and heap bytes via a single top-down buffer pass.
 #[must_use]
 pub fn format_witness(arena: &TypeArena, interner: &Interner, witness: &TypeWitness) -> String {
+    use std::fmt::Write as _;
+
     let mut work = vec![FmtStep::Visit(witness)];
-    let mut out: Vec<String> = Vec::new();
+    let mut buf = String::new();
     while let Some(step) = work.pop() {
         match step {
-            FmtStep::Visit(w) => push_fmt_node(arena, interner, w, &mut work, &mut out),
-            FmtStep::FinishAtom(tag, is_multi_tuple) => {
-                let inner = out.pop().unwrap_or_default();
-                let name = interner.resolve(tag).unwrap_or("?");
-                if is_multi_tuple {
-                    out.push(format!("#{name}{inner}"));
-                } else {
-                    out.push(format!("#{name}({inner})"));
-                }
-            }
-            FmtStep::FinishTuple(n) => {
-                let start = out.len().saturating_sub(n);
-                let parts: Vec<String> = out.drain(start..).collect();
-                match parts.as_slice() {
-                    [] => out.push("()".to_owned()),
-                    [only] => out.push(format!("({only},)")),
-                    many => out.push(format!("({})", many.join(", "))),
-                }
-            }
-            FmtStep::FinishRecord(names) => {
-                let start = out.len().saturating_sub(names.len());
-                let vals: Vec<String> = out.drain(start..).collect();
-                let parts: Vec<String> = names
-                    .into_iter()
-                    .zip(vals)
-                    .map(|(sym, v)| format!("{}: {v}", interner.resolve(sym).unwrap_or("?")))
-                    .collect();
-                out.push(format!("{{ {} }}", parts.join(", ")));
+            FmtStep::Visit(w) => push_fmt_node(arena, interner, w, &mut work, &mut buf),
+            FmtStep::Str(text) => buf.push_str(text),
+            FmtStep::FieldPrefix(sym) => {
+                let _ = write!(buf, "{}: ", interner.resolve(sym).unwrap_or("?"));
             }
         }
     }
-    out.pop().unwrap_or_default()
+    buf
 }
 
 enum FmtStep<'a> {
     Visit(&'a TypeWitness),
-    FinishAtom(SymId, bool),
-    FinishTuple(usize),
-    FinishRecord(Vec<SymId>),
+    Str(&'static str),
+    FieldPrefix(SymId),
 }
 
 fn push_fmt_node<'a>(
@@ -333,53 +311,98 @@ fn push_fmt_node<'a>(
     interner: &Interner,
     w: &'a TypeWitness,
     work: &mut Vec<FmtStep<'a>>,
-    out: &mut Vec<String>,
+    buf: &mut String,
 ) {
+    use std::fmt::Write as _;
+
     match w {
-        TypeWitness::Unit => out.push("()".to_owned()),
-        TypeWitness::Bool(true) => out.push("true".to_owned()),
-        TypeWitness::Bool(false) => out.push("false".to_owned()),
-        TypeWitness::Int(n) => out.push(n.to_string()),
-        TypeWitness::Rat(r) => out.push(r.to_string()),
+        TypeWitness::Unit => buf.push_str("()"),
+        TypeWitness::Bool(true) => buf.push_str("true"),
+        TypeWitness::Bool(false) => buf.push_str("false"),
+        TypeWitness::Int(n) => {
+            let _ = write!(buf, "{n}");
+        }
+        TypeWitness::Rat(r) => {
+            let _ = write!(buf, "{r}");
+        }
         TypeWitness::Float { kind, text } => {
             if text == "NaN" || text == "-inf" || text == "+inf" {
-                out.push(format!("(_ is {})", kind.name()));
+                let _ = write!(buf, "(_ is {})", kind.name());
             } else {
-                out.push(text.clone());
+                buf.push_str(text);
             }
         }
-        TypeWitness::Str(s) => out.push(format!("{s:?}")),
-        TypeWitness::Bytes => out.push("(_ is Bytes)".to_owned()),
+        TypeWitness::Str(s) => {
+            let _ = write!(buf, "{s:?}");
+        }
+        TypeWitness::Bytes => buf.push_str("(_ is Bytes)"),
         TypeWitness::Atom {
             name,
             payload: None,
-        } => out.push(format!("#{}", interner.resolve(*name).unwrap_or("?"))),
+        } => {
+            buf.push('#');
+            buf.push_str(interner.resolve(*name).unwrap_or("?"));
+        }
         TypeWitness::Atom {
             name,
             payload: Some(inner),
         } => {
             let is_multi = matches!(inner.as_ref(), TypeWitness::Tuple(es) if es.len() > 1);
-            work.push(FmtStep::FinishAtom(*name, is_multi));
+            buf.push('#');
+            buf.push_str(interner.resolve(*name).unwrap_or("?"));
+            if !is_multi {
+                buf.push('(');
+                work.push(FmtStep::Str(")"));
+            }
             work.push(FmtStep::Visit(inner));
         }
-        TypeWitness::AnyAtom => out.push("(_ is #_)".to_owned()),
-        TypeWitness::Tuple(elems) => {
-            work.push(FmtStep::FinishTuple(elems.len()));
-            for e in elems.iter().rev() {
-                work.push(FmtStep::Visit(e));
-            }
-        }
-        TypeWitness::Record(fields) if fields.is_empty() => out.push("{}".to_owned()),
-        TypeWitness::Record(fields) => {
-            let names: Vec<SymId> = fields.iter().map(|(n, _)| *n).collect();
-            work.push(FmtStep::FinishRecord(names));
-            for (_, v) in fields.iter().rev() {
-                work.push(FmtStep::Visit(v));
-            }
-        }
-        TypeWitness::AnyRecord => out.push("{}".to_owned()),
+        TypeWitness::AnyAtom => buf.push_str("(_ is #_)"),
+        TypeWitness::Tuple(elems) => push_fmt_tuple(elems, work, buf),
+        TypeWitness::Record(fields) => push_fmt_record(fields, work, buf),
+        TypeWitness::AnyRecord => buf.push_str("{}"),
         TypeWitness::TypedWild(ty) => {
-            out.push(format!("(_ is {})", format_type(arena, interner, *ty)));
+            let _ = write!(buf, "(_ is {})", format_type(arena, interner, *ty));
+        }
+    }
+}
+
+fn push_fmt_tuple<'a>(elems: &'a [TypeWitness], work: &mut Vec<FmtStep<'a>>, buf: &mut String) {
+    match elems {
+        [] => buf.push_str("()"),
+        [only] => {
+            buf.push('(');
+            work.push(FmtStep::Str(",)"));
+            work.push(FmtStep::Visit(only));
+        }
+        many => {
+            buf.push('(');
+            work.push(FmtStep::Str(")"));
+            for (i, e) in many.iter().enumerate().rev() {
+                work.push(FmtStep::Visit(e));
+                if i > 0 {
+                    work.push(FmtStep::Str(", "));
+                }
+            }
+        }
+    }
+}
+
+fn push_fmt_record<'a>(
+    fields: &'a [(SymId, TypeWitness)],
+    work: &mut Vec<FmtStep<'a>>,
+    buf: &mut String,
+) {
+    if fields.is_empty() {
+        buf.push_str("{}");
+        return;
+    }
+    buf.push_str("{ ");
+    work.push(FmtStep::Str(" }"));
+    for (i, (sym, v)) in fields.iter().enumerate().rev() {
+        work.push(FmtStep::Visit(v));
+        work.push(FmtStep::FieldPrefix(*sym));
+        if i > 0 {
+            work.push(FmtStep::Str(", "));
         }
     }
 }

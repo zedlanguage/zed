@@ -15,7 +15,8 @@ use zed_types::{FloatDomain, FloatKind, TypeId, TypeNode};
 use crate::diag::E_INVALID_RANGE;
 use crate::env::TypeEnv;
 use crate::lit::{
-    eval_float_bin, float_singleton_domain, parse_float_lexeme, parse_int_lexeme, round_float,
+    eval_float_bin, float_singleton_domain, parse_int_lexeme, round_decimal_float, round_float,
+    round_int_float, split_float_suffix,
 };
 
 /// Packed AST bounds for [`lower_range_refinement`].
@@ -242,7 +243,10 @@ fn eval_range_int(ctx: &ConstEvalCtx<'_>, root: ExprId) -> Option<Int> {
 fn eval_range_f64(ctx: &ConstEvalCtx<'_>, root: ExprId) -> Option<f64> {
     match eval_const_expr(ctx, None, root, None)? {
         ConstVal::Float(v, _) => Some(v),
-        ConstVal::Int(n) => n.as_small().map(|v| v as f64),
+        ConstVal::Int(n) => Some(round_int_float(
+            &n,
+            ctx.target_float.unwrap_or(FloatKind::F64),
+        )),
     }
 }
 
@@ -329,17 +333,11 @@ fn step_const_expr(
                 .map(ConstVal::Int),
         ),
         Some(Expr::Float(s)) => vals.push(ctx.interner.resolve(*s).and_then(|t| {
-            let (x, k) = parse_float_lexeme(t, false)?;
-            let eff = if t.ends_with("f64")
-                || t.ends_with("f32")
-                || t.ends_with("f16")
-                || t.ends_with("bf16")
-            {
-                k
-            } else {
-                ctx.target_float.unwrap_or(k)
-            };
-            (!x.is_nan()).then(|| ConstVal::Float(round_float(x, eff), eff))
+            let clean = t.replace('_', "");
+            let (num_str, explicit) = split_float_suffix(&clean);
+            let eff = explicit.or(ctx.target_float).unwrap_or(FloatKind::F64);
+            let x = round_decimal_float(num_str, false, eff)?;
+            (!x.is_nan()).then_some(ConstVal::Float(x, eff))
         })),
         Some(Expr::Name(_)) => match ctx.resolved.expr_resolution(eid) {
             Some(Resolution::Single(d)) if seed_mode => work.push(EvalStep::Def(*d)),
@@ -406,21 +404,20 @@ fn eval_const_bin(op: BinOp, lhs: Option<ConstVal>, rhs: Option<ConstVal>) -> Op
             _ => None,
         },
         (a, b) => {
-            let (fa, ka) = match a {
-                ConstVal::Float(x, k) => (x, Some(k)),
-                ConstVal::Int(n) => (n.as_small()? as f64, None),
-            };
-            let (fb, kb) = match b {
-                ConstVal::Float(x, k) => (x, Some(k)),
-                ConstVal::Int(n) => (n.as_small()? as f64, None),
-            };
-            let kind = match (ka, kb) {
-                (Some(k1), Some(k2)) if k1 == k2 => k1,
-                (Some(k), None) | (None, Some(k)) => k,
+            let kind = match (&a, &b) {
+                (ConstVal::Float(_, k1), ConstVal::Float(_, k2)) if k1 == k2 => *k1,
+                (ConstVal::Float(_, k), ConstVal::Int(_))
+                | (ConstVal::Int(_), ConstVal::Float(_, k)) => *k,
                 _ => return None,
             };
-            let fa = round_float(fa, kind);
-            let fb = round_float(fb, kind);
+            let fa = match a {
+                ConstVal::Float(x, _) => round_float(x, kind),
+                ConstVal::Int(n) => round_int_float(&n, kind),
+            };
+            let fb = match b {
+                ConstVal::Float(x, _) => round_float(x, kind),
+                ConstVal::Int(n) => round_int_float(&n, kind),
+            };
             let res = eval_float_bin(op, fa, fb, kind)?;
             (!res.is_nan()).then_some(ConstVal::Float(res, kind))
         }

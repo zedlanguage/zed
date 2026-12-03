@@ -256,11 +256,29 @@ f(n: int) -> int = {
             },
             Span::synthetic(),
         );
-        let mut count = 0usize;
-        walk_expr_preorder(&parsed.arena, root, |_| {
-            count += 1;
+        let mut interp_id = None;
+        let mut hole_id = None;
+        for raw in 0..parsed.arena.expr_count() as u32 {
+            let eid = ExprId(raw);
+            if let Some(Expr::StringInterp { parts, .. }) = parsed.arena.expr(eid) {
+                interp_id = Some(eid);
+                hole_id = parts.iter().find_map(|p| match *p {
+                    zed_syntax::ast::StringPart::Hole(h) => Some(h),
+                    zed_syntax::ast::StringPart::Literal(_) => None,
+                });
+            }
+        }
+        assert!(interp_id.is_some());
+        assert!(hole_id.is_some());
+        let mut visited = Vec::new();
+        walk_expr_preorder(&parsed.arena, root, |eid| {
+            visited.push(eid);
             true
         });
-        assert!(count > 10);
+        assert!(visited.len() > 10);
+        if let (Some(iid), Some(hid)) = (interp_id, hole_id) {
+            assert!(visited.contains(&iid));
+            assert!(visited.contains(&hid));
+        }
     }
 }

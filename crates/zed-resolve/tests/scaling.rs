@@ -597,6 +597,44 @@ fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
     assert_scaling(&report)
 }
 
+fn bench_interleaved_local_ufcs_calls() -> Result<(), BenchError> {
+    run_resolve_unit_bench("zed_resolve_interleaved_local_ufcs", 256, |k| {
+        let mut src = String::with_capacity(k * 72 + 64);
+        for i in 0..k {
+            let _ = writeln!(src, "struct S{i} {{ x: int }}");
+        }
+        src.push_str("S0.f() -> int = this.x;\nmain(s: S0) -> int {\n");
+        for i in 0..k {
+            let _ = writeln!(src, "  local f(a: S{i}) -> int = a.f();");
+        }
+        src.push_str("  s.f()\n}\n");
+        src
+    })
+}
+
+fn bench_sibling_nested_scope_overloads() -> Result<(), BenchError> {
+    run_resolve_unit_bench("zed_resolve_sibling_nested_overloads", 256, |k| {
+        let mut src = String::with_capacity(k * 128 + 128);
+        for i in 0..k {
+            let _ = writeln!(src, "struct S{i} {{ x: int }}");
+            let _ = writeln!(src, "f(a: S{i}) -> int = a.x;");
+        }
+        src.push_str("main(s: S0) -> int {\n");
+        for i in 0..k {
+            let _ = writeln!(
+                src,
+                "  r{i} = {{ local f(a: S{i}) -> int = a.x; f(S{i}(x: {i})) }};"
+            );
+        }
+        src.push_str("  f(s)");
+        for i in 0..k {
+            let _ = write!(src, " + r{i}");
+        }
+        src.push_str("\n}\n");
+        src
+    })
+}
+
 fn bench_quadratic_negative_control() -> Result<(), BenchError> {
     let res = check_scaling(
         "zed_resolve_quadratic_negative_control",
@@ -633,6 +671,8 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_r2_package_byte_tree_hash()?;
     bench_shared_name_ufcs_resolution()?;
     bench_interleaved_local_overloads()?;
+    bench_interleaved_local_ufcs_calls()?;
+    bench_sibling_nested_scope_overloads()?;
     bench_wide_multi_target_bind()?;
     bench_nested_local_decl_reads()?;
     bench_quadratic_negative_control()?;

@@ -1,6 +1,8 @@
 //! Exact numeric literal lexeme parsers and constant bound evaluators shared
 //! across type lowering, occurrence narrowing, and expression synthesis.
 
+use std::cmp::Ordering;
+
 use zed_domains::{
     Bound, CanonFloat, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
     Interval,
@@ -99,24 +101,32 @@ pub fn parse_int_lexeme(raw: &str, neg: bool) -> Option<Int> {
     Some(if neg { acc.neg() } else { acc })
 }
 
+/// Splits an optional precision suffix (`bf16`, `f16`, `f32`, `f64`) off a
+/// cleaned floating-point literal lexeme.
+pub(crate) fn split_float_suffix(clean: &str) -> (&str, Option<FloatKind>) {
+    if let Some(s) = clean.strip_suffix("bf16") {
+        (s, Some(FloatKind::Bf16))
+    } else if let Some(s) = clean.strip_suffix("f16") {
+        (s, Some(FloatKind::F16))
+    } else if let Some(s) = clean.strip_suffix("f32") {
+        (s, Some(FloatKind::F32))
+    } else if let Some(s) = clean.strip_suffix("f64") {
+        (s, Some(FloatKind::F64))
+    } else {
+        (clean, None)
+    }
+}
+
 /// Parses a Zed floating-point literal lexeme (`1.5`, `1.5f32`, `1.5f16`,
-/// `1.5bf16`, `1.5f64`) returning `(f64_value, FloatKind)`.
+/// `1.5bf16`, `1.5f64`) with single IEEE-754 rounding directly to its target
+/// format, returning `(rounded_f64, FloatKind)`.
 #[must_use]
 pub fn parse_float_lexeme(raw: &str, neg: bool) -> Option<(f64, FloatKind)> {
     let clean = raw.replace('_', "");
-    let (num_str, kind) = if let Some(s) = clean.strip_suffix("bf16") {
-        (s, FloatKind::Bf16)
-    } else if let Some(s) = clean.strip_suffix("f16") {
-        (s, FloatKind::F16)
-    } else if let Some(s) = clean.strip_suffix("f32") {
-        (s, FloatKind::F32)
-    } else if let Some(s) = clean.strip_suffix("f64") {
-        (s, FloatKind::F64)
-    } else {
-        (clean.as_str(), FloatKind::F64)
-    };
-    let v: f64 = num_str.parse().ok()?;
-    Some((if neg { -v } else { v }, kind))
+    let (num_str, explicit) = split_float_suffix(&clean);
+    let kind = explicit.unwrap_or(FloatKind::F64);
+    let v = round_decimal_float(num_str, neg, kind)?;
+    Some((v, kind))
 }
 
 /// Builds a singleton [`FloatDomain`] for `v` at precision `kind`.
@@ -294,6 +304,152 @@ pub(crate) fn round_float(value: f64, kind: FloatKind) -> f64 {
         FloatKind::F16 => CanonF16::from_f64(value).to_f64(),
         FloatKind::Bf16 => CanonBf16::from_f64(value).to_f64(),
     }
+}
+
+/// Applies Boldo-Melquiond 53-bit round-to-odd adjustment so rounding a real
+/// value `r` (whose nearest `f64` is `nearest` with `exact_ord = cmp(r, nearest)`)
+/// to `f32`, `f16`, or `bf16` performs a single exact IEEE-754 rounding.
+fn round_real_once(nearest: f64, exact_ord: Ordering, kind: FloatKind) -> f64 {
+    if kind == FloatKind::F64 || exact_ord == Ordering::Equal || !nearest.is_finite() {
+        return round_float(nearest, kind);
+    }
+    let ro = if nearest == 0.0 {
+        if exact_ord == Ordering::Greater {
+            f64::from_bits(1)
+        } else {
+            f64::from_bits((1u64 << 63) | 1)
+        }
+    } else if (nearest.to_bits() & 1) == 1 {
+        nearest
+    } else if exact_ord == Ordering::Greater {
+        nearest.next_up()
+    } else {
+        nearest.next_down()
+    };
+    round_float(ro, kind)
+}
+
+/// Converts an exact unbounded integer `n` to IEEE-754 `kind` with a single
+/// rounding (eliminating `f64` double-rounding for `f32`, `f16`, and `bf16`).
+pub(crate) fn round_int_float(n: &Int, kind: FloatKind) -> f64 {
+    if let Some(v) = n.to_i128() {
+        let nearest = v as f64;
+        if kind == FloatKind::F64 {
+            return round_float(nearest, kind);
+        }
+        const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+        let exact_ord = if nearest >= TWO_POW_127 {
+            Ordering::Less
+        } else {
+            v.cmp(&(nearest as i128))
+        };
+        return round_real_once(nearest, exact_ord, kind);
+    }
+    let inf = if n.is_negative() {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    if n.bit_len() > 1024 {
+        return round_float(inf, kind);
+    }
+    let nearest = n.to_string().parse::<f64>().unwrap_or(inf);
+    if kind == FloatKind::F64 || !nearest.is_finite() || (nearest.to_bits() & 1) == 1 {
+        return round_float(nearest, kind);
+    }
+    let exact_ord = Rat::new(n.clone(), Int::one())
+        .ok()
+        .and_then(|r| r.cmp_f64(nearest))
+        .unwrap_or(Ordering::Equal);
+    round_real_once(nearest, exact_ord, kind)
+}
+
+/// Parses a suffix-free decimal float literal `num_str` and rounds it once
+/// directly to IEEE-754 `kind`.
+pub(crate) fn round_decimal_float(num_str: &str, neg: bool, kind: FloatKind) -> Option<f64> {
+    let parsed: f64 = num_str.parse().ok()?;
+    let nearest = if neg { -parsed } else { parsed };
+    if kind == FloatKind::F64 || !nearest.is_finite() {
+        return Some(round_float(nearest, kind));
+    }
+    let (sign_neg, unsigned) = if let Some(rest) = num_str.strip_prefix('-') {
+        (!neg, rest)
+    } else if let Some(rest) = num_str.strip_prefix('+') {
+        (neg, rest)
+    } else {
+        (neg, num_str)
+    };
+    if nearest == 0.0 {
+        let ord = if !decimal_has_nonzero_mantissa(unsigned) {
+            Ordering::Equal
+        } else if sign_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        return Some(round_real_once(nearest, ord, kind));
+    }
+    if (nearest.to_bits() & 1) == 1 {
+        return Some(round_float(nearest, kind));
+    }
+    let exact_ord = cmp_decimal_to_f64(unsigned, sign_neg, nearest)?;
+    Some(round_real_once(nearest, exact_ord, kind))
+}
+
+fn decimal_has_nonzero_mantissa(unsigned: &str) -> bool {
+    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
+    mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))
+}
+
+fn cmp_decimal_to_f64(unsigned: &str, sign_neg: bool, nearest: f64) -> Option<Ordering> {
+    const MAX_FRAC_DEC: i64 = 1074;
+    let (mantissa, exp_opt) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], Some(&unsigned[idx + 1..])),
+        None => (unsigned, None),
+    };
+    let exp10: i64 = match exp_opt {
+        Some(e) => e.parse().ok()?,
+        None => 0,
+    };
+    let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = Vec::with_capacity(whole.len() + frac.len());
+    for b in whole.bytes().chain(frac.bytes()) {
+        if !digits.is_empty() || b != b'0' {
+            digits.push(b);
+        }
+    }
+    let mut raw_exp = exp10.checked_sub(i64::try_from(frac.len()).ok()?)?;
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+        raw_exp = raw_exp.saturating_add(1);
+    }
+    let mut has_sticky = false;
+    if raw_exp < -MAX_FRAC_DEC {
+        let drop = usize::try_from(-MAX_FRAC_DEC - raw_exp).unwrap_or(usize::MAX);
+        has_sticky = true;
+        digits.truncate(digits.len().saturating_sub(drop));
+        raw_exp = -MAX_FRAC_DEC;
+    }
+    let num = parse_int_lexeme(std::str::from_utf8(&digits).ok()?, sign_neg)?;
+    let pow10 = Int::from(10)
+        .pow_checked(&Int::from(raw_exp.unsigned_abs()), 1 << 16)
+        .ok()?;
+    let rat = if raw_exp >= 0 {
+        Rat::new(num.mul(&pow10), Int::one()).ok()?
+    } else {
+        Rat::new(num, pow10).ok()?
+    };
+    let base_ord = rat.cmp_f64(nearest)?;
+    let sticky_ord = if sign_neg {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    Some(if has_sticky && base_ord == Ordering::Equal {
+        sticky_ord
+    } else {
+        base_ord
+    })
 }
 
 /// Evaluates a constant floating-point binary operation rounded in format `kind`.

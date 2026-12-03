@@ -12,8 +12,8 @@ use zed_domains::{FloatInterval64, Interval};
 use zed_intern::Interner;
 use zed_num::CanonF64;
 use zed_types::{
-    KeyValidity, LookupOutcome, SubtypeChecker, TypeArena, classify_lookup, format_type,
-    is_finite_collection, is_valid_key_type, record_with_field,
+    KeyValidity, LookupOutcome, SubtypeChecker, TypeArena, TypeWitness, classify_lookup,
+    format_type, format_witness, is_finite_collection, is_valid_key_type, record_with_field,
 };
 
 #[global_allocator]
@@ -362,8 +362,40 @@ fn zed_types_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&coll_rep);
 
+    // 8. Deeply nested TypeWitness surface formatting (`256 -> 2,048` depth) must scale O(d).
+    let witness_fmt_rep = check_scaling(
+        "deep_witness_formatting",
+        256,
+        3,
+        |depth| {
+            let arena = TypeArena::new();
+            let mut interner = Interner::new();
+            let tag = interner.intern("wrap");
+            let field = interner.intern("v");
+            let mut cur = TypeWitness::Int(zed_num::Int::from(7));
+            for i in 0..depth {
+                cur = match i % 3 {
+                    0 => TypeWitness::Tuple(vec![cur]),
+                    1 => TypeWitness::Atom {
+                        name: tag,
+                        payload: Some(Box::new(cur)),
+                    },
+                    _ => TypeWitness::Record(vec![(field, cur)]),
+                };
+            }
+            (arena, interner, cur)
+        },
+        |(arena, interner, witness)| {
+            let text = format_witness(arena, interner, witness);
+            assert!(text.ends_with("7") || text.contains('7'));
+            black_box(text);
+        },
+    )
+    .unwrap();
+    assert_scaling(&witness_fmt_rep);
+
     eprintln!(
-        "ZED-TYPES SCALING SUMMARY:\n  type_arena_hash_consing:                work={:.2}x ({:?}) bytes={:.2}x\n  union_inter_canonicalize:               work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_scalars_and_atoms:   work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_tuples_and_arrows:   work={:.2}x ({:?}) bytes={:.2}x\n  ty_doc_canonical_printing:              work={:.2}x ({:?}) bytes={:.2}x\n  structural_records_subtyping_and_print: work={:.2}x ({:?}) bytes={:.2}x\n  collections_subtyping_and_key_check:    work={:.2}x ({:?}) bytes={:.2}x",
+        "ZED-TYPES SCALING SUMMARY:\n  type_arena_hash_consing:                work={:.2}x ({:?}) bytes={:.2}x\n  union_inter_canonicalize:               work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_scalars_and_atoms:   work={:.2}x ({:?}) bytes={:.2}x\n  semantic_subtyping_tuples_and_arrows:   work={:.2}x ({:?}) bytes={:.2}x\n  ty_doc_canonical_printing:              work={:.2}x ({:?}) bytes={:.2}x\n  structural_records_subtyping_and_print: work={:.2}x ({:?}) bytes={:.2}x\n  collections_subtyping_and_key_check:    work={:.2}x ({:?}) bytes={:.2}x\n  deep_witness_formatting:                work={:.2}x ({:?}) bytes={:.2}x",
         intern_rep.work_ratio,
         intern_rep.metric,
         intern_rep.bytes_ratio.unwrap_or(0.0),
@@ -385,5 +417,8 @@ fn zed_types_o_n_log_n_scaling_suite() {
         coll_rep.work_ratio,
         coll_rep.metric,
         coll_rep.bytes_ratio.unwrap_or(0.0),
+        witness_fmt_rep.work_ratio,
+        witness_fmt_rep.metric,
+        witness_fmt_rep.bytes_ratio.unwrap_or(0.0),
     );
 }

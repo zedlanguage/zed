@@ -136,8 +136,8 @@ run(p: Point, scale: int) -> int = p.scale(scale);
     let id1 = env.lookup_ufcs_set(show);
     assert!(id1.is_some());
     assert_eq!(id1, env.lookup_ufcs_set(show));
-    let _s2 = env.enter_scope(ScopeKind::Block, UnitId(0), sp);
-    let d2 = env.define_value(show, DefKind::Func, Visibility::Local, sp, false, true);
+    let _s2 = env.enter_scope(ScopeKind::Unit, UnitId(0), sp);
+    let d2 = env.define_value(show, DefKind::Func, Visibility::Public, sp, true, true);
     assert!(d2.is_ok());
     let id2 = env.lookup_ufcs_set(show);
     assert!(id2.is_some());
@@ -145,6 +145,14 @@ run(p: Point, scale: int) -> int = p.scale(scale);
     if let (Ok(def1), Ok(def2)) = (d1, d2) {
         assert_eq!(env.lookup_ufcs(show), vec![def1, def2]);
     }
+    let _s3 = env.enter_scope(ScopeKind::Block, UnitId(0), sp);
+    let d3 = env.define_value(show, DefKind::Func, Visibility::Local, sp, false, true);
+    assert!(d3.is_ok());
+    if let Ok(def3) = d3 {
+        assert_eq!(env.lookup_ufcs(show), vec![def3]);
+    }
+    env.exit_scope();
+    assert_eq!(env.lookup_ufcs_set(show), id2);
     env.exit_scope();
     assert_eq!(env.lookup_ufcs_set(show), id1);
 }

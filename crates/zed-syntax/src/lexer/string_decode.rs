@@ -2,7 +2,11 @@
 //! (`§6.3`), and interpolation segment splitting (`§6.4`) shared across the
 //! lexer, parser, type checker, partial evaluator, and kernel/ZIR lowering.
 
-use super::string_rules::extract_direct_string_holes;
+use zed_intern::Interner;
+use zed_span::FileId;
+
+use super::string_rules::{ScannedPiece, ScannedString};
+use crate::token::{SyntaxError, Token};
 
 /// Validated triple-quoted canonical dedent geometry for a closed `"""..."""` literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,8 +26,14 @@ pub(crate) struct TripleDedent<'a> {
 pub(crate) enum RawStringSegment {
     /// Dedented and escape-decoded literal text chunk.
     Literal(String),
-    /// Byte range `(hole_start, hole_end)` in the original source buffer.
-    Hole(usize, usize),
+    /// Pre-lexed `${...}` interpolation hole with exact source offsets,
+    /// `Eof`-terminated tokens, and hole-local lexical errors.
+    Hole {
+        start: usize,
+        end: usize,
+        tokens: Vec<Token>,
+        errors: Vec<SyntaxError>,
+    },
 }
 
 /// Analyzes whether a closed `"""..."""` token (`open_end..close_start`) matches
@@ -122,58 +132,136 @@ fn normalize_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Splits an interpolated string literal token into dedented/decoded literal
-/// segments and exact original source byte ranges for every direct `${...}` hole.
+/// Splits an outer interpolated string token and all nested string literals inside
+/// its `${...}` holes in a single `O(n)` pass, caching nested string segments in
+/// a scoped RAII plan so recursive hole parsing never re-scans inner strings.
 ///
-/// Returns an empty `Vec` with zero heap allocation when the token contains no
-/// unescaped `${...}` interpolation holes.
+/// Returns `(segments, is_nested, plan_guard)` where `segments` is empty for
+/// non-interpolated literals and `plan_guard` clears the nested plan on drop.
 #[must_use]
 pub(crate) fn extract_string_segments(
+    file: FileId,
     src: &str,
     tok_start: usize,
     tok_end: usize,
-) -> Vec<RawStringSegment> {
-    let holes = extract_direct_string_holes(src, tok_start, tok_end);
-    if holes.is_empty() {
+    interner: &mut Interner,
+) -> (Vec<RawStringSegment>, bool, InterpPlanGuard) {
+    if let Some(segs) = take_planned_segments(tok_start, tok_end) {
+        return (segs, true, InterpPlanGuard::noop());
+    }
+    let scanned =
+        crate::lexer::extract_direct_string_holes(file, src, tok_start, tok_end, interner);
+    if scanned.is_empty() {
+        return (Vec::new(), false, InterpPlanGuard::noop());
+    }
+    let mut iter = scanned.into_iter();
+    let root = iter
+        .next()
+        .map_or_else(Vec::new, |node| decode_scanned_string(src, node));
+    let children: Vec<PlannedEntry> = iter
+        .map(|node| {
+            let (s, e) = (node.span_start, node.span_end);
+            (s, e, Some(decode_scanned_string(src, node)))
+        })
+        .collect();
+    let guard = if children.is_empty() {
+        InterpPlanGuard::noop()
+    } else {
+        InterpPlanGuard::install(children)
+    };
+    (root, false, guard)
+}
+
+type PlannedEntry = (usize, usize, Option<Vec<RawStringSegment>>);
+
+std::thread_local! {
+    static ACTIVE_INTERP_PLAN: std::cell::RefCell<Option<Vec<PlannedEntry>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped RAII guard restoring the thread-local nested interpolation plan on exit.
+pub(crate) struct InterpPlanGuard {
+    active: bool,
+    prev: Option<Vec<PlannedEntry>>,
+}
+
+impl InterpPlanGuard {
+    const fn noop() -> Self {
+        Self {
+            active: false,
+            prev: None,
+        }
+    }
+
+    fn install(entries: Vec<PlannedEntry>) -> Self {
+        let prev = ACTIVE_INTERP_PLAN.with(|cell| cell.borrow_mut().replace(entries));
+        Self { active: true, prev }
+    }
+}
+
+impl Drop for InterpPlanGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let prev = self.prev.take();
+            ACTIVE_INTERP_PLAN.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+}
+
+fn take_planned_segments(start: usize, end: usize) -> Option<Vec<RawStringSegment>> {
+    ACTIVE_INTERP_PLAN.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let entries = guard.as_mut()?;
+        let idx = entries.binary_search_by_key(&start, |e| e.0).ok()?;
+        let entry = entries.get_mut(idx)?;
+        (entry.1 == end).then(|| entry.2.take()).flatten()
+    })
+}
+
+fn decode_scanned_string(src: &str, node: ScannedString) -> Vec<RawStringSegment> {
+    if !node.has_hole {
         return Vec::new();
     }
     let bytes = src.as_bytes();
-    let triple = tok_end >= tok_start + 6 && &bytes[tok_start..tok_start + 3] == b"\"\"\"";
-    let (content_start, content_end, prefix) = if triple {
-        let open_end = tok_start + 3;
-        let close_start = tok_end - 3;
-        if let Some(d) = analyze_triple_dedent(bytes, open_end, close_start) {
+    let (content_start, content_end, prefix) = if node.triple {
+        if let Some(d) = analyze_triple_dedent(bytes, node.open_end, node.close_start) {
             (d.first_line_start, d.content_end, Some(d.prefix))
         } else {
-            (open_end, close_start, None)
+            (node.open_end, node.close_start, None)
         }
     } else {
-        (tok_start + 1, tok_end.saturating_sub(1), None)
+        (node.open_end, node.close_start, None)
     };
-
-    let mut segments = Vec::with_capacity(holes.len() * 2 + 1);
-    let mut cursor = content_start;
+    let piece_count = node.pieces.len();
+    let mut segments = Vec::with_capacity(piece_count);
     let mut at_line_start = true;
-    for (hole_start, hole_end) in holes {
-        let dollar_pos = hole_start.saturating_sub(2).clamp(cursor, content_end);
-        push_literal_chunk(
-            &src[cursor..dollar_pos],
-            prefix,
-            &mut at_line_start,
-            true,
-            &mut segments,
-        );
-        segments.push(RawStringSegment::Hole(hole_start, hole_end));
-        cursor = (hole_end + 1).min(content_end);
-        at_line_start = false;
+    for (idx, piece) in node.pieces.into_iter().enumerate() {
+        match piece {
+            ScannedPiece::Lit(raw_s, raw_e) => {
+                let s = raw_s.clamp(content_start, content_end);
+                let e = raw_e.clamp(s, content_end);
+                let followed_by_hole = idx + 1 < piece_count;
+                push_literal_chunk(
+                    &src[s..e],
+                    prefix,
+                    &mut at_line_start,
+                    followed_by_hole,
+                    &mut segments,
+                );
+            }
+            ScannedPiece::Hole(h) => {
+                segments.push(RawStringSegment::Hole {
+                    start: h.start,
+                    end: h.end,
+                    tokens: h.tokens,
+                    errors: h.errors,
+                });
+                at_line_start = false;
+            }
+        }
     }
-    push_literal_chunk(
-        &src[cursor..content_end],
-        prefix,
-        &mut at_line_start,
-        false,
-        &mut segments,
-    );
     segments
 }
 

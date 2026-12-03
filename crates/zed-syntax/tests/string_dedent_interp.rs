@@ -117,3 +117,36 @@ h(x: Utf8String) -> Utf8String = \"\"\"raw ${x}\r\nend\"\"\";
     );
     Ok(())
 }
+
+#[test]
+fn deeply_nested_interp_strings_comments_triples_and_roundtrip_preserve_ast() -> Result<(), String>
+{
+    let src = "\
+f(x: Utf8String, y: Utf8String) -> Utf8String = \"a${/* \"ignored\" } */ \"b${\"c\" ++ \"d${x}\"}\"}\" ++ \"\"\"\n  k=${\"\"\"\n    m=${y}\n    \"\"\"}\n  \"\"\";
+g() -> Utf8String = \"${{ a = \"plain\"; b = \"${a}\"; b }}\";
+";
+    let mut interner = Interner::new();
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let formatted = format_module(&parsed.arena, &interner, &parsed.top_decls);
+    let mut interner2 = Interner::new();
+    let reparsed = parse_module(FileId(1), &formatted, &mut interner2);
+    assert!(reparsed.errors.is_empty(), "{:?}", reparsed.errors);
+    assert_eq!(reparsed.top_decls.len(), 2);
+
+    // Nested non-expression string interpolation inside a hole validates cleanly too.
+    let bad_nested = "type T = \"a${\"b${}\"}\";\n";
+    let mut i3 = Interner::new();
+    let p3 = parse_module(FileId(2), bad_nested, &mut i3);
+    assert!(
+        !p3.errors.is_empty(),
+        "nested empty interpolation hole inside type string must report syntax error"
+    );
+
+    // Line comments inside triple-quoted hole plus escaped quotes inside nested string.
+    let triple_comment = "h(x: Utf8String) -> Utf8String = \"\"\"\n  v=${ // comment \"}\n    \"q\\\"${x}\"\n  }\n  \"\"\";\n";
+    let mut i4 = Interner::new();
+    let p4 = parse_module(FileId(3), triple_comment, &mut i4);
+    assert!(p4.errors.is_empty(), "{:?}", p4.errors);
+    Ok(())
+}

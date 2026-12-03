@@ -251,7 +251,7 @@ pub fn merge_operand_atoms(
     }
     let elem_ty = arena.union(elem_parts);
     if matches!(arena.get(elem_ty), Some(TypeNode::Atom(_))) {
-        return base_union;
+        return arena.union([base_union, elem_ty]);
     }
     let set_ty = arena.set(elem_ty);
     let errs_ty = arena.atom_payload(errs_sym, set_ty);
@@ -338,6 +338,10 @@ mod tests {
         let errs_ok_only = arena.atom_payload(errs, set_ok);
         assert_eq!(
             merge_operand_atoms(&mut arena, errs, &[errs_ok_only, ok_ty]),
+            arena.union([errs_ok_only, ok_ty])
+        );
+        assert_eq!(
+            merge_operand_atoms(&mut arena, errs, &[errs_ok_only, errs_ok_only]),
             arena.union([errs_ok_only, ok_ty])
         );
         let errs_non_set = arena.atom_payload(errs, int_ty);

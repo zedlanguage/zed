@@ -142,9 +142,11 @@ struct InternedEntry {
 /// Canonical deduplicating arena of [`OverloadSet`] values backed by
 /// append-only sorted candidate chains.
 ///
-/// Growing local overload chains append in `O(1)` amortized time and intern
-/// prefixes in `O(1)` time without cloning or re-sorting earlier candidates,
-/// while preserving exact deduplication across distinct candidate sets.
+/// Monotonic tail extensions within a scope (or across Tiers 2-4) append in
+/// `O(1)` amortized time and intern prefixes in `O(1)` amortized time via
+/// rolling hashes without cloning earlier candidates; out-of-order insertions
+/// or diverging chain suffixes fork a sorted copy to preserve exact canonical
+/// deduplication across distinct candidate sets.
 #[derive(Clone, Debug, Default)]
 pub struct OverloadInterner {
     /// Append-only sorted, deduplicated candidate chains with rolling hashes.
@@ -180,6 +182,13 @@ impl OverloadInterner {
     pub(crate) fn new_list(&mut self, def_id: DefId) -> (u32, u32) {
         let id = self.push_chain(vec![def_id]);
         (id, 1)
+    }
+
+    /// Allocates a new append-only chain from an already-sorted, deduplicated slice.
+    pub(crate) fn push_sorted_chain(&mut self, defs: Vec<DefId>) -> (u32, u32) {
+        let len = u32::try_from(defs.len()).unwrap_or(u32::MAX);
+        let id = self.push_chain(defs);
+        (id, len)
     }
 
     /// Appends `def_id` to the sorted prefix `(list_id, cur_len)`, mutating

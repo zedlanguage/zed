@@ -182,6 +182,20 @@ fn generate_triple_string_lines(n: usize) -> String {
     out
 }
 
+fn generate_nested_string_interp(depth: usize) -> String {
+    let mut out = String::with_capacity(depth * 14 + 48);
+    out.push_str("f(x: Utf8String) -> Utf8String = ");
+    for _ in 0..depth {
+        out.push_str("\"p${");
+    }
+    out.push('x');
+    for _ in 0..depth {
+        out.push_str("}s\"");
+    }
+    out.push_str(";\n");
+    out
+}
+
 fn report_and_assert(rep: &ScalingReport) {
     eprintln!(
         "[scaling] {}: work={:.2}x ({} -> {}, {:?}), bytes={:?} ({} -> {} B)",
@@ -477,6 +491,29 @@ fn zed_syntax_scaling_suite() {
         .assert_work(WorkExpectation::Linear { min_ratio: 5.0 })
         .unwrap();
     report_and_assert(&interp_rep);
+
+    // Deeply nested `${"...${...}..."}` string interpolation (`8 -> 64` depth) scales O(N).
+    let nested_interp_rep = check_scaling(
+        "zed_syntax_nested_string_interp_depth",
+        8,
+        3,
+        generate_nested_string_interp,
+        |src| {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let text = format_module(&parsed.arena, &interner, &parsed.top_decls);
+            black_box(text.len());
+        },
+    )
+    .unwrap();
+    nested_interp_rep
+        .assert_bytes(BytesExpectation::MustAllocate)
+        .unwrap();
+    nested_interp_rep
+        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+        .unwrap();
+    report_and_assert(&nested_interp_rep);
 
     // Negative control: quadratic string scan workload MUST fail the scaling check.
     let quad_ctrl = check_scaling(
