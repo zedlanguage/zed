@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, check_scaling_allocating,
+    ScalingReport, WorkExpectation, check_scaling_allocating,
 };
 use zed_driver::{
     CompileConfig, LoadedWorkspace, PackageConfig, compile_source, link_workspace_to_source,
@@ -35,6 +35,14 @@ fn assert_scaling(report: &ScalingReport) {
         report.bytes_small,
         report.bytes_large,
         report.bytes_ratio
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x fell below linear minimum 4.0x: {report:?}",
+        report.name,
+        report.work_ratio
     );
     assert!(
         report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
@@ -137,21 +145,18 @@ fn build_multi_unit_workspace(n: usize) -> Option<LoadedWorkspace> {
 }
 
 fn bench_link_workspace_to_source() -> Result<(), BenchError> {
+    let pre = build_multi_unit_workspace(4)
+        .as_ref()
+        .map(link_workspace_to_source)
+        .unwrap_or_default();
+    assert!(!pre.is_empty());
+
     let report = check_scaling_allocating(
         "zed_driver_r2_link_workspace_to_source",
         48,
         3,
         build_multi_unit_workspace,
-        |loaded| {
-            assert!(loaded.is_some());
-            if let Some(ws) = loaded {
-                let linked = link_workspace_to_source(ws);
-                assert!(!linked.is_empty());
-                linked.len()
-            } else {
-                0
-            }
-        },
+        |loaded| loaded.as_ref().map(link_workspace_to_source),
     )?;
     assert_scaling(&report);
     Ok(())
@@ -190,26 +195,29 @@ fn setup_pinned_workspace(n: usize) -> (ScaleTmpDir, PathBuf) {
 }
 
 fn bench_strict_pin_verification() -> Result<(), BenchError> {
+    let (_pre_g, pre_main) = setup_pinned_workspace(4);
+    let pre_ws = load_workspace_from_file(
+        &pre_main,
+        &PackageConfig {
+            verify_pins: true,
+            ..PackageConfig::default()
+        },
+    );
+    assert!(pre_ws.as_ref().is_ok_and(|loaded| !loaded.has_errors()));
+
     let report = check_scaling_allocating(
         "zed_driver_r2_strict_pin_verify",
         48,
         3,
         setup_pinned_workspace,
         |(_guard, main_path)| {
-            let ws = load_workspace_from_file(
+            load_workspace_from_file(
                 main_path,
                 &PackageConfig {
                     verify_pins: true,
                     ..PackageConfig::default()
                 },
-            );
-            assert!(ws.is_ok());
-            if let Ok(loaded) = ws {
-                assert!(!loaded.has_errors());
-                loaded.units.len()
-            } else {
-                0
-            }
+            )
         },
     )?;
     assert_scaling(&report);
@@ -217,11 +225,18 @@ fn bench_strict_pin_verification() -> Result<(), BenchError> {
 }
 
 fn bench_prelude_link_and_compile() -> Result<(), BenchError> {
-    // Uses n = 48 -> 384 (reducing fixed embedded prelude overhead) and calls
-    // `compile_source` directly without a redundant `prepare_source_with_prelude` call.
+    let pre_src = "fn_0(x: int) -> int = clamp(x, 0, 100) + gcd(x + 12, 18) + sign(x);\nmain() -> int = fn_0(7);\n";
+    let pre_u = compile_source("scale_prel.zed", pre_src, CompileConfig::default());
+    assert!(
+        pre_u.as_ref().is_ok_and(|u| !u.has_errors()
+            && u.prelude_used
+            && u.metrics().max_check_executions == 1)
+    );
+
+    // Uses n = 64 -> 512 (reducing fixed embedded prelude overhead) and returns owned CompiledUnit.
     let report = check_scaling_allocating(
         "zed_driver_r2_prelude_prepare_and_compile",
-        48,
+        64,
         3,
         |n| {
             let mut src = String::with_capacity(n * 96);
@@ -235,18 +250,7 @@ fn bench_prelude_link_and_compile() -> Result<(), BenchError> {
             let _ = writeln!(src, "main() -> int = fn_{last}(7);");
             src
         },
-        |src| {
-            let unit = compile_source("scale_prel.zed", src, CompileConfig::default());
-            assert!(unit.is_ok());
-            if let Ok(u) = unit {
-                assert!(!u.has_errors());
-                assert!(u.prelude_used);
-                assert_eq!(u.metrics().max_check_executions, 1);
-                u.metrics().pruned_nodes
-            } else {
-                0
-            }
-        },
+        |src| compile_source("scale_prel.zed", src, CompileConfig::default()),
     )?;
     assert_scaling(&report);
     Ok(())
@@ -319,23 +323,80 @@ fn build_ufcs_linking_workspaces(n: usize) -> (Option<LoadedWorkspace>, Option<L
 }
 
 fn bench_multi_unit_zero_arg_ufcs_linking() -> Result<(), BenchError> {
+    let (p1, p2) = build_ufcs_linking_workspaces(4);
+    let l1 = p1
+        .as_ref()
+        .map(link_workspace_to_source)
+        .unwrap_or_default();
+    let l2 = p2
+        .as_ref()
+        .map(link_workspace_to_source)
+        .unwrap_or_default();
+    assert!(l1.contains(".__zed_u") && l1.contains(".is_big"));
+    assert!(l2.contains(".__zed_prel_is_even") && l2.contains(".is_even"));
+
     let report = check_scaling_allocating(
         "zed_driver_r2_multi_unit_zero_arg_ufcs",
         32,
         3,
         build_ufcs_linking_workspaces,
         |(ws1, ws2)| {
-            assert!(ws1.is_some() && ws2.is_some());
-            if let (Some(w1), Some(w2)) = (ws1, ws2) {
-                let l1 = link_workspace_to_source(w1);
-                let l2 = link_workspace_to_source(w2);
-                assert!(l1.contains(".__zed_u") && l1.contains(".is_big"));
-                assert!(l2.contains(".__zed_prel_is_even") && l2.contains(".is_even"));
-                (l1.len(), l2.len())
-            } else {
-                (0, 0)
-            }
+            (
+                ws1.as_ref().map(link_workspace_to_source),
+                ws2.as_ref().map(link_workspace_to_source),
+            )
         },
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
+fn build_wide_top_methods_x_sibling_blocks(n: usize) -> Option<LoadedWorkspace> {
+    let seq = SCALING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "zed-r2-scale-top-chain-{n}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    assert!(fs::create_dir_all(&root).is_ok());
+    assert!(fs::write(root.join("zed.manifest"), "version = \"0.1.0\";\n").is_ok());
+
+    let mut helper = String::with_capacity(n * 140 + 128);
+    for i in 0..n {
+        let _ = writeln!(helper, "type T{i} = #t{i};\nT{i}.m() -> int = {i};");
+    }
+    let _ = writeln!(helper, "run() -> int = {{");
+    for i in 0..n {
+        let _ = writeln!(
+            helper,
+            "    _ = {{ local m(flag: bool) -> int = if flag {{ 1 }} else {{ 0 }}; (#t{i}).m() + m(true) }};"
+        );
+    }
+    let _ = writeln!(helper, "    0\n}};");
+    assert!(fs::write(root.join("helper.zed"), helper).is_ok());
+
+    let main_path = root.join("main.zed");
+    assert!(fs::write(&main_path, "import helper.{run};\nmain() -> int = run();\n").is_ok());
+
+    let loaded = load_workspace_from_file(&main_path, &PackageConfig::default()).ok();
+    let _ = fs::remove_dir_all(&root);
+    assert!(loaded.as_ref().is_some_and(|w| !w.has_errors()));
+    loaded
+}
+
+fn bench_wide_top_methods_x_sibling_blocks() -> Result<(), BenchError> {
+    let pre = build_wide_top_methods_x_sibling_blocks(4)
+        .as_ref()
+        .map(link_workspace_to_source)
+        .unwrap_or_default();
+    assert!(pre.contains("__zed_u") && pre.contains("(#t0).m()"));
+
+    let report = check_scaling_allocating(
+        "zed_driver_r2_wide_top_methods_x_sibling_blocks",
+        128,
+        3,
+        build_wide_top_methods_x_sibling_blocks,
+        |ws| ws.as_ref().map(link_workspace_to_source),
     )?;
     assert_scaling(&report);
     Ok(())
@@ -348,5 +409,30 @@ fn zed_driver_r2_scaling_suite() -> Result<(), BenchError> {
     bench_strict_pin_verification()?;
     bench_prelude_link_and_compile()?;
     bench_multi_unit_zero_arg_ufcs_linking()?;
+    bench_wide_top_methods_x_sibling_blocks()?;
+
+    let neg = check_scaling_allocating(
+        "zed_driver_r2_quadratic_negative_control",
+        64,
+        3,
+        |n| (0..n).map(|i| i as u64).collect::<Vec<u64>>(),
+        |xs| {
+            let mut acc = 0u64;
+            let mut scratch = Vec::with_capacity(xs.len());
+            for &a in xs {
+                let mut sum = 0u64;
+                for &b in xs {
+                    sum = sum.wrapping_add(a.wrapping_mul(b ^ 0x9E37_79B9));
+                }
+                scratch.push(sum);
+                acc = acc.wrapping_add(sum);
+            }
+            (acc, scratch)
+        },
+    );
+    assert!(
+        matches!(neg, Err(BenchError::WorkLimitExceeded { .. })),
+        "quadratic negative control must be rejected by PMU harness, got {neg:?}"
+    );
     Ok(())
 }

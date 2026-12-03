@@ -552,3 +552,102 @@ fn nested_subpackage_symlinks_excluded_and_unreadable_subdir_aborts_edit()
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_sibling_file_and_non_searchable_subdir_abort_edit_cleanly()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use zed_driver::DriverError;
+
+    let scratch = ScratchDir::new("eperm_sib_and_noexec")?;
+    let pkg = scratch.path.join("pkg");
+    fs::create_dir_all(&pkg)?;
+    fs::write(pkg.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+
+    let base_src = "helper(x: int) -> int = x + 1;\n";
+    let caller_src = "import base.{helper};\nmain() -> int = helper(41);\n";
+    let base_p = pkg.join("base.zed");
+    let caller_p = pkg.join("caller.zed");
+    fs::write(&base_p, base_src)?;
+    fs::write(&caller_p, caller_src)?;
+
+    // Dangling symlink in the package is skipped cleanly without aborting valid edits.
+    symlink(pkg.join("does_not_exist.zed"), pkg.join("dangling.zed"))?;
+
+    // 1. `0o000` unreadable sibling `.zed` file must propagate `DriverError::Io` and leave `base.zed` untouched.
+    fs::set_permissions(&caller_p, fs::Permissions::from_mode(0o000))?;
+    let file_enforced = fs::read_to_string(&caller_p).is_err();
+    let res_file = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(base_src),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "inc_one".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    );
+    fs::set_permissions(&caller_p, fs::Permissions::from_mode(0o644))?;
+    if file_enforced {
+        assert!(
+            matches!(res_file, Err(DriverError::Io(_))),
+            "expected DriverError::Io on 0o000 sibling file, got {res_file:?}"
+        );
+        assert_eq!(fs::read_to_string(&base_p)?, base_src);
+        assert_eq!(fs::read_to_string(&caller_p)?, caller_src);
+    }
+
+    // 2. `0o400` (`+r, -x`) readable but non-searchable subdir causes `read_dir` to succeed
+    //    and `canonicalize(&entry)` to fail with `PermissionDenied` -> must propagate `DriverError::Io`!
+    let noexec = pkg.join("noexec_sub");
+    fs::create_dir_all(&noexec)?;
+    let hidden_p = noexec.join("hidden.zed");
+    fs::write(
+        &hidden_p,
+        "import base.{helper};\nrun() -> int = helper(7);\n",
+    )?;
+    let base_before = fs::read_to_string(&base_p)?;
+    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o400))?;
+    let dir_enforced = fs::canonicalize(&hidden_p).is_err();
+    let res_dir = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_before),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "inc_one".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    );
+    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o755))?;
+    if dir_enforced {
+        assert!(
+            matches!(res_dir, Err(DriverError::Io(_))),
+            "expected DriverError::Io on 0o400 non-searchable subdir, got {res_dir:?}"
+        );
+        assert_eq!(fs::read_to_string(&base_p)?, base_before);
+    }
+
+    // 3. After restoring permissions, the dangling symlink still does not block a valid edit.
+    let ok_out = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_before),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "inc_one".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(ok_out.written);
+    assert!(fs::read_to_string(&caller_p)?.contains("inc_one(41)"));
+    assert!(fs::read_to_string(&hidden_p)?.contains("inc_one(7)"));
+    Ok(())
+}

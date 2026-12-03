@@ -751,3 +751,49 @@ mod tests {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn check_interior_mutability_unicode_xid_continue_and_pattern_whitespace() {
+    use crate::hygiene::find_forbidden_interior_mutability;
+
+    // Non-alphanumeric Unicode XID_Continue characters (combining mark U+0301,
+    // connector punctuation U+203F, middle dot U+00B7) extend identifiers rather than
+    // splitting `Mutex\u{0301}` into a false-positive `Mutex`.
+    let xid_benign = concat!(
+        "struct Mutex\u{0301}(u32);\n",
+        "struct RefCell\u{203F}(u32);\n",
+        "struct OnceCell\u{00B7}(u32);\n",
+        "fn ok(a: Mutex\u{0301}, b: RefCell\u{203F}, c: OnceCell\u{00B7}) -> u32 { a.0 + b.0 + c.0 }\n",
+    );
+    assert_eq!(find_forbidden_interior_mutability(xid_benign), None);
+
+    // Rust Pattern_White_Space separators (`\u{000B}`, `\u{000C}`, `\u{0085}`, `\u{200E}`,
+    // `\u{200F}`, `\u{2028}`, `\u{2029}`) MUST be skipped like ASCII whitespace so hidden-state
+    // and Rc/Arc constructs separated by Pattern_White_Space are always caught.
+    for (src, expected_tok) in [
+        (
+            "thread_local\u{000C}! { static X: u8 = 0; }\n",
+            "thread_local!",
+        ),
+        (
+            "thread_local\u{000B}! { static X: u8 = 0; }\n",
+            "thread_local!",
+        ),
+        ("static\u{200E}mut COUNTER: u32 = 0;\n", "static mut"),
+        ("static\u{200F}mut COUNTER: u32 = 0;\n", "static mut"),
+        ("fn f() { let _ = Rc\u{000C}::new(1); }\n", "Rc"),
+        ("struct S(Arc\u{200E}<u8>);\n", "Arc"),
+        ("use std::rc\u{0085}::\u{200F}Rc;\n", "std::rc::Rc"),
+        ("use std::sync\u{2028}::\u{2029}Arc;\n", "std::sync::Arc"),
+    ] {
+        assert_eq!(
+            find_forbidden_interior_mutability(src),
+            Some((1, expected_tok)),
+            "Pattern_White_Space must not bypass hygiene ban in `{src:?}`"
+        );
+    }
+
+    // Pattern_White_Space inside `#[cfg(test)]` attributes is also recognized cleanly.
+    let cfg_pws = "#[cfg\u{000B}(\u{200E}test\u{000C})]\nuse std::sync::Mutex;\npub fn ok() {}\n";
+    assert_eq!(find_forbidden_interior_mutability(cfg_pws), None);
+}

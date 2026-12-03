@@ -383,24 +383,6 @@ mod tests {
         );
         sync_dir(&tmp.dir.join("missing_sync_dir"));
 
-        // Read-only directory rejects both backup and staged temp creation when non-root.
-        let ro_dir = tmp.dir.join("ro_dir");
-        fs::create_dir_all(&ro_dir).unwrap();
-        let ro_a = ro_dir.join("a.zed");
-        fs::write(&ro_a, b"a").unwrap();
-        fs::set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
-        let ro_enforced = fs::write(ro_dir.join(".perm_probe"), b"p").is_err();
-        if ro_enforced {
-            let ro_bak = atomic_write_batch(&[(ro_a.as_path(), b"a2"), (third.as_path(), b"y")]);
-            let ro_new = atomic_write_batch(&[
-                (ro_dir.join("n1.zed").as_path(), b"1"),
-                (third.as_path(), b"2"),
-            ]);
-            assert!(ro_bak.is_err());
-            assert!(ro_new.is_err());
-        }
-        fs::set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
-
         // Non-NotFound `metadata` error in a writable directory propagates before staging.
         let inj_err = stage_batch_with_meta(&[(existing.as_path(), b"overwrite")], |_| {
             Err(std::io::Error::new(
@@ -413,6 +395,58 @@ mod tests {
         .to_string();
         assert!(inj_err.contains("injected metadata EACCES"), "{inj_err}");
         assert_eq!(fs::read_to_string(&existing).unwrap(), "keep_a\n");
+    }
+
+    #[test]
+    fn root_safe_fault_injection_temp_stage_and_rollback() {
+        let tmp = TempDirGuard::new("atomic_fault_inj").unwrap();
+        // 1) Pre-creating colliding directories exercises `AlreadyExists` retry & exhaustion.
+        let col_dir = tmp.dir.join("collide");
+        fs::create_dir_all(&col_dir).unwrap();
+        let pid = std::process::id();
+        fs::create_dir(col_dir.join(format!(".zedc-tmp-{pid}-{:016x}.tmp", 0))).unwrap();
+        fs::create_dir(col_dir.join(format!(".zedc-tmp-{pid}-{:016x}.tmp", 1))).unwrap();
+        let col_seq = AtomicU64::new(0);
+        assert!(create_unique_sibling_temp_with(&col_dir.join("a.zed"), 2, &col_seq).is_err());
+
+        // 2) Directory-replacement during `meta_fn` fails new-file staging with real `ENOTDIR` even as root.
+        let vanish_new = tmp.dir.join("vanish_new");
+        fs::create_dir_all(&vanish_new).unwrap();
+        let vanish_target = vanish_new.join("n1.zed");
+        let stage_new_err = stage_batch_with_meta(&[(vanish_target.as_path(), b"1")], |p| {
+            let res = fs::metadata(p);
+            fs::remove_dir(&vanish_new).unwrap();
+            fs::write(&vanish_new, b"file-blocks-dir").unwrap();
+            res
+        });
+        assert!(stage_new_err.is_err());
+
+        // 3) Directory-replacement during publish fails real `fs::rename` backup rollback with `EISDIR` even as root.
+        let rb_existing = tmp.dir.join("rb_existing.zed");
+        let rb_second = tmp.dir.join("rb_second.zed");
+        fs::write(&rb_existing, b"orig_rb\n").unwrap();
+        fs::write(&rb_second, b"orig_rb2\n").unwrap();
+        let mut rb_calls = 0usize;
+        let real_rb_err = atomic_write_batch_with_rename(
+            &[
+                (rb_existing.as_path(), b"new_rb\n"),
+                (rb_second.as_path(), b"new_rb2\n"),
+            ],
+            |src, dst| {
+                rb_calls += 1;
+                if rb_calls == 2 {
+                    fs::remove_file(&rb_existing).unwrap();
+                    fs::create_dir(&rb_existing).unwrap();
+                    return Err(DriverError::Io("injected publish 2 for real rb".to_owned()));
+                }
+                fs::rename(src, dst).map_err(io_err)
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(real_rb_err.contains("rollback failed"), "{real_rb_err}");
+        assert!(real_rb_err.contains(".zedc-bak-"), "{real_rb_err}");
+        assert!(rb_existing.is_dir());
     }
 
     #[test]

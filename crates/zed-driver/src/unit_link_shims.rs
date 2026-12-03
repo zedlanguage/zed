@@ -1,10 +1,9 @@
-//! Cross-unit merged-overload forwarding shim synthesis and declaration-level
-//! linker edit helpers (`Decl::Bind` multi-target, `Decl::Method` receiver &
-//! local mangling, `StructField::Import`) for [`crate::unit_link`].
+//! Cross-unit overload shim synthesis and declaration-level linker edits.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{
     DefId, DefKind, ImportTarget, PublicLookup, ResolvedWorkspace, UnitId, UnitResolution,
@@ -18,6 +17,9 @@ use crate::unit_link_map::AppliedRun;
 use crate::unit_link_ufcs::{LinkCtx, resolve_mangled_target};
 use crate::workspace_fs::{find_ident_offset, push_valid_edit};
 use crate::workspace_loader::{LoadedUnit, LoadedWorkspace};
+
+type UnitDeclIndex = FastHashMap<UnitId, FastHashMap<DefId, DeclId>>;
+type RewriteMap = BTreeMap<UnitId, (String, Vec<AppliedRun>)>;
 
 /// Registry of cross-unit merged overload sets requiring thin forwarding shims.
 #[derive(Default)]
@@ -40,14 +42,10 @@ impl OverloadShimRegistry {
         if let Some(existing) = self.by_key.get(&key) {
             return existing.clone();
         }
-        let mut idx = self.groups.len();
-        let shim = loop {
-            let cand = format!("__zed_ov{idx}_{orig_name}");
-            if used_names.insert(cand.clone()) {
-                break cand;
-            }
-            idx += 1;
-        };
+        let shim = (self.groups.len()..)
+            .map(|idx| format!("__zed_ov{idx}_{orig_name}"))
+            .find(|c| used_names.insert(c.clone()))
+            .unwrap_or_default();
         self.by_key.insert(key.clone(), shim.clone());
         self.groups.push((shim.clone(), key));
         shim
@@ -63,15 +61,16 @@ impl OverloadShimRegistry {
         ws: &LoadedWorkspace,
         resolved: &ResolvedWorkspace,
         mangled: &BTreeMap<DefId, String>,
-        unit_rewrites: &BTreeMap<UnitId, (String, Vec<AppliedRun>)>,
+        unit_rewrites: &RewriteMap,
     ) -> String {
-        if self.groups.is_empty() {
-            return String::new();
-        }
-        let mut out = String::new();
-        for (shim_name, cands) in &self.groups {
-            for &def_id in cands {
-                for line in emit_one_shim(shim_name, def_id, ws, resolved, mangled, unit_rewrites) {
+        let (mut out, mut idx, ctx) = (
+            String::new(),
+            UnitDeclIndex::default(),
+            (ws, resolved, mangled, unit_rewrites),
+        );
+        for (name, cands) in &self.groups {
+            for &d in cands {
+                for line in emit_one_shim_indexed(name, d, ctx, &mut idx).unwrap_or_default() {
                     let _ = writeln!(out, "{line}");
                 }
             }
@@ -80,92 +79,89 @@ impl OverloadShimRegistry {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn emit_one_shim(
     shim_name: &str,
     def_id: DefId,
     ws: &LoadedWorkspace,
     resolved: &ResolvedWorkspace,
     mangled: &BTreeMap<DefId, String>,
-    unit_rewrites: &BTreeMap<UnitId, (String, Vec<AppliedRun>)>,
+    unit_rewrites: &RewriteMap,
 ) -> Vec<String> {
-    let Some(info) = resolved.defs.get(def_id) else {
-        return Vec::new();
-    };
+    emit_one_shim_indexed(
+        shim_name,
+        def_id,
+        (ws, resolved, mangled, unit_rewrites),
+        &mut UnitDeclIndex::default(),
+    )
+    .unwrap_or_default()
+}
+
+fn emit_one_shim_indexed(
+    shim_name: &str,
+    def_id: DefId,
+    (ws, resolved, mangled, unit_rewrites): (
+        &LoadedWorkspace,
+        &ResolvedWorkspace,
+        &BTreeMap<DefId, String>,
+        &RewriteMap,
+    ),
+    decl_idx: &mut UnitDeclIndex,
+) -> Option<Vec<String>> {
+    let info = resolved.defs.get(def_id)?;
     let raw_name = ws.interner.resolve_or_empty(info.name);
     let target = mangled.get(&def_id).map_or(raw_name, String::as_str);
     if matches!(info.kind, DefKind::Prelude { is_func: true }) {
-        return emit_prelude_shims(shim_name, raw_name, target);
+        return Some(emit_prelude_shims(shim_name, raw_name, target));
     }
-    let Some(unit) = ws.units.get(info.unit.index()) else {
-        return Vec::new();
-    };
-    let Some(unit_res) = resolved.units.get(info.unit) else {
-        return Vec::new();
-    };
-    let Some(decl_id) = find_decl_for_def(unit, unit_res, def_id) else {
-        return Vec::new();
-    };
-    let Some((rewritten, runs)) = unit_rewrites.get(&info.unit) else {
-        return Vec::new();
-    };
+    let (unit, unit_res) = ws
+        .units
+        .get(info.unit.index())
+        .zip(resolved.units.get(info.unit))?;
+    let decl_id = decl_idx
+        .entry(info.unit)
+        .or_insert_with(|| {
+            let mut m = FastHashMap::default();
+            for &raw_id in &unit.parsed.top_decls {
+                let id = unwrap_annotated(&unit.parsed.arena, raw_id);
+                let defs = unit_res
+                    .decl_def(id)
+                    .into_iter()
+                    .chain(unit_res.decl_all_defs(id).iter().copied());
+                m.extend(defs.map(|d| (d, id)));
+            }
+            m
+        })
+        .get(&def_id)
+        .copied()?;
+    let (rewritten, runs) = unit_rewrites.get(&info.unit)?;
     let arena = &unit.parsed.arena;
-    let line = match arena.decl(decl_id) {
-        Some(Decl::Function { params, ret_ty, .. }) => {
-            let p_str = format_rewritten_params(params, rewritten, runs, &ws.interner);
-            let r_str = format_rewritten_ret_ty(arena, *ret_ty, rewritten, runs);
-            let args = forward_param_names(params, &ws.interner);
-            Some(format!("{shim_name}({p_str}){r_str} = {target}({args});"))
-        }
-        Some(Decl::Method {
+    let (params, ret_ty, recv_opt) = match arena.decl(decl_id)? {
+        Decl::Function { params, ret_ty, .. } => (params, *ret_ty, None),
+        Decl::Method {
             receiver,
             params,
             ret_ty,
             ..
-        }) => {
-            let recv_raw = ws.interner.resolve_or_empty(*receiver);
-            let recv_ty = slice_method_receiver(arena, decl_id, recv_raw, rewritten, runs)
-                .unwrap_or_else(|| recv_raw.to_owned());
-            let rest_p = format_rewritten_params(params, rewritten, runs, &ws.interner);
-            let full_p = if rest_p.is_empty() {
-                format!("__zed_recv: {recv_ty}")
-            } else {
-                format!("__zed_recv: {recv_ty}, {rest_p}")
-            };
-            let r_str = format_rewritten_ret_ty(arena, *ret_ty, rewritten, runs);
-            let args = forward_param_names(params, &ws.interner);
-            Some(format!(
-                "{shim_name}({full_p}){r_str} = __zed_recv.{target}({args});"
-            ))
-        }
-        _ => None,
+        } => (params, *ret_ty, Some(*receiver)),
+        _ => return None,
     };
-    line.into_iter().collect()
-}
-
-fn format_rewritten_ret_ty(
-    arena: &AstArena,
-    ret_ty: Option<zed_syntax::ast::TypeId>,
-    rewritten: &str,
-    runs: &[AppliedRun],
-) -> String {
-    ret_ty
-        .and_then(|tid| arena.type_span(tid))
+    let rest_p = format_rewritten_params(params, rewritten, runs, &ws.interner);
+    let r_str = ret_ty
+        .and_then(|t| arena.type_span(t))
         .and_then(|sp| slice_mapped(rewritten, runs, sp))
-        .map_or_else(String::new, |s| format!(" -> {s}"))
-}
-
-fn find_decl_for_def(
-    unit: &LoadedUnit,
-    unit_res: &UnitResolution,
-    def_id: DefId,
-) -> Option<DeclId> {
-    for &raw_id in &unit.parsed.top_decls {
-        let id = unwrap_annotated(&unit.parsed.arena, raw_id);
-        if unit_res.decl_def(id) == Some(def_id) || unit_res.decl_all_defs(id).contains(&def_id) {
-            return Some(id);
-        }
-    }
-    None
+        .map_or_else(String::new, |s| format!(" -> {s}"));
+    let args = forward_param_names(params, &ws.interner);
+    let line = if let Some(receiver) = recv_opt {
+        let rr = ws.interner.resolve_or_empty(receiver);
+        let rt = slice_method_receiver(arena, decl_id, rr, rewritten, runs)
+            .unwrap_or_else(|| rr.to_owned());
+        let sep = if rest_p.is_empty() { "" } else { ", " };
+        format!("{shim_name}(__zed_recv: {rt}{sep}{rest_p}){r_str} = __zed_recv.{target}({args});")
+    } else {
+        format!("{shim_name}({rest_p}){r_str} = {target}({args});")
+    };
+    Some(vec![line])
 }
 
 pub(crate) fn format_rewritten_params(
@@ -200,34 +196,23 @@ fn forward_param_names(params: &[Param], interner: &Interner) -> String {
 }
 
 pub(crate) fn slice_mapped(rewritten: &str, runs: &[AppliedRun], span: Span) -> Option<String> {
-    if span.is_synthetic() {
-        return None;
-    }
-    let s = map_orig_to_out(runs, span.start.as_usize(), false)?;
+    let s = (!span.is_synthetic())
+        .then(|| map_orig_to_out(runs, span.start.as_usize(), false))
+        .flatten()?;
     let e = map_orig_to_out(runs, span.end.as_usize(), true)?;
-    (s <= e)
-        .then(|| rewritten.get(s..e).map(|txt| txt.trim().to_owned()))
-        .flatten()
+    rewritten.get(s..e).map(|txt| txt.trim().to_owned())
 }
 
 pub(crate) fn map_orig_to_out(runs: &[AppliedRun], pos: usize, is_end: bool) -> Option<usize> {
-    for &(orig_s, orig_e, out_s, out_e, is_edit) in runs {
-        if !is_end && pos >= orig_s && pos < orig_e {
-            return Some(if is_edit {
-                out_s
-            } else {
-                out_s + (pos - orig_s)
-            });
-        }
-        if is_end && pos > orig_s && pos <= orig_e {
-            return Some(if is_edit {
-                out_e
-            } else {
-                out_s + (pos - orig_s)
-            });
-        }
+    let idx = runs.partition_point(|r| if is_end { r.1 < pos } else { r.1 <= pos });
+    let &(os, oe, out_s, out_e, is_edit) = runs.get(idx)?;
+    if !is_end && pos >= os && pos < oe {
+        Some(if is_edit { out_s } else { out_s + (pos - os) })
+    } else if is_end && pos > os && pos <= oe {
+        Some(if is_edit { out_e } else { out_s + (pos - os) })
+    } else {
+        None
     }
-    None
 }
 
 pub(crate) fn slice_method_receiver(
@@ -237,10 +222,8 @@ pub(crate) fn slice_method_receiver(
     rewritten: &str,
     runs: &[AppliedRun],
 ) -> Option<String> {
-    let sp = arena.decl_span(decl_id)?;
-    let header = slice_mapped(rewritten, runs, sp)?;
-    let dot = header.find('.')?;
-    let prefix = header[..dot].trim();
+    let header = slice_mapped(rewritten, runs, arena.decl_span(decl_id)?)?;
+    let prefix = header[..header.find('.')?].trim();
     let recv = prefix.strip_prefix("local ").unwrap_or(prefix).trim();
     Some(if recv.is_empty() { orig_recv } else { recv }.to_owned())
 }
@@ -250,21 +233,22 @@ pub(crate) fn emit_prelude_shims(shim_name: &str, raw_name: &str, target: &str) 
     let loaded = load_embedded_prelude(&mut interner, 0);
     let mut out = Vec::new();
     for unit in &loaded.units {
+        let arena = &unit.parsed.arena;
         for &raw_id in &unit.parsed.top_decls {
-            let id = unwrap_annotated(&unit.parsed.arena, raw_id);
+            let id = unwrap_annotated(arena, raw_id);
             if let Some(Decl::Function {
                 local: false,
                 name,
                 params,
                 ret_ty,
                 ..
-            }) = unit.parsed.arena.decl(id)
+            }) = arena.decl(id)
                 && interner.resolve_or_empty(*name) == raw_name
             {
                 let p_str = format_source_params(params, &unit.source, &interner);
                 let r_str = ret_ty
-                    .and_then(|tid| unit.parsed.arena.type_span(tid))
-                    .and_then(|rsp| unit.source.get(rsp.start.as_usize()..rsp.end.as_usize()))
+                    .and_then(|t| arena.type_span(t))
+                    .and_then(|sp| unit.source.get(sp.start.as_usize()..sp.end.as_usize()))
                     .map_or_else(String::new, |s| format!(" -> {}", s.trim()));
                 let args = forward_param_names(params, &interner);
                 out.push(format!("{shim_name}({p_str}){r_str} = {target}({args});"));
@@ -287,17 +271,14 @@ pub(crate) fn format_source_params(params: &[Param], source: &str, interner: &In
         .join(", ")
 }
 
-/// Rewrites every named target of a top-level `Decl::Bind` (`a, b = ...` / `_, b = ...`)
-/// in a non-entry unit to its mangled name, stripping any leading `local ` keyword.
 pub(crate) fn collect_bind_rename_edits(
-    decls: (DeclId, DeclId),
+    (inner, raw_id): (DeclId, DeclId),
     targets: &[BindTarget],
     unit: &LoadedUnit,
     unit_res: &UnitResolution,
     ctx: &LinkCtx<'_>,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
-    let (inner, raw_id) = decls;
     let (source, arena) = (&unit.source, &unit.parsed.arena);
     let Some(span) = arena.decl_span(inner) else {
         return;
@@ -312,12 +293,12 @@ pub(crate) fn collect_bind_rename_edits(
         .decl_def(inner)
         .or_else(|| unit_res.decl_def(raw_id));
     let (mut def_cursor, mut text_cursor) = (0usize, 0usize);
-    if let Some(after_local) = lhs.strip_prefix("local")
-        && after_local.starts_with(char::is_whitespace)
+    if let Some(after) = lhs
+        .strip_prefix("local")
+        .filter(|a| a.starts_with(char::is_whitespace))
     {
-        let ws = after_local.len() - after_local.trim_start().len();
-        push_valid_edit(source, s, s + 5 + ws, String::new(), edits);
-        text_cursor = 5 + ws;
+        text_cursor = 5 + (after.len() - after.trim_start().len());
+        push_valid_edit(source, s, s + text_cursor, String::new(), edits);
     }
     for target in targets {
         let BindTarget::Name(sym) = *target else {
@@ -343,8 +324,67 @@ pub(crate) fn collect_bind_rename_edits(
     }
 }
 
-/// Rewrites `Decl::Method` receiver type names (in ALL units) and `local` method
-/// names (in non-entry units) to their mangled targets.
+/// Per-unit `O(1)` receiver-type lookup cache for `Decl::Method` header linking.
+#[derive(Default)]
+pub(crate) struct MethodRecvCache {
+    by_unit: FastHashMap<UnitId, FastHashMap<SymId, DefId>>,
+    prelude_types: Option<FastHashMap<SymId, DefId>>,
+}
+
+impl MethodRecvCache {
+    fn resolve(
+        &mut self,
+        unit: &LoadedUnit,
+        unit_res: &UnitResolution,
+        receiver: SymId,
+        ctx: &LinkCtx<'_>,
+    ) -> Option<DefId> {
+        let map = self.by_unit.entry(unit.id).or_insert_with(|| {
+            let mut m = FastHashMap::default();
+            for spec in extract_all_imports_from_ast(&unit.parsed.arena, &unit.parsed.top_decls) {
+                if let ImportTarget::Selective(items) = spec.target
+                    && let Some(uid) = ctx.graph.lookup_path(&spec.path)
+                    && let Some(tres) = ctx.resolved.units.get(uid)
+                {
+                    for it in items {
+                        if let PublicLookup::Found(d) = tres.exports.lookup_public_type(it.original)
+                        {
+                            m.insert(it.local_name, d);
+                        }
+                    }
+                }
+            }
+            if let Some(scope) = ctx.resolved.scopes.get(unit_res.root_scope) {
+                for &d in &scope.defs {
+                    if let Some(i) = ctx.resolved.defs.get(d)
+                        && matches!(i.kind, DefKind::Struct | DefKind::Type)
+                    {
+                        m.insert(i.name, d);
+                    }
+                }
+            }
+            m
+        });
+        if let Some(&d) = map.get(&receiver) {
+            return Some(d);
+        }
+        self.prelude_types
+            .get_or_insert_with(|| {
+                ctx.mangled
+                    .keys()
+                    .filter_map(|&d| {
+                        let info = ctx.resolved.defs.get(d)?;
+                        matches!(info.kind, DefKind::Prelude { is_func: false })
+                            .then_some((info.name, d))
+                    })
+                    .collect()
+            })
+            .get(&receiver)
+            .copied()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn collect_method_header_edit(
     unit: &LoadedUnit,
     decls: (DeclId, DeclId),
@@ -354,43 +394,58 @@ pub(crate) fn collect_method_header_edit(
     ctx: &LinkCtx<'_>,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
-    let (inner, _) = decls;
-    let (is_entry, local) = flags;
-    let (receiver, name) = sig;
-    let recv_def = resolve_method_receiver_def(unit, unit_res, receiver, ctx);
-    let recv_mangled = recv_def.and_then(|d| ctx.mangled.get(&d));
-    let meth_mangled = if is_entry {
-        None
-    } else {
-        unit_res.decl_def(inner).and_then(|d| ctx.mangled.get(&d))
-    };
-    if recv_mangled.is_none() && meth_mangled.is_none() {
-        return;
-    }
-    let Some(span) = unit.parsed.arena.decl_span(inner) else {
-        return;
-    };
-    let (s, e) = (span.start.as_usize(), span.end.as_usize());
-    let orig_recv = ctx.interner.resolve_or_empty(receiver);
-    let orig_meth = ctx.interner.resolve_or_empty(name);
-    let Some(end) = unit
-        .source
-        .get(s..e)
-        .and_then(|slice| find_method_header_end(slice, orig_recv, orig_meth))
-        .map(|rel| s + rel)
+    collect_method_header_edit_cached(
+        unit,
+        decls,
+        flags,
+        sig,
+        (unit_res, ctx),
+        &mut MethodRecvCache::default(),
+        edits,
+    );
+}
+
+pub(crate) fn collect_method_header_edit_cached(
+    unit: &LoadedUnit,
+    (inner, _): (DeclId, DeclId),
+    (is_entry, local): (bool, bool),
+    (receiver, name): (SymId, SymId),
+    (unit_res, ctx): (&UnitResolution, &LinkCtx<'_>),
+    recv_cache: &mut MethodRecvCache,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let (recv_m, meth_m) = (
+        recv_cache
+            .resolve(unit, unit_res, receiver, ctx)
+            .and_then(|d| ctx.mangled.get(&d)),
+        (!is_entry)
+            .then(|| unit_res.decl_def(inner).and_then(|d| ctx.mangled.get(&d)))
+            .flatten(),
+    );
+    let Some(span) = (recv_m.is_some() || meth_m.is_some())
+        .then(|| unit.parsed.arena.decl_span(inner))
+        .flatten()
     else {
         return;
     };
-    let new_recv = recv_mangled.map_or(orig_recv, String::as_str);
-    let new_meth = meth_mangled.map_or(orig_meth, String::as_str);
-    let prefix = if local && is_entry { "local " } else { "" };
-    push_valid_edit(
-        &unit.source,
-        s,
-        end,
-        format!("{prefix}{new_recv}.{new_meth}"),
-        edits,
+    let (s, e) = (span.start.as_usize(), span.end.as_usize());
+    let (or, om) = (
+        ctx.interner.resolve_or_empty(receiver),
+        ctx.interner.resolve_or_empty(name),
     );
+    if let Some(end) = unit
+        .source
+        .get(s..e)
+        .and_then(|sl| find_method_header_end(sl, or, om))
+        .map(|r| s + r)
+    {
+        let (nr, nm) = (
+            recv_m.map_or(or, String::as_str),
+            meth_m.map_or(om, String::as_str),
+        );
+        let prefix = if local && is_entry { "local " } else { "" };
+        push_valid_edit(&unit.source, s, end, format!("{prefix}{nr}.{nm}"), edits);
+    }
 }
 
 pub(crate) fn find_method_header_end(
@@ -398,57 +453,11 @@ pub(crate) fn find_method_header_end(
     orig_recv: &str,
     orig_meth: &str,
 ) -> Option<usize> {
-    let r_rel = find_ident_offset(slice, orig_recv)?;
-    let after_r = r_rel + orig_recv.len();
-    let dot_rel = slice[after_r..].find('.')?;
-    let after_dot = after_r + dot_rel + 1;
-    let m_rel = find_ident_offset(&slice[after_dot..], orig_meth)?;
-    Some(after_dot + m_rel + orig_meth.len())
+    let after_r = find_ident_offset(slice, orig_recv)? + orig_recv.len();
+    let after_dot = after_r + slice[after_r..].find('.')? + 1;
+    Some(after_dot + find_ident_offset(&slice[after_dot..], orig_meth)? + orig_meth.len())
 }
 
-fn resolve_method_receiver_def(
-    unit: &LoadedUnit,
-    unit_res: &UnitResolution,
-    receiver: SymId,
-    ctx: &LinkCtx<'_>,
-) -> Option<DefId> {
-    if let Some(scope) = ctx.resolved.scopes.get(unit_res.root_scope) {
-        for &def_id in &scope.defs {
-            if let Some(info) = ctx.resolved.defs.get(def_id)
-                && info.name == receiver
-                && matches!(info.kind, DefKind::Struct | DefKind::Type)
-            {
-                return Some(def_id);
-            }
-        }
-    }
-    for spec in extract_all_imports_from_ast(&unit.parsed.arena, &unit.parsed.top_decls) {
-        if let ImportTarget::Selective(items) = spec.target {
-            for item in items {
-                if item.local_name == receiver
-                    && let Some(target_uid) = ctx.graph.lookup_path(&spec.path)
-                    && let Some(target_res) = ctx.resolved.units.get(target_uid)
-                    && let PublicLookup::Found(def_id) =
-                        target_res.exports.lookup_public_type(item.original)
-                {
-                    return Some(def_id);
-                }
-            }
-        }
-    }
-    for &def_id in ctx.mangled.keys() {
-        if let Some(info) = ctx.resolved.defs.get(def_id)
-            && info.name == receiver
-            && matches!(info.kind, DefKind::Prelude { is_func: false })
-        {
-            return Some(def_id);
-        }
-    }
-    None
-}
-
-/// Rewrites `StructField::Import` paths (`struct Sub { import Base }`) in ANY unit
-/// whenever the embedded base struct resolves to a mangled definition.
 pub(crate) fn collect_struct_import_edits(
     inner: DeclId,
     fields: &[StructField],
@@ -458,19 +467,13 @@ pub(crate) fn collect_struct_import_edits(
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     for (idx, field) in fields.iter().enumerate() {
-        let StructField::Import { args, span, .. } = field else {
-            continue;
-        };
-        let Some(target) = unit_res
-            .struct_import_resolution(inner, idx)
-            .and_then(|res| resolve_mangled_target(res, ctx.resolved, ctx.mangled))
-        else {
-            continue;
-        };
-        if let Some((path_start, path_end)) =
-            find_struct_import_span(source, *span, !args.is_empty())
+        if let StructField::Import { args, span, .. } = field
+            && let Some(target) = unit_res
+                .struct_import_resolution(inner, idx)
+                .and_then(|res| resolve_mangled_target(res, ctx.resolved, ctx.mangled))
+            && let Some((ps, pe)) = find_struct_import_span(source, *span, !args.is_empty())
         {
-            push_valid_edit(source, path_start, path_end, target, edits);
+            push_valid_edit(source, ps, pe, target, edits);
         }
     }
 }
@@ -483,12 +486,10 @@ pub(crate) fn find_struct_import_span(
     let (s, e) = (span.start.as_usize(), span.end.as_usize());
     let slice = source.get(s..e)?;
     let after_kw = slice.strip_prefix("import")?;
-    let ws = after_kw.len() - after_kw.trim_start().len();
-    let path_start = s + 6 + ws;
-    let path_end = if has_args && let Some(paren_rel) = slice[6 + ws..].find('(') {
-        path_start + paren_rel
-    } else {
-        e
-    };
+    let path_start = s + 6 + (after_kw.len() - after_kw.trim_start().len());
+    let path_end = has_args
+        .then(|| slice[path_start - s..].find('(').map(|r| path_start + r))
+        .flatten()
+        .unwrap_or(e);
     Some((path_start, path_end))
 }

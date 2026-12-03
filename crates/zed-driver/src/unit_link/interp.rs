@@ -13,10 +13,24 @@ use zed_resolve::{DefId, DefKind, Resolution, UnitId};
 use zed_syntax::ast::{AstArena, Decl, DeclId, StringPart, Type, TypeId};
 
 use crate::agent_handles::unwrap_annotated;
-use crate::unit_link_shims::OverloadShimRegistry;
-use crate::unit_link_ufcs::{LinkCtx, resolve_mangled_or_shim};
+use crate::unit_link_shims::{MethodRecvCache, OverloadShimRegistry};
+use crate::unit_link_ufcs::{
+    ChainResolveCache, FieldUfcsCandidate, LinkCtx, resolve_mangled_or_shim_cached,
+};
 use crate::workspace_fs::push_valid_edit;
 use crate::workspace_loader::LoadedWorkspace;
+
+/// Workspace-wide mutable linker state instantiated once per link pass.
+#[derive(Default)]
+pub(crate) struct LinkAccum {
+    pub(crate) shims: OverloadShimRegistry,
+    pub(crate) used_names: BTreeSet<String>,
+    pub(crate) interp_shims: InterpShimLines,
+    pub(crate) interp_ty_idx: InterpTypeIndex,
+    pub(crate) chain_cache: ChainResolveCache,
+    pub(crate) recv_cache: MethodRecvCache,
+    pub(crate) field_cands: Vec<FieldUfcsCandidate>,
+}
 
 /// Accumulated extra `Utf8String` identity shims required by cross-unit
 /// interpolated strings (emitted once at the end of the linked source).
@@ -47,40 +61,32 @@ impl InterpShimLines {
     }
 
     fn record_never_overload(&mut self, fn_name: &str) {
-        // Use an unshadowable empty intersection `#__zed_bot & !#__zed_bot` (which
-        // lowers directly to `arena.never`) so a user `type Never = ...` in the
-        // entry unit cannot hijack the synthesized bottom overload.
+        // Unshadowable empty intersection `#__zed_bot & !#__zed_bot` prevents
+        // a user `type Never = ...` in the entry unit from hijacking this shim.
         self.lines.insert(format!(
             "{fn_name}(__zed_n: #__zed_bot & !#__zed_bot) -> #__zed_bot & !#__zed_bot = __zed_n;"
         ));
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum BuiltinParam {
-    Utf8String,
-    Never,
-}
-
+/// Workspace-wide memoized index for string-interpolation `Never`-overload
+/// and builtin-`Utf8String` chain classification (`O(1)` amortized per hole).
 #[derive(Default)]
-struct InterpTypeIndex {
+pub(crate) struct InterpTypeIndex {
     unit_decls: FastHashMap<UnitId, FastHashMap<DefId, DeclId>>,
-    alias_cache: FastHashMap<(DefId, BuiltinParam), bool>,
-    fn_cache: FastHashMap<(DefId, BuiltinParam), bool>,
+    alias_cache: FastHashMap<DefId, bool>,
+    fn_cache: FastHashMap<DefId, bool>,
+    never_chain_cache: FastHashMap<(u32, usize), bool>,
+    builtin_chain_cache: FastHashMap<(u32, usize), (bool, bool)>,
 }
 
-impl BuiltinParam {
-    fn matches_name(self, name: &str) -> bool {
-        match self {
-            Self::Utf8String => matches!(name, "Utf8String" | "String"),
-            Self::Never => matches!(name, "Never" | "never"),
-        }
-    }
+fn is_never_builtin_name(name: &str) -> bool {
+    matches!(name, "Never" | "never")
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "string-interp linker pass shares workspace, unit context, shim registries, and edit buffer"
+    reason = "string-interp linker pass shares workspace, unit context, link accumulator, and edit buffer"
 )]
 pub(crate) fn collect_unit_string_interp_edits(
     ws: &LoadedWorkspace,
@@ -89,12 +95,9 @@ pub(crate) fn collect_unit_string_interp_edits(
     is_entry: bool,
     unit_res: &zed_resolve::UnitResolution,
     ctx: &LinkCtx<'_>,
-    shims: &mut OverloadShimRegistry,
-    used_names: &mut BTreeSet<String>,
-    interp_shims: &mut InterpShimLines,
+    accum: &mut LinkAccum,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
-    let mut ty_idx = InterpTypeIndex::default();
     for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
         let eid = zed_syntax::ast::ExprId(raw);
         let Some(zed_syntax::ast::Expr::StringInterp { parts, .. }) = arena.expr(eid) else {
@@ -102,52 +105,31 @@ pub(crate) fn collect_unit_string_interp_edits(
         };
         if let (Some(span), Some(res)) = (arena.expr_span(eid), unit_res.expr_resolution(eid)) {
             let (s, e) = (span.start.as_usize(), span.end.as_usize());
-            let (has_builtin, all_builtin) = builtin_utf8_status(res, ctx);
-            if let Some(mangled) = resolve_mangled_or_shim(res, ctx, shims, used_names) {
-                // Multi-unit linking preserves a unit's exact user-defined unary
-                // `Utf8String(Utf8String)` overload over the synthesized identity shim.
-                if has_builtin
-                    && !ty_idx.resolution_has_exact_user_param(
-                        res,
-                        ws,
-                        ctx,
-                        BuiltinParam::Utf8String,
-                    )
-                {
-                    interp_shims.record_identity_overload(&mangled);
+            let (has_builtin, all_builtin) = accum.interp_ty_idx.builtin_utf8_status(res, ctx);
+            if let Some(mangled) = resolve_mangled_or_shim_cached(
+                res,
+                ctx,
+                &mut accum.shims,
+                &mut accum.used_names,
+                &mut accum.chain_cache,
+            ) {
+                // Preserve exact single-file vs multi-unit parity for `Utf8String(Utf8String)`.
+                if has_builtin {
+                    accum.interp_shims.record_identity_overload(&mangled);
                 }
-                if !ty_idx.resolution_has_exact_user_param(res, ws, ctx, BuiltinParam::Never) {
-                    interp_shims.record_never_overload(&mangled);
+                if !accum
+                    .interp_ty_idx
+                    .resolution_has_exact_user_never(res, ws, ctx)
+                {
+                    accum.interp_shims.record_never_overload(&mangled);
                 }
                 emit_inter_hole_edits(source, arena, parts, (s, e), &mangled, ctx, edits);
             } else if !is_entry && all_builtin {
-                push_valid_edit(
-                    source,
-                    s,
-                    s,
-                    "{ local Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; ".to_owned(),
-                    edits,
-                );
+                let open = "{ local Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; ";
+                push_valid_edit(source, s, s, open.to_owned(), edits);
                 push_valid_edit(source, e, e, " }".to_owned(), edits);
             }
         }
-    }
-}
-
-fn builtin_utf8_status(res: &Resolution, ctx: &LinkCtx<'_>) -> (bool, bool) {
-    match res {
-        Resolution::Single(d) => {
-            let b = is_builtin_utf8(*d, ctx);
-            (b, b)
-        }
-        Resolution::Overload(set_id) => {
-            let cands = ctx.resolved.overload_candidates(*set_id);
-            (
-                cands.iter().any(|&d| is_builtin_utf8(d, ctx)),
-                !cands.is_empty() && cands.iter().all(|&d| is_builtin_utf8(d, ctx)),
-            )
-        }
-        _ => (false, false),
     }
 }
 
@@ -159,22 +141,88 @@ fn is_builtin_utf8(def_id: DefId, ctx: &LinkCtx<'_>) -> bool {
 }
 
 impl InterpTypeIndex {
-    /// Returns `true` only when a user overload has an exact unary `target`
-    /// parameter (following type aliases, never suppressing the builtin identity
-    /// overload for broader unions like `bool | Utf8String`, `any`, or defaulted
-    /// multi-parameter overloads where the builtin is strictly more specific).
-    fn resolution_has_exact_user_param(
+    fn chain_builtin_status(
+        &mut self,
+        cid: u32,
+        slice: &[DefId],
+        ctx: &LinkCtx<'_>,
+    ) -> (bool, bool) {
+        *self
+            .builtin_chain_cache
+            .entry((cid, slice.len()))
+            .or_insert_with(|| {
+                let (mut any, mut all) = (false, true);
+                for &d in slice {
+                    if is_builtin_utf8(d, ctx) {
+                        any = true;
+                    } else {
+                        all = false;
+                    }
+                    if any && !all {
+                        break;
+                    }
+                }
+                (any, all)
+            })
+    }
+
+    fn builtin_utf8_status(&mut self, res: &Resolution, ctx: &LinkCtx<'_>) -> (bool, bool) {
+        match res {
+            Resolution::Single(d) => {
+                let b = is_builtin_utf8(*d, ctx);
+                (b, b)
+            }
+            Resolution::Overload(set_id) => ctx.resolved.overloads.entry_chains(*set_id).map_or(
+                (false, false),
+                |((c1, s1), opt_c2)| {
+                    let (mut any, mut all, mut non_empty) = (false, true, false);
+                    for (cid, slice) in [Some((c1, s1)), opt_c2].into_iter().flatten() {
+                        let (a, al) = self.chain_builtin_status(cid, slice, ctx);
+                        any |= a;
+                        all &= al;
+                        non_empty |= !slice.is_empty();
+                    }
+                    (any, non_empty && all)
+                },
+            ),
+            _ => (false, false),
+        }
+    }
+
+    fn chain_has_exact_never(
+        &mut self,
+        cid: u32,
+        slice: &[DefId],
+        ws: &LoadedWorkspace,
+        ctx: &LinkCtx<'_>,
+    ) -> bool {
+        if let Some(&cached) = self.never_chain_cache.get(&(cid, slice.len())) {
+            return cached;
+        }
+        let ok = slice
+            .iter()
+            .any(|&d| !is_builtin_utf8(d, ctx) && self.def_has_exact_unary_never(d, ws, ctx));
+        self.never_chain_cache.insert((cid, slice.len()), ok);
+        ok
+    }
+
+    /// Returns `true` only when a user overload has an exact unary `Never`
+    /// parameter (following type aliases), memoized per candidate chain.
+    fn resolution_has_exact_user_never(
         &mut self,
         res: &Resolution,
         ws: &LoadedWorkspace,
         ctx: &LinkCtx<'_>,
-        target: BuiltinParam,
     ) -> bool {
-        let Resolution::Overload(set_id) = res else {
-            return false;
+        let chains = match res {
+            Resolution::Overload(set_id) => ctx.resolved.overloads.entry_chains(*set_id),
+            _ => None,
         };
-        ctx.resolved.overload_candidates(*set_id).iter().any(|&d| {
-            !is_builtin_utf8(d, ctx) && self.def_has_exact_unary_param(d, ws, ctx, target)
+        chains.is_some_and(|((c1, s1), opt_c2)| {
+            [Some((c1, s1)), opt_c2]
+                .into_iter()
+                .flatten()
+                .any(|(cid, slice)| self.chain_has_exact_never(cid, slice, ws, ctx))
         })
     }
 
@@ -205,54 +253,52 @@ impl InterpTypeIndex {
         map.get(&def_id).copied()
     }
 
-    fn def_has_exact_unary_param(
+    fn def_has_exact_unary_never(
         &mut self,
         def_id: DefId,
         ws: &LoadedWorkspace,
         ctx: &LinkCtx<'_>,
-        target: BuiltinParam,
     ) -> bool {
-        if let Some(&cached) = self.fn_cache.get(&(def_id, target)) {
+        if let Some(&cached) = self.fn_cache.get(&def_id) {
             return cached;
         }
         let ok = ctx.resolved.defs.get(def_id).is_some_and(|info| {
-            let Some(decl_id) = self.decl_for(info.unit, def_id, ws, ctx) else {
-                return false;
-            };
-            let param_ty = ws.units.get(info.unit.index()).and_then(|unit| {
-                match unit.parsed.arena.decl(decl_id) {
-                    Some(Decl::Function { params, .. }) if params.len() == 1 => params[0].ty,
-                    _ => None,
-                }
-            });
-            param_ty.is_some_and(|tid| self.type_is_exact_builtin(info.unit, tid, ws, ctx, target))
+            self.decl_for(info.unit, def_id, ws, ctx)
+                .and_then(|decl_id| {
+                    match ws.units.get(info.unit.index())?.parsed.arena.decl(decl_id) {
+                        Some(Decl::Function { params, .. }) if params.len() == 1 => params[0].ty,
+                        _ => None,
+                    }
+                })
+                .is_some_and(|tid| self.type_is_exact_never(info.unit, tid, ws, ctx))
         });
-        self.fn_cache.insert((def_id, target), ok);
+        self.fn_cache.insert(def_id, ok);
         ok
     }
 
-    fn type_is_exact_builtin(
+    fn type_is_exact_never(
         &mut self,
         start_unit: UnitId,
         root: TypeId,
         ws: &LoadedWorkspace,
         ctx: &LinkCtx<'_>,
-        target: BuiltinParam,
     ) -> bool {
         enum CheckStep {
             EnterType(UnitId, TypeId),
             FinishAlias(DefId),
             FinishOr(usize),
         }
-        let mut work = vec![CheckStep::EnterType(start_unit, root)];
-        let mut vals: Vec<bool> = Vec::new();
-        let mut active: FastHashSet<DefId> = FastHashSet::default();
+        let (mut work, mut vals, mut active) = (
+            vec![CheckStep::EnterType(start_unit, root)],
+            Vec::new(),
+            FastHashSet::default(),
+        );
         while let Some(step) = work.pop() {
             match step {
                 CheckStep::FinishAlias(def_id) => {
                     let ok = vals.pop().unwrap_or(false);
                     active.remove(&def_id);
-                    self.alias_cache.insert((def_id, target), ok);
+                    self.alias_cache.insert(def_id, ok);
                     vals.push(ok);
                 }
                 CheckStep::FinishOr(count) => {
@@ -261,27 +307,25 @@ impl InterpTypeIndex {
                     vals.push(ok);
                 }
                 CheckStep::EnterType(uid, tid) => {
-                    let Some((unit, ures)) =
-                        ws.units.get(uid.index()).zip(ctx.resolved.units.get(uid))
-                    else {
-                        vals.push(false);
-                        continue;
-                    };
-                    match unit.parsed.arena.ty(tid) {
-                        Some(Type::Name(_)) => {
-                            let resolved_alias = self
-                                .resolve_named_type(ures, tid, ws, ctx, target, &active, &mut vals);
-                            if let Some((alias_def, alias_unit, alias_body)) = resolved_alias {
-                                active.insert(alias_def);
-                                work.push(CheckStep::FinishAlias(alias_def));
-                                work.push(CheckStep::EnterType(alias_unit, alias_body));
+                    let ty = ws
+                        .units
+                        .get(uid.index())
+                        .zip(ctx.resolved.units.get(uid))
+                        .and_then(|(unit, ures)| unit.parsed.arena.ty(tid).map(|t| (ures, t)));
+                    match ty {
+                        Some((ures, Type::Name(_))) => {
+                            match self.resolve_named_type(ures, tid, ws, ctx, &active) {
+                                Ok(val) => vals.push(val),
+                                Err((ad, au, ab)) => {
+                                    active.insert(ad);
+                                    work.push(CheckStep::FinishAlias(ad));
+                                    work.push(CheckStep::EnterType(au, ab));
+                                }
                             }
                         }
-                        Some(Type::Or(alts)) if !alts.is_empty() => {
+                        Some((_, Type::Or(alts))) if !alts.is_empty() => {
                             work.push(CheckStep::FinishOr(alts.len()));
-                            for &alt in alts.iter().rev() {
-                                work.push(CheckStep::EnterType(uid, alt));
-                            }
+                            work.extend(alts.iter().rev().map(|&a| CheckStep::EnterType(uid, a)));
                         }
                         _ => vals.push(false),
                     }
@@ -291,48 +335,34 @@ impl InterpTypeIndex {
         vals.pop().unwrap_or(false)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "iterative type-alias step helper shares resolver, workspace, cache, active set, and result stack"
-    )]
     fn resolve_named_type(
         &mut self,
         ures: &zed_resolve::UnitResolution,
         tid: TypeId,
         ws: &LoadedWorkspace,
         ctx: &LinkCtx<'_>,
-        target: BuiltinParam,
         active: &FastHashSet<DefId>,
-        vals: &mut Vec<bool>,
-    ) -> Option<(DefId, UnitId, TypeId)> {
-        let Some(Resolution::Single(target_def)) = ures.type_resolution(tid) else {
-            vals.push(false);
-            return None;
-        };
-        let Some(tinfo) = ctx.resolved.defs.get(*target_def) else {
-            vals.push(false);
-            return None;
-        };
-        if matches!(tinfo.kind, DefKind::Prelude { is_func: false })
-            && target.matches_name(ctx.interner.resolve_or_empty(tinfo.name))
+    ) -> Result<bool, (DefId, UnitId, TypeId)> {
+        if let Some(Resolution::Single(target_def)) = ures.type_resolution(tid)
+            && let Some(tinfo) = ctx.resolved.defs.get(*target_def)
         {
-            vals.push(true);
-            return None;
-        }
-        if matches!(tinfo.kind, DefKind::Type) {
-            if let Some(&cached) = self.alias_cache.get(&(*target_def, target)) {
-                vals.push(cached);
-                return None;
-            }
-            if !active.contains(target_def)
-                && let Some(alias_body) =
-                    self.find_type_alias_body(*target_def, tinfo.unit, ws, ctx)
+            if matches!(tinfo.kind, DefKind::Prelude { is_func: false })
+                && is_never_builtin_name(ctx.interner.resolve_or_empty(tinfo.name))
             {
-                return Some((*target_def, tinfo.unit, alias_body));
+                return Ok(true);
+            }
+            if matches!(tinfo.kind, DefKind::Type) {
+                if let Some(&cached) = self.alias_cache.get(target_def) {
+                    return Ok(cached);
+                }
+                if !active.contains(target_def)
+                    && let Some(body) = self.find_type_alias_body(*target_def, tinfo.unit, ws, ctx)
+                {
+                    return Err((*target_def, tinfo.unit, body));
+                }
             }
         }
-        vals.push(false);
-        None
+        Ok(false)
     }
 
     fn find_type_alias_body(
@@ -343,8 +373,7 @@ impl InterpTypeIndex {
         ctx: &LinkCtx<'_>,
     ) -> Option<TypeId> {
         let decl_id = self.decl_for(uid, def_id, ws, ctx)?;
-        let unit = ws.units.get(uid.index())?;
-        match unit.parsed.arena.decl(decl_id) {
+        match ws.units.get(uid.index())?.parsed.arena.decl(decl_id) {
             Some(Decl::TypeAlias {
                 type_params, ty, ..
             }) if type_params.is_empty() => Some(*ty),
@@ -372,24 +401,18 @@ fn emit_inter_hole_edits(
             StringPart::Literal(_) => None,
         })
         .collect();
-    let mut pending_lit = String::new();
-    let mut cur_pos = s;
-    let mut hole_idx = 0usize;
+    let (mut pending_lit, mut cur_pos, mut hole_idx) = (String::new(), s, 0usize);
     for part in parts {
         match *part {
-            StringPart::Literal(sym) => {
-                pending_lit.push_str(ctx.interner.resolve_or_empty(sym));
-            }
+            StringPart::Literal(sym) => pending_lit.push_str(ctx.interner.resolve_or_empty(sym)),
             StringPart::Hole(_) => {
                 let (hs, he) = holes[hole_idx];
-                let lit_part = if pending_lit.is_empty() {
-                    if hole_idx == 0 {
-                        "\"\" ++ ".to_owned()
-                    } else {
-                        String::new()
-                    }
-                } else {
+                let lit_part = if !pending_lit.is_empty() {
                     format!("{} ++ ", format_zed_str_lit(&pending_lit))
+                } else if hole_idx == 0 {
+                    "\"\" ++ ".to_owned()
+                } else {
+                    String::new()
                 };
                 let open = if hole_idx == 0 { "(" } else { ") ++ " };
                 pending_lit.clear();
@@ -400,8 +423,7 @@ fn emit_inter_hole_edits(
                     format!("{open}{lit_part}{target}("),
                     edits,
                 );
-                cur_pos = he;
-                hole_idx += 1;
+                (cur_pos, hole_idx) = (he, hole_idx + 1);
             }
         }
     }
@@ -417,22 +439,16 @@ fn format_zed_str_lit(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for ch in text.chars() {
-        let esc = match ch {
-            '\n' => Some("\\n"),
-            '\r' => Some("\\r"),
-            '\t' => Some("\\t"),
-            '\0' => Some("\\0"),
-            '\\' => Some("\\\\"),
-            '"' => Some("\\\""),
-            '$' => Some("\\$"),
-            _ => None,
-        };
-        if let Some(s) = esc {
-            out.push_str(s);
-        } else if ch.is_control() || !ch.is_ascii() {
-            let _ = write!(out, "\\u{{{:x}}}", ch as u32);
-        } else {
-            out.push(ch);
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            c if c.is_control() || !c.is_ascii() => _ = write!(out, "\\u{{{:x}}}", c as u32),
+            c => out.push(c),
         }
     }
     out.push('"');
@@ -450,13 +466,10 @@ pub(crate) fn collect_import_erasure_edits(
     use zed_resolve::extract_all_imports_from_ast;
     use zed_syntax::ast::Decl;
 
-    let top_import_spans: BTreeSet<(usize, usize)> = top_decls
+    let top_import_spans: FastHashSet<(usize, usize)> = top_decls
         .iter()
         .filter_map(|&did| {
-            let mut inner = did;
-            while let Some(Decl::Annotated { decl, .. }) = arena.decl(inner) {
-                inner = *decl;
-            }
+            let inner = unwrap_annotated(arena, did);
             matches!(arena.decl(inner), Some(Decl::Import { .. }))
                 .then(|| arena.decl_span(inner))
                 .flatten()

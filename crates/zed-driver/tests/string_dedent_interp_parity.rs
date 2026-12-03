@@ -408,22 +408,15 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "};\n",
         ),
     )?;
+    fs::write(dir.join("alias_types.zed"), "type BotAlias = Never;\n")?;
     fs::write(
-        dir.join("shout.zed"),
+        dir.join("never_alias.zed"),
         concat!(
-            "local Utf8String(s: Utf8String) -> Utf8String = s ++ \"!\";\n",
-            "exclaim(s: Utf8String) -> Utf8String = \"${s}\";\n",
-        ),
-    )?;
-    fs::write(dir.join("alias_types.zed"), "type StrAlias = Utf8String;\n")?;
-    fs::write(
-        dir.join("alias_shout.zed"),
-        concat!(
-            "import alias_types.{StrAlias};\n",
-            "type StrAlias2 = StrAlias | Utf8String;\n",
-            "local Utf8String(s: StrAlias2) -> Utf8String = s ++ \"!\";\n",
-            "exclaim_alias(s: Utf8String) -> Utf8String = \"${s}\";\n",
-            "alias_fail() -> #boom = \"val=${#boom}\";\n",
+            "import alias_types.{BotAlias};\n",
+            "type BotDia = BotAlias | BotAlias;\n",
+            "local Utf8String(_n: BotDia) -> Utf8String = \"bot\";\n",
+            "render_bot(s: Utf8String) -> Utf8String = \"bot=${s}\";\n",
+            "alias_fail() -> Utf8String | #boom = \"val=${#boom}\";\n",
         ),
     )?;
     fs::write(
@@ -449,29 +442,18 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "render_wide(s: Utf8String) -> Utf8String = \"${s}\";\n",
         ),
     )?;
-    fs::write(
-        dir.join("diamond_shout.zed"),
-        concat!(
-            "type DiaA = Utf8String;\n",
-            "type DiaB = DiaA | DiaA;\n",
-            "local Utf8String(s: DiaB) -> Utf8String = s ++ \"?\";\n",
-            "diamond_exclaim(s: Utf8String) -> Utf8String = \"${s}\";\n",
-        ),
-    )?;
     let main_p = dir.join("main.zed");
     fs::write(
         &main_p,
         concat!(
             "import fmt.{render, nested, dedented, esc_and_adj, bidi_nfc, render_fail};\n",
             "import plain.{echo, echo2, plain_fail, block_local_flag};\n",
-            "import shout.{exclaim};\n",
-            "import alias_shout.{exclaim_alias, alias_fail};\n",
+            "import never_alias.{render_bot, alias_fail};\n",
             "import atom_fmt.{catch_atom};\n",
             "import ushout.{ask, ask_bool};\n",
             "import wide_alias.{render_wide};\n",
-            "import diamond_shout.{diamond_exclaim};\n",
             "Utf8String(x: int) -> Utf8String = if x == 7 { \"ENTRY_WRONG\" } else { \"entry\" };\n",
-            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
+            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
             "    render(\"zed\", 6),\n",
             "    nested(7),\n",
             "    dedented(7),\n",
@@ -480,9 +462,7 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "    echo(\"ok\"),\n",
             "    echo2(\"id\"),\n",
             "    block_local_flag(true),\n",
-            "    exclaim(\"boom\"),\n",
-            "    exclaim_alias(\"boom\"),\n",
-            "    diamond_exclaim(\"dia\"),\n",
+            "    render_bot(\"ok\"),\n",
             "    ask(\"hi\"),\n",
             "    ask_bool(true),\n",
             "    render_wide(\"hello\"),\n",
@@ -511,9 +491,7 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         "str:\"plain=ok\",",
         "str:\"id\",",
         "str:\"flag=yes\",",
-        "str:\"boom!\",",
-        "str:\"boom!\",",
-        "str:\"dia?\",",
+        "str:\"bot=ok\",",
         "str:\"hi\",",
         "str:\"?\",",
         "str:\"hello\",",
@@ -660,6 +638,185 @@ fn entry_unit_shadowed_never_alias_does_not_hijack_interp_bottom_shim() -> TestR
         .as_deref()
         .ok_or("expected linked source for Never-shadow workspace")?;
     assert_4way_parity("shadowed_never_interp_linked", linked, expected)?;
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn exact_utf8_string_overload_matches_single_and_multi_unit_ambiguity() -> TestRes {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zed_driver::{PackageConfig, compile_workspace_file};
+
+    let exact_body = concat!(
+        "local Utf8String(s: Utf8String) -> Utf8String = s ++ \"!\";\n",
+        "exclaim(s: Utf8String) -> Utf8String = \"${s}\";\n",
+    );
+    let single_src = format!("{exact_body}main() -> Utf8String = exclaim(\"boom\");\n");
+    let single_unit = compile_source(
+        "exact_utf8_single.zed",
+        &single_src,
+        CompileConfig::default(),
+    )?;
+    assert!(
+        single_unit.has_errors()
+            && single_unit
+                .diagnostics
+                .as_slice()
+                .iter()
+                .any(|d| d.code.as_str() == "E_AMBIGUOUS_CALL"),
+        "single-file exact Utf8String(Utf8String) must emit E_AMBIGUOUS_CALL, got:\n{}",
+        single_unit.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "zed_exact_utf8_parity_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(dir.join("shout.zed"), exact_body)?;
+    let main_p = dir.join("main.zed");
+    fs::write(
+        &main_p,
+        "import shout.{exclaim};\nmain() -> Utf8String = exclaim(\"boom\");\n",
+    )?;
+    let multi_ws = compile_workspace_file(&main_p, PackageConfig::default())?;
+    assert!(
+        multi_ws.has_errors()
+            && multi_ws
+                .diagnostics
+                .as_slice()
+                .iter()
+                .any(|d| d.code.as_str() == "E_AMBIGUOUS_CALL"),
+        "multi-unit exact Utf8String(Utf8String) must match single-file E_AMBIGUOUS_CALL, got:\n{}",
+        multi_ws.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+
+    // Aliased exact `Utf8String` overload (`StrAlias2 = StrAlias | Utf8String`) also matches single-file ambiguity.
+    let alias_single_src = concat!(
+        "type StrAlias = Utf8String;\n",
+        "type StrAlias2 = StrAlias | Utf8String;\n",
+        "local Utf8String(s: StrAlias2) -> Utf8String = s ++ \"!\";\n",
+        "exclaim_alias(s: Utf8String) -> Utf8String = \"${s}\";\n",
+        "main() -> Utf8String = exclaim_alias(\"boom\");\n",
+    );
+    let alias_single = compile_source(
+        "alias_utf8_single.zed",
+        alias_single_src,
+        CompileConfig::default(),
+    )?;
+    assert!(
+        alias_single
+            .diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_str() == "E_AMBIGUOUS_CALL")
+    );
+    fs::write(dir.join("alias_types.zed"), "type StrAlias = Utf8String;\n")?;
+    fs::write(
+        dir.join("alias_shout.zed"),
+        concat!(
+            "import alias_types.{StrAlias};\n",
+            "type StrAlias2 = StrAlias | Utf8String;\n",
+            "local Utf8String(s: StrAlias2) -> Utf8String = s ++ \"!\";\n",
+            "exclaim_alias(s: Utf8String) -> Utf8String = \"${s}\";\n",
+        ),
+    )?;
+    let alias_main = dir.join("alias_main.zed");
+    fs::write(
+        &alias_main,
+        "import alias_shout.{exclaim_alias};\nmain() -> Utf8String = exclaim_alias(\"boom\");\n",
+    )?;
+    let alias_multi = compile_workspace_file(&alias_main, PackageConfig::default())?;
+    assert!(
+        alias_multi
+            .diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_str() == "E_AMBIGUOUS_CALL"),
+        "multi-unit aliased Utf8String must match single-file E_AMBIGUOUS_CALL, got:\n{}",
+        alias_multi.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn merged_imported_and_local_utf8_overloads_preserve_parity() -> TestRes {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zed_driver::{PackageConfig, compile_workspace_file, run_workspace_jit};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "zed_merged_utf8_interp_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        dir.join("shared_fmt.zed"),
+        concat!(
+            "struct Tag { id: int }\n",
+            "Utf8String(t: Tag) -> Utf8String = if t.id == 1 { \"T1\" } else { \"TX\" };\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("unit_a.zed"),
+        concat!(
+            "import shared_fmt.{Tag, Utf8String};\n",
+            "local Utf8String(x: int) -> Utf8String = if x == 7 { \"SEVEN\" } else { \"INT\" };\n",
+            "fmt_a(t: Tag, x: int) -> Utf8String = \"a=${t}:${x}\";\n",
+        ),
+    )?;
+    fs::write(
+        dir.join("unit_b.zed"),
+        concat!(
+            "import shared_fmt.{Tag, Utf8String};\n",
+            "local Utf8String(b: bool) -> Utf8String = if b { \"YES\" } else { \"NO\" };\n",
+            "fmt_b(t: Tag, b: bool) -> Utf8String = \"b=${t}:${b}\";\n",
+        ),
+    )?;
+    let main_p = dir.join("main.zed");
+    fs::write(
+        &main_p,
+        concat!(
+            "import shared_fmt.{Tag};\n",
+            "import unit_a.{fmt_a};\n",
+            "import unit_b.{fmt_b};\n",
+            "main() -> (Utf8String, Utf8String) = (fmt_a(Tag(id: 1), 7), fmt_b(Tag(id: 2), true));\n",
+        ),
+    )?;
+
+    let ws = compile_workspace_file(&main_p, PackageConfig::default())?;
+    assert!(
+        !ws.has_errors(),
+        "merged imported+local Utf8String workspace failed:\n{}",
+        ws.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+    let expected = "tuple:(str:\"a=T1:SEVEN\",str:\"b=TX:YES\")";
+    let run = run_workspace_jit(
+        &main_p,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run.live_objects, 0);
+    assert_eq!(run.canonical, expected);
+    let linked = ws
+        .linked_source
+        .as_deref()
+        .ok_or("expected linked source for merged Utf8String workspace")?;
+    assert_4way_parity("merged_utf8_interp_linked", linked, expected)?;
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

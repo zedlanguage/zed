@@ -1,15 +1,8 @@
-//! Deterministic multi-unit linker and end-to-end `check` / `run` / `build`
-//! orchestration (`R2-03` `unit-loader`).
-//!
-//! Combines verified multi-unit workspaces in dependency-first `compile_order`
-//! into a single hygiene-preserving canonical Zed module via `O(N log N)`
-//! span-directed rewriting backed by [`zed_resolve::ResolvedWorkspace`], then
-//! compiles through the interleaved `Check <-> PE` pipeline to Cranelift JIT
-//! or standalone native AOT ELF executables.
+//! Deterministic multi-unit linker and `check` / `run` / `build` orchestration (`R2-03`).
 
 mod interp;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,9 +11,7 @@ use zed_resolve::{Resolution, UnitResolution};
 use zed_rt::RtPortHost;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
 
-use self::interp::{
-    InterpShimLines, collect_import_erasure_edits, collect_unit_string_interp_edits,
-};
+use self::interp::{LinkAccum, collect_import_erasure_edits, collect_unit_string_interp_edits};
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
@@ -32,13 +23,13 @@ use crate::unit_link_map::{
     remap_compiled_unit_spans,
 };
 use crate::unit_link_shims::{
-    OverloadShimRegistry, collect_bind_rename_edits, collect_method_header_edit,
+    MethodRecvCache, collect_bind_rename_edits, collect_method_header_edit_cached,
     collect_struct_import_edits,
 };
 use crate::unit_link_ufcs::{
-    FieldUfcsCandidate, LinkCtx, UnitDraftSpec, assemble_units_mapped, build_mangle_table,
-    collect_unary_mangled_defs, decl_header_parts, find_member_ident_span,
-    resolve_field_ufcs_rewrites, resolve_mangled_or_shim,
+    LinkCtx, UnitDraftSpec, assemble_draft_mapped, build_mangle_table, collect_unary_mangled_defs,
+    decl_header_parts, find_member_ident_span, resolve_field_ufcs_rewrites,
+    resolve_mangled_or_shim_cached,
 };
 use crate::workspace_fs::{find_ident_offset, push_valid_edit, source_has_imports};
 use crate::workspace_loader::{
@@ -52,11 +43,11 @@ use crate::{DriverError, io_err};
 pub struct CompiledWorkspace {
     /// Multi-unit loaded workspace (`None` on single-file fast path).
     pub workspace: Option<LoadedWorkspace>,
-    /// Linked canonical source text fed into the interleaved `Check <-> PE` pipeline.
+    /// Linked canonical source text fed into the `Check <-> PE` pipeline.
     pub linked_source: Option<String>,
-    /// Downstream compiled unit (populated when front-end / grant / pin checks pass).
+    /// Downstream compiled unit (populated when front-end checks pass).
     pub compiled: Option<CompiledUnit>,
-    /// Unified diagnostics across multi-file workspace and linked compilation.
+    /// Unified diagnostics across workspace and linked compilation.
     pub diagnostics: DiagBag,
 }
 
@@ -71,15 +62,16 @@ impl CompiledWorkspace {
     #[must_use]
     pub fn render_diagnostics(&self, format: DiagFormat) -> String {
         if let Some(ws) = &self.workspace {
-            if ws.has_errors() {
-                return render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, format);
-            }
-            return render_diagnostics(self.diagnostics.as_slice(), &ws.sources, format);
+            let bag = if ws.has_errors() {
+                &ws.diagnostics
+            } else {
+                &self.diagnostics
+            };
+            return render_diagnostics(bag.as_slice(), &ws.sources, format);
         }
-        if let Some(unit) = &self.compiled {
-            return unit.render_diagnostics(format);
-        }
-        String::new()
+        self.compiled
+            .as_ref()
+            .map_or_else(String::new, |u| u.render_diagnostics(format))
     }
 
     /// Returns the compiled unit or returns [`DriverError::CompileFailed`].
@@ -100,10 +92,7 @@ impl CompiledWorkspace {
     }
 }
 
-/// Compiles `entry_file` through either the fast single-file pipeline (when no
-/// `import`, no `zed.manifest`, and `!config.verify_pins`) or the full
-/// multi-unit loader -> cycle check -> resolver -> grant checker -> pin
-/// verifier -> monomorphic linker -> interleaved `Check <-> PE` pipeline.
+/// Compiles `entry_file` via single-file fast path or full multi-unit linker pipeline.
 pub fn compile_workspace_file(
     entry_file: &Path,
     config: PackageConfig,
@@ -126,81 +115,67 @@ pub(crate) fn compile_workspace_with_overlays(
     compile_workspace_with_overlays_opts(entry_file, config, overlays, false)
 }
 
+fn ok_ws(
+    workspace: Option<LoadedWorkspace>,
+    linked_source: Option<String>,
+    compiled: Option<CompiledUnit>,
+    diagnostics: DiagBag,
+    span_map: Option<LinkedSpanMap>,
+) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {
+    Ok((
+        CompiledWorkspace {
+            workspace,
+            linked_source,
+            compiled,
+            diagnostics,
+        },
+        span_map,
+    ))
+}
+
 pub(crate) fn compile_workspace_with_overlays_opts(
     entry_file: &Path,
     config: PackageConfig,
     overlays: &BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
 ) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {
-    let canon_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    let source = match overlays
-        .get(&canon_entry)
-        .or_else(|| overlays.get(entry_file))
-    {
-        Some(text) => text.clone(),
+    let canon = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+    let source = match overlays.get(&canon).or_else(|| overlays.get(entry_file)) {
+        Some(t) => t.clone(),
         None => fs::read_to_string(entry_file).map_err(io_err)?,
     };
-    let has_manifest = discover_package_root(entry_file).is_some();
-    if !has_manifest && !config.verify_pins && !source_has_imports(&source) {
-        let unit = compile_source(
-            &entry_file.display().to_string(),
-            &source,
-            CompileConfig {
-                stage_limits: config.stage_limits,
-                use_prelude: true,
-            },
-        )?;
-        let diagnostics = unit.diagnostics.clone();
-        return Ok((
-            CompiledWorkspace {
-                workspace: None,
-                linked_source: None,
-                compiled: Some(unit),
-                diagnostics,
-            },
-            None,
-        ));
+    let name = entry_file.display().to_string();
+    if discover_package_root(entry_file).is_none()
+        && !config.verify_pins
+        && !source_has_imports(&source)
+    {
+        let cfg = CompileConfig {
+            stage_limits: config.stage_limits,
+            use_prelude: true,
+        };
+        let unit = compile_source(&name, &source, cfg)?;
+        let diags = unit.diagnostics.clone();
+        return ok_ws(None, None, Some(unit), diags, None);
     }
-
     let ws = load_workspace_with_overlays_opts(entry_file, &config, overlays, allow_test_harness)?;
     if ws.has_errors() {
-        let diagnostics = ws.diagnostics.clone();
-        return Ok((
-            CompiledWorkspace {
-                workspace: Some(ws),
-                linked_source: None,
-                compiled: None,
-                diagnostics,
-            },
-            None,
-        ));
+        let diags = ws.diagnostics.clone();
+        return ok_ws(Some(ws), None, None, diags, None);
     }
-
     let (linked, mut span_map) = link_workspace_to_source_mapped(&ws);
-    let use_embedded_prelude = ws
+    let use_prel = ws
         .manifest
         .as_ref()
         .and_then(|m| m.prelude.as_ref())
         .is_none();
-    let mut unit = compile_source(
-        &entry_file.display().to_string(),
-        &linked,
-        CompileConfig {
-            stage_limits: config.stage_limits,
-            use_prelude: use_embedded_prelude,
-        },
-    )?;
+    let cfg = CompileConfig {
+        stage_limits: config.stage_limits,
+        use_prelude: use_prel,
+    };
+    let mut unit = compile_source(&name, &linked, cfg)?;
     remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
-    let diagnostics = unit.diagnostics.clone();
-    Ok((
-        CompiledWorkspace {
-            workspace: Some(ws),
-            linked_source: Some(linked),
-            compiled: Some(unit),
-            diagnostics,
-        },
-        Some(span_map),
-    ))
+    let diags = unit.diagnostics.clone();
+    ok_ws(Some(ws), Some(linked), Some(unit), diags, Some(span_map))
 }
 
 /// Compiles and executes a multi-unit Zed entry file via Cranelift JIT.
@@ -210,9 +185,8 @@ pub fn run_workspace_jit(
     run_config: &RunConfig,
     host: Option<Box<dyn RtPortHost>>,
 ) -> Result<RunOutput, DriverError> {
-    let compiled = compile_workspace_file(entry_file, pkg_config)?;
-    let unit = compiled.require_compiled()?;
-    run_jit(unit, run_config, host)
+    let cw = compile_workspace_file(entry_file, pkg_config)?;
+    run_jit(cw.require_compiled()?, run_config, host)
 }
 
 /// Compiles and links a multi-unit Zed entry file into a standalone native ELF binary.
@@ -221,13 +195,11 @@ pub fn build_workspace_aot(
     pkg_config: PackageConfig,
     build_config: &BuildConfig,
 ) -> Result<BuildOutput, DriverError> {
-    let compiled = compile_workspace_file(entry_file, pkg_config)?;
-    let unit = compiled.require_compiled()?;
-    build_aot(unit, build_config)
+    let cw = compile_workspace_file(entry_file, pkg_config)?;
+    build_aot(cw.require_compiled()?, build_config)
 }
 
-/// Rewrites all units in a verified [`LoadedWorkspace`] in dependency-first
-/// `compile_order` into a single collision-free canonical Zed source module.
+/// Rewrites all units in a verified [`LoadedWorkspace`] into a single canonical Zed module.
 #[must_use]
 pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
     link_workspace_to_source_mapped(ws).0
@@ -235,14 +207,13 @@ pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
 
 pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, LinkedSpanMap) {
     let Some(resolved) = &ws.resolved else {
-        let fallback = ws
+        let fb = ws
             .units
             .get(ws.entry_unit.index())
             .map_or_else(String::new, |u| u.source.clone());
-        return (fallback, LinkedSpanMap::new());
+        return (fb, LinkedSpanMap::new());
     };
-
-    let (mangled, mut used_names) = build_mangle_table(ws.entry_unit, resolved, &ws.interner);
+    let (mangled, used_names) = build_mangle_table(ws.entry_unit, resolved, &ws.interner);
     let unary_mangled = collect_unary_mangled_defs(&ws.units, resolved, &mangled, &ws.interner);
     let ctx = LinkCtx {
         resolved,
@@ -251,41 +222,34 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
         interner: &ws.interner,
         graph: &ws.graph,
     };
-    let mut shims = OverloadShimRegistry::default();
-    let mut interp_shims = InterpShimLines::default();
+    let mut accum = LinkAccum {
+        used_names,
+        ..LinkAccum::default()
+    };
     let mut drafts: Vec<UnitDraftSpec<'_>> = Vec::with_capacity(ws.compile_order.len());
-    let mut field_cands: Vec<FieldUfcsCandidate> = Vec::new();
     for &uid in &ws.compile_order {
         if let (Some(unit), Some(unit_res)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
-            let draft_idx = drafts.len();
-            let base_edits = collect_unit_edits(
-                ws,
-                unit,
-                uid == ws.entry_unit,
-                unit_res,
-                &ctx,
-                draft_idx,
-                &mut shims,
-                &mut used_names,
-                &mut interp_shims,
-                &mut field_cands,
-            );
-            drafts.push(UnitDraftSpec {
+            let entry = uid == ws.entry_unit;
+            let base_edits =
+                collect_unit_edits(ws, unit, entry, unit_res, &ctx, drafts.len(), &mut accum);
+            let spec = UnitDraftSpec {
                 unit_id: uid,
                 file_id: unit.file_id,
                 source: &unit.source,
                 base_edits,
-            });
+            };
+            drafts.push(spec);
         }
     }
-    if !interp_shims.is_empty()
+    if !accum.interp_shims.is_empty()
         && let Some(last) = drafts.last_mut()
     {
-        let end = last.source.len();
-        last.base_edits.push((end, end, interp_shims.render()));
+        let len = last.source.len();
+        last.base_edits
+            .push((len, len, accum.interp_shims.render()));
     }
-    if !field_cands.is_empty() {
-        let use_embedded_prelude = ws
+    if !accum.field_cands.is_empty() {
+        let use_prel = ws
             .manifest
             .as_ref()
             .and_then(|m| m.prelude.as_ref())
@@ -294,19 +258,15 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
             ws,
             &ctx,
             &drafts,
-            &field_cands,
-            &shims,
-            use_embedded_prelude,
+            &accum.field_cands,
+            &accum.shims,
+            use_prel,
         );
     }
-
-    assemble_units_mapped(ws, &ctx, &drafts, &shims)
+    let (out, _, map) = assemble_draft_mapped(ws, &ctx, &drafts, &[], &[], &[], &accum.shims);
+    (out, map)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-unit linker edit collector threads shared workspace tables and registries"
-)]
 fn collect_unit_edits(
     ws: &LoadedWorkspace,
     unit: &LoadedUnit,
@@ -314,123 +274,148 @@ fn collect_unit_edits(
     unit_res: &UnitResolution,
     ctx: &LinkCtx<'_>,
     draft_idx: usize,
-    shims: &mut OverloadShimRegistry,
-    used_names: &mut BTreeSet<String>,
-    interp_shims: &mut InterpShimLines,
-    field_cands: &mut Vec<FieldUfcsCandidate>,
+    accum: &mut LinkAccum,
 ) -> Vec<(usize, usize, String)> {
-    let source = &unit.source;
-    let arena = &unit.parsed.arena;
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let (source, arena, mut edits) = (&unit.source, &unit.parsed.arena, Vec::new());
     collect_import_erasure_edits(source, arena, &unit.parsed.top_decls, &mut edits);
     for &raw_id in &unit.parsed.top_decls {
-        collect_decl_edits(unit, raw_id, is_entry, unit_res, ctx, &mut edits);
+        let rc = &mut accum.recv_cache;
+        collect_decl_edits_cached(unit, raw_id, is_entry, (unit_res, ctx), rc, &mut edits);
     }
-    collect_expr_edits(
-        source,
-        arena,
-        unit_res,
-        ctx,
-        draft_idx,
-        shims,
-        used_names,
-        &mut edits,
-        field_cands,
-    );
+    collect_expr_edits_cached(source, arena, unit_res, ctx, draft_idx, accum, &mut edits);
     collect_unit_string_interp_edits(
-        ws,
-        source,
-        arena,
-        is_entry,
-        unit_res,
-        ctx,
-        shims,
-        used_names,
-        interp_shims,
-        &mut edits,
+        ws, source, arena, is_entry, unit_res, ctx, accum, &mut edits,
     );
     collect_type_and_pat_edits(source, arena, unit_res, ctx, &mut edits);
     edits
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "expression linker rewrite pass shares resolution, shim registry, and UFCS queue"
-)]
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "unit_link_tests compatibility")]
 fn collect_expr_edits(
+    s: &str,
+    a: &AstArena,
+    r: &UnitResolution,
+    c: &LinkCtx<'_>,
+    d: usize,
+    sh: &mut OverloadShimRegistry,
+    u: &mut std::collections::BTreeSet<String>,
+    ed: &mut Vec<(usize, usize, String)>,
+    fc: &mut Vec<crate::unit_link_ufcs::FieldUfcsCandidate>,
+) {
+    let mut ac = LinkAccum {
+        shims: std::mem::take(sh),
+        used_names: std::mem::take(u),
+        field_cands: std::mem::take(fc),
+        ..LinkAccum::default()
+    };
+    collect_expr_edits_cached(s, a, r, c, d, &mut ac, ed);
+    (*sh, *u, *fc) = (ac.shims, ac.used_names, ac.field_cands);
+}
+
+fn collect_expr_edits_cached(
     source: &str,
     arena: &AstArena,
     unit_res: &UnitResolution,
     ctx: &LinkCtx<'_>,
     draft_idx: usize,
-    shims: &mut OverloadShimRegistry,
-    used_names: &mut BTreeSet<String>,
+    accum: &mut LinkAccum,
     edits: &mut Vec<(usize, usize, String)>,
-    field_cands: &mut Vec<FieldUfcsCandidate>,
 ) {
     for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
         let eid = ExprId(raw);
         let Some(span) = arena.expr_span(eid) else {
             continue;
         };
-        collect_pun_edits(eid, source, arena, unit_res, ctx, shims, used_names, edits);
+        let (sh, un) = (&mut accum.shims, &mut accum.used_names);
+        collect_pun_edits(eid, source, arena, unit_res, ctx, sh, un, edits);
         let Some(res) = unit_res.expr_resolution(eid) else {
             continue;
         };
         if matches!(arena.expr(eid), Some(Expr::StringInterp { .. })) {
             continue;
         }
-        let (s, e) = (span.start.as_usize(), span.end.as_usize());
-        let Some(target) = resolve_mangled_or_shim(res, ctx, shims, used_names) else {
+        let cc = &mut accum.chain_cache;
+        let Some(target) = resolve_mangled_or_shim_cached(res, ctx, sh, un, cc) else {
             continue;
         };
+        let (s, e) = (span.start.as_usize(), span.end.as_usize());
         match arena.expr(eid) {
             Some(Expr::Name(_)) => push_valid_edit(source, s, e, target, edits),
-            Some(Expr::Field { receiver, field }) => collect_field_link_edit(
-                source,
-                arena,
-                unit_res,
-                ctx,
-                draft_idx,
-                *receiver,
-                *field,
-                (s, e),
-                res,
-                target,
-                edits,
-                field_cands,
-            ),
-            Some(Expr::MethodCall {
-                receiver, method, ..
-            }) => {
-                if matches!(
-                    unit_res.expr_resolution(*receiver),
-                    Some(Resolution::UnitQual(_))
-                ) {
-                    if let Some(rel) = source.get(s..e).and_then(|sl| sl.find('(')) {
-                        push_valid_edit(source, s, s + rel, target, edits);
-                    }
-                } else if let Some((start, end)) =
-                    find_member_ident_span(source, arena, *receiver, e, *method, ctx.interner)
-                {
-                    push_valid_edit(source, start, end, target, edits);
-                }
+            Some(Expr::Field { receiver, field }) => {
+                let (rc, fc) = (*receiver, &mut accum.field_cands);
+                collect_field_link_edit(
+                    source,
+                    arena,
+                    unit_res,
+                    ctx,
+                    draft_idx,
+                    rc,
+                    *field,
+                    (s, e),
+                    res,
+                    target,
+                    edits,
+                    fc,
+                );
             }
-            Some(Expr::InfixCall { op, lhs, rhs }) => {
-                if let (Some(ls), Some(rs)) = (arena.expr_span(*lhs), arena.expr_span(*rhs))
-                    && let Some(mid) = source.get(ls.end.as_usize()..rs.start.as_usize())
-                    && let orig = ctx.interner.resolve_or_empty(*op)
-                    && let Some(rel) = find_ident_offset(mid, orig)
-                {
-                    let start = ls.end.as_usize() + rel;
-                    push_valid_edit(source, start, start + orig.len(), target, edits);
-                }
+            Some(Expr::MethodCall { .. } | Expr::InfixCall { .. }) => {
+                collect_call_or_infix_edit(
+                    source,
+                    arena,
+                    unit_res,
+                    ctx,
+                    (eid, s, e),
+                    target,
+                    edits,
+                );
             }
             _ => {}
         }
     }
 }
 
+fn collect_call_or_infix_edit(
+    source: &str,
+    arena: &AstArena,
+    unit_res: &UnitResolution,
+    ctx: &LinkCtx<'_>,
+    (eid, s, e): (ExprId, usize, usize),
+    target: String,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    match arena.expr(eid) {
+        Some(Expr::MethodCall {
+            receiver, method, ..
+        }) => {
+            if matches!(
+                unit_res.expr_resolution(*receiver),
+                Some(Resolution::UnitQual(_))
+            ) {
+                if let Some(rel) = source.get(s..e).and_then(|sl| sl.find('(')) {
+                    push_valid_edit(source, s, s + rel, target, edits);
+                }
+            } else if let Some((st, en)) =
+                find_member_ident_span(source, arena, *receiver, e, *method, ctx.interner)
+            {
+                push_valid_edit(source, st, en, target, edits);
+            }
+        }
+        Some(Expr::InfixCall { op, lhs, rhs }) => {
+            if let (Some(ls), Some(rs)) = (arena.expr_span(*lhs), arena.expr_span(*rhs))
+                && let Some(mid) = source.get(ls.end.as_usize()..rs.start.as_usize())
+                && let orig = ctx.interner.resolve_or_empty(*op)
+                && let Some(rel) = find_ident_offset(mid, orig)
+            {
+                let start = ls.end.as_usize() + rel;
+                push_valid_edit(source, start, start + orig.len(), target, edits);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
 fn collect_decl_edits(
     unit: &LoadedUnit,
     raw_id: DeclId,
@@ -439,9 +424,19 @@ fn collect_decl_edits(
     ctx: &LinkCtx<'_>,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
-    let source = &unit.source;
-    let arena = &unit.parsed.arena;
-    let mut inner = raw_id;
+    let mut rc = MethodRecvCache::default();
+    collect_decl_edits_cached(unit, raw_id, is_entry, (unit_res, ctx), &mut rc, edits);
+}
+
+fn collect_decl_edits_cached(
+    unit: &LoadedUnit,
+    raw_id: DeclId,
+    is_entry: bool,
+    (unit_res, ctx): (&UnitResolution, &LinkCtx<'_>),
+    recv_cache: &mut MethodRecvCache,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let (source, arena, mut inner) = (&unit.source, &unit.parsed.arena, raw_id);
     while let Some(Decl::Annotated { decl, .. }) = arena.decl(inner) {
         inner = *decl;
     }
@@ -452,13 +447,14 @@ fn collect_decl_edits(
             name,
             ..
         }) => {
-            collect_method_header_edit(
+            let (ids, flags, rcv) = ((inner, raw_id), (is_entry, *local), (*receiver, *name));
+            collect_method_header_edit_cached(
                 unit,
-                (inner, raw_id),
-                (is_entry, *local),
-                (*receiver, *name),
-                unit_res,
-                ctx,
+                ids,
+                flags,
+                rcv,
+                (unit_res, ctx),
+                recv_cache,
                 edits,
             );
             return;
@@ -476,25 +472,27 @@ fn collect_decl_edits(
         && let Some(new_name) = unit_res
             .decl_def(inner)
             .or_else(|| unit_res.decl_def(raw_id))
-            .and_then(|def_id| ctx.mangled.get(&def_id))
-        && let (Some(span), Some((kw_prefix, orig_name))) = (
+            .and_then(|d| ctx.mangled.get(&d))
+        && let (Some(span), Some((kw, orig))) = (
             arena.decl_span(inner),
             decl_header_parts(arena, inner, ctx.interner),
         )
         && let Some(slice) = source.get(span.start.as_usize()..span.end.as_usize())
-        && let Some(pos) = find_ident_offset(slice, &orig_name)
+        && let Some(pos) = find_ident_offset(slice, &orig)
     {
         let s = span.start.as_usize();
         push_valid_edit(
             source,
             s,
-            s + pos + orig_name.len(),
-            format!("{kw_prefix}{new_name}"),
+            s + pos + orig.len(),
+            format!("{kw}{new_name}"),
             edits,
         );
     }
 }
 
+#[cfg(test)]
+use crate::unit_link_shims::OverloadShimRegistry;
 #[cfg(test)]
 #[path = "unit_link_tests.rs"]
 mod tests;
