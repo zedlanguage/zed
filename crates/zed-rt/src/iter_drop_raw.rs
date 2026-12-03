@@ -263,6 +263,32 @@ pub(crate) fn dealloc_dead_node(ptr: NonNull<RcHeader>, layout: Layout) {
     }
 }
 
+/// Validates header capacity invariants and computes the deallocation [`Layout`]
+/// for `ptr` before transitioning its refcount to zero.
+fn validated_free_layout(ptr: NonNull<RcHeader>) -> Result<(ObjTag, Layout), RtError> {
+    let tag = RtHeap::header_tag_raw(ptr);
+    let len = RtHeap::header_len_raw(ptr);
+    let cap = RtHeap::header_cap_raw(ptr);
+    let variable_sized = matches!(
+        tag,
+        ObjTag::BigInt
+            | ObjTag::RopeLeaf
+            | ObjTag::BytesBuf
+            | ObjTag::Tuple
+            | ObjTag::Array
+            | ObjTag::PVecNode
+            | ObjTag::Closure
+            | ObjTag::Record
+    );
+    if variable_sized && len > cap {
+        return Err(RtError::OutOfMemory {
+            bytes: len as usize,
+        });
+    }
+    let layout = object_layout(tag, cap)?;
+    Ok((tag, layout))
+}
+
 /// Atomically decrements `ptr`'s reference count; returns `Some((tag, layout))` iff
 /// the count transitioned from `1 -> 0` (establishing exclusive ownership via `Acquire`).
 pub(crate) fn dec_header_atomic_raw(
@@ -286,9 +312,22 @@ pub(crate) fn dec_header_atomic_raw(
         return Ok(None);
     }
     fence(Ordering::Acquire);
-    let tag = RtHeap::header_tag_raw(ptr);
-    let cap = RtHeap::header_cap_raw(ptr);
-    let layout = object_layout(tag, cap)?;
+    let (tag, layout) = match validated_free_layout(ptr) {
+        Ok(pair) => pair,
+        Err(err) => {
+            #[expect(
+                unsafe_code,
+                reason = "restoring atomic RcHeader::refcount after non-destructive layout error"
+            )]
+            // SAFETY: `prev` count was `1` and the `Acquire` fence established exclusive
+            // ownership; restoring `prev` preserves the live handle for caller recovery.
+            unsafe {
+                AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount)
+                    .store(prev, Ordering::Release);
+            }
+            return Err(err);
+        }
+    };
     #[expect(
         unsafe_code,
         reason = "zeroing dead RcHeader::refcount after exclusive atomic Acquire fence"
@@ -325,9 +364,7 @@ pub(crate) fn dec_header_mut_raw(
         }
         return Ok(None);
     }
-    let tag = RtHeap::header_tag_raw(ptr);
-    let cap = RtHeap::header_cap_raw(ptr);
-    let layout = object_layout(tag, cap)?;
+    let (tag, layout) = validated_free_layout(ptr)?;
     #[expect(
         unsafe_code,
         reason = "zeroing dead non-atomic RcHeader::refcount before intrusive link or dealloc"

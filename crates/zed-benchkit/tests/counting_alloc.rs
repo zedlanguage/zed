@@ -179,4 +179,30 @@ fn counting_allocator_tracks_bytes_expectations_and_separate_failure_modes() {
         "Drop leaked into measured window: work_ratio={:.2}x",
         drop_rep.work_ratio
     );
+
+    // 8. Rejected overlapping `check_scaling` inside an active `ExpectZero` window must
+    //    return `BenchError::ConcurrentMeasurement` with zero heap allocations so `ExpectZero`
+    //    is never contaminated by `name.to_owned()`.
+    let overlap_rep = check_scaling(
+        "outer_expect_zero_with_rejected_overlap",
+        1_024,
+        2,
+        |n| n,
+        |&n| {
+            let nested = check_scaling("overlapping_must_not_alloc", 0, 1, |m| m, |&m| m);
+            assert_eq!(nested, Err(BenchError::ConcurrentMeasurement));
+            let mut acc = 0u64;
+            for i in 0..(n as u64) {
+                acc = acc.wrapping_add(i.wrapping_mul(3));
+            }
+            acc
+        },
+    )
+    .unwrap();
+    assert!(
+        overlap_rep
+            .assert_bytes(BytesExpectation::ExpectZero)
+            .is_ok(),
+        "ConcurrentMeasurement contaminated active ExpectZero window: {overlap_rep:?}"
+    );
 }

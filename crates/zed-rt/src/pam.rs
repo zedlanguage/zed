@@ -91,7 +91,9 @@ impl<K, V, M: AugMonoid<K, V>> PamTree<K, V, M> {
         retain_opt(self.root).map(Self::from_raw)
     }
 
-    /// Iteratively frees this tree while recording deallocations into `budget`.
+    /// Iteratively frees this tree. Every freed node credits the [`PamBudget`]
+    /// that originally allocated it; passing an unrelated `budget` never deducts
+    /// from `budget`.
     pub fn drop_budgeted(mut self, budget: &mut PamBudget) {
         let root = self.root.take();
         release_opt(root, &mut Some(budget));

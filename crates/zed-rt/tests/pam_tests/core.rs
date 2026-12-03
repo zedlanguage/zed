@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 
 use zed_rt::{
-    AsF64, AsI64, AugMonoid, ExactF64Sum, MinMax, PairMonoid, PamBudget, PamError, PamTree, RtHeap,
-    SumI64, Word, WordOrder, is_wb_balanced,
+    AsF64, AsI64, AugMonoid, CheckedExactF64Sum, CheckedSumI64, ExactF64Sum, MinMax,
+    NumericWordError, PairMonoid, PamBudget, PamError, PamTree, RtHeap, SumI64, TryAsF64, TryAsI64,
+    Word, WordOrder, is_wb_balanced,
 };
 
 /// Non-commutative associative monoid over affine maps `f(x) = a * x + b`
@@ -375,13 +376,14 @@ fn word_order_canonical_zed_keys_and_error_propagation() {
             tup,
         ];
 
-        let mut tree: PamTree<Word, Word, SumI64> = PamTree::new();
+        let mut tree: PamTree<Word, Word, CheckedSumI64> = PamTree::new();
+        assert_eq!(tree.summary(), Ok(0));
         for (idx, &k) in keys.iter().enumerate().rev() {
             tree = tree.insert_by(&ord, k, Word::int(idx as i64 + 1)).unwrap();
         }
         assert_eq!(tree.check_invariants_by(&ord), Ok(()));
         assert_eq!(tree.len(), keys.len() as u64);
-        assert_eq!(tree.summary(), (1..=keys.len() as i128).sum());
+        assert_eq!(tree.summary(), Ok((1..=keys.len() as i128).sum()));
         assert_eq!(
             tree.lookup_by(&ord, &s_alpha).unwrap(),
             Some(&Word::int(12))
@@ -390,28 +392,92 @@ fn word_order_canonical_zed_keys_and_error_propagation() {
         assert_eq!(
             tree.range_summary_by(&ord, &Word::int(-10), &big_pos)
                 .unwrap(),
-            4 + 5 + 6
+            Ok(4 + 5 + 6)
         );
         assert_eq!(
             tree.prefix_summary_by(&ord, &Word::bool(true)).unwrap(),
-            1 + 2 + 3
+            Ok(1 + 2 + 3)
         );
         let sub = tree.range_by(&ord, &Word::int(-10), &s_alpha).unwrap();
         assert_eq!(sub.len(), 9);
         assert_eq!(sub.check_invariants_by(&ord), Ok(()));
 
-        // Also verify AsI64 / AsF64 on Word & i32
-        assert_eq!(7i32.as_i64(), 7);
-        assert_eq!(Word::int(9).as_i64(), 9);
-        assert_eq!(Word::unit().as_i64(), 0);
-        assert_eq!(Word::f64(2.5).as_f64_val().to_bits(), 2.5f64.to_bits());
-        assert_eq!(Word::unit().as_f64_val().to_bits(), (-0.0f64).to_bits());
+        // CheckedSumI64 rejects non-integer Word values deterministically (leftmost error wins).
+        let bad_int = tree
+            .share()
+            .unwrap()
+            .insert_by(&ord, Word::atom(99), Word::unit())
+            .unwrap()
+            .insert_by(&ord, Word::atom(100), Word::bool(true))
+            .unwrap();
+        let int_err = bad_int
+            .summary()
+            .expect_err("non-integer Word must not coerce to 0");
+        assert_eq!(
+            int_err,
+            NumericWordError {
+                expected: "int",
+                actual_tag: Word::unit().tag(),
+            }
+        );
+        assert!(int_err.to_string().contains("int"));
+        assert_eq!(
+            bad_int
+                .range_summary_by(&ord, &Word::int(-10), &big_pos)
+                .unwrap(),
+            Ok(4 + 5 + 6)
+        );
+        drop(bad_int);
 
-        // ExactF64Sum over Word values
-        let mut ftree: PamTree<Word, Word, ExactF64Sum> = PamTree::new();
+        // Verify typed AsI64 / AsF64 and fallible TryAsI64 / TryAsF64 conversions.
+        assert_eq!(7i32.as_i64(), 7);
+        assert_eq!(7i32.try_as_i64(), Ok(7));
+        assert_eq!(9i64.try_as_i64(), Ok(9));
+        assert_eq!(Word::int(9).try_as_i64(), Ok(9));
+        assert!(Word::unit().try_as_i64().is_err());
+        assert!(Word::f64(1.0).try_as_i64().is_err());
+        assert_eq!(2.5f64.as_f64_val().to_bits(), 2.5f64.to_bits());
+        assert_eq!(2.5f64.try_as_f64().unwrap().to_bits(), 2.5f64.to_bits());
+        assert_eq!(
+            Word::f64(2.5).try_as_f64().unwrap().to_bits(),
+            2.5f64.to_bits()
+        );
+        assert!(Word::unit().try_as_f64().is_err());
+        assert!(Word::int(1).try_as_f64().is_err());
+
+        // CheckedExactF64Sum over Word values accepts f64 Words and rejects non-f64 Words.
+        let mut ftree: PamTree<Word, Word, CheckedExactF64Sum> = PamTree::new();
+        assert_eq!(
+            ftree.summary().unwrap().to_f64().to_bits(),
+            (-0.0f64).to_bits()
+        );
         ftree = ftree.insert_by(&ord, s_alpha, Word::f64(1.25)).unwrap();
         ftree = ftree.insert_by(&ord, s_beta, Word::f64(2.75)).unwrap();
-        assert_eq!(ftree.summary().to_f64(), 4.0);
+        assert_eq!(ftree.summary().unwrap().to_f64(), 4.0);
+        let bad_f64 = ftree
+            .share()
+            .unwrap()
+            .insert_by(&ord, Word::atom(99), Word::unit())
+            .unwrap()
+            .insert_by(&ord, Word::atom(100), Word::bool(false))
+            .unwrap();
+        let f64_err = bad_f64
+            .summary()
+            .expect_err("non-f64 Word must not coerce to -0.0");
+        assert_eq!(
+            f64_err,
+            NumericWordError {
+                expected: "f64",
+                actual_tag: Word::unit().tag(),
+            }
+        );
+        assert!(f64_err.to_string().contains("f64"));
+        drop(bad_f64);
+
+        // ExactF64Sum still works directly on typed f64 values.
+        let typed_f64: PamTree<i64, f64, ExactF64Sum> =
+            PamTree::from_sorted([(1, 1.25), (2, 2.75)]).unwrap();
+        assert_eq!(typed_f64.summary().to_f64(), 4.0);
 
         // Comparator error propagation through `PamOrder` (cleanly without leaks).
         struct FailOn999;

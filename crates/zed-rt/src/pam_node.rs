@@ -3,9 +3,10 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use crate::pam_monoid::{AugMonoid, combine_node_summary};
-use crate::pam_types::{PamBudget, PamError};
+use crate::pam_types::{PamBudget, PamBudgetAccount, PamError};
 
 /// Proven upper bound on heavy-first iterative drop stack depth (`S(63) = 2^64 - 1`).
 const MAX_DROP_STACK: usize = 64;
@@ -13,7 +14,7 @@ const MAX_DROP_STACK: usize = 64;
 /// Immutable/payload body of a [`PamNode`], physically byte-disjoint from `rc: u64`.
 pub(crate) struct PamBody<K, V, M: AugMonoid<K, V>> {
     pub(crate) size: u64,
-    pub(crate) budgeted: bool,
+    pub(crate) owner: Option<Arc<PamBudgetAccount>>,
     pub(crate) left: Option<NonNull<PamNode<K, V, M>>>,
     pub(crate) right: Option<NonNull<PamNode<K, V, M>>>,
     pub(crate) key: K,
@@ -173,14 +174,26 @@ pub(crate) fn record_reuse_opt(budget: &mut Option<&mut PamBudget>) {
 
 /// Allocates a `PamNode` taking ownership of `(key, val, left, right)`.
 ///
-/// On allocation failure, iteratively releases `left` and `right` so callers
-/// never leak memory under OOM conditions.
+/// On allocation failure, iteratively releases `left` and `right` cleanly.
 pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
     key: K,
     val: V,
     left: OptNode<K, V, M>,
     right: OptNode<K, V, M>,
     budget: &mut Option<&mut PamBudget>,
+) -> Result<NodePtr<K, V, M>, PamError> {
+    alloc_node_with(key, val, left, right, budget, alloc)
+}
+
+/// Allocates a `PamNode` using a caller-supplied allocator callback (enables
+/// deterministic null-return OOM verification without global allocator races).
+pub(crate) fn alloc_node_with<K, V, M: AugMonoid<K, V>>(
+    key: K,
+    val: V,
+    left: OptNode<K, V, M>,
+    right: OptNode<K, V, M>,
+    budget: &mut Option<&mut PamBudget>,
+    alloc_fn: unsafe fn(Layout) -> *mut u8,
 ) -> Result<NodePtr<K, V, M>, PamError> {
     let layout = Layout::new::<PamNode<K, V, M>>();
     if let Some(b) = budget.as_deref()
@@ -190,8 +203,6 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
         release_opt(right, budget);
         return Err(err);
     }
-    // Compute user monoid summary BEFORE allocating or charging budget while guarding
-    // owned children against callback unwinds.
     let (size, summary, left, right) = {
         let guard = ChildPairGuard {
             left,
@@ -208,12 +219,9 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
         let (l, r) = guard.disarm();
         (sz, sum, l, r)
     };
-    #[expect(
-        unsafe_code,
-        reason = "allocating a single PamNode via global allocator with non-zero Layout"
-    )]
-    // SAFETY: `PamNode` contains `rc: u64` and `size: u64`, so `layout.size() >= 16 > 0`.
-    let raw = unsafe { alloc(layout) };
+    #[expect(unsafe_code, reason = "allocating one PamNode with non-zero Layout")]
+    // SAFETY: `PamNode` contains `rc` and `size`, so `layout.size() >= 16 > 0`.
+    let raw = unsafe { alloc_fn(layout) };
     let Some(nn_u8) = NonNull::new(raw) else {
         release_opt(left, budget);
         release_opt(right, budget);
@@ -221,22 +229,16 @@ pub(crate) fn alloc_node<K, V, M: AugMonoid<K, V>>(
             bytes: layout.size(),
         });
     };
-    let budgeted = budget.is_some();
-    if let Some(b) = budget.as_deref_mut() {
-        b.record_alloc(layout.size());
-    }
+    let owner = budget.as_deref_mut().map(|b| b.charge_alloc(layout.size()));
     let ptr = nn_u8.cast::<PamNode<K, V, M>>();
-    #[expect(
-        unsafe_code,
-        reason = "initializing freshly allocated PamNode memory via ptr::write"
-    )]
+    #[expect(unsafe_code, reason = "initializing fresh PamNode via ptr::write")]
     // SAFETY: `ptr` is non-null, properly aligned for `PamNode`, and exclusively owned.
     unsafe {
         ptr.as_ptr().write(PamNode {
             rc: 1,
             body: PamBody {
                 size,
-                budgeted,
+                owner,
                 left,
                 right,
                 key,
@@ -339,7 +341,7 @@ pub(crate) struct UnpackedNode<K, V, M: AugMonoid<K, V>> {
 /// have already been detached, returning its owned `(key, val, left, right)`.
 pub(crate) fn unpack_unique_node<K, V, M: AugMonoid<K, V>>(
     ptr: NodePtr<K, V, M>,
-    budget: &mut Option<&mut PamBudget>,
+    _budget: &mut Option<&mut PamBudget>,
 ) -> UnpackedNode<K, V, M> {
     let layout = Layout::new::<PamNode<K, V, M>>();
     #[expect(
@@ -353,10 +355,8 @@ pub(crate) fn unpack_unique_node<K, V, M: AugMonoid<K, V>>(
         dealloc(ptr.as_ptr().cast::<u8>(), layout);
         val
     };
-    if node.body.budgeted
-        && let Some(b) = budget.as_deref_mut()
-    {
-        b.record_free(layout.size());
+    if let Some(owner) = node.body.owner {
+        owner.record_free(layout.size());
     }
     UnpackedNode {
         key: node.body.key,
@@ -374,7 +374,7 @@ pub(crate) fn unpack_unique_node<K, V, M: AugMonoid<K, V>>(
 /// never exceeds 63 for any binary tree representable in 64-bit memory.
 pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
     root: OptNode<K, V, M>,
-    budget: &mut Option<&mut PamBudget>,
+    _budget: &mut Option<&mut PamBudget>,
 ) {
     let Some(first) = root else {
         return;
@@ -384,16 +384,11 @@ pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
     let mut sp = 0usize;
     let mut cur = Some(first);
     while let Some(ptr) = cur {
-        #[expect(
-            unsafe_code,
-            reason = "decrementing PamNode.rc via raw field pointer without forming &mut PamBody"
-        )]
-        // SAFETY: `ptr` is an owned live `PamNode` reference with `rc >= 1`; raw field
-        // access to `rc` never invalidates outstanding `&PamBody` references on shared nodes.
+        #[expect(unsafe_code, reason = "raw PamNode.rc decrement disjoint from PamBody")]
+        // SAFETY: `ptr` is live with `rc >= 1`; `rc` never aliases `&PamBody`.
         let should_free = unsafe {
             let rc_ptr = &raw mut (*ptr.as_ptr()).rc;
             if *rc_ptr == u64::MAX {
-                // Saturated RC is immortal: never decrement to avoid premature free.
                 false
             } else if *rc_ptr > 1 {
                 *rc_ptr -= 1;
@@ -409,17 +404,16 @@ pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
         }
         #[expect(
             unsafe_code,
-            reason = "dropping owned payload of rc == 0 PamNode and deallocating backing block"
+            reason = "taking owned payload of rc == 0 PamNode before dealloc"
         )]
-        // SAFETY: `rc` just reached 0 so no other reference exists; `ptr::read` takes
-        // ownership of `(key, val, summary, left, right)` before `dealloc`.
-        let (budgeted, left, right) = unsafe {
+        // SAFETY: `rc` just reached 0 so no other reference exists; `ptr::read` moves payload before `dealloc`.
+        let (owner, left, right) = unsafe {
             let owned = ptr.as_ptr().read();
             dealloc(ptr.as_ptr().cast::<u8>(), layout);
-            (owned.body.budgeted, owned.body.left, owned.body.right)
+            (owned.body.owner, owned.body.left, owned.body.right)
         };
-        if budgeted && let Some(b) = budget.as_deref_mut() {
-            b.record_free(layout.size());
+        if let Some(acct) = owner {
+            acct.record_free(layout.size());
         }
         cur = match (left, right) {
             (None, None) => pop_stack(&stack, &mut sp),

@@ -47,14 +47,12 @@ static MEASUREMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) struct MeasurementGuard;
 
 impl MeasurementGuard {
-    pub(crate) fn acquire(name: &str) -> Result<Self, BenchError> {
+    pub(crate) fn acquire() -> Result<Self, BenchError> {
         if MEASUREMENT_ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(BenchError::ConcurrentMeasurement {
-                name: name.to_owned(),
-            });
+            return Err(BenchError::ConcurrentMeasurement);
         }
         Ok(Self)
     }
@@ -203,7 +201,7 @@ pub struct ThreadSample {
 ///
 /// Returns `(output, sample)` so the caller drops `output` outside measurement.
 pub fn measure_with_threads<R>(run: impl FnOnce() -> R) -> Result<(R, ThreadSample), BenchError> {
-    let _guard = MeasurementGuard::acquire("measure_with_threads")?;
+    let _guard = MeasurementGuard::acquire()?;
     let mut pmu = PmuSession::open(true);
     let b0 = allocated_bytes();
     let enabled = pmu.enable();
@@ -241,8 +239,8 @@ pub fn check_scaling_with_threads<I, R>(
     mut setup: impl FnMut(usize) -> I,
     mut run: impl FnMut(&I) -> R,
 ) -> Result<ScalingReport, BenchError> {
+    let _guard = MeasurementGuard::acquire()?;
     let large_n = validate_scale_size(name, n)?;
-    let _guard = MeasurementGuard::acquire(name)?;
     let small_input = setup(n);
     let large_input = setup(large_n);
     let reps = runs.max(1);

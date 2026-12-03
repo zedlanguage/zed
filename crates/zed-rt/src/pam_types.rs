@@ -2,6 +2,8 @@
 //! comparators, and explicit allocation budget for PAM trees.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use thiserror::Error;
 
@@ -252,26 +254,87 @@ pub struct PamStats {
     pub peak_live_bytes: u64,
 }
 
+/// Shared atomic accounting ledger owned jointly by a [`PamBudget`] and every
+/// live [`crate::pam_node::PamNode`] allocated under it.
+///
+/// Guarantees that freeing a node—whether through ordinary `Drop` or through
+/// `drop_budgeted` with a different budget—always credits its true originating
+/// budget and never deducts from an unrelated budget.
+#[derive(Debug, Default)]
+pub(crate) struct PamBudgetAccount {
+    live_nodes: AtomicU64,
+    live_bytes: AtomicU64,
+    total_allocs: AtomicU64,
+    total_frees: AtomicU64,
+    total_reuses: AtomicU64,
+    peak_live_bytes: AtomicU64,
+}
+
+impl PamBudgetAccount {
+    #[inline]
+    fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn stats(&self) -> PamStats {
+        PamStats {
+            live_nodes: self.live_nodes.load(AtomicOrdering::Relaxed),
+            live_bytes: self.live_bytes.load(AtomicOrdering::Relaxed),
+            total_allocs: self.total_allocs.load(AtomicOrdering::Relaxed),
+            total_frees: self.total_frees.load(AtomicOrdering::Relaxed),
+            total_reuses: self.total_reuses.load(AtomicOrdering::Relaxed),
+            peak_live_bytes: self.peak_live_bytes.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_alloc(&self, bytes: usize) {
+        let b_u64 = bytes as u64;
+        self.live_nodes.fetch_add(1, AtomicOrdering::Relaxed);
+        let next_live = self
+            .live_bytes
+            .fetch_add(b_u64, AtomicOrdering::Relaxed)
+            .saturating_add(b_u64);
+        self.total_allocs.fetch_add(1, AtomicOrdering::Relaxed);
+        self.peak_live_bytes
+            .fetch_max(next_live, AtomicOrdering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_free(&self, bytes: usize) {
+        self.live_nodes.fetch_sub(1, AtomicOrdering::Relaxed);
+        self.live_bytes
+            .fetch_sub(bytes as u64, AtomicOrdering::Relaxed);
+        self.total_frees.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_reuse(&self) {
+        self.total_reuses.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
 /// Explicit, zero-global-state allocation budget and Perceus reuse meter for PAM trees.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// Nodes allocated under a [`PamBudget`] retain a lightweight reference to its
+/// originating accounting ledger, so ordinary [`Drop`] automatically reclaims
+/// budget capacity and `drop_budgeted(&mut other)` can never deduct from an
+/// unrelated budget.
+#[derive(Clone, Debug, Default)]
 pub struct PamBudget {
-    stats: PamStats,
+    account: Option<Arc<PamBudgetAccount>>,
+    unattached_reuses: u64,
     max_live_bytes: Option<u64>,
 }
 
 impl PamBudget {
-    /// Creates an unbounded PAM statistics tracker.
+    /// Creates an unbounded PAM statistics tracker with zero heap allocation.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            stats: PamStats {
-                live_nodes: 0,
-                live_bytes: 0,
-                total_allocs: 0,
-                total_frees: 0,
-                total_reuses: 0,
-                peak_live_bytes: 0,
-            },
+            account: None,
+            unattached_reuses: 0,
             max_live_bytes: None,
         }
     }
@@ -286,8 +349,14 @@ impl PamBudget {
 
     /// Returns current allocation and reuse statistics.
     #[must_use]
-    pub const fn stats(&self) -> PamStats {
-        self.stats
+    pub fn stats(&self) -> PamStats {
+        match &self.account {
+            Some(acct) => acct.stats(),
+            None => PamStats {
+                total_reuses: self.unattached_reuses,
+                ..PamStats::default()
+            },
+        }
     }
 
     /// Returns the configured live-byte ceiling, if any.
@@ -299,8 +368,12 @@ impl PamBudget {
     #[inline]
     pub(crate) fn check_alloc(&self, bytes: usize) -> Result<(), PamError> {
         let b_u64 = bytes as u64;
+        let cur = self
+            .account
+            .as_deref()
+            .map_or(0, PamBudgetAccount::live_bytes);
         if let Some(limit) = self.max_live_bytes
-            && self.stats.live_bytes.saturating_add(b_u64) > limit
+            && cur.saturating_add(b_u64) > limit
         {
             return Err(PamError::OutOfMemory { bytes });
         }
@@ -308,25 +381,25 @@ impl PamBudget {
     }
 
     #[inline]
-    pub(crate) fn record_alloc(&mut self, bytes: usize) {
-        let b_u64 = bytes as u64;
-        self.stats.live_nodes = self.stats.live_nodes.saturating_add(1);
-        self.stats.live_bytes = self.stats.live_bytes.saturating_add(b_u64);
-        self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
-        if self.stats.live_bytes > self.stats.peak_live_bytes {
-            self.stats.peak_live_bytes = self.stats.live_bytes;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn record_free(&mut self, bytes: usize) {
-        self.stats.live_nodes = self.stats.live_nodes.saturating_sub(1);
-        self.stats.live_bytes = self.stats.live_bytes.saturating_sub(bytes as u64);
-        self.stats.total_frees = self.stats.total_frees.saturating_add(1);
+    pub(crate) fn charge_alloc(&mut self, bytes: usize) -> Arc<PamBudgetAccount> {
+        let acct = self.account.get_or_insert_with(|| {
+            let fresh = Arc::new(PamBudgetAccount::default());
+            fresh
+                .total_reuses
+                .store(self.unattached_reuses, AtomicOrdering::Relaxed);
+            self.unattached_reuses = 0;
+            fresh
+        });
+        acct.record_alloc(bytes);
+        Arc::clone(acct)
     }
 
     #[inline]
     pub(crate) fn record_reuse(&mut self) {
-        self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
+        if let Some(acct) = &self.account {
+            acct.record_reuse();
+        } else {
+            self.unattached_reuses = self.unattached_reuses.saturating_add(1);
+        }
     }
 }

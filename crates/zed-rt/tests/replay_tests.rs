@@ -1,10 +1,17 @@
 //! Deterministic record, binary codec, bit-identical replay, divergence detection,
-//! corrupt-log fuzzing, and `MainLimits::max_wall_ns` replay tests for `zed-rt` (`R1-03b`).
+//! corrupt-log fuzzing, and `MainLimits::max_wall_ns` replay tests for `zed-rt`.
 
 use zed_rt::{
     ClockReading, MainLimits, MemoryPortHost, PortCaps, PortError, RecordingHost, ReplayEvent,
     ReplayHost, ReplayLog, RtContext, RtPortHost, Word, builtin_atom,
 };
+
+fn sample_caps() -> Result<PortCaps, PortError> {
+    PortCaps::stdio()
+        .with_clock(true)
+        .allow_read("cfg")?
+        .allow_write("out")
+}
 
 fn run_sample_workload(host: &mut dyn RtPortHost) -> Result<(String, ClockReading), PortError> {
     let line1 = host.stdin_read_line()?.unwrap_or_default();
@@ -25,37 +32,33 @@ fn run_sample_workload(host: &mut dyn RtPortHost) -> Result<(String, ClockReadin
     Ok((msg, clock))
 }
 
-#[test]
-fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
-    let caps = PortCaps::stdio()
-        .with_clock(true)
-        .allow_read("cfg")
-        .unwrap()
-        .allow_write("out")
-        .unwrap();
+fn record_sample_execution()
+-> Result<(PortCaps, MemoryPortHost, ReplayLog, String, ClockReading), PortError> {
+    let caps = sample_caps()?;
     let mem = MemoryPortHost::new(caps.clone())
         .with_stdin("zed-user\n")
-        .with_file("cfg/app.txt", b"v1")
-        .unwrap()
+        .with_file("cfg/app.txt", b"v1")?
         .with_clock(9_000_000, 42_000, 1_000);
-
-    // 1. Record execution.
     let mut recorder = RecordingHost::new(mem);
     assert!(recorder.caps().clock);
     assert_eq!(recorder.monotonic_ns_unchecked(), 42_000);
-    let (msg1, clk1) = run_sample_workload(&mut recorder).unwrap();
+    let (msg, clk) = run_sample_workload(&mut recorder)?;
     assert!(recorder.log().len() == 8 && !recorder.log().is_empty());
-    assert_eq!(recorder.inner().stdout_str().unwrap(), msg1);
+    assert_eq!(recorder.inner().stdout_str(), Ok(msg.as_str()));
     let (orig_mem, log) = recorder.into_parts();
+    Ok((caps, orig_mem, log, msg, clk))
+}
 
-    // 2. Lossless binary serialize -> deserialize round-trip.
+#[test]
+fn replay_log_record_codec_and_bit_identical_offline_replay() {
+    let (caps, orig_mem, log, msg1, clk1) = record_sample_execution().unwrap();
+
     let encoded = log.encode();
     let decoded = ReplayLog::decode(&encoded).unwrap();
     assert_eq!(decoded, log);
     assert_eq!(decoded.events(), log.events());
 
-    // 3. Bit-identical offline replay.
-    let mut replay = ReplayHost::new(caps.clone(), decoded.clone());
+    let mut replay = ReplayHost::new(caps, decoded);
     assert!(replay.caps().clock);
     let (msg2, clk2) = run_sample_workload(&mut replay).unwrap();
     assert_eq!(msg2, msg1);
@@ -70,9 +73,13 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
     );
     assert_eq!(replay.finish(), Ok(()));
     assert!(replay.stdin_read_line().is_err());
+}
 
-    // 4. Divergence detection across every operation & unfinished log.
-    let mut early = ReplayHost::new(caps.clone(), decoded.clone());
+#[test]
+fn replay_host_detects_divergence_across_all_port_operations() {
+    let (caps, _, log, _, clk1) = record_sample_execution().unwrap();
+
+    let mut early = ReplayHost::new(caps.clone(), log);
     assert!(matches!(
         early.finish(),
         Err(PortError::ReplayMismatch { index: 0, .. })
@@ -81,6 +88,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         early.clock_now().unwrap_err().to_atom(),
         Word::atom(builtin_atom::REPLAY_MISMATCH)
     );
+
     let mut wrong_stdin = ReplayHost::new(
         caps.clone(),
         ReplayLog::from_events(vec![ReplayEvent::ClockNow(clk1)]),
@@ -89,6 +97,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         wrong_stdin.stdin_read_line(),
         Err(PortError::ReplayMismatch { index: 0, .. })
     ));
+
     let mut wrong_stdout = ReplayHost::new(
         caps.clone(),
         ReplayLog::from_events(vec![ReplayEvent::StdoutWrite {
@@ -99,6 +108,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         wrong_stdout.stdout_write(b"diverged"),
         Err(PortError::ReplayMismatch { index: 0, .. })
     ));
+
     let mut wrong_stderr = ReplayHost::new(
         caps.clone(),
         ReplayLog::from_events(vec![ReplayEvent::StderrWrite {
@@ -109,6 +119,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         wrong_stderr.stderr_write(b"e2"),
         Err(PortError::ReplayMismatch { index: 0, .. })
     ));
+
     let mut wrong_fread = ReplayHost::new(
         caps.clone(),
         ReplayLog::from_events(vec![ReplayEvent::FileRead {
@@ -120,6 +131,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         wrong_fread.file_read("cfg/b.txt"),
         Err(PortError::ReplayMismatch { index: 0, .. })
     ));
+
     let mut wrong_fwrite = ReplayHost::new(
         caps,
         ReplayLog::from_events(vec![ReplayEvent::FileWrite {
@@ -131,8 +143,12 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         wrong_fwrite.file_write("out/a.txt", b"bad"),
         Err(PortError::ReplayMismatch { index: 0, .. })
     ));
+}
 
-    // 4b. Denied capabilities on RecordingHost & ReplayHost + non-NotFound inner error forwarding.
+#[test]
+fn recording_and_replay_hosts_enforce_denied_capabilities_and_forward_inner_errors() {
+    let (_, _, log, _, _) = record_sample_execution().unwrap();
+
     let mut rec_deny = RecordingHost::new(MemoryPortHost::new(PortCaps::deny_all()));
     assert!(rec_deny.stdin_read_line().is_err());
     assert!(rec_deny.stdout_write(b"x").is_err());
@@ -140,7 +156,8 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
     assert!(rec_deny.file_read("cfg/a").is_err());
     assert!(rec_deny.file_write("out/a", b"x").is_err());
     assert!(rec_deny.clock_now().is_err());
-    let mut rep_deny = ReplayHost::new(PortCaps::deny_all(), decoded);
+
+    let mut rep_deny = ReplayHost::new(PortCaps::deny_all(), log);
     assert!(rep_deny.stdin_read_line().is_err());
     assert!(rep_deny.stdout_write(b"x").is_err());
     assert!(rep_deny.stderr_write(b"x").is_err());
@@ -148,6 +165,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
     assert!(rep_deny.file_write("out/a", b"x").is_err());
     assert!(rep_deny.clock_now().is_err());
     assert_eq!(rep_deny.file_bytes("../bad"), None);
+
     let mut rec_err_wrap = RecordingHost::new(ReplayHost::new(
         PortCaps::deny_all().allow_read("cfg").unwrap(),
         ReplayLog::new(),
@@ -156,12 +174,18 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         rec_err_wrap.file_read("cfg/a"),
         Err(PortError::ReplayMismatch { .. })
     ));
+}
 
-    // 5. Exhaustive prefix-truncation & corrupt binary log rejection (zero panics).
+#[test]
+fn replay_log_decoder_rejects_every_prefix_truncation_and_corrupt_header() {
+    let (_, _, log, _, _) = record_sample_execution().unwrap();
+    let encoded = log.encode();
+
     for cut in 0..encoded.len() {
         let err = ReplayLog::decode(&encoded[..cut]).unwrap_err();
         assert_eq!(err.to_atom(), Word::atom(builtin_atom::REPLAY_MISMATCH));
     }
+
     let mut trailing = encoded;
     trailing.push(0);
     let bad_magic = b"BADMAGIC\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
@@ -182,10 +206,13 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         let err = ReplayLog::decode(corrupt).unwrap_err();
         assert_eq!(err.to_atom(), Word::atom(builtin_atom::REPLAY_MISMATCH));
     }
+}
 
-    // 6. Replay determinism under MainLimits::max_wall_ns with non-zero initial monotonic_ns.
+#[test]
+fn replay_preserves_main_limits_max_wall_ns_with_nonzero_initial_monotonic_clock() {
     let wall_limits = MainLimits::unbounded().with_wall_ns(1_000);
     let clk_caps = PortCaps::deny_all().with_clock(true);
+
     let rec_mem = MemoryPortHost::new(clk_caps.clone()).with_clock(5_000_000, 50_000, 200);
     let mut rec_ctx =
         RtContext::with_main_limits(wall_limits).with_ports(Box::new(RecordingHost::new(rec_mem)));
@@ -193,6 +220,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
         let _ = rec_ctx.ports_mut().unwrap().clock_now().unwrap();
         assert_eq!(rec_ctx.check_limits(1), Ok(()));
     }
+
     let mut rec_direct = RecordingHost::new(
         MemoryPortHost::new(clk_caps.clone()).with_clock(5_000_000, 50_000, 200),
     );
@@ -201,6 +229,7 @@ fn replay_log_record_codec_bit_identical_replay_and_mismatch_detection() {
     }
     let (_, wall_log) = rec_direct.into_parts();
     let wall_decoded = ReplayLog::decode(&wall_log.encode()).unwrap();
+
     let mut rep_ctx = RtContext::with_main_limits(wall_limits)
         .with_ports(Box::new(ReplayHost::new(clk_caps, wall_decoded)));
     for _ in 0..3 {

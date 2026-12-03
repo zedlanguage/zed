@@ -142,14 +142,11 @@ pub enum BenchError {
         /// Benchmark name.
         name: String,
     },
-    /// Another scaling measurement is already running concurrently in this process (`S1-07`).
+    /// Another scaling measurement is already running concurrently in this process.
     #[error(
-        "benchmark `{name}` detected concurrent measurement in the same process (run scaling tests with --test-threads=1)"
+        "detected concurrent measurement in the same process (run scaling tests with --test-threads=1)"
     )]
-    ConcurrentMeasurement {
-        /// Benchmark name.
-        name: String,
-    },
+    ConcurrentMeasurement,
     /// Throughput logical unit count (`count_small` or `count_large`) was zero.
     #[error(
         "benchmark `{name}` throughput requires positive unit counts (got small={count_small}, large={count_large})"

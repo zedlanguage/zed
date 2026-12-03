@@ -413,8 +413,8 @@ pub fn check_scaling<I, R>(
     mut setup: impl FnMut(usize) -> I,
     mut run: impl FnMut(&I) -> R,
 ) -> Result<ScalingReport, BenchError> {
+    let _guard = MeasurementGuard::acquire()?;
     let large_n = validate_scale_size(name, n)?;
-    let _guard = MeasurementGuard::acquire(name)?;
     let small_input = setup(n);
     let large_input = setup(large_n);
     let reps = runs.max(1);
@@ -455,8 +455,8 @@ pub fn check_scaling_fresh<I, R>(
     mut setup: impl FnMut(usize) -> I,
     mut run: impl FnMut(I) -> R,
 ) -> Result<ScalingReport, BenchError> {
+    let _guard = MeasurementGuard::acquire()?;
     let large_n = validate_scale_size(name, n)?;
-    let _guard = MeasurementGuard::acquire(name)?;
     let reps = runs.max(1);
 
     let small_samples = best_sample_fresh(n, reps, &mut setup, &mut run);
@@ -480,8 +480,8 @@ pub fn check_scaling_three_point<I, R>(
     mut setup: impl FnMut(usize) -> I,
     mut run: impl FnMut(&I) -> R,
 ) -> Result<ThreePointReport, BenchError> {
+    let _guard = MeasurementGuard::acquire()?;
     let (n2, n3) = validate_three_point_sizes(name, n)?;
-    let _guard = MeasurementGuard::acquire(name)?;
     let in1 = setup(n);
     let in2 = setup(n2);
     let in3 = setup(n3);

@@ -63,6 +63,8 @@ mod pam_join3;
 pub mod pam_monoid;
 mod pam_mutate;
 mod pam_node;
+#[cfg(test)]
+mod pam_node_tests;
 pub mod pam_ops;
 mod pam_scan;
 mod pam_split;
@@ -144,8 +146,8 @@ pub use pam::{
     RegionPolicy, StdOrd, WB_DELTA, WB_GAMMA, WordOrder, is_wb_balanced,
 };
 pub use pam_monoid::{
-    AsF64, AsI64, AugMonoid, CanonicalF64Sum, ExactF64Acc, ExactF64Sum, MinMax, PairMonoid,
-    SizeOnly, SumI64,
+    AsF64, AsI64, AugMonoid, CanonicalF64Sum, CheckedExactF64Sum, CheckedSumI64, ExactF64Acc,
+    ExactF64Sum, MinMax, NumericWordError, PairMonoid, SizeOnly, SumI64, TryAsF64, TryAsI64,
 };
 pub use par_fold::{
     F64ReduceOp, NeumaierPair, ScanKind, f64_max_ieee, f64_min_ieee, par_fold_canonical_tree,
@@ -168,7 +170,8 @@ pub use patch::{
     patch_pvec_owned, splice_pvec_owned,
 };
 pub use ports::{
-    ClockReading, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost, normalize_port_path,
+    ClockReading, DurableWrite, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost,
+    normalize_port_path,
 };
 pub use range::RangeIter;
 pub use record::RecordField;

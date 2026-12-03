@@ -602,3 +602,165 @@ fn pam_seq_concat_64x_doubling_overflow_returns_typed_error_with_zero_leaks() ->
         Ok(())
     }
 }
+
+#[test]
+fn pam_split_interior_suffix_short_circuits_trailing_run_allocations() -> TestRes {
+    // 1,023 even keys -> perfect balanced height-10 tree with root key 1022.
+    let tree: PamTree<i64, i64, SizeOnly> =
+        PamTree::from_sorted((0..1023usize).map(|i| (i as i64 * 2, i as i64)))?;
+
+    // Out-of-range missed splits allocate zero nodes (whole tree retained in place).
+    let mut b_oob = PamBudget::new();
+    let (l_lo, v_lo, r_lo) =
+        tree.share()?
+            .split_by_budgeted(&StdOrd, &-1, &mut Some(&mut b_oob))?;
+    assert!(l_lo.is_empty() && v_lo.is_none() && r_lo.len() == 1023);
+    let (l_hi, v_hi, r_hi) =
+        tree.share()?
+            .split_by_budgeted(&StdOrd, &9999, &mut Some(&mut b_oob))?;
+    assert!(l_hi.len() == 1023 && v_hi.is_none() && r_hi.is_empty());
+    assert_eq!(
+        b_oob.stats().total_allocs,
+        0,
+        "out-of-range missed splits must reuse the intact tree with zero node allocations"
+    );
+    drop((l_lo, r_lo, l_hi, r_hi));
+
+    // Interior missed key `1021` descends left from root `1022`, then right 9 times
+    // (`run_len == 9`, `last_dir == Greater`): trimming the intact trailing run skips ALL 9
+    // left-side allocations (only the 1 right-side frame `1022` rebalances down depth-9 right
+    // subtree = 9 allocs, strictly less than adjacent hit key `1020` which must also rebuild
+    // its 8-node left spine = 17 allocs, and half of untrimmed 18 allocs).
+    let mut b_hit_l = PamBudget::new();
+    let (hl, hv, hr) = tree
+        .share()?
+        .split_by_budgeted(&StdOrd, &1020, &mut Some(&mut b_hit_l))?;
+    assert_eq!(hv, Some(510));
+    let hit_left_allocs = b_hit_l.stats().total_allocs;
+    drop((hl, hr));
+
+    let mut b_left = PamBudget::new();
+    let (ll, vl, rl) = tree
+        .share()?
+        .split_by_budgeted(&StdOrd, &1021, &mut Some(&mut b_left))?;
+    assert!(vl.is_none());
+    assert_eq!(ll.len(), 511);
+    assert_eq!(rl.len(), 512);
+    assert_eq!(ll.check_invariants_by(&StdOrd), Ok(()));
+    assert_eq!(rl.check_invariants_by(&StdOrd), Ok(()));
+    let miss_left_allocs = b_left.stats().total_allocs;
+    assert_eq!(
+        miss_left_allocs, 9,
+        "interior Greater-run suffix must reuse intact left subtree (9 right-rebalance allocs only)"
+    );
+    assert!(
+        miss_left_allocs + 6 <= hit_left_allocs,
+        "trimmed missed split ({miss_left_allocs}) must save >= 6 allocs vs adjacent hit ({hit_left_allocs})"
+    );
+    drop((ll, rl));
+
+    // Symmetric interior missed key `1023` descends right from root `1022`, then left 9 times
+    // (`run_len == 9`, `last_dir == Less`), saving all 9 right-side spine allocations vs hit `1024`.
+    let mut b_hit_r = PamBudget::new();
+    let (h2l, h2v, h2r) =
+        tree.share()?
+            .split_by_budgeted(&StdOrd, &1024, &mut Some(&mut b_hit_r))?;
+    assert_eq!(h2v, Some(512));
+    let hit_right_allocs = b_hit_r.stats().total_allocs;
+    drop((h2l, h2r));
+
+    let mut b_right = PamBudget::new();
+    let (lr, vr, rr) = tree
+        .share()?
+        .split_by_budgeted(&StdOrd, &1023, &mut Some(&mut b_right))?;
+    assert!(vr.is_none());
+    assert_eq!(lr.len(), 512);
+    assert_eq!(rr.len(), 511);
+    assert_eq!(lr.check_invariants_by(&StdOrd), Ok(()));
+    assert_eq!(rr.check_invariants_by(&StdOrd), Ok(()));
+    let miss_right_allocs = b_right.stats().total_allocs;
+    assert_eq!(
+        miss_right_allocs, 9,
+        "interior Less-run suffix must reuse intact right subtree (9 left-rebalance allocs only)"
+    );
+    assert!(
+        miss_right_allocs + 6 <= hit_right_allocs,
+        "trimmed missed split ({miss_right_allocs}) must save >= 6 allocs vs adjacent hit ({hit_right_allocs})"
+    );
+    drop((lr, rr));
+    Ok(())
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "test exercises unsafe raw-Word RtHeap PMap algebra and refcount release"
+)]
+fn pmap_trim_missed_avl_split_avoids_node_rebuilds_on_disjoint_and_interior_misses() -> TestRes {
+    let mut heap = RtHeap::new();
+    let even_entries: Vec<(Word, Word)> = (0..1023i64)
+        .map(|i| (Word::int(i * 2), Word::int(i)))
+        .collect();
+    // SAFETY: All PMap words belong exclusively to `heap` and are released before returning.
+    unsafe {
+        let big = heap.alloc_pmap(&even_entries)?;
+
+        // Out-of-range disjoint singletons (`-1` below min, `9999` above max):
+        // `pmap_diff` and `pmap_intersect` allocate strictly 1 object (the PMap wrapper) and 0 PMapNodes.
+        let lo_single = heap.alloc_pmap(&[(Word::int(-1), Word::int(0))])?;
+        let hi_single = heap.alloc_pmap(&[(Word::int(9999), Word::int(0))])?;
+        for disjoint in [lo_single, hi_single] {
+            let allocs_before = heap.stats().total_allocs;
+            let diff = heap.pmap_diff(big, disjoint)?;
+            let diff_allocs = heap.stats().total_allocs - allocs_before;
+            assert_eq!(
+                diff_allocs, 1,
+                "out-of-range disjoint pmap_diff must allocate only 1 PMap wrapper (0 PMapNodes)"
+            );
+            assert_eq!(heap.pmap_len(diff)?, 1023);
+
+            let allocs_before = heap.stats().total_allocs;
+            let inter = heap.pmap_intersect(big, disjoint)?;
+            let inter_allocs = heap.stats().total_allocs - allocs_before;
+            assert_eq!(
+                inter_allocs, 1,
+                "out-of-range disjoint pmap_intersect must allocate only 1 PMap wrapper (0 PMapNodes)"
+            );
+            assert_eq!(heap.pmap_len(inter)?, 0);
+
+            heap.dec_rc(diff)?;
+            heap.dec_rc(inter)?;
+        }
+
+        // Interior missed keys (`1021` vs adjacent hit `1020`, and `1023` vs adjacent hit `1024`)
+        // on a height-10 AVL tree: `trim_missed_avl_split` skips rebuilding the 9-node trailing
+        // monotonic spine, saving >= 6 PMapNode allocations compared to an untrimmed split/hit.
+        for (miss_key, hit_key) in [(1021i64, 1020i64), (1023i64, 1024i64)] {
+            let hit = heap.alloc_pmap(&[(Word::int(hit_key), Word::int(0))])?;
+            let before_hit = heap.stats().total_allocs;
+            let diff_hit = heap.pmap_diff(big, hit)?;
+            let hit_allocs = heap.stats().total_allocs - before_hit;
+            assert_eq!(heap.pmap_len(diff_hit)?, 1022);
+            heap.dec_rc(diff_hit)?;
+            heap.dec_rc(hit)?;
+
+            let miss = heap.alloc_pmap(&[(Word::int(miss_key), Word::int(0))])?;
+            let before_miss = heap.stats().total_allocs;
+            let diff_miss = heap.pmap_diff(big, miss)?;
+            let miss_allocs = heap.stats().total_allocs - before_miss;
+            assert_eq!(heap.pmap_len(diff_miss)?, 1023);
+            assert!(
+                miss_allocs + 6 <= hit_allocs,
+                "interior missed pmap_diff(pivot={miss_key}) allocated {miss_allocs} objects, expected >= 6 fewer than adjacent hit {hit_key} ({hit_allocs})"
+            );
+            heap.dec_rc(diff_miss)?;
+            heap.dec_rc(miss)?;
+        }
+
+        heap.dec_rc(lo_single)?;
+        heap.dec_rc(hi_single)?;
+        heap.dec_rc(big)?;
+    }
+    assert_eq!(heap.live_objects(), 0);
+    Ok(())
+}

@@ -1,5 +1,5 @@
 //! Capability-denial, path-isolation, symlink-sandbox, `MemoryPortHost`, and
-//! `StdPortHost` tests for `zed-rt` (`R1-03b`).
+//! `StdPortHost` tests for `zed-rt`.
 
 use std::io::Cursor;
 
@@ -9,8 +9,7 @@ use zed_rt::{
 };
 
 #[test]
-fn port_caps_path_isolation_memory_host_and_std_host() {
-    // Path normalization & traversal rejection.
+fn port_path_normalization_and_traversal_rejection() {
     assert_eq!(normalize_port_path("/"), Ok("/".to_owned()));
     assert_eq!(normalize_port_path("."), Ok(".".to_owned()));
     assert_eq!(normalize_port_path("./a//b/."), Ok("a/b".to_owned()));
@@ -29,8 +28,10 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
         let err = normalize_port_path(bad).unwrap_err();
         assert_eq!(err.to_atom(), Word::atom(builtin_atom::PERMISSION_DENIED));
     }
+}
 
-    // Deny-all rejects every port operation deterministically.
+#[test]
+fn port_caps_deny_all_and_segment_boundary_prefix_isolation() {
     let mut denied = MemoryPortHost::new(PortCaps::deny_all())
         .with_stdin("line\n")
         .with_file("work/a.txt", b"ok")
@@ -78,7 +79,6 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
         })
     ));
 
-    // Directory prefix grants enforce segment boundaries (never match sibling prefixes).
     let caps = PortCaps::stdio()
         .with_clock(true)
         .allow_read("work")
@@ -116,8 +116,16 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
             .check_read_path("/abs")
             .is_err()
     );
+}
 
-    // MemoryPortHost line endings (\r\n, \n, trailing no-LF, EOF), invalid UTF-8, files, clock.
+#[test]
+fn memory_port_host_stdio_files_utf8_and_clock() {
+    let caps = PortCaps::stdio()
+        .with_clock(true)
+        .allow_read("work")
+        .unwrap()
+        .allow_write("work/out")
+        .unwrap();
     let mut mem = MemoryPortHost::new(caps)
         .with_stdin("first\r\nsecond\nlast")
         .with_file("work/in.txt", b"hello")
@@ -140,6 +148,7 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
     );
     mem.file_write("work/out/res.txt", b"written").unwrap();
     assert_eq!(mem.file_bytes("work/out/res.txt"), Some(&b"written"[..]));
+    assert_eq!(mem.file_bytes("../escape"), None);
     assert_eq!(
         mem.clock_now().unwrap(),
         ClockReading {
@@ -161,9 +170,40 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
         bad_stdin.stdin_read_line().unwrap_err().to_atom(),
         Word::atom(builtin_atom::IO_ERROR)
     );
+    assert!(
+        MemoryPortHost::new(PortCaps::deny_all())
+            .with_file("../bad", b"x")
+            .is_err()
+    );
+}
 
-    // StdPortHost capability checks, clock, and real filesystem round-trip in temp dir.
-    let tmp_dir = std::env::temp_dir().join(format!("zed_rt_std_host_{}", std::process::id()));
+#[test]
+fn std_port_host_read_line_from_handles_crlf_lf_eof_and_bad_utf8() {
+    let mut cur = Cursor::new(b"one\r\ntwo\n".as_slice());
+    assert_eq!(
+        StdPortHost::read_line_from(&mut cur).unwrap().as_deref(),
+        Some("one")
+    );
+    assert_eq!(
+        StdPortHost::read_line_from(&mut cur).unwrap().as_deref(),
+        Some("two")
+    );
+    assert_eq!(StdPortHost::read_line_from(&mut cur).unwrap(), None);
+    let mut bad_cur = Cursor::new([0xffu8, b'\n'].as_slice());
+    assert!(matches!(
+        StdPortHost::read_line_from(&mut bad_cur),
+        Err(PortError::Io {
+            op: "stdin.read_line",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn std_port_host_filesystem_roundtrip_permissions_and_single_file_grants() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zed_rt_std_host_roundtrip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let dir_str = tmp_dir.to_string_lossy().into_owned();
     let file_path = format!("{dir_str}/probe.txt");
@@ -191,11 +231,11 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
     let t2 = std_host.clock_now().unwrap();
     assert!(t2.monotonic_ns >= t1.monotonic_ns);
     assert!(t1.wall_ns > 0);
-    // Reading a directory maps to PortError::Io; writing a read-only file maps to PermissionDenied.
     assert!(matches!(
         std_host.file_read(&dir_str),
         Err(PortError::Io { .. })
     ));
+
     let orig_perms = std::fs::metadata(&file_path).unwrap().permissions();
     let mut ro = orig_perms.clone();
     ro.set_readonly(true);
@@ -205,40 +245,14 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
         Err(PortError::PermissionDenied { .. })
     ));
     std::fs::set_permissions(&file_path, orig_perms).unwrap();
+
     let mut std_denied = StdPortHost::new(PortCaps::deny_all());
     assert!(std_denied.stdout_write(b"x").is_err());
     assert!(std_denied.stderr_write(b"x").is_err());
     assert!(std_denied.file_read(&file_path).is_err());
     assert!(std_denied.file_write(&file_path, b"x").is_err());
     assert!(std_denied.clock_now().is_err());
-    assert_eq!(mem.file_bytes("../escape"), None);
 
-    // StdPortHost::read_line_from helper covers CRLF, LF, EOF, and invalid UTF-8.
-    let mut cur = Cursor::new(b"one\r\ntwo\n".as_slice());
-    assert_eq!(
-        StdPortHost::read_line_from(&mut cur).unwrap().as_deref(),
-        Some("one")
-    );
-    assert_eq!(
-        StdPortHost::read_line_from(&mut cur).unwrap().as_deref(),
-        Some("two")
-    );
-    assert_eq!(StdPortHost::read_line_from(&mut cur).unwrap(), None);
-    let mut bad_cur = Cursor::new([0xffu8, b'\n'].as_slice());
-    assert!(matches!(
-        StdPortHost::read_line_from(&mut bad_cur),
-        Err(PortError::Io {
-            op: "stdin.read_line",
-            ..
-        })
-    ));
-
-    assert!(
-        MemoryPortHost::new(PortCaps::deny_all())
-            .with_file("../bad", b"x")
-            .is_err()
-    );
-    // Single non-existent file grant works cleanly on write; missing/non-dir parents return errors.
     let single_new = format!("{dir_str}/single_new.txt");
     let mut single_host = StdPortHost::new(
         PortCaps::deny_all()
@@ -257,63 +271,80 @@ fn port_caps_path_isolation_memory_host_and_std_host() {
         std_host.file_write(&format!("{file_path}/not_a_dir"), b"x"),
         Err(PortError::Io { .. })
     ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
 
-    // Unix symlink escape attempts (file symlink, dangling symlink, dir symlink) are blocked.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let outside = std::env::temp_dir().join(format!("zed_rt_outside_{}", std::process::id()));
-        std::fs::create_dir_all(&outside).unwrap();
-        let secret = outside.join("secret.txt");
-        std::fs::write(&secret, b"top-secret").unwrap();
-        let file_link = tmp_dir.join("escape_file");
-        let dangling_link = tmp_dir.join("escape_dangling");
-        let dir_link = tmp_dir.join("escape_dir");
-        symlink(&secret, &file_link).unwrap();
-        symlink(outside.join("should_not_exist.txt"), &dangling_link).unwrap();
-        symlink(&outside, &dir_link).unwrap();
+#[cfg(unix)]
+#[test]
+fn std_port_host_blocks_unix_symlink_escapes() {
+    use std::os::unix::fs::symlink;
 
-        assert!(matches!(
-            std_host.file_read(&file_link.to_string_lossy()),
-            Err(PortError::PermissionDenied {
-                capability: "fs.read",
-                ..
-            })
-        ));
-        assert!(matches!(
-            std_host.file_write(&file_link.to_string_lossy(), b"pwn"),
-            Err(PortError::PermissionDenied {
-                capability: "fs.write",
-                ..
-            })
-        ));
-        assert!(matches!(
-            std_host.file_write(&dangling_link.to_string_lossy(), b"pwn"),
-            Err(PortError::PermissionDenied {
-                capability: "fs.write",
-                ..
-            })
-        ));
-        let via_dir = format!("{}/secret.txt", dir_link.to_string_lossy());
-        let new_via_dir = format!("{}/new.txt", dir_link.to_string_lossy());
-        assert!(matches!(
-            std_host.file_read(&via_dir),
-            Err(PortError::PermissionDenied {
-                capability: "fs.read",
-                ..
-            })
-        ));
-        assert!(matches!(
-            std_host.file_write(&new_via_dir, b"pwn"),
-            Err(PortError::PermissionDenied {
-                capability: "fs.write",
-                ..
-            })
-        ));
-        assert_eq!(std::fs::read(&secret).unwrap(), b"top-secret");
-        assert!(!outside.join("should_not_exist.txt").exists());
-        assert!(!outside.join("new.txt").exists());
-        let _ = std::fs::remove_dir_all(&outside);
-    }
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir().join(format!("zed_rt_std_host_symlink_{pid}"));
+    let outside = std::env::temp_dir().join(format!("zed_rt_outside_symlink_{pid}"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let dir_str = tmp_dir.to_string_lossy().into_owned();
+    let mut std_host = StdPortHost::new(
+        PortCaps::deny_all()
+            .allow_read(&dir_str)
+            .unwrap()
+            .allow_write(&dir_str)
+            .unwrap(),
+    );
+
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, b"top-secret").unwrap();
+    let file_link = tmp_dir.join("escape_file");
+    let dangling_link = tmp_dir.join("escape_dangling");
+    let dir_link = tmp_dir.join("escape_dir");
+    symlink(&secret, &file_link).unwrap();
+    symlink(outside.join("should_not_exist.txt"), &dangling_link).unwrap();
+    symlink(&outside, &dir_link).unwrap();
+
+    assert!(matches!(
+        std_host.file_read(&file_link.to_string_lossy()),
+        Err(PortError::PermissionDenied {
+            capability: "fs.read",
+            ..
+        })
+    ));
+    assert!(matches!(
+        std_host.file_write(&file_link.to_string_lossy(), b"pwn"),
+        Err(PortError::PermissionDenied {
+            capability: "fs.write",
+            ..
+        })
+    ));
+    assert!(matches!(
+        std_host.file_write(&dangling_link.to_string_lossy(), b"pwn"),
+        Err(PortError::PermissionDenied {
+            capability: "fs.write",
+            ..
+        })
+    ));
+    let via_dir = format!("{}/secret.txt", dir_link.to_string_lossy());
+    let new_via_dir = format!("{}/new.txt", dir_link.to_string_lossy());
+    assert!(matches!(
+        std_host.file_read(&via_dir),
+        Err(PortError::PermissionDenied {
+            capability: "fs.read",
+            ..
+        })
+    ));
+    assert!(matches!(
+        std_host.file_write(&new_via_dir, b"pwn"),
+        Err(PortError::PermissionDenied {
+            capability: "fs.write",
+            ..
+        })
+    ));
+    assert_eq!(std::fs::read(&secret).unwrap(), b"top-secret");
+    assert!(!outside.join("should_not_exist.txt").exists());
+    assert!(!outside.join("new.txt").exists());
+    let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -13,9 +13,9 @@ use zed_rt::abi::{
 };
 use zed_rt::replay::{PORT_ERR_NOT_FOUND, PORT_ERR_PERMISSION_DENIED};
 use zed_rt::{
-    ClockReading, DEFAULT_STACK_LIMIT, MainLimits, MemoryPortHost, PamBudget, PamError, PamTree,
-    PortCaps, PortError, RecordField, RecordingHost, ReplayEvent, ReplayHost, ReplayLog, RtContext,
-    RtPortHost, StdPortHost, SumI64, Word, builtin_atom,
+    ClockReading, DEFAULT_STACK_LIMIT, DurableWrite, MainLimits, MemoryPortHost, PamBudget,
+    PamError, PamTree, PortCaps, PortError, RecordField, RecordingHost, ReplayEvent, ReplayHost,
+    ReplayLog, RtContext, RtPortHost, StdPortHost, SumI64, Word, builtin_atom,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -411,5 +411,137 @@ fn s5_09_wall_clock_s5_12_range_len_s5_21_s5_22_and_s5_24_std_grants() -> TestRe
         })
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn durable_write_propagates_flush_and_sync_errors_and_clock_advances() -> TestRes {
+    struct MockDurableSink {
+        buf: Vec<u8>,
+        fail_flush: bool,
+        fail_sync: bool,
+        flushed: bool,
+        synced: std::cell::Cell<bool>,
+    }
+    impl std::io::Write for MockDurableSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(std::io::Error::other("simulated flush failure"));
+            }
+            self.flushed = true;
+            Ok(())
+        }
+    }
+    impl DurableWrite for MockDurableSink {
+        fn sync_durable(&self) -> std::io::Result<()> {
+            if self.fail_sync {
+                return Err(std::io::Error::other("simulated sync_data failure"));
+            }
+            self.synced.set(true);
+            Ok(())
+        }
+    }
+
+    let mut flush_fail = MockDurableSink {
+        buf: Vec::new(),
+        fail_flush: true,
+        fail_sync: false,
+        flushed: false,
+        synced: std::cell::Cell::new(false),
+    };
+    let err = StdPortHost::write_durable_to(&mut flush_fail, "out.dat", b"abc")
+        .expect_err("flush error must propagate");
+    assert!(
+        matches!(err, PortError::Io { op: "fs.write", ref detail } if detail.contains("flush"))
+    );
+    assert!(!flush_fail.synced.get());
+
+    let mut sync_fail = MockDurableSink {
+        buf: Vec::new(),
+        fail_flush: false,
+        fail_sync: true,
+        flushed: false,
+        synced: std::cell::Cell::new(false),
+    };
+    let err = StdPortHost::write_durable_to(&mut sync_fail, "out.dat", b"abc")
+        .expect_err("sync_data error must propagate");
+    assert!(matches!(err, PortError::Io { op: "fs.write", ref detail } if detail.contains("sync")));
+    assert!(sync_fail.flushed);
+    assert!(!sync_fail.synced.get());
+
+    let mut ok_sink = MockDurableSink {
+        buf: Vec::new(),
+        fail_flush: false,
+        fail_sync: false,
+        flushed: false,
+        synced: std::cell::Cell::new(false),
+    };
+    StdPortHost::write_durable_to(&mut ok_sink, "out.dat", b"hello")?;
+    assert_eq!(ok_sink.buf, b"hello");
+    assert!(ok_sink.flushed);
+    assert!(ok_sink.synced.get());
+
+    // StdPortHost monotonic clock advances smoothly across a short sleep.
+    let mut clock_host = StdPortHost::new(PortCaps::deny_all().with_clock(true));
+    let c1 = clock_host.clock_now()?;
+    std::thread::sleep(Duration::from_millis(2));
+    let c2 = clock_host.clock_now()?;
+    assert!(
+        c2.monotonic_ns > c1.monotonic_ns,
+        "expected StdPortHost monotonic clock advance: c1={c1:?}, c2={c2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_host_budget_exceeded_maps_to_alloc_failed_over_c_abi() -> TestRes {
+    let caps = PortCaps::deny_all().allow_read("big.bin")?;
+
+    // 1. Recorded `ReplayEvent::BudgetExceeded` maps through C-ABI `zed_rt_port_file_read` to `#allocFailed`.
+    let log_err = ReplayLog::from_events(vec![ReplayEvent::BudgetExceeded {
+        op: "fs.read".to_owned(),
+        target: "big.bin".to_owned(),
+        bytes: 4096,
+        limit: 64,
+    }]);
+    let mut ctx1 = RtContext::with_main_limits(MainLimits::unbounded());
+    ctx1.set_ports(Box::new(ReplayHost::new(caps.clone(), log_err)));
+    let p1 = ctx1.heap.alloc_rope_str("big.bin")?;
+    #[expect(
+        unsafe_code,
+        reason = "testing C-ABI zed_rt_port_file_read ReplayHost BudgetExceeded mapping"
+    )]
+    // SAFETY: `&mut ctx1` is exclusively owned and `p1` is a live rope from `ctx1.heap`.
+    unsafe {
+        let res = zed_rt_port_file_read(&mut ctx1, p1);
+        assert_eq!(res, Word::atom(builtin_atom::ALLOC_FAILED));
+        ctx1.heap.dec_rc(p1)?;
+    }
+    assert_eq!(ctx1.heap.live_objects(), 0);
+
+    // 2. Recorded large `FileRead` under tight `max_heap_bytes` triggers `ReplayHost::file_read_bounded`
+    //    `BudgetExceeded` before heap allocation and maps to `#allocFailed` with zero leaks.
+    let log_big = ReplayLog::from_events(vec![ReplayEvent::FileRead {
+        path: "big.bin".to_owned(),
+        content: Some(vec![b'z'; 256]),
+    }]);
+    let mut ctx2 = RtContext::with_main_limits(MainLimits::unbounded().with_heap_bytes(96));
+    ctx2.set_ports(Box::new(ReplayHost::new(caps, log_big)));
+    let p2 = ctx2.heap.alloc_rope_str("big.bin")?;
+    #[expect(
+        unsafe_code,
+        reason = "testing C-ABI zed_rt_port_file_read bounded replay limit under max_heap_bytes"
+    )]
+    // SAFETY: `&mut ctx2` is exclusively owned and `p2` is a live rope from `ctx2.heap`.
+    unsafe {
+        let res = zed_rt_port_file_read(&mut ctx2, p2);
+        assert_eq!(res, Word::atom(builtin_atom::ALLOC_FAILED));
+        ctx2.heap.dec_rc(p2)?;
+    }
+    assert_eq!(ctx2.heap.live_objects(), 0);
     Ok(())
 }

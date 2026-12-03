@@ -2,6 +2,7 @@
 //! and [`PortError`] for R1 runtime ports.
 
 use std::collections::BTreeSet;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -360,4 +361,99 @@ pub(crate) fn map_os_io(op: &'static str, path: &str, err: &std::io::Error) -> P
             detail: err.to_string(),
         },
     }
+}
+
+/// Sink supporting durable byte writes (`write_all` + `flush` + `sync_durable`).
+pub trait DurableWrite: Write {
+    /// Flushes OS buffers to durable storage (mirrors [`std::fs::File::sync_data`]).
+    fn sync_durable(&self) -> std::io::Result<()>;
+}
+
+impl DurableWrite for std::fs::File {
+    fn sync_durable(&self) -> std::io::Result<()> {
+        self.sync_data()
+    }
+}
+
+pub(crate) fn write_all_to_dyn(
+    writer: &mut dyn Write,
+    op: &'static str,
+    target: &str,
+    bytes: &[u8],
+) -> Result<(), PortError> {
+    writer
+        .write_all(bytes)
+        .map_err(|err| map_os_io(op, target, &err))
+}
+
+pub(crate) fn drain_to_newline(reader: &mut dyn BufRead) -> std::io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        reader.consume(len);
+    }
+}
+
+pub(crate) fn write_durable_to_dyn(
+    sink: &mut dyn DurableWrite,
+    target: &str,
+    bytes: &[u8],
+) -> Result<(), PortError> {
+    sink.write_all(bytes)
+        .and_then(|()| sink.flush())
+        .and_then(|()| sink.sync_durable())
+        .map_err(|err| map_os_io("fs.write", target, &err))
+}
+
+#[cfg(target_os = "linux")]
+const CLOCK_BOOTTIME: std::ffi::c_int = 7;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxTimespec {
+    tv_sec: i64,
+    tv_nsec: std::ffi::c_long,
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "declaring standard POSIX clock_gettime(CLOCK_BOOTTIME) symbol on Linux"
+)]
+unsafe extern "C" {
+    fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut LinuxTimespec) -> std::ffi::c_int;
+}
+
+/// Validates and converts a raw `(rc, tv_sec, tv_nsec)` `clock_gettime` result
+/// into nanoseconds, failing closed on errors, negative values, or overflow.
+pub(crate) fn parse_boottime_ns(rc: i32, tv_sec: i64, tv_nsec: i64) -> Option<u64> {
+    if rc != 0 || tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+        return None;
+    }
+    (tv_sec as u64)
+        .checked_mul(1_000_000_000)?
+        .checked_add(tv_nsec as u64)
+}
+
+/// Reads Linux `CLOCK_BOOTTIME` (monotonic across suspend per `design/06-04`/`06-07`).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_boottime_ns() -> Option<u64> {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[expect(
+        unsafe_code,
+        reason = "querying Linux CLOCK_BOOTTIME into initialized stack timespec"
+    )]
+    // SAFETY: `ts` is a valid, aligned `LinuxTimespec` written exclusively by Linux `clock_gettime`.
+    let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &raw mut ts) };
+    parse_boottime_ns(rc, ts.tv_sec, ts.tv_nsec)
 }

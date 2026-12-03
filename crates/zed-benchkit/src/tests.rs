@@ -156,25 +156,19 @@ fn live_scaling_checks_fresh_three_point_and_concurrency_guard() {
     assert_eq!(noop_ref(&id_usize(7)), 7);
     let _alloc = CountingAllocator;
 
-    // 5. Process-global concurrency guard (`S1-07`): overlapping calls fail cleanly.
-    let held = MeasurementGuard::acquire("outer").unwrap();
+    // 5. Process-global concurrency guard: overlapping calls fail cleanly without allocating.
+    let held = MeasurementGuard::acquire().unwrap();
     assert_eq!(
         check_scaling("nested_shared", 64, 1, id_usize, noop_ref),
-        Err(BenchError::ConcurrentMeasurement {
-            name: "nested_shared".to_owned()
-        })
+        Err(BenchError::ConcurrentMeasurement)
     );
     assert_eq!(
         check_scaling_fresh("nested_fresh", 64, 1, id_usize, id_usize),
-        Err(BenchError::ConcurrentMeasurement {
-            name: "nested_fresh".to_owned()
-        })
+        Err(BenchError::ConcurrentMeasurement)
     );
     assert_eq!(
         check_scaling_three_point("nested_tp", 64, 1, 0.1, id_usize, noop_ref),
-        Err(BenchError::ConcurrentMeasurement {
-            name: "nested_tp".to_owned()
-        })
+        Err(BenchError::ConcurrentMeasurement)
     );
     drop(held);
 
@@ -194,17 +188,15 @@ fn live_scaling_checks_fresh_three_point_and_concurrency_guard() {
             name: "thr_zero".to_owned()
         })
     );
-    let held2 = MeasurementGuard::acquire("outer2").unwrap();
+    let held2 = MeasurementGuard::acquire().unwrap();
     assert_eq!(
         check_scaling_with_threads("nested_thr", 64, 1, id_usize, noop_ref),
-        Err(BenchError::ConcurrentMeasurement {
-            name: "nested_thr".to_owned()
-        })
+        Err(BenchError::ConcurrentMeasurement)
     );
-    assert!(matches!(
+    assert_eq!(
         measure_with_threads(|| 1u64),
-        Err(BenchError::ConcurrentMeasurement { .. })
-    ));
+        Err(BenchError::ConcurrentMeasurement)
+    );
     drop(held2);
 
     let (m_out, m_sample) = measure_with_threads(|| {

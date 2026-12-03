@@ -19,7 +19,9 @@
 
 use std::marker::PhantomData;
 
-pub use crate::pam_f64::{ExactF64Acc, ExactF64Sum};
+use thiserror::Error;
+
+pub use crate::pam_f64::{CheckedExactF64Sum, ExactF64Acc, ExactF64Sum};
 use crate::word::{CANON_NAN_BITS, Word};
 
 /// Associative monoid interface for PAM subtree augmentation.
@@ -79,7 +81,22 @@ impl<K, V> AugMonoid<K, V> for SizeOnly {
     fn combine(_left: &(), _right: &()) {}
 }
 
-/// Value projection into a signed 64-bit integer for [`SumI64`].
+/// Error returned when a runtime [`Word`] does not match the numeric scalar
+/// type required by a checked PAM summation monoid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("expected numeric {expected} word, got tag {actual_tag}")]
+pub struct NumericWordError {
+    /// Expected scalar type (`"int"` or `"f64"`).
+    pub expected: &'static str,
+    /// Tag observed on the rejected [`Word`].
+    pub actual_tag: u64,
+}
+
+/// Total value projection into a signed 64-bit integer for [`SumI64`].
+///
+/// Implemented strictly for infallible integer types (`i64`, `i32`); dynamic
+/// [`Word`] values must use fallible [`TryAsI64`] with [`CheckedSumI64`] so
+/// non-integer words are never silently coerced to `0`.
 pub trait AsI64 {
     /// Extracts the signed integer contribution of this value.
     fn as_i64(&self) -> i64;
@@ -99,10 +116,62 @@ impl AsI64 for i32 {
     }
 }
 
-impl AsI64 for Word {
+/// Fallible value projection into a signed 64-bit integer for [`CheckedSumI64`].
+pub trait TryAsI64 {
+    /// Extracts the signed integer value or rejects non-integer words explicitly.
+    fn try_as_i64(&self) -> Result<i64, NumericWordError>;
+}
+
+impl TryAsI64 for i64 {
     #[inline]
-    fn as_i64(&self) -> i64 {
-        self.as_int().unwrap_or(0)
+    fn try_as_i64(&self) -> Result<i64, NumericWordError> {
+        Ok(*self)
+    }
+}
+
+impl TryAsI64 for i32 {
+    #[inline]
+    fn try_as_i64(&self) -> Result<i64, NumericWordError> {
+        Ok(i64::from(*self))
+    }
+}
+
+impl TryAsI64 for Word {
+    #[inline]
+    fn try_as_i64(&self) -> Result<i64, NumericWordError> {
+        self.as_int().ok_or_else(|| NumericWordError {
+            expected: "int",
+            actual_tag: self.tag(),
+        })
+    }
+}
+
+/// Checked associative signed integer summation monoid (`Summary = Result<i128, NumericWordError>`).
+///
+/// Propagates the leftmost [`NumericWordError`] associatively instead of silently
+/// defaulting non-integer [`Word`] values to `0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckedSumI64;
+
+impl<K, V: TryAsI64> AugMonoid<K, V> for CheckedSumI64 {
+    type Summary = Result<i128, NumericWordError>;
+
+    #[inline]
+    fn identity() -> Self::Summary {
+        Ok(0)
+    }
+
+    #[inline]
+    fn from_entry(_key: &K, val: &V) -> Self::Summary {
+        val.try_as_i64().map(i128::from)
+    }
+
+    #[inline]
+    fn combine(left: &Self::Summary, right: &Self::Summary) -> Self::Summary {
+        match (left, right) {
+            (Ok(l), Ok(r)) => Ok(l.wrapping_add(*r)),
+            (Err(e), _) | (Ok(_), Err(e)) => Err(*e),
+        }
     }
 }
 
@@ -187,7 +256,11 @@ where
     }
 }
 
-/// Value projection into IEEE-754 `f64` for [`ExactF64Sum`].
+/// Total value projection into IEEE-754 `f64` for [`ExactF64Sum`].
+///
+/// Implemented strictly for infallible `f64`; dynamic [`Word`] values must use
+/// fallible [`TryAsF64`] with [`CheckedExactF64Sum`] so non-float words are
+/// never silently coerced to `-0.0`.
 pub trait AsF64 {
     /// Extracts the floating-point contribution of this value.
     fn as_f64_val(&self) -> f64;
@@ -200,10 +273,26 @@ impl AsF64 for f64 {
     }
 }
 
-impl AsF64 for Word {
+/// Fallible value projection into IEEE-754 `f64` for [`CheckedExactF64Sum`].
+pub trait TryAsF64 {
+    /// Extracts the floating-point value or rejects non-float words explicitly.
+    fn try_as_f64(&self) -> Result<f64, NumericWordError>;
+}
+
+impl TryAsF64 for f64 {
     #[inline]
-    fn as_f64_val(&self) -> f64 {
-        self.as_f64().unwrap_or(-0.0)
+    fn try_as_f64(&self) -> Result<f64, NumericWordError> {
+        Ok(*self)
+    }
+}
+
+impl TryAsF64 for Word {
+    #[inline]
+    fn try_as_f64(&self) -> Result<f64, NumericWordError> {
+        self.as_f64().ok_or_else(|| NumericWordError {
+            expected: "f64",
+            actual_tag: self.tag(),
+        })
     }
 }
 

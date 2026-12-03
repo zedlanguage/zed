@@ -6,11 +6,16 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use crate::port_cap::{ClockReading, PortCaps, PortError, normalize_port_path};
+#[cfg(target_os = "linux")]
+use crate::port_cap::read_linux_boottime_ns;
+pub use crate::port_cap::{ClockReading, DurableWrite, PortCaps, PortError, normalize_port_path};
 use crate::port_cap::{
-    grants_contain_canonical, map_os_io, pre_canonicalize_grants, resolve_write_target, strip_crlf,
+    drain_to_newline, grants_contain_canonical, map_os_io, pre_canonicalize_grants,
+    resolve_write_target, strip_crlf, write_all_to_dyn, write_durable_to_dyn,
 };
 
 /// Capability-checked R1 runtime port host interface (`stdio`, `fs`, `clock`).
@@ -272,6 +277,9 @@ pub struct StdPortHost {
     caps: PortCaps,
     canon_read_grants: Vec<PathBuf>,
     canon_write_grants: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    started_boot_ns: u64,
+    #[cfg(not(target_os = "linux"))]
     started: Instant,
 }
 
@@ -285,6 +293,9 @@ impl StdPortHost {
             caps,
             canon_read_grants,
             canon_write_grants,
+            #[cfg(target_os = "linux")]
+            started_boot_ns: read_linux_boottime_ns().unwrap_or(0),
+            #[cfg(not(target_os = "linux"))]
             started: Instant::now(),
         }
     }
@@ -314,6 +325,16 @@ impl StdPortHost {
         bytes: &[u8],
     ) -> Result<(), PortError> {
         write_all_to_dyn(writer, op, target, bytes)
+    }
+
+    /// Writes `bytes` durably to `sink` (`write_all`, `flush`, and `sync_durable`),
+    /// mapping any OS error into [`PortError::Io`] (`op = "fs.write"`).
+    pub fn write_durable_to(
+        sink: &mut impl DurableWrite,
+        target: &str,
+        bytes: &[u8],
+    ) -> Result<(), PortError> {
+        write_durable_to_dyn(sink, target, bytes)
     }
 
     /// Reads all bytes from any [`Read`] source, rejecting streams exceeding `max_bytes`.
@@ -390,10 +411,7 @@ impl RtPortHost for StdPortHost {
         let target = resolve_write_target(&norm, &self.canon_write_grants)?;
         let mut file =
             std::fs::File::create(&target).map_err(|err| map_os_io("fs.write", &norm, &err))?;
-        file.write_all(bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_data())
-            .map_err(|err| map_os_io("fs.write", &norm, &err))
+        write_durable_to_dyn(&mut file, &norm, bytes)
     }
 
     fn clock_now(&mut self) -> Result<ClockReading, PortError> {
@@ -408,19 +426,17 @@ impl RtPortHost for StdPortHost {
     }
 
     fn monotonic_ns_unchecked(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        #[cfg(target_os = "linux")]
+        {
+            read_linux_boottime_ns()
+                .unwrap_or(self.started_boot_ns)
+                .saturating_sub(self.started_boot_ns)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        }
     }
-}
-
-fn write_all_to_dyn(
-    writer: &mut dyn Write,
-    op: &'static str,
-    target: &str,
-    bytes: &[u8],
-) -> Result<(), PortError> {
-    writer
-        .write_all(bytes)
-        .map_err(|err| map_os_io(op, target, &err))
 }
 
 fn read_line_from_bounded_dyn(
@@ -475,19 +491,4 @@ fn read_bounded_from_dyn(
         });
     }
     Ok(buf)
-}
-
-fn drain_to_newline(reader: &mut dyn BufRead) -> std::io::Result<()> {
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            return Ok(());
-        }
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            reader.consume(pos + 1);
-            return Ok(());
-        }
-        let len = buf.len();
-        reader.consume(len);
-    }
 }

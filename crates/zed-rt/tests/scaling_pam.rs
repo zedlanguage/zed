@@ -115,7 +115,8 @@ fn pam_tree_scaling_suite() {
         |entries| {
             let t: PamTree<i64, i64, SumI64> =
                 PamTree::from_sorted(entries.iter().copied()).unwrap();
-            t.summary()
+            let s = t.summary();
+            (t, s)
         },
     )
     .unwrap();
@@ -133,9 +134,9 @@ fn pam_tree_scaling_suite() {
         3,
         |n| setup_overlap_pair(n).unwrap(),
         |(a, b)| {
-            PamTree::union_with(a, b, |_, x, y| x + y)
-                .unwrap()
-                .summary()
+            let out = PamTree::union_with(a, b, |_, x, y| x + y).unwrap();
+            let s = out.summary();
+            (out, s)
         },
     )
     .unwrap();
@@ -153,13 +154,14 @@ fn pam_tree_scaling_suite() {
         3,
         |n| setup_overlap_pair(n).unwrap(),
         |(a, b)| {
-            PamTree::<i64, i64, SumI64>::intersect_with::<i64, SumI64, i64, SumI64>(
+            let out = PamTree::<i64, i64, SumI64>::intersect_with::<i64, SumI64, i64, SumI64>(
                 a,
                 b,
                 |_, x, y| x + y,
             )
-            .unwrap()
-            .summary()
+            .unwrap();
+            let s = out.summary();
+            (out, s)
         },
     )
     .unwrap();
@@ -176,7 +178,11 @@ fn pam_tree_scaling_suite() {
         2_048,
         3,
         |n| setup_overlap_pair(n).unwrap(),
-        |(a, b)| PamTree::difference(a, b).unwrap().summary(),
+        |(a, b)| {
+            let out = PamTree::difference(a, b).unwrap();
+            let s = out.summary();
+            (out, s)
+        },
     )
     .unwrap();
     assert_scaling(
@@ -194,7 +200,8 @@ fn pam_tree_scaling_suite() {
         |n| build_sum_tree(0, n).unwrap(),
         |tree| {
             let scanned: PamTree<i64, i128, SizeOnly> = tree.prefix_scan_inclusive().unwrap();
-            scanned.len()
+            let len = scanned.len();
+            (scanned, len)
         },
     )
     .unwrap();
@@ -300,7 +307,8 @@ fn pam_tree_scaling_suite() {
     assert_scaling(&r_shared_ins, BytesExpectation::MustAllocate, 2.0, 2.0);
 
     // 11. Perceus unique_update_ops (4_000 -> 32_000 updates on size-2_048 unique tree):
-    // strictly ZERO allocations (`total_allocs == allocs_before`, ExpectZero bytes)!
+    // strictly ZERO allocations (`total_allocs == allocs_before`, ExpectZero bytes),
+    // returning `(budget, tree, out)` so tree teardown runs outside measurement.
     let r_unique_ops = check_scaling_fresh(
         "pam_unique_update_ops",
         4_000,
@@ -315,9 +323,7 @@ fn pam_tree_scaling_suite() {
             assert_eq!(budget.stats().total_allocs, allocs_before);
             assert!(budget.stats().total_reuses >= ops as u64);
             let out = tree.summary();
-            tree.drop_budgeted(&mut budget);
-            assert_eq!(budget.stats().live_nodes, 0);
-            out
+            (budget, tree, out)
         },
     )
     .unwrap();
@@ -334,7 +340,7 @@ fn pam_tree_scaling_suite() {
 }
 
 fn assert_sublinear_suite() -> Result<(), Box<dyn std::error::Error>> {
-    let cases: [(&str, bool, u8); 7] = [
+    let cases: [(&str, bool, u8); 8] = [
         ("pam_union_sublinear_big_left", false, 0),
         ("pam_union_sublinear_small_left", true, 0),
         ("pam_intersect_sublinear_big_left", false, 1),
@@ -342,6 +348,7 @@ fn assert_sublinear_suite() -> Result<(), Box<dyn std::error::Error>> {
         ("pam_difference_sublinear_big_left", false, 2),
         ("pam_difference_sublinear_small_left", true, 2),
         ("pam_join3_inner_sublinear_fixed_m", false, 3),
+        ("pam_join3_inner_sublinear_small_left", true, 3),
     ];
     for (name, flip, kind) in cases {
         let rep = check_scaling_allocating(
@@ -433,7 +440,7 @@ fn assert_sublinear_suite() -> Result<(), Box<dyn std::error::Error>> {
         |pair_res| {
             assert_eq!(pair_res.as_ref().err(), None, "setup_outer failed");
             let Ok((a, b)) = pair_res else {
-                return 0i128;
+                return (PamTree::new(), 0i128);
             };
             let res: Result<PamTree<i64, i64, SumI64>, _> = PamTree::join3(
                 a,
@@ -448,13 +455,12 @@ fn assert_sublinear_suite() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 "pam_join3_full_outer_linear failed"
             );
-            match res {
-                Ok(out) => {
-                    assert_eq!(out.len(), a.len() + b.len() / 2);
-                    out.summary()
-                }
-                Err(_) => 0,
-            }
+            let Ok(out) = res else {
+                return (PamTree::new(), 0);
+            };
+            assert_eq!(out.len(), a.len() + b.len() / 2);
+            let s = out.summary();
+            (out, s)
         },
     )?;
     assert_scaling(

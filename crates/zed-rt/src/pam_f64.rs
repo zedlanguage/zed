@@ -5,7 +5,7 @@
 //! `f64` exponents `-1074..=1023` with 78 bits of carry headroom) and tracks
 //! IEEE `-0.0` vs `+0.0`, `±inf`, and canonical quiet `NaN` associatively.
 
-use crate::pam_monoid::{AsF64, AugMonoid};
+use crate::pam_monoid::{AsF64, AugMonoid, NumericWordError, TryAsF64};
 use crate::word::CANON_NAN_BITS;
 
 const ACC_LIMBS: usize = 34;
@@ -252,5 +252,35 @@ impl<K, V: AsF64> AugMonoid<K, V> for ExactF64Sum {
     #[inline]
     fn combine(left: &ExactF64Acc, right: &ExactF64Acc) -> ExactF64Acc {
         left.combine(right)
+    }
+}
+
+/// Checked associative exact IEEE-754 `f64` summation monoid
+/// (`Summary = Result<ExactF64Acc, NumericWordError>`).
+///
+/// Propagates the leftmost [`NumericWordError`] associatively instead of silently
+/// coercing non-float [`crate::Word`] values to `-0.0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckedExactF64Sum;
+
+impl<K, V: TryAsF64> AugMonoid<K, V> for CheckedExactF64Sum {
+    type Summary = Result<ExactF64Acc, NumericWordError>;
+
+    #[inline]
+    fn identity() -> Self::Summary {
+        Ok(ExactF64Acc::identity())
+    }
+
+    #[inline]
+    fn from_entry(_key: &K, val: &V) -> Self::Summary {
+        val.try_as_f64().map(ExactF64Acc::from_f64)
+    }
+
+    #[inline]
+    fn combine(left: &Self::Summary, right: &Self::Summary) -> Self::Summary {
+        match (left, right) {
+            (Ok(l), Ok(r)) => Ok(l.combine(r)),
+            (Err(e), _) | (Ok(_), Err(e)) => Err(*e),
+        }
     }
 }

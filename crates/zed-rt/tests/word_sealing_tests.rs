@@ -362,6 +362,72 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     heap_a.release(recovered_probe)?;
     assert_eq!(heap_a.live_objects(), live_before - 1);
 
+    // Corrupted-capacity layout failure on a non-atomic object fails non-destructively
+    // with `refcount == 1` intact, `live_objects()` unchanged, and recoverable `OwnedWord`.
+    let bad_cap = heap_a.alloc_tuple_owned(&[&i1])?;
+    let live_before_cap = heap_a.live_objects();
+    let bad_cap_ptr = bad_cap.as_raw_word().payload_bits() as *mut zed_rt::RcHeader;
+    #[expect(
+        unsafe_code,
+        reason = "test corrupts header cap < len to verify non-destructive layout error on release"
+    )]
+    // SAFETY: `bad_cap` is a live 1-element tuple exclusively owned by `heap_a`.
+    unsafe {
+        (*bad_cap_ptr).cap = 0;
+    }
+    let Err(cap_err) = heap_a.release(bad_cap) else {
+        return Err("expected corrupted-cap release to fail".into());
+    };
+    assert!(matches!(cap_err.error, RtError::OutOfMemory { bytes: 1 }));
+    assert_eq!(heap_a.live_objects(), live_before_cap);
+    #[expect(
+        unsafe_code,
+        reason = "verifying refcount stayed 1 and restoring valid cap before clean release"
+    )]
+    // SAFETY: `bad_cap_ptr` remained live after non-destructive `release` failure.
+    unsafe {
+        assert_eq!((*bad_cap_ptr).refcount, 1);
+        (*bad_cap_ptr).cap = 1;
+    }
+    let (recovered_cap, _) = cap_err.into_parts();
+    heap_a.release(recovered_cap)?;
+    assert_eq!(heap_a.live_objects(), live_before_cap - 1);
+
+    // Same corrupted-capacity check on an atomically promoted object: `refcount` stays
+    // `RC_ATOMIC_BIT | 1` (never decremented to zero) and `live_objects()` is unchanged.
+    let bad_atomic = heap_a.alloc_tuple_owned(&[&i1])?;
+    let live_before_atomic = heap_a.live_objects();
+    let bad_atomic_ptr = bad_atomic.as_raw_word().payload_bits() as *mut zed_rt::RcHeader;
+    #[expect(
+        unsafe_code,
+        reason = "test promotes tuple to atomic RC and corrupts cap < len to verify atomic rollback"
+    )]
+    // SAFETY: `bad_atomic` is a live, exclusively held tuple allocated on `heap_a`.
+    unsafe {
+        heap_a.promote_rc_atomic(bad_atomic.as_raw_word())?;
+        (*bad_atomic_ptr).cap = 0;
+    }
+    let Err(atomic_cap_err) = heap_a.release(bad_atomic) else {
+        return Err("expected corrupted-cap atomic release to fail".into());
+    };
+    assert!(matches!(
+        atomic_cap_err.error,
+        RtError::OutOfMemory { bytes: 1 }
+    ));
+    assert_eq!(heap_a.live_objects(), live_before_atomic);
+    #[expect(
+        unsafe_code,
+        reason = "verifying atomic refcount rolled back to RC_ATOMIC_BIT | 1 and restoring cap"
+    )]
+    // SAFETY: `bad_atomic_ptr` remained live with exclusive ownership in this test.
+    unsafe {
+        assert_eq!((*bad_atomic_ptr).refcount, zed_rt::RC_ATOMIC_BIT | 1);
+        (*bad_atomic_ptr).cap = 1;
+    }
+    let (recovered_atomic, _) = atomic_cap_err.into_parts();
+    heap_a.release(recovered_atomic)?;
+    assert_eq!(heap_a.live_objects(), live_before_atomic - 1);
+
     for w in [
         cl, ap, rec, pm, ps, pv, arr, tup, rgo, rg, bi, by, s, i1, i2,
     ] {

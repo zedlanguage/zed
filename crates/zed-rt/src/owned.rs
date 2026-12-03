@@ -17,6 +17,18 @@ use crate::word::{Word, tag};
 ///
 /// Intentionally does **not** implement `From<ReleaseError> for RtError` so `?`
 /// in `Result<_, RtError>` functions cannot silently drop and leak [`Self::owned`].
+///
+/// ```compile_fail
+/// use zed_rt::{OwnedWord, RtError, RtHeap};
+///
+/// fn must_not_convert_release_error(
+///     heap: &mut RtHeap,
+///     word: OwnedWord,
+/// ) -> Result<(), RtError> {
+///     heap.release(word)?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ReleaseError {
     /// Unmodified linear handle returned back to the caller.
