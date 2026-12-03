@@ -288,14 +288,16 @@ mod tests {
             ],
             |src, dst| {
                 if dst == second {
-                    fs::set_permissions(&parent, Permissions::from_mode(0o555)).map_err(io_err)?;
+                    // Replace the published file with a directory so `fs::remove_file`
+                    // fails deterministically with `EISDIR` even when running as root.
+                    fs::remove_file(&created).unwrap();
+                    fs::create_dir(&created).unwrap();
                     return Err(DriverError::Io("injected publish failure".to_owned()));
                 }
                 fs::rename(src, dst).map_err(io_err)
             },
         );
-        fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(fs::read(&created).unwrap(), b"published");
+        assert!(created.is_dir());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("injected publish failure"), "{msg}");
         assert!(msg.contains("rollback failed to remove new file"), "{msg}");
@@ -312,7 +314,6 @@ mod tests {
         fs::set_permissions(&existing, Permissions::from_mode(0o640)).unwrap();
         fs::write(&third, b"orig_c\n").unwrap();
 
-        // Empty batch is a clean no-op.
         atomic_write_batch(&[]).unwrap();
 
         let mut calls = 0usize;
@@ -347,7 +348,6 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
-        // Clean multi-file commit succeeds and leaves zero backup/temp files.
         atomic_write_batch(&[
             (existing.as_path(), b"final_a\n"),
             (third.as_path(), b"final_c\n"),
@@ -355,40 +355,54 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read_to_string(&existing).unwrap(), "final_a\n");
         assert_eq!(fs::read_to_string(&third).unwrap(), "final_c\n");
+    }
 
-        // Phase-1 staging error paths: unreadable existing file, read-only dir, and file-as-parent.
-        fs::set_permissions(&existing, Permissions::from_mode(0o000)).unwrap();
-        let unreadable = atomic_write_batch(&[(existing.as_path(), b"x"), (third.as_path(), b"y")]);
-        fs::set_permissions(&existing, Permissions::from_mode(0o644)).unwrap();
-        assert!(unreadable.is_err());
+    #[test]
+    fn staging_propagates_read_metadata_and_parent_errors() {
+        let tmp = TempDirGuard::new("atomic_stage_err").unwrap();
+        let existing = tmp.dir.join("existing.zed");
+        let third = tmp.dir.join("third.zed");
+        fs::write(&existing, b"keep_a\n").unwrap();
+        fs::write(&third, b"keep_c\n").unwrap();
 
-        let ro_dir = tmp.dir.join("ro_dir");
-        fs::create_dir_all(&ro_dir).unwrap();
-        let ro_a = ro_dir.join("a.zed");
-        let ro_b = ro_dir.join("b.zed");
-        fs::write(&ro_a, b"a").unwrap();
-        fs::set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
-        let ro_res = atomic_write_batch(&[(ro_a.as_path(), b"a2"), (ro_b.as_path(), b"b2")]);
-        let ro_new = atomic_write_batch(&[
-            (ro_dir.join("n1.zed").as_path(), b"1"),
-            (ro_dir.join("n2.zed").as_path(), b"2"),
-        ]);
-        fs::set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
-        assert!(ro_res.is_err());
-        assert!(ro_new.is_err());
+        // Directory as destination fails `fs::read(dest)` with `EISDIR` even as root.
+        let as_dir = tmp.dir.join("as_dir.zed");
+        fs::create_dir(&as_dir).unwrap();
+        assert!(atomic_write_batch(&[(as_dir.as_path(), b"x"), (third.as_path(), b"y")]).is_err());
 
+        // File-as-parent fails `create_dir_all` in batch and `metadata` (`ENOTDIR`) in single write.
         let bad_parent = existing.join("child.zed");
+        assert!(atomic_write_file(&bad_parent, b"overwrite").is_err());
         assert!(
             atomic_write_batch(&[(bad_parent.as_path(), b"1"), (third.as_path(), b"2")]).is_err()
         );
+        // Non-AlreadyExists error in `create_unique_dir_temp` when parent dir does not exist.
+        let seq = AtomicU64::new(0);
+        assert!(
+            create_unique_sibling_temp_with(&tmp.dir.join("no_parent/a.zed"), 4, &seq).is_err()
+        );
         sync_dir(&tmp.dir.join("missing_sync_dir"));
 
-        // Non-NotFound `metadata` error in a WRITABLE directory must propagate the
-        // exact metadata failure before staging any temp file, and `atomic_write_file`
-        // must likewise propagate non-NotFound metadata errors.
-        let meta_target = tmp.dir.join("meta_target.zed");
-        fs::write(&meta_target, b"keep_meta\n").unwrap();
-        let inj_err = stage_batch_with_meta(&[(meta_target.as_path(), b"overwrite")], |_| {
+        // Read-only directory rejects both backup and staged temp creation when non-root.
+        let ro_dir = tmp.dir.join("ro_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_a = ro_dir.join("a.zed");
+        fs::write(&ro_a, b"a").unwrap();
+        fs::set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
+        let ro_enforced = fs::write(ro_dir.join(".perm_probe"), b"p").is_err();
+        if ro_enforced {
+            let ro_bak = atomic_write_batch(&[(ro_a.as_path(), b"a2"), (third.as_path(), b"y")]);
+            let ro_new = atomic_write_batch(&[
+                (ro_dir.join("n1.zed").as_path(), b"1"),
+                (third.as_path(), b"2"),
+            ]);
+            assert!(ro_bak.is_err());
+            assert!(ro_new.is_err());
+        }
+        fs::set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
+
+        // Non-NotFound `metadata` error in a writable directory propagates before staging.
+        let inj_err = stage_batch_with_meta(&[(existing.as_path(), b"overwrite")], |_| {
             Err(std::io::Error::new(
                 ErrorKind::PermissionDenied,
                 "injected metadata EACCES",
@@ -398,23 +412,17 @@ mod tests {
         .expect("injected metadata error must propagate")
         .to_string();
         assert!(inj_err.contains("injected metadata EACCES"), "{inj_err}");
-        assert_eq!(fs::read_to_string(&meta_target).unwrap(), "keep_meta\n");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep_a\n");
+    }
 
-        let no_exec_dir = tmp.dir.join("no_exec");
-        fs::create_dir_all(&no_exec_dir).unwrap();
-        let hidden = no_exec_dir.join("secret.zed");
-        fs::write(&hidden, b"keep_me\n").unwrap();
-        fs::set_permissions(&no_exec_dir, Permissions::from_mode(0o000)).unwrap();
-        let single_meta_err = atomic_write_file(&hidden, b"overwrite");
-        let meta_err =
-            atomic_write_batch(&[(hidden.as_path(), b"overwrite"), (third.as_path(), b"y")]);
-        fs::set_permissions(&no_exec_dir, Permissions::from_mode(0o755)).unwrap();
-        assert!(single_meta_err.is_err());
-        assert!(meta_err.is_err());
-        assert_eq!(fs::read_to_string(&hidden).unwrap(), "keep_me\n");
+    #[test]
+    fn double_failure_preserves_backup_and_reports_path() {
+        let tmp = TempDirGuard::new("atomic_double_err").unwrap();
+        let existing = tmp.dir.join("existing.zed");
+        let third = tmp.dir.join("third.zed");
+        fs::write(&existing, b"final_a\n").unwrap();
+        fs::write(&third, b"final_c\n").unwrap();
 
-        // Double-failure (publish failure + rollback restore failure): backup MUST remain
-        // intact on disk and error MUST report the preserved backup path.
         let mut pub_calls = 0usize;
         let double_err = atomic_write_batch_with_renames(
             &[

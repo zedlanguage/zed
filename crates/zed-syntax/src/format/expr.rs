@@ -462,8 +462,30 @@ impl Fmt<'_> {
                 {
                     self.push_str("\\$");
                 }
+                // Escape control chars and non-ASCII scalar values so expanded
+                // literals are strictly printable ASCII, preserving NFC and
+                // avoiding forbidden bidirectional control characters on re-lex.
+                other if other.is_control() || !other.is_ascii() => {
+                    self.push_unicode_escape(other);
+                }
                 other => self.push_char(other),
             }
         }
+    }
+
+    fn push_unicode_escape(&mut self, ch: char) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let cp = ch as u32;
+        self.push_str("\\u{");
+        let digits = if cp > 0xFFFF { 6 } else { 4 };
+        let mut started = false;
+        for shift in (0..digits).rev() {
+            let nib = ((cp >> (shift * 4)) & 0xF) as usize;
+            if nib != 0 || started || shift < 4 {
+                started = true;
+                self.push_char(char::from(HEX[nib]));
+            }
+        }
+        self.push_char('}');
     }
 }

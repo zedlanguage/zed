@@ -4,7 +4,8 @@
 //! lexical pass (skipping comments, string/raw/byte/C/char literals, individual
 //! `#[cfg(test)]`-annotated items, and test-only `*_tests.rs` / `tests.rs` modules)
 //! and rejects forbidden hidden-state primitives (`thread_local!`, `RefCell`,
-//! `Mutex`, `OnceLock`).
+//! `Cell`, `UnsafeCell`, `OnceCell`, `LazyCell`, `LazyLock`, `Mutex`, `RwLock`,
+//! `OnceLock`, `static mut`).
 
 use std::path::{Path, PathBuf};
 
@@ -82,14 +83,14 @@ pub(crate) fn find_forbidden_interior_mutability(src: &str) -> Option<(usize, &'
     let mut line = 1usize;
 
     while i < bytes.len() {
-        if let Some((next, added)) = skip_non_code(bytes, i) {
+        if let Some((next, added)) = skip_non_code(src, i) {
             i = next;
             line += added;
             continue;
         }
         if bytes[i] == b'#' {
-            if let Some((after_attr, attr_lines)) = match_cfg_test_attr(bytes, i) {
-                let (next, item_lines) = skip_annotated_item(bytes, after_attr);
+            if let Some((after_attr, attr_lines)) = match_cfg_test_attr(src, i) {
+                let (next, item_lines) = skip_annotated_item(src, after_attr);
                 i = next;
                 line += attr_lines + item_lines;
             } else {
@@ -97,38 +98,59 @@ pub(crate) fn find_forbidden_interior_mutability(src: &str) -> Option<(usize, &'
             }
             continue;
         }
-        if is_ident_start(bytes[i]) {
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        if is_ident_start(ch) {
             let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_continue(bytes[i]) {
-                i += 1;
-            }
-            let ident = &src[start..i];
-            if ident == "thread_local" {
-                let mut look = i;
-                while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
-                    look += 1;
-                }
-                if bytes.get(look) == Some(&b'!') {
-                    return Some((line, "thread_local!"));
+            i += ch.len_utf8();
+            while let Some(c) = src[i..].chars().next() {
+                if is_ident_continue(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
                 }
             }
-            if let Some(hit) = match ident {
-                "RefCell" => Some("RefCell"),
-                "Mutex" => Some("Mutex"),
-                "OnceLock" => Some("OnceLock"),
-                _ => None,
-            } {
+            if let Some(hit) = check_forbidden_ident(src, &src[start..i], i) {
                 return Some((line, hit));
             }
         } else {
-            i += 1;
+            i += ch.len_utf8();
         }
     }
     None
 }
 
-fn skip_non_code(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+fn check_forbidden_ident(src: &str, ident: &str, after_ident: usize) -> Option<&'static str> {
+    let bytes = src.as_bytes();
+    if ident == "thread_local" {
+        let (look, _) = skip_ws_and_comments(bytes, after_ident);
+        if bytes.get(look) == Some(&b'!') {
+            return Some("thread_local!");
+        }
+    }
+    if ident == "static" {
+        let (look, _) = skip_ws_and_comments(bytes, after_ident);
+        if consume_word(src, look, "mut").is_some() {
+            return Some("static mut");
+        }
+    }
+    match ident {
+        "RefCell" => Some("RefCell"),
+        "Cell" => Some("Cell"),
+        "UnsafeCell" => Some("UnsafeCell"),
+        "OnceCell" => Some("OnceCell"),
+        "LazyCell" => Some("LazyCell"),
+        "LazyLock" => Some("LazyLock"),
+        "Mutex" => Some("Mutex"),
+        "RwLock" => Some("RwLock"),
+        "OnceLock" => Some("OnceLock"),
+        _ => None,
+    }
+}
+
+fn skip_non_code(src: &str, i: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
     match bytes[i] {
         b'\n' => Some((i + 1, 1)),
         b'/' if bytes.get(i + 1) == Some(&b'/') => Some((skip_line_comment(bytes, i + 2), 0)),
@@ -138,12 +160,13 @@ fn skip_non_code(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
         b'b' | b'c' if bytes.get(i + 1) == Some(&b'r') && starts_raw_string(bytes, i + 1) => {
             Some(skip_raw_string(bytes, i + 1))
         }
-        b'\'' => Some((skip_char_or_lifetime(bytes, i), 0)),
+        b'\'' => Some((skip_char_or_lifetime(src, i), 0)),
         _ => None,
     }
 }
 
-fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+fn match_cfg_test_attr(src: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
     let mut lines = 0usize;
     let (i, l) = skip_ws(bytes, start + 1);
     lines += l;
@@ -152,7 +175,7 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     }
     let (i, l) = skip_ws(bytes, i + 1);
     lines += l;
-    let i = consume_word(bytes, i, b"cfg")?;
+    let i = consume_word(src, i, "cfg")?;
     let (i, l) = skip_ws(bytes, i);
     lines += l;
     if bytes.get(i) != Some(&b'(') {
@@ -160,7 +183,7 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     }
     let (i, l) = skip_ws(bytes, i + 1);
     lines += l;
-    let i = consume_word(bytes, i, b"test")?;
+    let i = consume_word(src, i, "test")?;
     let (i, l) = skip_ws(bytes, i);
     lines += l;
     if bytes.get(i) != Some(&b')') {
@@ -174,28 +197,21 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     Some((i + 1, lines))
 }
 
-fn skip_annotated_item(bytes: &[u8], mut i: usize) -> (usize, usize) {
+fn skip_annotated_item(src: &str, mut i: usize) -> (usize, usize) {
+    let bytes = src.as_bytes();
     let mut lines = 0usize;
     loop {
-        let (ws_end, l) = skip_ws(bytes, i);
+        let (ws_end, l) = skip_ws_and_comments(bytes, i);
         i = ws_end;
         lines += l;
         if i >= bytes.len() {
             return (i, lines);
         }
-        if bytes[i] == b'/'
-            && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
-            && let Some((next, added)) = skip_non_code(bytes, i)
-        {
-            i = next;
-            lines += added;
-            continue;
-        }
         if bytes[i] == b'#' {
             let (after_hash, l) = skip_ws(bytes, i + 1);
             if bytes.get(after_hash) == Some(&b'[') {
                 lines += l;
-                let (next, added) = skip_bracket_group(bytes, after_hash);
+                let (next, added) = skip_bracket_group(src, after_hash);
                 i = next;
                 lines += added;
                 continue;
@@ -203,11 +219,11 @@ fn skip_annotated_item(bytes: &[u8], mut i: usize) -> (usize, usize) {
         }
         break;
     }
-    let semi_only = starts_semi_terminated_item(bytes, i);
+    let semi_only = starts_semi_terminated_item(src, i);
     let mut brace_depth = 0usize;
     let mut nest_depth = 0usize;
     while i < bytes.len() {
-        if let Some((next, added)) = skip_non_code(bytes, i) {
+        if let Some((next, added)) = skip_non_code(src, i) {
             i = next;
             lines += added;
             continue;
@@ -241,12 +257,13 @@ fn skip_annotated_item(bytes: &[u8], mut i: usize) -> (usize, usize) {
     (i, lines)
 }
 
-fn skip_bracket_group(bytes: &[u8], start: usize) -> (usize, usize) {
+fn skip_bracket_group(src: &str, start: usize) -> (usize, usize) {
+    let bytes = src.as_bytes();
     let mut i = start + 1;
     let mut depth = 1usize;
     let mut lines = 0usize;
     while i < bytes.len() && depth > 0 {
-        if let Some((next, added)) = skip_non_code(bytes, i) {
+        if let Some((next, added)) = skip_non_code(src, i) {
             i = next;
             lines += added;
             continue;
@@ -261,8 +278,9 @@ fn skip_bracket_group(bytes: &[u8], start: usize) -> (usize, usize) {
     (i, lines)
 }
 
-fn starts_semi_terminated_item(bytes: &[u8], mut i: usize) -> bool {
-    if let Some(after_pub) = consume_word(bytes, i, b"pub") {
+fn starts_semi_terminated_item(src: &str, mut i: usize) -> bool {
+    let bytes = src.as_bytes();
+    if let Some(after_pub) = consume_word(src, i, "pub") {
         let (ws_end, _) = skip_ws(bytes, after_pub);
         i = if bytes.get(ws_end) == Some(&b'(') {
             let mut j = ws_end + 1;
@@ -280,15 +298,15 @@ fn starts_semi_terminated_item(bytes: &[u8], mut i: usize) -> bool {
             ws_end
         };
     }
-    if consume_word(bytes, i, b"use").is_some()
-        || consume_word(bytes, i, b"static").is_some()
-        || consume_word(bytes, i, b"type").is_some()
+    if consume_word(src, i, "use").is_some()
+        || consume_word(src, i, "static").is_some()
+        || consume_word(src, i, "type").is_some()
     {
         return true;
     }
-    if let Some(after_const) = consume_word(bytes, i, b"const") {
+    if let Some(after_const) = consume_word(src, i, "const") {
         let (ws_end, _) = skip_ws(bytes, after_const);
-        return consume_word(bytes, ws_end, b"fn").is_none();
+        return consume_word(src, ws_end, "fn").is_none();
     }
     false
 }
@@ -304,12 +322,34 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> (usize, usize) {
     (i, lines)
 }
 
-fn consume_word(bytes: &[u8], i: usize, word: &[u8]) -> Option<usize> {
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let mut lines = 0usize;
+    loop {
+        let (ws_end, l) = skip_ws(bytes, i);
+        i = ws_end;
+        lines += l;
+        if i < bytes.len() && bytes[i] == b'/' {
+            if bytes.get(i + 1) == Some(&b'/') {
+                i = skip_line_comment(bytes, i + 2);
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'*') {
+                let (end, bl) = skip_block_comment(bytes, i + 2);
+                i = end;
+                lines += bl;
+                continue;
+            }
+        }
+        return (i, lines);
+    }
+}
+
+fn consume_word(src: &str, i: usize, word: &str) -> Option<usize> {
     let end = i + word.len();
-    if bytes.get(i..end) != Some(word) {
+    if src.as_bytes().get(i..end) != Some(word.as_bytes()) {
         return None;
     }
-    if bytes.get(end).is_some_and(|&b| is_ident_continue(b)) {
+    if src[end..].chars().next().is_some_and(is_ident_continue) {
         return None;
     }
     Some(end)
@@ -346,7 +386,12 @@ fn skip_quoted_string(bytes: &[u8], mut i: usize) -> (usize, usize) {
     let mut lines = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i = (i + 2).min(bytes.len()),
+            b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    lines += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
             b'"' => return (i + 1, lines),
             b'\n' => {
                 lines += 1;
@@ -397,7 +442,8 @@ fn skip_raw_string(bytes: &[u8], i: usize) -> (usize, usize) {
     (j, lines)
 }
 
-fn skip_char_or_lifetime(bytes: &[u8], i: usize) -> usize {
+fn skip_char_or_lifetime(src: &str, i: usize) -> usize {
+    let bytes = src.as_bytes();
     if bytes.get(i + 1) == Some(&b'\\') {
         let mut j = i + 3;
         while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
@@ -405,16 +451,30 @@ fn skip_char_or_lifetime(bytes: &[u8], i: usize) -> usize {
         }
         return (j + 1).min(bytes.len());
     }
-    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-        return i + 3;
+    if let Some(ch) = src[i + 1..].chars().next() {
+        let after_ch = i + 1 + ch.len_utf8();
+        if ch != '\'' && ch != '\n' && bytes.get(after_ch) == Some(&b'\'') {
+            return after_ch + 1;
+        }
+        if is_ident_start(ch) {
+            let mut j = after_ch;
+            while let Some(c) = src[j..].chars().next() {
+                if is_ident_continue(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return j;
+        }
     }
     i + 1
 }
 
-const fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+fn is_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_'
 }
 
-const fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }

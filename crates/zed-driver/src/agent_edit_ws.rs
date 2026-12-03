@@ -19,16 +19,17 @@ pub(crate) use crate::agent_edit_sel::{SibCaptureCheck, verify_sibling_rename_ca
 use crate::agent_edit_sel::{build_callee_call_spans, build_ws_local_selected_map};
 use crate::agent_edit_sib::{plan_sibling_add_param, plan_sibling_rename};
 use crate::agent_handles::{DeclEntry, extract_decl_entries};
-use crate::agent_json::hash_source_hex;
-use crate::diag_bridge::DiagFormat;
-use crate::pipeline::{CompileConfig, compile_source, format_source};
-use crate::unit_link::{compile_workspace_file_mapped, compile_workspace_with_overlays};
-use crate::unit_link_map::apply_edits_tracked;
-use crate::workspace_fs::{
-    acquire_sorted_path_locks, apply_non_overlapping_edits, atomic_write_batch,
+use crate::{
+    DriverError,
+    agent_json::hash_source_hex,
+    diag_bridge::DiagFormat,
+    io_err,
+    pipeline::{CompileConfig, compile_source, format_source},
+    unit_link::{compile_workspace_file_mapped, compile_workspace_with_overlays},
+    unit_link_map::apply_edits_tracked,
+    workspace_fs::{acquire_sorted_path_locks, apply_non_overlapping_edits, atomic_write_batch},
+    workspace_loader::{PackageConfig, resolve_unit_file, unit_path_from_file},
 };
-use crate::workspace_loader::{PackageConfig, resolve_unit_file, unit_path_from_file};
-use crate::{DriverError, io_err};
 
 /// Executes a locked, workspace-aware semantic edit on `path` inside `pkg_root`.
 pub(crate) fn edit_package_file(
@@ -38,7 +39,7 @@ pub(crate) fn edit_package_file(
 ) -> Result<EditOutput, DriverError> {
     let canon_path = fs::canonicalize(path).map_err(io_err)?;
     let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
-    let mut pkg_files = discover_own_package_zed_files(&canon_root);
+    let mut pkg_files = discover_own_package_zed_files_checked(&canon_root)?;
     if !pkg_files.contains(&canon_path) {
         pkg_files.push(canon_path.clone());
     }
@@ -60,8 +61,7 @@ pub(crate) fn edit_package_file(
     let rewritten = apply_non_overlapping_edits(&source, edits);
     let formatted = format_source(&name, &rewritten)?.formatted;
 
-    let mut overlays = BTreeMap::new();
-    overlays.insert(canon_path.clone(), formatted.clone());
+    let mut overlays = BTreeMap::from([(canon_path.clone(), formatted.clone())]);
 
     let is_zed = path.extension().is_some_and(|e| e == "zed")
         || canon_path.extension().is_some_and(|e| e == "zed");
@@ -103,26 +103,23 @@ fn verify_and_publish_overlays(
     let error_count = checked_ws.diagnostics.error_count();
     let warning_count = checked_ws.diagnostics.warning_count();
     let diagnostics_json = checked_ws.render_diagnostics(DiagFormat::Json);
-    if error_count > 0 && !opts.force {
-        return Err(DriverError::CompileFailed {
-            error_count,
-            rendered: checked_ws.render_diagnostics(DiagFormat::Plain),
-        });
-    }
     if !opts.force {
+        if error_count > 0 {
+            return Err(DriverError::CompileFailed {
+                error_count,
+                rendered: checked_ws.render_diagnostics(DiagFormat::Plain),
+            });
+        }
         verify_sibling_workspaces(importers, overlays)?;
     }
-    let written = if opts.dry_run {
-        false
-    } else {
-        let batch: Vec<(&Path, &[u8])> = overlays
+    if !opts.dry_run {
+        let batch: Vec<_> = overlays
             .iter()
-            .map(|(file_path, text)| (file_path.as_path(), text.as_bytes()))
+            .map(|(p, t)| (p.as_path(), t.as_bytes()))
             .collect();
         atomic_write_batch(&batch)?;
-        true
-    };
-    Ok((written, error_count, warning_count, diagnostics_json))
+    }
+    Ok((!opts.dry_run, error_count, warning_count, diagnostics_json))
 }
 
 type LocalEditPlan = (Vec<DeclEntry>, &'static str, Vec<(usize, usize, String)>);
@@ -137,17 +134,16 @@ fn plan_package_local_edits(
     let ws_sel = compile_workspace_file_mapped(canon_path, PackageConfig::default())
         .ok()
         .and_then(|(ws, span_map)| {
-            ws.workspace.as_ref().map(|loaded| {
-                let entry_fid = loaded.units[loaded.entry_unit.index()].file_id;
-                build_ws_local_selected_map(
-                    ws.compiled.as_ref(),
-                    span_map.as_ref(),
-                    entry_fid,
-                    &unit.staged.resolved,
-                )
-            })
-        })
-        .filter(|m| !m.is_empty());
+            let loaded = ws.workspace.as_ref()?;
+            let entry_fid = loaded.units[loaded.entry_unit.index()].file_id;
+            let map = build_ws_local_selected_map(
+                ws.compiled.as_ref(),
+                span_map.as_ref(),
+                entry_fid,
+                &unit.staged.resolved,
+            );
+            (!map.is_empty()).then_some(map)
+        });
     let callee_spans = ws_sel
         .as_ref()
         .map(|_| build_callee_call_spans(&unit.staged.parsed.arena));
@@ -173,19 +169,20 @@ fn plan_unit_edits_inner(
     let Some(sf) = unit.sources.get(unit.file_id) else {
         return Err(DriverError::Runtime("missing source file entry".to_owned()));
     };
+    let st = &unit.staged;
     let decls = extract_decl_entries(
-        &unit.staged.parsed.arena,
-        &unit.staged.parsed.top_decls,
+        &st.parsed.arena,
+        &st.parsed.top_decls,
         &unit.interner,
         sf,
         source.len(),
     );
     let ctx = EditPlanCtx {
         source,
-        arena: &unit.staged.parsed.arena,
+        arena: &st.parsed.arena,
         decls: &decls,
-        resolved: &unit.staged.resolved,
-        typed: &unit.staged.typed,
+        resolved: &st.resolved,
+        typed: &st.typed,
         interner: &unit.interner,
         ws_selected,
         callee_call_spans,
@@ -233,7 +230,7 @@ pub(crate) fn stage_sibling_updates(
     op: &EditOp,
     overlays: &mut BTreeMap<PathBuf, String>,
 ) -> Result<usize, DriverError> {
-    let by_sib: BTreeMap<PathBuf, Vec<String>> = importers
+    let by_sib = importers
         .iter()
         .map(|s| (s.clone(), vec![target_dotted.to_owned()]))
         .collect();
@@ -270,15 +267,11 @@ fn stage_multi_alias_rename(
     let mut added = 0usize;
     for (sib, dotteds) in by_sib {
         let mut all_edits = Vec::new();
-        let mut seen_spans = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut per_alias = Vec::with_capacity(dotteds.len());
         for td in dotteds {
             let td_edits = plan_sibling_rename(sib, td, old, new)?;
-            for ed in &td_edits {
-                if seen_spans.insert((ed.0, ed.1)) {
-                    all_edits.push(ed.clone());
-                }
-            }
+            all_edits.extend(td_edits.iter().filter(|e| seen.insert((e.0, e.1))).cloned());
             per_alias.push((td.as_str(), td_edits));
         }
         if all_edits.is_empty() {
@@ -287,19 +280,17 @@ fn stage_multi_alias_rename(
         added += all_edits.len();
         let raw = read_sibling_source(sib)?;
         let (rewritten, _, runs) = apply_edits_tracked(&raw, all_edits, &[]);
-        for (td, td_edits) in &per_alias {
-            verify_sibling_rename_capture(
-                &SibCaptureCheck {
-                    sib,
-                    target_dotted: td,
-                    old,
-                    new,
-                    rewritten: &rewritten,
-                    edits: td_edits,
-                    runs: &runs,
-                },
-                overlays,
-            )?;
+        for (td, edits) in &per_alias {
+            let chk = SibCaptureCheck {
+                sib,
+                target_dotted: td,
+                old,
+                new,
+                rewritten: &rewritten,
+                edits,
+                runs: &runs,
+            };
+            verify_sibling_rename_capture(&chk, overlays)?;
         }
         format_and_stage_sibling(sib, &rewritten, overlays)?;
     }
@@ -322,20 +313,16 @@ fn stage_multi_alias_add_param(
     let mut added = 0usize;
     for (sib, dotteds) in by_sib {
         let mut all_edits = Vec::new();
-        let mut seen_spans = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for td in dotteds {
-            for ed in plan_sibling_add_param(sib, td, &entry.name, decl_span, default_expr)? {
-                if seen_spans.insert((ed.0, ed.1)) {
-                    all_edits.push(ed);
-                }
-            }
+            let eds = plan_sibling_add_param(sib, td, &entry.name, decl_span, default_expr)?;
+            all_edits.extend(eds.into_iter().filter(|e| seen.insert((e.0, e.1))));
         }
         if all_edits.is_empty() {
             continue;
         }
         added += all_edits.len();
-        let raw = read_sibling_source(sib)?;
-        let rewritten = apply_non_overlapping_edits(&raw, all_edits);
+        let rewritten = apply_non_overlapping_edits(&read_sibling_source(sib)?, all_edits);
         format_and_stage_sibling(sib, &rewritten, overlays)?;
     }
     Ok(added)
@@ -362,26 +349,31 @@ fn is_exported_symbol(decls: &[DeclEntry], selector: &str) -> bool {
         .any(|d| !d.local && (d.name == selector || d.name == bare))
 }
 
-pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
-    let Ok(canon_root) = fs::canonicalize(pkg_root) else {
-        return Vec::new();
-    };
+pub(crate) fn discover_own_package_zed_files_checked(
+    pkg_root: &Path,
+) -> Result<Vec<PathBuf>, DriverError> {
+    let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
     let mut visited_dirs = BTreeSet::from([canon_root.clone()]);
     let mut stack = vec![canon_root.clone()];
     let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
+        let entries = fs::read_dir(&dir).map_err(io_err)?;
+        for entry in entries {
+            let p = entry.map_err(io_err)?.path();
             if let Ok(canon_p) = fs::canonicalize(&p)
                 && canon_p.starts_with(&canon_root)
             {
-                if canon_p.is_dir() {
-                    if !(canon_p != canon_root && canon_p.join("zed.manifest").is_file())
-                        && visited_dirs.insert(canon_p)
-                    {
+                let is_dir = canon_p.is_dir();
+                let start_dir = if is_dir {
+                    Some(canon_p.as_path())
+                } else {
+                    canon_p.parent()
+                };
+                if has_nested_manifest(start_dir, &canon_root) {
+                    continue;
+                }
+                if is_dir {
+                    if visited_dirs.insert(canon_p) {
                         stack.push(p);
                     }
                 } else if p.extension().is_some_and(|e| e == "zed") && canon_p.is_file() {
@@ -392,7 +384,25 @@ pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files.dedup();
-    files
+    Ok(files)
+}
+
+fn has_nested_manifest(mut cur: Option<&Path>, canon_root: &Path) -> bool {
+    while let Some(dir) = cur {
+        if dir == canon_root {
+            return false;
+        }
+        if dir.join("zed.manifest").is_file() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn discover_own_package_zed_files(pkg_root: &Path) -> Vec<PathBuf> {
+    discover_own_package_zed_files_checked(pkg_root).unwrap_or_default()
 }
 
 fn ensure_valid_unit_path(
@@ -400,9 +410,9 @@ fn ensure_valid_unit_path(
     canon_path: &Path,
     canon_root: &Path,
 ) -> Result<(), DriverError> {
-    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
-        && unit_path_from_file(canon_root, &canon_parent.join(file_name)).is_ok()
+        && unit_path_from_file(canon_root, &canon_parent.join(name)).is_ok()
     {
         return Ok(());
     }
@@ -411,22 +421,21 @@ fn ensure_valid_unit_path(
         .map_err(DriverError::Runtime)
 }
 
-fn sibling_import_paths(sib: &Path) -> Option<Vec<Vec<String>>> {
-    let src = fs::read_to_string(sib).ok()?;
+fn sibling_import_paths(sib: &Path) -> Vec<Vec<String>> {
+    let Ok(src) = fs::read_to_string(sib) else {
+        return Vec::new();
+    };
     let mut interner = Interner::new();
     let parsed = zed_syntax::parse_module(FileId(0), &src, &mut interner);
-    let imports = extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls);
-    Some(
-        imports
-            .into_iter()
-            .map(|spec| {
-                spec.path
-                    .iter()
-                    .map(|&s| interner.resolve_or_empty(s).to_owned())
-                    .collect()
-            })
-            .collect(),
-    )
+    extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls)
+        .into_iter()
+        .map(|spec| {
+            spec.path
+                .iter()
+                .map(|&s| interner.resolve_or_empty(s).to_owned())
+                .collect()
+        })
+        .collect()
 }
 
 /// Matches siblings' dotted imports to `canon_target` by canonical path.
@@ -436,15 +445,9 @@ fn find_importing_siblings_by_canon(
     canon_target: &Path,
 ) -> BTreeMap<PathBuf, Vec<String>> {
     let mut by_sib: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-    for sib in pkg_files {
-        if sib == canon_target {
-            continue;
-        }
-        let Some(paths) = sibling_import_paths(sib) else {
-            continue;
-        };
+    for sib in pkg_files.iter().filter(|s| s.as_path() != canon_target) {
         let mut matched = BTreeSet::new();
-        for dep_segs in paths {
+        for dep_segs in sibling_import_paths(sib) {
             let dep_file = resolve_unit_file(canon_root, &dep_segs);
             if fs::canonicalize(&dep_file).ok().as_deref() == Some(canon_target) {
                 matched.insert(dep_segs.join("."));
@@ -463,20 +466,16 @@ pub(crate) fn find_importing_siblings(
     canon_target: &Path,
     target_dotted: &str,
 ) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for sib in pkg_files {
-        if sib.as_path() != canon_target
-            && let Some(paths) = sibling_import_paths(sib)
-        {
-            for segs in paths {
-                if segs.join(".") == target_dotted {
-                    out.push(sib.clone());
-                    break;
-                }
-            }
-        }
-    }
-    out
+    pkg_files
+        .iter()
+        .filter(|sib| {
+            sib.as_path() != canon_target
+                && sibling_import_paths(sib)
+                    .iter()
+                    .any(|segs| segs.join(".") == target_dotted)
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -485,13 +484,14 @@ mod tests {
     use crate::oracle::TempDirGuard;
 
     #[test]
-    fn find_importing_siblings_matches_target_dotted() {
+    fn find_importing_siblings_and_discovery_errors() {
         if let Ok(tmp) = TempDirGuard::new("agent_edit_ws_sib") {
             let (t, a) = (tmp.dir.join("b.zed"), tmp.dir.join("a.zed"));
             let _ = fs::write(&t, "f() -> int = 1;\n");
             let _ = fs::write(&a, "import b.{f};\nmain() -> int = f();\n");
-            let res = find_importing_siblings(&[t.clone(), a.clone()], &t, "b");
-            assert_eq!(res, vec![a]);
+            let found = find_importing_siblings(&[t.clone(), a.clone()], &t, "b");
+            assert_eq!(found, vec![a]);
+            assert!(discover_own_package_zed_files_checked(&t).is_err());
         }
     }
 }

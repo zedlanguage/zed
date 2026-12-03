@@ -467,3 +467,88 @@ fn symlinked_module_alias_updates_importers_when_editing_alias_or_target()
     assert_eq!(run7.canonical, "int:42");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn nested_subpackage_symlinks_excluded_and_unreadable_subdir_aborts_edit()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let scratch = ScratchDir::new("subpkg_and_eperm")?;
+    let pkg = scratch.path.join("pkg");
+    let sub_src = pkg.join("sub").join("src");
+    fs::create_dir_all(&sub_src)?;
+    fs::write(pkg.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        pkg.join("sub").join("zed.manifest"),
+        "version = \"0.1.0\";\n",
+    )?;
+
+    let base_src = "helper(x: int) -> int = x + 1;\n";
+    let caller_src = "import base.{helper};\nmain() -> int = helper(41);\n";
+    let inner_src = "import base.{helper};\ninner_main() -> int = helper(9);\n";
+    let base_p = pkg.join("base.zed");
+    let caller_p = pkg.join("caller.zed");
+    let inner_p = sub_src.join("inner.zed");
+    fs::write(&base_p, base_src)?;
+    fs::write(&caller_p, caller_src)?;
+    fs::write(&inner_p, inner_src)?;
+
+    // Symlinks from parent package pointing inside a nested sub-package's subdirectory/file.
+    symlink(&sub_src, pkg.join("link_sub_src"))?;
+    symlink(&inner_p, pkg.join("link_inner.zed"))?;
+
+    let out = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(base_src),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "inc_one".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    )?;
+    assert!(out.written);
+    assert!(fs::read_to_string(&caller_p)?.contains("inc_one(41)"));
+    assert_eq!(
+        fs::read_to_string(&inner_p)?,
+        inner_src,
+        "nested sub-package file must never be edited via symlink"
+    );
+
+    // An unreadable subdirectory in the owning package must fail the edit rather than
+    // silently skipping hidden sibling callers and publishing a partial broken rename.
+    let blocked = pkg.join("blocked");
+    fs::create_dir_all(&blocked)?;
+    let hidden_p = blocked.join("hidden.zed");
+    let hidden_src = "import base.{inc_one};\nmain() -> int = inc_one(1);\n";
+    fs::write(&hidden_p, hidden_src)?;
+    let base_before = fs::read_to_string(&base_p)?;
+    let caller_before = fs::read_to_string(&caller_p)?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
+    let enforced = fs::read_dir(&blocked).is_err();
+    let blocked_res = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_before),
+            op: EditOp::Rename {
+                old: "inc_one".to_owned(),
+                new: "inc_two".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    );
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755))?;
+    if enforced {
+        assert!(
+            blocked_res.is_err(),
+            "unreadable in-package directory must abort package edit cleanly"
+        );
+        assert_eq!(fs::read_to_string(&base_p)?, base_before);
+        assert_eq!(fs::read_to_string(&caller_p)?, caller_before);
+    }
+    Ok(())
+}

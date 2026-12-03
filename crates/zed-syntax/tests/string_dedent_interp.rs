@@ -4,27 +4,32 @@
 
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Stmt, StringPart};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, ExprId, Stmt, StringPart};
 use zed_syntax::decode_string_literal;
-use zed_syntax::format::{format_expr, format_module};
+use zed_syntax::format::{format_expr, format_module, format_type};
 use zed_syntax::parser::{parse_expr, parse_module};
 
-fn assert_exprs_structurally_equal(
+fn exprs_structurally_equal(
     a: &AstArena,
     ia: &Interner,
     e1: ExprId,
     b: &AstArena,
     ib: &Interner,
     e2: ExprId,
-) {
+) -> Result<(), String> {
     let mut stack = vec![(e1, e2)];
-    let mut mismatch: Option<String> = None;
     while let Some((x, y)) = stack.pop() {
         match (a.expr(x), b.expr(y)) {
             (Some(Expr::Name(s1)), Some(Expr::Name(s2)))
             | (Some(Expr::Int(s1)), Some(Expr::Int(s2)))
             | (Some(Expr::String(s1)), Some(Expr::String(s2))) => {
-                assert_eq!(ia.resolve(*s1), ib.resolve(*s2));
+                if ia.resolve(*s1) != ib.resolve(*s2) {
+                    return Err(format!(
+                        "leaf mismatch: {:?} vs {:?}",
+                        ia.resolve(*s1),
+                        ib.resolve(*s2)
+                    ));
+                }
             }
             (
                 Some(Expr::Binary {
@@ -38,7 +43,9 @@ fn assert_exprs_structurally_equal(
                     rhs: r2,
                 }),
             ) => {
-                assert_eq!(o1, o2);
+                if o1 != o2 {
+                    return Err(format!("binary op mismatch: {o1:?} vs {o2:?}"));
+                }
                 stack.push((*l1, *l2));
                 stack.push((*r1, *r2));
             }
@@ -52,55 +59,105 @@ fn assert_exprs_structurally_equal(
                     tail: t2,
                 }),
             ) => {
-                assert_eq!(s1.len(), s2.len());
+                if s1.len() != s2.len() {
+                    return Err(format!("stmt count mismatch: {} vs {}", s1.len(), s2.len()));
+                }
                 for (&a_s, &b_s) in s1.iter().zip(s2.iter()) {
                     match (a.stmt(a_s), b.stmt(b_s)) {
                         (
-                            Some(Stmt::Bind { value: v1, .. }),
-                            Some(Stmt::Bind { value: v2, .. }),
-                        ) => stack.push((*v1, *v2)),
-                        (l, r) => {
-                            mismatch = Some(format!("stmt mismatch: {l:?} vs {r:?}"));
-                            break;
+                            Some(Stmt::Bind {
+                                local: loc1,
+                                targets: tg1,
+                                ty: ty1,
+                                value: v1,
+                            }),
+                            Some(Stmt::Bind {
+                                local: loc2,
+                                targets: tg2,
+                                ty: ty2,
+                                value: v2,
+                            }),
+                        ) => {
+                            if loc1 != loc2 || tg1.len() != tg2.len() {
+                                return Err(format!(
+                                    "bind header mismatch: local=({loc1},{loc2}) targets=({},{})",
+                                    tg1.len(),
+                                    tg2.len()
+                                ));
+                            }
+                            for (t1, t2) in tg1.iter().zip(tg2.iter()) {
+                                match (t1, t2) {
+                                    (BindTarget::Name(n1), BindTarget::Name(n2))
+                                        if ia.resolve(*n1) == ib.resolve(*n2) => {}
+                                    (BindTarget::Wild, BindTarget::Wild) => {}
+                                    _ => {
+                                        return Err(format!(
+                                            "bind target mismatch: {t1:?} vs {t2:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                            match (ty1, ty2) {
+                                (None, None) => {}
+                                (Some(a_ty), Some(b_ty))
+                                    if format_type(a, ia, *a_ty) == format_type(b, ib, *b_ty) => {}
+                                _ => {
+                                    return Err(format!("bind type mismatch: {ty1:?} vs {ty2:?}"));
+                                }
+                            }
+                            stack.push((*v1, *v2));
                         }
+                        (l, r) => return Err(format!("stmt mismatch: {l:?} vs {r:?}")),
                     }
                 }
-                if mismatch.is_some() {
-                    break;
-                }
-                assert_eq!(t1.is_some(), t2.is_some());
-                if let (Some(a_t), Some(b_t)) = (t1, t2) {
-                    stack.push((*a_t, *b_t));
+                match (t1, t2) {
+                    (Some(a_t), Some(b_t)) => stack.push((*a_t, *b_t)),
+                    (None, None) => {}
+                    _ => return Err("block tail presence mismatch".to_owned()),
                 }
             }
             (
                 Some(Expr::StringInterp { parts: p1, .. }),
                 Some(Expr::StringInterp { parts: p2, .. }),
             ) => {
-                assert_eq!(p1.len(), p2.len(), "interp part count mismatch");
+                if p1.len() != p2.len() {
+                    return Err(format!(
+                        "interp part count mismatch: {} vs {}",
+                        p1.len(),
+                        p2.len()
+                    ));
+                }
                 for (a_p, b_p) in p1.iter().zip(p2.iter()) {
                     match (a_p, b_p) {
                         (StringPart::Literal(l1), StringPart::Literal(l2)) => {
-                            assert_eq!(ia.resolve(*l1), ib.resolve(*l2));
+                            if ia.resolve(*l1) != ib.resolve(*l2) {
+                                return Err(format!(
+                                    "literal mismatch: {:?} vs {:?}",
+                                    ia.resolve(*l1),
+                                    ib.resolve(*l2)
+                                ));
+                            }
                         }
                         (StringPart::Hole(h1), StringPart::Hole(h2)) => stack.push((*h1, *h2)),
-                        (l, r) => {
-                            mismatch = Some(format!("part mismatch: {l:?} vs {r:?}"));
-                            break;
-                        }
+                        (l, r) => return Err(format!("part mismatch: {l:?} vs {r:?}")),
                     }
                 }
-                if mismatch.is_some() {
-                    break;
-                }
             }
-            (l, r) => {
-                mismatch = Some(format!("expr mismatch: {l:?} vs {r:?}"));
-                break;
-            }
+            (l, r) => return Err(format!("expr mismatch: {l:?} vs {r:?}")),
         }
     }
-    assert_eq!(mismatch, None);
+    Ok(())
+}
+
+fn assert_exprs_structurally_equal(
+    a: &AstArena,
+    ia: &Interner,
+    e1: ExprId,
+    b: &AstArena,
+    ib: &Interner,
+    e2: ExprId,
+) {
+    assert_eq!(exprs_structurally_equal(a, ia, e1, b, ib, e2), Ok(()));
 }
 
 #[test]
@@ -318,5 +375,48 @@ g() -> Utf8String = \"${{ a = \"plain\"; b = \"${a}\"; b }}\";
     let mut i4 = Interner::new();
     let p4 = parse_module(FileId(3), triple_comment, &mut i4);
     assert!(p4.errors.is_empty(), "{:?}", p4.errors);
+
+    // Subtree formatting of nested `Expr::StringInterp` containing bidi overrides,
+    // combining/non-NFC code points, control chars, and astral scalars must escape
+    // via `\u{...}` so re-lexing produces zero `ForbiddenBidiChar`/`NonNfcSource` errors.
+    let tricky_src = "\"outer ${\"a\\u{202E}b\\u{2066}e\\u{0301}\\u{212B}\\u{1100}\\u{1161}\\u{0001}\\u{007F}\\u{0085}\\u{1F600}${x}\"}\"";
+    let mut i_tr = Interner::new();
+    let (a_tr, root_tr, errs_tr) = parse_expr(FileId(9), tricky_src, &mut i_tr);
+    assert!(errs_tr.is_empty(), "{errs_tr:?}");
+    let Some(Expr::StringInterp { parts: trp, .. }) = a_tr.expr(root_tr) else {
+        return Err("expected outer tricky StringInterp".to_owned());
+    };
+    let Some(StringPart::Hole(inner_tr)) = trp.get(1) else {
+        return Err("expected inner tricky hole".to_owned());
+    };
+    let tr_fmt = format_expr(&a_tr, &i_tr, *inner_tr);
+    assert!(
+        tr_fmt.is_ascii() && !tr_fmt.chars().any(char::is_control),
+        "formatted nested interpolation must be printable ASCII: {tr_fmt:?}"
+    );
+    for esc in [
+        "\\u{202E}",
+        "\\u{0301}",
+        "\\u{212B}",
+        "\\u{0001}",
+        "\\u{1F600}",
+    ] {
+        assert!(tr_fmt.contains(esc), "missing escape `{esc}` in {tr_fmt:?}");
+    }
+    let mut i_tr2 = Interner::new();
+    let (a_tr2, re_tr, errs_tr2) = parse_expr(FileId(10), &tr_fmt, &mut i_tr2);
+    assert!(errs_tr2.is_empty(), "{errs_tr2:?} for {tr_fmt:?}");
+    assert_exprs_structurally_equal(&a_tr, &i_tr, *inner_tr, &a_tr2, &i_tr2, re_tr);
+
+    // Negative control: `exprs_structurally_equal` must reject blocks differing only in binder name.
+    let mut i_n1 = Interner::new();
+    let (a_n1, e_n1, err_n1) = parse_expr(FileId(11), "{ a = \"plain\"; x }", &mut i_n1);
+    let mut i_n2 = Interner::new();
+    let (a_n2, e_n2, err_n2) = parse_expr(FileId(12), "{ b = \"plain\"; x }", &mut i_n2);
+    assert!(err_n1.is_empty() && err_n2.is_empty());
+    assert!(
+        exprs_structurally_equal(&a_n1, &i_n1, e_n1, &a_n2, &i_n2, e_n2).is_err(),
+        "structural equality helper must detect binding target name mismatch"
+    );
     Ok(())
 }

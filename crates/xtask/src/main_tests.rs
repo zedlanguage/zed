@@ -538,3 +538,116 @@ pub fn after_raw_bytes() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn check_interior_mutability_unicode_comments_banned_types_and_line_numbers() {
+    use crate::hygiene::find_forbidden_interior_mutability;
+
+    // Unicode identifier continuations, non-ASCII char literals, and `'static mut` lifetimes
+    // must NOT trigger false positives.
+    let unicode_benign = concat!(
+        "struct Mutexé(u32);\n",
+        "struct éMutex(u32);\n",
+        "fn ok(x: &'static mut u32) -> (Mutexé, éMutex, char) { (Mutexé(*x), éMutex(0), 'é') }\n",
+    );
+    assert_eq!(find_forbidden_interior_mutability(unicode_benign), None);
+
+    // Comment- and newline-separated `thread_local!` and `static mut`.
+    assert_eq!(
+        find_forbidden_interior_mutability("thread_local\n! { static X: u8 = 0; }\n"),
+        Some((1, "thread_local!"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("thread_local /* gap */ ! { static X: u8 = 0; }\n"),
+        Some((1, "thread_local!"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("thread_local // gap\n! { static X: u8 = 0; }\n"),
+        Some((1, "thread_local!"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("static mut COUNTER: u32 = 0;\n"),
+        Some((1, "static mut"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability("static /* note */\nmut COUNTER: u32 = 0;\n"),
+        Some((1, "static mut"))
+    );
+
+    // Expanded forbidden interior-mutability primitives.
+    for (src, expected) in [
+        ("use std::cell::Cell;\n", "Cell"),
+        ("use std::cell::UnsafeCell;\n", "UnsafeCell"),
+        ("use std::cell::OnceCell;\n", "OnceCell"),
+        ("use std::cell::LazyCell;\n", "LazyCell"),
+        ("use std::sync::LazyLock;\n", "LazyLock"),
+        ("use std::sync::RwLock;\n", "RwLock"),
+    ] {
+        assert_eq!(
+            find_forbidden_interior_mutability(src),
+            Some((1, expected)),
+            "failed to reject `{expected}` in `{src}`"
+        );
+    }
+
+    // `#[cfg(test)]` static mut is skipped, while subsequent production code is scanned.
+    let cfg_static_mut = concat!(
+        "#[cfg(test)]\n",
+        "static mut TEST_ONLY: u32 = 0;\n",
+        "pub fn prod() { let _ = Cell::new(0); }\n",
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability(cfg_static_mut),
+        Some((3, "Cell"))
+    );
+
+    // Escaped newlines (`\\\n` and `\\\r\n`) inside quoted strings keep exact line numbers.
+    let escaped_lf = "let s = \"line1\\\nline2\";\nlet _ = Mutex::new(0);\n";
+    assert_eq!(
+        find_forbidden_interior_mutability(escaped_lf),
+        Some((3, "Mutex"))
+    );
+    let escaped_crlf = "let s = \"line1\\\r\nline2\";\nlet _ = RwLock::new(0);\n";
+    assert_eq!(
+        find_forbidden_interior_mutability(escaped_crlf),
+        Some((3, "RwLock"))
+    );
+
+    // Additional `#[cfg(test)]` edge cases (EOF after attr, `pub(crate) type`, block comment,
+    // malformed cfg attrs, and non-UTF-8 source file error in `check_workspace_dag`).
+    assert_eq!(find_forbidden_interior_mutability("#[cfg(test)]   "), None);
+    assert_eq!(
+        find_forbidden_interior_mutability(
+            "#[cfg(test)] /* doc */ pub(crate) type T = RefCell<u8>;\nlet _ = Mutex::new(0);\n"
+        ),
+        Some((2, "Mutex"))
+    );
+    assert_eq!(
+        find_forbidden_interior_mutability(
+            "#[cfg] #[cfg(test] #[cfg(test)] fn f() { let _ = (1, [2]); }\n#[cfg(test) fn g() {}\n"
+        ),
+        None
+    );
+
+    let bad_base = std::env::temp_dir().join(format!("xtask_hygiene_io_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bad_base);
+    std::fs::create_dir_all(bad_base.join("syn/src")).unwrap();
+    std::fs::write(
+        bad_base.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"syn\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bad_base.join("clippy.toml"),
+        "allow-unwrap-in-tests = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bad_base.join("syn/Cargo.toml"),
+        "[package]\nname = \"zed-syntax\"\n",
+    )
+    .unwrap();
+    std::fs::write(bad_base.join("syn/src/lib.rs"), [0xffu8, 0xfeu8]).unwrap();
+    assert!(check_workspace_dag(&bad_base).is_err());
+    let _ = std::fs::remove_dir_all(&bad_base);
+}

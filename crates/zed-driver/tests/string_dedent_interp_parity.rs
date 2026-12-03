@@ -391,6 +391,7 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "    cost=\\$${x}\n",
             "    \"\"\";\n",
             "esc_and_adj(a: int, b: int) -> Utf8String = \"${a}${b}\\n\\r\\t\\0\\\\\\\"\\u{0001}\";\n",
+            "bidi_nfc(s: Utf8String) -> Utf8String = \"\\u{202E}e\\u{0301}${s}\";\n",
             "local fail() -> #boom = #boom;\n",
             "render_fail() -> #boom = \"val=${fail()}\";\n",
         ),
@@ -448,28 +449,40 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
             "render_wide(s: Utf8String) -> Utf8String = \"${s}\";\n",
         ),
     )?;
+    fs::write(
+        dir.join("diamond_shout.zed"),
+        concat!(
+            "type DiaA = Utf8String;\n",
+            "type DiaB = DiaA | DiaA;\n",
+            "local Utf8String(s: DiaB) -> Utf8String = s ++ \"?\";\n",
+            "diamond_exclaim(s: Utf8String) -> Utf8String = \"${s}\";\n",
+        ),
+    )?;
     let main_p = dir.join("main.zed");
     fs::write(
         &main_p,
         concat!(
-            "import fmt.{render, nested, dedented, esc_and_adj, render_fail};\n",
+            "import fmt.{render, nested, dedented, esc_and_adj, bidi_nfc, render_fail};\n",
             "import plain.{echo, echo2, plain_fail, block_local_flag};\n",
             "import shout.{exclaim};\n",
             "import alias_shout.{exclaim_alias, alias_fail};\n",
             "import atom_fmt.{catch_atom};\n",
             "import ushout.{ask, ask_bool};\n",
             "import wide_alias.{render_wide};\n",
+            "import diamond_shout.{diamond_exclaim};\n",
             "Utf8String(x: int) -> Utf8String = if x == 7 { \"ENTRY_WRONG\" } else { \"entry\" };\n",
-            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
+            "main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n",
             "    render(\"zed\", 6),\n",
             "    nested(7),\n",
             "    dedented(7),\n",
             "    esc_and_adj(7, 8),\n",
+            "    bidi_nfc(\"ok\"),\n",
             "    echo(\"ok\"),\n",
             "    echo2(\"id\"),\n",
             "    block_local_flag(true),\n",
             "    exclaim(\"boom\"),\n",
             "    exclaim_alias(\"boom\"),\n",
+            "    diamond_exclaim(\"dia\"),\n",
             "    ask(\"hi\"),\n",
             "    ask_bool(true),\n",
             "    render_wide(\"hello\"),\n",
@@ -494,11 +507,13 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         "str:\"out[in(seven)]\",",
         "str:\"cost=$seven\",",
         "str:\"sevenother\\n\\r\\t\\0\\\\\\\"\\u{1}\",",
+        "str:\"\\u{202e}e\\u{301}ok\",",
         "str:\"plain=ok\",",
         "str:\"id\",",
         "str:\"flag=yes\",",
         "str:\"boom!\",",
         "str:\"boom!\",",
+        "str:\"dia?\",",
         "str:\"hi\",",
         "str:\"?\",",
         "str:\"hello\",",
@@ -538,11 +553,9 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
     )?;
 
     // Negative isolation control: non-entry unit lacking `Utf8String(int)` MUST NOT
-    // silently capture entry unit's `Utf8String(int)` after linking (pin exact code & file).
-    fs::write(
-        dir.join("leak.zed"),
-        "bad(x: int) -> Utf8String = \"leak=${x}\";\n",
-    )?;
+    // silently capture entry unit's `Utf8String(int)` after linking (pin exact code, file, span).
+    let leak_src = "bad(x: int) -> Utf8String = \"leak=${x}\";\n";
+    fs::write(dir.join("leak.zed"), leak_src)?;
     let leak_main = dir.join("leak_main.zed");
     fs::write(
         &leak_main,
@@ -558,18 +571,95 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         "non-entry unit must not capture entry unit's Utf8String(int)"
     );
     let leak_diag = leak_ws.render_diagnostics(zed_driver::DiagFormat::Plain);
+    let leak_err = leak_ws
+        .diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code.as_str() == "E_TYPE_MISMATCH")
+        .ok_or_else(|| {
+            format!("expected E_TYPE_MISMATCH on isolated non-entry unit, got:\n{leak_diag}")
+        })?;
+    let leak_span = leak_err.primary_span().ok_or("missing leak primary span")?;
+    let leak_sf = leak_ws
+        .workspace
+        .as_ref()
+        .ok_or("missing loaded workspace")?
+        .sources
+        .get(leak_span.file)
+        .ok_or("missing leak source file")?;
     assert!(
-        leak_ws
-            .diagnostics
-            .as_slice()
-            .iter()
-            .any(|d| d.code.as_str() == "E_TYPE_MISMATCH"),
-        "expected E_TYPE_MISMATCH on isolated non-entry unit, got:\n{leak_diag}"
+        leak_sf.name().ends_with("leak.zed"),
+        "diagnostic file must be leak.zed, got `{}`",
+        leak_sf.name()
     );
+    let leak_x_start = leak_src.find("${x}").ok_or("missing ${x}")? + 2;
+    assert_eq!(leak_span.start.as_usize(), leak_x_start);
+    assert_eq!(leak_span.end.as_usize(), leak_x_start + 1);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn entry_unit_shadowed_never_alias_does_not_hijack_interp_bottom_shim() -> TestRes {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zed_driver::{PackageConfig, compile_workspace_file, run_workspace_jit};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "zed_never_shadow_interp_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        dir.join("helper.zed"),
+        concat!(
+            "local Utf8String(x: int) -> Utf8String = if x == 7 { \"seven\" } else { \"other\" };\n",
+            "local fail() -> #boom = #boom;\n",
+            "render_int(x: int) -> Utf8String = \"n=${x}\";\n",
+            "render_fail() -> #boom = \"v=${fail()}\";\n",
+        ),
+    )?;
+    let main_p = dir.join("main.zed");
+    fs::write(
+        &main_p,
+        concat!(
+            "import helper.{render_int, render_fail};\n",
+            "type Never = int;\n",
+            "use_shadow(v: Never) -> int = v + 1;\n",
+            "main() -> (int, Utf8String, Utf8String) = (\n",
+            "    use_shadow(41),\n",
+            "    render_int(7),\n",
+            "    render_fail() else #boom -> \"caught\"\n",
+            ");\n",
+        ),
+    )?;
+
+    let ws = compile_workspace_file(&main_p, PackageConfig::default())?;
     assert!(
-        leak_diag.contains("leak.zed"),
-        "diagnostic must point at leak.zed, got:\n{leak_diag}"
+        !ws.has_errors(),
+        "entry `type Never = int` must not hijack synthesized bottom shim:\n{}",
+        ws.render_diagnostics(zed_driver::DiagFormat::Plain)
     );
+    let expected = "tuple:(int:42,str:\"n=seven\",str:\"caught\")";
+    let run = run_workspace_jit(
+        &main_p,
+        PackageConfig::default(),
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(run.live_objects, 0);
+    assert_eq!(run.canonical, expected);
+    let linked = ws
+        .linked_source
+        .as_deref()
+        .ok_or("expected linked source for Never-shadow workspace")?;
+    assert_4way_parity("shadowed_never_interp_linked", linked, expected)?;
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
