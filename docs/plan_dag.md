@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 10b (Ring R4: R4-01a & R4-02a 100% Done, R4-01b Active [frame-ring, patch-splice], R4-02b unlocked; off-DAG R0–R3-02h Round-5 final convergence running & Ring-R3 Round-1 5/5 sealed)
+Current wave: Wave 10c (Ring R4: R4-01a & R4-02a 100% Done; R4-01b/frame-ring Done, R4-01b/patch-splice & R4-02b/{reuse-opt,iter-drop} Active; off-DAG R0–R3-02h Round-5 running & Ring-R3 Round-2 staged)
 
 ## Status
 
-### Wave 10b Active — `4/10` Rings (`R0`–`R3` 100% Complete), `39/63` Macro Goals, `177/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 10c Active — `4/10` Rings (`R0`–`R3` 100% Complete), `39/63` Macro Goals, `178/287` Tasks Done Across All `63/63` Sub-DAGs
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -20,10 +20,10 @@ Current wave: Wave 10b (Ring R4: R4-01a & R4-02a 100% Done, R4-01b Active [frame
   - **`R3-03b2` (`law-replay` `7c191813b`, `fuse-check` `71e621eab`, `mutation-audit` `dba44a1a3`) 100% Done:** independent tiny-TCB 28-law replay, Weld fusion equivalence + Perceus RC audit, unified snapshot-free `verify_combined_cert`, and `320` adversarial certificate mutations with `0` false accepts.
   - **`R4-01a/gen-ast` + `R4-02a/mu-types` (`f483117a2`) Done:** full generation/loop AST (`loop [t]`, `initial [with carryForward]`, `frames[-k]`, `while`/`until`/`break`, `*.`, `with bound(n)`) in `zed-syntax` and contractive regular recursive `TypeNode::Mu`/`MuVar` + coinductive semantic subtyping/emptiness in `zed-types`.
   - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
-- **Active code-creation frontier (on-DAG, Ring `R4` Wave 10b):**
-  - **`R4-01a` (`22046a2a6`) & `R4-02a` 100% Done (`39/63` macro goals, `177/287` tasks):** both first-half Ring-`R4` macro goals are completely sealed, unlocking **`R4-01b`** and **`R4-02b`**!
-  - **`R4-01b` Active (`frame-ring` `[w-kernel]`, `patch-splice` `[rust-standards]`):** guarded `k`-frame ring buffers (`zed-rt`/`zed-zir`) and persistent augmented-tree `patch`/`splice` bulk updates with failure-as-data preservation.
-  - **`R4-02b` Unlocked (`reuse-opt`, `iter-drop`):** ready to dispatch for Perceus whole-loop/TRMC/Frame Callables reuse and constant-stack intrusive `DropQueue`.
+- **Active code-creation frontier (on-DAG, Ring `R4` Wave 10c):**
+  - **`R4-01a` (`22046a2a6`) & `R4-02a` (`492e32d4c`) 100% Done (`39/63` macro goals, `178/287` tasks):** both first-half Ring-`R4` macro goals are completely sealed!
+  - **`R4-01b` Active (`frame-ring` Done; `patch-splice` Active `[rust-standards]`):** guarded `k`-frame ring buffers & ZIR frame windows sealed (`98.80% R / 100.00% F / 99.74% L`, `1.00x` `O(1)` `ExpectZero`); persistent augmented-tree `patch`/`splice` bulk updates actively building (unlocks `par-seq-upd`).
+  - **`R4-02b` Active (`reuse-opt` Active `[audit-frontend]`, `iter-drop` Active `[audit-backend-build]`):** Perceus whole-loop/TRMC/`REFCOUNT_FRAME` reuse and constant-stack zero-alloc intrusive `DropQueue` / retire queue / `EXIT-nofree` actively building in parallel.
 - **Active background cross-review (off-DAG, never blocking forward code creation):**
   - **`R0–R3-02h` Round-5 final convergence running (`80619561d`):** all `17/17` Round-4 blocking + `10/10` non-blocking fixes sealed (`ac1b8a308`, `2e523fec7`, `80619561d`); all 4 independent seats running Round-5 final convergence check.
   - **`R3` Round-1 100% sealed (`5/5` tracks, `37/37` blocking + `11/11` non-blocking):** `R3-R1-B` (`7c6836f70`), `R3-R1-D` (`53b5e2697`), `R3-R1-C` (`d67826286`), `R3-R1-A` (`a0f614489`), and `R3-R1-E` (`80619561d`) all sealed — Ring-`R3` Round-2 convergence queued next.
@@ -104,7 +104,7 @@ Current wave: Wave 10b (Ring R4: R4-01a & R4-02a 100% Done, R4-01b Active [frame
 | 21 | R4-01a | Done: R4 acyclic DAG generations and loops (initial w::frames[-1], for/while/until) with U_k break checkpoints | L | yes | R3-03b2, R3-04 | `crates/zed-syntax`, `crates/zed-check`, `crates/zed-zir` |
 | 21 | R4-02a | Done: R4 recursive functions, mu-types, and structural termination admission and descent checks | L | yes | R3-03b2, R3-04 | `crates/zed-types`, `crates/zed-check`, `crates/zed-verify` |
 | 22 | R4-01b | Active: R4 generation history windows, patch/splice, and parallel sequence updates | M | yes | R4-01a | `crates/zed-zir`, `crates/zed-rt`, `crates/zed-codegen` |
-| 22 | R4-02b | R4 Perceus in-place reuse specialization, Value-Hole TRMC, Frame Callables, intrusive DropQueue, and recursive container fusion | L | yes | R4-01a, R4-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
+| 22 | R4-02b | Active: R4 Perceus in-place reuse specialization, Value-Hole TRMC, Frame Callables, intrusive DropQueue, and recursive container fusion | L | yes | R4-01a, R4-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
 | 23 | R5-01a | R5 capability-based Ports (stdio, fs, clock, process, net, structured logging) and deterministic test doubles | M | no | R4-01b, R4-02b | `crates/zed-rt`, `crates/zed-driver` |
 | 23 | R5-02a | R5 ordered streams, waves, push-pull fusion, and DBSP incremental delta operators | L | yes | R4-01b, R4-02b | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
 | 24 | R5-01b | R5 lossless binary and text codecs with verified round-trip decoders | M | no | R5-01a | `zed/prelude/`, `crates/zed-rt` |
@@ -309,12 +309,12 @@ Current wave: Wave 10b (Ring R4: R4-01a & R4-02a 100% Done, R4-01b Active [frame
 | R4-02a | fold-map-rec | Done: Recursive union fold/map elaboration with constant-stack Euler-tour contraction | rec-scc | `crates/zed-check/src/rec_fold.rs`, `crates/zed-zir/src/rec.rs` |
 | R4-02a | descent-table | Done: Closed-catalog structural and ranking-measure table inference with closed-form call bounds | rec-scc | `crates/zed-check/src/descent.rs`, `crates/zed-check/src/call_bound.rs` |
 | R4-02a | term-verify | Done: Independent termination obligation checking in zed-verify and CompileDag Effects publication | fold-map-rec, descent-table | `crates/zed-verify/src/termination.rs`, `crates/zed-stage/src/rec_effects.rs` |
-| R4-01b | frame-ring | Active [w-kernel]: Guarded k-frame ring buffers and uniform frames[-k] outOfBounds window indexing | none | `crates/zed-rt/src/frame_ring.rs`, `crates/zed-zir/src/frames.rs` |
+| R4-01b | frame-ring | Done: Guarded k-frame ring buffers and uniform frames[-k] outOfBounds window indexing | none | `crates/zed-rt/src/frame_ring.rs`, `crates/zed-zir/src/frames.rs` |
 | R4-01b | patch-splice | Active [rust-standards]: Persistent augmented-tree patch and splice bulk updates with failure-as-data preservation | none | `crates/zed-rt/src/patch.rs`, `crates/zed-zir/src/patch.rs` |
 | R4-01b | par-seq-upd | Wavefront skewing and parallel sequence update lowering for stencil and DP loops | frame-ring, patch-splice | `crates/zed-codegen/src/loop_gen.rs`, `crates/zed-rt/src/wavefront.rs` |
 | R4-01b | gen-parity | Edit-distance, heat-stencil, and parent-chain convergence tests plus scaling suite | par-seq-upd | `crates/zed-driver/tests/r4_generations.rs` |
-| R4-02b | reuse-opt | Whole-loop and recursive Perceus reuse token pairing, Value-Hole TRMC constructor-tail lowering, and Frame Callables (REFCOUNT_FRAME) | none | `crates/zed-opt/src/reuse.rs`, `crates/zed-zir/src/reuse_loop.rs` |
-| R4-02b | iter-drop | Constant-stack iterative RC drop worklists, zero-alloc intrusive DropQueue via rc == 0 word, and exit-time OS reclaim fast path | none | `crates/zed-rt/src/iter_drop.rs` |
+| R4-02b | reuse-opt | Active [audit-frontend]: Whole-loop and recursive Perceus reuse token pairing, Value-Hole TRMC constructor-tail lowering, and Frame Callables (REFCOUNT_FRAME) | none | `crates/zed-opt/src/reuse.rs`, `crates/zed-zir/src/reuse_loop.rs` |
+| R4-02b | iter-drop | Active [audit-backend-build]: Constant-stack iterative RC drop worklists, zero-alloc intrusive DropQueue via rc == 0 word, and exit-time OS reclaim fast path | none | `crates/zed-rt/src/iter_drop.rs` |
 | R4-02b | rec-fuse | Deforestation, Value-Hole TRMC fusion, and recursive container stage fusion with verified certificates | reuse-opt | `crates/zed-opt/src/rec_fuse.rs` |
 | R4-02b | r4-corpus | End-to-end R4 corpus suite including 100k-node constant-stack fold and tiny typechecker canary | iter-drop, rec-fuse | `crates/zed-driver/tests/r4_corpus.rs` |
 | R5-01a | port-types | Capability port types, InStream/OutStream descriptors, purity-region effect tags, and linear mustConsume(by:, else:) + optional onAbort resource token checking (E_UNCONSUMED_RESOURCE) | none | `crates/zed-rt/src/port_types.rs`, `crates/zed-check/src/ports.rs`, `crates/zed-zir/src/validate_ports.rs` |

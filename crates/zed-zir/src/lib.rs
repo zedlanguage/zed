@@ -33,6 +33,15 @@ mod contify_rewrite;
 pub mod error;
 /// Explicit edge facts ([`EdgeFact`], [`ZirType`], [`DomainSummary`], [`AliasClass`], [`Purity`], [`CostHint`]).
 pub mod facts;
+/// ZIR frame-window planning, validation, α-invariant hashing, binary codec, lowering, and parity evaluation (`R4-01b/frame-ring`).
+pub mod frames;
+mod frames_codec;
+mod frames_eval;
+mod frames_eval_vm;
+mod frames_hash;
+mod frames_lower;
+mod frames_lower_access;
+mod frames_validate;
 /// Iterative `O(V + E)` α-invariant BLAKE3 content addressing.
 pub mod hash;
 mod hash_facts;
@@ -142,6 +151,14 @@ pub use error::{CodecError, ZirError};
 pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
     ValueRepr, ZirType,
+};
+pub use frames::{
+    FRAME_CODEC_MAGIC, FRAME_CODEC_VERSION, FRAME_LOWER_HASH_TAG, FRAME_PLAN_HASH_TAG,
+    FrameAccessKind, FrameAccessSite, FrameBoundsProof, FrameEvalInput, FrameEvalResult,
+    FrameEvalVal, FrameLoweredIr, FramePlanError, FrameVarWindowSpec, FrameWindowPlan,
+    compute_frame_lowered_digest, compute_frame_window_digest, decode_frame_window_plan,
+    encode_frame_window_plan, eval_frame_plan_ref, eval_lowered_frame_zir, infer_bounds_proof,
+    lower_frame_window_to_zir, validate_frame_window_plan,
 };
 pub use hash::{alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_region};
 pub use ir::{

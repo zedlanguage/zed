@@ -26,6 +26,8 @@ pub mod abi_maps;
 pub mod abi_objects;
 pub mod abi_ports;
 pub mod bytes;
+pub mod frame_ring;
+mod frame_ring_ops;
 pub mod heap;
 mod heap_api;
 mod heap_api_coll;
@@ -97,6 +99,7 @@ pub mod word;
 pub mod word_cmp;
 mod word_cmp_key;
 
+pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
 pub use heap_atomic::{RC_ATOMIC_BIT, RC_COUNT_MASK, SharedHeapView, rc_count_of, rc_is_atomic};
 pub use heap_coll::{
