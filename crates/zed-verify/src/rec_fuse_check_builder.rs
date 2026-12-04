@@ -1,27 +1,31 @@
-//! Error-latching RVSDG [`ModuleBuilder`] wrapper and module-wide clone scratch
-//! for strictly `O(V + E)` independent replay in `zed-verify::rec_fuse_check`.
+//! Error-latching RVSDG [`ModuleBuilder`] wrapper and reusable `FxHashMap` clone
+//! scratch for strictly `O(|patch|)` single-function replay in
+//! `zed-verify::rec_fuse_check`.
 
-use zed_ds::DenseMap;
+use zed_hash::FxHashMap;
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, ModuleBuilder, NodeId, NodeRemapInfo,
     ParamSpec, PortOp, PrimOp, RegionId, RegionKind, ValueId, ValueKeyPath, ZirError, ZirModule,
 };
 
-/// Module-wide reusable scratch maps for strictly `O(V + E)` iterative cloning.
+/// Reusable single-function clone scratch maps (`O(|patch|)` per step, zero `O(V)` resets).
+#[derive(Default)]
 pub(crate) struct VerifyCloneScratch {
-    pub(crate) vmap: DenseMap<ValueId, ValueId>,
-    pub(crate) rmap: DenseMap<RegionId, RegionId>,
-    pub(crate) nmap: DenseMap<NodeId, NodeId>,
+    pub(crate) vmap: FxHashMap<ValueId, ValueId>,
+    pub(crate) rmap: FxHashMap<RegionId, RegionId>,
+    pub(crate) nmap: FxHashMap<NodeId, NodeId>,
 }
 
 impl VerifyCloneScratch {
-    pub(crate) fn for_module(module: &ZirModule) -> Self {
-        Self {
-            vmap: DenseMap::with_capacity(module.values.len()),
-            rmap: DenseMap::with_capacity(module.regions.len()),
-            nmap: DenseMap::with_capacity(module.nodes.len()),
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.vmap.clear();
+        self.rmap.clear();
+        self.nmap.clear();
     }
 }
 
@@ -49,12 +53,12 @@ impl VerifyEmitter {
         }
     }
 
-    pub(crate) fn map_val(&mut self, vmap: &DenseMap<ValueId, ValueId>, old: ValueId) -> ValueId {
+    pub(crate) fn map_val(&mut self, vmap: &FxHashMap<ValueId, ValueId>, old: ValueId) -> ValueId {
         let missing = ZirError::ValueOutOfBounds {
             value: old,
             count: vmap.len(),
         };
-        self.latch(vmap.get(old).copied().ok_or(missing), ValueId(0))
+        self.latch(vmap.get(&old).copied().ok_or(missing), ValueId(0))
     }
 
     pub(crate) fn set_entry(&mut self, func: FuncId) {

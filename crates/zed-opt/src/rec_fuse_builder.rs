@@ -1,27 +1,31 @@
-//! Error-latching RVSDG [`ModuleBuilder`] wrapper and reusable scratch maps for
-//! strictly `O(V + E)` lowering in `zed-opt::rec_fuse`.
+//! Error-latching RVSDG [`ModuleBuilder`] wrapper and reusable `FxHashMap`
+//! scratch for strictly `O(|patch|)` single-function lowering in
+//! `zed-opt::rec_fuse`.
 
-use zed_ds::DenseMap;
+use zed_hash::FxHashMap;
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, ModuleBuilder, NodeId, NodeRemapInfo,
     ParamSpec, PortOp, PrimOp, RegionId, RegionKind, ValueId, ValueKeyPath, ZirError, ZirModule,
 };
 
-/// Module-wide reusable scratch state (`O(V + E)` total allocation per step).
+/// Reusable single-function clone scratch state (`O(|patch|)` per step, zero `O(V)` resets).
+#[derive(Default)]
 pub(crate) struct OptCloneScratch {
-    pub(crate) vmap: DenseMap<ValueId, ValueId>,
-    pub(crate) rmap: DenseMap<RegionId, RegionId>,
-    pub(crate) nmap: DenseMap<NodeId, NodeId>,
+    pub(crate) vmap: FxHashMap<ValueId, ValueId>,
+    pub(crate) rmap: FxHashMap<RegionId, RegionId>,
+    pub(crate) nmap: FxHashMap<NodeId, NodeId>,
 }
 
 impl OptCloneScratch {
-    pub(crate) fn for_module(module: &ZirModule) -> Self {
-        Self {
-            vmap: DenseMap::with_capacity(module.values.len()),
-            rmap: DenseMap::with_capacity(module.regions.len()),
-            nmap: DenseMap::with_capacity(module.nodes.len()),
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.vmap.clear();
+        self.rmap.clear();
+        self.nmap.clear();
     }
 }
 
@@ -49,16 +53,12 @@ impl OptEmitter {
         }
     }
 
-    pub(crate) fn map_val(&mut self, vmap: &DenseMap<ValueId, ValueId>, old: ValueId) -> ValueId {
+    pub(crate) fn map_val(&mut self, vmap: &FxHashMap<ValueId, ValueId>, old: ValueId) -> ValueId {
         let missing = ZirError::ValueOutOfBounds {
             value: old,
             count: vmap.len(),
         };
-        self.latch(vmap.get(old).copied().ok_or(missing), ValueId(0))
-    }
-
-    pub(crate) fn set_entry(&mut self, func: FuncId) {
-        self.builder.set_entry(func);
+        self.latch(vmap.get(&old).copied().ok_or(missing), ValueId(0))
     }
 
     pub(crate) fn begin_function(
@@ -249,5 +249,34 @@ impl OptEmitter {
             Some(e) => Err(e),
             None => Ok(self.builder.finish()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_hash::FxHashMap;
+    use zed_zir::{ValueId, ZirError};
+
+    use super::{OptCloneScratch, OptEmitter};
+
+    #[test]
+    fn opt_emitter_latches_first_error_and_missing_map_val() {
+        let mut sc = OptCloneScratch::new();
+        sc.vmap.insert(ValueId(0), ValueId(1));
+        sc.clear();
+        assert!(sc.vmap.is_empty());
+
+        let mut e = OptEmitter::new();
+        let empty = FxHashMap::default();
+        assert_eq!(e.map_val(&empty, ValueId(7)), ValueId(0));
+        // Second error does not overwrite first latched error.
+        assert_eq!(e.map_val(&empty, ValueId(8)), ValueId(0));
+        assert!(matches!(
+            e.finish(),
+            Err(ZirError::ValueOutOfBounds {
+                value: ValueId(7),
+                ..
+            })
+        ));
     }
 }

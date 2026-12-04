@@ -4,7 +4,7 @@
 use zed_ds::Id;
 
 use crate::builder::ParamSpec;
-use crate::facts::{AliasClass, ZirType};
+use crate::facts::AliasClass;
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, PrimOp, RegionId, ZirModule};
 use crate::rc_liveness::{ModuleLiveness, analyze_liveness, collect_child_regions};
 use crate::rc_reuse::{ReuseLayout, alloc_layout};
@@ -15,6 +15,9 @@ use super::clone::{
 };
 use super::emit::TrmcEmitter;
 use super::trmc_emit::emit_trmc_lowered_func;
+use super::trmc_purity::{
+    compute_func_impure_mask, node_subtree_is_total_pure, type_contains_state,
+};
 use super::{ReuseLoopError, TrmcCandidate, TrmcHoleOp, TrmcLoweredFunc};
 
 /// Detects all self-recursive constructor-tail functions in `module` eligible
@@ -45,8 +48,12 @@ fn detect_trmc_candidates_with_liveness(
             *slot = true;
         }
     }
+    let func_impure = compute_func_impure_mask(module);
     let mut out = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
+        if func_impure.get(fid.index()).copied().unwrap_or(true) {
+            continue;
+        }
         if let Some(cand) = analyze_trmc_func(
             module,
             liveness,
@@ -138,19 +145,19 @@ fn match_trmc_recursive_branch(
     let reg = module.regions.get(br)?;
     let br_res = reg.results.first().copied()?;
     let order = region_topo_nodes(liveness, br);
-    let mut found_call: Option<NodeId> = None;
-    for &nid in order {
+    let mut found_call: Option<(NodeId, usize)> = None;
+    for (pos, &nid) in order.iter().enumerate() {
         let kind = module.nodes.get(nid).map(|n| n.kind);
         if matches!(kind, Some(NodeKind::Apply { target: ApplyTarget::Direct(c) }) if c == fid) {
             if found_call.is_some() {
                 return None;
             }
-            found_call = Some(nid);
+            found_call = Some((nid, pos));
         } else if node_children_have_self_call(module, fid, nid) {
             return None;
         }
     }
-    let call_nid = found_call?;
+    let (call_nid, call_pos) = found_call?;
     let &[call_val] = module.node_outputs(call_nid).unwrap_or(&[]) else {
         return None;
     };
@@ -162,6 +169,13 @@ fn match_trmc_recursive_branch(
         || region_uses_value_except(module, br, br_res, None)
     {
         return None;
+    }
+    // Any node after `call_nid` (other than `ctor_nid`) is hoisted into Phase 1;
+    // forbid hoisting non-TotalPure operations that could reverse failure order.
+    for &post_nid in &order[call_pos + 1..] {
+        if post_nid != ctor_nid && !node_subtree_is_total_pure(module, fid, post_nid) {
+            return None;
+        }
     }
     let layout = trmc_constructor_layout(module, ctor_nid)?;
     let ctor_ins = module.node_inputs(ctor_nid).unwrap_or(&[]);
@@ -226,30 +240,6 @@ fn trmc_constructor_layout(module: &ZirModule, nid: NodeId) -> Option<ReuseLayou
         }
         _ => None,
     }
-}
-
-fn type_contains_state(root: &ZirType) -> bool {
-    let mut stack = vec![root];
-    while let Some(ty) = stack.pop() {
-        match ty {
-            ZirType::State(_) => return true,
-            ZirType::Tuple(ts) | ZirType::Union(ts) => stack.extend(ts.iter()),
-            ZirType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
-            ZirType::Array(inner) | ZirType::Set(inner) | ZirType::Range(inner) => {
-                stack.push(inner);
-            }
-            ZirType::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            ZirType::Function { params, results } => {
-                stack.extend(params.iter());
-                stack.extend(results.iter());
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn region_has_trmc_forbidden_node(
@@ -373,8 +363,8 @@ pub fn lower_trmc_module(
                 theta_node,
                 constructor_layout: cand.constructor_layout,
                 hole_field_index: cand.hole_field_index,
-                zero_init_op: TrmcHoleOp::BoxAllocZeroed,
-                write_hole_op: TrmcHoleOp::WriteHoleSlot,
+                zero_init_op: TrmcHoleOp::FrameStackCapture,
+                write_hole_op: TrmcHoleOp::ReverseReconstruct,
                 abort_drop_safe: true,
             });
         } else {

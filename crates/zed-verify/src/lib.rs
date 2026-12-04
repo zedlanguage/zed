@@ -22,6 +22,7 @@ mod fuse_check;
 mod law_replay;
 mod linear;
 pub mod rec_fuse_check;
+pub mod reuse_check;
 pub mod termination;
 mod termination_check;
 mod termination_codec;
@@ -63,6 +64,10 @@ pub use rec_fuse_check::{
     RecFuseAuditReport, RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness,
     compute_rec_fuse_cert_digest, decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert,
     verify_rec_fuse_step,
+};
+pub use reuse_check::{
+    REUSE_OPT_CERT_HASH_TAG, ReuseAuditReport, ReuseCheckError, ReuseOptCert,
+    compute_reuse_opt_cert_digest, verify_reuse_opt_cert,
 };
 pub use termination::{
     AffineMeasure, CombinatorSiteWitness, ExternalCalleeObligation, FixHeightWitness,

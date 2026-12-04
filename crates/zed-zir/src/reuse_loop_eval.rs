@@ -9,7 +9,7 @@
 //!   mid-chain with an unfilled `None` hole pointer),
 //! - `StaticUnconditionalInPlace` (`0` steady-state heap allocations when input
 //!   cells are uniquely owned), and
-//! - `REFCOUNT_FRAME` (`isize::MIN`) stack-allocated closure invocation (`Dup`/`Drop`
+//! - `REFCOUNT_FRAME` (`-1` / `u64::MAX`) stack-allocated closure invocation (`Dup`/`Drop`
 //!   no-ops, `TryReuse` `rc == 1` false, `0` closure heap allocations).
 
 use super::REFCOUNT_FRAME;

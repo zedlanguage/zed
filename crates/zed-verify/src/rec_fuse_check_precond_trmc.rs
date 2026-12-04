@@ -3,7 +3,6 @@
 
 use zed_ds::Id;
 use zed_intern::SymId;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
     ZirModule,
@@ -12,64 +11,17 @@ use zed_zir::{
 use super::emit::topo_nodes;
 use super::precond::{
     EffectKind, PrecondCtx, TrmcListFuncInfo, TrmcStage2Info, TrmcStagePlan,
-    classify_node_subtree_effect, classify_region_effect, region_has_metadata,
-    region_uses_val_except,
+    backward_slice_is_total_pure, classify_node_subtree_effect, classify_region_effect,
+    region_has_metadata, region_uses_val_except,
 };
 use super::precond_rec::{
-    check_trmc_stage_failure_safety, err_witness, region_has_self_call, verify_direct_call_pair,
+    check_caller_pair_order, check_trmc_stage_failure_safety, err_witness, region_has_self_call,
+    verify_direct_call_pair,
 };
 use super::{RecFuseCheckError, RecFuseWitness};
 
 const fn err_trmc(step_index: usize, reason: &'static str) -> RecFuseCheckError {
     RecFuseCheckError::InvalidTrmcLinearity { step_index, reason }
-}
-
-/// Verifies `caller_region` contains `first_call` before `second_call` and that moving
-/// `first_call` across intervening nodes (including compound child regions) preserves
-/// effect/failure order.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies topological order and deep subtree effect safety of intervening caller nodes"
-)]
-pub(crate) fn check_caller_pair_order(
-    module: &ZirModule,
-    liveness: &ModuleLiveness,
-    func_impure: &[bool],
-    caller_region: RegionId,
-    first_call: NodeId,
-    second_call: NodeId,
-    first_effect: EffectKind,
-    step_index: usize,
-) -> Result<(), RecFuseCheckError> {
-    let order = topo_nodes(liveness, caller_region);
-    let Some((i1, i2)) = order
-        .iter()
-        .position(|&n| n == first_call)
-        .zip(order.iter().position(|&n| n == second_call))
-        .filter(|&(a, b)| a < b)
-    else {
-        return Err(err_witness(
-            step_index,
-            "producer and consumer nodes must appear in topological order in caller_region",
-        ));
-    };
-    if first_effect != EffectKind::TotalPure {
-        for &mid_nid in &order[i1 + 1..i2] {
-            match classify_node_subtree_effect(module, func_impure, mid_nid, None, &[]) {
-                Err(node) => {
-                    return Err(RecFuseCheckError::ImpureReorderForbidden { step_index, node });
-                }
-                Ok(EffectKind::TotalPure) => {}
-                Ok(_) => {
-                    return Err(RecFuseCheckError::FailureOrderViolation {
-                        step_index,
-                        reason: "may-fail node between producer and consumer forbids reordering",
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Verifies that `fid` is a valid TRMC list-builder `(head, rec)` returning `ConstVal::Atom(nil_tag)` on base.
@@ -78,7 +30,7 @@ pub(crate) fn verify_trmc_list_func(
     fid: FuncId,
     step_index: usize,
 ) -> Result<TrmcListFuncInfo, RecFuseCheckError> {
-    let body = ctx.module.funcs.as_slice()[(fid).index()].body;
+    let body = ctx.module.funcs.as_slice()[fid.index()].body;
     let raw_eff = classify_region_effect(ctx.module, ctx.func_impure, body, Some(fid), &[])
         .map_err(|node| RecFuseCheckError::ImpureReorderForbidden { step_index, node })?;
     let (mut info, base_nil_node, call_pos) = match_trmc_list_struct(ctx, fid, body, raw_eff)
@@ -86,30 +38,9 @@ pub(crate) fn verify_trmc_list_func(
             step_index,
             reason: "invalid Value-Hole TRMC list-builder linearity or base nil atom",
         })?;
-    let rec_order = topo_nodes(ctx.liveness, info.rec_br);
-    for &post_nid in &rec_order[call_pos + 1..] {
-        if classify_node_subtree_effect(ctx.module, ctx.func_impure, post_nid, Some(fid), &[])
-            != Ok(EffectKind::TotalPure)
-        {
-            return Err(RecFuseCheckError::FailureOrderViolation {
-                step_index,
-                reason: "may-fail op after recursive call in TRMC branch reverses failure order",
-            });
-        }
-    }
+    let pred_nil = find_structural_pred_nil(ctx, body, info.gamma_node, info.nil_tag);
+    check_trmc_producer_control_totality(ctx, fid, info, call_pos, pred_nil, step_index)?;
     if raw_eff == EffectKind::MayFailPure {
-        let breg = &ctx.module.regions.as_slice()[body.index()];
-        let pred_nil =
-            match_nil_gamma_dispatch(ctx.module, info.gamma_node, breg.params[0], info.nil_tag)
-                .and_then(|(_, pn, opt)| {
-                    (ctx.module.nodes.as_slice()[pn.index()].region == body).then_some(opt)
-                })
-                .flatten()
-                .filter(|&(nc, nv)| {
-                    ctx.module.nodes.as_slice()[nc.index()].region == body
-                        && ctx.use_counts[nv.index()] == 1
-                })
-                .map(|(nc, _)| nc);
         let exempt: &[NodeId] = match pred_nil {
             Some(pn) => &[base_nil_node, pn],
             None => &[base_nil_node],
@@ -120,33 +51,104 @@ pub(crate) fn verify_trmc_list_func(
     Ok(info)
 }
 
+fn find_structural_pred_nil(
+    ctx: PrecondCtx<'_>,
+    body: RegionId,
+    gamma_node: NodeId,
+    nil_tag: SymId,
+) -> Option<NodeId> {
+    let breg = &ctx.module.regions.as_slice()[body.index()];
+    match_nil_gamma_dispatch(ctx.module, gamma_node, breg.params[0], nil_tag)
+        .and_then(|(_, pn, opt)| {
+            (ctx.module.nodes.as_slice()[pn.index()].region == body).then_some(opt)
+        })
+        .flatten()
+        .filter(|&(nc, nv)| {
+            ctx.module.nodes.as_slice()[nc.index()].region == body
+                && ctx.use_counts[nv.index()] == 1
+        })
+        .map(|(nc, _)| nc)
+}
+
+/// Enforces that producer pre-`Gamma` header, recursive-call arguments
+/// (`next_prod_args`), and post-call nodes are all `TotalPure`.
+fn check_trmc_producer_control_totality(
+    ctx: PrecondCtx<'_>,
+    fid: FuncId,
+    info: TrmcListFuncInfo,
+    call_pos: usize,
+    pred_nil: Option<NodeId>,
+    step_index: usize,
+) -> Result<(), RecFuseCheckError> {
+    let hdr_exempt: &[NodeId] = match &pred_nil {
+        Some(pn) => std::slice::from_ref(pn),
+        None => &[],
+    };
+    let body_order = topo_nodes(ctx.region_orders, info.body);
+    for &hdr_nid in &body_order[..body_order.len().saturating_sub(1)] {
+        if classify_node_subtree_effect(ctx.module, ctx.func_impure, hdr_nid, Some(fid), hdr_exempt)
+            != Ok(EffectKind::TotalPure)
+        {
+            return Err(RecFuseCheckError::FailureOrderViolation {
+                step_index,
+                reason: "may-fail op in TRMC producer pre-Gamma header could alter failure semantics",
+            });
+        }
+    }
+    let call_ins = ctx.module.node_inputs(info.call_node).unwrap_or(&[]);
+    if !backward_slice_is_total_pure(
+        ctx.module,
+        ctx.func_impure,
+        info.rec_br,
+        call_ins,
+        Some(fid),
+    ) {
+        return Err(RecFuseCheckError::FailureOrderViolation {
+            step_index,
+            reason: "may-fail op in TRMC producer recursive-call arguments alters failure semantics",
+        });
+    }
+    let rec_order = topo_nodes(ctx.region_orders, info.rec_br);
+    for &post_nid in &rec_order[call_pos + 1..] {
+        if classify_node_subtree_effect(ctx.module, ctx.func_impure, post_nid, Some(fid), &[])
+            != Ok(EffectKind::TotalPure)
+        {
+            return Err(RecFuseCheckError::FailureOrderViolation {
+                step_index,
+                reason: "may-fail op after recursive call in TRMC branch reverses failure order",
+            });
+        }
+    }
+    Ok(())
+}
+
 fn match_trmc_list_struct(
     ctx: PrecondCtx<'_>,
     fid: FuncId,
     body: RegionId,
     effect: EffectKind,
 ) -> Option<(TrmcListFuncInfo, NodeId, usize)> {
-    let (module, liveness, remap_nodes, keypath_regions) = (
+    let (module, region_orders, remap_index, keypath_regions) = (
         ctx.module,
-        ctx.liveness,
-        ctx.remap_nodes,
+        ctx.region_orders,
+        ctx.remap_index,
         ctx.keypath_regions,
     );
-    let reg = &module.regions.as_slice()[(body).index()];
-    let order = topo_nodes(liveness, body);
+    let reg = &module.regions.as_slice()[body.index()];
+    let order = topo_nodes(region_orders, body);
     let &gamma_node = order.last()?;
-    let NodeKind::Gamma { branches } = module.nodes.as_slice()[(gamma_node).index()].kind else {
+    let NodeKind::Gamma { branches } = module.nodes.as_slice()[gamma_node.index()].kind else {
         return None;
     };
     let brs = module.gamma_branches(branches).unwrap_or(&[]);
     let header_ok = !reg.params.is_empty()
         && reg.results.len() == 1
-        && !region_has_metadata(module, body, remap_nodes, keypath_regions)
+        && !region_has_metadata(module, body, remap_index, keypath_regions)
         && brs.len() == 2
         && module.node_outputs(gamma_node) == Some(&[reg.results[0]])
         && !order[..order.len() - 1].iter().any(|&nid| {
             matches!(
-                module.nodes.as_slice()[(nid).index()].kind,
+                module.nodes.as_slice()[nid.index()].kind,
                 NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
             )
         });
@@ -159,8 +161,8 @@ fn match_trmc_list_struct(
     }
     let (rec_bi, base_bi) = (usize::from(rec1), 1 - usize::from(rec1));
     let (call_node, ctor_node, call_pos) =
-        match_trmc_rec_branch(module, liveness, fid, brs[rec_bi])?;
-    let base_reg = &module.regions.as_slice()[(brs[base_bi]).index()];
+        match_trmc_rec_branch(module, region_orders, fid, brs[rec_bi])?;
+    let base_reg = &module.regions.as_slice()[brs[base_bi].index()];
     if base_reg.results.len() != 1 || base_reg.nodes.len() != 1 {
         return None;
     }
@@ -188,16 +190,16 @@ fn match_trmc_list_struct(
 
 fn match_trmc_rec_branch(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     fid: FuncId,
     br: RegionId,
 ) -> Option<(NodeId, NodeId, usize)> {
-    let reg = &module.regions.as_slice()[(br).index()];
-    let order = topo_nodes(liveness, br);
+    let reg = &module.regions.as_slice()[br.index()];
+    let order = topo_nodes(region_orders, br);
     let mut found_call: Option<(NodeId, usize)> = None;
     for (pos, &nid) in order.iter().enumerate() {
         if matches!(
-            module.nodes.as_slice()[(nid).index()].kind,
+            module.nodes.as_slice()[nid.index()].kind,
             NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
         ) {
             if found_call.is_some() {
@@ -214,7 +216,7 @@ fn match_trmc_rec_branch(
         && ctor_node != call_node
         && reg.results.len() == 1
         && module.node_outputs(ctor_node) == Some(&[reg.results[0]])
-        && module.nodes.as_slice()[(ctor_node).index()].kind == NodeKind::Prim(PrimOp::TupleMake)
+        && module.nodes.as_slice()[ctor_node.index()].kind == NodeKind::Prim(PrimOp::TupleMake)
         && cins.len() == 2
         && cins[1] == call_outs[0]
         && cins[0] != call_outs[0]
@@ -225,10 +227,10 @@ fn match_trmc_rec_branch(
 
 /// Returns `Some((node, sym))` iff `v` is produced by `NodeKind::Const(ConstVal::Atom(sym))`.
 pub(crate) fn const_atom_node(module: &ZirModule, v: ValueId) -> Option<(NodeId, SymId)> {
-    match module.values.as_slice()[(v).index()].origin {
+    match module.values.as_slice()[v.index()].origin {
         ValueOrigin::NodeOutput { node, index: 0 } => {
-            match module.nodes.as_slice()[(node).index()].kind {
-                NodeKind::Const(cid) => match module.consts.as_slice()[(cid).index()] {
+            match module.nodes.as_slice()[node.index()].kind {
+                NodeKind::Const(cid) => match module.consts.as_slice()[cid.index()] {
                     ConstVal::Atom(sym) => Some((node, sym)),
                     _ => None,
                 },
@@ -252,13 +254,12 @@ pub(crate) fn match_nil_gamma_dispatch(
     nil_tag: SymId,
 ) -> Option<(bool, NodeId, Option<(NodeId, ValueId)>)> {
     let pred = module.node_inputs(gamma_node).unwrap_or(&[])[0];
-    let ValueOrigin::NodeOutput { node, index: 0 } =
-        module.values.as_slice()[(pred).index()].origin
+    let ValueOrigin::NodeOutput { node, index: 0 } = module.values.as_slice()[pred.index()].origin
     else {
         return None;
     };
     let ins = module.node_inputs(node).unwrap_or(&[]);
-    let is_eq = match module.nodes.as_slice()[(node).index()].kind {
+    let is_eq = match module.nodes.as_slice()[node.index()].kind {
         NodeKind::Prim(PrimOp::AtomIs(sym)) => {
             return (sym == nil_tag && ins == [target_val]).then_some((true, node, None));
         }
@@ -306,16 +307,16 @@ pub(crate) fn nil_dispatch_body_ok(
 /// Locates unique `TupleGet(0/1, xs_fwd)` in `br` with zero extra uses of `tl_val`.
 pub(crate) fn extract_cons_unpack(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     br: RegionId,
     xs_fwd: ValueId,
     allowed_tl_consumer: NodeId,
 ) -> Option<(NodeId, ValueId, NodeId, ValueId)> {
     let (mut hd, mut tl) = (None, None);
-    for &nid in topo_nodes(liveness, br) {
+    for &nid in topo_nodes(region_orders, br) {
         if module.node_inputs(nid).unwrap_or(&[]).contains(&xs_fwd) {
             let out0 = module.node_outputs(nid).unwrap_or(&[])[0];
-            match module.nodes.as_slice()[(nid).index()].kind {
+            match module.nodes.as_slice()[nid.index()].kind {
                 NodeKind::Prim(PrimOp::TupleGet(0)) if hd.is_none() => hd = Some((nid, out0)),
                 NodeKind::Prim(PrimOp::TupleGet(1)) if tl.is_none() => tl = Some((nid, out0)),
                 _ => return None,
@@ -348,10 +349,16 @@ pub(crate) fn verify_trmc_stage_precond(
     else {
         return Err(err_witness(step_index, "expected TrmcStageFuse witness"));
     };
-    if hole_field_index != 1 || deforested_allocs == 0 {
+    if hole_field_index != 1 {
         return Err(err_trmc(
             step_index,
-            "TRMC stage fusion requires hole == 1 and allocs >= 1",
+            "TRMC stage fusion requires hole_field_index == 1",
+        ));
+    }
+    if deforested_allocs != 1 {
+        return Err(err_witness(
+            step_index,
+            "TrmcStageFuse deforested_allocs must equal derived eliminated count 1",
         ));
     }
     verify_direct_call_pair(
@@ -372,7 +379,7 @@ pub(crate) fn verify_trmc_stage_precond(
     check_trmc_stage_failure_safety(ctx, stage1, &stage2, step_index)?;
     check_caller_pair_order(
         ctx.module,
-        ctx.liveness,
+        ctx.region_orders,
         ctx.func_impure,
         caller_region,
         stage1_call,
@@ -397,7 +404,7 @@ fn verify_trmc_stage2_func(
     step_index: usize,
 ) -> Result<TrmcStage2Info, RecFuseCheckError> {
     let trmc = verify_trmc_list_func(ctx, fid, step_index)?;
-    let body_reg = &ctx.module.regions.as_slice()[(trmc.body).index()];
+    let body_reg = &ctx.module.regions.as_slice()[trmc.body.index()];
     let (is_eq, pred_node, opt_nil) = match_nil_gamma_dispatch(
         ctx.module,
         trmc.gamma_node,
@@ -420,29 +427,34 @@ fn verify_trmc_stage2_func(
             "stage2 body contains dropped pre-Gamma nodes or captured predicate",
         ));
     }
-    match_trmc_stage2_struct(ctx.module, ctx.liveness, ctx.use_counts, trmc, body_reg).ok_or(
-        RecFuseCheckError::InvalidTrmcLinearity {
-            step_index,
-            reason: "invalid stage2 Gamma forwarding, cons unpack, or recursive args",
-        },
+    match_trmc_stage2_struct(
+        ctx.module,
+        ctx.region_orders,
+        ctx.use_counts,
+        trmc,
+        body_reg,
     )
+    .ok_or(RecFuseCheckError::InvalidTrmcLinearity {
+        step_index,
+        reason: "invalid stage2 Gamma forwarding, cons unpack, or recursive args",
+    })
 }
 
 fn match_trmc_stage2_struct(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     use_counts: &[u32],
     trmc: TrmcListFuncInfo,
     body_reg: &zed_zir::Region,
 ) -> Option<TrmcStage2Info> {
     let g_fwds = &module.node_inputs(trmc.gamma_node).unwrap_or(&[])[1..];
     let (base_reg, rec_reg) = (
-        &module.regions.as_slice()[(trmc.base_br).index()],
-        &module.regions.as_slice()[(trmc.rec_br).index()],
+        &module.regions.as_slice()[trmc.base_br.index()],
+        &module.regions.as_slice()[trmc.rec_br.index()],
     );
     let xs_fwd = rec_reg.params[0];
     let (hd_node, hd_val, tl_node, tl_val) =
-        extract_cons_unpack(module, liveness, trmc.rec_br, xs_fwd, trmc.call_node)?;
+        extract_cons_unpack(module, region_orders, trmc.rec_br, xs_fwd, trmc.call_node)?;
     let call_ins = module.node_inputs(trmc.call_node).unwrap_or(&[]);
     let ok = g_fwds == body_reg.params.as_slice()
         && use_counts[body_reg.params[0].index()] == 2

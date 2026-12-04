@@ -1,11 +1,13 @@
 //! Hardware-PMU `1x -> 8x` scaling benchmarks for `zed-zir::reuse_loop`
 //! (`ZED_BENCH_REQUIRE_PMU=1`):
 //! 1. Whole-loop `Theta` static-unique Perceus reuse planning + verification (`O(V + E)`).
-//! 2. Interprocedural 64-parameter `FrameCallable` escape fixpoint (`O(V + E)`).
-//! 3. Value-Hole TRMC detection, lowering, verification, and binary codec (`O(V + E)`).
-//! 4. Steady-state Value-Hole TRMC + unique Perceus in-place reuse execution proving
+//! 2. Single-region growing reuse-site count (`32 -> 256` sites inside ONE `Theta` body,
+//!    proving `verify_reuse_loop_plan` stays strictly `O(V + E)` without per-site scans).
+//! 3. Interprocedural 64-parameter `FrameCallable` escape fixpoint (`O(V + E)`).
+//! 4. Value-Hole TRMC detection, lowering, verification, and binary codec (`O(V + E)`).
+//! 5. Steady-state Value-Hole TRMC + unique Perceus in-place reuse execution proving
 //!    **zero heap allocations** (`BytesExpectation::ExpectZero`, `0 -> 0` bytes) and `O(n)` work.
-//! 5. Quadratic negative control proving the PMU scaling gate fails on `O(n^2)`.
+//! 6. Quadratic and `ExpectZero` negative controls proving the PMU scaling checks fail on violations.
 
 #![forbid(unsafe_code)]
 
@@ -92,6 +94,7 @@ fn assert_linear(report: &ScalingReport, bytes: BytesExpectation) -> Result<(), 
 struct ModuleFixture {
     module: ZirModule,
     interner: Interner,
+    count: usize,
 }
 
 fn build_theta_reuse_chain(n: usize) -> Result<ModuleFixture, Box<dyn Error>> {
@@ -123,6 +126,43 @@ fn build_theta_reuse_chain(n: usize) -> Result<ModuleFixture, Box<dyn Error>> {
     Ok(ModuleFixture {
         module: b.finish(),
         interner,
+        count: n,
+    })
+}
+
+/// Builds a single `ThetaBody` region containing `n` sequential destructure-reconstruct
+/// unique reuse sites (`k = n` reuse sites inside ONE region of size `O(n)`).
+fn build_single_region_many_reuse_sites(n: usize) -> Result<ModuleFixture, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let fname = interner.intern("single_region_sites");
+    let (fid, rid, ps) = b.begin_function(fname, &[ParamSpec::new(f_int())], true, sp())?;
+    b.set_entry(fid);
+    let (_, z) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, init_t) = b.emit_prim(rid, PrimOp::TupleMake, &[z, ps[0]], f_tup2(), sp())?;
+    let (tb, tp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_tup2())],
+    )?;
+    let (_, one) = b.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let mut cur_t = tp[1];
+    for _ in 0..n {
+        let (_, a) = b.emit_prim(tb, PrimOp::TupleGet(0), &[cur_t], f_int(), sp())?;
+        let (_, bv) = b.emit_prim(tb, PrimOp::TupleGet(1), &[cur_t], f_int(), sp())?;
+        let (_, na) = b.emit_prim(tb, PrimOp::Add, &[a, one], f_int(), sp())?;
+        cur_t = b
+            .emit_prim(tb, PrimOp::TupleMake, &[na, bv], f_tup2(), sp())?
+            .1;
+    }
+    let (_, ni) = b.emit_prim(tb, PrimOp::Add, &[tp[0], one], f_int(), sp())?;
+    let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[ni, ps[0]], f_bool(), sp())?;
+    b.set_region_results(tb, &[cont, ni, cur_t])?;
+    let (_, to) = b.emit_theta(rid, tb, &[z, init_t], &[f_int(), f_tup2()], sp())?;
+    b.set_region_results(rid, &[to[1]])?;
+    Ok(ModuleFixture {
+        module: b.finish(),
+        interner,
+        count: n,
     })
 }
 
@@ -151,7 +191,6 @@ fn build_escape_64param_graph(n: usize) -> Result<ModuleFixture, Box<dyn Error>>
         b.set_region_results(rid, &[res[0]])?;
         fids.push(fid);
     }
-    // Add callers passing non-escaping lambdas into all 63 fn-param slots.
     for (i, &callee) in fids.iter().enumerate() {
         let cname = interner.intern(&format!("caller_{i}"));
         let (_, rid, ps) = b.begin_function(cname, &[ParamSpec::new(f_int())], false, sp())?;
@@ -171,6 +210,7 @@ fn build_escape_64param_graph(n: usize) -> Result<ModuleFixture, Box<dyn Error>>
     Ok(ModuleFixture {
         module: b.finish(),
         interner,
+        count: n,
     })
 }
 
@@ -204,6 +244,7 @@ fn build_trmc_batch(n: usize) -> Result<ModuleFixture, Box<dyn Error>> {
     Ok(ModuleFixture {
         module: b.finish(),
         interner,
+        count: n,
     })
 }
 
@@ -220,10 +261,12 @@ fn build_unique_value_hole_cells(n: usize) -> Vec<ValueHoleNode> {
 #[test]
 fn reuse_loop_scaling_suite() -> BenchRes {
     reuse_loop_plan_and_verify_theta_chain()?;
+    reuse_loop_single_region_many_sites()?;
     reuse_loop_escape_call_graph_64params()?;
     reuse_loop_trmc_lower_and_codec()?;
     reuse_loop_value_hole_unique_zero_alloc()?;
     reuse_loop_quadratic_negative_control()?;
+    reuse_loop_expect_zero_negative_control()?;
     Ok(())
 }
 
@@ -234,15 +277,39 @@ fn reuse_loop_plan_and_verify_theta_chain() -> BenchRes {
         5,
         |n| build_theta_reuse_chain(n).ok(),
         |fx_opt| {
-            let Some(fx) = fx_opt else {
-                return 0usize;
-            };
-            let Ok((plan, rc)) = plan_reuse_loop(&fx.module, &fx.interner) else {
-                return 0usize;
-            };
-            assert!(verify_reuse_loop_plan(&fx.module, &rc, &plan, &fx.interner).is_ok());
-            assert_eq!(plan.stats.static_unique_reuses, fx.module.funcs.len());
-            black_box(plan.stats.static_unique_reuses)
+            assert!(fx_opt.is_some(), "theta chain fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let pr = plan_reuse_loop(&fx.module, &fx.interner);
+            assert!(pr.is_ok(), "plan_reuse_loop failed: {pr:?}");
+            let (plan, rc) = pr.ok()?;
+            let vr = verify_reuse_loop_plan(&fx.module, &rc, &plan, &fx.interner);
+            assert!(vr.is_ok(), "verify_reuse_loop_plan failed: {vr:?}");
+            assert_eq!(plan.stats.static_unique_reuses, fx.count);
+            // Return owned outputs so `Drop` runs outside the PMU measurement window.
+            Some(black_box((plan, rc)))
+        },
+    )?;
+    assert_linear(&report, BytesExpectation::MustAllocate)?;
+    Ok(())
+}
+
+fn reuse_loop_single_region_many_sites() -> BenchRes {
+    let report = check_scaling(
+        "reuse_loop_single_region_many_sites",
+        32,
+        5,
+        |n| build_single_region_many_reuse_sites(n).ok(),
+        |fx_opt| {
+            assert!(fx_opt.is_some(), "single-region fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let pr = plan_reuse_loop(&fx.module, &fx.interner);
+            assert!(pr.is_ok(), "plan_reuse_loop failed: {pr:?}");
+            let (plan, rc) = pr.ok()?;
+            let vr = verify_reuse_loop_plan(&fx.module, &rc, &plan, &fx.interner);
+            assert!(vr.is_ok(), "verify_reuse_loop_plan failed: {vr:?}");
+            assert_eq!(plan.reuse_sites.len(), fx.count);
+            assert_eq!(plan.stats.static_unique_reuses, fx.count);
+            Some(black_box((plan, rc)))
         },
     )?;
     assert_linear(&report, BytesExpectation::MustAllocate)?;
@@ -256,15 +323,15 @@ fn reuse_loop_escape_call_graph_64params() -> BenchRes {
         5,
         |n| build_escape_64param_graph(n).ok(),
         |fx_opt| {
-            let Some(fx) = fx_opt else {
-                return 0usize;
-            };
-            let Ok((plan, rc)) = plan_reuse_loop(&fx.module, &fx.interner) else {
-                return 0usize;
-            };
-            assert!(verify_reuse_loop_plan(&fx.module, &rc, &plan, &fx.interner).is_ok());
-            assert!(plan.stats.frame_callable_closures > 0);
-            black_box(plan.stats.frame_callable_closures)
+            assert!(fx_opt.is_some(), "escape graph fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let pr = plan_reuse_loop(&fx.module, &fx.interner);
+            assert!(pr.is_ok(), "plan_reuse_loop failed: {pr:?}");
+            let (plan, rc) = pr.ok()?;
+            let vr = verify_reuse_loop_plan(&fx.module, &rc, &plan, &fx.interner);
+            assert!(vr.is_ok(), "verify_reuse_loop_plan failed: {vr:?}");
+            assert_eq!(plan.stats.frame_callable_closures, fx.count);
+            Some(black_box((plan, rc)))
         },
     )?;
     assert_linear(&report, BytesExpectation::MustAllocate)?;
@@ -278,22 +345,23 @@ fn reuse_loop_trmc_lower_and_codec() -> BenchRes {
         5,
         |n| build_trmc_batch(n).ok(),
         |fx_opt| {
-            let Some(fx) = fx_opt else {
-                return 0usize;
-            };
-            let Ok((lowered, tfs)) = lower_trmc_module(&fx.module) else {
-                return 0usize;
-            };
-            let Ok((plan, rc)) = plan_reuse_loop_with_trmc(&lowered, tfs, &fx.interner) else {
-                return 0usize;
-            };
-            assert!(verify_reuse_loop_plan(&lowered, &rc, &plan, &fx.interner).is_ok());
+            assert!(fx_opt.is_some(), "trmc batch fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let lr = lower_trmc_module(&fx.module);
+            assert!(lr.is_ok(), "lower_trmc_module failed: {lr:?}");
+            let (lowered, tfs) = lr.ok()?;
+            let pr = plan_reuse_loop_with_trmc(&lowered, tfs, &fx.interner);
+            assert!(pr.is_ok(), "plan_reuse_loop_with_trmc failed: {pr:?}");
+            let (plan, rc) = pr.ok()?;
+            let vr = verify_reuse_loop_plan(&lowered, &rc, &plan, &fx.interner);
+            assert!(vr.is_ok(), "verify_reuse_loop_plan failed: {vr:?}");
             let bytes = encode_reuse_loop_plan(&plan);
-            let Ok(decoded) = decode_reuse_loop_plan(&bytes) else {
-                return 0usize;
-            };
+            let dr = decode_reuse_loop_plan(&bytes);
+            assert!(dr.is_ok(), "decode_reuse_loop_plan failed: {dr:?}");
+            let decoded = dr.ok()?;
             assert_eq!(decoded.digest, plan.digest);
-            black_box(decoded.stats.trmc_lowered_funcs)
+            assert_eq!(decoded.stats.trmc_lowered_funcs, fx.count);
+            Some(black_box((lowered, plan, rc, bytes, decoded)))
         },
     )?;
     assert_linear(&report, BytesExpectation::MustAllocate)?;
@@ -314,7 +382,7 @@ fn reuse_loop_value_hole_unique_zero_alloc() -> BenchRes {
         |mut cells| {
             let n = cells.len();
             let res = eval_trmc_value_hole_in_place(&mut cells, Some(0), prog);
-            assert!(res.is_ok());
+            assert!(res.is_ok(), "eval_trmc_value_hole_in_place failed: {res:?}");
             if let Ok((_, stats)) = res {
                 assert_eq!(stats.heap_cell_allocs, 0);
                 assert_eq!(stats.closure_heap_allocs, 0);
@@ -350,6 +418,26 @@ fn reuse_loop_quadratic_negative_control() -> BenchRes {
     assert!(
         matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
         "quadratic negative control must fail PMU hard limit (got {res:?})"
+    );
+    Ok(())
+}
+
+fn reuse_loop_expect_zero_negative_control() -> BenchRes {
+    let report = check_scaling(
+        "reuse_loop_expect_zero_negative_control",
+        128,
+        5,
+        |n| (0..n as i64).collect::<Vec<_>>(),
+        |xs| {
+            let mut out = Vec::with_capacity(xs.len());
+            out.extend_from_slice(xs);
+            black_box(out)
+        },
+    )?;
+    let err = report.assert_bytes(BytesExpectation::ExpectZero);
+    assert!(
+        matches!(err, Err(BenchError::UnexpectedAllocation { .. })),
+        "ExpectZero negative control must reject heap allocation (got {err:?})"
     );
     Ok(())
 }

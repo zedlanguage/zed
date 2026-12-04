@@ -377,8 +377,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
             theta_node: NodeId(0),
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
-            write_hole_op: TrmcHoleOp::WriteHoleSlot,
+            zero_init_op: TrmcHoleOp::FrameStackCapture,
+            write_hole_op: TrmcHoleOp::ReverseReconstruct,
             abort_drop_safe: true,
         },
         TrmcLoweredFunc {
@@ -386,8 +386,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
             theta_node: NodeId(999),
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
-            write_hole_op: TrmcHoleOp::WriteHoleSlot,
+            zero_init_op: TrmcHoleOp::FrameStackCapture,
+            write_hole_op: TrmcHoleOp::ReverseReconstruct,
             abort_drop_safe: true,
         },
         TrmcLoweredFunc {
@@ -395,8 +395,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
             theta_node: NodeId(0), // not a Theta!
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
-            write_hole_op: TrmcHoleOp::WriteHoleSlot,
+            zero_init_op: TrmcHoleOp::FrameStackCapture,
+            write_hole_op: TrmcHoleOp::ReverseReconstruct,
             abort_drop_safe: true,
         },
     ];
@@ -430,12 +430,14 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
     let m_tr = bt.finish();
     let (lm, tfs) = lower_trmc_module(&m_tr)?;
     let (lplan, lrc) = plan_reuse_loop_with_trmc(&lm, tfs, &interner)?;
-    for mut_kind in 0..4u8 {
+    for mut_kind in 0..6u8 {
         let mut bad = lplan.clone();
         match mut_kind {
             0 => bad.trmc_funcs[0].hole_field_index = 2,
             1 => bad.trmc_funcs[0].abort_drop_safe = false,
-            2 => bad.trmc_funcs[0].zero_init_op = TrmcHoleOp::WriteHoleSlot,
+            2 => bad.trmc_funcs[0].zero_init_op = TrmcHoleOp::BoxAllocZeroed,
+            3 => bad.trmc_funcs[0].write_hole_op = TrmcHoleOp::WriteHoleSlot,
+            4 => bad.trmc_funcs[0].constructor_layout = ReuseLayout::AtomPayload,
             _ => {
                 let dup = bad.trmc_funcs[0];
                 bad.trmc_funcs.push(dup);
@@ -804,14 +806,110 @@ fn rejects_frame_reuse_restitute_alias_nonalloc_and_unlowered_trmc() -> TestRes 
         theta_node: th_n,
         constructor_layout: ReuseLayout::Tuple(2),
         hole_field_index: 1,
-        zero_init_op: TrmcHoleOp::BoxAllocZeroed,
-        write_hole_op: TrmcHoleOp::WriteHoleSlot,
+        zero_init_op: TrmcHoleOp::FrameStackCapture,
+        write_hole_op: TrmcHoleOp::ReverseReconstruct,
         abort_drop_safe: true,
     });
     assert!(matches!(
         verify_reuse_loop_plan(&m_sr, &rc_sr, &p_sr, &interner),
         Err(ReuseLoopError::InvalidTrmcPlan { .. })
     ));
+    let enc_sr = encode_reuse_loop_plan(&p_sr);
+    let dec_sr = decode_reuse_loop_plan(&enc_sr)?;
+    assert_eq!(dec_sr.trmc_funcs, p_sr.trmc_funcs);
     let _ = (add_n, nil);
+    Ok(())
+}
+
+#[test]
+fn trmc_rejects_transitive_impure_indirect_and_post_call_may_fail() -> TestRes {
+    use zed_zir::detect_trmc_candidates;
+
+    let mut interner = Interner::new();
+    let nil = interner.intern("nil");
+    let io_port = interner.intern("io");
+    let f_st = EdgeFact::typed(ZirType::State(io_port));
+
+    // Mode 0: transitive impure callee inside rec_br (`f -> impure_helper -> PortCall`)
+    // Mode 1: `ApplyTarget::Indirect` inside rec_br
+    // Mode 2: post-call `MayFailPure` `Div` after self-call before `TupleMake`
+    for mode in 0..3u8 {
+        let mut b = ModuleBuilder::new();
+        let helper = {
+            let hn = interner.intern(&format!("impure_helper_{mode}"));
+            let (hfid, hrid, hps) =
+                b.begin_function(hn, &[ParamSpec::new(f_int())], false, sp())?;
+            let (_, st0) = b.emit_const(hrid, ConstVal::Unit, f_st.clone(), sp())?;
+            let (_, po) = b.emit_port_call(
+                hrid,
+                io_port,
+                PortOp::Read,
+                &[st0],
+                &[f_int(), f_st.clone()],
+                sp(),
+            )?;
+            let (_, sum) = b.emit_prim(hrid, PrimOp::Add, &[hps[0], po[0]], f_int(), sp())?;
+            b.set_region_results(hrid, &[sum])?;
+            hfid
+        };
+        let fn_name = interner.intern(&format!("bad_trmc_{mode}"));
+        let params = if mode == 1 {
+            vec![
+                ParamSpec::new(f_unk()),
+                ParamSpec::new(EdgeFact::typed(ZirType::Function {
+                    params: vec![ZirType::Int],
+                    results: vec![ZirType::Int],
+                })),
+            ]
+        } else {
+            vec![ParamSpec::new(f_unk())]
+        };
+        let (fid, rid, ps) = b.begin_function(fn_name, &params, true, sp())?;
+        b.set_entry(fid);
+        let (_, is_n) = b.emit_prim(rid, PrimOp::AtomIs(nil), &[ps[0]], f_bool(), sp())?;
+        let (br_r, rp) = b.create_region(RegionKind::GammaBranch, &params)?;
+        let (_, hd) = b.emit_prim(br_r, PrimOp::TupleGet(0), &[rp[0]], f_int(), sp())?;
+        let (_, tl) = b.emit_prim(br_r, PrimOp::TupleGet(1), &[rp[0]], f_unk(), sp())?;
+        let call_args: Vec<_> = if mode == 1 { vec![tl, rp[1]] } else { vec![tl] };
+        let (head_val, rec_out) = match mode {
+            0 => {
+                let (_, hv) =
+                    b.emit_apply(br_r, ApplyTarget::Direct(helper), &[hd], &[f_int()], sp())?;
+                let (_, ro) =
+                    b.emit_apply(br_r, ApplyTarget::Direct(fid), &call_args, &[f_unk()], sp())?;
+                (hv[0], ro[0])
+            }
+            1 => {
+                let (_, hv) =
+                    b.emit_apply(br_r, ApplyTarget::Indirect, &[rp[1], hd], &[f_int()], sp())?;
+                let (_, ro) =
+                    b.emit_apply(br_r, ApplyTarget::Direct(fid), &call_args, &[f_unk()], sp())?;
+                (hv[0], ro[0])
+            }
+            _ => {
+                let (_, ro) =
+                    b.emit_apply(br_r, ApplyTarget::Direct(fid), &call_args, &[f_unk()], sp())?;
+                let (_, c10) = b.emit_const(br_r, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+                // Post-call `Div` would be hoisted ahead of the recursive call if lowered!
+                let (_, hv) = b.emit_prim(br_r, PrimOp::Div, &[c10, hd], f_int(), sp())?;
+                (hv, ro[0])
+            }
+        };
+        let (_, cell) =
+            b.emit_prim(br_r, PrimOp::TupleMake, &[head_val, rec_out], f_unk(), sp())?;
+        b.set_region_results(br_r, &[cell])?;
+        let (br_b, _) = b.create_region(RegionKind::GammaBranch, &params)?;
+        let (_, nv) = b.emit_const(br_b, ConstVal::Atom(nil), f_unk(), sp())?;
+        b.set_region_results(br_b, &[nv])?;
+        let (_, g) = b.emit_gamma(rid, is_n, &ps, &[br_r, br_b], &[f_unk()], sp())?;
+        b.set_region_results(rid, &[g[0]])?;
+        let m = b.finish();
+        assert!(
+            detect_trmc_candidates(&m).is_empty(),
+            "TRMC mode={mode} must be refused (transitive impure / indirect / post-call may-fail)"
+        );
+        let (_, lowered) = lower_trmc_module(&m)?;
+        assert!(lowered.is_empty());
+    }
     Ok(())
 }

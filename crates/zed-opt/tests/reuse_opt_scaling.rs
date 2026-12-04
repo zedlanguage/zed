@@ -2,7 +2,8 @@
 //! (`ZED_BENCH_REQUIRE_PMU=1`):
 //! 1. End-to-end `optimize_reuse` + `verify_reuse_opt_cert` + `verify_reuse_module_invariants`
 //!    over mixed TRMC + whole-loop unique `Theta` + `FrameCallable` modules (`O(V + E)`).
-//! 2. Quadratic negative control proving the PMU scaling gate rejects `O(n^2)`.
+//! 2. Quadratic negative control proving the PMU scaling check rejects `O(n^2)`.
+//! 3. `ExpectZero` negative control proving unexpected heap allocations are rejected.
 
 #![forbid(unsafe_code)]
 
@@ -88,6 +89,7 @@ fn assert_linear(report: &ScalingReport, bytes: BytesExpectation) -> Result<(), 
 struct ReuseOptFixture {
     module: ZirModule,
     interner: Interner,
+    count: usize,
 }
 
 fn build_mixed_reuse_opt_module(n: usize) -> Result<ReuseOptFixture, Box<dyn Error>> {
@@ -143,6 +145,7 @@ fn build_mixed_reuse_opt_module(n: usize) -> Result<ReuseOptFixture, Box<dyn Err
     Ok(ReuseOptFixture {
         module: b.finish(),
         interner,
+        count: n,
     })
 }
 
@@ -150,6 +153,7 @@ fn build_mixed_reuse_opt_module(n: usize) -> Result<ReuseOptFixture, Box<dyn Err
 fn reuse_opt_scaling_suite() -> BenchRes {
     reuse_opt_pipeline_and_cert_verify()?;
     reuse_opt_quadratic_negative_control()?;
+    reuse_opt_expect_zero_negative_control()?;
     Ok(())
 }
 
@@ -161,27 +165,31 @@ fn reuse_opt_pipeline_and_cert_verify() -> BenchRes {
         5,
         |n| build_mixed_reuse_opt_module(n).ok(),
         |fx_opt| {
-            let Some(fx) = fx_opt else {
-                return 0usize;
-            };
-            let Ok(res) = verify_reuse_module_invariants(&fx.module, &fx.interner, &cfg) else {
-                return 0usize;
-            };
+            assert!(fx_opt.is_some(), "reuse_opt fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let res_r = verify_reuse_module_invariants(&fx.module, &fx.interner, &cfg);
             assert!(
-                verify_reuse_opt_cert(
-                    &fx.module,
-                    &res.module,
-                    &res.rc_plan,
-                    &res.plan,
-                    &res.cert,
-                    &fx.interner,
-                )
-                .is_ok()
+                res_r.is_ok(),
+                "verify_reuse_module_invariants failed: {res_r:?}"
             );
-            assert!(res.stats.trmc_lowered > 0);
-            assert!(res.stats.static_unique_reuses > 0);
-            assert!(res.stats.frame_callables > 0);
-            black_box(res.stats.trmc_lowered)
+            let res = res_r.ok()?;
+            let cert_res = verify_reuse_opt_cert(
+                &fx.module,
+                &res.module,
+                &res.rc_plan,
+                &res.plan,
+                &res.cert,
+                &fx.interner,
+            );
+            assert!(
+                cert_res.is_ok(),
+                "verify_reuse_opt_cert failed: {cert_res:?}"
+            );
+            assert_eq!(res.stats.trmc_lowered, fx.count);
+            assert!(res.stats.static_unique_reuses >= fx.count);
+            assert_eq!(res.stats.frame_callables, fx.count);
+            // Return owned result so `Drop` runs outside the measured PMU window.
+            Some(black_box(res))
         },
     )?;
     assert_linear(&report, BytesExpectation::MustAllocate)?;
@@ -207,6 +215,26 @@ fn reuse_opt_quadratic_negative_control() -> BenchRes {
     assert!(
         matches!(res, Err(BenchError::WorkLimitExceeded { .. })),
         "quadratic negative control must fail PMU hard limit (got {res:?})"
+    );
+    Ok(())
+}
+
+fn reuse_opt_expect_zero_negative_control() -> BenchRes {
+    let report = check_scaling(
+        "reuse_opt_expect_zero_negative_control",
+        128,
+        5,
+        |n| (0..n as i64).collect::<Vec<_>>(),
+        |xs| {
+            let mut out = Vec::with_capacity(xs.len());
+            out.extend_from_slice(xs);
+            black_box(out)
+        },
+    )?;
+    let err = report.assert_bytes(BytesExpectation::ExpectZero);
+    assert!(
+        matches!(err, Err(BenchError::UnexpectedAllocation { .. })),
+        "ExpectZero negative control must reject heap allocation (got {err:?})"
     );
     Ok(())
 }

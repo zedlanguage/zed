@@ -2,27 +2,27 @@
 
 use zed_ds::Id;
 use zed_intern::SymId;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueOrigin, ZirModule};
 
 use super::analyze::{
     AnalyzeIdx, DeforestCand, OptEffect, OptFoldFunc, OptTrmcFunc, OptTrmcStage2, TrmcStageCand,
     const_atom_node, detect_nil_dispatch, extract_cons_unpack, intervening_order_ok,
-    is_strictly_forced_in_region, nil_dispatch_body_ok, node_subtree_effect, region_effect,
-    region_has_meta, region_has_self, region_uses_except, topo_nodes,
+    is_strictly_forced_in_region, nil_dispatch_body_ok, region_effect, region_has_meta,
+    region_has_self, region_uses_except, topo_nodes,
 };
+use super::analyze_effects::trmc_control_paths_total_pure;
 
 pub(crate) fn detect_trmc_list(
     module: &ZirModule,
     idx: &AnalyzeIdx,
     fid: FuncId,
 ) -> Option<OptTrmcFunc> {
-    let body = module.funcs.as_slice()[(fid).index()].body;
-    let reg = &module.regions.as_slice()[(body).index()];
+    let body = module.funcs.as_slice()[fid.index()].body;
+    let reg = &module.regions.as_slice()[body.index()];
     let raw_eff = region_effect(module, &idx.func_impure, body, Some(fid), &[]);
-    let order = topo_nodes(&idx.liveness, body);
+    let order = topo_nodes(&idx.region_orders, body);
     let &gamma_node = order.last()?;
-    let NodeKind::Gamma { branches } = module.nodes.as_slice()[(gamma_node).index()].kind else {
+    let NodeKind::Gamma { branches } = module.nodes.as_slice()[gamma_node.index()].kind else {
         return None;
     };
     let brs = module.gamma_branches(branches).unwrap_or(&[]);
@@ -34,7 +34,7 @@ pub(crate) fn detect_trmc_list(
         && module.node_outputs(gamma_node) == Some(&[reg.results[0]])
         && !order[..order.len() - 1].iter().any(|&n| {
             matches!(
-                module.nodes.as_slice()[(n).index()].kind,
+                module.nodes.as_slice()[n.index()].kind,
                 NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
             )
         });
@@ -46,14 +46,9 @@ pub(crate) fn detect_trmc_list(
         return None;
     }
     let (rec_bi, base_bi) = (usize::from(r1), 1 - usize::from(r1));
-    let (call_node, ctor_node, call_pos) = match_trmc_rec(module, &idx.liveness, fid, brs[rec_bi])?;
-    let rec_order = topo_nodes(&idx.liveness, brs[rec_bi]);
-    if rec_order[call_pos + 1..].iter().any(|&n| {
-        node_subtree_effect(module, &idx.func_impure, n, Some(fid), &[]) != OptEffect::TotalPure
-    }) {
-        return None;
-    }
-    let base_reg = &module.regions.as_slice()[(brs[base_bi]).index()];
+    let (call_node, ctor_node, call_pos) =
+        match_trmc_rec(module, &idx.region_orders, fid, brs[rec_bi])?;
+    let base_reg = &module.regions.as_slice()[brs[base_bi].index()];
     if base_reg.results.len() != 1 || base_reg.nodes.len() != 1 {
         return None;
     }
@@ -61,17 +56,21 @@ pub(crate) fn detect_trmc_list(
     if module.nodes.as_slice()[base_nil_node.index()].region != brs[base_bi] {
         return None;
     }
-    let effect = trmc_effective_effect(
+    let pred_nil = find_pred_nil(module, idx, body, gamma_node, reg.params[0], nil_tag);
+    if !trmc_control_paths_total_pure(
         module,
-        idx,
+        &idx.region_orders,
+        &idx.func_impure,
         fid,
         body,
-        gamma_node,
-        reg.params[0],
-        base_nil_node,
-        nil_tag,
-        raw_eff,
-    );
+        brs[rec_bi],
+        call_node,
+        call_pos,
+        pred_nil,
+    ) {
+        return None;
+    }
+    let effect = trmc_effective_effect(module, idx, fid, body, base_nil_node, pred_nil, raw_eff);
     Some(OptTrmcFunc {
         body,
         gamma_node,
@@ -86,31 +85,35 @@ pub(crate) fn detect_trmc_list(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "computes TRMC list-builder effect with exempt structural nil-sentinel nodes"
-)]
-fn trmc_effective_effect(
+fn find_pred_nil(
     module: &ZirModule,
     idx: &AnalyzeIdx,
-    fid: FuncId,
     body: RegionId,
     gamma_node: NodeId,
     param0: zed_zir::ValueId,
-    base_nil_node: NodeId,
     nil_tag: SymId,
-    raw_eff: OptEffect,
-) -> OptEffect {
-    if raw_eff != OptEffect::MayFailPure {
-        return raw_eff;
-    }
-    let pred_nil = detect_nil_dispatch(module, gamma_node, param0)
+) -> Option<NodeId> {
+    detect_nil_dispatch(module, gamma_node, param0)
         .filter(|&(s, _, pn, _)| s == nil_tag && module.nodes.as_slice()[pn.index()].region == body)
         .and_then(|(_, _, _, opt)| opt)
         .filter(|&(nc, nv)| {
             module.nodes.as_slice()[nc.index()].region == body && idx.use_counts[nv.index()] == 1
         })
-        .map(|(nc, _)| nc);
+        .map(|(nc, _)| nc)
+}
+
+fn trmc_effective_effect(
+    module: &ZirModule,
+    idx: &AnalyzeIdx,
+    fid: FuncId,
+    body: RegionId,
+    base_nil_node: NodeId,
+    pred_nil: Option<NodeId>,
+    raw_eff: OptEffect,
+) -> OptEffect {
+    if raw_eff != OptEffect::MayFailPure {
+        return raw_eff;
+    }
     let exempt: &[NodeId] = match pred_nil {
         Some(pn) => &[base_nil_node, pn],
         None => &[base_nil_node],
@@ -120,16 +123,16 @@ fn trmc_effective_effect(
 
 fn match_trmc_rec(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     fid: FuncId,
     br: RegionId,
 ) -> Option<(NodeId, NodeId, usize)> {
-    let reg = &module.regions.as_slice()[(br).index()];
-    let order = topo_nodes(liveness, br);
+    let reg = &module.regions.as_slice()[br.index()];
+    let order = topo_nodes(region_orders, br);
     let mut call_n = None;
     for (pos, &nid) in order.iter().enumerate() {
         if matches!(
-            module.nodes.as_slice()[(nid).index()].kind,
+            module.nodes.as_slice()[nid.index()].kind,
             NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
         ) {
             if call_n.is_some() {
@@ -146,7 +149,7 @@ fn match_trmc_rec(
         && ctor_node != call_node
         && reg.results.len() == 1
         && module.node_outputs(ctor_node) == Some(&[reg.results[0]])
-        && module.nodes.as_slice()[(ctor_node).index()].kind == NodeKind::Prim(PrimOp::TupleMake)
+        && module.nodes.as_slice()[ctor_node.index()].kind == NodeKind::Prim(PrimOp::TupleMake)
         && cins.len() == 2
         && cins[1] == call_outs[0]
         && cins[0] != call_outs[0]
@@ -160,11 +163,11 @@ pub(crate) fn detect_fold_consumer(
     idx: &AnalyzeIdx,
     fid: FuncId,
 ) -> Option<OptFoldFunc> {
-    let body = module.funcs.as_slice()[(fid).index()].body;
-    let reg = &module.regions.as_slice()[(body).index()];
+    let body = module.funcs.as_slice()[fid.index()].body;
+    let reg = &module.regions.as_slice()[body.index()];
     let raw_eff = region_effect(module, &idx.func_impure, body, Some(fid), &[]);
-    let &gamma_node = topo_nodes(&idx.liveness, body).last()?;
-    let NodeKind::Gamma { branches } = module.nodes.as_slice()[(gamma_node).index()].kind else {
+    let &gamma_node = topo_nodes(&idx.region_orders, body).last()?;
+    let NodeKind::Gamma { branches } = module.nodes.as_slice()[gamma_node.index()].kind else {
         return None;
     };
     let brs = module.gamma_branches(branches).unwrap_or(&[]);
@@ -228,7 +231,7 @@ fn match_fold_branches(
     nil_tag: SymId,
     effect: OptEffect,
 ) -> Option<OptFoldFunc> {
-    let reg = &module.regions.as_slice()[(body).index()];
+    let reg = &module.regions.as_slice()[body.index()];
     let acc_slot = 1 - list_slot;
     let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
     if g_fwds.len() != 2
@@ -240,18 +243,21 @@ fn match_fold_branches(
     let lp = g_fwds.iter().position(|&v| v == reg.params[list_slot])?;
     let ap = g_fwds.iter().position(|&v| v == reg.params[acc_slot])?;
     let (base_reg, rec_reg) = (
-        &module.regions.as_slice()[(base_br).index()],
-        &module.regions.as_slice()[(rec_br).index()],
+        &module.regions.as_slice()[base_br.index()],
+        &module.regions.as_slice()[rec_br.index()],
     );
-    let &tail_call = topo_nodes(&idx.liveness, rec_br).last()?;
+    let &tail_call = topo_nodes(&idx.region_orders, rec_br).last()?;
     let xs_fwd = rec_reg.params[lp];
     let (hd_node, hd_val, tl_node, tl_val) =
-        extract_cons_unpack(module, &idx.liveness, rec_br, xs_fwd, tail_call)?;
+        extract_cons_unpack(module, &idx.region_orders, rec_br, xs_fwd, tail_call)?;
     let tc_ins = module.node_inputs(tail_call).unwrap_or(&[]);
     let ok = !region_has_self(module, fid, base_br)
         && base_reg.results.len() == 1
         && idx.use_counts[base_reg.params[lp].index()] == 0
-        && matches!(module.nodes.as_slice()[(tail_call).index()].kind, NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid)
+        && matches!(
+            module.nodes.as_slice()[tail_call.index()].kind,
+            NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
+        )
         && module.node_outputs(tail_call) == Some(&[rec_reg.results[0]])
         && tc_ins.len() == 2
         && tc_ins[list_slot] == tl_val
@@ -279,19 +285,24 @@ pub(crate) fn detect_trmc_stage2(
     idx: &AnalyzeIdx,
     trmc: OptTrmcFunc,
 ) -> Option<OptTrmcStage2> {
-    let body_reg = &module.regions.as_slice()[(trmc.body).index()];
+    let body_reg = &module.regions.as_slice()[trmc.body.index()];
     let (nil_tag, is_eq, pred_node, opt_nil) =
         detect_nil_dispatch(module, trmc.gamma_node, body_reg.params[0])?;
     if !nil_dispatch_body_ok(module, &idx.use_counts, trmc.body, pred_node, opt_nil) {
         return None;
     }
     let (base_reg, rec_reg) = (
-        &module.regions.as_slice()[(trmc.base_br).index()],
-        &module.regions.as_slice()[(trmc.rec_br).index()],
+        &module.regions.as_slice()[trmc.base_br.index()],
+        &module.regions.as_slice()[trmc.rec_br.index()],
     );
     let xs_fwd = rec_reg.params[0];
-    let (hd_node, hd_val, tl_node, tl_val) =
-        extract_cons_unpack(module, &idx.liveness, trmc.rec_br, xs_fwd, trmc.call_node)?;
+    let (hd_node, hd_val, tl_node, tl_val) = extract_cons_unpack(
+        module,
+        &idx.region_orders,
+        trmc.rec_br,
+        xs_fwd,
+        trmc.call_node,
+    )?;
     let g_fwds = &module.node_inputs(trmc.gamma_node).unwrap_or(&[])[1..];
     let call_ins = module.node_inputs(trmc.call_node).unwrap_or(&[]);
     let ok = nil_tag == trmc.nil_tag
@@ -325,11 +336,11 @@ pub(crate) fn find_deforest_in_region(
     caller_func: FuncId,
     caller_region: RegionId,
 ) -> Option<DeforestCand> {
-    let order = topo_nodes(&idx.liveness, caller_region);
+    let order = topo_nodes(&idx.region_orders, caller_region);
     for &cons_call in order {
         let NodeKind::Apply {
             target: ApplyTarget::Direct(cons_fid),
-        } = module.nodes.as_slice()[(cons_call).index()].kind
+        } = module.nodes.as_slice()[cons_call.index()].kind
         else {
             continue;
         };
@@ -340,11 +351,11 @@ pub(crate) fn find_deforest_in_region(
         let ValueOrigin::NodeOutput {
             node: prod_call,
             index: 0,
-        } = module.values.as_slice()[(mid_val).index()].origin
+        } = module.values.as_slice()[mid_val.index()].origin
         else {
             continue;
         };
-        let pnode = &module.nodes.as_slice()[(prod_call).index()];
+        let pnode = &module.nodes.as_slice()[prod_call.index()];
         let NodeKind::Apply {
             target: ApplyTarget::Direct(prod_fid),
         } = pnode.kind
@@ -363,7 +374,7 @@ pub(crate) fn find_deforest_in_region(
             && (prod.effect == OptEffect::TotalPure
                 || is_strictly_forced_in_region(
                     module,
-                    &idx.liveness,
+                    &idx.region_orders,
                     cons.rec_br,
                     cons.hd_val,
                     next_acc,
@@ -401,11 +412,11 @@ pub(crate) fn find_trmc_stage_in_region(
     caller_func: FuncId,
     caller_region: RegionId,
 ) -> Option<TrmcStageCand> {
-    let order = topo_nodes(&idx.liveness, caller_region);
+    let order = topo_nodes(&idx.region_orders, caller_region);
     for &s2_call in order {
         let NodeKind::Apply {
             target: ApplyTarget::Direct(s2_fid),
-        } = module.nodes.as_slice()[(s2_call).index()].kind
+        } = module.nodes.as_slice()[s2_call.index()].kind
         else {
             continue;
         };
@@ -416,11 +427,11 @@ pub(crate) fn find_trmc_stage_in_region(
         let ValueOrigin::NodeOutput {
             node: s1_call,
             index: 0,
-        } = module.values.as_slice()[(mid_val).index()].origin
+        } = module.values.as_slice()[mid_val.index()].origin
         else {
             continue;
         };
-        let pnode = &module.nodes.as_slice()[(s1_call).index()];
+        let pnode = &module.nodes.as_slice()[s1_call.index()];
         let NodeKind::Apply {
             target: ApplyTarget::Direct(s1_fid),
         } = pnode.kind
@@ -438,7 +449,7 @@ pub(crate) fn find_trmc_stage_in_region(
             && (s1.effect == OptEffect::TotalPure
                 || is_strictly_forced_in_region(
                     module,
-                    &idx.liveness,
+                    &idx.region_orders,
                     s2.trmc.rec_br,
                     s2.hd_val,
                     s2_new_hd,

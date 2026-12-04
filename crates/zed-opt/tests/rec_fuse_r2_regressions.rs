@@ -17,7 +17,7 @@ use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, LineageTransform, ModuleBuilder,
     ModuleRcPlan, ParamSpec, PrimOp, RegionKind, ReindexEmitSpec, RemapMoveKind,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirType, ZirWitnessDetail, plan_module_rc, validate_module,
+    ZirModule, ZirType, ZirWitnessDetail, alpha_hash_cert, plan_module_rc, validate_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -50,21 +50,23 @@ fn f_fn_int() -> EdgeFact {
     })
 }
 
-fn aff_spec() -> ReindexEmitSpec {
+fn aff_spec(interner: &Interner) -> ReindexEmitSpec {
+    let mut cert = ZirInjectivityCert {
+        catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+        entry: ZirCatalogEntry::StrictMonotone,
+        invertibility: ZirEdgeInvertibility::Bijective,
+        requires_collision_atom: false,
+        digest: zdig(),
+        detail: ZirWitnessDetail::MonotoneIntAffine {
+            slope: Int::from(1),
+            offset: Int::from(1),
+        },
+        sub_witnesses: Vec::new(),
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
     ReindexEmitSpec {
         move_kind: RemapMoveKind::Repack,
-        cert: ZirInjectivityCert {
-            catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
-            entry: ZirCatalogEntry::StrictMonotone,
-            invertibility: ZirEdgeInvertibility::Bijective,
-            requires_collision_atom: false,
-            digest: zdig(),
-            detail: ZirWitnessDetail::MonotoneIntAffine {
-                slope: Int::from(1),
-                offset: Int::from(1),
-            },
-            sub_witnesses: Vec::new(),
-        },
+        cert,
         lineage: LineageTransform::Preserve,
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,
@@ -459,7 +461,8 @@ fn r2_opt_group1_to_group4_refusals_match_tcb_verifier() -> TestRes {
             b.set_region_results(kfr, &[kv])?;
             let caps = if mode == 0 { &[ep[1]][..] } else { &[][..] };
             let (_, kf) = b.emit_lambda(er, kfr, 1, 1, caps, f_fn_int(), sp())?;
-            let (_, rm) = b.emit_reindex(er, ep[4], kf, None, aff_spec(), f_map_int(), sp())?;
+            let (_, rm) =
+                b.emit_reindex(er, ep[4], kf, None, aff_spec(&interner), f_map_int(), sp())?;
             let (_, mv) = b.emit_prim(er, PrimOp::MapValues, &[rm], f_arr_int(), sp())?;
             let (_, lv) = b.emit_prim(er, PrimOp::ArrayLen, &[mv], f_int(), sp())?;
             let (_, gt) = b.emit_prim(er, PrimOp::Gt, &[lv, z], f_bool(), sp())?;

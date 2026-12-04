@@ -3,15 +3,14 @@
 
 use zed_ds::Id;
 use zed_num::Int;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule,
 };
 
 use super::emit::topo_nodes;
 use super::precond::{EffectKind, PrecondCtx, classify_region_effect, region_has_metadata};
-use super::precond_rec::{err_witness, is_strictly_forced_in_region};
-use super::precond_trmc::check_caller_pair_order;
+use super::precond_rec::{check_caller_pair_order, err_witness, is_strictly_forced_in_region};
+use super::precond_reindex::match_fold_loop_counter;
 use super::{RecFuseCheckError, RecFuseWitness};
 
 /// Verified plan for [`super::ContainerFuseSubKind::ThetaStreamToFold`].
@@ -34,6 +33,18 @@ pub(crate) struct ThetaStreamPlan {
     pub(crate) cons_next_acc: ValueId,
     pub(crate) cons_init_acc: ValueId,
     pub(crate) cons_step_skip: [NodeId; 3],
+}
+
+/// Extracted canonical `0..len` `ArrayGet` fold `Theta` structure.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExtractedFoldTheta {
+    pub(crate) theta_node: NodeId,
+    pub(crate) body: RegionId,
+    pub(crate) get_node: NodeId,
+    pub(crate) elem_val: ValueId,
+    pub(crate) acc_param: ValueId,
+    pub(crate) next_acc: ValueId,
+    pub(crate) step_skip: [NodeId; 3],
 }
 
 /// Verifies all soundness preconditions for `ThetaStreamToFold`.
@@ -59,12 +70,12 @@ pub(crate) fn verify_theta_stream_precond(
             "invalid ThetaStreamToFold witness or flags",
         ));
     };
-    if deforested_allocs == 0
+    if deforested_allocs != 1
         || ctx.module.funcs.get(caller_func).map(|f| f.body) != Some(caller_region)
     {
         return Err(err_witness(
             step_index,
-            "invalid ThetaStreamToFold allocs or caller",
+            "invalid ThetaStreamToFold allocs (must equal derived 1) or caller",
         ));
     }
     let prod = verify_stream_producer(
@@ -86,7 +97,7 @@ pub(crate) fn verify_theta_stream_precond(
     let cons = verify_stream_consumer_branches(ctx, prod.4, empty_br, run_br, step_index)?;
     check_caller_pair_order(
         ctx.module,
-        ctx.liveness,
+        ctx.region_orders,
         ctx.func_impure,
         caller_region,
         producer_node,
@@ -105,28 +116,42 @@ pub(crate) fn verify_theta_stream_precond(
         len_node,
         guard_cmp_node,
         cons_gamma: consumer_node,
-        cons_body: cons.0,
-        cons_get_node: cons.1,
-        cons_elem_val: cons.2,
-        cons_acc_param: cons.3,
-        cons_next_acc: cons.4,
+        cons_body: cons.body,
+        cons_get_node: cons.get_node,
+        cons_elem_val: cons.elem_val,
+        cons_acc_param: cons.acc_param,
+        cons_next_acc: cons.next_acc,
         cons_init_acc,
-        cons_step_skip: cons.5,
+        cons_step_skip: cons.step_skip,
     })
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "returns unpacked empty/run consumer handles for ThetaStreamToFold"
-)]
 fn verify_stream_consumer_branches(
     ctx: PrecondCtx<'_>,
     prod_eff: EffectKind,
     empty_br: RegionId,
     run_br: RegionId,
     step_index: usize,
-) -> Result<(RegionId, NodeId, ValueId, ValueId, ValueId, [NodeId; 3]), RecFuseCheckError> {
-    let cons_eff = classify_region_effect(ctx.module, ctx.func_impure, run_br, None, &[])
+) -> Result<ExtractedFoldTheta, RecFuseCheckError> {
+    let empty_reg = &ctx.module.regions.as_slice()[empty_br.index()];
+    if !empty_reg.nodes.is_empty()
+        || empty_reg.results != vec![empty_reg.params[2]]
+        || region_has_metadata(ctx.module, run_br, ctx.remap_index, ctx.keypath_regions)
+    {
+        return Err(err_witness(
+            step_index,
+            "invalid empty branch or consumer metadata",
+        ));
+    }
+    let _ = classify_region_effect(ctx.module, ctx.func_impure, run_br, None, &[])
+        .map_err(|node| RecFuseCheckError::ImpureReorderForbidden { step_index, node })?;
+    let cons = extract_array_fold_theta(ctx.module, ctx.region_orders, run_br, ctx.use_counts)
+        .ok_or(RecFuseCheckError::InvalidStepWitness {
+            step_index,
+            reason: "consumer run_br must be canonical ArrayGet fold Theta",
+        })?;
+    let exempt = [cons.theta_node, cons.get_node];
+    let cons_eff = classify_region_effect(ctx.module, ctx.func_impure, run_br, None, &exempt)
         .map_err(|node| RecFuseCheckError::ImpureReorderForbidden { step_index, node })?;
     if prod_eff == EffectKind::MayFailPure && cons_eff == EffectKind::MayFailPure {
         return Err(RecFuseCheckError::FailureOrderViolation {
@@ -134,24 +159,14 @@ fn verify_stream_consumer_branches(
             reason: "both stream producer and consumer may fail",
         });
     }
-    let empty_reg = &ctx.module.regions.as_slice()[(empty_br).index()];
-    if !empty_reg.nodes.is_empty()
-        || empty_reg.results != vec![empty_reg.params[2]]
-        || region_has_metadata(ctx.module, run_br, ctx.remap_nodes, ctx.keypath_regions)
-    {
-        return Err(err_witness(
-            step_index,
-            "invalid empty branch or consumer metadata",
-        ));
-    }
-    let cons = extract_array_fold_theta(ctx.module, ctx.liveness, run_br, ctx.use_counts).ok_or(
-        RecFuseCheckError::InvalidStepWitness {
-            step_index,
-            reason: "consumer run_br must be canonical ArrayGet fold Theta",
-        },
-    )?;
     if prod_eff != EffectKind::TotalPure
-        && !is_strictly_forced_in_region(ctx.module, ctx.liveness, cons.0, cons.2, cons.4)
+        && !is_strictly_forced_in_region(
+            ctx.module,
+            ctx.region_orders,
+            cons.body,
+            cons.elem_val,
+            cons.next_acc,
+        )
     {
         return Err(RecFuseCheckError::FailureOrderViolation {
             step_index,
@@ -210,11 +225,11 @@ fn match_stream_producer_struct(
     let ValueOrigin::NodeOutput {
         node: arr_init_node,
         index: 0,
-    } = ctx.module.values.as_slice()[(arr_init_val).index()].origin
+    } = ctx.module.values.as_slice()[arr_init_val.index()].origin
     else {
         return None;
     };
-    let init_node = &ctx.module.nodes.as_slice()[(arr_init_node).index()];
+    let init_node = &ctx.module.nodes.as_slice()[arr_init_node.index()];
     let init_ok = init_node.region == caller_region
         && init_node.kind == NodeKind::Prim(PrimOp::ArrayMake)
         && ctx
@@ -223,7 +238,7 @@ fn match_stream_producer_struct(
             .unwrap_or(&[])
             .is_empty()
         && ctx.use_counts[arr_init_val.index()] == 1
-        && !region_has_metadata(ctx.module, prod_body, ctx.remap_nodes, ctx.keypath_regions);
+        && !region_has_metadata(ctx.module, prod_body, ctx.remap_index, ctx.keypath_regions);
     init_ok
         .then(|| find_single_array_push(ctx.module, prod_body, prod_arr_slot, ctx.use_counts))
         .flatten()
@@ -295,7 +310,7 @@ fn find_single_array_push(
     arr_slot: usize,
     use_counts: &[u32],
 ) -> Option<NodeId> {
-    let reg = &module.regions.as_slice()[(tb).index()];
+    let reg = &module.regions.as_slice()[tb.index()];
     let (arr_p, arr_res) = (reg.params[arr_slot], reg.results[1 + arr_slot]);
     if use_counts[arr_p.index()] != 1 || use_counts[arr_res.index()] != 1 {
         return None;
@@ -304,11 +319,11 @@ fn find_single_array_push(
         return Some(pn);
     }
     let ValueOrigin::NodeOutput { node: gn, index } =
-        module.values.as_slice()[(arr_res).index()].origin
+        module.values.as_slice()[arr_res.index()].origin
     else {
         return None;
     };
-    let NodeKind::Gamma { branches } = module.nodes.as_slice()[(gn).index()].kind else {
+    let NodeKind::Gamma { branches } = module.nodes.as_slice()[gn.index()].kind else {
         return None;
     };
     let brs = module.gamma_branches(branches).unwrap_or(&[]);
@@ -317,7 +332,7 @@ fn find_single_array_push(
         .position(|&v| v == arr_p)?;
     let (mut push_n, mut pass_cnt) = (None, 0usize);
     for &br in brs {
-        let breg = &module.regions.as_slice()[(br).index()];
+        let breg = &module.regions.as_slice()[br.index()];
         let (bp, br_v) = (breg.params[arr_fwd_i], breg.results[index as usize]);
         if use_counts[bp.index()] != 1 || use_counts[br_v.index()] != 1 {
             return None;
@@ -334,10 +349,9 @@ fn find_single_array_push(
 }
 
 fn is_push_of(module: &ZirModule, out_val: ValueId, arr_val: ValueId) -> Option<NodeId> {
-    match module.values.as_slice()[(out_val).index()].origin {
+    match module.values.as_slice()[out_val.index()].origin {
         ValueOrigin::NodeOutput { node, index: 0 }
-            if module.nodes.as_slice()[(node).index()].kind
-                == NodeKind::Prim(PrimOp::ArrayPush)
+            if module.nodes.as_slice()[node.index()].kind == NodeKind::Prim(PrimOp::ArrayPush)
                 && module.node_inputs(node).unwrap_or(&[]).first() == Some(&arr_val) =>
         {
             Some(node)
@@ -352,26 +366,30 @@ pub(crate) fn match_gt_zero_node(
     len_val: ValueId,
 ) -> Option<NodeId> {
     let ValueOrigin::NodeOutput { node, index: 0 } =
-        module.values.as_slice()[(pred_val).index()].origin
+        module.values.as_slice()[pred_val.index()].origin
     else {
         return None;
     };
     let ins = module.node_inputs(node).unwrap_or(&[]);
     let ok = ins.len() == 2
-        && match module.nodes.as_slice()[(node).index()].kind {
-            NodeKind::Prim(PrimOp::Gt) => ins[0] == len_val && is_const_int(module, ins[1], 0),
-            NodeKind::Prim(PrimOp::Lt) => is_const_int(module, ins[0], 0) && ins[1] == len_val,
+        && match module.nodes.as_slice()[node.index()].kind {
+            NodeKind::Prim(PrimOp::Gt) => {
+                ins[0] == len_val && const_int_node(module, ins[1], 0).is_some()
+            }
+            NodeKind::Prim(PrimOp::Lt) => {
+                const_int_node(module, ins[0], 0).is_some() && ins[1] == len_val
+            }
             _ => false,
         };
     ok.then_some(node)
 }
 
-fn const_int_node(module: &ZirModule, v: ValueId, expected: i64) -> Option<NodeId> {
-    match module.values.as_slice()[(v).index()].origin {
+pub(crate) fn const_int_node(module: &ZirModule, v: ValueId, expected: i64) -> Option<NodeId> {
+    match module.values.as_slice()[v.index()].origin {
         ValueOrigin::NodeOutput { node, index: 0 }
             if matches!(
-                module.nodes.as_slice()[(node).index()].kind,
-                NodeKind::Const(cid) if module.consts.as_slice()[(cid).index()] == ConstVal::Int(Int::from(expected))
+                module.nodes.as_slice()[node.index()].kind,
+                NodeKind::Const(cid) if module.consts.as_slice()[cid.index()] == ConstVal::Int(Int::from(expected))
             ) =>
         {
             Some(node)
@@ -380,28 +398,23 @@ fn const_int_node(module: &ZirModule, v: ValueId, expected: i64) -> Option<NodeI
     }
 }
 
-/// Returns `true` iff `v` is produced by `ConstVal::Int(expected)`.
-pub(crate) fn is_const_int(module: &ZirModule, v: ValueId, expected: i64) -> bool {
-    const_int_node(module, v, expected).is_some()
-}
-
 /// Extracts canonical index `0..len` `ArrayGet` fold `Theta` from `run_br`.
 pub(crate) fn extract_array_fold_theta(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     run_br: RegionId,
     use_counts: &[u32],
-) -> Option<(RegionId, NodeId, ValueId, ValueId, ValueId, [NodeId; 3])> {
-    let rreg = &module.regions.as_slice()[(run_br).index()];
-    let &theta_node = topo_nodes(liveness, run_br).last()?;
-    let NodeKind::Theta { body } = module.nodes.as_slice()[(theta_node).index()].kind else {
+) -> Option<ExtractedFoldTheta> {
+    let rreg = &module.regions.as_slice()[run_br.index()];
+    let &theta_node = topo_nodes(region_orders, run_br).last()?;
+    let NodeKind::Theta { body } = module.nodes.as_slice()[theta_node.index()].kind else {
         return None;
     };
     let (tins, touts) = (
         module.node_inputs(theta_node).unwrap_or(&[]),
         module.node_outputs(theta_node).unwrap_or(&[]),
     );
-    let breg = &module.regions.as_slice()[(body).index()];
+    let breg = &module.regions.as_slice()[body.index()];
     let zero_n = tins.first().and_then(|&v| const_int_node(module, v, 0))?;
     if rreg.params.len() != 3
         || rreg.results.len() != 1
@@ -420,7 +433,7 @@ pub(crate) fn extract_array_fold_theta(
         return None;
     }
     let (idx_p, acc_p) = (breg.params[0], breg.params[1]);
-    let [one_node, next_idx_n, cont_n] = match_fold_loop_counter(
+    let step_skip = match_fold_loop_counter(
         module,
         body,
         use_counts,
@@ -430,8 +443,8 @@ pub(crate) fn extract_array_fold_theta(
         breg.results[1],
     )?;
     let mut get_node: Option<(NodeId, ValueId)> = None;
-    for &nid in topo_nodes(liveness, body) {
-        if module.nodes.as_slice()[(nid).index()].kind == NodeKind::Prim(PrimOp::ArrayGet)
+    for &nid in topo_nodes(region_orders, body) {
+        if module.nodes.as_slice()[nid.index()].kind == NodeKind::Prim(PrimOp::ArrayGet)
             && module.node_inputs(nid) == Some(&[rreg.params[0], idx_p])
         {
             if get_node.is_some() {
@@ -444,54 +457,13 @@ pub(crate) fn extract_array_fold_theta(
     let counts_ok = use_counts[idx_p.index()] == 2
         && use_counts[rreg.params[0].index()] == 1
         && use_counts[rreg.params[1].index()] == 1;
-    counts_ok.then_some((
+    counts_ok.then_some(ExtractedFoldTheta {
+        theta_node,
         body,
-        gn,
+        get_node: gn,
         elem_val,
-        acc_p,
-        breg.results[2],
-        [one_node, next_idx_n, cont_n],
-    ))
-}
-
-fn match_fold_loop_counter(
-    module: &ZirModule,
-    body: RegionId,
-    use_counts: &[u32],
-    idx_p: ValueId,
-    len_p: ValueId,
-    cont_v: ValueId,
-    next_idx_v: ValueId,
-) -> Option<[NodeId; 3]> {
-    let ValueOrigin::NodeOutput {
-        node: next_idx_n,
-        index: 0,
-    } = module.values.as_slice()[(next_idx_v).index()].origin
-    else {
-        return None;
-    };
-    let add_ins = module.node_inputs(next_idx_n).unwrap_or(&[]);
-    if module.nodes.as_slice()[(next_idx_n).index()].region != body
-        || module.nodes.as_slice()[(next_idx_n).index()].kind != NodeKind::Prim(PrimOp::Add)
-        || add_ins.len() != 2
-        || add_ins[0] != idx_p
-    {
-        return None;
-    }
-    let one_node = const_int_node(module, add_ins[1], 1)?;
-    let ValueOrigin::NodeOutput {
-        node: cont_n,
-        index: 0,
-    } = module.values.as_slice()[(cont_v).index()].origin
-    else {
-        return None;
-    };
-    (module.nodes.as_slice()[one_node.index()].region == body
-        && module.nodes.as_slice()[cont_n.index()].region == body
-        && module.nodes.as_slice()[(cont_n).index()].kind == NodeKind::Prim(PrimOp::Lt)
-        && module.node_inputs(cont_n) == Some(&[next_idx_v, len_p])
-        && use_counts[add_ins[1].index()] == 1
-        && use_counts[next_idx_v.index()] == 2
-        && use_counts[cont_v.index()] == 1)
-        .then_some([one_node, next_idx_n, cont_n])
+        acc_param: acc_p,
+        next_acc: breg.results[2],
+        step_skip,
+    })
 }

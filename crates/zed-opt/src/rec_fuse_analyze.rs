@@ -1,18 +1,17 @@
-//! Shared `O(V + E)` module index, effect classification, and top-level
-//! fusion candidate dispatcher for `zed-opt::rec_fuse`.
+//! Shared incremental `O(V + E)` module index, effect classification, and
+//! per-function fusion candidate discovery for `zed-opt::rec_fuse`.
 
 use zed_ds::Id;
-use zed_intern::SymId;
-use zed_zir::rc_liveness::{ModuleLiveness, analyze_liveness};
+use zed_intern::{Interner, SymId};
+use zed_verify::rec_fuse_check::compute_module_region_orders;
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
-    ZirModule,
+    ZirError, ZirModule,
 };
 
 use super::RecFuseConfig;
 pub(crate) use super::analyze_effects::{
-    compute_func_impure_mask, intervening_order_ok, is_strictly_forced_in_region,
-    node_subtree_effect, region_effect,
+    compute_func_impure_mask, intervening_order_ok, is_strictly_forced_in_region, region_effect,
 };
 use super::analyze_rec::{
     detect_fold_consumer, detect_trmc_list, detect_trmc_stage2, find_deforest_in_region,
@@ -101,7 +100,7 @@ pub(crate) struct TrmcStageCand {
     pub(crate) stage2: OptTrmcStage2,
 }
 
-/// Next fusion candidate discovered in deterministic module order.
+/// Next fusion candidate discovered in deterministic function order.
 #[derive(Clone, Debug)]
 pub(crate) enum FusionCandidate {
     Deforest(DeforestCand),
@@ -110,106 +109,138 @@ pub(crate) enum FusionCandidate {
     ReindexMap(ReindexMapCand),
 }
 
-/// Shared `O(V + E)` per-round module index.
+/// Persistent incremental `O(V + E)` module index maintained across all fusion steps.
 pub(crate) struct AnalyzeIdx {
-    pub(crate) liveness: ModuleLiveness,
+    pub(crate) region_orders: Vec<Vec<NodeId>>,
     pub(crate) use_counts: Vec<u32>,
-    pub(crate) remap_nodes: Vec<bool>,
+    pub(crate) remap_index: Vec<Option<usize>>,
+    pub(crate) keypath_index: Vec<Option<usize>>,
     pub(crate) keypath_regions: Vec<bool>,
     pub(crate) func_impure: Vec<bool>,
+    pub(crate) trmcs: Vec<Option<OptTrmcFunc>>,
+    pub(crate) folds: Vec<Option<OptFoldFunc>>,
+    pub(crate) stage2s: Vec<Option<OptTrmcStage2>>,
 }
 
-/// Finds the first sound fusion candidate in `module` in strictly `O(V + E)` time.
-pub(crate) fn find_next_candidate(
-    module: &ZirModule,
-    config: &RecFuseConfig,
-) -> Option<FusionCandidate> {
-    let idx = build_analyze_idx(module)?;
-    let trmcs: Vec<Option<OptTrmcFunc>> = module
-        .funcs
-        .iter_enumerated()
-        .map(|(fid, _)| detect_trmc_list(module, &idx, fid))
-        .collect();
-    let folds: Vec<Option<OptFoldFunc>> = module
-        .funcs
-        .iter_enumerated()
-        .map(|(fid, _)| detect_fold_consumer(module, &idx, fid))
-        .collect();
-    let stage2s: Vec<Option<OptTrmcStage2>> = trmcs
-        .iter()
-        .map(|opt| opt.and_then(|t| detect_trmc_stage2(module, &idx, t)))
-        .collect();
+impl AnalyzeIdx {
+    /// Builds the full analysis index ONCE over `module` in strictly `O(V + E)` time.
+    pub(crate) fn build(module: &ZirModule) -> Result<Self, ZirError> {
+        let region_orders = compute_module_region_orders(module)?;
+        let mut use_counts = vec![0u32; module.values.len()];
+        for (_, reg) in module.regions.iter_enumerated() {
+            for &rv in &reg.results {
+                use_counts[rv.index()] = use_counts[rv.index()].saturating_add(1);
+            }
+        }
+        for (nid, _) in module.nodes.iter_enumerated() {
+            for &iv in module.node_inputs(nid).unwrap_or(&[]) {
+                use_counts[iv.index()] = use_counts[iv.index()].saturating_add(1);
+            }
+        }
+        for kp in &module.keypaths {
+            use_counts[kp.value.index()] = use_counts[kp.value.index()].saturating_add(1);
+            if let Some(s) = kp.source {
+                use_counts[s.index()] = use_counts[s.index()].saturating_add(1);
+            }
+            for step in kp.keypath.as_slice() {
+                if let Some(dv) = step.dynamic_value() {
+                    use_counts[dv.index()] = use_counts[dv.index()].saturating_add(1);
+                }
+            }
+        }
+        let mut remap_index = vec![None; module.nodes.len()];
+        for (idx, info) in module.remaps.iter().enumerate() {
+            remap_index[info.node.index()] = Some(idx);
+        }
+        let mut keypath_index = vec![None; module.values.len()];
+        let mut keypath_regions = vec![false; module.regions.len()];
+        for (idx, kp) in module.keypaths.iter().enumerate() {
+            keypath_index[kp.value.index()] = Some(idx);
+            keypath_regions[module.values.as_slice()[kp.value.index()].region.index()] = true;
+        }
+        let func_impure = compute_func_impure_mask(module);
+        let mut idx = Self {
+            region_orders,
+            use_counts,
+            remap_index,
+            keypath_index,
+            keypath_regions,
+            func_impure,
+            trmcs: Vec::new(),
+            folds: Vec::new(),
+            stage2s: Vec::new(),
+        };
+        let fcount = module.funcs.len();
+        let trmcs: Vec<Option<OptTrmcFunc>> = (0..fcount)
+            .map(|i| detect_trmc_list(module, &idx, FuncId(i as u32)))
+            .collect();
+        let folds: Vec<Option<OptFoldFunc>> = (0..fcount)
+            .map(|i| detect_fold_consumer(module, &idx, FuncId(i as u32)))
+            .collect();
+        let stage2s: Vec<Option<OptTrmcStage2>> = trmcs
+            .iter()
+            .copied()
+            .map(|opt| detect_stage2_opt(module, &idx, opt))
+            .collect();
+        idx.trmcs = trmcs;
+        idx.folds = folds;
+        idx.stage2s = stage2s;
+        Ok(idx)
+    }
 
-    for (fid, func) in module.funcs.iter_enumerated() {
-        let rid = func.body;
-        if config.enable_deforest
-            && let Some(c) = find_deforest_in_region(module, &idx, &trmcs, &folds, fid, rid)
-        {
-            return Some(FusionCandidate::Deforest(c));
+    /// Refreshes TRMC/fold/stage2 roles for a single rewritten function `fid` in `O(|fid|)`.
+    pub(crate) fn refresh_func_roles(&mut self, module: &ZirModule, fid: FuncId) {
+        let t = detect_trmc_list(module, self, fid);
+        let f = detect_fold_consumer(module, self, fid);
+        let s2 = detect_stage2_opt(module, self, t);
+        self.trmcs[fid.index()] = t;
+        self.folds[fid.index()] = f;
+        self.stage2s[fid.index()] = s2;
+    }
+}
+
+fn detect_stage2_opt(
+    module: &ZirModule,
+    idx: &AnalyzeIdx,
+    trmc: Option<OptTrmcFunc>,
+) -> Option<OptTrmcStage2> {
+    trmc.and_then(|tr| detect_trmc_stage2(module, idx, tr))
+}
+
+/// Scans ONLY function `fid` for the first sound fusion candidate in `O(|fid|)` time.
+pub(crate) fn find_candidate_in_func(
+    module: &ZirModule,
+    idx: &AnalyzeIdx,
+    interner: &Interner,
+    config: &RecFuseConfig,
+    fid: FuncId,
+) -> Option<FusionCandidate> {
+    let rid = module.funcs.as_slice()[fid.index()].body;
+    if config.enable_deforest
+        && let Some(c) = find_deforest_in_region(module, idx, &idx.trmcs, &idx.folds, fid, rid)
+    {
+        return Some(FusionCandidate::Deforest(c));
+    }
+    if config.enable_trmc_stage_fuse
+        && let Some(c) = find_trmc_stage_in_region(module, idx, &idx.trmcs, &idx.stage2s, fid, rid)
+    {
+        return Some(FusionCandidate::TrmcStage(c));
+    }
+    if config.enable_container_fuse {
+        if let Some(c) = find_theta_stream_in_region(module, idx, fid, rid) {
+            return Some(FusionCandidate::ThetaStream(c));
         }
-        if config.enable_trmc_stage_fuse
-            && let Some(c) = find_trmc_stage_in_region(module, &idx, &trmcs, &stage2s, fid, rid)
-        {
-            return Some(FusionCandidate::TrmcStage(c));
-        }
-        if config.enable_container_fuse {
-            if let Some(c) = find_theta_stream_in_region(module, &idx, fid, rid) {
-                return Some(FusionCandidate::ThetaStream(c));
-            }
-            if let Some(c) = find_reindex_map_in_region(module, &idx, fid, rid) {
-                return Some(FusionCandidate::ReindexMap(c));
-            }
+        if let Some(c) = find_reindex_map_in_region(module, idx, interner, fid, rid) {
+            return Some(FusionCandidate::ReindexMap(c));
         }
     }
     None
 }
 
-fn build_analyze_idx(module: &ZirModule) -> Option<AnalyzeIdx> {
-    let liveness = analyze_liveness(module).ok()?;
-    let mut use_counts = vec![0u32; module.values.len()];
-    for (_, reg) in module.regions.iter_enumerated() {
-        for &rv in &reg.results {
-            use_counts[rv.index()] = use_counts[rv.index()].saturating_add(1);
-        }
-    }
-    for (nid, _) in module.nodes.iter_enumerated() {
-        for &iv in module.node_inputs(nid).unwrap_or(&[]) {
-            use_counts[iv.index()] = use_counts[iv.index()].saturating_add(1);
-        }
-    }
-    for kp in &module.keypaths {
-        use_counts[kp.value.index()] = use_counts[kp.value.index()].saturating_add(1);
-        if let Some(s) = kp.source {
-            use_counts[s.index()] = use_counts[s.index()].saturating_add(1);
-        }
-        for step in kp.keypath.as_slice() {
-            if let Some(dv) = step.dynamic_value() {
-                use_counts[dv.index()] = use_counts[dv.index()].saturating_add(1);
-            }
-        }
-    }
-    let mut remap_nodes = vec![false; module.nodes.len()];
-    for info in &module.remaps {
-        remap_nodes[info.node.index()] = true;
-    }
-    let mut keypath_regions = vec![false; module.regions.len()];
-    for kp in &module.keypaths {
-        keypath_regions[module.values.as_slice()[kp.value.index()].region.index()] = true;
-    }
-    let func_impure = compute_func_impure_mask(module);
-    Some(AnalyzeIdx {
-        liveness,
-        use_counts,
-        remap_nodes,
-        keypath_regions,
-        func_impure,
-    })
-}
-
-pub(crate) fn topo_nodes(liveness: &ModuleLiveness, rid: RegionId) -> &[NodeId] {
-    liveness
-        .region(rid)
-        .map_or(&[][..], |rl| rl.node_order.as_slice())
+pub(crate) fn topo_nodes(region_orders: &[Vec<NodeId>], rid: RegionId) -> &[NodeId] {
+    region_orders
+        .get(rid.index())
+        .map_or(&[][..], Vec::as_slice)
 }
 
 pub(crate) fn collect_children(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
@@ -248,7 +279,13 @@ pub(crate) fn region_has_meta(module: &ZirModule, idx: &AnalyzeIdx, root: Region
             return true;
         }
         for &nid in &module.regions.as_slice()[rid.index()].nodes {
-            if idx.remap_nodes.get(nid.index()).copied().unwrap_or(false) {
+            if idx
+                .remap_index
+                .get(nid.index())
+                .copied()
+                .flatten()
+                .is_some()
+            {
                 return true;
             }
             child_buf.clear();
@@ -316,10 +353,10 @@ pub(crate) fn region_has_self(module: &ZirModule, fid: FuncId, root: RegionId) -
 }
 
 pub(crate) fn const_atom_node(module: &ZirModule, v: ValueId) -> Option<(NodeId, SymId)> {
-    match module.values.as_slice()[(v).index()].origin {
+    match module.values.as_slice()[v.index()].origin {
         ValueOrigin::NodeOutput { node, index: 0 } => {
-            match module.nodes.as_slice()[(node).index()].kind {
-                NodeKind::Const(cid) => match module.consts.as_slice()[(cid).index()] {
+            match module.nodes.as_slice()[node.index()].kind {
+                NodeKind::Const(cid) => match module.consts.as_slice()[cid.index()] {
                     ConstVal::Atom(s) => Some((node, s)),
                     _ => None,
                 },
@@ -340,13 +377,12 @@ pub(crate) fn detect_nil_dispatch(
     target: ValueId,
 ) -> Option<(SymId, bool, NodeId, Option<(NodeId, ValueId)>)> {
     let pred = module.node_inputs(gamma_node).unwrap_or(&[])[0];
-    let ValueOrigin::NodeOutput { node, index: 0 } =
-        module.values.as_slice()[(pred).index()].origin
+    let ValueOrigin::NodeOutput { node, index: 0 } = module.values.as_slice()[pred.index()].origin
     else {
         return None;
     };
     let ins = module.node_inputs(node).unwrap_or(&[]);
-    let is_eq = match module.nodes.as_slice()[(node).index()].kind {
+    let is_eq = match module.nodes.as_slice()[node.index()].kind {
         NodeKind::Prim(PrimOp::AtomIs(sym)) => {
             return (ins == [target]).then_some((sym, true, node, None));
         }
@@ -394,16 +430,16 @@ pub(crate) fn nil_dispatch_body_ok(
 
 pub(crate) fn extract_cons_unpack(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     br: RegionId,
     xs_fwd: ValueId,
     allowed_tl: NodeId,
 ) -> Option<(NodeId, ValueId, NodeId, ValueId)> {
     let (mut hd, mut tl) = (None, None);
-    for &nid in topo_nodes(liveness, br) {
+    for &nid in topo_nodes(region_orders, br) {
         if module.node_inputs(nid).unwrap_or(&[]).contains(&xs_fwd) {
             let out0 = module.node_outputs(nid).unwrap_or(&[])[0];
-            match module.nodes.as_slice()[(nid).index()].kind {
+            match module.nodes.as_slice()[nid.index()].kind {
                 NodeKind::Prim(PrimOp::TupleGet(0)) if hd.is_none() => hd = Some((nid, out0)),
                 NodeKind::Prim(PrimOp::TupleGet(1)) if tl.is_none() => tl = Some((nid, out0)),
                 _ => return None,

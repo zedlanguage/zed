@@ -2,7 +2,6 @@
 //! in `zed-opt::rec_fuse`.
 
 use zed_span::Span;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     ConstVal, EdgeFact, NodeId, ParamSpec, RegionId, RegionKind, ValueId, ZirModule, ZirType,
 };
@@ -13,7 +12,7 @@ use super::lower::{OptCloneScratch, OptEmitter, clone_node_opt};
 /// Emits the single `O(1)`-stack deforested `Theta` loop replacing `(prod_call, cons_call)`.
 pub(crate) fn emit_opt_deforest_theta(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     dst_r: RegionId,
     c: DeforestCand,
@@ -53,13 +52,14 @@ pub(crate) fn emit_opt_deforest_theta(
     for (&op, &np) in orig_prod_params.iter().zip(tp[..k].iter()) {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, c.prod.body) {
+    for &nid in topo_nodes(region_orders, c.prod.body) {
         if nid == c.prod.gamma_node {
             break;
         }
-        clone_node_opt(module, liveness, e, tb, nid, scratch);
+        clone_node_opt(module, region_orders, e, tb, nid, scratch);
     }
-    let g_outs = emit_opt_deforest_gamma(module, liveness, e, tb, &tp, &theta_facts, c, scratch);
+    let g_outs =
+        emit_opt_deforest_gamma(module, region_orders, e, tb, &tp, &theta_facts, c, scratch);
     e.set_region_results(tb, &g_outs);
     let (theta_nid, theta_outs) = e.emit_theta(dst_r, tb, &inits, &theta_facts, sp);
     if let Some(&orig_out) = module.node_outputs(c.cons_call).and_then(|o| o.first()) {
@@ -75,7 +75,7 @@ pub(crate) fn emit_opt_deforest_theta(
 )]
 fn emit_opt_deforest_gamma(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     tb: RegionId,
     tp: &[ValueId],
@@ -103,9 +103,9 @@ fn emit_opt_deforest_gamma(
 
     let mut built_brs = [RegionId(0); 2];
     built_brs[c.prod.base_bi] =
-        emit_deforest_base(module, liveness, e, &g_specs, fwd_len, k, c, scratch);
+        emit_deforest_base(module, region_orders, e, &g_specs, fwd_len, k, c, scratch);
     built_brs[c.prod.rec_bi] =
-        emit_deforest_rec(module, liveness, e, &g_specs, fwd_len, k, c, scratch);
+        emit_deforest_rec(module, region_orders, e, &g_specs, fwd_len, k, c, scratch);
     e.emit_gamma(
         tb,
         mapped_pred,
@@ -120,7 +120,7 @@ fn emit_opt_deforest_gamma(
 #[expect(clippy::too_many_arguments, reason = "emits deforested base branch")]
 fn emit_deforest_base(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     g_specs: &[ParamSpec],
     fwd_len: usize,
@@ -131,8 +131,8 @@ fn emit_deforest_base(
     let sp = Span::synthetic();
     let (nb, bp) = e.create_region(RegionKind::GammaBranch, g_specs);
     scratch.vmap.insert(c.cons.base_acc_param, bp[fwd_len + k]);
-    for &nid in topo_nodes(liveness, c.cons.base_br) {
-        clone_node_opt(module, liveness, e, nb, nid, scratch);
+    for &nid in topo_nodes(region_orders, c.cons.base_br) {
+        clone_node_opt(module, region_orders, e, nb, nid, scratch);
     }
     let base_res_old = module
         .regions
@@ -161,7 +161,7 @@ fn emit_deforest_base(
 )]
 fn emit_deforest_rec(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     g_specs: &[ParamSpec],
     fwd_len: usize,
@@ -176,9 +176,9 @@ fn emit_deforest_rec(
             scratch.vmap.insert(op, np);
         }
     }
-    for &nid in topo_nodes(liveness, c.prod.rec_br) {
+    for &nid in topo_nodes(region_orders, c.prod.rec_br) {
         if nid != c.prod.call_node && nid != c.prod.ctor_node {
-            clone_node_opt(module, liveness, e, nr, nid, scratch);
+            clone_node_opt(module, region_orders, e, nr, nid, scratch);
         }
     }
     let elem = e.map_val(
@@ -193,9 +193,9 @@ fn emit_deforest_rec(
         .collect();
     scratch.vmap.insert(c.cons.hd_val, elem);
     scratch.vmap.insert(c.cons.rec_acc_param, rp[fwd_len + k]);
-    for &nid in topo_nodes(liveness, c.cons.rec_br) {
+    for &nid in topo_nodes(region_orders, c.cons.rec_br) {
         if nid != c.cons.hd_node && nid != c.cons.tl_node && nid != c.cons.tail_call {
-            clone_node_opt(module, liveness, e, nr, nid, scratch);
+            clone_node_opt(module, region_orders, e, nr, nid, scratch);
         }
     }
     let next_acc = e.map_val(

@@ -1,5 +1,5 @@
 //! Iterative post-RC greatest-fixpoint escape analysis for Frame Callables
-//! (`REFCOUNT_FRAME = isize::MIN`, `design/05-01 §2.4.3(2)`).
+//! (`REFCOUNT_FRAME = -1`, `design/05-01 §2.4.3(2)`).
 //!
 //! Computes exact 64-bit `nonescaping_fn_params` bitmasks for every top-level
 //! function (`0..64` params; indices `>= 64` are conservatively treated as

@@ -3,7 +3,6 @@
 
 use zed_num::Int;
 use zed_span::Span;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
     ZirType,
@@ -15,7 +14,7 @@ use super::lower::{OptCloneScratch, OptEmitter, clone_node_opt};
 /// Emits the fused two-phase Value-Hole TRMC `Theta` replacing `(stage1_call, stage2_call)`.
 pub(crate) fn emit_opt_trmc_stage(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     dst_r: RegionId,
     c: &TrmcStageCand,
@@ -30,15 +29,15 @@ pub(crate) fn emit_opt_trmc_stage(
     for (&op, &np) in s1_params.iter().zip(tp1[..k].iter()) {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, c.stage1.body) {
+    for &nid in topo_nodes(region_orders, c.stage1.body) {
         if nid == c.stage1.gamma_node {
             break;
         }
-        clone_node_opt(module, liveness, e, tb1, nid, scratch);
+        clone_node_opt(module, region_orders, e, tb1, nid, scratch);
     }
     let g_outs = emit_opt_trmc_gamma(
         module,
-        liveness,
+        region_orders,
         e,
         tb1,
         &tp1,
@@ -117,7 +116,7 @@ fn build_opt_trmc_header<'a>(
 )]
 fn emit_opt_trmc_gamma(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     tb1: RegionId,
     tp1: &[ValueId],
@@ -146,11 +145,20 @@ fn emit_opt_trmc_gamma(
     g_facts.extend(theta_facts.iter().cloned());
 
     let mut built_brs = [RegionId(0); 2];
-    built_brs[c.stage1.base_bi] =
-        emit_opt_trmc_base(module, liveness, e, &g_specs, fwd_len, k, m, c, scratch);
+    built_brs[c.stage1.base_bi] = emit_opt_trmc_base(
+        module,
+        region_orders,
+        e,
+        &g_specs,
+        fwd_len,
+        k,
+        m,
+        c,
+        scratch,
+    );
     built_brs[c.stage1.rec_bi] = emit_opt_trmc_rec(
         module,
-        liveness,
+        region_orders,
         e,
         &g_specs,
         frames_fact,
@@ -177,7 +185,7 @@ fn emit_opt_trmc_gamma(
 )]
 fn emit_opt_trmc_base(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     g_specs: &[ParamSpec],
     fwd_len: usize,
@@ -196,8 +204,8 @@ fn emit_opt_trmc_base(
     {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, c.stage2.trmc.base_br) {
-        clone_node_opt(module, liveness, e, nb, nid, scratch);
+    for &nid in topo_nodes(region_orders, c.stage2.trmc.base_br) {
+        clone_node_opt(module, region_orders, e, nb, nid, scratch);
     }
     let s2_base_old = module
         .regions
@@ -227,7 +235,7 @@ fn emit_opt_trmc_base(
 )]
 fn emit_opt_trmc_rec(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     g_specs: &[ParamSpec],
     frames_fact: &EdgeFact,
@@ -244,9 +252,9 @@ fn emit_opt_trmc_rec(
             scratch.vmap.insert(op, np);
         }
     }
-    for &nid in topo_nodes(liveness, c.stage1.rec_br) {
+    for &nid in topo_nodes(region_orders, c.stage1.rec_br) {
         if nid != c.stage1.call_node && nid != c.stage1.ctor_node {
-            clone_node_opt(module, liveness, e, nr, nid, scratch);
+            clone_node_opt(module, region_orders, e, nr, nid, scratch);
         }
     }
     let elem1 = e.map_val(
@@ -268,13 +276,13 @@ fn emit_opt_trmc_rec(
     {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, c.stage2.trmc.rec_br) {
+    for &nid in topo_nodes(region_orders, c.stage2.trmc.rec_br) {
         if nid != c.stage2.hd_node
             && nid != c.stage2.tl_node
             && nid != c.stage2.trmc.call_node
             && nid != c.stage2.trmc.ctor_node
         {
-            clone_node_opt(module, liveness, e, nr, nid, scratch);
+            clone_node_opt(module, region_orders, e, nr, nid, scratch);
         }
     }
     let elem2 = e.map_val(

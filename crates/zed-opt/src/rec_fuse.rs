@@ -35,23 +35,29 @@ pub use self::eval::{
 };
 
 use thiserror::Error;
+use zed_ds::Id;
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_verify::{
-    MAX_REC_FUSE_STEPS, RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep,
-    compute_rec_fuse_cert_digest, encode_rec_fuse_cert, verify_rec_fuse_cert,
+use zed_verify::rec_fuse_check::{
+    FuncNodeFenwick, RecFuseModuleHasher, SpliceIndexState, compact_live_module,
+    compute_func_node_counts, splice_func_patch,
 };
-use zed_zir::{ZirError, ZirModule, alpha_hash_module, validate_module};
+use zed_verify::{
+    RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, compute_rec_fuse_cert_digest,
+    encode_rec_fuse_cert, verify_rec_fuse_cert,
+};
+use zed_zir::{FuncId, ZirError, ZirModule, alpha_hash_module, validate_module};
 
 use crate::laws::OptLevel;
 
-use self::analyze::{FusionCandidate, find_next_candidate};
-use self::lower_dispatch::apply_candidate;
+use self::analyze::{AnalyzeIdx, FusionCandidate, find_candidate_in_func};
+use self::lower::OptCloneScratch;
+use self::lower_dispatch::build_candidate_patch;
 
 /// Configuration for [`optimize_rec_fuse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecFuseConfig {
-    /// Optimization level (`OptLevel::Debug` disables fusion by default).
+    /// Optimization level (`OptLevel::Fast` disables fusion by default).
     pub opt_level: OptLevel,
     /// Enables [`RecFuseKind::RecDeforest`] (recursive producer -> fold consumer).
     pub enable_deforest: bool,
@@ -62,7 +68,7 @@ pub struct RecFuseConfig {
     /// Allows linear stride-stepping metadata on affine layout bijections (`is_affine == true`).
     /// Never enables linear stride-stepping on Entry-10 non-affine XOR swizzles.
     pub allow_affine_stride: bool,
-    /// Hard cap on fusion steps applied in one invocation.
+    /// Explicit budget on fusion steps applied in one invocation (`usize::MAX` = unbounded).
     pub max_fusions: usize,
     /// Independently runs [`verify_rec_fuse_cert`] before returning.
     pub verify_after: bool,
@@ -77,7 +83,8 @@ impl Default for RecFuseConfig {
 }
 
 impl RecFuseConfig {
-    /// Release configuration: all 3 recursive/container fusion classes + TCB verification enabled.
+    /// Release configuration: all 3 recursive/container fusion classes + TCB verification enabled,
+    /// with unbounded fusion budget (`usize::MAX`).
     #[must_use]
     pub const fn release() -> Self {
         Self {
@@ -86,7 +93,7 @@ impl RecFuseConfig {
             enable_trmc_stage_fuse: true,
             enable_container_fuse: true,
             allow_affine_stride: true,
-            max_fusions: 256,
+            max_fusions: usize::MAX,
             verify_after: true,
             emit_binary_cert: true,
         }
@@ -156,7 +163,8 @@ pub enum RecFuseError {
 }
 
 /// Runs the certified recursive deforestation, Value-Hole TRMC stage fusion, and
-/// recursive container stage fusion pass over `module`.
+/// recursive container stage fusion pass over `module` in strictly
+/// `O((V + E) log F)` time, borrowing `module` lazily until a fusion applies.
 ///
 /// # Errors
 /// Returns [`RecFuseError::InvalidZir`] on invalid ZIR, or
@@ -168,40 +176,26 @@ pub fn optimize_rec_fuse(
 ) -> Result<RecFuseResult, RecFuseError> {
     validate_module(module)?;
     let before_digest = alpha_hash_module(module, interner)?;
-    let mut current = module.clone();
     let mut cursor = before_digest;
     let mut steps: Vec<RecFuseStep> = Vec::new();
     let mut stats = RecFuseStats::default();
 
-    let limit = config.max_fusions.min(MAX_REC_FUSE_STEPS);
-    if config.opt_level == OptLevel::Release && limit > 0 {
-        while steps.len() < limit {
-            let Some(cand) = find_next_candidate(&current, config) else {
-                break;
-            };
-            let kind = cand.kind();
-            let (next, witness) = apply_candidate(&current, cand, config.allow_affine_stride)?;
-            let next_digest = alpha_hash_module(&next, interner)?;
-            stats.steps_applied += 1;
-            stats.deforested_allocs += u64::from(witness.deforested_allocs());
-            match kind {
-                RecFuseKind::RecDeforest => stats.deforest_fusions += 1,
-                RecFuseKind::TrmcStageFuse => stats.trmc_stage_fusions += 1,
-                RecFuseKind::RecContainerFuse => stats.container_stage_fusions += 1,
-            }
-            steps.push(RecFuseStep {
-                kind,
-                witness,
-                before_step_digest: cursor,
-                after_step_digest: next_digest,
-            });
-            current = next;
-            cursor = next_digest;
-        }
-        if steps.len() == limit && find_next_candidate(&current, config).is_some() {
-            stats.budget_exhausted = true;
-        }
-    }
+    let any_enabled =
+        config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse;
+    let out_module =
+        if config.opt_level == OptLevel::Release && config.max_fusions > 0 && any_enabled {
+            run_incremental_fusion(
+                module,
+                before_digest,
+                interner,
+                config,
+                &mut cursor,
+                &mut steps,
+                &mut stats,
+            )?
+        } else {
+            module.clone()
+        };
 
     let mut cert = RecFuseCert {
         before_digest,
@@ -212,15 +206,156 @@ pub fn optimize_rec_fuse(
     cert.cert_digest = compute_rec_fuse_cert_digest(&cert);
 
     if config.verify_after {
-        verify_rec_fuse_cert(module, &current, &cert, interner)?;
+        verify_rec_fuse_cert(module, &out_module, &cert, interner)?;
     }
     let cert_bytes = config.emit_binary_cert.then(|| encode_rec_fuse_cert(&cert));
     Ok(RecFuseResult {
-        module: current,
+        module: out_module,
         cert,
         cert_bytes,
         stats,
     })
+}
+
+fn run_incremental_fusion(
+    module: &ZirModule,
+    before_digest: Digest,
+    interner: &Interner,
+    config: &RecFuseConfig,
+    cursor: &mut Digest,
+    steps: &mut Vec<RecFuseStep>,
+    stats: &mut RecFuseStats,
+) -> Result<ZirModule, RecFuseError> {
+    let mut idx = AnalyzeIdx::build(module)?;
+    let fcount = module.funcs.len();
+    let Some((first_fi, first_cand)) =
+        find_first_candidate_borrowed(module, &idx, interner, config, 0..fcount)
+    else {
+        return Ok(module.clone());
+    };
+
+    let mut current = module.clone();
+    let mut fenwick = FuncNodeFenwick::new(compute_func_node_counts(&current));
+    let mut hasher = RecFuseModuleHasher::new(
+        &current,
+        &idx.region_orders,
+        &idx.remap_index,
+        &idx.keypath_index,
+        before_digest,
+        interner,
+    )?;
+    let mut scratch = OptCloneScratch::new();
+    let mut next_cand = Some(first_cand);
+    let mut fi = first_fi;
+
+    while fi < fcount {
+        let cand = match next_cand.take() {
+            Some(c) => Some(c),
+            None => find_candidate_in_func(&current, &idx, interner, config, FuncId(fi as u32)),
+        };
+        let Some(cand) = cand else {
+            fi += 1;
+            continue;
+        };
+        if steps.len() >= config.max_fusions {
+            stats.budget_exhausted = true;
+            break;
+        }
+        apply_one_step(
+            &mut current,
+            &mut idx,
+            &mut fenwick,
+            &mut hasher,
+            &mut scratch,
+            cand,
+            config.allow_affine_stride,
+            interner,
+            cursor,
+            steps,
+            stats,
+        )?;
+    }
+    Ok(compact_live_module(
+        &current,
+        &idx.region_orders,
+        &idx.remap_index,
+        &idx.keypath_index,
+    )?)
+}
+
+fn find_first_candidate_borrowed(
+    module: &ZirModule,
+    idx: &AnalyzeIdx,
+    interner: &Interner,
+    config: &RecFuseConfig,
+    range: std::ops::Range<usize>,
+) -> Option<(usize, FusionCandidate)> {
+    for fi in range {
+        if let Some(c) = find_candidate_in_func(module, idx, interner, config, FuncId(fi as u32)) {
+            return Some((fi, c));
+        }
+    }
+    None
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies one O(|patch| + log F) fusion step and updates incremental indices/hasher"
+)]
+fn apply_one_step(
+    current: &mut ZirModule,
+    idx: &mut AnalyzeIdx,
+    fenwick: &mut FuncNodeFenwick,
+    hasher: &mut RecFuseModuleHasher,
+    scratch: &mut OptCloneScratch,
+    cand: FusionCandidate,
+    allow_affine_stride: bool,
+    interner: &Interner,
+    cursor: &mut Digest,
+    steps: &mut Vec<RecFuseStep>,
+    stats: &mut RecFuseStats,
+) -> Result<(), RecFuseError> {
+    let kind = cand.kind();
+    let built = build_candidate_patch(current, idx, fenwick, cand, allow_affine_stride, scratch)?;
+    let mut sidx = SpliceIndexState {
+        region_orders: &mut idx.region_orders,
+        use_counts: &mut idx.use_counts,
+        remap_index: &mut idx.remap_index,
+        keypath_index: &mut idx.keypath_index,
+        keypath_regions: &mut idx.keypath_regions,
+    };
+    let new_nodes = splice_func_patch(
+        current,
+        built.caller_func,
+        built.old_body,
+        built.patch,
+        &mut sidx,
+    )?;
+    fenwick.set(built.caller_func.index(), new_nodes);
+    idx.refresh_func_roles(current, built.caller_func);
+    let next_digest = hasher.update_func(
+        current,
+        &idx.region_orders,
+        &idx.remap_index,
+        &idx.keypath_index,
+        built.caller_func,
+        interner,
+    )?;
+    stats.steps_applied += 1;
+    stats.deforested_allocs += u64::from(built.witness.deforested_allocs());
+    match kind {
+        RecFuseKind::RecDeforest => stats.deforest_fusions += 1,
+        RecFuseKind::TrmcStageFuse => stats.trmc_stage_fusions += 1,
+        RecFuseKind::RecContainerFuse => stats.container_stage_fusions += 1,
+    }
+    steps.push(RecFuseStep {
+        kind,
+        witness: built.witness,
+        before_step_digest: *cursor,
+        after_step_digest: next_digest,
+    });
+    *cursor = next_digest;
+    Ok(())
 }
 
 impl FusionCandidate {
@@ -230,5 +365,39 @@ impl FusionCandidate {
             Self::TrmcStage(_) => RecFuseKind::TrmcStageFuse,
             Self::ThetaStream(_) | Self::ReindexMap(_) => RecFuseKind::RecContainerFuse,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_hash::Digest;
+    use zed_intern::Interner;
+    use zed_zir::{NodeId, Region, RegionKind, ZirModule};
+
+    use super::{RecFuseConfig, RecFuseError, RecFuseStats, run_incremental_fusion};
+
+    #[test]
+    fn run_incremental_fusion_propagates_invalid_zir_error() {
+        let interner = Interner::new();
+        let mut bad = ZirModule::default();
+        bad.regions.push(Region {
+            kind: RegionKind::Function,
+            params: Vec::new(),
+            nodes: vec![NodeId(99)],
+            results: Vec::new(),
+        });
+        let mut cursor = Digest::ZERO;
+        let mut steps = Vec::new();
+        let mut stats = RecFuseStats::default();
+        let res = run_incremental_fusion(
+            &bad,
+            Digest::ZERO,
+            &interner,
+            &RecFuseConfig::release(),
+            &mut cursor,
+            &mut steps,
+            &mut stats,
+        );
+        assert!(matches!(res, Err(RecFuseError::InvalidZir(_))));
     }
 }

@@ -328,11 +328,13 @@ fn value_hole_trmc_detect_lower_sim_and_negative_controls() -> TestRes {
     assert_eq!(cands[1].hole_field_index, 0);
     assert_eq!(cands[1].constructor_layout, ReuseLayout::AtomPayload);
 
+    assert_eq!(REFCOUNT_FRAME, -1);
+    assert_eq!(REFCOUNT_FRAME as u64, u64::MAX);
     let (lowered_m, trmc_funcs) = lower_trmc_module(&m)?;
     assert_eq!(trmc_funcs.len(), 2);
     assert!(trmc_funcs.iter().all(|t| {
-        t.zero_init_op == TrmcHoleOp::BoxAllocZeroed
-            && t.write_hole_op == TrmcHoleOp::WriteHoleSlot
+        t.zero_init_op == TrmcHoleOp::FrameStackCapture
+            && t.write_hole_op == TrmcHoleOp::ReverseReconstruct
             && t.abort_drop_safe
     }));
     // Lowered module has ZERO remaining TRMC self-recursive candidates!

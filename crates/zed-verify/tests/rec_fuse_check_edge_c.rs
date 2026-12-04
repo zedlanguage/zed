@@ -17,7 +17,7 @@ use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, ModuleBuilder, NodeId,
     ParamSpec, PrimOp, RegionKind, ReindexEmitSpec, RemapMoveKind, ValueId,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirType, ZirWitnessDetail, alpha_hash_module,
+    ZirType, ZirWitnessDetail, alpha_hash_cert, alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -587,7 +587,7 @@ fn precond_trmc_stream_reindex_and_after_digest_rejections() -> TestRes {
             .1;
         stream_cases.push((nested_th, nested_gn, cpo[1], nested_ln));
 
-        let aff_cert = ZirInjectivityCert {
+        let mut aff_cert = ZirInjectivityCert {
             catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
             entry: ZirCatalogEntry::StrictMonotone,
             invertibility: ZirEdgeInvertibility::Bijective,
@@ -599,6 +599,7 @@ fn precond_trmc_stream_reindex_and_after_digest_rejections() -> TestRes {
             },
             sub_witnesses: Vec::new(),
         };
+        aff_cert.digest = alpha_hash_cert(&aff_cert, &interner);
         let mk_spec = || ReindexEmitSpec {
             move_kind: RemapMoveKind::Repack,
             cert: aff_cert.clone(),

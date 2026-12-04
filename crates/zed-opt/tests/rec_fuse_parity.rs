@@ -28,7 +28,7 @@ use zed_zir::{
     KeyStep, LineageTransform, ModuleBuilder, ModuleRcPlan, OriginDescriptor, ParamSpec, PrimOp,
     RegionId, RegionKind, ReindexEmitSpec, RemapMoveKind, ValueHoleNode, ValueId, ValueKeyPath,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirType, ZirWitnessDetail, plan_module_rc, validate_module,
+    ZirModule, ZirType, ZirWitnessDetail, alpha_hash_cert, plan_module_rc, validate_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -500,8 +500,8 @@ fn theta_stream_to_fold_direct_and_filtered_jit_parity() -> TestRes {
     Ok(())
 }
 
-fn affine_bijection_cert() -> ZirInjectivityCert {
-    ZirInjectivityCert {
+fn affine_bijection_cert(interner: &Interner) -> ZirInjectivityCert {
+    let mut cert = ZirInjectivityCert {
         catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
         entry: ZirCatalogEntry::StrictMonotone,
         invertibility: ZirEdgeInvertibility::Bijective,
@@ -512,12 +512,14 @@ fn affine_bijection_cert() -> ZirInjectivityCert {
             offset: Int::from(3),
         },
         sub_witnesses: Vec::new(),
-    }
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
+    cert
 }
 
-fn non_affine_xor_swizzle_cert() -> ZirInjectivityCert {
-    // Entry 10 GF(2) 3-bit non-diagonal involution: [0b001, 0b010, 0b101].
-    ZirInjectivityCert {
+fn non_affine_xor_swizzle_cert(interner: &Interner) -> ZirInjectivityCert {
+    // Entry 10 GF(2) 3-bit non-diagonal involution on Z: k ^ ((k & 4) >> 2).
+    let mut cert = ZirInjectivityCert {
         catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
         entry: ZirCatalogEntry::BitSwizzleAffine,
         invertibility: ZirEdgeInvertibility::Bijective,
@@ -527,10 +529,12 @@ fn non_affine_xor_swizzle_cert() -> ZirInjectivityCert {
             width_bits: 3,
             basis_masks: vec![0b001, 0b010, 0b101],
             inverse_masks: vec![0b001, 0b010, 0b101],
-            outer_affine: None,
+            outer_affine: Some((Int::from(8), Int::zero())),
         },
         sub_witnesses: Vec::new(),
-    }
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
+    cert
 }
 
 fn build_reindex_map_fold_module(
@@ -561,7 +565,7 @@ fn build_reindex_map_fold_module(
     b.set_region_results(mb, &[cont, kp1, nm])?;
     let (_, mo) = b.emit_theta(erid, mb, &[z, m0], &[f_int(), f_map_int()], sp())?;
 
-    // Bijective TotalPure key_fn lambda: k*2+3 (affine) or k^5 (Entry-10 non-affine swizzle).
+    // Bijective TotalPure key_fn lambda: k*2+3 (affine) or k ^ ((k & 4) >> 2) (Entry-10 non-affine swizzle).
     let (kfr, kfp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
     let new_k = if affine {
         let (_, c2) = b.emit_const(kfr, ConstVal::Int(Int::from(2)), f_int(), sp())?;
@@ -569,8 +573,11 @@ fn build_reindex_map_fold_module(
         let (_, mul) = b.emit_prim(kfr, PrimOp::Mul, &[kfp[0], c2], f_int(), sp())?;
         b.emit_prim(kfr, PrimOp::Add, &[mul, c3], f_int(), sp())?.1
     } else {
-        let (_, mask) = b.emit_const(kfr, ConstVal::Int(Int::from(5)), f_int(), sp())?;
-        b.emit_prim(kfr, PrimOp::BitXor, &[kfp[0], mask], f_int(), sp())?
+        let (_, c4) = b.emit_const(kfr, ConstVal::Int(Int::from(4)), f_int(), sp())?;
+        let (_, c2) = b.emit_const(kfr, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+        let (_, b2) = b.emit_prim(kfr, PrimOp::BitAnd, &[kfp[0], c4], f_int(), sp())?;
+        let (_, sh) = b.emit_prim(kfr, PrimOp::Shr, &[b2, c2], f_int(), sp())?;
+        b.emit_prim(kfr, PrimOp::BitXor, &[kfp[0], sh], f_int(), sp())?
             .1
     };
     b.set_region_results(kfr, &[new_k])?;
@@ -579,9 +586,9 @@ fn build_reindex_map_fold_module(
     let spec = ReindexEmitSpec {
         move_kind: RemapMoveKind::Repack,
         cert: if affine {
-            affine_bijection_cert()
+            affine_bijection_cert(interner)
         } else {
-            non_affine_xor_swizzle_cert()
+            non_affine_xor_swizzle_cert(interner)
         },
         lineage: LineageTransform::Preserve,
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,

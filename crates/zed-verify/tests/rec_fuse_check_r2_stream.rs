@@ -16,7 +16,8 @@ use zed_verify::{
 use zed_zir::{
     ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, ModuleBuilder, ParamSpec, PrimOp,
     RegionKind, ReindexEmitSpec, RemapMoveKind, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry,
-    ZirEdgeInvertibility, ZirInjectivityCert, ZirType, ZirWitnessDetail, alpha_hash_module,
+    ZirEdgeInvertibility, ZirInjectivityCert, ZirType, ZirWitnessDetail, alpha_hash_cert,
+    alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -46,21 +47,23 @@ fn f_fn_int() -> EdgeFact {
     })
 }
 
-fn aff_spec() -> ReindexEmitSpec {
+fn aff_spec(interner: &Interner) -> ReindexEmitSpec {
+    let mut cert = ZirInjectivityCert {
+        catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+        entry: ZirCatalogEntry::StrictMonotone,
+        invertibility: ZirEdgeInvertibility::Bijective,
+        requires_collision_atom: false,
+        digest: zdig(),
+        detail: ZirWitnessDetail::MonotoneIntAffine {
+            slope: Int::from(1),
+            offset: Int::from(1),
+        },
+        sub_witnesses: Vec::new(),
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
     ReindexEmitSpec {
         move_kind: RemapMoveKind::Repack,
-        cert: ZirInjectivityCert {
-            catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
-            entry: ZirCatalogEntry::StrictMonotone,
-            invertibility: ZirEdgeInvertibility::Bijective,
-            requires_collision_atom: false,
-            digest: zdig(),
-            detail: ZirWitnessDetail::MonotoneIntAffine {
-                slope: Int::from(1),
-                offset: Int::from(1),
-            },
-            sub_witnesses: Vec::new(),
-        },
+        cert,
         lineage: LineageTransform::Preserve,
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,
@@ -204,7 +207,15 @@ fn r2_group4_stream_and_reindex_dangling_uses_and_region_ownership_rejections() 
     let (_, kr) = b.emit_prim(kfr, PrimOp::Add, &[kfp[0], ko1], f_int(), sp())?;
     b.set_region_results(kfr, &[kr])?;
     let (_, good_kf) = b.emit_lambda(er, kfr, 1, 1, &[], f_fn_int(), sp())?;
-    let (rn_h, rm_h) = b.emit_reindex(er, ep[2], good_kf, None, aff_spec(), f_map_int(), sp())?;
+    let (rn_h, rm_h) = b.emit_reindex(
+        er,
+        ep[2],
+        good_kf,
+        None,
+        aff_spec(&interner),
+        f_map_int(),
+        sp(),
+    )?;
     let (mvn_h, mv_h) = b.emit_prim(er, PrimOp::MapValues, &[rm_h], f_arr_int(), sp())?;
     let (_, lv_h) = b.emit_prim(er, PrimOp::ArrayLen, &[mv_h], f_int(), sp())?;
     let (_, gt_h) = b.emit_prim(er, PrimOp::Gt, &[lv_h, z], f_bool(), sp())?;
@@ -230,7 +241,15 @@ fn r2_group4_stream_and_reindex_dangling_uses_and_region_ownership_rejections() 
         .1;
 
     // (4d) ReindexMapFold where fold_gamma sits inside a child GammaBranch (region != caller_region)
-    let (rn_c, rm_c) = b.emit_reindex(er, ep[2], good_kf, None, aff_spec(), f_map_int(), sp())?;
+    let (rn_c, rm_c) = b.emit_reindex(
+        er,
+        ep[2],
+        good_kf,
+        None,
+        aff_spec(&interner),
+        f_map_int(),
+        sp(),
+    )?;
     let (mvn_c, mv_c) = b.emit_prim(er, PrimOp::MapValues, &[rm_c], f_arr_int(), sp())?;
     let (child0, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_int())])?;
     let (_, lvc) = b.emit_prim(child0, PrimOp::ArrayLen, &[mv_c], f_int(), sp())?;

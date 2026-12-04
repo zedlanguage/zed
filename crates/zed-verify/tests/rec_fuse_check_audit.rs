@@ -31,7 +31,7 @@ use zed_zir::{
     LineageTransform, ModuleBuilder, NodeId, OriginDescriptor, ParamSpec, PortOp, PrimOp, RegionId,
     RegionKind, ReindexEmitSpec, RemapMoveKind, ValueId, ValueKeyPath,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirType, ZirWitnessDetail, alpha_hash_module,
+    ZirModule, ZirType, ZirWitnessDetail, alpha_hash_cert, alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -75,8 +75,8 @@ fn sign_cert(before_digest: Digest, after_digest: Digest, steps: Vec<RecFuseStep
     cert
 }
 
-fn affine_cert() -> ZirInjectivityCert {
-    ZirInjectivityCert {
+fn affine_cert(interner: &Interner) -> ZirInjectivityCert {
+    let mut cert = ZirInjectivityCert {
         catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
         entry: ZirCatalogEntry::StrictMonotone,
         invertibility: ZirEdgeInvertibility::Bijective,
@@ -87,11 +87,13 @@ fn affine_cert() -> ZirInjectivityCert {
             offset: Int::from(1),
         },
         sub_witnesses: Vec::new(),
-    }
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
+    cert
 }
 
-fn xor_swizzle_cert() -> ZirInjectivityCert {
-    ZirInjectivityCert {
+fn xor_swizzle_cert(interner: &Interner) -> ZirInjectivityCert {
+    let mut cert = ZirInjectivityCert {
         catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
         entry: ZirCatalogEntry::BitSwizzleAffine,
         invertibility: ZirEdgeInvertibility::Bijective,
@@ -101,10 +103,12 @@ fn xor_swizzle_cert() -> ZirInjectivityCert {
             width_bits: 3,
             basis_masks: vec![0b001, 0b010, 0b101],
             inverse_masks: vec![0b001, 0b010, 0b101],
-            outer_affine: None,
+            outer_affine: Some((Int::from(8), Int::zero())),
         },
         sub_witnesses: Vec::new(),
-    }
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
+    cert
 }
 
 fn emit_guarded_fold(
@@ -178,9 +182,17 @@ fn build_reindex_pair(
         let (_, c2) = b.emit_const(kfr, ConstVal::Int(Int::from(2)), f_int(), sp())?;
         b.emit_prim(kfr, PrimOp::Div, &[kfp[0], c2], f_int(), sp())?
             .1
+    } else if affine {
+        let (_, c2) = b.emit_const(kfr, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+        let (_, c1) = b.emit_const(kfr, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, m) = b.emit_prim(kfr, PrimOp::Mul, &[kfp[0], c2], f_int(), sp())?;
+        b.emit_prim(kfr, PrimOp::Add, &[m, c1], f_int(), sp())?.1
     } else {
-        let (_, c5) = b.emit_const(kfr, ConstVal::Int(Int::from(5)), f_int(), sp())?;
-        b.emit_prim(kfr, PrimOp::BitXor, &[kfp[0], c5], f_int(), sp())?
+        let (_, c4) = b.emit_const(kfr, ConstVal::Int(Int::from(4)), f_int(), sp())?;
+        let (_, c2) = b.emit_const(kfr, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+        let (_, b2) = b.emit_prim(kfr, PrimOp::BitAnd, &[kfp[0], c4], f_int(), sp())?;
+        let (_, sh) = b.emit_prim(kfr, PrimOp::Shr, &[b2, c2], f_int(), sp())?;
+        b.emit_prim(kfr, PrimOp::BitXor, &[kfp[0], sh], f_int(), sp())?
             .1
     };
     b.set_region_results(kfr, &[nk])?;
@@ -188,9 +200,9 @@ fn build_reindex_pair(
     let spec = ReindexEmitSpec {
         move_kind: RemapMoveKind::Repack,
         cert: if affine {
-            affine_cert()
+            affine_cert(&interner)
         } else {
-            xor_swizzle_cert()
+            xor_swizzle_cert(&interner)
         },
         lineage: LineageTransform::Preserve,
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
@@ -454,13 +466,22 @@ fn certificate_integrity_chain_and_module_soundness_rejections() -> TestRes {
         Err(RecFuseCheckError::MultiUseUniqueViolation { value }) if value == cell
     ));
 
-    // 9. TooManySteps check (> MAX_REC_FUSE_STEPS).
-    let big_steps = vec![aff.cert.steps[0]; MAX_REC_FUSE_STEPS + 1];
-    let big_cert = sign_cert(aff.cert.before_digest, aff.cert.after_digest, big_steps);
-    assert!(matches!(
-        verify_rec_fuse_cert(&aff.before, &aff.after, &big_cert, &aff.interner),
-        Err(RecFuseCheckError::TooManySteps { .. })
-    ));
+    // 9. Derived `deforested_allocs` inflation (`2` / `999_999` vs derived `1`) rejected.
+    for bogus_allocs in [2u32, 999_999u32] {
+        let mut inf_steps = aff.cert.steps.clone();
+        if let RecFuseWitness::RecContainerFuse {
+            ref mut deforested_allocs,
+            ..
+        } = inf_steps[0].witness
+        {
+            *deforested_allocs = bogus_allocs;
+        }
+        let inf_cert = sign_cert(aff.cert.before_digest, aff.cert.after_digest, inf_steps);
+        assert!(matches!(
+            verify_rec_fuse_cert(&aff.before, &aff.after, &inf_cert, &aff.interner),
+            Err(RecFuseCheckError::InvalidStepWitness { step_index: 0, .. })
+        ));
+    }
 
     // 10. Invalid `deforested_allocs == 0` and mismatched `fused_node`.
     let mut za_steps = aff.cert.steps.clone();

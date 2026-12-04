@@ -19,11 +19,13 @@ use super::{ContainerFuseSubKind, RecFuseCert, RecFuseKind, RecFuseStep, RecFuse
 pub const KIND_REC_FUSE_CERT: u8 = 4;
 /// Framed `Domain::Zir` BLAKE3 domain-separation tag for [`RecFuseCert`].
 pub const REC_FUSE_CERT_HASH_TAG: &str = "zed.verify.rec_fuse.cert.v1";
-/// Hard anti-OOM upper bound on certified fusion steps in a single [`RecFuseCert`].
+/// Legacy reference constant (no arbitrary step-count limit is enforced;
+/// wire decoding guards allocations strictly against remaining input length).
 pub const MAX_REC_FUSE_STEPS: usize = 65_536;
 
-/// Minimum encoded byte size of one [`RecFuseStep`] (2 digests + tags + 8 varints).
-const MIN_STEP_ENCODED_BYTES: usize = 74;
+/// Exact minimum encoded byte size of one [`RecFuseStep`] (`1` kind + `1` witness tag +
+/// `10` single-byte varints + `64` digest bytes = `76` bytes).
+const MIN_STEP_ENCODED_BYTES: usize = 76;
 
 /// Computes the canonical framed `Domain::Zir` BLAKE3-256 digest committing
 /// `(before_digest, after_digest, steps)`.
@@ -75,14 +77,7 @@ pub fn decode_rec_fuse_cert(bytes: &[u8]) -> Result<RecFuseCert, CertError> {
     }
     let before_digest = r.digest()?;
     let after_digest = r.digest()?;
-    let count_offset = r.offset();
     let step_count = r.count_min(MIN_STEP_ENCODED_BYTES)?;
-    if step_count > MAX_REC_FUSE_STEPS {
-        return Err(CertError::LengthExceedsInput {
-            offset: count_offset,
-            declared: step_count as u64,
-        });
-    }
     let mut steps = Vec::with_capacity(step_count);
     for _ in 0..step_count {
         steps.push(read_step(&mut r)?);

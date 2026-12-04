@@ -1,9 +1,10 @@
-//! Strictly `O(V + E)` iterative topological cloner, metadata remapper,
-//! `AliasClass::Unique` conservation pass, and outer signature checker.
+//! Strictly `O(|func|)` iterative topological cloner, metadata remapper,
+//! `AliasClass::Unique` conservation pass, live-module compaction, and
+//! function signature checks for `zed-verify::rec_fuse_check`.
 
-use zed_ds::{DenseMap, Id};
+use zed_ds::Id;
+use zed_hash::FxHashMap;
 use zed_span::Span;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     AliasClass, ConstVal, EdgeFact, ElseArm, FuncId, KeyPath, KeyStep, NodeId, NodeKind, ParamSpec,
     RegionId, RegionKind, ValueId, ValueKeyPath, ZirError, ZirModule,
@@ -43,17 +44,17 @@ pub(crate) fn collect_kind_children(module: &ZirModule, kind: NodeKind, out: &mu
     }
 }
 
-/// Returns topological node order of `rid`.
-pub(crate) fn topo_nodes(liveness: &ModuleLiveness, rid: RegionId) -> &[NodeId] {
-    liveness
-        .region(rid)
-        .map_or(&[][..], |rl| rl.node_order.as_slice())
+/// Returns precomputed topological node order of `rid`.
+pub(crate) fn topo_nodes(region_orders: &[Vec<NodeId>], rid: RegionId) -> &[NodeId] {
+    region_orders
+        .get(rid.index())
+        .map_or(&[][..], Vec::as_slice)
 }
 
 /// Iteratively clones `src_root` into `dst_root` in topological order.
 pub(crate) fn clone_region_iterative(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     src_root: RegionId,
     dst_root: RegionId,
@@ -63,7 +64,7 @@ pub(crate) fn clone_region_iterative(
     let mut child_buf: Vec<RegionId> = Vec::new();
     while let Some((src_r, dst_r, cursor)) = stack.last_mut() {
         let (src_r, dst_r) = (*src_r, *dst_r);
-        let nodes = topo_nodes(liveness, src_r);
+        let nodes = topo_nodes(region_orders, src_r);
         if *cursor < nodes.len() {
             let nid = nodes[*cursor];
             child_buf.clear();
@@ -75,7 +76,7 @@ pub(crate) fn clone_region_iterative(
             if let Some(c_src) = child_buf
                 .iter()
                 .copied()
-                .find(|&c| scratch.rmap.get(c).is_none())
+                .find(|c| !scratch.rmap.contains_key(c))
             {
                 let c_dst = alloc_child_region(module, e, c_src, &mut scratch.vmap);
                 scratch.rmap.insert(c_src, c_dst);
@@ -99,7 +100,7 @@ pub(crate) fn clone_region_iterative(
 /// Iteratively clones a single node (and its owned child regions) into `dst_r`.
 pub(crate) fn clone_node_iterative(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     dst_r: RegionId,
     nid: NodeId,
@@ -114,7 +115,7 @@ pub(crate) fn clone_node_iterative(
     for c_src in child_buf {
         let c_dst = alloc_child_region(module, e, c_src, &mut scratch.vmap);
         scratch.rmap.insert(c_src, c_dst);
-        clone_region_iterative(module, liveness, e, c_src, c_dst, scratch);
+        clone_region_iterative(module, region_orders, e, c_src, c_dst, scratch);
     }
     emit_cloned_node(module, e, dst_r, nid, scratch);
 }
@@ -123,7 +124,7 @@ fn alloc_child_region(
     module: &ZirModule,
     e: &mut VerifyEmitter,
     c_src: RegionId,
-    vmap: &mut DenseMap<ValueId, ValueId>,
+    vmap: &mut FxHashMap<ValueId, ValueId>,
 ) -> RegionId {
     let kind = module
         .regions
@@ -213,7 +214,7 @@ fn emit_cloned_compound(
             param_count,
             result_count,
         } => {
-            let nb = scratch.rmap.get(body).copied().unwrap_or(RegionId(0));
+            let nb = scratch.rmap.get(&body).copied().unwrap_or(RegionId(0));
             let (nn, v) = e.emit_lambda(
                 dst_r,
                 nb,
@@ -230,12 +231,12 @@ fn emit_cloned_compound(
                 .gamma_branches(branches)
                 .unwrap_or(&[])
                 .iter()
-                .map(|&br| scratch.rmap.get(br).copied().unwrap_or(RegionId(0)))
+                .map(|br| scratch.rmap.get(br).copied().unwrap_or(RegionId(0)))
                 .collect();
             e.emit_gamma(dst_r, ins[0], &ins[1..], &brs, out_facts, sp)
         }
         NodeKind::Theta { body } => {
-            let nb = scratch.rmap.get(body).copied().unwrap_or(RegionId(0));
+            let nb = scratch.rmap.get(&body).copied().unwrap_or(RegionId(0));
             e.emit_theta(dst_r, nb, ins, out_facts, sp)
         }
         NodeKind::ElseHandle {
@@ -243,56 +244,45 @@ fn emit_cloned_compound(
             arms,
             default_arm,
         } => {
-            let nb = scratch.rmap.get(body).copied().unwrap_or(RegionId(0));
+            let nb = scratch.rmap.get(&body).copied().unwrap_or(RegionId(0));
             let new_arms: Vec<ElseArm> = module
                 .else_arms(arms)
                 .unwrap_or(&[])
                 .iter()
                 .map(|a| ElseArm {
                     atom: a.atom,
-                    handler: scratch.rmap.get(a.handler).copied().unwrap_or(RegionId(0)),
+                    handler: scratch.rmap.get(&a.handler).copied().unwrap_or(RegionId(0)),
                 })
                 .collect();
-            let ndef = default_arm.map(|d| scratch.rmap.get(d).copied().unwrap_or(RegionId(0)));
+            let ndef = default_arm.map(|d| scratch.rmap.get(&d).copied().unwrap_or(RegionId(0)));
             e.emit_else_handle(dst_r, nb, &new_arms, ndef, ins, out_facts, sp)
         }
         _ => (NodeId(0), Vec::new()),
     }
 }
 
-/// Preserves and remaps `module.remaps`, `module.keypaths`, and `AliasClass::Region`,
-/// then enforces `AliasClass::Unique -> AliasClass::Shared` downgrade for multi-use values.
-pub(crate) fn finalize_replayed_module(
+/// Finalizes a single-function patch: remaps live metadata inside `old_body`,
+/// rewrites `AliasClass::Region`, and downgrades multi-use `AliasClass::Unique`
+/// values in strictly `O(|old_func| + |patch|)` time.
+pub(crate) fn finalize_func_patch(
     orig: &ZirModule,
+    old_body: RegionId,
     mut e: VerifyEmitter,
     scratch: &VerifyCloneScratch,
-    dropped_remap_node: Option<NodeId>,
+    remap_index: &[Option<usize>],
+    keypath_index: &[Option<usize>],
+    dropped_remap: Option<NodeId>,
 ) -> Result<ZirModule, ZirError> {
-    for info in &orig.remaps {
-        if dropped_remap_node == Some(info.node) {
-            continue;
-        }
-        if let Some(new_node) = scratch.nmap.get(info.node).copied() {
-            let mut cloned = info.clone();
-            cloned.node = new_node;
-            e.attach_remap(cloned);
-        }
-    }
-    for kp in &orig.keypaths {
-        if let Some(remapped) = remap_keypath(kp, &scratch.vmap) {
-            e.attach_keypath(remapped);
-        }
-    }
-    let mut out = e.finish()?;
-    for ef in &mut out.edge_facts {
-        if let AliasClass::Region(old_rid) = ef.alias {
-            ef.alias = scratch
-                .rmap
-                .get(old_rid)
-                .copied()
-                .map_or(AliasClass::Shared, AliasClass::Region);
-        }
-    }
+    attach_func_metadata(
+        orig,
+        old_body,
+        &mut e,
+        scratch,
+        remap_index,
+        keypath_index,
+        dropped_remap,
+    );
+    let mut out = finish_remapped_aliases(e, scratch)?;
     for bad_val in find_multi_use_unique_values(&out) {
         if let Some(ef) = out.edge_facts.get_mut(bad_val.index()) {
             ef.alias = AliasClass::Shared;
@@ -301,16 +291,80 @@ pub(crate) fn finalize_replayed_module(
     Ok(out)
 }
 
-fn remap_keypath(kp: &ValueKeyPath, vmap: &DenseMap<ValueId, ValueId>) -> Option<ValueKeyPath> {
-    let new_value = vmap.get(kp.value).copied()?;
+pub(crate) fn attach_func_metadata(
+    orig: &ZirModule,
+    old_body: RegionId,
+    e: &mut VerifyEmitter,
+    scratch: &VerifyCloneScratch,
+    remap_index: &[Option<usize>],
+    keypath_index: &[Option<usize>],
+    dropped_remap: Option<NodeId>,
+) {
+    let mut stack = vec![old_body];
+    let mut child_buf = Vec::new();
+    while let Some(rid) = stack.pop() {
+        let reg = &orig.regions.as_slice()[rid.index()];
+        for &pv in &reg.params {
+            if let Some(kp_idx) = keypath_index.get(pv.index()).copied().flatten()
+                && let Some(remapped) = remap_keypath(&orig.keypaths[kp_idx], &scratch.vmap)
+            {
+                e.attach_keypath(remapped);
+            }
+        }
+        for &nid in &reg.nodes {
+            if dropped_remap != Some(nid)
+                && let Some(r_idx) = remap_index.get(nid.index()).copied().flatten()
+                && let Some(&new_nid) = scratch.nmap.get(&nid)
+            {
+                let mut cloned = orig.remaps[r_idx].clone();
+                cloned.node = new_nid;
+                e.attach_remap(cloned);
+            }
+            for &ov in orig.node_outputs(nid).unwrap_or(&[]) {
+                if let Some(kp_idx) = keypath_index.get(ov.index()).copied().flatten()
+                    && let Some(remapped) = remap_keypath(&orig.keypaths[kp_idx], &scratch.vmap)
+                {
+                    e.attach_keypath(remapped);
+                }
+            }
+            child_buf.clear();
+            collect_kind_children(
+                orig,
+                orig.nodes.as_slice()[nid.index()].kind,
+                &mut child_buf,
+            );
+            stack.extend_from_slice(&child_buf);
+        }
+    }
+}
+
+pub(crate) fn finish_remapped_aliases(
+    e: VerifyEmitter,
+    scratch: &VerifyCloneScratch,
+) -> Result<ZirModule, ZirError> {
+    let mut out = e.finish()?;
+    for ef in &mut out.edge_facts {
+        if let AliasClass::Region(old_rid) = ef.alias {
+            ef.alias = scratch
+                .rmap
+                .get(&old_rid)
+                .copied()
+                .map_or(AliasClass::Shared, AliasClass::Region);
+        }
+    }
+    Ok(out)
+}
+
+fn remap_keypath(kp: &ValueKeyPath, vmap: &FxHashMap<ValueId, ValueId>) -> Option<ValueKeyPath> {
+    let new_value = vmap.get(&kp.value).copied()?;
     let new_source = match kp.source {
-        Some(s) => Some(vmap.get(s).copied()?),
+        Some(s) => Some(vmap.get(&s).copied()?),
         None => None,
     };
     let mut steps = Vec::with_capacity(kp.keypath.len());
     for step in kp.keypath.as_slice() {
         match step {
-            KeyStep::DynamicKey(dv) => steps.push(KeyStep::DynamicKey(vmap.get(*dv).copied()?)),
+            KeyStep::DynamicKey(dv) => steps.push(KeyStep::DynamicKey(vmap.get(dv).copied()?)),
             other => steps.push(other.clone()),
         }
     }
@@ -321,6 +375,34 @@ fn remap_keypath(kp: &ValueKeyPath, vmap: &DenseMap<ValueId, ValueId>) -> Option
         keypath: KeyPath::from_steps(steps),
         origin: kp.origin,
     })
+}
+
+/// Verifies a single rewritten function kept identical parameter and result types.
+pub(crate) fn check_single_func_signature(
+    before: &ZirModule,
+    old_body: RegionId,
+    patch: &ZirModule,
+    fid: FuncId,
+    step_index: usize,
+) -> Result<(), RecFuseCheckError> {
+    let br = &before.regions.as_slice()[old_body.index()];
+    let ar = &patch.regions.as_slice()[patch.funcs.as_slice()[0].body.index()];
+    let same_params = br.params.len() == ar.params.len()
+        && br.params.iter().zip(ar.params.iter()).all(|(&bp, &ap)| {
+            before.edge_fact(bp).map(|f| &f.ty) == patch.edge_fact(ap).map(|f| &f.ty)
+        });
+    let same_results = br.results.len() == ar.results.len()
+        && br.results.iter().zip(ar.results.iter()).all(|(&bv, &av)| {
+            before.edge_fact(bv).map(|f| &f.ty) == patch.edge_fact(av).map(|f| &f.ty)
+        });
+    if !same_params || !same_results {
+        return Err(RecFuseCheckError::SignatureMismatch {
+            step_index,
+            func: fid,
+            reason: "function parameter or result signature changed",
+        });
+    }
+    Ok(())
 }
 
 /// Verifies outer module signatures (`entry`, function count, `exported`, arities, types).

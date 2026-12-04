@@ -42,6 +42,8 @@ mod pair_wire;
 mod trmc;
 #[path = "reuse_loop_trmc_emit.rs"]
 mod trmc_emit;
+#[path = "reuse_loop_trmc_purity.rs"]
+mod trmc_purity;
 #[path = "reuse_loop_verify.rs"]
 mod verify;
 
@@ -61,9 +63,11 @@ pub use verify::verify_reuse_loop_plan;
 /// Sentinel reference-count header value for stack-allocated non-escaping
 /// closures (`design/05-01 §2.4.3(2)`).
 ///
+/// Uses `-1` (`u64::MAX` in unsigned header representation) so the low 63 count
+/// bits are all ones (never aliasing `RC_ATOMIC_BIT | 0` double-free state).
 /// Runtime `Dup` and `Drop` treat `REFCOUNT_FRAME` as no-ops, and `TryReuse`
 /// evaluates `rc == 1` as `false` without altering the closure ABI.
-pub const REFCOUNT_FRAME: isize = isize::MIN;
+pub const REFCOUNT_FRAME: isize = -1;
 
 /// Maximum number of function parameters tracked in the 64-bit
 /// `nonescaping_fn_params` interface bitmask (`0..64`; indices `>= 64` are
@@ -152,13 +156,17 @@ pub struct ReuseSitePlan {
     pub respects_restitution: bool,
 }
 
-/// Low-level Value-Hole TRMC cell initialization / linking operations (§2.4.3(1)).
+/// Low-level TRMC cell initialization / linking operations (`design/05-01 §2.4.3(1)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TrmcHoleOp {
-    /// Allocates a zero-initialized constructor cell (`null` hole slot is RC-drop no-op).
+    /// Native codegen: allocates a zero-initialized constructor cell (`null` hole slot is RC-drop no-op).
     BoxAllocZeroed,
-    /// Writes the next constructor cell or terminal base value into the threaded hole slot.
+    /// Native codegen: writes the next constructor cell or terminal base value into the threaded hole slot.
     WriteHoleSlot,
+    /// Pure-SSA ZIR lowering: captures sibling constructor fields into a Phase-1 `ArrayPush` frame stack.
+    FrameStackCapture,
+    /// Pure-SSA ZIR lowering: reconstructs constructor cells bottom-up in a drop-safe Phase-2 `Theta`.
+    ReverseReconstruct,
 }
 
 impl TrmcHoleOp {
@@ -166,6 +174,8 @@ impl TrmcHoleOp {
         match self {
             Self::BoxAllocZeroed => 1,
             Self::WriteHoleSlot => 2,
+            Self::FrameStackCapture => 3,
+            Self::ReverseReconstruct => 4,
         }
     }
 
@@ -173,6 +183,8 @@ impl TrmcHoleOp {
         match tag {
             1 => Some(Self::BoxAllocZeroed),
             2 => Some(Self::WriteHoleSlot),
+            3 => Some(Self::FrameStackCapture),
+            4 => Some(Self::ReverseReconstruct),
             _ => None,
         }
     }
@@ -222,7 +234,7 @@ pub struct TrmcLoweredFunc {
 pub enum ClosureAllocMode {
     /// Heap-allocated closure with standard reference-counted header.
     HeapRc,
-    /// Stack-allocated frame callable with `REFCOUNT_FRAME = isize::MIN` header.
+    /// Stack-allocated frame callable with `REFCOUNT_FRAME = -1` (`u64::MAX`) header.
     FrameCallable,
 }
 

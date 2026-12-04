@@ -2,7 +2,6 @@
 //! [`super::ContainerFuseSubKind::ThetaStreamToFold`].
 
 use zed_span::Span;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{EdgeFact, NodeId, NodeKind, ParamSpec, RegionId, RegionKind, ValueId, ZirModule};
 
 use super::emit::{VerifyCloneScratch, VerifyEmitter, clone_node_iterative, topo_nodes};
@@ -11,7 +10,7 @@ use super::precond_stream::ThetaStreamPlan;
 /// Emits the single fused `Theta` replacing `prod_theta` + guarded `cons_gamma`.
 pub(crate) fn emit_fused_stream_theta(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     dst_r: RegionId,
     plan: ThetaStreamPlan,
@@ -46,13 +45,13 @@ pub(crate) fn emit_fused_stream_theta(
         scratch.vmap.insert(op, np);
     }
     let arr_orig_param = orig_tp[k];
-    for &nid in topo_nodes(liveness, plan.prod_body) {
+    for &nid in topo_nodes(region_orders, plan.prod_body) {
         if nid == plan.prod_push_node {
-            inline_stream_fold_step(module, liveness, e, tb_f, nid, plan, scratch);
+            inline_stream_fold_step(module, region_orders, e, tb_f, nid, plan, scratch);
         } else if let Some(brs) = filter_gamma_branches(module, nid, plan.prod_push_node) {
             emit_stream_filter_gamma(
                 module,
-                liveness,
+                region_orders,
                 e,
                 tb_f,
                 nid,
@@ -63,7 +62,7 @@ pub(crate) fn emit_fused_stream_theta(
                 scratch,
             );
         } else {
-            clone_node_iterative(module, liveness, e, tb_f, nid, scratch);
+            clone_node_iterative(module, region_orders, e, tb_f, nid, scratch);
         }
     }
     let res: Vec<ValueId> = orig_tb
@@ -99,7 +98,7 @@ fn filter_gamma_branches(
 )]
 fn emit_stream_filter_gamma(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     tb_f: RegionId,
     gamma_nid: NodeId,
@@ -151,11 +150,11 @@ fn emit_stream_filter_gamma(
             for (&op, &np) in orig_b.params.iter().zip(bp.iter()) {
                 scratch.vmap.insert(op, np);
             }
-            for &cnid in topo_nodes(liveness, br) {
+            for &cnid in topo_nodes(region_orders, br) {
                 if cnid == plan.prod_push_node {
-                    inline_stream_fold_step(module, liveness, e, nb, cnid, plan, scratch);
+                    inline_stream_fold_step(module, region_orders, e, nb, cnid, plan, scratch);
                 } else {
-                    clone_node_iterative(module, liveness, e, nb, cnid, scratch);
+                    clone_node_iterative(module, region_orders, e, nb, cnid, scratch);
                 }
             }
             let res: Vec<ValueId> = orig_b
@@ -176,7 +175,7 @@ fn emit_stream_filter_gamma(
 
 fn inline_stream_fold_step(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     dst_r: RegionId,
     push_nid: NodeId,
@@ -188,9 +187,9 @@ fn inline_stream_fold_step(
     let elem = e.map_val(&scratch.vmap, push_ins[1]);
     scratch.vmap.insert(plan.cons_acc_param, cur_acc);
     scratch.vmap.insert(plan.cons_elem_val, elem);
-    for &cnid in topo_nodes(liveness, plan.cons_body) {
+    for &cnid in topo_nodes(region_orders, plan.cons_body) {
         if cnid != plan.cons_get_node && !plan.cons_step_skip.contains(&cnid) {
-            clone_node_iterative(module, liveness, e, dst_r, cnid, scratch);
+            clone_node_iterative(module, region_orders, e, dst_r, cnid, scratch);
         }
     }
     let next_acc = e.map_val(&scratch.vmap, plan.cons_next_acc);

@@ -1,11 +1,14 @@
 //! Hardware-PMU `1x -> 8x` scaling benchmarks for `zed-opt::rec_fuse` (`R4-02b`):
-//! 1. Compiler pass `optimize_rec_fuse` over scaled mixed-function modules (`O(V + E)`,
+//! 1. Compiler pass `optimize_rec_fuse` + `verify_rec_fuse_cert` scaling actual fusion-site
+//!    count `k = 32 -> 256` (`steps_applied == k`, `steps_verified == k`, `O((V + E) log F)`,
 //!    `BytesExpectation::MustAllocate`).
-//! 2. Zero-allocation deforested stream fold (`eval_rec_fuse_deforest_in_place`,
+//! 2. Zero-fusion lazy-clone pass scaling (`64 -> 512` worker functions, `steps_applied == 0`,
+//!    `O(V + E)`, `BytesExpectation::MustAllocate`).
+//! 3. Zero-allocation deforested stream fold (`eval_rec_fuse_deforest_in_place`,
 //!    `0 -> 0` B `BytesExpectation::ExpectZero`).
-//! 3. Zero-allocation unique in-place Value-Hole TRMC 2-stage chain
+//! 4. Zero-allocation unique in-place Value-Hole TRMC 2-stage chain
 //!    (`eval_rec_fuse_trmc_in_place`, `0 -> 0` B `BytesExpectation::ExpectZero`).
-//! 4. Quadratic negative control proving the PMU scaling gate rejects `O(n^2)`.
+//! 5. Quadratic and `ExpectZero` negative controls proving the PMU scaling checks reject violations.
 
 #![forbid(unsafe_code)]
 
@@ -86,6 +89,7 @@ fn assert_linear(report: &ScalingReport, bytes: BytesExpectation) -> Result<(), 
 struct RecFuseFixture {
     module: ZirModule,
     interner: Interner,
+    expected_steps: usize,
 }
 
 fn add_trmc_map(
@@ -142,10 +146,10 @@ fn add_tail_sum(
     Ok(fid)
 }
 
-/// Builds a valid module of `O(n)` functions with a constant (`2`) count of fusion sites
-/// (one `RecDeforest` + one `TrmcStageFuse`) alongside `n` non-fusible worker functions,
-/// so each compiler pass + verifier sweep executes in strictly `O(V + E)` linear work & bytes.
-fn build_scaled_rec_fuse_module(n: usize) -> Result<RecFuseFixture, Box<dyn Error>> {
+/// Builds a valid module with `k` distinct fusible caller functions (`k / 2` `RecDeforest`
+/// sites + `k / 2` `TrmcStageFuse` sites) so both `optimize_rec_fuse` and
+/// `verify_rec_fuse_cert` scale with actual step count `k`.
+fn build_scaled_k_fusion_sites_module(k: usize) -> Result<RecFuseFixture, Box<dyn Error>> {
     let mut interner = Interner::new();
     let nil = interner.intern("nil");
     let mut b = ModuleBuilder::new();
@@ -153,36 +157,53 @@ fn build_scaled_rec_fuse_module(n: usize) -> Result<RecFuseFixture, Box<dyn Erro
     let map2 = add_trmc_map(&mut b, &mut interner, "map2", nil, 5)?;
     let sum_f = add_tail_sum(&mut b, &mut interner, nil)?;
 
-    let main_sym = interner.intern("main");
-    let (efid, erid, eps) = b.begin_function(
-        main_sym,
-        &[ParamSpec::new(f_unk()), ParamSpec::new(f_unk())],
-        true,
-        sp(),
-    )?;
-    b.set_entry(efid);
-    // Site 1: RecDeforest (map1 -> sum_f)
-    let (_, m1) = b.emit_apply(erid, ApplyTarget::Direct(map1), &[eps[0]], &[f_unk()], sp())?;
-    let (_, z0) = b.emit_const(erid, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, ans1) = b.emit_apply(
-        erid,
-        ApplyTarget::Direct(sum_f),
-        &[m1[0], z0],
-        &[f_int()],
-        sp(),
-    )?;
-    // Site 2: TrmcStageFuse (map1 -> map2)
-    let (_, m2) = b.emit_apply(erid, ApplyTarget::Direct(map1), &[eps[1]], &[f_unk()], sp())?;
-    let (_, m3) = b.emit_apply(erid, ApplyTarget::Direct(map2), &[m2[0]], &[f_unk()], sp())?;
-    let (_, pair) = b.emit_prim(erid, PrimOp::TupleMake, &[ans1[0], m3[0]], f_unk(), sp())?;
-    b.set_region_results(erid, &[pair])?;
+    for i in 0..k {
+        let name = interner.intern(&format!("caller_{i}"));
+        let (fid, rid, ps) = b.begin_function(name, &[ParamSpec::new(f_unk())], i == 0, sp())?;
+        if i == 0 {
+            b.set_entry(fid);
+        }
+        if i % 2 == 0 {
+            let (_, m1) =
+                b.emit_apply(rid, ApplyTarget::Direct(map1), &[ps[0]], &[f_unk()], sp())?;
+            let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (_, ans) = b.emit_apply(
+                rid,
+                ApplyTarget::Direct(sum_f),
+                &[m1[0], z0],
+                &[f_int()],
+                sp(),
+            )?;
+            b.set_region_results(rid, &[ans[0]])?;
+        } else {
+            let (_, m1) =
+                b.emit_apply(rid, ApplyTarget::Direct(map1), &[ps[0]], &[f_unk()], sp())?;
+            let (_, m2) =
+                b.emit_apply(rid, ApplyTarget::Direct(map2), &[m1[0]], &[f_unk()], sp())?;
+            b.set_region_results(rid, &[m2[0]])?;
+        }
+    }
+    Ok(RecFuseFixture {
+        module: b.finish(),
+        interner,
+        expected_steps: k,
+    })
+}
 
+/// Builds a non-fusible module of `n` arithmetic worker functions (exercising the zero-fusion
+/// lazy-clone fast path in `O(V + E)`).
+fn build_zero_fusion_workers_module(n: usize) -> Result<RecFuseFixture, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
     for i in 0..n {
         let name = interner.intern(&format!("worker_{i}"));
-        let (_, wrid, wps) = b.begin_function(name, &[ParamSpec::new(f_int())], false, sp())?;
+        let (fid, wrid, wps) = b.begin_function(name, &[ParamSpec::new(f_int())], i == 0, sp())?;
+        if i == 0 {
+            b.set_entry(fid);
+        }
         let mut cur = wps[0];
-        for k in 1..=6i64 {
-            let (_, ck) = b.emit_const(wrid, ConstVal::Int(Int::from(k)), f_int(), sp())?;
+        for c in 1..=6i64 {
+            let (_, ck) = b.emit_const(wrid, ConstVal::Int(Int::from(c)), f_int(), sp())?;
             cur = b.emit_prim(wrid, PrimOp::Add, &[cur, ck], f_int(), sp())?.1;
         }
         b.set_region_results(wrid, &[cur])?;
@@ -190,12 +211,14 @@ fn build_scaled_rec_fuse_module(n: usize) -> Result<RecFuseFixture, Box<dyn Erro
     Ok(RecFuseFixture {
         module: b.finish(),
         interner,
+        expected_steps: 0,
     })
 }
 
 #[test]
 fn rec_fuse_scaling_suite() -> BenchRes {
-    rec_fuse_pipeline_1x_to_8x()?;
+    rec_fuse_k_sites_pipeline_1x_to_8x()?;
+    rec_fuse_zero_fusion_lazy_clone_1x_to_8x()?;
     rec_fuse_deforest_zero_alloc_stream_1x_to_8x()?;
     rec_fuse_trmc_unique_inplace_zero_alloc_1x_to_8x()?;
     rec_fuse_quadratic_negative_control()?;
@@ -203,26 +226,51 @@ fn rec_fuse_scaling_suite() -> BenchRes {
     Ok(())
 }
 
-fn rec_fuse_pipeline_1x_to_8x() -> BenchRes {
-    let cfg = RecFuseConfig::release();
+fn rec_fuse_k_sites_pipeline_1x_to_8x() -> BenchRes {
+    let cfg = RecFuseConfig {
+        verify_after: false,
+        ..RecFuseConfig::release()
+    };
     let report = check_scaling(
-        "rec_fuse_pipeline_1x_to_8x",
-        16,
+        "rec_fuse_k_sites_pipeline_1x_to_8x",
+        32,
         5,
-        |n| build_scaled_rec_fuse_module(n).ok(),
+        |k| build_scaled_k_fusion_sites_module(k).ok(),
         |fx_opt| {
-            assert!(fx_opt.is_some(), "fixture build failed");
+            assert!(fx_opt.is_some(), "k-sites fixture build failed");
             let fx = fx_opt.as_ref()?;
             let res_r = optimize_rec_fuse(&fx.module, &fx.interner, &cfg);
-            assert!(res_r.is_ok(), "optimize_rec_fuse failed");
+            assert!(res_r.is_ok(), "optimize_rec_fuse failed: {res_r:?}");
             let res = res_r.ok()?;
             let rep_r = verify_rec_fuse_cert(&fx.module, &res.module, &res.cert, &fx.interner);
-            assert!(rep_r.is_ok(), "verify_rec_fuse_cert failed");
+            assert!(rep_r.is_ok(), "verify_rec_fuse_cert failed: {rep_r:?}");
             let rep = rep_r.ok()?;
-            assert_eq!(res.stats.steps_applied, 2);
-            assert_eq!(rep.steps_verified, 2);
+            assert_eq!(res.stats.steps_applied, fx.expected_steps);
+            assert_eq!(rep.steps_verified, fx.expected_steps);
             // Return owned optimization + verification outputs so `Drop` runs outside PMU window.
             Some(black_box((res, rep)))
+        },
+    )?;
+    assert_linear(&report, BytesExpectation::MustAllocate)?;
+    Ok(())
+}
+
+fn rec_fuse_zero_fusion_lazy_clone_1x_to_8x() -> BenchRes {
+    let cfg = RecFuseConfig::release();
+    let report = check_scaling(
+        "rec_fuse_zero_fusion_lazy_clone_1x_to_8x",
+        64,
+        5,
+        |n| build_zero_fusion_workers_module(n).ok(),
+        |fx_opt| {
+            assert!(fx_opt.is_some(), "zero-fusion fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let res_r = optimize_rec_fuse(&fx.module, &fx.interner, &cfg);
+            assert!(res_r.is_ok(), "optimize_rec_fuse failed: {res_r:?}");
+            let res = res_r.ok()?;
+            assert_eq!(res.stats.steps_applied, 0);
+            assert_eq!(res.cert.before_digest, res.cert.after_digest);
+            Some(black_box(res))
         },
     )?;
     assert_linear(&report, BytesExpectation::MustAllocate)?;
@@ -240,6 +288,7 @@ fn rec_fuse_deforest_zero_alloc_stream_1x_to_8x() -> BenchRes {
             let (out, stats) = eval_rec_fuse_deforest_in_place(data, stage1, RecFuseFoldOp::Sum, 0);
             assert_eq!(stats.intermediate_cell_allocs, 0);
             assert_eq!(stats.output_cell_allocs, 0);
+            assert!(out.is_ok(), "deforest stream failed: {out:?}");
             black_box(out.unwrap_or(0))
         },
     )?;
@@ -266,7 +315,7 @@ fn rec_fuse_trmc_unique_inplace_zero_alloc_1x_to_8x() -> BenchRes {
         |mut arena| {
             let head = (!arena.is_empty()).then_some(0);
             let (res, stats) = eval_rec_fuse_trmc_in_place(&mut arena, head, s1, s2, true);
-            assert!(res.is_ok());
+            assert!(res.is_ok(), "trmc in-place failed: {res:?}");
             assert_eq!(stats.intermediate_cell_allocs, 0);
             assert_eq!(stats.output_cell_allocs, 0);
             // Return owned `arena` so `Vec` deallocation runs outside the measured PMU window.

@@ -5,7 +5,7 @@
 use zed_ds::{DenseMap, Id};
 
 use crate::facts::AliasClass;
-use crate::ir::{ApplyTarget, NodeKind, RegionId, RegionKind, ValueId, ZirModule};
+use crate::ir::{ApplyTarget, NodeKind, RegionKind, ValueId, ZirModule};
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_model::ModuleRcPlan;
 use crate::rc_plan::OwnershipMode;
@@ -16,7 +16,7 @@ use super::pair_wire::{mark_not_unique, wire_uniqueness_edges};
 use super::{ClosureAllocMode, FrameCallableSite, ReuseDispatchKind, ReuseScope, ReuseSitePlan};
 
 /// Scrubs any [`RcOp::TryReuse`] whose `from` source is a stack-allocated
-/// [`ClosureAllocMode::FrameCallable`] (`REFCOUNT_FRAME = isize::MIN`),
+/// [`ClosureAllocMode::FrameCallable`] (`REFCOUNT_FRAME = -1`),
 /// replacing it with `RcOp::Drop(from)` (a runtime no-op on `REFCOUNT_FRAME`).
 pub(crate) fn scrub_frame_callable_reuses(
     rc_plan: &mut ModuleRcPlan,
@@ -60,6 +60,7 @@ pub(crate) fn classify_reuse_sites(
     let static_unique = prove_static_uniqueness(module, rc_plan, closure_sites);
     let region_scopes = compute_region_scopes(module);
     let dismantled = collect_dismantled_values(rc_plan);
+    let region_restituted = compute_region_restituted_mask(module, rc_plan);
     let mut sites = Vec::new();
 
     for (rid, rplan) in rc_plan.regions.iter() {
@@ -67,7 +68,7 @@ pub(crate) fn classify_reuse_sites(
             .get(rid.index())
             .copied()
             .unwrap_or(ReuseScope::AcyclicRegion);
-        let region_has_restitution = region_has_restituted_ops(module, rc_plan, rid);
+        let region_has_restitution = region_restituted.get(rid.index()).copied().unwrap_or(false);
         for &nid in &rplan.node_order {
             let Some(nops) = rc_plan.node(nid) else {
                 continue;
@@ -231,23 +232,31 @@ pub(crate) fn collect_dismantled_values(rc_plan: &ModuleRcPlan) -> Vec<bool> {
     dismantled
 }
 
-pub(crate) fn region_has_restituted_ops(
+/// Precomputes in strictly `O(V + E)` time whether each region contains any
+/// §2.4.1 outcome-restituted ops or calls.
+pub(crate) fn compute_region_restituted_mask(
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
-    rid: RegionId,
-) -> bool {
-    if rc_plan.region(rid).is_some_and(|rp| {
-        rp.entry_ops
+) -> Vec<bool> {
+    let mut has_rest = vec![false; module.regions.len()];
+    for (rid, rplan) in rc_plan.regions.iter() {
+        if rplan
+            .entry_ops
             .iter()
             .any(|op| matches!(op, RcOp::Restitute { .. }))
-    }) {
-        return true;
+            && let Some(slot) = has_rest.get_mut(rid.index())
+        {
+            *slot = true;
+        }
     }
-    module.regions.get(rid).is_some_and(|reg| {
-        reg.nodes
-            .iter()
-            .any(|nid| rc_plan.restituted_calls.contains_key(nid))
-    })
+    for &nid in rc_plan.restituted_calls.keys() {
+        if let Some(node) = module.nodes.get(nid)
+            && let Some(slot) = has_rest.get_mut(node.region.index())
+        {
+            *slot = true;
+        }
+    }
+    has_rest
 }
 
 #[cfg(test)]

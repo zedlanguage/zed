@@ -10,7 +10,8 @@
 //!    (independently recomputing the greatest-fixpoint escape graph and failing
 //!    closed if any `FrameCallable` can escape or carries the wrong sentinel),
 //! 4. Every [`TrmcLoweredFunc`] (valid `Theta`, hole slot bounds, zero remaining
-//!    direct self-calls, `BoxAllocZeroed` + `WriteHoleSlot` + `abort_drop_safe`),
+//!    direct self-calls, honest `FrameStackCapture` + `ReverseReconstruct` pure-SSA
+//!    structure matching `constructor_layout`, and `abort_drop_safe`),
 //! 5. Exact [`ReuseLoopStats`] consistency and α-invariant BLAKE3 digest.
 
 use zed_ds::Id;
@@ -26,10 +27,11 @@ use crate::validate::validate_module;
 use super::codec::compute_reuse_loop_digest;
 use super::escape::{build_func_escape_summaries, compute_escape_fixpoint};
 use super::pair::{
-    collect_dismantled_values, compute_region_scopes, prove_static_uniqueness,
-    region_has_restituted_ops,
+    collect_dismantled_values, compute_region_restituted_mask, compute_region_scopes,
+    prove_static_uniqueness,
 };
 use super::trmc::region_has_self_call;
+use super::trmc_purity::verify_trmc_two_phase_structure;
 use super::{
     ClosureAllocMode, FrameCallableSite, MAX_NONESCAPING_PARAM_BITS, REFCOUNT_FRAME,
     ReuseDispatchKind, ReuseLoopError, ReuseLoopPlan, ReuseSitePlan, TrmcHoleOp, TrmcLoweredFunc,
@@ -180,9 +182,7 @@ fn verify_one_closure_site(
     match cs.alloc_mode {
         ClosureAllocMode::FrameCallable => {
             if cs.refcount_sentinel != Some(REFCOUNT_FRAME) {
-                return Err(bad(
-                    "FrameCallable missing REFCOUNT_FRAME (isize::MIN) sentinel",
-                ));
+                return Err(bad("FrameCallable missing REFCOUNT_FRAME sentinel"));
             }
             if escapes
                 .get(cs.lambda_value.index())
@@ -213,6 +213,7 @@ fn verify_reuse_sites(
     let static_unique = prove_static_uniqueness(module, rc_plan, &plan.closure_sites);
     let region_scopes = compute_region_scopes(module);
     let dismantled = collect_dismantled_values(rc_plan);
+    let region_restituted = compute_region_restituted_mask(module, rc_plan);
     let mut frame_vals = vec![false; module.values.len()];
     for cs in &plan.closure_sites {
         if cs.alloc_mode == ClosureAllocMode::FrameCallable
@@ -231,6 +232,7 @@ fn verify_reuse_sites(
             &static_unique,
             &region_scopes,
             &dismantled,
+            &region_restituted,
             &frame_vals,
             &mut seen_targets,
             site,
@@ -270,6 +272,7 @@ fn verify_one_reuse_site(
     static_unique: &[bool],
     region_scopes: &[super::ReuseScope],
     dismantled: &[bool],
+    region_restituted: &[bool],
     frame_vals: &[bool],
     seen_targets: &mut [bool],
     site: &ReuseSitePlan,
@@ -317,22 +320,22 @@ fn verify_one_reuse_site(
     }
     verify_site_layout_and_dispatch(
         module,
-        rc_plan,
         layouts,
         static_unique,
         region_scopes,
         dismantled,
+        region_restituted,
         site,
     )
 }
 
 fn verify_site_layout_and_dispatch(
     module: &ZirModule,
-    rc_plan: &ModuleRcPlan,
     layouts: &zed_ds::DenseMap<ValueId, Option<ReuseLayout>>,
     static_unique: &[bool],
     region_scopes: &[super::ReuseScope],
     dismantled: &[bool],
+    region_restituted: &[bool],
     site: &ReuseSitePlan,
 ) -> Result<(), ReuseLoopError> {
     let bad = |reason| ReuseLoopError::InvalidReuseSite {
@@ -367,7 +370,12 @@ fn verify_site_layout_and_dispatch(
     if site.composes_with_dismantle != dismantled.get(site.from.index()).copied().unwrap_or(false) {
         return Err(bad("composes_with_dismantle disagrees with rc_plan"));
     }
-    if site.respects_restitution != region_has_restituted_ops(module, rc_plan, site.region) {
+    if site.respects_restitution
+        != region_restituted
+            .get(site.region.index())
+            .copied()
+            .unwrap_or(false)
+    {
         return Err(bad("respects_restitution disagrees with rc_plan"));
     }
     if site.dispatch == ReuseDispatchKind::StaticUnconditionalInPlace
@@ -407,18 +415,26 @@ fn verify_trmc_funcs(
             .nodes
             .get(tf.theta_node)
             .ok_or_else(|| bad("TRMC theta_node out of bounds"))?;
-        if theta.region != func.body || !matches!(theta.kind, NodeKind::Theta { .. }) {
+        let NodeKind::Theta { body: tb1 } = theta.kind else {
+            return Err(bad("TRMC theta_node is not a Theta in func.body"));
+        };
+        if theta.region != func.body {
             return Err(bad("TRMC theta_node is not a Theta in func.body"));
         }
         if tf.hole_field_index >= layout_arity(tf.constructor_layout) {
             return Err(bad("hole_field_index out of range for constructor_layout"));
         }
-        if tf.zero_init_op != TrmcHoleOp::BoxAllocZeroed
-            || tf.write_hole_op != TrmcHoleOp::WriteHoleSlot
+        if tf.zero_init_op != TrmcHoleOp::FrameStackCapture
+            || tf.write_hole_op != TrmcHoleOp::ReverseReconstruct
             || !tf.abort_drop_safe
         {
             return Err(bad(
-                "TRMC cell must use BoxAllocZeroed, WriteHoleSlot, and abort_drop_safe",
+                "pure-SSA ZIR TRMC must record FrameStackCapture, ReverseReconstruct, and abort_drop_safe",
+            ));
+        }
+        if !verify_trmc_two_phase_structure(module, func.body, tb1, tf.constructor_layout) {
+            return Err(bad(
+                "TRMC lowered body does not match Phase-1 frame capture and Phase-2 reconstruction layout",
             ));
         }
         if region_has_self_call(module, tf.func, func.body) {

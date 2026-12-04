@@ -22,7 +22,7 @@ use zed_zir::{
     KeyStep, LineageTransform, ModuleBuilder, OriginDescriptor, ParamSpec, PortOp, PrimOp,
     RegionKind, ReindexEmitSpec, RemapMoveKind, ValueHoleNode, ValueKeyPath,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirType, ZirWitnessDetail,
+    ZirType, ZirWitnessDetail, alpha_hash_cert,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -342,20 +342,22 @@ fn reversed_filter_stream_lt_guard_and_config_disables() -> TestRes {
     let (_, nk) = b2.emit_prim(kfr, PrimOp::Add, &[kfp[0], c1], f_int(), sp())?;
     b2.set_region_results(kfr, &[nk])?;
     let (_, key_fn) = b2.emit_lambda(mrid, kfr, 1, 1, &[], f_fn_int(), sp())?;
+    let mut cert_aff = ZirInjectivityCert {
+        catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+        entry: ZirCatalogEntry::StrictMonotone,
+        invertibility: ZirEdgeInvertibility::Bijective,
+        requires_collision_atom: false,
+        digest: zdig(),
+        detail: ZirWitnessDetail::MonotoneIntAffine {
+            slope: Int::from(1),
+            offset: Int::from(1),
+        },
+        sub_witnesses: Vec::new(),
+    };
+    cert_aff.digest = alpha_hash_cert(&cert_aff, &interner);
     let spec = ReindexEmitSpec {
         move_kind: RemapMoveKind::Repack,
-        cert: ZirInjectivityCert {
-            catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
-            entry: ZirCatalogEntry::StrictMonotone,
-            invertibility: ZirEdgeInvertibility::Bijective,
-            requires_collision_atom: false,
-            digest: zdig(),
-            detail: ZirWitnessDetail::MonotoneIntAffine {
-                slope: Int::from(1),
-                offset: Int::from(1),
-            },
-            sub_witnesses: Vec::new(),
-        },
+        cert: cert_aff,
         lineage: LineageTransform::Preserve,
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,

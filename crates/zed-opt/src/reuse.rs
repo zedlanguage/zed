@@ -14,12 +14,12 @@
 use std::fmt;
 
 use thiserror::Error;
-use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
+use zed_verify::ReuseCheckError;
 use zed_zir::{
     AliasClass, ModuleRcPlan, ReuseLoopError, ReuseLoopPlan, ZirError, ZirModule,
-    alpha_hash_module, apply_alias_facts, decode_reuse_loop_plan, encode_reuse_loop_plan,
-    lower_trmc_module, plan_reuse_loop_with_trmc, validate_module, verify_reuse_loop_plan,
+    alpha_hash_module, apply_alias_facts, encode_reuse_loop_plan, lower_trmc_module,
+    plan_reuse_loop_with_trmc, validate_module, verify_reuse_loop_plan,
 };
 
 use crate::laws::OptLevel;
@@ -28,9 +28,7 @@ use crate::laws::OptLevel;
 mod parity;
 
 pub use parity::{ReuseParityReport, verify_reuse_module_invariants, verify_value_hole_parity};
-
-/// Domain-separation version tag for [`ReuseOptCert`] BLAKE3 commitments.
-pub const REUSE_OPT_CERT_HASH_TAG: &str = "zed.opt.reuse_cert.v1";
+pub use zed_verify::{REUSE_OPT_CERT_HASH_TAG, ReuseOptCert, compute_reuse_opt_cert_digest};
 
 /// Configuration for [`optimize_reuse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,22 +151,6 @@ impl fmt::Display for ReuseOptStats {
     }
 }
 
-/// Self-contained verifiable certificate binding `before_digest -> after_digest`
-/// to the verified [`ReuseLoopPlan`] digest and optional canonical binary bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReuseOptCert {
-    /// α-invariant BLAKE3 digest of the input [`ZirModule`].
-    pub before_digest: Digest,
-    /// α-invariant BLAKE3 digest of the optimized [`ZirModule`].
-    pub after_digest: Digest,
-    /// α-invariant BLAKE3 digest of the verified [`ReuseLoopPlan`].
-    pub plan_digest: Digest,
-    /// Optional canonical versioned binary encoding of [`ReuseLoopPlan`].
-    pub plan_bytes: Option<Vec<u8>>,
-    /// Framed `Domain::Zir` BLAKE3 commitment over `(before, after, plan_digest)`.
-    pub cert_digest: Digest,
-}
-
 /// Output bundle returned by [`optimize_reuse`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReuseOptResult {
@@ -249,9 +231,8 @@ pub fn optimize_reuse(
     })
 }
 
-/// Independently verifies a [`ReuseOptCert`] against `(before, after, rc_plan)`
-/// including binary plan decoding (when embedded) and full fail-closed
-/// [`verify_reuse_loop_plan`] replay.
+/// Independently verifies a [`ReuseOptCert`] against `(before, after, rc_plan, plan)`
+/// via the tiny-TCB `zed-verify::verify_reuse_opt_cert` transition replay checker.
 pub fn verify_reuse_opt_cert(
     before: &ZirModule,
     after: &ZirModule,
@@ -260,57 +241,16 @@ pub fn verify_reuse_opt_cert(
     cert: &ReuseOptCert,
     interner: &Interner,
 ) -> Result<(), ReuseOptError> {
-    validate_module(before)?;
-    validate_module(after)?;
-    let actual_before = alpha_hash_module(before, interner)?;
-    if cert.before_digest != actual_before {
-        return Err(ReuseOptError::CertMismatch {
-            reason: "before_digest does not match input module",
-        });
-    }
-    let actual_after = alpha_hash_module(after, interner)?;
-    if cert.after_digest != actual_after {
-        return Err(ReuseOptError::CertMismatch {
-            reason: "after_digest does not match optimized module",
-        });
-    }
-    if cert.plan_digest != plan.digest {
-        return Err(ReuseOptError::CertMismatch {
-            reason: "plan_digest does not match ReuseLoopPlan.digest",
-        });
-    }
-    let expected_cert_digest =
-        compute_reuse_opt_cert_digest(cert.before_digest, cert.after_digest, cert.plan_digest);
-    if cert.cert_digest != expected_cert_digest {
-        return Err(ReuseOptError::CertMismatch {
-            reason: "cert_digest commitment mismatch",
-        });
-    }
-    verify_reuse_loop_plan(after, rc_plan, plan, interner)?;
-    if let Some(bytes) = &cert.plan_bytes {
-        let decoded = decode_reuse_loop_plan(bytes)?;
-        if decoded != *plan {
-            return Err(ReuseOptError::CertMismatch {
-                reason: "embedded binary plan_bytes disagrees with ReuseLoopPlan",
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Computes the framed `Domain::Zir` BLAKE3 commitment over `(before, after, plan)`.
-#[must_use]
-pub fn compute_reuse_opt_cert_digest(
-    before_digest: Digest,
-    after_digest: Digest,
-    plan_digest: Digest,
-) -> Digest {
-    let mut h = Hasher::new(Domain::Zir);
-    h.write_str(REUSE_OPT_CERT_HASH_TAG);
-    h.write_bytes(before_digest.as_bytes());
-    h.write_bytes(after_digest.as_bytes());
-    h.write_bytes(plan_digest.as_bytes());
-    h.finish()
+    zed_verify::verify_reuse_opt_cert(before, after, rc_plan, plan, cert, interner)
+        .map(|_| ())
+        .map_err(|err| match err {
+            ReuseCheckError::InvalidZir(e) => ReuseOptError::InvalidZir(e),
+            ReuseCheckError::ReuseLoop(e) => ReuseOptError::ReuseLoop(e),
+            ReuseCheckError::CertMismatch { reason }
+            | ReuseCheckError::TransitionMismatch { reason } => {
+                ReuseOptError::CertMismatch { reason }
+            }
+        })
 }
 
 fn build_opt_stats(plan: &ReuseLoopPlan, unique_edges_written: usize) -> ReuseOptStats {

@@ -3,7 +3,6 @@
 
 use zed_num::Int;
 use zed_span::Span;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
     ZirType,
@@ -15,7 +14,7 @@ use super::precond::TrmcStagePlan;
 /// Emits the fused two-phase Value-Hole TRMC `Theta` loop replacing `(stage1_call, stage2_call)`.
 pub(crate) fn emit_fused_trmc_stage(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     dst_r: RegionId,
     plan: &TrmcStagePlan,
@@ -30,15 +29,15 @@ pub(crate) fn emit_fused_trmc_stage(
     for (&op, &np) in s1_params.iter().zip(tp1[..k].iter()) {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, plan.stage1.body) {
+    for &nid in topo_nodes(region_orders, plan.stage1.body) {
         if nid == plan.stage1.gamma_node {
             break;
         }
-        clone_node_iterative(module, liveness, e, tb1, nid, scratch);
+        clone_node_iterative(module, region_orders, e, tb1, nid, scratch);
     }
     let g_outs = emit_trmc_stage_gamma(
         module,
-        liveness,
+        region_orders,
         e,
         tb1,
         &tp1,
@@ -120,7 +119,7 @@ fn build_trmc_stage_header<'a>(
 )]
 fn emit_trmc_stage_gamma(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     tb1: RegionId,
     tp1: &[ValueId],
@@ -149,11 +148,20 @@ fn emit_trmc_stage_gamma(
     g_facts.extend(theta_facts.iter().cloned());
 
     let mut built_brs = [RegionId(0); 2];
-    built_brs[plan.stage1.base_bi] =
-        emit_trmc_stage_base_br(module, liveness, e, &g_specs, fwd_len, k, m, plan, scratch);
+    built_brs[plan.stage1.base_bi] = emit_trmc_stage_base_br(
+        module,
+        region_orders,
+        e,
+        &g_specs,
+        fwd_len,
+        k,
+        m,
+        plan,
+        scratch,
+    );
     built_brs[plan.stage1.rec_bi] = emit_trmc_stage_rec_br(
         module,
-        liveness,
+        region_orders,
         e,
         &g_specs,
         frames_fact,
@@ -180,7 +188,7 @@ fn emit_trmc_stage_gamma(
 )]
 fn emit_trmc_stage_base_br(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     g_specs: &[ParamSpec],
     fwd_len: usize,
@@ -199,8 +207,8 @@ fn emit_trmc_stage_base_br(
     {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, plan.stage2.trmc.base_br) {
-        clone_node_iterative(module, liveness, e, nb, nid, scratch);
+    for &nid in topo_nodes(region_orders, plan.stage2.trmc.base_br) {
+        clone_node_iterative(module, region_orders, e, nb, nid, scratch);
     }
     let s2_base_old = module
         .regions
@@ -230,7 +238,7 @@ fn emit_trmc_stage_base_br(
 )]
 fn emit_trmc_stage_rec_br(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut VerifyEmitter,
     g_specs: &[ParamSpec],
     frames_fact: &EdgeFact,
@@ -247,9 +255,9 @@ fn emit_trmc_stage_rec_br(
             scratch.vmap.insert(op, np);
         }
     }
-    for &nid in topo_nodes(liveness, plan.stage1.rec_br) {
+    for &nid in topo_nodes(region_orders, plan.stage1.rec_br) {
         if nid != plan.stage1.call_node && nid != plan.stage1.ctor_node {
-            clone_node_iterative(module, liveness, e, nr, nid, scratch);
+            clone_node_iterative(module, region_orders, e, nr, nid, scratch);
         }
     }
     let elem1 = e.map_val(
@@ -271,13 +279,13 @@ fn emit_trmc_stage_rec_br(
     {
         scratch.vmap.insert(op, np);
     }
-    for &nid in topo_nodes(liveness, plan.stage2.trmc.rec_br) {
+    for &nid in topo_nodes(region_orders, plan.stage2.trmc.rec_br) {
         if nid != plan.stage2.hd_node
             && nid != plan.stage2.tl_node
             && nid != plan.stage2.trmc.call_node
             && nid != plan.stage2.trmc.ctor_node
         {
-            clone_node_iterative(module, liveness, e, nr, nid, scratch);
+            clone_node_iterative(module, region_orders, e, nr, nid, scratch);
         }
     }
     let elem2 = e.map_val(

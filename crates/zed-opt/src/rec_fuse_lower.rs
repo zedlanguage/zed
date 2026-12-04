@@ -1,9 +1,9 @@
-//! Strictly `O(V + E)` iterative RVSDG cloner, metadata remapper, and
-//! `AliasClass::Unique` conservation pass for `zed-opt::rec_fuse`.
+//! Strictly `O(|func|)` iterative single-function RVSDG cloner, metadata
+//! remapper, and `AliasClass::Unique` conservation pass for `zed-opt::rec_fuse`.
 
-use zed_ds::{DenseMap, Id};
+use zed_ds::Id;
+use zed_hash::FxHashMap;
 use zed_span::Span;
-use zed_zir::rc_liveness::ModuleLiveness;
 use zed_zir::{
     AliasClass, ConstVal, EdgeFact, ElseArm, FuncId, KeyPath, KeyStep, NodeId, NodeKind, ParamSpec,
     RegionId, RegionKind, ValueId, ValueKeyPath, ZirError, ZirModule,
@@ -12,63 +12,69 @@ use zed_zir::{
 use super::analyze::{collect_children, topo_nodes};
 pub(crate) use super::builder::{OptCloneScratch, OptEmitter};
 
-/// Rebuilds `module` cloning all functions except `target_func`/`target_region`,
-/// which is rewritten via `rewrite_body`, preserving remaps/keypaths/region aliases.
-pub(crate) fn rewrite_module_region<F>(
+/// Rewrites ONLY `target_func`/`target_region` into an isolated single-function
+/// patch [`ZirModule`] in strictly `O(|old_func| + |patch|)` time.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rebuilds single caller function into isolated O(|func|) patch"
+)]
+pub(crate) fn rewrite_single_func_opt<F>(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
+    remap_index: &[Option<usize>],
+    keypath_index: &[Option<usize>],
     target_func: FuncId,
     target_region: RegionId,
     dropped_remap: Option<NodeId>,
+    scratch: &mut OptCloneScratch,
     mut rewrite_body: F,
 ) -> Result<(ZirModule, NodeId), ZirError>
 where
     F: FnMut(
         &ZirModule,
-        &ModuleLiveness,
+        &[Vec<NodeId>],
         &mut OptEmitter,
         RegionId,
         RegionId,
         &mut OptCloneScratch,
     ) -> NodeId,
 {
+    scratch.clear();
     let mut e = OptEmitter::new();
-    let mut scratch = OptCloneScratch::for_module(module);
-    let mut emitted = NodeId(0);
-    for (fid, func) in module.funcs.iter_enumerated() {
-        let orig_reg = &module.regions.as_slice()[func.body.index()];
-        let specs: Vec<ParamSpec> = orig_reg
-            .params
-            .iter()
-            .map(|&pv| ParamSpec::new(module.edge_fact(pv).cloned().unwrap_or_default()))
-            .collect();
-        let (nfid, nbody, nps) = e.begin_function(func.name, &specs, func.exported, func.span);
-        scratch.rmap.insert(func.body, nbody);
-        if module.entry == Some(fid) {
-            e.set_entry(nfid);
-        }
-        for (&op, &np) in orig_reg.params.iter().zip(nps.iter()) {
-            scratch.vmap.insert(op, np);
-        }
-        if fid == target_func && func.body == target_region {
-            emitted = rewrite_body(module, liveness, &mut e, func.body, nbody, &mut scratch);
-            let res: Vec<_> = orig_reg
-                .results
-                .iter()
-                .map(|&rv| e.map_val(&scratch.vmap, rv))
-                .collect();
-            e.set_region_results(nbody, &res);
-        } else {
-            clone_region_opt(module, liveness, &mut e, func.body, nbody, &mut scratch);
-        }
+    let func = &module.funcs.as_slice()[target_func.index()];
+    let orig_reg = &module.regions.as_slice()[target_region.index()];
+    let specs: Vec<ParamSpec> = orig_reg
+        .params
+        .iter()
+        .map(|&pv| ParamSpec::new(module.edge_fact(pv).cloned().unwrap_or_default()))
+        .collect();
+    let (_, nbody, nps) = e.begin_function(func.name, &specs, func.exported, func.span);
+    scratch.rmap.insert(target_region, nbody);
+    for (&op, &np) in orig_reg.params.iter().zip(nps.iter()) {
+        scratch.vmap.insert(op, np);
     }
-    let out = finalize_opt_module(module, e, &scratch, dropped_remap)?;
+    let emitted = rewrite_body(module, region_orders, &mut e, target_region, nbody, scratch);
+    let res: Vec<_> = orig_reg
+        .results
+        .iter()
+        .map(|&rv| e.map_val(&scratch.vmap, rv))
+        .collect();
+    e.set_region_results(nbody, &res);
+    let out = finalize_opt_patch(
+        module,
+        target_region,
+        e,
+        scratch,
+        remap_index,
+        keypath_index,
+        dropped_remap,
+    )?;
     Ok((out, emitted))
 }
 
 pub(crate) fn clone_region_opt(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     src_root: RegionId,
     dst_root: RegionId,
@@ -78,7 +84,7 @@ pub(crate) fn clone_region_opt(
     let mut child_buf = Vec::new();
     while let Some((src_r, dst_r, cursor)) = stack.last_mut() {
         let (src_r, dst_r) = (*src_r, *dst_r);
-        let nodes = topo_nodes(liveness, src_r);
+        let nodes = topo_nodes(region_orders, src_r);
         if *cursor < nodes.len() {
             let nid = nodes[*cursor];
             child_buf.clear();
@@ -90,7 +96,7 @@ pub(crate) fn clone_region_opt(
             if let Some(c_src) = child_buf
                 .iter()
                 .copied()
-                .find(|&c| scratch.rmap.get(c).is_none())
+                .find(|c| !scratch.rmap.contains_key(c))
             {
                 let c_dst = alloc_child_opt(module, e, c_src, &mut scratch.vmap);
                 scratch.rmap.insert(c_src, c_dst);
@@ -113,7 +119,7 @@ pub(crate) fn clone_region_opt(
 
 pub(crate) fn clone_node_opt(
     module: &ZirModule,
-    liveness: &ModuleLiveness,
+    region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     dst_r: RegionId,
     nid: NodeId,
@@ -128,7 +134,7 @@ pub(crate) fn clone_node_opt(
     for c_src in child_buf {
         let c_dst = alloc_child_opt(module, e, c_src, &mut scratch.vmap);
         scratch.rmap.insert(c_src, c_dst);
-        clone_region_opt(module, liveness, e, c_src, c_dst, scratch);
+        clone_region_opt(module, region_orders, e, c_src, c_dst, scratch);
     }
     emit_cloned_node_opt(module, e, dst_r, nid, scratch);
 }
@@ -137,7 +143,7 @@ fn alloc_child_opt(
     module: &ZirModule,
     e: &mut OptEmitter,
     c_src: RegionId,
-    vmap: &mut DenseMap<ValueId, ValueId>,
+    vmap: &mut FxHashMap<ValueId, ValueId>,
 ) -> RegionId {
     let kind = module
         .regions
@@ -227,7 +233,7 @@ fn emit_compound_opt(
             param_count,
             result_count,
         } => {
-            let nb = scratch.rmap.get(body).copied().unwrap_or(RegionId(0));
+            let nb = scratch.rmap.get(&body).copied().unwrap_or(RegionId(0));
             let (n, v) = e.emit_lambda(
                 dst_r,
                 nb,
@@ -244,12 +250,12 @@ fn emit_compound_opt(
                 .gamma_branches(branches)
                 .unwrap_or(&[])
                 .iter()
-                .map(|&br| scratch.rmap.get(br).copied().unwrap_or(RegionId(0)))
+                .map(|br| scratch.rmap.get(br).copied().unwrap_or(RegionId(0)))
                 .collect();
             e.emit_gamma(dst_r, ins[0], &ins[1..], &brs, out_facts, sp)
         }
         NodeKind::Theta { body } => {
-            let nb = scratch.rmap.get(body).copied().unwrap_or(RegionId(0));
+            let nb = scratch.rmap.get(&body).copied().unwrap_or(RegionId(0));
             e.emit_theta(dst_r, nb, ins, out_facts, sp)
         }
         NodeKind::ElseHandle {
@@ -257,42 +263,66 @@ fn emit_compound_opt(
             arms,
             default_arm,
         } => {
-            let nb = scratch.rmap.get(body).copied().unwrap_or(RegionId(0));
+            let nb = scratch.rmap.get(&body).copied().unwrap_or(RegionId(0));
             let new_arms: Vec<ElseArm> = module
                 .else_arms(arms)
                 .unwrap_or(&[])
                 .iter()
                 .map(|a| ElseArm {
                     atom: a.atom,
-                    handler: scratch.rmap.get(a.handler).copied().unwrap_or(RegionId(0)),
+                    handler: scratch.rmap.get(&a.handler).copied().unwrap_or(RegionId(0)),
                 })
                 .collect();
-            let ndef = default_arm.map(|d| scratch.rmap.get(d).copied().unwrap_or(RegionId(0)));
+            let ndef = default_arm.map(|d| scratch.rmap.get(&d).copied().unwrap_or(RegionId(0)));
             e.emit_else_handle(dst_r, nb, &new_arms, ndef, ins, out_facts, sp)
         }
         _ => (NodeId(0), Vec::new()),
     }
 }
 
-fn finalize_opt_module(
+fn finalize_opt_patch(
     orig: &ZirModule,
+    old_body: RegionId,
     mut e: OptEmitter,
     scratch: &OptCloneScratch,
+    remap_index: &[Option<usize>],
+    keypath_index: &[Option<usize>],
     dropped_remap: Option<NodeId>,
 ) -> Result<ZirModule, ZirError> {
-    for info in &orig.remaps {
-        if dropped_remap == Some(info.node) {
-            continue;
+    let mut stack = vec![old_body];
+    let mut child_buf = Vec::new();
+    while let Some(rid) = stack.pop() {
+        let reg = &orig.regions.as_slice()[rid.index()];
+        for &pv in &reg.params {
+            if let Some(kp_idx) = keypath_index.get(pv.index()).copied().flatten()
+                && let Some(remapped) = remap_kp_opt(&orig.keypaths[kp_idx], &scratch.vmap)
+            {
+                e.attach_keypath(remapped);
+            }
         }
-        if let Some(nn) = scratch.nmap.get(info.node).copied() {
-            let mut cloned = info.clone();
-            cloned.node = nn;
-            e.attach_remap(cloned);
-        }
-    }
-    for kp in &orig.keypaths {
-        if let Some(remapped) = remap_kp_opt(kp, &scratch.vmap) {
-            e.attach_keypath(remapped);
+        for &nid in &reg.nodes {
+            if dropped_remap != Some(nid)
+                && let Some(r_idx) = remap_index.get(nid.index()).copied().flatten()
+                && let Some(&nn) = scratch.nmap.get(&nid)
+            {
+                let mut cloned = orig.remaps[r_idx].clone();
+                cloned.node = nn;
+                e.attach_remap(cloned);
+            }
+            for &ov in orig.node_outputs(nid).unwrap_or(&[]) {
+                if let Some(kp_idx) = keypath_index.get(ov.index()).copied().flatten()
+                    && let Some(remapped) = remap_kp_opt(&orig.keypaths[kp_idx], &scratch.vmap)
+                {
+                    e.attach_keypath(remapped);
+                }
+            }
+            child_buf.clear();
+            collect_children(
+                orig,
+                orig.nodes.as_slice()[nid.index()].kind,
+                &mut child_buf,
+            );
+            stack.extend_from_slice(&child_buf);
         }
     }
     let mut out = e.finish()?;
@@ -300,7 +330,7 @@ fn finalize_opt_module(
         if let AliasClass::Region(old) = ef.alias {
             ef.alias = scratch
                 .rmap
-                .get(old)
+                .get(&old)
                 .copied()
                 .map_or(AliasClass::Shared, AliasClass::Region);
         }
@@ -309,16 +339,16 @@ fn finalize_opt_module(
     Ok(out)
 }
 
-fn remap_kp_opt(kp: &ValueKeyPath, vmap: &DenseMap<ValueId, ValueId>) -> Option<ValueKeyPath> {
-    let nv = vmap.get(kp.value).copied()?;
+fn remap_kp_opt(kp: &ValueKeyPath, vmap: &FxHashMap<ValueId, ValueId>) -> Option<ValueKeyPath> {
+    let nv = vmap.get(&kp.value).copied()?;
     let ns = match kp.source {
-        Some(s) => Some(vmap.get(s).copied()?),
+        Some(s) => Some(vmap.get(&s).copied()?),
         None => None,
     };
     let mut steps = Vec::with_capacity(kp.keypath.len());
     for step in kp.keypath.as_slice() {
         match step {
-            KeyStep::DynamicKey(dv) => steps.push(KeyStep::DynamicKey(vmap.get(*dv).copied()?)),
+            KeyStep::DynamicKey(dv) => steps.push(KeyStep::DynamicKey(vmap.get(dv).copied()?)),
             other => steps.push(other.clone()),
         }
     }

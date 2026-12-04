@@ -29,6 +29,10 @@ mod emit_deforest;
 mod emit_rec;
 #[path = "rec_fuse_check_emit_stream.rs"]
 mod emit_stream;
+#[path = "rec_fuse_check_hash.rs"]
+mod hash;
+#[path = "rec_fuse_check_hash_region.rs"]
+mod hash_region;
 #[path = "rec_fuse_check_precond.rs"]
 mod precond;
 #[path = "rec_fuse_check_precond_rec.rs"]
@@ -39,12 +43,25 @@ mod precond_reindex;
 mod precond_stream;
 #[path = "rec_fuse_check_precond_trmc.rs"]
 mod precond_trmc;
+#[path = "rec_fuse_check_reindex_bind.rs"]
+mod reindex_bind;
+#[path = "rec_fuse_check_reindex_int.rs"]
+mod reindex_int;
 #[path = "rec_fuse_check_replay.rs"]
 mod replay;
+#[path = "rec_fuse_check_splice.rs"]
+mod splice;
 
 pub use self::codec::{
     KIND_REC_FUSE_CERT, MAX_REC_FUSE_STEPS, REC_FUSE_CERT_HASH_TAG, compute_rec_fuse_cert_digest,
     decode_rec_fuse_cert, encode_rec_fuse_cert,
+};
+pub use self::hash::RecFuseModuleHasher;
+pub use self::reindex_bind::verify_reindex_cert_and_key_fn;
+pub use self::reindex_int::verify_reindex_map_and_init_pure_int;
+pub use self::splice::{
+    FuncNodeFenwick, SpliceIndexState, compact_live_module, compute_func_node_counts,
+    compute_module_region_orders, splice_func_patch,
 };
 
 /// Certified recursive/container fusion rewrite kind (`R4-02b/rec-fuse`).
@@ -94,7 +111,7 @@ pub enum RecFuseWitness {
         consumer_list_slot: u32,
         /// Fused `Theta` node emitted in `after`.
         fused_theta: NodeId,
-        /// Eliminated intermediate constructor allocation sites (`>= 1`).
+        /// Eliminated intermediate constructor allocation sites (must equal derived count).
         deforested_allocs: u32,
     },
     /// Witness for [`RecFuseKind::TrmcStageFuse`].
@@ -117,7 +134,7 @@ pub enum RecFuseWitness {
         hole_field_index: u32,
         /// Fused Phase-1 Value-Hole `Theta` node emitted in `after`.
         fused_theta: NodeId,
-        /// Eliminated intermediate constructor allocation sites (`>= 1`).
+        /// Eliminated intermediate constructor allocation sites (must equal derived count).
         deforested_allocs: u32,
     },
     /// Witness for [`RecFuseKind::RecContainerFuse`].
@@ -142,7 +159,7 @@ pub enum RecFuseWitness {
         is_affine_layout: bool,
         /// `true` iff linear stride-stepping was assumed (FORBIDDEN when `!is_affine_layout`!).
         uses_linear_stride: bool,
-        /// Eliminated intermediate container allocations (`>= 1`).
+        /// Eliminated intermediate container allocations (must equal derived count).
         deforested_allocs: u32,
     },
 }
@@ -212,9 +229,9 @@ pub struct RecFuseAuditReport {
     pub trmc_stage_steps: usize,
     /// Count of verified [`RecFuseKind::RecContainerFuse`] steps.
     pub container_stage_steps: usize,
-    /// Total eliminated intermediate allocations across all steps.
+    /// Total eliminated intermediate allocations across all steps (derived from replay).
     pub total_deforested_allocs: u64,
-    /// `true` iff `before`, every intermediate replay, and `after` passed Perceus RC balance.
+    /// `true` iff `before` and `after` passed Perceus RC balance.
     pub rc_balanced: bool,
     /// `true` iff zero multi-use `AliasClass::Unique` violations exist on `before` and `after`.
     pub unique_aliases_clean: bool,
@@ -240,14 +257,6 @@ pub enum RecFuseCheckError {
     /// `cert.after_digest` disagrees with `alpha_hash_module(after)`.
     #[error("RecFuseCert after_digest mismatch")]
     AfterDigestMismatch,
-    /// Step count exceeds anti-OOM [`MAX_REC_FUSE_STEPS`].
-    #[error("RecFuseCert step count {count} exceeds limit {limit}")]
-    TooManySteps {
-        /// Declared step count.
-        count: usize,
-        /// Hard maximum.
-        limit: usize,
-    },
     /// Step `step_index` breaks contiguous BLAKE3 hash chaining.
     #[error("broken RecFuseCert hash chain at step {step_index}")]
     StepChainBroken {
@@ -328,10 +337,11 @@ pub enum RecFuseCheckError {
     },
 }
 
-/// Independently verifies a full [`RecFuseCert`] against `(before, after)`,
-/// replaying every step from Layer-0/1 primitives alone (`zed-zir`, `zed-hash`,
-/// `zed-ds`) and checking Perceus RC balance, `AliasClass::Unique` conservation,
-/// failure-atom ordering, TRMC linearity, and Entry-10 `is_affine` guards.
+/// Independently verifies a full [`RecFuseCert`] against `(before, after)` in
+/// strictly `O((V + E) log F)` time, replaying every step from Layer-0/1
+/// primitives alone (`zed-zir`, `zed-hash`, `zed-ds`) and checking Perceus RC
+/// balance, `AliasClass::Unique` conservation, failure-atom ordering, TRMC
+/// linearity, cert-to-`key_fn` binding, and Entry-10 `is_affine` guards.
 ///
 /// # Errors
 /// Returns the first typed [`RecFuseCheckError`] rejecting the certificate.
@@ -345,12 +355,6 @@ pub fn verify_rec_fuse_cert(
     let actual_after = audit_and_hash_module(after, interner)?;
     emit::check_function_signatures(before, after, 0)?;
 
-    if cert.steps.len() > MAX_REC_FUSE_STEPS {
-        return Err(RecFuseCheckError::TooManySteps {
-            count: cert.steps.len(),
-            limit: MAX_REC_FUSE_STEPS,
-        });
-    }
     if cert.cert_digest != compute_rec_fuse_cert_digest(cert) {
         return Err(RecFuseCheckError::CertDigestMismatch);
     }
@@ -360,24 +364,11 @@ pub fn verify_rec_fuse_cert(
     if cert.after_digest != actual_after {
         return Err(RecFuseCheckError::AfterDigestMismatch);
     }
-
     if cert.steps.is_empty() {
-        if actual_before != actual_after {
-            return Err(RecFuseCheckError::AfterDigestMismatch);
-        }
-        return Ok(RecFuseAuditReport {
-            steps_verified: 0,
-            deforest_steps: 0,
-            trmc_stage_steps: 0,
-            container_stage_steps: 0,
-            total_deforested_allocs: 0,
-            rc_balanced: true,
-            unique_aliases_clean: true,
-            grade: Grade::Proved,
-        });
+        return empty_cert_report(actual_before, actual_after);
     }
 
-    let mut current = before.clone();
+    let mut state = replay::VerifyReplayState::new(before, actual_before, interner)?;
     let mut cursor = actual_before;
     let mut report = RecFuseAuditReport {
         steps_verified: 0,
@@ -394,13 +385,11 @@ pub fn verify_rec_fuse_cert(
         if step.before_step_digest != cursor {
             return Err(RecFuseCheckError::StepChainBroken { step_index: idx });
         }
-        let next = replay::replay_and_verify_step(&current, step, idx, interner)?;
-        let next_digest = audit_and_hash_module(&next, interner)?;
+        let next_digest = state.replay_step(step, idx, interner)?;
         if next_digest != step.after_step_digest {
             return Err(RecFuseCheckError::ReplayDigestMismatch { step_index: idx });
         }
         tally_step(&mut report, step);
-        current = next;
         cursor = next_digest;
     }
 
@@ -428,6 +417,25 @@ pub fn verify_rec_fuse_step(
     };
     cert.cert_digest = compute_rec_fuse_cert_digest(&cert);
     verify_rec_fuse_cert(before, after, &cert, interner)
+}
+
+fn empty_cert_report(
+    actual_before: Digest,
+    actual_after: Digest,
+) -> Result<RecFuseAuditReport, RecFuseCheckError> {
+    if actual_before != actual_after {
+        return Err(RecFuseCheckError::AfterDigestMismatch);
+    }
+    Ok(RecFuseAuditReport {
+        steps_verified: 0,
+        deforest_steps: 0,
+        trmc_stage_steps: 0,
+        container_stage_steps: 0,
+        total_deforested_allocs: 0,
+        rc_balanced: true,
+        unique_aliases_clean: true,
+        grade: Grade::Proved,
+    })
 }
 
 fn audit_and_hash_module(
