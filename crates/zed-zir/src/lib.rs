@@ -133,6 +133,11 @@ mod share_prim;
 mod share_promote;
 mod share_verify;
 mod share_verify_nodes;
+/// First-class ZIR streaming pipeline and `Arrangement` metadata (`R5-02a/stream-fuse`).
+pub mod stream_ir;
+mod stream_ir_hash;
+mod stream_ir_ops;
+mod stream_ir_validate;
 /// Canonical RVSDG `Theta`-loop plans, validation, α-invariant hashing, binary codec, lowering, and parity evaluation (`R4-01a/gen-zir`).
 pub mod theta;
 mod theta_codec;
@@ -250,6 +255,15 @@ pub use scan::{
 pub use share::{
     FuncShareSummary, PromoteKind, PromoteSite, RcKind, ShareError, ShareMode, SharePlan,
     ShareRoots, ShareStats, analyze_share, verify_share_plan,
+};
+pub use stream_ir::{
+    ARRANGEMENT_KEY_HASH_TAG, ArrangementKey, FusedChainStep, FusedTerminalFold, KeyExtractorOp,
+    OrderTag, STREAM_DEFAULT_OVERFLOW_ATOM, STREAM_IR_HASH_TAG, StreamEffect, StreamFoldOp,
+    StreamInjectivityWitness, StreamIrError, StreamMapOp, StreamPlan, StreamPredOp, StreamStage,
+    StreamStageId, StreamStageKind, WaveScopeDepth, compute_arrangement_key,
+    compute_stage_alpha_digests, compute_stream_plan_digest, invertibility_meet,
+    preserves_key_uniqueness, remap_stage_inputs, stage_inputs, stage_use_counts,
+    validate_stream_plan,
 };
 pub use theta::{
     THETA_CODEC_MAGIC, THETA_CODEC_VERSION, THETA_LOWER_HASH_TAG, THETA_PLAN_HASH_TAG,

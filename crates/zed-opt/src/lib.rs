@@ -35,6 +35,8 @@ mod r3_cov_opt_tests;
 pub mod rec_fuse;
 /// Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and `REFCOUNT_FRAME` pass (`R4-02b`).
 pub mod reuse;
+/// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
+pub mod stream_fuse;
 
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
@@ -69,6 +71,12 @@ pub use reuse::{
     REUSE_OPT_CERT_HASH_TAG, ReuseOptCert, ReuseOptConfig, ReuseOptError, ReuseOptResult,
     ReuseOptStats, ReuseParityReport, compute_reuse_opt_cert_digest, optimize_reuse,
     verify_reuse_module_invariants, verify_reuse_opt_cert, verify_value_hole_parity,
+};
+pub use stream_fuse::{
+    DEFAULT_OVERFLOW_ATOM, RegionArrangementIndex, StreamEvalError, StreamEvalOutcome,
+    StreamEvalStats, StreamFuseConfig, StreamFuseError, StreamFuseResult, StreamFuseStats,
+    StreamParityReport, StreamPlanExecutor, StreamRow, StreamValue, canonicalize_rows,
+    eval_fused_push_pull_fold_zero_alloc, optimize_stream_plan, verify_stream_fuse_parity,
 };
 
 use thiserror::Error;

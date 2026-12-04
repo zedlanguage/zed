@@ -23,6 +23,7 @@ mod law_replay;
 mod linear;
 pub mod rec_fuse_check;
 pub mod reuse_check;
+pub mod stream_fuse_check;
 pub mod termination;
 mod termination_check;
 mod termination_codec;
@@ -68,6 +69,13 @@ pub use rec_fuse_check::{
 pub use reuse_check::{
     REUSE_OPT_CERT_HASH_TAG, ReuseAuditReport, ReuseCheckError, ReuseOptCert,
     compute_reuse_opt_cert_digest, verify_reuse_opt_cert,
+};
+pub use stream_fuse_check::{
+    KIND_STREAM_FUSE_CERT, MAX_FUSED_CHAIN_STEPS, MAX_STREAM_FUSE_STEPS, STREAM_FUSE_CERT_HASH_TAG,
+    STREAM_FUSE_STEP_HASH_TAG, StreamFuseAuditReport, StreamFuseCert, StreamFuseCheckError,
+    StreamFuseStep, StreamFuseStepKind, compute_stream_fuse_cert_digest,
+    compute_stream_fuse_step_digest, decode_stream_fuse_cert, encode_stream_fuse_cert,
+    verify_stream_fuse_cert,
 };
 pub use termination::{
     AffineMeasure, CombinatorSiteWitness, ExternalCalleeObligation, FixHeightWitness,
