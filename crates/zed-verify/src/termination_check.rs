@@ -52,13 +52,6 @@ fn verify_proof_obligation(
             return Ok((Grade::Checked, false));
         }
         TerminationProofWitness::Acyclic => verify_acyclic(scc)?,
-        TerminationProofWitness::StructuralDescent { member_param } => {
-            verify_structural_descent(scc, *member_param)?;
-        }
-        TerminationProofWitness::NumericDescent {
-            member_param,
-            lower_bound,
-        } => verify_numeric_descent(scc, *member_param, lower_bound)?,
         TerminationProofWitness::FiniteCombinator { sites } => {
             verify_acyclic(scc)?;
             verify_finite_combinators(sites)?;
@@ -67,15 +60,39 @@ fn verify_proof_obligation(
             verify_acyclic(scc)?;
             verify_bounded_loops(loops)?;
         }
+        TerminationProofWitness::RecursiveWithLoops {
+            recursion,
+            embedded_loops,
+        } => {
+            verify_recursive_base_proof(scc, recursion)?;
+            verify_bounded_loops(embedded_loops)?;
+        }
+        other => verify_recursive_base_proof(scc, other)?,
+    }
+    Ok((Grade::Proved, true))
+}
+
+fn verify_recursive_base_proof(
+    scc: &TerminationSccCert,
+    proof: &TerminationProofWitness,
+) -> Result<(), TerminationVerifyError> {
+    match proof {
+        TerminationProofWitness::StructuralDescent { member_param } => {
+            verify_structural_descent(scc, *member_param)
+        }
+        TerminationProofWitness::NumericDescent {
+            member_param,
+            lower_bound,
+        } => verify_numeric_descent(scc, *member_param, lower_bound),
         TerminationProofWitness::LexicographicRank { levels } => {
-            verify_lexicographic_rank(scc, levels)?;
+            verify_lexicographic_rank(scc, levels)
         }
         TerminationProofWitness::ExplicitMeasure {
             member_measures,
             call_witnesses,
-        } => verify_explicit_measure(scc, member_measures, call_witnesses)?,
+        } => verify_explicit_measure(scc, member_measures, call_witnesses),
+        _ => Err(TerminationVerifyError::InvalidRecursiveWithLoopsBase),
     }
-    Ok((Grade::Proved, true))
 }
 
 fn check_members_and_edges(scc: &TerminationSccCert) -> Result<(), TerminationVerifyError> {

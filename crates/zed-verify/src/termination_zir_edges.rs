@@ -33,7 +33,11 @@ pub(crate) fn verify_call_edges_against_zir(
         });
     }
     let mut measure_by_edge: Vec<Option<&MeasureCallWitness>> = Vec::new();
-    if let TerminationProofWitness::ExplicitMeasure { call_witnesses, .. } = &scc.proof {
+    let effective_proof = match &scc.proof {
+        TerminationProofWitness::RecursiveWithLoops { recursion, .. } => recursion.as_ref(),
+        other => other,
+    };
+    if let TerminationProofWitness::ExplicitMeasure { call_witnesses, .. } = effective_proof {
         measure_by_edge.resize(scc.call_edges.len(), None);
         for cw in call_witnesses {
             measure_by_edge[cw.call_edge_idx as usize] = Some(cw);

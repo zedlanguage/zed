@@ -38,9 +38,13 @@ pub fn encode_termination_cert(cert: &TerminationCert) -> Vec<u8> {
     w.raw(&CERT_MAGIC);
     w.raw(&CERT_FORMAT_VERSION.to_le_bytes());
     w.tag(KIND_TERMINATION_CERT);
-    write_scc(&mut w, &cert.scc);
-    w.digest(&cert.digest);
+    write_termination_cert_body(&mut w, cert);
     w.into_bytes()
+}
+
+pub(crate) fn write_termination_cert_body(w: &mut Writer, cert: &TerminationCert) {
+    write_scc(w, &cert.scc);
+    w.digest(&cert.digest);
 }
 
 fn write_bool(w: &mut Writer, v: bool) {
@@ -181,6 +185,17 @@ fn write_proof(w: &mut Writer, p: &TerminationProofWitness) {
             w.tag(7);
             w.uvarint(*fuel);
             write_str(w, exhaust_atom);
+        }
+        TerminationProofWitness::RecursiveWithLoops {
+            recursion,
+            embedded_loops,
+        } => {
+            w.tag(8);
+            write_proof(w, recursion);
+            w.count(embedded_loops.len());
+            for lp in embedded_loops {
+                write_loop_witness(w, lp);
+            }
         }
     }
 }

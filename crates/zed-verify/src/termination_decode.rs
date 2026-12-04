@@ -39,9 +39,14 @@ pub fn decode_termination_cert(bytes: &[u8]) -> Result<TerminationCert, CertErro
             found: kind,
         });
     }
-    let scc = read_scc(&mut r)?;
-    let digest = r.digest()?;
+    let cert = read_termination_cert_body(&mut r)?;
     r.finish()?;
+    Ok(cert)
+}
+
+pub(crate) fn read_termination_cert_body(r: &mut Reader<'_>) -> Result<TerminationCert, CertError> {
+    let scc = read_scc(r)?;
+    let digest = r.digest()?;
     Ok(TerminationCert { scc, digest })
 }
 
@@ -102,7 +107,7 @@ fn read_scc(r: &mut Reader<'_>) -> Result<TerminationSccCert, CertError> {
     let scc_id = r.u32v()?;
     let members = read_vec(r, 7, read_member)?;
     let call_edges = read_vec(r, 4, read_call_edge)?;
-    let proof = read_proof(r)?;
+    let proof = read_proof(r, true)?;
     let claim_preallocated = read_bool(r)?;
     let claimed_static_bytes = read_opt(r, Reader::uvarint)?;
     Ok(TerminationSccCert {
@@ -187,10 +192,13 @@ fn read_size_edge(r: &mut Reader<'_>) -> Result<TermSizeEdge, CertError> {
     })
 }
 
-fn read_proof(r: &mut Reader<'_>) -> Result<TerminationProofWitness, CertError> {
+fn read_proof(
+    r: &mut Reader<'_>,
+    allow_wrapper: bool,
+) -> Result<TerminationProofWitness, CertError> {
     let offset = r.offset();
     match r.byte()? {
-        0 => Ok(TerminationProofWitness::Acyclic),
+        0 if allow_wrapper => Ok(TerminationProofWitness::Acyclic),
         1 => Ok(TerminationProofWitness::StructuralDescent {
             member_param: r.u32v()?,
         }),
@@ -198,7 +206,7 @@ fn read_proof(r: &mut Reader<'_>) -> Result<TerminationProofWitness, CertError> 
             member_param: r.u32v()?,
             lower_bound: r.int()?,
         }),
-        3 => Ok(TerminationProofWitness::FiniteCombinator {
+        3 if allow_wrapper => Ok(TerminationProofWitness::FiniteCombinator {
             sites: read_vec(r, 2, |r| {
                 Ok(CombinatorSiteWitness {
                     is_finite_receiver: read_bool(r)?,
@@ -206,7 +214,7 @@ fn read_proof(r: &mut Reader<'_>) -> Result<TerminationProofWitness, CertError> 
                 })
             })?,
         }),
-        4 => Ok(TerminationProofWitness::BoundedLoop {
+        4 if allow_wrapper => Ok(TerminationProofWitness::BoundedLoop {
             loops: read_vec(r, 2, read_loop_witness)?,
         }),
         5 => Ok(TerminationProofWitness::LexicographicRank {
@@ -222,10 +230,18 @@ fn read_proof(r: &mut Reader<'_>) -> Result<TerminationProofWitness, CertError> 
                 })
             })?,
         }),
-        7 => Ok(TerminationProofWitness::FuelBounded {
+        7 if allow_wrapper => Ok(TerminationProofWitness::FuelBounded {
             fuel: r.uvarint()?,
             exhaust_atom: read_str(r)?,
         }),
+        8 if allow_wrapper => {
+            let recursion = Box::new(read_proof(r, false)?);
+            let embedded_loops = read_vec(r, 2, read_loop_witness)?;
+            Ok(TerminationProofWitness::RecursiveWithLoops {
+                recursion,
+                embedded_loops,
+            })
+        }
         tag => Err(bad_tag(offset, tag)),
     }
 }

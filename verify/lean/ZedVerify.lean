@@ -716,4 +716,749 @@ def v12 : Problem := ⟨[.int, .rat], [⟨[1, 1], 3⟩], some ⟨[1, 1], 3⟩⟩
 def v12cert : List Step := [.premise 0, .negGoal, .combine 1 0 1 1 none]
 #guard verifyCert v12 v12cert = false
 
+/-!
+## Unified Algebraic DDG `TraceOrderCert` Soundness (`R5-03/ddg-trace-cert`)
+
+Machine-checked soundness proof for the tiny-TCB `TraceOrderCert` verifier
+across all three DDG stratification tiers (`design/01-01`, `design/03-01`,
+`design/03-04`, `design/03-05`, `design/06-04`):
+
+1. **Tier 1 & Tier 2 (`VersionRank`, exact snapshot reads, disjoint writes):**
+   Lexicographic `(epoch, step)` strict precedence eliminates all finite cycles;
+   every versioned read targets a committed snapshot (`verEpoch ≤ dstEpoch` and
+   `srcEpoch = verEpoch`); strictly ascending partition keys are pairwise distinct.
+2. **Tier 3A (`HyperplaneWitness`):** Exact integer dot product `n · d_k ≥ 1`
+   on every dependence vector guarantees every non-empty dependence path has
+   strictly positive net progress (`n · Σ d_k ≥ 1`), ruling out zero-displacement
+   dependence cycles in the `d`-D iteration space.
+3. **Tier 3B (`RecSccCert`):** Strict natural-number rank decrease across every
+   recursive SCC edge rules out both finite recursive cycles and infinite descent.
+4. **Tier 3C (`ScopedStreamCert`):** Top-down scope-peeling topological orders
+   guarantee every non-empty closed stream walk `C` advances at or outside its
+   outermost active wave scope `m(C)` (`Δ(C) > 0`), ruling out both zero-delay
+   cycles and cross-scope cycles whose only delay is erased upon `LeaveScope`.
+-/
+
+/-- Lexicographic `(epoch, step)` version rank matching `zed_zir::VersionRank`. -/
+structure VersionRank where
+  epoch : Nat
+  step  : Nat
+  deriving DecidableEq, Repr
+
+/-- Strict lexicographic order `a < b` on `VersionRank`. -/
+def VersionRank.lt (a b : VersionRank) : Prop :=
+  a.epoch < b.epoch ∨ (a.epoch = b.epoch ∧ a.step < b.step)
+
+/-- Executable boolean strict lexicographic check matching `check_version_rank_order`. -/
+def VersionRank.ltBool (a b : VersionRank) : Bool :=
+  decide (a.epoch < b.epoch) || (decide (a.epoch = b.epoch) && decide (a.step < b.step))
+
+theorem VersionRank.ltBool_eq_true_iff (a b : VersionRank) :
+    a.ltBool b = true ↔ a.lt b := by
+  unfold VersionRank.ltBool VersionRank.lt
+  simp [Bool.or_eq_true, Bool.and_eq_true]
+
+theorem VersionRank.lt_irrefl (a : VersionRank) : ¬ a.lt a := by
+  intro h
+  rcases h with hlt | ⟨_, hlt⟩
+  · exact Nat.lt_irrefl _ hlt
+  · exact Nat.lt_irrefl _ hlt
+
+theorem VersionRank.lt_trans {a b c : VersionRank} (hab : a.lt b) (hbc : b.lt c) : a.lt c := by
+  rcases hab with h1 | ⟨he1, hs1⟩
+  · rcases hbc with h2 | ⟨he2, _⟩
+    · exact Or.inl (Nat.lt_trans h1 h2)
+    · exact Or.inl (he2 ▸ h1)
+  · rcases hbc with h2 | ⟨he2, hs2⟩
+    · exact Or.inl (he1.symm ▸ h2)
+    · exact Or.inr ⟨he1.trans he2, Nat.lt_trans hs1 hs2⟩
+
+/-- Directed DDG dependency edge `src -> dst` in Tier 1 / Tier 2. -/
+structure RankedDdgEdge where
+  src : Nat
+  dst : Nat
+  deriving DecidableEq, Repr
+
+/-- Total lookup into a `VersionRank` assignment table (defaulting to `(0, 0)`). -/
+def getVersionRank (ranks : List VersionRank) (u : Nat) : VersionRank :=
+  match ranks[u]? with
+  | some r => r
+  | none   => ⟨0, 0⟩
+
+/-- Checks that every ranked DDG edge strictly advances `VersionRank`. -/
+def verifyRankEdges (ranks : List VersionRank) (edges : List RankedDdgEdge) : Bool :=
+  edges.all fun e => (getVersionRank ranks e.src).ltBool (getVersionRank ranks e.dst)
+
+/-- Non-empty directed walk in `edges` from `u` to `v`. -/
+inductive IsRankedWalk (edges : List RankedDdgEdge) : Nat → Nat → List RankedDdgEdge → Prop where
+  | single {e : RankedDdgEdge} :
+      e ∈ edges → IsRankedWalk edges e.src e.dst [e]
+  | cons {e : RankedDdgEdge} {v : Nat} {rest : List RankedDdgEdge} :
+      e ∈ edges → IsRankedWalk edges e.dst v rest → IsRankedWalk edges e.src v (e :: rest)
+
+theorem ranked_walk_strict (ranks : List VersionRank) (edges : List RankedDdgEdge)
+    (hOk : verifyRankEdges ranks edges = true) :
+    ∀ {u v w}, IsRankedWalk edges u v w →
+      (getVersionRank ranks u).lt (getVersionRank ranks v) := by
+  have hEdge : ∀ e ∈ edges, (getVersionRank ranks e.src).lt (getVersionRank ranks e.dst) := by
+    intro e he
+    have hb := (List.all_eq_true.mp hOk) e he
+    exact (VersionRank.ltBool_eq_true_iff _ _).mp hb
+  intro u v w hw
+  induction hw with
+  | single he => exact hEdge _ he
+  | cons he _ ih => exact VersionRank.lt_trans (hEdge _ he) ih
+
+/-- Tier 1 & Tier 2 acyclicity: no non-empty closed walk exists under verified `VersionRank`s. -/
+theorem no_ranked_ddg_cycle (ranks : List VersionRank) (edges : List RankedDdgEdge)
+    (hOk : verifyRankEdges ranks edges = true) (u : Nat) (w : List RankedDdgEdge)
+    (hw : IsRankedWalk edges u u w) : False :=
+  VersionRank.lt_irrefl _ (ranked_walk_strict ranks edges hOk hw)
+
+/-- Tier-2 versioned snapshot read obligation. -/
+structure VersionedReadObs where
+  verEpoch : Nat
+  srcEpoch : Nat
+  dstEpoch : Nat
+  deriving DecidableEq, Repr
+
+/-- Executable check for one Tier-2 versioned read (`verEpoch ≤ dstEpoch ∧ srcEpoch = verEpoch`). -/
+def verifyVersionedRead (r : VersionedReadObs) : Bool :=
+  decide (r.verEpoch ≤ r.dstEpoch) && decide (r.srcEpoch = r.verEpoch)
+
+/-- Strictly ascending partition-key sequence with at least 2 distinct keys. -/
+def isStrictlyAscendingAux : List Nat → Bool
+  | []           => true
+  | [_]          => true
+  | a :: b :: xs => decide (a < b) && isStrictlyAscendingAux (b :: xs)
+
+/-- Checks a Tier-2 disjoint-write partition key witness (`len ≥ 2` and strictly ascending). -/
+def verifyDisjointKeys (ks : List Nat) : Bool :=
+  decide (2 ≤ ks.length) && isStrictlyAscendingAux ks
+
+theorem strictly_ascending_aux_lt : ∀ (ks : List Nat), isStrictlyAscendingAux ks = true →
+    ∀ (i j : Nat) (hij : i < j) (hj : j < ks.length),
+    ks[i]'(Nat.lt_trans hij hj) < ks[j]'hj
+  | [], _, _, _, _, hj => absurd hj (Nat.not_lt_zero _)
+  | [_], _, i, j, hij, hj => by
+      simp only [List.length_singleton] at hj
+      omega
+  | a :: b :: rest, h, i, j, hij, hj => by
+      simp only [isStrictlyAscendingAux, Bool.and_eq_true, decide_eq_true_eq] at h
+      rcases h with ⟨hab, hrest⟩
+      cases i with
+      | zero =>
+          cases j with
+          | zero => exact absurd hij (Nat.lt_irrefl 0)
+          | succ j' =>
+              cases j' with
+              | zero => exact hab
+              | succ j'' =>
+                  have hlt := strictly_ascending_aux_lt (b :: rest) hrest 0 (j'' + 1)
+                    (Nat.zero_lt_succ j'') (Nat.lt_of_succ_lt_succ hj)
+                  exact Nat.lt_trans hab hlt
+      | succ i' =>
+          cases j with
+          | zero => exact absurd hij (Nat.not_lt_zero _)
+          | succ j' =>
+              exact strictly_ascending_aux_lt (b :: rest) hrest i' j'
+                (Nat.lt_of_succ_lt_succ hij) (Nat.lt_of_succ_lt_succ hj)
+
+/-- Tier-2 disjoint-write safety: distinct indices carry strictly distinct partition keys. -/
+theorem disjoint_keys_pairwise_ne (ks : List Nat) (hOk : verifyDisjointKeys ks = true)
+    (i j : Nat) (hi : i < ks.length) (hj : j < ks.length) (hne : i ≠ j) :
+    ks[i]'hi ≠ ks[j]'hj := by
+  simp only [verifyDisjointKeys, Bool.and_eq_true, decide_eq_true_eq] at hOk
+  rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
+  · exact Nat.ne_of_lt (strictly_ascending_aux_lt ks hOk.2 i j hlt hj)
+  · exact Nat.ne_of_gt (strictly_ascending_aux_lt ks hOk.2 j i hgt hi)
+
+/-- Exact integer dot product matching `i128` dot products in `trace_order_tier3.rs`. -/
+def dotInt : List Int → List Int → Int
+  | [],      _       => 0
+  | _,       []      => 0
+  | x :: xs, y :: ys => x * y + dotInt xs ys
+
+/-- Componentwise vector addition on `List Int`. -/
+def addVec : List Int → List Int → List Int
+  | [],      _       => []
+  | _,       []      => []
+  | x :: xs, y :: ys => (x + y) :: addVec xs ys
+
+/-- Zero displacement vector of dimension `dim`. -/
+def zeroVec (dim : Nat) : List Int := List.replicate dim 0
+
+/-- Net dependence displacement vector along a finite path `ds`. -/
+def sumVec (dim : Nat) : List (List Int) → List Int
+  | []      => zeroVec dim
+  | d :: ds => addVec d (sumVec dim ds)
+
+theorem dotInt_zeroVec : ∀ (n : List Int), dotInt n (zeroVec n.length) = 0
+  | []      => rfl
+  | x :: xs => by
+      simp only [zeroVec, List.length_cons, List.replicate_succ, dotInt, Int.mul_zero, Int.zero_add]
+      exact dotInt_zeroVec xs
+
+theorem addVec_length : ∀ (u v : List Int), u.length = v.length →
+    (addVec u v).length = u.length
+  | [], [], _ => rfl
+  | _ :: xs, _ :: ys, h => by
+      simp only [List.length_cons] at h ⊢
+      exact congrArg Nat.succ (addVec_length xs ys (Nat.succ.inj h))
+
+theorem sumVec_length (dim : Nat) : ∀ (ds : List (List Int)),
+    (∀ d ∈ ds, d.length = dim) → (sumVec dim ds).length = dim
+  | [], _ => List.length_replicate
+  | d :: ds, h => by
+      have hd : d.length = dim := h d (List.Mem.head _)
+      have hds : (sumVec dim ds).length = dim :=
+        sumVec_length dim ds (fun x hx => h x (List.Mem.tail _ hx))
+      have heq : d.length = (sumVec dim ds).length := hd.trans hds.symm
+      exact (addVec_length d (sumVec dim ds) heq).trans hd
+
+theorem dotInt_addVec : ∀ (n u v : List Int),
+    u.length = n.length → v.length = n.length →
+    dotInt n (addVec u v) = dotInt n u + dotInt n v
+  | [], [], [], _, _ => rfl
+  | x :: xs, a :: as, b :: bs, hu, hv => by
+      simp only [List.length_cons] at hu hv
+      have ih := dotInt_addVec xs as bs (Nat.succ.inj hu) (Nat.succ.inj hv)
+      simp only [addVec, dotInt, ih]
+      have hdist : x * (a + b) = x * a + x * b := Int.mul_add x a b
+      omega
+
+/-- Tier-3A generalized `d`-D hyperplane wavefront schedule witness. -/
+structure HyperplaneSchedule where
+  normal : List Int
+  deps   : List (List Int)
+  deriving DecidableEq, Repr
+
+/-- Executable hyperplane wavefront verifier matching `verify_single_hyperplane`. -/
+def verifyHyperplane (hp : HyperplaneSchedule) : Bool :=
+  decide (0 < hp.normal.length) &&
+  decide (!hp.deps.isEmpty) &&
+  hp.deps.all fun d => decide (d.length = hp.normal.length) && decide (1 ≤ dotInt hp.normal d)
+
+theorem dotInt_sumVec_ge_len (n : List Int) : ∀ (ds : List (List Int)),
+    (∀ d ∈ ds, d.length = n.length ∧ 1 ≤ dotInt n d) →
+    (ds.length : Int) ≤ dotInt n (sumVec n.length ds)
+  | [], _ => by
+      simp [sumVec, dotInt_zeroVec]
+  | d :: ds, h => by
+      have hd := h d (List.Mem.head _)
+      have htail : ∀ x ∈ ds, x.length = n.length ∧ 1 ≤ dotInt n x :=
+        fun x hx => h x (List.Mem.tail _ hx)
+      have ih := dotInt_sumVec_ge_len n ds htail
+      have hsumLen : (sumVec n.length ds).length = n.length :=
+        sumVec_length n.length ds (fun x hx => (htail x hx).1)
+      have hlin := dotInt_addVec n d (sumVec n.length ds) hd.1 hsumLen
+      simp only [sumVec, List.length_cons]
+      omega
+
+/-- Tier-3A wavefront progress: every non-empty dependence path has strictly positive
+    projection `n · Σ d_k ≥ 1` and therefore non-zero net displacement. -/
+theorem hyperplane_path_positive (hp : HyperplaneSchedule) (hOk : verifyHyperplane hp = true)
+    (ds : List (List Int)) (hne : ds ≠ []) (hmem : ∀ d ∈ ds, d ∈ hp.deps) :
+    1 ≤ dotInt hp.normal (sumVec hp.normal.length ds) ∧
+    sumVec hp.normal.length ds ≠ zeroVec hp.normal.length := by
+  simp only [verifyHyperplane, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hOk
+  have hall : ∀ d ∈ ds, d.length = hp.normal.length ∧ 1 ≤ dotInt hp.normal d := by
+    intro d hd
+    have h := hOk.2 d (hmem d hd)
+    exact h
+  have hge := dotInt_sumVec_ge_len hp.normal ds hall
+  have hlenPos : 1 ≤ (ds.length : Int) := by
+    cases ds with
+    | nil => exact absurd rfl hne
+    | cons _ _ => simp; omega
+  have hpos : 1 ≤ dotInt hp.normal (sumVec hp.normal.length ds) := Int.le_trans hlenPos hge
+  refine ⟨hpos, ?_⟩
+  intro hzero
+  rw [hzero, dotInt_zeroVec] at hpos
+  omega
+
+/-- Tier-3B recursive SCC call edge `caller -> callee`. -/
+structure RecCallEdge where
+  caller : Nat
+  callee : Nat
+  deriving DecidableEq, Repr
+
+/-- Tier-3B recursive SCC rank certificate (`rank[callee] < rank[caller]`). -/
+structure RecSccCert where
+  rankOf : List Nat
+  edges  : List RecCallEdge
+  deriving DecidableEq, Repr
+
+/-- Total lookup of a node's natural-number termination rank. -/
+def getNatRank (ranks : List Nat) (u : Nat) : Nat :=
+  match ranks[u]? with
+  | some r => r
+  | none   => 0
+
+/-- Executable recursive SCC strict-descent verifier. -/
+def verifyRecScc (rc : RecSccCert) : Bool :=
+  rc.edges.all fun e => decide (getNatRank rc.rankOf e.callee < getNatRank rc.rankOf e.caller)
+
+/-- Non-empty directed call walk in a recursive SCC. -/
+inductive IsRecWalk (edges : List RecCallEdge) : Nat → Nat → List RecCallEdge → Prop where
+  | single {e : RecCallEdge} :
+      e ∈ edges → IsRecWalk edges e.caller e.callee [e]
+  | cons {e : RecCallEdge} {v : Nat} {rest : List RecCallEdge} :
+      e ∈ edges → IsRecWalk edges e.callee v rest → IsRecWalk edges e.caller v (e :: rest)
+
+theorem rec_walk_strict_drop (rc : RecSccCert) (hOk : verifyRecScc rc = true) :
+    ∀ {u v w}, IsRecWalk rc.edges u v w →
+      getNatRank rc.rankOf v < getNatRank rc.rankOf u := by
+  have hEdge : ∀ e ∈ rc.edges, getNatRank rc.rankOf e.callee < getNatRank rc.rankOf e.caller := by
+    intro e he
+    have hb := (List.all_eq_true.mp hOk) e he
+    exact of_decide_eq_true hb
+  intro u v w hw
+  induction hw with
+  | single he => exact hEdge _ he
+  | cons he _ ih => exact Nat.lt_trans ih (hEdge _ he)
+
+/-- Tier-3B recursive acyclicity: no non-empty closed recursive call walk exists. -/
+theorem no_rec_scc_cycle (rc : RecSccCert) (hOk : verifyRecScc rc = true)
+    (u : Nat) (w : List RecCallEdge) (hw : IsRecWalk rc.edges u u w) : False :=
+  Nat.lt_irrefl _ (rec_walk_strict_drop rc hOk hw)
+
+/-- Tier-3B well-foundedness of the induced recursive descent order (no infinite call chain). -/
+theorem rec_rank_well_founded (ranks : List Nat) :
+    WellFounded (fun v u => getNatRank ranks v < getNatRank ranks u) :=
+  InvImage.wf (getNatRank ranks) Nat.lt_wfRel.wf
+
+/-- Tier-3C scoped stream edge with wave-scope depths and optional positive delay/feedback scope. -/
+structure ScopedStreamEdge where
+  src      : Nat
+  dst      : Nat
+  srcScope : Nat
+  dstScope : Nat
+  delayAt  : Option Nat
+  deriving DecidableEq, Repr
+
+/-- Returns `true` iff `e` survives peeling at wave scope level `k`.
+    Delays at inner scopes `s > k` are erased on `LeaveScope` and therefore survive! -/
+def edgeSurvivesLevel (k : Nat) (e : ScopedStreamEdge) : Bool :=
+  match e.delayAt with
+  | some s => decide (k < s)
+  | none   => true
+
+/-- Tier-3C top-down scope-peeling certificate for a scoped cyclic `StreamPlan`. -/
+structure ScopedStreamCert where
+  maxScope   : Nat
+  edges      : List ScopedStreamEdge
+  layerRanks : List (List Nat)
+  deriving DecidableEq, Repr
+
+/-- Total lookup of topological rank for node `u` at scope peeling level `k`. -/
+def getLayerRank (layerRanks : List (List Nat)) (k u : Nat) : Nat :=
+  match layerRanks[k]? with
+  | some tbl => getNatRank tbl u
+  | none     => 0
+
+/-- Checks all edges at one peeling scope level `k` (condensed-SCC topological order):
+    every surviving edge at depth `≥ k` is weakly monotone (`rank src ≤ rank dst`), and
+    every surviving edge leaving scope `k` (`srcScope = k`) strictly advances rank! -/
+def verifyStreamLevel (sc : ScopedStreamCert) (k : Nat) : Bool :=
+  sc.edges.all fun e =>
+    if decide (k ≤ e.srcScope) && decide (k ≤ e.dstScope) && edgeSurvivesLevel k e then
+      if decide (e.srcScope = k) then
+        decide (getLayerRank sc.layerRanks k e.src < getLayerRank sc.layerRanks k e.dst)
+      else
+        decide (getLayerRank sc.layerRanks k e.src ≤ getLayerRank sc.layerRanks k e.dst)
+    else
+      true
+
+/-- Executable verifier for balanced scope bounds and top-down peeling at every `k ≤ maxScope`. -/
+def verifyScopedStream (sc : ScopedStreamCert) : Bool :=
+  let scopeValid := sc.edges.all fun e =>
+    decide (e.srcScope ≤ sc.maxScope) &&
+    decide (e.dstScope ≤ sc.maxScope) &&
+    decide (e.dstScope ≤ e.srcScope + 1) &&
+    decide (e.srcScope ≤ e.dstScope + 1) &&
+    match e.delayAt with
+    | some s => decide (s ≤ e.srcScope) && decide (s ≤ e.dstScope)
+    | none   => true
+  let levelsValid := (List.range (sc.maxScope + 1)).all fun k => verifyStreamLevel sc k
+  scopeValid && levelsValid
+
+/-- Non-empty directed walk in a scoped stream graph tracking start/end nodes and scopes. -/
+inductive IsStreamWalk (edges : List ScopedStreamEdge) :
+    Nat → Nat → Nat → Nat → List ScopedStreamEdge → Prop where
+  | single {e : ScopedStreamEdge} :
+      e ∈ edges → IsStreamWalk edges e.src e.srcScope e.dst e.dstScope [e]
+  | cons {e : ScopedStreamEdge} {v sv : Nat} {rest : List ScopedStreamEdge} :
+      e ∈ edges → IsStreamWalk edges e.dst e.dstScope v sv rest →
+      IsStreamWalk edges e.src e.srcScope v sv (e :: rest)
+
+/-- Outermost active wave scope `m(C)` along a non-empty stream walk. -/
+def walkMinScope : List ScopedStreamEdge → Nat
+  | []        => 0
+  | [e]       => e.srcScope
+  | e :: rest => Nat.min e.srcScope (walkMinScope rest)
+
+/-- Strict Naiad/DBSP cycle progress `Δ(C) > 0` at the outermost active scope `m(C)`. -/
+def walkHasOuterProgress (ws : List ScopedStreamEdge) : Prop :=
+  ∃ e ∈ ws, ∃ s, e.delayAt = some s ∧ s ≤ walkMinScope ws
+
+theorem walkMinScope_le_srcScope : ∀ {ws : List ScopedStreamEdge} {e : ScopedStreamEdge},
+    e ∈ ws → walkMinScope ws ≤ e.srcScope
+  | [], _, h => absurd h (by simp)
+  | [x], e, h => by
+      simp only [List.mem_singleton] at h
+      subst h
+      exact Nat.le_refl _
+  | x :: y :: rest, e, h => by
+      simp only [walkMinScope]
+      cases h with
+      | head => exact Nat.min_le_left _ _
+      | tail _ htail =>
+          exact Nat.le_trans (Nat.min_le_right _ _)
+            (walkMinScope_le_srcScope (ws := y :: rest) htail)
+
+theorem walkMinScope_le_maxScope (sc : ScopedStreamCert)
+    (hScope : ∀ e ∈ sc.edges, e.srcScope ≤ sc.maxScope) :
+    ∀ {u su v sv ws}, IsStreamWalk sc.edges u su v sv ws → walkMinScope ws ≤ sc.maxScope := by
+  intro u su v sv ws hw
+  induction hw with
+  | single he => exact hScope _ he
+  | cons he _ ih =>
+      cases ‹List ScopedStreamEdge› with
+      | nil => exact hScope _ he
+      | cons _ _ => exact Nat.le_trans (Nat.min_le_left _ _) (hScope _ he)
+
+theorem walk_start_scope_ge_min :
+    ∀ {edges u su v sv ws}, IsStreamWalk edges u su v sv ws → walkMinScope ws ≤ su := by
+  intro edges u su v sv ws hw
+  cases hw with
+  | single => exact Nat.le_refl _
+  | cons he hrest =>
+      exact walkMinScope_le_srcScope (List.Mem.head _)
+
+theorem stream_walk_head_scope {edges : List ScopedStreamEdge} :
+    ∀ {u su v sv ws}, IsStreamWalk edges u su v sv ws → ∃ e ∈ ws, e.srcScope = su := by
+  intro u su v sv ws hw
+  cases hw with
+  | @single e0 _ => exact ⟨e0, List.Mem.head _, rfl⟩
+  | @cons e0 _ _ _ _ _ => exact ⟨e0, List.Mem.head _, rfl⟩
+
+theorem stream_walk_ne_nil {edges : List ScopedStreamEdge} :
+    ∀ {u su v sv ws}, IsStreamWalk edges u su v sv ws → ws ≠ [] := by
+  intro u su v sv ws hw
+  cases hw with
+  | single => simp
+  | cons => simp
+
+theorem walk_all_scopes_ge_bound {edges : List ScopedStreamEdge} {m : Nat} :
+    ∀ {u su v sv ws}, IsStreamWalk edges u su v sv ws →
+      m ≤ sv → (∀ e ∈ ws, m ≤ e.srcScope) →
+      ∀ e ∈ ws, m ≤ e.srcScope ∧ m ≤ e.dstScope := by
+  intro u su v sv ws hw hEnd hSrc
+  induction hw with
+  | single he =>
+      intro x hx
+      simp only [List.mem_singleton] at hx
+      subst hx
+      exact ⟨hSrc _ (List.Mem.head _), hEnd⟩
+  | cons he hrest ih =>
+      rename_i e0 v0 sv0 rest
+      intro x hx
+      cases hx with
+      | head =>
+          rcases stream_walk_head_scope hrest with ⟨e1, he1, he1s⟩
+          have hNextSrc : m ≤ e0.dstScope := he1s ▸ hSrc e1 (List.Mem.tail _ he1)
+          exact ⟨hSrc _ (List.Mem.head _), hNextSrc⟩
+      | tail _ htail =>
+          exact ih hEnd (fun y hy => hSrc y (List.Mem.tail _ hy)) x htail
+
+theorem walkMinScope_attained : ∀ {ws : List ScopedStreamEdge},
+    ws ≠ [] → ∃ e ∈ ws, e.srcScope = walkMinScope ws
+  | [], h => absurd rfl h
+  | [x], _ => ⟨x, List.Mem.head _, rfl⟩
+  | x :: y :: rest, _ => by
+      simp only [walkMinScope]
+      cases Nat.le_total x.srcScope (walkMinScope (y :: rest)) with
+      | inl hle =>
+          refine ⟨x, List.Mem.head _, ?_⟩
+          exact (Nat.min_eq_left hle).symm
+      | inr hle =>
+          rcases walkMinScope_attained (ws := y :: rest) (by simp) with ⟨e, he, hEq⟩
+          refine ⟨e, List.Mem.tail _ he, ?_⟩
+          exact hEq.trans (Nat.min_eq_right hle).symm
+
+theorem stream_walk_layer_rank_le (sc : ScopedStreamCert) (k : Nat)
+    (hLvl : verifyStreamLevel sc k = true) :
+    ∀ {u su v sv ws}, IsStreamWalk sc.edges u su v sv ws →
+      (∀ e ∈ ws, k ≤ e.srcScope ∧ k ≤ e.dstScope ∧ edgeSurvivesLevel k e = true) →
+      getLayerRank sc.layerRanks k u ≤ getLayerRank sc.layerRanks k v := by
+  intro u su v sv ws hw hSurv
+  induction hw with
+  | single he =>
+      rename_i e0
+      have h1 := hSurv e0 (List.Mem.head _)
+      have hall := (List.all_eq_true.mp hLvl) e0 he
+      have hcond : (decide (k ≤ e0.srcScope) && decide (k ≤ e0.dstScope) && edgeSurvivesLevel k e0) = true := by
+        simp [h1.1, h1.2.1, h1.2.2]
+      simp only [hcond, ↓reduceIte] at hall
+      by_cases heq : e0.srcScope = k
+      · simp only [heq, decide_true, ↓reduceIte, decide_eq_true_eq] at hall
+        exact Nat.le_of_lt hall
+      · simp only [heq, decide_false, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at hall
+        exact hall
+  | cons he hrest ih =>
+      rename_i e0 v0 sv0 rest
+      have h1 := hSurv e0 (List.Mem.head _)
+      have hall := (List.all_eq_true.mp hLvl) e0 he
+      have hcond : (decide (k ≤ e0.srcScope) && decide (k ≤ e0.dstScope) && edgeSurvivesLevel k e0) = true := by
+        simp [h1.1, h1.2.1, h1.2.2]
+      simp only [hcond, ↓reduceIte] at hall
+      have hstep : getLayerRank sc.layerRanks k e0.src ≤ getLayerRank sc.layerRanks k e0.dst := by
+        by_cases heq : e0.srcScope = k
+        · simp only [heq, decide_true, ↓reduceIte, decide_eq_true_eq] at hall
+          exact Nat.le_of_lt hall
+        · simp only [heq, decide_false, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at hall
+          exact hall
+      exact Nat.le_trans hstep (ih (fun y hy => hSurv y (List.Mem.tail _ hy)))
+
+theorem stream_walk_layer_rank_strict (sc : ScopedStreamCert) (k : Nat)
+    (hLvl : verifyStreamLevel sc k = true) :
+    ∀ {u su v sv ws}, IsStreamWalk sc.edges u su v sv ws →
+      (∀ e ∈ ws, k ≤ e.srcScope ∧ k ≤ e.dstScope ∧ edgeSurvivesLevel k e = true) →
+      (∃ e ∈ ws, e.srcScope = k) →
+      getLayerRank sc.layerRanks k u < getLayerRank sc.layerRanks k v := by
+  intro u su v sv ws hw hSurv hAtt
+  induction hw with
+  | single he =>
+      rcases hAtt with ⟨x, hx, hxk⟩
+      simp only [List.mem_singleton] at hx
+      subst hx
+      have h1 := hSurv x (List.Mem.head _)
+      have hall := (List.all_eq_true.mp hLvl) x he
+      have hcond : (decide (k ≤ x.srcScope) && decide (k ≤ x.dstScope) && edgeSurvivesLevel k x) = true := by
+        simp [h1.1, h1.2.1, h1.2.2]
+      simp only [hcond, ↓reduceIte] at hall
+      simp only [hxk, decide_true, ↓reduceIte, decide_eq_true_eq] at hall
+      exact hall
+  | cons he hrest ih =>
+      rename_i e0 v0 sv0 rest
+      have h1 := hSurv e0 (List.Mem.head _)
+      have hTailSurv : ∀ y ∈ rest, k ≤ y.srcScope ∧ k ≤ y.dstScope ∧ edgeSurvivesLevel k y = true :=
+        fun y hy => hSurv y (List.Mem.tail _ hy)
+      have hall := (List.all_eq_true.mp hLvl) e0 he
+      have hcond : (decide (k ≤ e0.srcScope) && decide (k ≤ e0.dstScope) && edgeSurvivesLevel k e0) = true := by
+        simp [h1.1, h1.2.1, h1.2.2]
+      simp only [hcond, ↓reduceIte] at hall
+      rcases hAtt with ⟨x, hx, hxk⟩
+      cases hx with
+      | head =>
+          simp only [hxk, decide_true, ↓reduceIte, decide_eq_true_eq] at hall
+          have hle := stream_walk_layer_rank_le sc k hLvl hrest hTailSurv
+          exact Nat.lt_of_lt_of_le hall hle
+      | tail _ htail =>
+          have hstep : getLayerRank sc.layerRanks k e0.src ≤ getLayerRank sc.layerRanks k e0.dst := by
+            by_cases heq : e0.srcScope = k
+            · simp only [heq, decide_true, ↓reduceIte, decide_eq_true_eq] at hall
+              exact Nat.le_of_lt hall
+            · simp only [heq, decide_false, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at hall
+              exact hall
+          exact Nat.lt_of_le_of_lt hstep (ih hTailSurv ⟨x, htail, hxk⟩)
+
+/-- Tier-3C scoped wave cycle progress theorem: every non-empty closed walk `C` in a
+    verified `ScopedStreamCert` satisfies `Δ(C) > 0` at its outermost active scope `m(C)`. -/
+theorem scoped_stream_cycle_progress (sc : ScopedStreamCert)
+    (hOk : verifyScopedStream sc = true)
+    (u su : Nat) (ws : List ScopedStreamEdge)
+    (hw : IsStreamWalk sc.edges u su u su ws) :
+    walkHasOuterProgress ws := by
+  simp only [verifyScopedStream, Bool.and_eq_true, List.all_eq_true] at hOk
+  rcases hOk with ⟨hScopeAll, hLevelsAll⟩
+  have hMaxScope : ∀ e ∈ sc.edges, e.srcScope ≤ sc.maxScope := by
+    intro e he
+    have h := hScopeAll e he
+    simp only [decide_eq_true_eq] at h
+    exact h.1.1.1.1
+  let m := walkMinScope ws
+  have hmLeMax : m ≤ sc.maxScope := walkMinScope_le_maxScope sc hMaxScope hw
+  have hmInRange : m ∈ List.range (sc.maxScope + 1) :=
+    List.mem_range.mpr (Nat.lt_succ_of_le hmLeMax)
+  have hLvl : verifyStreamLevel sc m = true := hLevelsAll m hmInRange
+  have hStartGe : m ≤ su := walk_start_scope_ge_min hw
+  have hAllScopes : ∀ e ∈ ws, m ≤ e.srcScope ∧ m ≤ e.dstScope :=
+    walk_all_scopes_ge_bound hw hStartGe (fun e he => walkMinScope_le_srcScope he)
+  have hNe : ws ≠ [] := stream_walk_ne_nil hw
+  have hAtt : ∃ e ∈ ws, e.srcScope = m := walkMinScope_attained hNe
+  cases hCheck : ws.any (fun e => !edgeSurvivesLevel m e) with
+  | true =>
+      rcases List.any_eq_true.mp hCheck with ⟨e, he, hnot⟩
+      cases hdel : e.delayAt with
+      | none => simp [edgeSurvivesLevel, hdel] at hnot
+      | some s =>
+          simp only [edgeSurvivesLevel, hdel, Bool.not_eq_true', decide_eq_false_iff_not,
+            Nat.not_lt] at hnot
+          exact ⟨e, he, s, hdel, hnot⟩
+  | false =>
+      exfalso
+      have hSurv : ∀ e ∈ ws, m ≤ e.srcScope ∧ m ≤ e.dstScope ∧ edgeSurvivesLevel m e = true := by
+        intro e he
+        refine ⟨(hAllScopes e he).1, (hAllScopes e he).2, ?_⟩
+        cases hval : edgeSurvivesLevel m e with
+        | true => rfl
+        | false =>
+            have hany : ws.any (fun x => !edgeSurvivesLevel m x) = true :=
+              List.any_eq_true.mpr ⟨e, he, by simp [hval]⟩
+            rw [hCheck] at hany
+            exact Bool.noConfusion hany
+      exact Nat.lt_irrefl _ (stream_walk_layer_rank_strict sc m hLvl hw hSurv hAtt)
+
+/-- Unified tiny-TCB certificate model spanning DDG Tiers 1, 2, and 3. -/
+structure TraceOrderCertModel where
+  versionRanks    : List VersionRank
+  rankEdges       : List RankedDdgEdge
+  versionedReads  : List VersionedReadObs
+  disjointSets    : List (List Nat)
+  hyperplanes     : List HyperplaneSchedule
+  recSccs         : List RecSccCert
+  streamPlans     : List ScopedStreamCert
+
+/-- Executable tiny-TCB verifier for `TraceOrderCertModel`. -/
+def verifyTraceOrderCert (m : TraceOrderCertModel) : Bool :=
+  verifyRankEdges m.versionRanks m.rankEdges &&
+  m.versionedReads.all verifyVersionedRead &&
+  m.disjointSets.all verifyDisjointKeys &&
+  m.hyperplanes.all verifyHyperplane &&
+  m.recSccs.all verifyRecScc &&
+  m.streamPlans.all verifyScopedStream
+
+/-- Combined algebraic trace-acyclicity and exact version-binding soundness property
+    across all three DDG stratification tiers. -/
+structure TraceOrderSound (m : TraceOrderCertModel) : Prop where
+  /-- Tier 1 & Tier 2: no finite cycle in the ranked DDG dependency graph. -/
+  tier12_acyclic :
+    ∀ u w, IsRankedWalk m.rankEdges u u w → False
+  /-- Tier 2: every versioned read targets a committed snapshot epoch matching its source. -/
+  tier2_versioned_reads :
+    ∀ r ∈ m.versionedReads, r.verEpoch ≤ r.dstEpoch ∧ r.srcEpoch = r.verEpoch
+  /-- Tier 2: every disjoint-write partition assigns strictly distinct keys to distinct writers. -/
+  tier2_disjoint_writes :
+    ∀ ks ∈ m.disjointSets, ∀ i j (hi : i < ks.length) (hj : j < ks.length),
+      i ≠ j → ks[i]'hi ≠ ks[j]'hj
+  /-- Tier 3A: every hyperplane wavefront schedule makes strictly positive progress along
+      every non-empty dependence path (ruling out zero-displacement dependence cycles). -/
+  tier3_hyperplane_progress :
+    ∀ hp ∈ m.hyperplanes, ∀ ds, ds ≠ [] → (∀ d ∈ ds, d ∈ hp.deps) →
+      1 ≤ dotInt hp.normal (sumVec hp.normal.length ds) ∧
+      sumVec hp.normal.length ds ≠ zeroVec hp.normal.length
+  /-- Tier 3B: every recursive SCC admits neither a finite recursive cycle nor an infinite
+      descending call chain. -/
+  tier3_rec_well_founded :
+    ∀ rc ∈ m.recSccs,
+      (∀ u w, IsRecWalk rc.edges u u w → False) ∧
+      WellFounded (fun v u => getNatRank rc.rankOf v < getNatRank rc.rankOf u)
+  /-- Tier 3C: every non-empty closed stream walk `C` in every attached stream plan satisfies
+      `Δ(C) > 0` at its outermost active wave scope `m(C)`. -/
+  tier3_stream_cycle_progress :
+    ∀ sc ∈ m.streamPlans, ∀ u su ws,
+      IsStreamWalk sc.edges u su u su ws → walkHasOuterProgress ws
+
+/-- **Master Soundness Theorem (`ZedVerify.sound_trace_order_cert`):**
+    Any DDG certificate accepted by `verifyTraceOrderCert` is unconditionally
+    trace-acyclic and version-sound across Tiers 1, 2, and 3. -/
+theorem sound_trace_order_cert (m : TraceOrderCertModel)
+    (hOk : verifyTraceOrderCert m = true) :
+    TraceOrderSound m := by
+  simp only [verifyTraceOrderCert, Bool.and_eq_true] at hOk
+  rcases hOk with ⟨⟨⟨⟨⟨hRank, hReads⟩, hDisj⟩, hHyp⟩, hRec⟩, hStream⟩
+  refine
+    { tier12_acyclic := no_ranked_ddg_cycle m.versionRanks m.rankEdges hRank
+      tier2_versioned_reads := ?_
+      tier2_disjoint_writes := ?_
+      tier3_hyperplane_progress := ?_
+      tier3_rec_well_founded := ?_
+      tier3_stream_cycle_progress := ?_ }
+  · intro r hr
+    have h := (List.all_eq_true.mp hReads) r hr
+    simp only [verifyVersionedRead, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact h
+  · intro ks hks i j hi hj hne
+    exact disjoint_keys_pairwise_ne ks ((List.all_eq_true.mp hDisj) ks hks) i j hi hj hne
+  · intro hp hhp ds hne hmem
+    exact hyperplane_path_positive hp ((List.all_eq_true.mp hHyp) hp hhp) ds hne hmem
+  · intro rc hrc
+    have h := (List.all_eq_true.mp hRec) rc hrc
+    exact ⟨no_rec_scc_cycle rc h, rec_rank_well_founded rc.rankOf⟩
+  · intro sc hsc u su ws hw
+    exact scoped_stream_cycle_progress sc ((List.all_eq_true.mp hStream) sc hsc) u su ws hw
+
+-- Axiom audit: `sound_trace_order_cert` uses only standard Lean core axioms (zero `sorryAx`).
+/--
+info: 'ZedVerify.sound_trace_order_cert' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms sound_trace_order_cert
+
+/-! ### Conformance Vectors for `verifyTraceOrderCert` (`T1`–`T8`) -/
+
+/-- T1 (accept): full Tier 1 + Tier 2 + Tier 3 certificate (including cyclic Delay + nested fix). -/
+def t1Cert : TraceOrderCertModel :=
+  { versionRanks   := [⟨0, 0⟩, ⟨0, 1⟩, ⟨1, 0⟩, ⟨1, 2⟩]
+    rankEdges      := [⟨0, 1⟩, ⟨1, 2⟩, ⟨2, 3⟩]
+    versionedReads := [⟨0, 0, 1⟩, ⟨1, 1, 1⟩]
+    disjointSets   := [[1, 3, 7]]
+    hyperplanes    := [⟨[1, 1], [[1, 0], [0, 1], [1, 1]]⟩]
+    recSccs        := [⟨[10, 5, 1], [⟨0, 1⟩, ⟨1, 2⟩]⟩]
+    streamPlans    :=
+      [⟨1,
+        [⟨0, 1, 0, 0, none⟩,
+         ⟨1, 2, 0, 1, none⟩,
+         ⟨2, 3, 1, 1, some 1⟩,
+         ⟨3, 2, 1, 1, some 1⟩,
+         ⟨3, 4, 1, 0, none⟩,
+         ⟨4, 1, 0, 0, some 0⟩],
+        [[0, 1, 2, 2, 3], [0, 0, 1, 2, 0]]⟩] }
+#guard verifyTraceOrderCert t1Cert = true
+
+/-- T2 (reject): backward `VersionRank` edge in Tier 1/2. -/
+def t2BadRank : TraceOrderCertModel :=
+  { t1Cert with rankEdges := [⟨0, 1⟩, ⟨2, 1⟩] }
+#guard verifyTraceOrderCert t2BadRank = false
+
+/-- T3 (reject): Tier-2 future snapshot read (`verEpoch > dstEpoch`). -/
+def t3FutureRead : TraceOrderCertModel :=
+  { t1Cert with versionedReads := [⟨2, 2, 1⟩] }
+#guard verifyTraceOrderCert t3FutureRead = false
+
+/-- T4 (reject): Tier-2 disjoint-write witness with duplicate partition key. -/
+def t4DupDisjoint : TraceOrderCertModel :=
+  { t1Cert with disjointSets := [[1, 3, 3]] }
+#guard verifyTraceOrderCert t4DupDisjoint = false
+
+/-- T5 (reject): Tier-3A hyperplane wavefront with orthogonal dependence (`n · d = 0`). -/
+def t5ZeroDot : TraceOrderCertModel :=
+  { t1Cert with hyperplanes := [⟨[1, -1], [[1, 1]]⟩] }
+#guard verifyTraceOrderCert t5ZeroDot = false
+
+/-- T6 (reject): Tier-3B recursive SCC edge without strict rank decrease. -/
+def t6BadRec : TraceOrderCertModel :=
+  { t1Cert with recSccs := [⟨[5, 5], [⟨0, 1⟩]⟩] }
+#guard verifyTraceOrderCert t6BadRec = false
+
+/-- T7 (reject): Tier-3C zero-delay stream cycle at scope 0. -/
+def t7ZeroDelayCycle : TraceOrderCertModel :=
+  { t1Cert with
+    streamPlans := [⟨0, [⟨0, 1, 0, 0, none⟩, ⟨1, 0, 0, 0, none⟩], [[0, 1]]⟩] }
+#guard verifyTraceOrderCert t7ZeroDelayCycle = false
+
+/-- T8 (reject): Tier-3C cross-scope cycle whose only delay is an inner `NestedFixFeedback`
+    at scope 1 (erased upon `LeaveScope` back to scope 0 -> `Δ(C) = 0` at `m(C) = 0`). -/
+def t8ErasedInnerDelay : TraceOrderCertModel :=
+  { t1Cert with
+    streamPlans :=
+      [⟨1,
+        [⟨0, 1, 0, 1, none⟩,
+         ⟨1, 2, 1, 1, some 1⟩,
+         ⟨2, 0, 1, 0, none⟩],
+        [[0, 1, 2], [0, 1, 2]]⟩] }
+#guard verifyTraceOrderCert t8ErasedInnerDelay = false
+
 end ZedVerify

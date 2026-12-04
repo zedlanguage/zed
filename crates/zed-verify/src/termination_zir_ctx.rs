@@ -110,6 +110,7 @@ impl<'a> ZirTerminationContext<'a> {
         cert: &TerminationCert,
     ) -> Result<VerifiedTerminationReport, TerminationVerifyError> {
         self.verify_cert_internal(cert, None, None, None)
+            .map(|(rep, _)| rep)
     }
 
     /// Verifies `cert` against this ZIR module AND cross-checks every external
@@ -124,6 +125,17 @@ impl<'a> ZirTerminationContext<'a> {
         cert: &TerminationCert,
         callees: &VerifiedCalleeContext,
     ) -> Result<VerifiedTerminationReport, TerminationVerifyError> {
+        self.verify_cert_internal(cert, None, Some(callees), None)
+            .map(|(rep, _)| rep)
+    }
+
+    /// Verifies `cert` against this ZIR module with `callees` and returns both the
+    /// verification report and the resolved verified member [`FuncId`] set.
+    pub(crate) fn verify_cert_with_callees_and_members(
+        &self,
+        cert: &TerminationCert,
+        callees: &VerifiedCalleeContext,
+    ) -> Result<(VerifiedTerminationReport, FastHashSet<FuncId>), TerminationVerifyError> {
         self.verify_cert_internal(cert, None, Some(callees), None)
     }
 
@@ -148,6 +160,7 @@ impl<'a> ZirTerminationContext<'a> {
             Some(callees),
             Some(known_user_funcs),
         )
+        .map(|(rep, _)| rep)
     }
 
     fn verify_cert_internal(
@@ -156,7 +169,7 @@ impl<'a> ZirTerminationContext<'a> {
         explicit_fids: Option<&[FuncId]>,
         callees: Option<&VerifiedCalleeContext>,
         known_user_funcs: Option<&FastHashSet<FuncId>>,
-    ) -> Result<VerifiedTerminationReport, TerminationVerifyError> {
+    ) -> Result<(VerifiedTerminationReport, FastHashSet<FuncId>), TerminationVerifyError> {
         let report = verify_termination_cert(cert)?;
         let (member_bodies, func_to_member) = match explicit_fids {
             Some(fids) => self.resolve_explicit_funcs(&cert.scc, fids)?,
@@ -176,7 +189,8 @@ impl<'a> ZirTerminationContext<'a> {
         )?;
         verify_proof_thetas(&cert.scc, &facts, euler_calls)?;
         verify_call_edges_against_zir(&cert.scc, &facts)?;
-        Ok(report)
+        let verified_fids = func_to_member.keys().copied().collect();
+        Ok((report, verified_fids))
     }
 
     fn resolve_named_funcs(
@@ -268,7 +282,11 @@ impl<'a> ZirTerminationContext<'a> {
         known_user_funcs: Option<&FastHashSet<FuncId>>,
     ) -> Result<usize, TerminationVerifyError> {
         let mut euler_calls = 0usize;
-        let is_combinator = matches!(scc.proof, TerminationProofWitness::FiniteCombinator { .. });
+        let allows_euler = matches!(
+            scc.proof,
+            TerminationProofWitness::FiniteCombinator { .. }
+                | TerminationProofWitness::RecursiveWithLoops { .. }
+        );
         for (m, f) in scc.members.iter().zip(facts.iter()) {
             if f.has_indirect_call && !m.has_indirect_call {
                 return Err(TerminationVerifyError::ZirBindingMismatch {
@@ -290,7 +308,7 @@ impl<'a> ZirTerminationContext<'a> {
             }
             for &ext_fid in &f.ext_callees {
                 if !scc.claim_preallocated
-                    && is_combinator
+                    && allows_euler
                     && let Some(user_fids) = known_user_funcs
                     && is_verified_euler_driver(self.module, ext_fid, self.interner, user_fids)
                 {

@@ -242,6 +242,11 @@ pub enum TerminationVerifyError {
     /// `FuelBounded` specifies an empty exhaustion atom name.
     #[error("FuelBounded requires a non-empty exhaustion atom name")]
     EmptyExhaustAtom,
+    /// `RecursiveWithLoops` wraps a non-recursive proof witness as its base proof.
+    #[error(
+        "RecursiveWithLoops requires StructuralDescent, NumericDescent, LexicographicRank, or ExplicitMeasure as its base proof"
+    )]
+    InvalidRecursiveWithLoopsBase,
     /// `@preallocated` / `StaticBytes` rejected because member allocates on heap.
     #[error("preallocated obligation violated: member {member_idx} performs heap allocation")]
     PreallocatedHeapAlloc {

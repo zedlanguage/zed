@@ -339,6 +339,16 @@ pub enum TerminationProofWitness {
         /// Exhaustion atom name (non-empty, e.g. `"fuelExhausted"`).
         exhaust_atom: String,
     },
+    /// Joint recursive-SCC proof paired with verified loop witnesses grounding every
+    /// embedded `NodeKind::Theta` (or compiler-synthesized Euler-tour driver) inside
+    /// the recursive SCC bodies (`R5-03/ddg-trace-cert`).
+    RecursiveWithLoops {
+        /// Underlying recursive SCC proof (`StructuralDescent`, `NumericDescent`,
+        /// `LexicographicRank`, or `ExplicitMeasure`).
+        recursion: Box<TerminationProofWitness>,
+        /// Non-empty loop witnesses grounding every embedded loop in the SCC.
+        embedded_loops: Vec<LoopWitnessKind>,
+    },
 }
 
 /// Complete self-contained SCC termination & `@preallocated` obligation payload.

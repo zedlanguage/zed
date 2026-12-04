@@ -40,6 +40,10 @@ mod termination_zir_ineq;
 mod termination_zir_theta;
 mod termination_zir_theta_check;
 mod termination_zir_walk;
+pub mod trace_order;
+mod trace_order_codec;
+mod trace_order_tier3;
+mod trace_order_verify;
 
 pub use cert::{
     AlgebraLawId, BuilderKind, CERT_FORMAT_VERSION, DomainFactKind, FusionCert, LinearWitness,
@@ -100,6 +104,12 @@ pub use termination::{
 pub use termination_zir_ctx::{
     VerifiedCalleeContext, VerifiedCalleeInfo, ZirTerminationContext,
     verify_termination_certs_against_zir,
+};
+pub use trace_order::{
+    DisjointWriteWitness, HyperplaneWitness, KIND_TRACE_ORDER_CERT, TRACE_ORDER_CERT_HASH_TAG,
+    TraceOrderCert, TraceOrderError, TraceOrderReport, check_version_rank_order,
+    compute_trace_order_cert_digest, decode_trace_order_cert, encode_trace_order_cert,
+    verify_trace_order_cert,
 };
 
 use thiserror::Error;

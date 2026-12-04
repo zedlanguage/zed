@@ -250,12 +250,15 @@ pub(crate) fn verify_proof_thetas(
             }
         }
         TerminationProofWitness::BoundedLoop { loops } => {
-            if loops.len() != all_thetas.len() {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "BoundedLoop witness count disagrees with ZIR Theta loop count",
-                });
-            }
-            verify_bounded_loops_match(loops, &all_thetas, has_open_range)?;
+            verify_bounded_loops_match(loops, &all_thetas, 0, has_open_range)?;
+        }
+        TerminationProofWitness::RecursiveWithLoops { embedded_loops, .. } => {
+            verify_bounded_loops_match(
+                embedded_loops,
+                &all_thetas,
+                euler_call_count,
+                has_open_range,
+            )?;
         }
         TerminationProofWitness::FiniteCombinator { .. } => {
             if has_open_range
@@ -278,24 +281,55 @@ pub(crate) fn verify_proof_thetas(
     Ok(())
 }
 
+fn find_unused_theta(
+    thetas: &[&ZirThetaInfo],
+    used: &[bool],
+    lw: &LoopWitnessKind,
+    has_open_range: bool,
+) -> Option<usize> {
+    thetas
+        .iter()
+        .enumerate()
+        .find(|(idx, th)| !used[*idx] && theta_matches_loop_witness(th, lw, has_open_range))
+        .map(|(idx, _)| idx)
+}
+
 fn verify_bounded_loops_match(
     loops: &[LoopWitnessKind],
     thetas: &[&ZirThetaInfo],
+    euler_calls: usize,
     has_open_range: bool,
 ) -> Result<(), TerminationVerifyError> {
+    let err = |detail| Err(TerminationVerifyError::ZirBindingMismatch { detail });
+    if loops.len() != thetas.len() + euler_calls {
+        return err("BoundedLoop witness count disagrees with ZIR Theta loop count");
+    }
     let mut used = vec![false; thetas.len()];
+    let (mut rem_euler, mut deferred_for) = (euler_calls, 0usize);
     for lw in loops {
-        let matched = thetas
-            .iter()
-            .enumerate()
-            .find(|(idx, th)| !used[*idx] && theta_matches_loop_witness(th, lw, has_open_range))
-            .map(|(idx, _)| idx);
-        let Some(idx) = matched else {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "BoundedLoop witness not grounded by ZIR Theta progress",
-            });
+        if matches!(lw, LoopWitnessKind::FiniteFor { .. }) {
+            if has_open_range {
+                return err("BoundedLoop witness not grounded by ZIR Theta progress");
+            }
+            deferred_for += 1;
+            continue;
+        }
+        let Some(idx) = find_unused_theta(thetas, &used, lw, has_open_range) else {
+            return err("BoundedLoop witness not grounded by ZIR Theta progress");
         };
         used[idx] = true;
+    }
+    let ff = LoopWitnessKind::FiniteFor {
+        domain_is_finite: true,
+    };
+    for _ in 0..deferred_for {
+        if let Some(idx) = find_unused_theta(thetas, &used, &ff, false) {
+            used[idx] = true;
+        } else if rem_euler > 0 {
+            rem_euler -= 1;
+        } else {
+            return err("BoundedLoop witness not grounded by ZIR Theta progress");
+        }
     }
     Ok(())
 }
