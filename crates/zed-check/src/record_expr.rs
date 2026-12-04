@@ -169,7 +169,7 @@ fn finish_record_lit(
         }
         pairs.push((name, fty));
     }
-    let res = env.arena.record(pairs);
+    let res = env.arena.closed_record(pairs);
     record(env, id, res, vals);
 }
 

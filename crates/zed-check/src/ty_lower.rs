@@ -10,7 +10,7 @@ use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId, RangeKind, Type as AstType, TypeId as AstTypeId};
 use zed_types::TypeId;
 
-use crate::coll_ops::check_key_type;
+use crate::coll_ops::check_annotation_key_type;
 use crate::diag::E_UNKNOWN_TYPE;
 use crate::env::TypeEnv;
 use crate::lit::{RangeSpec, lower_range_refinement};
@@ -205,14 +205,14 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
         }
         LowerStep::FinishSet(span) => {
             let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            check_key_type(ctx.env, ctx.interner, elem, span);
+            check_annotation_key_type(ctx.env, ctx.interner, elem, span);
             let ty = ctx.env.arena.set(elem);
             ctx.out.push(ty);
         }
         LowerStep::FinishMap(span) => {
             let val = ctx.out.pop().unwrap_or(ctx.env.arena.never);
             let key = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            check_key_type(ctx.env, ctx.interner, key, span);
+            check_annotation_key_type(ctx.env, ctx.interner, key, span);
             let ty = ctx.env.arena.map(key, val);
             ctx.out.push(ty);
         }
@@ -251,7 +251,7 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let start = ctx.out.len().saturating_sub(param_count);
             let params: Vec<TypeId> = ctx.out.drain(start..).collect();
             let ty = if partial && params.len() == 1 {
-                check_key_type(ctx.env, ctx.interner, params[0], span);
+                check_annotation_key_type(ctx.env, ctx.interner, params[0], span);
                 ctx.env.arena.morphism(params[0], ret, true)
             } else {
                 ctx.env.arena.func(params, ret)

@@ -7,7 +7,8 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
-use zed_types::{TypeId, TypeNode, extract_atoms, is_finite_collection, is_subtype, without_atoms};
+use zed_types::coll_rules::is_finite_iterable;
+use zed_types::{TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
 
 use crate::calls::ResolvedCallArg;
 use crate::coll_ops::CollectionOp;
@@ -287,7 +288,7 @@ pub(crate) fn require_finite(
     ty: TypeId,
     span: Span,
 ) {
-    if !is_finite_collection(&env.arena, ty) {
+    if !is_finite_iterable(&env.arena, ty) {
         let d = non_finite_op_diag(&env.arena, interner, span, op_name, ty);
         env.push_diag(d);
     }

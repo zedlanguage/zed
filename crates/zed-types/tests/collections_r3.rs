@@ -232,7 +232,14 @@ fn key_validity_finiteness_lookup_and_canonical_printing() {
     let narrowed_int = a.inter([int_or_f64, a.int_ty]);
     assert_eq!(is_valid_key_type(&a, tup_ok), KeyValidity::Valid);
     assert_eq!(is_valid_key_type(&a, rec_ok), KeyValidity::Valid);
-    assert_eq!(is_valid_key_type(&a, open_rec), KeyValidity::Valid);
+    assert_eq!(
+        is_valid_key_type(&a, open_rec),
+        KeyValidity::ContainsFunction
+    );
+    assert_eq!(
+        zed_types::coll_rules::is_valid_key_type_declared_fields(&a, open_rec),
+        KeyValidity::Valid
+    );
     assert_eq!(is_valid_key_type(&a, narrowed_int), KeyValidity::Valid);
 
     let not_int = a.neg(a.int_ty);

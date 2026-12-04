@@ -126,31 +126,53 @@ fn a3_11_c3_04_a3_18_c3_15_a3_23_coll_rules_and_printing() -> TestRes {
     let x = interner.intern("x");
     let (int_ty, str_ty, bool_ty) = (a.int_ty, a.str_ty, a.bool_ty);
 
-    // Surface `struct`/`{ x: T }` records lower to open records and are valid
-    // keys / finite collections whenever all declared fields are; `{..}` is not.
+    // Open records `{ x: T, .. }` admit arbitrary extra fields (including `Fn`,
+    // `NaN`, infinite `Range`), so `is_valid_key_type` and `is_finite_collection`
+    // MUST reject open records while accepting closed records (`!rec.open`).
     let open_rec = a.record([(x, int_ty)]);
     let closed_rec = a.closed_record([(x, int_ty)]);
-    assert_eq!(is_valid_key_type(&a, open_rec), KeyValidity::Valid);
-    assert_eq!(is_valid_key_type(&a, closed_rec), KeyValidity::Valid);
-    assert!(is_finite_collection(&a, open_rec) && is_finite_collection(&a, closed_rec));
-    let f_ii = a.func([int_ty], int_ty);
-    let (open_fn_rec, open_f64_rec) = (a.record([(x, f_ii)]), a.record([(x, a.f64_ty)]));
     assert_eq!(
-        is_valid_key_type(&a, open_fn_rec),
+        is_valid_key_type(&a, open_rec),
+        KeyValidity::ContainsFunction
+    );
+    assert_eq!(is_valid_key_type(&a, closed_rec), KeyValidity::Valid);
+    assert!(!is_finite_collection(&a, open_rec) && is_finite_collection(&a, closed_rec));
+    let f_ii = a.func([int_ty], int_ty);
+    let (closed_fn_rec, closed_f64_rec) = (
+        a.closed_record([(x, f_ii)]),
+        a.closed_record([(x, a.f64_ty)]),
+    );
+    assert_eq!(
+        is_valid_key_type(&a, closed_fn_rec),
         KeyValidity::ContainsFunction
     );
     assert_eq!(
-        is_valid_key_type(&a, open_f64_rec),
+        is_valid_key_type(&a, closed_f64_rec),
         KeyValidity::MayContainNan(zed_types::FloatKind::F64)
     );
-    assert!(!is_finite_collection(&a, open_fn_rec));
+    assert!(!is_finite_collection(&a, closed_fn_rec));
     assert_eq!(
         is_valid_key_type(&a, a.any_struct),
         KeyValidity::ContainsFunction
     );
     assert!(!is_finite_collection(&a, a.any_struct));
     let set_open = a.set(open_rec);
-    assert!(is_finite_collection(&a, set_open));
+    let set_closed = a.set(closed_rec);
+    assert!(!is_finite_collection(&a, set_open));
+    assert!(is_finite_collection(&a, set_closed));
+    let (open_f64_rec, open_fn_rec) = (a.record([(x, a.f64_ty)]), a.record([(x, f_ii)]));
+    assert_eq!(
+        zed_types::coll_rules::is_valid_key_type_declared_fields(&a, open_rec),
+        KeyValidity::Valid
+    );
+    assert_eq!(
+        zed_types::coll_rules::is_valid_key_type_declared_fields(&a, open_f64_rec),
+        KeyValidity::MayContainNan(zed_types::FloatKind::F64)
+    );
+    assert_eq!(
+        zed_types::coll_rules::is_valid_key_type_declared_fields(&a, open_fn_rec),
+        KeyValidity::ContainsFunction
+    );
     let not_int = a.neg(int_ty);
     assert!(!is_finite_collection(&a, a.any));
     assert!(!is_finite_collection(&a, a.any_atom));

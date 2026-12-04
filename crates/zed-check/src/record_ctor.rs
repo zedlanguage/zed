@@ -245,7 +245,7 @@ pub(crate) fn check_struct_ctor_call(
     }
 
     env.set_selected_call(call_id, struct_def);
-    let rec_ty = env.arena.record(result_fields);
+    let rec_ty = env.arena.closed_record(result_fields);
     if bubbled_atoms.is_empty() {
         rec_ty
     } else {

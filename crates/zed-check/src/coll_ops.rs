@@ -6,6 +6,7 @@ use zed_domains::Interval;
 use zed_intern::Interner;
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, ExprId};
+use zed_types::coll_rules::is_valid_key_type_declared_fields;
 use zed_types::{
     KeyValidity, LookupOutcome, MissAtomKind, TypeId, TypeNode, classify_lookup, extract_atoms,
     is_finite_collection, is_subtype, is_valid_key_type, project_tuple_elem, without_atoms,
@@ -73,20 +74,47 @@ pub(crate) fn is_builtin_coll_ctor_name(name: &str) -> bool {
 }
 
 /// Validates that `key_ty` is a legal map/set key type (rejecting NaN-capable
-/// floats and functions with [`crate::diag::E_INVALID_KEY_TYPE`]).
+/// floats, open records, and functions with [`crate::diag::E_INVALID_KEY_TYPE`]).
 pub(crate) fn check_key_type(env: &mut TypeEnv, interner: &Interner, key_ty: TypeId, span: Span) {
-    let reason = match is_valid_key_type(&env.arena, key_ty) {
+    check_key_type_mode(env, interner, key_ty, false, span);
+}
+
+/// Validates surface type annotations (`Set(Struct)`, `Map(Struct, V)`, `Struct ->? V`)
+/// through declared fields while rejecting `{..}`, functions, and NaN-capable floats.
+pub(crate) fn check_annotation_key_type(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    key_ty: TypeId,
+    span: Span,
+) {
+    check_key_type_mode(env, interner, key_ty, true, span);
+}
+
+fn check_key_type_mode(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    key_ty: TypeId,
+    allow_open_declared: bool,
+    span: Span,
+) {
+    let validity = if allow_open_declared {
+        is_valid_key_type_declared_fields(&env.arena, key_ty)
+    } else {
+        is_valid_key_type(&env.arena, key_ty)
+    };
+    let reason = match validity {
         KeyValidity::Valid => return,
         KeyValidity::MayContainNan(kind) => format!(
             "floating-point key type `{}` may contain `NaN`",
             kind.name()
         ),
         KeyValidity::ContainsFunction => {
-            "function types do not have decidable equality or ordering".to_owned()
+            "function or open-record key types do not have decidable equality or ordering"
+                .to_owned()
         }
     };
     let diag = invalid_key_type_diag(&env.arena, interner, span, key_ty, &reason);
-    crate::diag_constraints::push_constrained_diag(env, interner, diag);
+    push_constrained_diag(env, interner, diag);
 }
 
 /// Enforces Zed's `finite()` requirement on `==` and `!=` operands.
@@ -98,13 +126,19 @@ pub(crate) fn check_eq_finiteness(
     rhs: TypeId,
     span: Span,
 ) {
-    if !is_finite_collection(&env.arena, lhs) {
-        let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), lhs);
-        crate::diag_constraints::push_constrained_diag(env, interner, diag);
+    for ty in [lhs, rhs] {
+        if !is_finite_collection(&env.arena, ty) {
+            let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), ty);
+            push_constrained_diag(env, interner, diag);
+        }
     }
-    if !is_finite_collection(&env.arena, rhs) {
-        let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), rhs);
-        crate::diag_constraints::push_constrained_diag(env, interner, diag);
+}
+
+fn with_atoms(arena: &mut zed_types::TypeArena, base: TypeId, atoms: TypeId) -> TypeId {
+    if atoms == arena.never {
+        base
+    } else {
+        arena.union([base, atoms])
     }
 }
 
@@ -182,11 +216,7 @@ fn check_map_ctor(
     let v_ty = env.arena.union(vals);
     let map_ty = env.arena.map(k_ty, v_ty);
     let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &atoms);
-    if bubbled == env.arena.never {
-        map_ty
-    } else {
-        env.arena.union([map_ty, bubbled])
-    }
+    with_atoms(&mut env.arena, map_ty, bubbled)
 }
 
 fn check_set_ctor(
@@ -239,11 +269,8 @@ fn check_bytes_ctor(
     }
     env.coll_ops.insert(call_id, CollectionOp::BytesMake);
     let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &atoms);
-    if bubbled == env.arena.never {
-        env.arena.bytes_ty
-    } else {
-        env.arena.union([env.arena.bytes_ty, bubbled])
-    }
+    let bytes_ty = env.arena.bytes_ty;
+    with_atoms(&mut env.arena, bytes_ty, bubbled)
 }
 
 fn try_index_tuple_const(
@@ -336,11 +363,7 @@ pub(crate) fn check_index_op(
 
     let outcome = classify_lookup(&mut env.arena, pure_r, key_ty);
     let core = resolve_lookup_outcome(env, interner, cop, pure_r, key_ty, outcome, span);
-    if bubbled == env.arena.never {
-        core
-    } else {
-        env.arena.union([core, bubbled])
-    }
+    with_atoms(&mut env.arena, core, bubbled)
 }
 
 fn resolve_lookup_outcome(
@@ -389,26 +412,17 @@ pub(crate) fn check_in_op(
     span: Span,
 ) -> TypeId {
     let op_str = if negated { "not in" } else { "in" };
+    let bool_ty = env.arena.bool_ty;
     let atoms_r = extract_atoms(&mut env.arena, coll_ty);
     let pure_r = without_atoms(&mut env.arena, coll_ty);
     if pure_r == env.arena.never {
         return atoms_r;
     }
     let cop = match env.arena.get(pure_r) {
-        Some(TypeNode::Morphism { .. }) => {
-            if negated {
-                CollectionOp::MapNotContains
-            } else {
-                CollectionOp::MapContains
-            }
-        }
-        Some(TypeNode::Set(_)) => {
-            if negated {
-                CollectionOp::SetNotContains
-            } else {
-                CollectionOp::SetContains
-            }
-        }
+        Some(TypeNode::Morphism { .. }) if negated => CollectionOp::MapNotContains,
+        Some(TypeNode::Morphism { .. }) => CollectionOp::MapContains,
+        Some(TypeNode::Set(_)) if negated => CollectionOp::SetNotContains,
+        Some(TypeNode::Set(_)) => CollectionOp::SetContains,
         Some(TypeNode::Range { .. }) => {
             let atoms_k = extract_atoms(&mut env.arena, key_ty);
             let pure_k = without_atoms(&mut env.arena, key_ty);
@@ -425,17 +439,17 @@ pub(crate) fn check_in_op(
                 );
                 push_constrained_diag(env, interner, d);
             }
-            let cop = if negated {
+            let range_op = if negated {
                 CollectionOp::RangeNotContains
             } else {
                 CollectionOp::RangeContains
             };
-            env.coll_ops.insert(id, cop);
+            env.coll_ops.insert(id, range_op);
             let bub = merge_operand_atoms(&mut env.arena, env.errs_sym, &[atoms_r, atoms_k]);
             return if pure_k == env.arena.never {
                 bub
             } else {
-                env.arena.union([env.arena.bool_ty, bub])
+                with_atoms(&mut env.arena, bool_ty, bub)
             };
         }
         _ => {
@@ -448,15 +462,11 @@ pub(crate) fn check_in_op(
                 "`in` / `not in` requires a `Map`, `Set`, `Range`, or morphism on the right-hand side",
             );
             push_constrained_diag(env, interner, d);
-            return env.arena.bool_ty;
+            return bool_ty;
         }
     };
     env.coll_ops.insert(id, cop);
-    if atoms_r == env.arena.never {
-        env.arena.bool_ty
-    } else {
-        env.arena.union([env.arena.bool_ty, atoms_r])
-    }
+    with_atoms(&mut env.arena, bool_ty, atoms_r)
 }
 
 pub(crate) fn miss_atom_ty(env: &TypeEnv, kind: MissAtomKind) -> TypeId {
