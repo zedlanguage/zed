@@ -8,9 +8,25 @@ use zed_intern::SymId;
 use zed_span::Span;
 
 use crate::gen_check::disjoint_cross::{
-    check_cross_modulus_residues, check_interval_vs_residue, check_symbolic_splits,
+    ArmHorizon, check_cross_modulus_residues, check_interval_vs_residue, check_symbolic_splits,
     check_symbolic_vs_residue,
 };
+
+/// Diagnostic code: piecewise writer domains could not be statically proved disjoint
+/// and no `with reducer(...)` arbitration was declared (`design/03-04 §4.6`).
+pub const E_GEN_UNPROVED_DISJOINTNESS: &str = "E_GEN_UNPROVED_DISJOINTNESS";
+
+pub use crate::gen_check::disjoint_cross::branch_paths_exclusive;
+
+/// Piecewise or push-mode writer paired with its full enclosing ancestor
+/// `if`/`match` branch path (outermost to innermost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PiecewiseWriter<'a> {
+    /// Target key domain of this writer.
+    pub domain: PiecewiseDomain,
+    /// Ancestor branch-arm path guarding this writer (`&[]` if unconditional).
+    pub branch_path: &'a [ExclusiveArm],
+}
 
 /// Exclusive control-flow branch guard `(branch_site_id, arm_index)`.
 /// Pieces with the same `branch_id` and distinct `arm_idx` are mutually exclusive.
@@ -103,22 +119,22 @@ pub enum DisjointnessProof {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ResidueEntry {
+pub(crate) struct ResidueEntry<'a> {
     pub(crate) rem: i64,
     pub(crate) lo: i64,
     pub(crate) hi: i64,
     pub(crate) span: Span,
-    pub(crate) arm: Option<ExclusiveArm>,
+    pub(crate) path: &'a [ExclusiveArm],
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SymEntry {
+pub(crate) struct SymEntry<'a> {
     pub(crate) lo_sym: Option<SymId>,
     pub(crate) lo_off: i64,
     pub(crate) hi_sym: Option<SymId>,
     pub(crate) hi_off: i64,
     pub(crate) span: Span,
-    pub(crate) arm: Option<ExclusiveArm>,
+    pub(crate) path: &'a [ExclusiveArm],
 }
 
 /// Verifies pairwise disjointness of `w` piecewise/push target domains in
@@ -129,19 +145,41 @@ pub fn check_piecewise_disjointness(
     pieces: &[PiecewiseDomain],
     has_reducer: bool,
 ) -> DisjointnessProof {
+    let arms: Vec<Option<[ExclusiveArm; 1]>> = pieces
+        .iter()
+        .map(|p| piece_single_arm(*p).map(|a| [a]))
+        .collect();
+    let writers: Vec<PiecewiseWriter<'_>> = pieces
+        .iter()
+        .zip(&arms)
+        .map(|(&domain, arm_opt)| PiecewiseWriter {
+            domain,
+            branch_path: arm_opt.as_ref().map_or(&[], |a| a.as_slice()),
+        })
+        .collect();
+    check_piecewise_disjointness_paths(&writers, has_reducer)
+}
+
+/// Verifies pairwise disjointness of `w` writers guarded by full ancestor
+/// `if`/`match` branch paths (`&[ExclusiveArm]`) in `O(w * (log w + depth))`.
+#[must_use]
+pub fn check_piecewise_disjointness_paths(
+    writers: &[PiecewiseWriter<'_>],
+    has_reducer: bool,
+) -> DisjointnessProof {
     if has_reducer {
         return DisjointnessProof::ArbitratedByReducer;
     }
-    if pieces.len() < 2 {
+    if writers.len() < 2 {
         return DisjointnessProof::Disjoint;
     }
-    let mut intervals: Vec<(i64, i64, Span, Option<ExclusiveArm>)> = Vec::new();
-    let mut residues: FastHashMap<i64, Vec<ResidueEntry>> = FastHashMap::default();
-    let mut symbolics: Vec<SymEntry> = Vec::new();
-    let mut arbitraries: Vec<(Span, Option<ExclusiveArm>)> = Vec::new();
+    let mut intervals: Vec<(i64, i64, Span, &[ExclusiveArm])> = Vec::new();
+    let mut residues: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
+    let mut symbolics: Vec<SymEntry<'_>> = Vec::new();
+    let mut arbitraries: Vec<(Span, &[ExclusiveArm])> = Vec::new();
 
-    partition_pieces(
-        pieces,
+    partition_writers(
+        writers,
         &mut intervals,
         &mut residues,
         &mut symbolics,
@@ -167,17 +205,27 @@ pub fn check_piecewise_disjointness(
     DisjointnessProof::Disjoint
 }
 
-fn partition_pieces(
-    pieces: &[PiecewiseDomain],
-    intervals: &mut Vec<(i64, i64, Span, Option<ExclusiveArm>)>,
-    residues: &mut FastHashMap<i64, Vec<ResidueEntry>>,
-    symbolics: &mut Vec<SymEntry>,
-    arbitraries: &mut Vec<(Span, Option<ExclusiveArm>)>,
+const fn piece_single_arm(p: PiecewiseDomain) -> Option<ExclusiveArm> {
+    match p {
+        PiecewiseDomain::Interval { arm, .. }
+        | PiecewiseDomain::Residue { arm, .. }
+        | PiecewiseDomain::SymbolicSplit { arm, .. }
+        | PiecewiseDomain::Arbitrary { arm, .. } => arm,
+    }
+}
+
+fn partition_writers<'a>(
+    writers: &[PiecewiseWriter<'a>],
+    intervals: &mut Vec<(i64, i64, Span, &'a [ExclusiveArm])>,
+    residues: &mut FastHashMap<i64, Vec<ResidueEntry<'a>>>,
+    symbolics: &mut Vec<SymEntry<'a>>,
+    arbitraries: &mut Vec<(Span, &'a [ExclusiveArm])>,
 ) {
-    for piece in pieces {
-        match *piece {
-            PiecewiseDomain::Interval { lo, hi, span, arm } if lo <= hi => {
-                intervals.push((lo, hi, span, arm));
+    for w in writers {
+        let path = w.branch_path;
+        match w.domain {
+            PiecewiseDomain::Interval { lo, hi, span, .. } if lo <= hi => {
+                intervals.push((lo, hi, span, path));
             }
             PiecewiseDomain::Interval { .. } => {}
             PiecewiseDomain::Residue {
@@ -186,7 +234,7 @@ fn partition_pieces(
                 lo,
                 hi,
                 span,
-                arm,
+                ..
             } if modulus > 0 => {
                 let norm_rem = rem.rem_euclid(modulus);
                 let eff_lo = lo.unwrap_or(i64::MIN);
@@ -199,76 +247,66 @@ fn partition_pieces(
                         lo: eff_lo,
                         hi: eff_hi,
                         span,
-                        arm,
+                        path,
                     });
                 }
             }
-            PiecewiseDomain::Residue { span, arm, .. }
-            | PiecewiseDomain::Arbitrary { span, arm } => arbitraries.push((span, arm)),
+            PiecewiseDomain::Residue { span, .. } | PiecewiseDomain::Arbitrary { span, .. } => {
+                arbitraries.push((span, path));
+            }
             PiecewiseDomain::SymbolicSplit {
                 lo_sym,
                 lo_off,
                 hi_sym,
                 hi_off,
                 span,
-                arm,
+                ..
             } => symbolics.push(SymEntry {
                 lo_sym,
                 lo_off,
                 hi_sym,
                 hi_off,
                 span,
-                arm,
+                path,
             }),
         }
     }
 }
 
-pub(crate) fn arms_exclusive(a: Option<ExclusiveArm>, b: Option<ExclusiveArm>) -> bool {
-    matches!((a, b), (Some(x), Some(y)) if x.branch_id == y.branch_id && x.arm_idx != y.arm_idx)
-}
-
 fn sweep_intervals(
-    intervals: &mut [(i64, i64, Span, Option<ExclusiveArm>)],
+    intervals: &mut [(i64, i64, Span, &[ExclusiveArm])],
     collisions: &mut Vec<PiecewiseCollision>,
 ) {
     if intervals.len() < 2 {
         return;
     }
-    // Exact tie-breaking equivalence (`A(x) == B(x)`, `RUST_STANDARDS.md` Rule 15):
-    // `bias_i64(v) = (v as u64) ^ (1 << 63)` is a strictly monotone bijection
-    // `i64 -> u64`. Two passes of stable `zed_ds::radix_sort_by_u64` on `hi` then
-    // `lo` produce the exact same permutation as stable `sort_by_key` on `(lo, hi)`.
     if intervals.len() >= 256 {
         radix_sort_by_u64(intervals, |x| bias_i64(x.1));
         radix_sort_by_u64(intervals, |x| bias_i64(x.0));
     } else {
         intervals.sort_by_key(|&(lo, hi, _, _)| (lo, hi));
     }
-    let mut active: Vec<(i64, i64, Span, Option<ExclusiveArm>)> = vec![intervals[0]];
-    for &(lo, hi, span, arm) in intervals.iter().skip(1) {
-        active.retain(|a| a.1 >= lo);
-        for &a in &active {
-            if !arms_exclusive(a.3, arm) {
-                collisions.push(PiecewiseCollision {
-                    first_span: a.2,
-                    second_span: span,
-                    witness: Some(lo),
-                });
-            }
+    let mut horizon = ArmHorizon::default();
+    horizon.insert(
+        intervals[0].3,
+        i128::from(intervals[0].1),
+        0,
+        intervals[0].2,
+    );
+    for (idx, &(lo, hi, span, path)) in intervals.iter().enumerate().skip(1) {
+        if let Some((_, first_span)) = horizon.find_conflict(i128::from(lo), path) {
+            collisions.push(PiecewiseCollision {
+                first_span,
+                second_span: span,
+                witness: Some(lo),
+            });
         }
-        if let Some(slot) = active.iter_mut().find(|a| a.3 == arm) {
-            if hi > slot.1 {
-                *slot = (lo, hi, span, arm);
-            }
-        } else {
-            active.push((lo, hi, span, arm));
-        }
+        horizon.insert(path, i128::from(hi), idx, span);
     }
 }
 
 fn sweep_residues(
-    by_mod: &mut FastHashMap<i64, Vec<ResidueEntry>>,
+    by_mod: &mut FastHashMap<i64, Vec<ResidueEntry<'_>>>,
     collisions: &mut Vec<PiecewiseCollision>,
 ) {
     let mut mods: Vec<i64> = by_mod.keys().copied().collect();
@@ -280,9 +318,6 @@ fn sweep_residues(
         if entries.len() < 2 {
             continue;
         }
-        // Exact tie-breaking equivalence (`A(x) == B(x)`): three passes of stable
-        // `radix_sort_by_u64` on `hi`, `lo`, then `rem` match stable `sort_by_key`
-        // on `(rem, lo, hi)` identically across all inputs.
         if entries.len() >= 256 {
             radix_sort_by_u64(entries, |e| bias_i64(e.hi));
             radix_sort_by_u64(entries, |e| bias_i64(e.lo));
@@ -290,32 +325,35 @@ fn sweep_residues(
         } else {
             entries.sort_by_key(|e| (e.rem, e.lo, e.hi));
         }
-        let mut active: Vec<ResidueEntry> = vec![entries[0]];
-        for &cur in entries.iter().skip(1) {
-            active.retain(|a| a.rem == cur.rem && a.hi >= cur.lo);
-            for &a in &active {
-                if arms_exclusive(a.arm, cur.arm) {
-                    continue;
-                }
+        let mut cur_rem = entries[0].rem;
+        let mut horizon = ArmHorizon::default();
+        horizon.insert(
+            entries[0].path,
+            i128::from(entries[0].hi),
+            0,
+            entries[0].span,
+        );
+        for (idx, &cur) in entries.iter().enumerate().skip(1) {
+            if cur.rem != cur_rem {
+                cur_rem = cur.rem;
+                horizon = ArmHorizon::default();
+            } else if let Some((prev_idx, first_span)) =
+                horizon.find_conflict(i128::from(cur.lo), cur.path)
+            {
+                let a = entries[prev_idx];
                 let ilo = a.lo.max(cur.lo);
                 let ihi = a.hi.min(cur.hi);
                 if let Some(first) = ceil_congruent_i128(ilo, cur.rem, m)
                     && first <= i128::from(ihi)
                 {
                     collisions.push(PiecewiseCollision {
-                        first_span: a.span,
+                        first_span,
                         second_span: cur.span,
                         witness: i64::try_from(first).ok(),
                     });
                 }
             }
-            if let Some(slot) = active.iter_mut().find(|a| a.arm == cur.arm) {
-                if cur.hi > slot.hi {
-                    *slot = cur;
-                }
-            } else {
-                active.push(cur);
-            }
+            horizon.insert(cur.path, i128::from(cur.hi), idx, cur.span);
         }
     }
 }
@@ -337,32 +375,32 @@ fn ceil_congruent_i128(lo: i64, rem: i64, modulus: i64) -> Option<i128> {
 }
 
 fn collect_arbitrary_obligations(
-    arbitraries: &[(Span, Option<ExclusiveArm>)],
-    intervals: &[(i64, i64, Span, Option<ExclusiveArm>)],
-    residues: &FastHashMap<i64, Vec<ResidueEntry>>,
-    symbolics: &[SymEntry],
+    arbitraries: &[(Span, &[ExclusiveArm])],
+    intervals: &[(i64, i64, Span, &[ExclusiveArm])],
+    residues: &FastHashMap<i64, Vec<ResidueEntry<'_>>>,
+    symbolics: &[SymEntry<'_>],
 ) -> Vec<(Span, Span)> {
     let mut out = Vec::new();
-    for (i, &(sa, aa)) in arbitraries.iter().enumerate() {
-        for &(sb, ab) in arbitraries.iter().skip(i + 1) {
-            if !arms_exclusive(aa, ab) {
+    for (i, &(sa, pa)) in arbitraries.iter().enumerate() {
+        for &(sb, pb) in arbitraries.iter().skip(i + 1) {
+            if !branch_paths_exclusive(pa, pb) {
                 out.push((sa, sb));
             }
         }
-        for &(_, _, sb, ab) in intervals {
-            if !arms_exclusive(aa, ab) {
+        for &(_, _, sb, pb) in intervals {
+            if !branch_paths_exclusive(pa, pb) {
                 out.push((sa, sb));
             }
         }
         for entries in residues.values() {
             for e in entries {
-                if !arms_exclusive(aa, e.arm) {
+                if !branch_paths_exclusive(pa, e.path) {
                     out.push((sa, e.span));
                 }
             }
         }
         for e in symbolics {
-            if !arms_exclusive(aa, e.arm) {
+            if !branch_paths_exclusive(pa, e.path) {
                 out.push((sa, e.span));
             }
         }

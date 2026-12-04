@@ -10,16 +10,17 @@ use zed_syntax::ast::{Expr, ExprId};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary::boundary_sym::{
-    SymBoundaryBox, SymReadDemand, check_sym_boundary_collisions, check_sym_read_obligation,
-    extract_index_key_sym_interval, extract_sym_endpoint, is_1d_sym_point_covered,
+    SymBoundaryBox, SymReadDemand, check_sym_boundary_collisions, check_sym_box_overlap,
+    check_sym_read_obligation, extract_index_key_sym_interval, extract_sym_endpoint,
+    is_1d_sym_point_covered,
 };
 use crate::gen_check::boundary::{
     Boundary1D, BoundaryCoverageResult, BoundaryReadReason, MultiDimObligation, SelfRead1D,
     check_1d_boundary_collisions, check_1d_boundary_coverage,
 };
 use crate::gen_check::boundary_expr::{
-    RelativeOffset, SymAxisInterval, SymEndpoint, classify_relative_offset,
-    extract_index_key_const_interval, push_expr_children,
+    E_GEN_SELF_CYCLE, E_GEN_UNVERSIONED_SELF_READ, RelativeOffset, SymAxisInterval, SymEndpoint,
+    classify_relative_offset_typed, extract_index_key_const_interval, push_expr_children,
 };
 use crate::gen_check::disjoint::PiecewiseDomain;
 use crate::gen_check::state::IndexedDefState;
@@ -50,29 +51,37 @@ pub(crate) fn check_indexed_def_boundaries(
         .keys
         .first()
         .and_then(|&k| extract_index_key_sym_interval(inputs.ast, inputs.interner, k));
-
+    let dom_lo = dom_iv.map(|iv| iv.lo).or_else(|| {
+        state
+            .keys
+            .first()
+            .and_then(|&k| extract_open_range_lo(inputs, k))
+    });
     let (const_bounds, sym_bounds) = collect_1d_boundaries(inputs, state);
-    report_1d_boundary_collisions(env, inputs, state.name, &const_bounds, &sym_bounds);
-
+    report_1d_boundary_collisions(env, inputs, state.name, dom_iv, &const_bounds, &sym_bounds);
     let (prior_const, prior_sym) = collect_prior_1d_pieces(env, state.name);
     let mut all_const_cov = const_bounds;
     all_const_cov.extend(prior_const);
-
-    let use_const_fast = dom_iv.is_some_and(|iv| iv.lo.sym.is_none())
-        && sym_bounds
-            .iter()
+    let all_const_sym = |bs: &[SymBoundaryBox]| {
+        bs.iter()
             .all(|b| b.axes[0].lo.sym.is_none() && b.axes[0].hi.sym.is_none())
-        && prior_sym
-            .iter()
-            .all(|b| b.axes[0].lo.sym.is_none() && b.axes[0].hi.sym.is_none());
-
+    };
+    let use_const_fast = dom_iv.is_some_and(|iv| iv.lo.sym.is_none())
+        && all_const_sym(&sym_bounds)
+        && all_const_sym(&prior_sym);
     let (const_reads, sym_demands) = scan_1d_self_reads(
         env,
         inputs,
-        (state.name, state.value, idx_var, dom_iv, use_const_fast),
+        (
+            state.name,
+            state.value,
+            idx_var,
+            dom_iv,
+            dom_lo,
+            use_const_fast,
+        ),
         (&sym_bounds, &prior_sym),
     );
-
     let cov = check_1d_boundary_coverage(&all_const_cov, &const_reads);
     if let Some(first) = cov.uncovered.first() {
         let name = inputs.interner.resolve(state.name).unwrap_or("?");
@@ -83,10 +92,29 @@ pub(crate) fn check_indexed_def_boundaries(
             format!("missing boundary for `{name}` at index `{}`", first.witness),
         );
     }
-    for demand in &sym_demands {
-        let ob = check_sym_read_obligation(&sym_bounds, &prior_sym, demand);
+    report_uncovered_1d_sym(
+        env,
+        inputs,
+        state.name,
+        &sym_bounds,
+        &prior_sym,
+        &sym_demands,
+    );
+    (Some(cov), Vec::new())
+}
+
+fn report_uncovered_1d_sym(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    family: SymId,
+    sym_bounds: &[SymBoundaryBox],
+    prior_sym: &[SymBoundaryBox],
+    sym_demands: &[SymReadDemand],
+) {
+    for demand in sym_demands {
+        let ob = check_sym_read_obligation(sym_bounds, prior_sym, demand);
         if !ob.discharged {
-            let name = inputs.interner.resolve(state.name).unwrap_or("?");
+            let name = inputs.interner.resolve(family).unwrap_or("?");
             let w = ob
                 .counterexample
                 .as_ref()
@@ -101,16 +129,22 @@ pub(crate) fn check_indexed_def_boundaries(
             );
         }
     }
-    (Some(cov), Vec::new())
 }
 
 fn scan_1d_self_reads(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    meta: (SymId, ExprId, Option<SymId>, Option<SymAxisInterval>, bool),
+    meta: (
+        SymId,
+        ExprId,
+        Option<SymId>,
+        Option<SymAxisInterval>,
+        Option<SymEndpoint>,
+        bool,
+    ),
     covers: (&[SymBoundaryBox], &[SymBoundaryBox]),
 ) -> (Vec<SelfRead1D>, Vec<SymReadDemand>) {
-    let (family, root, idx_var, dom_iv, use_const_fast) = meta;
+    let (family, root, idx_var, dom_iv, dom_lo, use_const_fast) = meta;
     let mut const_reads = Vec::new();
     let mut sym_demands = Vec::new();
     let mut stack = vec![root];
@@ -125,7 +159,15 @@ fn scan_1d_self_reads(
                 classify_1d_self_read(
                     env,
                     inputs,
-                    (family, *index, idx_var, dom_iv, use_const_fast, span),
+                    (
+                        family,
+                        *index,
+                        idx_var,
+                        dom_iv,
+                        dom_lo,
+                        use_const_fast,
+                        span,
+                    ),
                     covers,
                     &mut const_reads,
                     &mut sym_demands,
@@ -148,18 +190,13 @@ fn collect_1d_boundaries(
     inputs: &CheckInputs<'_>,
     state: &IndexedDefState,
 ) -> (Vec<Boundary1D>, Vec<SymBoundaryBox>) {
-    let mut const_bounds = Vec::new();
-    let mut sym_bounds = Vec::new();
+    let (mut const_bounds, mut sym_bounds) = (Vec::new(), Vec::new());
     for b in &state.boundaries {
-        let Some(&first_key) = b.keys.first() else {
-            continue;
-        };
-        if let Some((lo, hi)) =
-            extract_index_key_const_interval(inputs.ast, inputs.interner, first_key)
-        {
+        let Some(&k) = b.keys.first() else { continue };
+        if let Some((lo, hi)) = extract_index_key_const_interval(inputs.ast, inputs.interner, k) {
             const_bounds.push(Boundary1D::range(lo, hi, b.span));
         }
-        if let Some(iv) = extract_index_key_sym_interval(inputs.ast, inputs.interner, first_key) {
+        if let Some(iv) = extract_index_key_sym_interval(inputs.ast, inputs.interner, k) {
             sym_bounds.push(SymBoundaryBox {
                 axes: vec![iv],
                 span: b.span,
@@ -173,29 +210,33 @@ fn report_1d_boundary_collisions(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     family: SymId,
+    dom_iv: Option<SymAxisInterval>,
     const_bounds: &[Boundary1D],
     sym_bounds: &[SymBoundaryBox],
 ) {
     let name = inputs.interner.resolve(family).unwrap_or("?");
     for col in check_1d_boundary_collisions(const_bounds) {
-        emit_gen_error(
-            env,
-            E_GEN_BOUNDARY_COLLISION,
-            col.second_span,
-            format!(
-                "duplicate boundary entry for `{name}` at index `{}`",
-                col.witness
-            ),
+        let msg = format!(
+            "duplicate boundary entry for `{name}` at index `{}`",
+            col.witness
         );
+        emit_gen_error(env, E_GEN_BOUNDARY_COLLISION, col.second_span, msg);
     }
     for (span, witness) in check_sym_boundary_collisions(sym_bounds) {
         let w = witness.first().copied().unwrap_or(0);
-        emit_gen_error(
-            env,
-            E_GEN_BOUNDARY_COLLISION,
-            span,
-            format!("duplicate boundary entry for `{name}` at index `{w}`"),
-        );
+        let msg = format!("duplicate boundary entry for `{name}` at index `{w}`");
+        emit_gen_error(env, E_GEN_BOUNDARY_COLLISION, span, msg);
+    }
+    if let Some(d_iv) = dom_iv {
+        let dom_box = [d_iv];
+        for b in sym_bounds {
+            if let Some(witness) = check_sym_box_overlap(&dom_box, &b.axes) {
+                let w = witness.first().copied().unwrap_or(0);
+                let msg =
+                    format!("boundary entry for `{name}` overlaps main domain at index `{w}`");
+                emit_gen_error(env, E_GEN_BOUNDARY_COLLISION, b.span, msg);
+            }
+        }
     }
 }
 
@@ -265,6 +306,7 @@ fn classify_1d_self_read(
         ExprId,
         Option<SymId>,
         Option<SymAxisInterval>,
+        Option<SymEndpoint>,
         bool,
         Span,
     ),
@@ -272,13 +314,19 @@ fn classify_1d_self_read(
     const_reads: &mut Vec<SelfRead1D>,
     sym_demands: &mut Vec<SymReadDemand>,
 ) {
-    let (family, index, idx_var, dom_iv, use_const_fast, span) = ctx;
-    match classify_relative_offset(inputs.ast, inputs.interner, index, idx_var) {
-        RelativeOffset::ZeroOffset | RelativeOffset::ForwardRead(_) => emit_gen_error(
+    let (family, index, idx_var, dom_iv, dom_lo, use_const_fast, span) = ctx;
+    match classify_relative_offset_typed(env, inputs, index, idx_var) {
+        RelativeOffset::ZeroOffset => emit_gen_error(
+            env,
+            E_GEN_SELF_CYCLE,
+            span,
+            "same-index self-cycle in indexed definition is forbidden".to_owned(),
+        ),
+        RelativeOffset::ForwardRead(_) => emit_gen_error(
             env,
             E_GEN_FORWARD_READ,
             span,
-            "forward or same-index self-read in indexed definition is forbidden".to_owned(),
+            "forward self-read in indexed definition is forbidden".to_owned(),
         ),
         RelativeOffset::UnboundedLookback => emit_gen_error(
             env,
@@ -286,106 +334,166 @@ fn classify_1d_self_read(
             span,
             "unbounded data-dependent lookback in indexed definition is forbidden".to_owned(),
         ),
-        RelativeOffset::NegativeLookback(k) => {
-            let Some(iv) = dom_iv else {
-                let name = inputs.interner.resolve(family).unwrap_or("?");
-                emit_gen_error(
-                    env,
-                    E_GEN_MISSING_BOUNDARY,
-                    span,
-                    format!("missing boundary for `{name}` at index `-1`"),
-                );
-                return;
-            };
-            if iv.is_statically_empty() {
-                return;
-            }
-            if use_const_fast && let Ok(lo64) = i64::try_from(iv.lo.off) {
-                let req_lo = lo64.saturating_sub(k);
-                let req_hi = if iv.hi.sym.is_none() {
-                    let sh = i64::try_from(iv.hi.off - i128::from(k)).unwrap_or(lo64 - 1);
-                    sh.min(lo64.saturating_sub(1))
-                } else {
-                    lo64.saturating_sub(1)
-                };
-                if req_lo <= req_hi {
-                    const_reads.push(SelfRead1D {
-                        lo: req_lo,
-                        hi: req_hi,
-                        span,
-                        reason: BoundaryReadReason::ExplicitRead,
-                    });
-                }
-            } else {
-                sym_demands.push(SymReadDemand {
-                    domain: vec![iv],
-                    target: vec![SymAxisInterval {
-                        lo: iv.lo.shifted(-i128::from(k)),
-                        hi: iv.hi.shifted(-i128::from(k)),
-                    }],
-                    span,
-                });
-            }
+        RelativeOffset::NegativeLookback(k) => push_1d_lookback_demand(
+            env,
+            inputs,
+            (family, dom_iv, use_const_fast, span, k, false),
+            const_reads,
+            sym_demands,
+        ),
+        RelativeOffset::BoundedDynamicLookback { upper } => push_1d_lookback_demand(
+            env,
+            inputs,
+            (family, dom_iv, use_const_fast, span, upper, true),
+            const_reads,
+            sym_demands,
+        ),
+        RelativeOffset::Constant(c) => {
+            classify_1d_const_read(env, inputs, family, c, dom_iv, dom_lo, span, covers)
         }
-        RelativeOffset::Constant(_) | RelativeOffset::Unrelated => {
-            classify_1d_fixed_read(env, inputs, family, index, dom_iv, span, covers);
+        RelativeOffset::Unrelated => {
+            classify_1d_unrelated_read(env, inputs, family, index, dom_lo, span, covers)
         }
     }
 }
 
-fn classify_1d_fixed_read(
+fn push_1d_lookback_demand(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    family: SymId,
-    index: ExprId,
-    dom_iv: Option<SymAxisInterval>,
-    span: Span,
-    covers: (&[SymBoundaryBox], &[SymBoundaryBox]),
+    meta: (SymId, Option<SymAxisInterval>, bool, Span, i64, bool),
+    const_reads: &mut Vec<SelfRead1D>,
+    sym_demands: &mut Vec<SymReadDemand>,
 ) {
-    let (sym_bounds, prior_sym) = covers;
-    let Some(ep) = extract_sym_endpoint(inputs.ast, inputs.interner, index) else {
-        emit_gen_error(
-            env,
-            E_GEN_UNBOUNDED_LOOKBACK,
-            span,
-            "unbounded data-dependent lookback in indexed definition is forbidden".to_owned(),
-        );
-        return;
-    };
+    let (family, dom_iv, use_const_fast, span, k, is_dynamic_upper) = meta;
     let Some(iv) = dom_iv else {
         let name = inputs.interner.resolve(family).unwrap_or("?");
         emit_gen_error(
             env,
             E_GEN_MISSING_BOUNDARY,
             span,
-            format!("missing boundary for `{name}`"),
+            format!("missing boundary for `{name}` at index `-1`"),
         );
         return;
     };
-    if is_1d_sym_point_covered(ep, sym_bounds, prior_sym) {
+    if iv.is_statically_empty() {
         return;
     }
-    if ep.sym == iv.lo.sym && ep.off < iv.lo.off {
-        let name = inputs.interner.resolve(family).unwrap_or("?");
-        emit_gen_error(
-            env,
-            E_GEN_MISSING_BOUNDARY,
-            span,
-            format!("missing boundary for `{name}` at index `{}`", ep.off),
-        );
-    } else if ep.sym == iv.lo.sym || ep.sym.is_none() {
-        emit_gen_error(
-            env,
-            E_GEN_FORWARD_READ,
-            span,
-            "in-domain or forward self-read in indexed definition is forbidden".to_owned(),
-        );
+    if use_const_fast && let Ok(lo64) = i64::try_from(iv.lo.off) {
+        let req_lo = lo64.saturating_sub(k);
+        let req_hi = if is_dynamic_upper || iv.hi.sym.is_some() {
+            lo64.saturating_sub(1)
+        } else {
+            let sh = i64::try_from(iv.hi.off - i128::from(k)).unwrap_or(lo64 - 1);
+            sh.min(lo64.saturating_sub(1))
+        };
+        if req_lo <= req_hi {
+            const_reads.push(SelfRead1D {
+                lo: req_lo,
+                hi: req_hi,
+                span,
+                reason: BoundaryReadReason::ExplicitRead,
+            });
+        }
     } else {
-        emit_gen_error(
-            env,
-            E_GEN_UNBOUNDED_LOOKBACK,
+        let target_hi = if is_dynamic_upper {
+            iv.hi.shifted(-1)
+        } else {
+            iv.hi.shifted(-i128::from(k))
+        };
+        sym_demands.push(SymReadDemand {
+            domain: vec![iv],
+            target: vec![SymAxisInterval {
+                lo: iv.lo.shifted(-i128::from(k)),
+                hi: target_hi,
+            }],
             span,
-            "unbounded symbolic self-read in indexed definition is forbidden".to_owned(),
-        );
+        });
     }
+}
+
+fn extract_open_range_lo(
+    inputs: &CheckInputs<'_>,
+    key: zed_syntax::ast::IndexKey,
+) -> Option<SymEndpoint> {
+    if let zed_syntax::ast::IndexKey::Bound { iter, .. } = key
+        && let Some(Expr::Range { start, .. }) = inputs.ast.expr(iter)
+    {
+        extract_sym_endpoint(inputs.ast, inputs.interner, *start)
+    } else {
+        None
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1D constant self-read classification threads domain bounds, span, and coverage tables"
+)]
+fn classify_1d_const_read(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    family: SymId,
+    c: i64,
+    dom_iv: Option<SymAxisInterval>,
+    dom_lo: Option<SymEndpoint>,
+    span: Span,
+    covers: (&[SymBoundaryBox], &[SymBoundaryBox]),
+) {
+    let (sym_bounds, prior_sym) = covers;
+    let c128 = i128::from(c);
+    let ep = SymEndpoint::constant(c128);
+    let Some(lo) = dom_lo else {
+        let msg = format!("constant self-read at index `{c}` without proved strictly prior domain");
+        emit_gen_error(env, E_GEN_FORWARD_READ, span, msg);
+        return;
+    };
+    let strictly_outside = (lo.sym.is_none() && c128 < lo.off)
+        || dom_iv.is_some_and(|iv| iv.hi.sym.is_none() && c128 > iv.hi.off);
+    if strictly_outside {
+        if !is_1d_sym_point_covered(ep, sym_bounds, prior_sym) {
+            let name = inputs.interner.resolve(family).unwrap_or("?");
+            emit_gen_error(
+                env,
+                E_GEN_MISSING_BOUNDARY,
+                span,
+                format!("missing boundary for `{name}` at index `{c}`"),
+            );
+        }
+        return;
+    }
+    let msg =
+        "in-domain or forward constant self-read in indexed definition is forbidden".to_owned();
+    emit_gen_error(env, E_GEN_FORWARD_READ, span, msg);
+}
+
+fn classify_1d_unrelated_read(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    family: SymId,
+    index: ExprId,
+    dom_lo: Option<SymEndpoint>,
+    span: Span,
+    covers: (&[SymBoundaryBox], &[SymBoundaryBox]),
+) {
+    let (sym_bounds, prior_sym) = covers;
+    let unv = "unversioned dynamic self-read in indexed definition is forbidden";
+    let (Some(ep), Some(lo)) = (
+        extract_sym_endpoint(inputs.ast, inputs.interner, index),
+        dom_lo,
+    ) else {
+        emit_gen_error(env, E_GEN_UNVERSIONED_SELF_READ, span, unv.to_owned());
+        return;
+    };
+    if ep.sym == lo.sym && ep.off < lo.off {
+        if !is_1d_sym_point_covered(ep, sym_bounds, prior_sym) {
+            let name = inputs.interner.resolve(family).unwrap_or("?");
+            emit_gen_error(
+                env,
+                E_GEN_MISSING_BOUNDARY,
+                span,
+                format!("missing boundary for `{name}` at index `{}`", ep.off),
+            );
+        }
+        return;
+    }
+    emit_gen_error(env, E_GEN_UNVERSIONED_SELF_READ, span, unv.to_owned());
 }

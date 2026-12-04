@@ -705,7 +705,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
             .any(|d| d.code == zed_check::E_GEN_MISSING_BOUNDARY)
     );
     let t_id2_fwd = check_module(
-        "f(n: int) = { id2[i in 0..<2][j in 0..<2] = id2[i + 1][j] + id2[n][j]; id2 };",
+        "f(n: int) = { id2[i in 0..<2][j in 0..<2] = id2[i + 1][j] + id2[i - 1][j] + id2[n][j]; id2 };",
     );
     assert!(
         t_id2_fwd
@@ -717,7 +717,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
                 .diags
                 .as_slice()
                 .iter()
-                .any(|d| d.code == E_GEN_UNBOUNDED_LOOKBACK)
+                .any(|d| d.code == "E_GEN_UNVERSIONED_SELF_READ")
     );
 
     // Flow negative controls: bare `walk` self-read, primed read inside `if` break condition,

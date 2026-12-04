@@ -135,7 +135,7 @@ pub(crate) struct ForInitState {
 pub(crate) struct ForBodyState {
     pub(crate) id: ExprId,
     pub(crate) single_gen_iter: Option<ExprId>,
-    pub(crate) bound_keys: Vec<SymId>,
+    pub(crate) bound_keys: Vec<(SymId, Option<DefId>, TypeId)>,
     pub(crate) domain_may_exceed_one: bool,
     pub(crate) guard: Option<ExprId>,
     pub(crate) body: ExprId,

@@ -6,10 +6,12 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, LoopSyntaxSummary};
 
+use crate::env::TypeEnv;
 use crate::gen_check::boundary_expr::{
-    RelativeOffset, classify_relative_offset, extract_const_i64,
+    RelativeOffset, classify_relative_offset, classify_relative_offset_typed, extract_const_i64,
 };
 use crate::gen_check::flow::LoopFlowAnalysis;
+use crate::infer::CheckInputs;
 
 /// Inferred physical retention window for a single generation variable (`§4.6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,46 @@ pub fn infer_retention_windows(
     loop_name: Option<SymId>,
     demanded_bound: Option<u64>,
 ) -> FastHashMap<SymId, RetentionWindow> {
+    infer_retention_windows_with(
+        summary,
+        flow,
+        step_var,
+        loop_name,
+        demanded_bound,
+        |idx, sv| classify_relative_offset(arena, interner, idx, sv),
+    )
+}
+
+/// Type-aware per-variable retention window inference supporting bounded dynamic
+/// lookbacks `frames[t - k]` when `zed-domains` proves `k : int[1..=W]` (allocating
+/// `RetentionWindow::Fixed(W)`).
+pub(crate) fn infer_retention_windows_typed(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    summary: &LoopSyntaxSummary,
+    flow: &LoopFlowAnalysis,
+    step_var: Option<SymId>,
+    loop_name: Option<SymId>,
+    demanded_bound: Option<u64>,
+) -> FastHashMap<SymId, RetentionWindow> {
+    infer_retention_windows_with(
+        summary,
+        flow,
+        step_var,
+        loop_name,
+        demanded_bound,
+        |idx, sv| classify_relative_offset_typed(env, inputs, idx, sv),
+    )
+}
+
+fn infer_retention_windows_with(
+    summary: &LoopSyntaxSummary,
+    flow: &LoopFlowAnalysis,
+    step_var: Option<SymId>,
+    loop_name: Option<SymId>,
+    demanded_bound: Option<u64>,
+    classify: impl Fn(zed_syntax::ast::ExprId, Option<SymId>) -> RelativeOffset,
+) -> FastHashMap<SymId, RetentionWindow> {
     let mut windows: FastHashMap<SymId, RetentionWindow> = FastHashMap::default();
     let mut per_var_lookback: FastHashMap<SymId, u64> = FastHashMap::default();
     let mut unscoped_lookback = demanded_bound.unwrap_or(0);
@@ -67,10 +109,15 @@ pub fn infer_retention_windows(
         let Some(idx) = lb.index else {
             continue;
         };
-        let need = match classify_relative_offset(arena, interner, idx, step_var) {
+        let need = match classify(idx, step_var) {
             RelativeOffset::NegativeLookback(k) => u64::try_from(k).unwrap_or(1),
+            RelativeOffset::BoundedDynamicLookback { upper } => u64::try_from(upper).unwrap_or(1),
             RelativeOffset::Constant(c) if c < 0 => c.unsigned_abs(),
-            _ => continue,
+            RelativeOffset::ZeroOffset
+            | RelativeOffset::ForwardRead(_)
+            | RelativeOffset::Constant(_)
+            | RelativeOffset::UnboundedLookback
+            | RelativeOffset::Unrelated => continue,
         };
         if let Some(field) = flow.lookback_fields.get(&lb.expr).copied() {
             let entry = per_var_lookback.entry(field).or_insert(0);

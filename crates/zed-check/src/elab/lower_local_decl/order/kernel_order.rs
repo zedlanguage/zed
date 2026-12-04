@@ -10,7 +10,8 @@ use zed_span::Span;
 use zed_syntax::ast::{BindTarget, CallArg, ExprId};
 
 use super::def_refs::{
-    MSG_MUTUAL_LOCAL, MSG_STMT_FN_CYCLE, build_sibling_sccs, collect_expr_def_refs_with_defaults,
+    MSG_STMT_FN_CYCLE, build_sibling_sccs, collect_expr_def_refs_with_defaults,
+    expr_has_causal_effect,
 };
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_flow::eval_karg;
@@ -53,33 +54,99 @@ pub(crate) fn order_kblock_chunks(
     }
     let sccs = build_sibling_sccs(stmt_chunks.len(), &edges);
     for comp in &sccs.components {
-        if comp.len() >= 2 {
-            return Err(kernel_cycle_error(ctx, items, item_ranges, comp, span));
+        if comp.len() >= 2
+            && let Some(err) = kernel_stmt_cycle_error(ctx, items, item_ranges, comp, span)
+        {
+            return Err(err);
         }
     }
     let mut old_items: Vec<Option<KBlockItem>> = items.drain(..).map(Some).collect();
     let mut old_chunks: Vec<Vec<KStep>> = stmt_chunks.iter_mut().map(std::mem::take).collect();
     stmt_chunks.clear();
     for comp in &sccs.components {
-        let src = comp[0].0 as usize;
-        let (lo, hi) = item_ranges[src];
-        for slot in &mut old_items[lo..hi] {
-            if let Some(it) = slot.take() {
-                items.push(it);
+        if comp.len() == 1 {
+            let src = comp[0].0 as usize;
+            let (lo, hi) = item_ranges[src];
+            for slot in &mut old_items[lo..hi] {
+                if let Some(it) = slot.take() {
+                    items.push(it);
+                }
             }
+            stmt_chunks.push(std::mem::take(&mut old_chunks[src]));
+        } else {
+            emit_kmutual_fn_scc(
+                ctx,
+                comp,
+                item_ranges,
+                &mut old_items,
+                items,
+                stmt_chunks,
+                span,
+            );
         }
-        stmt_chunks.push(std::mem::take(&mut old_chunks[src]));
     }
     Ok(())
 }
 
-fn kernel_cycle_error(
+fn emit_kmutual_fn_scc(
+    ctx: &KernelLowerer<'_>,
+    comp: &[DsNodeId],
+    item_ranges: &[(usize, usize)],
+    old_items: &mut [Option<KBlockItem>],
+    items: &mut Vec<KBlockItem>,
+    stmt_chunks: &mut Vec<Vec<KStep>>,
+    block_span: Span,
+) {
+    let mut nodes: Vec<usize> = comp.iter().map(|n| n.0 as usize).collect();
+    nodes.sort_unstable();
+    let mut members = Vec::with_capacity(nodes.len());
+    for src in nodes {
+        let (lo, _) = item_ranges[src];
+        if let Some(item @ KBlockItem::BindDef { sym, span }) = old_items[lo].take() {
+            let def_id = DefId(sym.0 & 0x7FFF_FFFF);
+            if let Some(info) = ctx.func_infos.get(&def_id) {
+                members.push((sym, span, info.name, info.params.clone(), info.body));
+                items.push(item);
+            }
+        }
+    }
+    let k = members.len();
+    if k == 0 {
+        return;
+    }
+    // Chunk 0 (executes first in forward order): bind all surface names, build all k
+    // raw lambdas, and pack into `Term::Tuple([lam_0, ..., lam_{k-1}])` for `wrap_kdef_let`.
+    let mut chunk0 = Vec::with_capacity(k * 2 + 4);
+    chunk0.push(KStep::PopNonTail);
+    chunk0.push(KStep::FinishTuple {
+        count: k,
+        span: block_span,
+    });
+    for &(_, span, _, ref params, body) in members.iter().rev() {
+        chunk0.push(KStep::EnterKLambda {
+            params: params.clone(),
+            body,
+            self_rec_sym: None,
+            span,
+        });
+    }
+    chunk0.push(KStep::PushNonTail);
+    for &(sym, _, name, _, _) in members.iter().rev() {
+        chunk0.push(KStep::BindLocalSym { name, synth: sym });
+    }
+    stmt_chunks.push(chunk0);
+    for &(_, span, _, _, _) in members.iter().skip(1) {
+        stmt_chunks.push(vec![KStep::FinishTuple { count: 0, span }]);
+    }
+}
+
+fn kernel_stmt_cycle_error(
     ctx: &KernelLowerer<'_>,
     items: &[KBlockItem],
     item_ranges: &[(usize, usize)],
     comp: &[DsNodeId],
     block_span: Span,
-) -> ElabError {
+) -> Option<ElabError> {
     let mut has_stmt = false;
     let mut err_span: Option<Span> = None;
     for &node in comp {
@@ -100,14 +167,10 @@ fn kernel_cycle_error(
             err_span = Some(span);
         }
     }
-    ElabError::UnsupportedExpr {
-        kind: if has_stmt {
-            MSG_STMT_FN_CYCLE
-        } else {
-            MSG_MUTUAL_LOCAL
-        },
+    has_stmt.then_some(ElabError::UnsupportedExpr {
+        kind: MSG_STMT_FN_CYCLE,
         span: err_span.unwrap_or(block_span),
-    }
+    })
 }
 
 /// Evaluates a punned argument/field in [`KernelLowerer`], consulting
@@ -197,34 +260,41 @@ fn build_kernel_block_edges(
 ) -> Vec<Vec<usize>> {
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); item_ranges.len()];
     let mut refs = FastHashSet::default();
-    let mut prev_stmt: Option<usize> = None;
+    let mut prev_barrier: Option<usize> = None;
+    let mut last_indexed: FastHashMap<SymId, usize> = FastHashMap::default();
+    let (final_indexed, def_family) = collect_kernel_indexed_families(ctx, items, item_ranges);
     for (i, &(lo, hi)) in item_ranges.iter().enumerate() {
         refs.clear();
-        let fn_def = (hi == lo + 1)
-            .then(|| match items[lo] {
-                KBlockItem::BindDef { sym, .. } if sym.0 & 0x8000_0000 != 0 => {
-                    let d = DefId(sym.0 & 0x7FFF_FFFF);
-                    ctx.func_infos.contains_key(&d).then_some(d)
+        let bind_def = single_bind_def(items, lo, hi);
+        let mut cur_fam: Option<SymId> = None;
+        if let Some(d) = bind_def
+            && let Some(info) = ctx.func_infos.get(&d)
+        {
+            collect_expr_def_refs_with_defaults(
+                ctx.ast,
+                ctx.resolved,
+                ctx.typed,
+                info.body,
+                &|callee| ctx.func_infos.get(&callee).map(|fi| fi.params.as_slice()),
+                &mut refs,
+            );
+        } else if let Some(d) = bind_def
+            && let Some(&term_id) = ctx.def_terms.get(d)
+        {
+            if let Some(info) = ctx.resolved.defs.get(d) {
+                cur_fam = Some(info.name);
+                if let Some(prev_idx) = last_indexed.insert(info.name, i) {
+                    edges[i].push(prev_idx);
                 }
-                _ => None,
-            })
-            .flatten();
-        if let Some(d) = fn_def {
-            if let Some(info) = ctx.func_infos.get(&d) {
-                collect_expr_def_refs_with_defaults(
-                    ctx.ast,
-                    ctx.resolved,
-                    ctx.typed,
-                    info.body,
-                    &|callee| ctx.func_infos.get(&callee).map(|fi| fi.params.as_slice()),
-                    &mut refs,
-                );
             }
+            collect_kterm_def_refs(ctx, term_id, &mut refs);
         } else {
-            if let Some(prev) = prev_stmt {
-                edges[i].push(prev);
+            if kchunk_is_barrier(ctx, &items[lo..hi], &stmt_chunks[i]) {
+                if let Some(prev) = prev_barrier {
+                    edges[i].push(prev);
+                }
+                prev_barrier = Some(i);
             }
-            prev_stmt = Some(i);
             for step in &stmt_chunks[i] {
                 if let KStep::EnterExpr(eid) = *step {
                     collect_expr_def_refs_with_defaults(
@@ -239,7 +309,14 @@ fn build_kernel_block_edges(
             }
         }
         for &target in &refs {
-            if let Some(&j) = by_def.get(&target)
+            let resolved_idx = if let Some(&fam) = def_family.get(&target) {
+                (cur_fam != Some(fam))
+                    .then(|| final_indexed.get(&fam).copied())
+                    .flatten()
+            } else {
+                by_def.get(&target).copied()
+            };
+            if let Some(j) = resolved_idx
                 && j != i
             {
                 edges[i].push(j);
@@ -247,4 +324,92 @@ fn build_kernel_block_edges(
         }
     }
     edges
+}
+
+fn single_bind_def(items: &[KBlockItem], lo: usize, hi: usize) -> Option<DefId> {
+    if hi == lo + 1
+        && let KBlockItem::BindDef { sym, .. } = items[lo]
+        && sym.0 & 0x8000_0000 != 0
+    {
+        return Some(DefId(sym.0 & 0x7FFF_FFFF));
+    }
+    None
+}
+
+fn collect_kernel_indexed_families(
+    ctx: &KernelLowerer<'_>,
+    items: &[KBlockItem],
+    item_ranges: &[(usize, usize)],
+) -> (FastHashMap<SymId, usize>, FastHashMap<DefId, SymId>) {
+    let (mut final_idx, mut def_fam) = (FastHashMap::default(), FastHashMap::default());
+    for (i, &(lo, hi)) in item_ranges.iter().enumerate() {
+        if let Some(d) = single_bind_def(items, lo, hi)
+            && !ctx.func_infos.contains_key(&d)
+            && ctx.def_terms.get(d).is_some()
+            && let Some(info) = ctx.resolved.defs.get(d)
+        {
+            final_idx.insert(info.name, i);
+            def_fam.insert(d, info.name);
+        }
+    }
+    (final_idx, def_fam)
+}
+
+fn kchunk_is_barrier(ctx: &KernelLowerer<'_>, items: &[KBlockItem], chunk: &[KStep]) -> bool {
+    items.iter().any(|it| {
+        matches!(
+            it,
+            KBlockItem::DiscardGuard { .. }
+                | KBlockItem::Return { .. }
+                | KBlockItem::BindGuard { .. }
+        )
+    }) || chunk.iter().any(|step| {
+        matches!(step, KStep::EnterExpr(eid)
+            if expr_has_causal_effect(ctx.ast, ctx.resolved, ctx.typed, *eid))
+    })
+}
+
+fn collect_kterm_def_refs(ctx: &KernelLowerer<'_>, root: TermId, refs: &mut FastHashSet<DefId>) {
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        match ctx.arena.get(tid) {
+            Some(Term::Var(sym)) if sym.0 & 0x8000_0000 != 0 => {
+                refs.insert(DefId(sym.0 & 0x7FFF_FFFF));
+            }
+            Some(
+                Term::Let {
+                    value: a, body: b, ..
+                }
+                | Term::Else {
+                    expr: a,
+                    fallback: b,
+                    ..
+                },
+            ) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Some(Term::Lambda { body: a, .. } | Term::Field { target: a, .. }) => stack.push(*a),
+            Some(Term::App { callee, args }) => {
+                stack.push(*callee);
+                stack.extend(args.iter().copied());
+            }
+            Some(
+                Term::Prim { args: xs, .. }
+                | Term::Tuple(xs)
+                | Term::Atom { payload: xs, .. }
+                | Term::KeyPath(xs),
+            ) => stack.extend(xs.iter().copied()),
+            Some(Term::If {
+                cond,
+                then_br,
+                else_br,
+            }) => {
+                stack.push(*cond);
+                stack.push(*then_br);
+                stack.push(*else_br);
+            }
+            _ => {}
+        }
+    }
 }

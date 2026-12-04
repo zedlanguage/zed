@@ -335,14 +335,7 @@ bad_locals(m: Map(int, int)) -> int = {
     let cap_rec =
         "f(a: int) -> int = { rec(n: int) -> int = if n <= 0 { a } else { rec(n - 1) }; rec(2) };";
     let mut i3 = Interner::new();
-    let err_cap = elaborate_module_source(FileId(0), cap_rec, &mut i3);
-    assert!(matches!(
-        err_cap,
-        Err(ElabError::UnsupportedExpr {
-            kind: "capturing recursive local function",
-            ..
-        })
-    ));
+    assert!(elaborate_module_source(FileId(0), cap_rec, &mut i3).is_ok());
 
     let local_meth = "struct S { a: int } f() -> int = { S.m(x: int) -> int = this.a + x; 0 };";
     let mut i4 = Interner::new();

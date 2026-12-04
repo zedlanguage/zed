@@ -916,7 +916,7 @@ f(n: int, m: int) = {
         ),
         (
             "f(n: int, xs: [int]) = { s[i in 0..<n] = s[xs[0]]; s };",
-            E_GEN_UNBOUNDED_LOOKBACK,
+            "E_GEN_UNVERSIONED_SELF_READ",
         ),
         ("f() = { s[i in 0..] = s[-1]; s };", E_GEN_MISSING_BOUNDARY),
         (
@@ -929,11 +929,11 @@ f(n: int, m: int) = {
         ),
         (
             "f(m: int, n: int, k: int) = { dp[i in 0..<m][j in 0..<n] = dp[i - 1][k]; dp };",
-            E_GEN_UNBOUNDED_LOOKBACK,
+            "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
             "f(m: int, n: int, xs: [int]) = { dp[i in 0..<m][j in 0..<n] = dp[xs[0]][j]; dp };",
-            E_GEN_UNBOUNDED_LOOKBACK,
+            "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
             "f() = { dp[i in 0..<4][j in 0..<4] = dp[0][j]; dp };",

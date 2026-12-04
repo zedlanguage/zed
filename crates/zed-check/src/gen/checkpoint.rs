@@ -5,7 +5,14 @@ use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::StmtId;
 
+use crate::env::TypeEnv;
+use crate::gen_check::emit_gen_error_with_note;
+
 pub use super::must_assign::{MustAssignResult, analyze_must_assign};
+
+/// Diagnostic code: cyclic intra-step break-checkpoint DAG or primed variable
+/// entering a break decision closure (`design/03-04 §4.3`).
+pub const E_GEN_BREAK_CHECKPOINT_CYCLE: &str = "E_GEN_BREAK_CHECKPOINT_CYCLE";
 
 /// Single `break;` node inside a step's intra-step break dependency DAG.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +145,42 @@ pub fn compute_break_checkpoints(input: &BreakDagInput) -> BreakCheckpointPlan {
     }
 }
 
+/// Enforces `checkpoints.acyclic` and primed-closure isolation fail-closed for
+/// both `loop` and `for` bodies (`design/03-04 §4.3`).
+pub(crate) fn check_break_checkpoint_acyclicity(
+    env: &mut TypeEnv,
+    plan: &BreakCheckpointPlan,
+    dag: &BreakDagInput,
+    fallback_span: Span,
+) {
+    if !plan.acyclic {
+        let span = dag.breaks.first().map_or(fallback_span, |b| b.span);
+        emit_gen_error_with_note(
+            env,
+            E_GEN_BREAK_CHECKPOINT_CYCLE,
+            span,
+            "cyclic intra-step break-checkpoint dependency graph is forbidden".to_owned(),
+            "break the dependency cycle between step-local bindings and `break;` guards".to_owned(),
+        );
+    }
+    if plan.primed_in_decision_closure {
+        let span = dag
+            .breaks
+            .iter()
+            .find(|b| b.direct_reads_primed)
+            .or_else(|| dag.breaks.first())
+            .map_or(fallback_span, |b| b.span);
+        emit_gen_error_with_note(
+            env,
+            E_GEN_BREAK_CHECKPOINT_CYCLE,
+            span,
+            "primed variable entered a `break;` checkpoint decision closure".to_owned(),
+            "move primed checks into `until` guards or read the previous-frame unprimed variable"
+                .to_owned(),
+        );
+    }
+}
+
 /// Computes 1-based break checkpoint levels in `O(b + v + e)` via a unified
 /// `(bindings | post-cond hubs | breaks)` DAG:
 /// - `0..v`: binding nodes `bind(u)` carrying max upstream break level reaching `u`
@@ -148,11 +191,11 @@ fn compute_break_levels(input: &BreakDagInput) -> (Vec<u32>, u32, bool) {
     let b = input.breaks.len();
     let total_nodes = v.saturating_mul(2).saturating_add(b);
     let mut builder = DiGraphBuilder::with_nodes(total_nodes).with_edge_capacity(total_nodes);
-    add_unified_dag_edges(input, v, b, &mut builder);
+    let has_self_loop = add_unified_dag_edges(input, v, b, &mut builder);
 
     let graph = builder.build();
     let (order, acyclic) = match topo_sort(&graph) {
-        Ok(order) => (order, true),
+        Ok(order) => (order, !has_self_loop),
         Err(_) => (
             (0..total_nodes)
                 .map(|i| NodeId(u32::try_from(i).unwrap_or(u32::MAX)))
@@ -191,16 +234,24 @@ fn compute_break_levels(input: &BreakDagInput) -> (Vec<u32>, u32, bool) {
     (levels, max_level, acyclic)
 }
 
-fn add_unified_dag_edges(input: &BreakDagInput, v: usize, b: usize, builder: &mut DiGraphBuilder) {
+fn add_unified_dag_edges(
+    input: &BreakDagInput,
+    v: usize,
+    b: usize,
+    builder: &mut DiGraphBuilder,
+) -> bool {
     let hub_base = v;
     let brk_base = v.saturating_mul(2);
     let as_node = |idx: usize| NodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+    let mut has_self_loop = false;
 
     for (u, bind) in input.bindings.iter().enumerate() {
         let u_bind = as_node(u);
         for &dep in &bind.deps {
             let d = dep as usize;
-            if d < v && d != u {
+            if d == u {
+                has_self_loop = true;
+            } else if d < v {
                 builder.add_edge(as_node(d), u_bind);
                 builder.add_edge(as_node(hub_base + d), u_bind);
             }
@@ -209,8 +260,11 @@ fn add_unified_dag_edges(input: &BreakDagInput, v: usize, b: usize, builder: &mu
     for (idx, brk) in input.breaks.iter().enumerate() {
         let b_node = as_node(brk_base + idx);
         for &src in &brk.direct_break_deps {
-            if (src as usize) < b && (src as usize) != idx {
-                builder.add_edge(as_node(brk_base + src as usize), b_node);
+            let s = src as usize;
+            if s == idx {
+                has_self_loop = true;
+            } else if s < b {
+                builder.add_edge(as_node(brk_base + s), b_node);
             }
         }
         for &reach_v in &brk.direct_reach_bindings {
@@ -224,6 +278,7 @@ fn add_unified_dag_edges(input: &BreakDagInput, v: usize, b: usize, builder: &mu
             }
         }
     }
+    has_self_loop
 }
 
 fn propagate_binding_levels(
@@ -293,17 +348,21 @@ fn bucket_checkpoint_levels(
 fn topo_sort_bindings(bindings: &[BindingNodeInput]) -> (Vec<NodeId>, bool) {
     let n = bindings.len();
     let mut builder = DiGraphBuilder::with_nodes(n).with_edge_capacity(n);
+    let mut has_self_loop = false;
     for (u, b) in bindings.iter().enumerate() {
         let u_node = NodeId(u32::try_from(u).unwrap_or(u32::MAX));
         for &dep in &b.deps {
-            if (dep as usize) < n && (dep as usize) != u {
+            let d = dep as usize;
+            if d == u {
+                has_self_loop = true;
+            } else if d < n {
                 builder.add_edge(NodeId(dep), u_node);
             }
         }
     }
     let graph = builder.build();
     match topo_sort(&graph) {
-        Ok(order) => (order, true),
+        Ok(order) => (order, !has_self_loop),
         Err(_) => (
             (0..n)
                 .map(|i| NodeId(u32::try_from(i).unwrap_or(u32::MAX)))

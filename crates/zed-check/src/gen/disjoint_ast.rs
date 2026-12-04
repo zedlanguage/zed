@@ -1,15 +1,23 @@
-//! AST domain extraction (`IndexKey -> PiecewiseDomain`) and non-key-dependent
-//! `*.` mutating call detection inside `for` and `IndexedDef` bodies (`§4.1, §4.6`).
+//! AST domain extraction (`IndexKey -> PiecewiseDomain`) and non-key-dependent /
+//! algebraic-injectivity `*.` mutating call verification inside `for` and
+//! `IndexedDef` bodies (`§4.1, §4.6`).
+
+#[path = "disjoint_mut.rs"]
+mod disjoint_mut;
 
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, IndexKey, RangeKind, Stmt, StmtId};
+use zed_syntax::ast::{AstArena, BinOp, Decl, Expr, ExprId, IndexKey, RangeKind, Stmt, StmtId};
 
 use crate::gen_check::boundary_expr::{
     expr_mentions_sym, extract_const_i64, extract_const_range_interval, push_expr_children,
 };
 use crate::gen_check::disjoint::{ExclusiveArm, PiecewiseDomain};
+
+pub use self::disjoint_mut::{
+    E_GEN_NON_INJECTIVE_MUT_KEY, NonInjectiveMutViolation, find_non_injective_mut_calls,
+};
 
 /// Extracts a [`PiecewiseDomain`] from a single [`IndexKey`] (interval, residue,
 /// symbolic split `0..<warm` / `warm..<n`, or arbitrary).
@@ -177,8 +185,8 @@ pub struct NonKeyMutViolation {
 }
 
 /// Iteratively inspects `body` for `*.` mutating calls whose receiver does not
-/// index by any key in `bound_keys` (stopping at nested lambdas, functions, and
-/// nested loops).
+/// index by any key in `bound_keys` (stopping at nested lambdas and functions,
+/// while descending into `Stmt::Decl` and non-shadowing `Expr::Loop` bodies).
 #[must_use]
 pub fn find_non_key_mut_calls(
     arena: &AstArena,
@@ -190,28 +198,49 @@ pub fn find_non_key_mut_calls(
     }
     let key_set: FastHashSet<SymId> = bound_keys.iter().copied().collect();
     let mut violations = Vec::new();
-    let mut stack = vec![body];
-    while let Some(eid) = stack.pop() {
+    let mut stack: Vec<(ExprId, FastHashSet<SymId>)> = vec![(body, key_set)];
+    while let Some((eid, active_keys)) = stack.pop() {
         let Some(expr) = arena.expr(eid) else {
             continue;
         };
         match expr {
-            Expr::Loop { .. } | Expr::Lambda { .. } => {}
+            Expr::Lambda { .. } => {}
+            Expr::Loop { step_var, body: lb } => {
+                let mut inner_keys = active_keys;
+                if let Some(sv) = *step_var {
+                    inner_keys.remove(&sv);
+                }
+                stack.push((*lb, inner_keys));
+            }
             Expr::MutMethodCall { receiver, args, .. } => {
-                if !receiver_depends_on_any_key(arena, *receiver, &key_set) {
+                if !receiver_depends_on_any_key(arena, *receiver, &active_keys) {
                     let span = arena.expr_span(eid).unwrap_or_else(Span::synthetic);
                     violations.push(NonKeyMutViolation { expr: eid, span });
                 }
-                stack.push(*receiver);
-                stack.extend(args.iter().filter_map(|a| a.value));
+                for a in args.iter().filter_map(|a| a.value) {
+                    stack.push((a, active_keys.clone()));
+                }
+                stack.push((*receiver, active_keys));
             }
             Expr::Block { stmts, tail } => {
-                stack.extend(*tail);
+                let mut children = Vec::new();
+                if let Some(t) = *tail {
+                    children.push(t);
+                }
                 for &sid in stmts {
-                    push_stmt_exprs_for_mut_scan(arena, sid, &mut stack);
+                    push_stmt_exprs_for_mut_scan(arena, sid, &mut children);
+                }
+                for c in children {
+                    stack.push((c, active_keys.clone()));
                 }
             }
-            _ => push_expr_children(arena, expr, &mut stack),
+            _ => {
+                let mut children = Vec::new();
+                push_expr_children(arena, expr, &mut children);
+                for c in children {
+                    stack.push((c, active_keys.clone()));
+                }
+            }
         }
     }
     violations
@@ -248,7 +277,7 @@ fn receiver_depends_on_any_key(
     }
 }
 
-fn push_stmt_exprs_for_mut_scan(arena: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
+pub(super) fn push_stmt_exprs_for_mut_scan(arena: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
     match arena.stmt(sid) {
         Some(
             Stmt::Bind { value, .. }
@@ -260,6 +289,21 @@ fn push_stmt_exprs_for_mut_scan(arena: &AstArena, sid: StmtId, stack: &mut Vec<E
             | Stmt::IndexedDef { value, .. },
         ) => stack.push(*value),
         Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
+        Some(Stmt::Decl(did)) => {
+            let mut cur = *did;
+            while let Some(Decl::Annotated { decl, .. }) = arena.decl(cur) {
+                cur = *decl;
+            }
+            if let Some(
+                Decl::Bind { value, .. }
+                | Decl::Expr(value)
+                | Decl::Push { value, .. }
+                | Decl::IndexedDef { value, .. },
+            ) = arena.decl(cur)
+            {
+                stack.push(*value);
+            }
+        }
         _ => {}
     }
 }

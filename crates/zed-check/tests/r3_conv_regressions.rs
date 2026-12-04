@@ -386,17 +386,14 @@ main() -> int = {
 };
 ";
     let mut cap_rec_int = Interner::new();
-    let cap_rec_err = elaborate_module_source(FileId(0), cap_rec_src, &mut cap_rec_int);
-    assert!(
-        matches!(
-            cap_rec_err,
-            Err(zed_check::elab::ElabError::UnsupportedExpr {
-                kind: "capturing recursive local function",
-                ..
-            })
-        ),
-        "capturing recursive local fn must report UnsupportedExpr, got {cap_rec_err:?}"
-    );
+    let (_, _, _, cap_rec_elab) =
+        elaborate_module_source(FileId(0), cap_rec_src, &mut cap_rec_int).expect("cap rec elab");
+    let cap_rec_val = cap_rec_elab
+        .kernel
+        .eval_entry(&mut cap_rec_int)
+        .expect("kernel eval")
+        .expect("main result");
+    assert_eq!(cap_rec_val, Value::Int(zed_num::Int::from(7)));
 
     // Block-local method declarations report `UnsupportedExpr` in both ZIR and kernel lowering.
     let meth_src = "\
@@ -871,13 +868,16 @@ main() -> int = {
 
     let mutual_local = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; local b(n: int) -> int = if n <= 0 { 1 } else { a(n - 1) }; a(2) };\n";
     let mut i_mut = Interner::new();
-    assert!(matches!(
-        elaborate_module_source(FileId(0), mutual_local, &mut i_mut),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "mutually recursive local function",
-            ..
-        })
-    ));
+    let (_, _, _, mut_elab) =
+        elaborate_module_source(FileId(0), mutual_local, &mut i_mut).expect("mutual local elab");
+    assert_eq!(
+        mut_elab
+            .kernel
+            .eval_entry(&mut i_mut)
+            .expect("kernel eval")
+            .expect("main result"),
+        Value::Int(zed_num::Int::from(0))
+    );
 
     // Coherence scoping: disjoint sibling blocks never falsely overlap, same-block duplicates do.
     let disjoint_ok = "h(x: int) -> int = x + 100;\nmain() -> int = { a = { local h(x: int) -> int = x + 1; h(2) }; b = { local h(x: int) -> int = x + 2; h(3) }; a + b + h(1) };\n";
@@ -892,29 +892,33 @@ main() -> int = {
             .any(|d| d.code == E_OVERLOAD_OVERLAP)
     );
 
-    // Direct kernel lowering rejects mutually recursive local fns; capturing recursive cluster rejected.
+    // Direct kernel lowering and capturing recursive clusters now lower cleanly with parity.
     let (mut i_kmut, p_kmut, r_kmut, t_kmut) = check_src(mutual_local);
-    assert!(matches!(
-        zed_check::elab::lower_unit_to_kernel(
-            &p_kmut.arena,
-            &p_kmut.top_decls,
-            &r_kmut,
-            &t_kmut,
-            &i_kmut
-        ),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "mutually recursive local function",
-            ..
-        })
-    ));
+    let kmut = zed_check::elab::lower_unit_to_kernel(
+        &p_kmut.arena,
+        &p_kmut.top_decls,
+        &r_kmut,
+        &t_kmut,
+        &i_kmut,
+    )
+    .expect("kernel mutual local");
+    assert_eq!(
+        kmut.eval_entry(&mut i_kmut)
+            .expect("kernel eval")
+            .expect("main result"),
+        Value::Int(zed_num::Int::from(0))
+    );
     let cap_rec_fwd = "main() -> int = { k = 1; local a(n: int) -> int = if n <= 0 { b(0) } else { a(n - 1) }; local b(n: int) -> int = n + k; a(1) };\n";
-    assert!(matches!(
-        elaborate_module_source(FileId(0), cap_rec_fwd, &mut i_kmut),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "capturing recursive local function",
-            ..
-        })
-    ));
+    let (_, _, _, cap_fwd_elab) =
+        elaborate_module_source(FileId(0), cap_rec_fwd, &mut i_kmut).expect("cap rec fwd elab");
+    assert_eq!(
+        cap_fwd_elab
+            .kernel
+            .eval_entry(&mut i_kmut)
+            .expect("kernel eval")
+            .expect("main result"),
+        Value::Int(zed_num::Int::from(1))
+    );
 
     // Extra coverage: method `this` capture, statement-separated local fns, default/interp forward
     // siblings, two-chain UFCS bubbling, and top-level + annotated valid alias calls.
@@ -956,23 +960,22 @@ main() -> int = {
         assert_eq!(got, expected, "{label}");
     }
 
-    // Mutual recursion separated by a `Stmt::Bind` is rejected in both ZIR and Kernel.
-    let mutual_sep = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; y = 5; local b(n: int) -> int = if n <= 0 { y } else { a(n - 1) }; a(2) };\n";
-    let (i_ms, p_ms, r_ms, t_ms) = check_src(mutual_sep);
-    assert!(matches!(
-        zed_check::elab::lower_unit_to_zir(&p_ms.arena, &p_ms.top_decls, &r_ms, &t_ms, &i_ms),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "mutually recursive local function",
-            ..
-        })
-    ));
-    assert!(matches!(
-        zed_check::elab::lower_unit_to_kernel(&p_ms.arena, &p_ms.top_decls, &r_ms, &t_ms, &i_ms),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "mutually recursive local function",
-            ..
-        })
-    ));
+    // Mutual recursion separated by a pure `Stmt::Bind` (`y = 5`) now lowers cleanly in both ZIR and Kernel.
+    let mutual_sep = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; y = 5; local b(n: int) -> int = if n <= 0 { y } else { a(n - 1) }; a(2) + b(2) };\n";
+    let mut i_ms = Interner::new();
+    let (_, _, t_ms, elab_ms) =
+        elaborate_module_source(FileId(0), mutual_sep, &mut i_ms).expect("mutual sep elab");
+    assert!(!t_ms.has_errors(), "{:?}", t_ms.diags.as_slice());
+    assert!(zed_zir::validate_module(&elab_ms.module).is_ok());
+    assert!(zed_zir::verify_rc_balance(&elab_ms.module, &elab_ms.rc_plan).is_ok());
+    assert_eq!(
+        elab_ms
+            .kernel
+            .eval_entry(&mut i_ms)
+            .expect("kernel eval")
+            .expect("main result"),
+        Value::Int(zed_num::Int::from(5))
+    );
 
     // Two-chain UFCS labeled arg and no-matching-overload fallback paths.
     let two_chain_bad = "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nmain(a: A) -> int = { local m(flag: bool) -> int = if flag { 1 } else { 0 }; a.m(\"bad\") + m(true) };\n";

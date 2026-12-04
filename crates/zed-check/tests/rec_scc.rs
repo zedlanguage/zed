@@ -448,9 +448,6 @@ ann_rec(n: int) = if n <= 0 { 0 } else { ann_rec(n - 1) + 1 };
 fig_a(n: int) = if n <= 0 { 0 } else { fig_b(n - 1) };
 fig_b(n: int) = if n <= 0 { 1 } else if n == 1 { fig_a(n - 1) } else { fig_c(n - 1) + 1 };
 fig_c(n: int) = if n <= 0 { 2 } else { fig_b(n - 1) };
-
-rec_bind_fn(n: int) = if n <= 0 { rec_bind } else { rec_bind_fn(n - 1) + 1 };
-rec_bind = rec_bind_fn(0);
 "#;
     let (interner, _parsed, resolved, mut typed) = check_ok(src);
 
@@ -564,6 +561,23 @@ rec_bind = rec_bind_fn(0);
     assert_eq!(
         inv_ops, 1,
         "expected exactly 1 E_INVALID_OPERATOR on final pass, got {inv_ops}"
+    );
+
+    // 10. Static value cycle (`rec_bind -> rec_bind_fn -> rec_bind`) is rejected fail-closed with
+    //     `E_VALUE_CYCLE` instead of widening in WTO.
+    let cyc_bind_src = r#"
+rec_bind_fn(n: int) = if n <= 0 { rec_bind } else { rec_bind_fn(n - 1) + 1 };
+rec_bind = rec_bind_fn(0);
+"#;
+    let (_, _, _, cyc_typed) = check(cyc_bind_src);
+    assert!(
+        cyc_typed
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == "E_VALUE_CYCLE"),
+        "expected E_VALUE_CYCLE on cyclic Decl::Bind, got: {:?}",
+        cyc_typed.diags.as_slice()
     );
 
     Ok(())

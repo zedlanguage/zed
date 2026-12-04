@@ -11,7 +11,8 @@ use zed_types::{TypeArena, TypeId, is_subtype};
 use crate::env::TypeEnv;
 use crate::gen_check::boundary::{BoundaryReadReason, SelfRead1D, check_1d_boundary_coverage};
 use crate::gen_check::boundary_expr::{
-    RelativeOffset, classify_relative_offset, extract_index_key_const_interval,
+    E_GEN_SELF_CYCLE, E_GEN_UNVERSIONED_SELF_READ, RelativeOffset, classify_relative_offset_typed,
+    extract_index_key_const_interval,
 };
 use crate::gen_check::checkpoint::BreakCheckpointPlan;
 use crate::gen_check::flow::LoopFlowAnalysis;
@@ -126,27 +127,39 @@ fn collect_lookback_reads(
             );
             continue;
         };
-        match classify_relative_offset(inputs.ast, inputs.interner, idx_expr, state.step_var) {
+        match classify_relative_offset_typed(env, inputs, idx_expr, state.step_var) {
             RelativeOffset::NegativeLookback(k) => {
                 push_lookback_targets(state, flow, lb.expr, (-k, -1), lb.span, reads_by_var);
+            }
+            RelativeOffset::BoundedDynamicLookback { upper } => {
+                push_lookback_targets(state, flow, lb.expr, (-upper, -1), lb.span, reads_by_var);
             }
             RelativeOffset::Constant(c) if c < 0 => {
                 push_lookback_targets(state, flow, lb.expr, (c, c), lb.span, reads_by_var);
             }
-            RelativeOffset::ZeroOffset
-            | RelativeOffset::ForwardRead(_)
-            | RelativeOffset::Constant(_) => emit_gen_error(
+            RelativeOffset::ZeroOffset => emit_gen_error(
+                env,
+                E_GEN_SELF_CYCLE,
+                lb.span,
+                "same-step intra-loop frame read (`::frames[t]`) is forbidden".to_owned(),
+            ),
+            RelativeOffset::ForwardRead(_) | RelativeOffset::Constant(_) => emit_gen_error(
                 env,
                 E_GEN_FORWARD_READ,
                 lb.span,
                 "intra-loop frame lookback must target a strictly prior step (`< t`)".to_owned(),
             ),
-            RelativeOffset::UnboundedLookback | RelativeOffset::Unrelated => emit_gen_error(
+            RelativeOffset::Unrelated => emit_gen_error(
+                env,
+                E_GEN_UNVERSIONED_SELF_READ,
+                lb.span,
+                "unversioned dynamic frame lookback requires a proved `t - k` (`k : int[1..=W]`) offset".to_owned(),
+            ),
+            RelativeOffset::UnboundedLookback => emit_gen_error(
                 env,
                 E_GEN_UNBOUNDED_LOOKBACK,
                 lb.span,
-                "unbounded data-dependent frame lookback requires a static constant offset"
-                    .to_owned(),
+                "unbounded data-dependent frame lookback requires `k : int[1..=W]`".to_owned(),
             ),
         }
     }

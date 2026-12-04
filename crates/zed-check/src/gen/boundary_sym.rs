@@ -17,17 +17,22 @@ use crate::lit::parse_int_lexeme;
 
 /// Multi-dimensional (or 1D symbolic) boundary box with [`SymAxisInterval`] bounds.
 #[derive(Clone, Debug)]
-pub(crate) struct SymBoundaryBox {
-    pub(crate) axes: Vec<SymAxisInterval>,
-    pub(crate) span: Span,
+pub struct SymBoundaryBox {
+    /// Inclusive symbolic bounds per axis.
+    pub axes: Vec<SymAxisInterval>,
+    /// Source span of the boundary declaration.
+    pub span: Span,
 }
 
 /// Shifted target box `S_0 x ... x S_{d-1}` demanded by a self-read over domain `D`.
 #[derive(Clone, Debug)]
-pub(crate) struct SymReadDemand {
-    pub(crate) domain: Vec<SymAxisInterval>,
-    pub(crate) target: Vec<SymAxisInterval>,
-    pub(crate) span: Span,
+pub struct SymReadDemand {
+    /// Domain box `D`.
+    pub domain: Vec<SymAxisInterval>,
+    /// Shifted target box `φ(D)`.
+    pub target: Vec<SymAxisInterval>,
+    /// Source span of the read.
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -79,34 +84,39 @@ impl SymPieceAxis {
     }
 }
 
-/// Checks `T \ (D ∪ B) == ∅` for a symbolic 1D or multi-dimensional self-read
-/// using syntactic same-symbol tightening + `UtvpiSolver` over coordinates and symbols.
-pub(crate) fn check_sym_read_obligation(
+/// Checks symbolic multi-dimensional read obligation `target \ (domain ∪ boundaries ∪ prior) == ∅`
+/// using syntactic same-symbol tightening and `UtvpiSolver` over coordinates and symbols.
+#[must_use]
+pub fn check_sym_read_obligation(
     boundaries: &[SymBoundaryBox],
     prior_pieces: &[SymBoundaryBox],
     read: &SymReadDemand,
 ) -> MultiDimObligation {
     let dims = read.domain.len();
+    if dims == 0 || dims != read.target.len() {
+        return MultiDimObligation {
+            span: read.span,
+            discharged: false,
+            counterexample: None,
+        };
+    }
     let base_piece: Vec<SymPieceAxis> = read
         .target
         .iter()
         .map(|&iv| SymPieceAxis::new(iv))
         .collect();
-
-    for axis in 0..dims {
-        let d_ax = read.domain[axis];
-        let out_bounds = [(false, d_ax.lo.shifted(-1)), (true, d_ax.hi.shifted(1))];
-        for (is_add_lo, ep) in out_bounds {
+    for (axis, &d_ax) in read.domain.iter().enumerate() {
+        for (is_add_lo, ep) in [(false, d_ax.lo.shifted(-1)), (true, d_ax.hi.shifted(1))] {
             let mut face = base_piece.clone();
-            let non_empty = if is_add_lo {
+            let ok = if is_add_lo {
                 face[axis].add_lo(ep)
             } else {
                 face[axis].add_hi(ep)
             };
-            if !non_empty {
-                continue;
-            }
-            if let Some(witness) = find_uncovered_sym_point(face, boundaries, prior_pieces) {
+            if ok
+                && let Some(witness) =
+                    find_uncovered_sym_point(face, &read.domain, boundaries, prior_pieces)
+            {
                 return MultiDimObligation {
                     span: read.span,
                     discharged: false,
@@ -115,7 +125,6 @@ pub(crate) fn check_sym_read_obligation(
             }
         }
     }
-
     MultiDimObligation {
         span: read.span,
         discharged: true,
@@ -125,6 +134,7 @@ pub(crate) fn check_sym_read_obligation(
 
 fn find_uncovered_sym_point(
     initial: Vec<SymPieceAxis>,
+    domain: &[SymAxisInterval],
     boundaries: &[SymBoundaryBox],
     prior_pieces: &[SymBoundaryBox],
 ) -> Option<Vec<i64>> {
@@ -136,17 +146,11 @@ fn find_uncovered_sym_point(
         .map(|c| c.axes.as_slice())
         .collect();
     cuts.sort_by(|a, b| {
-        for (x, y) in a.iter().zip(*b) {
-            let ord =
-                x.lo.sym
-                    .map(|s| s.0)
-                    .cmp(&y.lo.sym.map(|s| s.0))
-                    .then_with(|| x.lo.off.cmp(&y.lo.off));
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
+        a.iter()
+            .zip(*b)
+            .map(|(x, y)| (x.lo.sym.map(|s| s.0), x.lo.off).cmp(&(y.lo.sym.map(|s| s.0), y.lo.off)))
+            .find(|&ord| ord != std::cmp::Ordering::Equal)
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     let mut pending = vec![initial];
@@ -164,7 +168,9 @@ fn find_uncovered_sym_point(
             return None;
         }
     }
-    pending.first().and_then(|p| solve_sym_piece_utvpi(p))
+    pending
+        .iter()
+        .find_map(|p| solve_sym_piece_utvpi(p, domain))
 }
 
 fn subtract_sym_box(
@@ -195,27 +201,38 @@ fn subtract_sym_box(
     }
 }
 
-fn solve_sym_piece_utvpi(piece: &[SymPieceAxis]) -> Option<Vec<i64>> {
+fn solve_sym_piece_utvpi(piece: &[SymPieceAxis], domain: &[SymAxisInterval]) -> Option<Vec<i64>> {
     let dims = piece.len();
     let mut syms: Vec<SymId> = Vec::new();
-    for ax in piece {
-        for ep in ax.los.iter().chain(&ax.his) {
-            if let Some(s) = ep.sym
-                && !syms.contains(&s)
-            {
-                syms.push(s);
-            }
+    let mut push_sym = |ep: SymEndpoint| {
+        if let Some(s) = ep.sym
+            && !syms.contains(&s)
+        {
+            syms.push(s);
         }
+    };
+    for ax in piece {
+        ax.los.iter().chain(&ax.his).for_each(|&ep| push_sym(ep));
+    }
+    for &d_ax in domain {
+        push_sym(d_ax.lo);
+        push_sym(d_ax.hi);
     }
     let mut solver = UtvpiSolver::new(dims + syms.len());
     for (axis, ax) in piece.iter().enumerate() {
         let y_var = VarId(u32::try_from(axis).unwrap_or(u32::MAX));
-        for &lo in &ax.los {
-            add_bound_ep(&mut solver, y_var, lo, true, dims, &syms);
-        }
-        for &hi in &ax.his {
-            add_bound_ep(&mut solver, y_var, hi, false, dims, &syms);
-        }
+        ax.los
+            .iter()
+            .for_each(|&lo| add_bound_ep(&mut solver, y_var, lo, true, dims, &syms));
+        ax.his
+            .iter()
+            .for_each(|&hi| add_bound_ep(&mut solver, y_var, hi, false, dims, &syms));
+    }
+    if domain
+        .iter()
+        .any(|&iv| !add_sym_interval_non_empty(&mut solver, iv, dims, &syms))
+    {
+        return None;
     }
     match solver.solve() {
         Ok(UtvpiSolution::Sat { model, .. }) => Some(
@@ -228,6 +245,39 @@ fn solve_sym_piece_utvpi(piece: &[SymPieceAxis]) -> Option<Vec<i64>> {
     }
 }
 
+fn sym_var_id(dims: usize, syms: &[SymId], s: SymId) -> VarId {
+    let pos = syms.iter().position(|&x| x == s).unwrap_or(0);
+    VarId(u32::try_from(dims + pos).unwrap_or(u32::MAX))
+}
+
+fn add_sym_interval_non_empty(
+    solver: &mut UtvpiSolver,
+    iv: SymAxisInterval,
+    dims: usize,
+    syms: &[SymId],
+) -> bool {
+    let diff = Int::from(iv.hi.off - iv.lo.off);
+    let c = match (iv.lo.sym, iv.hi.sym) {
+        (None, None) => return iv.lo.off <= iv.hi.off,
+        (Some(a), Some(b)) if a == b => return iv.lo.off <= iv.hi.off,
+        (Some(a), Some(b)) => UtvpiConstraint::Diff {
+            x: sym_var_id(dims, syms, a),
+            y: sym_var_id(dims, syms, b),
+            bound: diff,
+        },
+        (None, Some(b)) => UtvpiConstraint::Lower {
+            var: sym_var_id(dims, syms, b),
+            bound: Int::from(iv.lo.off - iv.hi.off),
+        },
+        (Some(a), None) => UtvpiConstraint::Upper {
+            var: sym_var_id(dims, syms, a),
+            bound: diff,
+        },
+    };
+    let _ = solver.add(c);
+    true
+}
+
 fn add_bound_ep(
     solver: &mut UtvpiSolver,
     y_var: VarId,
@@ -236,19 +286,15 @@ fn add_bound_ep(
     dims: usize,
     syms: &[SymId],
 ) {
-    let s_var_of = |s: SymId| {
-        let pos = syms.iter().position(|&x| x == s).unwrap_or(0);
-        VarId(u32::try_from(dims + pos).unwrap_or(u32::MAX))
-    };
     let c = match (ep.sym, is_lower) {
         (Some(s), true) => UtvpiConstraint::Diff {
-            x: s_var_of(s),
+            x: sym_var_id(dims, syms, s),
             y: y_var,
             bound: Int::from(-ep.off),
         },
         (Some(s), false) => UtvpiConstraint::Diff {
             x: y_var,
-            y: s_var_of(s),
+            y: sym_var_id(dims, syms, s),
             bound: Int::from(ep.off),
         },
         (None, true) => UtvpiConstraint::Lower {
@@ -263,52 +309,51 @@ fn add_bound_ep(
     let _ = solver.add(c);
 }
 
+/// Returns a witness coordinate if symbolic boxes `a` and `b` can intersect.
+pub(crate) fn check_sym_box_overlap(
+    a: &[SymAxisInterval],
+    b: &[SymAxisInterval],
+) -> Option<Vec<i64>> {
+    if a.is_empty()
+        || a.len() != b.len()
+        || a.iter().any(|x| x.is_statically_empty())
+        || b.iter().any(|x| x.is_statically_empty())
+    {
+        return None;
+    }
+    let mut inter = Vec::with_capacity(a.len());
+    for (&pa, &ca) in a.iter().zip(b) {
+        let mut ax = SymPieceAxis::new(pa);
+        if ax.add_lo(ca.lo) && ax.add_hi(ca.hi) {
+            inter.push(ax);
+        } else {
+            return None;
+        }
+    }
+    solve_sym_piece_utvpi(&inter, &[])
+}
+
+fn has_sym_axis(axes: &[SymAxisInterval]) -> bool {
+    axes.iter()
+        .any(|a| a.lo.sym.is_some() || a.hi.sym.is_some())
+}
+
 /// Checks whether any symbolic boundary box overlaps another boundary box
 /// (constant-only lists are handled by the `O(B log^d B)` constant sweep).
 pub(crate) fn check_sym_boundary_collisions(
     boundaries: &[SymBoundaryBox],
 ) -> Vec<(Span, Vec<i64>)> {
-    if !boundaries.iter().any(|b| {
-        b.axes
-            .iter()
-            .any(|a| a.lo.sym.is_some() || a.hi.sym.is_some())
-    }) {
+    if !boundaries.iter().any(|b| has_sym_axis(&b.axes)) {
         return Vec::new();
     }
     let mut out = Vec::new();
     for (j, cur) in boundaries.iter().enumerate() {
-        if cur.axes.is_empty() || cur.axes.iter().any(|a| a.is_statically_empty()) {
-            continue;
-        }
-        let cur_has_sym = cur
-            .axes
-            .iter()
-            .any(|a| a.lo.sym.is_some() || a.hi.sym.is_some());
+        let cur_sym = has_sym_axis(&cur.axes);
         for prev in &boundaries[..j] {
-            if prev.axes.len() != cur.axes.len()
-                || prev.axes.iter().any(|a| a.is_statically_empty())
-            {
+            if !cur_sym && !has_sym_axis(&prev.axes) {
                 continue;
             }
-            let prev_has_sym = prev
-                .axes
-                .iter()
-                .any(|a| a.lo.sym.is_some() || a.hi.sym.is_some());
-            if !cur_has_sym && !prev_has_sym {
-                continue;
-            }
-            let mut inter = Vec::with_capacity(cur.axes.len());
-            let mut ok = true;
-            for (&pa, &ca) in prev.axes.iter().zip(&cur.axes) {
-                let mut ax = SymPieceAxis::new(pa);
-                if ax.add_lo(ca.lo) && ax.add_hi(ca.hi) {
-                    inter.push(ax);
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && let Some(witness) = solve_sym_piece_utvpi(&inter) {
+            if let Some(witness) = check_sym_box_overlap(&prev.axes, &cur.axes) {
                 out.push((cur.span, witness));
                 break;
             }
@@ -324,7 +369,7 @@ pub(crate) fn is_1d_sym_point_covered(
     prior_pieces: &[SymBoundaryBox],
 ) -> bool {
     let ax = SymPieceAxis::new(SymAxisInterval { lo: pt, hi: pt });
-    find_uncovered_sym_point(vec![ax], boundaries, prior_pieces).is_none()
+    find_uncovered_sym_point(vec![ax], &[], boundaries, prior_pieces).is_none()
 }
 
 enum EpOp {
@@ -360,8 +405,7 @@ fn eval_sym_ep_op(
     match op {
         EpOp::Eval(id) => match arena.expr(id)? {
             Expr::Int(sym) => {
-                let s = interner.resolve(*sym)?;
-                let v = parse_int_lexeme(s, false)?.to_i64()?;
+                let v = parse_int_lexeme(interner.resolve(*sym)?, false)?.to_i64()?;
                 vals.push(SymEndpoint::constant(i128::from(v)));
             }
             Expr::Name(sym) => vals.push(SymEndpoint {
@@ -371,22 +415,18 @@ fn eval_sym_ep_op(
             Expr::Unary {
                 op: UnaryOp::Neg,
                 operand,
-            } => {
-                ops.push(EpOp::Neg);
-                ops.push(EpOp::Eval(*operand));
-            }
+            } => ops.extend([EpOp::Neg, EpOp::Eval(*operand)]),
             Expr::Binary {
-                op: op_kind @ (BinOp::Add | BinOp::Sub),
+                op: op_k @ (BinOp::Add | BinOp::Sub),
                 lhs,
                 rhs,
             } => {
-                ops.push(if *op_kind == BinOp::Add {
+                let tag = if *op_k == BinOp::Add {
                     EpOp::Add
                 } else {
                     EpOp::Sub
-                });
-                ops.push(EpOp::Eval(*rhs));
-                ops.push(EpOp::Eval(*lhs));
+                };
+                ops.extend([tag, EpOp::Eval(*rhs), EpOp::Eval(*lhs)]);
             }
             _ => return None,
         },
@@ -447,10 +487,7 @@ pub fn extract_index_key_sym_interval(
             let lo = extract_sym_endpoint(arena, interner, *start)?;
             let raw_hi = extract_sym_endpoint(arena, interner, *end_e)?;
             let hi = if *kind == RangeKind::Below {
-                SymEndpoint {
-                    sym: raw_hi.sym,
-                    off: raw_hi.off.saturating_sub(1),
-                }
+                raw_hi.shifted(-1)
             } else {
                 raw_hi
             };

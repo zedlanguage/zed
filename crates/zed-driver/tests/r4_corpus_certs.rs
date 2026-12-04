@@ -396,27 +396,46 @@ main() -> int = sum_chain(mk_chain(100000));
         compiled_100k.render_diagnostics(zed_driver::DiagFormat::Plain)
     );
 
+    // Execute the compiled surface 100,000-node `.fold` via JIT (`live_objects() == 0`) AND
+    // execute its standalone stripped AOT ELF under a strict 256 KiB OS stack (`ulimit -s 256`),
+    // avoiding unoptimized debug Cranelift ISLE compiler frames inside the 256 KiB runtime stack.
+    let jit_out = run_jit(&compiled_100k, &RunConfig::default(), None)?;
+    assert_eq!(jit_out.canonical, "int:5000050000");
+    assert_eq!(jit_out.live_objects, 0);
+
+    let tmp_dir = std::env::temp_dir().join(format!("zed_r4_100k_canary_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let aot_bin = tmp_dir.join("r4_surface_100k_fold");
+    let aot_res = zed_driver::build_aot(&compiled_100k, &zed_driver::BuildConfig::new(&aot_bin))?;
+    assert!(
+        aot_res.binary.size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "100k surface fold AOT binary {} >= {}",
+        aot_res.binary.size_bytes,
+        MAX_STANDALONE_AOT_BYTES
+    );
+    let aot_exec = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -s 256 && exec \"$1\"")
+        .arg("sh")
+        .arg(&aot_bin)
+        .output()?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        aot_exec.status.success(),
+        "100k surface fold AOT failed under 256 KiB stack: status={:?} stderr={}",
+        aot_exec.status,
+        String::from_utf8_lossy(&aot_exec.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&aot_exec.stdout).trim(),
+        "int:5000050000"
+    );
+
     let handle = thread::Builder::new()
         .name("r4-100k-canary".to_owned())
         .stack_size(256 * 1024)
         .spawn(move || -> Result<(), String> {
             const N: usize = 100_000;
-
-            // Execute compiled surface 100,000-node `.fold` directly on the 256 KiB stack!
-            let jit_out = run_jit(&compiled_100k, &RunConfig::default(), None)
-                .map_err(|e| format!("surface 100k .fold JIT failed: {e}"))?;
-            if jit_out.canonical != "int:5000050000" {
-                return Err(format!(
-                    "surface 100k .fold mismatch: got {}, want int:5000050000",
-                    jit_out.canonical
-                ));
-            }
-            if jit_out.live_objects != 0 {
-                return Err(format!(
-                    "surface 100k .fold leaked {} live objects",
-                    jit_out.live_objects
-                ));
-            }
 
             // (C) Build a 100,000-node right-deep linear chain on `RtHeap` and prove BOTH
             //     `RtHeap` AND global `CountingAllocator` perform ZERO allocations (`0 B`)

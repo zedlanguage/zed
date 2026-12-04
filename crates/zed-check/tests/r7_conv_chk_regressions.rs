@@ -185,12 +185,24 @@ main() -> int = {
         })
     ));
 
-    // Stmt-fn initialization cycle with intervening bind reports exact `R7-N2` kind in both tiers.
-    let stmt_fn_cycle = "\
+    // Independent pure `z = 5` has zero causal dependency on `mid = f(3)` and orders cleanly;
+    // a genuine data cycle `z = mid + 5` still diagnoses `R7-N2` in both tiers.
+    let pure_reordered = "\
 main() -> int = {
     local f(n: int) -> int = g(n);
     mid = f(3);
     z = 5;
+    local g(n: int) -> int = z + n;
+    mid
+};
+";
+    assert_eq!(eval_elaborated(pure_reordered), Value::Int(Int::from(8)));
+
+    let stmt_fn_cycle = "\
+main() -> int = {
+    local f(n: int) -> int = g(n);
+    mid = f(3);
+    z = mid + 5;
     local g(n: int) -> int = z + n;
     mid
 };
@@ -259,7 +271,7 @@ main() -> int = {
         Value::Int(Int::from(21))
     );
 
-    // Self-recursive capturing local fn passing itself by pun must fail cleanly as capturing rec.
+    // Self-recursive capturing local fn passing itself by pun lowers cleanly with ZIR == Kernel parity.
     let self_rec_pun = "\
 apply1(f: (int) -> int, x: int) -> int = f(x);
 main() -> int = {
@@ -268,14 +280,7 @@ main() -> int = {
     f(2)
 };
 ";
-    let mut interner = Interner::new();
-    assert!(matches!(
-        elaborate_module_source(FileId(0), self_rec_pun, &mut interner),
-        Err(ElabError::UnsupportedExpr {
-            kind: "capturing recursive local function",
-            ..
-        })
-    ));
+    assert_eq!(eval_elaborated(self_rec_pun), Value::Int(Int::from(1)));
 }
 
 #[test]

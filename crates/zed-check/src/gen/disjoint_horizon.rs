@@ -1,5 +1,6 @@
-//! `O(1)`-query exclusive-arm horizon and inclusion-exclusion counter trackers
-//! backing threshold-free `O(w log w)` symbolic split disjointness in [`super`].
+//! `O(depth)`-query ancestor branch-path trie horizon and inclusion-exclusion
+//! counter trackers backing threshold-free `O(w log w)` piecewise and symbolic
+//! split disjointness in [`super`].
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
@@ -7,33 +8,46 @@ use zed_span::Span;
 
 use crate::gen_check::disjoint::ExclusiveArm;
 
-/// Tracks the maximum `val` (`i128`) seen so far across entries, supporting
-/// `O(1)` queries for any entry `(idx, span)` that is NOT mutually exclusive
-/// with a query `arm` and has `val >= min_val`.
+/// Returns `true` iff ancestor branch paths `a` and `b` share ANY enclosing
+/// `branch_id` with differing `arm_idx` (`design/03-04 §4.6`).
+#[must_use]
+pub fn branch_paths_exclusive(a: &[ExclusiveArm], b: &[ExclusiveArm]) -> bool {
+    for &x in a {
+        for &y in b {
+            if x.branch_id == y.branch_id && x.arm_idx != y.arm_idx {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Branch-path prefix trie tracking the maximum `val` (`i128`) seen so far,
+/// supporting `O(path.len())` queries for any earlier entry `(idx, span)` that
+/// is NOT mutually exclusive with a query ancestor `path` and has `val >= min_val`.
 #[derive(Default)]
-pub(super) struct ArmHorizon {
+pub(crate) struct ArmHorizon {
     unarmed: Option<(i128, usize, Span)>,
-    per_branch: FastHashMap<u32, FastHashMap<u32, (i128, usize, Span)>>,
+    by_branch: FastHashMap<u32, FastHashMap<u32, Box<ArmHorizon>>>,
     top1_branch: Option<(u32, i128, usize, Span)>,
     top2_branch: Option<(u32, i128, usize, Span)>,
 }
 
 impl ArmHorizon {
-    pub(super) fn insert(&mut self, arm: Option<ExclusiveArm>, val: i128, idx: usize, span: Span) {
-        let Some(ea) = arm else {
-            if self.unarmed.is_none_or(|(v, _, _)| val > v) {
-                self.unarmed = Some((val, idx, span));
-            }
-            return;
-        };
-        let arm_map = self.per_branch.entry(ea.branch_id).or_default();
-        let update = arm_map
-            .get(&ea.arm_idx)
-            .is_none_or(|&(prev_v, _, _)| val > prev_v);
-        if update {
-            arm_map.insert(ea.arm_idx, (val, idx, span));
+    pub(crate) fn insert(&mut self, path: &[ExclusiveArm], val: i128, idx: usize, span: Span) {
+        let mut cur = self;
+        for &ea in path {
+            cur.update_branch_tops(ea.branch_id, val, idx, span);
+            cur = cur
+                .by_branch
+                .entry(ea.branch_id)
+                .or_default()
+                .entry(ea.arm_idx)
+                .or_default();
         }
-        self.update_branch_tops(ea.branch_id, val, idx, span);
+        if cur.unarmed.is_none_or(|(v, _, _)| val > v) {
+            cur.unarmed = Some((val, idx, span));
+        }
     }
 
     fn update_branch_tops(&mut self, branch_id: u32, val: i128, idx: usize, span: Span) {
@@ -64,10 +78,10 @@ impl ArmHorizon {
         }
     }
 
-    pub(super) fn find_conflict(
+    pub(crate) fn find_conflict(
         &self,
         min_val: i128,
-        arm: Option<ExclusiveArm>,
+        path: &[ExclusiveArm],
     ) -> Option<(usize, Span)> {
         let mut best: Option<(usize, Span)> = None;
         let mut consider = |cand: (i128, usize, Span)| {
@@ -75,39 +89,42 @@ impl ArmHorizon {
                 best = Some((cand.1, cand.2));
             }
         };
-        if let Some(u) = self.unarmed {
+        let mut cur = self;
+        for &ea in path {
+            if let Some(u) = cur.unarmed {
+                consider(u);
+            }
+            if let Some((b1, v1, i1, s1)) = cur.top1_branch
+                && b1 != ea.branch_id
+            {
+                consider((v1, i1, s1));
+            }
+            if let Some((b2, v2, i2, s2)) = cur.top2_branch
+                && b2 != ea.branch_id
+            {
+                consider((v2, i2, s2));
+            }
+            let Some(next) = cur
+                .by_branch
+                .get(&ea.branch_id)
+                .and_then(|arms| arms.get(&ea.arm_idx))
+            else {
+                return best;
+            };
+            cur = next;
+        }
+        if let Some(u) = cur.unarmed {
             consider(u);
         }
-        match arm {
-            None => {
-                if let Some((_, v, i, s)) = self.top1_branch {
-                    consider((v, i, s));
-                }
-            }
-            Some(ea) => {
-                if let Some((b1, v1, i1, s1)) = self.top1_branch
-                    && b1 != ea.branch_id
-                {
-                    consider((v1, i1, s1));
-                }
-                if let Some((b2, v2, i2, s2)) = self.top2_branch
-                    && b2 != ea.branch_id
-                {
-                    consider((v2, i2, s2));
-                }
-                if let Some(arm_map) = self.per_branch.get(&ea.branch_id)
-                    && let Some(&same_arm) = arm_map.get(&ea.arm_idx)
-                {
-                    consider(same_arm);
-                }
-            }
+        if let Some((_, v1, i1, s1)) = cur.top1_branch {
+            consider((v1, i1, s1));
         }
         best
     }
 }
 
-/// Two-top-key wrapper around [`ArmHorizon`] supporting `O(1)` conflict queries
-/// that additionally exclude one forbidden `Option<SymId>` tag (`other_sym != excl`).
+/// Two-top-key wrapper around [`ArmHorizon`] supporting `O(depth)` conflict
+/// queries that additionally exclude one forbidden `Option<SymId>` tag.
 #[derive(Default)]
 pub(super) struct KeyedArmHorizon {
     by_sym: FastHashMap<Option<SymId>, ArmHorizon>,
@@ -119,7 +136,7 @@ impl KeyedArmHorizon {
     pub(super) fn insert(
         &mut self,
         sym_tag: Option<SymId>,
-        arm: Option<ExclusiveArm>,
+        path: &[ExclusiveArm],
         val: i128,
         idx: usize,
         span: Span,
@@ -127,7 +144,7 @@ impl KeyedArmHorizon {
         self.by_sym
             .entry(sym_tag)
             .or_default()
-            .insert(arm, val, idx, span);
+            .insert(path, val, idx, span);
         if self.top1_sym.is_none() {
             self.top1_sym = Some(sym_tag);
         } else if self.top1_sym != Some(sym_tag) && self.top2_sym.is_none() {
@@ -139,7 +156,7 @@ impl KeyedArmHorizon {
         &self,
         excluded_sym: Option<SymId>,
         min_val: i128,
-        arm: Option<ExclusiveArm>,
+        path: &[ExclusiveArm],
     ) -> Option<(usize, Span)> {
         if self.by_sym.len() <= 2 {
             let mut best: Option<(usize, Span)> = None;
@@ -147,7 +164,7 @@ impl KeyedArmHorizon {
                 if k == excluded_sym {
                     continue;
                 }
-                if let Some(hit) = h.find_conflict(min_val, arm)
+                if let Some(hit) = h.find_conflict(min_val, path)
                     && best.is_none_or(|(bi, _)| hit.0 < bi)
                 {
                     best = Some(hit);
@@ -155,14 +172,11 @@ impl KeyedArmHorizon {
             }
             return best;
         }
-        // When `>= 3` distinct symbol tags are present, check `top1_sym`/`top2_sym`;
-        // if neither conflicts (e.g. due to branch exclusivity), scan remaining keys
-        // only when needed (bounded by distinct symbols at cut `s`).
         for cand_opt in [self.top1_sym, self.top2_sym] {
             if let Some(k) = cand_opt
                 && k != excluded_sym
                 && let Some(h) = self.by_sym.get(&k)
-                && let Some(hit) = h.find_conflict(min_val, arm)
+                && let Some(hit) = h.find_conflict(min_val, path)
             {
                 return Some(hit);
             }
@@ -172,7 +186,7 @@ impl KeyedArmHorizon {
             if k == excluded_sym || Some(k) == self.top1_sym || Some(k) == self.top2_sym {
                 continue;
             }
-            if let Some(hit) = h.find_conflict(min_val, arm)
+            if let Some(hit) = h.find_conflict(min_val, path)
                 && best.is_none_or(|(bi, _)| hit.0 < bi)
             {
                 best = Some(hit);
@@ -182,35 +196,44 @@ impl KeyedArmHorizon {
     }
 }
 
-/// `O(1)` counter of entries that are NOT mutually exclusive with a query `arm`.
+/// `O(path.len())` ancestor branch-trie counter of entries NOT mutually
+/// exclusive with a query branch path.
 #[derive(Default)]
 pub(super) struct ArmCounter {
     total: usize,
-    by_branch: FastHashMap<u32, (usize, FastHashMap<u32, usize>)>,
+    by_branch: FastHashMap<u32, (usize, FastHashMap<u32, Box<ArmCounter>>)>,
 }
 
 impl ArmCounter {
-    pub(super) fn insert(&mut self, arm: Option<ExclusiveArm>) {
-        self.total += 1;
-        if let Some(ea) = arm {
-            let entry = self
+    pub(super) fn insert(&mut self, path: &[ExclusiveArm]) {
+        let mut cur = self;
+        for &ea in path {
+            cur.total += 1;
+            let entry = cur
                 .by_branch
                 .entry(ea.branch_id)
                 .or_insert_with(|| (0, FastHashMap::default()));
             entry.0 += 1;
-            *entry.1.entry(ea.arm_idx).or_insert(0) += 1;
+            cur = entry.1.entry(ea.arm_idx).or_default();
         }
+        cur.total += 1;
     }
 
-    pub(super) fn count_non_exclusive(&self, arm: Option<ExclusiveArm>) -> usize {
-        let Some(ea) = arm else {
-            return self.total;
-        };
-        let Some((br_total, arm_counts)) = self.by_branch.get(&ea.branch_id) else {
-            return self.total;
-        };
-        let same_arm = arm_counts.get(&ea.arm_idx).copied().unwrap_or(0);
-        self.total - *br_total + same_arm
+    pub(super) fn count_non_exclusive(&self, path: &[ExclusiveArm]) -> usize {
+        let mut cur = self;
+        let mut acc = cur.total;
+        for &ea in path {
+            let Some((br_total, arm_map)) = cur.by_branch.get(&ea.branch_id) else {
+                return acc;
+            };
+            acc -= *br_total;
+            let Some(next) = arm_map.get(&ea.arm_idx) else {
+                return acc;
+            };
+            acc += next.total;
+            cur = next;
+        }
+        acc
     }
 }
 

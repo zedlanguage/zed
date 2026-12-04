@@ -822,7 +822,7 @@ sib_b() = { loc[k in 0..<4] = k; loc };
     for (src, code) in [
         (
             "f() = { w = loop t { initial p = 0; while t < 3; b = w::frames[t].p; p' = p + b; }; w };",
-            E_GEN_FORWARD_READ,
+            "E_GEN_SELF_CYCLE",
         ),
         (
             "f() = { w = loop t { initial p = 0; while t < 3; c = w::frames[0].p; p' = p + c; }; w };",

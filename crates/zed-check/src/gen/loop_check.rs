@@ -17,7 +17,10 @@ use crate::env::TypeEnv;
 use crate::gen_check::{
     E_GEN_GUARD_NOT_BOOL, E_GEN_PRIMED_READ, E_GEN_SELF_LOOP_FIELD, E_GEN_UNPRIMED_LOOP_PUSH,
     E_GEN_UNUPDATED_RECURRENCE, GuardPlan, GuardPos,
-    checkpoint::{MustAssignResult, analyze_must_assign, compute_break_checkpoints},
+    checkpoint::{
+        MustAssignResult, analyze_must_assign, check_break_checkpoint_acyclicity,
+        compute_break_checkpoints,
+    },
     emit_gen_error, emit_gen_error_with_note, ensure_top_loop_bindings_indexed,
     flow::{LoopFlowAnalysis, analyze_loop_flow},
     loop_init::{
@@ -28,7 +31,7 @@ use crate::gen_check::{
         first_update_spans, synthesize_loop_plan,
     },
     presburger::synthesize_loop_step_count,
-    retention::infer_retention_windows,
+    retention::infer_retention_windows_typed,
     state::{ActiveLoopCtx, GenFrame, LoopBodyState, LoopInitState},
     widen::{check_declared_gen_var_updates, widen_gen_carrier},
 };
@@ -325,6 +328,7 @@ fn analyze_and_build_loop_plan(
     );
     emit_flow_diagnostics(env, inputs.interner, &flow);
     let checkpoints = compute_break_checkpoints(&flow.break_dag);
+    check_break_checkpoint_acyclicity(env, &checkpoints, &flow.break_dag, state.span);
     let must_assign = analyze_must_assign(inputs.ast, inputs.interner, state.body);
     let step_count = synthesize_loop_step_count(
         inputs.ast,
@@ -350,9 +354,9 @@ fn analyze_and_build_loop_plan(
         &step_count,
         &carry_fallback_vars,
     );
-    let retention = infer_retention_windows(
-        inputs.ast,
-        inputs.interner,
+    let retention = infer_retention_windows_typed(
+        env,
+        inputs,
         &state.summary,
         &flow,
         state.step_var,
@@ -428,22 +432,14 @@ fn emit_flow_diagnostics(env: &mut TypeEnv, interner: &Interner, flow: &LoopFlow
     }
     for &(sym, span) in &flow.illegal_primed_reads {
         let name = interner.resolve(sym).unwrap_or("?");
-        emit_gen_error(
-            env,
-            E_GEN_PRIMED_READ,
-            span,
-            format!("primed variable `{name}` may only be read in `until` guards"),
-        );
+        let msg = format!("primed variable `{name}` may only be read in `until` guards");
+        emit_gen_error(env, E_GEN_PRIMED_READ, span, msg);
     }
     for &(sym, span) in &flow.unprimed_loop_pushes {
         let name = interner.resolve(sym).unwrap_or("?");
-        emit_gen_error_with_note(
-            env,
-            E_GEN_UNPRIMED_LOOP_PUSH,
-            span,
-            format!("unprimed keyed push `{name}[...] <- ...` inside a `loop`"),
-            format!("write `{name}'[...] <- ...` to target the new generation frame"),
-        );
+        let msg = format!("unprimed keyed push `{name}[...] <- ...` inside a `loop`");
+        let note = format!("write `{name}'[...] <- ...` to target the new generation frame");
+        emit_gen_error_with_note(env, E_GEN_UNPRIMED_LOOP_PUSH, span, msg, note);
     }
 }
 

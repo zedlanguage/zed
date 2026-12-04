@@ -16,9 +16,73 @@ use crate::elab::{ArgSource, match_call_args, unwrap_annotated};
 use crate::env::TypedUnit;
 use crate::infer_step::PunSite;
 
-pub(super) const MSG_MUTUAL_LOCAL: &str = "mutually recursive local function";
 pub(super) const MSG_STMT_FN_CYCLE: &str =
     "local function used before its captured binding is defined";
+
+/// Returns `true` when `sid` is a non-commuting causal/effectful statement
+/// (port push/read/lookup, `*.` mutation, `return`/`break`/loop stop, or
+/// failure-discard guard) that MUST preserve relative statement order (`Law 23`).
+/// Independent pure `Bind`/`IndexedDef` statements return `false`.
+pub(super) fn stmt_is_causal_barrier(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    sid: StmtId,
+) -> bool {
+    let Some(stmt) = ast.stmt(sid) else {
+        return false;
+    };
+    match stmt {
+        Stmt::Push { .. }
+        | Stmt::Return(_)
+        | Stmt::Break
+        | Stmt::While(_)
+        | Stmt::Until(_)
+        | Stmt::Initial { .. } => true,
+        Stmt::Expr(e) => {
+            expr_has_causal_effect(ast, resolved, typed, *e) || expr_may_fail(typed, *e)
+        }
+        Stmt::Bind { value, .. } => expr_has_causal_effect(ast, resolved, typed, *value),
+        Stmt::IndexedDef { .. } | Stmt::Error => false,
+        Stmt::Decl(raw) => match ast.decl(unwrap_annotated(ast, *raw)) {
+            Some(Decl::Push { .. }) => true,
+            Some(Decl::Expr(e)) => {
+                expr_has_causal_effect(ast, resolved, typed, *e) || expr_may_fail(typed, *e)
+            }
+            Some(Decl::Bind { value, .. }) => expr_has_causal_effect(ast, resolved, typed, *value),
+            _ => false,
+        },
+    }
+}
+
+pub(super) fn expr_has_causal_effect(
+    ast: &AstArena,
+    _resolved: &ResolvedUnit,
+    _typed: &TypedUnit,
+    root: ExprId,
+) -> bool {
+    let mut causal = false;
+    walk_expr_preorder(ast, root, |eid| {
+        if causal {
+            return false;
+        }
+        if matches!(
+            ast.expr(eid),
+            Some(Expr::MutMethodCall { .. } | Expr::ReadFacet { .. })
+        ) {
+            causal = true;
+            return false;
+        }
+        true
+    });
+    causal
+}
+
+fn expr_may_fail(typed: &TypedUnit, eid: ExprId) -> bool {
+    typed
+        .expr_type(eid)
+        .is_some_and(|ty| typed.arena.carriers(ty).contains(zed_types::Carrier::Atom))
+}
 
 pub(super) fn build_sibling_sccs(count: usize, edges: &[Vec<usize>]) -> zed_ds::SccResult {
     let mut gb = DiGraphBuilder::with_nodes(count);
@@ -83,14 +147,41 @@ pub(super) fn collect_bind_defs(
     }
 }
 
-pub(super) fn stmt_rhs_expr(ast: &AstArena, sid: StmtId) -> Option<ExprId> {
-    match ast.stmt(sid)? {
-        Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. } => Some(*value),
-        Stmt::Decl(raw) => match ast.decl(unwrap_annotated(ast, *raw))? {
-            Decl::Bind { value, .. } | Decl::Expr(value) | Decl::Push { value, .. } => Some(*value),
-            _ => None,
+pub(super) fn stmt_rhs_exprs(ast: &AstArena, sid: StmtId, out: &mut Vec<ExprId>) {
+    match ast.stmt(sid) {
+        Some(Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. }) => {
+            out.push(*value);
+        }
+        Some(Stmt::Decl(raw)) => match ast.decl(unwrap_annotated(ast, *raw)) {
+            Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::Push { value, .. }) => {
+                out.push(*value);
+            }
+            Some(Decl::IndexedDef {
+                keys,
+                value,
+                boundaries,
+                ..
+            }) => {
+                for k in keys {
+                    match *k {
+                        zed_syntax::ast::IndexKey::Bound { iter, .. } => out.push(iter),
+                        zed_syntax::ast::IndexKey::Expr { expr, .. } => out.push(expr),
+                    }
+                }
+                out.push(*value);
+                for b in boundaries {
+                    for k in &b.keys {
+                        match *k {
+                            zed_syntax::ast::IndexKey::Bound { iter, .. } => out.push(iter),
+                            zed_syntax::ast::IndexKey::Expr { expr, .. } => out.push(expr),
+                        }
+                    }
+                    out.push(b.value);
+                }
+            }
+            _ => {}
         },
-        _ => None,
+        _ => {}
     }
 }
 

@@ -2,6 +2,11 @@
 //! zero-capture local functions lift to private ZIR functions, capturing local
 //! functions lower to closures, and local binds mirror `Stmt::Bind`.
 
+mod indexed;
+mod indexed_kernel;
+mod mutual_kernel;
+mod mutual_zir;
+pub(crate) use self::mutual_zir::lower_zir_overload_alias;
 pub(crate) mod order;
 
 use zed_hash::FastHashMap;
@@ -9,7 +14,7 @@ use zed_intern::SymId;
 use zed_kernel::{Term, TermId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param};
+use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param};
 use zed_types::TypeNode;
 use zed_zir::{FuncId, ParamSpec, RegionId, RegionKind, ValueId};
 
@@ -87,17 +92,29 @@ pub(crate) fn exec_zir_local_decl(
             kind: "block-local method declaration",
             span: dspan,
         }),
-        Decl::IndexedDef { .. } => Err(ElabError::UnsupportedExpr {
-            kind: "indexed definition",
-            span: dspan,
-        }),
-        Decl::TypeAlias { .. }
-        | Decl::Struct { .. }
-        | Decl::Signature { .. }
-        | Decl::Import { .. }
-        | Decl::UnitAnnot(_)
-        | Decl::Annotated { .. }
-        | Decl::Error => Ok(()),
+        Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        } => {
+            let def_id = ctx
+                .resolved
+                .decl_def(decl_id)
+                .or_else(|| ctx.binder_defs.get(&(name, dspan)).copied())
+                .ok_or(ElabError::UnresolvedBinding { name, span: dspan })?;
+            indexed::lower_zir_local_indexed_def(
+                ctx,
+                def_id,
+                name,
+                &keys,
+                value,
+                &boundaries,
+                dspan,
+            )
+        }
+        _ => Ok(()),
     }
 }
 
@@ -120,11 +137,15 @@ fn enter_zir_local_fn(
     if ctx.func_meta.contains_key(&def_id) {
         return enter_lifted_zir_local_fn(ctx, def_id, name, &params, body, span, work);
     }
-    if expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id) {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "capturing recursive local function",
-            span,
-        });
+    let first = mutual_zir::CapturingRecMember {
+        def_id,
+        name,
+        params: params.clone(),
+        body,
+        span,
+    };
+    if let Some(group) = mutual_zir::collect_capturing_rec_group(ctx, first, work) {
+        return mutual_zir::lower_capturing_rec_zir_scc(ctx, group);
     }
     let fn_fact = ctx.def_fact(def_id);
     ctx.local_fn_params.insert(def_id, params.clone());
@@ -247,40 +268,68 @@ pub(crate) fn enter_kernel_local_decl(
             items,
             stmt_chunks,
         ),
-        Decl::Expr(e) => {
+        Decl::Expr(e) | Decl::Push { value: e, .. } => {
             stmt_chunks.push(vec![
                 KStep::PopNonTail,
                 KStep::EnterExpr(e),
                 KStep::PushNonTail,
             ]);
-            items.push(classify_kdiscard_item(ctx, e, dspan));
-            Ok(())
-        }
-        Decl::Push { value: e, .. } => {
-            stmt_chunks.push(vec![
-                KStep::PopNonTail,
-                KStep::EnterExpr(e),
-                KStep::PushNonTail,
-            ]);
-            items.push(KBlockItem::Discard);
+            items.push(if matches!(decl, Decl::Push { .. }) {
+                KBlockItem::Discard
+            } else {
+                classify_kdiscard_item(ctx, e, dspan)
+            });
             Ok(())
         }
         Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
             kind: "block-local method declaration",
             span: dspan,
         }),
-        Decl::IndexedDef { .. } => Err(ElabError::UnsupportedExpr {
-            kind: "indexed definition",
-            span: dspan,
-        }),
-        Decl::TypeAlias { .. }
-        | Decl::Struct { .. }
-        | Decl::Signature { .. }
-        | Decl::Import { .. }
-        | Decl::UnitAnnot(_)
-        | Decl::Annotated { .. }
-        | Decl::Error => Ok(()),
+        Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        } => enter_kernel_indexed_decl(
+            ctx,
+            (decl_id, name, dspan),
+            (&keys, value, &boundaries),
+            items,
+            stmt_chunks,
+        ),
+        _ => Ok(()),
     }
+}
+
+fn enter_kernel_indexed_decl(
+    ctx: &mut KernelLowerer<'_>,
+    meta: (DeclId, SymId, Span),
+    parts: (
+        &[zed_syntax::ast::IndexKey],
+        ExprId,
+        &[zed_syntax::ast::BoundaryItem],
+    ),
+    items: &mut Vec<KBlockItem>,
+    stmt_chunks: &mut Vec<Vec<KStep>>,
+) -> Result<(), ElabError> {
+    let (decl_id, name, dspan) = meta;
+    let def_id = ctx
+        .resolved
+        .decl_def(decl_id)
+        .or_else(|| ctx.binder_defs.get(&(name, dspan)).copied())
+        .ok_or(ElabError::UnresolvedBinding { name, span: dspan })?;
+    indexed_kernel::lower_kernel_local_indexed_def(
+        ctx,
+        def_id,
+        name,
+        parts.0,
+        parts.1,
+        parts.2,
+        dspan,
+        items,
+        stmt_chunks,
+    )
 }
 
 struct KernelLocalFn {
@@ -370,7 +419,8 @@ pub(crate) fn enter_klambda_impl(
     Ok(())
 }
 
-/// Wraps `body` in a single `Term::Let` binding `sym = val_term`.
+/// Wraps `body` in a single `Term::Let` binding `sym = val_term`, substituting
+/// pre-lowered local `IndexedDef` terms and expanding mutual local-function SCC packs.
 pub(crate) fn wrap_kdef_let(
     ctx: &mut KernelLowerer<'_>,
     sym: SymId,
@@ -378,6 +428,20 @@ pub(crate) fn wrap_kdef_let(
     body: TermId,
     span: Span,
 ) -> TermId {
+    if sym.0 & 0x8000_0000 != 0 {
+        let def_id = DefId(sym.0 & 0x7FFF_FFFF);
+        if ctx.func_infos.contains_key(&def_id)
+            && let Some(mutual) =
+                mutual_kernel::try_wrap_kmutual_scc_let(ctx, sym, val_term, body, span)
+        {
+            return mutual;
+        }
+        if matches!(ctx.arena.get(val_term), Some(Term::Tuple(v)) if v.is_empty())
+            && let Some(&pre_term) = ctx.def_terms.get(def_id)
+        {
+            return indexed_kernel::wrap_kindexed_let(ctx, def_id, sym, pre_term, body, span);
+        }
+    }
     ctx.arena.alloc_spanned(
         Term::Let {
             name: sym,
@@ -431,46 +495,4 @@ pub(super) fn allocate_lifted_zir_fn(
             body_expr: body,
         },
     );
-}
-
-/// Handles an un-selected overload or overload-alias `Expr::Name` inside
-/// `ZirLowerer`: records unannotated `g = f` alias bindings (whose binder type
-/// is an intersection) as zero-cost `Unit` and rejects annotated or escaping
-/// multi-arm overload values cleanly.
-pub(crate) fn lower_zir_overload_alias(
-    ctx: &mut ZirLowerer<'_>,
-    span: Span,
-    work: &[LowerStep],
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let n = work.len();
-    if n >= 2
-        && matches!(work[n - 1], LowerStep::PopNonTail)
-        && let LowerStep::FinishBindStmt {
-            targets,
-            span: bspan,
-        } = &work[n - 2]
-        && let [BindTarget::Name(bsym)] = targets.as_slice()
-        && let Some(&target_def) = ctx.binder_defs.get(&(*bsym, *bspan))
-        && matches!(
-            ctx.typed
-                .def_type(target_def)
-                .and_then(|t| ctx.typed.arena.get(t)),
-            Some(TypeNode::Inter(_) | TypeNode::Fn { .. })
-        )
-    {
-        ctx.overload_alias_defs.insert(target_def);
-        let u = ctx.emit_const(
-            ctx.cur_region,
-            zed_zir::ConstVal::Unit,
-            zed_zir::EdgeFact::typed(zed_zir::ZirType::Unit),
-            span,
-        );
-        vals.push(u);
-        return Ok(());
-    }
-    Err(ElabError::UnsupportedExpr {
-        kind: "multi-arm overload value",
-        span,
-    })
 }

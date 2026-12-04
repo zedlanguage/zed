@@ -5,7 +5,9 @@
 #[path = "boundary_boxes.rs"]
 mod boundary_boxes;
 #[path = "boundary_sym.rs"]
-pub(crate) mod boundary_sym;
+pub mod boundary_sym;
+#[path = "hyperplane.rs"]
+pub mod hyperplane;
 
 use zed_domains::{UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId};
 use zed_ds::radix_sort_by_u64;

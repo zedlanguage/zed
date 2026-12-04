@@ -2,14 +2,24 @@
 //! hub nodes for overload sets), intra-SCC edge extraction for Bourdoncle WTO,
 //! and overload-cache invalidation for [`crate::infer_decl`] and [`crate::rec`].
 
-use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
+use std::collections::VecDeque;
+
+use zed_diag::DiagDoc;
+use zed_ds::{
+    DiGraph, DiGraphBuilder, NodeId as DsNodeId, WtoElem, bourdoncle_wto_all, tarjan_scc,
+};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, OverloadSetId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
 
 use crate::env::TypeEnv;
+use crate::infer::CheckInputs;
 use crate::rec::{push_decl_exprs, push_expr_children_with_owner};
+
+/// Diagnostic code: static Tier-1 value-declaration dependency cycle (`design/01-01 §2`).
+pub const E_VALUE_CYCLE: &str = "E_VALUE_CYCLE";
 
 /// One strongly connected component of top-level declarations in callee-first order.
 #[derive(Clone, Debug)]
@@ -47,7 +57,7 @@ pub(crate) fn order_top_decls_sccs(
     if n == 0 {
         return Vec::new();
     }
-    let (def_to_idx, by_name) = index_value_decls(ast, top_decls, resolved);
+    let (def_to_idx, by_name, loop_bind_decls) = index_value_decls(ast, top_decls, resolved);
     if def_to_idx.is_empty() {
         return (0..n)
             .map(|i| DeclScc {
@@ -63,6 +73,7 @@ pub(crate) fn order_top_decls_sccs(
         resolved,
         def_to_idx: &def_to_idx,
         by_name: &by_name,
+        loop_bind_decls: &loop_bind_decls,
         set_hubs: FastHashMap::default(),
         name_hubs: FastHashMap::default(),
         next_node: n,
@@ -164,18 +175,179 @@ fn extract_local_edges(
     local_edges
 }
 
+/// Builds the intra-SCC dataflow graph (`callee -> caller`) and its Bourdoncle WTO.
+pub(crate) fn build_scc_wto(k: usize, local_edges: &[(usize, usize)]) -> Vec<WtoElem> {
+    let mut gb = DiGraphBuilder::with_nodes(k);
+    for &(caller, callee) in local_edges {
+        if caller < k && callee < k {
+            gb.add_edge(DsNodeId(callee as u32), DsNodeId(caller as u32));
+        }
+    }
+    bourdoncle_wto_all(&gb.build())
+}
+
+/// Collects all WTO head node indices in pre-order iteratively.
+pub(crate) fn collect_wto_head_indices(wto: &[WtoElem]) -> Vec<usize> {
+    let mut heads = Vec::new();
+    let mut stack: Vec<&WtoElem> = wto.iter().rev().collect();
+    while let Some(elem) = stack.pop() {
+        if let WtoElem::Component { head, body } = elem {
+            heads.push(head.index());
+            for child in body.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    heads
+}
+
+/// Returns `true` when `raw_id` unwraps to a static value binding (`Decl::Bind`).
+pub(crate) fn is_value_bind_decl(ast: &AstArena, raw_id: DeclId) -> bool {
+    matches!(ast.decl(unwrap_decl(ast, raw_id)), Some(Decl::Bind { .. }))
+}
+
+/// Emits `E_VALUE_CYCLE` with exact shortest cycle witness path and closed repair
+/// menu for any cyclic SCC containing at least one top-level `Decl::Bind`, then
+/// seeds cyclic bindings with `any` so WTO never silently widens them to `never`.
+pub(crate) fn emit_value_cycle_diag(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    top_decls: &[DeclId],
+    scc: &DeclScc,
+) {
+    let k = scc.decl_indices.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); k];
+    for &(u, v) in &scc.local_edges {
+        if u < k && v < k {
+            adj[u].push(v);
+        }
+    }
+    let start = scc
+        .decl_indices
+        .iter()
+        .position(|&idx| is_value_bind_decl(inputs.ast, top_decls[idx]))
+        .unwrap_or(0);
+    let cycle_local = find_shortest_cycle(&adj, start);
+    let cycle_names: Vec<String> = cycle_local
+        .iter()
+        .map(|&loc| decl_display_name(inputs, top_decls[scc.decl_indices[loc]]))
+        .collect();
+    let path_str = cycle_names.join(" -> ");
+    let primary_decl = top_decls[scc.decl_indices[start]];
+    let span = inputs
+        .ast
+        .decl_span(unwrap_decl(inputs.ast, primary_decl))
+        .unwrap_or_else(Span::synthetic);
+    let mut doc = DiagDoc::error(
+        E_VALUE_CYCLE,
+        span,
+        format!("cyclic static value declaration: {path_str}"),
+    );
+    doc.notes.push(
+        "repair: parameterize one member of the cycle as a function `f(x) = ...` with a terminating argument".to_owned(),
+    );
+    doc.notes.push(
+        "repair: or stratify the recurrence via a `loop` generation or `IndexedDef` with explicit boundaries".to_owned(),
+    );
+    env.push_diag(doc);
+
+    for &idx in &scc.decl_indices {
+        let inner = unwrap_decl(inputs.ast, top_decls[idx]);
+        if let Some(Decl::Bind { targets, .. }) = inputs.ast.decl(inner) {
+            if let Some(def_id) = inputs.resolved.decl_def(inner) {
+                env.set_def_type(def_id, env.arena.any);
+            }
+            let bspan = inputs.ast.decl_span(inner).unwrap_or(span);
+            for t in targets {
+                if let BindTarget::Name(sym) = *t
+                    && let Some(d) = env.binder_def(sym, bspan)
+                {
+                    env.set_def_type(d, env.arena.any);
+                }
+            }
+        }
+    }
+}
+
+fn find_shortest_cycle(adj: &[Vec<usize>], start: usize) -> Vec<usize> {
+    let k = adj.len();
+    if adj.get(start).is_some_and(|nbrs| nbrs.contains(&start)) {
+        return vec![start, start];
+    }
+    let mut prev: Vec<Option<usize>> = vec![None; k];
+    let mut queue = VecDeque::new();
+    for &nbr in adj.get(start).map(Vec::as_slice).unwrap_or(&[]) {
+        if prev[nbr].is_none() {
+            prev[nbr] = Some(start);
+            queue.push_back(nbr);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        for &v in &adj[u] {
+            if v == start {
+                let mut rev = vec![start, u];
+                let mut cur = u;
+                while let Some(p) = prev[cur] {
+                    rev.push(p);
+                    if p == start {
+                        break;
+                    }
+                    cur = p;
+                }
+                rev.reverse();
+                return rev;
+            }
+            if prev[v].is_none() {
+                prev[v] = Some(u);
+                queue.push_back(v);
+            }
+        }
+    }
+    vec![start, start]
+}
+
+fn decl_display_name(inputs: &CheckInputs<'_>, raw_id: DeclId) -> String {
+    let inner = unwrap_decl(inputs.ast, raw_id);
+    match inputs.ast.decl(inner) {
+        Some(
+            Decl::Function { name, .. } | Decl::Method { name, .. } | Decl::IndexedDef { name, .. },
+        ) => inputs.interner.resolve(*name).unwrap_or("?").to_owned(),
+        Some(Decl::Bind { targets, .. }) => targets
+            .iter()
+            .find_map(|t| match *t {
+                BindTarget::Name(sym) => inputs.interner.resolve(sym),
+                BindTarget::Wild => None,
+            })
+            .unwrap_or("_")
+            .to_owned(),
+        _ => "?".to_owned(),
+    }
+}
+
+fn unwrap_decl(ast: &AstArena, mut decl_id: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(decl_id) {
+        decl_id = *decl;
+    }
+    decl_id
+}
+
+type IndexedDecls = (
+    FastHashMap<DefId, usize>,
+    FastHashMap<SymId, Vec<usize>>,
+    Vec<bool>,
+);
+
 fn index_value_decls(
     ast: &AstArena,
     top_decls: &[DeclId],
     resolved: &ResolvedUnit,
-) -> (FastHashMap<DefId, usize>, FastHashMap<SymId, Vec<usize>>) {
+) -> IndexedDecls {
     let mut def_to_idx: FastHashMap<DefId, usize> = FastHashMap::default();
     let mut by_name: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
+    let mut loop_bind_decls = vec![false; top_decls.len()];
+    let mut binder_by_span: Option<FastHashMap<(SymId, Span), DefId>> = None;
     for (idx, &raw_id) in top_decls.iter().enumerate() {
-        let mut decl_id = raw_id;
-        while let Some(Decl::Annotated { decl, .. }) = ast.decl(decl_id) {
-            decl_id = *decl;
-        }
+        let decl_id = unwrap_decl(ast, raw_id);
         match ast.decl(decl_id) {
             Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
                 if let Some(def_id) = resolved.decl_def(decl_id) {
@@ -183,7 +355,32 @@ fn index_value_decls(
                     by_name.entry(*name).or_default().push(idx);
                 }
             }
-            Some(Decl::Bind { .. }) => {
+            Some(Decl::Bind { targets, value, .. }) => {
+                if matches!(ast.expr(*value), Some(Expr::Loop { .. })) {
+                    loop_bind_decls[idx] = true;
+                }
+                if let Some(def_id) = resolved.decl_def(decl_id) {
+                    def_to_idx.insert(def_id, idx);
+                }
+                if targets.len() > 1 {
+                    let bspan = ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
+                    let map = binder_by_span.get_or_insert_with(|| {
+                        resolved
+                            .defs
+                            .iter_enumerated()
+                            .map(|(d, info)| ((info.name, info.span), d))
+                            .collect()
+                    });
+                    for t in targets {
+                        if let BindTarget::Name(sym) = *t
+                            && let Some(&d) = map.get(&(sym, bspan))
+                        {
+                            def_to_idx.insert(d, idx);
+                        }
+                    }
+                }
+            }
+            Some(Decl::IndexedDef { .. }) => {
                 if let Some(def_id) = resolved.decl_def(decl_id) {
                     def_to_idx.insert(def_id, idx);
                 }
@@ -191,7 +388,7 @@ fn index_value_decls(
             _ => {}
         }
     }
-    (def_to_idx, by_name)
+    (def_to_idx, by_name, loop_bind_decls)
 }
 
 struct DepCollector<'a> {
@@ -199,6 +396,7 @@ struct DepCollector<'a> {
     resolved: &'a ResolvedUnit,
     def_to_idx: &'a FastHashMap<DefId, usize>,
     by_name: &'a FastHashMap<SymId, Vec<usize>>,
+    loop_bind_decls: &'a [bool],
     set_hubs: FastHashMap<OverloadSetId, usize>,
     name_hubs: FastHashMap<SymId, usize>,
     next_node: usize,
@@ -208,8 +406,17 @@ struct DepCollector<'a> {
 
 impl DepCollector<'_> {
     fn collect_for_decl(&mut self, src_idx: usize, roots: &[(ExprId, Option<DefId>)]) {
+        let is_loop_bind = self.loop_bind_decls.get(src_idx).copied().unwrap_or(false);
         let mut stack: Vec<(ExprId, Option<DefId>)> = roots.to_vec();
         while let Some((eid, owner)) = stack.pop() {
+            if is_loop_bind
+                && let Some(Expr::ReadFacet { receiver, .. }) = self.ast.expr(eid)
+                && let Some(Resolution::Single(def_id)) = self.resolved.expr_resolution(*receiver)
+                && self.def_to_idx.get(def_id) == Some(&src_idx)
+            {
+                // Stratified Tier-3 `loop_name::frames[...]` lookback is checked by `gen/loop_plan.rs`.
+                continue;
+            }
             match self.resolved.expr_resolution(eid) {
                 Some(Resolution::Single(def_id)) => {
                     if let Some(&dst) = self.def_to_idx.get(def_id) {

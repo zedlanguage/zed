@@ -1,18 +1,33 @@
 //! Iterative AST constant-integer, range-interval, and relative-offset
 //! classifiers backing [`super::boundary`] and generation checkers.
 
+use zed_domains::Bound;
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
     AstArena, BinOp, Decl, Expr, ExprId, IndexKey, RangeKind, Stmt, StmtId, UnaryOp,
 };
+use zed_types::{TypeArena, TypeId, TypeNode};
 
+use crate::env::TypeEnv;
+use crate::infer::CheckInputs;
 use crate::lit::parse_int_lexeme;
+
+/// Diagnostic code: same-index zero-offset self-cycle (`a[i] = a[i]`, `dp[i][j]`, `frames[t]`).
+pub const E_GEN_SELF_CYCLE: &str = "E_GEN_SELF_CYCLE";
+/// Diagnostic code: unversioned dynamic self-read not statically proved strictly prior.
+pub const E_GEN_UNVERSIONED_SELF_READ: &str = "E_GEN_UNVERSIONED_SELF_READ";
 
 /// Classification of an index expression relative to a loop/family index variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelativeOffset {
     /// Constant negative lookback `idx - k` (`k >= 1`), demanding `[-k, -1]`.
     NegativeLookback(i64),
+    /// Bounded dynamic lookback `idx - k` with `zed-domains` proof `k : int[1..=upper]`,
+    /// demanding boundary coverage `[domain_lo - upper, domain_lo - 1]`.
+    BoundedDynamicLookback {
+        /// Proven finite maximum positive lookback distance `W >= 1`.
+        upper: i64,
+    },
     /// Same-step or zero-offset self-read `idx`.
     ZeroOffset,
     /// Forbidden forward self-read `idx + k` (`k >= 1`).
@@ -35,50 +50,41 @@ pub fn extract_const_i64(arena: &AstArena, interner: &Interner, root: ExprId) ->
         Add,
         Sub,
     }
-    let mut ops = vec![EvalOp::Eval(root)];
-    let mut vals: Vec<i64> = Vec::new();
+    let (mut ops, mut vals) = (vec![EvalOp::Eval(root)], Vec::<i64>::new());
     while let Some(op) = ops.pop() {
         match op {
             EvalOp::Eval(id) => match arena.expr(id)? {
                 Expr::Int(sym) => {
-                    let s = interner.resolve(*sym)?;
-                    let v = parse_int_lexeme(s, false)?;
-                    vals.push(v.to_i64()?);
+                    vals.push(parse_int_lexeme(interner.resolve(*sym)?, false)?.to_i64()?)
                 }
                 Expr::Unary {
                     op: UnaryOp::Neg,
                     operand,
-                } => {
-                    ops.push(EvalOp::Neg);
-                    ops.push(EvalOp::Eval(*operand));
-                }
+                } => ops.extend([EvalOp::Neg, EvalOp::Eval(*operand)]),
                 Expr::Binary {
-                    op: op_kind @ (BinOp::Add | BinOp::Sub),
+                    op: op_k @ (BinOp::Add | BinOp::Sub),
                     lhs,
                     rhs,
                 } => {
-                    ops.push(if *op_kind == BinOp::Add {
+                    let tag = if *op_k == BinOp::Add {
                         EvalOp::Add
                     } else {
                         EvalOp::Sub
-                    });
-                    ops.push(EvalOp::Eval(*rhs));
-                    ops.push(EvalOp::Eval(*lhs));
+                    };
+                    ops.extend([tag, EvalOp::Eval(*rhs), EvalOp::Eval(*lhs)]);
                 }
                 _ => return None,
             },
             EvalOp::Neg => {
-                let v = vals.pop().unwrap_or(0);
-                vals.push(v.checked_neg()?);
+                let v = vals.pop().unwrap_or(0).checked_neg()?;
+                vals.push(v);
             }
             EvalOp::Add => {
-                let rhs = vals.pop().unwrap_or(0);
-                let lhs = vals.pop().unwrap_or(0);
+                let (rhs, lhs) = (vals.pop().unwrap_or(0), vals.pop().unwrap_or(0));
                 vals.push(lhs.checked_add(rhs)?);
             }
             EvalOp::Sub => {
-                let rhs = vals.pop().unwrap_or(0);
-                let lhs = vals.pop().unwrap_or(0);
+                let (rhs, lhs) = (vals.pop().unwrap_or(0), vals.pop().unwrap_or(0));
                 vals.push(lhs.checked_sub(rhs)?);
             }
         }
@@ -182,6 +188,86 @@ fn classify_add_offset(
         Some(k) => RelativeOffset::NegativeLookback(k.saturating_neg()),
         None => RelativeOffset::UnboundedLookback,
     }
+}
+
+/// Type-aware relative offset classification recognizing `BoundedDynamicLookback { upper }`
+/// when `expr` is `idx - k` and `zed-domains` proves `k : int[1..=W]` (`W >= 1`).
+pub(crate) fn classify_relative_offset_typed(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    expr: ExprId,
+    idx_var: Option<SymId>,
+) -> RelativeOffset {
+    classify_relative_offset_in_arena(
+        inputs.ast,
+        inputs.interner,
+        &env.arena,
+        |id| env.expr_types.get(id.0).copied(),
+        expr,
+        idx_var,
+    )
+}
+
+/// Arena-generic variant of [`classify_relative_offset_typed`] reusable by
+/// post-check lowering passes holding a [`crate::env::TypedUnit`].
+pub(crate) fn classify_relative_offset_in_arena(
+    ast: &AstArena,
+    interner: &Interner,
+    type_arena: &TypeArena,
+    expr_ty: impl Fn(ExprId) -> Option<TypeId>,
+    expr: ExprId,
+    idx_var: Option<SymId>,
+) -> RelativeOffset {
+    let base = classify_relative_offset(ast, interner, expr, idx_var);
+    if !matches!(base, RelativeOffset::UnboundedLookback) {
+        return base;
+    }
+    let Some(iv) = idx_var else {
+        return base;
+    };
+    let Some(Expr::Binary {
+        op: BinOp::Sub,
+        lhs,
+        rhs,
+    }) = ast.expr(expr)
+    else {
+        return base;
+    };
+    if !matches!(ast.expr(*lhs), Some(Expr::Name(s)) if *s == iv) {
+        return base;
+    }
+    if let Some(ty) = expr_ty(*rhs)
+        && let Some(upper) = proved_positive_bounded_upper(type_arena, ty)
+    {
+        return RelativeOffset::BoundedDynamicLookback { upper };
+    }
+    base
+}
+
+fn proved_positive_bounded_upper(arena: &TypeArena, ty: TypeId) -> Option<i64> {
+    let mut stack = vec![ty];
+    let mut max_hi: Option<i64> = None;
+    while let Some(cur) = stack.pop() {
+        match arena.get(cur)? {
+            TypeNode::Int(dom) => {
+                let iv = dom.interval();
+                let (Some(Bound::Finite(lo)), Some(Bound::Finite(hi))) = (iv.lo(), iv.hi()) else {
+                    return None;
+                };
+                let (lo64, hi64) = (lo.to_i64()?, hi.to_i64()?);
+                if lo64 < 1 || hi64 < lo64 {
+                    return None;
+                }
+                max_hi = Some(max_hi.map_or(hi64, |m| m.max(hi64)));
+            }
+            TypeNode::Union(members) if !members.is_empty() => {
+                stack.extend(members.iter().copied());
+            }
+            TypeNode::Never => {}
+            _ => return None,
+        }
+    }
+    max_hi
 }
 
 /// Extracts a constant starting integer bound `lo` from an [`IndexKey`] even
@@ -300,14 +386,7 @@ fn push_stmt_exprs(arena: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
             value,
             boundaries,
             ..
-        }) => {
-            push_key_exprs(keys, stack);
-            stack.push(*value);
-            for b in boundaries {
-                push_key_exprs(&b.keys, stack);
-                stack.push(b.value);
-            }
-        }
+        }) => push_indexed_exprs(keys, *value, boundaries, stack),
         Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
         Some(Stmt::Decl(did)) => {
             let mut cur = *did;
@@ -323,18 +402,25 @@ fn push_stmt_exprs(arena: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
                     value,
                     boundaries,
                     ..
-                }) => {
-                    push_key_exprs(keys, stack);
-                    stack.push(*value);
-                    for b in boundaries {
-                        push_key_exprs(&b.keys, stack);
-                        stack.push(b.value);
-                    }
-                }
+                }) => push_indexed_exprs(keys, *value, boundaries, stack),
                 _ => {}
             }
         }
         _ => {}
+    }
+}
+
+fn push_indexed_exprs(
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[zed_syntax::ast::BoundaryItem],
+    stack: &mut Vec<ExprId>,
+) {
+    push_key_exprs(keys, stack);
+    stack.push(value);
+    for b in boundaries {
+        push_key_exprs(&b.keys, stack);
+        stack.push(b.value);
     }
 }
 

@@ -2,21 +2,24 @@
 //! `*.` mutation rejection, and `U_k` checkpoint computation (`design/03-04 §4.1, §4.4`).
 
 use zed_domains::Interval;
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
+use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, ForGen, StmtId, analyze_loop_syntax};
 use zed_types::{TypeId, TypeNode, unfold_head, without_atoms};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary_expr::extract_const_range_interval;
-use crate::gen_check::checkpoint::compute_break_checkpoints;
-use crate::gen_check::disjoint_ast::find_non_key_mut_calls;
+use crate::gen_check::checkpoint::{check_break_checkpoint_acyclicity, compute_break_checkpoints};
+use crate::gen_check::disjoint_ast::{E_GEN_NON_INJECTIVE_MUT_KEY, find_non_injective_mut_calls};
 use crate::gen_check::flow::analyze_loop_flow;
 use crate::gen_check::loop_check::{check_loop_guards, validate_guard_bool};
 use crate::gen_check::presburger::{ClosedFormLen, StepCountKind, StepCountPlan};
 use crate::gen_check::state::{ActiveLoopCtx, ForBodyState, ForInitState, GenFrame};
-use crate::gen_check::{E_GEN_NON_DISJOINT_MUT, GenLoopPlan, emit_gen_error};
+use crate::gen_check::{
+    E_GEN_NON_DISJOINT_MUT, GenLoopPlan, emit_gen_error, emit_gen_error_with_note,
+};
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step, record};
 
 /// Phase 1 of `Expr::For`: schedules all generator iterator expressions.
@@ -113,7 +116,7 @@ fn bind_for_gen_vars(
     inputs: &CheckInputs<'_>,
     gens: &[ForGen],
     iter_tys: &[TypeId],
-) -> (Vec<zed_intern::SymId>, bool) {
+) -> (Vec<(SymId, Option<DefId>, TypeId)>, bool) {
     let mut bound_keys = Vec::new();
     let mut domain_may_exceed_one = false;
     for (g, &ity) in gens.iter().zip(iter_tys) {
@@ -121,12 +124,19 @@ fn bind_for_gen_vars(
             domain_may_exceed_one = true;
         }
         let slot_tys = for_binder_types(env, ity, g.binders.len());
+        let const_range_ty = (g.binders.len() == 1)
+            .then(|| extract_const_range_interval(inputs.ast, inputs.interner, g.iter))
+            .flatten()
+            .filter(|&(lo, hi)| lo <= hi)
+            .map(|(lo, hi)| env.arena.int_interval(Interval::from_i64(lo, hi)));
         for (b, &bty) in g.binders.iter().zip(&slot_tys) {
             if let BindTarget::Name(sym) = *b {
-                bound_keys.push(sym);
-                if let Some(def_id) = env.binder_def(sym, g.span) {
-                    env.set_def_type(def_id, bty);
-                    env.bind_scope_sym(sym, def_id);
+                let def_id = env.binder_def(sym, g.span);
+                let eff_ty = const_range_ty.unwrap_or(bty);
+                bound_keys.push((sym, def_id, eff_ty));
+                if let Some(d) = def_id {
+                    env.set_def_type(d, bty);
+                    env.bind_scope_sym(sym, d);
                 }
             }
         }
@@ -208,13 +218,26 @@ pub(crate) fn finish_for_body(
     }
 
     if state.domain_may_exceed_one {
-        for v in find_non_key_mut_calls(inputs.ast, state.body, &state.bound_keys) {
-            emit_gen_error(
-                env,
-                E_GEN_NON_DISJOINT_MUT,
-                v.span,
-                "mutating `*.` call inside `for` does not depend on the loop key (concurrent write collision)".to_owned(),
-            );
+        for v in find_non_injective_mut_calls(env, inputs, state.body, &state.bound_keys) {
+            if v.unindexed {
+                emit_gen_error(
+                    env,
+                    E_GEN_NON_DISJOINT_MUT,
+                    v.span,
+                    "mutating `*.` call inside `for` does not depend on the loop key (concurrent write collision)".to_owned(),
+                );
+            } else {
+                emit_gen_error_with_note(
+                    env,
+                    E_GEN_NON_INJECTIVE_MUT_KEY,
+                    v.span,
+                    format!(
+                        "mutating `*.` call inside `for` has non-injective key map: {}",
+                        v.reason
+                    ),
+                    "use an injective key map (identity, affine `a*i + b`, monotone, bit-swizzle, or `@injective`) or declare `with reducer(...)`".to_owned(),
+                );
+            }
         }
     }
 
@@ -227,6 +250,7 @@ pub(crate) fn finish_for_body(
         false,
     );
     let checkpoints = compute_break_checkpoints(&flow.break_dag);
+    check_break_checkpoint_acyclicity(env, &checkpoints, &flow.break_dag, state.span);
     let _ = env.gen_plans.active_loops.pop();
     env.rollback_branch_narrowings(state.for_mark);
 

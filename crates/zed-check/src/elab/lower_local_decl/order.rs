@@ -16,11 +16,10 @@ use zed_syntax::ast::{Decl, DeclId, ExprId, Param, Stmt, StmtId};
 use zed_zir::ValueId;
 
 use self::def_refs::{
-    MSG_MUTUAL_LOCAL, MSG_STMT_FN_CYCLE, build_sibling_sccs, collect_bind_defs,
-    collect_expr_def_refs_with_defaults, has_unregistered_local_fn, propagate_capturing_flags,
-    stmt_rhs_expr,
+    MSG_STMT_FN_CYCLE, build_sibling_sccs, collect_bind_defs, collect_expr_def_refs_with_defaults,
+    has_unregistered_local_fn, propagate_capturing_flags, stmt_is_causal_barrier, stmt_rhs_exprs,
 };
-use super::{allocate_lifted_zir_fn, expr_refs_def};
+use super::allocate_lifted_zir_fn;
 use crate::elab::ElabError;
 use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures_typed};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer};
@@ -59,15 +58,6 @@ pub(crate) fn pre_register_zir_block_at_entry(
     }
     let (base, items, fns, pending_binds) = collect_zir_block_items(ctx, work);
     let (capturing, fn_edges, fn_bind_deps) = analyze_zir_block_captures(ctx, &fns, &pending_binds);
-    let sccs = build_sibling_sccs(fns.len(), &fn_edges);
-    for comp in &sccs.components {
-        if comp.len() >= 2 {
-            return Err(ElabError::UnsupportedExpr {
-                kind: MSG_MUTUAL_LOCAL,
-                span: fns[comp[0].0 as usize].span,
-            });
-        }
-    }
     for (i, f) in fns.iter().enumerate() {
         if capturing[i] {
             ctx.local_fn_params.insert(f.def_id, f.params.clone());
@@ -92,7 +82,7 @@ pub(crate) fn pre_register_zir_block_at_entry(
     if !has_fwd {
         return Ok(());
     }
-    reorder_zir_block_items(ctx, base, &items, &fns, &capturing, &edges, work)
+    reorder_zir_block_items(base, &items, &fns, &edges, work)
 }
 
 type ZirBlockItems = (
@@ -167,6 +157,21 @@ fn push_zir_decl(
         Some(Decl::Bind { targets, .. }) => {
             let mut bdefs = Vec::new();
             collect_bind_defs(ctx, targets, span, &mut bdefs, pending_binds);
+            items.push(ZirBlockItem::Stmt {
+                stmt_id,
+                bind_defs: bdefs,
+            });
+        }
+        Some(Decl::IndexedDef { name, .. }) => {
+            let mut bdefs = Vec::new();
+            if let Some(d) = ctx
+                .resolved
+                .decl_def(decl_id)
+                .or_else(|| ctx.binder_defs.get(&(*name, span)).copied())
+            {
+                bdefs.push(d);
+                pending_binds.push((*name, d));
+            }
             items.push(ZirBlockItem::Stmt {
                 stmt_id,
                 bind_defs: bdefs,
@@ -288,11 +293,9 @@ fn index_zir_block_defs(
 }
 
 fn reorder_zir_block_items(
-    ctx: &ZirLowerer<'_>,
     base: usize,
     items: &[ZirBlockItem],
     fns: &[BlockLocalFn],
-    capturing: &[bool],
     edges: &[Vec<usize>],
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
@@ -309,38 +312,26 @@ fn reorder_zir_block_items(
                     ZirBlockItem::Stmt { .. } => has_stmt = true,
                 }
             }
-            return Err(ElabError::UnsupportedExpr {
-                kind: if has_stmt {
-                    MSG_STMT_FN_CYCLE
-                } else {
-                    MSG_MUTUAL_LOCAL
-                },
-                span: err_span.unwrap_or(fns[0].span),
-            });
-        }
-        let item_idx = comp[0].0 as usize;
-        if let ZirBlockItem::LocalFn { fn_idx, .. } = items[item_idx]
-            && capturing[fn_idx]
-            && expr_refs_def(
-                ctx.ast,
-                ctx.resolved,
-                ctx.typed,
-                fns[fn_idx].body,
-                fns[fn_idx].def_id,
-            )
-        {
-            return Err(ElabError::UnsupportedExpr {
-                kind: "capturing recursive local function",
-                span: fns[fn_idx].span,
-            });
+            if has_stmt {
+                return Err(ElabError::UnsupportedExpr {
+                    kind: MSG_STMT_FN_CYCLE,
+                    span: err_span.unwrap_or(fns[0].span),
+                });
+            }
         }
     }
     work.truncate(base);
     for comp in sccs.components.iter().rev() {
-        let sid = match items[comp[0].0 as usize] {
-            ZirBlockItem::LocalFn { stmt_id, .. } | ZirBlockItem::Stmt { stmt_id, .. } => stmt_id,
-        };
-        work.push(LowerStep::ExecStmt(sid));
+        let mut nodes: Vec<usize> = comp.iter().map(|n| n.0 as usize).collect();
+        nodes.sort_unstable();
+        for idx in nodes.into_iter().rev() {
+            let sid = match items[idx] {
+                ZirBlockItem::LocalFn { stmt_id, .. } | ZirBlockItem::Stmt { stmt_id, .. } => {
+                    stmt_id
+                }
+            };
+            work.push(LowerStep::ExecStmt(sid));
+        }
     }
     Ok(())
 }
@@ -355,8 +346,18 @@ fn build_zir_block_edges(
     by_def: &FastHashMap<DefId, usize>,
 ) -> Vec<Vec<usize>> {
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
-    let mut refs = FastHashSet::default();
-    let mut prev_stmt: Option<usize> = None;
+    let (mut refs, mut rhs_exprs) = (FastHashSet::default(), Vec::new());
+    let mut prev_barrier: Option<usize> = None;
+    let mut last_indexed: FastHashMap<SymId, usize> = FastHashMap::default();
+    let (final_indexed, def_family) = collect_zir_indexed_families(ctx.ast, items);
+    let resolve_dep = |target: DefId, cur_fam: Option<SymId>| -> Option<usize> {
+        if let Some(&fam) = def_family.get(&target) {
+            return (cur_fam != Some(fam))
+                .then(|| final_indexed.get(&fam).copied())
+                .flatten();
+        }
+        by_def.get(&target).copied()
+    };
     for (idx, item) in items.iter().enumerate() {
         match item {
             ZirBlockItem::LocalFn { fn_idx, .. } if capturing[*fn_idx] => {
@@ -366,7 +367,7 @@ fn build_zir_block_edges(
                     }
                 }
                 for &bd in &fn_bind_deps[*fn_idx] {
-                    if let Some(&b_item) = by_def.get(&bd)
+                    if let Some(b_item) = resolve_dep(bd, None)
                         && b_item != idx
                     {
                         edges[idx].push(b_item);
@@ -375,37 +376,83 @@ fn build_zir_block_edges(
             }
             ZirBlockItem::LocalFn { .. } => {}
             ZirBlockItem::Stmt { stmt_id, .. } => {
-                if let Some(prev) = prev_stmt {
-                    edges[idx].push(prev);
+                let cur_fam = stmt_indexed_family_name(ctx.ast, *stmt_id);
+                if let Some(fam) = cur_fam
+                    && let Some(prev_idx) = last_indexed.insert(fam, idx)
+                {
+                    edges[idx].push(prev_idx);
                 }
-                prev_stmt = Some(idx);
-                if let Some(rhs) = stmt_rhs_expr(ctx.ast, *stmt_id) {
-                    refs.clear();
-                    collect_expr_def_refs_with_defaults(
-                        ctx.ast,
-                        ctx.resolved,
-                        ctx.typed,
-                        rhs,
-                        &|callee| {
-                            ctx.local_fn_params
-                                .get(&callee)
-                                .map(Vec::as_slice)
-                                .or_else(|| {
-                                    ctx.func_meta.get(&callee).map(|m| m.ast_params.as_slice())
-                                })
-                        },
-                        &mut refs,
-                    );
-                    for &target in &refs {
-                        if let Some(&j) = by_def.get(&target)
-                            && j != idx
-                        {
-                            edges[idx].push(j);
-                        }
+                if stmt_is_causal_barrier(ctx.ast, ctx.resolved, ctx.typed, *stmt_id) {
+                    if let Some(prev) = prev_barrier {
+                        edges[idx].push(prev);
+                    }
+                    prev_barrier = Some(idx);
+                }
+                collect_zir_stmt_refs(ctx, *stmt_id, &mut rhs_exprs, &mut refs);
+                for &target in &refs {
+                    if let Some(j) = resolve_dep(target, cur_fam)
+                        && j != idx
+                    {
+                        edges[idx].push(j);
                     }
                 }
             }
         }
     }
     edges
+}
+
+fn collect_zir_indexed_families(
+    ast: &zed_syntax::ast::AstArena,
+    items: &[ZirBlockItem],
+) -> (FastHashMap<SymId, usize>, FastHashMap<DefId, SymId>) {
+    let (mut final_idx, mut def_fam) = (FastHashMap::default(), FastHashMap::default());
+    for (idx, item) in items.iter().enumerate() {
+        if let ZirBlockItem::Stmt { stmt_id, bind_defs } = item
+            && let Some(fam) = stmt_indexed_family_name(ast, *stmt_id)
+        {
+            final_idx.insert(fam, idx);
+            for &bd in bind_defs {
+                def_fam.insert(bd, fam);
+            }
+        }
+    }
+    (final_idx, def_fam)
+}
+
+fn collect_zir_stmt_refs(
+    ctx: &ZirLowerer<'_>,
+    stmt_id: StmtId,
+    rhs_exprs: &mut Vec<ExprId>,
+    refs: &mut FastHashSet<DefId>,
+) {
+    rhs_exprs.clear();
+    stmt_rhs_exprs(ctx.ast, stmt_id, rhs_exprs);
+    refs.clear();
+    for &rhs in rhs_exprs.iter() {
+        collect_expr_def_refs_with_defaults(
+            ctx.ast,
+            ctx.resolved,
+            ctx.typed,
+            rhs,
+            &|callee| {
+                ctx.local_fn_params
+                    .get(&callee)
+                    .map(Vec::as_slice)
+                    .or_else(|| ctx.func_meta.get(&callee).map(|m| m.ast_params.as_slice()))
+            },
+            refs,
+        );
+    }
+}
+
+fn stmt_indexed_family_name(ast: &zed_syntax::ast::AstArena, sid: StmtId) -> Option<SymId> {
+    match ast.stmt(sid) {
+        Some(Stmt::IndexedDef { name, .. }) => Some(*name),
+        Some(Stmt::Decl(raw)) => match ast.decl(unwrap_annotated(ast, *raw)) {
+            Some(Decl::IndexedDef { name, .. }) => Some(*name),
+            _ => None,
+        },
+        _ => None,
+    }
 }

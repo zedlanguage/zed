@@ -6,16 +6,21 @@
 #[path = "indexed_top.rs"]
 mod indexed_top;
 
+use zed_domains::Interval;
 use zed_intern::{Interner, SymId};
-use zed_resolve::DefId;
+use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BoundaryItem, Decl, DeclId, ExprId, IndexKey, StmtId};
-use zed_types::{TypeId, is_subtype};
+use zed_types::{TypeId, TypeNode, is_subtype};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary_expr::{expr_mentions_sym, extract_const_range_interval};
-use crate::gen_check::disjoint::{DisjointnessProof, check_piecewise_disjointness};
-use crate::gen_check::disjoint_ast::{extract_piecewise_domain, find_non_key_mut_calls};
+use crate::gen_check::disjoint::{
+    DisjointnessProof, E_GEN_UNPROVED_DISJOINTNESS, PiecewiseDomain, check_piecewise_disjointness,
+};
+use crate::gen_check::disjoint_ast::{
+    E_GEN_NON_INJECTIVE_MUT_KEY, extract_piecewise_domain, find_non_injective_mut_calls,
+};
 use crate::gen_check::indexed_bounds::check_indexed_def_boundaries;
 use crate::gen_check::loop_init::widen_carrier_type;
 use crate::gen_check::state::{GenFrame, GenUndo, IndexedDefState};
@@ -24,7 +29,7 @@ use crate::gen_check::widen::{
 };
 use crate::gen_check::{
     E_GEN_NON_DISJOINT_MUT, E_GEN_PIECEWISE_COLLISION, IndexedDefKey, IndexedDefPlan,
-    emit_gen_error,
+    emit_gen_error, emit_gen_error_with_note,
 };
 use crate::infer::{CheckInputs, CheckMode, Step};
 
@@ -302,24 +307,46 @@ pub(super) fn finalize_indexed_def_plan(
     b_tys: Vec<TypeId>,
     rhs_ty: TypeId,
 ) {
-    let bound_keys: Vec<SymId> = state
+    let bound_key_specs: Vec<(SymId, Option<DefId>, TypeId)> = state
         .keys
         .iter()
         .filter_map(|k| match *k {
-            IndexKey::Bound { name, .. } => Some(name),
+            IndexKey::Bound { name, iter, span } => {
+                let kdef = env.binder_def(name, span);
+                let kty = extract_const_range_interval(inputs.ast, inputs.interner, iter)
+                    .filter(|&(lo, hi)| lo <= hi)
+                    .map(|(lo, hi)| env.arena.int_interval(Interval::from_i64(lo, hi)))
+                    .or_else(|| kdef.and_then(|d| env.def_types.get(d).copied()))
+                    .unwrap_or(env.arena.int_ty);
+                Some((name, kdef, kty))
+            }
             IndexKey::Expr { .. } => None,
         })
         .collect();
+    let bound_keys: Vec<SymId> = bound_key_specs.iter().map(|&(s, _, _)| s).collect();
 
     if indexed_domain_may_exceed_one(inputs.ast, inputs.interner, &state.keys) {
-        for v in find_non_key_mut_calls(inputs.ast, state.value, &bound_keys) {
-            emit_gen_error(
-                env,
-                E_GEN_NON_DISJOINT_MUT,
-                v.span,
-                "mutating `*.` call inside indexed definition does not depend on the loop key"
-                    .to_owned(),
-            );
+        for v in find_non_injective_mut_calls(env, inputs, state.value, &bound_key_specs) {
+            if v.unindexed {
+                emit_gen_error(
+                    env,
+                    E_GEN_NON_DISJOINT_MUT,
+                    v.span,
+                    "mutating `*.` call inside indexed definition does not depend on the loop key"
+                        .to_owned(),
+                );
+            } else {
+                emit_gen_error_with_note(
+                    env,
+                    E_GEN_NON_INJECTIVE_MUT_KEY,
+                    v.span,
+                    format!(
+                        "mutating `*.` call inside indexed definition has non-injective key map: {}",
+                        v.reason
+                    ),
+                    "use an injective key map (identity, affine `a*i + b`, monotone, bit-swizzle, or `@injective`) or declare `with reducer(...)`".to_owned(),
+                );
+            }
         }
     }
 
@@ -362,10 +389,10 @@ fn check_family_piecewise(
     if state.keys.is_empty() {
         return DisjointnessProof::Disjoint;
     }
-    let axes: Vec<crate::gen_check::PiecewiseDomain> = state
+    let axes: Vec<PiecewiseDomain> = state
         .keys
         .iter()
-        .map(|&k| extract_piecewise_domain(inputs.ast, inputs.interner, k, None))
+        .map(|&k| extract_piecewise_domain_with_env(env, inputs, k))
         .collect();
     let key = (env.gen_plans.current_block(), state.name);
     if env.in_tx() {
@@ -373,39 +400,92 @@ fn check_family_piecewise(
     }
     let entry = env.gen_plans.family_pieces.entry(key).or_default();
     entry.push(axes);
-    let proof = if entry.iter().all(|p| p.len() == 1) {
+    let has_reducer = matches!(
+        inputs.ast.expr(state.value),
+        Some(zed_syntax::ast::Expr::WithFacet { facet, .. })
+            if inputs.interner.resolve(*facet) == Some("reducer")
+    );
+    let proof = if has_reducer {
+        DisjointnessProof::ArbitratedByReducer
+    } else if entry.iter().all(|p| p.len() == 1) {
         let flat: Vec<_> = entry.iter().map(|p| p[0]).collect();
         check_piecewise_disjointness(&flat, false)
     } else {
         crate::gen_check::disjoint::check_multi_dim_piecewise_disjointness(entry)
     };
-    if let DisjointnessProof::Collision(ref cols) = proof
-        && let Some(c) = cols.last()
-    {
-        let fname = inputs.interner.resolve(state.name).unwrap_or("?");
-        emit_gen_error(
-            env,
-            E_GEN_PIECEWISE_COLLISION,
-            c.second_span,
-            format!("overlapping piecewise domains for family `{fname}`"),
-        );
+    let fname = inputs.interner.resolve(state.name).unwrap_or("?");
+    match proof {
+        DisjointnessProof::Collision(ref cols) => {
+            if let Some(c) = cols.last() {
+                emit_gen_error(
+                    env,
+                    E_GEN_PIECEWISE_COLLISION,
+                    c.second_span,
+                    format!("overlapping piecewise domains for family `{fname}`"),
+                );
+            }
+        }
+        DisjointnessProof::RequiresAssertEmpty(ref obs) => {
+            if let Some(&(_, second_span)) = obs.last() {
+                emit_gen_error_with_note(
+                    env,
+                    E_GEN_UNPROVED_DISJOINTNESS,
+                    second_span,
+                    format!("cannot statically prove piecewise domains disjoint for family `{fname}`"),
+                    "add `#assertEmpty`, refine the piecewise key domains to statically disjoint intervals/residues, or declare `with reducer(...)`".to_owned(),
+                );
+            }
+        }
+        DisjointnessProof::Disjoint | DisjointnessProof::ArbitratedByReducer => {}
     }
     proof
 }
 
-fn indexed_domain_may_exceed_one(arena: &AstArena, interner: &Interner, keys: &[IndexKey]) -> bool {
-    for k in keys {
-        if let IndexKey::Bound { iter, .. } = *k {
-            if let Some((lo, hi)) = extract_const_range_interval(arena, interner, iter) {
-                if hi.saturating_sub(lo) >= 1 {
-                    return true;
-                }
-            } else {
-                return true;
-            }
-        }
+fn extract_piecewise_domain_with_env(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    key: IndexKey,
+) -> PiecewiseDomain {
+    let raw = extract_piecewise_domain(inputs.ast, inputs.interner, key, None);
+    if !matches!(raw, PiecewiseDomain::Arbitrary { .. }) {
+        return raw;
     }
-    false
+    let span = key.span();
+    let expr_id = match key {
+        IndexKey::Expr { expr, .. } => expr,
+        IndexKey::Bound { iter, .. } => iter,
+    };
+    let ty = env.expr_types.get(expr_id.0).copied().or_else(|| {
+        if let Some(Resolution::Single(d)) = inputs.resolved.expr_resolution(expr_id) {
+            env.def_types.get(*d).copied()
+        } else {
+            None
+        }
+    });
+    if let Some(t) = ty
+        && let Some(TypeNode::Int(dom)) = env.arena.get(t)
+        && let iv = dom.interval()
+        && let (Some(zed_domains::Bound::Finite(lo)), Some(zed_domains::Bound::Finite(hi))) =
+            (iv.lo(), iv.hi())
+        && let (Some(lo64), Some(hi64)) = (lo.to_i64(), hi.to_i64())
+        && lo64 <= hi64
+    {
+        return PiecewiseDomain::Interval {
+            lo: lo64,
+            hi: hi64,
+            span,
+            arm: None,
+        };
+    }
+    raw
+}
+
+fn indexed_domain_may_exceed_one(arena: &AstArena, interner: &Interner, keys: &[IndexKey]) -> bool {
+    keys.iter().any(|k| {
+        matches!(*k, IndexKey::Bound { iter, .. }
+            if extract_const_range_interval(arena, interner, iter)
+                .is_none_or(|(lo, hi)| hi.saturating_sub(lo) >= 1))
+    })
 }
 
 pub(super) fn prelim_morphism_type(env: &mut TypeEnv, dims: usize, val_ty: TypeId) -> TypeId {

@@ -504,7 +504,7 @@ bad() -> int = top_pw[99];
     for (src, code) in [
         (
             "f() = { w = loop t { initial x = 0; while t < 3; y = w::frames[t].x; x' = x + y; }; w };",
-            E_GEN_FORWARD_READ,
+            "E_GEN_SELF_CYCLE",
         ),
         (
             "f() = { w = loop t { initial x = 0; while t < 3; y = w::frames[0].x; x' = x + y; }; w };",
@@ -512,7 +512,7 @@ bad() -> int = top_pw[99];
         ),
         (
             "f(k: int) = { w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };",
-            E_GEN_UNBOUNDED_LOOKBACK,
+            "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
             "f() = { w = loop t { initial x = 0; while t < 3; fr = w::frames; x' = x + 1; }; w };",
@@ -526,11 +526,11 @@ bad() -> int = top_pw[99];
             "f(c: bool) = loop { if c { break; }; uninit_v' <- 1; until true; };",
             E_GEN_MISSING_BOUNDARY,
         ),
-        ("cyc[i in 0..<10] = cyc[i] + 1;", E_GEN_FORWARD_READ),
+        ("cyc[i in 0..<10] = cyc[i] + 1;", "E_GEN_SELF_CYCLE"),
         ("cyc[i in 0..<10] = cyc[5] + 1;", E_GEN_FORWARD_READ),
         (
             "f(n: int) = { cyc[i in 0..<10] = cyc[n] + 1; cyc };",
-            E_GEN_UNBOUNDED_LOOKBACK,
+            "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
             "id_fn(x: int) = x;\nf() = { cyc[i in 0..<10] = cyc[id_fn(i)] + 1; cyc };",
@@ -542,10 +542,14 @@ bad() -> int = top_pw[99];
         ),
         (
             "f() = { dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };",
-            E_GEN_FORWARD_READ,
+            "E_GEN_SELF_CYCLE",
         ),
         (
             "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j - 1]; dp };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+        (
+            "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };",
             E_GEN_FORWARD_READ,
         ),
         (
