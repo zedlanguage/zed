@@ -2,7 +2,7 @@
   <img src="docs/assets/banner.svg" alt="Zed programming language" width="420">
 </p>
 
-# Zed Compiler & Runtime (`zed-impl`)
+# Zed Compiler & Runtime (`zed`)
 
 **Zed** is a dataflow programming language built from a single core premise:
 removing the ability to read the "current" value of a mutable place turns every
@@ -13,7 +13,7 @@ deterministic parallel reductions, set-theoretic failure-as-data typing,
 partial-evaluation staging, and reactive incrementality over a 7-generator core
 (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`).
 
-> **Current Implementation Status (`R0`–`R2` Active):**
+> **Current Implementation Status (`R0`–`R4` Complete, `R5` Active):**
 > Organized across 22 focused crates in a strictly acyclic 5-layer DAG
 > (`zedc check`, `run`, `build`, `test`, `fmt`, `replay`, `pin`, `info`),
 > backed by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE
